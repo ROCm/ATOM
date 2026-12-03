@@ -558,21 +558,96 @@ def _flydsl_prepare_explicit_plan(
     return plan
 
 
-def flydsl_decode_seqs(*, max_context_length=None, **kwargs):
+def reject_per_token_scales_on_unified(
+    layer_num: int,
+    k_scale: torch.Tensor | None,
+    v_scale: torch.Tensor | None,
+    phase: str,
+) -> None:
+    """Refuse per-token FP8 KV scales before unified_attention.
+
+    unified_attention carries one descale for the whole tensor, so feeding it a
+    per-token cache is not an error downstream — just silent wrong numbers.
+    Shared by native attention_mha and the vLLM MHA bridge so both stay in sync.
+    """
+    if (k_scale is not None and k_scale.numel() > 1) or (
+        v_scale is not None and v_scale.numel() > 1
+    ):
+        if phase == "decode" and not pa_decode_gluon_supports_arch():
+            from aiter.jit.utils.chip_info import get_gfx_runtime
+
+            if get_gfx_runtime() not in _FLYDSL_PA_ARCHS:
+                raise NotImplementedError(
+                    f"layer {layer_num} cannot decode its per-token FP8 KV "
+                    "cache on this GPU: neither gluon nor FlyDSL paged decode "
+                    "supports this architecture, and unified_attention cannot "
+                    "carry per-token KV scales"
+                )
+            reason = (
+                "set ATOM_PA_FLYDSL=1"
+                if not envs.ATOM_PA_FLYDSL
+                else "FlyDSL paged decode did not take this call"
+            )
+            raise NotImplementedError(
+                f"layer {layer_num} cannot decode its per-token FP8 KV "
+                f"cache on this GPU: {reason}, unified_attention cannot "
+                "carry per-token KV scales, and there is no gluon fallback"
+            )
+        raise NotImplementedError(
+            f"layer {layer_num} takes unified_attention for {phase}, "
+            "which cannot carry its per-token KV scales"
+        )
+
+
+def flydsl_decode_seqs(
+    *,
+    output: torch.Tensor,
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    block_tables: torch.Tensor,
+    context_lens: torch.Tensor,
+    max_seqlen_q: int,
+    max_context_partition_num: int,
+    context_partition_size: int,
+    compute_type: torch.dtype,
+    q_scale: torch.Tensor | None,
+    alibi_slopes: torch.Tensor | None,
+    sinks: torch.Tensor | None,
+    sliding_window: int,
+    ps: bool,
+    max_context_length: int | None = None,
+):
     """Sequence count FlyDSL's paged decode takes a run_pa_decode call with.
 
     False when FlyDSL is off, None when the call is outside FlyDSL's domain.
+    Explicit keyword-only signature (mirroring ``_flydsl_pa_decode_num_seqs``)
+    so invalid kwargs fail immediately even when ``ATOM_PA_FLYDSL`` is off.
     """
-    flydsl_seqs = envs.ATOM_PA_FLYDSL and _flydsl_pa_decode_num_seqs(**kwargs)
+    flydsl_seqs = envs.ATOM_PA_FLYDSL and _flydsl_pa_decode_num_seqs(
+        output=output,
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        block_tables=block_tables,
+        context_lens=context_lens,
+        max_seqlen_q=max_seqlen_q,
+        max_context_partition_num=max_context_partition_num,
+        context_partition_size=context_partition_size,
+        compute_type=compute_type,
+        q_scale=q_scale,
+        alibi_slopes=alibi_slopes,
+        sinks=sinks,
+        sliding_window=sliding_window,
+        ps=ps,
+    )
     # aiter's planner rejects more sequences than one plan holds.
     if flydsl_seqs and flydsl_seqs > _flydsl_plan_max_batch():
         flydsl_seqs = None
     # Only on the FlyDSL path; a bound below the query window declines the call.
     if flydsl_seqs:
-        context_bound = _flydsl_context_bound(
-            max_context_length, kwargs["block_tables"], kwargs["k_cache"]
-        )
-        if context_bound < kwargs["max_seqlen_q"]:
+        context_bound = _flydsl_context_bound(max_context_length, block_tables, k_cache)
+        if context_bound < max_seqlen_q:
             flydsl_seqs = None
     return flydsl_seqs
 

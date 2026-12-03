@@ -4,10 +4,11 @@
 """P/D early handoff, negotiated per request.
 
 P offers it (`/kv_transfer_info` `early_handoff`), D declares what it can
-receive (`chunked_receive`), the router asks per request. P answers at DP
-dispatch with an NDJSON body whose second line marks the end of the prefill,
-and may allocate before D's write request only while its pool provably keeps
-room for every registered chunked request.
+receive (`chunked_receive`), the router asks per request. P answers when its
+scheduler first schedules the request's prefill (never while it queues), with
+an NDJSON body whose second line marks the end of the prefill, and may
+allocate before D's write request only while its pool provably keeps room for
+every registered chunked request.
 
 CPU only. Reuses the chunked-transfer protocol fixtures (real schedulers, real
 producer/consumer workers, CPU buffers in place of HBM and the NIC).
@@ -35,7 +36,41 @@ from atom.kv_transfer.disaggregation.types import KVConnectorOutput
 TRANSFER = "early-xfer"
 
 
+class _AnswerRecorder:
+    """Stands in for `EarlyAnswerSender`: records each transfer P's scheduler
+    connector told its front end to answer."""
+
+    def __init__(self, address):
+        self.address = address
+        self.sent = []
+        self._taken = 0
+
+    def send(self, transfer_id):
+        self.sent.append(transfer_id)
+
+    def take(self):
+        """The answers sent since the last call (what the router relays)."""
+        new = self.sent[self._taken :]
+        self._taken = len(self.sent)
+        return new
+
+
 def make_scheduler_connector(
+    monkeypatch, is_producer, *, early, speculative=None, num_kvcache_blocks=100
+):
+    conn = _make_scheduler_connector(
+        monkeypatch,
+        is_producer,
+        early=early,
+        speculative=speculative,
+        num_kvcache_blocks=num_kvcache_blocks,
+    )
+    if conn._early_answer is not None:
+        conn._early_answer = _AnswerRecorder(conn._early_answer.address)
+    return conn
+
+
+def _make_scheduler_connector(
     monkeypatch, is_producer, *, early, speculative=None, num_kvcache_blocks=100
 ):
     monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "1" if early else "0")
@@ -109,6 +144,7 @@ def _allocate(p, seq, blocks):
 
     seq.block_table = new_block_table(blocks)
     p.update_state_after_alloc(seq)
+    p.note_scheduled_tokens({seq.id: seq}, [1])
     return p.build_connector_meta()
 
 
@@ -121,6 +157,13 @@ def _finish_prefill(p, seq, token=42):
 def _prompt(pages, start=0):
     """A prompt of exactly `pages` 4-token pages (the last one partial)."""
     return list(range(start, start + 4 * pages - 2))
+
+
+def _register(p, *seqs):
+    """Register genuine legacy D-first reservations through admission."""
+    for seq in seqs:
+        seq.kv_transfer_params.pop("pd_early_handoff", None)
+        assert not p.admission_ready(seq)
 
 
 # ------------------------------------------------------------ admission rule
@@ -144,14 +187,84 @@ def test_flag_enables_chunked_producer_but_not_consumer(monkeypatch):
 
 def test_early_request_on_an_idle_pool_allocates_before_d(monkeypatch, seq_factory):
     """Nothing else registered: P may allocate at once, so P's prefill overlaps
-    the router->D->P hop. It is still registered with the worker once."""
+    the router->D->P hop. Asking registers nothing and answers nothing; the
+    allocation registers its owned source internally; the first positive
+    prefill commit answers it once."""
     p = make_scheduler_connector(monkeypatch, True, early=True)
     seq = seq_factory(list(range(10)), kv_transfer_params=p_params())
     for _ in range(3):  # The scheduler asks on every pass.
         assert p.admission_ready(seq)
-    assert p.build_connector_meta().chunked_admissions == {seq.id: TRANSFER}
-    assert p.admission_ready(seq)
+    assert p._early_answer.sent == [] and not p._chunked_waiting
     assert p.build_connector_meta().chunked_admissions == {}
+    meta = _allocate(p, seq, [0, 1, 2])
+    assert p._early_answer.sent == [TRANSFER]
+    assert meta.chunked_admissions == {seq.id: TRANSFER}
+    assert p._spec_pins == {str(seq.id): 3}
+    assert p.admission_ready(seq)  # holds its send claim: re-admitted
+    assert p.build_connector_meta().chunked_admissions == {}
+    assert p._early_answer.sent == [TRANSFER]
+
+
+def test_answering_follows_the_request_to_its_end(monkeypatch, seq_factory):
+    """The answered mark lives in the P/D connector and leaves with the
+    request (finished or aborted)."""
+    p = make_scheduler_connector(monkeypatch, True, early=True)
+    a = seq_factory(_prompt(3), kv_transfer_params=p_params("early-a"))
+    _allocate(p, a, [0, 1, 2])
+    assert p._answered == {a.id}
+    _finish_prefill(p, a)
+    assert not p._answered
+
+
+def test_connector_channel_uses_configured_handshake_port(monkeypatch):
+    """The connector derives its notification channel from its handshake port."""
+    from atom.kv_transfer.disaggregation.mooncake.early_answer import (
+        early_answer_address,
+    )
+
+    monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "1")
+    monkeypatch.setattr(mc, "get_ip", lambda: "127.0.0.1")
+    monkeypatch.setattr(mc, "get_open_port", lambda: 6400)
+    config = SimpleNamespace(
+        kv_transfer_config={"kv_role": "kv_producer", "handshake_port": 31520},
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
+        kv_cache_block_size=4,
+        decode_context_parallel_size=1,
+        num_kvcache_blocks=100,
+    )
+    conn = mc.MooncakeConnectorScheduler(config)
+    assert conn._early_answer.address == early_answer_address(31520)
+    assert conn._early_answer._socket is None  # opened on the first answer
+    monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "0")
+    assert mc.MooncakeConnectorScheduler(config)._early_answer is None
+
+
+def test_early_answer_channel_round_trip(monkeypatch, tmp_path):
+    """The real PUSH/PULL pair: an expected answer runs its callback once; an
+    answer nobody expects (any more) is dropped."""
+    import tempfile
+    import threading
+
+    from atom.kv_transfer.disaggregation.mooncake import early_answer
+
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    address = early_answer.early_answer_address(4242)
+    assert address == f"ipc://{tmp_path}/atom-pd-early-answer-4242"
+    listener = early_answer.EarlyAnswerListener(address)
+    sender = early_answer.EarlyAnswerSender(address)
+    got, done = [], threading.Event()
+    listener.expect("t-1", lambda: (got.append("t-1"), done.set()))
+    listener.expect("t-2", lambda: got.append("t-2"))
+    listener.forget("t-2")
+    sender.send("t-2")  # forgotten: dropped
+    sender.send("t-0")  # never expected: dropped
+    sender.send("t-1")
+    assert done.wait(5)
+    sender.send("t-1")  # a repeat runs nothing
+    time.sleep(0.1)
+    assert got == ["t-1"]
 
 
 def test_a_prompt_over_half_the_pool_still_skips_on_an_idle_pool(
@@ -175,24 +288,48 @@ def test_router_chunked_leg_keeps_the_gate(monkeypatch, seq_factory):
     assert p.admission_ready(seq)
 
 
-def test_speculative_off_keeps_the_gate(monkeypatch, seq_factory):
+def test_obsolete_speculative_env_cannot_answer_a_queued_request(
+    monkeypatch, seq_factory
+):
+    """The removed SPEC=0 knob cannot re-enable the arrival-time answer."""
     p = make_scheduler_connector(monkeypatch, True, early=True, speculative=False)
     seq = seq_factory(list(range(10)), kv_transfer_params=p_params())
-    assert not p.admission_ready(seq)
-    _ack(p, seq)
     assert p.admission_ready(seq)
+    assert not p._early_answer.sent and not p._chunked_waiting
     _allocate(p, seq, [0, 1, 2])
-    assert not p._spec_pins
+    assert p._early_answer.sent == [TRANSFER]
+    assert p._pinned_pages == 3
 
 
-def test_lifecycle_without_speculative_touches_no_early_source_state(
+def test_allocation_charges_pins_but_zero_work_does_not_answer(
+    monkeypatch, seq_factory
+):
+    from atom.model_engine.sequence import new_block_table
+
+    p = make_scheduler_connector(monkeypatch, True, early=True, num_kvcache_blocks=4)
+    first = seq_factory(_prompt(3), kv_transfer_params=p_params("first"))
+    next_request = seq_factory(_prompt(2), kv_transfer_params=p_params("next"))
+    first.block_table = new_block_table([0, 1, 2])
+    p.update_state_after_alloc(first)
+    assert p._pinned_pages == 3 and not p._early_answer.sent
+    assert not p.admission_ready(next_request)  # same-pass capacity is already charged
+    p.note_scheduled_tokens({first.id: first}, [0])
+    assert not p._early_answer.sent
+    assert p._pending_chunked_admissions == {first.id: "first"}
+    p.note_scheduled_tokens({first.id: first}, [1])
+    p.note_scheduled_tokens({first.id: first}, [1])
+    assert p._early_answer.sent == ["first"] and p._pinned_pages == 3
+
+
+def test_lifecycle_without_early_handoff_touches_no_early_source_state(
     monkeypatch, seq_factory
 ):
     """Undo, finish, send and D's report reach no early-handoff record on a
     connector that keeps none (as `tests/test_pd_source_claim.py`'s stand-in)."""
-    p = make_scheduler_connector(monkeypatch, True, early=True, speculative=False)
+    p = make_scheduler_connector(monkeypatch, True, early=False)
+    p.enable_chunked_transfer = True
     del p._early_sources
-    seq = seq_factory(list(range(10)), kv_transfer_params=p_params())
+    seq = seq_factory(list(range(10)), kv_transfer_params=p_params(early=False))
     p.admission_ready(seq)
     _ack(p, seq)
     assert p.admission_ready(seq)
@@ -205,6 +342,7 @@ def test_lifecycle_without_speculative_touches_no_early_source_state(
     _ack(p, seq, succeeded=False)
     _finish_prefill(p, seq)
     p.send_finished(seq.id)
+    assert p._early_answer is None
 
 
 @pytest.mark.parametrize(
@@ -220,10 +358,9 @@ def test_room_is_kept_for_the_largest_other_registered_request(
     p = make_scheduler_connector(monkeypatch, True, early=True, num_kvcache_blocks=pool)
     a = seq_factory(_prompt(3), kv_transfer_params=p_params("early-a"))
     b = seq_factory(_prompt(4, 100), kv_transfer_params=p_params("early-b"))
-    p.admission_ready(a)  # Both registered, as `Scheduler.add` does.
-    p.admission_ready(b)
+    _register(p, b)  # Legacy B is D-first; early A must leave room for it.
     assert p.admission_ready(a) is a_ready
-    assert p.admission_ready(b) is b_ready
+    assert not p.admission_ready(b)  # Legacy request still waits for D.
     # D reached B: B no longer needs room kept by anybody else's rule.
     _ack(p, b)
     assert p.admission_ready(b)
@@ -236,8 +373,7 @@ def test_pins_count_until_d_reaches_p(monkeypatch, seq_factory):
     a = seq_factory(_prompt(3), kv_transfer_params=p_params("early-a"))
     b = seq_factory(_prompt(4, 100), kv_transfer_params=p_params("early-b"))
     c = seq_factory(_prompt(1, 200), kv_transfer_params=p_params("early-c"))
-    for s in (a, b, c):
-        p.admission_ready(s)
+    _register(p, b)
     assert p.admission_ready(a)  # 0 + 3 + 4 <= 7
     _allocate(p, a, [0, 1, 2])
     assert p._spec_pins == {str(a.id): 3}
@@ -245,7 +381,10 @@ def test_pins_count_until_d_reaches_p(monkeypatch, seq_factory):
     assert not p.admission_ready(b)  # 3 pinned + 4 + room for C (1) > 7
     _ack(p, a)  # D reached A: its source no longer waits on D.
     assert not p._spec_pins
-    assert p.admission_ready(c) and p.admission_ready(b)
+    assert p.admission_ready(c)
+    assert not p.admission_ready(b)
+    _ack(p, b)
+    assert p.admission_ready(b)
 
 
 def test_allocated_and_aborted_requests_leave_the_waiting_set(monkeypatch, seq_factory):
@@ -254,8 +393,7 @@ def test_allocated_and_aborted_requests_leave_the_waiting_set(monkeypatch, seq_f
     p = make_scheduler_connector(monkeypatch, True, early=True, num_kvcache_blocks=7)
     a = seq_factory(_prompt(3), kv_transfer_params=p_params("early-a"))
     big = seq_factory(_prompt(5, 100), kv_transfer_params=p_params("early-big"))
-    p.admission_ready(a)
-    p.admission_ready(big)
+    _register(p, big)
     assert not p.admission_ready(a)  # 3 + 5 > 7
     big.status = SequenceStatus.ABORTED
     big.leave_reason = "aborted"
@@ -268,7 +406,7 @@ def test_waiting_heap_stays_bounded(monkeypatch, seq_factory):
     p = make_scheduler_connector(monkeypatch, True, early=True)
     for i in range(300):
         s = seq_factory(_prompt(1, i * 10), kv_transfer_params=p_params(f"x{i}"))
-        p.admission_ready(s)
+        _register(p, s)
         _ack(p, s)
         _allocate(p, s, [0])
     assert len(p._waiting_pages) <= 2 * len(p._chunked_waiting) + 65
@@ -285,7 +423,7 @@ def test_allocation_after_d_reached_p_takes_no_pin(monkeypatch, seq_factory):
     p = make_scheduler_connector(monkeypatch, True, early=True, num_kvcache_blocks=6)
     a = seq_factory(_prompt(3), kv_transfer_params=p_params("early-a"))
     b = seq_factory(_prompt(3, 100), kv_transfer_params=p_params("early-b"))
-    p.admission_ready(a)
+    _register(p, a)
     _ack(p, a)
     assert p.admission_ready(a)
     _allocate(p, a, [0, 1, 2])
@@ -304,20 +442,6 @@ def test_reallocation_after_d_reached_p_takes_no_pin(monkeypatch, seq_factory):
     assert p.admission_ready(a)  # It holds its send claim: re-admitted.
     _allocate(p, a, [0, 1, 2, 3])
     assert not p._spec_pins
-
-
-def test_undone_allocation_releases_the_pin(monkeypatch, seq_factory):
-    p = make_scheduler_connector(monkeypatch, True, early=True, num_kvcache_blocks=6)
-    a = seq_factory(_prompt(3), kv_transfer_params=p_params("early-a"))
-    assert p.admission_ready(a)
-    from atom.model_engine.sequence import new_block_table
-
-    a.block_table = new_block_table([0, 1, 2])
-    p.update_state_after_alloc(a)
-    assert str(a.id) in p._spec_pins
-    p.cancel_preadmission(a)
-    assert not p._spec_pins and a.id in p._chunked_waiting
-    assert p._largest_waiting_pages(seq_factory([1])) == 3  # back in the heap
 
 
 @pytest.mark.parametrize("as_str", [False, True])
@@ -343,37 +467,40 @@ def test_aborted_early_request_releases_the_pin(monkeypatch, seq_factory):
     assert p.build_connector_meta().reqs_to_save[a.id].prefill_aborted
 
 
-@pytest.mark.parametrize("speculative", [False, True])
-def test_early_request_whose_d_never_comes_expires_without_a_source(
-    monkeypatch, seq_factory, speculative
+def test_request_the_rule_refuses_waits_unanswered_without_a_clock(
+    monkeypatch, seq_factory
 ):
-    """D never arrives and P never allocated (gate, or no room): the
-    admission timeout aborts it before it takes a source."""
+    """No room before D (a registered request needs it): the request is not
+    answered, so D holds nothing for it and no admission clock runs; it does
+    not expire however long it waits, and goes once the room is back."""
     from atom.model_engine.sequence import SequenceStatus
 
-    p = make_scheduler_connector(
-        monkeypatch, True, early=True, speculative=speculative, num_kvcache_blocks=3
-    )
+    p = make_scheduler_connector(monkeypatch, True, early=True, num_kvcache_blocks=3)
     other = seq_factory(_prompt(3, 100), kv_transfer_params=p_params("early-o"))
     seq = seq_factory(_prompt(3), kv_transfer_params=p_params())
     clock = [100.0]
     monkeypatch.setattr(mc.time, "monotonic", lambda: clock[0])
-    p.admission_ready(other)
-    assert not p.admission_ready(seq)  # 3 + 3 > 3 either way
-    clock[0] += p._chunked_admission_timeout_s
+    _register(p, other)
+    p._chunked_waiting[other.id] = (other, float("inf"))  # only seq's clock matters
+    assert not p.admission_ready(seq)  # 3 + room for the other (3) > 3
+    clock[0] += 10 * p._chunked_admission_timeout_s
     assert not p.admission_ready(seq)
-    assert seq.status == SequenceStatus.ABORTED
-    assert not seq.block_table and seq.id not in p._chunked_waiting
+    p.build_connector_meta()  # the expiry sweep
+    assert seq.status != SequenceStatus.ABORTED
+    assert seq.id not in p._chunked_waiting and seq.id not in p._answered
+    assert p._early_answer.sent == []
+    _ack(p, other)  # D reached the other one; it allocates and leaves
+    _allocate(p, other, [0, 1, 2])
+    _ack(p, other)
+    assert p.admission_ready(seq)  # nothing registered is left to keep room for
 
 
 @pytest.mark.parametrize(
     "name,raw,expected",
     [
-        ("ATOM_PD_EARLY_HANDOFF", None, False),
+        ("ATOM_PD_EARLY_HANDOFF", None, True),
         ("ATOM_PD_EARLY_HANDOFF", "1", True),
         ("ATOM_PD_EARLY_HANDOFF", "0", False),
-        ("ATOM_PD_EARLY_HANDOFF_SPECULATIVE", None, True),
-        ("ATOM_PD_EARLY_HANDOFF_SPECULATIVE", "0", False),
     ],
 )
 def test_env_defaults(monkeypatch, name, raw, expected):
@@ -384,6 +511,180 @@ def test_env_defaults(monkeypatch, name, raw, expected):
     else:
         monkeypatch.setenv(name, raw)
     assert getattr(envs, name) == expected
+
+
+def test_removed_spec0_does_not_start_a_queued_schedulers_admission_clock(
+    monkeypatch, seq_factory
+):
+    """Real Scheduler.add + idle metadata sweep, 301 seconds without a
+    scheduling pass: the former SPEC=0 path must not answer or expire it."""
+    from atom.model_engine.sequence import SequenceStatus
+
+    clock = [100.0]
+    monkeypatch.setattr(mc.time, "monotonic", lambda: clock[0])
+    p = _p_scheduler(monkeypatch, num_blocks=6, speculative=False)
+    seq = seq_factory(_prompt(3), kv_transfer_params=p_params())
+    p.extend([seq])
+    assert seq.status == SequenceStatus.WAITING and not seq.block_table
+    assert not p.kv_connector._early_answer.sent
+    assert not p.kv_connector._chunked_waiting
+    assert not p.kv_connector._pending_chunked_admissions
+    clock[0] += 301
+    p.kv_connector.build_connector_meta()
+    assert seq.status == SequenceStatus.WAITING and not seq.block_table
+    assert not p.kv_connector._early_answer.sent
+    assert not p.kv_connector._chunked_waiting
+
+
+def test_registering_legacy_waiter_invalidates_unanswered_room(
+    monkeypatch, seq_factory
+):
+    """A new D-first registration must invalidate already memoized room."""
+    p = make_scheduler_connector(monkeypatch, True, early=True, num_kvcache_blocks=6)
+    first = seq_factory(_prompt(2), kv_transfer_params=p_params("first"))
+    other = seq_factory(_prompt(4), kv_transfer_params=p_params("legacy", early=False))
+    later = seq_factory(_prompt(3), kv_transfer_params=p_params("later"))
+    assert p.admission_ready(first) and p._unanswered_page_room == 6
+    assert not p.admission_ready(other)  # Real legacy D-first registration.
+    assert not p.admission_ready(later)  # 3 > 6 - the registered 4 pages.
+
+
+def test_real_scheduler_commit_dispatch_cannot_take_back_early_source(
+    monkeypatch, seq_factory
+):
+    """Production's positive note immediately dispatches and clears undo."""
+    p = _p_scheduler(monkeypatch, num_blocks=6)
+    seq = seq_factory(_prompt(1), kv_transfer_params=p_params("committed"))
+    p.extend([seq])
+    batch, scheduled = p.schedule()
+    connector = p.kv_connector
+    assert seq.id in scheduled and batch.num_scheduled_tokens[0] > 0
+    assert connector._early_answer.sent == ["committed"]
+    assert not connector._producer_admission_undo
+    before = (
+        list(seq.block_table),
+        connector._pinned_pages,
+        set(connector._awaiting_send),
+    )
+    connector.cancel_preadmission(seq)
+    assert before == (
+        list(seq.block_table),
+        connector._pinned_pages,
+        set(connector._awaiting_send),
+    )
+    assert not connector._chunked_waiting and not connector._pending_early_answers
+
+
+@pytest.mark.parametrize("cleanup", ["answer", "cancel", "forget", "abort"])
+def test_pending_notice_tracks_real_source_lifetime(monkeypatch, seq_factory, cleanup):
+    from atom.model_engine.sequence import SequenceStatus, new_block_table
+
+    p = make_scheduler_connector(monkeypatch, True, early=True, num_kvcache_blocks=6)
+    seq = seq_factory(_prompt(1), kv_transfer_params=p_params("pending"))
+    seq.block_table = new_block_table([0])
+    p.update_state_after_alloc(seq)
+    assert p._pending_early_answers == {seq.id: seq}
+    if cleanup == "answer":
+        p.note_scheduled_tokens({seq.id: seq}, [0])
+        assert p._pending_early_answers == {seq.id: seq}
+        p.note_scheduled_tokens({seq.id: seq}, [1])
+    elif cleanup == "cancel":
+        p.cancel_preadmission(seq)
+    elif cleanup == "forget":
+        p._forget_early_source(str(seq.id))
+    else:
+        seq.status = SequenceStatus.ABORTED
+        seq.leave_reason = "aborted"
+        p.request_finished(seq)
+    assert not p._pending_early_answers
+
+
+def test_pending_notice_does_not_answer_reused_id_without_its_allocation(
+    monkeypatch, seq_factory
+):
+    from atom.model_engine.sequence import new_block_table
+
+    p = make_scheduler_connector(monkeypatch, True, early=True)
+    old = seq_factory(_prompt(1), kv_transfer_params=p_params("old"))
+    old.block_table = new_block_table([0])
+    p.update_state_after_alloc(old)
+    replacement = seq_factory(_prompt(1), kv_transfer_params=p_params("new"))
+    replacement.id = old.id
+    p.note_scheduled_tokens({replacement.id: replacement}, [1])
+    assert not p._early_answer.sent
+    p.cancel_preadmission(old)
+    replacement.block_table = new_block_table([1])
+    p.update_state_after_alloc(replacement)
+    p.note_scheduled_tokens({old.id: old}, [1])
+    assert not p._early_answer.sent
+    p.note_scheduled_tokens({replacement.id: replacement}, [1])
+    assert p._early_answer.sent == ["new"] and not p._pending_early_answers
+
+
+def test_later_prefill_steps_do_not_iterate_the_batch(monkeypatch, seq_factory):
+    p = make_scheduler_connector(monkeypatch, True, early=True)
+    seq = seq_factory(_prompt(1), kv_transfer_params=p_params())
+    _allocate(p, seq, [0])
+
+    class UnreadBatch(dict):
+        def values(self):
+            raise AssertionError(
+                "An already answered batch must take the empty fast path"
+            )
+
+    p.note_scheduled_tokens(UnreadBatch({seq.id: seq}), [1])
+
+
+def test_unanswered_requests_share_room_until_resources_change(
+    monkeypatch, seq_factory
+):
+    """A refused queue of arbitrary prompt sizes must not revisit the heap
+    per entry; retiring the blocking registered request opens admission."""
+    p = make_scheduler_connector(monkeypatch, True, early=True, num_kvcache_blocks=4)
+    other = seq_factory(_prompt(4), kv_transfer_params=p_params("early-other"))
+    _register(p, other)
+    seqs = [
+        seq_factory(_prompt(n), kv_transfer_params=p_params(f"early-{n}"))
+        for n in (1, 2, 3)
+    ]
+    assert not p.admission_ready(seqs[0])
+    largest = p._largest_waiting_pages
+    calls = []
+
+    def observed_largest(exclude=None):
+        calls.append(exclude)
+        return largest(exclude)
+
+    monkeypatch.setattr(p, "_largest_waiting_pages", observed_largest)
+    for _ in range(4):
+        assert all(not p.admission_ready(s) for s in seqs)
+    assert not calls  # all use the already computed shared reservation
+    other.leave_reason = "aborted"
+    p.request_finished(other)
+    assert all(p.admission_ready(s) for s in seqs)
+    assert len(calls) == 1
+
+
+def test_reused_request_id_cannot_keep_a_stale_larger_heap_reservation(
+    monkeypatch, seq_factory
+):
+    p = make_scheduler_connector(monkeypatch, True, early=True, num_kvcache_blocks=3)
+    old = seq_factory(_prompt(3), kv_transfer_params=p_params("early-old"))
+    _register(p, old)
+    candidate = seq_factory(_prompt(2), kv_transfer_params=p_params("candidate"))
+    assert not p.admission_ready(candidate)
+    old.leave_reason = "aborted"
+    p.request_finished(old)
+    replacement = seq_factory(_prompt(1), kv_transfer_params=p_params("replacement"))
+    replacement.id = old.id
+    replacement.has_per_req_cache = True
+    _register(p, replacement)
+    _register(p, replacement)  # refresh does not double-charge a state slot
+    assert p._waiting_stateful == 1
+    assert p.admission_ready(candidate)  # 1 + 2 pages fits, old 3-page entry is stale
+    replacement.leave_reason = "aborted"
+    p.request_finished(replacement)
+    assert p._waiting_stateful == 0
 
 
 # ------------------------------------------- real P and D schedulers and workers
@@ -595,12 +896,29 @@ def test_p_prefills_before_d_arrives_and_d_receives_every_page(
         )
 
 
+def _relay(p, d, pairs, reverse=False, log=None):
+    """The router: each answer P sent since the last call reaches D (D admits
+    those that arrive together in reverse with `reverse`). D learns of a
+    request in no other way. `log` gets (transfer, P's pins) per answer."""
+    d_of = {ps.kv_transfer_params["transfer_id"]: ds for ps, ds in pairs}
+
+    def relay():
+        sent = p.kv_connector._early_answer.take()
+        if log is not None:
+            log.extend((t, dict(p.kv_connector._spec_pins)) for t in sent)
+        d.extend([d_of[t] for t in (reversed(sent) if reverse else sent)])
+
+    return relay
+
+
 @pytest.mark.parametrize("byte_limit", [False, True])
-def test_opposite_admission_order_progresses(monkeypatch, seq_factory, byte_limit):
-    """Copilot's / valar-cop's cycle: room for one prompt per side; P queues A
-    then B, D admits B then A. The rule keeps room for B while B is
-    registered, so P does not pin A before D: it follows D's order, both
-    finish, nothing is cancelled."""
+def test_one_prompt_of_room_answers_one_request_at_a_time(
+    monkeypatch, seq_factory, byte_limit
+):
+    """Copilot's / valar-cop's opposite-order cycle needed D to hold B while
+    P pinned A. Room for one prompt per side: P allocates A and answers it;
+    B stays unanswered (so D cannot reserve it) until D reached A and A's pin
+    dropped. Both finish, nothing is cancelled, both pools end whole."""
     from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
 
     p = _p_scheduler(monkeypatch, num_blocks=3)
@@ -611,15 +929,23 @@ def test_opposite_admission_order_progresses(monkeypatch, seq_factory, byte_limi
     pa, da = _pair(seq_factory, "early-a", list(range(10)))
     pb, db = _pair(seq_factory, "early-b", list(range(10)))
     p.extend([pa, pb])
-    d.extend([db, da])
     pw, _, _src, destinations = idle_producer()
     dw = decode_worker(destinations[0])
     _wire(pw, dw)
+    log = []
     finished, started = _drive(
-        p, d, pw, dw, monkeypatch, lambda f: len(f) == 2, rounds=60
+        p,
+        d,
+        pw,
+        dw,
+        monkeypatch,
+        lambda f: len(f) == 2,
+        watch=_relay(p, d, [(pa, da), (pb, db)], log=log),
     )
-    assert started == [pb.id, pa.id]
-    assert [s.id for s in finished] == [db.id, da.id]
+    assert [t for t, _ in log] == ["early-a", "early-b"]
+    assert str(pa.id) not in log[1][1], "B was answered while A still waited on D"
+    assert started == [pa.id, pb.id]
+    assert [s.id for s in finished] == [da.id, db.id]
     assert pw._notify_transfer_result.call_count == 2  # `_wire` asserts success
     assert p.block_manager.kv.num_free == 3
     assert d.block_manager.kv.num_free == d_blocks
@@ -628,46 +954,45 @@ def test_opposite_admission_order_progresses(monkeypatch, seq_factory, byte_limi
 
 def test_unequal_prompts_progress_without_an_abort(monkeypatch, seq_factory):
     """Copilot's unequal case, which #3773's 50% cap could only end in a
-    60 s stall and an abort: P has 6 pages, D 4; A takes 3, B 4; P queues A
-    then B, D admits B then A. 3 + 4 > 6, so A waits for D: P follows D's
-    order and both finish."""
+    60 s stall and an abort: P has 6 pages, D 4; A takes 3, B 4. 3 + 4 > 6,
+    so B is answered only once A no longer waits on D; both finish."""
     monkeypatch.setattr(mc, "PREFILL_LOOKUP_TIMEOUT", 0.05)
     p = _p_scheduler(monkeypatch, num_blocks=6)
     d = _d_scheduler(monkeypatch, num_blocks=4)
     pa, da = _pair(seq_factory, "early-a", _prompt(3))
     pb, db = _pair(seq_factory, "early-b", _prompt(4, 100))
     p.extend([pa, pb])
-    d.extend([db, da])
     pw, _, _src, destinations = idle_producer()
     dw = decode_worker(destinations[0])
     results = []
     _wire(pw, dw, results)
+    log = []
     finished, started = _drive(
         p,
         d,
         pw,
         dw,
         monkeypatch,
-        lambda f: db in f and (da in f or da.leave_reason == "aborted"),
+        lambda f: len(f) == 2,
+        watch=_relay(p, d, [(pa, da), (pb, db)], log=log),
     )
-    assert started == [pb.id, pa.id]
-    assert [s.id for s in finished] == [db.id, da.id]
+    assert [t for t, _ in log] == ["early-a", "early-b"]
+    assert str(pa.id) not in log[1][1]
+    assert started == [pa.id, pb.id]
+    assert [s.id for s in finished] == [da.id, db.id]
     assert sorted(results) == [("early-a", True), ("early-b", True)]
     assert p.block_manager.kv.num_free == 6 and d.block_manager.kv.num_free == 4
     assert not p.kv_connector._spec_pins
 
 
-def test_late_larger_request_reordered_by_d_ends_in_a_bounded_abort(
+def test_late_larger_request_is_answered_only_when_p_allocates_it(
     monkeypatch, seq_factory
 ):
-    """The rule's remaining gap, kept visible. A (3 pages) is the only
-    registered request, so P pins it before D. Only then does B (4 pages)
-    reach P, and D reserves B *ahead of* A (in production D got A's answer
-    first, so this needs D to reorder). P's 3 free pages cannot take B and
-    D's 4 pages hold B. The worker's lookup timeout (shortened here) cancels
-    A's source: B completes, D aborts A, both pools end empty."""
-    from atom.model_engine.sequence import SequenceStatus
-
+    """What used to be the rule's remaining gap. A (3 pages) is pinned before
+    D; only then does B (4 pages) reach P. At dispatch-time answers D could
+    reserve B ahead of A while P had no room for B, until the lookup timeout
+    aborted A. Now B is not answered while it cannot allocate, so D never
+    holds it early: A completes, then B, nothing is aborted."""
     monkeypatch.setattr(mc, "PREFILL_LOOKUP_TIMEOUT", 0.05)
     monkeypatch.setenv("ATOM_PD_FAILED_WRITE_HOLD_S", "0")
     p = _p_scheduler(monkeypatch, num_blocks=6)
@@ -679,13 +1004,15 @@ def test_late_larger_request_reordered_by_d_ends_in_a_bounded_abort(
     dw = decode_worker(destinations[0])
     results = []
     _wire(pw, dw, results)
+    log = []
+    relay = _relay(p, d, [(pa, da), (pb, db)], reverse=True, log=log)
     arrived = []
 
     def b_arrives_after_a_is_pinned():
         if not arrived and str(pa.id) in p.kv_connector._spec_pins:
             arrived.append(True)
             p.extend([pb])
-            d.extend([db, da])
+        relay()
 
     finished, started = _drive(
         p,
@@ -693,15 +1020,116 @@ def test_late_larger_request_reordered_by_d_ends_in_a_bounded_abort(
         pw,
         dw,
         monkeypatch,
-        lambda f: db in f and da.leave_reason == "aborted",
+        lambda f: len(f) == 2,
         watch=b_arrives_after_a_is_pinned,
     )
+    assert arrived and [t for t, _ in log] == ["early-a", "early-b"]
+    assert str(pa.id) not in log[1][1]
     assert started == [pa.id, pb.id]
-    assert db in finished and da.status == SequenceStatus.FINISHED
-    assert da.leave_reason == "aborted"
-    assert sorted(results) == [("early-a", False), ("early-b", True)]
+    assert {s.id for s in finished} == {da.id, db.id}
+    assert da.leave_reason != "aborted" and db.leave_reason != "aborted"
+    assert sorted(results) == [("early-a", True), ("early-b", True)]
     assert p.block_manager.kv.num_free == 6 and d.block_manager.kv.num_free == 4
     assert not p.kv_connector._spec_pins
+
+
+@pytest.mark.parametrize("pool", [3, 6])
+def test_legacy_router_chunked_requests_follow_d_without_deadlock(
+    monkeypatch, seq_factory, pool
+):
+    """Concurrent router-chunked mode already sent both legs; P waits for D
+    without answering the early-handoff channel, and follows D's order."""
+    p = _p_scheduler(monkeypatch, num_blocks=pool)
+    d = _d_scheduler(monkeypatch, num_blocks=3)
+    pa, da = _pair(seq_factory, "early-a", list(range(10)))
+    pb, db = _pair(seq_factory, "early-b", list(range(10)))
+    pa.kv_transfer_params.pop("pd_early_handoff")
+    pb.kv_transfer_params.pop("pd_early_handoff")
+    p.extend([pa, pb])
+    assert not p.kv_connector._early_answer.sent
+    d.extend([db, da])
+    pw, _, _src, destinations = idle_producer()
+    dw = decode_worker(destinations[0])
+    _wire(pw, dw)
+    finished, started = _drive(
+        p,
+        d,
+        pw,
+        dw,
+        monkeypatch,
+        lambda f: len(f) == 2,
+    )
+    assert started == [pb.id, pa.id]
+    assert {s.id for s in finished} == {da.id, db.id}
+    assert p.block_manager.kv.num_free == pool and d.block_manager.kv.num_free == 3
+    assert not p.deferred_free_blocks and not d.deferred_free_blocks
+
+
+def test_legacy_router_chunked_gate_can_idle_without_a_scheduling_pass(
+    monkeypatch, seq_factory
+):
+    """Concurrent mode already sent D its leg; P's idle gate registers the
+    transfer on arrival without emitting an early answer."""
+    p = _p_scheduler(monkeypatch)
+    seq = seq_factory(list(range(10)), kv_transfer_params=p_params(early=False))
+    p.extend([seq])
+    assert not p.kv_connector._early_answer.sent
+    assert not p.has_forward_work()  # blocked at the gate: the rank idles
+    _ack(p.kv_connector, seq)  # D reached P
+    assert p.has_forward_work()
+    assert not p.kv_connector._early_answer.sent
+
+
+def test_queued_requests_are_neither_answered_nor_timed(monkeypatch, seq_factory):
+    """The c1024 cold-start failure, on one rank: many early requests queue
+    behind P's own prefill. Only what P schedules is answered (and so
+    registered with the worker and timed); the queue makes D reserve nothing
+    and starts no clock, so however long it waits nothing expires. Each
+    request is answered exactly when P first allocates it."""
+    from atom.model_engine.scheduler import ScheduledBatchOutput
+    from atom.model_engine.sequence import SequenceStatus
+    from atom.sampling_params import SamplingParams
+
+    clock = [100.0]
+    monkeypatch.setattr(mc.time, "monotonic", lambda: clock[0])
+    p = _p_scheduler(monkeypatch, num_blocks=200)
+    conn = p.kv_connector
+    seqs = [
+        seq_factory(
+            _prompt(3, 100 * i),
+            sampling_params=SamplingParams(max_tokens=1),
+            kv_transfer_params=p_params(f"early-{i}"),
+        )
+        for i in range(24)
+    ]
+    p.extend(seqs)  # dispatched to this rank: nothing answered yet
+    assert conn._early_answer.sent == [] and not conn._chunked_waiting
+    assert not conn._pending_chunked_admissions
+    allocated = []
+    for _ in range(12):
+        out = p.schedule()
+        batch, scheduled = out
+        meta = batch.connector_meta_output
+        for seq in scheduled.values():
+            if seq.id not in allocated:
+                allocated.append(seq.id)
+        answered = set(conn._early_answer.sent)
+        sent = [s.id for s in seqs if s.kv_transfer_params["transfer_id"] in answered]
+        assert sent == allocated, "answered exactly the requests P allocated"
+        assert set(meta.chunked_admissions) <= set(allocated)
+        assert not conn._chunked_waiting  # nobody waits on D unallocated
+        clock[0] += conn._chunked_admission_timeout_s  # a long queue wait
+        p.postprocess(
+            list(scheduled.values()),
+            ScheduledBatchOutput(
+                list(scheduled), [(42,)] * len(scheduled), None, None, None
+            ),
+            batch=batch,
+        )
+    queued = [s for s in seqs if s.id not in allocated]
+    assert len(allocated) < len(seqs) and queued
+    assert all(s.status == SequenceStatus.WAITING for s in queued)
+    assert all(s.id not in conn._answered for s in queued)
 
 
 def test_d_never_arrives_for_a_finished_source(monkeypatch, seq_factory):
@@ -989,8 +1417,7 @@ def test_the_rule_counts_only_the_allocators_usable_pages(monkeypatch, seq_facto
     p = make_scheduler_connector(monkeypatch, True, early=True, num_kvcache_blocks=7)
     a = seq_factory(_prompt(3), kv_transfer_params=p_params("early-a"))
     b = seq_factory(_prompt(4, 100), kv_transfer_params=p_params("early-b"))
-    p.admission_ready(a)
-    p.admission_ready(b)
+    _register(p, b)
     assert p.admission_ready(a)  # 3 + 4 <= 7 before the allocator is known
     _bind(p, usable_pages=6, reserve_null_block=True)
     assert not p.admission_ready(a)  # 3 + 4 > 6 usable
@@ -1006,10 +1433,12 @@ def test_state_slots_keep_a_stateful_request_behind_the_gate(monkeypatch, seq_fa
     a = seq_factory(_prompt(3), kv_transfer_params=p_params("early-a"))
     b = seq_factory(_prompt(3, 100), kv_transfer_params=p_params("early-b"))
     a.has_per_req_cache = b.has_per_req_cache = True
-    p.admission_ready(a)
-    p.admission_ready(b)
-    assert not p.admission_ready(a)  # slots unknown before the bind: the gate
+    # Production binds before checking admission. B is a legacy D-first
+    # reservation; A is a new early request.
     _bind(p, usable_pages=6, state_slots=1)
+    _register(p, b)
+    assert not p._early_answer.sent
+    assert not p.admission_ready(a)
     assert not p.admission_ready(a)  # 1 + room for B's slot > 1
     assert not p.admission_ready(b)
     _ack(p, b)  # D reached B first: the opposite order
@@ -1024,36 +1453,44 @@ def test_state_slots_keep_a_stateful_request_behind_the_gate(monkeypatch, seq_fa
     e = seq_factory(_prompt(1, 400), kv_transfer_params=p_params("early-e"))
     for s in (c, d, e):
         s.has_per_req_cache = True
-        p2.admission_ready(s)
+    _register(p2, e)
     assert p2.admission_ready(c)  # 0 pinned + 1 + 1 <= 2
     _allocate(p2, c, [0])
     assert p2._spec_state_pins == {str(c.id)}
-    assert not p2.admission_ready(d)  # 1 pinned + 1 + room for E > 2
+    assert not p2.admission_ready(d)  # 1 pinned + 1 + room for legacy E > 2
     _ack(p2, c)
     assert not p2._spec_state_pins and p2.admission_ready(d)
 
 
-def test_stateful_requests_complete_when_d_reserves_the_other_first(
-    monkeypatch, seq_factory
-):
+def test_stateful_requests_complete_one_state_slot_at_a_time(monkeypatch, seq_factory):
     """The same case with real schedulers and workers: P has six pages and
-    one state slot, D room for one request and D reserves B first. Before the
-    fix A took P's only slot before D, B could not allocate, and both stalled
-    until the lookup timeout aborted A."""
+    one state slot, D room for one request. At dispatch-time answers D could
+    reserve B while A held P's only slot, and both stalled until the lookup
+    timeout aborted A. Now B is answered only once A's slot no longer waits
+    on D."""
     p = _p_scheduler_with_state_slots(monkeypatch, 6, 1)
     d = _d_scheduler(monkeypatch, num_blocks=3)
     pa, da = _pair(seq_factory, "early-a", _prompt(3))
     pb, db = _pair(seq_factory, "early-b", _prompt(3, 100))
     pa.has_per_req_cache = pb.has_per_req_cache = True
     p.extend([pa, pb])
-    d.extend([db, da])  # D reserves B first; A waits for D's room
     pw, _, _src, destinations = idle_producer()
     dw = decode_worker(destinations[0])
     results = []
     _wire(pw, dw, results)
-    finished, started = _drive(p, d, pw, dw, monkeypatch, lambda f: len(f) == 2)
+    log = []
+    finished, started = _drive(
+        p,
+        d,
+        pw,
+        dw,
+        monkeypatch,
+        lambda f: len(f) == 2,
+        watch=_relay(p, d, [(pa, da), (pb, db)], reverse=True, log=log),
+    )
+    assert [t for t, _ in log] == ["early-a", "early-b"]
     assert {s.id for s in finished} == {da.id, db.id}
-    assert started == [pb.id, pa.id]
+    assert started == [pa.id, pb.id]
     assert ("early-a", True) in results and ("early-b", True) in results
     assert p.block_manager.state.has_free(1)
     assert not p.deferred_free_blocks and not d.deferred_free_blocks
@@ -1087,7 +1524,27 @@ def _config(role="kv_producer", **kw):
     return cfg, sub
 
 
-def _engine(api, monkeypatch, *, rank=2, multinode=False, cfg=None):
+class _Listener:
+    """Stands in for `EarlyAnswerListener`: `answer()` is P's scheduler
+    connector saying it scheduled the request."""
+
+    def __init__(self):
+        self.waiting = {}
+
+    def expect(self, transfer_id, callback):
+        self.waiting[transfer_id] = callback
+
+    def forget(self, transfer_id):
+        self.waiting.pop(transfer_id, None)
+
+    def answer(self):
+        (transfer_id,) = self.waiting
+        self.waiting.pop(transfer_id)()
+
+
+def _engine(api, monkeypatch, *, rank=2, multinode=False, cfg=None, scheduled=True):
+    """`scheduled`: P's scheduler schedules the request as soon as it is
+    submitted; otherwise it waits in P's queue until `calls.schedule()`."""
     seq = SimpleNamespace(
         id=11,
         prompt_token_ids=[1, 2, 3],
@@ -1095,7 +1552,10 @@ def _engine(api, monkeypatch, *, rank=2, multinode=False, cfg=None):
         max_tokens=1,
         pd_routed_dp_rank=None,
     )
-    calls = SimpleNamespace(aborted=[], params=None, callback=None)
+    listener = _Listener()
+    monkeypatch.setattr(api, "_early_answer_listener", [listener])
+    calls = SimpleNamespace(aborted=[], params=None, callback=None, listener=listener)
+    calls.schedule = listener.answer
 
     def preprocess(_prompt, _sampling, stream_callback=None, **kw):
         calls.params = kw["kv_transfer_params"]
@@ -1108,6 +1568,8 @@ def _engine(api, monkeypatch, *, rank=2, multinode=False, cfg=None):
         def add_request(self, seqs):
             if rank is not None:
                 seqs[0].pd_routed_dp_rank = rank
+            if scheduled and listener.waiting:
+                listener.answer()
 
         def abort_request(self, seq_id):
             calls.aborted.append(seq_id)
@@ -1181,7 +1643,7 @@ def test_flag_on_with_an_incompatible_d_keeps_the_legacy_relay(monkeypatch, api)
 
 def test_flag_on_with_a_compatible_pair_answers_early(monkeypatch, api):
     """ATOM_PD_EARLY_HANDOFF=1: a compatible D declares it can receive,
-    the router asks, and P answers at dispatch with chunked metadata."""
+    the router asks, and P answers early with chunked metadata."""
     monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "1")
     d_cfg, _ = _config("kv_consumer", tp=8)
     _engine(api, monkeypatch, cfg=d_cfg)
@@ -1325,12 +1787,12 @@ async def _body_lines(response):
     return lines
 
 
-def test_p_answers_at_dispatch_and_ends_the_body_when_the_prefill_ends(
+def test_p_answers_when_scheduled_and_ends_the_body_when_the_prefill_ends(
     monkeypatch, api
 ):
-    """Line 1 leaves at dispatch with the chunked metadata; line 2 only once
-    the engine finished the prefill. A router reading the body to its end
-    therefore holds P's load for the whole prefill."""
+    """Line 1 leaves once P schedules the request, with the chunked metadata;
+    line 2 only once the engine finished the prefill. A router reading the
+    body to its end therefore holds P's load for the whole prefill."""
     monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "1")
     _, calls = _engine(api, monkeypatch)
 
@@ -1419,6 +1881,98 @@ def test_router_hanging_up_aborts_the_prefill(monkeypatch, api):
     assert calls.aborted == [11]
 
 
+def test_no_answer_while_the_request_waits_in_ps_queue(monkeypatch, api):
+    """Dispatched but still queued on P: no line 1 (so D reserves nothing).
+    P schedules it: line 1 leaves; line 2 still waits for the prefill's end."""
+    monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "1")
+    seq, calls = _engine(api, monkeypatch, scheduled=False)
+
+    async def go():
+        gen = _generate(api, dict(ROUTER_ASKS))
+        first = asyncio.ensure_future(gen.__anext__())
+        await asyncio.sleep(0.05)
+        assert seq.pd_routed_dp_rank == 2, "dispatched to its DP rank"
+        assert not first.done(), "no answer before P schedules the request"
+        (tid,) = calls.listener.waiting
+        assert tid == calls.params["transfer_id"]
+        calls.schedule()
+        out = await first
+        assert out["kv_transfer_output_meta_info"]["transfer_id"] == tid
+        assert out["kv_transfer_output_meta_info"]["dp_rank"] == 2
+        assert not calls.listener.waiting
+        it = api._nonstream_response({"x": 1}, out).body_iterator
+        await it.__anext__()
+        line2 = asyncio.ensure_future(it.__anext__())
+        await asyncio.sleep(0.02)
+        assert not line2.done()
+        _finished(calls)
+        assert json.loads(await line2)[api.EARLY_HANDOFF_DONE_KEY]["ok"] is True
+
+    asyncio.run(go())
+    assert calls.aborted == []
+
+
+@pytest.mark.parametrize("reason", ["aborted", "unschedulable: too long"])
+def test_a_request_ending_unscheduled_fails(monkeypatch, api, reason):
+    """Ended before P scheduled it (aborted, rejected): it was never
+    prefilled, so the router gets an error, not line 1."""
+    monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "1")
+    _, calls = _engine(api, monkeypatch, scheduled=False)
+
+    async def go():
+        gen = _generate(api, dict(ROUTER_ASKS))
+        first = asyncio.ensure_future(gen.__anext__())
+        await asyncio.sleep(0.01)
+        _finished(calls, reason=reason)
+        with pytest.raises(RuntimeError, match="before it was scheduled"):
+            await first
+
+    asyncio.run(go())
+    assert calls.aborted == []  # it already ended
+    assert 11 not in api.engine.io_processor.requests
+    assert not calls.listener.waiting
+
+
+def test_a_prefill_ending_before_its_notice_is_still_answered(monkeypatch, api):
+    """P's notice and the engine's output travel on different sockets: a
+    prefill that already handed its KV off was scheduled, so P answers, and
+    line 2 follows at once."""
+    monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "1")
+    _, calls = _engine(api, monkeypatch, scheduled=False)
+
+    async def go():
+        gen = _generate(api, dict(ROUTER_ASKS))
+        first = asyncio.ensure_future(gen.__anext__())
+        await asyncio.sleep(0.01)
+        _finished(calls)
+        out = await first
+        assert out["kv_transfer_output_meta_info"]["chunked_transfer"] is True
+        lines = await _body_lines(api._nonstream_response({"x": 1}, out))
+        assert json.loads(lines[1])[api.EARLY_HANDOFF_DONE_KEY]["ok"] is True
+
+    asyncio.run(go())
+    assert calls.aborted == [] and not calls.listener.waiting
+
+
+def test_router_leaving_before_the_answer_aborts(monkeypatch, api):
+    monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "1")
+    _, calls = _engine(api, monkeypatch, scheduled=False)
+
+    async def go():
+        gen = _generate(api, dict(ROUTER_ASKS))
+        first = asyncio.ensure_future(gen.__anext__())
+        await asyncio.sleep(0.02)
+        assert not first.done()
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+
+    asyncio.run(go())
+    assert calls.aborted == [11]
+    assert 11 not in api.engine.io_processor.requests
+    assert not calls.listener.waiting
+
+
 def test_legacy_answer_is_plain_json(monkeypatch, api):
     monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "1")
     _engine(api, monkeypatch)
@@ -1438,6 +1992,7 @@ def test_p_fails_closed_without_a_rank(monkeypatch, api):
         asyncio.run(go())
     assert calls.aborted == [11]
     assert 11 not in api.engine.io_processor.requests
+    assert not calls.listener.waiting
 
 
 def test_early_answer_carries_the_pp_size(monkeypatch, api):

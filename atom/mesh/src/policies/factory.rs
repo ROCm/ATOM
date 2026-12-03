@@ -74,13 +74,21 @@ impl PolicyFactory {
                 scope,
             ));
         }
-        Self::wrap(affinity, Self::create_from_config(config), scope)
+        // Soft mode moves a session only under cache_aware, which balances load.
+        let moves_sessions = matches!(config, PolicyConfig::CacheAware { .. });
+        Self::wrap(
+            affinity,
+            Self::create_from_config(config),
+            scope,
+            moves_sessions,
+        )
     }
 
     fn wrap(
         affinity: &SessionAffinityConfig,
         bare: Arc<dyn LoadBalancingPolicy>,
         scope: SessionAffinityScope,
+        moves_sessions: bool,
     ) -> Arc<dyn LoadBalancingPolicy> {
         if !affinity.wraps(scope.pool()) {
             return bare;
@@ -89,6 +97,7 @@ impl PolicyFactory {
             affinity.clone(),
             bare,
             scope,
+            moves_sessions,
         ))
     }
 
@@ -111,13 +120,23 @@ impl PolicyFactory {
         name: &str,
         affinity: &SessionAffinityConfig,
     ) -> Option<Arc<dyn LoadBalancingPolicy>> {
-        match name.to_lowercase().as_str() {
+        let name = name.to_lowercase();
+        match name.as_str() {
             "dp_sticky" | "dpsticky" => Some(Arc::new(SessionAffinityPolicy::dp_sticky_scoped(
                 dp_sticky_affinity(affinity),
                 SessionAffinityScope::Regular,
             ))),
-            _ => Self::create_by_name(name)
-                .map(|bare| Self::wrap(affinity, bare, SessionAffinityScope::Regular)),
+            _ => {
+                let moves_sessions = matches!(name.as_str(), "cache_aware" | "cacheaware");
+                Self::create_by_name(&name).map(|bare| {
+                    Self::wrap(
+                        affinity,
+                        bare,
+                        SessionAffinityScope::Regular,
+                        moves_sessions,
+                    )
+                })
+            }
         }
     }
 }

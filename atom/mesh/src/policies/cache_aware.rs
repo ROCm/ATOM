@@ -571,9 +571,17 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         self.kv_events.get().is_some()
     }
 
-    /// Under soft affinity, moves a session off a worker over the balance thresholds.
-    fn overrides_session_affinity(&self) -> bool {
-        true
+    fn init_workers(&self, workers: &[Arc<dyn Worker>]) {
+        CacheAwarePolicy::init_workers(self, workers);
+    }
+
+    fn remove_worker(&self, worker_url: &str) {
+        self.remove_worker_by_url(worker_url);
+    }
+
+    #[allow(private_interfaces)]
+    fn set_kv_events(&self, provider: Arc<dyn PrefixMatchProvider>) {
+        CacheAwarePolicy::set_kv_events(self, provider);
     }
 
     /// A pinned turn grows the session's prefix on its worker; the tree learns it

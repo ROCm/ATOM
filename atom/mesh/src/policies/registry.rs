@@ -9,10 +9,7 @@ use tracing::{debug, info, warn};
 /// When the first worker of a new model is added, it determines the policy for that model.
 /// All subsequent workers of the same model use the established policy.
 /// When the last worker of a model is removed, the policy mapping is cleaned up.
-use super::{
-    session_affinity::{downcast_policy, SessionAffinityScope},
-    AgenticPolicy, CacheAwarePolicy, LoadBalancingPolicy, PolicyFactory,
-};
+use super::{session_affinity::SessionAffinityScope, LoadBalancingPolicy, PolicyFactory};
 use crate::{
     config::{PolicyConfig, SessionAffinityConfig},
     core::{Worker, WorkerRegistry, WorkerType},
@@ -46,15 +43,6 @@ pub struct PolicyRegistry {
 
     /// The KV event index, for cache-aware policies (set once at startup)
     kv_events: Arc<OnceLock<Arc<dyn PrefixMatchProvider>>>,
-}
-
-/// Drops `worker_url` from the trees of a policy that keeps them.
-fn forget_worker(policy: &Arc<dyn LoadBalancingPolicy>, worker_url: &str) {
-    if let Some(cache_aware) = downcast_policy::<CacheAwarePolicy>(policy.as_ref()) {
-        cache_aware.remove_worker_by_url(worker_url);
-    } else if let Some(agentic) = downcast_policy::<AgenticPolicy>(policy.as_ref()) {
-        agentic.remove_worker_by_url(worker_url);
-    }
 }
 
 impl PolicyRegistry {
@@ -104,11 +92,7 @@ impl PolicyRegistry {
         let Some(provider) = self.kv_events.get() else {
             return;
         };
-        if let Some(cache_aware) = downcast_policy::<CacheAwarePolicy>(policy.as_ref()) {
-            cache_aware.set_kv_events(provider.clone());
-        } else if let Some(agentic) = downcast_policy::<AgenticPolicy>(policy.as_ref()) {
-            agentic.set_kv_events(provider.clone());
-        }
+        policy.set_kv_events(provider.clone());
     }
 
     /// Called when a worker is added
@@ -365,14 +349,12 @@ impl PolicyRegistry {
         // Get the policy for this model
         if let Some(policy) = self.get_policy(model_id) {
             if policy.name() == "cache_aware" {
-                if let Some(cache_aware) = downcast_policy::<CacheAwarePolicy>(policy.as_ref()) {
-                    debug!(
-                        "Initializing cache-aware policy with {} workers for model {}",
-                        workers.len(),
-                        model_id
-                    );
-                    cache_aware.init_workers(workers);
-                }
+                debug!(
+                    "Initializing cache-aware policy with {} workers for model {}",
+                    workers.len(),
+                    model_id
+                );
+                policy.init_workers(workers);
             }
         }
     }
@@ -381,13 +363,13 @@ impl PolicyRegistry {
     /// This should be called when a worker is being removed
     pub fn remove_worker_from_trees(&self, model_id: &str, worker_url: &str) {
         if let Some(policy) = self.get_policy(model_id) {
-            forget_worker(&policy, worker_url);
+            policy.remove_worker(worker_url);
         }
         // PD mode keeps separate prefill/decode policy instances with their own
         // trees. Skipping them leaves a removed worker as a live tenant, so the
         // next matching prefix routes to a worker that no longer exists.
         for (_, policy) in self.pd_policies() {
-            forget_worker(policy, worker_url);
+            policy.remove_worker(worker_url);
         }
     }
 
@@ -396,9 +378,9 @@ impl PolicyRegistry {
     /// policies after registration starts, and seeds them then.
     pub fn init_pd_cache_aware_policies(&self, worker_registry: &WorkerRegistry) {
         for (pool, policy) in self.pd_policies() {
-            let Some(cache_aware) = downcast_policy::<CacheAwarePolicy>(policy.as_ref()) else {
+            if policy.name() != "cache_aware" {
                 continue;
-            };
+            }
             let workers = match pool {
                 WorkerType::Prefill { .. } => worker_registry.get_prefill_workers(),
                 _ => worker_registry.get_by_type(&pool),
@@ -414,7 +396,7 @@ impl PolicyRegistry {
                 pool.as_str(),
                 workers.len()
             );
-            cache_aware.init_workers(&workers);
+            policy.init_workers(&workers);
         }
     }
 }
@@ -632,7 +614,7 @@ mod tests {
         assert_eq!(policy.name(), "round_robin"); // Falls back to default
     }
 
-    use crate::policies::CacheAwareConfig;
+    use crate::policies::{AgenticPolicy, CacheAwareConfig, CacheAwarePolicy};
 
     #[derive(Debug)]
     struct NoHits;

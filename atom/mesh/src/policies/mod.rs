@@ -143,12 +143,6 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         // Default: no-op for policies that do not track sessions
     }
 
-    /// Whether the session layer reports the session result (`new`, `rebind`,
-    /// `expired`) as this policy's branch when it places a session.
-    fn reports_session_result(&self) -> bool {
-        false
-    }
-
     /// Get policy name for metrics and debugging
     fn name(&self) -> &'static str;
 
@@ -167,11 +161,17 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         false
     }
 
-    /// Soft affinity may move this session when the returned value is true.
-    /// Existing policies keep the bound worker, matching a hard pin.
-    fn overrides_session_affinity(&self) -> bool {
-        false
-    }
+    /// Seeds the policy's trees with already registered workers. Policies
+    /// without trees ignore it.
+    fn init_workers(&self, _workers: &[Arc<dyn Worker>]) {}
+
+    /// Drops a removed worker from the policy's trees, if it keeps any.
+    fn remove_worker(&self, _worker_url: &str) {}
+
+    /// Hands the policy the KV event index, if it routes by cached prefixes.
+    /// The index is crate-internal, as is every policy that reads it.
+    #[allow(private_interfaces)]
+    fn set_kv_events(&self, _provider: Arc<dyn crate::kv_index::PrefixMatchProvider>) {}
 
     /// Update worker load information
     ///
@@ -218,7 +218,7 @@ pub(crate) fn get_healthy_worker_indices(workers: &[Arc<dyn Worker>]) -> Vec<usi
     workers
         .iter()
         .enumerate()
-        .filter(|(_, w)| w.is_healthy() && w.circuit_breaker().can_execute())
+        .filter(|(_, w)| w.is_available())
         .map(|(idx, _)| idx)
         .collect()
 }

@@ -337,6 +337,15 @@ impl LoadBalancingPolicy for AgenticPolicy {
         true
     }
 
+    fn remove_worker(&self, worker_url: &str) {
+        self.remove_worker_by_url(worker_url);
+    }
+
+    #[allow(private_interfaces)]
+    fn set_kv_events(&self, provider: Arc<dyn PrefixMatchProvider>) {
+        AgenticPolicy::set_kv_events(self, provider);
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

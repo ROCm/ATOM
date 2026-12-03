@@ -38,6 +38,7 @@ from atom.model_ops.deepseek_v41.candidate_table import candidate_block_table
 from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
 from atom.model_ops.deepseek_v41.mhc import SinglePassHCState, initial_pre_mix
 from atom.model_ops.embed_head import VocabParallelEmbedding
+from atom.model_ops.eplb import add_eplb_commit_listener
 from atom.model_ops.peer_embedding import shared_peer_embedding
 from atom.model_ops.v4_kernels.paged_decode import LOG2E
 from atom.model_ops.verify_ids import IdVerifiers
@@ -56,6 +57,7 @@ from atom.models.deepseek_v41.mono.compress_launch import MonoCompressor
 from atom.models.deepseek_v41.mono.config import MAX_MOE_ROWS, MAX_ROWS
 from atom.models.deepseek_v41.mono.draft_ctx_launch import MonoDraftContext
 from atom.models.deepseek_v41.mono.engram_launch import MonoEngram
+from atom.models.deepseek_v41.mono.eplb_gate import bind_eplb_gates
 from atom.models.deepseek_v41.mono.head_launch import bind_lm_head
 from atom.models.deepseek_v41.mono.kernels import attn_post as k2a
 from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
@@ -278,6 +280,9 @@ class V41MonoDecodeRunner:
             get_current_atom_config().index_cache_layout if index_fp4 else "fp8"
         )
         self._bind_agreed(lambda: self._bind(model, drafter))
+        if self._eplb_follow is not None:
+            # every rank serves: a refused bind leaves no listener behind
+            add_eplb_commit_listener(self._eplb_follow)
 
     def _bind_agreed(self, bind) -> None:
         """``bind()`` on every rank, then, once every rank agreed it did, the
@@ -344,7 +349,9 @@ class V41MonoDecodeRunner:
     def _bind(self, model, drafter) -> None:
         self.model = model
         self._bind_rank()
-        self.layers = bind_model(model, self.dims, self.moe_tp)
+        self.layers, self._eplb_follow = bind_eplb_gates(
+            bind_model(model, self.dims, self.moe_tp)
+        )
         # without a drafter no layer taps its residual
         self.aux = (
             AuxTaps((), ())
