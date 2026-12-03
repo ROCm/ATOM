@@ -184,38 +184,52 @@ tests from `recipes/Qwen3.8-DFlash2.md`.
 
 ## Opt-in real TP4 lifecycle validation
 
-The real integration test starts the pinned vLLM server with ATOM's plugin;
-vLLM's internal launcher owns the four TP workers. It runs two long-context
-requests so one process crosses strict five-tap target capture, draft context
-KV, proposal, target verify, rejection/commit, prefix restore, and the next
-decode step. The eight forced runs validate accepted-draft counts 0 through 7;
-the final `real` run checks the natural proposal path without setting a floor.
-This validation does not publish an acceptance result.
+The real integration test starts fresh target-only and DFlash vLLM servers with
+ATOM's plugin for every runtime width, private draft-KV dtype, and forced
+accepted count. It validates the exact five taps, target-only greedy token and logprob
+parity, next-step state parity at the same committed prefix, KDA
+recurrent state, MLA pages, k-pool index/tail state, proposal KV, rejection and
+relocation, and prefix restoration. Forced runs use the test-only
+target-preserving rejection launcher, so forcing the accepted length never
+changes committed target tokens.
+
+The final `real` cell for each width and dtype uses natural proposals and
+records metrics only for diagnostics. This is a deployment gate, not a measured result;
+it sets no acceptance floor and updates no published baseline.
+
+vLLM owns the TP4 workers; do not wrap this test in an outer `torchrun`, which
+would create four independent TP4 servers. Use a four-GPU host directly or the
+`srun` allocation below.
 
 Set `TARGET_MODEL` and `DFLASH_MODEL` to mounted local paths when deployment
 nodes cannot access Hugging Face directly:
 
 ```bash
-srun --gres=gpu:gfx950-mi355x:4 --cpus-per-task=32 --mem=0 --time=12:00:00 \
+srun --gres=gpu:gfx950-mi355x:4 --cpus-per-task=32 --mem=0 --time=24:00:00 \
   bash -lc '
     set -euo pipefail
-    for accepted in 0 1 2 3 4 5 6 7 real; do
-      ATOM_RUN_GLM53_DFLASH2_TP4_INTEGRATION=1 \
-      ATOM_GLM53_TARGET_MODEL="${TARGET_MODEL}" \
-      ATOM_GLM53_DFLASH2_MODEL="${DFLASH_MODEL}" \
-      ATOM_GLM53_DFLASH2_ACCEPTED_DRAFTS="${accepted}" \
-      ATOM_GLM53_DFLASH2_TIMEOUT=1800 \
-      python -m pytest -q -s \
-        tests/plugin/test_vllm_glm53_dflash2_tp4_integration.py
+    for draft_kv in bf16 fp8; do
+      for width in 1 3 7; do
+        for accepted in $(seq 0 "${width}") real; do
+          ATOM_RUN_GLM53_DFLASH2_TP4_INTEGRATION=1 \
+          ATOM_GLM53_TARGET_MODEL="${TARGET_MODEL}" \
+          ATOM_GLM53_DFLASH2_MODEL="${DFLASH_MODEL}" \
+          ATOM_GLM53_DFLASH2_WIDTH="${width}" \
+          ATOM_GLM53_DFLASH2_DRAFT_KV_DTYPE="${draft_kv}" \
+          ATOM_GLM53_DFLASH2_ACCEPTED_DRAFTS="${accepted}" \
+          ATOM_GLM53_DFLASH2_TIMEOUT=2400 \
+          python -m pytest -q -s \
+            tests/plugin/test_vllm_glm53_dflash2_tp4_integration.py
+        done
+      done
     done
   '
 ```
 
-Each forced run uses a fresh server because synthetic acceptance is a startup
-contract. Keep every generated server log. A successful run asserts five taps
-`[5,14,24,33,42]`, concatenated width 20480, long-context pooled selection,
-nonzero proposal/verify steps, exact forced per-position settlement, and a
-second request after rejection or full acceptance.
+The 34 cells each start fresh servers because forced acceptance and draft KV
+dtype are startup contracts. Keep every log. Startup must report
+`DFlash2 private KV bound` with profile `glm53_flash`, five layers, and the
+requested exact dtype; same-itemsize substitutes are rejected by focused tests.
 
 ## Refused combinations
 

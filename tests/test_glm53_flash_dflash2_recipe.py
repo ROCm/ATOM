@@ -79,7 +79,15 @@ def test_recipe_runs_opt_in_tp4_lifecycle_through_gpu_launcher():
     assert "ATOM_RUN_GLM53_DFLASH2_TP4_INTEGRATION=1" in text
     assert 'ATOM_GLM53_TARGET_MODEL="${TARGET_MODEL}"' in text
     assert 'ATOM_GLM53_DFLASH2_MODEL="${DFLASH_MODEL}"' in text
-    assert "ATOM_GLM53_DFLASH2_ACCEPTED_DRAFTS" in text
-    assert "for accepted in 0 1 2 3 4 5 6 7 real" in text
+    assert "for draft_kv in bf16 fp8" in text
+    assert "for width in 1 3 7" in text
+    assert 'for accepted in $(seq 0 "${width}") real' in text
+    assert 'ATOM_GLM53_DFLASH2_WIDTH="${width}"' in text
+    assert 'ATOM_GLM53_DFLASH2_DRAFT_KV_DTYPE="${draft_kv}"' in text
+    assert 'ATOM_GLM53_DFLASH2_ACCEPTED_DRAFTS="${accepted}"' in text
     assert "srun --gres=gpu:gfx950-mi355x:4" in text
-    assert "does not publish an acceptance result" in text
+    assert "deployment gate, not a measured result" in text
+    assert "vLLM owns the TP4 workers" in text
+    assert "target-only" in text
+    assert "greedy token and logprob" in text
+    assert "five taps" in text
