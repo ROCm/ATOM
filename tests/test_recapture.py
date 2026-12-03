@@ -189,7 +189,9 @@ def test_an_engine_whose_ranks_all_recorded_their_graphs_reports_the_slowest():
     assert not engine._kv_pool_released, "the pool was never released"
 
 
-def test_the_prefix_index_is_dropped_after_a_capture_and_not_after_a_refusal(monkeypatch):
+def test_the_prefix_index_is_dropped_after_a_capture_and_not_after_a_refusal(
+    monkeypatch,
+):
     # The capture may have zeroed the KV pool the index says is cached.
     sched, _ = _running(1)
     cleared = []
