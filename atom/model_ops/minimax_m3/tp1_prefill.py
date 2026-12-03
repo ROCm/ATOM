@@ -28,6 +28,7 @@ Every op is an opaque custom op: the model runs under torch.compile even with
 """
 
 import functools
+import importlib
 import logging
 
 import torch
@@ -145,22 +146,35 @@ def scale_rows(m: int) -> int:
     return (m + 255) // 256 * 256
 
 
-def shuffle_scale_w4(scale: torch.Tensor) -> torch.Tensor:
-    """Row-major e8m0 [rows, K/32] -> the 1-D shuffle_scale_w4 layout over rows
-    padded to 256 with 127, which the 8-wave GEMM loads straight into VGPRs."""
-    rows, gpr = scale.shape
-    u = scale.contiguous().view(torch.uint8)
-    if scale_rows(rows) != rows:
-        u = torch.cat([u, u.new_full((scale_rows(rows) - rows, gpr), 127)])
-    u = u.view(-1, 2, 16, gpr // 8, 2, 4).permute(0, 3, 5, 2, 4, 1)
-    return u.contiguous().view(-1).view(_E8M0)
-
-
 def want_w4_scales(*linears) -> None:
-    """Have these linears keep a `shuffle_scale_w4` copy of their weight scales
-    from load on (``weight_scale_w4``, N x K/32 bytes each)."""
+    """Have these linears keep a copy of their weight scales in aiter's
+    ``shuffle_scale`` layout from load on (``weight_scale_w4``, N x K/32 bytes
+    each), which the 8-wave GEMM loads straight into VGPRs."""
     for linear in linears:
         linear.mxfp8_w4_scales = True
+
+
+_PSC_MODULE = "aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave"
+
+
+@functools.cache
+def _psc_kernel_fixed() -> bool:
+    """Whether aiter's 8-wave MXFP8 GEMM reads the preshuffled scales of a
+    partial last 32-row group correctly (ROCm/aiter#9040, which sets
+    ``PRESHUFFLED_SCALE_PARTIAL_ROWS``); without it a ragged M gets wrong rows.
+    Logs once when it does not."""
+    try:
+        mod = importlib.import_module(_PSC_MODULE)
+    except ImportError:
+        mod = None
+    fixed = bool(getattr(mod, "PRESHUFFLED_SCALE_PARTIAL_ROWS", False))
+    if not fixed:
+        logger.warning(
+            "MiniMax-M3 TP1 prefill: MXFP8 GEMMs take row-major scales; the "
+            "preshuffled-scale 8-wave path needs an aiter with "
+            f"{_PSC_MODULE}.PRESHUFFLED_SCALE_PARTIAL_ROWS (ROCm/aiter#9040)"
+        )
+    return fixed
 
 
 @functools.lru_cache(maxsize=8192)
@@ -179,8 +193,13 @@ def _psc_row(m: int, n: int, k: int) -> tuple[int, int] | None:
 
 def psc_layout(m: int, n: int, k: int) -> bool:
     """Whether an [m, k] activation for an n-row MXFP8 weight carries its scales
-    in the shuffle_scale_w4 layout rather than row-major."""
-    return m >= _PSC_MIN_M and k % 256 == 0 and _psc_row(m, n, k) is not None
+    in aiter's ``shuffle_scale`` layout rather than row-major."""
+    return (
+        m >= _PSC_MIN_M
+        and k % 256 == 0
+        and _psc_kernel_fixed()
+        and _psc_row(m, n, k) is not None
+    )
 
 
 def _empty_mxfp8(m: int, k: int, device) -> tuple[torch.Tensor, torch.Tensor]:

@@ -8,6 +8,7 @@ where the model imports; on a gfx950 GPU with the selected ops (ATOM's Triton
 build by default), each op against the generic path it replaces, byte for byte."""
 
 import logging
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -173,7 +174,8 @@ def test_fake_impls_give_the_real_shapes():
 
 
 def _w4_index(rows: int, k: int) -> torch.Tensor:
-    """Byte position of scale (row, group) in shuffle_scale_w4, from the 8-wave
+    """Byte position of scale (row, group) in aiter's ``shuffle_scale`` (the
+    w4 layout), from the 8-wave
     GEMM reader's formula (aiter ScalePreshuffledS2R)."""
     r = torch.arange(rows).view(-1, 1)
     g = torch.arange(k // 32).view(1, -1)
@@ -187,9 +189,11 @@ def _w4_index(rows: int, k: int) -> torch.Tensor:
 
 
 @pytest.mark.parametrize("rows,k", [(1, 3072), (37, 6144), (256, 8192), (1000, 12288)])
-def test_shuffle_scale_w4_follows_the_reader_formula(rows, k):
+def test_aiter_shuffle_scale_follows_the_reader_formula(rows, k):
+    """The weight scales' w4 copy (linear.py: aiter's ``shuffle_scale``)."""
+    shuffle_scale = pytest.importorskip("aiter.ops.shuffle").shuffle_scale
     scale = torch.randint(0, 255, (rows, k // 32), dtype=torch.uint8)
-    w4 = T.shuffle_scale_w4(scale.view(torch.float8_e8m0fnu)).view(torch.uint8)
+    w4 = shuffle_scale(scale.view(torch.float8_e8m0fnu)).view(-1).view(torch.uint8)
     assert w4.numel() == T.scale_rows(rows) * k // 32
     assert torch.equal(w4[_w4_index(rows, k).view(-1)], scale.view(-1))
     # rows past `rows` (up to the 256 padding) read the neutral exponent 127
@@ -205,12 +209,37 @@ def test_scale_rows_pad_to_256(m, want):
 
 def test_psc_layout_needs_an_unsplit_8wave_row_1024_rows_and_k_256(monkeypatch):
     rows = {(8192, 9856, 6144): (1, 4), (1000, 9856, 6144): (2, 8)}
+    monkeypatch.setattr(T, "_psc_kernel_fixed", lambda: True)
     monkeypatch.setattr(T, "_psc_row", lambda m, n, k: rows.get((m, n, k)))
     assert T.psc_layout(8192, 9856, 6144)
     assert not T.psc_layout(8192, 6144, 6144)  # no unsplit 8-wave row
     assert not T.psc_layout(1000, 9856, 6144)  # below 1024 rows
     rows[(8192, 9856, 6000)] = (1, 4)
     assert not T.psc_layout(8192, 9856, 6000)  # K not a multiple of 256
+
+
+@pytest.mark.parametrize("marker", [True, None])
+def test_psc_layout_needs_aiter_marking_the_partial_row_scale_fix(
+    monkeypatch, caplog, marker
+):
+    """Preshuffled scales only with an 8-wave GEMM that flags ROCm/aiter#9040
+    (``PRESHUFFLED_SCALE_PARTIAL_ROWS``); otherwise row-major, logged once."""
+    mod = (
+        None if marker is None else SimpleNamespace(PRESHUFFLED_SCALE_PARTIAL_ROWS=True)
+    )
+    monkeypatch.setitem(sys.modules, T._PSC_MODULE, mod)  # None: ImportError
+    monkeypatch.setattr(T, "_psc_row", lambda m, n, k: (1, 4))
+    T._psc_kernel_fixed.cache_clear()
+    try:
+        with caplog.at_level(logging.WARNING, logger="atom"):
+            for m in (8192, 3001):
+                assert T.psc_layout(m, 9856, 6144) is bool(marker)
+    finally:
+        T._psc_kernel_fixed.cache_clear()
+    logged = [
+        r for r in caplog.records if "PRESHUFFLED_SCALE_PARTIAL_ROWS" in r.message
+    ]
+    assert len(logged) == (0 if marker else 1)
 
 
 @pytest.fixture(scope="module")
@@ -535,7 +564,11 @@ def test_triton_mx8_quant_w4_equals_quantize_fp8_shuffled(dev, m):
 def _mxfp8_weight(n, k, seed, dev):
     """A preshuffled MXFP8 1x32 weight as LinearBase holds it: (weight, the
     GEMM's weight scale, its shuffle_scale_w4 copy)."""
-    from aiter.ops.shuffle import shuffle_mxfp8_bpreshuffle_scale, shuffle_weight
+    from aiter.ops.shuffle import (
+        shuffle_mxfp8_bpreshuffle_scale,
+        shuffle_scale,
+        shuffle_weight,
+    )
 
     g = torch.Generator(device=dev).manual_seed(seed)
     w = (torch.randn(n, k, device=dev, generator=g) * 0.5).to(_FP8)
@@ -544,7 +577,7 @@ def _mxfp8_weight(n, k, seed, dev):
     return (
         shuffle_weight(w, layout=(16, 16)),
         shuffle_mxfp8_bpreshuffle_scale(ws),
-        T.shuffle_scale_w4(ws),
+        shuffle_scale(ws).view(-1),
     )
 
 
