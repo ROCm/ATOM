@@ -2679,7 +2679,8 @@ class BlockManager:
                 _make_block_stored(
                     store_run_hashes,
                     # The run's blocks are consecutive in the seq: one slice
-                    # of its token array, which the event encoder packs whole.
+                    # of its token array, which `event_encoder` writes (packed
+                    # from `_PACK_MIN_TOKENS` tokens on).
                     seq.token_ids[start * hbs : end * hbs],
                     store_run_parent,
                     hbs,
