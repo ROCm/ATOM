@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+// Copyright (c) 2026 ATOM Project Contributors
+//! A `GenerationPayload` as ATOM's GenerateRequest: the sampling fields ATOM's
+//! HTTP routes read, stop strings as token id sequences, the worker's DP rank and
+//! the request's DP session ids.
+
+use crate::atom_engine::{
+    grpc::{GenerateRequest, Sampling},
+    wire::pb::TokenIds,
+};
+use crate::core::Worker;
+use crate::protocols::common::StringOrArray;
+use crate::routers::atom_bridge::{session_ids, unserved};
+use crate::routers::grpc::engine::DispatchContext;
+use crate::routers::prepare::generation_payload::GenerationPayload;
+use crate::routers::token_handle::engine_error::EngineError;
+use crate::tokenizer::traits::Tokenizer;
+
+/// Refuses what the bridge refuses (`unserved`); stop strings are encoded with the
+/// request's tokenizer.
+pub(crate) fn generate_request(
+    payload: &GenerationPayload,
+    worker: &dyn Worker,
+    ctx: DispatchContext<'_>,
+) -> Result<GenerateRequest, EngineError> {
+    if let Some(reason) = unserved(payload) {
+        return Err(EngineError::RequestBuildFailed(reason.into()));
+    }
+    let stops = match &payload.stop.stop {
+        Some(StringOrArray::String(stop)) => std::slice::from_ref(stop),
+        Some(StringOrArray::Array(stops)) => stops.as_slice(),
+        None => &[],
+    };
+    let (dp_session_id, dp_parent_session_id) = ctx.headers.map(session_ids).unwrap_or_default();
+    let sampling = &payload.sampling;
+    Ok(GenerateRequest {
+        request_id: payload.request_id.clone(),
+        prompt_token_ids: payload.token_ids.clone(),
+        sampling: Some(Sampling {
+            temperature: Some(json_f64(sampling.temperature)),
+            top_k: Some(sampling.top_k.into()),
+            top_p: Some(json_f64(sampling.top_p)),
+            // Absent, ATOM applies its HTTP routes' default.
+            max_tokens: sampling.max_new_tokens.map(i64::from),
+            ignore_eos: sampling.ignore_eos,
+            n: Some(sampling.n.max(0) as u32),
+        }),
+        stop_token_sequences: stop_token_sequences(stops, ctx.tokenizer)?,
+        kv_transfer_params_json: None,
+        data_parallel_rank: worker.dp_rank().map(|rank| rank as i32),
+        stream: payload.stream,
+        structured_output: None,
+        dp_session_id,
+        dp_parent_session_id,
+    })
+}
+
+/// Each stop string as ATOM encodes one, without special tokens, dropping a
+/// string that encodes to nothing.
+fn stop_token_sequences(
+    stops: &[String],
+    tokenizer: &dyn Tokenizer,
+) -> Result<Vec<TokenIds>, EngineError> {
+    let mut sequences = Vec::with_capacity(stops.len());
+    for stop in stops {
+        let encoding = tokenizer
+            .encode(stop, false)
+            .map_err(|e| EngineError::RequestBuildFailed(format!("stop string {stop:?}: {e}")))?;
+        let ids = encoding.token_ids();
+        if !ids.is_empty() {
+            sequences.push(TokenIds {
+                ids: ids.iter().map(|&id| id as i32).collect(),
+            });
+        }
+    }
+    Ok(sequences)
+}
+
+/// `value` widened through its shortest decimal: a JSON number of up to 6 significant digits,
+/// in f32's normal range, arrives as the f64 ATOM's HTTP routes parse from it.
+fn json_f64(value: f32) -> f64 {
+    value.to_string().parse().unwrap_or(value.into())
+}
