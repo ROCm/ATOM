@@ -67,7 +67,8 @@ class DraftKvPoolSpec:
     by block), the one gfx1250's 3D Gluon read takes. Only at DCP 1, where an
     entry is one block. Both orders move the same bytes, so the order is in the
     transfer regions' role (`transfer_role`): a P/D pair whose ends disagree
-    fails its handshake rather than read each other's pages in the wrong order.
+    fails its first transfer, where MoRIIO pairs the two ends' regions, rather
+    than read each other's pages in the wrong order.
     """
 
     kv_scale: float = 1.0

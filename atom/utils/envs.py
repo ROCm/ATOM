@@ -1125,7 +1125,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # order instead of FLASH, written by `reshape_and_cache(asm_layout=True)`
     # and read with `shuffled_kv_cache`, the layout gfx1250's 3D Gluon
     # `unified_attention` needs (over FLASH it takes Triton). DCP 1 only. Both
-    # ends of a P/D pair set it alike; a mismatch fails their handshake.
+    # ends of a P/D pair set it alike; a mismatch fails their first transfer.
     "ATOM_DSPARK_GQA_SHUFFLED_KV": lambda: _flag_env("ATOM_DSPARK_GQA_SHUFFLED_KV"),
     # The same draft's block read over an fp8 pool: cast q to the pool's fp8
     # (clamped), wherever aiter's gfx950 Gluon gate would not already.
