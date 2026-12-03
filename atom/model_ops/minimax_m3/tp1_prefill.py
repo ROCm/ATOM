@@ -11,7 +11,7 @@ A layer runs:
 * its input norm as one kernel: the previous MoE layer's fold
   ``routed * 2 + shared``, the residual add, Gemma RMSNorm and the MXFP8 quant
   of the qkv input (``norm_mxfp8``);
-* o_proj's activation quant as a HIP kernel (``linear_bf16``);
+* o_proj's activation quant as one kernel (``linear_bf16``);
 * a MoE layer's post-attention norm as one kernel: bf16 for the router and the
   routed experts, MXFP8 for the shared expert (``norm_moe_input``);
 * the shared expert with SwiGLU-OAI fused into its MXFP8 quant, and the routed
@@ -20,8 +20,8 @@ A layer runs:
   it themselves (``materialize``).
 
 Every op is an opaque custom op: the model runs under torch.compile even with
---enforce-eager. Kernels: aiter's ``m3_tp1_prefill`` (``norm_mx``,
-``mx8_quant``).
+--enforce-eager. Kernels (``norm_mx``, ``mx8_quant``): ATOM's Triton build
+(``tp1_triton``) or aiter's ``m3_tp1_prefill`` (`_load_ops`).
 """
 
 import logging
@@ -158,7 +158,7 @@ def gemm_mxfp8(
 
 
 def quant_mxfp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """`quantize_fp8` of a contiguous [m, k] bf16 activation, as a HIP kernel."""
+    """`quantize_fp8` of a contiguous [m, k] bf16 activation, in one kernel."""
     xq, xs = _empty_mxfp8(*x.shape, x.device)
     if x.shape[0]:
         _K.mx8_quant(x, xq, xs, False)

@@ -3,7 +3,8 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 """Triton versions of aiter's MiniMax-M3.1 TP1 norm kernels (``aiter.ops.
-m3_tp1_prefill``'s ``norm_mx`` and ``mx8_quant``), with the same signatures.
+m3_tp1_prefill``'s ``norm_mx`` and ``mx8_quant``), with the same signatures and
+the same bits.
 
 ``mx8_quant``: ``fp8_groups`` (``quantize_fp8``'s group math, the same MXFP8
 rule) over 32-element groups of the flattened tensor; the codes go row-major or
@@ -16,12 +17,14 @@ load issued first. Pass 1 makes each chunk's input: RED4 sums the four route
 rows in fp32 as ``0 + X0 + X1 + X2 + X3``, ADD3 makes ``bf16(x + x + s_add)``
 (the doubling as an add, so nothing contracts into an FMA), both with aiter's
 fp32 denormal flush; then the residual add in fp32 (``res_out`` its bf16) and
-the sum of squares. Pass 2 applies the Gemma RMSNorm and the MXFP8 / MXFP4
-epilogues on the bf16 norm output, chunk by chunk, a 32-group on adjacent
-lanes. The sum of squares is per-element over the chunks, then a tree
-reduction, not aiter's 512-thread order, so the norm output can differ from
-aiter's in the last bf16 bit on some elements. The chunk and warps come from a
-static per-m table.
+the sum of squares in the order of aiter's 512 threads of 16 elements: each
+16-element run by ``v_mul`` then ``v_fmac`` from its first element, the runs by
+the balanced tree in index order (aiter's DPP wave reduction, then its 8 waves),
+the threads past the row adding zero. The scale is ``rsqrt(sum * rcp(n) +
+eps)`` by ``v_rcp`` / ``v_fma`` / ``v_rsq``, as -ffast-math compiles aiter's
+``rsqrtf(sum / n + eps)``. Pass 2 applies the Gemma RMSNorm and the MXFP8 /
+MXFP4 epilogues on the bf16 norm output, chunk by chunk, a 32-group on adjacent
+lanes. The chunk and warps come from a static per-m table.
 """
 
 import torch
@@ -154,6 +157,52 @@ def _store_groups(ptr, v, gmask):
 
 
 @triton.jit
+def _sq_partials(f):
+    """[groups, 32] -> [groups * 2]: each 16-element run's sum of squares in
+    aiter's per-thread order (16 elements a thread, ``v_mul`` then ``v_fmac``
+    from element 0 up)."""
+    v: tl.constexpr = f.shape[0] * 2
+    parts = (tl.reshape(f, [v, 2, 2, 2, 2]),)
+    # split the 16 off bit by bit (lowest first): part k holds element
+    # bitreverse4(k)
+    for lvl in tl.static_range(4):
+        nxt = ()
+        for i in tl.static_range(1 << lvl):
+            lo, hi = tl.split(parts[i])
+            nxt = nxt + (lo, hi)
+        parts = nxt
+    acc = parts[0] * parts[0]
+    for e in tl.static_range(1, 16):
+        x = parts[((e & 1) << 3) | ((e & 2) << 1) | ((e & 4) >> 1) | ((e & 8) >> 3)]
+        acc = tl.fma(x, x, acc)
+    return acc
+
+
+@triton.jit
+def _tree_sum(p):
+    """Sum of a [2^k] vector as the balanced tree in index order (pairs
+    (2i, 2i + 1) first): aiter's DPP wave reduction and cross-wave combine."""
+    for lvl in tl.static_range(p.shape[0].bit_length() - 1):
+        lo, hi = tl.split(tl.reshape(p, [p.shape[0] // 2, 2]))
+        p = lo + hi
+    return tl.sum(p, 0)
+
+
+@triton.jit
+def _rcp(x):
+    return tl.inline_asm_elementwise(
+        "v_rcp_f32 $0, $1", "=v,v", [x], dtype=tl.float32, is_pure=True, pack=1
+    )
+
+
+@triton.jit
+def _rsq(x):
+    return tl.inline_asm_elementwise(
+        "v_rsq_f32 $0, $1", "=v,v", [x], dtype=tl.float32, is_pure=True, pack=1
+    )
+
+
+@triton.jit
 def _norm_mx_kernel(
     x_ptr,
     s_add_ptr,
@@ -206,7 +255,7 @@ def _norm_mx_kernel(
             rs = rs + (_load(res_ptr + base + cols, mask, EVEN),)
             ws = ws + (_load(w_ptr + cols, mask, EVEN),)
     fs = ()
-    ssq = tl.zeros((CHUNK_G, 32), tl.float32)
+    sums = ()
     # pass 1, chunk by chunk: RED4 / fold, residual, res_out, sum of squares
     for c in tl.static_range(NCH):
         mask = (c * CHUNK_G + gi < groups)[:, None]
@@ -229,9 +278,21 @@ def _norm_mx_kernel(
             f = h + rs[c].to(tl.float32)
             _store(res_out_ptr + base + cols, f.to(tl.bfloat16), mask, EVEN)
             fs = fs + (f,)
-            ssq += f * f
+            sums = sums + (_tree_sum(_sq_partials(f)),)
     if not HOUT:
-        rcp = tl.math.rsqrt(tl.sum(tl.sum(ssq, 1), 0) / n + eps)
+        # the chunk sums, each a power-of-two subtree of aiter's 512-thread
+        # tree, combined pairwise (an odd one out adds the zeros of the
+        # threads past the row)
+        for lvl in tl.static_range(4):
+            if len(sums) > 1:
+                nxt = ()
+                for i in tl.static_range(len(sums) // 2):
+                    nxt = nxt + (sums[2 * i] + sums[2 * i + 1],)
+                if len(sums) % 2:
+                    nxt = nxt + (sums[len(sums) - 1],)
+                sums = nxt
+        # aiter's rsqrtf(sum / n + eps) under -ffast-math: v_rcp, v_fma, v_rsq
+        rcp = _rsq(tl.fma(sums[0], _rcp(n.to(tl.float32)), eps))
         # pass 2, chunk by chunk: the norm and its epilogues
         for c in tl.static_range(NCH):
             g = c * CHUNK_G + gi

@@ -4,8 +4,8 @@
 
 """MiniMax-M3.1 TP1 prefill path (atom/model_ops/minimax_m3/tp1_prefill.py):
 where it runs and the ops' fake shapes on any host; the MoE layer's hand-off
-where the model imports; on a gfx950 GPU with aiter's m3_tp1_prefill ops, each
-op against the generic path it replaces, byte for byte."""
+where the model imports; on a gfx950 GPU with the selected ops (ATOM's Triton
+build by default), each op against the generic path it replaces, byte for byte."""
 
 import logging
 from types import SimpleNamespace
@@ -280,7 +280,7 @@ def _gfx950_with_ops() -> bool:
 
 
 gpu = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="needs a gfx950 GPU and aiter's ops"
+    not torch.cuda.is_available(), reason="needs a gfx950 GPU and the ops"
 )
 _MS = (1, 1000, 3001, 8192)
 
@@ -288,7 +288,7 @@ _MS = (1, 1000, 3001, 8192)
 @pytest.fixture
 def dev():
     if not _gfx950_with_ops():
-        pytest.skip("needs a gfx950 GPU and aiter's m3_tp1_prefill ops")
+        pytest.skip("needs a gfx950 GPU and the selected m3 TP1 ops")
     return "cuda"
 
 
@@ -335,6 +335,128 @@ def test_norms_equal_add_rmsnorm_then_quantize_fp8(dev, m):
     for a, b in zip(got, (norm_ref, res_ref, q, qs)):
         assert _bytes_equal(a, b)
     assert _bytes_equal(T.materialize(x, s), x * 2 + s)
+
+
+_NORM_SETS = (
+    "INPUT_MX8",
+    "FOLD_MX8",
+    "RED4_FOLD_MX8",
+    "POST_BF16_MX8",
+    "POST_BF16_MX8_MX4",
+    "FOLD_H",
+    "RED4_FOLD_H",
+)
+
+
+def _w4_scales(scales: torch.Tensor) -> torch.Tensor:
+    """Row-major e8m0 bytes in aiter's ``shuffle_scale`` (w4) layout over rows
+    padded to 256, the pad reading the neutral exponent 127."""
+    from aiter.ops.shuffle import shuffle_scale
+
+    w4 = shuffle_scale(scales.view(torch.uint8).view(torch.float8_e8m0fnu))
+    return w4.view(torch.uint8).view(-1)
+
+
+@gpu
+@pytest.mark.parametrize("m", (1, 1000, 8192))
+@pytest.mark.parametrize(
+    "name,w4",
+    [(n, False) for n in _NORM_SETS] + [(n, True) for n in _NORM_SETS if "MX8" in n],
+)
+def test_triton_norm_flag_sets_equal_the_generic_chain(dev, name, m, w4):
+    """Every NORM_* set of the Triton norm_mx (RED4, MX4 and the w4 scales are
+    the MoE stack's) against torch's route sum and fold, the generic GemmaRMSNorm,
+    quantize_fp8, aiter's per_1x32 MXFP4 quant and ``shuffle_scale``."""
+    from aiter import dtypes
+    from aiter.ops.quant import per_1x32_f4_quant
+
+    from atom.model_ops.blockscale import quantize_fp8
+    from atom.model_ops.minimax_m3 import tp1_triton as K
+
+    flags = getattr(K, "NORM_" + name)
+    red4, hout = "RED4" in name, name.endswith("_H")
+    h = 6144
+    x = _acts(4 * m, h, 0, dev, 0.25).view(m, 4, h) if red4 else _acts(m, h, 0, dev)
+    s, res = _acts(m, h, 1, dev), _acts(m, h, 2, dev)
+    hin = sum(x[:, k].float() for k in range(4)).to(torch.bfloat16) if red4 else x
+    if "FOLD" in name:
+        hin = hin * 2 + s
+    out = torch.empty_like(res)
+    if hout:
+        K.norm_mx(
+            flags,
+            x,
+            s,
+            None,
+            None,
+            None,
+            out,
+            None,
+            None,
+            None,
+            None,
+            1e-6,
+            m,
+            h,
+            False,
+        )
+        assert _bytes_equal(out, hin)
+        return
+    norm, (normed, res_ref) = _generic_norm(hin, res)
+    q_ref, qs_ref = quantize_fp8(normed)
+    res_out, q8 = torch.empty_like(res), torch.empty(m, h, dtype=_FP8, device=dev)
+    s8 = torch.full(
+        ((m + 255) // 256 * 256 if w4 else m, h // 32),
+        127,
+        dtype=torch.uint8,
+        device=dev,
+    )
+    q4 = torch.empty(m, h // 2, dtype=torch.uint8, device=dev)
+    s4 = torch.empty(m, h // 32, dtype=torch.uint8, device=dev)
+    mx4 = name.endswith("MX4")
+    K.norm_mx(
+        flags,
+        x,
+        s if "FOLD" in name else None,
+        res,
+        norm.weight,
+        res_out,
+        out if "BF16" in name else None,
+        q8,
+        s8,
+        q4 if mx4 else None,
+        s4 if mx4 else None,
+        norm.variance_epsilon,
+        m,
+        h,
+        w4,
+    )
+    assert _bytes_equal(res_out, res_ref) and _bytes_equal(q8, q_ref)
+    assert _bytes_equal(s8.view(-1), _w4_scales(qs_ref) if w4 else qs_ref.view(-1))
+    if "BF16" in name:
+        assert _bytes_equal(out, normed)
+    if mx4:
+        q4_ref, s4_ref = per_1x32_f4_quant(
+            normed, quant_dtype=dtypes.fp4x2, shuffle=False
+        )
+        assert _bytes_equal(q4, q4_ref) and _bytes_equal(s4, s4_ref)
+
+
+@gpu
+@pytest.mark.parametrize("m", (1, 1000, 8192))
+def test_triton_mx8_quant_w4_equals_quantize_fp8_shuffled(dev, m):
+    from atom.model_ops.blockscale import quantize_fp8
+    from atom.model_ops.minimax_m3 import tp1_triton as K
+
+    k = 8192
+    x = _acts(m, k, 3, dev)
+    q_ref, qs_ref = quantize_fp8(x)
+    q = torch.empty(m, k, dtype=_FP8, device=dev)
+    s = torch.full(
+        ((m + 255) // 256 * 256, k // 32), 127, dtype=torch.uint8, device=dev
+    )
+    K.mx8_quant(x, q, s, True)
+    assert _bytes_equal(q, q_ref) and _bytes_equal(s.view(-1), _w4_scales(qs_ref))
 
 
 def _mxfp8_weight(n, k, seed, dev):
