@@ -109,6 +109,46 @@ def test_adapter_rejects_nonuniform_runtime_width_metadata(monkeypatch):
         )
 
 
+def test_glm53_h4096_32q_8kv_d128_routes_to_unified_attention(monkeypatch):
+    calls = []
+    module = ModuleType("aiter.ops.unified_attention")
+
+    def unified_attention(**kwargs):
+        calls.append(kwargs)
+        return kwargs["out"]
+
+    module.unified_attention = unified_attention
+    monkeypatch.setattr(importlib, "import_module", lambda name: module)
+    namespace = runpy.run_path(str(ADAPTER))
+
+    query_width, batch = 8, 2
+    query = torch.randn(batch * query_width, 32, 128, dtype=torch.bfloat16)
+    k_cache = torch.randn(9, 64, 8, 128, dtype=torch.bfloat16)
+    v_cache = torch.randn_like(k_cache)
+    cu = torch.tensor([0, 8, 16], dtype=torch.int32)
+    lengths = torch.tensor([40, 56], dtype=torch.int32)
+    output = namespace["dflash2_paged_block_attention"](
+        query,
+        k_cache,
+        v_cache,
+        torch.arange(4, dtype=torch.int32).view(batch, 2),
+        lengths,
+        cu,
+        query_width,
+        56,
+        torch.ones(1),
+        torch.ones(1),
+        64,
+        2048,
+    )
+
+    assert output.shape == (batch * query_width, 32, 128)
+    assert calls[0]["q"].shape[-2:] == (32, 128)
+    assert calls[0]["k"].shape[-2:] == (8, 128)
+    assert calls[0]["max_seqlen_q"] == 8
+    assert calls[0]["bidirectional_query_block"] is True
+
+
 def test_deleted_standalone_attention_api_is_not_referenced():
     stale = "paged_" + "sliding_block_attention"
     for path in ROOT.rglob("*"):

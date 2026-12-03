@@ -1682,6 +1682,8 @@ class SpeculativeConfig:
         tensor_parallel_size=None,
         enable_expert_parallel=None,
         decode_context_parallel_size=None,
+        enable_tbo=False,
+        kv_transfer_config=None,
     ) -> None:
         """Validate native DFlash2 before weights, graphs, or caches are built."""
         _validate_dflash2_admission(
@@ -1694,6 +1696,8 @@ class SpeculativeConfig:
             tensor_parallel_size=tensor_parallel_size,
             enable_expert_parallel=enable_expert_parallel,
             decode_context_parallel_size=decode_context_parallel_size,
+            enable_tbo=enable_tbo,
+            kv_transfer_config=kv_transfer_config,
         )
 
     def _resolve_synthetic_acceptance(self) -> None:
@@ -3505,6 +3509,8 @@ class Config:
                     tensor_parallel_size=self.tensor_parallel_size,
                     enable_expert_parallel=self.enable_expert_parallel,
                     decode_context_parallel_size=self.decode_context_parallel_size,
+                    enable_tbo=self.enable_tbo or self.enable_tbo_decode,
+                    kv_transfer_config=self.kv_transfer_config,
                 )
             num_spec = self.speculative_config.num_speculative_tokens
             is_block = self.speculative_config.use_block_drafter()
