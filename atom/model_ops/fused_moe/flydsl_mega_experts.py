@@ -806,6 +806,17 @@ class MegaFusedExperts:
         mtpr: int,
         quant: str = "a8w4",
     ) -> None:
+        # MegaMoEV2's GEMMs take no bias (`build_mega_weights` and
+        # `run_mega_moe` read no w13_bias / w2_bias), so a biased layer would
+        # run with its biases dropped. Refused here, at load, before any build.
+        if getattr(layer, "has_bias", False) or any(
+            getattr(layer, name, None) is not None for name in ("w13_bias", "w2_bias")
+        ):
+            raise NotImplementedError(
+                "mega does not support MoE experts with biases "
+                f"({getattr(layer, 'prefix', '') or type(layer).__name__}); "
+                "pick another --moe-backend"
+            )
         self._layer = layer
         self._model_dim = model_dim
         self._inter_dim = inter_dim

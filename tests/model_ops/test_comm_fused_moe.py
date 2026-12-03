@@ -1488,6 +1488,105 @@ def test_mega_route_query_asks_for_the_layers_activation(monkeypatch, atom_modul
     ]
 
 
+@pytest.mark.parametrize(
+    "bias",
+    [
+        {"has_bias": True},  # GPT-OSS's experts, before their weights exist
+        {"w13_bias": torch.zeros(4, 16)},
+        {"w2_bias": torch.zeros(4, 8)},
+    ],
+)
+def test_mega_refuses_experts_with_biases(atom_modules, bias):
+    """MegaMoE reads no expert bias, so a biased SwiGLU layer (GPT-OSS) is
+    refused by ATOM at load instead of running with its biases dropped."""
+    import atom.model_ops.fused_moe.flydsl_mega_experts as mega
+
+    layer = SimpleNamespace(
+        prefix="model.layers.0.mlp.experts",
+        activation=ActivationType.Swiglu,
+        swiglu_limit=7.0,
+        **bias,
+    )
+    with pytest.raises(
+        NotImplementedError, match="mega does not support MoE experts with biases"
+    ):
+        mega.MegaFusedExperts(layer, model_dim=16, inter_dim=8, mtpr=256)
+
+    unbiased = SimpleNamespace(
+        prefix=layer.prefix, has_bias=False, w13_bias=None, w2_bias=None
+    )
+    mega.MegaFusedExperts(unbiased, model_dim=16, inter_dim=8, mtpr=256)
+
+
+def test_m31_experts_built_from_the_text_config_take_mega_a4w4(
+    monkeypatch, atom_modules
+):
+    """`FusedMoE.__init__` reads the checkpoint's activation dtype from the root
+    config when the layer gets M3.1's text_config, which has no
+    quantization_config: Mega builds a4w4, the other methods keep none."""
+    from transformers import PretrainedConfig
+
+    moe_ops = atom_modules.moe
+    quant = {
+        "quant_method": "quark",
+        "global_quant_config": {
+            "input_tensors": {"dtype": "fp4", "group_size": 32},
+            "weight": {"dtype": "fp4", "group_size": 32},
+        },
+    }
+    root = PretrainedConfig(quantization_config=quant)
+    root.text_config = PretrainedConfig(hidden_size=16, num_local_experts=8)
+    assert getattr(root.text_config, "quantization_config", None) is None
+
+    parallel = moe_ops.FusedMoEParallelConfig(
+        tp_size=1,
+        dp_size=1,
+        ep_size=1,
+        tp_rank=0,
+        dp_rank=0,
+        ep_rank=0,
+        use_ep=False,
+        local_ep_size=1,
+        requested_all2all_backend="none",
+    )
+    monkeypatch.setattr(moe_ops.FusedMoEParallelConfig, "make", lambda *_: parallel)
+    group = SimpleNamespace(world_size=1, rank_in_group=0)
+    monkeypatch.setattr(moe_ops, "get_dp_group", lambda: group)
+    monkeypatch.setattr(moe_ops, "get_tp_group", lambda: group)
+    monkeypatch.setattr(
+        moe_ops,
+        "is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config",
+        lambda *a, **k: False,
+    )
+    atom_config = SimpleNamespace(
+        hf_config=root,
+        eplb_enable=False,
+        torch_dtype=torch.bfloat16,
+        fake_eplb=False,
+        enable_dp_attention=False,
+        max_num_batched_tokens=16,
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    monkeypatch.setattr(moe_ops, "get_current_atom_config", lambda: atom_config)
+
+    layer = moe_ops.FusedMoE(
+        num_experts=8,
+        top_k=2,
+        hidden_size=16,
+        intermediate_size=8,
+        tp_size=1,
+        dp_size=1,
+        layer_id=3,
+        prefix="model.layers.3.block_sparse_moe.experts",
+        activation=ActivationType.Swiglu,
+        config=root.text_config,
+    )
+
+    assert layer.moe_config.a_quant_dtype is None
+    assert layer.moe_config.checkpoint_a_quant_dtype == "fp4"
+    assert moe_ops.MegaMxfp4MoEMethod.mega_quant(layer.moe_config) == "a4w4"
+
+
 @pytest.mark.parametrize("fused", [False, True])
 def test_experts_quantizing_online_into_mega_answer_by_the_mega_method(
     monkeypatch, atom_modules, fused
