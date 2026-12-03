@@ -34,6 +34,24 @@ from typing_extensions import Self
 
 logger = logging.getLogger(__name__)
 
+_FP32_PACKED_SEGMENT_WARNING_THRESHOLD = 64
+_warned_many_fp32_segments = False
+
+
+def _warn_if_many_fp32_packed_segments(segment_count: int) -> None:
+    global _warned_many_fp32_segments
+    if (
+        segment_count >= _FP32_PACKED_SEGMENT_WARNING_THRESHOLD
+        and not _warned_many_fp32_segments
+    ):
+        logger.warning(
+            "FP32 packed attention is using per-segment SDPA for %d segments; "
+            "this preserves numerics but may incur substantial kernel-launch overhead",
+            segment_count,
+        )
+        _warned_many_fp32_segments = True
+
+
 # Flash-Attention's Triton cross-entropy, the same kernel verl reaches through
 # `logprobs_from_logits`. It fuses log_softmax + gather and supports an in-place
 # backward, so per-token log-probs cost no extra vocab-sized allocation.
@@ -449,6 +467,7 @@ def _varlen_attention_forward(
         # applying torch SDPA to each packed segment independently instead of
         # silently mixing samples or downcasting a genuinely FP32 model.
         boundaries = cu_seqlens.detach().cpu().tolist()
+        _warn_if_many_fp32_packed_segments(len(boundaries) - 1)
         pieces = []
         for start, end in itertools.pairwise(boundaries):
             q_segment = q[start:end].transpose(0, 1).unsqueeze(0)

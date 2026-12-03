@@ -406,13 +406,6 @@ class DeepSpeedTrainer:
                 raise RuntimeError(
                     "Lumen FP8 Linear was requested but no nn.Linear was patched"
                 )
-            if self.args.linear_backend != "auto" and any(
-                getattr(module, "_quant_backend", None) != self.args.linear_backend
-                for module in quantized_linears
-            ):
-                raise RuntimeError(
-                    "Lumen FP8 Linear backend does not match the requested backend"
-                )
 
         model._lumen_deepspeed_patch_contract = {
             "hf_attn_patch": bool(self.args.hf_attn_patch),

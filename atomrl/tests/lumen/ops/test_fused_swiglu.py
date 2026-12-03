@@ -39,6 +39,12 @@ def test_fused_swiglu_pair_cpu_reference_and_gradients():
     assert up.grad is not None
 
 
+def test_fused_swiglu_quant_bridge_accepts_the_output_tensor_only():
+    from atomrl.lumen.models._swiglu_fp8_fuse import try_fused_swiglu_fp8
+
+    assert try_fused_swiglu_fp8(torch.randn(2, 8)) is None
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="ROCm GPU required")
 def test_fused_swiglu_pair_gpu_forward_backward():
     gate_ref = torch.randn(

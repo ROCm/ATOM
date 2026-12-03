@@ -306,6 +306,22 @@ class TestPackingContext:
         assert output.shape == (1, 4, 2, 8)
         assert output.dtype == torch.float32
 
+    def test_many_fp32_packed_segments_warn_once(self, monkeypatch, caplog):
+        from atomrl.engine.training import packing
+
+        monkeypatch.setattr(packing, "_warned_many_fp32_segments", False)
+
+        packing._warn_if_many_fp32_packed_segments(64)
+        packing._warn_if_many_fp32_packed_segments(65)
+
+        messages = [
+            record.message
+            for record in caplog.records
+            if "FP32 packed attention" in record.message
+        ]
+        assert len(messages) == 1
+        assert "64 segments" in messages[0]
+
 
 class TestDynamicMiniBatchesPacking:
     """Test that _dynamic_mini_batches creates fewer batches with actual lengths."""

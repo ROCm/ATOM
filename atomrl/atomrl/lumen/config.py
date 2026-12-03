@@ -647,7 +647,7 @@ class LumenConfig:
                             try_fused_swiglu_fp8,
                         )
 
-                        try_fused_swiglu_fp8(gate, activated)
+                        try_fused_swiglu_fp8(activated)
                     try:
                         return mlp.down_proj(activated)
                     finally:

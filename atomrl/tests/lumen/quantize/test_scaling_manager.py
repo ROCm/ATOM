@@ -338,6 +338,28 @@ class TestFP8ParamLifecycle:
         assert _shared_input_quant_get(group, second_input, consume=False) is None
         assert _shared_input_quant_get(group, first_input, consume=True) is None
 
+    def test_shared_input_quant_cache_requires_producer_before_consumer(self):
+        from atomrl.lumen.quantize import _shared_input_quant_get
+
+        with pytest.raises(RuntimeError, match="producer.*before.*consumer"):
+            _shared_input_quant_get(
+                (object(), "layer.self_attn"),
+                torch.randn(2, 4),
+                consume=False,
+                required=True,
+            )
+
+    def test_shared_quant_model_identity_is_stable_and_monotonic(self):
+        from atomrl.lumen.quantize import _shared_quant_model_identity
+
+        first = torch.nn.Linear(2, 2)
+        second = torch.nn.Linear(2, 2)
+
+        first_identity = _shared_quant_model_identity(first)
+
+        assert _shared_quant_model_identity(first) == first_identity
+        assert _shared_quant_model_identity(second) > first_identity
+
     def test_register_and_count(self):
         mgr = ScalingManager(recipe="delayed")
         param = torch.nn.Parameter(torch.randn(4, 8, device="cuda"))

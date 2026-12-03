@@ -351,18 +351,19 @@ def add_common_deepspeed_args(parser):
     training.add_argument("--num-workers", type=int, default=2)
     training.add_argument("--lr-warmup-steps", type=int, default=0)
     training.add_argument("--eval-interval", type=int, default=0)
-    training.add_argument(
+    checkpointing = training.add_mutually_exclusive_group()
+    checkpointing.add_argument(
         "--gradient-checkpointing",
         action="store_true",
-        default=True,
         help="Enable gradient checkpointing / activation recomputation.",
     )
-    training.add_argument(
+    checkpointing.add_argument(
         "--no-gradient-checkpointing",
         dest="gradient_checkpointing",
         action="store_false",
         help="Disable gradient checkpointing / activation recomputation.",
     )
+    parser.set_defaults(gradient_checkpointing=True)
 
     deepspeed_group = parser.add_argument_group("deepspeed")
     deepspeed_group.add_argument("--zero-stage", type=int, choices=[1, 2, 3], default=2)

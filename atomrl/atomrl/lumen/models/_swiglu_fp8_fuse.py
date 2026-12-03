@@ -49,7 +49,7 @@ def set_fused_swiglu_scaling(scaling_type, block_size: int = 128) -> None:
     _fused_scaling["block_size"] = block_size or 128
 
 
-def try_fused_swiglu_fp8(swiglu_input: torch.Tensor, bf16_output: torch.Tensor) -> None:
+def try_fused_swiglu_fp8(bf16_output: torch.Tensor) -> None:
     """Run fused SiLU*mul + FP8 quant and cache ``(fp8, scale, amax)`` for the next FP8 GEMM.
 
     Uses AITER dynamic per-tensor quantization with amax output on the
@@ -57,7 +57,7 @@ def try_fused_swiglu_fp8(swiglu_input: torch.Tensor, bf16_output: torch.Tensor) 
     in one pass.  The amax is passed through to the scaling manager so it
     can skip its own ``fused_amax_abs`` call.
     """
-    if not swiglu_input.is_cuda:
+    if not bf16_output.is_cuda:
         return
 
     from atomrl.lumen.quantize.config import _get_float8_e4m3

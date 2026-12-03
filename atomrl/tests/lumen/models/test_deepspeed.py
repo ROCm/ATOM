@@ -7,8 +7,10 @@
 import argparse
 import os
 import shutil
+import subprocess
 import sys
 import types
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -173,6 +175,7 @@ def test_common_deepspeed_args_own_runtime_options():
 
     parser = argparse.ArgumentParser()
     add_common_deepspeed_args(parser)
+    defaults = parser.parse_args([])
     args = parser.parse_args(
         [
             "--eval-interval",
@@ -183,9 +186,43 @@ def test_common_deepspeed_args_own_runtime_options():
         ]
     )
 
+    assert defaults.gradient_checkpointing is True
     assert args.eval_interval == 7
     assert args.lr_warmup_steps == 3
+    assert args.linear_backend == "auto"
     assert args.gradient_checkpointing is False
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is required")
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("NPROC_PER_NODE", "0"),
+        ("NPROC_PER_NODE", "08"),
+        ("MBS", "0"),
+        ("GBS", "invalid"),
+    ],
+)
+def test_deepspeed_launcher_rejects_invalid_batch_arithmetic(name, value):
+    launcher = (
+        Path(__file__).parents[3]
+        / "lumen"
+        / "examples"
+        / "llama2"
+        / "run_deepspeed_pretrain_llama2_7b.sh"
+    )
+    env = {**os.environ, name: value}
+
+    result = subprocess.run(
+        ["bash", str(launcher)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 2
+    assert f"{name} must be a positive base-10 integer" in result.stderr
 
 
 def test_zero3_pretrained_provider_avoids_nested_zero_init():
@@ -229,24 +266,13 @@ def test_model_provider_defers_dp_group_selection_to_deepspeed():
     model = nn.Linear(4, 4)
     config = LumenConfig(scaling="dynamic", reduce_amax=True)
     observed = []
-    world_group = object()
 
     def enable(candidate, *, dp_group, **kwargs):
         observed.append(dp_group)
         manager = SimpleNamespace(config=config, _dp_group=dp_group)
         return manager, candidate
 
-    with (
-        patch.object(config, "enable", side_effect=enable),
-        patch(
-            "atomrl.lumen.models.deepspeed.dist.is_initialized",
-            return_value=True,
-        ),
-        patch(
-            "atomrl.lumen.models.deepspeed.dist.group",
-            SimpleNamespace(WORLD=world_group),
-        ),
-    ):
+    with patch.object(config, "enable", side_effect=enable):
         provider = make_lumen_deepspeed_model_provider(
             lambda: model,
             config,

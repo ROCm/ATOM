@@ -30,6 +30,7 @@ import logging
 import os as _os
 import re
 import threading
+from itertools import count
 
 import torch
 from torch import nn
@@ -62,18 +63,41 @@ from atomrl.lumen.quantize.scaling_manager import (
 )
 
 _shared_input_quant_cache = threading.local()
+_shared_quant_model_ids = count()
 
 
-def _shared_input_quant_get(group, input_tensor, *, consume: bool):
+def _shared_quant_model_identity(model) -> int:
+    identity = getattr(model, "_lumen_shared_quant_model_id", None)
+    if identity is None:
+        identity = next(_shared_quant_model_ids)
+        model._lumen_shared_quant_model_id = identity
+    return identity
+
+
+def _shared_input_quant_get(
+    group,
+    input_tensor,
+    *,
+    consume: bool,
+    required: bool = False,
+):
     cache = getattr(_shared_input_quant_cache, "values", None)
-    if cache is None:
-        return None
-    entry = cache.get(group)
+    entry = cache.get(group) if cache is not None else None
     if entry is None:
+        if required:
+            raise RuntimeError(
+                "Shared input quantization requires its producer projection to run "
+                "before each consumer projection"
+            )
         return None
     source, value = entry
     if source is not input_tensor:
         cache.pop(group, None)
+        if required:
+            raise RuntimeError(
+                "Shared input quantization requires producer and consumer "
+                "projections to receive the same input tensor"
+            )
         return None
     if consume:
         cache.pop(group, None)
@@ -453,6 +477,12 @@ def _patch_linear_layers(
 
     count = 0
     skipped = 0
+    shared_input_quant = _os.environ.get(
+        "LUMEN_SHARED_INPUT_QUANT", "0"
+    ) == "1" and scaling_type in ("dynamic", "blockwise2d")
+    shared_quant_model_id = (
+        _shared_quant_model_identity(model) if shared_input_quant else None
+    )
     for name, module in model.named_modules():
         if isinstance(module, quantizable_types):
             if bf16_prefixes and is_under_bf16_prefix(name, bf16_prefixes):
@@ -478,32 +508,30 @@ def _patch_linear_layers(
             # and scaling state; consumers reuse that payload rather than
             # creating duplicate per-projection history. Delayed scaling is
             # intentionally excluded because it requires independent history.
-            if _os.environ.get(
-                "LUMEN_SHARED_INPUT_QUANT", "0"
-            ) == "1" and scaling_type in ("dynamic", "blockwise2d"):
+            if shared_input_quant:
                 if name.endswith("self_attn.q_proj"):
                     module._lumen_shared_quant = (
-                        (id(model), name.rsplit(".", 1)[0]),
+                        (shared_quant_model_id, name.rsplit(".", 1)[0]),
                         "put",
                     )
                 elif name.endswith("self_attn.k_proj"):
                     module._lumen_shared_quant = (
-                        (id(model), name.rsplit(".", 1)[0]),
+                        (shared_quant_model_id, name.rsplit(".", 1)[0]),
                         "get",
                     )
                 elif name.endswith("self_attn.v_proj"):
                     module._lumen_shared_quant = (
-                        (id(model), name.rsplit(".", 1)[0]),
+                        (shared_quant_model_id, name.rsplit(".", 1)[0]),
                         "pop",
                     )
                 elif name.endswith("mlp.gate_proj"):
                     module._lumen_shared_quant = (
-                        (id(model), name.rsplit(".", 1)[0]),
+                        (shared_quant_model_id, name.rsplit(".", 1)[0]),
                         "put",
                     )
                 elif name.endswith("mlp.up_proj"):
                     module._lumen_shared_quant = (
-                        (id(model), name.rsplit(".", 1)[0]),
+                        (shared_quant_model_id, name.rsplit(".", 1)[0]),
                         "pop",
                     )
                 if hasattr(module, "_lumen_shared_quant"):
@@ -806,6 +834,7 @@ def _replace_forward(
                         group,
                         input_tensor,
                         consume=action == "pop",
+                        required=True,
                     )
                     if pre_quantized_input is not None:
                         module._lumen_shared_quant_hits += 1

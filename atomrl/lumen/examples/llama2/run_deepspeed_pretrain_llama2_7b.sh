@@ -50,6 +50,13 @@ RESULTS_DIR="${RESULTS_DIR:-${SCRIPT_DIR}/results/deepspeed}"
 TRAIN_DATA_PATH="${TRAIN_DATA_PATH:-${SCRIPT_DIR}/results/mock_data/deepspeed_llama2_7b_aligned_train.jsonl}"
 LOG_PATH="${LOG_PATH:-${RESULTS_DIR}/llama2_7b_zero${ZERO_STAGE}_${PRECISION}.log}"
 
+for name in GBS MBS NPROC_PER_NODE; do
+    value="${!name}"
+    if [[ ! "${value}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "${name} must be a positive base-10 integer, got ${value}" >&2
+        exit 2
+    fi
+done
 DENOM=$((MBS * NPROC_PER_NODE))
 if (( GBS % DENOM != 0 )); then
     echo "GBS=${GBS} must be divisible by MBS*NPROC_PER_NODE=${DENOM}" >&2
