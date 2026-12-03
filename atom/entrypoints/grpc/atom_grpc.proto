@@ -55,7 +55,7 @@ message GenerateRequest {
   Sampling sampling = 3;
   repeated atom.engine.v1.TokenIds stop_token_sequences = 4;  // the stop strings, tokenized
   // The HTTP routes' kv_transfer_params, without `early_handoff` (`EARLY_HANDOFF`:
-  // not served over gRPC).
+  // not served over gRPC by this tree's engine).
   optional string kv_transfer_params_json = 5;
   optional int32 data_parallel_rank = 6;
   bool stream = 7;
@@ -104,6 +104,9 @@ message GenerateStreamChunk {
   uint32 prompt_tokens = 2;
   uint32 completion_tokens = 3;  // so far, this chunk's included
   uint32 cached_tokens = 4;  // the prefix-cache hit, as the HTTP usage reports it
+  // An early-handoff prefill's handoff (#4118), which the router of this tree reads.
+  // This tree's engine never sends it: its early handoff is off (the recipe's EH=0).
+  optional string kv_transfer_params_json = 5;
 }
 
 message GenerateComplete {
@@ -173,7 +176,7 @@ message GetServerInfoRequest {}
 message GetServerInfoResponse {
   uint32 protocol_version = 1;  // ProtocolVersion.PROTOCOL_VERSION_CURRENT
   // The body of /kv_transfer_info, without `early_handoff` (`EARLY_HANDOFF`: not
-  // served over gRPC).
+  // served over gRPC by this tree's engine).
   string kv_transfer_info_json = 2;
   string server_info_json = 3;  // the body of /server_info
   string kv_event_sources_json = 4;  // the body of /kv_event_sources
