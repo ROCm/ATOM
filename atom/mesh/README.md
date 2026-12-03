@@ -328,6 +328,9 @@ the router follows the full-attention group: the first group a store names with 
 full-attention kind (`full_attention`, `mla_attention` or `sink_full_attention`) and
 blocks of the size the server reports. `/kv_events/sources` shows it as
 `kv_cache_group`, and counts the other groups' events in `dropped_events` as `group`.
+Until a store has named it, `kv_cache_group` is null and group 0 is followed, as of a
+server that names no kinds. A rank that starts over, after a restart, a lost connection
+or lost batches, names it anew.
 
 `prefix_hash` routes on exact request tokens. Messages and Responses have no
 registered token-routing template, so under `prefix_hash` they return
