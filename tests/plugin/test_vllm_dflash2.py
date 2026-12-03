@@ -379,6 +379,7 @@ def _exact_dflash_configs():
     }
     draft = SimpleNamespace(
         architectures=["DFlash2DraftModel"],
+        model_type="qwen3",
         hidden_size=5120,
         vocab_size=248320,
         num_hidden_layers=5,
@@ -388,16 +389,20 @@ def _exact_dflash_configs():
         intermediate_size=17408,
         num_target_layers=64,
         sliding_window=2048,
+        max_position_embeddings=262144,
+        rope_parameters={"rope_theta": 10000000, "rope_type": "default"},
         layer_types=["sliding_attention"] * 5,
         dflash_config=draft_values,
     )
     target_text = SimpleNamespace(
+        model_type="qwen3_5_text",
         hidden_size=5120,
         vocab_size=248320,
         num_hidden_layers=64,
     )
     target = SimpleNamespace(
         architectures=["Qwen3_5ForConditionalGeneration"],
+        model_type="qwen3_5",
         text_config=target_text,
     )
     return draft, target
@@ -455,6 +460,35 @@ def test_shared_admission_rejects_draft_mrope_multimodal_and_mono():
     ):
         with pytest.raises(ValueError, match=expected):
             validate_dflash2_admission(draft, target, 7, **kwargs)
+
+
+@pytest.mark.parametrize("profile_id", ["minimax_m31_flash", "glm53_flash", "glm53"])
+def test_plugin_stops_non_qwen_profiles_at_missing_tap_adapter(monkeypatch, profile_id):
+    import atom.plugin.vllm.models.dflash2 as wrapper
+    from tests.dflash2_profile_fixtures import dflash2_profile_configs
+
+    draft, target = dflash2_profile_configs(profile_id)
+    monkeypatch.setattr(
+        wrapper.VllmDFlash2Qwen3ForCausalLM,
+        "__init__",
+        lambda *_args, **_kwargs: pytest.fail("upstream Qwen model was constructed"),
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=target),
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=7,
+            draft_model_config=SimpleNamespace(
+                hf_config=draft,
+                multimodal_config=None,
+            ),
+        ),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+        ),
+    )
+    with pytest.raises(NotImplementedError, match=rf"{profile_id}.*tap adapter"):
+        wrapper.DFlash2Qwen3ForCausalLM(vllm_config=config)
 
 
 def test_actual_five_layer_wrapper_walk_and_full_state_loading(monkeypatch):

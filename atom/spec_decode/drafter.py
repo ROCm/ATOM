@@ -264,7 +264,7 @@ support_draft_model_arch_dict = {
     "DSparkMiniMaxDraftModel": "atom.models.minimax_m3.dspark.MiniMaxM3DSpark",
     "K3DSparkGQAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQA",
     "K3DSparkGQASWAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQASWA",
-    "DFlash2DraftModel": "atom.models.qwen38.dflash2.Qwen38DFlash2",
+    "DFlash2DraftModel": "atom.models.qwen38.dflash2.DFlash2Model",
 }
 
 

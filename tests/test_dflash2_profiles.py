@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+
+from __future__ import annotations
+
+from dataclasses import FrozenInstanceError
+
+import pytest
+
+from atom.models.qwen38.dflash2_contract import (
+    DFLASH2_PROFILES,
+    DFlash2Profile,
+    resolve_dflash2_profile,
+    validate_dflash2_admission,
+)
+from tests.dflash2_profile_fixtures import PROFILE_CASES, dflash2_profile_configs
+
+
+def test_profiles_are_immutable_and_declarative():
+    assert tuple(profile.profile_id for profile in DFLASH2_PROFILES) == tuple(
+        PROFILE_CASES
+    )
+    assert all(isinstance(profile, DFlash2Profile) for profile in DFLASH2_PROFILES)
+    assert all("text_only" in profile.constraints for profile in DFLASH2_PROFILES)
+    with pytest.raises(FrozenInstanceError):
+        DFLASH2_PROFILES[0].hidden_size = 1
+
+
+@pytest.mark.parametrize("profile_id", PROFILE_CASES)
+@pytest.mark.parametrize("proposals", [1, 3, 7])
+def test_all_published_profiles_match_exact_configs(profile_id, proposals):
+    case = PROFILE_CASES[profile_id]
+    draft, target = dflash2_profile_configs(profile_id)
+    profile = resolve_dflash2_profile(draft, target)
+    geometry = validate_dflash2_admission(draft, target, proposals)
+    assert profile.profile_id == profile_id
+    assert geometry.profile is profile
+    assert geometry.hidden_size == case["hidden_size"]
+    assert geometry.num_hidden_layers == case["draft_depth"]
+    assert geometry.target_layer_ids == case["taps"]
+    assert geometry.selector_top_k == case["top_k"]
+    assert geometry.tap_width == case["hidden_size"] * len(case["taps"])
+
+
+_NEAR_MISS_FIELDS = (
+    ("target_architecture", lambda d, t: setattr(t, "architectures", ["Other"])),
+    ("target_model_type", lambda d, t: setattr(t, "model_type", "other")),
+    ("text_model_type", lambda d, t: setattr(t.text_config, "model_type", "other")),
+    ("draft_model_type", lambda d, t: setattr(d, "model_type", "other")),
+    ("hidden_size", lambda d, t: setattr(d, "hidden_size", d.hidden_size + 1)),
+    ("vocab_size", lambda d, t: setattr(d, "vocab_size", d.vocab_size + 1)),
+    (
+        "target_hidden_size",
+        lambda d, t: setattr(
+            t.text_config, "hidden_size", t.text_config.hidden_size + 1
+        ),
+    ),
+    (
+        "target_vocab_size",
+        lambda d, t: setattr(t.text_config, "vocab_size", t.text_config.vocab_size + 1),
+    ),
+    (
+        "target_num_hidden_layers",
+        lambda d, t: setattr(
+            t.text_config, "num_hidden_layers", t.text_config.num_hidden_layers + 1
+        ),
+    ),
+    (
+        "target_depth",
+        lambda d, t: setattr(d, "num_target_layers", d.num_target_layers + 1),
+    ),
+    (
+        "draft_depth",
+        lambda d, t: setattr(d, "num_hidden_layers", d.num_hidden_layers + 1),
+    ),
+    (
+        "heads",
+        lambda d, t: setattr(d, "num_attention_heads", d.num_attention_heads + 1),
+    ),
+    (
+        "kv_heads",
+        lambda d, t: setattr(d, "num_key_value_heads", d.num_key_value_heads + 1),
+    ),
+    ("head_dim", lambda d, t: setattr(d, "head_dim", d.head_dim + 1)),
+    ("mlp", lambda d, t: setattr(d, "intermediate_size", d.intermediate_size + 1)),
+    (
+        "max_positions",
+        lambda d, t: setattr(
+            d, "max_position_embeddings", d.max_position_embeddings + 1
+        ),
+    ),
+    (
+        "rope_theta",
+        lambda d, t: d.rope_parameters.__setitem__(
+            "rope_theta", d.rope_parameters["rope_theta"] + 1
+        ),
+    ),
+    ("window", lambda d, t: setattr(d, "sliding_window", d.sliding_window + 1)),
+    ("layer_types", lambda d, t: setattr(d, "layer_types", ["full_attention"])),
+    ("taps", lambda d, t: d.dflash_config.__setitem__("target_layer_ids", [0])),
+    ("mask", lambda d, t: d.dflash_config.__setitem__("mask_token_id", 0)),
+    (
+        "conv_kernel",
+        lambda d, t: d.dflash_config.__setitem__("conv_kernel_size", 3),
+    ),
+    (
+        "conv_group",
+        lambda d, t: d.dflash_config.__setitem__("conv_group_size", 8),
+    ),
+    (
+        "selector_rank",
+        lambda d, t: d.dflash_config.__setitem__("selector_rank", 128),
+    ),
+    ("top_k", lambda d, t: d.dflash_config.__setitem__("selector_top_k", 1)),
+    ("block", lambda d, t: d.dflash_config.__setitem__("block_size", 7)),
+)
+
+
+@pytest.mark.parametrize("profile_id", PROFILE_CASES)
+@pytest.mark.parametrize(("_field", "mutate"), _NEAR_MISS_FIELDS)
+def test_every_load_bearing_profile_field_rejects_near_misses(
+    profile_id, _field, mutate
+):
+    draft, target = dflash2_profile_configs(profile_id)
+    mutate(draft, target)
+    with pytest.raises(ValueError, match="no exact DFlash2 profile"):
+        resolve_dflash2_profile(draft, target)
+
+
+def test_profile_matching_rejects_ambiguity(monkeypatch):
+    import atom.models.qwen38.dflash2_contract as contract
+
+    draft, target = dflash2_profile_configs("qwen38")
+    monkeypatch.setattr(
+        contract,
+        "DFLASH2_PROFILES",
+        (*contract.DFLASH2_PROFILES, contract.DFLASH2_PROFILES[0]),
+    )
+    with pytest.raises(ValueError, match="ambiguous"):
+        contract.resolve_dflash2_profile(draft, target)
