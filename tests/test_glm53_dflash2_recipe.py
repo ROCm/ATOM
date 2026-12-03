@@ -52,7 +52,8 @@ def test_recipe_defines_five_task_metrics_and_state_validation():
         "TTFT",
     ):
         assert metric in text
-    assert "0 1 2 3 4 5 6 7 real" in text
+    assert "for width in 1 3 7" in text
+    assert 'for accepted in $(seq 0 "${width}") real' in text
     assert "DSA index" in text
     assert "MLA" in text
     assert "prefix" in text
@@ -80,7 +81,9 @@ def test_recipe_states_initial_refusals_and_exact_tp4_test():
 def test_recipe_runs_full_bf16_fp8_forced_and_natural_state_matrix():
     text = _text()
     assert "for draft_kv in bf16 fp8" in text
-    assert "for accepted in 0 1 2 3 4 5 6 7 real" in text
+    assert "for width in 1 3 7" in text
+    assert 'for accepted in $(seq 0 "${width}") real' in text
+    assert 'ATOM_GLM53_DSA_DFLASH2_WIDTH="${width}"' in text
     assert 'ATOM_GLM53_DSA_DFLASH2_DRAFT_KV_DTYPE="${draft_kv}"' in text
     assert "--spec-decode-kv-cache-dtype" in text
     assert "target-only reference" in text
