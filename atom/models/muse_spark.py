@@ -33,6 +33,7 @@ from aiter.dist.communication_op import (
     tensor_model_parallel_all_reduce,
 )
 from aiter.dist.parallel_state import get_pp_group, get_tensor_model_parallel_world_size
+from aiter.jit.utils.chip_info import get_gfx
 from aiter.rotary_embedding import get_rope
 from torch import nn
 
@@ -45,7 +46,7 @@ from atom.model_ops.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from atom.model_ops.moe import FusedMoE
+from atom.model_ops.moe import FusedMoE, UnquantizedFusedMoEMethod
 from atom.model_ops.utils import atom_parameter
 from atom.models.muse_spark_math import (
     muse_logits,
@@ -325,6 +326,14 @@ class MuseSparkMoE(nn.Module):
             custom_routing_function=_slot_routing,
             config=config,
         )
+        if get_gfx() == "gfx1250" and isinstance(
+            self.experts.quant_method, UnquantizedFusedMoEMethod
+        ):
+            from atom.models.muse_spark_bf16 import MuseSparkBF16MoEMethod
+
+            self.experts.quant_method = MuseSparkBF16MoEMethod(
+                self.experts.quant_method.moe
+            )
         unsupported = _slot_moe_unsupported(self.experts, atom_config)
         if unsupported:
             raise NotImplementedError(unsupported)
