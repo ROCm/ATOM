@@ -127,9 +127,6 @@ class PPEngineCoreProc(EngineCore):
             self.scheduler.shutdown_kv_events()
             self.scheduler.close_kv_connector()
 
-    def begin_drain(self) -> None:
-        raise RuntimeError("pipeline parallelism cannot drain")
-
     def pause_generation(self, deadline: float) -> None:
         """On the head, schedule nothing more and retire what is in flight.
 

@@ -95,7 +95,7 @@ def test_a_drain_closes_admission_a_new_request_queues_and_starts_after_it_ends(
 
     assert _close(engine)["drained"] is False, "two requests are running"
     assert (
-        sched._admission_closed and not engine._generation_paused
+        sched.admission_closed and not engine._generation_paused
     )  # no hold of the engine
     new = _new_seq()
     sched.add(new)  # an ordinary arrival: the waiting queue, nothing beside it
@@ -107,7 +107,7 @@ def test_a_drain_closes_admission_a_new_request_queues_and_starts_after_it_ends(
     assert new in sched.waiting
 
     assert "error" not in _command(engine, action="open")
-    assert not sched._admission_closed
+    assert not sched.admission_closed
     _, active = sched.schedule()
     assert new.id in active
 
@@ -178,7 +178,7 @@ def test_an_engine_that_is_held_refuses_and_keeps_admission_open(flag):
 
     assert (
         "cannot drain: the engine is held" in reply["error"]
-        and not engine.scheduler._admission_closed
+        and not engine.scheduler.admission_closed
     )
 
 
@@ -200,7 +200,7 @@ def test_the_engines_that_cannot_drain_refuse(cls):
     reply = _command(engine, action="close")
 
     assert "cannot drain" in reply["error"]
-    assert not getattr(sched, "_admission_closed", False)
+    assert not getattr(sched, "admission_closed", False)
     # the manager reopens every engine it asked, the refusing ones included: that must be harmless
     assert "error" not in _command(engine, action="open")
 

@@ -1031,9 +1031,18 @@ class EngineUtilityHandler:
         engine, action = self.engine, args.get("action")
         try:
             if action == "close":
-                engine.begin_drain()
-            elif action == "open":
-                engine.scheduler.open_admission()
+                from atom.model_engine.engine_core import DecodeEngineCore, PrefillEngineCore
+                from atom.model_engine.pp_engine_core import PPEngineCoreProc
+
+                if engine._is_engine_held() or isinstance(
+                    engine, (PrefillEngineCore, DecodeEngineCore, PPEngineCoreProc)
+                ):
+                    raise RuntimeError(
+                        "cannot drain: the engine is held (paused, weights offloaded, a "
+                        "weight sync) or is a P/D instance or pipeline parallel"
+                    )
+            if action:
+                engine.scheduler.admission_closed = action == "close"
             drained = (
                 engine.scheduler.is_finished() and not engine.has_pending_kv_work()
             )

@@ -5,7 +5,7 @@ and the ones that arrive meanwhile are **held, not rejected** (they run after th
 adds; `pause_generation(mode="keep")` / `resume_generation()` are untouched.
 
 1. On enter, one synchronous command (`DRAIN_CMD`, `action="close"`) makes every engine close its scheduler's admission
-   (`EngineCore.begin_drain`, then `Scheduler.close_admission`).
+   (the handler checks that the engine can, then sets `scheduler.admission_closed`).
 2. It then asks the same command (no action) until every engine answers drained
    (`scheduler.is_finished() and not engine.has_pending_kv_work()`, the same predicate `prepare_kv_change` waits on for
    KV transfers in flight), or raises `TimeoutError` at `timeout`.
@@ -24,8 +24,8 @@ adds; `pause_generation(mode="keep")` / `resume_generation()` are untouched.
   promotion starts it until the scope exits.
 - **One drain at a time, ownership by construction.** A second `drained()` while one is active is refused
   (`RuntimeError`), and an engine that is held (paused with `keep`, weights offloaded, a weight sync in progress) refuses.
-  The dedicated P/D prefill and decode instances and pipeline parallelism refuse too (`EngineCore.begin_drain`,
-  `PPEngineCoreProc.begin_drain`); the engines this drain had already closed are reopened.
+  The dedicated P/D prefill and decode instances and pipeline parallelism refuse too (checked in the handler); the engines
+  this drain had already closed are reopened.
 - **Caller**: the recapture of the recipe switch (`LLMEngine.recapture`, ROCm/ATOM#4080, which depends on this PR) runs
   its capture inside `with core_mgr.drained(timeout):`. Nothing in this PR calls it.
 - Unlike vLLM, whose `pause_generation(mode="wait")` rejects new requests with `RetryableRequestError` until the resume,
