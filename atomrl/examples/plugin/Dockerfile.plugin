@@ -94,7 +94,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --no-deps "sglang-router==0.2.3" && \
     python -c "import sglang, torch; assert torch.version.hip is not None"
 ENV MILES_ROOT=/workspace/miles \
-    PYTHONPATH="/workspace/Megatron-LM:/workspace/ATOM:/workspace/ATOM/atomrl"
+    PYTHONPATH="/workspace/Megatron-LM:/workspace/ATOM:/workspace/ATOM/atomrl:${PYTHONPATH:-}"
 RUN python -m pytest /workspace/ATOM/atomrl/examples/plugin/test_plugin_adapters.py -q && \
     python /workspace/ATOM/atomrl/examples/plugin/verify_installed_plugin.py miles
 

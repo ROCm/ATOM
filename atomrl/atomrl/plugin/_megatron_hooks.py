@@ -20,7 +20,11 @@ def megatron_init(args: Namespace) -> None:
     """Create the Lumen FP8 manager after Megatron distributed init."""
     global _fp8_manager
 
-    _fp8_manager = None
+    if _fp8_manager is not None:
+        raise RuntimeError(
+            "atomrl FP8 manager is already initialized in this process; "
+            "re-entry could reuse stale model or scaling state"
+        )
     fp8_config = getattr(args, "atomrl_fp8_config", None)
     if fp8_config is None and os.environ.get("ATOMRL_PLUGIN_TRAIN_FP8") == "1":
         from atomrl.core.config import QuantizationConfig, TrainingQuantConfig
@@ -169,7 +173,10 @@ def _reload_full_checkpoint(args: Any, checkpoint_dir: str) -> None:
     """Reload a complete checkpoint on ATOM once, from distributed rank zero."""
     import torch.distributed as dist
 
-    if dist.is_initialized() and dist.get_rank() != 0:
+    if dist.is_initialized():
+        if dist.get_rank() != 0:
+            return
+    elif int(os.environ.get("LOCAL_RANK", "0")) != 0:
         return
     manager = getattr(args, "_atomrl_atom_manager", None)
     if manager is None:

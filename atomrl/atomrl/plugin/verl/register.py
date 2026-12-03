@@ -27,6 +27,7 @@ _rollout_registered = False
 _replica_registered = False
 _fsdp_engines_registered = False
 _megatron_engine_registered = False
+_WEIGHT_SHARD_MAX_BYTES = 1 << 30
 
 
 # ---------------------------------------------------------------------------
@@ -70,19 +71,30 @@ class ATOMRolloutAdapter:
         if self._manager is None:
             logger.debug("ATOMRolloutAdapter.update_weights: no manager; skipping")
             return
+        if wire_format != "named_tensors":
+            raise NotImplementedError(
+                f"ATOM rollout does not support verl {wire_format!r} weight updates; "
+                "use the named_tensors wire format"
+            )
 
         import tempfile
 
         from safetensors.torch import save_file
 
-        state_dict = {
-            name: tensor.detach().contiguous().cpu() for name, tensor in weights
-        }
-        if not state_dict:
+        is_async_stream = hasattr(weights, "__aiter__")
+        if is_async_stream:
+            weight_iter = weights.__aiter__()
+            try:
+                first_weight = await anext(weight_iter)
+            except StopAsyncIteration:
+                first_weight = None
+        else:
+            weight_iter = iter(weights)
+            first_weight = next(weight_iter, None)
+        if first_weight is None:
             logger.warning("ATOMRolloutAdapter.update_weights: empty weight stream")
             return
 
-        self._weight_version += 1
         replica_node_ids = set(getattr(self._manager, "replica_node_ids", ()) or ())
         driver_node_id = getattr(self._manager, "driver_node_id", None)
         remote_replica = bool(
@@ -97,11 +109,47 @@ class ATOMRolloutAdapter:
                 "set ATOMRL_SHARED_WEIGHT_DIR "
                 "to storage mounted at the same path on every node"
             )
+
+        self._weight_version += 1
         with tempfile.TemporaryDirectory(
             prefix=f"atomrl-verl-v{self._weight_version:06d}-",
             dir=staging_root,
         ) as weight_dir:
-            save_file(state_dict, f"{weight_dir}/model.safetensors")
+            shard: dict[str, Any] = {}
+            shard_bytes = 0
+            shard_index = 0
+
+            def write_shard() -> None:
+                nonlocal shard, shard_bytes, shard_index
+                if not shard:
+                    return
+                shard_index += 1
+                save_file(
+                    shard,
+                    f"{weight_dir}/model-{shard_index:05d}.safetensors",
+                )
+                shard = {}
+                shard_bytes = 0
+
+            def add_weight(name, tensor) -> None:
+                nonlocal shard_bytes
+                contiguous = tensor.detach().contiguous()
+                tensor_bytes = contiguous.nbytes
+                if shard and shard_bytes + tensor_bytes > _WEIGHT_SHARD_MAX_BYTES:
+                    write_shard()
+                shard[name] = contiguous.cpu()
+                shard_bytes += tensor_bytes
+                if shard_bytes >= _WEIGHT_SHARD_MAX_BYTES:
+                    write_shard()
+
+            add_weight(*first_weight)
+            if is_async_stream:
+                async for name, tensor in weight_iter:
+                    add_weight(name, tensor)
+            else:
+                for name, tensor in weight_iter:
+                    add_weight(name, tensor)
+            write_shard()
             self._manager.wake_all(tags=["weights"])
             self._manager.reload_weights_from_path(weight_dir)
             self._manager.wake_all(tags=["kv_cache"])

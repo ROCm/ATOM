@@ -15,6 +15,26 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
+def _get_tokenizer(
+    manager: Any,
+    framework: str,
+    processing: Any,
+    model_path: str,
+) -> Any:
+    """Reuse the host tokenizer for this manager and model."""
+    cache = getattr(manager, "_atomrl_plugin_tokenizers", None)
+    if cache is None:
+        cache = {}
+        manager._atomrl_plugin_tokenizers = cache
+    key = (framework, model_path)
+    if key not in cache:
+        cache[key] = processing.load_tokenizer(
+            model_path,
+            trust_remote_code=True,
+        )
+    return cache[key]
+
+
 async def _score_samples(
     framework: str,
     args: Any,
@@ -243,10 +263,7 @@ def generate_rollout(
     )
     if not model_path:
         raise ValueError("args must define 'hf_checkpoint' or 'model_name'")
-    tokenizer = processing.load_tokenizer(
-        model_path,
-        trust_remote_code=True,
-    )
+    tokenizer = _get_tokenizer(manager, framework, processing, model_path)
     if evaluation:
         return _generate_eval(
             framework,

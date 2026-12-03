@@ -75,7 +75,11 @@ def test_plugin_docker_sources_require_explicit_revisions():
         "pip install --no-build-isolation --no-deps -e /workspace/ATOM/atomrl"
         in dockerfile
     )
-    assert dockerfile.count(':/workspace/ATOM/atomrl:${PYTHONPATH:-}"') == 2
+    assert dockerfile.count(':/workspace/ATOM/atomrl:${PYTHONPATH:-}"') == 3
+    assert (
+        'PYTHONPATH="/workspace/Megatron-LM:/workspace/ATOM:'
+        '/workspace/ATOM/atomrl:${PYTHONPATH:-}"'
+    ) in dockerfile
     assert "ENV VIME_ROOT=/workspace/vime" in dockerfile
     assert "ENV MILES_ROOT=/workspace/miles" in dockerfile
     test_script = (PROJECT_ROOT / "examples" / "plugin" / "test.sh").read_text(
@@ -163,6 +167,7 @@ def test_megatron_hook_modules_import_without_optional_framework(module_name):
 
 def test_megatron_fp8_toggle_builds_the_config_consumed_by_the_hook(monkeypatch):
     hooks = importlib.import_module("atomrl.plugin._megatron_hooks")
+    monkeypatch.setattr(hooks, "_fp8_manager", None)
     created = []
     managers = []
     fp8_training = types.ModuleType("atomrl.quantization.fp8_training")
@@ -187,6 +192,8 @@ def test_megatron_fp8_toggle_builds_the_config_consumed_by_the_hook(monkeypatch)
     args = ImmutableArgs()
 
     hooks.megatron_init(args)
+    with pytest.raises(RuntimeError, match="already initialized"):
+        hooks.megatron_init(args)
 
     assert len(created) == 1
     assert created[0].training.fp8 == "fp8"
@@ -465,6 +472,24 @@ def test_checkpoint_reload_runs_on_rank_zero_only(monkeypatch, framework):
         ("reload", "/weights/v1"),
         ("wake", ["kv_cache"]),
     ]
+
+
+def test_checkpoint_reload_uses_local_rank_when_distributed_is_uninitialized(
+    monkeypatch,
+):
+    hooks = importlib.import_module("atomrl.plugin._megatron_hooks")
+    manager = _FakeManager()
+    args = SimpleNamespace(_atomrl_atom_manager=manager)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    monkeypatch.setenv("LOCAL_RANK", "1")
+
+    hooks.update_weight_post_write(args, "/weights/v1", [])
+    assert manager.reloaded == []
+
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setattr(Path, "exists", lambda self: True)
+    hooks.update_weight_post_write(args, "/weights/v1", [])
+    assert manager.reloaded == ["/weights/v1"]
 
 
 def test_miles_disk_delta_reload_is_rejected(monkeypatch):
@@ -779,6 +804,30 @@ def test_training_rollout_converts_chat_samples_and_always_sleeps(
     assert manager.slept
 
 
+def test_rollout_tokenizer_is_cached_on_manager(monkeypatch):
+    rollout_adapter = importlib.import_module("atomrl.plugin._sglang_host_rollout")
+    manager = SimpleNamespace()
+    processing = SimpleNamespace()
+    loaded = []
+
+    def load_tokenizer(model_path, **kwargs):
+        tokenizer = object()
+        loaded.append((model_path, kwargs, tokenizer))
+        return tokenizer
+
+    processing.load_tokenizer = load_tokenizer
+
+    first = rollout_adapter._get_tokenizer(manager, "miles", processing, "/models/qwen")
+    second = rollout_adapter._get_tokenizer(
+        manager, "miles", processing, "/models/qwen"
+    )
+
+    assert first is second
+    assert loaded == [
+        ("/models/qwen", {"trust_remote_code": True}, first),
+    ]
+
+
 def test_training_rollout_submits_a_bounded_batch_before_waiting(monkeypatch):
     hooks = importlib.import_module("atomrl.plugin.miles.hooks")
     submitted = []
@@ -1017,6 +1066,84 @@ def test_verl_weight_sync_uses_scoped_checkpoint(monkeypatch):
     assert written_paths and not written_paths[0].parent.exists()
 
 
+def test_verl_weight_sync_rejects_delta_flush_wire_format():
+    register = importlib.import_module("atomrl.plugin.verl.register")
+    adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
+    adapter._manager = _FakeManager()
+    adapter._weight_version = 0
+
+    with pytest.raises(NotImplementedError, match="delta_flush"):
+        asyncio.run(
+            adapter.update_weights(
+                iter(()),
+                wire_format="delta_flush",
+            )
+        )
+
+
+def test_verl_weight_sync_writes_bounded_shards_while_consuming(monkeypatch):
+    register = importlib.import_module("atomrl.plugin.verl.register")
+    adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
+    adapter._manager = _FakeManager()
+    adapter._weight_version = 0
+    monkeypatch.setattr(register, "_WEIGHT_SHARD_MAX_BYTES", 1, raising=False)
+    written = []
+
+    safetensors_torch = types.ModuleType("safetensors.torch")
+
+    def save_file(state_dict, path):
+        written.append((set(state_dict), Path(path).name))
+        Path(path).touch()
+
+    safetensors_torch.save_file = save_file
+    safetensors = types.ModuleType("safetensors")
+    safetensors.__path__ = []
+    safetensors.torch = safetensors_torch
+    monkeypatch.setitem(sys.modules, "safetensors", safetensors)
+    monkeypatch.setitem(sys.modules, "safetensors.torch", safetensors_torch)
+
+    def weights():
+        yield "first", torch.ones(2)
+        assert written == [({"first"}, "model-00001.safetensors")]
+        yield "second", torch.ones(2)
+
+    asyncio.run(adapter.update_weights(weights()))
+
+    assert written == [
+        ({"first"}, "model-00001.safetensors"),
+        ({"second"}, "model-00002.safetensors"),
+    ]
+
+
+def test_verl_weight_sync_accepts_async_named_tensor_stream(monkeypatch):
+    register = importlib.import_module("atomrl.plugin.verl.register")
+    adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
+    adapter._manager = _FakeManager()
+    adapter._weight_version = 0
+    written = []
+
+    safetensors_torch = types.ModuleType("safetensors.torch")
+
+    def save_file(state_dict, path):
+        written.append(set(state_dict))
+        Path(path).touch()
+
+    safetensors_torch.save_file = save_file
+    safetensors = types.ModuleType("safetensors")
+    safetensors.__path__ = []
+    safetensors.torch = safetensors_torch
+    monkeypatch.setitem(sys.modules, "safetensors", safetensors)
+    monkeypatch.setitem(sys.modules, "safetensors.torch", safetensors_torch)
+
+    async def weights():
+        yield "weight", torch.ones(2)
+
+    asyncio.run(adapter.update_weights(weights()))
+
+    assert written == [{"weight"}]
+    assert adapter._manager.reloaded
+
+
 def test_verl_weight_sync_keeps_checkpoint_until_slow_reload_finishes(monkeypatch):
     register = importlib.import_module("atomrl.plugin.verl.register")
     entered = threading.Event()
@@ -1025,7 +1152,7 @@ def test_verl_weight_sync_keeps_checkpoint_until_slow_reload_finishes(monkeypatc
 
     class SlowManager(_FakeManager):
         def reload_weights_from_path(self, path):
-            checkpoint = Path(path) / "model.safetensors"
+            checkpoint = Path(path) / "model-00001.safetensors"
             assert checkpoint.is_file()
             observed_paths.append(checkpoint)
             entered.set()
