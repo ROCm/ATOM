@@ -77,3 +77,20 @@ def test_shapes_lists_the_models_uncovered_tables(tmp_path, capsys):
         "not covered: a8w8_bpreshuffle_tuned_gemm_minimax_m3.csv (1 gfx1250 rows)"
         in capsys.readouterr().out
     )
+
+
+def test_compare_drops_only_times_below_the_peak(tmp_path, capsys):
+    row = "({}, {}, {}, 128x128) | {} | OK\n"
+    write(
+        tmp_path / "old.log",
+        row.format(16, 7168, 14336, 200.0) + row.format(16384, 67584, 7168, 2689.0),
+    )
+    write(
+        tmp_path / "new.log",
+        row.format(16, 7168, 14336, 10.5) + row.format(16384, 67584, 7168, 20.6),
+    )
+    kernel_ab.compare(str(tmp_path / "old.log"), str(tmp_path / "new.log"))
+    out = capsys.readouterr().out
+    # 20x faster at M16 is real (an untuned shape got a row); 20.6 us at M16384 is 770 PFLOPS
+    assert "left out: 1, e.g. [(16384, 67584, 7168, '128x128')]" in out
+    assert "geomean 0.052" in out

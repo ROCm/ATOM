@@ -94,6 +94,16 @@ def load(path):
     return out
 
 
+# MI455X dense peaks, FLOP/s (the PEAK table of LLM-Booster #738's breakdown script)
+PEAK = {"bf16": 5033e12, "fp8": 20133e12}
+
+
+def flops_floor_us(shape):
+    """The shortest time a GEMM of this shape can take at the dense peak, in us."""
+    m, n, k, rest = shape
+    return 2 * m * n * k / PEAK["bf16" if "bfloat16" in rest else "fp8"] * 1e6
+
+
 def gmean(xs):
     return math.exp(sum(math.log(x) for x in xs) / len(xs))
 
@@ -113,11 +123,12 @@ def compare(old_log, new_log, rep_log=None):
     if not common:
         return
     r = {s: new[s] / old[s] for s in common}
-    # a tuner's run_perftest can miss kernels (seen on aiter main 12-02: 20 us for M16384 N67584 K7168)
-    suspect = sorted(s for s in r if not 0.1 <= r[s] <= 10)
+    # A tuner's run_perftest can miss kernels (aiter main 12-02: 20 us for M16384 N67584
+    # K7168). A time below what the dense peak allows is not a measurement.
+    suspect = sorted(s for s in r if min(old[s], new[s]) < flops_floor_us(s))
     if suspect:
         print(
-            f"suspect timing, moved more than 10x and left out: {len(suspect)} shapes, e.g. {suspect[:3]}"
+            f"faster than the peak allows, left out: {len(suspect)}, e.g. {suspect[:3]}"
         )
         r = {s: v for s, v in r.items() if s not in suspect}
         common = sorted(r)
