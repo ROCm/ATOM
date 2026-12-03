@@ -4,7 +4,7 @@
 """Muse Spark Open, served text-only (``MuseSparkForConditionalGeneration``).
 
 The text stack differs from a plain MoE decoder in five places, all written
-out in eager torch here (accuracy first, no fusions yet):
+out below:
 
 * The residual stream is fp32, and each sub-block joins it through a
   norm-preserving gated residual (``alpha * stream + beta * branch``) after a
@@ -28,6 +28,7 @@ from typing import ClassVar
 
 import torch
 import torch.nn.functional as F
+from aiter import QuantType
 from aiter.dist.communication_op import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
@@ -239,6 +240,7 @@ class MuseSparkAttention(nn.Module):
         self.norm_eps = config.rms_norm_eps
         self.qk_scale = config.qk_scale_factor
 
+        self.register_buffer("qkvg_weight", None, persistent=False)
         self.qkv_proj = QKVParallelLinear(
             hidden_size=config.hidden_size,
             head_size=self.head_dim,
@@ -289,6 +291,28 @@ class MuseSparkAttention(nn.Module):
             prefix=f"{prefix}.attn",
         )
 
+    def process_weights_after_loading(self) -> None:
+        qkv, gate = self.qkv_proj, self.gate_proj
+        if not (
+            get_gfx() == "gfx1250"
+            and qkv.weight.is_cuda
+            and qkv.weight.dtype == gate.weight.dtype == torch.bfloat16
+            and qkv.quant_type.value == gate.quant_type.value == QuantType.No.value
+            and not (qkv.quant_config and qkv.quant_config.online_quant)
+            and (self.q_size + 2 * self.kv_size) % 128 == self.q_size % 128 == 0
+        ):
+            return
+        # Keep the original checkpoint shard loaders. Both parameters now view
+        # their own rows of the one allocation used by the fused projection.
+        if self.qkvg_weight is None:
+            self.qkvg_weight = torch.cat((qkv.weight.data, gate.weight.data))
+        else:
+            self.qkvg_weight[: qkv.weight.size(0)].copy_(qkv.weight)
+            self.qkvg_weight[qkv.weight.size(0) :].copy_(gate.weight)
+        qkv.weight.data, gate.weight.data = self.qkvg_weight.split(
+            [qkv.weight.size(0), gate.weight.size(0)]
+        )
+
     def _head_rms(self, x: torch.Tensor) -> torch.Tensor:
         shape = x.shape
         return muse_rms(x.reshape(-1, self.head_dim), None, self.norm_eps).reshape(
@@ -296,9 +320,15 @@ class MuseSparkAttention(nn.Module):
         )
 
     def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-        qkv = self.qkv_proj(x)
+        if self.qkvg_weight is not None:
+            projected = tgemm.mm(x, self.qkvg_weight, otype=x.dtype)
+            qkv, gate = projected.split(
+                [self.q_size + 2 * self.kv_size, self.q_size], -1
+            )
+        else:
+            qkv = self.qkv_proj(x)
+            gate = self.gate_proj(x)
         q, k, v = torch.split(qkv, [self.q_size, self.kv_size, self.kv_size], dim=-1)
-        gate = self.gate_proj(x)
         dtype = x.dtype
         q = (self._head_rms(q).to(dtype) * self.qk_scale).contiguous()
         k = self._head_rms(k).to(dtype).contiguous()
