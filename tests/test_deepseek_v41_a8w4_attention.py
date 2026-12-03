@@ -204,7 +204,9 @@ def test_support_is_requeried_before_each_q_producer(api, bounded):
     queries = SimpleNamespace(positions=object()) if bounded else None
     for rows, supported in ((65536, True), (65537, False), (4, True)):
         query = SimpleNamespace(shape=torch.Size((1, rows, 64, 512)), device="cuda:1")
-        step = SimpleNamespace(decode=False, requests=(object(),))
+        step = SimpleNamespace(
+            decode=False, requests=(object(),), prefill_attention_graph=False
+        )
         assert (
             scope["_prepare_attention"](
                 owner, query, object(), cache, step, object(), queries
@@ -285,7 +287,9 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
         torch.empty(10, 16, dtype=torch.uint8),
     )
     csr = tuple(torch.zeros(3, dtype=torch.int32) for _ in range(4))
-    step = SimpleNamespace(decode=decode, requests=(object(),))
+    step = SimpleNamespace(
+        decode=decode, requests=(object(),), prefill_attention_graph=False
+    )
     cache = SimpleNamespace(
         packed=True,
         kv_fp8=False,

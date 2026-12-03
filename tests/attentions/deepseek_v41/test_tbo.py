@@ -22,7 +22,11 @@ from atom.utils.tbo.ubatch_splitting import (
     cut_prefill_ubatches,
 )
 from atom.utils.tbo.ubatch_wrapper import UBatchWrapper
-from tests.attentions.deepseek_v41.helpers import metadata_buffers, stage_query_layout
+from tests.attentions.deepseek_v41.helpers import (
+    metadata_buffers,
+    metadata_builder,
+    stage_query_layout,
+)
 
 
 def attach_ubatch_buffers(builder, max_tokens):
@@ -69,7 +73,7 @@ def make_builder(device, kv_dtype="bf16"):
         kv_dtype=kv_dtype,
     )
     cache = PagedAttentionCache(geo, 8, 4, device, max_tokens=32)
-    builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder = metadata_builder(DeepseekV41MetadataBuilder)
     builder.device, builder.geometry, builder.block_size = device, geo, 32
     builder.cache = cache
     builder.model_runner = SimpleNamespace(
@@ -881,7 +885,11 @@ def test_dp_moe_original_schedule_preserves_outputs(
     monkeypatch.setattr(moe, "dp_gather_routed_rows", gather)
     monkeypatch.setattr(moe, "reduce_scatterv", scatter)
     monkeypatch.setattr(moe, "reduce_scatter_with_unpadding", scatter)
-    layer = SimpleNamespace(
+
+    class GatherLayer(SimpleNamespace):
+        gathers_dp_rows = moe.FusedMoE.gathers_dp_rows
+
+    layer = GatherLayer(
         dp_size=2,
         moe_parallel_config=SimpleNamespace(
             use_all2all_kernels=False, dp_logical_ratio=1, pcp_merge=False
@@ -1181,10 +1189,15 @@ def test_fp4_page_budget_includes_persistent_microbatch_metadata(monkeypatch, kv
     hf = normalize_hf_config(json.loads(fixture.read_text()))
     runner = SimpleNamespace(
         block_size=256,
+        enforce_eager=False,
+        warmup_max_tokens=lambda: 16,
         forward_vars=metadata_buffers(2, 16, 8, "cpu"),
         config=SimpleNamespace(
             hf_config=hf,
             speculative_config=None,
+            plugin_config=None,
+            disagg_is_decode=False,
+            enable_dp_attention=False,
             kv_cache_dtype=kv_dtype,
             index_cache_dtype="fp4",
             index_cache_layout="preshuffle",
