@@ -7,6 +7,11 @@
 submits its tier load before the request's turn to prefill. This module keeps
 what it needs to bound that (the requests holding such blocks) and to report on
 it (one INFO line per interval).
+
+It also decides when early loading stands down for a while (`observe`,
+`loads_stalled`): early loads are an optimisation the engine never needs, so
+whenever the engine looks like it is falling behind they stop, and loads start
+from the admission pass alone, as with early loading off.
 """
 
 from __future__ import annotations
@@ -32,14 +37,37 @@ LIMIT_REASONS = (
 )
 
 
+#: Reasons a whole tick started no early load, before looking at any request.
+TICK_REASONS = ("inflight_cap", "stalled", "backoff")
+
+
 class EarlyLoadState:
-    """Requests holding early-loaded blocks, per-request skip memory, counters."""
+    """Requests holding early-loaded blocks, per-request skip memory, counters,
+    and the stand-down rules (`observe`, `loads_stalled`)."""
 
     LOG_INTERVAL_S = 60.0
     # Forget skip memory of requests that left `waiting` this often (in ticks).
     PRUNE_TICKS = 256
 
-    def __init__(self) -> None:
+    def __init__(self, interval_s: float = 10.0, pipeline_depth: int = 1) -> None:
+        # The engine's throughput interval: the back-off compares one interval
+        # of prefill throughput and queue length with the one before.
+        self.interval_s = max(1e-3, float(interval_s))
+        # Steps a forward may queue behind before its own (the PP head's
+        # micro-batches in flight; 1 without PP): a load's dispatch fence waits
+        # out at most that many, so a load is late past that many steps and
+        # one more.
+        self.pipeline_depth = max(1, int(pipeline_depth))
+        self._iv_start: float | None = None
+        self._iv_tokens = 0
+        self._iv_batches = 0
+        self._iv_waiting = 0
+        self._prev_rate: float | None = None
+        # Mean time between prefill batches over the last full interval.
+        self.step_s: float | None = None
+        self.backing_off = False
+        self.backoffs = 0
+        self.tick_skips: Counter = Counter()
         # seq id -> (seq, monotonic time its load was submitted). A request
         # stays until it is scheduled for prefill, aborted or otherwise gone.
         self.entries: dict[Any, tuple[Any, float]] = {}
@@ -116,6 +144,71 @@ class EarlyLoadState:
         if self.entries.pop(seq_id, None) is not None and aborted:
             self.aborted += 1
 
+    # -- standing down ----------------------------------------------------------
+
+    def note_prefill_batch(self, tokens: int) -> None:
+        """A prefill batch of `tokens` new tokens was scheduled."""
+        self._iv_tokens += int(tokens)
+        self._iv_batches += 1
+
+    def observe(self, now: float, waiting: int) -> None:
+        """Close the throughput interval once it has run, and decide the next.
+
+        Early loading stands down for the next interval when, over the one just
+        closed, the waiting queue grew while prefill throughput fell below the
+        interval before: the engine is falling behind, and work early loads
+        add (their allocations, their copies beside the forwards, the
+        admissions they move) is the one part of it that is optional. It
+        resumes once an interval no longer shows both.
+        """
+        if self._iv_start is None:
+            self._iv_start, self._iv_waiting = now, int(waiting)
+            return
+        elapsed = now - self._iv_start
+        if elapsed < self.interval_s:
+            return
+        rate = self._iv_tokens / elapsed
+        grew = int(waiting) > self._iv_waiting
+        fell = self._prev_rate is not None and rate < self._prev_rate
+        self.step_s = elapsed / self._iv_batches if self._iv_batches else None
+        was = self.backing_off
+        self.backing_off = grew and fell
+        if self.backing_off and not was:
+            self.backoffs += 1
+            logger.warning(
+                "[EARLY-LOAD] standing down: waiting %d -> %d while prefill "
+                "fell %.0f -> %.0f tok/s over the last %.0fs; loads start from "
+                "the admission pass until that stops",
+                self._iv_waiting,
+                int(waiting),
+                self._prev_rate,
+                rate,
+                elapsed,
+            )
+        elif was and not self.backing_off:
+            logger.info(
+                "[EARLY-LOAD] resuming: waiting %d -> %d, prefill %.0f tok/s",
+                self._iv_waiting,
+                int(waiting),
+                rate,
+            )
+        self._prev_rate = rate
+        self._iv_start, self._iv_tokens, self._iv_batches = now, 0, 0
+        self._iv_waiting = int(waiting)
+
+    def loads_stalled(self, now: float, oldest_submitted: float | None) -> bool:
+        """Whether an early load in flight is late: older than the pipeline's
+        depth of steps plus one, at the last interval's step time. Its fence
+        waits out at most the forwards queued at its dispatch, so a load still
+        out past that is not finishing within its step; more early loads would
+        only add to what is not finishing."""
+        if oldest_submitted is None or self.step_s is None:
+            return False
+        return now - oldest_submitted > (self.pipeline_depth + 1) * self.step_s
+
+    def skip_tick(self, reason: str) -> None:
+        self.tick_skips[reason] += 1
+
     def held_blocks(self) -> int:
         return sum(len(seq.block_table) for seq, _ in self.entries.values())
 
@@ -140,16 +233,18 @@ class EarlyLoadState:
         if now - self._last_log < self.LOG_INTERVAL_S:
             return
         self._last_log = now
-        if not (self.submitted or self.skips or self.entries):
+        if not (self.submitted or self.skips or self.entries or self.tick_skips):
             return
         limit = {r: self.skips[r] for r in LIMIT_REASONS}
         cond = {r: n for r, n in sorted(self.skips.items()) if r not in LIMIT_REASONS}
+        ticks = {r: self.tick_skips[r] for r in TICK_REASONS}
         held = self.held_blocks()
         frac = held / total_blocks if total_blocks > 0 else 0.0
         wait_ms = 1e3 * self.wait_sum_s / self.wait_n if self.wait_n else 0.0
         logger.info(
             "[EARLY-LOAD] last %.0fs: submitted=%d (total %d) "
-            "skipped_by_limit=%s skipped_by_condition=%s aborted=%d "
+            "skipped_by_limit=%s skipped_by_condition=%s ticks_stood_down=%s "
+            "standing_down=%d (total %d) aborted=%d "
             "| held_blocks=%d (%.1f%% of %d) held_slots=%d of %d "
             "held_requests=%d room_waiters=%d "
             "| to_prefill n=%d avg_wait=%.0fms",
@@ -158,6 +253,9 @@ class EarlyLoadState:
             self.submitted_total,
             limit,
             cond,
+            ticks,
+            int(self.backing_off),
+            self.backoffs,
             self.aborted,
             held,
             100.0 * frac,
@@ -169,6 +267,7 @@ class EarlyLoadState:
             self.wait_n,
             wait_ms,
         )
+        self.tick_skips.clear()
         self.skips.clear()
         self.submitted = 0
         self.aborted = 0

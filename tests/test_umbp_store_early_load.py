@@ -7,7 +7,7 @@
 `Scheduler._early_load_tier_prefixes` admits and parks a waiting request as
 soon as its prefetched UMBP lookup has answered, on any tick and wherever it
 waits, rather than only when the admission pass reaches it with prefill budget
-to spare (``ATOM_UMBP_EARLY_LOAD``, on by default). The node is
+to spare (``ATOM_UMBP_EARLY_LOAD``, off by default). The node is
 `test_umbp_store_k3_e2e`'s: the real scheduler, `BlockManager`, state index
 and joint gate, the UMBP K3 scheduler under ``multi``, the PP head's poll and
 eight stage workers over a stood-in server, the last stage reporting a step
@@ -20,7 +20,9 @@ late. These tests check that:
 - the loads that land in one step all prefill in the next pass;
 - a prefetched answer past its TTL is asked again, off the scheduler thread,
   and the request still gets one load and one park;
-- the e2e scenarios hold with the early load taking every admission it can.
+- the e2e scenarios hold with the early load taking every admission it can;
+- the early loads in flight are bounded by the stage's load threads, a K3
+  tier's by its image load threads too.
 """
 
 from __future__ import annotations
@@ -144,9 +146,44 @@ def test_startup_says_whether_the_early_load_is_armed(
     assert any(says in r.getMessage() for r in caplog.records)
 
 
-def test_the_early_load_is_on_by_default(prefill_node, monkeypatch):
+def test_the_early_load_is_off_by_default(prefill_node, monkeypatch):
     monkeypatch.delenv("ATOM_UMBP_EARLY_LOAD", raising=False)
-    assert prefill_node(policy="eager").connector.supports_early_load
+    assert not prefill_node(policy="eager").connector.supports_early_load
+
+
+@pytest.mark.parametrize(
+    ("load_workers", "state_workers", "cap"),
+    [
+        (None, None, 4),  # both legs: DEFAULT_STATE_LOAD_WORKERS threads
+        (None, "2", 2),  # the KV leg follows the image threads
+        ("6", "2", 2),  # the image leg narrows a wider KV leg
+        ("1", None, 1),  # and the KV leg a wider image leg
+    ],
+)
+def test_early_loads_in_flight_are_bounded_by_the_load_threads(
+    prefill_node, monkeypatch, caplog, load_workers, state_workers, cap
+):
+    """A K3 tier hit lands once both legs have, so the early loads in flight
+    are bounded by the narrower leg's load threads: the threads the stage's
+    worker really runs (`config.kv_load_workers` / `state_load_workers`)."""
+    monkeypatch.setenv("ATOM_UMBP_EARLY_LOAD", "1")
+    for env, value in (
+        ("OFFLOAD_LOAD_WORKERS", load_workers),
+        ("ATOM_UMBP_STATE_LOAD_WORKERS", state_workers),
+    ):
+        if value is None:
+            monkeypatch.delenv(env, raising=False)
+        else:
+            monkeypatch.setenv(env, value)
+    with caplog.at_level(logging.INFO, logger="atom"):
+        node = prefill_node(policy="eager")
+    assert node.connector.early_load_inflight_cap == cap
+    assert node.sched.early_load_inflight_cap == cap
+    assert any(f"by {cap} in flight" in r.getMessage() for r in caplog.records)
+    # The threads every stage's worker runs, each leg's.
+    for stage in node.stages:
+        worker = stage.worker
+        assert min(worker.load_workers, worker._state_tier.load_workers) == cap
 
 
 # ------------------------------------------------- behind a refused request

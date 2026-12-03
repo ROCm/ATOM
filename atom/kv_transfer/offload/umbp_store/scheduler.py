@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import os
 import threading
 import time
 import weakref
@@ -56,14 +57,27 @@ from atom.kv_transfer.offload.umbp_store.config import (
     UMBPStoreOffloadConfig,
     check_engine_compatibility,
     endpoint_key,
+    kv_load_workers,
     parse_umbp_store_config,
     rank_lookup_addresses,
+    state_load_workers,
     store_namespace,
 )
 from atom.model_engine.state_lineage import StateImageLineage
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
+
+
+def load_workers_env() -> int | None:
+    """``OFFLOAD_LOAD_WORKERS`` when it is set, else None (the worker then runs
+    as many KV load threads as image load threads, `config.kv_load_workers`).
+    Read by both halves, so the scheduler bounds its early loads by the
+    threads the workers really run."""
+    if os.environ.get("OFFLOAD_LOAD_WORKERS", "").strip():
+        return envs.OFFLOAD_LOAD_WORKERS
+    return None
+
 
 # A prefetched answer older than this is asked again at admission: the server
 # evicts on its own, and a stale hit only costs a failed all-or-nothing load,
@@ -635,7 +649,7 @@ class UMBPStoreOffloadScheduler(KVStoreOffloadScheduler):
     (``save_policy: eager``: every computed prompt chunk is put after its
     prefill).
 
-    Early tier load (``ATOM_UMBP_EARLY_LOAD``, on by default, with lookup
+    Early tier load (``ATOM_UMBP_EARLY_LOAD``, off by default, with lookup
     threads): a waiting request whose prefetched lookup answered is admitted
     and parked for its load on any tick, wherever it waits
     (`Scheduler._early_load_tier_prefixes`), and prefills at its turn once the
@@ -694,7 +708,16 @@ class UMBPStoreOffloadScheduler(KVStoreOffloadScheduler):
         self.supports_early_load = bool(envs.ATOM_UMBP_EARLY_LOAD) and (
             int(cfg.lookup_threads) > 0
         )
+        self.early_load_inflight_cap: int | None = self._early_load_inflight_cap(cfg)
         self._log_early_load(int(cfg.lookup_threads))
+
+    def _early_load_inflight_cap(self, cfg: UMBPStoreOffloadConfig) -> int:
+        """Early loads in flight at once: the KV loads each stage's worker runs
+        at once (its load threads). A further early load would only queue
+        there, holding its blocks."""
+        return kv_load_workers(
+            cfg, load_workers_env(), envs.ATOM_UMBP_STATE_LOAD_WORKERS
+        )
 
     def _log_early_load(self, lookup_threads: int) -> None:
         """One INFO line: whether a GPU run has the early tier load armed."""
@@ -705,9 +728,13 @@ class UMBPStoreOffloadScheduler(KVStoreOffloadScheduler):
                 "answers, on any tick; bounded by "
                 "ATOM_OFFLOAD_EARLY_LOAD_KV_WATERMARK=%.2f and "
                 "ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC=%.2f of the KV pool and of "
-                "the Active Slots",
+                "the Active Slots, and by %d in flight (the KV load threads; a "
+                "Kimi-K3 tier also by its image load threads); stands down "
+                "while a load is late or the queue grows as prefill "
+                "throughput falls",
                 envs.ATOM_OFFLOAD_EARLY_LOAD_KV_WATERMARK,
                 envs.ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC,
+                int(self.early_load_inflight_cap or 0),
             )
         elif not envs.ATOM_UMBP_EARLY_LOAD:
             logger.info(
@@ -961,6 +988,14 @@ class _UMBPKimiK3(K3StateTierSchedulerMixin):
             "UMBP offload: Kimi-K3 KDA state tier on (one image object per "
             "boundary and PP stage); at most %d image stores in flight",
             self._state_max_pending_saves,
+        )
+
+    def _early_load_inflight_cap(self, cfg: UMBPStoreOffloadConfig) -> int:
+        """A joint load lands once both legs have: the image load threads bound
+        the early loads in flight as the KV load threads do."""
+        return min(
+            super()._early_load_inflight_cap(cfg),
+            state_load_workers(cfg, envs.ATOM_UMBP_STATE_LOAD_WORKERS),
         )
 
     @property

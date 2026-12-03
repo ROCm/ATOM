@@ -468,6 +468,48 @@ def test_the_copy_stream_waits_for_the_dispatch_fence_before_its_first_unpack(
     assert worker.get_finished().finished_loading == {request.load_operation}
 
 
+def test_steps_dispatch_and_poll_on_while_a_fence_holds_their_loads(
+    pipeline, monkeypatch
+):
+    """What the early tier load stands on: a load whose dispatch fence has not
+    passed holds no step. Step after step, the next dispatch
+    (`start_load_kv`) and the head's poll (`get_finished`) return at once with
+    nothing landed, and the only thread that waits for a copy is the reaper."""
+    p = pipeline(load_slots=8, load_workers=4)
+    worker, server = p.worker, p.server
+    requests = [_load(20 + i, 2, first_block=100 + 10 * i) for i in range(3)]
+    for i in range(3):
+        _stored(server, 20 + i, 2)
+    waiters = []
+    synchronize = FakeMark.synchronize
+
+    def watched(mark):
+        waiters.append(threading.current_thread().name)
+        synchronize(mark)
+
+    monkeypatch.setattr(FakeMark, "synchronize", watched)
+    started = time.monotonic()
+    for request in requests:  # a load per step
+        worker.start_load_kv(_meta([request]))
+        for _ in range(5):
+            assert worker.get_finished().finished_loading == set()
+    _wait_for(lambda: len(_gets(server)) == 6)
+    for _ in range(5):
+        assert worker.get_finished().finished_loading == set()
+    # A wait on the closed gate would have taken GATE_TIMEOUT_S, then raised.
+    assert time.monotonic() - started < GATE_TIMEOUT_S
+    assert threading.current_thread().name not in waiters
+
+    p.copies.gate.set()
+    done: set = set()
+    _wait_for(
+        lambda: done.update(worker.get_finished().finished_loading)
+        or len(done) == len(requests)
+    )
+    assert done == {request.load_operation for request in requests}
+    assert threading.current_thread().name not in waiters
+
+
 def test_a_load_thread_never_touches_the_forward_stream(pipeline):
     p = pipeline(load_slots=8, load_workers=4)
     worker, server = p.worker, p.server

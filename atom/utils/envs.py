@@ -2424,9 +2424,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # answered, on any scheduler tick and wherever it waits, instead of only
     # when the admission pass reaches it with prefill budget to spare; it
     # prefills at its turn. Bounded like the Mooncake Store's
-    # (ATOM_OFFLOAD_EARLY_LOAD_*). Needs umbp_store.lookup_threads > 0. On by
-    # default; 0 starts loads from the admission pass only, as before (A/B).
-    "ATOM_UMBP_EARLY_LOAD": lambda: _flag_env("ATOM_UMBP_EARLY_LOAD", "1"),
+    # (ATOM_OFFLOAD_EARLY_LOAD_*) and by the tier's load threads in flight, and
+    # stands down while a load is late or the waiting queue grows as prefill
+    # throughput falls. Needs umbp_store.lookup_threads > 0. Off by default
+    # until a P run validates it (a Kimi-K3 P with it on stalled once, cause
+    # unproven); 1 turns it on.
+    "ATOM_UMBP_EARLY_LOAD": lambda: _flag_env("ATOM_UMBP_EARLY_LOAD", "0"),
     # Chunks of computed prompts the miss accounting remembers, oldest dropped.
     "ATOM_OFFLOAD_MISS_ACCOUNTING_CHUNKS": lambda: _nonnegative_int_env(
         "ATOM_OFFLOAD_MISS_ACCOUNTING_CHUNKS", 4_000_000

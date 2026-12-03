@@ -154,6 +154,29 @@ class UMBPStoreOffloadConfig:
 _FIELDS = tuple(field.name for field in fields(UMBPStoreOffloadConfig))
 
 
+def state_load_workers(cfg: UMBPStoreOffloadConfig, env_workers: int | None) -> int:
+    """Kimi-K3 image load threads per stage: ``umbp_store.state_load_workers``,
+    else ``env_workers`` (``ATOM_UMBP_STATE_LOAD_WORKERS``, read by the
+    caller), else `DEFAULT_STATE_LOAD_WORKERS`."""
+    if cfg.state_load_workers is not None:
+        return int(cfg.state_load_workers)
+    return DEFAULT_STATE_LOAD_WORKERS if env_workers is None else int(env_workers)
+
+
+def kv_load_workers(
+    cfg: UMBPStoreOffloadConfig,
+    env_load_workers: int | None,
+    env_state_workers: int | None,
+) -> int:
+    """KV load threads per stage: ``env_load_workers`` (``OFFLOAD_LOAD_WORKERS``
+    when it is set, read by the caller), else as many as image load threads
+    (`state_load_workers`): a Kimi-K3 tier hit is released only once both
+    legs land, so neither leg's concurrency should cap the other's."""
+    if env_load_workers is not None:
+        return int(env_load_workers)
+    return state_load_workers(cfg, env_state_workers)
+
+
 def store_chunk_tokens(kv_transfer_config: Mapping[str, Any] | None) -> int:
     """The transfer granularity shared by routing and the UMBP connector."""
     return offcfg.connector_integer(
@@ -528,9 +551,11 @@ __all__ = [
     "check_engine_compatibility",
     "check_multinode_pp",
     "endpoint_key",
+    "kv_load_workers",
     "parse_umbp_store_config",
     "pp_nodes",
     "rank_lookup_addresses",
     "rank_nodes",
+    "state_load_workers",
     "store_namespace",
 ]

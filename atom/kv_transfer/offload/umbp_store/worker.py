@@ -43,7 +43,6 @@ legs.
 from __future__ import annotations
 
 import logging
-import os
 import time
 import uuid
 from typing import Any
@@ -65,18 +64,22 @@ from atom.kv_transfer.offload.metadata import LMCacheReqMeta
 from atom.kv_transfer.offload.umbp_store import taint
 from atom.kv_transfer.offload.umbp_store.client import UMBPStoreClient
 from atom.kv_transfer.offload.umbp_store.config import (
-    DEFAULT_STATE_LOAD_WORKERS,
     KEY_PREFIX,
     STATE_STORE_WORKERS,
     UMBP_LAYOUTS,
     UMBPStoreOffloadConfig,
     check_engine_compatibility,
     endpoint_key,
+    kv_load_workers,
     parse_umbp_store_config,
     rank_nodes,
+    state_load_workers,
     store_namespace,
 )
-from atom.kv_transfer.offload.umbp_store.scheduler import require_monotonic_clock_id
+from atom.kv_transfer.offload.umbp_store.scheduler import (
+    load_workers_env,
+    require_monotonic_clock_id,
+)
 from atom.kv_transfer.offload.umbp_store.state import (
     StateStagingPool,
     UMBPStateCodec,
@@ -135,19 +138,17 @@ class UMBPStoreOffloadConnector(K3StateTierWorkerMixin, KVStoreOffloadConnector)
         image load threads (`_state_load_workers`): a Kimi-K3 tier hit is
         released only once both legs land, so neither leg's concurrency
         should cap the other's."""
-        if os.environ.get("OFFLOAD_LOAD_WORKERS", "").strip():
-            return envs.OFFLOAD_LOAD_WORKERS
         kvc = getattr(config, "kv_transfer_config", {}) or {}
-        return cls._state_load_workers(cls._parse_store_config(kvc))
+        return kv_load_workers(
+            cls._parse_store_config(kvc),
+            load_workers_env(),
+            envs.ATOM_UMBP_STATE_LOAD_WORKERS,
+        )
 
     @staticmethod
     def _state_load_workers(cfg: UMBPStoreOffloadConfig) -> int:
-        """Image load threads per stage: ``umbp_store.state_load_workers``,
-        else ``ATOM_UMBP_STATE_LOAD_WORKERS``, else the default."""
-        if cfg.state_load_workers is not None:
-            return cfg.state_load_workers
-        workers = envs.ATOM_UMBP_STATE_LOAD_WORKERS
-        return DEFAULT_STATE_LOAD_WORKERS if workers is None else workers
+        """Image load threads per stage (`config.state_load_workers`)."""
+        return state_load_workers(cfg, envs.ATOM_UMBP_STATE_LOAD_WORKERS)
 
     # -- the backend ------------------------------------------------------
     @classmethod

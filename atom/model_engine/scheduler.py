@@ -1222,7 +1222,14 @@ class Scheduler:
         self._local_prefill_coalescing = False
         self._inflight_prefix_wait: dict[int, int] = {}
         # Tier loads started early, and the skip reasons of those not started.
-        self._early_load = EarlyLoadState()
+        # Stands down over the engine's throughput interval, and counts a load
+        # late past the forwards that can queue ahead of its fence: under PP the
+        # head's micro-batches in flight (`pp_max_inflight`).
+        pp = int(getattr(config, "pipeline_parallel_size", 1) or 1)
+        self._early_load = EarlyLoadState(
+            interval_s=config.throughput_log_interval,
+            pipeline_depth=(envs.ATOM_PP_MAX_INFLIGHT or pp) if pp > 1 else 1,
+        )
         # seq id -> when `has_forward_work` first saw it blocked on a tier lookup
         # (ATOM_DP_IDLE_WHEN_BLOCKED). Bounded by the waiting queue.
         self._forward_blocked_since: dict[int, float] = {}
@@ -3475,6 +3482,10 @@ class Scheduler:
         if self._tick_cost_limit < math.inf:
             self._log_prefill_balance(total_tokens_num_prefill)
 
+        if num_seqs_prefill > 0:
+            # The early load's prefill throughput (`EarlyLoadState`), mixed
+            # batches included.
+            self._early_load.note_prefill_batch(total_tokens_num_prefill)
         if num_seqs_prefill > 0 and not self.enable_mixed_prefill_decode:
             return self._build_prefill_batch(
                 scheduled_seqs,
@@ -5154,6 +5165,13 @@ class Scheduler:
         need in blocks (`EarlyLoadState.room_waiters`); after that the early
         loads behind it wait until it is admitted, and the room that frees up
         is its.
+
+        Bounded in flight by what the tier's load path serves at once
+        (`early_load_inflight_cap`), and stood down -- no early load at all --
+        while one in flight is late past the pipeline's depth of steps
+        (`EarlyLoadState.loads_stalled`), or for an interval after one where
+        the waiting queue grew while prefill throughput fell
+        (`EarlyLoadState.observe`). Nothing here waits for a load.
         """
         state = self._early_load
         bm = self.block_manager
@@ -5171,7 +5189,33 @@ class Scheduler:
             self._early_load_sweep(state)
         if state.tick % state.PRUNE_TICKS == 0:
             state.prune({seq.id for seq in self.waiting})
+        now = time.monotonic()
+        state.observe(now, len(self.waiting))
         if not self.waiting:
+            return 0
+        # Standing down: nothing here waits on a load -- a load reports through
+        # `get_finished`, its copies wait for their fence on the device -- but
+        # an early load still costs the engine an allocation, copies beside
+        # its forwards, and an admission moved ahead; when the engine falls
+        # behind or loads stop landing in time, it starts none.
+        if state.backing_off:
+            state.skip_tick("backoff")
+            return 0
+        loading = [
+            submitted
+            for seq, submitted in state.entries.values()
+            if self._still_loading(seq)
+        ]
+        if loading and state.loads_stalled(now, min(loading)):
+            state.skip_tick("stalled")
+            return 0
+        # No more early loads in flight than the tier's load path serves at
+        # once (`early_load_inflight_cap`): one more would wait in its queue,
+        # holding blocks and an Active Slot while it does nothing.
+        inflight_cap = getattr(self.kv_connector, "early_load_inflight_cap", None)
+        in_flight = len(loading)
+        if inflight_cap is not None and in_flight >= int(inflight_cap):
+            state.skip_tick("inflight_cap")
             return 0
 
         watermark = envs.ATOM_OFFLOAD_EARLY_LOAD_KV_WATERMARK
@@ -5280,6 +5324,11 @@ class Scheduler:
             taken = len(seq.block_table)
             for waiter in ahead:
                 waiter[1] += taken
+            if seq.id in state.entries:
+                in_flight += 1
+                if inflight_cap is not None and in_flight >= int(inflight_cap):
+                    state.skip_tick("inflight_cap")
+                    break
         if parked:
             logger.debug("[EARLY-LOAD] parked %d tier load(s)", parked)
         return parked

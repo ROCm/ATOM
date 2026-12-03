@@ -453,6 +453,11 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         tier = self._prefetch_tier()
         return tier is not None and tier.supports_early_load
 
+    @property
+    def early_load_inflight_cap(self):
+        tier = self._prefetch_tier()
+        return None if tier is None else getattr(tier, "early_load_inflight_cap", None)
+
     def lookup_ready(self, seq):
         tier = self._prefetch_tier()
         return tier is not None and tier.lookup_ready(seq)
