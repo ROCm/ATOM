@@ -277,3 +277,80 @@ def test_mla_dcp_decode_warmup_without_a_kv_pool(dummy, rank, width):
         ]
         assert metadata.max_seqlen_q == width
         assert counts["positions"] == counts["slot_mapping"] == tokens
+
+
+@pytest.mark.parametrize("qwen4_exp", [False, True])
+@pytest.mark.parametrize(
+    "dummy,replayssm", [(True, False), (True, True), (False, False)]
+)
+def test_gdn_decode_before_state_allocation(monkeypatch, qwen4_exp, dummy, replayssm):
+    """Dummy decode bypasses state; an empty live DP-sync batch still builds it."""
+    with atom_under_stubs() as load:
+        gdn = load("atom.model_ops.attentions.gdn_attn")
+        builder_type = gdn.GDNAttentionMetadataBuilder
+        if qwen4_exp:
+            builder_type = load(
+                "atom.model_ops.attentions.qwen4_exp_attn"
+            ).Qwen4ExpMetadataBuilder
+        builder = object.__new__(builder_type)
+        builder.block_size = 16
+        builder._dense_decode_metadata_read = builder._has_sparse_attention = False
+        builder.use_spec_decode = builder._has_state_fork = False
+        builder.replayssm = replayssm
+        builder.model_runner = SimpleNamespace(
+            config=SimpleNamespace(max_model_len=16), forward_vars={}
+        )
+        # Host staging buffers exist before the per-request state pool does.
+        for name in ("non_spec_state_indices", "non_spec_state_indices_in"):
+            builder.model_runner.forward_vars[name] = SimpleNamespace(
+                gpu=torch.full((2,), -1)
+            )
+        builder.non_spec_query_start_loc = torch.zeros(3, dtype=torch.int32)
+        extensions = []
+
+        def finish_extension(*args, **kwargs):
+            extensions.append(True)
+            return object()
+
+        builder._finish_qsa = builder._finish_ple = finish_extension
+        rows = 2 if dummy else 0
+        batch = SimpleNamespace(
+            is_dummy_run=dummy,
+            block_tables=[],
+            total_seqs_num_decode=rows,
+            total_tokens_num_decode=rows,
+            total_seqs_num_prefill=0,
+            total_tokens_num_prefill=0,
+            total_seqs_num=rows,
+            total_tokens_num=rows,
+        )
+        metadata = SimpleNamespace(
+            max_seqlen_k=2,
+            cu_seqlens_q=torch.tensor([0, 1, 2] if dummy else [0, 0, 0]),
+        )
+        builder.finish_decode(batch, metadata, 2, 2, 1)
+        if not dummy:
+            assert metadata.gdn_metadata is not None
+            assert metadata.gdn_metadata.num_actual_tokens == 0
+            assert len(extensions) == (2 if qwen4_exp else 0)
+            return
+
+        # Call the real layer entry points with no serving KV/state allocated.
+        context = SimpleNamespace(attn_metadata=metadata, kv_cache_data=None)
+        layer = SimpleNamespace(layer_num=0)
+        gdn_layer = load("atom.model_ops.attention_gdn")
+        monkeypatch.setattr(gdn_layer, "get_forward_context", lambda: context)
+        out = torch.full((2, 4), float("nan"), dtype=torch.bfloat16)
+        result = gdn_layer.GatedDeltaNet.forward(
+            layer, None, None, None, out, "layer_0"
+        )
+        assert result is out and not out.count_nonzero()
+        kda = load("atom.models.kimi_k3.model")
+        monkeypatch.setattr(kda, "get_forward_context", lambda: context)
+        result = kda.KimiKDAAttention._forward_impl(layer, torch.ones_like(out))
+        torch.testing.assert_close(result, out)
+        assert metadata.gdn_metadata is None
+        if qwen4_exp:
+            assert metadata.qsa_metadata is None
+            assert metadata.ple_metadata is None
+            assert not extensions

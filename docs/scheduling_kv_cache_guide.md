@@ -969,10 +969,12 @@ and non-PyTorch usage to a single final KV budget calculation. There is no fixed
 prove that every future allocator fragmentation pattern is bounded.
 
 With multiple DP ranks, warmup also forwards a maximum schedulable pure decode
-batch before KV sizing, even with mixed disabled. Its dummy attention needs no
-KV pool, while the LM head and sampler execute their decode path. Prefill and
-decode share one peak-memory measurement. The head's eligibility checks still
-determine whether the DP-sharded collective is selected. This includes ordinary
+batch before KV sizing, even with mixed disabled. Dummy decode does not access
+the serving KV pool or recurrent state: GDN/KDA omit state metadata, and
+Qwen4Exp QSA uses its scratch profiling path. The LM head and sampler execute
+their decode path. Prefill and decode share one peak-memory measurement. The
+head's eligibility checks still determine whether the DP-sharded collective
+is selected. This includes ordinary
 DP (`-dp N -tp 1`), not only `--enable-dp-attention`.
 The decode shape uses the scheduler's full per-engine token and sequence bounds,
 not the DP-divided prefill warmup budget. P/D producers use one token per request

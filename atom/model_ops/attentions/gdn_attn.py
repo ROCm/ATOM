@@ -483,6 +483,10 @@ class GDNStateMixin(PoolRowsMixin):
         super().finish_decode(
             batch, attn_metadata, running_bs, running_tokens, max_seqlen_q
         )
+        if batch.is_dummy_run:
+            # Pre-KV warmup has no recurrent state or ReplaySSM buffers yet.
+            attn_metadata.gdn_metadata = None
+            return
         # The common decode builder already filled the block-table source.
         self._attach_gdn_decode_metadata(
             batch, attn_metadata, prepare_block_tables=False
