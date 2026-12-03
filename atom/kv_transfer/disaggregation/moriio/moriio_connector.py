@@ -1729,11 +1729,11 @@ class MoRIIOConnector(KVReadyEvents, KVConnectorBase):
 
         names = list(self.layer_name_to_local_kv_cache_metadata)
         # V too, as its own entry: a write confined to V changes no K byte.
+        v_caches = [getattr(self.kv_caches[name], "v_cache", None) for name in names]
         planes = [(name, self.kv_caches[name].k_cache) for name in names] + [
-            (f"{name}.v", self.kv_caches[name].v_cache)
-            for name in names
-            if self.kv_caches[name].v_cache is not None
-            and self.kv_caches[name].v_cache.numel()
+            (f"{name}.v", v)
+            for name, v in zip(names, v_caches)
+            if v is not None and v.numel()
         ]
         # A few rows at a time (`_select_sum`): the scratch stays bounded
         # however long the prompt. Weights stay below 2**16, so even a full

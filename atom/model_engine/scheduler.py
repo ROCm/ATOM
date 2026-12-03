@@ -4132,7 +4132,7 @@ class Scheduler:
         if conn is None:
             return False
         ext_tokens, needs_remote_load = conn.get_num_new_matched_tokens(seq)
-        if conn.may_receive_suffix_and_state:
+        if getattr(conn, "may_receive_suffix_and_state", False):
             # Before `can_allocate`, every pass: the load's owner says whether
             # this receive skips the local prefix and brings the state whole.
             seq.state_from_peer = needs_remote_load and conn.receives_suffix_and_state(
