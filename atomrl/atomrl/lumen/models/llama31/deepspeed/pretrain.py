@@ -11,9 +11,7 @@ import torch
 from torch import nn
 
 from atomrl.lumen.models.deepspeed import add_common_deepspeed_args
-from atomrl.lumen.models.llama2.deepspeed.pretrain import (
-    DeepSpeedTrainer as _BaseDeepSpeedTrainer,
-)
+from atomrl.lumen.models.deepspeed_trainer import DeepSpeedTrainer
 
 __all__ = ["DeepSpeedTrainer", "build_model", "get_args"]
 
@@ -67,13 +65,6 @@ def build_model(args) -> nn.Module:
             gradient_checkpointing_kwargs={"use_reentrant": False},
         )
     return model
-
-
-class DeepSpeedTrainer(_BaseDeepSpeedTrainer):
-    """DeepSpeed trainer using the LLaMA 3.1 model configuration."""
-
-    def __init__(self, args):
-        super().__init__(args, model_builder=build_model)
 
 
 def get_args() -> argparse.Namespace:

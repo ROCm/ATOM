@@ -420,7 +420,7 @@ def test_bf16_linear_patch_does_not_use_fp8_output_layer_gate(monkeypatch):
 
 
 def test_runtime_patch_verification_requires_calls_after_baseline():
-    from atomrl.lumen.models.llama2.deepspeed.pretrain import DeepSpeedTrainer
+    from atomrl.lumen.models.deepspeed_trainer import DeepSpeedTrainer
 
     trainer = DeepSpeedTrainer.__new__(DeepSpeedTrainer)
     trainer.args = SimpleNamespace(
@@ -479,7 +479,7 @@ def test_deepspeed_lumen_norm_patch_preserves_parameter_identity():
 
 
 def test_training_loader_exhaustion_requires_repeat_corpus():
-    from atomrl.lumen.models.llama2.deepspeed.pretrain import DeepSpeedTrainer
+    from atomrl.lumen.models.deepspeed_trainer import DeepSpeedTrainer
 
     trainer = DeepSpeedTrainer.__new__(DeepSpeedTrainer)
     trainer.args = SimpleNamespace(repeat_corpus=False)
@@ -490,7 +490,7 @@ def test_training_loader_exhaustion_requires_repeat_corpus():
 
 
 def test_train_budget_uses_common_rank_minimum():
-    from atomrl.lumen.models.llama2.deepspeed.pretrain import DeepSpeedTrainer
+    from atomrl.lumen.models.deepspeed_trainer import DeepSpeedTrainer
 
     trainer = DeepSpeedTrainer.__new__(DeepSpeedTrainer)
     trainer.train_loader = [object()] * 3
@@ -502,14 +502,14 @@ def test_train_budget_uses_common_rank_minimum():
     )
     trainer.global_step = 0
     with (
-        patch("atomrl.lumen.models.llama2.deepspeed.pretrain.dist.all_reduce"),
+        patch("atomrl.lumen.models.deepspeed_trainer.dist.all_reduce"),
         pytest.raises(ValueError, match="3 common batches available, 4 required"),
     ):
         trainer._validate_train_batch_budget()
 
 
 def test_resumed_train_budget_subtracts_consumed_batches():
-    from atomrl.lumen.models.llama2.deepspeed.pretrain import DeepSpeedTrainer
+    from atomrl.lumen.models.deepspeed_trainer import DeepSpeedTrainer
 
     trainer = DeepSpeedTrainer.__new__(DeepSpeedTrainer)
     trainer.train_loader = [object()] * 5
@@ -522,14 +522,65 @@ def test_resumed_train_budget_subtracts_consumed_batches():
     trainer.global_step = 0
     trainer._resume_batches_in_epoch = 3
     with (
-        patch("atomrl.lumen.models.llama2.deepspeed.pretrain.dist.all_reduce"),
+        patch("atomrl.lumen.models.deepspeed_trainer.dist.all_reduce"),
         pytest.raises(ValueError, match="2 common batches available, 4 required"),
     ):
         trainer._validate_train_batch_budget()
 
 
+def test_repeat_corpus_resume_at_epoch_boundary_starts_next_epoch(tmp_path):
+    from atomrl.lumen.models.deepspeed_trainer import DeepSpeedTrainer
+
+    source = DeepSpeedTrainer.__new__(DeepSpeedTrainer)
+    source.args = SimpleNamespace(save_dir=str(tmp_path))
+    source.global_step = 2
+    source.world_size = 1
+    source.train_batches_in_epoch = 2
+    source._train_epoch_generator_state = None
+    source.manager = None
+    source.engine = MagicMock()
+
+    def all_gather_object(output, local_state):
+        output[0] = local_state
+
+    with patch(
+        "atomrl.lumen.models.deepspeed_trainer.dist.all_gather_object",
+        side_effect=all_gather_object,
+    ):
+        source.save_checkpoint()
+    client_state = source.engine.save_checkpoint.call_args.kwargs["client_state"]
+
+    trainer = DeepSpeedTrainer.__new__(DeepSpeedTrainer)
+    trainer.train_loader = [{"batch": 0}, {"batch": 1}]
+    trainer.train_generator = torch.Generator().manual_seed(17)
+    trainer.args = SimpleNamespace(
+        resume_from_checkpoint="/checkpoint",
+        repeat_corpus=True,
+        max_steps=3,
+        gradient_accumulation_steps=1,
+    )
+    trainer.rank = 0
+    trainer.world_size = 1
+    trainer.manager = None
+    trainer.engine = MagicMock(device=torch.device("cpu"))
+    trainer.engine.load_checkpoint.return_value = (
+        "/checkpoint/global_step2",
+        client_state,
+    )
+    trainer._restore_checkpoint()
+
+    with patch("atomrl.lumen.models.deepspeed_trainer.dist.all_reduce"):
+        trainer._validate_train_batch_budget()
+
+    data_iter = trainer._new_train_iterator(resume=True)
+    batch, _ = trainer._next_batch(data_iter)
+
+    assert batch == {"batch": 0}
+    assert trainer.train_batches_in_epoch == 1
+
+
 def test_failed_checkpoint_restore_raises():
-    from atomrl.lumen.models.llama2.deepspeed.pretrain import DeepSpeedTrainer
+    from atomrl.lumen.models.deepspeed_trainer import DeepSpeedTrainer
 
     trainer = DeepSpeedTrainer.__new__(DeepSpeedTrainer)
     trainer.args = SimpleNamespace(resume_from_checkpoint="/missing/checkpoint")
@@ -566,6 +617,19 @@ def test_llama31_deepspeed_parser_uses_8b_defaults():
     assert args.max_position_embeddings == 131072
     assert args.rope_theta == 500000.0
     assert args.zero_stage == 2
+
+
+def test_model_entrypoints_reexport_the_shared_deepspeed_trainer():
+    from atomrl.lumen.models.deepspeed_trainer import DeepSpeedTrainer as SharedTrainer
+    from atomrl.lumen.models.llama2.deepspeed.pretrain import (
+        DeepSpeedTrainer as Llama2Trainer,
+    )
+    from atomrl.lumen.models.llama31.deepspeed.pretrain import (
+        DeepSpeedTrainer as Llama31Trainer,
+    )
+
+    assert Llama2Trainer is SharedTrainer
+    assert Llama31Trainer is SharedTrainer
 
 
 def test_zero3_pretrained_model_activates_hf_deepspeed_before_loading(monkeypatch):
@@ -609,7 +673,7 @@ def test_zero3_pretrained_model_activates_hf_deepspeed_before_loading(monkeypatc
 
 
 def test_checkpoint_client_state_includes_scaling_and_data_position(tmp_path):
-    from atomrl.lumen.models.llama2.deepspeed.pretrain import DeepSpeedTrainer
+    from atomrl.lumen.models.deepspeed_trainer import DeepSpeedTrainer
 
     trainer = DeepSpeedTrainer.__new__(DeepSpeedTrainer)
     trainer.args = SimpleNamespace(save_dir=str(tmp_path))
@@ -625,7 +689,7 @@ def test_checkpoint_client_state_includes_scaling_and_data_position(tmp_path):
         output[0] = local_state
 
     with patch(
-        "atomrl.lumen.models.llama2.deepspeed.pretrain.dist.all_gather_object",
+        "atomrl.lumen.models.deepspeed_trainer.dist.all_gather_object",
         side_effect=all_gather_object,
     ):
         trainer.save_checkpoint()
@@ -639,7 +703,7 @@ def test_checkpoint_client_state_includes_scaling_and_data_position(tmp_path):
 
 
 def test_checkpoint_restore_rejects_world_size_change():
-    from atomrl.lumen.models.llama2.deepspeed.pretrain import DeepSpeedTrainer
+    from atomrl.lumen.models.deepspeed_trainer import DeepSpeedTrainer
 
     trainer = DeepSpeedTrainer.__new__(DeepSpeedTrainer)
     trainer.args = SimpleNamespace(resume_from_checkpoint="/checkpoint")
@@ -661,7 +725,7 @@ def test_checkpoint_restore_rejects_world_size_change():
 
 
 def test_checkpoint_restore_checks_world_size_before_empty_rank_state():
-    from atomrl.lumen.models.llama2.deepspeed.pretrain import DeepSpeedTrainer
+    from atomrl.lumen.models.deepspeed_trainer import DeepSpeedTrainer
 
     trainer = DeepSpeedTrainer.__new__(DeepSpeedTrainer)
     trainer.args = SimpleNamespace(resume_from_checkpoint="/checkpoint")

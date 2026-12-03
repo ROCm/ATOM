@@ -7,7 +7,11 @@
 
 import logging
 
-from atomrl.lumen.models.llama31.deepspeed import DeepSpeedTrainer, get_args
+from atomrl.lumen.models.llama31.deepspeed import (
+    DeepSpeedTrainer,
+    build_model,
+    get_args,
+)
 
 
 def main() -> None:
@@ -15,7 +19,7 @@ def main() -> None:
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
-    DeepSpeedTrainer(get_args()).train()
+    DeepSpeedTrainer(get_args(), model_builder=build_model).train()
 
 
 if __name__ == "__main__":
