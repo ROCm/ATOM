@@ -882,3 +882,23 @@ def test_a_copy_not_yet_done_is_left_for_the_next_launch():
     event.done = True
     with pytest.raises(StepTimeout):
         watch.check(torch.zeros(2, dtype=torch.int32))
+
+
+def test_settle_waits_for_the_copy_and_raises_on_a_new_timeout():
+    waited = []
+
+    class Ev(_Event):
+        def synchronize(self):
+            waited.append(1)
+            buf.copy_(torch.tensor([3, 7], dtype=torch.int32))  # the copy lands
+
+    buf, event = torch.zeros(2, dtype=torch.int32), Ev(done=False)
+    watch = PollWatch(1, buf, event)
+    watch.settle()  # nothing queued: no wait
+    assert not waited
+    watch.start(torch.tensor([3, 7], dtype=torch.int32))
+    with pytest.raises(StepTimeout, match="3 poll timeouts.*rank 1.*site 7"):
+        watch.settle()
+    assert waited == [1] and not watch.pending and watch.seen == 3
+    watch.start(torch.tensor([3, 7], dtype=torch.int32))
+    watch.settle()  # the same count is not a new timeout
