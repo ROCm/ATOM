@@ -445,12 +445,17 @@ def test_the_forward_writes_heads_ends_and_conv_windows(cpu_checkpoint_writer):
     assert not conv_state[:, :, 3].any()
 
 
-@pytest.mark.parametrize("glm", [False, True], ids=["kimi", "glm"])
+@pytest.mark.parametrize(
+    "glm, fork",
+    [(False, False), (True, False), (False, True)],
+    ids=["kimi", "glm", "fork"],
+)
 @pytest.mark.parametrize("kind", ["none", "end", "mixed"])
 def test_public_forward_reaches_the_prefill_and_checkpoint_writer(
-    kind, glm, monkeypatch, k3_modules, cpu_checkpoint_writer
+    kind, glm, fork, monkeypatch, k3_modules, cpu_checkpoint_writer
 ):
-    """GLM-5.3-Flash's KDA runs the same forward, on the row conv kernel."""
+    """GLM-5.3-Flash's KDA, and a step that forks a state (aiter's tile conv
+    reads and writes one line), run the same forward on the row conv kernel."""
     model = k3_modules.model
     cls = k3_modules.glm.Glm5NextKDAAttention if glm else model.KimiKDAAttention
     layer = object.__new__(cls)
@@ -502,9 +507,12 @@ def test_public_forward_reaches_the_prefill_and_checkpoint_writer(
         non_spec_state_indices_in_tensor=torch.tensor([2, 3]),
         non_spec_query_start_loc=cu,
         has_initial_state=torch.tensor([True, True]),
+        has_state_fork=fork,
         ssm_checkpoints=ckpt,
         ssm_conv_state_len=3,
     )
+    # The gather path's head re-run is what this test pins.
+    monkeypatch.setattr(layer, "_paged_prefill", lambda *a: False)
     context = SimpleNamespace(
         tr_graph=None,
         in_hipgraph=False,
@@ -553,7 +561,7 @@ def test_public_forward_reaches_the_prefill_and_checkpoint_writer(
             layer, "_prefill_kda", lambda *a: pytest.fail("unneeded prefill wrapper")
         )
     output = layer.forward(torch.zeros(11, 2, dtype=torch.bfloat16))
-    assert token_tiles == [not glm]
+    assert token_tiles == [not (glm or fork)]
     assert len(calls) == 1
     q, initial, offsets = calls[0]
     selected = [*range(9), 4, 5, 6] if kind == "mixed" else list(range(9))

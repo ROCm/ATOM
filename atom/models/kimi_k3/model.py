@@ -1609,7 +1609,8 @@ class KimiKDAAttention(nn.Module):
                 k_dim_size=self.local_proj_size,
                 v_dim_size=self.local_proj_size,
                 metadata=kda_metadata,
-                token_tiles=self.k3_prefill,
+                token_tiles=self.k3_prefill
+                and not getattr(kda_metadata, "has_state_fork", True),
             )
             q = rearrange(q, "t (h d) -> 1 t h d", d=self.head_dim)
             k = rearrange(k, "t (h d) -> 1 t h d", d=self.head_dim)
@@ -1925,7 +1926,8 @@ class KimiKDAAttention(nn.Module):
             k_dim_size=self.local_proj_size,
             v_dim_size=self.local_proj_size,
             metadata=kda_metadata,
-            token_tiles=self.k3_prefill,
+            token_tiles=self.k3_prefill
+            and not getattr(kda_metadata, "has_state_fork", True),
         )
         q = rearrange(q, "t (h d) -> 1 t h d", d=self.head_dim)
         k = rearrange(k, "t (h d) -> 1 t h d", d=self.head_dim)
