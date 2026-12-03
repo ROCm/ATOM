@@ -333,6 +333,7 @@ def test_the_decoder_layer_calls_its_attention_as_main_does(monkeypatch, m):
 
     layer.self_attn = attn
     attn.qkv_proj = None
+    layer.tp1 = False  # the generic forward, not `_forward_tp1`
     layer.is_moe_layer = True
     layer.block_sparse_moe = lambda h: h
     layer.input_layernorm = lambda h: h

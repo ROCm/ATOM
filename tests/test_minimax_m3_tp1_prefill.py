@@ -191,6 +191,20 @@ def test_a_moe_layer_defers_its_fold_only_to_a_fused_next_layer(model):
     assert [layer.tp1_defer for layer in layers] == [False, False, False, True, False]
 
 
+def test_a_tp1_layer_never_takes_the_qkv_chain(monkeypatch):
+    """`_forward_tp1` runs qkv_proj's weights itself, not `project_qkv`: sound
+    because the QKV chain's static gate (`layer_ok`) serves TP4's per-rank heads
+    (16 q / 1 KV / 1 index) only, and M3.1 at TP1 has 64 / 4 / 4 per rank."""
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        qkv_chain = load("atom.model_ops.minimax_m3.qkv_chain")
+    monkeypatch.setattr(qkv_chain, "ROT", 64)
+    caches = ("nvfp4", "nvfp4", False, False)
+    assert qkv_chain.layer_ok(16, 1, 1, 64, *caches)
+    assert not qkv_chain.layer_ok(64, 4, 4, 64, *caches)
+
+
 def _fake_ops(monkeypatch, seen):
     def rec(name, out):
         def op(*args):
