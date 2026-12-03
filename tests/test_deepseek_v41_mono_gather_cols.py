@@ -3,31 +3,27 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """DeepSeek-V4.1 mono column gather (``kernels.col_gather``): a sharded step
 leaves each rank only its own columns, and one launch pushes them to every
-rank and lands every column in place. Here, without a GPU, the plan:
+rank and lands every column in place. Here, with no launch, the plan:
 every (rank, plane, row, column) pushed once, every (row, plane, column)
 landed once, each in its own CG pairs inside the peer buffer's CG region,
 and the runner's choice of gathers."""
 
-import sys
 from types import SimpleNamespace
 
 import pytest
-from aiter_stub import _drop, atom_without_aiter
+from conftest import require_gpu_stack
 
-pytest.importorskip("flydsl")
+# The kernels' modules read Triton constants at import (`mx.AMAX_FLOOR`) and
+# bind AITER kernels, which only import where the GPU stack does.
+require_gpu_stack("flydsl")
+
+from atom.models.deepseek_v41.mono import runner
+from atom.models.deepseek_v41.mono.kernels import col_gather, peer_layout
 
 
 @pytest.fixture(scope="module")
 def M():
-    before = set(sys.modules)
-    with atom_without_aiter() as load:
-        cg = load("atom.models.deepseek_v41.mono.kernels.col_gather")
-        layout = load("atom.models.deepseek_v41.mono.kernels.peer_layout")
-        runner = load("atom.models.deepseek_v41.mono.runner")
-        yield SimpleNamespace(cg=cg, layout=layout, runner=runner)
-    for name in set(sys.modules) - before:
-        if name.startswith("atom.models.deepseek_v41.mono"):
-            _drop(name)
+    return SimpleNamespace(cg=col_gather, layout=peer_layout, runner=runner)
 
 
 def _settle_past_a_wave(cg, state, taps, tp) -> bool:

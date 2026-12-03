@@ -8,8 +8,9 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
+require_gpu_stack()
 
 from atom.models.deepseek_v41.config import AttentionMode
 from atom.models.deepseek_v41.mono import config as mono_config

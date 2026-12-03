@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """K3 mono checks the KDA state pools of EVERY mono layer, at bind.
 
 `_conv_state` / `_recurrent_state` are the only validation those pools get.
@@ -29,9 +30,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("flydsl", reason="importing the K3 mono runner needs FlyDSL")
-pytest.importorskip("aiter", reason="the K3 mono runner imports aiter.dist")
+require_gpu_stack("flydsl", reason="importing the K3 mono runner needs FlyDSL")
+require_gpu_stack("aiter", reason="the K3 mono runner imports aiter.dist")
 
 import atom.models.kimi_k3.mono.runner as runner_mod
 from atom.models.kimi_k3.mono.runner import K3MonoDecodeRunner

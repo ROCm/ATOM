@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Decoder SWA bounded replay (`models/deepseek_v41/bounded_replay.py`)."""
 
 from itertools import pairwise
@@ -7,6 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from conftest import require_gpu_stack
 
 from atom.model_ops.attentions.deepseek_v41.metadata import RequestSpan
 from atom.models.deepseek_v41.bounded_replay import (
@@ -446,7 +449,7 @@ def test_a_row_step_sees_its_rows_image_mask():
 def test_aux_captures_land_back_at_their_forward_rows():
     """A decoder layer's DSpark capture wrote the tail's rows at the buffer's
     head; they move to the forward rows, an early layer's capture untouched."""
-    pytest.importorskip("aiter")
+    require_gpu_stack("aiter")
     from atom.models.deepseek_v41 import runtime
 
     model = runtime.DeepseekV41RuntimeModel.__new__(runtime.DeepseekV41RuntimeModel)
@@ -464,7 +467,7 @@ def test_hidden_state_export_refuses_a_replaying_model():
     """TorchSpec export reads every prefill row; replay is fixed at launch, so
     the export refuses a model that replays rather than turning it off under
     a prompt whose earlier chunks already skipped the decoder."""
-    pytest.importorskip("aiter")
+    require_gpu_stack("aiter")
     from atom.rollout.model_runner_ext import RLHFModelRunner
 
     runner = SimpleNamespace(label="r", _find_model_attr=lambda name: lambda: True)
@@ -477,7 +480,7 @@ def test_a_replayed_history_marks_image_positions_dead(image):
     """The Engram history a replayed forward starts at reads the tokens
     before it as a full prefill does: an image position (it carries the
     image id) is DEAD."""
-    pytest.importorskip("aiter")
+    require_gpu_stack("aiter")
     from atom.model_engine.sequence import Replay
     from atom.model_ops.attentions.deepseek_v41.backend import (
         DeepseekV41MetadataBuilder,

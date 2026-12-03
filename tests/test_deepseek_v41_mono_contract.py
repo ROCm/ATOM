@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The V4.1 mono kernels' hand-off contracts on real builds: traced compile-only
 for gfx950 (no GPU launch), every mailbox access checked against
 ``contract``'s region tables.
@@ -11,9 +12,9 @@ table instead of building again."""
 import dataclasses
 
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
-pytest.importorskip("flydsl")
+require_gpu_stack("flydsl")
 
 from atom.models.deepseek_v41.mono import contract
 from atom.models.deepseek_v41.mono.kernels import attn_pre as k1

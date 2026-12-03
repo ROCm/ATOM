@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """
 Profiler regression test for HIP graph replay.
@@ -220,16 +221,16 @@ class TestProfilerRegression:
     def test_kineto_backend_is_roctracer(self):
         """Verify PyTorch kineto links roctracer, not rocprofiler-sdk."""
         backend = _get_libtorch_profiler_backend()
+        if backend == "unknown":
+            # A CPU torch links neither: there is nothing here to check.
+            pytest.skip(f"no ROCm profiler backend linked (torch {torch.__version__})")
         if backend == "rocprofiler-sdk":
             pytest.fail(
                 "libtorch_cpu.so links librocprofiler-sdk.so instead of "
                 "libroctracer64.so. This causes ~270us overhead per "
                 "hipGraphLaunch. See ROCm/pytorch#2579 for the fix."
             )
-        assert backend in (
-            "roctracer",
-            "unknown",
-        ), f"Unexpected profiler backend: {backend}"
+        assert backend == "roctracer", f"Unexpected profiler backend: {backend}"
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="No GPU available")
     def test_hipgraph_replay_occupancy(self):

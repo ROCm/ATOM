@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """ATOM_SPEC_LOSSLESS_SAMPLING's proposer wiring: arming and its fallbacks, the
 publication the staged buffers ride, the draft-graph warmup, and the verify
 policy, run through the real `DSparkProposer` methods on CPU buffers.
 
-Imports the proposer, hence aiter, so the CPU unit job skips this file; the
+Imports the proposer, hence aiter's sampler ops, which probe the GPU arch at
+import, so the CPU unit job and a host without a GPU skip this file; the
 row-by-row staging policy itself is `DraftQStaging`, tested without aiter in
 `tests/test_draft_q_staging.py`.
 """
@@ -13,9 +16,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from conftest import require_gpu_stack
 from torch import nn
 
-pytest.importorskip("aiter", reason="the proposer imports the AITER sampler ops")
+require_gpu_stack(reason="the proposer imports the AITER sampler ops")
 
 from atom.model_ops.sampler import Sampler
 from atom.model_ops.spec_sampling import sparse_q_store

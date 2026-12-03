@@ -9,9 +9,9 @@ two-request steps took the original path."""
 from types import SimpleNamespace
 
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
-pytest.importorskip("flydsl")
+require_gpu_stack("flydsl")
 
 from atom.models.deepseek_v41.mono import runner as mono_runner
 from atom.models.deepseek_v41.mono.runner import V41MonoDecodeRunner

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Admission gates, empty ranks and exact production owner accounting."""
 
 import json
@@ -8,6 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from conftest import require_gpu_stack
 
 from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
 from atom.models.deepseek_v41.config import (
@@ -22,10 +25,10 @@ def _runtime_pieces():
     """The cache and the runtime model, which reach AITER through their ops.
 
     Everything else in this module is admission and geometry arithmetic, which
-    a CPU-only runner can and should still check -- so these two come in here
-    rather than at module scope.
+    a host without the GPU stack can and should still check -- so these two
+    come in here rather than at module scope.
     """
-    pytest.importorskip("aiter", reason="the paged cache and runtime reach AITER")
+    require_gpu_stack("aiter", reason="the paged cache and runtime reach AITER")
     from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
     from atom.models.deepseek_v41.runtime import DeepseekV41RuntimeModel
 
@@ -858,7 +861,7 @@ def test_the_attention_output_buffer_is_one_row_per_token_not_per_sequence():
     """
     import torch
 
-    pytest.importorskip("aiter", reason="the attention module reaches AITER")
+    require_gpu_stack("aiter", reason="the attention module reaches AITER")
     from atom.plugin.vllm.v41_core_overrides import _attn_out_buffer
 
     heads, head_dim = 16, 512

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Pinned model math, isolated per differential test."""
 
 import os
@@ -7,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
 from .reference import load_reference
 
@@ -23,7 +26,7 @@ def reference():
 @pytest.fixture
 def linear_modules(monkeypatch):
     """ATOM's real linear module, on a fake 4-rank TP group a test resizes."""
-    pytest.importorskip("aiter")
+    require_gpu_stack("aiter", reason="ATOM's linear module is AITER-backed")
     from atom.model_ops import linear
 
     group = SimpleNamespace(rank_in_group=0, world_size=4)
@@ -45,7 +48,7 @@ def single_rank(monkeypatch):
     # Every module patched here reaches AITER, so a test that asks for this
     # fixture cannot run without it; say so as a skip rather than letting the
     # import fail during setup.
-    pytest.importorskip("aiter", reason="the patched layers are AITER-backed")
+    require_gpu_stack("aiter", reason="the patched layers are AITER-backed")
     from atom.model_ops import embed_head, layernorm, linear
     from atom.model_ops import moe as fused_moe
     from atom.models.deepseek_v41 import attention, model
@@ -108,6 +111,10 @@ def unallocated_moe(monkeypatch):
     ):
         nn.Module.__init__(self)
         self.gate = nn.Module()
+        # No routing bias: `FusedRoute.for_layer` then declines, as it must
+        # for experts that are a placeholder rather than a `FusedMoE`.
+        self.gate.e_score_correction_bias = None
+        self.routed_scaling_factor = args.route_scale
         self.experts = nn.Module()
         self.experts.custom_routing_function = None
         self.quant_config = args.quant_config

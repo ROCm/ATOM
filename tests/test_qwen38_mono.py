@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Qwen3.8-Flash-Next mono: which deployments and steps it serves and its host-side contracts (CPU), the step prep
 launches and the PLE n-gram host table (the GPU tests skip without a GPU or Triton)."""
 
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import gpu_stack_import, require_gpu_stack
 
 from atom.models.qwen38.mono import config as mono_config
 from atom.models.qwen38.mono import step_meta
@@ -405,7 +407,7 @@ def test_expert_layout_checks_reject_dirty_padding(gate_up):
 
 def test_a_shape_that_does_not_build_stops_startup(monkeypatch):
     """An admitted deployment is served whole: a build failure is raised at startup, and a step never builds."""
-    pytest.importorskip("flydsl")
+    require_gpu_stack("flydsl")
     from atom.models.qwen38.mono import runner
     from atom.models.qwen38.mono.kernels.geometry import G
     from atom.models.qwen38.mono.kernels.program import PlanError
@@ -445,8 +447,7 @@ def test_fallback_draft_attention_runs_the_module_without_a_position_cache(
     monkeypatch,
 ):
     """The wiring: a text-only pool's step goes to ATOM's module before any fused preparation (GPU libraries)."""
-    pytest.importorskip("triton")
-    pytest.importorskip("aiter")
+    require_gpu_stack()
     from atom.models.qwen38.mono import draft_fallback
 
     calls = []
@@ -845,10 +846,7 @@ def test_draft_program_writes_the_rope_position_cache(programs, monkeypatch, spe
 
 
 def _ple():
-    pytest.importorskip("triton")
-    from atom.models.qwen38.mono import ple
-
-    return ple
+    return gpu_stack_import("atom.models.qwen38.mono.ple")
 
 
 DIM = 160
@@ -899,6 +897,12 @@ def _bitwise_equal(a, b):
     return torch.equal(a.view(torch.uint8), b.view(torch.uint8))
 
 
+def _rows(table, ids):
+    """`table[ids]`, gathered by bytes: indexing an FP8 CPU tensor is not
+    implemented on every torch (2.9's `index_cpu`)."""
+    return table.view(torch.uint8)[ids].view(table.dtype)
+
+
 @pytest.fixture
 def fake_pin(monkeypatch):
     """`pin_rows` as copies into fresh host memory; `fail_at` refuses one
@@ -941,7 +945,7 @@ def test_shard_addresses_find_every_row(fake_pin, dtype):
     assert host.on_host
     assert host.pinned_bytes == table.nbytes
     ids = _probe_ids(TABLE_ROWS)
-    assert _bitwise_equal(_follow(bases, ids, 0, TABLE_ROWS, dtype), table[ids])
+    assert _bitwise_equal(_follow(bases, ids, 0, TABLE_ROWS, dtype), _rows(table, ids))
 
 
 @pytest.mark.parametrize("fail_at", [1, 4])

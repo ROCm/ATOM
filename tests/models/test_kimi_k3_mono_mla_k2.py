@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """K2 on Kimi-K3's full-attention (MLA) layers.
 
 K2 is ``o_proj`` plus everything after it, none of which is KDA's. A
@@ -13,9 +14,14 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import gpu_stack_import, require_gpu_stack
 
 from atom.models.kimi_k3.mono.config import Dims, layer_block
 from atom.mono.runtime.consensus import MonoUnsupported
+
+# The K3 mono runner imports FlyDSL and AITER's kernels, which import only
+# where the GPU stack runs.
+_RUNNER_NEEDS = "importing the K3 mono runner"
 
 LAYERS = 93  # Kimi-K3
 # the full-attention layers (config.json linear_attn_config.kda_layers is 1-based
@@ -35,8 +41,7 @@ def test_no_full_attention_layer_closes_a_block():
 
 
 def test_k2_tags_stay_clear_of_k1_s():
-    pytest.importorskip("flydsl", reason="importing the K3 mono runner needs FlyDSL")
-    pytest.importorskip("aiter", reason="the K3 mono runner imports aiter.dist")
+    require_gpu_stack("flydsl", "aiter", reason=_RUNNER_NEEDS)
     from atom.models.kimi_k3.mono.runner import K2_TAG0
 
     k1_tags = {i + 1 for i in range(LAYERS)}  # ``Mailbox``: tag = layer + 1
@@ -139,8 +144,7 @@ def test_no_kda_layer_still_refuses(stub_binds):
 # ------------------------------------------------------------------- runner
 @pytest.fixture
 def runner_module():
-    pytest.importorskip("flydsl", reason="importing the K3 mono runner needs FlyDSL")
-    pytest.importorskip("aiter", reason="the K3 mono runner imports aiter.dist")
+    require_gpu_stack("flydsl", "aiter", reason=_RUNNER_NEEDS)
     from atom.models.kimi_k3.mono import runner
 
     return runner
@@ -200,9 +204,9 @@ def test_a_full_attention_layer_runs_its_attention_then_k2(runner_module):
 
     _, plan, _, prefix, blocks, add, add2, _ = args
     seam_prefix, seam_blocks, seam_add, seam_add2 = calls["seam"]
-    before, _ = layer_block(3)
     assert seam_prefix is prefix and seam_add is add and seam_add2 is add2
-    assert seam_blocks.shape == (ROWS, before, HIDDEN)
+    # The whole fixed-size bank: the seam reads the layer's `before` slots itself.
+    assert seam_blocks is blocks
     assert calls["attn"] == ("positions", "normed")
     # K2 gets the seam's prefix (it updates it in place), not the one it was handed
     assert calls["k2"][0] == "build" and calls["k2"][1] is plan
@@ -285,10 +289,9 @@ def test_k2_builds_cover_full_attention_layers_and_k1_builds_do_not(
 
 # ----------------------------------------------------------- forward_pre_o
 def test_forward_pre_o_is_forward_without_o_proj():
-    try:
-        from atom.models.kimi_k3.model import KimiFullAttention
-    except ImportError as error:  # the model module imports the GPU stack
-        pytest.skip(f"atom.models.kimi_k3.model needs the GPU stack: {error}")
+    # The model module imports the GPU stack.
+    model = gpu_stack_import("atom.models.kimi_k3.model")
+    KimiFullAttention = model.KimiFullAttention
 
     core = torch.ones(2, 4)
     fake = SimpleNamespace(_gated_core=lambda positions, hidden: (core, None))

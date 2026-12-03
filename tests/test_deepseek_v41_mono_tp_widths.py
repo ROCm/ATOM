@@ -5,9 +5,9 @@
 kernels write into it, and every build fits a CU's LDS."""
 
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
-pytest.importorskip("flydsl")
+require_gpu_stack("flydsl")
 
 from atom.models.deepseek_v41.mono.config import MAX_MOE_ROWS, MAX_ROWS, SUPPORTED_DPA
 from atom.models.deepseek_v41.mono.kernels import attn_post as k2a

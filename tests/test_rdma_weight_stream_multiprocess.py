@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """The RDMA weight stream between real processes, over a real process group.
 
@@ -21,6 +22,7 @@ import os
 import queue
 import socket
 import sys
+import tempfile
 import time
 from datetime import timedelta
 from pathlib import Path
@@ -171,7 +173,9 @@ def _send_first_bucket(group, device: torch.device, version: int) -> None:
     torch.cuda.synchronize(device)
 
 
-def _rank_main(rank, world_size, ports, backend, scenarios, results, timeout_s):
+def _rank_main(
+    rank, world_size, world_init, stream_port, backend, scenarios, results, timeout_s
+):
     """One process: rank 0 is the trainer, the rest are one engine's ranks."""
     import torch.distributed as dist
 
@@ -190,10 +194,9 @@ def _rank_main(rank, world_size, ports, backend, scenarios, results, timeout_s):
         # A CPU rank has nothing to synchronize, and a CPU-only torch raises.
         torch.cuda.synchronize = lambda *args, **kwargs: None
     try:
-        stream_port, world_port = ports
         dist.init_process_group(
             "gloo",
-            init_method=f"tcp://127.0.0.1:{world_port}",
+            init_method=world_init,
             world_size=world_size,
             rank=rank,
             timeout=timedelta(seconds=60),
@@ -270,25 +273,30 @@ def _rank_main(rank, world_size, ports, backend, scenarios, results, timeout_s):
         dist.destroy_process_group()
 
 
-def _free_ports(count: int) -> list[int]:
-    probes = [socket.socket() for _ in range(count)]
-    try:
-        for probe in probes:
-            probe.bind(("127.0.0.1", 0))
-        return [probe.getsockname()[1] for probe in probes]
-    finally:
-        for probe in probes:
-            probe.close()
+def _free_port() -> int:
+    """A port for the RCCL stream group: `init_rdma_weight_group`'s own
+    rendezvous (`stateless_init_torch_distributed_process_group`) takes a host
+    and a port, so this one is probed; the world group meets in a file."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
 
 
 def _streams(world_size: int, backend: str, scenarios, timeout_s: int = 60) -> dict:
     """Run *scenarios* as streams across *world_size* processes, in order;
     what each rank reported for each. *timeout_s* is the stream group's."""
+    with tempfile.TemporaryDirectory() as rendezvous:
+        stream_port = _free_port() if backend == "nccl" else None
+        args = (f"file://{rendezvous}/world", stream_port, backend, scenarios)
+        return _run_streams(world_size, *args, timeout_s)
+
+
+def _run_streams(world_size, world_init, stream_port, backend, scenarios, timeout_s):
     ctx = multiprocessing.get_context("spawn")
     results = ctx.Queue()
-    args = (world_size, _free_ports(2), backend, scenarios, results, timeout_s)
+    args = (world_size, world_init, stream_port, backend, scenarios, results)
     procs = [
-        ctx.Process(target=_rank_main, args=(rank, *args), daemon=True)
+        ctx.Process(target=_rank_main, args=(rank, *args, timeout_s), daemon=True)
         for rank in range(world_size)
     ]
     for proc in procs:
