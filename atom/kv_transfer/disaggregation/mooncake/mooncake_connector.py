@@ -1590,8 +1590,8 @@ class MooncakeConnector(KVConnectorBase):
         # them. A rank that acknowledged but never answers is bounded by its
         # write window (see _expire_pending_recvs).
         self._pending_recv_failed: set[ReqId] = set()
-        # Requests a producer rank may have written (any write-done but one
-        # saying it never started): only their failures hold the pages.
+        # Requests a failed producer rank may have written (any failure
+        # write-done but one saying it never started): only they hold the pages.
         self._pending_recv_started_writes: set[ReqId] = set()
         # Per-request nonce for write-done corruption detection.
         self._pending_recv_nonce: dict[ReqId, int] = {}
@@ -4729,21 +4729,22 @@ class MooncakeConnector(KVConnectorBase):
         producer rank and validates the nonce, so duplicates are harmless
         (see _record_write_done). ``success=False`` unblocks the consumer
         without treating the KV as ready; ``started_writes=False`` says this stage
-        never started writing it.
+        never started writing it. Only a failure carries ``started_writes``: a
+        success's writes have all completed, so none can land later.
         """
         path = make_zmq_path("tcp", host, port)
-        notification = msgpack.dumps(
-            {
-                "request_id": req_id,
-                "pp_rank": pp_rank,
-                "tp_rank": self.tp_rank,
-                "write_nonce": write_nonce,
-                "success": success,
-                "landed_slots": landed_slots,
-                "prefill_handoff": handoff,
-                "started_writes": started_writes,
-            }
-        )
+        message = {
+            "request_id": req_id,
+            "pp_rank": pp_rank,
+            "tp_rank": self.tp_rank,
+            "write_nonce": write_nonce,
+            "success": success,
+            "landed_slots": landed_slots,
+            "prefill_handoff": handoff,
+        }
+        if not success:
+            message["started_writes"] = started_writes
+        notification = msgpack.dumps(message)
         self._send_on_socket(path, [MSG_WRITE_DONE, notification], repeat=3)
         logger.debug(
             "[PRODUCER] write-done sent for req %s success=%s", req_id, success
@@ -4774,16 +4775,19 @@ class MooncakeConnector(KVConnectorBase):
                     if msg_type == MSG_WRITE_DONE:
                         try:
                             data = msgpack.loads(parts[2])
+                            success = data.get("success", True)
                             self._record_write_done(
                                 data["request_id"],
                                 data.get("pp_rank", 0),
                                 data.get("tp_rank", 0),
                                 data.get("write_nonce", 0),
-                                success=data.get("success", True),
+                                success=success,
                                 landed_slots=data.get("landed_slots"),
                                 handoff=data.get("prefill_handoff"),
-                                # Missing from an older producer: it may have.
-                                started_writes=data.get("started_writes", True),
+                                # Only a failure carries it; a failure without
+                                # it (an older producer) may have written.
+                                started_writes=not success
+                                and data.get("started_writes", True),
                             )
                         except Exception:
                             # Every later receive on this rank needs this thread.
@@ -4849,7 +4853,8 @@ class MooncakeConnector(KVConnectorBase):
         slot scatter / block fence and marks the request done, or failed if
         any rank reported a failure: an earlier failure would let the
         scheduler reuse pages a rank still running then writes. A failure
-        skips the failed-write hold only when every rank reported no ``started_writes``.
+        skips the failed-write hold only when no failed rank reported
+        ``started_writes`` (the listener passes it only for a failure).
         Returns True when this was that final message.
 
         A request with MLA landing slots settles in ``LandingReceiver``
@@ -4929,8 +4934,10 @@ class MooncakeConnector(KVConnectorBase):
             self._pending_recv_stall_watch.pop(req_id, None)
             failed = req_id in self._pending_recv_failed
             self._pending_recv_failed.discard(req_id)
-            started_writes = req_id in self._pending_recv_started_writes
-            self._pending_recv_started_writes.discard(req_id)
+            started_writes = False
+            if self._pending_recv_started_writes:  # empty unless failures are open
+                started_writes = req_id in self._pending_recv_started_writes
+                self._pending_recv_started_writes.discard(req_id)
 
         self._complete_recv(req_id, failed, started_writes)
         return True

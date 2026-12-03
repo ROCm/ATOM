@@ -271,7 +271,7 @@ class _Request:
     # may yet report holds slots, so its late messages return them.
     reported: bool = False
     stall_logged: bool = False
-    # A stage may have written its pages: a failure then holds them.
+    # A failed stage may have written its pages: the failure then holds them.
     started_writes: bool = False
 
 

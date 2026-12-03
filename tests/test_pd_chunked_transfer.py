@@ -485,6 +485,30 @@ def test_retired_unwritten_pp_receive_fails_without_hold(monkeypatch, landing, w
         assert d.failed_recving == {21} and not d._held_failures
 
 
+def test_only_a_failure_write_done_carries_started_writes(monkeypatch):
+    """A success's writes have all completed: it says nothing of them, and a
+    receive whose only failed stage never started writing is not held."""
+    import msgpack
+
+    monkeypatch.setenv("ATOM_PD_FAILED_WRITE_HOLD_S", "60")
+    d = consumer(2)
+    sent = []
+    for pp in range(2):
+        p, request, _, _ = idle_producer(pp, 2)
+        del p._notify_transfer_result  # the real one
+        p._send_on_socket = lambda _path, parts, repeat=1: sent.append(parts)
+        if pp == 0:
+            p._notify_transfer_result(request, success=True)
+        else:
+            p._notify_transfer_result(request, success=False, started_writes=False)
+    success, failure = (msgpack.loads(parts[1]) for parts in sent)
+    assert "started_writes" not in success and failure["started_writes"] is False
+    listen(d, sent[:1], monkeypatch)
+    assert not d._pending_recv_started_writes
+    listen(d, sent[1:], monkeypatch)
+    assert d.failed_recving == {21} and not d._held_failures
+
+
 @pytest.mark.parametrize("landing", [False, True])
 def test_a_stage_that_wrote_keeps_the_failed_write_hold(monkeypatch, landing):
     monkeypatch.setenv("ATOM_PD_FAILED_WRITE_HOLD_S", "60")

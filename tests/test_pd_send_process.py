@@ -278,8 +278,7 @@ def assert_same(child, inproc):
 
 
 def write_done(pp_rank, success, landed_slots):
-    # Every failure here fails before posting a write.
-    return {
+    message = {
         "request_id": 21,
         "pp_rank": pp_rank,
         "tp_rank": 0,
@@ -287,8 +286,10 @@ def write_done(pp_rank, success, landed_slots):
         "success": success,
         "landed_slots": landed_slots,
         "prefill_handoff": None,
-        "started_writes": success,
     }
+    if not success:  # every failure here fails before posting a write
+        message["started_writes"] = False
+    return message
 
 
 # ---- T1: the send process's connector sends what the stage sends today ----
