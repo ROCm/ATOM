@@ -137,6 +137,9 @@ GSM8K 5-shot through the router: 0.966–0.968.
   JIT modules stay valid; clear `/root/.cache/atom` afterwards.
 - **Model.** `Kimi-K3` and the DSpark draft `Kimi-K3-DSpark` (Inferact), mounted at `/models/Kimi-K3` and
   `/models/Kimi-K3-DSpark` (on the e15 trays: `/mnt/data/k3/Kimi-K3`, `/mnt/data/gyu/Kimi-K3-DSpark`).
+  `DSPARK_DRAFT=radixark` takes `RadixArk/Kimi-K3-DSpark` at the approved revision instead, from
+  `/models/Kimi-K3-DSpark-RadixArk`:
+  `hf download RadixArk/Kimi-K3-DSpark --revision 3c5bac301d9cf392706189d82ed947feca6c2f0f --local-dir <dir>/Kimi-K3-DSpark-RadixArk`
 
 ## Host preparation (all four trays)
 
@@ -238,6 +241,10 @@ mostly the image's `k3_455_tp8dcp8_server.sh` environment. The P and D parts com
 #   P_PREFILL_ATTN  asm (default: the ASM FP8 prefill attention) | flydsl (gyu's FlyDSL FP8 path: faster, but a
 #              prefill that hits a cached prefix comes out wrong on k3-455-dev as of 12-01, LLM-Booster #273)
 #   DSPARK_K   draft tokens on both ends (default 6 at c192, else 4); DSPARK_CONFIG: JSON for --dspark-config (default none)
+#   DSPARK_DRAFT  inferact (default: Inferact/Kimi-K3-DSpark @ cf6b8244, MLA, trained on <= 32K-token sequences) |
+#              radixark (RadixArk/Kimi-K3-DSpark @ 3c5bac30, GQA with a KV pool of its own, trained at 64K and evaluated
+#              to 1M; LLM-Booster #888). Both are on MLPerf Endpoints' approved drafter list for Kimi-K3, mounted at
+#              /models/Kimi-K3-DSpark and /models/Kimi-K3-DSpark-RadixArk
 #   IFNAME  data-plane NIC that reaches the other trays (enp4s0np0 on the G13 / E15 trays)
 set -euo pipefail
 ROLE=${1:?usage: k3pd_server.sh <P|D> <0|4>} FIRST=${2:?usage: k3pd_server.sh <P|D> <0|4>}
@@ -274,7 +281,13 @@ export TIKTOKEN_CACHE_DIR=
 # --- both ends: DSpark k=4 with ReplaySSM (one KDA state slot per request), KDA state in fp16
 export ATOM_ENABLE_REPLAYSSM=1 ATOM_GDN_SSM_DTYPE=fp16
 DSPARK_K=${DSPARK_K:-$([ "$POINT" = c192 ] && echo 7 || echo 4)}   # c192: k=7 is the draft's trained block size
-SPEC=(--method dspark --draft-model /models/Kimi-K3-DSpark --num-speculative-tokens "$DSPARK_K")
+DSPARK_DRAFT=${DSPARK_DRAFT:-inferact}
+case $DSPARK_DRAFT in
+  inferact) DRAFT_DIR=/models/Kimi-K3-DSpark ;;
+  radixark) DRAFT_DIR=/models/Kimi-K3-DSpark-RadixArk ;;   # its own GQA KV pool: ~43% more KV bytes per token on D
+  *) echo "DSPARK_DRAFT: inferact or radixark, got $DSPARK_DRAFT" >&2; exit 2 ;;
+esac
+SPEC=(--method dspark --draft-model "$DRAFT_DIR" --num-speculative-tokens "$DSPARK_K")
 [ -n "${DSPARK_CONFIG:-}" ] && SPEC+=(--dspark-config "$DSPARK_CONFIG")   # e.g. '{"confidence_schedule": true}'
 ONLINE_QUANT='{"global_quant_config": "per_block_fp8", "layer_quant_config": {"*self_attn.kv_b_proj": "ptpc_fp8"}, "exclude_layer": ["*self_attn.[qkv]_conv1d*", "*block_sparse_moe.experts*", "*block_sparse_moe.routed_expert_*"]}'
 COMMON=(--model /models/Kimi-K3 --served-model-name moonshotai/Kimi-K3 --trust-remote-code --server-port 8000
@@ -348,7 +361,8 @@ D)
   [ "${D_MEGAKERNEL:-0}" = 1 ] && export AITER_MEGAKERNEL=1
   [ -n "${D_REQ_LOG:-}" ] && export ATOM_REQUEST_LOG=$D_REQ_LOG
   # The draft was verified only up to ~115K of context; past ~120K its acceptance collapses (#878).
-  export ATOM_DSPARK_DRAFT_WINDOW=${D_DRAFT_WINDOW:-$([ "$POINT" = c192 ] && echo 98304 || echo 0)}
+  # The RadixArk draft (GQA, trained at 64K) does not need it, and the window applies to an MLA draft only.
+  export ATOM_DSPARK_DRAFT_WINDOW=${D_DRAFT_WINDOW:-$([ "$POINT" = c192 ] && [ "$DSPARK_DRAFT" = inferact ] && echo 98304 || echo 0)}
   KV='{"kv_role": "kv_consumer", "kv_connector": "moriio", "moriio_backend": "fabric", "backend": "fabric", "moriio_mode": "write", "handshake_port": 6301}'
   # D0 serves the API: one process cannot read, tokenize and stream c1024's long agentic requests fast enough
   # (/health took 3.8 s, and each hand-off waited for it). Four front-end processes share :8000 (frontend_workers.py).
