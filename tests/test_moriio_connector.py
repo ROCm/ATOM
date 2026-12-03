@@ -1087,6 +1087,82 @@ class WritePathTest(unittest.TestCase):
         self.assertEqual(r_offs, [112, 5012, 9300])
         self.assertEqual(sizes, [16, 4, 100])
 
+    def fabric_reader(self):
+        """A FABRIC consumer in read mode recording its posted reads."""
+        conn = self.fabric_slot_conn(producer=False)
+        conn.transfer_mode = "read"
+        conn._recving_transfers = __import__("collections").defaultdict(list)
+        conn.reads = []
+        conn.moriio_wrapper.read_remote_data = (
+            lambda *args: conn.reads.append(args) or "s"
+        )
+        return conn
+
+    def delta_meta(self, kept: int):
+        meta = self.recv_meta(
+            [2, 3, 4], [5, 6, 7], local_slot_index=1, remote_slot_index=3
+        )
+        meta.remote_engine_id = "10.0.0.1:7301"
+        meta.num_computed_blocks = kept
+        return meta
+
+    def test_a_fabric_read_skips_the_kept_prefix_and_still_reads_the_slot(self):
+        """Delta read: local 2, 3 and remote 5, 6 are the kept prefix and are
+        not touched; block 4 <- 7 and the STATE slot 1 <- 3 move in one batch."""
+        conn = self.fabric_reader()
+        conn._issue_read_for_req("r", self.delta_meta(kept=2))
+        ((sizes, l_offs, r_offs, session),) = conn.reads
+        self.assertEqual(session, "pool")
+        # PAGE 0 (16 B units): local 4 * 16, remote 64 + 7 * 16; PAGE 1 (4 B
+        # units at 1000 / 5000): 1000 + 4 * 4, 5000 + 7 * 4; SLOT 2000 + 100,
+        # 9000 + 3 * 100.
+        self.assertEqual(l_offs, [64, 1016, 2100])
+        self.assertEqual(r_offs, [176, 5028, 9300])
+        self.assertEqual(sizes, [16, 4, 100])
+        self.assertEqual(conn._page_reads["r"][1:], (120, 1, 3))
+        self.assertEqual(conn._failed_before_read, set())
+
+    def test_a_fabric_read_without_a_kept_prefix_reads_every_block(self):
+        """Flag off (`num_computed_blocks` 0): every block and the slot."""
+        conn = self.fabric_reader()
+        conn._issue_read_for_req("r", self.delta_meta(kept=0))
+        ((sizes, l_offs, r_offs, _session),) = conn.reads
+        # Blocks 2, 3, 4 are contiguous locally and 5, 6, 7 remotely: merged.
+        self.assertEqual(l_offs, [32, 1008, 2100])
+        self.assertEqual(r_offs, [144, 5020, 9300])
+        self.assertEqual(sizes, [48, 12, 100])
+        self.assertEqual(conn._page_reads["r"][2], 3)
+
+    def test_a_delta_read_is_counted_and_summarised(self):
+        conn = self.fabric_reader()
+        conn._counts_delta_reads = True
+        with mock.patch.object(type(conn), "_DELTA_SUMMARY_EVERY", 2):
+            conn._issue_read_for_req("a", self.delta_meta(kept=2))
+            self.assertEqual(conn._delta_tally, [1, 1, 2, 1])
+            with self.assertLogs("atom", "INFO") as logs:
+                conn._issue_read_for_req("b", self.delta_meta(kept=0))
+        self.assertIn("last 2 reads, 1 kept a prefix", logs.output[-1])
+        self.assertIn("skipped_blocks=2 read_blocks=4", logs.output[-1])
+        self.assertIsNone(conn._delta_tally)
+
+    def test_a_delta_read_that_cannot_post_fails_the_request_only(self):
+        """A read that cannot be posted fails its request (the scheduler then
+        aborts it) and lets the producer go; it is not counted."""
+        conn = self.fabric_reader()
+        conn._counts_delta_reads = True
+        conn.request_id_to_transfer_id = {"r": 77}
+
+        def broken(*_args):
+            raise RuntimeError("fabric gone")
+
+        conn.moriio_wrapper.read_remote_data = broken
+        with self.assertLogs("atom", "ERROR"):
+            conn._issue_read_for_req("r", self.delta_meta(kept=2))
+        self.assertEqual(conn._failed_before_read, {"r"})
+        self.assertEqual(conn.notified, [(77, "10.0.0.1", 7302)])
+        self.assertIsNone(conn._delta_tally)
+        self.assertNotIn("r", conn._page_reads)
+
     def test_a_fabric_transfer_without_a_slot_is_refused_on_both_paths(self):
         for mode in ("write", "read"):
             conn = self.fabric_slot_conn(producer=False)
@@ -1859,19 +1935,27 @@ class SchedulerSlotTest(unittest.TestCase):
         mode: str,
         role: str = "kv_consumer",
         arch: str = "KimiK3ForConditionalGeneration",
+        model_type: str = "kimi_k3",
+        backend: str = "rdma",
     ):
         """The real scheduler, from the config fields its `__init__` reads."""
         import types
 
         config = types.SimpleNamespace(
-            kv_transfer_config={"kv_role": role, "moriio_mode": mode},
+            kv_transfer_config={
+                "kv_role": role,
+                "moriio_mode": mode,
+                "moriio_backend": backend,
+            },
             tensor_parallel_size=8,
             parallel_config=types.SimpleNamespace(
                 data_parallel_size=1, data_parallel_rank=0
             ),
             kv_cache_block_size=4,
             decode_context_parallel_size=dcp,
-            hf_config=types.SimpleNamespace(architectures=[arch]),
+            hf_config=types.SimpleNamespace(
+                architectures=[arch], model_type=model_type
+            ),
             state_transfer_slots=0,
         )
         return import_connector("MoRIIOConnectorScheduler")(config)
@@ -1939,6 +2023,99 @@ class SchedulerSlotTest(unittest.TestCase):
             )
             sched.update_state_after_alloc(seq)
             self.assertNotIn("num_computed_blocks", seq.kv_transfer_params)
+
+    def built_delta(self, flag: str = "1", **overrides):
+        """`built` with ATOM_PD_DELTA_STATEFUL_RECEIVE set to `flag`: by default
+        a DeepSeek-V4.1 FABRIC read decode."""
+        kwargs = {
+            "dcp": 1,
+            "mode": "read",
+            "backend": "fabric",
+            "arch": "DeepseekV41ForCausalLM",
+            "model_type": "deepseek_v41_text",
+        }
+        kwargs.update(overrides)
+        with mock.patch.dict(os.environ, {"ATOM_PD_DELTA_STATEFUL_RECEIVE": flag}):
+            return self.built(**kwargs)
+
+    def v41_receive(self, **attrs):
+        fields = {
+            "kv_transfer_params": {
+                "do_remote_prefill": True,
+                "transfer_id": 7,
+                "block_size": 4,
+                "dcp_size": 1,
+            },
+            "block_table": [1, 2, 3, 4],
+            "num_cached_tokens": 12,
+            "state_slot": 3,
+            "has_per_req_cache": True,
+            "state_from_peer": True,
+        }
+        fields.update(attrs)
+        return self.seq(**fields)
+
+    def test_a_v41_fabric_read_keeps_the_prefix_under_the_flag(self):
+        sched = self.built_delta()
+        self.assertTrue(sched.delta_stateful_read)
+        self.assertTrue(sched.may_receive_suffix_and_state)
+        seq = self.v41_receive()
+        self.assertTrue(sched.receives_suffix_and_state(seq))
+        sched.update_state_after_alloc(seq)
+        self.assertEqual(seq.kv_transfer_params["num_computed_blocks"], 3)
+        # The slots still ride the metadata: the STATE slot is read whole.
+        meta = sched.build_connector_meta()
+        self.assertEqual(seq.kv_transfer_params["local_slot_index"], 3)
+        self.assertEqual(len(meta.reqs_to_recv), 1)
+
+    def test_a_v41_read_admitted_behind_the_gate_keeps_no_prefix(self):
+        """A stateful hit taken with a checkpoint restore queued (no
+        `state_from_peer`) must not skip: the restore would race the state."""
+        sched = self.built_delta()
+        seq = self.v41_receive(state_from_peer=False)
+        with self.assertLogs("atom", "WARNING") as logs:
+            sched.update_state_after_alloc(seq)
+        self.assertIn("without state_from_peer", logs.output[0])
+        self.assertEqual(seq.kv_transfer_params["num_computed_blocks"], 0)
+
+    def test_the_delta_read_stays_off_outside_its_scope(self):
+        """Flag off, RDMA, write mode, another model, a producer: every page is
+        read (or pushed) as before, and no `num_computed_blocks` is set."""
+        for name, overrides in (
+            ("flag off", {"flag": "0"}),
+            ("rdma read", {"backend": "rdma"}),
+            ("fabric write", {"mode": "write"}),
+            (
+                "deepseek v4",
+                {"arch": "DeepseekV4ForCausalLM", "model_type": "deepseek_v4"},
+            ),
+            (
+                "non-stateful model",
+                {"arch": "LlamaForCausalLM", "model_type": "llama"},
+            ),
+        ):
+            with self.subTest(name):
+                sched = self.built_delta(**overrides)
+                self.assertFalse(sched.delta_stateful_read)
+                self.assertFalse(sched.may_receive_suffix_and_state)
+                seq = self.v41_receive()
+                sched.update_state_after_alloc(seq)
+                self.assertNotIn("num_computed_blocks", seq.kv_transfer_params)
+        producer = self.built_delta(role="kv_producer")
+        self.assertFalse(producer.delta_stateful_read)
+        self.assertFalse(producer.may_receive_suffix_and_state)
+
+    def test_the_flag_leaves_a_kimi_push_as_it_was(self):
+        for flag in ("0", "1"):
+            sched = self.built_delta(
+                flag,
+                mode="write",
+                backend="rdma",
+                arch="KimiK3ForConditionalGeneration",
+                model_type="kimi_k3",
+            )
+            self.assertFalse(sched.delta_stateful_read)
+            self.assertTrue(sched.may_receive_suffix_and_state)
 
     def test_the_producer_advertises_its_page_geometry(self):
         sched = self.make(producer=True)

@@ -8,6 +8,7 @@ no state checkpoint behind it and must not restore one. The scheduler asks the
 load's owner before allocation, once per admission pass.
 """
 
+import os
 import types
 from collections import deque
 from unittest import mock
@@ -177,6 +178,60 @@ def test_a_read_receives_behind_the_gate():
     reader = moriio_tests.SchedulerSlotTest.built(dcp=1, mode="read")
     assert not admit(reader, seq)
     assert bm.can_allocate(seq) == 0
+
+
+def v41_fabric_reader(flag="1"):
+    """The real MoRIIO scheduler as a DeepSeek-V4.1 FABRIC read decode of
+    BLOCK-token pages, with ATOM_PD_DELTA_STATEFUL_RECEIVE set to `flag`."""
+    with mock.patch.dict(os.environ, {"ATOM_PD_DELTA_STATEFUL_RECEIVE": flag}):
+        return moriio_tests.SchedulerSlotTest.built(
+            dcp=1,
+            mode="read",
+            backend="fabric",
+            arch="DeepseekV41ForCausalLM",
+            model_type="deepseek_v41_text",
+        )
+
+
+def test_a_v41_fabric_read_keeps_the_claimed_prefix_and_restores_nothing():
+    """The pages the read skips are exactly the prefix `allocate` claimed, and
+    no checkpoint restore is queued into the slot the producer's state fills."""
+    bm = consumer(state_checkpoint_interval_tokens=BLOCK)
+    seq = receive(LONGER, block_size=BLOCK, dcp_size=1, transfer_id=7)
+    reader = v41_fabric_reader()
+    assert admit(reader, seq)
+    hit = bm.can_allocate(seq)
+    assert hit == len(PROMPT) // BLOCK
+    bm.allocate(seq, hit)
+    assert seq.num_cached_tokens == len(PROMPT)
+    assert not bm.paged_state_checkpoints.restore_queued_for(seq.state_slot)
+    claimed = list(seq.block_table[:hit])
+    reader.update_state_after_alloc(seq)
+    assert seq.kv_transfer_params["num_computed_blocks"] == hit
+    # The worker reads only past them; the slot rides the metadata.
+    meta = reader.build_connector_meta()
+    (recv,) = meta.reqs_to_recv.values()
+    assert list(recv.local_block_ids[: recv.num_computed_blocks]) == claimed
+    assert recv.local_slot_index == seq.state_slot
+    # A failed receive aborts the request (`_abort_failed_remote_receive`),
+    # which frees its blocks: the shared prefix stays indexed for the next
+    # turn, and nothing was ever queued to resume.
+    bm.deallocate(seq)
+    again = receive(LONGER, block_size=BLOCK, dcp_size=1)
+    assert admit(reader, again)
+    assert bm.can_allocate(again) == hit
+
+
+def test_without_the_flag_a_v41_fabric_read_keeps_the_gate():
+    bm = consumer()
+    seq = receive(LONGER, block_size=BLOCK, dcp_size=1, transfer_id=7)
+    reader = v41_fabric_reader("0")
+    assert not admit(reader, seq)
+    hit = bm.can_allocate(seq)
+    assert hit == 0
+    bm.allocate(seq, hit)
+    reader.update_state_after_alloc(seq)
+    assert "num_computed_blocks" not in seq.kv_transfer_params
 
 
 def test_a_skipped_pass_asks_nothing():

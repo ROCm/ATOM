@@ -32,6 +32,9 @@ from atom.kv_transfer.disaggregation.base import (
     KVConnectorBase,
     KVConnectorSchedulerBase,
 )
+from atom.kv_transfer.disaggregation.delta_receive import (
+    delta_stateful_receive_enabled,
+)
 from atom.kv_transfer.disaggregation.kv_ready import KVReadyEvents
 from atom.kv_transfer.disaggregation.moriio.fabric import (
     FabricPoolMemory,
@@ -167,6 +170,8 @@ class MoRIIOConnector(KVReadyEvents, KVConnectorBase):
 
     use_fabric = False
     _transfer_stats = False
+    _counts_delta_reads = False
+    _delta_tally: list[int] | None = None
 
     @property
     def _backend_name(self) -> str:
@@ -245,6 +250,16 @@ class MoRIIOConnector(KVReadyEvents, KVConnectorBase):
         self._transfer_stats = envs.ATOM_MORIIO_TRANSFER_STATS
         # Read mode: (posted, bytes, blocks, segments) per request in flight.
         self._page_reads: dict[ReqId, tuple[float, int, int, int]] = {}
+        # Reads posted, blocks kept and blocks read since the last delta
+        # summary (`_note_delta_read`); None until the first. Counted only on a
+        # FABRIC consumer with ATOM_PD_DELTA_STATEFUL_RECEIVE, so the log of a
+        # run without it is unchanged.
+        self._delta_tally: list[int] | None = None
+        self._counts_delta_reads = (
+            self.use_fabric
+            and not self.is_producer
+            and bool(envs.ATOM_PD_DELTA_STATEFUL_RECEIVE)
+        )
         # ATOM_MORIIO_VERIFY on the consumer: each pushed request's destination
         # blocks, and the producer's digests of its source blocks.
         self._verify_page_dst: dict[ReqId, list[int]] = {}
@@ -1061,12 +1076,17 @@ class MoRIIOConnector(KVReadyEvents, KVConnectorBase):
             )
             self._fail_before_transfer(req_id, meta)
             return
+        # The leading blocks the decode's prefix cache holds (a FABRIC read
+        # under ATOM_PD_DELTA_STATEFUL_RECEIVE; 0 otherwise) are not read:
+        # both lists lose them, so the pairing past them is unchanged. They
+        # are shared and pinned by `allocate`, so nothing may land in them.
+        kept_ids, local, remote = self._split_at_kept_prefix(meta)
         try:
             self._read_blocks(
                 request_id=req_id,
                 dst_engine_id=meta.remote_engine_id,
-                local_block_ids=meta.local_block_ids,
-                remote_block_ids=meta.remote_block_ids,
+                local_block_ids=local,
+                remote_block_ids=remote,
                 remote_host=meta.remote_host,
                 remote_handshake_port=meta.remote_handshake_port,
                 remote_dp_rank=meta.remote_dp_rank,
@@ -1074,6 +1094,8 @@ class MoRIIOConnector(KVReadyEvents, KVConnectorBase):
                 local_slot_index=local_slot,
                 remote_slot_index=remote_slot,
             )
+            if self._counts_delta_reads:
+                self._note_delta_read(len(kept_ids), len(local))
         except Exception:
             # This runs on the worker's busy_loop, so letting this escape
             # takes down the rank and with it every other request on it.
@@ -1112,11 +1134,37 @@ class MoRIIOConnector(KVReadyEvents, KVConnectorBase):
                 exc_info=True,
             )
 
+    #: Delta reads a summary line covers (`_note_delta_read`).
+    _DELTA_SUMMARY_EVERY = 256
+
+    def _note_delta_read(self, kept: int, read: int) -> None:
+        """Count a posted read under ATOM_PD_DELTA_STATEFUL_RECEIVE; log the
+        totals every `_DELTA_SUMMARY_EVERY` reads."""
+        tally = self._delta_tally
+        if tally is None:
+            tally = self._delta_tally = [0, 0, 0, 0]
+        tally[0] += 1
+        tally[1] += bool(kept)
+        tally[2] += kept
+        tally[3] += read
+        if tally[0] >= self._DELTA_SUMMARY_EVERY:
+            logger.info(
+                "MoRIIO delta receive: last %d reads, %d kept a prefix; "
+                "skipped_blocks=%d read_blocks=%d (%.1f%% skipped); STATE slot "
+                "read whole",
+                tally[0],
+                tally[1],
+                tally[2],
+                tally[3],
+                100.0 * tally[2] / max(tally[2] + tally[3], 1),
+            )
+            self._delta_tally = None
+
     @staticmethod
     def _split_at_kept_prefix(meta: ReqMeta) -> tuple[list[int], list[int], list[int]]:
         """``(kept, dst, src)``: the leading blocks the consumer already holds,
         which are not moved, and the blocks past them, paired one to one."""
-        kept = meta.num_computed_blocks
+        kept = int(getattr(meta, "num_computed_blocks", 0) or 0)
         local = [int(b) for b in meta.local_block_ids]
         src = [int(b) for b in (meta.remote_block_ids or [])[kept:]]
         return local[:kept], local[kept:], src
@@ -1131,8 +1179,8 @@ class MoRIIOConnector(KVReadyEvents, KVConnectorBase):
     def _rejects_transfer_subset(req_id: ReqId, meta: ReqMeta) -> bool:
         """Whether the request asks for a subset neither direction implements.
 
-        Reads move every advertised block and writes the blocks past
-        ``num_computed_blocks``, paired one to one; a source stride is not
+        Reads and writes move the blocks past ``num_computed_blocks`` (0 unless
+        the scheduler set it), paired one to one; a source stride is not
         implemented, because that pairing would put blocks in the wrong place.
         """
         if getattr(meta, "src_block_skip_factor", 1) != 1:
@@ -2826,13 +2874,34 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         # Tokens one block-table entry covers, the unit of the reused prefix.
         self.hash_block_size = hash_block_size_for(self.block_size, self.dcp_size)
         self.transfer_mode = MoRIIOConnector._transfer_mode_from(kv_transfer_config)
-        # Only a push skips the prefix a consumer holds, and not for a model the
+        # A push skips the prefix a consumer holds, but not for a model the
         # workers move as transfer regions: only Kimi-K3 has a GPU run of it.
-        self.may_receive_suffix_and_state = (
+        # A FABRIC read skips it for DeepSeek-V4.1 under
+        # ATOM_PD_DELTA_STATEFUL_RECEIVE: its PAGE units past the hit and its
+        # STATE slot whole, in one batch (`_issue_read_for_req`).
+        self.delta_stateful_read = (
+            not self.is_producer
+            and self.transfer_mode == "read"
+            and is_fabric_backend(kv_transfer_config)
+            and delta_stateful_receive_enabled(
+                envs.ATOM_PD_DELTA_STATEFUL_RECEIVE,
+                getattr(config.hf_config, "model_type", None),
+            )
+        )
+        self.may_receive_suffix_and_state = self.delta_stateful_read or (
             not self.is_producer
             and self.transfer_mode == "write"
             and not _moves_transfer_regions(config.hf_config)
         )
+        if envs.ATOM_PD_DELTA_STATEFUL_RECEIVE and not self.is_producer:
+            logger.info(
+                "MoRIIO delta receive: %s (model_type=%s, mode=%s, backend=%s); "
+                "it applies to a DeepSeek-V4.1 FABRIC read only",
+                "on" if self.delta_stateful_read else "off",
+                getattr(config.hf_config, "model_type", None),
+                self.transfer_mode,
+                kv_transfer_config.get("moriio_backend", "rdma"),
+            )
 
         # Pending receive requests: req_id -> (Sequence, block_table, state slot)
         self._reqs_need_recv: dict[ReqId, tuple[Any, list[int], int]] = {}
@@ -2952,7 +3021,23 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
                 # A push skips the prefix this consumer holds when both ends
                 # number blocks alike; otherwise every block moves.
                 keeps_prefix = self._same_page_geometry(params)
-                if not keeps_prefix:
+                if (
+                    keeps_prefix
+                    and getattr(seq, "has_per_req_cache", False)
+                    and not getattr(seq, "state_from_peer", False)
+                ):
+                    # Its hit was taken behind the state gate, with a checkpoint
+                    # restore queued into the slot the producer's state lands
+                    # in: skipping the prefix would let that restore run after
+                    # the state transfer. Only a `state_from_peer` admission
+                    # (no restore) keeps the prefix.
+                    logger.warning(
+                        "req %s: admitted without state_from_peer; receiving "
+                        "every block",
+                        seq.id,
+                    )
+                    keeps_prefix = False
+                elif not keeps_prefix:
                     logger.warning(
                         "req %s: producer block_size=%r dcp_size=%r, consumer "
                         "%d/%d; receiving every block",
