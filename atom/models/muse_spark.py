@@ -450,6 +450,9 @@ class MuseSparkLMHead(ParallelLMHead):
     """fp32 logits (the reference accumulates and softcaps in fp32), laid out
     as `ParallelLMHead.forward`'s: ``(num_tokens, 1, vocab_size)``."""
 
+    # Sampling and verification must both apply Muse's output scale and softcap.
+    logits_are_head = False
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         forward_context = get_forward_context()
         context = forward_context.context
@@ -506,6 +509,9 @@ class MuseSparkForConditionalGeneration(nn.Module):
     @property
     def language_model(self) -> MuseSparkTextModel:
         return self.model.language_model
+
+    def draft_embedding_and_head(self):
+        return self.language_model.embed_tokens, self.lm_head
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.language_model.get_input_embeddings(input_ids)
