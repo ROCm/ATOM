@@ -27,7 +27,9 @@ done
 ex() { docker exec "$1" bash -c "a=/root/venv/atom-venv-$ARCH/bin/activate; [ -f \"\$a\" ] && . \"\$a\"; cd /app/aiter; $2"; }
 ex $C_NEW "python3 /tools/kernel_ab.py shapes /app/aiter '$MODEL' /out" | tee -a "$OUT/run.log"
 [ -s "$OUT/families.txt" ] || { log "no shapes for '$MODEL'"; exit 1; }
-for pass in "old $C_OLD" "new $C_NEW" $([ "$REPEAT" = 1 ] && echo "old2 $C_OLD"); do
+passes=("old $C_OLD" "new $C_NEW")
+[ "$REPEAT" = 1 ] && passes+=("old2 $C_OLD")
+for pass in "${passes[@]}"; do
   set -- $pass
   while read -r fam tuner; do
     log "$1 ($fam): start"; s=$(date +%s)

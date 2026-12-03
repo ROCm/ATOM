@@ -103,9 +103,24 @@ def compare(old_log, new_log, rep_log=None):
     rep = load(rep_log) if rep_log else {}
     common = sorted(set(old) & set(new))
     print(f"shapes: old {len(old)} OK, new {len(new)} OK, both {len(common)}")
+    for tag, path in (("old", old_log), ("new", new_log)):
+        with open(path, errors="replace") as f:
+            n = sum(
+                1 for x in f if (m := ROW.match(x)) and m[5] == "N/A" and m[6] == "OK"
+            )
+        if n:  # the tuner's run_perftest captured no kernel for them
+            print(f"{tag}: {n} shapes passed the check but have no latency (N/A)")
     if not common:
         return
     r = {s: new[s] / old[s] for s in common}
+    # a tuner's run_perftest can miss kernels (seen on aiter main 12-02: 20 us for M16384 N67584 K7168)
+    suspect = sorted(s for s in r if not 0.1 <= r[s] <= 10)
+    if suspect:
+        print(
+            f"suspect timing, moved more than 10x and left out: {len(suspect)} shapes, e.g. {suspect[:3]}"
+        )
+        r = {s: v for s, v in r.items() if s not in suspect}
+        common = sorted(r)
     if rep:
         noise = [rep[s] / old[s] for s in common if s in rep]
         q = statistics.quantiles(noise, n=20)
