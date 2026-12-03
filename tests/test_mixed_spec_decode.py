@@ -168,6 +168,8 @@ def test_prepare_model_builds_and_passes_mixed_verify_metadata(monkeypatch):
     runner._producer_graph_shapes = lambda: None
     runner._cut_ubatches = lambda m, b: m
     runner.prepare_sample = lambda *a: (torch.ones(4), None, None, True, False)
+    # A mixed batch never takes the previous verdict on the device.
+    runner._device_verdict_eligible = lambda batch, mode: False
     for name in ("_verify_spans", "_verifies_drafts", "prepare_inputs"):
         setattr(
             runner, name, types.MethodType(getattr(module.ModelRunner, name), runner)
