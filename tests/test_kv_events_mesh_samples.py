@@ -50,8 +50,9 @@ NOTES = {
     " startup clear); ATOM fills data_parallel_rank on every batch, 0 in the other"
     " samples.",
     "loaded_prefix": "Blocks a Store load put on the device: the three it indexed"
-    " in a row as one BlockStored, whose token_ids ATOM encodes itself, each a"
-    " 5-byte uint32 whatever its value.",
+    " in a row as one BlockStored. Like every BlockStored here, its token_ids are"
+    " ATOM's own encoding of the seq's token array, each a 5-byte uint32 whatever"
+    " its value.",
 }
 
 

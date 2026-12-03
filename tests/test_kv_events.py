@@ -68,8 +68,8 @@ def _bm_with_events(**overrides) -> BlockManager:
 
 
 def _token_ids(event: BlockStored) -> list[int]:
-    """An event's tokens as a decoder reads them: a loaded prefix's are the
-    `array("i")` its sequence keeps them in."""
+    """An event's tokens as a decoder reads them: the block manager hands the
+    encoder the `array("i")` a sequence keeps them in."""
     return list(event.token_ids)
 
 
@@ -362,7 +362,7 @@ class TestBlockManagerHooks:
         (event,) = [e for e in bm.take_events() if isinstance(e, BlockStored)]
         assert len(event.block_hashes) == 2
         assert event.extra_keys == [(("000000000000002a", 0),)] * 2
-        wire = msgpack.unpackb(msgspec.msgpack.encode(event))
+        wire = msgpack.unpackb(event_encoder().encode(event))
         assert wire["extra_keys"] == [[["000000000000002a", 0]]] * 2
 
         bm.record_remote_store(
@@ -388,7 +388,7 @@ class TestBlockManagerHooks:
         _admit(bm, seq_factory(list(range(8))))
         (event,) = [e for e in bm.take_events() if isinstance(e, BlockStored)]
         assert event.extra_keys is None
-        assert "extra_keys" not in msgpack.unpackb(msgspec.msgpack.encode(event))
+        assert "extra_keys" not in msgpack.unpackb(event_encoder().encode(event))
 
     def test_publish_loaded_prefix_offset_after_cached_prefix(self, seq_factory):
         # Blocks 0-1 hashed by the prefill path, blocks 2-3 restored by the
@@ -498,7 +498,7 @@ class TestDCPBlockStoredGranularity:
 
         event = self._only_stored_event(bm)
         self._assert_hash_block_aligned(event, expected_hashes=2)
-        assert event.token_ids == list(range(16))
+        assert _token_ids(event) == list(range(16))
 
     def test_publish_loaded_prefix_reports_hash_block_size(
         self, seq_factory, monkeypatch
@@ -597,7 +597,7 @@ class TestSchedulerRemoteStore:
         assert calls == [
             {
                 "block_hashes": [102, 103],
-                "token_ids": list(range(8, 16)),
+                "token_ids": new_token_ids(range(8, 16)),
                 "parent_block_hash": 101,
                 "token_offset": 8,
                 "cache_seed": -1,
@@ -648,7 +648,7 @@ class TestSchedulerRemoteStore:
         assert calls == [
             {
                 "block_hashes": [201],
-                "token_ids": list(range(8, 16)),
+                "token_ids": new_token_ids(range(8, 16)),
                 "parent_block_hash": 200,
                 "token_offset": 8,
                 "cache_seed": -1,

@@ -6303,7 +6303,8 @@ class Scheduler:
         # the KV that arrived from the producer.
         if kv_events:
             remote_hashes: list[int] = []
-            remote_tokens: list[int] = []
+            # An array, as the blocks' tokens are: the event encoder packs it.
+            remote_tokens = new_token_ids()
             parent_block_hash: int | None = None
             prev_hash: int | None = None
             first_remote_index: int | None = None

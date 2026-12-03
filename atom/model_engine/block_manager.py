@@ -2662,7 +2662,6 @@ class BlockManager:
         record = self._event_log is not None
         store_run_parent: int | None = h if h != -1 else None
         store_run_hashes: list[int] = []
-        store_run_tokens: list[int] = []
         # Prompt blocks the seq's chain covers (`_prompt_hashes`) are named
         # from it; only the rest are hashed here.
         known = self._prompt_hash_chains.get(seq)
@@ -2675,12 +2674,13 @@ class BlockManager:
             self.kv.publish(seq.block_table[i], h, token_ids)
             if record:
                 store_run_hashes.append(h)
-                store_run_tokens.extend(token_ids)
         if record and store_run_hashes:
             self._event_log.append(
                 _make_block_stored(
                     store_run_hashes,
-                    store_run_tokens,
+                    # The run's blocks are consecutive in the seq: one slice
+                    # of its token array, which the event encoder packs whole.
+                    seq.token_ids[start * hbs : end * hbs],
                     store_run_parent,
                     hbs,
                     token_offset=start * hbs,
@@ -4062,7 +4062,7 @@ class BlockManager:
     def record_remote_store(
         self,
         block_hashes: list[int],
-        token_ids: list[int],
+        token_ids: list[int] | array.array,
         parent_block_hash: int | None = None,
         token_offset: int | None = None,
         cache_seed: int = -1,
