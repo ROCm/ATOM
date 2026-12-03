@@ -517,6 +517,18 @@ def validate_text_only_request(
         )
 
 
+def resolved_dflash2_kv_dtype(requested: str) -> torch.dtype:
+    """The exact dtype ATOM/AIter's draft allocator resolves for this family."""
+    normalized = "bf16" if requested == "bfloat16" else requested
+    if normalized not in {"bf16", "fp8"}:
+        raise ValueError(
+            f"DFlash2 draft KV dtype must be bf16/bfloat16 or fp8, got {requested!r}"
+        )
+    from atom.config import kv_cache_torch_dtype
+
+    return kv_cache_torch_dtype(normalized)
+
+
 def validate_bound_dflash2_kv(
     layer_caches, requested: str, *, expected_layers: int
 ) -> torch.dtype:
@@ -527,11 +539,7 @@ def validate_bound_dflash2_kv(
             f"DFlash2 expected bound KV for {expected_layers} layers, "
             f"got {len(caches)}"
         )
-    expected_itemsize = {"bf16": 2, "bfloat16": 2, "fp8": 1}.get(requested)
-    if expected_itemsize is None:
-        raise ValueError(
-            "DFlash2 draft KV dtype must be bf16/bfloat16 or fp8, " f"got {requested!r}"
-        )
+    expected_dtype = resolved_dflash2_kv_dtype(requested)
 
     def tensors(value):
         if isinstance(value, torch.Tensor):
@@ -550,10 +558,10 @@ def validate_bound_dflash2_kv(
         if not bound:
             raise ValueError(f"DFlash2 layer {layer} has no bound private KV tensor")
         for tensor in bound:
-            if tensor.dtype.itemsize != expected_itemsize:
+            if tensor.dtype != expected_dtype:
                 raise ValueError(
                     f"DFlash2 layer {layer} bound KV dtype {tensor.dtype} "
-                    f"does not match requested {requested}"
+                    f"does not match requested {requested} ({expected_dtype})"
                 )
             if observed_dtype is None:
                 observed_dtype = tensor.dtype
@@ -563,7 +571,7 @@ def validate_bound_dflash2_kv(
                     f"differs from {observed_dtype}"
                 )
     assert observed_dtype is not None
-    return observed_dtype
+    return expected_dtype
 
 
 def reject_qwen38_mono(enabled: bool) -> None:

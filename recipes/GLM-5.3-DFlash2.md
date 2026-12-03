@@ -98,10 +98,11 @@ it separately as the **FP8 draft-KV variant**:
 
 ## State and width validation
 
-Restart DFlash2 for `S=1`, `S=3`, and `S=7`. For S=7, run fresh servers with
-accepted draft counts `0 1 2 3 4 5 6 7 real`. The forced runs validate
-accepted-prefix commit and rejection; the natural run validates real sampling.
-Run that whole matrix for both explicit private draft KV settings:
+Restart DFlash2 for runtime widths `S=1`, `S=3`, and `S=7`. For each width,
+run fresh servers with accepted draft counts `0..S` plus `real`; no cell asks
+the sampler to accept more drafts than that runtime launches. The forced runs
+validate accepted-prefix commit and rejection; the natural run validates real
+sampling. Run that whole matrix for both explicit private draft KV settings:
 `--spec-decode-kv-cache-dtype bf16` and
 `--spec-decode-kv-cache-dtype fp8`.
 
@@ -177,14 +178,17 @@ srun --gres=gpu:gfx950-mi355x:4 --cpus-per-task=32 --mem=0 --time=12:00:00 \
   bash -lc '
     set -euo pipefail
     for draft_kv in bf16 fp8; do
-      for accepted in 0 1 2 3 4 5 6 7 real; do
-        ATOM_RUN_GLM53_DSA_DFLASH2_TP4_INTEGRATION=1 \
-        ATOM_GLM53_DSA_TARGET_MODEL="${TARGET_MODEL}" \
-        ATOM_GLM53_DSA_DFLASH2_MODEL="${DFLASH_MODEL}" \
-        ATOM_GLM53_DSA_DFLASH2_DRAFT_KV_DTYPE="${draft_kv}" \
-        ATOM_GLM53_DSA_DFLASH2_ACCEPTED_DRAFTS="${accepted}" \
-        python -m pytest -q -s \
-          tests/plugin/test_vllm_glm53_dsa_dflash2_tp4_integration.py
+      for width in 1 3 7; do
+        for accepted in $(seq 0 "${width}") real; do
+          ATOM_RUN_GLM53_DSA_DFLASH2_TP4_INTEGRATION=1 \
+          ATOM_GLM53_DSA_TARGET_MODEL="${TARGET_MODEL}" \
+          ATOM_GLM53_DSA_DFLASH2_MODEL="${DFLASH_MODEL}" \
+          ATOM_GLM53_DSA_DFLASH2_WIDTH="${width}" \
+          ATOM_GLM53_DSA_DFLASH2_DRAFT_KV_DTYPE="${draft_kv}" \
+          ATOM_GLM53_DSA_DFLASH2_ACCEPTED_DRAFTS="${accepted}" \
+          python -m pytest -q -s \
+            tests/plugin/test_vllm_glm53_dsa_dflash2_tp4_integration.py
+        done
       done
     done
   '

@@ -451,16 +451,21 @@ def test_glm53_draft_reader_uses_resolved_private_pool_dtype(
     assert draft_kv.draft_kv_dtype(config) is torch_dtype
 
 
-@pytest.mark.parametrize(
-    ("requested", "dtype"),
-    [
-        ("bf16", torch.bfloat16),
-        ("fp8", torch.float8_e4m3fn),
-    ],
-)
-def test_glm53_bound_private_kv_reader_matches_allocated_pool(requested, dtype):
-    from atom.models.qwen38.dflash2_contract import validate_bound_dflash2_kv
+@pytest.mark.parametrize("requested", ["bf16", "fp8"])
+def test_glm53_bound_private_kv_reader_matches_allocated_pool(monkeypatch, requested):
+    import atom.config as atom_config
+    from atom.models.qwen38.dflash2_contract import (
+        resolved_dflash2_kv_dtype,
+        validate_bound_dflash2_kv,
+    )
 
+    dtype = torch.bfloat16 if requested == "bf16" else torch.float8_e4m3fn
+    monkeypatch.setattr(
+        atom_config,
+        "kv_cache_torch_dtype",
+        lambda name: {"bf16": torch.bfloat16, "fp8": torch.float8_e4m3fn}[name],
+    )
+    assert resolved_dflash2_kv_dtype(requested) == dtype
     caches = [[torch.zeros(2, 4, 8, dtype=dtype)] for _ in range(6)]
     assert validate_bound_dflash2_kv(caches, requested, expected_layers=6) == dtype
 
@@ -470,6 +475,31 @@ def test_glm53_bound_private_kv_reader_matches_allocated_pool(requested, dtype):
         validate_bound_dflash2_kv(wrong, requested, expected_layers=6)
     with pytest.raises(ValueError, match="6.*layers"):
         validate_bound_dflash2_kv(caches[:5], requested, expected_layers=6)
+
+
+@pytest.mark.parametrize(
+    ("requested", "wrong_dtype"),
+    [
+        ("bf16", torch.float16),
+        ("fp8", torch.int8),
+        ("fp8", torch.uint8),
+        ("fp8", torch.float8_e4m3fnuz),
+    ],
+)
+def test_glm53_bound_private_kv_rejects_same_itemsize_wrong_families(
+    monkeypatch, requested, wrong_dtype
+):
+    import atom.config as atom_config
+    from atom.models.qwen38.dflash2_contract import validate_bound_dflash2_kv
+
+    monkeypatch.setattr(
+        atom_config,
+        "kv_cache_torch_dtype",
+        lambda name: {"bf16": torch.bfloat16, "fp8": torch.float8_e4m3fn}[name],
+    )
+    caches = [[torch.zeros(2, 4, 8, dtype=wrong_dtype)] for _ in range(6)]
+    with pytest.raises(ValueError, match="dtype"):
+        validate_bound_dflash2_kv(caches, requested, expected_layers=6)
 
 
 def test_forced_acceptance_probe_preserves_target_greedy_tokens():
@@ -513,6 +543,24 @@ def test_forced_acceptance_probe_preserves_target_greedy_tokens():
         synthetic_mode=False,
     )
     assert seen[-1].tolist() == [9, 8, 7]
+
+
+@pytest.mark.parametrize("width", [1, 3, 7])
+def test_tp4_lifecycle_contract_uses_runtime_width_everywhere(width):
+    from tests.plugin.test_vllm_glm53_dsa_dflash2_tp4_integration import (
+        accepted_values,
+        speculative_config,
+    )
+
+    assert accepted_values(width) == (*map(str, range(width + 1)), "real")
+    for accepted in accepted_values(width):
+        config = speculative_config(width, "bfloat16", accepted, "draft")
+        assert config["num_speculative_tokens"] == width
+        assert config["kv_cache_dtype"] == "bfloat16"
+        if accepted == "real":
+            assert "synthetic_acceptance_length" not in config
+        else:
+            assert config["synthetic_acceptance_length"] == int(accepted) + 1
 
 
 def test_glm53_plugin_capture_uses_one_based_ids_and_is_inert_when_disabled(

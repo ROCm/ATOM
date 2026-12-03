@@ -9,8 +9,9 @@ Run one forced accepted-draft count per fresh server, then one natural run:
     ATOM_RUN_GLM53_DSA_DFLASH2_TP4_INTEGRATION=1
     ATOM_GLM53_DSA_TARGET_MODEL=/models/GLM-5.3
     ATOM_GLM53_DSA_DFLASH2_MODEL=/models/GLM-5.3-DFlash2
+    ATOM_GLM53_DSA_DFLASH2_WIDTH=1|3|7
     ATOM_GLM53_DSA_DFLASH2_DRAFT_KV_DTYPE=bf16|fp8
-    ATOM_GLM53_DSA_DFLASH2_ACCEPTED_DRAFTS=0..7|real
+    ATOM_GLM53_DSA_DFLASH2_ACCEPTED_DRAFTS=0..S|real
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ from tests.plugin import test_vllm_glm53_dflash2_tp4_integration as _helpers
 _OPT_IN = os.getenv("ATOM_RUN_GLM53_DSA_DFLASH2_TP4_INTEGRATION") == "1"
 _TARGET = os.getenv("ATOM_GLM53_DSA_TARGET_MODEL", "")
 _DRAFT = os.getenv("ATOM_GLM53_DSA_DFLASH2_MODEL", "")
+_WIDTH = int(os.getenv("ATOM_GLM53_DSA_DFLASH2_WIDTH", "0") or 0)
 _ACCEPTED = os.getenv("ATOM_GLM53_DSA_DFLASH2_ACCEPTED_DRAFTS", "")
 _DRAFT_KV_DTYPE = os.getenv("ATOM_GLM53_DSA_DFLASH2_DRAFT_KV_DTYPE", "")
 _VLLM_DRAFT_KV_DTYPE = {
@@ -39,6 +41,31 @@ _VLLM_DRAFT_KV_DTYPE = {
     "fp8": "fp8",
 }.get(_DRAFT_KV_DTYPE)
 _TIMEOUT = int(os.getenv("ATOM_GLM53_DSA_DFLASH2_TIMEOUT", "1800"))
+
+
+def accepted_values(width: int) -> tuple[str, ...]:
+    if width not in {1, 3, 7}:
+        raise ValueError(f"GLM-5.3 DFlash2 lifecycle width must be 1, 3, or 7: {width}")
+    return (*map(str, range(width + 1)), "real")
+
+
+def speculative_config(
+    width: int, kv_cache_dtype: str, accepted: str, draft_model: str
+) -> dict:
+    if accepted not in accepted_values(width):
+        raise ValueError(f"accepted={accepted!r} is invalid for DFlash2 width {width}")
+    config = {
+        "method": "dflash",
+        "model": draft_model,
+        "num_speculative_tokens": width,
+        "kv_cache_dtype": kv_cache_dtype,
+    }
+    if accepted != "real":
+        config.update(
+            rejection_sample_method="synthetic",
+            synthetic_acceptance_length=int(accepted) + 1,
+        )
+    return config
 
 
 def _gfx950_tp4_available() -> bool:
@@ -54,15 +81,17 @@ _ENABLED = (
     _OPT_IN
     and bool(_TARGET)
     and bool(_DRAFT)
-    and _ACCEPTED in {*map(str, range(8)), "real"}
+    and _WIDTH in {1, 3, 7}
+    and _ACCEPTED in accepted_values(_WIDTH)
     and _DRAFT_KV_DTYPE in {"bf16", "fp8"}
     and _gfx950_tp4_available()
 )
 pytestmark = pytest.mark.skipif(
     not _ENABLED,
     reason=(
-        "set GLM-5.3 DSA TP4 integration variables, choose accepted drafts "
-        "0..7|real and draft KV bf16|fp8, and expose four gfx950 GPUs"
+        "set GLM-5.3 DSA TP4 integration variables, choose width 1|3|7, "
+        "accepted drafts 0..S|real and draft KV bf16|fp8, and expose four "
+        "gfx950 GPUs"
     ),
 )
 
@@ -196,7 +225,7 @@ def test_real_tp4_dsa_capture_verify_commit_relocate_and_restore(tmp_path):
     geometry = validate_dflash2_admission(
         draft_config,
         target_config,
-        7,
+        _WIDTH,
         tensor_parallel_size=4,
         enable_expert_parallel=False,
         decode_context_parallel_size=1,
@@ -211,17 +240,7 @@ def test_real_tp4_dsa_capture_verify_commit_relocate_and_restore(tmp_path):
     assert target_config.indexer_types.count("full") == 21
     assert target_config.indexer_types.count("shared") == 57
 
-    speculative = {
-        "method": "dflash",
-        "model": _DRAFT,
-        "num_speculative_tokens": 7,
-        "kv_cache_dtype": _VLLM_DRAFT_KV_DTYPE,
-    }
-    if _ACCEPTED != "real":
-        speculative.update(
-            rejection_sample_method="synthetic",
-            synthetic_acceptance_length=int(_ACCEPTED) + 1,
-        )
+    speculative = speculative_config(_WIDTH, _VLLM_DRAFT_KV_DTYPE, _ACCEPTED, _DRAFT)
 
     reference_port = _helpers._free_port()
     dflash_port = _helpers._free_port()
@@ -234,7 +253,10 @@ def test_real_tp4_dsa_capture_verify_commit_relocate_and_restore(tmp_path):
     dflash_log = Path(
         os.getenv(
             "ATOM_GLM53_DSA_DFLASH2_INTEGRATION_LOG",
-            str(tmp_path / f"glm53-dsa-dflash2-{_DRAFT_KV_DTYPE}-{_ACCEPTED}.log"),
+            str(
+                tmp_path
+                / f"glm53-dsa-dflash2-s{_WIDTH}-{_DRAFT_KV_DTYPE}-{_ACCEPTED}.log"
+            ),
         )
     )
     prefix = "Analyze integer arithmetic carefully. " * 450
@@ -249,7 +271,7 @@ def test_real_tp4_dsa_capture_verify_commit_relocate_and_restore(tmp_path):
             reference_first["choices"][0]["text"], add_special_tokens=False
         )
         committed_count = (
-            min(8, len(completion_ids))
+            min(_WIDTH + 1, len(completion_ids))
             if _ACCEPTED == "real"
             else min(int(_ACCEPTED) + 1, len(completion_ids))
         )
@@ -286,7 +308,7 @@ def test_real_tp4_dsa_capture_verify_commit_relocate_and_restore(tmp_path):
         )
         prefix_hits = _helpers._metric_sum(metrics, "vllm:prefix_cache_hits")
         assert num_drafts is not None and num_drafts > 1
-        assert draft_tokens is not None and draft_tokens >= num_drafts * 7
+        assert draft_tokens is not None and draft_tokens >= num_drafts * _WIDTH
         assert accepted_tokens is not None
         assert prefix_hits is not None and prefix_hits > 0
 
@@ -296,8 +318,8 @@ def test_real_tp4_dsa_capture_verify_commit_relocate_and_restore(tmp_path):
             expected = int(_ACCEPTED)
             assert accepted_tokens == pytest.approx(num_drafts * expected)
             per_position = _helpers._per_position(metrics)
-            assert set(range(7)) <= set(per_position)
-            for position in range(7):
+            assert set(range(_WIDTH)) <= set(per_position)
+            for position in range(_WIDTH):
                 expected_count = num_drafts if position < expected else 0
                 assert per_position[position] == pytest.approx(expected_count)
 
