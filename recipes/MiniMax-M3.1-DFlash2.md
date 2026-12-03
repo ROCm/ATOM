@@ -139,3 +139,12 @@ NVFP4 target KV experiments, keep the draft in its own supported pool:
 implicit/explicit BF16 or explicit FP8 via
 `--spec-decode-kv-cache-dtype`. The vLLM plugin does not support MiniMax FP4
 KV/index caches; this recipe does not broaden that path.
+
+## TP-global candidate memory
+
+DFlash2 reduces each TP rank's vocabulary shard to 32 candidates before its
+collective. At TP4 and the MiniMax vocabulary of 200,064 tokens, a 56-row draft
+step all-gathers 56 × 4 × 32 `(fp32 value, exact token id)` pairs: 57,344
+payload bytes. A BF16 full-vocabulary tensor for the same rows is 22,407,168
+bytes before collective duplication. Inspect traces for the candidate payload
+shape `[56, 32, 2]` per rank; a `[56, 200064]` gathered tensor is a regression.

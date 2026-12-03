@@ -44,3 +44,11 @@ def test_recipe_defines_unmeasured_five_task_acceptance_comparison():
     assert "No ATOM result has been measured yet" in text
     assert "5.18" not in text
     assert "4.62" not in text
+
+
+def test_recipe_records_tp4_topk32_candidate_payload_not_full_vocab():
+    text = _text()
+    assert "[56, 32, 2]" in text
+    assert "57,344" in text
+    assert "[56, 200064]" in text
+    assert "22,407,168" in text
