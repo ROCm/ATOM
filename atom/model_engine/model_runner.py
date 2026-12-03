@@ -87,6 +87,7 @@ from atom.model_engine.sequence import (
     Sequence,
     SequenceType,
 )
+from atom.model_engine.state_offload import state_tier_capability
 from atom.model_engine.state_runtime import StateRuntime
 from atom.model_engine.token_constraints import (
     TokenConstraints,
@@ -2092,9 +2093,11 @@ class ModelRunner:
         which change whenever any stage's geometry does. Collective over the
         PP group, which holds one rank per stage in stage order.
 
-        A stage that holds no recurrent state passes None, and then every
-        stage refuses with the same error: one raising alone would leave the
-        others waiting here for its geometry.
+        A stage that holds none of the state passes None and takes the joint
+        units with a 0-byte image. An offload state tier keeps no 0-byte image,
+        so with one on, such a stage is refused; so is a run where no stage
+        holds any. Every stage refuses with the same error, since one raising
+        alone would leave the others waiting here for its geometry.
         """
         pp = get_pp_group()
         stages: list = [None] * pp.world_size
@@ -2112,16 +2115,21 @@ class ModelRunner:
             ),
             group=pp.cpu_group,
         )
-        stateless = [i for i, entry in enumerate(stages) if entry is None]
-        if stateless:
+        stateful = [entry for entry in stages if entry is not None]
+        if not stateful:
             raise RuntimeError(
-                f"PP stages {stateless} of {len(stages)} hold no recurrent "
-                "state, so they cannot keep PAGE-backed state checkpoints; "
-                "give every stage a linear-attention layer "
-                "(VLLM_PP_LAYER_PARTITION)"
+                f"none of the {len(stages)} PP stages holds per-request state, "
+                "so there is nothing for PAGE-backed state checkpoints to keep"
             )
-        units = max(entry[3] for entry in stages)
-        op_bytes = sum(entry[1] for entry in stages)
+        stateless = [i for i, entry in enumerate(stages) if entry is None]
+        if stateless and state_tier_capability(self.config).hosts_state_tier:
+            raise RuntimeError(
+                f"PP stages {stateless} hold no per-request state, and the "
+                "offload state tier keeps no 0-byte image; turn the offload "
+                "connector off or split the layers so every stage holds state"
+            )
+        units = max(entry[3] for entry in stateful)
+        op_bytes = sum(entry[1] for entry in stateful)
         digest = hashlib.sha256(repr(stages).encode()).hexdigest()[:16]
         layout_id = f"pp{len(stages)}-joint:{digest}"
         logger.info(
@@ -2129,10 +2137,19 @@ class ModelRunner:
             "(per stage %s), op_bytes=%d, layout=%s",
             len(stages),
             units,
-            [entry[3] for entry in stages],
+            [0 if entry is None else entry[3] for entry in stages],
             op_bytes,
             layout_id,
         )
+        if spec is None:
+            return PagedStateCheckpointSpec(
+                page_unit_bytes=published_page_unit_bytes(self.attn_metadata_builder),
+                slot_bytes=0,
+                image_bytes=0,
+                layout_id=layout_id,
+                pipeline_units=units,
+                pipeline_op_bytes=op_bytes,
+            )
         return spec.for_pipeline(layout_id, units, op_bytes)
 
     def _state_runtime_for_plan(self, plan: PoolPlan) -> StateRuntime:
@@ -2170,7 +2187,7 @@ class ModelRunner:
                     "distributed groups initialized first"
                 )
             slot_bytes = int(plan.entry_bytes[STATE_SLOT_CLASS])
-            # A PP stage without a linear-attention layer has no image.
+            # A PP stage holding none of the state has no image.
             local_spec = (
                 self._local_checkpoint_spec(transfer, slot_bytes)
                 if slot_bytes
@@ -2364,7 +2381,8 @@ class ModelRunner:
                 checkpoint_spec.page_unit_bytes,
                 checkpoint_spec.slot_bytes,
                 checkpoint_spec.image_bytes,
-                100.0 * checkpoint_spec.image_bytes / checkpoint_spec.slot_bytes,
+                # A PP stage holding none of a joint image has no slot.
+                100.0 * checkpoint_spec.image_bytes / (checkpoint_spec.slot_bytes or 1),
                 checkpoint_spec.units_per_checkpoint,
                 checkpoint_spec.layout_id,
             )

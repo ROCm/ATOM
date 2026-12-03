@@ -378,6 +378,31 @@ class MooncakeAgentMetadata(
     slot_base_addrs: list[int] | None = None
     slot_bps: list[int] | None = None
     num_slots: int = 0
+    # None from a producer that predates the field: read as an equal TP.
+    tp_size: int | None = None
+
+
+def producer_slot_bps(
+    consumer_bps: list[int],
+    tp_segments: list | None,
+    tp_replicated: list[bool] | None,
+    consumer_tp: int,
+    producer_tp: int | None,
+) -> list[int]:
+    """The state slot widths a producer at `producer_tp` publishes for these
+    consumer slots: a region its TP segments cut by head is k times wider at
+    k times fewer ranks, a replicated one the same. An unknown producer TP
+    (None) is read as this consumer's."""
+    if producer_tp is None or consumer_tp % producer_tp:
+        ratio = 1
+    else:
+        ratio = consumer_tp // producer_tp
+    segments = tp_segments or [None] * len(consumer_bps)
+    replicated = tp_replicated or [False] * len(consumer_bps)
+    return [
+        bps * ratio if seg is not None and not rep else bps
+        for bps, seg, rep in zip(consumer_bps, segments, replicated)
+    ]
 
 
 # ===================================================================
@@ -516,22 +541,24 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
     ) -> tuple[int, int]:
         if geometry is None:
             return 0, 1
-        # A full transfer still pairs blocks at this ratio: the producer
-        # checks its source count against the destination count by it.
-        factor = self.dcp_size // geometry[1]
-        if seq.has_per_req_cache:
-            return 0, factor
-        return num_cached_blocks, factor
+        # Per-request state moves whole as a slot, so it does not need a full
+        # transfer: the blocks this decode already holds are skipped.
+        return num_cached_blocks, self.dcp_size // geometry[1]
+
+    def supplies_state(self, seq) -> bool:
+        """A receive's producer writes the state slot whole: a state model
+        with no slot regions is refused at registration."""
+        params = seq.kv_transfer_params or {}
+        return (
+            not self.is_producer
+            and seq.has_per_req_cache
+            and bool(params.get("do_remote_prefill"))
+        )
 
     def pd_receive_block_offset(self, seq, num_blocks, num_cached_blocks):
         params = seq.kv_transfer_params or {}
         if self.is_producer or not params.get("do_remote_prefill"):
             return None
-        if seq.has_per_req_cache:
-            # Lifting this also needs `PdAdmissionController.commit` to
-            # re-measure the receive after `allocate` instead of charging the
-            # pre-allocation probe.
-            raise ValueError("PD admission supports paged KV receives only")
         cached, factor = self._receive_prefix(
             seq, num_cached_blocks, self._remote_page_geometry(params)
         )
@@ -753,8 +780,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             params["do_remote_prefill"] = False
             params["local_slot_index"] = slot_index
             # PD incremental: skip leading blocks already in the decode node's
-            # prefix cache. Per-request state (including the SWA ring slot) is
-            # not covered by a block-only delta, so it takes a full transfer.
+            # prefix cache. Per-request state moves whole, as a slot.
             remote_geometry = self._remote_page_geometry(params)
             num_computed_blocks, src_block_skip_factor = self._receive_prefix(
                 seq, seq.num_cached_tokens // self.hash_block_size, remote_geometry
@@ -1751,6 +1777,16 @@ class MooncakeConnector(KVConnectorBase):
         tt: KVTransferTensors = transfer_tensors
 
         self._has_slot_regions = bool(tt.slot_regions or tt.staging_region is not None)
+        if not self._has_slot_regions and any(
+            c.per_request_state for c in kv_caches.values()
+        ):
+            # GDN/KDA state moves only through slot regions: without them a
+            # receive would resume over a state no transfer wrote.
+            raise NotImplementedError(
+                "Mooncake P/D moves per-request state only through the slot "
+                "regions an attention backend publishes, and this model's "
+                "publishes none; use the moriio connector"
+            )
         self.num_blocks = tt.num_blocks
         self._gather_slot = tt.gather_slot
         self._scatter_slot = tt.scatter_slot
@@ -2059,6 +2095,7 @@ class MooncakeConnector(KVConnectorBase):
                 slot_base_addrs=[b for b, _ in self._slot_regions],
                 slot_bps=[bps for _, bps in self._slot_regions],
                 num_slots=num_slots,
+                tp_size=self.tp_size,
             )
         return MooncakeAgentMetadata(
             engine_id=self.engine_id,
@@ -2703,14 +2740,35 @@ class MooncakeConnector(KVConnectorBase):
             sock.close()
         mine = [bps for _, bps in self._slot_regions]
         theirs = list(meta.slot_bps or [])
+        segments = self._slot_region_tp_segments or [None] * len(mine)
+        replicated = self._slot_region_tp_replicated or [False] * len(mine)
+        split = any(
+            seg is not None and not rep for seg, rep in zip(segments, replicated)
+        )
+        if split and meta.tp_size not in (None, 1, self.tp_size):
+            # Receives pair ranks round robin (DCP shards, chunked admission),
+            # which matches a split slot's owner only from a TP1 producer.
+            raise RuntimeError(
+                f"Mooncake producer at {addr} (TP {meta.tp_size}) would split "
+                f"its state slots for this consumer (TP {self.tp_size}); a "
+                "split slot comes only from a TP1 producer"
+            )
         if not meta.has_slot_regions or len(theirs) != len(mine):
             # A different region count is a pipeline-parallel producer stage;
             # its mapping is the producer's to check.
             return
-        if theirs != mine:
+        expected = producer_slot_bps(
+            mine,
+            self._slot_region_tp_segments,
+            self._slot_region_tp_replicated,
+            self.tp_size,
+            meta.tp_size,
+        )
+        if theirs != expected:
             raise RuntimeError(
-                f"Mooncake producer at {addr} has state slots of {theirs} B, "
-                f"this consumer {mine} B; prefill and decode must run the same "
+                f"Mooncake producer at {addr} (TP {meta.tp_size}) has state "
+                f"slots of {theirs} B, this consumer (TP {self.tp_size}) "
+                f"expects {expected} B; prefill and decode must run the same "
                 "model and spec config"
             )
 
@@ -3156,6 +3214,7 @@ class MooncakeConnector(KVConnectorBase):
                     dst_block_ids,
                     prefill_data,
                     req_id,
+                    kv_cache_ready_event=kv_cache_ready_event,
                     engine=engine,
                 )
             else:
@@ -3415,6 +3474,7 @@ class MooncakeConnector(KVConnectorBase):
                         chunk_dst_block_ids,
                         prefill_data,
                         req_id,
+                        kv_cache_ready_event=event,
                         engine=engine,
                         blocks_only=True,
                     )
@@ -4219,6 +4279,7 @@ class MooncakeConnector(KVConnectorBase):
         prefill_data: dict,
         req_id: str,
         *,
+        kv_cache_ready_event: torch.cuda.Event | None = None,
         engine=None,
         blocks_only: bool = False,
     ) -> bool:
@@ -4342,11 +4403,6 @@ class MooncakeConnector(KVConnectorBase):
                 f"fp4={self._fp4_index_layout}, consumer fp4={consumer_is_fp4}"
             )
         plan = self._block_plan(request_data, n_consumer, req_id)
-        if plan.cuts is not None:
-            raise NotImplementedError(
-                f"Cutting KV heads between TP sizes for req {req_id} is not "
-                "supported with per-request state slots, which are TP-sharded"
-            )
         block_cmap = plan.cmap
         if (
             self._fp4_index_layout
@@ -4379,6 +4435,22 @@ class MooncakeConnector(KVConnectorBase):
                 f"roles, but req {req_id} carries none; the peer predates the "
                 "two-region indexer layout"
             )
+        if plan.cuts is not None and src_block_ids:
+            # PAGEs cut by head take the block-only path, staged where it can,
+            # once the checks above passed; the slots below split by TP segment.
+            pages = {**request_data, "consumer_base_addrs": consumer_block_addrs}
+            if not self._execute_block_transfer(
+                pages,
+                target,
+                src_block_ids,
+                dst_block_ids,
+                req_id,
+                kv_cache_ready_event,
+                engine=engine,
+            ):
+                return False
+            if blocks_only:
+                return True
         # A DCP consumer owns only part of each block, so an unsharded
         # producer pushes its token runs instead of whole blocks, exactly as
         # the block-only path does.
@@ -4404,7 +4476,9 @@ class MooncakeConnector(KVConnectorBase):
         )
         src_ids = np.asarray(src_block_ids, dtype=np.int64)
         dst_ids = np.asarray(dst_block_ids, dtype=np.int64)
-        for region_idx, (src_base, bpb) in enumerate(self._block_regions):
+        # Whole PAGEs, unless they were cut by head above.
+        regions = self._block_regions if plan.cuts is None else ()
+        for region_idx, (src_base, bpb) in enumerate(regions):
             cidx = block_cmap[region_idx]
             dst_base = consumer_block_addrs[cidx]
             if sharded_runs is None:
