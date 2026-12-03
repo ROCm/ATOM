@@ -308,3 +308,42 @@ def test_each_fused_norm_hands_its_quant_to_its_consumer(
         want.append((ffn, ("post_bf16",), {}))
     assert calls == want
     assert out == ("ffn_out", "post_residual")
+
+
+@pytest.mark.parametrize("is_moe", [False, True])
+@pytest.mark.parametrize("qkv_ok, gate_up_ok", [(True, False), (False, True)])
+def test_the_constructor_stores_each_gate_in_its_own_flag(
+    model, monkeypatch, is_moe, qkv_ok, gate_up_ok
+):
+    """The real `__init__`, its parts stubbed: the input flag is the QKV
+    projection's gate and the post-attention flag the gate/up's (bf16 on an
+    MoE layer), so swapping the two names or dropping the call fails."""
+    qkv, gate_up = SimpleNamespace(), SimpleNamespace()
+    supported = {id(qkv): qkv_ok, id(gate_up): gate_up_ok}
+
+    def attention(**kw):
+        return SimpleNamespace(qkv_proj=qkv)
+
+    monkeypatch.setattr(model, "MiniMaxM3Attention", attention)
+    monkeypatch.setattr(model, "MiniMaxM3SparseAttention", attention)
+    monkeypatch.setattr(
+        model, "MiniMaxM3MLP", lambda **kw: SimpleNamespace(gate_up_proj=gate_up)
+    )
+    monkeypatch.setattr(model, "MiniMaxM3MoE", lambda **kw: SimpleNamespace())
+    monkeypatch.setattr(model, "GemmaRMSNorm", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(model, "_is_moe_layer", lambda config, layer_id: is_moe)
+    monkeypatch.setattr(model, "_sparse_attention_layer_ids", lambda config: set())
+    monkeypatch.setattr(
+        model,
+        "fused_allreduce_gemma_rms_norm_mxfp8_supported",
+        lambda linear: supported[id(linear)],
+    )
+    config = SimpleNamespace(
+        hidden_size=8, rms_norm_eps=1e-6, dense_intermediate_size=8
+    )
+    layer = model.MiniMaxM3DecoderLayer(config, prefix="model.layers.0")
+    assert layer.is_moe_layer is is_moe
+    assert (layer.input_ar_mxfp8, layer.post_attention_ar_mxfp8) == (
+        qkv_ok,
+        gate_up_ok and not is_moe,
+    )
