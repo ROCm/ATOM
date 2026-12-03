@@ -9,35 +9,42 @@ they are only labels.
 
 This recipe covers these P/D deployments of DeepSeek-V4.1-Flash on MI355X:
 
-- **1P1D on two nodes, 12 GPUs: the AgentX ladder c1-c768.** P DEP4 (4 GPUs) + D TP8 Mono (8 GPUs) at c1-c32, P DEP4 (4 GPUs) + D DEP8 (8 GPUs) at c256-c768. This is the main part below: the chart, the results, and for every point on the chart a complete, copyable launch configuration ([c1](#c1), [c2](#c2), [c4](#c4), [c8](#c8), [c16](#c16), [c32](#c32), [c256](#c256), [c512](#c512), [c768](#c768)).
-- **Several P instances + one D DEP8 at c1280, 14-16 GPUs**, three measured points with their layouts and the settings that differ from the ladder, in [Multi-P points at c1280](#multi-p-points-at-c1280), plus a c2048 limit reference.
+- **The AgentX ladder c1-c2048 on two or three nodes, 12-16 GPUs.** For every concurrency the best measured configuration, with a complete, copyable launch configuration:
+  - c1, c32: P DEP4 (4 GPUs) + D TP8 Mono (8 GPUs), 12 GPUs, on the Mono review branch ([c1](#c1), [c32](#c32));
+  - c64: P DEP4 + D DEP8 Mono, 12 GPUs ([c64](#c64));
+  - c2, c4, c8, c16: P DEP4 + D TP8 Mono on the 11-26 stack ([c2](#c2), [c4](#c4), [c8](#c8), [c16](#c16));
+  - c256, c512, c768: P 2x DEP2 (EPLB) + D DEP8, 12 GPUs, latest stack ([c256](#c256), [c512](#c512), [c768](#c768));
+  - c1280: P 3x DEP2 (EPLB) + D DEP8, 14 GPUs, latest stack ([c1280](#c1280));
+  - c2048: P 2x DEP4 (EPLB) + D DEP8, 16 GPUs, latest stack ([c2048](#c2048)).
+- **Earlier multi-P layouts at c1280 and c2048** (11-28/11-29), superseded by the points above but kept for what they showed, in [Earlier multi-P measurements](#earlier-multi-p-measurements-at-c1280-and-c2048-superseded).
 - **1P1D on one node, 8 GPUs** (P DEP4 (4 GPUs) + D DEP4 (4 GPUs), TTFT-optimized for AgentX C256), in the appendix [Single-node 1P1D](#appendix-single-node-1p1d-ttft-optimized-agentx-c256).
 
-## 1P1D AgentX ladder (c1-c768, 3600 s)
+## AgentX ladder (c1-c2048, 3600 s)
 
 ![DeepSeek-V4.1-Flash P/D on MI355X: token throughput per GPU vs P90 interactivity (AgentX, 3600 s)](DeepSeek-V4.1-Flash-PD-4P8D-AgentX-curve.png)
 
-The red solid line is this ladder; every point on it is listed below and has
-its own section with the full configuration. The reference curves (B300
-Dynamo vLLM FP4, B200 and MI355X vLLM) are public InferenceX data. The faint
-red dashed line is the same points on the earlier aiperf basis, kept for
-comparison.
+The chart shows the 11-26 ladder (c1-c768, 12 GPUs, red solid line) against
+public InferenceX reference curves (B300 Dynamo vLLM FP4, B200 and MI355X
+vLLM); the faint red dashed line is the same points on the earlier aiperf
+basis. It has not been redrawn with the 2026-12-02 points; the tables below
+are the current numbers.
 
-The deployment is one P instance (DEP4, 4 GPUs) on a P node and one D
-instance (8 GPUs) on a D node, 12 MI355X GPUs in total, running
-DeepSeek-V4.1-Flash-1017. All points used the same image, ATOM tree and aiter
-files, the AgentX scenario, a 3600 s benchmark duration, 10 warm-up requests
-per lane and seed 42.
+Every point ran DeepSeek-V4.1-Flash-1017 with the same image, the AgentX
+scenario, a 3600 s benchmark duration, 10 warm-up requests per lane, seed 42
+and forced acceptance (`--spec-decode-acceptance-length 3.51` on P and D).
+The ATOM tree, aiter files and layout depend on the point; see
+[Best configuration per concurrency](#best-configuration-per-concurrency).
 
 - **x = 1000 / P90 ITL** (tokens/s per user, from aiperf's per-request ITL).
-- **y = total tok/s / 12 GPUs**: sum of input + output tokens (server token
+- **y = total tok/s / GPUs**: sum of input + output tokens (server token
   counts) over the successful profiling records, divided by the wall-clock
   span of those records (earliest request start to latest request end), divided
-  by all 12 GPUs, P included.
+  by every GPU of the point (12, 14 or 16), P included.
 - **P90 E2E interactivity = 1 / P90(request latency / OSL)** (tokens/s per
   user including TTFT; per request, aiperf `request_latency` divided by its
   output tokens, P90 across the same records as y, then inverted). This is
   InferenceX's `p90_e2e_norm_intvty` (`infx/results/agentic/request_metrics.py`).
+  It was computed for the 11-26 points only.
 
 **y definition.** y = Σ(ISL+OSL) of successful profiling records ÷ their
 wall-clock span ÷ GPUs (SemiAnalysis InferenceX formula,
@@ -50,84 +57,267 @@ The same formula reproduces SemiAnalysis's published B300 c256 value:
 (6,655,596,341 + 44,759,287) tokens ÷ 3,625.23 s ÷ 12 = 154,021 tok/s/GPU.
 x is unchanged.
 
+### Best configuration per concurrency
+
+Status as of 2026-12-02. "Latest stack" is described in
+[Latest stack (c512-c2048)](#latest-stack-c512-c2048); "Mono branch" and
+"11-26 stack" in [Software stack](#software-stack).
+
+| Concurrency | Layout (GPUs) | Stack | x | y | TTFT mean (ms) | Measured | Status |
+|---|---|---|---:|---:|---:|---|---|
+| [c1](#c1) | 1P1D: P DEP4 (4) + D TP8 Mono (8), 12 | Mono branch | 1300.0 | 2,835 | 306 | 2026-11-30 | measured |
+| [c2](#c2), [c4](#c4), [c8](#c8), [c16](#c16) | 1P1D: P DEP4 (4) + D TP8 Mono (8), 12 | 11-26 stack | see [Points](#points) | | | 2026-11-25 | measured; not rerun on the Mono branch |
+| [c32](#c32) | 1P1D: P DEP4 (4) + D TP8 Mono (8), 12 | Mono branch | 602.6 | 22,691 | 445 | 2026-11-30 | measured |
+| [c64](#c64) | 1P1D: P DEP4 (4) + D DEP8 Mono (8), 12 | Mono branch | 431.0 | 43,709 | 728 | 2026-11-30 | measured |
+| [c256](#c256) | 2P1D: P 2x DEP2 (2+2) + D DEP8 (8), 12 | latest stack | 265.8 | 152,884 | 314 | 2026-12-02 | measured (Store on the P node) |
+| [c512](#c512) | 2P1D: P 2x DEP2 (2+2) + D DEP8 (8), 12 | latest stack | 224.7 | 282,778 | 559 | 2026-12-02 | measured |
+| [c768](#c768) | 2P1D: P 2x DEP2 (2+2) + D DEP8 (8), 12 | latest stack | 194.2 | 394,524 | 2,251 | 2026-12-02 | measured, conservative (Store `-800` on P0) |
+| [c1280](#c1280) | 3P1D: P 3x DEP2 (2+2+2) + D DEP8 (8), 14 | latest stack | 135.0 | 524,189 | 1,855 | 2026-12-02 | measured |
+| [c2048](#c2048) | 2P1D: P 2x DEP4 (4+4) + D DEP8 (8), 16 | latest stack | 83.7 | 644,264 | 1,753 | 2026-12-02 | measured |
+
+Reference, public InferenceX B300 (Dynamo vLLM FP4, disaggregated, same y
+formula): c768 P 2x DEP2 + D DEP8, 12 GPUs, x 214.1 / y 420.2K; c1280
+P 3x DEP2 + D DEP8, 14 GPUs, x 175.4 / y 576.6K; c2048 P 4x DEP2 + D DEP8,
+16 GPUs, x 120.5 / y 738.1K. The latest points reach 91% / 94% (c768), 77% /
+91% (c1280) and 69% / 87% (c2048) of B300's x / y.
+
 ### Points
 
-| Point | Topology (12 GPUs) | D shape | x | y | P90 E2E interactivity (tok/s/user) | TTFT mean / P50 / P90 / P99 (ms) | ITL mean / P50 / P90 / P99 (ms) | Requests |
+| Point | Topology (GPUs) | D shape | x | y | P90 E2E interactivity (tok/s/user) | TTFT mean / P50 / P90 / P99 (ms) | ITL mean / P50 / P90 / P99 (ms) | Requests |
 |---|---|---|---:|---:|---:|---|---|---:|
-| [c1](#c1) | P DEP4 + D TP8 Mono | `--max-num-seqs 1`, capture `[1]`, poll 4 | 1244.6 | 2,830 | 391.5 | 271 / 208 / 416 / 1,809 | 0.778 / 0.777 / 0.803 / 0.966 | 506 |
-| [c2](#c2) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 1049.4 | 3,156 | 362.7 | 261 / 228 / 427 / 1,073 | 0.852 / 0.813 / 0.953 / 1.567 | 568 |
-| [c4](#c4) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 1043.8 | 3,839 | 376.1 | 228 / 180 / 402 / 1,053 | 0.838 / 0.811 / 0.958 / 1.449 | 878 |
-| [c8](#c8) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 927.6 | 6,189 | 467.1 | 196 / 159 / 341 / 684 | 0.888 / 0.827 / 1.078 / 1.371 | 1,516 |
-| [c16](#c16) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 753.8 | 10,754 | 378.0 | 198 / 154 / 356 / 971 | 1.002 / 0.946 / 1.327 / 1.817 | 2,856 |
-| [c32](#c32) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 469.6 | 22,831 | 256.8 | 291 / 195 / 401 / 1,296 | 1.433 / 1.252 / 2.130 / 3.474 | 5,226 |
-| [c256](#c256) | P DEP4 + D DEP8 | MegaMoE, default DEP capture table, 1 API server | 257.7 | 151,919 | 133.3 | 407 / 323 / 666 / 1,942 | 3.696 / 3.713 / 3.880 / 4.443 | 43,463 |
-| [c512](#c512) | P DEP4 + D DEP8 | MegaMoE, fine capture table, 4 API servers | 203.6 | 273,135 | 66.8 | 1,170 / 689 / 2,110 / 9,448 | 4.588 / 4.604 / 4.913 / 5.639 | 81,508 |
-| [c768](#c768) | P DEP4 + D DEP8, **Store 1 TiB** | MegaMoE, fine capture table, 4 API servers | 160.7 | 375,861 | 31.6 | 2,707 / 1,870 / 5,885 / 14,434 | 5.667 / 5.759 / 6.222 / 6.564 | 114,129 |
+| [c1](#c1) | P DEP4 + D TP8 Mono (12) | `--max-num-seqs 1`, capture `[1]`, poll 4 | 1300.0 | 2,835 | - | 306 / 247 / 448 / 2,126 | - / 0.729 / 0.769 / 1.239 | 507 |
+| [c2](#c2) | P DEP4 + D TP8 Mono (12) | `--max-num-seqs 64`, Mono capture table, poll 16 | 1049.4 | 3,156 | 362.7 | 261 / 228 / 427 / 1,073 | 0.852 / 0.813 / 0.953 / 1.567 | 568 |
+| [c4](#c4) | P DEP4 + D TP8 Mono (12) | `--max-num-seqs 64`, Mono capture table, poll 16 | 1043.8 | 3,839 | 376.1 | 228 / 180 / 402 / 1,053 | 0.838 / 0.811 / 0.958 / 1.449 | 878 |
+| [c8](#c8) | P DEP4 + D TP8 Mono (12) | `--max-num-seqs 64`, Mono capture table, poll 16 | 927.6 | 6,189 | 467.1 | 196 / 159 / 341 / 684 | 0.888 / 0.827 / 1.078 / 1.371 | 1,516 |
+| [c16](#c16) | P DEP4 + D TP8 Mono (12) | `--max-num-seqs 64`, Mono capture table, poll 16 | 753.8 | 10,754 | 378.0 | 198 / 154 / 356 / 971 | 1.002 / 0.946 / 1.327 / 1.817 | 2,856 |
+| [c32](#c32) | P DEP4 + D TP8 Mono (12) | `--max-num-seqs 64`, Mono capture table, poll 16 | 602.6 | 22,691 | - | 445 / 192 / 501 / 5,005 | - / 1.120 / 1.660 / 3.174 | 5,215 |
+| [c64](#c64) | P DEP4 + D DEP8 Mono (12) | DEP8 MegaMoE, `--max-num-seqs 16`, capture 1-16, poll 16 | 431.0 | 43,709 | - | 728 / 191 / 530 / 18,564 | - / 1.976 / 2.320 / 2.847 | 12,350 |
+| [c256](#c256) | P 2x DEP2 + D DEP8 (12) | as c512, but 1 API server | 265.8 | 152,884 | - | 314 / 237 / 504 / 1,536 | 3.573 / 3.592 / 3.763 / 4.226 | 43,654 |
+| [c512](#c512) | P 2x DEP2 + D DEP8 (12) | MegaMoE large route in graphs, 81-size capture table, 4 API servers | 224.7 | 282,778 | - | 559 / 374 / 880 / 4,002 | 4.259 / 4.248 / 4.451 / 5.215 | 83,568 |
+| [c768](#c768) | P 2x DEP2 + D DEP8 (12) | as c512 | 194.2 | 394,524 | - | 2,251 / 1,342 / 4,630 / 14,157 | 4.797 / 4.876 / 5.150 / 5.377 | 118,626 |
+| [c1280](#c1280) | P 3x DEP2 + D DEP8 (14) | as c512 | 135.0 | 524,189 | - | 1,855 / 1,085 / 4,029 / 11,194 | 6.710 / 6.899 / 7.408 / 8.173 | 186,894 |
+| [c2048](#c2048) | P 2x DEP4 + D DEP8 (16) | as c512 | 83.7 | 644,264 | - | 1,753 / 1,239 / 2,822 / 13,147 | 10.913 / 11.275 / 11.948 / 13.572 | 269,014 |
 
-Every point had 0 request errors and was not cancelled. Compiles inside the
-measurement window (FlyDSL AOT / aiter JIT): 0 on P and D for c1, c2, c8 and
-c256; P 3 (c4), P 8 (c16), D 4 (c32), D 1 (c512), P 1 (c768).
+Every point had 0 request errors and was not cancelled. "-": not computed
+for that point (mean ITL was not kept for the Mono-branch points; P90 E2E
+interactivity was computed for the 11-26 points only). Compiles inside the
+measurement window (FlyDSL AOT / aiter JIT): 0 on P and D for c2, c8, c256,
+c768 and c1280; c512 P 0 and D 1; D 0 for c32 and c64 (P not counted); P 3 (c4), P 8 (c16);
+c2048 P0 44 + P1 13 and D 0, all but one in the first minute of the window.
+For c1 the pre-warm's last pass added 0 compiles; compiles inside the window
+were not counted.
 
-| Point | Total tok/s | Output tok/s | D batch / rank | Mean ISL | Mean OSL | Prefix-cache read |
-|---|---:|---:|---:|---:|---:|---:|
-| c1 | 33,960 | 219 | 1.00 | 239.8K | 1,557 | 98.6% |
-| c2 | 37,877 | 244 | 1.03 | 238.7K | 1,549 | 98.1% |
-| c4 | 46,067 | 312 | 1.06 | 187.8K | 1,284 | 97.7% |
-| c8 | 74,269 | 493 | 1.22 | 175.1K | 1,171 | 98.2% |
-| c16 | 129,047 | 819 | 1.42 | 161.6K | 1,032 | 98.1% |
-| c32 | 273,976 | 1,587 | 2.25 | 187.8K | 1,094 | 97.9% |
-| c256 | 1,823,027 | 12,199 | 5.67 | 151.0K | 1,017 | 97.0% |
-| c512 | 3,277,621 | 23,403 | 13.42 | 144.8K | 1,041 | 96.5% |
-| c768 | 4,510,333 | 32,298 | 22.60 | 142.4K | 1,027 | 96.7% |
+| Point | Total tok/s | Output tok/s | D batch / rank | D step (ms) | Mean ISL | Mean OSL | Prefix-cache read |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| c1 | 34,020 | - | 1.00 | 2.66 | - | - | 97.9% |
+| c2 | 37,877 | 244 | 1.03 | - | 238.7K | 1,549 | 98.1% |
+| c4 | 46,067 | 312 | 1.06 | - | 187.8K | 1,284 | 97.7% |
+| c8 | 74,269 | 493 | 1.22 | - | 175.1K | 1,171 | 98.2% |
+| c16 | 129,047 | 819 | 1.42 | - | 161.6K | 1,032 | 98.1% |
+| c32 | 272,292 | 1,572 | 2.12 (TP8: whole D) | 4.27 | - | - | - |
+| c64 | 524,508 | 3,558 | 1.25 | 6.96 | - | - | - |
+| c256 | 1,834,607 | 11,313 | 5.53 | 12.7 | 151.3K | 1,018 | 97.0% |
+| c512 | 3,393,334 | 22,174 | 12.8 | 15.1 | 146.1K | 1,043 | 96.5% |
+| c768 | 4,734,289 | 31,041 | 20.2 | 17.1 | 143.8K | 1,028 | 96.2% |
+| c1280 | 7,338,642 | 48,740 | 43.2 | 23.9 | 141.5K | 1,025 | 96.4% |
+| c2048 | 10,308,219 | 68,813 | 96.6 | 39.0 | 138.1K | 1,005 | 96.6% |
 
-Reference: public InferenceX data for B300 (Dynamo, 12 GPUs, c768) is
-x 214 / y 420.2K; the c768 point here reaches 89% of that y at lower x (same y formula on both).
+D step is derived: server-side ITL mean x 3.51 tokens per forward. At c2048
+the window average includes the ramp; in the steady part (minutes 6-52) D
+held 113.3 requests per rank at 40.4 ms per step. "-": not recorded.
+
+Superseded 11-26 points (same layout as the c1, c32, c256, c512 and c768 rows
+of the 11-26 ladder, P DEP4 + D TP8 Mono or D DEP8, 12 GPUs; their full
+commands are in the previous revision of this recipe, ROCm/ATOM #3984; the
+11-26 c256 commands are also kept in [c256](#c256)):
+
+| Point | x | y | TTFT mean (ms) | Replaced by |
+|---|---:|---:|---:|---|
+| c1 (P DEP4 + D TP8 Mono, 11-26 stack) | 1244.6 | 2,830 | 271 | c1 on the Mono branch: x +4.5%, same y |
+| c32 (P DEP4 + D TP8 Mono, 11-26 stack) | 469.6 | 22,831 | 291 | c32 on the Mono branch: x +28%, same y, TTFT tail worse (see [c32](#c32)) |
+| c256 (P DEP4 + D DEP8, 11-26 stack) | 257.7 | 151,919 | 407 | c256 on the latest stack: x +3.1%, y +0.6%, TTFT mean -23% |
+| c512 (P DEP4 + D DEP8, 11-26 stack) | 203.6 | 273,135 | 1,170 | c512 on the latest stack: x +10.4%, y +3.5%, TTFT mean -52% |
+| c768 (P DEP4 + D DEP8, 1 TiB Store, 11-26 stack) | 160.7 | 375,861 | 2,707 | c768 on the latest stack: x +21%, y +5% |
 
 ### Per-point configuration summary
 
-Only these settings differ between points; everything else in the per-point
-sections is identical.
+| Point | Stack | P | D | D `--max-num-seqs` | D capture sizes | D API servers | Store | Early handoff |
+|---|---|---|---|---:|---|---:|---|---|
+| c1 | Mono branch | DEP4, MegaMoE, no EPLB | TP8 Mono, `--moe-backend standard`, poll 4, `--gpu-memory-utilization 0.65` | 1 | `[1]` | 1 | 256 GiB on the P node | variable set to 1, no effect (the branch has no early handoff) |
+| c2-c16 | 11-26 stack | DEP4, MegaMoE, no EPLB | TP8 Mono, standard MoE, poll 16, 0.65 | 64 | Mono table (1-64) | 1 | 256 GiB on the P node | on (old #3773 revision) |
+| c32 | Mono branch | DEP4, MegaMoE, no EPLB | TP8 Mono, standard MoE, poll 16, 0.65 | 64 | Mono table (1-64) | 1 | 256 GiB on the P node | off |
+| c64 | Mono branch | DEP4, MegaMoE, no EPLB | DEP8 Mono, MegaMoE, poll 16, 0.9 | 16 | 1-16 | 1 | 256 GiB on the P node | off |
+| c256 | latest stack | as c512 | as c512 | 128 | 81 sizes | 1 | 256 GiB (4 x 64 GiB) on the P node | off |
+| c512 | latest stack | 2x DEP2, MegaMoE A4W4, EPLB (32 redundant experts) | DEP8 MegaMoE A4W4, large route in graphs, 0.9 | 128 | 81 sizes | 4 | 256 GiB (4 x 64 GiB) on a dedicated host | off |
+| c768 | latest stack | as c512 | as c512 | 128 | 81 sizes | 4 | 2 TiB (4 x 512 GiB) on a dedicated host | off |
+| c1280 | latest stack | 3x DEP2, as c512 | as c512 | 128 | 81 sizes | 4 | 2 TiB on a dedicated host | off |
+| c2048 | latest stack | 2x DEP4, MegaMoE A4W4 with #8985, EPLB (64 redundant experts) | as c512 | 128 | 81 sizes | 4 | 2 TiB on a dedicated host | off |
 
-| Point | P node / D node | Ports | Store | D `-tp` | D `--max-num-seqs` | D capture sizes | D MoE backend | D API servers | D `ATOM_MONO_POLL_SLEEP_UNITS` | P GPU selection |
-|---|---|---|---:|---|---:|---|---|---:|---:|---|
-| c1 | g41 / g12 | base 30400 | 256 GiB | 8 (TP, Mono) | 1 | `[1]` | standard | 1 | 4 | `HIP_VISIBLE_DEVICES=0,1,2,3` |
-| c2, c4, c8, c16, c32 | g41 / g12 | base 30400 | 256 GiB | 8 (TP, Mono) | 64 | Mono table (1-64) | standard | 1 | 16 | `HIP_VISIBLE_DEVICES=0,1,2,3` |
-| c256 | g15 / g20 | base 30400 | 256 GiB | 8 (DEP8) | 128 | default DEP table (1-128) | mega | 1 | - | `HIP_VISIBLE_DEVICES=0,1,2,3` |
-| c512 | g41 / g12 | base 31400 | 256 GiB | 8 (DEP8) | 128 | fine table (1-48 step 1, then 56-128) | mega | 4 | - | `HIP_VISIBLE_DEVICES=0,1,2,3` |
-| c768 | g41 / g20 | base 31400 | **1024 GiB** | 8 (DEP8) | 128 | fine table | mega | 4 | - | `ROCR_VISIBLE_DEVICES` by UUID (diagnostic) |
+Settings common to all points: D EPLB off; DSpark 5 with forced acceptance
+`--spec-decode-acceptance-length 3.51` on P and D; FP8 KV, FP4 index, block
+size 16; P with MegaMoE, `--max-num-batched-tokens 16384`, chunk 16384,
+long-prefill threshold 8192, `--dp-load-balance share_cache`, a single API
+server; D `--max-num-batched-tokens 1024`; prefill delayer off on P and D;
+base64 prompt token ids (`ATOM_PROMPT_IDS_B64=1` on P and D; ingress with
+`ATOM_FRONT_IDS_B64=1`). Prefix caching is on by default (no flag passed).
+On the 11-26 and latest stacks P also sets
+`ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS=20` and `ATOM_DP_IDLE_WHEN_BLOCKED=1`
+(the measured trees had them off by default; see
+[PRs used and how to configure them](#prs-used-and-how-to-configure-them)).
+`--gpu-memory-utilization` is the value in each point's command; do not raise
+it (P runs 0.9; with redundant experts P already has about 7.6 GB less KV
+per rank).
 
-All points: EPLB off on P and D (no `--enable-eplb`); DSpark 5 with forced
-acceptance `--spec-decode-acceptance-length 3.51` on P and D; FP8 KV, FP4
-index, block size 16; P with MegaMoE, `--max-num-batched-tokens 16384`, chunk
-16384, long-prefill threshold 8192, early handoff
-(`ATOM_PD_EARLY_HANDOFF=1`), `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS=20` and
-`ATOM_DP_IDLE_WHEN_BLOCKED=1` (these three set explicitly because the
-measured tree had them off by default; see
-[PRs used and how to configure them](#prs-used-and-how-to-configure-them));
-prefill delayer off on P and D; base64 prompt token ids
-(`ATOM_PROMPT_IDS_B64=1` on P and D, the default on main since #3854 was
-merged; ingress with `ATOM_FRONT_IDS_B64=1`); D `--max-num-batched-tokens 1024`; P and D each
-with a single API server except the D at c512 and c768. Prefix caching is on
-by default (`enable_prefix_caching: True` in the logged engine arguments; no
-flag was passed).
+### Latest stack (c512-c2048)
+
+The c256, c512, c768, c1280 and c2048 points (2026-12-02) share one software
+stack (the section title keeps its original range).
+P and D run the same image and ATOM tree; they differ in the aiter files.
+PR states are as of 2026-12-02. None of the local changes below is in a PR;
+they are listed so that the tree can be rebuilt.
+
+**ATOM tree** (`$ATOM_TREE_LATEST`, P and D), in order of application:
+
+| Part | Ref | State | What it does | Setting |
+|---|---|---|---|---|
+| base | [`lirzhang/agentx-v41-recipe-de7d8ec1c`](https://github.com/ROCm/ATOM/tree/lirzhang/agentx-v41-recipe-de7d8ec1c) (`de7d8ec1c`) | branch | the 11-26 ladder tree (see [Software stack](#software-stack)): MegaMoE #3187 T1, old revisions of #3772, #3773 and #3777, #3854 | as in the ladder |
+| EPLB empty-window fix | [#3952](https://github.com/ROCm/ATOM/pull/3952) (cherry-pick) | merged 2026-11-30 | lets a P/D prefill instance use EPLB | `--enable-eplb` on P |
+| DP sync packing | [#3741](https://github.com/ROCm/ATOM/pull/3741) commits `ffb5dcb9e`, `2b824978c` | open (draft); requires PR #3741 (not yet merged) | per-step DP sync packs and reads its rows in one call; host only | none |
+| MegaMoE quantization switch | local change (no PR) | not upstream | `ATOM_MEGA_MOE_QUANT=a8w4` (default) or `a4w4`, read at import; `a4w4` quantizes the MegaMoE activations to MXFP4 for target and draft layers | `ATOM_MEGA_MOE_QUANT=a4w4` on P and D |
+| MegaMoE large route in decode graphs ("L3") | local change (no PR), one line in `flydsl_mega_experts.py` (`_max_tokens_hint`) | not upstream | lets a captured decode graph above the small-input capacity take MegaMoE's fused large-input route instead of the staged route | `ATOM_MEGA_CAPTURE_LARGE=1` on D |
+| D write-event fence | [#4064](https://github.com/ROCm/ATOM/pull/4064), first commit `1d2b21ec0` | open; requires PR #4064 (not yet merged) | D's Mooncake write thread waits on a CUDA event recorded at `start_load_kv` instead of `torch.cuda.synchronize()`, which had stalled all eight DP ranks for 8-21 ms several times a second | `ATOM_PD_WRITE_EVENT_FENCE=1` (the default in the PR) |
+| UUID GPU selection | local two-file patch (no PR), mounted from `$DIAG_PATCH_LATEST` | not upstream | maps a `GPU-<uuid>` entry of `ROCR_VISIBLE_DEVICES` back to its physical index for NUMA binding and the matched-rail NIC choice (`atom/utils/numa_utils.py`, `atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py`, the latter built on the tree's connector, #4064 included) | `ROCR_VISIBLE_DEVICES=<UUIDs>`, `ATOM_GPU_UUID_ORDER=<UUIDs of GPUs 0-7>` on P |
+
+`#4064`'s second commit (`b7068b771`, records the fence per request after
+its staging row is taken) came after these runs and was not measured.
+
+**Not in the measured tree:**
+
+- Early handoff. The tree has the old #3773 revision, and every P sets
+  `ATOM_PD_EARLY_HANDOFF=0`, so early handoff was **off** (EH=0) at c256 and
+  c512-c2048.
+  #3773 (merged 2026-11-30) and its follow-up
+  [#3976](https://github.com/ROCm/ATOM/pull/3976) (merged 2026-12-02; answer at
+  the first prefill commit, default `1`) are on main; #3976 was not used here.
+- Eager rail registration, [#4044](https://github.com/ROCm/ATOM/pull/4044)
+  (merged 2026-12-02): every matched Mooncake rail registered at startup in
+  parallel, and a ready rail no longer waits on another rail's lock. The
+  measured tree registers rails lazily; the runs warmed every rail before
+  the window instead (see [Latest-stack setup](#latest-stack-setup-c512-c2048)).
+  On current main #4044 is in place and needs no setting.
+
+**aiter.** The image's aiter, with these files bind-mounted over
+`/app/aiter-test` (the image's prebuilt `.so` modules are kept):
+
+| Overlay | Used by | Files | Source |
+|---|---|---|---|
+| `$AITER_COMMON` | P and D | `configs/model_configs/dsv41_bf16_tuned_gemm.csv`, `ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py`, `ops/gemm_op_a8w8.py`, `ops/mhc.py`; on D also `configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv` | the ladder's aiter files (#8547, #8636, #8171, #8633), with 11 extra bf16 GEMM rows (N=32320) that this layout does not use |
+| `$AITER_D_MOE` | D | `ops/flydsl/kernels/mega_moe/` (directory), `ops/flydsl/kernels/communication_ops_utils.py` | aiter main [`4122ef51`](https://github.com/ROCm/aiter/commit/4122ef5186e2a6e14f6dc383e62ca4b92dba9793) |
+| `$AITER_P_DEP2` | P DEP2 (c256, c512, c768, c1280) | `mega_moe/`, `communication_ops_utils.py`, and the ten #8975 files (below) | aiter main `4122ef51` + [#8946](https://github.com/ROCm/aiter/pull/8946) at `1c18a6bec` (MegaMoEV2 large_m: GEMM2 in GEMM1 completion order) + local EP2 tuning `bnt0ep1` (`AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1`) + local redundant-expert layout (`AITER_MEGA_EP2_REDUNDANT=1`) + [#8975](https://github.com/ROCm/aiter/pull/8975) at `1b8a09253` |
+| `$AITER_P_DEP4` | P DEP4 (c2048) | as `$AITER_P_DEP2` | [#8985](https://github.com/ROCm/aiter/pull/8985) at `f45e1fb3b` (EP4 MegaMoE scheduling) + local redundant-expert layout for EP4 (`AITER_MEGA_EP2_REDUNDANT=1`) + local switch that gives A4W4 #8985's 16K schedule (`AITER_MEGA_EP4_A4W4_T8985=1`, bit-identical output) + #8975 at `1b8a09253` |
+
+The ten #8975 files (4-wave MXFP8 GEMMs for DSv4.1 dense and batched
+`wo_a`): `configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv`,
+`configs/model_configs/dsv4_batched_gemm_a8w8_blockscale_mxscale_bpreshuffle_tuned.csv`,
+`ops/batched_gemm_op_a8w8.py`, `ops/flydsl/batched_gemm_a8w8_gfx950.py`,
+`ops/flydsl/gemm_a8w8_mxfp8_4wave.py`,
+`ops/flydsl/gemm_tune/flydsl_gemm_mxscale_preshuffle_common.py`,
+`ops/flydsl/kernels/gemm/mxscale_preshuffle.py`,
+`ops/flydsl/kernels/mxfp8_gemm_4wave.py`,
+`ops/flydsl/kernels/mxfp8_scale_shuffle_triton.py`,
+`ops/flydsl/mxscale_preshuffle_kernels.py`.
+
+aiter PR states (2026-12-02): #8946, #8975 and #8985 are open, so each
+**requires PR #8946 / #8975 / #8985 (not yet merged)**; all three have been
+revised since the measured commits (heads `bfb75cf69`, `eb7f3880e`,
+`c2df02325`), and the newer heads were not measured. The redundant-expert
+layout, `bnt0ep1` and the A4W4 #8985 switch are local and in no PR.
+
+Per point, which aiter build and which switches turn each optimization on
+(all measured; nothing else was set):
+
+| Point | P aiter | P MegaMoE / EPLB switches | D aiter | D switches |
+|---|---|---|---|---|
+| c256, c512, c768 (P 2x DEP2), c1280 (P 3x DEP2) | `$AITER_COMMON` (4 files) + `$AITER_P_DEP2`: #8946 done order + `bnt0ep1` + R16 + #8975 | `ATOM_MEGA_MOE_QUANT=a4w4`, `AITER_MEGA_EP2_REDUNDANT=1`, `AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1`, `--enable-eplb` with `num_redundant_experts` 32, `ATOM_EPLB_MAX_REBALANCES=1` | `$AITER_COMMON` (5 files) + `$AITER_D_MOE` (main `4122ef51`) | `ATOM_MEGA_MOE_QUANT=a4w4`, `ATOM_MEGA_CAPTURE_LARGE=1` (L3), no EPLB |
+| c2048 (P 2x DEP4) | `$AITER_COMMON` (4 files) + `$AITER_P_DEP4`: #8985 EP4 scheduling + R16 + #8975 (no #8946, no `bnt0ep1`) | `ATOM_MEGA_MOE_QUANT=a4w4`, `AITER_MEGA_EP2_REDUNDANT=1` (also gates the EP4 redundant layout), `AITER_MEGA_EP4_A4W4_T8985=1`, `--enable-eplb` with `num_redundant_experts` 64, `ATOM_EPLB_MAX_REBALANCES=1` | as above | as above |
+
+Why A4W4 with #8985 on DEP4 P needs the extra switch: #8985's EP4 tuning
+(ordered rows, XCD split, 16K schedule) is selected for A8W4; without
+`AITER_MEGA_EP4_A4W4_T8985=1` an A4W4 P keeps the base tune, and then the
+redundant layout is what removes the hot-expert cost (20-layer MegaMoE
+microbenchmark at 16K tokens, EP4 A4W4: 120.2 ms base, 75.0 ms with R16,
+73.1-74.3 ms with R16 + the switch).
+
+**Router and ingress.** The atomesh router is a build of atomesh main from
+late November 2026 (the c1280 and c2048 commands list one `--prefill` per
+P instance); the exact source commit of that build was not recorded. The
+encoding ingress is the ladder's base64 build. The Mono-branch points (c1,
+c32, c64) used the ladder's frozen router build.
+
+**Rules these points follow.**
+
+- **D EPLB off; P EPLB on, learned once.** Every P instance runs
+  `--enable-eplb --eplb-config '{"load_window_size":128,"rebalance_interval":4096,"num_redundant_experts":R}'`
+  with `ATOM_EPLB_MAX_REBALANCES=1` and no arm file: the first rebalance
+  lands on the client's warm-up traffic (after 1024 prefill steps per rank),
+  then the placement stays frozen. R = 32 on DEP2 and 64 on DEP4, i.e. 16
+  redundant experts per rank ("R16"; 416 physical experts on DEP2). The P
+  log shows `EPLB runtime initialized: ... num_physical=416 ep_size=2` (DEP2)
+  and one `EPLB_FROZEN` per instance before the window.
+- **P is built from identical instances**: N x DEP2, or 2 x DEP4 with #8985.
+  The router balances P instances by in-flight request count, not capacity,
+  so mixed instances (for example DEP4 + DEP2) load the smaller one harder
+  per rank.
+- **`--gpu-memory-utilization` stays at the command's value** (0.9 on P and
+  D). Do not raise it.
+- **API servers:** D `--api-server-count 4` at c512 and above, one at c256;
+  P one.
+- **Mooncake Store:** a fresh Store, master + four owners, one per NIC
+  `rdma4`-`rdma7`. At c512-c2048 it ran on a dedicated host that runs no P
+  or D; at c256 it ran on the P node (P on GPUs 0-3 and NICs `rdma0`-`rdma3`).
+  See [Mooncake Store placement](#mooncake-store-placement) for the
+  InferenceX rule. Size it to the concurrency: 4 x 64 GiB = 256 GiB at c256
+  and c512, 4 x 512 GiB = 2 TiB at c768, c1280 and c2048. `MC_RDMA_NOTIFY_ENABLED=0` on P, D, master and
+  owners (ATOM does not use Mooncake's native RDMA notify, which adds a QP and
+  two 16 MiB registrations per endpoint). Wait until every owner has mounted
+  all of its segments before starting the client.
+- **`MC_TRANSFER_TIMEOUT=300`** on P and D.
+- **Full 3600 s.** Every point measures the full 3600 s window; a run that
+  cannot finish it is moved, not shortened.
+
+**Known issue: Mooncake Store `-800`.** At c768 (P0, the whole window) and
+c1280 (P1 and P2, 24 minutes) one P instance's Store reads failed with
+`Transfer failed for key ... error: -800` (`BatchGet ... TRANSFER_FAIL`).
+The client saw no errors (the failed reads were recomputed), but the
+affected P did more prefill, so TTFT and y of those points are conservative.
+At c768 the cause was traced to Mooncake's classic transfer engine: two RC
+QPs of one Store client went to the ERR state while their peers stayed in
+RTS, and the client retried on the same endpoint instead of rebuilding the
+connection, so that path stayed broken until the process restarted. There is
+no upstream fix yet. Watch the P logs for `error: -800` during the run.
+c256, c512 and c2048 had none.
 
 ### PRs used and how to configure them
 
-The ladder was measured on a frozen ATOM tree, `de7d8ec1c` (see
-[Software stack](#software-stack-identical-on-p-and-d-every-point)). Several
-of the PRs in it have been merged or revised since. For each P/D PR the
-table gives two settings: the one used when the ladder was measured, and the
-one to use on main today. "Side" says where the setting goes: P (the prefill
-server), D (the decode server), router (atomesh) or ingress (the encoding
-ingress in front of the router). PR states are as of 2026-11-30.
+The 11-26 points were measured on a frozen ATOM tree, `de7d8ec1c` (see
+[Software stack](#software-stack)); the latest stack is built on the same
+tree, so the "As measured" column applies to c512-c2048 too, except that
+those points set `ATOM_PD_EARLY_HANDOFF=0`. Several of the PRs in it have
+been merged or revised since. For each P/D PR the table gives two settings:
+the one used when the points were measured, and the one to use on main
+today. "Side" says where the setting goes: P (the prefill server), D (the
+decode server), router (atomesh) or ingress (the encoding ingress in front
+of the router). PR states are as of 2026-11-30, except #3773 (merged
+2026-11-30) and #3976 (merged 2026-12-02). The latest stack's own PRs (#3741, #4064, #4044 and the aiter
+PRs) are in [Latest stack](#latest-stack-c512-c2048).
 
 | PR | What it does | State | Side | As measured (tree `de7d8ec1c`) | How to configure now | Points that used it | Notes |
 |---|---|---|---|---|---|---|---|
-| [#3772](https://github.com/ROCm/ATOM/pull/3772) | Store load wait: the first forward waits for a Mooncake Store load that is already in flight, instead of recomputing the prefix | merged 2026-11-30 | P | Old fixed-wait version: `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS=20`. Its default was 0 (off), so the variable was set explicitly. | Set nothing. On main, `ATOM_OFFLOAD_LOAD_EVENT_WAIT` is on by default (`0` turns it off) and reads a landed load before `schedule()`; the wait for one in flight is `ATOM_OFFLOAD_LOAD_WAIT_HOLD`, also on by default (`0` turns it off). Main no longer has `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS`, so drop that variable. | all (c1-c768) | The wait is now event-driven: the load-completion doorbell wakes it, and the measured forward time bounds it. There is no fixed timeout. It does nothing without a Store tier. Measured at 1P1D c256: TTFT mean -20.2%, throughput +0.55%. |
-| [#3773](https://github.com/ROCm/ATOM/pull/3773) | Early handoff, negotiated per (P, D) pair: P answers the router at DP dispatch, so D allocates pages and pulls KV while P is still computing | open | P, router | `ATOM_PD_EARLY_HANDOFF=1`. Its default was 0, so the variable was set explicitly. | Not on main yet. On #3773's head the default is `0` and P answers at DP dispatch. Set `ATOM_PD_EARLY_HANDOFF=1` on P where P is not saturated (it shortens TTFT), as the ladder commands do; keep `0` where P is saturated, for example one P at c1024 (see [High-concurrency notes](#high-concurrency-notes-c768-and-above)). With the follow-up #3976 (next row) the default becomes `1`. `ATOM_PD_EARLY_HANDOFF_SPECULATIVE` (P, default `1`) lets an early request allocate its source on P before D's write request arrives, while P's pool keeps room for what D may reserve; `0` keeps the D-first gate (for A/B). On the atomesh router, `ATOMESH_ATOM_PD_EARLY_HANDOFF=0` stops the router from asking for early handoff on any pair; unset, it asks per request. | all (c1-c768); the [c1280 points](#multi-p-points-at-c1280) used `0` | The ladder ran an older revision of this PR, with one P instance at every point. That revision had two problems. First, if a P step stalled for more than 60 s, an early request could leak a state slot, and a rank that had leaked `--max-num-seqs` slots admitted no more requests; runs at c1024 and above therefore used `0`, and they are not part of this ladder. Second, P's early answer ended the router's load charge for P, so with several P instances the router did not see the prefills still running on each P. The current PR head fixes both: (1) the scheduler aborts a retired early source, and the worker releases its blocks and state slot; (2) the router keeps P's load guard, prefill tokens included, until P reports the prefill's end (line 2 of its answer), so the choice between several P instances follows each P's in-flight prefill load. A pair that cannot do early handoff (an old or non-ATOM D, a DCP decode, D PP > 1, D TP not a multiple of P TP) keeps the legacy relay. These fixes have CPU and router tests; the current head has not been run at c1024 and above, or with several P instances, in this recipe. |
-| [#3976](https://github.com/ROCm/ATOM/pull/3976) | Early handoff answered at schedule: P answers the router when its scheduler first schedules the request's prefill, not while the request queues on P | open (stacked on #3773) | P | Not in the tree and not used. | Not on main yet; needs #3773. `ATOM_PD_EARLY_HANDOFF` defaults to `1`, so set nothing to use it; `ATOM_PD_EARLY_HANDOFF=0` on P turns it off. There is no queue threshold to tune: a request still queued on P holds no pages on D and starts neither P's admission deadline (300 s) nor the lookup deadline (60 s). `ATOM_PD_EARLY_HANDOFF_SPECULATIVE` and `ATOMESH_ATOM_PD_EARLY_HANDOFF` work as with #3773. | none | This is the fix for the long-queue failure of the answer at dispatch (one P at c1024, cold-start warmup: 3,196 of 11,339 responses empty). Its c1024 GPU validation is in progress; no result is claimed here. |
-| [#3777](https://github.com/ROCm/ATOM/pull/3777) | Idle when blocked: a DP rank whose only work is blocked (Store lookup or load, KV send) idles instead of forcing dummy forwards | merged 2026-11-27 | P | `ATOM_DP_IDLE_WHEN_BLOCKED=1`. The pre-merge default was 0, so the variable was set explicitly. | Set nothing. On main, leaving it unset turns it on for a P/D prefill (`kv_producer`) and off elsewhere. An explicit `0` or `1` applies to any role. | all (c1-c768) | Needs `ATOM_ENABLE_PREFILL_DELAYER=0`, because the prefill delayer turns this setting off. |
-| [#3854](https://github.com/ROCm/ATOM/pull/3854) | Base64 prompt ids: the prompt token ids are sent as base64-packed uint32, which cuts D's ingest cost | merged 2026-11-26 | P, D, ingress | `ATOM_PROMPT_IDS_B64=1` on P and D (pre-merge default 0; merged into the tree by hand with two conflicts). Ingress: `ATOM_FRONT_IDS_B64=1 ATOM_FRONT_SPLICE_BODY=1`. | P and D: set nothing, since `ATOM_PROMPT_IDS_B64` is on (`1`) by default on main. Ingress: keep `ATOM_FRONT_IDS_B64=1 ATOM_FRONT_SPLICE_BODY=1`. | all (c1-c768) | The two `ATOM_FRONT_*` variables belong to the external ingress, not to ATOM. Without them the ingress sends JSON ids, which still work. |
+| [#3772](https://github.com/ROCm/ATOM/pull/3772) | Store load wait: the first forward waits for a Mooncake Store load that is already in flight, instead of recomputing the prefix | merged 2026-11-30 | P | Old fixed-wait version: `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS=20`. Its default was 0 (off), so the variable was set explicitly. | Set nothing. On main, `ATOM_OFFLOAD_LOAD_EVENT_WAIT` is on by default (`0` turns it off) and reads a landed load before `schedule()`; the wait for one in flight is `ATOM_OFFLOAD_LOAD_WAIT_HOLD`, also on by default (`0` turns it off). Main no longer has `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS`, so drop that variable. | all points (the 11-26 and latest stacks set it as measured; the Mono branch, c1/c32/c64, has the merged version) | The wait is now event-driven: the load-completion doorbell wakes it, and the measured forward time bounds it. There is no fixed timeout. It does nothing without a Store tier. Measured at 1P1D c256: TTFT mean -20.2%, throughput +0.55%. |
+| [#3773](https://github.com/ROCm/ATOM/pull/3773) | Negotiated early handoff: D allocates and pulls KV while P computes; the router keeps P charged until prefill ends | merged 2026-11-30 | P, router | `ATOM_PD_EARLY_HANDOFF=1` was explicit in the frozen measured tree. | Main now has #3773 and its follow-up #3976 (next row): `ATOM_PD_EARLY_HANDOFF` defaults to `1` and P answers at the first positive prefill commit after source allocation; `ATOM_PD_EARLY_HANDOFF=0` on P disables it. On atomesh, `ATOMESH_ATOM_PD_EARLY_HANDOFF=0` disables negotiation; otherwise the router asks per request. | 11-26 points (c2-c16, c256; set but without effect on the Mono branch at c1); c32, c64 and the latest stack (c512-c2048) used `0` | The measured revision had a retired-source leak and released P's router load charge too early. Merged #3773 aborts retired sources and releases worker resources, and keeps the prefill load guard until line 2 of P's answer. Unsupported pairs (an old or non-ATOM D, a DCP decode, D PP > 1, D TP not a multiple of P TP) keep the legacy relay. These lifecycle fixes do not retroactively change the historical measurements. |
+| [#3976](https://github.com/ROCm/ATOM/pull/3976) | Answer early handoff when P commits the first prefill batch after source allocation | merged 2026-12-02 | P | Not in the measured trees and not used. | Set nothing: `ATOM_PD_EARLY_HANDOFF` defaults to `1`; `0` on P disables it. An unallocated, not-yet-answered request that queues or is refused admission is not answered, reserves nothing on D and starts neither deadline. Relies on [#4044](https://github.com/ROCm/ATOM/pull/4044) (startup rail registration). The diagnostic `ATOM_PD_EARLY_HANDOFF_SPECULATIVE` switch is removed. A producer with `ATOM_PD_SEND_PROCESS=1` ([#3866](https://github.com/ROCm/ATOM/pull/3866), MiniMax PP) must set `ATOM_PD_EARLY_HANDOFF=0`: the send process serves no chunked transfer and refuses an early-handoff producer at startup. | none | Fixes the dispatch-time long-queue failure (3,196 empty responses in an earlier 11,339-request c1024 warmup); see [the C1024 validation](#early-handoff-c1024-functional-lifecycle-validation-2026-12-01). No ladder performance point is claimed for it. |
+| [#3777](https://github.com/ROCm/ATOM/pull/3777) | Idle when blocked: a DP rank whose only work is blocked (Store lookup or load, KV send) idles instead of forcing dummy forwards | merged 2026-11-27 | P | `ATOM_DP_IDLE_WHEN_BLOCKED=1`. The pre-merge default was 0, so the variable was set explicitly. | Set nothing. On main, leaving it unset turns it on for a P/D prefill (`kv_producer`) and off elsewhere. An explicit `0` or `1` applies to any role. | all points (the 11-26 and latest stacks set it as measured; the Mono branch, c1/c32/c64, has the merged version) | Needs `ATOM_ENABLE_PREFILL_DELAYER=0`, because the prefill delayer turns this setting off. |
+| [#3854](https://github.com/ROCm/ATOM/pull/3854) | Base64 prompt ids: the prompt token ids are sent as base64-packed uint32, which cuts D's ingest cost | merged 2026-11-26 | P, D, ingress | `ATOM_PROMPT_IDS_B64=1` on P and D (pre-merge default 0; merged into the tree by hand with two conflicts). Ingress: `ATOM_FRONT_IDS_B64=1 ATOM_FRONT_SPLICE_BODY=1`. | P and D: set nothing, since `ATOM_PROMPT_IDS_B64` is on (`1`) by default on main. Ingress: keep `ATOM_FRONT_IDS_B64=1 ATOM_FRONT_SPLICE_BODY=1`. | all points (the 11-26 and latest stacks set it as measured; the Mono branch, c1/c32/c64, has the merged version) | The two `ATOM_FRONT_*` variables belong to the external ingress, not to ATOM. Without them the ingress sends JSON ids, which still work. |
 | [#3873](https://github.com/ROCm/ATOM/pull/3873) | Late KV params on D: D accepts the chat request first and P's `kv_transfer_params` afterwards, on `/v1/pd/late_kv/chat/completions` | merged 2026-11-26 | D | Not in the tree and not used. | `ATOM_PD_LATE_KV=1` on D. The default is `0`, under which the route answers 404. | none | Use together with #3874. |
 | [#3874](https://github.com/ROCm/ATOM/pull/3874) | Concurrent dispatch: atomesh sends the decode leg while prefill runs, instead of after it | merged 2026-11-26 | router | Not used: the ladder's frozen router relays serially. | `--atom-pd-concurrent` on the atomesh router, with `--backend atom`. Off by default. | none | Needs D with `ATOM_PD_LATE_KV=1`. A D that answers 404 gets the serial relay's request instead, and the router logs this once. Measured: D receives the request 4-11 ms earlier, with no end-to-end change. |
 
@@ -157,39 +347,81 @@ The combination that was measured is the reproduction branch
 `lirzhang/agentx-v41-recipe-de7d8ec1c`. PRs merged since then may differ
 from their versions in that branch.
 
-### High-concurrency notes (c768 and above)
-
-These come from runs at and beyond the top of the ladder. Except where stated,
-they were not part of the measured points.
+### High-concurrency notes (c512 and above)
 
 - **`MC_TRANSFER_TIMEOUT=300` on P and D.** Mooncake's sync-write timeout is
-  30 s when unset; raise it for c768 and above. The ladder points did not
-  set it; the [c1280 points](#multi-p-points-at-c1280) did.
-- **Store placement.** Keep each Store owner at 1024 GiB or less per node,
-  and do not put it on a node that runs P or D. On one NIC, the Store's
-  registration plus the KV registrations of several ranks above about 2 TiB
-  fails with `EINVAL`, which surfaces as empty responses. As measured, the
-  c768 point ran a 1 TiB Store on the P node without a failure; that is the
-  only co-located 1 TiB data point.
-- **Pre-warm every rail before the window.** The first transfer on a new
-  P-rank x D-rank rail takes 35-60 s to set up, while P's lookup times out at
-  60 s (`PREFILL_LOOKUP_TIMEOUT`). Before timing, drive enough traffic that
-  every P rank has transferred to every D rank.
-- **Early handoff.** The measured revision of #3773 was run only up to c768;
-  c1024 and above, including the c1280 points, used `ATOM_PD_EARLY_HANDOFF=0`.
-  On #3773 alone (answer at DP dispatch, default `0`), set `1` on P where P
-  is not saturated, and keep `0` where P is saturated, for example one P at
-  c1024: there P's queue grows long, D reserves pages for requests still
-  queued on P, and P aborts requests it has already answered when they reach
-  its 300 s admission or 60 s lookup deadline (in a cold-start warmup with
-  one P at c1024, 3,196 of 11,339 responses came back empty). With the
-  follow-up #3976, P answers only when it schedules the request's prefill,
-  so a queued request holds nothing on D and starts neither deadline; the
-  default is `1` there. Its c1024 run is still in progress.
+  30 s when unset; the latest-stack points set 300.
+- **Store placement and size.** The c512-c2048 points put the Store on a
+  host that runs no P or D, which InferenceX submissions do not allow (see
+  [Mooncake Store placement](#mooncake-store-placement)). Split it into
+  owners of at most 512 GiB, one per NIC. On one NIC, the
+  Store's registration plus the KV registrations of several ranks above about
+  2 TiB fails with `EINVAL`, which surfaces as empty responses; a 1 TiB owner
+  on a host with a large page cache failed to allocate (ENOMEM). The
+  latest-stack points used 256 GiB (4 x 64 GiB) at c512 and 2 TiB
+  (4 x 512 GiB) at c768 and above; at c2048 the 2 TiB filled after
+  about 40 minutes and then evicted normally (1.8M keys, no `OBJECT_NOT_FOUND`).
+  With 256 GiB at c768, LRU eviction after AgentX's 300 s idle gaps raised
+  the uncached prompt tokens per request from about 3.3K to 10-11K and P
+  saturated.
+- **Pre-warm every rail before the window.** In the measured trees a rail
+  registers its memory at first use, which takes 35-86 s, while P's lookup
+  times out at 60 s (`PREFILL_LOOKUP_TIMEOUT`). Before timing, drive enough
+  traffic that every P rank has transferred to every D rank (see
+  [Latest-stack setup](#latest-stack-setup-c512-c2048)). On main, #4044
+  registers every matched rail at startup.
+- **P is the limit at c768 and c1280.** With D's write-event fence and the
+  large MegaMoE route, D runs 17.1 ms per step at 20 rows per rank (c768),
+  23.9 ms at 43 (c1280) and about 40 ms at 113 (c2048 steady). P instances
+  were busy 97-99% of the time with 18-27 requests waiting on average, so
+  TTFT tails come from P queueing; more P capacity, not D, raises y there.
+- **Early handoff.** The latest-stack points ran with early handoff off
+  (`ATOM_PD_EARLY_HANDOFF=0`), as did c32 and c64; the 11-26 points ran an
+  older revision of #3773 with it on. Main now has #3773 and #3976: the
+  default is `1`, and P answers only at the first positive prefill commit
+  after source allocation, so a request still queued on P reserves nothing
+  on D and starts neither P's 300 s admission nor its 60 s lookup deadline
+  (the dispatch-time answer of #3773 alone returned 3,196 empty responses
+  of 11,339 in a cold-start c1024 warmup with one P). It relies on #4044's
+  startup rail registration; on a build without it, set
+  `ATOM_PD_EARLY_HANDOFF=0` or warm every rail first. It has not been run
+  with the latest-stack layouts. `ATOM_PD_EARLY_HANDOFF=0` remains the
+  opt-out, and is required with `ATOM_PD_SEND_PROCESS=1` (#3866).
+- **`--timeout-keep-alive 75` on P and D.** Pass it to every P and D
+  `openai_server`: it must be longer than the router's 50 s
+  `pool_idle_timeout`. With uvicorn's 5 s default, the router retries sends
+  on connections the server has just closed (see the
+  [C1024 validation](#early-handoff-c1024-functional-lifecycle-validation-2026-12-01)).
+  The measured P/D commands in this recipe predate this setting and are left
+  as they were run; the `--timeout-keep-alive 600` in them belongs to
+  the external ingress, not to P or D.
+- **Known issue: Store `-800`.** See
+  [Latest stack](#latest-stack-c512-c2048).
 
-### Software stack (identical on P and D, every point)
+### Mooncake Store placement
 
-- **Image**: `rocm/atom-dev:agentx-v41-mega-p2-t1-20261124@sha256:dfab939840610124989d4864fbf7e3e0c5a786ab16c25acfa41c74e939d25d37`.
+For InferenceX submissions the KV DRAM pool (here the Mooncake Store) must
+run on a server that also runs inference workers (P or D). The per-server
+allowance on MI355X is 3 TB x (GPUs used on that server / 8); a dedicated
+Store node is not allowed (InferenceX `MODELS.md`, InferenceX PR #5207).
+
+- The c512, c768, c1280 and c2048 points used a dedicated Store host, so
+  they do not follow this rule as measured.
+- The c256 point ran its Store (256 GiB) on the P node, which used 4 GPUs
+  (allowance 1.5 TB). The 11-26 and Mono-branch points (c1-c64) also ran
+  a 256 GiB Store on the P node.
+- To conform at c768 and above, put the Store on the P or D node within that
+  node's allowance; a 2 TiB Store does not fit a P node that uses only 4
+  GPUs (1.5 TB), but fits an 8-GPU D node (3 TB). A co-located Store at
+  these concurrencies has not been measured in this recipe.
+
+### Software stack
+
+Three stacks are in use; every point's section names its own. All use the
+same image, `rocm/atom-dev:agentx-v41-mega-p2-t1-20261124@sha256:dfab939840610124989d4864fbf7e3e0c5a786ab16c25acfa41c74e939d25d37`.
+
+**11-26 stack (c2, c4, c8, c16, and the superseded 11-26 c256; P and D identical).**
+
 - **ATOM**: bind-mounted at `/app/ATOM` on P and D (`$ATOM_TREE` below). The
   tree is `lirzhang/agentx-v41-curves-20261124` @ `5fcdbb6ee` (MegaMoE #3187
   T1 version, #3772 prestart load wait, #3773 early handoff, T1
@@ -207,22 +439,55 @@ they were not part of the measured points.
   #8171 and #8633, bind-mounted file by file over `/app/aiter-test` (the
   image's prebuilt `.so` modules are kept). The ten files are listed in every
   P and D command (`$AITER_FILES/...`).
-- **c768 only**: a two-file local patch for UUID-based GPU selection, used
-  for a diagnostic run; see [c768](#c768).
-- **Router, encoding ingress and AgentX client**: an atomesh router binary, an
-  exact-tokenizer encoding ingress and an aiperf client image. None of them
-  ships with ATOM. The ingress applies the exact V4.1 tokenizer and chat
-  encoding, preserves streaming, tool payloads, request IDs and cancellation,
-  and forwards base64 token ids. If you substitute your own, validate that its
-  encoding is equivalent. The aiperf version inside the client image was not
-  recorded.
+
+**Mono branch (c1, c32, c64; P and D on the same ATOM tree).**
+
+- **ATOM** (`$ATOM_TREE_MONO`): `697a3bb` ("refactor(mono): one build plan,
+  fail-closed checks, shared device primitives", 2026-11-30) on the ROCm/ATOM
+  branch `dsv41-mono-review-fixes`, which is
+  [#4032](https://github.com/ROCm/ATOM/pull/4032) (open; requires PR #4032
+  (not yet merged); its head has moved on to `3730c7361`, which was not
+  measured). The branch is based on main `eeadcef542`, so it contains #3772
+  (event-driven Store load wait), #3777, #3854 and #3952, but not #3773:
+  early handoff does not exist on it. The variable `ATOM_PD_EARLY_HANDOFF`
+  is set in the c1 P command (as measured) and has no effect there.
+- **aiter, D at c1 and c32 (TP8 Mono)**: the 11-26 stack's ten files
+  (`$AITER_FILES`).
+- **aiter, D at c64 (DEP8 Mono)**: `$AITER_COMMON` (five non-MoE files, see
+  [Latest stack](#latest-stack-c512-c2048)) + `$AITER_D_MOE` (aiter main
+  `4122ef51` `mega_moe/` and `communication_ops_utils.py`).
+- **aiter, P (DEP4)**: `$AITER_COMMON` + `$AITER_P_MONO`, the `mega_moe/`
+  directory and `communication_ops_utils.py` of aiter
+  [#8806](https://github.com/ROCm/aiter/pull/8806) (MegaMoEV2 fused
+  large-input route, stacked on #8623; merged into #8623's branch
+  2026-11-27, and #8623 into aiter main 2026-11-29). The branch's MegaMoE calls `fused_layout_supported(quant=)`
+  and `MegaMoEV2(large_m_state_slots=)`, which the 11-26 aiter files do not
+  have.
+- **MegaMoE quantization**: A8W4 (the default; `ATOM_MEGA_MOE_QUANT` does not
+  exist on this branch).
+
+**Latest stack (c256, c512, c768, c1280, c2048).** See
+[Latest stack (c512-c2048)](#latest-stack-c512-c2048).
+
+**Router, encoding ingress and AgentX client** (every point): an atomesh
+router binary, an exact-tokenizer encoding ingress and an aiperf client
+image. None of them ships with ATOM. The ingress applies the exact V4.1
+tokenizer and chat encoding, preserves streaming, tool payloads, request IDs
+and cancellation, and forwards base64 token ids. If you substitute your own,
+validate that its encoding is equivalent. The aiperf version inside the
+client image was not recorded. The 11-26 and Mono-branch points used the
+ladder's frozen router build; the latest-stack points used a later build of
+atomesh main.
 
 ### Setup (once per node pair)
 
 Variables and port constants used by every command below. Every service on a
 node listens on a port below 32768 (ephemeral ports start at 32768 and
-Mooncake opens random local ports there). c512 and c768 were measured with
-every port 1000 higher (base 31400); the commands use the constants below.
+Mooncake opens random local ports there). The 11-26 c512 and c768 points were
+measured with every port 1000 higher (base 31400). The Mono-branch and
+latest-stack points used other bases; the commands use the constants below,
+and the latest-stack points define their own in
+[Latest-stack setup](#latest-stack-setup-c512-c2048).
 
 ```bash
 # Hosts (IP addresses the services bind to)
@@ -424,53 +689,34 @@ Per point, the order is: Store, then P (wait for its four
 
 ### c1
 
-**Result.** x = 1244.6 tok/s/user, y = 2,830 tok/s/GPU (total 33,960 tok/s over 12 GPUs, output 219 tok/s; span of the records 3,595.7 s). TTFT mean / P50 / P90 / P99 = 271 / 208 / 416 / 1,809 ms. ITL mean / P50 / P90 / P99 = 0.778 / 0.777 / 0.803 / 0.966 ms. 506 requests, 0 errors. Window 2026-11-25 22:29:09 - 23:29:39 UTC (3,630 s). Compiles inside the window: P 0, D 0. D batch per rank 1.00.
+**Result.** x = 1300.0 tok/s/user, y = 2,835 tok/s/GPU (12 GPUs; aiperf `total_token_throughput` / 12 = 2,806.7). TTFT mean / P50 / P90 / P99 = 306 / 247 / 448 / 2,126 ms. ITL P50 / P90 / P99 = 0.729 / 0.769 / 1.239 ms. 507 requests, 0 errors. Window 2026-11-30 16:06:37 - 17:07:07 UTC (aiperf `benchmark_duration` 3,594.0 s). D step 2.662 ms (server ITL x 3.51), D batch per rank 1.00, prefix-cache read 97.9%. Against the 11-26 c1 point (1244.6 / 2,830): x +4.5%, y unchanged.
 
-**Nodes and GPUs.** P node `g41`: P (DEP4) on GPUs 0-3, plus the Mooncake Store, router, ingress and AgentX client. D node `g12`: D (TP8 Mono, `--max-num-seqs 1`, poll 4, 1 API server) on GPUs 0-7. Mooncake Store 256 GiB. 12 GPUs. Ports as defined above (base 30400). Driver segment name: `4p8d_tp8s1-poll4`.
+**Nodes and GPUs.** P node: P (DEP4) on GPUs 4-7, selected by UUID, plus the Mooncake Store (256 GiB, owner NIC `rdma3`), router, ingress and AgentX client. D node: D (TP8 Mono, `--max-num-seqs 1`, poll 4, 1 API server) on GPUs 0-7. 12 GPUs. Stack: [Mono branch](#software-stack).
 
-**Mooncake Store.**
+**Mono-branch variables** (c1, c32 and c64), in addition to [Setup](#setup-once-per-node-pair):
 
 ```bash
-# On the P node. Owner NIC rdma7, capacity 256 GiB.
-for m in master owner; do
-  mkdir -p $STORE_DIR/$m
-  for f in master.py owner.py store_collapse.c boot.py; do
-    sed -e "s/OWNER_NIC/rdma7/g; s/OWNER_IP/$P_HOST/g; s/OWNER_HOST/p-node/g; s/CAPACITY_GIB/256/g" \
-        -e "s/PROTO/rdma/g; s/HPORT/$STORE_META_PORT/g; s/MPORT/$STORE_MASTER_PORT/g; s/XPORT/$STORE_METRICS_PORT/g" \
-        $STORE_DIR/tpl/$f > $STORE_DIR/$m/$f
-  done
-done
-
-docker run -d --name store-master --network=host --ipc=host --ulimit memlock=-1 \
-  --ulimit nofile=65536:524288 --cap-add=IPC_LOCK --security-opt=seccomp=unconfined \
-  --device /dev/infiniband -v /etc/libibverbs.d:/etc/libibverbs.d:ro \
-  -v /usr/lib/x86_64-linux-gnu/libibverbs.so.1.14.39.0:/usr/lib/x86_64-linux-gnu/libibverbs.so.1:ro \
-  -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:ro \
-  -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:ro \
-  -v $STORE_DIR/master:/side \
-  -e PYTHONUNBUFFERED=1 -e MC_GID_INDEX=1 -e MC_DISABLE_HIP=1 -e MC_NUM_QP_PER_EP=1 \
-  -e MC_MAX_MR_SIZE=1073741824 -e MC_ENABLE_PARALLEL_REG_MR=0 -e MC_MAX_CONCURRENT_REG_MR=1 \
-  -e MOONCAKE_DISABLE_HIP_DMABUF=1 \
-  --entrypoint python3 $ATOM_IMAGE -u /side/master.py
-sleep 6
-docker run -d --name store-owner --network=host --ipc=host --ulimit memlock=-1 \
-  --ulimit nofile=65536:524288 --cap-add=IPC_LOCK --security-opt=seccomp=unconfined \
-  --device /dev/infiniband -v /etc/libibverbs.d:/etc/libibverbs.d:ro \
-  -v /usr/lib/x86_64-linux-gnu/libibverbs.so.1.14.39.0:/usr/lib/x86_64-linux-gnu/libibverbs.so.1:ro \
-  -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:ro \
-  -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:ro \
-  -v $STORE_DIR/owner:/side \
-  -e PYTHONUNBUFFERED=1 -e MC_GID_INDEX=1 -e MC_DISABLE_HIP=1 -e MC_NUM_QP_PER_EP=1 \
-  -e MC_MAX_MR_SIZE=1073741824 -e MC_ENABLE_PARALLEL_REG_MR=0 -e MC_MAX_CONCURRENT_REG_MR=1 \
-  -e MOONCAKE_DISABLE_HIP_DMABUF=1 \
-  --entrypoint python3 $ATOM_IMAGE -u /side/boot.py
-# Wait until all 256 x 1 GiB segments are mounted and the put/get check passed.
-until [ -f $STORE_DIR/owner/ready.json ]; do sleep 5; done; cat $STORE_DIR/owner/ready.json
+ATOM_TREE_MONO=<ATOM checkout at 697a3bb (branch dsv41-mono-review-fixes, PR #4032)>
+AITER_COMMON=<aiter overlay with the five non-MoE files, see Latest stack>
+AITER_P_MONO=<aiter #8806 checkout (on #8623): mega_moe/ and communication_ops_utils.py>
+AITER_D_MOE=<aiter checkout at main 4122ef51 (c64 D only)>
+DIAG_PATCH_MONO=<dir with the UUID-selection numa_utils.py built on $ATOM_TREE_MONO (c32, c64)>
+# On the P node: GPU UUIDs in index order, as the driver computed them.
+GPU_UUID_ORDER=$(python3 -c "import subprocess,re; o=subprocess.check_output(['rocm-smi','--showuniqueid']).decode(); u={int(m.group(1)):'GPU-%016x'%int(m.group(2),16) for m in re.finditer(r'GPU\[(\d+)\]\s*:\s*Unique ID: 0x([0-9a-f]+)',o)}; print(','.join(u[i] for i in sorted(u)))")
 ```
 
-**P (P node).** Start after the Store is ready, then wait for the four KV registrations.
+**Mooncake Store.** As in [c2](#c2) (256 GiB on the P node), with owner NIC
+`rdma3` instead of `rdma7` (c1's P uses `rdma4`-`rdma7` for Store traffic):
+in the `sed` line use `s/OWNER_NIC/rdma3/g`.
+
+**P (P node).** Start after the Store is ready, then wait for the four KV
+registrations. As measured, `ATOM_PD_EARLY_HANDOFF=1` was passed; the branch
+has no early handoff, so it has no effect. `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS`
+is not read by this branch either (its event-driven Store load wait, #3772,
+is on by default). No UUID patch was mounted on P at c1.
 
 ```bash
+P_GPU_UUIDS=$(echo $GPU_UUID_ORDER | cut -d, -f5-8)   # GPUs 4-7
 docker run -d --name atom-P --network=host --ipc=host --ulimit memlock=-1 \
   --ulimit nofile=65536:524288 --cap-add=IPC_LOCK --security-opt=seccomp=unconfined \
   --device /dev/kfd --device /dev/dri --group-add video --group-add render \
@@ -479,18 +725,15 @@ docker run -d --name atom-P --network=host --ipc=host --ulimit memlock=-1 \
   -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:ro \
   -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:ro \
   -v $MODEL_VIEW:$MODEL:ro -v $MODEL_WEIGHTS:/model-weights:ro \
-  -v $ATOM_TREE:/app/ATOM \
+  -v $ATOM_TREE_MONO:/app/ATOM \
   -v $CACHE/aiter-jit:/app/aiter-test/aiter/jit -v $CACHE/atom:/root/.cache/atom -v $CACHE/mori:/root/.mori \
-  -v $AITER_FILES/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:/app/aiter-test/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:/app/aiter-test/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/communication_ops_utils.py:/app/aiter-test/aiter/ops/flydsl/kernels/communication_ops_utils.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/gemm1.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/gemm1.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/gemm_util.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/gemm_util.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/mega_moe_config.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/mega_moe_config.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/mega_moe_large_m.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/mega_moe_large_m.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/mega_moe_small_m.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/mega_moe_small_m.py:ro \
-  -v $AITER_FILES/aiter/ops/gemm_op_a8w8.py:/app/aiter-test/aiter/ops/gemm_op_a8w8.py:ro \
-  -v $AITER_FILES/aiter/ops/mhc.py:/app/aiter-test/aiter/ops/mhc.py:ro \
+  -v $AITER_COMMON/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:/app/aiter-test/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:ro \
+  -v $AITER_COMMON/aiter/configs/model_configs/dsv41_bf16_tuned_gemm.csv:/app/aiter-test/aiter/configs/model_configs/dsv41_bf16_tuned_gemm.csv:ro \
+  -v $AITER_COMMON/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:/app/aiter-test/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:ro \
+  -v $AITER_COMMON/aiter/ops/gemm_op_a8w8.py:/app/aiter-test/aiter/ops/gemm_op_a8w8.py:ro \
+  -v $AITER_COMMON/aiter/ops/mhc.py:/app/aiter-test/aiter/ops/mhc.py:ro \
+  -v $AITER_P_MONO/aiter/ops/flydsl/kernels/mega_moe:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe:ro \
+  -v $AITER_P_MONO/aiter/ops/flydsl/kernels/communication_ops_utils.py:/app/aiter-test/aiter/ops/flydsl/kernels/communication_ops_utils.py:ro \
   -e MC_GID_INDEX=1 -e MC_DISABLE_HIP=1 -e MOONCAKE_DISABLE_HIP_DMABUF=1 \
   -e ATOM_MOONCAKE_MATCHED_RAILS=auto -e HSA_ENABLE_IPC_MODE_LEGACY=1 -e NCCL_IB_DISABLE=0 \
   -e ATOM_DISABLE_MMAP=true -e ATOM_MONO_ENABLE=1 -e ATOM_DSV41_MOE_FP8_ACTIVATIONS=0 \
@@ -499,15 +742,15 @@ docker run -d --name atom-P --network=host --ipc=host --ulimit memlock=-1 \
   -e TRITON_CACHE_DIR=/root/.cache/atom/triton -e NCCL_DEBUG=WARN -e OFFLOAD_LOAD_WORKERS=1 \
   -e ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS=20 -e ATOM_PD_EARLY_HANDOFF=1 -e ATOM_ENABLE_PREFILL_DELAYER=0 \
   -e ATOM_DP_IDLE_WHEN_BLOCKED=1 -e ATOM_KV_OFFLOAD=mooncake_store \
-  -e ATOM_KV_OFFLOAD_EXTRA_CONFIG="{\"mooncake_store.local_hostname\":\"$P_HOST\",\"mooncake_store.protocol\":\"rdma\",\"mooncake_store.master\":\"$P_HOST:$STORE_MASTER_PORT\",\"mooncake_store.metadata\":\"http://$P_HOST:$STORE_META_PORT/metadata\",\"mooncake_store.owner_rdma_devices\":\"rdma7\"}" \
+  -e ATOM_KV_OFFLOAD_EXTRA_CONFIG="{\"mooncake_store.local_hostname\":\"$P_HOST\",\"mooncake_store.protocol\":\"rdma\",\"mooncake_store.master\":\"$P_HOST:$STORE_MASTER_PORT\",\"mooncake_store.metadata\":\"http://$P_HOST:$STORE_META_PORT/metadata\",\"mooncake_store.rdma_devices\":\"rdma4,rdma5,rdma6,rdma7\",\"mooncake_store.owner_rdma_devices\":\"rdma3\"}" \
   -e MC_NUM_QP_PER_EP=1 -e MC_MAX_MR_SIZE=1073741824 -e MC_TCP_BIND_ADDRESS=$P_HOST \
-  -e ATOM_PROMPT_IDS_B64=1 -e HIP_VISIBLE_DEVICES=0,1,2,3 -e ATOM_HOST_IP=$P_HOST \
-  -e ATOM_DP_MASTER_PORT=$P_DP_MASTER_PORT -e ATOM_DP_BASE_PORT=$P_DP_BASE_PORT \
+  -e ATOM_PROMPT_IDS_B64=1 -e ATOM_GPU_UUID_ORDER=$GPU_UUID_ORDER -e ROCR_VISIBLE_DEVICES=$P_GPU_UUIDS \
+  -e ATOM_HOST_IP=$P_HOST -e ATOM_DP_MASTER_PORT=$P_DP_MASTER_PORT -e ATOM_DP_BASE_PORT=$P_DP_BASE_PORT \
   $ATOM_IMAGE python3 -m atom.entrypoints.openai_server \
   --model $MODEL --host 0.0.0.0 --trust-remote-code --kv_cache_dtype fp8 --block-size 16 \
   --gpu-memory-utilization 0.9 --max-num-batched-tokens 16384 \
-  --method dspark --num-speculative-tokens 5 --spec-decode-acceptance-length 3.51 \
-  --state-checkpoint-interval-tokens 8192 \
+  --method dspark --num-speculative-tokens 5 --state-checkpoint-interval-tokens 8192 \
+  --spec-decode-acceptance-length 3.51 \
   --server-port $P_PORT -tp 4 --data-parallel-master-ip $P_HOST \
   --data-parallel-master-port $P_DP_MASTER_PORT --data-parallel-base-port $P_DP_BASE_PORT \
   --max-num-seqs 128 \
@@ -522,7 +765,9 @@ docker run -d --name atom-P --network=host --ipc=host --ulimit memlock=-1 \
 until [ "$(docker logs atom-P 2>&1 | grep -c 'Mooncake KV registration complete')" -ge 4 ]; do sleep 5; done
 ```
 
-**D (D node).** Check that the D log has no `declined the` lines (every Mono width built). `--max-num-batched-tokens 1024` and `--gpu-memory-utilization 0.65` come after the shared 16384 and 0.9 and win.
+**D (D node).** Check that the D log has `V4.1 mono decode on` and
+`V4.1 mono draft on` on all eight ranks and no `mono decode off`. The second
+`--gpu-memory-utilization 0.65` wins over the shared 0.9.
 
 ```bash
 docker run -d --name atom-D --network=host --ipc=host --ulimit memlock=-1 \
@@ -533,7 +778,7 @@ docker run -d --name atom-D --network=host --ipc=host --ulimit memlock=-1 \
   -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:ro \
   -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:ro \
   -v $MODEL_VIEW:$MODEL:ro -v $MODEL_WEIGHTS:/model-weights:ro \
-  -v $ATOM_TREE:/app/ATOM \
+  -v $ATOM_TREE_MONO:/app/ATOM \
   -v $CACHE/aiter-jit:/app/aiter-test/aiter/jit -v $CACHE/atom:/root/.cache/atom -v $CACHE/mori:/root/.mori \
   -v $AITER_FILES/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:/app/aiter-test/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:ro \
   -v $AITER_FILES/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:/app/aiter-test/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:ro \
@@ -550,15 +795,15 @@ docker run -d --name atom-D --network=host --ipc=host --ulimit memlock=-1 \
   -e ATOM_DISABLE_MMAP=true -e ATOM_MONO_ENABLE=1 -e ATOM_DSV41_MOE_FP8_ACTIVATIONS=0 \
   -e ATOM_DSPARK_DISABLE_COMPILE=1 -e ATOM_USE_CUSTOM_ALL_GATHER=0 -e ATOM_FRONTEND_PREFIX_HASH=1 \
   -e ATOM_DP_SESSION_AFFINITY=0 -e MORI_SHMEM_HEAP_SIZE=17179869184 -e PYTHONUNBUFFERED=1 \
-  -e TRITON_CACHE_DIR=/root/.cache/atom/triton -e NCCL_DEBUG=WARN -e ATOM_DISABLE_MORI_EP=1 \
-  -e ATOM_ENABLE_PREFILL_DELAYER=0 -e ATOM_MONO_POLL_SLEEP_UNITS=4 -e ATOM_PROMPT_IDS_B64=1 \
-  -e MC_NUM_QP_PER_EP=1 -e HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 -e ATOM_HOST_IP=$D_HOST \
+  -e TRITON_CACHE_DIR=/root/.cache/atom/triton -e NCCL_DEBUG=WARN -e ATOM_ENABLE_PREFILL_DELAYER=0 \
+  -e MC_NUM_QP_PER_EP=1 -e ATOM_PROMPT_IDS_B64=1 -e ATOM_DISABLE_MORI_EP=1 -e ATOM_MONO_POLL_SLEEP_UNITS=4 \
+  -e HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 -e ATOM_HOST_IP=$D_HOST \
   -e ATOM_DP_MASTER_PORT=$D_DP_MASTER_PORT -e ATOM_DP_BASE_PORT=$D_DP_BASE_PORT \
   $ATOM_IMAGE python3 -m atom.entrypoints.openai_server \
   --model $MODEL --host 0.0.0.0 --trust-remote-code --kv_cache_dtype fp8 --block-size 16 \
   --gpu-memory-utilization 0.9 --max-num-batched-tokens 16384 \
-  --method dspark --num-speculative-tokens 5 --spec-decode-acceptance-length 3.51 \
-  --state-checkpoint-interval-tokens 8192 \
+  --method dspark --num-speculative-tokens 5 --state-checkpoint-interval-tokens 8192 \
+  --spec-decode-acceptance-length 3.51 \
   --server-port $D_PORT -tp 8 --data-parallel-master-ip $D_HOST \
   --data-parallel-master-port $D_DP_MASTER_PORT --data-parallel-base-port $D_DP_BASE_PORT \
   --max-num-seqs 1 --max-num-batched-tokens 1024 \
@@ -572,83 +817,36 @@ docker run -d --name atom-D --network=host --ipc=host --ulimit memlock=-1 \
 until curl -sf http://$P_HOST:$P_PORT/health && curl -sf http://$D_HOST:$D_PORT/health; do sleep 5; done
 ```
 
-**Router and encoding ingress (P node).** As measured, the ingress was first started without the two `ATOM_FRONT_*` variables, the gate below ran through it, and it was then replaced by the command below, which served the pre-warm and the window.
+**Router and encoding ingress (P node).** The router and ingress commands of
+[c2](#c2) (the ladder's frozen router build).
+
+**Warm-up.** Rail warm-up first: send `max_tokens` 1 requests through the
+ingress until P's log has a `PD_RAIL_READY` line for every P-rank x D-rail
+pair (28 for one DEP4 P against D's eight NICs) and no `Failed to register`
+(as measured: three rounds, 2,171 s, because each rail registers its memory
+at first use). Then the startup gate and one pre-warm pass with 0 new
+compiles:
 
 ```bash
-docker run -d --name atomesh-router --network=host --ipc=host --ulimit nofile=65536:524288 \
-  -v $ATOMESH_BIN:/router/atomesh:ro -v $TOKENIZER_VIEW:$MODEL:ro -v $MODEL_WEIGHTS:/model-weights:ro \
-  -e LD_LIBRARY_PATH=/opt/venv/lib/python3.12/site-packages/_rocm_sdk_devel/lib \
-  $ROUTER_IMAGE /router/atomesh launch --host $P_HOST --pd-disaggregation \
-  --prefill-policy cache_aware --decode-policy cache_aware \
-  --cache-threshold 1.0 --balance-abs-threshold 0 --balance-rel-threshold 1.0 \
-  --atom-pd-rank-mapping-policy none --backend atom --model-path $MODEL \
-  --disable-circuit-breaker --request-timeout-secs 1800 \
-  --port $ROUTER_PORT --prometheus-port $ROUTER_PROM_PORT \
-  --prepare-queue-timeout-ms 1200000 --prepare-timeout-ms 1800000 --prepare-workers 4 \
-  --prepare-queue-capacity 16384 --health-check-timeout-secs 30 --queue-size 16384 \
-  --prefill http://$P_HOST:$P_PORT --decode http://$D_HOST:$D_PORT
-
-docker run -d --name ingress --network=host --ipc=host --ulimit nofile=65536:524288 \
-  -v $INGRESS_SRC:/recipe:ro -v $INGRESS_SRC:/front:ro -v $INGRESS_WORKSPACE:/workspace:ro \
-  -v $INGRESS_DEPS:/deps:ro -v $INGRESS_INDUCTOR:/inductor:ro -v $TOKENIZER_VIEW:$MODEL:ro \
-  -v $FASTOKENS_DEPS:/fastokensdeps:ro -v $MODEL_WEIGHTS:/model-weights:ro \
-  -e PYTHONPATH=/fastokensdeps:/deps:/inductor:/workspace:/recipe:/front -e LD_LIBRARY_PATH=/opt/rocm/lib \
-  -e PATH=/root/.cargo/bin:/usr/local/go/bin:/opt/venv/bin:/opt/rocm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-  -e ATOM_FRONT_IDS_B64=1 -e ATOM_FRONT_SPLICE_BODY=1 \
-  $INGRESS_IMAGE python /front/exact_tokenizer_ingress_multiprocess_candidate.py \
-  --model $MODEL --backend http://$P_HOST:$ROUTER_PORT --host $P_HOST --port $INGRESS_PORT \
-  --processes 4 --workers 16 --queued 8192 --max-connections 8192 \
-  --max-keepalive-connections 2048 --timeout-keep-alive 600 --request-timeout 7200
-until curl -sf http://$P_HOST:$INGRESS_PORT/health; do sleep 5; done
+python3 $SCRIPTS/gate.py http://$P_HOST:$INGRESS_PORT c1-mono   # startup gate: 32 parallel + 8 serial
+cnt() { docker logs $1 2>&1 | grep -a -c -E 'FlyDSL AOT\] built|finish build'; }
+python3 $SCRIPTS/prewarm.py http://$P_HOST:$INGRESS_PORT; cnt atom-P   # (and cnt atom-D on the D node)
 ```
 
-**Warm-up.**
+**AgentX client.** The [c2](#c2) client command with `--concurrency 1` and
+`--output-artifact-dir $OUT/c1`.
 
-```bash
-python3 $SCRIPTS/gate.py http://$P_HOST:$INGRESS_PORT 4p8d_tp8s1-poll4   # startup gate: 32 parallel + 8 serial
-```
-
-As measured, c1 ran last on the P / Store stack that had served c16, c8, c2
-and c32 (see those sections). Only D was replaced: `atom-D`, `atomesh-router`
-and `ingress` were removed, D was started with the command above, then the
-router and ingress were started again and the startup gate was run. There was
-no AgentX pre-warm for c1. The D startup log warns that
-`ATOM_MONO_POLL_SLEEP_UNITS=4` is below 16 beside a KV connector; with this
-setup it ran the full window without a stall. An earlier c1 window on a
-separately started stack (2026-11-25 14:56 UTC) gave x 1245.1, y 2,789 and
-TTFT 319 / 239 / 445 / 2,103 ms, with 19 P compiles inside the window; the
-point on the chart is this rerun.
-
-**AgentX client.**
-
-```bash
-# Inside the AgentX client container ($AIPERF_IMAGE, --network=host, ulimit nofile 65536:524288,
-# the tokenizer view mounted read-only at $MODEL), started on the P node.
-export AIPERF_TIMING_CANCEL_DRAIN_TIMEOUT=300 AIPERF_HTTP_TCP_USER_TIMEOUT=900000 \
-  AIPERF_DATASET_WEKA_LIVE_ASSISTANT_RESPONSES=0 AIPERF_DATASET_CONFIGURATION_TIMEOUT=1800 \
-  AIPERF_SERVICE_PROFILE_CONFIGURE_TIMEOUT=1800 \
-  AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true \
-  AIPERF_HTTP_X_SESSION_ID_FROM_CORRELATION_ID=true \
-  TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=4 \
-  AIPERF_DATASET_MMAP_CACHE_DIR=$CLIENT_CACHE/dataset_mmap XDG_CACHE_HOME=$CLIENT_CACHE \
-  HF_HUB_CACHE=$CLIENT_HF/hub HF_DATASETS_CACHE=$CLIENT_CACHE/datasets
-aiperf profile --scenario inferencex-agentx-mvp --url http://$P_HOST:$INGRESS_PORT \
-  --endpoint /v1/chat/completions --endpoint-type chat --streaming \
-  --model $MODEL --tokenizer $MODEL --tokenizer-trust-remote-code \
-  --concurrency 1 --benchmark-duration 3600 \
-  --extra-inputs '{"temperature":1,"ignore_eos":true}' --stats-interval 30 --random-seed 42 \
-  --failed-request-threshold 0.1 --trajectory-start-min-ratio 0.25 --trajectory-start-max-ratio 0.75 \
-  --warmup-requests-per-lane 10 --trace-idle-gap-cap-seconds 300 --agentic-warmup-grace-period 1800 \
-  --use-server-token-count --no-gpu-telemetry --num-dataset-entries 393 --slice-duration 1.0 \
-  --public-dataset semianalysis_cc_traces_weka_062126 \
-  --output-artifact-dir $OUT/c1 --no-server-metrics
-```
+**Note.** D slows down for about 0.3 s once every 10.24 s (59 stream gaps of
+270-690 ms in the window, all on the 10.24 s grid, none of 1 s or more). It
+appeared with this P DEP4 (28 rails) + 256 GiB Store layout and not in a
+900 s P DEP2 A/B; the cause has not been isolated. It raises ITL P99, not
+P90.
 
 ### c2
 
 **Result.** x = 1049.4 tok/s/user, y = 3,156 tok/s/GPU (total 37,877 tok/s over 12 GPUs, output 244 tok/s; span of the records 3,603.4 s). TTFT mean / P50 / P90 / P99 = 261 / 228 / 427 / 1,073 ms. ITL mean / P50 / P90 / P99 = 0.852 / 0.813 / 0.953 / 1.567 ms. 568 requests, 0 errors. Window 2026-11-25 20:22:31 - 21:23:01 UTC (3,630 s). Compiles inside the window: P 0, D 0. D batch per rank 1.03.
 
-**Nodes and GPUs.** P node `g41`: P (DEP4) on GPUs 0-3, plus the Mooncake Store, router, ingress and AgentX client. D node `g12`: D (TP8 Mono, `--max-num-seqs 64`, poll 16, 1 API server) on GPUs 0-7. Mooncake Store 256 GiB. 12 GPUs. Ports as defined above (base 30400). Driver segment name: `4p8d_tp8s1-poll4`.
+**Nodes and GPUs.** P node: P (DEP4) on GPUs 0-3, plus the Mooncake Store, router, ingress and AgentX client. D node: D (TP8 Mono, `--max-num-seqs 64`, poll 16, 1 API server) on GPUs 0-7. Mooncake Store 256 GiB. 12 GPUs. Ports as defined above (base 30400). Driver segment name: `4p8d_tp8s1-poll4`.
 
 **Mooncake Store.**
 
@@ -863,7 +1061,7 @@ aiperf profile --scenario inferencex-agentx-mvp --url http://$P_HOST:$INGRESS_PO
 
 **Result.** x = 1043.8 tok/s/user, y = 3,839 tok/s/GPU (total 46,067 tok/s over 12 GPUs, output 312 tok/s; span of the records 3,603.2 s). TTFT mean / P50 / P90 / P99 = 228 / 180 / 402 / 1,053 ms. ITL mean / P50 / P90 / P99 = 0.838 / 0.811 / 0.958 / 1.449 ms. 878 requests, 0 errors. Window 2026-11-25 16:05:02 - 17:05:32 UTC (3,630 s). Compiles inside the window: P 3, D 0. D batch per rank 1.06.
 
-**Nodes and GPUs.** P node `g41`: P (DEP4) on GPUs 0-3, plus the Mooncake Store, router, ingress and AgentX client. D node `g12`: D (TP8 Mono, `--max-num-seqs 64`, poll 16, 1 API server) on GPUs 0-7. Mooncake Store 256 GiB. 12 GPUs. Ports as defined above (base 30400). Driver segment name: `4p8d_tp8s1-poll4`.
+**Nodes and GPUs.** P node: P (DEP4) on GPUs 0-3, plus the Mooncake Store, router, ingress and AgentX client. D node: D (TP8 Mono, `--max-num-seqs 64`, poll 16, 1 API server) on GPUs 0-7. Mooncake Store 256 GiB. 12 GPUs. Ports as defined above (base 30400). Driver segment name: `4p8d_tp8s1-poll4`.
 
 **Mooncake Store.**
 
@@ -1082,7 +1280,7 @@ aiperf profile --scenario inferencex-agentx-mvp --url http://$P_HOST:$INGRESS_PO
 
 **Result.** x = 927.6 tok/s/user, y = 6,189 tok/s/GPU (total 74,269 tok/s over 12 GPUs, output 493 tok/s; span of the records 3,598.4 s). TTFT mean / P50 / P90 / P99 = 196 / 159 / 341 / 684 ms. ITL mean / P50 / P90 / P99 = 0.888 / 0.827 / 1.078 / 1.371 ms. 1,516 requests, 0 errors. Window 2026-11-25 19:21:35 - 20:22:05 UTC (3,630 s). Compiles inside the window: P 0, D 0. D batch per rank 1.22.
 
-**Nodes and GPUs.** P node `g41`: P (DEP4) on GPUs 0-3, plus the Mooncake Store, router, ingress and AgentX client. D node `g12`: D (TP8 Mono, `--max-num-seqs 64`, poll 16, 1 API server) on GPUs 0-7. Mooncake Store 256 GiB. 12 GPUs. Ports as defined above (base 30400). Driver segment name: `4p8d_tp8s1-poll4`.
+**Nodes and GPUs.** P node: P (DEP4) on GPUs 0-3, plus the Mooncake Store, router, ingress and AgentX client. D node: D (TP8 Mono, `--max-num-seqs 64`, poll 16, 1 API server) on GPUs 0-7. Mooncake Store 256 GiB. 12 GPUs. Ports as defined above (base 30400). Driver segment name: `4p8d_tp8s1-poll4`.
 
 **Mooncake Store.**
 
@@ -1296,7 +1494,7 @@ aiperf profile --scenario inferencex-agentx-mvp --url http://$P_HOST:$INGRESS_PO
 
 **Result.** x = 753.8 tok/s/user, y = 10,754 tok/s/GPU (total 129,047 tok/s over 12 GPUs, output 819 tok/s; span of the records 3,598.7 s). TTFT mean / P50 / P90 / P99 = 198 / 154 / 356 / 971 ms. ITL mean / P50 / P90 / P99 = 1.002 / 0.946 / 1.327 / 1.817 ms. 2,856 requests, 0 errors. Window 2026-11-25 18:20:38 - 19:21:08 UTC (3,630 s). Compiles inside the window: P 8, D 0. D batch per rank 1.42.
 
-**Nodes and GPUs.** P node `g41`: P (DEP4) on GPUs 0-3, plus the Mooncake Store, router, ingress and AgentX client. D node `g12`: D (TP8 Mono, `--max-num-seqs 64`, poll 16, 1 API server) on GPUs 0-7. Mooncake Store 256 GiB. 12 GPUs. Ports as defined above (base 30400). Driver segment name: `4p8d_tp8s1-poll4`.
+**Nodes and GPUs.** P node: P (DEP4) on GPUs 0-3, plus the Mooncake Store, router, ingress and AgentX client. D node: D (TP8 Mono, `--max-num-seqs 64`, poll 16, 1 API server) on GPUs 0-7. Mooncake Store 256 GiB. 12 GPUs. Ports as defined above (base 30400). Driver segment name: `4p8d_tp8s1-poll4`.
 
 **Mooncake Store.**
 
@@ -1516,53 +1714,20 @@ aiperf profile --scenario inferencex-agentx-mvp --url http://$P_HOST:$INGRESS_PO
 
 ### c32
 
-**Result.** x = 469.6 tok/s/user, y = 22,831 tok/s/GPU (total 273,976 tok/s over 12 GPUs, output 1,587 tok/s; span of the records 3,603.4 s). TTFT mean / P50 / P90 / P99 = 291 / 195 / 401 / 1,296 ms. ITL mean / P50 / P90 / P99 = 1.433 / 1.252 / 2.130 / 3.474 ms. 5,226 requests, 0 errors. Window 2026-11-25 21:24:02 - 22:24:32 UTC (3,630 s). Compiles inside the window: P 0, D 4. D batch per rank 2.25.
+**Result.** x = 602.6 tok/s/user (P90 ITL 1.660 ms), y = 22,691 tok/s/GPU (12 GPUs; aiperf `total_token_throughput` / 12 = 22,526). TTFT mean / P50 / P90 / P99 = 445 / 192 / 501 / 5,005 ms. ITL P50 / P90 / P99 = 1.120 / 1.660 / 3.174 ms. 5,215 requests, 0 errors. Window 2026-11-30 11:58:00 - 12:58:30 UTC (3,630 s). D step 4.27 ms (server ITL 1.216 ms x 3.51; 11-26: 4.97 ms) at 2.12 requests per step. Compiles inside the window: D 0. Against the 11-26 c32 point (469.6 / 22,831): x +28%, y -0.6% (same workload, within noise); TTFT mean +53% and P99 3.9x, see the note below.
 
-**Nodes and GPUs.** P node `g41`: P (DEP4) on GPUs 0-3, plus the Mooncake Store, router, ingress and AgentX client. D node `g12`: D (TP8 Mono, `--max-num-seqs 64`, poll 16, 1 API server) on GPUs 0-7. Mooncake Store 256 GiB. 12 GPUs. Ports as defined above (base 30400). Driver segment name: `4p8d_tp8s1-poll4`.
+**Nodes and GPUs.** P node: P (DEP4) on GPUs 0-3, selected by UUID, plus the Mooncake Store owner (256 GiB, NIC `rdma7`), router, ingress and AgentX client. D node: D (TP8 Mono, `--max-num-seqs 64`, poll 16, 1 API server) on GPUs 0-7. 12 GPUs. Stack: [Mono branch](#software-stack); variables as in [c1](#c1).
 
-**Mooncake Store.**
+**Mooncake Store.** As in [c2](#c2) (256 GiB, owner NIC `rdma7`). As
+measured, the Store master ran on the D node and the owner on the P node;
+the master carries only control traffic.
 
-```bash
-# On the P node. Owner NIC rdma7, capacity 256 GiB.
-for m in master owner; do
-  mkdir -p $STORE_DIR/$m
-  for f in master.py owner.py store_collapse.c boot.py; do
-    sed -e "s/OWNER_NIC/rdma7/g; s/OWNER_IP/$P_HOST/g; s/OWNER_HOST/p-node/g; s/CAPACITY_GIB/256/g" \
-        -e "s/PROTO/rdma/g; s/HPORT/$STORE_META_PORT/g; s/MPORT/$STORE_MASTER_PORT/g; s/XPORT/$STORE_METRICS_PORT/g" \
-        $STORE_DIR/tpl/$f > $STORE_DIR/$m/$f
-  done
-done
-
-docker run -d --name store-master --network=host --ipc=host --ulimit memlock=-1 \
-  --ulimit nofile=65536:524288 --cap-add=IPC_LOCK --security-opt=seccomp=unconfined \
-  --device /dev/infiniband -v /etc/libibverbs.d:/etc/libibverbs.d:ro \
-  -v /usr/lib/x86_64-linux-gnu/libibverbs.so.1.14.39.0:/usr/lib/x86_64-linux-gnu/libibverbs.so.1:ro \
-  -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:ro \
-  -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:ro \
-  -v $STORE_DIR/master:/side \
-  -e PYTHONUNBUFFERED=1 -e MC_GID_INDEX=1 -e MC_DISABLE_HIP=1 -e MC_NUM_QP_PER_EP=1 \
-  -e MC_MAX_MR_SIZE=1073741824 -e MC_ENABLE_PARALLEL_REG_MR=0 -e MC_MAX_CONCURRENT_REG_MR=1 \
-  -e MOONCAKE_DISABLE_HIP_DMABUF=1 \
-  --entrypoint python3 $ATOM_IMAGE -u /side/master.py
-sleep 6
-docker run -d --name store-owner --network=host --ipc=host --ulimit memlock=-1 \
-  --ulimit nofile=65536:524288 --cap-add=IPC_LOCK --security-opt=seccomp=unconfined \
-  --device /dev/infiniband -v /etc/libibverbs.d:/etc/libibverbs.d:ro \
-  -v /usr/lib/x86_64-linux-gnu/libibverbs.so.1.14.39.0:/usr/lib/x86_64-linux-gnu/libibverbs.so.1:ro \
-  -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:ro \
-  -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:ro \
-  -v $STORE_DIR/owner:/side \
-  -e PYTHONUNBUFFERED=1 -e MC_GID_INDEX=1 -e MC_DISABLE_HIP=1 -e MC_NUM_QP_PER_EP=1 \
-  -e MC_MAX_MR_SIZE=1073741824 -e MC_ENABLE_PARALLEL_REG_MR=0 -e MC_MAX_CONCURRENT_REG_MR=1 \
-  -e MOONCAKE_DISABLE_HIP_DMABUF=1 \
-  --entrypoint python3 $ATOM_IMAGE -u /side/boot.py
-# Wait until all 256 x 1 GiB segments are mounted and the put/get check passed.
-until [ -f $STORE_DIR/owner/ready.json ]; do sleep 5; done; cat $STORE_DIR/owner/ready.json
-```
-
-**P (P node).** Start after the Store is ready, then wait for the four KV registrations.
+**P (P node).** As c1, with GPUs 0-3, Store NICs `rdma0`-`rdma3`, owner NIC
+`rdma7`, `ATOM_PD_EARLY_HANDOFF=0` and the UUID patch's `numa_utils.py`
+mounted:
 
 ```bash
+P_GPU_UUIDS=$(echo $GPU_UUID_ORDER | cut -d, -f1-4)   # GPUs 0-3
 docker run -d --name atom-P --network=host --ipc=host --ulimit memlock=-1 \
   --ulimit nofile=65536:524288 --cap-add=IPC_LOCK --security-opt=seccomp=unconfined \
   --device /dev/kfd --device /dev/dri --group-add video --group-add render \
@@ -1571,35 +1736,33 @@ docker run -d --name atom-P --network=host --ipc=host --ulimit memlock=-1 \
   -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:ro \
   -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:ro \
   -v $MODEL_VIEW:$MODEL:ro -v $MODEL_WEIGHTS:/model-weights:ro \
-  -v $ATOM_TREE:/app/ATOM \
+  -v $ATOM_TREE_MONO:/app/ATOM \
   -v $CACHE/aiter-jit:/app/aiter-test/aiter/jit -v $CACHE/atom:/root/.cache/atom -v $CACHE/mori:/root/.mori \
-  -v $AITER_FILES/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:/app/aiter-test/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:/app/aiter-test/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/communication_ops_utils.py:/app/aiter-test/aiter/ops/flydsl/kernels/communication_ops_utils.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/gemm1.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/gemm1.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/gemm_util.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/gemm_util.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/mega_moe_config.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/mega_moe_config.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/mega_moe_large_m.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/mega_moe_large_m.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/mega_moe_small_m.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/mega_moe_small_m.py:ro \
-  -v $AITER_FILES/aiter/ops/gemm_op_a8w8.py:/app/aiter-test/aiter/ops/gemm_op_a8w8.py:ro \
-  -v $AITER_FILES/aiter/ops/mhc.py:/app/aiter-test/aiter/ops/mhc.py:ro \
+  -v $AITER_COMMON/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:/app/aiter-test/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:ro \
+  -v $AITER_COMMON/aiter/configs/model_configs/dsv41_bf16_tuned_gemm.csv:/app/aiter-test/aiter/configs/model_configs/dsv41_bf16_tuned_gemm.csv:ro \
+  -v $AITER_COMMON/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:/app/aiter-test/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:ro \
+  -v $AITER_COMMON/aiter/ops/gemm_op_a8w8.py:/app/aiter-test/aiter/ops/gemm_op_a8w8.py:ro \
+  -v $AITER_COMMON/aiter/ops/mhc.py:/app/aiter-test/aiter/ops/mhc.py:ro \
+  -v $AITER_P_MONO/aiter/ops/flydsl/kernels/mega_moe:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe:ro \
+  -v $AITER_P_MONO/aiter/ops/flydsl/kernels/communication_ops_utils.py:/app/aiter-test/aiter/ops/flydsl/kernels/communication_ops_utils.py:ro \
+  -v $DIAG_PATCH_MONO/numa_utils.py:/app/ATOM/atom/utils/numa_utils.py:ro \
   -e MC_GID_INDEX=1 -e MC_DISABLE_HIP=1 -e MOONCAKE_DISABLE_HIP_DMABUF=1 \
   -e ATOM_MOONCAKE_MATCHED_RAILS=auto -e HSA_ENABLE_IPC_MODE_LEGACY=1 -e NCCL_IB_DISABLE=0 \
   -e ATOM_DISABLE_MMAP=true -e ATOM_MONO_ENABLE=1 -e ATOM_DSV41_MOE_FP8_ACTIVATIONS=0 \
   -e ATOM_DSPARK_DISABLE_COMPILE=1 -e ATOM_USE_CUSTOM_ALL_GATHER=0 -e ATOM_FRONTEND_PREFIX_HASH=1 \
   -e ATOM_DP_SESSION_AFFINITY=0 -e MORI_SHMEM_HEAP_SIZE=17179869184 -e PYTHONUNBUFFERED=1 \
   -e TRITON_CACHE_DIR=/root/.cache/atom/triton -e NCCL_DEBUG=WARN -e OFFLOAD_LOAD_WORKERS=1 \
-  -e ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS=20 -e ATOM_PD_EARLY_HANDOFF=1 -e ATOM_ENABLE_PREFILL_DELAYER=0 \
+  -e ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS=20 -e ATOM_PD_EARLY_HANDOFF=0 -e ATOM_ENABLE_PREFILL_DELAYER=0 \
   -e ATOM_DP_IDLE_WHEN_BLOCKED=1 -e ATOM_KV_OFFLOAD=mooncake_store \
-  -e ATOM_KV_OFFLOAD_EXTRA_CONFIG="{\"mooncake_store.local_hostname\":\"$P_HOST\",\"mooncake_store.protocol\":\"rdma\",\"mooncake_store.master\":\"$P_HOST:$STORE_MASTER_PORT\",\"mooncake_store.metadata\":\"http://$P_HOST:$STORE_META_PORT/metadata\",\"mooncake_store.owner_rdma_devices\":\"rdma7\"}" \
+  -e ATOM_KV_OFFLOAD_EXTRA_CONFIG="{\"mooncake_store.local_hostname\":\"$P_HOST\",\"mooncake_store.protocol\":\"rdma\",\"mooncake_store.master\":\"$P_HOST:$STORE_MASTER_PORT\",\"mooncake_store.metadata\":\"http://$P_HOST:$STORE_META_PORT/metadata\",\"mooncake_store.rdma_devices\":\"rdma0,rdma1,rdma2,rdma3\",\"mooncake_store.owner_rdma_devices\":\"rdma7\"}" \
   -e MC_NUM_QP_PER_EP=1 -e MC_MAX_MR_SIZE=1073741824 -e MC_TCP_BIND_ADDRESS=$P_HOST \
-  -e ATOM_PROMPT_IDS_B64=1 -e HIP_VISIBLE_DEVICES=0,1,2,3 -e ATOM_HOST_IP=$P_HOST \
-  -e ATOM_DP_MASTER_PORT=$P_DP_MASTER_PORT -e ATOM_DP_BASE_PORT=$P_DP_BASE_PORT \
+  -e ATOM_PROMPT_IDS_B64=1 -e ATOM_GPU_UUID_ORDER=$GPU_UUID_ORDER -e ROCR_VISIBLE_DEVICES=$P_GPU_UUIDS \
+  -e ATOM_HOST_IP=$P_HOST -e ATOM_DP_MASTER_PORT=$P_DP_MASTER_PORT -e ATOM_DP_BASE_PORT=$P_DP_BASE_PORT \
   $ATOM_IMAGE python3 -m atom.entrypoints.openai_server \
   --model $MODEL --host 0.0.0.0 --trust-remote-code --kv_cache_dtype fp8 --block-size 16 \
   --gpu-memory-utilization 0.9 --max-num-batched-tokens 16384 \
-  --method dspark --num-speculative-tokens 5 --spec-decode-acceptance-length 3.51 \
-  --state-checkpoint-interval-tokens 8192 \
+  --method dspark --num-speculative-tokens 5 --state-checkpoint-interval-tokens 8192 \
+  --spec-decode-acceptance-length 3.51 \
   --server-port $P_PORT -tp 4 --data-parallel-master-ip $P_HOST \
   --data-parallel-master-port $P_DP_MASTER_PORT --data-parallel-base-port $P_DP_BASE_PORT \
   --max-num-seqs 128 \
@@ -1614,7 +1777,41 @@ docker run -d --name atom-P --network=host --ipc=host --ulimit memlock=-1 \
 until [ "$(docker logs atom-P 2>&1 | grep -c 'Mooncake KV registration complete')" -ge 4 ]; do sleep 5; done
 ```
 
-**D (D node).** Check that the D log has no `declined the` lines (every Mono width built). `--max-num-batched-tokens 1024` and `--gpu-memory-utilization 0.65` come after the shared 16384 and 0.9 and win.
+**D (D node).** The [c1](#c1) D command with these three changes:
+`-e ATOM_MONO_POLL_SLEEP_UNITS=16` instead of 4, `--max-num-seqs 64` instead
+of 1, and
+`--cudagraph-capture-sizes '[1,2,4,6,8,10,12,14,16,18,20,22,24,28,32,36,40,44,48,64]'`
+instead of `'[1]'`. As measured, D also had `--torch-profiler-dir` set (the
+profiler endpoint was never triggered).
+
+**Router, ingress, warm-up and client.** As [c1](#c1), with
+`--concurrency 32` and `--output-artifact-dir $OUT/c32`. With 28 rails each
+registering 164 x 2 GiB KV chunks on first use (70-86 s per rail), the rail
+warm-up must finish before the gate; once all 28 rails were ready it passed
+in 18 s.
+
+**Note on TTFT.** TTFT P50 is the same as on the 11-26 stack (192 against
+195 ms), but the tail is longer (P99 5.0 s against 1.3 s). The P side
+changed: no early handoff on this branch (D cannot pull KV while P computes)
+and the #8806 MegaMoE. The tail was not isolated further; at c64 (below)
+the same kind of tail came from a few P stalls.
+
+### c64
+
+**Result.** x = 431.0 tok/s/user (P90 ITL 2.320 ms), y = 43,709 tok/s/GPU (12 GPUs; aiperf / 12 = 43,441). TTFT mean / P50 / P90 / P99 = 728 / 191 / 530 / 18,564 ms. ITL P50 / P90 / P99 = 1.976 / 2.320 / 2.847 ms. 12,350 requests, 0 errors. Window 2026-11-30 14:16:03 - 15:16:33 UTC (3,630 s). D batch per rank 1.25, D step 6.96 ms. Compiles inside the window: D 0. No earlier c64 point exists on this ladder.
+
+**Nodes and GPUs.** As [c32](#c32), but D is DEP8 Mono (MegaMoE, `--max-num-seqs 16` per rank, poll 16, 1 API server) on GPUs 0-7. 12 GPUs.
+
+**Why D DEP8 and not TP8.** A D TP8 Mono run at c64 was stopped after
+8 minutes: 19% of its steps had more than 8 requests (48 rows), the Mono
+limit, and fell back to the standard path; x was about 252. With DEP8 every
+rank holds 1-2 requests, 0% of steps exceed the limit (`V4.1 mono decode on`
+and `mono draft on` on all ranks), and x is 431.
+
+**Mooncake Store, P, router, ingress, warm-up and client.** As [c32](#c32),
+with `--concurrency 64` and `--output-artifact-dir $OUT/c64`.
+
+**D (D node).**
 
 ```bash
 docker run -d --name atom-D --network=host --ipc=host --ulimit memlock=-1 \
@@ -1625,117 +1822,84 @@ docker run -d --name atom-D --network=host --ipc=host --ulimit memlock=-1 \
   -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:ro \
   -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:ro \
   -v $MODEL_VIEW:$MODEL:ro -v $MODEL_WEIGHTS:/model-weights:ro \
-  -v $ATOM_TREE:/app/ATOM \
+  -v $ATOM_TREE_MONO:/app/ATOM \
   -v $CACHE/aiter-jit:/app/aiter-test/aiter/jit -v $CACHE/atom:/root/.cache/atom -v $CACHE/mori:/root/.mori \
-  -v $AITER_FILES/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:/app/aiter-test/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:/app/aiter-test/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/communication_ops_utils.py:/app/aiter-test/aiter/ops/flydsl/kernels/communication_ops_utils.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/gemm1.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/gemm1.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/gemm_util.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/gemm_util.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/mega_moe_config.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/mega_moe_config.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/mega_moe_large_m.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/mega_moe_large_m.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/mega_moe_small_m.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/mega_moe_small_m.py:ro \
-  -v $AITER_FILES/aiter/ops/gemm_op_a8w8.py:/app/aiter-test/aiter/ops/gemm_op_a8w8.py:ro \
-  -v $AITER_FILES/aiter/ops/mhc.py:/app/aiter-test/aiter/ops/mhc.py:ro \
+  -v $AITER_COMMON/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:/app/aiter-test/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:ro \
+  -v $AITER_COMMON/aiter/configs/model_configs/dsv41_bf16_tuned_gemm.csv:/app/aiter-test/aiter/configs/model_configs/dsv41_bf16_tuned_gemm.csv:ro \
+  -v $AITER_COMMON/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:/app/aiter-test/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:ro \
+  -v $AITER_COMMON/aiter/ops/gemm_op_a8w8.py:/app/aiter-test/aiter/ops/gemm_op_a8w8.py:ro \
+  -v $AITER_COMMON/aiter/ops/mhc.py:/app/aiter-test/aiter/ops/mhc.py:ro \
+  -v $AITER_D_MOE/aiter/ops/flydsl/kernels/mega_moe:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe:ro \
+  -v $AITER_D_MOE/aiter/ops/flydsl/kernels/communication_ops_utils.py:/app/aiter-test/aiter/ops/flydsl/kernels/communication_ops_utils.py:ro \
   -e MC_GID_INDEX=1 -e MC_DISABLE_HIP=1 -e MOONCAKE_DISABLE_HIP_DMABUF=1 \
   -e ATOM_MOONCAKE_MATCHED_RAILS=auto -e HSA_ENABLE_IPC_MODE_LEGACY=1 -e NCCL_IB_DISABLE=0 \
   -e ATOM_DISABLE_MMAP=true -e ATOM_MONO_ENABLE=1 -e ATOM_DSV41_MOE_FP8_ACTIVATIONS=0 \
   -e ATOM_DSPARK_DISABLE_COMPILE=1 -e ATOM_USE_CUSTOM_ALL_GATHER=0 -e ATOM_FRONTEND_PREFIX_HASH=1 \
   -e ATOM_DP_SESSION_AFFINITY=0 -e MORI_SHMEM_HEAP_SIZE=17179869184 -e PYTHONUNBUFFERED=1 \
-  -e TRITON_CACHE_DIR=/root/.cache/atom/triton -e NCCL_DEBUG=WARN -e ATOM_DISABLE_MORI_EP=1 \
-  -e ATOM_ENABLE_PREFILL_DELAYER=0 -e ATOM_MONO_POLL_SLEEP_UNITS=16 -e ATOM_PROMPT_IDS_B64=1 \
-  -e MC_NUM_QP_PER_EP=1 -e HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 -e ATOM_HOST_IP=$D_HOST \
+  -e TRITON_CACHE_DIR=/root/.cache/atom/triton -e NCCL_DEBUG=WARN -e ATOM_ENABLE_PREFILL_DELAYER=0 \
+  -e MC_NUM_QP_PER_EP=1 -e ATOM_PROMPT_IDS_B64=1 -e ATOM_MONO_POLL_SLEEP_UNITS=16 \
+  -e HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 -e ATOM_HOST_IP=$D_HOST \
   -e ATOM_DP_MASTER_PORT=$D_DP_MASTER_PORT -e ATOM_DP_BASE_PORT=$D_DP_BASE_PORT \
   $ATOM_IMAGE python3 -m atom.entrypoints.openai_server \
   --model $MODEL --host 0.0.0.0 --trust-remote-code --kv_cache_dtype fp8 --block-size 16 \
   --gpu-memory-utilization 0.9 --max-num-batched-tokens 16384 \
-  --method dspark --num-speculative-tokens 5 --spec-decode-acceptance-length 3.51 \
-  --state-checkpoint-interval-tokens 8192 \
+  --method dspark --num-speculative-tokens 5 --state-checkpoint-interval-tokens 8192 \
+  --spec-decode-acceptance-length 3.51 \
   --server-port $D_PORT -tp 8 --data-parallel-master-ip $D_HOST \
   --data-parallel-master-port $D_DP_MASTER_PORT --data-parallel-base-port $D_DP_BASE_PORT \
-  --max-num-seqs 64 --max-num-batched-tokens 1024 \
+  --max-num-seqs 16 --max-num-batched-tokens 1024 \
   --kv-transfer-config "{\"kv_connector\": \"mooncake\", \"kv_role\": \"kv_consumer\", \"proxy_ip\": \"$D_HOST\", \"handshake_port\": $D_HS_PORT, \"protocol\": \"rdma\"}" \
-  --cudagraph-capture-sizes '[1,2,4,6,8,10,12,14,16,18,20,22,24,28,32,36,40,44,48,64]' \
+  --cudagraph-capture-sizes '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]' \
   --cudagraph-mode FULL --level 3 --disable-uvicorn-access-log \
   --index-cache-dtype fp4 --attn-prefill-chunk-size 16384 --tool-call-parser dsml_v41 \
   --dspark-config '{"confidence_schedule":false}' \
-  --moe-backend standard --all2all-backend none --gpu-memory-utilization 0.65
+  --enable-dp-attention --enable-expert-parallel --moe-backend mega \
+  --all2all-backend high-throughput --dp-load-balance least_requests
 # On the P node: wait for both servers.
 until curl -sf http://$P_HOST:$P_PORT/health && curl -sf http://$D_HOST:$D_PORT/health; do sleep 5; done
 ```
 
-**Router and encoding ingress (P node).** As measured, the ingress was first started without the two `ATOM_FRONT_*` variables, the gate below ran through it, and it was then replaced by the command below, which served the pre-warm and the window.
+As measured, D also had `--torch-profiler-dir` set (never triggered).
 
-```bash
-docker run -d --name atomesh-router --network=host --ipc=host --ulimit nofile=65536:524288 \
-  -v $ATOMESH_BIN:/router/atomesh:ro -v $TOKENIZER_VIEW:$MODEL:ro -v $MODEL_WEIGHTS:/model-weights:ro \
-  -e LD_LIBRARY_PATH=/opt/venv/lib/python3.12/site-packages/_rocm_sdk_devel/lib \
-  $ROUTER_IMAGE /router/atomesh launch --host $P_HOST --pd-disaggregation \
-  --prefill-policy cache_aware --decode-policy cache_aware \
-  --cache-threshold 1.0 --balance-abs-threshold 0 --balance-rel-threshold 1.0 \
-  --atom-pd-rank-mapping-policy none --backend atom --model-path $MODEL \
-  --disable-circuit-breaker --request-timeout-secs 1800 \
-  --port $ROUTER_PORT --prometheus-port $ROUTER_PROM_PORT \
-  --prepare-queue-timeout-ms 1200000 --prepare-timeout-ms 1800000 --prepare-workers 4 \
-  --prepare-queue-capacity 16384 --health-check-timeout-secs 30 --queue-size 16384 \
-  --prefill http://$P_HOST:$P_PORT --decode http://$D_HOST:$D_PORT
-
-docker run -d --name ingress --network=host --ipc=host --ulimit nofile=65536:524288 \
-  -v $INGRESS_SRC:/recipe:ro -v $INGRESS_SRC:/front:ro -v $INGRESS_WORKSPACE:/workspace:ro \
-  -v $INGRESS_DEPS:/deps:ro -v $INGRESS_INDUCTOR:/inductor:ro -v $TOKENIZER_VIEW:$MODEL:ro \
-  -v $FASTOKENS_DEPS:/fastokensdeps:ro -v $MODEL_WEIGHTS:/model-weights:ro \
-  -e PYTHONPATH=/fastokensdeps:/deps:/inductor:/workspace:/recipe:/front -e LD_LIBRARY_PATH=/opt/rocm/lib \
-  -e PATH=/root/.cargo/bin:/usr/local/go/bin:/opt/venv/bin:/opt/rocm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-  -e ATOM_FRONT_IDS_B64=1 -e ATOM_FRONT_SPLICE_BODY=1 \
-  $INGRESS_IMAGE python /front/exact_tokenizer_ingress_multiprocess_candidate.py \
-  --model $MODEL --backend http://$P_HOST:$ROUTER_PORT --host $P_HOST --port $INGRESS_PORT \
-  --processes 4 --workers 16 --queued 8192 --max-connections 8192 \
-  --max-keepalive-connections 2048 --timeout-keep-alive 600 --request-timeout 7200
-until curl -sf http://$P_HOST:$INGRESS_PORT/health; do sleep 5; done
-```
-
-**Warm-up.**
-
-```bash
-python3 $SCRIPTS/gate.py http://$P_HOST:$INGRESS_PORT 4p8d_tp8s1-poll4   # startup gate: 32 parallel + 8 serial
-```
-
-As measured, c32 ran on the stack brought up for c16, directly after the c16,
-c8 and c2 windows, without restarting anything and without another pre-warm.
-D compiled 4 shapes inside the window (the first time D ran batches above 2
-per step); minutes 4-5 of the window have a mean TTFT of 3.2 s and 1.0 s
-(single requests up to 18.6 s), the other minutes stay at 0.1-0.7 s.
-
-**AgentX client.**
-
-```bash
-# Inside the AgentX client container ($AIPERF_IMAGE, --network=host, ulimit nofile 65536:524288,
-# the tokenizer view mounted read-only at $MODEL), started on the P node.
-export AIPERF_TIMING_CANCEL_DRAIN_TIMEOUT=300 AIPERF_HTTP_TCP_USER_TIMEOUT=900000 \
-  AIPERF_DATASET_WEKA_LIVE_ASSISTANT_RESPONSES=0 AIPERF_DATASET_CONFIGURATION_TIMEOUT=1800 \
-  AIPERF_SERVICE_PROFILE_CONFIGURE_TIMEOUT=1800 \
-  AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true \
-  AIPERF_HTTP_X_SESSION_ID_FROM_CORRELATION_ID=true \
-  TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=4 \
-  AIPERF_DATASET_MMAP_CACHE_DIR=$CLIENT_CACHE/dataset_mmap XDG_CACHE_HOME=$CLIENT_CACHE \
-  HF_HUB_CACHE=$CLIENT_HF/hub HF_DATASETS_CACHE=$CLIENT_CACHE/datasets
-aiperf profile --scenario inferencex-agentx-mvp --url http://$P_HOST:$INGRESS_PORT \
-  --endpoint /v1/chat/completions --endpoint-type chat --streaming \
-  --model $MODEL --tokenizer $MODEL --tokenizer-trust-remote-code \
-  --concurrency 32 --benchmark-duration 3600 \
-  --extra-inputs '{"temperature":1,"ignore_eos":true}' --stats-interval 30 --random-seed 42 \
-  --failed-request-threshold 0.1 --trajectory-start-min-ratio 0.25 --trajectory-start-max-ratio 0.75 \
-  --warmup-requests-per-lane 10 --trace-idle-gap-cap-seconds 300 --agentic-warmup-grace-period 1800 \
-  --use-server-token-count --no-gpu-telemetry --num-dataset-entries 393 --slice-duration 1.0 \
-  --public-dataset semianalysis_cc_traces_weka_062126 \
-  --output-artifact-dir $OUT/c32 --no-server-metrics
-```
+**Note on TTFT.** 133 requests (1.1%) had TTFT above 10 s, in four bursts;
+in each, all four P ranks stopped scheduling prefills for up to about 50 s
+while one rank finished a step, and D idled. Without those requests the TTFT
+mean is 281 ms. The stall is on P and was not fixed in this tree.
 
 ### c256
 
-**Result.** x = 257.7 tok/s/user, y = 151,919 tok/s/GPU (total 1,823,027 tok/s over 12 GPUs, output 12,199 tok/s; span of the records 3,623.7 s). TTFT mean / P50 / P90 / P99 = 407 / 323 / 666 / 1,942 ms. ITL mean / P50 / P90 / P99 = 3.696 / 3.713 / 3.880 / 4.443 ms. 43,463 requests, 0 errors. Window 2026-11-25 20:01:55 - 21:07:25 UTC (3,930 s). Compiles inside the window: P 0, D 0. D batch per rank 5.67.
+**Result (latest stack).** x = 265.8 tok/s/user (P90 ITL 3.763 ms), y = 152,884 tok/s/GPU (total 1,834,607 tok/s over 12 GPUs, record span 3,624 s; aiperf `total_token_throughput` / 12 = 140,984). TTFT mean / P50 / P90 / P99 = 314 / 237 / 504 / 1,536 ms. ITL mean / P50 / P90 / P99 = 3.573 / 3.592 / 3.763 / 4.226 ms. 43,654 requests, 0 errors. aiperf window 2026-12-02 10:12:41 - 11:18:11 UTC (3,930 s including the cancel-drain). Compiles inside the window: P0, P1, D 0. D batch per rank 5.5, D step 12.72 ms. No Store `-800`. Against the 11-26 c256 point (257.7 / 151,919, below): x +3.1%, y +0.6%, TTFT mean 314 ms against 407 ms (-23%).
 
-**Nodes and GPUs.** P node `g15`: P (DEP4) on GPUs 0-3, plus the Mooncake Store, router, ingress and AgentX client. D node `g20`: D (DEP8 MegaMoE, `--max-num-seqs 128`, 1 API server) on GPUs 0-7. Mooncake Store 256 GiB. 12 GPUs. Ports as defined above (base 30400). Driver segment name: `4p8d_dep8`.
+At 5.5 requests per D rank the latest stack's D changes (large MegaMoE route
+in graphs, #4064) have little to work on: D's step went from about 12.9 ms to
+12.72 ms. Both P instances were nearly idle (about 0.23 of measured prefill
+capacity, 0.2 requests waiting on average). Which change accounts for the
+lower TTFT was not separated.
+
+**Layout.** 2P1D: P0 DEP2 (GPUs 0-1, Store NICs `rdma0,rdma1`) + P1 DEP2
+(GPUs 2-3, `rdma2,rdma3`) on the P node, D DEP8 on the D node, 12 GPUs. Store
+256 GiB (four 64 GiB owners on `rdma4`-`rdma7`, `OWNER_GIB=64`) on the **P
+node**, not on a dedicated host: run the
+[Latest-stack setup](#latest-stack-setup-c512-c2048) Store commands on the P
+node with `STORE_HOST=$P_HOST`. The router, ingress and AgentX client ran on
+the D node (bind them to `$D_HOST`; the router's `--prefill` URLs still point
+at the P node). D is the latest-stack D command **without**
+`--api-server-count 4` (one API server). Everything else is as
+[c512](#c512).
+
+```bash
+STORE_HOST=$P_HOST   # then the Store commands of Latest-stack setup on the P node, with OWNER_GIB=64
+start_p 0 2 1-2 rdma0,rdma1 32 $AITER_P_DEP2 AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1
+start_p 1 2 3-4 rdma2,rdma3 32 $AITER_P_DEP2 AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1
+wait_p 0 2; wait_p 1 2
+# then D (D node, one API server), start_router 2, the ingress, the warm-up and the client with --concurrency 256
+```
+
+**11-26 c256 point (superseded).** The commands below are the 11-26 stack's
+c256 point (P DEP4 + D DEP8). They are kept because other sections reuse its
+ingress and client commands. Result: x = 257.7 tok/s/user, y = 151,919 tok/s/GPU (total 1,823,027 tok/s over 12 GPUs, output 12,199 tok/s; span of the records 3,623.7 s). TTFT mean / P50 / P90 / P99 = 407 / 323 / 666 / 1,942 ms. ITL mean / P50 / P90 / P99 = 3.696 / 3.713 / 3.880 / 4.443 ms. P90 E2E interactivity 133.3. 43,463 requests, 0 errors. Window 2026-11-25 20:01:55 - 21:07:25 UTC (3,930 s). Compiles inside the window: P 0, D 0. D batch per rank 5.67.
+
+**Nodes and GPUs (11-26 point).** P node: P (DEP4) on GPUs 0-3, plus the Mooncake Store, router, ingress and AgentX client. D node: D (DEP8 MegaMoE, `--max-num-seqs 128`, 1 API server) on GPUs 0-7. Mooncake Store 256 GiB. 12 GPUs. Ports as defined above (base 30400). Driver segment name: `4p8d_dep8`.
 
 **Mooncake Store.**
 
@@ -1951,107 +2115,160 @@ aiperf profile --scenario inferencex-agentx-mvp --url http://$P_HOST:$INGRESS_PO
   --output-artifact-dir $OUT/c256 --no-server-metrics
 ```
 
-### c512
+### Latest-stack setup (c512-c2048)
 
-**Result.** x = 203.6 tok/s/user, y = 273,135 tok/s/GPU (total 3,277,621 tok/s over 12 GPUs, output 23,403 tok/s; span of the records 3,626.8 s). TTFT mean / P50 / P90 / P99 = 1,170 / 689 / 2,110 / 9,448 ms. ITL mean / P50 / P90 / P99 = 4.588 / 4.604 / 4.913 / 5.639 ms. 81,508 requests, 0 errors. Window 2026-11-26 02:59:44 - 04:05:14 UTC (3,930 s). Compiles inside the window: P 0, D 1. D batch per rank 13.42.
+These four points share the commands below; each point's section gives only
+its layout, Store size and the calls. The stack is described in
+[Latest stack (c512-c2048)](#latest-stack-c512-c2048). Every P instance of a
+point runs on one P node (which also runs the router, ingress and AgentX
+client), D DEP8 on a D node, and the Store on a third, dedicated host. The
+c256 point differs in placement (Store on the P node; router, ingress and
+client on the D node; see [c256](#c256)).
 
-**Nodes and GPUs.** P node `g41`: P (DEP4) on GPUs 0-3, plus the Mooncake Store, router, ingress and AgentX client. D node `g12`: D (DEP8 MegaMoE, `--max-num-seqs 128`, 4 API servers) on GPUs 0-7. Mooncake Store 256 GiB. 12 GPUs. Measured with ports +1000 (base 31400). Driver segment name: `4p8d_dep8`.
-
-**Mooncake Store.**
+Variables, in addition to [Setup](#setup-once-per-node-pair) (the Setup port
+constants are not used here; these points use a port base per node):
 
 ```bash
-# On the P node. Owner NIC rdma7, capacity 256 GiB.
-for m in master owner; do
-  mkdir -p $STORE_DIR/$m
-  for f in master.py owner.py store_collapse.c boot.py; do
-    sed -e "s/OWNER_NIC/rdma7/g; s/OWNER_IP/$P_HOST/g; s/OWNER_HOST/p-node/g; s/CAPACITY_GIB/256/g" \
+STORE_HOST=<IP of the dedicated Store host>
+ATOM_TREE_LATEST=<ATOM tree, see Latest stack: de7d8ec1c + #3952 + #3741 + MegaMoE quant switch + L3 + #4064>
+DIAG_PATCH_LATEST=<dir with numa_utils.py and mooncake_connector.py: the UUID-selection patch built on $ATOM_TREE_LATEST>
+AITER_COMMON=<aiter overlay with the five non-MoE files>
+AITER_D_MOE=<aiter checkout at main 4122ef51>
+AITER_P_DEP2=<aiter overlay: 4122ef51 + #8946@1c18a6bec + bnt0ep1 + R16 + #8975@1b8a09253>
+AITER_P_DEP4=<aiter overlay: #8985@f45e1fb3b + R16 (EP4) + A4W4 T8985 switch + #8975@1b8a09253>
+BASE=26000                       # P instance i: server BASE+100*(i+1), DP master +2, DP base +10, handshake +20
+D_PORT=26100 ROUTER_PORT=26030 ROUTER_PROM_PORT=26031 INGRESS_PORT=26040
+STORE_MASTER_PORT=20070 STORE_META_PORT=20071 STORE_METRICS_PORT=20072   # on $STORE_HOST
+# On the P node: GPU UUIDs in index order, as the driver computed them.
+GPU_UUID_ORDER=$(python3 -c "import subprocess,re; o=subprocess.check_output(['rocm-smi','--showuniqueid']).decode(); u={int(m.group(1)):'GPU-%016x'%int(m.group(2),16) for m in re.finditer(r'GPU\[(\d+)\]\s*:\s*Unique ID: 0x([0-9a-f]+)',o)}; print(','.join(u[i] for i in sorted(u)))")
+```
+
+**Mooncake Store (Store host).** A master and four owners, one per NIC
+`rdma4`-`rdma7`, all with `MC_RDMA_NOTIFY_ENABLED=0`, using the templates of
+[Setup](#setup-once-per-node-pair). `OWNER_GIB` is 64 at c256 and c512 and
+512 at c768, c1280 and c2048.
+
+```bash
+OWNER_GIB=512
+mkdir -p $STORE_DIR/master
+for f in master.py; do
+  sed -e "s/OWNER_IP/$STORE_HOST/g; s/HPORT/$STORE_META_PORT/g; s/MPORT/$STORE_MASTER_PORT/g; s/XPORT/$STORE_METRICS_PORT/g" \
+      $STORE_DIR/tpl/$f > $STORE_DIR/master/$f
+done
+for nic in rdma4 rdma5 rdma6 rdma7; do
+  mkdir -p $STORE_DIR/owner-$nic
+  for f in owner.py store_collapse.c boot.py; do
+    sed -e "s/OWNER_NIC/$nic/g; s/OWNER_IP/$STORE_HOST/g; s/OWNER_HOST/store-$nic/g; s/CAPACITY_GIB/$OWNER_GIB/g" \
         -e "s/PROTO/rdma/g; s/HPORT/$STORE_META_PORT/g; s/MPORT/$STORE_MASTER_PORT/g; s/XPORT/$STORE_METRICS_PORT/g" \
-        $STORE_DIR/tpl/$f > $STORE_DIR/$m/$f
+        $STORE_DIR/tpl/$f > $STORE_DIR/owner-$nic/$f
   done
 done
-
-docker run -d --name store-master --network=host --ipc=host --ulimit memlock=-1 \
-  --ulimit nofile=65536:524288 --cap-add=IPC_LOCK --security-opt=seccomp=unconfined \
-  --device /dev/infiniband -v /etc/libibverbs.d:/etc/libibverbs.d:ro \
-  -v /usr/lib/x86_64-linux-gnu/libibverbs.so.1.14.39.0:/usr/lib/x86_64-linux-gnu/libibverbs.so.1:ro \
-  -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:ro \
-  -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:ro \
-  -v $STORE_DIR/master:/side \
-  -e PYTHONUNBUFFERED=1 -e MC_GID_INDEX=1 -e MC_DISABLE_HIP=1 -e MC_NUM_QP_PER_EP=1 \
-  -e MC_MAX_MR_SIZE=1073741824 -e MC_ENABLE_PARALLEL_REG_MR=0 -e MC_MAX_CONCURRENT_REG_MR=1 \
-  -e MOONCAKE_DISABLE_HIP_DMABUF=1 \
-  --entrypoint python3 $ATOM_IMAGE -u /side/master.py
-sleep 6
-docker run -d --name store-owner --network=host --ipc=host --ulimit memlock=-1 \
-  --ulimit nofile=65536:524288 --cap-add=IPC_LOCK --security-opt=seccomp=unconfined \
-  --device /dev/infiniband -v /etc/libibverbs.d:/etc/libibverbs.d:ro \
-  -v /usr/lib/x86_64-linux-gnu/libibverbs.so.1.14.39.0:/usr/lib/x86_64-linux-gnu/libibverbs.so.1:ro \
-  -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:ro \
-  -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:ro \
-  -v $STORE_DIR/owner:/side \
-  -e PYTHONUNBUFFERED=1 -e MC_GID_INDEX=1 -e MC_DISABLE_HIP=1 -e MC_NUM_QP_PER_EP=1 \
-  -e MC_MAX_MR_SIZE=1073741824 -e MC_ENABLE_PARALLEL_REG_MR=0 -e MC_MAX_CONCURRENT_REG_MR=1 \
-  -e MOONCAKE_DISABLE_HIP_DMABUF=1 \
-  --entrypoint python3 $ATOM_IMAGE -u /side/boot.py
-# Wait until all 256 x 1 GiB segments are mounted and the put/get check passed.
-until [ -f $STORE_DIR/owner/ready.json ]; do sleep 5; done; cat $STORE_DIR/owner/ready.json
+store_run() {  # store_run NAME SIDE_DIR SCRIPT
+  docker run -d --name $1 --network=host --ipc=host --ulimit memlock=-1 \
+    --ulimit nofile=65536:524288 --cap-add=IPC_LOCK --security-opt=seccomp=unconfined \
+    --device /dev/infiniband -v /etc/libibverbs.d:/etc/libibverbs.d:ro \
+    -v /usr/lib/x86_64-linux-gnu/libibverbs.so.1.14.39.0:/usr/lib/x86_64-linux-gnu/libibverbs.so.1:ro \
+    -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:ro \
+    -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:ro \
+    -v $2:/side \
+    -e PYTHONUNBUFFERED=1 -e MC_GID_INDEX=1 -e MC_DISABLE_HIP=1 -e MC_NUM_QP_PER_EP=1 \
+    -e MC_MAX_MR_SIZE=1073741824 -e MC_ENABLE_PARALLEL_REG_MR=0 -e MC_MAX_CONCURRENT_REG_MR=1 \
+    -e MOONCAKE_DISABLE_HIP_DMABUF=1 -e MC_RDMA_NOTIFY_ENABLED=0 \
+    --entrypoint python3 $ATOM_IMAGE -u /side/$3
+}
+store_run store-master $STORE_DIR/master master.py; sleep 6
+for nic in rdma4 rdma5 rdma6 rdma7; do store_run store-owner-$nic $STORE_DIR/owner-$nic boot.py; sleep 3; done
+# Wait until every owner has mounted all of its segments and passed the put/get check.
+for nic in rdma4 rdma5 rdma6 rdma7; do until [ -f $STORE_DIR/owner-$nic/ready.json ]; do sleep 10; done; done
 ```
 
-**P (P node).** Start after the Store is ready, then wait for the four KV registrations.
+On a host with a large page cache the THP collapse of a 1 GiB segment can
+fail with `errno=12`; the measured owners retried a failed segment (up to
+120 times, 15 s apart) instead of exiting. Do not start the client before
+every owner is ready: at c768 the owners were still mounting memory when the
+client started, and that run is the one with the Store `-800` errors.
+
+**P instance (P node).** `start_p I TP GPUS NICS R AITER_P TUNE_ENV`: instance
+index `I` (0-based), `-tp TP`, physical GPU indices `GPUS` (for example
+`1-2` for GPUs 0-1, in `cut -f` form), Store NICs `NICS`,
+`num_redundant_experts` `R`, the P aiter overlay and its tuning variable.
+Start every instance, then wait for each one's KV registrations.
 
 ```bash
-docker run -d --name atom-P --network=host --ipc=host --ulimit memlock=-1 \
-  --ulimit nofile=65536:524288 --cap-add=IPC_LOCK --security-opt=seccomp=unconfined \
-  --device /dev/kfd --device /dev/dri --group-add video --group-add render \
-  --device /dev/infiniband -v /etc/libibverbs.d:/etc/libibverbs.d:ro \
-  -v /usr/lib/x86_64-linux-gnu/libibverbs.so.1.14.39.0:/usr/lib/x86_64-linux-gnu/libibverbs.so.1:ro \
-  -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:ro \
-  -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:ro \
-  -v $MODEL_VIEW:$MODEL:ro -v $MODEL_WEIGHTS:/model-weights:ro \
-  -v $ATOM_TREE:/app/ATOM \
-  -v $CACHE/aiter-jit:/app/aiter-test/aiter/jit -v $CACHE/atom:/root/.cache/atom -v $CACHE/mori:/root/.mori \
-  -v $AITER_FILES/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:/app/aiter-test/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:/app/aiter-test/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/communication_ops_utils.py:/app/aiter-test/aiter/ops/flydsl/kernels/communication_ops_utils.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/gemm1.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/gemm1.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/gemm_util.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/gemm_util.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/mega_moe_config.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/mega_moe_config.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/mega_moe_large_m.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/mega_moe_large_m.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/mega_moe_small_m.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/mega_moe_small_m.py:ro \
-  -v $AITER_FILES/aiter/ops/gemm_op_a8w8.py:/app/aiter-test/aiter/ops/gemm_op_a8w8.py:ro \
-  -v $AITER_FILES/aiter/ops/mhc.py:/app/aiter-test/aiter/ops/mhc.py:ro \
-  -e MC_GID_INDEX=1 -e MC_DISABLE_HIP=1 -e MOONCAKE_DISABLE_HIP_DMABUF=1 \
-  -e ATOM_MOONCAKE_MATCHED_RAILS=auto -e HSA_ENABLE_IPC_MODE_LEGACY=1 -e NCCL_IB_DISABLE=0 \
-  -e ATOM_DISABLE_MMAP=true -e ATOM_MONO_ENABLE=1 -e ATOM_DSV41_MOE_FP8_ACTIVATIONS=0 \
-  -e ATOM_DSPARK_DISABLE_COMPILE=1 -e ATOM_USE_CUSTOM_ALL_GATHER=0 -e ATOM_FRONTEND_PREFIX_HASH=1 \
-  -e ATOM_DP_SESSION_AFFINITY=0 -e MORI_SHMEM_HEAP_SIZE=17179869184 -e PYTHONUNBUFFERED=1 \
-  -e TRITON_CACHE_DIR=/root/.cache/atom/triton -e NCCL_DEBUG=WARN -e OFFLOAD_LOAD_WORKERS=1 \
-  -e ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS=20 -e ATOM_PD_EARLY_HANDOFF=1 -e ATOM_ENABLE_PREFILL_DELAYER=0 \
-  -e ATOM_DP_IDLE_WHEN_BLOCKED=1 -e ATOM_KV_OFFLOAD=mooncake_store \
-  -e ATOM_KV_OFFLOAD_EXTRA_CONFIG="{\"mooncake_store.local_hostname\":\"$P_HOST\",\"mooncake_store.protocol\":\"rdma\",\"mooncake_store.master\":\"$P_HOST:$STORE_MASTER_PORT\",\"mooncake_store.metadata\":\"http://$P_HOST:$STORE_META_PORT/metadata\",\"mooncake_store.owner_rdma_devices\":\"rdma7\"}" \
-  -e MC_NUM_QP_PER_EP=1 -e MC_MAX_MR_SIZE=1073741824 -e MC_TCP_BIND_ADDRESS=$P_HOST \
-  -e ATOM_PROMPT_IDS_B64=1 -e HIP_VISIBLE_DEVICES=0,1,2,3 -e ATOM_HOST_IP=$P_HOST \
-  -e ATOM_DP_MASTER_PORT=$P_DP_MASTER_PORT -e ATOM_DP_BASE_PORT=$P_DP_BASE_PORT \
-  $ATOM_IMAGE python3 -m atom.entrypoints.openai_server \
-  --model $MODEL --host 0.0.0.0 --trust-remote-code --kv_cache_dtype fp8 --block-size 16 \
-  --gpu-memory-utilization 0.9 --max-num-batched-tokens 16384 \
-  --method dspark --num-speculative-tokens 5 --spec-decode-acceptance-length 3.51 \
-  --state-checkpoint-interval-tokens 8192 \
-  --server-port $P_PORT -tp 4 --data-parallel-master-ip $P_HOST \
-  --data-parallel-master-port $P_DP_MASTER_PORT --data-parallel-base-port $P_DP_BASE_PORT \
-  --max-num-seqs 128 \
-  --kv-transfer-config "{\"kv_connector\": \"mooncake\", \"kv_role\": \"kv_producer\", \"proxy_ip\": \"$P_HOST\", \"handshake_port\": $P_HS_PORT, \"protocol\": \"rdma\"}" \
-  --cudagraph-capture-sizes '[1,2,4,8,16,24,32,48,64,96,128]' \
-  --cudagraph-mode FULL --level 3 --disable-uvicorn-access-log \
-  --index-cache-dtype fp4 --attn-prefill-chunk-size 16384 --tool-call-parser dsml_v41 \
-  --dspark-config '{"confidence_schedule":false}' \
-  --enable-dp-attention --enable-expert-parallel --moe-backend mega \
-  --all2all-backend high-throughput --dp-load-balance share_cache \
-  --long-prefill-token-threshold 8192
-until [ "$(docker logs atom-P 2>&1 | grep -c 'Mooncake KV registration complete')" -ge 4 ]; do sleep 5; done
+start_p() {
+  local I=$1 TP=$2 GPUS=$3 NICS=$4 R=$5 AP=$6 TUNE=$7
+  local PORT=$((BASE + 100 * (I + 1)))
+  docker run -d --name atom-P$I --network=host --ipc=host --ulimit memlock=-1 \
+    --ulimit nofile=65536:524288 --cap-add=IPC_LOCK --security-opt=seccomp=unconfined \
+    --device /dev/kfd --device /dev/dri --group-add video --group-add render \
+    --device /dev/infiniband -v /etc/libibverbs.d:/etc/libibverbs.d:ro \
+    -v /usr/lib/x86_64-linux-gnu/libibverbs.so.1.14.39.0:/usr/lib/x86_64-linux-gnu/libibverbs.so.1:ro \
+    -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:ro \
+    -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:ro \
+    -v $MODEL_VIEW:$MODEL:ro -v $MODEL_WEIGHTS:/model-weights:ro \
+    -v $ATOM_TREE_LATEST:/app/ATOM \
+    -v $CACHE/aiter-jit:/app/aiter-test/aiter/jit -v $CACHE/atom:/root/.cache/atom -v $CACHE/mori:/root/.mori \
+    -v $AITER_COMMON/aiter/configs/model_configs/dsv41_bf16_tuned_gemm.csv:/app/aiter-test/aiter/configs/model_configs/dsv41_bf16_tuned_gemm.csv:ro \
+    -v $AITER_COMMON/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:/app/aiter-test/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:ro \
+    -v $AITER_COMMON/aiter/ops/gemm_op_a8w8.py:/app/aiter-test/aiter/ops/gemm_op_a8w8.py:ro \
+    -v $AITER_COMMON/aiter/ops/mhc.py:/app/aiter-test/aiter/ops/mhc.py:ro \
+    -v $AP/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:/app/aiter-test/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:ro \
+    -v $AP/aiter/configs/model_configs/dsv4_batched_gemm_a8w8_blockscale_mxscale_bpreshuffle_tuned.csv:/app/aiter-test/aiter/configs/model_configs/dsv4_batched_gemm_a8w8_blockscale_mxscale_bpreshuffle_tuned.csv:ro \
+    -v $AP/aiter/ops/batched_gemm_op_a8w8.py:/app/aiter-test/aiter/ops/batched_gemm_op_a8w8.py:ro \
+    -v $AP/aiter/ops/flydsl/batched_gemm_a8w8_gfx950.py:/app/aiter-test/aiter/ops/flydsl/batched_gemm_a8w8_gfx950.py:ro \
+    -v $AP/aiter/ops/flydsl/gemm_a8w8_mxfp8_4wave.py:/app/aiter-test/aiter/ops/flydsl/gemm_a8w8_mxfp8_4wave.py:ro \
+    -v $AP/aiter/ops/flydsl/gemm_tune/flydsl_gemm_mxscale_preshuffle_common.py:/app/aiter-test/aiter/ops/flydsl/gemm_tune/flydsl_gemm_mxscale_preshuffle_common.py:ro \
+    -v $AP/aiter/ops/flydsl/kernels/communication_ops_utils.py:/app/aiter-test/aiter/ops/flydsl/kernels/communication_ops_utils.py:ro \
+    -v $AP/aiter/ops/flydsl/kernels/gemm/mxscale_preshuffle.py:/app/aiter-test/aiter/ops/flydsl/kernels/gemm/mxscale_preshuffle.py:ro \
+    -v $AP/aiter/ops/flydsl/kernels/mega_moe:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe:ro \
+    -v $AP/aiter/ops/flydsl/kernels/mxfp8_gemm_4wave.py:/app/aiter-test/aiter/ops/flydsl/kernels/mxfp8_gemm_4wave.py:ro \
+    -v $AP/aiter/ops/flydsl/kernels/mxfp8_scale_shuffle_triton.py:/app/aiter-test/aiter/ops/flydsl/kernels/mxfp8_scale_shuffle_triton.py:ro \
+    -v $AP/aiter/ops/flydsl/mxscale_preshuffle_kernels.py:/app/aiter-test/aiter/ops/flydsl/mxscale_preshuffle_kernels.py:ro \
+    -v $DIAG_PATCH_LATEST/mooncake_connector.py:/app/ATOM/atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py:ro \
+    -v $DIAG_PATCH_LATEST/numa_utils.py:/app/ATOM/atom/utils/numa_utils.py:ro \
+    -e MC_GID_INDEX=1 -e MC_DISABLE_HIP=1 -e MOONCAKE_DISABLE_HIP_DMABUF=1 \
+    -e ATOM_MOONCAKE_MATCHED_RAILS=auto -e HSA_ENABLE_IPC_MODE_LEGACY=1 -e NCCL_IB_DISABLE=0 \
+    -e ATOM_DISABLE_MMAP=true -e ATOM_MONO_ENABLE=1 -e ATOM_DSV41_MOE_FP8_ACTIVATIONS=0 \
+    -e ATOM_DSPARK_DISABLE_COMPILE=1 -e ATOM_USE_CUSTOM_ALL_GATHER=0 -e ATOM_FRONTEND_PREFIX_HASH=1 \
+    -e ATOM_DP_SESSION_AFFINITY=0 -e MORI_SHMEM_HEAP_SIZE=17179869184 -e PYTHONUNBUFFERED=1 \
+    -e TRITON_CACHE_DIR=/root/.cache/atom/triton -e NCCL_DEBUG=WARN -e OFFLOAD_LOAD_WORKERS=1 \
+    -e ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS=20 -e ATOM_PD_EARLY_HANDOFF=0 -e ATOM_ENABLE_PREFILL_DELAYER=0 \
+    -e ATOM_DP_IDLE_WHEN_BLOCKED=1 -e ATOM_KV_OFFLOAD=mooncake_store \
+    -e ATOM_KV_OFFLOAD_EXTRA_CONFIG="{\"mooncake_store.local_hostname\":\"$P_HOST\",\"mooncake_store.protocol\":\"rdma\",\"mooncake_store.master\":\"$STORE_HOST:$STORE_MASTER_PORT\",\"mooncake_store.metadata\":\"http://$STORE_HOST:$STORE_META_PORT/metadata\",\"mooncake_store.rdma_devices\":\"$NICS\"}" \
+    -e MC_NUM_QP_PER_EP=1 -e MC_MAX_MR_SIZE=1073741824 -e MC_TCP_BIND_ADDRESS=$P_HOST \
+    -e ATOM_PROMPT_IDS_B64=1 -e MC_TRANSFER_TIMEOUT=300 -e ATOM_EPLB_MAX_REBALANCES=1 \
+    -e ATOM_MEGA_MOE_QUANT=a4w4 -e AITER_MEGA_EP2_REDUNDANT=1 -e $TUNE -e MC_RDMA_NOTIFY_ENABLED=0 \
+    -e ATOM_GPU_UUID_ORDER=$GPU_UUID_ORDER -e ROCR_VISIBLE_DEVICES=$(echo $GPU_UUID_ORDER | cut -d, -f$GPUS) \
+    -e ATOM_HOST_IP=$P_HOST -e ATOM_DP_MASTER_PORT=$((PORT + 2)) -e ATOM_DP_BASE_PORT=$((PORT + 10)) \
+    $ATOM_IMAGE python3 -m atom.entrypoints.openai_server \
+    --model $MODEL --host 0.0.0.0 --trust-remote-code --kv_cache_dtype fp8 --block-size 16 \
+    --gpu-memory-utilization 0.9 --max-num-batched-tokens 16384 \
+    --method dspark --num-speculative-tokens 5 --state-checkpoint-interval-tokens 8192 \
+    --spec-decode-acceptance-length 3.51 \
+    --server-port $PORT -tp $TP --data-parallel-master-ip $P_HOST \
+    --data-parallel-master-port $((PORT + 2)) --data-parallel-base-port $((PORT + 10)) \
+    --max-num-seqs 128 \
+    --kv-transfer-config "{\"kv_connector\": \"mooncake\", \"kv_role\": \"kv_producer\", \"proxy_ip\": \"$P_HOST\", \"handshake_port\": $((PORT + 20)), \"protocol\": \"rdma\"}" \
+    --cudagraph-capture-sizes '[1,2,4,8,16,24,32,48,64,96,128]' \
+    --cudagraph-mode FULL --level 3 --disable-uvicorn-access-log \
+    --index-cache-dtype fp4 --attn-prefill-chunk-size 16384 --tool-call-parser dsml_v41 \
+    --dspark-config '{"confidence_schedule":false}' \
+    --enable-dp-attention --enable-expert-parallel --moe-backend mega \
+    --all2all-backend high-throughput --dp-load-balance share_cache \
+    --long-prefill-token-threshold 8192 \
+    --enable-eplb --eplb-config "{\"load_window_size\":128,\"rebalance_interval\":4096,\"num_redundant_experts\":$R}"
+}
+wait_p() {  # wait_p I TP: one 'Mooncake KV registration complete' line per rank
+  until [ "$(docker logs atom-P$1 2>&1 | grep -c 'Mooncake KV registration complete')" -ge $2 ]; do sleep 5; done
+}
 ```
 
-**D (D node).** Expected D startup lines: `[MEGA-CAPACITY] built capacity=1024, ep=8, experts/rank=48` and no `Shared expert fusion: mode=LOCAL_REPLICA`. `--max-num-batched-tokens 1024` comes after the shared 16384 and wins.
+Expected P startup lines: `EPLB runtime initialized: ... num_physical=416 ep_size=2`
+(DEP2) and `MegaMoEV2 ... large-input route`.
+
+**D (D node).** Identical at every latest-stack point. Expected D startup
+lines: `[MEGA-CAPACITY] built capacity=1024, ep=8, experts/rank=48`, all 81
+graphs captured, and no EPLB.
 
 ```bash
 docker run -d --name atom-D --network=host --ipc=host --ulimit memlock=-1 \
@@ -2062,360 +2279,188 @@ docker run -d --name atom-D --network=host --ipc=host --ulimit memlock=-1 \
   -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:ro \
   -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:ro \
   -v $MODEL_VIEW:$MODEL:ro -v $MODEL_WEIGHTS:/model-weights:ro \
-  -v $ATOM_TREE:/app/ATOM \
+  -v $ATOM_TREE_LATEST:/app/ATOM \
   -v $CACHE/aiter-jit:/app/aiter-test/aiter/jit -v $CACHE/atom:/root/.cache/atom -v $CACHE/mori:/root/.mori \
-  -v $AITER_FILES/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:/app/aiter-test/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:/app/aiter-test/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/communication_ops_utils.py:/app/aiter-test/aiter/ops/flydsl/kernels/communication_ops_utils.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/gemm1.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/gemm1.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/gemm_util.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/gemm_util.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/mega_moe_config.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/mega_moe_config.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/mega_moe_large_m.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/mega_moe_large_m.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/mega_moe_small_m.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/mega_moe_small_m.py:ro \
-  -v $AITER_FILES/aiter/ops/gemm_op_a8w8.py:/app/aiter-test/aiter/ops/gemm_op_a8w8.py:ro \
-  -v $AITER_FILES/aiter/ops/mhc.py:/app/aiter-test/aiter/ops/mhc.py:ro \
+  -v $AITER_COMMON/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:/app/aiter-test/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:ro \
+  -v $AITER_COMMON/aiter/configs/model_configs/dsv41_bf16_tuned_gemm.csv:/app/aiter-test/aiter/configs/model_configs/dsv41_bf16_tuned_gemm.csv:ro \
+  -v $AITER_COMMON/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:/app/aiter-test/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:ro \
+  -v $AITER_COMMON/aiter/ops/gemm_op_a8w8.py:/app/aiter-test/aiter/ops/gemm_op_a8w8.py:ro \
+  -v $AITER_COMMON/aiter/ops/mhc.py:/app/aiter-test/aiter/ops/mhc.py:ro \
+  -v $AITER_D_MOE/aiter/ops/flydsl/kernels/mega_moe:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe:ro \
+  -v $AITER_D_MOE/aiter/ops/flydsl/kernels/communication_ops_utils.py:/app/aiter-test/aiter/ops/flydsl/kernels/communication_ops_utils.py:ro \
+  -v $DIAG_PATCH_LATEST/mooncake_connector.py:/app/ATOM/atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py:ro \
+  -v $DIAG_PATCH_LATEST/numa_utils.py:/app/ATOM/atom/utils/numa_utils.py:ro \
   -e MC_GID_INDEX=1 -e MC_DISABLE_HIP=1 -e MOONCAKE_DISABLE_HIP_DMABUF=1 \
   -e ATOM_MOONCAKE_MATCHED_RAILS=auto -e HSA_ENABLE_IPC_MODE_LEGACY=1 -e NCCL_IB_DISABLE=0 \
   -e ATOM_DISABLE_MMAP=true -e ATOM_MONO_ENABLE=1 -e ATOM_DSV41_MOE_FP8_ACTIVATIONS=0 \
   -e ATOM_DSPARK_DISABLE_COMPILE=1 -e ATOM_USE_CUSTOM_ALL_GATHER=0 -e ATOM_FRONTEND_PREFIX_HASH=1 \
   -e ATOM_DP_SESSION_AFFINITY=0 -e MORI_SHMEM_HEAP_SIZE=17179869184 -e PYTHONUNBUFFERED=1 \
   -e TRITON_CACHE_DIR=/root/.cache/atom/triton -e NCCL_DEBUG=WARN -e ATOM_ENABLE_PREFILL_DELAYER=0 \
-  -e ATOM_PROMPT_IDS_B64=1 -e MC_NUM_QP_PER_EP=1 -e HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
-  -e ATOM_HOST_IP=$D_HOST -e ATOM_DP_MASTER_PORT=$D_DP_MASTER_PORT -e ATOM_DP_BASE_PORT=$D_DP_BASE_PORT \
+  -e MC_NUM_QP_PER_EP=1 -e ATOM_PROMPT_IDS_B64=1 -e MC_TRANSFER_TIMEOUT=300 \
+  -e ATOM_MEGA_MOE_QUANT=a4w4 -e ATOM_MEGA_CAPTURE_LARGE=1 -e MC_RDMA_NOTIFY_ENABLED=0 \
+  -e HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 -e ATOM_HOST_IP=$D_HOST \
+  -e ATOM_DP_MASTER_PORT=$((D_PORT + 2)) -e ATOM_DP_BASE_PORT=$((D_PORT + 10)) \
   $ATOM_IMAGE python3 -m atom.entrypoints.openai_server \
   --model $MODEL --host 0.0.0.0 --trust-remote-code --kv_cache_dtype fp8 --block-size 16 \
   --gpu-memory-utilization 0.9 --max-num-batched-tokens 16384 \
-  --method dspark --num-speculative-tokens 5 --spec-decode-acceptance-length 3.51 \
-  --state-checkpoint-interval-tokens 8192 \
+  --method dspark --num-speculative-tokens 5 --state-checkpoint-interval-tokens 8192 \
+  --spec-decode-acceptance-length 3.51 \
   --server-port $D_PORT -tp 8 --data-parallel-master-ip $D_HOST \
-  --data-parallel-master-port $D_DP_MASTER_PORT --data-parallel-base-port $D_DP_BASE_PORT \
+  --data-parallel-master-port $((D_PORT + 2)) --data-parallel-base-port $((D_PORT + 10)) \
   --max-num-seqs 128 --max-num-batched-tokens 1024 \
-  --kv-transfer-config "{\"kv_connector\": \"mooncake\", \"kv_role\": \"kv_consumer\", \"proxy_ip\": \"$D_HOST\", \"handshake_port\": $D_HS_PORT, \"protocol\": \"rdma\"}" \
-  --cudagraph-capture-sizes '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,56,64,72,80,96,128]' \
+  --kv-transfer-config "{\"kv_connector\": \"mooncake\", \"kv_role\": \"kv_consumer\", \"proxy_ip\": \"$D_HOST\", \"handshake_port\": $((D_PORT + 20)), \"protocol\": \"rdma\"}" \
+  --cudagraph-capture-sizes '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,68,72,76,80,84,85,88,92,96,100,104,108,112,116,120,124,128]' \
   --cudagraph-mode FULL --level 3 --disable-uvicorn-access-log \
   --index-cache-dtype fp4 --attn-prefill-chunk-size 16384 --tool-call-parser dsml_v41 \
   --dspark-config '{"confidence_schedule":false}' \
   --enable-dp-attention --enable-expert-parallel --moe-backend mega \
   --all2all-backend high-throughput --dp-load-balance least_requests \
   --api-server-count 4
-# On the P node: wait for both servers.
-until curl -sf http://$P_HOST:$P_PORT/health && curl -sf http://$D_HOST:$D_PORT/health; do sleep 5; done
 ```
 
-**Router and encoding ingress (P node).** As measured, the ingress was first started without the two `ATOM_FRONT_*` variables, the gate below ran through it, and it was then replaced by the command below, which served the pre-warm and the window.
+The capture table is every size from 1 to 64, then every 4 to 128, plus 85:
+85 x 6 rows (5 speculative tokens + 1) = 510 is the largest graph within
+MegaMoE's small-input capacity of 512; with `ATOM_MEGA_CAPTURE_LARGE=1` the
+graphs above it take the fused large-input route. As measured, D also had
+`--torch-profiler-dir` set (never triggered in the window).
+
+**Router (P node).** One `--prefill` per P instance, in instance order.
+`$ATOMESH_BIN` is the atomesh main build (see [Latest stack](#latest-stack-c512-c2048)).
 
 ```bash
-docker run -d --name atomesh-router --network=host --ipc=host --ulimit nofile=65536:524288 \
-  -v $ATOMESH_BIN:/router/atomesh:ro -v $TOKENIZER_VIEW:$MODEL:ro -v $MODEL_WEIGHTS:/model-weights:ro \
-  -e LD_LIBRARY_PATH=/opt/venv/lib/python3.12/site-packages/_rocm_sdk_devel/lib \
-  $ROUTER_IMAGE /router/atomesh launch --host $P_HOST --pd-disaggregation \
-  --prefill-policy cache_aware --decode-policy cache_aware \
-  --cache-threshold 1.0 --balance-abs-threshold 0 --balance-rel-threshold 1.0 \
-  --atom-pd-rank-mapping-policy none --backend atom --model-path $MODEL \
-  --disable-circuit-breaker --request-timeout-secs 1800 \
-  --port $ROUTER_PORT --prometheus-port $ROUTER_PROM_PORT \
-  --prepare-queue-timeout-ms 1200000 --prepare-timeout-ms 1800000 --prepare-workers 4 \
-  --prepare-queue-capacity 16384 --health-check-timeout-secs 30 --queue-size 16384 \
-  --prefill http://$P_HOST:$P_PORT --decode http://$D_HOST:$D_PORT
-
-docker run -d --name ingress --network=host --ipc=host --ulimit nofile=65536:524288 \
-  -v $INGRESS_SRC:/recipe:ro -v $INGRESS_SRC:/front:ro -v $INGRESS_WORKSPACE:/workspace:ro \
-  -v $INGRESS_DEPS:/deps:ro -v $INGRESS_INDUCTOR:/inductor:ro -v $TOKENIZER_VIEW:$MODEL:ro \
-  -v $FASTOKENS_DEPS:/fastokensdeps:ro -v $MODEL_WEIGHTS:/model-weights:ro \
-  -e PYTHONPATH=/fastokensdeps:/deps:/inductor:/workspace:/recipe:/front -e LD_LIBRARY_PATH=/opt/rocm/lib \
-  -e PATH=/root/.cargo/bin:/usr/local/go/bin:/opt/venv/bin:/opt/rocm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-  -e ATOM_FRONT_IDS_B64=1 -e ATOM_FRONT_SPLICE_BODY=1 \
-  $INGRESS_IMAGE python /front/exact_tokenizer_ingress_multiprocess_candidate.py \
-  --model $MODEL --backend http://$P_HOST:$ROUTER_PORT --host $P_HOST --port $INGRESS_PORT \
-  --processes 4 --workers 16 --queued 8192 --max-connections 8192 \
-  --max-keepalive-connections 2048 --timeout-keep-alive 600 --request-timeout 7200
-until curl -sf http://$P_HOST:$INGRESS_PORT/health; do sleep 5; done
+start_router() {  # start_router NUM_P
+  local PREFILLS="" i
+  for i in $(seq 0 $(($1 - 1))); do PREFILLS="$PREFILLS --prefill http://$P_HOST:$((BASE + 100 * (i + 1)))"; done
+  docker run -d --name atomesh-router --network=host --ipc=host --ulimit nofile=65536:524288 \
+    -v $ATOMESH_BIN:/router/atomesh:ro -v $TOKENIZER_VIEW:$MODEL:ro -v $MODEL_WEIGHTS:/model-weights:ro \
+    -e LD_LIBRARY_PATH=/opt/venv/lib/python3.12/site-packages/_rocm_sdk_devel/lib \
+    $ROUTER_IMAGE /router/atomesh launch --host $P_HOST --pd-disaggregation \
+    --prefill-policy cache_aware --decode-policy cache_aware \
+    --cache-threshold 1.0 --balance-abs-threshold 0 --balance-rel-threshold 1.0 \
+    --atom-pd-rank-mapping-policy none --backend atom --model-path $MODEL \
+    --disable-circuit-breaker --request-timeout-secs 1800 \
+    --port $ROUTER_PORT --prometheus-port $ROUTER_PROM_PORT \
+    --prepare-queue-timeout-ms 1200000 --prepare-timeout-ms 1800000 --prepare-workers 4 \
+    --prepare-queue-capacity 16384 --health-check-timeout-secs 30 --queue-size 16384 \
+    $PREFILLS --decode http://$D_HOST:$D_PORT
+}
 ```
 
-**Warm-up.**
+**Encoding ingress (P node).** The ingress command of [c256](#c256) (with
+`ATOM_FRONT_IDS_B64=1 ATOM_FRONT_SPLICE_BODY=1`, `--queued 8192
+--max-connections 8192`), using the port constants above.
+
+**Warm-up, in this order.**
+
+1. Startup gate: `python3 $SCRIPTS/gate.py http://$P_HOST:$INGRESS_PORT <label>`.
+2. Pre-warm, repeated until two consecutive passes add no FlyDSL / aiter
+   compiles on any P instance or D:
+   ```bash
+   cnt() { docker logs $1 2>&1 | grep -a -c -E 'FlyDSL AOT\] built|finish build'; }
+   python3 $SCRIPTS/prewarm.py http://$P_HOST:$INGRESS_PORT; for c in $(docker ps --format '{{.Names}}' | grep atom-P); do cnt $c; done
+   ```
+3. Rail warm-up: send rounds of 64 short requests (a few hundred tokens,
+   `max_tokens` 1) through the ingress until every P instance's log has one
+   `PD_RAIL_READY` line per P-rank x remote-D-NIC rail (14 per DEP2 instance,
+   28 per DEP4 instance) and no `previously failed` or `Failed to register`
+   line. As measured this took 54 s at c1280.
+4. AgentX client: the [c256](#c256) client command with the point's
+   `--concurrency` and `--output-artifact-dir`; the client ran on the P node.
+
+### c512
+
+**Result.** x = 224.7 tok/s/user (P90 ITL 4.451 ms), y = 282,778 tok/s/GPU (total 3,393,334 tok/s over 12 GPUs, record span 3,625 s; aiperf `total_token_throughput` / 12 = 260,811). TTFT mean / P50 / P90 / P99 = 559 / 374 / 880 / 4,002 ms. ITL mean / P50 / P90 / P99 = 4.259 / 4.248 / 4.451 / 5.215 ms. 83,568 requests, 0 errors. aiperf window 2026-12-02 08:07:31 - 09:13:01 UTC (3,930 s including the cancel-drain). Compiles inside the window: P0 0, P1 0, D 1. D batch per rank 12.8, D step 15.11 ms. No Store `-800` on any P. Against the 11-26 c512 point (P DEP4 + D DEP8, 203.6 / 273,135, TTFT mean 1.17 s; in the superseded table under [Points](#points)): x +10.4%, y +3.5%, TTFT mean -52%.
+
+P load: both P instances at about 0.47 of their measured prefill capacity
+(0.48 / 0.46), busy 99% of the time with 1.4 requests waiting on average; D
+is far from full at 12.8 rows per rank. At this fixed concurrency the gain
+shows in x and TTFT rather than in y.
+
+**Layout.** 2P1D: P0 DEP2 (GPUs 0-1, Store NICs `rdma0,rdma1`) + P1 DEP2
+(GPUs 2-3, `rdma2,rdma3`) on the P node, D DEP8 on the D node, 12 GPUs.
+Store 256 GiB: four 64 GiB owners on the dedicated Store host
+(`OWNER_GIB=64`). The client started only after the Store master reported
+the full 256 GiB with all four owners ready. The run's launch spec still
+carried a stale template note describing a 2 TiB Store; the Store that ran
+was 256 GiB (at the end 237.6 GB of 274.9 GB in use, with normal LRU
+eviction).
 
 ```bash
-python3 $SCRIPTS/gate.py http://$P_HOST:$INGRESS_PORT 4p8d_dep8   # startup gate: 32 parallel + 8 serial
-# P prefill pre-warm, repeated until a pass adds no FlyDSL / aiter compiles on P and D
-cnt() { docker logs $1 2>&1 | grep -a -c -E 'FlyDSL AOT\] built|finish build'; }
-python3 $SCRIPTS/prewarm.py http://$P_HOST:$INGRESS_PORT; cnt atom-P   # (and cnt atom-D on the D node)
-```
-
-As measured, the whole stack was started fresh for this point
-(2026-11-26 02:24 UTC) with every port constant 1000 higher than defined at
-the top (P 31400, D 31500, router 31430 / 31431, ingress 31440, Store 31470 /
-31471 / 31472). One pre-warm pass gave 0 new compiles on P and D. Store
-capacity was 256 GiB; a run with at least 512 GiB at c512 has not been
-measured.
-
-**AgentX client.**
-
-```bash
-# Inside the AgentX client container ($AIPERF_IMAGE, --network=host, ulimit nofile 65536:524288,
-# the tokenizer view mounted read-only at $MODEL), started on the P node.
-export AIPERF_TIMING_CANCEL_DRAIN_TIMEOUT=300 AIPERF_HTTP_TCP_USER_TIMEOUT=900000 \
-  AIPERF_DATASET_WEKA_LIVE_ASSISTANT_RESPONSES=0 AIPERF_DATASET_CONFIGURATION_TIMEOUT=1800 \
-  AIPERF_SERVICE_PROFILE_CONFIGURE_TIMEOUT=1800 \
-  AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true \
-  AIPERF_HTTP_X_SESSION_ID_FROM_CORRELATION_ID=true \
-  TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=4 \
-  AIPERF_DATASET_MMAP_CACHE_DIR=$CLIENT_CACHE/dataset_mmap XDG_CACHE_HOME=$CLIENT_CACHE \
-  HF_HUB_CACHE=$CLIENT_HF/hub HF_DATASETS_CACHE=$CLIENT_CACHE/datasets
-aiperf profile --scenario inferencex-agentx-mvp --url http://$P_HOST:$INGRESS_PORT \
-  --endpoint /v1/chat/completions --endpoint-type chat --streaming \
-  --model $MODEL --tokenizer $MODEL --tokenizer-trust-remote-code \
-  --concurrency 512 --benchmark-duration 3600 \
-  --extra-inputs '{"temperature":1,"ignore_eos":true}' --stats-interval 30 --random-seed 42 \
-  --failed-request-threshold 0.1 --trajectory-start-min-ratio 0.25 --trajectory-start-max-ratio 0.75 \
-  --warmup-requests-per-lane 10 --trace-idle-gap-cap-seconds 300 --agentic-warmup-grace-period 1800 \
-  --use-server-token-count --no-gpu-telemetry --num-dataset-entries 393 --slice-duration 1.0 \
-  --public-dataset semianalysis_cc_traces_weka_062126 \
-  --output-artifact-dir $OUT/c512 --no-server-metrics
+start_p 0 2 1-2 rdma0,rdma1 32 $AITER_P_DEP2 AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1
+start_p 1 2 3-4 rdma2,rdma3 32 $AITER_P_DEP2 AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1
+wait_p 0 2; wait_p 1 2
+# then D (D node), start_router 2, the ingress, the warm-up and the client with --concurrency 512
 ```
 
 ### c768
 
-**Result.** x = 160.7 tok/s/user, y = 375,861 tok/s/GPU (total 4,510,333 tok/s over 12 GPUs, output 32,298 tok/s; span of the records 3,628.9 s). TTFT mean / P50 / P90 / P99 = 2,707 / 1,870 / 5,885 / 14,434 ms. ITL mean / P50 / P90 / P99 = 5.667 / 5.759 / 6.222 / 6.564 ms. 114,129 requests, 0 errors. Window 2026-11-26 12:41:57 - 13:47:27 UTC (3,930 s). Compiles inside the window: P 1, D 0. D batch per rank 22.60.
+**Result.** x = 194.2 tok/s/user (P90 ITL 5.150 ms), y = 394,524 tok/s/GPU (total 4,734,289 tok/s over 12 GPUs, record span 3,629 s; aiperf `total_token_throughput` / 12 = 364,274). TTFT mean / P50 / P90 / P99 = 2,251 / 1,342 / 4,630 / 14,157 ms. ITL mean / P50 / P90 / P99 = 4.797 / 4.876 / 5.150 / 5.377 ms. 118,626 requests, 0 errors. aiperf window 2026-12-02 06:17:37 - 07:23:07 UTC (3,930 s including the cancel-drain). Compiles inside the window: P0, P1, D 0. D batch per rank 20.2, D step 17.06 ms. Against the 11-26 c768 point (160.7 / 375,861): x +21%, y +5%, TTFT mean 2.25 s against 2.71 s.
 
-**Nodes and GPUs.** P node `g41`: P (DEP4) on GPUs 0-3, selected by UUID (see the note below), plus the Mooncake Store, router, ingress and AgentX client. D node `g20`: D (DEP8 MegaMoE, `--max-num-seqs 128`, 4 API servers) on GPUs 0-7. Mooncake Store 1024 GiB. 12 GPUs. Measured with ports +1000 (base 31400). Driver segment name: `4p8d_dep8`.
+**Conservative.** P0's Store reads failed with `-800` from about 10 minutes
+after the client started until the end of the window (about 43% of its Store
+reads fell back to recompute; P1 and D had none). The client saw no errors,
+but P0 did more prefill (twice P1's new tokens per arrival, so the router sent
+more requests to P1). TTFT and y are therefore conservative; x (a D-side
+number) is not affected. See the known issue in
+[Latest stack](#latest-stack-c512-c2048).
 
-**c768 GPU selection (diagnostic, not a performance setting).** At c768 P was
-pinned with `ROCR_VISIBLE_DEVICES=$P_GPU_UUIDS` (the UUIDs of GPUs 0-3)
-instead of `HIP_VISIBLE_DEVICES=0,1,2,3`, with
-`ATOM_GPU_UUID_ORDER=$GPU_UUID_ORDER` (the UUIDs of GPUs 0-7 in index order)
-and a local two-file patch, mounted on P and D, that maps a `GPU-<uuid>`
-entry back to its physical index for NUMA binding and the matched-rail NIC
-choice (`atom/utils/numa_utils.py`,
-`atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py`). It was
-added for a diagnostic run and selects the same GPUs, NUMA nodes and NICs as
-`HIP_VISIBLE_DEVICES=0,1,2,3`. The patch is not part of any PR. Without it,
-use `HIP_VISIBLE_DEVICES=0,1,2,3` and drop the two `DIAG_PATCH` mounts and
-the two UUID variables; that variant was not measured at c768.
-```bash
-# On the P node: GPU UUIDs in index order, as the driver computed them.
-GPU_UUID_ORDER=$(python3 -c "import subprocess,re; o=subprocess.check_output(['rocm-smi','--showuniqueid']).decode(); u={int(m.group(1)):'GPU-%016x'%int(m.group(2),16) for m in re.finditer(r'GPU\[(\d+)\]\s*:\s*Unique ID: 0x([0-9a-f]+)',o)}; print(','.join(u[i] for i in sorted(u)))")
-P_GPU_UUIDS=$(echo $GPU_UUID_ORDER | cut -d, -f1-4)
-```
-
-**Mooncake Store.**
+**Layout.** As [c512](#c512), with the 2 TiB Store (`OWNER_GIB=512`).
 
 ```bash
-# On the P node. Owner NIC rdma7, capacity 1024 GiB.
-for m in master owner; do
-  mkdir -p $STORE_DIR/$m
-  for f in master.py owner.py store_collapse.c boot.py; do
-    sed -e "s/OWNER_NIC/rdma7/g; s/OWNER_IP/$P_HOST/g; s/OWNER_HOST/p-node/g; s/CAPACITY_GIB/1024/g" \
-        -e "s/PROTO/rdma/g; s/HPORT/$STORE_META_PORT/g; s/MPORT/$STORE_MASTER_PORT/g; s/XPORT/$STORE_METRICS_PORT/g" \
-        $STORE_DIR/tpl/$f > $STORE_DIR/$m/$f
-  done
-done
-
-docker run -d --name store-master --network=host --ipc=host --ulimit memlock=-1 \
-  --ulimit nofile=65536:524288 --cap-add=IPC_LOCK --security-opt=seccomp=unconfined \
-  --device /dev/infiniband -v /etc/libibverbs.d:/etc/libibverbs.d:ro \
-  -v /usr/lib/x86_64-linux-gnu/libibverbs.so.1.14.39.0:/usr/lib/x86_64-linux-gnu/libibverbs.so.1:ro \
-  -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:ro \
-  -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:ro \
-  -v $STORE_DIR/master:/side \
-  -e PYTHONUNBUFFERED=1 -e MC_GID_INDEX=1 -e MC_DISABLE_HIP=1 -e MC_NUM_QP_PER_EP=1 \
-  -e MC_MAX_MR_SIZE=1073741824 -e MC_ENABLE_PARALLEL_REG_MR=0 -e MC_MAX_CONCURRENT_REG_MR=1 \
-  -e MOONCAKE_DISABLE_HIP_DMABUF=1 \
-  --entrypoint python3 $ATOM_IMAGE -u /side/master.py
-sleep 6
-docker run -d --name store-owner --network=host --ipc=host --ulimit memlock=-1 \
-  --ulimit nofile=65536:524288 --cap-add=IPC_LOCK --security-opt=seccomp=unconfined \
-  --device /dev/infiniband -v /etc/libibverbs.d:/etc/libibverbs.d:ro \
-  -v /usr/lib/x86_64-linux-gnu/libibverbs.so.1.14.39.0:/usr/lib/x86_64-linux-gnu/libibverbs.so.1:ro \
-  -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:ro \
-  -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:ro \
-  -v $STORE_DIR/owner:/side \
-  -e PYTHONUNBUFFERED=1 -e MC_GID_INDEX=1 -e MC_DISABLE_HIP=1 -e MC_NUM_QP_PER_EP=1 \
-  -e MC_MAX_MR_SIZE=1073741824 -e MC_ENABLE_PARALLEL_REG_MR=0 -e MC_MAX_CONCURRENT_REG_MR=1 \
-  -e MOONCAKE_DISABLE_HIP_DMABUF=1 \
-  --entrypoint python3 $ATOM_IMAGE -u /side/boot.py
-# Wait until all 1024 x 1 GiB segments are mounted and the put/get check passed.
-until [ -f $STORE_DIR/owner/ready.json ]; do sleep 5; done; cat $STORE_DIR/owner/ready.json
+start_p 0 2 1-2 rdma0,rdma1 32 $AITER_P_DEP2 AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1
+start_p 1 2 3-4 rdma2,rdma3 32 $AITER_P_DEP2 AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1
+wait_p 0 2; wait_p 1 2
+# then D, start_router 2, the ingress, the warm-up and the client with --concurrency 768
 ```
 
-**P (P node).** Start after the Store is ready, then wait for the four KV registrations.
+P load in the window: P0 / P1 at 0.92 / 0.83 of their measured prefill
+capacity (61.2K / 59.9K new tokens/s per rank on full 16K-token steps), busy
+97% / 99% of the time, 27 / 23 requests waiting on average. P, not D, limits
+this point.
+
+### c1280
+
+**Result.** x = 135.0 tok/s/user (P90 ITL 7.408 ms), y = 524,189 tok/s/GPU (total 7,338,642 tok/s over 14 GPUs, record span 3,629.6 s; aiperf / 14 = 484,127). TTFT mean / P50 / P90 / P99 = 1,855 / 1,085 / 4,029 / 11,194 ms. ITL mean / P50 / P90 / P99 = 6.710 / 6.899 / 7.408 / 8.173 ms. 186,894 requests, 0 errors. aiperf window 2026-12-02 04:16:38 - 05:22:08 UTC (3,930 s including the cancel-drain). Compiles inside the window: 0 on every P and D. D batch per rank 43.2, D step 23.9 ms. Against the best earlier c1280 point (C below, 123.6 / 500,417): x +9.2%, y +4.8%, TTFT mean -29%.
+
+**Layout.** 3P1D: P0 / P1 / P2 DEP2 on GPUs 0-1 / 2-3 / 4-5 of the P node
+(Store NICs `rdma0,rdma1` / `rdma2,rdma3` / `rdma4,rdma5`; GPUs 6-7 idle), D
+DEP8 on the D node, 14 GPUs. Store 2 TiB (`OWNER_GIB=512`).
 
 ```bash
-docker run -d --name atom-P --network=host --ipc=host --ulimit memlock=-1 \
-  --ulimit nofile=65536:524288 --cap-add=IPC_LOCK --security-opt=seccomp=unconfined \
-  --device /dev/kfd --device /dev/dri --group-add video --group-add render \
-  --device /dev/infiniband -v /etc/libibverbs.d:/etc/libibverbs.d:ro \
-  -v /usr/lib/x86_64-linux-gnu/libibverbs.so.1.14.39.0:/usr/lib/x86_64-linux-gnu/libibverbs.so.1:ro \
-  -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:ro \
-  -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:ro \
-  -v $MODEL_VIEW:$MODEL:ro -v $MODEL_WEIGHTS:/model-weights:ro \
-  -v $ATOM_TREE:/app/ATOM \
-  -v $CACHE/aiter-jit:/app/aiter-test/aiter/jit -v $CACHE/atom:/root/.cache/atom -v $CACHE/mori:/root/.mori \
-  -v $AITER_FILES/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:/app/aiter-test/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:/app/aiter-test/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/communication_ops_utils.py:/app/aiter-test/aiter/ops/flydsl/kernels/communication_ops_utils.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/gemm1.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/gemm1.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/gemm_util.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/gemm_util.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/mega_moe_config.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/mega_moe_config.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/mega_moe_large_m.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/mega_moe_large_m.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/mega_moe_small_m.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/mega_moe_small_m.py:ro \
-  -v $AITER_FILES/aiter/ops/gemm_op_a8w8.py:/app/aiter-test/aiter/ops/gemm_op_a8w8.py:ro \
-  -v $AITER_FILES/aiter/ops/mhc.py:/app/aiter-test/aiter/ops/mhc.py:ro \
-  -v $DIAG_PATCH/mooncake_connector.py:/app/ATOM/atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py:ro \
-  -v $DIAG_PATCH/numa_utils.py:/app/ATOM/atom/utils/numa_utils.py:ro \
-  -e MC_GID_INDEX=1 -e MC_DISABLE_HIP=1 -e MOONCAKE_DISABLE_HIP_DMABUF=1 \
-  -e ATOM_MOONCAKE_MATCHED_RAILS=auto -e HSA_ENABLE_IPC_MODE_LEGACY=1 -e NCCL_IB_DISABLE=0 \
-  -e ATOM_DISABLE_MMAP=true -e ATOM_MONO_ENABLE=1 -e ATOM_DSV41_MOE_FP8_ACTIVATIONS=0 \
-  -e ATOM_DSPARK_DISABLE_COMPILE=1 -e ATOM_USE_CUSTOM_ALL_GATHER=0 -e ATOM_FRONTEND_PREFIX_HASH=1 \
-  -e ATOM_DP_SESSION_AFFINITY=0 -e MORI_SHMEM_HEAP_SIZE=17179869184 -e PYTHONUNBUFFERED=1 \
-  -e TRITON_CACHE_DIR=/root/.cache/atom/triton -e NCCL_DEBUG=WARN -e OFFLOAD_LOAD_WORKERS=1 \
-  -e ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS=20 -e ATOM_PD_EARLY_HANDOFF=1 -e ATOM_ENABLE_PREFILL_DELAYER=0 \
-  -e ATOM_DP_IDLE_WHEN_BLOCKED=1 -e ATOM_KV_OFFLOAD=mooncake_store \
-  -e ATOM_KV_OFFLOAD_EXTRA_CONFIG="{\"mooncake_store.local_hostname\":\"$P_HOST\",\"mooncake_store.protocol\":\"rdma\",\"mooncake_store.master\":\"$P_HOST:$STORE_MASTER_PORT\",\"mooncake_store.metadata\":\"http://$P_HOST:$STORE_META_PORT/metadata\",\"mooncake_store.owner_rdma_devices\":\"rdma7\"}" \
-  -e MC_NUM_QP_PER_EP=1 -e MC_MAX_MR_SIZE=1073741824 -e MC_TCP_BIND_ADDRESS=$P_HOST \
-  -e ATOM_PROMPT_IDS_B64=1 -e ATOM_GPU_UUID_ORDER=$GPU_UUID_ORDER -e ROCR_VISIBLE_DEVICES=$P_GPU_UUIDS \
-  -e ATOM_HOST_IP=$P_HOST -e ATOM_DP_MASTER_PORT=$P_DP_MASTER_PORT -e ATOM_DP_BASE_PORT=$P_DP_BASE_PORT \
-  $ATOM_IMAGE python3 -m atom.entrypoints.openai_server \
-  --model $MODEL --host 0.0.0.0 --trust-remote-code --kv_cache_dtype fp8 --block-size 16 \
-  --gpu-memory-utilization 0.9 --max-num-batched-tokens 16384 \
-  --method dspark --num-speculative-tokens 5 --spec-decode-acceptance-length 3.51 \
-  --state-checkpoint-interval-tokens 8192 \
-  --server-port $P_PORT -tp 4 --data-parallel-master-ip $P_HOST \
-  --data-parallel-master-port $P_DP_MASTER_PORT --data-parallel-base-port $P_DP_BASE_PORT \
-  --max-num-seqs 128 \
-  --kv-transfer-config "{\"kv_connector\": \"mooncake\", \"kv_role\": \"kv_producer\", \"proxy_ip\": \"$P_HOST\", \"handshake_port\": $P_HS_PORT, \"protocol\": \"rdma\"}" \
-  --cudagraph-capture-sizes '[1,2,4,8,16,24,32,48,64,96,128]' \
-  --cudagraph-mode FULL --level 3 --disable-uvicorn-access-log \
-  --index-cache-dtype fp4 --attn-prefill-chunk-size 16384 --tool-call-parser dsml_v41 \
-  --dspark-config '{"confidence_schedule":false}' \
-  --enable-dp-attention --enable-expert-parallel --moe-backend mega \
-  --all2all-backend high-throughput --dp-load-balance share_cache \
-  --long-prefill-token-threshold 8192
-until [ "$(docker logs atom-P 2>&1 | grep -c 'Mooncake KV registration complete')" -ge 4 ]; do sleep 5; done
+start_p 0 2 1-2 rdma0,rdma1 32 $AITER_P_DEP2 AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1
+start_p 1 2 3-4 rdma2,rdma3 32 $AITER_P_DEP2 AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1
+start_p 2 2 5-6 rdma4,rdma5 32 $AITER_P_DEP2 AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1
+wait_p 0 2; wait_p 1 2; wait_p 2 2
+# then D, start_router 3, the ingress, the warm-up and the client with --concurrency 1280
 ```
 
-**D (D node).** Expected D startup lines: `[MEGA-CAPACITY] built capacity=1024, ep=8, experts/rank=48` and no `Shared expert fusion: mode=LOCAL_REPLICA`. `--max-num-batched-tokens 1024` comes after the shared 16384 and wins.
+P load: 0.81-0.82 of measured capacity (58-60K new tokens/s per rank), busy
+98-99%, 18-20 requests waiting on average; TTFT tails come from P queueing.
+Known issue in this run: P1 and P2 logged Store `-800` errors for 24 minutes
+(about 04:52-05:16 UTC); the client saw no
+errors and no minute had a mean TTFT above 15 s, but the effect on TTFT and
+y was not separated.
+
+### c2048
+
+**Result.** x = 83.7 tok/s/user (P90 ITL 11.948 ms), y = 644,264 tok/s/GPU (total 10,308,219 tok/s over 16 GPUs; aiperf / 16 = 595,073). TTFT mean / P50 / P90 / P99 = 1,753 / 1,239 / 2,822 / 13,147 ms. ITL mean / P50 / P90 / P99 = 10.913 / 11.275 / 11.948 / 13.572 ms. 269,014 requests, 0 errors. Window 2026-12-02 02:07:23 - 03:07:53 UTC (3,630 s). In the steady part (minutes 6-52): y 676.8K, D 113.3 requests per rank at 40.4 ms per step. Compiles inside the window: P0 44, P1 13 (GEMM shapes the pre-warm missed, all but one in the first minute), D 0. No Store `-800`, no transfer timeouts. Against the 11-29 three-P reference (61.9 / 456,024, 18 GPUs): x +35%, y +41% with two fewer GPUs.
+
+**Layout.** 2P1D: P0 DEP4 (GPUs 0-3, Store NICs `rdma0`-`rdma3`) + P1 DEP4
+(GPUs 4-7, `rdma4`-`rdma7`) on the P node, D DEP8 on the D node, 16 GPUs.
+Store 2 TiB (`OWNER_GIB=512`).
 
 ```bash
-docker run -d --name atom-D --network=host --ipc=host --ulimit memlock=-1 \
-  --ulimit nofile=65536:524288 --cap-add=IPC_LOCK --security-opt=seccomp=unconfined \
-  --device /dev/kfd --device /dev/dri --group-add video --group-add render \
-  --device /dev/infiniband -v /etc/libibverbs.d:/etc/libibverbs.d:ro \
-  -v /usr/lib/x86_64-linux-gnu/libibverbs.so.1.14.39.0:/usr/lib/x86_64-linux-gnu/libibverbs.so.1:ro \
-  -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:ro \
-  -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:ro \
-  -v $MODEL_VIEW:$MODEL:ro -v $MODEL_WEIGHTS:/model-weights:ro \
-  -v $ATOM_TREE:/app/ATOM \
-  -v $CACHE/aiter-jit:/app/aiter-test/aiter/jit -v $CACHE/atom:/root/.cache/atom -v $CACHE/mori:/root/.mori \
-  -v $AITER_FILES/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:/app/aiter-test/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:/app/aiter-test/aiter/ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/communication_ops_utils.py:/app/aiter-test/aiter/ops/flydsl/kernels/communication_ops_utils.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/gemm1.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/gemm1.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/gemm_util.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/gemm_util.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/mega_moe_config.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/mega_moe_config.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/mega_moe_large_m.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/mega_moe_large_m.py:ro \
-  -v $AITER_FILES/aiter/ops/flydsl/kernels/mega_moe/mega_moe_small_m.py:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe/mega_moe_small_m.py:ro \
-  -v $AITER_FILES/aiter/ops/gemm_op_a8w8.py:/app/aiter-test/aiter/ops/gemm_op_a8w8.py:ro \
-  -v $AITER_FILES/aiter/ops/mhc.py:/app/aiter-test/aiter/ops/mhc.py:ro \
-  -v $DIAG_PATCH/mooncake_connector.py:/app/ATOM/atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py:ro \
-  -v $DIAG_PATCH/numa_utils.py:/app/ATOM/atom/utils/numa_utils.py:ro \
-  -e MC_GID_INDEX=1 -e MC_DISABLE_HIP=1 -e MOONCAKE_DISABLE_HIP_DMABUF=1 \
-  -e ATOM_MOONCAKE_MATCHED_RAILS=auto -e HSA_ENABLE_IPC_MODE_LEGACY=1 -e NCCL_IB_DISABLE=0 \
-  -e ATOM_DISABLE_MMAP=true -e ATOM_MONO_ENABLE=1 -e ATOM_DSV41_MOE_FP8_ACTIVATIONS=0 \
-  -e ATOM_DSPARK_DISABLE_COMPILE=1 -e ATOM_USE_CUSTOM_ALL_GATHER=0 -e ATOM_FRONTEND_PREFIX_HASH=1 \
-  -e ATOM_DP_SESSION_AFFINITY=0 -e MORI_SHMEM_HEAP_SIZE=17179869184 -e PYTHONUNBUFFERED=1 \
-  -e TRITON_CACHE_DIR=/root/.cache/atom/triton -e NCCL_DEBUG=WARN -e ATOM_ENABLE_PREFILL_DELAYER=0 \
-  -e ATOM_PROMPT_IDS_B64=1 -e MC_NUM_QP_PER_EP=1 -e HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
-  -e ATOM_HOST_IP=$D_HOST -e ATOM_DP_MASTER_PORT=$D_DP_MASTER_PORT -e ATOM_DP_BASE_PORT=$D_DP_BASE_PORT \
-  $ATOM_IMAGE python3 -m atom.entrypoints.openai_server \
-  --model $MODEL --host 0.0.0.0 --trust-remote-code --kv_cache_dtype fp8 --block-size 16 \
-  --gpu-memory-utilization 0.9 --max-num-batched-tokens 16384 \
-  --method dspark --num-speculative-tokens 5 --spec-decode-acceptance-length 3.51 \
-  --state-checkpoint-interval-tokens 8192 \
-  --server-port $D_PORT -tp 8 --data-parallel-master-ip $D_HOST \
-  --data-parallel-master-port $D_DP_MASTER_PORT --data-parallel-base-port $D_DP_BASE_PORT \
-  --max-num-seqs 128 --max-num-batched-tokens 1024 \
-  --kv-transfer-config "{\"kv_connector\": \"mooncake\", \"kv_role\": \"kv_consumer\", \"proxy_ip\": \"$D_HOST\", \"handshake_port\": $D_HS_PORT, \"protocol\": \"rdma\"}" \
-  --cudagraph-capture-sizes '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,56,64,72,80,96,128]' \
-  --cudagraph-mode FULL --level 3 --disable-uvicorn-access-log \
-  --index-cache-dtype fp4 --attn-prefill-chunk-size 16384 --tool-call-parser dsml_v41 \
-  --dspark-config '{"confidence_schedule":false}' \
-  --enable-dp-attention --enable-expert-parallel --moe-backend mega \
-  --all2all-backend high-throughput --dp-load-balance least_requests \
-  --api-server-count 4
-# On the P node: wait for both servers.
-until curl -sf http://$P_HOST:$P_PORT/health && curl -sf http://$D_HOST:$D_PORT/health; do sleep 5; done
+start_p 0 4 1-4 rdma0,rdma1,rdma2,rdma3 64 $AITER_P_DEP4 AITER_MEGA_EP4_A4W4_T8985=1
+start_p 1 4 5-8 rdma4,rdma5,rdma6,rdma7 64 $AITER_P_DEP4 AITER_MEGA_EP4_A4W4_T8985=1
+wait_p 0 4; wait_p 1 4
+# then D, start_router 2, the ingress, the warm-up and the client with --concurrency 2048
 ```
 
-**Router and encoding ingress (P node).** As measured, the ingress was first started without the two `ATOM_FRONT_*` variables, the gate below ran through it, and it was then replaced by the command below, which served the pre-warm and the window.
-
-```bash
-docker run -d --name atomesh-router --network=host --ipc=host --ulimit nofile=65536:524288 \
-  -v $ATOMESH_BIN:/router/atomesh:ro -v $TOKENIZER_VIEW:$MODEL:ro -v $MODEL_WEIGHTS:/model-weights:ro \
-  -e LD_LIBRARY_PATH=/opt/venv/lib/python3.12/site-packages/_rocm_sdk_devel/lib \
-  $ROUTER_IMAGE /router/atomesh launch --host $P_HOST --pd-disaggregation \
-  --prefill-policy cache_aware --decode-policy cache_aware \
-  --cache-threshold 1.0 --balance-abs-threshold 0 --balance-rel-threshold 1.0 \
-  --atom-pd-rank-mapping-policy none --backend atom --model-path $MODEL \
-  --disable-circuit-breaker --request-timeout-secs 1800 \
-  --port $ROUTER_PORT --prometheus-port $ROUTER_PROM_PORT \
-  --prepare-queue-timeout-ms 1200000 --prepare-timeout-ms 1800000 --prepare-workers 4 \
-  --prepare-queue-capacity 16384 --health-check-timeout-secs 30 --queue-size 16384 \
-  --prefill http://$P_HOST:$P_PORT --decode http://$D_HOST:$D_PORT
-
-docker run -d --name ingress --network=host --ipc=host --ulimit nofile=65536:524288 \
-  -v $INGRESS_SRC:/recipe:ro -v $INGRESS_SRC:/front:ro -v $INGRESS_WORKSPACE:/workspace:ro \
-  -v $INGRESS_DEPS:/deps:ro -v $INGRESS_INDUCTOR:/inductor:ro -v $TOKENIZER_VIEW:$MODEL:ro \
-  -v $FASTOKENS_DEPS:/fastokensdeps:ro -v $MODEL_WEIGHTS:/model-weights:ro \
-  -e PYTHONPATH=/fastokensdeps:/deps:/inductor:/workspace:/recipe:/front -e LD_LIBRARY_PATH=/opt/rocm/lib \
-  -e PATH=/root/.cargo/bin:/usr/local/go/bin:/opt/venv/bin:/opt/rocm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-  -e ATOM_FRONT_IDS_B64=1 -e ATOM_FRONT_SPLICE_BODY=1 \
-  $INGRESS_IMAGE python /front/exact_tokenizer_ingress_multiprocess_candidate.py \
-  --model $MODEL --backend http://$P_HOST:$ROUTER_PORT --host $P_HOST --port $INGRESS_PORT \
-  --processes 4 --workers 16 --queued 8192 --max-connections 8192 \
-  --max-keepalive-connections 2048 --timeout-keep-alive 600 --request-timeout 7200
-until curl -sf http://$P_HOST:$INGRESS_PORT/health; do sleep 5; done
-```
-
-**Warm-up.**
-
-```bash
-python3 $SCRIPTS/gate.py http://$P_HOST:$INGRESS_PORT 4p8d_dep8   # startup gate: 32 parallel + 8 serial
-# P prefill pre-warm, repeated until a pass adds no FlyDSL / aiter compiles on P and D
-cnt() { docker logs $1 2>&1 | grep -a -c -E 'FlyDSL AOT\] built|finish build'; }
-python3 $SCRIPTS/prewarm.py http://$P_HOST:$INGRESS_PORT; cnt atom-P   # (and cnt atom-D on the D node)
-```
-
-As measured, the whole stack was started fresh for this point
-(2026-11-26 11:42 UTC) with every port constant 1000 higher than defined at
-the top (P 31400, D 31500, router 31430 / 31431, ingress 31440, Store 31470 /
-31471 / 31472). Allocating the 1 TiB Store took about 20 minutes. One
-pre-warm pass gave 0 new compiles on P and D. At the end of the window the
-Store held 978 of 1024 GiB and returned no `OBJECT_NOT_FOUND`.
-
-**AgentX client.**
-
-```bash
-# Inside the AgentX client container ($AIPERF_IMAGE, --network=host, ulimit nofile 65536:524288,
-# the tokenizer view mounted read-only at $MODEL), started on the P node.
-export AIPERF_TIMING_CANCEL_DRAIN_TIMEOUT=300 AIPERF_HTTP_TCP_USER_TIMEOUT=900000 \
-  AIPERF_DATASET_WEKA_LIVE_ASSISTANT_RESPONSES=0 AIPERF_DATASET_CONFIGURATION_TIMEOUT=1800 \
-  AIPERF_SERVICE_PROFILE_CONFIGURE_TIMEOUT=1800 \
-  AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true \
-  AIPERF_HTTP_X_SESSION_ID_FROM_CORRELATION_ID=true \
-  TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=4 \
-  AIPERF_DATASET_MMAP_CACHE_DIR=$CLIENT_CACHE/dataset_mmap XDG_CACHE_HOME=$CLIENT_CACHE \
-  HF_HUB_CACHE=$CLIENT_HF/hub HF_DATASETS_CACHE=$CLIENT_CACHE/datasets
-aiperf profile --scenario inferencex-agentx-mvp --url http://$P_HOST:$INGRESS_PORT \
-  --endpoint /v1/chat/completions --endpoint-type chat --streaming \
-  --model $MODEL --tokenizer $MODEL --tokenizer-trust-remote-code \
-  --concurrency 768 --benchmark-duration 3600 \
-  --extra-inputs '{"temperature":1,"ignore_eos":true}' --stats-interval 30 --random-seed 42 \
-  --failed-request-threshold 0.1 --trajectory-start-min-ratio 0.25 --trajectory-start-max-ratio 0.75 \
-  --warmup-requests-per-lane 10 --trace-idle-gap-cap-seconds 300 --agentic-warmup-grace-period 1800 \
-  --use-server-token-count --no-gpu-telemetry --num-dataset-entries 393 --slice-duration 1.0 \
-  --public-dataset semianalysis_cc_traces_weka_062126 \
-  --output-artifact-dir $OUT/c768 --no-server-metrics
-```
+P load: on token count 0.71 of measured capacity (61K new tokens/s per rank),
+but busy 98-99% of the time with requests waiting in 92-95% of samples: the
+four DP ranks step together and the busiest rank sets the step, so 26% of
+the token slots are lost to imbalance between ranks. D is at 113 requests per
+rank of 128.
 
 ### Ladder caveats
 
@@ -2423,24 +2468,35 @@ aiperf profile --scenario inferencex-agentx-mvp --url http://$P_HOST:$INGRESS_PO
   acceptance length so the workload is comparable, but it is not real
   acceptance, and the generated text is synthetic. For production, remove
   `--spec-decode-acceptance-length` on both P and D and report the measured
-  acceptance and output quality.
-- The low-concurrency points did not each run on a fresh stack. c16, c8, c2,
-  c32 and then c1 (with D replaced) ran in that order on one P / Store stack;
-  c4 ran on an earlier stack after a c1 window. c256, c512 and c768 each ran
-  on a freshly started stack. Each point's section says what ran before it.
-- The c768 point is the only one with a 1 TiB Store; c256 and c512 ran with
-  256 GiB. At c768 with 256 GiB, LRU eviction after AgentX's 300 s idle gaps
-  raised the uncached prompt tokens per request from about 3.3K to 10-11K and
-  P saturated. Use at least 512 GiB at c768 and above. At c512, a run with at
-  least 512 GiB has not been measured.
-- c4, c16, c32, c512 and c768 had a few compiles inside the window (listed
-  under [Points](#points)); the others had none.
-- The low-concurrency points (c1-c32) and c512 ran on one node pair, c256
-  and c768 on two other pairs; all are MI355X nodes of the same type.
-- The c768 P used UUID-based GPU selection with a local diagnostic patch
-  (see [c768](#c768)); the other points used `HIP_VISIBLE_DEVICES=0,1,2,3`.
+  acceptance and output quality. The latest stack also runs MegaMoE in A4W4
+  (`ATOM_MEGA_MOE_QUANT=a4w4`), which changes numerics against the default
+  A8W4; check accuracy before using it in production.
+- The points use three different stacks (11-26, Mono branch, latest); each
+  section names its stack. The latest stack and the Mono branch depend on
+  open PRs and local changes listed in [Software stack](#software-stack) and
+  [Latest stack](#latest-stack-c512-c2048).
+- c512-c2048 used a dedicated Store host, which InferenceX submissions do
+  not allow (see [Mooncake Store placement](#mooncake-store-placement));
+  c256 ran its Store on the P node. c768 and c1280 carry the Store `-800`
+  issue described in
+  [Latest stack](#latest-stack-c512-c2048); their TTFT and y are
+  conservative.
+- The 11-26 low-concurrency points did not each run on a fresh stack. c16,
+  c8, c2, the old c32 and then the old c1 (with D replaced) ran in that order
+  on one P / Store stack; c4 ran on an earlier stack after a c1 window. All
+  other points ran on freshly started stacks.
+- Points ran on several MI355X node pairs of the same type.
+- P selects its GPUs by UUID (`ROCR_VISIBLE_DEVICES`) at c1, c32, c64 and
+  c256-c2048, with the local UUID patch everywhere except c1; the 11-26
+  points used `HIP_VISIBLE_DEVICES`.
 
-## Multi-P points at c1280
+## Earlier multi-P measurements at c1280 and c2048 (superseded)
+
+Superseded by [c1280](#c1280) and [c2048](#c2048) above; kept for what they
+showed about mixed P instances and the D limit. They ran on the 11-26 tree
+(or stack-next, below), so "the c768 commands" in this section are the 11-26
+c768 commands (P DEP4 + D DEP8, 1 TiB Store), which are in the previous
+revision of this recipe (ROCm/ATOM #3984), not the latest-stack c768 above.
 
 Three runs at concurrency 1280, each with several P instances and one D DEP8.
 They use the ladder's AgentX scenario, client command (with
@@ -2493,14 +2549,15 @@ What the points show:
   P0 (DEP4) received about 64% of the arrivals, and the DEP2 instance ran
   hotter per rank. Future layouts should use N identical DEP2 P instances,
   as the B300 reference does (c1280: 3x DEP2 + D DEP8), so that equal
-  in-flight counts mean equal load per rank. This has not been measured here.
+  in-flight counts mean equal load per rank. The latest [c1280](#c1280)
+  point does this (3x DEP2).
 - **D is the remaining gap to B300 at c1280:** C's D step of 26.5 ms at 46
   rows per rank gives ITL P90 8.09 ms; B300's x of 175.4 corresponds to an
   ITL P90 of about 5.7 ms.
 
-### Settings that differ from the ladder
+### Settings that differ from the 11-26 ladder
 
-The c1280 servers use the [c768](#c768) commands with these differences;
+The c1280 servers use the 11-26 c768 commands with these differences;
 everything not listed is as at c768 (including `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS=20`,
 `ATOM_DP_IDLE_WHEN_BLOCKED=1`, `ATOM_PROMPT_IDS_B64=1`, `share_cache`, D
 MegaMoE and 4 D API servers).
@@ -2509,7 +2566,7 @@ MegaMoE and 4 D API servers).
   eight GPUs idle), D DEP8 on a D node, Store owners on two further hosts.
   Each P instance has its own server, DP and handshake ports, selects its
   GPUs with `ROCR_VISIBLE_DEVICES` set to their GPU UUIDs (the two-file
-  diagnostic patch of [c768](#c768)), and uses its own NICs for Store traffic
+  UUID patch described in [Latest stack](#latest-stack-c512-c2048), built on this tree), and uses its own NICs for Store traffic
   (`mooncake_store.rdma_devices`; in A, `rdma0,rdma1,rdma2,rdma3` for P0 and
   `rdma4,rdma5,rdma6,rdma7` for P1). D uses `HIP_VISIBLE_DEVICES=0,...,7`.
 - **P EPLB (every P instance; D keeps EPLB off).**
@@ -2524,7 +2581,7 @@ MegaMoE and 4 D API servers).
   1.3 s on DEP4 and 1.7 s on DEP2, no replicated experts), then kept that
   placement for the rest of the run, 10-22 minutes before the window.
 - **`ATOM_PD_EARLY_HANDOFF=0`** on every P instance: the measured revision of
-  #3773 does not balance several P instances (see
+  #3773 did not retain in-flight prefill load for several P instances (see
   [PRs used and how to configure them](#prs-used-and-how-to-configure-them)).
 - **`MC_TRANSFER_TIMEOUT=300`** on P and D.
 - **D capture sizes.** A and B: the c768 fine table (54 sizes). C: 81 sizes,
@@ -2571,7 +2628,9 @@ MegaMoE and 4 D API servers).
 
 One c2048 run on stack-next with 3P1D: P0 DEP4 (4) + P1 DEP4 (4) on one node,
 P2 DEP2 (2) on another, D DEP8 (8), 18 GPUs, early handoff off. It is
-listed only to show where one D DEP8 stops.
+listed only to show where one D DEP8 stopped on that stack; with the large
+MegaMoE route in graphs and #4064, D later ran about 40 ms per step at 113
+rows per rank ([c2048](#c2048)).
 
 | Point | Layout (GPUs) | x | y | P90 E2E interactivity (tok/s/user) | TTFT mean / P50 / P90 / P99 (ms) | ITL mean / P90 (ms) | Requests | D batch / rank | D step (ms) |
 |---|---|---:|---:|---:|---|---|---:|---:|---:|
@@ -2621,9 +2680,8 @@ and runs on the same host. Against it, this P/D config is better on TTFT mean,
 P50 and P90. The single instance is still slightly better on P99 TTFT, ITL and
 output throughput per GPU. See [Results](#results).
 
-The two-node 1P1D AgentX ladder (c1-c768, P DEP4 + D TP8 Mono or D DEP8,
-12 GPUs) is the main part of this recipe; see
-[1P1D AgentX ladder](#1p1d-agentx-ladder-c1-c768-3600-s).
+The two- and three-node AgentX ladder (c1-c2048, 12-16 GPUs) is the main part
+of this recipe; see [AgentX ladder](#agentx-ladder-c1-c2048-3600-s).
 
 ### What changed relative to the earlier 1P1D config
 
@@ -2636,7 +2694,7 @@ The two-node 1P1D AgentX ladder (c1-c768, P DEP4 + D TP8 Mono or D DEP8,
 | 5 | Store | Mooncake Store on the same host as P/D (optional) | About -2%, within noise. A remote Store works the same way. |
 | 6 | D | `--moe-backend mega` (E19 = E14a + items 6 and 7) | ITL fell from 6.37 to 5.88 ms on Host A, and throughput rose to 7,572 tok/s. |
 | 7 | P | `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS=20` (needs ATOM #3772) | The first forward waits up to 20 ms for a Store load already in flight, instead of recomputing the prefix. |
-| 8 | P | `ATOM_PD_EARLY_HANDOFF=1` (needs ATOM #3773) | P answers the router as soon as it has dispatched the request, so D allocates and pulls KV while P computes. Time from P finish to first token fell from 0.309 to 0.136 s. Measured with a single P instance. On the current PR head the router keeps P charged until P's prefill ends, so several P instances are balanced by their in-flight prefills (covered by router tests, not measured here; see [Caveats](#caveats)). |
+| 8 | P | `ATOM_PD_EARLY_HANDOFF=1` (needs ATOM #3773) | The measured revision answered at dispatch; merged #3773 preserves P's load guard until prefill ends, and #3976 moves the answer to the first positive prefill commit after source allocation. D then allocates and pulls KV while P computes. Time from P finish to first token fell from 0.309 to 0.136 s. Measured with a single P instance. On main the router keeps P charged until P's prefill ends, so several P instances are balanced by their in-flight prefills (covered by router tests, not measured here; see [Caveats](#caveats)). |
 | 9 | P | `ATOM_DP_IDLE_WHEN_BLOCKED=1` (ATOM #3777, merged; on by default on a P/D prefill on main) | A DP rank whose only work is waiting on a Store lookup or load, or on a KV send, no longer forces the group into dummy forwards. Outside the arrival burst, P queueing fell from about 0.22 s to 0.083 s. Ignored while the prefill delayer is on. |
 | 10 | D | `--cudagraph-capture-sizes '[1,2,4,6,8,10,12,14,16,18,20,22,24,28,32,36,40,44,48,64,96,128]'` | D runs batch 15-20 per rank at C256. The old 16→24 step padded those batches. In a same-host A/B, a step at batch 17 was 2.67 ms faster and at batch 19 2.49 ms faster. Batches 16 and 24 changed by ±0.15 ms. Startup time and cudagraph memory (1.53 GB) were unchanged. |
 
@@ -2694,16 +2752,14 @@ commands set them; see
 [PRs used and how to configure them](#prs-used-and-how-to-configure-them)
 for their current defaults):
 
-3. **ATOM [#3772](https://github.com/ROCm/ATOM/pull/3772)** (open):
-   `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS` as measured. The current PR head
-   replaces it with `ATOM_OFFLOAD_LOAD_EVENT_WAIT` (on by default) plus the
+3. **ATOM [#3772](https://github.com/ROCm/ATOM/pull/3772)** (merged):
+   `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS` as measured. Main replaces it with `ATOM_OFFLOAD_LOAD_EVENT_WAIT` (on by default) plus the
    wait itself, `ATOM_OFFLOAD_LOAD_WAIT_HOLD` (on by default).
-4. **ATOM [#3773](https://github.com/ROCm/ATOM/pull/3773)** (open):
-   `ATOM_PD_EARLY_HANDOFF`. Off by default on #3773 alone, which answers at
-   DP dispatch (set `1` on P unless P is saturated; see the high-concurrency
-   notes); on by default with the follow-up
-   [#3976](https://github.com/ROCm/ATOM/pull/3976), which answers when P
-   schedules the request. It is negotiated per (P, D) pair: P offers it only
+4. **ATOM [#3773](https://github.com/ROCm/ATOM/pull/3773)** (merged):
+   `ATOM_PD_EARLY_HANDOFF`. The follow-up
+   [#3976](https://github.com/ROCm/ATOM/pull/3976) (merged 2026-12-02) defaults it to `1`
+   on main and answers only when P commits the first positive prefill work after
+   source allocation. Set `ATOM_PD_EARLY_HANDOFF=0` to opt out. It is negotiated per (P, D) pair: P offers it only
    with single-node DP and without router-chunked mode, the router asks for
    it only when D can take the chunked receive, and every other pair keeps
    the legacy relay.
@@ -2922,13 +2978,13 @@ in the D command above.
 `ATOM_PD_EARLY_HANDOFF` was measured with one P instance. In the measured
 revision, P's answer at dispatch also ended the router's load charge for P,
 so with several P instances atomesh's least-loaded choice no longer saw each
-P's queue depth. The current #3773 head keeps P's load, prefill tokens
+P's queue depth. Merged #3773 keeps P's load, prefill tokens
 included, until P reports the prefill's end (line 2 of its answer), so the
 choice between several P instances sees the prefills still running. Router
 tests cover this; no multi-P run with early handoff on has been made with
-this recipe. On #3773 alone it is off by default (set `1` on P, keep `0`
-where P is saturated); with the follow-up #3976 it is on by default and P
-answers when it schedules the request's prefill. `ATOM_PD_EARLY_HANDOFF=0`
+this recipe. On main (#3773 plus #3976, merged 2026-12-02) it is on by default,
+answering only at the first positive prefill commit
+after source allocation. The frozen measurements retain their original settings. `ATOM_PD_EARLY_HANDOFF=0`
 on P turns it off.
 
 ### 4. Router and encoding ingress
@@ -3090,8 +3146,8 @@ What the tables show:
 - ATOM #3187 and aiter #7788 were open when this was measured; both have
   since been merged. The commits listed above are the ones measured; the
   merged versions have not been measured with this appendix. The best
-  configuration also depends on ATOM #3772 and #3773 (open) and #3777
-  (merged); their defaults have changed since, see
+  configuration also used earlier revisions of ATOM #3772, #3773 and #3777
+  (all now merged); their defaults have changed since, see
   [PRs used and how to configure them](#prs-used-and-how-to-configure-them).
 - **P99 TTFT is bound by the arrival burst.** P99 is 12.0-12.4 s with or
   without items 6-9, because the burst about 300 s into the window queues
@@ -3099,7 +3155,7 @@ What the tables show:
   the non-burst tail, but not this.
 - **Early handoff (8) was measured with a single P instance.** In the measured
   revision, the router stopped seeing P load once P answered early, so
-  several P instances were not balanced; the current #3773 head keeps P
+  several P instances were not balanced; merged #3773 keeps P
   charged until its prefill ends, see
   [Best configuration](#best-configuration). Under a burst, D also reserves
   pages for requests still queued on P. In the A/B, D's mean waiting
@@ -3122,3 +3178,55 @@ What the tables show:
   power-of-two GPU count per instance, and atomesh has neither weighted
   routing nor P-instance affinity. A 6:2 GPU split, 2P1D (P DEP4 + P DEP2 +
   D DEP2, 8 GPUs), was measured and lost: ITL rose to 12 ms and TTFT to 2.9 s.
+
+### Early handoff C1024 functional lifecycle validation (2026-12-01)
+
+**PASS_WITH_NOTES**, independently audited. Tested production code:
+`ba3c7f0bda5987e6a9705b9a67d22f32e8699aa6`. This is a functional load/lifecycle
+check, not a new AgentX/SA performance point, an A/B comparison or output-quality
+validation. The historical measurements above remain unchanged.
+
+- Cold-started one P DEP2 and one D DEP4 on six MI355X GPUs, with a fresh
+  128 GiB Mooncake Store, FP8 KV, FP4 index and DSpark 5 using real rejection
+  sampling (no fixed acceptance length). Four separate warmup requests passed.
+  C1024 used fixed seed 42 and mixed real-code 2K/16K/30K inputs; workload SHA256
+  `5131ce91102118d24520597af5c6b18d04b34dfb6e16b6c38bd49036f10f931a`.
+- The 900-second admission window admitted **66,075** normal requests
+  (899.988815 s admission span). All eventually completed HTTP 200 with actual
+  text and completion markers after natural client drain: **0 failures, empty
+  responses or unexpected cancellations**. This does not mean all completed
+  before the 900-second cutoff. Maximum normal E2E was 153.364 s; GPU residence
+  beyond the 301-second queue boundary was not exercised. That boundary is
+  covered separately by the real CPU Scheduler/Store refusal regression.
+- P's two owners simultaneously reached **128/128 actual state slots** in
+  repeated samples, with real queued requests (693 at the observed boundary).
+  All six P/D owner samples remained fresh and the metrics error counter stayed
+  zero. Store completed 1,664 batch puts / 52,247 items, with failure counters zero.
+- **32 deliberate cold >30K nonce disconnects** were checked separately:
+  16 before output and 16 after output, all expected. Before-output alone does
+  not prove cancellation while still queued on P. Sixteen P resources initially
+  remained pinned after cancellation. Within **65.59 s**, three successive fresh,
+  advancing per-owner samples showed actual state/transfer slots, queues,
+  deferred frees, sources, pins, claims and orphan loads all zero. The cleanup
+  delay's per-request cause has not been established; cleanup was not immediate.
+- P/D worker logs had no ERROR/Traceback or actual timeout; workers remained
+  alive after drain. **Router logs contained 103 P HTTP send ERRORs**, one for
+  each of 103 different measured requests; every one ultimately completed
+  HTTP 200 with text and its completion marker through internal recovery.
+  They are not caused by early handoff: the same workload on the same commit
+  with `ATOM_PD_EARLY_HANDOFF=0` had 53 errors from the same call site, also all
+  recovered. The cause is a keep-alive mismatch. The API server's uvicorn closes
+  idle connections after 5 s (its default `--timeout-keep-alive`), while the
+  router's connection pool keeps them 50 s (`pool_idle_timeout` in
+  `atom/mesh/src/app_context.rs`). A request sent on a connection the server has
+  just closed fails on its first write, and the router's RetryExecutor resends
+  it on a fresh connection.
+- Rerun on `ea33b12de5` with the flag at `1` and `--timeout-keep-alive 75` on P
+  and D (longer than the router's 50 s), same topology and workload: **0 router
+  P send errors** and 0 failed, empty or unexpected-cancel responses over 72,108
+  measured requests; 32/32 deliberate cancels behaved as expected and the
+  server drained. All rails were initialized before measurement; see the
+  #4044 dependency above for the cold-rail case.
+- Tracked production sources were verified unchanged before/after the run;
+  the deployment mount was writable, not an immutable/read-only mount. Models
+  and Store were stopped after validation.
