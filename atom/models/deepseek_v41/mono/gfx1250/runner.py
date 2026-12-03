@@ -180,6 +180,13 @@ class SingleStepRunner(StepInputs, RunnerDebug):
             torch.empty(2, dtype=torch.int32, pin_memory=True),
             torch.cuda.Event(),
         )
+        # the verdict's own: queued behind the target launch, settled before the next launch is enqueued -- that is
+        # before ModelRunner hands out this step's tokens (it does so after the next step's run_model)
+        self._verify_watch = PollWatch(
+            self.rank,
+            torch.empty(2, dtype=torch.int32, pin_memory=True),
+            torch.cuda.Event(),
+        )
         # every width built now (each a compile or a disk-cache load, then a TP barrier: ``prepare``), not on its first
         # step: a width first met mid-serve stalled every request for its JIT (~18 s cold)
         t0 = time.perf_counter()
@@ -290,6 +297,12 @@ class SingleStepRunner(StepInputs, RunnerDebug):
         launches = self._fast_launchers(rows)
         args = (*self._launch_args(), torch.cuda.current_stream())
 
+        # the previous step's poll-timeout counter, as of its target launch (``verify_outputs``): its tokens are not
+        # handed out yet (ModelRunner does that after this step's run_model), and a timed-out step's must not be. The wait
+        # is for a step that is nearly done by the time the host reaches here (the host prepared this step meanwhile).
+        if not torch.cuda.is_current_stream_capturing():
+            self._verify_watch.settle()
+
         er = self._eng_rows
 
         def first():  # the step's device preparation (the Engram stage first) and its first launch
@@ -374,6 +387,7 @@ class SingleStepRunner(StepInputs, RunnerDebug):
                 .clone()
             )
             self.verify_ready.record()
+            self._verify_watch.start(self.scratch["cyc"].view(torch.int32)[:2])
         out.record_stream(cur)
         verdict.record_stream(cur)
         cur.wait_event(self.verify_ready)
