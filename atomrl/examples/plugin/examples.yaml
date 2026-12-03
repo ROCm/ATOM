@@ -58,7 +58,7 @@ examples:
     title: "vime RL on Qwen3-8B with the AtomRL Megatron bridge"
     image: vime-plugin
     command: cd {atomrl} && STEPS={steps} LOG={log}.vime bash examples/plugin/vime/run.sh
-    notes: Needs VIME_ROOT in the image (see vime/README.md); pass --env VIME_ROOT=<path>.
+    notes: The pinned vime-test image sets VIME_ROOT=/workspace/vime.
 
   - id: miles-plugin-qwen3-8b
     title: "miles RL on Qwen3-8B with AtomRL Megatron/Lumen hooks"

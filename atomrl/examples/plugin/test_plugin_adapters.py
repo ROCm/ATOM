@@ -56,6 +56,11 @@ def test_plugin_examples_include_miles_without_restoring_legacy_trees():
     assert not any("trl" in example_id for example_id in ids)
     assert not (PROJECT_ROOT / "lumen" / "examples" / "rl" / "trl").exists()
     assert not (PROJECT_ROOT / "lumen" / "examples" / "rl" / "verl").exists()
+    vime = next(
+        example for example in manifest["examples"] if example["id"].startswith("vime-")
+    )
+    assert "--env VIME_ROOT" not in vime["notes"]
+    assert "/workspace/vime" in vime["notes"]
 
 
 def test_plugin_docker_sources_require_explicit_revisions():
@@ -988,6 +993,29 @@ def test_reward_pipeline_preserves_host_reward_objects(monkeypatch):
     )
 
     assert sample.reward is reward
+
+
+def test_reward_pipeline_rejects_scalar_batch_result(monkeypatch):
+    rollout_adapter = importlib.import_module("atomrl.plugin._sglang_host_rollout")
+    reward_module = types.ModuleType("miles.rollout.rm_hub")
+
+    async def batched_async_rm(_args, _samples):
+        return 0.75
+
+    reward_module.batched_async_rm = batched_async_rm
+    monkeypatch.setitem(sys.modules, "miles.rollout.rm_hub", reward_module)
+
+    with pytest.raises(
+        TypeError,
+        match="returned float, expected one reward per sample",
+    ):
+        asyncio.run(
+            rollout_adapter._score_samples(
+                "miles",
+                SimpleNamespace(group_rm=False),
+                [[SimpleNamespace(reward=None)]],
+            )
+        )
 
 
 def test_rollout_sleeps_when_generation_raises(monkeypatch):

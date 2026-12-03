@@ -50,7 +50,13 @@ async def _score_samples(
                 f"{framework} batched reward function returned "
                 f"{type(rewards).__name__}, expected one reward per sample"
             )
-        rewards = list(rewards)
+        try:
+            rewards = list(rewards)
+        except TypeError as error:
+            raise TypeError(
+                f"{framework} batched reward function returned "
+                f"{type(rewards).__name__}, expected one reward per sample"
+            ) from error
         if len(rewards) != len(samples):
             raise ValueError(
                 f"{framework} batched reward function returned {len(rewards)} "
