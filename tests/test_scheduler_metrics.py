@@ -82,6 +82,8 @@ def test_engine_push_loops_use_shared_interval(monkeypatch, kind, configured, in
         _report_backlog=False,
         _idle_when_blocked=False,
         _dp_group_hidden_work=False,
+        _dp_slot=None,
+        _dp_command_due=False,
         label="test",
         utility_queue=None,
         kv_transfer_enabled=False,

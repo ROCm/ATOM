@@ -79,6 +79,8 @@ class _Engine:
     _dp_group_hidden_work = False
 
     def __init__(self, schedule, interval_steps=INTERVAL_STEPS):
+        self._dp_slot = None
+        self._dp_command_due = False
         self._schedule = list(schedule)
         self._pass = -1
         self.stats = EngineStats(
