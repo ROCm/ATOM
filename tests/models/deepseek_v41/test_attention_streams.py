@@ -97,7 +97,14 @@ def context(monkeypatch, main, *, in_hipgraph):
 
 
 # hidden, qr, qr_scale, cache, step, rope: a step with a request to score.
-SELECT_ARGS = (None, None, None, None, SimpleNamespace(requests=(0,)), None)
+SELECT_ARGS = (
+    None,
+    None,
+    None,
+    None,
+    SimpleNamespace(requests=(0,), prefill_attention_graph=False),
+    None,
+)
 # hidden, cache, step, rope
 COMPRESS_ARGS = (None, None, SELECT_ARGS[4], None)
 

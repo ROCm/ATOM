@@ -42,8 +42,10 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 # sha256 of core's attention forward/preparation helpers, comments and blank
 # lines stripped. vLLM keeps preparation inside its existing attention break;
 # native TokenGraph's fixed/live placement does not change the copied math.
+# Audited DPA conditional capture: plugin_config disables the native branch,
+# so the plugin retains its existing eager preparation/MLA and identical math.
 CORE_PREPARE_DIGEST = "be867dc7c7620cf8"
-CORE_FORWARD_DIGEST = "5e0b7a6b4b987668"
+CORE_FORWARD_DIGEST = "80eb77692bb328c3"
 
 
 @pytest.fixture
@@ -294,7 +296,10 @@ def test_core_fused_output_scale_crosses_break_without_copy(core_attention, stag
         kv_fp8=True,
     )
     step = SimpleNamespace(
-        requests=() if stage == "idle" else (object(),), decode=stage == "decode"
+        requests=() if stage == "idle" else (object(),),
+        decode=stage == "decode",
+        prefill_attention_graph=False,
+        prefill_window_fusion=False,
     )
     attention = SimpleNamespace(
         spec=SimpleNamespace(layer_id=0, kv_owner=0),
@@ -370,6 +375,7 @@ def _core_forward() -> str:
             "_fused_output_buffers",
             "_zero_mxfp8",
             "_prepare_fused_attention",
+            "_prepare_fused_attention_rows",
             "_prepare_fused_attention_live",
             "_prepare_attention",
             "_prepare_attention_live",
