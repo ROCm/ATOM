@@ -706,6 +706,8 @@ def causal_conv1d_fn(
             has_initial_state=has_initial_state,
             activation=activation,
             pad_slot_id=pad_slot_id,
+            # aiter memoizes its 2D path's chunk schedule here, once a step
+            metadata=metadata,
         )
 
     # Store original dtype to cast back at the end

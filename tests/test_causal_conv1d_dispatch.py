@@ -26,6 +26,9 @@ def launched(monkeypatch):
 
     def tiles(x, weight, bias, conv_states, query_start_loc, k_dim, v_dim, **kw):
         calls.append("aiter")
+        calls.append(
+            {k: kw[k] for k in ("cache_indices", "has_initial_state", "pad_slot_id")}
+        )
         tokens = x.shape[1]
         return (
             x.new_empty(tokens, k_dim),
@@ -88,5 +91,20 @@ def test_the_gdn_call_keeps_the_row_kernel(launched, width):
 @pytest.mark.parametrize("width", [3, 4])
 def test_the_kda_opt_in_takes_aiters_tiles(launched, width):
     q, k, v = _gdn_prefill(width, token_tiles=True)
-    assert launched == ["aiter"]
+    assert launched[0] == "aiter" and len(launched) == 2
+    assert launched[1]["cache_indices"].tolist() == [0, 1]
+    assert launched[1]["has_initial_state"].tolist() == [True, False]
+    assert launched[1]["pad_slot_id"] == cc.PAD_SLOT_ID
     assert (q.shape, k.shape, v.shape) == ((37, 512), (37, 512), (37, 1024))
+
+
+def test_prefix_caching_keeps_the_row_kernel_under_the_opt_in(launched, monkeypatch):
+    real = cc.causal_conv1d_fn
+
+    def with_apc(*a, **kw):
+        kw["block_idx_last_scheduled_token"] = torch.zeros(2, dtype=torch.int32)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(cc, "causal_conv1d_fn", with_apc)
+    _gdn_prefill(4, token_tiles=True)
+    assert launched == ["row"]
