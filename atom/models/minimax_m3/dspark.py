@@ -57,6 +57,7 @@ from typing import TYPE_CHECKING, ClassVar
 import torch
 from aiter import QuantType, dtypes
 from aiter.dist.parallel_state import (
+    get_dp_group,
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
@@ -66,6 +67,7 @@ from torch import nn
 
 from atom.config import QuantizationConfig
 from atom.distributed.ulysses_sp import sp_is_enabled
+from atom.model_ops.dp_vocab_shard_pad import shard_gemm_pad
 from atom.model_ops.dspark_markov_argmax import (
     dspark_markov_block_argmax_tp,
     markov_block_packed,
@@ -487,8 +489,10 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         self.max_num_seqs = atom_config.max_num_seqs
         self._bt16 = None
         # The sharded Markov block's per-position packed bests, allocated with
-        # the block rows (`markov_block_packed`)
+        # the block rows (`markov_block_packed`); under DP attention the block
+        # it folds holds every DP rank's rows (`_head_and_sample_dp`).
         self._mk_packed = None
+        self._dp_size = atom_config.parallel_config.data_parallel_size
 
     # ---- drafting entry points (called by the proposer) --------------------
 
@@ -520,7 +524,9 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         self._alloc_markov_packed(T, device)
 
     def _alloc_markov_packed(self, num_draft: int, device) -> None:
-        self._mk_packed = markov_block_packed(num_draft, self.max_num_seqs, device)
+        self._mk_packed = markov_block_packed(
+            num_draft, self.max_num_seqs * self._dp_size, device
+        )
 
     def prepare_paged_block(
         self,
@@ -641,9 +647,80 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         )
         return out_ids, None
 
+    def _dp_markov_sample_pad(self, hidden, anchor_ids) -> "int | None":
+        """The GEMM row pad of the DP-vocab-sharded block, or None to keep the
+        replicated head (DeepSeek-V4.1's `_dp_markov_sample_pad`: the same
+        gate and pad).
+
+        Under DP attention the LM head is whole on every rank (TP 1), so every
+        rank's draft reads the full ``[V, H]`` head for a few rows. The head's
+        own gate decides (`_can_use_dp_sharded_argmax`: a pure-DP, DP-uniform
+        draft of at most ``ATOM_DP_DRAFT_ARGMAX_MAX_ROWS`` rows, every term
+        DP-agreed); the Markov tables must take the fused pick, and the anchors
+        ride the hidden gather as one extra row. The pad is `shard_gemm_pad`'s,
+        measured so the shard GEMM is bit-identical to the replicated one: the
+        ids are the replicated head's on every shape it serves.
+        """
+        head, markov = self.lm_head, self.markov_head
+        if (
+            head is None
+            or self.emit_confidence
+            or head.bias is not None
+            or sp_is_enabled()
+            or not markov.fused_sample
+            or markov_weights_unsupported(
+                markov.markov_w1.weight, markov.markov_w2.weight
+            )
+            is not None
+        ):
+            return None
+        if not head._can_use_dp_sharded_argmax(get_forward_context().context):
+            return None
+        if not head.payload_fits_row(hidden, anchor_ids):
+            return None
+        dp = get_dp_group()
+        return shard_gemm_pad(
+            head, hidden.shape[0], dp.rank_in_group, dp.world_size, dp.cpu_group
+        )
+
+    def _head_and_sample_dp(self, hidden, anchor_ids, num_draft, pad: int):
+        """``head_and_sample`` with the LM head's vocab sharded over DP; the
+        same ids. One all-gather brings every rank's ``[B * T, H]`` rows and
+        anchors, each rank projects them onto its ``V / dp`` slice (``pad``
+        zero rows appended, `shard_gemm_pad`) -- both the head's
+        `_dp_gathered_shard_logits` -- and `dspark_markov_block_argmax_tp`
+        picks the block over the DP group (only ``(max, id)`` per position
+        crosses ranks). Each rank keeps its rows."""
+        bs = anchor_ids.shape[0]
+        head, markov = self.lm_head, self.markov_head
+        dp = get_dp_group()
+        world, rank = dp.world_size, dp.rank_in_group
+        vshard = head.num_embeddings // world
+        base_logits, anchors = head._dp_gathered_shard_logits(
+            hidden, dp, pad=pad, payload=anchor_ids
+        )
+        if self._mk_packed is None:
+            self._alloc_markov_packed(num_draft, base_logits.device)
+        out_ids = anchor_ids.new_empty(world * bs, num_draft)
+        dspark_markov_block_argmax_tp(
+            base_logits.view(world * bs, num_draft, vshard),
+            anchors.reshape(world * bs),
+            markov.markov_w1.weight,
+            markov.markov_w2.weight,
+            out_ids,
+            rank * vshard,
+            dp,
+            self._mk_packed,
+            use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER,
+        )
+        return out_ids[rank * bs : (rank + 1) * bs], None
+
     def head_and_sample(self, hidden, anchor_ids, num_draft):
         if self._sharded_markov_sample():
             return self._head_and_sample_sharded(hidden, anchor_ids, num_draft)
+        pad = self._dp_markov_sample_pad(hidden, anchor_ids)
+        if pad is not None:
+            return self._head_and_sample_dp(hidden, anchor_ids, num_draft, pad)
         bs = anchor_ids.shape[0]
         base_logits = self.lm_head(hidden).view(bs, num_draft, -1)
         out_ids = anchor_ids.new_empty(bs, num_draft + 1)
