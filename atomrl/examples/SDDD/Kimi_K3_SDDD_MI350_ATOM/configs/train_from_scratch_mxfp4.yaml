@@ -1,0 +1,299 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+# Kimi K3 DSpark draft distillation, MXFP4 -- MI350 (4x ATOM TP=8 teachers +
+# 1x 8-GPU draft node).
+#
+# train_from_scratch.yaml with the draft's selected GEMMs run in MXFP4. Only
+# quantization.training and the checkpoint directory differ, so both recipes
+# read the same token cache and eval slice. The weights and optimizer state
+# stay bf16 and fp32; scripts/export_mxfp4.py writes the MXFP4 checkpoint ATOM
+# serves.
+#
+# Four resident Ray actors each own one ATOM TP=8 node. Whole batches are sent
+# round-robin; every actor prefills the response stored in the dataset and
+# publishes hidden states. There is no teacher decode sweep. The 8-rank draft
+# node reads disjoint per-sequence keys through Mooncake TCP while the teachers
+# keep producing into a bounded queue.
+#
+# The run trains from random initialisation for three epochs at a 32768-token
+# window, cosine 5e-5 -> 2e-6.
+#
+# MODEL_PATH, DATASET_PATH and EVAL_FIXED_PATH come from the environment; the
+# launch scripts export them and also pass the token cache and checkpoint
+# directories as overrides.
+#
+# Usage:
+#   CONFIG_NAME=train_from_scratch_mxfp4.yaml bash scripts/launch_multinode.sh
+
+cluster:
+  gpus_per_node: 8
+  num_nodes: 1
+
+policy:
+  model_name: ${oc.env:MODEL_PATH}
+  training_backend: fsdp2
+  generation_backend: hf
+  # Recorded when the released training set was prepared: 32768 keeps
+  # 2,468,457 of its 2,468,462 rows, 16384 would drop 0.7% and 8192 would drop
+  # 6.6%, and the rows dropped are the long ones the set was generated to
+  # cover.
+  max_total_sequence_length: 32768
+  # Keep this optimizer block as a unit: it is the reference DSpark recipe.
+  train_global_batch_size: 128
+  train_micro_batch_size: 1
+  # Peak value, reached after the 4% warmup.
+  learning_rate: 5.0e-5
+  weight_decay: 0.0
+  max_grad_norm: 1.0
+  # Not 0. A single-epoch run with min_lr 0 took the learning rate to 7.6e-10
+  # and the eval acceptance length went flat at 1.613-1.617 from step 3300 on.
+  # That was the schedule, not the data running out, and it also meant a second
+  # epoch could not simply be appended. 2.0e-6 is 1/25 of the peak: the cosine
+  # still anneals over the full three epochs and a later continuation starts
+  # from a learning rate that is not zero.
+  min_lr: 2.0e-6
+  warmup_ratio: 0.04
+  # One cosine across all three epochs.
+  lr_decay_style: cosine
+
+algorithm:
+  name: spec_distill
+  spec_distill:
+    draft_type: dspark
+    loss_type: dspark
+    sequential_mode: streaming_disaggregated
+    # The launcher overrides this with the number of teacher nodes it found.
+    teacher_replicas: 4
+    teacher_actor_prefix: kimi-k3-sddd-teacher
+    # Two queued batches per replica keep all four teachers busy while the
+    # draft consumes the oldest completed batch.
+    stream_prefetch_batches: 8
+    # Each draft rank gets rows of about equal total length, so no rank waits
+    # on one that drew the long rows.
+    balance_disagg_rows: true
+    # The launcher overrides this with a file on shared storage.
+    teacher_weights_path: /dev/shm/atomrl_cache/kimi_k3_teacher_static_weights.pt
+    # DSpark position decay: w_k = exp(-k / gamma)
+    loss_decay_gamma: 4.0
+    num_target_layers: 5
+    # These five layers are the draft's feature contract; the teacher must
+    # capture exactly these. The teacher captures the residual stream after
+    # each layer, shared experts included, through the layer's
+    # aux_hidden_state, as the served draft reads it. Its hidden_states entry
+    # already holds all five layers
+    # (5 x 7168 = 35840 features per token). Changing the layers means changing
+    # num_target_layers and the draft's input width with them, and the exported
+    # draft's target_layer_ids.
+    aux_hidden_state_layer_ids: [2, 23, 47, 71, 89]
+    # The main driver of peak draft memory (57.8 GiB measured at 512).
+    anchor_num: 512
+    # DSpark loss weights
+    ce_loss_alpha: 0.1
+    l1_loss_alpha: 0.9
+    confidence_loss_alpha: 1.0
+  teacher:
+    model_name: ${oc.env:MODEL_PATH}
+    inference_backend: atom
+    tensor_parallel_size: 8
+    gpu_ids: [0, 1, 2, 3, 4, 5, 6, 7]
+    quantization: ""
+    # Off-policy: the dataset already stores Kimi K3's responses. The teachers
+    # only prefill them and publish hidden states.
+    generate_mode: prefill
+    transport: mooncake
+    # ATOM writes a request's hidden states once per scheduler step, under a
+    # key that a later write replaces. Chunked prefill and prefix caching both
+    # split or shorten that write, and ATOM enables both unless told otherwise,
+    # so both are switched off here. The teacher actor refuses to start if
+    # either is on or if a setting below is not an ATOM engine setting.
+    atom:
+      max_model_len: 32768
+      # 24, not 32. At 32 some batch packings hung a teacher's collective
+      # communication at the same step every time; at 24 the run passed that
+      # step and the teacher's step time was unchanged within noise. If a
+      # resumed run times out in extract_hidden at the same step again, change
+      # how batches pack rather than restarting unchanged: the sampler replays
+      # the same batches. Do not lower max_num_batched_tokens for this.
+      max_num_seqs: 24
+      # One full sequence per scheduler step. Lowering this below
+      # max_model_len truncates the captured hidden states.
+      max_num_batched_tokens: 32768
+      enable_prefix_caching: false
+      enable_chunked_prefill: false
+      # 0.90 ran a teacher out of memory on batches of 330-390k tokens: after
+      # the prefill, about 3.5 GiB more is needed to stage the hidden states.
+      gpu_memory_utilization: 0.80
+      # The serving precision of the target, so the draft trains on the
+      # features it will see when deployed. ATOM's default is bf16.
+      kv_cache_dtype: fp8
+      index_cache_dtype: fp8
+      enforce_eager: true
+  draft:
+    # Trained from random initialisation. To start from saved weights instead,
+    # set from_scratch to false and resume_from to their directory; the
+    # trainer refuses a resume_from path while from_scratch is true.
+    from_scratch: true
+    resume_from: null
+    # ---- Aligned with Inferact/Kimi-K3-DSpark config.json ----
+    num_layers: 5
+    num_heads: 64
+    num_kv_heads: 64
+    ffn_dim: 14336
+    rms_norm_eps: 1.0e-5
+    rope_theta: 50000.0
+    rope_scaling_type: yarn
+    rope_scaling_factor: 32.0
+    rope_original_max_pos: 32768
+    rope_beta_fast: 32.0
+    rope_beta_slow: 1.0
+    rope_mscale: 1.0
+    rope_mscale_all_dim: 1.0
+    dtype: bfloat16
+    # ---- MLA dimensions ----
+    q_lora_rank: 1536
+    kv_lora_rank: 512
+    qk_nope_head_dim: 128
+    qk_rope_head_dim: 64
+    v_head_dim: 128
+    # ---- DSpark-specific ----
+    markov_rank: 256
+    markov_head_type: vanilla
+    enable_confidence_head: true
+    confidence_head_with_markov: true
+    mask_token_id: 163837
+    block_size: 7
+
+mooncake:
+  # TCP, not RDMA. On hosts whose HCAs allow one RDMA client per device per
+  # process, a teacher's producer pool tops out at (number of HCAs) x 2 GiB,
+  # which is less than the roughly 24 GiB one batch of 128 sequences publishes,
+  # so the request never completes and extract_hidden times out with no step
+  # done. TCP has no memory-region limit; it measured 2.0 GiB/s put and
+  # 4.44 GiB/s cross-node get with eight fetchers.
+  protocol: tcp
+  # Empty under TCP.
+  device_name: ""
+  enable_gpu_direct: false
+  enable_hard_pin: true
+  # One teacher segment holds every batch that teacher has in flight. 256 GB
+  # is sized for the 32768 window and is touched lazily. The launcher overrides
+  # this from MOONCAKE_GLOBAL_SEGMENT_SIZE, so change it there.
+  global_segment_size: 256GB
+  # Per-sequence staging buffer for the five aux layers plus the final hidden
+  # state.
+  local_buffer_size: 8GB
+  # The default is 90 seconds. 300 only adds tolerance to a slow teacher.
+  get_retry_max_wait_seconds: 300.0
+
+quantization:
+  training:
+    fp8: null
+    lumen_norm: true
+    # MXFP4 installs the forwards of the Linear layers it selects itself.
+    lumen_linear: false
+    hf_attn_patch: true
+    mxfp4: true
+    # The per-layer GEMMs ATOM serves in MXFP4. fc (context_proj once
+    # exported), the q/kv-A projections ATOM fuses into fused_qkv_a_proj and
+    # both heads stay bf16. scripts/export_mxfp4.py derives ATOM's exclude list
+    # from this selection, and refuses one that quantizes only one half of a
+    # pair ATOM fuses (q_a_proj with kv_a_proj_with_mqa, gate_proj with
+    # up_proj).
+    mxfp4_quant_weight_selection:
+      mode: explicit
+      include_quant_weight:
+        - layers.*.mlp.gate_proj.weight
+        - layers.*.mlp.up_proj.weight
+        - layers.*.mlp.down_proj.weight
+        - layers.*.self_attn.q_b_proj.weight
+        - layers.*.self_attn.kv_b_proj.weight
+        - layers.*.self_attn.o_proj.weight
+      exclude_quant_weight:
+        - fc.weight
+        - layers.*.self_attn.q_a_proj.weight
+        - layers.*.self_attn.kv_a_proj_with_mqa.weight
+        - markov_head.*
+        - confidence_head.*
+    # The token count changes every step; padding the weight-gradient GEMM
+    # rows to a power of two (at least 256) keeps the run on a handful of GEMM
+    # shapes instead of one per count.
+    mxfp4_wgrad_padding: power2
+    # Shapes AITER's tuned table gives an ASM kernel run on it; the rest run
+    # on Triton.
+    mxfp4_gemm_backend: static
+  rollout_correction:
+    enabled: false
+
+dataset:
+  chat_template: kimi-k3
+  # The final assistant turn is Kimi K3's output; earlier assistant turns are
+  # conversation history and are not distilled.
+  last_turn_loss_only: "true"
+  min_loss_tokens: 14
+  # Rendering the 2.47M-row training set is CPU-heavy. Warm the cache with
+  # selfcheck/preprocess_dataset.py using these same values, otherwise the
+  # trainer pays for it after the teachers have claimed their GPUs.
+  # num_preprocess_workers is the one value that is not in the cache key.
+  num_preprocess_workers: 120
+  # The launcher overrides this with TOKEN_CACHE_DIR.
+  cache_dir: /dev/shm/atomrl_cache
+  # A row whose stored response does not fit the window is dropped, never
+  # truncated.
+  drop_overlong: true
+  # Must be true. Kimi K3 keeps its reasoning: the template's thinking argument
+  # decides whether the response starts on the think channel, so false renders
+  # a different dataset, under a different cache key, that the model was not
+  # trained to produce.
+  thinking: true
+
+reward:
+  type: function
+  function: math_reward
+  # The released training set is ZhuoBohang-AMD/Kimi-K3-Draft-mxfp4-training-data
+  # on Hugging Face (2,468,462 rows). After changing the data, preprocess again
+  # and recompute num_training_steps.
+  dataset: ${oc.env:DATASET_PATH}
+
+eval:
+  enabled: true
+  interval: 1500
+  # After 1500, 3000, ... completed steps, not after 1, 1501, 3001, ...
+  interval_on_completed_steps: true
+  # Must stay a multiple of world_size * micro_batch_size (8 * 2).
+  num_samples: 128
+  micro_batch_size: 2
+  # eval/* is the tail of the shuffled training data. eval_fixed/* is a file
+  # written once by selfcheck/build_eval_slice.py from the same data,
+  # preprocessing values and seed, so it stays comparable between runs.
+  extra_slices:
+    - path: ${oc.env:EVAL_FIXED_PATH}
+      prefix: eval_fixed
+
+checkpointing:
+  # The launcher overrides this with CKPT_DIR on shared storage.
+  checkpoint_dir: /dev/shm/checkpoints/kimi_k3_dspark_mxfp4_atom
+  # One every save_steps steps, plus one after the last step.
+  save_steps: 500
+  save_total_limit: 10
+  # Keep false here. To recover from a failure, launch again with
+  # EXTRA_OVERRIDES="checkpointing.resume=true": the newest checkpoint in
+  # checkpoint_dir restores the model, the optimizer and the schedule, and
+  # num_training_steps stays as it is.
+  resume: false
+
+logger:
+  wandb_enabled: false
+  log_interval: 1
+
+# Follows from the dataset: 2,468,457 rows were recorded as surviving
+# preprocessing when the released set was prepared, the last 128 are held out
+# for eval, and (2,468,457 - 128) // 128 = 19,283 steps make one epoch; three
+# epochs are 57,849. Check the row count selfcheck/preprocess_dataset.py
+# prints against that; if it differs, or after changing the data or the
+# window, pass the step count it prints with
+# EXTRA_OVERRIDES="num_training_steps=N". It is also the length of the cosine
+# schedule.
+num_training_steps: 57849
+seed: 42

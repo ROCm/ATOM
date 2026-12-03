@@ -592,3 +592,126 @@ def test_a_draft_ignores_the_targets_quantization():
             draft_quant_config(fp8, draft="test")
         accepted = draft_quant_config(fp8, draft="test", accepted={_spec_of(fp8)})
         assert accepted.quant_method == "fp8"
+
+
+# ---- the Kimi-K3 MLA draft's own quantization --------------------------------
+
+# The `quantization_config` the AtomRL MXFP4 export writes into config.json.
+_K3_DSPARK_MXFP4 = {
+    "quant_method": "quark",
+    "global_quant_config": {
+        "weight": {"qscheme": "per_group", "dtype": "fp4_e2m1"},
+        "input_tensors": {"is_dynamic": True},
+    },
+    "exclude": ["context_proj", "layers.*.self_attn.fused_qkv_a_proj"],
+}
+
+
+def _k3_draft_cfg(quantization_config):
+    return types.SimpleNamespace(
+        hidden_size=8,
+        intermediate_size=16,
+        target_hidden_size=8,
+        num_target_layers=2,
+        num_hidden_layers=2,
+        rms_norm_eps=1e-6,
+        vocab_size=16,
+        dspark_noise_token_id=15,
+        dspark_target_layer_ids=[1, 2],
+        dspark_markov_rank=4,
+        quantization_config=quantization_config,
+    )
+
+
+class _TargetAtomConfig:
+    """The atom config a draft is handed: a copy of the target's, whose quant
+    config describes the target checkpoint and must not reach the draft."""
+
+    def __init__(self, hf_config):
+        self.hf_config = hf_config
+
+    @property
+    def quant_config(self):
+        raise AssertionError("the draft read the target's quant_config")
+
+
+def _k3_draft_layer_quant(load, monkeypatch, quantization_config):
+    """Build the Kimi-K3 MLA draft over stand-in layers; returns the module and
+    the quant config each draft layer was handed."""
+    import torch
+
+    mod = load("atom.models.kimi_k3_dspark")
+    # Under the stand-ins AITER's dtype table is a MagicMock, which parses
+    # every checkpoint dtype to the same object.
+    names = ("bf16", "fp32", "fp4x2", "fp8", "i8")
+    monkeypatch.setattr(
+        load("atom.quant_spec"),
+        "d_dtypes",
+        {name: getattr(mod.dtypes, name) for name in names},
+    )
+    handed = []
+
+    def layer(atom_config, config, quant_config, layer_num, prefix=""):
+        handed.append(quant_config)
+        return torch.nn.Identity()
+
+    monkeypatch.setattr(mod, "K3DSparkDecoderLayer", layer)
+    monkeypatch.setattr(mod, "ReplicatedLinear", lambda *a, **k: torch.nn.Identity())
+    monkeypatch.setattr(mod, "RMSNorm", lambda *a, **k: torch.nn.Identity())
+    mod.KimiK3DSpark(_TargetAtomConfig(_k3_draft_cfg(quantization_config)))
+    return mod, handed
+
+
+def test_k3_dspark_draft_accepts_its_own_mxfp4_config(monkeypatch):
+    with atom_without_aiter() as load:
+        mod, handed = _k3_draft_layer_quant(load, monkeypatch, _K3_DSPARK_MXFP4)
+        assert len(handed) == 2 and handed[0] is handed[1]
+        spec = handed[0].global_spec
+        assert (spec.quant_type, spec.quant_dtype) == (
+            mod.QuantType.per_1x32,
+            mod.dtypes.fp4x2,
+        )
+
+        _, handed = _k3_draft_layer_quant(load, monkeypatch, None)
+        assert handed[0].quant_method == "" and handed[0].online_quant is False
+
+
+def test_k3_dspark_draft_refuses_fp8(monkeypatch):
+    refused = pytest.raises(ValueError, match="Kimi-K3 DSpark draft does not support")
+    with atom_without_aiter() as load, refused:
+        _k3_draft_layer_quant(load, monkeypatch, {"quant_method": "fp8"})
+
+
+def test_k3_dspark_layers_take_the_draft_quant_config(monkeypatch):
+    import inspect
+
+    import torch
+
+    with atom_without_aiter() as load:
+        mod = load("atom.models.kimi_k3_dspark")
+        for cls in (mod.K3DSparkMLAAttention, mod.K3DSparkDecoderLayer):
+            assert "quant_config" in inspect.signature(cls.__init__).parameters
+        assert "atom_config.quant_config" not in inspect.getsource(mod)
+
+        handed = {}
+
+        class _Attention(torch.nn.Module):
+            def __init__(self, atom_config, config, quant_config, layer_num, prefix):
+                super().__init__()
+                handed["self_attn"] = quant_config
+                self.fuse_input_norm_quant = False
+                self.input_quant_prefix = f"{prefix}.fused_qkv_a_proj"
+
+        def mlp(hidden_size, intermediate_size, quant_config=None, prefix=""):
+            handed["mlp"] = quant_config
+            return torch.nn.Identity()
+
+        monkeypatch.setattr(mod, "K3DSparkMLAAttention", _Attention)
+        monkeypatch.setattr(mod, "K3DSparkMLP", mlp)
+        monkeypatch.setattr(mod, "RMSNorm", lambda *a, **k: torch.nn.Identity())
+        draft_cfg = _k3_draft_cfg(_K3_DSPARK_MXFP4)
+        qc = load("atom.config").QuantizationConfig(draft_cfg)
+        mod.K3DSparkDecoderLayer(
+            _TargetAtomConfig(draft_cfg), draft_cfg, qc, 0, prefix="layers.0"
+        )
+        assert handed == {"self_attn": qc, "mlp": qc}

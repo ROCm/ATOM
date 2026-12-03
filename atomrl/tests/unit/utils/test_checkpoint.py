@@ -5,10 +5,12 @@
 from __future__ import annotations
 
 import random
+from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
+from atomrl.trainer.callbacks import CheckpointCallback
 from atomrl.utils.checkpoint import (
     CheckpointManager,
     capture_distributed_rng_state,
@@ -156,6 +158,40 @@ def test_get_latest(tmp_path) -> None:
     assert "checkpoint_20.pt" in latest
     loaded = CheckpointManager.load(latest)
     assert loaded["state_dict"]["a"] == 2
+
+
+def test_save_leaves_no_checkpoint_when_writing_fails(tmp_path, monkeypatch) -> None:
+    def fails_halfway(obj, f):
+        Path(f).write_bytes(b"partial")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(torch, "save", fails_halfway)
+
+    with pytest.raises(OSError, match="disk full"):
+        CheckpointManager.save({"a": 1}, tmp_path / "checkpoint_5.pt", step=5)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_get_latest_ignores_an_incomplete_file(tmp_path) -> None:
+    CheckpointManager.save({"a": 1}, tmp_path / "checkpoint_5.pt", step=5)
+    (tmp_path / "checkpoint_9.pt.incomplete").write_bytes(b"partial")
+
+    assert CheckpointManager.get_latest(tmp_path) == str(tmp_path / "checkpoint_5.pt")
+
+
+def test_prune_ignores_an_incomplete_file(tmp_path) -> None:
+    callback = CheckpointCallback(str(tmp_path), save_interval=1, save_total_limit=1)
+    for step in (1, 2):
+        CheckpointManager.save({}, tmp_path / f"checkpoint_{step}.pt", step=step)
+    (tmp_path / "checkpoint_3.pt.incomplete").write_bytes(b"partial")
+
+    callback._prune_old_checkpoints(tmp_path)
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "checkpoint_2.pt",
+        "checkpoint_3.pt.incomplete",
+    ]
 
 
 def test_checkpoint_phase_collectives_use_gloo_control_group(monkeypatch) -> None:

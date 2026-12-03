@@ -30,7 +30,8 @@ from tests.unit.kimi_k3_stub import KimiK3StubTokenizer
 from tests.unit.optimizer_manager_loader import install_optimizer_manager
 
 HIDDEN = 32
-AUX_LAYERS = 2
+AUX_LAYER_IDS = (1, 3)
+AUX_LAYERS = len(AUX_LAYER_IDS)
 VOCAB = 512
 MASK_TOKEN_ID = VOCAB - 1
 ACTOR_PREFIX = "kimi-k3-sddd-teacher"
@@ -116,6 +117,9 @@ class _TeacherEngine:
             "sequence_width": int(input_ids.shape[1]),
             "hidden_dim": HIDDEN,
             "num_aux_layers": AUX_LAYERS,
+            "aux_layer_ids": list(AUX_LAYER_IDS),
+            "kv_cache_dtype": None,
+            "index_cache_dtype": None,
         }
 
 
@@ -247,7 +251,7 @@ algorithm:
     teacher_weights_path: {weights_path}
     loss_decay_gamma: 4.0
     num_target_layers: {aux_layers}
-    aux_hidden_state_layer_ids: [1, 3]
+    aux_hidden_state_layer_ids: {aux_layer_ids}
     anchor_num: 4
   teacher:
     model_name: {model_dir}
@@ -349,6 +353,7 @@ class Harness:
                 actor_prefix=ACTOR_PREFIX,
                 weights_path=self.weights_path,
                 aux_layers=AUX_LAYERS,
+                aux_layer_ids=list(AUX_LAYER_IDS),
                 mask_token_id=MASK_TOKEN_ID,
                 cache_dir=tmp_path / "cache",
                 dataset_path=self.dataset_path,

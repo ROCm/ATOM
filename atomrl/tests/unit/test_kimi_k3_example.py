@@ -42,6 +42,9 @@ from safetensors.torch import load_file, save_file
 EXAMPLE = EXAMPLES_DIR / "SDDD" / "Kimi_K3_SDDD_MI350_ATOM"
 TRAIN_CONFIG = EXAMPLE / "configs" / "train_from_scratch.yaml"
 SMOKE_CONFIG = EXAMPLE / "configs" / "smoke_test.yaml"
+TRAIN_MXFP4_CONFIG = EXAMPLE / "configs" / "train_from_scratch_mxfp4.yaml"
+SMOKE_MXFP4_CONFIG = EXAMPLE / "configs" / "smoke_test_mxfp4.yaml"
+RECIPES = [TRAIN_CONFIG, SMOKE_CONFIG, TRAIN_MXFP4_CONFIG, SMOKE_MXFP4_CONFIG]
 REPO_ROOT = ATOMRL_DIR.parent
 
 _TEXT_SUFFIXES = {".md", ".py", ".sh", ".yaml"}
@@ -139,7 +142,70 @@ def test_k3_training_run_is_three_epochs_with_a_fixed_eval_slice(site_env) -> No
     assert config.checkpointing.checkpoint_dir.endswith("kimi_k3_dspark_atom")
 
 
-@pytest.mark.parametrize("path", [TRAIN_CONFIG, SMOKE_CONFIG], ids=lambda p: p.name)
+@pytest.mark.parametrize("path", RECIPES, ids=lambda p: p.name)
+def test_recipes_load_as_atomrl_configs(path: Path, site_env) -> None:
+    config = AtomRLConfig.from_yaml(path)
+
+    assert config.algorithm.spec_distill.balance_disagg_rows is True
+    assert config.eval.interval_on_completed_steps is True
+    training = config.quantization.training
+    if path.stem.endswith("_mxfp4"):
+        assert training.mxfp4 is True and training.lumen_linear is False
+        assert training.mxfp4_quant_weight_selection == _MXFP4_SELECTION
+        assert training.mxfp4_wgrad_padding == "power2"
+        assert training.mxfp4_gemm_backend == "static"
+    else:
+        assert training.mxfp4 is False and training.lumen_linear is True
+
+
+_MXFP4_SELECTION = {
+    "mode": "explicit",
+    "include_quant_weight": [
+        "layers.*.mlp.gate_proj.weight",
+        "layers.*.mlp.up_proj.weight",
+        "layers.*.mlp.down_proj.weight",
+        "layers.*.self_attn.q_b_proj.weight",
+        "layers.*.self_attn.kv_b_proj.weight",
+        "layers.*.self_attn.o_proj.weight",
+    ],
+    "exclude_quant_weight": [
+        "fc.weight",
+        "layers.*.self_attn.q_a_proj.weight",
+        "layers.*.self_attn.kv_a_proj_with_mqa.weight",
+        "markov_head.*",
+        "confidence_head.*",
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    ("bf16", "mxfp4"),
+    [(TRAIN_CONFIG, TRAIN_MXFP4_CONFIG), (SMOKE_CONFIG, SMOKE_MXFP4_CONFIG)],
+    ids=lambda p: p.name,
+)
+def test_mxfp4_recipes_differ_only_in_quantization_and_checkpoint_dir(
+    bf16: Path, mxfp4: Path
+) -> None:
+    docs = [yaml.safe_load(path.read_text(encoding="utf-8")) for path in (bf16, mxfp4)]
+    directories = [doc["checkpointing"].pop("checkpoint_dir") for doc in docs]
+    training = [doc["quantization"].pop("training") for doc in docs]
+
+    assert docs[0] == docs[1]
+    assert directories[1] == directories[0].replace(
+        "kimi_k3_dspark_atom", "kimi_k3_dspark_mxfp4_atom"
+    )
+    assert directories[1] != directories[0]
+    assert training[1] == {
+        **training[0],
+        "lumen_linear": False,
+        "mxfp4": True,
+        "mxfp4_quant_weight_selection": _MXFP4_SELECTION,
+        "mxfp4_wgrad_padding": "power2",
+        "mxfp4_gemm_backend": "static",
+    }
+
+
+@pytest.mark.parametrize("path", RECIPES, ids=lambda p: p.name)
 def test_k3_teacher_settings_capture_whole_sequences(path: Path, site_env) -> None:
     config = AtomRLConfig.from_yaml(path)
     atom_settings = dict(config.algorithm.teacher.atom)
@@ -155,7 +221,7 @@ def test_k3_teacher_settings_capture_whole_sequences(path: Path, site_env) -> No
     assert atom_settings["kv_cache_dtype"] == "fp8"
 
 
-@pytest.mark.parametrize("path", [TRAIN_CONFIG, SMOKE_CONFIG], ids=lambda p: p.name)
+@pytest.mark.parametrize("path", RECIPES, ids=lambda p: p.name)
 def test_k3_eval_rows_split_evenly_over_the_draft_ranks(path: Path, site_env) -> None:
     config = AtomRLConfig.from_yaml(path)
     group = config.cluster.gpus_per_node * config.eval.micro_batch_size
@@ -348,8 +414,8 @@ def test_preflight_accepts_the_shipped_configs_and_refuses_a_truncating_one(
     preflight = _load_script("selfcheck/preflight.py")
     known = _atom_config_fields()
 
-    preflight.check_config(TRAIN_CONFIG, known)
-    preflight.check_config(SMOKE_CONFIG, known)
+    for path in RECIPES:
+        preflight.check_config(path, known)
     assert preflight.FAILURES == []
 
     # ATOM enables prefix caching unless told otherwise, so leaving the key out
@@ -362,6 +428,56 @@ def test_preflight_accepts_the_shipped_configs_and_refuses_a_truncating_one(
     )
     preflight.check_config(broken, known)
     assert any("single scheduler step" in label for label in preflight.FAILURES)
+
+
+def test_preflight_checks_the_mxfp4_selection_only_when_mxfp4_is_on(
+    tmp_path, capsys, monkeypatch
+) -> None:
+    preflight = _load_script("selfcheck/preflight.py")
+    known = _atom_config_fields()
+    serving_checks = []
+    monkeypatch.setattr(
+        preflight, "check_mxfp4_serving", lambda: serving_checks.append(True)
+    )
+
+    preflight.check_config(TRAIN_CONFIG, known)
+    assert "MXFP4" not in capsys.readouterr().out
+    preflight.check_config(TRAIN_MXFP4_CONFIG, known)
+    assert "MXFP4" in capsys.readouterr().out
+    assert serving_checks == [True]
+    assert preflight.FAILURES == []
+
+    # ATOM serves gate_proj and up_proj as one fused GEMM, so the export cannot
+    # quantize one of them alone.
+    text = TRAIN_MXFP4_CONFIG.read_text(encoding="utf-8")
+    line = "        - layers.*.mlp.up_proj.weight\n"
+    assert line in text
+    broken = tmp_path / "broken_mxfp4.yaml"
+    broken.write_text(text.replace(line, ""), encoding="utf-8")
+    preflight.check_config(broken, known)
+    assert any("MXFP4" in label for label in preflight.FAILURES)
+
+    text = text.replace("    lumen_linear: false\n", "    lumen_linear: true\n")
+    broken.write_text(text, encoding="utf-8")
+    preflight.FAILURES.clear()
+    preflight.check_config(broken, known)
+    assert any("lumen_linear" in label for label in preflight.FAILURES)
+
+    doc = yaml.safe_load(TRAIN_MXFP4_CONFIG.read_text())
+    del doc["algorithm"]["draft"]["num_layers"]
+    broken.write_text(yaml.safe_dump(doc))
+    preflight.FAILURES.clear()
+    preflight.check_config(broken, known)
+    assert preflight.FAILURES
+    assert "num_layers must be a positive integer" in capsys.readouterr().out
+
+
+def test_preflight_finds_the_atom_code_that_serves_the_mxfp4_draft() -> None:
+    preflight = _load_script("selfcheck/preflight.py")
+
+    preflight.check_mxfp4_serving()
+
+    assert preflight.FAILURES == []
 
 
 # --------------------------------------------------------------------- export
@@ -504,7 +620,7 @@ def test_k3_example_has_no_internal_paths_or_cjk() -> None:
 def test_k3_example_carries_nothing_from_the_mooncake_optimization() -> None:
     forbidden = re.compile(
         r"MOONCAKE_RING_PUT|disagg_place_in_consumer|disagg_batch_receive"
-        r"|BALANCE_DISAGG_ROWS|LUMEN_MXFP4|interval_on_completed_steps"
+        r"|BALANCE_DISAGG_ROWS|LUMEN_MXFP4|mxfp4_disable_weight_cache"
     )
     for path in _text_files():
         match = forbidden.search(path.read_text(encoding="utf-8"))
@@ -599,10 +715,67 @@ def test_launcher_settings_reach_the_container() -> None:
     assert read_by_the_launcher <= passed, sorted(read_by_the_launcher - passed)
 
 
+def _run_directories(script: str, config_name: str | None) -> dict:
+    """Evaluate the lines of ``script`` from CONFIG_NAME= to the coordination dir."""
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash is not installed")
+    lines = (EXAMPLE / script).read_text(encoding="utf-8").splitlines()
+    first = next(i for i, line in enumerate(lines) if line.startswith("CONFIG_NAME="))
+    last = next(
+        i for i, line in enumerate(lines) if line.startswith(("COORD=", "COORD_DIR="))
+    )
+    names = ("CKPT_DIR", "CACHE_DIR", "LOG_DIR", "LOGDIR", "COORD_DIR", "COORD")
+    block = "\n".join(lines[first : last + 1])
+    block += "\n" + "\n".join(f'echo "{name}=${{{name}:-}}"' for name in names)
+    env = {
+        "PATH": os.environ["PATH"],
+        "RUN_ID": "probe",
+        "SHARED_ROOT": "/shared",
+        "LOG_ROOT": "/shared/logs",
+        "DATA_ROOT": "/data",
+        "MODEL": "/data/model",
+        "DATASET_PATH": "/data/train.jsonl",
+        "TOKEN_CACHE_DIR": "/data/cache",
+    }
+    if config_name is not None:
+        env["CONFIG_NAME"] = config_name
+    result = subprocess.run(
+        [bash, "-c", block], env=env, capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    return dict(line.split("=", 1) for line in result.stdout.splitlines())
+
+
+@pytest.mark.parametrize(
+    ("config_name", "run_prefix"),
+    [
+        (None, "kimi_k3_dspark_atom"),
+        ("smoke_test.yaml", "kimi_k3_dspark_atom"),
+        ("train_from_scratch_mxfp4.yaml", "kimi_k3_dspark_mxfp4_atom"),
+        ("smoke_test_mxfp4.yaml", "kimi_k3_dspark_mxfp4_atom"),
+    ],
+)
+def test_recipe_directories_follow_the_config_name(
+    config_name: str | None, run_prefix: str
+) -> None:
+    rank = _run_directories("run_multinode_rank.sh", config_name)
+    launch = _run_directories("scripts/launch_multinode.sh", config_name)
+
+    assert rank["CKPT_DIR"] == f"/shared/checkpoints/{run_prefix}"
+    assert rank["CACHE_DIR"] == f"/shared/cache/{run_prefix}"
+    assert rank["LOG_DIR"] == f"/shared/logs/{run_prefix}_probe"
+    assert rank["COORD_DIR"] == f"/shared/coord/{run_prefix}_probe"
+    # The launch script waits on the directory the ranks write to.
+    assert launch["COORD"] == rank["COORD_DIR"]
+    assert launch["LOGDIR"] == rank["LOG_DIR"]
+    assert launch["CKPT_DIR"] == rank["CKPT_DIR"]
+
+
 _RECORDING_RANK_SCRIPT = """#!/usr/bin/env bash
 # Stands in for run_multinode_rank.sh: records the environment it starts with.
 env > "$LOG_DIR/env-rank-$SLURM_PROCID.txt"
-coord="$SHARED_ROOT/coord/kimi_k3_dspark_atom_$ATOMRL_RUN_ID"
+coord="$SHARED_ROOT/coord/$(basename "$LOG_DIR")"
 mkdir -p "$coord"
 if [[ "$SLURM_PROCID" == 0 ]]; then echo "$SLURM_NTASKS" > "$coord/cluster-ready"; fi
 """
@@ -614,25 +787,16 @@ sleep() { command sleep 0.2; }
 """
 
 
-def test_launch_script_starts_each_rank_with_the_settings_exported_to_it(
-    tmp_path,
-) -> None:
+def _launch(tmp_path: Path, settings: dict[str, str]) -> subprocess.CompletedProcess:
+    """Run launch_multinode.sh on two pretend nodes with ``settings`` exported."""
     bash = shutil.which("bash")
     if bash is None:
         pytest.skip("bash is not installed")
     example = tmp_path / "example"
     example.mkdir()
     (example / "run_multinode_rank.sh").write_text(_RECORDING_RANK_SCRIPT)
+    shutil.copytree(EXAMPLE / "configs", example / "configs")
     (tmp_path / "onnode.env").write_text(_ONNODE)
-    exported = {
-        "NCCL_SOCKET_IFNAME": "eth0",
-        "NCCL_IB_HCA": "=mlx5_0:1,mlx5_1:1",
-        "MOONCAKE_PROTOCOL": "rdma",
-        "MOONCAKE_DEVICE_NAME": "mlx5_0,mlx5_1",
-        "MOONCAKE_KV_LEASE_TTL_S": "7200",
-        "ATOMRL_DISAGG_PREFETCH": "0",
-        "ATOMRL_TEACHER_ACTOR_PREFIX": "it's $HOME; `id`",
-    }
     env = {
         "PATH": os.environ["PATH"],
         "HOME": str(tmp_path),
@@ -645,12 +809,8 @@ def test_launch_script_starts_each_rank_with_the_settings_exported_to_it(
         "MODEL": str(tmp_path / "data" / "model"),
         "DATASET_PATH": str(tmp_path / "data" / "train.jsonl"),
         "TOKEN_CACHE_DIR": str(tmp_path / "data" / "cache"),
-        "CKPT_DIR": str(tmp_path / "shared" / "ckpt"),
-        # Set but empty: left to the rank script's default.
-        "MOONCAKE_GLOBAL_SEGMENT_SIZE": "",
-        **exported,
+        **settings,
     }
-
     result = subprocess.run(
         [bash, str(EXAMPLE / "scripts" / "launch_multinode.sh")],
         env=env,
@@ -660,6 +820,24 @@ def test_launch_script_starts_each_rank_with_the_settings_exported_to_it(
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+    return result
+
+
+def test_launch_script_starts_each_rank_with_the_settings_exported_to_it(
+    tmp_path,
+) -> None:
+    exported = {
+        "NCCL_SOCKET_IFNAME": "eth0",
+        "NCCL_IB_HCA": "=mlx5_0:1,mlx5_1:1",
+        "MOONCAKE_PROTOCOL": "rdma",
+        "MOONCAKE_DEVICE_NAME": "mlx5_0,mlx5_1",
+        "MOONCAKE_KV_LEASE_TTL_S": "7200",
+        "ATOMRL_DISAGG_PREFETCH": "0",
+        "ATOMRL_TEACHER_ACTOR_PREFIX": "it's $HOME; `id`",
+        "CKPT_DIR": "/shared/custom-checkpoints",
+    }
+    # Set but empty: left to the rank script's default.
+    _launch(tmp_path, {"MOONCAKE_GLOBAL_SEGMENT_SIZE": "", **exported})
 
     logs = tmp_path / "shared" / "logs" / "kimi_k3_dspark_atom_probe"
     for rank in (0, 1):
@@ -673,6 +851,35 @@ def test_launch_script_starts_each_rank_with_the_settings_exported_to_it(
         assert "MOONCAKE_GLOBAL_SEGMENT_SIZE" not in started_with
         assert "ATOMRL_TORCH_MASTER_PORT" not in started_with
         assert started_with["SLURM_PROCID"] == str(rank)
+
+
+@pytest.mark.parametrize(
+    ("config_name", "precision"),
+    [
+        (None, "bf16"),
+        ("smoke_test.yaml", "bf16"),
+        ("train_from_scratch_mxfp4.yaml", "mxfp4"),
+        ("smoke_test_mxfp4.yaml", "mxfp4"),
+    ],
+)
+def test_launcher_reports_the_recipe_precision(
+    config_name: str | None, precision: str, tmp_path
+) -> None:
+    settings = {} if config_name is None else {"CONFIG_NAME": config_name}
+    result = _launch(tmp_path, settings)
+
+    shown = config_name or "train_from_scratch.yaml"
+    assert f"=== Kimi K3 DSpark {precision}: {shown} on 2 nodes ===" in result.stdout
+    prefix = (
+        "kimi_k3_dspark_mxfp4_atom" if precision == "mxfp4" else "kimi_k3_dspark_atom"
+    )
+    shared = tmp_path / "shared"
+    for rank in (0, 1):
+        recorded = shared / "logs" / f"{prefix}_probe" / f"env-rank-{rank}.txt"
+        assert (
+            f"CKPT_DIR={shared / 'checkpoints' / prefix}"
+            in recorded.read_text().splitlines()
+        )
 
 
 def test_preflight_refuses_an_environment_that_switches_compilation_off(
@@ -707,7 +914,7 @@ def test_docs_export_the_checkpoint_the_run_ends_on() -> None:
     exporter = (EXAMPLE / "scripts" / "export_dspark_hf.py").read_text(encoding="utf-8")
     for text in (TRAIN_CONFIG.read_text(encoding="utf-8"), readme, exporter):
         assert "57500" not in text
-    assert '--ckpt "$CKPT_DIR/checkpoint_57849.pt"' in readme
+    assert '}/checkpoint_57849.pt"' in readme
     assert '--ckpt "$CKPT_DIR/checkpoint_57849.pt"' in exporter
 
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import random
 import re
 import socket
@@ -194,7 +195,14 @@ class CheckpointManager:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {"step": int(step), "state_dict": state_dict}
-        torch.save(payload, path)
+        # get_latest and pruning match checkpoint_N.pt only, so a write that
+        # dies part-way never becomes the checkpoint a resume picks.
+        partial = path.with_suffix(path.suffix + ".incomplete")
+        try:
+            torch.save(payload, partial)
+            os.replace(partial, path)
+        finally:
+            partial.unlink(missing_ok=True)
         logger.info("Saved checkpoint to %s (step=%d)", path, step)
 
     @staticmethod

@@ -11,7 +11,8 @@ they truncate the teacher's hidden states and the draft trains on them. This
 checks, in seconds, that the ATOM interfaces the teacher worker builds on are
 the ones it expects, and that the shipped configs keep every teacher prefill in
 one scheduler step. It also checks that nothing in the environment switches
-``torch.compile`` off, which would leave the draft on its slow attention path.
+``torch.compile`` off, which would leave the draft on its slow attention path,
+and, for the MXFP4 configs, that ATOM can serve the weights they select.
 
     python3 selfcheck/preflight.py
 
@@ -129,6 +130,48 @@ def check_config(cfg_path: pathlib.Path, known_fields: set[str]) -> None:
             f"eval.micro_batch_size = {group}",
         )
 
+    training = _section(doc, "quantization", "training")
+    if training.get("mxfp4") is True:
+        _check_mxfp4_config(name, training, _section(doc, "algorithm", "draft"))
+        check_mxfp4_serving()
+
+
+def _export_module():
+    path = (
+        pathlib.Path(__file__).resolve().parent.parent / "scripts" / "export_mxfp4.py"
+    )
+    spec = importlib.util.spec_from_file_location("k3_export_mxfp4", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _check_mxfp4_config(name: str, training: dict, draft: dict) -> None:
+    check(
+        f"{name}: lumen_linear is off with MXFP4",
+        training.get("lumen_linear") is False,
+        "MXFP4 installs the forwards of the Linear layers it selects itself",
+    )
+    selection = training.get("mxfp4_quant_weight_selection") or {}
+    check(
+        f"{name}: the MXFP4 weight selection is explicit",
+        selection.get("mode") == "explicit",
+        "scripts/export_mxfp4.py exports only an explicit selection",
+    )
+    try:
+        layer_count = draft.get("num_layers")
+        if type(layer_count) is not int or layer_count <= 0:
+            raise ValueError("algorithm.draft.num_layers must be a positive integer")
+        exclude = _export_module().atom_bf16_modules(selection, layer_count)
+        check(f"{name}: scripts/export_mxfp4.py can export the MXFP4 selection", True)
+        print(f"        ATOM serves in bf16: {', '.join(exclude)}")
+    except ValueError as exc:
+        check(
+            f"{name}: scripts/export_mxfp4.py can export the MXFP4 selection",
+            False,
+            str(exc),
+        )
+
 
 def _class_methods(source_path: str, class_name: str) -> set[str]:
     tree = ast.parse(pathlib.Path(source_path).read_text(encoding="utf-8"))
@@ -220,6 +263,26 @@ def check_atom_interfaces() -> None:
     check(
         "AtomTeacherEngine.extract_hidden_state_manifest exists",
         hasattr(AtomTeacherEngine, "extract_hidden_state_manifest"),
+    )
+
+
+def check_mxfp4_serving() -> None:
+    """Check the ATOM code that serves the export of an MXFP4-trained draft."""
+    # Read as source: importing these modules needs a GPU.
+    draft_spec = importlib.util.find_spec("atom.models.kimi_k3_dspark")
+    draft_source = pathlib.Path(draft_spec.origin).read_text(encoding="utf-8")
+    check(
+        "the Kimi-K3 DSpark draft reads its own quantization config",
+        "draft_quant_config(" in draft_source
+        and "atom_config.quant_config" not in draft_source,
+        "the MXFP4 config.json the export writes would be ignored in favour "
+        "of the target's quantization",
+    )
+    linear_spec = importlib.util.find_spec("atom.model_ops.linear")
+    linear_source = pathlib.Path(linear_spec.origin).read_text(encoding="utf-8")
+    check(
+        "ATOM Linear has the MXFP4 per_1x32 A4W4 path",
+        "QuantType.per_1x32" in linear_source and "gemm_a4w4" in linear_source,
     )
 
 

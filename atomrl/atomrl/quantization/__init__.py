@@ -10,6 +10,7 @@ from atomrl.quantization.fp8_config import FP8Config
 from atomrl.quantization.fp8_kv_cache import FP8KVCacheQuantizer
 from atomrl.quantization.fp8_rollout import FP8RolloutQuantizer
 from atomrl.quantization.fp8_training import FP8TrainingManager
+from atomrl.quantization.mxfp4_training import setup_mxfp4_training
 from atomrl.quantization.rollout_correction import (
     apply_rollout_correction,
     token_level_mis,
@@ -24,6 +25,7 @@ __all__ = [
     "FP8TrainingManager",
     "WeightQuantizer",
     "apply_rollout_correction",
+    "setup_mxfp4_training",
     "token_level_mis",
     "token_level_tis",
 ]

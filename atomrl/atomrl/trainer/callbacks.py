@@ -337,13 +337,17 @@ class EvalCallback(Callback):
     collective operations.  Only rank 0 logs the results.
     """
 
-    def __init__(self, interval: int) -> None:
+    def __init__(
+        self, interval: int, *, interval_on_completed_steps: bool = False
+    ) -> None:
         self.interval = max(1, int(interval))
+        self.interval_on_completed_steps = interval_on_completed_steps
 
     def on_step_end(
         self, trainer: RLTrainer, step: int, metrics: dict[str, float]
     ) -> None:
-        if step % self.interval != 0:
+        eval_step = step + 1 if self.interval_on_completed_steps else step
+        if eval_step % self.interval != 0:
             return
         val_metrics = trainer.run_validation()
         if trainer._rank == 0:

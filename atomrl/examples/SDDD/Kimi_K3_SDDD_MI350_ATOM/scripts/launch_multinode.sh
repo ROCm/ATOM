@@ -13,6 +13,7 @@
 #     MODEL=... DATASET_PATH=... TOKEN_CACHE_DIR=... CKPT_DIR=... \
 #     EVAL_FIXED_PATH=... bash scripts/launch_multinode.sh
 #   CONFIG_NAME=smoke_test.yaml ... bash scripts/launch_multinode.sh
+#   CONFIG_NAME=train_from_scratch_mxfp4.yaml ... bash scripts/launch_multinode.sh
 set -uo pipefail
 : "${ONNODE_ENV:?Set ONNODE_ENV to a shell file that defines onnode()}"
 # shellcheck source=/dev/null
@@ -56,17 +57,32 @@ RUN_ID="${RUN_ID:-$RUN_TAG-$(date -u +%m%d%H%M%S)-$$}"
 LOG_ROOT="${LOG_ROOT:-${SHARED_ROOT}/logs}"
 TRAIN_IMAGE="${TRAIN_IMAGE:-kimi_k3_dspark_atom:latest}"
 CONFIG_NAME="${CONFIG_NAME:-train_from_scratch.yaml}"
+# As run_multinode_rank.sh names its coordination and log directories.
+if [[ "${CONFIG_NAME%.yaml}" == *_mxfp4 ]]; then
+  RUN_PREFIX=kimi_k3_dspark_mxfp4_atom
+else
+  RUN_PREFIX=kimi_k3_dspark_atom
+fi
 : "${DATA_ROOT:?Set DATA_ROOT to node-local storage holding the model}"
 : "${MODEL:?Set MODEL to the Kimi-K3 model directory}"
 : "${DATASET_PATH:?Set DATASET_PATH to the training data train.jsonl}"
 : "${TOKEN_CACHE_DIR:?Set TOKEN_CACHE_DIR}"
-: "${CKPT_DIR:?Set CKPT_DIR}"
+CKPT_DIR="${CKPT_DIR:-${SHARED_ROOT}/checkpoints/${RUN_PREFIX}}"
 # The smoke config has no fixed eval slice; the rank script checks that this
 # is set whenever the chosen config reads it.
 EVAL_FIXED_PATH="${EVAL_FIXED_PATH:-}"
-RUN_PREFIX=kimi_k3_dspark_atom
 LOGDIR="${LOG_ROOT}/${RUN_PREFIX}_${RUN_ID}"
 COORD="${SHARED_ROOT}/coord/${RUN_PREFIX}_${RUN_ID}"
+CONFIG_FILE="${EXAMPLE_DIR}/configs/${CONFIG_NAME}"
+[[ -f "$CONFIG_FILE" ]] || {
+  echo "no such config: $CONFIG_FILE" >&2
+  exit 2
+}
+if grep -Eq '^[[:space:]]+mxfp4:[[:space:]]*true[[:space:]]*$' "$CONFIG_FILE"; then
+  PRECISION=mxfp4
+else
+  PRECISION=bf16
+fi
 log() { echo "[$(date -u '+%F %T')] $*"; }
 
 OVR="${EXTRA_OVERRIDES:-}"
@@ -90,7 +106,7 @@ for setting in "${OPTIONAL_SETTINGS[@]}"; do
     FORWARDED+="${setting}=${quoted} "
   fi
 done
-log "=== Kimi K3 DSpark bf16: ${CONFIG_NAME} on ${NODE_COUNT} nodes ==="
+log "=== Kimi K3 DSpark ${PRECISION}: ${CONFIG_NAME} on ${NODE_COUNT} nodes ==="
 
 printf -v Q_LOGDIR '%q' "$LOGDIR"
 printf -v Q_COORD '%q' "$COORD"

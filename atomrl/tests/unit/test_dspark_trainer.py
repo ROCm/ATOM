@@ -18,6 +18,7 @@ import pytest
 import torch
 from atomrl.engine.inference.atom_teacher_ray import TEACHER_RAY_NAMESPACE
 from atomrl.models import DSparkModel
+from atomrl.quantization import mxfp4_training
 from atomrl.trainer import spec_distill_trainer
 from atomrl.trainer.callbacks import Callback, CheckpointCallback, EvalCallback
 from atomrl.trainer.spec_distill_trainer import SpecDistillTrainer
@@ -468,11 +469,11 @@ def test_streaming_loop_trains_the_draft_in_dataset_order(harness):
     seen_by_step: list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]] = []
     train_step = trainer._train_step_dspark
 
-    def spy(teacher_data, attention_mask, loss_mask):
+    def spy(teacher_data, attention_mask, loss_mask, **kwargs):
         seen_by_step.append(
             (trainer.global_step, teacher_data["input_ids"], attention_mask, loss_mask)
         )
-        return train_step(teacher_data, attention_mask, loss_mask)
+        return train_step(teacher_data, attention_mask, loss_mask, **kwargs)
 
     trainer._train_step_dspark = spy
 
@@ -535,6 +536,42 @@ def test_streaming_loop_trains_the_draft_in_dataset_order(harness):
     assert trainer.last_metrics == recorder.metrics[-1]
 
 
+def test_streaming_metrics_carry_the_simulated_acceptance_length(harness):
+    trainer = harness.ready_trainer()
+    recorder = _Recorder()
+    trainer.callbacks = [recorder]
+
+    trainer.train()
+
+    for metrics in recorder.metrics:
+        accepted = []
+        while f"step_{len(accepted)}_acc" in metrics:
+            accepted.append(metrics[f"step_{len(accepted)}_acc"])
+        assert len(accepted) > 1
+        expected = sum(math.prod(accepted[: k + 1]) for k in range(len(accepted)))
+        assert metrics["simulated_acc_len"] == pytest.approx(expected)
+
+
+def test_streaming_metrics_keep_a_nan_key_for_the_collective(harness, monkeypatch):
+    trainer = harness.ready_trainer()
+    train_step = trainer._train_step_dspark
+    average = trainer._average_metrics_across_ranks
+    reduced = []
+
+    def with_nan(*args, **kwargs):
+        return {**train_step(*args, **kwargs), "rank_local_nan": float("nan")}
+
+    def check_totals(totals, counts):
+        reduced.append((totals["rank_local_nan"], counts["rank_local_nan"]))
+        return average(totals, counts)
+
+    monkeypatch.setattr(trainer, "_train_step_dspark", with_nan)
+    monkeypatch.setattr(trainer, "_average_metrics_across_ranks", check_totals)
+    trainer.train()
+
+    assert reduced == [(0.0, 0.0)] * 3
+
+
 def test_streaming_loop_can_fetch_inline(harness, monkeypatch):
     monkeypatch.setenv("ATOMRL_DISAGG_PREFETCH", "0")
 
@@ -551,6 +588,29 @@ def test_streaming_loop_can_fetch_inline(harness, monkeypatch):
     assert recorder.steps == [0, 1, 2]
     assert harness.cluster.published == {}
     assert all(math.isfinite(m["loss"]) for m in recorder.metrics)
+
+
+def test_streaming_loss_matches_the_per_chunk_denominator(harness, monkeypatch):
+    forward = DSparkModel.forward
+    matches = []
+
+    def compared(self, *args, global_denominator=None, **kwargs):
+        out = forward(self, *args, global_denominator=global_denominator, **kwargs)
+        if global_denominator is not None:
+            # The same anchors, with the denominator the model pools itself.
+            with torch.no_grad():
+                own = forward(self, *args, **kwargs)
+            matches.append(torch.equal(out["total_loss"].detach(), own["total_loss"]))
+        return out
+
+    monkeypatch.setattr(DSparkModel, "forward", compared)
+    trainer = harness.ready_trainer("policy.train_micro_batch_size=1")
+    trainer.callbacks = []
+
+    trainer.train()
+
+    # Three steps of four rows, one row per micro-batch.
+    assert matches == [True] * 12
 
 
 def test_prefetched_and_inline_runs_train_identically(tmp_path, monkeypatch):
@@ -1040,6 +1100,30 @@ def test_streaming_run_saves_and_evaluates_its_last_step(harness):
     assert set(validations[-1]) <= set(trainer.last_metrics)
 
 
+@pytest.mark.parametrize(("final_step", "owed"), [(6, 0), (7, 1)])
+def test_a_completed_step_schedule_owes_an_eval_off_its_interval(final_step, owed):
+    trainer = SpecDistillTrainer.__new__(SpecDistillTrainer)
+    trainer._rank = 0
+    trainer.last_metrics = {}
+    trainer.callbacks = [EvalCallback(interval=3, interval_on_completed_steps=True)]
+    calls = []
+    trainer.run_validation = lambda: calls.append(None) or {}
+
+    trainer._finalize_periodic_artifacts(final_step)
+
+    assert len(calls) == owed
+
+
+def test_a_completed_step_schedule_evaluates_its_last_step_once(harness):
+    trainer = harness.ready_trainer(*EVAL_ON)
+    trainer.callbacks = [EvalCallback(interval=3, interval_on_completed_steps=True)]
+    validations = _count_validations(trainer)
+
+    trainer.train()
+
+    assert len(validations) == 1
+
+
 def test_streaming_run_does_not_save_its_last_step_twice(harness, monkeypatch):
     trainer = harness.ready_trainer("num_training_steps=4")
     trainer.callbacks = [
@@ -1098,6 +1182,99 @@ def test_resume_after_the_last_step_adds_nothing(harness, monkeypatch):
     assert resumed.global_step == 3
     assert saved == []
     assert validations == []
+
+
+# ---------------------------------------------------------------------------
+# MXFP4
+# ---------------------------------------------------------------------------
+
+MXFP4_ON = (
+    "quantization.training.mxfp4=true",
+    "quantization.training.lumen_linear=false",
+)
+
+
+def _mxfp4_without_lumen(monkeypatch) -> None:
+    monkeypatch.setattr(
+        mxfp4_training, "setup_mxfp4_training", lambda model, _: (object(), model)
+    )
+
+
+def _recorded_invalidations(monkeypatch) -> list[torch.nn.Module]:
+    invalidated = []
+    monkeypatch.setattr(
+        "atomrl.lumen.mxfp4_policy.invalidate_mxfp4_weight_caches",
+        lambda model: invalidated.append(model) or 0,
+    )
+    return invalidated
+
+
+def test_mxfp4_setup_failure_stops_setup(harness, monkeypatch):
+    def unavailable(model, training_quant):
+        raise ImportError("no AITER")
+
+    monkeypatch.setattr(mxfp4_training, "setup_mxfp4_training", unavailable)
+
+    with pytest.raises(ImportError, match="no AITER"):
+        harness.ready_trainer(*MXFP4_ON)
+
+
+def test_optimizer_steps_drop_the_mxfp4_weight_cache(harness, monkeypatch):
+    _mxfp4_without_lumen(monkeypatch)
+    trainer = harness.ready_trainer(*MXFP4_ON)
+    trainer.callbacks = []
+    linears = [
+        m for m in trainer._draft_model.modules() if isinstance(m, torch.nn.Linear)
+    ]
+    assert linears
+
+    def cached() -> bool:
+        return any(hasattr(m, "_mxfp4_w_cache") for m in linears)
+
+    stepped = []
+    cached_at_next_forward = []
+    step = trainer._optimizer.step_with_grad_norm
+
+    def recorded_step(*args, **kwargs):
+        stepped.append(True)
+        return step(*args, **kwargs)
+
+    def fill_caches(module, args):
+        if len(cached_at_next_forward) < len(stepped):
+            cached_at_next_forward.append(cached())
+        for linear in linears:
+            linear._mxfp4_w_cache = "fp4 weights of the previous step"
+
+    trainer._optimizer.step_with_grad_norm = recorded_step
+    trainer._draft_model.register_forward_pre_hook(fill_caches)
+
+    trainer.train()
+
+    assert len(stepped) == 3
+    assert cached_at_next_forward == [False, False]
+    assert not cached()
+
+
+def test_dspark_resume_drops_the_mxfp4_weight_cache(harness, monkeypatch):
+    _interrupted_run(harness)
+    _mxfp4_without_lumen(monkeypatch)
+    invalidated = _recorded_invalidations(monkeypatch)
+
+    resumed = harness.ready_trainer(*MXFP4_ON, "checkpointing.resume=true")
+
+    assert resumed.global_step == 2
+    assert invalidated == [resumed._draft_model]
+
+
+def test_bf16_runs_do_not_touch_the_mxfp4_cache(harness, monkeypatch):
+    invalidated = _recorded_invalidations(monkeypatch)
+    trainer = harness.ready_trainer()
+    trainer.callbacks = []
+
+    trainer.train()
+
+    assert trainer._invalidate_mxfp4_weight_caches() == 0
+    assert invalidated == []
 
 
 # ---------------------------------------------------------------------------
@@ -1224,6 +1401,102 @@ def test_each_rank_fetches_its_own_stride_of_rows(harness):
     ]
     assert fetched[0]["hidden_states"].shape[1] == AUX_LAYERS * HIDDEN
     assert fetched[0]["last_hidden_states"].shape[1] == HIDDEN
+
+
+def test_balanced_rows_train_every_row_once(harness, monkeypatch):
+    trainer = harness.ready_trainer("algorithm.spec_distill.balance_disagg_rows=true")
+    manifest = _manifest(harness, trainer)
+    keys = manifest["mooncake_keys"]
+    balance = spec_distill_trainer._balanced_disagg_rows
+    assigned = []
+
+    def recorded(lengths, world_size, rank):
+        assigned.append(balance(lengths, world_size, rank))
+        return assigned[-1]
+
+    monkeypatch.setattr(spec_distill_trainer, "_balanced_disagg_rows", recorded)
+    trainer._world_size = 2
+    for rank in range(2):
+        trainer._rank = rank
+        trainer._load_disagg_rows(manifest)
+
+    assert len(assigned) == 2
+    assert harness.cluster.fetched == [keys[row] for rows in assigned for row in rows]
+    assert sorted(harness.cluster.removed) == sorted(keys)
+
+
+def test_the_teacher_contract_is_logged_once(harness, caplog):
+    trainer = harness.ready_trainer()
+
+    with caplog.at_level("INFO", logger=spec_distill_trainer.logger.name):
+        trainer._load_disagg_rows(_manifest(harness, trainer, batch_id=0))
+        trainer._load_disagg_rows(_manifest(harness, trainer, batch_id=1))
+
+    assert len([r for r in caplog.records if "contract" in r.getMessage()]) == 1
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected"),
+    [
+        ("aux_layer_ids", [1, 4], "[1, 3]"),
+        ("aux_layer_ids", None, "[1, 3]"),
+        ("num_aux_layers", 3, "2"),
+        ("hidden_dim", 48, str(HIDDEN)),
+    ],
+)
+def test_a_teacher_that_breaks_the_contract_is_refused(harness, field, value, expected):
+    trainer = harness.ready_trainer()
+    manifest = _manifest(harness, trainer)
+    manifest[field] = value
+
+    with pytest.raises(RuntimeError, match="contract") as refused:
+        trainer._load_disagg_rows(manifest)
+
+    message = str(refused.value)
+    assert f"{field}: expected {expected}, got {value}" in message
+    assert harness.cluster.fetched == []
+
+
+def test_aux_layer_ids_that_disagree_with_num_target_layers_are_refused(harness):
+    trainer = harness.ready_trainer()
+    trainer.config.algorithm.spec_distill.aux_hidden_state_layer_ids = [1, 3, 5]
+    manifest = _manifest(harness, trainer)
+    manifest["aux_layer_ids"] = [1, 3, 5]
+
+    with pytest.raises(RuntimeError, match="len\\(aux_layer_ids\\): expected 2, got 3"):
+        trainer._load_disagg_rows(manifest)
+
+
+def test_unset_aux_layer_ids_leave_the_teacher_its_pick_but_not_its_count(harness):
+    trainer = harness.ready_trainer()
+    trainer.config.algorithm.spec_distill.aux_hidden_state_layer_ids = None
+    manifest = _manifest(harness, trainer)
+    manifest["aux_layer_ids"] = [5, 9]
+    trainer._load_disagg_rows(manifest)
+
+    manifest["num_aux_layers"] = 3
+    with pytest.raises(RuntimeError, match="num_aux_layers: expected 2, got 3"):
+        trainer._load_disagg_rows(manifest)
+
+
+def test_a_teacher_with_another_cache_dtype_is_refused(harness):
+    trainer = harness.ready_trainer()
+    trainer.config.algorithm.teacher.atom = {
+        "kv_cache_dtype": "fp8",
+        "extra_args": {"index_cache_dtype": "fp8"},
+    }
+    manifest = _manifest(harness, trainer)
+    manifest["kv_cache_dtype"] = "fp8"
+
+    with pytest.raises(RuntimeError) as refused:
+        trainer._load_disagg_rows(manifest)
+
+    message = str(refused.value)
+    assert "index_cache_dtype: expected 'fp8', got None" in message
+    assert "kv_cache_dtype" not in message
+
+    manifest["index_cache_dtype"] = "fp8"
+    trainer._load_disagg_rows(manifest)
 
 
 def test_rows_that_do_not_divide_among_the_ranks_are_refused(harness):

@@ -14,8 +14,9 @@ except ModuleNotFoundError:
         getrusage=lambda _: SimpleNamespace(ru_maxrss=0),
     )
 
+import pytest
 import torch
-from atomrl.trainer.callbacks import CheckpointCallback, WandbCallback
+from atomrl.trainer.callbacks import CheckpointCallback, EvalCallback, WandbCallback
 from atomrl.utils.checkpoint import CheckpointManager
 
 
@@ -124,3 +125,40 @@ def test_on_step_end_still_saves_only_on_the_interval(tmp_path) -> None:
         "checkpoint_2.pt",
         "checkpoint_4.pt",
     ]
+
+
+class _Validating:
+    _rank = 0
+
+    @staticmethod
+    def run_validation() -> dict[str, float]:
+        return {"eval/loss": 1.0}
+
+
+@pytest.mark.parametrize(
+    ("on_completed_steps", "evaluated"), [(False, [0, 3, 6]), (True, [2, 5])]
+)
+def test_eval_callback_counts_the_interval_either_way(
+    on_completed_steps, evaluated
+) -> None:
+    callback = EvalCallback(interval=3, interval_on_completed_steps=on_completed_steps)
+    seen = []
+    for step in range(7):
+        metrics: dict[str, float] = {}
+        callback.on_step_end(_Validating(), step, metrics)
+        if metrics:
+            seen.append(step)
+
+    assert seen == evaluated
+
+
+@pytest.mark.parametrize(("on_completed_steps", "step"), [(False, 3), (True, 2)])
+def test_eval_callback_logs_the_number_of_completed_steps(
+    caplog, on_completed_steps, step
+) -> None:
+    callback = EvalCallback(interval=3, interval_on_completed_steps=on_completed_steps)
+
+    with caplog.at_level("INFO", logger="atomrl.trainer.callbacks"):
+        callback.on_step_end(_Validating(), step, {})
+
+    assert f"eval step={step + 1} " in caplog.text

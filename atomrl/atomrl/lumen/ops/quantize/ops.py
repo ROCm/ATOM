@@ -1059,6 +1059,22 @@ def hadamard_quant_mxfp4(
     return fp4_packed.view(out_shape), scales_e8m0.view(scale_shape)
 
 
+def _resolve_target_rows(
+    M: int, target_rows: int | None, block_size: int, g: int
+) -> int:
+    if target_rows is None:
+        assert M % block_size == 0, f"M={M} not divisible by block_size={block_size}"
+        assert M % g == 0, f"M={M} not divisible by g={g}"
+        return M
+    target_rows = int(target_rows)
+    assert target_rows >= M, f"target_rows={target_rows} is smaller than M={M}"
+    assert (
+        target_rows % block_size == 0
+    ), f"target_rows={target_rows} not divisible by block_size={block_size}"
+    assert target_rows % g == 0, f"target_rows={target_rows} not divisible by g={g}"
+    return target_rows
+
+
 def dual_layout_quant_mxfp4(
     x: torch.Tensor,
     sign_vector: torch.Tensor,
@@ -1070,6 +1086,8 @@ def dual_layout_quant_mxfp4(
     philox_offset: int | None = None,
     swizzle_scale: bool = False,
     shuffle_col: bool = False,
+    *,
+    target_rows: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Both MXFP4 layouts the backward pass needs, from one read of *x*.
 
@@ -1083,8 +1101,12 @@ def dual_layout_quant_mxfp4(
     whose strided load forces a register layout that costs 1.70x on the same
     shape (report §5.10).
 
-    *x* must be 2D and contiguous, with both dimensions a whole number of quant
-    blocks and the row count a whole number of Hadamard groups.
+    *x* must be 2D and contiguous, with its columns a whole number of quant
+    blocks. Without ``target_rows`` its rows must also be a whole number of
+    quant blocks and of Hadamard groups. With ``target_rows`` both outputs cover
+    that many rows, the ones past *x* quantized as zeros, bit-identical to
+    quantizing *x* zero-padded to ``target_rows`` -- without writing the padded
+    copy. ``target_rows`` must cover *x* and tile by both block sizes.
 
     Returns:
         ``(row_fp4, row_scales, col_fp4, col_scales)`` — ``row_*`` matching
@@ -1096,10 +1118,8 @@ def dual_layout_quant_mxfp4(
     ), "x must be contiguous; the point is to avoid a strided read"
     assert x.dtype in (torch.float32, torch.bfloat16)
     M, N = x.shape
-    assert (
-        M % block_size == 0 and N % block_size == 0
-    ), f"({M}, {N}) not a whole number of {block_size}-blocks"
-    assert M % g == 0, f"M={M} not divisible by g={g}"
+    assert N % block_size == 0, f"N={N} not divisible by block_size={block_size}"
+    target_rows = _resolve_target_rows(M, target_rows, block_size, g)
     if swizzle_scale or shuffle_col:
         raise ValueError("MXFP4 layout conversion is owned by AITER")
 
@@ -1115,21 +1135,23 @@ def dual_layout_quant_mxfp4(
         philox_seed = philox_seed or 0
         philox_offset = philox_offset or 0
 
-    n_scale_a, n_scale_b = N // block_size, M // block_size
-    scale_a_shape = (M, n_scale_a)
+    n_scale_a, n_scale_b = N // block_size, target_rows // block_size
+    scale_a_shape = (target_rows, n_scale_a)
     scale_b_shape = (N, n_scale_b)
 
-    row_fp4 = torch.empty((M, N // 2), dtype=torch.uint8, device=x.device)
+    row_fp4 = torch.empty((target_rows, N // 2), dtype=torch.uint8, device=x.device)
     row_scales = torch.empty(scale_a_shape, dtype=torch.uint8, device=x.device)
-    col_fp4 = torch.empty((N, M // 2), dtype=torch.uint8, device=x.device)
+    col_fp4 = torch.empty((N, target_rows // 2), dtype=torch.uint8, device=x.device)
     col_scales = torch.empty(scale_b_shape, dtype=torch.uint8, device=x.device)
 
     # BLOCK_M is the transposed output's contiguous run (BLOCK_M/2 bytes), so it
     # wants to be the larger of the two. (256, 32) measured fastest across
-    # Qwen3-8B's wgrad shapes.
-    BLOCK_M = _dividing_block(M, 256, floor=max(block_size, g))
+    # Qwen3-8B's wgrad shapes. Sized from target_rows, so every M padded to the
+    # same target shares one tile shape and one Philox counter layout.
+    BLOCK_M = _dividing_block(target_rows, 256, floor=max(block_size, g))
     BLOCK_N = _dividing_block(N, 32, floor=block_size)
-    grid = (triton.cdiv(M, BLOCK_M), triton.cdiv(N, BLOCK_N))
+    grid = (triton.cdiv(target_rows, BLOCK_M), triton.cdiv(N, BLOCK_N))
+    even_tiles = M == target_rows and M % BLOCK_M == 0 and N % BLOCK_N == 0
 
     from atomrl.lumen.kernels.mxfp4 import _dual_layout_quant_mxfp4_kernel
 
@@ -1141,6 +1163,9 @@ def dual_layout_quant_mxfp4(
         col_scales,
         sign_vector,
         _rht_matrix_bf16(sign_vector, g),
+        M,
+        target_rows,
+        N,
         x.stride(0),
         x.stride(1),
         row_fp4.stride(0),
@@ -1156,12 +1181,16 @@ def dual_layout_quant_mxfp4(
         philox_seed,
         philox_offset,
         philox_offset + 0x9E3779B9,
+        n_scale_a,
+        n_scale_b,
+        target_rows // 2,
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
         QUANT_BLOCK_SIZE=block_size,
         USE_SR_A=use_sr_row,
         USE_SR_B=use_sr_transposed,
         USE_ASM=is_cdna4(),
+        EVEN_TILES=even_tiles,
     )
 
     return row_fp4, row_scales, col_fp4, col_scales
@@ -1179,6 +1208,8 @@ def dequant_hadamard_quant_mxfp4(
     swizzle_scale: bool = False,
     shuffle_data: bool = False,
     in_scale_swizzled: bool = False,
+    *,
+    target_rows: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Packed MXFP4 (M, K/2) → Hadamard-rotated, transposed MXFP4 (K, M/2).
 
@@ -1191,16 +1222,18 @@ def dequant_hadamard_quant_mxfp4(
 
     Both dimensions must be a whole number of quant blocks and *M* a whole number
     of Hadamard groups, so that every output quant block lies inside one tile.
+    ``target_rows`` lifts that for *M*: the output then has ``target_rows / 2``
+    packed columns, the ones past *M* quantized from zero rows, bit-identical to
+    padding *data_fp4* and *scales* with zero rows first. It must cover *M* and
+    tile by both block sizes.
 
     Layout conversion belongs to AITER; inputs and outputs remain row-major.
     """
     assert data_fp4.dim() == 2, f"expected 2D, got {tuple(data_fp4.shape)}"
     M, K_packed = data_fp4.shape
     K = K_packed * 2
-    assert (
-        M % block_size == 0 and K % block_size == 0
-    ), f"({M}, {K}) not a whole number of {block_size}-blocks"
-    assert M % g == 0, f"M={M} not divisible by g={g}"
+    assert K % block_size == 0, f"K={K} not divisible by block_size={block_size}"
+    target_rows = _resolve_target_rows(M, target_rows, block_size, g)
     assert g == 16, f"kernel is hardcoded for g=16, got {g}"
     if swizzle_scale or shuffle_data or in_scale_swizzled:
         raise ValueError("MXFP4 layout conversion is owned by AITER")
@@ -1219,8 +1252,8 @@ def dequant_hadamard_quant_mxfp4(
 
     from atomrl.lumen.kernels.mxfp4 import _dequant_hadamard_quant_mxfp4_kernel
 
-    n_scale_cols = M // block_size
-    out = torch.empty((K, M // 2), dtype=torch.uint8, device=data_fp4.device)
+    n_scale_cols = target_rows // block_size
+    out = torch.empty((K, target_rows // 2), dtype=torch.uint8, device=data_fp4.device)
     out_scales = torch.empty(
         (K, n_scale_cols),
         dtype=torch.uint8,
@@ -1231,9 +1264,10 @@ def dequant_hadamard_quant_mxfp4(
     # quant blocks, so it wants to be the larger of the two. (128, 64) measured
     # 5-9% ahead of (128, 32) across Qwen3-8B's activation shapes: FP4 on both
     # sides leaves few bytes to hide latency behind, so the wider tile wins.
-    BLOCK_M = _dividing_block(M, 128, floor=max(block_size, g))
+    BLOCK_M = _dividing_block(target_rows, 128, floor=max(block_size, g))
     BLOCK_K = _dividing_block(K, 64, floor=block_size)
-    grid = (triton.cdiv(M, BLOCK_M), triton.cdiv(K, BLOCK_K))
+    grid = (triton.cdiv(target_rows, BLOCK_M), triton.cdiv(K, BLOCK_K))
+    even_tiles = M == target_rows and M % BLOCK_M == 0 and K % BLOCK_K == 0
 
     _dequant_hadamard_quant_mxfp4_kernel[grid](
         data_fp4,
@@ -1241,6 +1275,8 @@ def dequant_hadamard_quant_mxfp4(
         out,
         out_scales,
         _rht_matrix_bf16(sign_vector, g),
+        M,
+        K,
         data_fp4.stride(0),
         data_fp4.stride(1),
         scales.stride(0),
@@ -1251,11 +1287,15 @@ def dequant_hadamard_quant_mxfp4(
         out_scales.stride(1),
         philox_seed,
         philox_offset,
+        n_scale_cols,
+        target_rows // 2,
+        K // block_size,
         BLOCK_M=BLOCK_M,
         BLOCK_K=BLOCK_K,
         QUANT_BLOCK_SIZE=block_size,
         USE_SR=use_sr,
         USE_ASM=is_cdna4(),
+        EVEN_TILES=even_tiles,
     )
     return out, out_scales
 

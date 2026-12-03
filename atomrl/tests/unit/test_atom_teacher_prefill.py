@@ -392,6 +392,9 @@ def test_manifest_sends_row_lengths_and_returns_only_metadata(engine, tmp_path):
         "sequence_width": 4,
         "hidden_dim": 16,
         "num_aux_layers": 5,
+        "aux_layer_ids": [1, 3, 5, 7, 9],
+        "kv_cache_dtype": None,
+        "index_cache_dtype": None,
     }
     (command,) = worker.commands
     assert command["cmd"] == "extract_hidden"
@@ -400,6 +403,20 @@ def test_manifest_sends_row_lengths_and_returns_only_metadata(engine, tmp_path):
     assert payload["lengths"].tolist() == [4, 2]
     # The request file is scratch space in shared memory; it must not pile up.
     assert list(tmp_path.iterdir()) == []
+
+
+def test_manifest_reports_the_cache_dtypes_the_teacher_runs_with(engine):
+    engine._atom_config = {"kv_cache_dtype": "fp8", "index_cache_dtype": "fp8"}
+    engine._send_cmd_unlocked = _RecordingWorker(
+        {"status": "ok", "B": 1, "T": 2, "D": 16, "mooncake_keys": ["k_0"]}
+    )
+
+    manifest = engine.extract_hidden_state_manifest(
+        torch.tensor([[1, 2]]), torch.tensor([[1, 1]])
+    )
+
+    assert manifest["kv_cache_dtype"] == "fp8"
+    assert manifest["index_cache_dtype"] == "fp8"
 
 
 def test_manifest_removes_the_request_file_when_the_worker_fails(engine, tmp_path):

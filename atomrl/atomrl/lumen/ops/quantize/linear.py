@@ -31,12 +31,18 @@ import functools
 import logging as _logging
 import os
 import threading
+import weakref
 
 import torch
 from torch.autograd.function import once_differentiable
 
 # Import the submodule by path. Importing this name from the package cycles
 # with quantize/__init__.py while that package is still initializing.
+from atomrl.lumen.mxfp4_policy import (
+    mxfp4_asm_eligible,
+    mxfp4_wgrad_target_rows,
+    warn_mxfp4_bf16_fallback,
+)
 from atomrl.lumen.ops.dispatch import Backend, try_backends
 from atomrl.lumen.quantize.config import _get_float8_e4m3
 from atomrl.lumen.quantize.descriptor import FP8Descriptor
@@ -1115,28 +1121,6 @@ def gemm_mxfp8(a_fp8, w_fp8, scale_a, scale_w):
     return _gemm_mxfp8_aiter(a_fp8, w_fp8, scale_a, scale_w)
 
 
-_mxfp4_bwd_fallback_warned = set()
-
-
-def _warn_mxfp4_backward_fallback(reason, shape):
-    """Report once per shape that a layer's backward left FP4.
-
-    Every other fallback in the MXFP4 backward logs; the alignment one did not,
-    so a layer computing its gradients in BF16 was indistinguishable from one
-    that was not. Once per shape rather than per step, since a shape that
-    misses alignment misses it on every micro-batch.
-    """
-    key = (reason, shape)
-    if key in _mxfp4_bwd_fallback_warned:
-        return
-    _mxfp4_bwd_fallback_warned.add(key)
-    _logger.warning(
-        "mxfp4 backward: %s for shape (M=%d, N=%d, K=%d); this layer's gradients are BF16",
-        reason,
-        *shape,
-    )
-
-
 def _expand_2d_scale_to_1d(scale, data_shape, block_size=32):
     """Expand 2D block scales (M//b, K//b) → 1D per-row block scales (M, K//b).
 
@@ -1162,10 +1146,111 @@ def _gemm_mxfp4_aiter(a_fp4, w_fp4, scale_a, scale_w):
     return gemm_afp4wfp4(a_fp4, w_fp4, sa, sw, dtype=torch.bfloat16)
 
 
-def _gemm_mxfp4_fallback(a_fp4, w_fp4, scale_a, scale_w):
+def _cached_weight_operands(w_fp4, scale_w, key, build):
+    """Memoize operands derived from ``(w_fp4, scale_w)`` on the FP4 weight tensor.
+
+    The cache rides on the tensor, so it expires when the MXFP4 weight cache
+    drops that tensor at the optimizer step. The scale is held by weakref, not
+    by address: the caching allocator hands a freed address to the next
+    allocation of that size, and a fresh tensor starts at ``_version == 0``, so
+    an address and version can match a dead, unrelated scale.
+    """
+    stamp = (weakref.ref(scale_w), scale_w._version, w_fp4._version)
+    cached = getattr(w_fp4, key, None)
+    if cached is not None:
+        (prev_ref, prev_scale_version, prev_version), built = cached
+        if (
+            prev_ref() is scale_w
+            and prev_scale_version == scale_w._version
+            and prev_version == w_fp4._version
+        ):
+            return built
+    built = build()
+    setattr(w_fp4, key, (stamp, built))
+    return built
+
+
+def _gemm_mxfp4_aiter_asm(a_fp4, w_fp4, scale_a, scale_w):
+    """MXFP4 GEMM through AITER's tuned A4W4 ASM/CK kernels.
+
+    Same math as ``_gemm_mxfp4_aiter``. The operands are laid out the way
+    AITER's own A4W4 test lays them out; ``gemm_a4w4`` picks the kernel from
+    its tuned table and pads the output rows itself.
+    """
+    import aiter
+    from aiter import dtypes
+    from aiter.ops.shuffle import shuffle_weight
+    from aiter.utility.fp4_utils import e8m0_shuffle
+
+    sa = _expand_2d_scale_to_1d(scale_a, (a_fp4.shape[0], a_fp4.shape[1] * 2))
+
+    def _build():
+        sw = _expand_2d_scale_to_1d(scale_w, (w_fp4.shape[0], w_fp4.shape[1] * 2))
+        return (
+            shuffle_weight(w_fp4.view(dtypes.fp4x2), layout=(16, 16)),
+            e8m0_shuffle(sw.contiguous()),
+        )
+
+    w_shuf, sw_shuf = _cached_weight_operands(
+        w_fp4, scale_w, "_mxfp4_asm_operands", _build
+    )
+    out = aiter.gemm_a4w4(
+        a_fp4.view(dtypes.fp4x2),
+        w_shuf,
+        e8m0_shuffle(sa.contiguous()),
+        sw_shuf,
+        dtype=torch.bfloat16,
+    )
+    return out[: a_fp4.shape[0]]
+
+
+_mxfp4_static_choices: dict[tuple[int, int, int], str] = {}
+
+
+def _mxfp4_static_choice(m: int, n: int, k: int, b_bytes: int) -> str:
+    """``"asm"`` or ``"triton"`` for an ``(M, N, K)`` MXFP4 GEMM under ``static``.
+
+    Decided once per shape per process. Without a tuned row, ``gemm_a4w4``
+    runs a default kernel that is not validated and can return wrong results
+    without raising, so a shape with no CK or ASM row stays on Triton.
+    """
+    key = (m, n, k)
+    choice = _mxfp4_static_choices.get(key)
+    if choice is None:
+        from aiter.ops.gemm_op_a4w4 import get_GEMM_config
+
+        from atomrl.lumen.ops.quantize.ops import triton_arch
+
+        config = get_GEMM_config(m, n, k)
+        eligible = mxfp4_asm_eligible(
+            arch=triton_arch(),
+            n=n,
+            k=k,
+            b_bytes=b_bytes,
+            tuned_kernel=None if config is None else str(config["kernelName"]),
+        )
+        choice = "asm" if eligible else "triton"
+        _mxfp4_static_choices[key] = choice
+    return choice
+
+
+def _gemm_mxfp4_fallback(a_fp4, w_fp4, scale_a, scale_w, direction="gemm"):
     """Dequant both operands to BF16, do BF16 GEMM (TN layout)."""
     from atomrl.lumen.ops.quantize.ops import convert_from_mxfp4, convert_from_mxfp4_2d
 
+    # Here rather than at the dispatch: once try_backends locks a shape onto
+    # this fallback it calls it directly, and the GEMM is still BF16.
+    m, n, k = a_fp4.shape[0], w_fp4.shape[0], a_fp4.shape[1] * 2
+    # WGrad multiplies transposed operands: the token count is the reduction.
+    if direction == "wgrad":
+        m, n, k = k, m, n
+    warn_mxfp4_bf16_fallback(
+        direction,
+        m=m,
+        n=n,
+        k=k,
+        reason="AITER MXFP4 GEMM rejected these operands",
+    )
     K_packed_a = a_fp4.shape[1]
     block_size = (K_packed_a * 2) // scale_a.shape[-1]
 
@@ -1193,25 +1278,41 @@ def _gemm_mxfp4_fallback(a_fp4, w_fp4, scale_a, scale_w):
     return gemm_bf16(a_bf16, w_bf16)
 
 
-def gemm_mxfp4_dispatch(a_fp4, w_fp4, scale_a, scale_w):
-    """MXFP4 GEMM through AITER's row-major public path, with BF16 fallback."""
+def gemm_mxfp4_dispatch(
+    a_fp4, w_fp4, scale_a, scale_w, *, direction="gemm", backend="triton"
+):
+    """MXFP4 GEMM through AITER's row-major public path, with BF16 fallback.
+
+    ``direction`` (``"forward"``, ``"dgrad"`` or ``"wgrad"``) only labels the
+    fallback warning. With ``backend="static"``, a shape
+    :func:`_mxfp4_static_choice` sends to ASM tries AITER's A4W4 ASM/CK GEMM
+    first and keeps the Triton and BF16 paths behind it.
+    """
     m, n, k = a_fp4.shape[0], w_fp4.shape[0], a_fp4.shape[1] * 2
-    return try_backends(
-        [
+    backends = [
+        (
+            Backend.TRITON,
+            lambda: _gemm_mxfp4_aiter(a_fp4, w_fp4, scale_a, scale_w),
+            "aiter_plain",
+        ),
+        (
+            Backend.TRITON,
+            lambda: _gemm_mxfp4_fallback(a_fp4, w_fp4, scale_a, scale_w, direction),
+            "dequant_bf16",
+        ),
+    ]
+    op_name = f"gemm_mxfp4:{m}x{n}x{k}:rowmajor"
+    if backend == "static" and _mxfp4_static_choice(m, n, k, w_fp4.numel()) == "asm":
+        backends.insert(
+            0,
             (
-                Backend.TRITON,
-                lambda: _gemm_mxfp4_aiter(a_fp4, w_fp4, scale_a, scale_w),
-                "aiter_plain",
+                Backend.ASM,
+                lambda: _gemm_mxfp4_aiter_asm(a_fp4, w_fp4, scale_a, scale_w),
+                "asm",
             ),
-            (
-                Backend.TRITON,
-                lambda: _gemm_mxfp4_fallback(a_fp4, w_fp4, scale_a, scale_w),
-                "dequant_bf16",
-            ),
-        ],
-        op_name=f"gemm_mxfp4:{m}x{n}x{k}:rowmajor",
-        slow_labels=("dequant_bf16",),
-    )
+        )
+        op_name += ":asm"
+    return try_backends(backends, op_name=op_name, slow_labels=("dequant_bf16",))
 
 
 def _gemm_bf16_tuned(a, w, bias):
@@ -1264,7 +1365,17 @@ def gemm_bf16(a, w, bias=None):
     return try_backends(backends, op_name="gemm_bf16")
 
 
-def dispatch_gemm(a, w, scale_a=None, scale_w=None, scaling_type="none", bias=None):
+def dispatch_gemm(
+    a,
+    w,
+    scale_a=None,
+    scale_w=None,
+    scaling_type="none",
+    bias=None,
+    *,
+    mxfp4_direction="gemm",
+    mxfp4_backend="triton",
+):
     """Route GEMM to the appropriate AITER backend based on scaling_type.
 
     All kernels compute ``Y = A @ W^T`` (TN layout).  ``w`` must have
@@ -1285,6 +1396,9 @@ def dispatch_gemm(a, w, scale_a=None, scale_w=None, scaling_type="none", bias=No
         scale_w: Weight scale (ignored for that side if ``w`` is a descriptor).
         scaling_type: One of the 6 supported modes.
         bias: Optional bias.
+        mxfp4_direction: For ``"mxfp4"``, the GEMM's role, passed to
+            :func:`gemm_mxfp4_dispatch`.
+        mxfp4_backend: For ``"mxfp4"``, the configured GEMM backend.
 
     Returns:
         Output tensor ``(M, N)``.
@@ -1335,7 +1449,14 @@ def dispatch_gemm(a, w, scale_a=None, scale_w=None, scaling_type="none", bias=No
     elif scaling_type == "mxfp8":
         out = gemm_mxfp8(a, w, scale_a, scale_w)
     elif scaling_type == "mxfp4":
-        out = gemm_mxfp4_dispatch(a, w, scale_a, scale_w)
+        out = gemm_mxfp4_dispatch(
+            a,
+            w,
+            scale_a,
+            scale_w,
+            direction=mxfp4_direction,
+            backend=mxfp4_backend,
+        )
     else:
         raise ValueError(f"Unknown scaling_type={scaling_type!r}")
 
@@ -1355,10 +1476,11 @@ def dispatch_gemm(a, w, scale_a=None, scale_w=None, scaling_type="none", bias=No
 
 
 _MXFP4_MAX_OPERAND_ELEMS = 2**31
-_mxfp4_int32_warned: set[str] = set()
 
 
-def _mxfp4_operands_fit_int32(input: torch.Tensor, weight: torch.Tensor) -> bool:
+def _mxfp4_operands_fit_int32(
+    input: torch.Tensor, weight: torch.Tensor, wgrad_padding: str = "block"
+) -> bool:
     """Can every operand this layer's MXFP4 path builds be indexed in 32 bits?
 
     A Qwen3-8B run at micro-batch 8 dies with an illegal memory access in the
@@ -1376,11 +1498,19 @@ def _mxfp4_operands_fit_int32(input: torch.Tensor, weight: torch.Tensor) -> bool
 
     Checks all three products because the operands differ per pass: forward
     reads M*K, dgrad reads M*N, wgrad reads both, and the weight is N*K.
+
+    ``"power2"`` padding can double the token axis the backward runs over: the
+    quantizers read the M*N gradient only at its logical rows but write its
+    packed FP4 copy (two values per byte) over every padded row, and DGrad
+    writes its M*K output over every padded row.
     """
     k = input.shape[-1]
     m = input.numel() // k if k else 0
     n = weight.shape[0]
-    return max(m * k, m * n, n * k) < _MXFP4_MAX_OPERAND_ELEMS
+    if wgrad_padding == "block":
+        return max(m * k, m * n, n * k) < _MXFP4_MAX_OPERAND_ELEMS
+    padded = mxfp4_wgrad_target_rows(m, wgrad_padding)
+    return max(padded * k, m * n, padded * n // 2, n * k) < _MXFP4_MAX_OPERAND_ELEMS
 
 
 class QuantizedLinearFunction(torch.autograd.Function):
@@ -1417,20 +1547,32 @@ class QuantizedLinearFunction(torch.autograd.Function):
         pre_quantized_input: tuple | None = None,
         fp8_weight_cache: torch.Tensor | None = None,
         fp8_weight_scale: torch.Tensor | None = None,
+        mxfp4_wgrad_padding: str = "block",
+        mxfp4_gemm_backend: str = "triton",
     ) -> torch.Tensor:
         # weight is [N, K] — standard PyTorch Linear convention
-        if scaling_type == "mxfp4" and not _mxfp4_operands_fit_int32(input, weight):
-            if tensor_id not in _mxfp4_int32_warned:
-                _mxfp4_int32_warned.add(tensor_id)
-                _logger.warning(
-                    "mxfp4 %s: operand exceeds %.2fe9 elements at input %s x weight "
-                    "%s; AITER's kernels index in 32 bits, so this layer stays BF16. "
-                    "Shrink the micro-batch to quantize it.",
-                    tensor_id,
-                    _MXFP4_MAX_OPERAND_ELEMS / 1e9,
-                    tuple(input.shape),
-                    tuple(weight.shape),
-                )
+        if scaling_type == "mxfp4" and not _mxfp4_operands_fit_int32(
+            input, weight, mxfp4_wgrad_padding
+        ):
+            rows = input.numel() // input.shape[-1]
+            padded = (
+                ""
+                if mxfp4_wgrad_padding == "block"
+                else " with the token axis padded to "
+                f"{mxfp4_wgrad_target_rows(rows, mxfp4_wgrad_padding)} rows"
+            )
+            warn_mxfp4_bf16_fallback(
+                "layer",
+                m=rows,
+                n=weight.shape[0],
+                k=weight.shape[1],
+                reason=(
+                    f"{tensor_id}: an operand exceeds "
+                    f"{_MXFP4_MAX_OPERAND_ELEMS / 1e9:.2f}e9 elements{padded} and "
+                    "AITER's kernels index in 32 bits; shrink the micro-batch to "
+                    "quantize it"
+                ),
+            )
             scaling_type = "none"
 
         if scaling_type == "none":
@@ -1603,6 +1745,8 @@ class QuantizedLinearFunction(torch.autograd.Function):
             weight_desc,
             scaling_type=scaling_type,
             bias=bias if _fuse_bias else None,
+            mxfp4_direction="forward",
+            mxfp4_backend=mxfp4_gemm_backend,
         )
         output = output.view(*input.shape[:-1], weight.shape[0])
 
@@ -1648,6 +1792,8 @@ class QuantizedLinearFunction(torch.autograd.Function):
             ctx.mxfp4_weight_t_shuffled = False
             ctx.mxfp4_weight_t_scale_swizzled = False
             ctx.mxfp4_wgrad_activation = False
+            ctx.mxfp4_wgrad_padding = mxfp4_wgrad_padding
+            ctx.mxfp4_gemm_backend = mxfp4_gemm_backend
             ctx.save_for_backward(
                 input_desc.data,
                 input_desc.scale,
@@ -1764,6 +1910,8 @@ class QuantizedLinearFunction(torch.autograd.Function):
                 None,
                 None,
                 None,
+                None,
+                None,
             )
 
         if not ctx.quantize_activation:
@@ -1842,6 +1990,8 @@ class QuantizedLinearFunction(torch.autograd.Function):
                 grad_input,
                 grad_weight,
                 grad_bias,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -2119,6 +2269,8 @@ class QuantizedLinearFunction(torch.autograd.Function):
                 None,
                 None,
                 None,
+                None,
+                None,
             )
         # ----- end blockwise2d -----
 
@@ -2160,8 +2312,16 @@ class QuantizedLinearFunction(torch.autograd.Function):
             # WGrad went through the dequantized activation: two gradient terms
             # against two different versions of the forward, reachable by
             # accident on a last batch.
+            #
+            # "power2" pads M further, to a power-of-two bucket: AITER compiles
+            # WGrad's reduction length in, so a token count that changes every
+            # micro-batch would otherwise compile a WGrad GEMM per count. The
+            # quantizers write those zero rows straight into their outputs.
             m_unpadded = M
-            if M % mxfp4_block != 0:
+            target_rows = None
+            if ctx.mxfp4_wgrad_padding == "power2":
+                target_rows = mxfp4_wgrad_target_rows(M, "power2")
+            elif M % mxfp4_block != 0:
                 from atomrl.lumen.ops.quantize.padding import pad_to_block
 
                 grad_flat, _ = pad_to_block(grad_flat, mxfp4_block, dim=0)
@@ -2181,9 +2341,15 @@ class QuantizedLinearFunction(torch.autograd.Function):
             # a property of the model rather than of a batch.
             _aligned = N_out % mxfp4_block == 0 and K_in % mxfp4_block == 0
             if not _aligned:
-                _warn_mxfp4_backward_fallback(
-                    f"N={N_out} and K={K_in} must both be multiples of {mxfp4_block}",
-                    (m_unpadded, N_out, K_in),
+                warn_mxfp4_bf16_fallback(
+                    "backward",
+                    m=m_unpadded,
+                    n=N_out,
+                    k=K_in,
+                    reason=(
+                        f"N={N_out} and K={K_in} must both be multiples of "
+                        f"{mxfp4_block}"
+                    ),
                 )
 
             if _aligned:
@@ -2193,7 +2359,7 @@ class QuantizedLinearFunction(torch.autograd.Function):
                     # The FP4 tensors are independent allocations (not views of
                     # the BF16 param), so they survive FSDP2 resharding.
                     rht_g = _MXFP4_RHT_G
-                    _rht_ok = M % rht_g == 0
+                    _rht_ok = target_rows is not None or M % rht_g == 0
 
                     if _rht_ok:
                         # The gradient feeds both GEMMs: row-major for DGrad and
@@ -2210,6 +2376,7 @@ class QuantizedLinearFunction(torch.autograd.Function):
                                 use_sr_row=True,
                                 use_sr_transposed=True,
                                 swizzle_scale=False,
+                                target_rows=target_rows,
                             )
                         )
                     else:
@@ -2235,7 +2402,12 @@ class QuantizedLinearFunction(torch.autograd.Function):
                     # weight_data / weight_scale are already the pre-transposed
                     # forms saved in forward (W^T packed, scales^T).
                     grad_input = gemm_mxfp4_dispatch(
-                        g_fp4, weight_data, g_scale, weight_scale
+                        g_fp4,
+                        weight_data,
+                        g_scale,
+                        weight_scale,
+                        direction="dgrad",
+                        backend=ctx.mxfp4_gemm_backend,
                     )
 
                     # --- WGrad: dW = fused_HQ(dY^T) @ fused_HQ(X^T)^T ---
@@ -2260,6 +2432,7 @@ class QuantizedLinearFunction(torch.autograd.Function):
                             swizzle_scale=False,
                             shuffle_data=False,
                             in_scale_swizzled=False,
+                            target_rows=target_rows,
                         )
                     else:
                         # Without the rotation there is nothing to fuse into; the
@@ -2283,11 +2456,17 @@ class QuantizedLinearFunction(torch.autograd.Function):
                             input_t_fp4,
                             grad_t_scale,
                             input_t_scale,
+                            direction="wgrad",
+                            backend=ctx.mxfp4_gemm_backend,
                         )
 
-                except (AssertionError, RuntimeError) as e:
-                    _logger.warning(
-                        "mxfp4 backward: kernel rejected (%s); BF16 fallback", e
+                except (AssertionError, RuntimeError):
+                    warn_mxfp4_bf16_fallback(
+                        "backward",
+                        m=m_unpadded,
+                        n=N_out,
+                        k=K_in,
+                        reason="MXFP4 quantization kernel rejected the operands",
                     )
                     _aligned = False
 
@@ -2336,7 +2515,7 @@ class QuantizedLinearFunction(torch.autograd.Function):
                         "none",
                     )
 
-            if m_unpadded != M:
+            if grad_input.shape[0] != m_unpadded:
                 # Drop the rows padding added. They exist only so WGrad's
                 # reduction axis tiles; DGrad computed them and nobody wants them.
                 grad_input = grad_input[:m_unpadded].contiguous()
@@ -2380,6 +2559,8 @@ class QuantizedLinearFunction(torch.autograd.Function):
                 grad_input,
                 grad_weight,
                 grad_bias,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -2476,6 +2657,8 @@ class QuantizedLinearFunction(torch.autograd.Function):
                 grad_input,
                 grad_weight,
                 grad_bias,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -2703,6 +2886,8 @@ class QuantizedLinearFunction(torch.autograd.Function):
             grad_input,
             grad_weight,
             grad_bias,
+            None,
+            None,
             None,
             None,
             None,
@@ -2990,6 +3175,8 @@ def quantized_linear(
     pre_quantized_weight: tuple | None = None,
     activation_tensor_id: str | None = None,
     pre_quantized_input: tuple | None = None,
+    mxfp4_wgrad_padding: str = "block",
+    mxfp4_gemm_backend: str = "triton",
 ) -> torch.Tensor:
     """Functional quantized linear with multi-backend fallback (all AITER).
 
@@ -3019,6 +3206,9 @@ def quantized_linear(
             weight is already stored in FP8.  Bypasses weight quantization
             and avoids materializing a full BF16 weight tensor in the
             autograd graph.
+        mxfp4_wgrad_padding: For ``"mxfp4"``, how WGrad pads the token
+            dimension: ``"block"`` or ``"power2"``.
+        mxfp4_gemm_backend: For ``"mxfp4"``, ``"triton"`` or ``"static"``.
 
     Returns:
         Output tensor ``[*, out_features]``.
@@ -3069,4 +3259,6 @@ def quantized_linear(
         pre_quantized_input,
         fp8_weight_cache,
         fp8_weight_scale,
+        mxfp4_wgrad_padding,
+        mxfp4_gemm_backend,
     )

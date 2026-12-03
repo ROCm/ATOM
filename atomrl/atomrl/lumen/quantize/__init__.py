@@ -33,6 +33,12 @@ import re
 import torch
 from torch import nn
 
+from atomrl.lumen.mxfp4_policy import (
+    MXFP4QuantWeightSelectionConfig,
+    check_mxfp4_selection_hits,
+    classify_mxfp4_weight,
+    invalidate_mxfp4_weight_caches,
+)
 from atomrl.lumen.ops.quantize import (
     convert_from_mxfp8,
     convert_to_mxfp8,
@@ -67,6 +73,7 @@ __all__ = [
     "FP8CommTensor",
     "FP8Descriptor",
     "FP32MasterWeightOptimizer",
+    "MXFP4QuantWeightSelectionConfig",
     "QuantConfig",
     "QuantFormat",
     "QuantizedLinearFunction",
@@ -83,6 +90,7 @@ __all__ = [
     "get_fp8_max_bwd",
     "get_quant_backend",
     "get_scaling_manager",
+    "invalidate_mxfp4_weight_caches",
     "is_under_bf16_prefix",
     "quant_fp8_blockwise_impl",
     "quant_fp8_blockwise_segment_m_impl",
@@ -416,65 +424,106 @@ def _patch_linear_layers(
 
     bf16_prefixes = _build_bf16_skip_prefixes(model, config)
 
-    count = 0
-    skipped = 0
+    mxfp4 = config.format == QuantFormat.MXFP4
+    selection = config.mxfp4_quant_weight_selection
+    include_hits = {pattern: 0 for pattern in selection.include_quant_weight}
+    exclude_hits = {pattern: 0 for pattern in selection.exclude_quant_weight}
+    mxfp4_excluded = 0
+    bf16_layers_skipped = 0
+    other_linears_skipped = 0
+    selected: list[tuple[str, nn.Module]] = []
+
     for name, module in model.named_modules():
-        if isinstance(module, quantizable_types):
-            if bf16_prefixes and is_under_bf16_prefix(name, bf16_prefixes):
-                skipped += 1
+        if not isinstance(module, quantizable_types):
+            continue
+
+        weight_fqn = f"{name}.weight" if name else "weight"
+        matched_include: tuple[str, ...] = ()
+        if mxfp4:
+            verdict, patterns = classify_mxfp4_weight(weight_fqn, selection)
+            if verdict == "excluded":
+                for pattern in patterns:
+                    exclude_hits[pattern] += 1
+                mxfp4_excluded += 1
                 continue
-
-            if not config.quantize_output_layer and _is_output_layer(name):
-                skipped += 1
+            if verdict == "unselected":
                 continue
+            matched_include = patterns
 
-            if "lora_" in name:
-                skipped += 1
-                continue
+        if bf16_prefixes and is_under_bf16_prefix(name, bf16_prefixes):
+            bf16_layers_skipped += 1
+            continue
 
-            tensor_id = f"{name}.weight" if name else "weight"
-            module._quant_manager = manager
-            module._quant_backend = backend
-            module._quant_enabled = True
-            module._quant_tensor_id = tensor_id
-            module._quant_scaling_type = scaling_type
-            # Decide frozen-weight caching NOW (before any FSDP wrap): PEFT has
-            # already frozen the base weight, so requires_grad is reliable here.
-            # Under FSDP the gathered view can falsely report requires_grad=True.
-            _w = getattr(module, "weight", None)
-            # Patch-time frozen fact (PEFT froze base, pre-FSDP → reliable). Used to
-            # skip the frozen weight's (discarded) WGrad even without the FP8 cache
-            # (e.g. 70B FSDP), gated at runtime by LUMEN_SKIP_FROZEN_WGRAD.
-            module._lumen_frozen = _w is not None and not _w.requires_grad
-            module._lumen_cache_frozen = (
-                getattr(config, "cache_frozen_weight", False) and module._lumen_frozen
-            )
-            # bpreshuffle GEMM only makes sense with the frozen-weight cache (the
-            # shuffle is amortized once).
-            module._lumen_bpreshuffle = (
-                getattr(config, "bpreshuffle_gemm", False)
-                and module._lumen_cache_frozen
-            )
+        if not config.quantize_output_layer and _is_output_layer(name):
+            other_linears_skipped += 1
+            continue
 
-            is_megatron = megatron_types and isinstance(module, megatron_types)
-            _replace_forward(
-                module,
-                manager,
-                backend,
-                fp8_dtype,
-                block_size,
-                tensor_id,
-                quant_act,
-                fp8_wgrad,
-                is_megatron,
-                scaling_type,
-            )
-            count += 1
+        if "lora_" in name:
+            other_linears_skipped += 1
+            continue
+
+        selected.append((weight_fqn, module))
+        for pattern in matched_include:
+            include_hits[pattern] += 1
+
+    # Before any layer is touched, so a refused selection leaves the model as
+    # it was.
+    if mxfp4:
+        check_mxfp4_selection_hits(selection, include_hits, exclude_hits)
+
+    for tensor_id, module in selected:
+        module._quant_manager = manager
+        module._quant_backend = backend
+        module._quant_enabled = True
+        module._quant_tensor_id = tensor_id
+        module._quant_scaling_type = scaling_type
+        # Decide frozen-weight caching NOW (before any FSDP wrap): PEFT has
+        # already frozen the base weight, so requires_grad is reliable here.
+        # Under FSDP the gathered view can falsely report requires_grad=True.
+        _w = getattr(module, "weight", None)
+        # Patch-time frozen fact (PEFT froze base, pre-FSDP → reliable). Used to
+        # skip the frozen weight's (discarded) WGrad even without the FP8 cache
+        # (e.g. 70B FSDP), gated at runtime by LUMEN_SKIP_FROZEN_WGRAD.
+        module._lumen_frozen = _w is not None and not _w.requires_grad
+        module._lumen_cache_frozen = (
+            getattr(config, "cache_frozen_weight", False) and module._lumen_frozen
+        )
+        # bpreshuffle GEMM only makes sense with the frozen-weight cache (the
+        # shuffle is amortized once).
+        module._lumen_bpreshuffle = (
+            getattr(config, "bpreshuffle_gemm", False) and module._lumen_cache_frozen
+        )
+        if mxfp4:
+            module._lumen_mxfp4_wgrad_padding = config.mxfp4_wgrad_padding
+            module._lumen_mxfp4_gemm_backend = config.mxfp4_gemm_backend
+
+        is_megatron = megatron_types and isinstance(module, megatron_types)
+        _replace_forward(
+            module,
+            manager,
+            backend,
+            fp8_dtype,
+            block_size,
+            tensor_id,
+            quant_act,
+            fp8_wgrad,
+            is_megatron,
+            scaling_type,
+        )
+
+    count = len(selected)
 
     act_str = "weight+activation" if quant_act else "weight-only"
     grad_quant_type = config.quantize_grad
     grad_str = f"+grad({grad_quant_type})" if grad_quant_type else ""
-    bf16_str = f", bf16_layers_skipped={skipped}" if skipped else ""
+    skip_parts = []
+    if bf16_layers_skipped:
+        skip_parts.append(f"bf16_layers_skipped={bf16_layers_skipped}")
+    if mxfp4_excluded:
+        skip_parts.append(f"mxfp4_excluded={mxfp4_excluded}")
+    if other_linears_skipped:
+        skip_parts.append(f"other_linears_skipped={other_linears_skipped}")
+    skipped_str = f", {', '.join(skip_parts)}" if skip_parts else ""
     logger.info(
         "Quantization enabled on %d nn.Linear layers "
         "(backend=%s, format=%s, scaling=%s, amax_algo=%s, %s%s%s)",
@@ -485,8 +534,21 @@ def _patch_linear_layers(
         config.amax_algo.value,
         act_str,
         grad_str,
-        bf16_str,
+        skipped_str,
     )
+    if mxfp4:
+        selected_names = [weight_fqn for weight_fqn, _ in selected]
+        if selection.mode == "explicit":
+            logger.info(
+                "MXFP4 selected weights (%d): %s", count, ", ".join(selected_names)
+            )
+        else:
+            logger.info(
+                "MXFP4 selected %d all-linear weights (first 10: %s)",
+                count,
+                ", ".join(selected_names[:10]),
+            )
+            logger.debug("MXFP4 all selected weights: %s", selected_names)
 
 
 def _maybe_cache_frozen_weight(module, scaling_type, fp8_dtype, block_size):
@@ -588,9 +650,8 @@ def _mxfp4_cached_weight(
     MXFP4 weight quantization is round-to-nearest, so every micro-batch of a
     gradient accumulation step re-derives byte-identical FP4 data, packed
     transpose and transposed scales from an unchanged weight.
-    ``register_mxfp4_weight_optimizer_hooks`` drops the cache when
-    ``optimizer.step()`` moves the master weights, so a stale cache cannot
-    outlive the weight it came from.
+    Updates through ``step_with_grad_norm`` bypass optimizer post-step hooks;
+    their caller must invalidate the cache after updating the weights.
 
     ``gemm_rows`` is the row count of the GEMMs this weight is about to serve,
     which is what decides whether either operand can be stored pre-shuffled.
@@ -609,11 +670,12 @@ def _mxfp4_cached_weight(
     from atomrl.lumen.ops.quantize.ops import transpose_packed_fp4
 
     cached = getattr(module, "_mxfp4_w_cache", None)
-    # Optimizers update Parameters in-place and increment ``_version``. Keying
-    # the cache on that generation makes the generic ``quant.enable(nn.Linear)``
-    # path correct even when its training loop cannot register Lumen's optional
-    # post-step hook. The hook remains useful for eagerly releasing old buffers,
-    # but correctness must not depend on framework-specific optimizer wiring.
+    # An optimizer that updates the Parameter in place increments ``_version``,
+    # so keying the cache on it keeps the generic ``quant.enable(nn.Linear)``
+    # path correct without Lumen's post-step hook. Writes through ``.data`` --
+    # mixed-precision optimizers copying master weights back with
+    # ``p.data.copy_`` -- leave ``_version`` unchanged, so those setups still
+    # need the hook or ``invalidate_mxfp4_weight_caches``.
     weight_version = weight._version
     if (
         cached is not None
@@ -670,6 +732,8 @@ def _replace_forward(
     _deferred_wgrad = getattr(module, "_deferred_wgrad", None) if _delay_wgrad else None
     _gaf = getattr(module, "gradient_accumulation_fusion", False)
     _fp8_act_store = getattr(module, "fp8_activation_store", False)
+    _mxfp4_wgrad_padding = getattr(module, "_lumen_mxfp4_wgrad_padding", "block")
+    _mxfp4_gemm_backend = getattr(module, "_lumen_mxfp4_gemm_backend", "triton")
 
     def _get_pre_quant_weight():
         """Return (fp8_data, gemm_scale) if weight is stored in FP8, else None."""
@@ -741,6 +805,8 @@ def _replace_forward(
                 fp8_weight_scale=_wscale,
                 pre_quantized_weight=_get_pre_quant_weight(),
                 activation_tensor_id=_act_tensor_id,
+                mxfp4_wgrad_padding=_mxfp4_wgrad_padding,
+                mxfp4_gemm_backend=_mxfp4_gemm_backend,
             )
 
     else:
@@ -806,6 +872,8 @@ def _replace_forward(
                 fp8_weight_scale=_wscale,
                 pre_quantized_weight=_get_pre_quant_weight(),
                 activation_tensor_id=_act_tensor_id,
+                mxfp4_wgrad_padding=_mxfp4_wgrad_padding,
+                mxfp4_gemm_backend=_mxfp4_gemm_backend,
             )
 
             if is_row_parallel and seq_parallel:
@@ -1076,30 +1144,9 @@ def register_mxfp4_weight_optimizer_hooks(
         optimizer: Any optimizer. Megatron's wrappers are not
             ``torch.optim.Optimizer`` subclasses and are handled too.
     """
-    chunks = list(model) if isinstance(model, (list, tuple)) else [model]
 
     def _invalidate():
-        for chunk in chunks:
-            for m in chunk.modules():
-                if hasattr(m, "_mxfp4_w_cache"):
-                    del m._mxfp4_w_cache
-                    if hasattr(m, "_mxfp4_w_cache_version"):
-                        del m._mxfp4_w_cache_version
-                # Native Lumen parallel linears cache on their Parameter because
-                # they call the shared _do_gemm helper rather than the patched
-                # module forward above. Every parameter the module owns has to be
-                # swept, not just ``.weight``: a grouped MoE layer holds its
-                # experts as weight0..weightN and hands them to the linear's
-                # forward one at a time, so the cache lands on a Parameter that
-                # is not reachable under that name. Those entries were never
-                # cleared, leaving the experts quantized from the step-0 master
-                # weights for the whole run while the dense layers updated -- and
-                # nothing raises, the loss just stops moving.
-                for param in m._parameters.values():
-                    if param is not None and hasattr(param, "_mxfp4_w_cache"):
-                        del param._mxfp4_w_cache
-                        if hasattr(param, "_mxfp4_w_cache_version"):
-                            del param._mxfp4_w_cache_version
+        invalidate_mxfp4_weight_caches(model)
 
     # Megatron's ChainedOptimizer / DistributedOptimizer are not
     # torch.optim.Optimizer subclasses and lack register_step_post_hook, so

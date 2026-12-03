@@ -76,6 +76,82 @@ def _missing_resume_state(payload: dict[str, Any], *, distributed: bool) -> list
     return missing
 
 
+def _balanced_disagg_rows(
+    sequence_lengths: list[int], world_size: int, rank: int
+) -> list[int]:
+    """The rows of a teacher batch that draft ``rank`` trains on, balanced by tokens.
+
+    Rows ``g*W .. g*W+W-1`` form group ``g``: the ``rank::world_size`` stride
+    gives each rank one of them as its ``g``-th row, so micro-batch ``g`` pools
+    its loss denominator over exactly that group. This keeps the groups and
+    only chooses which rank takes which row of each, longest rows to the
+    least-loaded ranks, so rank token counts differ by at most the longest row.
+    """
+    lengths = [int(length) for length in sequence_lengths]
+    if not 0 <= rank < world_size:
+        raise ValueError(f"rank {rank} is outside world size {world_size}")
+    if len(lengths) % world_size:
+        raise ValueError(f"batch size {len(lengths)} must be divisible by {world_size}")
+
+    loads = [0] * world_size
+    group_count = len(lengths) // world_size
+    assignments: list[list[int]] = [[0] * group_count for _ in range(world_size)]
+    groups = sorted(
+        range(group_count),
+        key=lambda group: (
+            -max(lengths[group * world_size : (group + 1) * world_size]),
+            -sum(lengths[group * world_size : (group + 1) * world_size]),
+            group,
+        ),
+    )
+    for group in groups:
+        start = group * world_size
+        rows = sorted(range(start, start + world_size), key=lambda r: (-lengths[r], r))
+        ranks = sorted(range(world_size), key=lambda item: (loads[item], item))
+        for row, target_rank in zip(rows, ranks, strict=True):
+            assignments[target_rank][group] = row
+            loads[target_rank] += lengths[row]
+    return assignments[rank]
+
+
+def _pack_metric_totals(
+    totals: dict[str, float], counts: dict[str, float]
+) -> tuple[list[str], torch.Tensor]:
+    """Sorted keys and one float64 tensor ``[sums..., counts...]`` to all-reduce.
+
+    Every rank must pass the same keys, so a key whose values were all NaN on
+    this rank stays in with a count of 0.
+    """
+    keys = sorted(totals)
+    packed = torch.tensor(
+        [float(totals[key]) for key in keys] + [float(counts[key]) for key in keys],
+        dtype=torch.float64,
+    )
+    return keys, packed
+
+
+def _unpack_metric_means(keys: list[str], packed: torch.Tensor) -> dict[str, float]:
+    """Per-key means of a packed tensor; NaN for a key nothing counted."""
+    values = packed.tolist()
+    sums, counts = values[: len(keys)], values[len(keys) :]
+    return {
+        key: total / count if count > 0 else math.nan
+        for key, total, count in zip(keys, sums, counts, strict=True)
+    }
+
+
+def _simulated_acc_len(metrics: dict[str, float]) -> float:
+    """Expected accepted tokens per block: sum over k of prod_{j<=k} step_j_acc."""
+    running = 1.0
+    total = 0.0
+    position = 0
+    while f"step_{position}_acc" in metrics:
+        running *= float(metrics[f"step_{position}_acc"])
+        total += running
+        position += 1
+    return total
+
+
 def _draft_resume_checkpoint(resume_from: str, draft_type: str) -> str | None:
     """The ``checkpoint_*.pt`` in ``resume_from`` that ``draft.resume_from`` loads."""
     if draft_type == "dspark":
@@ -435,6 +511,7 @@ class SpecDistillTrainer:
     # tests these on any instance.
     _disaggregated: bool = False
     _disagg_mooncake_store: Any | None = None
+    _teacher_contract_logged: bool = False
 
     def __init__(self, config: AtomRLConfig) -> None:
         self.config = config
@@ -463,6 +540,7 @@ class SpecDistillTrainer:
         self._eval_batches_sent: int = 0
         # RNG streams a DSpark resume restores once setup has finished drawing.
         self._pending_rng_state: dict[str, Any] | None = None
+        self._mxfp4_enabled: bool = False
 
         self._is_distributed: bool = torch.distributed.is_initialized()
         self._rank: int = torch.distributed.get_rank() if self._is_distributed else 0
@@ -818,13 +896,28 @@ class SpecDistillTrainer:
                             "lumen_linear",
                             "hf_attn_patch",
                             "fp8_param_manager",
+                            "fused_mlp",
+                            "fused_rope",
+                            "mxfp4",
+                            "mxfp4_quant_weight_selection",
+                            "mxfp4_wgrad_padding",
+                            "mxfp4_gemm_backend",
                         ]
                     }
                 )
+        self._mxfp4_enabled = bool(training_quant.get("mxfp4", False))
         lumen_norm = training_quant.get("lumen_norm", False)
         lumen_linear = training_quant.get("lumen_linear", False)
         hf_attn_patch = training_quant.get("hf_attn_patch", False)
-        if lumen_norm or lumen_linear or hf_attn_patch:
+        if self._mxfp4_enabled:
+            # Outside the ImportError fallback below: an MXFP4 run that cannot
+            # set up Lumen must stop, not train in BF16.
+            from atomrl.quantization.mxfp4_training import setup_mxfp4_training
+
+            _manager, self._draft_model = setup_mxfp4_training(
+                self._draft_model, training_quant
+            )
+        elif lumen_norm or lumen_linear or hf_attn_patch:
             try:
                 import inspect as _inspect
 
@@ -1797,6 +1890,7 @@ class SpecDistillTrainer:
                 self._optimizer.get_learning_rate(),
             )
 
+        self._invalidate_mxfp4_weight_caches()
         logger.info("[rank %d] Resumed training from step %d", self._rank, resumed_step)
 
     # ------------------------------------------------------------------
@@ -2833,11 +2927,14 @@ class SpecDistillTrainer:
         teacher_data: dict[str, torch.Tensor],
         attention_mask: torch.Tensor,
         loss_mask: torch.Tensor,
+        loss_metadata: dict[str, torch.Tensor] | None = None,
+        global_denominator: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Run the DSpark draft on one micro-batch of teacher outputs.
 
         The model gets the raw, unshifted token ids; it builds its own labels
-        from the anchors it samples.
+        from the anchors it samples, unless ``loss_metadata`` from
+        ``_dspark_loss_metadata`` already holds them.
         """
         spec_cfg = self.config.algorithm.spec_distill
         draft_dtype = next(self._draft_model.parameters()).dtype
@@ -2872,16 +2969,45 @@ class SpecDistillTrainer:
             l1_alpha=spec_cfg.l1_loss_alpha,
             conf_alpha=spec_cfg.confidence_loss_alpha,
             decay_gamma=spec_cfg.loss_decay_gamma,
+            loss_metadata=loss_metadata,
+            global_denominator=global_denominator,
         )
+
+    def _dspark_loss_metadata(
+        self,
+        teacher_data: dict[str, torch.Tensor],
+        attention_mask: torch.Tensor,
+        loss_mask: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        """``prepare_loss_metadata`` for the ids ``_dspark_forward`` will feed."""
+        input_ids = self._sanitize_token_ids(
+            teacher_data["input_ids"].to(self._device),
+            int(self._embed_weight.shape[0]),
+            attention_mask,
+        )
+        with torch.no_grad():
+            return self._draft_model.prepare_loss_metadata(
+                input_ids,
+                loss_mask.to(self._device),
+                self.config.algorithm.spec_distill.loss_decay_gamma,
+            )
 
     def _train_step_dspark(
         self,
         teacher_data: dict[str, torch.Tensor],
         attention_mask: torch.Tensor,
         loss_mask: torch.Tensor,
+        loss_metadata: dict[str, torch.Tensor] | None = None,
+        global_denominator: torch.Tensor | None = None,
     ) -> dict[str, float]:
         """DSpark draft model training step (single micro-batch)."""
-        result = self._dspark_forward(teacher_data, attention_mask, loss_mask)
+        result = self._dspark_forward(
+            teacher_data,
+            attention_mask,
+            loss_mask,
+            loss_metadata=loss_metadata,
+            global_denominator=global_denominator,
+        )
 
         total_loss = result["total_loss"]
         num_accum = getattr(self, "_grad_accum_steps", 1)
@@ -2932,6 +3058,60 @@ class SpecDistillTrainer:
             raise RuntimeError(f"remote ATOM teacher failed: {payload['error']}")
         return payload["manifest"]
 
+    def _check_teacher_contract(self, manifest: dict[str, Any]) -> None:
+        """Refuse hidden states the draft was not configured for.
+
+        A teacher started with other aux layers, another model or other cache
+        dtypes still sends rows of a plausible shape, so training would go on
+        against the wrong targets.
+        """
+        from atomrl.engine.inference.atom_teacher_ray import _object_to_dict
+
+        spec_cfg = self.config.algorithm.spec_distill
+        num_layers = spec_cfg.num_target_layers
+        mismatches: list[str] = []
+
+        def expect(name: str, expected: Any, actual: Any) -> None:
+            if actual != expected:
+                mismatches.append(f"{name}: expected {expected!r}, got {actual!r}")
+
+        aux_ids = manifest.get("aux_layer_ids")
+        # Unset, the teacher picks its own layers; their count is still checked.
+        if spec_cfg.aux_hidden_state_layer_ids is not None:
+            expected_ids = list(spec_cfg.aux_hidden_state_layer_ids)
+            expect(
+                "aux_layer_ids",
+                expected_ids,
+                list(aux_ids) if aux_ids is not None else None,
+            )
+            expect("len(aux_layer_ids)", num_layers, len(expected_ids))
+        expect("num_aux_layers", num_layers, int(manifest["num_aux_layers"]))
+        expect(
+            "hidden_dim",
+            int(self._lm_head_weight.shape[1]),
+            int(manifest["hidden_dim"]),
+        )
+        atom_cfg = _object_to_dict(self.config.algorithm.teacher.atom)
+        for name in ("kv_cache_dtype", "index_cache_dtype"):
+            if atom_cfg.get(name) is not None:
+                expect(name, atom_cfg[name], manifest.get(name))
+        if mismatches:
+            raise RuntimeError(
+                "teacher hidden-state contract does not match the config: "
+                + "; ".join(mismatches)
+            )
+        if not self._teacher_contract_logged:
+            logger.info(
+                "[rank %d] teacher hidden-state contract OK: aux_layer_ids=%s, "
+                "hidden_dim=%d, kv_cache_dtype=%s, index_cache_dtype=%s",
+                self._rank,
+                aux_ids,
+                int(manifest["hidden_dim"]),
+                manifest.get("kv_cache_dtype"),
+                manifest.get("index_cache_dtype"),
+            )
+            self._teacher_contract_logged = True
+
     def _load_disagg_rows(
         self,
         manifest: dict[str, Any],
@@ -2940,7 +3120,9 @@ class SpecDistillTrainer:
         """Take this rank's rows of a teacher batch out of Mooncake.
 
         ``rows`` defaults to the ``rank::world_size`` stride, which gives every
-        rank a disjoint share. Rows come back on the CPU at their own length:
+        rank a disjoint share, or to ``_balanced_disagg_rows`` when
+        ``spec_distill.balance_disagg_rows`` is set. Rows come back on the CPU at
+        their own length:
         padding them to the batch width here would copy mostly padding that the
         micro-batches then slice off again. ``_collate_disagg_rows`` pads.
         """
@@ -2955,7 +3137,10 @@ class SpecDistillTrainer:
                 f"draft world size {self._world_size}"
             )
         if rows is None:
-            rows = list(range(self._rank, batch_size, self._world_size))
+            if self.config.algorithm.spec_distill.balance_disagg_rows:
+                rows = _balanced_disagg_rows(seq_lens, self._world_size, self._rank)
+            else:
+                rows = list(range(self._rank, batch_size, self._world_size))
         for row in rows:
             expected = int(attention_mask[row].sum())
             if int(seq_lens[row]) != expected:
@@ -2967,6 +3152,7 @@ class SpecDistillTrainer:
                     f"is listed with {int(seq_lens[row])} positions for a row of "
                     f"{expected} tokens"
                 )
+        self._check_teacher_contract(manifest)
         hidden_dim = int(manifest["hidden_dim"])
         hidden_width = int(manifest["num_aux_layers"]) * hidden_dim
 
@@ -3043,6 +3229,47 @@ class SpecDistillTrainer:
         width = int(manifest["input_ids"].shape[1])
         return self._collate_disagg_rows(fetched, width), attention_mask, loss_mask
 
+    def _sum_loss_denominators(
+        self, local_denominators: list[torch.Tensor]
+    ) -> torch.Tensor:
+        """Every micro-batch's loss denominator summed over draft ranks, at once.
+
+        Every rank must pass the same number of denominators.
+        """
+        values = torch.stack(local_denominators).detach()
+        if self._is_distributed:
+            torch.distributed.all_reduce(values, op=torch.distributed.ReduceOp.SUM)
+        return values
+
+    def _average_metrics_across_ranks(
+        self, totals: dict[str, float], counts: dict[str, float]
+    ) -> dict[str, float]:
+        """Per-key means over every rank's counted values, with one collective.
+
+        Every rank must pass the same keys; see ``_pack_metric_totals``.
+        """
+        keys, packed = _pack_metric_totals(totals, counts)
+        if self._is_distributed:
+            packed = packed.to(self._device)
+            torch.distributed.all_reduce(packed, op=torch.distributed.ReduceOp.SUM)
+            packed = packed.cpu()
+        return _unpack_metric_means(keys, packed)
+
+    def _invalidate_mxfp4_weight_caches(self) -> int:
+        """Drop the FP4 weights Lumen cached from the draft's previous weights.
+
+        Returns the number of caches removed; 0 when MXFP4 is off.
+        """
+        if not getattr(self, "_mxfp4_enabled", False):
+            return 0
+        # FP32MasterWeightOptimizer writes the masters back through
+        # ``param.data``, which leaves ``_version`` alone, and steps the inner
+        # optimizer directly, so neither Lumen's version check nor its
+        # post-step hook sees the update.
+        from atomrl.lumen.mxfp4_policy import invalidate_mxfp4_weight_caches
+
+        return invalidate_mxfp4_weight_caches(self._draft_model)
+
     def _finalize_periodic_artifacts(self, final_step: int) -> None:
         """Checkpoint and evaluate the last step when the intervals skipped it.
 
@@ -3058,9 +3285,15 @@ class SpecDistillTrainer:
                 callback.save_now(self, final_step, self.last_metrics or {})
 
         # EvalCallback evaluates after zero-based step s when s % interval == 0,
-        # so the last step, s = final_step - 1, was evaluated only then.
+        # or, counting completed steps, when (s + 1) % interval == 0; the last
+        # step is s = final_step - 1.
+        def owes_eval_after(callback: EvalCallback) -> bool:
+            if callback.interval_on_completed_steps:
+                return final_step % callback.interval != 0
+            return final_step <= 0 or (final_step - 1) % callback.interval != 0
+
         owes_eval = any(
-            final_step <= 0 or (final_step - 1) % callback.interval != 0
+            owes_eval_after(callback)
             for callback in self.callbacks
             if isinstance(callback, EvalCallback)
         )
@@ -3174,62 +3407,81 @@ class SpecDistillTrainer:
                     and len(chunks) > 1
                     and hasattr(self._draft_model, "set_requires_gradient_sync")
                 )
-                metrics_accum: dict[str, float] = {}
                 train_start = time.time()
-                for index, (lo, hi) in enumerate(chunks):
+                loss_metadata = []
+                widths = []
+                # Prepare just the token inputs for the shared denominator
+                # reduction; the teacher activations can wait for each forward.
+                for lo, hi in chunks:
+                    tokens = self._collate_disagg_rows(
+                        [{"input_ids": row["input_ids"]} for row in fetched[lo:hi]]
+                    )
+                    width = tokens["input_ids"].shape[1]
+                    widths.append(width)
+                    loss_metadata.append(
+                        self._dspark_loss_metadata(
+                            tokens,
+                            attention_mask[lo:hi, :width].contiguous(),
+                            loss_mask[lo:hi, :width].contiguous(),
+                        )
+                    )
+                denominators = self._sum_loss_denominators(
+                    [metadata["local_den"] for metadata in loss_metadata]
+                )
+
+                totals: dict[str, float] = {}
+                counts: dict[str, float] = {}
+                for index, ((lo, hi), width) in enumerate(
+                    zip(chunks, widths, strict=True)
+                ):
                     if use_grad_sync:
                         self._draft_model.set_requires_gradient_sync(
                             index == len(chunks) - 1
                         )
-                    # Collate here rather than at fetch time: a micro-batch only
-                    # has to be as wide as its own longest row, not as wide as
-                    # the global batch.
-                    mb_teacher = self._collate_disagg_rows(fetched[lo:hi])
-                    width = int(mb_teacher["input_ids"].shape[1])
                     result = self._train_step_dspark(
-                        mb_teacher,
+                        self._collate_disagg_rows(fetched[lo:hi], width),
                         attention_mask[lo:hi, :width].contiguous(),
                         loss_mask[lo:hi, :width].contiguous(),
+                        loss_metadata=loss_metadata[index],
+                        global_denominator=denominators[index],
                     )
                     for key, value in result.items():
-                        if isinstance(value, float) and not math.isnan(value):
-                            metrics_accum[key] = metrics_accum.get(key, 0.0) + value
+                        if not isinstance(value, float):
+                            continue
+                        totals.setdefault(key, 0.0)
+                        counts.setdefault(key, 0.0)
+                        if not math.isnan(value):
+                            totals[key] += value
+                            counts[key] += 1.0
 
-                metrics = {
-                    key: value / len(chunks) for key, value in metrics_accum.items()
-                }
                 grad_norm = self._optimizer.step_with_grad_norm(
                     self.config.policy.max_grad_norm
                 )
+                self._invalidate_mxfp4_weight_caches()
                 self._scheduler.step()
 
-                metrics.update(
-                    {
-                        "grad_norm": float(grad_norm),
-                        "lr": self._optimizer.get_learning_rate(),
-                        "timing/step_s": time.time() - step_start,
-                        "timing/teacher_s": teacher_time,
-                        # What the background fetch did not hide. If it grows
-                        # towards teacher_s, the teachers are the bottleneck.
-                        "timing/fetch_wait_s": fetch_wait,
-                        "timing/train_s": time.time() - train_start,
-                        # The global batch's longest row, and this rank's.
-                        "seq/max_len": int(attention_mask.shape[1]),
-                        "seq/row_max_len": max(
-                            int(row["input_ids"].shape[0]) for row in fetched
-                        ),
-                        "teacher/replica": float(manifest["replica_index"]),
-                    }
-                )
-                if self._is_distributed:
-                    for key in list(metrics):
-                        value = torch.tensor(
-                            metrics[key], dtype=torch.float64, device=self._device
-                        )
-                        torch.distributed.all_reduce(
-                            value, op=torch.distributed.ReduceOp.AVG
-                        )
-                        metrics[key] = float(value.item())
+                step_values = {
+                    "grad_norm": float(grad_norm),
+                    "lr": self._optimizer.get_learning_rate(),
+                    "timing/step_s": time.time() - step_start,
+                    "timing/teacher_s": teacher_time,
+                    # What the background fetch did not hide. If it grows
+                    # towards teacher_s, the teachers are the bottleneck.
+                    "timing/fetch_wait_s": fetch_wait,
+                    "timing/train_s": time.time() - train_start,
+                    # The global batch's longest row, and this rank's.
+                    "seq/max_len": int(attention_mask.shape[1]),
+                    "seq/row_max_len": max(
+                        int(row["input_ids"].shape[0]) for row in fetched
+                    ),
+                    "teacher/replica": float(manifest["replica_index"]),
+                }
+                for key, value in step_values.items():
+                    totals[key] = float(value)
+                    counts[key] = 1.0
+                metrics = self._average_metrics_across_ranks(totals, counts)
+                if "step_0_acc" in metrics:
+                    metrics["simulated_acc_len"] = _simulated_acc_len(metrics)
                 self.last_metrics = metrics
                 for cb in self.callbacks:
                     cb.on_step_end(self, step, metrics)
@@ -3611,6 +3863,7 @@ class SpecDistillTrainer:
             grad_norm = self._optimizer.step_with_grad_norm(
                 self.config.policy.max_grad_norm
             )
+            self._invalidate_mxfp4_weight_caches()
             self._scheduler.step()
 
             train_time = time.time() - t1

@@ -84,6 +84,7 @@ from atom.model_ops.linear import (
 from atom.models.deepseek_v2 import _fuse_rmsnorm_quant, yarn_get_mscale
 from atom.models.dspark_draft import (
     DSparkDraftModel,
+    draft_quant_config,
     draft_rope_kwargs,
     linear_out,
 )
@@ -92,7 +93,7 @@ from atom.models.utils import is_neox_rope_style
 from atom.quant_spec import effective_layer_quant
 
 if TYPE_CHECKING:
-    from atom.config import Config
+    from atom.config import Config, QuantizationConfig
 
 
 def _dspark_block_width(draft_config, atom_config) -> int:
@@ -141,11 +142,11 @@ class K3DSparkMLAAttention(nn.Module):
         self,
         atom_config: "Config",
         config,
+        quant_config: "QuantizationConfig",
         layer_num: int,
         prefix: str = "",
     ) -> None:
         super().__init__()
-        quant_config = atom_config.quant_config
 
         from aiter.dist.parallel_state import get_tensor_model_parallel_world_size
 
@@ -441,13 +442,13 @@ class K3DSparkDecoderLayer(nn.Module):
         self,
         atom_config: "Config",
         config,
+        quant_config: "QuantizationConfig",
         layer_num: int,
         prefix: str = "",
     ) -> None:
         super().__init__()
-        quant_config = atom_config.quant_config
         self.self_attn = K3DSparkMLAAttention(
-            atom_config, config, layer_num, prefix=f"{prefix}.self_attn"
+            atom_config, config, quant_config, layer_num, prefix=f"{prefix}.self_attn"
         )
         self.mlp = K3DSparkMLP(
             config.hidden_size,
@@ -546,6 +547,14 @@ class KimiK3DSpark(DSparkDraftModel):
         self.atom_config = atom_config
         config = atom_config.hf_config
         self.hf_config = config
+        # The draft's own checkpoint quantization: BF16, or the MXFP4 AtomRL
+        # exports. Not written back onto atom_config, whose quant config object
+        # the copied draft config still shares with the target.
+        quant_config = draft_quant_config(
+            config,
+            draft="Kimi-K3 DSpark",
+            accepted={(QuantType.per_1x32, dtypes.fp4x2)},
+        )
 
         self.hidden_size = config.hidden_size
 
@@ -567,7 +576,11 @@ class KimiK3DSpark(DSparkDraftModel):
         self.layers = nn.ModuleList(
             [
                 K3DSparkDecoderLayer(
-                    atom_config, config, layer_offset + i, prefix=f"layers.{i}"
+                    atom_config,
+                    config,
+                    quant_config,
+                    layer_offset + i,
+                    prefix=f"layers.{i}",
                 )
                 for i in range(config.num_hidden_layers)
             ]

@@ -109,6 +109,47 @@ def test_total_loss_is_the_weighted_sum_of_its_components():
     assert out["total_loss"].item() == pytest.approx(expected.item(), rel=1e-4)
 
 
+def _loss_values(out) -> list[torch.Tensor]:
+    scalars = [out[key] for key in ("total_loss", "ce_loss", "tv_loss", "conf_loss")]
+    return [*scalars, *out["losses"], *out["accuracies"]]
+
+
+def test_prebuilt_loss_metadata_gives_the_same_loss():
+    model = _tiny_model()
+    batch = _batch(valid_len=12)
+
+    torch.manual_seed(3)
+    inline = model(**batch, decay_gamma=4.0)
+    torch.manual_seed(3)
+    metadata = model.prepare_loss_metadata(
+        batch["input_ids"], batch["loss_mask"], decay_gamma=4.0
+    )
+    prebuilt = model(**batch, decay_gamma=4.0, loss_metadata=metadata)
+
+    for left, right in zip(_loss_values(inline), _loss_values(prebuilt), strict=True):
+        assert torch.equal(left, right)
+
+
+def test_a_given_denominator_replaces_the_all_reduce():
+    model = _tiny_model()
+    batch = _batch()
+    metadata = model.prepare_loss_metadata(
+        batch["input_ids"], batch["loss_mask"], decay_gamma=4.0
+    )
+    local_den = metadata["local_den"]
+
+    own = model(**batch, loss_metadata=metadata)
+    pooled = model(**batch, loss_metadata=metadata, global_denominator=local_den * 4)
+
+    # The denominator scales the loss and nothing else; the logged components
+    # stay local means.
+    torch.testing.assert_close(
+        pooled["total_loss"] * (local_den * 4 + 1e-6),
+        own["total_loss"] * (local_den + 1e-6),
+    )
+    assert torch.equal(pooled["ce_loss"], own["ce_loss"])
+
+
 def test_markov_and_confidence_heads_are_optional():
     bare = _tiny_model(markov_rank=0, enable_confidence_head=False)
     assert bare.markov_head is None

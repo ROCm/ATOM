@@ -9,10 +9,16 @@ multiple scaling strategies.
 """
 
 import functools
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
 import torch
+
+from atomrl.lumen.mxfp4_policy import (
+    MXFP4QuantWeightSelectionConfig,
+    coerce_mxfp4_quant_weight_selection,
+    validate_mxfp4_options,
+)
 
 # ---------------------------------------------------------------------------
 # FNUZ / OCP detection
@@ -227,6 +233,16 @@ class QuantConfig:
     # auto-detect from the model structure.
     num_layers: int = 0
 
+    # MXFP4-only selection of Linear weights by parameter FQN. The default
+    # keeps the historical behavior of quantizing every eligible Linear.
+    mxfp4_quant_weight_selection: MXFP4QuantWeightSelectionConfig = field(
+        default_factory=MXFP4QuantWeightSelectionConfig
+    )
+    # MXFP4-only: the rows WGrad pads its reduction axis to ("block" | "power2"),
+    # and how its GEMMs pick a kernel ("triton" | "static").
+    mxfp4_wgrad_padding: str = "block"
+    mxfp4_gemm_backend: str = "triton"
+
     # Gradient quantization type for the backward pass.  When set, gradients
     # are rounded to the specified low-precision format (quant → dequant)
     # before being returned from autograd backward.  This reduces gradient
@@ -243,6 +259,28 @@ class QuantConfig:
     fp8_mha: bool = False
 
     def __post_init__(self):
+        self.mxfp4_quant_weight_selection = coerce_mxfp4_quant_weight_selection(
+            self.mxfp4_quant_weight_selection
+        )
+        validate_mxfp4_options(
+            wgrad_padding=self.mxfp4_wgrad_padding,
+            gemm_backend=self.mxfp4_gemm_backend,
+        )
+        if self.format != QuantFormat.MXFP4:
+            for name, configured in (
+                (
+                    "mxfp4_quant_weight_selection",
+                    not self.mxfp4_quant_weight_selection.is_default,
+                ),
+                ("mxfp4_wgrad_padding", self.mxfp4_wgrad_padding != "block"),
+                ("mxfp4_gemm_backend", self.mxfp4_gemm_backend != "triton"),
+            ):
+                if configured:
+                    raise ValueError(
+                        f"{name} can only be configured when "
+                        "format=QuantFormat.MXFP4"
+                    )
+
         # MXFP4's block size is not a tuning knob: the E8M0 scale layout, the
         # AITER kernels and the swizzle tilings are all defined at 32. A config
         # carrying the FP8 default of 128 computed scales over 128 elements

@@ -32,16 +32,25 @@ RUN_ID="${ATOMRL_RUN_ID:-${SLURM_JOB_ID:-manual}}"
 LOG_ROOT="${LOG_ROOT:-${SHARED_ROOT}/logs}"
 MODEL_PATH="${MODEL_PATH:-${DATA_ROOT}/models/Kimi-K3}"
 : "${DATASET_PATH:?Set DATASET_PATH to the training data train.jsonl}"
-CKPT_DIR="${CKPT_DIR:-${SHARED_ROOT}/checkpoints/kimi_k3_dspark_atom}"
-CACHE_DIR="${CACHE_DIR:-${SHARED_ROOT}/cache/kimi_k3_dspark_atom}"
+CONFIG_NAME="${CONFIG_NAME:-train_from_scratch.yaml}"
+RECIPE="${CONFIG_NAME%.yaml}"
+# The MXFP4 recipes keep their checkpoints and logs apart from the bf16 ones.
+# scripts/launch_multinode.sh waits on COORD_DIR, so it names them the same way.
+if [[ "${RECIPE}" == *_mxfp4 ]]; then
+    RUN_PREFIX=kimi_k3_dspark_mxfp4_atom
+else
+    RUN_PREFIX=kimi_k3_dspark_atom
+fi
+CKPT_DIR="${CKPT_DIR:-${SHARED_ROOT}/checkpoints/${RUN_PREFIX}}"
+CACHE_DIR="${CACHE_DIR:-${SHARED_ROOT}/cache/${RUN_PREFIX}}"
 TOKEN_CACHE_DIR="${TOKEN_CACHE_DIR:-${DATA_ROOT}/cache/atomrl}"
-# Only train_from_scratch.yaml reads the fixed eval slice.
+# Only train_from_scratch.yaml and train_from_scratch_mxfp4.yaml read the fixed
+# eval slice.
 EVAL_FIXED_PATH="${EVAL_FIXED_PATH:-}"
-LOG_DIR="${LOG_DIR:-${LOG_ROOT}/kimi_k3_dspark_atom_${RUN_ID}}"
-COORD_DIR="${SHARED_ROOT}/coord/kimi_k3_dspark_atom_${RUN_ID}"
+LOG_DIR="${LOG_DIR:-${LOG_ROOT}/${RUN_PREFIX}_${RUN_ID}}"
+COORD_DIR="${SHARED_ROOT}/coord/${RUN_PREFIX}_${RUN_ID}"
 DOCKER_IMAGE="${DOCKER_IMAGE:-kimi_k3_dspark_atom:latest}"
 CONTAINER_NAME="kimi-k3-dspark-${RUN_ID}"
-CONFIG_NAME="${CONFIG_NAME:-train_from_scratch.yaml}"
 # Where the image holds the AtomRL project (docker/Dockerfile).
 CONTAINER_REPO_DIR=/opt/atomrl/ATOM/atomrl
 CONTAINER_EXAMPLE_DIR="${CONTAINER_REPO_DIR}/examples/SDDD/Kimi_K3_SDDD_MI350_ATOM"
@@ -235,6 +244,12 @@ for optional_setting in \
         COMMON_DOCKER_ARGS+=(-e "${optional_setting}=${!optional_setting}")
     fi
 done
+# DATA_ROOT is node-local and mounted in the container.
+if [[ "${RECIPE}" == *_mxfp4 ]]; then
+    triton_cache="${DATA_ROOT}/cache/triton"
+    mkdir -p "${triton_cache}"
+    COMMON_DOCKER_ARGS+=(-e "TRITON_CACHE_DIR=${triton_cache}")
+fi
 if [[ "${LOG_ROOT}" != "${SHARED_ROOT}" && "${LOG_ROOT}" != "${SHARED_ROOT}/"* ]]; then
     COMMON_DOCKER_ARGS+=(-v "${LOG_ROOT}:${LOG_ROOT}")
 fi

@@ -64,6 +64,9 @@ algorithm:
     # Two queued batches per replica keep all four teachers busy while the
     # draft consumes the oldest completed batch.
     stream_prefetch_batches: 8
+    # Each draft rank gets rows of about equal total length, so no rank waits
+    # on one that drew the long rows.
+    balance_disagg_rows: true
     # The launcher overrides this with a file on shared storage.
     teacher_weights_path: /dev/shm/atomrl_cache/kimi_k3_teacher_static_weights.pt
     # DSpark position decay: w_k = exp(-k / gamma)
@@ -220,6 +223,8 @@ reward:
 eval:
   enabled: true
   interval: 1500
+  # After 1500, 3000, ... completed steps, not after 1, 1501, 3001, ...
+  interval_on_completed_steps: true
   # Must stay a multiple of world_size * micro_batch_size (8 * 2).
   num_samples: 128
   micro_batch_size: 2

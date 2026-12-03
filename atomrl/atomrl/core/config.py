@@ -550,6 +550,10 @@ class SpecDistillConfig:
     ce_loss_alpha: float = 0.1
     l1_loss_alpha: float = 0.9
     confidence_loss_alpha: float = 1.0
+    # Streaming mode. True deals each draft rank rows of about equal total
+    # length instead of every world_size-th row; each micro-batch's loss
+    # denominator still pools the same rows across ranks.
+    balance_disagg_rows: bool = False
 
     def __post_init__(self) -> None:
         if self.sequential_mode not in {None, "streaming_disaggregated"}:
@@ -714,11 +718,61 @@ class TrainingQuantConfig:
     # asymmetric keep-out skews the importance ratio on those layers.
     num_first_layers_in_bf16: int | None = None
     num_last_layers_in_bf16: int | None = None
+    # MXFP4 training of the speculative draft through Lumen; see
+    # atomrl.lumen.config.LumenConfig for the selection and the two switches.
+    mxfp4: bool = False
+    mxfp4_quant_weight_selection: dict[str, Any] = field(
+        default_factory=lambda: {
+            "mode": "all_linear",
+            "include_quant_weight": [],
+            "exclude_quant_weight": [],
+        }
+    )
+    mxfp4_wgrad_padding: str = "block"
+    mxfp4_gemm_backend: str = "triton"
     lumen_norm: bool = False
     fused_mlp: bool = False
     fused_rope: bool = False
     lumen_linear: bool = False
     hf_attn_patch: bool = False
+
+    def __post_init__(self) -> None:
+        from atomrl.lumen.mxfp4_policy import validate_mxfp4_options
+
+        validate_mxfp4_options(
+            wgrad_padding=self.mxfp4_wgrad_padding, gemm_backend=self.mxfp4_gemm_backend
+        )
+        if not self.mxfp4:
+            if (
+                self.mxfp4_wgrad_padding != "block"
+                or self.mxfp4_gemm_backend != "triton"
+                or self.mxfp4_quant_weight_selection
+                != {
+                    "mode": "all_linear",
+                    "include_quant_weight": [],
+                    "exclude_quant_weight": [],
+                }
+            ):
+                raise ValueError("MXFP4 training options require mxfp4=true")
+            return
+        if self.fp8:
+            raise ValueError(
+                "quantization.training.fp8 and quantization.training.mxfp4 "
+                "cannot be enabled together"
+            )
+        if self.lumen_linear:
+            raise ValueError(
+                "quantization.training.lumen_linear must be false when "
+                "quantization.training.mxfp4 is true; MXFP4 installs the "
+                "selected Linear forwards itself"
+            )
+        for keep_out in ("num_first_layers_in_bf16", "num_last_layers_in_bf16"):
+            if getattr(self, keep_out) is not None:
+                raise ValueError(
+                    f"quantization.training.{keep_out} must be null when "
+                    "quantization.training.mxfp4 is true; choose BF16 layers "
+                    "with mxfp4_quant_weight_selection instead"
+                )
 
 
 @dataclass
@@ -840,6 +894,9 @@ class EvalConfig:
 
     enabled: bool = False
     interval: int = 1000
+    # Off, evaluation follows zero-based steps 0, interval, 2 * interval, ...;
+    # on, it follows completed steps interval, 2 * interval, ...
+    interval_on_completed_steps: bool = False
     num_samples: int = 256
     micro_batch_size: int = 8
     num_generations: int = 1
@@ -1124,6 +1181,13 @@ class AtomRLConfig:
     val_batch_size: int = 16
 
     def __post_init__(self) -> None:
+        if (
+            self.quantization.training.mxfp4
+            and self.algorithm.name.lower() != AlgorithmName.SPEC_DISTILL.value
+        ):
+            raise ValueError(
+                "quantization.training.mxfp4 requires algorithm.name=spec_distill"
+            )
         # Fail-close unsupported R3 combinations at construction. Reuses the
         # single source of truth in ``r3_scope`` (imported directly, not via
         # ``atomrl.moe``, to avoid cycling through ``R3Manager``). Runs on

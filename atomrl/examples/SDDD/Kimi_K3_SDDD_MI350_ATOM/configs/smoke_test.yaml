@@ -42,6 +42,7 @@ algorithm:
     teacher_replicas: 4
     teacher_actor_prefix: kimi-k3-sddd-teacher
     stream_prefetch_batches: 5
+    balance_disagg_rows: true
     teacher_weights_path: /dev/shm/atomrl_cache/kimi_k3_teacher_static_weights.pt
     loss_decay_gamma: 4.0
     num_target_layers: 5
@@ -134,6 +135,7 @@ eval:
   # and five steps is the cheapest place to find out whether that works.
   enabled: true
   interval: 1
+  interval_on_completed_steps: true
   # Must stay a multiple of world_size * micro_batch_size (8 * 2).
   num_samples: 16
   micro_batch_size: 2

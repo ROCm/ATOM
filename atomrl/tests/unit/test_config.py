@@ -15,6 +15,7 @@ from atomrl.core.config import (
     DraftModelConfig,
     EvalConfig,
     SpecDistillConfig,
+    TrainingQuantConfig,
     WeightSyncConfig,
 )
 from atomrl.core.config import MegatronConfig as CoreMegatronConfig
@@ -159,6 +160,93 @@ def test_fp8_config_values() -> None:
     assert merged.quantization.training.fp8 == "e4m3"
     assert merged.quantization.training.fp8_recipe == "tensorwise"
     assert merged.quantization.training.fp8_weight_cache is True
+
+
+def test_training_quant_mxfp4_defaults() -> None:
+    training = AtomRLConfig.from_yaml(GRPO_YAML).quantization.training
+
+    assert training.mxfp4 is False
+    assert training.mxfp4_quant_weight_selection == {
+        "mode": "all_linear",
+        "include_quant_weight": [],
+        "exclude_quant_weight": [],
+    }
+    assert training.mxfp4_wgrad_padding == "block"
+    assert training.mxfp4_gemm_backend == "triton"
+
+
+def test_mxfp4_refuses_fp8() -> None:
+    with pytest.raises(ValueError, match="fp8.*mxfp4"):
+        TrainingQuantConfig(mxfp4=True, fp8="e4m3")
+
+
+def test_mxfp4_refuses_lumen_linear() -> None:
+    with pytest.raises(ValueError, match="lumen_linear.*mxfp4"):
+        TrainingQuantConfig(mxfp4=True, lumen_linear=True)
+
+
+@pytest.mark.parametrize(
+    "keep_out", ["num_first_layers_in_bf16", "num_last_layers_in_bf16"]
+)
+def test_mxfp4_refuses_bf16_keepouts(keep_out: str) -> None:
+    with pytest.raises(ValueError, match=f"{keep_out}.*mxfp4"):
+        TrainingQuantConfig(mxfp4=True, **{keep_out: 0})
+
+
+def test_mxfp4_selection_loads_from_yaml() -> None:
+    prefix = "quantization.training"
+    selection = f"{prefix}.mxfp4_quant_weight_selection"
+    training = AtomRLConfig.from_yaml(
+        GRPO_YAML,
+        overrides=[
+            "algorithm.name=spec_distill",
+            f"{prefix}.mxfp4=true",
+            f"{selection}.mode=explicit",
+            f"{selection}.include_quant_weight=[layers.*.mlp.gate_proj.weight,fc.weight]",
+            f"{prefix}.mxfp4_wgrad_padding=power2",
+            f"{prefix}.mxfp4_gemm_backend=static",
+        ],
+    ).quantization.training
+
+    assert training.mxfp4 is True
+    assert isinstance(training.mxfp4_quant_weight_selection, dict)
+    assert training.mxfp4_quant_weight_selection == {
+        "mode": "explicit",
+        "include_quant_weight": ["layers.*.mlp.gate_proj.weight", "fc.weight"],
+        "exclude_quant_weight": [],
+    }
+    assert training.mxfp4_wgrad_padding == "power2"
+    assert training.mxfp4_gemm_backend == "static"
+
+
+def test_mxfp4_is_refused_outside_spec_distill() -> None:
+    with pytest.raises(ValueError, match="requires algorithm.name=spec_distill"):
+        AtomRLConfig.from_yaml(
+            GRPO_YAML, overrides=["quantization.training.mxfp4=true"]
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("mxfp4_wgrad_padding", "power9", "mxfp4_wgrad_padding"),
+        ("mxfp4_gemm_backend", "static", "require mxfp4=true"),
+        ("mxfp4_quant_weight_selection", {"mode": "explicit"}, "require mxfp4=true"),
+    ],
+)
+def test_disabled_mxfp4_refuses_nondefault_options(field, value, message) -> None:
+    with pytest.raises(ValueError, match=message):
+        TrainingQuantConfig(**{field: value})
+
+
+def test_eval_counts_the_interval_from_step_zero_unless_asked() -> None:
+    assert AtomRLConfig().eval.interval_on_completed_steps is False
+
+    config = AtomRLConfig.from_yaml(
+        GRPO_YAML, overrides=["eval.interval_on_completed_steps=true"]
+    )
+
+    assert config.eval.interval_on_completed_steps is True
 
 
 def test_weight_sync_fp8_quantization_location() -> None:
