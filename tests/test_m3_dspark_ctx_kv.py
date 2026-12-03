@@ -9,6 +9,7 @@ import types
 
 import pytest
 import torch
+from aiter_stub import atom_under_stubs
 from conftest import gpu_stack_import
 
 pytest.importorskip("triton")
@@ -307,11 +308,21 @@ def test_tp_above_1_writes_layer_by_layer(arena, monkeypatch):
     assert model._ctx_kv[1] is None
 
 
-def test_a_tuned_tile_the_stacked_n_refuses_falls_back_layer_by_layer(monkeypatch):
+@pytest.fixture(scope="module")
+def stubbed_dspark():
+    """`atom.models.minimax_m3.dspark` against the AITER stand-ins, for the cases
+    whose GPU calls are all replaced."""
+    with atom_under_stubs() as load:
+        yield load("atom.models.minimax_m3.dspark")
+
+
+def test_a_tuned_tile_the_stacked_n_refuses_falls_back_layer_by_layer(
+    stubbed_dspark, monkeypatch
+):
     """A tuned qkv row whose tile_n does not divide the padded stacked N makes aiter
     raise ValueError before launch: that write and every later one go layer by layer,
     rather than crash a P/D producer step. No GPU: the GEMM is the injected failure."""
-    dspark = gpu_stack_import("atom.models.minimax_m3.dspark")
+    dspark = stubbed_dspark
     model = object.__new__(dspark.MiniMaxM3DSpark)
     torch.nn.Module.__init__(model)
     cache = (torch.empty(1),)
@@ -335,6 +346,46 @@ def test_a_tuned_tile_the_stacked_n_refuses_falls_back_layer_by_layer(monkeypatc
     model.write_context_rows("x1", "p1", "s1")
     assert per_layer == [("x0", "p0", "s0"), ("x1", "p1", "s1")]
     assert len(builds) == len(gemms) == 1
+
+
+@pytest.mark.parametrize("arch", ["gfx950", "gfx942", "gfx1250"])
+def test_only_gfx950_takes_the_stacked_path(stubbed_dspark, arch, monkeypatch):
+    """Layers that pass every other gate write stacked on gfx950 only, the measured
+    arch; elsewhere a refused tile may raise more than ValueError. No GPU: the GEMM,
+    the stacking and the writer are stand-ins."""
+    dspark = stubbed_dspark
+    monkeypatch.setattr(dspark, "get_gfx_runtime", lambda: arch)
+    monkeypatch.setattr(dspark, "get_tensor_model_parallel_world_size", lambda: 1)
+    written, per_layer = [], []
+    monkeypatch.setattr(dspark, "CtxKvWriter", lambda *a: lambda *b: written.append(b))
+    monkeypatch.setattr(dspark, "stack_kv_rows", lambda *a: ("w", "s"))
+    monkeypatch.setattr(dspark, "ctx_kv_gemm", lambda *a: "kv")
+    monkeypatch.setattr(
+        dspark.DSparkDraftModel,
+        "write_context_rows",
+        lambda self, x, pos, slot: per_layer.append((x, pos, slot)),
+    )
+    rope, cache = _rope(), (torch.empty(1),)
+    layers = []
+    for _ in range(LAYERS):
+        attn = _attn(rope)
+        weight = torch.empty(Q_SIZE + 2 * KV_SIZE, 1, dtype=torch.float8_e4m3fn)
+        weight.is_shuffled = True
+        attn.qkv_proj = types.SimpleNamespace(
+            weight=weight, weight_scale=torch.empty(0), native_a8_group_rows=1
+        )
+        attn.kv_cache_dtype, attn._bound_cache = "fp8", lambda: cache
+        attn.k_norm = types.SimpleNamespace(weight=None, variance_epsilon=1e-6)
+        layers.append(types.SimpleNamespace(self_attn=attn))
+    model = object.__new__(dspark.MiniMaxM3DSpark)
+    torch.nn.Module.__init__(model)
+    model.layers = layers
+    model._ctx_kv, model._ctx_kv_off = None, False
+    model.write_context_rows("x", "p", "s")
+    if arch == "gfx950":
+        assert written == [("kv", "p", "s", cache)] and per_layer == []
+    else:
+        assert written == [] and per_layer == [("x", "p", "s")]
 
 
 if __name__ == "__main__":

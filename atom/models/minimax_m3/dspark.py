@@ -62,6 +62,7 @@ from aiter.dist.parallel_state import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.rotary_embedding import get_rope
 from aiter.tuned_gemm import tgemm
 from torch import nn
@@ -538,10 +539,16 @@ class MiniMaxM3DSpark(DSparkDraftModel):
 
     def _build_fused_ctx_kv(self):
         """(stacked K/V weight, its scale, qkv rows, writer), or None where the layers
-        do not take it: measured at TP1 on native MXFP8 weights and an fp8 cache."""
+        do not take it: measured on gfx950 at TP1 on native MXFP8 weights and an fp8
+        cache. Elsewhere aiter may refuse a tuned tile with an error other than the
+        ValueError `write_context_rows` falls back on."""
         attns = [layer.self_attn for layer in self.layers]
         first = attns[0]
-        if get_tensor_model_parallel_world_size() != 1 or first.kv_cache_dtype != "fp8":
+        if (
+            get_gfx_runtime() != "gfx950"
+            or get_tensor_model_parallel_world_size() != 1
+            or first.kv_cache_dtype != "fp8"
+        ):
             return None
         for attn in attns:
             weight = attn.qkv_proj.weight
