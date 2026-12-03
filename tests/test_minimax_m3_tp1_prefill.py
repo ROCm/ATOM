@@ -309,6 +309,46 @@ def test_gateup_swiglu_fuses_where_both_gemms_take_psc(monkeypatch):
     assert not T.gateup_swiglu_fused(8192, 6144, 6144, 6144, mlp)
 
 
+@pytest.mark.parametrize("m", [1, 33, 3001, 8192])
+def test_the_fused_gateup_swiglu_runs_m_padded_to_32(monkeypatch, m):
+    """The fused gate_up reads q8 as psc_rows(m) rows and down gets m rows of
+    its output (down pads them again in gemm_mxfp8)."""
+    h, inter = 6144, 3072
+    seen = {}
+
+    def fused(xq, *a, **kw):
+        seen["gate_up_rows"] = xq.shape[0]
+        y = torch.empty((xq.shape[0], inter), dtype=_FP8)
+        return y, torch.empty(T.scale_rows(xq.shape[0]) * inter // 32)
+
+    def gemm(xq, xs, *a):
+        seen["down_rows"] = xq.shape[0]
+        return torch.empty((xq.shape[0], h), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(T, "gateup_swiglu_fused", lambda *a: True)
+    monkeypatch.setattr(T, "_gateup_swiglu_op", lambda: fused)
+    monkeypatch.setattr(T, "_psc_row", lambda m, n, k: (1, 4))
+    monkeypatch.setattr(T, "gemm_mxfp8", gemm)
+    swiglu = SimpleNamespace(swiglu_oai_mxfp8=None, swiglu_oai_mxfp8_w4=None)
+    monkeypatch.setitem(sys.modules, "atom.model_ops.minimax_m3.tp1_swiglu", swiglu)
+    lin = SimpleNamespace(
+        weight=torch.empty(2 * inter, h), weight_scale=None, weight_scale_w4=None
+    )
+    dn = SimpleNamespace(
+        weight=torch.empty(h, inter), weight_scale=None, weight_scale_w4=None
+    )
+    mlp = SimpleNamespace(
+        gate_up_proj=lin,
+        down_proj=dn,
+        swiglu_alpha=1.702,
+        swiglu_beta=1.0,
+        swiglu_limit=7.0,
+    )
+    q8, s8 = T._empty_mxfp8(m, h, "cpu")
+    assert T.mlp_forward(mlp, q8, s8).shape == (m, h)
+    assert seen == {"gate_up_rows": T.psc_rows(m), "down_rows": m}
+
+
 @pytest.fixture(scope="module")
 def model():
     return gpu_stack_import("atom.models.minimax_m3.model")

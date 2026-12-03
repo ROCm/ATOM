@@ -474,7 +474,7 @@ def mlp_forward(mlp, q8: torch.Tensor, s8: torch.Tensor) -> torch.Tensor:
     if gateup_swiglu_fused(m, n_gu, k, dn.weight.shape[0], mlp):
         waves_per_eu, xcd_swizzle = _psc_row(m, n_gu, k)
         y, s = _gateup_swiglu_op()(
-            q8,
+            _psc_rows_view(q8),
             gu.weight,
             s8.view(-1).view(_E8M0),
             gu.weight_scale_w4,
@@ -484,7 +484,7 @@ def mlp_forward(mlp, q8: torch.Tensor, s8: torch.Tensor) -> torch.Tensor:
             waves_per_eu=waves_per_eu,
             xcd_swizzle=xcd_swizzle,
         )
-        return gemm_mxfp8(y, s, dn.weight, dn.weight_scale, dn.weight_scale_w4)
+        return gemm_mxfp8(y[:m], s, dn.weight, dn.weight_scale, dn.weight_scale_w4)
     gate_up = gemm_mxfp8(q8, s8, gu.weight, gu.weight_scale, gu.weight_scale_w4)
     m, inter = gate_up.shape[0], gate_up.shape[1] // 2
     swiglu = (
