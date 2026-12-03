@@ -105,6 +105,14 @@ def _new_seq():
 # ── the engine half: admission closes, what has started finishes ──────────────────
 
 
+def test_an_engine_with_no_requests_is_drained_at_once():
+    """Case B (already empty): nothing to wait for, so it counts as drained on the first send; the group does not wait on it."""
+    engine = _engine(Scheduler(MockConfig(num_kvcache_blocks=64)))
+
+    assert _pause(engine, mode="drain") == {"cmd": PAUSE_GENERATION_CMD, "drained": True}
+    assert engine.scheduler.admission_closed, "admission is closed all the same: the engine is part of the drain"
+
+
 def test_a_drain_closes_admission_a_new_request_queues_and_starts_after_it_ends():
     sched, _ = _running(2)
     engine = _engine(sched)
@@ -575,3 +583,18 @@ def test_the_manager_sends_a_utility_command_to_the_engines_it_names():
     )
     assert len(mgr.broadcast_utility_command_sync(RESUME_GENERATION_CMD)) == 3
     assert sent == [[0, 2], [0, 1, 2]]
+
+
+def test_a_group_with_an_idle_engine_drains_when_the_busy_one_finishes():
+    """Cases A and B together (an uneven group): the idle engine is drained at once, the group waits for the busy one,
+    then the body runs and one resume reopens both."""
+    busy, idle = _engine(_running(2)[0]), _engine(Scheduler(MockConfig(num_kvcache_blocks=64)))
+    mgr = _group([busy, idle])
+    threading.Timer(0.2, busy.scheduler.running.clear).start()  # its requests finish a moment later
+
+    with mgr.drained(5.0):
+        assert busy.scheduler.admission_closed and idle.scheduler.admission_closed
+        assert busy.scheduler.is_finished() and idle.scheduler.is_finished()
+
+    assert not busy.scheduler.admission_closed and not idle.scheduler.admission_closed
+    assert mgr.sent[-1] == (RESUME_GENERATION_CMD, [0, 1]) or mgr.sent[-1][0] == RESUME_GENERATION_CMD
