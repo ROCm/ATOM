@@ -779,3 +779,14 @@ def test_the_step_kernel_traces_on_several_threads_at_once(monkeypatch):
     assert (
         hx._counter() is None
     )  # cleared at the end of this thread's traces (none ran here)
+
+
+def test_gfx1250_strict_is_refused_by_its_cu_count_not_its_name(tmp_path):
+    root = gate_sysfs(tmp_path, "SPX")
+    why = real_device_refusal(gate_props(cus=192, arch="gfx1250-strict"), root)
+    assert why is not None and "192" in why and "arch" not in why
+    assert (
+        real_device_refusal(gate_props(cus=256, arch="gfx1250-strict:sramecc+"), root)
+        is None
+    )
+    assert "arch gfx942" in real_device_refusal(gate_props(arch="gfx942"), root)

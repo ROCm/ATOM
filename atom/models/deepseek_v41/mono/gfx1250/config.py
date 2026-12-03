@@ -65,7 +65,9 @@ def device_refusal(props=None, pci_root=_PCI) -> str | None:
             return None
         props = torch.cuda.get_device_properties(torch.cuda.current_device())
     arch = str(props.gcnArchName).split(":")[0]
-    if arch != ARCH:
+    # "gfx1250-strict" is how a runtime names an A0 (ASIC revision 0) part; it is let through here so that the resource
+    # checks below (CU count, resident CTAs) are what refuse an A0, with their numbers, not a bare arch string
+    if arch not in (ARCH, ARCH + "-strict"):
         return f"device arch {arch} ({ARCH} only)"
     # a CU mask in this process's environment: the launch's 16-CTA clusters do not dispatch on a masked device (measured on
     # g21: HSA_CU_MASK = 192 CUs hangs even a kernel with no handoff) -- a refusal of the environment, not a switch
