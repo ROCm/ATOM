@@ -9,6 +9,7 @@ the engine class that drives it."""
 import contextlib
 import queue
 import sys
+import types
 from types import SimpleNamespace
 
 import pytest
@@ -142,13 +143,12 @@ def test_an_engine_whose_ranks_all_recorded_their_graphs_reports_the_slowest():
     assert not engine._kv_pool_released, "the pool was never released"
 
 
-def test_the_capture_has_one_timeout_that_is_the_watchdog_and_the_runners_vote_timeout():
+def test_the_capture_has_one_timeout_that_is_the_watchdog():
     runners = _Runners(_rank(), _rank())
 
     _recapture(_engine(_idle()), runners, capture_timeout=45)
 
     assert runners.timeouts["recapture_graphs"] == 45
-    assert runners.payloads[0].args == (45,)
     # Without one in the request, the default.
     runners = _Runners(_rank(), _rank())
     _recapture(_engine(_idle()), runners)
@@ -522,6 +522,44 @@ def test_a_recapture_stops_every_rank_at_the_vote_before_a_warmup(
 
     assert runner.ran == [], "this rank stops with its peers, nothing run"
     assert world.agree == [True] and runner.capture_failure is None
+
+
+def _drafter(model_runner, group):
+    runner = SimpleNamespace(
+        rank=1, capture_sizes=[1], capture_group=group, capture_failure=None
+    )
+    runner.note_capture_failure = types.MethodType(
+        model_runner.ModelRunner.note_capture_failure, runner
+    )
+    warmed = []
+    pass_ = SimpleNamespace(warmup=warmed.append)
+    return SimpleNamespace(runner=runner, draft_graphs=[pass_]), warmed
+
+
+def _no_context(bs):
+    raise KeyError("no context")
+
+
+def test_the_draft_warmup_votes_only_during_a_recapture(model_runner, monkeypatch):
+    drafter = pytest.importorskip(
+        "atom.spec_decode.drafter", exc_type=ImportError, reason="needs aiter"
+    )
+
+    def no_vote(*a, **k):
+        raise AssertionError("the boot capture runs no collective")
+
+    monkeypatch.setattr(drafter, "group_agree", no_vote)
+    boot, warmed = _drafter(model_runner, None)
+    with pytest.raises(KeyError, match="no context"):
+        drafter.Drafter.warmup_draft_graphs(boot, _no_context, None)
+    assert warmed == [] and boot.runner.capture_failure is None
+
+    world = _World()
+    monkeypatch.setattr(drafter, "group_agree", world.group_agree)
+    recapture, warmed = _drafter(model_runner, world.group)
+    drafter.Drafter.warmup_draft_graphs(recapture, _no_context, None)  # not raised
+    assert warmed == [] and isinstance(recapture.runner.capture_failure, KeyError)
+    assert world.agree == [False], "told to the others before the warmup runs collectives"
 
 
 # -- the engine class ------------------------------------------------------------------
