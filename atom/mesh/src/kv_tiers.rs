@@ -1,6 +1,6 @@
-//! The tiers a worker's engine takes a prompt's KV from, with `--kv-events`, nearest
-//! first: its device cache, its own host memory, the device pools of its share group, and
-//! the store it reads.
+//! The tiers a worker's engine takes a prompt's KV from, with `--kv-events`, in the order
+//! it goes to them: its device cache, the device pools of its share group, its own host
+//! memory, and the store it reads.
 //! What the router knows of a prompt at one worker is one `TieredHit`, what a token of
 //! each tier counts for is one `TierWeights`, in the policy's config, and
 //! `effective_cached` is the one score of the two that the policies route by. Another
@@ -13,22 +13,22 @@
 pub(crate) struct TieredHit {
     /// The tokens the worker's device cache holds.
     pub device: u32,
+    /// The tokens its engine will copy in from the device pools of its share group.
+    pub shared: u32,
     /// The tokens its engine will restore from its own host memory, where it keeps blocks
     /// its device cache let go of.
     pub host: u32,
-    /// The tokens its engine will copy in from the device pools of its share group.
-    pub shared: u32,
     /// The tokens its engine will load from the store it reads; None when that store was
     /// asked and did not answer.
     pub stored: Option<u32>,
 }
 
 impl TieredHit {
-    /// What the worker's device cache will hold once its engine has restored what its
-    /// host memory holds and copied in what its share group holds: what the store it reads
+    /// What the worker's device cache will hold once its engine has copied in what its
+    /// share group holds and restored what its host memory holds: what the store it reads
     /// adds to.
     pub(crate) fn on_device(&self) -> u32 {
-        self.device + self.host + self.shared
+        self.device + self.shared + self.host
     }
 
     /// What the worker's engine will report cached, every tier's tokens; None when the

@@ -6,8 +6,9 @@
 //! its own. What each stream carried is what `/kv_events/sources` shows. A registered
 //! worker without exact events is also predicted to hold the prompts routed to it. Of each
 //! worker the index tells the policies what its device cache holds, what its engine will
-//! restore from its own host memory and what it will copy in from the pools of its share
-//! group. What each counts for, and the stores the workers read, are the policies'.
+//! copy in from the pools of its share group and what it will restore from its own host
+//! memory, where that tier is followed. What each counts for, and the stores the workers
+//! read, are the policies'.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -75,6 +76,9 @@ pub struct KvEventMonitor {
     partitions: DashMap<(String, &'static str, u32), Arc<Partition>>,
     /// The subscriptions of ranks in a share group; below two, no rank copies from another.
     shared_ranks: AtomicUsize,
+    /// Whether the ranks' host tiers are followed: a second lane a rank, of its
+    /// partition's 64, so only where a policy counts the tier.
+    host_tier: bool,
     threads: Handle,
     runtime: Option<Runtime>,
 }
@@ -181,8 +185,9 @@ pub struct SourceStatus {
     /// Those its share group copies from, where it keeps some private; null unless it has
     /// a lane for them.
     pub shared_blocks: Option<u64>,
-    /// The blocks the rank keeps in its host memory, in the router's index; null until it
-    /// reports its host tier, and when its partition had no lane left for them.
+    /// The blocks the rank keeps in its host memory, in the router's index; null where
+    /// the tier is not followed (`--kv-host-weight` 0), until the rank stores a block
+    /// there, and when its partition had no lane left for them.
     pub host_blocks: Option<u64>,
 }
 
@@ -198,9 +203,19 @@ impl KvEventMonitor {
             predictors: DashMap::new(),
             partitions: DashMap::new(),
             shared_ranks: AtomicUsize::new(0),
+            host_tier: false,
             threads: runtime.handle().clone(),
             runtime: Some(runtime),
         })
+    }
+
+    /// Follows the host-memory tier of the ranks attached from now on, if `follows`: each
+    /// then takes a second lane with the first block it stores there. Left off, the
+    /// tier's events are dropped as another tier's, and a partition's 64 lanes are all
+    /// for the ranks' own.
+    pub fn with_host_tier(mut self, follows: bool) -> Self {
+        self.host_tier = follows;
+        self
     }
 
     /// Follows `source` as `worker`'s stream, in place of any earlier one, and indexes it
@@ -228,6 +243,9 @@ impl KvEventMonitor {
         if shares_part {
             holder = holder.map(Holder::sharing);
         }
+        if self.host_tier {
+            holder = holder.map(Holder::hosting);
+        }
         let holder = holder.map(Arc::new);
         match &holder {
             Some(_) => {
@@ -243,7 +261,7 @@ impl KvEventMonitor {
                 pool,
                 "Not indexing the rank's KV events: the 64 lanes of its model and pool are taken \
                  (one a rank, and one more for a rank that reports blocks it shares in part, \
-                 or blocks it keeps in its host memory)"
+                 or, with --kv-host-weight, blocks it keeps in its host memory)"
             ),
         }
         let task = self
@@ -334,26 +352,28 @@ impl PrefixMatchProvider for KvEventMonitor {
         weights: &TierWeights,
     ) -> Vec<Option<TieredHit>> {
         let device = self.match_workers(tokens, workers);
-        // A tier that counts for nothing is left out of the walk.
-        let own = if weights.host > 0.0 {
-            self.host_tokens(tokens, workers, &device)
-        } else {
-            None
-        };
-        let own = own.as_deref().unwrap_or(&device);
+        // A tier that counts for nothing is left out of the walk. The share group comes
+        // first: an engine copies in from the device pools of its group before it goes to
+        // a tier below its device.
         let held = if weights.shared > 0.0 {
-            self.shared_tokens(tokens, workers, own)
+            self.shared_tokens(tokens, workers, &device)
         } else {
             None
         };
-        let held = held.as_deref().unwrap_or(own);
-        (device.iter().zip(own).zip(held))
-            .map(|((device, own), held)| {
-                let (device, own, held) = ((*device)?, (*own)?, (*held)?);
+        let held = held.as_deref().unwrap_or(&device);
+        let own = if weights.host > 0.0 {
+            self.host_tokens(tokens, workers, held)
+        } else {
+            None
+        };
+        let own = own.as_deref().unwrap_or(held);
+        (device.iter().zip(held).zip(own))
+            .map(|((device, held), own)| {
+                let (device, held, own) = ((*device)?, (*held)?, (*own)?);
                 Some(TieredHit {
                     device,
-                    host: own.saturating_sub(device),
-                    shared: held.saturating_sub(own),
+                    shared: held.saturating_sub(device),
+                    host: own.saturating_sub(held),
                     stored: Some(0),
                 })
             })
@@ -398,14 +418,14 @@ impl PrefixMatchProvider for KvEventMonitor {
 impl KvEventMonitor {
     /// The tokens of `tokens` each worker's device cache will hold, in the order of
     /// `workers`, once its engine has restored what its own host memory holds: what
-    /// `device` says, or more where the worker's rank keeps the blocks that follow, or all
-    /// of them, in its host tier. None where no worker has reported one, and `device`
-    /// stands.
+    /// `held` says it holds before that, or more where the worker's rank keeps the blocks
+    /// that follow its device's, or all of them, in its host tier. None where no worker
+    /// has reported one, and `held` stands.
     fn host_tokens(
         &self,
         tokens: &[u32],
         workers: &[Arc<dyn Worker>],
-        device: &[Option<u32>],
+        held: &[Option<u32>],
     ) -> Option<Vec<Option<u32>>> {
         let (asked, lanes): (Vec<usize>, Vec<Vec<Lane>>) = (workers.iter().enumerate())
             .filter_map(|(i, worker)| {
@@ -416,10 +436,10 @@ impl KvEventMonitor {
         if asked.is_empty() {
             return None;
         }
-        let held = match_groups(tokens, &lanes);
-        let mut own = device.to_vec();
-        for (i, held) in asked.into_iter().zip(held) {
-            own[i] = own[i].map(|device| device.max(held));
+        let hosted = match_groups(tokens, &lanes);
+        let mut own = held.to_vec();
+        for (i, hosted) in asked.into_iter().zip(hosted) {
+            own[i] = own[i].map(|held| held.max(hosted));
         }
         Some(own)
     }
@@ -1004,7 +1024,7 @@ mod tests {
 
         let stored = r#"[{"type": "BlockStored", "block_hashes": [11, 12], "token_ids": [1, 2, 3, 4, 5, 6, 7, 8], "block_size": 4, "medium": "GPU"}]"#;
         let removed = r#"[{"type": "BlockRemoved", "block_hashes": [11], "medium": "GPU"},
-            {"type": "BlockRemoved", "block_hashes": [12], "medium": "DISK"}]"#;
+            {"type": "BlockRemoved", "block_hashes": [12], "medium": "CPU"}]"#;
         publish(&mut publisher, "kv", 1, stored, 1).await;
         publish(&mut publisher, "other", 2, stored, 1).await;
         indexed(&monitor, 2, 8).await;
@@ -1313,7 +1333,7 @@ mod tests {
     /// host tier counts: the blocks its device cache let go of and its host tier took.
     #[tokio::test]
     async fn a_rank_restores_what_its_host_memory_holds() {
-        let monitor = KvEventMonitor::start().unwrap();
+        let monitor = KvEventMonitor::start().unwrap().with_host_tier(true);
         let urls: Vec<String> = (0..2)
             .map(|rank| format!("http://127.0.0.1:8000@{rank}"))
             .collect();
@@ -1410,7 +1430,7 @@ mod tests {
         let events = r#"[
             {"type": "BlockStored", "block_hashes": [11, 12], "token_ids": [1, 2, 3, 4, 5, 6, 7, 8], "block_size": 4},
             {"type": "BlockStored", "block_hashes": [11], "token_ids": [], "block_size": 4, "medium": "GPU_SHARED"},
-            {"type": "BlockStored", "block_hashes": [12], "token_ids": [], "block_size": 4, "medium": "DISK"}]"#;
+            {"type": "BlockStored", "block_hashes": [12], "token_ids": [], "block_size": 4, "medium": "CPU"}]"#;
         publish(&mut publisher, "kv", 1, events, 1).await;
         let status = status_once(&monitor, |s| s.shared_blocks == Some(1)).await;
         assert_eq!(status.indexed_blocks, Some(2));

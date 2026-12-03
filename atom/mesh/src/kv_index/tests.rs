@@ -466,14 +466,14 @@ fn with_host(tokens: &[u32], holder: &Holder) -> u32 {
 /// A rank's host lane holds the blocks its host tier stores: placed where its device tier
 /// holds them, or held them until that batch, or chained from their tokens to a parent
 /// either tier holds. The device tier's removals leave them there; the host tier's
-/// removal and clear, and the rank's reset, take them out.
+/// removal and clear, a clear that names no tier, and the rank's reset, take them out.
 #[tokio::test]
 async fn a_host_lane_holds_what_the_rank_keeps_in_its_host_memory() {
     let ttl = Duration::from_secs(120);
     let partition = Partition::start(4, ttl, &tokio::runtime::Handle::current());
     let status = Arc::new(Mutex::new(SourceStatus::default()));
-    let holder = partition.hold(status.clone()).unwrap();
-    // The lane is taken with the first event of the host tier.
+    let holder = partition.hold(status.clone()).unwrap().hosting();
+    // The lane is taken with the first block the host tier stores.
     assert!(holder.host_lane().is_none());
     let seq: Vec<u32> = (0..17).collect();
     let hash = |block: usize| engine_hash(0, &seq[..(block + 1) * 4]);
@@ -540,23 +540,71 @@ async fn a_host_lane_holds_what_the_rank_keeps_in_its_host_memory() {
     (holder.write(false, vec![], vec![], vec![KvEvent::Cleared])).await;
     hosted(0).await;
     assert_eq!(with_host(&seq, &holder), 8);
-    // A reset clears the lane with the rank's own.
+    // A clear that names no tier empties the lane with the rank's own, where it came
+    // among the host tier's events: the block the lane held goes, the one stored after
+    // the clear stays.
     (holder.write(false, vec![], vec![], vec![named(1)])).await;
     hosted(1).await;
+    assert_eq!(with_host(&seq, &holder), 8);
+    let after = vec![KvEvent::Cleared, stored(0, &seq, 0..1, 4)];
+    (holder.write(false, vec![KvEvent::Cleared], vec![], after)).await;
+    settles(match_holders, &seq, &device, &[Some(0)]).await;
+    hosted(1).await;
+    assert_eq!(with_host(&seq, &holder), 4);
+    // A reset clears the lane with the rank's own.
     (holder.write(true, vec![], vec![], vec![])).await;
     hosted(0).await;
     assert_eq!(match_holders(&seq, &device), [Some(0)]);
 }
 
-/// A rank takes its host lane with the first event of its host tier: one that then finds
-/// no lane left keeps its own and drops the tier.
+/// A rank whose host tier is not followed takes no lane for it: the tier's stores and
+/// removals are dropped as another tier's, and a clear that names no tier finds nothing
+/// of it to empty. One whose tier is followed takes the lane with its first store, not
+/// with a removal or a clear.
 #[tokio::test]
-async fn a_rank_takes_its_host_lane_with_its_first_host_event() {
+async fn a_host_lane_is_taken_where_the_tier_is_followed_and_stores() {
+    let ttl = Duration::from_secs(120);
+    let partition = Partition::start(4, ttl, &tokio::runtime::Handle::current());
+    let hosted = || KvEvent::Stored {
+        parent: None,
+        blocks: vec![StoredBlock {
+            hash: EngineHash(7),
+            tokens: Arc::from([1, 2, 3, 4]),
+        }],
+    };
+    let removed = || KvEvent::Removed {
+        hashes: vec![EngineHash(7)],
+    };
+    let status = Arc::new(Mutex::new(SourceStatus::default()));
+    let plain = partition.hold(status.clone()).unwrap();
+    let all = vec![hosted(), removed(), KvEvent::Cleared];
+    (plain.write(false, vec![KvEvent::Cleared], vec![], all)).await;
+    let dropped = BTreeMap::from([(DropReason::Tier, 2)]);
+    until(|| status.lock().dropped_events == dropped).await;
+    assert!(plain.host_lane().is_none());
+    assert_eq!(status.lock().host_blocks, None);
+
+    let status = Arc::new(Mutex::new(SourceStatus::default()));
+    let following = partition.hold(status.clone()).unwrap().hosting();
+    let none_stored = vec![KvEvent::Cleared, removed()];
+    (following.write(false, vec![KvEvent::Cleared], vec![], none_stored)).await;
+    let dropped = BTreeMap::from([(DropReason::Tier, 1)]);
+    until(|| status.lock().dropped_events == dropped).await;
+    assert!(following.host_lane().is_none());
+    (following.write(false, vec![], vec![], vec![hosted()])).await;
+    until(|| status.lock().host_blocks == Some(1)).await;
+    assert!(following.host_lane().is_some());
+}
+
+/// A rank takes its host lane with the first block its host tier stores: one that then
+/// finds no lane left keeps its own and drops the tier.
+#[tokio::test]
+async fn a_rank_takes_its_host_lane_with_its_first_host_store() {
     let ttl = Duration::from_secs(120);
     let partition = Partition::start(4, ttl, &tokio::runtime::Handle::current());
     let status = Arc::new(Mutex::new(SourceStatus::default()));
     let mut holders: Vec<_> = (0..64)
-        .map(|_| partition.hold(status.clone()).unwrap())
+        .map(|_| partition.hold(status.clone()).unwrap().hosting())
         .collect();
     let hosted = || KvEvent::Stored {
         parent: None,

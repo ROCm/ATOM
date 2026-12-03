@@ -18,8 +18,9 @@ const SHARED_TIER: &str = "GPU_SHARED";
 
 /// The tier of the blocks a rank keeps in its own host memory once its device cache let go
 /// of them, and restores from there: vLLM's `CPU` (its `SimpleCPUOffloadConnector`), and
-/// the names SGLang and LMCache give theirs. A name is matched as it is written: vLLM's
-/// Mooncake Store connector reports its pool's objects as `cpu`, which is not one.
+/// the other names the KV events design takes for the tier. A name is matched as it is
+/// written: vLLM's Mooncake Store connector reports its pool's objects as `cpu`, which is
+/// not one.
 const HOST_TIERS: [&str; 4] = ["CPU", "HOST", "HOST_PINNED", "CPU_PINNED"];
 
 /// The kinds vLLM gives the specs of a full-attention group, its `FullAttentionSpec`
@@ -35,7 +36,8 @@ pub struct DecodedBatch {
     /// no tokens.
     pub shared: Vec<KvEvent>,
     /// The events of the rank's host-memory tier: a stored block carries its tokens, or
-    /// none when the engine no longer has them, and is then named by its hash alone.
+    /// none when the engine no longer has them, and is then named by its hash alone. A
+    /// clear that names no tier is of every tier: it is here too, where it came.
     pub host: Vec<KvEvent>,
     /// Why each event missing from `events`, `shared` and `host` was left out.
     pub dropped: Vec<DropReason>,
@@ -46,6 +48,8 @@ enum Tier {
     Device,
     Shared,
     Host,
+    /// A clear that names no tier: the rank's whole cache, as the engines mean it.
+    Every,
 }
 
 /// A payload that is not a batch at all.
@@ -110,6 +114,11 @@ pub fn decode(payload: &[u8], followed: &mut Followed) -> Result<DecodedBatch, D
             Ok((event, Tier::Device)) => batch.events.push(event),
             Ok((event, Tier::Shared)) => batch.shared.push(event),
             Ok((event, Tier::Host)) => batch.host.push(event),
+            // The shared lane follows the device tier's events.
+            Ok((event, Tier::Every)) => {
+                batch.host.push(event.clone());
+                batch.events.push(event);
+            }
             Err(reason) => batch.dropped.push(reason),
         }
     }
@@ -127,6 +136,9 @@ fn decode_event(event: &Value, followed: &mut Followed) -> Result<(KvEvent, Tier
         _ => return Err(DropReason::Decode),
     };
     let event = match kind {
+        Some("AllBlocksCleared") if fields.get("medium").is_none() => {
+            return Ok((KvEvent::Cleared, Tier::Every));
+        }
         Some("AllBlocksCleared") => KvEvent::Cleared,
         Some("BlockStored") if tier != Tier::Shared => stored(&fields, followed, tier)?,
         _ => {

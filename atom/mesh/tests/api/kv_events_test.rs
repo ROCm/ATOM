@@ -279,6 +279,8 @@ async fn a_hybrid_vllm_models_full_attention_group_is_followed() {
     let mut config = TestRouterConfig::random(3996);
     config.backend = BackendType::Vllm;
     config.kv_events = true;
+    // The host tier is followed where it counts.
+    config.kv_host_weight = 0.9;
     let ctx = AppTestContext::new_with_config(config, vec![]).await;
     let app = ctx.create_app().await;
 

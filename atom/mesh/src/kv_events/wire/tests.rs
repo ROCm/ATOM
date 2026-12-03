@@ -13,7 +13,7 @@ const SAMPLES: &str = include_str!(concat!(
 
 /// Each sample decoded for a source with blocks of 4 tokens: its rank, then its events.
 const EXPECTED: &str = r#"
-startup_clear         | rank 0: cleared
+startup_clear         | rank 0: cleared; host cleared
 stored_root           | rank 0: stored 2
 stored_child          | rank 0: stored 1 child
 removed               | rank 0: removed 1; removed 1; removed 1
@@ -142,7 +142,7 @@ fn vllm_samples_decode() {
         rendered,
         [
             "stored_child | rank 0: stored 4 child",
-            "cleared_then_stored_root | rank 0: cleared; stored 26",
+            "cleared_then_stored_root | rank 0: cleared; stored 26; host cleared",
         ]
     );
 }
@@ -257,8 +257,11 @@ fn decode_json(batch: &str, block_size: u32) -> Result<DecodedBatch, DecodeError
     decode_first(&encode(batch), block_size)
 }
 
+/// What is kept of the device tier's stores: those of the tier, the full-attention group,
+/// the plain namespace and the source's block size. A clear that names no tier is of every
+/// tier, the host tier's too.
 #[test]
-fn only_the_device_tier_of_the_full_attention_group_is_followed() {
+fn a_device_store_is_kept_by_its_tier_group_namespace_and_block_size() {
     let stored = |fields: &str| {
         let event = r#"{"type": "BlockStored", "block_hashes": [1], "token_ids": [1, 2, 3, 4]"#;
         format!(r#"[1.0, [{event}, "block_size": 4{fields}}}], 0]"#)
@@ -314,7 +317,7 @@ fn only_the_device_tier_of_the_full_attention_group_is_followed() {
         r#"[1.0, [{"type": "AllBlocksCleared", "medium": "DISK"}, {"type": "AllBlocksCleared"}]]"#;
     assert_eq!(
         render(&decode_json(cleared, 4).unwrap()),
-        "rank -: cleared; drop tier"
+        "rank -: cleared; host cleared; drop tier"
     );
 }
 
@@ -329,7 +332,7 @@ fn the_shared_tier_is_removed_and_cleared_apart_from_the_device_tier() {
         hashes: vec![EngineHash(1)],
     };
     assert_eq!(batch.shared, vec![removed, KvEvent::Cleared]);
-    assert_eq!(render(&batch), "rank -: cleared");
+    assert_eq!(render(&batch), "rank -: cleared; host cleared");
 }
 
 /// The host tier is a rank's own host memory: `CPU`, `HOST` or `HOST_PINNED`, and not the
@@ -406,13 +409,16 @@ fn the_host_tier_is_decoded_apart_from_the_device_tier() {
         blocks: vec![block],
     };
     assert_eq!(named.host, vec![named_by_hash]);
-    // The tier's removal and its clear, beside the device tier's clear.
+    // The tier's removal and its clear, then a clear that names no tier: of every tier,
+    // it is among the host tier's events where it came. The device tier's own is not.
     let batch = r#"[1.0, [{"type": "BlockRemoved", "block_hashes": [1], "medium": "CPU", "locality": "LOCAL"},
-        {"type": "AllBlocksCleared", "medium": "CPU"}, {"type": "AllBlocksCleared"}]]"#;
+        {"type": "AllBlocksCleared", "medium": "CPU"}, {"type": "AllBlocksCleared"},
+        {"type": "BlockStored", "block_hashes": [2], "block_size": 4, "medium": "CPU"},
+        {"type": "AllBlocksCleared", "medium": "GPU"}]]"#;
     let batch = decode_json(batch, 4).unwrap();
     assert_eq!(
         render(&batch),
-        "rank -: cleared; host removed 1; host cleared"
+        "rank -: cleared; cleared; host removed 1; host cleared; host cleared; host stored 1"
     );
 }
 

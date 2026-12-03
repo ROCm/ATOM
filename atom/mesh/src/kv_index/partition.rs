@@ -123,6 +123,7 @@ impl Partition {
         take(&self.lanes).map(|id| Holder {
             id,
             shares_part: false,
+            hosts: false,
             shared: OnceLock::new(),
             host: OnceLock::new(),
             crowded: AtomicBool::new(false),
@@ -167,8 +168,11 @@ pub(crate) struct Holder {
     /// shared tier: a rank whose engine never reports the tier costs its partition one
     /// lane, not two.
     shared: OnceLock<HolderId>,
-    /// The lane of the blocks the rank keeps in its host memory, taken with the first
-    /// event of its host tier.
+    /// The rank's host tier is followed: where no policy counts it, it is not, and
+    /// costs its partition no lane.
+    hosts: bool,
+    /// The lane of the blocks such a rank keeps in its host memory, taken with the first
+    /// block its host tier stores.
     host: OnceLock<HolderId>,
     /// The shared lane was wanted and all 64 were taken, which warns once.
     crowded: AtomicBool,
@@ -187,6 +191,13 @@ impl Holder {
     /// the rank shares once the rank reports one.
     pub(crate) fn sharing(mut self) -> Self {
         self.shares_part = true;
+        self
+    }
+
+    /// The holder of a rank whose host tier is followed: it takes a lane for the blocks
+    /// the rank keeps in its host memory once the rank stores one there.
+    pub(crate) fn hosting(mut self) -> Self {
+        self.hosts = true;
         self
     }
 
@@ -209,10 +220,13 @@ impl Holder {
         self.lane_for(&self.shared, wanted, &self.crowded, what)
     }
 
-    /// Takes the host lane for the first batch that carries the host tier.
+    /// Takes the host lane for the first batch whose host tier stores a block: a removal
+    /// or a clear alone has nothing in a lane to take out.
     fn host_for(&self, host: &[KvEvent]) -> Option<HolderId> {
+        let stores = |event: &KvEvent| matches!(event, KvEvent::Stored { .. });
+        let wanted = self.hosts && host.iter().any(stores);
         let what = "what a rank keeps in its host memory";
-        self.lane_for(&self.host, !host.is_empty(), &self.host_crowded, what)
+        self.lane_for(&self.host, wanted, &self.host_crowded, what)
     }
 
     /// The lane in `slot`, taken now if `wanted` and not taken yet. With all 64 taken it
@@ -447,8 +461,11 @@ async fn write(
                         tables.insert(lane, hosted);
                         Some(blocks)
                     }
+                    // A clear finds nothing of a tier that has no lane.
                     None => {
-                        dropped.extend(host_events.iter().map(|_| DropReason::Tier));
+                        let cleared = |event: &&KvEvent| !matches!(event, KvEvent::Cleared);
+                        let unfollowed = host_events.iter().filter(cleared);
+                        dropped.extend(unfollowed.map(|_| DropReason::Tier));
                         None
                     }
                 };
@@ -458,7 +475,7 @@ async fn write(
                 if shared_blocks.is_some() {
                     status.shared_blocks = shared_blocks;
                 }
-                // Null until the rank reports its host tier.
+                // Null until the rank's host tier, where followed, stores a block.
                 if host_blocks.is_some() {
                     status.host_blocks = host_blocks;
                 }

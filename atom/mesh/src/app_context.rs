@@ -283,7 +283,11 @@ impl AppContextBuilder {
         ));
         let kv_event_monitor = router_config
             .kv_events
-            .then(|| KvEventMonitor::start().map(Arc::new))
+            .then(|| {
+                // A rank's host tier costs its partition a lane: only where it counts.
+                let hosts = router_config.kv_host_weight > 0.0;
+                KvEventMonitor::start().map(|monitor| Arc::new(monitor.with_host_tier(hosts)))
+            })
             .transpose()
             .map_err(|e| {
                 tracing::error!(error = %e, "Cannot start the KV event monitor's thread");

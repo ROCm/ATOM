@@ -612,7 +612,8 @@ impl HolderTable {
     /// tokens to its parent, where the event carries them and the parent is placed. One
     /// that cannot be placed drops itself and the rest of its event, as one of an unknown
     /// parent. The device tier's removals leave the lane alone: the host memory holds the
-    /// blocks on.
+    /// blocks on. A clear that names no tier is among `hosted` where it came, and empties
+    /// the lane as it empties the rank's own.
     pub(super) fn host(
         &mut self,
         rank: &HolderTable,

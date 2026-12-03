@@ -303,7 +303,7 @@ Supported tool parsers: `json`, `python`, `xml`.
 |--------|-------------|
 | `random` | Uniform random selection |
 | `round_robin` | Sequential rotation with atomic counters |
-| `cache_aware` | Prefix-tree matching for cache reuse, with configurable balance thresholds; with `--kv-events`, a request the router can tokenize goes by the blocks each worker's device cache holds, by what its engine will restore from its own host memory (vLLM's `SimpleCPUOffloadConnector`) at `--kv-host-weight` per token and copy in from the device pools of its share group (ATOM's `umbp_pool`) at `--kv-share-weight` per token (both 0 by default: a tier is not counted until its flag is set), and with `--kv-storage-weight` by what its engine will load from the Mooncake Store it reads, at that weight per token, once one holds more of it than `cache_threshold`. Requests with media, imbalanced load and workers without indexed events stay on the tree |
+| `cache_aware` | Prefix-tree matching for cache reuse, with configurable balance thresholds; with `--kv-events`, a request the router can tokenize goes by the blocks each worker's device cache holds, by what its engine will copy in from the device pools of its share group (ATOM's `umbp_pool`) at `--kv-share-weight` per token and restore from its own host memory (vLLM's `SimpleCPUOffloadConnector`) at `--kv-host-weight` per token (both 0 by default: a tier is not counted until its flag is set), and with `--kv-storage-weight` by what its engine will load from the Mooncake Store it reads, at that weight per token, once one holds more of it than `cache_threshold`. Requests with media, imbalanced load and workers without indexed events stay on the tree |
 | `power_of_two` | Chooses the lighter of two randomly sampled workers, by the load the monitor samples from each worker: `num_tokens` from `/get_load` for SGLang, `/metrics` requests for ATOM, and `/metrics` requests with the KV cache usage as a tie-break for vLLM, per `url@rank`. A worker whose read fails falls back, with its pair, to the router's in-flight request counts |
 | `prefix_hash` | Consistent prefix hashing |
 | `agentic` | Prefill and regular pools. Lowest prefill cost: queued prefill tokens, plus the prompt tokens the worker's GPU cache does not hold (from `--kv-events`, or a text tree for requests the index cannot match), plus `--agentic-request-token-equivalent` (512) per in-flight request. See [agentic routing](docs/agentic_cost.md) |
@@ -329,14 +329,18 @@ full-attention kind (`full_attention`, `mla_attention` or `sink_full_attention`)
 blocks of the size the server reports. `/kv_events/sources` shows it as
 `kv_cache_group`, and counts the other groups' events in `dropped_events` as `group`.
 
-A worker's own host-memory tier is followed too: the blocks its device cache let go of
-and its engine keeps in host memory, which vLLM reports with `medium` `CPU` when a
-`SimpleCPUOffloadConnector` is among its KV connectors. `/kv_events/sources` counts them
-as `host_blocks`. `cache_aware` counts what a worker will restore from there at
-`--kv-host-weight` per token, against 1 for a token on its device; at 0, the default, the
-tier is indexed and not counted. An event of that tier with an `ownership`, or a
-`locality` of `REMOTE`, is a store's object and not in the rank's own memory: it is
-left out and counted in `dropped_events` as `storage`. Leave the weight at 0 where a
+With `--kv-host-weight` above 0, a worker's own host-memory tier is followed too: the
+blocks its device cache let go of and its engine keeps in host memory, which vLLM
+reports with `medium` `CPU` when a `SimpleCPUOffloadConnector` is among its KV
+connectors. `/kv_events/sources` counts them as `host_blocks`. `cache_aware` counts
+what a worker will restore from there at the weight per token, against 1 for a token on
+its device. A rank takes a second lane of the index for the tier with the first block
+it stores there, of the 64 lanes the ranks of a model and pool share: with the tier
+followed, 32 ranks are sure of both. At 0, the default, the tier is not followed: its
+events are counted in `dropped_events` as `tier`, and every lane is a rank's own. An
+event of the tier with an `ownership`, or a `locality` of `REMOTE`, is a store's object
+and not in the rank's own memory: it is left out and counted as `storage`. A clear that
+names no tier empties the rank's host lane with its own. Leave the weight at 0 where a
 pool reports its objects as the rank's own `CPU` blocks, as vLLM's UMBP connector does:
 they would count for the rank that wrote them alone.
 

@@ -305,8 +305,9 @@ pub struct CliArgs {
     /// With --kv-events, what a token a worker's engine will restore from its own host
     /// memory, where it keeps blocks its device cache let go of (vLLM's
     /// SimpleCPUOffloadConnector), counts for in cache_aware's match rate (0 to 1), against
-    /// one its device cache holds; 0, the default, ignores the workers' host tiers. For
-    /// workers whose CPU tier is their own, not a pool's
+    /// one its device cache holds. Above 0 the workers' host tiers are followed, each rank
+    /// on a second lane of the 64 its model and pool have; 0, the default, ignores them.
+    /// For workers whose CPU tier is their own, not a pool's
     #[arg(long, default_value_t = 0.0, value_parser = parse_fraction, help_heading = "Routing Policy")]
     pub kv_host_weight: f64,
 

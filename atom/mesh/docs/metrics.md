@@ -239,9 +239,10 @@ match ratio only when it picked the worker holding the best match, which covers
 every `affinity` decision and any `relocate` that happened to pick it. With
 `--kv-events`, its `kv_affinity` decisions estimate the selection from the KV
 event index, short of the block of the prompt's last token, which the engine
-always computes. `kv_host` decisions add what the engine will restore from its
-own host memory, and `kv_shared` decisions what it will copy in from the device
-pools of its share group as well; the engine reports both cached. With
+always computes. `kv_shared` decisions add what the engine will copy in from
+the device pools of its share group, which ATOM reports cached, and `kv_host`
+decisions what it will restore from its own host memory, taken to be reported
+cached as well: for vLLM that is to be confirmed on a run. With
 `--kv-storage-weight`, they add what the engine will load from the Mooncake
 Store the worker reads, by ATOM's load rule. When that store does not answer,
 the match rate leaves the store out and the decision has no estimate. The

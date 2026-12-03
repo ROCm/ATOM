@@ -67,10 +67,10 @@
     With --kv-events, a request the router can tokenize goes to the worker whose
     device cache, as its KV events show, holds the largest share of its tokens,
     if that share is above cache_threshold. A worker's share also counts the
-    tokens its engine will restore from its own host memory, where it keeps
-    blocks its device cache let go of (vLLM's SimpleCPUOffloadConnector), at
-    --kv-host-weight each, those it will copy in from the device pools of its
-    share group (ATOM's umbp_pool), at --kv-share-weight each, and with
+    tokens its engine will copy in from the device pools of its share group
+    (ATOM's umbp_pool), at --kv-share-weight each, those it will restore from
+    its own host memory, where it keeps blocks its device cache let go of
+    (vLLM's SimpleCPUOffloadConnector), at --kv-host-weight each, and with
     --kv-storage-weight above 0, those it will load from the Mooncake Store it
     reads, at that weight each. The tree places all other requests:
     those at or below the threshold, those with media, those under imbalanced
@@ -353,8 +353,8 @@ impl CacheAwarePolicy {
 
     /// The tree's affinity branch, with the match rate of the KV tiers: the share of the
     /// request's tokens a worker's device cache holds, each token its engine will then
-    /// restore from its host memory counted at `--kv-host-weight`, each it will copy in
-    /// from its share group at `--kv-share-weight`, and each it will load from its store at
+    /// copy in from its share group counted at `--kv-share-weight`, each it will restore
+    /// from its host memory at `--kv-host-weight`, and each it will load from its store at
     /// `--kv-storage-weight`, the config's `tier_weights`; the highest first, then the
     /// lower load. `kv_shared` where the worker counts copies, else `kv_host` where it
     /// counts what its host memory holds. None leaves the
