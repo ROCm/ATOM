@@ -104,3 +104,17 @@ def test_the_file_is_named_by_prefix_tag_and_pid(tmp_path, monkeypatch):
     assert timer.path.endswith(".jsonl") and timer.every == 3
     monkeypatch.setenv("ATOM_STEP_TIMING", "")
     assert StepTimer.from_env("pp0.dp0") is None
+
+
+def test_the_first_line_creates_the_directory(tmp_path):
+    gpu = _Gpu()
+    timer = StepTimer(
+        str(tmp_path / "steptime" / "run.pp0.dp0.1.jsonl"),
+        event_factory=lambda: _Event(gpu),
+    )
+    timer.begin()
+    timer.end({"tok": 1})
+    gpu.done = 1.0
+    timer.begin()
+    timer.end({"tok": 2})
+    assert (tmp_path / "steptime" / "run.pp0.dp0.1.jsonl").exists()
