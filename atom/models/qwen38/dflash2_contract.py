@@ -177,6 +177,9 @@ DFLASH2_PROFILES = (
         target_layer_ids=(5, 19, 33, 47, 61, 75),
         mask_token_id=154856,
         tap_adapter_id="glm53_post_layer",
+        validated_tensor_parallel_sizes=(4,),
+        allow_expert_parallel=False,
+        allow_decode_context_parallel=False,
     ),
 )
 
