@@ -10,13 +10,18 @@ rule) over 32-element groups of the flattened tensor; the codes go row-major or
 into the ``shuffle_scale_w4`` layout. Pad rows of a w4 scale buffer stay
 unwritten, as aiter's kernel leaves them.
 
-``norm_mx``: one program a row, the row as [groups, 32]. RED4 sums the four
-route rows in fp32 as ``0 + X0 + X1 + X2 + X3``, ADD3 makes ``bf16(x + x +
-s_add)`` (the doubling as an add, so nothing contracts into an FMA), both with
-aiter's fp32 denormal flush. Then the residual add in fp32 (``res_out`` its
-bf16), Gemma RMSNorm, and the MXFP8 / MXFP4 epilogues on the bf16 norm output.
-The norm's sum of squares is a tree reduction, not aiter's 512-thread order, so
-the norm output can differ from aiter's in the last bf16 bit on some elements.
+``norm_mx``: one program a row, the row in [chunk groups, 32] chunks that
+divide it (no masked lanes; a row no chunk divides is one masked chunk), every
+load issued first. Pass 1 makes each chunk's input: RED4 sums the four route
+rows in fp32 as ``0 + X0 + X1 + X2 + X3``, ADD3 makes ``bf16(x + x + s_add)``
+(the doubling as an add, so nothing contracts into an FMA), both with aiter's
+fp32 denormal flush; then the residual add in fp32 (``res_out`` its bf16) and
+the sum of squares. Pass 2 applies the Gemma RMSNorm and the MXFP8 / MXFP4
+epilogues on the bf16 norm output, chunk by chunk, a 32-group on adjacent
+lanes. The sum of squares is per-element over the chunks, then a tree
+reduction, not aiter's 512-thread order, so the norm output can differ from
+aiter's in the last bf16 bit on some elements. The chunk and warps come from a
+static per-m table.
 """
 
 import torch
@@ -25,6 +30,9 @@ import triton.language as tl
 
 from atom.model_ops.blockscale_kernels.quantization import (
     AMAX_FLOOR,
+    FP8_MAX,
+    FP8_TL_DTYPE,
+    ceil_pow2_code,
     fp4_pack,
     fp8_groups,
     pow2_reciprocal,
@@ -64,7 +72,19 @@ _FLAGS = frozenset(
 
 # tuned on MI355X (gfx950)
 _MX8_BLOCK_G, _MX8_WARPS = 64, 2
-_NORM_WARPS = 8
+# norm_mx launch per flag set: (largest m, groups a chunk, warps), the first
+# entry whose m bound holds; swept on MI355X at n = 6144 (64-group chunks won
+# at every m, so more warps leave a thread too few elements a chunk)
+_M_ANY = 1 << 62
+_NORM_CFG = {
+    NORM_INPUT_MX8: ((_M_ANY, 64, 4),),
+    NORM_FOLD_MX8: ((256, 64, 4), (2048, 64, 8), (_M_ANY, 64, 4)),
+    NORM_RED4_FOLD_MX8: ((256, 64, 4), (_M_ANY, 64, 8)),
+    NORM_POST_BF16_MX8: ((_M_ANY, 64, 4),),
+    NORM_POST_BF16_MX8_MX4: ((_M_ANY, 64, 4),),
+    NORM_FOLD_H: ((512, 64, 16), (2048, 64, 8), (_M_ANY, 64, 16)),
+    NORM_RED4_FOLD_H: ((_M_ANY, 64, 16),),
+}
 
 
 @triton.jit
@@ -108,6 +128,32 @@ def _mx8_quant_kernel(
 
 
 @triton.jit
+def _load(ptr, mask, EVEN: tl.constexpr):
+    if EVEN:
+        return tl.load(ptr)
+    else:
+        return tl.load(ptr, mask, other=0.0)
+
+
+@triton.jit
+def _store(ptr, v, mask, EVEN: tl.constexpr):
+    if EVEN:
+        tl.store(ptr, v)
+    else:
+        tl.store(ptr, v, mask)
+
+
+@triton.jit
+def _store_groups(ptr, v, gmask):
+    """A [groups] value per group, stored from the chunk's [groups, 32] layout
+    by the lane holding the group's element 0. With one element a thread that
+    is the chunk's own layout; with more, Triton's coalescing still narrows the
+    byte store and moves the value through LDS."""
+    j = tl.arange(0, 32)[None, :]
+    tl.store(ptr[:, None] + j, v[:, None], gmask[:, None] & (j == 0))
+
+
+@triton.jit
 def _norm_mx_kernel(
     x_ptr,
     s_add_ptr,
@@ -128,67 +174,119 @@ def _norm_mx_kernel(
     RED4: tl.constexpr,
     HOUT: tl.constexpr,
     S8_W4: tl.constexpr,
-    BLOCK_G: tl.constexpr,
+    CHUNK_G: tl.constexpr,
+    NCH: tl.constexpr,
+    EVEN: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    gi = tl.arange(0, BLOCK_G)
+    gi = tl.arange(0, CHUNK_G)
     groups = n // 32
-    gmask = gi < groups
-    cols = gi[:, None] * 32 + tl.arange(0, 32)[None, :]
-    mask = gmask[:, None]
+    # a chunk is [CHUNK_G, 32]: a group's 32 elements on adjacent lanes of one
+    # warp, so its amax, quant and pack stay in registers and shuffles
+    cols0 = gi[:, None] * 32 + tl.arange(0, 32)[None, :]
     base = row * n
-    if RED4:
-        xr = x_ptr + base * 4 + cols
-        # moe_reduction's order, 0 + X0 first (a -0 route value sums to +0)
-        acc = _ftz(0.0 + _ftz(tl.load(xr, mask, other=0.0).to(tl.float32)))
-        for k in tl.static_range(1, 4):
-            xk = tl.load(xr + k * n, mask, other=0.0).to(tl.float32)
-            acc = _ftz(acc + _ftz(xk))
-        h = acc.to(tl.bfloat16).to(tl.float32)
-    else:
-        h = tl.load(x_ptr + base + cols, mask, other=0.0).to(tl.float32)
-    if ADD3:
-        s = tl.load(s_add_ptr + base + cols, mask, other=0.0).to(tl.float32)
-        h = _ftz(h)
-        h = _ftz(_ftz(h + h) + _ftz(s)).to(tl.bfloat16).to(tl.float32)
-    if HOUT:
-        tl.store(out_ptr + base + cols, h.to(tl.bfloat16), mask)
-    else:
-        f = h + tl.load(res_ptr + base + cols, mask, other=0.0).to(tl.float32)
-        tl.store(res_out_ptr + base + cols, f.to(tl.bfloat16), mask)
-        rcp = tl.math.rsqrt(tl.sum(tl.sum(f * f, 1), 0) / n + eps)
-        w = tl.load(w_ptr + cols, mask, other=0.0).to(tl.float32)
-        yb = ((f * rcp) * (w + 1.0)).to(tl.bfloat16)
-        if OUT_BF16:
-            tl.store(out_ptr + base + cols, yb, mask)
-        y = yb.to(tl.float32)
-        if MX8:
-            q, code, _scale = fp8_groups(y)
-            tl.store(q8_ptr + base + cols, q, mask)
-            if S8_W4:
-                si = _w4_index(row, gi, groups)
-            else:
-                si = row * groups + gi
-            tl.store(s8_ptr + si, code.to(tl.uint8), gmask)
-        if MX4:
-            # per_1x32 MXFP4: e8m0 = ceil_pow2(max(amax, 1e-10) / 6), then E2M1
-            # nearest-even of y / 2^(e - 127), saturating at 6
+    # every load first: a store between them would keep the next chunk's
+    # loads behind it (the pointers may alias), a memory latency a chunk
+    xs = ()
+    ss = ()
+    rs = ()
+    ws = ()
+    for c in tl.static_range(NCH):
+        mask = (c * CHUNK_G + gi < groups)[:, None]
+        cols = c * CHUNK_G * 32 + cols0
+        if RED4:
+            xr = x_ptr + base * 4 + cols
+            for k in tl.static_range(4):
+                xs = xs + (_load(xr + k * n, mask, EVEN),)
+        else:
+            xs = xs + (_load(x_ptr + base + cols, mask, EVEN),)
+        if ADD3:
+            ss = ss + (_load(s_add_ptr + base + cols, mask, EVEN),)
+        if not HOUT:
+            rs = rs + (_load(res_ptr + base + cols, mask, EVEN),)
+            ws = ws + (_load(w_ptr + cols, mask, EVEN),)
+    fs = ()
+    ssq = tl.zeros((CHUNK_G, 32), tl.float32)
+    # pass 1, chunk by chunk: RED4 / fold, residual, res_out, sum of squares
+    for c in tl.static_range(NCH):
+        mask = (c * CHUNK_G + gi < groups)[:, None]
+        cols = c * CHUNK_G * 32 + cols0
+        if RED4:
+            # moe_reduction's order, 0 + X0 first (a -0 route value sums to +0)
+            acc = _ftz(0.0 + _ftz(xs[4 * c].to(tl.float32)))
+            for k in tl.static_range(1, 4):
+                acc = _ftz(acc + _ftz(xs[4 * c + k].to(tl.float32)))
+            h = acc.to(tl.bfloat16).to(tl.float32)
+        else:
+            h = xs[c].to(tl.float32)
+        if ADD3:
+            h = _ftz(h)
+            h = _ftz(_ftz(h + h) + _ftz(ss[c].to(tl.float32)))
+            h = h.to(tl.bfloat16).to(tl.float32)
+        if HOUT:
+            _store(out_ptr + base + cols, h.to(tl.bfloat16), mask, EVEN)
+        else:
+            f = h + rs[c].to(tl.float32)
+            _store(res_out_ptr + base + cols, f.to(tl.bfloat16), mask, EVEN)
+            fs = fs + (f,)
+            ssq += f * f
+    if not HOUT:
+        rcp = tl.math.rsqrt(tl.sum(tl.sum(ssq, 1), 0) / n + eps)
+        # pass 2, chunk by chunk: the norm and its epilogues
+        for c in tl.static_range(NCH):
+            g = c * CHUNK_G + gi
+            gmask = g < groups
+            mask = gmask[:, None]
+            cols = c * CHUNK_G * 32 + cols0
+            w = ws[c].to(tl.float32)
+            yb = ((fs[c] * rcp) * (w + 1.0)).to(tl.bfloat16)
+            if OUT_BF16:
+                _store(out_ptr + base + cols, yb, mask, EVEN)
+            y = yb.to(tl.float32)
             amax = tl.maximum(tl.max(tl.abs(y), 1), AMAX_FLOOR)
-            u = (amax * (1.0 / 6.0)).to(tl.uint32, bitcast=True)
-            e = tl.minimum(((u & 0x7FFFFFFF) + 0x7FFFFF) >> 23, 0xFF)
-            mag = tl.abs(y * pow2_reciprocal(e)[:, None])
-            c = (mag > 0.25).to(tl.uint8)
-            c = tl.where(mag >= 0.75, 2, c)
-            c = tl.where(mag > 1.25, 3, c)
-            c = tl.where(mag >= 1.75, 4, c)
-            c = tl.where(mag > 2.5, 5, c)
-            c = tl.where(mag >= 3.5, 6, c)
-            c = tl.where(mag > 5.0, 7, c)
-            sign = (y.to(tl.uint32, bitcast=True) >> 31).to(tl.uint8)
-            packed = fp4_pack(c, sign)
-            pcols = gi[:, None] * 16 + tl.arange(0, 16)[None, :]
-            tl.store(q4_ptr + row * (n // 2) + pcols, packed, mask)
-            tl.store(s4_ptr + row * groups + gi, e.to(tl.uint8), gmask)
+            if MX8:
+                # fp8_groups' rule on the shared amax
+                code = ceil_pow2_code(amax * (1.0 / FP8_MAX))
+                q = tl.minimum(
+                    tl.maximum(y * pow2_reciprocal(code)[:, None], -FP8_MAX), FP8_MAX
+                ).to(FP8_TL_DTYPE)
+                _store(q8_ptr + base + cols, q, mask, EVEN)
+                if S8_W4:
+                    si = _w4_index(row, g, groups)
+                else:
+                    si = row * groups + g
+                _store_groups(s8_ptr + si, code.to(tl.uint8), gmask)
+            if MX4:
+                # per_1x32 MXFP4: e8m0 = ceil_pow2(max(amax, 1e-10) / 6), then
+                # E2M1 nearest-even of y / 2^(e - 127), saturating at 6
+                u = (amax * (1.0 / 6.0)).to(tl.uint32, bitcast=True)
+                e = tl.minimum(((u & 0x7FFFFFFF) + 0x7FFFFF) >> 23, 0xFF)
+                mag = tl.abs(y * pow2_reciprocal(e)[:, None])
+                cd = (mag > 0.25).to(tl.uint8)
+                cd = tl.where(mag >= 0.75, 2, cd)
+                cd = tl.where(mag > 1.25, 3, cd)
+                cd = tl.where(mag >= 1.75, 4, cd)
+                cd = tl.where(mag > 2.5, 5, cd)
+                cd = tl.where(mag >= 3.5, 6, cd)
+                cd = tl.where(mag > 5.0, 7, cd)
+                sign = (y.to(tl.uint32, bitcast=True) >> 31).to(tl.uint8)
+                packed = fp4_pack(cd, sign)
+                pcols = g[:, None] * 16 + tl.arange(0, 16)[None, :]
+                _store(q4_ptr + row * (n // 2) + pcols, packed, mask, EVEN)
+                _store_groups(s4_ptr + row * groups + g, e.to(tl.uint8), gmask)
+
+
+def _norm_config(flags, m, n):
+    """(groups a chunk, chunks, unmasked, warps) of a norm_mx launch: the
+    table's chunk, halved down to a power of two that divides the row (at least
+    16 groups); a row with none is one masked chunk."""
+    chunk_g, warps = next((g, w) for mm, g, w in _NORM_CFG[flags] if m <= mm)
+    groups = n // 32
+    while chunk_g >= 16 and groups % chunk_g:
+        chunk_g //= 2
+    if chunk_g < 16:
+        return triton.next_power_of_2(groups), 1, False, warps
+    return chunk_g, groups // chunk_g, True, warps
 
 
 def _bytes(t):
@@ -265,6 +363,7 @@ def norm_mx(
         raise ValueError("norm_mx: x must be [m, n], or [m, 4, n] under RED4")
     if m == 0:
         return
+    chunk_g, nch, even, warps = _norm_config(flags, m, n)
     _norm_mx_kernel[(m,)](
         x,
         s_add,
@@ -285,6 +384,8 @@ def norm_mx(
         RED4=red4,
         HOUT=bool(flags & _HOUT),
         S8_W4=bool(s8_w4),
-        BLOCK_G=triton.next_power_of_2(n // 32),
-        num_warps=_NORM_WARPS,
+        CHUNK_G=chunk_g,
+        NCH=nch,
+        EVEN=even,
+        num_warps=warps,
     )
