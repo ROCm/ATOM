@@ -1483,8 +1483,8 @@ impl PDRouter {
     /// carried over. Every failure is logged with `request_id`. Shared by the
     /// serial relay and the concurrent (late-kv) dispatch.
     ///
-    /// An NDJSON early handoff (P answered at DP dispatch and is still
-    /// prefilling) also returns its `PrefillEnd`: P's load stays reserved
+    /// An NDJSON early handoff (P answered before its prefill finished)
+    /// also returns its `PrefillEnd`: P's load stays reserved
     /// until P reports the prefill's end on line 2.
     async fn atom_prefill_kv(
         &self,
@@ -1721,8 +1721,8 @@ impl PDRouter {
         let flow_pair = Arc::clone(&placement);
         let prefill_url = prefill.url().to_string();
         let mut prefill_flow = Box::pin(async move {
-            // An early-handoff P answers at DP dispatch, so line 2 reaches D
-            // while P still prefills; its `PrefillEnd` comes back with it.
+            // Early-handoff params can reach D while P is still prefilling;
+            // the separate completion line yields its `PrefillEnd`.
             let answer = match self
                 .atom_prefill_kv(
                     prefill_post,
@@ -4305,7 +4305,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_session_worker_change_follows_the_mapped_prefill_rank() {
-        use crate::policies::{DpStickyPolicy, LoadBalancingPolicy, SelectWorkerInfo};
+        use crate::policies::{LoadBalancingPolicy, SelectWorkerInfo, SessionAffinityPolicy};
 
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
@@ -4313,7 +4313,8 @@ mod tests {
         let mut router = create_test_pd_router();
         router.backend = BackendType::Atom;
         router.atom_pd_rank_mapping_policy = AtomPdRankMappingPolicy::Idx2Idx;
-        let prefill_policy: Arc<dyn LoadBalancingPolicy> = Arc::new(DpStickyPolicy::new());
+        let prefill_policy: Arc<dyn LoadBalancingPolicy> =
+            Arc::new(SessionAffinityPolicy::dp_sticky());
         router
             .policy_registry
             .set_prefill_policy(prefill_policy.clone());
@@ -4398,14 +4399,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_a_transport_error_releases_the_session_binding() {
-        use crate::policies::{DpStickyPolicy, LoadBalancingPolicy, SelectWorkerInfo};
+        use crate::policies::{LoadBalancingPolicy, SelectWorkerInfo, SessionAffinityPolicy};
 
         let closed = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             format!("http://{}", listener.local_addr().unwrap())
         };
         let router = create_test_pd_router();
-        let decode_policy: Arc<dyn LoadBalancingPolicy> = Arc::new(DpStickyPolicy::new());
+        let decode_policy: Arc<dyn LoadBalancingPolicy> =
+            Arc::new(SessionAffinityPolicy::dp_sticky());
         router
             .policy_registry
             .set_decode_policy(decode_policy.clone());
@@ -4436,7 +4438,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_idx2idx_prefill_failure_releases_the_decode_binding() {
-        use crate::policies::{DpStickyPolicy, LoadBalancingPolicy, SelectWorkerInfo};
+        use crate::policies::{LoadBalancingPolicy, SelectWorkerInfo, SessionAffinityPolicy};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -4464,7 +4466,8 @@ mod tests {
             let mut router = create_test_pd_router();
             router.backend = BackendType::Atom;
             router.atom_pd_rank_mapping_policy = mapping;
-            let decode_policy: Arc<dyn LoadBalancingPolicy> = Arc::new(DpStickyPolicy::new());
+            let decode_policy: Arc<dyn LoadBalancingPolicy> =
+                Arc::new(SessionAffinityPolicy::dp_sticky());
             router
                 .policy_registry
                 .set_decode_policy(decode_policy.clone());

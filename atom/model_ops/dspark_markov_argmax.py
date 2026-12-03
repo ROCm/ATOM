@@ -45,6 +45,12 @@ A row that is entirely NaN attains no maximum, and stage 2 answers 0 for it
 rather than the sentinel it carries. Reachable: the warmup forward drafts
 before ``allocate_kv_cache``, reading an fp8 KV pool where ``0x7F`` is NaN.
 
+The whole block over a TP-sharded vocab is `dspark_markov_block_argmax_tp`:
+up to `MARKOV_ATOMIC_MAX_ROWS` rows it folds each position into one launch
+(the bias GEMV plus a 64-bit ``atomic_max`` of each tile's packed
+``(value, id)``, `packed_argmax`) and one all-gather of a word per row;
+above it, `dspark_markov_argmax_tp` per position. The same ids either way.
+
 CUDA-graph safety. Both launches have host-int grids derived from static
 shapes, no host sync and no ``.item()``; the ``prev_ids`` dependence is a
 data-dependent *address* inside stage 1's W1 gather, never a data-dependent
@@ -61,9 +67,17 @@ from atom.model_ops.dspark_markov_stage1 import (
     BLOCK_V,
     markov_launch_geometry,
     markov_logits_tile,
+    markov_logits_tile_of,
     publish_tile_argmax,
 )
-from atom.model_ops.tile_argmax import argmax_of_tiles
+from atom.model_ops.packed_argmax import (
+    EMPTY,
+    EMPTY_K,
+    pack_max_id,
+    ranks_best,
+    unpack_id,
+)
+from atom.model_ops.tile_argmax import argmax_lowest_id, argmax_of_tiles
 
 # The GEMV addresses base, W1 and W2 in int64 (`markov_logits_tile`), but the
 # id and output offsets are still formed in int32 before sign-extending into
@@ -398,6 +412,42 @@ def dspark_markov_argmax(
     return _launch(base_logits, prev_ids, markov_w1, markov_w2, out, 0, None)
 
 
+def dspark_markov_argmax_into(
+    base_logits: torch.Tensor,
+    prev_ids: torch.Tensor,
+    markov_w1: torch.Tensor,
+    markov_w2: torch.Tensor,
+    out: torch.Tensor,
+    embed_out: torch.Tensor,
+) -> torch.Tensor:
+    """``dspark_markov_argmax`` for a caller that owns the ``W1[prev_ids]`` rows.
+
+    ``embed_out``, ``[B, r]`` with unit stride along ``r`` (its rows may be
+    strided: a column of a ``[B, T, r]`` block), receives them instead of a
+    fresh tensor, so a block of positions needs no stack afterwards. The same
+    launches and the same ids as ``dspark_markov_argmax``. Not a custom op:
+    called from the eager draft head only.
+    """
+    check_markov_inputs(
+        "dspark_markov_argmax_into",
+        base_logits,
+        prev_ids,
+        markov_w1,
+        markov_w2,
+        out,
+    )
+    if base_logits.shape[0] == 0 or not _fused_is_supported(
+        base_logits, prev_ids, out, markov_w1, markov_w2
+    ):
+        embed_out.copy_(
+            _torch_dspark_markov_argmax(
+                base_logits, prev_ids, markov_w1, markov_w2, out
+            )
+        )
+        return embed_out
+    return _launch(base_logits, prev_ids, markov_w1, markov_w2, out, 0, None, embed_out)
+
+
 def _launch(
     base_logits,
     prev_ids,
@@ -514,3 +564,226 @@ def dspark_markov_argmax_tp(
     # each rank's (max, id) -> the id of the largest max
     argmax_gather(gathered.view(tp_group.world_size, num_rows, 2), out)
     return markov_embed
+
+
+# ---- the whole block over a TP-sharded vocab --------------------------------
+
+# Rows up to which `dspark_markov_block_argmax_tp` takes the atomic fold. The
+# fold saves a launch per position (launch-bound at small row counts) but each
+# row's packed word takes one `atomic_max` per V tile, so its edge decays with
+# rows x V tiles per rank. Rank-0 sweep, TP4 on MI355X (gfx950), V / tp = 50016
+# (391 V tiles per row), r = 256, the whole 7-position block, atomic vs
+# `dspark_markov_argmax_tp` per position: -43% up to 128 rows, -35% at 256,
+# -20% at 384, -5% at 512, a tie at about 768, within +/-5% up to 2048. So 512
+# is a TP4 gfx950 number: other TP sizes and archs take it unmeasured (fewer
+# ranks mean more tiles per row and an earlier crossover).
+MARKOV_ATOMIC_MAX_ROWS = 512
+
+
+def markov_atomic_fits(num_rows: int) -> bool:
+    """Whether a ``num_rows`` block takes the atomic fold, not the two-stage op."""
+    return num_rows <= MARKOV_ATOMIC_MAX_ROWS
+
+
+def markov_block_packed(num_draft: int, max_rows: int, device) -> torch.Tensor:
+    """The persistent ``[num_draft, min(max_rows, MARKOV_ATOMIC_MAX_ROWS)]`` int64
+    words the atomic fold of `dspark_markov_block_argmax_tp` keeps each
+    position's packed best in. Allocate it once, ahead of graph capture (a
+    captured graph holds its address); it is back at ``EMPTY`` after every
+    block, so nothing clears it in between."""
+    return torch.full(
+        (num_draft, min(max_rows, MARKOV_ATOMIC_MAX_ROWS)),
+        EMPTY,
+        dtype=torch.int64,
+        device=device,
+    )
+
+
+@triton.jit
+def _ranks_best_id(gathered_ptr, offs_row, row_mask, num_rows, W: tl.constexpr):
+    """The id of the largest packed word over the W ranks' rows ``[W, B]``."""
+    return unpack_id(ranks_best(gathered_ptr, offs_row, row_mask, num_rows, W, 1))
+
+
+@triton.jit
+def _markov_step_atomic(
+    base_ptr,  # this position's base logits, this rank's vocab shard, rows strided
+    prev_ids_ptr,  # FIRST: [B] the anchors
+    gathered_ptr,  # not FIRST: [W, B] int64, every rank's packed best of the previous position
+    prev_packed_ptr,  # not FIRST: [B] int64, this rank's packed best of the previous position (reset here)
+    out_prev_ptr,  # not FIRST: the previous position's column of the [B, T] ids
+    w1_ptr,
+    w2_ptr,
+    packed_ptr,  # [B] int64: this position's best on this rank, atomic_max (reset by the next launch)
+    num_rows,
+    vocab_size,
+    rank,
+    stride_base_row,
+    stride_prev,
+    stride_out,
+    stride_w1_vocab,
+    stride_w2_vocab,
+    vocab_offset,
+    FIRST: tl.constexpr,
+    W: tl.constexpr,
+    BLOCK_ROW: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """One block position in one launch: the previous position's cross-rank
+    winner (tile 0 also writes it into the previous column and resets this
+    rank's previous packed best), the bias GEMV of `markov_logits_tile_of`,
+    and each tile's (max, lowest id) folded into the row's packed best by
+    ``atomic_max`` in place of stage 2. The same values and tie rule, so the
+    same ids."""
+    tile = tl.program_id(0)
+    offs_row = tl.program_id(1) * BLOCK_ROW + tl.arange(0, BLOCK_ROW)
+    offs_v = tile * BLOCK_V + tl.arange(0, BLOCK_V)
+    row_mask = offs_row < num_rows
+    v_mask = offs_v < vocab_size
+    if FIRST:
+        prev = tl.load(prev_ids_ptr + offs_row * stride_prev, mask=row_mask, other=0)
+    else:
+        prev = _ranks_best_id(gathered_ptr, offs_row, row_mask, num_rows, W)
+        if tile == 0:
+            tl.store(out_prev_ptr + offs_row * stride_out, prev, mask=row_mask)
+            tl.store(
+                prev_packed_ptr + offs_row,
+                tl.full([BLOCK_ROW], EMPTY_K, tl.int64),
+                mask=row_mask,
+            )
+    vals = markov_logits_tile_of(
+        prev, base_ptr, w1_ptr, w2_ptr, base_ptr, tile, offs_row, offs_v, row_mask,
+        v_mask, rank, stride_base_row, stride_w1_vocab, 0, stride_w2_vocab,
+        vocab_offset, BLOCK_ROW, BLOCK_V, BLOCK_K, False,
+    )  # fmt: skip
+    tile_max, tile_idx = argmax_lowest_id(
+        vals, offs_v[None, :], v_mask[None, :], 2147483647
+    )
+    hit = tile_idx != 2147483647
+    packed = pack_max_id(tile_max, tile_idx + vocab_offset)
+    tl.atomic_max(packed_ptr + offs_row, packed, mask=row_mask & hit, sem="relaxed")
+
+
+@triton.jit
+def _markov_last_atomic(
+    gathered_ptr,
+    packed_ptr,
+    out_ptr,
+    num_rows,
+    stride_out,
+    W: tl.constexpr,
+    BLOCK_ROW: tl.constexpr,
+):
+    """The last position's cross-rank winner into its column; resets this rank's
+    packed best for the next block."""
+    offs_row = tl.program_id(0) * BLOCK_ROW + tl.arange(0, BLOCK_ROW)
+    row_mask = offs_row < num_rows
+    best_id = _ranks_best_id(gathered_ptr, offs_row, row_mask, num_rows, W)
+    tl.store(out_ptr + offs_row * stride_out, best_id, mask=row_mask)
+    tl.store(
+        packed_ptr + offs_row, tl.full([BLOCK_ROW], EMPTY_K, tl.int64), mask=row_mask
+    )
+
+
+def _markov_block_atomic(
+    base_logits, anchor_ids, markov_w1, markov_w2, out, vocab_start, tp_group,
+    packed, use_custom,
+):  # fmt: skip
+    """The atomic fold: one launch and one all-gather of one int64 word per row
+    per position, and one closing launch. Each position's word is reset by the
+    launch after the all-gather that read it, so ``packed`` is at ``EMPTY``
+    between blocks."""
+    num_rows, num_draft, v_local = base_logits.shape
+    assert num_draft <= packed.shape[0] and num_rows <= packed.shape[1]
+    world = tp_group.world_size
+    rank = markov_w2.shape[1]
+    geometry = markov_launch_geometry(num_rows, v_local)
+    gathered = None
+    for k in range(num_draft):
+        base_k = base_logits[:, k]
+        mine = packed[k, :num_rows]
+        _markov_step_atomic[(geometry.v_tiles, geometry.row_tiles)](
+            base_k, anchor_ids, mine if gathered is None else gathered,
+            packed[max(k - 1, 0), :num_rows], out[:, max(k - 1, 0)], markov_w1,
+            markov_w2, mine, num_rows, v_local, rank, base_k.stride(0),
+            anchor_ids.stride(0), out.stride(0), markov_w1.stride(0),
+            markov_w2.stride(0), vocab_start, FIRST=k == 0, W=world,
+            BLOCK_ROW=geometry.block_row, BLOCK_V=BLOCK_V, BLOCK_K=BLOCK_K,
+            num_warps=geometry.num_warps, num_stages=2,
+        )  # fmt: skip
+        # all_gather takes float tensors: the words cross as fp32 pairs.
+        gathered = (
+            tp_group.all_gather(
+                mine.view(torch.float32).view(num_rows, 2),
+                dim=0,
+                use_custom=use_custom,
+            )
+            .view(torch.int64)
+            .view(-1)
+        )
+        # A one-rank group's all_gather hands back its input: the next launch's
+        # tile 0 would then reset the words its other tiles still read.
+        if gathered.data_ptr() == mine.data_ptr():
+            gathered = gathered.clone()
+    block_row = min(1024, triton.next_power_of_2(num_rows))
+    _markov_last_atomic[(triton.cdiv(num_rows, block_row),)](
+        gathered, packed[num_draft - 1, :num_rows], out[:, num_draft - 1],
+        num_rows, out.stride(0), W=world, BLOCK_ROW=block_row, num_warps=1,
+    )  # fmt: skip
+
+
+def dspark_markov_block_argmax_tp(
+    base_logits: torch.Tensor,
+    anchor_ids: torch.Tensor,
+    markov_w1: torch.Tensor,
+    markov_w2: torch.Tensor,
+    out: torch.Tensor,
+    vocab_start: int,
+    tp_group,
+    packed: torch.Tensor,
+    use_custom: bool = True,
+) -> None:
+    """The greedy Markov block over a TP-sharded vocab: ``out[:, k]`` is
+    `dspark_markov_argmax_tp` of position ``k`` chained from ``anchor_ids``,
+    the same ids as the whole-vocab op.
+
+    Up to `MARKOV_ATOMIC_MAX_ROWS` rows it runs the atomic fold (one launch per
+    position, the ranks exchange one packed ``(value, id)`` word per row); above
+    it, `dspark_markov_argmax_tp` per position.
+
+    Args:
+        base_logits: [B, T, V / tp] this rank's shard of the LM head, vocab
+                     ids ``vocab_start ..``; rows may be strided, the vocab
+                     axis contiguous.
+        anchor_ids:  [B] the token each row's block starts from.
+        markov_w1, markov_w2: the whole [V, r] tables
+                     (`markov_weights_unsupported` is None for them).
+        out:         [B, T] int32 or int64, where the ids land.
+        packed:      `markov_block_packed(T, max_rows)`, kept across blocks;
+                     only the atomic fold reads it.
+
+    No ``W1[prev]`` rows come back: a confidence head needs the per-position
+    `dspark_markov_argmax_tp` with ``embed_out``, which is why DeepSeek-V4.1's
+    sharded block (its confidence head always runs) still calls that one.
+    """
+    num_rows, num_draft, _ = base_logits.shape
+    if num_rows == 0:
+        return
+    if markov_atomic_fits(num_rows):
+        _markov_block_atomic(
+            base_logits, anchor_ids, markov_w1, markov_w2, out, vocab_start,
+            tp_group, packed, use_custom,
+        )  # fmt: skip
+        return
+    for k in range(num_draft):
+        dspark_markov_argmax_tp(
+            base_logits[:, k],
+            anchor_ids if k == 0 else out[:, k - 1],
+            markov_w1,
+            markov_w2,
+            out[:, k],
+            vocab_start,
+            tp_group,
+            use_custom=use_custom,
+        )
