@@ -264,6 +264,7 @@ support_draft_model_arch_dict = {
     "DSparkMiniMaxDraftModel": "atom.models.minimax_m3.dspark.MiniMaxM3DSpark",
     "K3DSparkGQAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQA",
     "K3DSparkGQASWAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQASWA",
+    "DFlash2DraftModel": "atom.models.qwen38.dflash2.Qwen38DFlash2",
 }
 
 
@@ -434,7 +435,7 @@ class Drafter(abc.ABC):
                 context.running_tokens_are_unified = True
                 # The synthetic batch is full, so the pass's scheduled and
                 # running counts are the same number.
-                running_tokens = bs * self.draft_tokens_per_seq
+                running_tokens = bs * self.query_rows_per_seq
                 runner.running_tokens_per_dp_rank.fill(running_tokens)
                 # A captured pass warms and records inside this context, as the
                 # target's capture loop does under in_hipgraph.
@@ -479,6 +480,11 @@ class Drafter(abc.ABC):
         context and cannot ask `_propose`.
         """
         return 1
+
+    @property
+    def query_rows_per_seq(self) -> int:
+        """Model/query rows in one declared pass; equal to drafts by default."""
+        return self.draft_tokens_per_seq
 
     @abc.abstractmethod
     def _resolve_mtp_k(self) -> int:
@@ -729,7 +735,10 @@ class Drafter(abc.ABC):
         # so they are decided separately (here and in attach_to_target) rather
         # than by one method probe.
         spec = self.speculative_config
-        standalone_ckpt = spec.method == "eagle3" or spec.use_dspark_with_draft()
+        with_draft = getattr(spec, "use_block_drafter_with_draft", None)
+        if with_draft is None:
+            with_draft = spec.use_dspark_with_draft
+        standalone_ckpt = spec.method == "eagle3" or with_draft()
         return load_model(
             self.model,
             spec.model if standalone_ckpt else self.config.model,
