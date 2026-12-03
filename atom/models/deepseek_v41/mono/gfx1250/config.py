@@ -6,6 +6,11 @@ TP4, DSpark with a block of 5 (a verify of 6 rows a request), BF16 KV cache, FP8
 target rows, 40 draft rows), the 40 target layers and 3 draft stages of DeepSeek-V4.1-Flash.
 """
 
+import os
+from pathlib import Path
+
+from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as _dims
+from atom.models.deepseek_v41.mono.gfx1250.kernels import layout as _layout
 from atom.mono.runtime.deployment import common_refusals, first_refusal
 
 TP = 4
@@ -15,6 +20,67 @@ ROWS_PER_REQ = SPEC_TOKENS + 1  # a request's verify rows: the anchor and its 5 
 MAX_REQUESTS = 8
 MAX_ROWS = MAX_REQUESTS * ROWS_PER_REQ
 NL, NDR = 40, 3  # target layers, draft stages
+
+
+ARCH = "gfx1250"
+WARP = 32  # the kernels' wave32 code (lane masks, DPP row shuffles)
+_PCI = Path("/sys/bus/pci/devices")
+
+
+def _compute_partition(props, pci_root=_PCI) -> str | None:
+    """The compute partition the GPU's driver reports ("SPX" = the whole GPU one device), or None when it does not
+    say (no sysfs entry: a container without the PCI tree, or a driver without partitions)."""
+    try:
+        bdf = f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}.0"
+        return (Path(pci_root) / bdf / "current_compute_partition").read_text().strip() or None
+    except (AttributeError, OSError, ValueError, TypeError):
+        return None
+
+
+def resident_ctas(props) -> int:
+    """How many of the step's CTAs the device can hold at once: the launch is ``CTAS`` CTAs in clusters of ``CL``, one
+    CTA's dynamic LDS is at least ``RKEEP`` (the residual streams kept between the fronts: ``step.build`` adds the stage
+    scratch on top, so this count is an upper bound), and every handoff waits for all ``CTAS`` of them."""
+    lds = int(getattr(props, "shared_memory_per_multiprocessor", 0) or 0)
+    # (an LDS figure below one CTA's, or none: the runtime's per-block default or no answer, not the CU's size -- the step
+    # was laid out for one CTA a CU and launches with the CU's whole LDS, so that is what is assumed then)
+    per_cu = max(1, lds // _layout.RKEEP)
+    return (int(props.multi_processor_count) // _dims.CL) * _dims.CL * per_cu
+
+
+def device_refusal(props=None, pci_root=_PCI) -> str | None:
+    """Why the device this process runs on cannot hold the single-launch step, or None. The step is ``CTAS`` persistent
+    CTAs that wait for each other (``device.handoff``, a device-wide counter): a device that cannot keep all of them
+    resident makes every handoff run out its poll (``POLL_TICKS``) and the results are wrong, so such a device takes the
+    production path instead. ``props``: ``torch.cuda.get_device_properties`` of the current device (None: that one; no
+    GPU: no refusal here)."""
+    if props is None:
+        import torch
+
+        if not torch.cuda.is_available():
+            return None
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    arch = str(props.gcnArchName).split(":")[0]
+    if arch != ARCH:
+        return f"device arch {arch} ({ARCH} only)"
+    # a CU mask in this process's environment: the launch's 16-CTA clusters do not dispatch on a masked device (measured on
+    # g21: HSA_CU_MASK = 192 CUs hangs even a kernel with no handoff) -- a refusal of the environment, not a switch
+    mask = os.environ.get("HSA_CU_MASK", "").strip()
+    if mask:
+        return f"HSA_CU_MASK={mask} (a masked device does not dispatch the step's clusters of {_dims.CL})"
+    if getattr(props, "warp_size", WARP) != WARP:
+        return f"device warp size {props.warp_size} (the kernels are wave{WARP} code)"
+    resident = resident_ctas(props)
+    if resident < _dims.CTAS:
+        return (
+            f"device holds {resident} of the step's {_dims.CTAS} CTAs ({props.multi_processor_count} CUs, "
+            f"{int(getattr(props, 'shared_memory_per_multiprocessor', 0) or 0)} B LDS a CU, >= {_layout.RKEEP} B a CTA, "
+            f"clusters of {_dims.CL}): a device-wide handoff would wait for CTAs that cannot be resident"
+        )
+    partition = _compute_partition(props, pci_root)
+    if partition is not None and partition != "SPX":
+        return f"compute partition {partition} (the step takes the whole GPU: SPX)"
+    return None
 
 
 def config_refusal(atom_config, dims) -> str | None:
@@ -45,4 +111,6 @@ def config_refusal(atom_config, dims) -> str | None:
         (not atom_config.dspark.confidence_schedule, "DSpark confidence schedule"),
         (not atom_config.dspark.ragged, "DSpark ragged verify"),
     ]
-    return first_refusal(checks)
+    why = first_refusal(checks)
+    # the device last: the deployment's own refusals name the configuration, this one the hardware it is asked to run on
+    return why if why is not None else device_refusal()
