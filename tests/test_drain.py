@@ -18,7 +18,7 @@ from conftest import MockConfig
 from test_mixed_kv_owners import decode, partial, receive, scheduler
 
 with stubbed_aiter():
-        from atom.model_engine.engine_core import EngineCore
+    from atom.model_engine.engine_core import EngineCore
 from atom.model_engine.engine_core_mgr import CoreManager, RpcResponseRouter
 from atom.model_engine.engine_utility import (
     PAUSE_GENERATION_CMD,
@@ -27,7 +27,6 @@ from atom.model_engine.engine_utility import (
 )
 from atom.model_engine.scheduler import (
     PrefillLimits,
-    PrefillScheduler,
     ScheduledBatchOutput,
     Scheduler,
 )
@@ -422,7 +421,10 @@ def test_a_partial_refusal_resumes_only_the_engines_that_accepted():
     with pytest.raises(RuntimeError, match="cannot drain"), mgr.drained():
         pytest.fail("the body must not run")
 
-    assert sent == [DRAIN, resume_of(0, 2)]  # only the accepted engines reopen; engine 1 is sent nothing
+    assert sent == [
+        DRAIN,
+        resume_of(0, 2),
+    ]  # only the accepted engines reopen; engine 1 is sent nothing
 
 
 def test_a_drain_whose_first_send_failed_resumes_every_engine():

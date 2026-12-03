@@ -2394,7 +2394,8 @@ class CoreManager:
         ones that arrive meanwhile wait (held, not rejected) until the scope ends, on exit or
         exception. Raises ``RuntimeError`` and changes nothing when a drain is active, the
         deployment is P/D or pipeline parallel (not supported), or an engine is held (paused,
-        weights offloaded, a weight sync); ``TimeoutError`` at *timeout* (admission reopened)."""
+        weights offloaded, a weight sync); ``TimeoutError`` at *timeout* (admission reopened).
+        """
         if self._draining:
             raise RuntimeError(f"{self.label}: a drain is already active")
         if isinstance(self, DisaggCoreManager) or self.pp_size > 1 or self._pd:
