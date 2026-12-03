@@ -1031,7 +1031,10 @@ class EngineUtilityHandler:
         engine, action = self.engine, args.get("action")
         try:
             if action == "close":
-                from atom.model_engine.engine_core import DecodeEngineCore, PrefillEngineCore
+                from atom.model_engine.engine_core import (
+                    DecodeEngineCore,
+                    PrefillEngineCore,
+                )
                 from atom.model_engine.pp_engine_core import PPEngineCoreProc
 
                 if engine._is_engine_held() or isinstance(
