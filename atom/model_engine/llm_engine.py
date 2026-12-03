@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2024-2025 ATOM Project Contributors
 
+import contextlib
 import itertools
 import logging
 import time
@@ -291,10 +292,10 @@ class LLMEngine:
         For when what a graph replays has to be read again with nothing else changed
         (the runner changed what it calls, the weights were rewritten in place, an
         operator wants the graphs refreshed), and the retry of a capture that failed.
-        ``drain``: the running requests finish and new ones are held
-        (``pause_generation("wait")``) for at most *timeout* seconds; without it, what
-        is running is preempted and recomputes (a KV change does that). The prefix
-        index is dropped (the capture may zero the pool). *capture_timeout* is the
+        ``drain`` (``core_mgr.drained(timeout)``): the running requests finish and new
+        ones are held until the capture is done, for at most *timeout* seconds; without
+        it the engines must already be idle (an engine with requests in flight refuses).
+        The prefix index is dropped (the capture may zero the pool). *capture_timeout* is the
         watchdog of the capture itself, apart from the drain's: a rank that has not
         answered by then is stuck in a collective (its peer failed), and nothing in
         process can release it.
@@ -304,7 +305,7 @@ class LLMEngine:
         "capture_s", "error"}]}``. ``recaptured`` is False when an engine's status is
         not ``"ok"``: ``"degraded"`` and ``"failed"`` leave every engine of a DP group
         serving eagerly together (``atom:cudagraph_degraded_engines``), and the next
-        call, or a wake, records the graphs again. ``"wedged"`` (``restart_required``):
+        call records the graphs again. ``"wedged"`` (``restart_required``):
         the capture never ended on a rank or a peer; the hold is **not** lifted, every
         later call raises `EngineWedged`, `/health` is unhealthy
         (``atom:engine_wedged_engines``) and the process must be restarted.
@@ -323,52 +324,57 @@ class LLMEngine:
                 f"{self.recapture_blocked}"
             )
         started = time.perf_counter()
-        pause_id = self.core_mgr.pause_generation("wait", timeout) if drain else None
-        drained = time.perf_counter()
-        wedged = False
-        try:
-            # Every DP engine runs it in the same round of its loop: the capture runs
-            # the model's collectives (see `AsyncLLMEngine.wake_up`). What an engine
-            # takes beyond the capture itself: the preflight and two votes.
-            replies = self.core_mgr.broadcast_utility_command_sync(
-                RECAPTURE_CMD,
-                timeout=2 * capture_timeout + _RECAPTURE_COMMAND_MARGIN_S,
-                dp_sync=True,
-                capture_timeout=capture_timeout,
-            )
-        except TimeoutError as exc:
-            # The engines did not even answer after their own watchdogs: unknown, wedged.
-            wedged = True
-            replies = []
-            self.recapture_wedged = f"no engine answered the recapture: {exc}"
-        except BaseException:
-            if pause_id is not None:  # refused or failed to send: nothing changed
-                self.core_mgr.resume_generation(pause_id)
-            raise
-        engines = [{"engine": i, **reply["result"]} for i, reply in enumerate(replies)]
-        stuck = [e for e in engines if e["status"] == "wedged"]
-        if stuck:
-            wedged = True
-            self.recapture_wedged = "; ".join(
-                f"engine {e['engine']}: {e['error']}" for e in stuck
-            )
-        if pause_id is not None and not wedged:
-            self.core_mgr.resume_generation(pause_id)
-        elif wedged:
-            logger.error(
-                "recapture wedged the engines: the hold is not lifted, restart required"
-            )
-        blocked = [e for e in engines if e.get("restart_required")]
-        if blocked and not wedged:
-            self.recapture_blocked = "; ".join(
-                f"engine {e['engine']}: {e['error']}" for e in blocked
-            )
-        refused = [e for e in engines if e["status"] == "refused"]
-        if refused:
-            raise RuntimeError(
-                "recapture refused before anything was dropped: "
-                + "; ".join(f"engine {e['engine']}: {e['error']}" for e in refused)
-            )
+        with contextlib.ExitStack() as scope:
+            if drain:
+                # Raises (admission reopened) when the running requests do not finish in
+                # time, and when an engine cannot (held, P/D, pipeline parallelism).
+                scope.enter_context(self.core_mgr.drained(timeout))
+            drained = time.perf_counter()
+            wedged = False
+            try:
+                # Every DP engine runs it in the same round of its loop: the capture runs
+                # the model's collectives. What an engine takes beyond the capture itself:
+                # the preflight and two votes.
+                replies = self.core_mgr.broadcast_utility_command_sync(
+                    RECAPTURE_CMD,
+                    timeout=2 * capture_timeout + _RECAPTURE_COMMAND_MARGIN_S,
+                    dp_sync=True,
+                    capture_timeout=capture_timeout,
+                )
+            except TimeoutError as exc:
+                # The engines did not even answer after their own watchdogs: unknown, wedged.
+                wedged = True
+                replies = []
+                self.recapture_wedged = f"no engine answered the recapture: {exc}"
+            engines = [
+                {"engine": i, **reply["result"]} for i, reply in enumerate(replies)
+            ]
+            stuck = [e for e in engines if e["status"] == "wedged"]
+            if stuck:
+                wedged = True
+                self.recapture_wedged = "; ".join(
+                    f"engine {e['engine']}: {e['error']}" for e in stuck
+                )
+            if wedged:
+                # The engines are stuck inside the capture: leaving the scope would reopen
+                # admission on them. It is not left: the hold stays and the process is
+                # restarted.
+                # Kept, not dropped: dropping a scope closes the generator behind it.
+                self._wedged_scope = scope.pop_all()
+                logger.error(
+                    "recapture wedged the engines: the hold is not lifted, restart required"
+                )
+            blocked = [e for e in engines if e.get("restart_required")]
+            if blocked and not wedged:
+                self.recapture_blocked = "; ".join(
+                    f"engine {e['engine']}: {e['error']}" for e in blocked
+                )
+            refused = [e for e in engines if e["status"] == "refused"]
+            if refused:
+                raise RuntimeError(
+                    "recapture refused before anything was dropped: "
+                    + "; ".join(f"engine {e['engine']}: {e['error']}" for e in refused)
+                )
         return {
             "recaptured": not wedged and all(e["status"] == "ok" for e in engines),
             "drained": drain,

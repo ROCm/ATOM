@@ -2,12 +2,14 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
 import logging
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 
 from atom.model_engine.capabilities import EngineCapabilities, WorkerCapabilities
 from atom.model_engine.collective_rpc import RpcResult
 from atom.model_engine.engine_utility import (
+    PAUSE_GENERATION_CMD,
     RECEIVE_WEIGHTS_RDMA_CMD,
+    RESUME_GENERATION_CMD,
     WEIGHT_STREAM_TIMEOUT_S,
 )
 from atom.model_engine.llm_engine import LLMEngine
@@ -42,7 +44,6 @@ class AsyncLLMEngine(LLMEngine):
         )
         kwargs.setdefault("weight_sync_runner", True)
         super().__init__(model, **kwargs)
-        self._pause_id: str | None = None  # of the pause_generation in force
 
     def collective_rpc(
         self,
@@ -51,7 +52,6 @@ class AsyncLLMEngine(LLMEngine):
         args: tuple = (),
         kwargs: dict | None = None,
         barrier: bool = False,
-        dp_sync: bool = False,
     ) -> list[RpcResult]:
         """Run *method* on every model runner across all DP and TP ranks.
 
@@ -71,11 +71,9 @@ class AsyncLLMEngine(LLMEngine):
         Note this stalls the affected DP rank's scheduling for the call's
         duration, since the handler runs in the EngineCore busy loop. That is
         wanted for a weight swap; it is not free for anything else. A target
-        must not perform a cross-DP collective unless ``dp_sync=True``: engines
-        enter the handler independently, while peers may already be in the busy
-        loop's DP state all-reduce, and the two collectives would deadlock.
-        ``dp_sync=True`` runs it on every DP engine in the same round of their
-        busy loops (see `CoreManager.collective_rpc`).
+        must not perform a cross-DP collective: engines enter this handler
+        independently, while peers may already be in the busy loop's DP state
+        all-reduce, and the two collectives would deadlock.
         """
         return self.core_mgr.collective_rpc(
             method,
@@ -83,7 +81,6 @@ class AsyncLLMEngine(LLMEngine):
             kwargs=kwargs,
             barrier=barrier,
             timeout=300.0 if timeout is None else timeout,
-            dp_sync=dp_sync,
         )
 
     def get_capabilities(self, timeout: float = 60.0) -> EngineCapabilities:
@@ -109,20 +106,15 @@ class AsyncLLMEngine(LLMEngine):
         return EngineCapabilities.from_workers(config=self.config, workers=workers)
 
     @contextmanager
-    def weight_sync_session(self, pause_mode: str | None = None):
+    def weight_sync_session(self):
         """Own one atomic bucketed reload and discard it if its sender fails.
 
         The engine managers fence generation while applying the buckets. The
         final bucket commits the new weights; any exception between buckets
         explicitly discards rank-local scratch so a later reload cannot inherit
-        part of this one. ``pause_mode="wait"`` first lets the running requests
-        finish on the old weights (instead of preempting them) and holds new ones
-        until the session ends.
+        part of this one.
         """
-        with ExitStack() as stack:
-            if pause_mode is not None:
-                stack.enter_context(self.core_mgr.paused(pause_mode))
-            stack.enter_context(self.core_mgr.weight_sync_session())
+        with self.core_mgr.weight_sync_session():
             try:
                 yield
             except BaseException as exc:
@@ -165,49 +157,24 @@ class AsyncLLMEngine(LLMEngine):
             tags = ["weights", "kv_cache"]
 
         logger.info(f"AsyncLLMEngine wake_up: tags={tags}")
-        # Every DP engine resumes in the same round of its loop: the resume
-        # re-allocates the KV pool (ending in a barrier over the whole world) and
-        # records the graphs again, which runs the model's collectives across the DP
-        # engines. Left to each engine's own loop, one of them is in the DP vote
-        # waiting for peers that are already inside those collectives.
-        self.core_mgr.broadcast_utility_command_sync(
-            "resume_memory", tags=tags, dp_sync=True
-        )
+        self.core_mgr.broadcast_utility_command_sync("resume_memory", tags=tags)
         logger.info("AsyncLLMEngine wake_up: completed")
 
-    def pause_generation(self, mode: str = "keep", timeout: float = 300.0) -> str:
-        """Hold every engine until ``resume_generation`` and return the pause id; a
-        second call while paused does nothing and returns the id of the pause in force.
+    def pause_generation(self, mode: str = "keep", timeout: float = 300.0) -> None:
+        """Schedule nothing on any engine until ``resume_generation``.
 
-        ``"keep"``: schedule nothing now. What is running waits; a weight update in
-        between preempts it, and once resumed it recomputes its context on the new
-        weights; new requests queue. ``"wait"``: the running requests finish first
-        and this returns when every engine (every DP engine) is idle; new requests
-        are held, not rejected (vLLM's ``"wait"`` rejects them with
-        ``RetryableRequestError``) and queue once the engines are held. An engine
-        that cannot (a P/D instance, pipeline parallelism, held already) refuses.
+        What is running waits; a weight update in between preempts it, and once
+        resumed it recomputes its context on the new weights. Only ``"keep"``.
         """
-        if self._pause_id is None:
-            self._pause_id = self.core_mgr.pause_generation(mode, timeout)
-        return self._pause_id
+        self.core_mgr.broadcast_utility_command_sync(
+            PAUSE_GENERATION_CMD, timeout=timeout, mode=mode
+        )
 
-    def resume_generation(
-        self, pause_id: str | None = None, timeout: float = 300.0
-    ) -> bool:
-        """Let every engine schedule again after ``pause_generation``. ``pause_id``
-        names the pause to end (None: the one in force); another's is refused. Returns
-        whether a pause was ended (False: none was in force)."""
-        if (
-            pause_id is not None
-            and self._pause_id is not None
-            and pause_id != self._pause_id
-        ):
-            raise RuntimeError("generation is paused by another caller")
-        held, self._pause_id = self._pause_id, None
-        if held is None:
-            return False
-        self.core_mgr.resume_generation(held, timeout)
-        return True
+    def resume_generation(self, timeout: float = 300.0) -> None:
+        """Let every engine schedule again after ``pause_generation``."""
+        self.core_mgr.broadcast_utility_command_sync(
+            RESUME_GENERATION_CMD, timeout=timeout
+        )
 
     def receive_weights_rdma(
         self,

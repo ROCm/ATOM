@@ -1035,7 +1035,7 @@ class Scheduler:
         self.total_generation_tokens = 0
         self.total_finished_requests = 0
         self.total_preemptions = 0
-        # `pause_generation(mode="wait")`: requests that have not started stay queued.
+        # `CoreManager.drained`: requests that have not started stay queued.
         self._admission_closed = False
         self.profile_active = False
         # Cache the env flag once (env vars are fixed at process start) so the
@@ -1640,6 +1640,7 @@ class Scheduler:
                 seq.status != SequenceStatus.WAITING_FOR_REMOTE_KVS
                 or str(seq.id) not in ready
                 or len(self.running) >= self.max_num_seqs
+                or self._held_back(seq)  # a wait pause: it starts after the resume
             ):
                 self.waiting.append(seq)
                 continue
@@ -2103,12 +2104,8 @@ class Scheduler:
             and not self.deferred_free_blocks
         )
 
-    def has_running_decode(self) -> bool:
-        """Whether `running` holds anything besides partial prefills."""
-        return len(self.running) > self._partial_prefill_count
-
     def close_admission(self) -> None:
-        """Stop starting requests (``pause_generation(mode="wait")``): one that has not
+        """Stop starting requests (``CoreManager.drained``): one that has not
         started stays in ``waiting``, in order, and runs after ``open_admission``; the
         running ones, a chunked prefill under way and a preempted request that has
         produced tokens are scheduled as before, so they finish."""
@@ -2119,17 +2116,25 @@ class Scheduler:
 
     def _held_back(self, seq: Sequence) -> bool:
         """Whether ``seq`` waits for ``open_admission``: it has produced no token (an
-        aborted one is reclaimed as always)."""
+        aborted one is reclaimed as always). A remote-KV receive in flight is not held
+        back: it is already admitted (its blocks are allocated and the transfer writes
+        into them), so the wait lets it land; once it has landed it is held back like the
+        rest and starts after the resume."""
         return (
             self._admission_closed
             and seq.status != SequenceStatus.ABORTED
             and seq.num_tokens == seq.num_prompt_tokens
+            and not self._still_loading(seq)
         )
 
     def _has_waiting_work(self) -> bool:
         if not self._admission_closed:
             return bool(self.waiting)
         return any(not self._held_back(seq) for seq in self.waiting)
+
+    def has_running_decode(self) -> bool:
+        """Whether `running` holds anything besides partial prefills."""
+        return len(self.running) > self._partial_prefill_count
 
     def has_forward_work(self) -> bool:
         """Whether a scheduling pass on this rank may produce a batch now.
@@ -5262,6 +5267,9 @@ class Scheduler:
                 or not seq.block_table
                 or seq.id in self._pp_inflight_token_block
                 or not self._is_preemptable(seq)
+                or self._held_back(
+                    seq
+                )  # a drain holds it: it is not started, nor resolved here
             ):
                 continue
             index = self.waiting.index(seq)
@@ -6847,6 +6855,12 @@ class PrefillScheduler:
 
     def is_finished(self) -> bool:
         return not self.waiting and not self.running
+
+    def close_admission(self) -> None:
+        """Nothing to close: a prefill instance refuses to drain (``EngineCore.begin_drain``)."""
+
+    def open_admission(self) -> None:
+        """Nothing to reopen; ``CoreManager.drained`` reopens every engine on exit."""
 
     def has_requests(self) -> bool:
         return bool(self.waiting) or bool(self.running)

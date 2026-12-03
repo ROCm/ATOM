@@ -61,11 +61,10 @@ from atom.model_engine.dp_routing.topology import (
 )
 from atom.model_engine.engine_core_protocol import EngineCoreRequestType
 from atom.model_engine.engine_utility import (
+    DRAIN_CMD,
     FIRE_AND_FORGET_UTILITY_CMDS,
-    PAUSE_DRAINED_CMD,
     PAUSE_GENERATION_CMD,
     RECEIVE_WEIGHTS_RDMA_CMD,
-    RESUME_GENERATION_CMD,
     WEIGHT_UPDATE_UTILITY_CMDS,
     completes_weight_sync,
     kv_change,
@@ -84,8 +83,6 @@ from atom.utils import (
 
 logger = logging.getLogger("atom")
 _WEIGHT_SYNC_FINISH_TIMEOUT_S = 30.0
-# How often `pause_generation(mode="wait")` asks the engines whether they have drained.
-_DRAIN_POLL_S = 0.05
 # Only the sync that owns them sends these. A FINISH unfences every engine,
 # and a DISCARD aborts whichever sync is between its buckets.
 _WEIGHT_SYNC_OWNED_CMDS = WEIGHT_UPDATE_UTILITY_CMDS | {
@@ -372,6 +369,7 @@ class CoreManager:
         # position on a shared queue, where a late or unasked-for reply became
         # the next caller's answer.
         self._rpc_router = RpcResponseRouter()
+        self._draining = False  # inside `drained()`
         # Numbers the dp_sync commands: the engines of a DP group run them together,
         # oldest number first, whatever order they arrived in.
         self._dp_seq = itertools.count(1)
@@ -2157,65 +2155,6 @@ class CoreManager:
                 f"from DP rank {dp_rank}"
             )
 
-    def pause_generation(self, mode: str = "keep", timeout: float = 300.0) -> str:
-        """Hold every engine until `resume_generation` and return the pause id.
-
-        ``"keep"``: schedule nothing now; what runs waits. ``"wait"``: each engine's
-        scheduler stops admitting requests that have not started (they queue, and run
-        after the resume) and the running ones finish; this polls every engine until
-        all are drained, or raises ``TimeoutError`` at *timeout* with the engines
-        serving again. An engine that cannot (held already by another caller, a P/D
-        instance, pipeline parallelism) refuses; the engines this call had closed are
-        then reopened, and only those.
-        """
-        pause_id = uuid.uuid4().hex
-        deadline = time.monotonic() + timeout
-        try:
-            self.broadcast_utility_command_sync(
-                PAUSE_GENERATION_CMD, timeout=timeout, mode=mode, pause_id=pause_id
-            )
-            while mode == "wait" and not self._drained(deadline):
-                time.sleep(_DRAIN_POLL_S)
-        except Exception:
-            try:
-                self.resume_generation(pause_id)
-            except (RuntimeError, TimeoutError):  # engines of another pause refuse
-                logger.debug("%s: no engine held by pause %s", self.label, pause_id)
-            raise
-        return pause_id
-
-    def _drained(self, deadline: float) -> bool:
-        """Whether every engine reports nothing left to wait for; raises at *deadline*."""
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError(
-                f"{self.label}: the running requests did not finish in time; "
-                f"generation is not paused"
-            )
-        replies = self.broadcast_utility_command_sync(
-            PAUSE_DRAINED_CMD, timeout=remaining
-        )
-        return all(r.get("drained") for r in replies)
-
-    def resume_generation(
-        self, pause_id: str | None = None, timeout: float = 300.0
-    ) -> None:
-        """Let every engine schedule again; the engines held by another pause
-        refuse (``pause_id=None``: whatever holds them)."""
-        self.broadcast_utility_command_sync(
-            RESUME_GENERATION_CMD, timeout=timeout, pause_id=pause_id
-        )
-
-    @contextmanager
-    def paused(self, mode: str = "wait", timeout: float = 300.0):
-        """``with core_mgr.paused(): ...``: the body runs with every engine held
-        (``"wait"``: idle), and they resume after it, whatever it did."""
-        pause_id = self.pause_generation(mode, timeout)
-        try:
-            yield pause_id
-        finally:
-            self.resume_generation(pause_id)
-
     def collective_rpc(
         self,
         method: str,
@@ -2223,18 +2162,13 @@ class CoreManager:
         kwargs: dict | None = None,
         barrier: bool = False,
         timeout: float = 300.0,
-        dp_sync: bool = False,
     ) -> list[RpcResult]:
         """Run *method* on every DP engine's every TP runner.
 
-        ``dp_sync=True``: the engines of a DP group run it in the same round of
-        their busy loops, after every one of them has it, so *method* may run a
-        collective across the DP engines (a graph recording over a DP-attention
-        or expert-parallel model, a group the engines join together). Without it each
-        engine runs the call when its own loop gets to it, and such a collective
-        deadlocks against the engines' own. Calls with ``dp_sync`` are numbered here
-        and run oldest first; a call that the group finds past its deadline before
-        every engine had it fails on every engine, none having run it.
+        Each engine runs the call when its own loop gets to it, so *method* must not run a
+        collective across the DP engines (it would deadlock against the engines' own). A
+        command that must is a utility command sent with ``dp_sync``
+        (`broadcast_utility_command`).
 
         Returns replies in DP-major then TP-rank order. Every rank is
         represented: a DP engine that did not answer in time contributes one
@@ -2268,7 +2202,6 @@ class CoreManager:
                 args=tuple(args),
                 kwargs=dict(kwargs or {}),
                 barrier=bool(barrier),
-                dp_sync=bool(dp_sync),
                 timeout=engine_budget(timeout),
                 deadline=worker_deadline,
             )
@@ -2476,6 +2409,34 @@ class CoreManager:
             with self._weight_sync_lock:
                 return self._sync_weight_update(cmd, timeout, owns_sync, kwargs)
         return self._broadcast_and_wait(cmd, timeout, **kwargs)
+
+    @contextmanager
+    def drained(self, timeout: float = 300.0):
+        """Run the body with every engine drained: the running requests have finished and the
+        ones that arrive meanwhile wait (held, not rejected) until the scope ends, on exit or
+        exception. Raises ``TimeoutError`` at *timeout* (admission reopened), ``RuntimeError``
+        when a drain is active or an engine cannot (held, P/D, pipeline parallelism)."""
+        if self._draining:
+            raise RuntimeError(f"{self.label}: a drain is already active")
+        self._draining = True
+        deadline, action = time.monotonic() + timeout, "close"  # then just ask
+        try:
+            while not all(
+                r["drained"]
+                for r in self.broadcast_utility_command_sync(
+                    DRAIN_CMD, max(deadline - time.monotonic(), 0.01), action=action
+                )
+            ):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"{self.label}: the running requests did not finish"
+                    )
+                action = None
+                time.sleep(0.05)
+            yield
+        finally:
+            self._draining = False
+            self.broadcast_utility_command_sync(DRAIN_CMD, action="open")
 
     def _refuse_what_an_engine_cannot_take(self, cmd: str, in_session: bool) -> None:
         """Refuse a reload some engine's runners cannot take, before any
