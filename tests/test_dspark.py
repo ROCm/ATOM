@@ -361,7 +361,7 @@ def test_dflash2_registry_factory_and_lossless_state_are_native(monkeypatch):
     from atom.spec_decode.dspark_proposer import DSparkProposer
 
     assert support_draft_model_arch_dict["DFlash2DraftModel"].endswith(
-        ".qwen38.dflash2.Qwen38DFlash2"
+        ".qwen38.dflash2.DFlash2Model"
     )
     spec = types.SimpleNamespace(
         use_block_drafter=lambda: True,
