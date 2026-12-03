@@ -52,3 +52,19 @@ def test_recipe_records_tp4_topk32_candidate_payload_not_full_vocab():
     assert "57,344" in text
     assert "[56, 200064]" in text
     assert "22,407,168" in text
+
+
+def test_recipe_pins_complete_real_tp4_lifecycle_matrix():
+    text = _text()
+    assert "ATOM_RUN_MINIMAX_M31_DFLASH2_TP4_INTEGRATION=1" in text
+    assert 'ATOM_MINIMAX_M31_TARGET_MODEL="${TARGET_MODEL}"' in text
+    assert 'ATOM_MINIMAX_M31_DFLASH2_MODEL="${DFLASH_MODEL}"' in text
+    assert "for draft_kv in bf16 fp8" in text
+    assert "for width in 1 3 7" in text
+    assert 'for accepted in $(seq 0 "${width}") real' in text
+    assert 'ATOM_MINIMAX_M31_DFLASH2_WIDTH="${width}"' in text
+    assert 'ATOM_MINIMAX_M31_DFLASH2_DRAFT_KV_DTYPE="${draft_kv}"' in text
+    assert 'ATOM_MINIMAX_M31_DFLASH2_ACCEPTED_DRAFTS="${accepted}"' in text
+    assert "test_vllm_minimax_m31_dflash2_tp4_integration.py" in text
+    assert "deployment gate, not a measured result" in text
+    assert "vLLM owns the TP4 workers" in text
