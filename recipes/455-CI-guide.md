@@ -227,16 +227,12 @@ docker pull "$NEW_IMAGE"
 - 如果是开机或驱动加载时间相差太远（FAIL 的前两项），先告诉 user，再测 Kimi-K3。K3 recipe（`455-k3-recipe.md` 的 Host preparation）记录过：开机批次不同的 tray，遇到跨 tray 流量时会一起宕机。
 - 阈值现在是占位值：开机相差 30 min、加载相差 5 min，可以用 `BOOT_SPREAD_S`、`LOAD_SPREAD_S` 改。
 
-### 2.6 镜像检查
+### 2.6 调优表检查
 
-镜像推上去之后、开测之前，在任一节点上做两项检查。两项都不用 GPU，合计不到 1 分钟。输出存进本场目录，随第一个模型的数据一起推上去（§3.5）：
+镜像推上去之后、开测之前，在任一节点上对比上一场和本场 aiter commit 之间各模型调优行的变化。不用 GPU，只读 CSV，不到 1 分钟。输出存进本场目录，随第一个模型的数据一起推上去（§3.5）：
 
 ```bash
 cd "$CI_DIR/tools"
-# 1) 版本：镜像实际 import 的 ATOM、aiter 在 main 上，没有本地改动；mori、flydsl、torch 只打印版本
-./pins.sh "$NEW_IMAGE" main | tee "../runs/$DATE/pins.txt"
-
-# 2) 调优表：上一场到本场 aiter commit 之间，各模型调优行的变化。只读 CSV，不 clone 文件内容
 [ -d /tmp/aiter-tables ] || git clone -q --filter=blob:none --no-checkout https://github.com/ROCm/aiter.git /tmp/aiter-tables
 git -C /tmp/aiter-tables fetch -q origin main
 PREV=$(ls -d ../runs/2*/ | grep -v "/$DATE/" | tail -1)      # 上一场的目录
@@ -245,7 +241,6 @@ python3 tuned_table_diff.py /tmp/aiter-tables "$(aiter_of "$PREV/image.json")" "
   | tee "../runs/$DATE/tuned_tables.txt"
 ```
 
-- **`pins.sh` 是 FAIL**（commit 不在 main 上，或者有被修改的文件）：构建出了问题，按 §2.1 的「构建失败」处理。
 - **`tuned_table_diff.py` 报了变化**：不一定有问题，main 一直在加调优行。它按 aiter 合并和查表的规则重建两边的表，按文件列出每个模型调优行的新增、删除和改动。有下面三种情况时要写进 Findings：
   - **duplicate keys**：两个文件给了同一个形状。aiter 启动时会报错，留下 `us` 最小的那一行并改写源 CSV，所以一个模型的行可能被另一个模型的行顶掉。
   - **某个模型的文件有 removed 或 changed**：这个模型本场性能回退时，这是第一条线索（§3.7）。
@@ -405,7 +400,7 @@ CI 只负责记录。要查根因就另开任务，从 ATOM 的 `/debug-guide` �
    git status -sb | head -1                # 出现 [ahead N] 就是还没推上去
    ```
 
-- 每场第一个模型的这次提交会把本场的 `runs/<YYYYMMDD>/image.json`（§2.4），以及 `nodes.txt`（§2.5）、`pins.txt`、`tuned_tables.txt`（§2.6）一起带上去。
+- 每场第一个模型的这次提交会把本场的 `runs/<YYYYMMDD>/image.json`（§2.4），以及 `nodes.txt`（§2.5）、`tuned_tables.txt`（§2.6）一起带上去。
 - 两个节点同时追加 CSV 不会冲突：`recipes/455-CI/.gitattributes` 给 `perf.csv`、`accuracy.csv` 设了 `merge=union`，rebase 时两边新加的行都保留。其他结果文件按模型分目录，互不影响。
 - 推不上去（例如网络问题）时本地 commit 还在，可以先接着测，下一个模型上传时会一起推。不要 force push。
 - commit message 不加 `Co-Authored-By` trailer，这是 ROCm/ATOM 维护者的要求。§5.6 的提交也一样。
@@ -485,7 +480,7 @@ awk -F, -v d=<YYYY-MM-DD> '$2 == d {print $4}' perf.csv accuracy.csv | sort -u
 
      怎么读结果：
      - 超出噪声的变慢，说明回退在 GEMM 上，就从变化最大的形状去找对应的调优行或 kernel 改动；
-     - 没有变化，就往 GEMM 以外找。
+     - 两类都没有变化，只说明这两类 GEMM 没变。`shapes` 会列出这个模型不在覆盖范围里的调优文件（其他 GEMM 类和 grouped MoE），先在 `tuned_tables.txt` 里看它们有没有变化；也都没变，再往 GEMM 以外找。
 
      `summary_*.txt` 拷进 `runs/<YYYYMMDD>/<slug>/`。
 
@@ -648,11 +643,11 @@ recipes/
     ├── followups.csv      每个问题的说法：已有 PR、我们的 PR 或复现文档（§3.7）
     ├── pending_fixes.csv  已知还没合入、某个模型在等的 PR（§3.7）
     ├── .gitattributes     三个 CSV 设了 merge=union，两个节点同时提交不冲突（§3.5）
-    ├── tools/             生成图和结果的脚本、样例数据（§5.5）；镜像检查和回退定位的脚本（§2.5、§2.6、§3.7）
+    ├── tools/             生成图和结果的脚本、样例数据（§5.5）；节点核对、调优表检查和回退定位的脚本（§2.5、§2.6、§3.7）
     └── runs/<YYYYMMDD>/   一场一个目录：本场的原始结果和图
         ├── image.json     本场镜像的信息（§2.4）
         ├── nodes.txt      两个节点的开机、驱动和电压（§2.5）
-        ├── pins.txt  tuned_tables.txt   镜像检查（§2.6）
+        ├── tuned_tables.txt   调优表检查（§2.6）
         ├── findings.md    本场的发现，放进 result 的 Findings（§5）
         ├── charts/        perf-<scenario>.png、accuracy-<scenario>.png
         └── <slug>/        本场每个模型一个目录

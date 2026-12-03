@@ -143,3 +143,16 @@ def test_grouped_newly_answered_key_is_not_a_change(tmp_path):
     )
     code, out = run(old, new, "--model", "kimik3")
     assert code == 0 and "0 changed, 0 from another file, 1 newly answered" in out
+
+
+def test_family_deleted_in_new_tree_is_still_compared(tmp_path):
+    old = tree(
+        tmp_path / "o",
+        {
+            "a8_untuned_gemm.csv": "M,N,K\n",
+            "model_configs/kimik3_a8_tuned_gemm.csv": bf16([(1, 64, 64, "a", 5)]),
+        },
+    )
+    new = tree(tmp_path / "n", {})
+    code, out = run(old, new, "--model", "kimik3")
+    assert code == 1 and "== a8_tuned_gemm" in out

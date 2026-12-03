@@ -57,3 +57,23 @@ def test_load_keeps_ok_rows_only(tmp_path):
         (16, 7168, 14336, "128x128"): 200.19,
         (1, 7168, 4096, "torch.bfloat16, bias=False"): 5.78,
     }
+
+
+def test_shapes_lists_the_models_uncovered_tables(tmp_path, capsys):
+    cfg = tmp_path / "aiter" / "configs"
+    write(cfg / "bf16_untuned_gemm.csv", "M,N,K\n")
+    write(
+        cfg / "a8w8_blockscale_mxscale_bpreshuffle_untuned_gemm.csv",
+        "M,N,K,w_scale_block\n",
+    )
+    write(
+        cfg / "model_configs" / "a8w8_bpreshuffle_tuned_gemm_minimax_m3.csv",
+        "gfx,cu_num,M,N,K,us\ngfx1250,256,1,64,64,5\ngfx950,256,1,64,64,5\n",
+    )
+    out = tmp_path / "out"
+    out.mkdir()
+    kernel_ab.shapes(str(tmp_path), "minimax_m3", str(out))
+    assert (
+        "not covered: a8w8_bpreshuffle_tuned_gemm_minimax_m3.csv (1 gfx1250 rows)"
+        in capsys.readouterr().out
+    )

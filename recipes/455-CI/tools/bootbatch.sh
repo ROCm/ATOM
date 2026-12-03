@@ -13,8 +13,12 @@ set -uo pipefail
 BOOT_SPREAD_S=${BOOT_SPREAD_S:-1800}
 LOAD_SPREAD_S=${LOAD_SPREAD_S:-300}
 probe='b=$(date -d "$(uptime -s)" +%s)
-l=$(sudo -n journalctl -k -b -o short-unix --no-pager 2> /dev/null | grep "amdgpu .*initializing kernel modesetting" | cut -d" " -f1 | cut -d. -f1 |
-    awk "NR == 1 || \$1 - p > 60 {printf \"%s%s\", s, \$1; s = \",\"} {p = \$1}")
+if sudo -n journalctl -k -b -n 1 > /dev/null 2>&1; then
+  l=$(sudo -n journalctl -k -b -o short-unix --no-pager 2> /dev/null | grep "amdgpu .*initializing kernel modesetting" | cut -d" " -f1 | cut -d. -f1 |
+      awk "NR == 1 || \$1 - p > 60 {printf \"%s%s\", s, \$1; s = \",\"} {p = \$1}")
+else
+  l=unreadable
+fi
 v=$(cat /sys/bus/pci/devices/*/ualink/vpod_id 2> /dev/null | sort -u | paste -sd/)
 m=$(for x in mtype_local noretry gpu_recovery halt_if_hws_hang; do cat /sys/module/amdgpu/parameters/$x 2> /dev/null || echo -; done | paste -sd/)
 o=$(for r in $(ls -tr /opt/amd-apps/perf_*report*.log 2> /dev/null); do [ "$(stat -c %Y "$r")" -gt "$b" ] && sed -n "s/^ *Voltage offset: *\([^ ]*\).*/\1/p" "$r"; done | tail -1)
@@ -33,12 +37,13 @@ echo "tray                       boot (UTC)      amdgpu loads this boot (UTC)   
 while read -r _ h b l p v o; do
   [ -n "$h" ] || continue
   if [ "$l" = unreachable ]; then echo "  FAIL $h: cannot read it"; bad=1; continue; fi
+  if [ "$l" = unreadable ]; then echo "  FAIL $h: cannot read the kernel log (journalctl needs passwordless sudo)"; bad=1; continue; fi
   loads=$(tr , ' ' <<< "$l"); n=$(wc -w <<< "$loads")
   [ "$l" = none ] && n=0
   printf '  %-24s %s  %-30s %-25s %-5s %s\n' "$h" "$(utc "$b")" "$( [ "$n" = 0 ] && echo none || for x in $loads; do utc "$x"; done | paste -sd' ')" "$p" "$v" "$o"
   if [ "$n" != 1 ]; then echo "  FAIL $h: amdgpu loaded $n times this boot (one load per boot)"; bad=1; fi
 done <<< "$rows"
-spread() { awk -v c="$1" 'NF && $4 != "none" && $3 != "-" {split($c, a, ","); x = a[1]; if (min == "" || x < min) min = x; if (x > max) max = x} END {print max - min}' <<< "$rows"; }
+spread() { awk -v c="$1" 'NF && $4 != "none" && $4 != "unreadable" && $3 != "-" {split($c, a, ","); x = a[1]; if (min == "" || x < min) min = x; if (x > max) max = x} END {print max - min}' <<< "$rows"; }
 sb=$(awk 'NF && $3 != "-" {print $3}' <<< "$rows" | sort -n | awk 'NR == 1 {a = $1} {b = $1} END {print b - a}')
 sl=$(spread 4)
 vp=$(awk 'NF && $3 != "-" {print $6}' <<< "$rows" | sort -u | wc -l)

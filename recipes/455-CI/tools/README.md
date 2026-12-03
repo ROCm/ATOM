@@ -11,11 +11,9 @@
 | `ci455_charts.py` | 趋势图，照 ATOM benchmark dashboard 的样式 |
 | `endpoint_chart.py`、`fetch_fonts.py` | 原样取自 [LLM-Booster#246](https://github.com/wuhuikx/LLM-Booster/issues/246#issuecomment-6678717093)，提供字体和页面配色，不要改 |
 | `make_examples.py` | 用编出来的数据生成 `examples/` 和 `../../result/example.md` |
-| `pins.sh` | 镜像检查（guide §2.6）：镜像或容器实际 import 的 ATOM、aiter、mori 的 commit 和本地改动，用 GitHub compare 核对是否在 `main`（或指定分支）上 |
-| `tuned_table_diff.py` | 镜像检查（guide §2.6）：按 aiter 合并和查表的规则重建两个 aiter commit 的调优表，按文件列出调优行的增删改、重复 key 和 grouped MoE 的查表结果；不用 GPU |
+| `tuned_table_diff.py` | 调优表检查（guide §2.6）：按 aiter 合并和查表的规则重建两个 aiter commit 的调优表，按文件列出调优行的增删改、重复 key 和 grouped MoE 的查表结果；不用 GPU |
 | `bootbatch.sh` | 节点核对（guide §2.5）：各节点的开机、amdgpu 加载次数和时间、驱动模式、UALink vPOD、perf setup 报告里的 GPU 电压，不一致就 FAIL |
 | `kernel_ab.sh`、`kernel_ab.py` | 回退定位（guide §3.7）：一个模型的 GEMM 形状在两个镜像上用生产算子各跑一遍（一张卡），再跑一遍旧镜像当噪声，输出每个形状的新/旧比 |
-| `stream_order_check.py` | Kimi-K3 D 的 trace 检查（LLM-Booster #877，不在 CI 流程里）：每个 MoE 层的 router GEMM 和 routed 链在主流上、shared experts 在 side stream 上、eager step 先下发 router |
 | `test_*.py` | 测试 |
 
 ## 用法
@@ -28,14 +26,12 @@ python3 make_report.py --date 2026-11-18     # 写 ../../result/20261118-result.
 python3 -m pytest -q                         # 改了脚本先跑测试
 ```
 
-镜像检查和回退定位（guide §2.5、§2.6、§3.7）：
+节点核对、调优表检查和回退定位（guide §2.5、§2.6、§3.7）：
 
 ```bash
-./pins.sh <镜像或容器> main                                        # 退出码 1：commit 不在 main 上，或有本地改动
 python3 tuned_table_diff.py <aiter 仓库> <旧 commit> <新 commit> [--model kimik3]   # 退出码 1：选中的文件有变化，要看
 ./bootbatch.sh $(hostname) <另一个节点>                            # 退出码 1：开机、加载、驱动模式或电压不一致
 GPU=0 ./kernel_ab.sh <旧镜像> <新镜像> <模型文件名正则> <输出目录>   # 节点必须空闲；REPEAT=0 不跑噪声
-python3 stream_order_check.py <D 的 trace>.pt.trace.json.gz ...      # 退出码 1：顺序不对；kernel 改名时用 ROUTER_RX 等覆盖
 ```
 
 - `--date` 是场次日期：周六那场或周三那场。每场测完跑一次，连同历史数据重新生成。那天跑的是哪个场景，脚本从数据里看出来。

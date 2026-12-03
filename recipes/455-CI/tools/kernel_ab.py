@@ -2,13 +2,12 @@
 """Shape lists and comparison for kernel_ab.sh (455-CI guide §3.7).
 
 kernel_ab.py shapes <aiter root> <model regex> <out dir>
-    Writes <out>/shapes_<family>.csv for each family below: the untuned-key columns of every gfx1250 / cu_num 256
-    row (tuned or untuned) in aiter/configs/model_configs/ whose file name matches the regex, de-duplicated; and
-    <out>/families.txt, one "<family> <tuner command>" line per family that has shapes.
+    <out>/shapes_<family>.csv: the model's gfx1250 / cu_num 256 shapes in each family
+    below, from its model_configs files; <out>/families.txt: "<family> <tuner command>"
+    per family with shapes. Prints the model's other tuned files: not covered here.
 kernel_ab.py compare <old log> <new log> [<old repeat log>]
-    Compares two aiter `--run_config` logs (the per-shape table each tuner prints, "(<shape>) | <us> | <status>"):
-    new / old per shape, the run-to-run noise from a repeat of the old image, the summary per (N, K) and the
-    shapes that moved most.
+    new / old per shape from two `--run_config` logs, the noise from a repeat of the
+    old image, a summary per (N, K) and the shapes that moved most.
 """
 
 import collections
@@ -20,7 +19,7 @@ import re
 import statistics
 import sys
 
-# family: (untuned CSV in aiter/configs, tuner command run with --run_config and no CSV, i.e. serving's lookup)
+# family: (untuned CSV in aiter/configs, tuner command; --run_config with no CSV = serving's lookup)
 FAMILIES = {
     "a8w8_blockscale_mxscale_bpreshuffle": (
         "a8w8_blockscale_mxscale_bpreshuffle_untuned_gemm",
@@ -63,6 +62,24 @@ def shapes(root, regex, out):
         print(f"{fam}: {len(rows)} shapes")
     with open(os.path.join(out, "families.txt"), "w") as f:
         f.write("".join(x + "\n" for x in lines))
+    # the model's other tuned tables (other GEMM families, grouped MoE): not covered here
+    covered = ["tuned".join(u.rsplit("untuned", 1)) for u, _ in FAMILIES.values()]
+    for p in sorted(glob.glob(os.path.join(cfg, "model_configs", "*.csv"))):
+        b = os.path.basename(p)
+        if (
+            not rx.search(b)
+            or "untuned" in b
+            or "tuned" not in b
+            or any(c in b for c in covered)
+        ):
+            continue
+        with open(p, newline="") as f:
+            n = sum(
+                r.get("gfx") == "gfx1250" and r.get("cu_num") == "256"
+                for r in csv.DictReader(f)
+            )
+        if n:
+            print(f"not covered: {b} ({n} gfx1250 rows)")
 
 
 def load(path):
