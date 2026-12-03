@@ -930,7 +930,7 @@ class ModelRunner:
         # (`recapture_graphs`). `enforce_eager` stays what the user set.
         self.graphs_failed: str | None = None
         # What the last capture took for its graphs' pool (0: none was recorded): what
-        # `recapture_preflight` asks to be free once the old pool is returned.
+        # `_check_can_recapture` asks to be free once the old pool is returned.
         self._graph_pool_bytes = 0
         # world_size: the logical TP width, i.e. how many shards each weight is
         # cut into -- what the KV-head math below divides by.
