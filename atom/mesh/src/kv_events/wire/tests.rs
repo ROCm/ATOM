@@ -245,6 +245,35 @@ fn the_group_followed_is_named_by_the_first_full_attention_store_of_the_sources_
     assert_eq!(render(&other_size.unwrap()), "rank 0: drop blocksize");
 }
 
+/// A batch is judged as it is applied, not as it arrives. One held behind a replay was
+/// opened before the batches replayed: its removal is of the group their store names.
+/// That it clears is known as it arrives, whatever the group. A source that starts over
+/// names its group anew.
+#[test]
+fn a_batch_is_judged_as_it_is_applied() {
+    let store = r#"[1.0, [{"type": "BlockStored", "block_hashes": [11], "token_ids": [1, 2, 3, 4], "block_size": 4, "group_idx": 4, "kv_cache_spec_kind": "mla_attention"}], 0]"#;
+    let removal = r#"[2.0, [{"type": "BlockRemoved", "block_hashes": [11], "group_idx": 4}, {"type": "AllBlocksCleared"}], 0]"#;
+    let mut followed = Followed::new(4);
+    // The later batch arrives first, and is held.
+    let held = open(&encode(removal), &followed).unwrap();
+    let replayed = open(&encode(store), &followed).unwrap();
+    assert!(held.clears() && !replayed.clears());
+    // Judged as it arrived, the removal would be of no group followed.
+    let at_once = held.clone().judge(&mut Followed::new(4));
+    assert_eq!(
+        render(&at_once),
+        "rank 0: cleared; host cleared; drop group"
+    );
+    assert_eq!(render(&replayed.judge(&mut followed)), "rank 0: stored 1");
+    assert_eq!(
+        render(&held.judge(&mut followed)),
+        "rank 0: removed 1; cleared; host cleared"
+    );
+    assert_eq!(followed.group(), Some(4));
+    followed.start_over();
+    assert_eq!(followed.group(), None);
+}
+
 /// A batch written as JSON, encoded as msgpack.
 pub(crate) fn encode(batch: &str) -> Vec<u8> {
     let mut payload = Vec::new();
