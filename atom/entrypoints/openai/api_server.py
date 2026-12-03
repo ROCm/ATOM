@@ -4237,7 +4237,7 @@ def health_problem() -> str | None:
         return None
     if engine is None or not engine.core_mgr.is_healthy():
         return "Engine workers unavailable"
-    if engine.get_metrics_statistics()["wedged_engines"]:
+    if "wedged" in engine.graph_faults():
         return "Engines wedged by a recapture, restart required"
     dead = _frontend_hub.dead_workers() if _frontend_hub is not None else []
     if dead:

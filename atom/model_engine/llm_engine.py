@@ -265,6 +265,11 @@ class LLMEngine:
     def is_finished(self):
         return not self.io_processor.has_pending_requests()
 
+    def graph_faults(self) -> list[str]:
+        """What each engine's last recapture left it with, as it pushed it
+        (`EngineUtilityHandler.graphs_fault`): "failed", "blocked", "wedged" or ""."""
+        return [s.get("graphs_fault", "") for s in self.core_mgr.latest_metrics.copy().values()]
+
     def recapture(
         self,
         timeout: float = 300.0,
@@ -296,9 +301,10 @@ class LLMEngine:
         capture, or a restart is required already, and ``TimeoutError`` when the drain
         missed its deadline (nothing changed).
         """
-        if self.get_metrics_statistics()["restart_required_engines"]:
+        if {"wedged", "blocked"} & set(self.graph_faults()):
             raise RuntimeError(
-                "restart required: an earlier recapture left an engine wedged or unable to capture"
+                "restart required: an earlier recapture left an engine wedged or "
+                "unable to capture"
             )
         started = time.perf_counter()
         with contextlib.ExitStack() as scope:
@@ -609,7 +615,7 @@ class LLMEngine:
 
         kv_total = summed("kv_blocks_total")
         kv_used = summed("kv_blocks_used")
-        faults = [stats.get("graphs_fault", "") for stats in rank_stats]
+        faults = self.graph_faults()
 
         mtp_rank_stats = [
             stats.get("mtp", {})
@@ -709,7 +715,6 @@ class LLMEngine:
             "kv_blocks_indexed": summed("kv_blocks_indexed"),
             "graphs_degraded_engines": sum(bool(f) for f in faults),
             "wedged_engines": faults.count("wedged"),
-            "restart_required_engines": faults.count("wedged") + faults.count("blocked"),
             "kv_cache_usage_ratio": kv_used / kv_total if kv_total else 0.0,
             "scheduler_metrics": [
                 {
