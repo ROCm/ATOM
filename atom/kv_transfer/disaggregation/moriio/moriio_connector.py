@@ -32,6 +32,7 @@ from atom.kv_transfer.disaggregation.base import (
     KVConnectorBase,
     KVConnectorSchedulerBase,
 )
+from atom.kv_transfer.disaggregation.kv_ready import KVReadyEvents
 from atom.kv_transfer.disaggregation.moriio.fabric import (
     FabricPoolMemory,
     desc_fabric_info,
@@ -136,7 +137,7 @@ def _select_sum(view: Any, ids: Any) -> Any:
 # ===================================================================
 
 
-class MoRIIOConnector(KVConnectorBase):
+class MoRIIOConnector(KVReadyEvents, KVConnectorBase):
     """Worker-side KV cache connector for disaggregated P/D inference.
 
     Each tensor-parallel worker instantiates one ``MoRIIOConnector``.  It is
@@ -153,6 +154,14 @@ class MoRIIOConnector(KVConnectorBase):
 
     4. Tracking transfer completion and notifying the peer when done.
     5. Periodically pinging the proxy for service discovery.
+
+    No transfer touches a block while a forward queued on the GPU may still
+    write it. A producer pushes a request's blocks only once the forward that
+    finished its prefill is done (`record_kv_cache_ready`), on every producer
+    whatever the consumer's mode. A consumer starts a receive, in either
+    mode, only once the forwards queued before the step that handed it its
+    blocks are done: one of them may still write a block the scheduler has
+    just freed.
     """
 
     use_fabric = False
@@ -320,6 +329,12 @@ class MoRIIOConnector(KVConnectorBase):
         # second ask for the same transfer must not push again.
         self._write_ids: dict[int, float | None] = {}
         self._finished_writes: deque[tuple[float, int]] = deque()
+        # Producer: each finished prefill's KV-ready event, by transfer id.
+        self._init_kv_ready_events()
+        self._kv_ready_lock = threading.Lock()
+        # Consumer: each step's receives behind an event after the forwards
+        # queued before it, oldest first.
+        self._gated_recvs: deque[tuple[Any, list[tuple[ReqId, ReqMeta]]]] = deque()
 
         # Serial WRITE mode, consumer side: requests waiting on the producer's
         # report with the push deadline each one sent, and the reports the
@@ -856,9 +871,11 @@ class MoRIIOConnector(KVConnectorBase):
     def start_load_kv(self, metadata: ConnectorMetadata) -> None:
         """Start moving the KV of every pending receive request.
 
-        Called by the worker process each step. In read mode, a request whose
-        producer rank has not been handshaken yet waits on a background
-        handshake, and ``get_finished`` issues its reads.
+        Called by the worker process each step. A step's receives wait for the
+        forwards queued before it (`_gated_recvs`); ``get_finished`` starts
+        those still waiting. In read mode, a request whose producer rank has
+        not been handshaken yet waits on a background handshake, and
+        ``get_finished`` issues its reads.
         """
         if self.is_producer:
             return
@@ -868,29 +885,76 @@ class MoRIIOConnector(KVConnectorBase):
 
         self.request_id_to_transfer_id = metadata.request_id_to_transfer_id
 
-        if self.transfer_mode == "write":
-            for req_id, meta in metadata.reqs_to_recv.items():
-                self._request_write(req_id, meta)
-            return
+        if metadata.reqs_to_recv:
+            self._gated_recvs.append(
+                (self._stream_event(), list(metadata.reqs_to_recv.items()))
+            )
+        self._start_gated_recvs()
 
-        for req_id, meta in metadata.reqs_to_recv.items():
-            remote_engine_id = f"{meta.remote_host}:{meta.remote_handshake_port}"
-            meta.remote_engine_id = remote_engine_id
-            # _remote_agents is keyed by the dp-suffixed id.
-            peer = self._engine_name_with_dp(
-                remote_engine_id, int(meta.remote_dp_rank or 0)
+    @staticmethod
+    def _stream_event() -> Any:
+        """An event after the work queued so far on the current stream, which
+        the runner's forwards run on."""
+        import torch
+
+        event = torch.cuda.Event()
+        event.record(torch.cuda.current_stream())
+        return event
+
+    def _start_gated_recvs(self) -> None:
+        """Start the receives whose earlier forwards are done, oldest first."""
+        while self._gated_recvs and self._gated_recvs[0][0].query():
+            _, reqs = self._gated_recvs.popleft()
+            for req_id, meta in reqs:
+                if self.transfer_mode == "write":
+                    self._request_write(req_id, meta)
+                else:
+                    self._start_read(req_id, meta)
+
+    def _start_read(self, req_id: ReqId, meta: ReqMeta) -> None:
+        remote_engine_id = f"{meta.remote_host}:{meta.remote_handshake_port}"
+        meta.remote_engine_id = remote_engine_id
+        # _remote_agents is keyed by the dp-suffixed id.
+        peer = self._engine_name_with_dp(
+            remote_engine_id, int(meta.remote_dp_rank or 0)
+        )
+        with self._handshake_lock:
+            known = peer in self._remote_agents
+        if known:
+            self._issue_read_for_req(req_id, meta)
+            return
+        # Not waited for here: this runs on the worker's busy loop.
+        self._awaiting_handshake[req_id] = (
+            time.monotonic() + self._handshake_timeout_s,
+            meta,
+        )
+        self._initiate_background_handshake(req_id, remote_engine_id, meta)
+
+    def record_kv_cache_ready(self, req_ids: list[ReqId]) -> None:
+        """Record when this batch's final prefill chunks are written on the GPU."""
+        if not self.is_producer or not req_ids:
+            return
+        event = self._stream_event()
+        with self._kv_ready_lock:
+            self._add_kv_ready_event(
+                [int(req_id) for req_id in req_ids], event, time.monotonic()
             )
-            with self._handshake_lock:
-                known = peer in self._remote_agents
-            if known:
-                self._issue_read_for_req(req_id, meta)
-                continue
-            # Not waited for here: this runs on the worker's busy loop.
-            self._awaiting_handshake[req_id] = (
-                time.monotonic() + self._handshake_timeout_s,
-                meta,
-            )
-            self._initiate_background_handshake(req_id, remote_engine_id, meta)
+
+    def _drop_kv_ready_event(self, transfer_id: int) -> None:
+        """Forget a transfer's ready event once its source is no longer read."""
+        with self._kv_ready_lock:
+            self._kv_cache_ready_events.pop(transfer_id, None)
+
+    def _source_ready(self, transfer_id: int) -> bool:
+        """Whether the forward that finished this transfer's prefill is done.
+
+        No event means this rank has not recorded one yet: the consumer asks
+        once the head rank has returned the prefill's token, which can be
+        before another rank's runner has reached `record_kv_cache_ready`.
+        """
+        with self._kv_ready_lock:
+            event = self._kv_cache_ready_events.get(transfer_id)
+        return event is not None and event.query()
 
     def _locate_transfer_slots(self) -> None:
         """A producer's transfer slots are the top `state_transfer_slots` of its
@@ -2019,6 +2083,17 @@ class MoRIIOConnector(KVConnectorBase):
             if not ready:
                 self._finish_write(request, ok=False)
                 continue
+            if not self._source_ready(int(request["transfer_id"])):
+                if time.monotonic() - queued_at > self._write_timeout_s:
+                    logger.error(
+                        "transfer %s: this rank never recorded its prefill's "
+                        "KV as written",
+                        request["transfer_id"],
+                    )
+                    self._finish_write(request, ok=False)
+                else:
+                    waiting.append((request, queued_at))
+                continue
             if self._has_transfer_slots and not self._state_source_ready(request):
                 if time.monotonic() - queued_at > self._handshake_timeout_s:
                     logger.error(
@@ -2185,6 +2260,7 @@ class MoRIIOConnector(KVConnectorBase):
                 stats,
                 stats[0] - request.get("_accepted_at", stats[0]),
             )
+        self._drop_kv_ready_event(transfer_id)
         finished = time.monotonic()
         self._write_ids[transfer_id] = finished
         self._finished_writes.append((finished, transfer_id))
@@ -2315,6 +2391,7 @@ class MoRIIOConnector(KVConnectorBase):
                     if len(parts) < 3:
                         raise ValueError("POP_DONE_RECV missing request ID")
                     req_id = int(parts[2])
+                    self._drop_kv_ready_event(req_id)
                     with self._done_sending_lock:
                         self.done_sending.add(req_id)
                     logger.debug(
@@ -2591,7 +2668,13 @@ class MoRIIOConnector(KVConnectorBase):
             # Before done_sending is read below, so a push that finishes this
             # step releases its blocks this step.
             self._service_write_requests()
+            if self._kv_cache_ready_batches:
+                # Here too, so the events age out while prefill is idle.
+                with self._kv_ready_lock:
+                    self._drop_stale_kv_ready_events(time.monotonic())
         else:
+            if self._gated_recvs:
+                self._start_gated_recvs()
             self._issue_ready_reads()
         done_recving, failed_reads = self._pop_done_transfers()
         for req_id in failed_reads:

@@ -203,18 +203,37 @@ class ConnectorSourceTest(unittest.TestCase):
         )
 
     def test_start_load_kv_never_waits_for_a_handshake(self):
-        body = self.segment("start_load_kv")
+        body = self.segment("_start_read")
         # It runs on the worker's busy loop; get_finished issues the read.
         self.assertNotIn("_ready_requests.get", body)
         self.assertIn("self._awaiting_handshake[req_id] =", body)
         self.assertIn("self._issue_ready_reads()", self.segment("get_finished"))
 
     def test_handshake_guard_uses_the_dp_suffixed_id(self):
-        body = self.segment("start_load_kv")
+        body = self.segment("_start_read")
         # _remote_agents is keyed by the dp-suffixed id, so testing the bare
         # engine id would re-run the handshake for every request.
         self.assertIn("known = peer in self._remote_agents", body)
         self.assertNotIn("remote_engine_id in self._remote_agents", body)
+
+    def test_receives_wait_behind_the_queued_forwards_in_both_modes(self):
+        body = self.segment("start_load_kv")
+        self.assertIn("self._gated_recvs.append(", body)
+        self.assertNotIn("self._request_write(", body)
+        self.assertNotIn("self._issue_read_for_req(", body)
+        finished = self.segment("get_finished")
+        self.assertLess(
+            finished.index("self._start_gated_recvs()"),
+            finished.index("self._issue_ready_reads()"),
+        )
+
+    def test_a_read_drops_its_ready_event_when_the_consumer_is_done(self):
+        body = self.segment("_handshake_listener")
+        done = body[body.index("MoRIIOConstants.POP_DONE_RECV") :]
+        self.assertLess(
+            done.index("self._drop_kv_ready_event(req_id)"),
+            done.index("self.done_sending.add(req_id)"),
+        )
 
     def test_handshake_wait_is_bounded(self):
         body = self.segment("_issue_ready_reads")
@@ -574,6 +593,16 @@ class FakeStatus:
         return self.state
 
 
+class FakeEvent:
+    """Stands in for `torch.cuda.Event`; ``done`` is flipped by the test."""
+
+    def __init__(self, done: bool = True):
+        self.done = done
+
+    def query(self):
+        return self.done
+
+
 class WritePathTest(unittest.TestCase):
     """Serial WRITE mode, both ends, with the RDMA and ZMQ edges stubbed."""
 
@@ -666,6 +695,13 @@ class WritePathTest(unittest.TestCase):
         conn._has_transfer_slots = False
         conn._staged_sources = {}
         conn._config = types.SimpleNamespace(state_transfer_slots=0)
+        conn._init_kv_ready_events()
+        conn._kv_ready_lock = threading.Lock()
+        conn._gated_recvs = collections.deque()
+        conn._stream_event = FakeEvent
+        if producer:
+            # The runner finished the prefill of `push_request`'s transfer.
+            conn.record_kv_cache_ready([9])
 
         conn.sent = []
         conn.writes = []
@@ -1089,6 +1125,76 @@ class WritePathTest(unittest.TestCase):
         self.assertEqual(conn._pending_writes, [])
         self.assertEqual(conn.sent, [])
         self.assertEqual(conn.done_sending, set())
+
+    def serve_push(self, conn, transfer_id):
+        """Queue a WRITE_REQ for ``transfer_id`` and serve it once."""
+        conn._write_target_ready = lambda request: True
+        conn._write_blocks = lambda request, engine_id: [FakeStatus("ok")]
+        conn._write_requests.put(self.push_request(transfer_id=transfer_id))
+        conn._service_write_requests()
+
+    def test_a_read_mode_producer_pushes_once_its_prefill_is_written(self):
+        # The producer's own mode is irrelevant: the consumer picks it, so
+        # every producer records its prefills.
+        conn = self.make(producer=True)
+        conn.transfer_mode = "read"
+        self.serve_push(conn, 11)
+        self.assertEqual((len(conn._pending_writes), conn.done_sending), (1, set()))
+
+        forward = FakeEvent(done=False)
+        conn._stream_event = lambda: forward
+        conn.record_kv_cache_ready([11])
+        conn._service_write_requests()
+        self.assertEqual((len(conn._pending_writes), conn.done_sending), (1, set()))
+
+        forward.done = True
+        conn._service_write_requests()
+        self.assertEqual(conn._pending_writes, [])
+        conn._service_write_requests()
+        self.assertEqual(conn.done_sending, {11})
+        self.assertNotIn(11, conn._kv_cache_ready_events)
+
+    def test_a_push_whose_prefill_is_never_recorded_fails_after_the_timeout(self):
+        import time
+
+        conn = self.make(producer=True)
+        self.serve_push(conn, 11)
+        request, _queued = conn._pending_writes[0]
+        conn._pending_writes = [(request, time.monotonic() - 1000)]
+        with self.assertLogs("atom", "ERROR") as logs:
+            conn._service_write_requests()
+        self.assertIn("never recorded its prefill", logs.output[0])
+        self.assertEqual(conn.done_sending, {11})
+        ((frames, _host, _port),) = conn.sent
+        self.assertEqual(self.msgpack.loads(frames[1])["ok"], False)
+
+    def check_receive_waits_for_queued_forwards(self, mode):
+        import types
+
+        conn = self.make(producer=False)
+        conn.transfer_mode = mode
+        started = []
+        conn._request_write = lambda req_id, meta: started.append(req_id)
+        conn._start_read = lambda req_id, meta: started.append(req_id)
+        forwards = FakeEvent(done=False)
+        conn._stream_event = lambda: forwards
+        conn.start_load_kv(
+            types.SimpleNamespace(
+                reqs_to_recv={"r1": self.recv_meta([4], [10])},
+                request_id_to_transfer_id={"r1": 1},
+            )
+        )
+        conn._start_gated_recvs()
+        self.assertEqual(started, [])
+        forwards.done = True
+        conn._start_gated_recvs()
+        self.assertEqual(started, ["r1"])
+        self.assertEqual(len(conn._gated_recvs), 0)
+
+    def test_a_consumer_receives_only_after_the_forwards_queued_before(self):
+        for mode in ("write", "read"):
+            with self.subTest(mode=mode):
+                self.check_receive_waits_for_queued_forwards(mode)
 
     def test_a_push_waits_for_the_handshake_but_not_forever(self):
         import time
