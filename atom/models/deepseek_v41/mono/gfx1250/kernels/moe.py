@@ -1603,30 +1603,31 @@ def uni_find(ms, pcs, ui, l):
     return csel + popc(ballot(hit) - 1)
 
 
+@ASTRewriter.transform
 def uni_pick(c, e, pid, TR):
-    """(udir) expert e's picks (ballots over the pick chunks, pick order = moe_union's sorted list): its count n and
-    lane token slot tl's pick (the tl-th; slots tl >= n: the first, as the list's padding read), scalar."""
+    """(udir) expert e's picks (pick order = moe_union's sorted list): its count n and lane token slot tl's pick (the tl-th;
+    slots tl >= n: the first, as the list's padding read), scalar. (upc) each matching lane writes its pick index at its
+    rank among the matches (mbcnt of the ballot) into a per-wave LDS scratch (O_RED8 + 128 w, the UG's amax words, free
+    until the K loop ends), and lane tl reads word tl: one LDS round trip instead of a lowest-set-bit loop."""
     l, NP = c["l"], c["NP"]
     tl = l % 16
+    scr = c["sm"] + O_RED8 + c["w"] * 128
     mm = [ballot((pid[k] == e) & (l + 32 * k < NP)) for k in range(len(pid))]
     n = I32(0)
     for m in mm:
         n = n + popc(m)
-    pk = I32(0)
-    p0 = I32(0)
-    for j in range_constexpr(min(TR, MAXTOK)):   # (an expert has <= TR picks: one a row)
-        pj = I32(0)
-        if len(mm) == 1:
-            pj = popc((mm[0] & (I32(0) - mm[0])) - 1)
-            mm = [mm[0] & (mm[0] - 1)]
-        else:
-            a0 = mm[0] != 0
-            pj = a0.select(popc((mm[0] & (I32(0) - mm[0])) - 1), 32 + popc((mm[1] & (I32(0) - mm[1])) - 1))
-            mm = [a0.select(mm[0] & (mm[0] - 1), mm[0]), a0.select(mm[1], mm[1] & (mm[1] - 1))]
-        if j == 0:
-            p0 = pj
-        pk = (tl == j).select(pj, pk)
-    return fx.min(n, I32(MAXTOK)), (tl < n).select(pk, p0)
+    base = I32(0)
+    for k in range_constexpr(len(pid)):
+        mt = (pid[k] == e) & (l + 32 * k < NP)
+        rk = base + mbcnt(mm[k])
+        if mt & (rk < I32(16)):
+            hx.lstore(scr + rk * 4, l + 32 * k)
+        base = base + popc(mm[k])
+    llvm.inline_asm(None, [], "s_wait_dscnt 0x0", "~{memory}", has_side_effects=True)
+    p0 = (n > 0).select(hx.lload(scr, I32), I32(0))
+    pk = hx.lload(scr + tl * 4, I32)
+    pk = (tl < n).select(pk, p0)
+    return fx.min(n, I32(MAXTOK)), pk
 
 
 def uni_pos(c, e, p):
