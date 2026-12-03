@@ -180,6 +180,39 @@ def _element_offsets(tensors, base) -> torch.Tensor:
     return torch.tensor(offs, dtype=torch.int64, device=base.device)
 
 
+def layer_mismatch(attns):
+    """The first quantity the stacked write takes from layer 0 that another layer of
+    ``attns`` holds otherwise, as a message; None where every layer matches."""
+
+    def geometry(a):
+        rope = a.rotary_emb
+        return {
+            "q_size": a.q_size,
+            "kv_size": a.kv_size,
+            "head_dim": a.head_dim,
+            "num_kv_heads": a.num_kv_heads,
+            "qkv weight shape": tuple(a.qkv_proj.weight.shape),
+            "k_norm eps": a.k_norm.variance_epsilon,
+            "rotary_dim": rope.rotary_dim,
+            "rotary head_size": rope.head_size,
+            "rotary is_neox_style": getattr(rope, "is_neox_style", True),
+        }
+
+    rope0 = attns[0].rotary_emb
+    want = geometry(attns[0])
+    for i, attn in enumerate(attns[1:], 1):
+        for name, got in geometry(attn).items():
+            if got != want[name]:
+                return f"layer {i}'s {name} {got} is not layer 0's {want[name]}"
+        rope = attn.rotary_emb
+        if rope is not rope0 and not (
+            torch.equal(rope.cos_cache, rope0.cos_cache)
+            and torch.equal(rope.sin_cache, rope0.sin_cache)
+        ):
+            return f"layer {i}'s RoPE cos/sin cache is not layer 0's"
+    return None
+
+
 class CtxKvWriter:
     """k_norm, RoPE and the fp8 SHUFFLE cache write of every layer's context K/V, in one
     launch; ``caches`` are each layer's page-16 ``(k, v, k_scale, v_scale)`` views."""

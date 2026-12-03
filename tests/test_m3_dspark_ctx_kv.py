@@ -17,6 +17,7 @@ from atom.model_ops.minimax_m3.dspark_ctx_kv import (
     CTX_KV_ROW_PAD,
     _element_offsets,
     ctx_kv_gemm,
+    layer_mismatch,
     stack_kv_rows,
 )
 
@@ -62,6 +63,53 @@ def test_stacked_rows_are_each_layers_kv_rows_then_padding():
         assert torch.equal(s[rows].view(torch.uint8), scales[i][q:].view(torch.uint8))
     assert not w[LAYERS * kv :].view(torch.uint8).any()
     assert (s[LAYERS * kv :].view(torch.uint8) == 127).all()
+
+
+def _attn(rope, eps=1e-6, kv_heads=KV_HEADS):
+    norm = types.SimpleNamespace(variance_epsilon=eps)
+    weight = torch.empty(Q_SIZE + 2 * kv_heads * HEAD_DIM, HIDDEN)
+    return types.SimpleNamespace(
+        q_size=Q_SIZE,
+        kv_size=kv_heads * HEAD_DIM,
+        head_dim=HEAD_DIM,
+        num_kv_heads=kv_heads,
+        qkv_proj=types.SimpleNamespace(weight=weight),
+        k_norm=norm,
+        rotary_emb=rope,
+    )
+
+
+def _rope(rotary_dim=64, base=1e7):
+    inv = 1.0 / base ** (torch.arange(0, rotary_dim, 2) / rotary_dim)
+    freqs = torch.outer(torch.arange(16.0), inv)
+    return types.SimpleNamespace(
+        rotary_dim=rotary_dim,
+        head_size=HEAD_DIM,
+        is_neox_style=True,
+        cos_cache=freqs.cos(),
+        sin_cache=freqs.sin(),
+    )
+
+
+@pytest.mark.parametrize(
+    "other, names",
+    [
+        (lambda rope: _attn(rope, eps=1e-5), "k_norm eps"),
+        (lambda rope: _attn(rope, kv_heads=KV_HEADS // 2), "kv_size"),
+        (lambda rope: _attn(_rope(rotary_dim=32)), "rotary_dim"),
+        (lambda rope: _attn(_rope(base=1e4)), "RoPE cos/sin cache"),
+    ],
+    ids=["eps", "kv_size", "rotary_dim", "rope_cache"],
+)
+def test_a_layer_unlike_layer_0_is_written_layer_by_layer(other, names):
+    """The writer and the stacked rows take layer 0's eps, RoPE and sizes for every
+    layer; `_build_fused_ctx_kv` writes layer by layer on any message here."""
+    rope = _rope()
+    same = [_attn(rope) for _ in range(LAYERS)]
+    assert layer_mismatch(same) is None
+    assert layer_mismatch(same[:1] + [_attn(_rope())] + same[2:]) is None
+    msg = layer_mismatch(same[:3] + [other(rope)] + same[4:])
+    assert msg is not None and msg.startswith(f"layer 3's {names}")
 
 
 gfx950 = pytest.mark.skipif(

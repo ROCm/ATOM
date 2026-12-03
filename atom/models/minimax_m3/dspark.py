@@ -78,6 +78,7 @@ from atom.model_ops.linear import QKVParallelLinear, ReplicatedLinear, RowParall
 from atom.model_ops.minimax_m3.dspark_ctx_kv import (
     CtxKvWriter,
     ctx_kv_gemm,
+    layer_mismatch,
     stack_kv_rows,
 )
 from atom.model_ops.minimax_m3.sparse_attn import (
@@ -550,6 +551,11 @@ class MiniMaxM3DSpark(DSparkDraftModel):
                 or not getattr(weight, "is_shuffled", False)
             ):
                 return None
+        mismatch = layer_mismatch(attns)
+        if mismatch is not None:
+            # The writer and the stacked rows take layer 0's geometry, eps and RoPE.
+            logger.warning(f"DSpark context K/V written layer by layer: {mismatch}")
+            return None
         try:
             writer = CtxKvWriter(
                 [a._bound_cache() for a in attns],
