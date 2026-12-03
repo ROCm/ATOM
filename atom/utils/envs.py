@@ -1205,6 +1205,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # same aiter fused_qk_rmsnorm_group_quant launch (the routed experts take
     # the bf16 row). Same bytes as the gate_up's own quant. Opt-in for A/B.
     "ATOM_M3_TP1_NORM_MXFP8": lambda: _flag_env("ATOM_M3_TP1_NORM_MXFP8"),
+    # MiniMax-M3 EP decode at TP 1 (DP attention) on gfx1250, with the one-launch
+    # EP combine tail and an MXFP8 next input norm: a MoE layer's combine tail runs
+    # in the next layer's input-norm launch (residual add + Gemma RMSNorm + MXFP8,
+    # mono/gfx1250/ep_combine_tail.ep_tail_input_norm) instead of two launches.
+    # The residual is the same bytes; the norm's square sum is summed in another
+    # order (rare one-step E4M3 / E8M0 differences). Opt-in for A/B.
+    "ATOM_MINIMAX_M3_EP_TAIL_NORM": lambda: _flag_env("ATOM_MINIMAX_M3_EP_TAIL_NORM"),
     # DSpark block sampling: replace the Markov head's
     #   bias = W1[x] @ W2.float().t() ; argmax(base_logits + bias)
     # with one fused Triton kernel (atom/model_ops/dspark_markov_argmax.py).
