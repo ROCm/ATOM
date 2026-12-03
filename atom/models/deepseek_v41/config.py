@@ -425,19 +425,41 @@ def validate_runtime_config(config):
             # `lmcache_mp` checkpoints STATE through the backend's PAGE-backed
             # copies; Mooncake P/D moves whole PAGE units plus the request's one
             # STATE slot (`get_kv_transfer_tensors`), and the Mooncake Store
-            # restores PAGE bytes and rebuilds the state by replay. MoRI-IO and
-            # in-process offload read SLOT codecs this runtime does not publish.
+            # restores PAGE bytes and rebuilds the state by replay. MoRI-IO over
+            # RDMA and in-process offload read SLOT codecs this runtime does not
+            # publish.
             # P/D with CPU offload composes one Mooncake leg and one offload tier.
             # A shared UMBP L1 pool (`umbp_pool`) moves PAGEs and replays STATE,
             # like the Store; it provides the pool, so it stands alone.
+            # MoRIIO with `moriio_backend` fabric moves the PAGE units and the
+            # STATE slot in one batch, like Mooncake; it also provides the pool.
             (
-                "KV transfer other than lmcache_mp, mooncake_store, mooncake or "
-                "umbp_pool (multi: mooncake plus one offload tier)"
+                "KV transfer other than lmcache_mp, mooncake_store, mooncake, "
+                "umbp_pool or moriio with moriio_backend fabric (multi: "
+                "mooncake plus one offload tier)"
             ),
             names is None
             or any(
-                name not in ("lmcache_mp", "mooncake", "mooncake_store", "umbp_pool")
+                name
+                not in (
+                    "lmcache_mp",
+                    "mooncake",
+                    "mooncake_store",
+                    "umbp_pool",
+                    "moriio",
+                )
                 for name in names
+            )
+            or any(
+                name == "moriio"
+                and (
+                    is_multi
+                    or str(
+                        leaf.kv_transfer_config.get("moriio_backend", "rdma")
+                    ).lower()
+                    != "fabric"
+                )
+                for name, leaf in leaves or ()
             )
             or (
                 is_multi
@@ -450,9 +472,9 @@ def validate_runtime_config(config):
             # detection (`kv_config_has_producer`) reads only an explicit one:
             # an implicit producer would keep deferred output and decode T0
             # into the slot before handing it over.
-            "Mooncake P/D without an explicit kv_role",
+            "Mooncake or MoRIIO P/D without an explicit kv_role",
             any(
-                name == "mooncake"
+                name in ("mooncake", "moriio")
                 and leaf.kv_transfer_config.get("kv_role")
                 not in ("kv_producer", "kv_consumer")
                 for name, leaf in leaves or ()
