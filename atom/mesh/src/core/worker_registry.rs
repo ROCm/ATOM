@@ -227,9 +227,8 @@ impl WorkerRegistry {
         self.hash_rings.get(model_id).map(|r| Arc::clone(&r))
     }
 
-    /// Take a worker out of the model, type and connection mode indexes.
-    fn drop_from_indexes(&self, worker_id: &WorkerId, worker: &Arc<dyn Worker>) {
-        // Copy-on-write: a new snapshot without the worker
+    /// Take a worker out of its model's index: a new snapshot without it (copy-on-write).
+    fn drop_from_model_index(&self, worker: &Arc<dyn Worker>) {
         let model_id = worker.model_id().to_string();
         if let Some(mut entry) = self.model_index.get_mut(&model_id) {
             let new_workers: Vec<Arc<dyn Worker>> = entry
@@ -240,7 +239,10 @@ impl WorkerRegistry {
             *entry = Arc::from(new_workers.into_boxed_slice());
         }
         self.rebuild_hash_ring(&model_id);
+    }
 
+    /// Take a worker's id out of the type and connection mode indexes.
+    fn drop_from_id_indexes(&self, worker_id: &WorkerId, worker: &Arc<dyn Worker>) {
         if let Some(mut type_workers) = self.type_workers.get_mut(worker.worker_type()) {
             type_workers.retain(|id| id != worker_id);
         }
@@ -258,25 +260,33 @@ impl WorkerRegistry {
             WorkerId::new()
         };
 
-        // Store worker. A worker already stored under this id (a re-registration at the
-        // same URL, as a property update does) leaves the indexes first, so each of them
-        // holds the URL once, and holds the copy that is health-checked.
-        if let Some(previous) = self.workers.insert(worker_id.clone(), worker.clone()) {
-            self.drop_from_indexes(&worker_id, &previous);
-        }
+        // Store worker. One already stored under this id is a re-registration at the
+        // same URL (a property update does that): the indexes below then replace its
+        // copy instead of adding one, so each holds the URL once.
+        let previous = self.workers.insert(worker_id.clone(), worker.clone());
 
         // Update URL mapping
         self.url_to_id
             .insert(worker.url().to_string(), worker_id.clone());
 
-        // Update model index for O(1) lookups using copy-on-write
-        // This creates a new immutable snapshot with the added worker
+        // A re-registration under another model leaves the old model's index.
         let model_id = worker.model_id().to_string();
+        if let Some(previous) = previous.as_ref().filter(|p| p.model_id() != model_id) {
+            self.drop_from_model_index(previous);
+        }
+
+        // Update model index for O(1) lookups using copy-on-write: one new immutable
+        // snapshot with the worker in place of the copy registered at its URL, if any.
+        // A reader sees the old snapshot or the new one, never the pool without the
+        // worker (a decode engine kept as one worker can be the whole pool).
         self.model_index
             .entry(model_id.clone())
             .and_modify(|existing| {
-                // Create new snapshot with the additional worker
-                let mut new_workers: Vec<Arc<dyn Worker>> = existing.iter().cloned().collect();
+                let mut new_workers: Vec<Arc<dyn Worker>> = existing
+                    .iter()
+                    .filter(|w| w.url() != worker.url())
+                    .cloned()
+                    .collect();
                 new_workers.push(worker.clone());
                 *existing = Arc::from(new_workers.into_boxed_slice());
             })
@@ -285,17 +295,31 @@ impl WorkerRegistry {
         // Rebuild hash ring for this model
         self.rebuild_hash_ring(&model_id);
 
-        // Update type index (clone needed for DashMap key ownership)
-        self.type_workers
+        // Update the type and connection mode indexes. They hold ids, and the id is
+        // kept: a re-registration only moves it when the type or the mode changed.
+        if let Some(previous) = previous.as_ref().filter(|p| {
+            p.worker_type() != worker.worker_type()
+                || p.connection_mode() != worker.connection_mode()
+        }) {
+            self.drop_from_id_indexes(&worker_id, previous);
+        }
+        // (clones needed for DashMap key ownership)
+        let mut type_workers = self
+            .type_workers
             .entry(worker.worker_type().clone())
-            .or_default()
-            .push(worker_id.clone());
-
-        // Update connection mode index (clone needed for DashMap key ownership)
-        self.connection_workers
+            .or_default();
+        if !type_workers.contains(&worker_id) {
+            type_workers.push(worker_id.clone());
+        }
+        drop(type_workers);
+        let mut conn_workers = self
+            .connection_workers
             .entry(worker.connection_mode().clone())
-            .or_default()
-            .push(worker_id.clone());
+            .or_default();
+        if !conn_workers.contains(&worker_id) {
+            conn_workers.push(worker_id.clone());
+        }
+        drop(conn_workers);
 
         worker_id
     }
@@ -324,7 +348,8 @@ impl WorkerRegistry {
 
             // Remove from the model index (and its hash ring), the type index and the
             // connection mode index
-            self.drop_from_indexes(worker_id, &worker);
+            self.drop_from_model_index(&worker);
+            self.drop_from_id_indexes(worker_id, &worker);
 
             worker.set_healthy(false);
             MeshMetrics::remove_worker_metrics(worker.url());
@@ -1143,6 +1168,33 @@ mod tests {
         assert_eq!(registry.len(), 1);
     }
 
+    /// A worker that is its whole pool stays in the model index while it is registered
+    /// again: a reader never sees the pool empty.
+    #[test]
+    fn test_registry_reregister_never_empties_the_model_index() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(make_worker("http://d:8000", WorkerType::Decode, "m"));
+        let done = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let (registry, done) = (registry.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut empty = 0usize;
+                while !done.load(Ordering::Relaxed) {
+                    empty += usize::from(registry.get_by_model("m").len() != 1);
+                }
+                empty
+            })
+        };
+        for _ in 0..20_000 {
+            registry.register(make_worker("http://d:8000", WorkerType::Decode, "m"));
+        }
+        done.store(true, Ordering::Relaxed);
+        assert_eq!(reader.join().unwrap(), 0);
+        assert_eq!(registry.get_by_type(&WorkerType::Decode).len(), 1);
+    }
+
     /// A property update re-registers a worker at its URL: every index then holds the new
     /// copy alone, also when the model or the type changed with it.
     #[test]
@@ -1156,6 +1208,14 @@ mod tests {
         let by_model = registry.get_by_model("m");
         assert_eq!(by_model.len(), 2);
         assert!(by_model.iter().any(|w| Arc::ptr_eq(w, &updated)));
+        // The new copy takes the old one's place in a single snapshot.
+        assert_eq!(
+            by_model
+                .iter()
+                .filter(|w| w.url() == "http://w1:8000@0")
+                .count(),
+            1
+        );
         assert_eq!(registry.get_by_type(&WorkerType::Decode).len(), 2);
         assert_eq!(registry.get_by_connection(&ConnectionMode::Http).len(), 2);
 

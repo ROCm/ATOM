@@ -658,18 +658,15 @@ impl RouterConfig {
             return None;
         }
         // The pools the mode starts workers in: encode only with encode workers.
+        let prefill = WorkerType::Prefill {
+            bootstrap_port: None,
+        };
         let pools: &[WorkerType] = match &self.mode {
             RoutingMode::Regular { .. } => &[WorkerType::Regular],
-            RoutingMode::PrefillDecode { encode, .. } => {
-                let pd: &[WorkerType] = &[
-                    WorkerType::Prefill {
-                        bootstrap_port: None,
-                    },
-                    WorkerType::Decode,
-                    WorkerType::Encode,
-                ];
-                &pd[..if encode.urls.is_empty() { 2 } else { 3 }]
+            RoutingMode::PrefillDecode { encode, .. } if encode.urls.is_empty() => {
+                &[prefill, WorkerType::Decode]
             }
+            RoutingMode::PrefillDecode { .. } => &[prefill, WorkerType::Decode, WorkerType::Encode],
         };
         (!pools.iter().any(|pool| self.addresses_dp_ranks(pool))).then(|| {
             format!(

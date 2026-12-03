@@ -282,7 +282,6 @@ pub struct CliArgs {
     #[arg(
         long,
         value_delimiter = ',',
-        value_parser = ["regular", "prefill", "decode", "encode"],
         requires = "dp_aware",
         help_heading = "Routing Policy"
     )]
@@ -841,7 +840,12 @@ mod tests {
         };
         let pools = |args: &[&str]| parse(args).unwrap().unwrap().dp_aware_pools;
         assert!(parse(&["atomesh", "--dp-aware-pools", "prefill"]).is_err());
-        assert!(parse(&["atomesh", "--dp-aware", "--dp-aware-pools", "ranks"]).is_err());
+        // An unknown pool name is the validator's to reject (one list of names).
+        assert!(
+            parse(&["atomesh", "--dp-aware", "--dp-aware-pools", "ranks"])
+                .unwrap()
+                .is_err()
+        );
         assert!(pools(&["atomesh", "--dp-aware"]).is_empty());
         assert!(CliArgs::default().dp_aware_pools.is_empty());
         assert_eq!(
