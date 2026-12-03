@@ -244,6 +244,8 @@ def init_balance_router_logits(
 
 
 _AFTER_ROUTER_TLS = threading.local()
+# the fused router's first launch, logged once a process (it runs inside a custom op, at capture)
+_FUSED_ROUTER_LOGGED: set = set()
 
 
 @contextlib.contextmanager
@@ -5520,8 +5522,11 @@ class FusedMoE(torch.nn.Module):
         """Whether `forward_fused_router` may replace `gate` + `forward` here:
         an unquantized [E, K] bf16 router feeding a plain biased-sigmoid top-k
         (aiter `topk_gating`, no group, custom or fused-shared routing, no fake
-        EPLB) and the local MXFP4 experts (DP 1, no SP mega MoE, TP-only).
-        The kernel's own shape gate (`router_split_k`) is asked per call."""
+        EPLB) and MXFP4 experts. Any DP size: every path routes the rows of the
+        rank that owns them before any gather or EP dispatch (`forward_impl`,
+        `forward_impl_graph`), so the fused router's top-k stands in for
+        `select_experts` there. The SP mega MoE and the kernel's own shape gate
+        (`router_split_k`) are asked per call."""
         if _flydsl_moe_router_topk is None:
             return False
         method = self.quant_method
@@ -5545,7 +5550,6 @@ class FusedMoE(torch.nn.Module):
                     and self.e_score_correction_bias.numel() == 128
                 )
             )
-            and self.dp_size == 1
         )
 
     def forward_fused_router(
@@ -5581,7 +5585,6 @@ class FusedMoE(torch.nn.Module):
         if (
             rows > 0
             and self.sp_mega_moe is None
-            and get_dp_group().world_size == 1
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.stride(1) == 1
             and hidden_states.stride(0) % 8 == 0
@@ -5602,9 +5605,14 @@ class FusedMoE(torch.nn.Module):
         # as token-major MX rows, and the MXFP4 experts' decode GEMM1 gathers
         # them in place of the A1 route/quant launch (aiter decides per batch:
         # no buffers where it would not take them).
+        # The router-written rows and the per-group expert counts feed the local
+        # MXFP4 experts' A1 route / quant of these very rows; under DP > 1 the
+        # experts run gathered or EP-dispatched rows (`forward_impl_graph`).
+        local_experts = get_dp_group().world_size == 1
         quant_rows = None
         if (
-            envs.ATOM_MINIMAX_M3_MOE_ROUTER_QUANT
+            local_experts
+            and envs.ATOM_MINIMAX_M3_MOE_ROUTER_QUANT
             and _router_quant_rows_buffers is not None
             and mxfp8_copy_out is None
         ):
@@ -5621,7 +5629,9 @@ class FusedMoE(torch.nn.Module):
                 dtype=torch.int32,
                 device=hidden_states.device,
             )
-            if envs.ATOM_MINIMAX_M3_MOE_FRONT_COUNTS and quant_rows is None
+            if local_experts
+            and envs.ATOM_MINIMAX_M3_MOE_FRONT_COUNTS
+            and quant_rows is None
             else None
         )
         routing = _flydsl_moe_router_topk(
@@ -5643,6 +5653,14 @@ class FusedMoE(torch.nn.Module):
                 else {}
             ),
         )
+        if not _FUSED_ROUTER_LOGGED:
+            _FUSED_ROUTER_LOGGED.add(True)
+            logger.info(
+                "FusedMoE: the router GEMM and top-k run as one launch "
+                "(flydsl_moe_router_topk; first at %d rows, DP %d)",
+                rows,
+                get_dp_group().world_size,
+            )
         # ATOM_MINIMAX_M3_MOE_ROUTED_FIRST: the caller's launches that follow the router
         # (moe_after_router_hook), captured after it
         _run_after_router_hook()
@@ -5791,8 +5809,13 @@ class FusedMoE(torch.nn.Module):
         return output
 
     def forward_impl_graph(
-        self, hidden_states: torch.Tensor, router_logits: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor | None,
+        routing: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
+        """`routing`: this rank's `(topk_weights, topk_ids)` already computed (the
+        fused router), in place of `select_experts` on `router_logits`."""
         # There are three mode
         # 1. Pure DP mode: only DP is used
         # 2. DP attention + EP mori Moe
@@ -5810,9 +5833,12 @@ class FusedMoE(torch.nn.Module):
         # Routed on the rank that owns the rows, before any gather: each rank's
         # routing masks its own pad rows, and the gather then moves top-k
         # weights and ids rather than router logits.
-        topk_weights, topk_ids = self.quant_method.select_experts(
-            self, hidden_states, router_logits
-        )
+        if routing is not None:
+            topk_weights, topk_ids = routing
+        else:
+            topk_weights, topk_ids = self.quant_method.select_experts(
+                self, hidden_states, router_logits
+            )
         x_scale = None
         if use_dp_gather_scatter:
             ctx = get_forward_context()
@@ -5893,9 +5919,9 @@ class FusedMoE(torch.nn.Module):
         `routed_rows_wire`), e.g. the MXFP4 A1 a sequence-parallel AR's owners
         wrote (ATOM_M3_SP_MOE_FRONT=2); the experts skip their own quant."""
         assert self.quant_method is not None
-        assert routing is None or (
-            self.sp_mega_moe is None and get_dp_group().world_size == 1
-        ), "precomputed routing takes the local (DP 1, no SP mega) path only"
+        assert (
+            routing is None or self.sp_mega_moe is None
+        ), "precomputed routing does not take the SP mega MoE path"
         assert x_scale is None or (
             routing is not None
             and mxfp8_copy_out is None
@@ -5912,7 +5938,7 @@ class FusedMoE(torch.nn.Module):
         if get_dp_group().world_size > 1:
             # The experts run on the gathered rows.
             fill_mxfp8_copy(hidden_states, mxfp8_copy_out)
-            return self.forward_impl_graph(hidden_states, router_logits)
+            return self.forward_impl_graph(hidden_states, router_logits, routing)
 
         # Simulated DP with no peers to gather from: the absent ranks' token
         # shards are stood in for locally, same as after the gather in
