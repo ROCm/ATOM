@@ -23,8 +23,9 @@ from torch import nn
 
 from atom.models.deepseek_v41.mono import gfx1250
 from atom.models.deepseek_v41.mono.gfx1250 import config, dispatch
+from atom.models.deepseek_v41.mono.gfx1250 import device_query as gate_query
 from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as step_dims
-from atom.models.deepseek_v41.mono.gfx1250.kernels import layout as step_layout
+from atom.models.deepseek_v41.mono.gfx1250.poll_watch import PollWatch, StepTimeout
 from atom.models.deepseek_v41.mono.kernels.dims import Dims
 from atom.mono.runtime import deployment
 
@@ -116,102 +117,160 @@ def test_the_arch_refusal_of_the_gfx950_kernels_does_not_apply():
     assert config.config_refusal(atom_config(), Dims) is None
 
 
-# --- the device gate: a device that cannot keep the step's CTAs resident ---------------------------------------------
-
-LDS = 327680  # gfx1250's LDS a CU (320 KiB)
+# --- the device gate: what the device and the built code objects say, not constants -------------------------------------
 
 
-def gate_props(cus=256, arch="gfx1250:sramecc+:xnack-", lds=LDS, warp=32, bus=1):
+def gate_props(cus=256, arch="gfx1250:sramecc+:xnack-", warp=32):
     return NS(
         gcnArchName=arch,
         multi_processor_count=cus,
-        shared_memory_per_multiprocessor=lds,
         warp_size=warp,
         pci_domain_id=4,
-        pci_bus_id=bus,
+        pci_bus_id=1,
         pci_device_id=0,
     )
 
 
-def gate_sysfs(root, partition, bus=1):
-    """A PCI tree whose one GPU reports `partition` (None: no entry)."""
-    d = root / f"0004:{bus:02x}:00.0"
-    d.mkdir(parents=True)
-    if partition is not None:
-        (d / "current_compute_partition").write_text(partition + "\n")
-    return root
+def fake_elf(isa="gfx1250", wave=32, symbol="step_kernel"):
+    """The metadata bytes a code object carries that the gate reads (msgpack str / fixint values after their keys)."""
+    target = f"amdgcn-amd-amdhsa--{isa}:sramecc+:xnack-".encode()
+    sym = f"{symbol}.kd".encode()
+    return (
+        b"\x7fELF"
+        + b"amdhsa.target"
+        + bytes([0xD9, len(target)])
+        + target
+        + b".wavefront_size"
+        + bytes([wave])
+        + b".symbol"
+        + bytes([0xD9, len(sym)])
+        + sym
+    )
 
 
-def test_a_whole_gpu_passes_the_device_gate(tmp_path):
-    assert real_device_refusal(gate_props(), gate_sysfs(tmp_path, "SPX")) is None
+def resident(per_cu):
+    return lambda elf, symbol, threads, dyn_smem: per_cu
 
 
-def test_an_a0_with_all_its_cus_is_judged_by_resources_not_revision(tmp_path):
-    assert real_device_refusal(gate_props(cus=256), gate_sysfs(tmp_path, "SPX")) is None
+def one(elf=None, grid=256, cluster=16):
+    return [(elf or fake_elf(), "step_kernel", grid, 256, 315920, cluster)]
 
 
-def test_192_cus_refuse(tmp_path):
-    why = real_device_refusal(gate_props(cus=192), gate_sysfs(tmp_path, "SPX"))
+def test_a_code_object_names_its_isa_and_wave():
+    assert gate_query.code_object_target(fake_elf()) == ("gfx1250", 32)
+    assert gate_query.code_object_target(fake_elf("gfx1250-strict", 64)) == (
+        "gfx1250-strict",
+        64,
+    )
+    assert gate_query.code_object_target(b"\x7fELF") == (None, None)
+    assert gate_query.entry_symbol(fake_elf(symbol="k")) == "k"
+
+
+def test_a_whole_gpu_is_admitted():
+    assert config.admission_refusal(one(), gate_props(), resident(1)) is None
+
+
+def test_192_cus_refuse():
+    why = config.admission_refusal(one(), gate_props(cus=192), resident(1))
     assert why is not None and "192 of the step's 256 CTAs" in why
     assert "handoff" in why
 
 
-def test_a_cu_count_off_the_cluster_size_refuses(tmp_path):
+def test_a_cu_count_off_the_cluster_size_refuses():
     # 255 CUs: 15 whole clusters of 16 = 240 resident CTAs
-    assert config.resident_ctas(gate_props(cus=255)) == 240
+    why = config.admission_refusal(one(), gate_props(cus=255), resident(1))
+    assert why is not None and "240 of the step's 256" in why
+
+
+def test_more_ctas_a_cu_make_up_for_fewer_cus():
+    assert config.admission_refusal(one(), gate_props(cus=128), resident(2)) is None
+    assert config.admission_refusal(one(), gate_props(cus=128), resident(1)) is not None
+
+
+def test_a_zero_occupancy_refuses():
+    why = config.admission_refusal(one(), gate_props(), resident(0))
+    assert why is not None and "0 of the step's 256" in why
+
+
+def test_a_device_of_another_isa_refuses():
+    for arch in ("gfx1250-strict", "gfx950:sramecc+:xnack-", "gfx942"):
+        why = config.admission_refusal(one(), gate_props(arch=arch), resident(1))
+        assert (
+            why is not None and "built for gfx1250" in why and arch.split(":")[0] in why
+        )
+
+
+def test_a_features_suffix_is_not_another_isa():
+    props = gate_props(arch="gfx1250:sramecc-:xnack+")
+    assert config.admission_refusal(one(), props, resident(1)) is None
+
+
+def test_a_wave_width_mismatch_refuses():
+    assert config.admission_refusal(one(), gate_props(warp=64), resident(1)) is not None
     assert (
-        real_device_refusal(gate_props(cus=255), gate_sysfs(tmp_path, "SPX"))
+        config.admission_refusal(one(fake_elf(wave=64)), gate_props(), resident(1))
         is not None
     )
 
 
-def test_an_lds_figure_below_one_cta_is_not_trusted(tmp_path):
-    # a per-block default (64 KiB) or no answer: the one-CTA-a-CU layout is assumed, so a whole GPU still passes
-    for lds in (0, 65536, step_layout.RKEEP - 1):
-        assert config.resident_ctas(gate_props(lds=lds)) == 256
-        root = gate_sysfs(tmp_path / str(lds), "SPX")
-        assert real_device_refusal(gate_props(lds=lds), root) is None
+def test_a_code_object_that_does_not_say_is_judged_by_occupancy():
+    elf = b"\x7fELF.symbol\xa1k"
+    assert config.admission_refusal(one(elf), gate_props(), resident(1)) is None
+    assert config.admission_refusal(one(elf), gate_props(cus=192), resident(1))
 
 
-def test_more_lds_holds_more_ctas_a_cu(tmp_path):
-    # the count is an upper bound (the launch's LDS is RKEEP plus the stage scratch): twice the LDS, twice the CTAs
-    props = gate_props(cus=128, lds=2 * step_layout.RKEEP)
-    assert config.resident_ctas(props) == 256
-    assert real_device_refusal(props, gate_sysfs(tmp_path, "SPX")) is None
+def test_a_runtime_that_cannot_load_the_code_object_refuses():
+    def fail(*args):
+        raise RuntimeError("hipModuleLoadData: error 209")
+
+    why = config.admission_refusal(one(), gate_props(), fail)
+    assert why is not None and "cannot load step_kernel" in why and "209" in why
 
 
-@pytest.mark.parametrize("partition", ["DPX", "QPX", "CPX"])
-def test_a_compute_partition_refuses(tmp_path, partition):
-    why = real_device_refusal(gate_props(), gate_sysfs(tmp_path, partition))
-    assert why is not None and partition in why
+def test_every_kernel_is_asked():
+    seen = []
+
+    def per_cu(elf, symbol, threads, dyn_smem):
+        seen.append((symbol, threads, dyn_smem))
+        return 1
+
+    both = one() + [(fake_elf(), "draft_kernel", 256, 256, 1000, 16)]
+    assert config.admission_refusal(both, gate_props(), per_cu) is None
+    assert seen == [("step_kernel", 256, 315920), ("draft_kernel", 256, 1000)]
 
 
-def test_an_unreadable_partition_does_not_refuse(tmp_path):
-    # no entry (a container without the PCI tree): the CU count decides
-    assert real_device_refusal(gate_props(), gate_sysfs(tmp_path, None)) is None
-    assert real_device_refusal(gate_props(), tmp_path / "missing") is None
+def test_an_a0_by_hsa_revision_is_refused_at_any_cu_count():
+    why = real_device_refusal(gate_props(cus=256), revision=0)
+    assert why is not None and "A0" in why and "B0 only" in why
 
 
-def test_another_arch_refuses(tmp_path):
-    props = gate_props(arch="gfx950:sramecc+:xnack-")
-    why = real_device_refusal(props, gate_sysfs(tmp_path, "SPX"))
-    assert why is not None and "gfx950" in why
+def test_a_b0_or_an_unknown_revision_passes():
+    assert real_device_refusal(gate_props(), revision=1) is None
+    assert real_device_refusal(gate_props(), revision=None) is None
 
 
-def test_wave64_refuses(tmp_path):
-    root = gate_sysfs(tmp_path, "SPX")
-    assert real_device_refusal(gate_props(warp=64), root) is not None
+def test_the_revision_comes_from_the_hsa_agent(monkeypatch):
+    monkeypatch.setattr(gate_query, "asic_revision", lambda props: 0)
+    assert "A0" in real_device_refusal(gate_props())
 
 
-def test_a_cu_mask_in_the_environment_refuses(tmp_path, monkeypatch):
+def test_hsa_that_cannot_be_loaded_says_nothing(monkeypatch):
+    def no_lib(names):
+        raise OSError("no hsa")
+
+    monkeypatch.setattr(gate_query, "_load", no_lib)
+    assert gate_query.asic_revision(gate_props()) is None
+
+
+def test_a_cu_mask_in_the_environment_refuses(monkeypatch):
     monkeypatch.setenv("HSA_CU_MASK", "0:0-191")
-    why = real_device_refusal(gate_props(), gate_sysfs(tmp_path, "SPX"))
+    why = real_device_refusal(gate_props(), revision=1)
     assert why is not None and "HSA_CU_MASK=0:0-191" in why
 
 
-def test_a_blank_cu_mask_does_not_refuse(tmp_path, monkeypatch):
+def test_a_blank_cu_mask_does_not_refuse(monkeypatch):
     monkeypatch.setenv("HSA_CU_MASK", "  ")
-    assert real_device_refusal(gate_props(), gate_sysfs(tmp_path, "SPX")) is None
+    assert real_device_refusal(gate_props(), revision=1) is None
 
 
 def test_no_gpu_no_device_refusal(monkeypatch):
@@ -781,52 +840,45 @@ def test_the_step_kernel_traces_on_several_threads_at_once(monkeypatch):
     )  # cleared at the end of this thread's traces (none ran here)
 
 
-def test_gfx1250_strict_is_refused_by_its_cu_count_not_its_name(tmp_path):
-    root = gate_sysfs(tmp_path, "SPX")
-    why = real_device_refusal(gate_props(cus=192, arch="gfx1250-strict"), root)
-    assert why is not None and "192" in why and "arch" not in why
-    assert (
-        real_device_refusal(gate_props(cus=256, arch="gfx1250-strict:sramecc+"), root)
-        is None
+class _Event:
+    def __init__(self, done=True):
+        self.done, self.recorded = done, 0
+
+    def query(self):
+        return self.done
+
+    def record(self):
+        self.recorded += 1
+
+
+def test_a_poll_timeout_raises_instead_of_going_on():
+    buf, event = torch.zeros(2, dtype=torch.int32), _Event()
+    watch = PollWatch(3, buf, event)
+    clean, timed_out = torch.tensor([0, 0], dtype=torch.int32), torch.tensor(
+        [2, 5], dtype=torch.int32
     )
-    assert "arch gfx942" in real_device_refusal(gate_props(arch="gfx942"), root)
+    watch.check(clean)  # the first launch: a copy is started
+    assert watch.pending and event.recorded == 1
+    watch.check(clean)  # its copy is clean: another is started, nothing raised
+    assert event.recorded == 2
+    watch.check(timed_out)  # the clean copy is read, the next copy is the timed-out one
+    with pytest.raises(StepTimeout, match="2 poll timeouts.*rank 3.*site 5"):
+        watch.check(timed_out)
+    assert watch.seen == 2
+    # the same count is not a new timeout
+    watch.check(timed_out)
+    watch.check(timed_out)
 
 
-def gate_kfd(root, capability, bus=1, domain=4):
-    """A KFD topology tree with one node (the GPU at 0004:<bus>:00.0) of this capability word, plus a CPU node."""
-    (root / "0").mkdir(parents=True)
-    (root / "0" / "properties").write_text("cpu_cores_count 64\n")
-    d = root / "2"
-    d.mkdir()
-    (d / "properties").write_text(
-        f"domain {domain}\nlocation_id {bus << 8}\ncapability {capability}\nsimd_count 1024\n"
-    )
-    return root
-
-
-def test_an_a0_by_kfd_capability_is_refused_at_any_cu_count(tmp_path):
-    pci = gate_sysfs(tmp_path / "pci", "SPX")
-    why = real_device_refusal(
-        gate_props(cus=256), pci, gate_kfd(tmp_path / "kfd", 0xF837A2C0)
-    )
-    assert why is not None and "A0" in why and "B0 only" in why
-
-
-def test_a_b0_by_kfd_capability_passes(tmp_path):
-    pci = gate_sysfs(tmp_path / "pci", "SPX")
-    assert (
-        real_device_refusal(gate_props(), pci, gate_kfd(tmp_path / "kfd", 0xF877A2C0))
-        is None
-    )
-
-
-def test_no_readable_kfd_leaves_the_a0_check_out(tmp_path):
-    pci = gate_sysfs(tmp_path / "pci", "SPX")
-    assert real_device_refusal(gate_props(), pci, tmp_path / "no-kfd") is None
-    # a KFD tree whose node is another GPU (other bus): no match, no refusal
-    assert (
-        real_device_refusal(
-            gate_props(), pci, gate_kfd(tmp_path / "kfd", 0xF837A2C0, bus=9)
-        )
-        is None
-    )
+def test_a_copy_not_yet_done_is_left_for_the_next_launch():
+    buf, event = torch.zeros(2, dtype=torch.int32), _Event(done=False)
+    watch = PollWatch(0, buf, event)
+    watch.check(torch.zeros(2, dtype=torch.int32))
+    watch.check(
+        torch.zeros(2, dtype=torch.int32)
+    )  # still pending: not read, not re-copied
+    assert event.recorded == 1
+    buf.copy_(torch.tensor([9, 1], dtype=torch.int32))  # the copy lands
+    event.done = True
+    with pytest.raises(StepTimeout):
+        watch.check(torch.zeros(2, dtype=torch.int32))
