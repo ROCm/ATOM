@@ -9,6 +9,7 @@ manager whose engines answer from a script.
 """
 
 import queue
+import sys
 import threading
 
 import pytest
@@ -17,7 +18,7 @@ from conftest import MockConfig
 from test_mixed_kv_owners import decode, partial, receive, scheduler
 
 with stubbed_aiter():
-    from atom.model_engine import engine_core
+    from atom.model_engine import engine_core, pp_engine_core
     from atom.model_engine.engine_core import EngineCore
     from atom.model_engine.pp_engine_core import PPEngineCoreProc
 from atom.model_engine.engine_core_mgr import CoreManager
@@ -30,6 +31,14 @@ from atom.model_engine.scheduler import (
 )
 from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.sampling_params import SamplingParams
+
+
+@pytest.fixture(autouse=True)
+def _engine_classes(monkeypatch):
+    """The drain handler imports the engine classes it refuses when it runs: the ones this module imported under the aiter
+    stub, so ``isinstance`` sees the same classes."""
+    monkeypatch.setitem(sys.modules, "atom.model_engine.engine_core", engine_core)
+    monkeypatch.setitem(sys.modules, "atom.model_engine.pp_engine_core", pp_engine_core)
 
 
 def _running(n):
