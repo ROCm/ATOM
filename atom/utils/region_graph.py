@@ -48,6 +48,7 @@ from atom.utils.graph_holders import register_graph_holder
 __all__ = [
     "ReqGraph",
     "TokenGraph",
+    "conditional_region",
     "eager_region",
     "forks",
     "graph_pool",
@@ -85,9 +86,16 @@ class _EagerStep:
     """One region call in a recording: same tensors, live context, result
     delivered to the address the next segment reads."""
 
-    def __init__(self, fn, arguments, live, stream, target):
-        self._fn, self._arguments, self._live = fn, arguments, live
-        self._stream, self._target = stream, target
+    def __init__(self, fn, args, kwargs, live, stream, target):
+        bound = inspect.signature(fn).bind(*args, **kwargs)
+        # Both eager calls and conditional fallbacks read these keys afresh.
+        # Keeping the capture-time step would pin its tables for this bucket.
+        taken_live = () if live is None else live().keys()
+        self._arguments = {
+            k: _weak(v) for k, v in bound.arguments.items() if k not in taken_live
+        }
+        self._fn, self._live, self._stream = fn, live, stream
+        self._target = None if target is None else weak_ref_tensor(target)
 
     def __call__(self):
         if self._stream is None:
@@ -106,6 +114,19 @@ class _EagerStep:
             target.copy_(result)
 
 
+class _ConditionalStep:
+    """Replay the recorded region, or call its live branch into the same output."""
+
+    def __init__(self, condition, segments, fallback):
+        self.condition, self.segments, self.fallback = condition, segments, fallback
+
+    def __call__(self):
+        if self.condition():
+            self.segments.replay()
+        else:
+            self.fallback()
+
+
 class _Segments:
     """A recorded forward: a list of zero-argument steps and the output the
     last one leaves behind."""
@@ -116,7 +137,14 @@ class _Segments:
 
     @property
     def num_segments(self) -> int:
-        return sum(isinstance(s, _SegmentReplay) for s in self._steps)
+        return sum(
+            (
+                s.segments.num_segments
+                if isinstance(s, _ConditionalStep)
+                else int(isinstance(s, _SegmentReplay))
+            )
+            for s in self._steps
+        )
 
     def replay(self):
         for step in self._steps:
@@ -183,27 +211,26 @@ class _Recorder:
             _local.recorder = self
         self.begin()
         delivered = self._deliver(result, args, kwargs)
-        bound = inspect.signature(fn).bind(*args, **kwargs)
-        # A replay reads what ``live`` returns afresh, so the recording keeps
-        # none of it: a step it held would keep that bucket's step-sized
-        # tables alive, one set per bucket beside the shared pool.
-        taken_live = () if live is None else live().keys()
-        self._steps.append(
-            _EagerStep(
-                fn,
-                {
-                    k: _weak(v)
-                    for k, v in bound.arguments.items()
-                    if k not in taken_live
-                },
-                live,
-                stream,
-                None if delivered is None else weak_ref_tensor(delivered),
-            )
-        )
+        self._steps.append(_EagerStep(fn, args, kwargs, live, stream, delivered))
         if stream is not None:
             self._pending.setdefault(stream, []).append((args, kwargs, delivered))
         return delivered
+
+    def conditional(self, fn, args, kwargs, condition, live):
+        self.end()
+        _local.recorder = None
+        try:
+            if not condition():
+                raise RuntimeError("A conditional region must record its graph branch")
+            segments, output = _record_segments(fn, *args, pool=self._pool, **kwargs)
+            if output is not None and not isinstance(output, torch.Tensor):
+                raise TypeError("A conditional region returns a tensor or None")
+        finally:
+            _local.recorder = self
+        fallback = _EagerStep(fn, args, kwargs, live, None, output)
+        self._steps.append(_ConditionalStep(condition, segments, fallback))
+        self.begin()
+        return output
 
     @staticmethod
     def _deliver(result, args, kwargs):
@@ -260,6 +287,33 @@ def _record_segments(fn: Callable, *args, pool=None, **kwargs) -> tuple[_Segment
         raise
     finally:
         _local.recorder = None
+
+
+def conditional_region(
+    condition: Callable[[], bool],
+    live: Callable[[], dict[str, Any]],
+):
+    """Record a main-stream region whose live alternative runs different work.
+
+    Capture must enter the graph branch. At replay, a host-only condition
+    chooses its recorded segments or calls the same function with live state.
+    Both branches must write equivalent downstream inputs; a returned tensor
+    is copied into the recorded output if needed. Side streams started inside
+    the region must join there. Collectives must stay outside the region when
+    peers may choose different branches.
+    """
+
+    def decorate(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            recorder = _recorder()
+            if recorder is not None:
+                return recorder.conditional(fn, args, kwargs, condition, live)
+            return fn(*args, **kwargs)
+
+        return wrapper
+
+    return decorate
 
 
 def eager_region(

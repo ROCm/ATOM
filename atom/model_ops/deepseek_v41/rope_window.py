@@ -27,7 +27,7 @@ import triton.language as tl
 from aiter.ops.triton._triton_kernels.quant.quant import _mxfp8_quant_op
 
 from atom.model_ops.blockscale_kernels.quantization import fp8_groups
-from atom.model_ops.v4_kernels.pool_index import window_row
+from atom.model_ops.v4_kernels.pool_index import prefill_commit_row, window_row
 
 # A token's query heads rotated by one program rather than one each. The
 # per-head programs each move one 64-element tail, so a launch of hundreds of
@@ -337,6 +337,9 @@ def _rope_window_kernel(
     query_scales,
     pool,
     pool_scale,
+    staged,
+    staged_scale,
+    cached,
     batches,
     cu,
     slots,
@@ -424,7 +427,26 @@ def _rope_window_kernel(
         if EMIT_PACKED:
             tl.store(values + token * values_stride + dim, tl.reshape(quantized, (D,)))
             tl.store(scales + token * scales_stride + tl.arange(0, D // 32), code)
-        if WRITE_RING:
+        if staged is not None:
+            _snapshot_commit_prefill_row(
+                token,
+                position,
+                quantized,
+                code,
+                pool,
+                pool_scale,
+                staged,
+                staged_scale,
+                positions,
+                batches,
+                cu,
+                slots,
+                cached,
+                D,
+                RING_SLOTS,
+                16,
+            )
+        elif WRITE_RING:
             _store_ring(
                 quantized,
                 code,
@@ -512,6 +534,7 @@ def rope_quant_window(
     scales=None,
     ring=None,
     query_fp8=None,
+    prefill_history=None,
 ):
     """Rotate `query`, optionally quantizing it, and write the requested KV sinks.
 
@@ -525,6 +548,8 @@ def rope_quant_window(
     `ring`'s pool is either `(data, scale)` with contiguous uint8 planes or a
     `[rows, head_dim]` BF16 tensor. `window_row` returns a row index in both
     layouts; the data and scale planes have their own row strides.
+    With prefill_history the KV program snapshots the old ring into staging
+    before committing the new row; values/scales receive the current rows.
     """
     tokens, heads, dim = query.shape
     kv_half = ring is not None or qat is not None or values is not None
@@ -562,6 +587,8 @@ def rope_quant_window(
         None if query_scales is None else query_scales.view(torch.uint8),
         pool,
         pool_scale,
+        *(prefill_history if prefill_history is not None else (None, None)),
+        step.swa_cached_until if prefill_history is not None else None,
         None if step is None else step.batch_ids,
         None if step is None else step.cu_seqlens_q,
         None if step is None else step.slots,
@@ -591,6 +618,91 @@ def rope_quant_window(
 
 
 @triton.jit
+def _snapshot_commit_prefill_row(
+    token,
+    position,
+    quantized,
+    code,
+    history,
+    history_scale,
+    staged,
+    staged_scale,
+    positions,
+    batches,
+    cu,
+    slots,
+    cached,
+    D: tl.constexpr,
+    RING: tl.constexpr,
+    STAGE_ROWS: tl.constexpr,
+):
+    batch = tl.load(batches + token)
+    slot = tl.full((), -1, tl.int64)
+    commit_row = tl.full((), -1, tl.int64)
+    if batch >= 0:
+        slot = tl.load(slots + batch).to(tl.int64)
+        begin = tl.load(cu + batch)
+        end = tl.load(cu + batch + 1)
+        cached_until = tl.load(cached + batch)
+        if slot >= 0 and token == begin:
+            # First KV CTA copies the complementary, never-overwritten
+            # rows. No extra history CTAs, including graph padding CTAs.
+            final_position = tl.load(positions + end - 1)
+            writes = tl.maximum(
+                0,
+                tl.minimum(
+                    tl.minimum(end - begin, RING), final_position - cached_until + 1
+                ),
+            )
+            remaining = RING - writes
+            for offset in range(0, remaining, STAGE_ROWS):
+                index = offset + tl.arange(0, STAGE_ROWS)
+                history_row = (final_position + 1 + index) % RING
+                mask = index < remaining
+                hd = tl.arange(0, D)
+                hg = tl.arange(0, D // 32)
+                history_src = slot * RING + history_row
+                history_dst = batch.to(tl.int64) * RING + history_row
+                prior_data = tl.load(
+                    history + history_src[:, None] * D + hd[None, :],
+                    mask[:, None],
+                    other=0,
+                )
+                prior_scale = tl.load(
+                    history_scale + history_src[:, None] * (D // 32) + hg[None, :],
+                    mask[:, None],
+                    other=0,
+                )
+                tl.store(
+                    staged + history_dst[:, None] * D + hd[None, :],
+                    prior_data,
+                    mask[:, None],
+                )
+                tl.store(
+                    staged_scale + history_dst[:, None] * (D // 32) + hg[None, :],
+                    prior_scale,
+                    mask[:, None],
+                )
+        commit_row = prefill_commit_row(token, position, end, slot, cached_until, RING)
+    row = position % RING
+    d = tl.arange(0, D)
+    g = tl.arange(0, D // 32)
+    if commit_row >= 0:
+        # The sole writer owns the snapshot too. No other program reads
+        # this persistent row, and both old planes are loaded before stores.
+        old_data = tl.load(history + commit_row * D + d)
+        old_scale = tl.load(history_scale + commit_row * (D // 32) + g)
+        dst = batch.to(tl.int64) * RING + row
+        tl.store(staged + dst * D + d, old_data)
+        tl.store(staged_scale + dst * (D // 32) + g, old_scale)
+        tl.store(
+            history + commit_row * D + d,
+            tl.reshape(quantized, (D,)).to(tl.uint8, bitcast=True),
+        )
+        tl.store(history_scale + commit_row * (D // 32) + g, code)
+
+
+@triton.jit
 def _norm_rope_window_kernel(
     q,
     kv,
@@ -607,6 +719,9 @@ def _norm_rope_window_kernel(
     scales_stride,
     pool,
     pool_scale,
+    staged,
+    staged_scale,
+    cached,
     batches,
     cu,
     slots,
@@ -699,7 +814,26 @@ def _norm_rope_window_kernel(
     if EMIT_PACKED:
         tl.store(values + token * values_stride + dim, tl.reshape(quantized, (D,)))
         tl.store(scales + token * scales_stride + tl.arange(0, D // 32), code)
-    if WRITE_RING:
+    if staged is not None:
+        _snapshot_commit_prefill_row(
+            token,
+            position,
+            quantized,
+            code,
+            pool,
+            pool_scale,
+            staged,
+            staged_scale,
+            positions,
+            batches,
+            cu,
+            slots,
+            cached,
+            D,
+            RING_SLOTS,
+            16,
+        )
+    elif WRITE_RING:
         _store_ring(
             quantized,
             code,
@@ -736,6 +870,7 @@ def norm_rope_quant_window(
     scales=None,
     ring=None,
     q_out=None,
+    prefill_history=None,
 ):
     """The dual RMSNorm and `rope_quant_window`'s KV half in one launch.
 
@@ -788,6 +923,8 @@ def norm_rope_quant_window(
         0 if scales is None else scales.stride(-2),
         pool,
         pool_scale,
+        *(prefill_history if prefill_history is not None else (None, None)),
+        step.swa_cached_until if prefill_history is not None else None,
         None if step is None else step.batch_ids,
         None if step is None else step.cu_seqlens_q,
         None if step is None else step.slots,
