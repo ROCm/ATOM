@@ -159,12 +159,13 @@ python -m atom.entrypoints.openai_server \
 - KV offload: LMCache MP server with a 1600 GB L1 (`--chunk-size 1024`,
   `--supported-transfer-mode lmcache_driven`).
 
+The released drafter itself (ring KV) needs no switch; it lands with ROCm/ATOM#4102.
+
 *Pending* (generic switches, off by default; this recipe turns them on once
 merged):
 
 | switch | purpose |
 |---|---|
-| `ATOM_DSPARK_WINDOW_RING=1`, `ATOM_DSPARK_SWA_FLYDSL=1` | released DSpark drafter: sliding-window ring KV and FlyDSL SWA attention |
 | `ATOM_PREFILL_DECODE_INTERVAL_BUSY=10`, `ATOM_PREFILL_DECODE_INTERVAL_BUSY_QUEUE=2`, `ATOM_SCHED_SHORTEST_FIRST_AGE_S=3`, `ATOM_SCHED_PARTIAL_RESERVE_TOKENS=12288` | TTFT scheduling under load |
 | `ATOM_SCHED_RETAIN_WAITING_PREFIX=1`, `ATOM_SCHED_ANCHOR_TIER_CHUNK=1`, `ATOM_SCHED_SAVE_PENDING_CKPT=1`, `ATOM_SCHED_DROP_SUPERSEDED_CKPT=1` | prefix-cache checkpoint retention |
 | `ATOM_DCP_FP4_PREFILL_PLANE=1`, `ATOM_TORCH_CAP_HEADROOM_GIB=6` | DCP prefill index plane memory |
