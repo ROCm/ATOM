@@ -269,6 +269,35 @@ def test_merged_front_view_reaches_production_mxfp4(
     torch.testing.assert_close(actual, block.moe(x), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("gather", ["dp", "pcp"])
+def test_gathered_rows_get_contiguous_input(real_experts, modules, monkeypatch, gather):
+    """A DP/PCP gather sends `numel()` contiguous elements from `data_ptr()`,
+    so a strided view must be copied before it reaches one."""
+    _direct_mxfp4(real_experts, modules, monkeypatch)
+    inputs = []
+    if gather == "dp":
+        monkeypatch.setattr(
+            modules.moe, "get_dp_group", lambda: SimpleNamespace(world_size=2)
+        )
+
+        def graph(x, logits, **kwargs):
+            inputs.append(x)
+            return x * 3
+
+        real_experts.forward_impl_graph = graph
+    else:
+        real_experts.moe_parallel_config.pcp_merge = True
+        monkeypatch.setattr(modules.moe, "pcp_all_reduce", lambda x: x)
+        real_experts.quant_method.apply = lambda *, x, **kwargs: (
+            inputs.append(x) or x * 3
+        )
+    x = torch.arange(3 * 24).reshape(3, 24).bfloat16()[:, 8:16]
+    out = torch.empty(3, 8).bfloat16()
+    real_experts(x, torch.ones(3, 2).bfloat16(), out=out)
+    torch.testing.assert_close(out, x * 3, rtol=0, atol=0)
+    assert inputs[0] is not x and inputs[0].is_contiguous()
+
+
 @pytest.mark.parametrize("backend", ["modular", "mega"])
 def test_other_mxfp4_receivers_keep_contiguous_input(
     real_experts, modules, monkeypatch, backend

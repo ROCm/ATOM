@@ -6069,13 +6069,16 @@ class FusedMoE(torch.nn.Module):
         """Keep aligned BF16 row views only for AITER's direct MXFP4 dispatcher.
 
         AITER validates the selected kernel and copies views on its fallback
-        paths. Other ATOM backends retain their contiguous-input contract.
+        paths. Other ATOM backends retain their contiguous-input contract, and
+        so does a DP or PCP gather: it sends ``numel()`` contiguous elements.
         """
         if hidden_states.is_contiguous():
             return hidden_states
         method = self.quant_method
         if (
-            type(method) is Mxfp4MoEMethod
+            get_dp_group().world_size == 1
+            and not self.moe_parallel_config.pcp_merge
+            and type(method) is Mxfp4MoEMethod
             and method.fused_experts is None
             and not method.use_triton
             and not method.use_triton_ep
