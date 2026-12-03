@@ -23,6 +23,8 @@ from torch import nn
 
 from atom.models.deepseek_v41.mono import gfx1250
 from atom.models.deepseek_v41.mono.gfx1250 import config, dispatch
+from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as step_dims
+from atom.models.deepseek_v41.mono.gfx1250.kernels import layout as step_layout
 from atom.models.deepseek_v41.mono.kernels.dims import Dims
 from atom.mono.runtime import deployment
 
@@ -30,6 +32,9 @@ try:  # the gfx950 mono dispatch (its draft runner) needs aiter
     from atom.models.deepseek_v41.mono import dispatch as mono_dispatch
 except ImportError:
     mono_dispatch = None
+
+# the device gate, before the fixture below stands it down for the deployment tests (they must not depend on the GPU they run on)
+real_device_refusal = config.device_refusal
 
 needs_aiter = pytest.mark.skipif(
     mono_dispatch is None, reason="atom.models.deepseek_v41.mono.dispatch needs aiter"
@@ -67,6 +72,8 @@ def cpu(monkeypatch):
     monkeypatch.setattr(deployment, "_uses_tr_hybrid", lambda c: False)
     monkeypatch.setattr(deployment, "pcp_group_size_of", lambda c: 1)
     monkeypatch.setenv("ATOM_MONO_CHECK", "0")
+    monkeypatch.delenv("HSA_CU_MASK", raising=False)
+    monkeypatch.setattr(config, "device_refusal", lambda *args, **kwargs: None)
 
 
 def test_the_supported_deployment_is_not_refused():
@@ -107,6 +114,121 @@ def test_other_deployments_are_refused(change, why):
 def test_the_arch_refusal_of_the_gfx950_kernels_does_not_apply():
     # the shared refusals reject every arch but gfx950; the single launch is gfx1250 code
     assert config.config_refusal(atom_config(), Dims) is None
+
+
+# --- the device gate: a device that cannot keep the step's CTAs resident ---------------------------------------------
+
+LDS = 327680  # gfx1250's LDS a CU (320 KiB)
+
+
+def gate_props(cus=256, arch="gfx1250:sramecc+:xnack-", lds=LDS, warp=32, bus=1):
+    return NS(
+        gcnArchName=arch,
+        multi_processor_count=cus,
+        shared_memory_per_multiprocessor=lds,
+        warp_size=warp,
+        pci_domain_id=4,
+        pci_bus_id=bus,
+        pci_device_id=0,
+    )
+
+
+def gate_sysfs(root, partition, bus=1):
+    """A PCI tree whose one GPU reports `partition` (None: no entry)."""
+    d = root / f"0004:{bus:02x}:00.0"
+    d.mkdir(parents=True)
+    if partition is not None:
+        (d / "current_compute_partition").write_text(partition + "\n")
+    return root
+
+
+def test_a_whole_gpu_passes_the_device_gate(tmp_path):
+    assert real_device_refusal(gate_props(), gate_sysfs(tmp_path, "SPX")) is None
+
+
+def test_an_a0_with_all_its_cus_is_judged_by_resources_not_revision(tmp_path):
+    assert real_device_refusal(gate_props(cus=256), gate_sysfs(tmp_path, "SPX")) is None
+
+
+def test_192_cus_refuse(tmp_path):
+    why = real_device_refusal(gate_props(cus=192), gate_sysfs(tmp_path, "SPX"))
+    assert why is not None and "192 of the step's 256 CTAs" in why
+    assert "handoff" in why
+
+
+def test_a_cu_count_off_the_cluster_size_refuses(tmp_path):
+    # 255 CUs: 15 whole clusters of 16 = 240 resident CTAs
+    assert config.resident_ctas(gate_props(cus=255)) == 240
+    assert (
+        real_device_refusal(gate_props(cus=255), gate_sysfs(tmp_path, "SPX"))
+        is not None
+    )
+
+
+def test_an_lds_figure_below_one_cta_is_not_trusted(tmp_path):
+    # a per-block default (64 KiB) or no answer: the one-CTA-a-CU layout is assumed, so a whole GPU still passes
+    for lds in (0, 65536, step_layout.RKEEP - 1):
+        assert config.resident_ctas(gate_props(lds=lds)) == 256
+        root = gate_sysfs(tmp_path / str(lds), "SPX")
+        assert real_device_refusal(gate_props(lds=lds), root) is None
+
+
+def test_more_lds_holds_more_ctas_a_cu(tmp_path):
+    # the count is an upper bound (the launch's LDS is RKEEP plus the stage scratch): twice the LDS, twice the CTAs
+    props = gate_props(cus=128, lds=2 * step_layout.RKEEP)
+    assert config.resident_ctas(props) == 256
+    assert real_device_refusal(props, gate_sysfs(tmp_path, "SPX")) is None
+
+
+@pytest.mark.parametrize("partition", ["DPX", "QPX", "CPX"])
+def test_a_compute_partition_refuses(tmp_path, partition):
+    why = real_device_refusal(gate_props(), gate_sysfs(tmp_path, partition))
+    assert why is not None and partition in why
+
+
+def test_an_unreadable_partition_does_not_refuse(tmp_path):
+    # no entry (a container without the PCI tree): the CU count decides
+    assert real_device_refusal(gate_props(), gate_sysfs(tmp_path, None)) is None
+    assert real_device_refusal(gate_props(), tmp_path / "missing") is None
+
+
+def test_another_arch_refuses(tmp_path):
+    props = gate_props(arch="gfx950:sramecc+:xnack-")
+    why = real_device_refusal(props, gate_sysfs(tmp_path, "SPX"))
+    assert why is not None and "gfx950" in why
+
+
+def test_wave64_refuses(tmp_path):
+    root = gate_sysfs(tmp_path, "SPX")
+    assert real_device_refusal(gate_props(warp=64), root) is not None
+
+
+def test_a_cu_mask_in_the_environment_refuses(tmp_path, monkeypatch):
+    monkeypatch.setenv("HSA_CU_MASK", "0:0-191")
+    why = real_device_refusal(gate_props(), gate_sysfs(tmp_path, "SPX"))
+    assert why is not None and "HSA_CU_MASK=0:0-191" in why
+
+
+def test_a_blank_cu_mask_does_not_refuse(tmp_path, monkeypatch):
+    monkeypatch.setenv("HSA_CU_MASK", "  ")
+    assert real_device_refusal(gate_props(), gate_sysfs(tmp_path, "SPX")) is None
+
+
+def test_no_gpu_no_device_refusal(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert real_device_refusal() is None
+
+
+def test_config_refusal_ends_with_the_device(monkeypatch):
+    why = "device holds 192 of the step's 256 CTAs"
+    monkeypatch.setattr(config, "device_refusal", lambda: why)
+    assert config.config_refusal(atom_config(), Dims) == why
+    # the deployment's own refusals come first
+    assert "TP 8" in config.config_refusal(atom_config(tensor_parallel_size=8), Dims)
+
+
+def test_the_gate_reads_the_launchs_geometry():
+    assert (step_dims.CTAS, step_dims.CL) == (256, 16)
 
 
 class _Lazy:
