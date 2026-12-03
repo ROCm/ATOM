@@ -426,7 +426,7 @@ class ParallelLMHead(VocabParallelEmbedding):
             if sp_is_enabled() and not self.num_embeddings % get_pcp_group().world_size:
                 return self._sp_sharded_logits(x)
         # Decode / verify rows on gfx1250 where served (lm_head_stream.py): one TDM-streamed launch, bit-identical to
-        # tgemm.mm (the narrow head at M <= 8, the wide full-vocabulary head at up to 112 rows).
+        # tgemm.mm (the narrow head at M <= 8, the wide full-vocabulary head over lm_head_stream.WIDE_ROWS).
         logits = lm_head_stream.mm(x, self.weight, self.bias)
         if logits is None:
             logits = tgemm.mm(x, self.weight, self.bias)
