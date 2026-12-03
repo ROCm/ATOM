@@ -909,6 +909,9 @@ class ModelRunner:
     # past the target's launch (`prepare_model`).
     verify_head: VerifyHead | None = None
     spec_status_deferred = False
+    # ATOM_STEP_TIMING's timer (`run_model`): False until the first step
+    # builds it, None when unset.
+    _step_timer = False
     # ATOM_MORIIO_DIAG_POST_READY and ATOM_DRAFT_SLOT_CHECK, set in __init__.
     _diag_post_ready: ClassVar[bool] = False
     _draft_slot_check: Any = None
@@ -3526,7 +3529,47 @@ class ModelRunner:
         """The forward of the step: its hidden states on the running rows
         (a decode graph records the forward alone; the head runs after it,
         `run_lm_head`); None on a PP stage that sends them on, or a step the
-        model ran whole (`_served`)."""
+        model ran whole (`_served`).
+
+        Under ``ATOM_STEP_TIMING`` the step's GPU span is timed around it
+        (`step_timing.StepTimer`, no synchronization)."""
+        timer = self._step_timer
+        if timer is False:
+            timer = self._step_timer = self._make_step_timer()
+        if timer is None:
+            return self._run_model(input_ids, batch)
+        timer.begin()
+        try:
+            return self._run_model(input_ids, batch)
+        finally:
+            context = get_forward_context().context
+            timer.end(
+                {
+                    "prefill": bool(context.is_prefill),
+                    "bs": int(context.scheduled_bs),
+                    "tok": int(input_ids.shape[0]),
+                    "prefill_seqs": int(getattr(batch, "total_seqs_num_prefill", 0)),
+                }
+            )
+
+    def _make_step_timer(self):
+        """`StepTimer` from ``ATOM_STEP_TIMING``, tagged with this rank's PP / DP
+        place; None when unset. Built on the first step, when the parallel
+        groups exist."""
+        if not envs.ATOM_STEP_TIMING:
+            return None
+        from atom.model_engine.step_timing import StepTimer
+
+        pp = get_pp_group()
+        dp = self.config.parallel_config.data_parallel_rank
+        return StepTimer.from_env(f"pp{pp.rank_in_group}.dp{dp}")
+
+    def _run_model(
+        self,
+        input_ids: torch.Tensor,
+        batch: ScheduledBatch | None = None,
+    ) -> torch.Tensor | None:
+        """`run_model`'s body."""
         self._served = None  # set below when the model serves the whole step
         forward_context = get_forward_context()
         context = forward_context.context
@@ -3678,6 +3721,8 @@ class ModelRunner:
                     if self.pp_aux_relay is not None and pp_group.is_last_rank:
                         self.pp_aux_relay.absorb(recv_aux, self.drafter)
 
+                if self._step_timer:
+                    self._step_timer.mark_forward()
                 # Time only the chunk computation between PP receive and send.
                 chunk_sample = self._dynamic_chunking.start_sample(batch)
                 if pp_enabled:

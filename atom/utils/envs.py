@@ -1529,6 +1529,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # speculative decoding, k and the steps, drafts and accepted drafts it went
     # through. Off when empty (the default).
     "ATOM_REQUEST_LOG": lambda: os.getenv("ATOM_REQUEST_LOG", ""),
+    # Diagnostics: a path prefix. Each rank appends one JSON line per forward
+    # to `<prefix>.pp<rank>.dp<rank>.<pid>.jsonl`: where its stream spent the
+    # step (the wait for a PP stage's upstream payload, the forward, the idle
+    # gap before it, the host time to queue it), from events read back without
+    # synchronizing (`atom/model_engine/step_timing.py`). Off when empty.
+    "ATOM_STEP_TIMING": lambda: os.getenv("ATOM_STEP_TIMING", ""),
+    # Time every Nth step under ATOM_STEP_TIMING (1, the default: all).
+    "ATOM_STEP_TIMING_EVERY": lambda: int(os.getenv("ATOM_STEP_TIMING_EVERY", "1")),
     # Tokens of context a paged DSpark draft block attends: the newest W
     # (including the block's own rows), 0 (default) = the whole context.
     "ATOM_DSPARK_DRAFT_WINDOW": lambda: int(
