@@ -32,6 +32,7 @@ Every op is an opaque custom op: the model runs under torch.compile even with
 """
 
 import functools
+import importlib
 import logging
 
 import torch
@@ -57,6 +58,17 @@ def _load_ops():
 
 
 _K = _load_ops()
+
+
+@functools.cache
+def _aiter_moe_ops():
+    """aiter's MiniMax-M3.1 TP1 MoE kernels (``aiter.ops.m3_tp1_moe``: moe_g2_p6,
+    ...), or None. Apart from `_K`, which may be ATOM's Triton norms."""
+    try:
+        return importlib.import_module("aiter.ops.m3_tp1_moe")
+    except ImportError:
+        return None
+
 
 logger = logging.getLogger("atom")
 
@@ -126,7 +138,7 @@ def moe_g2_ragged(pp_size: int) -> bool:
     do not fit beside the weights) with aiter's moe_g2_p6."""
     if not envs.ATOM_M3_TP1_MOE_G2_P6 or pp_size == 1:
         return False
-    if _K is None or not hasattr(_K, "moe_g2_p6"):
+    if not hasattr(_aiter_moe_ops(), "moe_g2_p6"):
         _log_once("MiniMax-M3 TP1 prefill: aiter has no moe_g2_p6, the v2 GEMM2 runs")
         return False
     return True

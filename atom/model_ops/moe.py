@@ -2062,7 +2062,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
         # ── C. FlyDSL fused_moe ───────────────────────────────────────────────
         if getattr(layer, "tp1_g2_relayout", False):
-            from aiter.ops.m3_tp1_prefill import relayout_w2
+            from aiter.ops.m3_tp1_moe import relayout_w2
 
             # MiniMax-M3.1's TP1 prefill path: a second w2 copy, from the raw
             # bytes, in the layout of aiter's ragged-tile GEMM2 (moe_g2_p6).
@@ -2333,7 +2333,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             and kw["block_m"] == 128
             and sorted_ids.shape[0] // 128 <= 4096
         ):
-            from aiter.ops.m3_tp1_prefill import moe_g2_p6
+            from aiter.ops.m3_tp1_moe import moe_g2_p6
 
             moe_g2_p6(
                 inputs.a2.view(torch.uint8),

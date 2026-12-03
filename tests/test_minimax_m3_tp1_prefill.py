@@ -332,15 +332,50 @@ def test_a_psc_activation_without_padded_storage_is_copied_padded():
     assert T._psc_rows_view(x[:32]).data_ptr() == x.data_ptr()  # m % 32 == 0
 
 
-def test_the_ragged_gemm2_copy_needs_pp_the_switch_and_the_op(monkeypatch):
-    monkeypatch.setattr(T, "_K", SimpleNamespace(moe_g2_p6=object()))
+@pytest.fixture
+def aiter_moe(monkeypatch):
+    """Installs a stub of aiter's m3_tp1_moe module (None: no module) under
+    the default Triton norm backend, whose `_K` has none of aiter's MoE ops."""
+    from types import ModuleType
+
+    triton_k = SimpleNamespace(norm_mx=None, mx8_quant=None, is_supported=bool)
+    monkeypatch.setattr(T, "_K", triton_k)
+
+    def install(**attrs):
+        ops = None
+        if attrs.pop("module", True):
+            ops = ModuleType("aiter.ops.m3_tp1_moe")
+            vars(ops).update(attrs)
+        monkeypatch.setitem(sys.modules, "aiter.ops.m3_tp1_moe", ops)
+        T._aiter_moe_ops.cache_clear()
+        return ops
+
+    yield install
+    T._aiter_moe_ops.cache_clear()
+
+
+def test_the_ragged_gemm2_copy_needs_pp_the_switch_and_the_op(aiter_moe, monkeypatch):
+    aiter_moe(moe_g2_p6=object())
     monkeypatch.setenv("ATOM_M3_TP1_MOE_G2_P6", "1")
     assert T.moe_g2_ragged(4)
     assert not T.moe_g2_ragged(1)  # at PP1 the copies do not fit
     monkeypatch.setenv("ATOM_M3_TP1_MOE_G2_P6", "0")
     assert not T.moe_g2_ragged(4)
     monkeypatch.setenv("ATOM_M3_TP1_MOE_G2_P6", "1")
-    monkeypatch.setattr(T, "_K", SimpleNamespace())  # an aiter without the op
+    aiter_moe()  # an aiter without the op
+    assert not T.moe_g2_ragged(4)
+    aiter_moe(module=False)  # an aiter without the m3_tp1_moe module
+    assert not T.moe_g2_ragged(4)
+
+
+def test_the_ragged_gemm2_reads_aiter_not_the_norm_backend(aiter_moe, monkeypatch):
+    """Under the default Triton norm backend `_K` is ATOM's tp1_triton; the
+    ragged GEMM2 still runs where aiter's module has moe_g2_p6."""
+    monkeypatch.setenv("ATOM_M3_TP1_MOE_G2_P6", "1")
+    monkeypatch.setenv("ATOM_M3_TP1_NORM_BACKEND", "triton")
+    aiter_moe(moe_g2_p6=object())
+    assert T.moe_g2_ragged(4)
+    aiter_moe()
     assert not T.moe_g2_ragged(4)
 
 
@@ -374,14 +409,14 @@ def test_the_ragged_gemm2_takes_up_to_4096_blocks_of_128(block_m, blocks, ragged
     )
     fused._flydsl_v2_stage2_wrapper = lambda **kw: calls.append(("v2", kw["block_m"]))
     fused.fused_moe_run_stage2 = lambda inputs, out: calls.append(("summed", 0))
-    ops = ModuleType("aiter.ops.m3_tp1_prefill")
+    ops = ModuleType("aiter.ops.m3_tp1_moe")
     ops.moe_g2_p6 = lambda *args: calls.append(("p6", args[9]))  # m
     layer = Unset(w13_weight=torch.empty(2, 16, 4), w2_g2_weight=None)
     x, routes = torch.zeros(3, 8), torch.empty(3, 4, 8)
     with atom_without_aiter() as load, pytest.MonkeyPatch.context() as mp:
         moe = load("atom.model_ops.moe")
         mp.setitem(sys.modules, "aiter.fused_moe", fused)
-        mp.setitem(sys.modules, "aiter.ops.m3_tp1_prefill", ops)
+        mp.setitem(sys.modules, "aiter.ops.m3_tp1_moe", ops)
         args = (layer, x, None, None, None, None, None, routes, True)
         assert moe.Mxfp4MoEMethod.apply_tp1_routes(Unset(), *args)
     assert calls == [("p6", 3) if ragged else ("v2", block_m)]
@@ -934,7 +969,7 @@ def test_moe_route_rows_fold_to_the_generic_moe_output(dev, moe_layer, m, monkey
 @gpu
 @pytest.mark.parametrize("m", (4096, 8192, 16384))
 def test_ragged_gemm2_route_rows_equal_the_v2_gemm2(dev, moe_layer, m, monkeypatch):
-    from aiter.ops import m3_tp1_prefill as K
+    from aiter.ops import m3_tp1_moe as K
 
     lay = moe_layer.layer
     x = _acts(m, 6144, 3, dev, 0.25)
