@@ -1,22 +1,51 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The gfx942 HIP FP8-KV split-KV sparse attention (decode) against V4's
 reference on the dequantized rows and against the Triton path, plus its
 dispatch policy and fallbacks."""
 
 import logging
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 import torch
-
-from atom.model_ops import hip_gfx942
-from atom.model_ops.attentions.deepseek_v41 import fp8_attention, fp8_sparse_attention
-from atom.model_ops.attentions.deepseek_v41 import (
-    fp8_sparse_attention_gfx942 as hip,
-)
+from aiter_stub import atom_without_aiter
 
 DIM = 512
 POOL_ROWS = 4096
+
+
+@pytest.fixture(scope="module")
+def modules():
+    # The CPU job has no AITER or Triton: the policy tests below run against
+    # the import stand-ins, the GPU tests skip.
+    with atom_without_aiter() as load:
+        yield SimpleNamespace(
+            fp8_sparse_attention=load(
+                "atom.model_ops.attentions.deepseek_v41.fp8_sparse_attention"
+            ),
+            hip=load(
+                "atom.model_ops.attentions.deepseek_v41.fp8_sparse_attention_gfx942"
+            ),
+            hip_gfx942=load("atom.model_ops.hip_gfx942"),
+        )
+
+
+@pytest.fixture
+def fp8_sparse_attention(modules):
+    return modules.fp8_sparse_attention
+
+
+@pytest.fixture
+def hip(modules):
+    return modules.hip
+
+
+@pytest.fixture
+def hip_gfx942(modules):
+    return modules.hip_gfx942
 
 
 def _gfx942():
@@ -31,13 +60,13 @@ gfx942 = pytest.mark.skipif(not _gfx942(), reason="gfx942 GPU required")
 
 
 @pytest.fixture
-def kernel():
+def kernel(hip):
     if hip._kernel() is None:
         pytest.skip("hipcc could not build the kernel")
 
 
 @pytest.fixture
-def launches(monkeypatch):
+def launches(hip, monkeypatch):
     names = []
     launch = hip._launch
 
@@ -80,6 +109,7 @@ def _case(tokens, heads, extend_rows):
 
 
 def _reference(query, pool, prefix, prefix_ptr, extend, second, second_ptr, sink):
+    from atom.model_ops.attentions.deepseek_v41 import fp8_attention
     from atom.model_ops.v4_kernels import sparse_attn_v4_paged_2src_reference
 
     return sparse_attn_v4_paged_2src_reference(
@@ -101,7 +131,7 @@ def _reference(query, pool, prefix, prefix_ptr, extend, second, second_ptr, sink
     "tokens, num_splits", [(6, None), (8, 20), (80, 2), (64, None)]
 )
 def test_hip_matches_reference_and_triton(
-    monkeypatch, kernel, launches, heads, tokens, num_splits
+    fp8_sparse_attention, hip, monkeypatch, kernel, launches, heads, tokens, num_splits
 ):
     """Split counts the policy picks at both ends of the token range, and a
     forced 20-way split that leaves splits without keys."""
@@ -132,7 +162,9 @@ def test_hip_matches_reference_and_triton(
         (64, 32, None),
     ],
 )
-def test_outside_split_decode_keeps_triton(kernel, launches, tokens, heads, num_splits):
+def test_outside_split_decode_keeps_triton(
+    fp8_sparse_attention, kernel, launches, tokens, heads, num_splits
+):
     """Below the token threshold, one split (prefill widths, as a captured
     token-graph bucket sends them here), or more heads than the kernel."""
     torch.manual_seed(11)
@@ -146,7 +178,7 @@ def test_outside_split_decode_keeps_triton(kernel, launches, tokens, heads, num_
 
 
 @gfx942
-def test_graph_replay_matches_eager(kernel, launches):
+def test_graph_replay_matches_eager(fp8_sparse_attention, hip, kernel, launches):
     torch.manual_seed(13)
     case = _case(8, 16, 136)
     args = (*case, DIM**-0.5)
@@ -176,7 +208,7 @@ def _cpu_call(dtype=torch.int32):
     [(6, 640, 20), (8, 640, 20), (16, 640, 10), (32, 640, 5), (64, 640, 2)]
     + [(80, 640, 2), (81, 640, 1), (1024, 640, 1), (8, 100, 3), (8, 40, 1)],
 )
-def test_hip_split_policy(tokens, avg_keys, splits):
+def test_hip_split_policy(fp8_sparse_attention, tokens, avg_keys, splits):
     """About 160 (token, split) pairs, no split under 32 keys; one split
     means the call stays on Triton."""
     assert fp8_sparse_attention._hip_num_splits(tokens, avg_keys) == splits
@@ -186,7 +218,9 @@ def test_hip_split_policy(tokens, avg_keys, splits):
     "switch, gfx, builds",
     [("1", "gfx942", True), ("0", "gfx942", False), ("1", "gfx950", False)],
 )
-def test_warm_up_only_on_gfx942_with_the_switch(monkeypatch, switch, gfx, builds):
+def test_warm_up_only_on_gfx942_with_the_switch(
+    fp8_sparse_attention, hip, monkeypatch, switch, gfx, builds
+):
     calls = []
     monkeypatch.setenv("ATOM_DSV41_FP8_KV_HIP", switch)
     monkeypatch.setattr(fp8_sparse_attention, "get_gfx", lambda: gfx)
@@ -195,7 +229,9 @@ def test_warm_up_only_on_gfx942_with_the_switch(monkeypatch, switch, gfx, builds
     assert calls == (["cuda:0"] if builds else [])
 
 
-def test_other_gfx_keeps_triton_without_building(monkeypatch):
+def test_other_gfx_keeps_triton_without_building(
+    fp8_sparse_attention, hip, monkeypatch
+):
     def must_not_build(*args, **kwargs):
         raise AssertionError("asked the gfx942 kernel off gfx942")
 
@@ -205,24 +241,26 @@ def test_other_gfx_keeps_triton_without_building(monkeypatch):
     assert not fp8_sparse_attention.hip_applies(*_cpu_call())
 
 
-def test_switch_off_keeps_triton(monkeypatch):
+def test_switch_off_keeps_triton(fp8_sparse_attention, monkeypatch):
     monkeypatch.setenv("ATOM_DSV41_FP8_KV_HIP", "0")
     assert not fp8_sparse_attention.hip_applies(*_cpu_call())
 
 
-def test_int64_lists_keep_triton(monkeypatch):
+def test_int64_lists_keep_triton(fp8_sparse_attention, monkeypatch):
     monkeypatch.setenv("ATOM_DSV41_FP8_KV_HIP", "1")
     assert not fp8_sparse_attention.hip_applies(*_cpu_call(torch.int64))
 
 
 @pytest.fixture
-def fresh_kernel():
+def fresh_kernel(hip):
     hip._kernel.cache_clear()
     yield
     hip._kernel.cache_clear()
 
 
-def test_failed_build_warns_and_keeps_triton(monkeypatch, caplog, fresh_kernel):
+def test_failed_build_warns_and_keeps_triton(
+    hip, hip_gfx942, monkeypatch, caplog, fresh_kernel
+):
     def fail(*args, **kwargs):
         raise subprocess.CalledProcessError(1, ["hipcc"])
 
@@ -232,7 +270,7 @@ def test_failed_build_warns_and_keeps_triton(monkeypatch, caplog, fresh_kernel):
     assert "keeping Triton" in caplog.text
 
 
-def test_capture_never_builds(monkeypatch, fresh_kernel):
+def test_capture_never_builds(hip, hip_gfx942, monkeypatch, fresh_kernel):
     def built_in_capture(*args, **kwargs):
         raise AssertionError("hipcc ran inside a graph capture")
 
@@ -241,7 +279,7 @@ def test_capture_never_builds(monkeypatch, fresh_kernel):
     assert not hip._ready("cuda:0")
 
 
-def test_warm_up_skips_a_cpu_device(monkeypatch, fresh_kernel):
+def test_warm_up_skips_a_cpu_device(hip, hip_gfx942, monkeypatch, fresh_kernel):
     def must_not_build(*args, **kwargs):
         raise AssertionError("built for a CPU device")
 
@@ -249,7 +287,7 @@ def test_warm_up_skips_a_cpu_device(monkeypatch, fresh_kernel):
     hip.warm_up("cpu")
 
 
-def test_code_object_built_once_per_source_and_flags(monkeypatch, tmp_path):
+def test_code_object_built_once_per_source_and_flags(hip_gfx942, monkeypatch, tmp_path):
     builds = []
 
     def hipcc(cmd, **kwargs):
