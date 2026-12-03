@@ -20,12 +20,14 @@ with core_mgr.drained(timeout=300):
 2. The body runs.
 3. On exit, also on an exception or a timeout, it sends `resume_generation()`; what was held runs.
 
-**Ownership is by construction.** There is no pause id and no owner check: the scope is the owner, a second `drained()`
-while one is active is refused (`RuntimeError`), and an engine that is held (paused with `keep`, weights offloaded, a
-weight sync in progress) refuses the drain. The dedicated P/D prefill / decode instances and pipeline parallelism refuse
-too. The refusals are checked in the handler of `pause_generation`; the engines this drain had already closed are
-reopened by the `resume_generation` of the scope's exit. Note that this resume also ends a `keep` pause on the refusing
-engine: do not drain an engine something else has paused.
+**Ownership is by construction.** There is no pause id and no owner check: the scope is the owner, and a second
+`drained()` while one is active is refused (`RuntimeError`). An engine that is held (paused with `keep`, weights
+offloaded, a weight sync in progress), a dedicated P/D prefill / decode instance and pipeline parallelism refuse the
+drain (not supported for now): the `pause_generation(mode="drain")` handler answers `refused` (a reply, not an error, so the
+manager learns which engines took it), and `drained()` raises. The `resume_generation` at the scope's exit (also on
+a refusal, an exception or a timeout) is sent **only to the engines that accepted the drain**, so a `keep` pause of
+someone else on a refusing engine survives, and when every engine refused no resume is sent at all. (If the first send
+itself fails, so that which engines closed is unknown, the resume goes to all of them.)
 
 - **Held requests are ordinary waiting requests.** The handler sets `scheduler.admission_closed`; while it is set a
   request that has produced no token stays in the scheduler's waiting queue, in order (`_held_back`), and Phase 2 steps
