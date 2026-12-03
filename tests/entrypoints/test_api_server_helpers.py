@@ -1263,12 +1263,12 @@ def test_hub_flush_runs_even_when_the_local_flush_fails():
         raise RuntimeError("local flush")
 
     hub = SimpleNamespace(flush=lambda: calls.append("hub"))
-    flush = api_server._flush_local_and_hub(local, hub)
+    flush = api_server.chain_flush(local, hub.flush)
     with pytest.raises(RuntimeError):
         flush()
     assert calls == ["local", "hub"]
     calls.clear()
-    api_server._flush_local_and_hub(None, hub)()
+    api_server.chain_flush(None, hub.flush)()
     assert calls == ["hub"]
 
 
@@ -1523,6 +1523,9 @@ def test_the_workers_are_started_with_jemalloc_preloaded(monkeypatch, no_preload
             return {"index": index}
 
         def wait_for_workers(self, processes):
+            pass
+
+        def flush(self):
             pass
 
     from atom.entrypoints.openai import frontend_workers
