@@ -21,8 +21,6 @@ from atom.plugin.sglang.patches.qwen4_exp_recognition_patch import (
     rewrite_qwen4_exp_draft_hf_config,
 )
 from atom.plugin.sglang.patches.qwen4_exp_rocm_patch import (
-    _hip_topk1_tree_builder,
-    _hip_verify_tree_greedy,
     bf16_config_avoiding_gfx950_hipblaslt,
     note_qwen4_exp_from_identity,
 )
@@ -364,7 +362,7 @@ def test_draft_rewrite_rejects_unsupported_native_layout(layers, types):
     assert hf.num_hidden_layers == 48
 
 
-def test_qwen4_exp_identity_arms_hip_divert_without_is_qwen_qsa():
+def test_qwen4_exp_identity_arms_flash_workarounds_without_is_qwen_qsa():
     """#2427 returns before the is_qwen_qsa hook, so prepare_model arms this."""
     rocm_patch._qwen4_exp_hip = False
     note_qwen4_exp_from_identity("DeepseekV4ForCausalLM", "deepseek_v4")
@@ -441,159 +439,6 @@ def test_qwen4_gfx950_bf16_bypass_reads_the_gpu_arch_once(monkeypatch):
         assert queries == [0, 0]
     finally:
         rocm_patch._live_gfx.cache_clear()
-
-
-def test_hip_topk1_tree_build_uses_triton_only_for_qwen4_exp():
-    calls = []
-
-    def original(*args, **kwargs):
-        calls.append(("kernel", args[8], int(args[11])))
-
-    def triton_impl(*args, **kwargs):
-        topk = kwargs["topk"] if "topk" in kwargs else args[8]
-        calls.append(("triton", topk))
-
-    wrapped = _hip_topk1_tree_builder(original, triton_impl, bitpack_mode=2)
-    args = (None,) * 8
-    previous = rocm_patch._qwen4_exp_hip
-    try:
-        rocm_patch._qwen4_exp_hip = False
-        wrapped(*args, 1, 2, 3, 0)
-        rocm_patch._qwen4_exp_hip = True
-        wrapped(*args, 1, 2, 3, 0)
-        wrapped(*args, topk=1, tree_mask_mode=1)
-        wrapped(*args, 4, 3, 8, 0)
-        wrapped(*args, 1, 2, 3, 2)
-    finally:
-        rocm_patch._qwen4_exp_hip = previous
-    assert calls == [
-        ("kernel", 1, 0),
-        ("triton", 1),
-        ("triton", 1),
-        ("kernel", 4, 0),
-        ("kernel", 1, 2),
-    ]
-
-
-def _fake_eagle_utils(monkeypatch):
-    """An ``eagle_utils`` in the 0.5.23 layout: the tree kernels are module
-    globals, and the Triton variants come from ``spec_tree``."""
-    import sys
-    from enum import IntEnum
-    from types import ModuleType
-
-    class TreeMaskMode(IntEnum):
-        FULL_MASK = 0
-        QLEN_ONLY = 1
-        QLEN_ONLY_BITPACKING = 2
-
-    def kernel_build(*args, **kwargs):
-        return "kernel"
-
-    def triton_build(*args, **kwargs):
-        return "triton"
-
-    def kernel_verify(*args, **kwargs):
-        return args[0], args[1], args[2]
-
-    def triton_verify(**kwargs):
-        return None
-
-    eagle_utils = ModuleType("sglang.srt.speculative.eagle_utils")
-    eagle_utils._is_hip = True
-    eagle_utils.TreeMaskMode = TreeMaskMode
-    eagle_utils.verify_tree_greedy_func = kernel_verify
-    eagle_utils.build_tree_kernel_efficient_func = kernel_build
-    spec_tree = ModuleType("sglang.kernels.ops.speculative.spec_tree")
-    spec_tree.sgl_build_tree_kernel_triton = triton_build
-    spec_tree.verify_tree_greedy_triton = triton_verify
-    speculative = ModuleType("sglang.kernels.ops.speculative")
-    speculative.__path__ = []
-    speculative.spec_tree = spec_tree
-    modules = {
-        "sglang.srt.speculative.eagle_utils": eagle_utils,
-        "sglang.kernels.ops.speculative": speculative,
-        "sglang.kernels.ops.speculative.spec_tree": spec_tree,
-    }
-    for name, module in modules.items():
-        monkeypatch.setitem(sys.modules, name, module)
-    # ``import a.b.c as m`` reads the attribute off the parent package before
-    # sys.modules, so a real module already imported elsewhere would shadow the
-    # fake: point the parent attributes at the fakes too.
-    import sglang.kernels.ops as ops_pkg
-    import sglang.srt.speculative as spec_pkg
-
-    monkeypatch.setattr(spec_pkg, "eagle_utils", eagle_utils, raising=False)
-    monkeypatch.setattr(ops_pkg, "speculative", speculative, raising=False)
-    return eagle_utils, kernel_build, kernel_verify
-
-
-def test_hip_tree_divert_installs_on_sglang_0523_layout(monkeypatch):
-    """0.5.23 calls ``eagle_utils.build_tree_kernel_efficient_func`` and takes the
-    Triton kernels from ``spec_tree``."""
-    eagle_utils, kernel_build, kernel_verify = _fake_eagle_utils(monkeypatch)
-    previous = rocm_patch._qwen4_exp_hip
-    try:
-        rocm_patch._patch_hip_topk1_tree_kernel()
-        assert eagle_utils.build_tree_kernel_efficient_func is not kernel_build
-        assert eagle_utils.verify_tree_greedy_func is not kernel_verify
-        args = (None,) * 8
-        rocm_patch._qwen4_exp_hip = False
-        assert eagle_utils.build_tree_kernel_efficient_func(*args, 1, 2, 3, 0) == (
-            "kernel"
-        )
-        rocm_patch._qwen4_exp_hip = True
-        assert eagle_utils.build_tree_kernel_efficient_func(*args, 1, 2, 3, 0) == (
-            "triton"
-        )
-        assert eagle_utils.build_tree_kernel_efficient_func(*args, 4, 3, 8, 0) == (
-            "kernel"
-        )
-    finally:
-        rocm_patch._qwen4_exp_hip = previous
-
-
-def test_hip_verify_tree_greedy_uses_triton_only_for_qwen4_exp():
-    seen = {}
-    original_calls = []
-
-    def original(*args, **kwargs):
-        original_calls.append(kwargs.get("topk", args[8] if len(args) > 8 else None))
-        return args[0], args[1], args[2]
-
-    def triton_impl(**kwargs):
-        seen.update(kwargs)
-        kwargs["predicts"][:] = 7
-
-    wrapped = _hip_verify_tree_greedy(original, triton_impl)
-    predicts = torch.zeros(3, dtype=torch.int32)
-    accept_index = torch.full((1, 3), -1, dtype=torch.int32)
-    accept_num = torch.empty(1, dtype=torch.int32)
-    tensors = (
-        predicts,
-        accept_index,
-        accept_num,
-        torch.zeros(1, 3, dtype=torch.long),
-        torch.zeros(1, 3, dtype=torch.long),
-        torch.zeros(1, 3, dtype=torch.long),
-        torch.zeros(1, 3, dtype=torch.long),
-        torch.zeros(1, 3, dtype=torch.long),
-    )
-    previous = rocm_patch._qwen4_exp_hip
-    try:
-        rocm_patch._qwen4_exp_hip = False
-        stayed = wrapped(*tensors, topk=1)
-        rocm_patch._qwen4_exp_hip = True
-        out = wrapped(*tensors, topk=1)
-    finally:
-        rocm_patch._qwen4_exp_hip = previous
-    assert original_calls == [1]
-    assert stayed[0] is predicts
-    assert seen["predicts"] is predicts
-    assert seen["retrieve_index"].shape == (1, 3)
-    assert out[0][0].item() == 7
-    assert out[1] is accept_index
-    assert out[2] is accept_num
 
 
 def test_stacked_loader_sees_only_the_routed_ep_range():
