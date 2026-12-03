@@ -339,7 +339,15 @@ class LumenConfig:
         if self.hf_attn_patch:
             self._patch_sdpa()
 
-        # 1c. Linear GEMM patching (BF16 AITER Triton)
+        # 1c. HuggingFace RoPE patching
+        if self.fused_rope:
+            self._patch_hf_rope()
+
+        # 1d. HuggingFace MLP activation patching
+        if self.fused_mlp:
+            self._patch_hf_mlp(model)
+
+        # 1e. Linear GEMM patching (BF16 AITER Triton)
         if self.lumen_linear:
             self._patch_linear(model)
 
@@ -461,6 +469,8 @@ class LumenConfig:
         return model
 
     def _patch_norms(self, model) -> None:
+        import types
+
         import torch
 
         from atomrl.lumen.ops.normalization import LumenLayerNorm, LumenRMSNorm
@@ -476,6 +486,23 @@ class LumenConfig:
                     "Qwen2RMSNorm",
                     "Qwen3RMSNorm",
                 ):
+                    if getattr(self, "_preserve_parameter_identity", False):
+                        from atomrl.lumen.ops.normalization.rmsnorm import rmsnorm
+
+                        def _rms_forward(module, hidden_states):
+                            module._lumen_norm_calls += 1
+                            eps = getattr(
+                                module,
+                                "eps",
+                                getattr(module, "variance_epsilon", 1e-6),
+                            )
+                            return rmsnorm(hidden_states, module.weight, eps)
+
+                        child._lumen_norm_original_forward = child.forward
+                        child._lumen_norm_calls = 0
+                        child.forward = types.MethodType(_rms_forward, child)
+                        count += 1
+                        continue
                     hidden = child.weight.shape[0]
                     eps = getattr(
                         child, "eps", getattr(child, "variance_epsilon", 1e-6)
@@ -496,6 +523,23 @@ class LumenConfig:
                     setattr(module, attr_name, repl)
                     count += 1
                 elif cls_name in ("LayerNorm",):
+                    if getattr(self, "_preserve_parameter_identity", False):
+                        from atomrl.lumen.ops.normalization.layernorm import layernorm
+
+                        def _layer_forward(module, hidden_states):
+                            module._lumen_norm_calls += 1
+                            return layernorm(
+                                hidden_states,
+                                module.weight,
+                                module.bias,
+                                module.eps,
+                            )
+
+                        child._lumen_norm_original_forward = child.forward
+                        child._lumen_norm_calls = 0
+                        child.forward = types.MethodType(_layer_forward, child)
+                        count += 1
+                        continue
                     hidden = (
                         child.weight.shape[0]
                         if child.weight is not None
@@ -534,6 +578,96 @@ class LumenConfig:
         from atomrl.lumen.ops.attention.hf_patch import patch_sdpa
 
         patch_sdpa()
+
+    @staticmethod
+    def _patch_hf_rope() -> None:
+        """Patch HuggingFace LLaMA RoPE with Lumen's autograd-safe wrapper."""
+        try:
+            from transformers.models.llama import modeling_llama
+        except ImportError as exc:
+            raise RuntimeError(
+                "fused_rope currently supports HuggingFace LLaMA models only"
+            ) from exc
+
+        if hasattr(modeling_llama, "_lumen_rope_original"):
+            return
+
+        from atomrl.lumen.ops.rope import apply_rotary_qk_autograd
+
+        original = modeling_llama.apply_rotary_pos_emb
+
+        def _lumen_rope(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
+            if unsqueeze_dim != 1 or q.dim() != 4 or k.dim() != 4:
+                return original(q, k, cos, sin, position_ids, unsqueeze_dim)
+            modeling_llama._lumen_rope_calls += 1
+            return apply_rotary_qk_autograd(q, k, cos, sin)
+
+        modeling_llama._lumen_rope_original = original
+        modeling_llama._lumen_rope_calls = 0
+        modeling_llama.apply_rotary_pos_emb = _lumen_rope
+
+    @staticmethod
+    def _patch_hf_mlp(model) -> None:
+        """Patch HuggingFace LLaMA MLP activation without replacing parameters."""
+        from atomrl.lumen.ops.fused_swiglu import fused_swiglu_pair
+
+        for module in model.modules():
+            if type(module).__name__ != "LlamaMLP":
+                continue
+            if getattr(module, "_lumen_fused_mlp_patched", False):
+                continue
+            if not all(
+                hasattr(module, name) for name in ("gate_proj", "up_proj", "down_proj")
+            ):
+                continue
+            activation_name = (
+                getattr(module.act_fn, "__name__", "") or type(module.act_fn).__name__
+            ).lower()
+            if "silu" not in activation_name:
+                continue
+
+            def _make_fused_forward(mlp):
+                fused_quant_requested = (
+                    os.environ.get("LUMEN_FUSED_SWIGLU_QUANT", "0") == "1"
+                )
+
+                def _fused_forward(hidden_states):
+                    mlp._lumen_fused_mlp_calls += 1
+                    gate = mlp.gate_proj(hidden_states)
+                    up = mlp.up_proj(hidden_states)
+                    activated = fused_swiglu_pair(gate, up)
+                    cache_enabled = (
+                        fused_quant_requested
+                        and getattr(mlp.down_proj, "_quant_enabled", False)
+                        and getattr(
+                            mlp.down_proj,
+                            "_quant_scaling_type",
+                            None,
+                        )
+                        != "delayed"
+                    )
+                    if cache_enabled:
+                        from atomrl.lumen.models._swiglu_fp8_fuse import (
+                            try_fused_swiglu_fp8,
+                        )
+
+                        try_fused_swiglu_fp8(activated)
+                    try:
+                        return mlp.down_proj(activated)
+                    finally:
+                        if cache_enabled:
+                            from atomrl.lumen.models._swiglu_fp8_fuse import (
+                                discard_swiglu_fp8_cache,
+                            )
+
+                            discard_swiglu_fp8_cache()
+
+                return _fused_forward
+
+            module._lumen_fused_mlp_original_forward = module.forward
+            module._lumen_fused_mlp_calls = 0
+            module.forward = _make_fused_forward(module)
+            module._lumen_fused_mlp_patched = True
 
     @staticmethod
     def _auto_tune_bf16_gemm(model) -> None:
@@ -582,10 +716,13 @@ class LumenConfig:
 
                 def _make_aiter_forward(mod):
                     def _aiter_forward(input):
+                        mod._lumen_linear_calls += 1
                         return _GemmA16W16Fn.apply(input, mod.weight, mod.bias)
 
                     return _aiter_forward
 
+                module._lumen_linear_patched = True
+                module._lumen_linear_calls = 0
                 module.forward = _make_aiter_forward(module)
                 count += 1
 

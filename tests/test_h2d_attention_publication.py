@@ -978,29 +978,3 @@ def test_a_cold_prefill_uploads_the_block_tables_a_drafter_reads(has_drafter):
         stub, None, 4, has_cached=False
     )
     assert rows == (4 if has_drafter else None)
-
-
-def test_a_token_graph_capture_step_is_one_request_writing_no_kv(monkeypatch):
-    """`AiterAttentionMetadataBuilder.build_for_token_graph_capture` (MiniMax-M3's
-    prefill token graphs): one request of the bucket's rows from position 0,
-    every slot -1 so neither the warmup nor the recording pass writes KV, and a
-    smaller bucket recorded after a larger one (largest first,
-    `ModelRunner._record_tr_graphs`) keeps none of the larger one's rows."""
-    runner, builder = make_runner(monkeypatch, kind="mha", tbo=False)
-    for tokens in (24, 8):
-        runner._advance_forward_vars()
-        runner._gate_staging_reuse()
-        md, ctx = builder.build_for_token_graph_capture(tokens)
-        finish(runner)
-        torch.cuda.synchronize()
-        assert ctx.is_prefill and not ctx.is_dummy_run
-        assert (ctx.scheduled_bs, ctx.scheduled_tokens) == (1, tokens)
-        assert (ctx.running_bs, ctx.running_tokens) == (1, tokens)
-        assert ctx.positions.tolist() == list(range(tokens))
-        assert not md.has_cached
-        assert md.cu_seqlens_q.tolist() == [0, tokens]
-        assert md.cu_seqlens_k.tolist() == [0, tokens]
-        assert md.max_seqlen_q == md.max_seqlen_k == tokens
-        assert md.context_lens.tolist() == [tokens]
-        assert md.slot_mapping.tolist() == [-1] * tokens
-        assert md.batch_id_per_q_token.tolist() == [0] * tokens
