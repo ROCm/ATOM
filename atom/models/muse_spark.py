@@ -25,6 +25,7 @@ out below:
 """
 
 import logging
+import os
 from typing import ClassVar
 
 import torch
@@ -144,6 +145,15 @@ def _slot_moe_unsupported(experts, atom_config) -> str | None:
 
 
 # ── modules ────────────────────────────────────────────────────────────────
+
+
+def _use_muse_flydsl(atom_config: Config) -> bool:
+    return (
+        os.environ.get("ATOM_MUSE_FLYDSL", "1") == "1"
+        and get_gfx() == "gfx1250"
+        and atom_config.torch_dtype == torch.bfloat16
+        and atom_config.hf_config.hidden_size == 8192
+    )
 
 
 class MuseRMSNorm(nn.Module):
@@ -282,11 +292,15 @@ class MuseSparkAttention(nn.Module):
             else None
         )
         sliding = config.layer_types[layer_num] == "sliding_attention"
-        self.use_fused_rope_cache = (
+        self.use_muse_flydsl = _use_muse_flydsl(atom_config)
+        has_rope_tables = (
             self.rotary_emb is not None
             and hasattr(self.rotary_emb, "cos_cache")
             and hasattr(self.rotary_emb, "sin_cache")
             and self.rotary_emb.cos_cache.dtype == torch.bfloat16
+        )
+        self.use_fused_rope_cache = (
+            (has_rope_tables or (self.use_muse_flydsl and self.rotary_emb is None))
             and get_gfx() == "gfx1250"
             and self.head_dim == 64
             and atom_config.kv_cache_dtype == "bf16"
@@ -304,6 +318,8 @@ class MuseSparkAttention(nn.Module):
                 "rotary_emb": self.rotary_emb,
                 "muse_q_scale": self.qk_scale,
                 "muse_norm_eps": self.norm_eps,
+                "muse_reuse_v": self.use_muse_flydsl,
+                "muse_max_model_len": atom_config.max_model_len,
             }
         self.attn = Attention(
             self.num_heads,
@@ -384,6 +400,17 @@ class MuseSparkMoE(nn.Module):
         self.route_scale = config.routed_scaling_factor
         self.expert_dim = config.moe_hidden_size
         self.post_norm_eps = config.post_norm_eps
+        self.use_muse_flydsl = (
+            _use_muse_flydsl(atom_config)
+            and self.expert_dim == 4096
+            and self.top_k == 8
+        )
+        if self.use_muse_flydsl:
+            from aiter.ops.flydsl.muse_post_expert_combine import (
+                flydsl_muse_post_expert_combine,
+            )
+
+            self._flydsl_combine = flydsl_muse_post_expert_combine
 
         self.gate = MuseRouter(config.hidden_size, config.num_local_experts)
         self.pre_expert_proj = ReplicatedLinear(
@@ -509,12 +536,25 @@ class MuseSparkMoE(nn.Module):
         # zero elsewhere, so the sum is reduced after the combine instead.
         if self.experts.tp_size > 1:
             y = tensor_model_parallel_all_reduce(y)
-        out = post_expert_combine(
-            y.view(tokens, self.top_k, self.expert_dim),
-            scores,
-            self.post_expert_norm.effective_weight,
-            self.post_norm_eps,
-        )
+        slots = y.view(tokens, self.top_k, self.expert_dim)
+        if (
+            self.use_muse_flydsl
+            and slots.dtype == torch.bfloat16
+            and slots.is_contiguous()
+        ):
+            out = self._flydsl_combine(
+                slots,
+                scores.float().contiguous(),
+                self.post_expert_norm.effective_weight,
+                self.post_norm_eps,
+            )
+        else:
+            out = post_expert_combine(
+                slots,
+                scores,
+                self.post_expert_norm.effective_weight,
+                self.post_norm_eps,
+            )
         if self.experts.tp_size == 1 and self.experts.ep_size > 1:
             out = tensor_model_parallel_all_reduce(out)
         return self.post_expert_proj(out)
@@ -544,6 +584,12 @@ class MuseSparkDecoderLayer(nn.Module):
         self.post_feedforward_residual_gate = MuseResidualGate(
             config.hidden_size, temperature
         )
+        if _use_muse_flydsl(atom_config):
+            from aiter.ops.flydsl.muse_residual_gate import (
+                flydsl_muse_residual_gate_rmsnorm,
+            )
+
+            self._flydsl_gate = flydsl_muse_residual_gate_rmsnorm
 
     def forward(self, positions: torch.Tensor, stream: torch.Tensor) -> torch.Tensor:
         attn_in = self.input_layernorm(stream).to(torch.bfloat16)
@@ -556,6 +602,43 @@ class MuseSparkDecoderLayer(nn.Module):
         ffn_out = self.post_feedforward_layernorm(ffn_out).to(ffn_out.dtype)
         return self.post_feedforward_residual_gate(stream, ffn_out)
 
+    def forward_flydsl(
+        self,
+        positions: torch.Tensor,
+        stream: torch.Tensor,
+        attn_in: torch.Tensor,
+        next_norm: MuseRMSNorm | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        attn_out = self.self_attn(positions, attn_in)
+        gate = self.post_attention_residual_gate
+        norm = self.pre_feedforward_layernorm
+        stream, ffn_in = self._flydsl_gate(
+            stream,
+            attn_out,
+            gate.alpha,
+            gate.beta,
+            norm.effective_weight,
+            post_eps=self.post_attn_eps,
+            pre_eps=norm.eps,
+        )
+        ffn_out = self.mlp(ffn_in)
+        post = self.post_feedforward_layernorm
+        gate = self.post_feedforward_residual_gate
+        if next_norm is None:
+            # The final norm consumes a BF16-rounded residual stream.
+            branch = post(ffn_out).to(ffn_out.dtype)
+            return gate(stream, branch), None
+        return self._flydsl_gate(
+            stream,
+            ffn_out,
+            gate.alpha,
+            gate.beta,
+            next_norm.effective_weight,
+            post_weight=post.effective_weight,
+            post_eps=post.eps,
+            pre_eps=next_norm.eps,
+        )
+
 
 @support_torch_compile
 class MuseSparkTextModel(nn.Module):
@@ -565,6 +648,7 @@ class MuseSparkTextModel(nn.Module):
         if get_pp_group().world_size > 1:
             raise NotImplementedError("Muse Spark does not support pipeline parallel")
         self.config = config
+        self.use_muse_flydsl = _use_muse_flydsl(atom_config)
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size, config.hidden_size
         )
@@ -578,6 +662,19 @@ class MuseSparkTextModel(nn.Module):
         self.norm = MuseRMSNorm(
             config.hidden_size, config.rms_norm_eps, gain_center=0.0
         )
+        if self.use_muse_flydsl:
+            layers = self.layers[self.start_layer : self.end_layer]
+            logging.getLogger(__name__).info(
+                "Muse FlyDSL enabled: %d decoder layers, %d MoE layers, %d QKV layers (%d no-RoPE)",
+                len(layers),
+                sum(layer.mlp.use_muse_flydsl for layer in layers),
+                sum(layer.self_attn.use_fused_rope_cache for layer in layers),
+                sum(
+                    layer.self_attn.use_fused_rope_cache
+                    and layer.self_attn.rotary_emb is None
+                    for layer in layers
+                ),
+            )
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -596,8 +693,21 @@ class MuseSparkTextModel(nn.Module):
         else:
             h = inputs_embeds
         stream = h.float()
-        for layer in self.layers[self.start_layer : self.end_layer]:
-            stream = layer(positions, stream)
+        layers = self.layers[self.start_layer : self.end_layer]
+        if self.use_muse_flydsl and len(layers) > 0:
+            attn_in = layers[0].input_layernorm(stream).to(torch.bfloat16)
+            for index, layer in enumerate(layers):
+                next_norm = (
+                    layers[index + 1].input_layernorm
+                    if index + 1 < len(layers)
+                    else None
+                )
+                stream, attn_in = layer.forward_flydsl(
+                    positions, stream, attn_in, next_norm
+                )
+        else:
+            for layer in layers:
+                stream = layer(positions, stream)
         return self.norm(stream.to(torch.bfloat16)).to(torch.bfloat16)
 
 
