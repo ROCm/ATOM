@@ -1,6 +1,6 @@
 # DeepSeek-V4
 
-Native Megatron training for DeepSeek-V4 with Lumen's `get_dsv4_spec` and a GRPO policy loss on MI308X. The model implementation is `lumen/models/dsv4/`. Source: [`examples/dsv4`](https://github.com/ROCm/ATOM/tree/main/atomrl/lumen/examples/dsv4).
+Native Megatron training for DeepSeek-V4 with Lumen's `get_dsv4_spec` and a GRPO policy loss on MI308X. The model implementation is `lumen/models/dsv4/`. Source: [`examples/dsv4`](https://github.com/ROCm/ATOM/tree/main/atomrl/examples/sft/dsv4).
 
 ## Training paths
 
@@ -42,7 +42,7 @@ Hyper-Connections (mHC) call AITER's DSV4 fused API directly. `tile_kernels` is 
 
 ## Megatron patches
 
-DeepSeek-V4 changes to Megatron are split into SOURCE (on-disk) and runtime (import/build-time) patches, both listed in the {doc}`/lumen/advance/patch_registry`:
+DeepSeek-V4 changes to Megatron are split into SOURCE (on-disk) and runtime (import/build-time) patches, both listed in [`PATCHES.md`](https://github.com/ROCm/ATOM/blob/main/atomrl/lumen/examples/dsv4/PATCHES.md):
 
 ```bash
 PYTHONPATH=~/ATOM/atomrl python3 examples/dsv4/patch_megatron_source.py --list --tag dsv4   # host / CI

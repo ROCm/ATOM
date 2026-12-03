@@ -1,6 +1,6 @@
 # Overview
 
-**AtomRL** is an AMD-native post-training library for large language and diffusion models. It runs reinforcement learning (GRPO, DAPO, PPO, and FlowGRPO for diffusion models) and Speculative Decoding Draft Distillation (SDDD) on AMD Instinct GPUs, with [ATOM](https://github.com/ROCm/ATOM) for rollout and {doc}`Lumen </lumen/index>` for training. Designed for reproducibility and scale, AtomRL runs from a single-GPU quick start to disaggregated multi-node training, and ships inside [ROCm/ATOM](https://github.com/ROCm/ATOM/tree/main/atomrl) as the separate `atomrl` distribution.
+**AtomRL** is an AMD-native post-training library for large language and diffusion models. It runs reinforcement learning (GRPO, DAPO, PPO, and FlowGRPO for diffusion models) and Speculative Decoding Draft Distillation (SDDD) on AMD Instinct GPUs, with [ATOM](https://github.com/ROCm/ATOM) for rollout and [Lumen](https://github.com/ROCm/ATOM/tree/main/atomrl/lumen) for training. Designed for reproducibility and scale, AtomRL runs from a single-GPU quick start to disaggregated multi-node training, and ships inside [ROCm/ATOM](https://github.com/ROCm/ATOM/tree/main/atomrl) as the separate `atomrl` distribution.
 
 ## What you can expect
 
@@ -76,6 +76,7 @@ examples/ppo_training
 examples/fp8_training
 examples/flowgrpo_training
 examples/sddd_training
+examples/sft/index
 ```
 
 ```{toctree}
@@ -89,20 +90,6 @@ advance/moe_r3
 advance/distributed
 advance/sddd
 advance/plugins
-```
-
-```{toctree}
-:hidden:
-:caption: Lumen
-
-Overview <lumen/index>
-lumen/quickstart/index
-lumen/examples/index
-lumen/advance/index
-lumen/containers/docker
-lumen/development/testing
-lumen/architecture
-lumen/api/index
 ```
 
 ```{toctree}

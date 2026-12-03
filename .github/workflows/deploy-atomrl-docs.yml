@@ -39,7 +39,7 @@ jobs:
           sphinx-build -W --keep-going -b html \
             atomrl/atomrl-docs/docs/source /tmp/atomrl-docs
           test -f /tmp/atomrl-docs/index.html
-          test -f /tmp/atomrl-docs/lumen/index.html
+          test -f /tmp/atomrl-docs/examples/sft/index.html
 
       - name: Generate redirects from the old Lumen site
         run: |
@@ -48,14 +48,30 @@ jobs:
 
           built = Path("/tmp/atomrl-docs")
           out = Path("/tmp/lumen-redirects")
-          special = {
-              "development/documentation.html": "development/documentation.html",
-              "search.html": "search.html",
-              "genindex.html": "genindex.html",
-          }
-          pages = {p.relative_to(built / "lumen").as_posix(): "lumen/" + p.relative_to(built / "lumen").as_posix()
-                   for p in (built / "lumen").rglob("*.html")}
-          pages.update(special)
+          old_pages = [
+              "index", "roadmap", "architecture", "search", "genindex",
+              "about/backends", "about/features", "about/model_support", "about/performance",
+              "advance/distributed", "advance/feature_catalog", "advance/fp8_training",
+              "advance/lora", "advance/mxfp4_training", "advance/patch_registry",
+              "api/modules", "api/ops", "api/quantize",
+              "containers/docker", "development/documentation", "development/testing",
+              "environment/multi_node", "environment/single_node",
+              "quickstart/install", "quickstart/quick_start",
+              "examples/dsv4", "examples/llama2_sft", "examples/llama31_pretrain",
+              "examples/qwen3", "examples/runbook", "examples/veomni",
+          ]
+          same = {"roadmap", "search", "genindex", "containers/docker",
+                  "development/documentation", "development/testing"}
+          pages = {}
+          for page in old_pages:
+              if page.startswith("examples/"):
+                  target = "examples/sft/" + page.split("/", 1)[1]
+              elif page in same:
+                  target = page
+              else:
+                  target = "index"
+              assert (built / f"{target}.html").is_file(), target
+              pages[f"{page}.html"] = f"{target}.html"
           for rel, target in pages.items():
               up = "../" * (rel.count("/") + 1)
               url = f"{up}atomrl/{target}"

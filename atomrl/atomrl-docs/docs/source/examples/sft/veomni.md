@@ -1,6 +1,6 @@
 # Diffusion Models on VeOmni
 
-Lumen accelerates diffusion-model training on [VeOmni](https://github.com/ByteDance-Seed/VeOmni) without modifying VeOmni or the installed AITER. Reusable optimizations are switched on through `LumenConfig`; `veomni_patches/` keeps only VeOmni-specific workarounds. Source: [`examples/perf-veomni`](https://github.com/ROCm/ATOM/tree/main/atomrl/lumen/examples/perf-veomni) ([English report](https://github.com/ROCm/ATOM/blob/main/atomrl/lumen/examples/perf-veomni/README_EN.md)).
+Lumen accelerates diffusion-model training on [VeOmni](https://github.com/ByteDance-Seed/VeOmni) without modifying VeOmni or the installed AITER. Reusable optimizations are switched on through `LumenConfig`; `veomni_patches/` keeps only VeOmni-specific workarounds. Source: [`examples/perf-veomni`](https://github.com/ROCm/ATOM/tree/main/atomrl/examples/sft/perf-veomni) ([English report](https://github.com/ROCm/ATOM/blob/main/atomrl/examples/sft/perf-veomni/README_EN.md)).
 
 ## Results
 
@@ -32,4 +32,4 @@ The performance tables were measured on an earlier experimental FlyDSL path. The
 
 ## In RL
 
-The same `rmsnorm_fuse` and `local_adamw` patches cut actor time by 8% in AtomRL's Qwen-Image FlowGRPO example; see the {doc}`AtomRL FlowGRPO page </examples/flowgrpo_training>`. A SimWAM Wan2.2 VAE example at NAVSIM GRPO shapes and new SDPA/LayerNorm switches for SimWAM are in review; see {doc}`/lumen/roadmap`.
+The same `rmsnorm_fuse` and `local_adamw` patches cut actor time by 8% in AtomRL's Qwen-Image FlowGRPO example; see the {doc}`AtomRL FlowGRPO page </examples/flowgrpo_training>`. A SimWAM Wan2.2 VAE example at NAVSIM GRPO shapes and new SDPA/LayerNorm switches for SimWAM are in review; see {doc}`/roadmap`.

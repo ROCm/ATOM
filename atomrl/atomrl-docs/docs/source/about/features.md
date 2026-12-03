@@ -24,4 +24,4 @@ The following are open or draft pull requests; the {doc}`/roadmap` page links ea
 - **Observability** — AtomRL Insight: where an RL step's time goes, data staleness and token utilization.
 - **New examples** — SimWAM NAVSIM FlowGRPO, and Kimi-K3 DSpark SDDD transfer optimization.
 - **Framework integrations** — refreshed verl, VIME, MILES and slime adapters.
-- **Lumen** — MXFP4 through upstream AITER APIs, and Kimi-K3/K3.1 and GLM-5.3 training kernels; see the {doc}`Lumen roadmap </lumen/roadmap>`.
+- **Lumen** — MXFP4 through upstream AITER APIs, and Kimi-K3/K3.1 and GLM-5.3 training kernels; see the {doc}`/roadmap`.

@@ -35,7 +35,7 @@ MODE=fp8_blockwise SEQ_LEN=2048 TRAIN_STEPS=20 bash examples/llama2/run_fsdp_lor
 PRECISION=bf16 TRAIN_STEPS=20 bash examples/llama2/run_pretrain_llama2_7b.sh
 ```
 
-The 20-step runbook rows 1–4 cover these launchers on 8× MI350X; see {doc}`/lumen/examples/runbook`.
+The 20-step runbook rows 1–4 cover these launchers on 8× MI350X; see {doc}`/examples/sft/runbook`.
 
 ## Enabling FP8
 
@@ -51,7 +51,7 @@ This patches all eligible linear and attention layers for FP8 execution. No mode
 
 ## LoRA Support
 
-LoRA runs through `run_lora_finetune_llama2_70b.sh` (Megatron) and `run_fsdp_lora_7b.sh` (FSDP); `run_finetune.sh` lists every environment variable and default. See {doc}`/lumen/advance/lora` for details on LoRA configuration.
+LoRA runs through `run_lora_finetune_llama2_70b.sh` (Megatron) and `run_fsdp_lora_7b.sh` (FSDP); `run_finetune.sh` lists every environment variable and default.
 
 ## DeepSpeed ZeRO Pretraining (Llama2-7B)
 
@@ -64,15 +64,15 @@ pip install hjson==3.1.0
 pip install --no-deps accelerate==1.14.0 deepspeed==0.19.8
 pip install --no-deps -e ./atomrl
 
-docker build -f atomrl/lumen/examples/llama2/Dockerfile.deepspeed -t atomrl-lumen-deepspeed .
+docker build -f atomrl/examples/sft/llama2/Dockerfile.deepspeed -t atomrl-lumen-deepspeed .
 ```
 
 Then launch:
 
 ```bash
-ZERO_STAGE=2 PRECISION=bf16 bash atomrl/lumen/examples/llama2/run_deepspeed_pretrain_llama2_7b.sh
-ZERO_STAGE=2 PRECISION=fp8 FP8_SCALING=dynamic bash atomrl/lumen/examples/llama2/run_deepspeed_pretrain_llama2_7b.sh
-ZERO_STAGE=3 PRECISION=bf16 bash atomrl/lumen/examples/llama2/run_deepspeed_pretrain_llama2_7b.sh
+ZERO_STAGE=2 PRECISION=bf16 bash atomrl/examples/sft/llama2/run_deepspeed_pretrain_llama2_7b.sh
+ZERO_STAGE=2 PRECISION=fp8 FP8_SCALING=dynamic bash atomrl/examples/sft/llama2/run_deepspeed_pretrain_llama2_7b.sh
+ZERO_STAGE=3 PRECISION=bf16 bash atomrl/examples/sft/llama2/run_deepspeed_pretrain_llama2_7b.sh
 ```
 
 | Variable | Default | Notes |
@@ -110,4 +110,4 @@ CPU/NVMe offload, DeepSpeed-native FP8, LoRA and FP8 attention are rejected befo
 
 ## Source
 
-Full example code: [`examples/llama2/`](https://github.com/ROCm/ATOM/tree/main/atomrl/lumen/examples/llama2)
+Full example code: [`examples/llama2/`](https://github.com/ROCm/ATOM/tree/main/atomrl/examples/sft/llama2)

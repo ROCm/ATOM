@@ -29,11 +29,11 @@ MODEL=llama31 TRAIN_STEPS=20 bash examples/run_fp8_blockwise_pretrain.sh        
 
 ## DeepSpeed ZeRO
 
-`pretrain_llama31_deepspeed.py` runs Llama 3.1 on DeepSpeed under the same contract as the {doc}`Llama 2 DeepSpeed example </lumen/examples/llama2_sft>`: ZeRO-1/2 with BF16 or Lumen FP8 compute, ZeRO-3 BF16 only; offload and DeepSpeed-native FP8 are rejected. Install DeepSpeed with `--no-deps` as shown there, then from the ATOM repository root:
+`pretrain_llama31_deepspeed.py` runs Llama 3.1 on DeepSpeed under the same contract as the {doc}`Llama 2 DeepSpeed example </examples/sft/llama2_sft>`: ZeRO-1/2 with BF16 or Lumen FP8 compute, ZeRO-3 BF16 only; offload and DeepSpeed-native FP8 are rejected. Install DeepSpeed with `--no-deps` as shown there, then from the ATOM repository root:
 
 ```bash
 torchrun --standalone --nproc_per_node=8 \
-    atomrl/lumen/examples/llama31/pretrain_llama31_deepspeed.py \
+    atomrl/examples/sft/llama31/pretrain_llama31_deepspeed.py \
     --tokenizer-name-or-path /models/NousResearch/Meta-Llama-3.1-8B \
     --train-data-path /data/train.jsonl \
     --zero-stage 2 \
@@ -81,7 +81,7 @@ config = QuantConfig(
 
 ## Reference: 20 steps on 8× MI350X
 
-From the {doc}`runbook </lumen/examples/runbook>` (historical runbook image; micro-batch 1, global batch 8, seq 2048, seed 1234; step time is the median of steps 2–20, mock data):
+From the {doc}`runbook </examples/sft/runbook>` (historical runbook image; micro-batch 1, global batch 8, seq 2048, seed 1234; step time is the median of steps 2–20, mock data):
 
 | Precision | Step time | Loss at step 20 | Val loss |
 |---|---|---|---|
@@ -93,4 +93,4 @@ At this small batch and sequence length the FP8 runs are slower than BF16; they 
 
 ## Source
 
-Full example code: [`examples/llama31/`](https://github.com/ROCm/ATOM/tree/main/atomrl/lumen/examples/llama31)
+Full example code: [`examples/llama31/`](https://github.com/ROCm/ATOM/tree/main/atomrl/examples/sft/llama31)

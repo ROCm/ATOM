@@ -1,6 +1,6 @@
 # Qwen3
 
-Qwen3-8B recipes cover FSDP / FSDP2 LoRA SFT with FP8 blockwise2d, MXFP4 SFT and pretraining on gfx950, and Megatron pretraining in BF16, FP8 delayed and MXFP4. Qwen3-30B-A3B (128 experts) runs with FSDP2 and DP×EP. Source: [`examples/qwen3`](https://github.com/ROCm/ATOM/tree/main/atomrl/lumen/examples/qwen3), [`examples/qwen3-30b-a3b`](https://github.com/ROCm/ATOM/tree/main/atomrl/lumen/examples/qwen3-30b-a3b).
+Qwen3-8B recipes cover FSDP / FSDP2 LoRA SFT with FP8 blockwise2d, MXFP4 SFT and pretraining on gfx950, and Megatron pretraining in BF16, FP8 delayed and MXFP4. Qwen3-30B-A3B (128 experts) runs with FSDP2 and DP×EP. Source: [`examples/qwen3`](https://github.com/ROCm/ATOM/tree/main/atomrl/examples/sft/qwen3), [`examples/qwen3-30b-a3b`](https://github.com/ROCm/ATOM/tree/main/atomrl/examples/sft/qwen3-30b-a3b).
 
 ## Qwen3-8B LoRA SFT — FSDP + FP8 blockwise2d
 
@@ -67,7 +67,7 @@ When memory is tight, drop `GRAD_CKPT=0` and `SHARDING`; the lossless flags alon
 
 ## Qwen3-8B MXFP4 (gfx950)
 
-`run_qwen3_fsdp_mxfp4_sft.sh` (LoRA SFT), `run_qwen3_fsdp_mxfp4_pretrain.sh` (full-parameter FSDP2 pretrain) and `run_pretrain_qwen3_8b_mxfp4.sh` (Megatron) are the MXFP4 launchers; `run_qwen3_fsdp.sh` rejects `MODE=mxfp4`. See {doc}`/lumen/advance/mxfp4_training` for the recipe, packed-FP4 all-gather and measured step times.
+`run_qwen3_fsdp_mxfp4_sft.sh` (LoRA SFT), `run_qwen3_fsdp_mxfp4_pretrain.sh` (full-parameter FSDP2 pretrain) and `run_pretrain_qwen3_8b_mxfp4.sh` (Megatron) are the MXFP4 launchers; `run_qwen3_fsdp.sh` rejects `MODE=mxfp4`.
 
 ## Qwen3-8B Megatron pretraining (8× MI325X)
 

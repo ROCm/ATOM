@@ -1,6 +1,6 @@
 # Runbook
 
-Small, single-node training recipes used to check a new feature. Each row is one command, and every command runs 20 steps. Rows are ordered by model, then by precision: BF16, FP8 delayed, FP8 blockwise, MXFP4. Source: [`atomrl/lumen/examples/README.md`](https://github.com/ROCm/ATOM/blob/main/atomrl/lumen/examples/README.md).
+Small, single-node training recipes used to check a new feature. Each row is one command, and every command runs 20 steps. Rows are ordered by model, then by precision: BF16, FP8 delayed, FP8 blockwise, MXFP4. Source: [`atomrl/examples/sft/README.md`](https://github.com/ROCm/ATOM/blob/main/atomrl/examples/sft/README.md).
 
 MXFP4 runs on gfx950 (MI350 / MI355). Runs above 10B and the two-node Qwen3-30B-A3B run are not listed here.
 
@@ -49,7 +49,7 @@ Notes:
 - Rows 2, 6 and 9 are hybrid FP8 with delayed scaling. Row 8 is the BF16 baseline for both row 9 and row 12.
 - Row 4's launcher also accepts `fp8_delayed` and `fp8_blockwise2d`; it needs `HOST_MODEL` (HuggingFace Llama-2-7b) and `HOST_DATA` (a directory with `train.npy` and `validation.npy`).
 - The Megatron MXFP4 recipe (row 12) keeps the last 5 layers in BF16 and also takes `LAUNCH=native` (no Docker).
-- Row 13 needs `MODEL_PATH` and an alpaca-style `TRAIN_DATA_PATH`. `MXFP4_COMM=1` opts into packed-FP4 all-gather; see {doc}`/lumen/advance/mxfp4_training`.
+- Row 13 needs `MODEL_PATH` and an alpaca-style `TRAIN_DATA_PATH`. `MXFP4_COMM=1` opts into packed-FP4 all-gather.
 - `examples/scripts/train_pretrain.sh` is the body behind row 12 and accepts `MODEL=llama2_7b|llama31_8b|qwen3_8b` with `PRECISION=bf16|fp8|mxfp4`; `DRY_RUN=1` prints the `torchrun` line.
 
 ## 20 steps, 8× MI350X
