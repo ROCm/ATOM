@@ -1008,21 +1008,13 @@ class EngineUtilityHandler:
         try:
             mode = args.get("mode", "keep")
             if mode == "drain":
-                from atom.model_engine.engine_core import (
-                    DecodeEngineCore,
-                    PrefillEngineCore,
-                )
-                from atom.model_engine.pp_engine_core import PPEngineCoreProc
-
                 engine = self.engine
-                if engine._is_engine_held() or isinstance(
-                    engine, (PrefillEngineCore, DecodeEngineCore, PPEngineCoreProc)
-                ):
-                    # not an error reply: the manager must learn which engines took it
+                if engine._is_engine_held():
+                    # not an error reply: the manager learns which engines took it; nothing changed
                     reply = {
                         "cmd": PAUSE_GENERATION_CMD,
                         "refused": "cannot drain: the engine is held (paused, weights "
-                        "offloaded, a weight sync) or is a P/D instance or pipeline parallel",
+                        "offloaded, a weight sync)",
                     }
                 else:
                     engine.scheduler.admission_closed = True

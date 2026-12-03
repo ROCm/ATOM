@@ -9,7 +9,6 @@ manager whose engines answer from a script.
 """
 
 import queue
-import sys
 import threading
 from types import SimpleNamespace
 
@@ -19,9 +18,7 @@ from conftest import MockConfig
 from test_mixed_kv_owners import decode, partial, receive, scheduler
 
 with stubbed_aiter():
-    from atom.model_engine import engine_core, pp_engine_core
-    from atom.model_engine.engine_core import EngineCore
-    from atom.model_engine.pp_engine_core import PPEngineCoreProc
+        from atom.model_engine.engine_core import EngineCore
 from atom.model_engine.engine_core_mgr import CoreManager, RpcResponseRouter
 from atom.model_engine.engine_utility import (
     PAUSE_GENERATION_CMD,
@@ -36,14 +33,6 @@ from atom.model_engine.scheduler import (
 )
 from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.sampling_params import SamplingParams
-
-
-@pytest.fixture(autouse=True)
-def _engine_classes(monkeypatch):
-    """The drain handler imports the engine classes it refuses when it runs: the ones this module imported under the aiter
-    stub, so ``isinstance`` sees the same classes."""
-    monkeypatch.setitem(sys.modules, "atom.model_engine.engine_core", engine_core)
-    monkeypatch.setitem(sys.modules, "atom.model_engine.pp_engine_core", pp_engine_core)
 
 
 def _running(n):
@@ -213,29 +202,6 @@ def test_an_engine_that_is_held_refuses_and_keeps_admission_open(flag):
     ), "the hold is untouched"
 
 
-@pytest.mark.parametrize("cls", ["prefill", "decode", "pp"])
-def test_the_engines_that_cannot_drain_refuse(cls):
-    klass = {
-        "prefill": engine_core.PrefillEngineCore,
-        "decode": engine_core.DecodeEngineCore,
-        "pp": PPEngineCoreProc,
-    }[cls]
-    sched = Scheduler(MockConfig(num_kvcache_blocks=64))
-    if (
-        cls == "prefill"
-    ):  # the real class, built bare: it needs the decode side's shared memory
-        sched = PrefillScheduler.__new__(PrefillScheduler)
-        sched.waiting, sched.running = [], []
-    engine = _engine(sched, klass)
-
-    reply = _pause(engine, mode="drain")
-
-    assert "cannot drain" in reply["refused"]
-    assert not getattr(sched, "admission_closed", False)
-    # the manager reopens every engine it asked, the refusing ones included: that must be harmless
-    assert "error" not in _resume(engine)
-
-
 # ── a remote-KV receive (P/D connector) ───────────────────────────────────────────
 
 
@@ -359,6 +325,9 @@ DRAIN = (
 )  # what the manager sends, and sends again to ask
 
 
+RESUME_ALL = (RESUME_GENERATION_CMD, None)  # no ``_ranks``: every engine
+
+
 def resume_of(*ranks):
     """A resume the manager sent to these engines (``_ranks``)."""
     return (RESUME_GENERATION_CMD, list(ranks))
@@ -374,7 +343,7 @@ def _manager(sent, *, polls=(), refused=(), engines=None, no_reply=False):
     a transport that fails. A resume is recorded with its ``_ranks``."""
     mgr = CoreManager.__new__(CoreManager)
     mgr.label = "mgr"
-    mgr._draining = False
+    mgr._draining, mgr.pp_size, mgr._pd = False, 1, False
     engines = engines or (len(polls[0]) if polls else 2)
     script = iter(polls)
 
@@ -408,17 +377,17 @@ def test_the_body_runs_once_every_engine_is_drained_and_the_resume_follows_it():
         assert mgr._draining
         sent.append("body")
 
-    assert sent[-2:] == ["body", resume_of(0, 1)] and not mgr._draining
+    assert sent[-2:] == ["body", RESUME_ALL] and not mgr._draining
 
 
-def test_a_timeout_resumes_the_accepted_engines_and_raises():
+def test_a_timeout_reopens_every_engine_and_raises():
     sent = []
     mgr = _manager(sent, polls=[[False, False]] * 1000)
 
     with pytest.raises(TimeoutError, match="did not finish"), mgr.drained(0.2):
         pytest.fail("the body must not run")
 
-    assert sent[0] == DRAIN and sent[-1] == resume_of(0, 1) and not mgr._draining
+    assert sent[0] == DRAIN and sent[-1] == RESUME_ALL and not mgr._draining
 
 
 def test_an_exception_in_the_scope_resumes_and_propagates():
@@ -428,12 +397,12 @@ def test_an_exception_in_the_scope_resumes_and_propagates():
     with pytest.raises(KeyError), mgr.drained():
         raise KeyError("the body failed")
 
-    assert sent[-1] == resume_of(0, 1) and not mgr._draining
+    assert sent[-1] == RESUME_ALL and not mgr._draining
     with mgr.drained():  # the next drain is not blocked
         pass
 
 
-def test_a_keep_paused_group_refuses_the_drain_and_no_resume_is_sent():
+def test_a_keep_paused_group_refuses_the_drain_one_send_and_no_resume():
     sent = []
     mgr = _manager(sent, refused=(0, 1))
 
@@ -453,7 +422,7 @@ def test_a_partial_refusal_resumes_only_the_engines_that_accepted():
     with pytest.raises(RuntimeError, match="cannot drain"), mgr.drained():
         pytest.fail("the body must not run")
 
-    assert sent == [DRAIN, resume_of(0, 2)]  # engine 1 refused: not resumed
+    assert sent == [DRAIN, resume_of(0, 2)]  # only the accepted engines reopen; engine 1 is sent nothing
 
 
 def test_a_drain_whose_first_send_failed_resumes_every_engine():
@@ -469,6 +438,25 @@ def test_a_drain_whose_first_send_failed_resumes_every_engine():
     ], "which engines closed is unknown"
 
 
+def test_a_pipeline_parallel_or_p_d_deployment_refuses_before_any_command():
+    from atom.model_engine.engine_core_mgr import DisaggCoreManager
+
+    for attr in ("pp", "pd", "rapidserve"):
+        sent = []
+        mgr = _manager(sent)
+        if attr == "pp":
+            mgr.pp_size = 4
+        elif attr == "pd":
+            mgr._pd = True
+        else:
+            mgr.__class__ = DisaggCoreManager
+
+        with pytest.raises(RuntimeError, match="neither P/D nor PP"), mgr.drained():
+            pytest.fail("the body must not run")
+
+        assert sent == [] and not mgr._draining, attr  # not one command was sent
+
+
 def test_a_nested_drain_is_refused_and_does_not_end_the_outer_one():
     sent = []
     mgr = _manager(sent)
@@ -478,7 +466,7 @@ def test_a_nested_drain_is_refused_and_does_not_end_the_outer_one():
             pytest.fail("the body must not run")
         assert mgr._draining and not _resumes(sent), "the outer drain is untouched"
 
-    assert _resumes(sent) == [resume_of(0, 1)]
+    assert _resumes(sent) == [RESUME_ALL]
 
 
 def test_a_concurrent_drain_from_another_thread_is_refused():
@@ -512,7 +500,7 @@ def _group(engines):
     """A manager whose commands reach real engines' handlers (``_ranks`` honoured), as ``_broadcast_and_wait`` does."""
     mgr = CoreManager.__new__(CoreManager)
     mgr.label = "mgr"
-    mgr._draining = False
+    mgr._draining, mgr.pp_size, mgr._pd = False, 1, False
     mgr.sent = []
 
     def sync(cmd, timeout=300.0, _ranks=None, **kwargs):

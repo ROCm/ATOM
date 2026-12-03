@@ -585,6 +585,7 @@ class CoreManager:
     def __init__(self, config: Config):
         pp_size = config.pipeline_parallel_size
         self.pp_size = pp_size
+        self._pd = disaggregated_kv_role(config) is not None  # a P/D connector node
         pc = config.parallel_config
         multinode = pc.is_multinode_dp
         if multinode and pp_size > 1:
@@ -2391,13 +2392,16 @@ class CoreManager:
     def drained(self, timeout: float = 300.0):
         """Run the body with every engine drained: the running requests have finished and the
         ones that arrive meanwhile wait (held, not rejected) until the scope ends, on exit or
-        exception. Raises ``TimeoutError`` at *timeout* (admission reopened), ``RuntimeError``
-        when a drain is active or an engine cannot (held, P/D, pipeline parallelism)."""
+        exception. Raises ``RuntimeError`` and changes nothing when a drain is active, the
+        deployment is P/D or pipeline parallel (not supported), or an engine is held (paused,
+        weights offloaded, a weight sync); ``TimeoutError`` at *timeout* (admission reopened)."""
         if self._draining:
             raise RuntimeError(f"{self.label}: a drain is already active")
+        if isinstance(self, DisaggCoreManager) or self.pp_size > 1 or self._pd:
+            raise RuntimeError(f"{self.label}: a drain needs neither P/D nor PP")
         self._draining = True
         deadline = time.monotonic() + timeout
-        accepted = None  # the engines that took the drain: only they are resumed (None: unknown, all)
+        reopen = None  # the engines to resume at the end (None: all of them)
         try:
             while True:
                 # ``mode="drain"`` is idempotent: sending it again asks whether they have drained
@@ -2406,11 +2410,12 @@ class CoreManager:
                     max(deadline - time.monotonic(), 0.01),
                     mode="drain",
                 )
-                if accepted is None:
-                    accepted = [i for i, r in enumerate(replies) if "refused" not in r]
-                if len(accepted) < len(replies):
-                    refusals = [r["refused"] for r in replies if "refused" in r]
-                    raise RuntimeError(f"{self.label}: {refusals[0]}")
+                refused = [r["refused"] for r in replies if "refused" in r]
+                if refused:
+                    # an engine that refused changed nothing and is sent nothing; the ones
+                    # that took the drain (a mixed case) only have admission to reopen
+                    reopen = [i for i, r in enumerate(replies) if "refused" not in r]
+                    raise RuntimeError(f"{self.label}: {refused[0]}")
                 if all(r["drained"] for r in replies):
                     break
                 if time.monotonic() >= deadline:
@@ -2421,9 +2426,9 @@ class CoreManager:
             yield
         finally:
             self._draining = False
-            if accepted is None or accepted:  # an engine that refused is not resumed
+            if reopen is None or reopen:
                 self.broadcast_utility_command_sync(
-                    RESUME_GENERATION_CMD, _ranks=accepted
+                    RESUME_GENERATION_CMD, _ranks=reopen
                 )
 
     def _refuse_what_an_engine_cannot_take(self, cmd: str, in_session: bool) -> None:
