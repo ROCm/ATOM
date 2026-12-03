@@ -470,11 +470,14 @@ def test_the_copy_still_covers_both_dispatch_arms():
         # runner has no decode round, so its steps are never served by one.
         # The single-stream recording (`graph_records_single_stream`) needs no
         # port either: the plugin calls core's `start` / `join` themselves.
+        # Nor core's inline lookup on a decode step: measured on core's own
+        # FULL graphs, where the fork cost the graph's other side streams
+        # their overlap; the plugin keeps its fork (its breakable capture).
         (
             "atom/model_ops/engram/device/staging.py",
             "EngramStaging",
             ("start", "consume", "join"),
-            "d4d021d4c16388f1",
+            "0157dcda578a73f6",
         ),
     ],
 )
