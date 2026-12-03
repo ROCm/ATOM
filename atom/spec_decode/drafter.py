@@ -1,4 +1,5 @@
 import abc
+import inspect
 import logging
 import time
 from collections.abc import Callable
@@ -258,6 +259,53 @@ support_draft_model_arch_dict = {
     "DSparkMiniMaxDraftModel": "atom.models.minimax_m3.dspark.MiniMaxM3DSpark",
     "K3DSparkGQAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQA",
 }
+
+
+def draft_model_class(config: Config) -> type[nn.Module]:
+    """The draft model's class, from the config alone, so a PP stage that
+    holds no draft resolves the same class the last stage builds."""
+    draft_hf = config.speculative_config.draft_model_hf_config
+    return resolve_obj_by_qualname(
+        support_draft_model_arch_dict[draft_hf.architectures[0]]
+    )
+
+
+def draft_aux_capture_spec(
+    spec: AuxCaptureSpec, draft, target_model: nn.Module, pp_size: int
+) -> AuxCaptureSpec:
+    """``spec`` (the drafter's config-only default), or the draft's own feature
+    contract over this stage's target layers where ``draft`` (the draft model,
+    or its class on a stage without one) declares ``target_aux_capture_spec``.
+
+    Under PP every stage must give the same answer: the relay's columns follow
+    ``spec.layer_ids``, and each stage captures its own taps. A stage without
+    the draft builds the contract from the class, so there it must be a
+    classmethod or staticmethod, and it must arm only the taps the stage runs.
+    """
+    cls = draft if isinstance(draft, type) else type(draft)
+    own = inspect.getattr_static(cls, "target_aux_capture_spec", None)
+    if own is None:
+        return spec
+    if pp_size > 1 and not isinstance(own, (classmethod, staticmethod)):
+        # Drafterless PP stages could only rebuild the default spec; relaying
+        # it to a draft with its own contract would be silently wrong.
+        raise NotImplementedError(
+            f"{cls.__name__} declares its own target_aux_capture_spec as an "
+            "instance method, which pipeline parallelism cannot reconstruct on "
+            "a drafterless stage."
+        )
+    resolved = draft.target_aux_capture_spec(
+        spec.layer_ids, spec.hidden_size, _resolve_decoder_layers(target_model)
+    )
+    if resolved.layer_ids != spec.layer_ids or resolved.hidden_size != (
+        spec.hidden_size
+    ):
+        raise ValueError(
+            f"{cls.__name__}.target_aux_capture_spec changed the taps "
+            f"{spec.layer_ids} x {spec.hidden_size} to {resolved.layer_ids} x "
+            f"{resolved.hidden_size}; the PP relay's columns follow the default"
+        )
+    return resolved
 
 
 class Drafter(abc.ABC):

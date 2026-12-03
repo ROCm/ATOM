@@ -62,7 +62,7 @@ from atom.models.dspark_draft import (
 )
 from atom.models.qwen3 import Qwen3MLP
 from atom.spec_decode.draft_kv import DraftKvPoolSpec, draft_kv_dtype
-from atom.spec_decode.drafter import AuxCaptureSpec
+from atom.spec_decode.drafter import AuxCaptureSpec, tap_is_resident
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -414,7 +414,8 @@ class KimiK3DSparkGQA(DSparkDraftModel):
 
     # -- the target feature this draft was trained on ----------------------
 
-    def target_aux_capture_spec(self, layer_ids, hidden_size, target_layers):
+    @classmethod
+    def target_aux_capture_spec(cls, layer_ids, hidden_size, target_layers):
         """Tap the target's AGGREGATE stream, not its running prefix.
 
         Kimi-K3 does not carry a plain pre-norm residual stream. It carries a
@@ -429,6 +430,12 @@ class KimiK3DSparkGQA(DSparkDraftModel):
         (`KimiDecoderLayer.aggregate_hidden_state`). It is a per-draft
         contract: the MLA draft (`KimiK3DSpark`) wants the raw prefix, and gets
         it by not implementing this method.
+
+        A classmethod, because under PP the stages that hold no draft build the
+        same contract from the class (`draft_aux_capture_spec`): each arms only
+        the taps it runs, and the rest reach the draft through the relay. The
+        mixture reads the NEXT layer's attn-residual weights, so a tapped layer
+        and its successor have to run on one stage.
         """
         # lid -> the layer that scores lid's aggregate. Keyed by the layer's OWN
         # `layer_idx`, which is what the extract can read back off the module it
@@ -445,6 +452,16 @@ class KimiK3DSparkGQA(DSparkDraftModel):
                 raise ValueError(
                     f"DSpark GQA aggregate tap on target layer {lid}: needs a "
                     f"successor layer in a {len(target_layers)}-layer stack"
+                )
+            if not tap_is_resident(target_layers, lid):
+                # Another PP stage runs this layer: it forms the aggregate
+                # through this same method and relays it here.
+                continue
+            if not tap_is_resident(target_layers, lid + 1):
+                raise NotImplementedError(
+                    f"DSpark GQA aggregate tap on target layer {lid}: its scoring "
+                    f"layer {lid + 1} runs on another PP stage. Split the stages "
+                    "so that every tapped layer and the one after it share a stage."
                 )
             # The checkpoint arch is generic (see `hf_config_override`), so the
             # target is checked here, where its layers are known.

@@ -24,6 +24,8 @@ from atom.spec_decode.drafter import (
     AuxCaptureSpec,
     _aux_hook,
     _resolve_decoder_layers,
+    draft_aux_capture_spec,
+    draft_model_class,
     install_aux_taps,
     tap_is_resident,
 )
@@ -78,13 +80,19 @@ class PPAuxRelay:
         """This stage's armed relay, or None when no tap crosses a PP boundary.
 
         Every stage takes the drafter class's config-only spec, so all agree on
-        the columns; a draft with its own contract refuses PP when it arms.
+        the columns; where the draft declares a contract of its own (Kimi-K3's
+        DSpark GQA draft taps the AttnRes aggregate), every stage builds that
+        from the draft's class over its own layers, as the last stage does.
         """
-        if get_pp_group().world_size <= 1 or config.speculative_config is None:
+        pp_size = get_pp_group().world_size
+        if pp_size <= 1 or config.speculative_config is None:
             return None
         spec = drafter_class(config).aux_capture_spec(config)
         if spec is None:
             return None
+        spec = draft_aux_capture_spec(
+            spec, draft_model_class(config), target_model, pp_size
+        )
         relay = cls(spec, target_model)
         if not relay.incoming_ids and not relay.outgoing_ids:
             return None

@@ -11,8 +11,8 @@ from atom.spec_decode.draft_graph import DraftGraph, StagedInput
 from atom.spec_decode.drafter import (
     AuxCaptureSpec,
     Drafter,
-    _resolve_decoder_layers,
     aux_blocks,
+    draft_aux_capture_spec,
     pcp_aux_rows,
 )
 from atom.spec_decode.dspark_lossless import DSparkLossless
@@ -631,25 +631,21 @@ class DSparkProposer(Drafter):
         )
 
     def _aux_capture_spec(self) -> AuxCaptureSpec:
-        """Resolve the draft's feature contract; the base owns capture buffers."""
+        """Resolve the draft's feature contract; the base owns capture buffers.
+
+        A draft's feature can need more of the target than the tapped layer's
+        return (Kimi-K3's aggregate is scored by the next layer). Under PP the
+        stages without the draft build the same contract from its class
+        (`PPAuxRelay.build`), so both go through `draft_aux_capture_spec`.
+        """
         spec = self.aux_capture_spec(self.config)
-        own = getattr(self.model, "target_aux_capture_spec", None)
-        if own is None:
+        if getattr(self.model, "target_aux_capture_spec", None) is None:
             return spec
-        if int(getattr(self.config, "pipeline_parallel_size", 1) or 1) > 1:
-            # Drafterless PP stages can only rebuild the default spec; relaying
-            # it to a draft with its own contract would be silently wrong.
-            raise NotImplementedError(
-                f"{type(self.model).__name__} declares its own "
-                "target_aux_capture_spec, which pipeline parallelism cannot "
-                "reconstruct on a drafterless stage."
-            )
-        # A draft's feature can need more of the target than the tapped
-        # layer's return (Kimi-K3's aggregate is scored by the next layer).
-        return own(
-            spec.layer_ids,
-            spec.hidden_size,
-            _resolve_decoder_layers(self.runner.model),
+        return draft_aux_capture_spec(
+            spec,
+            self.model,
+            self.runner.model,
+            int(getattr(self.config, "pipeline_parallel_size", 1) or 1),
         )
 
     @staticmethod
