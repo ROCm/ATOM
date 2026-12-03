@@ -66,6 +66,9 @@ def _draft_config(**overrides):
         "sliding_window": 2048,
         "max_position_embeddings": 262144,
         "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"},
+        "attention_bias": False,
+        "rms_norm_eps": 1e-6,
+        "hidden_act": "silu",
         "dflash_config": dflash,
     }
     values.update(overrides)
@@ -958,6 +961,80 @@ def test_attention_writes_only_proposals_from_the_current_query_block(monkeypatc
     torch.testing.assert_close(captured["k"].flatten(1), k[expected_rows])
     torch.testing.assert_close(captured["v"].flatten(1), v[expected_rows])
     torch.testing.assert_close(captured["slots"], slots)
+
+
+def test_validated_architecture_fields_drive_layer_parameter_construction(monkeypatch):
+    with atom_under_stubs() as load:
+        mod = load("atom.models.qwen38.dflash2")
+    config = _draft_config()
+    observed = {}
+
+    class _QKV(nn.Module):
+        def __init__(
+            self,
+            hidden_size,
+            head_dim,
+            num_heads,
+            num_kv_heads,
+            *,
+            bias,
+            **_kwargs,
+        ):
+            super().__init__()
+            observed["attention_bias"] = bias
+            self.num_heads = num_heads
+            self.num_kv_heads = num_kv_heads
+
+    class _Linear(nn.Module):
+        def __init__(self, *_args, **_kwargs):
+            super().__init__()
+
+    class _Norm(nn.Module):
+        def __init__(self, _width, *, eps, **_kwargs):
+            super().__init__()
+            observed.setdefault("norm_eps", []).append(eps)
+
+    class _DualNorm(nn.Module):
+        def __init__(self, *_args, **_kwargs):
+            super().__init__()
+
+    monkeypatch.setattr(mod, "QKVParallelLinear", _QKV)
+    monkeypatch.setattr(mod, "RowParallelLinear", _Linear)
+    monkeypatch.setattr(mod, "RMSNorm", _Norm)
+    monkeypatch.setattr(mod, "DualRMSNorm", _DualNorm)
+    monkeypatch.setattr(
+        mod,
+        "get_rope",
+        lambda *_args, **_kwargs: types.SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        mod,
+        "KVCacheBinding",
+        lambda layer_num: types.SimpleNamespace(layer_num=layer_num),
+    )
+    mod.DFlash2Attention(config, 0)
+
+    class _Attention(nn.Module):
+        def __init__(self, *_args, **_kwargs):
+            super().__init__()
+
+    class _MLP(nn.Module):
+        def __init__(self, hidden_size, intermediate_size, hidden_act, **_kwargs):
+            super().__init__()
+            observed["mlp"] = (hidden_size, intermediate_size, hidden_act)
+
+    class _Conv(nn.Module):
+        def __init__(self, **_kwargs):
+            super().__init__()
+
+    monkeypatch.setattr(mod, "DFlash2Attention", _Attention)
+    monkeypatch.setattr(mod, "Qwen3MLP", _MLP)
+    monkeypatch.setattr(mod, "DFlash2GroupedConv", _Conv)
+    mod.DFlash2DecoderLayer(config, 0)
+
+    assert observed["attention_bias"] is False
+    assert observed["mlp"] == (5120, 17408, "silu")
+    assert observed["norm_eps"] == [1e-6, 1e-6, 1e-6, 1e-6]
 
 
 @pytest.mark.parametrize("num_draft", [1, 3, 7])
