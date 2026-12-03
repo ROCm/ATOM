@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Shape lists and comparison for kernel_ab.sh (455-CI guide §3.7).
+
+kernel_ab.py shapes <aiter root> <model regex> <out dir>
+    Writes <out>/shapes_<family>.csv for each family below: the untuned-key columns of every gfx1250 / cu_num 256
+    row (tuned or untuned) in aiter/configs/model_configs/ whose file name matches the regex, de-duplicated; and
+    <out>/families.txt, one "<family> <tuner command>" line per family that has shapes.
+kernel_ab.py compare <old log> <new log> [<old repeat log>]
+    Compares two aiter `--run_config` logs (the per-shape table each tuner prints, "(<shape>) | <us> | <status>"):
+    new / old per shape, the run-to-run noise from a repeat of the old image, the summary per (N, K) and the
+    shapes that moved most.
+"""
+
+import collections
+import csv
+import glob
+import math
+import os
+import re
+import statistics
+import sys
+
+# family: (untuned CSV in aiter/configs, tuner command run with --run_config and no CSV, i.e. serving's lookup)
+FAMILIES = {
+    "a8w8_blockscale_mxscale_bpreshuffle": (
+        "a8w8_blockscale_mxscale_bpreshuffle_untuned_gemm",
+        "csrc/gemm_a8w8_mxfp8_bpreshuffle/gemm_a8w8_mxfp8_bpreshuffle_tune.py --mxscale_table",
+    ),
+    "bf16": ("bf16_untuned_gemm", "gradlib/gradlib/gemm_tuner.py"),
+}
+ROW = re.compile(r"^\((\d+), (\d+), (\d+), ([^)]*)\)\s+\|\s+([\d.]+|N/A)\s+\|\s+(\S+)")
+
+
+def shapes(root, regex, out):
+    cfg = os.path.join(root, "aiter", "configs")
+    rx = re.compile(regex)
+    lines = []
+    for fam, (untuned, tuner) in FAMILIES.items():
+        with open(os.path.join(cfg, f"{untuned}.csv"), newline="") as f:
+            keys = next(csv.reader(f))
+        tuned = "tuned".join(untuned.rsplit("untuned", 1))
+        seen, rows = set(), []
+        for p in sorted(glob.glob(os.path.join(cfg, "model_configs", "*.csv"))):
+            b = os.path.basename(p)
+            if not rx.search(b) or (tuned not in b and untuned not in b):
+                continue
+            with open(p, newline="") as f:
+                for r in csv.DictReader(f):
+                    if r.get("gfx", "gfx1250") not in ("", "gfx1250") or r.get(
+                        "cu_num", "256"
+                    ) not in ("", "256"):
+                        continue
+                    k = tuple(r.get(c, "") for c in keys)
+                    if k not in seen:
+                        seen.add(k)
+                        rows.append(k)
+        if rows:
+            with open(os.path.join(out, f"shapes_{fam}.csv"), "w", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(keys)
+                w.writerows(rows)
+            lines.append(f"{fam} {tuner}")
+        print(f"{fam}: {len(rows)} shapes")
+    with open(os.path.join(out, "families.txt"), "w") as f:
+        f.write("".join(x + "\n" for x in lines))
+
+
+def load(path):
+    out = {}
+    with open(path, errors="replace") as f:
+        for line in f:
+            m = ROW.match(line)
+            if m and m.group(5) != "N/A" and m.group(6) == "OK":
+                out[(int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4))] = (
+                    float(m.group(5))
+                )
+    return out
+
+
+def gmean(xs):
+    return math.exp(sum(math.log(x) for x in xs) / len(xs))
+
+
+def compare(old_log, new_log, rep_log=None):
+    old, new = load(old_log), load(new_log)
+    rep = load(rep_log) if rep_log else {}
+    common = sorted(set(old) & set(new))
+    print(f"shapes: old {len(old)} OK, new {len(new)} OK, both {len(common)}")
+    if not common:
+        return
+    r = {s: new[s] / old[s] for s in common}
+    if rep:
+        noise = [rep[s] / old[s] for s in common if s in rep]
+        q = statistics.quantiles(noise, n=20)
+        print(
+            f"noise (old repeat / old): {len(noise)} shapes, p5 {q[0]:.3f} p50 {statistics.median(noise):.3f} p95 {q[-1]:.3f}"
+        )
+    q = statistics.quantiles(list(r.values()), n=20)
+    print(
+        f"new / old: geomean {gmean(r.values()):.3f}, p5 {q[0]:.3f} p50 {statistics.median(r.values()):.3f} p95 {q[-1]:.3f}; "
+        f"faster > 5%: {sum(v < 0.95 for v in r.values())}, slower > 5%: {sum(v > 1.05 for v in r.values())}"
+    )
+    print(
+        f"\n{'N':>7} {'K':>6} {'shapes':>6} {'geomean new/old':>16} {'min':>6} {'max':>6} {'old sum us':>11} {'new sum us':>11}"
+    )
+    by = collections.defaultdict(list)
+    for s in common:
+        by[(s[1], s[2])].append(s)
+    for (n, k), ss in sorted(by.items(), key=lambda x: gmean([r[s] for s in x[1]])):
+        v = [r[s] for s in ss]
+        print(
+            f"{n:>7} {k:>6} {len(ss):>6} {gmean(v):>16.3f} {min(v):>6.2f} {max(v):>6.2f} "
+            f"{sum(old[s] for s in ss):>11.1f} {sum(new[s] for s in ss):>11.1f}"
+        )
+    print("\nlargest moves (M, N, K, rest: old us -> new us):")
+    for s in sorted(common, key=lambda s: -abs(math.log(r[s])))[:15]:
+        print(f"  {s}: {old[s]:.2f} -> {new[s]:.2f} ({r[s]:.2f}x)")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 5 and sys.argv[1] == "shapes":
+        shapes(*sys.argv[2:])
+    elif len(sys.argv) in (4, 5) and sys.argv[1] == "compare":
+        compare(*sys.argv[2:])
+    else:
+        sys.exit(__doc__)
