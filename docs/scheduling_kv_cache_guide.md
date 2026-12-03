@@ -939,15 +939,6 @@ the prefill spans independently in its private bank.
 ### Startup memory profiling
 
 Dummy warmup does not exercise V4 attention because KV has not been bound.
-With multiple DP ranks, warmup also forwards a maximum schedulable pure decode
-batch before KV sizing, even with mixed disabled. Its dummy attention needs no
-KV pool, while the LM head and sampler execute their decode path. Prefill and
-decode share one peak-memory measurement. The head's eligibility checks still
-determine whether the DP-sharded collective is selected. This includes ordinary
-DP (`-dp N -tp 1`), not only `--enable-dp-attention`.
-The decode shape uses the scheduler's full per-engine token and sequence bounds,
-not the DP-divided prefill warmup budget. P/D producers use one token per request
-without verification, even when a drafter is configured.
 Mixed startup therefore binds a temporary KV pool and runs real forwards
 before the serving pool is sized. It samples prefill-heavy, balanced, and
 decode-heavy shapes within the configured token and sequence limits, at
@@ -962,9 +953,9 @@ DP-unified pure decode batch on every rank. This covers the DP-sharded LM head a
 collective buffers when the head's own eligibility checks pass: native mode,
 head TP size 1, a sharded `ATOM_DP_LM_HEAD_MODE`, and a vocabulary divisible
 by a DP group larger than one. Enabling DPA alone does not select that head.
-The decode request count is bounded by both the sequence limit and the token
-budget divided by the full verification width (K+1 with DSpark, 1 without
-speculation). Allocator caches are retained across the sampled shapes.
+The decode request count is bounded by both the sequence limit and the per-engine
+`max_num_batched_tokens` divided by the full verification width (K+1 with DSpark,
+1 without speculation). Allocator caches are retained across the sampled shapes.
 
 Old history can share a read-only zero page during this allocation profile;
 current writes use private pages and state slots. Temporary KV bindings are
@@ -976,3 +967,13 @@ once, without increasing graph-pool estimates. The sweep returns its peak
 and non-PyTorch usage to a single final KV budget calculation. There is no fixed
 5% mixed reserve. The sampled peak is configuration-dependent; it does not
 prove that every future allocator fragmentation pattern is bounded.
+
+With multiple DP ranks, warmup also forwards a maximum schedulable pure decode
+batch before KV sizing, even with mixed disabled. Its dummy attention needs no
+KV pool, while the LM head and sampler execute their decode path. Prefill and
+decode share one peak-memory measurement. The head's eligibility checks still
+determine whether the DP-sharded collective is selected. This includes ordinary
+DP (`-dp N -tp 1`), not only `--enable-dp-attention`.
+The decode shape uses the scheduler's full per-engine token and sequence bounds,
+not the DP-divided prefill warmup budget. P/D producers use one token per request
+without verification, even when a drafter is configured.
