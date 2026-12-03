@@ -4,6 +4,7 @@
 """AtomEngine's Generate on CPU: ATOM's API server module over a fake engine."""
 
 import asyncio
+import contextlib
 import itertools
 import json
 import socket
@@ -303,23 +304,184 @@ def test_n_above_1_with_kv_transfer_params_is_a_400(serve):
     assert engine.preprocessed == []
 
 
-@pytest.mark.parametrize("stream", [False, True])
-def test_early_handoff_is_a_400(serve, stream):
+EARLY_KV = {"do_remote_decode": True, "do_remote_prefill": False, "early_handoff": True}
+EARLY_ENDPOINT = {"remote_host": "10.0.0.1", "remote_handshake_port": 6301}
+
+
+@pytest.fixture
+def early(serve, monkeypatch):
+    """A prefill server that offers early handoff, its engine dispatching every
+    request to DP rank 2; (servicer, engine)."""
+    monkeypatch.setattr(api_server, "_early_handoff_endpoint", lambda: EARLY_ENDPOINT)
     engine = FakeEngine()
-    kv = json.dumps({"do_remote_decode": True, "early_handoff": True})
-    error = _error(_generate(serve(engine), kv_transfer_params_json=kv, stream=stream))
-    assert error.http_status == 400 and error.message == grpc_server.EARLY_HANDOFF
-    assert engine.preprocessed == []
+    add_request = engine.core_mgr.add_request
+
+    def dispatch(seqs):
+        for seq in seqs:
+            seq.pd_routed_dp_rank = 2  # as CoreManager reports the rank it chose
+        add_request(seqs)
+
+    engine.core_mgr.add_request = dispatch
+    return serve(engine), engine
 
 
-def test_server_info_offers_no_early_handoff(serve, monkeypatch):
+def _early_generate(servicer, engine, end, **fields):
+    """A Generate asking for an early handoff; `end` runs once its handoff is written.
+    What the call wrote, and the exception it ended with, if any."""
+    fields.setdefault("prompt_token_ids", [1, 2, 3])
+    kv = json.dumps(EARLY_KV)
+    request = pb.GenerateRequest(request_id="r", kv_transfer_params_json=kv, **fields)
+    context = Context()
+
+    async def run():
+        call = asyncio.create_task(servicer.Generate(request, context))
+        await _until(lambda: context.written)
+        ended = end(call)
+        if ended is not None:
+            await ended
+        with contextlib.suppress(asyncio.CancelledError, Aborted):
+            await asyncio.wait_for(call, 10)
+
+    asyncio.run(run())
+    return context.written
+
+
+def _handoff(chunk) -> dict:
+    """The handoff an early prefill's chunk carries; no ids come with it."""
+    assert list(chunk.token_ids) == []
+    return json.loads(chunk.kv_transfer_params_json)
+
+
+def test_an_early_handoff_prefill_answers_its_handoff_then_its_end(early):
+    servicer, engine = early
+    written = _early_generate(servicer, engine, lambda call: engine.step([9], "length"))
+    assert [r.WhichOneof("response") for r in written] == ["chunk", "complete"]
+    handoff = _handoff(written[0].chunk)
+    transfer_id = handoff.pop("transfer_id")
+    assert transfer_id.startswith("early-")
+    assert handoff == {
+        **EARLY_ENDPOINT,
+        "do_remote_prefill": True,
+        "do_remote_decode": False,
+        "chunked_transfer": True,
+        "dp_rank": 2,
+    }
+    # The engine ran it as the chunked transfer the handoff names.
+    _, _, kwargs = engine.preprocessed[0]
+    sent = kwargs["kv_transfer_params"]
+    assert (sent["chunked_transfer"], sent["transfer_id"]) == (True, transfer_id)
+    assert sent["pd_early_handoff"] is True and "early_handoff" not in sent
+    complete = written[1].complete
+    assert (complete.finish_reason, complete.prompt_tokens) == ("length", 3)
+    assert not complete.HasField("kv_transfer_params_json")
+    assert engine.io_processor.requests == {} and engine.aborted == []
+
+
+def test_an_early_prefill_that_hands_nothing_off_ends_with_a_502(early):
+    servicer, engine = early
+    written = _early_generate(
+        servicer, engine, lambda call: engine.step([], "unschedulable_too_long")
+    )
+    assert [r.WhichOneof("response") for r in written] == ["chunk", "error"]
+    assert written[1].error.http_status == 502
+    assert "unschedulable_too_long" in written[1].error.message
+    assert engine.io_processor.requests == {}
+
+
+def test_a_router_that_leaves_after_the_handoff_aborts_the_prefill(early):
+    servicer, engine = early
+    written = _early_generate(servicer, engine, lambda call: call.cancel() and None)
+    assert [r.WhichOneof("response") for r in written] == ["chunk"]
+    assert engine.aborted == engine.made and engine.io_processor.requests == {}
+
+
+def test_a_prefill_that_offers_no_early_handoff_answers_once(serve, monkeypatch):
+    monkeypatch.setattr(api_server, "_early_handoff_endpoint", lambda: None)
+    engine = FakeEngine(steps=[([9], "length")])
+    kv = json.dumps(EARLY_KV)
+    written = _generate(serve(engine), kv_transfer_params_json=kv)
+    assert [r.WhichOneof("response") for r in written] == ["complete"]
+
+
+def test_server_info_carries_the_early_handoff_offer(serve, monkeypatch):
     offered = {"tp_size": 1, "early_handoff": {"version": 1}}
     monkeypatch.setattr(api_server, "kv_transfer_info_body", lambda: dict(offered))
     monkeypatch.setattr(api_server, "server_info_body", dict)
     engine = FakeEngine()
     engine.core_mgr.kv_event_sources = {}
     info = asyncio.run(serve(engine).GetServerInfo(pb.GetServerInfoRequest(), None))
-    assert json.loads(info.kv_transfer_info_json) == {"tp_size": 1}
+    assert json.loads(info.kv_transfer_info_json) == offered
+
+
+def _session_handoff(message) -> dict:
+    """The handoff of the one entry in a StreamBatch, which carries no ids."""
+    batch = _envelope(message).stream
+    assert (list(batch.seq_ids), list(batch.token_counts)) == ([1], [0])
+    assert list(batch.finished) == [False]
+    return frames._get_value(batch.kv_transfer_params_outputs[0])
+
+
+def test_a_session_early_prefill_answers_its_handoff_at_dispatch(early):
+    servicer, engine = early
+    session = servicer.sessions.open()
+    request = replace(_submit(), kv_transfer_params=dict(EARLY_KV))
+
+    async def run():
+        await _submitting(servicer, session, request)
+        handoff = _session_handoff(session.outbox.get_nowait())
+        engine.step([9], "length")
+        for _ in range(5):  # the step's delivery, run on this loop
+            await asyncio.sleep(0)
+        return handoff
+
+    handoff = asyncio.run(run())
+    assert handoff["transfer_id"].startswith("early-")
+    assert (handoff["dp_rank"], handoff["chunked_transfer"]) == (2, True)
+    bodies = []
+    while not session.outbox.empty():
+        bodies.append(_envelope(session.outbox.get_nowait()))
+    assert [b.WhichOneof("body") for b in bodies] == ["stream", "completions"]
+    (done,) = bodies[-1].completions.items
+    assert done.leave_reason == "length"
+
+
+@pytest.mark.parametrize(
+    "reason", ["unschedulable_too_long", "aborted", "kv_transfer_error"]
+)
+def test_a_session_early_prefill_that_hands_nothing_off_is_rejected(early, reason):
+    # Its decode was sent at the handoff: an ordinary Completions item would leave
+    # the router waiting on a decode whose KV will not come.
+    servicer, engine = early
+    session = servicer.sessions.open()
+    request = replace(_submit(), kv_transfer_params=dict(EARLY_KV))
+
+    async def run():
+        await _submitting(servicer, session, request)
+        _session_handoff(session.outbox.get_nowait())
+        engine.step([], reason)
+        for _ in range(5):  # the step's delivery, run on this loop
+            await asyncio.sleep(0)
+
+    asyncio.run(run())
+    bodies = []
+    while not session.outbox.empty():
+        bodies.append(_envelope(session.outbox.get_nowait()))
+    assert [b.WhichOneof("body") for b in bodies] == ["rejected"]
+    (refused,) = bodies[0].rejected.items
+    assert (refused.seq_id, refused.code) == (1, v1.RejectedRequest.INTERNAL)
+    assert reason in refused.reason
+    assert engine.io_processor.requests == {}
+
+
+def test_a_streamed_generate_takes_no_early_handoff(early):
+    servicer, engine = early
+    engine.steps = [([9], "length")]
+    kv = json.dumps(EARLY_KV)
+    written = _generate(servicer, kv_transfer_params_json=kv, stream=True)
+    assert [r.WhichOneof("response") for r in written] == ["chunk", "complete"]
+    assert not written[0].chunk.HasField("kv_transfer_params_json")
+    _, _, kwargs = engine.preprocessed[0]
+    assert "early_handoff" not in kwargs["kv_transfer_params"]
 
 
 def _ended(servicer, request, until, act, ending=asyncio.CancelledError):
@@ -1839,16 +2001,6 @@ def test_the_session_refuses_handoff_metadata_http_refuses(serve):
     servicer = serve(engine)
     submit = replace(_submit(), kv_transfer_params={"cache_seed": "9"})
     with pytest.raises(ValueError, match="cache_seed"):
-        asyncio.run(_submitting(servicer, servicer.sessions.open(), submit, 0.0))
-    assert engine.preprocessed == []
-
-
-def test_the_session_refuses_early_handoff(serve):
-    engine = FakeEngine()
-    servicer = serve(engine)
-    kv = {"do_remote_decode": True, "early_handoff": True}
-    submit = replace(_submit(), kv_transfer_params=kv)
-    with pytest.raises(ValueError, match="early_handoff"):
         asyncio.run(_submitting(servicer, servicer.sessions.open(), submit, 0.0))
     assert engine.preprocessed == []
 

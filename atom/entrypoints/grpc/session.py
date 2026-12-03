@@ -35,6 +35,9 @@ BUSY = "the Session has too many submissions waiting for admission"
 ABORTED = "aborted"  # the engine's finish reason for an aborted request
 STRUCTURED_ERROR = "structured_output_error"  # a grammar failure's finish reason
 STRUCTURED_FAILED = "Structured decoding failed for this request"  # HTTP chat's 500
+# An early-handoff prefill that ended without handing its KV off, after its handoff
+# was answered: Generate's 502, a Rejected item on the Session.
+EARLY_PREFILL_FAILED = "P/D early handoff: the prefill ended without a handoff ({})"
 
 
 class State(enum.Enum):
@@ -57,6 +60,7 @@ class Submission:
     seq: object = None  # its Sequence, once preprocessed
     first_token_time: float = 0.0
     cached_tokens: int = 0  # the engine's count, from its latest output
+    early_prefill: bool = False  # a prefill whose handoff is answered before it ends
 
     @property
     def client_id(self) -> int:
@@ -236,8 +240,9 @@ class Session:
         self.outbox.put_nowait(None)
 
     def flush(self) -> None:
-        """The step's outputs: one StreamBatch of those carrying ids, then a Completions
-        item, or a Rejected one, for each request the step ended."""
+        """The step's outputs: one StreamBatch of those carrying ids or an early
+        handoff, then a Completions item, or a Rejected one, for each request the
+        step ended."""
         pending = self.pending[:]
         self.pending.clear()  # the list `put` appends to
         entries, done = [], []
@@ -255,18 +260,37 @@ class Session:
                 if output.kv_transfer_params_output is not None:
                     streamed = _streamed(output)
                 entries.append((submission.client_id, streamed))
+            elif not output.finished and output.kv_transfer_params_output is not None:
+                # An early-handoff prefill's handoff: the one entry that carries its
+                # kv_transfer_params before the request ends.
+                entries.append((submission.client_id, output))
             if output.finished:
                 done.append((submission, _completion(submission, output, delivered)))
         if self.open and entries:
             self.send(frames.encode_stream(entries))
         failed = [c for _, c in done if c.leave_reason == STRUCTURED_ERROR]
-        completed = [c for _, c in done if c.leave_reason != STRUCTURED_ERROR]
-        if self.open and failed:  # HTTP chat answers a grammar failure with a 500
+        # Its decode was sent at the handoff and waits for a KV that will not come:
+        # the router must read its end as a failure, as it reads Generate's 502.
+        unhanded = [
+            c
+            for submission, c in done
+            if submission.early_prefill
+            and not self.api._prefill_succeeded(c.leave_reason)
+        ]
+        refused = failed + unhanded
+        completed = [c for _, c in done if all(c is not r for r in refused)]
+        if self.open and refused:  # HTTP chat answers a grammar failure with a 500
             code = v1.RejectedRequest.INTERNAL
-            refused = [
+            rejections = [
                 frames.Rejection(c.seq_id, STRUCTURED_FAILED, code) for c in failed
+            ] + [
+                frames.Rejection(
+                    c.seq_id, EARLY_PREFILL_FAILED.format(c.leave_reason), code
+                )
+                for c in unhanded
+                if c.leave_reason != STRUCTURED_ERROR
             ]
-            self.send(frames.encode_rejected(refused))
+            self.send(frames.encode_rejected(rejections))
         if self.open and completed:
             try:
                 self.send(frames.encode_completions(completed))

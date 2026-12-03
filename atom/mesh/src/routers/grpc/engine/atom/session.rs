@@ -625,12 +625,30 @@ impl Routes {
         }
         let (mut start, mut overflowed) = (0, Vec::new());
         let columns = batch.token_counts.iter().zip(&batch.num_cached_tokens);
-        for (seq_id, (&count, &cached)) in batch.seq_ids.iter().zip(columns) {
+        for (entry, (seq_id, (&count, &cached))) in batch.seq_ids.iter().zip(columns).enumerate() {
             let tokens = &batch.tokens[start..start + count as usize];
             start += count as usize;
+            // An entry carries kv_transfer_params before its request ends only as an
+            // early-handoff prefill's handoff, which its request reads as a chunk.
+            let handoff = batch
+                .kv_transfer_params_outputs
+                .get(&(entry as u32))
+                .map(json)
+                .transpose()?;
             let Some(route) = self.open.get_mut(seq_id) else {
                 continue;
             };
+            if let Some(handoff) = handoff {
+                let chunk = GenerateStreamChunk {
+                    prompt_tokens: route.prompt_tokens,
+                    kv_transfer_params_json: Some(handoff.to_string()),
+                    ..Default::default()
+                };
+                if route.stream(chunk) {
+                    overflowed.push(*seq_id);
+                }
+                continue;
+            }
             route.completion_tokens += count;
             if cached > 0 {
                 route.cached_tokens = cached as u32;
@@ -642,6 +660,7 @@ impl Routes {
                     prompt_tokens: route.prompt_tokens,
                     completion_tokens: route.completion_tokens,
                     cached_tokens: route.cached_tokens,
+                    ..Default::default()
                 };
                 if route.stream(chunk) {
                     overflowed.push(*seq_id);

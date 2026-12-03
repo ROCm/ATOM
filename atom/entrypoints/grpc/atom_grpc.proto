@@ -22,7 +22,11 @@ import "atom/model_engine/zmq_protocol/engine_v1.proto";
 service AtomEngine {
   // Streaming: chunks of the ids made since the last chunk (one per engine step
   // while the client keeps up), then a complete. Not streaming: one complete per
-  // sibling. An error, when there is one, is the last message.
+  // sibling. An error, when there is one, is the last message. An unstreamed prefill
+  // asked for an early handoff (kv_transfer_params.early_handoff) answers twice: a
+  // chunk with its handoff (kv_transfer_params_json) once the prefill is dispatched,
+  // then its complete, or an error, when the prefill ends. The Session answers such
+  // a request the same way; a streamed Generate takes no early handoff.
   rpc Generate(GenerateRequest) returns (stream GenerateResponse);
   // Ends the request's Generate call, its requests aborted, with the status
   // CANCELLED. An unknown or finished request_id is not an error, so an Abort that
@@ -54,8 +58,7 @@ message GenerateRequest {
   repeated uint32 prompt_token_ids = 2;
   Sampling sampling = 3;
   repeated atom.engine.v1.TokenIds stop_token_sequences = 4;  // the stop strings, tokenized
-  // The HTTP routes' kv_transfer_params, without `early_handoff` (`EARLY_HANDOFF`:
-  // not served over gRPC).
+  // The HTTP routes' kv_transfer_params.
   optional string kv_transfer_params_json = 5;
   optional int32 data_parallel_rank = 6;
   bool stream = 7;
@@ -104,6 +107,9 @@ message GenerateStreamChunk {
   uint32 prompt_tokens = 2;
   uint32 completion_tokens = 3;  // so far, this chunk's included
   uint32 cached_tokens = 4;  // the prefix-cache hit, as the HTTP usage reports it
+  // An early-handoff prefill's handoff, as line 1 of its HTTP answer carries it: what
+  // the router relays to decode while the prefill still runs. No ids come with it.
+  optional string kv_transfer_params_json = 5;
 }
 
 message GenerateComplete {
@@ -172,9 +178,7 @@ message GetServerInfoRequest {}
 
 message GetServerInfoResponse {
   uint32 protocol_version = 1;  // ProtocolVersion.PROTOCOL_VERSION_CURRENT
-  // The body of /kv_transfer_info, without `early_handoff` (`EARLY_HANDOFF`: not
-  // served over gRPC).
-  string kv_transfer_info_json = 2;
+  string kv_transfer_info_json = 2;  // the body of /kv_transfer_info
   string server_info_json = 3;  // the body of /server_info
   string kv_event_sources_json = 4;  // the body of /kv_event_sources
 }
