@@ -1543,3 +1543,51 @@ def test_the_pool_is_shuffle_on_gfx1250_unless_forced(
     monkeypatch.setattr(m, "get_gfx", lambda: gfx)
     config = types.SimpleNamespace(decode_context_parallel_size=dcp)
     assert m.gqa_pool_shuffled(config) is shuffled
+
+
+def test_the_context_keys_rope_takes_aiters_triton_kernel_as_sbhd(monkeypatch):
+    """Under aiter's Triton RoPE a lone tensor reaches its ``[s, b, h, d]``
+    kernel as ``[N, 1, heads, dim]`` with positions ``[N, 1]``; every other
+    backend takes the module call as before."""
+    import torch
+    from torch import nn
+
+    mod = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    attn = mod.KimiK3DSparkGQAAttention.__new__(mod.KimiK3DSparkGQAAttention)
+    nn.Module.__init__(attn)
+    attn.num_kv_heads, attn.head_dim = 2, 4
+    module_calls, kernel_calls = [], []
+
+    class Rope:
+        is_neox_style = True
+        cos_cache = torch.ones(16, 1, 1, 2)
+        sin_cache = torch.zeros(16, 1, 1, 2)
+
+        def __call__(self, positions, k):
+            module_calls.append(tuple(k.shape))
+            return k + 1
+
+    def kernel(x, cos, sin, positions, rotate_style, **flags):
+        kernel_calls.append(
+            (tuple(x.shape), tuple(cos.shape), tuple(positions.shape), rotate_style)
+            + (flags,)
+        )
+        x.mul_(2)
+
+    attn.rotary_emb = Rope()
+    monkeypatch.setattr(mod, "_triton_rope_sbhd", lambda: kernel)
+    positions, k = torch.arange(3), torch.ones(3, 8)
+
+    monkeypatch.setattr(
+        mod.aiter_rope, "AITER_ROPE_TRITON_BACKEND", False, raising=False
+    )
+    assert torch.equal(attn._rope_k(positions, k), torch.full((3, 8), 2.0))
+    assert module_calls == [(3, 8)] and not kernel_calls
+
+    monkeypatch.setattr(
+        mod.aiter_rope, "AITER_ROPE_TRITON_BACKEND", True, raising=False
+    )
+    out = attn._rope_k(positions, k)
+    flags = {"reuse_freqs_front_part": True, "nope_first": False}
+    assert kernel_calls == [((3, 1, 2, 4), (16, 1, 1, 2), (3, 1), 0, flags)]
+    assert out.shape == (3, 8) and torch.equal(out, torch.full((3, 8), 2.0))

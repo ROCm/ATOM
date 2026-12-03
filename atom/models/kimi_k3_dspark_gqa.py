@@ -46,6 +46,7 @@ from typing import ClassVar
 
 import aiter
 import torch
+from aiter import rotary_embedding as aiter_rope
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.rotary_embedding import get_rope
 from aiter.tuned_gemm import tgemm
@@ -79,6 +80,14 @@ logger = logging.getLogger("atom")
 
 def _head_dim(config) -> int:
     return getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
+
+
+def _triton_rope_sbhd():
+    """aiter's in-place cached-positions Triton RoPE over ``[s, b, h, d]``
+    (looked up at the call: only ``AITER_ROPE_TRITON_BACKEND`` runs need it)."""
+    from aiter.ops.triton.rope.rope import rope_cached_positions_fwd_inplace
+
+    return rope_cached_positions_fwd_inplace
 
 
 class KimiK3DSparkGQAAttention(nn.Module):
@@ -251,8 +260,36 @@ class KimiK3DSparkGQAAttention(nn.Module):
         # v is not normed, matching the reference.
         k = self.k_norm(k)
         # Absolute positions, so a cached row stays valid on every later step.
-        k = self.rotary_emb(positions, k)
+        k = self._rope_k(positions, k)
         self._write_kv(k, v, slot_mapping, self.kv.k_cache, self.kv.v_cache)
+
+    def _rope_k(self, positions: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+        """RoPE of the context keys alone, with no query.
+
+        aiter's Triton RoPE (``AITER_ROPE_TRITON_BACKEND=1``, which the K3
+        recipe sets) views a lone tensor as ``[tokens, heads, dim]`` and then
+        hands it to its ``[s, b, h, d]`` kernel, which refuses it ("expected
+        4, got 3"). That kernel takes ``[N, 1, heads, dim]`` with positions
+        ``[N, 1]`` and the cos / sin caches as built, ``[positions, 1, 1,
+        dim / 2]``, so on that backend the keys go to it directly, in place,
+        with ``forward_triton``'s cache dtype and rotate style. Every other
+        backend takes the call as before."""
+        rope = self.rotary_emb
+        if not getattr(aiter_rope, "AITER_ROPE_TRITON_BACKEND", False):
+            return rope(positions, k)
+        k = k.contiguous()
+        rope.cos_cache = rope.cos_cache.to(k.device, dtype=k.dtype)
+        rope.sin_cache = rope.sin_cache.to(k.device, dtype=k.dtype)
+        _triton_rope_sbhd()(
+            k.view(-1, 1, self.num_kv_heads, self.head_dim),
+            rope.cos_cache,
+            rope.sin_cache,
+            positions.view(-1, 1),
+            0 if rope.is_neox_style else 1,
+            reuse_freqs_front_part=True,
+            nope_first=False,
+        )
+        return k
 
 
 class KimiK3DSparkGQADecoderLayer(DSparkGQADecoderLayer):
