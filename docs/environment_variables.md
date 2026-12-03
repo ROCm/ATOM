@@ -318,8 +318,55 @@ Applies with `--enable-eplb`; the schedule itself is set by `--eplb-config`
 | **ATOM_ENABLE_DS_QKNORM_FUSION** | bool | 1 (true) | If set to `1`, use the fused Q/K RMSNorm path (`fused_qk_rmsnorm`) in the DeepSeek MLA attention module when Q-LoRA is enabled and QK norm+quant fusion is not used. If set to `0`, apply separate RMSNorm for the Q and KV branches instead. On gfx1250, with an MXFP4 `q_b_proj` in the 32x4 scale layout (`ATOM_FP4_MXSCALE_USE_32X4_SCALE_SHUFFLE=1`) and Q/KV-LoRA widths that aiter's `qkv_a_rmsnorm_fp4` serves (no indexer, `ATOM_USE_MODEL_SENSITIVE_RMSNORM=0`), the fused path also quantizes Q for `q_b_proj` in the same launch. |
 | **ATOM_ENABLE_DS_QKNORM_QUANT_FUSION** | bool | 1 (true) | If set to `1`, fuse QK norm with quantization in MLA attention module. |
 | **ATOM_V4_USE_TRITON_FUSION** | bool | 0 (false) | DeepSeek-V4/V4.1 shared expert: run clamp + `silu(gate) * up` + FP8 quant as one aiter triton kernel (`fused_clamp_act_mul`) and pass its scale to `w2`. A native MX `w2` (V4.1, 32x32 weights) gets a row-major 1x32 E8M0 scale, a blockscale `w2` a transposed FP32 1x128 one. The kernel needs the rank's intermediate width to be a multiple of 128 (V4.1-Flash's 2304: unsharded, e.g. under DP attention, or at TP2; not at TP4 or TP8), so other widths keep the unfused path. |
-| **ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD** | int | 1024 | Upper bound on MoE token count (`num_tokens` in the MoE forward) for using the dual-stream path: shared experts on a secondary CUDA stream while routed experts run on the default stream. If `num_tokens` exceeds this value, that forward uses single-stream MoE instead. DeepSeek-V4 / V4.1 / V4-Pro MoE layers whose experts exchange tokens across ranks (expert parallelism over more than one DP rank) use 1536 on decode steps when the variable is not set (prefill steps and deployments without such an exchange, e.g. plain TP or TP-only expert parallelism, keep 1024); an explicit value applies to every case, as to every other model. Set to `0` to disable dual-stream setup entirely (no alt stream, no `maybe_dual_stream_forward` registration). The fork is taken in eager runs, FULL capture and token-graph segments alike; only a plugin frontend's own PIECEWISE graphs stay single-stream, and so do graphs `ATOM_GRAPH_SIDE_STREAMS` keeps on one stream. |
+| **ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD** | int | 1024 | Upper bound on MoE token count (`num_tokens` in the MoE forward) for using the dual-stream path: shared experts on a secondary CUDA stream while routed experts run on the runner's stream. If `num_tokens` exceeds this value, that forward uses single-stream MoE instead. DeepSeek-V4 / V4.1 / V4-Pro MoE layers whose experts exchange tokens across ranks (expert parallelism over more than one DP rank) use 1536 on decode steps when the variable is not set (prefill steps and deployments without such an exchange, e.g. plain TP or TP-only expert parallelism, keep 1024); an explicit value applies to every case, as to every other model. Set to `0` to disable dual-stream setup entirely (no alt stream, no `maybe_dual_stream_forward` registration). The fork is taken in eager runs, FULL capture and token-graph segments alike; only a plugin frontend's own PIECEWISE graphs stay single-stream, and so do graphs `ATOM_GRAPH_SIDE_STREAMS` keeps on one stream. |
 | **ATOM_GRAPH_SIDE_STREAMS** | bool | 1 (true); 0 when `GPU_MAX_HW_QUEUES` > 4 on MI355X (gfx950) | `0` records every CUDA graph on one stream: in a graph window (the capture loop, its warmup forward included, or any other stream capture) the dual-stream MoE fork (shared experts on `alt_stream`), DeepSeek-V4's compressor forks (`alt_stream`, `indexer_stream`), the Engram lookup (`EngramStaging`'s side stream) and every `side_stream` region (DeepSeek-V4.1's compressor and indexer in a whole-forward graph) run inline on the capture stream. Eager forwards keep their side streams, and so do a token graph's eager regions, which run between its segments rather than in them. HIP replays each recorded branch on a parallel stream bound to one of `GPU_MAX_HW_QUEUES` hardware queues; on MI355X, a branch whose queue shares a command-processor pipe with the launch queue (queue ids four apart, so a fifth queue is the first to) ran its kernels several times slower. Without branches nothing is bound, at the cost of the side branches' overlap in every graph. Unset, it is `0` where `GPU_MAX_HW_QUEUES` is above 4 (HIP's default) on MI355X (gfx950), the one generation measured, and `1` otherwise; set it to override either way. |
+| **ATOM_HIGH_PRIORITY_COMPUTE_STREAM** | bool | 0 | Opt-in: run the model runner on a High-priority CUDA stream, so a captured graph's side branch (the dual-stream shared experts) cannot be serialized behind its main branch. Ignored (with a warning) when TBO is enabled. See the note below this table. |
+
+#### ATOM_HIGH_PRIORITY_COMPUTE_STREAM
+
+HIP gives every instantiated graph its own Normal-priority parallel streams and
+binds each to the least-used of `GPU_MAX_HW_QUEUES` hardware queues, so the
+binding rotates from graph to graph; when it lands on the launch stream's queue
+the runtime uses it anyway and the side branch runs in order behind the main
+branch. Hardware queues are pooled per priority, so a High-priority launch
+stream is never in the same pool. Only the stream a graph is *launched* from
+matters, not the one it was captured on, which covers FULL, PIECEWISE and draft
+graphs.
+
+The switch is per thread (`torch.cuda.set_stream`), so background threads keep
+the default stream and no longer share one with the forward: work that relied on
+that implicit ordering has to wait on an event instead. The KV-transfer paths do
+-- a send worker waits on the prefill's ready event before gathering state into
+staging, and the notify listener waits for its slot scatter before decode is
+told the receive is done. Both run on the connector's per-thread staging stream
+(`_thread_stream`) rather than the thread's current one, which is the null
+stream the forward may still be using.
+
+TBO overrides the flag because TBO computes on this stream, and its comm stream
+may itself be High (V4 and V4.1 both set `tbo_comm_stream_priority = -1`) to run
+ahead of the other microbatch's compute; ROCm has only one priority above Normal,
+so both would land at the same level and in the same queue pool.
+
+A plugin frontend (vLLM, SGLang) ignores the flag: it never runs ATOM's
+`ModelRunner`, which is what makes the switch.
+
+`ATOM_GRAPH_SIDE_STREAMS=0` leaves this flag nothing to do in a graph: with
+every branch recorded on the capture stream there is no parallel stream to keep
+out of the launch queue. That is the default on MI355X whenever
+`GPU_MAX_HW_QUEUES` is set above four, as the DeepSeek-V4 and V4.1 agentic and
+mesh recipes set it (to five), so the flag reaches captured graphs only where
+the variable is unset or at most four, as the Kimi-K3 recipes and the other
+DeepSeek recipes leave it. The two cover different bindings and
+neither substitutes for the other: `ATOM_GRAPH_SIDE_STREAMS` is for a branch
+queue that shares a command processor pipe with the launch queue, and a separate
+priority pool does not renumber the queues it would share that pipe with; this
+flag is for a branch queue that *is* the launch queue, which dropping the
+branches avoids only by giving up the overlap.
+
+Measured on Kimi-K3, 8x MI355X, `GPU_MAX_HW_QUEUES=2`, C32 128k/1k: without it
+every even captured batch size serialized the shared expert. At the unset
+default of four, a graph's parallel stream lands on the launch queue about a
+quarter of the time rather than half, so expect less than the measured gain.
 
 ### DSpark block sampling
 

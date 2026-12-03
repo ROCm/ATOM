@@ -170,7 +170,7 @@ def created_state(h, monkeypatch):
 # What `serve` sets, and the harness's sockets and streams, taken from its stage.
 SERVED = (
     "transfer_engine", "_kv_staging", "_kv_staging_slots", "_send_on_socket",
-    "_send_worker_stream",
+    "_thread_stream",
 )  # fmt: skip
 
 
