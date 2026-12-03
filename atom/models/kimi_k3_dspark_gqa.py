@@ -33,11 +33,12 @@ An fp8 pool takes one per-tensor scale: `reshape_and_cache_flash` and
 no KV scales, so `kv_pool_spec` declares the unit scale, every layer binds one
 shared 1.0, and the pool declares no per-token scale planes.
 
-`ATOM_DSPARK_GQA_SHUFFLED_KV` stores the pool in the SHUFFLE order instead (DCP
-1 only), the one gfx1250's 3D Gluon read takes: written by
+On gfx1250 the pool is stored in the SHUFFLE order instead (DCP 1 only;
+`ATOM_DSPARK_GQA_SHUFFLED_KV`, `gqa_pool_shuffled`): written by
 `aiter.reshape_and_cache(asm_layout=True)` at the same unit scale, read with
-`shuffled_kv_cache`. The instance's `kv_pool_spec` carries the choice, so the
-pool, this read and the P/D transfer regions are built from one answer.
+`shuffled_kv_cache` by the 3D Gluon kernel. The instance's `kv_pool_spec`
+carries the choice, so the pool, this read and the P/D transfer regions are
+built from one answer.
 """
 
 import logging
@@ -45,6 +46,7 @@ from typing import ClassVar
 
 import aiter
 import torch
+from aiter.jit.utils.chip_info import get_gfx
 from aiter.rotary_embedding import get_rope
 from aiter.tuned_gemm import tgemm
 from torch import nn
@@ -282,6 +284,22 @@ class KimiK3DSparkGQADecoderLayer(DSparkGQADecoderLayer):
         )
 
 
+def gqa_pool_shuffled(atom_config) -> bool:
+    """Whether the draft's own pool is SHUFFLE rather than FLASH.
+
+    `ATOM_DSPARK_GQA_SHUFFLED_KV`: "auto" is SHUFFLE on gfx1250 at DCP 1. There
+    the FLASH read takes Triton, and a read long enough to split goes to a
+    Gluon reduce whose TDM block needs a power-of-two head count, which the
+    folded block (448 query rows at 16 KV heads) is not. Elsewhere FLASH, as
+    the draft was validated. Any other value is a flag.
+    """
+    raw = envs.ATOM_DSPARK_GQA_SHUFFLED_KV
+    if raw == "auto":
+        dcp = atom_config.decode_context_parallel_size
+        return dcp == 1 and get_gfx() == "gfx1250"
+    return bool(raw) and raw not in ("0", "false", "no", "off")
+
+
 def _check_rope_covers(max_model_len: int, rope_rows: int) -> None:
     """Refuse a `max_model_len` past the draft's rope cache.
 
@@ -392,7 +410,7 @@ class KimiK3DSparkGQA(DSparkDraftModel):
 
         # The pool's order, on the instance: `draft_kv_builder` and the
         # proposer read the spec off the built draft.
-        self.kv_pool_spec = DraftKvPoolSpec(shuffled=envs.ATOM_DSPARK_GQA_SHUFFLED_KV)
+        self.kv_pool_spec = DraftKvPoolSpec(shuffled=gqa_pool_shuffled(atom_config))
 
         # One block read for every layer, built before any capture, for the
         # pool `draft_kv_builder` builds from the same two calls, and the

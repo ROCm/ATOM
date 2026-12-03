@@ -1000,6 +1000,18 @@ def _fold_mod():
     return gpu_stack_import("atom.model_ops.attentions.dspark_block_attn")
 
 
+def _skip_a_split_flash_read_on_gfx1250():
+    """aiter's gfx1250 Gluon reduce (`_reduce_segments_kernel_gfx1250`) takes
+    the query-head count as a TDM block dim, which must be a power of two. A
+    folded block's (HKV x T x G: 56 here, 448 on the c192 draft) is not, so a
+    FLASH read long enough to split does not compile on gfx1250. The draft
+    reads SHUFFLE there (`gqa_pool_shuffled`)."""
+    from aiter.jit.utils.chip_info import get_gfx
+
+    if get_gfx() == "gfx1250":
+        pytest.skip("gfx1250: a split FLASH read hits aiter's Gluon reduce")
+
+
 @pytest.mark.parametrize("bs,T,hkv,g", [(1, 7, 2, 4), (3, 7, 2, 4), (2, 4, 1, 8)])
 def test_block_fold_puts_every_row_on_its_own_kv_head(bs, T, hkv, g):
     """`unified_attention` reads head `j` against KV head `j // (T * G)`.
@@ -1095,6 +1107,7 @@ def test_unified_block_read_matches_the_bidirectional_reference(kv_dtype, far_en
         pytest.skip("needs a GPU")
     pytest.importorskip("aiter")
     dba = _fold_mod()
+    _skip_a_split_flash_read_on_gfx1250()
 
     torch.manual_seed(0)
     dev = torch.device("cuda")
@@ -1418,13 +1431,14 @@ def test_the_draft_writes_in_the_order_its_pool_binds(monkeypatch, shuffled):
     assert args[0].abs().max() <= torch.finfo(fp8).max
 
 
+@pytest.mark.parametrize("read", ["shuffle", "flash"])
 @pytest.mark.parametrize("fp8_q", [False, True])
-def test_a_shuffled_pool_holds_the_flash_bytes_and_reads_the_same_block(fp8_q):
+def test_a_shuffled_pool_holds_the_flash_bytes_and_reads_the_same_block(fp8_q, read):
     """One block's keys written through `_write_kv` into a FLASH and a SHUFFLE
     pool at the c192 geometry (128-token entries, DCP 1) are the same bytes,
     permuted: `reshape_and_cache(asm_layout=True)` writes exactly `kv_views`'
-    order. And the folded read over each is the same block attention: over
-    SHUFFLE, gfx1250 takes its 3D Gluon kernel, over FLASH Triton."""
+    order. And the folded read over `read`'s pool is the block attention: over
+    SHUFFLE, gfx1250 takes its 3D Gluon kernel."""
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("needs a GPU")
@@ -1476,22 +1490,50 @@ def test_a_shuffled_pool_holds_the_flash_bytes_and_reads_the_same_block(fp8_q):
     assert torch.equal(ks.view(torch.uint8), k_perm.contiguous().view(torch.uint8))
     assert torch.equal(vs.view(torch.uint8), v_perm.contiguous().view(torch.uint8))
 
+    if read == "flash":
+        _skip_a_split_flash_read_on_gfx1250()
+    shuffled = read == "shuffle"
+    k_cache, v_cache = views[shuffled]
     q = torch.randn(bs * T, hkv * g, d, device=dev, dtype=torch.bfloat16)
-    for shuffled, (k_cache, v_cache) in views.items():
-        read = dba.DSparkGQABlockAttention(
-            dev,
-            max_bs=8,
-            max_model_len=W * E,
-            num_kv_heads=hkv,
-            head_size=d,
-            block_size=E,
-            kv_dtype=fp8,
-            softmax_scale=d**-0.5,
-            shuffled=shuffled,
-            fp8_q=fp8_q,
-        )
-        # the q the read takes, against the FLASH copy of the keys
-        q_ref = q.to(fp8).to(q.dtype) if read.casts_q else q
-        ref = _reference_block_attn(q_ref, kf, vf, block_tables, kv_lens, d**-0.5, hkv)
-        out = read(q.clone(), k_cache, v_cache, block_tables, kv_lens, one, one)
-        torch.testing.assert_close(out.float(), ref, atol=6e-2, rtol=5e-2)
+    block_read = dba.DSparkGQABlockAttention(
+        dev,
+        max_bs=8,
+        max_model_len=W * E,
+        num_kv_heads=hkv,
+        head_size=d,
+        block_size=E,
+        kv_dtype=fp8,
+        softmax_scale=d**-0.5,
+        shuffled=shuffled,
+        fp8_q=fp8_q,
+    )
+    # the q the read takes, against the FLASH copy of the keys
+    q_ref = q.to(fp8).to(q.dtype) if block_read.casts_q else q
+    ref = _reference_block_attn(q_ref, kf, vf, block_tables, kv_lens, d**-0.5, hkv)
+    out = block_read(q.clone(), k_cache, v_cache, block_tables, kv_lens, one, one)
+    torch.testing.assert_close(out.float(), ref, atol=6e-2, rtol=5e-2)
+
+
+@pytest.mark.parametrize(
+    "raw,gfx,dcp,shuffled",
+    [
+        ("auto", "gfx1250", 1, True),
+        ("auto", "gfx1250", 2, False),
+        ("auto", "gfx950", 1, False),
+        ("1", "gfx950", 1, True),
+        ("0", "gfx1250", 1, False),
+        ("", "gfx1250", 1, False),
+    ],
+)
+def test_the_pool_is_shuffle_on_gfx1250_unless_forced(
+    monkeypatch, raw, gfx, dcp, shuffled
+):
+    """`auto` stores the pool SHUFFLE on gfx1250 at DCP 1, the order its Gluon
+    read takes (the FLASH read's split goes to a reduce that cannot compile the
+    folded block's 448 query rows); FLASH elsewhere. A set value is a flag, and
+    an empty one is off, as `_flag_env` reads it."""
+    m = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    monkeypatch.setenv("ATOM_DSPARK_GQA_SHUFFLED_KV", raw)
+    monkeypatch.setattr(m, "get_gfx", lambda: gfx)
+    config = types.SimpleNamespace(decode_context_parallel_size=dcp)
+    assert m.gqa_pool_shuffled(config) is shuffled
