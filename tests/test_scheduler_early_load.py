@@ -5,10 +5,13 @@
 
 A waiting request whose tier lookup answered gets its blocks and its load on any
 tick -- delayer HOLD or FIRE, wherever it waits -- while its prefill still waits
-for its turn and for a FIRE.
+for its turn and for a FIRE. No tick waits for such a load; no more are in
+flight than the tier's load path serves, and none start while one is late or
+while the engine falls behind.
 """
 
 import logging
+import time
 from collections import deque
 from types import SimpleNamespace
 
@@ -560,6 +563,23 @@ def test_one_info_line_per_interval(setup, caplog):
     assert "avg_wait=" in line
 
 
+def test_the_info_line_counts_the_ticks_stood_down(setup, caplog):
+    sched, _, _seq = setup
+    state = sched._early_load
+    state.skip_tick("inflight_cap")
+    state.skip_tick("stalled")
+    state.skip_tick("stalled")
+    state._last_log -= 61.0
+    with caplog.at_level(logging.INFO, logger="atom"):
+        sched.schedule()
+    [line] = [
+        r.getMessage() for r in caplog.records if "[EARLY-LOAD]" in r.getMessage()
+    ]
+    assert "ticks_stood_down={'inflight_cap': 1, 'stalled': 2, 'backoff': 0}" in line
+    assert "standing_down=0 (total 0)" in line
+    assert not state.tick_skips  # per interval
+
+
 def test_state_counts_a_request_once_per_reason():
     state = EarlyLoadState()
     for _ in range(3):
@@ -976,3 +996,455 @@ def test_early_loads_in_flight_do_not_spend_the_lookup_bypass_budget(
     assert sched._can_admit_head_prefill()
     _, scheduled = sched.schedule()
     assert list(scheduled) == [ready.id]
+
+
+# -- the windows walk past early loads ------------------------------------------
+
+
+class _OfferRecorder(_Connector):
+    """Records the requests each pass offers for a lookup prefetch."""
+
+    def __init__(self):
+        super().__init__()
+        self.offered = []
+
+    def prefetch_lookups(self, seqs):
+        self.offered.append([seq.id for seq in seqs])
+
+
+def test_early_loads_in_flight_do_not_use_up_the_lookup_prefetch_window(
+    monkeypatch, seq_factory
+):
+    """The early loads keep their place at the head of `waiting`; the lookup
+    prefetch walks past them, or no request behind them is ever looked up and
+    early loading stops until Phase 2 prefills them."""
+    monkeypatch.setenv("OFFLOAD_ASYNC_LOOKUP_DEPTH", "2")
+    sched, _, seqs = _make(monkeypatch, seq_factory, n=4)
+    conn = sched.kv_connector = _OfferRecorder()
+    *head, last = seqs
+    conn.not_ready_ids = {last.id}
+
+    sched.schedule()
+    assert all(seq.id in sched._early_load.entries for seq in head)
+    sched.schedule()
+
+    assert conn.offered[-1] == [last.id]
+
+
+def test_early_loads_in_flight_do_not_use_up_the_early_load_scan(
+    monkeypatch, seq_factory
+):
+    sched, _, (a, b, c) = _make(monkeypatch, seq_factory, n=3)
+    sched._EARLY_LOAD_SCAN = 1
+
+    for expect in (a, b, c):
+        sched.schedule()
+        assert expect.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+
+    assert list(sched.waiting) == [a, b, c]
+
+
+# -- a request refused for room ---------------------------------------------------
+
+
+def _room(monkeypatch, seq_factory, blocks=100, held=88):
+    """A HOLD-only scheduler (only the early load admits) whose KV pool has
+    `held` blocks taken by requests outside the queue (four blocks each);
+    the KV bounds are lifted so room is the only limit. Returns the scheduler
+    and those requests."""
+    monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "0")
+    monkeypatch.setenv("ATOM_OFFLOAD_EARLY_LOAD_KV_WATERMARK", "1")
+    monkeypatch.setenv("ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC", "1")
+    sched = Scheduler(
+        MockConfig(
+            max_num_seqs=64,
+            max_num_batched_tokens=64,
+            num_kvcache_blocks=blocks,
+            max_model_len=4096,
+        )
+    )
+    sched.kv_connector = _Connector()
+    sched.set_prefill_delayer(_Delayer())
+    holders = [seq_factory(list(range(16))) for _ in range(held // 4)]
+    for seq in holders:
+        assert sched.block_manager.allocate(seq)
+    return sched, holders
+
+
+def test_a_request_the_pool_cannot_take_does_not_stop_the_loads_behind_it(
+    monkeypatch, seq_factory
+):
+    sched, _ = _room(monkeypatch, seq_factory)
+    big = seq_factory(list(range(128)))  # 32 blocks: more than is free
+    small = [seq_factory(list(range(16))) for _ in range(2)]
+    for seq in (big, *small):
+        sched.add(seq)
+
+    sched.schedule()
+
+    assert big.status == SequenceStatus.WAITING and not big.block_table
+    assert sched._early_load.skips["pool_full"] == 1
+    assert all(seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS for seq in small)
+    assert list(sched.waiting) == [big, *small]
+
+
+def test_a_large_request_is_passed_for_at_most_its_own_need(monkeypatch, seq_factory):
+    """One large request the pool cannot take, and a stream of small ones
+    behind it that fit: as running requests finish, the small ones take what
+    frees up and load early past it -- but only for as many blocks as it
+    needs. Then the room that frees up is its, and it loads within a bounded
+    number of passes."""
+    sched, holders = _room(monkeypatch, seq_factory)
+    bm = sched.block_manager
+    big = seq_factory(list(range(128)))
+    need = bm.num_pool_blocks(len(big))
+    sched.add(big)
+    stream = []
+    for passes in range(1, len(holders) + 1):
+        bm.deallocate(holders.pop())  # a running request finished
+        small = seq_factory(list(range(16)))
+        stream.append(small)
+        sched.add(small)
+        sched.schedule()
+        if big.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
+            break
+    passed = [seq for seq in stream if seq.block_table]
+    # It got its load, after small ones had loaded past it ...
+    assert big.status == SequenceStatus.WAITING_FOR_REMOTE_KVS, passes
+    assert passed
+    # ... for its own need and at most one pass's worth more; the passes
+    # bounded by that, the room it still lacked, and one retry.
+    taken = sum(len(seq.block_table) for seq in passed)
+    assert taken <= need + sched._EARLY_LOAD_PER_TICK * 4
+    lacked = need - (bm.kv.num_usable_blocks - 88)
+    assert passes <= taken // 4 + lacked // 4 + sched._EARLY_LOAD_RETRY_TICKS + 2
+    assert sched._early_load.skips["room_reserved"] >= 1
+    assert big.id not in sched._early_load.room_waiters
+
+
+def test_a_room_waiter_admitted_elsewhere_reserves_nothing(monkeypatch, seq_factory):
+    sched, _ = _room(monkeypatch, seq_factory)
+    big = seq_factory(list(range(128)))
+    sched.add(big)
+    sched._early_load.room_waiters[big.id] = [1, 1]  # passed for its need
+    small = seq_factory(list(range(16)))
+    sched.add(small)
+    big.status = SequenceStatus.RUNNING  # Phase 2 took it meanwhile
+
+    sched.schedule()
+
+    assert small.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert big.id not in sched._early_load.room_waiters
+
+
+def test_no_room_is_kept_for_a_request_too_large_to_load_early(
+    monkeypatch, seq_factory
+):
+    sched, _ = _room(monkeypatch, seq_factory)
+    monkeypatch.setenv("ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC", "0.15")
+    big = seq_factory(list(range(128)))  # 32 blocks: above 15% of the pool
+    sched.add(big)
+
+    sched.schedule()
+
+    assert sched._early_load.skips["pool_full"] == 1
+    assert big.id not in sched._early_load.room_waiters  # Phase 2's alone
+
+
+# -- Active Slots ------------------------------------------------------------------
+
+
+def _with_slots(monkeypatch, seq_factory, n, slots=8, **env):
+    monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "0")
+    for key, value in env.items():
+        monkeypatch.setenv(key, str(value))
+    sched = Scheduler(
+        MockConfig(
+            max_num_seqs=64,
+            max_num_batched_tokens=64,
+            num_kvcache_blocks=400,
+            pool_entries={"state": slots},
+            pool_entries_per_req={"state": 1},
+        )
+    )
+    sched.kv_connector = _Connector()
+    sched.set_prefill_delayer(_Delayer())
+    seqs = [seq_factory(list(range(16)), has_per_req_cache=True) for _ in range(n)]
+    for seq in seqs:
+        sched.add(seq)
+    return sched, seqs
+
+
+def test_early_loads_hold_at_most_their_share_of_the_active_slots(
+    monkeypatch, seq_factory
+):
+    # 8 slots, a quarter of them: two requests, not three.
+    sched, (a, b, c) = _with_slots(
+        monkeypatch, seq_factory, 3, ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC="0.25"
+    )
+
+    sched.schedule()
+
+    assert a.status == b.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert c.status == SequenceStatus.WAITING and not c.state_slots
+    assert sched._early_load.held_state_slots() == 2
+    assert sched._early_load.skips["state_max_frac"] == 1
+
+
+def test_no_early_load_past_the_slot_watermark(monkeypatch, seq_factory):
+    sched, (seq,) = _with_slots(
+        monkeypatch, seq_factory, 1, ATOM_OFFLOAD_EARLY_LOAD_KV_WATERMARK="0.5"
+    )
+    bm = sched.block_manager
+    for _ in range(4):  # half the slots live elsewhere
+        assert bm.allocate(seq_factory(list(range(16)), has_per_req_cache=True))
+
+    sched.schedule()
+
+    assert seq.status == SequenceStatus.WAITING
+    assert sched._early_load.skips["state_watermark"] == 1
+
+
+# -- landed loads and holds do not serialize admission ---------------------------
+
+
+def test_every_load_that_lands_in_a_step_prefills_in_the_next_pass(
+    monkeypatch, seq_factory
+):
+    sched, delayer, seqs = _make(
+        monkeypatch, seq_factory, n=4, ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC="1"
+    )
+    sched.schedule()  # HOLD: all four park
+    assert all(seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS for seq in seqs)
+    sched.finished_recving_kv_req_ids.extend(seq.id for seq in seqs)  # one step
+
+    delayer.allow = True
+    batch, scheduled = sched.schedule()
+
+    # 4 x 16 tokens: the whole 64-token budget, one pass.
+    assert list(scheduled) == [seq.id for seq in seqs]
+    assert batch.total_seqs_num_prefill == 4
+
+
+def test_a_landed_load_the_budget_cannot_take_does_not_stop_the_ones_behind_it(
+    monkeypatch, seq_factory
+):
+    """64-token budget, chunks aligned to 64 tokens: after a 40-token resume,
+    a 30-token one is left 24 tokens, below an aligned chunk, and waits for
+    the next pass in its place; an 8-token one behind it fits and goes."""
+    monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "0")
+    monkeypatch.setenv("ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC", "1")
+    sched = Scheduler(
+        MockConfig(max_num_seqs=8, max_num_batched_tokens=64, num_kvcache_blocks=100)
+    )
+    sched.kv_connector = _Connector()
+    sched.kv_connector._do_load = False  # no partial prefill parks for a load
+    delayer = _Delayer()
+    sched.set_prefill_delayer(delayer)
+    first, waits, small = (seq_factory(list(range(n))) for n in (40, 30, 8))
+    for seq in (first, waits, small):
+        sched.add(seq)
+    sched.schedule()  # HOLD: all three park
+    sched.finished_recving_kv_req_ids.extend([first.id, waits.id, small.id])
+    delayer.allow = True
+
+    _, scheduled = sched.schedule()
+
+    assert list(scheduled) == [first.id, small.id]
+    assert list(sched.waiting) == [waits]
+    assert waits.status == SequenceStatus.WAITING and waits.block_table
+    _, scheduled = sched.schedule()
+    assert list(scheduled) == [waits.id]
+
+
+@pytest.mark.parametrize("path", ["early", "phase2"])
+def test_a_request_held_for_its_state_verdict_does_not_hold_the_ones_behind_it(
+    monkeypatch, seq_factory, path
+):
+    sched, delayer, (held, behind) = _make(monkeypatch, seq_factory, n=2)
+    if path == "phase2":
+        sched.kv_connector.supports_early_load = False
+        delayer.allow = True
+    allocate = sched._allocate_admitted_prefill
+
+    def hold(seq, probe, num_cached_blocks):
+        if seq is held:
+            return None  # `StateOffloadIndex.hold_admission`
+        return allocate(seq, probe, num_cached_blocks)
+
+    monkeypatch.setattr(sched, "_allocate_admitted_prefill", hold)
+
+    sched.schedule()
+
+    assert held.status == SequenceStatus.WAITING and not held.block_table
+    assert behind.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert sched.waiting[0] is held  # kept its place
+
+
+# -- in flight, late, falling behind ---------------------------------------------
+
+PARKED = SequenceStatus.WAITING_FOR_REMOTE_KVS
+
+
+def _parked_ids(seqs):
+    return [seq.id for seq in seqs if seq.status == PARKED]
+
+
+def test_a_fire_prefills_while_early_loads_stay_in_flight(monkeypatch, seq_factory):
+    """Nothing a tick runs waits for an early load: with loads out that never
+    report, tick after tick still prefills the request that is ready, and the
+    loads stay parked in their places."""
+    sched, delayer, loading = _make(
+        monkeypatch, seq_factory, n=3, ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC="1"
+    )
+    sched.schedule()  # HOLD: all three park, and none ever reports
+    assert _parked_ids(loading) == [seq.id for seq in loading]
+    sched.kv_connector.match = (0, False)  # the requests from here on: no tier hit
+    sched.kv_connector._do_load = False  # and no partial prefill parks for one
+    delayer.allow = True
+    for _ in range(3):
+        fresh = seq_factory(list(range(16)))
+        sched.add(fresh)
+        _, scheduled = sched.schedule()
+        assert fresh.id in scheduled
+        assert _parked_ids(loading) == [seq.id for seq in loading]
+
+
+def test_early_loads_in_flight_stay_within_what_the_load_path_serves(
+    monkeypatch, seq_factory
+):
+    """No more early loads in flight than the tier's load threads serve at once
+    (`early_load_inflight_cap`): one more would only queue behind them, holding
+    its blocks and slot. One landing makes room for the next."""
+    sched, _, seqs = _make(
+        monkeypatch, seq_factory, n=5, ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC="1"
+    )
+    sched.kv_connector.early_load_inflight_cap = 2
+    state = sched._early_load
+
+    sched.schedule()
+    assert _parked_ids(seqs) == [seq.id for seq in seqs[:2]]
+    assert state.tick_skips["inflight_cap"] == 1
+    sched.schedule()  # both still in flight: none more
+    assert _parked_ids(seqs) == [seq.id for seq in seqs[:2]]
+    assert state.tick_skips["inflight_cap"] == 2
+
+    sched.finished_recving_kv_req_ids.append(seqs[0].id)
+    sched.schedule()
+    assert _parked_ids(seqs) == [seq.id for seq in seqs[1:3]]
+    assert seqs[3].status == seqs[4].status == SequenceStatus.WAITING
+    assert not seqs[3].block_table and not seqs[4].block_table
+
+
+def test_no_early_load_while_one_in_flight_is_late(monkeypatch, seq_factory):
+    """A load still out past the pipeline's depth of steps and one more is not
+    finishing within its step: early loading starts none until it lands -- and
+    waits for it nowhere."""
+    sched, _, (a, b) = _make(monkeypatch, seq_factory, n=2)
+    state = sched._early_load
+    sched.kv_connector.not_ready_ids = {a.id}
+    sched.schedule()  # b parks; a's lookup has not answered
+    assert b.status == PARKED
+    # A step a millisecond over the last interval; b's load went out a second ago.
+    state.step_s = 1e-3
+    entry, _submitted = state.entries[b.id]
+    state.entries[b.id] = (entry, time.monotonic() - 1.0)
+    sched.kv_connector.not_ready_ids = set()
+
+    sched.schedule()
+    assert a.status == SequenceStatus.WAITING and not a.block_table
+    assert state.tick_skips["stalled"] == 1
+
+    sched.finished_recving_kv_req_ids.append(b.id)  # it lands
+    sched.schedule()
+    assert a.status == PARKED
+
+
+def test_a_load_is_late_only_past_the_pipelines_depth_of_steps():
+    state = EarlyLoadState(pipeline_depth=4)
+    assert not state.loads_stalled(10.0, 0.0)  # no step time measured yet
+    state.step_s = 0.1
+    assert not state.loads_stalled(10.0, None)
+    # Four forwards queued ahead of its fence, then its own step.
+    assert not state.loads_stalled(10.0, 9.55)
+    assert state.loads_stalled(10.0, 9.45)
+
+
+@pytest.mark.parametrize(
+    ("pp", "max_inflight", "depth"), [(1, None, 1), (8, None, 8), (8, "2", 2)]
+)
+def test_the_depth_is_the_pp_heads_micro_batches_in_flight(
+    monkeypatch, pp, max_inflight, depth
+):
+    if max_inflight is None:
+        monkeypatch.delenv("ATOM_PP_MAX_INFLIGHT", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_PP_MAX_INFLIGHT", max_inflight)
+    sched = Scheduler(MockConfig(pipeline_parallel_size=pp, num_kvcache_blocks=100))
+    assert sched._early_load.pipeline_depth == depth
+    assert sched._early_load.interval_s == sched.config.throughput_log_interval
+
+
+def test_early_loading_stands_down_while_the_queue_grows_and_prefill_falls(
+    monkeypatch, seq_factory, caplog
+):
+    """Over a throughput interval the waiting queue grew while prefill
+    throughput fell below the interval before: the engine is falling behind,
+    and early loads are the optional part of its work. None start until an
+    interval no longer shows both."""
+    sched, _, (seq,) = _make(monkeypatch, seq_factory)
+    state = sched._early_load
+    iv = state.interval_s
+    t0 = time.monotonic() - 2 * iv - 0.5
+    state.observe(t0, 1)
+    state.note_prefill_batch(1000)
+    state.observe(t0 + iv, 1)  # 1000 tokens, the queue flat
+    assert not state.backing_off
+    assert state.step_s == pytest.approx(iv)  # one batch over the interval
+    state.note_prefill_batch(500)
+    with caplog.at_level(logging.INFO, logger="atom"):
+        state.observe(t0 + 2 * iv, 3)  # half the tokens, and the queue grew
+    assert state.backing_off and state.backoffs == 1
+    assert any("standing down" in r.getMessage() for r in caplog.records)
+
+    sched.schedule()
+    assert seq.status == SequenceStatus.WAITING and not seq.block_table
+    assert state.tick_skips["backoff"] == 1
+
+    # The next interval: the queue is back down, and early loading resumes.
+    state.note_prefill_batch(500)
+    with caplog.at_level(logging.INFO, logger="atom"):
+        state.observe(t0 + 3 * iv, 1)
+    assert not state.backing_off and state.backoffs == 1
+    assert any("resuming" in r.getMessage() for r in caplog.records)
+    sched.schedule()
+    assert seq.status == PARKED
+
+
+@pytest.mark.parametrize(
+    ("waiting", "tokens"),
+    [
+        (3, 1000),  # the queue grew, prefill held
+        (1, 500),  # prefill fell, the queue held
+        (3, 1500),  # the queue grew while prefill rose
+    ],
+)
+def test_no_stand_down_unless_the_queue_grows_as_prefill_falls(waiting, tokens):
+    state = EarlyLoadState(interval_s=10.0)
+    state.observe(0.0, 1)
+    state.note_prefill_batch(1000)
+    state.observe(5.0, 9)  # mid-interval: nothing decided
+    state.observe(10.0, 1)
+    state.note_prefill_batch(tokens)
+    state.observe(20.0, waiting)
+    assert not state.backing_off and state.backoffs == 0
+
+
+def test_the_scheduler_counts_its_prefill_batches_for_the_back_off(setup):
+    sched, delayer, seq = setup
+    sched.kv_connector.match = (0, False)
+    delayer.allow = True
+    _, scheduled = sched.schedule()
+    assert seq.id in scheduled
+    assert sched._early_load._iv_batches == 1
+    assert sched._early_load._iv_tokens == 16

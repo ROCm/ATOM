@@ -453,6 +453,11 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         tier = self._prefetch_tier()
         return tier is not None and tier.supports_early_load
 
+    @property
+    def early_load_inflight_cap(self):
+        tier = self._prefetch_tier()
+        return None if tier is None else getattr(tier, "early_load_inflight_cap", None)
+
     def lookup_ready(self, seq):
         tier = self._prefetch_tier()
         return tier is not None and tier.lookup_ready(seq)
@@ -487,12 +492,29 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             if callable(bind):
                 bind(block_manager)
 
+    def bind_save_abandoned(self, report: Any) -> None:
+        """Hand the PP head's abandoned-save observer to each sub that gives
+        up on saves of its own (a lazy offload tier's demotions)."""
+        for bind in self._sub_methods("bind_save_abandoned"):
+            bind(report)
+
+    @property
+    def needs_hbm_probe_before_lookup(self) -> bool:
+        return any(
+            getattr(c, "needs_hbm_probe_before_lookup", False) for c in self._connectors
+        )
+
     def lookup_pending(self, seq: Any) -> bool:
         """True while any sub's external-tier lookup for `seq` is in flight."""
         return any(c.lookup_pending(seq) for c in self._connectors)
 
     def lookup_would_defer(self, seq: Any) -> bool:
         return any(c.lookup_would_defer(seq) for c in self._connectors)
+
+    def tier_probe(self, seq: Any, num_hbm_tokens: int) -> int:
+        """The longest prompt prefix any sub's tier likely holds (ranking only)."""
+        probes = self._sub_methods("tier_probe")
+        return max((int(p(seq, num_hbm_tokens)) for p in probes), default=0)
 
     def close(self) -> None:
         """Close every sub-connector that holds threads (the offload tier's)."""

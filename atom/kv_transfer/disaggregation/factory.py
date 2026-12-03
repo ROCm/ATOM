@@ -133,7 +133,8 @@ class KVConnectorFactory:
     _reads_page_images: ClassVar[dict[str, bool]] = {}
     _min_load_tokens: ClassVar[dict[str, int | None]] = {}
     # Whether a backend's tier is one store every DP rank reads (an LMCache MP
-    # server, Mooncake Store), not one per rank. Absent means per rank.
+    # server, Mooncake Store, a node's UMBP standalone server), not one per
+    # rank. Absent means per rank.
     _shared_tier: ClassVar[dict[str, bool]] = {}
     # A backend's transfer granularity, read off its connector config alone:
     # "module:function" taking the leaf's `kv_transfer_config`. Absent means 1.
@@ -143,6 +144,11 @@ class KVConnectorFactory:
     # "module:function" taking the leaf's `kv_transfer_config`, returning what
     # routing may count on (`pool_sharing`).
     _shares_pool: ClassVar[dict[str, str]] = {}
+    # An offload backend's check of a pipeline across nodes: "module:function"
+    # taking a config whose `kv_transfer_config` is the backend's own, raising
+    # what its settings lack. Absent: the backend serves no such pipeline
+    # (`Config._check_multinode_pp_offload` refuses it).
+    _multinode_pp_check: ClassVar[dict[str, str]] = {}
 
     @classmethod
     def register(
@@ -166,6 +172,7 @@ class KVConnectorFactory:
         moves_nvfp4_pages: bool = False,
         moves_own_dtype_draft: bool = False,
         shares_pool: str | None = None,
+        multinode_pp_check: str | None = None,
     ) -> None:
         """Register a KV connector backend.
 
@@ -200,6 +207,9 @@ class KVConnectorFactory:
                 paged pool and shares it across DP ranks, returning from the
                 leaf's ``kv_transfer_config`` what routing may count on
                 (`pool_sharing`).
+            multinode_pp_check: ``"module:function"`` of an offload tier that
+                can serve a pipeline across nodes, checking the leaf's config
+                for it (`multinode_pp_check`); None refuses such a pipeline.
         """
         cls._registry[name] = {
             "worker_module": worker_module,
@@ -239,6 +249,20 @@ class KVConnectorFactory:
             cls._chunk_tokens[name] = chunk_tokens
         if shares_pool:
             cls._shares_pool[name] = shares_pool
+        if multinode_pp_check:
+            cls._multinode_pp_check[name] = multinode_pp_check
+        else:
+            cls._multinode_pp_check.pop(name, None)
+
+    @classmethod
+    def multinode_pp_check(cls, name: str) -> Callable[[Any], None] | None:
+        """The registered backend ``name``'s (canonical) check of a pipeline
+        across nodes, imported on first use; None when it serves none."""
+        hook = cls._multinode_pp_check.get(name)
+        if not hook:
+            return None
+        module, _, attr = hook.partition(":")
+        return getattr(importlib.import_module(module), attr)
 
     @classmethod
     def canonical_name(cls, value: object, *, path: str = "kv_transfer_config") -> str:
@@ -358,6 +382,14 @@ class KVConnectorFactory:
                                 "Mooncake Store pool; mooncake_store.pools addresses "
                                 "distinct master/metadata pairs"
                             )
+                if name == "umbp_store" and config.parallel_config.is_multinode_dp:
+                    # Each node's ranks reach only that node's UMBP server: a
+                    # prefix held on another node would be credited and miss.
+                    raise ValueError(
+                        "Shared-prefix DP routing with umbp_store is single-node "
+                        "only: each node's DP ranks reach only that node's UMBP "
+                        "standalone server"
+                    )
                 tier = True
                 loading.add(name)
                 shared |= cls._shared_tier.get(name, False)

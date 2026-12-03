@@ -126,6 +126,29 @@ def fence_submitted_work(stream) -> None:
     completion.synchronize()
 
 
+def mark_submitted_work(stream) -> Any:
+    """`fence_submitted_work` in two halves: an event behind the work submitted
+    to ``stream`` so far, which `wait_marked_work` waits for later, so the
+    caller can do other work (a pipelined load's next get) in between.
+
+    A stream that is not a device stream (a host stand-in, without
+    ``cuda_stream``) is fenced at once and marks nothing: its work is done.
+    """
+    if not hasattr(stream, "cuda_stream"):
+        fence_submitted_work(stream)
+        return None
+    completion = torch.cuda.Event(blocking=False)
+    completion.record(stream)
+    return completion
+
+
+def wait_marked_work(mark) -> None:
+    """Host-wait for the work behind ``mark`` (`mark_submitted_work`); only
+    that work, never what the stream took after it."""
+    if mark is not None:
+        mark.synchronize()
+
+
 def run_staged_pipeline(
     state: _ThreadTransferState,
     groups: Sequence[Any],

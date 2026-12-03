@@ -714,7 +714,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # session whose turn runs longer than the store's turnover loses its newest
     # anchor (Kimi-K3 PP8 1P1D c1024, 11-21: 15% of follow-up turns resumed from
     # an older anchor, 43% of the prefill's recompute). An image read a second
-    # time is shared and refreshed as before.
+    # time is shared and refreshed as before. Here and under REFRESH_FIRST_RESTORE
+    # a restore is a first one only if the reader files an anchor past the
+    # image: a turn that stays inside its previous anchor's block files none,
+    # and the image it read is still its newest. See
+    # `BlockManager._files_anchor_past`.
     "ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE": lambda: (
         os.getenv("ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE", "0") == "1"
     ),
@@ -2127,6 +2131,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # once the group has no decode. A release whose forward also decodes (mixed
     # batching) arms no interval, as no mixed forward does: intended.
     "ATOM_PREFILL_INITIAL_RAMP": lambda: _flag_env("ATOM_PREFILL_INITIAL_RAMP"),
+    # Order of the waiting queue at prefill admission (`Scheduler._order_waiting`).
+    # "fcfs": arrival order. "cached_first": the fewest prompt tokens left to
+    # compute (prompt minus the HBM prefix hit or the offload tier's known
+    # prefix) first, ties by arrival; a request waiting
+    # ATOM_PREFILL_ORDER_MAX_WAIT_S or longer goes first, in arrival order.
+    # A request the offload tier has not been asked about yet ranks by the
+    # connector's pin-free estimate (`tier_probe`; umbp_store's prefetched
+    # answers and its optional tier index, `offload/tier_index.py`).
+    "ATOM_PREFILL_ORDER": lambda: os.getenv("ATOM_PREFILL_ORDER", "fcfs").strip(),
+    "ATOM_PREFILL_ORDER_MAX_WAIT_S": lambda: _finite_float_env(
+        "ATOM_PREFILL_ORDER_MAX_WAIT_S", 60.0, allow_zero=True
+    ),
     # Memoise a waiting request's prefix walk across the per-tick probes (the
     # delayer, the DP chunk-cost estimate; `BlockManager.can_allocate_memoized`).
     # "0" re-walks every tick.
@@ -2348,6 +2364,76 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Per-transfer offload profiling logs.
     "OFFLOAD_PROFILE": lambda: _flag_env("OFFLOAD_PROFILE"),
+    # save_policy lazy (lazy_save.py): once HBM holds a chunk loaded from the
+    # tier, the tier evicts its copy first and HBM demotes the block again
+    # before it evicts it, so a chunk both tiers hold costs the tier no room.
+    # Off by default; umbp_store refuses it (UMBP has no call that makes an
+    # object the next it evicts).
+    "ATOM_OFFLOAD_LAZY_EXCLUSIVE": lambda: _flag_env("ATOM_OFFLOAD_LAZY_EXCLUSIVE"),
+    # Lazy saves: the most dirty blocks HBM holds back for demotion, as a
+    # fraction of the pool; past it the oldest unsaved block is evicted rather
+    # than a clean one. Unset: no bound.
+    "ATOM_OFFLOAD_LAZY_HELD_MAX_FRAC": lambda: (
+        float(os.environ["ATOM_OFFLOAD_LAZY_HELD_MAX_FRAC"])
+        if os.environ.get("ATOM_OFFLOAD_LAZY_HELD_MAX_FRAC", "").strip()
+        else None
+    ),
+    # umbp_store: classify each admitted request's reusable prefix (served from
+    # HBM, from the tier, held by the tier but not loaded, evicted from both)
+    # and log the totals once a minute (offload/miss_accounting.py). Off by
+    # default; the digest set it keeps costs about 100 bytes a chunk.
+    "ATOM_OFFLOAD_MISS_ACCOUNTING": lambda: _flag_env("ATOM_OFFLOAD_MISS_ACCOUNTING"),
+    # umbp_store, Kimi-K3 (debugging): each stage remembers a digest of every
+    # KDA state image it stores and checks a load against it twice -- the bytes
+    # the server returned and the Active Slot after the scatter. Counted in the
+    # stage's [OFFLOAD-STATE-STATS] line (verify_ok / verify_server_mismatch /
+    # verify_slot_mismatch / verify_unknown / verify_put_differs). Off by
+    # default: every store and load copies its image to the host.
+    "ATOM_UMBP_STATE_VERIFY": lambda: _flag_env("ATOM_UMBP_STATE_VERIFY"),
+    # umbp_store (debugging), ATOM_UMBP_STATE_VERIFY's twin for the KV leg:
+    # each worker keeps a digest of every chunk it packs for a put, and checks
+    # each chunk it loads, once its unpack is done, twice -- the bytes the
+    # server returned, and the destination blocks packed back -- counted in
+    # [OFFLOAD-STORE-STATS] (kv_verify_ok / kv_verify_server_mismatch /
+    # kv_verify_dest_mismatch / kv_verify_unknown), an ERROR line per
+    # mismatch. Off by default: every save and load copies its chunks to the
+    # host, and the check holds the copy reaper.
+    "ATOM_UMBP_KV_VERIFY": lambda: _flag_env("ATOM_UMBP_KV_VERIFY"),
+    # umbp_store: a load's unpacks and the KDA images' copies run on a copy
+    # stream of each copying thread's own, ordered by events (the forward
+    # stream waits for none of them; `tier_copy_stream`). 0 puts them back on
+    # the forward's stream (still pipelined). On by default.
+    "ATOM_UMBP_COPY_STREAM": lambda: _flag_env("ATOM_UMBP_COPY_STREAM", "1"),
+    # umbp_store, Kimi-K3: threads per stage that load KDA state images, when
+    # umbp_store.state_load_workers does not set it. Unset: 4. Also the
+    # stage's KV load threads when OFFLOAD_LOAD_WORKERS is unset.
+    "ATOM_UMBP_STATE_LOAD_WORKERS": lambda: _optional_int_env(
+        "ATOM_UMBP_STATE_LOAD_WORKERS", min_value=1
+    ),
+    # umbp_store, Kimi-K3, save_policy lazy: do not store a KDA image whose
+    # boundary has a newer anchor on the same chain (one branch below it, and
+    # that anchor's image still in HBM or in the tier), with its KV (T1) or out
+    # of a tight checkpoint store (T2), and stop refreshing such an image
+    # already in the tier so its LRU ages it out. Shared prefixes (two or more
+    # branches) are kept. On by default; 0 stores them as before (A/B).
+    "ATOM_UMBP_SKIP_SUPERSEDED_IMAGES": lambda: _flag_env(
+        "ATOM_UMBP_SKIP_SUPERSEDED_IMAGES", "1"
+    ),
+    # umbp_store: early tier load. A waiting request's load (for Kimi-K3 both
+    # legs, KV and KDA image) starts as soon as its prefetched lookup has
+    # answered, on any scheduler tick and wherever it waits, instead of only
+    # when the admission pass reaches it with prefill budget to spare; it
+    # prefills at its turn. Bounded like the Mooncake Store's
+    # (ATOM_OFFLOAD_EARLY_LOAD_*) and by the tier's load threads in flight, and
+    # stands down while a load is late or the waiting queue grows as prefill
+    # throughput falls. Needs umbp_store.lookup_threads > 0. Off by default
+    # until a P run validates it (a Kimi-K3 P with it on stalled once, cause
+    # unproven); 1 turns it on.
+    "ATOM_UMBP_EARLY_LOAD": lambda: _flag_env("ATOM_UMBP_EARLY_LOAD", "0"),
+    # Chunks of computed prompts the miss accounting remembers, oldest dropped.
+    "ATOM_OFFLOAD_MISS_ACCOUNTING_CHUNKS": lambda: _nonnegative_int_env(
+        "ATOM_OFFLOAD_MISS_ACCOUNTING_CHUNKS", 4_000_000
+    ),
     # lmcache_mp sends tier lookups for the head of the waiting queue ahead of
     # admission; this is how many waiting requests per scheduling pass.
     "OFFLOAD_ASYNC_LOOKUP_DEPTH": lambda: _nonnegative_int_env(

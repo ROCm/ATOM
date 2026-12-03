@@ -3,7 +3,7 @@
 
 """ATOM KV-offload connectors.
 
-Defines three backends registered by the shared KV connector factory:
+Defines four backends registered by the shared KV connector factory:
 
 * ``lmcache_offload`` -- the legacy in-process LMCache engine. Enable via
   ``ATOM_KV_OFFLOAD=lmcache`` (or the equivalent
@@ -22,6 +22,20 @@ Defines three backends registered by the shared KV connector factory:
   KV layout, MiniMax-M3/M3.1 PAGE layout, and V4.1's PAGE regions (state is
   rebuilt by replay). Other stateful layouts and DCP greater than 1 stay
   refused.
+* ``umbp_store`` -- put and get KV chunks to a Mori UMBP standalone server
+  that runs outside ATOM: start ``umbp_standalone_server`` and select
+  ``{"kv_connector":"umbp_store","kv_role":"offload",
+  "kv_connector_extra_config":{"umbp_store.address":"unix:///..."}}``. Built,
+  like ``mooncake_store``, on the store-agnostic ``kv_store`` layer; dense
+  and MiniMax-M3/M3.1 PAGE layouts, and Kimi-K3's MLA rows beside a KDA
+  state tier of its own (one image object per boundary and PP stage); other
+  stateful layouts and DCP greater than 1 refused; an aggregated instance, or
+  a P/D prefill instance beside its P/D producer (``multi``), and
+  shared-prefix DP routing on one node only. A pipeline across nodes runs one
+  server per node, the PP head asking each for its own stages' chunks
+  (``umbp_store.lookup_addresses``) and each stage putting its chunks and
+  state images to its own node's server; the other tiers refuse such a
+  pipeline.
 """
 
 
@@ -102,4 +116,36 @@ def register_backends(factory) -> None:
         moves_nvfp4_pages=True,
         # Its namespace builds on the PAGE namespace, which hashes the draft KV dtype.
         moves_own_dtype_draft=True,
+    )
+
+    # umbp_store (ROCm/ATOM#3194) over the kv_store layer, as ported to the
+    # MiniMax-M3.1 PD stack (zejun/m31-pd-umbp-store 7b1520118).
+    factory.register(
+        "umbp_store",
+        worker_module="atom.kv_transfer.offload.umbp_store.worker",
+        worker_class="UMBPStoreOffloadConnector",
+        scheduler_module="atom.kv_transfer.offload.umbp_store.scheduler",
+        # The eager or the lazy scheduler, by umbp_store.save_policy.
+        scheduler_class="make_umbp_store_scheduler",
+        requires_pd_staging=False,
+        offload=True,
+        # The same 256-token chunks as mooncake_store, so the same floor.
+        min_load_tokens=512,
+        # One UMBP standalone server per node, shared by every DP rank there
+        # (single-node DP only; `KVConnectorFactory.offload_tier`).
+        shared_tier=True,
+        chunk_tokens="atom.kv_transfer.offload.umbp_store.config:store_chunk_tokens",
+        # Dense ignores the region map, the M3 PAGE layout reads it (its NSA
+        # index cache included). Other layouts are refused at startup; see
+        # `check_engine_compatibility`.
+        reads_block_regions=offload_layout_reads_block_regions,
+        # Dense and PAGE codecs preserve all planes.
+        copies_whole_block_regions=True,
+        # No moves_nvfp4_pages yet (as #3194): M3's NVFP4 caches stay refused
+        # beside umbp_store here, and the refusal's list of transports is
+        # k3-455-dev's own. The M3.1 branch declares it for its NVFP4 stack.
+        # A pipeline across nodes, one server per node, given where the PP
+        # head reaches each (`umbp_store.lookup_addresses`).
+        multinode_pp_check="atom.kv_transfer.offload.umbp_store.config:"
+        "check_multinode_pp",
     )

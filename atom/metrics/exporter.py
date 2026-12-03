@@ -446,6 +446,30 @@ class _AtomMetricsCollector:
             metric.add_metric([], float(value))
             yield metric
 
+        # Only a lazy offload tier (`LazySaveSchedulerMixin`) reports these.
+        if "lazy_evicted_unsaved" in offload:
+            for name, documentation, value in (
+                (
+                    "atom:lmcache_lazy_evicted_unsaved_blocks",
+                    "Lazy policy: unsaved blocks HBM evicted with no clean block left.",
+                    offload.get("lazy_evicted_unsaved", 0),
+                ),
+                (
+                    "atom:lmcache_lazy_demotions_failed",
+                    "Lazy policy: demotions the offload tier refused or failed.",
+                    offload.get("lazy_demotions_failed", 0),
+                ),
+            ):
+                metric = CounterMetricFamily(name, documentation)
+                metric.add_metric([], float(value))
+                yield metric
+            metric = GaugeMetricFamily(
+                "atom:lmcache_lazy_held_blocks",
+                "Lazy policy: unsaved free blocks held back from HBM eviction.",
+            )
+            metric.add_metric([], float(offload.get("lazy_held_blocks", 0)))
+            yield metric
+
         mtp = snapshot.get("mtp", {})
         for name, documentation, value in (
             (

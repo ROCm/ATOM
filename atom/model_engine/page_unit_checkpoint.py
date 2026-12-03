@@ -8,8 +8,9 @@ from __future__ import annotations
 import logging
 import math
 from collections import OrderedDict, deque
-from collections.abc import Hashable, Iterator, Mapping
+from collections.abc import Callable, Hashable, Iterator, Mapping
 from dataclasses import dataclass, replace
+from itertools import islice
 from time import monotonic
 from typing import NamedTuple
 
@@ -301,7 +302,9 @@ class CheckpointRecord:
     unit_ids: tuple[int, ...]
     state: str = COPYING
     pin_count: int = 0
-    # Restores begun from this image; see `PageUnitCheckpointStore.begin_restore`.
+    # Restores begun from this image by a reader that files an anchor past it,
+    # which supersedes it; a reader whose own anchor is this image is not
+    # counted. See `PageUnitCheckpointStore.begin_restore`.
     restores: int = 0
 
 
@@ -563,19 +566,30 @@ class PageUnitCheckpointStore:
         return any(op.dst_slot == dst_slot for _cid, op in self._queued_restores)
 
     def begin_restore(
-        self, prefix_hash: int, dst_slot: int
+        self, prefix_hash: int, dst_slot: int, *, superseded: bool = True
     ) -> CheckpointRestoreOp | None:
+        """Queue a gather of `prefix_hash`'s image into `dst_slot`, pinning it.
+
+        `superseded`: the reader files an anchor past this image, so once read
+        the image is the older of two on its chain. False when the reader's
+        own anchor is this image -- a turn whose new tokens stay inside the
+        block its previous turn's anchor ends in resumes there and has nothing
+        past it to file. The image is then still the session's newest anchor:
+        not counted in `restores`, and refreshed like an anchor filed now
+        rather than aged or demoted by the first-restore policies below.
+        """
         checkpoint_id = self.lookup(prefix_hash)
         if checkpoint_id < 0:
             return None
         record = self.records[checkpoint_id]
         record.pin_count += 1
-        record.restores += 1
+        if superseded:
+            record.restores += 1
         # A session's prompt-end anchor is read once, by its next turn, which
         # files the anchor that replaces it; left where it was filed it ages
         # out ahead of the live anchors instead of beside them. An image read
         # again is shared, and kept warm.
-        if self._refresh_first_restore or record.restores > 1:
+        if not superseded or self._refresh_first_restore or record.restores > 1:
             self._lru.move_to_end(checkpoint_id)
         elif self._demote_first_restore:
             # Even where it was filed it outlives the live anchors filed before
@@ -812,7 +826,11 @@ class PageUnitCheckpointStore:
         return out
 
     def acquire_checkpoint_source(
-        self, prefix_hash: int, *, max_inflight: int | None = None
+        self,
+        prefix_hash: int,
+        *,
+        max_inflight: int | None = None,
+        timeout_reclaimable: bool = False,
     ) -> tuple[StateStoreOperationId, tuple[int, ...]] | None:
         """Lease the existing READY image for an admitted external transfer.
 
@@ -826,15 +844,72 @@ class PageUnitCheckpointStore:
         Release with `release_offload_store_source` once every reader has
         stopped, then `settle_offload_store` on terminal completion. Settlement
         can also release a source for a transfer known to have stopped or never
-        started. These leases are never reclaimed by elapsed time: a missing
-        report cannot prove that another process has stopped its DMA.
+        started. By default these leases are never reclaimed by elapsed time: a
+        missing report cannot prove that another process has stopped its DMA.
+
+        `timeout_reclaimable` opts a lease into `reclaim_stale_offload_pins`, as
+        a nominated store is: for a reader that stops itself before the window
+        runs out (UMBP's state store refuses to read its source past it), so a
+        reclaimed lease is a lost report and its store is forfeited
+        (`was_reclaimed`) rather than a live read.
         """
         if max_inflight is not None and len(self._offload_pins) >= max_inflight:
             return None
         checkpoint_id = self.lookup(prefix_hash)
         if checkpoint_id < 0 or self._hash_in_flight(prefix_hash):
             return None
-        return self._pin_offload_source(checkpoint_id, timeout_reclaimable=False)
+        return self._pin_offload_source(
+            checkpoint_id, timeout_reclaimable=timeout_reclaimable
+        )
+
+    def restores_of(self, prefix_hash: int) -> int | None:
+        """How many restores of the READY image of `prefix_hash` superseded
+        it, None when there is none. One is a session's spent prompt-end
+        anchor: the next turn read it once and filed the anchor that replaces
+        it. A turn resuming at its own anchor is not counted
+        (`begin_restore`'s `superseded`)."""
+        checkpoint_id = self.lookup(prefix_hash)
+        if checkpoint_id < 0:
+            return None
+        return self.records[checkpoint_id].restores
+
+    def cold_offload_candidates(
+        self,
+        limit: int,
+        *,
+        scan: int | None = None,
+        skip: Callable[[int], bool] | None = None,
+    ) -> Iterator[int]:
+        """Hashes of the images a lazy tier may store before they are spent:
+        READY, unpinned and not a spent anchor (one restore), coldest first.
+
+        At most `limit` hashes, after looking at `scan` images (eight times the
+        limit by default) from the cold end: the cold end is mostly spent
+        anchors under `ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE`, and a store
+        nothing frees must not cost a walk of the whole store per step. A hash
+        `skip` accepts (a tier's own refusal, e.g. a superseded image) is
+        passed over without counting against `limit`, so it cannot crowd the
+        images behind it out of the window.
+        """
+        if limit <= 0:
+            return
+        budget = 8 * limit if scan is None else int(scan)
+        # A copy of the cold end alone: the caller may pin what this yields.
+        for checkpoint_id in list(islice(self._lru, max(0, budget))):
+            if limit <= 0:
+                return
+            record = self.records.get(checkpoint_id)
+            if (
+                record is None
+                or record.state != READY
+                or record.pin_count
+                or record.restores == 1
+            ):
+                continue
+            if skip is not None and skip(record.prefix_hash):
+                continue
+            limit -= 1
+            yield record.prefix_hash
 
     def _pin_offload_source(
         self, checkpoint_id: int, *, timeout_reclaimable: bool
@@ -918,6 +993,11 @@ class PageUnitCheckpointStore:
         """
         return bool(self._offload_pins)
 
+    def offload_stores_in_flight(self) -> int:
+        """Dispatched stores not yet reported: what `acquire_checkpoint_source`
+        holds against its `max_inflight`."""
+        return len(self._offload_pins)
+
     def reclaim_stale_offload_pins(self, timeout_s: float) -> int:
         """Release pins whose report never came, after `timeout_s`.
 
@@ -947,9 +1027,10 @@ class PageUnitCheckpointStore:
         recovers the memory and forfeits the entry, which is the only pair of
         outcomes this can honestly offer.
 
-        Explicit `acquire_checkpoint_source` leases are excluded. Their
-        connector must confirm source release or terminal completion; the
-        legacy nomination path's timeout policy does not apply to them.
+        Explicit `acquire_checkpoint_source` leases are excluded unless taken
+        `timeout_reclaimable`. Their connector must confirm source release or
+        terminal completion; the legacy nomination path's timeout policy does
+        not apply to them.
         """
         if timeout_s <= 0 or not self._offload_pins:
             return 0
@@ -1384,8 +1465,9 @@ class PagedStateCheckpointCoordinator:
         """
         return self.store.restore_queued_for(dst_slot)
 
-    def begin_restore(self, h: int, dst_slot: int) -> bool:
-        return self.store.begin_restore(h, dst_slot) is not None
+    def begin_restore(self, h: int, dst_slot: int, *, superseded: bool = True) -> bool:
+        """Queue a restore of `h`'s image into `dst_slot`. See the store."""
+        return self.store.begin_restore(h, dst_slot, superseded=superseded) is not None
 
     def take_checkpoint_ops(
         self,
@@ -1532,12 +1614,32 @@ class PagedStateCheckpointCoordinator:
         return self.store.take_offload_stores(max_inflight)
 
     def acquire_checkpoint_source(
-        self, prefix_hash: int, *, max_inflight: int | None = None
+        self,
+        prefix_hash: int,
+        *,
+        max_inflight: int | None = None,
+        timeout_reclaimable: bool = False,
     ) -> tuple[StateStoreOperationId, tuple[int, ...]] | None:
         """Lease an admitted transfer's exact READY image. See the store."""
         return self.store.acquire_checkpoint_source(
-            prefix_hash, max_inflight=max_inflight
+            prefix_hash,
+            max_inflight=max_inflight,
+            timeout_reclaimable=timeout_reclaimable,
         )
+
+    def restores_of(self, h: int) -> int | None:
+        """Restores the READY image of `h` has served. See the store."""
+        return self.store.restores_of(h)
+
+    def cold_offload_candidates(
+        self,
+        limit: int,
+        *,
+        scan: int | None = None,
+        skip: Callable[[int], bool] | None = None,
+    ) -> Iterator[int]:
+        """Images a lazy tier may store before they are spent. See the store."""
+        return self.store.cold_offload_candidates(limit, scan=scan, skip=skip)
 
     def release_offload_store_source(self, op: StateStoreOperationId) -> None:
         """The gather drained; hand the units back but keep the pin. See store."""
@@ -1550,6 +1652,10 @@ class PagedStateCheckpointCoordinator:
     def has_offload_pins(self) -> bool:
         """Whether any dispatched store is still pinning its units. See store."""
         return self.store.has_offload_pins()
+
+    def offload_stores_in_flight(self) -> int:
+        """Dispatched stores not yet reported. See store."""
+        return self.store.offload_stores_in_flight()
 
     def reclaim_stale_offload_pins(self, timeout_s: float) -> int:
         """Release offload pins whose report never came. See the store."""

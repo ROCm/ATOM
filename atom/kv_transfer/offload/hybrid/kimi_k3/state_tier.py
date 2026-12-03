@@ -12,7 +12,8 @@ aggregator's quorum -- without it a partial store pins the hash forever.
 
 import logging
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from functools import partial
 from time import monotonic
 from typing import Any
 
@@ -33,31 +34,61 @@ class StateOffloadTier:
     Neither side can hold a second opinion about what is stored.
     """
 
-    def __init__(self, codec, *, max_workers: int = 1, staging_lanes: int = 2) -> None:
+    def __init__(
+        self,
+        codec,
+        *,
+        load_workers: int = 1,
+        store_workers: int = 1,
+        staging_lanes: int | None = None,
+        thread_name_prefix: str = "lmc-state",
+    ) -> None:
         self.codec = codec
         # Two lanes, not one queue. A load is on the TTFT critical path and a
         # store is not; a single serial executor made that unenforceable -- a
         # later-step load queued behind every store in front of it, and one
         # store stuck in gather/D2H blocked every later load. Submit order
         # cannot overtake work already queued.
+        self.load_workers = int(load_workers)
+        self.store_workers = int(store_workers)
+        if self.load_workers < 1 or self.store_workers < 1:
+            raise ValueError(
+                "the state tier needs at least one load and one store thread"
+            )
         self._load_executor = ThreadPoolExecutor(
-            max_workers=max_workers, thread_name_prefix="lmc-state-load"
+            max_workers=self.load_workers,
+            thread_name_prefix=f"{thread_name_prefix}-load",
         )
         self._store_executor = ThreadPoolExecutor(
-            max_workers=max_workers, thread_name_prefix="lmc-state-store"
+            max_workers=self.store_workers,
+            thread_name_prefix=f"{thread_name_prefix}-store",
         )
         # `staging_lanes` gates *concurrency* between the load and store lanes,
         # not standing HBM. `StagedTransfer._tls = threading.local()` keys the
-        # ~55 MiB staging buffer per thread, both executors are `max_workers=1`,
-        # and `release_after_transfer` defaults off -- so standing HBM is exactly
-        # two buffers (one per executor thread) whether this is 1 or 2. The knob
-        # only decides whether a load and a store may run at once:
-        #   2 (default): they overlap; the semaphore is never contended.
-        #   1: a load waits out any in-flight store, re-introducing the
+        # ~55 MiB staging buffer per thread and `release_after_transfer`
+        # defaults off -- so standing HBM is one buffer per executor thread
+        # whatever this is. The knob only decides how many transfers may hold
+        # staging at once:
+        #   load + store threads (default): all of them; never contended.
+        #   fewer: a load may wait out an in-flight store, re-introducing the
         #      head-of-line coupling the two-executor split exists to remove,
         #      and saves zero HBM.
         # Do not read this as an HBM lever; it is a lane-serialisation switch.
+        # A codec that completes its loads after `start_get` returns (UMBP's)
+        # holds its own staging until then; the semaphore covers the call.
+        if staging_lanes is None:
+            staging_lanes = self.load_workers + self.store_workers
         self._staging_budget = threading.BoundedSemaphore(max(1, int(staging_lanes)))
+        # A codec whose loads complete after `start_get` returns; the load's
+        # report then comes from the codec's completion (`_settle_load`).
+        self._loads_complete_later = bool(
+            getattr(codec, "completes_loads_later", False)
+        )
+        # Every load's wait from submission to its turn at staging -- queued
+        # behind other loads, then the semaphore: time added to its TTFT.
+        self.load_waits = 0
+        self.load_wait_ms_total = 0.0
+        self.load_wait_ms_max = 0.0
         self._lock = threading.Lock()
         self._done: set[str] = set()
         self._failed: set[str] = set()
@@ -105,8 +136,8 @@ class StateOffloadTier:
             oldest = min(self._store_submitted_at.values())
         return max(0.0, monotonic() - oldest)
 
-    def submit_store(self, op, unit_ids, ready_event) -> None:
-        """Pack the checkpoint image in `unit_ids` for LMCache, under `op`.
+    def submit_store(self, op, unit_ids, ready_event, *, received_at=None) -> None:
+        """Pack the checkpoint image in `unit_ids` for the CPU tier, under `op`.
 
         `op` is a `StateStoreOperationId`; the bytes are keyed by
         `op.prefix_hash` and the report is keyed by the whole operation, so
@@ -117,23 +148,40 @@ class StateOffloadTier:
         store waits on it before the packer reads them. The units are pinned by
         the engine for the length of this transfer, so nothing writes them after
         that copy.
+
+        `received_at`, when given, is when the worker took the store, on its
+        own monotonic clock; it reaches the codec's `put`, which must not read
+        the units once they may have been reclaimed (UMBP's).
         """
         with self._lock:
             self._store_submitted_at[op] = monotonic()
         self._register(
-            self._store_executor.submit(self._do_store, op, unit_ids, ready_event)
+            self._store_executor.submit(
+                self._do_store, op, unit_ids, ready_event, received_at
+            )
         )
 
-    def submit_load(self, req_id: str, h: int, slot: int) -> None:
+    def submit_load(self, req_id: str, h: int, slot: int, fence: Any = None) -> None:
         """Fetch `h` into pool slot `slot` for the parked request `req_id`.
 
         Its own lane, so a load is never behind a backlog of stores. What the
         two lanes still share is the staging-memory budget; see `__init__`.
         `_do_load` warns when that remaining wait crosses `_LOAD_WAIT_WARN_MS`.
+
+        `fence`, the step's load dispatch fence, reaches a codec that orders
+        its copy into the slot by it (`takes_load_fence`).
         """
-        self._register(
-            self._load_executor.submit(self._do_load, req_id, h, slot, monotonic())
-        )
+        landed: Future = Future()
+        self._register(landed)
+        try:
+            self._register(
+                self._load_executor.submit(
+                    self._do_load, req_id, h, slot, monotonic(), fence, landed
+                )
+            )
+        except BaseException:
+            landed.set_result(None)  # never started: nothing to wait for
+            raise
 
     def drain(self) -> None:
         """Block until every submitted transfer has settled. Tests and shutdown
@@ -154,7 +202,7 @@ class StateOffloadTier:
         self._load_executor.shutdown(wait=True)
         self._store_executor.shutdown(wait=True)
 
-    def _do_store(self, op, unit_ids, ready_event) -> None:
+    def _do_store(self, op, unit_ids, ready_event, received_at=None) -> None:
         # `release_source` fires from `codec.put` once `pack`'s gather+D2H
         # drain, before `batched_put`: the GPU has stopped reading the units, so
         # they go back now instead of staying out of the pool across the CPU
@@ -164,6 +212,8 @@ class StateOffloadTier:
             release_source=lambda: self._source_released.add(op),
             report_terminal=lambda ok: self._settle_store_locked(op, ok),
         )
+        # Only a codec that times its source read is handed the receipt.
+        receipt = {} if received_at is None else {"received_at": received_at}
         stored = False
         try:
             wait_save_fence(ready_event)
@@ -173,6 +223,7 @@ class StateOffloadTier:
                         int(op.prefix_hash),
                         unit_ids,
                         on_source_released=lifecycle.release_source,
+                        **receipt,
                     )
                 )
         except Exception:  # deliberately blind
@@ -231,7 +282,19 @@ class StateOffloadTier:
             self._source_released.clear()
         return released
 
-    def _do_load(self, req_id: str, h: int, slot: int, submitted_at=None) -> None:
+    def load_wait_stats(self) -> dict[str, float]:
+        """Every load's wait from submission to its turn at staging so far:
+        count, total and longest milliseconds."""
+        with self._lock:
+            return {
+                "load_queue_waits": self.load_waits,
+                "load_queue_wait_ms_total": round(self.load_wait_ms_total, 3),
+                "load_queue_wait_ms_max": round(self.load_wait_ms_max, 3),
+            }
+
+    def _do_load(
+        self, req_id: str, h: int, slot: int, submitted_at=None, fence=None, landed=None
+    ) -> None:
         # The bytes land in the committed slot, where the resuming request
         # reads them.
         #
@@ -240,6 +303,7 @@ class StateOffloadTier:
         # claim is the engine's job -- it owns the index -- and it does it from
         # the report below.
         ok = False
+        handed_off = False
         try:
             with self._staging_budget:
                 # Measure the wait *after* acquiring the lane, not before. The
@@ -251,6 +315,10 @@ class StateOffloadTier:
                 # it was added to see. Now `waited_ms` spans both.
                 if submitted_at is not None:
                     waited_ms = max(0.0, monotonic() - submitted_at) * 1000.0
+                    with self._lock:
+                        self.load_waits += 1
+                        self.load_wait_ms_total += waited_ms
+                        self.load_wait_ms_max = max(self.load_wait_ms_max, waited_ms)
                     if waited_ms >= _LOAD_WAIT_WARN_MS:
                         logger.warning(
                             "state offload: a state load waited %.0fms for its "
@@ -258,17 +326,40 @@ class StateOffloadTier:
                             waited_ms,
                             self.oldest_store_age_s(),
                         )
-                ok = bool(self.codec.get(h, slot))
+                fenced = (
+                    {"fence": fence}
+                    if getattr(self.codec, "takes_load_fence", False)
+                    else {}
+                )
+                if self._loads_complete_later:
+                    # The codec reports once its copy into the slot is done,
+                    # maybe after this thread has moved on to the next load.
+                    self.codec.start_get(
+                        h,
+                        slot,
+                        on_done=partial(self._settle_load, req_id, landed),
+                        **fenced,
+                    )
+                    handed_off = True
+                else:
+                    ok = bool(self.codec.get(h, slot, **fenced))
         except Exception:  # a failed load is a normal path
             # Same reasoning as `_do_store`, and here a miss is expected:
             # LMCache's LRU can drop bytes under a hash the index still
             # advertises. The report below is what retracts the claim.
             logger.warning("state offload: load of hash %d failed", h, exc_info=True)
+        if not handed_off:
+            self._settle_load(req_id, landed, ok)
+
+    def _settle_load(self, req_id: str, landed, ok: bool) -> None:
+        """Report one load, once its bytes are in the slot (or are not)."""
         with self._lock:
             if ok:
                 self._done.add(req_id)
             else:
                 self._failed.add(req_id)
+        if landed is not None:
+            landed.set_result(None)
 
 
 class _JointPark:

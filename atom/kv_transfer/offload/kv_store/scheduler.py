@@ -19,8 +19,11 @@ from __future__ import annotations
 import functools
 import logging
 import time
+from collections import Counter
+from collections.abc import Iterable
 from typing import Any
 
+from atom.distributed import pp_clock
 from atom.kv_transfer.disaggregation.types import LoadOperationId, SaveOperationId
 from atom.kv_transfer.offload._offload_common import max_pending_saves
 from atom.kv_transfer.offload.chunked_scheduler import ChunkedOffloadSchedulerBase
@@ -51,6 +54,49 @@ _SAVE_RETRY_MAX_S = 30.0
 # Names the boot a CLOCK_MONOTONIC reading is from; see `monotonic_clock_id`.
 _BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 
+# Seconds lookups do not ask a store the scheduler could not reach.
+# Connecting blocks the scheduler thread, so a missing store must not cost
+# that on every step.
+LOOKUP_RECONNECT_INTERVAL_S = 30.0
+# The same for a store whose lookup failed.
+LOOKUP_BACKOFF_S = 10.0
+# Either pause lasts at least this many times as long as the failed call
+# blocked the scheduler thread (`pause_lookups`).
+LOOKUP_BACKOFF_FACTOR = 10.0
+# Seconds between two warnings about one store's failing lookups.
+LOOKUP_WARNING_INTERVAL_S = 60.0
+
+
+def pause_lookups(target: Any, floor_s: float, since: float) -> float:
+    """Pause lookups to ``target`` after a failed call that started at ``since``.
+
+    Sets ``target.paused_until``: for ``floor_s`` or `LOOKUP_BACKOFF_FACTOR`
+    times as long as the call blocked, whichever is longer, counted from now.
+    A failed setup can return minutes after it started, and a pause counted
+    from before it would already be over. Returns the seconds paused.
+    """
+    now = time.monotonic()
+    pause = max(floor_s, LOOKUP_BACKOFF_FACTOR * (now - since))
+    target.paused_until = now + pause
+    return pause
+
+
+class LookupWarnings:
+    """At most one warning per store and `LOOKUP_WARNING_INTERVAL_S`; the
+    rest go to the debug log. ``label`` prefixes every message."""
+
+    def __init__(self, label: str) -> None:
+        self._label = label
+        self._next_at: dict[str, float] = {}
+
+    def warn(self, store: str, message: str, *args: Any, exc_info: Any = None) -> None:
+        now = time.monotonic()
+        if now < self._next_at.get(store, 0.0):
+            logger.debug(f"{self._label}: " + message, *args)
+            return
+        self._next_at[store] = now + LOOKUP_WARNING_INTERVAL_S
+        logger.warning(f"{self._label}: " + message, *args, exc_info=exc_info)
+
 
 @functools.cache
 def monotonic_clock_id() -> str | None:
@@ -70,10 +116,11 @@ def monotonic_clock_id() -> str | None:
 def require_monotonic_clock_id(who: str = "the KV store offload") -> str:
     """`monotonic_clock_id`, or a refusal to start without one.
 
-    A worker reads a save's dispatch stamp only on the clock the stamp names,
-    and treats any other as one it cannot place (the save then reads nothing):
-    without a boot ID every save would fail on its deadline, with no other sign
-    than a rate-limited warning. ``who`` names the connector in the refusal.
+    A worker reads a save's dispatch stamp only on a clock the save names (the
+    scheduler's, or one the PP head bounded for another host), and treats any
+    other as one it cannot place (the save then reads nothing): without a boot
+    ID every save would fail on its deadline, with no other sign than a
+    rate-limited warning. ``who`` names the connector in the refusal.
 
     Raises:
         RuntimeError: The kernel does not name this boot.
@@ -86,6 +133,23 @@ def require_monotonic_clock_id(who: str = "the KV store offload") -> str:
             "would store nothing"
         )
     return clock
+
+
+def save_dispatch_fields() -> dict[str, Any]:
+    """A save request's dispatch stamp, read now: ``dispatched_at`` on this
+    CLOCK_MONOTONIC, ``dispatch_clock`` naming it, and ``dispatch_stamps``,
+    the same instant bounded on every other host of the pipeline the PP head
+    holds a bound for (`pp_clock.HeadClockBounds.translate`; None on one
+    host). Taken before the save's reclaim clock starts, so that no worker,
+    whichever host it runs on, counts the save younger than the scheduler
+    does (the worker's `_dispatch_time`).
+    """
+    now = time.monotonic()
+    return {
+        "dispatched_at": now,
+        "dispatch_clock": monotonic_clock_id(),
+        "dispatch_stamps": pp_clock.BOUNDS.translate(now) or None,
+    }
 
 
 def prompt_chunk_hashes(seq: Any, chunk_tokens: int) -> bytes:
@@ -129,19 +193,71 @@ class StoreLookupBase(LookupClient):
         self.lookups = 0
         self.uneven_lookups = 0
         self.stranded_objects = 0
+        # Under PP across nodes, each node's store evicting on its own
+        # (``node_runs`` of `_count_lookup`): lookups whose nodes held runs of
+        # different lengths; the chunks a longer run held past the shortest,
+        # hits lost to the other node's eviction (counted again by every
+        # lookup that meets them: a rate); per node, the lookups where its run
+        # was the shortest -- the node that evicts first.
+        self.xnode_uneven_lookups = 0
+        self.xnode_lost_chunks = 0
+        self.xnode_short_by_node: Counter[int] = Counter()
+        self._across_nodes = False
         self._next_stats_at = time.monotonic() + _LOOKUP_STATS_INTERVAL_S
 
-    def _rank_keys(self, hashes: bytes, first: int, last: int) -> list[str]:
-        """Every rank's keys of chunks ``[first, last)``, rank by rank.
+    def _rank_keys(
+        self, hashes: bytes, first: int, last: int, ranks: Iterable[int] | None = None
+    ) -> list[str]:
+        """Every rank's keys of chunks ``[first, last)``, rank by rank; only
+        ``ranks``' when given.
 
         Every rank's keys share the chunks' digests: each is hex-encoded once.
         """
         digests = [chunk_digest(hashes, index).hex() for index in range(first, last)]
         keys = []
-        for rank in range(self._world):
+        for rank in range(self._world) if ranks is None else ranks:
             prefix = rank_key_prefix(self._namespace, rank, self._world)
             keys += [prefix + digest for digest in digests]
         return keys
+
+    def _tail_first_keys(
+        self, hashes: bytes, first: int, last: int, ranks: Iterable[int] | None = None
+    ) -> list[str]:
+        """Every rank's keys of chunks ``[first, last)``: the highest chunk
+        first, and one chunk's ranks side by side; only ``ranks``' when given
+        (one server's, under PP across nodes), in that order within a chunk.
+
+        For a store that refreshes its LRU in the order a lookup names the keys
+        it finds (UMBP's ``BatchContains``). Asked rank by rank from chunk 0,
+        a lookup leaves chunk 0 the coldest object of its prompt and rank 0
+        colder than the rest, so the store evicts a prefix from its head --
+        after which no lookup reaches the rest of it -- and its ranks unevenly.
+        Asked this way, chunk 0 is refreshed last and the ranks of a chunk
+        age together. `_rank_major` puts the answers back in `_rank_keys`
+        order.
+        """
+        digests = [chunk_digest(hashes, index).hex() for index in range(first, last)]
+        prefixes = [
+            rank_key_prefix(self._namespace, rank, self._world)
+            for rank in (range(self._world) if ranks is None else ranks)
+        ]
+        return [prefix + digest for digest in reversed(digests) for prefix in prefixes]
+
+    def _rank_major(
+        self, answers: list[Any], chunks: int, rank_count: int | None = None
+    ) -> list[Any]:
+        """Answers to `_tail_first_keys` over ``chunks`` chunks, in
+        `_rank_keys` order (rank by rank, chunk ascending). ``rank_count``: how
+        many ranks were asked (``len(ranks)`` of `_tail_first_keys`), every
+        rank by default."""
+        width = self._world if rank_count is None else int(rank_count)
+        ordered: list[Any] = [None] * (width * chunks)
+        position = 0
+        for index in reversed(range(chunks)):
+            for rank in range(width):
+                ordered[rank * chunks + index] = answers[position]
+                position += 1
+        return ordered
 
     def _rank_prefixes(
         self, answers: list[Any], chunks: int
@@ -160,21 +276,48 @@ class StoreLookupBase(LookupClient):
             bound.append(next((i for i, code in enumerate(shard) if code == 0), chunks))
         return held, bound
 
-    def _count_lookup(self, stranded: int) -> None:
-        """Count an answered lookup, logging the totals once a minute."""
+    def _count_lookup(self, stranded: int, node_runs: list[int] | None = None) -> None:
+        """Count an answered lookup, logging the totals once a minute.
+
+        ``node_runs``: per node of a pipeline across nodes, in node order, the
+        run its store held, the shortest of its ranks'.
+        """
         self.lookups += 1
         if stranded:
             self.uneven_lookups += 1
             self.stranded_objects += stranded
+        if node_runs is not None and len(node_runs) > 1:
+            self._across_nodes = True
+            shortest = min(node_runs)
+            if max(node_runs) != shortest:
+                self.xnode_uneven_lookups += 1
+                self.xnode_lost_chunks += max(node_runs) - shortest
+                for node, run in enumerate(node_runs):
+                    if run == shortest:
+                        self.xnode_short_by_node[node] += 1
         now = time.monotonic()
         if now < self._next_stats_at:
             return
         self._next_stats_at = now + _LOOKUP_STATS_INTERVAL_S
+        if not self._across_nodes:
+            logger.info(
+                "[OFFLOAD-LOOKUP-STATS] lookups=%d uneven_lookups=%d "
+                "stranded_objects=%d",
+                self.lookups,
+                self.uneven_lookups,
+                self.stranded_objects,
+            )
+            return
         logger.info(
-            "[OFFLOAD-LOOKUP-STATS] lookups=%d uneven_lookups=%d stranded_objects=%d",
+            "[OFFLOAD-LOOKUP-STATS] lookups=%d uneven_lookups=%d "
+            "stranded_objects=%d xnode_uneven_lookups=%d xnode_lost_chunks=%d "
+            "short_by_node=%s",
             self.lookups,
             self.uneven_lookups,
             self.stranded_objects,
+            self.xnode_uneven_lookups,
+            self.xnode_lost_chunks,
+            dict(sorted(self.xnode_short_by_node.items())),
         )
 
 
@@ -323,7 +466,8 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
         No token ids: every PP stage receives each request, and the digests
         are all the worker needs to name its objects. The dispatch time starts
         the workers' source read deadline where the reclaim clock starts, on
-        the same CLOCK_MONOTONIC (the reclaim stamps the save just after).
+        the same CLOCK_MONOTONIC or bounded on another host's
+        (`save_dispatch_fields`; the reclaim stamps the save just after).
         """
         hashes = prompt_chunk_hashes(seq, self.chunk_size)
         return LMCacheReqMeta(
@@ -334,8 +478,7 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
             is_last_prefill=is_last_prefill,
             save_operation=operation,
             chunk_hashes=hashes[: (aligned // self.chunk_size) * DIGEST_BYTES],
-            dispatched_at=time.monotonic(),
-            dispatch_clock=monotonic_clock_id(),
+            **save_dispatch_fields(),
         )
 
     def _build_load_request(
@@ -372,4 +515,5 @@ __all__ = [
     "monotonic_clock_id",
     "prompt_chunk_hashes",
     "require_monotonic_clock_id",
+    "save_dispatch_fields",
 ]
