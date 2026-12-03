@@ -1587,6 +1587,9 @@ class SpeculativeConfig:
         pipeline_parallel_size=1,
         prefill_context_parallel_size=1,
         enable_mixed_prefill_decode=False,
+        tensor_parallel_size=None,
+        enable_expert_parallel=None,
+        decode_context_parallel_size=None,
     ) -> None:
         """Validate native DFlash2 before weights, graphs, or caches are built."""
         _validate_dflash2_admission(
@@ -1596,6 +1599,9 @@ class SpeculativeConfig:
             pipeline_parallel_size=pipeline_parallel_size,
             prefill_context_parallel_size=prefill_context_parallel_size,
             enable_mixed_prefill_decode=enable_mixed_prefill_decode,
+            tensor_parallel_size=tensor_parallel_size,
+            enable_expert_parallel=enable_expert_parallel,
+            decode_context_parallel_size=decode_context_parallel_size,
         )
 
     def _resolve_synthetic_acceptance(self) -> None:
@@ -3296,6 +3302,9 @@ class Config:
                     pipeline_parallel_size=self.pipeline_parallel_size,
                     prefill_context_parallel_size=self.prefill_context_parallel_size,
                     enable_mixed_prefill_decode=self.enable_mixed_prefill_decode,
+                    tensor_parallel_size=self.tensor_parallel_size,
+                    enable_expert_parallel=self.enable_expert_parallel,
+                    decode_context_parallel_size=self.decode_context_parallel_size,
                 )
             num_spec = self.speculative_config.num_speculative_tokens
             is_block = self.speculative_config.use_block_drafter()

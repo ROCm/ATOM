@@ -35,7 +35,10 @@ from atom.models.qwen38.dflash2_selector import (
     select_candidate_path,
     selector_edge_scores,
 )
-from atom.models.qwen38.dflash2_taps import qwen38_target_post_layer_hidden
+from atom.models.qwen38.dflash2_taps import (
+    minimax_m31_target_post_layer_hidden,
+    qwen38_target_post_layer_hidden,
+)
 from atom.spec_decode.draft_kv import DraftKvPoolSpec, draft_kv_dtype
 from atom.spec_decode.drafter import AuxCaptureSpec
 
@@ -45,6 +48,7 @@ reject_qwen38_mono = dflash2_contract.reject_qwen38_mono
 _TARGET_LAYER_IDS = dflash2_contract.TARGET_LAYER_IDS
 _TAP_ADAPTERS = {
     "qwen38_post_layer": qwen38_target_post_layer_hidden,
+    "minimax_m31_post_layer": minimax_m31_target_post_layer_hidden,
 }
 
 
@@ -622,7 +626,15 @@ class DFlash2Model(DSparkDraftModel):
                 f"{len(target_layers)}"
             )
         for layer_id in ids:
-            observed = getattr(target_layers[layer_id], "layer_idx", None)
+            layer = target_layers[layer_id]
+            if self.profile.tap_adapter_id == "minimax_m31_post_layer":
+                if not callable(getattr(layer, "aux_hidden_state", None)):
+                    raise TypeError(
+                        f"DFlash2 MiniMax target layer {layer_id} does not expose "
+                        "MiniMaxM3DecoderLayer.aux_hidden_state"
+                    )
+                continue
+            observed = getattr(layer, "layer_idx", None)
             if observed != layer_id:
                 raise ValueError(
                     f"DFlash2 target stack layer {layer_id} has layer_idx "

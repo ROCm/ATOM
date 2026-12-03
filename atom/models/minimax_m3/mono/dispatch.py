@@ -44,6 +44,13 @@ def _uses_dspark(atom_config) -> bool:
     return bool(use_dspark is not None and use_dspark())
 
 
+def _uses_dflash(atom_config) -> bool:
+    use_dflash = getattr(
+        getattr(atom_config, "speculative_config", None), "use_dflash", None
+    )
+    return bool(use_dflash is not None and use_dflash())
+
+
 def _dspark_mode_supported(atom_config) -> bool:
     if not _uses_dspark(atom_config):
         return True
@@ -77,6 +84,10 @@ def _config_refusal(atom_config) -> str | None:
         (
             _dspark_mode_supported(atom_config),
             "DSpark confidence schedule / ragged",
+        ),
+        (
+            not _uses_dflash(atom_config),
+            "DFlash2 is not validated with MiniMax-M3 mono decode",
         ),
     ]
     return first_refusal(checks)
