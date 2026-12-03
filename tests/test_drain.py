@@ -597,4 +597,4 @@ def test_a_group_with_an_idle_engine_drains_when_the_busy_one_finishes():
         assert busy.scheduler.is_finished() and idle.scheduler.is_finished()
 
     assert not busy.scheduler.admission_closed and not idle.scheduler.admission_closed
-    assert mgr.sent[-1] == (RESUME_GENERATION_CMD, [0, 1]) or mgr.sent[-1][0] == RESUME_GENERATION_CMD
+    assert mgr.sent[-1] == (RESUME_GENERATION_CMD, [0, 1])  # one group resume
