@@ -35,6 +35,7 @@ from aiter.dist.communication_op import (
 from aiter.dist.parallel_state import get_pp_group, get_tensor_model_parallel_world_size
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.rotary_embedding import get_rope
+from aiter.tuned_gemm import tgemm
 from torch import nn
 
 from atom.config import Config
@@ -47,6 +48,7 @@ from atom.model_ops.linear import (
     RowParallelLinear,
 )
 from atom.model_ops.moe import FusedMoE, UnquantizedFusedMoEMethod
+from atom.model_ops.topK import rocm_aiter_grouped_topk
 from atom.model_ops.utils import atom_parameter
 from atom.models.muse_spark_math import (
     muse_logits,
@@ -202,7 +204,25 @@ class MuseRouter(nn.Module):
             torch.zeros(num_experts, dtype=torch.float32)
         )
 
+        self.register_buffer("split_weight", None, persistent=False)
+
+    def process_weights_after_loading(self) -> None:
+        if (
+            self.weight.is_cuda
+            and self.weight.shape == (256, 8192)
+            and get_gfx() == "gfx1250"
+        ):
+            # The activation is already BF16. Split the FP32 weight so one
+            # BF16 GEMM produces the high and residual dot products in FP32.
+            high = self.weight.to(torch.bfloat16)
+            low = (self.weight - high.float()).to(torch.bfloat16)
+            self.split_weight = torch.cat((high, low), dim=0)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.split_weight is not None and x.dtype == torch.bfloat16:
+            parts = tgemm.mm(x, self.split_weight, otype=torch.float32)
+            high, low = parts.chunk(2, dim=-1)
+            return high + low
         return F.linear(x.float(), self.weight)
 
 
@@ -296,6 +316,11 @@ class MuseSparkMoE(nn.Module):
         if config.num_shared_experts:
             raise ValueError("Muse Spark has routed experts only")
         self.top_k = config.num_experts_per_tok
+        self.use_aiter_routing = (
+            get_gfx() == "gfx1250"
+            and config.num_local_experts == 256
+            and self.top_k == 8
+        )
         self.multiplier = config.output_multiplier
         self.route_scale = config.routed_scaling_factor
         self.expert_dim = config.moe_hidden_size
@@ -345,15 +370,32 @@ class MuseSparkMoE(nn.Module):
             prefix=f"{prefix}.post_expert_proj",
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        tokens = x.shape[0]
-        scores, ids = muse_route(
-            self.gate(x),
+    def _route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        logits = self.gate(x)
+        if self.use_aiter_routing:
+            # One group covers all experts. The bias affects selection only.
+            return rocm_aiter_grouped_topk(
+                x,
+                logits * self.multiplier,
+                self.top_k,
+                renormalize=True,
+                num_expert_group=1,
+                topk_group=1,
+                scoring_func="sigmoid",
+                e_score_correction_bias=self.gate.e_score_correction_bias,
+                routed_scaling_factor=self.route_scale,
+            )
+        return muse_route(
+            logits,
             self.gate.e_score_correction_bias,
             self.top_k,
             self.multiplier,
             self.route_scale,
         )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        tokens = x.shape[0]
+        scores, ids = self._route(x)
         h = self.pre_expert_norm(self.pre_expert_proj(x)).to(x.dtype)
         slots = h.repeat_interleave(self.top_k, dim=0)
         y = self.experts(slots, ids.reshape(-1, 1).float())
