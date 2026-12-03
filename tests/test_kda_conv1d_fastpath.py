@@ -25,6 +25,7 @@ def run_update(monkeypatch):
     """Observe dispatch while forwarding unchanged to the real GPU kernels."""
     launches = []
     monkeypatch.setattr(conv, "_KDA_CONV1D_GLUON_ENABLED", False)
+    monkeypatch.setattr(conv, "_KDA_CONV1D_FAST_SILU_ENABLED", False)
 
     class RecordingKernel:
         def __init__(self, name, kernel):
@@ -70,6 +71,19 @@ def run_update(monkeypatch):
             assert options["BLOCK_N"] == 256
             assert "num_warps" not in options
             assert "enable_fp_fusion" not in options
+        if selected == "gluon_tdm":
+            write_indices = call["conv_state_indices"]
+            read_indices = call.get("conv_state_indices_in")
+            same_view = (
+                read_indices is None
+                or read_indices.data_ptr() == write_indices.data_ptr()
+            )
+            assert options["SAME_STATE_INDICES"] == same_view
+            assert options["FAST_SILU"] == (
+                conv._KDA_CONV1D_FAST_SILU_ENABLED and conv._has_gluon_fast_dividef()
+            )
+        else:
+            assert "FAST_SILU" not in options
         return result
 
     return run
@@ -132,7 +146,7 @@ def _case(spec=False, lengths=None, alias="inplace", width=4, window=5):
     return call, live, lengths, writes
 
 
-def _compare(run_update, case, expected="fast", steps=1):
+def _compare(run_update, case, expected="fast", steps=1, compare_output=_same_bytes):
     call, live, lengths, writes = case
     original = call["conv_state"]
     reference = dict(call, conv_state=original.clone())
@@ -149,7 +163,7 @@ def _compare(run_update, case, expected="fast", steps=1):
         outputs = run_update(actual, True, expected)
         for output, ref_output in zip(outputs, ref_outputs):
             # Padding rows are torch.empty allocations and have no defined value.
-            _same_bytes(output[live], ref_output[live])
+            compare_output(output[live], ref_output[live])
         _same_bytes(actual["conv_state"], reference["conv_state"])
         _same_bytes(actual["conv_state"][untouched], original[untouched])
         for slot, length in zip(writes, lengths):
@@ -266,13 +280,71 @@ def test_gluon_opt_in_matches_generic(
         pytest.skip("requires gfx1250 and the CDNA5 Gluon descriptor APIs")
     lengths = [i % 6 for i in range(batch)] if ragged else [5 if spec else 1] * batch
     case = _case(spec, lengths, alias)
+    if spec:
+        # Equal addresses in distinct view objects qualify for reuse. Different
+        # columns in the same allocation have different first-element addresses.
+        call = case[0]
+        table = torch.empty((batch, 5), device="cuda", dtype=torch.int32)
+        table[:, 0].copy_(call["conv_state_indices"])
+        read_column = 0 if alias == "inplace" else 1
+        table[:, read_column].copy_(call["conv_state_indices_in"])
+        call["conv_state_indices"] = table[:, 0]
+        call["conv_state_indices_in"] = table[:, read_column]
     # Keep the production row stride but shift the base by eight bytes.
     fused = torch.randn(sum(lengths), 6284, device="cuda", dtype=torch.bfloat16)
     case[0]["x"] = fused[:, 4:4612]
     monkeypatch.setattr(conv, "_KDA_CONV1D_GLUON_ENABLED", True)
+    if not spec:
+        # The fast SiLU opt-in only applies to speculative verification.
+        monkeypatch.setattr(conv, "_KDA_CONV1D_FAST_SILU_ENABLED", True)
     _compare(
         run_update, case, expected="gluon_tdm" if spec else "gluon_decode", steps=3
     )
+
+
+def test_gluon_fast_silu_matches_speculative_outputs(monkeypatch, run_update):
+    device = torch.device("cuda", torch.cuda.current_device())
+    if conv._get_kda_conv1d_gluon_kernel(device, True) is None:
+        pytest.skip("requires gfx1250 and the CDNA5 Gluon descriptor APIs")
+    if not conv._has_gluon_fast_dividef():
+        pytest.skip("requires Gluon fast_dividef")
+    monkeypatch.setattr(conv, "_KDA_CONV1D_GLUON_ENABLED", True)
+    monkeypatch.setattr(conv, "_KDA_CONV1D_FAST_SILU_ENABLED", True)
+
+    def compare_output(actual, expected):
+        assert actual.dtype == expected.dtype == torch.bfloat16
+        assert torch.isfinite(actual).all() and torch.isfinite(expected).all()
+
+        # Order finite BF16 bit patterns, mapping both signs of zero to zero.
+        def rank(values):
+            bits = values.contiguous().view(torch.int16).to(torch.int32)
+            return torch.where(bits < 0, -32768 - bits, bits)
+
+        assert ((rank(actual) - rank(expected)).abs() <= 1).all()
+
+    case = _case(True, [5] * 128)
+    _compare(run_update, case, "gluon_tdm", steps=3, compare_output=compare_output)
+
+
+def test_separate_history_pool_uses_generic(monkeypatch, run_update):
+    monkeypatch.setattr(conv, "_KDA_CONV1D_GLUON_ENABLED", True)
+    batch = 128
+    call, live, _, _ = _case(True, [5] * batch, alias="fork")
+    destination = call["conv_state"]
+    # All live read slots are below batch; all writes are at or above batch.
+    # The source is also narrower and has a different physical layout.
+    source = torch.randn(batch, 4608, 7, device="cuda", dtype=destination.dtype)
+    original_source = source.clone()
+    reference = destination.clone()
+    reference[:batch, :, :7].copy_(source)
+    ref_outputs = run_update(dict(call, conv_state=reference), False, "generic")
+    reference[:batch].copy_(destination[:batch])
+
+    outputs = run_update(dict(call, conv_state_in=source), True, "generic")
+    for output, ref_output in zip(outputs, ref_outputs):
+        _same_bytes(output[live], ref_output[live])
+    _same_bytes(destination, reference)
+    _same_bytes(source, original_source)
 
 
 @pytest.mark.parametrize("spec", [False, True])

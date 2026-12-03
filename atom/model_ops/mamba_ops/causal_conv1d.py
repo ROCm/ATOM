@@ -18,8 +18,18 @@ from atom.utils import envs
 # Opt out before importing ATOM or capturing CUDA graphs.
 _KDA_CONV1D_FASTPATH_ENABLED = envs.ATOM_KDA_CONV1D_FASTPATH
 _KDA_CONV1D_GLUON_ENABLED = envs.ATOM_KDA_CONV1D_GLUON
+_KDA_CONV1D_FAST_SILU_ENABLED = envs.ATOM_KDA_CONV1D_FAST_SILU
 
 PAD_SLOT_ID = -1
+
+
+@cache
+def _has_gluon_fast_dividef():
+    try:
+        from triton.experimental.gluon.language import extra
+    except ImportError:
+        return False
+    return hasattr(getattr(extra, "libdevice", None), "fast_dividef")
 
 
 @cache
@@ -1464,7 +1474,13 @@ def causal_conv1d_update(
     # layouts/modes. This check inspects metadata only: no GPU synchronization.
     _update_kernel = _causal_conv1d_update_kernel
     _update_block_n = 256
-    _update_options = {}
+    # The generic kernel can read history from a separate pool and layout.
+    _update_options = {
+        "conv_state_in_ptr": conv_state_in,
+        "stride_conv_state_in_seq": stride_in_seq,
+        "stride_conv_state_in_dim": stride_in_dim,
+        "stride_conv_state_in_tok": stride_in_token,
+    }
     _fast_decode = (
         query_start_loc is None
         and num_accepted_tokens is None
@@ -1492,6 +1508,7 @@ def causal_conv1d_update(
     )
     if (
         _KDA_CONV1D_FASTPATH_ENABLED
+        and not separate_in
         and (_fast_decode or _fast_spec)
         and dim == 4608
         and k_dim_size == 1536
@@ -1547,6 +1564,19 @@ def causal_conv1d_update(
                 _update_kernel = _gluon_kernel
                 _update_block_n = 256 if _fast_spec else 512
                 _update_options = {"num_warps": 4, "enable_fp_fusion": False}
+                if _fast_spec:
+                    # is_set_to compares storage, offset, shape and strides.
+                    # During tracing, specialize only on object identity.
+                    _update_options["SAME_STATE_INDICES"] = (
+                        conv_state_indices_in is conv_state_indices
+                        or (
+                            not torch.compiler.is_compiling()
+                            and conv_state_indices_in.is_set_to(conv_state_indices)
+                        )
+                    )
+                    _update_options["FAST_SILU"] = (
+                        _KDA_CONV1D_FAST_SILU_ENABLED and _has_gluon_fast_dividef()
+                    )
 
     def grid(META):
         return (
@@ -1556,52 +1586,48 @@ def causal_conv1d_update(
 
     _update_kernel[grid](
         # Pointers to matrices
-        x,
-        weight,
-        bias,
-        conv_state,
-        conv_state_in,
-        conv_state_indices,
-        conv_state_indices_in,
-        num_accepted_tokens,
-        query_start_loc,
-        block_idx_last_scheduled_token,
-        initial_state_idx,
-        query,
-        key,
-        value,
+        x_ptr=x,
+        w_ptr=weight,
+        bias_ptr=bias,
+        conv_state_ptr=conv_state,
+        conv_state_indices_ptr=conv_state_indices,
+        conv_state_indices_in_ptr=conv_state_indices_in,
+        num_accepted_tokens_ptr=num_accepted_tokens,
+        query_start_loc_ptr=query_start_loc,
+        block_idx_last_scheduled_token=block_idx_last_scheduled_token,
+        initial_state_idx=initial_state_idx,
+        query_ptr=query,
+        key_ptr=key,
+        value_ptr=value,
         # Matrix dimensions
-        batch,
-        dim,
-        seqlen,
-        k_dim_size,
-        v_dim_size,
-        state_len,
-        num_cache_lines,
+        batch=batch,
+        dim=dim,
+        seqlen=seqlen,
+        k_dim_size=k_dim_size,
+        v_dim_size=v_dim_size,
+        state_len=state_len,
+        num_cache_lines=num_cache_lines,
         # stride
-        stride_x_seq,
-        stride_x_dim,
-        stride_x_token,
-        stride_w_dim,
-        stride_w_width,
-        stride_istate_seq,
-        stride_istate_dim,
-        stride_istate_token,
-        stride_in_seq,
-        stride_in_dim,
-        stride_in_token,
-        stride_state_indices,
-        stride_q_seq,
-        stride_q_token,
-        stride_q_dim,
-        stride_k_seq,
-        stride_k_token,
-        stride_k_dim,
-        stride_v_seq,
-        stride_v_token,
-        stride_v_dim,
+        stride_x_seq=stride_x_seq,
+        stride_x_dim=stride_x_dim,
+        stride_x_token=stride_x_token,
+        stride_w_dim=stride_w_dim,
+        stride_w_width=stride_w_width,
+        stride_conv_state_seq=stride_istate_seq,
+        stride_conv_state_dim=stride_istate_dim,
+        stride_conv_state_tok=stride_istate_token,
+        stride_state_indices=stride_state_indices,
+        stride_q_seq=stride_q_seq,
+        stride_q_token=stride_q_token,
+        stride_q_dim=stride_q_dim,
+        stride_k_seq=stride_k_seq,
+        stride_k_token=stride_k_token,
+        stride_k_dim=stride_k_dim,
+        stride_v_seq=stride_v_seq,
+        stride_v_token=stride_v_token,
+        stride_v_dim=stride_v_dim,
         # others
-        pad_slot_id,
+        pad_slot_id=pad_slot_id,
         # META
         HAS_BIAS=bias is not None,
         KERNEL_WIDTH=width,

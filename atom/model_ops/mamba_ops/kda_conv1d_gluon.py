@@ -3,16 +3,10 @@
 
 The host dispatch restricts this experimental kernel to batch 128, 4608 BF16
 channels, FP32 contiguous four-tap weights, and SiLU without bias or APC.
-A request-bounded TDM transfer fills an eight-row LDS tile; unused rows are
-zero-filled without fetching the next request. History and vectorized weights
-use explicit CDNA5 buffer accesses while that transfer is outstanding. Input
-and history registers serve both convolution and state update.
-
-One workgroup owns a request/channel tile. The source places the first history
-partial sum before the TDM wait; generated code overlaps history/weight products
-with the transfer, while additions may follow the wait. Five convolution steps
-are unrolled. This overlap is not a steady multistage token pipeline.
-Read/write state slots may differ, and writes preserve the unused state tail.
+Each CTA handles one request and a 256-channel tile. Separate TDM loads stage
+up to five input rows and three history rows in LDS. The hardware bounds each
+copy to the active rows. Weight loads use buffer instructions. The five
+convolution steps reuse the input and history registers for state updates.
 
 Metadata is read as one uniform scalar-memory group before pad/empty filtering.
 The host must provide contiguous int32 query bounds with at least batch + 1
@@ -27,7 +21,33 @@ from triton.experimental import gluon
 
 
 @gluon.jit
-def _load_metadata_smem_group(in_slot_ptr, bounds_ptr, accepted_ptr, out_slot_ptr):
+def _load_metadata_smem_group(
+    in_slot_ptr,
+    bounds_ptr,
+    accepted_ptr,
+    out_slot_ptr,
+    SAME_STATE_INDICES: gl.constexpr,
+):
+    if SAME_STATE_INDICES:
+        # The caller has verified the two index views address identical elements.
+        slot, bounds, accepted = gl.inline_asm_elementwise(
+            asm="""
+            s_load_b32 $0, $3, 0x0
+            s_load_b64 $1, $4, 0x0
+            s_load_b32 $2, $5, 0x0
+            s_wait_kmcnt 0x0
+            """,
+            constraints="=&s,=&s,=&s,s,s,s,~{memory}",
+            args=(
+                in_slot_ptr.to(gl.uint64),
+                bounds_ptr.to(gl.uint64),
+                accepted_ptr.to(gl.uint64),
+            ),
+            dtype=(gl.int32, gl.int64, gl.int32),
+            is_pure=False,
+            pack=1,
+        )
+        return slot, bounds, accepted, slot
     # All pointers are uniform, valid global addresses. Complete every scalar
     # read inside this block so LLVM cannot reuse a source/output register while
     # its memory operation is pending. Early-clobber outputs stay disjoint from
@@ -103,6 +123,8 @@ def kda_conv1d_gluon_tdm_kernel(
     NP2_STATELEN: gl.constexpr,
     USE_PAD_SLOT: gl.constexpr,
     BLOCK_N: gl.constexpr,
+    SAME_STATE_INDICES: gl.constexpr = False,
+    FAST_SILU: gl.constexpr = False,
 ):
     gl.static_assert(not IS_APC_ENABLED and (not HAS_BIAS))
     gl.static_assert(IS_VARLEN and IS_SPEC_DECODING and SILU_ACTIVATION)
@@ -125,6 +147,7 @@ def kda_conv1d_gluon_tdm_kernel(
             query_start_loc_ptr + idx_seq,
             num_accepted_tokens_ptr + idx_seq,
             conv_state_indices_ptr + idx_seq * stride_state_indices + state_last,
+            SAME_STATE_INDICES,
         )
     )
     in_slot = raw_in_slot.to(gl.int64)
@@ -178,17 +201,23 @@ def kda_conv1d_gluon_tdm_kernel(
         + in_slot * stride_conv_state_seq
         + accepted_offset * stride_conv_state_tok
     )
-    history_desc = gl.amd.cdna5.buffer.make_buffer_descriptor(
-        history_base, (2 * stride_conv_state_tok + dim * stride_conv_state_dim) * 2
+    # The fourth LDS row is padding, including at the end of the final state slot.
+    gl.static_assert(stride_conv_state_dim == 1)
+    history_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
+        base=history_base,
+        shape=(3, dim),
+        strides=(stride_conv_state_tok, 1),
+        block_shape=(4, BLOCK_N),
+        layout=shared,
     )
+    history_buf = gl.allocate_shared_memory(
+        history_desc.dtype, history_desc.block_shape, history_desc.layout
+    )
+    history_desc = gl.amd.cdna5.tdm.update_tensor_descriptor(
+        history_desc, add_offsets=[0, channel_base], set_bounds=[3, dim - channel_base]
+    )
+    gl.amd.cdna5.tdm.async_load(history_desc, dest=history_buf, warp_used_hint=2)
     h_off = (channel * stride_conv_state_dim).to(gl.int32)
-    col0 = gl.amd.cdna5.buffer.load(history_desc, h_off, valid_channel, 0)
-    col1 = gl.amd.cdna5.buffer.load(
-        history_desc, h_off + stride_conv_state_tok, valid_channel, 0
-    )
-    col2 = gl.amd.cdna5.buffer.load(
-        history_desc, h_off + 2 * stride_conv_state_tok, valid_channel, 0
-    )
     weight_desc = gl.amd.cdna5.buffer.make_buffer_descriptor(
         w_ptr, dim * stride_w_dim * 4
     )
@@ -230,6 +259,17 @@ def kda_conv1d_gluon_tdm_kernel(
         ((actual_t - 1) * v_t_stride + (v_dim_size - 1) * stride_v_dim + 1).to(gl.int32)
         * 2,
     )
+    # Wait for both transfers before the first consumer or overlapping state write.
+    gl.amd.cdna5.tdm.async_wait(0)
+    col0 = gl.convert_layout(
+        gl.reshape(history_buf.slice(0, 1).load(row_layout), (BLOCK_N,)), layout
+    )
+    col1 = gl.convert_layout(
+        gl.reshape(history_buf.slice(1, 1).load(row_layout), (BLOCK_N,)), layout
+    )
+    col2 = gl.convert_layout(
+        gl.reshape(history_buf.slice(2, 1).load(row_layout), (BLOCK_N,)), layout
+    )
     # Preserve the baseline FP32 accumulation order; launch without FMA fusion.
     partial0 = col0.to(gl.float32) * w0 + bias
     partial0 = partial0 + col1.to(gl.float32) * w1
@@ -238,8 +278,6 @@ def kda_conv1d_gluon_tdm_kernel(
     gl.amd.cdna5.buffer.store(
         col2, state_desc, h_off + stride_conv_state_tok, valid_channel
     )
-    # Gluon also supplies local synchronization for the LDS consumer warps.
-    gl.amd.cdna5.tdm.async_wait(0)
     for t in gl.static_range(5):
         x = gl.reshape(x_buf.slice(t, 1).load(row_layout), (BLOCK_N,))
         x = gl.convert_layout(x, layout)
@@ -254,7 +292,11 @@ def kda_conv1d_gluon_tdm_kernel(
         col0 = col1
         col1 = col2
         col2 = x
-        acc = acc / (1 + gl.exp(-acc))
+        denominator = 1 + gl.exp(-acc)
+        if FAST_SILU:
+            acc = gl.extra.libdevice.fast_dividef(acc, denominator)
+        else:
+            acc = acc / denominator
         gl.amd.cdna5.buffer.store(
             x, state_desc, h_off + (t + 2) * stride_conv_state_tok, active
         )
