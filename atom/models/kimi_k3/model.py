@@ -2797,7 +2797,15 @@ class KimiLinearModel(nn.Module):
     def block_bank(
         self, hidden_states: torch.Tensor, received_blocks: torch.Tensor | None = None
     ) -> torch.Tensor | None:
-        """Allocate writable capacity, restoring a preceding PP stage's prefix."""
+        """Allocate writable capacity, restoring a preceding PP stage's prefix.
+
+        ``received_blocks`` holds at least the ``ceil(start_layer /
+        block_size)`` blocks the earlier stages closed, in its leading slots.
+        The plain NCCL hop delivers exactly those (`block_bank_prefix`); the PP
+        mailbox and an NCCL hop under ``ATOM_PP_TRIM_BANK``
+        (`atom/distributed/pp_mailbox.py`) restore the full bank themselves,
+        into a tensor of this step's own, which becomes the bank as is: this
+        stage writes its blocks there, with no second copy."""
         block_size = getattr(self.config, "attn_res_block_size", None)
         if block_size is None:
             return None
@@ -2805,12 +2813,24 @@ class KimiLinearModel(nn.Module):
             raise ValueError("received block prefix is missing for this PP stage")
         tokens, hidden = hidden_states.shape
         blocks = -(-self.config.num_hidden_layers // block_size)
+        if received_blocks is None:
+            return hidden_states.new_empty(tokens, blocks, hidden)
+        written = -(-self.start_layer // block_size)
+        if (
+            received_blocks.dim() != 3
+            or received_blocks.shape[0] != tokens
+            or received_blocks.shape[2] != hidden
+            or not written <= received_blocks.shape[1] <= blocks
+        ):
+            raise ValueError(
+                "received block prefix does not match this PP stage: got "
+                f"{tuple(received_blocks.shape)}, expected ({tokens}, {written}"
+                f"..{blocks}, {hidden})"
+            )
+        if received_blocks.shape[1] == blocks:
+            return received_blocks
         bank = hidden_states.new_empty(tokens, blocks, hidden)
-        if received_blocks is not None:
-            written = -(-self.start_layer // block_size)
-            if received_blocks.shape != (tokens, written, hidden):
-                raise ValueError("received block prefix does not match this PP stage")
-            bank[:, :written].copy_(received_blocks)
+        bank[:, :written].copy_(received_blocks[:, :written])
         return bank
 
     def block_bank_prefix(self, bank: torch.Tensor | None) -> torch.Tensor | None:

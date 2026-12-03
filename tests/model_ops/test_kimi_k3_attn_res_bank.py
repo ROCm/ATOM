@@ -492,6 +492,73 @@ def test_receive_requires_the_preceding_prefix(modules, blocks):
         model.block_bank(torch.zeros(TOKENS, HIDDEN), received)
 
 
+@pytest.mark.parametrize(
+    "shape",
+    [(TOKENS, 4, HIDDEN), (TOKENS + 1, 3, HIDDEN), (TOKENS, 3, HIDDEN + 1)],
+)
+def test_receive_rejects_a_bank_of_another_shape(modules, shape):
+    model = _model_without_layers(modules)
+    model.start_layer = 13
+    with pytest.raises(ValueError, match="received block prefix"):
+        model.block_bank(torch.zeros(TOKENS, HIDDEN), torch.zeros(shape))
+
+
+@pytest.mark.parametrize("ends", [(12, LAYERS), (13, LAYERS), (7, 19, LAYERS)])
+@torch.inference_mode()
+def test_model_forward_writes_into_a_full_capacity_received_bank(
+    monkeypatch, modules, ends
+):
+    """The PP mailbox (and an NCCL hop under ATOM_PP_TRIM_BANK) hands a stage
+    the whole bank, the earlier stages' blocks filled and the rest unwritten
+    (NaN here). The stage takes it as its bank, writes its own blocks there,
+    and computes what the prefix-only hand-off computes."""
+    monkeypatch.setattr(modules.ops, "apply_attn_res", _torch_attn_res)
+    layers, config = _layers(monkeypatch, modules.kimi)
+    x = torch.randn(
+        TOKENS, HIDDEN, generator=torch.Generator().manual_seed(7)
+    ).bfloat16()
+    reference = _cat_reference(layers, x, ends[:-1])
+    ids = torch.arange(TOKENS)
+    incoming = None
+    for start, end in zip((0, *ends[:-1]), ends):
+        model = _model_stage(monkeypatch, modules, layers, config, start, end)
+        if start == 0:
+            model.embed_tokens.weight[:TOKENS].copy_(x)
+        received = None
+        if incoming is not None:
+            prefix_blocks = incoming["block_residual"]
+            received = prefix_blocks.new_full((TOKENS, 3, HIDDEN), float("nan"))
+            received[:, : prefix_blocks.shape[1]].copy_(prefix_blocks)
+            incoming = modules.kimi.IntermediateTensors(
+                {
+                    "hidden_states": incoming["hidden_states"],
+                    "block_residual": received,
+                }
+            )
+        allocations = []
+        allocate = model.block_bank
+
+        def tracked_bank(*args, allocate=allocate, allocations=allocations):
+            bank = allocate(*args)
+            allocations.append(bank)
+            return bank
+
+        monkeypatch.setattr(model, "block_bank", tracked_bank)
+        result = model(ids, None, incoming, None)
+        assert len(allocations) == 1
+        assert allocations[0].shape == (TOKENS, 3, HIDDEN)
+        if received is not None:
+            assert allocations[0] is received
+        prefix, add, add2, bank = reference[end - 1]
+        if end < LAYERS:
+            assert torch.equal(result["hidden_states"], prefix + add + add2)
+            assert torch.equal(result["block_residual"], bank)
+            incoming = result
+        else:
+            expected, _ = _plain(model.output_attn_res)(prefix, bank, add, add2)
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
 def _mono_methods(modules):
     # Exercise the real orchestration methods without importing FlyDSL kernels.
     from atom.models.kimi_k3.mono.config import layer_block

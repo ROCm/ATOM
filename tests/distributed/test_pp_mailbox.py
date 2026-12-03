@@ -10,11 +10,14 @@ The send / recv paths need HIP streams and peer memory; they are exercised by
 
 import importlib
 import math
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
 
+from atom.distributed import pp_mailbox
 from atom.distributed.pp_mailbox import HopLayout, PPMailbox, closed_bank_blocks
 
 K3_LAYERS, K3_BLOCK, K3_HIDDEN = 93, 12, 7168
@@ -154,6 +157,134 @@ def test_nccl_hop_keeps_a_bank_it_cannot_trim():
     off = _trimmer(out_closed=3, in_closed=None)
     off.trim_nccl_bank = False
     assert off.trim_for_nccl(sent) == ()
+
+
+@pytest.fixture(scope="module")
+def kimi():
+    # Initialize Torch's backend before the CPU import stand-ins expose Triton.
+    from torch._dynamo.backends.registry import lookup_backend
+
+    lookup_backend("eager")
+    with atom_without_aiter() as load:
+        yield load("atom.models.kimi_k3.model")
+
+
+def _k3_stage(kimi, start, end):
+    """A Kimi-K3 PP stage's model, holding only what its block bank reads."""
+    model = object.__new__(kimi.KimiLinearModel)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(
+        attn_res_block_size=K3_BLOCK,
+        num_hidden_layers=K3_LAYERS,
+        hidden_size=_HIDDEN,
+    )
+    model.start_layer, model.end_layer = start, end
+    return model
+
+
+_HIDDEN, _ROWS = 16, 3
+
+
+class _Stream:
+    def wait_event(self, event):
+        pass
+
+
+class _Event:
+    def record(self, stream=None):
+        pass
+
+
+def _receiving_mailbox(monkeypatch, first_layer):
+    """A stage's receiving end over a CPU ring: HIP's stream memory ops are
+    no-ops and ``copy_in`` reads the ring tensor, so ``recv`` runs as on the GPU
+    up to the copies. Returns the box and the ring's bf16 view."""
+    closed = closed_bank_blocks(first_layer, K3_BLOCK, K3_BLOCKS)
+    lay = HopLayout(_ROWS, _HIDDEN, K3_BLOCKS, closed, 0, 2, 1)
+    ring = torch.zeros(lay.ring_bytes // 8, dtype=torch.int64)
+    page = torch.zeros(8, dtype=torch.int64)
+
+    def copy_in(src_addr, dst, rows, cols, src_stride, dst_stride):
+        start = (src_addr - ring.data_ptr()) // 8
+        src = ring[start : start + rows * src_stride].view(rows, src_stride)
+        dst.view(rows, dst_stride)[:, :cols].copy_(src[:, :cols])
+
+    hip = SimpleNamespace(
+        hipStreamWaitValue64=lambda *args: 0, hipStreamWriteValue64=lambda *args: 0
+    )
+    monkeypatch.setattr(pp_mailbox, "_hip", lambda: hip)
+    monkeypatch.setattr(pp_mailbox, "_stream", lambda stream: None)
+    monkeypatch.setattr(pp_mailbox, "copy_in", copy_in)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: _Stream())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(torch.cuda, "Event", _Event)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
+    box = object.__new__(PPMailbox)
+    box.in_layout, box.hidden, box.total_blocks = lay, _HIDDEN, K3_BLOCKS
+    box.dtype, box.device, box.check = torch.bfloat16, torch.device("cpu"), False
+    box.recv_stream, box.recv_kind, box.recv_seq = _Stream(), "ipc", 0
+    box._ring = ring.data_ptr()
+    box._ring_page = box._peer_credit_page = page.data_ptr()
+    return box, ring.view(torch.bfloat16)
+
+
+# Stage starts of K3 PP4 / PP8 splits and the bank's edges.
+_STAGE_STARTS = (1, 12, 13, 24, 25, 38, 47, 51, 63, 70, 74, 84, 85, 92)
+
+
+@pytest.mark.parametrize("first_layer", _STAGE_STARTS)
+def test_mailbox_recv_hands_block_bank_a_bank_it_takes(monkeypatch, kimi, first_layer):
+    """What the previous stage sends (`block_bank_prefix`), through a slot and
+    ``recv``, is a bank the receiving stage's ``block_bank`` takes as is: the
+    full bank, the closed blocks in its leading slots, no second copy."""
+    box, ring = _receiving_mailbox(monkeypatch, first_layer)
+    lay = box.in_layout
+    full = torch.randn(_ROWS, K3_BLOCKS, _HIDDEN).bfloat16()
+    sent = _k3_stage(kimi, 0, first_layer).block_bank_prefix(full)
+    assert sent.shape == (_ROWS, lay.closed_blocks, _HIDDEN)  # the send's check
+    hidden = torch.randn(_ROWS, _HIDDEN).bfloat16()
+    off = lay.offsets()
+    ring[: hidden.numel()].view_as(hidden).copy_(hidden)
+    bank_at = off["bank"] // 2
+    ring[bank_at : bank_at + sent.numel()].view_as(sent).copy_(sent)
+
+    received = box.recv(_ROWS)
+
+    assert torch.equal(received["hidden_states"], hidden)
+    stage = _k3_stage(kimi, first_layer, K3_LAYERS)
+    bank = stage.block_bank(received["hidden_states"], received["block_residual"])
+    assert bank.shape == (_ROWS, K3_BLOCKS, _HIDDEN)
+    assert bank is received["block_residual"]
+    assert torch.equal(bank[:, : lay.closed_blocks], full[:, : lay.closed_blocks])
+
+
+@pytest.mark.parametrize("first_layer", _STAGE_STARTS)
+@pytest.mark.parametrize("trim", [False, True])
+def test_nccl_hop_hands_block_bank_a_bank_it_takes(kimi, first_layer, trim):
+    """An NCCL hop's bank, with ``ATOM_PP_TRIM_BANK`` (restored to full size by
+    ``expand_from_nccl``) and without (the prefix as sent), into ``block_bank``."""
+    closed = closed_bank_blocks(first_layer, K3_BLOCK, K3_BLOCKS)
+    full = torch.randn(_ROWS, K3_BLOCKS, _HIDDEN).bfloat16()
+    sender = _trimmer(out_closed=closed, in_closed=None)
+    sender.trim_nccl_bank = trim
+    tensors = {
+        "block_residual": _k3_stage(kimi, 0, first_layer).block_bank_prefix(full)
+    }
+    sender.trim_for_nccl(tensors)
+    received = {"block_residual": tensors["block_residual"].clone()}
+    receiver = _trimmer(out_closed=None, in_closed=closed)
+    receiver.trim_nccl_bank = trim
+    receiver.expand_from_nccl(received)
+    incoming = received["block_residual"]
+    prefix = incoming[:, :closed].clone()
+    stage = _k3_stage(kimi, first_layer, K3_LAYERS)
+    bank = stage.block_bank(torch.zeros(_ROWS, _HIDDEN), incoming)
+    assert bank.shape == (_ROWS, K3_BLOCKS, _HIDDEN)
+    assert torch.equal(bank[:, :closed], full[:, :closed])
+    # The restored full bank is the stage's own (no second copy); a prefix as
+    # sent is copied into a new bank and left as it came.
+    assert (bank is incoming) == (incoming.shape[1] == K3_BLOCKS)
+    assert torch.equal(incoming[:, :closed], prefix)
 
 
 def test_build_is_off_unless_asked(monkeypatch):
