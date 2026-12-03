@@ -12,8 +12,6 @@ import torch
 pytest.importorskip("aiter")
 pytest.importorskip("triton")
 
-from aiter.ops.triton.fusions import attn_res as aiter_attn_res
-
 from atom.model_ops.kimi_k3 import attention_residual as attn_res
 
 pytestmark = pytest.mark.skipif(
@@ -59,38 +57,39 @@ def test_aiter_matches_inline_triton(monkeypatch, gfx1250, blocks, add_count, qu
     }
     args = (prefix, block, score_weight, 1e-5)
     gate = Mock(wraps=attn_res.attn_res_gate)
-    tdm_launch = Mock(wraps=aiter_attn_res._launch_gate_tdm)
     triton_launch = Mock(wraps=attn_res._attn_res_fused_kernel[(301,)])
     triton_kernel = MagicMock()
     triton_kernel.__getitem__.return_value = triton_launch
     monkeypatch.setattr(attn_res, "attn_res_gate", gate)
-    monkeypatch.setattr(aiter_attn_res, "_launch_gate_tdm", tdm_launch)
     monkeypatch.setattr(attn_res, "_attn_res_fused_kernel", triton_kernel)
 
     monkeypatch.setattr(attn_res, "_USE_AITER_ATTN_RES", True)
-    gluon = attn_res._apply_attn_res_impl(*args, **kwargs)
-    gate.assert_called_once()
-    assert gate.call_args.kwargs["backend"] == "arch"
-    tdm_launch.assert_called_once()
+    aiter = attn_res._apply_attn_res_impl(*args, **kwargs)
+    gate.assert_called_once_with(
+        *args,
+        *adds,
+        output_rms_weight=norm_weight,
+        output_rms_eps=kwargs["out_eps"],
+        out_quant_dtype=kwargs["quant_dtype"],
+        backend="arch",
+    )
     triton_launch.assert_not_called()
 
     gate.reset_mock()
-    tdm_launch.reset_mock()
     monkeypatch.setattr(attn_res, "_USE_AITER_ATTN_RES", False)
     triton = attn_res._apply_attn_res_impl(*args, **kwargs)
     triton_kernel.__getitem__.assert_called_once_with((301,))
     triton_launch.assert_called_once()
     gate.assert_not_called()
-    tdm_launch.assert_not_called()
 
     # The folded prefix is the same BF16 sum on both paths.
-    assert torch.equal(gluon[-1], triton[-1])
+    assert torch.equal(aiter[-1], triton[-1])
     if quant:
-        (y_g, s_g), (y_t, s_t) = gluon[:2], triton[:2]
+        (y_g, s_g), (y_t, s_t) = aiter[:2], triton[:2]
         torch.testing.assert_close(s_g, s_t, rtol=1e-5, atol=0)
         y_g, y_t = y_g.float() * s_g, y_t.float() * s_t
     else:
-        y_g, y_t = gluon[0].float(), triton[0].float()
+        y_g, y_t = aiter[0].float(), triton[0].float()
     # Same softmax mix; only the FP32 accumulation order differs (the prefix
     # seeds the Gluon kernel's online softmax instead of closing it).
     row_error = (y_g - y_t).norm(dim=-1) / y_t.norm(dim=-1)

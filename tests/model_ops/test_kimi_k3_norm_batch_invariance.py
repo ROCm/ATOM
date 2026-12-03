@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-#
+# Copyright (c) 2026 ATOM Project Contributors
 
 """BF16 normalization must not change when a prefix has different batch peers."""
 

@@ -17,11 +17,12 @@ Attention Residuals: https://arxiv.org/abs/2603.15031
 
 Four deliberate divergences from that reference:
 
-* ``residuals`` is a Sequence of separate ``[..., D]`` tensors there; here it is
-  one ``[T, B, H]`` block_residual (read by stride) plus ``prefix_sum``. The inline
-  Triton kernel reads the prefix last; AITER's Gluon kernel reads it first.
-  Their pointer-table gather cannot run on ROCm (details at the ``Adapted from
-  FLA`` note in the kernel body).
+* FLA gathers separate ``[..., D]`` residual tensors through a pointer table.
+  FLA's pointer-table gather cannot run on ROCm (see the ``Adapted from FLA``
+  note in the kernel body). ATOM uses a strided ``[T, B, H]`` block bank plus
+  ``prefix_sum``. Its inline Triton kernel treats the prefix as the last
+  candidate. On gfx1250, non-closing calls use AITER. Its Gluon kernel seeds
+  the softmax with the prefix, and its Triton fallback uses the prefix last.
 * the caller's ``prefix_sum = prefix_sum + ...`` adds are folded into the prefix
   candidate's on-load (``DO_ADD``/``DO_ADD2``), which fla leaves to the caller.
   That fold is what lets the decoder layers defer their FFN and routed/shared

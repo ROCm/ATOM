@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-#
+# Copyright (c) 2026 ATOM Project Contributors
 
 """apply_attn_res must read a strided slice of a block bank exactly as its copy."""
 
@@ -13,7 +13,6 @@ pytest.importorskip("aiter")
 pytest.importorskip("triton")
 
 from aiter import dtypes
-from aiter.ops.triton.fusions import attn_res as aiter_attn_res
 
 from atom.model_ops.kimi_k3 import attention_residual
 from atom.model_ops.kimi_k3.attention_residual import _apply_attn_res_impl
@@ -100,13 +99,15 @@ def test_offset_slices_match_their_copies(tokens):
 
 @pytest.mark.parametrize("backend", ["triton", "aiter"])
 @torch.inference_mode()
-def test_the_kernel_reads_the_bank_in_place(monkeypatch, backend):
+def test_dispatch_passes_bank_view_without_copy(monkeypatch, backend):
     if backend == "aiter" and attention_residual.arch_info.get_arch() != "gfx1250":
         pytest.skip("AITER Gluon TDM attn-res needs gfx1250")
     monkeypatch.setattr(attention_residual, "_USE_AITER_ATTN_RES", backend == "aiter")
     launched = []
     inline_kernel = attention_residual._attn_res_fused_kernel
-    tdm_launch = aiter_attn_res._launch_gate_tdm
+    gate = attention_residual.attn_res_gate
+    x = _inputs(16, 20261032)
+    view = x["bank"][:, :3]
 
     class RecordingKernel:
         def __getitem__(self, grid):
@@ -116,17 +117,15 @@ def test_the_kernel_reads_the_bank_in_place(monkeypatch, backend):
 
             return launch
 
-    def record_tdm(*args, **kwargs):
-        br = args[4]
-        launched.append(("aiter", br.data_ptr(), br.stride()))
-        return tdm_launch(*args, **kwargs)
+    def record_gate(prefix, block_residual, *args, **kwargs):
+        assert kwargs["backend"] == "arch"
+        assert block_residual.shape == view.shape
+        launched.append(("aiter", block_residual.data_ptr(), block_residual.stride()))
+        return gate(prefix, block_residual, *args, **kwargs)
 
     monkeypatch.setattr(attention_residual, "_attn_res_fused_kernel", RecordingKernel())
-    monkeypatch.setattr(aiter_attn_res, "_launch_gate_tdm", record_tdm)
-    x = _inputs(16, 20261032)
-    view = x["bank"][:, :3]
+    monkeypatch.setattr(attention_residual, "attn_res_gate", record_gate)
     _call(x, view, 2, True, False)
-    # Inspect the actual kernel launch, after AITER's input preparation too.
     assert launched == [(backend, view.data_ptr(), view.stride())]
     launched.clear()
     _call(x, x["bank"], 2, True, False, 3)
