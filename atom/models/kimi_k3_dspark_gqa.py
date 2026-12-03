@@ -297,6 +297,10 @@ class KimiK3DSparkGQA(DSparkDraftModel):
     # The base `_sample_block` hands the binding to the head's `sample_block`,
     # so `DSparkProposer` may arm lossless speculative sampling here.
     supports_lossless_draft = True
+    # Verify a sampled block as one (Sun et al. 2024), as the Kimi-K3 MLA draft
+    # does (#4046): the same output law, never fewer accepted drafts in
+    # expectation. Nothing in the rule depends on the draft's backbone.
+    lossless_block_verify = True
 
     packed_modules_mapping: ClassVar[dict[str, tuple]] = {
         "q_proj": ("qkv_proj", "q"),
