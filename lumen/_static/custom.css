@@ -16,3 +16,7 @@
   color: var(--color-foreground-primary);
   text-decoration: none;
 }
+
+.sidebar-logo {
+  max-width: 7rem;
+}
