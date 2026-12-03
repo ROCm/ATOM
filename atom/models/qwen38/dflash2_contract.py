@@ -43,6 +43,9 @@ class DFlash2Profile:
     conv_kernel_size: int = 2
     conv_group_size: int = 16
     tap_adapter_id: str = ""
+    validated_tensor_parallel_sizes: tuple[int, ...] = ()
+    allow_expert_parallel: bool = True
+    allow_decode_context_parallel: bool = True
     constraints: tuple[str, ...] = (
         "text_only",
         "pipeline_parallel_size=1",
@@ -122,6 +125,9 @@ DFLASH2_PROFILES = (
         mask_token_id=200061,
         selector_top_k=32,
         tap_adapter_id="minimax_m31_post_layer",
+        validated_tensor_parallel_sizes=(4,),
+        allow_expert_parallel=False,
+        allow_decode_context_parallel=False,
     ),
     DFlash2Profile(
         profile_id="glm53_flash",
@@ -380,6 +386,9 @@ def validate_dflash2_admission(
     pipeline_parallel_size: int = 1,
     prefill_context_parallel_size: int = 1,
     enable_mixed_prefill_decode: bool = False,
+    tensor_parallel_size: int | None = None,
+    enable_expert_parallel: bool | None = None,
+    decode_context_parallel_size: int | None = None,
     draft_uses_mrope: bool = False,
     draft_is_multimodal: bool = False,
     mono_enabled: bool = False,
@@ -414,6 +423,31 @@ def validate_dflash2_admission(
     if enable_mixed_prefill_decode:
         raise ValueError(
             "DFlash2 does not support mixed prefill/decode with lossless q staging."
+        )
+    if (
+        tensor_parallel_size is not None
+        and profile.validated_tensor_parallel_sizes
+        and tensor_parallel_size not in profile.validated_tensor_parallel_sizes
+    ):
+        allowed = ", ".join(
+            f"TP{size}" for size in profile.validated_tensor_parallel_sizes
+        )
+        raise ValueError(
+            f"DFlash2 profile {profile.profile_id!r} is validated only at "
+            f"{allowed}, got TP{tensor_parallel_size}"
+        )
+    if enable_expert_parallel and not profile.allow_expert_parallel:
+        raise ValueError(
+            f"DFlash2 profile {profile.profile_id!r} does not support expert parallelism"
+        )
+    if (
+        decode_context_parallel_size is not None
+        and decode_context_parallel_size != 1
+        and not profile.allow_decode_context_parallel
+    ):
+        raise ValueError(
+            f"DFlash2 profile {profile.profile_id!r} does not support decode "
+            "context parallelism"
         )
     if draft_uses_mrope:
         raise ValueError(

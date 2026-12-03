@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+RECIPE = ROOT / "recipes" / "MiniMax-M3.1-DFlash2.md"
+
+
+def _text() -> str:
+    return RECIPE.read_text(encoding="utf-8")
+
+
+def test_recipe_names_exact_public_target_and_drafts():
+    text = _text()
+    assert 'TARGET_MODEL="MiniMaxAI/MiniMax-M3.1-Flash"' in text
+    assert 'DFLASH_MODEL="incoai/MiniMax-M3.1-Flash-DFlash2"' in text
+    assert 'DSPARK_MODEL="${TARGET_DIR}/dspark"' in text
+
+
+def test_recipe_has_target_only_dspark7_and_dflash7_launches():
+    text = _text()
+    assert "### Target-only" in text
+    assert "### DSpark7 baseline" in text
+    assert "### DFlash2-7" in text
+    assert "--tensor-parallel-size 4" in text
+    assert "--method dspark" in text
+    assert '--draft-model "${DSPARK_MODEL}"' in text
+    assert "--method dflash" in text
+    assert '--draft-model "${DFLASH_MODEL}"' in text
+    assert text.count("--num-speculative-tokens 7") >= 2
+    assert "--spec-decode-kv-cache-dtype fp8" in text
+
+
+def test_recipe_defines_unmeasured_five_task_acceptance_comparison():
+    text = _text()
+    for task in ("GSM8K", "MATH-500", "HumanEval", "MBPP", "MT-Bench"):
+        assert task in text
+    assert "/debug/mtp_stats" in text
+    assert "average_tokens_per_forward" in text
+    assert "acceptance_rate" in text
+    assert "target-only" in text
+    assert "same prompts" in text
+    assert "No ATOM result has been measured yet" in text
+    assert "5.18" not in text
+    assert "4.62" not in text
