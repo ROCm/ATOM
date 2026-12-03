@@ -275,6 +275,24 @@ impl ConfigValidator {
             });
         }
 
+        let mut ids = std::collections::BTreeSet::new();
+        for source in &config.kv_storage_sources {
+            let refused = |reason: String| ConfigError::InvalidValue {
+                field: "kv_storage_sources".to_string(),
+                value: source.id.clone(),
+                reason,
+            };
+            source.check().map_err(refused)?;
+            if !ids.insert(&source.id) {
+                return Err(refused("Two stores have this id".to_string()));
+            }
+            if !config.kv_events {
+                return Err(refused(
+                    "A declared store is read with kv_events (--kv-events)".to_string(),
+                ));
+            }
+        }
+
         for (field, weight) in [
             ("kv_storage_weight", config.kv_storage_weight),
             ("kv_share_weight", config.kv_share_weight),

@@ -97,7 +97,9 @@ pub(crate) mod testing {
     use serde_json::{json, Map, Value};
 
     use super::*;
-    use crate::kv_storage::{keys, OffloadReport};
+    use crate::kv_storage::{
+        keys, KeyRule, OffloadReport, StorageBackend, StorageSourceConfig, VllmBlockRule,
+    };
 
     /// The one pool of a store: its master's admin service holds the first `held` chunks
     /// of a prompt asked for in one batch, or fails, and counts the requests it gets.
@@ -157,6 +159,37 @@ pub(crate) mod testing {
         }
         Arc::new(stores)
     }
+
+    /// A store declared to the router: the pool `pool`, written by a vLLM engine in blocks
+    /// of `block_tokens`, for the workers of `model` among `readers` to join.
+    pub(crate) async fn declared_store(
+        pool: Arc<Pool>,
+        readers: &[&str],
+        block_tokens: u32,
+    ) -> Arc<StorageSources> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let admin = format!("http://{}", listener.local_addr().unwrap());
+        let service = Router::new()
+            .route("/batch_query_keys", get(answer))
+            .with_state(pool);
+        tokio::spawn(async move { axum::serve(listener, service).await });
+        let stores = StorageSources::new(9003, Duration::from_secs(10), reqwest::Client::new());
+        stores.declare(&StorageSourceConfig {
+            id: "p-store".into(),
+            model: "model".into(),
+            backend: StorageBackend::MooncakeAdmin(vec![admin]),
+            key_rule: KeyRule::VllmBlock(VllmBlockRule {
+                key_prefix: "model@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0".into(),
+                hash: Default::default(),
+                seed: "0".into(),
+                hash_block_tokens: block_tokens,
+                block_tokens,
+                lookahead_tokens: 0,
+            }),
+            readers: readers.iter().map(|reader| reader.to_string()).collect(),
+        });
+        Arc::new(stores)
+    }
 }
 
 #[cfg(test)]
@@ -166,7 +199,7 @@ mod tests {
     use parking_lot::Mutex;
 
     use super::{
-        testing::{stores, Pool},
+        testing::{declared_store, stores, Pool},
         *,
     };
     use crate::core::BasicWorkerBuilder;
@@ -265,6 +298,44 @@ mod tests {
             hits[4],
         ];
         assert_eq!(got, want);
+    }
+
+    /// A store declared to the router, a vLLM engine's, answers for the workers it names
+    /// as a reported one does: by the blocks of the prompt it holds under the engine's
+    /// keys, past what each worker's device cache will hold.
+    #[tokio::test]
+    async fn a_declared_store_answers_for_the_workers_it_names() {
+        let (workers, hits) = workers_and_hits();
+        let pool = Arc::new(Pool::default());
+        // The store holds the first 5 of the prompt's 6 blocks of 2 tokens.
+        pool.held.store(5, Ordering::Relaxed);
+        let stores = declared_store(pool.clone(), &[URLS[2], URLS[3]], 2).await;
+        for worker in &workers {
+            stores.join(worker.url(), "model");
+        }
+        let tiers = KvTiers::new(
+            Arc::new(Index(hits.clone(), Mutex::default())),
+            Some(stores),
+        );
+        let weights = TierWeights {
+            stored: 1.0,
+            ..Default::default()
+        };
+        let prompt: Vec<u32> = (0..13).collect();
+        let got = tiers.tiered_hits(&prompt, &workers, &weights).await;
+        let loaded = |hit: Option<TieredHit>, stored| hit.map(|hit| TieredHit { stored, ..hit });
+        // The worker with nothing on its device loads 10 tokens, the one that will hold
+        // 8 the 2 past them; the decode worker and the one the index does not know are
+        // not asked for, and the encode worker is not named.
+        let want = vec![
+            hits[0],
+            None,
+            loaded(hits[2], Some(10)),
+            loaded(hits[3], Some(2)),
+            hits[4],
+        ];
+        assert_eq!(got, want);
+        assert_eq!(pool.asked.load(Ordering::Relaxed), 1);
     }
 
     /// At a weight of 0 a tier is not asked: no request goes to a store, and the index is

@@ -273,9 +273,11 @@ negative one means the engine reused more than predicted.
 
 ### Store lookups
 
-With `--kv-storage-weight` above 0, `cache_aware` asks each Mooncake Store its
-candidate workers read what it holds of the prompt, by ATOM's keys, before
-choosing. `result` says how a lookup ended:
+With `--kv-storage-weight` above 0, `cache_aware` and `agentic` ask each Mooncake
+Store their candidate workers read what it holds of the prompt, before choosing:
+by ATOM's keys of a store its workers report, and by the keys of vLLM's Mooncake
+Store connector of one declared with `--kv-storage-source`. `result` says how a
+lookup ended:
 
 - `skipped`: not asked, as the engine would load nothing past the device
   cache's hit even if the store held the whole prompt.
@@ -289,7 +291,9 @@ choosing. `result` says how a lookup ended:
   the store's breaker; after 10 s one lookup probes the store again.
 - `overloaded`: not asked, as its requests would take the store's lookups past
   256 requests out to its pools.
-- `unreadable`: not asked, as the store failed ATOM's chain check.
+- `unreadable`: not asked, as the store failed ATOM's chain check. A declared
+  store has no such check: keys the router computes otherwise than the engines
+  show as `miss` on prompts the engines have stored.
 
 A lookup without an answer gives the workers that read the store no store hit.
 

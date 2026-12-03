@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::{ConfigError, ConfigResult};
 use crate::{
     core::{prepare_pool::PoolConfig, runtime::default_prepare_workers, ConnectionMode},
+    kv_storage::StorageSourceConfig,
     kv_tiers::TierWeights,
 };
 
@@ -97,6 +98,10 @@ pub struct RouterConfig {
     /// How long a request waits for the stores its workers load from to answer.
     #[serde(default = "default_kv_storage_deadline_ms")]
     pub kv_storage_deadline_ms: u64,
+    /// With `kv_events`, the stores the workers read but do not report, as that of vLLM's
+    /// Mooncake Store connector: each with its key rule and the workers that read it.
+    #[serde(default)]
+    pub kv_storage_sources: Vec<StorageSourceConfig>,
     /// What a token a worker loads from a store counts for in routing, against one on its
     /// device; 0 asks no store.
     #[serde(default)]
@@ -613,6 +618,7 @@ impl Default for RouterConfig {
             kv_events: false,
             mooncake_admin_port: default_mooncake_admin_port(),
             kv_storage_deadline_ms: default_kv_storage_deadline_ms(),
+            kv_storage_sources: Vec::new(),
             kv_storage_weight: 0.0,
             kv_share_weight: 0.0,
             kv_host_weight: 0.0,
