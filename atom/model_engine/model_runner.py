@@ -3150,10 +3150,12 @@ class ModelRunner:
         process on the TP GPUs, ``atom.utils.gpu_guard``): the model is told, and
         True when a graph captured on Mono could replay it, so it runs eagerly."""
         blocked = bool(getattr(batch, "mono_blocked", False))
-        setter = getattr(self.model, "mono_set_blocked", None)
+        # A runner built without its model (test harnesses) has nothing to tell.
+        model = getattr(self, "model", None)
+        setter = getattr(model, "mono_set_blocked", None)
         if setter is not None:
             setter(blocked)
-        tokens = getattr(self.model, "mono_graph_tokens", None)
+        tokens = getattr(model, "mono_graph_tokens", None)
         if not blocked or not tokens or batch.total_seqs_num_prefill:
             return False
         # a graph only pads rows up, so a step past the largest Mono graph replays none
