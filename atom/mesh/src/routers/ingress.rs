@@ -824,7 +824,6 @@ impl IngressRouting {
             .flatten()
     }
 
-    /// A planner restricted to `candidates`.
     /// A planner over `candidates`, plus in PD mode the encode workers, which
     /// serve a request's encode step and never the request itself.
     pub(crate) fn planner(

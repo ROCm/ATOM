@@ -1080,7 +1080,9 @@ impl PDRouter {
             media_count: context.media_count,
         };
         let encode = match planner.plan_encode(&descriptor).await {
-            Ok(worker) => worker,
+            Ok(Some(plan)) => plan,
+            // No encode worker in this deployment: P encodes, as in plain PD.
+            Ok(None) => return,
             Err(error) => {
                 debug!(%error, "no encode worker selected; prefill encodes the media");
                 MeshMetrics::record_encode_fallback(metrics_labels::ENCODE_FALLBACK_NO_WORKER);
@@ -1090,9 +1092,10 @@ impl PDRouter {
         MeshMetrics::record_worker_selection(
             metrics_labels::WORKER_ENCODE,
             metrics_labels::CONNECTION_HTTP,
-            encode.model_id(),
-            self.policy_registry.get_encode_policy().name(),
+            encode.worker.model_id(),
+            encode.policy_name,
         );
+        let encode = encode.worker;
         let attached = self
             .run_encode(headers, encode.clone(), encode_body, context.route)
             .await

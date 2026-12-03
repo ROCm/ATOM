@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use super::types::{PlacementError, PlacementPlan, RequestDescriptor};
+use super::types::{EncodePlan, PlacementError, PlacementPlan, RequestDescriptor};
 use crate::core::{ConnectionMode, HashRing, Worker, WorkerType};
 use crate::policies::LoadBalancingPolicy;
 
@@ -38,11 +38,13 @@ pub trait PdPlanner: Send + Sync {
 
     /// The encode worker that runs `req`'s vision encoder ahead of prefill.
     /// Separate from [`Self::plan`]: E runs once per request, while `plan`
-    /// reruns on every P/D retry. A planner without encode workers has none.
+    /// reruns on every P/D retry. `Ok(None)` when the deployment has no
+    /// encode worker for the request, so it has no encode step; an error when
+    /// it has some and none is available.
     async fn plan_encode(
         &self,
         _req: &RequestDescriptor<'_>,
-    ) -> Result<Arc<dyn Worker>, PlacementError> {
-        Err(PlacementError::NoEncodeWorkers)
+    ) -> Result<Option<EncodePlan>, PlacementError> {
+        Ok(None)
     }
 }

@@ -47,6 +47,13 @@ pub enum PlacementPlan {
     },
 }
 
+/// The encode worker of a request with media, and the policy that chose it.
+#[derive(Debug)]
+pub struct EncodePlan {
+    pub worker: Arc<dyn Worker>,
+    pub policy_name: &'static str,
+}
+
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum PlacementError {
     #[error("no workers in registry")]

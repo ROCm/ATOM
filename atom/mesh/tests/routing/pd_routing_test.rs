@@ -410,8 +410,24 @@ mod epd_routing_tests {
         assert!(encode.get("ec_transfer_params").is_none(), "{encode}");
     }
 
+    /// Lines of `name` in what the test's local recorder holds.
+    fn metric_lines(
+        handle: &metrics_exporter_prometheus::PrometheusHandle,
+        name: &str,
+    ) -> Vec<String> {
+        handle
+            .render()
+            .lines()
+            .filter(|line| line.starts_with(name))
+            .map(str::to_owned)
+            .collect()
+    }
+
     #[tokio::test]
     async fn image_chat_without_a_healthy_encode_worker_skips_e() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
         let epd = start_epd(EncodeReply::Params).await;
         epd.app_context
             .worker_registry
@@ -421,6 +437,32 @@ mod epd_routing_tests {
         let (prefill, _, _) = serve(&epd, chat(image_parts(), false)).await;
         assert!(bodies(&epd.encode).is_empty());
         assert!(prefill.get("ec_transfer_params").is_none(), "{prefill}");
+        assert_eq!(
+            metric_lines(&handle, "mesh_encode_fallbacks_total"),
+            [r#"mesh_encode_fallbacks_total{reason="no_worker"} 1"#]
+        );
+    }
+
+    #[tokio::test]
+    async fn one_p_one_d_image_chat_counts_no_encode_fallback() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let epd = start_epd(EncodeReply::Params).await;
+        // 1P1D: no encode worker at all.
+        epd.app_context
+            .worker_registry
+            .remove_by_url(&epd.encode.url)
+            .expect("encode worker");
+        let (prefill, _, _) = serve(&epd, chat(image_parts(), false)).await;
+        assert!(bodies(&epd.encode).is_empty());
+        assert!(prefill.get("ec_transfer_params").is_none(), "{prefill}");
+        assert!(metric_lines(&handle, "mesh_encode_fallbacks_total").is_empty());
+        assert!(
+            !handle.render().contains(r#"pool="encode""#),
+            "{}",
+            handle.render()
+        );
     }
 
     #[tokio::test]

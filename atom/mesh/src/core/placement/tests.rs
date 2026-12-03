@@ -1393,33 +1393,62 @@ mod d_pd_planning {
             ..Default::default()
         };
         for _ in 0..3 {
-            let encode = planner.plan_encode(&req).await.unwrap();
-            assert_eq!(encode.url(), "http://e:8000");
+            let encode = planner.plan_encode(&req).await.unwrap().unwrap();
+            assert_eq!(encode.worker.url(), "http://e:8000");
         }
     }
 
-    #[tokio::test]
-    async fn plan_encode_without_an_available_encode_worker_has_none() {
-        let req = RequestDescriptor {
+    fn image_request() -> RequestDescriptor<'static> {
+        RequestDescriptor {
             model_id: Some("m"),
             protocol: Some(Protocol::Http),
             media_count: 1,
             ..Default::default()
-        };
-        for src in [
-            one_p_one_d_http("m"),
-            one_p_one_d_http("m").add_worker(encode_worker(
-                "http://e-down:8000",
-                false,
-                ConnectionMode::Http,
-            )),
-        ] {
-            let planner = make_planner(src, MockPolicySource::new());
-            assert_eq!(
-                planner.plan_encode(&req).await.unwrap_err(),
-                PlacementError::NoEncodeWorkers
-            );
         }
+    }
+
+    #[tokio::test]
+    async fn plan_encode_without_encode_workers_has_no_encode_step() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let planner = make_planner(one_p_one_d_http("m"), MockPolicySource::new());
+
+        assert!(planner
+            .plan_encode(&image_request())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(
+            !handle.render().contains(r#"pool="encode""#),
+            "{}",
+            handle.render()
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_encode_with_no_healthy_encode_worker_reports_the_empty_pool() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let src = one_p_one_d_http("m").add_worker(encode_worker(
+            "http://e-down:8000",
+            false,
+            ConnectionMode::Http,
+        ));
+        let planner = make_planner(src, MockPolicySource::new());
+
+        assert_eq!(
+            planner.plan_encode(&image_request()).await.unwrap_err(),
+            PlacementError::NoEncodeWorkers
+        );
+        assert!(
+            handle
+                .render()
+                .contains(r#"mesh_route_branch_total{pool="encode",policy="round_robin",branch="no_healthy_workers"}"#),
+            "{}",
+            handle.render()
+        );
     }
 
     #[tokio::test]
@@ -1438,8 +1467,9 @@ mod d_pd_planning {
             media_count: 1,
             ..Default::default()
         };
-        planner.plan_encode(&req).await.unwrap();
+        let plan = planner.plan_encode(&req).await.unwrap().unwrap();
         assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(plan.policy_name, "round_robin");
     }
 }
 
