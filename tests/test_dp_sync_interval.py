@@ -414,6 +414,7 @@ def test_a_drain_needs_no_group_state_uneven_ranks_drain_apart_and_stay_paired(
     assert any(kind == "dummy" for kind, _ in engines[1].events)
     assert not any(e._generation_paused for e in engines), "no rank was held"
 
+
 # -- dp_sync commands through the real loop -------------------------------------
 
 
