@@ -2464,6 +2464,8 @@ def _paged_proposer(
     p.mtp_k = 7
     p.dcp_world_size = dcp
     p.dcp_rank = 0
+    # `__init__`'s draft window (ATOM_DSPARK_DRAFT_WINDOW) at its default: off.
+    p._draft_window, p._draft_window_csr = 0, None
     p.config = types.SimpleNamespace(
         max_num_seqs=8,
         max_model_len=max_model_len,

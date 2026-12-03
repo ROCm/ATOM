@@ -42,9 +42,17 @@ logger = logging.getLogger("atom")
 # own), it bounds a padded row by ``runner.block_size`` (what
 # ``_draft_entry_tokens`` is for that draft), and it fills the padded tail
 # after the clamp rather than before (a padded row's length is at most one
-# block, which the clamp never lowers).
+# block, which the clamp never lowers). The third ``_build_paged_block_metadata``
+# entry is the proposer with ``ATOM_DSPARK_DRAFT_WINDOW`` (ROCm/ATOM#4106): its
+# window applies only to a draft NOT sharded over DCP, which the mirror never
+# covers (``lean_refusal``), so for every drafter it binds on the method computes
+# what the one it was written against does.
 MIRRORED = {
-    "_build_paged_block_metadata": ("153cff81b1235d0f", "93999b618a642e7f"),
+    "_build_paged_block_metadata": (
+        "153cff81b1235d0f",
+        "93999b618a642e7f",
+        "78338393a4a95052",
+    ),
     "_block_page_idx": ("e76fa3f1436f4beb",),
     "_paged_pad_ctx_len": ("768a3c03f5374a59", "5dfd009138c467ca"),
 }

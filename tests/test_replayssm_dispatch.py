@@ -43,6 +43,19 @@ def _args(heads=12, window=5, device="cpu", width=128, ckpt_dtype=torch.float32)
     return args
 
 
+def _flush(args, wait="s_waitcnt vmcnt(0)"):
+    """The public entry's flush-ordering inputs (ROCm/ATOM#3618): a zeroed
+    arrival counter per (slot, head) of the record pool, and the target's load
+    wait. AITER's kernel takes neither; only the native Triton path reads them."""
+    slots, heads = args["ckpt"].shape[:2]
+    arrivals = torch.zeros(slots, heads, dtype=torch.int32, device=args["q"].device)
+    return {"flush_arrivals": arrivals, "flush_wait": wait}
+
+
+def _gpu_flush(args):
+    return _flush(args, _entry().replayssm_flush_wait())
+
+
 @pytest.mark.parametrize("case", ["enabled", "disabled", "unsupported", "old_aiter"])
 def test_routing(case, monkeypatch):
     args = _args()
@@ -134,7 +147,7 @@ def test_public_entry_seeds_fork_before_dispatch(monkeypatch):
     monkeypatch.setattr(native, "seed_forked_slots", seed_once)
     monkeypatch.setattr(native, "try_aiter_replayssm", backend)
     result = native.replayssm_sigmoid_gating_delta_rule(
-        **args, fork_slots=torch.tensor([[2], [1]])
+        **args, fork_slots=torch.tensor([[2], [1]]), **_flush(args)
     )
     assert calls == ["seed", "backend"]
     assert result.data_ptr() == args["o"].data_ptr()
@@ -248,14 +261,19 @@ def test_gpu_recurrence_and_fork(heads, window, fork, graph, monkeypatch):
         return backend(**kw)
 
     monkeypatch.setattr(dispatch, "_get_aiter_replayssm", lambda: counted)
-    result = native.replayssm_sigmoid_gating_delta_rule(**args, fork_slots=fork_slots)
+    flush = _gpu_flush(args)
+    result = native.replayssm_sigmoid_gating_delta_rule(
+        **args, fork_slots=fork_slots, **flush
+    )
     assert calls == [1]
     if graph:
         for key, value in saved.items():
             args[key].copy_(value)
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
-            native.replayssm_sigmoid_gating_delta_rule(**args, fork_slots=fork_slots)
+            native.replayssm_sigmoid_gating_delta_rule(
+                **args, fork_slots=fork_slots, **flush
+            )
         # Restore state so replay sees exactly the same checkpoint/history.
         for key, value in saved.items():
             args[key].copy_(value)
@@ -297,7 +315,9 @@ def test_gpu_native_fallback(case, monkeypatch):
         "_get_aiter_replayssm",
         lambda: None if case == "old_aiter" else pytest.fail("AITER must not launch"),
     )
-    native.replayssm_sigmoid_gating_delta_rule(**args, fork_slots=fork_slots)
+    native.replayssm_sigmoid_gating_delta_rule(
+        **args, fork_slots=fork_slots, **_gpu_flush(args)
+    )
     for key, value in zip(("o", "ckpt", "buf_k", "buf_u", "buf_g"), expected):
         torch.testing.assert_close(args[key], value, atol=2e-3, rtol=2e-2)
 
@@ -417,7 +437,9 @@ def test_gpu_16bit_checkpoint_on_aiter(ckpt_dtype, heads, fork, monkeypatch):
         return backend(**kw)
 
     monkeypatch.setattr(dispatch, "_get_aiter_replayssm", lambda: counted)
-    native.replayssm_sigmoid_gating_delta_rule(**args, fork_slots=fork_slots)
+    native.replayssm_sigmoid_gating_delta_rule(
+        **args, fork_slots=fork_slots, **_gpu_flush(args)
+    )
     assert calls == [1]
     assert args["ckpt"].dtype == ckpt_dtype
     # A flushed 16-bit checkpoint may differ from the reference by one unit in the last place.
