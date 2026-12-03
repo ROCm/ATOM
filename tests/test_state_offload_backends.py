@@ -88,7 +88,9 @@ def test_the_joint_grid_and_the_trust_window_are_umbps():
 
 def test_a_bad_umbp_trust_window_is_refused():
     with pytest.raises(ValueError, match="state_verified_for_s"):
-        parse_umbp_store_config(_umbp(state_verified_for_s=0)["kv_connector_extra_config"])
+        parse_umbp_store_config(
+            _umbp(state_verified_for_s=0)["kv_connector_extra_config"]
+        )
     parsed = parse_umbp_store_config(_umbp()["kv_connector_extra_config"])
     assert parsed.state_verified_for_s == 32.0 and parsed.state_budget_gib == 128.0
 
