@@ -1090,8 +1090,8 @@ def _select_with_aiter(
     flat_score = score.view(rows, max_block)
     flat_idx = topk_idx.view(rows, topk)
     # The bounds length is in the key, not assumed equal to `rows`: a caller
-    # whose decode tokens are not `max_query_len` per request hands a shorter
-    # one, and that has to keep declining rather than hit a cached yes.
+    # whose decode tokens are not `max_query_len` per request hands one of
+    # another length, and that has to keep declining rather than hit a cached yes.
     topk_per_row_small_k, topk_per_row_small_k_supported = _small_k_selector()
     key = (rows, max_block, topk, n_valid_column_per_row.shape[0], score.device)
     served = _AITER_SERVES.get(key)
@@ -1282,7 +1282,9 @@ def _prefill_topk_block_size_k(max_block: int) -> int:
 
 
 @triton.heuristics({"BLOCK_SIZE_T": lambda args: triton.next_power_of_2(args["topk"])})
-@triton.jit
+# Score head/row strides vary with context width and query count. Keep unit-stride
+# and algorithm/tile specializations while sharing their alignment variants.
+@triton.jit(do_not_specialize_on_alignment=["stride_s_h", "stride_s_n"])
 def _topk_index_packed_kernel(
     s_ptr,  # [num_heads, total_q, max_block]
     ti_ptr,  # [num_heads, total_q, topk]
@@ -1756,7 +1758,75 @@ def _triton_decode_score(
     return score
 
 
+def _check_uniform_decode(
+    idx_q: torch.Tensor, num_kv_heads: int, max_query_len: int
+) -> int:
+    """The decode index preconditions; returns ``total_q``."""
+    total_q, num_idx_heads, _ = idx_q.shape
+    assert (
+        num_idx_heads == num_kv_heads
+    ), "M3 expects num_idx_heads == num_kv_heads (no topk index reduce)"
+    assert total_q % max_query_len == 0, (
+        f"total_q {total_q} not divisible by max_query_len {max_query_len}: the "
+        "decode segment must be uniform, i.e. every request contributes exactly "
+        "max_query_len rows, because the kernels recover a request as "
+        "row // max_query_len. A ragged segment (spec decode where some request "
+        "carries no draft tokens) has to be routed to the prefill path by the "
+        "attention metadata builder."
+    )
+    return total_q
+
+
 @torch.no_grad()
+def minimax_m3_index_score_decode(
+    idx_q: torch.Tensor,  # [total_q, num_idx_heads, head_dim]
+    index_kv_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    max_seq_len: int,
+    num_kv_heads: int,
+    sm_scale: float,
+    max_query_len: int,
+    index_scorer,
+) -> torch.Tensor:
+    """The FP4 decode scorer alone: the step's fp32 block scores ``[num_kv_heads, total_q,
+    max_block]`` (a view of the scorer workspace; only each row's live blocks are written),
+    for a consumer that selects the top-k itself (aiter ``sparse_pa_nvfp4_decode(index_score=)``).
+    Same scorer call as :func:`minimax_m3_index_topk_decode`."""
+    total_q = _check_uniform_decode(idx_q, num_kv_heads, max_query_len)
+    views, _, score_decode = _fp4_index_ops(index_scorer)
+    if index_scorer.work_map is None:
+        raise ValueError(
+            "the FP4 index decode needs the step's index_scorer "
+            "(a work map and the score workspace)"
+        )
+    score_max_block = index_scorer.max_block
+    if triton.cdiv(max_seq_len, SPARSE_BLOCK_SIZE) > score_max_block:
+        raise ValueError(
+            f"a context of {max_seq_len} tokens is wider than the {score_max_block} "
+            "blocks the index scorer's work map was built at"
+        )
+    _require_packable(score_max_block)
+    # fails if the step outgrows the workspace
+    score_out = index_scorer.scores.logits(
+        num_kv_heads * total_q, score_max_block
+    ).view(num_kv_heads, total_q, score_max_block)
+    k_data, k_scale = views(index_kv_cache)
+    return score_decode(
+        idx_q,
+        k_data,
+        k_scale,
+        block_table,
+        seq_lens,
+        max_query_len,
+        num_kv_heads,
+        sm_scale,
+        score_max_block,
+        work_map=index_scorer.work_map,
+        out=score_out,
+    )
+
+
 def minimax_m3_index_topk_decode(
     idx_q: torch.Tensor,  # [total_q == batch*max_query_len, num_idx_heads, head_dim]
     index_kv_cache: torch.Tensor,  # [num_blocks, 128, head_dim]
@@ -1806,18 +1876,8 @@ def minimax_m3_index_topk_decode(
     (`_aiter_selector_wins`); omitted, the Triton one runs, which derives the
     same bound in registers.
     """
-    total_q, num_idx_heads, _ = idx_q.shape
-    assert (
-        num_idx_heads == num_kv_heads
-    ), "M3 expects num_idx_heads == num_kv_heads (no topk index reduce)"
-    assert total_q % max_query_len == 0, (
-        f"total_q {total_q} not divisible by max_query_len {max_query_len}: the "
-        "decode segment must be uniform, i.e. every request contributes exactly "
-        "max_query_len rows, because the kernels below recover a request as "
-        "row // max_query_len. A ragged segment (spec decode where some request "
-        "carries no draft tokens) has to be routed to the prefill path by the "
-        "attention metadata builder."
-    )
+    total_q = _check_uniform_decode(idx_q, num_kv_heads, max_query_len)
+    num_idx_heads = num_kv_heads
     batch = seq_lens.shape[0]
     max_block = triton.cdiv(max_seq_len, SPARSE_BLOCK_SIZE)
     _require_packable(max_block)
@@ -1835,36 +1895,16 @@ def minimax_m3_index_topk_decode(
     )
 
     if index_scorer is not None:
-        views, _, score_decode = _fp4_index_ops(index_scorer)
-        if index_scorer.work_map is None:
-            raise ValueError(
-                "the FP4 index decode needs the step's index_scorer "
-                "(a work map and the score workspace)"
-            )
-        score_max_block = index_scorer.max_block
-        if max_block > score_max_block:
-            raise ValueError(
-                f"a context of {max_seq_len} tokens is wider than the {score_max_block} "
-                "blocks the index scorer's work map was built at"
-            )
-        _require_packable(score_max_block)
-        # fails if the step outgrows the workspace
-        score_out = index_scorer.scores.logits(
-            num_idx_heads * total_q, score_max_block
-        ).view(num_idx_heads, total_q, score_max_block)
-        k_data, k_scale = views(index_kv_cache)
-        score = score_decode(
+        score = minimax_m3_index_score_decode(
             idx_q,
-            k_data,
-            k_scale,
+            index_kv_cache,
             block_table,
             seq_lens,
-            max_query_len,
+            max_seq_len,
             num_idx_heads,
             sm_scale,
-            score_max_block,
-            work_map=index_scorer.work_map,
-            out=score_out,
+            max_query_len,
+            index_scorer,
         )
     else:
         score = _triton_decode_score(

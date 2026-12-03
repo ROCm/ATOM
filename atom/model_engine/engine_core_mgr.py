@@ -25,6 +25,7 @@ import zmq.asyncio
 from atom.config import Config
 from atom.distributed.kv_events import offset_endpoint
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
 from atom.model_engine.capabilities import WEIGHT_RELOAD_FEATURE, pcp_group_size_of
 from atom.model_engine.collective_rpc import (
     COLLECTIVE_RPC_CMD,
@@ -49,7 +50,10 @@ from atom.model_engine.dp_routing.route import (
     PREFIX_OWNER,
     Route,
 )
-from atom.model_engine.dp_routing.share_cache import ShareCacheRouter
+from atom.model_engine.dp_routing.share_cache import (
+    LOCKSTEP_TIERS,
+    ShareCacheRouter,
+)
 from atom.model_engine.dp_routing.topology import (
     prefix_spread_enabled,
     shared_prefix_routing_enabled,
@@ -309,10 +313,15 @@ class CoreManager:
     # No prefix router, and so no backlog ledger, unless __init__ builds one.
     _prefix_router = None
     _backlog = None
+    # No session moves unless a pool-sharing connector sets a margin.
+    _session_migrate_margin = None
     _bp_offline_batch = False
     _bp_dispatch_paused = False
     _input_send_lock = Lock()
     _dispatch_send_lock = Lock()
+    # `add_request` records the dispatched DP rank on each request
+    # (`Sequence.pd_routed_dp_rank`), which ATOM_PD_EARLY_HANDOFF relies on.
+    reports_dp_rank = True
 
     def _init_shared_state(
         self,
@@ -434,10 +443,16 @@ class CoreManager:
         # Prefix routing, `prefix_spread` (`dp_routing/prefix_spread.py`: keeps
         # a request on the rank holding its prompt's prefix unless that rank
         # has a prefill backlog and another is about to idle) or `share_cache`
-        # (`dp_routing/share_cache.py`: the same index balanced on each rank's
-        # reported prefill backlog, tracked by the ledger). Created only when
+        # (`dp_routing/share_cache.py`: the same index, placing by each rank's
+        # reported prefill backlog, tracked by the ledger, plus the request's
+        # work and in-flight requests, or with --dp-share-cache-lockstep by the
+        # lockstep step time the request adds). Created only when
         # this manager actually routes between eligible DP ranks.
         self._prefix_router = self._build_prefix_router(config)
+        sharing = KVConnectorFactory.pool_sharing(config)
+        self._session_migrate_margin = (
+            sharing.get("session_migrate_margin") if sharing else None
+        )
         # The ledger holds each rank's reported prefill backlog and the charges
         # it does not cover yet (`EngineCoreRequestType.PREFILL_BACKLOG`).
         self._backlog = (
@@ -1077,7 +1092,7 @@ class CoreManager:
                     with self.ctx.socket(zmq.PAIR) as shutdown_sender:
                         shutdown_sender.connect(shutdown_path)
                         shutdown_sender.send(b"")
-                except Exception as e:
+                except (OSError, zmq.ZMQError) as e:
                     logger.debug(f"{self.label}: Error sending shutdown signal: {e}")
 
         for thread in self.output_threads:
@@ -1189,22 +1204,36 @@ class CoreManager:
         logger.debug(
             f"{self.label}: Add request, sequence ids: {[seq.id for seq in seqs]}"
         )
+        hints = None
+        if self.pp_size == 1 and self._routable_engine_count > 1:
+            # A bad rank hint refuses the batch before a callback is registered.
+            hints = self._resolve_and_validate_hints(seqs)
         # Register callbacks before sending to engine core
         for seq in seqs:
             if seq.stream_callback is not None:
                 self._seq_id_to_callback[seq.id] = seq.stream_callback
                 seq.stream_callback = None
-        if self.pp_size > 1:
+        if self.pp_size > 1 or self._routable_engine_count == 1:
             # Pipeline parallel (dp=1): requests enter only at stage 0, which
-            # drives the pipeline downstream.
-            logger.debug(f"{self.label}: Add {len(seqs)} requests to PP head 0")
-            self._send_request(0, _add_frame(seqs))
-        elif self._routable_engine_count == 1:
-            # Single routable engine, send all requests
-            logger.debug(f"{self.label}: Add {len(seqs)} requests to DP rank 0")
-            self._send_request(0, _add_frame(seqs))
+            # drives the pipeline downstream. Else the single routable engine.
+            logger.debug(f"{self.label}: Add {len(seqs)} requests to engine 0")
+            try:
+                self._send_request(0, _add_frame(seqs))
+            except Exception:
+                self._forget_callbacks(seqs)
+                raise
+            # The pipeline is one DP rank; D reaches every stage through
+            # `remote_pp_size` (ATOM_PD_EARLY_HANDOFF).
+            for seq in seqs:
+                seq.pd_routed_dp_rank = 0
         else:
-            self._dispatch_to_dp_ranks(seqs)
+            self._dispatch_to_dp_ranks(seqs, hints)
+
+    def _forget_callbacks(self, seqs) -> None:
+        """Drop the stream callbacks of seqs no engine received: no terminal output
+        would ever retire them."""
+        for seq in seqs:
+            self._seq_id_to_callback.pop(seq.id, None)
 
     def _build_prefix_router(self, config) -> PrefixSpreadRouter | None:
         """The `prefix_spread` or `share_cache` router, or None.
@@ -1238,6 +1267,17 @@ class CoreManager:
                 "and ATOM_FRONTEND_PREFIX_HASH=1 (the frontend prompt hash chain)"
             )
         tier = KVConnectorFactory.offload_tier(config)
+        if not tier.loads:
+            # No offload tier, but a pool the ranks share: a request placed
+            # away from its prefix copies it from another rank's pool instead
+            # of recomputing it.
+            sharing = KVConnectorFactory.pool_sharing(config)
+            if sharing and sharing.get("loads"):
+                from atom.kv_transfer.offload.tier import OffloadTierProfile
+
+                tier = OffloadTierProfile(
+                    loads=True, min_load_tokens=0, load_chunk_tokens=1
+                )
         if strategy == "prefix_spread":
             return PrefixSpreadRouter(
                 envs.ATOM_DP_PREFIX_IDLE_TOKENS, tier, config.max_num_seqs
@@ -1250,7 +1290,16 @@ class CoreManager:
                 f"rank shares and loads from ({', '.join(shared)}, kv_role "
                 f"offload or kv_both); the KV connectors are {names!r}"
             )
-        return ShareCacheRouter(tier, self._dp_lb_req_equiv)
+        if (
+            getattr(config, "dp_share_cache_lockstep", False)
+            and disaggregated_kv_role(config) is None
+            and tier.loading_tiers & LOCKSTEP_TIERS
+        ):
+            # Opt-in: the lockstep costs were fitted on an aggregated engine
+            # (it runs both halves of a request) loading a Mooncake Store. An
+            # offload tier alone is not P/D.
+            return ShareCacheRouter(tier)
+        return ShareCacheRouter(tier, backlog_req_equiv=self._dp_lb_req_equiv)
 
     @property
     def _routable_engine_count(self) -> int:
@@ -1289,7 +1338,9 @@ class CoreManager:
             hints.append(hint)
         return hints
 
-    def _dispatch_to_dp_ranks(self, seqs: list[Sequence]) -> None:
+    def _dispatch_to_dp_ranks(
+        self, seqs: list[Sequence], hints: list[int | None] | None = None
+    ) -> None:
         """Route a batch across DP ranks and send each rank its sub-batch.
 
         Honors an explicit ``data_parallel_rank`` hint; otherwise picks a rank
@@ -1302,7 +1353,8 @@ class CoreManager:
         # whole batch is known good, so a rejected batch never leaks partial
         # load. The resolved hints are reused in the loop below to avoid a second
         # getattr/int pass per seq.
-        hints = self._resolve_and_validate_hints(seqs)
+        if hints is None:
+            hints = self._resolve_and_validate_hints(seqs)
 
         # Backpressure (lazy) dispatch. Only an offline batch (see
         # ``offline_backpressure_batch``) of plain load-balanced seqs: no
@@ -1373,6 +1425,10 @@ class CoreManager:
                         with self._lb_lock:
                             self._backlog.note_sent(dp_rank, rank_seqs, self._seq_load)
                         self._flush_credit_updates()
+                # After the frame is pickled: the rank's own copy never sees it.
+                # ATOM_PD_EARLY_HANDOFF answers the router with this rank.
+                for seq in rank_seqs:
+                    seq.pd_routed_dp_rank = dp_rank
                 batch_prefill_tokens = sum(
                     int(getattr(seq, "num_prompt_tokens", 0) or 0) for seq in rank_seqs
                 )
@@ -1385,9 +1441,10 @@ class CoreManager:
             # already delivered its frames and the engine finished + released
             # those seqs on an output thread, this rollback cannot double-count:
             # whichever release runs first wins, the other is a no-op.
-            if track_load:
-                for dp_rank, rank_seqs in enumerate(dp_seqs):
-                    if rank_seqs and not dispatched[dp_rank]:
+            for dp_rank, rank_seqs in enumerate(dp_seqs):
+                if rank_seqs and not dispatched[dp_rank]:
+                    self._forget_callbacks(rank_seqs)
+                    if track_load:
                         for seq in rank_seqs:
                             self._release_seq(seq.id)
             raise
@@ -1736,6 +1793,10 @@ class CoreManager:
                 )
         elif self._dp_session_affinity_enabled:
             if not isinstance(policy, SessionPolicy):
+                # Moving a session is worth it only where its history moves
+                # along: the ranks share their pools, and a margin was set.
+                margin = self._session_migrate_margin
+                migrate = margin is not None
                 policy = SessionPolicy(
                     self._select_dp_rank_locked,
                     self._select_new_session_rank_locked,
@@ -1743,6 +1804,8 @@ class CoreManager:
                     self._dp_session_prompt_tokens,
                     self._routable_engine_count,
                     self._record_ignored_parent,
+                    rank_reqs=(lambda: self._rank_reqs) if migrate else None,
+                    margin=margin if migrate else 0.1,
                 )
         elif policy is None or type(policy) is not LoadPolicy:
             policy = LoadPolicy(self._select_dp_rank_locked)
@@ -2237,11 +2300,21 @@ class CoreManager:
             if not outer:
                 ctx.sync_id = uuid.uuid4().hex
                 ctx.failure = None
+                ctx.abort_sent = False
             ctx.active = True
             try:
                 yield
             finally:
                 ctx.active = outer
+
+    def claim_weight_sync_abort(self) -> bool:
+        """Return true once for the outer weight-sync session's abort."""
+        with self._weight_sync_lock:
+            ctx = self._weight_sync_context
+            if not getattr(ctx, "active", False) or getattr(ctx, "abort_sent", False):
+                return False
+            ctx.abort_sent = True
+            return True
 
     def _discard_failed_weight_sync(self, failed_cmd: str) -> None:
         """Fence every engine this reaches and drop the failed sync's scratch.
@@ -2611,6 +2684,9 @@ class DisaggCoreManager(CoreManager):
     addresses are established here before spawning and passed through config.
     """
 
+    # Its `add_request` fans out to both halves and records no DP rank.
+    reports_dp_rank = False
+
     def _build_prefix_router(self, config) -> None:
         """The prefill/decode pair fans out requests; neither engine is a DP target."""
 
@@ -2810,7 +2886,11 @@ class DisaggCoreManager(CoreManager):
         # Send decode payload as-is. Decode admits and allocates the blocks
         # (`DecodeScheduler.allocate_waiting`), so it alone gets the chains.
         decode_payload = _add_frame(seqs)
-        self._send_request(1, decode_payload)
+        try:
+            self._send_request(1, decode_payload)
+        except Exception:
+            self._forget_callbacks(seqs)
+            raise
 
         # For prefill: limit each sequence to 1 output token.  Prefill discards
         # all sampled tokens (postprocess is a no-op), but setting max_tokens=1
@@ -2836,5 +2916,5 @@ class DisaggCoreManager(CoreManager):
             try:
                 self._cu_shm.close()
                 self._cu_shm.unlink()
-            except Exception:
-                pass
+            except (BufferError, FileNotFoundError, OSError) as error:
+                logger.debug("Could not release CU shared memory: %s", error)
