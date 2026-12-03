@@ -2,7 +2,7 @@
 //! turn `TokenHandle<TokenChunk>` into an HTTP `Response`. Built by the
 //! `prepare_chat` / `prepare_generate` helpers alongside `GenerationPayload`.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use http::HeaderMap;
 
@@ -48,6 +48,9 @@ pub struct ResponseContext {
     /// `<think>`, or a model's own when its prompt is rendered outside the
     /// router (Kimi-K3's `<|open|>think<|sep|>` / `<|open|>response<|sep|>`).
     pub prompt_opener: Option<String>,
+    /// When preparing the request began, on every route: TTFT and `e2e_latency` count
+    /// from here, for every backend.
+    pub started: Instant,
 }
 
 /// The opener a `<think>` template's generation prompt can end on.

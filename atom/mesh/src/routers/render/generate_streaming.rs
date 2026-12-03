@@ -32,6 +32,7 @@ use crate::{
 
 pub(crate) struct GenerateStreamConfig {
     pub backend_label: &'static str,
+    pub started: Instant,
 }
 
 pub fn process(stream: TokenHandle, ctx: ResponseContext, backend_label: &'static str) -> Response {
@@ -43,7 +44,10 @@ pub fn process(stream: TokenHandle, ctx: ResponseContext, backend_label: &'stati
     };
 
     let (tx, rx) = mpsc::unbounded_channel::<Result<Bytes, io::Error>>();
-    let cfg = GenerateStreamConfig { backend_label };
+    let cfg = GenerateStreamConfig {
+        backend_label,
+        started: ctx.started,
+    };
     let stop_decoder = ctx.stop_decoder;
     let request_id = ctx.request_id.clone();
     let return_logprob = generate_request.return_logprob.unwrap_or(false);
@@ -86,7 +90,7 @@ async fn run_generate_stream(
     cfg: GenerateStreamConfig,
     tx: &UnboundedSender<Result<Bytes, io::Error>>,
 ) -> Result<(), String> {
-    let start_time = Instant::now();
+    let start_time = cfg.started;
     let mut first_token_time: Option<Instant> = None;
 
     let mut accumulated_text = String::new();
