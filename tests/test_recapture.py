@@ -559,13 +559,13 @@ def test_the_draft_warmup_votes_only_during_a_recapture(model_runner, monkeypatc
     monkeypatch.setattr(drafter, "group_agree", no_vote)
     boot, warmed = _drafter(model_runner, None)
     with pytest.raises(KeyError, match="no context"):
-        drafter.Drafter.warmup_draft_graphs(boot, _no_context, None)
+        drafter.Drafter._warmup_draft_graphs(boot, _no_context, None)
     assert warmed == [] and boot.runner.capture_failure is None
 
     world = _World()
     monkeypatch.setattr(drafter, "group_agree", world.group_agree)
     recapture, warmed = _drafter(model_runner, world.group)
-    drafter.Drafter.warmup_draft_graphs(recapture, _no_context, None)  # not raised
+    drafter.Drafter._warmup_draft_graphs(recapture, _no_context, None)  # not raised
     assert warmed == [] and isinstance(recapture.runner.capture_failure, KeyError)
     assert world.agree == [
         False
