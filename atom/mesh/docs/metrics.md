@@ -109,6 +109,7 @@ Defaults are the CLI defaults.
 | | `no_tree` | No tree for the model and pool: a random healthy worker. | |
 | | `kv_affinity` | With `--kv-events`: the worker whose device cache holds the largest share of the prompt, above the threshold, then the least loaded. | ratio |
 | | `kv_shared` | The same, where that worker's share counts what its engine will copy in from the device pools of its share group, at `--kv-share-weight` per token (0 by default, so the branch appears only once the flag is set). | ratio |
+| | `kv_host` | The same, where that worker's share counts what its engine will restore from its own host memory, at `--kv-host-weight` per token (0 by default), and nothing copied in from a share group. | ratio |
 | `prefix_hash` | `ring_hit` | The hash ring owner of the first `--prefix-token-count` (256) tokens, when its load is at most `--prefix-hash-load-factor` (1.25) times the average load including this request. | |
 | | `load_balance_walk` | The owner is over that bound: the least-loaded worker within it, or the owner if none is. | |
 | | `fallback_least_load` | No ring, or the owner is not healthy: the least-loaded worker. | |
@@ -238,8 +239,9 @@ match ratio only when it picked the worker holding the best match, which covers
 every `affinity` decision and any `relocate` that happened to pick it. With
 `--kv-events`, its `kv_affinity` decisions estimate the selection from the KV
 event index, short of the block of the prompt's last token, which the engine
-always computes. `kv_shared` decisions add what the engine will copy in from
-the device pools of its share group, which it reports cached as well. With
+always computes. `kv_host` decisions add what the engine will restore from its
+own host memory, and `kv_shared` decisions what it will copy in from the device
+pools of its share group as well; the engine reports both cached. With
 `--kv-storage-weight`, they add what the engine will load from the Mooncake
 Store the worker reads, by ATOM's load rule. When that store does not answer,
 the match rate leaves the store out and the decision has no estimate. The
@@ -255,8 +257,9 @@ while the engine counts tokens in blocks, and the tree does not see engine
 eviction, chat templates or KV offload. `kv_affinity` counts tokens: the
 blocks the index matches, short of the last token's block, and with
 `--kv-storage-weight` what the engine will load from the store, over the
-prompt's tokens; `kv_shared` also counts what the engine will copy in from its
-share group. It differs where the index is not the engine's cache at that
+prompt's tokens; `kv_host` also counts what the engine will restore from its
+host memory, and `kv_shared` what it will copy in from its share group. It
+differs where the index is not the engine's cache at that
 moment: batches not applied yet, blocks evicted since, and predictions for a
 worker without exact events. A positive error means the router overestimated; a
 negative one means the engine reused more than predicted.

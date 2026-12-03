@@ -1,5 +1,6 @@
 //! The tiers a worker's engine takes a prompt's KV from, with `--kv-events`, nearest
-//! first: its device cache, the device pools of its share group, and the store it reads.
+//! first: its device cache, its own host memory, the device pools of its share group, and
+//! the store it reads.
 //! What the router knows of a prompt at one worker is one `TieredHit`, what a token of
 //! each tier counts for is one `TierWeights`, in the policy's config, and
 //! `effective_cached` is the one score of the two that the policies route by. Another
@@ -12,6 +13,9 @@
 pub(crate) struct TieredHit {
     /// The tokens the worker's device cache holds.
     pub device: u32,
+    /// The tokens its engine will restore from its own host memory, where it keeps blocks
+    /// its device cache let go of.
+    pub host: u32,
     /// The tokens its engine will copy in from the device pools of its share group.
     pub shared: u32,
     /// The tokens its engine will load from the store it reads; None when that store was
@@ -20,10 +24,11 @@ pub(crate) struct TieredHit {
 }
 
 impl TieredHit {
-    /// What the worker's device cache will hold once its engine has copied in what its
-    /// share group holds: what the store it reads adds to.
+    /// What the worker's device cache will hold once its engine has restored what its
+    /// host memory holds and copied in what its share group holds: what the store it reads
+    /// adds to.
     pub(crate) fn on_device(&self) -> u32 {
-        self.device + self.shared
+        self.device + self.host + self.shared
     }
 
     /// What the worker's engine will report cached, every tier's tokens; None when the
@@ -37,6 +42,8 @@ impl TieredHit {
 /// against one its device cache holds, which counts 1. A tier that counts 0 is not asked.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TierWeights {
+    /// A token the engine will restore from its own host memory: `--kv-host-weight`.
+    pub host: f64,
     /// A token the engine will copy in from the device pools of its share group:
     /// `--kv-share-weight`.
     pub shared: f64,
@@ -47,6 +54,7 @@ pub struct TierWeights {
 impl Default for TierWeights {
     fn default() -> Self {
         Self {
+            host: 0.0,
             shared: 0.0,
             stored: 0.0,
         }
@@ -58,6 +66,7 @@ impl Default for TierWeights {
 /// is the match rate `cache_aware` holds against `cache_threshold`.
 pub(crate) fn effective_cached(hit: &TieredHit, weights: &TierWeights) -> f64 {
     f64::from(hit.device)
+        + weights.host * f64::from(hit.host)
         + weights.shared * f64::from(hit.shared)
         + weights.stored * f64::from(hit.stored.unwrap_or(0))
 }
@@ -108,15 +117,21 @@ mod tests {
         assert_eq!(
             TierWeights::default(),
             TierWeights {
+                host: 0.0,
                 shared: weights[0].0,
                 stored: weights[0].1
             }
         );
         for (shared, stored) in weights {
-            let tier_weights = TierWeights { shared, stored };
+            let tier_weights = TierWeights {
+                host: 0.0,
+                shared,
+                stored,
+            };
             for (device, held, cached) in hits {
                 let hit = TieredHit {
                     device,
+                    host: 0,
                     shared: held - device,
                     stored: cached.map(|cached| cached - held),
                 };
@@ -130,15 +145,38 @@ mod tests {
         // 20 on the device, 60 copied in at 0.9 each, and 16 loaded at nothing.
         let hit = TieredHit {
             device: 20,
+            host: 0,
             shared: 60,
             stored: Some(16),
         };
         let weights = TierWeights {
+            host: 0.0,
             shared: 0.9,
             stored: 0.0,
         };
         assert_eq!(effective_cached(&hit, &weights), 74.0);
         // By default neither lower tier counts.
+        assert_eq!(effective_cached(&hit, &TierWeights::default()), 20.0);
+    }
+
+    /// A token the engine will restore from its own host memory counts at the host weight,
+    /// and is on the device before its share group and its store add to it.
+    #[test]
+    fn host_tokens_count_at_the_host_weight() {
+        let hit = TieredHit {
+            device: 20,
+            host: 40,
+            shared: 20,
+            stored: Some(16),
+        };
+        assert_eq!((hit.on_device(), hit.cached()), (80, Some(96)));
+        let weights = TierWeights {
+            host: 0.5,
+            shared: 0.25,
+            stored: 0.0,
+        };
+        assert_eq!(effective_cached(&hit, &weights), 45.0);
+        // By default the tier counts for nothing.
         assert_eq!(effective_cached(&hit, &TierWeights::default()), 20.0);
     }
 }

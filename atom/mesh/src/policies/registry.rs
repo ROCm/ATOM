@@ -701,6 +701,7 @@ mod tests {
         };
         let registry = PolicyRegistry::for_router(&config);
         let want = TierWeights {
+            host: 0.0,
             shared: 0.5,
             stored: 0.25,
         };
@@ -730,6 +731,7 @@ mod tests {
         ) -> Vec<Option<TieredHit>> {
             let all = TieredHit {
                 device: tokens.len() as u32,
+                host: 0,
                 shared: 0,
                 stored: Some(0),
             };

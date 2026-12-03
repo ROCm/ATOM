@@ -22,6 +22,7 @@ use crate::{
 /// The policy counts what a worker's device cache holds by its own KV events: the tiers
 /// below it count for nothing, so the index leaves them out of its walk.
 const DEVICE_ONLY: TierWeights = TierWeights {
+    host: 0.0,
     shared: 0.0,
     stored: 0.0,
 };
@@ -494,6 +495,7 @@ mod tests {
             let hit = |w: &Arc<dyn Worker>| self.hits.iter().find(|(url, _)| *url == w.url());
             let on_device = |&(_, device): &(&str, u32)| TieredHit {
                 device,
+                host: 0,
                 shared: 0,
                 stored: Some(0),
             };

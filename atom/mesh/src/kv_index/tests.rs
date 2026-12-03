@@ -13,7 +13,7 @@ use xxhash_rust::xxh3::xxh3_64_with_seed;
 use super::{
     hash,
     index::{HolderTable, Op, PrefixIndex},
-    match_groups, match_lanes, HolderId, Lane, Partition, PrefixHash,
+    match_groups, match_lanes, Holder, HolderId, Lane, Partition, PrefixHash,
 };
 use crate::kv_events::{
     model::{DropReason, EngineHash, KvEvent, StoredBlock},
@@ -299,22 +299,22 @@ async fn the_writer_applies_batches_and_frees_released_lanes() {
     let seq: Vec<u32> = (0..10).collect();
     let lanes: Vec<_> = holders[..2].iter().map(|h| Some(h.lane())).collect();
     holders[0]
-        .write(false, vec![stored(0, &seq, 0..2, 4)], vec![])
+        .write(false, vec![stored(0, &seq, 0..2, 4)], vec![], vec![])
         .await;
     holders[1]
-        .write(false, vec![stored(1, &seq, 0..1, 4)], vec![])
+        .write(false, vec![stored(1, &seq, 0..1, 4)], vec![], vec![])
         .await;
     settles(match_holders, &seq, &lanes, &[Some(8), Some(4)]).await;
     assert_eq!(status.lock().indexed_blocks, Some(1));
     holders[0]
-        .write(true, vec![stored(0, &seq, 0..1, 4)], vec![])
+        .write(true, vec![stored(0, &seq, 0..1, 4)], vec![], vec![])
         .await;
     settles(match_holders, &seq, &lanes, &[Some(4), Some(4)]).await;
     let first = KvEvent::Removed {
         hashes: vec![engine_hash(0, &seq[..4])],
     };
     holders[0]
-        .write(false, vec![first, stored(0, &seq, 1..2, 4)], vec![])
+        .write(false, vec![first, stored(0, &seq, 1..2, 4)], vec![], vec![])
         .await;
     settles(match_holders, &seq, &lanes, &[Some(0), Some(4)]).await;
     let dropped = BTreeMap::from([(DropReason::UnknownParent, 1)]);
@@ -362,39 +362,44 @@ async fn a_shared_lane_holds_what_the_rank_shares_and_holds() {
     };
     // Of its three blocks, the rank shares the first two, and one it does not hold.
     let stores = vec![shared(hashes(0..2)), shared(vec![EngineHash(7)])];
-    (holder.write(false, vec![stored(0, &seq, 0..3, 4)], stores)).await;
+    (holder.write(false, vec![stored(0, &seq, 0..3, 4)], stores, vec![])).await;
     let lanes = [holder.shared_lane()];
     assert!(lanes[0].is_some());
     settles(match_holders, &seq, &lanes, &[Some(8)]).await;
-    holder.write(false, vec![], vec![removed(1..2)]).await;
+    holder
+        .write(false, vec![], vec![removed(1..2)], vec![])
+        .await;
     settles(match_holders, &seq, &lanes, &[Some(4)]).await;
     let dropped = BTreeMap::from([(DropReason::UnknownParent, 1)]);
     assert_eq!(status.lock().dropped_events, dropped);
-    holder.write(false, vec![removed(0..1)], vec![]).await;
+    holder
+        .write(false, vec![removed(0..1)], vec![], vec![])
+        .await;
     until(|| status.lock().shared_blocks == Some(0)).await;
     holder
-        .write(false, vec![], vec![shared(hashes(1..3))])
+        .write(false, vec![], vec![shared(hashes(1..3))], vec![])
         .await;
     (holder.write(
         false,
         vec![stored(0, &seq, 0..1, 4)],
         vec![shared(hashes(0..1))],
+        vec![],
     ))
     .await;
     settles(match_holders, &seq, &lanes, &[Some(12)]).await;
     holder
-        .write(true, vec![stored(0, &seq, 0..3, 4)], vec![])
+        .write(true, vec![stored(0, &seq, 0..3, 4)], vec![], vec![])
         .await;
     settles(match_holders, &seq, &lanes, &[Some(0)]).await;
     assert_eq!(match_holders(&seq, &[Some(holder.lane())]), [Some(12)]);
     // Shared again, the tier removes a block and is cleared in one batch: its lane holds
     // none of the three blocks, the rank's own all of them.
     holder
-        .write(false, vec![], vec![shared(hashes(0..3))])
+        .write(false, vec![], vec![shared(hashes(0..3))], vec![])
         .await;
     settles(match_holders, &seq, &lanes, &[Some(12)]).await;
     holder
-        .write(false, vec![], vec![removed(2..3), KvEvent::Cleared])
+        .write(false, vec![], vec![removed(2..3), KvEvent::Cleared], vec![])
         .await;
     settles(match_holders, &seq, &lanes, &[Some(0)]).await;
     until(|| status.lock().shared_blocks == Some(0)).await;
@@ -403,7 +408,9 @@ async fn a_shared_lane_holds_what_the_rank_shares_and_holds() {
     let other = Arc::new(Mutex::new(SourceStatus::default()));
     let unshared = partition.hold(other.clone()).unwrap();
     assert!(unshared.shared_lane().is_none());
-    unshared.write(false, vec![], vec![removed(0..1)]).await;
+    unshared
+        .write(false, vec![], vec![removed(0..1)], vec![])
+        .await;
     let dropped = BTreeMap::from([(DropReason::Tier, 1)]);
     until(|| other.lock().dropped_events == dropped).await;
 }
@@ -429,20 +436,151 @@ async fn a_sharing_rank_takes_its_second_lane_with_its_first_shared_event() {
         }],
     };
     // All 64 lanes are taken: the tier of a rank that reports it now is dropped.
-    holders[0].write(false, vec![], vec![shared()]).await;
+    holders[0]
+        .write(false, vec![], vec![shared()], vec![])
+        .await;
     assert!(holders[0].shared_lane().is_none());
     let dropped = BTreeMap::from([(DropReason::Tier, 1)]);
     until(|| status.lock().dropped_events == dropped).await;
     // With a lane given back, the next rank to report the tier takes it.
     drop(holders.pop());
     for _ in 0..200 {
-        holders[1].write(false, vec![], vec![shared()]).await;
+        holders[1]
+            .write(false, vec![], vec![shared()], vec![])
+            .await;
         if holders[1].shared_lane().is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(holders[1].shared_lane().is_some());
+    assert!(partition.hold(status.clone()).is_none());
+}
+
+/// What a rank's device cache and its host memory hold of `tokens` between them: its
+/// lane and its host lane walked as one group.
+fn with_host(tokens: &[u32], holder: &Holder) -> u32 {
+    match_groups(tokens, &[vec![holder.lane(), holder.host_lane().unwrap()]])[0]
+}
+
+/// A rank's host lane holds the blocks its host tier stores: placed where its device tier
+/// holds them, or held them until that batch, or chained from their tokens to a parent
+/// either tier holds. The device tier's removals leave them there; the host tier's
+/// removal and clear, and the rank's reset, take them out.
+#[tokio::test]
+async fn a_host_lane_holds_what_the_rank_keeps_in_its_host_memory() {
+    let ttl = Duration::from_secs(120);
+    let partition = Partition::start(4, ttl, &tokio::runtime::Handle::current());
+    let status = Arc::new(Mutex::new(SourceStatus::default()));
+    let holder = partition.hold(status.clone()).unwrap();
+    // The lane is taken with the first event of the host tier.
+    assert!(holder.host_lane().is_none());
+    let seq: Vec<u32> = (0..17).collect();
+    let hash = |block: usize| engine_hash(0, &seq[..(block + 1) * 4]);
+    // By hash alone, as an engine names a block whose tokens it no longer has.
+    let named = |block: usize| KvEvent::Stored {
+        parent: None,
+        blocks: vec![StoredBlock {
+            hash: hash(block),
+            tokens: Arc::from([]),
+        }],
+    };
+    let removed = |block: usize| KvEvent::Removed {
+        hashes: vec![hash(block)],
+    };
+    let device = [Some(holder.lane())];
+    let hosted = |blocks: u64| {
+        let status = status.clone();
+        async move { until(|| status.lock().host_blocks == Some(blocks)).await }
+    };
+    (holder.write(false, vec![stored(0, &seq, 0..3, 4)], vec![], vec![])).await;
+    settles(match_holders, &seq, &device, &[Some(12)]).await;
+    // The device cache lets go of its third block and the host memory takes it, in one
+    // batch: the block is placed where the device held it.
+    (holder.write(false, vec![removed(2)], vec![], vec![named(2)])).await;
+    hosted(1).await;
+    assert_eq!(match_holders(&seq, &device), [Some(8)]);
+    assert_eq!(with_host(&seq, &holder), 12);
+    // A block the device tier never reported, with its tokens: chained to its parent,
+    // which the host memory holds.
+    (holder.write(false, vec![], vec![], vec![stored(0, &seq, 3..4, 4)])).await;
+    hosted(2).await;
+    assert_eq!(with_host(&seq, &holder), 16);
+    // One by hash alone that neither tier held, and one whose parent neither holds.
+    let orphan = KvEvent::Stored {
+        parent: Some(EngineHash(7)),
+        blocks: vec![StoredBlock {
+            hash: EngineHash(8),
+            tokens: seq[..4].into(),
+        }],
+    };
+    let unknown = KvEvent::Stored {
+        parent: None,
+        blocks: vec![StoredBlock {
+            hash: EngineHash(9),
+            tokens: Arc::from([]),
+        }],
+    };
+    (holder.write(false, vec![], vec![], vec![orphan, unknown])).await;
+    let dropped = BTreeMap::from([(DropReason::UnknownParent, 2)]);
+    until(|| status.lock().dropped_events == dropped).await;
+    assert_eq!(status.lock().host_blocks, Some(2));
+    // The device cache lets go of the rest: a prefix is held from its first block on,
+    // and the host memory holds only its last two.
+    (holder.write(false, vec![removed(0), removed(1)], vec![], vec![])).await;
+    settles(match_holders, &seq, &device, &[Some(0)]).await;
+    assert_eq!(with_host(&seq, &holder), 0);
+    (holder.write(false, vec![stored(0, &seq, 0..2, 4)], vec![], vec![])).await;
+    settles(match_holders, &seq, &device, &[Some(8)]).await;
+    assert_eq!(with_host(&seq, &holder), 16);
+    // The host memory lets go of a block, then of all.
+    (holder.write(false, vec![], vec![], vec![removed(3)])).await;
+    hosted(1).await;
+    assert_eq!(with_host(&seq, &holder), 12);
+    (holder.write(false, vec![], vec![], vec![KvEvent::Cleared])).await;
+    hosted(0).await;
+    assert_eq!(with_host(&seq, &holder), 8);
+    // A reset clears the lane with the rank's own.
+    (holder.write(false, vec![], vec![], vec![named(1)])).await;
+    hosted(1).await;
+    (holder.write(true, vec![], vec![], vec![])).await;
+    hosted(0).await;
+    assert_eq!(match_holders(&seq, &device), [Some(0)]);
+}
+
+/// A rank takes its host lane with the first event of its host tier: one that then finds
+/// no lane left keeps its own and drops the tier.
+#[tokio::test]
+async fn a_rank_takes_its_host_lane_with_its_first_host_event() {
+    let ttl = Duration::from_secs(120);
+    let partition = Partition::start(4, ttl, &tokio::runtime::Handle::current());
+    let status = Arc::new(Mutex::new(SourceStatus::default()));
+    let mut holders: Vec<_> = (0..64)
+        .map(|_| partition.hold(status.clone()).unwrap())
+        .collect();
+    let hosted = || KvEvent::Stored {
+        parent: None,
+        blocks: vec![StoredBlock {
+            hash: EngineHash(7),
+            tokens: Arc::from([1, 2, 3, 4]),
+        }],
+    };
+    (holders[0].write(false, vec![], vec![], vec![hosted()])).await;
+    assert!(holders[0].host_lane().is_none());
+    let dropped = BTreeMap::from([(DropReason::Tier, 1)]);
+    until(|| status.lock().dropped_events == dropped).await;
+    assert_eq!(status.lock().host_blocks, None);
+    // With a lane given back, the next rank to report the tier takes it.
+    drop(holders.pop());
+    for _ in 0..200 {
+        (holders[1].write(false, vec![], vec![], vec![hosted()])).await;
+        if holders[1].host_lane().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(holders[1].host_lane().is_some());
+    until(|| status.lock().host_blocks == Some(1)).await;
     assert!(partition.hold(status.clone()).is_none());
 }
 

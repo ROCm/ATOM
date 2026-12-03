@@ -1,5 +1,7 @@
 //! A partition of the index: the ranks of one model, pool and block size, each on a lane,
-//! and the writer thread that alone applies their admitted batches, in order. The prompts
+//! and the writer thread that alone applies their admitted batches, in order. A rank that
+//! reports blocks it shares in part, or blocks it keeps in its host memory, has a lane
+//! more for each. The prompts
 //! routed to each worker are predictions on lanes of a second index, kept apart from the
 //! events. A predicted block matches until the first sweep after a TTL from its last
 //! routing, so for up to TTL + TTL/8.
@@ -27,7 +29,7 @@ use super::{
     HolderId, PrefixHash,
 };
 use crate::kv_events::{
-    model::{DropReason, KvEvent},
+    model::{DropReason, EngineHash, KvEvent},
     SourceStatus,
 };
 
@@ -62,13 +64,16 @@ pub(crate) struct Partition {
 
 enum Write {
     /// A rank's admitted batch; `reset` clears what the rank held first. The events of its
-    /// shared tier go to its `shared` lane, if it has one.
+    /// shared tier go to its `shared` lane and those of its host tier to its `host` lane,
+    /// if it has them.
     Batch {
         holder: HolderId,
         shared: Option<HolderId>,
+        host: Option<HolderId>,
         reset: bool,
         events: Vec<KvEvent>,
         shared_events: Vec<KvEvent>,
+        host_events: Vec<KvEvent>,
         status: Arc<Mutex<SourceStatus>>,
     },
     /// The rank is no longer followed: its blocks leave the index and its lane is free.
@@ -119,7 +124,9 @@ impl Partition {
             id,
             shares_part: false,
             shared: OnceLock::new(),
+            host: OnceLock::new(),
             crowded: AtomicBool::new(false),
+            host_crowded: AtomicBool::new(false),
             partition: self.clone(),
             status,
         })
@@ -160,8 +167,13 @@ pub(crate) struct Holder {
     /// shared tier: a rank whose engine never reports the tier costs its partition one
     /// lane, not two.
     shared: OnceLock<HolderId>,
+    /// The lane of the blocks the rank keeps in its host memory, taken with the first
+    /// event of its host tier.
+    host: OnceLock<HolderId>,
     /// The shared lane was wanted and all 64 were taken, which warns once.
     crowded: AtomicBool,
+    /// The same, of the host lane.
+    host_crowded: AtomicBool,
     partition: Arc<Partition>,
     status: Arc<Mutex<SourceStatus>>,
 }
@@ -184,36 +196,69 @@ impl Holder {
         Some((self.partition.clone(), *self.shared.get()?))
     }
 
+    /// The lane of the blocks the rank keeps in its host memory; None until it has
+    /// reported one, and when all 64 lanes were taken by then.
+    pub(crate) fn host_lane(&self) -> Option<Lane> {
+        Some((self.partition.clone(), *self.host.get()?))
+    }
+
     /// Takes the shared lane for the first batch that carries the shared tier.
     fn shared_for(&self, shared: &[KvEvent]) -> Option<HolderId> {
-        if !self.shares_part || shared.is_empty() || self.shared.get().is_some() {
-            return self.shared.get().copied();
+        let wanted = self.shares_part && !shared.is_empty();
+        let what = "what a rank shares with its share group";
+        self.lane_for(&self.shared, wanted, &self.crowded, what)
+    }
+
+    /// Takes the host lane for the first batch that carries the host tier.
+    fn host_for(&self, host: &[KvEvent]) -> Option<HolderId> {
+        let what = "what a rank keeps in its host memory";
+        self.lane_for(&self.host, !host.is_empty(), &self.host_crowded, what)
+    }
+
+    /// The lane in `slot`, taken now if `wanted` and not taken yet. With all 64 taken it
+    /// stays None, which warns once that `what` is not indexed.
+    fn lane_for(
+        &self,
+        slot: &OnceLock<HolderId>,
+        wanted: bool,
+        crowded: &AtomicBool,
+        what: &str,
+    ) -> Option<HolderId> {
+        if !wanted || slot.get().is_some() {
+            return slot.get().copied();
         }
         match take(&self.partition.lanes) {
             Some(id) => {
-                if self.shared.set(id).is_err() {
+                if slot.set(id).is_err() {
                     let partition = &self.partition;
                     release(&partition.runtime, &partition.writes, Write::Release(id));
                 }
             }
-            None if !self.crowded.swap(true, Ordering::Relaxed) => warn!(
-                "Not indexing what a rank shares with its share group: \
-                 the 64 lanes of its model and pool are taken"
-            ),
+            None if !crowded.swap(true, Ordering::Relaxed) => {
+                warn!("Not indexing {what}: the 64 lanes of its model and pool are taken");
+            }
             None => {}
         }
-        self.shared.get().copied()
+        slot.get().copied()
     }
 
     /// Queues an admitted batch, waiting while the writer is behind: `events` of the rank's
-    /// device tier and `shared` of its shared tier.
-    pub(crate) async fn write(&self, reset: bool, events: Vec<KvEvent>, shared: Vec<KvEvent>) {
+    /// device tier, `shared` of its shared tier and `host` of its host tier.
+    pub(crate) async fn write(
+        &self,
+        reset: bool,
+        events: Vec<KvEvent>,
+        shared: Vec<KvEvent>,
+        host: Vec<KvEvent>,
+    ) {
         let batch = Write::Batch {
             holder: self.id,
             shared: self.shared_for(&shared),
+            host: self.host_for(&host),
             reset,
             events,
             shared_events: shared,
+            host_events: host,
             status: self.status.clone(),
         };
         // The writer runs as long as the partition does.
@@ -226,7 +271,8 @@ impl Holder {
 impl Drop for Holder {
     fn drop(&mut self) {
         let partition = &self.partition;
-        for id in std::iter::once(self.id).chain(self.shared.get().copied()) {
+        let lanes = [self.shared.get(), self.host.get()];
+        for id in std::iter::once(self.id).chain(lanes.into_iter().flatten().copied()) {
             release(&partition.runtime, &partition.writes, Write::Release(id));
         }
     }
@@ -340,15 +386,30 @@ async fn write(
             Write::Batch {
                 holder,
                 shared,
+                host,
                 reset,
                 events,
                 shared_events,
+                host_events,
                 status,
             } => {
                 let table = tables.entry(holder).or_default();
                 if reset {
                     table.clear(&mut ops);
                 }
+                // Where the device tier held the blocks this batch removes from it: its
+                // host tier may take them over in the same batch.
+                let gone: HashMap<EngineHash, PrefixHash> = match (host, host_events.is_empty()) {
+                    (Some(_), false) => (events.iter())
+                        .filter_map(|event| match event {
+                            KvEvent::Removed { hashes } => Some(hashes),
+                            _ => None,
+                        })
+                        .flatten()
+                        .filter_map(|hash| Some((*hash, *table.prefixes.get(hash)?)))
+                        .collect(),
+                    _ => HashMap::new(),
+                };
                 let mut dropped: Vec<_> = events
                     .iter()
                     .filter_map(|event| table.apply(event, &mut ops).err())
@@ -373,11 +434,33 @@ async fn write(
                         None
                     }
                 };
+                let host_blocks = match host {
+                    Some(lane) => {
+                        let mut hosted = tables.remove(&lane).unwrap_or_default();
+                        if reset {
+                            hosted.clear(&mut ops);
+                        }
+                        let rank = &tables[&holder];
+                        dropped.extend(hosted.host(rank, &gone, &host_events, &mut ops));
+                        partition.index.apply(lane, &mut ops);
+                        let blocks = hosted.len() as u64;
+                        tables.insert(lane, hosted);
+                        Some(blocks)
+                    }
+                    None => {
+                        dropped.extend(host_events.iter().map(|_| DropReason::Tier));
+                        None
+                    }
+                };
                 let mut status = status.lock();
                 status.indexed_blocks = Some(indexed);
                 // Without a shared lane the count stays what attach gave the rank.
                 if shared_blocks.is_some() {
                     status.shared_blocks = shared_blocks;
+                }
+                // Null until the rank reports its host tier.
+                if host_blocks.is_some() {
+                    status.host_blocks = host_blocks;
                 }
                 for reason in dropped {
                     *status.dropped_events.entry(reason).or_default() += 1;

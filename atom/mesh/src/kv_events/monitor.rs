@@ -5,9 +5,9 @@
 //! Admitted batches go to the writer of the rank's index partition, which has a thread of
 //! its own. What each stream carried is what `/kv_events/sources` shows. A registered
 //! worker without exact events is also predicted to hold the prompts routed to it. Of each
-//! worker the index tells the policies what its device cache holds and what its engine
-//! will copy in from the pools of its share group. What either counts for, and the stores
-//! the workers read, are the policies'.
+//! worker the index tells the policies what its device cache holds, what its engine will
+//! restore from its own host memory and what it will copy in from the pools of its share
+//! group. What each counts for, and the stores the workers read, are the policies'.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -117,6 +117,13 @@ impl Subscription {
         Some((holder.lane(), self.status.lock().trust == Trust::Exact))
     }
 
+    /// The rank's lane and that of the blocks it keeps in its host memory, while its stream
+    /// is followed and once it has reported its host tier.
+    fn hosted(&self) -> Option<[Lane; 2]> {
+        let (lane, _) = self.events()?;
+        Some([lane, self.holder.as_ref()?.host_lane()?])
+    }
+
     /// The rank's share group, its lane and the lane of the blocks its group copies from it,
     /// while its stream is followed: its own lane unless it keeps some blocks private, and
     /// then the lane of those it has reported shared, None while it has reported none.
@@ -174,6 +181,9 @@ pub struct SourceStatus {
     /// Those its share group copies from, where it keeps some private; null unless it has
     /// a lane for them.
     pub shared_blocks: Option<u64>,
+    /// The blocks the rank keeps in its host memory, in the router's index; null until it
+    /// reports its host tier, and when its partition had no lane left for them.
+    pub host_blocks: Option<u64>,
 }
 
 impl KvEventMonitor {
@@ -232,7 +242,8 @@ impl KvEventMonitor {
                 model_id,
                 pool,
                 "Not indexing the rank's KV events: the 64 lanes of its model and pool are taken \
-                 (one a rank, and one more for a rank that reports blocks it shares in part)"
+                 (one a rank, and one more for a rank that reports blocks it shares in part, \
+                 or blocks it keeps in its host memory)"
             ),
         }
         let task = self
@@ -323,22 +334,30 @@ impl PrefixMatchProvider for KvEventMonitor {
         weights: &TierWeights,
     ) -> Vec<Option<TieredHit>> {
         let device = self.match_workers(tokens, workers);
-        // Share groups that count for nothing are left out of the walk.
-        let held = if weights.shared > 0.0 {
-            self.shared_tokens(tokens, workers, &device)
+        // A tier that counts for nothing is left out of the walk.
+        let own = if weights.host > 0.0 {
+            self.host_tokens(tokens, workers, &device)
         } else {
             None
         };
-        let held = held.as_deref().unwrap_or(&device);
-        let hit = |(device, held): (&Option<u32>, &Option<u32>)| {
-            let (device, held) = ((*device)?, (*held)?);
-            Some(TieredHit {
-                device,
-                shared: held.saturating_sub(device),
-                stored: Some(0),
-            })
+        let own = own.as_deref().unwrap_or(&device);
+        let held = if weights.shared > 0.0 {
+            self.shared_tokens(tokens, workers, own)
+        } else {
+            None
         };
-        device.iter().zip(held).map(hit).collect()
+        let held = held.as_deref().unwrap_or(own);
+        (device.iter().zip(own).zip(held))
+            .map(|((device, own), held)| {
+                let (device, own, held) = ((*device)?, (*own)?, (*held)?);
+                Some(TieredHit {
+                    device,
+                    host: own.saturating_sub(device),
+                    shared: held.saturating_sub(own),
+                    stored: Some(0),
+                })
+            })
+            .collect()
     }
 
     fn on_routed(&self, tokens: &[u32], worker: &dyn Worker) {
@@ -377,6 +396,34 @@ impl PrefixMatchProvider for KvEventMonitor {
 }
 
 impl KvEventMonitor {
+    /// The tokens of `tokens` each worker's device cache will hold, in the order of
+    /// `workers`, once its engine has restored what its own host memory holds: what
+    /// `device` says, or more where the worker's rank keeps the blocks that follow, or all
+    /// of them, in its host tier. None where no worker has reported one, and `device`
+    /// stands.
+    fn host_tokens(
+        &self,
+        tokens: &[u32],
+        workers: &[Arc<dyn Worker>],
+        device: &[Option<u32>],
+    ) -> Option<Vec<Option<u32>>> {
+        let (asked, lanes): (Vec<usize>, Vec<Vec<Lane>>) = (workers.iter().enumerate())
+            .filter_map(|(i, worker)| {
+                let lanes = self.subscriptions.get(worker.url())?.hosted()?;
+                Some((i, lanes.to_vec()))
+            })
+            .unzip();
+        if asked.is_empty() {
+            return None;
+        }
+        let held = match_groups(tokens, &lanes);
+        let mut own = device.to_vec();
+        for (i, held) in asked.into_iter().zip(held) {
+            own[i] = own[i].map(|device| device.max(held));
+        }
+        Some(own)
+    }
+
     /// The tokens of `tokens` each worker's device cache will hold, in the order of
     /// `workers`, when it holds what `device` says: that, or more where its engine copies
     /// the prefix in from the pools of the other ranks of its share group. None where no
@@ -590,7 +637,9 @@ impl Rank {
             record(&mut status, self.admission.trust(), seq, &batch, reset);
         }
         if let Some(holder) = &self.holder {
-            holder.write(reset, batch.events, batch.shared).await;
+            holder
+                .write(reset, batch.events, batch.shared, batch.host)
+                .await;
         }
         None
     }
@@ -955,7 +1004,7 @@ mod tests {
 
         let stored = r#"[{"type": "BlockStored", "block_hashes": [11, 12], "token_ids": [1, 2, 3, 4, 5, 6, 7, 8], "block_size": 4, "medium": "GPU"}]"#;
         let removed = r#"[{"type": "BlockRemoved", "block_hashes": [11], "medium": "GPU"},
-            {"type": "BlockRemoved", "block_hashes": [12], "medium": "CPU"}]"#;
+            {"type": "BlockRemoved", "block_hashes": [12], "medium": "DISK"}]"#;
         publish(&mut publisher, "kv", 1, stored, 1).await;
         publish(&mut publisher, "other", 2, stored, 1).await;
         indexed(&monitor, 2, 8).await;
@@ -1224,7 +1273,9 @@ mod tests {
             let subscription = monitor.subscriptions.get(&urls[rank]).unwrap();
             let holder = subscription.holder.clone().unwrap();
             drop(subscription);
-            holder.write(false, vec![stored(blocks)], vec![]).await;
+            holder
+                .write(false, vec![stored(blocks)], vec![], vec![])
+                .await;
         }
         let workers: Vec<Arc<dyn Worker>> = (urls.iter())
             .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
@@ -1242,6 +1293,7 @@ mod tests {
         let hit = |device, shared| {
             Some(TieredHit {
                 device,
+                host: 0,
                 shared,
                 stored: Some(0),
             })
@@ -1255,6 +1307,79 @@ mod tests {
         monitor.detach(&urls[1]);
         assert_eq!(monitor.shared_ranks.load(Ordering::Relaxed), 2);
         assert_eq!(hits(0.9), [hit(8, 0), None, hit(12, 0), hit(12, 0)]);
+    }
+
+    /// A rank's hit counts what its host memory holds past its device cache, where the
+    /// host tier counts: the blocks its device cache let go of and its host tier took.
+    #[tokio::test]
+    async fn a_rank_restores_what_its_host_memory_holds() {
+        let monitor = KvEventMonitor::start().unwrap();
+        let urls: Vec<String> = (0..2)
+            .map(|rank| format!("http://127.0.0.1:8000@{rank}"))
+            .collect();
+        // Its engine never binds, so only the test writes the rank's lanes.
+        let source = KvEventSource {
+            endpoint: "tcp://127.0.0.1:1".into(),
+            topic: "kv".into(),
+            block_size: 4,
+            ..Default::default()
+        };
+        for (rank, url) in urls.iter().enumerate() {
+            monitor.attach(url, "model", "regular", rank as u32, source.clone());
+        }
+        let prompt: Vec<u32> = (1..=13).collect();
+        let stored = |blocks: std::ops::Range<usize>| KvEvent::Stored {
+            parent: (blocks.start > 0).then_some(EngineHash(blocks.start as u64)),
+            blocks: blocks
+                .map(|b| StoredBlock {
+                    hash: EngineHash(b as u64 + 1),
+                    tokens: prompt[b * 4..(b + 1) * 4].into(),
+                })
+                .collect(),
+        };
+        let holder = |rank: usize| {
+            let subscription = monitor.subscriptions.get(&urls[rank]).unwrap();
+            subscription.holder.clone().unwrap()
+        };
+        // Rank 0 held three blocks, and keeps the last two in its host memory now; rank 1
+        // holds the first on its device.
+        (holder(0).write(false, vec![stored(0..3)], vec![], vec![])).await;
+        let let_go = KvEvent::Removed {
+            hashes: vec![EngineHash(2), EngineHash(3)],
+        };
+        (holder(0).write(false, vec![let_go], vec![], vec![stored(1..3)])).await;
+        (holder(1).write(false, vec![stored(0..1)], vec![], vec![])).await;
+        let workers: Vec<Arc<dyn Worker>> = (urls.iter())
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+        matched(&monitor, &prompt, &workers, &[Some(4), Some(4)]).await;
+        let hosted = || monitor.sources()[0].host_blocks == Some(2);
+        for _ in 0..500 {
+            if hosted() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(hosted(), "{:?}", monitor.sources());
+        assert_eq!(monitor.sources()[1].host_blocks, None);
+        let hits = |host: f64| {
+            let weights = TierWeights {
+                host,
+                ..Default::default()
+            };
+            monitor.tiered_hits(&prompt, &workers, &weights)
+        };
+        let hit = |device, host| {
+            Some(TieredHit {
+                device,
+                host,
+                shared: 0,
+                stored: Some(0),
+            })
+        };
+        // A tier that counts for nothing is left out of the walk.
+        assert_eq!(hits(0.0), [hit(4, 0), hit(4, 0)]);
+        assert_eq!(hits(0.9), [hit(4, 8), hit(4, 0)]);
     }
 
     /// A rank that keeps some of its blocks private shares with its group only those its
@@ -1285,7 +1410,7 @@ mod tests {
         let events = r#"[
             {"type": "BlockStored", "block_hashes": [11, 12], "token_ids": [1, 2, 3, 4, 5, 6, 7, 8], "block_size": 4},
             {"type": "BlockStored", "block_hashes": [11], "token_ids": [], "block_size": 4, "medium": "GPU_SHARED"},
-            {"type": "BlockStored", "block_hashes": [12], "token_ids": [], "block_size": 4, "medium": "CPU"}]"#;
+            {"type": "BlockStored", "block_hashes": [12], "token_ids": [], "block_size": 4, "medium": "DISK"}]"#;
         publish(&mut publisher, "kv", 1, events, 1).await;
         let status = status_once(&monitor, |s| s.shared_blocks == Some(1)).await;
         assert_eq!(status.indexed_blocks, Some(2));
@@ -1297,6 +1422,7 @@ mod tests {
         let (prompt, device): (Vec<u32>, _) = ((1..=10).collect(), [Some(8), Some(0)]);
         assert_eq!(monitor.match_workers(&prompt, &workers), device);
         let counted = TierWeights {
+            host: 0.0,
             shared: 0.9,
             stored: 0.0,
         };
@@ -1304,6 +1430,7 @@ mod tests {
         let hit = |device, shared| {
             Some(TieredHit {
                 device,
+                host: 0,
                 shared,
                 stored: Some(0),
             })

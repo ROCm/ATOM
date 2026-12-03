@@ -214,6 +214,7 @@ mod tests {
         let hit = |device, shared| {
             Some(TieredHit {
                 device,
+                host: 0,
                 shared,
                 stored: Some(0),
             })
@@ -291,11 +292,13 @@ mod tests {
         };
 
         let unweighed = TierWeights {
+            host: 0.0,
             shared: 0.0,
             stored: 0.0,
         };
         // A share group counted and no store: no store is asked either.
         let shared_alone = TierWeights {
+            host: 0.0,
             shared: 0.9,
             stored: 0.0,
         };
@@ -306,6 +309,7 @@ mod tests {
         assert!(!lookups());
 
         let weighed = TierWeights {
+            host: 0.0,
             shared: 0.0,
             stored: 0.5,
         };

@@ -252,7 +252,8 @@ async fn a_vllm_worker_is_followed_at_its_kv_event_sources() {
 
 /// Of a hybrid model on vLLM, as DeepSeek-V4.1 with its six KV cache groups, the worker's
 /// full-attention group is followed, the fifth: `/kv_events/sources` names it once a
-/// store has, and counts the other groups' events as dropped.
+/// store has, and counts the other groups' events as dropped. The group's blocks in the
+/// worker's host memory are followed too, as `host_blocks`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hybrid_vllm_models_full_attention_group_is_followed() {
     let mut publisher = PubSocket::new();
@@ -303,6 +304,19 @@ async fn a_hybrid_vllm_models_full_attention_group_is_followed() {
     publish(&mut publisher, 3, sample("eviction_mla_attention")).await;
     let sources = sources_once(&app, None, |sources| sources[0]["indexed_blocks"] == 2).await;
     assert_eq!(sources[0]["removed_blocks"], 1, "{sources}");
+    // The device cache lets go of its second block as the host memory takes it: the rank's
+    // host tier is followed on a lane of its own, until it lets go of the block too.
+    assert_eq!(sources[0]["host_blocks"], Value::Null, "{sources}");
+    publish(&mut publisher, 4, sample("host_store_mla_attention")).await;
+    let sources = sources_once(&app, None, |sources| sources[0]["host_blocks"] == 1).await;
+    assert_eq!(sources[0]["indexed_blocks"], 1, "{sources}");
+    publish(&mut publisher, 5, sample("host_removal_mla_attention")).await;
+    let sources = sources_once(&app, None, |sources| sources[0]["host_blocks"] == 0).await;
+    assert_eq!(
+        sources[0]["dropped_events"],
+        json!({"group": 4}),
+        "{sources}"
+    );
     ctx.shutdown().await;
     worker.stop().await;
 }
