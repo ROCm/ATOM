@@ -20,7 +20,7 @@ removed               | rank 0: removed 3
 remote_kv_gpu         | rank 0: stored 2 child
 multimodal_extra_keys | rank 0: drop namespace
 dp_rank_2             | rank 2: stored 2
-loaded_prefix         | rank 0: stored 3
+loaded_prefix         | rank 0: stored 32
 "#;
 
 fn render(batch: &DecodedBatch) -> String {

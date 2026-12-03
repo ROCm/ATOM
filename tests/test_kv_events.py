@@ -28,6 +28,7 @@ from conftest import MockConfig
 
 from atom.config import KVEventsConfig
 from atom.distributed.kv_events import (
+    _PACK_MIN_TOKENS,
     MEDIUM_GPU,
     REPLAY_CHUNK,
     REPLAY_DONE,
@@ -440,7 +441,7 @@ class TestBlockManagerHooks:
 
     def test_packed_token_ids_decode_as_the_list(self):
         # The array header changes form at 16 and at 65536 tokens.
-        for n in (0, 1, 15, 16, 4096, 65535, 65536, 70000):
+        for n in (0, 1, 15, 16, 127, 128, 4096, 65535, 65536, 70000):
             tokens = new_token_ids((i * 7919) % 200_000 for i in range(n))
             event = BlockStored(
                 block_hashes=[1],
@@ -451,12 +452,43 @@ class TestBlockManagerHooks:
                 medium=MEDIUM_GPU,
                 lora_name=None,
             )
-            # The publisher's encoder packs the array; a list encodes to the
+            # The publisher's encoder takes the array; a list encodes to the
             # same value.
             packed = event_encoder().encode(event)
             wire = msgspec.msgpack.Decoder(BlockStored).decode(packed)
             assert wire.token_ids == tokens.tolist(), n
             assert msgspec.msgpack.decode(pack_token_ids(tokens)) == tokens.tolist()
+
+    def test_a_short_token_array_goes_out_as_the_list_does(self):
+        # numpy's fixed cost is more than a short list's encoding (decode
+        # stores a block of 16 tokens a seq a step), so below the threshold
+        # the wire is byte for byte what a list field gives; from it on every
+        # token takes the 5-byte uint32 form.
+        def stored(token_ids):
+            return BlockStored(
+                block_hashes=[1],
+                parent_block_hash=None,
+                token_ids=token_ids,
+                block_size=16,
+                lora_id=None,
+                medium=MEDIUM_GPU,
+                lora_name=None,
+            )
+
+        threshold = _PACK_MIN_TOKENS
+        # Ids of every msgpack width: 1, 2, 3 and 5 bytes.
+        ids = [7, 127, 128, 255, 256, 65535, 65536, 199_999]
+        for n in (0, 1, 16, threshold - 1):
+            tokens = new_token_ids(ids[i % len(ids)] for i in range(n))
+            as_array = event_encoder().encode(stored(tokens))
+            assert as_array == msgspec.msgpack.encode(stored(tokens.tolist())), n
+        for n in (threshold, threshold + 1, 4096):
+            tokens = new_token_ids(ids[i % len(ids)] for i in range(n))
+            as_array = event_encoder().encode(stored(tokens))
+            as_list = msgspec.msgpack.encode(stored(tokens.tolist()))
+            assert bytes(pack_token_ids(tokens)) in as_array, n
+            assert len(as_array) > len(as_list), n
+            assert msgspec.msgpack.decode(as_array) == msgspec.msgpack.decode(as_list)
 
     def test_record_remote_store_carries_token_offset(self, seq_factory):
         bm = _bm_with_events()

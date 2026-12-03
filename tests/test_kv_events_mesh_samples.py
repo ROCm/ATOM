@@ -49,10 +49,10 @@ NOTES = {
     "dp_rank_2": "Batch from data-parallel rank 2 (seq 1, after that publisher's"
     " startup clear); ATOM fills data_parallel_rank on every batch, 0 in the other"
     " samples.",
-    "loaded_prefix": "Blocks a Store load put on the device: the three it indexed"
-    " in a row as one BlockStored. Like every BlockStored here, its token_ids are"
-    " ATOM's own encoding of the seq's token array, each a 5-byte uint32 whatever"
-    " its value.",
+    "loaded_prefix": "Blocks a Store load put on the device: the 32 it indexed in a"
+    " row as one BlockStored. Its 128 token_ids are ATOM's own encoding of the"
+    " seq's token array, each a 5-byte uint32 whatever its value; an array"
+    " shorter than 128 tokens, as in the other samples, goes out as a list does.",
 }
 
 
@@ -143,10 +143,12 @@ def _published() -> tuple[dict[str, bytes], str]:
         admit(BlockManager(config), seq(list(range(100, 108))), pub_dp)
 
         # After the samples above, whose timestamps follow the publish order.
-        loaded = seq([7, 200, 300, 65535, 65536, 70000, 150000, 199999, 1, 2, 3, 4])
-        bm = BlockManager(config)
+        # 128 tokens: from there on the encoder packs the array (5 bytes a token).
+        edge = [7, 200, 300, 65535, 65536, 70000, 150000, 199999]
+        loaded = seq(edge + list(range(1, 121)))
+        bm = BlockManager(SimpleNamespace(**{**vars(config), "num_kvcache_blocks": 32}))
         bm.allocate(loaded)
-        assert bm.publish_loaded_prefix(loaded, start_token=0, end_token=12) == 12
+        assert bm.publish_loaded_prefix(loaded, start_token=0, end_token=128) == 128
         pub.publish(bm.take_events())
 
     try:
