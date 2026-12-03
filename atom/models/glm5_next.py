@@ -93,6 +93,9 @@ from atom.models.kimi_k3 import (
     KimiKDAAttention,
     _text_config,
 )
+from atom.models.qwen38.dflash2_taps import (
+    glm53_flash_target_post_layer_hidden,
+)
 from atom.models.utils import (
     IntermediateTensors,
     PPMissingLayer,
@@ -1164,12 +1167,12 @@ class Glm5NextModel(nn.Module):
         aux_hidden_states: list[torch.Tensor] = []
         aux_layers = self.aux_hidden_state_layers
         for idx in range(self.start_layer, self.end_layer):
-            residual = self.layers[idx](residual, positions)
+            layer = self.layers[idx]
+            residual = layer(residual, positions)
             if idx + 1 in aux_layers:
-                # DFlash2 was trained on HF hidden_states[idx + 1]: the
-                # unweighted HyperHead contraction of the completed mHC
-                # boundary, before the target's final RMSNorm.
-                aux_hidden_states.append(residual.mean(dim=-2))
+                aux_hidden_states.append(
+                    glm53_flash_target_post_layer_hidden(residual, layer)
+                )
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors({"residual": residual})
