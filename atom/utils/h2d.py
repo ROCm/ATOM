@@ -8,11 +8,19 @@ can still write around this protocol: producers must migrate with their buffers.
 
 from __future__ import annotations
 
+import logging
 import operator
 import threading
+import time
 from functools import wraps
 
 import torch
+
+logger = logging.getLogger("atom")
+
+# How long begin() waits for a packed upload's landing flag before it falls
+# back to waiting on a stream event recorded now (see `PublicationOwner`).
+FLAG_WAIT_SECONDS = 1.0
 
 
 class PublicationError(RuntimeError):
@@ -122,6 +130,10 @@ class PublicationOwner:
         self._get_current_stream = getattr(torch._C, "_cuda_getCurrentStream", None)
         self._bindings = []
         self._groups = []
+        # Packed transports this epoch uploaded through, and whether anything
+        # else (a direct DMA) read host memory: see `finish`.
+        self._flagged = []
+        self._direct = False
 
     def bind(self, buffer, name, *, unit="rows"):
         if self._state != "idle":
@@ -219,9 +231,11 @@ class PublicationOwner:
             # The caller records constructor uploads/slot clones before first use.
             try:
                 self.completion.synchronize()
+                self._await_flagged()
             except BaseException:
                 self._state = "failed"
                 raise
+        self._direct = False
         self.epoch += 1
         self._stream = stream
         self._stream_id = None if stream is None else stream.stream_id
@@ -244,7 +258,12 @@ class PublicationOwner:
         """Seal preparation and cover every queued source read."""
         self._check_active()
         try:
-            if self.completion is not None:
+            # An epoch whose uploads were all packed has no host read left but
+            # the DMA of each arena, and the arena's scatter kernel signals
+            # that it ran (`PackedCopy.landed`); begin() waits for the signal,
+            # so the stream carries no event record. Any direct DMA reads its
+            # source until it completes, which only an event covers.
+            if self.completion is not None and (self._direct or not self._flagged):
                 self.completion.record(self._stream)
         except BaseException:
             self._state = "failed"
@@ -271,8 +290,36 @@ class PublicationOwner:
         except BaseException:
             self._state = "failed"
             raise
+        # The event follows every queued upload, the flagged ones included.
+        self._flagged.clear()
         for group in self._groups:
             group._header_busy = False
+
+    def _await_flagged(self):
+        """Wait until every packed arena the last epoch uploaded has been read
+        by the GPU. Past ``FLAG_WAIT_SECONDS`` without the signal, wait on an
+        event recorded now instead: it follows all queued work, so it is
+        correct whatever kept the signal from arriving."""
+        flagged, self._flagged = self._flagged, []
+        for backend in flagged:
+            deadline = None
+            spins = 0
+            while not backend.landed():
+                spins += 1
+                if spins > 200:
+                    # Yield the GIL; the GPU may be a whole forward behind.
+                    time.sleep(2e-5)
+                    if deadline is None:
+                        deadline = time.monotonic() + FLAG_WAIT_SECONDS
+                    elif time.monotonic() > deadline:
+                        logger.warning(
+                            "packed H2D landing flag not seen in %.1f s; "
+                            "waiting on a stream event instead",
+                            FLAG_WAIT_SECONDS,
+                        )
+                        self.completion.record(self._stream)
+                        self.completion.synchronize()
+                        return
 
     def fail(self):
         """Retain storage and reject reuse after partially submitted failures."""
@@ -359,6 +406,8 @@ class BufferPublication:
         return _count(count, self.capacity, self.name)
 
     def _copy(self, count):
+        # A DMA out of this source: only a stream event covers its read.
+        self.owner._direct = True
         if count == self.capacity:
             self._destination_view.copy_(self._source_view, non_blocking=True)
         elif count:
@@ -513,7 +562,10 @@ class PublicationGroup:
         try:
             if backend is not None and active_members:
                 # Direct fallback leaves any earlier packed read in flight.
-                self._header_busy |= backend.submit(self._counts)
+                packed = backend.submit(self._counts)
+                self._header_busy |= packed
+                if packed and backend not in self.owner._flagged:
+                    self.owner._flagged.append(backend)
             elif backend is None:
                 for binding, count in zip(self.members, self._counts):
                     if count:

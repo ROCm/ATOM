@@ -6,13 +6,26 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
-def scatter_packed_words(arena, destinations, wide, WORDS: tl.constexpr):
+@triton.jit(do_not_specialize=["seq"])
+def scatter_packed_words(
+    arena, destinations, wide, flag_address, seq, WORDS: tl.constexpr
+):
     """Scatter each packed member (header: int64 arena offset, byte count) to
     its destination, WORDS * 8 bytes a program: as int64 words where the
     member starts 16-byte aligned in the arena (packing pads every member to
-    that) and its destination is too (`wide`), byte by byte otherwise."""
+    that) and its destination is too (`wide`), byte by byte otherwise.
+
+    The first program also stores ``seq`` to the pinned host word at
+    ``flag_address``: the scatter runs after the arena's DMA, so the host
+    reads it as "the host arena has been read" (`PackedCopy.landed`)."""
     member = tl.program_id(0)
+    if (member == 0) & (tl.program_id(1) == 0):
+        tl.atomic_xchg(
+            flag_address.to(tl.pointer_type(tl.int64)),
+            seq.to(tl.int64),
+            sem="release",
+            scope="sys",
+        )
     header = arena.to(tl.pointer_type(tl.int64))
     start = tl.load(header + 2 * member)
     length = tl.load(header + 2 * member + 1)
@@ -85,10 +98,20 @@ class PackedCopy:
             dtype=torch.int32,
             device=device,
         )
+        # Landing flag: the scatter kernel stores the submit's sequence number
+        # here (pinned, so the host reads it without a stream event).
+        result.flag = torch.zeros(1, dtype=torch.int64, device="cpu", pin_memory=True)
+        result.flag_view = result.flag.numpy()
+        result.seq = 0
         result.prefixes = {}
         result.launch = scatter_packed_words
         result.kernel = None
         return result, None
+
+    def landed(self):
+        """True once the last packed submit's scatter has started on the GPU,
+        so the DMA that read the host arena has finished (stream order)."""
+        return int(self.flag_view[0]) >= self.seq
 
     def submit(self, counts):
         """Enqueue copies and return whether the packed arena is borrowed."""
@@ -118,12 +141,20 @@ class PackedCopy:
         prefix[1].copy_(prefix[0], non_blocking=True)
         # 1024 words (8 KiB) a program.
         grid = (len(self.members), (largest + 8191) // 8192, 1)
+        self.seq += 1
+        flag = self.flag.data_ptr()
         if self.kernel is None:
             self.kernel = self.launch[grid](
-                self.device, self.destinations, self.wide, WORDS=1024, num_warps=8
+                self.device,
+                self.destinations,
+                self.wide,
+                flag,
+                self.seq,
+                WORDS=1024,
+                num_warps=8,
             )
         else:
             # Both argument storages and their layouts are fixed for this
             # binding. Reuse its compiled kernel; counts and grid stay dynamic.
-            self.kernel[grid](self.device, self.destinations, self.wide)
+            self.kernel[grid](self.device, self.destinations, self.wide, flag, self.seq)
         return True

@@ -303,3 +303,99 @@ def test_word_copy_matches_the_bytes_at_any_alignment_and_count():
                 got = m.backing.cpu()[m.offset : m.offset + m.destination.numel()]
                 assert torch.equal(got[:n], m.source[:n])
                 assert (got[n:] == 0xAB).all()
+
+
+class _CountingEvent:
+    """A completion event that counts the records the owner puts on the stream."""
+
+    def __init__(self):
+        self.event = torch.cuda.Event()
+        self.records = 0
+
+    def record(self, stream=None):
+        self.records += 1
+        self.event.record(stream)
+
+    def synchronize(self):
+        self.event.synchronize()
+
+
+def _counting_setup():
+    owner = PublicationOwner("cuda", _CountingEvent())
+    a, b = buffer(64, device="cuda"), buffer(64, device="cuda")
+    x, y = owner.bind(a, "a"), owner.bind(b, "b")
+    group = owner.group("pair", (x, y))
+    assert group.use_packed() == "packed"
+    return owner, a, b, group
+
+
+def test_all_packed_epoch_carries_no_event_and_begin_waits_on_the_flag():
+    owner, a, b, group = _counting_setup()
+    observations = []
+    for step in range(5):
+        owner.begin()  # waits for the last arena's scatter, whatever lags
+        a.cpu.fill_(step + 1)
+        b.cpu.fill_(step + 101)
+        torch.cuda._sleep(2_000_000)  # the GPU lags the host
+        _publish(group, (64, 64))
+        observations.append((a.gpu.clone(), b.gpu.clone()))
+        owner.finish()
+    owner.begin()
+    # The host arena is free again here: its DMA and scatter both ran.
+    assert group._backend.landed()
+    owner.finish()
+    torch.cuda.synchronize()
+    # Five epochs of packed uploads only: nothing was recorded for them.
+    assert owner.completion.records == 1  # the last, empty epoch's
+    for step, (first, second) in enumerate(observations):
+        assert torch.all(first.cpu() == step + 1)
+        assert torch.all(second.cpu() == step + 101)
+
+
+def test_direct_copy_in_an_epoch_keeps_the_event():
+    owner, a, b, group = _counting_setup()
+    c = buffer(64, device="cuda")
+    z = owner.bind(c, "c")
+    owner.begin()
+    _publish(group, (64, 64))
+    c.cpu.fill_(9)
+    c.copy_to_gpu(64)  # a DMA out of c's own source
+    owner.finish()
+    assert owner.completion.records == 1
+    owner.begin()
+    owner.finish()
+    assert torch.all(c.gpu.cpu() == 9)
+    del z
+
+
+def test_a_single_live_member_is_a_direct_copy_and_keeps_the_event():
+    owner, a, b, group = _counting_setup()
+    owner.begin()
+    a.cpu.fill_(5)
+    _publish(group, (64, None))  # one live member: one DMA, no arena
+    owner.finish()
+    assert owner.completion.records == 1
+    owner.begin()
+    owner.finish()
+    assert torch.all(a.gpu.cpu() == 5)
+
+
+def test_a_flag_that_never_lands_falls_back_to_an_event(monkeypatch, caplog):
+    from atom.utils import h2d
+
+    monkeypatch.setattr(h2d, "FLAG_WAIT_SECONDS", 0.05)
+    owner, a, b, group = _counting_setup()
+    owner.begin()
+    a.cpu.fill_(7)
+    b.cpu.fill_(8)
+    _publish(group, (64, 64))
+    owner.finish()
+    assert owner.completion.records == 0
+    monkeypatch.setattr(group._backend, "landed", lambda: False)
+    with caplog.at_level("WARNING", logger="atom"):
+        owner.begin()  # the signal never arrives: an event stands in for it
+    assert "landing flag not seen" in caplog.text
+    assert owner.completion.records == 1
+    owner.finish()
+    torch.cuda.synchronize()
+    assert torch.all(a.gpu.cpu() == 7) and torch.all(b.gpu.cpu() == 8)
