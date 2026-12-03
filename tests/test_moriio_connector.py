@@ -975,9 +975,7 @@ class WritePathTest(unittest.TestCase):
     def page_batch_conn(self):
         """A producer with two PAGE regions: 16 B and 4 B units, 8 blocks each,
         at pool offsets 0 and 1000; the peer's sit at 64 and 5000."""
-        import sys
-
-        region = sys.modules[self.connector.__module__]._Region
+        region = import_connector("_Region")
         conn = self.make(producer=True)
         conn._page_regions = [
             region("page.0.k", "page", 0, 128, 16, False, 128),
@@ -1011,9 +1009,7 @@ class WritePathTest(unittest.TestCase):
 
     def test_a_fabric_batch_moves_the_state_slot(self):
         """A SLOT region (V4.1's STATE) moves one unit, slot to slot."""
-        import sys
-
-        region = sys.modules[self.connector.__module__]._Region
+        region = import_connector("_Region")
         conn, remote, offsets = self.page_batch_conn()
         conn._page_regions.append(
             region("slot.0.state", "slot", 0, 400, 100, False, 400)
@@ -1040,9 +1036,7 @@ class WritePathTest(unittest.TestCase):
     def fabric_slot_conn(self, *, producer: bool):
         """`page_batch_conn` on the fabric with a SLOT region (100 B units at
         pool offset 2000; the peer's at 9000), its page session stubbed."""
-        import sys
-
-        region = sys.modules[self.connector.__module__]._Region
+        region = import_connector("_Region")
         conn, _remote, offsets = self.page_batch_conn()
         conn.is_producer = producer
         conn.use_fabric = True
