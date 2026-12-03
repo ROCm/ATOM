@@ -1534,6 +1534,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSPARK_DRAFT_WINDOW": lambda: int(
         os.getenv("ATOM_DSPARK_DRAFT_WINDOW", "0")
     ),
+    # Kimi-K3 DSpark GQA draft (RadixArk): store its own KV pool in the SHUFFLE
+    # order instead of FLASH, written by `reshape_and_cache(asm_layout=True)`
+    # and read with `shuffled_kv_cache`, the layout gfx1250's 3D Gluon
+    # `unified_attention` needs (over FLASH it takes Triton). DCP 1 only. Both
+    # ends of a P/D pair set it alike; a mismatch fails their handshake.
+    "ATOM_DSPARK_GQA_SHUFFLED_KV": lambda: _flag_env("ATOM_DSPARK_GQA_SHUFFLED_KV"),
+    # The same draft's block read over an fp8 pool: cast q to the pool's fp8
+    # (clamped), wherever aiter's gfx950 Gluon gate would not already.
+    "ATOM_DSPARK_GQA_FP8_Q": lambda: _flag_env("ATOM_DSPARK_GQA_FP8_Q"),
     # Replicate the vocab embedding on every TP rank (full table per rank, purely
     # local lookup) instead of TP-sharding it — eliminates the post-embedding
     # all-reduce. Applies to BOTH the main/target model and the speculative draft

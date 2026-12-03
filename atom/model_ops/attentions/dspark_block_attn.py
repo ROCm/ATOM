@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Page-table read of a DSpark block over a FLASH-layout `MhaKvPool`.
+"""Page-table read of a DSpark block over a draft's own `MhaKvPool`.
 
 The caller writes the block's own T rows into the pool before the read, so
 request ``b``'s pool rows are keys ``[0, kv_lens[b])`` and every block row
 attends all of them. Key ``t`` sits at slot
 ``block_tables[b, t // E] * E + t % E``, where ``E`` is the pool's entry span
 (`MhaKvPool.fa_views`). The read takes exactly that, so the caller builds no
-``kv_indptr``/``kv_indices`` stream for it.
+``kv_indptr``/``kv_indices`` stream for it. A SHUFFLE pool (`kv_views`, at
+DCP 1, where an entry is one block) is addressed the same way.
 
 `DSparkGQABlockAttention` is aiter's ``unified_attention`` -- the kernel
 `PagedAttentionImpl.paged_attention_unified` already decodes through -- on the
@@ -25,14 +26,17 @@ gfx950 Gluon gate accepts this read with q in that dtype, because Gluon needs q
 and KV in one dtype; anywhere else the cast would quantize q for nothing. The
 read asks the gate once, when it is built. The cast is clamped to the fp8
 range first, since a plain cast turns an out-of-range value into NaN. On
-gfx1250 the 3D Gluon path needs ``shuffled_kv_cache``, which this FLASH-layout
-pool is not, so q stays bf16 there, as everywhere else.
+gfx1250 the 3D Gluon path needs ``shuffled_kv_cache``: over a FLASH pool the
+read takes Triton there, and q stays bf16, as everywhere else, unless the read
+is built to cast it (``fp8_q``).
 """
 
 from __future__ import annotations
 
 import torch
 from aiter.ops.triton.attention import unified_attention as ua
+
+from atom.model_ops.attentions.mha_kv_pool import shuffle_pack
 
 
 def fold_block_queries(
@@ -75,7 +79,8 @@ class DSparkGQABlockAttention:
 
     Built once per deployment, for the pool it reads: ``num_kv_heads`` KV heads
     per rank, K and V heads of ``head_size``, entries of ``block_size`` tokens,
-    stored in ``kv_dtype``.
+    stored in ``kv_dtype``, in the FLASH order or ``shuffled``. ``fp8_q`` casts
+    q to an fp8 pool's dtype even where aiter's gfx950 gate would not.
     """
 
     def __init__(
@@ -88,6 +93,8 @@ class DSparkGQABlockAttention:
         block_size: int,
         kv_dtype: torch.dtype,
         softmax_scale: float,
+        shuffled: bool = False,
+        fp8_q: bool = False,
     ):
         self._ua = ua.unified_attention
         # What aiter picks its kernel and split config from. A heuristic, not a
@@ -99,13 +106,22 @@ class DSparkGQABlockAttention:
         self.block_size = block_size
         self.kv_dtype = kv_dtype
         self.softmax_scale = softmax_scale
+        self.shuffled = shuffled
+        # The SHUFFLE pack, both 5-D views' trailing axis (`ShuffleLayout`).
+        self.k_width = shuffle_pack(kv_dtype)
+        layout = {"shuffled_kv_cache": True, "k_width": self.k_width}
         # Whether a read casts q to the pool's dtype: over an fp8 pool, where
-        # aiter's gfx950 Gluon gate takes this read with q in that dtype.
-        self.casts_q = kv_dtype.itemsize == 1 and ua.gfx950_gluon_supported(
-            q_dtype=kv_dtype,
-            kv_cache_dtype=kv_dtype,
-            head_size=head_size,
-            block_size=block_size,
+        # asked to, or where aiter's gfx950 Gluon gate takes this read with q
+        # in that dtype.
+        self.casts_q = kv_dtype.itemsize == 1 and (
+            fp8_q
+            or ua.gfx950_gluon_supported(
+                q_dtype=kv_dtype,
+                kv_cache_dtype=kv_dtype,
+                head_size=head_size,
+                block_size=block_size,
+                **(layout if shuffled else {}),
+            )
         )
         # q's descale when it is cast: the cast is a plain one, so 1.0.
         self._q_descale = torch.ones(1, dtype=torch.float32, device=device)
@@ -113,12 +129,22 @@ class DSparkGQABlockAttention:
         # sized for the engine's widest batch so a replay only slices it.
         self._cu_seqlens_q = torch.arange(max_bs + 1, dtype=torch.int32, device=device)
 
+    def cache_shapes(self) -> dict[str, tuple[int, ...]]:
+        """K's and V's shape past the entry axis, as the pool's view gives them:
+        FLASH ``[E, HKV, D]``, or SHUFFLE (`ShuffleLayout.kv_views`) K
+        ``[HKV, D / x, E, x]`` and V ``[HKV, E / x, D, x]``."""
+        e, h, d, x = self.block_size, self.num_kv_heads, self.head_size, self.k_width
+        if self.shuffled:
+            return {"K": (h, d // x, e, x), "V": (h, e // x, d, x)}
+        return {"K": (e, h, d), "V": (e, h, d)}
+
     def check_cache(self, k_cache, v_cache) -> None:
         """Refuse a pool other than the one this read was built for: the q cast
-        was decided for its geometry and dtype, and the read takes both off the
-        cache it is handed."""
-        built = (self.block_size, self.num_kv_heads, self.head_size)
+        was decided for its geometry, order and dtype, and the read takes them
+        off the cache it is handed."""
+        shapes = self.cache_shapes()
         for name, cache in (("K", k_cache), ("V", v_cache)):
+            built = shapes[name]
             if (tuple(cache.shape[1:]), cache.dtype) != (built, self.kv_dtype):
                 raise ValueError(
                     f"the DSpark block read was built for [entries, *{built}] in "
@@ -129,8 +155,8 @@ class DSparkGQABlockAttention:
     def __call__(
         self,
         q,  # [bs * T, HQ, D]; clamped in place when cast to fp8
-        k_cache,  # [entries, E, HKV, D] FLASH layout
-        v_cache,  # [entries, E, HKV, D]
+        k_cache,  # [entries, *cache_shapes()["K"]]
+        v_cache,  # [entries, *cache_shapes()["V"]]
         block_tables,  # [bs, W] entry ids
         kv_lens,  # [bs] keys each request attends, block rows included
         k_descale,  # [1] fp32, the pool's per-tensor scale
@@ -138,7 +164,7 @@ class DSparkGQABlockAttention:
     ) -> torch.Tensor:
         """Returns the block's attention output, ``[bs * T, HQ, D]`` in q's dtype."""
         bs = kv_lens.shape[0]
-        hkv = k_cache.shape[2]
+        hkv = k_cache.shape[1 if self.shuffled else 2]
         quantized = self.casts_q
         if quantized:
             fp8_max = torch.finfo(k_cache.dtype).max
@@ -166,5 +192,6 @@ class DSparkGQABlockAttention:
             q_descale=self._q_descale if quantized else None,
             k_descale=k_descale,
             v_descale=v_descale,
+            shuffled_kv_cache=self.shuffled,
         )
         return unfold_block_output(of, q.new_empty(q.shape), hkv)

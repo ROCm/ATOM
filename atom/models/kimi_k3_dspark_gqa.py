@@ -32,6 +32,12 @@ An fp8 pool takes one per-tensor scale: `reshape_and_cache_flash` and
 `unified_attention` both load a single scalar per launch. The checkpoint ships
 no KV scales, so `kv_pool_spec` declares the unit scale, every layer binds one
 shared 1.0, and the pool declares no per-token scale planes.
+
+`ATOM_DSPARK_GQA_SHUFFLED_KV` stores the pool in the SHUFFLE order instead (DCP
+1 only), the one gfx1250's 3D Gluon read takes: written by
+`aiter.reshape_and_cache(asm_layout=True)` at the same unit scale, read with
+`shuffled_kv_cache`. The instance's `kv_pool_spec` carries the choice, so the
+pool, this read and the P/D transfer regions are built from one answer.
 """
 
 import logging
@@ -63,6 +69,7 @@ from atom.models.dspark_draft import (
 from atom.models.qwen3 import Qwen3MLP
 from atom.spec_decode.draft_kv import DraftKvPoolSpec, draft_kv_dtype
 from atom.spec_decode.drafter import AuxCaptureSpec, tap_is_resident
+from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -178,7 +185,8 @@ class KimiK3DSparkGQAAttention(nn.Module):
 
     def _write_kv(self, k, v, slot_mapping, k_cache, v_cache) -> None:
         """Scatter K/V into this layer's rows of the pool: the block's own rows
-        on the block pass, the context rows on `write_context_kv`.
+        on the block pass, the context rows on `write_context_kv`. In the
+        pool's order, which its views' rank says: FLASH 4-D, SHUFFLE 5-D.
         """
         if k_cache.dtype.itemsize == 1:
             # The pool's scale is 1.0 (`kv_pool_spec`), and a plain cast turns
@@ -188,7 +196,7 @@ class KimiK3DSparkGQAAttention(nn.Module):
             fmax = torch.finfo(k_cache.dtype).max
             k = k.clamp(-fmax, fmax)
             v = v.clamp(-fmax, fmax)
-        aiter.reshape_and_cache_flash(
+        args = (
             k.view(-1, self.num_kv_heads, self.head_dim),
             v.view(-1, self.num_kv_heads, self.head_dim),
             k_cache,
@@ -198,6 +206,11 @@ class KimiK3DSparkGQAAttention(nn.Module):
             self.kv.k_scale,
             self.kv.v_scale,
         )
+        if k_cache.dim() == 5:
+            # `ShuffleLayout.kv_views`: K [n, h, D/x, E, x], V [n, h, E/x, D, x]
+            aiter.reshape_and_cache(*args, asm_layout=True)
+        else:
+            aiter.reshape_and_cache_flash(*args)
 
     def _attend_non_causal(self, q, attn_metadata, k_cache, v_cache):
         """The block's one non-causal read: aiter `unified_attention`, folded.
@@ -293,6 +306,7 @@ class KimiK3DSparkGQA(DSparkDraftModel):
     """
 
     block_attention_is_mla = False
+    # FLASH; `__init__` gives the instance the configured order.
     kv_pool_spec = DraftKvPoolSpec()
     # The base `_sample_block` hands the binding to the head's `sample_block`,
     # so `DSparkProposer` may arm lossless speculative sampling here.
@@ -376,6 +390,10 @@ class KimiK3DSparkGQA(DSparkDraftModel):
             int(atom_config.max_num_seqs), torch.get_default_device()
         )
 
+        # The pool's order, on the instance: `draft_kv_builder` and the
+        # proposer read the spec off the built draft.
+        self.kv_pool_spec = DraftKvPoolSpec(shuffled=envs.ATOM_DSPARK_GQA_SHUFFLED_KV)
+
         # One block read for every layer, built before any capture, for the
         # pool `draft_kv_builder` builds from the same two calls, and the
         # per-rank KV heads the layers project.
@@ -389,6 +407,8 @@ class KimiK3DSparkGQA(DSparkDraftModel):
             block_size=int(self.kv_pool_spec.entry_tokens(atom_config)),
             kv_dtype=draft_kv_dtype(atom_config),
             softmax_scale=attn.head_dim**-0.5,
+            shuffled=self.kv_pool_spec.shuffled,
+            fp8_q=envs.ATOM_DSPARK_GQA_FP8_Q,
         )
         for layer in self.layers:
             layer.self_attn.use_block_read(block_attn)

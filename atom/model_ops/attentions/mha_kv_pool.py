@@ -198,6 +198,7 @@ class MhaKvPool:
         kv_dtype: torch.dtype,
         blocks_per_entry: int = 1,
         flash_layout: bool = False,
+        per_tensor_scale: bool = False,
         extra_fields: Sequence[EntryField] = (),
         layout: KvLayout | None = None,
     ):
@@ -231,10 +232,12 @@ class MhaKvPool:
         )
         # A FLASH pool is read at one scale for the whole cache
         # (`reshape_and_cache_flash` and `unified_attention` each take one),
-        # so it has no per-token plane.
+        # so it has no per-token plane. Nor has a pool its owner stores at one
+        # (`per_tensor_scale`) in the layout's order: planes nothing writes,
+        # charged per entry and moved by every P/D transfer.
         self.scale_fields = (
             []
-            if self.flash_layout
+            if self.flash_layout or per_tensor_scale
             else self.layout.scale_fields(layers, entry_tokens, num_kv_heads)
         )
         self.extra_fields = [f for f in extra_fields if f.layers]
@@ -259,6 +262,7 @@ class MhaKvPool:
         layers: int,
         blocks_per_entry: int = 1,
         flash_layout: bool = False,
+        per_tensor_scale: bool = False,
         kv_dtype: torch.dtype,
     ) -> MhaKvPool:
         """A pool at the geometry a model config declares, for `layers` of them.
@@ -291,6 +295,7 @@ class MhaKvPool:
             block_size=block_size,
             blocks_per_entry=blocks_per_entry,
             flash_layout=flash_layout,
+            per_tensor_scale=per_tensor_scale,
             num_kv_heads=per_rank,
             head_dim=hf_config.head_dim,
             kv_dtype=kv_dtype,
