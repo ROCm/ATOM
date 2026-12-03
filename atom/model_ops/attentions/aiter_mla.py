@@ -3719,6 +3719,16 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         if self._publishes_dcp_local_lens:
             var["dcp_local_context_lens"].np[:tokens] = 1
             counts["dcp_local_context_lens"] = tokens
+        if self._verify_capture_needs_q_keys(max_seqlen_q):
+            # A causal verify masks query i of q to keys [0, ctx - q + i]: one key a
+            # request leaves the first q - 1 queries a negative extent, which the
+            # persistent asm kernel does not survive (memory fault capturing the
+            # q = 5 verify at TP1 under DP attention). q keys give each query one;
+            # a DCP verify gets the same from `g_kv_indptr` below.
+            var["context_lens"].np[:bs] = max_seqlen_q
+            var["kv_indptr"].np[: bs + 1] = (
+                np.arange(bs + 1, dtype=np.int32) * max_seqlen_q
+            )
         if self.dcp_world_size > 1 and max_seqlen_q > 1:
             # The cprr kernel masks a verify on GLOBAL positions, which only
             # `g_kv_indptr` gives it: one local key a rank is a global length
@@ -3737,8 +3747,24 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             counts["index_mtp_row_ends"] = tokens
         return counts
 
+    def _verify_capture_needs_q_keys(self, max_seqlen_q: int) -> bool:
+        """Whether a captured verify gets `max_seqlen_q` keys a request instead
+        of one: a dense, non-DCP verify on one-token pages (`_capture_layout_counts`).
+        """
+        return (
+            max_seqlen_q > 1
+            and self.dcp_world_size == 1
+            and not self.is_sparse
+            and self.block_size == 1
+        )
+
     def publish_capture_layout(self, bs: int, max_seqlen_q: int) -> None:
         super().publish_capture_layout(bs, max_seqlen_q)
+        if self._verify_capture_needs_q_keys(max_seqlen_q):
+            # Every key the q-key layout points at is the pool's first slot.
+            self.model_runner.forward_vars["kv_indices"].gpu[
+                : bs * max_seqlen_q
+            ].zero_()
         if self.is_sparse:
             # The warmup MLA reads one selected key a row; an indexer writes
             # only a row's context, which leaves a verify's early rows empty.
