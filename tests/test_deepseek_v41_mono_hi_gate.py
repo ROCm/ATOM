@@ -34,6 +34,7 @@ _STAGED = {
     "outputs": None,
     "temperatures": SimpleNamespace(gpu=None),
     "top_ps": SimpleNamespace(gpu=None),
+    "input_ids": SimpleNamespace(gpu=None),
 }
 # a metadata builder whose runner stages them
 BUILDER = SimpleNamespace(model_runner=SimpleNamespace(forward_vars=_STAGED))

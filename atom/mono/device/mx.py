@@ -18,10 +18,10 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import rocdl
 from flydsl.expr.typing import T, as_ir_value
 
-from atom.model_ops.blockscale_kernels.quantization import AMAX_FLOOR as _FLOOR
+from atom.model_ops.blockscale_kernels.quantization import AMAX_FLOOR_VALUE
 from atom.mono.device.ops import CM_NT
 
-AMAX_FLOOR = _FLOOR.value
+AMAX_FLOOR = AMAX_FLOOR_VALUE
 # (bits(amax) + ROUND_BIAS) & EXP_MASK rounds amax to a power of two
 ROUND_BIAS = 0x200000
 EXP_MASK = -8388608  # 0xFF800000

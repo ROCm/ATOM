@@ -37,6 +37,7 @@ from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
 from atom.model_ops.deepseek_v41.mhc import SinglePassHCState, initial_pre_mix
 from atom.model_ops.embed_head import VocabParallelEmbedding
 from atom.model_ops.eplb import add_eplb_commit_listener
+from atom.model_ops.moe import MegaMxfp4MoEMethod
 from atom.model_ops.peer_embedding import shared_peer_embedding
 from atom.model_ops.v4_kernels.paged_decode import LOG2E
 from atom.model_ops.verify_ids import IdVerifiers
@@ -76,12 +77,7 @@ from atom.models.deepseek_v41.mono.kernels.peer_layout import (
     plain_layout,
 )
 from atom.models.deepseek_v41.mono.step_meta import KMETA, write_step_meta
-from atom.models.deepseek_v41.mono.weights import (
-    bind_model,
-    experts_on_mega,
-    refuse_mixed_moe,
-    refuse_unsorted_experts,
-)
+from atom.models.deepseek_v41.mono.weights import bind_model, refuse_unsorted_experts
 from atom.mono.plan.execution import BLOCKS
 from atom.mono.plan.layout import NUMA_PAGE
 from atom.mono.plan.shard import own_rows
@@ -1321,6 +1317,24 @@ def deploy_ranks() -> tuple[int, int]:
     the group one mono step spans (``V41MonoDecodeRunner._group``)."""
     tp = get_tensor_model_parallel_world_size()
     return tp, V41MonoDecodeRunner._group().world_size // tp
+
+
+def _on_mega(block) -> bool:
+    return isinstance(block.ffn.experts.quant_method, MegaMxfp4MoEMethod)
+
+
+def experts_on_mega(blocks) -> bool:
+    """Whether the routed experts of every one of ``blocks`` run on the
+    original path's MegaMoE (``MegaMxfp4MoEMethod``); a runner refuses blocks
+    that differ (``refuse_mixed_moe``)."""
+    return all(_on_mega(block) for block in blocks)
+
+
+def refuse_mixed_moe(blocks) -> None:
+    """``MonoUnsupported`` where some of ``blocks`` run their routed experts on
+    MegaMoE and others not: a plan has one MoE backend."""
+    if len({_on_mega(block) for block in blocks}) > 1:
+        raise MonoUnsupported("routed experts on MegaMoE in some layers only")
 
 
 def custom_gather_fits(widest: tuple[int, ...]) -> bool:

@@ -15,7 +15,6 @@ from dataclasses import dataclass
 
 import torch
 
-from atom.model_ops.moe import MegaMxfp4MoEMethod
 from atom.models.deepseek_v41.config import AttentionMode
 from atom.models.deepseek_v41.mono.kernels.dims import SHARED_PAD, SORT_NETS, Dims
 from atom.mono.plan.shard import Shard, padded
@@ -147,26 +146,8 @@ def bind_model(model, dims: Dims, moe_tp: int = 1) -> list[LayerWeights]:
     return [bind_layer(block, model.config, dims, moe_tp) for block in model.layers]
 
 
-def _on_mega(block) -> bool:
-    return isinstance(block.ffn.experts.quant_method, MegaMxfp4MoEMethod)
-
-
-def experts_on_mega(blocks) -> bool:
-    """Whether the routed experts of every one of ``blocks`` run on the
-    original path's MegaMoE (``MegaMxfp4MoEMethod``); a runner refuses blocks
-    that differ (``refuse_mixed_moe``)."""
-    return all(_on_mega(block) for block in blocks)
-
-
 def refuse_unsorted_experts(experts: int) -> None:
     """``MonoUnsupported`` where the MoE's route lanes have no sorting network
     for ``experts`` routed experts (``kernels.dims.SORT_NETS``)."""
     if experts // 64 not in SORT_NETS:
         raise MonoUnsupported(f"{experts} routed experts: no route lane sort")
-
-
-def refuse_mixed_moe(blocks) -> None:
-    """``MonoUnsupported`` where some of ``blocks`` run their routed experts on
-    MegaMoE and others not: a plan has one MoE backend."""
-    if len({_on_mega(block) for block in blocks}) > 1:
-        raise MonoUnsupported("routed experts on MegaMoE in some layers only")

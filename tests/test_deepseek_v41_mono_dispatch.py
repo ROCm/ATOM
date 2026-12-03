@@ -16,6 +16,7 @@ from atom.model_ops.moe import MegaMxfp4MoEMethod, Mxfp4MoEMethod
 from atom.models.deepseek_v41.config import AttentionMode
 from atom.models.deepseek_v41.mono import config as mono_config
 from atom.models.deepseek_v41.mono import dispatch
+from atom.models.deepseek_v41.mono import runner as mono_runner
 from atom.models.deepseek_v41.mono import weights as mono_weights
 from atom.models.deepseek_v41.mono.kernels.dims import Dims
 from atom.mono.runtime import deployment
@@ -647,14 +648,14 @@ def test_the_moe_backend_is_the_bound_layers_methods():
         )
 
     mega, plain = block(MegaMxfp4MoEMethod), block(Mxfp4MoEMethod)
-    assert mono_weights.experts_on_mega([mega, mega])
-    assert not mono_weights.experts_on_mega([plain, plain])
+    assert mono_runner.experts_on_mega([mega, mega])
+    assert not mono_runner.experts_on_mega([plain, plain])
     # the plan's derivation never refuses; the runner refuses a mix as it binds
-    assert not mono_weights.experts_on_mega([mega, plain])
-    mono_weights.refuse_mixed_moe([mega, mega])
-    mono_weights.refuse_mixed_moe([plain, plain])
+    assert not mono_runner.experts_on_mega([mega, plain])
+    mono_runner.refuse_mixed_moe([mega, mega])
+    mono_runner.refuse_mixed_moe([plain, plain])
     with pytest.raises(MonoUnsupported, match="some layers only"):
-        mono_weights.refuse_mixed_moe([mega, plain])
+        mono_runner.refuse_mixed_moe([mega, plain])
 
 
 @pytest.mark.parametrize("experts, served", [(384, True), (128, True), (256, False)])
