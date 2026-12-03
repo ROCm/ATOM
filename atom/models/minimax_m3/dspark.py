@@ -716,11 +716,13 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         return out_ids[rank * bs : (rank + 1) * bs], None
 
     def head_and_sample(self, hidden, anchor_ids, num_draft):
-        if self._sharded_markov_sample():
-            return self._head_and_sample_sharded(hidden, anchor_ids, num_draft)
+        # The DP shard first: its gate holds only for a whole (TP 1) head, where
+        # it reads 1 / dp of it; a TP-sharded head never takes it.
         pad = self._dp_markov_sample_pad(hidden, anchor_ids)
         if pad is not None:
             return self._head_and_sample_dp(hidden, anchor_ids, num_draft, pad)
+        if self._sharded_markov_sample():
+            return self._head_and_sample_sharded(hidden, anchor_ids, num_draft)
         bs = anchor_ids.shape[0]
         base_logits = self.lm_head(hidden).view(bs, num_draft, -1)
         out_ids = anchor_ids.new_empty(bs, num_draft + 1)

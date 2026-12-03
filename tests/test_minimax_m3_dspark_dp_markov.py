@@ -120,16 +120,14 @@ def test_each_rank_picks_its_vocab_slice_and_keeps_its_rows(m3, monkeypatch):
     assert confidence is None
 
 
-def test_the_block_takes_the_tp_shard_then_the_dp_shard_then_the_whole_head(
-    m3, monkeypatch
-):
+def test_the_block_takes_the_dp_shard_before_the_tp_one(m3, monkeypatch):
+    """The DP shard reads 1 / dp of a whole head, so it goes first even where
+    the TP path would also take a TP 1 head."""
     draft = _draft(m3)
-    taken = []
-    draft._sharded_markov_sample = lambda: "tp" in taken
+    draft._sharded_markov_sample = lambda: True
     draft._head_and_sample_sharded = lambda *a: "tp"
     draft._head_and_sample_dp = lambda h, a, t, pad: ("dp", pad)
     hidden, anchors = torch.zeros(2, H, dtype=torch.bfloat16), torch.tensor([1])
-    taken.append("tp")
-    assert draft.head_and_sample(hidden, anchors, 2) == "tp"
-    taken.clear()
     assert draft.head_and_sample(hidden, anchors, 2) == ("dp", 3)
+    monkeypatch.setattr(m3, "shard_gemm_pad", lambda *a: None)
+    assert draft.head_and_sample(hidden, anchors, 2) == "tp"
