@@ -195,6 +195,209 @@ def test_glm53_checkpoint_surface_has_six_layers_and_no_embedding_or_head():
     assert not any(name.startswith(("embed_tokens.", "lm_head.")) for name in names)
 
 
+def _glm53_full_synthetic_model_and_weights():
+    dflash = _dflash()
+    profile = next(
+        profile
+        for profile in dflash.dflash2_contract.DFLASH2_PROFILES
+        if profile.profile_id == "glm53"
+    )
+    model = dflash.DFlash2Model.__new__(dflash.DFlash2Model)
+    nn.Module.__init__(model)
+    model.profile = profile
+
+    def parameter(owner, name, shape):
+        value = nn.Parameter(torch.zeros(shape))
+        setattr(owner, name, value)
+        return value
+
+    model.fc = nn.Linear(2, 2, bias=False)
+    model.hidden_norm = nn.Module()
+    parameter(model.hidden_norm, "weight", (2,))
+    model.final_norm = nn.Module()
+    parameter(model.final_norm, "weight", (2,))
+    model.layers = nn.ModuleList()
+    checkpoint = []
+    serial = 1
+
+    def direct(name, param):
+        nonlocal serial
+        checkpoint.append((name, torch.full_like(param, serial)))
+        serial += 1
+
+    def packed(name, param, shards):
+        nonlocal serial
+        width = param.shape[0] // len(shards)
+
+        def load(target, value, shard_id):
+            offset = shards.index(shard_id) * width
+            target.data[offset : offset + width].copy_(value)
+
+        param.weight_loader = load
+        for shard_id, source in zip(shards, name, strict=True):
+            checkpoint.append((source, torch.full_like(param[:width], serial)))
+            serial += 1
+
+    direct("fc.weight", model.fc.weight)
+    direct("hidden_norm.weight", model.hidden_norm.weight)
+    direct("norm.weight", model.final_norm.weight)
+
+    for index in range(6):
+        prefix = f"layers.{index}"
+        layer = nn.Module()
+        layer.attention_conv = nn.Module()
+        parameter(layer.attention_conv, "base_kernel", (2, 2, 2))
+        layer.attention_conv.kernel_projection = nn.Linear(2, 4, bias=False)
+        layer.self_attn = nn.Module()
+        layer.self_attn.qkv_proj = nn.Module()
+        qkv = parameter(layer.self_attn.qkv_proj, "weight", (6, 2))
+        layer.self_attn.o_proj = nn.Linear(2, 2, bias=False)
+        layer.self_attn.q_norm = nn.Module()
+        parameter(layer.self_attn.q_norm, "weight", (2,))
+        layer.self_attn.k_norm = nn.Module()
+        parameter(layer.self_attn.k_norm, "weight", (2,))
+        layer.input_layernorm = nn.Module()
+        parameter(layer.input_layernorm, "weight", (2,))
+        layer.post_attention_layernorm = nn.Module()
+        parameter(layer.post_attention_layernorm, "weight", (2,))
+        layer.mlp = nn.Module()
+        layer.mlp.gate_up_proj = nn.Module()
+        gate_up = parameter(layer.mlp.gate_up_proj, "weight", (4, 2))
+        layer.mlp.down_proj = nn.Linear(2, 2, bias=False)
+        layer.mlp_conv = nn.Module()
+        parameter(layer.mlp_conv, "base_kernel", (2, 2, 2))
+        layer.mlp_conv.kernel_projection = nn.Linear(2, 4, bias=False)
+        model.layers.append(layer)
+
+        direct(
+            f"{prefix}.attention_conv.base_kernel",
+            layer.attention_conv.base_kernel,
+        )
+        direct(
+            f"{prefix}.attention_conv.kernel_projection.weight",
+            layer.attention_conv.kernel_projection.weight,
+        )
+        packed(
+            (
+                f"{prefix}.self_attn.q_proj.weight",
+                f"{prefix}.self_attn.k_proj.weight",
+                f"{prefix}.self_attn.v_proj.weight",
+            ),
+            qkv,
+            ("q", "k", "v"),
+        )
+        direct(f"{prefix}.self_attn.o_proj.weight", layer.self_attn.o_proj.weight)
+        direct(f"{prefix}.self_attn.q_norm.weight", layer.self_attn.q_norm.weight)
+        direct(f"{prefix}.self_attn.k_norm.weight", layer.self_attn.k_norm.weight)
+        direct(f"{prefix}.input_layernorm.weight", layer.input_layernorm.weight)
+        direct(
+            f"{prefix}.post_attention_layernorm.weight",
+            layer.post_attention_layernorm.weight,
+        )
+        packed(
+            (
+                f"{prefix}.mlp.gate_proj.weight",
+                f"{prefix}.mlp.up_proj.weight",
+            ),
+            gate_up,
+            (0, 1),
+        )
+        direct(f"{prefix}.mlp.down_proj.weight", layer.mlp.down_proj.weight)
+        direct(f"{prefix}.mlp_conv.base_kernel", layer.mlp_conv.base_kernel)
+        direct(
+            f"{prefix}.mlp_conv.kernel_projection.weight",
+            layer.mlp_conv.kernel_projection.weight,
+        )
+
+    model.candidate_selector = nn.Module()
+    parameter(model.candidate_selector, "predecessor_codebook", (3, 2))
+    parameter(model.candidate_selector, "successor_codebook", (3, 2))
+    model.candidate_selector.hidden_projection = nn.Linear(2, 2, bias=False)
+    direct(
+        "candidate_selector.predecessor_codebook",
+        model.candidate_selector.predecessor_codebook,
+    )
+    direct(
+        "candidate_selector.successor_codebook",
+        model.candidate_selector.successor_codebook,
+    )
+    direct(
+        "candidate_selector.hidden_projection.weight",
+        model.candidate_selector.hidden_projection.weight,
+    )
+    return model, checkpoint
+
+
+def test_glm53_full_synthetic_checkpoint_loads_all_six_layers_and_groups():
+    model, checkpoint = _glm53_full_synthetic_model_and_weights()
+    checkpoint.extend(
+        [
+            ("embed_tokens.weight", torch.ones(3, 2)),
+            ("lm_head.weight", torch.ones(3, 2)),
+        ]
+    )
+
+    loaded = model.load_weights(iter(checkpoint))
+
+    expected = {name for name, _ in model.named_parameters()}
+    assert loaded == expected
+    assert len(model.layers) == 6
+    assert all(
+        torch.count_nonzero(param) == param.numel() for param in model.parameters()
+    )
+    assert not any(name.startswith(("embed_tokens.", "lm_head.")) for name in loaded)
+
+
+def test_glm53_full_synthetic_checkpoint_rejects_every_missing_group():
+    _model, checkpoint = _glm53_full_synthetic_model_and_weights()
+    for missing_index, (missing_name, _value) in enumerate(checkpoint):
+        model, fresh = _glm53_full_synthetic_model_and_weights()
+        without = fresh[:missing_index] + fresh[missing_index + 1 :]
+        with pytest.raises(ValueError, match="missing|incomplete"):
+            model.load_weights(iter(without))
+
+
+@pytest.mark.parametrize(
+    ("suffix", "message"),
+    [
+        ("self_attn.q_proj.weight", "qkv_proj.*missing packed shards.*q"),
+        ("self_attn.k_proj.weight", "qkv_proj.*missing packed shards.*k"),
+        ("self_attn.v_proj.weight", "qkv_proj.*missing packed shards.*v"),
+        ("mlp.gate_proj.weight", "gate_up_proj.*missing packed shards.*0"),
+        ("mlp.up_proj.weight", "gate_up_proj.*missing packed shards.*1"),
+    ],
+)
+def test_glm53_full_synthetic_checkpoint_rejects_incomplete_packed_groups(
+    suffix, message
+):
+    model, checkpoint = _glm53_full_synthetic_model_and_weights()
+    checkpoint = [entry for entry in checkpoint if entry[0] != f"layers.0.{suffix}"]
+    with pytest.raises(ValueError, match=message):
+        model.load_weights(iter(checkpoint))
+
+
+@pytest.mark.parametrize(
+    "duplicate",
+    [
+        "fc.weight",
+        "layers.0.self_attn.q_proj.weight",
+        "layers.0.mlp.gate_proj.weight",
+    ],
+)
+def test_glm53_full_synthetic_checkpoint_rejects_duplicate_weights(duplicate):
+    model, checkpoint = _glm53_full_synthetic_model_and_weights()
+    repeated = next(entry for entry in checkpoint if entry[0] == duplicate)
+    with pytest.raises(ValueError, match="duplicate"):
+        model.load_weights(iter([*checkpoint, repeated]))
+
+
+def test_glm53_full_synthetic_checkpoint_rejects_unexpected_weights():
+    model, checkpoint = _glm53_full_synthetic_model_and_weights()
+    checkpoint.append(("layers.6.not_a_parameter", torch.ones(2)))
+    with pytest.raises(ValueError, match="unexpected.*layers.6.not_a_parameter"):
+        model.load_weights(iter(checkpoint))
+
+
 def test_glm53_shares_target_embedding_head_and_global_topk():
     dflash = _dflash()
     model = dflash.DFlash2Model.__new__(dflash.DFlash2Model)
@@ -246,6 +449,70 @@ def test_glm53_draft_reader_uses_resolved_private_pool_dtype(
         speculative_config=SimpleNamespace(draft_kv_dtype=draft_dtype),
     )
     assert draft_kv.draft_kv_dtype(config) is torch_dtype
+
+
+@pytest.mark.parametrize(
+    ("requested", "dtype"),
+    [
+        ("bf16", torch.bfloat16),
+        ("fp8", torch.float8_e4m3fn),
+    ],
+)
+def test_glm53_bound_private_kv_reader_matches_allocated_pool(requested, dtype):
+    from atom.models.qwen38.dflash2_contract import validate_bound_dflash2_kv
+
+    caches = [[torch.zeros(2, 4, 8, dtype=dtype)] for _ in range(6)]
+    assert validate_bound_dflash2_kv(caches, requested, expected_layers=6) == dtype
+
+    wrong = [*caches]
+    wrong[4] = [torch.zeros(2, 4, 8, dtype=torch.float32)]
+    with pytest.raises(ValueError, match="layer 4.*dtype"):
+        validate_bound_dflash2_kv(wrong, requested, expected_layers=6)
+    with pytest.raises(ValueError, match="6.*layers"):
+        validate_bound_dflash2_kv(caches[:5], requested, expected_layers=6)
+
+
+def test_forced_acceptance_probe_preserves_target_greedy_tokens():
+    from tests.plugin.glm53_dflash2_target_preserving_launcher import (
+        target_preserving_rejection_sample,
+    )
+
+    seen = []
+
+    def original(draft_token_ids, *args, **kwargs):
+        seen.append(draft_token_ids.clone())
+        return draft_token_ids
+
+    draft = torch.tensor([9, 8, 7], dtype=torch.int32)
+    target_logits = torch.tensor([[0.0, 4.0, 1.0], [5.0, 0.0, 1.0], [0.0, 2.0, 6.0]])
+    actual = target_preserving_rejection_sample(
+        original,
+        draft,
+        object(),
+        object(),
+        object(),
+        object(),
+        target_logits,
+        object(),
+        object(),
+        synthetic_mode=True,
+    )
+    assert actual.tolist() == [1, 0, 2]
+    assert draft.tolist() == [9, 8, 7]
+
+    target_preserving_rejection_sample(
+        original,
+        draft,
+        object(),
+        object(),
+        object(),
+        object(),
+        target_logits,
+        object(),
+        object(),
+        synthetic_mode=False,
+    )
+    assert seen[-1].tolist() == [9, 8, 7]
 
 
 def test_glm53_plugin_capture_uses_one_based_ids_and_is_inert_when_disabled(

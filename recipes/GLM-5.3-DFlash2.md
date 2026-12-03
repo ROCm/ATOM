@@ -101,12 +101,23 @@ it separately as the **FP8 draft-KV variant**:
 Restart DFlash2 for `S=1`, `S=3`, and `S=7`. For S=7, run fresh servers with
 accepted draft counts `0 1 2 3 4 5 6 7 real`. The forced runs validate
 accepted-prefix commit and rejection; the natural run validates real sampling.
+Run that whole matrix for both explicit private draft KV settings:
+`--spec-decode-kv-cache-dtype bf16` and
+`--spec-decode-kv-cache-dtype fp8`.
 
 Every run must issue two requests sharing a prompt longer than `index_topk=2048`.
 The first request crosses DSA index selection, all 78 MLA cache rows, and shared
 IndexShare selections. The second request validates next-step state parity,
 prefix-cache restoration, and state/block relocation after the first request's
 accepted prefix. Inspect the private six-layer GQA draft pool separately.
+
+The opt-in test starts a target-only reference server, records greedy token and
+logprob continuations, then starts DFlash2 and compares both the full output and
+the next continuation at the same committed token prefix. Forced runs use a
+test-only rejection-sampler probe that preserves the target's greedy token IDs
+while forcing only the accepted length; no public debug API is added. Startup
+must log `DFlash2 private KV bound` with six layers and the requested dtype,
+proving allocator and reader binding agree.
 
 ## Five-task acceptance and performance procedure
 
@@ -157,21 +168,24 @@ pytest -q tests/model_ops/test_dflash2_unified_attention.py
 
 ## Opt-in real TP4 lifecycle
 
-Each accepted-count run needs a fresh server because synthetic acceptance is a
-startup contract. The final `real` run uses natural acceptance and sets no
-floor.
+Each accepted-count and draft-KV combination needs a fresh server because
+synthetic acceptance and cache dtype are startup contracts. The final `real`
+run for each dtype uses natural acceptance and sets no floor.
 
 ```bash
 srun --gres=gpu:gfx950-mi355x:4 --cpus-per-task=32 --mem=0 --time=12:00:00 \
   bash -lc '
     set -euo pipefail
-    for accepted in 0 1 2 3 4 5 6 7 real; do
-      ATOM_RUN_GLM53_DSA_DFLASH2_TP4_INTEGRATION=1 \
-      ATOM_GLM53_DSA_TARGET_MODEL="${TARGET_MODEL}" \
-      ATOM_GLM53_DSA_DFLASH2_MODEL="${DFLASH_MODEL}" \
-      ATOM_GLM53_DSA_DFLASH2_ACCEPTED_DRAFTS="${accepted}" \
-      python -m pytest -q -s \
-        tests/plugin/test_vllm_glm53_dsa_dflash2_tp4_integration.py
+    for draft_kv in bf16 fp8; do
+      for accepted in 0 1 2 3 4 5 6 7 real; do
+        ATOM_RUN_GLM53_DSA_DFLASH2_TP4_INTEGRATION=1 \
+        ATOM_GLM53_DSA_TARGET_MODEL="${TARGET_MODEL}" \
+        ATOM_GLM53_DSA_DFLASH2_MODEL="${DFLASH_MODEL}" \
+        ATOM_GLM53_DSA_DFLASH2_DRAFT_KV_DTYPE="${draft_kv}" \
+        ATOM_GLM53_DSA_DFLASH2_ACCEPTED_DRAFTS="${accepted}" \
+        python -m pytest -q -s \
+          tests/plugin/test_vllm_glm53_dsa_dflash2_tp4_integration.py
+      done
     done
   '
 ```

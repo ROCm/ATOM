@@ -8,6 +8,7 @@ import hashlib
 import importlib.metadata
 import importlib.util
 import inspect
+import logging
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,7 +32,12 @@ from vllm.model_executor.models.qwen3_dflash2 import (
 from vllm.model_executor.models.utils import maybe_prefix
 
 from atom.model_ops.dflash2_conv import dflash2_grouped_conv
-from atom.models.qwen38.dflash2_contract import validate_dflash2_admission
+from atom.models.qwen38.dflash2_contract import (
+    validate_bound_dflash2_kv,
+    validate_dflash2_admission,
+)
+
+logger = logging.getLogger("atom")
 
 PINNED_VLLM_VERSION = "0.31.0"
 PINNED_VLLM_COMMIT = "db9527a46873454610df6dbedf79a36d6bf1a7f6"
@@ -611,6 +617,9 @@ class DFlash2Qwen3ForCausalLM(VllmDFlash2Qwen3ForCausalLM):
                 f"{geometry.profile.tap_adapter_id!r} is not registered in the "
                 "vLLM plugin yet"
             )
+        self._dflash2_profile = geometry.profile
+        self._draft_kv_requested = getattr(speculative_config, "kv_cache_dtype", None)
+        self._draft_kv_contract_logged = False
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
     def forward(
@@ -629,6 +638,26 @@ class DFlash2Qwen3ForCausalLM(VllmDFlash2Qwen3ForCausalLM):
         context_slot_mapping=None,
     ) -> None:
         _require_text_positions(context_positions)
+        if (
+            context_slot_mapping is not None
+            and self._draft_kv_requested is not None
+            and not self._draft_kv_contract_logged
+        ):
+            caches = [layer.self_attn.attn.kv_cache for layer in self.model.layers]
+            dtype = validate_bound_dflash2_kv(
+                caches,
+                self._draft_kv_requested,
+                expected_layers=self._dflash2_profile.num_hidden_layers,
+            )
+            logger.info(
+                "DFlash2 private KV bound: profile=%s layers=%d "
+                "requested=%s dtype=%s",
+                self._dflash2_profile.profile_id,
+                len(caches),
+                self._draft_kv_requested,
+                dtype,
+            )
+            self._draft_kv_contract_logged = True
         return super().precompute_and_store_context_kv(
             context_states,
             context_positions,

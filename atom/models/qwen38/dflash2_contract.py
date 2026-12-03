@@ -517,6 +517,55 @@ def validate_text_only_request(
         )
 
 
+def validate_bound_dflash2_kv(
+    layer_caches, requested: str, *, expected_layers: int
+) -> torch.dtype:
+    """Validate the private draft reader against vLLM's allocated cache views."""
+    caches = tuple(layer_caches)
+    if len(caches) != expected_layers:
+        raise ValueError(
+            f"DFlash2 expected bound KV for {expected_layers} layers, "
+            f"got {len(caches)}"
+        )
+    expected_itemsize = {"bf16": 2, "bfloat16": 2, "fp8": 1}.get(requested)
+    if expected_itemsize is None:
+        raise ValueError(
+            "DFlash2 draft KV dtype must be bf16/bfloat16 or fp8, " f"got {requested!r}"
+        )
+
+    def tensors(value):
+        if isinstance(value, torch.Tensor):
+            return (value,)
+        if isinstance(value, dict):
+            return tuple(
+                tensor for child in value.values() for tensor in tensors(child)
+            )
+        if isinstance(value, (list, tuple)):
+            return tuple(tensor for child in value for tensor in tensors(child))
+        return ()
+
+    observed_dtype = None
+    for layer, cache in enumerate(caches):
+        bound = tensors(cache)
+        if not bound:
+            raise ValueError(f"DFlash2 layer {layer} has no bound private KV tensor")
+        for tensor in bound:
+            if tensor.dtype.itemsize != expected_itemsize:
+                raise ValueError(
+                    f"DFlash2 layer {layer} bound KV dtype {tensor.dtype} "
+                    f"does not match requested {requested}"
+                )
+            if observed_dtype is None:
+                observed_dtype = tensor.dtype
+            elif tensor.dtype != observed_dtype:
+                raise ValueError(
+                    f"DFlash2 layer {layer} bound KV dtype {tensor.dtype} "
+                    f"differs from {observed_dtype}"
+                )
+    assert observed_dtype is not None
+    return observed_dtype
+
+
 def reject_qwen38_mono(enabled: bool) -> None:
     if enabled:
         raise ValueError(
