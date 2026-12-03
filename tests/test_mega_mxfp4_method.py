@@ -4,13 +4,20 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from import_guard import skip_if_dependency_missing
+from aiter_stub import atom_without_aiter
 
-try:
-    # aiter/triton absent under bare non-GPU pytest
-    import atom.model_ops.moe as moe_mod
-except ImportError as exc:
-    skip_if_dependency_missing(exc, "requires full atom import env")
+moe_mod = None
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _moe_module():
+    """`atom.model_ops.moe`; on a host without a usable AITER (the CPU job)
+    loaded against its stand-ins, so these cases run there too."""
+    global moe_mod
+    with atom_without_aiter() as load:
+        moe_mod = load("atom.model_ops.moe")
+        yield
+    moe_mod = None
 
 
 def test_mega_method_is_mxfp4_specialization():
@@ -46,6 +53,8 @@ def _mxfp4_method(monkeypatch, gfx, fp8_activations):
     monkeypatch.setattr(moe_mod.envs, "is_set", lambda _name: True)
     monkeypatch.setattr(moe_mod.envs, "ATOM_USE_TRITON_MOE", False)
     monkeypatch.setattr(moe_mod.envs, "ATOM_MOE_GU_ITLV", False)
+    # AITER_FLYDSL_USE_HERD unset, as by default (AITER's stand-in reads it set).
+    monkeypatch.setattr(moe_mod, "_FLYDSL_USE_HERD", False)
     quant_config = SimpleNamespace(
         quant_type=object(), quant_dtype=object(), quant_method=None, is_dynamic=True
     )

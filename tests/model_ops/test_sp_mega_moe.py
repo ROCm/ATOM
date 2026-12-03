@@ -90,9 +90,7 @@ def test_mega_moe_runs_where_aiter_picks_fp4_activations(
     )
     if not use_mega:
         return
-    layer.sp_mega_moe = SimpleNamespace(
-        runs=backend.runs, forward=Mock(), serves_block=False
-    )
+    layer.sp_mega_moe = SimpleNamespace(runs=backend.runs, forward=Mock())
     x, logits = torch.ones(rows, 8), torch.zeros(rows, 128)
     out = moe.FusedMoE.forward_impl(layer, x, logits)
     assert out is layer.sp_mega_moe.forward.return_value

@@ -166,8 +166,6 @@ class SPMegaMoE:
     """Shared collective runtime; outputs own their storage across layer calls."""
 
     name = "SP MegaMoE"
-    # FusedMoE.forward_impl dispatches the steps `runs` takes.
-    serves_block = False
 
     def __init__(self, runtime, layer, num_layers, group):
         self.runtime = runtime
@@ -294,9 +292,6 @@ class TPMegaMoE(SPMegaMoE):
     """
 
     name = "TP MegaMoE"
-    # The model's MoE block calls `forward` (it covers the shared expert), not
-    # FusedMoE.forward_impl.
-    serves_block = True
 
     def __init__(self, runtime, layer, num_layers, group):
         super().__init__(runtime, layer, num_layers, group)

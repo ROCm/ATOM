@@ -316,6 +316,37 @@ def test_every_step_runs_the_kernel_and_is_reduced_once(m3, world, rows):
     assert calls == [(rows, moe.tp_mega_shared)]
 
 
+@pytest.mark.parametrize("tp_mega", [True, False])
+def test_the_block_forward_dispatches_to_the_kernel_op(m3, world, monkeypatch, tp_mega):
+    """`MiniMaxM3MoE.forward` is the production entry: under TP MegaMoE it runs
+    the block through `tp_mega_moe_forward_op` (looked up by `layer_name` in
+    the static forward context), whose output is already reduced; otherwise
+    it runs the standard (TP-partial) path."""
+    calls = []
+
+    def forward(experts, hidden, logits, shared):
+        calls.append(hidden.shape[0])
+        return hidden * 3
+
+    moe = _moe(world.real_moe, SimpleNamespace(forward=forward))
+    moe.tp_mega = tp_mega
+    moe.layer_name = "model.layers.0.block_sparse_moe"
+    moe._forward = lambda hidden: hidden * 5
+    context = {moe.layer_name: moe}
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context=context)
+    )
+    # The op's Python implementation runs directly on eager CPU tensors.
+    op_globals = m3.tp_mega_moe_forward_op.__wrapped__.__globals__
+    monkeypatch.setitem(op_globals, "get_current_atom_config", lambda: config)
+    hidden = torch.ones(2, 3, 4)
+    out = moe.forward(hidden)
+    assert out.shape == hidden.shape
+    torch.testing.assert_close(out, hidden * (3 if tp_mega else 5))
+    assert calls == ([6] if tp_mega else [])
+    assert world.log == []
+
+
 @pytest.mark.parametrize("selected", [True, False])
 def test_tp_mega_layer_is_the_moe_layers_under_the_mega_backend(
     m3, monkeypatch, selected

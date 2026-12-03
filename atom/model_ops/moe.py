@@ -5949,12 +5949,10 @@ class FusedMoE(torch.nn.Module):
         assert self.quant_method is not None
 
         # Decided here, at run time: the row count is symbolic while compiling.
-        # (TP MegaMoE covers the shared expert too: the model's MoE block
-        # calls it, see `TPMegaMoE.serves_block`.)
-        if (
-            self.sp_mega_moe is not None
-            and not self.sp_mega_moe.serves_block
-            and self.sp_mega_moe.runs(hidden_states.shape[0])
+        # (A TP MegaMoE layer never gets here: the model's MoE block calls its
+        # backend, which covers the shared expert too.)
+        if self.sp_mega_moe is not None and self.sp_mega_moe.runs(
+            hidden_states.shape[0]
         ):
             return self.sp_mega_moe.forward(self, hidden_states, router_logits)
 
