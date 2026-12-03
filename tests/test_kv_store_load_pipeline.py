@@ -21,10 +21,12 @@ same windows on every stage.
 
 from __future__ import annotations
 
+import ast
 import inspect
 import logging
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -46,7 +48,6 @@ from test_umbp_store_offload import _key as _store_key
 from atom.config import KVCacheTensor
 from atom.kv_transfer.offload import atom_lmcache_staging
 from atom.kv_transfer.offload import tier_copy_stream as tier_copy_stream_mod
-from atom.kv_transfer.offload.dense import triton_kv_staging
 from atom.kv_transfer.offload.kv_store import pool as pool_mod
 from atom.kv_transfer.offload.kv_store import worker as store_worker_mod
 from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata
@@ -821,10 +822,24 @@ def test_a_copy_stream_is_its_threads_current_stream(monkeypatch):
     assert TierCopyStream("cpu", dedicated=True, forward_stream=None).mode == "forward"
 
 
+def _source_without_import(path: Path, name: str) -> str:
+    """Function ``name``'s source in the module at ``path``, read without
+    importing it: `triton_kv_staging` imports triton, which the CPU suite
+    does not have."""
+    text = path.read_text(encoding="utf-8")
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return ast.get_source_segment(text, node)
+    raise AssertionError(f"{name} not in {path}")
+
+
 def test_the_load_path_uploads_nothing_pageable():
     """The prepared block ids go up pinned and non-blocking, and the image
     copies never take the `_build_meta` path (pageable uploads)."""
-    source = inspect.getsource(triton_kv_staging.prepare_chunk_major_groups)
+    staging = (
+        Path(atom_lmcache_staging.__file__).parent / "dense" / "triton_kv_staging.py"
+    )
+    source = _source_without_import(staging, "prepare_chunk_major_groups")
     assert "pin_memory()" in source and "non_blocking=False" not in source
     for name in ("_gather", "_scatter", "_copy_segments"):
         code = inspect.getsource(getattr(UMBPStateCodec, name))

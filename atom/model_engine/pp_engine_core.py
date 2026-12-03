@@ -73,8 +73,10 @@ class PPEngineCoreProc(EngineCore):
         # only way that decision reaches a dict it has no handle on.
         self.scheduler.on_save_abandoned = self._forget_pp_save_quorum
         # A lazy offload tier gives up on its own demotions, which the
-        # scheduler does not track.
-        bind = getattr(self.scheduler.kv_connector, "bind_save_abandoned", None)
+        # scheduler does not track. getattr: a test double may stand in for
+        # the scheduler.
+        connector = getattr(self.scheduler, "kv_connector", None)
+        bind = getattr(connector, "bind_save_abandoned", None)
         if callable(bind):
             bind(self._forget_pp_save_quorum)
         logger.info(

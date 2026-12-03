@@ -256,6 +256,9 @@ def _pp_head(monkeypatch, connector, scheduler):
     monkeypatch.setattr(pp_engine_core, "PPStageTransport", lambda *a, **k: reports)
     config = SimpleNamespace(
         pipeline_parallel_size=PP,
+        # One rank a stage; no transfer config, so no stage pushes its load
+        # terminals (`stages_push_load_terminals`): they come with the polls.
+        tensor_parallel_size=1,
         parallel_config=SimpleNamespace(
             pipeline_parallel_rank=0, pp_meta_addrs=[], pp_token_addr=""
         ),
