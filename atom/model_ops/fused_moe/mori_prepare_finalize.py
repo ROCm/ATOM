@@ -69,8 +69,7 @@ def refuse_unsupported_local_replica(expert_layout) -> None:
             "as a LOCAL_REPLICA, which MegaMoE's MoRI dispatch gives wrong output "
             "for (ROCm/aiter#8734). Use MegaMoE's compact dispatch "
             "(ATOM_MEGA_STAGE1_FUSED=1, ATOM_MEGA_STAGE2_FUSED=1, "
-            "MEGA_DISPATCH_WIRE=fp4, or fp8 with AITER_FORCE_A8W4=1) or run "
-            "without EPLB."
+            "MEGA_DISPATCH_WIRE=fp8 or fp4) or run without EPLB."
         )
 
 
