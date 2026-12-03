@@ -369,6 +369,8 @@ class MiniMaxM3MoE(nn.Module):
                 prefix=f"{prefix}.shared_experts",
             )
 
+    # `sp_prefill` mirrors this forward on the FlyDSL chain path (`_route`,
+    # `_moe_chain`: router, experts, shared expert, `combine`): change both.
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         orig_shape = hidden_states.shape
         hidden_states = hidden_states.view(-1, orig_shape[-1])
