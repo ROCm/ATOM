@@ -882,7 +882,8 @@ def _alloc_emit(
 # Triton otherwise -- including the small-row W2048 cells, where Triton wins
 # wall (21-28us against aiter's 30-32us) although aiter is faster on device
 # (hence the strict `>` on the width term). Above that work sit the
-# 8K-16K-token chunks native prefill emits in. W2049-4095 with few rows is not
+# 8K-16K-token chunks native prefill emits in once the context passes ~64K
+# (8K chunks) / ~32K (16K chunks) tokens. W2049-4095 with few rows is not
 # measured; it sits between the W2048 cells (Triton wins wall) and the W4096
 # cells (aiter wins wall) and goes to aiter, as on main.
 #

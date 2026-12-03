@@ -45,8 +45,8 @@ class TestSelectorDispatch:
         )
 
     def test_narrow_rows_stay_on_triton(self, m):
-        # One-row prefill (decode_max_q == 0): below 512 without emission, and at
-        # any width with it, the call stays on Triton.
+        # One-row prefill (decode_max_q == 0): below 512 without emission, and up
+        # to W2048 with it, the call stays on Triton.
         for width in (1, 64, m._AITER_MIN_PREFILL_WIDTH - 1):
             assert not self._gfx950_wins(m, width, emit=False)
         for width in (1, 64, 768, 1024, m._AITER_MIN_WIDTH_WITH_EMIT - 1):
@@ -55,7 +55,7 @@ class TestSelectorDispatch:
     def test_emission_raises_the_bar(self, m):
         # The second launch costs ~9us of host time a short eager prefill pays,
         # so a one-row emitting prefill (far below the work gate) stays on
-        # Triton at every width that takes aiter without emission.
+        # Triton at every width up to W2048 that takes aiter without emission.
         assert m._AITER_MIN_PREFILL_WIDTH < m._AITER_MIN_WIDTH_WITH_EMIT
         for width in (
             m._AITER_MIN_PREFILL_WIDTH,
