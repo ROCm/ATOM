@@ -64,14 +64,16 @@ skipped after a failed prefill adds none.
 | Metric | Type / unit | Labels | Recorded when |
 | --- | --- | --- | --- |
 | `mesh_route_branch_total` | Counter, decisions | `pool`, `policy`, `branch` (see [Branches](#branches)) | Every selection, including one in a pool without candidates. |
-| `mesh_route_prefix_match_ratio` | Histogram, ratio 0 to 1 | `pool`, `policy` | `cache_aware` branches `affinity` and `relocate`. |
+| `mesh_route_prefix_match_ratio` | Histogram, ratio 0 to 1 | `pool`, `policy` | `cache_aware` branches `affinity` and `relocate`; every `agentic` branch except `unmatched`. |
 | `mesh_route_selected_worker_active_requests` | Histogram, active requests | `pool`, `policy`, `branch` | Every selection that picks a worker, before the router adds the request (see [below](#selected-workers-active-requests)). |
 | `mesh_session_worker_change_total` | Counter, requests | `pool`, `reason`: `rebind`, `expired`, `rank_mapping` | A `dp_sticky` session request is sent to a different worker (URL and DP rank) than the session's previous request (see [below](#worker-changes)). |
 | `mesh_selected_dp_rank_total` | Counter, dispatches | `pool`, `worker` (base URL), `dp_rank` (rank or `none`) | HTTP routers send a request, after DP rank mapping (see [below](#dp-ranks)). |
 | `mesh_route_cache_tokens_total` | Counter, tokens | `pool` (`regular` or `prefill`), `kind`: `prompt`, `cached` | HTTP routers; the response reported cached tokens. Any policy (see [below](#router-estimate-and-engine-reported-cached-tokens)). |
-| `mesh_route_cache_estimate_tokens_total` | Counter, tokens | `pool`, `kind`: `prompt`, `estimated`, `actual` | The same, when the policy also estimated a hit on the worker the prompt ran on; today only `cache_aware`. |
+| `mesh_route_cache_estimate_tokens_total` | Counter, tokens | `pool`, `kind`: `prompt`, `estimated`, `actual` | The same, when the policy also estimated a hit on the worker the prompt ran on: `cache_aware` and `agentic`. |
 | `mesh_route_cache_estimate_error_ratio` | Histogram, ratio -1 to 1 | `pool` | Same requests: (estimated - actual) / prompt tokens. |
 | `mesh_kv_events_dropped_predictions_total` | Counter, prompts | `model`, `pool` | `--kv-events`: a prompt routed to a worker is left out of the KV index's predictions, as the writer of its partition is behind. The first drop in a partition also logs a warning. |
+| `mesh_kv_storage_lookups_total` | Counter, lookups | `source` (a store of `/kv_storage/sources`), `result`: `hit`, `miss`, `skipped`, `timeout`, `error`, `breaker_open`, `overloaded`, `unreadable` | `--kv-storage-weight` above 0: a request asks a store its candidate workers read what it holds of the prompt (see [below](#store-lookups)). |
+| `mesh_kv_storage_lookup_duration_seconds` | Histogram, seconds | `source` | The same, for each lookup sent to the store's pools: from its first request to its last answer, or to `--kv-storage-deadline-ms`. |
 | `mesh_prefix_hash_policy_branch_total` | Counter, decisions | `branch` | `prefix_hash`, the same branches without `pool`. Deprecated by [#3141] for `mesh_route_branch_total{policy="prefix_hash"}`. |
 
 Histogram buckets:
@@ -79,7 +81,9 @@ Histogram buckets:
 - prefix match ratio: 0, 0.1, 0.2, ..., 0.9, 0.95, 1;
 - selected worker's active requests: 0, 1, 2, 4, ..., 4096;
 - estimate error ratio: -1, -0.5, -0.25, -0.1, -0.05, -0.01, 0, 0.01, 0.05,
-  0.1, 0.25, 0.5, 1.
+  0.1, 0.25, 0.5, 1;
+- store lookup duration: `--prometheus-duration-buckets`, by default 0.001 to
+  240 s.
 
 ## Branches
 
@@ -109,6 +113,13 @@ Defaults are the CLI defaults.
 | | `no_tokens` | The request has no tokens: no worker. | |
 | `dp_sticky` | `hit`, `new`, `rebind`, `expired` | See [session affinity](#session-affinity). | |
 | | `no_session` | No `x-session-id` header: the least-loaded worker. | |
+| `agentic` | `hit` | The lowest [prefill cost](agentic_cost.md); the KV event index says it holds the longest prefix. | ratio, estimate |
+| | `relocate` | The lowest cost, though the index says another worker holds a longer prefix: that worker's queue outweighs the reuse. | ratio, estimate when the index knows the worker |
+| | `miss` | The lowest cost; by the index, no candidate holds any of the prompt. | ratio, estimate when the index knows the worker |
+| | `text_hit` | The request cannot match the index (no tokens, media, or no candidate's events indexed): the lowest cost, crediting the healthy candidate holding the longest match in the text tree. | ratio, estimate |
+| | `text_relocate` | The same, but another worker holds the longest text match. | ratio |
+| | `text_miss` | The same; nothing in the text tree matches. | ratio |
+| | `unmatched` | Neither tokens nor text: the lowest cost by load. | |
 
 ## Reading the values
 
@@ -141,22 +152,35 @@ workers, and on `affinity` that cache hits queue behind other requests.
 `dp_sticky` pins a session, identified by a non-empty `x-session-id` header,
 to a worker (URL and DP rank) in router memory:
 
-- `hit`: the pinned worker is healthy and its circuit breaker admits requests;
+- `hit`: the pinned worker is healthy and its circuit breaker admits requests,
+  and no request of the session has failed since it was last placed;
 - `new`: first request of the session; it goes to the worker with the fewest
   live sessions, ties broken by load;
 - `rebind`: the pinned worker is unhealthy, removed or circuit-open, or under
-  idx2idx not among the prefill candidates the decode's rank leaves, so the
-  session is reassigned like a new one;
-- `expired`: the session was idle for more than 120 minutes and is reassigned.
+  idx2idx not among the prefill candidates the decode's rank leaves, or a
+  request of the session failed on the pinned worker with a server error or got
+  no response, so the session's next request (a retry included) is placed again
+  like a new one, away from every worker it failed on since its last hit while
+  another one is healthy. A late failure on a worker the session has left does
+  not count; one from an older placement on the worker the session is pinned to
+  again does, and places it once more. Under `--atom-pd-rank-mapping-policy
+  idx2idx`, a failed prefill also releases the decode pin, although the decode
+  was never sent. HTTP, PD and ext_proc routing report failures; gRPC does not.
+  For HTTP and PD routing a body that breaks after a successful status is not a
+  failure; ext_proc also reports an upstream reset or timeout after the response
+  started;
+- `expired`: the session was idle for more than 120 minutes and is reassigned,
+  still away from the workers it failed on since its last hit.
 
 With N turns per session and stable workers, the hit rate approaches
-(N - 1) / N, and `rebind` points at worker churn. Under idx2idx a prefill pin
-holds only while decode lands on its rank: with a decode policy that does not
-follow the session, about (D - 1) / D of turns rebind, D being the decode's DP
-size. A rebind picks the prefill with the fewest live sessions on the decode's
-rank, which can be another instance than the old pin's, where `main` kept the
-instance and remapped only the rank. A router restart makes every session `new`
-again. Each pool that runs `dp_sticky` records its own branches.
+(N - 1) / N, and `rebind` points at worker churn or failing requests. Under
+idx2idx a prefill pin holds only while decode lands on its rank: with a decode
+policy that does not follow the session, about (D - 1) / D of turns rebind, D
+being the decode's DP size. A rebind picks the prefill with the fewest live
+sessions on the decode's rank, which can be another instance than the old
+pin's, where `main` kept the instance and remapped only the rank. A router
+restart makes every session `new` again. Each pool that runs `dp_sticky`
+records its own branches.
 
 ### Worker changes
 
@@ -180,9 +204,10 @@ the decode's rank is unavailable; a remap therefore takes a health or
 membership change between planning and reservation. Two in-flight requests of
 one session also record `rank_mapping` without a remap when either of them
 rebinds the pin: the one dispatched second finds the reassignment taken. A
-session that moves leaves its KV
-cache on the old worker. The HTTP routers and the external-processing PD
-executor record it; gRPC routers do not.
+session that moves leaves its KV cache on the old worker. The HTTP routers and the
+external-processing PD executor record it when they send the request, and
+external-processing single-worker routes when they hand the route to Envoy;
+gRPC routers do not.
 
 ### DP ranks
 
@@ -211,7 +236,10 @@ match ratio only when it picked the worker holding the best match, which covers
 every `affinity` decision and any `relocate` that happened to pick it. With
 `--kv-events`, its `kv_affinity` decisions estimate the selection from the KV
 event index, short of the block of the prompt's last token, which the engine
-always computes. The
+always computes. With `--kv-storage-weight`, they add what the engine will load
+from the Mooncake Store the worker reads, by ATOM's load rule. When that store
+does not answer, the match rate counts the device cache alone and the decision
+has no estimate. The
 router drops the estimate when it sends the prompt to a different worker than
 the policy chose, because DP ranks keep separate KV caches; under
 `--atom-pd-rank-mapping-policy idx2idx` that takes a health or membership change
@@ -222,11 +250,34 @@ between planning and reservation.
 On the tree's branches, the two differ because the ratio counts characters
 while the engine counts tokens in blocks, and the tree does not see engine
 eviction, chat templates or KV offload. `kv_affinity` counts tokens: the
-blocks the index matches, short of the last token's block, over the prompt's
-tokens. It differs where the index is not the engine's cache at that moment:
-batches not applied yet, blocks evicted since, and predictions for a worker
-without exact events. A positive error means the router overestimated; a
+blocks the index matches, short of the last token's block, and with
+`--kv-storage-weight` what the engine will load from the store, over the
+prompt's tokens. It differs where the index is not the engine's cache at that
+moment: batches not applied yet, blocks evicted since, and predictions for a
+worker without exact events. A positive error means the router overestimated; a
 negative one means the engine reused more than predicted.
+
+### Store lookups
+
+With `--kv-storage-weight` above 0, `cache_aware` asks each Mooncake Store its
+candidate workers read what it holds of the prompt, by ATOM's keys, before
+choosing. `result` says how a lookup ended:
+
+- `skipped`: not asked, as the engine would load nothing past the device
+  cache's hit even if the store held the whole prompt.
+- `hit` or `miss`: the pools' answers say the store holds the prompt's first
+  chunks, or not its first one.
+- `timeout`: a request to the pools was still out at
+  `--kv-storage-deadline-ms`. The lookup has no answer at all, not even from
+  the pools that answered in time.
+- `error`: no pool answered for the first chunk past those held.
+- `breaker_open`: not asked, as 5 `timeout` or `error` lookups in a row opened
+  the store's breaker; after 10 s one lookup probes the store again.
+- `overloaded`: not asked, as its requests would take the store's lookups past
+  256 requests out to its pools.
+- `unreadable`: not asked, as the store failed ATOM's chain check.
+
+A lookup without an answer gives the workers that read the store no store hit.
 
 ## Example queries
 

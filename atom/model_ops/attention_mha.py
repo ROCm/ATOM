@@ -20,6 +20,7 @@ from atom.model_ops.base_attention import (
     dense_decode_splits,
     flydsl_decode_seqs,
     gluon_decode_over_limit,
+    reject_per_token_scales_on_unified,
     run_pa_decode,
     run_pa_fwd_asm,
 )
@@ -199,30 +200,7 @@ class PagedAttentionImpl(nn.Module):
         return q.shape[1] % k.shape[1] == 0
 
     def _reject_per_token_scales_on_unified(self, k_scale, v_scale, phase: str):
-        """unified_attention carries one descale for the whole tensor.
-
-        Feeding it a per-token cache is not an error downstream, just wrong
-        numbers, so it has to be refused here. Both phases route into unified on
-        the same conditions, so both check.
-        """
-        if (k_scale is not None and k_scale.numel() > 1) or (
-            v_scale is not None and v_scale.numel() > 1
-        ):
-            if phase == "decode" and not pa_decode_gluon_supports_arch():
-                reason = (
-                    "set ATOM_PA_FLYDSL=1"
-                    if not envs.ATOM_PA_FLYDSL
-                    else "FlyDSL paged decode did not take this call"
-                )
-                raise NotImplementedError(
-                    f"layer {self.layer_num} cannot decode its per-token FP8 KV "
-                    f"cache on this GPU: {reason}, unified_attention cannot "
-                    "carry per-token KV scales, and there is no gluon fallback"
-                )
-            raise NotImplementedError(
-                f"layer {self.layer_num} takes unified_attention for {phase}, "
-                "which cannot carry its per-token KV scales"
-            )
+        reject_per_token_scales_on_unified(self.layer_num, k_scale, v_scale, phase)
 
     def forward_impl(
         self,
@@ -1232,6 +1210,34 @@ class PagedAttentionImpl(nn.Module):
         )
 
 
+class MiniMaxM3DenseAttentionImpl(PagedAttentionImpl):
+    """MiniMax-M3's dense attention layers (those its `sparse_attention_freq`
+    marks 0; M3's original checkpoints have them): the shared paged attention,
+    whose prefill attention, on a prefill padded to a token-graph bucket,
+    attends the step's scheduled rows, as the eager step does, and hands the
+    bucket back with zeros past them. The cache write before it takes the
+    bucket's rows and skips the pads' -1 slots, as on a padded decode step. A
+    decode step runs the shared impl's code alone."""
+
+    def _attend_scheduled_rows(self, attend, q, k, v, *args):
+        """``attend``, a prefill backend of the shared impl, on the scheduled
+        rows of ``q``, ``k`` and ``v``; ``args`` are the caches, their scales
+        and the forward context a backend takes after them."""
+        rows, height = args[-1].context.scheduled_tokens, q.shape[0]
+        if not 0 < rows < height:
+            return attend(q, k, v, *args)
+        out = attend(q[:rows], k[:rows], v[:rows], *args)
+        return torch.cat((out, out.new_zeros((height - rows, *out.shape[1:]))))
+
+    def prefill_attention(self, q, k, v, *args):
+        return self._attend_scheduled_rows(super().prefill_attention, q, k, v, *args)
+
+    def prefill_attention_triton(self, q, k, v, *args):
+        return self._attend_scheduled_rows(
+            super().prefill_attention_triton, q, k, v, *args
+        )
+
+
 # What aiter's fused QK-norm / rope / cache writer calls a cache format (anything
 # else it takes as "auto"): ATOM's `fp4` is its "mxfp4". One table for both caches.
 _AITER_WRITER_DTYPE = {"fp8": "fp8", "fp4": "mxfp4", "nvfp4": "nvfp4"}
@@ -1389,8 +1395,15 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             self.nvfp4_k_scale: torch.Tensor | None = None
             self.nvfp4_v_scale: torch.Tensor | None = None
             # here, not per call: it needs FlyDSL, which other caches / families lack
+            from aiter.ops.flydsl.kernels.sparse_pa_nvfp4_decode import (
+                decode_select_supported,
+            )
+
             self._sparse_pa_nvfp4_decode = sparse_pa_nvfp4_decode
             self._sparse_pa_nvfp4_prefill = sparse_pa_nvfp4_prefill
+            # aiter selects the top-16 inside the attention (ROCm/aiter#8575, merged);
+            # the per-step shape gate is _fused_index_select.
+            self._decode_select_supported = decode_select_supported
         # The sparse PA writes o_proj's per-token FP8 input itself (aiter #7401)
         # on a GPU without gluon, whose sparse PA is FlyDSL's on every call, and
         # over an FP8 KV cache, the one measured. One KV head: a token's row is
@@ -1724,12 +1737,13 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
 
     def _metadata_rows(self, q, covered: int) -> int:
         """The rows of ``q`` this prefill's sparse metadata covers: what the selector
-        writes and so all attention may read (a DP step can hand ``q`` more). Only the
-        FP4 indexes keep to it; the others run every row."""
-        if self.index_cache_dtype not in FP4_CACHE_DTYPES:
-            return q.shape[0]
-        assert covered <= q.shape[0], (covered, q.shape)
-        return covered
+        writes and so all attention may read. A prefill padded to a token-graph bucket
+        hands ``q`` more: the cache write skips those rows' -1 slots, the selector and
+        the attention keep to the covered ones. A PCP rank's ``q`` is a shard of them
+        (never with an FP4 cache: `minimax_m3.config`)."""
+        if self.index_cache_dtype in FP4_CACHE_DTYPES:
+            assert covered <= q.shape[0], (covered, q.shape)
+        return min(covered, q.shape[0])
 
     @mark_trace(prefix="sparse_attention_prefill", torch_compile=False)
     def _sparse_prefill(
@@ -2003,6 +2017,25 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             **self._select_page_kwargs,
         )
 
+    def _fused_index_select(self, rows: int, sparse_metadata) -> bool:
+        """Whether this decode step lets the NVFP4 attention select the top-16 itself:
+        an NVFP4 KV cache with a one-GPU NVFP4 index and a non-empty context, at a row
+        count aiter's ``decode_select_supported`` admits (it also enforces topk == 16).
+        Anything else keeps scorer + selector, which also serves an all-empty step
+        (an idle DP rank's eager decode has ``max_seq_len == 0``; the fused route needs
+        a positive ``index_max_seq_len``).
+        """
+        if (
+            self.kv_cache_dtype != "nvfp4"
+            or sparse_metadata.max_seq_len <= 0
+            or self.indexer_cp_group is not None
+            or self.index_cache_dtype not in FP4_CACHE_DTYPES
+            or sparse_metadata.index_scorer is None
+            or not sparse_metadata.index_scorer.nvfp4
+        ):
+            return False
+        return self._decode_select_supported(rows, self.topk)
+
     @mark_trace(prefix="sparse_attention_decode", torch_compile=False)
     def _sparse_decode(
         self,
@@ -2041,11 +2074,35 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         rows = decode_md.seq_lens.shape[0] * max_query_len
         assert rows <= q.shape[0], (rows, q.shape)
         cached_topk = self._load_cached_topk(sparse_metadata, topk_key)
+        fused_scores = None
         if cached_topk is None:
             if index_q is None:
                 raise RuntimeError("MiniMax-M3 index cache miss on a skip-index layer")
             index_q = index_q[:rows]
-            if self.indexer_cp_group is not None:
+            if self._fused_index_select(rows, sparse_metadata):
+                # scorer only: the attention below selects the top-16 itself
+                from atom.model_ops.minimax_m3.index_topk import (
+                    minimax_m3_index_score_decode,
+                )
+
+                fused_scores = minimax_m3_index_score_decode(
+                    index_q,
+                    self.index_cache,
+                    decode_md.block_table,
+                    decode_md.seq_lens,
+                    sparse_metadata.max_seq_len,
+                    self.num_kv_heads,
+                    self.scale,
+                    max_query_len,
+                    self._index_scorer(sparse_metadata),
+                )
+                topk_idx = torch.empty(
+                    (self.num_kv_heads, rows, self.topk),
+                    dtype=torch.int32,
+                    device=index_q.device,
+                )
+                sparse_bt = sparse_ctx = None
+            elif self.indexer_cp_group is not None:
                 selected = self._cp_index_topk_decode(
                     index_q,
                     decode_md.block_table,
@@ -2073,7 +2130,8 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                     index_scorer=self._index_scorer(sparse_metadata),
                     **self._select_page_kwargs,
                 )
-            topk_idx, sparse_bt, sparse_ctx = self._selection_triple(selected)
+            if fused_scores is None:
+                topk_idx, sparse_bt, sparse_ctx = self._selection_triple(selected)
             self._store_cached_topk(
                 sparse_metadata, topk_key, (topk_idx, sparse_bt, sparse_ctx)
             )
@@ -2107,6 +2165,16 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             if rows < q.shape[0]:
                 output[rows:].zero_()
             if self.kv_cache_dtype == "nvfp4":
+                fused_kw = (
+                    {}
+                    if fused_scores is None
+                    else {
+                        "index_score": fused_scores,
+                        "index_max_seq_len": sparse_metadata.max_seq_len,
+                        "init_blocks": self.init_blocks,
+                        "local_blocks": self.local_blocks,
+                    }
+                )
                 self._sparse_pa_nvfp4_decode(
                     q[:rows],
                     k_cache,
@@ -2118,6 +2186,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                     k_scale=self.nvfp4_k_scale,
                     v_scale=self.nvfp4_v_scale,
                     query_len=max_query_len,
+                    **fused_kw,
                 )
             elif fp4_kv:
                 self._sparse_pa_mxfp4(

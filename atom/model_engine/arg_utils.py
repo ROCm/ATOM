@@ -9,6 +9,7 @@ from dataclasses import dataclass, fields
 from atom import LLMEngine
 from atom.config import (
     CompilationConfig,
+    Config,
     CUDAGraphMode,
     DCPConfig,
     DSparkConfig,
@@ -174,6 +175,7 @@ class EngineArgs:
     torch_profiler_dir: str | None = None
     enable_dp_attention: bool = False
     dp_load_balance: str = DP_LB_DEFAULT
+    dp_share_cache_lockstep: bool = False
     enable_tbo: str | None = None
     all2all_backend: str | None = None
     moe_backend: str = "standard"
@@ -186,6 +188,7 @@ class EngineArgs:
     spec_decode_kv_cache_dtype: str | None = None
     mark_trace: bool = False
     enable_rapidserve: bool = False
+    encoder_only: bool = False
     disagg_prefill_max_num_seqs: int | None = None
     disagg_constrained: bool = False
     online_quant_config: dict | None = None
@@ -459,10 +462,14 @@ class EngineArgs:
             "the lowest combined in-flight token load (prompt tokens + "
             "per-request token-equivalent, tunable via ATOM_DP_LB_REQ_EQUIV). "
             "'share_cache': with an offload tier every rank shares "
-            "(mooncake_store, lmcache_mp), route to the rank with the least "
-            "prefill left as the ranks report it, charging a request only what "
-            "it will compute (prompt minus the prefix any rank already put in "
-            "the tier); needs --enable_prefix_caching and "
+            "(mooncake_store, lmcache_mp) or a pool the ranks share "
+            "(umbp_pool), route by what the request will compute on each rank "
+            "(prompt minus the prefix any rank already put in the tier): the "
+            "least reported prefill backlog plus that work plus "
+            "ATOM_DP_LB_REQ_EQUIV per in-flight request "
+            "(--dp-share-cache-lockstep switches a Mooncake Store deployment "
+            "to the lockstep rule). Needs "
+            "--enable_prefix_caching and "
             "ATOM_FRONTEND_PREFIX_HASH=1, excludes ATOM_DP_SESSION_AFFINITY. "
             "'prefix_spread': keep a request on the rank holding its prompt's "
             "prefix unless that rank has a prefill backlog and another is "
@@ -470,6 +477,20 @@ class EngineArgs:
             "loads its prefix from the offload tier. Needs prefix caching; "
             "excludes ATOM_DP_SESSION_AFFINITY. "
             "Has no effect when data_parallel_size == 1.",
+        )
+        parser.add_argument(
+            "--dp-share-cache-lockstep",
+            action="store_true",
+            help="With --dp-load-balance share_cache, when the ranks load from "
+            "a Mooncake Store (kv_role offload or kv_both, alone or inside "
+            "multi) on an aggregated (non-P/D) engine, pick the rank where the "
+            "request adds the least lockstep step time instead of the backlog "
+            "rule: the rise of the busiest rank's reported prefill backlog by "
+            "its work, the rise of the widest rank's in-flight requests, and "
+            "its own wait (tier load and the prefill queued on that rank). Its "
+            "costs were fitted on DeepSeek-V4.1-Flash DEP8 with a Mooncake "
+            "Store; other models and tiers are unvalidated, and other tiers "
+            "and P/D engines keep the backlog rule. Off by default.",
         )
         parser.add_argument(
             "--enable-tbo",
@@ -800,7 +821,11 @@ class EngineArgs:
             "'adaptive' fires once the held requests' accumulated cost reaches "
             "the fixed prefill cost times the decode batch, fitted from measured "
             "step times; on DP=1, PP=1 it enables the delayer as a positive "
-            "interval does.",
+            "interval does. With a positive interval or 'adaptive', "
+            "ATOM_PREFILL_INITIAL_RAMP=1 (off by default) releases prefill while "
+            "every rank fills a chunk with fresh requests into free seq slots, "
+            "until a rank cannot or KV reaches the high watermark, and re-arms "
+            "once the group has no decode.",
         )
         parser.add_argument(
             "--mark-trace",
@@ -814,6 +839,14 @@ class EngineArgs:
             "Defaults to unconstrained mode (plain separate streams, "
             "no CU masking). Pass --disagg-constrained to enable "
             "CU-masked streams + shm coordination.",
+        )
+        parser.add_argument(
+            "--encoder-only",
+            action="store_true",
+            help="Serve only the model's vision encoder, on one GPU and without "
+            "an engine core: a chat request with images is answered with "
+            "ec_transfer_params, where a prefill server reads its image "
+            "embeddings, and no choices.",
         )
         parser.add_argument(
             "--disagg-prefill-max-num-seqs",
@@ -902,8 +935,9 @@ class EngineArgs:
                 "kv_lora_rank/v_head_dim.\n"
                 "  \"comm_backend\" (str, auto): 'auto' = 'mailbox' on gfx950 "
                 "with DCP > 1 unless decode TBO or plugin mode, else 'a2a'; "
-                "'a2a' = one "
-                "all-to-all; 'ag_rs' = AllGather LSE + ReduceScatter output; "
+                "'a2a' = one packed all-to-all or separate output/LSE "
+                "all-to-alls for head-major prefill; 'ag_rs' = AllGather LSE "
+                "+ ReduceScatter output; "
                 "'mailbox' = aiter's FlyDSL mailbox combine for decode (a2a "
                 "elsewhere).\n"
                 "The last three default to the NEW behaviour (and the middle "
@@ -1068,6 +1102,18 @@ class EngineArgs:
         logger.info(f"Engine kwargs: {kwargs}")
 
         return kwargs
+
+    def create_encoder(self):
+        """The ``--encoder-only`` server's encoder, in place of an engine."""
+        from atom.model_engine.encoder_only import create_encoder_only
+
+        config_fields = {f.name for f in fields(Config)}
+        kwargs = self._get_engine_kwargs()
+        return create_encoder_only(
+            Config(
+                self.model, **{k: v for k, v in kwargs.items() if k in config_fields}
+            )
+        )
 
     _PARALLEL_CONFIG_FIELDS = (
         "data_parallel_size",

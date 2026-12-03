@@ -663,6 +663,7 @@ def test_dsv4_single_stream_dispatches_by_token_support(atom_modules, supported)
     moe.shared_experts = MagicMock(return_value=shared_partial)
     moe.experts = MagicMock()
     moe.experts._comm_fused_moe = SimpleNamespace()
+    moe.experts._shared_in_expert = None
     moe.experts.forward_maybe_comm_fused.return_value = (
         fused_output if supported else routed_output,
         supported,
@@ -740,7 +741,9 @@ def test_dsv4_comm_fused_dual_stream_requires_shared_join(
     moe.shared_experts = MagicMock()
     moe.shared_experts.forward.return_value = shared
     moe.routed_expert_forward = MagicMock(side_effect=run_fused)
-    moe.experts = SimpleNamespace(combine_accepts_shared=lambda rows: False)
+    moe.experts = SimpleNamespace(
+        combine_accepts_shared=lambda rows: False, _shared_in_expert=None
+    )
     moe.combine_outputs = MagicMock()
     if join_shared:
         result = atom_modules.deepseek_v4.MoE.dual_stream_moe_forward(
@@ -770,7 +773,9 @@ def test_dsv4_dual_stream_hands_the_shared_output_to_the_combine(
     ready = MagicMock(name="shared_ready")
     monkeypatch.setattr(atom_modules.deepseek_v4.torch.cuda, "Event", lambda: ready)
     moe.alt_stream = alt_stream
-    moe.experts = SimpleNamespace(combine_accepts_shared=lambda rows: rows == 4)
+    moe.experts = SimpleNamespace(
+        combine_accepts_shared=lambda rows: rows == 4, _shared_in_expert=None
+    )
     moe.shared_experts = MagicMock()
     moe.shared_experts.forward.return_value = shared
     moe.routed_expert_forward = MagicMock(return_value=(routed, False))
@@ -804,7 +809,9 @@ def test_dsv4_single_stream_hands_the_shared_output_to_the_combine(
     ready = MagicMock(name="shared_ready")
     monkeypatch.setattr(atom_modules.deepseek_v4.torch.cuda, "Event", lambda: ready)
     moe.shared_experts = MagicMock(return_value=shared)
-    moe.experts = SimpleNamespace(combine_accepts_shared=lambda rows: rows == 4)
+    moe.experts = SimpleNamespace(
+        combine_accepts_shared=lambda rows: rows == 4, _shared_in_expert=None
+    )
     moe.routed_expert_forward = MagicMock(return_value=(routed, False))
     combined = torch.randn_like(hidden_states)
     moe.combine_outputs = MagicMock(return_value=combined)
@@ -830,7 +837,9 @@ def test_dsv4_single_stream_refuses_a_comm_fused_shared_in_combine(
         atom_modules.deepseek_v4.torch.cuda, "Event", lambda: MagicMock()
     )
     moe.shared_experts = MagicMock(return_value=torch.randn_like(hidden_states))
-    moe.experts = SimpleNamespace(combine_accepts_shared=lambda rows: True)
+    moe.experts = SimpleNamespace(
+        combine_accepts_shared=lambda rows: True, _shared_in_expert=None
+    )
     moe.routed_expert_forward = MagicMock(return_value=(hidden_states, True))
     with pytest.raises(RuntimeError, match="shared-in-combine"):
         atom_modules.deepseek_v4.MoE.single_stream_moe_forward(moe, hidden_states)
@@ -1229,6 +1238,8 @@ def _v4_moe_built(
     monkeypatch.setattr(v4, "ReplicatedLinear", lambda *a, **k: torch.nn.Module())
 
     class Experts(torch.nn.Module):
+        quant_method = None
+
         @property
         def allows_concurrent_shared_stream(self):
             return shared_stream(self)
@@ -1246,6 +1257,7 @@ def _v4_moe_built(
         dim=8,
         n_routed_experts=4,
         n_activated_experts=2,
+        n_layers=4,
         n_hash_layers=0,
         route_scale=1.0,
         swiglu_limit=7.0,
