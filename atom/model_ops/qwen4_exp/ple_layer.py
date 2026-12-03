@@ -207,9 +207,18 @@ def _host_table_available() -> bool:
         return False
     if is_plugin_mode():
         # A framework's own loader (e.g. SGLang --load-format dummy) runs no
-        # process_weights_after_loading, so shard_bases would stay zero.
-        logger.info("PLE n-gram table: in HBM (plugin mode)")
-        return False
+        # process_weights_after_loading, so shard_bases would stay zero. SGLang
+        # with a real checkpoint loads through ATOM's load_model, which does.
+        plugin_config = getattr(get_current_atom_config(), "plugin_config", None)
+        load_config = getattr(plugin_config, "sglang_load_config", None)
+        load_format = getattr(load_config, "load_format", None)
+        load_format = str(getattr(load_format, "value", load_format) or "").lower()
+        if load_config is None or not load_format or "dummy" in load_format:
+            logger.info(
+                "PLE n-gram table: in HBM (plugin mode, load format %s)",
+                load_format or "unknown",
+            )
+            return False
     if not envs.ATOM_ENGRAM_UVA:
         logger.info("PLE n-gram table: in HBM (ATOM_ENGRAM_UVA=0)")
         return False
