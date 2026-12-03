@@ -141,13 +141,14 @@ def swiglu_oai_mxfp8(gate_up: torch.Tensor, alpha, beta, limit):
 
 def swiglu_oai_mxfp8_w4(gate_up: torch.Tensor, alpha, beta, limit):
     """As ``swiglu_oai_mxfp8``, the scales in the shuffle_scale_w4 layout over m
-    padded to 256 (rows past m unset; the GEMM drops them)."""
+    padded to 256 (rows past m unset; the GEMM drops them). y's storage holds m
+    padded to 32 rows, which the 8-wave GEMM runs (tp1_prefill.psc_rows)."""
     x2 = gate_up.reshape(-1, gate_up.shape[-1])
     m = x2.shape[0]
     n_inter = x2.shape[1] // 2
     if n_inter % 256 or x2.stride(1) != 1:
         raise ValueError("SwiGLU+MXFP8 w4 needs I % 256 == 0 and unit column stride")
-    y = torch.empty((m, n_inter), dtype=_FP8, device=x2.device)
+    y = torch.empty(((m + 31) // 32 * 32, n_inter), dtype=_FP8, device=x2.device)[:m]
     s = torch.empty(
         ((m + 255) // 256 * 256, n_inter // 32), dtype=torch.uint8, device=x2.device
     )

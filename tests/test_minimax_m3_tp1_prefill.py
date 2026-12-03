@@ -209,37 +209,92 @@ def test_scale_rows_pad_to_256(m, want):
 
 def test_psc_layout_needs_an_unsplit_8wave_row_1024_rows_and_k_256(monkeypatch):
     rows = {(8192, 9856, 6144): (1, 4), (1000, 9856, 6144): (2, 8)}
-    monkeypatch.setattr(T, "_psc_kernel_fixed", lambda: True)
     monkeypatch.setattr(T, "_psc_row", lambda m, n, k: rows.get((m, n, k)))
     assert T.psc_layout(8192, 9856, 6144)
     assert not T.psc_layout(8192, 6144, 6144)  # no unsplit 8-wave row
     assert not T.psc_layout(1000, 9856, 6144)  # below 1024 rows
-    rows[(8192, 9856, 6000)] = (1, 4)
+    rows[(8192, 9856, 6000)] = rows[(8192, 9850, 6144)] = (1, 4)
     assert not T.psc_layout(8192, 9856, 6000)  # K not a multiple of 256
+    assert not T.psc_layout(8192, 9850, 6144)  # N not a multiple of 32
 
 
-@pytest.mark.parametrize("marker", [True, None])
-def test_psc_layout_needs_aiter_marking_the_partial_row_scale_fix(
-    monkeypatch, caplog, marker
-):
-    """Preshuffled scales only with an 8-wave GEMM that flags ROCm/aiter#9040
-    (``PRESHUFFLED_SCALE_PARTIAL_ROWS``); otherwise row-major, logged once."""
-    mod = (
-        None if marker is None else SimpleNamespace(PRESHUFFLED_SCALE_PARTIAL_ROWS=True)
-    )
-    monkeypatch.setitem(sys.modules, T._PSC_MODULE, mod)  # None: ImportError
+@pytest.mark.parametrize(
+    "m,want", [(1, 32), (31, 32), (32, 32), (33, 64), (3001, 3008)]
+)
+def test_psc_rows_pad_m_to_32(m, want):
+    assert T.psc_rows(m) == want
+
+
+@pytest.mark.parametrize("m", [1, 17, 31, 32, 33, 3001, 8191, 8192, 8193])
+def test_the_psc_gemm_runs_m_padded_to_32_and_returns_m_rows(monkeypatch, m):
+    """The producers' activation holds psc_rows(m) rows in its storage; the 8-wave
+    GEMM reads them in place and writes psc_rows(m) output rows, of which the
+    first m come back."""
+    n, k = 9856, 256
+    seen = {}
+
+    def gemm(xq, w, xs, ws_w4, out, **kw):
+        seen.update(xq=xq, xs=xs, out=out)
+        out.copy_(torch.arange(out.shape[0]).view(-1, 1).expand_as(out))
+        return out
+
+    fly = SimpleNamespace(flydsl_mxfp8_8wave_gemm=gemm)
+    monkeypatch.setitem(sys.modules, "aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave", fly)
     monkeypatch.setattr(T, "_psc_row", lambda m, n, k: (1, 4))
-    T._psc_kernel_fixed.cache_clear()
-    try:
-        with caplog.at_level(logging.WARNING, logger="atom"):
-            for m in (8192, 3001):
-                assert T.psc_layout(m, 9856, 6144) is bool(marker)
-    finally:
-        T._psc_kernel_fixed.cache_clear()
-    logged = [
-        r for r in caplog.records if "PRESHUFFLED_SCALE_PARTIAL_ROWS" in r.message
-    ]
-    assert len(logged) == (0 if marker else 1)
+    monkeypatch.setattr(T, "_PSC_MIN_M", 1)
+    xq, xs = T._empty_mxfp8(m, k, "cpu")
+    assert xq.shape == (m, k) and xq.is_contiguous()
+    assert xs.shape == (T.scale_rows(m), k // 32)
+    y = T.gemm_mxfp8(xq, xs, torch.empty(n, k, dtype=_FP8), None, None)
+    pad = T.psc_rows(m)
+    assert seen["xq"].shape == (pad, k) and seen["xq"].data_ptr() == xq.data_ptr()
+    assert seen["xs"].numel() >= pad * k // 32  # the w4 scales cover pad rows
+    assert seen["out"].shape == (pad, n)
+    assert y.shape == (m, n) and y.is_contiguous()
+    assert torch.equal(y[:, 0], torch.arange(m).to(y.dtype))
+
+
+def _holds_psc_rows(t: torch.Tensor) -> bool:
+    m, k = t.shape
+    return t.untyped_storage().nbytes() >= T.psc_rows(m) * k * t.element_size()
+
+
+@pytest.mark.parametrize("m", [1, 33, 3001])
+def test_the_mxfp8_producers_allocate_psc_rows(monkeypatch, m):
+    """mx8_quant and the fused norms write their e4m3 rows into buffers the
+    8-wave GEMM can read as psc_rows(m) rows without a copy."""
+    h = 6144
+    k = SimpleNamespace(
+        NORM_INPUT_MX8=1,
+        NORM_FOLD_MX8=2,
+        NORM_POST_BF16_MX8=3,
+        mx8_quant=lambda *a: None,
+        norm_mx=lambda *a: None,
+    )
+    monkeypatch.setattr(T, "_K", k)
+    monkeypatch.setattr(T, "_psc_row", lambda m, n, k: (1, 4))
+    # the routed-row hand-off of the MoE stack on top, where it is
+    monkeypatch.setattr(T, "route_bucket", lambda m: False, raising=False)
+    monkeypatch.setattr(T, "_routed_input", lambda x, m, h: (False, x), raising=False)
+    x = torch.zeros(m, h, dtype=torch.bfloat16)
+    w = torch.zeros(h, dtype=torch.bfloat16)
+    xq, _ = T.quant_mxfp8(x, 9856)
+    assert xq.shape == (m, h) and _holds_psc_rows(xq)
+    for shared in (None, x):
+        _, xq, _ = T._norm_mxfp8(x, shared, x, w, 1e-6, 9856)
+        assert xq.shape == (m, h) and _holds_psc_rows(xq)
+    q8 = T._norm_moe_input(x, x, w, 1e-6, 6144)[2]
+    assert q8.shape == (m, h) and _holds_psc_rows(q8)
+
+
+def test_a_psc_activation_without_padded_storage_is_copied_padded():
+    x = torch.arange(33 * 8, dtype=torch.float32).view(33, 8)
+    padded = T._psc_rows_view(x)
+    assert padded.shape == (64, 8) and padded.data_ptr() != x.data_ptr()
+    assert torch.equal(padded[:33], x)
+    kept = T._empty_rows(33, 8, torch.float32, "cpu")
+    assert T._psc_rows_view(kept).data_ptr() == kept.data_ptr()
+    assert T._psc_rows_view(x[:32]).data_ptr() == x.data_ptr()  # m % 32 == 0
 
 
 @pytest.fixture(scope="module")

@@ -13,7 +13,8 @@ A layer runs:
   of the qkv input (``norm_mxfp8``);
 * its MXFP8 GEMMs, from 1024 rows on the gfx950 8-wave kernel with preshuffled
   activation and weight scales where aiter's tuned row is that kernel
-  (``psc_layout``: the scale producer and the GEMM agree on it by shape);
+  (``psc_layout``: the scale producer and the GEMM agree on it by shape), run
+  on M padded to 32 rows (``psc_rows``);
 * o_proj's activation quant as one kernel (``linear_bf16``);
 * a MoE layer's post-attention norm as one kernel: bf16 for the router and the
   routed experts, MXFP8 for the shared expert (``norm_moe_input``);
@@ -28,7 +29,6 @@ Every op is an opaque custom op: the model runs under torch.compile even with
 """
 
 import functools
-import importlib
 import logging
 
 import torch
@@ -154,29 +154,6 @@ def want_w4_scales(*linears) -> None:
         linear.mxfp8_w4_scales = True
 
 
-_PSC_MODULE = "aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave"
-
-
-@functools.cache
-def _psc_kernel_fixed() -> bool:
-    """Whether aiter's 8-wave MXFP8 GEMM reads the preshuffled scales of a
-    partial last 32-row group correctly (ROCm/aiter#9040, which sets
-    ``PRESHUFFLED_SCALE_PARTIAL_ROWS``); without it a ragged M gets wrong rows.
-    Logs once when it does not."""
-    try:
-        mod = importlib.import_module(_PSC_MODULE)
-    except ImportError:
-        mod = None
-    fixed = bool(getattr(mod, "PRESHUFFLED_SCALE_PARTIAL_ROWS", False))
-    if not fixed:
-        logger.warning(
-            "MiniMax-M3 TP1 prefill: MXFP8 GEMMs take row-major scales; the "
-            "preshuffled-scale 8-wave path needs an aiter with "
-            f"{_PSC_MODULE}.PRESHUFFLED_SCALE_PARTIAL_ROWS (ROCm/aiter#9040)"
-        )
-    return fixed
-
-
 @functools.lru_cache(maxsize=8192)
 def _psc_row(m: int, n: int, k: int) -> tuple[int, int] | None:
     """(waves_per_eu, xcd_swizzle) of aiter's tuned row for this GEMM when it is
@@ -196,16 +173,44 @@ def psc_layout(m: int, n: int, k: int) -> bool:
     in aiter's ``shuffle_scale`` layout rather than row-major."""
     return (
         m >= _PSC_MIN_M
+        and n % 32 == 0
         and k % 256 == 0
-        and _psc_kernel_fixed()
         and _psc_row(m, n, k) is not None
     )
 
 
+def psc_rows(m: int) -> int:
+    """Rows the 8-wave GEMM runs for an m-row activation: m padded to 32, so it
+    never sees a partial 32-row scale group (aiter without ROCm/aiter#9040
+    drops that group's scales). The rows past m are garbage the caller drops."""
+    return (m + 31) // 32 * 32
+
+
+def _empty_rows(m: int, k: int, dtype, device) -> torch.Tensor:
+    """[m, k] whose storage holds psc_rows(m) rows, for the 8-wave GEMM."""
+    return torch.empty((psc_rows(m), k), dtype=dtype, device=device)[:m]
+
+
+def _psc_rows_view(t: torch.Tensor) -> torch.Tensor:
+    """An [m, k] activation as psc_rows(m) rows: a view when its storage holds
+    them (`_empty_rows`), else a padded copy."""
+    m, k = t.shape
+    rows = psc_rows(m)
+    if rows == m:
+        return t
+    end = (t.storage_offset() + rows * k) * t.element_size()
+    if t.is_contiguous() and t.untyped_storage().nbytes() >= end:
+        return t.as_strided((rows, k), (k, 1))
+    padded = t.new_empty((rows, k))
+    padded[:m] = t
+    return padded
+
+
 def _empty_mxfp8(m: int, k: int, device) -> tuple[torch.Tensor, torch.Tensor]:
-    """e4m3 [m, k] and its e8m0 scale bytes [scale_rows(m), k/32]."""
+    """e4m3 [m, k] (storage for psc_rows(m) rows) and its e8m0 scale bytes
+    [scale_rows(m), k/32]."""
     return (
-        torch.empty((m, k), dtype=_FP8, device=device),
+        _empty_rows(m, k, _FP8, device),
         torch.empty((scale_rows(m), k // 32), dtype=torch.uint8, device=device),
     )
 
@@ -218,7 +223,8 @@ def gemm_mxfp8(
     weight_scale_w4: torch.Tensor,
 ) -> torch.Tensor:
     """[m, k] e4m3 x the preshuffled MXFP8 weight -> bf16 [m, n]; ``xs`` holds
-    the scales in the layout ``psc_layout`` names for the shape."""
+    the scales in the layout ``psc_layout`` names for the shape. The 8-wave
+    GEMM runs psc_rows(m) rows; the first m are returned."""
     m, k = xq.shape
     n = weight.shape[0]
     if psc_layout(m, n, k):
@@ -226,14 +232,14 @@ def gemm_mxfp8(
 
         waves_per_eu, xcd_swizzle = _psc_row(m, n, k)
         return flydsl_mxfp8_8wave_gemm(
-            xq,
+            _psc_rows_view(xq),
             weight,
             xs.view(-1).view(_E8M0),
             weight_scale_w4,
-            torch.empty((m, n), dtype=_BF16, device=xq.device),
+            torch.empty((psc_rows(m), n), dtype=_BF16, device=xq.device),
             waves_per_eu=waves_per_eu,
             xcd_swizzle=xcd_swizzle,
-        )
+        )[:m]
     from aiter import gemm_a8w8_blockscale
 
     return gemm_a8w8_blockscale(
