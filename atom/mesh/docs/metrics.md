@@ -119,6 +119,8 @@ Defaults are the CLI defaults.
 | `agentic` | `hit` | The lowest [prefill cost](agentic_cost.md); the KV event index says it holds the longest prefix. | ratio, estimate |
 | | `relocate` | The lowest cost, though the index says another worker holds a longer prefix: that worker's queue outweighs the reuse. | ratio, estimate when the index knows the worker |
 | | `miss` | The lowest cost; by the index, no candidate holds any of the prompt. | ratio, estimate when the index knows the worker |
+| | `shared` | The lowest cost, where the selected worker's engine copies part of the prefix in from the device pools of its share group, counted at `--kv-share-weight` per token (0 by default, so the branch appears only once the flag is set). | ratio, estimate |
+| | `host` | The same, where it restores part of the prefix from its own host memory, counted at `--kv-host-weight` per token (0 by default), and copies nothing in. | ratio, estimate |
 | | `text_hit` | The request cannot match the index (no tokens, media, or no candidate's events indexed): the lowest cost, crediting the healthy candidate holding the longest match in the text tree. | ratio, estimate |
 | | `text_relocate` | The same, but another worker holds the longest text match. | ratio |
 | | `text_miss` | The same; nothing in the text tree matches. | ratio |
@@ -252,6 +254,10 @@ the policy chose, because DP ranks keep separate KV caches; under
 between planning and reservation.
 `kind="actual"` repeats the engine count for exactly those requests, so
 `estimated` and `actual` compare like for like.
+`agentic` estimates what the selected worker holds on its device and takes
+from every tier below it that counts, at one token each whatever the tier's
+weight: the weights rank the workers, and the engine reports a restored, copied
+or loaded token cached like any other.
 
 On the tree's branches, the two differ because the ratio counts characters
 while the engine counts tokens in blocks, and the tree does not see engine

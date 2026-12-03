@@ -290,24 +290,25 @@ pub struct CliArgs {
     pub kv_storage_deadline_ms: u64,
 
     /// With --kv-events, what a token a worker's engine will load from the Mooncake Store
-    /// it reads counts for in cache_aware's match rate (0 to 1), against one its device
-    /// cache holds. Above 0, a request waits for the stores that could add to it; 0 asks none
+    /// it reads counts for in cache_aware's match rate and in agentic's cost (0 to 1),
+    /// against one its device cache holds. Above 0, a request waits for the stores that
+    /// could add to it; 0 asks none
     #[arg(long, default_value_t = 0.0, value_parser = parse_fraction, help_heading = "Routing Policy")]
     pub kv_storage_weight: f64,
 
     /// With --kv-events, what a token a worker's engine will copy in from the device pool of
     /// another rank of its share group (ATOM's umbp_pool) counts for in cache_aware's match
-    /// rate (0 to 1), against one its own device cache holds; 0, the default, ignores
-    /// share groups
+    /// rate and in agentic's cost (0 to 1), against one its own device cache holds; 0, the
+    /// default, ignores share groups
     #[arg(long, default_value_t = 0.0, value_parser = parse_fraction, help_heading = "Routing Policy")]
     pub kv_share_weight: f64,
 
     /// With --kv-events, what a token a worker's engine will restore from its own host
     /// memory, where it keeps blocks its device cache let go of (vLLM's
-    /// SimpleCPUOffloadConnector), counts for in cache_aware's match rate (0 to 1), against
-    /// one its device cache holds. Above 0 the workers' host tiers are followed, each rank
-    /// on a second lane of the 64 its model and pool have; 0, the default, ignores them.
-    /// For workers whose CPU tier is their own, not a pool's
+    /// SimpleCPUOffloadConnector), counts for in cache_aware's match rate and in agentic's
+    /// cost (0 to 1), against one its device cache holds. Above 0 the workers' host tiers
+    /// are followed, each rank on a second lane of the 64 its model and pool have; 0, the
+    /// default, ignores them. For workers whose CPU tier is their own, not a pool's
     #[arg(long, default_value_t = 0.0, value_parser = parse_fraction, help_heading = "Routing Policy")]
     pub kv_host_weight: f64,
 
