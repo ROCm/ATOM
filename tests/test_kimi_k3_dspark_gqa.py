@@ -1001,15 +1001,18 @@ def _fold_mod():
 
 
 def _skip_a_split_flash_read_on_gfx1250():
-    """aiter's gfx1250 Gluon reduce (`_reduce_segments_kernel_gfx1250`) takes
-    the query-head count as a TDM block dim, which must be a power of two. A
-    folded block's (HKV x T x G: 56 here, 448 on the c192 draft) is not, so a
-    FLASH read long enough to split does not compile on gfx1250. The draft
-    reads SHUFFLE there (`gqa_pool_shuffled`)."""
+    """The FLASH read does not run on gfx1250 (seen on MI455X, aiter
+    e5ea5d2af), so the draft reads SHUFFLE there (`gqa_pool_shuffled`):
+    - a read long enough to split goes to aiter's Gluon reduce
+      (`_reduce_segments_kernel_gfx1250`), whose TDM block takes the query-head
+      count and needs a power of two; a folded block's (HKV x T x G: 56 here,
+      448 on the c192 draft) is not ("Shape element 0 must be a power of 2");
+    - at a 1024-token page the bf16 Triton 3D kernel needs 574 KB of LDS
+      against 320 KB (OutOfResources)."""
     from aiter.jit.utils.chip_info import get_gfx
 
     if get_gfx() == "gfx1250":
-        pytest.skip("gfx1250: a split FLASH read hits aiter's Gluon reduce")
+        pytest.skip("gfx1250: aiter's FLASH read does not compile here")
 
 
 @pytest.mark.parametrize("bs,T,hkv,g", [(1, 7, 2, 4), (3, 7, 2, 4), (2, 4, 1, 8)])
