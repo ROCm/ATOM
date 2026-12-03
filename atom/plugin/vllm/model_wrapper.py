@@ -1262,6 +1262,16 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         inputs_embeds: torch.Tensor | None = None,
         **model_kwargs,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        if self.is_dflash2_target:
+            from atom.models.qwen38.dflash2_contract import (
+                validate_text_only_request,
+            )
+
+            validate_text_only_request(
+                positions,
+                None,
+                multimodal_kwargs=model_kwargs,
+            )
         if not self.pp_group.is_first_rank:
             assert intermediate_tensors is not None
             input_ids = None
@@ -1531,6 +1541,16 @@ class ATOMForConditionalGeneration(
     def embed_input_ids(
         self, input_ids, multimodal_embeddings=None, *, is_multimodal=None
     ):
+        if self.is_dflash2_target:
+            from atom.models.qwen38.dflash2_contract import (
+                validate_text_only_request,
+            )
+
+            validate_text_only_request(
+                None,
+                None,
+                is_multimodal=is_multimodal,
+            )
         return self.model.embed_input_ids(
             input_ids,
             multimodal_embeddings=multimodal_embeddings,

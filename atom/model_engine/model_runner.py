@@ -3168,16 +3168,15 @@ class ModelRunner:
     def prepare_model(self, batch: ScheduledBatch):
         spec = getattr(self.config, "speculative_config", None)
         if spec_uses_dflash(spec):
-            if batch.multimodal_data:
-                raise ValueError(
-                    "DFlash2 is text-only; use non-speculative Qwen3.8 for "
-                    "multimodal input."
-                )
-            if batch.mrope_positions_by_req or batch.mrope_position_deltas:
-                raise ValueError(
-                    "DFlash2 accepts scalar text positions only; MRoPE "
-                    "positions are unsupported."
-                )
+            from atom.models.qwen38.dflash2_contract import (
+                validate_text_only_request,
+            )
+
+            validate_text_only_request(
+                batch.mrope_positions_by_req,
+                batch.multimodal_data,
+                multimodal_position_deltas=batch.mrope_position_deltas,
+            )
         shrunk_q = self._dspark_apply_q_bucket(batch)
         # The step's shape, settled once. Here rather than in prepare_inputs
         # because DSpark under DP needs the reduced query length BEFORE

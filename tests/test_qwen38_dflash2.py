@@ -1750,8 +1750,12 @@ def test_model_declares_dspark_block_abi():
 def test_text_only_admission_rejects_mrope_multimodal_and_mono():
     mod = _dflash2()
     mod.validate_text_only_request(torch.arange(8), multimodal_data=None)
+    text_positions = torch.arange(8).expand(3, -1).clone()
+    mod.validate_text_only_request(text_positions, None)
+    multimodal_positions = text_positions.clone()
+    multimodal_positions[1, 3] += 1
     with pytest.raises(ValueError, match="MRoPE|text-only"):
-        mod.validate_text_only_request(torch.zeros(3, 8, dtype=torch.long), None)
+        mod.validate_text_only_request(multimodal_positions, None)
     with pytest.raises(ValueError, match="multimodal|non-speculative"):
         mod.validate_text_only_request(torch.arange(8), {"image": object()})
     with pytest.raises(ValueError, match="Mono|production Qwen3.5"):
@@ -1783,28 +1787,68 @@ def test_public_text_mrope_planes_collapse_to_scalar_positions(monkeypatch):
         mod.normalize_dflash2_text_positions(multimodal)
 
 
+@pytest.mark.parametrize("profile_id", ["qwen38", "minimax_m31_flash", "glm53_flash"])
 @pytest.mark.parametrize(
     ("batch_fields", "message"),
     [
-        ({"multimodal_data": {7: {"image": object()}}}, "text-only|multimodal"),
-        ({"mrope_positions_by_req": {7: torch.zeros(3, 2)}}, "MRoPE"),
+        (
+            {"multimodal_data": {7: {"image_embeddings": torch.ones(2, 4)}}},
+            "text-only|multimodal",
+        ),
+        (
+            {"multimodal_data": {7: {"video_embeddings": torch.ones(2, 4)}}},
+            "text-only|multimodal",
+        ),
+        (
+            {"mrope_positions_by_req": {7: torch.tensor([[0, 1], [0, 2], [0, 1]])}},
+            "MRoPE",
+        ),
+        ({"mrope_position_deltas": {7: 3}}, "position delta|MRoPE"),
     ],
 )
-def test_model_runner_refuses_dflash2_non_text_batches_before_forward(
-    batch_fields, message
+def test_model_runner_refuses_dflash2_non_text_batches_before_state_mutation(
+    profile_id, batch_fields, message
 ):
-    with atom_without_aiter() as load:
+    with atom_under_stubs() as load:
         ModelRunner = load("atom.model_engine.model_runner").ModelRunner
 
-    runner = ModelRunner.__new__(ModelRunner)
-    runner.config = types.SimpleNamespace(
-        speculative_config=types.SimpleNamespace(use_dflash=lambda: True)
-    )
-    fields = {
-        "multimodal_data": {},
-        "mrope_positions_by_req": {},
-        "mrope_position_deltas": {},
-    }
-    fields.update(batch_fields)
-    with pytest.raises(ValueError, match=message):
-        runner.prepare_model(types.SimpleNamespace(**fields))
+        runner = ModelRunner.__new__(ModelRunner)
+        runner._dspark_apply_q_bucket = lambda _batch: pytest.fail(
+            f"{profile_id} mutated draft state before text-only rejection"
+        )
+        runner.config = types.SimpleNamespace(
+            speculative_config=types.SimpleNamespace(use_dflash=lambda: True)
+        )
+        fields = {
+            "multimodal_data": {},
+            "mrope_positions_by_req": {},
+            "mrope_position_deltas": {},
+        }
+        fields.update(batch_fields)
+        with pytest.raises(ValueError, match=message):
+            runner.prepare_model(types.SimpleNamespace(**fields))
+
+
+@pytest.mark.parametrize("profile_id", ["qwen38", "minimax_m31_flash", "glm53_flash"])
+def test_model_runner_accepts_identical_text_mrope_before_state_preparation(profile_id):
+    with atom_under_stubs() as load:
+        ModelRunner = load("atom.model_engine.model_runner").ModelRunner
+
+        class ReachedStatePreparation(Exception):
+            pass
+
+        runner = ModelRunner.__new__(ModelRunner)
+        runner.config = types.SimpleNamespace(
+            speculative_config=types.SimpleNamespace(use_dflash=lambda: True)
+        )
+        runner._dspark_apply_q_bucket = lambda _batch: (_ for _ in ()).throw(
+            ReachedStatePreparation(profile_id)
+        )
+        scalar = torch.arange(4)
+        batch = types.SimpleNamespace(
+            multimodal_data={},
+            mrope_positions_by_req={7: scalar.expand(3, -1).clone()},
+            mrope_position_deltas={},
+        )
+        with pytest.raises(ReachedStatePreparation, match=profile_id):
+            runner.prepare_model(batch)
