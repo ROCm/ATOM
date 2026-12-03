@@ -107,6 +107,12 @@ if TYPE_CHECKING:
     from atom.config import Config
 
 
+def _next_pow2(n: int) -> int:
+    """``triton.next_power_of_2`` as a plain int expression, for host code on
+    the per-step path (the Triton helper costs ~2 us a call there)."""
+    return 1 << (n - 1).bit_length()
+
+
 def _draft_rope_theta(config) -> float:
     # transformers 5 moves rope_theta into rope_parameters on the M3 VL text
     # config class this draft loads as; the plain-dict target keeps it flat.
@@ -646,9 +652,10 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         self._bt16 = None
         # `_context_kv_weight`, built on first use (after the weights load)
         self._ctx_kv = None
-        # `build_block_metadata`'s buffers: keyed by (T, table width), allocated
-        # on its first call.
+        # `build_block_metadata`'s buffers and launch widths: keyed by T (the
+        # window is fixed), allocated on its first call.
         self._meta_key = None
+        self._meta_widths = None
         self._meta_cap = None
         # The sharded Markov block's per-position packed bests, allocated with
         # the block rows (`markov_block_packed`)
@@ -833,7 +840,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         rows, dim = input_ids.shape[0] * num_draft, weight.shape[1]
         out = torch.empty(rows, dim, dtype=weight.dtype, device=weight.device)
         block_d = 1024
-        _block_embed_kernel[(rows, triton.cdiv(dim, block_d))](
+        _block_embed_kernel[(rows, -(-dim // block_d))](
             input_ids, weight, out, embed.vocab_start_idx,
             embed.vocab_start_idx + weight.shape[0], self.noise_token_id,
             weight.stride(0), dim, T=num_draft, BLOCK_D=block_d,
@@ -871,11 +878,15 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         ``anchor_positions`` (every caller, warmup included, stages)."""
         running_bs, T = block_positions.shape
         W = block_tables.shape[1]
-        pw = triton.cdiv(self.sliding_window + T + ASM_PAGE_SIZE, ASM_PAGE_SIZE) + 1
-        pw = triton.cdiv(pw, 8) * 8  # whole 32-byte rows of int32 entries
-        if self._meta_key != (T, pw):
+        # The widths depend only on T and the fixed window, so they are worked
+        # out with the buffers, off the per-step path (`triton.cdiv` /
+        # `triton.next_power_of_2` cost ~2 us each on the host).
+        if self._meta_key != T:
             max_bs, device = self.max_num_seqs, block_tables.device
-            self._meta_key = (T, pw)
+            pw = -(-(self.sliding_window + T + ASM_PAGE_SIZE) // ASM_PAGE_SIZE) + 1
+            pw = -(-pw // 8) * 8  # whole 32-byte rows of int32 entries
+            self._meta_widths = (pw, _next_pow2(pw), _next_pow2(T))
+            self._meta_key = T
             self._meta_cap = None
             rows_max = max_bs * T * self.kv_heads_per_rank
             self._meta_rows_bt = torch.zeros(
@@ -894,14 +905,15 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         assert rows <= self._meta_rows_bt.shape[0], (running_bs, T)
         rows_bt = self._meta_rows_bt[:rows]
         rows_len = self._meta_rows_len[:rows]
+        pw, pwp, tp = self._meta_widths
         next_ids, positions, anchor_rows, ids_out = stage
         _block_meta_kernel[(running_bs,)](
             anchor_positions, block_tables, block_tables.stride(0), alloc,
             next_ids, positions, anchor_rows, ids_out, int(self.vocab_size) - 1,
             block_positions, slots, ctx_lens, rows_bt, rows_len,
             scheduled_bs, W,
-            T=T, TP=triton.next_power_of_2(T), ENTRY=entry_tokens,
-            WINDOW=self.sliding_window, PW=pw, PWP=triton.next_power_of_2(pw),
+            T=T, TP=tp, ENTRY=entry_tokens,
+            WINDOW=self.sliding_window, PW=pw, PWP=pwp,
             PAD_CTX=pad_ctx_len, SUB=PAGES_PER_SPARSE_BLOCK, PAGE=ASM_PAGE_SIZE,
             H=self.kv_heads_per_rank,
             num_warps=4,  # [T, PW] tiles of one request row; more warps only idle

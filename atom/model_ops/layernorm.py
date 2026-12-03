@@ -830,10 +830,8 @@ class GemmaRMSNorm(nn.Module):
 
             if quant_config.quant_type == QuantType.per_1x128:
                 self.use_fused_quant = True
-            elif (
-                mxfp8_out
-                and quant_config.quant_type == QuantType.per_1x32
-                and quant_config.quant_dtype == torch.float8_e4m3fn
+            elif mxfp8_out and _is_mxfp8(
+                quant_config.quant_type.value, quant_config.quant_dtype
             ):
                 self.use_fused_quant = True
                 self.mxfp8_quant = True

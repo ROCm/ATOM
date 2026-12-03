@@ -83,7 +83,7 @@ def gemma_rmsnorm_mxfp8(
             x, x if residual is None else residual, weight, q, s,
             x if res_out is None else res_out,
             x.stride(0), 0 if residual is None else residual.stride(0), float(eps),
-            K=K, G=K // 32, GP=triton.next_power_of_2(K // 32),
+            K=K, G=K // 32, GP=1 << (K // 32 - 1).bit_length(),
             HAS_RES=residual is not None, num_warps=8,
         )  # fmt: skip
     return q, s.view(_E8M0), res_out

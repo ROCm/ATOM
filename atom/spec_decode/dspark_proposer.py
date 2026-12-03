@@ -356,7 +356,8 @@ class DSparkProposer(Drafter):
         self._blk_offsets = torch.arange(1, t + 1, **i64)
         if self.model.block_attention_is_mla:
             # The MLA block plan's CSR. A draft that attends its block another
-            # way builds what it reads in `prepare_paged_block`.
+            # way builds what it reads itself: in `build_block_metadata` where
+            # `fused_block_metadata_ok()`, else in `prepare_paged_block`.
             self._blk_last_page_lens = torch.ones(max_bs, **i32)
             self._blk_kv_indptr = torch.zeros(max_bs + 1, **i32)
             # Holds the pad tail's own first page ids while it borrows block 0
