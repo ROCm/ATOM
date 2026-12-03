@@ -554,6 +554,10 @@ class DSparkProposer(Drafter):
 
         draft_hf = self.speculative_config.draft_model_hf_config
         draft_atom_config = copy.copy(self.config)
+        if getattr(self.speculative_config, "use_dflash", lambda: False)():
+            # The profile is an exact target/draft pair. Preserve the target
+            # config before replacing hf_config with the standalone draft.
+            draft_atom_config.dflash2_target_hf_config = self.config.hf_config
         draft_atom_config.hf_config = draft_hf
         # Before the model is built: its attention reads this at construction.
         draft_atom_config.kv_cache_dtype = self.speculative_config.draft_kv_dtype

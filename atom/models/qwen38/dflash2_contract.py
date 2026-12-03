@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Framework-neutral admission contract for the public Qwen3.8 DFlash2 pair."""
+"""Framework-neutral, profile-driven admission contract for public DFlash2 pairs."""
 
 from __future__ import annotations
 
@@ -11,13 +11,158 @@ from dataclasses import dataclass
 
 import torch
 
-TARGET_ARCHITECTURE = "Qwen3_5ForConditionalGeneration"
 DRAFT_ARCHITECTURE = "DFlash2DraftModel"
-TARGET_LAYER_IDS = (5, 19, 33, 47, 61)
+
+
+@dataclass(frozen=True)
+class DFlash2Profile:
+    """An exact published target/draft checkpoint pairing."""
+
+    profile_id: str
+    target_identities: tuple[tuple[str, str, str], ...]
+    draft_model_type: str
+    hidden_size: int
+    vocab_size: int
+    num_target_layers: int
+    num_hidden_layers: int
+    num_attention_heads: int
+    num_key_value_heads: int
+    head_dim: int
+    intermediate_size: int
+    sliding_window: int
+    max_position_embeddings: int
+    rope_theta: float
+    target_layer_ids: tuple[int, ...]
+    mask_token_id: int
+    selector_rank: int = 256
+    selector_top_k: int = 16
+    block_size: int = 8
+    conv_kernel_size: int = 2
+    conv_group_size: int = 16
+    tap_adapter_id: str = ""
+    constraints: tuple[str, ...] = (
+        "text_only",
+        "pipeline_parallel_size=1",
+        "prefill_context_parallel_size=1",
+        "no_mixed_prefill_decode",
+    )
+
+    @property
+    def target_architectures(self) -> tuple[str, ...]:
+        return tuple(identity[0] for identity in self.target_identities)
+
+    @property
+    def target_model_types(self) -> tuple[str, ...]:
+        return tuple(identity[1] for identity in self.target_identities)
+
+    @property
+    def target_text_model_types(self) -> tuple[str, ...]:
+        return tuple(identity[2] for identity in self.target_identities)
+
+    @property
+    def tap_width(self) -> int:
+        return self.hidden_size * len(self.target_layer_ids)
+
+
+DFLASH2_PROFILES = (
+    DFlash2Profile(
+        profile_id="qwen38",
+        target_identities=(
+            ("Qwen3_5ForConditionalGeneration", "qwen3_5", "qwen3_5_text"),
+            ("Qwen3_5ForConditionalGeneration", "qwen3_5", "qwen3_5"),
+        ),
+        draft_model_type="qwen3",
+        hidden_size=5120,
+        vocab_size=248320,
+        num_target_layers=64,
+        num_hidden_layers=5,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        intermediate_size=17408,
+        sliding_window=2048,
+        max_position_embeddings=262144,
+        rope_theta=10000000,
+        target_layer_ids=(5, 19, 33, 47, 61),
+        mask_token_id=248070,
+        tap_adapter_id="qwen38_post_layer",
+    ),
+    DFlash2Profile(
+        profile_id="minimax_m31_flash",
+        target_identities=(
+            (
+                "MiniMaxM3SparseForConditionalGeneration",
+                "minimax_m3_vl",
+                "minimax_m3",
+            ),
+            ("MiniMaxM3SparseForCausalLM", "minimax_m3", "minimax_m3"),
+        ),
+        draft_model_type="qwen3",
+        hidden_size=6144,
+        vocab_size=200064,
+        num_target_layers=60,
+        num_hidden_layers=5,
+        num_attention_heads=64,
+        num_key_value_heads=8,
+        head_dim=128,
+        intermediate_size=12288,
+        sliding_window=2048,
+        max_position_embeddings=1048576,
+        rope_theta=5000000,
+        target_layer_ids=(5, 16, 26, 37, 47, 58),
+        mask_token_id=200061,
+        selector_top_k=32,
+        tap_adapter_id="minimax_m31_post_layer",
+    ),
+    DFlash2Profile(
+        profile_id="glm53_flash",
+        target_identities=(
+            ("Glm5NextForConditionalGeneration", "glm5_next", "glm5_next_text"),
+        ),
+        draft_model_type="qwen3",
+        hidden_size=4096,
+        vocab_size=154880,
+        num_target_layers=45,
+        num_hidden_layers=5,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        intermediate_size=12288,
+        sliding_window=2048,
+        max_position_embeddings=1048576,
+        rope_theta=10000,
+        target_layer_ids=(5, 14, 24, 33, 42),
+        mask_token_id=154856,
+        tap_adapter_id="glm53_flash_post_layer",
+    ),
+    DFlash2Profile(
+        profile_id="glm53",
+        target_identities=(("GlmMoeDsaForCausalLM", "glm_moe_dsa", "glm_moe_dsa"),),
+        draft_model_type="qwen3",
+        hidden_size=6144,
+        vocab_size=154880,
+        num_target_layers=78,
+        num_hidden_layers=6,
+        num_attention_heads=64,
+        num_key_value_heads=8,
+        head_dim=128,
+        intermediate_size=12288,
+        sliding_window=2048,
+        max_position_embeddings=1048576,
+        rope_theta=1000000,
+        target_layer_ids=(5, 19, 33, 47, 61, 75),
+        mask_token_id=154856,
+        tap_adapter_id="glm53_post_layer",
+    ),
+)
+
+TARGET_ARCHITECTURE = DFLASH2_PROFILES[0].target_architectures[0]
+TARGET_LAYER_IDS = DFLASH2_PROFILES[0].target_layer_ids
 
 
 @dataclass(frozen=True)
 class DFlash2Geometry:
+    profile: DFlash2Profile
     block_size: int
     proposal_count: int
     hidden_size: int
@@ -33,6 +178,11 @@ class DFlash2Geometry:
     head_dim: int
     intermediate_size: int
     num_target_layers: int
+    num_hidden_layers: int
+
+    @property
+    def tap_width(self) -> int:
+        return self.profile.tap_width
 
 
 def _only_architecture(config, field: str) -> str:
@@ -56,6 +206,151 @@ def _get_text_config(config):
     return getattr(config, "text_config", config)
 
 
+def _target_identity(target_config) -> tuple[str, str, str]:
+    text_config = _get_text_config(target_config)
+    return (
+        _only_architecture(target_config, "target"),
+        str(getattr(target_config, "model_type", "")),
+        str(getattr(text_config, "model_type", "")),
+    )
+
+
+def _observed_geometry(draft_config, target_config) -> dict[str, object]:
+    text = _get_text_config(target_config)
+    values = getattr(draft_config, "dflash_config", {}) or {}
+    rope = (
+        getattr(draft_config, "rope_parameters", None)
+        or getattr(draft_config, "rope_scaling", None)
+        or {}
+    )
+    rope_theta = (
+        rope.get("rope_theta")
+        if isinstance(rope, dict)
+        else getattr(rope, "rope_theta", None)
+    )
+    return {
+        "draft model_type": str(getattr(draft_config, "model_type", "")),
+        "hidden_size": int(getattr(draft_config, "hidden_size", -1)),
+        "vocab_size": int(getattr(draft_config, "vocab_size", -1)),
+        "num_target_layers": int(getattr(draft_config, "num_target_layers", -1)),
+        "target hidden_size": int(getattr(text, "hidden_size", -1)),
+        "target vocab_size": int(getattr(text, "vocab_size", -1)),
+        "target num_hidden_layers": int(getattr(text, "num_hidden_layers", -1)),
+        "draft num_hidden_layers": int(getattr(draft_config, "num_hidden_layers", -1)),
+        "num_attention_heads": int(getattr(draft_config, "num_attention_heads", -1)),
+        "num_key_value_heads": int(getattr(draft_config, "num_key_value_heads", -1)),
+        "head_dim": int(getattr(draft_config, "head_dim", -1)),
+        "intermediate_size": int(getattr(draft_config, "intermediate_size", -1)),
+        "sliding_window": int(getattr(draft_config, "sliding_window", -1)),
+        "max_position_embeddings": int(
+            getattr(draft_config, "max_position_embeddings", -1)
+        ),
+        "rope_theta": float(
+            rope_theta
+            if rope_theta is not None
+            else getattr(draft_config, "rope_theta", -1)
+        ),
+        "layer_types": tuple(getattr(draft_config, "layer_types", ()) or ()),
+        "block_size": int(values.get("block_size", -1)),
+        "conv_kernel_size": int(values.get("conv_kernel_size", -1)),
+        "conv_group_size": int(values.get("conv_group_size", -1)),
+        "selector_rank": int(values.get("selector_rank", -1)),
+        "selector_top_k": int(values.get("selector_top_k", -1)),
+        "mask_token_id": int(values.get("mask_token_id", -1)),
+        "target_layer_ids": tuple(
+            int(value) for value in values.get("target_layer_ids", ())
+        ),
+    }
+
+
+def _profile_expected(profile: DFlash2Profile) -> dict[str, object]:
+    return {
+        "draft model_type": profile.draft_model_type,
+        "hidden_size": profile.hidden_size,
+        "vocab_size": profile.vocab_size,
+        "num_target_layers": profile.num_target_layers,
+        "target hidden_size": profile.hidden_size,
+        "target vocab_size": profile.vocab_size,
+        "target num_hidden_layers": profile.num_target_layers,
+        "draft num_hidden_layers": profile.num_hidden_layers,
+        "num_attention_heads": profile.num_attention_heads,
+        "num_key_value_heads": profile.num_key_value_heads,
+        "head_dim": profile.head_dim,
+        "intermediate_size": profile.intermediate_size,
+        "sliding_window": profile.sliding_window,
+        "max_position_embeddings": profile.max_position_embeddings,
+        "rope_theta": float(profile.rope_theta),
+        "layer_types": ("sliding_attention",) * profile.num_hidden_layers,
+        "block_size": profile.block_size,
+        "conv_kernel_size": profile.conv_kernel_size,
+        "conv_group_size": profile.conv_group_size,
+        "selector_rank": profile.selector_rank,
+        "selector_top_k": profile.selector_top_k,
+        "mask_token_id": profile.mask_token_id,
+        "target_layer_ids": profile.target_layer_ids,
+    }
+
+
+def resolve_dflash2_profile(draft_config, target_config) -> DFlash2Profile:
+    """Resolve one exact published profile; reject near matches and ambiguity."""
+    _require_equal(
+        "draft architecture",
+        _only_architecture(draft_config, "draft"),
+        DRAFT_ARCHITECTURE,
+    )
+    identity = _target_identity(target_config)
+    identity_matches = [
+        profile for profile in DFLASH2_PROFILES if identity in profile.target_identities
+    ]
+    if not identity_matches:
+        known_architectures = {
+            candidate[0]
+            for profile in DFLASH2_PROFILES
+            for candidate in profile.target_identities
+        }
+        architecture_matches = [
+            candidate
+            for profile in DFLASH2_PROFILES
+            for candidate in profile.target_identities
+            if candidate[0] == identity[0]
+        ]
+        model_matches = [
+            candidate
+            for candidate in architecture_matches
+            if candidate[1] == identity[1]
+        ]
+        mismatch = (
+            "target architecture"
+            if identity[0] not in known_architectures
+            else "target model_type" if not model_matches else "target text model_type"
+        )
+        raise ValueError(
+            f"no exact DFlash2 profile: {mismatch}; target identity "
+            f"(architecture={identity[0]!r}, model_type={identity[1]!r}, "
+            f"text_model_type={identity[2]!r})"
+        )
+    observed = _observed_geometry(draft_config, target_config)
+    matches = [
+        profile
+        for profile in identity_matches
+        if observed == _profile_expected(profile)
+    ]
+    if len(matches) > 1:
+        raise ValueError(
+            "ambiguous DFlash2 profile match: "
+            f"{tuple(profile.profile_id for profile in matches)}"
+        )
+    if len(matches) == 1:
+        return matches[0]
+    profile = identity_matches[0]
+    expected = _profile_expected(profile)
+    mismatch = next(field for field in expected if observed[field] != expected[field])
+    raise ValueError(
+        f"no exact DFlash2 profile {profile.profile_id!r}: {mismatch}: "
+        f"checkpoint has {observed[mismatch]!r}, expected {expected[mismatch]!r}"
+    )
+
+
 def validate_dflash2_admission(
     draft_config,
     target_config,
@@ -69,67 +364,20 @@ def validate_dflash2_admission(
     mono_enabled: bool = False,
 ) -> DFlash2Geometry:
     """Validate DFlash2 before framework model weights or caches are allocated."""
-    _require_equal(
-        "draft architecture",
-        _only_architecture(draft_config, "draft"),
-        DRAFT_ARCHITECTURE,
-    )
-    _require_equal(
-        "target architecture",
-        _only_architecture(target_config, "target"),
-        TARGET_ARCHITECTURE,
-    )
-    target_text_config = _get_text_config(target_config)
-    _require_equal("hidden_size", int(draft_config.hidden_size), 5120)
-    _require_equal(
-        "target hidden_size",
-        int(target_text_config.hidden_size),
-        int(draft_config.hidden_size),
-    )
-    _require_equal(
-        "vocab_size",
-        int(draft_config.vocab_size),
-        int(target_text_config.vocab_size),
-    )
-    _require_equal("draft num_hidden_layers", int(draft_config.num_hidden_layers), 5)
-    _require_equal("num_attention_heads", int(draft_config.num_attention_heads), 32)
-    _require_equal("num_key_value_heads", int(draft_config.num_key_value_heads), 8)
-    _require_equal("head_dim", int(draft_config.head_dim), 128)
-    _require_equal("intermediate_size", int(draft_config.intermediate_size), 17408)
-    _require_equal("num_target_layers", int(draft_config.num_target_layers), 64)
-    _require_equal(
-        "target num_hidden_layers",
-        int(target_text_config.num_hidden_layers),
-        64,
-    )
-    _require_equal("sliding_window", int(draft_config.sliding_window), 2048)
-    _require_equal(
-        "layer_types",
-        tuple(draft_config.layer_types),
-        ("sliding_attention",) * 5,
-    )
-
-    values = draft_config.dflash_config
-    block_size = int(values["block_size"])
-    _require_equal("block_size", block_size, 8)
+    profile = resolve_dflash2_profile(draft_config, target_config)
+    block_size = profile.block_size
     proposal_count = int(num_speculative_tokens)
     if not 1 <= proposal_count < block_size:
         raise ValueError(
             "num_speculative_tokens must be between 1 and checkpoint "
             f"block_size - 1 ({block_size - 1}), got {proposal_count}"
         )
-    _require_equal("conv_kernel_size", int(values["conv_kernel_size"]), 2)
-    _require_equal("conv_group_size", int(values["conv_group_size"]), 16)
-    _require_equal("selector_rank", int(values["selector_rank"]), 256)
-    _require_equal("selector_top_k", int(values["selector_top_k"]), 16)
-    _require_equal("mask_token_id", int(values["mask_token_id"]), 248070)
-    layer_ids = tuple(int(value) for value in values["target_layer_ids"])
-    _require_equal("target_layer_ids", layer_ids, TARGET_LAYER_IDS)
+    layer_ids = profile.target_layer_ids
     if any(a >= b for a, b in itertools.pairwise(layer_ids)):
         raise ValueError(
             f"target_layer_ids must be strictly increasing, got {layer_ids}"
         )
-    target_layers = int(target_text_config.num_hidden_layers)
+    target_layers = profile.num_target_layers
     if any(not 0 <= value < target_layers for value in layer_ids):
         raise ValueError(
             f"target_layer_ids {layer_ids} must be in [0, {target_layers})"
@@ -138,7 +386,7 @@ def validate_dflash2_admission(
     if pipeline_parallel_size != 1:
         raise ValueError(
             "DFlash2 does not support pipeline parallelism: shared target "
-            "embedding/head and five target taps require PP=1."
+            "embedding/head and target taps require PP=1."
         )
     if prefill_context_parallel_size != 1:
         raise ValueError("DFlash2 does not support prefill context parallelism (PCP).")
@@ -156,26 +404,28 @@ def validate_dflash2_admission(
         )
     if mono_enabled:
         raise ValueError(
-            "Qwen3.8 Mono cannot run with DFlash2: DFlash2 requires the "
-            "production Qwen3.5 layer ABI."
+            "Mono cannot run with DFlash2: DFlash2 requires the production "
+            "target layer ABI."
         )
 
     return DFlash2Geometry(
+        profile=profile,
         block_size=block_size,
         proposal_count=proposal_count,
-        hidden_size=5120,
-        conv_kernel_size=2,
-        conv_group_size=16,
-        selector_rank=256,
-        selector_top_k=16,
+        hidden_size=profile.hidden_size,
+        conv_kernel_size=profile.conv_kernel_size,
+        conv_group_size=profile.conv_group_size,
+        selector_rank=profile.selector_rank,
+        selector_top_k=profile.selector_top_k,
         target_layer_ids=layer_ids,
-        mask_token_id=248070,
-        sliding_window=2048,
-        num_attention_heads=32,
-        num_key_value_heads=8,
-        head_dim=128,
-        intermediate_size=17408,
-        num_target_layers=64,
+        mask_token_id=profile.mask_token_id,
+        sliding_window=profile.sliding_window,
+        num_attention_heads=profile.num_attention_heads,
+        num_key_value_heads=profile.num_key_value_heads,
+        head_dim=profile.head_dim,
+        intermediate_size=profile.intermediate_size,
+        num_target_layers=profile.num_target_layers,
+        num_hidden_layers=profile.num_hidden_layers,
     )
 
 
@@ -185,7 +435,7 @@ def validate_text_only_request(
 ) -> None:
     if multimodal_data:
         raise ValueError(
-            "DFlash2 is text-only; use non-speculative Qwen3.8 for multimodal input"
+            "DFlash2 is text-only; use the non-speculative target for multimodal input"
         )
     if positions.ndim != 1:
         raise ValueError(

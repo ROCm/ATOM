@@ -53,6 +53,7 @@ def _draft_config(**overrides):
     dflash.update(overrides.pop("dflash_config", {}))
     values = {
         "architectures": ["DFlash2DraftModel"],
+        "model_type": "qwen3",
         "hidden_size": 5120,
         "vocab_size": 248320,
         "num_hidden_layers": 5,
@@ -63,6 +64,8 @@ def _draft_config(**overrides):
         "num_target_layers": 64,
         "layer_types": ["sliding_attention"] * 5,
         "sliding_window": 2048,
+        "max_position_embeddings": 262144,
+        "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"},
         "dflash_config": dflash,
     }
     values.update(overrides)
@@ -72,6 +75,7 @@ def _draft_config(**overrides):
 def _target_config(**overrides):
     values = {
         "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "model_type": "qwen3_5",
         "hidden_size": 5120,
         "vocab_size": 248320,
         "num_hidden_layers": 64,
@@ -661,6 +665,55 @@ def test_checkpoint_weight_names_and_packed_mapping_are_stable():
     assert "candidate_selector.hidden_projection.weight" in names
     assert not any(name.startswith("embed_tokens.") for name in names)
     assert not any(name.startswith("lm_head.") for name in names)
+
+
+@pytest.mark.parametrize(("profile_id", "layers"), [("glm53_flash", 5), ("glm53", 6)])
+def test_generic_checkpoint_coverage_uses_profile_layer_count(profile_id, layers):
+    mod = _dflash2()
+    profile = next(
+        value
+        for value in mod.dflash2_contract.DFLASH2_PROFILES
+        if value.profile_id == profile_id
+    )
+    model = mod.DFlash2Model.__new__(mod.DFlash2Model)
+    nn.Module.__init__(model)
+    model.profile = profile
+    names = set(model.checkpoint_weight_names())
+    assert f"layers.{layers - 1}.attention_conv.base_kernel" in names
+    assert not any(name.startswith(f"layers.{layers}.") for name in names)
+    assert profile.tap_width == profile.hidden_size * len(profile.target_layer_ids)
+    assert profile.selector_top_k in (16, 32)
+    assert not any(name.startswith(("embed_tokens.", "lm_head.")) for name in names)
+
+
+@pytest.mark.parametrize("profile_id", ["minimax_m31_flash", "glm53_flash", "glm53"])
+def test_unimplemented_target_tap_adapters_fail_explicitly(profile_id):
+    mod = _dflash2()
+    from tests.dflash2_profile_fixtures import dflash2_profile_configs
+
+    profile = next(
+        value
+        for value in mod.dflash2_contract.DFLASH2_PROFILES
+        if value.profile_id == profile_id
+    )
+    with pytest.raises(NotImplementedError, match=rf"{profile_id}.*tap adapter"):
+        mod.dflash2_tap_adapter(profile)
+    draft, target = dflash2_profile_configs(profile_id)
+    atom_config = types.SimpleNamespace(
+        hf_config=draft,
+        dflash2_target_hf_config=target,
+        speculative_config=types.SimpleNamespace(num_speculative_tokens=7),
+    )
+    with pytest.raises(NotImplementedError, match=rf"{profile_id}.*tap adapter"):
+        mod.DFlash2Model(atom_config)
+
+
+def test_native_registry_uses_generic_model_with_qwen_alias():
+    mod = _dflash2()
+    from atom.spec_decode.drafter import support_draft_model_arch_dict
+
+    assert support_draft_model_arch_dict["DFlash2DraftModel"].endswith(".DFlash2Model")
+    assert issubclass(mod.Qwen38DFlash2, mod.DFlash2Model)
 
 
 def _synthetic_weight_model(mod):
@@ -1289,6 +1342,7 @@ def test_request_proposal_and_support_ignore_unrelated_staging_steps(monkeypatch
     proposer = types.SimpleNamespace(
         config=types.SimpleNamespace(max_num_seqs=4),
         draft_tokens_per_seq=7,
+        model=types.SimpleNamespace(candidate_selector=types.SimpleNamespace(top_k=16)),
         device=torch.device("cpu"),
         metadata_buffers={},
     )
@@ -1380,6 +1434,7 @@ def test_sampled_dflash_ratio_path_logs_first_runtime_hit(caplog):
     proposer = types.SimpleNamespace(
         config=types.SimpleNamespace(max_num_seqs=2),
         draft_tokens_per_seq=7,
+        model=types.SimpleNamespace(candidate_selector=types.SimpleNamespace(top_k=16)),
         device=torch.device("cpu"),
         metadata_buffers={},
     )
