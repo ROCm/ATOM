@@ -20,6 +20,7 @@ import torch
 # which couples to vLLM internals. ATOM imports triton directly everywhere else.
 import triton
 import triton.language as tl
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.attention import pa_fwd_asm_supports_arch
 
 from atom.model_ops.minimax_m3.geometry import SPARSE_BLOCK_SIZE
@@ -267,6 +268,39 @@ def _gluon_one_pass_max_rows(device_index: int | None) -> int:
 # gfx950 and 131072 fails to launch, so larger selections go in slices.
 _ASM_MAX_ROWS = 1 << 16
 
+# The GQA-16 kernel and that slice cap were measured on gfx950 only. Elsewhere
+# (gfx942) a GQA-16 row keeps the earlier route: two 8-head queries of one request,
+# the same arithmetic over the same KV, because the maskless fp8 GQA-16 kernel once
+# returned NaN for a context of exactly 16 pages with a partial tail (241..255).
+_ASM_GQA16_ARCHS = ("gfx950",)
+_ASM_NAN_GROUP = 16
+_ASM_SPLIT = 2
+
+# A maskless mtp>0 kernel is unreachable through the heuristic (a null qo_indptr
+# forces mtp=0, a non-null one forces msk=1), so name the row. An unlisted dtype
+# keeps the unsplit path rather than aborting inside aiter.
+_ASM_SPLIT_KERNELS = {
+    torch.bfloat16: "_ZN5aiter40pa_bf16_pertokenFp8_gqa8_1tg_4w_mtp_msk0E",
+    torch.float16: "_ZN5aiter40pa_fp16_pertokenFp8_gqa8_1tg_4w_mtp_msk0E",
+}
+
+# Every request contributes two queries, so the indptr is 2 * arange. Allocated
+# once past any batch (1 MiB) and narrowed per call: narrow raises where a slice
+# would hand the kernel a short tensor, and a pool that grew on demand would
+# allocate inside a graph capture.
+_SPLIT_INDPTR_ROWS = 1 << 18
+
+
+@functools.cache
+def _split_indptr(device: torch.device) -> torch.Tensor:
+    return torch.arange(
+        0,
+        (_SPLIT_INDPTR_ROWS + 1) * _ASM_SPLIT,
+        _ASM_SPLIT,
+        dtype=torch.int32,
+        device=device,
+    )
+
 
 def _sparse_pa_ran_on_asm(
     q: torch.Tensor,  # [rows, query_group_size, head_dim]
@@ -291,7 +325,7 @@ def _sparse_pa_ran_on_asm(
         run_pa_fwd_asm,
     )
 
-    rows, group, _ = q.shape
+    rows, group, head_dim = q.shape
     if (
         not pa_fwd_asm_supports_arch()
         or k_scale is None
@@ -304,6 +338,28 @@ def _sparse_pa_ran_on_asm(
     pages, pbs = k_cache.shape[0], k_scale.shape[-1]
     k_scale = k_scale.view(pages, 1, pbs)
     v_scale = v_scale.view(pages, 1, pbs)
+    split_kernel = (
+        _ASM_SPLIT_KERNELS.get(q.dtype)
+        if group == _ASM_NAN_GROUP and get_gfx_runtime() not in _ASM_GQA16_ARCHS
+        else None
+    )
+    if split_kernel:
+        # Rows 2b/2b+1 are request b's head halves -- the kernel's own
+        # q[b*qlen + i] layout, so one block-table row still serves both.
+        run_pa_fwd_asm(
+            q=q.view(rows * _ASM_SPLIT, group // _ASM_SPLIT, head_dim),
+            k_cache=k_cache,
+            v_cache=v_cache,
+            block_tables=sparse_bt,
+            context_lens=sparse_ctx,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            out=out.view(rows * _ASM_SPLIT, group // _ASM_SPLIT, head_dim),
+            qo_indptr=_split_indptr(q.device).narrow(0, 0, rows + 1),
+            max_qlen=_ASM_SPLIT,
+            kernel_name=split_kernel,
+        )
+        return True
     for start in range(0, rows, _ASM_MAX_ROWS):
         end = min(start + _ASM_MAX_ROWS, rows)
         run_pa_fwd_asm(

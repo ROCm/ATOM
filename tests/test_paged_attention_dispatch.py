@@ -2071,13 +2071,15 @@ class TestNoGluonFlyDSLRouting:
         assert out.shape == ((8, 1, 128, 128) if gluon else (8, 1, 8, 128, 16))
 
     def test_sparse_rows_run_on_asm_in_launches_of_at_most_65536(self, monkeypatch):
-        """gqa16 rows go to the heuristic's own kernel, sliced at the grid-y cap."""
+        """gqa16 rows go to the heuristic's own kernel on gfx950, sliced at the
+        grid-y cap."""
         import torch
 
         from atom.model_ops import base_attention
         from atom.model_ops.minimax_m3 import sparse_attn
 
         monkeypatch.setattr(sparse_attn, "pa_fwd_asm_supports_arch", lambda: True)
+        monkeypatch.setattr(sparse_attn, "get_gfx_runtime", lambda: "gfx950")
         monkeypatch.setattr(sparse_attn, "_gluon_one_pass_max_rows", lambda _: 64)
         calls = []
         monkeypatch.setattr(
@@ -2101,6 +2103,43 @@ class TestNoGluonFlyDSLRouting:
         assert [c["block_tables"].shape[0] for c in calls] == [1 << 16, 3]
         assert all("kernel_name" not in c and "qo_indptr" not in c for c in calls)
 
+    @pytest.mark.parametrize("arch", ["gfx942", "gfx90a"])
+    def test_sparse_gqa16_rows_keep_the_gqa8_split_off_gfx950(self, monkeypatch, arch):
+        """GQA-16 and its 65536-row cap were measured on gfx950 only; elsewhere each
+        request stays two 8-head queries on the named gqa8 kernel, in one launch."""
+        import torch
+
+        from atom.model_ops import base_attention
+        from atom.model_ops.minimax_m3 import sparse_attn
+
+        monkeypatch.setattr(sparse_attn, "pa_fwd_asm_supports_arch", lambda: True)
+        monkeypatch.setattr(sparse_attn, "get_gfx_runtime", lambda: arch)
+        monkeypatch.setattr(sparse_attn, "_gluon_one_pass_max_rows", lambda _: 64)
+        calls = []
+        monkeypatch.setattr(
+            base_attention, "run_pa_fwd_asm", lambda **kw: calls.append(kw)
+        )
+        rows = (1 << 16) + 3
+        fp8 = torch.float8_e4m3fn
+        m = self._meta
+        assert sparse_attn._sparse_pa_ran_on_asm(
+            torch.empty(rows, 16, 128, device="meta", dtype=torch.bfloat16),
+            torch.empty(8, 1, 8, 16, 16, device="meta", dtype=fp8),
+            torch.empty(8, 1, 1, 128, 16, device="meta", dtype=fp8),
+            m(rows, 128),
+            m(rows),
+            m(8, 1, 16),
+            m(8, 1, 16),
+            torch.empty(rows, 16, 128, device="meta", dtype=torch.bfloat16),
+        )
+        (call,) = calls
+        assert call["q"].shape == (rows * 2, 8, 128)
+        assert call["out"].shape == (rows * 2, 8, 128)
+        assert call["block_tables"].shape[0] == rows
+        assert call["qo_indptr"].shape[0] == rows + 1
+        assert call["max_qlen"] == 2
+        assert call["kernel_name"] == sparse_attn._ASM_SPLIT_KERNELS[torch.bfloat16]
+
     def test_sparse_rows_skip_asm_without_its_kernels(self, monkeypatch):
         from atom.model_ops.minimax_m3 import sparse_attn
 
@@ -2121,7 +2160,8 @@ class TestNoGluonFlyDSLRouting:
 @pytest.mark.skipif(not _HAS_CUDA, reason="runs aiter's paged-attention ASM kernel")
 def test_gqa16_sparse_rows_with_a_partial_16th_page_are_finite_and_near_fp32():
     """Contexts of 241-255 tokens (a partial 16th page) once gave NaN on aiter's GQA-16
-    kernel, which sparse prefill split into two GQA-8 queries to avoid."""
+    kernel, which sparse prefill split into two GQA-8 queries to avoid. On gfx950 this
+    runs the GQA-16 kernel; elsewhere the split it still takes."""
     import torch
 
     from atom.model_ops.minimax_m3 import sparse_attn
