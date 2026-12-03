@@ -328,6 +328,7 @@ pub fn create_worker_update_workflow() -> WorkflowDefinition<WorkerUpdateWorkflo
 }
 
 /// Helper to create initial workflow data for local worker registration
+///
 /// The one place a worker is told whether it is registered as its DP ranks: by the
 /// router's configuration for the worker's pool, whatever the request says.
 pub fn create_local_worker_workflow_data(

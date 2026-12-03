@@ -495,6 +495,11 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         None
     };
 
+    // Validation runs before logging is up, so what it can only warn about is said here.
+    if let Some(warning) = config.router_config.dp_aware_pools_warning() {
+        warn!("{warning}");
+    }
+
     let http_address = std::net::SocketAddr::new(config.host.parse()?, config.port);
     let mut listeners = vec![("HTTP", http_address)];
     if let Some(metrics) = &config.prometheus_config {

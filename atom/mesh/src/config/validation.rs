@@ -399,40 +399,12 @@ impl ConfigValidator {
                         .to_string(),
                 });
             }
-            let pools = [
-                WorkerType::Regular,
-                WorkerType::Prefill {
-                    bootstrap_port: None,
-                },
-                WorkerType::Decode,
-                WorkerType::Encode,
-            ]
-            .map(|pool| pool.as_str());
-            if let Some(pool) =
-                (config.dp_aware_pools.iter()).find(|pool| !pools.contains(&pool.as_str()))
+            if let Some(error) =
+                (config.dp_aware_pools.iter()).find_map(|pool| pool.parse::<WorkerType>().err())
             {
                 return Err(ConfigError::IncompatibleConfig {
-                    reason: format!("--dp-aware-pools: no pool {pool:?} (one of {pools:?})"),
+                    reason: format!("--dp-aware-pools: {error}"),
                 });
-            }
-            // Workers of any pool can be added later, so this is a warning: at start-up
-            // the list addresses no worker by rank, as if --dp-aware were off.
-            let named = |pool: WorkerType| config.addresses_dp_ranks(&pool);
-            let names_a_pool_of_the_mode = match &config.mode {
-                RoutingMode::Regular { .. } => named(WorkerType::Regular),
-                RoutingMode::PrefillDecode { .. } => {
-                    named(WorkerType::Prefill {
-                        bootstrap_port: None,
-                    }) || named(WorkerType::Decode)
-                        || named(WorkerType::Encode)
-                }
-            };
-            if !names_a_pool_of_the_mode {
-                tracing::warn!(
-                    pools = ?config.dp_aware_pools,
-                    "--dp-aware-pools names no pool of this routing mode: no worker it \
-                     starts with is addressed by DP rank"
-                );
             }
             let pd_ranks = config.addresses_dp_ranks(&WorkerType::Decode)
                 && config.addresses_dp_ranks(&WorkerType::Prefill {
@@ -841,7 +813,7 @@ mod tests {
         let error = validate(false, &["prefill"], none).unwrap_err();
         assert!(error.contains("set --dp-aware"), "{error}");
         let error = validate(true, &["ranks"], none).unwrap_err();
-        assert!(error.contains("no pool"), "{error}");
+        assert!(error.contains("unknown worker type 'ranks'"), "{error}");
         for pools in [&["prefill"][..], &["decode", "encode"]] {
             let error = validate(true, pools, idx2idx).unwrap_err();
             assert!(error.contains("must name prefill and decode"), "{error}");

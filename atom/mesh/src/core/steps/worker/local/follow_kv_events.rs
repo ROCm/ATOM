@@ -1,7 +1,9 @@
-//! With `--kv-events`, the KV event stream of each worker rank is followed from its
-//! registration to its removal, at the endpoint the worker reports for the rank at
-//! `/kv_event_sources` (ROCm/ATOM#3275), and the rank reads meanwhile the store it
-//! reports offloading to.
+//! With `--kv-events`, the KV event stream of each worker registered by rank (and of a
+//! worker of one rank) is followed from its registration to its removal, at the endpoint
+//! the worker reports for the rank at `/kv_event_sources` (ROCm/ATOM#3275), and the rank
+//! reads meanwhile the store it reports offloading to. A worker of several ranks that is
+//! registered as one worker (its pool is left out of `--dp-aware-pools`, or the router is
+//! not DP-aware) has none of them followed: one worker follows one rank.
 
 use async_trait::async_trait;
 use tracing::{info, warn};
@@ -15,8 +17,9 @@ use crate::{
     kv_events::source,
 };
 
-/// Follows every rank just registered, and predicts the prompts routed to every worker. A
-/// worker whose sources cannot be read still serves.
+/// Follows the rank of every worker just registered (none for a worker of several ranks
+/// registered as one), and predicts the prompts routed to every worker. A worker whose
+/// sources cannot be read still serves.
 pub struct FollowKvEventsStep;
 
 #[async_trait]

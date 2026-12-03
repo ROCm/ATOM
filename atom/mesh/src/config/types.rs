@@ -648,6 +648,34 @@ impl RouterConfig {
                 || (self.dp_aware_pools.iter()).any(|pool| pool == worker_type.as_str()))
     }
 
+    /// What to tell the operator when `dp_aware_pools` names no pool this routing
+    /// mode starts workers in: no worker it starts with is addressed by DP rank,
+    /// as if `dp_aware` were off. Not an error, because workers of any pool can
+    /// be added through the worker API later. The server logs it at start-up,
+    /// once logging is up (validation runs before that).
+    pub fn dp_aware_pools_warning(&self) -> Option<String> {
+        if !self.dp_aware || self.dp_aware_pools.is_empty() {
+            return None;
+        }
+        let pools: &[WorkerType] = match &self.mode {
+            RoutingMode::Regular { .. } => &[WorkerType::Regular],
+            RoutingMode::PrefillDecode { .. } => &[
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+                WorkerType::Decode,
+                WorkerType::Encode,
+            ],
+        };
+        (!pools.iter().any(|pool| self.addresses_dp_ranks(pool))).then(|| {
+            format!(
+                "--dp-aware-pools {} names no pool of this routing mode: no worker the \
+                 router starts with is addressed by DP rank",
+                self.dp_aware_pools.join(",")
+            )
+        })
+    }
+
     /// Preparation settings, with the legacy ext-proc options filling unset
     /// values when the external-processing transport is enabled.
     fn effective_prepare_pool(&self) -> PreparePoolConfig {
@@ -824,6 +852,41 @@ mod tests {
                 "{worker_type}"
             );
         }
+    }
+
+    #[test]
+    fn a_pool_list_that_names_no_pool_of_the_mode_is_a_warning() {
+        let pd = RoutingMode::PrefillDecode {
+            prefill_urls: vec![("http://p:8000".to_string(), None)],
+            decode_urls: vec!["http://d:8000".to_string()],
+            prefill_policy: None,
+            decode_policy: None,
+            encode: Default::default(),
+        };
+        let regular = RoutingMode::Regular {
+            worker_urls: vec!["http://w:8000".to_string()],
+        };
+        let warning = |mode: &RoutingMode, dp_aware, pools: &[&str]| {
+            let config = RouterConfig {
+                mode: mode.clone(),
+                dp_aware,
+                dp_aware_pools: pools.iter().map(|pool| pool.to_string()).collect(),
+                ..Default::default()
+            };
+            // Never an error: workers of any pool can be added later.
+            assert!(config.validate().is_ok(), "{pools:?}");
+            config.dp_aware_pools_warning()
+        };
+        let message = warning(&regular, true, &["prefill", "decode"]).unwrap();
+        assert!(
+            message.contains("--dp-aware-pools prefill,decode names no pool"),
+            "{message}"
+        );
+        assert!(warning(&pd, true, &["regular"]).is_some());
+        assert_eq!(warning(&regular, true, &["regular", "prefill"]), None);
+        assert_eq!(warning(&pd, true, &["encode"]), None);
+        assert_eq!(warning(&regular, true, &[]), None);
+        assert_eq!(warning(&regular, false, &[]), None);
     }
 
     #[test]

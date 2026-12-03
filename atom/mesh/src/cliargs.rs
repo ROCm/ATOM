@@ -275,7 +275,7 @@ pub struct CliArgs {
     /// With --dp-aware, the pools whose DP ranks the router addresses (comma-separated:
     /// regular, prefill, decode, encode; default every pool). An engine of a pool left out
     /// stays one worker and places requests on its own ranks (its --dp-load-balance):
-    /// with --kv-events, one of several ranks then has none of them followed (one worker
+    /// with --kv-events, such an engine of several ranks has none of them followed (one worker
     /// follows one rank; an engine of a single rank still is). idx2idx rank mapping needs
     /// the prefill and the decode pool
     #[arg(
