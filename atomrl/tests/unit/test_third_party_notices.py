@@ -221,6 +221,18 @@ def test_build_py_removes_stale_deleted_package_sources(tmp_path):
     assert (build_lib / "atomrl" / "trainer" / "rl_trainer.py").is_file()
 
 
+def test_torchspec_derived_sources_keep_upstream_copyright():
+    for path in (
+        REPO_ROOT / "atomrl" / "atomrl" / "models" / "dspark.py",
+        REPO_ROOT / "atomrl" / "atomrl" / "data" / "kimi_k3_parser.py",
+    ):
+        header = "\n".join(path.read_text(encoding="utf-8").splitlines()[:8])
+        assert "SPDX-License-Identifier: MIT" in header
+        assert "Copyright (c) 2026 LightSeek Foundation" in header
+        assert "Advanced Micro Devices" in header
+        assert "https://github.com/lightseekorg/TorchSpec/blob/main/LICENSE" in header
+
+
 def test_blocked_unapproved_sources_are_not_distributed():
     blocked = (
         REPO_ROOT / "atomrl" / "atomrl" / "trainer" / "bf16_optimizer.py",
