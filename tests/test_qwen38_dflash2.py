@@ -844,12 +844,18 @@ def test_shared_target_embedding_and_head_identity_and_global_logits_api():
             calls.append("local")
             return hidden @ torch.arange(20, dtype=hidden.dtype).view(4, 5)
 
-        def gather_logits(self, logits):
-            calls.append("gather")
-            return torch.cat((logits, logits - 100), dim=-1)
+        def global_topk_candidates(self, hidden, top_k):
+            calls.append("global_topk")
+            values, ids = torch.topk(self.local_logits(hidden), top_k, dim=-1)
+            return ids, values.float()
+
+        def gather_logits(self, _logits):
+            raise AssertionError(
+                "DFlash candidate selection must not gather full logits"
+            )
 
     candidates, unary = mod.global_topk_candidates(_Head(), torch.ones(3, 4), 2)
-    assert calls == ["local", "gather"]
+    assert calls == ["global_topk", "local"]
     assert candidates.shape == unary.shape == (3, 2)
 
 
