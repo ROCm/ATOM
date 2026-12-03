@@ -3,6 +3,7 @@
 
 """Inference-only MiniMax-M3 model support for ATOM."""
 
+import logging
 from typing import ClassVar
 
 import torch
@@ -12,15 +13,24 @@ from aiter.dist.parallel_state import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
 )
+from aiter.ops.triton.gluon.pa_decode_gluon import pa_decode_gluon_supports_arch
 from aiter.rotary_embedding import get_rope
 from torch import nn
 from transformers import PretrainedConfig
 
 from atom.config import Config, QuantizationConfig
 from atom.distributed.indexer_cp import indexer_cp_enabled
+from atom.distributed.ulysses_sp import local_num_kv_heads
 from atom.model_ops import module_dispatch_ops as _module_dispatch_ops  # noqa: F401
-from atom.model_ops.attention_mha import SparseMHAPagedAttentionImpl
-from atom.model_ops.base_attention import Attention
+from atom.model_ops.attention_mha import (
+    MiniMaxM3DenseAttentionImpl,
+    SparseMHAPagedAttentionImpl,
+)
+from atom.model_ops.base_attention import (
+    Attention,
+    _flydsl_arch_supported,
+    _flydsl_plan_max_batch,
+)
 from atom.model_ops.embed_head import ParallelLMHead, VocabParallelEmbedding
 from atom.model_ops.layernorm import (
     GemmaRMSNorm,
@@ -33,13 +43,17 @@ from atom.model_ops.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    mxfp4_k_pad_align,
 )
 from atom.model_ops.minimax_m3.sparse_attn import (
     SPARSE_BLOCK_SIZE,
+    QkvChainCodes,
+    qkv_chain_step,
 )
 from atom.model_ops.moe import FusedMoE
 from atom.model_ops.swiglu_oai import swiglu_oai_split
 from atom.model_ops.utils import atom_parameter
+from atom.models.minimax_m3.config import every_attention_layer_sparse
 from atom.models.minimax_m3.mono.dispatch import MonoDecode
 from atom.models.utils import (
     IntermediateTensors,
@@ -47,9 +61,15 @@ from atom.models.utils import (
     make_empty_intermediate_tensors_factory,
     make_layers,
     maybe_prefix,
+    pp_holds_embedding,
 )
+from atom.quant_spec import effective_layer_quant
+from atom.utils import envs
 from atom.utils.decorators import support_torch_compile
+from atom.utils.forward_context import get_forward_context
 from atom.utils.region_graph import token_graph
+
+logger = logging.getLogger("atom")
 
 
 def _get_text_config(config: PretrainedConfig) -> PretrainedConfig:
@@ -71,6 +91,36 @@ def _sparse_attention_layer_ordinals(config: PretrainedConfig) -> dict[int, int]
         layer_id: ordinal
         for ordinal, layer_id in enumerate(sorted(_sparse_attention_layer_ids(config)))
     }
+
+
+def _validate_sparse_flydsl_config(
+    atom_config: Config, config: PretrainedConfig
+) -> None:
+    """Reject gfx1250 M3 sparse PA configurations that cannot be served."""
+    if not _sparse_attention_layer_ids(config) or pa_decode_gluon_supports_arch():
+        return
+    if not envs.ATOM_PA_FLYDSL:
+        raise ValueError(
+            "MiniMax-M3 sparse paged attention on this GPU requires "
+            "ATOM_PA_FLYDSL=1 because there is no gluon fallback"
+        )
+    if not _flydsl_arch_supported():
+        raise ValueError(
+            "MiniMax-M3 sparse paged attention requires a GPU supported by "
+            "aiter's FlyDSL paged decode because there is no gluon fallback"
+        )
+    local_kv_heads = local_num_kv_heads(int(config.num_key_value_heads))
+    max_tokens = int(atom_config.max_num_batched_tokens)
+    max_rows = max_tokens * local_kv_heads
+    plan_limit = _flydsl_plan_max_batch()
+    if max_rows > plan_limit:
+        raise ValueError(
+            "MiniMax-M3 sparse paged attention can schedule at most "
+            f"{plan_limit} FlyDSL rows, but max_num_batched_tokens "
+            f"({max_tokens}) * local num_kv_heads ({local_kv_heads}) "
+            f"= {max_rows}; lower --max-num-batched-tokens to at most "
+            f"{plan_limit // local_kv_heads}"
+        )
 
 
 def _should_skip_minimax_m3_index_topk(
@@ -202,12 +252,16 @@ class MiniMaxM3MLP(nn.Module):
         hidden_act: str | None = None,
     ) -> None:
         super().__init__()
+        # An MXFP4 down_proj cannot take an unaligned K (its per-rank
+        # intermediate); the pair pads it together. See mxfp4_k_pad_align.
+        intermediate_pad = mxfp4_k_pad_align(quant_config, f"{prefix}.down_proj")
         self.gate_up_proj = MergedColumnParallelLinear(
             config.hidden_size,
             [intermediate_size] * 2,
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.gate_up_proj",
+            output_pad_align=intermediate_pad,
         )
         self.down_proj = RowParallelLinear(
             intermediate_size,
@@ -216,6 +270,7 @@ class MiniMaxM3MLP(nn.Module):
             quant_config=quant_config,
             reduce_results=reduce_results,
             prefix=f"{prefix}.down_proj",
+            input_pad_align=intermediate_pad,
         )
         hidden_act = hidden_act or config.hidden_act
         if hidden_act != "swigluoai":
@@ -394,6 +449,9 @@ class MiniMaxM3Attention(nn.Module):
             q_norm=self.q_norm,
             k_norm=self.k_norm,
             prefix=f"{prefix}.attn",
+            per_token_fp8_out=effective_layer_quant(quant_config, f"{prefix}.o_proj")
+            == (QuantType.per_Token, dtypes.fp8),
+            impl_cls=MiniMaxM3DenseAttentionImpl,
         )
 
     def forward(
@@ -405,6 +463,8 @@ class MiniMaxM3Attention(nn.Module):
         qkv = self.qkv_proj(hidden_states, x_scale=hidden_states_scale)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         attn_output = self.attn(q, k, v, positions=positions, qkv=qkv)
+        if isinstance(attn_output, tuple):
+            return self.o_proj(*attn_output)
         return self.o_proj(attn_output)
 
 
@@ -536,7 +596,6 @@ class MiniMaxM3SparseAttention(nn.Module):
             index_q_norm=self.index_q_norm,
             index_k_norm=self.index_k_norm,
             index_rotary_emb=self.index_rotary_emb,
-            index_q_size=self.index_q_size,
             index_head_dim=self.idx_head_dim,
             topk=self.topk_blocks,
             init_blocks=self.init_blocks,
@@ -544,7 +603,110 @@ class MiniMaxM3SparseAttention(nn.Module):
             skip_index_topk=self.skip_index_topk,
             sparse_layer_ordinal=self.sparse_layer_ordinal,
             index_cache_dtype=index_cache_config,
+            per_token_fp8_out=effective_layer_quant(quant_config, f"{prefix}.o_proj")
+            == (QuantType.per_Token, dtypes.fp8),
         )
+        # QKV front chain (`minimax_m3/qkv_chain.py`): decode steps run this layer's qkv
+        # projection + norm / RoPE / NVFP4 inserts as aiter's fused chain. Set up after
+        # load (`post_load`); `qkv_chain` stays False wherever that never runs.
+        self.qkv_chain = False
+        # The qkv projection `forward` calls, bound per layer: the qkv linear (main's
+        # call, nothing added per step), or `qkv_front` where `post_load` enables the
+        # chain. A plain attribute (a bound method), not a submodule: no second name
+        # for the weights, and no nn.Module.__getattr__ lookup per call.
+        self.project_qkv = self.qkv_proj.__call__
+        self.qkv_chain_scale: torch.Tensor | None = None
+        self.qkv_width = (
+            self.q_size + 2 * self.kv_size + self.index_q_size + self.idx_head_dim
+        )
+        self.qkv_front_name = prefix
+        # NVFP4 caches exist on gfx950 only (`config.py`), the arch the chain serves.
+        self.qkv_chain_eligible = False
+        if cache_config == "nvfp4":
+            from atom.model_ops.minimax_m3 import qkv_chain
+
+            self.qkv_chain_eligible = qkv_chain.layer_ok(
+                self.num_heads,
+                self.num_kv_heads,
+                self.num_idx_heads,
+                rotary_dim,
+                cache_config,
+                index_cache_config,
+                self.skip_index_topk,
+                effective_layer_quant(quant_config, f"{prefix}.o_proj")
+                == (QuantType.per_Token, dtypes.fp8),
+            ) and qkv_chain.linear_ok(self.qkv_proj)
+
+    def post_load(self) -> None:
+        """Once every weight is final, on either load path (`run_post_load_hooks`):
+        the chain's weight scale and its warm-up (outside any graph capture).
+        Decided afresh on every load: a weight-cache hit restores the exporting
+        process's `qkv_chain` / `project_qkv`, which this layer may not be eligible
+        for."""
+        self.qkv_chain = False
+        self.project_qkv = self.qkv_proj.__call__
+        if not self.qkv_chain_eligible:
+            return
+        from atom.model_ops.minimax_m3 import qkv_chain
+
+        weight = self.qkv_proj.weight
+        if not getattr(weight, "is_shuffled", False):
+            # the chain's GEMM reads the (16, 16)-preshuffled weight only
+            logger.warning(
+                "%s: the M3 QKV chain needs a preshuffled MXFP8 qkv weight "
+                "(ATOM_GROUP32_WEIGHT_PRESHUFFLE); chain off for this layer",
+                self.qkv_front_name,
+            )
+            return
+        self.qkv_chain_scale = qkv_chain.chain_weight_scale(
+            self.qkv_proj.weight_scale.data
+        )
+        qkv_chain.warm(weight, self.qkv_chain_scale)
+        # bound once here: no import on the per-layer path (the module imports
+        # FlyDSL, which a deployment without an NVFP4 cache must not need)
+        self._takes_chain = qkv_chain.takes_chain
+        self._quant_activation = qkv_chain.quant_activation
+        # the linear as a plain attribute too: a step that does not take the chain
+        # skips nn.Module.__getattr__ (a submodule lookup) on its way to it
+        self._qkv_linear = self.qkv_proj.__call__
+        self.qkv_chain = True
+        self.project_qkv = self.qkv_front
+
+    def release_weight_memory(self) -> None:
+        """Rollout sleep that discards the weights (`MemoryManagerMixin`): drop the
+        chain's weight scale (GPU memory outside the parameters) and go back to the
+        qkv linear. The chain stays off after the wake: the scale is derived from
+        the weights, so only a load (`post_load`) builds it again."""
+        self.qkv_chain = False
+        self.qkv_chain_scale = None
+        self.project_qkv = self.qkv_proj.__call__
+
+    def resume_weight_memory(self) -> None:
+        """Nothing to restore: the parameters are placeholders until a load."""
+
+    def qkv_front(
+        self, hidden_states: torch.Tensor, x_scale: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """The qkv projection of a chain layer (`project_qkv`). Eagerly, on a step
+        whose sparse metadata allows the chain and whose rows aiter serves
+        (`takes_chain`): only the activation's quant, the codes parked on this
+        layer's attention impl, whose rope_cache runs the chain; the returned qkv
+        is then not computed (nothing reads it). In compiled code (traced once, it
+        serves every step: it holds no chain), with a pre-quantized input, or on
+        any other step: the qkv linear."""
+        if x_scale is None and not torch.compiler.is_compiling():
+            m = hidden_states.shape[0]
+            if self._takes_chain(m):
+                codes, scales = self._quant_activation(hidden_states)
+                self.attn.impl.park_qkv_chain_codes(
+                    QkvChainCodes(
+                        codes, scales, self.qkv_proj.weight, self.qkv_chain_scale
+                    )
+                )
+                return hidden_states.new_empty(
+                    (m, self.qkv_width), dtype=torch.bfloat16
+                )
+        return self._qkv_linear(hidden_states, x_scale=x_scale)
 
     def forward(
         self,
@@ -554,7 +716,8 @@ class MiniMaxM3SparseAttention(nn.Module):
     ) -> torch.Tensor:
         # Keep index Q/K packed with main QKV. Layers that reuse cached top-k skip
         # the indexer norm/rope/top-k path, but still compute the packed GEMM.
-        qkv = self.qkv_proj(hidden_states, x_scale=hidden_states_scale)
+        # `project_qkv`: the qkv linear, or `qkv_front` on a chain layer (post_load).
+        qkv = self.project_qkv(hidden_states, x_scale=hidden_states_scale)
         q, k, v, _, _ = qkv.split(
             [
                 self.q_size,
@@ -566,6 +729,8 @@ class MiniMaxM3SparseAttention(nn.Module):
             dim=-1,
         )
         attn_output = self.attn(q, k, v, positions, qkv=qkv)
+        if isinstance(attn_output, tuple):
+            return self.o_proj(*attn_output)
         return self.o_proj(attn_output)
 
 
@@ -694,7 +859,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         return hidden_states + residual
 
 
-@token_graph
+@token_graph(per_phase=True)
 @support_torch_compile
 class MiniMaxM3Model(nn.Module):
     def __init__(
@@ -705,12 +870,13 @@ class MiniMaxM3Model(nn.Module):
     ) -> None:
         super().__init__()
         config = _get_text_config(atom_config.hf_config)
+        _validate_sparse_flydsl_config(atom_config, config)
         self.config = config
         cache_config = atom_config.kv_cache_dtype
         index_cache_config = atom_config.index_cache_dtype
         quant_config = atom_config.quant_config
 
-        if get_pp_group().is_first_rank:
+        if pp_holds_embedding(atom_config):
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
@@ -738,6 +904,10 @@ class MiniMaxM3Model(nn.Module):
         else:
             self.norm = PPMissingLayer()
 
+        # aiter's chain row predicate, bound by `post_load` when a layer enabled the
+        # QKV chain; None: no step asks the chain anything (`runs_eager`)
+        self._qkv_chain_rows = None
+
         # Eagle3 aux hidden-state capture layer ids. Empty unless an Eagle3 drafter
         # registers them via MiniMaxM3SparseForCausalLM.set_aux_hidden_state_layers.
         self.aux_hidden_state_layers: tuple[int, ...] = ()
@@ -748,6 +918,39 @@ class MiniMaxM3Model(nn.Module):
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    def post_load(self) -> None:
+        """Bind aiter's chain row predicate when some layer did enable the QKV chain
+        (`run_post_load_hooks`, after the layers' own hooks: an eligible layer whose
+        weight is not preshuffled stays off, and alone it must not make a capture
+        run the eager forward, `runs_eager`)."""
+        self._qkv_chain_rows = None
+        if any(
+            getattr(self.layers[i].self_attn, "qkv_chain", False)
+            for i in range(self.start_layer, self.end_layer)
+        ):
+            from atom.model_ops.minimax_m3 import qkv_chain
+
+            self._qkv_chain_rows = qkv_chain.chain_supported
+
+    def release_weight_memory(self) -> None:
+        """Weight-discarding sleep: every layer drops its chain (see
+        `MiniMaxM3SparseAttention.release_weight_memory`), so no capture runs the
+        eager forward for it."""
+        self._qkv_chain_rows = None
+
+    def resume_weight_memory(self) -> None:
+        """Nothing to restore: only a load (`post_load`) enables the chain again."""
+
+    def runs_eager(self, input_ids, positions, *args, **kwargs) -> bool:
+        """`support_torch_compile` (asked outside compilation only): a CUDA-graph
+        capture of a decode step the QKV chain takes -- the step's sparse-metadata
+        flag and aiter's row window -- records the eager forward (the chain is not
+        in the compiled code); every other compiled step runs the compiled code."""
+        chain_rows = self._qkv_chain_rows
+        if chain_rows is None or not get_forward_context().in_hipgraph:
+            return False
+        return qkv_chain_step() and chain_rows(positions.shape[-1])
 
     def forward(
         self,
@@ -841,6 +1044,10 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
         )
+        # A sparse layer's decode reads neither the dense `kv_indices` nor the
+        # FlyDSL work plan: its pages come from the indexer's top-k and its plans
+        # are its own. A dense layer (M3's original checkpoints) reads both.
+        self.reads_dense_decode_metadata = not every_attention_layer_sparse(config)
         self._mono = MonoDecode(self, atom_config)
         # Set by a VL model with a vision tower: its compiled MiniMaxM3Model is
         # captured once, so it must always see inputs_embeds -- a text-only
@@ -855,6 +1062,9 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
 
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self.model.aux_hidden_state_layers = layers
+
+    def bind_mono_drafter(self, drafter) -> None:
+        self._mono.bind_drafter(drafter)
 
     def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
         """Default Eagle3 aux hidden-state layer ids: early / middle / late of
@@ -930,6 +1140,9 @@ class MiniMaxM3SparseForConditionalGenerationTextOnly(nn.Module):
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
         )
+        self.reads_dense_decode_metadata = (
+            self.language_model.reads_dense_decode_metadata
+        )
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.language_model.get_input_embeddings(input_ids)
@@ -939,6 +1152,9 @@ class MiniMaxM3SparseForConditionalGenerationTextOnly(nn.Module):
 
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self.language_model.set_aux_hidden_state_layers(layers)
+
+    def bind_mono_drafter(self, drafter) -> None:
+        self.language_model.bind_mono_drafter(drafter)
 
     def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
         return self.language_model.get_eagle3_aux_hidden_state_layers()

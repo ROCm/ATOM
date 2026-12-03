@@ -111,7 +111,7 @@ pub trait Worker: Send + Sync + fmt::Debug {
     fn url(&self) -> &str;
     /// Get the worker's API key
     fn api_key(&self) -> &Option<String>;
-    /// Get the worker's type (Regular, Prefill, or Decode)
+    /// Get the worker's type (Regular, Prefill, Decode or Encode)
     /// Returns a reference to avoid cloning on every access
     fn worker_type(&self) -> &WorkerType;
 
@@ -175,6 +175,16 @@ pub trait Worker: Send + Sync + fmt::Debug {
 
     /// Reset the load counter to 0 (for sync/recovery)
     fn reset_load(&self) {}
+
+    /// Prompt tokens placed on this worker whose prefill has not finished.
+    fn prefill_tokens(&self) -> usize;
+
+    /// Charge prefill tokens; pair with `release_prefill_tokens` through a
+    /// [`WorkerLoadGuard`] so every charge is released once.
+    fn charge_prefill_tokens(&self, tokens: usize);
+
+    /// Release tokens taken by `charge_prefill_tokens`.
+    fn release_prefill_tokens(&self, tokens: usize);
 
     /// Get the worker routing key load tracker
     fn worker_routing_key_load(&self) -> &WorkerRoutingKeyLoad;
@@ -355,6 +365,8 @@ pub enum RuntimeType {
     Sglang,
     /// vLLM runtime
     Vllm,
+    /// ATOM's own gRPC service, `atom.grpc.v1.AtomEngine`
+    Atom,
 }
 
 impl fmt::Display for RuntimeType {
@@ -362,6 +374,7 @@ impl fmt::Display for RuntimeType {
         match self {
             RuntimeType::Sglang => write!(f, "sglang"),
             RuntimeType::Vllm => write!(f, "vllm"),
+            RuntimeType::Atom => write!(f, "atom"),
         }
     }
 }
@@ -375,6 +388,8 @@ impl std::str::FromStr for RuntimeType {
             Ok(RuntimeType::Sglang)
         } else if s.eq_ignore_ascii_case("vllm") {
             Ok(RuntimeType::Vllm)
+        } else if s.eq_ignore_ascii_case("atom") {
+            Ok(RuntimeType::Atom)
         } else {
             Err(format!("Unknown runtime type: {}", s))
         }
@@ -393,6 +408,9 @@ pub enum WorkerType {
     },
     /// Decode worker for PD disaggregated mode
     Decode,
+    /// Encode worker for PD disaggregated mode: runs a request's vision
+    /// encoder ahead of prefill
+    Encode,
 }
 
 impl fmt::Display for WorkerType {
@@ -404,18 +422,45 @@ impl fmt::Display for WorkerType {
                 None => write!(f, "Prefill"),
             },
             WorkerType::Decode => write!(f, "Decode"),
+            WorkerType::Encode => write!(f, "Encode"),
         }
     }
 }
 
 impl WorkerType {
-    /// Get the metric label for this worker type
-    pub fn as_metric_label(&self) -> &'static str {
+    /// The worker's pool by name: its `worker_type` in configs and the worker API,
+    /// its metric label and its cache-aware tree
+    pub fn as_str(&self) -> &'static str {
         match self {
             WorkerType::Regular => metrics_labels::WORKER_REGULAR,
             WorkerType::Prefill { .. } => metrics_labels::WORKER_PREFILL,
             WorkerType::Decode => metrics_labels::WORKER_DECODE,
+            WorkerType::Encode => metrics_labels::WORKER_ENCODE,
         }
+    }
+
+    /// Get the metric label for this worker type
+    pub fn as_metric_label(&self) -> &'static str {
+        self.as_str()
+    }
+}
+
+/// Parses a name `as_str` gives; a prefill worker comes without a bootstrap port.
+impl std::str::FromStr for WorkerType {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        [
+            WorkerType::Regular,
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+            WorkerType::Decode,
+            WorkerType::Encode,
+        ]
+        .into_iter()
+        .find(|worker_type| worker_type.as_str() == s)
+        .ok_or_else(|| format!("unknown worker type '{s}'"))
     }
 }
 
@@ -487,6 +532,7 @@ pub struct WorkerMetadata {
 pub struct BasicWorker {
     pub metadata: WorkerMetadata,
     pub load_counter: Arc<AtomicUsize>,
+    pub prefill_token_counter: Arc<AtomicUsize>,
     pub worker_routing_key_load: Arc<WorkerRoutingKeyLoad>,
     pub processed_counter: Arc<AtomicUsize>,
     pub healthy: Arc<AtomicBool>,
@@ -637,6 +683,35 @@ impl Worker for BasicWorker {
             );
         }
         self.update_running_requests_metrics();
+    }
+
+    fn prefill_tokens(&self) -> usize {
+        self.prefill_token_counter.load(Ordering::Relaxed)
+    }
+
+    fn charge_prefill_tokens(&self, tokens: usize) {
+        let previous = self
+            .prefill_token_counter
+            .fetch_add(tokens, Ordering::Relaxed);
+        MeshMetrics::set_worker_prefill_tokens(self.url(), previous + tokens);
+    }
+
+    fn release_prefill_tokens(&self, tokens: usize) {
+        let previous = self
+            .prefill_token_counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(current.saturating_sub(tokens))
+            })
+            .unwrap_or_else(|current| current);
+        if previous < tokens {
+            tracing::warn!(
+                worker_url = %self.metadata.url,
+                tokens,
+                previous,
+                "Released more prefill tokens than were charged"
+            );
+        }
+        MeshMetrics::set_worker_prefill_tokens(self.url(), previous.saturating_sub(tokens));
     }
 
     fn reset_load(&self) {
@@ -858,6 +933,18 @@ impl Worker for DPAwareWorker {
         self.base_worker.reset_load();
     }
 
+    fn prefill_tokens(&self) -> usize {
+        self.base_worker.prefill_tokens()
+    }
+
+    fn charge_prefill_tokens(&self, tokens: usize) {
+        self.base_worker.charge_prefill_tokens(tokens);
+    }
+
+    fn release_prefill_tokens(&self, tokens: usize) {
+        self.base_worker.release_prefill_tokens(tokens);
+    }
+
     fn worker_routing_key_load(&self) -> &WorkerRoutingKeyLoad {
         self.base_worker.worker_routing_key_load()
     }
@@ -937,17 +1024,41 @@ impl Worker for DPAwareWorker {
 /// immediately but the stream continues in the background.
 pub struct WorkerLoadGuard {
     worker: Arc<dyn Worker>,
+    prefill_tokens: usize,
 }
 
 impl WorkerLoadGuard {
     pub fn new(worker: Arc<dyn Worker>, _headers: Option<&http::HeaderMap>) -> Self {
         worker.increment_load();
-        Self { worker }
+        Self {
+            worker,
+            prefill_tokens: 0,
+        }
+    }
+
+    /// Also charge `tokens` of prefill to the worker until the guard drops or
+    /// [`Self::release_prefill`] runs. Call once, on a new guard.
+    pub fn with_prefill_tokens(mut self, tokens: usize) -> Self {
+        debug_assert_eq!(self.prefill_tokens, 0, "prefill already charged");
+        if tokens > 0 {
+            self.worker.charge_prefill_tokens(tokens);
+            self.prefill_tokens = tokens;
+        }
+        self
+    }
+
+    /// Release the prefill charge while the request keeps counting as load.
+    pub fn release_prefill(&mut self) {
+        if self.prefill_tokens > 0 {
+            self.worker.release_prefill_tokens(self.prefill_tokens);
+            self.prefill_tokens = 0;
+        }
     }
 }
 
 impl Drop for WorkerLoadGuard {
     fn drop(&mut self) {
+        self.release_prefill();
         self.worker.decrement_load();
     }
 }
@@ -1039,11 +1150,7 @@ pub fn worker_to_info(worker: &Arc<dyn Worker>) -> WorkerInfo {
     let url = worker.url();
     let model_id = worker.model_id();
 
-    let worker_type_str = match worker_type {
-        WorkerType::Regular => "regular",
-        WorkerType::Prefill { .. } => "prefill",
-        WorkerType::Decode => "decode",
-    };
+    let worker_type_str = worker_type.as_str();
 
     let bootstrap_port = match worker_type {
         WorkerType::Prefill { bootstrap_port } => *bootstrap_port,

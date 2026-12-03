@@ -5,9 +5,19 @@ shares (one TP group on one node, decode steps in the model's own graph), which
 a model's own list extends."""
 
 from atom.config import CompilationLevel
+from atom.model_engine.capabilities import pcp_group_size_of
+from atom.mono.plan.execution import BLOCKS
 from atom.mono.plan.shard import shard_refusal
 from atom.plugin.prepare import is_sglang, is_vllm
 from atom.utils import resolve_obj_by_qualname
+
+
+def _gfx() -> str:
+    """The chip this is running on, imported on use: a non-GPU install carries
+    `aiter` without `aiter.jit`, and this module has to import there."""
+    from aiter.jit.utils.chip_info import get_gfx
+
+    return get_gfx()
 
 
 def _uses_tr_hybrid(atom_config) -> bool:
@@ -70,6 +80,15 @@ def dp_attention_ranks(atom_config) -> int:
     return dp if dpa and dp > 1 else 0
 
 
+def peer_memory_refusals(atom_config) -> list[tuple[bool, str]]:
+    """``(holds, why not)`` of any launch that maps its TP group's peer
+    buffers (HIP IPC): a model's mono kernels and the shared mono LM head
+    alike. HIP IPC cannot reach a GPU on another node."""
+    return [
+        (not atom_config.is_multinode_tp, "TP group spans nodes (HIP IPC peer memory)")
+    ]
+
+
 def common_refusals(
     atom_config,
     dims,
@@ -77,6 +96,8 @@ def common_refusals(
     supported_dpa=(),
     *,
     refuse_tr_hybrid: bool = True,
+    refuse_decode_cp: bool = True,
+    refuse_prefill_tbo: bool = True,
 ) -> list[tuple[bool, str]]:
     """``(holds, why not)`` of the conditions every mono model needs: ``dims``
     (the model's ``Dims``) shards at this TP, which is one of ``supported_tp``,
@@ -93,7 +114,27 @@ def common_refusals(
     bypasses the compiled inner ``DeepseekV2Model`` entirely, so that
     module's token graph never runs and cannot conflict with mono; GLM-5.2
     passes ``refuse_tr_hybrid=False`` to opt out of this one check while
-    keeping every other shared refusal."""
+    keeping every other shared refusal.
+
+    ``refuse_decode_cp`` likewise: decode context parallelism splits the
+    attention KV over the ranks, which a mono kernel that runs attention
+    would have to know about. A model whose kernels either run no attention
+    (its attention layers stay on the production path, which handles the
+    split) or are written for that split and refuse any other themselves
+    (the shared DSA indexer, ``dsa_indexer.bind``) passes
+    ``refuse_decode_cp=False``.
+
+    ``refuse_prefill_tbo`` keeps prefill-only TBO refused. That splits only
+    prefill steps of the target model, which every mono dispatcher declines,
+    and never the drafter. But ``model_runner`` wraps the model in
+    ``UBatchWrapper`` before it installs mono, so a dispatcher that wraps the
+    model calls ``UBatchWrapper.forward`` on the steps it declines, and that
+    takes ``(input_ids, positions)`` only: Kimi-K3's, Qwen3.8's and the
+    gfx1250 DeepSeek-V4.1's dispatchers pass ``intermediate_tensors`` /
+    ``inputs_embeds`` too, and the DSA indexer's does on every step.
+    MiniMax-M3 routes inside the model, under ``UBatchWrapper`` (its
+    ``install_mono_decode`` returns the model), so it passes
+    ``refuse_prefill_tbo=False``."""
     tp = atom_config.tensor_parallel_size
     dpa = dp_attention_ranks(atom_config)
     if dpa not in (0, *supported_dpa):
@@ -111,11 +152,20 @@ def common_refusals(
             (not atom_config.enable_expert_parallel, "expert parallel"),
             (atom_config.parallel_config.data_parallel_size == 1, "DP > 1"),
         ]
-    checks = parallel + [
+    gfx = _gfx()
+    checks = [
+        # the persistent kernels are gfx950 code: wave64, MFMA, permlane32
+        (gfx == "gfx950", f"arch {gfx}"),
+        *parallel,
         (atom_config.pipeline_parallel_size == 1, "PP > 1"),
-        (atom_config.decode_context_parallel_size == 1, "decode CP"),
-        (atom_config.prefill_context_parallel_size == 1, "prefill CP"),
-        (not (atom_config.enable_tbo or atom_config.enable_tbo_decode), "TBO"),
+        (
+            not refuse_decode_cp or atom_config.decode_context_parallel_size == 1,
+            "decode CP",
+        ),
+        (pcp_group_size_of(atom_config) == 1, "prefill CP or Ulysses SP"),
+        *peer_memory_refusals(atom_config),
+        (not atom_config.enable_tbo_decode, "decode TBO"),
+        (not (refuse_prefill_tbo and atom_config.enable_tbo), "prefill TBO"),
         (not (is_vllm() or is_sglang()), "plugin mode"),
         (
             not _takes_weight_updates(atom_config),
@@ -142,6 +192,45 @@ def common_refusals(
     if refuse_tr_hybrid:
         checks.append((not _uses_tr_hybrid(atom_config), "TR_HYBRID cudagraph"))
     return checks
+
+
+def _cu_count() -> int | None:
+    """This device's CUs, or None where there is no device (a contract check
+    builds compile-only and never binds one)."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return None
+    return torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).multi_processor_count
+
+
+def resident_grid_refusals(atom_config, connectors=()) -> list[tuple[bool, str]]:
+    """``(holds, why not)`` of a kernel whose CTAs, one a CU, are all resident
+    and spin on each other (``plan.execution.BLOCKS``). ``connectors``: the KV
+    connectors a model admits anyway. A copy kernel beside these kernels can
+    still wedge them (``tools/mono_mailbox_copy_repro.md``); the polling backoff
+    only mitigates that, see ROCm/ATOM#3369."""
+    from atom.kv_transfer.disaggregation import KVConnectorFactory
+
+    cus = _cu_count()
+    kv = getattr(atom_config, "kv_transfer_config", None)
+    connector = kv.get("kv_connector") if isinstance(kv, dict) else None
+    # The name the factory builds: any casing or padding, or a registered alias.
+    try:
+        name = KVConnectorFactory.canonical_name(connector)
+    except (TypeError, ValueError):
+        name = None
+    return [
+        # a spin wait on another CTA only makes progress while that CTA runs
+        (cus in (None, BLOCKS), f"{cus} CUs, the kernels need {BLOCKS}"),
+        # a connector's copy kernels run on another stream and can hold CUs,
+        # which wedges a kernel that waits on every one of them. The field is a
+        # dict that defaults to empty, so this is a truthiness test, as every
+        # other reader of it in ATOM does: `is None` refuses every deployment.
+        (not kv or name in connectors, f"KV connector {connector}"),
+    ]
 
 
 def first_refusal(checks) -> str | None:
