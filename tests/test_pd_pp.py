@@ -1772,6 +1772,30 @@ def test_a_rank_that_never_acknowledged_keeps_the_receive_open():
     assert conn.failed_recving == set()
 
 
+def test_an_expired_receive_keeps_the_hold_though_no_reported_rank_wrote(
+    monkeypatch,
+):
+    """Its silent rank acknowledged it, so that rank may still be writing."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    monkeypatch.setenv("ATOM_PD_FAILED_WRITE_HOLD_S", "60")
+    conn = _make_connector(_staging_slots=mc.SlotPool(), _landing=None)
+    conn._pending_recv_expected["r1"] = 2
+    conn._pending_recv.add("r1")
+    assert not conn._record_write_done(
+        "r1", 1, 0, 0, success=False, started_writes=False
+    )
+    conn._record_write_ack(
+        {"request_id": "r1", "pp_rank": 0, "tp_rank": 0, "write_window_s": 60}
+    )
+    conn._pending_recv_acks["r1"][(0, 0)] = time.monotonic() - 1
+    conn._expire_pending_recvs()
+    assert set(conn._held_failures) == {"r1"}
+    conn._report_held_failures()
+    assert conn.failed_recving == set() and "r1" in conn._pending_recv
+
+
 @pytest.mark.parametrize("window", [None, -1, 0, float("inf"), True, "60"])
 def test_an_ack_without_a_usable_window_starts_no_deadline(window):
     pytest.importorskip("atom.kv_transfer.disaggregation.mooncake.mooncake_connector")

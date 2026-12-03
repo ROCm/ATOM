@@ -5042,7 +5042,8 @@ class MooncakeConnector(KVConnectorBase):
                 reported,
             )
             try:
-                self._complete_recv(req_id, failed=True)
+                # Its silent ranks acknowledged it, so they may still be writing.
+                self._complete_recv(req_id, failed=True, started_writes=True)
             except Exception:
                 # The other expired requests still have to be reported.
                 logger.exception("[CONSUMER] reporting expired req %s failed", req_id)
