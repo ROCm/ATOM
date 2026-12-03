@@ -388,9 +388,8 @@ class CandidateSelector(nn.Module):
 
 
 def global_topk_candidates(lm_head, hidden_states, top_k: int):
-    """Top-k from the TP-global vocabulary, without relying on head ``forward``."""
-    logits = lm_head.gather_logits(lm_head.local_logits(hidden_states))
-    return tuple(reversed(torch.topk(logits, top_k, dim=-1)))
+    """Top-k from the TP-global vocabulary with only O(TP*K) communication."""
+    return lm_head.global_topk_candidates(hidden_states, top_k)
 
 
 def dflash2_block_attention_mask(

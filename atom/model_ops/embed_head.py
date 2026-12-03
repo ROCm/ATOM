@@ -343,6 +343,84 @@ class ParallelLMHead(VocabParallelEmbedding):
         ``out`` where given)."""
         return tgemm.mm(x, self.weight, self.bias, out=out)
 
+    def global_topk_candidates(
+        self, x: torch.Tensor, top_k: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Global vocabulary top-k without gathering the full logits.
+
+        Each rank projects only its local vocabulary shard, reduces it to K
+        ``(value, exact global id)`` pairs, and all-gathers those pairs through
+        the same graph-capture-safe custom collective used by
+        :meth:`_best_of_ranks`. The exchanged payload is
+        ``[tp * rows, K, 2]`` rather than ``[rows, vocab]``.
+
+        Returns ``(token_ids int64, logits fp32)``. FP32 preserves the unary
+        scores consumed by DFlash2's sparse-q selector. IDs are bit-cast from
+        int32 into the second fp32 lane for transport, then bit-cast back, so
+        the collective cannot round them.
+        """
+        if top_k <= 0:
+            raise ValueError(f"top_k must be positive, got {top_k}")
+        local_logits = self.local_logits(x)
+        local_width = local_logits.shape[-1]
+        if top_k > local_width:
+            raise ValueError(
+                f"top_k {top_k} exceeds local vocabulary width {local_width}"
+            )
+
+        local_ids = torch.arange(
+            self.vocab_start_idx,
+            self.vocab_start_idx + local_width,
+            dtype=torch.int64,
+            device=local_logits.device,
+        )
+        if self.vocab_start_idx + local_width > self.num_embeddings:
+            local_logits = local_logits.masked_fill(
+                local_ids >= self.num_embeddings, -torch.inf
+            )
+
+        local_values, local_indices = topk_select(
+            local_logits,
+            top_k,
+            sorted=True,
+            tie="low",
+            return_value=True,
+        )
+        local_values = local_values.float()
+        candidate_ids = local_indices.to(torch.int64) + self.vocab_start_idx
+        if self.tp_size <= 1:
+            return candidate_ids, local_values
+
+        # AIter promises the low-id member at a top-k tie boundary, but equal
+        # selected values need not be returned in ID order. Put each rank's
+        # candidates in ascending global-ID order before the rank-major gather;
+        # then the global selector's ``tie="low"`` position order is exactly
+        # global token-ID order, within and across contiguous vocab shards.
+        id_order = torch.argsort(candidate_ids, dim=-1)
+        candidate_ids = torch.gather(candidate_ids, -1, id_order)
+        local_values = torch.gather(local_values, -1, id_order)
+        packed_ids = candidate_ids.to(torch.int32).view(torch.float32)
+        packed = torch.stack((local_values, packed_ids), dim=-1)
+        use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
+        gathered = get_tp_group().all_gather(packed, dim=0, use_custom=use_custom)
+        rows = local_logits.shape[0]
+        gathered = (
+            gathered.view(self.tp_size, rows, top_k, 2)
+            .permute(1, 0, 2, 3)
+            .reshape(rows, self.tp_size * top_k, 2)
+        )
+        values = gathered[..., 0]
+        ids = gathered[..., 1].contiguous().view(torch.int32).to(torch.int64)
+        global_values, slots = topk_select(
+            values,
+            top_k,
+            sorted=True,
+            tie="low",
+            return_value=True,
+        )
+        global_ids = torch.gather(ids, -1, slots.to(torch.int64)).to(torch.int64)
+        return global_ids, global_values.float()
+
     def argmax_of_logits(self, logits: torch.Tensor, *, out: torch.Tensor, draw=None):
         """``compute_argmax_token`` from this rank's logits [N, vocab/tp] (its
         vocab shard's, the TP path's) -> ``out``; ``draw``

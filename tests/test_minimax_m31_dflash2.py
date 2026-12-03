@@ -295,8 +295,14 @@ def test_minimax_shares_target_embedding_head_and_uses_global_topk32():
         def local_logits(self, hidden):
             return hidden[:, :32]
 
-        def gather_logits(self, local):
-            return torch.cat((local, local + 100), dim=-1)
+        def global_topk_candidates(self, hidden, top_k):
+            local = self.local_logits(hidden)
+            full = torch.cat((local, local + 100), dim=-1)
+            values, ids = torch.topk(full, top_k, dim=-1)
+            return ids, values.float()
+
+        def gather_logits(self, _local):
+            raise AssertionError("DFlash must not gather full-vocabulary logits")
 
     head = Head()
     target = SimpleNamespace(
