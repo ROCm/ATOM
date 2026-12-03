@@ -53,7 +53,7 @@ def test_compiled_qk_norm_writes_the_eager_bytes(
         )
 
     eager = norm(q, k)
-    compiled = torch.compile(norm, dynamic=False)(q, k)
+    compiled = torch.compile(norm, dynamic=False, fullgraph=True)(q, k)
     for got, want in zip(compiled, eager):
         assert _same_bytes(got, want)
 
@@ -70,5 +70,5 @@ def test_compiled_weight_free_rmsnorm_writes_the_eager_bytes(rows, dim):
         return rmsnorm_nw(x, EPS)
 
     eager = norm(x)
-    compiled = torch.compile(norm, dynamic=False)(x)
+    compiled = torch.compile(norm, dynamic=False, fullgraph=True)(x)
     assert _same_bytes(compiled, eager)
