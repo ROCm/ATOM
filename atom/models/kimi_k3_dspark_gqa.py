@@ -241,6 +241,8 @@ class KimiK3DSparkGQAAttention(nn.Module):
 
 
 class KimiK3DSparkGQADecoderLayer(DSparkGQADecoderLayer):
+    attention_cls = KimiK3DSparkGQAAttention
+
     def __init__(
         self,
         config,
@@ -249,7 +251,7 @@ class KimiK3DSparkGQADecoderLayer(DSparkGQADecoderLayer):
         prefix: str = "",
     ):
         super().__init__()
-        self.self_attn = KimiK3DSparkGQAAttention(
+        self.self_attn = self.attention_cls(
             config,
             layer_num,
             quant_config,
