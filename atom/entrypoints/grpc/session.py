@@ -13,7 +13,7 @@ from collections import deque
 from dataclasses import dataclass, replace
 from functools import partial
 
-from atom.entrypoints.grpc import frames
+from atom.entrypoints.grpc import frames, hoplog
 from atom.entrypoints.openai.frontend_workers import worker_seq_id_base, worker_seq_ids
 from atom.entrypoints.openai.protocol import resolve_prompt_token_ids
 from atom.model_engine.request import RequestOutput
@@ -241,6 +241,7 @@ class Session:
         pending = self.pending[:]
         self.pending.clear()  # the list `put` appends to
         entries, done = [], []
+        flushing = time.time()
         for output, delivered in pending:
             submission = self.by_engine.get(output.request_id)
             if submission is None or submission.seq is None:  # ended without running
@@ -251,11 +252,13 @@ class Session:
             if output.output_tokens:
                 if not submission.first_token_time:
                     submission.first_token_time = delivered
+                    hoplog.add("first_token->flush", (flushing - delivered) * 1e3)
                 streamed = output
                 if output.kv_transfer_params_output is not None:
                     streamed = _streamed(output)
                 entries.append((submission.client_id, streamed))
             if output.finished:
+                hoplog.add("end->flush", (flushing - delivered) * 1e3)
                 done.append((submission, _completion(submission, output, delivered)))
         if self.open and entries:
             self.send(frames.encode_stream(entries))
@@ -276,6 +279,7 @@ class Session:
         for submission, _ in done:
             self._end(submission)  # its seq_id is the client's again
             self.api.cleanup_stream(submission.engine_id)
+        hoplog.add("flush", (time.time() - flushing) * 1e3)
 
     def _end(self, submission: Submission) -> None:
         if submission.state is State.ENDED:

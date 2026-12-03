@@ -26,7 +26,7 @@ from google.protobuf.json_format import MessageToDict
 
 from atom.entrypoints.grpc import atom_grpc_pb2 as pb
 from atom.entrypoints.grpc import atom_grpc_pb2_grpc as pb_grpc
-from atom.entrypoints.grpc import frames
+from atom.entrypoints.grpc import frames, hoplog
 from atom.entrypoints.grpc.session import Sessions
 from atom.entrypoints.openai.api_compatibility import api_compatibility_for
 from atom.entrypoints.openai.frontend_workers import worker_seq_ids
@@ -351,8 +351,10 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         is admitted in a task of its own, so an Abort is read while one is pending."""
         try:
             async for message in request_iterator:
+                reading = time.time()
                 kind, items = frames.decode_client(message.frames)
                 received = time.time()  # its requests' arrival, as HTTP's starts
+                hoplog.add("decode_client", (received - reading) * 1e3)
                 if kind == "abort":
                     session.abort(items)
                     continue
@@ -379,6 +381,7 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         the structured fields PrepareStructuredOutput answered; the engine has it once
         this returns, or once it is cancelled after the seq was sent."""
         api, request = self.api, submission.request
+        admitting = time.time()
         kv_transfer_params = request.kv_transfer_params
         params = self._admission(
             request.sampling, request.ignore_eos, kv_transfer_params
@@ -423,6 +426,7 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             ),
         )
         submission.preprocessing = preprocessing
+        preprocess_from = time.time()
         try:
             seq = await asyncio.shield(preprocessing)
         except asyncio.CancelledError:  # the call ended: its seq goes once made
@@ -432,9 +436,21 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             session.abandon(submission, preprocessing)
             return
         submission.seq = seq
+        preprocessed = time.time()
         api._validate_sequence_context_length(seq, params)
         try:
             await api._submit_engine_requests([seq])
+            if hoplog.ENABLED:
+                enqueued = time.time()
+                logger.info(
+                    "[GRPC-HOP] req isl=%d read->admit=%.1f setup=%.1f preprocess=%.1f "
+                    "enqueue=%.1f ms",
+                    seq.num_prompt_tokens,
+                    (admitting - submission.received) * 1e3,
+                    (preprocess_from - admitting) * 1e3,
+                    (preprocessed - preprocess_from) * 1e3,
+                    (enqueued - preprocessed) * 1e3,
+                )
         except asyncio.CancelledError:
             # It reached the engine, which aborts it and ends it through flush.
             session.started(submission, aborting=True)
@@ -652,6 +668,7 @@ async def _serve(address: str, servicer: AtomEngineServicer, listening: Future) 
         listening.set_exception(error)
         return
     stopping = asyncio.Event()
+    probe = asyncio.create_task(hoplog.probe()) if hoplog.ENABLED else None  # noqa: F841
     listening.set_result((asyncio.get_running_loop(), stopping))
     await stopping.wait()
     # Stopped here, not from another task: asyncio.run would cancel that one.
