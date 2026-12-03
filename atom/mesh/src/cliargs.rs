@@ -277,7 +277,8 @@ pub struct CliArgs {
     /// stays one worker and places requests on its own ranks (its --dp-load-balance):
     /// with --kv-events, such an engine of several ranks has none of them followed (one worker
     /// follows one rank; an engine of a single rank still is). idx2idx rank mapping needs
-    /// the prefill and the decode pool
+    /// the prefill and the decode pool. On the vLLM backend, a prefill engine of several
+    /// ranks left out pairs as it does without --dp-aware: decode is given rank 0's engine id
     #[arg(
         long,
         value_delimiter = ',',
