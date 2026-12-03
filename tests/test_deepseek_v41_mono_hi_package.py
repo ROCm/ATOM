@@ -72,8 +72,9 @@ def _imports(path: Path):
                 yield n.lineno, f"{n.module}.{a.name}" if a else n.module, n.level
 
 
-# what the package may import of ATOM (the rest of its imports are relative or third-party: torch, flydsl, ...)
-ATOM_IMPORTS = ("atom.mono",)
+# what the package may import of ATOM (the rest of its imports are relative or third-party: torch, flydsl, ...):
+# the mono framework, and the one module that writes the process environment (a build's scoped FlyDSL settings)
+ATOM_IMPORTS = ("atom.mono", "atom.process_env")
 
 
 def test_the_package_is_self_contained():

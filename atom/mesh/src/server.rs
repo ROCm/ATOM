@@ -63,11 +63,13 @@ fn configured_worker_urls(config: &RouterConfig) -> Vec<String> {
         RoutingMode::PrefillDecode {
             prefill_urls,
             decode_urls,
+            encode,
             ..
         } => prefill_urls
             .iter()
             .map(|(url, _)| url.clone())
             .chain(decode_urls.iter().cloned())
+            .chain(encode.urls.iter().cloned())
             .collect(),
     }
 }
@@ -873,5 +875,38 @@ async fn shutdown_signal() {
         _ = terminate => {
             info!("Received terminate signal, starting graceful shutdown");
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configured_worker_urls_include_encode_workers_in_pd_mode() {
+        let config = RouterConfig::builder()
+            .mode(RoutingMode::PrefillDecode {
+                prefill_urls: vec![("http://prefill:8000".to_string(), None)],
+                decode_urls: vec!["http://decode:8000".to_string()],
+                prefill_policy: None,
+                decode_policy: None,
+                encode: crate::config::EncodeConfig {
+                    urls: vec!["http://encode:8000".to_string()],
+                    policy: None,
+                },
+            })
+            .build_unchecked();
+
+        let urls = configured_worker_urls(&config);
+        assert_eq!(
+            urls,
+            vec![
+                "http://prefill:8000".to_string(),
+                "http://decode:8000".to_string(),
+                "http://encode:8000".to_string(),
+            ]
+        );
+        // Startup waits for this many workers before building the router.
+        assert_eq!(config.mode.worker_count(), urls.len());
     }
 }

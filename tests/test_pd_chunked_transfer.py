@@ -275,6 +275,9 @@ def consumer(expected=2):
     c._landing_spec = None
     # Drive the real receive queue by hand; CPU tests have no GPU worker.
     c._write_queue = []
+    c._write_fences = []
+    # No event fence: the device-synchronize fallback, on a GPU host too.
+    c._record_write_fence = lambda: None
     c._write_cv = threading.Condition()
     c._write_closed = False
     c._write_thread = object()
@@ -466,6 +469,10 @@ def scheduler_connector(
             parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
             kv_cache_block_size=4,
             decode_context_parallel_size=dcp_size,
+            # Sized like an engine's pool: with ATOM_PD_EARLY_HANDOFF on, a
+            # producer connector also builds the early-handoff admission
+            # rule, which router-chunked requests never use.
+            num_kvcache_blocks=1024,
         )
     )
 
@@ -738,6 +745,45 @@ def test_swa_only_pool_transfers_final_relocated_slot(monkeypatch, reverse_index
     expected[offset : offset + 4] = ctypes.string_at(src_addr, 4)
     assert bytes(swa_dst) == expected
     p._notify_transfer_result.assert_called_once_with(request, success=True)
+
+
+def test_producer_registers_every_rail_before_its_write_listener_starts():
+    """register_kv_caches hands the pool its regions, then registers every
+    matched rail, and only then starts the listener that accepts transfers."""
+    p, *_ = producer()
+    order = MagicMock()
+    p._rail_pool = order.rail_pool
+    p._rail_pool.initialize_rails.return_value = []
+    p.engine_id = "cpu-test"
+    p.rpc_port = 1
+    p.block_len = 4
+    p.ib_devices = []
+    p.transfer_engine.batch_register_memory = MagicMock(return_value=0)
+    p._listener_bound = threading.Event()
+    p._listener_error = None
+
+    def write_listener():
+        order.write_listener()
+        p._publish_listener_state()
+
+    p._write_listener = write_listener
+    pages = (ctypes.c_ubyte * 48)()
+    transfer = KVTransferTensors(
+        pages=[PageRegion(KVTransferRegion(ctypes.addressof(pages), len(pages), 4))],
+        slot_regions=[],
+        swa_block_regions=[],
+        num_slots=0,
+    )
+    transfer.set_block_count(12)
+    p.register_kv_caches({"layer": None}, transfer_tensors=transfer)
+
+    assert [name for name, *_ in order.mock_calls] == [
+        "rail_pool.set_regions",
+        "rail_pool.initialize_rails",
+        "write_listener",
+    ]
+    ptrs, sizes = order.rail_pool.set_regions.call_args.args
+    assert ptrs == [ctypes.addressof(pages)] and sizes == [len(pages)]
 
 
 def test_terminal_without_consumer_expires_but_live_rdma_cannot_expire(monkeypatch):
@@ -2216,6 +2262,7 @@ def test_a_preempted_producer_request_rejected_on_readmission_hands_nothing_off(
             parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
             kv_cache_block_size=4,
             decode_context_parallel_size=1,
+            num_kvcache_blocks=100,  # early handoff, when on, sizes its rule
         )
     )
     seq = seq_factory(
