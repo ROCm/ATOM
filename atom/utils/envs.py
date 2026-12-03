@@ -1534,12 +1534,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSPARK_DRAFT_WINDOW": lambda: int(
         os.getenv("ATOM_DSPARK_DRAFT_WINDOW", "0")
     ),
-    # Kimi-K3 DSpark GQA draft (RadixArk): store its own KV pool in the SHUFFLE
-    # order instead of FLASH, written by `reshape_and_cache(asm_layout=True)`
-    # and read with `shuffled_kv_cache`, the layout gfx1250's 3D Gluon
-    # `unified_attention` needs (over FLASH it takes Triton). DCP 1 only. Both
-    # ends of a P/D pair set it alike; a mismatch fails their first transfer.
-    "ATOM_DSPARK_GQA_SHUFFLED_KV": lambda: _flag_env("ATOM_DSPARK_GQA_SHUFFLED_KV"),
+    # Kimi-K3 DSpark GQA draft (RadixArk): the order of its own KV pool. SHUFFLE
+    # is written by `reshape_and_cache(asm_layout=True)` and read with
+    # `shuffled_kv_cache`, the layout gfx1250's 3D Gluon `unified_attention`
+    # needs; FLASH takes Triton there, whose split read's Gluon reduce does not
+    # compile for the draft's 448 folded query heads. "auto" (default): SHUFFLE
+    # on gfx1250 at DCP 1, else FLASH; "1" / "0" force it (SHUFFLE is DCP 1
+    # only). Both ends of a P/D pair must agree; a mismatch fails their first
+    # transfer.
+    "ATOM_DSPARK_GQA_SHUFFLED_KV": lambda: (
+        os.getenv("ATOM_DSPARK_GQA_SHUFFLED_KV", "auto").strip().lower()
+    ),
     # The same draft's block read over an fp8 pool: cast q to the pool's fp8
     # (clamped), wherever aiter's gfx950 Gluon gate would not already.
     "ATOM_DSPARK_GQA_FP8_Q": lambda: _flag_env("ATOM_DSPARK_GQA_FP8_Q"),
