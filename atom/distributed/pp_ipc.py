@@ -33,9 +33,10 @@ _sends: list = []
 
 
 def pp_ipc_enabled(config) -> bool:
-    """ATOM_PP_IPC: a MiniMax-M3 P/D prefill producer under PP with one rank a
-    stage on gfx950 takes the IPC boundary; every other server keeps NCCL."""
-    if not envs.ATOM_PP_IPC or config.pipeline_parallel_size <= 1:
+    """ATOM_PP_IPC: a MiniMax-M3 P/D prefill producer at PP4 with one rank a
+    stage on gfx950 takes the IPC boundary; every other server keeps NCCL.
+    PP4 is the only measured size (the ring and the doubled in-flight cap)."""
+    if not envs.ATOM_PP_IPC or config.pipeline_parallel_size != 4:
         return False
     sizes = (
         config.tensor_parallel_size,
@@ -318,7 +319,9 @@ class PPIpcSender(_End):
 
     def send(self, it: IntermediateTensors, aux: torch.Tensor | None) -> None:
         """Copy hidden_states/residual (and the relayed aux block) into the
-        next stage's ring; they are this forward's own outputs, so no clone."""
+        next stage's ring. No clone: PP runs eager (`_pp_ipc_sender` asserts
+        it), so they are this forward's fresh allocations, kept alive for the
+        copy by `record_stream`, and no graph output buffer can overwrite them."""
         self.retired.reap()
         k = self.sent % SLOTS
         if self.sent >= SLOTS:

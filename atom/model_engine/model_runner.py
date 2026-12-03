@@ -3717,6 +3717,9 @@ class ModelRunner:
         if self._pp_ipc_tx is None:
             from atom.distributed.pp_ipc import PPIpcSender
 
+            # The sender copies the forward's outputs without a clone, safe
+            # only while no graph owns them (the NCCL path clones for that).
+            assert self.enforce_eager, "PP IPC sends uncloned outputs: eager only"
             self._pp_ipc_tx = PPIpcSender()
         return self._pp_ipc_tx
 
@@ -4100,6 +4103,8 @@ class ModelRunner:
     def _defer_pp_last_output(self, batch: ScheduledBatch, sampled_tokens):
         """Last PP stage: queue the sampled ids' D2H copy and return at once;
         `pp_collect_output` takes them after the next forward is launched."""
+        # A non_blocking device-to-host copy lands in pinned memory
+        # (`_to_copy`), so this returns before the copy finishes.
         cpu = sampled_tokens.to("cpu", non_blocking=True)
         done = torch.cuda.Event()
         done.record()

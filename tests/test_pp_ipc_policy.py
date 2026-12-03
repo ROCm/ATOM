@@ -51,7 +51,8 @@ def _arch(monkeypatch, arch):
     "config, on",
     [
         (_config(), True),
-        (_config(pp=2), True),
+        (_config(pp=2), False),
+        (_config(pp=8), False),
         (_config(kv={"kv_connector": "moriio", "kv_role": "kv_producer"}), True),
         (_config(kv={}), False),
         (_config(kv={"kv_connector": "mooncake", "kv_role": "kv_consumer"}), False),
@@ -64,7 +65,7 @@ def _arch(monkeypatch, arch):
         (_config(dp=2), False),
     ],
 )
-def test_only_an_m3_producer_with_one_rank_a_stage_takes_ipc(config, on):
+def test_only_an_m3_pp4_producer_with_one_rank_a_stage_takes_ipc(config, on):
     assert pp_ipc.pp_ipc_enabled(config) is on
 
 
