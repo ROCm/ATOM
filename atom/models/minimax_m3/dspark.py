@@ -69,6 +69,7 @@ from torch import nn
 
 from atom.config import QuantizationConfig
 from atom.distributed.ulysses_sp import sp_is_enabled
+from atom.kv_transfer.disaggregation import kv_config_has_producer
 from atom.model_ops.dspark_markov_argmax import (
     dspark_markov_block_argmax_tp,
     markov_block_packed,
@@ -504,6 +505,8 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         self._ctx_kv = None
         # Set once the stacked GEMM refuses a tuned row (see `write_context_rows`).
         self._ctx_kv_off = False
+        # Only a P/D producer writes stacked (`_build_fused_ctx_kv`).
+        self._kv_transfer_config = atom_config.kv_transfer_config
 
     def write_context_rows(self, ctx_hidden, positions, slot_mapping) -> None:
         """Every layer's context K/V in one GEMM over the stacked K/V weight rows and
@@ -541,11 +544,14 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         """(stacked K/V weight, its scale, qkv rows, writer), or None where the layers
         do not take it: measured on gfx950 at TP1 on native MXFP8 weights and an fp8
         cache. Elsewhere aiter may refuse a tuned tile with an error other than the
-        ValueError `write_context_rows` falls back on."""
+        ValueError `write_context_rows` falls back on. A decode server (TP1 under
+        DP+EP builds the draft too) keeps the per-layer path: its first-hit weight
+        build and small-M kernel compiles inside live decode steps are unmeasured."""
         attns = [layer.self_attn for layer in self.layers]
         first = attns[0]
         if (
-            get_gfx_runtime() != "gfx950"
+            not kv_config_has_producer(self._kv_transfer_config)
+            or get_gfx_runtime() != "gfx950"
             or get_tensor_model_parallel_world_size() != 1
             or first.kv_cache_dtype != "fp8"
         ):

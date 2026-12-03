@@ -9,18 +9,16 @@ import types
 
 import pytest
 import torch
-from aiter_stub import atom_under_stubs
+from aiter_stub import atom_under_stubs, atom_without_aiter
 from conftest import gpu_stack_import
 
-pytest.importorskip("triton")
-
-from atom.model_ops.minimax_m3.dspark_ctx_kv import (
-    CTX_KV_ROW_PAD,
-    _element_offsets,
-    ctx_kv_gemm,
-    layer_mismatch,
-    stack_kv_rows,
-)
+# The CPU cases need no triton: its Triton kernel loads against the stand-ins there.
+with atom_without_aiter() as _load:
+    _ctx_kv = _load("atom.model_ops.minimax_m3.dspark_ctx_kv")
+CTX_KV_ROW_PAD, _element_offsets = _ctx_kv.CTX_KV_ROW_PAD, _ctx_kv._element_offsets
+ctx_kv_gemm, layer_mismatch = _ctx_kv.ctx_kv_gemm, _ctx_kv.layer_mismatch
+stack_kv_rows = _ctx_kv.stack_kv_rows
+PRODUCER = {"kv_role": "kv_producer"}
 
 LAYERS, HEADS, KV_HEADS, HEAD_DIM, HIDDEN = 5, 64, 4, 128, 6144
 Q_SIZE, KV_SIZE = HEADS * HEAD_DIM, KV_HEADS * HEAD_DIM
@@ -215,6 +213,7 @@ def _shell(dspark, caches):
     torch.nn.Module.__init__(model)
     model.layers = torch.nn.ModuleList(layers)
     model._ctx_kv, model._ctx_kv_off = None, False
+    model._kv_transfer_config = PRODUCER
     return model
 
 
@@ -348,11 +347,25 @@ def test_a_tuned_tile_the_stacked_n_refuses_falls_back_layer_by_layer(
     assert len(builds) == len(gemms) == 1
 
 
-@pytest.mark.parametrize("arch", ["gfx950", "gfx942", "gfx1250"])
-def test_only_gfx950_takes_the_stacked_path(stubbed_dspark, arch, monkeypatch):
-    """Layers that pass every other gate write stacked on gfx950 only, the measured
-    arch; elsewhere a refused tile may raise more than ValueError. No GPU: the GEMM,
-    the stacking and the writer are stand-ins."""
+@pytest.mark.parametrize(
+    "arch, kv_config, stacked",
+    [
+        ("gfx950", PRODUCER, True),
+        ("gfx942", PRODUCER, False),
+        ("gfx1250", PRODUCER, False),
+        ("gfx950", {"kv_connector": "multi", "connectors": [PRODUCER]}, True),
+        ("gfx950", None, False),
+        ("gfx950", {"kv_role": "kv_consumer"}, False),
+    ],
+    ids=["producer", "gfx942", "gfx1250", "multi-producer", "no-pd", "decode"],
+)
+def test_only_a_gfx950_producer_takes_the_stacked_path(
+    stubbed_dspark, arch, kv_config, stacked, monkeypatch
+):
+    """Layers that pass every other gate write stacked on a gfx950 P/D producer only:
+    the measured arch (elsewhere a refused tile may raise more than ValueError) and
+    the measured role (a decode server would build and compile inside live decode).
+    No GPU: the GEMM, the stacking and the writer are stand-ins."""
     dspark = stubbed_dspark
     monkeypatch.setattr(dspark, "get_gfx_runtime", lambda: arch)
     monkeypatch.setattr(dspark, "get_tensor_model_parallel_world_size", lambda: 1)
@@ -381,8 +394,9 @@ def test_only_gfx950_takes_the_stacked_path(stubbed_dspark, arch, monkeypatch):
     torch.nn.Module.__init__(model)
     model.layers = layers
     model._ctx_kv, model._ctx_kv_off = None, False
+    model._kv_transfer_config = kv_config
     model.write_context_rows("x", "p", "s")
-    if arch == "gfx950":
+    if stacked:
         assert written == [("kv", "p", "s", cache)] and per_layer == []
     else:
         assert written == [] and per_layer == [("x", "p", "s")]
