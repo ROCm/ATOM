@@ -12,6 +12,7 @@ aggregator's quorum -- without it a partial store pins the hash forever.
 
 import logging
 import threading
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from time import monotonic
 from typing import Any
@@ -33,7 +34,13 @@ class StateOffloadTier:
     Neither side can hold a second opinion about what is stored.
     """
 
-    def __init__(self, codec, *, max_workers: int = 1, staging_lanes: int = 2) -> None:
+    def __init__(
+        self,
+        codec,
+        *,
+        max_workers: int = 1,
+        staging_lanes: int = 2,
+    ) -> None:
         self.codec = codec
         # Two lanes, not one queue. A load is on the TTFT critical path and a
         # store is not; a single serial executor made that unenforceable -- a
@@ -41,10 +48,10 @@ class StateOffloadTier:
         # store stuck in gather/D2H blocked every later load. Submit order
         # cannot overtake work already queued.
         self._load_executor = ThreadPoolExecutor(
-            max_workers=max_workers, thread_name_prefix="lmc-state-load"
+            max_workers=max_workers, thread_name_prefix="state-load"
         )
         self._store_executor = ThreadPoolExecutor(
-            max_workers=max_workers, thread_name_prefix="lmc-state-store"
+            max_workers=max_workers, thread_name_prefix="state-store"
         )
         # `staging_lanes` gates *concurrency* between the load and store lanes,
         # not standing HBM. `StagedTransfer._tls = threading.local()` keys the
@@ -58,6 +65,8 @@ class StateOffloadTier:
         #      and saves zero HBM.
         # Do not read this as an HBM lever; it is a lane-serialisation switch.
         self._staging_budget = threading.BoundedSemaphore(max(1, int(staging_lanes)))
+        # Loads submitted and not yet reported by `get_finished`.
+        self._loads_unreported: set[str] = set()
         self._lock = threading.Lock()
         self._done: set[str] = set()
         self._failed: set[str] = set()
@@ -105,8 +114,8 @@ class StateOffloadTier:
             oldest = min(self._store_submitted_at.values())
         return max(0.0, monotonic() - oldest)
 
-    def submit_store(self, op, unit_ids, ready_event) -> None:
-        """Pack the checkpoint image in `unit_ids` for LMCache, under `op`.
+    def submit_store(self, op, unit_ids, ready_event, deadline=None) -> None:
+        """Pack the checkpoint image in `unit_ids` for the tier, under `op`.
 
         `op` is a `StateStoreOperationId`; the bytes are keyed by
         `op.prefix_hash` and the report is keyed by the whole operation, so
@@ -116,24 +125,42 @@ class StateOffloadTier:
         `ready_event` is ordered after the copy that filled the units, and the
         store waits on it before the packer reads them. The units are pinned by
         the engine for the length of this transfer, so nothing writes them after
-        that copy.
+        that copy. Past `deadline` (monotonic) the codec starts no read of
+        them: the engine may have handed them to another request.
         """
         with self._lock:
             self._store_submitted_at[op] = monotonic()
         self._register(
-            self._store_executor.submit(self._do_store, op, unit_ids, ready_event)
+            self._store_executor.submit(
+                self._do_store, op, unit_ids, ready_event, deadline
+            )
         )
 
-    def submit_load(self, req_id: str, h: int, slot: int) -> None:
+    def submit_load(self, req_id: str, h: int, slot: int, deadline=None) -> None:
         """Fetch `h` into pool slot `slot` for the parked request `req_id`.
 
         Its own lane, so a load is never behind a backlog of stores. What the
         two lanes still share is the staging-memory budget; see `__init__`.
         `_do_load` warns when that remaining wait crosses `_LOAD_WAIT_WARN_MS`.
+        Past `deadline` (monotonic) the codec writes nothing into the slot: the
+        engine may have handed an aborted request's slot to another request.
         """
-        self._register(
-            self._load_executor.submit(self._do_load, req_id, h, slot, monotonic())
-        )
+        with self._lock:
+            self._loads_unreported.add(req_id)
+        try:
+            future = self._load_executor.submit(
+                self._do_load, req_id, h, slot, monotonic(), deadline
+            )
+        except BaseException:
+            with self._lock:
+                self._loads_unreported.discard(req_id)
+            raise
+        self._register(future)
+
+    def loads_unreported(self) -> set[str]:
+        """The requests whose state load is still to report: not lost."""
+        with self._lock:
+            return set(self._loads_unreported)
 
     def drain(self) -> None:
         """Block until every submitted transfer has settled. Tests and shutdown
@@ -148,13 +175,16 @@ class StateOffloadTier:
             done, failed = set(self._done), set(self._failed)
             self._done.clear()
             self._failed.clear()
+            self._loads_unreported -= done | failed
         return done, failed
 
     def shutdown(self) -> None:
         self._load_executor.shutdown(wait=True)
         self._store_executor.shutdown(wait=True)
+        # No thread reaches the codec any more: it may let its buffers go.
+        self.codec.close()
 
-    def _do_store(self, op, unit_ids, ready_event) -> None:
+    def _do_store(self, op, unit_ids, ready_event, deadline) -> None:
         # `release_source` fires from `codec.put` once `pack`'s gather+D2H
         # drain, before `batched_put`: the GPU has stopped reading the units, so
         # they go back now instead of staying out of the pool across the CPU
@@ -173,10 +203,11 @@ class StateOffloadTier:
                         int(op.prefix_hash),
                         unit_ids,
                         on_source_released=lifecycle.release_source,
+                        deadline=deadline,
                     )
                 )
         except Exception:  # deliberately blind
-            # `codec.put` reaches into LMCache, whose failure modes are its own.
+            # `codec.put` reaches into LMCache or the Store, whose failure modes are their own.
             # A store that cannot happen must cost one checkpoint's CPU copy --
             # not this worker thread, whose death would strand every request
             # parked on a later load.
@@ -231,7 +262,9 @@ class StateOffloadTier:
             self._source_released.clear()
         return released
 
-    def _do_load(self, req_id: str, h: int, slot: int, submitted_at=None) -> None:
+    def _do_load(
+        self, req_id: str, h: int, slot: int, submitted_at=None, deadline=None
+    ) -> None:
         # The bytes land in the committed slot, where the resuming request
         # reads them.
         #
@@ -258,7 +291,7 @@ class StateOffloadTier:
                             waited_ms,
                             self.oldest_store_age_s(),
                         )
-                ok = bool(self.codec.get(h, slot))
+                ok = bool(self.codec.get(h, slot, deadline=deadline))
         except Exception:  # a failed load is a normal path
             # Same reasoning as `_do_store`, and here a miss is expected:
             # LMCache's LRU can drop bytes under a hash the index still
@@ -269,6 +302,10 @@ class StateOffloadTier:
                 self._done.add(req_id)
             else:
                 self._failed.add(req_id)
+
+
+# Expired parks whose late reports `_JointPark` still recognises.
+_EXPIRED_MEMORY = 4096
 
 
 class _JointPark:
@@ -316,6 +353,9 @@ class _JointPark:
         # KV completion that reuses the stale `kv_id`. `abort` is the prompt
         # exit; this stamp is the backstop the reconciler sweeps.
         self._armed_at: dict = {}
+        # Expired parks' identities still to report (`reclaim_stale_parks`):
+        # `{kv_id: state_intact}` and `{bare_id: None}`, oldest first, bounded.
+        self._expired: OrderedDict = OrderedDict()
 
     def arm(
         self,
@@ -349,6 +389,9 @@ class _JointPark:
         if needs_state:
             need.add("state")
         key = req_id if kv_id is None else kv_id
+        # A new park for the same ids supersedes an expired one's tombstones.
+        self._expired.pop(key, None)
+        self._expired.pop(req_id, None)
         self._need[key] = need
         self._armed_at[key] = monotonic()
         if key != req_id:
@@ -377,7 +420,7 @@ class _JointPark:
         self._ready_failed.discard(key)
         self._dispositions.pop(key, None)
 
-    def reclaim_stale_parks(self, max_age_s: float) -> int:
+    def reclaim_stale_parks(self, max_age_s: float, waiting_on=()) -> int:
         """Evict parks armed longer than `max_age_s` ago; return the count.
 
         The park's abort/expiry/eviction exit (finding #3). A joint park is
@@ -395,16 +438,57 @@ class _JointPark:
         Like the engine's pin and orphan-slot reconcilers it cannot tell a lost
         report from a merely slow one, so the caller passes the same
         save-abandon window; a park that outlives it is treated as never going
-        to complete. Eviction (no ready/failed) is safe: a load whose report
-        truly arrives after this finds its key gone and passes through
-        `_settle_joint` as an unarmed id, which the engine drops for the
-        long-departed request rather than manufacturing a restore.
+        to complete. A park whose leg is in `waiting_on` (a load still running
+        here) is not lost: it waits.
+
+        An expired park fails its pair, as the request may be alive and slow:
+        a KV leg that reported (held here) fails now; one still out fails when it
+        reports (`fail_expired`), once its writes are done, never as a success
+        that would resume over a state no leg vouches for. A late state report
+        is dropped.
         """
         cutoff = monotonic() - max_age_s
-        stale = [key for key, at in self._armed_at.items() if at <= cutoff]
+        busy = {self._resolve(ident) for ident in waiting_on}
+        stale = [
+            key
+            for key, at in self._armed_at.items()
+            if at <= cutoff and key not in busy
+        ]
         for key in stale:
-            self._purge(key)
+            self._expire(key)
         return len(stale)
+
+    def _expire(self, key) -> None:
+        # Tombstones first: a KV load thread asks `waits_for`, then `expired`.
+        need, bare = self._need[key], self._alias_of.get(key)
+        if bare is not None and "state" in need:
+            self._remember_expired(bare, None)
+        if "kv" in need:
+            self._remember_expired(key, key not in self._state_failed)
+            self._purge(key)
+        else:
+            self._failed.add(key)
+            self._release(key)
+
+    def _remember_expired(self, ident, state_intact) -> None:
+        self._expired[ident] = state_intact
+        while len(self._expired) > _EXPIRED_MEMORY:
+            self._expired.popitem(last=False)
+
+    def expired(self, ident) -> bool:
+        """Whether `ident` belongs to an expired park whose report is due."""
+        return ident in self._expired
+
+    def fail_expired(self, ident) -> bool:
+        """Take a late report for an expired park: a KV leg's fails the pair
+        (with its state-index verdict), a state leg's is dropped."""
+        if ident not in self._expired:
+            return False
+        state_intact = self._expired.pop(ident)
+        if state_intact is not None:
+            self._dispositions[ident] = state_intact
+            self._ready_failed.add(ident)
+        return True
 
     def settle_kv(self, ident, ok: bool) -> None:
         self._settle(ident, "kv", ok)

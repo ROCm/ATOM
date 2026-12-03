@@ -124,12 +124,13 @@ Four rules carry the module:
 | `mp/native_state_{layout,scheduler,worker}.py` | The PAGE-backed native-state layout and `stores_state_images`, scheduler leases, and the worker's restore into an Active SLOT. Its registration and block-id validation are `mp/worker.py`'s (shared with the plugin), and `require_native_state_server` is `mp/deployment.py`'s. |
 | `kv_store/client.py` | The store client protocol every KV-store backend implements (register/unregister/exists/put/get/close/stats), and `CallRefused`. |
 | `kv_store/keys.py` | Layout namespace (with each backend's own prefix), the prompt's 16-byte chunk hash chain, and object key spelling. |
-| `kv_store/layouts.py` | The layouts a KV store moves (dense, M3 PAGE, V4.1 replay PAGE) and the codec for each; a backend names the subset it moves. |
+| `kv_store/layouts.py` | The layouts a KV store moves (dense, M3 PAGE, V4.1 replay PAGE, Kimi-K3's dense KV beside its state images) and the codec for each; a backend names the subset it moves. |
 | `kv_store/pool.py` | `TransferSlotPool`: the registered save/load slots in HBM, with quarantine. |
 | `kv_store/save_pipeline.py` | Opt-in save pipeline (`ATOM_STORE_SAVE_BATCH_CHUNKS`, default 0): one sender thread per worker makes a save's lookups and puts, so the save thread packs the next batch while the previous one is put. |
 | `kv_store/scheduler.py`, `kv_store/worker.py` | The scheduler (digest-carrying requests, paced save retries, lookup helpers) and worker (windowed put/get through the pool, completion protocol) every KV-store backend extends. |
-| `mooncake_store/config.py` | The `mooncake_store.*` settings (per-NIC Store pools included) and the startup refusals (layouts other than dense, M3 PAGE, and V4.1 PAGE, DCP > 1, odd chunks). |
-| `mooncake_store/layouts.py` | Which layouts this connector moves (dense, M3 PAGE, V4.1 replay PAGE). |
+| `mooncake_store/config.py` | The `mooncake_store.*` settings (per-NIC Store pools included), the startup refusals (layouts other than dense, M3 PAGE, V4.1 PAGE and Kimi-K3, DCP > 1, odd chunks), and the worker and scheduler classes for a layout (`store_worker_class`, `store_scheduler_class`). |
+| `mooncake_store/layouts.py` | Which layouts this connector moves (dense, M3 PAGE, V4.1 replay PAGE, Kimi-K3's dense KV). |
+| `mooncake_store/state_tier.py` | The per-request state tier on the Store: `StoreStateCodec` (checkpoint images over HBM lanes, GPUDirect), `StoreImageProbe` (image keys asked in the KV lookup), and the K3 tier's scheduler and worker over the Store's connector. |
 | `mooncake_store/keys.py` | The `atomkv1-` namespace prefix, Mooncake groups, and the taint marker key. |
 | `mooncake_store/nic.py` | One PCI-local RDMA device per worker. |
 | `mooncake_store/client.py` | Pure zero-copy `MooncakeDistributedStore` client, result codes, per-call counters. |
@@ -152,6 +153,16 @@ admission that would load an image not confirmed within `tier_verified_for_s`
 `OFFLOAD_LOOKUP_DEFER_S`, for that verdict. Touches that only confirmed presence
 (the image is held by another backend only, or the touch raised) are counted in
 the connector statistic `state_touches_unrefreshed`.
+
+That paragraph is the LMCache tier's. On the Mooncake Store
+(`mooncake_store/state_tier.py`) a step's touches are one `exists` on a thread of
+their own, which neither reorders the Store's eviction nor blocks the step; its
+verdict arrives at a later `get_finished`, and a confirmed image is trusted for
+the fixed floor `_TIER_VERIFIED_MIN_S`. A state store or load stops at the window
+its KV saves stop at, counted from the scheduler's stamp (`state_dispatched_at`):
+past it the engine may have handed the store's units, or an aborted request's
+load slot, to another request. A joint park waits the Store's
+`save_abandon_timeout_s`, past every load's deadline.
 
 ## LMCache Multiprocess (`lmcache_mp`)
 
@@ -432,8 +443,11 @@ regions in `KVTransferTensors.block_regions`, with no SLOT state and a tensor
 view for every region. M3's regions include the NSA index cache and the draft
 KV. The `m3-page-regions` codec namespace keeps these objects separate from
 dense KV objects and from V4.1's `v41-replay-page-v1` objects. V4.1 stores PAGE
-regions only; its request state is rebuilt by replay. Other stateful layouts
-and DCP greater than 1 remain unsupported.
+regions only; its request state is rebuilt by replay. Kimi-K3 moves its dense
+KV with `DenseKVByteCodec` and its KDA state as checkpoint images through
+`StoreStateCodec` (`mooncake_store/state_tier.py`), one object per (PP stage,
+TP rank) and prefix hash. Other stateful layouts and DCP greater than 1 remain
+unsupported.
 
 ### Data path
 
@@ -792,9 +806,9 @@ this worker config.
 
 ### Not supported in phase 1
 
-- Layouts other than dense, MiniMax-M3/M3.1 PAGE, and V4.1's replay PAGEs
-  (DSV4 PAGE+SLOT, Kimi-K3 state tier) and DCP > 1 on the offload side: refused
-  at startup.
+- Layouts other than dense, MiniMax-M3/M3.1 PAGE, V4.1's replay PAGEs and
+  Kimi-K3 (DSV4 PAGE+SLOT, Qwen's state tier) and DCP > 1 on the offload side:
+  refused at startup.
 - Decode-side offload, and reading the Store from decode workers: decode DRAM
   joins as Store owners only.
 - A second offload connector beside it in one `multi`.
@@ -1685,7 +1699,7 @@ Connector-specific tuning (env):
 | `OFFLOAD_PUBLICATION_TIMEOUT_S` | 5.0 | Finite, nonnegative maximum wait after PAGE or AOS1 submission for session visibility. `0` performs exactly one immediate probe. |
 | `OFFLOAD_PUBLICATION_POLL_INTERVAL_S` | 0.01 | Finite, positive sleep interval between visibility probes; prevents busy-spinning. |
 | `OFFLOAD_COMMITTED_SIDECAR_CAPACITY` | 65536 | Positive integer bound for scheduler-session AOS1 commit discovery. Oldest commits are evicted first. |
-| `ATOM_STORE_ASYNC_RENEW` | 0 | Mooncake Store only: renew a load's read leases on the bounded renewal executor instead of blocking the scheduler. A finished renewal, a timeout, an error, a cancelled renewal, a rejected submission (full executor) or a renewal still stuck from an earlier load all dispatch the get as the synchronous path does; a renewal already queued behind a hung RPC stays parked until its own 1 s timeout. |
+| `ATOM_STORE_ASYNC_RENEW` | 0 | Mooncake Store only: renew a load's read leases on the bounded renewal executor instead of blocking the scheduler. A finished renewal, a timeout, an error, a cancelled renewal, a rejected submission (full executor) or a renewal still stuck from an earlier load all dispatch the get as the synchronous path does; a renewal already queued behind a hung RPC stays parked until its own 1 s timeout. A state tier (Kimi-K3) keeps it off, with a warning: a parked renewal would hold the KV leg while the state leg lands. |
 | `OFFLOAD_PROFILE` | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` records with transfer counts, fast-path evidence, and outer store/retrieve wall time. |
 
 Pinned-host asynchronous copies and one batched PAGE block-ID upload per
