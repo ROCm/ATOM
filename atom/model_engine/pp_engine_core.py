@@ -127,9 +127,6 @@ class PPEngineCoreProc(EngineCore):
             self.scheduler.shutdown_kv_events()
             self.scheduler.close_kv_connector()
 
-    def _recapture_refusal(self) -> str:
-        return "pipeline parallelism cannot recapture"
-
     def pause_generation(self, deadline: float) -> None:
         """On the head, schedule nothing more and retire what is in flight.
 

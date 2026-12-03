@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
-import datetime
 import logging
 import pickle
 import queue
@@ -544,18 +543,6 @@ class EngineCore:
 
     def resume_generation(self) -> None:
         self._generation_paused = False
-
-    def vote_across_dp(self, level: int, timeout: float) -> int:
-        """The minimum of *level* over the engines of the DP group: one verdict they all
-        read (a higher level is better, 0 the worst). A lone engine's is its own. The
-        engines call it in the same round of their loops (``dp_sync``); a peer that has
-        not voted within *timeout* seconds is stuck, and the answer is 0."""
-        return level
-
-    def _recapture_refusal(self) -> str | None:
-        """Why this engine class cannot record its graphs again in one command
-        (None: it can)."""
-        return None
 
     def prepare_weight_sync(self, deadline: float) -> None:
         """Get ready for a weight sync's first update, or raise.
@@ -1531,22 +1518,6 @@ class DPEngineCoreProc(EngineCore):
             self._shutting_down = True
             return local_has_unfinished, True, local_held
 
-    def vote_across_dp(self, level: int, timeout: float) -> int:
-        try:
-            verdict = torch.tensor([level], dtype=torch.int64, device="cpu")
-            work = torch.distributed.all_reduce(
-                verdict,
-                op=torch.distributed.ReduceOp.MIN,
-                group=self.dp_group,
-                async_op=True,
-            )
-            if not work.wait(timeout=datetime.timedelta(seconds=timeout)):
-                raise RuntimeError("the vote did not complete")
-            return int(verdict.item())
-        except RuntimeError as e:
-            logger.warning(f"{self.label}: vote_across_dp failed: {e}")
-            return 0
-
 
 # ---------------------------------------------------------------------------
 # Disaggregated prefill/decode engine cores
@@ -1569,9 +1540,6 @@ class PrefillEngineCore(EngineCore):
       its forward pass writes directly into decode's GPU buffer.
     - Does NOT sample tokens; completed sequences are discarded here.
     """
-
-    def _recapture_refusal(self) -> str:
-        return "a prefill instance of a P/D pair cannot recapture"
 
     def __init__(self, config: Config, input_address: str, output_address: str):
 
@@ -1813,9 +1781,6 @@ class DecodeEngineCore(EngineCore):
     - Exports the kv_cache IPC handle to prefill at startup.
     - Runs normal CUDA-graph-accelerated decode.
     """
-
-    def _recapture_refusal(self) -> str:
-        return "a decode instance of a P/D pair cannot recapture"
 
     def __init__(self, config: Config, input_address: str, output_address: str):
         self._disagg_d2p_addr = config.disagg_d2p_addr  # PUSH: send BlockAssignment

@@ -44,7 +44,7 @@ from fastapi.exception_handlers import (
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from jinja2 import TemplateError
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from starlette.requests import ClientDisconnect
 from transformers import AutoProcessor, AutoTokenizer
 
@@ -61,11 +61,7 @@ from atom.kv_transfer.disaggregation.mooncake.endpoint import (
 )
 from atom.model_engine.arg_utils import EngineArgs
 from atom.model_engine.engine_utility import DEFAULT_CAPTURE_TIMEOUT_S
-from atom.model_engine.llm_engine import (
-    EngineWedged,
-    InputOutputProcessor,
-    load_tokenizer,
-)
+from atom.model_engine.llm_engine import InputOutputProcessor, load_tokenizer
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.segment_tokenizer import PrefixEncoding
 from atom.model_engine.sequence import leaves_media_on_prefill, new_token_ids
@@ -4241,8 +4237,8 @@ def health_problem() -> str | None:
         return None
     if engine is None or not engine.core_mgr.is_healthy():
         return "Engine workers unavailable"
-    if engine.recapture_wedged is not None:
-        return f"Engines wedged by a recapture, restart required: {engine.recapture_wedged}"
+    if engine.get_metrics_statistics()["wedged_engines"]:
+        return "Engines wedged by a recapture, restart required"
     dead = _frontend_hub.dead_workers() if _frontend_hub is not None else []
     if dead:
         return f"Front-end workers {dead} exited"
@@ -4427,85 +4423,37 @@ async def stop_profile():
         raise HTTPException(status_code=500, detail=f"Failed to stop profiling: {e!s}")
 
 
+class RecaptureRequest(BaseModel):
+    """`timeout` bounds the drain, `capture_timeout` the capture itself (seconds)."""
+
+    timeout: float = Field(300.0, gt=0, le=3600)
+    capture_timeout: float = Field(DEFAULT_CAPTURE_TIMEOUT_S, gt=0, le=3600)
+
+
 # One call at a time: a second one waits for the first to end. Only /recapture takes this
 # lock, and the blocking work runs in a thread: /health and /metrics never wait for it.
 _recapture_lock = asyncio.Lock()
-_RECAPTURE_DRAIN_TIMEOUT_MAX_S = 3600.0
-_RECAPTURE_CAPTURE_TIMEOUT_MAX_S = 3600.0
 
 
 @_engine_route("/recapture", methods=["POST"])
-async def recapture(raw_request: Request):
-    """Drain the engines and record their CUDA graphs again over the KV pool they
-    hold: {"drain": true, "timeout": seconds, "capture_timeout": seconds}, all
-    optional (``LLMEngine.recapture``).
-
-    200 with the report when every engine has its graphs again. 409: an engine cannot
-    (PP, P/D, held already) or a rank is not ready to capture (agreed before any
-    capture), nothing changed. 504 with ``restart_required: false``: the drain missed
-    its deadline, nothing changed. 504 with ``restart_required: true`` and the report: a
-    rank did not finish capturing within ``capture_timeout`` (stuck in a collective its
-    peer left): the engines are wedged, `/health` is unhealthy, and only a restart
-    recovers them. 503 with ``restart_required: true``: an earlier call wedged them.
-    500 with the report: an engine serves eagerly because its graphs could not be
-    recorded (every engine of a DP group together); a later call tries again. 503: no
-    engine.
+async def recapture(request: RecaptureRequest = RecaptureRequest()):
+    """Drain the engines and record their CUDA graphs again over the KV pool they hold
+    (``LLMEngine.recapture``). 200 with the report when every engine has its graphs
+    again. 500 with the report otherwise: the engines serve eagerly and a later call tries
+    again, unless ``restart_required``. 409: nothing changed (an engine cannot, a rank is
+    not ready, a restart is required already). 504: the drain missed its deadline.
     """
-    raw = await raw_request.body()
-    try:
-        body = json.loads(raw) if raw.strip() else {}
-    except ValueError:
-        body = None
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="body must be a JSON object")
-    drain = body.get("drain", True)
-    timeout = body.get("timeout", 300.0)
-    capture_timeout = body.get("capture_timeout", DEFAULT_CAPTURE_TIMEOUT_S)
-    if not isinstance(drain, bool):
-        raise HTTPException(status_code=400, detail="drain must be true or false")
-    for name, value, limit in (
-        ("timeout", timeout, _RECAPTURE_DRAIN_TIMEOUT_MAX_S),
-        ("capture_timeout", capture_timeout, _RECAPTURE_CAPTURE_TIMEOUT_MAX_S),
-    ):
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or not (0 < value <= limit)
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail=f"{name} must be a number of seconds in (0, {limit:g}]",
-            )
-    if engine is None:
-        raise HTTPException(status_code=503, detail="Engine is not initialized")
     async with _recapture_lock:
         try:
             report = await asyncio.to_thread(
-                engine.recapture, drain, float(timeout), float(capture_timeout)
-            )
-        except EngineWedged as e:
-            return JSONResponse(
-                status_code=503,
-                content={"detail": f"recapture: {e}", "restart_required": True},
+                engine.recapture, request.timeout, request.capture_timeout
             )
         except TimeoutError as e:
-            return JSONResponse(
-                status_code=504,
-                content={"detail": f"recapture: {e}", "restart_required": False},
-            )
-        except (RuntimeError, ValueError) as e:
+            raise HTTPException(status_code=504, detail=f"recapture: {e}")
+        except RuntimeError as e:
             raise HTTPException(status_code=409, detail=f"recapture: {e}")
-        except Exception as e:
-            logger.exception("Failed to recapture")
-            raise HTTPException(status_code=500, detail=f"recapture: {e!s}")
-    if report["wedged"]:
-        return JSONResponse(status_code=504, content=report)
     if not report["recaptured"]:
-        bad = [e for e in report["engines"] if e["status"] != "ok"]
-        reason = "; ".join(f"engine {e['engine']}: {e['error']}" for e in bad)
-        return JSONResponse(
-            status_code=500, content={"detail": f"recapture: {reason}", **report}
-        )
+        return JSONResponse(status_code=500, content=report)
     return report
 
 

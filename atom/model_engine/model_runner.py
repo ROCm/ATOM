@@ -62,12 +62,6 @@ from atom.kv_transfer.disaggregation import (
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
 from atom.model_engine.capture_vote import CaptureVote
-from atom.model_engine.cudagraph_lifecycle import (
-    degrade_cudagraphs,
-    drop_cudagraphs,
-    graphs_are_off,
-    recapture_cudagraphs,
-)
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
@@ -877,11 +871,6 @@ def _profile_runner_stage(method):
     return wrapped
 
 
-# What aiter's custom all-reduce raises when the ranks' captures registered unequal numbers of
-# graph buffers (a failed capture leaves its partial set; it is registered by position).
-_CA_GRAPH_BUFFER_MISMATCH = "ranks recorded different numbers of CUDA graph buffers"
-
-
 def _forward_cpu_groups():
     """The CPU groups of the ranks that run one request's forward together:
     its TP group, then its PCP group, each when it has more than one rank."""
@@ -938,12 +927,8 @@ class ModelRunner:
         self.enforce_eager = config.enforce_eager
         # Why a capture failed and the graphs are gone (None: they are not): the runner
         # serves eagerly meanwhile, and the next recapture tries again
-        # (`cudagraph_lifecycle`). `enforce_eager` stays what the user set.
+        # (`recapture_graphs`). `enforce_eager` stays what the user set.
         self.graphs_failed: str | None = None
-        # Why a recapture can no longer succeed in this process (None: it can): the custom
-        # all-reduce's graph buffers are unequal across the ranks after an asymmetric
-        # capture failure, and nothing in process clears them (`recapture_graphs`).
-        self._recapture_blocked: str | None = None
         # What the last capture took for its graphs' pool (0: none was recorded): what
         # `recapture_preflight` asks to be free once the old pool is returned.
         self._graph_pool_bytes = 0
@@ -4484,98 +4469,91 @@ class ModelRunner:
         """Whether steps run without a recorded graph: the user asked for eager
         (``enforce_eager``), or a capture failed and has not been redone
         (``graphs_failed``)."""
-        return graphs_are_off(self)
+        return self.enforce_eager or self.graphs_failed is not None
 
-    def degrade_graphs(self, reason: str) -> None:
-        """Drop the graphs and serve eagerly until a recapture succeeds: for a runner
-        whose own capture worked while a peer's failed, so that every rank of a
-        group runs alike (`cudagraph_lifecycle.degrade_cudagraphs`). One already
-        degraded keeps the reason it has."""
-        if self.graphs_failed is None:
-            degrade_cudagraphs(self, reason)
-
-    def recapture_preflight(self) -> dict:
-        """Whether this rank can record its graphs again, asked before anything is dropped
-        and before any collective: ``{"ok", "reason"}``. A rank that fails in the middle
-        of a capture leaves its peers waiting in a collective that nothing releases, so
-        what can be known beforehand is: the device answers, the model, the buffers a
-        capture stages and the attention builder are there, there are sizes to capture,
-        and the last capture's pool fits in what is free once the old one is returned
-        (with a quarter to spare)."""
-        reason = None
-        if self.enforce_eager:
-            return {"ok": True, "reason": None}
-        try:
-            free = torch.cuda.mem_get_info()[0]
-        except Exception as exc:  # noqa: BLE001 - the device is the reason
-            return {"ok": False, "reason": f"the device does not answer: {exc!r}"}
+    def _check_can_recapture(self) -> None:
+        """Raise why this rank cannot record its graphs again, before anything is dropped
+        (the first vote of `recapture_graphs`): a rank that fails in the middle of a
+        capture leaves its peers waiting in a collective that nothing releases, so what can
+        be known beforehand is: the device answers, the model, the buffers a capture stages
+        and the attention builder are there, there are sizes to capture, and the last
+        capture's pool fits in what is free once the old one is returned (with a quarter
+        to spare)."""
+        free = torch.cuda.mem_get_info()[0]  # raises when the device does not answer
         needed = self._graph_pool_bytes * 5 // 4
         if self.model is None:
-            reason = "no model"
-        elif self.attn_metadata_builder is None:
-            reason = "no attention metadata builder"
-        elif not all(
+            raise RuntimeError("no model")
+        if self.attn_metadata_builder is None:
+            raise RuntimeError("no attention metadata builder")
+        if not all(
             name in self.forward_vars for name in ("input_ids", "positions", "outputs")
         ):
-            reason = "the buffers a capture stages are not allocated"
-        elif not self.config.capture_sizes:
-            reason = "there are no CUDA graph sizes to capture"
-        elif free + self._graph_pool_bytes < needed:
-            reason = (
+            raise RuntimeError("the buffers a capture stages are not allocated")
+        if not self.config.capture_sizes:
+            raise RuntimeError("there are no CUDA graph sizes to capture")
+        if free + self._graph_pool_bytes < needed:
+            raise RuntimeError(
                 f"{free / (1 << 30):.2f} GiB free, and the last graph pool took "
                 f"{self._graph_pool_bytes / (1 << 30):.2f} GiB (about "
                 f"{needed / (1 << 30):.2f} GiB needed)"
             )
-        return {"ok": reason is None, "reason": reason}
 
-    def recapture_graphs(self) -> dict:
+    def recapture_graphs(self, capture_timeout: float) -> dict:
         """Drop the CUDA graphs and record them again over the weights and the KV pool
         this runner holds, and say how it went; the engine's ``recapture`` command
         (`EngineUtilityHandler._handle_recapture`), with nothing running.
 
-        What a graph replays is read again when it is recorded, so this is how a
-        change of what the forward calls reaches the graphs, and the retry of a
-        capture that failed (``graphs_failed``: the runner serves eagerly until one
-        succeeds). The pool is not moved; the capture may zero it
-        (`reset_cache_after_capture`). A runner started eager (``enforce_eager``) has
-        no graphs and reports so. A capture that fails leaves the runner degraded
-        (`recapture_cudagraphs`) and is reported, not raised.
+        What a graph replays is read again when it is recorded, so this is how a change of
+        what the forward calls reaches the graphs, and the retry of a capture that failed
+        (``graphs_failed``: the runner serves eagerly until one succeeds). The pool is not
+        moved; the capture may zero it (`reset_cache_after_capture`). A runner started
+        eager (``enforce_eager``) has no graphs.
+
+        One `CaptureVote` over all ranks of all engines runs through it: its first vote is
+        "can every rank capture?" (``status`` ``"refused"``, nothing dropped), the votes
+        inside the capture keep the ranks paired, and the last is the verdict: when any
+        rank failed, every rank has failed and drops its graphs (``"failed"``, the runner
+        serves eagerly, ``graphs_failed`` says why). A vote that a peer does not answer
+        within *capture_timeout* is ``"wedged"``. Nothing is raised.
         """
-        if self.enforce_eager:
-            return {"graphs": "eager", "graph_error": None, "capture_s": 0.0}
-        if self._recapture_blocked is not None:
-            return self._recapture_report(0.0)
         started = time.perf_counter()
-        # The ranks' votes start here, so a rank that fails before the capture's first step
-        # (or between its steps) still answers its peers' next vote (`capture_vote`).
-        vote = self._next_capture_vote = CaptureVote.for_world(self.rank_name)
+        if self.enforce_eager:
+            return {"status": "ok", "graphs": "eager", "capture_s": 0.0, "error": None}
+        # The graphs sit in more than one store (token, request and draft graphs):
+        # the one function that releases them all is the sleep path's.
+        from atom.rollout.memory_manager import release_cudagraphs
+
+        vote = CaptureVote.for_world(self.rank_name, capture_timeout)
+        dropped = False
         try:
-            torch.cuda.synchronize()
-            drop_cudagraphs(self)
-            torch.cuda.empty_cache()  # the graph pool goes back before the next one
-            recapture_cudagraphs(self)
+            with vote.guard():
+                self._check_can_recapture()
+            if vote.proceed():
+                dropped = True
+                torch.cuda.synchronize()
+                release_cudagraphs(self)
+                torch.cuda.empty_cache()  # the graph pool goes back before the next one
+                self.graphs_failed = None
+                self.capture_cudagraph(vote)
         except Exception as exc:
             logger.exception(f"[{self.rank_name}] recapture of the CUDA graphs failed")
-            vote.announce(repr(exc))
-            if self.graphs_failed is None:  # failed outside a step: drop what is left
-                degrade_cudagraphs(self, repr(exc))
-        finally:
-            self.__dict__.pop("_next_capture_vote", None)
-        if (
-            self.graphs_failed is not None
-            and _CA_GRAPH_BUFFER_MISMATCH in self.graphs_failed
-        ):
-            self._recapture_blocked = self.graphs_failed
-        return self._recapture_report(time.perf_counter() - started)
-
-    def _recapture_report(self, capture_s: float) -> dict:
+            vote.announce(repr(exc))  # a rank that fails outside a vote tells its peers
+        if vote.failure is not None and dropped:
+            # Every rank got here: whatever was recorded goes, a partial set is none.
+            self.graphs_failed = vote.failure
+            release_cudagraphs(self)
+            self.req_graph = None
+        if vote.failure is None:
+            status, graphs = "ok", "captured"
+        elif dropped:
+            status, graphs = "failed", "failed"
+        else:
+            status, graphs = "refused", "unchanged"
         return {
-            "graphs": "captured" if self.graphs_failed is None else "failed",
-            "graph_error": self.graphs_failed,
-            "capture_s": capture_s,
-            # The ranks' graph buffers are unequal and cannot be reset from here (aiter
-            # keeps them until the process ends): another attempt can only fail the same way.
-            "restart_required": self._recapture_blocked is not None,
+            "status": "wedged" if vote.wedged else status,
+            "graphs": graphs,
+            "capture_s": time.perf_counter() - started,
+            "error": vote.failure,
         }
 
     @torch.inference_mode()
@@ -4684,7 +4662,7 @@ class ModelRunner:
         return False
 
     @torch.inference_mode()
-    def capture_cudagraph(self):
+    def capture_cudagraph(self, vote: CaptureVote | None = None):
         # M3 indexer-only CP puts an all-to-all in the captured decode path, and
         # NCCL sets up peer connections on a group's FIRST collective -- doing
         # that inside a capture hangs. warmup_model() does not cover it: its
@@ -4697,9 +4675,7 @@ class ModelRunner:
 
         # Every rank of every engine agrees before each step that runs collectives, so one
         # that fails does not strand the others (`capture_vote`).
-        vote = self.capture_vote = self.__dict__.pop(
-            "_next_capture_vote", None
-        ) or CaptureVote.for_world(self.rank_name)
+        vote = self.capture_vote = vote or CaptureVote.for_world(self.rank_name)
 
         tr_hybrid = self._tr_hybrid_active()
         if tr_hybrid:
@@ -5054,7 +5030,6 @@ class ModelRunner:
         # The verdict, read alike by every rank (nothing after it runs a collective, but
         # all of them must raise, or none).
         vote.proceed()
-        self._log_capture_votes(vote)
         vote.finish()
 
         # How much GPU memory the CUDA graph capture consumed (pool = reserved
@@ -5093,17 +5068,6 @@ class ModelRunner:
 
         self._graph_pool_bytes = _pool_bytes
         return time.time() - start_time, self.capture_sizes, _pool_bytes
-
-    def _log_capture_votes(self, vote: CaptureVote) -> None:
-        """What the capture's votes cost (one CPU all-reduce each), said once, by rank 0."""
-        if self.rank == 0 and vote.group is not None:
-            logger.info(
-                "CUDA graph capture votes: %d on the world's CPU group, %.3fs in all "
-                "(%.2f ms each)",
-                vote.votes,
-                vote.seconds,
-                1000 * vote.seconds / max(vote.votes, 1),
-            )
 
     def _record_prefill_graphs(self) -> None:
         """Record what a prefill replays: the model's token graphs, then the
