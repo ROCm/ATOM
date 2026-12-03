@@ -18,6 +18,7 @@ import copy
 import ctypes
 import json
 import logging
+import math
 import shutil
 import sys
 import threading
@@ -609,10 +610,14 @@ def slow_calls(monkeypatch):
 def scheduler_clock(monkeypatch):
     """The scheduler module's monotonic clock, advanced by hand.
 
-    It starts at the real clock's reading: the workers compare a save's
-    dispatch stamp with their own ``time.monotonic()``.
+    It starts at the real clock's reading, floored to a whole second: the
+    workers compare a save's dispatch stamp with their own
+    ``time.monotonic()``, and a whole-second start keeps the tests' sums of
+    whole steps exact. Started at the raw reading (622.33...), ten steps of
+    30.0 could land at 299.99999999999994 since the stamp, short of a
+    300 s timeout, so a test failed for about one start in five.
     """
-    clock = SimpleNamespace(now=time.monotonic())
+    clock = SimpleNamespace(now=float(math.floor(time.monotonic())))
     for module in (scheduler_mod, store_scheduler_mod):
         monkeypatch.setattr(
             module,
