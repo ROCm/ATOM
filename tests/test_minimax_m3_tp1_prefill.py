@@ -709,8 +709,10 @@ def test_mlp_equals_the_generic_mlp(dev, inter, m):
     q8, s8 = T.quant_mxfp8(x, 2 * inter)
     assert _bytes_equal(T.mlp_forward(mlp, q8, s8), want)
     # where gate_up and down both take psc rows, gate_up carries the SwiGLU
-    both = T.psc_layout(m, 2 * inter, h) and T.psc_layout(m, h, inter)
-    assert T.gateup_swiglu_fused(m, 2 * inter, h, h, mlp) == both
+    # (with aiter's fused kernel, ROCm/aiter#9065; without it, the separate one)
+    if T._gateup_swiglu_op() is not None:
+        both = T.psc_layout(m, 2 * inter, h) and T.psc_layout(m, h, inter)
+        assert T.gateup_swiglu_fused(m, 2 * inter, h, h, mlp) == both
     if m >= 1024:  # the SwiGLU's w4 scales, as the down GEMM reads them
         from atom.model_ops.minimax_m3.tp1_swiglu import swiglu_oai_mxfp8_w4
 
