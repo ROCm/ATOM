@@ -153,7 +153,7 @@ def test_health_reports_worker_readiness(monkeypatch, state, expected):
         None
         if state is None
         else SimpleNamespace(
-            core_mgr=SimpleNamespace(is_healthy=lambda: state), recapture_wedged=None
+            core_mgr=SimpleNamespace(is_healthy=lambda: state), graph_faults=list
         )
     )
     monkeypatch.setattr(api_server, "engine", value)
@@ -1244,7 +1244,7 @@ def test_health_is_unavailable_once_a_frontend_worker_dies(monkeypatch):
         api_server,
         "engine",
         SimpleNamespace(
-            core_mgr=SimpleNamespace(is_healthy=lambda: True), recapture_wedged=None
+            core_mgr=SimpleNamespace(is_healthy=lambda: True), graph_faults=list
         ),
     )
     dead = []
