@@ -18,10 +18,10 @@ import copy
 import ctypes
 import json
 import logging
+import math
 import shutil
 import sys
 import threading
-import math
 import time
 import types
 from collections import deque
