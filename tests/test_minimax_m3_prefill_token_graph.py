@@ -55,6 +55,7 @@ def _m3_impl(attention_mha):
     impl.topk = impl.init_blocks = impl.local_blocks = 1
     impl.index_topk_cache_state = impl._index_q = impl._index_q_cache_key_info = None
     impl._select_page_kwargs, impl.layer_num, impl.sparse_layer_ordinal = {}, 0, 0
+    impl.qkv_chain_codes = {}  # no QKV chain parked: rope_cache runs its own path
     norm = SimpleNamespace(weight=None, variance_epsilon=1e-6)
     impl.q_norm = impl.k_norm = impl.index_q_norm = impl.index_k_norm = norm
     impl.rotary_emb = SimpleNamespace(rotary_dim=D)
