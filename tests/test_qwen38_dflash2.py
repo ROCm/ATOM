@@ -689,26 +689,19 @@ def test_generic_checkpoint_coverage_uses_profile_layer_count(profile_id, layers
     assert not any(name.startswith(("embed_tokens.", "lm_head.")) for name in names)
 
 
-@pytest.mark.parametrize("profile_id", ["minimax_m31_flash", "glm53_flash", "glm53"])
-def test_unimplemented_target_tap_adapters_fail_explicitly(profile_id):
+@pytest.mark.parametrize(
+    "profile_id",
+    ["qwen38", "minimax_m31_flash", "glm53_flash", "glm53"],
+)
+def test_every_published_profile_has_a_target_tap_adapter(profile_id):
     mod = _dflash2()
-    from tests.dflash2_profile_fixtures import dflash2_profile_configs
 
     profile = next(
         value
         for value in mod.dflash2_contract.DFLASH2_PROFILES
         if value.profile_id == profile_id
     )
-    with pytest.raises(NotImplementedError, match=rf"{profile_id}.*tap adapter"):
-        mod.dflash2_tap_adapter(profile)
-    draft, target = dflash2_profile_configs(profile_id)
-    atom_config = types.SimpleNamespace(
-        hf_config=draft,
-        dflash2_target_hf_config=target,
-        speculative_config=types.SimpleNamespace(num_speculative_tokens=7),
-    )
-    with pytest.raises(NotImplementedError, match=rf"{profile_id}.*tap adapter"):
-        mod.DFlash2Model(atom_config)
+    assert callable(mod.dflash2_tap_adapter(profile))
 
 
 def test_native_registry_uses_generic_model_with_qwen_alias():
