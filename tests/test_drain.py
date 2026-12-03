@@ -104,7 +104,9 @@ def _close(engine):
 
 
 def _drained(engine):
-    return _pause(engine, mode="drain")["drained"]  # idempotent: asking is sending it again
+    return _pause(engine, mode="drain")[
+        "drained"
+    ]  # idempotent: asking is sending it again
 
 
 def _new_seq():
@@ -308,32 +310,50 @@ def test_the_drain_is_idempotent_and_a_resume_reopens_admission():
     sched, _ = _running(1)
     engine = _engine(sched)
 
-    assert _pause(engine, mode="drain") == {"cmd": PAUSE_GENERATION_CMD, "drained": False}
-    assert _pause(engine, mode="drain") == {"cmd": PAUSE_GENERATION_CMD, "drained": False}
+    assert _pause(engine, mode="drain") == {
+        "cmd": PAUSE_GENERATION_CMD,
+        "drained": False,
+    }
+    assert _pause(engine, mode="drain") == {
+        "cmd": PAUSE_GENERATION_CMD,
+        "drained": False,
+    }
     sched.running.clear()
     assert _pause(engine, mode="drain")["drained"] is True and sched.admission_closed
 
-    assert _resume(engine) == {"cmd": RESUME_GENERATION_CMD} and not sched.admission_closed
+    assert (
+        _resume(engine) == {"cmd": RESUME_GENERATION_CMD} and not sched.admission_closed
+    )
 
 
 def test_keep_is_what_it_was_it_holds_the_engine_and_leaves_admission_alone():
     sched, _ = _running(1)
     engine = _engine(sched)
-    engine.pause_generation = lambda deadline: setattr(engine, "_generation_paused", True)
+    engine.pause_generation = lambda deadline: setattr(
+        engine, "_generation_paused", True
+    )
 
-    assert _pause(engine) == {"cmd": PAUSE_GENERATION_CMD}  # the default mode, and no ``drained`` in the reply
+    assert _pause(engine) == {
+        "cmd": PAUSE_GENERATION_CMD
+    }  # the default mode, and no ``drained`` in the reply
     assert engine._generation_paused and not sched.admission_closed
     assert _pause(engine, mode="keep") == {"cmd": PAUSE_GENERATION_CMD}
     assert "unsupported pause mode" in _pause(engine, mode="abort")["error"]
 
     engine.resume_generation = lambda: setattr(engine, "_generation_paused", False)
-    assert _resume(engine) == {"cmd": RESUME_GENERATION_CMD} and not engine._generation_paused
+    assert (
+        _resume(engine) == {"cmd": RESUME_GENERATION_CMD}
+        and not engine._generation_paused
+    )
 
 
 # ── the manager: close, poll, reopen ──────────────────────────────────────────────
 
 
-DRAIN = (PAUSE_GENERATION_CMD, "drain")  # what the manager sends, and sends again to ask
+DRAIN = (
+    PAUSE_GENERATION_CMD,
+    "drain",
+)  # what the manager sends, and sends again to ask
 RESUME = (RESUME_GENERATION_CMD, None)
 
 
@@ -409,9 +429,7 @@ def test_a_nested_drain_is_refused_and_does_not_end_the_outer_one():
     with mgr.drained():
         with pytest.raises(RuntimeError, match="already active"), mgr.drained():
             pytest.fail("the body must not run")
-        assert (
-            mgr._draining and RESUME not in sent
-        ), "the outer drain is untouched"
+        assert mgr._draining and RESUME not in sent, "the outer drain is untouched"
 
     assert sent[-1] == RESUME
 

@@ -1030,9 +1030,7 @@ class EngineUtilityHandler:
                 self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
                 return reply
             if mode != "keep":
-                raise ValueError(
-                    f"unsupported pause mode {mode!r}; 'keep' or 'drain'"
-                )
+                raise ValueError(f"unsupported pause mode {mode!r}; 'keep' or 'drain'")
             self.engine.pause_generation(
                 deadline=time.monotonic()
                 + _remaining_timeout(args, _KV_QUIESCE_TIMEOUT_S)

@@ -96,7 +96,10 @@ class _Scheduler(SimpleNamespace):
 
 def _drain_handler(scope):
     """The repository's own handlers of ``pause_generation`` (``mode="drain"``) and ``resume_generation``."""
-    scope.update(PAUSE_GENERATION_CMD="pause_generation", RESUME_GENERATION_CMD="resume_generation")
+    scope.update(
+        PAUSE_GENERATION_CMD="pause_generation",
+        RESUME_GENERATION_CMD="resume_generation",
+    )
     return _class_methods(
         scope,
         "EngineUtilityHandler",
@@ -182,7 +185,9 @@ def _run_loops(intervals, work, commands=None, shutdown_at=32, startup_error=Non
         for name, method in {**_loop_methods(scope), **_drain_handler(scope)}.items():
             setattr(engine, name, method.__get__(engine))
         # what the manager sends this rank: ``pause_generation(mode="drain")`` / ``resume_generation``
-        engine.resume_generation = lambda e=engine: setattr(e, "_generation_paused", False)
+        engine.resume_generation = lambda e=engine: setattr(
+            e, "_generation_paused", False
+        )
         engine.drain = lambda action, e=engine: (
             e._handle_pause_generation({"mode": "drain"})
             if action == "close"
