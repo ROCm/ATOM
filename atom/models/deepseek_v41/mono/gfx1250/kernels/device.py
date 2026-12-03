@@ -829,6 +829,14 @@ def wait_flags(base, n, tag, w, l, site, backoff=False):
 
 
 
+def gstore_b128_sys(addr, val):
+    """(b128) One non-atomic global_store_b128 with scope:SCOPE_SYS (aiter's lamport_store_b128: cpol "" == system on gfx1250;
+    inline asm: the LLVM atomic store path splits 16 B into two b64). The two tag words of the 16 B are each checked by the
+    reader, so even a torn 16 B is never taken as complete."""
+    llvm.inline_asm(None, [_v(fx.Int64(addr)), _v(val)], "global_store_b128 $0, $1, off scope:SCOPE_SYS", "v,v,~{memory}",
+                    has_side_effects=True)
+
+
 def gstore_b128_dev(addr, val):
     """One non-atomic global_store_b128 with scope:SCOPE_DEV on the instruction (inline asm: the LLVM atomic store path
     splits 16 B into two b64); visible to other CUs past the issuer's s_wait_storecnt 0, no fence / global_wb."""
