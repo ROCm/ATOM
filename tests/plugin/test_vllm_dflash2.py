@@ -848,11 +848,104 @@ def test_fake_compile_and_text_only_guards(monkeypatch):
 
     model = wrapper.DFlash2Qwen3ForCausalLM.__new__(wrapper.DFlash2Qwen3ForCausalLM)
     torch.nn.Module.__init__(model)
+    positions = torch.ones(3, 2, dtype=torch.long)
+    positions[1, 1] += 1
     with pytest.raises(ValueError, match="text-only.*MRoPE"):
         model.forward(
             torch.ones(2, dtype=torch.long),
-            torch.ones(3, 2, dtype=torch.long),
+            positions,
         )
+
+
+@pytest.mark.parametrize("profile_id", ["qwen38", "minimax_m31_flash", "glm53_flash"])
+def test_dflash_target_embed_seam_rejects_only_actual_multimodal_rows(
+    profile_id, monkeypatch
+):
+    from atom.plugin.vllm.model_wrapper import ATOMForConditionalGeneration
+
+    calls = []
+    wrapper = ATOMForConditionalGeneration.__new__(ATOMForConditionalGeneration)
+    nn.Module.__init__(wrapper)
+    wrapper.is_dflash2_target = True
+    wrapper.model = SimpleNamespace(
+        embed_input_ids=lambda *args, **kwargs: calls.append((args, kwargs))
+        or torch.ones(2, 4)
+    )
+    input_ids = torch.tensor([1, 2])
+
+    text = wrapper.embed_input_ids(
+        input_ids,
+        multimodal_embeddings=[],
+        is_multimodal=torch.tensor([False, False]),
+    )
+    assert text.shape == (2, 4)
+    assert len(calls) == 1
+
+    with pytest.raises(ValueError, match=rf"DFlash2.*text-only|{profile_id}.*text"):
+        wrapper.embed_input_ids(
+            input_ids,
+            multimodal_embeddings=[torch.ones(1, 4)],
+            is_multimodal=torch.tensor([False, True]),
+        )
+    assert len(calls) == 1
+
+
+def _bare_dflash_target_wrapper(monkeypatch):
+    from atom.plugin.vllm import model_wrapper
+
+    wrapper = model_wrapper.ATOMForConditionalGeneration.__new__(
+        model_wrapper.ATOMForConditionalGeneration
+    )
+    nn.Module.__init__(wrapper)
+    wrapper.is_dflash2_target = True
+    wrapper.pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    wrapper.model_arch = "Qwen3_5ForConditionalGeneration"
+    wrapper._is_deepseek_v4 = False
+    wrapper._is_deepseek_v4_mtp = False
+    wrapper._is_deepseek_v41 = False
+    wrapper.is_eagle3_draft_model = False
+    wrapper.atom_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={})
+    )
+    calls = []
+    wrapper.model = lambda **kwargs: calls.append(kwargs) or torch.ones(2, 4)
+    monkeypatch.setattr(model_wrapper, "is_forward_context_available", lambda: False)
+    return wrapper, calls
+
+
+def test_dflash_target_forward_rejects_mm_kwargs_before_target_write(monkeypatch):
+    wrapper, calls = _bare_dflash_target_wrapper(monkeypatch)
+    with pytest.raises(ValueError, match="multimodal|text-only"):
+        wrapper.forward(
+            input_ids=torch.tensor([1, 2]),
+            positions=torch.arange(2),
+            pixel_values=torch.ones(1, 3, 2, 2),
+        )
+    assert calls == []
+
+
+def test_dflash_target_forward_accepts_text_embeds_and_identical_mrope(monkeypatch):
+    wrapper, calls = _bare_dflash_target_wrapper(monkeypatch)
+    scalar = torch.arange(2)
+    embeds = torch.ones(2, 4)
+    output = wrapper.forward(
+        input_ids=None,
+        positions=scalar.expand(3, -1).clone(),
+        inputs_embeds=embeds,
+    )
+    assert output.shape == (2, 4)
+    assert calls[0]["inputs_embeds"] is embeds
+
+
+def test_dflash_target_forward_rejects_nonidentical_mrope_before_target_write(
+    monkeypatch,
+):
+    wrapper, calls = _bare_dflash_target_wrapper(monkeypatch)
+    positions = torch.arange(2).expand(3, -1).clone()
+    positions[1, 1] += 1
+    with pytest.raises(ValueError, match="MRoPE|text-only"):
+        wrapper.forward(input_ids=torch.tensor([1, 2]), positions=positions)
+    assert calls == []
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires ROCm")

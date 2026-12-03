@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import itertools
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import torch
@@ -503,18 +504,60 @@ def validate_dflash2_admission(
 
 
 def validate_text_only_request(
-    positions: torch.Tensor,
+    positions: torch.Tensor | Mapping[object, object] | None,
     multimodal_data: object | None,
+    *,
+    multimodal_position_deltas: object | None = None,
+    is_multimodal: torch.Tensor | None = None,
+    multimodal_kwargs: Mapping[str, object] | None = None,
 ) -> None:
     if multimodal_data:
         raise ValueError(
             "DFlash2 is text-only; use the non-speculative target for multimodal input"
         )
-    if positions.ndim != 1:
+    if multimodal_position_deltas:
         raise ValueError(
-            "DFlash2 accepts scalar text positions only; MRoPE positions are "
-            "unsupported by this text-only draft"
+            "DFlash2 is text-only; multimodal MRoPE position deltas are unsupported"
         )
+    if is_multimodal is not None:
+        has_multimodal = torch.any(is_multimodal)
+        message = "DFlash2 is text-only; image/video embedding rows are unsupported"
+        if is_multimodal.is_cuda:
+            torch._assert_async(~has_multimodal, message)
+        elif bool(has_multimodal):
+            raise ValueError(message)
+    if multimodal_kwargs:
+        markers = ("image", "video", "pixel", "audio", "multimodal", "multi_modal")
+        keys = tuple(
+            key
+            for key in multimodal_kwargs
+            if key.startswith("mm_")
+            or key.endswith("_mm")
+            or any(marker in key for marker in markers)
+        )
+        if keys:
+            raise ValueError(
+                "DFlash2 is text-only; multimodal model kwargs are unsupported: "
+                f"{keys}"
+            )
+
+    if positions is None:
+        return
+    values = positions.values() if isinstance(positions, Mapping) else (positions,)
+    message = (
+        "DFlash2 is text-only; non-identical MRoPE position planes are unsupported"
+    )
+    for value in values:
+        tensor = value if isinstance(value, torch.Tensor) else torch.as_tensor(value)
+        if tensor.ndim == 1:
+            continue
+        if tensor.ndim != 2 or tensor.shape[0] != 3:
+            raise ValueError(f"{message}, got shape {tuple(tensor.shape)}")
+        equal_planes = torch.all(tensor == tensor[0:1])
+        if tensor.is_cuda:
+            torch._assert_async(equal_planes, message)
+        elif not bool(equal_planes):
+            raise ValueError(message)
 
 
 def resolved_dflash2_kv_dtype(requested: str) -> torch.dtype:

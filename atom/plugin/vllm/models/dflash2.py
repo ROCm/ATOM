@@ -35,6 +35,7 @@ from atom.model_ops.dflash2_conv import dflash2_grouped_conv
 from atom.models.qwen38.dflash2_contract import (
     validate_bound_dflash2_kv,
     validate_dflash2_admission,
+    validate_text_only_request,
 )
 
 logger = logging.getLogger("atom")
@@ -544,16 +545,6 @@ class ATOMDFlash2Qwen3Model(VllmDFlash2Qwen3Model):
     decoder_layer_cls = ATOMDFlash2Qwen3DecoderLayer
 
 
-def _require_text_positions(positions: torch.Tensor) -> None:
-    if positions.ndim != 1:
-        raise ValueError(
-            "ATOM vLLM DFlash2 is text-only and requires one-dimensional "
-            f"positions; MRoPE/multimodal positions with shape "
-            f"{tuple(positions.shape)} are not supported. Run the target "
-            "without DFlash2 for multimodal requests."
-        )
-
-
 class DFlash2Qwen3ForCausalLM(VllmDFlash2Qwen3ForCausalLM):
     """Pinned V2 draft model; vLLM still owns speculator and sampling state."""
 
@@ -628,7 +619,7 @@ class DFlash2Qwen3ForCausalLM(VllmDFlash2Qwen3ForCausalLM):
         positions: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        _require_text_positions(positions)
+        validate_text_only_request(positions, None)
         return super().forward(input_ids, positions, inputs_embeds)
 
     def precompute_and_store_context_kv(
@@ -637,7 +628,7 @@ class DFlash2Qwen3ForCausalLM(VllmDFlash2Qwen3ForCausalLM):
         context_positions: torch.Tensor,
         context_slot_mapping=None,
     ) -> None:
-        _require_text_positions(context_positions)
+        validate_text_only_request(context_positions, None)
         if (
             context_slot_mapping is not None
             and self._draft_kv_requested is not None
