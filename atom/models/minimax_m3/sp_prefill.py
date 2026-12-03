@@ -177,7 +177,9 @@ def _wanted() -> bool:
     so SP would never run and the o_proj copy would only take memory, and under
     SGLang SP would run on an untested path. Not at ``--level 1``: the whole model
     runs under ``torch.compile(fullgraph=True)`` there, and SP's collectives call
-    ``data_ptr()`` (as mono and Ulysses SP refuse it)."""
+    ``data_ptr()`` (as mono and Ulysses SP refuse it). Not under simulated TP
+    (``--fake-eplb`` on fewer devices than ``-tp``): the TP group reports the
+    logical width, while SP's PyNccl communicators span the ranks that exist."""
     from aiter.dist.parallel_state import (
         get_pp_group,
         get_prefill_context_model_parallel_world_size,
@@ -185,15 +187,15 @@ def _wanted() -> bool:
 
     from atom.config import CompilationLevel, get_current_atom_config, is_plugin_mode
 
+    if not (envs.ATOM_M3_SP_PREFILL and not is_plugin_mode() and _tp().world_size > 1):
+        return False
     config = get_current_atom_config()
     return (
-        envs.ATOM_M3_SP_PREFILL
-        and not is_plugin_mode()
-        and _tp().world_size > 1
-        and get_pp_group().world_size == 1
+        get_pp_group().world_size == 1
         and get_prefill_context_model_parallel_world_size() == 1
         and config.parallel_config.data_parallel_size == 1
         and config.compilation_config.level != CompilationLevel.DYNAMO_AS_IS
+        and config.tp_world_size == config.tensor_parallel_size
     )
 
 

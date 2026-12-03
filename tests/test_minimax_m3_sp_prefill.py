@@ -102,15 +102,21 @@ def test_sp_support_is_known_from_the_linears_before_the_weights_load(sp):
         (True, "atom", 4, 1, 1, 1, 0, True),
         # --level 1: the model runs under torch.compile(fullgraph=True)
         (True, "atom", 4, 1, 1, 1, 1, False),
+        # simulated TP: -tp 4 on 2 devices (--fake-eplb)
+        (True, "atom", (4, 2), 1, 1, 1, 3, False),
     ],
 )
 def test_sp_only_under_pure_tp_in_atoms_engine(
     load, sp, monkeypatch, env, framework, tp, pp, pcp, dp, level, wanted
 ):
-    """PCP here is AITER's PCP group, which Ulysses SP runs over too."""
+    """PCP here is AITER's PCP group, which Ulysses SP runs over too. ``tp`` as
+    ``(logical, physical)``: simulated TP."""
+    tp, physical = tp if isinstance(tp, tuple) else (tp, tp)
     cfg = NS(
         parallel_config=NS(data_parallel_size=dp),
         compilation_config=NS(level=level),
+        tensor_parallel_size=tp,
+        tp_world_size=physical,
     )
     parallel_state = load("aiter.dist.parallel_state")
     monkeypatch.setattr(load("atom.plugin.prepare"), "_CURRENT_FRAMEWORK", framework)
