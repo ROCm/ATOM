@@ -268,3 +268,33 @@ def test_the_persistent_block_has_an_off_switch(monkeypatch, m, flag):
     monkeypatch.setattr(model, "_sharded_markov_sample", lambda: True)
     model._alloc_markov_block(T, "cpu")
     assert model._mk_persistent is (built if flag else None)
+
+
+# Past the atomic fold's rows the block op is `dspark_markov_argmax_tp` per
+# position: at TP 1 that is the whole-vocab op plus a one-rank gather, so those
+# blocks keep the whole-vocab op; at TP > 1 the block still saves the gather of
+# the [B * T, V] logits.
+@pytest.mark.parametrize(
+    "tp_size, bs, block", [(1, 512, True), (1, 513, False), (4, 513, True)]
+)
+def test_tp1_takes_the_block_only_within_the_atomic_fold(m, tp_size, bs, block):
+    calls = []
+    model = _model(m, tp_size=tp_size)
+    model._sharded_markov_sample = lambda: True
+    model._head_and_sample_sharded = lambda *a: calls.append("block") or (None, None)
+
+    class Head:
+        bias = None
+
+        def __init__(self):
+            self.tp_size = tp_size
+
+        def __call__(self, hidden):
+            return torch.zeros(hidden.shape[0], 8)
+
+    model.lm_head = Head()
+    model.markov_head = SimpleNamespace(
+        sample_next=lambda prev, logits, out: calls.append("whole") or out.copy_(prev)
+    )
+    model.head_and_sample(torch.zeros(bs * T, 2), torch.zeros(bs, dtype=torch.int64), T)
+    assert calls[0] == ("block" if block else "whole")
