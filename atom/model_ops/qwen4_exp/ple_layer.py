@@ -219,6 +219,13 @@ def _host_table_available() -> bool:
                 load_format or "unknown",
             )
             return False
+        # Follow SGLang's --ple-offload-embedding, which resolves to off on ROCm
+        # unless the operator passes it.
+        if not getattr(plugin_config, "sglang_ple_offload_embedding", None):
+            logger.info(
+                "PLE n-gram table: in HBM (plugin mode, --ple-offload-embedding off)"
+            )
+            return False
     if not envs.ATOM_ENGRAM_UVA:
         logger.info("PLE n-gram table: in HBM (ATOM_ENGRAM_UVA=0)")
         return False

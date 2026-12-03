@@ -69,6 +69,7 @@ class PluginConfig:
     # sglang specific
     sglang_model_opt_config: Any = None
     sglang_load_config: Any = None
+    sglang_ple_offload_embedding: bool | None = None
     sglang_enable_torch_compile: bool = False
     sglang_disable_cuda_graph: bool = False
     sglang_enable_dp_attention: bool = False
@@ -700,6 +701,9 @@ def _generate_atom_config_from_sglang_config(config: Any):
         # sglang specific
         sglang_model_opt_config=sgl_model_opt_config,
         sglang_load_config=sgl_load_config,
+        sglang_ple_offload_embedding=getattr(
+            server_args, "ple_offload_embedding", None
+        ),
         sglang_enable_torch_compile=server_args.enable_torch_compile,
         sglang_disable_cuda_graph=server_args.disable_cuda_graph,
         sglang_enable_dp_attention=server_args.enable_dp_attention,
