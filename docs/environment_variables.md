@@ -302,6 +302,8 @@ Applies with `--enable-eplb`; the schedule itself is set by `--eplb-config`
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | **ATOM_USE_MODEL_SENSITIVE_RMSNORM** | bool | 0 (false) | If set to `1`, use AITER's model-sensitive RMSNorm rounding mode. This can change numerical results and prefill performance, so it is opt-in. |
+| **ATOM_ENABLE_AITER_FUSED_QK_GEMMA_RMSNORM** | bool | 1 (true) | If set to `1`, `GemmaRMSNorm` (Qwen3.5's norms) uses aiter's `fused_qk_rmsnorm_group_quant` in its plain forward. The kernel is CDNA-only and does not compile on RDNA (gfx1201); with `0` the norm goes through aiter's generic `rmsnorm`/`add_rmsnorm` with `gemma_norm`. |
+| **ATOM_ENABLE_AITER_FUSED_GEMMA_RMSNORM_GROUP_QUANT** | bool | 1 (true) | If set to `1`, `GemmaRMSNorm` folds the per-1x128 FP8 quantization of its output into the same `fused_qk_rmsnorm_group_quant` kernel. With `0` the norm emits BF16 and the next projection quantizes it. |
 
 ### TP AllReduce fusion
 

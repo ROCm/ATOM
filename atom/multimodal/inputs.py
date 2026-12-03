@@ -57,11 +57,18 @@ class AudioData:
 
 @dataclass(frozen=True)
 class VideoData:
-    """Decoded RGB frames in THWC order, with fps or per-frame timestamps."""
+    """Decoded RGB frames in THWC order, with fps or per-frame timestamps.
+
+    ``frame_indices`` are the decoded frames' positions in the source and
+    ``total_frames`` its frame count, for models that stamp each frame with
+    its time in the source.
+    """
 
     frames: np.ndarray
     fps: float | None = None
     timestamps: tuple[float, ...] | None = None
+    frame_indices: tuple[int, ...] | None = None
+    total_frames: int | None = None
 
     def __post_init__(self):
         if (
@@ -89,6 +96,23 @@ class VideoData:
                 )
             if any(a > b for a, b in zip(self.timestamps, self.timestamps[1:])):
                 raise ValueError("VideoData.timestamps must be non-decreasing")
+        if self.frame_indices is not None and (
+            len(self.frame_indices) != len(self.frames)
+            or any(
+                isinstance(i, bool) or not isinstance(i, (int, np.integer)) or i < 0
+                for i in self.frame_indices
+            )
+            or any(a >= b for a, b in zip(self.frame_indices, self.frame_indices[1:]))
+        ):
+            raise ValueError("VideoData requires one increasing source index per frame")
+        if self.total_frames is not None and (
+            isinstance(self.total_frames, bool)
+            or not isinstance(self.total_frames, (int, np.integer))
+            or self.total_frames < len(self.frames)
+        ):
+            raise ValueError(
+                "VideoData.total_frames must be an integer count of at least the frames"
+            )
 
 
 MediaSource: TypeAlias = str | PathLike[str] | bytes | EncodedMedia

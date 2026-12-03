@@ -663,14 +663,15 @@ class Qwen3_5ForCausalLMBase(nn.Module):
             prefix=maybe_prefix(prefix, "model"),
         )
 
+        # A tied head is still a ParallelLMHead: ``compute_logits`` calls it on
+        # hidden states. Only its weight is the embedding's, as in llama.py.
+        self.lm_head = ParallelLMHead(
+            config.vocab_size,
+            config.hidden_size,
+            prefix=maybe_prefix(prefix, "lm_head"),
+        )
         if config.tie_word_embeddings:
-            self.lm_head = self.model.embed_tokens
-        else:
-            self.lm_head = ParallelLMHead(
-                config.vocab_size,
-                config.hidden_size,
-                prefix=maybe_prefix(prefix, "lm_head"),
-            )
+            self.lm_head.weight = self.model.embed_tokens.weight
 
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors

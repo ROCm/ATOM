@@ -42,6 +42,12 @@ support_model_arch_dict = {
     "Glm5NextForConditionalGeneration": (
         "atom.models.glm5_next.Glm5NextForConditionalGeneration"
     ),
+    "GlmOcrForConditionalGeneration": (
+        "atom.models.glm_ocr.GlmOcrForConditionalGeneration"
+    ),
+    "WeMMVideoForConditionalGeneration": (
+        "atom.models.wemm_video.WeMMVideoForConditionalGeneration"
+    ),
 }
 # Model-specific Mono setup runs after the drafter arms the original layers.
 # An installer may wrap the model or finish binding routing already inside it.

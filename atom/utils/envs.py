@@ -989,6 +989,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_LLAMA_ENABLE_AITER_TRITON_FUSED_SILU_MUL_QUANT": lambda: (
         os.getenv("ATOM_LLAMA_ENABLE_AITER_TRITON_FUSED_SILU_MUL_QUANT", "1") == "1"
     ),
+    # GemmaRMSNorm (Qwen3.5's norms) folds the per-group FP8 quant of its output
+    # into aiter's fused_qk_rmsnorm_group_quant, a CDNA HIP kernel that does not
+    # compile on RDNA (gfx1201: "instruction not supported on this GPU"). Off,
+    # the norm emits BF16 and the next projection quantizes it itself.
+    "ATOM_ENABLE_AITER_FUSED_GEMMA_RMSNORM_GROUP_QUANT": lambda: (
+        os.getenv("ATOM_ENABLE_AITER_FUSED_GEMMA_RMSNORM_GROUP_QUANT", "1") == "1"
+    ),
+    # The same kernel also serves GemmaRMSNorm's plain forward (no quant). Off,
+    # the norm goes through aiter's generic rmsnorm kernels with gemma_norm,
+    # which build on RDNA as well.
+    "ATOM_ENABLE_AITER_FUSED_QK_GEMMA_RMSNORM": lambda: (
+        os.getenv("ATOM_ENABLE_AITER_FUSED_QK_GEMMA_RMSNORM", "1") == "1"
+    ),
     "ATOM_USE_MODEL_SENSITIVE_RMSNORM": lambda: (
         os.getenv("ATOM_USE_MODEL_SENSITIVE_RMSNORM", "0") == "1"
     ),

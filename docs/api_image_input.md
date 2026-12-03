@@ -35,6 +35,24 @@ rules is HTTP 400 before generation.
 Whether a deployment serves images at all is the model's to say:
 DeepSeek-V4.1 refuses them under DSpark and DP attention.
 
+## Audio and video parts
+
+Chat Completions takes audio and video as content parts the same way, for the
+models whose input builder accepts them (WeMM-Video). The other builders still
+take images only, and a request with audio or video is refused before any media
+is loaded.
+
+| Part | Source |
+|---|---|
+| `{"type": "input_audio", "input_audio": {"data": ..., "format": ...}}` | base64 audio; `format` is required |
+| `{"type": "audio_url", "audio_url": {"url": ...}}` | a base64 data URL, or an http(s) URL |
+| `{"type": "video_url", "video_url": {"url": ...}}` | a base64 data URL, or an http(s) URL |
+
+Audio is decoded with libsndfile (WAV, FLAC, OGG, MP3, ...) and averaged to
+mono; the model's processor resamples it. Video is decoded by the model's own
+decoder, since which frames to sample is the model's policy. Both belong to
+`user` messages, like images.
+
 ## Responses and Messages
 
 `/v1/responses` and `/v1/messages` take images where DeepSeek's contract has

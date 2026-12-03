@@ -25,6 +25,12 @@ _MULTIMODAL_ARCH_TO_MODEL: dict[str, str] = {
     "Qwen4ExpForConditionalGeneration": (
         "atom.models.qwen4_exp.Qwen4ExpForConditionalGeneration"
     ),
+    "GlmOcrForConditionalGeneration": (
+        "atom.models.glm_ocr.GlmOcrForConditionalGeneration"
+    ),
+    "WeMMVideoForConditionalGeneration": (
+        "atom.models.wemm_video.WeMMVideoForConditionalGeneration"
+    ),
 }
 
 _MULTIMODAL_ARCH_TO_INPUT_BUILDER: dict[str, str] = {
@@ -37,6 +43,12 @@ _MULTIMODAL_ARCH_TO_INPUT_BUILDER: dict[str, str] = {
     "MiniMaxM3SparseForConditionalGeneration": (
         "atom.models.minimax_m3.image_processing.build_minimax_m3_inputs"
     ),
+    "GlmOcrForConditionalGeneration": (
+        "atom.models.glm_ocr.build_glm_ocr_inputs"
+    ),
+    "WeMMVideoForConditionalGeneration": (
+        "atom.models.wemm_video.build_wemm_inputs"
+    ),
 }
 
 # Architectures whose checkpoint ships its own processor rather than one
@@ -46,6 +58,7 @@ _MULTIMODAL_ARCH_TO_PROCESSOR: dict[str, str] = {
     "DeepseekV41ForCausalLM": (
         "atom.models.deepseek_v41.image_processing.DeepseekV41ImageProcessor"
     ),
+    "WeMMVideoForConditionalGeneration": "atom.models.wemm_video.WeMMProcessor",
 }
 
 

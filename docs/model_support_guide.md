@@ -46,6 +46,8 @@ ATOM resolves the HuggingFace `architectures` field from a model's `config.json`
 | `KimiK3ForConditionalGeneration` | `atom.models.kimi_k3` | `KimiK3ForConditionalGeneration` | Yes | Yes | Hybrid architecture: MLA full attention + KDA linear attention, SiTU activation, MXFP4 latent MoE, MoonViT3d vision tower |
 | `KimiK31ForConditionalGeneration` | `atom.models.kimi_k3` | `KimiK3ForConditionalGeneration` | Yes | Yes | Original MXFP4/BF16 weights; NoPE DSA on the MLA layers, FP8 index cache and BF16 MLA KV; initial TP8 text path, see recipe for validation limits |
 | `DeepseekV41ForCausalLM` | `atom.models.deepseek_v41` | `DeepseekV41ForCausalLM` | Yes | Yes | CSA2 topology, Single-Pass mHC, Engram n-gram memory, FP8 or FP4 index plane with a paged scorer, native W4A8/FP4 weights, vision tower, native DSpark speculation |
+| `GlmOcrForConditionalGeneration` | `atom.models.glm_ocr` | `GlmOcrForConditionalGeneration` | No | No | Image input: GLM-4.x sandwich norms, interleaved MRoPE, a 24-block ViT with 2D RoPE |
+| `WeMMVideoForConditionalGeneration` | `atom.models.wemm_video` | `WeMMVideoForConditionalGeneration` | No | No | Image, audio and video input: Qwen3.5-4B's decoder and ViT plus a Whisper + Q-Former audio tower |
 
 **Note:** `DeepSeekMTP` (`atom.models.deepseek_mtp.DeepSeekMTP`), `Qwen3NextMTP` (`atom.models.qwen3_next_mtp.Qwen3NextMTP`), and `Qwen3_5MTP` (`atom.models.qwen3_5_mtp.Qwen3_5MTP`) are not in the registry — they are used exclusively as speculative draft models and are loaded separately via `EagleProposer`.
 
@@ -148,6 +150,20 @@ ATOM resolves the HuggingFace `architectures` field from a model's `config.json`
 - **MoE:** `Qwen3_5SparseMoeBlock` with `FusedMoE`, shared expert fusion support.
 - **Normalization:** RMSNorm with optional fused allreduce for MoE models.
 - **MTP:** Separate draft model in `atom/models/qwen3_5_mtp.py` (`Qwen3_5MTP`). The MTP predictor uses only full attention layers (no Gated DeltaNet) for efficiency, supporting both MTP1 and MTP3 variants via `num_speculative_tokens`.
+
+### GLM-OCR (`GlmOcrForConditionalGeneration`)
+
+- **Architecture:** A 0.5B dense decoder on `LlamaForCausalLM` whose layer adds GLM-4.x's sandwich norms (`post_self_attn_layernorm`, `post_mlp_layernorm`), with interleaved MRoPE over the whole head dim (sections `[16, 24, 24]`); behind it a 24-block ViT (patch 14, QK norm, 2D RoPE) with a 2x2 downsample convolution and a merger into the decoder's hidden size.
+- **Input:** Images only. `build_glm_ocr_inputs` expands each `<|image|>` placeholder and reports the token runs as `embedding_spans`.
+- **Weight loading:** Module names mirror the checkpoint once `hf_to_atom_mapper` has run; q/k/v packing only, because Llama's `gate_proj`/`up_proj` rules would also rename the ViT's and the fused decoder MLP's weights. The checkpoint's MTP layer is skipped.
+- **Guide:** [GLM-OCR recipe](../recipes/GLM-OCR.md).
+
+### WeMM-Video (`WeMMVideoForConditionalGeneration`)
+
+- **Architecture:** `Qwen3_5MultimodalModel` (the decoder and ViT of Qwen3.5-4B) plus an audio tower in `atom.models.wemm_audio`: a Whisper large-v3 encoder and a 2-layer Q-Former (BLIP-2 style), 300 tokens per 30 s segment.
+- **Input:** Images, audio and video. The model's own decoder (`load_wemm_video`) applies the checkpoint's frame policy (2 frames per second, 4 to 128 frames, in pairs); each pair is a vision segment preceded by a `<t seconds>` stamp. A video's own audio track is not read.
+- **Weight loading:** The audio tower's parameters are kept out of Qwen3.5's q/k/v packing rules by an identity rule that comes first in `packed_modules_mapping`; the Q-Former's TF-style `LayerNorm.gamma`/`beta` names are mapped through `weights_mapping`.
+- **Guide:** [WeMM-Video recipe](../recipes/WeMM-Video.md).
 
 ### Kimi-K3 (`KimiK3ForConditionalGeneration`)
 

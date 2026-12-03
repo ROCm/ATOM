@@ -31,6 +31,33 @@ _NATIVE_SAMPLING_WARNING_ISSUED = False
 # Epsilon value for numerical stability and to prevent division by 0
 SAMPLER_EPS = 1e-10
 
+# aiter's topk_select ships wave64 (CDNA) kernels only and raises on any other
+# architecture ("topk_select is not supported on gfx1201"). The reason is
+# recorded on first use, so the failing call is made once.
+_TOPK_SELECT_UNSUPPORTED: str | None = None
+
+
+def _greedy_pick(scores: torch.Tensor) -> torch.Tensor:
+    """The k=1, lowest-index top-k of every row, as int32 of shape (rows,).
+
+    ``topk_select(..., tie="low")`` where its kernels exist; otherwise
+    ``torch.argmax``, which is the same pick (the first maximal index).
+    """
+    global _TOPK_SELECT_UNSUPPORTED
+    if _TOPK_SELECT_UNSUPPORTED is None:
+        try:
+            return topk_select(scores, 1, tie="low")[1].view(-1).to(torch.int32)
+        except RuntimeError as ex:
+            if "not supported on" not in str(ex):
+                raise
+            _TOPK_SELECT_UNSUPPORTED = str(ex)
+            warnings.warn(
+                f"aiter: {ex}; greedy sampling uses torch.argmax instead.",
+                UserWarning,
+                stacklevel=2,
+            )
+    return torch.argmax(scores, dim=-1).view(-1).to(torch.int32)
+
 
 def _apply_greedy_tokens(
     probs: torch.Tensor,
@@ -57,7 +84,7 @@ def _apply_greedy_tokens(
     """
     if not any_greedy:
         return next_tokens.view(-1).to(torch.int)
-    greedy_tokens = topk_select(probs, 1, tie="low")[1].view(-1)
+    greedy_tokens = _greedy_pick(probs)
     return torch.where(
         temperatures <= SAMPLER_EPS, greedy_tokens, next_tokens.view(-1).to(torch.int)
     )
@@ -264,7 +291,7 @@ class Sampler(nn.Module):
         # resolve differently from one run (or TP rank) to the next. `logits` is
         # bf16 and stays bf16 -- the reduction widens each element as it reads it.
         if all_greedy:
-            return topk_select(logits, 1, tie="low")[1].view(-1)
+            return _greedy_pick(logits)
 
         # No Top-K Top-P parameters, perform temperature-based sampling
         if not self._needs_filtering(top_ks, top_ps):
