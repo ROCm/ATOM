@@ -2,12 +2,10 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-# Score-centering SMOKE with FP8 rollout: dapo_qwen3_8b_ray_megatron_sc_smoke.yaml with
-# vLLM online fp8_per_block rollout (as in dapo_qwen3_8b_ray_vllm_fp8_smoke.yaml), so the
-# sampler/trainer gap is real (rollout_corr/kl ~ 4e-3) and the correction does work.
-#
-# Score-centering SMOKE (docs/score_centering_design.md, P4): identical to
+# Score-centering SMOKE with FP8 rollout (docs/score_centering.md): identical to
 # dapo_qwen3_8b_ray_megatron_smoke.yaml except
+#   - vLLM online fp8_per_block rollout (as in dapo_qwen3_8b_ray_vllm_fp8_smoke.yaml),
+#     so the sampler/trainer gap is real (rollout_corr/kl ~ 4e-3)
 #   - algorithm.score_centering.enabled: REINFORCE + score centering with
 #     in-loss token TIS (c = 2) replaces the DAPO clip loss
 #   - vLLM captures the sampler's top-32 head per generated token

@@ -629,7 +629,7 @@ class ScoreCenteringConfig:
     """Score centering (arXiv 2609.20807): REINFORCE + a correction that removes
     the sampler/trainer drift term, from the sampler's top-k head.
 
-    See ``docs/score_centering_design.md``. Cross-config guards live in
+    See ``docs/score_centering.md``. Cross-config guards live in
     ``atomrl.algorithms.score_centering.validate_score_centering``.
     """
 

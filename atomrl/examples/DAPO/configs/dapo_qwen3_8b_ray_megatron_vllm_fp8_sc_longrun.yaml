@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-# Score-centering A/B LONG RUN (docs/score_centering_design.md, sec. 6.3):
+# Score-centering A/B LONG RUN (docs/score_centering.md):
 # dapo_qwen3_8b_ray_megatron_longrun.yaml with vLLM online fp8_per_block rollout and
 # REINFORCE + score centering (top-32 head, in-loss token TIS c=2). Launch with
 # run_dapo.sh MODE=fp8 CONFIG_OVERRIDE=<this file>. A/B arms are overrides of this file:

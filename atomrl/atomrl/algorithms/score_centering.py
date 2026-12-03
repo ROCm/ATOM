@@ -18,7 +18,7 @@ modelled as the trainer's tail rescaled, ``q_v = rho * p_v`` for ``v`` not in
     rho = (1 - sum_H q) / (1 - sum_H p)   (both tails floored at eps)
 
 ``f`` is the importance-sampling rule: 1 (none), ``min(r, c)`` (token TIS) or
-``r * 1[lo <= r <= hi]`` (IcePop). Design notes: ``docs/score_centering_design.md``.
+``r * 1[lo <= r <= hi]`` (IcePop). User guide: ``docs/score_centering.md``.
 """
 
 from __future__ import annotations
@@ -411,7 +411,7 @@ NO_SCORE_CENTERING = ScoreCentering()
 # --------------------------------------------------------------------------- #
 
 # Backends whose loss path is wired for score centering. ATOM rollout capture
-# (P6) follows; see docs/score_centering_design.md section 5.
+# needs ATOM to return the sampler head (docs/score_centering.md).
 _SUPPORTED_TRAINING_BACKENDS = ("megatron_native", "fsdp2")
 _SUPPORTED_GENERATION_BACKENDS = ("vllm",)
 _SUPPORTED_ALGORITHMS = ("dapo", "grpo")
