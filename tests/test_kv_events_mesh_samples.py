@@ -23,7 +23,7 @@ import zmq
 from atom.distributed import kv_events
 from atom.model_engine.block_manager import BlockManager
 from atom.model_engine.prefix_hash import block_hash
-from atom.model_engine.sequence import Sequence
+from atom.model_engine.sequence import Sequence, new_token_ids
 from atom.sampling_params import SamplingParams
 
 FIXTURE = Path(__file__).parents[1] / "atom/mesh/tests/fixtures/kv_events/samples.jsonl"
@@ -130,7 +130,7 @@ def _published() -> tuple[dict[str, bytes], str]:
         h2 = block_hash(tokens[8:12], h1)
         bm = BlockManager(config)
         bm.record_remote_store(
-            [h1, h2], tokens[4:12], parent_block_hash=h0, token_offset=4
+            [h1, h2], new_token_ids(tokens[4:12]), parent_block_hash=h0, token_offset=4
         )
         pub.publish(bm.take_events())
 
