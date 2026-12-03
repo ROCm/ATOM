@@ -51,6 +51,10 @@ from transformers import AutoProcessor, AutoTokenizer
 from atom import SamplingParams
 from atom.entrypoints.chat_utils import has_multimodal_content, parse_chat_messages
 from atom.kv_transfer.disaggregation.chunked_prefill import chunked_topology_supported
+from atom.kv_transfer.disaggregation.mooncake.early_answer import (
+    EarlyAnswerListener,
+    early_answer_address,
+)
 from atom.kv_transfer.disaggregation.mooncake.endpoint import (
     DEFAULT_HANDSHAKE_PORT,
     producer_endpoint,
@@ -1050,15 +1054,19 @@ class _TokenTiming:
 # P offers it in /kv_transfer_info (`early_handoff`), D declares what it can
 # receive (`chunked_receive`), and the router asks P for it per request
 # (`kv_transfer_params.early_handoff`) only for a compatible pair. P then
-# answers at DP dispatch: an NDJSON body whose line 1 is the usual prefill
-# response with chunked-transfer metadata and whose line 2 is written when the
-# prefill ends, so the router holds P's load for the whole prefill and sees a
-# P failure after the early answer.
+# answers when its scheduler first schedules the request's prefill (the
+# Mooncake scheduler connector says when, over `early_answer`): an NDJSON body
+# whose line 1 is the usual prefill response with chunked-transfer metadata
+# and whose line 2 is written when the prefill ends, so the router holds P's
+# load for the whole prefill and sees a P failure after the early answer.
 EARLY_HANDOFF_HEADER = "x-atom-pd-early-handoff"
 EARLY_HANDOFF_DONE_KEY = "atom_pd_prefill_done"
 # Wire version of `early_handoff` / `chunked_receive`.
 EARLY_HANDOFF_VERSION = 1
 _early_handoff_endpoint_cache: list[dict[str, Any] | None] = []
+_early_answer_listener: list[EarlyAnswerListener] = []
+# The token-queue item `_early_answers` posts when P schedules the request.
+_EARLY_SCHEDULED = "pd_early_scheduled"
 
 
 def _mooncake_connector(cfg, role: str) -> dict[str, Any] | None:
@@ -1105,6 +1113,19 @@ def _early_handoff_endpoint() -> dict[str, Any] | None:
             endpoint["tp_size"] = cfg.tensor_parallel_size
     _early_handoff_endpoint_cache.append(endpoint)
     return endpoint
+
+
+def _early_answers() -> EarlyAnswerListener:
+    """Where P's scheduler connectors say an early request was scheduled;
+    bound on first use (an early request implies `_early_handoff_endpoint`)."""
+    if not _early_answer_listener:
+        sub = _mooncake_connector(engine.config, "kv_producer")
+        _early_answer_listener.append(
+            EarlyAnswerListener(
+                early_answer_address(sub.get("handshake_port", DEFAULT_HANDSHAKE_PORT))
+            )
+        )
+    return _early_answer_listener[0]
 
 
 def chunked_receive_capability(cfg) -> dict[str, Any]:
@@ -1194,8 +1215,41 @@ def _prefill_succeeded(finish_reason: str | None) -> bool:
     )
 
 
+async def _wait_until_scheduled(seq, token_queue: asyncio.Queue, transfer_id) -> None:
+    """Hold the early answer until P's scheduler schedules the request's
+    prefill (`_early_answers` posts `_EARLY_SCHEDULED`). A request that ends
+    first and handed its KV off was scheduled, its notice still on the way:
+    answer it, and line 2 follows at once. One that ends otherwise was never
+    prefilled: fail it like a prefill error. The router leaving aborts it."""
+    ended = False
+    try:
+        while True:
+            item = await token_queue.get()
+            if item.get(_EARLY_SCHEDULED):
+                return
+            if item.get("finished", False):
+                ended = True
+                reason = item.get("finish_reason")
+                if _prefill_succeeded(reason):
+                    token_queue.put_nowait(item)  # line 2's
+                    return
+                raise RuntimeError(
+                    "P/D early handoff: prefill ended before it was scheduled "
+                    f"({reason})"
+                )
+    except BaseException:
+        if not ended:
+            with contextlib.suppress(Exception):
+                engine.core_mgr.abort_request(seq.id)
+        engine.io_processor.requests.pop(seq.id, None)
+        raise
+    finally:
+        _early_answers().forget(transfer_id)
+
+
 class _EarlyPrefill:
-    """A prefill whose HTTP answer left at dispatch, until the engine ends it."""
+    """A prefill whose HTTP answer left when P scheduled it, until the engine
+    ends it."""
 
     def __init__(self, seq, token_queue: asyncio.Queue):
         self.seq = seq
@@ -1318,17 +1372,34 @@ async def generate_async(
     except Exception:
         engine.io_processor.requests.pop(seq.id, None)
         raise
-    await _submit_engine_requests([seq])
+    if early_params is None:
+        await _submit_engine_requests([seq])
+    else:
+        transfer_id = early_params["transfer_id"]
+        # Before the submit: P may schedule the request at once.
+        _early_answers().expect(
+            transfer_id,
+            lambda: loop.call_soon_threadsafe(
+                token_queue.put_nowait, {_EARLY_SCHEDULED: True}
+            ),
+        )
+        try:
+            await _submit_engine_requests([seq])
+        except BaseException:
+            _early_answers().forget(transfer_id)
+            raise
 
     if early_params is not None:
         dp_rank = seq.pd_routed_dp_rank
         if dp_rank is None:
             # Admission happened somewhere that does not report the rank, so
             # no D could find this source. Fail closed instead of stranding P.
+            _early_answers().forget(transfer_id)
             with contextlib.suppress(Exception):
                 engine.core_mgr.abort_request(seq.id)
             engine.io_processor.requests.pop(seq.id, None)
             raise RuntimeError("P/D early handoff: DP rank unknown at dispatch")
+        await _wait_until_scheduled(seq, token_queue, transfer_id)
         response = {
             "text": "",
             "token_ids": new_token_ids(),
@@ -4777,8 +4848,8 @@ def _start_frontend_workers(args) -> None:
     hub.start()
     _frontend_hub = hub
     _metrics_exporter.attach_frontend_board(hub.stats)
-    engine.core_mgr._flush_stream_batch_fn = _flush_local_and_hub(
-        engine.core_mgr._flush_stream_batch_fn, hub
+    engine.core_mgr._flush_stream_batch_fn = chain_flush(
+        engine.core_mgr._flush_stream_batch_fn, hub.flush
     )
     ctx = multiprocessing.get_context("spawn")
     processes = []
@@ -4813,17 +4884,17 @@ def _start_frontend_workers(args) -> None:
     )
 
 
-def _flush_local_and_hub(local_flush, hub):
-    """The engine output thread's per-step flush with a hub: this process's
-    own streams, then each worker's batch. The hub's flush runs even if the
-    local one fails, or every worker's clients would stall."""
+def chain_flush(first, then):
+    """The engine output thread's per-step flush run as `first`, then `then`:
+    with a hub, this process's own streams, then each worker's batch. `then`
+    runs even if `first` fails, or the streams it serves would stall."""
 
     def flush():
         try:
-            if local_flush is not None:
-                local_flush()
+            if first is not None:
+                first()
         finally:
-            hub.flush()
+            then()
 
     return flush
 

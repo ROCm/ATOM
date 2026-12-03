@@ -44,6 +44,7 @@ def _layer(value=0, layer_id=0, *, pcp_merge=False):
         layer_id=layer_id,
         prefix=f"model.layers.{layer_id}.ffn.experts",
         moe_parallel_config=SimpleNamespace(pcp_merge=pcp_merge),
+        _shared_in_expert=None,
         **{
             name: torch.full((48, 4), value, dtype=torch.uint8)
             for name in ("_mega_w1", "_mega_w1_scale", "_mega_w2", "_mega_w2_scale")
@@ -66,6 +67,7 @@ def runtime(monkeypatch):
         events=[],
         instances={},
         layer=_layer(),
+        shared_in=[],
         small_m_mtpr=SMALL_M_MTPR,
         pcp=1,
     )
@@ -118,9 +120,10 @@ def runtime(monkeypatch):
                 )
             state.events.append(("slot", self.rank, layer_slot))
 
-        def forward(self, x, weights, ids, *, mask_invalid_slots, max_tokens):
+        def forward(self, x, weights, ids, *, mask_invalid_slots, max_tokens, **shared):
             # Pad rows are routed to -1, so combine must skip those slots.
             assert mask_invalid_slots is True
+            state.shared_in.append(shared.get("shared_in"))
             if max_tokens is not None and not (
                 x.shape[0] <= max_tokens <= self.capacity
             ):
@@ -678,3 +681,58 @@ def test_fused_route_query_covers_every_instance_built(
     assert not holds_fused or fused
     if num_cu == 256:
         assert holds_fused is fused
+
+
+class _SharedExpert:
+    def __init__(self):
+        self.rows = []
+        self.gate_up_proj = SimpleNamespace(
+            weight=torch.ones(4), weight_scale=torch.zeros(1)
+        )
+        self.w2 = SimpleNamespace(weight=torch.ones(2), weight_scale=torch.zeros(2))
+
+    def __call__(self, x):
+        self.rows.append(x.shape[0])
+        return x + 1
+
+
+def test_an_attached_shared_expert_goes_into_the_routed_call(runtime, monkeypatch):
+    """attach_mega_shared_expert: the call's shared_in carries x's MXFP8 pair,
+    the layer's shared expert weights (gate_up and down each in its own
+    argument) and its dense run over this call's rows; without it the call
+    passes none."""
+    pair = (torch.zeros(1), torch.ones(1))
+
+    class SharedExpertInput:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    stub = ModuleType("aiter.ops.flydsl.kernels.mega_moe.weights")
+    stub.SharedExpertInput = SharedExpertInput
+    monkeypatch.setitem(sys.modules, stub.__name__, stub)
+    blockscale = ModuleType("atom.model_ops.blockscale")
+    blockscale.quantize_fp8 = lambda x: pair
+    monkeypatch.setitem(sys.modules, blockscale.__name__, blockscale)
+    runtime.run(_context(32))
+    assert runtime.shared_in == [None]
+
+    expert = _SharedExpert()
+    layer = _layer()
+    layer._shared_in_expert = expert
+    runtime.run(_context(32), layer=layer)
+    kwargs = runtime.shared_in[-1].kwargs
+    dense = kwargs.pop("dense")
+    gate_up, down = expert.gate_up_proj, expert.w2
+    expected = {
+        "x_fp8": pair[0],
+        "x_scale": pair[1],
+        "gate_up": gate_up.weight,
+        "gate_up_scale": gate_up.weight_scale,
+        "down": down.weight,
+        "down_scale": down.weight_scale,
+    }
+    assert {k: id(v) for k, v in kwargs.items()} == {
+        k: id(v) for k, v in expected.items()
+    }
+    assert torch.equal(dense(), torch.ones(32, 8, dtype=torch.bfloat16))
+    assert expert.rows == [32]
