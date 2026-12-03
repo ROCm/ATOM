@@ -7,7 +7,7 @@
 - **One-line enablement**: `LumenConfig(...).enable(model)` patches an existing model for quantized training without changing model code, the training loop or the checkpoint format.
 - **Low-precision training**: FP8 (E4M3, E5M2, hybrid, MXFP8) with delayed, dynamic, per-token and blockwise scaling, and MXFP4 on gfx950.
 - **AMD-native kernels and communication**: fused [AITER](https://github.com/ROCm/aiter) operators with ASM → CK → Triton fallback, and [MORI](https://github.com/ROCm/mori) RDMA collectives with FP8 parameter all-gather.
-- **Backend-agnostic**: the same configuration works on Megatron-LM, PyTorch FSDP / FSDP2 and VeOmni.
+- **Backend-agnostic**: the same configuration works on Megatron-LM, PyTorch FSDP / FSDP2, DeepSpeed ZeRO and VeOmni.
 - **Faster than the reference stack**: 10% faster than TransformerEngine for Qwen3-8B FP8 Megatron pretraining, and an FP8 LoRA SFT recipe 4.9× faster than its baseline with bit-identical validation loss.
 - **Reproducible recipes**: one-command launchers for Llama, Qwen3, DeepSeek-V4 and diffusion models, with a 13-row runbook of reference results.
 
@@ -30,12 +30,13 @@ lumencfg.enable(model)
 
 ## News
 
+- **[2026/12]** **DeepSpeed ZeRO-1/2/3** backend: ZeRO-1/2 with BF16 or Lumen FP8 compute, ZeRO-3 with BF16 compute, with Llama 2 and Llama 3.1 entry points ([ROCm/ATOM#4041](https://github.com/ROCm/ATOM/pull/4041)). See {doc}`advance/distributed`.
 - **[2026/11]** Lumen moved into ATOM as `atomrl.lumen` ([ROCm/ATOM#3355](https://github.com/ROCm/ATOM/pull/3355)).
 - **[2026/11]** **MXFP4 training** on gfx950: Megatron pretrain and FSDP2 LoRA SFT / full-parameter pretrain for Qwen3-8B, with packed-FP4 all-gather. See {doc}`advance/mxfp4_training`.
 - **[2026/11]** **VeOmni DiT/VAE** patches for Qwen-Image and Wan2.1: AITER convolutions, efficient SDPA, fused RMSNorm and a local-shard AdamW. See {doc}`examples/veomni`.
 - **[2026/11]** **DeepSeek-V4** native Megatron training: a 4-layer GRPO smoke on one node and the 43-layer DeepSeek-V4-Flash model on two nodes (TP4 / PP4 / EP4). See {doc}`examples/dsv4`.
 - **[2026/11]** A 13-row single-node {doc}`examples/runbook` covering Llama 2, Llama 3.1 and Qwen3 in BF16, FP8 and MXFP4.
-- **In review:** DeepSpeed ZeRO-1/2/3, train/inference-aligned Qwen3 kernels, and Kimi-K3 / K3.1 and GLM-5.3 training kernels. See {doc}`about/features` and the {doc}`roadmap`.
+- **In review:** train/inference-aligned Qwen3 kernels, and Kimi-K3 / K3.1 and GLM-5.3 training kernels. See {doc}`about/features` and the {doc}`roadmap`.
 
 ## Releases
 

@@ -1,16 +1,12 @@
 # Roadmap
 
-This page lists Lumen work that is **open or in draft and not merged into `main`**. Descriptions and numbers are as reported in each pull request and may change during review. Last updated: 2026-12-02.
+This page lists Lumen work that is **open or in draft and not merged into `main`**. Descriptions and numbers are as reported in each pull request and may change during review. Last updated: 2026-12-03.
 
 Status: **Open** = ready for review; **Draft** = still being validated or waiting on a dependency.
 
 Lumen lives in ATOM as `atomrl.lumen` since [ROCm/ATOM#3355](https://github.com/ROCm/ATOM/pull/3355). Work started in the standalone [ZhangDanyang-AMD/Lumen](https://github.com/ZhangDanyang-AMD/Lumen) repository is being ported as ATOM pull requests; the "Origin" column links the original.
 
-## Training backends
-
-| PR | Status | What | Origin |
-|---|---|---|---|
-| [ROCm/ATOM#4041](https://github.com/ROCm/ATOM/pull/4041) | Open | **DeepSpeed ZeRO-1/2/3** integration: ZeRO-1/2 with BF16 or Lumen FP8 compute, ZeRO-3 with BF16 compute. Unsupported combinations (CPU/NVMe offload, DeepSpeed-native FP8, FP8 ZeRO-3, LoRA, FP8 attention) fail before the model is patched. FP8 optimizer invalidation, scaling-state checkpoint/resume, ZeRO-3 Hugging Face checkpoint loading; Llama2 and Llama 3.1 DeepSpeed entry points and a pinned ROCm example image. | [Lumen#25](https://github.com/ZhangDanyang-AMD/Lumen/pull/25) |
+Recently merged: DeepSpeed ZeRO-1/2/3 ([ROCm/ATOM#4041](https://github.com/ROCm/ATOM/pull/4041), from [Lumen#25](https://github.com/ZhangDanyang-AMD/Lumen/pull/25)); see {doc}`/advance/distributed`.
 
 ## Quantization
 

@@ -1,6 +1,6 @@
 # Distributed Training
 
-Lumen integrates with two distributed training backends: **FSDP** (PyTorch native) and **Megatron-LM**. The same Lumen configuration works with both — Lumen detects the active backend and applies the appropriate FP8 parameter lifecycle. VeOmni (FSDP2) is covered in {doc}`/examples/veomni`, and DeepSpeed ZeRO support is in review ({doc}`/roadmap`).
+Lumen integrates with three distributed training backends: **FSDP** (PyTorch native), **Megatron-LM** and **DeepSpeed ZeRO**. The same Lumen configuration works with each — Lumen detects the active backend and applies the appropriate FP8 parameter lifecycle. VeOmni (FSDP2) is covered in {doc}`/examples/veomni`.
 
 ## Backend Comparison
 
@@ -77,6 +77,51 @@ torchrun --nproc_per_node 8 pretrain_llama31.py \
 ```
 
 `--linear-fp4` selects MXFP4 instead of `--linear-fp8`. The example launchers (for example `examples/scripts/train_pretrain.sh`) assemble the full command; see {doc}`/advance/feature_catalog` for every flag.
+
+## DeepSpeed ZeRO Backend
+
+DeepSpeed is an optional dependency. Install it with `--no-deps` (see the {doc}`Llama 2 DeepSpeed example </examples/llama2_sft>`) so pip does not replace the ROCm PyTorch build.
+
+### Supported combinations
+
+| ZeRO stage | BF16 compute | Lumen FP8 compute |
+|---|---|---|
+| ZeRO-1 | Yes | Yes |
+| ZeRO-2 | Yes | Yes |
+| ZeRO-3 | Yes | No |
+
+FP8 compute uses `format="hybrid"` with delayed scaling, or `format="fp8_e4m3"` with dynamic or blockwise2d scaling. The following are rejected before the model is patched: CPU/NVMe parameter or optimizer offload, DeepSpeed-native FP8, LoRA, FP8 attention, gradient quantization, HIP graphs, FP8 parameter gather, and `LUMEN_WEIGHT_QUANT_ONCE=1`. Checkpoint resume requires the original world size.
+
+### How Lumen Integrates
+
+`atomrl.lumen.models.deepspeed` patches the model **in place** before `deepspeed.initialize` and checks that every `Parameter` object is unchanged, so DeepSpeed partitions the patched modules. After initialization it binds amax reduction to DeepSpeed's data-parallel group and, when the recipe needs it, registers an optimizer hook that invalidates cached FP8 weights after each step. Lumen's scaling state is saved and restored with DeepSpeed checkpoints, and ZeRO-3 can load Hugging Face checkpoints.
+
+### Usage
+
+```python
+import deepspeed
+from atomrl.lumen import LumenConfig
+from atomrl.lumen.models.deepspeed import (
+    prepare_deepspeed_model,
+    register_deepspeed_quant_hooks,
+)
+
+ds_config = {
+    "train_micro_batch_size_per_gpu": 1,
+    "gradient_accumulation_steps": 8,
+    "bf16": {"enabled": True},
+    "zero_optimization": {"stage": 2},
+}
+lumencfg = LumenConfig(format="hybrid", scaling="delayed")
+
+manager, model = prepare_deepspeed_model(model, lumencfg, ds_config)
+engine, optimizer, _, _ = deepspeed.initialize(
+    model=model, model_parameters=model.parameters(), config=ds_config
+)
+register_deepspeed_quant_hooks(engine, manager)
+```
+
+The example entry points (`pretrain_llama2_deepspeed.py`, `pretrain_llama31_deepspeed.py`) wrap this in `DeepSpeedTrainer` with `--zero-stage`, `--linear-fp8` and `--linear-fp8-scaling` flags.
 
 ## FP8 Communication
 
