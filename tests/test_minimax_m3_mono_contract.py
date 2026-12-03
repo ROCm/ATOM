@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The fused layer kernels' hand-off contract on real builds: traced compile-only
 for gfx950 (no GPU launch), every mailbox access checked against
 ``layout.mailbox_regions``.
@@ -32,6 +33,7 @@ WIDE_TOKENS = 8  # the expert-grouped MoE
 def traces():
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("ARCH", "gfx950")
+        patch.setenv("FLYDSL_GPU_ARCH", "gfx950")
         fused = contract.build_layer(TOKENS, INDEX_HEADS, fused_shared=True)
         fused_wide = contract.build_layer(WIDE_TOKENS, 1, fused_shared=True)
         return {

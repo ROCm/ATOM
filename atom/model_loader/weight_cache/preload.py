@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """ATOM_PRELOAD: start a daemon with a server's own launch, stop one."""
 
 from __future__ import annotations
@@ -26,10 +27,9 @@ from atom.model_loader.weight_cache.transport import (
     socket_dir,
 )
 from atom.model_loader.weight_cache.values import _TAG, _Miss, logger
+from atom.process_env import PRELOAD_LAUNCH_ENV as _LAUNCH_ENV
 from atom.utils import envs
 
-# Set by the API server for its processes (record_launch): the launch's name.
-_LAUNCH_ENV = "ATOM_PRELOAD_LAUNCH"
 # Starts the daemon in a new session and exits at once, so the daemon is no
 # server's descendant: a server's shutdown kills its whole process tree, and a
 # terminal's Ctrl-C signals its whole process group.
@@ -97,10 +97,15 @@ def _prune_logs(d: str, keep: int = 9) -> None:
     _remove(*[p for _, p in sorted(logs)[:-keep]])
 
 
+def _launch_path(launch: str) -> str:
+    """Where the API server of ``launch`` saves its command line."""
+    return os.path.join(socket_dir(), f"launch_{launch}.json")
+
+
 def _launch_file() -> str | None:
     """Where this launch's API server saved its command line, if it did."""
     launch = envs.ATOM_PRELOAD_LAUNCH
-    return os.path.join(socket_dir(), f"launch_{launch}.json") if launch else None
+    return _launch_path(launch) if launch else None
 
 
 def unsupported(config) -> list[str]:
@@ -132,18 +137,17 @@ def unsupported(config) -> list[str]:
 
 
 def _off(why: str) -> None:
-    """This launch goes without the cache: the processes it starts from here
-    on find no launch."""
-    os.environ.pop(_LAUNCH_ENV, None)
     logger.warning(
         f"{_TAG} ATOM_PRELOAD is off for this launch, which loads from disk: {why}"
     )
 
 
-def record_launch() -> None:
+def record_launch() -> str | None:
     """Called by the API server (ATOM_PRELOAD=1) before it starts any
-    process: name the launch for them, and save its command line and
-    environment, to start a daemon with."""
+    process: save its command line and environment, to start a daemon with.
+    Returns the launch's name, which the server gives its processes
+    (``process_env.setup_api_server_launch``); None: this launch goes without
+    the cache, and its processes find no launch."""
     if os.getpid() == 1:
         # Its exit stops the container, and the daemon in it.
         _off(
@@ -151,21 +155,23 @@ def record_launch() -> None:
             "it. Give the container a long-lived command and start the server "
             "inside it"
         )
-        return
+        return None
+    launch = f"{os.getpid()}_{time.time()!r}"
     try:
-        _record_launch()
+        _record_launch(launch)
     except OSError as e:
         _off(str(e))
+        return None
+    return launch
 
 
-def _record_launch() -> None:
-    os.environ[_LAUNCH_ENV] = f"{os.getpid()}_{time.time()!r}"
+def _record_launch(launch: str) -> None:
     d = socket_dir()
     for old in glob.glob(os.path.join(d, "launch_*.json")):
         with contextlib.suppress(ValueError, IndexError):
             if not _pid_running(int(os.path.basename(old).split("_")[1])):
                 _remove(old, old + ".daemon")
-    path = _launch_file()
+    path = _launch_path(launch)
     launch = {
         "argv": [sys.executable, *sys.orig_argv[1:]],
         "cwd": os.getcwd(),
