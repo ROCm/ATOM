@@ -62,8 +62,8 @@ from atom.model_engine.engine_core_protocol import EngineCoreRequestType
 from atom.model_engine.engine_utility import (
     FIRE_AND_FORGET_UTILITY_CMDS,
     PAUSE_GENERATION_CMD,
-    RESUME_GENERATION_CMD,
     RECEIVE_WEIGHTS_RDMA_CMD,
+    RESUME_GENERATION_CMD,
     WEIGHT_UPDATE_UTILITY_CMDS,
     completes_weight_sync,
     kv_change,
