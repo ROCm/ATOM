@@ -14,6 +14,7 @@ from atom.kv_transfer.disaggregation.factory import (
     KVConnectorFactory,
 )
 from atom.kv_transfer.disaggregation.types import DEFAULT_SHARDED_STAGING_WORKERS
+from atom.utils import envs
 
 # Only Mooncake consumes staging callbacks / pool slots (DSA index and MLA).
 _MOONCAKE_CONNECTORS = frozenset({"mooncake"})
@@ -124,6 +125,14 @@ def mooncake_pd_producer_configured(config) -> bool:
 def mooncake_producer_connectors(config) -> tuple[dict, ...]:
     """Configured ``kv_producer`` entries of the Mooncake connector."""
     return _producer_connectors(config, _MOONCAKE_CONNECTORS)
+
+
+def producer_chunked_transfer(connector: dict) -> bool:
+    """Whether a ``kv_producer`` entry runs chunked transfer: configured, or
+    turned on by ATOM_PD_EARLY_HANDOFF."""
+    return bool(
+        connector.get("enable_chunked_transfer", False) or envs.ATOM_PD_EARLY_HANDOFF
+    )
 
 
 def index_staging_pool_size(config) -> int:
