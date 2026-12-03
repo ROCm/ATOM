@@ -694,6 +694,7 @@ class DFlash2Model(DSparkDraftModel):
                     packed_expected.setdefault(parameter_name, set()).add(shard_id)
         packed_loaded: dict[str, set] = {}
         duplicate_shards: list[tuple[str, object]] = []
+        duplicate_weights: list[str] = []
         unexpected: list[str] = []
         for checkpoint_name, tensor in weights:
             if any(
@@ -718,6 +719,9 @@ class DFlash2Model(DSparkDraftModel):
             parameter = parameters.get(name)
             if parameter is None:
                 unexpected.append(checkpoint_name)
+                continue
+            if shard_id is None and name in loaded:
+                duplicate_weights.append(name)
                 continue
             loader = getattr(parameter, "weight_loader", None)
             if loader is None:
@@ -749,12 +753,14 @@ class DFlash2Model(DSparkDraftModel):
             else:
                 loaded.add(name)
         missing = sorted(expected - loaded)
-        if missing or unexpected or duplicate_shards:
+        if missing or unexpected or duplicate_shards or duplicate_weights:
             details = []
             for name, shards in incomplete_packed:
                 details.append(f"{name} missing packed shards {shards}")
             for name, shard in duplicate_shards:
                 details.append(f"duplicate packed shard {shard!r} for {name}")
+            for name in duplicate_weights:
+                details.append(f"duplicate checkpoint weight {name}")
             if missing:
                 unpacked_missing = [
                     name for name in missing if name not in packed_expected
