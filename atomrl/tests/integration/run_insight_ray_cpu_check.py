@@ -11,7 +11,9 @@ The unit tests stand in for Ray. This runs the real thing without a GPU:
 - A worker proves it shares the attempt directory only by reading its token,
   and reports whether the ``HSA_TOOLS_LIB`` it was given is loaded.
 - A graceful-exit budget lets an actor run its exit handlers, which is how
-  rocm-trace-lite writes its last records; ``ray.kill`` alone skips them.
+  rocm-trace-lite writes its last records, and ``stop()`` returns only once
+  they've finished; ``ray.kill`` alone skips them. A process still exiting
+  when its budget runs out is killed.
 - ``EngineStatsPollMixin`` never waits, keeps one request per replica, and the
   engine collector counts a hung replica's timeout once.
 - A clock probe through an actor calibrates to an offset near zero.
@@ -33,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 import ray
+from atomrl.controller.graceful_exit import process_identity, stop_actors
 from atomrl.controller.ray_cluster import ResourcePool
 from atomrl.controller.ray_worker_group import RayWorkerGroup
 from atomrl.engine.inference.engine_stats_poll import EngineStatsPollMixin
@@ -50,7 +53,19 @@ logger = logging.getLogger(__name__)
 ENV = "INSIGHT_CHECK_ENV"
 PATH_LIST = "INSIGHT_CHECK_PATH"
 EXIT_BUDGET_S = 10.0
+EXIT_WORK_S = 2.0  # an exit handler's work, like RTL closing its trace
+SHORT_BUDGET_S = 1.0
 HANG_S = 60.0
+
+
+def _exit_handler(marker: Path, work_s: float) -> None:
+    """Register an exit handler that takes ``work_s`` and then leaves ``marker``."""
+
+    def finish() -> None:
+        time.sleep(work_s)
+        marker.write_text("exit handlers ran")
+
+    atexit.register(finish)
 
 
 class CheckWorker:
@@ -58,8 +73,7 @@ class CheckWorker:
 
     def __init__(self, rank: int, world_size: int, marker_dir: str) -> None:
         self.rank = rank
-        marker = Path(marker_dir) / f"exited-r{rank}"
-        atexit.register(marker.write_text, "exit handlers ran")
+        _exit_handler(Path(marker_dir) / f"exited-r{rank}", EXIT_WORK_S)
 
     def env(self) -> dict[str, str | None]:
         return {name: os.environ.get(name) for name in (ENV, PATH_LIST)}
@@ -189,12 +203,15 @@ def check_launch_hook_and_graceful_exit(marker_dir: str) -> dict[str, bool]:
     )
     group.stop()
     marker = Path(marker_dir)
+    finished_by_stop = (marker / "exited-r0").exists()
     graceful = _wait_for((marker / "exited-r0").exists, EXIT_BUDGET_S)
-    time.sleep(1.0)
+    time.sleep(EXIT_WORK_S + 1.0)
     killed_clean = not any((marker / f"exited-r{r}").exists() for r in (1, 2))
     logger.info(
-        "exit handlers: rank 0 (10 s budget) ran=%s, ranks 1-2 (ray.kill) ran=%s",
+        "exit handlers: rank 0 (10 s budget) ran=%s, finished when stop() returned=%s, "
+        "ranks 1-2 (ray.kill) ran=%s",
         graceful,
+        finished_by_stop,
         not killed_clean,
     )
     return {
@@ -211,7 +228,45 @@ def check_launch_hook_and_graceful_exit(marker_dir: str) -> dict[str, bool]:
         is False,
         "clock offset on one machine is near zero": abs(estimate.offset_ns) < 50e6,
         "graceful exit runs exit handlers": graceful,
+        "stop() returns after the exit handlers finish": finished_by_stop,
         "ray.kill skips exit handlers": killed_clean,
+    }
+
+
+@ray.remote(num_cpus=0)
+class SlowExit:
+    """An actor whose exit handler takes longer than its budget."""
+
+    def __init__(self, marker: str, work_s: float) -> None:
+        _exit_handler(Path(marker), work_s)
+
+    def pid(self) -> int:
+        return os.getpid()
+
+
+def check_a_process_still_exiting_at_its_deadline(marker_dir: str) -> dict[str, bool]:
+    marker = Path(marker_dir) / "slow-exit"
+    slow_exit_s = EXIT_WORK_S * 3
+    actor = SlowExit.remote(str(marker), slow_exit_s)
+    pid = ray.get(actor.pid.remote())
+    started = time.monotonic()
+    stop_actors([actor], [SHORT_BUDGET_S])
+    took = time.monotonic() - started
+    gone = process_identity(pid) is None
+    time.sleep(slow_exit_s)
+    logger.info(
+        "a %.0f s exit under a %.0f s budget: stop took %.1f s, process gone=%s, "
+        "exit handler finished=%s",
+        slow_exit_s,
+        SHORT_BUDGET_S,
+        took,
+        gone,
+        marker.exists(),
+    )
+    return {
+        "a process still exiting at its deadline is killed": took < slow_exit_s
+        and gone
+        and not marker.exists(),
     }
 
 
@@ -290,6 +345,7 @@ def main() -> int:
     try:
         with tempfile.TemporaryDirectory() as marker_dir:
             results = check_launch_hook_and_graceful_exit(marker_dir)
+            results.update(check_a_process_still_exiting_at_its_deadline(marker_dir))
         results.update(check_polling())
         results.update(check_drain_after_a_late_request())
     finally:

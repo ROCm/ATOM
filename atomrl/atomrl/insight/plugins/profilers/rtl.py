@@ -35,7 +35,7 @@ import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +64,8 @@ MODES = ("lite", "standard", "hip", "full")
 FULL_MODE_MIN_ROCM = (7, 13)
 GRACEFUL_EXIT_S = 30.0
 ARTIFACT_DIR = "profilers/rtl"
+# What a SQLite database its writer didn't close may still keep beside it.
+SQLITE_SIDECARS = ("-wal", "-journal")
 ANNOTATION_BACKEND = "atomrl.insight.plugins.annotations.roctx"
 RTL_PACKAGE = "rocm_trace_lite"
 RTL_DISTRIBUTION = "rocm-trace-lite"
@@ -141,6 +143,13 @@ def locate_rtl() -> Path | None:
         return None
     library = Path(next(iter(spec.submodule_search_locations))) / "lib" / "librtl.so"
     return library if library.is_file() else None
+
+
+def _holds_data(path: Path) -> bool:
+    try:
+        return path.stat().st_size > 0
+    except OSError:
+        return False
 
 
 def worker_kind(role: str) -> str:
@@ -340,17 +349,51 @@ class RtlProfiler:
         )
 
     def artifacts(self) -> Sequence[TraceArtifact]:
-        """The trace databases in the attempt, with the mode and coverage."""
+        """The trace databases in the attempt, with the mode and coverage.
+
+        A database whose process didn't close it, such as one killed while
+        exiting, keeps part of its data in a write-ahead log or journal beside
+        it. That file is listed after the database, which is marked
+        ``finalized: false``; the two must be copied together.
+        """
         if self._context is None:
             return []
+        attempt_dir = Path(self._context.attempt_dir)
         metadata = {
             "mode": self._options["mode"],
             "rtl_version": self._rtl_version,
             "capabilities": self.capabilities().to_dict(),
         }
-        return scan(
-            Path(self._context.attempt_dir), ARTIFACT_DIR, "rtl", ".db", metadata
-        )
+        listed: list[TraceArtifact] = []
+        unfinished = 0
+        for database in scan(attempt_dir, ARTIFACT_DIR, "rtl", ".db", metadata):
+            sidecars = [
+                f"{database.path}{suffix}"
+                for suffix in SQLITE_SIDECARS
+                if _holds_data(attempt_dir / f"{database.path}{suffix}")
+            ]
+            listed.append(
+                replace(
+                    database, metadata={**database.metadata, "finalized": not sidecars}
+                )
+            )
+            listed.extend(
+                replace(
+                    database,
+                    path=path,
+                    metadata={**database.metadata, "sidecar_of": database.path},
+                )
+                for path in sidecars
+            )
+            unfinished += bool(sidecars)
+        if unfinished:
+            logger.warning(
+                "Insight RTL: %d trace databases weren't closed by their process; "
+                "each is listed with the SQLite log beside it, and the two must be "
+                "copied together",
+                unfinished,
+            )
+        return listed
 
     def health(self) -> dict[str, Any]:
         """The trace size against the budget, for the health record."""

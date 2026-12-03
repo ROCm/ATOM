@@ -6,8 +6,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import logging
+import shutil
 import sqlite3
 import subprocess
+import sys
+import time
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -196,15 +201,91 @@ def test_artifacts_and_trace_budget(rtl_env) -> None:
     trace_dir = Path(context.attempt_dir) / rtl.ARTIFACT_DIR
     (trace_dir / "actor-r0-a0l0-123.db").write_bytes(b"x" * 10)
     (trace_dir / "actor-r0-a0l0-123.db-wal").write_bytes(b"y")
-    [artifact] = profiler.artifacts()
-    assert (artifact.role, artifact.rank, artifact.launch_id, artifact.pid) == (
+    (trace_dir / "actor-r0-a0l0-123.db-journal").write_bytes(b"")
+    database, log = profiler.artifacts()
+    assert (database.role, database.rank, database.launch_id, database.pid) == (
         "actor",
         0,
         "a0l0",
         123,
     )
-    assert artifact.metadata["mode"] == "lite"
+    assert database.metadata["mode"] == "lite"
+    assert database.metadata["finalized"] is False
+    assert log.path == f"{database.path}-wal" and log.launch_id == "a0l0"
+    assert log.metadata["sidecar_of"] == database.path
     assert profiler.health() == {"trace_bytes": 11, "over_budget": True}
+
+
+# A trace writer that exits cleanly, or dies before SQLite merges its log.
+TRACE_WRITER = """
+import os, sqlite3, sys
+path, rows, ending = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+connection = sqlite3.connect(path)
+connection.execute("PRAGMA journal_mode=WAL")
+connection.execute("PRAGMA wal_autocheckpoint=0")
+connection.execute("CREATE TABLE rocpd_op (id INTEGER)")
+connection.executemany("INSERT INTO rocpd_op VALUES (?)", [(i,) for i in range(rows)])
+connection.commit()
+if ending == "killed":
+    os._exit(0)
+connection.close()
+"""
+
+
+def test_only_the_listed_files_rebuild_every_ranks_trace(rtl_env) -> None:
+    settings = InsightSettings.from_mapping(
+        {
+            "output_dir": str(rtl_env.tmp / "out"),
+            "sinks": {},
+            "profilers": {
+                "rtl": {
+                    "enabled": True,
+                    "force": True,
+                    "max_trace_gb": 0.0,
+                    "ranks": [0, 1],
+                }
+            },
+        }
+    )
+    manager = InsightManager(settings, context_options={"num_training_steps": 10})
+    manager.open()
+    rows = {0: 3, 1: 2}
+    for rank, ending in ((0, "killed"), (1, "closed")):
+        patch = manager.launch_hook.prepare_worker(WorkerSpec(role="actor", rank=rank))
+        database = patch.env["RTL_OUTPUT"].replace("%p", str(4000 + rank))
+        subprocess.check_call(
+            [sys.executable, "-c", TRACE_WRITER, database, str(rows[rank]), ending]
+        )
+    manager.close("complete")
+    listed = [
+        artifact
+        for artifact in read_json(manager.attempt_dir / MANIFEST_FILE)["artifacts"]
+        if artifact["gathered"]
+    ]
+    copy = rtl_env.tmp / "copy"
+    for artifact in listed:
+        target = copy / artifact["path"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(manager.attempt_dir / artifact["path"], target)
+        assert target.stat().st_size == artifact["size_bytes"]
+        assert hashlib.sha256(target.read_bytes()).hexdigest() == artifact["sha256"]
+    databases = {a["rank"]: a for a in listed if "sidecar_of" not in a["metadata"]}
+    for rank, artifact in sorted(databases.items()):
+        with closing(sqlite3.connect(copy / artifact["path"])) as connection:
+            count = connection.execute("SELECT COUNT(*) FROM rocpd_op").fetchone()[0]
+        assert count == rows[rank]
+    assert {rank: a["metadata"]["finalized"] for rank, a in databases.items()} == {
+        0: False,
+        1: True,
+    }
+    # Rank 0's database alone, without the log beside it, has lost its data.
+    alone = rtl_env.tmp / "alone.db"
+    shutil.copyfile(manager.attempt_dir / databases[0]["path"], alone)
+    with (
+        closing(sqlite3.connect(alone)) as connection,
+        pytest.raises(sqlite3.OperationalError, match="no such table"),
+    ):
+        connection.execute("SELECT COUNT(*) FROM rocpd_op")
 
 
 def test_artifacts_left_on_hosts_without_the_directory(tmp_path) -> None:
@@ -290,6 +371,9 @@ class Actor:
         )
         self.__ray_terminate__ = SimpleNamespace(remote=self._terminate)
 
+    def __repr__(self) -> str:
+        return self.name
+
     def _terminate(self):
         if self.fail:
             raise RuntimeError("gone")
@@ -343,6 +427,72 @@ def test_stop_actors_honors_each_actors_own_budget(monkeypatch) -> None:
     clock.log.clear()
     graceful_exit.stop_actors([short, plain])
     assert clock.log == [("kill", "short", 5.0), ("kill", "plain", 5.0)]
+
+
+class Watcher:
+    """A watch on an actor's process that ends at ``exits_after`` with ``outcome``."""
+
+    def __init__(self, exits_after: float, outcome: str) -> None:
+        self.exits_after, self.outcome = exits_after, outcome
+
+
+def test_stop_actors_waits_for_the_process_not_rays_reply(monkeypatch, caplog) -> None:
+    clock = Clock()
+    monkeypatch.setattr(graceful_exit.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(graceful_exit.ray, "wait", clock.wait)
+    monkeypatch.setattr(graceful_exit.ray, "kill", clock.kill)
+    monkeypatch.setattr(graceful_exit.ray, "get", lambda ref: ref.outcome)
+    # Ray replies to every exit request at once; the processes end later.
+    traced = Actor(clock, "traced", exits_after=0.05)
+    stuck = Actor(clock, "stuck", exits_after=0.05)
+    unlocated = Actor(clock, "unlocated", exits_after=0.05)
+    ends = {
+        "traced": (3.0, graceful_exit.EXITED),
+        "stuck": (2.0, graceful_exit.KILLED),  # still exiting at its 2 s budget
+    }
+    monkeypatch.setattr(
+        graceful_exit,
+        "_locate",
+        lambda actors: {
+            i: (a.name, 0, "t") for i, a in enumerate(actors) if a.name in ends
+        },
+    )
+    monkeypatch.setattr(
+        graceful_exit, "_watch", lambda place, timeout_s: Watcher(*ends[place[0]])
+    )
+    with caplog.at_level(logging.WARNING, logger=graceful_exit.__name__):
+        graceful_exit.stop_actors([traced, stuck, unlocated], [30.0, 2.0, 30.0])
+    assert clock.log == [
+        ("terminate", "traced", 0.0),
+        ("terminate", "stuck", 0.0),
+        ("terminate", "unlocated", 0.0),
+        ("kill", "traced", 3.0),
+        ("kill", "stuck", 3.0),
+        ("kill", "unlocated", 3.0),
+    ]
+    assert "stuck was still exiting" in caplog.text and "traced" not in caplog.text
+
+
+def test_a_process_is_waited_for_and_killed_at_its_deadline() -> None:
+    quick = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.3)"])
+    slow = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        identity = graceful_exit.process_identity(quick.pid)
+        assert identity is not None
+        started = time.monotonic()
+        outcome = graceful_exit.wait_until_gone(quick.pid, identity, 10.0)
+        assert outcome == graceful_exit.EXITED and time.monotonic() - started < 5.0
+        # A different start time means the PID now belongs to another process.
+        assert graceful_exit.wait_until_gone(slow.pid, "0", 0.0) == graceful_exit.EXITED
+        assert slow.poll() is None
+        identity = graceful_exit.process_identity(slow.pid)
+        outcome = graceful_exit.wait_until_gone(slow.pid, identity, 0.2)
+        assert outcome == graceful_exit.KILLED and slow.wait(timeout=5) == -9
+    finally:
+        for process in (quick, slow):
+            if process.poll() is None:
+                process.kill()
+            process.wait()
 
 
 class Hook:
