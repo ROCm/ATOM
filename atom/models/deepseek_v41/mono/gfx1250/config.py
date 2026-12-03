@@ -29,10 +29,13 @@ _PCI = Path("/sys/bus/pci/devices")
 
 def _compute_partition(props, pci_root=_PCI) -> str | None:
     """The compute partition the GPU's driver reports ("SPX" = the whole GPU one device), or None when it does not
-    say (no sysfs entry: a container without the PCI tree, or a driver without partitions)."""
+    say (no sysfs entry: a container without the PCI tree, or a driver without partitions).
+    """
     try:
         bdf = f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}.0"
-        return (Path(pci_root) / bdf / "current_compute_partition").read_text().strip() or None
+        return (
+            Path(pci_root) / bdf / "current_compute_partition"
+        ).read_text().strip() or None
     except (AttributeError, OSError, ValueError, TypeError):
         return None
 
@@ -40,7 +43,8 @@ def _compute_partition(props, pci_root=_PCI) -> str | None:
 def resident_ctas(props) -> int:
     """How many of the step's CTAs the device can hold at once: the launch is ``CTAS`` CTAs in clusters of ``CL``, one
     CTA's dynamic LDS is at least ``RKEEP`` (the residual streams kept between the fronts: ``step.build`` adds the stage
-    scratch on top, so this count is an upper bound), and every handoff waits for all ``CTAS`` of them."""
+    scratch on top, so this count is an upper bound), and every handoff waits for all ``CTAS`` of them.
+    """
     lds = int(getattr(props, "shared_memory_per_multiprocessor", 0) or 0)
     # (an LDS figure below one CTA's, or none: the runtime's per-block default or no answer, not the CU's size -- the step
     # was laid out for one CTA a CU and launches with the CU's whole LDS, so that is what is assumed then)
