@@ -257,10 +257,35 @@ class DeepSpeedTrainer:
         if not client_state:
             return
         self.global_step = int(client_state.get("global_step", 0))
-        rank_states = client_state.get("rank_states", [])
-        if self.rank >= len(rank_states):
+        if (
+            "world_size" in client_state
+            and int(client_state["world_size"]) != self.world_size
+        ):
+            raise RuntimeError(
+                "DeepSpeed checkpoint was saved with world size "
+                f"{int(client_state['world_size'])}, but the current world size "
+                f"is {self.world_size}. Elastic world-size resume is not supported."
+            )
+        rank_states = client_state.get("rank_states")
+        if not rank_states:
             return
-        rank_state = rank_states[self.rank]
+        saved_world_size = int(client_state.get("world_size", len(rank_states)))
+        if saved_world_size != self.world_size:
+            raise RuntimeError(
+                "DeepSpeed checkpoint was saved with world size "
+                f"{saved_world_size}, but the current world size is {self.world_size}. "
+                "Elastic world-size resume is not supported."
+            )
+        if isinstance(rank_states, dict):
+            rank_state = rank_states.get(self.rank, rank_states.get(str(self.rank)))
+        else:
+            rank_state = (
+                rank_states[self.rank] if self.rank < len(rank_states) else None
+            )
+        if rank_state is None:
+            raise RuntimeError(
+                f"DeepSpeed checkpoint has no state for global rank {self.rank}"
+            )
         self._resume_generator_state = rank_state.get("generator_state")
         self._resume_batches_in_epoch = int(rank_state.get("batches_in_epoch", 0))
         if self.manager is not None and rank_state.get("scaling_manager"):
@@ -673,13 +698,15 @@ class DeepSpeedTrainer:
                 self.manager.state_dict() if self.manager is not None else None
             ),
         }
-        rank_states = [None] * self.world_size
-        dist.all_gather_object(rank_states, local_state)
+        gathered_states = [None] * self.world_size
+        dist.all_gather_object(gathered_states, local_state)
+        rank_states = dict(enumerate(gathered_states))
         self.engine.save_checkpoint(
             self.args.save_dir,
             tag=f"global_step{self.global_step}",
             client_state={
                 "global_step": self.global_step,
+                "world_size": self.world_size,
                 "rank_states": rank_states,
             },
         )

@@ -473,6 +473,11 @@ def _patch_linear_layers(
             module._quant_enabled = True
             module._quant_tensor_id = tensor_id
             module._quant_scaling_type = scaling_type
+            # A shared descriptor represents one physical quantization of the
+            # common Q/K/V or gate/up input. The producer owns its tensor ID
+            # and scaling state; consumers reuse that payload rather than
+            # creating duplicate per-projection history. Delayed scaling is
+            # intentionally excluded because it requires independent history.
             if _os.environ.get(
                 "LUMEN_SHARED_INPUT_QUANT", "0"
             ) == "1" and scaling_type in ("dynamic", "blockwise2d"):

@@ -347,7 +347,8 @@ ZERO_STAGE=2 PRECISION=fp8 FP8_SCALING=dynamic \
 ```
 
 Parameter and optimizer offload, DeepSpeed-native FP8, and FP8 ZeRO-3 are
-rejected before model mutation.
+rejected before model mutation. Checkpoint resume requires the same world size
+as the original run; elastic world-size resume is not supported.
 
 ### Model config
 

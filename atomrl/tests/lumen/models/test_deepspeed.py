@@ -4,6 +4,7 @@
 
 """CPU contracts for the optional DeepSpeed integration."""
 
+import argparse
 import os
 import shutil
 import sys
@@ -47,6 +48,22 @@ def test_validate_accepts_supported_zero_stages(stage):
         ),
         _ds_config(stage),
     )
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {},
+        {"zero_optimization": {}},
+        {"zero_optimization": {"stage": 0}},
+        {"zero_optimization": {"stage": 4}},
+    ],
+)
+def test_get_zero_stage_rejects_missing_or_unsupported_stage(config):
+    from atomrl.lumen.models.deepspeed import get_zero_stage
+
+    with pytest.raises(ValueError, match="ZeRO stages 1, 2, and 3"):
+        get_zero_stage(config)
 
 
 @pytest.mark.parametrize("stage", [0, 4])
@@ -113,24 +130,32 @@ def test_model_provider_uses_zero_init_for_stage3():
     from atomrl.lumen.models.deepspeed import make_lumen_deepspeed_model_provider
 
     entered = []
+    active = []
 
     class ZeroInit:
         def __init__(self, **kwargs):
             entered.append(kwargs)
 
         def __enter__(self):
+            active.append(True)
             return self
 
         def __exit__(self, *args):
+            active.pop()
             return False
 
     fake_deepspeed = types.ModuleType("deepspeed")
     fake_deepspeed.zero = SimpleNamespace(Init=ZeroInit)
     model = nn.Linear(4, 4)
     config = LumenConfig(scaling="none")
+
+    def enable(candidate, **kwargs):
+        assert active, "model patching must remain inside deepspeed.zero.Init"
+        return None, candidate
+
     with (
         patch.dict(sys.modules, {"deepspeed": fake_deepspeed}),
-        patch.object(config, "enable", return_value=(None, model)),
+        patch.object(config, "enable", side_effect=enable),
     ):
         provider = make_lumen_deepspeed_model_provider(
             lambda: model,
@@ -141,6 +166,26 @@ def test_model_provider_uses_zero_init_for_stage3():
 
     assert prepared is model
     assert entered[0]["config_dict_or_path"]["zero_optimization"]["stage"] == 3
+
+
+def test_common_deepspeed_args_own_runtime_options():
+    from atomrl.lumen.models.deepspeed import add_common_deepspeed_args
+
+    parser = argparse.ArgumentParser()
+    add_common_deepspeed_args(parser)
+    args = parser.parse_args(
+        [
+            "--eval-interval",
+            "7",
+            "--lr-warmup-steps",
+            "3",
+            "--no-gradient-checkpointing",
+        ]
+    )
+
+    assert args.eval_interval == 7
+    assert args.lr_warmup_steps == 3
+    assert args.gradient_checkpointing is False
 
 
 def test_zero3_pretrained_provider_avoids_nested_zero_init():
@@ -176,6 +221,41 @@ def test_zero3_pretrained_provider_avoids_nested_zero_init():
 
     assert prepared is model
     assert entered == []
+
+
+def test_model_provider_defers_dp_group_selection_to_deepspeed():
+    from atomrl.lumen.models.deepspeed import make_lumen_deepspeed_model_provider
+
+    model = nn.Linear(4, 4)
+    config = LumenConfig(scaling="dynamic", reduce_amax=True)
+    observed = []
+    world_group = object()
+
+    def enable(candidate, *, dp_group, **kwargs):
+        observed.append(dp_group)
+        manager = SimpleNamespace(config=config, _dp_group=dp_group)
+        return manager, candidate
+
+    with (
+        patch.object(config, "enable", side_effect=enable),
+        patch(
+            "atomrl.lumen.models.deepspeed.dist.is_initialized",
+            return_value=True,
+        ),
+        patch(
+            "atomrl.lumen.models.deepspeed.dist.group",
+            SimpleNamespace(WORLD=world_group),
+        ),
+    ):
+        provider = make_lumen_deepspeed_model_provider(
+            lambda: model,
+            config,
+            _ds_config(2),
+        )
+        manager, _ = provider()
+
+    assert observed == [None]
+    assert manager._dp_group is None
 
 
 def test_build_config_calculates_global_batch_and_bf16():
@@ -226,6 +306,24 @@ def test_initialize_passes_optimizer_scheduler_and_registers_hooks():
     assert initialize.call_args.kwargs["optimizer"] is optimizer
     assert initialize.call_args.kwargs["lr_scheduler"] is scheduler
     manager.register_fp8_optimizer_hook.assert_called_once_with(optimizer)
+
+
+def test_quant_hooks_reject_missing_dp_group_for_distributed_amax():
+    from atomrl.lumen.models.deepspeed import register_deepspeed_quant_hooks
+
+    manager = MagicMock()
+    manager.config.reduce_amax = True
+    manager._dp_group = None
+    engine = SimpleNamespace(
+        data_parallel_group=None,
+        optimizer=SimpleNamespace(dp_process_group=None),
+    )
+    with (
+        patch("atomrl.lumen.models.deepspeed.dist.is_initialized", return_value=True),
+        patch("atomrl.lumen.models.deepspeed.dist.get_world_size", return_value=2),
+        pytest.raises(RuntimeError, match="data-parallel process group"),
+    ):
+        register_deepspeed_quant_hooks(engine, manager)
 
 
 def test_hf_mlp_patch_preserves_parameters_and_matches_reference():
@@ -508,9 +606,54 @@ def test_checkpoint_client_state_includes_scaling_and_data_position(tmp_path):
 
     client_state = trainer.engine.save_checkpoint.call_args.kwargs["client_state"]
     assert client_state["global_step"] == 7
+    assert client_state["world_size"] == 1
     rank_state = client_state["rank_states"][0]
     assert rank_state["batches_in_epoch"] == 3
     assert rank_state["scaling_manager"]["amax_history"]["x"] == [1.0]
+
+
+def test_checkpoint_restore_rejects_world_size_change():
+    from atomrl.lumen.models.llama2.deepspeed.pretrain import DeepSpeedTrainer
+
+    trainer = DeepSpeedTrainer.__new__(DeepSpeedTrainer)
+    trainer.args = SimpleNamespace(resume_from_checkpoint="/checkpoint")
+    trainer.world_size = 2
+    trainer.rank = 0
+    trainer.manager = None
+    trainer.engine = MagicMock()
+    trainer.engine.load_checkpoint.return_value = (
+        "/checkpoint/global_step7",
+        {
+            "global_step": 7,
+            "world_size": 4,
+            "rank_states": {0: {}},
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="world size 4.*world size is 2"):
+        trainer._restore_checkpoint()
+
+
+def test_checkpoint_restore_checks_world_size_before_empty_rank_state():
+    from atomrl.lumen.models.llama2.deepspeed.pretrain import DeepSpeedTrainer
+
+    trainer = DeepSpeedTrainer.__new__(DeepSpeedTrainer)
+    trainer.args = SimpleNamespace(resume_from_checkpoint="/checkpoint")
+    trainer.world_size = 2
+    trainer.rank = 0
+    trainer.manager = None
+    trainer.engine = MagicMock()
+    trainer.engine.load_checkpoint.return_value = (
+        "/checkpoint/global_step7",
+        {
+            "global_step": 7,
+            "world_size": 4,
+            "rank_states": {},
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="world size 4.*world size is 2"):
+        trainer._restore_checkpoint()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="ROCm GPU required")
@@ -556,8 +699,8 @@ def test_real_deepspeed_bf16_smoke(monkeypatch):
 
 
 @pytest.mark.skipif(
-    os.environ.get("ATOMRL_DEEPSPEED_FP8_SMOKE") != "1",
-    reason="explicit DeepSpeed FP8 smoke opt-in required",
+    not torch.cuda.is_available(),
+    reason="ROCm GPU required",
 )
 def test_real_deepspeed_zero2_fp8_smoke(monkeypatch):
     deepspeed = pytest.importorskip("deepspeed")
@@ -675,12 +818,17 @@ def test_real_world2_checkpoint_resume_and_dp_amax():
     assert manager.amax_history["smoke"][-1] == float(world_size)
 
     local_state = {"scaling_manager": manager.state_dict()}
-    rank_states = [None] * world_size
-    torch.distributed.all_gather_object(rank_states, local_state)
+    gathered_states = [None] * world_size
+    torch.distributed.all_gather_object(gathered_states, local_state)
+    rank_states = dict(enumerate(gathered_states))
     engine.save_checkpoint(
         checkpoint_dir,
         tag="global_step1",
-        client_state={"global_step": 1, "rank_states": rank_states},
+        client_state={
+            "global_step": 1,
+            "world_size": world_size,
+            "rank_states": rank_states,
+        },
     )
     torch.distributed.barrier()
 

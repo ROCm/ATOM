@@ -2,6 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
+import importlib
+
 import pytest
 import torch
 
@@ -105,6 +107,50 @@ class TestLayoutAdapters:
         x = torch.randn(2, 4, 16, 64)
         assert _bhsd_to_sbhd(x).is_contiguous()
         assert _sbhd_to_bhsd(_bhsd_to_sbhd(x)).is_contiguous()
+
+    def test_batch_specific_qk_is_vectorized_without_aiter_dispatch(self, monkeypatch):
+        rope = importlib.import_module("atomrl.lumen.ops.rope")
+
+        q = torch.randn(3, 4, 8, 16, requires_grad=True)
+        k = torch.randn(3, 2, 8, 16, requires_grad=True)
+        cos_half, sin_half = _make_cos_sin(8, 16)
+        cos_half = torch.stack((cos_half, cos_half * 0.9, cos_half * 0.8))
+        sin_half = torch.stack((sin_half, sin_half * 0.9, sin_half * 0.8))
+        cos = torch.cat((cos_half, cos_half), dim=-1)
+        sin = torch.cat((sin_half, sin_half), dim=-1)
+
+        monkeypatch.setattr(
+            rope._RoPEAutograd,
+            "apply",
+            lambda *args: (_ for _ in ()).throw(
+                AssertionError("batch-specific RoPE must not dispatch per batch")
+            ),
+        )
+        q_out, k_out = rope.apply_rotary_qk_autograd(q, k, cos, sin)
+
+        q_ref = torch.cat(
+            (
+                q[..., :8] * cos_half[:, None] - q[..., 8:] * sin_half[:, None],
+                q[..., 8:] * cos_half[:, None] + q[..., :8] * sin_half[:, None],
+            ),
+            dim=-1,
+        )
+        k_ref = torch.cat(
+            (
+                k[..., :8] * cos_half[:, None] - k[..., 8:] * sin_half[:, None],
+                k[..., 8:] * cos_half[:, None] + k[..., :8] * sin_half[:, None],
+            ),
+            dim=-1,
+        )
+        torch.testing.assert_close(q_out, q_ref)
+        torch.testing.assert_close(k_out, k_ref)
+        (q_out.sum() + k_out.sum()).backward()
+        assert q.grad is not None and k.grad is not None
+
+        q_bf16, k_bf16 = q.detach().bfloat16(), k.detach().bfloat16()
+        q_bf16_out, k_bf16_out = rope.apply_rotary_qk_autograd(q_bf16, k_bf16, cos, sin)
+        assert q_bf16_out.dtype == torch.bfloat16
+        assert k_bf16_out.dtype == torch.bfloat16
 
 
 # ── Numerical correctness tests (require CUDA + AITER) ─────────────────────

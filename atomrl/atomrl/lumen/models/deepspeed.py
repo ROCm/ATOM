@@ -21,10 +21,7 @@ import torch.distributed as dist
 from torch import nn
 
 from atomrl.lumen.config import LumenConfig
-from atomrl.lumen.models.training_contract import (
-    add_fsdp_fp8_contract_args,
-    add_fsdp_runtime_contract_args,
-)
+from atomrl.lumen.models.training_contract import add_fsdp_fp8_contract_args
 
 __all__ = [
     "add_common_deepspeed_args",
@@ -58,13 +55,19 @@ def _as_dict(config: Any) -> Mapping[str, Any]:
 
 
 def get_zero_stage(deepspeed_config: Mapping[str, Any]) -> int:
-    """Return the configured ZeRO stage, or zero when it is absent."""
+    """Return a validated ZeRO stage."""
     zero = _as_dict(deepspeed_config).get("zero_optimization", {})
     if isinstance(zero, int):
-        return int(zero)
-    if not isinstance(zero, Mapping):
-        raise TypeError("DeepSpeed 'zero_optimization' must be an int or mapping")
-    return int(zero.get("stage", 0))
+        stage = int(zero)
+    else:
+        if not isinstance(zero, Mapping):
+            raise TypeError("DeepSpeed 'zero_optimization' must be an int or mapping")
+        stage = int(zero.get("stage", 0))
+    if stage not in (1, 2, 3):
+        raise ValueError(
+            f"Lumen DeepSpeed supports ZeRO stages 1, 2, and 3; got stage {stage}."
+        )
+    return stage
 
 
 def _offload_enabled(zero: Mapping[str, Any], key: str) -> bool:
@@ -83,10 +86,6 @@ def validate_deepspeed_quant_config(
     """Fail before model mutation when a DeepSpeed combination is unsupported."""
     ds_config = _as_dict(deepspeed_config)
     stage = get_zero_stage(ds_config)
-    if stage not in (1, 2, 3):
-        raise ValueError(
-            f"Lumen DeepSpeed supports ZeRO stages 1, 2, and 3; got stage {stage}."
-        )
 
     zero = ds_config.get("zero_optimization", {})
     zero = zero if isinstance(zero, Mapping) else {}
@@ -222,16 +221,16 @@ def make_lumen_deepspeed_model_provider(
             build_context = nullcontext()
         with build_context:
             model = model_builder(*args, **kwargs)
-        dp_group = (
-            dist.group.WORLD if config.reduce_amax and dist.is_initialized() else None
-        )
-        return prepare_deepspeed_model(
-            model,
-            config,
-            deepspeed_config,
-            dp_group=dp_group,
-            backend=backend,
-        )
+            return prepare_deepspeed_model(
+                model,
+                config,
+                deepspeed_config,
+                # DeepSpeed establishes the authoritative data-parallel group
+                # during initialize(); register_deepspeed_quant_hooks wires it
+                # before the first training forward.
+                dp_group=None,
+                backend=backend,
+            )
 
     return model_provider
 
@@ -249,8 +248,18 @@ def register_deepspeed_quant_hooks(
     group = getattr(engine, "data_parallel_group", None)
     if group is None:
         group = getattr(getattr(engine, "optimizer", None), "dp_process_group", None)
-    if group is not None and manager.config.reduce_amax:
-        manager.set_dp_group(group)
+    if manager.config.reduce_amax:
+        if group is not None:
+            manager.set_dp_group(group)
+        elif (
+            getattr(manager, "_dp_group", None) is None
+            and dist.is_initialized()
+            and dist.get_world_size() > 1
+        ):
+            raise RuntimeError(
+                "DeepSpeed did not expose a data-parallel process group for "
+                "distributed amax reduction"
+            )
 
     if enable_fp8_weight_cache:
         manager.enable_fp8_params(engine.module)
@@ -340,7 +349,20 @@ def add_common_deepspeed_args(parser):
     training.add_argument("--save-dir", type=str, default="./checkpoints")
     training.add_argument("--seed", type=int, default=1234)
     training.add_argument("--num-workers", type=int, default=2)
-    add_fsdp_runtime_contract_args(training)
+    training.add_argument("--lr-warmup-steps", type=int, default=0)
+    training.add_argument("--eval-interval", type=int, default=0)
+    training.add_argument(
+        "--gradient-checkpointing",
+        action="store_true",
+        default=True,
+        help="Enable gradient checkpointing / activation recomputation.",
+    )
+    training.add_argument(
+        "--no-gradient-checkpointing",
+        dest="gradient_checkpointing",
+        action="store_false",
+        help="Disable gradient checkpointing / activation recomputation.",
+    )
 
     deepspeed_group = parser.add_argument_group("deepspeed")
     deepspeed_group.add_argument("--zero-stage", type=int, choices=[1, 2, 3], default=2)

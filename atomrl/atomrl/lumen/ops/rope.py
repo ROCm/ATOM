@@ -201,6 +201,25 @@ class _RoPEAutograd(torch.autograd.Function):
         return gx, None, None
 
 
+def _apply_batch_specific_rope(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> torch.Tensor:
+    """Apply NeoX RoPE with one frequency table per batch element."""
+    half = x.shape[-1] // 2
+    x_first, x_second = x[..., :half], x[..., half:]
+    cos_half = cos[..., :half].to(dtype=x.dtype).unsqueeze(1)
+    sin_half = sin[..., :half].to(dtype=x.dtype).unsqueeze(1)
+    return torch.cat(
+        (
+            x_first * cos_half - x_second * sin_half,
+            x_second * cos_half + x_first * sin_half,
+        ),
+        dim=-1,
+    )
+
+
 def apply_rotary_qk_autograd(q, k, cos, sin):
     """Autograd-aware fused RoPE for Q and K, HF-compatible signature.
 
@@ -223,18 +242,10 @@ def apply_rotary_qk_autograd(q, k, cos, sin):
             raise ValueError(
                 "Batch-specific RoPE frequencies must match the Q/K batch size"
             )
-        q_parts = []
-        k_parts = []
-        for batch_idx in range(q.shape[0]):
-            cos4 = cos[batch_idx].unsqueeze(1).unsqueeze(1)
-            sin4 = sin[batch_idx].unsqueeze(1).unsqueeze(1)
-            q_parts.append(
-                _RoPEAutograd.apply(q[batch_idx : batch_idx + 1], cos4, sin4)
-            )
-            k_parts.append(
-                _RoPEAutograd.apply(k[batch_idx : batch_idx + 1], cos4, sin4)
-            )
-        return torch.cat(q_parts, dim=0), torch.cat(k_parts, dim=0)
+        return (
+            _apply_batch_specific_rope(q, cos, sin),
+            _apply_batch_specific_rope(k, cos, sin),
+        )
     if cos.dim() != 2 or sin.dim() != 2:
         raise ValueError("RoPE cos/sin must have shape [S,D] or [B,S,D]")
     cos4 = cos.unsqueeze(1).unsqueeze(1)  # [S, 1, 1, D]
