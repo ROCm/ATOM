@@ -462,8 +462,12 @@ impl SessionAffinityPolicy {
         let Some(selected) = selected else {
             return (None, decision);
         };
-        self.table
-            .bind(key, WorkerIdentity::from_worker(&workers[selected]), now, result);
+        self.table.bind(
+            key,
+            WorkerIdentity::from_worker(&workers[selected]),
+            now,
+            result,
+        );
         if result == AFFINITY_NEW {
             self.enforce_capacity(now, key);
         }

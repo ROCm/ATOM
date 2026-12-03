@@ -59,6 +59,8 @@ class DSparkProposer(Drafter):
     #: The block pass with the greedy head, declared beside ``block`` only
     #: when lossless sampling arms without DP; see `_declare_draft_graphs`.
     block_greedy: DraftGraph | None = None
+    # The block builds its own attention metadata (`_build_paged_block_metadata`).
+    reads_dense_decode_metadata = False
 
     def __init__(self, atom_config, device: torch.device, runner):
         super().__init__(atom_config, device, runner)
