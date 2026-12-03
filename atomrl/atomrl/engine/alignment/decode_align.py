@@ -349,8 +349,13 @@ def _finish_step():
 def _to_device(parts, dtype, device):
     """Upload host lists as one pinned buffer; return a device view per part.
 
-    The caching host allocator keeps a pinned block until its copy has run,
-    so the copy is asynchronous and the host does not wait for the GPU queue.
+    The caching host allocator records the copy's stream on the pinned block
+    and hands it out again only after the copy has run, so ``host`` may be
+    dropped on return, the copy is asynchronous and the host does not wait for
+    the GPU queue. ``.pin_memory().to(device, non_blocking=True)`` relies on the
+    same behavior wherever it is used. A GPU test in
+    ``test_train_infer_consistency.py`` holds the stream busy and reuses pinned
+    blocks of the same size to check it.
     """
     flat = [x for part in parts if part is not None for x in part]
     if not flat:
@@ -947,6 +952,10 @@ def _rope_without_cache(impl, q, k, v, position, fwd_ctx):
     if rope is None:
         q, k = impl.rotary_emb(position, q, k)
     impl._atomrl_rope = rope
+    # Read by ATOM's prefix-cache gather (atom/model_ops/attention_mha.py,
+    # ``use_shuffle = getattr(self, "_cache_format", "SHUFFLE") == "SHUFFLE"``):
+    # it must say which layout this branch wrote, as ATOM's own rope-cache
+    # branches do. The default there is SHUFFLE, wrong for the NHD case.
     impl._cache_format = "SHUFFLE" if asm_layout else "NHD"
     return q, k, v, layer.k_cache, layer.v_cache, layer.k_scale, layer.v_scale
 

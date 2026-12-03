@@ -194,12 +194,19 @@ def _gemm(a_q, a_s, b, b_s):
     """Y[M, N] = A[M, K] @ B[N, K]^T with 1x128 A scales and 128x128 B scales."""
     import aiter
 
-    a_s_t = a_s.t().contiguous().view(*a_s.shape)
+    # The kernels read the (M, K // 128) activation scale from a K-major buffer:
+    # the memory of the transposed scale, presented under the logical shape.
+    # This is intentionally not a reshape of the same matrix; aiter's own tests
+    # build the activation scale of these bpreshuffle kernels the same way
+    # (op_tests/test_gemm_a8w8_blockscale_bpreshuffle_out.py:
+    # ``(...).t().contiguous().view(m, -1)``). For a per-token scale of shape
+    # (M, 1) it is the identity.
+    a_s_kmajor = a_s.t().contiguous().view(*a_s.shape)
     m, n, k = a_q.shape[0], b.shape[0], a_q.shape[1]
     config = _bpreshuffle_config(m, n, k)
     if config is None:
         return aiter.gemm_a8w8_blockscale_bpreshuffle(
-            a_q, b, a_s_t, b_s, torch.bfloat16
+            a_q, b, a_s_kmajor, b_s, torch.bfloat16
         )
     from aiter.ops import gemm_op_a8w8 as ops
 
@@ -207,14 +214,14 @@ def _gemm(a_q, a_s, b, b_s):
     lib, name = config["libtype"], str(config["kernelName"])
     if lib == "cktile":
         return ops.gemm_a8w8_blockscale_bpreshuffle_cktile(
-            a_q, b, a_s_t, b_s, y, kernelName=name
+            a_q, b, a_s_kmajor, b_s, y, kernelName=name
         )
     if lib == "ck":
         return ops.gemm_a8w8_blockscale_bpreshuffle_ck(
-            a_q, b, a_s_t, b_s, y, kernelName=name
+            a_q, b, a_s_kmajor, b_s, y, kernelName=name
         )
     return ops.gemm_a8w8_blockscale_bpreshuffle_asm(
-        a_q, b, y, a_s_t, b_s, splitK=int(config["splitK"]), kernelName=name
+        a_q, b, y, a_s_kmajor, b_s, splitK=int(config["splitK"]), kernelName=name
     )
 
 
