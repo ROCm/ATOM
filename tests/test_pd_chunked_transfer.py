@@ -275,6 +275,9 @@ def consumer(expected=2):
     c._landing_spec = None
     # Drive the real receive queue by hand; CPU tests have no GPU worker.
     c._write_queue = []
+    c._write_fences = []
+    # No event fence: the device-synchronize fallback, on a GPU host too.
+    c._record_write_fence = lambda: None
     c._write_cv = threading.Condition()
     c._write_closed = False
     c._write_thread = object()

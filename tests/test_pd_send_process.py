@@ -61,6 +61,9 @@ def harness_connector_module(monkeypatch):
     monkeypatch.setitem(sys.modules, mc.__name__, mc)
     monkeypatch.setattr(package, "mooncake_connector", mc, raising=False)
     monkeypatch.delenv("ATOM_PD_SEND_PROCESS", raising=False)
+    # Early handoff is on by default and the send process refuses it; a send
+    # process deployment sets ATOM_PD_EARLY_HANDOFF=0, as these tests do.
+    monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "0")
 
 
 @pytest.fixture
