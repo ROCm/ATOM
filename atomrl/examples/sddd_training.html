@@ -3,7 +3,7 @@
   <head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
-<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="Asynchronous Training" href="../advance/async_training.html"><link rel="prev" title="FlowGRPO on Qwen-Image" href="flowgrpo_training.html">
+<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="SFT" href="sft/index.html"><link rel="prev" title="FlowGRPO on Qwen-Image" href="flowgrpo_training.html">
         <link rel="prefetch" href="../_static/amd_logo_black.png" as="image">
         <link rel="prefetch" href="../_static/amd_logo_white.png" as="image">
 
@@ -260,6 +260,15 @@
 <li class="toctree-l1"><a class="reference internal" href="fp8_training.html">FP8 Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="flowgrpo_training.html">FlowGRPO on Qwen-Image</a></li>
 <li class="toctree-l1 current current-page"><a class="current reference internal" href="#">SDDD Training</a></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="sft/index.html">SFT</a><input aria-label="Toggle navigation of SFT" class="toctree-checkbox" id="toctree-checkbox-1" name="toctree-checkbox-1" role="switch" type="checkbox"/><label for="toctree-checkbox-1"><span class="icon"><svg><use href="#svg-arrow-right"></use></svg></span></label><ul>
+<li class="toctree-l2"><a class="reference internal" href="sft/runbook.html">Runbook</a></li>
+<li class="toctree-l2"><a class="reference internal" href="sft/llama2_sft.html">Llama 2 SFT</a></li>
+<li class="toctree-l2"><a class="reference internal" href="sft/llama31_pretrain.html">Llama 3.1 Pretraining</a></li>
+<li class="toctree-l2"><a class="reference internal" href="sft/qwen3.html">Qwen3</a></li>
+<li class="toctree-l2"><a class="reference internal" href="sft/dsv4.html">DeepSeek-V4</a></li>
+<li class="toctree-l2"><a class="reference internal" href="sft/veomni.html">Diffusion Models on VeOmni</a></li>
+</ul>
+</li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Guides</span></p>
 <ul>
@@ -270,51 +279,6 @@
 <li class="toctree-l1"><a class="reference internal" href="../advance/distributed.html">Distributed Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/sddd.html">Speculative Decoding Draft Distillation (SDDD)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/plugins.html">Framework Integrations</a></li>
-</ul>
-<p class="caption" role="heading"><span class="caption-text">Lumen</span></p>
-<ul>
-<li class="toctree-l1 has-children"><a class="reference internal" href="../lumen/index.html">Overview</a><input aria-label="Toggle navigation of Overview" class="toctree-checkbox" id="toctree-checkbox-1" name="toctree-checkbox-1" role="switch" type="checkbox"/><label for="toctree-checkbox-1"><span class="icon"><svg><use href="#svg-arrow-right"></use></svg></span></label><ul>
-<li class="toctree-l2"><a class="reference internal" href="../lumen/about/performance.html">Performance</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../lumen/about/model_support.html">Model Support</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../lumen/about/features.html">Features and Roadmap</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../lumen/about/backends.html">Training Backends</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../lumen/roadmap.html">Roadmap</a></li>
-</ul>
-</li>
-<li class="toctree-l1 has-children"><a class="reference internal" href="../lumen/quickstart/index.html">Get Started</a><input aria-label="Toggle navigation of Get Started" class="toctree-checkbox" id="toctree-checkbox-2" name="toctree-checkbox-2" role="switch" type="checkbox"/><label for="toctree-checkbox-2"><span class="icon"><svg><use href="#svg-arrow-right"></use></svg></span></label><ul>
-<li class="toctree-l2"><a class="reference internal" href="../lumen/quickstart/quick_start.html">Quick Start</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../lumen/quickstart/install.html">Installation and Prerequisites</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../lumen/environment/single_node.html">Run on a Single Node</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../lumen/environment/multi_node.html">Run on Multiple Nodes</a></li>
-</ul>
-</li>
-<li class="toctree-l1 has-children"><a class="reference internal" href="../lumen/examples/index.html">E2E Examples</a><input aria-label="Toggle navigation of E2E Examples" class="toctree-checkbox" id="toctree-checkbox-3" name="toctree-checkbox-3" role="switch" type="checkbox"/><label for="toctree-checkbox-3"><span class="icon"><svg><use href="#svg-arrow-right"></use></svg></span></label><ul>
-<li class="toctree-l2"><a class="reference internal" href="../lumen/examples/runbook.html">Runbook</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../lumen/examples/llama2_sft.html">Llama 2 SFT</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../lumen/examples/llama31_pretrain.html">Llama 3.1 Pretraining</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../lumen/examples/qwen3.html">Qwen3</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../lumen/examples/dsv4.html">DeepSeek-V4</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../lumen/examples/veomni.html">Diffusion Models on VeOmni</a></li>
-</ul>
-</li>
-<li class="toctree-l1 has-children"><a class="reference internal" href="../lumen/advance/index.html">Guides</a><input aria-label="Toggle navigation of Guides" class="toctree-checkbox" id="toctree-checkbox-4" name="toctree-checkbox-4" role="switch" type="checkbox"/><label for="toctree-checkbox-4"><span class="icon"><svg><use href="#svg-arrow-right"></use></svg></span></label><ul>
-<li class="toctree-l2"><a class="reference internal" href="../lumen/advance/fp8_training.html">FP8 Training</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../lumen/advance/mxfp4_training.html">MXFP4 Training</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../lumen/advance/lora.html">LoRA</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../lumen/advance/distributed.html">Distributed Training</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../lumen/advance/feature_catalog.html">Feature Catalog</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../lumen/advance/patch_registry.html">Megatron Patch Registry</a></li>
-</ul>
-</li>
-<li class="toctree-l1"><a class="reference internal" href="../lumen/containers/docker.html">Build Docker Images</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../lumen/development/testing.html">Test Lumen</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../lumen/architecture.html">Architecture</a></li>
-<li class="toctree-l1 has-children"><a class="reference internal" href="../lumen/api/index.html">API Reference</a><input aria-label="Toggle navigation of API Reference" class="toctree-checkbox" id="toctree-checkbox-5" name="toctree-checkbox-5" role="switch" type="checkbox"/><label for="toctree-checkbox-5"><span class="icon"><svg><use href="#svg-arrow-right"></use></svg></span></label><ul>
-<li class="toctree-l2"><a class="reference internal" href="../lumen/api/quantize.html">atomrl.lumen.quantize</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../lumen/api/modules.html">atomrl.lumen.modules</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../lumen/api/ops.html">atomrl.lumen.ops</a></li>
-</ul>
-</li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Containers</span></p>
 <ul>
@@ -458,12 +422,12 @@ tail<span class="w"> </span>-f<span class="w"> </span>/datasets/checkpoints/kimi
       <footer>
         
         <div class="related-pages">
-          <a class="next-page" href="../advance/async_training.html">
+          <a class="next-page" href="sft/index.html">
               <div class="page-info">
                 <div class="context">
                   <span>Next</span>
                 </div>
-                <div class="title">Asynchronous Training</div>
+                <div class="title">SFT</div>
               </div>
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
             </a>
