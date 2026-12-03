@@ -6,6 +6,7 @@ fake GitHub: which PRs an event names, which the scheduled pass picks, what it
 writes for one PR, and that it takes no action."""
 
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -84,6 +85,14 @@ class FakeGitHub:
         return {"repository": {"pullRequest": self.pr}}
 
 
+def hours_ago(hours: float) -> str:
+    """A GitHub timestamp ``hours`` before now. evaluate_pr decides on the
+    wall clock (a run older than decide.RERUN_WINDOW_S is not re-run), so a
+    fixed date would change the verdict once it ages past the window."""
+    when = datetime.now(timezone.utc) - timedelta(hours=hours)
+    return when.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def pr_node(**changes):
     node = {
         "number": 7,
@@ -91,7 +100,7 @@ def pr_node(**changes):
         "isDraft": False,
         "baseRefName": "main",
         "headRefOid": HEAD,
-        "createdAt": "2026-11-01T00:00:00Z",
+        "createdAt": hours_ago(2),
         "title": "feat: x",
         "body": "",
         "reviewDecision": "APPROVED",
@@ -114,7 +123,7 @@ def run_item(run_id, event="pull_request"):
         "event": event,
         "head_sha": HEAD,
         "head_repository": {"full_name": "ROCm/ATOM"},
-        "created_at": "2026-11-02T00:00:00Z",
+        "created_at": hours_ago(1),
         "run_attempt": 1,
         "status": "completed",
         "conclusion": "success",

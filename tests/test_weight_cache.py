@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Weight cache logic that needs no daemon: code fingerprints, the before/after
 load diff, export/import (CPU tensors stand in for device ones), the key filters, and
 daemon management with fake processes."""
@@ -607,6 +608,7 @@ def test_a_daemon_rank_loads_without_communicators_or_moe_setup(monkeypatch):
             monkeypatch.setattr(load(module), name, fake)
         for name, fake in (
             ("worker_process_name", lambda config, rank: "TP0"),
+            ("setup_weight_cache_rank_process", lambda **values: None),
             ("socket_path", lambda gpu: "/nonexistent/gpu.sock"),
             ("gpu_identity", lambda gpu: "gpu"),
             ("_DaemonLock", lambda *a, **k: None),
@@ -615,7 +617,8 @@ def test_a_daemon_rank_loads_without_communicators_or_moe_setup(monkeypatch):
             monkeypatch.setattr(daemon, name, fake)
         monkeypatch.setattr(daemon.loader, "MOE_PREPARE_FINALIZE", True)
         with pytest.raises(Stop):
-            daemon._serve_rank(0, SimpleNamespace(model="m"), None, 0, None)
+            config = SimpleNamespace(model="m", master_addr="127.0.0.1", port=8006)
+            daemon._serve_rank(0, config, None, 0, None)
         # Servers set up MoE communication themselves, on their own groups.
         assert asked == [{"device_communicators": False}]
         assert daemon.loader.MOE_PREPARE_FINALIZE is False
@@ -656,6 +659,26 @@ def test_host_tensors_keep_their_aliasing(toy_packages):
     export.apply_export(client, exp, torch.device("cpu"))
     client.absorbed[3] = -1.0
     assert client.tail.tolist() == [2.0, -1.0]
+
+
+def test_a_load_that_changes_the_environment_is_not_shared(monkeypatch):
+    """A client could replay the change only by writing its environment in the
+    middle of loading: the daemon's load is unshippable instead (the daemon
+    logs why and exits, the servers load from disk)."""
+    monkeypatch.delenv("ATOM_TEST_LOAD_SET", raising=False)
+
+    def load(model):
+        monkeypatch.setenv("ATOM_TEST_LOAD_SET", "1")  # as a lazy import may
+        return set()
+
+    with atom_without_aiter() as load_module:
+        daemon = load_module("atom.model_loader.weight_cache.daemon")
+        rec = daemon._load_and_export(None, lambda: nn.Linear(1, 1), load)
+    reason = (
+        "environment variable ATOM_TEST_LOAD_SET: changed during load, "
+        "a server cannot replay it"
+    )
+    assert rec.export["unshippable"] == [reason]
 
 
 def test_config_written_during_load_is_refused():
@@ -743,7 +766,7 @@ def test_process_state_loading_changes_travels_or_is_refused(monkeypatch):
     before = export.process_snapshot()
     mod.FLAG, Settings.LAYOUT = True, 16  # what loading decided
     mod.TABLE["b"] = 2
-    os.environ["ATOM_TEST_LOAD_SET"] = "1"
+    monkeypatch.setenv("ATOM_TEST_LOAD_SET", "1")  # a client cannot replay it
     mod.kernel = lambda: 0  # cannot be shared
     mod.registry = Holder()  # nor an object: a client may hold its own elsewhere
     mod.holder.mode = "set"  # an object's attribute: out of reach
@@ -757,18 +780,20 @@ def test_process_state_loading_changes_travels_or_is_refused(monkeypatch):
         ("global", "TABLE"),
         ("class", "Settings.LAYOUT"),
     }
-    assert exp["env"] == {"ATOM_TEST_LOAD_SET": "1"}
+    assert "environment variable ATOM_TEST_LOAD_SET: changed during load" in " ".join(
+        exp["unshippable"]
+    )
     assert any(u.startswith(f"{mod.__name__}:kernel") for u in exp["unshippable"])
     assert any(u.startswith(f"{mod.__name__}:registry") for u in exp["unshippable"])
     assert any(u.startswith(f"{mod.__name__}:holder.mode") for u in exp["unshippable"])
     # A client starts from the state before loading.
     mod.FLAG, mod.TABLE, Settings.LAYOUT = False, {"a": 1}, 1
     held = mod.TABLE  # as a module that imported the name holds it
-    del os.environ["ATOM_TEST_LOAD_SET"]
+    monkeypatch.delenv("ATOM_TEST_LOAD_SET")
     exp["storages"] = export.share_storages(exp.pop("views"))
     export.apply_process(exp, torch.device("cpu"))
     assert mod.FLAG and held == {"a": 1, "b": 2} and Settings.LAYOUT == 16
-    assert os.environ["ATOM_TEST_LOAD_SET"] == "1"
+    assert "ATOM_TEST_LOAD_SET" not in os.environ  # not replayed
 
 
 def test_module_tree_change_is_seen():
@@ -898,16 +923,37 @@ def test_process_helpers():
     assert preload._ancestors(os.getpid())[0] == os.getppid()
 
 
-def test_record_launch_saves_the_environment_from_exec(cache_dir, monkeypatch):
-    monkeypatch.setenv("ATOM_PRELOAD", "1")
-    monkeypatch.setenv("WC_TEST_SET_AT_RUNTIME", "1")  # like an import setting a var
-    preload.record_launch()
-    path = preload._launch_file()
-    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600  # holds the environment
-    with open(path) as f:
-        launch = json.load(f)
-    assert launch["argv"][0] == sys.executable and launch["cwd"] == os.getcwd()
-    assert "PATH" in launch["env"] and "WC_TEST_SET_AT_RUNTIME" not in launch["env"]
+def test_record_launch_saves_the_environment_from_exec(cache_dir, tmp_path):
+    """In a process exec'd with a known environment (not this one: how pytest
+    was exec'd decides what /proc/self/environ holds here), a variable set
+    after exec -- as an import sets one -- is not saved."""
+    code = (
+        "import json, os, stat, sys\n"
+        "from atom.model_loader.weight_cache import preload, transport\n"
+        "transport._DIR = sys.argv[1]\n"
+        "os.environ['WC_TEST_SET_AT_RUNTIME'] = '1'\n"
+        "path = preload._launch_path(preload.record_launch())\n"
+        "with open(path) as f:\n"
+        "    launch = json.load(f)\n"
+        "launch['mode'] = stat.S_IMODE(os.stat(path).st_mode)\n"
+        "print(json.dumps(launch))\n"
+    )
+    env = dict(os.environ)
+    env.pop("WC_TEST_SET_AT_RUNTIME", None)
+    env["WC_TEST_SET_AT_EXEC"] = "1"
+    run = subprocess.run(
+        [sys.executable, "-c", code, str(cache_dir)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run.returncode == 0, run.stderr
+    launch = json.loads(run.stdout.strip().splitlines()[-1])
+    assert launch["mode"] == 0o600  # holds the environment
+    assert launch["argv"][0] == sys.executable and launch["cwd"] == str(tmp_path)
+    assert launch["env"] == env
 
 
 def _saved_launch(cache_dir, tmp_path, monkeypatch, code, **env):
@@ -1253,7 +1299,7 @@ def test_a_daemon_tells_servers_what_it_holds_beside_the_weights(monkeypatch):
     def get_model(config, device, load):
         load.key = {"rank": 0}
         export = {"unshippable": [], "plan": {}, "views": dict(weights)}
-        process = {"changes": [], "env": {}, "views": {}}
+        process = {"changes": [], "views": {}}
         load.rec = SimpleNamespace(export=export, process=process, built={}, model=None)
 
     with atom_without_aiter() as load:
@@ -1357,11 +1403,11 @@ def loop(client, monkeypatch):
     payload = {
         "structure": {},
         "export": {"plan": {}, "storages": {}},
-        "process": {"changes": [], "env": {}, "storages": {}},
+        "process": {"changes": [], "storages": {}},
         "draft": {
             "structure": {},
             "export": {"plan": {}, "storages": {}},
-            "process": {"changes": [], "env": {}, "storages": {}},
+            "process": {"changes": [], "storages": {}},
             "loaded": ["mtp.0.w"],
         },
         "load_extra": 7 << 20,
