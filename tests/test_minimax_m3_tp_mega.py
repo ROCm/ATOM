@@ -1012,6 +1012,7 @@ def test_torchspecs_hook_reads_the_paired_norms_residual(mods, world):
     for name in (
         "_model_forward_accepts_capture_arg",
         "_find_decoder_layers_for_capture",
+        "_capture_layer_hidden_state",
     ):
         setattr(runner, name, getattr(runner_class, name).__get__(runner))
     assert runner_class._register_hidden_state_hooks(runner)

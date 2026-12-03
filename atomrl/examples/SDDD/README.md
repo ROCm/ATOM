@@ -34,3 +34,7 @@ bash examples/run.sh sddd-eagle3-smoke-hf              # about 1 min
 
 The Kimi K2.5 recipe, its image, data and benchmarks are in
 [Kimi_K25_SDDD_MI350_ATOM/](Kimi_K25_SDDD_MI350_ATOM/README.md).
+
+The Kimi K3 DSpark recipe (bf16 draft, ATOM teachers, N nodes of 8× MI355X) is in
+[Kimi_K3_SDDD_MI355_ATOM/](Kimi_K3_SDDD_MI355_ATOM/README.md). It is not in
+`examples.yaml`: in this tree it has been checked by unit tests only.
