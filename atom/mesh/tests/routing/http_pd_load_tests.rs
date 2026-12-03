@@ -1423,6 +1423,34 @@ async fn atom_chunked_http_error_cancels_the_pending_peer() {
     }
 }
 
+/// A chunked P error whose body stalls: D, which has already allocated KV, is
+/// dropped as soon as P's error status arrives, before P's body is read; the
+/// client then gets P's status and body.
+#[tokio::test]
+async fn atom_chunked_prefill_error_drops_decode_before_reading_the_body() {
+    let (mut p, mut d) = servers().await;
+    let task = dispatch(DispatchKind::AtomChunked, &p, &d, false);
+    p.wait_entered().await;
+    d.wait_entered().await;
+    let (response, body) = stream_response(StatusCode::SERVICE_UNAVAILABLE);
+    p.respond(response);
+    // P's body has not ended, yet D's request is already dropped.
+    d.wait_handler_dropped().await;
+    assert!(!task.is_finished());
+    body.send(Ok(Bytes::from_static(b"prefill overloaded")))
+        .unwrap();
+    drop(body);
+    let response = result(task).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        String::from_utf8_lossy(&bytes).contains("prefill overloaded"),
+        "{bytes:?}"
+    );
+    wait_load(&p.worker, 0).await;
+    assert_eq!(d.worker.load(), 0);
+}
+
 #[tokio::test]
 async fn atom_chunked_decode_admission_rejection_cancels_pending_prefill() {
     for streaming in [false, true] {

@@ -426,7 +426,6 @@ struct PrefillEnd {
     guard: WorkerLoadGuard,
 }
 
-/// Cancel prefill on dispatch errors; successful streams can detach its drain.
 /// A failed prefill leg and the client response it maps to: the one place
 /// that turns a prefill transport error or error status into a response.
 #[derive(Debug)]
@@ -473,6 +472,7 @@ impl PrefillError {
 
 /// A prefill leg running beside its decode: the spawned task and the failure
 /// it reports. A successful P reports nothing, so it never interrupts D.
+/// Cancel prefill on dispatch errors; successful streams can detach its drain.
 struct PrefillTask {
     handle: Option<tokio::task::JoinHandle<()>>,
     failed: futures_util::future::Fuse<tokio::sync::oneshot::Receiver<PrefillError>>,
@@ -2088,6 +2088,13 @@ impl PDRouter {
             Ok(req) => req,
             Err(resp) => return resp,
         };
+        enum ChunkedError {
+            /// P answered an error status; its body is read after the join, once
+            /// D (which has already allocated KV) is dropped.
+            Prefill(WorkerResponse, WorkerLoadGuard),
+            Response(Response),
+        }
+
         // Dropping the peer future on an HTTP failure cancels that request.
         // Drain P independently; D can allocate and request writes immediately.
         let results = tokio::try_join!(
@@ -2095,14 +2102,15 @@ impl PDRouter {
                 let response = self
                     .send_prefill(p, &placement, headers)
                     .await
-                    .map_err(|e| PrefillError::transport(e).into_response())?;
+                    .map_err(|e| {
+                        ChunkedError::Response(PrefillError::transport(e).into_response())
+                    })?;
                 if !response.status().is_success() {
-                    return Err(PrefillError::from_response(response).await.into_response());
+                    return Err(ChunkedError::Prefill(response, prefill_guard));
                 }
-                response
-                    .drain()
-                    .await
-                    .map_err(|e| error::bad_gateway("prefill_read_error", e.to_string()))?;
+                response.drain().await.map_err(|e| {
+                    ChunkedError::Response(error::bad_gateway("prefill_read_error", e.to_string()))
+                })?;
                 drop(prefill_guard);
                 Ok(())
             },
@@ -2110,21 +2118,30 @@ impl PDRouter {
                 let response = self
                     .send_worker(d, decode.clone(), headers)
                     .await
-                    .map_err(|e| error::bad_gateway("decode_server_error", e.to_string()))?;
+                    .map_err(|e| {
+                        ChunkedError::Response(error::bad_gateway(
+                            "decode_server_error",
+                            e.to_string(),
+                        ))
+                    })?;
                 events::RequestReceivedEvent {}.emit();
                 if !response.status().is_success() {
-                    return Err(error::create_error(
+                    return Err(ChunkedError::Response(error::create_error(
                         response.status(),
                         "decode_error",
                         "Chunked decode failed",
-                    ));
+                    )));
                 }
                 Ok(response)
             }
         );
         let res = match results {
             Ok(((), res)) => res,
-            Err(response) => return response,
+            Err(ChunkedError::Response(response)) => return response,
+            Err(ChunkedError::Prefill(response, _prefill_guard)) => {
+                // D is dropped; keep only P reserved while reading its error body.
+                return PrefillError::from_response(response).await.into_response();
+            }
         };
         self.finish_atom_decode_response(res, context, decode, decode_guard)
             .await
