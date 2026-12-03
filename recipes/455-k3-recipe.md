@@ -213,6 +213,9 @@ mostly the image's `k3_455_tp8dcp8_server.sh` environment. The P and D parts com
 #   POINT   c1024 | c512 | c192 (default c512): picks the per-point settings below
 #   D_SEQS  max-num-seqs per D DP rank (default 80 at c1024, else 64; 96 ran D out of KV at c1024, LLM-Booster #864)
 #   D_GMU   D's --gpu-memory-utilization (default 0.93)
+#   P_GMU   P's --gpu-memory-utilization (default 0.88). Every PP stage takes the scheduler's block count, and the
+#              stage holding the draft charges the most per block. The RadixArk draft adds 1.31 MB a block on P's
+#              last stage (590 KB -> 1.53 MB), so P keeps ~2.5x fewer blocks for its prefix cache (LLM-Booster #888)
 #   D_API_SERVERS  front-end processes on D0 (--api-server-count, default 4; one process saturates at c1024)
 #   P_TRANSFER_SLOTS  P's moriio "state_transfer_slots" (default 0 at c192, else 128, #632; 0 = off). At c192 the
 #              staging cost ~0.3 s of TTFT (LLM-Booster #883): a finished prefill's KDA state is copied into its
@@ -343,7 +346,7 @@ P)
     -tp 1 -pp 8 --pipeline-parallel-size-local 4 --pipeline-parallel-rank "$FIRST" \
     --pipeline-parallel-node-ips "$P0,$P1" \
     --data-parallel-master-ip "$P0" --data-parallel-master-port 29500 --data-parallel-base-port 29700 \
-    --enforce-eager --max-num-seqs 256 --gpu-memory-utilization 0.88 --attn-prefill-chunk-size 32768 \
+    --enforce-eager --max-num-seqs 256 --gpu-memory-utilization "${P_GMU:-0.88}" --attn-prefill-chunk-size 32768 \
     "${SPEC[@]}" --kv-transfer-config "$KV" ;;
 D)
   SEQS=${D_SEQS:-$([ "$POINT" = c1024 ] && echo 80 || echo 64)}
