@@ -435,6 +435,14 @@ class PolicyConfig:
     wsd_decay_ratio: float = 0.2
     wsd_decay_style: str = "cosine"
     balance_batch: bool = False  # seqlen-balanced partitioning across DP ranks
+    # Spec-distillation optimizer. Other trainers use optimizer_type.
+    optimizer: str = "adamw"
+    muon_lr: float | None = None
+    muon_momentum: float = 0.95
+    muon_nesterov: bool = True
+    muon_weight_decay: float = 0.1
+    muon_ns_steps: int = 5
+    muon_adjust_lr_fn: str | None = "match_rms_adamw"
 
 
 @dataclass
@@ -554,12 +562,50 @@ class SpecDistillConfig:
     # length instead of every world_size-th row; each micro-batch's loss
     # denominator still pools the same rows across ranks.
     balance_disagg_rows: bool = False
+    anchor_allocation: str = "per_sample"
+    pack_length: int = 32768
+    pack_epochs: int = 1
+    # Allow a smoke run to stop before completing the full epoch plan.
+    pack_step_limit: int | None = None
+    loss_denominator: str = "decay_weight"
+    ce_label: str = "dataset"
+    loss_chunk_anchors: int = 0
+    require_compiled_flex: bool = False
 
     def __post_init__(self) -> None:
         if self.sequential_mode not in {None, "streaming_disaggregated"}:
             raise ValueError(
                 f"Unsupported spec_distill.sequential_mode {self.sequential_mode!r}; "
                 "leave it unset or choose 'streaming_disaggregated'."
+            )
+        if self.anchor_allocation not in {"per_sample", "packed"}:
+            raise ValueError(
+                "spec_distill.anchor_allocation must be per_sample or packed"
+            )
+        if self.anchor_allocation == "packed" and (
+            self.draft_type != "dspark"
+            or self.sequential_mode != "streaming_disaggregated"
+            or self.balance_disagg_rows
+            or self.pack_length <= 0
+            or self.pack_epochs <= 0
+        ):
+            raise ValueError(
+                "packed anchors require streaming disaggregated DSpark, positive "
+                "pack_length and pack_epochs, and balance_disagg_rows=false"
+            )
+        if self.loss_denominator not in {"decay_weight", "count"}:
+            raise ValueError(
+                "spec_distill.loss_denominator must be decay_weight or count"
+            )
+        if self.ce_label not in {"dataset", "teacher_argmax"}:
+            raise ValueError("spec_distill.ce_label must be dataset or teacher_argmax")
+        if self.loss_chunk_anchors < 0:
+            raise ValueError("spec_distill.loss_chunk_anchors cannot be negative")
+        if self.pack_step_limit is not None and (
+            self.anchor_allocation != "packed" or self.pack_step_limit <= 0
+        ):
+            raise ValueError(
+                "pack_step_limit requires packed anchors and a positive limit"
             )
 
 
@@ -605,6 +651,8 @@ class DraftModelConfig:
 
     model_name: str = ""
     from_scratch: bool = False
+    block_causal: bool = False
+    markov_w1_init_std: float | None = None
     head_dim: int | None = None
     num_layers: int | None = None
     num_heads: int | None = None

@@ -5,6 +5,8 @@
 #
 # Adapted from TorchSpec under its MIT license:
 # https://github.com/lightseekorg/TorchSpec/blob/main/LICENSE
+# Pro packed training adapted from Lumen-RL-pro (20480977), MIT:
+# Copyright (c) 2026 ZhangDanyang-AMD
 
 """DSpark draft model for speculative decoding.
 
@@ -16,7 +18,8 @@ Architecture aligned with TorchSpec/vLLM Inferact/Kimi-K3-DSpark:
 
 Dual-source KV: draft tokens attend to both context (full-sequence target
 hidden states) and draft (self) via shared KV projections, matching TorchSpec's
-DFlashAttention architecture.  Intra-block attention is bidirectional.
+DFlashAttention architecture. Intra-block attention is bidirectional by default;
+the Pro draft opts into causal blocks and document-local context.
 
 Loss: L = ce_alpha * CE + l1_alpha * TV + conf_alpha * BCE
 Each weighted by position decay w_k = exp(-k / gamma).
@@ -35,6 +38,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint
 
 from atomrl.models.eagle3 import (
     RMSNorm,
@@ -64,8 +68,10 @@ def compilation_switched_off_by() -> str | None:
     return None
 
 
-@functools.lru_cache(maxsize=1)
-def _flex_kernel() -> tuple[Callable[..., Any], Callable[..., Tensor]] | None:
+@functools.lru_cache(maxsize=2)
+def _flex_kernel(
+    *, strict: bool = False
+) -> tuple[Callable[..., Any], Callable[..., Tensor]] | None:
     """Return ``(create_block_mask, compiled flex_attention)``, or None.
 
     None selects the dense SDPA path. Resolved on the first DSpark forward
@@ -100,7 +106,15 @@ def _flex_kernel() -> tuple[Callable[..., Any], Callable[..., Tensor]] | None:
         # the dynamo cache limit, and then permanently degrades to the eager
         # path this is meant to avoid. Automatic mode specialises once, then
         # recompiles dynamic and reuses.
-        return create_block_mask, torch.compile(flex_attention)
+        if strict:
+            # Full graph mode makes compile failures (including Dynamo
+            # recompilation limits) errors rather than an eager fallback.
+            compiled = torch.compile(flex_attention, backend="inductor", fullgraph=True)
+            if compiled is flex_attention:
+                return None
+        else:
+            compiled = torch.compile(flex_attention)
+        return create_block_mask, compiled
     except (ImportError, RuntimeError) as exc:
         # ImportError: torch too old. RuntimeError: torch.compile does not
         # support this platform or Python version.
@@ -110,6 +124,24 @@ def _flex_kernel() -> tuple[Callable[..., Any], Callable[..., Tensor]] | None:
             exc,
         )
         return None
+
+
+def require_compiled_flex_attention() -> (
+    tuple[Callable[..., Any], Callable[..., Tensor]]
+):
+    """Resolve the strict kernel or raise; trainers can call this at startup.
+
+    Compilation of a particular shape still happens at first execution.
+    """
+    switch = compilation_switched_off_by()
+    if switch is not None:
+        raise RuntimeError(f"DSpark requires compiled flex_attention, but {switch}=1")
+    kernel = _flex_kernel(strict=True)
+    if kernel is None:
+        raise RuntimeError(
+            "DSpark requires compiled flex_attention, but it is unavailable"
+        )
+    return kernel
 
 
 class DSparkMLAAttention(nn.Module):
@@ -276,6 +308,7 @@ class DSparkMLAAttention(nn.Module):
         attn_mask: Tensor | None = None,
         block_mask=None,
         keep_rows: Tensor | None = None,
+        flex_attention_fn: Callable[..., Tensor] | None = None,
     ) -> Tensor:
         """Dual-source KV attention (aligned with TorchSpec DFlashAttention).
 
@@ -294,6 +327,7 @@ class DSparkMLAAttention(nn.Module):
             keep_rows: [B, 1, draft_len, 1] bool, paired with block_mask. Rows of
                 dropped blocks are zeroed after attention, since block_keep_mask
                 is left out of the BlockMask to avoid empty rows.
+            flex_attention_fn: strict compiled kernel when required by the model.
         """
         B, draft_len, _ = draft_hidden.shape
 
@@ -344,7 +378,8 @@ class DSparkMLAAttention(nn.Module):
         # The dense path below stays for the no-flex case and is what the
         # equivalence test checks against.
         if block_mask is not None:
-            attn_output = _flex_kernel()[1](
+            flex_attention_fn = flex_attention_fn or _flex_kernel()[1]
+            attn_output = flex_attention_fn(
                 q_full,
                 k_full,
                 v.contiguous(),
@@ -455,6 +490,7 @@ class DSparkDecoderLayer(nn.Module):
         attn_mask: Tensor | None = None,
         block_mask=None,
         keep_rows: Tensor | None = None,
+        flex_attention_fn: Callable[..., Tensor] | None = None,
     ) -> Tensor:
         residual = draft_hidden
         draft_hidden = self.input_layernorm(draft_hidden)
@@ -466,6 +502,7 @@ class DSparkDecoderLayer(nn.Module):
             attn_mask=attn_mask,
             block_mask=block_mask,
             keep_rows=keep_rows,
+            flex_attention_fn=flex_attention_fn,
         )
         draft_hidden = residual + draft_hidden
 
@@ -483,9 +520,13 @@ class VanillaMarkov(nn.Module):
     Computes: markov_bias[i] = markov_w2(markov_w1[prev_token_id[i]])
     """
 
-    def __init__(self, vocab_size: int, rank: int) -> None:
+    def __init__(
+        self, vocab_size: int, rank: int, w1_init_std: float | None = None
+    ) -> None:
         super().__init__()
         self.markov_w1 = nn.Embedding(vocab_size, rank)
+        if w1_init_std is not None:
+            nn.init.normal_(self.markov_w1.weight, std=w1_init_std)
         self.markov_w2 = nn.Linear(rank, vocab_size, bias=False)
 
     def forward(self, prev_token_ids: Tensor) -> Tensor:
@@ -557,16 +598,31 @@ class DSparkModel(nn.Module):
         qk_nope_head_dim: int = 128,
         qk_rope_head_dim: int = 64,
         v_head_dim: int = 128,
+        block_causal: bool = False,
+        markov_w1_init_std: float | None = None,
+        loss_denominator: str = "decay_weight",
+        ce_label: str = "data",
+        loss_chunk_anchors: int = 0,
+        require_compiled_flex: bool = False,
     ) -> None:
         super().__init__()
+        if loss_denominator not in ("decay_weight", "count"):
+            raise ValueError(f"Invalid DSpark loss_denominator: {loss_denominator!r}")
+        if ce_label not in ("data", "dataset", "teacher_argmax"):
+            raise ValueError(f"Invalid DSpark ce_label: {ce_label!r}")
         self.hidden_dim = hidden_dim
         self.vocab_size = vocab_size
         self.block_size = block_size
+        self.block_causal = block_causal
         self.anchor_num = anchor_num
         self.mask_token_id = mask_token_id
         self.num_target_layers = num_target_layers
         self.markov_rank = markov_rank
         self.enable_confidence_head = enable_confidence_head
+        self.loss_denominator = loss_denominator
+        self.ce_label = "data" if ce_label == "dataset" else ce_label
+        self.loss_chunk_anchors = max(0, int(loss_chunk_anchors))
+        self.require_compiled_flex = require_compiled_flex
 
         # Fusion: concatenated aux hidden states -> hidden_dim
         self.fc = nn.Linear(hidden_dim * num_target_layers, hidden_dim, bias=False)
@@ -597,7 +653,9 @@ class DSparkModel(nn.Module):
 
         # Markov head
         if markov_rank > 0 and markov_head_type == "vanilla":
-            self.markov_head = VanillaMarkov(vocab_size, markov_rank)
+            self.markov_head = VanillaMarkov(
+                vocab_size, markov_rank, markov_w1_init_std
+            )
         else:
             self.markov_head = None
 
@@ -664,6 +722,7 @@ class DSparkModel(nn.Module):
         anchor_positions: Tensor,
         block_keep_mask: Tensor,
         ctx_len: int,
+        context_start: Tensor | None = None,
     ) -> Tensor:
         """Build boolean attention mask for dual-source KV attention.
 
@@ -671,8 +730,9 @@ class DSparkModel(nn.Module):
         Q layout:  [Draft blocks (num_anchors * block_size)]
 
         Rules (aligned with TorchSpec _create_dflash_mask_mod):
-        1. Each block sees context strictly before its anchor (kv_idx < anchor_pos)
-        2. Intra-block attention is bidirectional
+        1. Each block sees context strictly before its anchor, beginning at
+           its document's first token if context_start [B, A] is supplied
+        2. Intra-block attention is bidirectional unless block_causal is set
         3. Different blocks are invisible to each other
         4. Invalid blocks (block_keep_mask=False) see nothing
 
@@ -696,12 +756,18 @@ class DSparkModel(nn.Module):
             context_visible = is_context & (
                 kv_idx.unsqueeze(0) < anchor_pos_per_q.unsqueeze(1)
             )
+            if context_start is not None:
+                context_visible &= kv_idx.unsqueeze(0) >= context_start[
+                    b, q_block_id
+                ].unsqueeze(1)
 
             is_draft = kv_idx.unsqueeze(0) >= ctx_len
             kv_draft_offset = kv_idx.unsqueeze(0) - ctx_len
             kv_block_id = kv_draft_offset // self.block_size
             same_block = q_block_id.unsqueeze(1) == kv_block_id
             draft_visible = is_draft & same_block
+            if self.block_causal:
+                draft_visible &= kv_draft_offset <= q_idx.unsqueeze(1)
 
             block_valid = block_keep_mask[b, q_block_id].unsqueeze(1)
 
@@ -715,6 +781,9 @@ class DSparkModel(nn.Module):
         anchor_positions: Tensor,
         block_keep_mask: Tensor,
         ctx_len: int,
+        context_start: Tensor | None = None,
+        *,
+        create_block_mask: Callable[..., Any] | None = None,
     ):
         """The same visibility as _build_dual_source_mask, as a BlockMask.
 
@@ -735,25 +804,34 @@ class DSparkModel(nn.Module):
         no valid block attends to an invalid one (draft visibility is
         same-block only), so invalid rows cannot influence valid ones either way.
         """
-        kernel = _flex_kernel()
-        if kernel is None:
-            return None, None
-        create_block_mask = kernel[0]
+        if create_block_mask is None:
+            kernel = _flex_kernel()
+            if kernel is None:
+                return None, None
+            create_block_mask = kernel[0]
 
         block_size = self.block_size
+        block_causal = self.block_causal
         # Captured by the closure and lifted into the compiled kernel's inputs.
         anchors = anchor_positions
+        starts = context_start
+        B, num_anchors = anchors.shape
+        draft_len = num_anchors * block_size
 
         def mask_mod(b, h, q_idx, kv_idx):
             q_block = q_idx // block_size
-            anchor_pos = anchors[b, q_block]
+            # Some torch versions evaluate this predicate on tile padding.
+            safe_q_block = q_block.clamp(max=num_anchors - 1)
+            anchor_pos = anchors[b, safe_q_block]
             context_visible = (kv_idx < ctx_len) & (kv_idx < anchor_pos)
-            kv_block = (kv_idx - ctx_len) // block_size
-            draft_visible = (kv_idx >= ctx_len) & (q_block == kv_block)
-            return context_visible | draft_visible
-
-        B, num_anchors = anchor_positions.shape
-        draft_len = num_anchors * block_size
+            if starts is not None:
+                context_visible &= kv_idx >= starts[b, safe_q_block]
+            kv_draft_offset = kv_idx - ctx_len
+            kv_block = kv_draft_offset // block_size
+            draft_visible = (kv_draft_offset >= 0) & (q_block == kv_block)
+            if block_causal:
+                draft_visible &= kv_draft_offset <= q_idx
+            return (q_idx < draft_len) & (context_visible | draft_visible)
 
         block_mask = create_block_mask(
             mask_mod,
@@ -770,18 +848,53 @@ class DSparkModel(nn.Module):
         return block_mask, keep_rows
 
     def prepare_loss_metadata(
-        self, input_ids: Tensor, loss_mask: Tensor, decay_gamma: float
+        self,
+        input_ids: Tensor,
+        loss_mask: Tensor,
+        decay_gamma: float,
+        anchors: Tensor | None = None,
+        block_keep_mask: Tensor | None = None,
+        document_ids: Tensor | None = None,
     ) -> dict[str, Tensor]:
         """Sample anchors and build the label and loss masks for ``forward``.
 
         Needs no weights, so a caller can build every micro-batch's metadata
-        first and pool all the ``local_den`` values in one collective.
+        first and pool the ``local_den`` values in one collective for legacy
+        per-sample training. For packed training, ``document_ids`` [B, T]
+        identifies contiguous documents (negative ids mark padding); position
+        IDs restart at 0 and labels/context cannot cross document boundaries.
+        Pass paired ``anchors`` and ``block_keep_mask`` [B, A] to reuse a
+        selection without consuming RNG.
         """
-        T = input_ids.shape[1]
+        B, T = input_ids.shape
+        if T == 0:
+            raise ValueError("DSpark requires at least one input position")
         device = input_ids.device
-        num_anchors = self.anchor_num
-
-        anchors, block_keep_mask = self._sample_anchors(T, loss_mask, num_anchors)
+        if document_ids is not None:
+            if document_ids.shape != input_ids.shape:
+                raise ValueError("DSpark document_ids must match input_ids [B, T]")
+            document_ids = document_ids.to(device=device)
+        if anchors is None:
+            if block_keep_mask is not None:
+                raise ValueError("DSpark block_keep_mask requires anchors")
+            anchor_mask = (
+                loss_mask if document_ids is None else loss_mask * (document_ids >= 0)
+            )
+            anchors, block_keep_mask = self._sample_anchors(
+                T, anchor_mask, self.anchor_num
+            )
+        elif (
+            block_keep_mask is None
+            or anchors.ndim != 2
+            or anchors.shape[0] != B
+            or anchors.shape != block_keep_mask.shape
+        ):
+            raise ValueError("DSpark anchors and block_keep_mask must match [B, A]")
+        else:
+            anchors = torch.where(block_keep_mask, anchors, 0)
+        num_anchors = anchors.shape[1]
+        if num_anchors == 0:
+            raise ValueError("DSpark requires at least one anchor slot")
 
         # Labels (TorchSpec convention: slot k predicts input_ids[anchor+k+1])
         label_offsets = torch.arange(1, self.block_size + 1, device=device).view(
@@ -811,8 +924,24 @@ class DSparkModel(nn.Module):
         eval_bool = (
             block_keep_mask.unsqueeze(-1) & valid_label_mask & (target_loss_mask > 0.5)
         )
-        eval_bool = eval_bool.to(torch.int32).cumprod(dim=-1).bool()
-        eval_mask = eval_bool.float()
+        packing: dict[str, Tensor] = {}
+        if document_ids is not None:
+            positions = torch.arange(T, device=device).expand(B, -1)
+            first = torch.ones_like(document_ids, dtype=torch.bool)
+            first[:, 1:] = document_ids[:, 1:] != document_ids[:, :-1]
+            doc_start = torch.where(first, positions, 0).cummax(dim=1).values
+            context_start = doc_start.gather(1, anchors)
+            label_starts = doc_start.gather(
+                1, safe_label_indices.flatten(1)
+            ).reshape_as(safe_label_indices)
+            eval_bool &= (label_starts == context_start.unsqueeze(-1)) & (
+                document_ids.gather(1, anchors).unsqueeze(-1) >= 0
+            )
+            packing = {
+                "position_ids": positions - doc_start,
+                "context_start": context_start,
+            }
+        eval_mask = eval_bool.to(torch.int32).cumprod(dim=-1).bool().float()
 
         # Decay weights
         k_idx = torch.arange(self.block_size, device=device).view(1, 1, -1)
@@ -829,8 +958,112 @@ class DSparkModel(nn.Module):
             "target_ids": target_ids,
             "eval_mask": eval_mask,
             "decay_weight_mask": decay_weight_mask,
-            "local_den": decay_weight_mask.sum(),
+            "local_den": (
+                eval_mask if self.loss_denominator == "count" else decay_weight_mask
+            ).sum(),
+            **packing,
         }
+
+    def _anchor_loss_terms(
+        self,
+        hidden: Tensor,
+        prev_token_ids: Tensor,
+        target_ids: Tensor,
+        aligned_hidden: Tensor | None,
+        eval_mask: Tensor,
+        decay_weight_mask: Tensor,
+        lm_head_weight: Tensor,
+        l1_alpha: float,
+        conf_alpha: float,
+    ) -> tuple[Tensor, ...]:
+        """Numerators and additive metric sums for a slice of anchors."""
+        logits = F.linear(hidden, lm_head_weight)
+        if self.markov_head is not None:
+            logits = logits + self.markov_head(prev_token_ids)
+
+        teacher_logits = (
+            F.linear(aligned_hidden, lm_head_weight)
+            if aligned_hidden is not None
+            else None
+        )
+        # Teacher argmax changes CE (and the corresponding accuracy), never
+        # the previous dataset token on which the Markov bias is conditioned.
+        ce_targets = (
+            teacher_logits.argmax(dim=-1)
+            if self.ce_label == "teacher_argmax"
+            else target_ids
+        )
+        ce_per_token = F.cross_entropy(
+            logits.flatten(0, -2).float(),
+            ce_targets.reshape(-1),
+            reduction="none",
+        ).view_as(eval_mask)
+        ce_num = (ce_per_token * decay_weight_mask).sum()
+        l1_num = conf_num = ce_num.new_zeros(())
+        accept_rate = None
+        needs_confidence = self.confidence_head is not None and conf_alpha > 0
+        if l1_alpha > 0 or needs_confidence:
+            # L1 distillation follows TorchSpec: it is twice total variation.
+            l1_per_token = (
+                (
+                    logits.float().softmax(dim=-1)
+                    - teacher_logits.float().softmax(dim=-1)
+                )
+                .abs()
+                .sum(dim=-1)
+            )
+            if l1_alpha > 0:
+                l1_num = (l1_per_token * decay_weight_mask).sum()
+            accept_rate = (1.0 - 0.5 * l1_per_token).clamp(0, 1)
+
+        if needs_confidence:
+            markov_features = (
+                self.markov_head.get_features(prev_token_ids).to(hidden.dtype)
+                if self._confidence_uses_markov
+                else None
+            )
+            confidence_pred = self.confidence_head(hidden, markov_features).float()
+            conf_per_token = F.binary_cross_entropy_with_logits(
+                confidence_pred, accept_rate.detach(), reduction="none"
+            )
+            conf_num = (conf_per_token * decay_weight_mask).sum()
+
+        with torch.no_grad():
+            correct = (logits.argmax(dim=-1) == ce_targets) & eval_mask.bool()
+            ce_sum_pp = (ce_per_token * eval_mask).sum(dim=(0, 1))
+            correct_pp = correct.float().sum(dim=(0, 1))
+
+            # Expected accepted length and greedy prefix length both count
+            # the verifier's bonus token, but only on blocks with scored slots.
+            block_valid = eval_mask.bool().any(dim=-1)
+            if accept_rate is None and teacher_logits is not None:
+                l1_per_token = (
+                    (
+                        logits.float().softmax(dim=-1)
+                        - teacher_logits.float().softmax(dim=-1)
+                    )
+                    .abs()
+                    .sum(dim=-1)
+                )
+                accept_rate = (1.0 - 0.5 * l1_per_token).clamp(0, 1)
+            accept_len_sum = ce_num.new_full((), float("nan"))
+            if accept_rate is not None:
+                prefix = (accept_rate * eval_mask).cumprod(dim=-1).sum(dim=-1)
+                accept_len_sum = ((prefix + 1.0) * block_valid).sum()
+            greedy_prefix = correct.float().cumprod(dim=-1).sum(dim=-1)
+            eal_sum = ((greedy_prefix + 1.0) * block_valid).sum()
+            block_count = block_valid.sum(dtype=torch.float32)
+
+        return (
+            ce_num,
+            l1_num,
+            conf_num,
+            ce_sum_pp,
+            correct_pp,
+            accept_len_sum,
+            eal_sum,
+            block_count,
+        )
 
     def forward(
         self,
@@ -847,12 +1080,12 @@ class DSparkModel(nn.Module):
         decay_gamma: float = 4.0,
         loss_metadata: dict[str, Tensor] | None = None,
         global_denominator: Tensor | None = None,
-    ) -> dict[str, Tensor]:
+    ) -> dict[str, Tensor | list[Tensor]]:
         """DSpark forward aligned with TorchSpec's DSparkModel.
 
         Uses dual-source KV attention: draft tokens attend to full-sequence
         context features (from target hidden states) AND self (within block).
-        Intra-block attention is bidirectional.
+        Intra-block attention is bidirectional unless block_causal is set.
 
         Label construction follows TorchSpec: slot k predicts input_ids[anchor+k+1].
         Target hidden states are gathered at position anchor+k (hidden at pos p
@@ -872,14 +1105,14 @@ class DSparkModel(nn.Module):
             decay_gamma: Position decay parameter
             loss_metadata: ``prepare_loss_metadata`` for this batch; built here
                 when None.
-            global_denominator: the loss denominator summed over draft ranks.
-                When None, this call all-reduces its own.
+            global_denominator: for legacy per-sample training, the denominator
+                summed over draft ranks. Omit for a document-aware pack to
+                normalize by its own positions without a collective. The
+                reference packed trainer's ``local_den * world_size`` also works.
         """
         B, T = input_ids.shape
         H = self.hidden_dim
         device = input_ids.device
-
-        num_anchors = self.anchor_num
 
         # 1. Sample anchors with block_keep_mask (aligned with TorchSpec)
         if loss_metadata is None:
@@ -887,21 +1120,21 @@ class DSparkModel(nn.Module):
                 input_ids, loss_mask, decay_gamma
             )
         anchors = loss_metadata["anchors"]
+        num_anchors = anchors.shape[1]
         block_keep_mask = loss_metadata["block_keep_mask"]
         safe_label_indices = loss_metadata["safe_label_indices"]
         target_ids = loss_metadata["target_ids"]
         eval_mask = loss_metadata["eval_mask"]
         decay_weight_mask = loss_metadata["decay_weight_mask"]
         local_den = loss_metadata["local_den"]
+        context_start = loss_metadata.get("context_start")
+        context_position_ids = loss_metadata.get("position_ids")
 
         # 2. Extract context features from full sequence (TorchSpec extract_context_feature)
         context_feature = self.hidden_norm(self.fc(aux_hidden_states))
 
         # 3. Construct noise embeddings: anchor_token at slot 0, MASK elsewhere
-        mask_embed = F.embedding(
-            torch.tensor([self.mask_token_id], device=device),
-            embed_weight,
-        ).squeeze(0)
+        mask_embed = embed_weight[self.mask_token_id]
 
         anchor_embeds = torch.gather(
             token_embeds,
@@ -930,24 +1163,40 @@ class DSparkModel(nn.Module):
 
         # 4. Position IDs for draft and context
         offsets = torch.arange(self.block_size, device=device).view(1, 1, -1)
-        draft_position_ids = (anchors.unsqueeze(-1) + offsets).reshape(B, -1)
-        context_position_ids = torch.arange(T, device=device).unsqueeze(0).expand(B, -1)
+        if context_position_ids is None:
+            context_position_ids = torch.arange(T, device=device).expand(B, -1)
+            anchor_position_ids = anchors
+        else:
+            anchor_position_ids = context_position_ids.gather(1, anchors)
+        draft_position_ids = (anchor_position_ids.unsqueeze(-1) + offsets).reshape(
+            B, -1
+        )
 
         # 5. Dual-source KV attention mask. Built once and shared by all five
         # layers. The BlockMask is preferred; attn_mask is only materialised
         # when flex_attention cannot serve this batch, because at anchor_num=512
         # and an 8192 context it is a ~10 GiB fp32 tensor.
+        create_block_mask = flex_attention_fn = None
+        if self.require_compiled_flex:
+            create_block_mask, flex_attention_fn = require_compiled_flex_attention()
         block_mask, keep_rows = self._build_dual_source_block_mask(
             anchors,
             block_keep_mask,
             T,
+            context_start,
+            create_block_mask=create_block_mask,
         )
         attn_mask = None
         if block_mask is None:
+            if self.require_compiled_flex:
+                raise RuntimeError(
+                    "DSpark could not construct the required flex block mask"
+                )
             attn_mask = self._build_dual_source_mask(
                 anchors,
                 block_keep_mask,
                 T,
+                context_start,
             )
 
         # 6. Transformer backbone with dual-source KV
@@ -960,110 +1209,98 @@ class DSparkModel(nn.Module):
                 attn_mask=attn_mask,
                 block_mask=block_mask,
                 keep_rows=keep_rows,
+                flex_attention_fn=flex_attention_fn,
             )
         draft_hidden = self.norm(draft_hidden)
         hidden_4d = draft_hidden.reshape(B, num_anchors, self.block_size, H)
 
-        # 7. Labels and loss masks come from loss_metadata (step 1).
-
-        # 8. Draft logits via LM head
-        base_logits = F.linear(draft_hidden, teacher_lm_head_weight)
-        base_logits_4d = base_logits.reshape(B, num_anchors, self.block_size, -1)
-        vocab_size = base_logits_4d.size(-1)
-
-        # 9. Markov bias (teacher-forced prev token)
         anchor_token_ids = torch.gather(input_ids, 1, anchors)
         prev_token_ids = torch.cat(
             [anchor_token_ids.unsqueeze(-1), target_ids[:, :, :-1]],
             dim=-1,
         )
 
-        logits_4d = base_logits_4d
-        markov_features = None
-        if self.markov_head is not None:
-            logits_4d = base_logits_4d + self.markov_head(prev_token_ids)
-            markov_features = self.markov_head.get_features(prev_token_ids)
-
-        # 10. Cross-entropy loss
-        flat_logits = logits_4d.reshape(-1, vocab_size)
-        flat_targets = target_ids.reshape(-1)
-        ce_per_token = F.cross_entropy(
-            flat_logits.float(),
-            flat_targets,
-            reduction="none",
-        ).view(B, num_anchors, self.block_size)
-        ce_num = (ce_per_token * decay_weight_mask).sum()
-
-        # 11. L1 distribution distillation (aligned with TorchSpec — no 0.5 factor)
-        l1_num = base_logits.new_zeros((), dtype=torch.float32)
-        accept_rate = None
-        need_target = (l1_alpha > 0) or (
-            self.confidence_head is not None and conf_alpha > 0
+        # Teacher hidden at position anchor+k predicts the label at anchor+k+1.
+        need_target = (
+            self.ce_label == "teacher_argmax"
+            or l1_alpha > 0
+            or (self.confidence_head is not None and conf_alpha > 0)
         )
+        aligned_hidden = None
         if need_target:
             if target_hidden_states is None:
                 raise ValueError(
-                    "DSpark L1/confidence losses require target_hidden_states."
+                    "DSpark L1/confidence losses and teacher-argmax CE labels "
+                    "require target_hidden_states."
                 )
-            # Target hidden at position anchor+k predicts token at anchor+k+1
             tgt_idx = (safe_label_indices - 1).clamp(min=0)
             hdim = target_hidden_states.size(-1)
             gather_idx = tgt_idx.reshape(B, -1, 1).expand(-1, -1, hdim)
-            aligned_hidden = torch.gather(target_hidden_states, 1, gather_idx)
-            aligned_target_logits = F.linear(
-                aligned_hidden, teacher_lm_head_weight
-            ).view(
-                B,
-                num_anchors,
-                self.block_size,
-                vocab_size,
+            aligned_hidden = target_hidden_states.gather(1, gather_idx).view(
+                B, num_anchors, self.block_size, hdim
             )
-            draft_probs = torch.softmax(logits_4d.float(), dim=-1)
-            target_probs = torch.softmax(aligned_target_logits.float(), dim=-1)
-            l1_per_token = (draft_probs - target_probs).abs().sum(dim=-1)
-            if l1_alpha > 0:
-                l1_num = (l1_per_token * decay_weight_mask).sum()
-            accept_rate = (1.0 - 0.5 * l1_per_token).clamp(0.0, 1.0)
 
-        # 12. Confidence head BCE (binary_cross_entropy_with_logits)
-        conf_num = base_logits.new_zeros((), dtype=torch.float32)
-        if (
-            self.confidence_head is not None
-            and conf_alpha > 0
-            and accept_rate is not None
-        ):
-            if self._confidence_uses_markov:
-                conf_features = torch.cat(
-                    [hidden_4d, markov_features.to(hidden_4d.dtype)],
-                    dim=-1,
+        # Checkpoint each training slice: summing sliced losses alone would
+        # still keep every vocab-sized tensor alive for backward.
+        chunk = self.loss_chunk_anchors or num_anchors
+        sums = None
+        for lo in range(0, num_anchors, chunk):
+            hi = lo + chunk
+            args = (
+                hidden_4d[:, lo:hi],
+                prev_token_ids[:, lo:hi],
+                target_ids[:, lo:hi],
+                None if aligned_hidden is None else aligned_hidden[:, lo:hi],
+                eval_mask[:, lo:hi],
+                decay_weight_mask[:, lo:hi],
+                teacher_lm_head_weight,
+                l1_alpha,
+                conf_alpha,
+            )
+            if chunk < num_anchors and torch.is_grad_enabled():
+                terms = checkpoint(
+                    self._anchor_loss_terms,
+                    *args,
+                    use_reentrant=False,
+                    preserve_rng_state=False,
                 )
             else:
-                conf_features = hidden_4d
-            confidence_pred = self.confidence_head(conf_features).float()
-            conf_bce = (
-                F.binary_cross_entropy_with_logits(
-                    confidence_pred,
-                    accept_rate.detach(),
-                    reduction="none",
-                )
-                * decay_weight_mask
+                terms = self._anchor_loss_terms(*args)
+            sums = (
+                terms
+                if sums is None
+                else tuple(a + b for a, b in zip(sums, terms, strict=True))
             )
-            conf_num = conf_bce.sum()
+        (
+            ce_num,
+            l1_num,
+            conf_num,
+            ce_sum_pp,
+            correct_pp,
+            accept_len_sum,
+            eal_sum,
+            block_count,
+        ) = sums
 
-        # 13. Pooled global loss (TorchSpec _build_loss: all_reduce denominator,
-        # multiply by world_size to cancel FSDP mean reduction)
-        world_size = dist.get_world_size() if dist.is_initialized() else 1
-        if global_denominator is None:
-            global_den = local_den.detach().clone()
-            if world_size > 1:
-                dist.all_reduce(global_den, op=dist.ReduceOp.SUM)
+        if context_start is not None and global_denominator is None:
+            # Each rank contributes its own pack mean to the FSDP average.
+            denominator = local_den
+            world_size = 1
         else:
-            global_den = global_denominator
-        global_den = global_den + 1e-6
+            # The legacy objective pools scored slots across ranks. Cancel
+            # FSDP's mean reduction so the gradient has the pooled denominator.
+            world_size = dist.get_world_size() if dist.is_initialized() else 1
+            if global_denominator is None:
+                denominator = local_den.detach().clone()
+                if world_size > 1:
+                    dist.all_reduce(denominator, op=dist.ReduceOp.SUM)
+            else:
+                denominator = global_denominator
+        denominator = denominator + 1e-6
         total_loss = (
-            ce_alpha * ce_num / global_den
-            + l1_alpha * l1_num / global_den
-            + conf_alpha * conf_num / global_den
+            ce_alpha * ce_num / denominator
+            + l1_alpha * l1_num / denominator
+            + conf_alpha * conf_num / denominator
         ) * world_size
 
         # Per-component logging (local means)
@@ -1072,25 +1309,22 @@ class DSparkModel(nn.Module):
         total_tv = (l1_num / local_den_eps).detach()
         total_conf = (conf_num / local_den_eps).detach()
 
-        # 14. Metrics (accuracy per position)
+        # Per-slot metrics pool raw counts, independently of position decay.
         with torch.no_grad():
-            flat_binary = eval_mask.reshape(-1)
-            pred_ids = torch.argmax(flat_logits, dim=-1)
-            correct = (pred_ids == flat_targets) & (flat_binary > 0.5)
-
-            count_pp = eval_mask.sum(dim=(0, 1)).clamp(min=1.0)
-            loss_pp = (ce_per_token * eval_mask).sum(dim=(0, 1)) / count_pp
-            acc_pp = (
-                correct.view(B, num_anchors, self.block_size).float().sum(dim=(0, 1))
-                / count_pp
-            )
-
-        losses = [loss_pp[k].detach() for k in range(self.block_size)]
-        accuracies = [acc_pp[k].detach() for k in range(self.block_size)]
+            position_counts = eval_mask.sum(dim=(0, 1))
+            count_pp = position_counts.clamp(min=1.0)
+            losses = list((ce_sum_pp / count_pp).unbind())
+            accuracies = list((correct_pp / count_pp).unbind())
 
         return {
             "losses": losses,
             "accuracies": accuracies,
+            "position_ce_sums": ce_sum_pp,
+            "position_correct": correct_pp,
+            "position_counts": position_counts,
+            "accept_len_sum": accept_len_sum,
+            "eal_sum": eal_sum,
+            "block_count": block_count,
             "total_loss": total_loss,
             "ce_loss": total_ce,
             "tv_loss": total_tv,

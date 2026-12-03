@@ -58,7 +58,10 @@ LOG_ROOT="${LOG_ROOT:-${SHARED_ROOT}/logs}"
 TRAIN_IMAGE="${TRAIN_IMAGE:-kimi_k3_dspark_atom:latest}"
 CONFIG_NAME="${CONFIG_NAME:-train_from_scratch.yaml}"
 # As run_multinode_rank.sh names its coordination and log directories.
-if [[ "${CONFIG_NAME%.yaml}" == *_mxfp4 ]]; then
+if [[ "$(basename "$EXAMPLE_DIR")" == Kimi_K3_1_Pro_SDDD_MI350_ATOM ]]; then
+  RUN_PREFIX=kimi_k3_1_pro_dspark_atom
+  if [[ "$CONFIG_NAME" == smoke_test.yaml ]]; then RUN_PREFIX="${RUN_PREFIX}_smoke"; fi
+elif [[ "${CONFIG_NAME%.yaml}" == *_mxfp4 ]]; then
   RUN_PREFIX=kimi_k3_dspark_mxfp4_atom
 else
   RUN_PREFIX=kimi_k3_dspark_atom
@@ -106,13 +109,17 @@ for setting in "${OPTIONAL_SETTINGS[@]}"; do
     FORWARDED+="${setting}=${quoted} "
   fi
 done
-log "=== Kimi K3 DSpark ${PRECISION}: ${CONFIG_NAME} on ${NODE_COUNT} nodes ==="
+MODEL_LABEL="Kimi K3"
+if [[ "$RUN_PREFIX" == kimi_k3_1_pro_dspark_atom* ]]; then MODEL_LABEL="Kimi K3.1 Pro"; fi
+log "=== ${MODEL_LABEL} DSpark ${PRECISION}: ${CONFIG_NAME} on ${NODE_COUNT} nodes ==="
 
 printf -v Q_LOGDIR '%q' "$LOGDIR"
 printf -v Q_COORD '%q' "$COORD"
+printf -v Q_EXAMPLE '%q' "$EXAMPLE_DIR"
+printf -v Q_RUN_ID '%q' "$RUN_ID"
 if ! onnode "${NODES[0]}" "
   if [[ -e $Q_COORD || -e $Q_LOGDIR ]]; then
-    echo 'run_id already has coordination or log state: $RUN_ID' >&2
+    echo \"run_id already has coordination or log state:\" $Q_RUN_ID >&2
     exit 3
   fi
   mkdir -p $Q_LOGDIR
@@ -127,26 +134,22 @@ log "run_id=$RUN_ID  logs=$LOGDIR"
 # nodes' coordination files end up minutes apart and can miss the 600 s
 # discovery window in run_multinode_rank.sh.
 launch_pids=()
+printf -v rank_settings '%q ' \
+  "SLURM_NTASKS=$NODE_COUNT" "ATOMRL_RUN_ID=$RUN_ID" \
+  "ATOMRL_DRAFT_NODE_RANK=$DRAFT_NODE_RANK" "CONFIG_NAME=$CONFIG_NAME" \
+  "DATA_ROOT=$DATA_ROOT" "SHARED_ROOT=$SHARED_ROOT" "LOG_ROOT=$LOG_ROOT" \
+  "LOG_DIR=$LOGDIR" "MODEL_PATH=$MODEL" "DATASET_PATH=$DATASET_PATH" \
+  "CKPT_DIR=$CKPT_DIR" "TOKEN_CACHE_DIR=$TOKEN_CACHE_DIR" \
+  "EVAL_FIXED_PATH=$EVAL_FIXED_PATH" "EXTRA_OVERRIDES=$OVR" \
+  "DOCKER_IMAGE=$TRAIN_IMAGE"
 for ((rank = 0; rank < NODE_COUNT; rank++)); do
   n="${NODES[$rank]}"
+  printf -v Q_RANK_LOG '%q' "$LOGDIR/rank-$rank-$n.out"
   onnode "$n" "
-    cd $EXAMPLE_DIR &&
-    SLURM_PROCID=$rank SLURM_NTASKS=$NODE_COUNT ATOMRL_RUN_ID=$RUN_ID \
-    ATOMRL_DRAFT_NODE_RANK=$DRAFT_NODE_RANK \
-    CONFIG_NAME=$CONFIG_NAME \
-    DATA_ROOT=$DATA_ROOT \
-    SHARED_ROOT=$SHARED_ROOT \
-    LOG_ROOT=$LOG_ROOT \
-    LOG_DIR=$LOGDIR \
-    MODEL_PATH=$MODEL \
-    DATASET_PATH=$DATASET_PATH \
-    CKPT_DIR=$CKPT_DIR \
-    TOKEN_CACHE_DIR=$TOKEN_CACHE_DIR \
-    EVAL_FIXED_PATH=$EVAL_FIXED_PATH \
-    EXTRA_OVERRIDES='$OVR' \
-    DOCKER_IMAGE=$TRAIN_IMAGE $FORWARDED\
+    cd $Q_EXAMPLE &&
+    SLURM_PROCID=$rank $rank_settings$FORWARDED\
     setsid nohup bash run_multinode_rank.sh \
-      >> $LOGDIR/rank-$rank-$n.out 2>&1 < /dev/null &
+      >> $Q_RANK_LOG 2>&1 < /dev/null &
     sleep 1" >/dev/null 2>&1 &
   launch_pids+=("$!")
 done

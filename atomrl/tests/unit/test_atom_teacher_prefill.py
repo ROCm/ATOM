@@ -5,7 +5,16 @@
 from __future__ import annotations
 
 import inspect
+import json
+import logging
+import os
 import socket
+import sys
+from dataclasses import make_dataclass
+from enum import Enum
+from io import StringIO
+from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -15,6 +24,7 @@ from atomrl.engine.inference.atom_teacher_engine import (
     _TEACHER_WORKER_SCRIPT,
     AtomTeacherEngine,
     _detect_local_ip,
+    _prepare_atom_teacher_settings,
     _reject_unknown_engine_settings,
     _require_single_step_prefill,
     _validate_aux_layer_ids,
@@ -25,6 +35,19 @@ _SINGLE_STEP = {
     "max_num_batched_tokens": 8192,
     "enable_chunked_prefill": False,
     "enable_prefix_caching": False,
+}
+_PRO_TAPS = [75, 79, 83, 87, 91]
+_PRO_ATOM = {
+    **_SINGLE_STEP,
+    "model_variant": "kimi_k3_1_pro",
+    "max_model_len": 8192,
+    "max_num_seqs": 4,
+    "decode_context_parallel_size": 8,
+    "kv_cache_block_size": 128,
+    "kv_cache_dtype": "bf16",
+    "index_cache_dtype": "fp8",
+    "enforce_eager": False,
+    "compilation_config": {"level": 0, "cudagraph_mode": "FULL"},
 }
 
 
@@ -104,10 +127,13 @@ def test_worker_script_delegates_the_strict_checks_and_stays_prefill_only():
     ]
     assert unconditional == []
     configured_only = script[
-        script.index("\nif aux_layer_ids_arg:\n    from atomrl.transfer") :
+        script.index(
+            "\nif aux_layer_ids_arg:\n    from atomrl.transfer"
+        ) : script.index("\n# ---- Signal ready ----")
     ]
-    assert 'mooncake_config["host_buffer_size"] = calculate_eagle3_buffer_size(' in (
-        configured_only[: configured_only.index("\nengine.configure_hidden_states(")]
+    assert (
+        'mooncake_config["host_buffer_size"] = calculate_eagle3_buffer_size('
+        in configured_only
     )
 
 
@@ -190,9 +216,9 @@ def worker_env(tmp_path, monkeypatch, routes):
     monkeypatch.setattr(atom_teacher_engine.subprocess, "Popen", spawn)
 
     def start(mooncake, **engine_kwargs):
+        engine_kwargs.setdefault("tensor_parallel_size", 1)
         engine = AtomTeacherEngine(
             "/models/teacher",
-            tensor_parallel_size=1,
             mooncake_config=mooncake,
             **engine_kwargs,
         )
@@ -201,6 +227,243 @@ def worker_env(tmp_path, monkeypatch, routes):
         return spawned.value.args[0]
 
     return start
+
+
+@pytest.mark.parametrize(
+    ("allocator", "utilization"),
+    [
+        (None, 0.86),
+        ("expandable_segments:False", 0.86),
+        ("expandable_segments:True", 0.89),
+    ],
+)
+def test_pro_worker_uses_its_own_allocator_and_leaves_aiter_defaults(
+    worker_env, monkeypatch, allocator, utilization
+):
+    monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:32")
+    monkeypatch.setenv("PYTORCH_HIP_ALLOC_CONF", "garbage_collection_threshold:0.8")
+    monkeypatch.delenv("AITER_CONFIG_GEMM_BF16", raising=False)
+    options = {**_PRO_ATOM, "pytorch_alloc_conf": allocator}
+    settings, alloc_conf, variant = _prepare_atom_teacher_settings(
+        options, 8, _PRO_TAPS
+    )
+    assert variant == "kimi_k3_1_pro"
+    assert alloc_conf == allocator
+    assert settings["gpu_memory_utilization"] == utilization
+    assert settings["runner_qualname"].endswith(".KimiK31ProTeacherRunner")
+    assert not settings.keys() & {"pytorch_alloc_conf", "model_variant"}
+    assert options["model_variant"] == "kimi_k3_1_pro"
+
+    env = worker_env(
+        None, atom_config=options, tensor_parallel_size=8, aux_layer_ids=_PRO_TAPS
+    )
+    assert env.get("PYTORCH_CUDA_ALLOC_CONF") == allocator
+    assert "PYTORCH_ALLOC_CONF" not in env
+    assert "PYTORCH_HIP_ALLOC_CONF" not in env
+    assert "AITER_CONFIG_GEMM_BF16" not in env
+    assert os.environ["PYTORCH_CUDA_ALLOC_CONF"] == "max_split_size_mb:32"
+    assert os.environ["PYTORCH_ALLOC_CONF"] == "expandable_segments:True"
+
+
+def test_pro_preserves_explicit_aiter_and_budget_overrides(worker_env, monkeypatch):
+    monkeypatch.setenv("AITER_CONFIG_GEMM_BF16", "/configs/custom.csv")
+    options = {
+        **_PRO_ATOM,
+        "pytorch_alloc_conf": "expandable_segments:True",
+        "gpu_memory_utilization": 0.91,
+    }
+    settings, _, _ = _prepare_atom_teacher_settings(options, 8, _PRO_TAPS)
+    assert settings["gpu_memory_utilization"] == 0.91
+    env = worker_env(
+        None, atom_config=options, tensor_parallel_size=8, aux_layer_ids=_PRO_TAPS
+    )
+    assert env["AITER_CONFIG_GEMM_BF16"] == "/configs/custom.csv"
+
+
+def test_legacy_teacher_keeps_its_k2_aiter_default(worker_env, monkeypatch):
+    monkeypatch.delenv("AITER_CONFIG_GEMM_BF16", raising=False)
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:32")
+    settings, alloc_conf, variant = _prepare_atom_teacher_settings(_SINGLE_STEP, 1, [])
+    assert settings == _SINGLE_STEP
+    assert alloc_conf is variant is None
+    env = worker_env(None)
+    assert env["AITER_CONFIG_GEMM_BF16"].endswith("/kimik2_bf16_tuned_gemm.csv")
+    assert "PYTORCH_CUDA_ALLOC_CONF" not in env
+
+
+@pytest.mark.parametrize(
+    ("overrides", "tp", "taps", "field"),
+    [
+        ({}, 4, _PRO_TAPS, "tensor_parallel_size"),
+        ({}, 8, [75, 79, 83, 91], "aux_hidden_state_layer_ids"),
+        ({}, 8, _PRO_TAPS[::-1], "aux_hidden_state_layer_ids"),
+        ({"kv_cache_dtype": "fp8"}, 8, _PRO_TAPS, "kv_cache_dtype"),
+        ({"index_cache_dtype": "bf16"}, 8, _PRO_TAPS, "index_cache_dtype"),
+        ({"enable_chunked_prefill": True}, 8, _PRO_TAPS, "enable_chunked_prefill"),
+        ({"enable_prefix_caching": True}, 8, _PRO_TAPS, "enable_prefix_caching"),
+        (
+            {"compilation_config": {"level": 0, "cudagraph_mode": "TR_HYBRID"}},
+            8,
+            _PRO_TAPS,
+            "compilation_config",
+        ),
+        (
+            {"pytorch_alloc_conf": "backend:cudaMallocAsync"},
+            8,
+            _PRO_TAPS,
+            "pytorch_alloc_conf",
+        ),
+        ({"model_variant": "kimi_k3_1_typo"}, 8, _PRO_TAPS, "model_variant"),
+    ],
+)
+def test_pro_refuses_settings_that_break_its_contract(overrides, tp, taps, field):
+    with pytest.raises(ValueError, match=field):
+        _prepare_atom_teacher_settings({**_PRO_ATOM, **overrides}, tp, taps)
+
+
+@pytest.mark.parametrize(
+    ("drift", "rpc_failure", "error"),
+    [
+        ({}, None, None),
+        ({"decode_context_parallel_size": 1}, None, "decode_context_parallel_size"),
+        ({"kv_cache_block_size": 64}, None, "kv_cache_block_size"),
+        ({"gpu_memory_utilization": 0.86}, None, "gpu_memory_utilization"),
+        ({"graph_mode": "FULL"}, None, "compilation_config"),
+        ({}, "missing-rank", "per TP rank"),
+        ({}, "missing-tap", "did not initialize"),
+    ],
+)
+def test_pro_worker_checks_normalized_engine_and_all_hooks_before_ready(
+    tmp_path, monkeypatch, caplog, drift, rpc_failure, error
+):
+    class CUDAGraphMode(Enum):
+        FULL = 2
+
+    settings, _, _ = _prepare_atom_teacher_settings(
+        {**_PRO_ATOM, "pytorch_alloc_conf": "expandable_segments:True"}, 8, _PRO_TAPS
+    )
+    trace = []
+
+    class Engine:
+        def __init__(self, path, **kwargs):
+            trace.append("start")
+            assert os.environ["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+            assert kwargs["compilation_config"]["cudagraph_mode"] is CUDAGraphMode.FULL
+            assert kwargs["gpu_memory_utilization"] == 0.89
+            assert not kwargs.keys() & {"model_variant", "pytorch_alloc_conf"}
+            self.config = SimpleNamespace(**(kwargs | drift))
+            self.config.compilation_config = SimpleNamespace(
+                level=0,
+                cudagraph_mode=drift.get("graph_mode", CUDAGraphMode.FULL),
+                use_cudagraph=True,
+            )
+
+        def collective_rpc(self, method, *, args):
+            trace.append("hooks")
+            assert method == "configure_hidden_states"
+            assert args[0] == _PRO_TAPS
+            assert args[1]["hidden_dim"] == 2
+            return [
+                SimpleNamespace(
+                    tp_rank=i,
+                    ok=True,
+                    error=None,
+                    value=(
+                        _PRO_TAPS[:-1]
+                        if rpc_failure == "missing-tap" and i == 7
+                        else _PRO_TAPS
+                    ),
+                )
+                for i in range(7 if rpc_failure == "missing-rank" else 8)
+            ]
+
+        def shutdown(self):
+            trace.append("shutdown")
+
+    def stub(name, **attrs):
+        module = ModuleType(name)
+        vars(module).update(attrs)
+        monkeypatch.setitem(sys.modules, name, module)
+
+    stub(
+        "atom.config",
+        Config=make_dataclass(
+            "Config", list(settings) + ["tensor_parallel_size", "trust_remote_code"]
+        ),
+        CUDAGraphMode=CUDAGraphMode,
+    )
+    stub("atom.rollout.async_engine", AsyncLLMEngine=Engine)
+    stub(
+        "transformers",
+        AutoConfig=SimpleNamespace(
+            from_pretrained=lambda *args, **kwargs: SimpleNamespace(
+                num_hidden_layers=92, hidden_size=2
+            )
+        ),
+    )
+    stub(
+        "safetensors.torch",
+        load_file=lambda *args, **kwargs: {
+            "lm_head.weight": torch.ones(3, 2),
+            "model.embed_tokens.weight": torch.zeros(3, 2),
+            "model.norm.weight": torch.ones(2),
+        },
+    )
+    (tmp_path / "weights.safetensors").touch()
+    cmd = StringIO('{"cmd": "shutdown"}\n')
+    writes = []
+
+    class Response(StringIO):
+        def write(self, text):
+            writes.append(json.loads(text))
+            return super().write(text)
+
+    response = Response()
+    argv = [
+        "-c",
+        "command",
+        "response",
+        str(tmp_path),
+        "8",
+        str(tmp_path),
+        "4",
+        "8192",
+        json.dumps(settings),
+        json.dumps(_PRO_TAPS),
+        "1",
+        "1",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    atom_logger = logging.getLogger("atom")
+    monkeypatch.setattr(atom_logger, "level", atom_logger.level)
+    caplog.set_level(logging.INFO, logger="atom_teacher")
+    script = compile(_TEACHER_WORKER_SCRIPT, "atom_teacher_worker", "exec")
+    scope = {"open": lambda path, mode: {"command": cmd, "response": response}[path]}
+
+    def run_worker():
+        # This is the checked-in worker script, with stubbed dependencies.
+        exec(script, scope)  # noqa: S102
+
+    with patch.dict(
+        os.environ, {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}
+    ):
+        if error:
+            with pytest.raises(RuntimeError, match=error):
+                run_worker()
+        else:
+            run_worker()
+
+    assert "selected gpu_memory_utilization=0.89" in caplog.text
+    assert trace[0] == "start" and trace[-1] == "shutdown"
+    assert ("hooks" in trace) == (not drift)
+    if error:
+        assert writes == []
+    else:
+        assert "Pro teacher effective engine settings" in caplog.text
+        assert writes[0]["status"] == "ready"
+        assert writes[0]["aux_layer_indices"] == _PRO_TAPS
 
 
 @pytest.mark.parametrize(

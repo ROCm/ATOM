@@ -16,7 +16,9 @@ import shlex
 import socket
 import subprocess
 import sys
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import ray
 
@@ -52,6 +54,7 @@ class NodeLauncher:
         overrides: list[str],
         repo_root: str,
         log_dir: str,
+        pro_teacher_model: str | None = None,
     ) -> int:
         Path(log_dir).mkdir(parents=True, exist_ok=True)
         log_path = Path(log_dir) / f"node-{node_rank:02d}-{socket.gethostname()}.log"
@@ -82,7 +85,21 @@ class NodeLauncher:
         # and the driver counts it as used.
         env.pop("PYTORCH_CUDA_ALLOC_CONF", None)
 
-        with log_path.open("a", buffering=1) as log:
+        with ExitStack() as stack:
+            log = stack.enter_context(log_path.open("a", buffering=1))
+            if pro_teacher_model is not None:
+                from atomrl.engine.inference.pro_teacher_weights import (
+                    export_pro_teacher_weights,
+                )
+
+                # This directory and the torchrun process are in the same
+                # draft container. The teacher nodes never publish a copy.
+                directory = stack.enter_context(
+                    TemporaryDirectory(prefix="pro-teacher-", dir="/tmp")
+                )
+                weights = Path(directory) / "teacher-static-weights.pt"
+                export_pro_teacher_weights(pro_teacher_model, weights)
+                command.append(f"algorithm.spec_distill.teacher_weights_path={weights}")
             log.write(
                 f"\n=== node_rank={node_rank} host={socket.gethostname()} "
                 f"command={shlex.join(command)} ===\n"
@@ -138,7 +155,7 @@ def _runtime_overrides(
     gpus_per_node: int,
     teacher_replicas: int,
     actor_prefix: str,
-    weights_path: str,
+    weights_path: str | None,
     master_addr: str,
     metadata_server: str,
     protocol: str,
@@ -155,7 +172,6 @@ def _runtime_overrides(
         "algorithm.spec_distill.sequential_mode=streaming_disaggregated",
         f"algorithm.spec_distill.teacher_replicas={teacher_replicas}",
         f"algorithm.spec_distill.teacher_actor_prefix={actor_prefix}",
-        f"algorithm.spec_distill.teacher_weights_path={weights_path}",
         f"mooncake.master_server_address={master_addr}",
         f"mooncake.metadata_server={metadata_server}",
         f"mooncake.protocol={protocol}",
@@ -171,6 +187,10 @@ def _runtime_overrides(
     # is empty, which is the normal case here.
     if devices:
         runtime_overrides.append(f"mooncake.device_name={devices}")
+    if weights_path is not None:
+        runtime_overrides.append(
+            f"algorithm.spec_distill.teacher_weights_path={weights_path}"
+        )
     return runtime_overrides
 
 
@@ -197,11 +217,21 @@ def main() -> int:
         )
     teacher_replicas = num_nodes - 1
 
+    from atomrl.core.config import load_config
     from atomrl.engine.inference.atom_teacher_ray import (
         TEACHER_RAY_NAMESPACE,
         AtomTeacherRayActor,
+        _object_to_dict,
     )
     from atomrl.transfer.mooncake_master import MooncakeMaster
+
+    settings = load_config(config, overrides)
+    teacher_cfg = settings.algorithm.teacher
+    pro_teacher_model = (
+        teacher_cfg.model_name or settings.policy.model_name
+        if _object_to_dict(teacher_cfg.atom).get("model_variant") == "kimi_k3_1_pro"
+        else None
+    )
 
     ray.init(
         address="auto",
@@ -234,7 +264,11 @@ def main() -> int:
     master_host = ray.util.get_node_ip_address()
     master_port_value = master_info["master_addr"].rsplit(":", 1)[1]
     actor_prefix = os.environ.get("ATOMRL_TEACHER_ACTOR_PREFIX", "kimi-k3-sddd-teacher")
-    weights_path = str(shared_dir / "teacher-static-weights.pt")
+    weights_path = (
+        str(shared_dir / "teacher-static-weights.pt")
+        if pro_teacher_model is None
+        else None
+    )
     runtime_overrides = _runtime_overrides(
         overrides,
         gpus_per_node=gpus_per_node,
@@ -269,8 +303,11 @@ def main() -> int:
         for identity in identities:
             print(f"Teacher replica: {identity}", flush=True)
 
-        exported = ray.get(teacher_actors[0].export_static_weights.remote(weights_path))
-        print(f"Teacher static weights exported: {exported}", flush=True)
+        if weights_path is not None:
+            exported = ray.get(
+                teacher_actors[0].export_static_weights.remote(weights_path)
+            )
+            print(f"Teacher static weights exported: {exported}", flush=True)
 
         draft_ip = draft_node["NodeManagerAddress"]
         launcher_cls = ray.remote(NodeLauncher)
@@ -294,6 +331,7 @@ def main() -> int:
                 overrides=runtime_overrides,
                 repo_root=repo_root,
                 log_dir=log_dir,
+                pro_teacher_model=pro_teacher_model,
             )
         )
         if exit_code != 0:

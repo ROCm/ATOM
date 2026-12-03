@@ -16,6 +16,8 @@ if (( SLURM_NTASKS < 2 )); then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+EXAMPLE_PATH="${1:-$SCRIPT_DIR}"
+EXAMPLE_NAME="$(basename "$EXAMPLE_PATH")"
 RANK="${SLURM_PROCID}"
 DRAFT_NODE_RANK="${ATOMRL_DRAFT_NODE_RANK:-$((SLURM_NTASKS - 1))}"
 if (( DRAFT_NODE_RANK < 0 || DRAFT_NODE_RANK >= SLURM_NTASKS )); then
@@ -36,14 +38,21 @@ CONFIG_NAME="${CONFIG_NAME:-train_from_scratch.yaml}"
 RECIPE="${CONFIG_NAME%.yaml}"
 # The MXFP4 recipes keep their checkpoints and logs apart from the bf16 ones.
 # scripts/launch_multinode.sh waits on COORD_DIR, so it names them the same way.
-if [[ "${RECIPE}" == *_mxfp4 ]]; then
+if [[ "${EXAMPLE_NAME}" == Kimi_K3_1_Pro_SDDD_MI350_ATOM ]]; then
+    RUN_PREFIX=kimi_k3_1_pro_dspark_atom
+    if [[ "$CONFIG_NAME" == smoke_test.yaml ]]; then RUN_PREFIX="${RUN_PREFIX}_smoke"; fi
+elif [[ "${RECIPE}" == *_mxfp4 ]]; then
     RUN_PREFIX=kimi_k3_dspark_mxfp4_atom
 else
     RUN_PREFIX=kimi_k3_dspark_atom
 fi
 CKPT_DIR="${CKPT_DIR:-${SHARED_ROOT}/checkpoints/${RUN_PREFIX}}"
 CACHE_DIR="${CACHE_DIR:-${SHARED_ROOT}/cache/${RUN_PREFIX}}"
-TOKEN_CACHE_DIR="${TOKEN_CACHE_DIR:-${DATA_ROOT}/cache/atomrl}"
+if [[ "${EXAMPLE_NAME}" == Kimi_K3_1_Pro_SDDD_MI350_ATOM ]]; then
+    TOKEN_CACHE_DIR="${TOKEN_CACHE_DIR:-${DATA_ROOT}/cache/kimi_k3_1_pro_dspark_atom}"
+else
+    TOKEN_CACHE_DIR="${TOKEN_CACHE_DIR:-${DATA_ROOT}/cache/atomrl}"
+fi
 # Only train_from_scratch.yaml and train_from_scratch_mxfp4.yaml read the fixed
 # eval slice.
 EVAL_FIXED_PATH="${EVAL_FIXED_PATH:-}"
@@ -53,7 +62,8 @@ DOCKER_IMAGE="${DOCKER_IMAGE:-kimi_k3_dspark_atom:latest}"
 CONTAINER_NAME="kimi-k3-dspark-${RUN_ID}"
 # Where the image holds the AtomRL project (docker/Dockerfile).
 CONTAINER_REPO_DIR=/opt/atomrl/ATOM/atomrl
-CONTAINER_EXAMPLE_DIR="${CONTAINER_REPO_DIR}/examples/SDDD/Kimi_K3_SDDD_MI350_ATOM"
+CONTAINER_EXAMPLE_DIR="${CONTAINER_REPO_DIR}/examples/SDDD/${EXAMPLE_NAME}"
+CONTAINER_LAUNCHER="${CONTAINER_REPO_DIR}/examples/SDDD/Kimi_K3_SDDD_MI350_ATOM/ray_multinode_launcher.py"
 RAY_PORT="${RAY_PORT:-26379}"
 # Containers run with --network host, so Ray's default auxiliary ports are shared
 # with everything else on the node. If another process already holds 10001 (the
@@ -97,7 +107,7 @@ for required in "${MODEL_PATH}" "${DATASET_PATH}"; do
         exit 2
     }
 done
-CONFIG_FILE="${SCRIPT_DIR}/configs/${CONFIG_NAME}"
+CONFIG_FILE="${EXAMPLE_PATH}/configs/${CONFIG_NAME}"
 [[ -f "${CONFIG_FILE}" ]] || {
     echo "${HOST}: no such config: ${CONFIG_FILE}" >&2
     exit 2
@@ -323,10 +333,6 @@ if (( RANK == 0 )); then
         exit 1
     fi
 
-    ready_tmp="${COORD_DIR}/.cluster-ready-${RANK}-$$"
-    printf '%s\n' "${SLURM_NTASKS}" >"${ready_tmp}"
-    mv "${ready_tmp}" "${COORD_DIR}/cluster-ready"
-
     OVERRIDES=(
         "cluster.num_nodes=1"
         "cluster.gpus_per_node=8"
@@ -343,6 +349,16 @@ if (( RANK == 0 )); then
     fi
     printf -v OVERRIDE_STRING '%q ' "${OVERRIDES[@]}"
 
+    if [[ "$EXAMPLE_NAME" == Kimi_K3_1_Pro_SDDD_MI350_ATOM ]]; then
+        docker exec "${CONTAINER_NAME}" \
+            python3 "${CONTAINER_EXAMPLE_DIR}/selfcheck/preflight.py" \
+            --config "${CONTAINER_EXAMPLE_DIR}/configs/${CONFIG_NAME}" \
+            "${OVERRIDES[@]}"
+    fi
+    ready_tmp="${COORD_DIR}/.cluster-ready-${RANK}-$$"
+    printf '%s\n' "${SLURM_NTASKS}" >"${ready_tmp}"
+    mv "${ready_tmp}" "${COORD_DIR}/cluster-ready"
+
     set +e
     docker exec \
         -e "ATOMRL_NUM_NODES=${SLURM_NTASKS}" \
@@ -353,7 +369,7 @@ if (( RANK == 0 )); then
         -e "ATOMRL_SHARED_CACHE_DIR=${CACHE_DIR}" \
         -e "ATOMRL_OVERRIDES=${OVERRIDE_STRING}" \
         "${CONTAINER_NAME}" \
-        python3 "${CONTAINER_EXAMPLE_DIR}/ray_multinode_launcher.py"
+        python3 "${CONTAINER_LAUNCHER}"
     rc=$?
     set -e
     echo "${rc}" >"${COORD_DIR}/exit-code"

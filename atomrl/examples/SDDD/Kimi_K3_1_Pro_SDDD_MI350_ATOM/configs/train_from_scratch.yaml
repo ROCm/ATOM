@@ -1,0 +1,152 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+# Kimi K3.1 Pro d9e99b0792a5e93b78ea9bea62a68167e36ddd9e, BF16 DSpark on MI350.
+# Supply num_training_steps from selfcheck/preprocess_dataset.py.
+cluster:
+  gpus_per_node: 8
+  num_nodes: 1
+
+policy:
+  model_name: ${oc.env:MODEL_PATH}
+  training_backend: fsdp2
+  generation_backend: hf
+  max_total_sequence_length: 32768
+  train_micro_batch_size: 1
+  optimizer: muon
+  learning_rate: 1.0e-4
+  weight_decay: 0.01
+  muon_lr: 1.0e-4
+  muon_momentum: 0.95
+  muon_nesterov: true
+  muon_weight_decay: 0.1
+  muon_ns_steps: 5
+  muon_adjust_lr_fn: match_rms_adamw
+  max_grad_norm: 1.0
+  min_lr: 0.0
+  warmup_ratio: 0.03
+  lr_decay_style: cosine
+
+algorithm:
+  name: spec_distill
+  spec_distill:
+    draft_type: dspark
+    loss_type: dspark
+    sequential_mode: streaming_disaggregated
+    teacher_replicas: 4
+    teacher_actor_prefix: kimi-k3-1-pro-sddd-teacher
+    stream_prefetch_batches: 8
+    anchor_allocation: packed
+    pack_length: 32768
+    pack_epochs: 3
+    anchor_num: 4096
+    spec_length: 7
+    num_target_layers: 5
+    aux_hidden_state_layer_ids: [75, 79, 83, 87, 91]
+    loss_decay_gamma: 4.0
+    ce_loss_alpha: 0.1
+    l1_loss_alpha: 0.45
+    confidence_loss_alpha: 1.0
+    loss_denominator: count
+    ce_label: teacher_argmax
+    loss_chunk_anchors: 1024
+    require_compiled_flex: true
+  teacher:
+    model_name: ${oc.env:MODEL_PATH}
+    inference_backend: atom
+    tensor_parallel_size: 8
+    gpu_ids: [0, 1, 2, 3, 4, 5, 6, 7]
+    quantization: ""
+    generate_mode: prefill
+    transport: mooncake
+    atom:
+      model_variant: kimi_k3_1_pro
+      max_model_len: 32768
+      max_num_seqs: 4
+      max_num_batched_tokens: 32768
+      enable_prefix_caching: false
+      enable_chunked_prefill: false
+      pytorch_alloc_conf: "expandable_segments:True"
+      kv_cache_dtype: bf16
+      index_cache_dtype: fp8
+      kv_cache_block_size: 128
+      decode_context_parallel_size: 8
+      enforce_eager: false
+      compilation_config:
+        level: 0
+        cudagraph_mode: FULL
+  draft:
+    from_scratch: true
+    num_layers: 5
+    num_heads: 96
+    num_kv_heads: 96
+    ffn_dim: 14336
+    rms_norm_eps: 1.0e-5
+    rope_theta: 1000000.0
+    dtype: bfloat16
+    q_lora_rank: 1536
+    kv_lora_rank: 512
+    qk_nope_head_dim: 128
+    qk_rope_head_dim: 64
+    v_head_dim: 128
+    markov_rank: 512
+    markov_head_type: vanilla
+    markov_w1_init_std: 0.01
+    enable_confidence_head: true
+    confidence_head_with_markov: true
+    mask_token_id: 163839
+    block_size: 7
+    block_causal: true
+
+mooncake:
+  protocol: tcp
+  device_name: ""
+  enable_gpu_direct: false
+  enable_hard_pin: true
+  global_segment_size: 256GB
+  local_buffer_size: 8GB
+  get_retry_max_wait_seconds: 300.0
+
+quantization:
+  training:
+    fp8: null
+    lumen_norm: true
+    lumen_linear: false
+    hf_attn_patch: true
+    mxfp4: false
+  rollout_correction:
+    enabled: false
+
+dataset:
+  chat_template: kimi-k3
+  last_turn_loss_only: "true"
+  min_loss_tokens: 14
+  num_preprocess_workers: 120
+  cache_dir: /dev/shm/atomrl_kimi_k3_1_pro_cache
+  drop_overlong: true
+  thinking: true
+
+reward:
+  type: function
+  function: math_reward
+  dataset: ${oc.env:DATASET_PATH}
+
+eval:
+  enabled: true
+  interval: 1000
+  interval_on_completed_steps: true
+  num_samples: 1024
+
+checkpointing:
+  checkpoint_dir: /dev/shm/checkpoints/kimi_k3_1_pro_dspark_atom
+  save_steps: 1000
+  save_total_limit: 3
+  resume: false
+
+logger:
+  wandb_enabled: false
+  log_interval: 1
+
+num_training_steps: 0
+seed: 42

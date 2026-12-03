@@ -190,6 +190,18 @@ def draft_kv_lookahead(
     return k if block_drafter else max(0, k - 1)
 
 
+def speculative_kv_token_capacity(
+    max_model_len: int, num_speculative_tokens: int
+) -> int:
+    """Bound a scheduled row's KV reach, including tokens beyond the API cap."""
+    k = max(0, int(num_speculative_tokens or 0))
+    if not k:
+        return max_model_len
+    # Deferred verify can carry two draft windows and a bonus slot beyond
+    # committed tokens. A block drafter can write k more positions past that row.
+    return max_model_len + 3 * k + 1
+
+
 # Blocks `_hit_walk` hashes per round past the cached prompt chain, doubling
 # from MIN to MAX; bounds the hashing wasted past the first miss.
 _WALK_HASH_ROUND_MIN = 64

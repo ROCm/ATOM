@@ -19,6 +19,8 @@ from torch import nn
 from atom.config import DCPConfig
 from atom.distributed.dcp_utils import get_dcp_rank, get_dcp_world_size
 from atom.distributed.ulysses_sp import attn_head_shard_size
+from atom.kv_transfer.disaggregation import kv_config_has_producer
+from atom.model_engine.block_manager import speculative_kv_token_capacity
 from atom.model_engine.page_unit_checkpoint import (
     CheckpointRestoreOp,
     CheckpointStoreOp,
@@ -642,11 +644,20 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
         self.row_ids = torch.arange(
             self.max_bs + 1, device=self.device, dtype=torch.int32
         )
-        self.max_num_blocks_per_seq = (
-            config.max_model_len + self.block_size - 1
-        ) // self.block_size
-        # Width of every `block_tables` buffer, and of anything gathered from one.
-        self.block_table_cols = self.max_num_blocks_per_seq // self.block_ratio
+        max_table_tokens = config.max_model_len
+        spec = getattr(config, "speculative_config", None)
+        if spec is not None and not kv_config_has_producer(
+            getattr(config, "kv_transfer_config", {}) or {}
+        ):
+            max_table_tokens = speculative_kv_token_capacity(
+                max_table_tokens, spec.num_speculative_tokens
+            )
+        # Round up in scheduler pages first: these are the ids in each row.
+        scheduler_page = model_runner.block_size
+        self.block_table_cols = (
+            max_table_tokens + scheduler_page - 1
+        ) // scheduler_page
+        self.max_num_blocks_per_seq = self.block_table_cols * self.block_ratio
         # Per-rank attention head count. EagleProposer._propose's mid-step path reads
         # this to gate the `do_attn_metadata_update` branch. Subclasses that
         # need a kernel-minimum-padded count set `self.padded_num_attention_heads`

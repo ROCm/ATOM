@@ -341,3 +341,234 @@ def test_flex_block_mask_expresses_the_same_visibility_as_the_dense_mask(
     dense = model._build_dual_source_mask(anchors, keep, ctx_len)
     assert torch.equal(visible & keep_rows, dense)
     assert visible[0, 0, 2 * BLOCK :, ctx_len + 2 * BLOCK :].all()
+
+
+@pytest.mark.parametrize("causal", [False, True])
+def test_packed_mask_respects_documents_and_block_causality(monkeypatch, causal):
+    flex = pytest.importorskip("torch.nn.attention.flex_attention")
+    # Test the real mask construction without compiling an attention kernel.
+    monkeypatch.setattr(dspark, "_flex_kernel", lambda: (flex.create_block_mask, None))
+    model = _tiny_model(block_causal=causal)
+    anchors = torch.tensor([[2, 6, 0]])
+    starts = torch.tensor([[0, 4, 0]])
+    keep = torch.tensor([[True, True, False]])
+    ctx_len, draft_len = 8, anchors.numel() * BLOCK
+    expected = torch.zeros(1, 1, draft_len, ctx_len + draft_len, dtype=torch.bool)
+    for block, (start, end) in enumerate([(0, 2), (4, 6)]):
+        for slot in range(BLOCK):
+            query = block * BLOCK + slot
+            expected[0, 0, query, start:end] = True
+            draft_start = ctx_len + block * BLOCK
+            expected[
+                0, 0, query, draft_start : draft_start + (slot + 1 if causal else BLOCK)
+            ] = True
+
+    dense = model._build_dual_source_mask(anchors, keep, ctx_len, starts)
+    block_mask, keep_rows = model._build_dual_source_block_mask(
+        anchors, keep, ctx_len, starts
+    )
+    visible = block_mask.mask_mod(
+        torch.tensor(0),
+        torch.tensor(0),
+        torch.arange(draft_len).view(-1, 1),
+        torch.arange(ctx_len + draft_len).view(1, -1),
+    )
+    assert torch.equal(dense, expected)
+    assert torch.equal(visible & keep_rows, expected)
+    # A dropped query retains its own diagonal in flex, then is zeroed.
+    assert visible[:, ctx_len:].diag().all()
+
+
+def _pack_metadata(model, batch, documents, anchors, decay_gamma=4.0):
+    anchors = torch.tensor([anchors])
+    return model.prepare_loss_metadata(
+        batch["input_ids"],
+        batch["loss_mask"],
+        decay_gamma,
+        anchors=anchors,
+        block_keep_mask=anchors >= 0,
+        document_ids=torch.tensor([documents]),
+    )
+
+
+def test_packed_forward_matches_scoring_the_same_document_alone():
+    model = _tiny_model(block_causal=True, loss_denominator="count")
+    batch = _batch(batch_size=1, seq_len=12)
+    docs = [0] * 5 + [1] * 5 + [-1] * 2
+    packed = _pack_metadata(model, batch, docs, [6])
+    assert packed["position_ids"].tolist() == [[0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1]]
+    assert packed["context_start"].tolist() == [[5]]
+
+    separate = {
+        name: (
+            tensor[:, 5:10]
+            if name
+            in {
+                "input_ids",
+                "token_embeds",
+                "aux_hidden_states",
+                "loss_mask",
+                "target_hidden_states",
+            }
+            else tensor
+        )
+        for name, tensor in batch.items()
+    }
+    alone = _pack_metadata(model, separate, [0] * 5, [1])
+    with torch.no_grad():
+        packed_result = model(**batch, loss_metadata=packed)
+        alone_result = model(**separate, loss_metadata=alone)
+    torch.testing.assert_close(packed_result, alone_result)
+
+
+def test_pack_loss_uses_scored_positions_without_cross_rank_pooling(monkeypatch):
+    model = _tiny_model(block_causal=True, loss_denominator="count")
+    batch = _batch(batch_size=1, seq_len=12)
+    docs = [0] * 5 + [1] * 5 + [-1] * 2
+    batch["loss_mask"][0, 3] = 0  # an interruption stops the scored prefix
+    gamma = 2.0
+    metadata = _pack_metadata(model, batch, docs, [1, 4, 6, 9, 10, -1], gamma)
+    assert metadata["eval_mask"].tolist() == [
+        [[1, 0, 0], [0, 0, 0], [1, 1, 1], [0, 0, 0], [0, 0, 0], [0, 0, 0]]
+    ]
+    assert metadata["local_den"].item() == 4  # only two anchors have scores
+    assert metadata["decay_weight_mask"].sum() < metadata["local_den"]
+    monkeypatch.setattr(dspark.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dspark.dist, "get_world_size", lambda: 4)
+
+    def reject_all_reduce(*args, **kwargs):
+        pytest.fail("packed forward must not pool its denominator across ranks")
+
+    monkeypatch.setattr(dspark.dist, "all_reduce", reject_all_reduce)
+    out = model(
+        **batch, loss_metadata=metadata, ce_alpha=1.0, l1_alpha=0.0, conf_alpha=0.0
+    )
+    decay = torch.exp(-torch.arange(BLOCK) / gamma)
+    expected = (out["position_ce_sums"] * decay).sum() / (4.0 + 1e-6)
+    torch.testing.assert_close(out["total_loss"], expected)
+    torch.testing.assert_close(out["position_counts"], torch.tensor([2.0, 1.0, 1.0]))
+    assert out["block_count"].item() == 2
+
+
+def test_teacher_argmax_ce_keeps_dataset_markov_history():
+    model = _tiny_model(ce_label="teacher_argmax")
+    batch = _batch(batch_size=1, seq_len=8)
+    batch["input_ids"][0, :4] = torch.tensor([8, 9, 10, 11])
+    batch["token_embeds"] = batch["embed_weight"][batch["input_ids"]]
+    head = batch["teacher_lm_head_weight"].zero_()
+    head[1:4, :3] = torch.eye(3)
+    target_hidden = batch["target_hidden_states"].zero_()
+    target_hidden[0, :3, :3] = torch.eye(3) * 4
+    metadata = _pack_metadata(model, batch, [0] * 8, [0], decay_gamma=0.0)
+    calls = {}
+
+    def capture_norm(_module, _args, hidden):
+        calls["hidden"] = hidden
+
+    def capture_markov(_module, args, bias):
+        calls["prev"], calls["bias"] = args[0], bias
+
+    with torch.no_grad():
+        h1 = model.norm.register_forward_hook(capture_norm)
+        h2 = model.markov_head.register_forward_hook(capture_markov)
+        try:
+            result = model(
+                **batch, l1_alpha=0.0, conf_alpha=0.0, loss_metadata=metadata
+            )
+        finally:
+            h1.remove()
+            h2.remove()
+
+    assert calls["prev"].tolist() == [[[8, 9, 10]]]
+    logits = calls["hidden"][0] @ head.T + calls["bias"][0, 0]
+    labels = torch.tensor([1, 2, 3])
+    ce = torch.nn.functional.cross_entropy(logits, labels, reduction="none")
+    torch.testing.assert_close(result["position_ce_sums"], ce)
+    torch.testing.assert_close(
+        result["position_correct"], (logits.argmax(dim=-1) == labels).float()
+    )
+    batch["target_hidden_states"] = None
+    with pytest.raises(ValueError, match="teacher-argmax CE labels"):
+        model(**batch, l1_alpha=0.0, conf_alpha=0.0, loss_metadata=metadata)
+
+
+def test_packed_loss_chunks_recompute_and_match_outputs_and_gradients(monkeypatch):
+    options = {
+        "block_causal": True,
+        "ce_label": "teacher_argmax",
+        "loss_denominator": "count",
+    }
+    whole = _tiny_model(**options)
+    chunked = _tiny_model(**options, loss_chunk_anchors=2)
+    chunked.load_state_dict(whole.state_dict())
+    batch = _batch(batch_size=1, seq_len=14)
+    metadata = _pack_metadata(whole, batch, [0] * 6 + [1] * 7 + [-1], [1, 3, 5, 6, 10])
+    seen = []
+    original = chunked._anchor_loss_terms
+
+    def record_chunks(hidden, *args):
+        seen.append(hidden.shape[1])
+        return original(hidden, *args)
+
+    monkeypatch.setattr(chunked, "_anchor_loss_terms", record_chunks)
+    expected = whole(**batch, loss_metadata=metadata)
+    actual = chunked(**batch, loss_metadata=metadata)
+    assert seen == [2, 2, 1]
+    torch.testing.assert_close(actual, expected)
+    expected["total_loss"].backward()
+    actual["total_loss"].backward()
+    assert seen == [2, 2, 1, 1, 2, 2]
+    for p1, p2 in zip(whole.parameters(), chunked.parameters(), strict=True):
+        torch.testing.assert_close(p1.grad, p2.grad)
+    with torch.no_grad():
+        torch.testing.assert_close(chunked(**batch, loss_metadata=metadata), expected)
+
+
+def test_strict_flex_rejects_unavailable_kernel_without_dense_fallback(monkeypatch):
+    monkeypatch.delenv("TORCHDYNAMO_DISABLE", raising=False)
+    monkeypatch.delenv("TORCH_COMPILE_DISABLE", raising=False)
+    requests = []
+
+    def unavailable(*, strict=False):
+        requests.append(strict)
+
+    monkeypatch.setattr(dspark, "_flex_kernel", unavailable)
+    model = _tiny_model(require_compiled_flex=True)
+    with pytest.raises(RuntimeError, match="requires compiled flex_attention"):
+        dspark.require_compiled_flex_attention()
+    with pytest.raises(RuntimeError, match="requires compiled flex_attention"):
+        model(**_batch())
+    assert requests == [True, True]
+    monkeypatch.setenv("TORCH_COMPILE_DISABLE", "1")
+    with pytest.raises(RuntimeError, match="TORCH_COMPILE_DISABLE=1"):
+        dspark.require_compiled_flex_attention()
+    assert requests == [True, True]
+
+
+def test_strict_flex_resolves_the_inductor_fullgraph_path(
+    monkeypatch, fresh_flex_kernel
+):
+    flex = pytest.importorskip("torch.nn.attention.flex_attention")
+    monkeypatch.delenv("TORCHDYNAMO_DISABLE", raising=False)
+    monkeypatch.delenv("TORCH_COMPILE_DISABLE", raising=False)
+    invocations = []
+
+    def compile_wrapper(fn, **kwargs):
+        invocations.append((fn, kwargs))
+
+        def fake_compiled(q, *args, **kwargs):
+            # Confirm attention did route its Q through the compiled callable.
+            invocations.append(q.shape)
+            return torch.zeros_like(q[..., :8])
+
+        return fake_compiled
+
+    monkeypatch.setattr(torch, "compile", compile_wrapper)
+    monkeypatch.setattr(dspark, "_flex_kernel", fresh_flex_kernel)
+    model = _tiny_model(block_causal=True, require_compiled_flex=True, num_layers=1)
+    result = model(**_batch(batch_size=1))
+    assert torch.isfinite(result["total_loss"])
+    assert invocations == [
+        (flex.flex_attention, {"backend": "inductor", "fullgraph": True}),
+        (1, 4, 4 * BLOCK, 16),
+    ]

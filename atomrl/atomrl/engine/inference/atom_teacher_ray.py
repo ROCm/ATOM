@@ -87,7 +87,8 @@ class AtomTeacherRayActor:
             )
 
         atom_config = _object_to_dict(teacher_cfg.atom)
-        atom_config.setdefault("runner_qualname", _RUNNER_QUALNAME)
+        if atom_config.get("model_variant") is None:
+            atom_config.setdefault("runner_qualname", _RUNNER_QUALNAME)
 
         self._engine = AtomTeacherEngine(
             model_name=teacher_cfg.model_name or self.config.policy.model_name,
@@ -140,6 +141,9 @@ class AtomTeacherRayActor:
 
     def export_static_weights(self, output_path: str) -> str:
         """Write one shared copy for the draft ranks; avoid Ray tensor transfer."""
+        settings = _object_to_dict(self.config.algorithm.teacher.atom)
+        if settings.get("model_variant") == "kimi_k3_1_pro":
+            raise RuntimeError("export Pro teacher weights on the draft node")
         path = Path(output_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(f"{path.suffix}.tmp-{os.getpid()}")

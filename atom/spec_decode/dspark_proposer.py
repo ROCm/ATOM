@@ -7,6 +7,7 @@ from torch import nn
 from torch.profiler import record_function
 
 from atom.distributed.dcp_utils import get_dcp_rank, get_dcp_world_size
+from atom.model_engine.block_manager import speculative_kv_token_capacity
 from atom.spec_decode.draft_graph import DraftGraph, StagedInput
 from atom.spec_decode.drafter import (
     AuxCaptureSpec,
@@ -63,6 +64,10 @@ class DSparkProposer(Drafter):
     reads_dense_decode_metadata = False
 
     def __init__(self, atom_config, device: torch.device, runner):
+        # Needed during standalone draft construction to reject unsupported
+        # causal MLA sharding before allocating the model.
+        self.dcp_world_size = get_dcp_world_size()
+        self.dcp_rank = get_dcp_rank()
         super().__init__(atom_config, device, runner)
         # Confidence-scheduled verification (Level B, variable-length verify) is
         # DSpark-only. The ell (per-request verify length) machinery lives in a
@@ -80,8 +85,6 @@ class DSparkProposer(Drafter):
         # terms; a draft that declares a `kv_pool_spec` owns a pool outside
         # the DCP group, which is not (`_draft_is_dcp_sharded`). 1 when -dcp is
         # unset.
-        self.dcp_world_size = get_dcp_world_size()
-        self.dcp_rank = get_dcp_rank()
         if self._with_draft:
             self._init_draft_block_buffers()
 
@@ -287,13 +290,11 @@ class DSparkProposer(Drafter):
             # Holds the pad tail's own first page ids while it borrows block 0
             # -- see `_build_paged_block_metadata`.
             self._blk_saved_page0 = torch.zeros(max_bs, **i32)
-            # kv_indptr[-1] = sum(ctx_lens) = sum(anchor + 1 + T). An anchor can
-            # sit at max_model_len - 1, so each request contributes up to
-            # max_model_len + T entries -- pad by max_bs * T so the unchecked
-            # kv_indices_generate_triton write can never run past the buffer.
-            self._blk_kv_indices = torch.zeros(
-                max_bs * (self.config.max_model_len + t), **i32
-            )
+            # The last verify window can accept tokens beyond the API cap
+            # before the scheduler trims output. Use the same token bound as
+            # the block table for the unchecked CSR generator's destination.
+            max_tokens = speculative_kv_token_capacity(self.config.max_model_len, t)
+            self._blk_kv_indices = torch.zeros(max_bs * max_tokens, **i32)
 
         self._blk_dtype_q = None
 
@@ -365,15 +366,15 @@ class DSparkProposer(Drafter):
         # max_split_per_batch only exists in newer aiter builds; feature-detect
         # it (as aiter_mla does) so old builds don't hit a TypeError. Cache the
         # kwargs so the sizing (info) and fill (get_mla_metadata_v1) calls agree.
-        # The block pass is a bs=1, non-causal (msk0) decode over the FULL target
-        # context, so a hardcoded 16 pins it to 16 of the machine's clusters and
-        # starves it at long ctx (~392us at 256k). Take the budget from the
-        # machine like the rest of the decode path (_MLA_SPLIT_BUDGET_AUTO=-1).
+        # The block can attend the full target context, so let it use the
+        # machine's split budget instead of pinning it to 16 clusters.
         self._blk_split_kwargs = (
             {"max_split_per_batch": _MLA_SPLIT_BUDGET_AUTO}
             if _MLA_META_SUPPORTS_MAX_SPLIT
             else {}
         )
+        # Causality trims each query tile's KV tail during fill; it does not
+        # change the query tiling or the split budget that bounds these sizes.
         (
             (wmd_sz, wmd_ty),
             (wip_sz, wip_ty),
@@ -414,6 +415,16 @@ class DSparkProposer(Drafter):
         """
         return self.speculative_config.use_dspark_with_draft()
 
+    @property
+    def _block_causal(self) -> bool:
+        return bool(
+            getattr(
+                self.speculative_config.draft_model_hf_config,
+                "full_attention_causal",
+                False,
+            )
+        )
+
     def _build_draft_model(self, model_class) -> nn.Module:
         if not self._with_draft:
             # V4: the draft is part of the target checkpoint and shares its
@@ -436,6 +447,16 @@ class DSparkProposer(Drafter):
                 getattr(model, "model", model).do_not_compile = True
                 logger.info("DSpark draft: torch.compile disabled by env.")
             return model
+
+        if (
+            self._block_causal
+            and model_class.block_attention_is_mla
+            and self.dcp_world_size > 1
+        ):
+            raise ValueError(
+                "A causal DSpark MLA draft requires decode_context_parallel_size=1: "
+                "its standalone work plan does not describe round-robin causal KV."
+            )
 
         # Standalone draft: build from the DRAFT's own hf_config, exactly as
         # EagleProposer does for eagle3. Shallow-copy rather than deepcopy --
@@ -959,10 +980,8 @@ class DSparkProposer(Drafter):
         block_size = self.runner.block_size
         running_bs = anchor_positions.shape[0]
 
-        # The block is bidirectional -- every draft position attends the whole
-        # block -- so the MLA decode runs non-causal. The target rebuilds its
-        # own metadata (causal defaults True), so this never leaks back.
-        attn_metadata.causal = False
+        # The target rebuilds its own metadata (causal defaults True).
+        attn_metadata.causal = self._block_causal
 
         # Filled for the PADDED batch: the backbone runs the pad rows too, so
         # they need positions to embed and rotate.
@@ -1139,7 +1158,9 @@ class DSparkProposer(Drafter):
         # The pad tail needs no `_blk_last_page_lens` of its own: they are all
         # ones already, which is what one page holding one token means.
         attn_metadata.kv_last_page_lens = self._blk_last_page_lens[:running_bs]
-        # Build persistent (ps=1) MLA-decode metadata
+        # The CSR addresses token slots, not scheduler blocks. The persistent
+        # MLA decode views the cache at page size 1, so its work plan must use
+        # the same units. The scheduler block size only locates those slots.
         from atom.model_ops.attentions.aiter_mla import get_mla_metadata_v1
 
         dtype_kv = dtype_q
@@ -1150,15 +1171,15 @@ class DSparkProposer(Drafter):
             attn_metadata.kv_last_page_lens,  # kv_last_page_lens
             self._blk_padded_heads,
             1,  # nhead_kv
-            False,  # is_causal (non-causal block)
+            attn_metadata.causal,
             ps["work_meta_data"],
             ps["work_info_set"],
             ps["work_indptr"],
             ps["reduce_indptr"],
             ps["reduce_final_map"],
             ps["reduce_partial_map"],
-            page_size=block_size,
-            kv_granularity=max(block_size, 16),
+            page_size=1,
+            kv_granularity=16,
             max_seqlen_qo=T,
             uni_seqlen_qo=T,
             fast_mode=True,
@@ -1225,7 +1246,7 @@ class DSparkProposer(Drafter):
         staged: dict[str, torch.Tensor],  # the anchors, at `running_bs`
         scheduled_bs: int,
     ) -> torch.Tensor:
-        """Kimi-K3 DSpark: one non-causal block pass over the paged latent cache.
+        """Kimi-K3 DSpark: one block pass over the paged latent cache.
 
         The target context is already in the draft's latent cache (absorbed by
         `compute_draft_kv`); this builds the block's own metadata and runs it.

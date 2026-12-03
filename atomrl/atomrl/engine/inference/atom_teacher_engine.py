@@ -148,6 +148,154 @@ def _validate_aux_layer_ids(aux_layer_ids: list[Any], num_layers: int) -> list[i
     return layer_ids
 
 
+_KIMI_K31_PRO = "kimi_k3_1_pro"
+_KIMI_K31_PRO_TAPS = (75, 79, 83, 87, 91)
+_KIMI_K31_PRO_RUNNER = "atomrl.engine.inference.atom_runner_ext.KimiK31ProTeacherRunner"
+_KIMI_K31_PRO_ENGINE_SETTINGS = {
+    "tensor_parallel_size": 8,
+    "decode_context_parallel_size": 8,
+    "kv_cache_block_size": 128,
+    "kv_cache_dtype": "bf16",
+    "index_cache_dtype": "fp8",
+    "enforce_eager": False,
+    "enable_chunked_prefill": False,
+    "enable_prefix_caching": False,
+    "runner_qualname": _KIMI_K31_PRO_RUNNER,
+}
+
+
+def _prepare_atom_teacher_settings(
+    atom_config: dict[str, Any], tensor_parallel_size: int, aux_layer_ids: list[int]
+) -> tuple[dict[str, Any], str | None, str | None]:
+    """Split worker-only YAML options from the ATOM settings sent to the engine."""
+    settings = dict(atom_config)
+    variant = settings.pop("model_variant", None)
+    alloc_conf = settings.pop("pytorch_alloc_conf", None)
+    if alloc_conf is not None and not isinstance(alloc_conf, str):
+        raise ValueError("teacher.atom.pytorch_alloc_conf must be a string")
+    if variant is None:
+        return settings, alloc_conf, variant
+    if variant != _KIMI_K31_PRO:
+        raise ValueError(f"Unknown teacher.atom.model_variant: {variant!r}")
+
+    if tensor_parallel_size != 8:
+        raise ValueError(f"{variant} requires teacher.tensor_parallel_size: 8")
+    if tuple(aux_layer_ids or ()) != _KIMI_K31_PRO_TAPS:
+        raise ValueError(
+            f"{variant} requires aux_hidden_state_layer_ids: {list(_KIMI_K31_PRO_TAPS)}"
+        )
+    if alloc_conf not in (
+        None,
+        "",
+        "expandable_segments:False",
+        "expandable_segments:True",
+    ):
+        raise ValueError(
+            f"{variant} accepts only the native allocator or "
+            "pytorch_alloc_conf: 'expandable_segments:True'"
+        )
+    # This variant has a stricter capture contract than the legacy runner.
+    runner = settings.get("runner_qualname")
+    if runner is not None and runner != _KIMI_K31_PRO_RUNNER:
+        raise ValueError(f"{variant} requires runner_qualname={_KIMI_K31_PRO_RUNNER}")
+    settings["runner_qualname"] = _KIMI_K31_PRO_RUNNER
+    if (
+        settings.get("tensor_parallel_size", tensor_parallel_size)
+        != tensor_parallel_size
+    ):
+        raise ValueError(
+            "teacher.atom.tensor_parallel_size must match teacher.tensor_parallel_size"
+        )
+    _require_pro_engine_settings(
+        {**settings, "tensor_parallel_size": tensor_parallel_size}
+    )
+
+    # Start with the source recipe's budgets. A different GPU or batch geometry
+    # may need an explicit override; the worker logs what the engine applied.
+    settings.setdefault(
+        "gpu_memory_utilization",
+        0.89 if alloc_conf == "expandable_segments:True" else 0.86,
+    )
+    return settings, alloc_conf, variant
+
+
+def _require_pro_engine_settings(settings: dict[str, Any]) -> None:
+    for key, expected in _KIMI_K31_PRO_ENGINE_SETTINGS.items():
+        if settings.get(key) != expected:
+            raise ValueError(f"{_KIMI_K31_PRO} requires {key}={expected!r}")
+    compilation = settings.get("compilation_config")
+    if (
+        not isinstance(compilation, dict)
+        or type(compilation.get("level")) is not int
+        or compilation["level"] != 0
+        or compilation.get("cudagraph_mode") != "FULL"
+        or compilation.get("use_cudagraph", True) is not True
+    ):
+        raise ValueError(
+            f"{_KIMI_K31_PRO} requires compilation_config: "
+            "{level: 0, cudagraph_mode: FULL} with use_cudagraph enabled"
+        )
+
+
+def _verify_pro_engine_settings(
+    config: Any, requested: dict[str, Any], full_graph_mode: Any
+) -> dict[str, Any]:
+    """Check normalized engine configuration, not the pre-launch YAML."""
+    keys = (
+        *_KIMI_K31_PRO_ENGINE_SETTINGS,
+        "max_model_len",
+        "max_num_batched_tokens",
+        "max_num_seqs",
+        "gpu_memory_utilization",
+    )
+    effective = {key: getattr(config, key) for key in keys}
+    compilation = config.compilation_config
+    effective["compilation_config"] = {
+        "level": compilation.level,
+        "cudagraph_mode": getattr(compilation.cudagraph_mode, "name", None),
+        "use_cudagraph": compilation.use_cudagraph,
+    }
+    drift = {
+        key: (requested[key], effective[key])
+        for key in keys
+        if key in requested and requested[key] != effective[key]
+    }
+    if (
+        compilation.level != 0
+        or compilation.cudagraph_mode is not full_graph_mode
+        or compilation.use_cudagraph is not True
+    ):
+        drift["compilation_config"] = (
+            {"level": 0, "cudagraph_mode": "FULL", "use_cudagraph": True},
+            effective["compilation_config"],
+        )
+    if drift:
+        raise RuntimeError(
+            f"Pro teacher engine config drift (requested, effective): {drift}"
+        )
+    return effective
+
+
+def _configure_pro_hidden_states(
+    engine: Any, aux_layer_ids: list[int], mooncake: dict
+) -> None:
+    replies = engine.collective_rpc(
+        "configure_hidden_states", args=(aux_layer_ids, mooncake)
+    )
+    ranks = sorted(reply.tp_rank for reply in replies)
+    if ranks != list(range(engine.config.tensor_parallel_size)):
+        raise RuntimeError(
+            f"Pro teacher expected one capture-hook reply per TP rank; got {ranks}"
+        )
+    failures = {
+        reply.tp_rank: reply.error if not reply.ok else reply.value
+        for reply in replies
+        if not reply.ok or reply.value != aux_layer_ids
+    }
+    if failures:
+        raise RuntimeError(f"Pro teacher capture hooks did not initialize: {failures}")
+
+
 _HIDDEN_XFER_DIR = os.environ.get(
     "ATOMRL_TEACHER_HIDDEN_DIR",
     "/dev/shm/atomrl_teacher_hidden",
@@ -183,7 +331,6 @@ for _p in ["/root/atomrl", os.getcwd()]:
         sys.path.insert(0, _p)
 
 # ---- Isolate from torchrun environment ----
-os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
 for key in list(os.environ.keys()):
     if any(key.startswith(p) for p in [
         "MASTER_ADDR", "MASTER_PORT", "RANK", "LOCAL_RANK",
@@ -219,6 +366,7 @@ atom_extra = json.loads(atom_args_json)
 aux_ids_json = sys.argv[9] if len(sys.argv) > 9 else "[]"
 aux_layer_ids_arg = json.loads(aux_ids_json)
 strict_engine_config = (sys.argv[10] if len(sys.argv) > 10 else "0") == "1"
+is_kimi_k31_pro = (sys.argv[11] if len(sys.argv) > 11 else "0") == "1"
 
 os.makedirs(hidden_dir, exist_ok=True)
 
@@ -229,43 +377,58 @@ num_layers = hf_text.num_hidden_layers
 hidden_dim = hf_text.hidden_size
 norm_eps = getattr(hf_text, "rms_norm_eps", 1e-6)
 
-from safetensors.torch import load_file as st_load
-st_files = sorted(glob.glob(os.path.join(model_path, "*.safetensors")))
-
-lm_head_weight = embed_weight = norm_weight = None
-
-for sf in st_files:
-    tensors = st_load(sf, device="cpu")
-    for name, tensor in tensors.items():
-        if "lm_head" in name and "weight" in name and lm_head_weight is None:
-            lm_head_weight = tensor
-        if "embed_tokens" in name and "weight" in name and embed_weight is None:
-            embed_weight = tensor
-        if norm_weight is None and "norm.weight" in name and "layer" not in name:
-            if any(p in name for p in ["model.norm.weight",
-                                        "language_model.model.norm.weight"]):
-                norm_weight = tensor
-    del tensors
-    if all(w is not None for w in [lm_head_weight, embed_weight, norm_weight]):
-        break
-
-if lm_head_weight is None or embed_weight is None:
-    raise RuntimeError(
-        f"Could not find lm_head/embed_tokens weights in {model_path}. "
-        f"Searched {len(st_files)} safetensors files."
+# Configured layer ids are used as given; Eagle3's 3-layer heuristic applies
+# only when none are configured.
+if aux_layer_ids_arg:
+    from atomrl.engine.inference.atom_teacher_engine import _validate_aux_layer_ids
+    aux_layer_ids = _validate_aux_layer_ids(aux_layer_ids_arg, num_layers)
+else:
+    aux_layer_ids = [1, num_layers // 2 - 1, num_layers - 4]
+    logger.info(
+        "No aux layer ids configured; using the Eagle3 3-layer heuristic %s",
+        aux_layer_ids,
     )
 
-torch.save(lm_head_weight, os.path.join(hidden_dir, "lm_head_weight.pt"))
-torch.save(embed_weight, os.path.join(hidden_dir, "embed_weight.pt"))
-if norm_weight is not None:
-    torch.save({"weight": norm_weight, "eps": norm_eps},
-               os.path.join(hidden_dir, "norm_weight.pt"))
-logger.info(
-    "Weights saved: lm_head=%s, embed=%s, norm=%s",
-    lm_head_weight.shape, embed_weight.shape,
-    norm_weight.shape if norm_weight is not None else "N/A",
-)
-del lm_head_weight, embed_weight, norm_weight
+# Pro's draft node reads its own checkpoint index; don't materialize another
+# copy in each teacher's shared-memory directory.
+if not is_kimi_k31_pro:
+    from safetensors.torch import load_file as st_load
+    st_files = sorted(glob.glob(os.path.join(model_path, "*.safetensors")))
+
+    lm_head_weight = embed_weight = norm_weight = None
+
+    for sf in st_files:
+        tensors = st_load(sf, device="cpu")
+        for name, tensor in tensors.items():
+            if "lm_head" in name and "weight" in name and lm_head_weight is None:
+                lm_head_weight = tensor
+            if "embed_tokens" in name and "weight" in name and embed_weight is None:
+                embed_weight = tensor
+            if norm_weight is None and "norm.weight" in name and "layer" not in name:
+                if any(p in name for p in ["model.norm.weight",
+                                            "language_model.model.norm.weight"]):
+                    norm_weight = tensor
+        del tensors
+        if all(w is not None for w in [lm_head_weight, embed_weight, norm_weight]):
+            break
+
+    if lm_head_weight is None or embed_weight is None:
+        raise RuntimeError(
+            f"Could not find lm_head/embed_tokens weights in {model_path}. "
+            f"Searched {len(st_files)} safetensors files."
+        )
+
+    torch.save(lm_head_weight, os.path.join(hidden_dir, "lm_head_weight.pt"))
+    torch.save(embed_weight, os.path.join(hidden_dir, "embed_weight.pt"))
+    if norm_weight is not None:
+        torch.save({"weight": norm_weight, "eps": norm_eps},
+                   os.path.join(hidden_dir, "norm_weight.pt"))
+    logger.info(
+        "Weights saved: lm_head=%s, embed=%s, norm=%s",
+        lm_head_weight.shape, embed_weight.shape,
+        norm_weight.shape if norm_weight is not None else "N/A",
+    )
+    del lm_head_weight, embed_weight, norm_weight
 
 # ---- Create AsyncLLMEngine (handles TP internally) ----
 from atom.rollout.async_engine import AsyncLLMEngine
@@ -283,7 +446,7 @@ engine_kwargs = dict(
 for k, v in atom_extra.items():
     engine_kwargs[k] = v
 
-if strict_engine_config:
+if strict_engine_config or is_kimi_k31_pro:
     from dataclasses import fields as _dc_fields
     from atom.config import Config as _AtomConfig
     from atomrl.engine.inference.atom_teacher_engine import (
@@ -300,23 +463,38 @@ if strict_engine_config:
         engine_kwargs, engine_kwargs.get("max_model_len", max_seq)
     )
 
+if is_kimi_k31_pro:
+    from atom.config import CUDAGraphMode
+    from atomrl.engine.inference.atom_teacher_engine import (
+        _configure_pro_hidden_states,
+        _verify_pro_engine_settings,
+    )
+    if engine_kwargs.get("max_model_len", max_seq) < max_seq:
+        raise ValueError("Pro teacher max_model_len must cover the training window")
+    # Config constructs CompilationConfig from a dict, but doesn't turn the
+    # mode name into the enum the runner uses to choose its graph path.
+    compilation = engine_kwargs["compilation_config"]
+    engine_kwargs["compilation_config"] = dict(
+        compilation, cudagraph_mode=CUDAGraphMode[compilation["cudagraph_mode"]],
+    )
+    logger.info(
+        "Pro teacher worker allocator=%s; selected gpu_memory_utilization=%s",
+        os.environ.get("PYTORCH_CUDA_ALLOC_CONF") or "native defaults",
+        engine_kwargs["gpu_memory_utilization"],
+    )
+
 logger.info("Creating AsyncLLMEngine: %s", engine_kwargs)
 engine = AsyncLLMEngine(model_path, **engine_kwargs)
 logger.info("AsyncLLMEngine created successfully")
+if is_kimi_k31_pro:
+    try:
+        effective = _verify_pro_engine_settings(engine.config, engine_kwargs, CUDAGraphMode.FULL)
+    except Exception:
+        engine.shutdown()
+        raise
+    logger.info("Pro teacher effective engine settings: %s", effective)
 
 # ---- Configure hidden states extraction ----
-# Configured layer ids are used as given; Eagle3's 3-layer heuristic applies
-# only when none are configured.
-if aux_layer_ids_arg:
-    from atomrl.engine.inference.atom_teacher_engine import _validate_aux_layer_ids
-    aux_layer_ids = _validate_aux_layer_ids(aux_layer_ids_arg, num_layers)
-else:
-    aux_layer_ids = [1, num_layers // 2 - 1, num_layers - 4]
-    logger.info(
-        "No aux layer ids configured; using the Eagle3 3-layer heuristic %s",
-        aux_layer_ids,
-    )
-
 max_seq = engine_kwargs.get("max_model_len", max_seq)
 
 mooncake_config = {
@@ -349,7 +527,14 @@ if aux_layer_ids_arg:
     )
 # Forward hooks capture each tap's post-layer residual stream, through the
 # layer's own aux_hidden_state where it defines one; the semantics are fixed.
-engine.configure_hidden_states(aux_layer_ids, mooncake_config)
+if is_kimi_k31_pro:
+    try:
+        _configure_pro_hidden_states(engine, aux_layer_ids, mooncake_config)
+    except Exception:
+        engine.shutdown()
+        raise
+else:
+    engine.configure_hidden_states(aux_layer_ids, mooncake_config)
 logger.info("Hidden states configured: aux_layers=%s", aux_layer_ids)
 
 # ---- Signal ready ----
@@ -461,6 +646,8 @@ class AtomTeacherEngine:
     ) -> None:
         """
         Args:
+            atom_config: ATOM engine kwargs, plus teacher-worker settings
+                ``model_variant`` and ``pytorch_alloc_conf``.
             aux_layer_ids: Decoder layers whose hidden states are captured.
                 Empty selects Eagle3's three-layer heuristic.
             key_prefix: Prefix of the Mooncake keys this engine writes, so
@@ -498,7 +685,6 @@ class AtomTeacherEngine:
         self._mooncake_config = mooncake_config
         self._transport = transport
         self._quantization = quantization
-        self._atom_config = atom_config or {}
         self._max_batch = max_batch_size
         self._max_seq = max_seq_len
         self._local_device = local_device or torch.device("cuda:0")
@@ -522,6 +708,13 @@ class AtomTeacherEngine:
         self._cmd_lock = threading.Lock()
         self._aux_layer_indices: list[int] = []
         self._mooncake_store: Any = None
+        self._atom_config, self._alloc_conf, self._model_variant = (
+            _prepare_atom_teacher_settings(
+                atom_config or {}, self._tp_size, self._configured_aux_layer_ids
+            )
+        )
+        if self._model_variant == _KIMI_K31_PRO:
+            self._atom_config.setdefault("max_model_len", self._max_seq)
 
     @property
     def is_alive(self) -> bool:
@@ -780,6 +973,13 @@ class AtomTeacherEngine:
         env["HIP_VISIBLE_DEVICES"] = gpu_str
         env.pop("ROCR_VISIBLE_DEVICES", None)
         env.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+        if self._alloc_conf is not None or self._model_variant == _KIMI_K31_PRO:
+            # PyTorch aliases can take precedence over CUDA_ALLOC_CONF.
+            # Don't let the trainer's allocator replace the worker's.
+            env.pop("PYTORCH_ALLOC_CONF", None)
+            env.pop("PYTORCH_HIP_ALLOC_CONF", None)
+        if self._alloc_conf:
+            env["PYTORCH_CUDA_ALLOC_CONF"] = self._alloc_conf
         for key in list(env.keys()):
             if any(
                 key.startswith(p)
@@ -812,7 +1012,7 @@ class AtomTeacherEngine:
             env.pop("ATOMRL_ATOM_KEY_PREFIX", None)
         env["MOONCAKE_LOG_LEVEL"] = "FATAL"
         env["AITER_LOG_LEVEL"] = "WARNING"
-        if "AITER_CONFIG_GEMM_BF16" not in env:
+        if self._model_variant != _KIMI_K31_PRO and "AITER_CONFIG_GEMM_BF16" not in env:
             _bf16_cfg = ""
             aiter_root = os.environ.get("AITER_DIR", "/workspace/aiter")
             _bf16_cfg = os.path.join(
@@ -950,6 +1150,7 @@ class AtomTeacherEngine:
                 atom_args_json,
                 json.dumps(self._configured_aux_layer_ids),
                 "1" if self._strict_engine_config else "0",
+                "1" if self._model_variant == _KIMI_K31_PRO else "0",
             ],
             stdin=subprocess.DEVNULL,
             stdout=self._worker_log_f,

@@ -36,6 +36,7 @@ from __future__ import annotations
 import torch
 
 from atom.rollout.model_runner_ext import RLHFModelRunner
+from atomrl.engine.inference.atom_teacher_engine import _KIMI_K31_PRO_TAPS
 from atomrl.transfer.eagle_mooncake_store import SegmentedEagleMooncakeStore
 from atomrl.transfer.mooncake_config import MooncakeConfig
 
@@ -71,4 +72,33 @@ class AtomRLModelRunner(RLHFModelRunner):
         super()._store_hidden_states(batch)
 
 
-__all__ = ["AtomRLModelRunner"]
+class KimiK31ProTeacherRunner(AtomRLModelRunner):
+    """Hold K3.1 Pro to its five hooked taps, each read through ``aux_hidden_state``."""
+
+    _snapshot_hidden_states = True
+
+    def configure_hidden_states(self, aux_layer_ids, mooncake_config):
+        if sorted(aux_layer_ids) != list(_KIMI_K31_PRO_TAPS):
+            raise ValueError(f"{self.label}: expected Pro taps {_KIMI_K31_PRO_TAPS}")
+        layers = self._find_decoder_layers_for_capture()
+        if layers is None or self._model_forward_accepts_capture_arg():
+            raise RuntimeError(f"{self.label}: expected Pro hook-based capture")
+        for layer_idx in aux_layer_ids:
+            if layer_idx >= len(layers) or not callable(
+                getattr(layers[layer_idx], "aux_hidden_state", None)
+            ):
+                raise RuntimeError(
+                    f"{self.label}: Pro layer {layer_idx} lacks aux_hidden_state(output)"
+                )
+        return super().configure_hidden_states(aux_layer_ids, mooncake_config)
+
+    def _store_hidden_states(self, batch) -> None:
+        missing = self._aux_layer_ids.difference(self._captured_hidden_states)
+        if missing:
+            raise RuntimeError(
+                f"{self.label}: Pro hooks did not capture layers {sorted(missing)}"
+            )
+        super()._store_hidden_states(batch)
+
+
+__all__ = ["AtomRLModelRunner", "KimiK31ProTeacherRunner"]

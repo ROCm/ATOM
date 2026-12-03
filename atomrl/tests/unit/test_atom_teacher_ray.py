@@ -131,6 +131,21 @@ def test_actor_keeps_a_runner_named_in_the_config(tmp_path, fake_engine):
     assert atom_config["runner_qualname"] == "pkg.Runner"
 
 
+def test_actor_leaves_pro_runner_selection_to_the_worker(tmp_path, fake_engine):
+    _actor(
+        tmp_path,
+        overrides=[
+            "algorithm.teacher.atom.model_variant=kimi_k3_1_pro",
+            "algorithm.teacher.atom.pytorch_alloc_conf=expandable_segments:True",
+        ],
+    )
+
+    atom_config = fake_engine.instances[0].kwargs["atom_config"]
+    assert atom_config["model_variant"] == "kimi_k3_1_pro"
+    assert atom_config["pytorch_alloc_conf"] == "expandable_segments:True"
+    assert "runner_qualname" not in atom_config
+
+
 def test_gpu_lookup_does_not_start_ray_outside_a_worker(monkeypatch):
     def fail():
         raise AssertionError("ray.get_gpu_ids() would start a local cluster")
@@ -248,3 +263,14 @@ def test_shutdown_stops_the_engine(tmp_path, fake_engine):
     actor.shutdown()
 
     assert fake_engine.instances[0].shut_down == 1
+
+
+def test_pro_actor_cannot_export_static_weights_to_shared_storage(
+    tmp_path, fake_engine
+):
+    actor = _actor(tmp_path)
+    actor.config.algorithm.teacher.atom = {"model_variant": "kimi_k3_1_pro"}
+    target = tmp_path / "shared" / "teacher_static_weights.pt"
+    with pytest.raises(RuntimeError, match="on the draft node"):
+        actor.export_static_weights(str(target))
+    assert not target.parent.exists()

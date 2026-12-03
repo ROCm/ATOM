@@ -2466,6 +2466,7 @@ def _paged_proposer(
         max_model_len=max_model_len,
         kv_cache_dtype="auto",
     )
+    p.speculative_config = types.SimpleNamespace(draft_model_hf_config=draft_hf)
     p.dtype = torch.bfloat16
     p.model = model
     if model is None:

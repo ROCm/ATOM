@@ -38,3 +38,7 @@ The Kimi K2.5 recipe, its image, data and benchmarks are in
 The Kimi K3 DSpark recipe (bf16 draft, five nodes of 8× MI350X, ATOM teachers) is in
 [Kimi_K3_SDDD_MI350_ATOM/](Kimi_K3_SDDD_MI350_ATOM/README.md). It is not in
 `examples.yaml`: in this tree it has been tested on CPU only.
+
+The [Kimi K3.1 Pro BF16 DSpark recipe](Kimi_K3_1_Pro_SDDD_MI350_ATOM/README.md)
+adds packed causal MLA training, BF16 export and a native ATOM benchmark.
+It is not registered in `examples.yaml` pending GPU validation.

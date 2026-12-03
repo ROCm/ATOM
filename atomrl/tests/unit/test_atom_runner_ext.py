@@ -21,12 +21,14 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+import torch.nn.functional as F
 from atomrl.transfer.eagle_mooncake_store import SegmentedEagleMooncakeStore
 from atomrl.transfer.mooncake_config import MooncakeConfig
 
 _RUNNER_MODULE = "atomrl.engine.inference.atom_runner_ext"
 _ATOM_SOURCE = Path(__file__).resolve().parents[3] / "atom"
 _K3_TAPS = (2, 23, 47, 71, 89)
+_PRO_TAPS = (75, 79, 83, 87, 91)
 
 
 class _RecordingRLHFModelRunner:
@@ -118,7 +120,11 @@ def cpu_runners(monkeypatch):
 
     class ModelRunner:
         def forward(self, batch):
-            return self.run_model(torch.from_numpy(batch.scheduled_tokens), batch)
+            output = self.run_model(torch.from_numpy(batch.scheduled_tokens), batch)
+            # Scratch-buffer reuse after run_model but before the Mooncake put.
+            if self._snapshot_hidden_states:
+                output.fill_(-999)
+            return output
 
     def stub(name, **attrs):
         module = types.ModuleType(name)
@@ -268,6 +274,92 @@ def test_k3_taps_include_the_deferred_shared_experts(cpu_runners, monkeypatch):
     assert [put["key"] for put in puts] == ["long", "short"]
     for put, span in zip(puts, (slice(3), slice(3, 5)), strict=True):
         torch.testing.assert_close(put["hidden_states"], expected[span])
+
+
+@pytest.mark.parametrize("rank", [0, 7])
+def test_pro_forward_writes_settled_five_taps_and_independent_final_norm(
+    cpu_runners, monkeypatch, rank
+):
+    module, extractor = cpu_runners
+    call_order = []
+
+    class Layer(torch.nn.Module):
+        def __init__(self, idx):
+            super().__init__()
+            self.idx = idx
+
+        def forward(self, token_rows):
+            prefix = token_rows + self.idx
+            routed = torch.full_like(prefix, 10 + self.idx)
+            shared = torch.full_like(prefix, 100 + self.idx)
+            bank = torch.full_like(prefix, 1000)
+            # On this tap the extractor returns a view/alias of the prefix.
+            if self.idx == 87:
+                return prefix, None, None, bank
+            return prefix, routed, shared, bank
+
+        def aux_hidden_state(self, output):
+            call_order.append(self.idx)
+            return extractor(output)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.language_model = torch.nn.Module()
+            self.language_model.model = torch.nn.Module()
+            self.language_model.model.layers = torch.nn.ModuleList(
+                Layer(i) for i in range(92)
+            )
+
+        def forward(self, input_ids, positions):
+            rows = torch.stack([input_ids, positions + 1], dim=1).float()
+            for layer in self.language_model.model.layers:
+                out = layer(rows)
+                out[0].fill_(-1)
+            return F.rms_norm(rows, (2,), weight=torch.tensor([2.0, 3.0]), eps=1e-5)
+
+    runner, puts = _cpu_runner(
+        module.KimiK31ProTeacherRunner, Model(), monkeypatch, module, rank=rank
+    )
+    assert runner.configure_hidden_states(list(reversed(_PRO_TAPS)), {}) == list(
+        _PRO_TAPS
+    )
+    assert runner._use_hook_capture
+    batch = _capture_batch()
+    runner.forward(batch)
+
+    assert call_order == list(_PRO_TAPS)  # all ranks capture, even if they don't write
+    assert runner._captured_hidden_states is None
+    assert runner._captured_last_hidden_states is None
+    assert runner._hook_captured_hidden_states == {}
+    if rank:
+        assert puts == []
+        return
+
+    rows = torch.stack(
+        [torch.from_numpy(batch.scheduled_tokens), torch.arange(1, 6)], 1
+    ).float()
+    expected_aux = torch.cat(
+        [rows + (i if i == 87 else 3 * i + 110) for i in _PRO_TAPS], dim=1
+    )
+    expected_final = F.rms_norm(rows, (2,), weight=torch.tensor([2.0, 3.0]), eps=1e-5)
+    assert [put["key"] for put in puts] == ["long", "short"]
+    for put, span in zip(puts, (slice(3), slice(3, 5)), strict=True):
+        torch.testing.assert_close(put["hidden_states"], expected_aux[span])
+        torch.testing.assert_close(put["last_hidden_states"], expected_final[span])
+        torch.testing.assert_close(
+            put["input_ids"], torch.from_numpy(batch.scheduled_tokens[span])
+        )
+
+    def failed_put(**_):
+        raise RuntimeError("store unavailable")
+
+    runner._mooncake_store.put = failed_put
+    with pytest.raises(RuntimeError, match="store unavailable"):
+        runner.forward(batch)
+    assert runner._captured_hidden_states is None
+    assert runner._captured_last_hidden_states is None
+    assert runner._hook_captured_hidden_states == {}
 
 
 def test_layer_without_extractor_keeps_the_stock_tuple_rule(cpu_runners, monkeypatch):

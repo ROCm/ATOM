@@ -184,6 +184,13 @@ class RLHFModelRunner(
         config.parallel_config.data_parallel_size = 1
 
     _extract_mode: bool = False
+    _snapshot_hidden_states: bool = False
+
+    def _snapshot_captured_hidden_state(
+        self, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        hidden_states = hidden_states.detach()
+        return hidden_states.clone() if self._snapshot_hidden_states else hidden_states
 
     def _capture_layer_hidden_state(self, layer, output) -> torch.Tensor:
         """The post-layer residual stream a hook captures from ``output``."""
@@ -264,7 +271,9 @@ class RLHFModelRunner(
                     return
 
                 hidden_states = self._capture_layer_hidden_state(module, output)
-                self._hook_captured_hidden_states[layer_idx] = hidden_states.detach()
+                self._hook_captured_hidden_states[layer_idx] = (
+                    self._snapshot_captured_hidden_state(hidden_states)
+                )
 
             return hook
 
@@ -348,13 +357,13 @@ class RLHFModelRunner(
             with metrics.measure(batch) if metrics is not None else nullcontext():
                 positions = context.positions
                 if getattr(self, "_use_hook_capture", False):
-                    self._hook_captured_hidden_states = {}
+                    captured = self._hook_captured_hidden_states = {}
                     self._hook_capture_enabled = True
                     try:
                         hidden_states = self.model(input_ids, positions)
                     finally:
                         self._hook_capture_enabled = False
-                    captured = self._hook_captured_hidden_states
+                        self._hook_captured_hidden_states = {}
                 else:
                     result = self.model(
                         input_ids,
@@ -367,21 +376,25 @@ class RLHFModelRunner(
                         hidden_states = result
                         captured = {}
                 self._captured_hidden_states = captured
-                self._captured_last_hidden_states = hidden_states.detach()
+                self._captured_last_hidden_states = (
+                    self._snapshot_captured_hidden_state(hidden_states)
+                )
                 return hidden_states
 
         return super().run_model(input_ids, batch)
 
     @torch.inference_mode()
     def forward(self, batch: ScheduledBatch) -> ScheduledBatchOutput:
-        result = super().forward(batch)
-
-        if self._extract_mode and self._captured_hidden_states is not None:
-            self._store_hidden_states(batch)
+        if not self._extract_mode:
+            return super().forward(batch)
+        try:
+            result = super().forward(batch)
+            if self._captured_hidden_states is not None:
+                self._store_hidden_states(batch)
+            return result
+        finally:
             self._captured_hidden_states = None
             self._captured_last_hidden_states = None
-
-        return result
 
     def _store_hidden_states(self, batch: ScheduledBatch):
         """Write captured hidden states to Mooncake store, one entry per request."""

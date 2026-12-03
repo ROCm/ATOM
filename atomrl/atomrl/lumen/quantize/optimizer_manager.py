@@ -111,8 +111,11 @@ class FP32MasterWeightOptimizer(torch.optim.Optimizer):
     learning-rate schedulers and hooks work transparently.
     """
 
-    def __init__(self, params, optimizer_cls, **optimizer_kwargs):
+    def __init__(
+        self, params, optimizer_cls, *, zero_nan_grads=False, **optimizer_kwargs
+    ):
         model_params = list(params)
+        self._zero_nan_grads = zero_nan_grads
         self._model_params: list[nn.Parameter] = []
         self._fp32_masters: list[nn.Parameter | None] = []
 
@@ -172,6 +175,16 @@ class FP32MasterWeightOptimizer(torch.optim.Optimizer):
 
     def step_with_grad_norm(self, max_grad_norm: float) -> torch.Tensor:
         """Clip FP32 gradients, update finite steps, and return their norm."""
+        nan_flags = []
+        if self._zero_nan_grads:
+            # Match the Muon recipe: zero the entire affected tensor before
+            # clipping, so a NaN in one parameter need not skip every update.
+            with torch.no_grad():
+                for param in self._model_params:
+                    if param.grad is not None:
+                        has_nan = torch.isnan(param.grad).any()
+                        param.grad.masked_fill_(has_nan, 0)
+                        nan_flags.append(has_nan)
         self._copy_model_grads_to_masters()
         params = [
             param
@@ -180,10 +193,20 @@ class FP32MasterWeightOptimizer(torch.optim.Optimizer):
             if param.grad is not None
         ]
         grad_norm = torch.nn.utils.clip_grad_norm_(params, max_grad_norm)
-        if torch.isfinite(grad_norm) and grad_norm > 0:
+        finite, positive = torch.isfinite(grad_norm), grad_norm > 0
+        if nan_flags:
+            finite, positive, nan_count = torch.stack(
+                (finite, positive, torch.stack(nan_flags).sum())
+            ).tolist()
+            if nan_count:
+                logger.warning(
+                    "FP32MasterWeightOptimizer: zeroed NaN gradients in %d parameters",
+                    nan_count,
+                )
+        if finite and positive:
             self._inner.step()
             self._copy_masters_to_model()
-        elif not torch.isfinite(grad_norm):
+        elif not finite:
             logger.warning(
                 "FP32MasterWeightOptimizer: skipping non-finite gradient step (%s)",
                 grad_norm,
@@ -276,4 +299,7 @@ class FP32MasterWeightOptimizer(torch.optim.Optimizer):
             state_dict,
             options=options,
         )
+        # Loading replaces the inner groups; keep the scheduler on the groups
+        # that the optimizer actually steps, as in load_state_dict().
+        self.param_groups = self._inner.param_groups
         self.state = self._inner.state

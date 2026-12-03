@@ -354,6 +354,49 @@ def test_launcher_puts_the_draft_on_the_requested_node() -> None:
         launcher._partition_nodes(nodes, "192.0.2.9")
 
 
+def test_pro_launcher_uses_a_private_draft_local_weights_file(tmp_path, monkeypatch):
+    from atomrl.engine.inference import pro_teacher_weights
+
+    launcher = _load_script("ray_multinode_launcher.py")
+    temp_dir = launcher.TemporaryDirectory
+    written = []
+
+    def private_directory(**kwargs):
+        assert kwargs["dir"] == "/tmp"
+        return temp_dir(dir=tmp_path)
+
+    def export(model, output):
+        assert model == "draft-local-checkpoint"
+        assert output.parent.stat().st_mode & 0o777 == 0o700
+        output.write_bytes(b"weights")
+        written.append(output)
+
+    def popen(command, **kwargs):
+        assert (
+            command[-1] == f"algorithm.spec_distill.teacher_weights_path={written[-1]}"
+        )
+        assert written[-1].read_bytes() == b"weights"
+        raise RuntimeError("interrupted torchrun")
+
+    monkeypatch.setattr(launcher, "TemporaryDirectory", private_directory)
+    monkeypatch.setattr(pro_teacher_weights, "export_pro_teacher_weights", export)
+    monkeypatch.setattr(launcher.subprocess, "Popen", popen)
+    with pytest.raises(RuntimeError, match="interrupted torchrun"):
+        launcher.NodeLauncher().run(
+            node_rank=0,
+            num_nodes=1,
+            gpus_per_node=8,
+            master_addr="localhost",
+            master_port=1234,
+            config="pro.yaml",
+            overrides=[],
+            repo_root=str(tmp_path),
+            log_dir=str(tmp_path),
+            pro_teacher_model="draft-local-checkpoint",
+        )
+    assert written and not written[0].exists()
+
+
 def test_launcher_and_trainer_share_the_ray_namespace() -> None:
     text = (EXAMPLE / "ray_multinode_launcher.py").read_text(encoding="utf-8")
 
@@ -715,17 +758,28 @@ def test_launcher_settings_reach_the_container() -> None:
     assert read_by_the_launcher <= passed, sorted(read_by_the_launcher - passed)
 
 
-def _run_directories(script: str, config_name: str | None) -> dict:
+def _run_directories(script: str, config_name: str | None, example_name=None) -> dict:
     """Evaluate the lines of ``script`` from CONFIG_NAME= to the coordination dir."""
     bash = shutil.which("bash")
     if bash is None:
         pytest.skip("bash is not installed")
     lines = (EXAMPLE / script).read_text(encoding="utf-8").splitlines()
     first = next(i for i, line in enumerate(lines) if line.startswith("CONFIG_NAME="))
+    rank_side = script == "run_multinode_rank.sh"
     last = next(
-        i for i, line in enumerate(lines) if line.startswith(("COORD=", "COORD_DIR="))
+        i
+        for i, line in enumerate(lines)
+        if line.startswith("CONTAINER_EXAMPLE_DIR=" if rank_side else "COORD=")
     )
-    names = ("CKPT_DIR", "CACHE_DIR", "LOG_DIR", "LOGDIR", "COORD_DIR", "COORD")
+    names = (
+        "CKPT_DIR",
+        "CACHE_DIR",
+        "LOG_DIR",
+        "LOGDIR",
+        "COORD_DIR",
+        "COORD",
+        "CONTAINER_EXAMPLE_DIR",
+    )
     block = "\n".join(lines[first : last + 1])
     block += "\n" + "\n".join(f'echo "{name}=${{{name}:-}}"' for name in names)
     env = {
@@ -740,6 +794,8 @@ def _run_directories(script: str, config_name: str | None) -> dict:
     }
     if config_name is not None:
         env["CONFIG_NAME"] = config_name
+    if example_name is not None:
+        env["EXAMPLE_NAME"] = env["EXAMPLE_DIR"] = example_name
     result = subprocess.run(
         [bash, "-c", block], env=env, capture_output=True, text=True, check=False
     )
@@ -770,6 +826,26 @@ def test_recipe_directories_follow_the_config_name(
     assert launch["COORD"] == rank["COORD_DIR"]
     assert launch["LOGDIR"] == rank["LOG_DIR"]
     assert launch["CKPT_DIR"] == rank["CKPT_DIR"]
+
+
+@pytest.mark.parametrize(
+    ("config_name", "run_prefix"),
+    [
+        ("train_from_scratch.yaml", "kimi_k3_1_pro_dspark_atom"),
+        ("smoke_test.yaml", "kimi_k3_1_pro_dspark_atom_smoke"),
+    ],
+)
+def test_pro_recipe_selects_its_own_workspace_in_the_container(config_name, run_prefix):
+    example = "Kimi_K3_1_Pro_SDDD_MI350_ATOM"
+    rank = _run_directories("run_multinode_rank.sh", config_name, example)
+    launch = _run_directories("scripts/launch_multinode.sh", config_name, example)
+    assert (
+        rank["CONTAINER_EXAMPLE_DIR"]
+        == f"/opt/atomrl/ATOM/atomrl/examples/SDDD/{example}"
+    )
+    assert rank["CACHE_DIR"] == f"/shared/cache/{run_prefix}"
+    assert rank["CKPT_DIR"] == launch["CKPT_DIR"] == f"/shared/checkpoints/{run_prefix}"
+    assert launch["COORD"] == rank["COORD_DIR"]
 
 
 _RECORDING_RANK_SCRIPT = """#!/usr/bin/env bash
