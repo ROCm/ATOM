@@ -20,12 +20,34 @@ with core_mgr.drained(timeout=300):
 2. The body runs.
 3. On exit, also on an exception or a timeout, it sends `resume_generation()`; what was held runs.
 
-**Ownership is by construction.** There is no pause id and no owner check: the scope is the owner, a second `drained()`
-while one is active is refused (`RuntimeError`), and an engine that is held (paused with `keep`, weights offloaded, a
-weight sync in progress) refuses the drain. The dedicated P/D prefill / decode instances and pipeline parallelism refuse
-too. The refusals are checked in the handler of `pause_generation`; the engines this drain had already closed are
-reopened by the `resume_generation` of the scope's exit. Note that this resume also ends a `keep` pause on the refusing
-engine: do not drain an engine something else has paused.
+## Drain outcomes
+
+Every engine ends a drain in exactly one of three states. A and B are success and the group moves on together; C is a
+failure of the whole drain.
+
+| case | examples | handling | why |
+| --- | --- | --- | --- |
+| **A. drained** | requests were running and finished | success: the engine reports `drained`; when **all** engines do, the body runs and **one** group `resume_generation` follows | the drain did what it is for |
+| **B. already empty** | no running or waiting-to-start requests | success, counted as drained **at once** (a group with an idle engine does not wait on it) | nothing to wait for; admission is closed all the same, so the engine is part of the drain |
+| **C. cannot drain** | the engine is occupied by another operation: paused with `keep` by another caller (its running requests are frozen and would never finish), weights offloaded / sleeping, a weight sync in progress; or the deployment is unsupported: P/D (RapidServe or a P/D connector node), pipeline parallelism | the **whole drain fails and exits**, `drained()` raises `RuntimeError`, **no state changes and no resume is sent** | a drain that cannot complete must not wait for requests that will not finish, and a resume would end someone else's `keep` pause |
+
+How C is detected, and what it leaves behind:
+
+- **P/D and PP** are refused by `CoreManager` from its config before any command is sent.
+- **A held engine** is refused by the handler of `pause_generation(mode="drain")`, which checks the held states **first**: it
+  answers `refused` (a reply, not an error, so the manager can tell which engines took the drain) and changes nothing,
+  admission stays open. These states are group-wide, so normally every engine refuses together: exactly one
+  `pause(drain)` was sent and nothing else, the other operation is untouched.
+- **A mixed result** (some engines accepted, some refused: only possible by a race) reopens admission **only on the
+  engines that accepted** (`resume_generation` with `_ranks`; they are not paused, so it only undoes the drain), then
+  raises. The refused engines are sent nothing.
+- **A failure of the drain's own change** is undone: a timeout after every engine accepted reopens admission on all of
+  them (also not paused, so it only undoes the drain) and raises `TimeoutError`; so does an exception in the body (the
+  scope's exit always resumes). If the first send itself fails, so that which engines closed is unknown, the resume goes
+  to all of them.
+
+**Ownership is by construction.** There is no pause id and no owner check: the scope is the owner, and a second
+`drained()` while one is active is refused (`RuntimeError`).
 
 - **Held requests are ordinary waiting requests.** The handler sets `scheduler.admission_closed`; while it is set a
   request that has produced no token stays in the scheduler's waiting queue, in order (`_held_back`), and Phase 2 steps

@@ -588,6 +588,7 @@ class CoreManager:
     def __init__(self, config: Config):
         pp_size = config.pipeline_parallel_size
         self.pp_size = pp_size
+        self._pd = disaggregated_kv_role(config) is not None  # a P/D connector node
         pc = config.parallel_config
         multinode = pc.is_multinode_dp
         if multinode and pp_size > 1:
@@ -2407,22 +2408,33 @@ class CoreManager:
     def drained(self, timeout: float = 300.0):
         """Run the body with every engine drained: the running requests have finished and the
         ones that arrive meanwhile wait (held, not rejected) until the scope ends, on exit or
-        exception. Raises ``TimeoutError`` at *timeout* (admission reopened), ``RuntimeError``
-        when a drain is active or an engine cannot (held, P/D, pipeline parallelism)."""
+        exception. Raises ``RuntimeError`` and changes nothing when a drain is active, the
+        deployment is P/D or pipeline parallel (not supported), or an engine is held (paused,
+        weights offloaded, a weight sync); ``TimeoutError`` at *timeout* (admission reopened).
+        """
         if self._draining:
             raise RuntimeError(f"{self.label}: a drain is already active")
+        if isinstance(self, DisaggCoreManager) or self.pp_size > 1 or self._pd:
+            raise RuntimeError(f"{self.label}: a drain needs neither P/D nor PP")
         self._draining = True
         deadline = time.monotonic() + timeout
+        reopen = None  # the engines to resume at the end (None: all of them)
         try:
-            # ``mode="drain"`` is idempotent: sending it again asks whether they have drained
-            while not all(
-                r["drained"]
-                for r in self.broadcast_utility_command_sync(
+            while True:
+                # ``mode="drain"`` is idempotent: sending it again asks whether they have drained
+                replies = self.broadcast_utility_command_sync(
                     PAUSE_GENERATION_CMD,
                     max(deadline - time.monotonic(), 0.01),
                     mode="drain",
                 )
-            ):
+                refused = [r["refused"] for r in replies if "refused" in r]
+                if refused:
+                    # an engine that refused changed nothing and is sent nothing; the ones
+                    # that took the drain (a mixed case) only have admission to reopen
+                    reopen = [i for i, r in enumerate(replies) if "refused" not in r]
+                    raise RuntimeError(f"{self.label}: {refused[0]}")
+                if all(r["drained"] for r in replies):
+                    break
                 if time.monotonic() >= deadline:
                     raise TimeoutError(
                         f"{self.label}: the running requests did not finish"
@@ -2431,7 +2443,10 @@ class CoreManager:
             yield
         finally:
             self._draining = False
-            self.broadcast_utility_command_sync(RESUME_GENERATION_CMD)
+            if reopen is None or reopen:
+                self.broadcast_utility_command_sync(
+                    RESUME_GENERATION_CMD, _ranks=reopen
+                )
 
     def _refuse_what_an_engine_cannot_take(self, cmd: str, in_session: bool) -> None:
         """Refuse a reload some engine's runners cannot take, before any
@@ -2496,7 +2511,9 @@ class CoreManager:
             return [range(1), range(1, engine_count)]
         return [range(engine_count)]
 
-    def _broadcast_and_wait(self, cmd: str, timeout: float, **kwargs):
+    def _broadcast_and_wait(
+        self, cmd: str, timeout: float, _ranks: list[int] | None = None, **kwargs
+    ):
         """The round trip behind broadcast_utility_command_sync, unchecked.
 
         That method has already refused what its caller may not send, and for
@@ -2510,7 +2527,9 @@ class CoreManager:
         by_dp_rank: dict[int, object] = {}
         sent: list[int] = []
         with self._rpc_router.register(request_id) as replies:
-            for ranks in self._utility_phases(cmd, kwargs):
+            for ranks in (
+                self._utility_phases(cmd, kwargs) if _ranks is None else [_ranks]
+            ):
                 try:
                     self.broadcast_utility_command(
                         cmd,

@@ -8,11 +8,9 @@ agreement without importing the GPU engine or replacing the loop with a model.
 
 import ast
 import queue
-import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 
@@ -111,21 +109,6 @@ def _drain_handler(scope):
 
 
 def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None, skew=None):
-    """``_run_loops`` with the engine classes the drain handler refuses (P/D instances, PP) stubbed: none here."""
-    none = type("NoEngine", (), {})
-    modules = {
-        "atom.model_engine.engine_core": SimpleNamespace(
-            PrefillEngineCore=none, DecodeEngineCore=none
-        ),
-        "atom.model_engine.pp_engine_core": SimpleNamespace(PPEngineCoreProc=none),
-    }
-    with patch.dict(sys.modules, modules):
-        return _run_loops(intervals, work, commands, shutdown_at, startup_error, skew)
-
-
-def _run_loops(
-    intervals, work, commands=None, shutdown_at=32, startup_error=None, skew=None
-):
     """A command enters on its specified round and is consumed on a sync round: ``(attr, value)`` sets an
     attribute of the engine, a callable is run with the engine (a command that reaches the real handlers).
     """
