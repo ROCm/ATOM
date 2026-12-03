@@ -148,3 +148,44 @@ step all-gathers 56 × 4 × 32 `(fp32 value, exact token id)` pairs: 57,344
 payload bytes. A BF16 full-vocabulary tensor for the same rows is 22,407,168
 bytes before collective duplication. Inspect traces for the candidate payload
 shape `[56, 32, 2]` per rank; a `[56, 200064]` gathered tensor is a regression.
+
+## Opt-in real TP4 lifecycle deployment gate
+
+The real integration test starts target-only and DFlash vLLM servers with the
+ATOM plugin for every width, private draft-KV dtype, and forced accepted count.
+It validates exact greedy output and next-step state against target-only,
+prefix restoration, sparse target KV/index activity, proposal KV binding,
+rejection/commit relocation, six taps, top-k32 proposals, and one natural
+sampled request. Natural acceptance is printed for diagnostics only. Real
+execution is a deployment gate, not a measured result.
+
+vLLM owns the TP4 workers; do not wrap this server test in an outer `torchrun`
+because that would create four independent TP4 servers. Run the matrix directly
+on a four-GPU host, or allocate that host with `srun`:
+
+```bash
+srun --gres=gpu:gfx950-mi355x:4 --cpus-per-task=32 --mem=0 --time=24:00:00 \
+  bash -lc '
+    set -euo pipefail
+    for draft_kv in bf16 fp8; do
+      for width in 1 3 7; do
+        for accepted in $(seq 0 "${width}") real; do
+          ATOM_RUN_MINIMAX_M31_DFLASH2_TP4_INTEGRATION=1 \
+          ATOM_MINIMAX_M31_TARGET_MODEL="${TARGET_MODEL}" \
+          ATOM_MINIMAX_M31_DFLASH2_MODEL="${DFLASH_MODEL}" \
+          ATOM_MINIMAX_M31_DFLASH2_WIDTH="${width}" \
+          ATOM_MINIMAX_M31_DFLASH2_DRAFT_KV_DTYPE="${draft_kv}" \
+          ATOM_MINIMAX_M31_DFLASH2_ACCEPTED_DRAFTS="${accepted}" \
+          ATOM_MINIMAX_M31_DFLASH2_TIMEOUT=2400 \
+          python -m pytest -q -s \
+            tests/plugin/test_vllm_minimax_m31_dflash2_tp4_integration.py
+        done
+      done
+    done
+  '
+```
+
+Each of the 34 matrix cells starts fresh servers because forced acceptance and
+draft KV dtype are startup contracts. Keep all server logs. The test forces
+`ATOM_MONO_ENABLE=0`, TP4, EP off and DCP1; admission fails before model loading
+if an unsafe topology is requested.
