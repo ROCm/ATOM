@@ -247,6 +247,10 @@ def test_build_takes_the_drafter_class_spec_and_arms_only_under_pp(world_size):
         mock.patch(
             "atom.spec_decode.pp_aux_relay.drafter_class", return_value=drafter_cls
         ),
+        # A draft without a contract of its own keeps the drafter's spec.
+        mock.patch(
+            "atom.spec_decode.pp_aux_relay.draft_model_class", return_value=object
+        ),
     ):
         relay = PPAuxRelay.build(config, target)
     if world_size == 1:
@@ -254,6 +258,58 @@ def test_build_takes_the_drafter_class_spec_and_arms_only_under_pp(world_size):
         return
     assert relay.spec is spec and relay.own_ids == (-1, 2)
     assert target.embed_tokens._forward_hooks, "build must arm the relay"
+
+
+def test_build_takes_the_drafts_own_contract_on_every_stage():
+    """A draft with its own feature contract (Kimi-K3's DSpark GQA draft) is
+    built from its class on a stage that holds no draft, over that stage's
+    layers, with the default spec's columns; an instance-method contract cannot
+    be, and PP refuses it."""
+    target = _FakeTarget(8, (0, 4))
+    default = AuxCaptureSpec(layer_ids=(2, 6), hidden_size=8, extract=lambda o, m: o)
+    drafter_cls = types.SimpleNamespace(aux_capture_spec=lambda config: default)
+    seen = {}
+
+    class OwnContract:
+        @classmethod
+        def target_aux_capture_spec(cls, layer_ids, hidden_size, layers):
+            seen["resident"] = [
+                lid for lid in layer_ids if not isinstance(layers[lid], PPMissingLayer)
+            ]
+            return AuxCaptureSpec(layer_ids, hidden_size, lambda o, m: o * 2)
+
+    class InstanceContract:
+        def target_aux_capture_spec(self, layer_ids, hidden_size, layers):
+            raise AssertionError("never called on a drafterless stage")
+
+    group = types.SimpleNamespace(world_size=2, is_first_rank=True, is_last_rank=False)
+    config = types.SimpleNamespace(speculative_config=object())
+    with (
+        _pp_group(group),
+        mock.patch(
+            "atom.spec_decode.pp_aux_relay.drafter_class", return_value=drafter_cls
+        ),
+        mock.patch(
+            "atom.spec_decode.pp_aux_relay.draft_model_class", return_value=OwnContract
+        ),
+    ):
+        relay = PPAuxRelay.build(config, target)
+    assert relay.spec is not default and relay.spec.layer_ids == (2, 6)
+    assert relay.own_ids == (2,) and seen["resident"] == [2]
+    assert target.layers[2]._forward_hooks, "the stage's own tap must be armed"
+
+    with (
+        _pp_group(group),
+        mock.patch(
+            "atom.spec_decode.pp_aux_relay.drafter_class", return_value=drafter_cls
+        ),
+        mock.patch(
+            "atom.spec_decode.pp_aux_relay.draft_model_class",
+            return_value=InstanceContract,
+        ),
+        pytest.raises(NotImplementedError, match="instance method"),
+    ):
+        PPAuxRelay.build(config, _FakeTarget(8, (0, 4)))
 
 
 def test_relay_hook_compiles_without_an_in_place_update():

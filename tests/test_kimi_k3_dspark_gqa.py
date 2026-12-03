@@ -587,15 +587,24 @@ def _k3_target_stub(hidden=16, n_layers=16, block_size=4, enabled=True):
 def _gqa_spec(target, layer_ids, hidden=16):
     """Resolve `KimiK3DSparkGQA`'s capture spec without building the draft.
 
-    Called unbound on purpose: the method reads nothing off `self` (its inputs
-    are the tap ids, the target's hidden size, and the target's layers), and
-    constructing the real draft would want a loaded checkpoint, a TP group and
-    a GPU.
+    A classmethod: its inputs are the tap ids, the target's hidden size, and
+    the target's layers, and a PP stage without the draft builds it from the
+    class too. Constructing the real draft would want a loaded checkpoint, a TP
+    group and a GPU.
     """
     mod = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
-    return mod.KimiK3DSparkGQA.target_aux_capture_spec(
-        None, layer_ids, hidden, target.layers
-    )
+    return mod.KimiK3DSparkGQA.target_aux_capture_spec(layer_ids, hidden, target.layers)
+
+
+def _pp_stage(target, start, end):
+    """``target`` as the PP stage that runs layers ``[start, end)``: every other
+    layer is a ``PPMissingLayer``, as `make_layers` builds it."""
+    missing = gpu_stack_import("atom.models.utils").PPMissingLayer
+    layers = [
+        layer if start <= i < end else missing()
+        for i, layer in enumerate(target.layers)
+    ]
+    return types.SimpleNamespace(layers=layers)
 
 
 def test_gqa_draft_owns_a_capture_spec_that_feeds_the_aggregate(monkeypatch):
@@ -681,6 +690,75 @@ def test_gqa_draft_aggregate_folds_the_score_weight_when_armed():
     res.process_weights_after_loading = lambda: setattr(res, "score_weight", folded)
     _gqa_spec(target, (6, 11), hidden=16)
     assert res.score_weight is folded
+
+
+def test_gqa_draft_spec_on_a_pp_stage_arms_only_its_own_taps(monkeypatch):
+    """Under PP each stage builds the contract from the class over its layers:
+    a tap another stage runs is skipped (it arrives relayed), and a resident one
+    still forms the aggregate from its successor on the same stage."""
+    torch = pytest.importorskip("torch")
+    hidden = 16
+    target = _k3_target_stub(hidden=hidden, n_layers=16)
+    # Stage [4, 9) runs tap 6 and its scorer 7; tap 11 belongs to a later stage.
+    stage = _pp_stage(target, 4, 9)
+    spec = _gqa_spec(stage, (6, 11), hidden=hidden)
+    assert spec.layer_ids == (6, 11)  # the relay's columns are unchanged
+
+    calls = _fake_attn_res_kernel(monkeypatch, [])
+    rows = 3
+    bank = torch.randn(rows, 6, hidden)
+    out = spec.extract(
+        (torch.randn(rows, hidden), torch.randn(rows, hidden), None, bank),
+        stage.layers[6],
+    )
+    assert len(calls) == 1 and out is calls[0]["result"]
+    assert (
+        calls[0]["score_weight"]
+        is target.layers[7].self_attention_attn_res.score_weight
+    )
+
+    # The last stage runs no tap: nothing to arm, nothing to validate.
+    assert _gqa_spec(_pp_stage(target, 12, 16), (6, 11), hidden=hidden).layer_ids == (
+        6,
+        11,
+    )
+
+
+def test_gqa_draft_spec_refuses_a_tap_whose_scorer_runs_on_another_stage():
+    """The mixture reads the next layer's attn-residual weights, so a stage
+    boundary between a tap and its successor cannot form the feature."""
+    pytest.importorskip("torch")
+    target = _k3_target_stub(n_layers=16)
+    with pytest.raises(NotImplementedError, match="scoring layer 7"):
+        _gqa_spec(_pp_stage(target, 4, 7), (6,))
+
+
+def test_draft_aux_capture_spec_builds_a_class_contract_under_pp():
+    """A drafterless PP stage resolves the draft's own contract from its class;
+    an instance-method contract cannot be built there and is refused, as before,
+    while a single stage still calls it through the draft."""
+    pytest.importorskip("torch")
+    drafter = gpu_stack_import("atom.spec_decode.drafter")
+    gqa = gpu_stack_import("atom.models.kimi_k3_dspark_gqa").KimiK3DSparkGQA
+    target = _k3_target_stub(hidden=16, n_layers=16)
+    default = drafter.AuxCaptureSpec((6, 11), 16, lambda out, block: None)
+
+    spec = drafter.draft_aux_capture_spec(default, gqa, _pp_stage(target, 4, 9), 8)
+    assert spec.layer_ids == (6, 11) and spec.extract is not default.extract
+
+    class InstanceContract:
+        def target_aux_capture_spec(self, layer_ids, hidden_size, _layers):
+            return drafter.AuxCaptureSpec(layer_ids, hidden_size, lambda o, b: o)
+
+    with pytest.raises(NotImplementedError, match="instance method"):
+        drafter.draft_aux_capture_spec(default, InstanceContract, target, 8)
+    one_stage = drafter.draft_aux_capture_spec(default, InstanceContract(), target, 1)
+    assert one_stage.layer_ids == (6, 11)
+
+    class NoContract:
+        pass
+
+    assert drafter.draft_aux_capture_spec(default, NoContract, target, 8) is default
 
 
 def test_gqa_draft_refuses_a_tap_that_cannot_form_the_aggregate():
