@@ -501,3 +501,62 @@ def test_an_armed_runner_binds_the_draft_and_arms_the_ratio_verify(
     runner.rejection_sampler.arm_ratio.assert_called_once_with(
         8, 3, 160, torch.bfloat16, "cpu", block=block
     )
+
+
+class _NoCopyTensor:
+    """A served step's output: already in host memory (`host_view`, readable once
+    `host_ready` completes). A D2H of it is a bug."""
+
+    def __init__(self, host_values):
+        self.host_view = host_values
+        self.host_ready = mock.Mock()
+
+    def to(self, device, non_blocking=False):
+        raise AssertionError("a source in host memory must not be copied D2H")
+
+
+def test_a_source_in_host_memory_is_read_in_place_without_a_copy(cpu_processor):
+    processor = cpu_processor
+    ids = _NoCopyTensor(torch.tensor([[5, 6], [7, 8]], dtype=torch.int32))
+    copy_done = mock.Mock()
+    processor.send_to_cpu_async(ids, processor.token_ids_cpu, mock.Mock(), copy_done)
+    assert len(processor.token_ids_cpu) == 1
+    token_ids = processor.recv_async_output(processor.token_ids_cpu)
+    ids.host_ready.synchronize.assert_called_once()
+    copy_done.synchronize.assert_not_called()  # no copy was queued
+    assert token_ids.tolist() == [[5, 6], [7, 8]]
+    assert processor.token_ids_cpu == []
+    assert processor.recv_logprobs() is None
+
+
+def test_a_logprob_request_keeps_its_d2h_even_from_a_host_source(cpu_processor):
+    processor = cpu_processor
+    ids = _FakeGpuTensor(torch.tensor([3, 4], dtype=torch.int32))
+    ids.host_view = torch.tensor([9, 9], dtype=torch.int32)  # must be ignored
+    ids.host_ready = mock.Mock()
+    logprobs = _FakeGpuTensor(torch.tensor([-0.5, -1.5]))
+    copy_done = mock.Mock()
+    processor.send_to_cpu_async(
+        ids, processor.token_ids_cpu, mock.Mock(), copy_done, gpu_logprobs=logprobs
+    )
+    assert processor.recv_async_output(processor.token_ids_cpu).tolist() == [3, 4]
+    copy_done.synchronize.assert_called_once()
+    ids.host_ready.synchronize.assert_not_called()
+    assert processor.recv_logprobs().tolist() == [-0.5, -1.5]
+
+
+def test_a_host_viewed_spec_status_is_received_from_host_memory(cpu_processor):
+    processor = cpu_processor
+    host = torch.tensor([[1, 0], [2, 3]], dtype=torch.int32)  # [bonus; reject]
+    status = torch.zeros(2, 2, dtype=torch.int32)  # the device tensor: unused
+    status.host_view = host
+    status.host_ready = mock.Mock()
+    processor.spec_status_queue.send(status)
+    slot = processor.spec_status_queue._pending[0]
+    assert slot.host is not None
+    rejected, bonus = processor.spec_status_queue.receive()
+    status.host_ready.synchronize.assert_called_once()
+    assert rejected.tolist() == [2, 3] and bonus.tolist() == [1, 0]
+    # the received arrays are the caller's own, not views of the host pair
+    host.fill_(0)
+    assert rejected.tolist() == [2, 3]
