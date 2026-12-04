@@ -106,6 +106,7 @@ class _Connector(OffloadSchedulerMixin, KVConnectorSchedulerBase):
 class _Delayer:
     is_local = False
     max_queue_ms = None
+    sync_prefill = False
     kv_high_watermark = 0.9
     rank_prefill_costs: tuple = ()
 
