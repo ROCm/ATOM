@@ -1379,6 +1379,7 @@ _STANDALONE_DSPARK_ARCHS: frozenset[str] = frozenset(
         "DSparkMiniMaxDraftModel",
         "K3DSparkGQAModel",
         "K3DSparkGQASWAModel",
+        "Qwen3DSparkModel",
     }
 )
 # Where the standalone drafts name each field ATOM reads, in lookup order:
@@ -1455,11 +1456,24 @@ def _normalize_draft_dspark_config(hf_config: PretrainedConfig) -> None:
     # rest of the stack branches on (SpeculativeConfig.use_dspark_with_draft).
     hf_config.dspark_with_draft = True
 
-    # NOTE: no `dspark_block_size` here. Unlike V4-Pro-DSpark and the SpecForge
-    # SpecForge DFlash checkpoints, this config carries no block width: the draft is
-    # width-agnostic in its weights and the block is sized by
-    # --num-speculative-tokens (7 in the checkpoint's own serving recipe).
-    # DSparkProposer._resolve_mtp_k falls back to that.
+    arch = (getattr(hf_config, "architectures", None) or [""])[0]
+    if arch == "Qwen3DSparkModel":
+        block_size = getattr(hf_config, "block_size", None)
+        if (
+            not isinstance(block_size, int)
+            or isinstance(block_size, bool)
+            or block_size <= 0
+        ):
+            raise ValueError(
+                "Qwen3 DSpark `block_size` must be a positive integer, "
+                f"got {block_size!r}."
+            )
+        hf_config.dspark_block_size = int(block_size)
+
+    # Only Qwen3 aliases generic `block_size` to ATOM's canonical field.
+    # Kimi configs may carry a generic width that remains recipe metadata, while
+    # MiniMax configs may already provide `dspark_block_size`; existing canonical
+    # values are preserved and otherwise --num-speculative-tokens sizes runtime.
 
     logger.info(
         "Detected DSpark drafter with a separate draft model "
@@ -1467,6 +1481,39 @@ def _normalize_draft_dspark_config(hf_config: PretrainedConfig) -> None:
         f"target_layers={hf_config.dspark_target_layer_ids}, "
         f"mask_token_id={hf_config.dspark_noise_token_id})"
     )
+
+
+def _validate_dspark_draft_compatibility(
+    target_config: PretrainedConfig, speculative_config: "SpeculativeConfig"
+) -> None:
+    """Reject incompatible official Qwen3 DSpark target/draft pairs."""
+    draft_config = speculative_config.draft_model_hf_config
+    arch = (getattr(draft_config, "architectures", None) or [""])[0]
+    if arch != "Qwen3DSparkModel":
+        return
+
+    for config_field in ("hidden_size", "vocab_size"):
+        target_value = getattr(target_config, config_field, None)
+        draft_value = getattr(draft_config, config_field, None)
+        if (
+            target_value is not None
+            and draft_value is not None
+            and int(target_value) != int(draft_value)
+        ):
+            raise ValueError(
+                f"Qwen3 DSpark draft {config_field} ({draft_value}) differs from "
+                f"the target {config_field} ({target_value})."
+            )
+
+    target_layers = getattr(target_config, "num_hidden_layers", None)
+    tap_ids = getattr(draft_config, "dspark_target_layer_ids", ())
+    if target_layers is not None and any(
+        layer_id < 0 or layer_id >= int(target_layers) for layer_id in tap_ids
+    ):
+        raise ValueError(
+            "Qwen3 DSpark draft dspark_target_layer_ids "
+            f"{list(tap_ids)} must be in [0, {int(target_layers) - 1}] for the target."
+        )
 
 
 def _normalize_moe_config_fields(
@@ -3448,6 +3495,10 @@ class Config:
         # Multimodal config (full config with vision_config) for vision encoder init
         self.multimodal_config = getattr(self.hf_config, "_multimodal_config", None)
         _normalize_moe_config_fields(self.hf_config, self.model)
+        if self.speculative_config is not None:
+            _validate_dspark_draft_compatibility(
+                self.hf_config, self.speculative_config
+            )
         self._check_kv_cache_dtype()
         self.dspark.validate_draft_kv(self)
         if hasattr(self, "kv_transfer_config") and isinstance(

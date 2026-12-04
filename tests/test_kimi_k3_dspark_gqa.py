@@ -96,6 +96,155 @@ def test_gqa_draft_config_normalize():
     assert len(hf.dspark_target_layer_ids) == 5
 
 
+def test_qwen3_dspark_official_config_normalize():
+    """The official DeepSeek Qwen3 draft lifts its top-level DSpark fields."""
+    from atom.config import SpeculativeConfig
+
+    hf = types.SimpleNamespace(
+        architectures=["Qwen3DSparkModel"],
+        model_type="qwen3",
+        block_size=7,
+        target_layer_ids=[1, 9, 17, 25, 33],
+        mask_token_id=151669,
+        markov_rank=256,
+        hidden_size=4096,
+        vocab_size=151936,
+        num_hidden_layers=5,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+    )
+    hf.update = lambda d: [setattr(hf, k, v) for k, v in d.items()]
+
+    SpeculativeConfig.hf_config_override(hf, model_path=None)
+
+    assert hf.dspark_block_size == 7
+    assert hf.dspark_target_layer_ids == [1, 9, 17, 25, 33]
+    assert hf.dspark_noise_token_id == 151669
+    assert hf.dspark_markov_rank == 256
+    assert hf.dspark_with_draft is True
+
+
+@pytest.mark.parametrize(
+    "block_size",
+    [
+        pytest.param(None, id="missing"),
+        pytest.param(7.5, id="non-integral"),
+        pytest.param(0, id="non-positive"),
+        pytest.param(-1, id="negative"),
+    ],
+)
+def test_qwen3_dspark_rejects_invalid_block_size(block_size):
+    """The official checkpoint must declare a positive integral block width."""
+    from atom.config import SpeculativeConfig
+
+    fields = {
+        "architectures": ["Qwen3DSparkModel"],
+        "model_type": "qwen3",
+        "target_layer_ids": [1, 9, 17, 25, 33],
+        "mask_token_id": 151669,
+        "markov_rank": 256,
+    }
+    if block_size is not None:
+        fields["block_size"] = block_size
+    hf = types.SimpleNamespace(**fields)
+    hf.update = lambda d: [setattr(hf, k, v) for k, v in d.items()]
+
+    with pytest.raises(
+        ValueError, match=r"Qwen3 DSpark.*block_size.*positive integer"
+    ):
+        SpeculativeConfig.hf_config_override(hf, model_path=None)
+
+
+@pytest.mark.parametrize(
+    ("target_overrides", "message"),
+    [
+        ({"hidden_size": 2048}, "hidden_size"),
+        ({"vocab_size": 151935}, "vocab_size"),
+        ({"num_hidden_layers": 33}, "target_layer_ids"),
+    ],
+)
+def test_qwen3_dspark_rejects_incompatible_target(target_overrides, message):
+    """Clear target/draft geometry mismatches fail during config construction."""
+    from atom.config import _validate_dspark_draft_compatibility
+
+    target = types.SimpleNamespace(
+        **{
+            "hidden_size": 4096,
+            "vocab_size": 151936,
+            "num_hidden_layers": 36,
+            **target_overrides,
+        }
+    )
+    draft = types.SimpleNamespace(
+        architectures=["Qwen3DSparkModel"],
+        dspark_block_size=7,
+        dspark_target_layer_ids=[1, 9, 17, 25, 33],
+        hidden_size=4096,
+        vocab_size=151936,
+    )
+    spec = types.SimpleNamespace(
+        draft_model_hf_config=draft,
+        num_speculative_tokens=7,
+    )
+
+    with pytest.raises(ValueError, match=message):
+        _validate_dspark_draft_compatibility(target, spec)
+
+
+def test_qwen3_dspark_accepts_runtime_length_below_training_block_size():
+    """Runtime DSpark length need not equal the checkpoint's training width."""
+    from atom.config import _validate_dspark_draft_compatibility
+
+    target = types.SimpleNamespace(
+        hidden_size=4096,
+        vocab_size=151936,
+        num_hidden_layers=36,
+    )
+    draft = types.SimpleNamespace(
+        architectures=["Qwen3DSparkModel"],
+        dspark_block_size=7,
+        dspark_target_layer_ids=[1, 9, 17, 25, 33],
+        hidden_size=4096,
+        vocab_size=151936,
+    )
+    spec = types.SimpleNamespace(
+        draft_model_hf_config=draft,
+        num_speculative_tokens=6,
+    )
+
+    _validate_dspark_draft_compatibility(target, spec)
+
+
+def test_config_construction_runs_qwen3_dspark_compatibility_hook(monkeypatch):
+    """Real Config construction rejects an incompatible target before loading."""
+    from atom import config as config_module
+    from atom.config import Config
+
+    target = types.SimpleNamespace(
+        architectures=["Qwen3ForCausalLM"],
+        model_type="qwen3",
+        hidden_size=2048,
+        vocab_size=151936,
+        num_hidden_layers=36,
+    )
+    monkeypatch.setattr(config_module, "get_hf_config", lambda *a, **kw: target)
+    draft = types.SimpleNamespace(
+        architectures=["Qwen3DSparkModel"],
+        dspark_block_size=7,
+        dspark_target_layer_ids=[1, 9, 17, 25, 33],
+        hidden_size=4096,
+        vocab_size=151936,
+    )
+    spec = types.SimpleNamespace(
+        synthetic_acceptance_rates=None,
+        draft_model_hf_config=draft,
+        num_speculative_tokens=6,
+    )
+
+    with pytest.raises(ValueError, match="Qwen3 DSpark draft hidden_size"):
+        Config(model="unused-local-config", speculative_config=spec)
+
+
 def test_gqa_draft_config_normalize_is_idempotent():
     """A second override keeps the DSpark GQA draft and its normalized fields."""
     hf = radixark_cfg()
