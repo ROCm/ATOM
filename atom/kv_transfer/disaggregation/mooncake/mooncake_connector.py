@@ -1345,6 +1345,13 @@ class _SendTransfer(threading.local):
     posted = True
 
 
+def draft_window_flags(config: Config) -> tuple[bool, bool]:
+    """(keeps its draft's window as a ring, its draft reads a window)."""
+    from atom.spec_decode.draft_window import draft_window, windowed_draft
+
+    return draft_window(config) is not None, windowed_draft(config) is not None
+
+
 class MooncakeConnector(KVConnectorBase):
     """Worker-side KV cache connector using Mooncake push-mode RDMA.
 
@@ -1359,16 +1366,10 @@ class MooncakeConnector(KVConnectorBase):
     # ``__init__`` aborted before the matched-rail block; both must fall back to
     # the single shared ``transfer_engine`` instead of raising AttributeError.
     _rail_pool: RailEnginePool | None = None
-    # How this side keeps a sliding-window draft (`draft_window`), and whether
-    # its model has one: a pair must agree (`_verify_producer`).
-    _draft_window_state: bool = False
-    _windowed_draft: bool = False
 
     def __init__(self, config: Config) -> None:
-        from atom.spec_decode.draft_window import draft_window, windowed_draft
-
-        self._draft_window_state = draft_window(config) is not None
-        self._windowed_draft = windowed_draft(config) is not None
+        # How this side keeps a sliding-window draft: a pair must agree.
+        self._draft_window_state, self._windowed_draft = draft_window_flags(config)
         self.tp_rank = get_tp_group().rank_in_group
         self.dp_rank = get_dp_group().rank_in_group
         self.tp_size = get_tp_group().world_size
@@ -2759,8 +2760,9 @@ class MooncakeConnector(KVConnectorBase):
         return not self._write_closed
 
     def _verify_producer(self, addr: str) -> None:
-        """Refuse a producer whose state slot is not the size of ours, once,
-        on first contact.
+        """Refuse a producer whose state slot is not the size of ours, or that
+        keeps the draft's window another way (`draft_window_state`), once, on
+        first contact.
 
         Both sizes are fixed at startup (DeepSeek-V4.1's follows the DSpark
         config), so a mismatch is a deployment error; caught here it fails
@@ -2778,7 +2780,8 @@ class MooncakeConnector(KVConnectorBase):
             if not sock.poll(PD_META_TIMEOUT_MS):
                 logger.warning(
                     "[CONSUMER] producer at %s did not send its metadata in "
-                    "%d ms; leaving the slot-size check to the producer",
+                    "%d ms; skipping the draft-window check and leaving the "
+                    "slot-size check to the producer",
                     addr,
                     PD_META_TIMEOUT_MS,
                 )
@@ -2791,7 +2794,7 @@ class MooncakeConnector(KVConnectorBase):
                 f"Mooncake producer at {addr} keeps the draft's window "
                 f"{'as a ring' if meta.draft_window_state else 'in pages'}, this "
                 f"consumer {'as a ring' if self._draft_window_state else 'in pages'}: "
-                "an offload tier that cannot keep it, or RapidServe, on one side only"
+                "set --dspark-config draft_window_state alike on both sides"
             )
         if not self._has_slot_regions:
             return

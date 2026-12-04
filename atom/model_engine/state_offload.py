@@ -547,8 +547,8 @@ def state_tier_capability(config) -> StateTierCapability:
     the same question and the worker refuses on conditions the name cannot see
     (no transfer config, a `multi` composite with no offload sub, an unknown
     explicit override, a layout that offloads no state, `pp_size > 1` for a
-    layout other than K3's, or a `kv_role` that neither saves nor loads). Config alone because this runs in the engine
-    process at
+    layout not in `_PP_STATE_TIER_LAYOUTS`, or a `kv_role` that neither saves
+    nor loads). Config alone because this runs in the engine process at
     `BlockManager.__init__`, before any worker connector exists -- so it must
     agree with the worker by construction, which is why the layout comes from
     the same `select_offload_layout` the worker uses and the roles from the
