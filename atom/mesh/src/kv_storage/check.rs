@@ -1,0 +1,507 @@
+//! A declared store checked against the workers that read it. A store a worker reports
+//! comes with the engine's own `chain_check`; a declared one's rule is the router's word
+//! alone. So each chain a reader's device starts, a prompt's first blocks as its KV events
+//! carry them with the engine's block hashes, is hashed by the rule: a reader whose engine
+//! hashed them otherwise is not asked the store for, as its engine asks the store for other
+//! keys than the rule's. Hashes that agree say nothing of the key prefix, nor of the
+//! engines' writes arriving: `/kv_storage/sources` asks the store for the first block of
+//! each of the latest chains the rule agreed with, while the store can be expected to
+//! hold it.
+
+use std::{
+    collections::{BTreeSet, VecDeque},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use parking_lot::Mutex;
+use serde::Serialize;
+use tracing::{info, warn};
+
+use super::vllm_keys::{event_hash, VllmBlockRule};
+use crate::kv_events::model::StoredBlock;
+
+/// Blocks from a chain's start the rule is held to: each hash chains the one before it, so
+/// a rule that gives these gives the rest.
+const CHECK_BLOCKS: usize = 4;
+/// The latest chains whose first block's key is kept, to ask the store for.
+const KEPT_CHAINS: usize = 16;
+/// The seconds a block is given to reach the store after its chain arrives: the connector
+/// writes a block once the step that computed it is done.
+const SETTLE_SECS: f64 = 5.0;
+/// The seconds past which a store may have let go of a chain's blocks, evicted or lost
+/// in a restart: a chain whose batch is older as it arrives, as a replay's, is not kept,
+/// and a kept one is asked for no longer.
+const FRESH_SECS: f64 = 600.0;
+
+/// What a chain's first blocks say of a rule.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    /// The rule gives the engine's hashes; with the key of the prompt's first stored
+    /// block, where the blocks hold its tokens.
+    Agrees(Option<String>),
+    Disagrees,
+}
+
+/// `rule` held to `blocks`, a prompt's first as an engine's KV events carry them: the
+/// engine names each by the chain's hash at its end, whatever the size of a stored block.
+/// An engine's block is a whole number of its hash blocks, so a rule whose hash block
+/// does not divide the blocks is not the engine's. None when they cannot tell: blocks
+/// without their tokens, or too few for a hash block's lookahead tokens.
+fn verdict(rule: &VllmBlockRule, blocks: &[StoredBlock]) -> Option<Verdict> {
+    let size = blocks.first()?.tokens.len();
+    let hash_block = rule.hash_block_tokens as usize;
+    if hash_block == 0 || size == 0 {
+        return None;
+    }
+    if size % hash_block != 0 {
+        return Some(Verdict::Disagrees);
+    }
+    // One block past those checked: the last one's lookahead tokens are of the next.
+    let taken = &blocks[..blocks.len().min(CHECK_BLOCKS + 1)];
+    if taken.iter().any(|block| block.tokens.len() != size) {
+        return None;
+    }
+    let tokens: Vec<u32> = (taken.iter())
+        .flat_map(|block| block.tokens.iter().copied())
+        .collect();
+    let sized = VllmBlockRule {
+        block_tokens: u32::try_from(size).ok()?,
+        ..rule.clone()
+    };
+    let hashes = sized.block_hashes(&tokens, CHECK_BLOCKS);
+    if hashes.is_empty() {
+        return None;
+    }
+    let agrees = (hashes.iter().zip(taken)).all(|(hash, block)| event_hash(hash) == block.hash.0);
+    Some(match agrees {
+        true => Verdict::Agrees(rule.block_keys(&tokens, 1).pop()),
+        false => Verdict::Disagrees,
+    })
+}
+
+/// A declared store's rule against its readers' chains, as `/kv_storage/sources` shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RuleCheck {
+    /// The chain starts of its readers whose block hashes the rule gave, and did not
+    /// give: one each time a batch that starts a chain is applied, a replayed one again.
+    pub agreed: u64,
+    pub disagreed: u64,
+    /// The readers whose engine hashed its latest chain otherwise than the rule: the
+    /// store is not asked for them.
+    pub disagreeing_readers: Vec<String>,
+    /// Of the first blocks of the chains the rule agreed with lately, those the store
+    /// holds as it is asked now: a key counts as asked when a pool answered for it within
+    /// a second, as held when one of them holds it. Null with none to ask for, and when
+    /// no pool answered.
+    pub written: Option<Written>,
+}
+
+/// The blocks a store was asked for, and those it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Written {
+    pub asked: usize,
+    pub held: usize,
+}
+
+/// The checks of one declared store.
+#[derive(Debug, Default)]
+pub(super) struct Checks(Mutex<State>);
+
+#[derive(Debug, Default)]
+struct State {
+    agreed: u64,
+    disagreed: u64,
+    disagreeing: BTreeSet<String>,
+    /// The key of the first stored block of each of the latest chains the rule agreed
+    /// with, and when the chain arrived, the oldest first.
+    kept: VecDeque<(f64, String)>,
+}
+
+impl Checks {
+    /// Holds `rule` to the chain `worker`'s device started, which arrives at `now` of the
+    /// router's clock in a batch its engine made at `ts` of its own, `source` naming the
+    /// store in the log and the metrics.
+    pub fn observe(
+        &self,
+        now: f64,
+        source: &str,
+        rule: &VllmBlockRule,
+        worker: &str,
+        ts: f64,
+        blocks: &[StoredBlock],
+    ) {
+        let Some(verdict) = verdict(rule, blocks) else {
+            return;
+        };
+        let result = match verdict {
+            Verdict::Agrees(_) => "agreed",
+            Verdict::Disagrees => "disagreed",
+        };
+        let counted = source.to_string();
+        metrics::counter!("mesh_kv_storage_rule_checks_total", "source" => counted, "result" => result)
+            .increment(1);
+        let mut state = self.0.lock();
+        match verdict {
+            Verdict::Agrees(key) => {
+                state.agreed += 1;
+                if state.disagreeing.remove(worker) {
+                    info!(
+                        source,
+                        worker, "The engine hashes its blocks as the declared store's rule again"
+                    );
+                } else if state.agreed == 1 {
+                    info!(
+                        source,
+                        worker, "The declared store's rule gives the engine's block hashes"
+                    );
+                }
+                if let Some(key) = key.filter(|_| now - ts <= FRESH_SECS) {
+                    // A chain several readers start, as one loads what another stored, once.
+                    state.kept.retain(|(_, kept)| *kept != key);
+                    if state.kept.len() == KEPT_CHAINS {
+                        state.kept.pop_front();
+                    }
+                    state.kept.push_back((now, key));
+                }
+            }
+            Verdict::Disagrees => {
+                state.disagreed += 1;
+                if state.disagreeing.insert(worker.into()) {
+                    warn!(
+                        source,
+                        worker,
+                        "The engine hashes its blocks otherwise than the declared store's rule \
+                         (hash, seed, hash_block_tokens, lookahead_tokens): the store is not \
+                         asked for the worker"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whether `worker`'s engine hashed the latest chain it started otherwise than the rule.
+    pub fn disagrees(&self, worker: &str) -> bool {
+        self.0.lock().disagreeing.contains(worker)
+    }
+
+    /// `worker` reads the store no more: the next engine at its URL is held to the rule anew.
+    pub fn forget(&self, worker: &str) {
+        self.0.lock().disagreeing.remove(worker);
+    }
+
+    /// The keys kept whose blocks have had the time to reach the store by `now`, and
+    /// not yet the time to leave it.
+    pub fn settled(&self, now: f64) -> Vec<String> {
+        let state = self.0.lock();
+        let settled =
+            |(arrived, _): &&(f64, String)| (SETTLE_SECS..=FRESH_SECS).contains(&(now - arrived));
+        (state.kept.iter().filter(settled))
+            .map(|(_, key)| key.clone())
+            .collect()
+    }
+
+    /// The checks as they stand, with what the store answered of the settled keys.
+    pub fn status(&self, written: Option<Written>) -> RuleCheck {
+        let state = self.0.lock();
+        RuleCheck {
+            agreed: state.agreed,
+            disagreed: state.disagreed,
+            disagreeing_readers: state.disagreeing.iter().cloned().collect(),
+            written,
+        }
+    }
+}
+
+/// The router's clock in seconds, as an engine's batches carry theirs.
+pub(super) fn now() -> f64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0.0, |now| now.as_secs_f64())
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use serde_json::Value;
+
+    use super::*;
+    use crate::kv_events::{
+        model::{EngineHash, KvEvent},
+        wire::{decode, Followed},
+    };
+
+    /// Keys an engine wrote, with the hashes its KV events carried of the same blocks
+    /// (`gen_vllm_store_keys_dsv41.py`).
+    const ENGINE_KEYS: &str =
+        include_str!("../../tests/fixtures/kv_storage/vllm_store_keys_dsv41.jsonl");
+    /// A rank's KV event batches as they came off its publisher (`kv_events::wire`'s tests).
+    const ENGINE_EVENTS: &str =
+        include_str!("../../tests/fixtures/kv_events/vllm_dsv41_capture.jsonl");
+
+    fn rule(hash_block: u32, block: u32, lookahead: u32) -> VllmBlockRule {
+        VllmBlockRule {
+            key_prefix: "m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0".into(),
+            hash: Default::default(),
+            seed: "0".into(),
+            hash_block_tokens: hash_block,
+            block_tokens: block,
+            lookahead_tokens: lookahead,
+        }
+    }
+
+    /// The first blocks of `tokens`, of `size` each, as an engine that hashes by `rule`
+    /// publishes them: each named by the low 64 bits of the chain's hash at its end.
+    pub(in crate::kv_storage) fn published(
+        rule: &VllmBlockRule,
+        tokens: &[u32],
+        size: usize,
+    ) -> Vec<StoredBlock> {
+        let sized = VllmBlockRule {
+            block_tokens: size as u32,
+            ..rule.clone()
+        };
+        let hashes = sized.block_hashes(tokens, usize::MAX);
+        (hashes.iter().zip(tokens.chunks_exact(size)))
+            .map(|(hash, tokens)| StoredBlock {
+                hash: EngineHash(event_hash(hash)),
+                tokens: tokens.into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_rule_is_held_to_the_hashes_an_engine_gave_a_prompts_first_blocks() {
+        let tokens: Vec<u32> = (0..200).map(|i| i * 7919 % 150_000).collect();
+        let engine = rule(8, 16, 0);
+        let blocks = published(&engine, &tokens, 16);
+        assert_eq!(blocks.len(), 12);
+        let first = |rule: &VllmBlockRule| rule.block_keys(&tokens, 1).pop();
+        assert_eq!(
+            verdict(&engine, &blocks),
+            Some(Verdict::Agrees(first(&engine)))
+        );
+        // One block tells as much, and names the store's first where it holds its tokens.
+        assert_eq!(
+            verdict(&engine, &blocks[..1]),
+            Some(Verdict::Agrees(first(&engine)))
+        );
+        // The store's blocks may be larger than the engine's: the chain is the same, and
+        // the first stored block's key needs its 64 tokens, which five blocks of 16 hold.
+        let coarse = rule(8, 64, 0);
+        assert_eq!(
+            verdict(&coarse, &blocks),
+            Some(Verdict::Agrees(first(&coarse)))
+        );
+        assert_eq!(verdict(&coarse, &blocks[..3]), Some(Verdict::Agrees(None)));
+        // Another seed, hash block, algorithm or lookahead is another chain. So is a hash
+        // block the engine's blocks are no whole number of: 5 or 32 tokens against 16.
+        let cbor = VllmBlockRule {
+            hash: crate::kv_storage::HashAlgo::Sha256Cbor,
+            ..engine.clone()
+        };
+        let reseeded = VllmBlockRule {
+            seed: "1".into(),
+            ..engine.clone()
+        };
+        let others = [
+            reseeded,
+            rule(16, 16, 0),
+            cbor,
+            rule(8, 16, 2),
+            rule(5, 15, 0),
+            rule(32, 32, 0),
+        ];
+        for other in others {
+            assert_eq!(
+                verdict(&other, &blocks),
+                Some(Verdict::Disagrees),
+                "{other:?}"
+            );
+        }
+        // An engine's block altered past the first: the rule is held to four of them.
+        let mut altered = blocks.clone();
+        altered[3].hash = EngineHash(altered[3].hash.0 ^ 1);
+        assert_eq!(verdict(&engine, &altered), Some(Verdict::Disagrees));
+        altered[3] = blocks[3].clone();
+        altered[4].hash = EngineHash(altered[4].hash.0 ^ 1);
+        assert_eq!(
+            verdict(&engine, &altered),
+            Some(Verdict::Agrees(first(&engine)))
+        );
+    }
+
+    #[test]
+    fn blocks_that_cannot_tell_say_nothing_of_a_rule() {
+        let tokens: Vec<u32> = (0..64).collect();
+        let engine = rule(8, 16, 0);
+        let blocks = published(&engine, &tokens, 16);
+        assert_eq!(verdict(&engine, &[]), None);
+        // Named by hash alone, as a tier's blocks whose tokens the engine no longer has.
+        let bare = StoredBlock {
+            hash: blocks[0].hash,
+            tokens: [].into(),
+        };
+        assert_eq!(verdict(&engine, &[bare]), None);
+        // A hash block's lookahead tokens are the next block's: one block alone has none.
+        let ahead = rule(8, 16, 2);
+        let blocks = published(&ahead, &tokens, 16);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(verdict(&ahead, &blocks[..1]), None);
+        let first = ahead.block_keys(&tokens, 1).pop();
+        assert_eq!(verdict(&ahead, &blocks[..2]), Some(Verdict::Agrees(first)));
+    }
+
+    /// The rule the engines were found to use gives the hashes a running engine's KV events
+    /// carried, and its first key is the one the engine wrote.
+    #[test]
+    fn the_engines_own_events_agree_with_the_rule_its_keys_were_read_by() {
+        let mut cases = 0;
+        for case in ENGINE_KEYS.lines() {
+            let case: Value = serde_json::from_str(case).unwrap();
+            let rule: VllmBlockRule = serde_json::from_value(serde_json::json!({
+                "key_prefix": case["key_prefix"], "hash": case["hash"], "seed": case["seed"],
+                "hash_block_tokens": case["hash_block_tokens"],
+                "block_tokens": case["block_tokens"],
+                "lookahead_tokens": case["lookahead_tokens"],
+            }))
+            .unwrap();
+            let tokens: Vec<u32> = serde_json::from_value(case["tokens"].clone()).unwrap();
+            let hashes: Vec<String> = serde_json::from_value(case["event_hashes"].clone()).unwrap();
+            let size = rule.block_tokens as usize;
+            let blocks: Vec<StoredBlock> = (hashes.iter().zip(tokens.chunks_exact(size)))
+                .map(|(hash, tokens)| StoredBlock {
+                    hash: EngineHash(hash.parse().unwrap()),
+                    tokens: tokens.into(),
+                })
+                .collect();
+            let key = case["keys"][0].as_str().map(str::to_string);
+            assert_eq!(
+                verdict(&rule, &blocks),
+                Some(Verdict::Agrees(key)),
+                "{}",
+                case["name"]
+            );
+            let reseeded = VllmBlockRule {
+                seed: "vllm-none-hash".into(),
+                ..rule
+            };
+            assert_eq!(verdict(&reseeded, &blocks), Some(Verdict::Disagrees));
+            cases += 1;
+        }
+        assert!(cases >= 4, "{cases}");
+    }
+
+    /// The same of a rank's batches as its publisher sent them, decoded as the monitor
+    /// decodes them: the two prompts the rank computed from their first token.
+    #[test]
+    fn the_chains_a_running_rank_published_agree_with_that_rule() {
+        let case: Value = serde_json::from_str(ENGINE_KEYS.lines().next().unwrap()).unwrap();
+        let engine = VllmBlockRule {
+            key_prefix: case["key_prefix"].as_str().unwrap().into(),
+            hash: Default::default(),
+            seed: "0".into(),
+            hash_block_tokens: 128,
+            block_tokens: 128,
+            lookahead_tokens: 0,
+        };
+        let mut followed = Followed::new(128);
+        let mut starts = 0;
+        for line in ENGINE_EVENTS.lines() {
+            let sample: Value = serde_json::from_str(line).unwrap();
+            let hex = sample["payload"].as_str().unwrap();
+            let byte = |i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap();
+            let payload: Vec<u8> = (0..hex.len()).step_by(2).map(byte).collect();
+            for event in decode(&payload, &mut followed).unwrap().events {
+                let KvEvent::Stored {
+                    parent: None,
+                    blocks,
+                } = event
+                else {
+                    continue;
+                };
+                let key = engine.block_keys(&blocks[0].tokens, 1).pop();
+                assert!(key.is_some(), "{}", sample["name"]);
+                assert_eq!(verdict(&engine, &blocks), Some(Verdict::Agrees(key)));
+                // vLLM's default seed, which these engines' PYTHONHASHSEED replaced.
+                let unseeded = VllmBlockRule {
+                    seed: "vllm-none-hash".into(),
+                    ..engine.clone()
+                };
+                assert_eq!(verdict(&unseeded, &blocks), Some(Verdict::Disagrees));
+                starts += 1;
+            }
+        }
+        assert_eq!(starts, 2);
+    }
+
+    #[test]
+    fn a_reader_is_held_to_the_latest_chain_its_engine_started() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let tokens: Vec<u32> = (0..64).collect();
+        let declared = rule(16, 16, 0);
+        let agreeing = published(&declared, &tokens, 16);
+        let other = published(&rule(8, 16, 0), &tokens, 16);
+        let checks = Checks::default();
+        let observe = |worker: &str, blocks: &[StoredBlock]| {
+            checks.observe(100.0, "p-store", &declared, worker, 100.0, blocks);
+        };
+        observe("http://a:8000", &agreeing);
+        observe("http://b:8000", &other);
+        observe("http://b:8000", &other);
+        assert!(!checks.disagrees("http://a:8000") && checks.disagrees("http://b:8000"));
+        let status = checks.status(None);
+        assert_eq!((status.agreed, status.disagreed), (1, 2));
+        assert_eq!(status.disagreeing_readers, ["http://b:8000"]);
+        // Its engine started again as the rule says, or another one took its URL.
+        observe("http://b:8000", &agreeing);
+        assert!(!checks.disagrees("http://b:8000"));
+        observe("http://b:8000", &other);
+        checks.forget("http://b:8000");
+        assert!(!checks.disagrees("http://b:8000"));
+        // Blocks that cannot tell count for nothing.
+        observe("http://a:8000", &[]);
+        let status = checks.status(None);
+        assert_eq!((status.agreed, status.disagreed), (2, 3));
+        let rendered = handle.render();
+        for (result, count) in [("agreed", 2), ("disagreed", 3)] {
+            let line = format!(
+                r#"mesh_kv_storage_rule_checks_total{{source="p-store",result="{result}"}} {count}"#
+            );
+            assert!(rendered.contains(&line), "missing {line} in\n{rendered}");
+        }
+    }
+
+    #[test]
+    fn the_first_blocks_of_the_latest_chains_are_kept_to_ask_the_store_for() {
+        let declared = rule(16, 16, 0);
+        let checks = Checks::default();
+        let prompt = |n: u32| -> Vec<u32> { (n..n + 32).collect() };
+        let key = |n: u32| declared.block_keys(&prompt(n), 1).pop().unwrap();
+        let observe = |now: f64, n: u32, ts: f64, rule: &VllmBlockRule| {
+            let blocks = published(rule, &prompt(n), 16);
+            checks.observe(now, "p-store", &declared, "http://a:8000", ts, &blocks);
+        };
+        // A block is given 5 s to reach the store from its chain's arrival, by the
+        // router's clock: the engine's, here a minute ahead, only tells a replay.
+        observe(100.0, 0, 160.0, &declared);
+        assert!(checks.settled(104.0).is_empty());
+        assert_eq!(checks.settled(105.0), [key(0)]);
+        // A chain the rule does not give, and one a replay brings 15 minutes after its
+        // batch, are not kept; one started again is kept once, from its latest arrival.
+        observe(110.0, 1, 110.0, &rule(8, 16, 0));
+        observe(115.0, 2, -785.0, &declared);
+        observe(120.0, 0, 120.0, &declared);
+        assert!(checks.settled(124.0).is_empty());
+        assert_eq!(checks.settled(125.0), [key(0)]);
+        // Ten minutes after it arrived the store may have let go of it: asked for no more.
+        assert_eq!(checks.settled(720.0), [key(0)]);
+        assert!(checks.settled(721.0).is_empty());
+        // The latest 16 chains.
+        for n in 1..=20 {
+            observe(200.0, n * 100, 200.0, &declared);
+        }
+        let kept = checks.settled(300.0);
+        let want: Vec<String> = (5..=20).map(|n| key(n * 100)).collect();
+        assert_eq!(kept, want);
+    }
+}
