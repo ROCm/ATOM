@@ -38,7 +38,7 @@ def functions(path, names, scope=None, *, class_name=None):
 def api():
     scope = functions(
         OPS + "a8w4_attention.py",
-        ["_a8w4_backend", "supports_a8w4_attention", "supports_fused_a8w4_prefill"],
+        ["_a8w4_backend", "supports_a8w4_attention", "supports_fused_a8w4_attention"],
         {
             "envs": SimpleNamespace(ATOM_DSV41_A8W4_ATTN="auto"),
             "get_mla_sparse_prefill_v41_backend": Mock(return_value="opus"),
@@ -93,7 +93,7 @@ def test_query_errors_are_not_silently_treated_as_fallback(api):
         api["supports_a8w4_attention"](query, 512**-0.5)
 
 
-def test_fused_prefill_probes_raw_bf16_q(api):
+def test_fused_attention_probes_raw_bf16_q(api):
     rope = SimpleNamespace(
         rope_dim=64,
         cos_cache=torch.empty((0, 32), dtype=torch.bfloat16),
@@ -102,7 +102,7 @@ def test_fused_prefill_probes_raw_bf16_q(api):
     query = torch.empty((1, 2, 64, 512), dtype=torch.bfloat16)
     probe = api["get_mla_sparse_prefill_v41_backend"]
     probe.return_value = "asm"
-    assert api["supports_fused_a8w4_prefill"](query, 512**-0.5, rope)
+    assert api["supports_fused_a8w4_attention"](query, 512**-0.5, rope)
     assert probe.call_args.args == (query.device, (2, 64, 512))
     assert probe.call_args.kwargs["q_dtype"] == torch.bfloat16
 
@@ -264,7 +264,7 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
         "packed_prefill": attend,
         "packed_decode": lambda *args: attend(*args, out=args[0]),
         "join_stream": lambda *args: events.append("join"),
-        "supports_fused_a8w4_prefill": Mock(return_value=False),
+        "supports_fused_a8w4_attention": Mock(return_value=False),
     }
     if plugin:
         scope = functions(

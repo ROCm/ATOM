@@ -40,7 +40,7 @@ def supports_a8w4_attention(query, softmax_scale):
     return _a8w4_backend(query, softmax_scale, torch.float8_e4m3fn) is not None
 
 
-def supports_fused_a8w4_prefill(query, softmax_scale, rope, *, q_shape=None):
+def supports_fused_a8w4_attention(query, softmax_scale, rope, *, q_shape=None):
     """Check the raw-Q, quantized-output ASM interface."""
     return (
         _asm_sparse_prefill_v41 is not None
@@ -72,4 +72,14 @@ def configured_a8w4_attention(config, device):
         dtype=torch.bfloat16,
         device=device,
     )
-    return supports_a8w4_attention(query, model.head_dim**-0.5)
+    scale = model.head_dim**-0.5
+    if supports_a8w4_attention(query, scale):
+        return True
+    # Native V4.1 constructs contiguous BF16 RoPE tables. Match the
+    # fused output's eight-head grouping when checking the new ASM ABI.
+    return (
+        _asm_sparse_prefill_v41 is not None
+        and getattr(model, "qk_rope_head_dim", None) == 64
+        and getattr(model, "o_groups", 0) // tp * 8 == query.shape[-2]
+        and _a8w4_backend(query, scale, torch.bfloat16) == "asm"
+    )
