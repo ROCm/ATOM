@@ -734,7 +734,7 @@ def moe_layer():
     """A MiniMax-M3.1 MoE layer's MXFP4 experts (128 x 6144 x 3072) as
     Mxfp4MoEMethod holds them on gfx950, its raw w2, and the method's flags."""
     if not _gfx950_with_ops():
-        pytest.skip("needs a gfx950 GPU and aiter's m3_tp1_prefill ops")
+        pytest.skip("needs a gfx950 GPU and the m3 TP1 ops")
     from aiter import ActivationType, QuantType, dtypes
     from aiter.ops.quant import per_1x32_f4_quant
     from aiter.ops.shuffle import moe_shuffle_scale, moe_shuffle_weight
