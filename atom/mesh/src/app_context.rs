@@ -281,21 +281,6 @@ impl AppContextBuilder {
             &router_config,
             self.rate_limiter.clone(),
         ));
-        let kv_event_monitor = router_config
-            .kv_events
-            .then(|| {
-                // A rank's host tier costs its partition a lane: only where it counts.
-                let hosts = router_config.kv_host_weight > 0.0;
-                KvEventMonitor::start().map(|monitor| Arc::new(monitor.with_host_tier(hosts)))
-            })
-            .transpose()
-            .map_err(|e| {
-                tracing::error!(error = %e, "Cannot start the KV event monitor's thread");
-                AppContextBuildError("kv_event_monitor")
-            })?;
-        let policy_registry = self
-            .policy_registry
-            .ok_or(AppContextBuildError("policy_registry"))?;
         let client = self.client.ok_or(AppContextBuildError("client"))?;
         let kv_storage = (router_config.kv_events).then(|| {
             let deadline = Duration::from_millis(router_config.kv_storage_deadline_ms);
@@ -306,6 +291,23 @@ impl AppContextBuilder {
             }
             Arc::new(sources)
         });
+        let kv_event_monitor = kv_storage
+            .clone()
+            .map(|storage| {
+                // A rank's host tier costs its partition a lane: only where it counts.
+                let hosts = router_config.kv_host_weight > 0.0;
+                // The declared stores hold their rules to the chains the ranks start.
+                let monitor = KvEventMonitor::start()?.with_host_tier(hosts);
+                Ok::<_, std::io::Error>(Arc::new(monitor.with_chain_watch(storage)))
+            })
+            .transpose()
+            .map_err(|e| {
+                tracing::error!(error = %e, "Cannot start the KV event monitor's thread");
+                AppContextBuildError("kv_event_monitor")
+            })?;
+        let policy_registry = self
+            .policy_registry
+            .ok_or(AppContextBuildError("policy_registry"))?;
         // The policies read the index and ask the stores themselves, each at the tier
         // weights in its own config.
         if let Some(monitor) = &kv_event_monitor {

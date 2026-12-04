@@ -38,11 +38,14 @@ use crate::common::{
 const SAMPLES: &str = include_str!("../fixtures/kv_events/samples.jsonl");
 const VLLM_SAMPLES: &str = include_str!("../fixtures/kv_events/vllm_samples.jsonl");
 const VLLM_DSV41_SAMPLES: &str = include_str!("../fixtures/kv_events/vllm_dsv41_samples.jsonl");
+/// A DeepSeek-V4.1 prefill rank's batches as its publisher sent them (DP rank 1).
+const VLLM_DSV41_CAPTURE: &str = include_str!("../fixtures/kv_events/vllm_dsv41_capture.jsonl");
 
 fn sample(name: &str) -> Bytes {
     let sample = (SAMPLES.lines())
         .chain(VLLM_SAMPLES.lines())
         .chain(VLLM_DSV41_SAMPLES.lines())
+        .chain(VLLM_DSV41_CAPTURE.lines())
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .find(|sample| sample["name"] == name)
         .unwrap();
@@ -568,6 +571,79 @@ async fn a_declared_store_is_read_by_the_vllm_worker_it_names() {
     assert!(status.is_success(), "{status}");
     let stores = storage_once(&app, unread).await;
     assert_eq!(stores[0]["id"], "p-store");
+    ctx.shutdown().await;
+    worker.stop().await;
+}
+
+/// A declared store's rule is held to the block hashes its reader's engine publishes, as
+/// `/kv_storage/sources` shows: the batches are a DeepSeek-V4.1 prefill rank's as they
+/// came, the rule the one its engine keys its Mooncake Store by, and another seed's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declared_stores_rule_is_held_to_the_block_hashes_its_reader_publishes() {
+    let admin_port = mooncake_admin(Arc::default(), Arc::default(), Duration::ZERO).await;
+    let admin = format!("http://127.0.0.1:{admin_port}");
+    let mut publisher = PubSocket::new();
+    let bound = publisher.bind("tcp://127.0.0.1:0").await.unwrap();
+    let port = bound.to_string().rsplit_once(':').unwrap().1.to_string();
+    let mut worker = MockWorker::new(MockWorkerConfig {
+        port: 0,
+        worker_type: WorkerType::Regular,
+        health_status: HealthStatus::Healthy,
+        response_delay_ms: 0,
+        fail_rate: 0.0,
+    });
+    let url = worker.start().await.unwrap();
+    let source = json!({"enable_kv_cache_events": true, "publisher": "zmq",
+        "endpoint": format!("tcp://*:{port}"), "replay_endpoint": null, "buffer_steps": 10000,
+        "hwm": 100000, "max_queue_size": 100000, "topic": ""});
+    worker.set_kv_event_sources(json!({"1": source})).await;
+    worker
+        .set_metrics(
+            r#"vllm:cache_config_info{block_size="128",effective_attention_block_size="128",engine="0"} 1.0"#,
+        )
+        .await;
+    let store = |id: &str, seed: &str| {
+        let rule = json!({"key_prefix": "DeepSeek-V4.1-Flash@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0",
+            "seed": seed, "hash_block_tokens": 128, "block_tokens": 128});
+        let store = json!({"id": id, "model": "mock-model",
+            "backend": {"mooncake_admin": [admin]}, "key_rule": {"vllm_block": rule},
+            "readers": ["http://127.0.0.1:*"]});
+        serde_json::from_value(store).unwrap()
+    };
+    let mut config = TestRouterConfig::random(3995);
+    config.backend = BackendType::Vllm;
+    config.kv_events = true;
+    // The engines ran with PYTHONHASHSEED=0; the second store names vLLM's own seed.
+    config.kv_storage_sources = vec![store("p-store", "0"), store("unseeded", "vllm-none-hash")];
+    let ctx = AppTestContext::new_with_config(config, vec![]).await;
+    let app = ctx.create_app().await;
+
+    let (status, _) = call(&app, "POST", "/workers", Some(json!({"url": url}))).await;
+    assert!(status.is_success(), "{status}");
+    let joined = |sources: &Value| sources[0]["dropped_batches"].as_u64() > Some(0);
+    sources_once(&app, Some(&mut publisher), joined).await;
+    let unheld = json!({"agreed": 0, "disagreed": 0, "disagreeing_readers": [], "written": null});
+    let stores = storage_once(&app, |stores| stores[0]["readers"] == json!([url])).await;
+    assert_eq!(
+        (&stores[0]["rule_check"], &stores[1]["rule_check"]),
+        (&unheld, &unheld)
+    );
+
+    // A session's first turn starts a chain of 7 blocks; its second continues it.
+    publish(&mut publisher, 1, sample("session_a_turn_1")).await;
+    publish(&mut publisher, 2, sample("session_a_turn_2")).await;
+    let sources = sources_once(&app, None, |sources| sources[0]["last_seq"] == 2).await;
+    assert_eq!(sources[0]["stored_blocks"], 11, "{sources}");
+    let held = |stores: &Value| stores[1]["rule_check"]["disagreed"] == 1;
+    let stores = storage_once(&app, held).await;
+    // The batches are days old: their blocks are not asked the store for.
+    let agreed = json!({"agreed": 1, "disagreed": 0, "disagreeing_readers": [], "written": null});
+    let disagreed =
+        json!({"agreed": 0, "disagreed": 1, "disagreeing_readers": [url], "written": null});
+    assert_eq!(
+        (&stores[0]["rule_check"], &stores[1]["rule_check"]),
+        (&agreed, &disagreed)
+    );
     ctx.shutdown().await;
     worker.stop().await;
 }

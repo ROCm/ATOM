@@ -1,6 +1,7 @@
 //! The Mooncake Stores the workers offload to: one source per store a model's workers
 //! report alike, read by every worker that reports it so, and one per store the router
-//! is told of (`--kv-storage-source`), read by the model's workers it names.
+//! is told of (`--kv-storage-source`), read by the model's workers it names, while their
+//! engines hash their blocks as its rule does.
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
@@ -10,11 +11,13 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use super::{
+    check::{self, Checks, RuleCheck, Written},
     keys,
     lookup::{Lookups, Read, Rule},
     mooncake::{self, KeyState},
     vllm_keys::VllmBlockRule,
 };
+use crate::kv_events::{model::StoredBlock, ChainWatch};
 
 const MOONCAKE_STORE: &str = "mooncake_store";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -129,6 +132,9 @@ pub struct StorageSource {
     pub readers: BTreeSet<String>,
     #[serde(skip)]
     lookups: Arc<Lookups>,
+    /// A declared store's rule against its readers' chains; a reported one has none.
+    #[serde(skip)]
+    checks: Arc<Checks>,
 }
 
 /// What a source reads: a store as its readers report it, or as the router is told.
@@ -151,6 +157,12 @@ pub enum Store {
 }
 
 impl StorageSource {
+    /// Whether the store is asked for `worker`: it reads the store, and its engine has
+    /// not hashed the latest chain it started otherwise than a declared store's rule.
+    fn asked_for(&self, worker: &str) -> bool {
+        self.readers.contains(worker) && !self.checks.disagrees(worker)
+    }
+
     /// The store's pools, each as `/kv_storage/sources` names it and its admin service.
     fn pools(&self, admin_port: u16) -> Vec<(String, String)> {
         match &self.store {
@@ -174,6 +186,10 @@ pub struct StorageSourceStatus {
     /// Open after lookups failed in a row: requests skip the store meanwhile.
     pub breaker_open: bool,
     pub last_lookup_us: Option<u64>,
+    /// Of a declared store: its rule against the block hashes of its readers' engines,
+    /// and the store asked for what they stored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_check: Option<RuleCheck>,
     pub pools: Vec<PoolStatus>,
 }
 
@@ -256,6 +272,7 @@ impl StorageSources {
             },
             readers: BTreeSet::from([worker.into()]),
             lookups: Arc::default(),
+            checks: Arc::default(),
         });
     }
 
@@ -283,6 +300,7 @@ impl StorageSources {
             },
             readers: BTreeSet::new(),
             lookups: Arc::default(),
+            checks: Arc::default(),
         });
     }
 
@@ -314,11 +332,13 @@ impl StorageSources {
     /// of a worker that reads several, the one it reports and those declared that name
     /// it, the most any of them gives it. None where none of them answers. Every store is
     /// asked once a call, all at once: a request routed again, as on a retry, asks again.
+    /// A declared store is not asked for a reader whose engine hashes its blocks
+    /// otherwise than the store's rule: it counts as reading none.
     pub async fn cached_tokens(&self, tokens: &[u32], workers: &[(&str, u32)]) -> Vec<Option<u32>> {
         let reads: Vec<(Read, Vec<usize>)> = (self.sources.lock().iter())
             .filter_map(|source| {
                 let readers: Vec<usize> = (0..workers.len())
-                    .filter(|&i| source.readers.contains(workers[i].0))
+                    .filter(|&i| source.asked_for(workers[i].0))
                     .collect();
                 (!readers.is_empty()).then(|| (self.read(source), readers))
             })
@@ -377,20 +397,51 @@ impl StorageSources {
         let sources = self.sources.lock().clone();
         join_all(sources.into_iter().map(|source| async move {
             let pools = source.pools(self.admin_port);
+            let rule_check = self.rule_check(&source, &pools);
             let pools = join_all(
                 pools
-                    .into_iter()
-                    .map(|(master, admin)| self.probe(master, admin)),
+                    .iter()
+                    .map(|(master, admin)| self.probe(master.clone(), admin.clone())),
             );
-            let pools = pools.await;
+            let (rule_check, pools) = futures::join!(rule_check, pools);
             StorageSourceStatus {
                 breaker_open: source.lookups.breaker_open(),
                 last_lookup_us: source.lookups.last_lookup_us(),
+                rule_check,
                 source,
                 pools,
             }
         }))
         .await
+    }
+
+    /// A declared store's checks, its pools asked for the first blocks of the latest
+    /// chains its readers stored; None of a reported store.
+    async fn rule_check(
+        &self,
+        source: &StorageSource,
+        pools: &[(String, String)],
+    ) -> Option<RuleCheck> {
+        let Store::Declared { key_rule, .. } = &source.store else {
+            return None;
+        };
+        let KeyRule::VllmBlock(rule) = key_rule;
+        let keys = source.checks.settled(check::now());
+        let written = match keys.is_empty() {
+            true => None,
+            false => {
+                let admins: Vec<String> = pools.iter().map(|(_, admin)| admin.clone()).collect();
+                let batch = Rule::Vllm(rule.clone()).batch_keys();
+                let asked = mooncake::query_pools(&self.client, &admins, &keys, batch, false);
+                let states = tokio::time::timeout(PROBE_TIMEOUT, asked).await;
+                states.ok().and_then(|states| {
+                    let asked = states.iter().filter(|&&s| s != KeyState::Unknown).count();
+                    let held = states.iter().filter(|state| state.is_held()).count();
+                    (asked > 0).then_some(Written { asked, held })
+                })
+            }
+        };
+        Some(source.checks.status(written))
     }
 
     async fn probe(&self, master: String, admin: String) -> PoolStatus {
@@ -417,8 +468,39 @@ impl StorageSources {
 fn remove_reader(sources: &mut Vec<StorageSource>, worker: &str) {
     sources.retain_mut(|source| {
         let declared = matches!(source.store, Store::Declared { .. });
-        !source.readers.remove(worker) || !source.readers.is_empty() || declared
+        let read = source.readers.remove(worker);
+        if read {
+            source.checks.forget(worker);
+        }
+        !read || !source.readers.is_empty() || declared
     });
+}
+
+impl ChainWatch for StorageSources {
+    fn chain_started(&self, worker: &str, ts: f64, blocks: &[StoredBlock]) {
+        self.chain_started_at(check::now(), worker, ts, blocks);
+    }
+}
+
+impl StorageSources {
+    /// The declared stores `worker` reads hold their rules to the chain its device
+    /// started, which arrives at `now` of the router's clock.
+    pub(super) fn chain_started_at(&self, now: f64, worker: &str, ts: f64, blocks: &[StoredBlock]) {
+        let declared: Vec<_> = (self.sources.lock().iter())
+            .filter(|source| source.readers.contains(worker))
+            .filter_map(|source| match &source.store {
+                Store::Declared { key_rule, .. } => {
+                    let KeyRule::VllmBlock(rule) = key_rule;
+                    Some((source.id.clone(), rule.clone(), source.checks.clone()))
+                }
+                Store::Reported { .. } => None,
+            })
+            .collect();
+        // Hashed out of the sources' lock, which every request takes.
+        for (id, rule, checks) in declared {
+            checks.observe(now, &id, &rule, worker, ts, blocks);
+        }
+    }
 }
 
 /// `atom-mooncake-` and the namespace's first 8 hex digits, numbered past the first.

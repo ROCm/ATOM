@@ -295,7 +295,7 @@ Supported tool parsers: `json`, `python`, `xml`.
 | `POST` | `/flush_cache` | Flush cache across HTTP workers |
 | `GET` | `/get_loads` | Sample current worker loads |
 | `GET` | `/kv_events/sources` | With `--kv-events`: each followed worker rank's KV event stream and what it carried. A worker not followed, as with the engine's KV events off (`ATOM_KV_EVENTS_ENABLE`) or sources that cannot be read, has no row, as if not registered; the log says why |
-| `GET` | `/kv_storage/sources` | With `--kv-events`: each Mooncake Store the workers report offloading to and each store declared with `--kv-storage-source`, its readers, and each pool master's answer, asked meanwhile at `--mooncake-admin-port` or at the declared admin URL: tainted or not. Also whether the store's lookup breaker is open (`breaker_open`) and how long its last lookup took (`last_lookup_us`): `false` and `null` until a lookup, as at `--kv-storage-weight` 0 |
+| `GET` | `/kv_storage/sources` | With `--kv-events`: each Mooncake Store the workers report offloading to and each store declared with `--kv-storage-source`, its readers, and each pool master's answer, asked meanwhile at `--mooncake-admin-port` or at the declared admin URL: tainted or not. Also whether the store's lookup breaker is open (`breaker_open`) and how long its last lookup took (`last_lookup_us`): `false` and `null` until a lookup, as at `--kv-storage-weight` 0. Of a declared store also `rule_check`: its key rule against the block hashes its readers' engines publish, and the store asked for the blocks they stored |
 
 ## Load balancing
 
@@ -384,11 +384,27 @@ that cache the prefix of one group, as DeepSeek-V4.1 at TP1: such an engine writ
 object a block, under one prefix. An engine with a Store TP, a TP-sharded model or
 several prefix-cacheable groups loads a block only when every one of its prefixes holds
 it, and a rule names one: the router would count blocks that engine does not load.
-Nothing checks a declared rule against the engines: a wrong `seed`, `hash` or
-`hash_block_tokens` shows as `miss` on every prompt. A request with a `cache_salt` is
-hashed by the engine with more than its tokens, and is asked by its tokens' keys, which
-the engine does not hold for it. A worker that reads several stores, the one it reports
-and those declared that name it, is counted the most any of them gives it.
+A request with a `cache_salt` is hashed by the engine with more than its tokens, and is
+asked by its tokens' keys, which the engine does not hold for it. A worker that reads
+several stores, the one it reports and those declared that name it, is counted the most
+any of them gives it.
+
+A declared rule is held to the engines. The KV events of a prompt a reader computes from
+its first token carry the engine's own hashes of its blocks, and the router hashes the
+first four by the rule. A reader whose engine hashed them otherwise, as with another
+`seed`, `hash`, `hash_block_tokens` or `lookahead_tokens`, asks the store for other keys
+than the rule's: the store is not asked for it, and it counts as reading none, until a
+chain of its agrees again. `/kv_storage/sources` shows the store's `rule_check`: the
+chains that `agreed` and `disagreed`, and the `disagreeing_readers`. Until a reader has
+computed such a prompt its engine has told nothing, and the store is asked for it.
+
+Hashes that agree say nothing of `key_prefix`, nor of the engines' writes reaching the
+store. So `rule_check.written` gives, as the endpoint is read, how many of the first
+blocks of the latest chains the rule agreed with the store was `asked` for and `held`:
+16 chains at most, each from 5 s after it arrived, and none from a batch that arrived
+more than 10 minutes old, as a replay's. `held` staying at 0 means the engines write
+under another prefix, or their writes fail; it is `null` with nothing to ask for yet,
+and when no pool answers.
 
 `prefix_hash` routes on exact request tokens. Messages and Responses have no
 registered token-routing template, so under `prefix_hash` they return
