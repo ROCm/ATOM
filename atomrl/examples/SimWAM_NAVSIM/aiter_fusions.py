@@ -93,8 +93,7 @@ class _LayerNormModulate(torch.autograd.Function):
         if ctx.needs_input_grad[0]:
             # the second result is the per-row scale gradient, None without need_scale_grad: it is
             # dy * layernorm(x) in fp32, which does not depend on scale, so the torch dscale below
-            # is the same formula (equal to fp32 rounding), and it is only computed when scale
-            # needs a gradient, which happens for x alone too
+            # is the same formula (equal to fp32 rounding) and also runs when x needs no gradient
             dx, _ = fused_layernorm_indexed_adaln_backward(
                 dy.view(b * s, n), x2, scale_t, idx, ctx.eps
             )
