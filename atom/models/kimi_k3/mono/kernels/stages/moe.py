@@ -14,8 +14,8 @@ router and the latent down projection on every rank; here each rank computes
 its eighth and the rows are all-gathered over the peer buffer.
 
     early (CTAs 0 .. 130, one task each, x from the input row; weights first):
-      router  (7 x 16 rows of this rank's 112 experts): fp32 logits -> every
-              rank's RLOG
+      router  (7 x 16 rows of this rank's 112 experts, 4 K parts): fp32
+              partial logits -> every rank's RLOGP
       latent  (28 x 16 rows of this rank's 448): bf16, quantized once a
               32-column block (two row groups) to MXFP4 as aiter's inline
               quant -> every rank's LATQ / LATSC
@@ -37,7 +37,7 @@ its eighth and the rows are all-gathered over the peer buffer.
             (the fused AR + RMSNorm form) -> LN (plain, LNRDY flags)
     up      (56 x 16 rows of this rank's 896 a token group): LN GEMV + SHP ->
             bf16 -> every rank's FINAL
-    reduce  (56 x 128 columns, ``reduce``): FINAL in rank order -> bf16 out
+    reduce  (56 x 128 columns): FINAL in rank order -> bf16 out
 
 Peer regions are reused by every layer: the mailbox tag tells a layer's
 pairs from an earlier layer's, and the step's first kernel finds them
@@ -663,7 +663,7 @@ def stage_route(c, t):
     lane, wave, red = c["lane"], c["wave"], c["red"]
     a = c["args"]
     per = E // 64
-    # every wave's (wave 0 reads them past the parts' poll's branch)
+    # every wave loads the bias; wave 0 reads it past ``route_logits``' poll
     bias = [ld_f32(a["bias"], lane + 64 * i) for i in range(per)]
     route_logits(c, t)
     if wave == 0:
@@ -728,7 +728,7 @@ R_LOGIT = 1024
 @traced
 def route_logits(c, t):
     """Token t's 896 logits from every rank's four K parts
-    (RLOGP), each added in part order as the router's part 0 adds them ->
+    (RLOGP), added in part order ->
     ``red`` (R_LOGIT + expert). Every wave polls: a thread two experts' parts
     (one past 896, ``THREADS`` < E), one batch."""
     s, tid, red = c["S"], c["tid"], c["red"]

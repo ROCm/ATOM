@@ -2,8 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """K2's hand-offs between its stages (``layer``'s notes above
-``LATQ_FIRST_ROWS``): the latent gathered before the route is waited for up to
-``LATQ_FIRST_ROWS`` rows, every pass's pairs in one poll, the router's K parts
+``peer_layout``): the latent gathered before the route is waited for up to
+``moe.LATQ_FIRST_ROWS`` rows, every pass's pairs in one poll, the router's K parts
 added by the route (RLOGP), lnorm's sums of squares from the owner (LSQ). Each
 keeps every sum and its order; only the round trips between them change."""
 

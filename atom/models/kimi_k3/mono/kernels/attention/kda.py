@@ -802,8 +802,8 @@ def gemv_staging(s: int) -> dict:
     the weights stay in flight their two column groups (2 G units) only with x
     2 G - 1 ahead, more only costs VGPRs. The one shape it was measured at
     (S20, B4 at K4) and that fits them: a short group's x is one 16 B chunk a
-    thread; at 17-19 rows they spill (gfx950 AOT) and the build gate would
-    refuse the step."""
+    thread; at 17 and 19 rows the build spills (as main's staging does there,
+    gfx950 AOT, qlen 1), at 18 only the weights-ahead one does."""
     g = groups(s)
     if s == W_AHEAD_ROWS:
         return {"gemv_unit": 1, "w_ahead": 2, "x_ahead": 2 * g - 1}
