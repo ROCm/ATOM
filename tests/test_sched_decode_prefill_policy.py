@@ -517,6 +517,32 @@ def test_floors_skip_a_head_phase2_walks_past(seq_factory):
         assert sched._capped_prefill_budget(512) == 256
 
 
+def test_floors_skip_a_parked_load_and_stop_at_the_bypass_limit(seq_factory):
+    sched = _sched(ATOM_SCHED_IDLE_PREFILL_CAP=64)
+    loading = seq_factory(list(range(300)))
+    loading.multimodal_data = {}  # atomic, but its remote KV load is in flight
+    nxt = seq_factory(list(range(32)))
+    sched.add(loading)
+    sched.add(nxt)
+    loading.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert sched._first_admissible_waiter() is nxt
+    assert sched._capped_prefill_budget(512) == 64
+    # Phase 2 walks past at most `_prefix_bypass_limit()` lookup waiters.
+    sched = _sched(ATOM_SCHED_IDLE_PREFILL_CAP=64)
+    parked = [seq_factory(list(range(8))) for _ in range(sched._prefix_bypass_limit())]
+    for seq in parked:
+        sched.add(seq)
+    last = seq_factory(list(range(8)))
+    sched.add(last)
+    in_lookup = set(map(id, parked))
+    with mock.patch.object(
+        sched, "_head_waits_on_tier_lookup", side_effect=lambda s: id(s) in in_lookup
+    ):
+        assert sched._first_admissible_waiter() is last
+        in_lookup.add(id(last))
+        assert sched._first_admissible_waiter() is None
+
+
 def test_finish_hold_knobs_read_through_the_validated_helper(monkeypatch):
     import pytest
 

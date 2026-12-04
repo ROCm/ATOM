@@ -990,22 +990,26 @@ class Scheduler:
             )
             self._prefill_duty = None
             self._itl_risk = None
-        if getattr(config, "enable_mixed_prefill_decode", False) and (
-            self._decode_prefill_cap
-            or self._idle_prefill_cap
-            or self._prefill_duty is not None
-            or self._finish_hold is not None
-            or self._itl_risk is not None
-        ):
+        mixed_ignored = [
+            name
+            for name, on in (
+                ("ATOM_SCHED_DECODE_PREFILL_CAP", self._decode_prefill_cap),
+                ("ATOM_SCHED_IDLE_PREFILL_CAP", self._idle_prefill_cap),
+                ("ATOM_SCHED_PREFILL_DUTY", self._prefill_duty is not None),
+                ("ATOM_SCHED_FINISH_HOLD_LEFT", self._finish_hold is not None),
+                ("ATOM_SCHED_ITL_RISK_MS", self._itl_risk is not None),
+            )
+            if on
+        ]
+        if mixed_ignored and getattr(config, "enable_mixed_prefill_decode", False):
             # They assume a step is either prefill or decode. A mixed step
             # (DeepSeek-V4) schedules decodes inside the prefill budget, so a
             # cap would leave tail decodes waiting behind the prefill, and the
             # holds would count every mixed step as a prefill stall.
             logger.warning(
-                "ATOM_SCHED_DECODE_PREFILL_CAP / ATOM_SCHED_IDLE_PREFILL_CAP / "
-                "ATOM_SCHED_PREFILL_DUTY / ATOM_SCHED_FINISH_HOLD_LEFT / "
-                "ATOM_SCHED_ITL_RISK_MS ignored: mixed prefill+decode steps "
-                "(enable_mixed_prefill_decode) are on"
+                "%s ignored: mixed prefill+decode steps "
+                "(enable_mixed_prefill_decode) are on",
+                " / ".join(mixed_ignored),
             )
             self._decode_prefill_cap = self._idle_prefill_cap = 0
             self._prefill_duty = self._finish_hold = self._itl_risk = None
@@ -2767,18 +2771,31 @@ class Scheduler:
 
     def _first_admissible_waiter(self) -> Sequence | None:
         """The first waiter Phase 2 would try to admit this tick, for the cap's
-        floors: Phase 2 walks past an aborted waiter, one whose early load is
-        in flight, one whose prefix is still being copied in, and one parked on
-        a tier lookup (`prefix_waiters`), so a floor sized for those would hold
-        back the request behind them until they resolve."""
+        floors; None when it would admit none. Walks `waiting` as the
+        prefillable-work probe above does: past rejected and aborted waiters
+        and any remote / tier / early load in flight, and past waiters whose
+        prefix is still being copied in or whose tier lookup is in flight
+        (`prefix_waiters`), at most `_prefix_bypass_limit()` of those. A floor
+        sized for a waiter Phase 2 walks past would hold back the one behind
+        it until that waiter resolves. The P/D admission gate
+        (`admission_ready`) is not asked: on a connector it registers the
+        chunked admission, which a probe must not start."""
+        lookup_skips = self._prefix_bypass_limit()
         for seq in self.waiting:
             if seq.status == SequenceStatus.ABORTED:
                 continue
-            if seq.id in self._early_load.entries and self._still_loading(seq):
+            if self._unschedulable_reason(seq) is not None:
                 continue
-            if self.block_manager.shared_prefix_pending(seq):
-                continue
-            if self._head_waits_on_tier_lookup(seq):
+            if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
+                if self._still_loading(seq):
+                    continue
+                return seq
+            if self.block_manager.shared_prefix_pending(seq) or (
+                self._head_waits_on_tier_lookup(seq)
+            ):
+                lookup_skips -= 1
+                if lookup_skips < 0:
+                    return None
                 continue
             return seq
         return None
