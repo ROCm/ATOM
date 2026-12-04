@@ -4120,6 +4120,22 @@ def quick_reduce_int4(config: Config) -> bool:
     )
 
 
+def fly_ar_pull_default(config: Config) -> bool:
+    """Whether a model runner of ``config`` builds AITER's pull all-reduce +
+    Gemma RMSNorm (``AITER_FLY_AR_PULL=1``) unless the environment says
+    otherwise: a MiniMax-M3 model at TP 4 on gfx950, the one place AITER's
+    fused policy has a ``pull`` window (xGMI TP4, hidden 6144). There it
+    replaces the decode all-reduce + residual add + Gemma RMSNorm. Every rank
+    decides the same way (AITER votes on the value)."""
+    if config.tensor_parallel_size != 4:
+        return False
+    if not _is_minimax_m3_config(config.hf_config):
+        return False
+    from aiter.jit.utils.chip_info import get_gfx
+
+    return get_gfx() == "gfx950"
+
+
 _current_atom_config: Config | None = None
 
 

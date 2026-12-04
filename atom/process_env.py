@@ -94,11 +94,14 @@ def setup_model_runner_process(
     quick_reduce_int4: bool,
     gluon_fused_ar: bool,
     mono_poll_sleep_units: int | None,
+    fly_ar_pull: bool = False,
 ) -> None:
     """A model runner worker (``AsyncIOProc``), before it builds its runner:
     torch.distributed's rendezvous, AITER's all-reduce options, which its
     communicators read when they are built (INT4 quick reduce; the Gluon
-    fused all-reduce), and the Mono mailbox retry spacing, which
+    fused all-reduce; the FlyDSL pull all-reduce + Gemma RMSNorm, which an
+    explicit ``AITER_FLY_AR_PULL`` keeps deciding, ``0`` included), and the
+    Mono mailbox retry spacing, which
     ``atom.mono.polling`` reads once, when the runner's model code imports it
     (``Config.mono_poll_sleep_units``; None: as inherited)."""
     os.environ["MASTER_ADDR"] = master_addr
@@ -107,6 +110,8 @@ def setup_model_runner_process(
         os.environ["AITER_QUICK_REDUCE_QUANTIZATION"] = "INT4"
     if gluon_fused_ar:
         os.environ["AITER_GLUON_FUSED_AR"] = "1"
+    if fly_ar_pull:
+        os.environ.setdefault("AITER_FLY_AR_PULL", "1")
     if mono_poll_sleep_units is not None:
         os.environ[polling_env.ENV] = str(mono_poll_sleep_units)
 
