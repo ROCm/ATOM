@@ -1108,6 +1108,8 @@ class GDNStateMixin(PoolRowsMixin):
             return
         for op in (*store_ops, *restore_ops):
             self._validate_paged_state_op(op)
+        if not self.model_runner.state_runtime.checkpoint_spec.image_bytes:
+            return  # a PP stage holding none of the state has no byte to copy
         builds = [op for op in store_ops if op.scratch_slot >= 0]
         if builds:
             self._build_decode_images(builds)
