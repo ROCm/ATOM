@@ -138,7 +138,11 @@ def main():
                 f"stream(s) {sorted(set(r['side_streams']))}"
             )
             if st:
-                q = statistics.quantiles(st, n=10) if len(st) > 9 else [min(st)] * 9
+                q = (
+                    statistics.quantiles(st, n=10, method="inclusive")
+                    if len(st) > 1
+                    else st * 9
+                )
                 line += (
                     f" | branch start - router start p10 {q[0]:.1f} / p50 {statistics.median(st):.1f} / p90 {q[-1]:.1f} us,"
                     f" router first {sum(x > 0 for x in st)}/{len(st)}, branch starts while the router runs "

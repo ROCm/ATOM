@@ -6,7 +6,8 @@
 #   shape dedup rewrites tuned CSVs in place); flydsl / triton / torch versions; the image labels for comparison.
 #   On the host: GitHub compare <branch>...<sha> per repo: identical / behind = on the branch; diverged = on GitHub
 #   but not on the branch (a PR head, a personal branch); 404 = not on GitHub at all (a local commit or bundle).
-# Read-only. An image is started with --rm --network none and no GPU devices. Exit 1 if any pin is off the branch, or\n# if ATOM or aiter is not a git checkout (mori may be an installed wheel: its version is printed).
+# Read-only. An image is started with --rm --network none and no GPU devices. Exit 1 if any pin is off the branch, or
+# if ATOM or aiter is not a git checkout (mori may be an installed wheel: its version is printed).
 set -uo pipefail
 T=${1:?usage: pins.sh <container | image> [branch]}
 BR=${2:-k3-455-dev}
@@ -47,7 +48,7 @@ echo "== $T (image $IMG), $(sed -n 's/^PY //p' <<< "$raw")"
 labels=$(docker image inspect -f '{{json .Config.Labels}}' "$IMG" 2> /dev/null || echo '{}')
 python3 - "$json" "$labels" "$BR" "$GH" << 'EOF'
 import json, subprocess, sys
-pins, labels, br, gh = json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3], sys.argv[4]
+pins, labels, br, gh = json.loads(sys.argv[1]), json.loads(sys.argv[2]) or {}, sys.argv[3], sys.argv[4]
 repo = {"atom": ("ROCm/ATOM", br, "com.amd.atom.commit"), "aiter": ("ROCm/aiter", br, "com.amd.aiter.commit"),
         "mori": ("ROCm/mori", "main", "com.amd.mori.commit")}
 bad = 0
