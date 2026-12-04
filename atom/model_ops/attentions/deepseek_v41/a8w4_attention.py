@@ -6,6 +6,28 @@ from aiter.ops.mla_sparse_prefill import get_mla_sparse_prefill_v41_backend
 
 from atom.utils import envs
 
+try:
+    from aiter.ops.mla_sparse_prefill_v41_asm import _asm_sparse_prefill_v41
+except ImportError:
+    _asm_sparse_prefill_v41 = None
+
+
+def _a8w4_backend(query, softmax_scale, q_dtype):
+    if envs.ATOM_DSV41_A8W4_ATTN == "off":
+        return None
+    return get_mla_sparse_prefill_v41_backend(
+        query.device,
+        (query.shape[:-2].numel(), *query.shape[-2:]),
+        unified_kv_dtype=torch.uint8,
+        softmax_scale=softmax_scale,
+        q_dtype=q_dtype,
+        q_scale_dtype=torch.float8_e8m0fnu,
+        unified_kv_scale_dtype=torch.float8_e4m3fn,
+        kv_dtype=torch.float8_e4m3fn,
+        kv_scale_dtype=torch.float8_e8m0fnu,
+        layout="contiguous",
+    )
+
 
 def supports_a8w4_attention(query, softmax_scale):
     """Query before Q preparation; AITER owns all native backend eligibility.
@@ -13,23 +35,17 @@ def supports_a8w4_attention(query, softmax_scale):
     Describe the contiguous quantized planes produced below, not the BF16
     input. AITER's public V4.1 capability API is a required dependency.
     """
-    mode = envs.ATOM_DSV41_A8W4_ATTN
-    if mode == "off":
-        return False
+    return _a8w4_backend(query, softmax_scale, torch.float8_e4m3fn) is not None
+
+
+def supports_fused_a8w4_prefill(query, softmax_scale, rope):
+    """Check the raw-Q, quantized-output ASM interface."""
     return (
-        get_mla_sparse_prefill_v41_backend(
-            query.device,
-            (query.shape[:-2].numel(), *query.shape[-2:]),
-            unified_kv_dtype=torch.uint8,
-            softmax_scale=softmax_scale,
-            q_dtype=torch.float8_e4m3fn,
-            q_scale_dtype=torch.float8_e8m0fnu,
-            unified_kv_scale_dtype=torch.float8_e4m3fn,
-            kv_dtype=torch.float8_e4m3fn,
-            kv_scale_dtype=torch.float8_e8m0fnu,
-            layout="contiguous",
-        )
-        is not None
+        _asm_sparse_prefill_v41 is not None
+        and query.dtype == torch.bfloat16
+        and rope.rope_dim == 64
+        and rope.cos_cache.dtype == rope.sin_cache.dtype == torch.bfloat16
+        and _a8w4_backend(query, softmax_scale, torch.bfloat16) == "asm"
     )
 
 
