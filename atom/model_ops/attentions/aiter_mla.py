@@ -3393,7 +3393,32 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             max_bs=self.max_bs,
             max_q_len=max_q_len,
             device=self.device,
-            explicit=envs.is_set("ATOM_OPUS_MLA"),
+            kv_bytes=self._kv_layer_bytes_bound(),
+        )
+
+    def _kv_layer_bytes_bound(self) -> int:
+        """The most one layer of this rank's KV pool can take. The pool is sized
+        after the builder, from ``gpu_memory_utilization`` of the device less
+        what is in use then, which is at least what is in use now (memory
+        torch holds cached but unallocated is counted as free)."""
+        free, total = torch.cuda.mem_get_info(self.device)
+        cached = torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(
+            self.device
+        )
+        in_use = total - free - cached
+        budget = int(total * self.model_runner.config.gpu_memory_utilization) - in_use
+        pool = self._declare_kv_pool()
+        # the walk counted the modules as built so far; sizing walks again
+        self.invalidate_pool_rows()
+        if budget <= 0:
+            return 0
+        kv = pool.cache_fields[0]
+        return (
+            budget
+            // pool.entry_bytes
+            * pool.block_size
+            * pool.entry_dim
+            * kv.dtype.itemsize
         )
 
     def _opus_mla_for(

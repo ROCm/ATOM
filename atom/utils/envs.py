@@ -1208,8 +1208,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MLA MTP target decode (round-robin DCP, or none) on aiter's opus flat-row
     # kernel (OpusMlaFlatDecode) instead of mla_decode_fwd, for the decode
     # buckets aiter measured it faster at (aiter's mla_flat.supports). gfx950,
-    # fp8 KV; every other decode keeps mla_decode_fwd. On by default.
-    "ATOM_OPUS_MLA": lambda: _flag_env("ATOM_OPUS_MLA", "1"),
+    # fp8 KV; every other decode keeps mla_decode_fwd. Off by default.
+    "ATOM_OPUS_MLA": lambda: _flag_env("ATOM_OPUS_MLA"),
     # Route the paged decode to aiter's FlyDSL kernel (with its work planner)
     # instead of gluon. Needs aiter with #5809.
     "ATOM_PA_FLYDSL": lambda: os.getenv("ATOM_PA_FLYDSL", "0") == "1",

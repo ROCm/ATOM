@@ -494,9 +494,12 @@ def test_short_contexts_merge_across_the_dcp_group():
 # ---- the wiring: a real builder publishes the plan, a real layer runs it
 
 
-def _builder(monkeypatch, *, q, dcp, tbo=False, kv_dtype="fp8", on=True):
+def _builder(
+    monkeypatch, *, q, dcp, tbo=False, kv_dtype="fp8", on=True, kv_layer_bytes=1 << 30
+):
     """The H2D suite's runner and ``AiterMLAMetadataBuilder`` (4 requests, 16
-    heads), as an fp8 model with 576-wide KV rows."""
+    heads), as an fp8 model with 576-wide KV rows whose pool can give a layer
+    at most ``kv_layer_bytes``."""
     from atom.model_ops.attentions import aiter_mla
 
     if on is None:
@@ -511,6 +514,9 @@ def _builder(monkeypatch, *, q, dcp, tbo=False, kv_dtype="fp8", on=True):
             hf_config = model_runner.config.hf_config
             hf_config.kv_lora_rank, hf_config.qk_rope_head_dim = DV, DIM - DV
             super().__init__(model_runner=model_runner)
+
+        def _kv_layer_bytes_bound(self):
+            return kv_layer_bytes
 
     return make_runner(monkeypatch, "mla", q=q, dcp=dcp, tbo=tbo, base=Builder)
 
@@ -679,6 +685,53 @@ def test_a_graph_recorded_at_capture_replays_each_steps_plan(
         _check_step(builder, layer, inputs, md, batch, q, o, lse)
 
 
+@pytest.mark.parametrize("dcp, q", [(8, 6), (1, 6)])
+def test_drafter_step_0_runs_the_targets_plan_over_its_own_kv(
+    monkeypatch, layer_of, dcp, q
+):
+    """An MTP drafter's step 0 decodes on the target's metadata as it is, over
+    its own layer of the pool (`OpusMlaPlan.serves`)."""
+    runner, builder = _builder(monkeypatch, q=q, dcp=dcp)
+    opus = builder.opus_decode
+    target, drafter = layer_of(builder), layer_of(builder)
+    inputs = [_Inputs(opus.num_heads, q) for _ in range(2)]
+    batch = decode_batch(3, q)
+    start_decode(runner, builder, batch, q)
+    md, _ = builder.prepare_decode(batch, 4, 4 * q, q)
+    outs = []
+    for seed, (layer, layer_in) in enumerate(zip((target, drafter), inputs)):
+        layer_in.fill(seed)
+        o, lse = layer._forward_decode(layer_in.q, layer_in.kv, md, return_lse=True)
+        outs.append((o.clone(), lse.clone()))
+    finish(runner)
+    torch.cuda.synchronize()
+    for layer_in, (o, lse) in zip(inputs, outs):
+        _check_step(builder, target, layer_in, md, batch, q, o, lse)
+
+
+def test_the_kv_bound_is_the_most_the_pool_can_give_a_layer(monkeypatch):
+    """What the builder checks aiter's 4 GiB limit against, before the pool is
+    sized: the budget sizing can reach, in whole blocks, one layer's share."""
+    from atom.model_ops.attentions import aiter_mla
+    from atom.model_ops.attentions.mla_kv_pool import MlaKvPool
+
+    _, builder = _builder(monkeypatch, q=2, dcp=8)
+    gib = 1 << 30
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda d=None: (100 * gib, 200 * gib)
+    )
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda d=None: 12 * gib)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda d=None: 10 * gib)
+    builder.model_runner.config.gpu_memory_utilization = 0.9
+    pool = MlaKvPool(layers=8, block_size=16, entry_dim=DIM, kv_dtype=dtypes.fp8)
+    monkeypatch.setattr(builder, "_declare_kv_pool", lambda: pool)
+    # 180 GiB of budget less 98 GiB in use (the 2 GiB torch has cached is free)
+    blocks = 82 * gib // pool.entry_bytes
+    bound = aiter_mla.AiterMLAMetadataBuilder._kv_layer_bytes_bound(builder)
+    assert bound == blocks * 16 * DIM
+    assert 82 * gib // 8 - 16 * DIM <= bound <= 82 * gib // 8
+
+
 @pytest.mark.parametrize("dcp", [8, 1])
 def test_a_split_decode_keeps_mla_decode_fwd(monkeypatch, dcp):
     """TBO runs each micro-batch on metadata of its own."""
@@ -727,10 +780,11 @@ def test_a_bucket_below_aiters_batch_keeps_mla_decode_fwd(monkeypatch):
         ({"q": 2, "dcp": 8, "on": False}, None),
         ({"q": 2, "dcp": 8, "kv_dtype": "bf16"}, "KV dtype torch.bfloat16"),
         ({"q": 1, "dcp": 8}, "no speculative decoding"),
-        # on by default: a run without MTP says so at debug level only
-        ({"q": 1, "dcp": 8, "on": None}, None),
+        ({"q": 2, "dcp": 8, "kv_layer_bytes": 5 << 30}, "5.00 GiB"),
+        # off by default, and silent
+        ({"q": 2, "dcp": 8, "on": None}, None),
     ],
-    ids=["switch off", "bf16 KV", "no MTP", "default, no MTP"],
+    ids=["switch off", "bf16 KV", "no MTP", "KV pool past 4 GiB", "default"],
 )
 def test_builder_without_a_decoder_says_why(monkeypatch, caplog, kwargs, why):
     with caplog.at_level(logging.INFO, logger="atom"):
@@ -745,11 +799,6 @@ def test_builder_without_a_decoder_says_why(monkeypatch, caplog, kwargs, why):
     md, _ = builder.prepare_decode(batch, 4, 4 * q, q)
     finish(runner)
     assert md.opus_plan is None
-
-
-def test_the_default_builds_the_decoder(monkeypatch):
-    _, builder = _builder(monkeypatch, q=2, dcp=8, on=None)
-    assert builder.opus_decode is not None
 
 
 def test_a_kv_cache_past_4_gib_keeps_mla_decode_fwd(monkeypatch, caplog):

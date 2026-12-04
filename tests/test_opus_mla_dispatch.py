@@ -100,6 +100,8 @@ def test_a_usable_decode_has_no_reason():
         ({"page_size": 64}, "page size 64"),
         # 11 tokens x 96 heads is past the 8 chunks of 128 rows a request takes
         ({"max_q_len": 11}, "1024 rows"),
+        # the most a layer's KV pool can reach: one 32-bit descriptor
+        ({"kv_bytes": 1 << 32}, "4.00 GiB"),
         # ATOM's
         ({"kv_shuffled": True}, "ATOM_MLA_KV_SHUFFLED"),
         ({"triton": True}, "ATOM_USE_TRITON_MLA"),
@@ -132,13 +134,13 @@ def test_shapes_aiter_takes():
 # ---- the builder's decoder
 
 
-def test_on_by_default(monkeypatch):
+def test_off_by_default(monkeypatch):
     from atom.utils import envs
 
     monkeypatch.delenv("ATOM_OPUS_MLA", raising=False)
-    assert envs.ATOM_OPUS_MLA and not envs.is_set("ATOM_OPUS_MLA")
-    monkeypatch.setenv("ATOM_OPUS_MLA", "0")
     assert not envs.ATOM_OPUS_MLA
+    monkeypatch.setenv("ATOM_OPUS_MLA", "1")
+    assert envs.ATOM_OPUS_MLA
 
 
 def test_decoder_is_sized_for_the_largest_decode_bucket(fake_decoder):
@@ -230,15 +232,14 @@ def test_build_logs_why_not(fake_decoder, caplog):
         assert "aiter keeps mla_decode_fwd there" in caplog.text
 
 
-def test_a_refusal_by_default_is_logged_at_debug(fake_decoder, caplog):
-    """On by default, most runs (no MTP, another arch) are refusals."""
-    one_token = {**SHAPE, "max_q_len": 1}
-    with caplog.at_level(logging.DEBUG, logger="atom"):
-        assert (
-            opus_mla.build(**USABLE, **one_token, device="cpu", explicit=False) is None
-        )
-    ((record,),) = [caplog.records]
-    assert record.levelno == logging.DEBUG and "no speculative" in record.getMessage()
+def test_a_kv_pool_that_can_pass_4_gib_allocates_no_decoder(monkeypatch, caplog):
+    def no_decoder(**kwargs):
+        raise AssertionError("allocated a decoder")
+
+    monkeypatch.setattr(opus_mla, "OpusMlaFlatDecode", no_decoder)
+    with caplog.at_level(logging.INFO, logger="atom"):
+        assert opus_mla.build(**USABLE, **SHAPE, device="cpu", kv_bytes=1 << 32) is None
+    assert "4.00 GiB" in caplog.text and "mla_decode_fwd" in caplog.text
 
 
 def test_decode_passes_the_decoder_its_arguments(fake_decoder):

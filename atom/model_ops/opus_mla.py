@@ -48,6 +48,7 @@ def unusable_reason(
     cp_world_size: int,
     max_bs: int,
     max_q_len: int,
+    kv_bytes: int = 0,
 ) -> str | None:
     """Why no decode bucket of up to ``max_bs`` requests and ``max_q_len``
     query tokens on this rank runs the kernel, or None. The KV cache itself
@@ -56,6 +57,7 @@ def unusable_reason(
     ``dcp_gathered``: under DCP, whether the builder plans decode at the
     gathered head width a target layer decodes at (it does where aiter has a
     persistent kernel at that width; elsewhere its width is the rank's own).
+    ``kv_bytes``: the most a layer's KV cache can reach on this rank.
     """
     if kv_shuffled:
         return "a shuffled KV cache (ATOM_MLA_KV_SHUFFLED)"
@@ -68,7 +70,11 @@ def unusable_reason(
     if max_q_len < 2:
         return "no speculative decoding (one query token a request)"
     why = unsupported_reason(
-        num_heads, max_q_len, kv_dtype=kv_dtype, page_size=page_size
+        num_heads,
+        max_q_len,
+        kv_dtype=kv_dtype,
+        page_size=page_size,
+        kv_bytes=kv_bytes,
     )
     if why is not None:
         return why
@@ -101,8 +107,11 @@ class OpusMlaPlan:
         tensors the kernel takes.
 
         A drafter runs on the target's metadata after the target. An MTP
-        drafter's step 0 decodes the same queries over the same KV ranges, so
-        the plan is its own too, unless its KV cache is another dtype
+        drafter's step 0 (``EagleProposer._propose``) leaves that metadata as
+        it is: the same ``qo_indptr``, ``kv_indptr`` and ``kv_indices``,
+        indexing its own layer of the pool, whose KV is written at the
+        target's slots. A plan is built from those indptrs alone, so it is the
+        drafter's too, unless its KV cache is another dtype
         (``--spec-decode-kv-cache-dtype``) or its layers another width; its
         later steps rewrite the metadata to one token a request, and DSpark's
         draft block makes it non-causal. Host values only, so a graph capture
@@ -220,13 +229,13 @@ def build(
     max_bs: int,
     max_q_len: int,
     device: torch.device,
-    explicit: bool = True,
+    kv_bytes: int = 0,
 ) -> OpusMla | None:
     """This rank's flat-row decode, or None where no decode bucket runs it
-    (:func:`unusable_reason`). Logs which; a refusal at debug level unless
-    ``ATOM_OPUS_MLA`` was set ``explicit``-ly, as most runs (no MTP, another
-    arch) have one. A metadata builder calls it once, at construction: outside
-    graph capture, and before the KV pool is sized."""
+    (:func:`unusable_reason`); logs which. A metadata builder calls it once, at
+    construction: outside graph capture, and before the KV pool is sized, so
+    the decoder's partial buffers are charged to the model and a refusal on
+    ``kv_bytes`` (the most a layer's KV can reach) reserves none."""
     why = unusable_reason(
         kv_dtype=kv_dtype,
         page_size=page_size,
@@ -238,10 +247,10 @@ def build(
         cp_world_size=cp_world_size,
         max_bs=max_bs,
         max_q_len=max_q_len,
+        kv_bytes=kv_bytes,
     )
     if why is not None:
-        logger.log(
-            logging.INFO if explicit else logging.DEBUG,
+        logger.info(
             "ATOM_OPUS_MLA: opus MLA decode not used: %s; decode stays on "
             "mla_decode_fwd",
             why,
