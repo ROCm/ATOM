@@ -327,8 +327,6 @@ class Loop:
         p._generation_paused = False
         p._idle_when_blocked = enabled
         p._dp_group_hidden_work = False
-        p._dp_slot = None
-        p._dp_command_due = False
         p.dp_group = None  # a single rank: the interval agreement is local
         self.events = []
         self.votes = []
@@ -358,7 +356,7 @@ class Loop:
             # The real one reduces `local_hidden` into `_dp_group_hidden_work`.
             self.votes.append(local)
             p._dp_group_hidden_work = local_hidden or self.state.peer_hidden
-            return (local or bool(self.state.peers)), shutdown, held
+            return (local or bool(self.state.peers)), shutdown, held, False
 
         def blocked(seq):
             if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
@@ -660,11 +658,12 @@ def test_sync_reduces_hidden_work_with_the_vote(monkeypatch):
         tensor[3] = 1  # a peer's hidden work
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
-    assert p._sync_dp_state(False, True, False) == (False, True, False)
+    assert p._sync_dp_state(False, True, False) == (False, True, False, False)
     assert sent == [[0, 1, 0, 0, 0, 1, 0, 0, 0]]
     assert p._dp_group_hidden_work is True
     assert p._sync_dp_state(True, False, False, local_hidden=True) == (
         True,
+        False,
         False,
         False,
     )

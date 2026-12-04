@@ -126,7 +126,6 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None, ske
             _idle_when_blocked=False,
             _dp_group_hidden_work=False,
             _dp_slot=None,
-            _dp_command_due=False,
             _dp_expired_id=0,
             skew=skew.get(rank, 0.0),
             output_queue=queue.Queue(),  # where a failed dp_sync command answers
