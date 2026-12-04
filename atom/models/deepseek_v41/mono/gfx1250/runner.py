@@ -41,10 +41,11 @@ from atom.models.deepseek_v41.mono.gfx1250.debug import RunnerDebug, timeline
 from atom.models.deepseek_v41.mono.gfx1250.device_query import entry_symbol
 from atom.models.deepseek_v41.mono.gfx1250.inputs import StepInputs
 from atom.models.deepseek_v41.mono.gfx1250.kernels.dims import CL, CTAS, THREADS
-from atom.models.deepseek_v41.mono.gfx1250.poll_watch import PollWatch
+from atom.models.deepseek_v41.mono.gfx1250.poll_watch import OutputGuard, PollWatch
 from atom.models.deepseek_v41.mono.gfx1250.tables import StepTables
 from atom.mono.plan.build_key import source_digest
-from atom.mono.runtime.compile import _code_object, compile_only
+from atom.mono.runtime.code_objects import launcher_code_objects
+from atom.mono.runtime.compile import compile_only
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.mono.runtime.peer_memory import SymmetricPeerBuffer
 from atom.utils.forward_context import get_forward_context
@@ -180,12 +181,17 @@ class SingleStepRunner(StepInputs, RunnerDebug):
             torch.empty(2, dtype=torch.int32, pin_memory=True),
             torch.cuda.Event(),
         )
-        # the verdict's own: queued behind the target launch, settled before the next launch is enqueued -- that is
-        # before ModelRunner hands out this step's tokens (it does so after the next step's run_model)
-        self._verify_watch = PollWatch(
+        # the step's reading, queued behind its target launch (``verify_outputs``) and settled where ``ModelRunner`` hands
+        # its ids out (``settle_outputs``)
+        self._guard = OutputGuard(
             self.rank,
-            torch.empty(2, dtype=torch.int32, pin_memory=True),
-            torch.cuda.Event(),
+            [
+                (
+                    torch.empty(2, dtype=torch.int32, pin_memory=True),
+                    torch.cuda.Event(),
+                )
+                for _ in range(4)
+            ],
         )
         # every width built now (each a compile or a disk-cache load, then a TP barrier: ``prepare``), not on its first
         # step: a width first met mid-serve stalled every request for its JIT (~18 s cold)
@@ -234,7 +240,7 @@ class SingleStepRunner(StepInputs, RunnerDebug):
         binaries = [
             (elf, entry_symbol(elf), CTAS, THREADS, sm, CL)
             for ln, sm in zip(launch, smem)
-            for elf in (_code_object(a._ir_text) for a in ln._mem_cache.values())
+            for elf in launcher_code_objects(ln)
         ]
         return admission_refusal(binaries, props)
 
@@ -270,6 +276,11 @@ class SingleStepRunner(StepInputs, RunnerDebug):
             T_.tp.data_ptr(),
         )
 
+    def settle_outputs(self, deferred: bool) -> None:
+        """``ModelRunner`` is about to hand ids out (``StepOverrideModel.settle_outputs``): raises ``StepTimeout`` when
+        the step they belong to timed out a poll."""
+        self._guard.handed_out(deferred)
+
     def _check_timeouts(self) -> None:
         """The kernel's poll-timeout counter (hx.note_timeout), read a launch late without a sync; any timeout means
         that step computed on stale peer data, so this raises ``StepTimeout`` (``poll_watch``) rather than let the serve
@@ -296,12 +307,6 @@ class SingleStepRunner(StepInputs, RunnerDebug):
             self._timer.mark("k", self._t_rec)
         launches = self._fast_launchers(rows)
         args = (*self._launch_args(), torch.cuda.current_stream())
-
-        # the previous step's poll-timeout counter, as of its target launch (``verify_outputs``): its tokens are not
-        # handed out yet (ModelRunner does that after this step's run_model), and a timed-out step's must not be. The wait
-        # is for a step that is nearly done by the time the host reaches here (the host prepared this step meanwhile).
-        if not torch.cuda.is_current_stream_capturing():
-            self._verify_watch.settle()
 
         er = self._eng_rows
 
@@ -387,7 +392,7 @@ class SingleStepRunner(StepInputs, RunnerDebug):
                 .clone()
             )
             self.verify_ready.record()
-            self._verify_watch.start(self.scratch["cyc"].view(torch.int32)[:2])
+            self._guard.start(self.scratch["cyc"].view(torch.int32)[:2])
         out.record_stream(cur)
         verdict.record_stream(cur)
         cur.wait_event(self.verify_ready)

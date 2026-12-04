@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """What the device gate asks the runtime instead of assuming: the target ISA and wave width the step's code object
 was built for (read from the code object), the device's ASIC revision (HSA agent info) and how many CTAs of the step
 the device keeps resident (HIP occupancy of the loaded code object). No sysfs path and no device constant.

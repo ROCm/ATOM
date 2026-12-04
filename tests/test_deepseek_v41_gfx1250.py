@@ -25,7 +25,11 @@ from atom.models.deepseek_v41.mono import gfx1250
 from atom.models.deepseek_v41.mono.gfx1250 import config, dispatch
 from atom.models.deepseek_v41.mono.gfx1250 import device_query as gate_query
 from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as step_dims
-from atom.models.deepseek_v41.mono.gfx1250.poll_watch import PollWatch, StepTimeout
+from atom.models.deepseek_v41.mono.gfx1250.poll_watch import (
+    OutputGuard,
+    PollWatch,
+    StepTimeout,
+)
 from atom.models.deepseek_v41.mono.kernels.dims import Dims
 from atom.mono.runtime import deployment
 
@@ -884,21 +888,89 @@ def test_a_copy_not_yet_done_is_left_for_the_next_launch():
         watch.check(torch.zeros(2, dtype=torch.int32))
 
 
-def test_settle_waits_for_the_copy_and_raises_on_a_new_timeout():
-    waited = []
+class _SlotEvent(_Event):
+    """An event whose copy lands (``bufs``'s slot gets ``counter``) when it is waited for."""
 
-    class Ev(_Event):
-        def synchronize(self):
-            waited.append(1)
-            buf.copy_(torch.tensor([3, 7], dtype=torch.int32))  # the copy lands
+    def __init__(self):
+        super().__init__(done=False)
+        self.waits = 0
 
-    buf, event = torch.zeros(2, dtype=torch.int32), Ev(done=False)
-    watch = PollWatch(1, buf, event)
-    watch.settle()  # nothing queued: no wait
-    assert not waited
-    watch.start(torch.tensor([3, 7], dtype=torch.int32))
-    with pytest.raises(StepTimeout, match="3 poll timeouts.*rank 1.*site 7"):
-        watch.settle()
-    assert waited == [1] and not watch.pending and watch.seen == 3
-    watch.start(torch.tensor([3, 7], dtype=torch.int32))
-    watch.settle()  # the same count is not a new timeout
+    def synchronize(self):
+        self.waits += 1
+
+
+def _guard(n_slots=4, rank=2):
+    slots = [(torch.zeros(2, dtype=torch.int32), _SlotEvent()) for _ in range(n_slots)]
+    return OutputGuard(rank, slots)
+
+
+CLEAN = torch.tensor([0, 0], dtype=torch.int32)
+TIMED_OUT = torch.tensor([3, 7], dtype=torch.int32)
+
+
+def test_a_deferred_step_is_settled_at_the_next_hand_out_served_or_not():
+    guard = _guard()
+    guard.handed_out(
+        deferred=True
+    )  # forward 0: nothing handed out yet, nothing pending
+    guard.start(TIMED_OUT)  # forward 1: a served step that timed out a poll
+    # forward 1's own hand-out gives the ids of forward 0: not this step's
+    guard.handed_out(deferred=True)
+    # forward 2 is not served (no start): the hand-out of forward 1's ids is where it must be caught
+    with pytest.raises(StepTimeout, match="3 poll timeouts.*rank 2.*site 7"):
+        guard.handed_out(deferred=True)
+
+
+def test_a_served_step_after_a_timed_out_one_does_not_hide_it():
+    guard = _guard()
+    guard.handed_out(True)
+    guard.start(TIMED_OUT)
+    guard.handed_out(True)
+    guard.start(
+        CLEAN
+    )  # forward 2 served, clean: it must not wait for, or mask, forward 1's reading
+    with pytest.raises(StepTimeout):
+        guard.handed_out(True)
+
+
+def test_a_clean_run_never_raises_and_a_served_step_is_not_waited_for_early():
+    guard = _guard()
+    events = [ev for _, ev in guard.free]
+    for _ in range(6):
+        guard.start(CLEAN)
+        guard.handed_out(deferred=True)
+    # a step's own reading is only waited for at the hand-out after its own: the newest one is still pending
+    assert len(guard.pending) == 1
+    assert sum(e.waits for e in events) == 5
+
+
+def test_without_deferral_the_step_that_just_ran_is_settled_at_its_hand_out():
+    guard = _guard()
+    guard.start(TIMED_OUT)
+    with pytest.raises(StepTimeout):
+        guard.handed_out(deferred=False)
+
+
+def test_a_full_ring_settles_its_oldest_reading():
+    guard = _guard(n_slots=2)
+    guard.start(CLEAN)
+    guard.start(CLEAN)
+    guard.start(CLEAN)  # no free slot: the oldest is waited for first
+    assert len(guard.pending) == 2
+
+
+def test_a_step_override_model_has_nothing_to_settle_by_default():
+    from atom.mono.runtime.step_override import StepOverrideModel
+
+    assert StepOverrideModel().settle_outputs(True) is None
+    assert StepOverrideModel().settle_outputs(False) is None
+
+
+def test_the_single_step_model_settles_through_its_runner():
+    model = dispatch.SingleStepModel.__new__(dispatch.SingleStepModel)
+    calls = []
+    model._single = NS(runner=NS(settle_outputs=calls.append))
+    model.settle_outputs(True)
+    model._single = NS(runner=None)  # no runner yet: nothing to settle
+    model.settle_outputs(False)
+    assert calls == [True]
