@@ -6,6 +6,7 @@
 
 import os
 import socket
+import sys
 import time
 
 import pytest
@@ -23,7 +24,43 @@ def _free_tcp_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def test_real_pinned_vllm_worker_constructs_loads_and_profiles(monkeypatch):
+@pytest.fixture
+def isolated_atom_imports():
+    existing_modules = dict(sys.modules)
+    existing_atom_namespaces = {
+        name: dict(vars(module))
+        for name, module in existing_modules.items()
+        if name == "atom" or name.startswith("atom.")
+    }
+    quant_spec = existing_modules.get("atom.quant_spec")
+    lazy_aiter_values = (
+        {
+            value: value._value
+            for value in vars(quant_spec).values()
+            if hasattr(value, "_attr") and hasattr(value, "_value")
+        }
+        if quant_spec is not None
+        else {}
+    )
+    yield
+    for name in list(sys.modules):
+        if name not in existing_modules and (
+            name == "atom"
+            or name.startswith(("atom.", "aiter.", "triton.", "flydsl."))
+        ):
+            sys.modules.pop(name, None)
+    sys.modules.update(existing_modules)
+    for name, namespace in existing_atom_namespaces.items():
+        module = existing_modules[name]
+        vars(module).clear()
+        vars(module).update(namespace)
+    for lazy, value in lazy_aiter_values.items():
+        lazy._value = value
+
+
+def test_real_pinned_vllm_worker_constructs_loads_and_profiles(
+    monkeypatch, isolated_atom_imports
+):
     from vllm.config import (
         DeviceConfig,
         ModelConfig,
