@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """The step kernel's model and deployment dimensions, defined once (every kernel module takes its sizes from here).
 
-DeepSeek-V4.1-Flash, TP over ``TP`` ranks (the one place it is set: 4 serves, 8 builds), DSpark with 5 draft tokens, at most 8 requests a step. Per-rank widths are the model's over
+DeepSeek-V4.1-Flash, TP over ``TP`` ranks (the one place it is set, from the serving config's tensor_parallel_size: 4 or 8), DSpark with 5 draft tokens, at most 8 requests a step. Per-rank widths are the model's over
 TP; the step's row counts are capacities (a build's actual rows, 6 a request, are its TR).
 """
 
@@ -26,7 +26,19 @@ DRAFT_EXPERTS, DRAFT_TOPK = 128, 3
 DSPARK_W = 5  # draft tokens a request (a draft block's rows)
 
 # --- deployment -----------------------------------------------------------------------------------------------------
-TP = 4  # ranks (the step kernel's receive buffers, exchange sources, and every per-rank width below)
+
+
+def _deployment_tp() -> int:
+    """The TP this process serves: the serving config's ``tensor_parallel_size`` (``set_current_atom_config`` runs in every
+    ModelRunner before the mono step modules, which import this one lazily from ``install_mono_decode``, are loaded).
+    No serving config set (offline compile / table tools, tests): 4, the deployment the step was first written for."""
+    from atom.config import peek_current_atom_config
+
+    cfg = peek_current_atom_config()
+    return 4 if cfg is None else int(cfg.tensor_parallel_size)
+
+
+TP = _deployment_tp()  # ranks (the step kernel's receive buffers, exchange sources, and every per-rank width below)
 O_GROUPS, O_RANK = 8, 1024  # wo_a groups of the model, each O_RANK output rows
 HEADS = Q_HEADS // TP  # attention heads a rank (TP4: 16)
 GROUPS = O_GROUPS // TP  # wo_a groups a rank (TP4: 2)

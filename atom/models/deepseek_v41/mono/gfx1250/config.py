@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """The one deployment the single-launch step is written for, and why a deployment cannot run it.
 
-TP4, DSpark with a block of 5 (a verify of 6 rows a request), BF16 or FP4 KV cache (FP4: the main pool's compressed rows
+TP4 or TP8, DSpark with a block of 5 (a verify of 6 rows a request), BF16 or FP4 KV cache (FP4: the main pool's compressed rows
 E2M1 + E4M3 group-16 scales, the window rings MXFP8, each in its own data / scale planes), FP8 or FP4 (natural layout)
 index cache, up to 8 requests (48 target rows, 40 draft rows), the 40 target layers and 3 draft stages of
 DeepSeek-V4.1-Flash.
@@ -10,9 +10,9 @@ DeepSeek-V4.1-Flash.
 
 from atom.mono.runtime.deployment import common_refusals, first_refusal
 
-from atom.models.deepseek_v41.mono.gfx1250.kernels.dims import TP  # the one place the TP is set
+from atom.models.deepseek_v41.mono.gfx1250.kernels.dims import TP  # the one place the TP is set (it follows the serving config)
 
-SUPPORTED_TP = (TP,)
+SUPPORTED_TP = (4, 8)  # the TPs the step kernel is built and measured for
 SPEC_TOKENS = 5
 ROWS_PER_REQ = SPEC_TOKENS + 1  # a request's verify rows: the anchor and its 5 drafts
 MAX_REQUESTS = 8

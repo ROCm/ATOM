@@ -4088,6 +4088,12 @@ def _get_current_atom_config_from_vllm_forward_context() -> Config | None:
         return None
 
 
+def peek_current_atom_config() -> Config | None:
+    """The config ``set_current_atom_config`` last set in this process, or None before it ran (no vLLM forward-context
+    lookup, no assertion: for module-level constants that follow the deployment, see mono ``kernels.dims``)."""
+    return _current_atom_config
+
+
 def get_current_atom_config() -> Config:
     # Try to get the atom config from forward context first in vLLM plugin mode.
     if is_vllm():
