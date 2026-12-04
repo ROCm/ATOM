@@ -12,14 +12,20 @@ This launch does all four, with the same bytes:
 * **Phase (every workgroup).**
   - Every workgroup reads this call's phase from the combine's phase word.
   - The last workgroup to arrive (one agent-scope fetch-add on a launch counter) advances the word by one and
-    re-arms the counter.
+    re-arms the counter. The fetch-add is lane 0 of wave 1: wave 0's push and polls do not wait on its return,
+    which queues behind up to every other workgroup's on the one counter.
   - Before that fetch-add, every workgroup's read of the phase has drained, so no workgroup can read the next
     call's phase.
 * **Barrier.**
-  - Workgroup 0, one lane per peer: pushes the phase into slot ``rank`` of each peer's barrier words. This is a
-    system-scope release store, the same as the sync kernel.
+  - Workgroup 0, one lane per peer: pushes the phase into slot ``rank`` of each peer's barrier words as soon as it
+    has read it (the push needs nothing else). This is a system-scope release store, the same as the sync kernel.
+    The peers' slot addresses come from the window read once at entry (``cco.CachedWindow``), not one dependent
+    descriptor load per address.
   - Every workgroup, one lane per peer: polls its own slot of that peer until it holds at least the phase, with
     a bounded poll count that traps.
+  - Loads that do not wait on the peers are issued before the barrier: this launch's addend of a lane's first
+    pack; the norm launch's addend and residual of a workgroup's first row, and its norm weight. After the
+    barrier the norm launch issues all of a row's loads before any of its stores.
   - The reduce then reads comb_inp with system-scope loads (served coherently with the peers' fabric writes; no
     lane touched those lines before the polls), the same hand-off the S1F kernel uses for its rows. v1 put a
     system acquire fence in every wave and gave every 256 lanes a workgroup: it lost 6.9 µs to the four-launch
@@ -76,29 +82,44 @@ def _f2bf2(lo, hi):
     return Vec(v.to(fx.BFloat16).bitcast(fx.Int32))[0]
 
 
+#: The lane that takes its workgroup's arrival fetch-add: lane 0 of wave 1, so wave 0's push and polls never wait
+#: on that atomic's return (behind up to MAX_BLOCKS - 1 others on one address).
+ARRIVE_LANE = WAVE
+
+
+def _xdb_window(arena, off_xdb):
+    """(rank 0's barrier words, the per-rank window stride): the arena's window read once, at kernel entry, so its
+    descriptor load overlaps the phase and operand loads. ``cco.Window.lsa_ptr`` would reload the descriptor (a
+    dependent round trip) at every address, after the phase load."""
+    win = cco.CachedWindow(arena)
+    return win.base + fx.Int64(off_xdb), win.stride
+
+
 @traced  # its ``if`` over lane / workgroup ids must lower to scf.if as in a kernel body
 def _arrive_and_wait(
-    *, window, rs_flag, addr_count, n_blocks, my_lsa_rank, tid, bid, rank, npes, off_xdb, max_polls
+    *, xdb_base, xdb_stride, rs_flag, addr_count, n_blocks, my_lsa_rank, tid, bid, rank, npes, max_polls
 ):
-    """This call's phase (the last workgroup to arrive advances the phase word and re-arms the launch counter),
-    then the cross-device barrier: workgroup 0 pushes the phase to every peer, every workgroup waits until each
-    peer's slot holds it. The sync kernel's protocol; both launches (plain and with the norm) run exactly this."""
+    """This call's phase, then the cross-device barrier: workgroup 0 pushes the phase to every peer as soon as it
+    has read it, and every workgroup waits until each peer's slot holds it. The last workgroup to arrive advances
+    the phase word and re-arms the launch counter; its fetch-add runs in wave 1 alongside the polls. The sync
+    kernel's protocol; both launches (plain and with the norm) run exactly this. ``xdb_base`` / ``xdb_stride``:
+    ``_xdb_window``."""
     phase = fx.Int64(buffer_load(rs_flag, 0, vec_width=1, dtype=T.i64))
-    comm_ops.waitcnt_all()  # every lane's read of the phase has landed before the arrival below
-    workgroup_barrier()
-    if tid == 0:
+    comm_ops.waitcnt_all()  # this wave's read of the phase has landed
+
+    # ---- the cross-device barrier (the sync kernel's protocol): push first, it needs only the phase ----
+    if bid == 0:  # noqa: SIM102 -- two nested scf.if, as the launch has always emitted them
+        if tid < npes:
+            xdb_remote = xdb_base + fx.Int64(tid) * xdb_stride + fx.Int64(rank) * fx.Int64(8)
+            comm_ops.store_i64_global_system(xdb_remote, phase)
+    workgroup_barrier()  # every lane's read of the phase has landed before the arrival below
+    if tid == ARRIVE_LANE:
         old = fx.Int32(comm_ops.atomic_add_agent(addr_count, fx.Int32(1)))
         if old == n_blocks - fx.Int32(1):
             buffer_store(phase + arith.constant(1, type=T.i64), rs_flag, 0)
             comm_ops.store_i32_global_agent_release(addr_count, fx.Int32(0))
-
-    # ---- the cross-device barrier (the sync kernel's protocol) ----
-    if bid == 0:  # noqa: SIM102 -- two nested scf.if, as the launch has always emitted them
-        if tid < npes:
-            xdb_remote = fx.Int64(window.lsa_ptr(tid, off_xdb)) + fx.Int64(rank) * fx.Int64(8)
-            comm_ops.store_i64_global_system(xdb_remote, phase)
     if tid < npes:
-        xdb_peer_slot = fx.Int64(window.lsa_ptr(my_lsa_rank, off_xdb)) + fx.Int64(tid) * fx.Int64(8)
+        xdb_peer_slot = xdb_base + fx.Int64(my_lsa_rank) * xdb_stride + fx.Int64(tid) * fx.Int64(8)
         comm_ops.spin_until_ge_i64(xdb_peer_slot, phase, max_iters=max_polls)
     workgroup_barrier()
 
@@ -161,22 +182,25 @@ def make_ep_combine_tail(
     ):
         tid = fx.Int32(fx.thread_idx.x)
         bid = fx.Int32(fx.block_idx.x)
-        window = cco.Window(arena)
+        xdb_base, xdb_stride = _xdb_window(arena, off_xdb)
         rs_flag = create_buffer_resource_from_addr(addr_flag, num_records_bytes=8)
         rs_comb = create_buffer_resource_from_addr(addr_comb, num_records_bytes=comb_bytes)
         rs_out = create_buffer_resource_from_addr(addr_out, num_records_bytes=out_bytes)
         rs_add = create_buffer_resource_from_addr(addr_add, num_records_bytes=out_bytes)
+        total = n_tok * fx.Int32(packs_per_tok)
+        stride = n_blocks * fx.Int32(BLOCK)
+        g0 = bid * fx.Int32(BLOCK) + tid
+        # the addend of the lane's first pack does not wait on the peers: it loads under the barrier
+        av0 = Vec(buffer_load(rs_add, g0 * fx.Int32(PACK // 4), vec_width=4, dtype=T.i32, mask=g0 < total))
 
         _arrive_and_wait(
-            window=window, rs_flag=rs_flag, addr_count=addr_count, n_blocks=n_blocks, my_lsa_rank=my_lsa_rank,
-            tid=tid, bid=bid, rank=rank, npes=npes, off_xdb=off_xdb, max_polls=max_polls,
+            xdb_base=xdb_base, xdb_stride=xdb_stride, rs_flag=rs_flag, addr_count=addr_count, n_blocks=n_blocks,
+            my_lsa_rank=my_lsa_rank, tid=tid, bid=bid, rank=rank, npes=npes, max_polls=max_polls,
         )  # fmt: skip
 
         # ---- reduce + routed scale + shared add, 16 bytes a lane, grid-strided ----
         # comb_inp is read at system scope (the peers' fabric writes, no stale line), the addend / output plainly.
-        total = n_tok * fx.Int32(packs_per_tok)
-        stride = n_blocks * fx.Int32(BLOCK)
-        g = bid * fx.Int32(BLOCK) + tid
+        g = g0
         while g < total:
             t = g // fx.Int32(packs_per_tok)
             p = g - t * fx.Int32(packs_per_tok)
@@ -190,13 +214,14 @@ def make_ep_combine_tail(
                     acc_lo[c] = acc_lo[c] + _bf_lo(w)
                     acc_hi[c] = acc_hi[c] + _bf_hi(w)
             off_o = (t * fx.Int32(packs_per_tok) + p) * fx.Int32(PACK // 4)
-            av = Vec(buffer_load(rs_add, off_o, vec_width=4, dtype=T.i32))
+            first = g == g0  # its addend is av0, already in
+            av = Vec(buffer_load(rs_add, off_o, vec_width=4, dtype=T.i32, mask=g != g0))
             words = []
             for c in range_constexpr(4):
                 o = _f2bf2(acc_lo[c], acc_hi[c])
                 if const_expr(has_scale):
                     o = _f2bf2(_bf_lo(o) * f32_scale, _bf_hi(o) * f32_scale)
-                a = fx.Int32(av[c])
+                a = fx.Int32(first.select(fx.Int32(av0[c]), fx.Int32(av[c])))
                 o = _f2bf2(_bf_lo(o) + _bf_lo(a), _bf_hi(o) + _bf_hi(a))
                 words.append(o)
             data = Vec.from_elements(words, fx.Int32)
@@ -308,21 +333,49 @@ def make_ep_combine_tail_norm(
         )
 
         if const_expr(barrier):
+            xdb_base, xdb_stride = _xdb_window(arena, off_xdb)
             rs_flag = create_buffer_resource_from_addr(addr_flag, num_records_bytes=8)
-            _arrive_and_wait(
-                window=cco.Window(arena), rs_flag=rs_flag, addr_count=addr_count, n_blocks=n_blocks,
-                my_lsa_rank=my_lsa_rank, tid=tid, bid=bid, rank=rank, npes=npes, off_xdb=off_xdb,
-                max_polls=max_polls,
-            )  # fmt: skip
 
         # the lane's packs of a row: p = tid + j * BLOCK; a 32-wide MXFP8 group is 4 consecutive lanes
         packs = [tid + fx.Int32(j * BLOCK) for j in range_constexpr(ppl)]
         live = [None if const_expr(full) else (p < fx.Int32(packs_per_tok)) for p in packs]
-        # the Gemma weight of the lane's columns, once
+        # Loaded under the barrier, which they do not wait on: the Gemma weight of the lane's columns (once) and
+        # the addend and residual of the workgroup's first row (none when it has no row).
+        # (Comprehensions only up to the row loop: a name bound here and rebound in the loop would become loop state.)
         wt = [Vec(buffer_load(rs_w, p * fx.Int32(PACK // 4), vec_width=4, dtype=T.i32)) for p in packs]
+        has_row = bid < n_tok
+        row0 = [(bid * fx.Int32(packs_per_tok) + p) * fx.Int32(PACK // 4) for p in packs]
+        av0 = [Vec(buffer_load(rs_add, o_, vec_width=4, dtype=T.i32, mask=has_row)) for o_ in row0]
+        rv0 = [Vec(buffer_load(rs_res, o_, vec_width=4, dtype=T.i32, mask=has_row)) for o_ in row0]
+
+        if const_expr(barrier):
+            _arrive_and_wait(
+                xdb_base=xdb_base, xdb_stride=xdb_stride, rs_flag=rs_flag, addr_count=addr_count,
+                n_blocks=n_blocks, my_lsa_rank=my_lsa_rank, tid=tid, bid=bid, rank=rank, npes=npes,
+                max_polls=max_polls,
+            )  # fmt: skip
 
         t = bid
         while t < n_tok:
+            first = t == bid  # its addend and residual are av0 / rv0, already in
+            later = t != bid
+            # Every load of the row before any of its math or stores: a store to residual_out could alias a later
+            # load as far as the compiler knows, so a pack's loads issued after the previous pack's store would wait
+            # out one round trip per pack.
+            slot_v = []
+            av_l = []
+            rv_l = []
+            for j in range_constexpr(ppl):
+                p = packs[j]
+                vs = []
+                for k in range_constexpr(topk):
+                    off_w = (t * fx.Int32(topk) + fx.Int32(k)) * fx.Int32(slot_stride // 4) + p * fx.Int32(PACK // 4)
+                    vs.append(Vec(buffer_load(rs_comb, off_w, vec_width=4, dtype=T.i32, cache_modifier=SCOPE_SYS)))
+                slot_v.append(vs)
+            for j in range_constexpr(ppl):
+                off_o = (t * fx.Int32(packs_per_tok) + packs[j]) * fx.Int32(PACK // 4)
+                av_l.append(Vec(buffer_load(rs_add, off_o, vec_width=4, dtype=T.i32, mask=later)))
+                rv_l.append(Vec(buffer_load(rs_res, off_o, vec_width=4, dtype=T.i32, mask=later)))
             s = []  # per pack: 8 fp32 values of out + residual
             sq = fx.Float32(0.0)
             for j in range_constexpr(ppl):
@@ -330,24 +383,21 @@ def make_ep_combine_tail_norm(
                 acc_lo = [fx.Float32(0.0) for _ in range_constexpr(4)]
                 acc_hi = [fx.Float32(0.0) for _ in range_constexpr(4)]
                 for k in range_constexpr(topk):
-                    off_w = (t * fx.Int32(topk) + fx.Int32(k)) * fx.Int32(slot_stride // 4) + p * fx.Int32(PACK // 4)
-                    v = Vec(buffer_load(rs_comb, off_w, vec_width=4, dtype=T.i32, cache_modifier=SCOPE_SYS))
+                    v = slot_v[j][k]
                     for c in range_constexpr(4):
                         w_ = fx.Int32(v[c])
                         acc_lo[c] = acc_lo[c] + _bf_lo(w_)
                         acc_hi[c] = acc_hi[c] + _bf_hi(w_)
                 off_o = (t * fx.Int32(packs_per_tok) + p) * fx.Int32(PACK // 4)
-                av = Vec(buffer_load(rs_add, off_o, vec_width=4, dtype=T.i32))
-                rv = Vec(buffer_load(rs_res, off_o, vec_width=4, dtype=T.i32))
                 sj = []
                 ro = []
                 for c in range_constexpr(4):
                     o = _f2bf2(acc_lo[c], acc_hi[c])
                     if const_expr(has_scale):
                         o = _f2bf2(_bf_lo(o) * f32_scale, _bf_hi(o) * f32_scale)
-                    a = fx.Int32(av[c])
+                    a = fx.Int32(first.select(fx.Int32(av0[j][c]), fx.Int32(av_l[j][c])))
                     o = _f2bf2(_bf_lo(o) + _bf_lo(a), _bf_hi(o) + _bf_hi(a))
-                    r = fx.Int32(rv[c])
+                    r = fx.Int32(first.select(fx.Int32(rv0[j][c]), fx.Int32(rv_l[j][c])))
                     lo = _bf_lo(o) + _bf_lo(r)
                     hi = _bf_hi(o) + _bf_hi(r)
                     if const_expr(not full):

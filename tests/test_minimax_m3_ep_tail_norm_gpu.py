@@ -36,7 +36,7 @@ from atom.models.minimax_m3.mono.gfx1250 import ep_combine_tail as T
 
 H, TOPK, EPS = 6144, 4, 1e-6
 SLOT = H * 2 + 512  # a padded slot pitch: the reduce must stay inside each slot's row
-BOUND = 256  # the build's token bound (the buffer resources' range)
+BOUND = 640  # the build's token bound (the buffer resources' range); past MAX_BLOCKS rows, as a test row needs
 PAD = 3  # rows past the token count whose bytes must stay untouched
 
 
@@ -93,7 +93,9 @@ def deq(q, qs):
 
 
 @pytest.mark.parametrize("scale", [1.0, 2.5])
-@pytest.mark.parametrize("n", [1, 8, 16, 33, 64, 80, 96, 112, 128, 200])
+# 600 rows > MAX_BLOCKS (512): a workgroup then takes a second row, whose addend and residual it loads in the row
+# loop (a first row's are loaded before the barrier)
+@pytest.mark.parametrize("n", [1, 8, 16, 33, 64, 80, 96, 112, 128, 200, 600])
 def test_fused_matches_the_two_launches(n, scale):
     c = make_case(n, scale, seed=n * 11 + int(scale * 2))
     rq, rqs, rres = unfused(c)

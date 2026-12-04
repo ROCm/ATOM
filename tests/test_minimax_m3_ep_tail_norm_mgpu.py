@@ -38,14 +38,17 @@ pytest.importorskip("mori.cco")
 
 H, TOPK, EPS = 6144, 4, 1e-6
 SLOT = H * 2 + 512
-BOUND = 256
-# (rows on each rank, routed scale) per round; every rank runs every round (each launch is a barrier round)
+BOUND = 640
+# (rows on each rank, routed scale) per round; every rank runs every round (each launch is a barrier round).
+# 600 / 520 rows: past MAX_BLOCKS (512), so a workgroup of either launch also takes a later pack or row, whose
+# addend (and residual) it loads after the barrier, not before it.
 ROUNDS = [
     ((8, 8, 8, 8), 2.0),
     ((1, 16, 0, 33), 2.0),
     ((96, 80, 112, 128), 1.0),
     ((0, 0, 0, 0), 2.0),
     ((200, 1, 64, 7), 2.5),
+    ((600, 3, 520, 0), 1.0),
 ]
 
 
