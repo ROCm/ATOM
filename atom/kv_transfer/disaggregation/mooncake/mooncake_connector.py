@@ -1366,6 +1366,9 @@ class MooncakeConnector(KVConnectorBase):
     # ``__init__`` aborted before the matched-rail block; both must fall back to
     # the single shared ``transfer_engine`` instead of raising AttributeError.
     _rail_pool: RailEnginePool | None = None
+    # Set by ``__init__``; class defaults for ``object.__new__`` instances, as above.
+    _draft_window_state: bool = False
+    _windowed_draft: bool = False
 
     def __init__(self, config: Config) -> None:
         # How this side keeps a sliding-window draft: a pair must agree.
