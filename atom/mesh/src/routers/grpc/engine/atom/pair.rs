@@ -236,30 +236,53 @@ impl AtomPairs {
         }
         // P answers its handoff: at once when it took the early handoff asked of it,
         // else with its Complete, when the prefill has ended.
-        let (kv, prefill_end) =
-            match start_prefill(calls, prefill, &prefill_client, prefill_request).await? {
-                PrefillAnswer::Early(kv, rest) => {
-                    (kv, Some(PrefillEnd::follow(rest, prefill_load)))
-                }
-                PrefillAnswer::Done(complete) => {
-                    // P has completed; D's stream must not keep P loaded.
-                    drop(prefill_load);
-                    (complete.kv_transfer_params_json, None)
+        // D's API process prepares the decode leg's structured output while P prefills:
+        // over the Session that is a round trip of its own, which the decode's submit
+        // would otherwise wait for after P's answer, on the way to the first token.
+        // P's answer decides when the pair goes on: a prefill that fails ends the pair
+        // at once, with its error, whatever D's preparation is doing; one that answers
+        // waits for the preparation, as the decode's submit did before.
+        let (answer, prepared) = {
+            let prefilling = start_prefill(calls, prefill, &prefill_client, prefill_request);
+            let preparing = calls.prepare(&decode_client, &mut decode_request, true);
+            tokio::pin!(prefilling, preparing);
+            let mut prepared = None;
+            let answer = loop {
+                tokio::select! {
+                    answer = &mut prefilling => break answer?,
+                    done = &mut preparing, if prepared.is_none() => prepared = Some(done),
                 }
             };
+            let prepared = match prepared {
+                Some(prepared) => prepared,
+                None => preparing.await,
+            };
+            (answer, prepared.map_err(decode_error)?)
+        };
+        let (kv, prefill_end) = match answer {
+            PrefillAnswer::Early(kv, rest) => (kv, Some(PrefillEnd::follow(rest, prefill_load))),
+            PrefillAnswer::Done(complete) => {
+                // P has completed; D's stream must not keep P loaded.
+                drop(prefill_load);
+                (complete.kv_transfer_params_json, None)
+            }
+        };
         let kv =
             kv.ok_or_else(|| bad_gateway("Prefill response missing kv_transfer_params".into()))?;
         let mut kv: Value = serde_json::from_str(&kv)
             .map_err(|e| bad_gateway(format!("Prefill kv_transfer_params parse error: {e}")))?;
         adapter.enrich_decode_kv(&mut kv, &ctx).map_err(internal)?;
         decode_request.kv_transfer_params_json = Some(kv.to_string());
+        let streamed = decode_request.stream;
         let Some(mut prefill_end) = prefill_end else {
-            let stream = open_decode(calls, decode, &decode_client, decode_request).await?;
+            let starting = calls.start_prepared(decode, &decode_client, decode_request, prepared);
+            let stream = open_stream(starting, streamed).await?;
             return Ok(Opened::after_prefill(stream));
         };
         // D receives while P still prefills. P failing first ends the pair with P's
         // error; leaving here drops `prefill_end`, which hangs up on P.
-        let opening = open_decode(calls, decode, &decode_client, decode_request);
+        let starting = calls.start_prepared(decode, &decode_client, decode_request, prepared);
+        let opening = open_stream(starting, streamed);
         tokio::pin!(opening);
         let stream = loop {
             tokio::select! {
@@ -481,15 +504,28 @@ async fn open_decode(
     client: &AtomClient,
     request: GenerateRequest,
 ) -> Result<AtomStream, EngineError> {
-    let (streamed, started) = (request.stream, Instant::now());
-    let opened = match calls.start(decode, client, request).await {
+    let streamed = request.stream;
+    open_stream(calls.start(decode, client, request), streamed).await
+}
+
+/// D's stream from `starting`, its call's start.
+async fn open_stream(
+    starting: impl Future<Output = Result<super::Responses, EngineError>>,
+    streamed: bool,
+) -> Result<AtomStream, EngineError> {
+    let started = Instant::now();
+    let opened = match starting.await {
         Ok(responses) => AtomStream::start(responses, streamed, started).await,
         Err(e) => Err(e),
     };
-    opened.map_err(|e| match e {
+    opened.map_err(decode_error)
+}
+
+fn decode_error(e: EngineError) -> EngineError {
+    match e {
         EngineError::Transport(s) => bad_gateway(format!("Decode server error: {s}")),
         e => e,
-    })
+    }
 }
 
 fn no_client(worker: &Arc<dyn Worker>) -> EngineError {
