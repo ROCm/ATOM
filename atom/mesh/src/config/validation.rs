@@ -236,7 +236,10 @@ impl ConfigValidator {
 
     fn validate_policy(policy: &PolicyConfig) -> ConfigResult<()> {
         match policy {
-            PolicyConfig::Random | PolicyConfig::RoundRobin | PolicyConfig::LeastLoad { .. } => {}
+            PolicyConfig::Random
+            | PolicyConfig::RoundRobin
+            | PolicyConfig::LeastLoad { .. }
+            | PolicyConfig::ShareCache { .. } => {}
             PolicyConfig::DpSticky {
                 rebalance_factor: Some(factor),
                 ..
@@ -1160,6 +1163,16 @@ mod tests {
         let error = pd(agentic.clone(), None, None).unwrap_err().to_string();
         assert!(error.contains("agentic places prefill only"), "{error}");
         assert!(pd(PolicyConfig::Random, None, Some(agentic)).is_err());
+
+        let share_cache = PolicyConfig::ShareCache {
+            request_token_equivalent: 512,
+            store_chunk_tokens: 256,
+            store_min_load_tokens: 512,
+        };
+        assert!(pd(PolicyConfig::Random, Some(share_cache.clone()), None).is_ok());
+        let error = pd(share_cache.clone(), None, None).unwrap_err().to_string();
+        assert!(error.contains("share_cache places prefill only"), "{error}");
+        assert!(pd(PolicyConfig::Random, None, Some(share_cache)).is_err());
     }
 
     #[test]

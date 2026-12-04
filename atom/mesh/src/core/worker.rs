@@ -15,6 +15,7 @@ use tokio::{sync::OnceCell, time};
 use super::{CircuitBreaker, WorkerError, WorkerResult, UNKNOWN_MODEL_ID};
 use crate::{
     observability::metrics::{metrics_labels, MeshMetrics},
+    policies::RouteLease,
     protocols::worker_spec::WorkerInfo,
     routers::grpc::engine::worker_client_cache::GrpcClient,
 };
@@ -1148,6 +1149,9 @@ pub struct WorkerLoadGuard {
     worker: Arc<dyn Worker>,
     prefill_tokens: usize,
     decode_charge: DecodeCharge,
+    /// The request in the record of the policy that placed it here; dropped with the
+    /// guard, after the load.
+    lease: Option<RouteLease>,
 }
 
 impl WorkerLoadGuard {
@@ -1157,7 +1161,16 @@ impl WorkerLoadGuard {
             worker,
             prefill_tokens: 0,
             decode_charge: DecodeCharge::None,
+            lease: None,
         }
+    }
+
+    /// Follow the request for the policy that placed it on the worker: the policy
+    /// learns of [`Self::prefill_complete`], and that the request left when the guard
+    /// drops.
+    pub fn with_lease(mut self, lease: Option<RouteLease>) -> Self {
+        self.lease = lease;
+        self
     }
 
     /// Also charge `tokens` of prefill to the worker until the guard drops or
@@ -1186,7 +1199,8 @@ impl WorkerLoadGuard {
         self
     }
 
-    /// The same load, prefill and decode charge on `worker` instead.
+    /// The same load, prefill and decode charge on `worker` instead. The lease stays
+    /// behind: it ends here, as for a prefill that did not finish.
     pub fn moved_to(self, worker: Arc<dyn Worker>) -> Self {
         let (prefill, decode) = (self.prefill_tokens, self.decode_charge);
         drop(self);
@@ -1204,6 +1218,21 @@ impl WorkerLoadGuard {
             self.worker.release_prefill_tokens(self.prefill_tokens);
             self.prefill_tokens = 0;
         }
+    }
+
+    /// The worker finished the request's prefill: release the charge and tell the
+    /// policy that follows the request. A guard dropped without it reports a prefill
+    /// that never finished.
+    pub fn prefill_complete(&mut self) {
+        self.release_prefill();
+        if let Some(lease) = &self.lease {
+            lease.prefill_complete();
+        }
+    }
+
+    /// [`Self::prefill_complete`], and the request leaves the worker.
+    pub fn complete(mut self) {
+        self.prefill_complete();
     }
 }
 

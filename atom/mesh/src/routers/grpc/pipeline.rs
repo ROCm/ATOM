@@ -22,7 +22,7 @@ use crate::{
         metrics::{bool_to_static_str, metrics_labels, MeshMetrics},
         route_trace,
     },
-    policies::PolicyRegistry,
+    policies::{PolicyRegistry, RouteLease},
     protocols::{
         chat::{ChatCompletionRequest, ChatCompletionResponse},
         generate::GenerateRequest,
@@ -279,8 +279,8 @@ impl Pipeline {
         // The selection's cache estimate lives as long as the attempt: the dispatch reads
         // it for the cached tokens the engine will report (`route_trace::estimate`).
         let attempt = async {
-            let placement = self.plan_for(payload, ctx).await?;
-            let loads = PlanLoads::reserve(&placement, ctx.headers.as_ref());
+            let (placement, lease) = self.plan_for(payload, ctx).await?;
+            let loads = PlanLoads::reserve(&placement, ctx.headers.as_ref()).with_lease(lease);
             let dispatch = DispatchContext {
                 policies: self.policies.as_deref(),
                 ..DispatchContext::of(ctx)
@@ -297,7 +297,7 @@ impl Pipeline {
         &self,
         payload: &GenerationPayload,
         resp_ctx: &ResponseContext,
-    ) -> Result<PlacementPlan, Response> {
+    ) -> Result<(PlacementPlan, Option<RouteLease>), Response> {
         let tokens = if payload.token_ids.is_empty() {
             None
         } else {
@@ -315,7 +315,7 @@ impl Pipeline {
             media_count: 0,
         };
         self.planner
-            .plan(&descriptor)
+            .plan_tracked(&descriptor)
             .await
             .map_err(|e| placement_err_to_response_log(e, resp_ctx.model_id.as_deref()))
     }

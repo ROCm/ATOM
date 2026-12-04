@@ -11,7 +11,7 @@ use tracing::{debug, info, warn};
 /// When the last worker of a model is removed, the policy mapping is cleaned up.
 use super::{
     session_affinity::SessionAffinityScope, AgenticPolicy, CacheAwarePolicy, KvTiers,
-    LoadBalancingPolicy, PolicyFactory,
+    LoadBalancingPolicy, PolicyFactory, ShareCachePolicy,
 };
 use crate::{
     config::{PolicyConfig, SessionSettings},
@@ -54,13 +54,15 @@ pub struct PolicyRegistry {
     kv_tiers: Arc<OnceLock<KvTiers>>,
 }
 
-/// Drops `worker_url` from the trees of a policy that keeps them.
+/// Drops `worker_url` from the trees, or the prefix index, of a policy that keeps them.
 fn forget_worker(policy: &Arc<dyn LoadBalancingPolicy>, worker_url: &str) {
     let policy = policy.as_any();
     if let Some(cache_aware) = policy.downcast_ref::<CacheAwarePolicy>() {
         cache_aware.remove_worker_by_url(worker_url);
     } else if let Some(agentic) = policy.downcast_ref::<AgenticPolicy>() {
         agentic.remove_worker_by_url(worker_url);
+    } else if let Some(share_cache) = policy.downcast_ref::<ShareCachePolicy>() {
+        share_cache.remove_worker_by_url(worker_url);
     }
 }
 
@@ -405,7 +407,8 @@ impl PolicyRegistry {
         }
     }
 
-    /// Remove a worker from the trees of cache-aware and agentic policies.
+    /// Remove a worker from the trees of cache-aware and agentic policies, and from the
+    /// prefix index of share_cache.
     /// This should be called when a worker is being removed
     pub fn remove_worker_from_trees(&self, model_id: &str, worker_url: &str) {
         if let Some(policy) = self.get_policy(model_id) {
