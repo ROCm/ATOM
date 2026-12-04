@@ -118,7 +118,9 @@ class _UnprovableSubmission:
         return []
 
     def releasable(self) -> bool:
-        return True
+        # Never terminal, so never releasable (`api.TransferHandle`); it owns
+        # nothing, and no poll ever hands it back.
+        return False
 
 
 def _terminal_handle_result(handle: Any | None) -> tuple[bool, Any]:

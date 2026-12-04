@@ -414,7 +414,8 @@ def test_a_handed_back_future_is_dropped_once_nothing_else_holds_it():
         "mp-transfer-test", poll=lambda _thread: None
     )
     try:
-        lmcache = [object()]
+        # A terminal future: a handle is never releasable before that.
+        lmcache = [SimpleNamespace(query=lambda: True)]
         ident = id(lmcache[0])
         thread.hand_back(lmc_backend._LMCacheHandle(lmcache[0]))
         assert thread.take_returned() == []

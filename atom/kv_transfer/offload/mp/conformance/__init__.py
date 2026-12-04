@@ -24,8 +24,12 @@ from .fakes import native_layout, page_layout, transfer_request
 from .harness import Harness
 
 # Bumped when a check is added or changes meaning; a vendored copy records the
-# ATOM commit it was taken from next to this.
-KIT_VERSION = (1, 0)
+# ATOM commit it was taken from next to this. 1.1: handles are not releasable
+# before they are terminal and are after ``close`` drains them
+# (`check_close_drains`); a request that breaks the protocol is a
+# ``ValueError``, not a refusal (`check_request_validation`, and short or long
+# PAGE block ids in `check_native_block_ids`).
+KIT_VERSION = (1, 1)
 
 __all__ = [
     "ALL_CHECKS",

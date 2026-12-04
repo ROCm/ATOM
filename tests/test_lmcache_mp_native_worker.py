@@ -142,13 +142,15 @@ def _make_worker(*, images=True, dcp=1):
         instance.submitted.append(op)
         return instance.future
 
+    native_state = deployment.native_state_spec(spec, images=images)
     instance._backend = transfer_backend(
         SimpleNamespace(
             lmcache_tokens_per_chunk=8 * dcp,
             submit_store_request=submit,
             submit_retrieve_request=submit,
         ),
-        native_state=deployment.native_state_spec(spec, images=images),
+        native_state=native_state,
+        native_layout=instance._native_layout.store_layout(native_state, tp_replicas=1),
     )
     return instance
 

@@ -131,11 +131,18 @@ def lookup_backend(adapter) -> lmc_backend.LMCacheLookupBackend:
 
 
 def transfer_backend(
-    adapter, *, native_state=None, tp_replicas: int = 1, world_size: int = 1
+    adapter,
+    *,
+    native_state=None,
+    native_layout=None,
+    tp_replicas: int = 1,
+    world_size: int = 1,
 ) -> lmc_backend.LMCacheTransferBackend:
     """A fake LMCache worker adapter behind the in-repo backend, as
-    `make_transfer` would build it."""
-    return lmc_backend.LMCacheTransferBackend(
+    `make_transfer` would build it. With ``native_layout`` (an
+    `api.StoreLayout`) it takes the PAGE blocks per chunk `register` would
+    derive from it, without registering."""
+    backend = lmc_backend.LMCacheTransferBackend(
         adapter,
         parallel=api.ParallelView(
             world_size=world_size, worker_id=0, tp_size=world_size
@@ -143,6 +150,11 @@ def transfer_backend(
         tp_replicas=tp_replicas,
         native_state=native_state,
     )
+    if native_layout is not None:
+        backend._blocks_per_chunk = lmc_backend._page_blocks_per_chunk(
+            native_layout, backend.chunk_tokens
+        )
+    return backend
 
 
 def patch_scheduler_adapter(monkeypatch, connect) -> None:

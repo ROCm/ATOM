@@ -79,7 +79,9 @@ class Harness(Protocol):
 
     def release_backend_references(self) -> None:
         """Let the backend drop what it keeps of finished transfers (for
-        LMCache: the next submission). Called before `releasable` checks."""
+        LMCache: the next submission). Called before `releasable` checks,
+        also after ``close``; the harness drops its own references to the
+        transfers too."""
 
     def server_submitters(
         self, world_size: int, tp_replicas: int, dcp_shards: int

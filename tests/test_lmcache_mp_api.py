@@ -134,31 +134,94 @@ def test_engine_group_ids_must_be_dense():
 
 def test_native_block_ids_put_the_image_at_the_final_chunk():
     spec = native_layout(units=3).native_state
-    assert spec.expand_block_ids([10, 11, 12, 13], (4, 2, 3), 2) == [
+    assert spec.expand_block_ids(
+        [10, 11, 12, 13], (4, 2, 3), 2, blocks_per_chunk=2
+    ) == [
         [10, 11, 12, 13],
         [-1, 4],
         [-1, 2],
         [-1, 3],
     ]
-    assert spec.expand_block_ids([10, 11], (), 1) == [[10, 11]]
+    assert spec.expand_block_ids([10, 11], (), 1, blocks_per_chunk=2) == [[10, 11]]
+    assert spec.expand_block_ids([], (), 0, blocks_per_chunk=2) == [[]]
     with pytest.raises(ValueError, match="needs 3 units"):
-        spec.expand_block_ids([10], (4, 2), 1)
+        spec.expand_block_ids([10], (4, 2), 1, blocks_per_chunk=1)
     with pytest.raises(ValueError, match="at least one chunk"):
-        spec.expand_block_ids([], (4, 2, 3), 0)
+        spec.expand_block_ids([], (4, 2, 3), 0, blocks_per_chunk=2)
     page_only = api.NativeStateSpec("x", 32, 80, 96, 3, images=False)
     with pytest.raises(ValueError, match="without images"):
-        page_only.expand_block_ids([10], (4, 2, 3), 1)
+        page_only.expand_block_ids([10], (4, 2, 3), 1, blocks_per_chunk=1)
+
+
+@pytest.mark.parametrize(
+    "pages,units,chunks",
+    [
+        ([10, 11, 12], (4, 2, 3), 2),  # one PAGE block short
+        ([10, 11, 12, 13, 14], (4, 2, 3), 2),  # one too many
+        ([10, 11], (4, 2, 3), 2),  # one per chunk, as if blocks_per_chunk were 1
+        ([10, 11, 12], (), 2),  # PAGE alone is checked too
+    ],
+)
+def test_native_block_ids_must_cover_every_chunk_exactly(pages, units, chunks):
+    """Neither count is derived from the other: a PAGE list that is not
+    num_chunks * blocks_per_chunk long is a caller bug."""
+    spec = native_layout(units=3).native_state
+    with pytest.raises(ValueError, match="PAGE block ids"):
+        spec.expand_block_ids(pages, units, chunks, blocks_per_chunk=2)
+
+
+@pytest.mark.parametrize(
+    "blocks_per_chunk,chunks,message",
+    [(0, 1, "blocks_per_chunk"), (None, 1, "blocks_per_chunk"), (2, -1, "num_chunks")],
+)
+def test_native_block_ids_reject_bad_counts(blocks_per_chunk, chunks, message):
+    spec = native_layout(units=3).native_state
+    with pytest.raises(ValueError, match=message):
+        spec.expand_block_ids([10, 11], (), chunks, blocks_per_chunk=blocks_per_chunk)
 
 
 def test_a_transfer_request_names_its_tokens_once_and_whole_hashes():
     api.TransferRequest(block_ids=(1,), start=0, end=4, token_ids=[0, 1, 2, 3])
+    api.TransferRequest(block_ids=(1,), start=0, end=4, token_ids=[0, 1, 2, 3, 4])
     api.TransferRequest(block_ids=(1,), start=0, end=4, hashes=b"\0" * 32)
-    with pytest.raises(ValueError, match="token_ids or hashes"):
+    with pytest.raises(ValueError, match="exactly one of token_ids or hashes"):
         api.TransferRequest(block_ids=(1,), start=0, end=4)
+    with pytest.raises(ValueError, match="exactly one of token_ids or hashes"):
+        api.TransferRequest(
+            block_ids=(1,), start=0, end=4, token_ids=[0, 1, 2, 3], hashes=b"\0" * 32
+        )
     with pytest.raises(ValueError, match="whole number"):
         api.TransferRequest(block_ids=(1,), start=0, end=4, hashes=b"\0" * 31)
+    with pytest.raises(ValueError, match="do not cover"):
+        api.TransferRequest(block_ids=(1,), start=0, end=4, token_ids=[0, 1, 2])
     with pytest.raises(ValueError, match="invalid transfer range"):
         api.TransferRequest(block_ids=(), start=8, end=4, token_ids=[])
+
+
+@pytest.mark.parametrize(
+    "end,hash_count,ok",
+    [
+        (512, 2, True),
+        (520, 2, True),  # a partial last chunk has no hash
+        (0, 0, True),
+        (512, 1, False),  # Lumea's example: one hash for two chunks
+        (512, 3, False),
+        (255, 1, False),
+    ],
+)
+def test_the_hash_chain_is_end_over_chunk_tokens_long(end, hash_count, ok):
+    request = api.TransferRequest(
+        block_ids=(), start=0, end=end, hashes=b"\0" * (32 * hash_count)
+    )
+    if ok:
+        request.validate(256)
+    else:
+        with pytest.raises(ValueError, match="chunk hashes"):
+            request.validate(256)
+
+
+def test_token_ids_need_no_chunk_size_to_validate():
+    api.TransferRequest(block_ids=(), start=0, end=4, token_ids=[0] * 4).validate(256)
 
 
 def test_parallel_view_supports_pp1_only():
@@ -180,6 +243,52 @@ def test_in_repo_spec_is_a_protocol_backend():
         True,
         True,
     )
+
+
+class _Future:
+    def __init__(self, done=False, error=None):
+        self.done, self.error = done, error
+
+    def query(self):
+        if self.error is not None:
+            raise self.error
+        return self.done
+
+    def result(self, timeout=None):
+        return True
+
+
+def test_a_handle_is_not_releasable_before_it_is_terminal():
+    future = _Future()
+    handle = lmc_backend._LMCacheHandle(future)
+    del future
+    assert not handle.releasable()  # sole holder, but the server may still run
+    handle.future.done = True
+    assert handle.releasable()
+
+
+def test_a_terminal_handle_the_backend_still_holds_is_not_releasable():
+    future = _Future(done=True)
+    handle = lmc_backend._LMCacheHandle(future)
+    assert not handle.releasable()  # `future` here stands for LMCache's own
+    del future
+    assert handle.releasable()
+
+
+def test_a_handle_whose_query_raises_is_not_releasable():
+    handle = lmc_backend._LMCacheHandle(_Future(error=ConnectionError("lost")))
+    assert not handle.releasable()
+
+
+def test_handles_that_are_not_backend_transfers():
+    from atom.kv_transfer.offload.mp.transfer import _UnprovableSubmission
+
+    # Dropped before submission: terminal, holds nothing.
+    dropped = lmc_backend._DroppedHandle()
+    assert dropped.done() and dropped.releasable()
+    # The submit raised: never terminal, so never releasable.
+    unprovable = _UnprovableSubmission()
+    assert not unprovable.done() and not unprovable.releasable()
 
 
 # -- loading -------------------------------------------------------------------

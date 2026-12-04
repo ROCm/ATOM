@@ -571,6 +571,26 @@ def engine_group_infos(layout: api.StoreLayout, *, places_tp: bool) -> list[Any]
     return infos
 
 
+def _page_blocks_per_chunk(layout: api.StoreLayout, chunk_tokens: int) -> int:
+    """PAGE block ids per chunk: ``chunk_tokens`` over engine group 0's
+    ``tokens_per_block``, which every PAGE group must share."""
+    page_tokens = {
+        group.tokens_per_block for group in layout.groups if group.engine_group_id == 0
+    }
+    if len(page_tokens) != 1:
+        raise ValueError(
+            "native PAGE groups must share one tokens_per_block, got "
+            f"{sorted(page_tokens)}"
+        )
+    (tokens_per_block,) = page_tokens
+    if chunk_tokens % tokens_per_block:
+        raise ValueError(
+            f"the {chunk_tokens}-token chunk is not a whole number of "
+            f"{tokens_per_block}-token PAGE blocks"
+        )
+    return chunk_tokens // tokens_per_block
+
+
 class _LMCacheHandle:
     """`api.TransferHandle` over one LMCache messaging future."""
 
@@ -595,8 +615,14 @@ class _LMCacheHandle:
         return [tuple(r) for r in take()] if callable(take) else []
 
     def releasable(self) -> bool:
-        # LMCache keeps each future until its next submission; drop it only
-        # once this handle is the last holder.
+        # Never while the server may still use the blocks. LMCache keeps each
+        # future until its next submission (or until shutdown drains it);
+        # drop it only once this handle is the last holder.
+        try:
+            if not self.done():
+                return False
+        except Exception:  # noqa: BLE001  # not provably terminal: keep it
+            return False
         return sys.getrefcount(self._future) <= _SOLE_OWNER_REFCOUNT
 
 
@@ -637,6 +663,9 @@ class LMCacheTransferBackend:
         self._tp_replicas = tp_replicas
         self._dcp_shards = dcp_shards
         self._native_state = native_state
+        # PAGE block ids per chunk of a native transfer, from the registered
+        # layout (`api.NativeStateSpec.expand_block_ids`).
+        self._blocks_per_chunk: int | None = None
         self._places_tp = places_tp
         self.chunk_tokens = offcfg._strict_integer(
             "LMCache MP chunk size", adapter.lmcache_tokens_per_chunk, minimum=1
@@ -686,29 +715,51 @@ class LMCacheTransferBackend:
                 raise NotImplementedError(
                     "this LMCache keys TP-replicated objects without DCP shards"
                 )
+        blocks_per_chunk = None
+        if layout.native_state is not None:
+            blocks_per_chunk = _page_blocks_per_chunk(layout, self.chunk_tokens)
         infos = engine_group_infos(layout, places_tp=self._places_tp)
         self._adapter.register_kv_caches(dict(layout.tensors), engine_group_infos=infos)
+        self._blocks_per_chunk = blocks_per_chunk
+
+    def _block_ids(self, request: api.TransferRequest) -> list[list[int]]:
+        """Per-engine-group block ids. ``ValueError`` for a request that breaks
+        the protocol; refused when it carries an image nothing registered."""
+        native_state = self._native_state
+        if request.state_units and (native_state is None or not native_state.images):
+            raise api.SubmissionRefused(
+                "a transfer carries a state image, but no image group was registered"
+            )
+        if native_state is None:
+            return [list(request.block_ids)]
+        span = request.end - request.start
+        if span % self.chunk_tokens:
+            raise ValueError(
+                f"a native transfer [{request.start}, {request.end}) is not "
+                f"aligned to {self.chunk_tokens}-token chunks"
+            )
+        return native_state.expand_block_ids(
+            request.block_ids,
+            request.state_units,
+            span // self.chunk_tokens,
+            blocks_per_chunk=self._blocks_per_chunk,
+        )
 
     def _spec(self, request: api.TransferRequest) -> Any:
-        """The adapter's transfer spec; any failure here sent nothing."""
+        """The adapter's transfer spec; nothing is sent before it returns.
+
+        A request that breaks the protocol raises ``ValueError`` (a caller
+        bug); one this backend cannot serve raises ``SubmissionRefused``.
+        """
+        request.validate(self.chunk_tokens)
+        try:
+            block_ids = self._block_ids(request)
+        except api.SubmissionRefused:
+            self._stats["refused"] += 1
+            raise
         try:
             if request.hashes is not None:
                 raise ValueError("this LMCache backend takes no caller chunk hashes")
-            if request.token_ids is None:
-                raise ValueError("this LMCache backend keys transfers by token ids")
-            native_state = self._native_state
-            if native_state is not None and request.state_units:
-                count = (request.end - request.start) // self.chunk_tokens
-                block_ids = native_state.expand_block_ids(
-                    request.block_ids, request.state_units, count
-                )
-            elif request.state_units:
-                raise ValueError(
-                    "a transfer carries a state image, but no image group was "
-                    "registered"
-                )
-            else:
-                block_ids = [list(request.block_ids)]
             token_ids = request.token_ids
             return transfer_spec(
                 token_ids=token_ids if isinstance(token_ids, list) else list(token_ids),

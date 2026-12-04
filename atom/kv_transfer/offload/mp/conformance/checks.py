@@ -277,6 +277,10 @@ def check_transfer_lifecycle(h: Harness) -> None:
         for handle in (save, load):
             _expect(not handle.done(), "a fresh handle is not terminal")
             _expect(
+                not handle.releasable(),
+                "a handle that is not terminal is not releasable",
+            )
+            _expect(
                 isinstance(handle.take_completed_ranges(), list),
                 "take_completed_ranges returns a list",
             )
@@ -297,6 +301,64 @@ def check_transfer_lifecycle(h: Harness) -> None:
         )
     finally:
         transfer.close()
+        transfer.close()
+
+
+def check_close_drains(h: Harness) -> None:
+    """``close`` drains outstanding transfers: their handles turn terminal and
+    then releasable, though the server never finished them on its own."""
+    transfer, _ = _registered(h)
+    try:
+        chunk = transfer.chunk_tokens
+        save = transfer.submit_save(
+            _SESSION, transfer_request(start=0, end=chunk), h.fence()
+        )
+        load = transfer.submit_load(
+            _SESSION, transfer_request(start=0, end=chunk), h.fence()
+        )
+        for handle in (save, load):
+            _expect(
+                not handle.done() and not handle.releasable(),
+                "an outstanding handle is neither terminal nor releasable",
+            )
+        transfer.close()
+        h.release_backend_references()
+        for handle in (save, load):
+            _expect(handle.done(), "close() drains: every handle is terminal after it")
+            _expect(handle.releasable(), "a handle close() drained is releasable")
+    finally:
+        transfer.close()
+
+
+def check_request_validation(h: Harness) -> None:
+    """A request that breaks the protocol is a caller bug: ``ValueError``,
+    never ``SubmissionRefused``, from ``submit_save`` and ``submit_load``."""
+    transfer, _ = _registered(h)
+    try:
+        chunk = transfer.chunk_tokens
+        one_hash = b"\0" * api.CHUNK_HASH_BYTES
+        for submit in (transfer.submit_save, transfer.submit_load):
+            # One chunk hash for a range of four complete chunks.
+            _raises(
+                lambda submit=submit: submit(
+                    _SESSION,
+                    transfer_request(start=0, end=4 * chunk, hashes=one_hash),
+                    h.fence(),
+                ),
+                ValueError,
+                "a hash chain that is not end // chunk_tokens long is a ValueError",
+            )
+            # Two chunk hashes for a range of one complete chunk.
+            _raises(
+                lambda submit=submit: submit(
+                    _SESSION,
+                    transfer_request(start=0, end=chunk, hashes=one_hash * 2),
+                    h.fence(),
+                ),
+                ValueError,
+                "a hash chain longer than end // chunk_tokens is a ValueError",
+            )
+    finally:
         transfer.close()
 
 
@@ -364,8 +426,11 @@ def check_native_block_ids(h: Harness) -> None:
         request = transfer_request(
             start=0, end=2 * chunk, block_size=block, state_units=units
         )
+        per_chunk = chunk // block
         handle = transfer.submit_save(_SESSION, request, h.fence())
-        expected = layout.native_state.expand_block_ids(request.block_ids, units, 2)
+        expected = layout.native_state.expand_block_ids(
+            request.block_ids, units, 2, blocks_per_chunk=per_chunk
+        )
         _expect(
             h.sent_block_ids(handle) == expected,
             "native block ids follow NativeStateSpec.expand_block_ids",
@@ -377,6 +442,23 @@ def check_native_block_ids(h: Harness) -> None:
             h.sent_block_ids(page_only) == [list(range(chunk // block))],
             "a transfer without units names PAGE alone",
         )
+        for blocks in (request.block_ids[:-1], request.block_ids + (99,)):
+            _raises(
+                lambda blocks=blocks: transfer.submit_save(
+                    _SESSION,
+                    api.TransferRequest(
+                        block_ids=blocks,
+                        start=0,
+                        end=2 * chunk,
+                        token_ids=list(range(2 * chunk)),
+                        state_units=units,
+                    ),
+                    h.fence(),
+                ),
+                ValueError,
+                "PAGE block ids that are not num_chunks * blocks_per_chunk long "
+                "are a ValueError",
+            )
         h.complete(handle)
         h.complete(page_only)
     finally:
@@ -418,6 +500,8 @@ ALL_CHECKS: tuple[Callable[[Harness], None], ...] = (
     check_lookup_failures,
     check_lookup_refusal,
     check_transfer_lifecycle,
+    check_close_drains,
+    check_request_validation,
     check_transfer_refusal,
     check_native_block_ids,
     check_abort_and_preempt,

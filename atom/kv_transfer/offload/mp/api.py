@@ -32,11 +32,19 @@ Method                    Called on           May block    An exception means   
 ``release_locks``         lookup thread       no           logged by ATOM, locks left to TTL    no
 ``cleanup``/``end_session`` scheduler/lookup  no           logged by ATOM                       yes
 ``register``              worker init         yes          ATOM closes the backend, re-raises   once
-``submit_save/_load``     transfer thread     no           ``SubmissionRefused``: not sent;     ATOM de-dups
-                                                           anything else: maybe sent
+``submit_save/_load``     transfer thread     no           ``ValueError``: caller bug, not      ATOM de-dups
+                                                           sent; ``SubmissionRefused``: not
+                                                           sent; anything else: maybe sent
 ``TransferHandle.*``      transfer/forward    no           ATOM fail-stops (should not raise)   yes
 ``close``                 shutdown            bounded      logged by ATOM                       yes
 ========================  ==================  ===========  ===================================  ==========
+
+A ``ValueError`` from a submission is a request that breaks this protocol
+(`TransferRequest.validate`, `NativeStateSpec.expand_block_ids`), found before
+anything is sent; a backend runs those checks first. ATOM checks the same
+before it submits, so it never sends such a request; should one still raise,
+ATOM treats it like any other non-refusal. ``SubmissionRefused`` is a valid
+request this backend cannot serve.
 
 "Lookup thread" is ATOM's lookup driver or, without it, the scheduler thread;
 ATOM serializes every call into one ``LookupBackend`` under one lock, so a
@@ -324,7 +332,9 @@ class NativeStateSpec:
     PAGE as engine group 0 and image ordinal ``j`` as engine group ``1 + j``,
     one chunk per block. A transfer of ``n`` chunks names, per group:
 
-    * group 0: the PAGE block ids of the range, as given;
+    * group 0: the PAGE block ids of the range, as given: ``n`` times the
+      PAGE blocks one chunk spans (``chunk_tokens`` over engine group 0's
+      ``tokens_per_block``);
     * group ``1 + j``: ``n - 1`` times ``-1`` (the server's empty block), then
       the image's ``j``-th PAGE unit id at the final chunk.
 
@@ -344,18 +354,41 @@ class NativeStateSpec:
         page_block_ids: Sequence[int],
         state_units: Sequence[int],
         num_chunks: int,
+        *,
+        blocks_per_chunk: int,
     ) -> list[list[int]]:
         """One block-id list per engine group for one native transfer.
 
+        ``page_block_ids`` are the PAGE block ids of the transfer's
+        ``num_chunks`` chunks, ``blocks_per_chunk`` per chunk (the backend's
+        ``chunk_tokens`` over engine group 0's ``tokens_per_block``). Neither
+        count is derived from the other: a mismatch is a caller bug.
+
         Raises:
-            ValueError: ``state_units`` is not empty and not exactly
-                ``units_per_checkpoint`` long, or it is not empty while the
-                layout has no images, or a non-empty image comes with
-                ``num_chunks < 1``.
+            ValueError: ``blocks_per_chunk`` is not a positive integer or
+                ``num_chunks`` a non-negative one, ``page_block_ids`` is not
+                ``num_chunks * blocks_per_chunk`` long, ``state_units`` is not
+                empty and not exactly ``units_per_checkpoint`` long, or it is
+                not empty while the layout has no images, or a non-empty image
+                comes with ``num_chunks < 1``.
         """
 
+        if type(blocks_per_chunk) is not int or blocks_per_chunk < 1:
+            raise ValueError(
+                "blocks_per_chunk must be a positive integer, got "
+                f"{blocks_per_chunk!r}"
+            )
+        if type(num_chunks) is not int or num_chunks < 0:
+            raise ValueError(
+                f"num_chunks must be a non-negative integer, got {num_chunks!r}"
+            )
         pages = [int(block) for block in page_block_ids]
         units = [int(unit) for unit in state_units]
+        if len(pages) != num_chunks * blocks_per_chunk:
+            raise ValueError(
+                f"{num_chunks} chunks of {blocks_per_chunk} PAGE blocks need "
+                f"{num_chunks * blocks_per_chunk} PAGE block ids, got {len(pages)}"
+            )
         if not units:
             return [pages]
         if not self.images:
@@ -465,7 +498,8 @@ class TransferRequest:
     ``state_units`` (the boundary image's PAGE unit ids; empty when the
     transfer moves PAGE alone).
 
-    The tokens are named one of two ways:
+    The tokens are named exactly one of two ways (setting both, or neither, is
+    a ``ValueError``; there is no precedence between them):
 
     * ``hashes``: the chunk-hash chain of ``[0, end)``, ``CHUNK_HASH_BYTES``
       per complete chunk, ``end // chunk_tokens`` hashes in all, computed with
@@ -473,6 +507,13 @@ class TransferRequest:
       hashes are chained, and ``start`` only selects which block ids the range
       uses. Only when `RuntimeCaps.caller_chunk_hashes` is True.
     * ``token_ids``: the token ids of at least ``[0, end)``.
+
+    Construction checks what the request alone can say: the range, one token
+    form, whole hashes, and ``len(token_ids) >= end``. The hash count depends on
+    the backend's chunk size, so `validate` checks it; a backend calls it first
+    in ``submit_save`` / ``submit_load``, and a mismatch is a ``ValueError``
+    (a caller bug, like a partial chunk in `ChunkHasher.chain`), not
+    ``SubmissionRefused``.
 
     PAGE ranges are chunk aligned; for a native transfer ``end`` is the
     sequence length at the checkpoint boundary. ``cache_salt`` is part of every
@@ -490,12 +531,35 @@ class TransferRequest:
     def __post_init__(self) -> None:
         if self.start < 0 or self.end < self.start:
             raise ValueError(f"invalid transfer range [{self.start}, {self.end})")
-        if self.token_ids is None and self.hashes is None:
-            raise ValueError("a transfer names its tokens by token_ids or hashes")
+        if (self.token_ids is None) == (self.hashes is None):
+            raise ValueError(
+                "a transfer names its tokens by exactly one of token_ids or hashes"
+            )
         if self.hashes is not None and len(self.hashes) % CHUNK_HASH_BYTES:
             raise ValueError(
                 f"{len(self.hashes)} hash bytes is not a whole number of "
                 f"{CHUNK_HASH_BYTES}-byte chunk hashes"
+            )
+        if self.token_ids is not None and len(self.token_ids) < self.end:
+            raise ValueError(
+                f"{len(self.token_ids)} token ids do not cover [0, {self.end})"
+            )
+
+    def validate(self, chunk_tokens: int) -> None:
+        """Check the request against the backend's chunk size.
+
+        Raises:
+            ValueError: ``hashes`` is set and is not ``end // chunk_tokens``
+                chunk hashes. A caller bug: nothing is sent.
+        """
+
+        if self.hashes is None:
+            return
+        chunks = len(self.hashes) // CHUNK_HASH_BYTES
+        if chunks != self.end // chunk_tokens:
+            raise ValueError(
+                f"[0, {self.end}) has {self.end // chunk_tokens} complete "
+                f"{chunk_tokens}-token chunks, got {chunks} chunk hashes"
             )
 
 
@@ -540,6 +604,10 @@ class LookupTicket(Protocol):
     for it. Once acked, the server may hold locks on hit chunks until they are
     released (`LookupBackend.release_locks`), consumed by a load, or expire
     with the server's read TTL.
+
+    A ticket is stale once ``cleanup`` or ``end_session`` ran for its session:
+    calling ``acked()``, ``poll_lookup`` or ``requery_lookup`` with it then is
+    caller misuse, the behavior is undefined, and a backend may raise.
     """
 
     session: str
@@ -647,8 +715,13 @@ class TransferHandle(Protocol):
         last call (empty unless `RuntimeCaps.reports_completed_ranges`)."""
 
     def releasable(self) -> bool:
-        """Whether dropping this terminal handle releases everything it owns:
-        True once the backend keeps no other reference to it."""
+        """Whether dropping this handle releases everything it owns.
+
+        False while the handle is not terminal (``done()`` is False), whatever
+        else holds it. Once terminal, True when the backend keeps no other
+        reference to what it owns. `TransferBackend.close` drains every
+        outstanding transfer, so after it every handle is terminal and, with
+        nothing else holding it, releasable."""
 
 
 @runtime_checkable
@@ -683,6 +756,10 @@ class TransferBackend(Protocol):
         from owner ranks (`StoreLayout.submits`).
 
         Raises:
+            ValueError: ``request`` breaks the protocol
+                (`TransferRequest.validate` against ``chunk_tokens``, or
+                `NativeStateSpec.expand_block_ids`): a caller bug, checked
+                before anything is sent.
             SubmissionRefused: Nothing was sent; the save fails at once.
             Exception: Anything else means the server may have the request.
                 ATOM keeps the blocks leased until its transfer deadline.
@@ -708,7 +785,10 @@ class TransferBackend(Protocol):
     def close(self) -> None:
         """Drain what the backend holds, unregister and disconnect.
 
-        ATOM drains its own transfer thread first, so no submission races it.
+        Every handle this backend returned is terminal afterwards (``done()``
+        True), and the backend keeps no reference to it, so each becomes
+        `TransferHandle.releasable`. ATOM drains its own transfer thread
+        first, so no submission races it.
         """
 
 

@@ -621,9 +621,11 @@ class LMCacheMPConnector(KVConnectorBase):
     def _transfer_request(
         self, req: MPReqMeta, start: int, end: int, *, loading: bool
     ) -> api.TransferRequest:
-        """The protocol request for ``[start, end)`` of ``req``."""
+        """The protocol request for ``[start, end)`` of ``req``, checked as
+        the backend will check it (`api.TransferRequest.validate`), so a bad
+        one is never submitted."""
         pages, units = self._transfer_blocks(req, start, end, loading=loading)
-        return api.TransferRequest(
+        request = api.TransferRequest(
             block_ids=tuple(pages),
             start=start,
             end=end,
@@ -631,6 +633,8 @@ class LMCacheMPConnector(KVConnectorBase):
             cache_salt=req.cache_salt,
             state_units=tuple(units),
         )
+        request.validate(self.chunk_size)
+        return request
 
     def _submit_transfer(
         self,

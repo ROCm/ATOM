@@ -144,6 +144,12 @@ class _WorkerAdapter:
         return self._submit(spec)
 
     def shutdown(self):
+        # LMCache's shutdown waits for every submitted operation to reach a
+        # terminal state, then forgets them.
+        for future, _ in self.sent:
+            if future is not None:
+                future.done = True
+        self.last = None
         self.closed = True
 
 
@@ -347,3 +353,71 @@ def test_the_kit_catches_a_transport_failure_reported_as_a_refusal(harness):
     harness.make_transfer = make_overclaiming
     with pytest.raises(AssertionError, match="not a refusal"):
         checks.check_transfer_refusal(harness)
+
+
+def test_the_kit_catches_a_handle_releasable_before_it_is_terminal(
+    harness, monkeypatch
+):
+    monkeypatch.setattr(lmc_backend._LMCacheHandle, "releasable", lambda self: True)
+    with pytest.raises(AssertionError, match="not terminal is not releasable"):
+        checks.check_transfer_lifecycle(harness)
+
+
+def test_the_kit_catches_a_close_that_does_not_drain(harness):
+    make = harness.make_transfer
+
+    def make_undrained(**kwargs):
+        backend = make(**kwargs)
+        harness.workers[-1].shutdown = lambda: None
+        return backend
+
+    harness.make_transfer = make_undrained
+    with pytest.raises(AssertionError, match="terminal after it"):
+        checks.check_close_drains(harness)
+
+
+def test_the_kit_catches_a_bad_hash_chain_reported_as_a_refusal(harness, monkeypatch):
+    """A request that breaks the protocol is the caller's bug, not something
+    the backend could not serve."""
+    monkeypatch.setattr(api.TransferRequest, "validate", lambda self, chunk: None)
+    with pytest.raises(AssertionError, match="raised CallRefused"):
+        checks.check_request_validation(harness)
+
+
+def test_the_kit_catches_page_block_ids_derived_from_the_list(harness, monkeypatch):
+    """A backend that sizes the expansion from whatever PAGE list it got."""
+
+    def derive(self, pages, units, num_chunks, *, blocks_per_chunk):
+        return [list(pages)] + [[-1] * (num_chunks - 1) + [u] for u in units]
+
+    monkeypatch.setattr(api.NativeStateSpec, "expand_block_ids", derive)
+    with pytest.raises(AssertionError, match=r"num_chunks \* blocks_per_chunk"):
+        checks.check_native_block_ids(harness)
+
+
+def test_a_native_backend_derives_blocks_per_chunk_from_the_layout(harness):
+    layout = conformance.native_layout(chunk_tokens=CHUNK, block_size=4)
+    transfer = harness.make_transfer(native_state=layout.native_state)
+    transfer.register(layout)
+    handle = transfer.submit_save(
+        "s",
+        conformance.transfer_request(start=0, end=CHUNK, state_units=(5, 6, 7)),
+        object(),
+    )
+    assert harness.sent_block_ids(handle) == [[0, 1, 2, 3], [5], [6], [7]]
+    with pytest.raises(ValueError, match="not aligned"):
+        transfer.submit_save(
+            "s",
+            conformance.transfer_request(start=0, end=CHUNK + 4, state_units=(5, 6, 7)),
+            object(),
+        )
+    transfer.close()
+
+
+def test_a_native_layout_whose_chunk_is_not_whole_page_blocks_is_refused(harness):
+    layout = conformance.native_layout(chunk_tokens=CHUNK, block_size=6)
+    transfer = harness.make_transfer(native_state=layout.native_state)
+    with pytest.raises(ValueError, match="whole number"):
+        transfer.register(layout)
+    assert harness.workers[-1].registered is None
+    transfer.close()

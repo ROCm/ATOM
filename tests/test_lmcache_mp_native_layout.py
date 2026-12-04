@@ -203,8 +203,10 @@ def test_transfer_nulls_every_image_chunk_but_the_boundary():
     (PAGE unit 0 is real data, so the server's null block id is -1)."""
     layout = build_native_state_mp_layout(_transfer(), block_size=4, chunk_size=16)
     spec = deployment.native_state_spec(layout.checkpoint_spec, images=True)
-    assert spec.expand_block_ids([10, 11, 12, 13], (4, 2, 3), 2) == [
-        [10, 11, 12, 13],
+    # Two 16-token chunks of 4-token PAGE blocks: four PAGE ids a chunk.
+    pages = list(range(10, 18))
+    assert spec.expand_block_ids(pages, (4, 2, 3), 2, blocks_per_chunk=4) == [
+        pages,
         [-1, 4],
         [-1, 2],
         [-1, 3],
