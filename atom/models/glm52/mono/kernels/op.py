@@ -44,7 +44,7 @@ from atom.mono.weights.packing import (
     pack_mxfp4_scale_tiles,
     pack_ptpc_fp8,
 )
-from atom.mono.runtime.consensus import tp_uniform_local_validation
+from atom.mono.runtime.consensus import MonoUnsupported, tp_uniform_local_validation
 from atom.mono.runtime.peer_memory import SymmetricPeerBuffer
 from atom.mono.runtime.uncached import uncached_bytes
 from atom.mono.weights.layer import LayerWeights, prepare_mxfp4_expert_storage
@@ -398,9 +398,24 @@ class Glm5MonoKernel:
                 raise
             failure = error
         if self._owns_runtime:
-            tp_uniform_local_validation(
-                failure, group=group, world_size=self.npes, context="mono rank-local allocation failed"
-            )
+            try:
+                tp_uniform_local_validation(
+                    failure, group=group, world_size=self.npes, context="mono rank-local allocation failed"
+                )
+            except MonoUnsupported:
+                # Every rank raises, the ranks that allocated too: drop what they
+                # hold, so a caller that falls back does not keep it until GC.
+                self._release_rank_local()
+                raise
+
+    def _release_rank_local(self) -> None:
+        """Drop what `_allocate_rank_local` allocated (after an agreed refusal)."""
+        for name in ("w_index_k", "w_index_q", "w_index_w"):
+            self.packed.pop(name, None)
+        self.identity_block_tables = None
+        self.index_params = None
+        self.scratch = None
+        self.step = None
 
     def debug(self, name: str, shape, dtype=torch.float32, pairs=True, bf2=False) -> torch.Tensor:
         """Values of a scratch mailbox (``(value, tag)`` pairs unless ``pairs=False``;

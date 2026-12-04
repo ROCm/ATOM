@@ -46,7 +46,7 @@ def _worker(rank, world, init, fail_at, out):
     stub.build_glm5_monokernel = None
     sys.modules[stub.__name__] = stub
     try:
-        from aiter_stub import atom_without_aiter
+        from tests.aiter_stub import atom_without_aiter
 
         with atom_without_aiter() as load:
             op = load("atom.models.glm52.mono.kernels.op")
@@ -79,6 +79,7 @@ def _worker(rank, world, init, fail_at, out):
             _owns_runtime=True,
             npes=world,
         )
+        this._release_rank_local = lambda: op.Glm5MonoKernel._release_rank_local(this)
         op.pack_fp8 = op.pack_bf16 = lambda tensor: tensor
         if rank == FAILER and fail_at == "pack_fp8":
 
@@ -128,7 +129,17 @@ def _worker(rank, world, init, fail_at, out):
             op.Glm5MonoKernel._allocate_rank_local(this, "cpu", dist.group.WORLD)
             out[rank] = "ALLOCATED"
         except MonoUnsupported as error:
-            out[rank] = f"REFUSED: {error}"
+            # Every rank drops what it allocated, the ranks that succeeded too.
+            held = [
+                name
+                for name in ("scratch", "step", "index_params", "identity_block_tables")
+                if getattr(this, name, None) is not None
+            ] + [
+                name
+                for name in ("w_index_k", "w_index_q", "w_index_w")
+                if name in this.packed
+            ]
+            out[rank] = f"REFUSED: {error} | held={held}"
     except Exception:  # noqa: BLE001 - reported to the parent, not swallowed
         out[rank] = "ERROR: " + traceback.format_exc(limit=3)
         # Production keeps this process alive and merely stops it joining the
@@ -180,6 +191,7 @@ def test_one_ranks_allocation_failure_refuses_every_rank(fail_at):
             verdict,
         )
         assert f"rank {FAILER}: OutOfMemoryError" in verdict, (rank, verdict)
+        assert verdict.endswith("| held=[]"), (rank, verdict)
 
 
 def test_a_later_layers_build_failure_refuses_every_rank_in_the_outer_agreement():
