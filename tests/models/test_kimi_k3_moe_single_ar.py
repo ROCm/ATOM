@@ -374,3 +374,13 @@ def test_only_direct_mxfp4_takes_views(real_experts, modules, monkeypatch, recei
         }[receiver]
         method = object.__new__(cls)
     assert not method.takes_views
+
+
+def test_direct_mxfp4_passes_output_only_when_given(real_experts, modules, monkeypatch):
+    seen = _direct_mxfp4(real_experts, modules, monkeypatch)
+    x, logits = torch.ones(3, 8).bfloat16(), torch.ones(3, 2).bfloat16()
+    real_experts(x, logits)
+    assert "output" not in seen[-1][1]
+    out = torch.empty_like(x)
+    real_experts(x, logits, out=out)
+    assert seen[-1][1]["output"] is out
