@@ -352,3 +352,38 @@ def test_gdn_decode_before_state_allocation(
         assert metadata.qsa_metadata is None
         assert metadata.ple_metadata is None
         assert not extensions
+
+
+def test_warmup_agrees_on_a_mega_moe_timeout_after_the_dummy_forward(
+    runner_module, monkeypatch
+):
+    # The startup dummy forward is MegaMoE's first big-M launch: a wait it
+    # timed out on is agreed and reset right after it, not at the first request.
+    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner.config = SimpleNamespace(
+        max_model_len=4096,
+        max_num_seqs=8,
+        max_num_batched_tokens=4096,
+        enable_dp_attention=False,
+        speculative_config=None,
+    )
+    runner.block_size = 16
+    runner.label = "test"
+    runner.tokenID_processor = SimpleNamespace(clean=lambda: None)
+    runner.warmup_max_tokens = lambda: 4096
+    order = []
+    runner.forward = lambda batch: order.append("forward")
+    runner.sp_mega_moe = SimpleNamespace(
+        after_warmup=lambda *stage: order.append(("after_warmup", stage))
+    )
+    monkeypatch.setattr(
+        runner_module, "get_dp_group", lambda: SimpleNamespace(world_size=1)
+    )
+    monkeypatch.setattr(runner_module.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        runner_module.torch.cuda, "reset_peak_memory_stats", lambda: None
+    )
+
+    runner.warmup_model()
+
+    assert order == ["forward", ("after_warmup", ())]

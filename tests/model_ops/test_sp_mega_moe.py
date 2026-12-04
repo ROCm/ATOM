@@ -384,14 +384,14 @@ def test_epoch_reset_first_fails_on_any_rank_timeout(
     runtime.reset.assert_not_called()
 
 
-def _warmed(monkeypatch, bits_by_rank, after_reset=0):
+def _warmed(monkeypatch, bits_by_rank):
     """A backend whose startup warmup forward left ``bits_by_rank`` (this rank
     first, then its peers), agreed through a stand-in ``group_max``."""
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     state = {"bits": bits_by_rank}
 
-    def reset():
-        state["bits"] = [after_reset] + [0] * (len(bits_by_rank) - 1)
+    def reset():  # AITER's reset() zeroes the sticky bits on every rank
+        state["bits"] = [0] * len(bits_by_rank)
 
     monkeypatch.setattr(
         fusion, "group_max", lambda bits, group: max([bits, *state["bits"][1:]])
@@ -423,6 +423,8 @@ def test_a_warmup_timeout_on_any_rank_resets_every_rank_and_serving_continues(
     # The stale copy of the pre-reset bits is dropped, not read later.
     assert not backend._copy_pending and not backend._uncopied
     assert "during the startup warmup forward" in caplog.text
+    # One agreement, no poll after the reset (it zeroes the bits).
+    assert runtime.reset.call_count == 1
 
 
 def test_a_clean_warmup_resets_nothing(monkeypatch):
@@ -432,20 +434,15 @@ def test_a_clean_warmup_resets_nothing(monkeypatch):
     assert backend.launches == 5
 
 
-def test_a_timeout_that_survives_the_warmup_reset_is_fatal(monkeypatch):
-    backend, _ = _warmed(monkeypatch, [4, 0], after_reset=4)
-    with pytest.raises(RuntimeError, match="rank 1: a MegaMoeTP wait timed out"):
-        backend.after_warmup()
-    assert backend.failed
-
-
 def test_tp_after_warmup_covers_the_sp_prefill_runtime(monkeypatch):
     backend = _tp_backend(_tp_runtime())
     calls = []
-    monkeypatch.setattr(SPMegaMoE, "after_warmup", lambda self: calls.append(self))
-    backend.sp = SimpleNamespace(after_warmup=lambda: calls.append("sp"))
-    backend.after_warmup()
-    assert calls == [backend, "sp"]
+    monkeypatch.setattr(
+        SPMegaMoE, "after_warmup", lambda self, stage: calls.append((self, stage))
+    )
+    backend.sp = SimpleNamespace(after_warmup=lambda stage: calls.append(("sp", stage)))
+    backend.after_warmup("capture")
+    assert calls == [(backend, "capture"), ("sp", "capture")]
 
 
 # -- pure TP (TPMegaMoE) --------------------------------------------------------

@@ -5113,6 +5113,13 @@ class ModelRunner:
                 _alloc_bytes / (1 << 30),
             )
 
+        sp_mega_moe = getattr(self, "sp_mega_moe", None)
+        if sp_mega_moe is not None:
+            # Collective, as after warmup_model: capture's warmup runs call
+            # the model outside before_step, so a MegaMoE wait they timed out
+            # on is agreed and reset here, not at the first requests.
+            sp_mega_moe.after_warmup("CUDA-graph capture warmups")
+
         # Post-init memory validation
         free_after, total_after = torch.cuda.mem_get_info()
         actual_usage = total_after - free_after

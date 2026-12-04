@@ -245,38 +245,40 @@ class SPMegaMoE:
             self.runtime.reset()
             self.launches = 0
 
-    def after_warmup(self):
+    def after_warmup(self, stage="startup warmup forward"):
         """Collective over the group, on every rank right after the startup
-        dummy forward (`ModelRunner.warmup_model`).
+        dummy forward (`ModelRunner.warmup_model`) and again after CUDA-graph
+        capture (`capture_cudagraph`), whose warmup runs call the model
+        directly, outside `before_step`.
 
-        That forward is the first big-M launch through the model, and a rank's
-        first-forward JIT can lag its peers past AITER's wait timeout. The
-        sticky bit it leaves would otherwise surface only in the first real
-        step's `before_step`, failing the first request. The warmup output is
-        discarded, so a timeout here costs nothing but the collective reset():
-        the ranks agree on the bits, reset together if any rank timed out, and
-        serving starts clean. A timeout that survives the reset is fatal.
+        The dummy forward is the first big-M launch through the model, and a
+        rank's first-forward JIT can lag its peers past AITER's wait timeout;
+        capture runs decode shapes for the first time. The sticky bit such a
+        lag leaves would otherwise surface only in a real step's
+        `before_step`, failing the first requests. Those outputs are
+        discarded, so a timeout there costs nothing but the collective
+        reset(): the ranks agree on the bits and, if any rank timed out, reset
+        together and serving starts clean. reset() zeroes the bits itself
+        (AITER's ctrl words), so they are not polled again after it.
         """
-        # Settle the step's launches and any copy of the bits still in flight;
-        # a copy read before the reset would raise on stale bits.
+        # Settle the launches and any copy of the bits still in flight; a copy
+        # read after the reset would raise on stale bits.
         torch.cuda.synchronize()
         self._copy_pending = self._uncopied = False
         bits = group_max(self.runtime.poll_errors(), self.group)
         if not bits:
             return
         logger.warning(
-            "%s rank %d: a MegaMoeTP wait timed out during the startup warmup "
-            "forward (error bits %#x, a rank's first-forward compile lagging its "
-            "peers); resetting the runtime on every rank.",
+            "%s rank %d: a MegaMoeTP wait timed out during the %s (error bits "
+            "%#x, a rank's first run of a shape lagging its peers); resetting "
+            "the runtime on every rank.",
             self.name,
             self.runtime.cfg.rank,
+            stage,
             bits,
         )
         self.runtime.reset()
         self.launches = 0
-        bits = group_max(self.runtime.poll_errors(), self.group)
-        if bits:
-            self._timed_out(bits)
 
     def close(self):
         """Collective over the SP group: every rank calls it before the group
@@ -499,11 +501,11 @@ class TPMegaMoE(SPMegaMoE):
         out.copy_(tbo_exclusive(self.runtime.forward, x, weights, ids)[:rows])
         return out
 
-    def after_warmup(self):
+    def after_warmup(self, stage="startup warmup forward"):
         """Both runtimes, TP MegaMoE's and SP prefill's (`SPMegaMoE.after_warmup`)."""
-        super().after_warmup()
+        super().after_warmup(stage)
         if self.sp is not None:
-            self.sp.after_warmup()
+            self.sp.after_warmup(stage)
 
     def close(self):
         if self.coverage and self.runtime.cfg.rank == 0:
