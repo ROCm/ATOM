@@ -26,7 +26,10 @@ from atom.model_ops.base_attention import (
     run_pa_fwd_asm,
     window_left,
 )
-from atom.model_ops.minimax_m3.geometry import SPARSE_BLOCK_SIZE
+from atom.model_ops.minimax_m3.geometry import (
+    SPARSE_BLOCK_SIZE,
+    split_index_slots,
+)
 from atom.utils import envs
 from atom.utils.decorators import mark_trace
 from atom.utils.forward_context import ForwardContext, get_forward_context
@@ -1275,6 +1278,10 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
     this impl instance — the model holds no sparse-attention runtime state.
     """
 
+    # 1: every rank holds the whole index cache; `__init__` sets the split
+    # (`index_cache_splits`).
+    index_cache_splits = 1
+
     is_indexed_sparse_attention = True
     # MiniMax-M3: the model's ``_attn_qout`` turns this on for a layer whose
     # o_proj takes the attention's MXFP8 codes (``attn_qout.oproj_input``); each NVFP4
@@ -1373,6 +1380,20 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             self.indexer_cp_group = get_indexer_cp_group()
             self.indexer_cp_rank = get_indexer_cp_rank()
             self.indexer_cp_world = get_indexer_cp_world_size()
+        # How many ways the index cache is split (`index_cache_splits`): this
+        # rank holds pages `p % P == indexer_cp_rank`, page `p` at row `p // P`.
+        from atom.distributed.indexer_cp import index_cache_splits
+
+        self.index_cache_splits = (
+            index_cache_splits(get_current_atom_config())
+            if self.indexer_cp_group is not None
+            else 1
+        )
+        if self.index_cache_splits not in (1, self.indexer_cp_world):
+            raise ValueError(
+                f"index cache split {self.index_cache_splits} ways under an "
+                f"indexer-CP group of {self.indexer_cp_world}"
+            )
         self.num_idx_heads = (
             self.indexer_cp_world if self.indexer_cp_group is not None else num_kv_heads
         )
@@ -1605,7 +1626,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             fused_kv_block_size,
             q_out,
             index_q,
-            None if self.skip_index_topk else slot_mapping,
+            None if self.skip_index_topk else self._index_slot_mapping(slot_mapping),
             kv_cache_dtype=kv_cache_dtype,
             index_cache_dtype=fused_index_cache_dtype,
             k_scale=fused_k_scale,
@@ -1678,7 +1699,8 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             cos_sin_cache,
             position,
             sparse_metadata.slot_mapping,
-            sparse_metadata.slot_mapping,
+            # this rank's index slots (-1 skips): a split cache's own pages only
+            self._index_slot_mapping(sparse_metadata.slot_mapping),
             kv_pages,
             self.index_cache.view(-1, 128, 72),
             self.nvfp4_k_scale,
@@ -1693,6 +1715,15 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         self._stash_index_q(index_q, num_tokens, torch.float8_e4m3fn, q.device)
         q = q_out.view(-1, self.num_heads, self.head_dim)
         return q, k, v, k_cache, layer.v_cache, None, None
+
+    def _index_slot_mapping(self, slot_mapping: torch.Tensor) -> torch.Tensor:
+        """Where each token's index key goes in this rank's index cache: the
+        KV slot itself with a whole cache, else `split_index_slots`."""
+        if self.index_cache_splits == 1:
+            return slot_mapping
+        return split_index_slots(
+            slot_mapping, self.index_cache_splits, self.indexer_cp_rank
+        )
 
     def _stash_index_q(self, index_q, num_tokens, index_q_dtype, device) -> None:
         """Keep the rotated indexer query for dispatch_backend (same-forward,
@@ -1861,6 +1892,15 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             minimax_m3_sparse_attn_prefill_asm,
         )
 
+        if self.index_cache_splits > 1:
+            # Prefill scores this rank's head over every block, and this rank
+            # holds only its 1/P of the index keys: refuse rather than read
+            # another position's keys and select silently wrong blocks.
+            raise RuntimeError(
+                "MiniMax-M3 prefill on a rank holding 1/"
+                f"{self.index_cache_splits} of the index cache "
+                "(ATOM_M3_INDEX_CACHE_SPLIT); run prefill where it is unset"
+            )
         index_q = self._index_q
         sparse_metadata = self._sparse_metadata(fwd_ctx)
         prefill_md = sparse_metadata.prefill
@@ -2016,6 +2056,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         max_seq_len,
         max_query_len,
         index_scorer=None,
+        score_block_table=None,
     ):
         """Decode top-k with the context sharded across the indexer-CP group.
 
@@ -2046,11 +2087,14 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         )
 
         global_blocks = block_table.shape[1]
+        # the index cache's rows (`block_table // splits` on a split cache); the
+        # selection below emits the KV block table's
+        score_rows = block_table if score_block_table is None else score_block_table
         if index_scorer is not None:
             scores = indexer_context_scores_fp4(
                 index_q,
                 self.index_cache,
-                block_table,
+                score_rows,
                 seq_lens,
                 max_seq_len,
                 max_query_len,
@@ -2061,7 +2105,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             scores = indexer_context_scores(
                 index_q,
                 self.index_cache,
-                block_table,
+                score_rows,
                 seq_lens,
                 max_seq_len,
                 self.indexer_cp_rank,
@@ -2204,6 +2248,10 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             if index_q is None:
                 raise RuntimeError("MiniMax-M3 index cache miss on a skip-index layer")
             index_q = index_q[:rows]
+            if self.index_cache_splits > 1 and decode_md.index_block_table is None:
+                raise RuntimeError(
+                    "MiniMax-M3 split index cache without its decode block table"
+                )
             if self._fused_index_select(rows, sparse_metadata):
                 # scorer only: the attention below selects the top-16 itself,
                 # unless aiter's fused four-GPU scorer + top-16 takes the step
@@ -2245,8 +2293,19 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                     sparse_metadata.max_seq_len,
                     max_query_len,
                     index_scorer=self._index_scorer(sparse_metadata),
+                    # the persistent `block_table // splits` the builder filled
+                    # (`make_sparse_decode_metadata`); None on a whole cache
+                    score_block_table=(
+                        decode_md.index_block_table
+                        if self.index_cache_splits > 1
+                        else None
+                    ),
                 )
             else:
+                if self.index_cache_splits > 1 and decode_md.seq_lens.shape[0]:
+                    raise RuntimeError(
+                        "MiniMax-M3 TP index decode on a split index cache"
+                    )
                 nvfp4 = self.kv_cache_dtype == "nvfp4"
                 selected = minimax_m3_index_topk_decode(
                     index_q,

@@ -812,6 +812,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TP MegaMoE + ATOM_M3_SP_PREFILL: an SP step that is also a TBO step runs
     # SP prefill's own MoE path ("native") or MegaMoE, each launch exclusive.
     "ATOM_M3_SP_MEGA_MOE_TBO": lambda: os.getenv("ATOM_M3_SP_MEGA_MOE_TBO", "native"),
+    # Keep 1/TP of the MiniMax-M3 index K cache per rank under indexer CP (page
+    # p on rank p % TP), for a Mooncake P/D decode only: a split rank cannot
+    # prefill. Off: every rank holds the whole index cache.
+    "ATOM_M3_INDEX_CACHE_SPLIT": lambda: (
+        os.getenv("ATOM_M3_INDEX_CACHE_SPLIT", "0") == "1"
+    ),
     # Fused decode for measured model/deployment/step geometries. Unsupported
     # configurations and forwards keep the production path. 0 disables it.
     "ATOM_MONO_ENABLE": lambda: os.getenv("ATOM_MONO_ENABLE", "1") == "1",

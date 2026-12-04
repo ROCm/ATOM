@@ -3157,6 +3157,11 @@ class Scheduler:
             )
             if remote_ready_for_decode is None:
                 continue
+            if not remote_ready_for_decode:
+                refusal = self._local_prefill_refusal(seq)
+                if refusal is not None:
+                    self._finish_rejected_waiting(seq, reason=refusal)
+                    continue
 
             offload_resume = self._is_offload_prefill_resume(seq)
             # Side-effect free: the lookup is detached only after `allocate`
@@ -3694,10 +3699,8 @@ class Scheduler:
                 continue
             blocked_by_pinned_save = False
             preempted_current = False
-            while not self.block_manager._has_page_units(
-                self.block_manager.append_blocks_needed(
-                    seq, num_new_tokens, self.draft_lookahead
-                )
+            while not self.block_manager.can_append(
+                seq, num_new_tokens, self.draft_lookahead
             ):
                 if self._preempt_one_running(seq):
                     continue
@@ -3948,6 +3951,28 @@ class Scheduler:
             seq.num_forwards += 1
 
     # -- Remote KV / offload admission helpers ------------------------------
+    def _local_prefill_refusal(self, seq: Sequence) -> str | None:
+        """Why `seq` cannot be prefilled on this engine, or None.
+
+        A rank holding 1/P of a split MiniMax-M3 index cache
+        (`index_cache_splits`) cannot run the prefill indexer, so on such a P/D
+        decode only a request whose KV the producer sends is admitted. One that
+        would prefill here -- preempted, its transfer failed, or never routed
+        through a producer -- is finished with this reason instead of taking
+        the engine down at its forward.
+        """
+        bm = getattr(self, "block_manager", None)
+        if getattr(bm, "index_cache_splits", 1) == 1:
+            return None
+        if (seq.kv_transfer_params or {}).get("do_remote_prefill"):
+            return None
+        return (
+            "unschedulable: a local prefill on a rank holding 1/"
+            f"{bm.index_cache_splits} of the index cache "
+            "(ATOM_M3_INDEX_CACHE_SPLIT); a preempted request or a failed KV "
+            "transfer is not recomputed here"
+        )
+
     def _resolve_waiting_remote_kv(
         self, seq: Sequence, skipped_waiting_requests: deque[Sequence]
     ) -> bool | None:
@@ -4295,7 +4320,7 @@ class Scheduler:
         )
         if keep is None:
             return True
-        return bm.lower_hit_to_receive(probe, keep)
+        return bm.lower_hit_to_receive(probe, keep, seq)
 
     def _admission_probe(
         self, seq: Sequence
@@ -7540,10 +7565,8 @@ class DecodeScheduler(Scheduler):
                 # logger.warning("decode state: waiting=%d prefill_waiting=%d prefill_done=%d running=%d free_blocks=%d",
                 #     len(self.waiting), len(self.prefill_waiting), len(self.prefill_done),
                 #     len(self.running), self.block_manager.kv.num_free)
-                while not self.block_manager._has_page_units(
-                    self.block_manager.append_blocks_needed(
-                        seq, self.mtp_k + 1, self.draft_lookahead
-                    )
+                while not self.block_manager.can_append(
+                    seq, self.mtp_k + 1, self.draft_lookahead
                 ):
                     logger.warning("Cannot allocate")
                     if self.running:

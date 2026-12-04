@@ -1533,6 +1533,7 @@ class MooncakeConnector(KVConnectorBase):
         self.kv_caches_base_addr: list[int] = []
         self._per_block_bytes_list: list[int] = []
         self._block_region_roles: list[str | None] = []
+        self._block_region_splits: list[tuple[int, int] | None] = []
         # Per PAGE region: its head runs, and its spec where the backend names
         # its units (MHA); `_unit_layout` is the three packed for a producer.
         self._block_head_major_runs: tuple[tuple[int, tuple[int, ...]] | None, ...] = ()
@@ -1732,6 +1733,9 @@ class MooncakeConnector(KVConnectorBase):
     # paths; register_kv_caches sets the instance values.
     _kv_staging: torch.Tensor | None = None
     _landing: LandingReceiver | None = None
+    # No split regions (`KVTransferRegion.unit_split`) until
+    # register_kv_caches says otherwise.
+    _block_region_splits: tuple[tuple[int, int] | None, ...] = ()
 
     def _rdma_chunk_units(self, unit_bytes: int) -> int:
         """Units per MR chunk of a region registered by ``_rdma_chunk_sizes``.
@@ -1894,6 +1898,16 @@ class MooncakeConnector(KVConnectorBase):
         self.kv_caches_base_addr = [r.base_addr for r in tt.block_regions]
         self._per_block_bytes_list = [r.unit_bytes for r in tt.block_regions]
         self._block_region_roles = [r.semantic_role for r in tt.block_regions]
+        # `(splits, rank)` of a region this rank holds only part of
+        # (`KVTransferRegion.unit_split`), None for a whole one.
+        self._block_region_splits = [r.unit_split for r in tt.block_regions]
+        if any(self._block_region_splits) and (
+            self._slot_regions or tt.swa_block_regions
+        ):
+            raise NotImplementedError(
+                "split block regions travel only on the block-only path; "
+                "this backend also publishes slot / SWA regions"
+            )
         self._block_head_major_runs = tuple(page.head_major_runs for page in tt.pages)
         self._unit_layout = _pack_unit_layout(tt.pages)
         self._block_unit_specs = self._unit_layout and tuple(
@@ -1971,7 +1985,12 @@ class MooncakeConnector(KVConnectorBase):
             all_regions.append(self._landing.region())
         for r in all_regions:
             offset = 0
-            for chunk in self._rdma_chunk_sizes(r.total_bytes, r.unit_bytes):
+            # A split region's units sit in its first 1/splits (the rest of
+            # its span is other layers' rows, registered by their own region).
+            held_bytes = (
+                r.total_bytes // r.unit_split[0] if r.unit_split else r.total_bytes
+            )
+            for chunk in self._rdma_chunk_sizes(held_bytes, r.unit_bytes):
                 reg_ptrs.append(r.base_addr + offset)
                 reg_sizes.append(chunk)
                 offset += chunk
@@ -2538,6 +2557,15 @@ class MooncakeConnector(KVConnectorBase):
                     request_body["consumer_block_base_addrs_fp4"] = request_body.pop(
                         "consumer_block_base_addrs"
                     )
+            elif any(self._block_region_splits):
+                # A producer that predates split regions would write every
+                # block at `base + id * bpb`; publishing under a key only a
+                # current producer reads makes it fail the transfer instead.
+                request_body["consumer_base_addrs_split"] = self.kv_caches_base_addr
+                request_body["consumer_region_splits"] = [
+                    list(split) if split else None
+                    for split in self._block_region_splits
+                ]
             else:
                 request_body["consumer_base_addrs"] = self.kv_caches_base_addr
 
@@ -3810,7 +3838,14 @@ class MooncakeConnector(KVConnectorBase):
         engine=None,
     ) -> bool:
         """Block-only RDMA transfer (MHA, MLA, and other block-indexed backends)."""
+        if "consumer_base_addrs" not in request_data:
+            # A consumer holding part of some regions (`consumer_region_splits`)
+            # publishes under its own key; see the consumer's request body.
+            request_data["consumer_base_addrs"] = request_data[
+                "consumer_base_addrs_split"
+            ]
         consumer_base_addrs = request_data["consumer_base_addrs"]
+        consumer_splits = request_data.get("consumer_region_splits")
         deadline = request_data.get("_deadline")
 
         batch = _RdmaBatch(
@@ -3829,6 +3864,18 @@ class MooncakeConnector(KVConnectorBase):
         num_regions = len(self.kv_caches_base_addr)
         plan = self._block_plan(request_data, len(consumer_base_addrs), req_id)
         cmap = plan.cmap
+        # Regions whose consumer holds only its part of the blocks: written
+        # directly, block `b` only to rank `b % splits`, at page `b // splits`.
+        # They never ride staging or landing, which address `base + b * bpb`.
+        split_regions = {
+            region_idx: tuple(consumer_splits[cmap[region_idx]])
+            for region_idx in range(num_regions)
+            if consumer_splits and consumer_splits[cmap[region_idx]]
+        }
+        if split_regions and (
+            self.dcp_size > 1 or max(1, request_data.get("consumer_dcp_size", 1)) > 1
+        ):
+            raise RuntimeError("split consumer regions are not supported with DCP")
         # Under DCP the consumer rank owns only part of each block, so
         # whole-block descriptors no longer line up and the push becomes the
         # per-region relayout described at the top of this file. Token addressing
@@ -3883,10 +3930,37 @@ class MooncakeConnector(KVConnectorBase):
             and self._kv_staging is not None
             and kv_cache_ready_event is not None
         ):
+            page_plan = self._make_page_plan(
+                request_data,
+                plan,
+                src_block_ids,
+                dst_block_ids,
+                skip_regions=split_regions,
+            )
+            if split_regions:
+                # Direct RDMA reads the prefill's KV, so it waits for it.
+                kv_cache_ready_event.synchronize()
+                if (
+                    not self._write_split_regions(
+                        batch,
+                        split_regions,
+                        plan,
+                        consumer_base_addrs,
+                        cmap,
+                        src_block_ids,
+                        dst_block_ids,
+                    )
+                    or not batch.flush()
+                ):
+                    logger.error(
+                        "[PRODUCER] split block transfer failed for req %s",
+                        req_id,
+                    )
+                    return False
             return self._execute_staged_transfer(
                 request_data,
                 target,
-                self._make_page_plan(request_data, plan, src_block_ids, dst_block_ids),
+                page_plan,
                 req_id,
                 kv_cache_ready_event,
                 engine=engine,
@@ -3894,7 +3968,20 @@ class MooncakeConnector(KVConnectorBase):
         source_blocks = np.asarray(src_block_ids, dtype=np.int64)
         destination_blocks = np.asarray(dst_block_ids, dtype=np.int64)
         block_runs: dict = {}
+        if split_regions and not self._write_split_regions(
+            batch,
+            split_regions,
+            plan,
+            consumer_base_addrs,
+            cmap,
+            src_block_ids,
+            dst_block_ids,
+        ):
+            logger.error("[PRODUCER] split block transfer failed for req %s", req_id)
+            return False
         for region_idx in range(num_regions):
+            if region_idx in split_regions:
+                continue
             src_base = self.kv_caches_base_addr[region_idx]
             dst_base = consumer_base_addrs[cmap[region_idx]]
             bpb = self._per_block_bytes_list[region_idx]
@@ -4015,8 +4102,11 @@ class MooncakeConnector(KVConnectorBase):
         plan: _UnitPlan,
         src_pages: list[int],
         dst_pages: list[int],
+        *,
+        skip_regions=(),
     ) -> TransferPlan:
-        """`plan`'s head cuts as one staged write of whole destination PAGEs."""
+        """`plan`'s head cuts as one staged write of whole destination PAGEs,
+        but for `skip_regions` (split regions, written directly)."""
         bases = request["consumer_base_addrs"]
         return self._check_staging_sources(
             page_transfer_plan(
@@ -4025,11 +4115,56 @@ class MooncakeConnector(KVConnectorBase):
                     for region, (consumer, (_, _, gather)) in enumerate(
                         zip(plan.cmap, plan.cuts)
                     )
+                    if region not in skip_regions
                 ],
                 src_pages,
                 dst_pages,
             )
         )
+
+    def _write_split_regions(
+        self,
+        batch: _RdmaBatch,
+        split_regions: dict[int, tuple[int, int]],
+        plan: _UnitPlan,
+        consumer_base_addrs: list[int],
+        cmap: list[int],
+        src_block_ids: list[int],
+        dst_block_ids: list[int],
+    ) -> bool:
+        """Queue the regions a consumer holds only its part of.
+
+        Destination block `b` goes to this consumer only when `b % splits` is
+        its rank, at page `b // splits` (`KVTransferRegion.unit_split`); every
+        other block belongs to another rank of the consumer, which receives it
+        in its own transfer. A head cut, if any, applies within the page.
+        """
+        src_ids = np.asarray(src_block_ids, dtype=np.int64)
+        dst_ids = np.asarray(dst_block_ids, dtype=np.int64)
+        for region_idx, (splits, rank) in split_regions.items():
+            keep = dst_ids % splits == rank
+            src = src_ids[keep]
+            dst = dst_ids[keep] // splits
+            if not src.size:
+                continue
+            src_base = self.kv_caches_base_addr[region_idx]
+            dst_base = consumer_base_addrs[cmap[region_idx]]
+            bpb = self._per_block_bytes_list[region_idx]
+            if plan.cuts is not None:
+                dst_bpb, cuts, _ = plan.cuts[region_idx]
+                srcs = src[:, None] * bpb + cuts[:, 0]
+                dsts = dst[:, None] * dst_bpb + cuts[:, 1]
+                lens = np.broadcast_to(cuts[:, 2], srcs.shape)
+            else:
+                srcs, dsts = src * bpb, dst * bpb
+                lens = np.full(src.size, bpb, dtype=np.int64)
+            if not batch.add(
+                (src_base + srcs).ravel(),
+                (dst_base + dsts).ravel(),
+                np.asarray(lens).ravel(),
+            ):
+                return False
+        return True
 
     def _make_staging_plan(
         self,
