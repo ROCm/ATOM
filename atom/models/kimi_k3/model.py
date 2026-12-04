@@ -291,6 +291,12 @@ _KDA_IN_PROJ_ROW_ALIGN = int(
 _MOE_FRONT_MERGE_MAX_TOKENS = int(
     __import__("os").environ.get("K3_MOE_FRONT_MERGE_MAX_TOKENS", "3072")
 )
+# The router gate + latent down-projection merge alone (`gate_down_proj`) up to this
+# many tokens: on gfx1250 it wins 2-14 us from 1 to 1024 rows, ties at 2048 and loses
+# 4.8 us at 3072 against the two GEMMs (#880 GEMM UT).
+_MOE_GATE_DOWN_MERGE_MAX_TOKENS = int(
+    __import__("os").environ.get("K3_MOE_GATE_DOWN_MERGE_MAX_TOKENS", "2048")
+)
 
 
 def _is_e8m0_blockscale(
@@ -462,18 +468,24 @@ class MergedBF16Linears(nn.Module):
     registers this after those linears: the loader runs a module's hook before
     its children's, so a sibling registered last sees their settled layouts.
     If any of them is not a plain BF16 GEMM by then, `merged_weight` stays None
-    and the owner runs them apart.
+    and the owner runs them apart. `skip`, checked at the same point, leaves it
+    None too: for linears another merge already holds.
     """
 
-    def __init__(self, linears: Callable[[], tuple[nn.Module, ...]]):
+    def __init__(
+        self,
+        linears: Callable[[], tuple[nn.Module, ...]],
+        skip: Callable[[], bool] = lambda: False,
+    ):
         super().__init__()
         self.linears = linears
+        self.skip = skip
         self.merged_weight: torch.Tensor | None = None
 
     def process_weights_after_loading(self) -> None:
         linears = self.linears()
         weights = [linear.weight for linear in linears]
-        if self.merged_weight is not None or not all(
+        if self.merged_weight is not None or self.skip() or not all(
             linear.quant_type.value == QuantType.No.value
             and linear.native_a8_group_rows is None
             and not linear.is_output_padded
@@ -628,6 +640,18 @@ class KimiSparseMoeBlock(nn.Module):
             if self.use_latent_moe and self.shared_experts is not None
             else None
         )
+        # The router gate and the latent down-projection alone, when the front
+        # merge cannot hold the shared gate_up (an FP8 shared expert): one GEMM
+        # of N = experts + latent over the same input instead of two.
+        self.gate_down_proj = (
+            MergedBF16Linears(
+                lambda: (self.gate, self.routed_expert_down_proj),
+                skip=lambda: self.front_proj is not None
+                and self.front_proj.merged_weight is not None,
+            )
+            if self.use_latent_moe
+            else None
+        )
 
         # Dual-stream gate: overlap the shared-expert GEMMs (on alt_stream) with
         # the routed-expert path (on the main stream). Only meaningful when a
@@ -730,6 +754,21 @@ class KimiSparseMoeBlock(nn.Module):
             return summed, None
         return self.split_moe_forward(hidden_states)
 
+    def _gate_and_down_proj(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Router logits and the latent MoE input, from one GEMM when
+        `gate_down_proj` merged them (up to _MOE_GATE_DOWN_MERGE_MAX_TOKENS)."""
+        if (
+            self.gate_down_proj is not None
+            and self.gate_down_proj.merged_weight is not None
+            and hidden_states.shape[0] <= _MOE_GATE_DOWN_MERGE_MAX_TOKENS
+        ):
+            router_logits, routed_input = self.gate_down_proj(hidden_states)
+            # aiter's fused MoE takes its tuned kernels only on contiguous input.
+            return router_logits, routed_input.contiguous()
+        return self.gate(hidden_states), self.routed_expert_down_proj(hidden_states)
+
     def routed_expert_forward(
         self,
         hidden_states: torch.Tensor,
@@ -740,6 +779,8 @@ class KimiSparseMoeBlock(nn.Module):
         all-reduce (required before the nonlinear routed_expert_norm); the shared
         branch is handled by the caller. A caller that already ran the gate and
         the latent down-projection passes their outputs."""
+        if router_logits is None and routed_input is None and self.use_latent_moe:
+            router_logits, routed_input = self._gate_and_down_proj(hidden_states)
         if router_logits is None:
             router_logits = self.gate(hidden_states)
         if routed_input is None:
@@ -905,8 +946,7 @@ class KimiSparseMoeBlock(nn.Module):
         alt.wait_stream(current)
 
         if self.use_latent_moe:
-            router_logits = self.gate(hidden_states)
-            routed_input = self.routed_expert_down_proj(hidden_states)
+            router_logits, routed_input = self._gate_and_down_proj(hidden_states)
             routed_output = self.experts(routed_input, router_logits)
         else:
             routed_output = self.routed_expert_forward(hidden_states)
