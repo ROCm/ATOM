@@ -99,7 +99,11 @@ def install_ref_logprob_cache() -> None:
         rollout = current["rollout"]
         if not kwargs.get("use_ref") or rollout is None:
             return logprobs(self, *args, **kwargs)
+        # the cache holds the (logp, terms) of a return_terms=True call, which is how _policy_loss and the
+        # overlapped rollout make it; a call without terms gets the logp, and computes it if nothing is cached
         cached = rollout.get("_ref_logprobs")
+        if not kwargs.get("return_terms"):
+            return cached[0] if cached is not None else logprobs(self, *args, **kwargs)
         if cached is None:
             cached = logprobs(self, *args, **kwargs)
             rollout["_ref_logprobs"] = cached
