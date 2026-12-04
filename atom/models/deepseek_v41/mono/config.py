@@ -95,6 +95,20 @@ def config_refusal(atom_config) -> str | None:
         # a side-stream compressor would run beside the persistent kernels and
         # contend for their CUs
         (envs.ATOM_DSV41_SIDE_STREAMS == 0, "ATOM_DSV41_SIDE_STREAMS"),
+        # EPLB on decode load counts every decode step's routed experts; the
+        # mono MoE (either path) routes in its kernel and records none, so the
+        # steps it serves would commit empty load and the learned placement
+        # would never see them
+        (
+            not (
+                getattr(atom_config, "eplb_enable", False)
+                and envs.ATOM_EPLB_DECODE_STATS
+            ),
+            (
+                "EPLB decode statistics (ATOM_EPLB_DECODE_STATS: the mono MoE "
+                "records no expert load)"
+            ),
+        ),
     ]
     return first_refusal(checks)
 
