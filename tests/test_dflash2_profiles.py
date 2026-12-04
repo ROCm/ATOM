@@ -45,6 +45,37 @@ def test_all_published_profiles_match_exact_configs(profile_id, proposals):
     assert profile.hidden_act == case["hidden_act"]
 
 
+def test_minimax_profile_accepts_published_text_config_without_model_type():
+    draft, target = dflash2_profile_configs("minimax_m31_flash")
+    del target.text_config.model_type
+
+    profile = resolve_dflash2_profile(draft, target)
+
+    assert profile.profile_id == "minimax_m31_flash"
+
+
+@pytest.mark.parametrize(
+    "text_model_type", ["minimax_m3_vl_text", "minimax_m3_text"]
+)
+def test_minimax_profile_accepts_vllm_normalized_text_model_type(text_model_type):
+    draft, target = dflash2_profile_configs("minimax_m31_flash")
+    target.text_config.model_type = text_model_type
+
+    profile = resolve_dflash2_profile(draft, target)
+
+    assert profile.profile_id == "minimax_m31_flash"
+
+
+@pytest.mark.parametrize("profile_id", PROFILE_CASES)
+def test_profiles_accept_vllm_eagle_draft_wrapper_model_type(profile_id):
+    draft, target = dflash2_profile_configs(profile_id)
+    draft.model_type = "eagle"
+
+    profile = resolve_dflash2_profile(draft, target)
+
+    assert profile.profile_id == profile_id
+
+
 _NEAR_MISS_FIELDS = (
     ("target_architecture", lambda d, t: setattr(t, "architectures", ["Other"])),
     ("target_model_type", lambda d, t: setattr(t, "model_type", "other")),

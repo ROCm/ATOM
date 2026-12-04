@@ -105,6 +105,21 @@ DFLASH2_PROFILES = (
                 "minimax_m3_vl",
                 "minimax_m3",
             ),
+            (
+                "MiniMaxM3SparseForConditionalGeneration",
+                "minimax_m3_vl",
+                "",
+            ),
+            (
+                "MiniMaxM3SparseForConditionalGeneration",
+                "minimax_m3_vl",
+                "minimax_m3_vl_text",
+            ),
+            (
+                "MiniMaxM3SparseForConditionalGeneration",
+                "minimax_m3_vl",
+                "minimax_m3_text",
+            ),
             ("MiniMaxM3SparseForCausalLM", "minimax_m3", "minimax_m3"),
         ),
         draft_model_type="qwen3",
@@ -246,6 +261,12 @@ def _target_identity(target_config) -> tuple[str, str, str]:
 def _observed_geometry(draft_config, target_config) -> dict[str, object]:
     text = _get_text_config(target_config)
     values = getattr(draft_config, "dflash_config", {}) or {}
+    draft_model_type = str(getattr(draft_config, "model_type", ""))
+    if draft_model_type == "eagle":
+        # vLLM wraps every speculative draft as an Eagle model after config
+        # admission. The architecture and all checkpoint geometry below remain
+        # the published DFlash2 values and are still matched exactly.
+        draft_model_type = "qwen3"
     rope = (
         getattr(draft_config, "rope_parameters", None)
         or getattr(draft_config, "rope_scaling", None)
@@ -257,7 +278,7 @@ def _observed_geometry(draft_config, target_config) -> dict[str, object]:
         else getattr(rope, "rope_theta", None)
     )
     return {
-        "draft model_type": str(getattr(draft_config, "model_type", "")),
+        "draft model_type": draft_model_type,
         "hidden_size": int(getattr(draft_config, "hidden_size", -1)),
         "vocab_size": int(getattr(draft_config, "vocab_size", -1)),
         "num_target_layers": int(getattr(draft_config, "num_target_layers", -1)),
