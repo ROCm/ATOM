@@ -345,7 +345,6 @@ class MuseSparkAttention(nn.Module):
             and atom_config.kv_cache_dtype == "bf16"
             and atom_config.torch_dtype == torch.bfloat16
             and atom_config.sequence_parallel_size == 1
-            and not envs.ATOM_USE_UNIFIED_ATTN
             and not is_plugin_mode()
         )
         attention_kwargs = {}
