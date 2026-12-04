@@ -433,10 +433,15 @@ class _FlydslFinder(importlib.abc.MetaPathFinder):
 def stubbed_flydsl():
     """Serve `flydsl` imports from MagicMock stand-ins where FlyDSL is not
     installed (the CPU job), for modules that only import FlyDSL kernels; a host
-    with FlyDSL keeps it. The stand-ins are dropped again afterwards."""
+    with FlyDSL keeps it. The stand-ins are dropped again afterwards, and so is
+    every ATOM module first imported under them (a consumer bound to a
+    stand-in), with its binding on its parent package, as `atom_under_stubs`
+    does: on a host whose real AITER imports ATOM directly, nothing else would
+    drop them, and a later test would reuse them."""
     if importlib.util.find_spec("flydsl") is not None:
         yield
         return
+    before = set(sys.modules)
     finder = _FlydslFinder()
     sys.meta_path.insert(0, finder)
     try:
@@ -444,5 +449,10 @@ def stubbed_flydsl():
     finally:
         sys.meta_path.remove(finder)
         for name in list(sys.modules):
-            if name == "flydsl" or name.startswith("flydsl."):
-                sys.modules.pop(name, None)
+            if name in before or not (name.split(".")[0] in ("flydsl", "atom")):
+                continue
+            module = sys.modules.pop(name)
+            parent_name, _, child = name.rpartition(".")
+            parent = sys.modules.get(parent_name)
+            if parent is not None and getattr(parent, child, None) is module:
+                delattr(parent, child)

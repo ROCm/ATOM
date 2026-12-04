@@ -195,6 +195,25 @@ def test_max_rows_caps_the_steps_mono_takes(monkeypatch, n, taken):
     assert _mono(monkeypatch, md).supports(*_step(n), None, None) is taken
 
 
+@pytest.mark.parametrize("value", ["", None])
+def test_an_unset_max_rows_caps_nothing(monkeypatch, value):
+    """Unset or empty: no cap of its own, `MAX_TOKENS` stays the limit."""
+    if value is None:
+        monkeypatch.delenv("ATOM_MONO_MAX_ROWS", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_MONO_MAX_ROWS", value)
+    md = _forward_context(_decode_md(rows=16))
+    assert _mono(monkeypatch, md).supports(*_step(16), None, None)
+
+
+@pytest.mark.parametrize("value", ["eight", "-1"])
+def test_a_bad_max_rows_names_the_variable(monkeypatch, value):
+    monkeypatch.setenv("ATOM_MONO_MAX_ROWS", value)
+    md = _forward_context(_decode_md(rows=16))
+    with pytest.raises(ValueError, match="ATOM_MONO_MAX_ROWS"):
+        _mono(monkeypatch, md).supports(*_step(4), None, None)
+
+
 def test_a_kernel_no_rank_could_build_is_declined_at_every_width(monkeypatch):
     """``prepare`` is the TP-wide verdict: false on every rank, so every rank
     falls back.

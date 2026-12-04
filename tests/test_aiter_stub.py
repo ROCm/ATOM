@@ -3,6 +3,7 @@
 # Copyright (c) 2024-2026 ATOM Project Contributors
 
 import importlib.machinery
+import importlib.util
 import sys
 import types
 from pathlib import Path
@@ -13,7 +14,7 @@ import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from aiter_stub import stubbed_aiter
+from aiter_stub import stubbed_aiter, stubbed_flydsl
 from conftest import _is_stand_in, _stand_in_state, _stand_ins_left
 
 from atom import quant_spec
@@ -152,3 +153,30 @@ def test_a_stand_in_set_on_an_installed_parent_is_still_one(monkeypatch):
     monkeypatch.setitem(sys.modules, parent.__name__, parent)
     monkeypatch.setitem(sys.modules, stand_in.__name__, stand_in)
     assert _stand_ins_left(before) == ["stand-in triton.fake_parent.child"]
+
+
+def test_stubbed_flydsl_drops_the_atom_consumers_it_served(monkeypatch, tmp_path):
+    """Where FlyDSL is missing, an ATOM module first imported under the
+    stand-ins is dropped afterwards with its parent binding, as the stand-ins
+    are; a module imported before stays."""
+    import atom
+
+    pkg = tmp_path / "atom" / "_flydsl_consumer_pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("")
+    (pkg / "consumer.py").write_text("import flydsl.expr\nKERNEL = flydsl.expr\n")
+    monkeypatch.setattr(atom, "__path__", [*atom.__path__, str(tmp_path / "atom")])
+    real_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a: None if name == "flydsl" else real_find_spec(name, *a),
+    )
+    with stubbed_flydsl():
+        consumer = importlib.import_module("atom._flydsl_consumer_pkg.consumer")
+        assert isinstance(consumer.KERNEL, types.ModuleType)
+    assert "atom._flydsl_consumer_pkg.consumer" not in sys.modules
+    assert "atom._flydsl_consumer_pkg" not in sys.modules
+    assert not hasattr(atom, "_flydsl_consumer_pkg")
+    assert not any(n == "flydsl" or n.startswith("flydsl.") for n in sys.modules)
+    assert "atom" in sys.modules
