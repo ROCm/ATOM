@@ -13,6 +13,7 @@ from typing import NamedTuple
 import numpy as np
 from google.protobuf.message import DecodeError
 
+from atom.model_engine.prefix_block_hashes import PrefixBlockHashes
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.zmq_protocol import engine_v1_pb2 as pb
 from atom.sampling_params import RequiredChannel
@@ -39,6 +40,7 @@ _READ = frozenset(
         "stop_token_sequences",
         "external_request_id",
         "kv_transfer_params",
+        "prompt_hash_chain",
         *_ROUTING,
     )
 )
@@ -62,6 +64,14 @@ class FrameError(ValueError):
     """A message, or one request in it, that this codec cannot read."""
 
 
+class PromptChain(NamedTuple):
+    """A RequestSpec's PromptHashChain: the prompt's block hashes as its client
+    hashed them, and the fingerprint of the ids it hashed."""
+
+    block_hashes: PrefixBlockHashes
+    fingerprint: int  # `prefix_hash.prompt_fingerprint` of the prompt
+
+
 @dataclass
 class SubmitRequest:
     """One RequestSpec: its sampling as Generate's Sampling carries it, which the
@@ -77,6 +87,7 @@ class SubmitRequest:
     structured: dict = field(default_factory=unstructured)
     stop_token_sequences: list[list[int]] = field(default_factory=list)
     kv_transfer_params: dict | None = None
+    prompt_hash_chain: PromptChain | None = None
     request_id: str | None = None
     data_parallel_rank: int | None = None
     dp_session_id: str | None = None
@@ -255,8 +266,29 @@ def _request(spec: pb.RequestSpec, frames) -> SubmitRequest:
         # An empty one would match at once; the HTTP path drops it as well.
         stop_token_sequences=[list(s.ids) for s in spec.stop_token_sequences if s.ids],
         kv_transfer_params=kv,
+        prompt_hash_chain=_prompt_chain(spec, frames, len(prompt)),
         request_id=_optional(spec, "external_request_id"),
         **{name: _optional(spec, name) for name in _ROUTING},
+    )
+
+
+def _prompt_chain(spec: pb.RequestSpec, frames, num_tokens: int) -> PromptChain | None:
+    """The chain `spec` carries for its `num_tokens` prompt ids; None when it carries
+    none. One whose sizes do not fit that prompt is refused; whether it is this
+    engine's chain of these ids is checked where it is used."""
+    if not spec.HasField("prompt_hash_chain"):
+        return None
+    chain = spec.prompt_hash_chain
+    hashes, size = _read(frames, chain, "hashes", "<u8"), chain.hash_block_size
+    if (
+        not size
+        or chain.num_prompt_tokens != num_tokens
+        or len(hashes) != num_tokens // size
+    ):
+        raise FrameError("prompt_hash_chain does not fit its prompt")
+    seed = chain.cache_seed if chain.HasField("cache_seed") else -1
+    return PromptChain(
+        PrefixBlockHashes(size, seed, num_tokens, hashes.tobytes()), chain.fingerprint
     )
 
 

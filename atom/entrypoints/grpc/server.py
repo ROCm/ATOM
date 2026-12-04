@@ -21,6 +21,7 @@ from types import ModuleType
 
 import grpc
 import setproctitle
+import xxhash
 from fastapi import HTTPException
 from google.protobuf.json_format import MessageToDict
 
@@ -43,12 +44,14 @@ from atom.entrypoints.openai.serving_chat import (
 )
 from atom.entrypoints.openai.streaming_dispatch import call_soon_unless_closed
 from atom.model_engine.request import RequestOutput
+from atom.model_engine.segment_tokenizer import PrefixEncoding
 from atom.model_engine.sequence import Sequence
 from atom.model_engine.zmq_protocol import engine_v1_pb2 as v1
 from atom.structured_output.validation import (
     raise_for_structured_error,
     schema_from_format,
 )
+from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
@@ -405,6 +408,10 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         )
         if prompt is None:
             raise ValueError("prompt_token_ids is required")
+        # The chain the router hashed is of the ids it sent, and of no others.
+        chain = request.prompt_hash_chain
+        if prompt is not request.prompt_token_ids:
+            chain = None
         buffer = self.steps.callback(session.put, session.flush)
 
         def stream_callback(output: RequestOutput) -> None:
@@ -414,7 +421,9 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         preprocessing = asyncio.get_running_loop().run_in_executor(
             None,
             partial(
-                api.engine.io_processor.preprocess,
+                _preprocess,
+                api.engine.io_processor,
+                chain,
                 prompt,
                 params,
                 stream_callback=stream_callback,
@@ -498,12 +507,44 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
     async def GetServerInfo(self, request, context):
         kv_transfer_info = self.api.kv_transfer_info_body()
         kv_transfer_info.pop("early_handoff", None)  # `EARLY_HANDOFF`
+        server_info = {
+            **self.api.server_info_body(),
+            # What a Session's client hashes its prompt chains by; 0: it sends none.
+            "prefix_hash_block_size": _router_hash_block_size(self.api.engine),
+        }
         return pb.GetServerInfoResponse(
             protocol_version=pb.PROTOCOL_VERSION_CURRENT,
             kv_transfer_info_json=json.dumps(kv_transfer_info),
-            server_info_json=json.dumps(self.api.server_info_body()),
+            server_info_json=json.dumps(server_info),
             kv_event_sources_json=json.dumps(self.api.engine.core_mgr.kv_event_sources),
         )
+
+
+def _router_hash_block_size(engine) -> int:
+    """The block size of the chain `ship_prompt_hash_chain` ships for this engine,
+    which is the one a Session's client may hash for it; 0 when it ships none."""
+    if not (envs.ATOM_FRONTEND_PREFIX_HASH and envs.ATOM_GRPC_ROUTER_PREFIX_HASH):
+        return 0
+    return int(getattr(engine.io_processor, "prefix_hash_block_size", 0) or 0)
+
+
+def _with_chain(prompt, chain):
+    """`prompt` with the block hashes its Session client sent, for `preprocess` to
+    ship in place of hashing it: only when they were hashed from these ids (the
+    fingerprint; xxh64 of the id bytes, the GIL released). Their block size and seed
+    are checked where they are shipped, and the engine checks sampled links."""
+    if chain is None:
+        return prompt
+    if xxhash.xxh64_intdigest(memoryview(prompt)) != chain.fingerprint:
+        logger.warning("[grpc] prompt_hash_chain is not of its prompt: hashing here")
+        return prompt
+    return PrefixEncoding(prompt, chain.block_hashes)
+
+
+def _preprocess(io_processor, chain, prompt, *args, **kwargs):
+    """`io_processor.preprocess` of a Session request's `prompt`, with the `chain`
+    its client sent; run on the executor, where the chain's fingerprint is checked."""
+    return io_processor.preprocess(_with_chain(prompt, chain), *args, **kwargs)
 
 
 def _optional(message, name: str, default=None):

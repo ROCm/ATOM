@@ -56,7 +56,7 @@ impl<F: Deref<Target = [u8]>> Inbound<F> {
     }
 
     /// The bytes `r` names; an absent ref is an empty buffer.
-    fn buffer(&self, r: Option<&pb::BufferRef>) -> Result<&[u8], String> {
+    pub fn buffer(&self, r: Option<&pb::BufferRef>) -> Result<&[u8], String> {
         let Some(r) = r else { return Ok(&[]) };
         if r.frame == 0 {
             return Err("buffer refers to frame 0, which is the envelope".into());

@@ -6,10 +6,13 @@ buffer read through its ref, and the server's messages carry what a client reads
 
 import array
 import struct
+from types import SimpleNamespace
 
 import pytest
 
 from atom.entrypoints.grpc import frames
+from atom.model_engine import prefix_hash
+from atom.model_engine.prefix_block_hashes import PrefixBlockHashes
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.zmq_protocol import engine_v1_pb2 as pb
 from atom.sampling_params import RequiredChannel
@@ -201,7 +204,6 @@ def _stop_strings() -> pb.SamplingParams:
     [
         ({"arrive_time": 1.5}, "arrive_time"),
         ({"trace": pb.TraceContext(model="m")}, "trace"),
-        ({"prompt_hash_chain": pb.PromptHashChain()}, "prompt_hash_chain"),
         ({"parent_request_id": "p"}, "parent_request_id"),
         ({"multimodal_data": pb.Value(null_value=True)}, "multimodal_data"),
         ({"mrope_position_delta": 2}, "mrope_position_delta"),
@@ -224,6 +226,82 @@ def test_a_field_the_session_does_not_read_is_rejected_not_dropped(fields, name)
     _, [item] = frames.decode_client(submit([spec], le32(7)))
     assert (type(item), item.code) == (frames.Rejection, frames.INVALID)
     assert item.reason == f"the Session does not read {name}"
+
+
+def _chain(tokens, size: int, **fields) -> tuple[pb.PromptHashChain, bytes]:
+    """`tokens`' chain as a client hashes it by `size`, and its frame (frame 2)."""
+    ids = array.array("i", tokens)
+    hashes = array.array(
+        "Q",
+        prefix_hash.chained_block_hashes(ids, size, 0, len(ids) // size, -1),
+    ).tobytes()
+    chain = pb.PromptHashChain(
+        hash_block_size=size,
+        num_prompt_tokens=len(ids),
+        fingerprint=prefix_hash._xxh64(memoryview(ids)),
+    )
+    if hashes:
+        chain.hashes.CopyFrom(ref(2, len(hashes)))
+    for name, value in fields.items():
+        setattr(chain, name, value)
+    return chain, hashes
+
+
+@pytest.mark.parametrize("tokens", [[7, 8, 9, 10, 11], [7, 8, 9, 10], [7]])
+def test_a_prompt_hash_chain_decodes_to_the_block_hashes_preprocess_ships(tokens):
+    chain, hashes = _chain(tokens, 2)
+    spec = pb.RequestSpec(
+        seq_id=1, prompt_token_ids=ref(1, 4 * len(tokens)), prompt_hash_chain=chain
+    )
+    _, [item] = frames.decode_client(submit([spec], le32(*tokens), hashes))
+    assert item.prompt_token_ids == array.array("i", tokens)
+    block_hashes, fingerprint = item.prompt_hash_chain
+    assert block_hashes == PrefixBlockHashes(2, -1, len(tokens), hashes)
+    assert block_hashes.num_blocks == len(tokens) // 2
+    assert fingerprint == chain.fingerprint
+    # What `ship_prompt_hash_chain` takes in place of hashing: the engine's own chain.
+    seq = SimpleNamespace(
+        token_ids=item.prompt_token_ids, num_prompt_tokens=len(tokens), cache_seed=-1
+    )
+    own = SimpleNamespace(**vars(seq))
+    prefix_hash.ship_prompt_hash_chain(seq, 2, block_hashes=block_hashes)
+    prefix_hash.ship_prompt_hash_chain(own, 2)
+    assert seq.prompt_hash_chain == own.prompt_hash_chain
+    assert seq.prompt_hash_chain.fingerprint == fingerprint
+
+
+def test_a_prompt_hash_chain_carries_its_seed():
+    chain, hashes = _chain([7, 8, 9], 2, cache_seed=5)
+    spec = pb.RequestSpec(
+        seq_id=1, prompt_token_ids=ref(1, 12), prompt_hash_chain=chain
+    )
+    _, [item] = frames.decode_client(submit([spec], le32(7, 8, 9), hashes))
+    assert item.prompt_hash_chain.block_hashes.seed == 5
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"hash_block_size": 0},
+        {"hash_block_size": 4},  # one block of 4, not the two it carries
+        {"num_prompt_tokens": 4},  # not this prompt's length
+        {"hashes": ref(2, 8)},  # one hash for two blocks
+        {"hashes": ref(2, 12)},  # not whole u64 values
+        {"hashes": ref(3, 16)},  # a frame the message lacks
+    ],
+)
+def test_a_prompt_hash_chain_that_does_not_fit_its_prompt_is_rejected(fields):
+    chain, hashes = _chain([7, 8, 9, 10, 11], 2)
+    for name, value in fields.items():
+        if name == "hashes":
+            chain.hashes.CopyFrom(value)
+        else:
+            setattr(chain, name, value)
+    spec = pb.RequestSpec(
+        seq_id=1, prompt_token_ids=ref(1, 20), prompt_hash_chain=chain
+    )
+    _, [item] = frames.decode_client(submit([spec], le32(7, 8, 9, 10, 11), hashes))
+    assert (type(item), item.code) == (frames.Rejection, frames.INVALID)
 
 
 def test_a_message_that_is_no_session_request_is_refused_whole():

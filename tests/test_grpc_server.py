@@ -3,6 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """AtomEngine's Generate on CPU: ATOM's API server module over a fake engine."""
 
+import array
 import asyncio
 import itertools
 import json
@@ -30,7 +31,9 @@ from atom.entrypoints.openai.protocol import DEFAULT_MAX_TOKENS
 from atom.entrypoints.openai.reasoning_dialects import DIALECTS, FALLBACK_DIALECT
 from atom.entrypoints.openai.streaming_dispatch import StreamBatchDispatcher
 from atom.entrypoints.openai.tool_parser.registry import PARSERS_BY_NAME
+from atom.model_engine import prefix_hash
 from atom.model_engine.engine_core_mgr import CoreManager
+from atom.model_engine.prefix_block_hashes import PrefixBlockHashes
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.zmq_protocol import engine_v1_pb2 as v1
 from atom.sampling_params import RequiredChannel
@@ -320,6 +323,37 @@ def test_server_info_offers_no_early_handoff(serve, monkeypatch):
     engine.core_mgr.kv_event_sources = {}
     info = asyncio.run(serve(engine).GetServerInfo(pb.GetServerInfoRequest(), None))
     assert json.loads(info.kv_transfer_info_json) == {"tp_size": 1}
+
+
+@pytest.mark.parametrize(
+    "frontend, router, offered", [("1", "1", 128), ("1", "0", 0), ("0", "1", 0)]
+)
+def test_server_info_offers_the_hash_block_size_a_router_hashes_by(
+    serve, monkeypatch, frontend, router, offered
+):
+    monkeypatch.setenv("ATOM_FRONTEND_PREFIX_HASH", frontend)
+    monkeypatch.setenv("ATOM_GRPC_ROUTER_PREFIX_HASH", router)
+    monkeypatch.setattr(api_server, "kv_transfer_info_body", dict)
+    monkeypatch.setattr(api_server, "server_info_body", lambda: {"dp_size": 8})
+    engine = FakeEngine()
+    engine.core_mgr.kv_event_sources = {}
+    engine.io_processor.prefix_hash_block_size = 128
+    info = asyncio.run(serve(engine).GetServerInfo(pb.GetServerInfoRequest(), None))
+    assert json.loads(info.server_info_json) == {
+        "dp_size": 8,
+        "prefix_hash_block_size": offered,
+    }
+
+
+def test_server_info_offers_no_hash_block_size_without_a_prefix_cache(
+    serve, monkeypatch
+):
+    monkeypatch.setattr(api_server, "kv_transfer_info_body", dict)
+    monkeypatch.setattr(api_server, "server_info_body", dict)
+    engine = FakeEngine()  # its io_processor has no prefix_hash_block_size
+    engine.core_mgr.kv_event_sources = {}
+    info = asyncio.run(serve(engine).GetServerInfo(pb.GetServerInfoRequest(), None))
+    assert json.loads(info.server_info_json) == {"prefix_hash_block_size": 0}
 
 
 def _ended(servicer, request, until, act, ending=asyncio.CancelledError):
@@ -968,6 +1002,62 @@ def _submitting(servicer, session, request, received=0.0):
     submission = session.enter(request, received)
     submission.state = grpc_session.State.PREPARING
     return servicer._submit(session, submission)
+
+
+def _chained(tokens, size=2, fingerprint=None) -> frames.SubmitRequest:
+    """A SubmitRequest of `tokens` with the chain a router hashed by `size`."""
+    ids = array.array("i", tokens)
+    hashes = array.array(
+        "Q", prefix_hash.chained_block_hashes(ids, size, 0, len(ids) // size, -1)
+    )
+    if fingerprint is None:
+        fingerprint = prefix_hash._xxh64(memoryview(ids))
+    chain = frames.PromptChain(
+        PrefixBlockHashes(size, -1, len(ids), hashes.tobytes()), fingerprint
+    )
+    return replace(_submit(), prompt_token_ids=ids, prompt_hash_chain=chain)
+
+
+def _preprocessed_prompt(serve, request):
+    """What `preprocess` is given as the prompt of `request`, submitted to a Session."""
+    engine = FakeEngine([([5], "eos")])
+    servicer = serve(engine)
+    session = servicer.sessions.open()
+
+    async def submitted():
+        await _submitting(servicer, session, request, 0.0)
+        for _ in range(5):  # the step's delivery, run on this loop
+            await asyncio.sleep(0)
+
+    asyncio.run(submitted())
+    ((prompt, _, _),) = engine.preprocessed
+    assert engine.io_processor.requests == {} and engine.aborted == []
+    return prompt
+
+
+def test_the_routers_hash_chain_reaches_preprocess_with_its_prompt(serve):
+    request = _chained([7, 8, 9, 10, 11])
+    prompt = _preprocessed_prompt(serve, request)
+    assert isinstance(prompt, grpc_server.PrefixEncoding)
+    assert prompt.token_ids is request.prompt_token_ids
+    assert prompt.block_hashes is request.prompt_hash_chain.block_hashes
+
+
+def test_a_hash_chain_of_other_ids_is_dropped_not_shipped(serve, caplog):
+    request = _chained([7, 8, 9, 10, 11], fingerprint=1)
+    with caplog.at_level("WARNING", logger="atom"):
+        prompt = _preprocessed_prompt(serve, request)
+    assert prompt is request.prompt_token_ids
+    assert "prompt_hash_chain is not of its prompt" in caplog.text
+
+
+def test_a_hash_chain_is_dropped_when_the_prompt_is_not_the_one_sent(serve):
+    # The ids come from kv_transfer_params, not from the buffer the chain was hashed of.
+    kv = {"do_remote_prefill": True, "prompt_token_ids": [1, 2, 3]}
+    request = replace(
+        _chained([7, 8, 9, 10, 11]), prompt_token_ids=None, kv_transfer_params=kv
+    )
+    assert _preprocessed_prompt(serve, request) == [1, 2, 3]
 
 
 def test_session_token_times_are_taken_as_the_engine_delivers_them(serve, monkeypatch):

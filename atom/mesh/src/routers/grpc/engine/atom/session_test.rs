@@ -37,11 +37,13 @@ struct Call {
 }
 
 /// Hands each Session call to the test, answers GetServerInfo with its
-/// `kv_transfer_info`, PrepareStructuredOutput with `derived()` and Generate with one
-/// Complete per sibling; serves no other RPC.
+/// `kv_transfer_info` and `server_info`, PrepareStructuredOutput with `derived()` and
+/// Generate with one Complete per sibling; serves no other RPC.
 struct FakeAtom {
     calls: mpsc::UnboundedSender<Call>,
     kv_transfer_info: String,
+    /// GetServerInfo's server_info_json; `{}` until a test sets it.
+    server_info: Mutex<String>,
     /// What PrepareStructuredOutput was asked.
     asked: Mutex<Vec<PrepareStructuredOutputRequest>>,
     /// The Generate calls' requests.
@@ -110,7 +112,7 @@ impl AtomEngine for FakeAtom {
         Ok(RpcResponse::new(GetServerInfoResponse {
             protocol_version: PROTOCOL_VERSION,
             kv_transfer_info_json: self.kv_transfer_info.clone(),
-            server_info_json: "{}".into(),
+            server_info_json: self.server_info.lock().clone(),
             ..Default::default()
         }))
     }
@@ -156,6 +158,7 @@ async fn serve(kv_transfer_info: &str) -> (String, Arc<FakeAtom>, mpsc::Unbounde
     let fake = Arc::new(FakeAtom {
         calls,
         kv_transfer_info: kv_transfer_info.to_string(),
+        server_info: Mutex::new("{}".to_string()),
         asked: Mutex::default(),
         generated: Mutex::default(),
     });
@@ -169,7 +172,13 @@ async fn serve(kv_transfer_info: &str) -> (String, Arc<FakeAtom>, mpsc::Unbounde
 /// Serves a fake instance on a free local port: two url@rank workers of it,
 /// sharing one client, and its Session calls.
 async fn instance() -> ([Arc<dyn Worker>; 2], mpsc::UnboundedReceiver<Call>) {
-    let (url, _, received) = serve("{}").await;
+    instance_with("{}").await
+}
+
+/// `instance()`, its GetServerInfo answering `server_info`.
+async fn instance_with(server_info: &str) -> ([Arc<dyn Worker>; 2], mpsc::UnboundedReceiver<Call>) {
+    let (url, fake, received) = serve("{}").await;
+    *fake.server_info.lock() = server_info.to_string();
     let client = GrpcClient::connect(&url, "atom").await.unwrap();
     let ranks = [0, 1].map(|rank| {
         let worker = DPAwareWorkerBuilder::new(&url, rank, 2)
@@ -813,7 +822,7 @@ fn a_submit_queued_after_an_abort_goes_out_after_it() {
     let submit = |id: u64| {
         let mut spec = spec("r");
         spec.seq_id = id;
-        Command::Submit(Box::new(spec), vec![1])
+        Command::Submit(Box::new(spec), vec![1], Vec::new())
     };
     // The Abort of seq_id 1 was queued before seq_id 1 was submitted again.
     let messages = encode(vec![submit(1), Command::Abort(1), submit(1), submit(2)]);
@@ -835,6 +844,147 @@ fn a_submit_queued_after_an_abort_goes_out_after_it() {
         ("submit", vec![1, 2]),
     ];
     assert_eq!(bodies, expected);
+}
+
+/// Each request of the SubmitBatches read until `n` have come: its prompt, and its
+/// hash chain with the hashes the chain's ref names.
+async fn chained(
+    call: &mut Call,
+    n: usize,
+) -> HashMap<String, (Vec<u32>, Option<(pb::PromptHashChain, Vec<u8>)>)> {
+    let mut requests = HashMap::new();
+    while requests.len() < n {
+        let message = next(call).await;
+        let Body::Submit(batch) = &message.body else {
+            panic!("expected a SubmitBatch, got {:?}", message.body);
+        };
+        for spec in &batch.requests {
+            let prompt = message.tokens(spec.prompt_token_ids.as_ref()).unwrap();
+            let chain = spec.prompt_hash_chain.map(|chain| {
+                let hashes = message.buffer(chain.hashes.as_ref()).unwrap().to_vec();
+                (chain, hashes)
+            });
+            let id = spec.external_request_id.clone().unwrap();
+            requests.insert(id, (prompt, chain));
+        }
+    }
+    requests
+}
+
+#[tokio::test]
+async fn a_prompt_goes_with_its_hash_chain_to_an_instance_that_names_a_block_size() {
+    let info = r#"{"dp_size": 2, "prefix_hash_block_size": 2}"#;
+    let (ranks, mut calls) = instance_with(info).await;
+    let sessions = AtomSessions::default();
+    let long = vec![5, 6, 7, 8, 9];
+    let first = sessions.submit(&ranks[0], spec("long"), long.clone(), true);
+    let (mut call, _long) = opening(&mut calls, PROTOCOL_VERSION, first).await;
+    let _short = submit(&sessions, &ranks[1], "short", vec![4], false).await;
+    let _even = submit(&sessions, &ranks[0], "even", vec![1, 2, 3, 4], true).await;
+
+    let sent = chained(&mut call, 3).await;
+    // Two full blocks of the five ids, hashed as ATOM hashes them; the fifth is in none.
+    let (prompt, chain) = &sent["long"];
+    let (chain, hashes) = chain.as_ref().expect("a chain");
+    assert_eq!(prompt, &long);
+    assert_eq!(hashes, &hash_chain::block_hashes(&long, 2));
+    assert_eq!(hashes.len(), 16);
+    let expected = pb::PromptHashChain {
+        hash_block_size: 2,
+        cache_seed: None,
+        num_prompt_tokens: 5,
+        fingerprint: hash_chain::fingerprint(&long),
+        hashes: chain.hashes,
+    };
+    assert_eq!(chain, &expected);
+    let (prompt, chain) = &sent["even"];
+    assert_eq!(prompt, &vec![1, 2, 3, 4]);
+    let (chain, hashes) = chain.as_ref().expect("a chain");
+    assert_eq!(hashes, &hash_chain::block_hashes(&[1, 2, 3, 4], 2));
+    assert_eq!((chain.num_prompt_tokens, hashes.len()), (4, 16));
+    // A prompt that fills no block has no chain to send.
+    assert_eq!(sent["short"], (vec![4], None));
+}
+
+#[tokio::test]
+async fn no_hash_chain_goes_to_an_instance_that_names_no_block_size() {
+    for info in [
+        "{}",
+        r#"{"prefix_hash_block_size": 0}"#,
+        "not json",
+        r#"{"prefix_hash_block_size": "2"}"#,
+    ] {
+        let (ranks, mut calls) = instance_with(info).await;
+        let sessions = AtomSessions::default();
+        let first = sessions.submit(&ranks[0], spec("a"), vec![5, 6, 7, 8, 9], true);
+        let (mut call, _a) = opening(&mut calls, PROTOCOL_VERSION, first).await;
+        let sent = chained(&mut call, 1).await;
+        assert_eq!(sent["a"], (vec![5, 6, 7, 8, 9], None), "{info}");
+    }
+}
+
+#[test]
+fn hash_chains_ride_in_the_frame_after_their_prompt() {
+    let submit = |id: u64, prompt: Vec<u32>, block: u32| {
+        let mut spec = spec("r");
+        spec.seq_id = id;
+        let hashes = match hash_chain::prompt_hash_chain(&prompt, block) {
+            Some((chain, hashes)) => {
+                spec.prompt_hash_chain = Some(chain);
+                hashes
+            }
+            None => Vec::new(),
+        };
+        Command::Submit(Box::new(spec), prompt, hashes)
+    };
+    // One SubmitBatch: a chained request, one without a chain, another chained.
+    let commands = vec![
+        submit(1, vec![1, 2, 3], 1),
+        submit(2, vec![4, 5], 0),
+        submit(3, vec![6, 7, 8, 9], 2),
+    ];
+    let [message]: [Frames; 1] = encode(commands).try_into().ok().expect("one message");
+    assert_eq!(message.frames.len(), 1 + 3 + 2);
+    let message = Inbound::decode(message.frames).unwrap();
+    let Body::Submit(batch) = &message.body else {
+        panic!("{:?}", message.body);
+    };
+    let read: Vec<_> = batch
+        .requests
+        .iter()
+        .map(|spec| {
+            let chain = spec.prompt_hash_chain.as_ref();
+            (
+                message.tokens(spec.prompt_token_ids.as_ref()).unwrap(),
+                chain.map(|chain| message.buffer(chain.hashes.as_ref()).unwrap().to_vec()),
+            )
+        })
+        .collect();
+    let expected = [
+        (vec![1, 2, 3], Some(hash_chain::block_hashes(&[1, 2, 3], 1))),
+        (vec![4, 5], None),
+        (
+            vec![6, 7, 8, 9],
+            Some(hash_chain::block_hashes(&[6, 7, 8, 9], 2)),
+        ),
+    ];
+    assert_eq!(read, expected);
+    assert_eq!(read[0].1.as_ref().unwrap().len(), 24);
+}
+
+#[test]
+fn a_hash_chain_counts_in_the_bytes_a_request_holds_unsent() {
+    let (commands, _queued) = mpsc::unbounded_channel();
+    let (mut session, _) = Session::new(Arc::new(Mutex::new(Routes::default())), commands);
+    session.hash_block_size = 2;
+    let prompt = vec![1, 2, 3, 4, 5];
+    let (chain, hashes) = hash_chain::prompt_hash_chain(&prompt, 2).unwrap();
+    let mut sent = spec("a");
+    sent.prompt_hash_chain = Some(chain);
+    let _stream = session.submit(spec("a"), prompt, true).unwrap();
+    assert_eq!(hashes.len(), 16);
+    let held = session.routes.lock().unsent_bytes;
+    assert_eq!(held, 4 * 5 + 16 + sent.encoded_len());
 }
 
 #[test]
@@ -902,7 +1052,7 @@ fn unsent_requests_are_bounded_and_a_dropped_unsent_request_is_not_sent() {
         .into_iter()
         .chain(session.routes.lock().take_unsent(waiting))
         .map(|command| match command {
-            Command::Submit(spec, prompt) => (spec.seq_id, prompt),
+            Command::Submit(spec, prompt, _) => (spec.seq_id, prompt),
             _ => panic!("only Submits were queued"),
         })
         .collect();
