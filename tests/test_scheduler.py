@@ -5169,3 +5169,94 @@ class TestMixedSpecDecodeReserve:
         # 16 - one reserved row of 4 = 12 for prefill, and nothing left over.
         assert batch.num_scheduled_tokens[0] == 12
         assert batch.total_tokens_num == 16
+
+
+class TestSkipDoneDecodes:
+    """Deferred output on the DP engine: a request whose in-flight token is its
+    last is not decoded again; the next forward (a dummy) lands that token."""
+
+    @staticmethod
+    def _out(req_ids, token_ids):
+        return ScheduledBatchOutput(
+            req_ids=list(req_ids),
+            token_ids=list(token_ids),
+            num_rejected=np.zeros(len(req_ids), dtype=np.int32),
+            num_bonus=np.zeros(len(req_ids), dtype=np.int32),
+            draft_token_ids=None,
+            is_deferred_out=True,
+        )
+
+    def _prefilled(self, seq_factory, max_tokens, skip=True):
+        """Prefill one request per `max_tokens` entry in one step; their sampled
+        tokens are still in flight."""
+        sched = Scheduler(
+            MockConfig(
+                kv_cache_block_size=4,
+                num_kvcache_blocks=40,
+                max_num_seqs=4,
+                max_num_batched_tokens=256,
+                max_model_len=64,
+            )
+        )
+        sched.skip_done_decodes = skip
+        seqs = [
+            seq_factory([1, 2, 3, 4, 5], sampling_params=SamplingParams(max_tokens=n))
+            for n in max_tokens
+        ]
+        for seq in seqs:
+            sched.add(seq)
+        batch, _ = sched.schedule()
+        assert batch.total_seqs_num_prefill == len(seqs)
+        sched.postprocess(list(sched.running), self._out([], []), batch=batch)
+        return sched, seqs
+
+    def test_a_request_whose_last_token_is_in_flight_is_not_decoded(self, seq_factory):
+        sched, (seq,) = self._prefilled(seq_factory, [1])
+        batch, seqs = sched.schedule()
+        assert seqs == {}
+        assert batch.total_seqs_num == 0
+        assert list(sched.running) == [seq]
+
+        # `_execute_dummy_batch`: no seqs ran, the deferred token lands.
+        finished = sched.postprocess([], self._out([seq.id], [(7,)]), batch=None)
+        assert finished == [seq]
+        assert seq.leave_reason == "max_tokens"
+        assert list(seq.completion_token_ids) == [7]
+        assert not sched.running
+
+    def test_only_the_done_request_is_left_out(self, seq_factory):
+        sched, (done, more) = self._prefilled(seq_factory, [1, 4])
+        _, seqs = sched.schedule()
+        assert list(seqs) == [more.id]
+        assert {seq.id for seq in sched.running} == {done.id, more.id}
+
+    def test_a_request_with_tokens_left_is_decoded(self, seq_factory):
+        sched, (seq,) = self._prefilled(seq_factory, [2])
+        _, seqs = sched.schedule()
+        assert list(seqs) == [seq.id]
+
+    def test_off_unless_the_engine_turns_it_on(self, seq_factory):
+        sched, (seq,) = self._prefilled(seq_factory, [1], skip=False)
+        _, seqs = sched.schedule()
+        assert list(seqs) == [seq.id]
+
+    def test_the_delayer_counts_a_done_request_as_no_decode(self, seq_factory):
+        sched, _ = self._prefilled(seq_factory, [1, 1, 4])
+        seen = []
+
+        class Recording(_LocalDelayer):
+            def should_allow_prefill(self, prefillable, pending_tokens, **kwargs):
+                seen.append(kwargs["running_decode_batch"])
+                return super().should_allow_prefill(
+                    prefillable, pending_tokens, **kwargs
+                )
+
+        sched.set_prefill_delayer(Recording())
+        sched.schedule()
+        assert seen == [1]
+
+    def test_a_done_request_completes_no_decode(self, seq_factory):
+        sched, _ = self._prefilled(seq_factory, [1])
+        assert sched._next_decode_completion_steps() is None
+        sched, _ = self._prefilled(seq_factory, [1], skip=False)
+        assert sched._next_decode_completion_steps() is not None

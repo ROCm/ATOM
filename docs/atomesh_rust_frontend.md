@@ -24,15 +24,15 @@ pydantic, the chat template, tokenizing, detokenizing, SSE. It runs on one
 event loop and one GIL (`frontend_workers.py` exists because of it). Moving
 that work to Rust removes the bulk of the frontend's cost while keeping
 everything below the frontend -- DP routing, back-pressure, the schedulers --
-as it is. What a request carries to it that the bridge does not pass yet (P/D
-transfers, grammars) is refused, not dropped (see Status).
+as it is. What a request carries to it that the bridge does not pass yet
+(grammars, media) is refused, not dropped (see Status).
 
 Two ways to do it were weighed:
 
 | | A: Rust -> LLMEngine / CoreManager (this page) | B: Rust -> EngineCore (`engine_v1`) |
 |---|---|---|
 | Python on the data path | one admission per request (`Sequence`, pickle), one output pass per step | none |
-| CoreManager's features (DP router, prefix_spread / share_cache, session affinity, back-pressure, PP, multi-node, metrics) | all of them, unchanged; P/D's `kv_transfer_params` and structured output are not carried yet (P2, P4) | re-implemented in Rust, or refused |
+| CoreManager's features (DP router, prefix_spread / share_cache, session affinity, back-pressure, PP, multi-node, metrics) | all of them, unchanged, P/D's `kv_transfer_params` included; structured output is not carried yet (P2) | re-implemented in Rust, or refused |
 | Python changes | a ~200-line adapter | the Core / CoreManager protocol (pickle -> `engine_v1`) |
 | Effect on the OpenAI server | none | it shares the new protocol |
 | Ceiling | the frontend-workers hub's: Python admission and output threads | the EngineCores' |
@@ -47,12 +47,12 @@ the bottleneck.
 ```
  client ─HTTP─► mesh ingress ─► AtomBridgeRouter
                                   │ prepare (template, tokenize)         Rust
-                                  │ BridgeDispatcher.dispatch ───────────────────────┐
-                                  │                                                  │ spawn_blocking
-                                  │                                                  ▼ + GIL
-                                  │                        TokenBridge.submit(key, token_ids, params)
-                                  │                          io_processor.preprocess_fanout(token_ids)
-                                  │                          CoreManager.add_request ──► EngineCores
+                                  │ BridgeDispatcher.dispatch (prompt hash chain) ───┐
+                                  │                                                  │ submit thread
+                                  │                                                  ▼ + GIL, per batch
+                                  │                        TokenBridge.submit_batch([(key, token_ids, params, hashes)])
+                                  │                          io_processor.preprocess_fanout, each request
+                                  │                          CoreManager.add_request, once ──► EngineCores
                                   │                                                         │
                                   │                        per-seq callback: buffer (key, tokens, ...)
                                   │                        _flush_stream_batch_fn: StepSink.push(step)
@@ -61,12 +61,24 @@ the bottleneck.
 ```
 
 * **Keys, not sequence ids.** Rust registers a request under a key before it
-  calls `submit`; Python tags every output with that key. No output can arrive
+  submits it; Python tags every output with that key. No output can arrive
   for a request Rust does not know yet, and Python's sequence ids never cross.
 * **One push per step.** A sequence's callback only appends to a thread-local
   buffer; CoreManager's `_flush_stream_batch_fn` hook pushes the whole step in
   one PyO3 call, as the frontend-workers hub does. Each output thread (one per
   DP rank) flushes its own buffer.
+* **Little under the GIL.** Everything Python does per request runs under the
+  process's one GIL, so that time per request is the frontend's ceiling at
+  high concurrency. One submit thread hands Python whatever has queued (up to
+  32 requests) in one `submit_batch`, which admits each and adds them all in
+  one `add_request`: a blocking thread per request spent much of the GIL
+  handing it from thread to thread. The prompt goes as its native-endian
+  32-bit ints in one `bytes`, read into the `array("i")` a `Sequence` keeps
+  (a `list` is a Python int per token, built and unboxed again), and with its
+  prefix-cache hash chain, which Rust hashes off the GIL
+  (`prompt_block_hashes`, `prefix_hash.chained_block_hashes`' chain).
+  A request CoreManager refuses (`ValueError`, before anything is sent) is
+  added again on its own, so only it fails.
 * **Abort on drop.** `Admission` stops a request whose client went away,
   whichever side of the submit that happens on: dropped after the submit, it
   calls `TokenBridge.abort`; dropped while the submit is still running, the
@@ -126,7 +138,7 @@ the bottleneck.
 
 | Where | What |
 |---|---|
-| `atom/entrypoints/atomesh/token_bridge.py` | `TokenBridge`: `submit`, `abort`, `is_healthy`, the step flush; `ChatFormat` (the encoder's output cap, the tool-call format and its grammar check) |
+| `atom/entrypoints/atomesh/token_bridge.py` | `TokenBridge`: `submit_batch`, `abort`, `is_healthy`, the step flush; `ChatFormat` (the encoder's output cap, the tool-call format and its grammar check) |
 | `atom/mesh/src/routers/prepare/chat_render.rs` | `render_chat`: every chat's prompt and token ids; `ChatControls` (DeepSeek-V3.2, V4, V4.1, Kimi-K3 / K3.1) |
 | `atom/entrypoints/atomesh/server.py` | builds the bridge, picks the router's parsers, hands both to `launch_mesh` |
 | `atom/mesh/src/routers/atom_bridge/mod.rs` | `AtomBridgeRouter` (`RouterTrait`), `AtomBridgeRuntime`, the one-engine planner |
@@ -152,6 +164,28 @@ mesh's gRPC routing already runs.
   server ignores them.
 * `data_parallel_rank` in the body, `--default-chat-template-kwargs` under a
   request's `chat_template_kwargs`.
+* A P/D leg behind the Atomesh router (`--pd-disaggregation --backend atom`),
+  on `/v1/chat/completions` and `/v1/completions`, legacy and chunked, as the
+  OpenAI server serves it: `kv_transfer_params` reach `preprocess_fanout`
+  (refused as `_validate_kv_transfer_params` refuses them, from
+  `openai/pd_handoff.py`, which both frontends call); a decode submits the
+  prompt its prefill ran in place of its own render, and its reply's
+  channel is the opener those ids end on (`prompt_ids_opener`, as
+  `prompt_tokens_start_in_reasoning` reads it): the ids sent top-level (`prompt_token_ids`, a chat's
+  `prompt_token_ids_b64` under `ATOM_PROMPT_IDS_B64`, as the router's
+  concurrent and chunked relays send them) or in
+  `kv_transfer_params.prompt_token_ids`, resolved as
+  `resolve_prompt_token_ids` resolves them (two forms that disagree are a
+  400; any request may send them, P/D or not); a prefill's response
+  carries its `kv_transfer_params_output` as `kv_transfer_params`, and with
+  `return_token_ids` its `prompt_token_ids`; `/kv_transfer_info` and
+  `/server_info` answer the router's registration and dp-aware discovery.
+  A P/D leg with `n > 1` (sampled; greedy collapses it to 1) is refused: each
+  sibling would hold a transfer of its own and the response names one
+  handoff (the OpenAI server answers it with one, leaving the others' KV
+  waiting). A prefill leg is served without streaming (the router never streams one),
+  and `/generate` takes no P/D request: its response, a list, has no place
+  for the handoff.
 * DP session affinity: with `ATOM_DP_SESSION_AFFINITY`, the session and its
   parent come from the headers the OpenAI server reads
   (`x-dynamo-session-id` / `x-session-id` / `x-correlation-id`,
@@ -174,8 +208,7 @@ mesh's gRPC routing already runs.
 
 Refused with a 400 until they are built: image, video or audio content
 (the engine is handed token ids only, so it would be dropped silently),
-P/D requests (`kv_transfer_params`, or `/generate`'s bootstrap fields: served
-plainly, the peer would wait for a transfer that never comes), a chat whose
+P/D over `/generate` (`kv_transfer_params`, or its bootstrap fields), a chat whose
 tool calls the OpenAI server would hold to their schemas (Kimi-K3's
 tool-call grammar, with `ATOM_TOOL_CALL_GRAMMAR` and the structured-output
 backend; unconstrained, K3 can copy an empty call out of its history),
@@ -201,11 +234,12 @@ Kimi-K3 and DeepSeek-V4-Flash, and on DeepSeek-V3.2 but for a system message's
 tools, since rendered as the checkpoint's encoder renders them (below). These models still need
 a GPU run: V4.1 on gfx942 needs the FP4PTPC checkpoint.
 
-Tests: `tests/entrypoints/test_token_bridge.py` (admission, submit, the
-per-step push, abort, a lost step, the rendered prompt's encoding, session
+Tests: `tests/entrypoints/test_token_bridge.py` (admission, batched submits
+and a refusal failing alone, the per-step push, abort, a lost step, the rendered prompt's encoding, session
 affinity, the K3 tool-call refusal); `events.rs` (a request's steps as its
 `TokenChunk` stream, siblings in index order, the abort on either side of the
-submit, the finish-reason mapping); `reasoning/kimi_k3.rs` (the K3 channels);
+submit, the finish-reason mapping); `py_bridge.rs` (the prompt hash chain is
+Python's); `reasoning/kimi_k3.rs` (the K3 channels);
 `render/chat_aggregator.rs` (`split_reasoning`); the rest end to end on a GPU.
 
 ### Not yet
@@ -213,9 +247,9 @@ submit, the finish-reason mapping); `reasoning/kimi_k3.rs` (the K3 channels);
 | Phase | Work |
 |---|---|
 | P1 | `/health` and `/metrics` with the engine's state and series (`get_metrics_statistics`, same metric names); `/start_profile`, `/stop_profile`, `/debug/mtp_stats`, `/debug/cache_stats` through the bridge; wait for the tokenizer before reporting ready; `ttft_s` / `tpot_s` / `latency_s` in a completion's `usage` (its render is the generate one, re-wrapped); ATOM's reasoning controls as `_chat_completions` resolves them (`thinking`, `reasoning_effort`) |
-| P2 | logprobs and streaming `n > 1` (the streamed chat render writes one choice); structured output (`json_schema` to `SamplingParams`), and with it Kimi-K3's tool-call grammar (`configure_tool_call_grammar` -> `SamplingParams.structured_tool_format`), refused until then; OpenAI error bodies as the OpenAI server writes them; batching submits (one GIL entry for many requests) if admission shows up in profiles |
+| P2 | logprobs and streaming `n > 1` (the streamed chat render writes one choice); structured output (`json_schema` to `SamplingParams`), and with it Kimi-K3's tool-call grammar (`configure_tool_call_grammar` -> `SamplingParams.structured_tool_format`), refused until then; OpenAI error bodies as the OpenAI server writes them |
 | P3 | `/v1/messages` (Anthropic), `/v1/responses` checked against the OpenAI server, FIM and prefix completion |
-| P4 | multimodal (images to `preprocess_fanout(multimodal_data=...)`), `kv_transfer_params` for P/D (refused until then) |
+| P4 | multimodal (images to `preprocess_fanout(multimodal_data=...)`), and its P/D handoff (`cache_seed`, `mrope_position_delta`); a decode that skips its render where it is handed its prefill's ids |
 
 Each model served this way is checked against the OpenAI server: the prompt
 tokens (`atom/mesh/scripts/atom_token_parity.py`, #3596), the SSE and JSON of
@@ -228,8 +262,8 @@ every endpoint, GSM8K, and a concurrency sweep.
   ones; a model whose template or parser differs between the two can render
   or parse differently.
 * Streaming with `n > 1` is refused; the Python service streamed it.
-* P/D requests are refused (P4): neither frontend carried `kv_transfer_params`;
-  the Python service served them as plain requests.
+* P/D legs are served as the OpenAI server serves them; the Python service
+  served them as plain requests.
 * With `ATOM_TOOL_CALL_GRAMMAR`, a Kimi-K3 chat with tools is refused (P2):
   the OpenAI server holds its calls to their schemas, the Python service did
   not.

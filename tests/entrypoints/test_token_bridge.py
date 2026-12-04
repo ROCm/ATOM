@@ -5,6 +5,8 @@
 OpenAI server's, a request's sequences through CoreManager, its outputs back
 to Rust once per step, and abort."""
 
+import array
+import json
 import threading
 import types
 
@@ -18,6 +20,7 @@ from atom.entrypoints.openai.protocol import (
     DEFAULT_TOP_K,
     DEFAULT_TOP_P,
 )
+from atom.model_engine.prefix_block_hashes import PrefixBlockHashes
 from atom.model_engine.request import RequestOutput
 
 
@@ -35,8 +38,11 @@ class _Seq:
 class _Engine:
     """`preprocess_fanout` and CoreManager as TokenBridge reaches them."""
 
-    def __init__(self, fail_add=False):
+    def __init__(self, fail_add=False, refuse=None):
         self.added, self.aborted, self.fail_add = [], [], fail_add
+        # A seq CoreManager refuses (a DP rank out of range, a grammar): it
+        # refuses the whole call, before anything is sent.
+        self.refuse = refuse
         self.io_processor = types.SimpleNamespace(
             requests={},
             preprocess_fanout=self._fanout,
@@ -66,6 +72,8 @@ class _Engine:
     def _add(self, seqs):
         if self.fail_add:
             raise RuntimeError("engine gone")
+        if self.refuse is not None and any(map(self.refuse, seqs)):
+            raise ValueError("Invalid data_parallel_rank")
         self.added.append(seqs)
 
 
@@ -178,6 +186,79 @@ def test_submit_hands_the_siblings_to_core_manager_with_the_routing_fields():
     assert bridge.engine.kwargs["data_parallel_rank"] == 1
 
 
+def test_rusts_packed_token_ids_reach_preprocess_as_a_sequences_array():
+    """Rust passes the prompt as its native-endian 32-bit ints in one bytes
+    (`py_bridge.rs`); preprocessing gets the `array("i")` a Sequence keeps."""
+    bridge = _bridge()
+    ids = [1, 151645, 2**31 - 1]
+    assert bridge.submit(7, array.array("i", ids).tobytes(), {}) == 1
+    prompt = bridge.engine.prompt
+    assert isinstance(prompt, array.array) and prompt.typecode == "i"
+    assert list(prompt) == ids
+
+
+def test_rusts_prompt_hash_chain_reaches_preprocess_with_the_prompt():
+    """Rust hashes the prompt's chain off the GIL (`prompt_block_hashes`);
+    preprocessing gets it as a tokenizer-cached prompt's, to ship as is."""
+    bridge = _bridge()
+    bridge.prompt_hash_block_size = 16
+    ids = array.array("i", range(40))
+    hashes = bytes(range(16))
+    (siblings,) = bridge.submit_batch([(7, ids.tobytes(), {}, hashes)])
+    assert siblings == 1
+    prompt = bridge.engine.prompt
+    assert list(prompt.token_ids) == list(ids)
+    assert prompt.block_hashes == PrefixBlockHashes(16, -1, 40, hashes)
+
+
+def test_a_batch_reaches_core_manager_in_one_add_and_a_refusal_fails_alone():
+    bridge = _bridge(max_model_len=4)
+    results = bridge.submit_batch(
+        [(7, [1, 2], {}, None), (8, [1, 2, 3, 4], {}, None), (9, [3], {}, None)]
+    )
+    assert results[0] == 1 and results[2] == 1
+    assert isinstance(results[1], ValueError)
+    (seqs,) = bridge.engine.added
+    assert [bridge._seq_ids[7], bridge._seq_ids[9]] == [[s.id] for s in seqs]
+    assert 8 not in bridge._seq_ids
+
+
+def test_a_request_core_manager_refuses_in_a_batch_fails_alone():
+    """A refusal refuses the whole `add_request` before anything is sent: the
+    requests go again one by one."""
+    bridge = _bridge(_Engine(refuse=lambda seq: seq.num_prompt_tokens == 3))
+    results = bridge.submit_batch(
+        [(7, [1, 2], {}, None), (8, [1, 2, 3], {}, None), (9, [4], {}, None)]
+    )
+    assert results[0] == 1 and results[2] == 1
+    assert isinstance(results[1], ValueError)
+    assert [[s.num_prompt_tokens for s in seqs] for seqs in bridge.engine.added] == [
+        [2],
+        [1],
+    ]
+    assert sorted(bridge._seq_ids) == [7, 9]
+    assert len(bridge.engine.io_processor.requests) == 2
+
+
+def test_a_batch_core_manager_cannot_take_fails_every_request():
+    """A failure other than a refusal may come after some ranks were sent
+    their requests: every request fails, and every one is aborted, so none
+    that reached an engine keeps generating for a client told it failed."""
+    bridge = _bridge(_Engine(fail_add=True))
+    results = bridge.submit_batch([(7, [1, 2], {}, None), (8, [3], {}, None)])
+    assert all(isinstance(r, RuntimeError) for r in results)
+    assert bridge._seq_ids == {} and bridge.engine.io_processor.requests == {}
+    assert len(bridge.engine.aborted) == 2
+
+
+def test_a_refused_request_is_aborted_too_and_the_rest_are_not():
+    bridge = _bridge(_Engine(refuse=lambda seq: seq.num_prompt_tokens == 3))
+    bridge.submit_batch([(7, [1, 2], {}, None), (8, [1, 2, 3], {}, None)])
+    (refused,) = bridge.engine.aborted
+    assert refused not in [seq.id for seqs in bridge.engine.added for seq in seqs]
+    assert sorted(bridge._seq_ids) == [7]
+
+
 @pytest.mark.parametrize("affinity", ["1", "0"])
 def test_session_ids_reach_preprocess_only_with_session_affinity(monkeypatch, affinity):
     """The router reads the session headers (`x-session-id`, ...); as on the
@@ -199,7 +280,7 @@ def test_a_steps_outputs_reach_rust_in_one_push_and_a_finish_cleans_up():
     assert bridge.sink.pushes == []  # buffered until the step's flush
     bridge.engine.core_mgr._flush_stream_batch_fn()
     assert bridge.sink.pushes == [
-        [(7, 0, [11], False, None, 0), (7, 1, [21], True, "eos", 3)]
+        [(7, 0, [11], False, None, 0, None), (7, 1, [21], True, "eos", 3, None)]
     ]
     assert bridge._seq_ids[7] == [a.id]
     assert b.id not in bridge.engine.io_processor.requests
@@ -250,6 +331,70 @@ def test_a_submit_admission_refuses_never_reaches_core_manager():
         bridge.submit(7, [1, 2, 3, 4], {})
     assert bridge.engine.added == [] and bridge._seq_ids == {}
     assert bridge.engine.io_processor.requests == {}
+
+
+# ── P/D ───────────────────────────────────────────────────────────────────
+
+
+def test_a_pd_leg_reaches_the_engine_and_a_prefill_hands_its_kv_back():
+    bridge = _bridge()
+    sent = {"do_remote_decode": True, "transfer_id": "x"}
+    bridge.submit(7, [1, 2], {"kv_transfer_params": json.dumps(sent)})
+    assert bridge.engine.kwargs["kv_transfer_params"] == sent
+    (seq,) = bridge.engine.added[0]
+    handoff = {"remote_host": "10.0.0.1", "dp_rank": 1}
+    for finished in (False, True):
+        out = _output(seq, [9], finished=finished, reason="max_tokens")
+        out.kv_transfer_params_output = handoff
+        seq.callback(out)
+    bridge._flush()
+    (step,) = bridge.sink.pushes
+    assert [o[6] for o in step] == [None, json.dumps(handoff)]
+
+
+def test_a_chunked_receive_this_decode_cannot_take_never_reaches_the_engine():
+    """As `_validate_chunked_receive`: refused (400) before it is enqueued,
+    so the router cancels the prefill waiting on it."""
+    bridge = _bridge()
+    bridge.engine.config = types.SimpleNamespace(
+        tensor_parallel_size=2, pipeline_parallel_size=1
+    )
+    sent = {"chunked_transfer": True, "do_remote_prefill": True, "remote_tp_size": 4}
+    with pytest.raises(ValueError, match="D TP a multiple of positive P TP"):
+        bridge.submit(7, [1, 2], {"kv_transfer_params": json.dumps(sent)})
+    assert bridge.engine.added == [] and bridge._seq_ids == {}
+
+
+def test_a_pd_leg_with_siblings_is_refused_before_preprocessing():
+    """Each sampled sibling would hold a transfer of its own while the
+    response names one handoff; greedy sampling's n collapses to 1 first."""
+    bridge = _bridge()
+    leg = json.dumps({"do_remote_decode": True})
+    with pytest.raises(ValueError, match="n > 1 on a P/D leg"):
+        bridge.submit(
+            7, [1, 2], {"kv_transfer_params": leg, "n": 2, "temperature": 0.5}
+        )
+    assert bridge.engine.io_processor.requests == {} and bridge.engine.added == []
+    greedy = {"kv_transfer_params": leg, "n": 2, "temperature": 0}
+    assert bridge.submit(8, [1, 2], greedy) == 1
+
+
+def test_early_handoff_is_neither_offered_nor_served():
+    """The OpenAI server's NDJSON prefill answer is not written here: a
+    prefill's /kv_transfer_info does not offer it, and a leg asking for it
+    is refused before it is enqueued (as gRPC's `EARLY_HANDOFF`)."""
+    bridge = _bridge()
+    bridge.engine.config = types.SimpleNamespace(
+        kv_transfer_config={"kv_connector": "mooncake", "kv_role": "kv_producer"},
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        parallel_config=types.SimpleNamespace(data_parallel_size=1),
+    )
+    assert "early_handoff" not in json.loads(bridge.kv_transfer_info())
+    sent = {"do_remote_decode": True, "early_handoff": True}
+    with pytest.raises(ValueError, match="early_handoff"):
+        bridge.submit(7, [1, 2], {"kv_transfer_params": json.dumps(sent)})
+    assert bridge.engine.added == [] and bridge._seq_ids == {}
 
 
 # ── the prompt ────────────────────────────────────────────────────────────

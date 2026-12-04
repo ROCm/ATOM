@@ -40,6 +40,31 @@ const ENCODER_KWARGS: [&str; 6] = [
 /// Kimi-K3's channel openers (`kimi_k3_tokens.py`).
 const K3_OPENERS: [&str; 2] = ["<|open|>think<|sep|>", "<|open|>response<|sep|>"];
 
+/// Every opener a prompt can end on, whichever renders it: `<think>` and
+/// Kimi-K3's channels (the Python server's `_REASONING_OPEN_MARKERS`).
+const PROMPT_OPENERS: [&str; 3] = [THINK_OPEN, K3_OPENERS[0], K3_OPENERS[1]];
+
+/// The opener `text` (trailing whitespace aside) ends on, of any model's
+/// (`prompt_starts_in_reasoning`).
+fn opener_of_text(text: &str) -> Option<String> {
+    let tail = text.trim_end();
+    PROMPT_OPENERS
+        .iter()
+        .find(|o| tail.ends_with(*o))
+        .map(|o| o.to_string())
+}
+
+/// The opener a prompt sent as token ids ends on, as
+/// `prompt_tokens_start_in_reasoning` reads it: its last tokens decoded, as
+/// many as the longest opener has characters (a token never decodes to
+/// fewer than one). A request whose ids replace its render takes its reply's
+/// channel from these, not from the render.
+pub(crate) fn prompt_ids_opener(ids: &[u32], tokenizer: &dyn Tokenizer) -> Option<String> {
+    let longest = PROMPT_OPENERS.iter().map(|o| o.chars().count()).max()?;
+    let tail = &ids[ids.len().saturating_sub(longest)..];
+    opener_of_text(&tokenizer.decode(tail, false).ok()?)
+}
+
 /// A model whose chats ATOM renders with an encoder of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChatControls {
@@ -790,5 +815,20 @@ mod tests {
         let body = sent_chat_body(&sent, Some("m"), &app).unwrap().unwrap();
         assert!(prompt(Some(&body)).ends_with("<｜Assistant｜></think>"));
         assert!(prompt(None).ends_with("<｜Assistant｜><think>"));
+    }
+
+    #[test]
+    fn a_prompt_sent_as_ids_names_the_opener_its_tail_ends_on() {
+        for (text, opener) in [
+            ("<|im_start|>assistant\n<think>\n", Some(THINK_OPEN)),
+            ("x<|open|>think<|sep|>", Some(K3_OPENERS[0])),
+            ("x<|open|>response<|sep|>", Some(K3_OPENERS[1])),
+            ("<|im_start|>assistant\n", None),
+        ] {
+            assert_eq!(opener_of_text(text).as_deref(), opener, "{text}");
+        }
+        let tokenizer = crate::tokenizer::MockTokenizer::new();
+        assert_eq!(prompt_ids_opener(&[1, 5, 2], &tokenizer), None);
+        assert_eq!(prompt_ids_opener(&[], &tokenizer), None);
     }
 }

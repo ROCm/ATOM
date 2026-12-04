@@ -1091,6 +1091,10 @@ class Scheduler:
         # them until the head releases the id after postprocess, so a seq is
         # never decoded against a token not yet appended.
         self._pp_inflight_token_block: set[int] = set()
+        # Set by the DP engine, whose idle step (a dummy forward) lands deferred
+        # output: decode then skips a seq whose in-flight token is its last.
+        # Elsewhere an empty batch runs no forward, and nothing would fetch it.
+        self.skip_done_decodes: bool = False
         # Seqs whose last chunk ended on a state-checkpoint rung not yet filed,
         # by that chunk's end; prefill skips them. Under PP the next chunk would
         # otherwise overwrite the state slot before it is filed under the rung's
@@ -2025,14 +2029,37 @@ class Scheduler:
                 break  # all partials summed; skip the rest of the decode tail
         return total
 
+    def _skips_done_decodes(self) -> bool:
+        """Whether decode skips a seq whose in-flight token is its last
+        (`skip_done_decodes`, deferred output, no drafts)."""
+        return self.skip_done_decodes and self.is_deferred_out and not self.use_spec
+
+    @staticmethod
+    def _last_token_in_flight(seq: Sequence) -> bool:
+        """Whether `seq`'s in-flight token reaches its max_tokens: it is done
+        once that token lands."""
+        return (
+            seq.num_placeholder_tokens > 0
+            and seq.num_tokens - seq.num_prompt_tokens >= seq.max_tokens
+        )
+
+    def _num_done_in_flight(self) -> int:
+        """Running seqs decode skips (`_last_token_in_flight`)."""
+        if not self._skips_done_decodes():
+            return 0
+        return sum(1 for seq in self.running if self._last_token_in_flight(seq))
+
     def _next_decode_completion_steps(self) -> int | None:
         """Decode steps until the first running decode reaches max_tokens if
         every step accepts all its draft tokens; None without decode. EOS can
         come sooner, rejected drafts make it later. Only an engine that
         verifies drafts (`use_spec`) gains more than a token a step."""
         fewest = None
+        skip_done = self._skips_done_decodes()
         for seq in self.running:
             if seq.is_partial_prefill:
+                continue
+            if skip_done and self._last_token_in_flight(seq):
                 continue
             left = seq.max_tokens - seq.num_completion_tokens
             if fewest is None or left < fewest:
@@ -2736,7 +2763,10 @@ class Scheduler:
             # pending = fresh waiting new-tokens + resumable partials' remaining,
             # capped at this tick's prefill budget: the accumulation signal.
             running_decode_batch = max(
-                0, len(self.running) - self._partial_prefill_count
+                0,
+                len(self.running)
+                - self._partial_prefill_count
+                - self._num_done_in_flight(),
             )
             protects_decode = self.prefill_delayer.protects_decode(running_decode_batch)
             found = None
@@ -2778,7 +2808,8 @@ class Scheduler:
                 pending_tokens=pending_tokens,
                 # decode-only: self.running also holds mid-chunked-prefill seqs,
                 # which are NOT decode load — counting them would defeat the
-                # coalescer's "no decode → fire" fast path.
+                # coalescer's "no decode → fire" fast path. So are seqs whose
+                # in-flight token is their last, which decode skips.
                 running_decode_batch=running_decode_batch,
                 kv_usage=0.0 if protects_decode else self._kv_usage(),
                 has_partial=self._partial_prefill_count > 0,
@@ -3481,6 +3512,11 @@ class Scheduler:
         # they are reconsidered once the head releases them post-postprocess.
         skipped_pp_inflight: list[Sequence] = []
         _pp_block = self._pp_inflight_token_block
+        # Deferred output: a seq whose in-flight token reaches max_tokens is
+        # done, and its decode would only sample a token past the cap. Its
+        # token lands with the next forward (a DP dummy if nothing else runs).
+        skipped_done: list[Sequence] = []
+        skip_done = self._skips_done_decodes()
         while self.running and num_seqs_decode < max_decode_seqs:
             if num_decode_tokens + tokens_per_decode_seq > self.max_num_batched_tokens:
                 break
@@ -3490,6 +3526,9 @@ class Scheduler:
                 continue
             if _pp_block and seq.id in _pp_block:
                 skipped_pp_inflight.append(seq)
+                continue
+            if skip_done and self._last_token_in_flight(seq):
+                skipped_done.append(seq)
                 continue
             blocked_by_pinned_save = False
             preempted_current = False
@@ -3558,6 +3597,8 @@ class Scheduler:
             self.running.extend(skipped_partial_prefills)
         if skipped_pp_inflight:
             self.running.extend(skipped_pp_inflight)
+        if skipped_done:
+            self.running.extend(skipped_done)
 
         if mixed_order:
             retained = {seq.id for seq in self.running}

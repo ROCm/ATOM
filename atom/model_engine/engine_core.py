@@ -1170,6 +1170,9 @@ class DPEngineCoreProc(EngineCore):
         # self.dp_group = config.parallel_config.stateless_init_dp_group()
         super().__init__(config, input_address, output_address)
         self._shutting_down = False
+        if self.scheduler is not None:
+            # An idle step runs `_execute_dummy_batch`, which lands deferred output.
+            self.scheduler.skip_done_decodes = envs.ATOM_DP_SKIP_DONE_DECODES
 
         self._init_prefill_delayer(config, self.dp_group)
         # `share_cache` routing reads each rank's own prefill backlog.

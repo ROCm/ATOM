@@ -50,17 +50,13 @@ from transformers import AutoProcessor, AutoTokenizer
 
 from atom import SamplingParams
 from atom.entrypoints.chat_utils import has_multimodal_content, parse_chat_messages
-from atom.kv_transfer.disaggregation.chunked_prefill import chunked_topology_supported
 from atom.kv_transfer.disaggregation.mooncake.early_answer import (
     EarlyAnswerListener,
     early_answer_address,
 )
-from atom.kv_transfer.disaggregation.mooncake.endpoint import (
-    DEFAULT_HANDSHAKE_PORT,
-    producer_endpoint,
-)
+from atom.kv_transfer.disaggregation.mooncake.endpoint import DEFAULT_HANDSHAKE_PORT
 from atom.model_engine.arg_utils import EngineArgs
-from atom.model_engine.llm_engine import InputOutputProcessor, load_tokenizer
+from atom.model_engine.llm_engine import load_tokenizer
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.segment_tokenizer import PrefixEncoding
 from atom.model_engine.sequence import leaves_media_on_prefill, new_token_ids
@@ -109,6 +105,14 @@ from .fim import FimFormat, resolve_fim_format
 from .images import check_chat_images, load_chat_images
 from .logprobs import LogprobCollector, TokenBytes
 from .metrics_setup import create_metrics_exporter
+from .pd_handoff import (
+    chunked_receive_refusal,
+    is_chunked_receive,
+    mooncake_connector,
+    mooncake_producer_endpoint,
+)
+from .pd_handoff import kv_transfer_info as pd_kv_transfer_info
+from .pd_handoff import server_info as pd_server_info
 from .prefix_completion import continue_prompt, take_assistant_prefix
 from .protocol import (
     DEFAULT_TEMPERATURE,
@@ -1061,37 +1065,10 @@ class _TokenTiming:
 # load for the whole prefill and sees a P failure after the early answer.
 EARLY_HANDOFF_HEADER = "x-atom-pd-early-handoff"
 EARLY_HANDOFF_DONE_KEY = "atom_pd_prefill_done"
-# Wire version of `early_handoff` / `chunked_receive`.
-EARLY_HANDOFF_VERSION = 1
 _early_handoff_endpoint_cache: list[dict[str, Any] | None] = []
 _early_answer_listener: list[EarlyAnswerListener] = []
 # The token-queue item `_early_answers` posts when P schedules the request.
 _EARLY_SCHEDULED = "pd_early_scheduled"
-
-
-def _mooncake_connector(cfg, role: str) -> dict[str, Any] | None:
-    """This server's Mooncake connector config of `role`, or None."""
-    from atom.kv_transfer.disaggregation.pd_producer import iter_connector_configs
-
-    for sub, _ in iter_connector_configs(cfg.kv_transfer_config or {}):
-        if (
-            sub.get("kv_connector") == "mooncake"
-            and sub.get("kv_role", "kv_producer") == role
-        ):
-            return sub
-    return None
-
-
-def _mooncake_producer_endpoint(cfg, sub: dict[str, Any]) -> dict[str, Any]:
-    from atom.utils.network import get_ip
-
-    return producer_endpoint(
-        host=get_ip(),
-        handshake_port=sub.get("handshake_port", DEFAULT_HANDSHAKE_PORT),
-        pp_size=cfg.pipeline_parallel_size,
-        block_size=cfg.kv_cache_block_size,
-        dcp_size=cfg.decode_context_parallel_size,
-    )
 
 
 def _early_handoff_endpoint() -> dict[str, Any] | None:
@@ -1107,9 +1084,9 @@ def _early_handoff_endpoint() -> dict[str, Any] | None:
         and engine.core_mgr.reports_dp_rank
         and not cfg.parallel_config.is_multinode_dp
     ):
-        sub = _mooncake_connector(cfg, "kv_producer")
+        sub = mooncake_connector(cfg, "kv_producer")
         if sub is not None:
-            endpoint = _mooncake_producer_endpoint(cfg, sub)
+            endpoint = mooncake_producer_endpoint(cfg, sub)
             endpoint["tp_size"] = cfg.tensor_parallel_size
     _early_handoff_endpoint_cache.append(endpoint)
     return endpoint
@@ -1119,50 +1096,13 @@ def _early_answers() -> EarlyAnswerListener:
     """Where P's scheduler connectors say an early request was scheduled;
     bound on first use (an early request implies `_early_handoff_endpoint`)."""
     if not _early_answer_listener:
-        sub = _mooncake_connector(engine.config, "kv_producer")
+        sub = mooncake_connector(engine.config, "kv_producer")
         _early_answer_listener.append(
             EarlyAnswerListener(
                 early_answer_address(sub.get("handshake_port", DEFAULT_HANDSHAKE_PORT))
             )
         )
     return _early_answer_listener[0]
-
-
-def chunked_receive_capability(cfg) -> dict[str, Any]:
-    """What this server declares it can receive as a chunked-transfer D.
-
-    `accepts` covers the constraints that depend on D alone; the router adds
-    the one that depends on the pair (D TP a multiple of P TP). Only the DCP
-    clause is shared with the receive's own refusal
-    (`_per_request_state_under_dcp`, in `_validate_chunked_receive`); the PP
-    rule is checked there in `chunked_topology_supported`'s form and the TP
-    rule is restated in the router (`atom.rs`), so those are kept alike by
-    hand.
-    """
-    reason = None
-    if _mooncake_connector(cfg, "kv_consumer") is None:
-        reason = "no Mooncake consumer connector"
-    elif cfg.pipeline_parallel_size != 1:
-        reason = "chunked P/D requires D PP=1"
-    elif _per_request_state_under_dcp(cfg):
-        reason = "chunked P/D does not send per-request state to a DCP decode"
-    return {
-        "version": EARLY_HANDOFF_VERSION,
-        "accepts": reason is None,
-        "tp_size": cfg.tensor_parallel_size,
-        "pp_size": cfg.pipeline_parallel_size,
-        "dcp_size": cfg.decode_context_parallel_size,
-        "reason": reason,
-    }
-
-
-def _per_request_state_under_dcp(cfg) -> bool:
-    # Not checkable at startup on P: P learns D's DCP only from a request.
-    return (
-        cfg.decode_context_parallel_size > 1
-        and cfg.hf_config.model_type
-        in InputOutputProcessor._per_req_cache_model_types()
-    )
 
 
 def _early_handoff_params(
@@ -1749,27 +1689,11 @@ def _validate_chunked_receive(params: dict[str, Any] | None) -> None:
     The router cancels the waiting P request on this HTTP error. A worker-only
     receive failure would let D recover locally while P waits for ready forever.
     """
-    if not params or not (
-        params.get("chunked_transfer") and params.get("do_remote_prefill")
-    ):
+    if not is_chunked_receive(params):
         return
-    cfg = engine.config
-    if not chunked_topology_supported(
-        params.get("remote_tp_size", 1),
-        cfg.tensor_parallel_size,
-        cfg.pipeline_parallel_size,
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail="Chunked P/D requires D PP=1 and D TP a multiple of positive P TP",
-        )
-    # D declares this clause in /kv_transfer_info through the same predicate
-    # (`chunked_receive_capability`), so a negotiating router never sends it.
-    if _per_request_state_under_dcp(cfg):
-        raise HTTPException(
-            status_code=400,
-            detail="Chunked P/D does not send per-request state to a DCP decode",
-        )
+    refusal = chunked_receive_refusal(params, engine.config)
+    if refusal is not None:
+        raise HTTPException(status_code=400, detail=refusal)
 
 
 def _validate_kv_transfer_params(params: dict[str, Any] | None) -> None:
@@ -4312,29 +4236,6 @@ async def get_gc_census(top: int = 30, types_per_owner: int = 2):
         ) from e
 
 
-def _resolve_kv_transfer_role(kv_cfg: dict) -> tuple[str | None, int]:
-    kv_role = kv_cfg.get("kv_role")
-    handshake_port = kv_cfg.get("handshake_port", DEFAULT_HANDSHAKE_PORT)
-    if kv_role is not None or kv_cfg.get("kv_connector") != "multi":
-        return kv_role, handshake_port
-
-    # MultiConnector wraps the real transfer connector. Surface the producer
-    # role so a P/D proxy can recognize multi[mooncake-producer + offload] as a
-    # prefill node.
-    fallback_role = None
-    fallback_port = handshake_port
-    for sub_cfg in kv_cfg.get("connectors", []):
-        sub_role = sub_cfg.get("kv_role")
-        if sub_role is None:
-            continue
-        if fallback_role is None:
-            fallback_role = sub_role
-            fallback_port = sub_cfg.get("handshake_port", handshake_port)
-        if sub_role == "kv_producer":
-            return sub_role, sub_cfg.get("handshake_port", handshake_port)
-    return fallback_role, fallback_port
-
-
 @_engine_route("/kv_transfer_info")
 async def kv_transfer_info():
     return kv_transfer_info_body()
@@ -4343,26 +4244,9 @@ async def kv_transfer_info():
 def kv_transfer_info_body() -> dict:
     """/kv_transfer_info's body, which gRPC's GetServerInfo carries without
     `early_handoff` (`EARLY_HANDOFF`: not served over gRPC)."""
-    cfg = engine.config
-    kv_cfg = cfg.kv_transfer_config or {}
-    kv_role, handshake_port = _resolve_kv_transfer_role(kv_cfg)
-    info = {
-        "tp_size": cfg.tensor_parallel_size,
-        "dp_size": cfg.parallel_config.data_parallel_size,
-        "kv_role": kv_role,
-        "handshake_port": handshake_port,
-    }
-    producer = _mooncake_connector(cfg, "kv_producer")
-    if producer is not None and producer.get("enable_chunked_transfer", False):
-        # Router-chunked mode: the router dispatches P and D concurrently.
-        info["chunked_transfer"] = _mooncake_producer_endpoint(cfg, producer)
-    elif _early_handoff_endpoint() is not None:
-        # Router-chunked mode takes precedence; otherwise the router may ask
-        # this P for early handoff per request, for a D that can receive it.
-        info["early_handoff"] = {"version": EARLY_HANDOFF_VERSION}
-    if kv_role == "kv_consumer":
-        info["chunked_receive"] = chunked_receive_capability(cfg)
-    return info
+    return pd_kv_transfer_info(
+        engine.config, offers_early_handoff=_early_handoff_endpoint() is not None
+    )
 
 
 @_engine_route("/kv_event_sources")
@@ -4374,7 +4258,7 @@ async def kv_event_sources():
 
 @_engine_route("/server_info")
 async def server_info():
-    """Server metadata for the Atomesh router.
+    """Server metadata for the Atomesh router (`pd_handoff.server_info`).
 
     The router's dp-aware discovery reads ``dp_size`` here to expand the
     per-DP-rank worker set and enable cache-aware routing to the rank that
@@ -4385,13 +4269,7 @@ async def server_info():
 
 def server_info_body() -> dict:
     """/server_info's body, which gRPC's GetServerInfo also carries."""
-    cfg = engine.config
-    return {
-        "model_id": model_name,
-        "served_model_name": model_name,
-        "tp_size": cfg.tensor_parallel_size,
-        "dp_size": cfg.parallel_config.data_parallel_size,
-    }
+    return pd_server_info(engine.config, model_name)
 
 
 @_engine_route("/start_profile", methods=["POST"])
