@@ -1884,6 +1884,108 @@ def test_a_raising_step_votes_no_and_releases_what_it_took(
     assert len(_host_memory._PAGE_RUNS) == 0
 
 
+def _file_mapped_sources(tmp_path):
+    """A table's values and block scales (whole pages each) over shared
+    read-only mappings of files, as the checkpoint reader maps the Engram
+    tables (`weights.shared_tensor`)."""
+    import warnings
+
+    tensors = [
+        torch.randn(16, 1024).to(torch.bfloat16),
+        torch.arange(16 * 256, dtype=torch.int32).view(16, 256),
+    ]
+    out = []
+    for i, t in enumerate(tensors):
+        assert t.nbytes % mmap.PAGESIZE == 0
+        path = tmp_path / f"source{i}.bin"
+        t.reshape(-1).view(torch.uint8).numpy().tofile(path)
+        raw = np.memmap(path, dtype=np.uint8, mode="r", shape=(t.nbytes,))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            flat = torch.frombuffer(raw, dtype=torch.uint8)
+        out.append(flat.view(t.dtype).view(t.shape))
+    return out, tensors
+
+
+def test_a_shared_copy_unmaps_its_file_mapped_sources_once_filled(
+    monkeypatch, shared_cudart, tmp_path
+):
+    """Once every segment is filled (the second agreement) and before the
+    registration (the third), each checkpoint source is unmapped from this
+    process whole, its dropper closed; the copy holds the tables and the
+    source still reads back from the page cache."""
+    sources, expected = _file_mapped_sources(tmp_path)
+    share = FakeNodeShare()
+    dropped, closed = [], []
+    real = _host_memory._source_dropper
+
+    def recording(src):
+        drop = real(src)
+        assert drop is not None  # a file mapping: its pages can be dropped
+
+        def record(offset, nbytes):
+            registered = len(shared_cudart.registered)
+            dropped.append(
+                (src.data_ptr(), offset, nbytes, share.agreements, registered)
+            )
+            drop(offset, nbytes)
+
+        def close():
+            closed.append(src.data_ptr())
+            drop.close()
+
+        record.close = close
+        return record
+
+    monkeypatch.setattr(_host_memory, "_source_dropper", recording)
+    assert all(torch.equal(s, t) for s, t in zip(sources, expected, strict=True))
+    assert all(_resident_pages(s) > 0 for s in sources)
+    views = _host_memory.pin_rows(sources, share=share)
+    assert views is not None and share.agreements == 3
+    assert dropped == [(s.data_ptr(), 0, s.nbytes, 2, 0) for s in sources]
+    assert closed == [s.data_ptr() for s in sources]
+    assert [_resident_pages(s) for s in sources] == [0, 0]
+    for view, src, want in zip(views, sources, expected, strict=True):
+        assert torch.equal(view, want)
+        assert torch.equal(src, want)  # faulted back in from the page cache
+    del view, views
+    gc.collect()
+    assert shared_cudart.registered == []
+
+
+def test_a_raising_unmap_of_the_sources_still_reaches_the_agreement(
+    monkeypatch, shared_cudart, caplog
+):
+    """Unmapping the checkpoint is best effort: a raise there is logged, not
+    raised, this rank still votes at the registration's agreement the other
+    ranks wait in, and the shared copy stands, registered."""
+    import logging
+
+    closed = []
+
+    def raising(src):
+        def drop(offset, nbytes):
+            raise OSError("madvise")
+
+        drop.close = lambda: closed.append(True)
+        return drop
+
+    monkeypatch.setattr(_host_memory, "_source_dropper", raising)
+    sources = shared_sources()
+    share = FakeNodeShare()
+    with caplog.at_level(logging.WARNING):
+        views = _host_memory.pin_rows(sources, share=share)
+    assert views is not None and share.agreements == 3
+    assert closed == [True]  # the raising dropper is closed all the same
+    assert len(shared_cudart.registered) == 1
+    assert any(
+        "unmapping the checkpoint pages failed" in r.getMessage()
+        for r in caplog.records
+    )
+    for view, src in zip(views, sources, strict=True):
+        assert torch.equal(view, src)
+
+
 def test_a_peer_without_a_memfd_raises(monkeypatch, shared_cudart):
     opened = record_mappings(monkeypatch)
     share = FakeNodeShare(rank=1, peers={0: None})
