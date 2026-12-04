@@ -300,6 +300,19 @@ def _ema(avg: float, sample: float) -> float:
 # --------------------------------------------------------------------------
 # --prefill-admit-policy values; Config and the CLI take them from here.
 PREFILL_ADMIT_POLICIES = ("interval", "adaptive")
+
+
+def admit_policy_from_env() -> str:
+    """Legacy image switch; the main CLI policy takes priority when adaptive."""
+    policy = os.environ.get("ATOM_PREFILL_ADMIT", "").strip().lower()
+    if policy in ("0", "off", "none", "interval"):
+        policy = ""
+    if policy in ("1", "eoq"):
+        policy = "adaptive"
+    if policy not in ("", "adaptive"):
+        raise ValueError(f"unknown ATOM_PREFILL_ADMIT={policy!r}")
+    return policy
+
 # fixed slots: W_eff, T0 (us), C (us), measured ranks, ranks with a backlog,
 # T_d (us); then dp_size one-hot slots of each rank's prefill tokens executed
 # on the previous tick
