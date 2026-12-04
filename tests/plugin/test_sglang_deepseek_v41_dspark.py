@@ -22,7 +22,7 @@ import numpy as np
 import pytest
 import torch
 
-pytest.importorskip("sglang", reason="the bridge runs against SGLang 0.5.22")
+pytest.importorskip("sglang", reason="the bridge runs against SGLang 0.5.23")
 
 import sglang.srt.mem_cache.base_swa_memory_pool  # noqa: F401
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
@@ -550,7 +550,7 @@ class TestLaunchRefusals:
 
     def test_overlap_schedule_is_served(self, dspark_launch):
         # A DSpark round (draft, verify, accept, commit) is one worker call
-        # under SGLang 0.5.22's overlap loop: nothing to refuse.
+        # under SGLang's overlap loop (0.5.22 and 0.5.23): nothing to refuse.
         dspark_launch.bags["schedule"].disable_overlap_schedule = False
         refuse_unsupported_sglang_features()
 
@@ -3129,11 +3129,11 @@ class TestFusedGreedyDraft:
 
         from atom.plugin.sglang.patches import dspark_fused_greedy_draft_patch as p
 
-        class ChangedCall(DsparkDraftSampler):
-            def __call__(self, hidden_states, input_ids):
-                return None
+        class ChangedMarkov(DsparkDraftSampler):
+            def _markov_block(self, model_hidden, sample_hidden, anchor, bs: int):
+                return None, None
 
-        assert "__call__ no longer reads" in p._upstream_shape_error(ChangedCall)
+        assert "_markov_block no longer reads" in p._upstream_shape_error(ChangedMarkov)
 
         def draft_markov_block(*, tp_sync, greedy_draft=False):
             # A greedy chain that now samples: no early greedy return.
@@ -3143,11 +3143,11 @@ class TestFusedGreedyDraft:
             DsparkDraftSampler, draft_markov_block
         )
 
-    def test_greedy_tail_writes_the_hook_block_and_syncs_it_once(self):
+    def test_greedy_markov_writes_the_hook_block_and_syncs_it_once(self):
         from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
 
         from atom.plugin.sglang.patches.dspark_fused_greedy_draft_patch import (
-            fused_greedy_tail,
+            fused_greedy_markov,
         )
 
         seen = {}
@@ -3157,8 +3157,11 @@ class TestFusedGreedyDraft:
             return torch.arange(10, dtype=torch.int64).view(2, 5) + 100
 
         sampler = _sampler(SimpleNamespace(atom_v41_greedy_draft_block=block))
-        ids = torch.tensor([7, 9, 9, 9, 9, 8, 9, 9, 9, 9])
-        assert fused_greedy_tail(sampler, torch.zeros(10, 3), ids)
+        anchor = torch.tensor([7, 8])
+        tokens = fused_greedy_markov(
+            sampler, torch.zeros(10, 3), torch.zeros(10, 3), anchor, 2
+        )
+        assert tokens.tolist() == (torch.arange(10) + 100).view(2, 5).tolist()
         assert seen == {"rows": 10, "anchor": [7, 8], "gamma": 5}
         assert sampler.out[:10].tolist() == list(range(100, 110))
         assert sampler.out[10:].tolist() == [-1] * 10
@@ -3167,7 +3170,7 @@ class TestFusedGreedyDraft:
     @pytest.mark.parametrize("case", ["sampled_draft", "hook_declines"])
     def test_other_samplers_keep_sglang_chain(self, case):
         from atom.plugin.sglang.patches.dspark_fused_greedy_draft_patch import (
-            fused_greedy_tail,
+            fused_greedy_markov,
         )
 
         def block(hidden, anchor, gamma):
@@ -3175,12 +3178,16 @@ class TestFusedGreedyDraft:
 
         model = SimpleNamespace(atom_v41_greedy_draft_block=block)
         sampler = _sampler(model, greedy=case != "sampled_draft")
-        ids = torch.zeros(10, dtype=torch.int64)
-        assert not fused_greedy_tail(sampler, torch.zeros(10, 3), ids)
+        assert (
+            fused_greedy_markov(
+                sampler, torch.zeros(10, 3), torch.zeros(10, 3), torch.zeros(2), 2
+            )
+            is None
+        )
         assert sampler.out.tolist() == [-1] * 20
         assert sampler._tp_sync.calls == []
 
-    def test_patched_call_falls_back_to_the_original(self, monkeypatch):
+    def test_patched_markov_falls_back_to_the_original(self, monkeypatch):
         from sglang.srt.speculative.dspark_components import dspark_draft_sampler
 
         from atom.plugin.sglang.patches import dspark_fused_greedy_draft_patch as p
@@ -3188,8 +3195,9 @@ class TestFusedGreedyDraft:
         calls = []
 
         class FakeSampler:
-            def __call__(self, hidden_states, input_ids):
+            def _markov_block(self, model_hidden, sample_hidden, anchor, bs: int):
                 calls.append("original")
+                return torch.zeros(bs, self.gamma, dtype=torch.int64), None
 
         monkeypatch.setattr(dspark_draft_sampler, "DsparkDraftSampler", FakeSampler)
         monkeypatch.setattr(p, "_upstream_shape_error", lambda cls: None)
@@ -3198,8 +3206,55 @@ class TestFusedGreedyDraft:
         sampler = FakeSampler()
         for name, value in vars(_sampler(SimpleNamespace(), greedy=False)).items():
             setattr(sampler, name, value)
-        sampler(torch.zeros(10, 3), torch.zeros(10, dtype=torch.int64))
+        sampler._markov_block(torch.zeros(10, 3), torch.zeros(10, 3), torch.zeros(2), 2)
         assert calls == ["original"]
+
+    def test_patched_call_fills_verify_ids_on_the_fused_path(self, monkeypatch):
+        """SGLang's ``__call__`` still writes verify_ids after fused ``_markov_block``."""
+        from sglang.srt.speculative.dspark_components import dspark_draft_sampler
+
+        from atom.plugin.sglang.patches import dspark_fused_greedy_draft_patch as p
+
+        class FakeSampler:
+            def __call__(self, hidden_states, input_ids):
+                bs = hidden_states.shape[0] // self.query_token_num
+                model_hidden = hidden_states
+                sample_hidden = hidden_states.view(bs, self.gamma, -1)
+                anchor = input_ids.view(bs, self.query_token_num)[:, 0]
+                self._markov_block(model_hidden, sample_hidden, anchor, bs)
+                if self.verify_ids is not None:
+                    torch.cat(
+                        [
+                            anchor.view(bs, 1),
+                            self.out[: bs * self.gamma].view(bs, self.gamma),
+                        ],
+                        dim=1,
+                        out=self.verify_ids[:bs],
+                    )
+
+            def _markov_block(self, model_hidden, sample_hidden, anchor, bs: int):
+                raise AssertionError("install must wrap _markov_block")
+
+        monkeypatch.setattr(dspark_draft_sampler, "DsparkDraftSampler", FakeSampler)
+        monkeypatch.setattr(p, "_upstream_shape_error", lambda cls: None)
+        assert p.install_dspark_fused_greedy_draft_patch()
+
+        def block(hidden, anchor, gamma):
+            return torch.arange(10, dtype=torch.int64).view(2, 5) + 100
+
+        sampler = FakeSampler()
+        for name, value in vars(
+            _sampler(SimpleNamespace(atom_v41_greedy_draft_block=block))
+        ).items():
+            setattr(sampler, name, value)
+        sampler.verify_ids = torch.full((4, 6), -1, dtype=torch.int64)
+        ids = torch.tensor([7, 9, 9, 9, 9, 8, 9, 9, 9, 9])
+        sampler(torch.zeros(10, 3), ids)
+        assert sampler.verify_ids[:2].tolist() == [
+            [7, 100, 101, 102, 103, 104],
+            [8, 105, 106, 107, 108, 109],
+        ]
+        assert sampler.verify_ids[2:].tolist() == [[-1] * 6] * 2
 
     def _gate_wrapper(self, monkeypatch, fused_sample=True, **head_overrides):
         # The draft model's own gate is native's, called as is.

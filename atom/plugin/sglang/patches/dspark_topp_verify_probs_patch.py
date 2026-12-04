@@ -4,7 +4,7 @@
 top-p renorm (``renorm_triton.top_p_renorm_probs_triton``) no longer sorts the
 full vocabulary. The kernels are model-agnostic and belong upstream.
 
-DeepSeek-V4.1 DSpark on the ATOM plugin, SGLang 0.5.22: the sampled verify's
+DeepSeek-V4.1 DSpark on the ATOM plugin, SGLang 0.5.23: the sampled verify's
 top-p target distribution with PyTorch's exact top-p pivot, found without a
 full-vocabulary sort and without a host synchronisation.
 
@@ -47,7 +47,7 @@ call outside the branch runs anyway;
 the fallback costs.
 
 Install guards, each keeping SGLang's function with one WARNING line (the
-plugin runs on SGLang 0.5.22 only: `sglang_version_guard` refuses any other at
+plugin runs on SGLang 0.5.23 only: `sglang_version_guard` refuses any other at
 launch, before this installs): the sha256 of the whitespace-normalised source
 of every SGLang function the patch replaces or relies on
 (``PINNED_SOURCE_SHA256``), so any upstream edit refuses the install until the
@@ -77,8 +77,7 @@ PINNED_TORCH_BUILDS = (
     ("2.10.0+rocm7.2.4.git3d3aa833", "3d3aa833db84eed6b7f5595cb5f162c2f78300a4"),
 )
 # sha256 of the whitespace-normalised ``inspect.getsource`` of every SGLang
-# function this patch replaces or relies on (SGLang 0.5.22, release/v0.5.22
-# baa9befa38). A mismatch keeps SGLang's function. Update a pin only after
+# function this patch replaces or relies on (SGLang 0.5.23, the v0.5.23 tag). A mismatch keeps SGLang's function. Update a pin only after
 # re-running tests/plugin/test_sglang_deepseek_v41_topp_verify.py on the new
 # source.
 PINNED_SOURCE_SHA256 = {
