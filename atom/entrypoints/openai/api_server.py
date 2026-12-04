@@ -2352,6 +2352,8 @@ _ENCODER_ONLY_ROUTES = frozenset(
         "/v1/models",
         "/health",
         "/metrics",
+        "/start_profile",
+        "/stop_profile",
     )
 )
 
@@ -4494,9 +4496,12 @@ async def model_weight_status():
 
 @_engine_route("/start_profile", methods=["POST"])
 async def start_profile():
-    """Start profiling the engine."""
+    """Start profiling the engine, or an encoder-only server's encoder."""
     try:
-        engine.start_profile()
+        if encoder is not None:
+            await encoder.start_profile()
+        else:
+            engine.start_profile()
         return {"status": "success", "message": "Profiling started"}
     except Exception as e:
         logger.exception("Failed to start profiling")
@@ -4505,9 +4510,12 @@ async def start_profile():
 
 @_engine_route("/stop_profile", methods=["POST"])
 async def stop_profile():
-    """Stop profiling the engine."""
+    """Stop profiling the engine, or an encoder-only server's encoder."""
     try:
-        traces = engine.stop_profile()
+        if encoder is not None:
+            traces = await encoder.stop_profile()
+        else:
+            traces = engine.stop_profile()
         return {
             "status": "success",
             "message": "Profiling stopped. Trace files generated.",
