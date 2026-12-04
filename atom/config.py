@@ -2827,7 +2827,7 @@ class Config:
             if self.enable_tbo_decode:
                 raise ValueError(
                     "moe_backend='mega' on pure TP does not support decode TBO "
-                    "(--enable-tbo-decode)"
+                    "(--enable-tbo all)"
                 )
             # The shuffled MXFP8 shared-expert copies are derived once, at
             # load: a sleep would not release them, a weight sync would leave
