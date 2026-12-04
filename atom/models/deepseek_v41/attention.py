@@ -45,7 +45,7 @@ from atom.model_ops.deepseek_v41.paged_scoring import (
     score_topk_quantized,
 )
 from atom.model_ops.fp4_mqa_ragged_metadata import Fp4MqaRaggedMetadata
-from atom.model_ops.indexer.layout import _MAX_FUSED_PROJECT_ROWS, NATURAL
+from atom.model_ops.indexer.layout import NATURAL
 from atom.model_ops.indexer.query import project_query_fp4
 from atom.model_ops.layernorm import (
     DualRMSNormBF16,
@@ -115,6 +115,7 @@ class Indexer(nn.Module):
         # Read the fuse flag once: `project` runs it under `@eager_region`, so
         # an `os.getenv` there would cost ~1.5us every step.
         self.fuse_weights_proj = envs.ATOM_DSV41_FUSE_WEIGHTS_PROJ
+        self.fused_project_max_rows = envs.ATOM_DSV41_FUSE_WEIGHTS_PROJ_MAX_ROWS
         if spec.mode == AttentionMode.FULL:
             self.wk = ReplicatedLinear(config.head_dim, self.head_dim, bias=False)
             self.k_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
@@ -170,7 +171,7 @@ class Indexer(nn.Module):
             if (
                 self.fuse_weights_proj
                 and units.layout == NATURAL
-                and 0 < query.shape[1] <= _MAX_FUSED_PROJECT_ROWS
+                and 0 < query.shape[1] <= self.fused_project_max_rows
             ):
                 # The query's RoPE + MXFP4 quant launch also projects the head
                 # weights, folding `weights_proj` into it rather than running it
