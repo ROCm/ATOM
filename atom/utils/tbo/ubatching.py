@@ -109,6 +109,25 @@ def _gloo_all_gather(local: torch.Tensor, dp_size: int, dp_group) -> list:
 _DEVICE_SYNC_STATE: dict = {}
 _DEVICE_SYNC_CALLS = [0]
 _DP_SYNC_CONFIG: tuple[str, int] | None = None
+# rccl: the gather's own communicator over the DP ranks, so it need not order
+# behind the forward's DP collectives (the LM-head all_to_all), and the event
+# `mark_dp_sync_point` records once a step's target forward (its MoE layers and
+# LM head) is enqueued. The next step's gather waits for that event, not for
+# the whole stream: the drafter and sampling tail overlap the host's wait.
+# Waiting for the forward still keeps the gather from contending with a
+# persistent MoE kernel that needs every CU.
+_DP_SYNC_GROUP = [None]
+_DP_SYNC_POINT: list = [None]
+
+
+def mark_dp_sync_point() -> None:
+    """Record, on the current stream, the point the next gather waits for."""
+    if _DP_SYNC_GROUP[0] is None:
+        return
+    event = _DP_SYNC_POINT[0]
+    if event is None:
+        event = _DP_SYNC_POINT[0] = torch.cuda.Event()
+    event.record()
 
 
 def initialize_dp_metadata_sync(dp_group) -> tuple[str, int]:
@@ -152,6 +171,18 @@ def initialize_dp_metadata_sync(dp_group) -> tuple[str, int]:
             "ATOM_DP_SYNC_BACKEND and ATOM_DP_SYNC_VERIFY must agree across DP ranks"
         )
     _DP_SYNC_CONFIG = (backend, verify)
+    _DP_SYNC_GROUP[0] = _DP_SYNC_POINT[0] = None
+    # `new_group` is collective over the world: only where the DP group is the
+    # world (DP attention at TP 1), so every rank creates the same group.
+    if (
+        backend == "rccl"
+        and dp_group.world_size > 1
+        and torch.cuda.is_available()
+        and dp_group.world_size == torch.distributed.get_world_size()
+    ):
+        _DP_SYNC_GROUP[0] = torch.distributed.new_group(
+            ranks=list(dp_group.ranks), backend="nccl"
+        )
     return _DP_SYNC_CONFIG
 
 
@@ -164,14 +195,16 @@ def _dp_sync_config() -> tuple[str, int]:
 
 
 def _device_all_gather(local: torch.Tensor, dp_size: int, dp_group) -> torch.Tensor:
-    """`local` from every DP rank as a [dp_size, n] CPU tensor, over the DP
-    device group on a side stream, ordered after the caller's compute work."""
+    """`local` from every DP rank as a [dp_size, n] CPU tensor, on a side
+    stream: over the DP sync group after the last step's target forward
+    (`mark_dp_sync_point`), else over the DP device group after all of the
+    caller's compute work."""
     from aiter.dist.parallel_state import get_dp_group
 
     dp = get_dp_group()
     if dp.cpu_group is not dp_group or dp.world_size != dp_size:
         raise RuntimeError("DP sync CPU and device groups must describe the same ranks")
-    device_group = dp.device_group
+    device_group = _DP_SYNC_GROUP[0] or dp.device_group
     n = local.numel()
     dev = torch.device("cuda", torch.cuda.current_device())
     key = (n, dp_size, dev.index)
@@ -194,7 +227,11 @@ def _device_all_gather(local: torch.Tensor, dp_size: int, dp_group) -> torch.Ten
     # all_to_all, including inside a replayed graph. Order it before this
     # gather on every call, including cache reuse. TBO rejoins its comm stream
     # onto the caller's compute stream before the next step prepares metadata.
-    stream.wait_stream(torch.cuda.current_stream(dev))
+    point = _DP_SYNC_POINT[0] if device_group is _DP_SYNC_GROUP[0] else None
+    if point is not None:
+        stream.wait_event(point)
+    else:
+        stream.wait_stream(torch.cuda.current_stream(dev))
     with torch.cuda.stream(stream):
         src.copy_(local)
         torch.distributed.all_gather_into_tensor(dst, src, group=device_group)

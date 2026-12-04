@@ -183,7 +183,7 @@ from atom.utils.tbo import (
     prefill_tbo_vote,
 )
 from atom.utils.tbo.ubatch_wrapper import UBatchWrapper
-from atom.utils.tbo.ubatching import DPSyncResult
+from atom.utils.tbo.ubatching import DPSyncResult, mark_dp_sync_point
 
 logger = logging.getLogger("atom")
 
@@ -4448,6 +4448,8 @@ class ModelRunner:
             self, batch, get_forward_context().spec_decode_metadata
         )
         hidden_states = self.run_model(input_ids, batch)
+        # rccl DP sync: the next step's metadata gather waits for this event only
+        mark_dp_sync_point()
         # The status this step deferred (`prepare_model`), after the launch.
         if self.spec_status_deferred:
             self.tokenID_processor.take_deferred_spec_status()
