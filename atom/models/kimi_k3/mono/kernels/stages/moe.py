@@ -60,6 +60,7 @@ from atom.models.kimi_k3.mono.kernels.attention.kda import (
     TG,
 )
 from atom.mono.device import gemv, queue, route
+from atom.mono.device.lane_max import lane_amax
 from atom.mono.device.mx import (
     FP4,
     UNIT_SCALE,
@@ -81,7 +82,7 @@ from atom.mono.device.ops import (
     hw_rsq,
     kernel_symbol,
     ld_f32,
-    load_ptr64,
+    pin_v,
     popcount,
     row_sum,
     rsrc,
@@ -104,9 +105,16 @@ from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.device.sync import Mailbox, preg, publish, sreg
 from atom.mono.plan.build_key import key_tuple, symbol_params
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
-from atom.mono.plan.layout import PAIR_BYTES, byte_layout, pair_layout
+from atom.mono.plan.layout import (
+    PAIR_BYTES,
+    PeerLayout,
+    Writers,
+    byte_layout,
+    pair_layout,
+)
 from atom.mono.runtime.abi import KernelAbi
 from atom.mono.runtime.debug import region_ids
+from atom.mono.runtime.kernels import builds
 
 REGIONS = (
     "sgu",
@@ -302,8 +310,12 @@ def peer_pairs(s):
     }
 
 
-def peer_layout(s):
-    return pair_layout(peer_pairs(s).items())
+def peer_layout(s) -> PeerLayout:
+    """The peer regions (``peer_pairs``), every one put into by the TP ranks."""
+    return PeerLayout(
+        ((name, pairs, Writers.GROUP) for name, pairs in peer_pairs(s).items()),
+        {Writers.GROUP: TP},
+    )
 
 
 def peer_bytes(s):
@@ -630,12 +642,12 @@ def early_compute(c, kind, i, q, ops):
 
 
 def early_units(c, q, klen, ops):
-    """``early_compute`` past one token group: ``gemv.staged_units`` over the
-    units -- a column group (``gemv.KGROUP``) of a token group -- with x one
-    unit ahead (``ops``: ``gemv.loads``' entries, one a column group, all in
-    flight already). Column groups in order per token group: ``gemv.mfmas``'
-    accumulation order. -> an accumulator a group."""
-    tid, lane, wave, G = c["tid"], c["lane"], c["wave"], groups(c["S"])
+    """``early_compute`` past one token group: ``gemv.staged_copies`` over the
+    units -- a column group (``gemv.KGROUP``) of a token group -- x copied by
+    LDS DMA one unit ahead (``ops``: ``gemv.loads``' entries, one a column
+    group, all in flight already). Column groups in order per token group:
+    ``gemv.mfmas``' accumulation order. -> an accumulator a group."""
+    lane, wave, G = c["lane"], c["wave"], groups(c["S"])
     xrow = gemv.KGROUP + gemv.LDS_PAD
     bufs = [c["xl"], c["xl"] + TG * xrow // 2]
     src = c["xbuf"] if const_expr(c.get("xflags") is not None) else c["args"]["x"]
@@ -647,23 +659,16 @@ def early_units(c, q, klen, ops):
     def rows(g):
         return group_rows(c["S"], g)
 
-    def unit_loads(i, g):
-        return gemv.rows_loads(
-            tid,
-            src + fx.Int64(TG * g * HIDDEN * 2),
-            rows(g),
-            width(i),
-            HIDDEN,
-            k0=q * klen + i * gemv.KGROUP,
-            cm=cm,
-        )
-
     units = [(i, g) for i in range(len(ops)) for g in range(G)]
     acc = [fx.Vector.filled(4, 0.0, fx.Float32)] * G
 
-    def store(u, xs, buf):
+    def copy(u, buf):
         i, g = units[u]
-        gemv.rows_store(tid, xs, rows(g), width(i), buf, xrow)
+        col = q * klen + i * gemv.KGROUP
+        gemv.dma_rows(
+            rsrc(src), wave, lane, rows(g), HIDDEN * 2, width(i) * 2, buf, xrow // 2,
+            cm, src_at=(TG * g * HIDDEN + col) * 2,
+        )  # fmt: skip
 
     def multiply(u, buf):
         i, g = units[u]
@@ -671,9 +676,7 @@ def early_units(c, q, klen, ops):
             lane, wave, buf, xrow, i, klen, rows(g), ops[i], acc[g]
         )
 
-    gemv.staged_units(
-        len(units), 1, bufs, lambda u: unit_loads(*units[u]), store, multiply
-    )
+    gemv.staged_copies(len(units), bufs, copy, multiply)
     return acc
 
 
@@ -1076,7 +1079,7 @@ def ug_tile(c, task, ops, first, count):
         row_sum(red, r, tt, waves=(2, 6)), row_sum(red, r, tt, waves=(3, 7))
     )
     v = situ_aiter(gv, uv)
-    amax = butterfly(abs(v), (16, 8, 4, 2, 1), fx.max)
+    amax = lane_amax(abs(v), 32)
     code = e8m0_roundup(amax)
     gpu.barrier()
     fx.ptr_store(v, c["av"] + tid)
@@ -1595,8 +1598,10 @@ def stage_up(c, j, hs):
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()
     if tid < (ROWS // 2) * s:
-        rp = tid % (ROWS // 2)
-        tt = tid // (ROWS // 2)
+        # computed here, not held from the kernel's entry (a VGPR through it)
+        here = pin_v(tid)
+        rp = here % (ROWS // 2)
+        tt = here // (ROWS // 2)
         w = fx.Int32(
             bo.buffer_load(
                 rsrc(c["shp"]),
@@ -1665,9 +1670,6 @@ def reduce_rows(c, j):
 
 
 # ---------------------------------------------------------------- kernel
-_BUILDS: dict = {}
-
-
 def route_lds(s: int):
     """LDS of the route table (``load_route``) for an s-row step; ug and down
     read it. The bitmaps it is built from: ``mask_lds``."""
@@ -1725,9 +1727,8 @@ def route_table(rl, ml):
     }
 
 
+@builds(MoeBuild, ABI)
 def build(key: MoeBuild):
-    if key in _BUILDS:
-        return _BUILDS[key]
     s = key.tokens
     # the standalone K2b launch; the shipped path is ``layer.build``'s fused K2
     assert 1 <= s <= 16
@@ -1794,12 +1795,11 @@ def build(key: MoeBuild):
         else:
             mb = Mailbox(layer)
         bases = peer_bases(peers, TP)
-        own = load_ptr64(peers, rank)
+        own = bases[rank]
         peer = {}
         for region in PEER_REGIONS:
-            off = play[region][0]
-            peer[region] = [preg(b, off, region) for b in bases]
-            peer[region + "_own"] = preg(own, off, region)
+            peer[region] = [preg(b, play, region) for b in bases]
+            peer[region + "_own"] = preg(own, play, region)
         c = {
             "S": s,
             "tid": tid,
@@ -1967,5 +1967,4 @@ def build(key: MoeBuild):
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     ABI.check(moe, launch)
-    _BUILDS[key] = launch
     return launch

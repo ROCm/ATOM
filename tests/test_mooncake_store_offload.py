@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """The native Mooncake Store offload connector (``mooncake_store``), on CPU.
 
@@ -2685,13 +2686,8 @@ def test_a_loaded_prefix_is_published_and_the_suffix_hashes_onto_it(
     again = Sequence(list(range(49)), BLOCK, sampling_params=SamplingParams())
     engine.add(again)
     # Arrival-time lookup is asynchronous; let its background query finish.
-    import time
-
-    for _ in range(100):
-        batch, _ = engine.schedule()
-        if again.status == SequenceStatus.RUNNING:
-            break
-        time.sleep(0.001)
+    _await_store_lookup(offload, again)
+    batch, _ = engine.schedule()
     assert again.status == SequenceStatus.RUNNING
     assert [r for r in batch.connector_meta_output.requests if r.load_spec] == []
     assert again.num_cached_tokens >= 40
@@ -5204,10 +5200,7 @@ def test_an_answer_taken_late_is_as_old_as_its_store_query(cluster):
     sid = str(seq.id)
     client = scheduler._lookup_client
     assert client.submit(seq, sid)
-    for _ in range(200):
-        if client.answered(sid):
-            break
-        time.sleep(0.005)
+    _wait_store_answer(client, sid)
     assert client.answered(sid)
     client.asked_at[sid] = time.monotonic() - 5.0  # answered 5 s ago
     scheduler._fresh_tier_lookup(seq, sid)

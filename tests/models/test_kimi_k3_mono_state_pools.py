@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """K3 mono checks the KDA state pools of EVERY mono layer, at bind.
 
 `_conv_state` / `_recurrent_state` are the only validation those pools get.
@@ -24,14 +25,14 @@ catches it and the width runs production end to end, with no mono kernel
 launched at all.
 """
 
-from collections import namedtuple
 from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("flydsl", reason="importing the K3 mono runner needs FlyDSL")
-pytest.importorskip("aiter", reason="the K3 mono runner imports aiter.dist")
+require_gpu_stack("flydsl", reason="importing the K3 mono runner needs FlyDSL")
+require_gpu_stack("aiter", reason="the K3 mono runner imports aiter.dist")
 
 import atom.models.kimi_k3.mono.runner as runner_mod
 from atom.models.kimi_k3.mono.runner import K3MonoDecodeRunner
@@ -138,12 +139,14 @@ def test_a_step_takes_only_the_pool_its_build_was_made_for(monkeypatch, rec, bui
     caches.update({lid: _pools(rec=rec) for lid in range(4)})
     runner.ones = None
     monkeypatch.setattr(runner_mod, "state_slots", _past_the_checks)
-    key = namedtuple("Key", "state_len")(WINDOW)
-    build = SimpleNamespace(k1_keys={1: key}, k1_launchers={key: None})
+    runner.plan = SimpleNamespace(
+        state_len=WINDOW, k1_keys=lambda rows, qlen: {1: "k1"}
+    )
+    launchers = {"k1": None}
     plan = SimpleNamespace(layer_id=1, kda=None)
     if rec == built:
         with pytest.raises(_PastTheChecks):
-            runner._k1(build, plan, None, None, None, None)
+            runner._k1(launchers, (1, 1), plan, None, None, None, None)
     else:
         with pytest.raises(MonoUnsupported, match=f"{rec}, K1 is built for {built}$"):
-            runner._k1(build, plan, None, None, None, None)
+            runner._k1(launchers, (1, 1), plan, None, None, None, None)

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Unit tests for DeepSeek-V4 DSpark drafter (Phase 1).
 
 Covers the self-contained, GPU-free pieces: Markov head + Confidence head
@@ -3291,6 +3293,7 @@ def test_lossless_sampling_arms_on_the_built_gqa_draft(monkeypatch):
         kv_transfer_config={},
         enable_rapidserve=False,
         disagg_is_decode=False,
+        enable_mixed_prefill_decode=False,
     )
     p.speculative_config = types.SimpleNamespace(synthetic_acceptance_rates=None)
     p.device = torch.device("cuda")
