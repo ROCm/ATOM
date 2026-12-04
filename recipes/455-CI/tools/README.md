@@ -12,7 +12,7 @@
 | `endpoint_chart.py`、`fetch_fonts.py` | 原样取自 [LLM-Booster#246](https://github.com/wuhuikx/LLM-Booster/issues/246#issuecomment-6678717093)，提供字体和页面配色，不要改 |
 | `make_examples.py` | 用编出来的数据生成 `examples/` 和 `../../result/example.md` |
 | `tuned_table_diff.py` | 调优表检查（guide §2.6）：按 aiter 合并和查表的规则重建两个 aiter commit 的调优表，按文件列出调优行的增删改、重复 key 和 grouped MoE 的查表结果；不用 GPU |
-| `bootbatch.sh` | 节点核对（guide §2.5）：各节点的开机、amdgpu 加载次数和时间、驱动模式、UALink vPOD、perf setup 报告里的 GPU 电压，不一致就 FAIL |
+| `bootbatch.sh` | 节点核对（guide §2.5）：各节点的开机、amdgpu 加载次数和时间、驱动模式、UALink vPOD、perf setup 报告里的 GPU 电压。开机、加载、驱动模式或 vPOD 不一致判 FAIL；电压不一致只提示（SKIPPED 或没有报告都算原生电压） |
 | `kernel_ab.sh`、`kernel_ab.py` | 回退定位（guide §3.7）：一个模型的 GEMM 形状在两个镜像上用生产算子各跑一遍（一张卡），再跑一遍旧镜像当噪声，输出每个形状的新/旧比 |
 | `test_*.py` | 测试 |
 
@@ -30,7 +30,7 @@ python3 -m pytest -q                         # 改了脚本先跑测试
 
 ```bash
 python3 tuned_table_diff.py <aiter 仓库> <旧 commit> <新 commit> [--model kimik3]   # 退出码 1：选中的文件有变化，要看
-./bootbatch.sh $(hostname) <另一个节点>                            # 退出码 1：开机、加载、驱动模式或电压不一致
+./bootbatch.sh $(hostname) <另一个节点>                            # 退出码 1：开机、加载、驱动模式或 vPOD 不一致（电压只提示）
 GPU=0 ./kernel_ab.sh <旧镜像> <新镜像> <模型文件名正则> <输出目录>   # 节点必须空闲；REPEAT=0 不跑噪声
 ```
 
