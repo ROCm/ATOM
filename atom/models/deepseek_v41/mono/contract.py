@@ -51,6 +51,7 @@ from atom.models.deepseek_v41.mono.kernels import draft_head as dh
 from atom.models.deepseek_v41.mono.kernels import engram as eg
 from atom.models.deepseek_v41.mono.kernels import layer as kl
 from atom.models.deepseek_v41.mono.kernels import layer_post as k2
+from atom.models.deepseek_v41.mono.kernels import layer_run as lr
 from atom.models.deepseek_v41.mono.kernels import mla_rowgroup_stage
 from atom.models.deepseek_v41.mono.kernels.dims import Dims
 from atom.models.deepseek_v41.mono.kernels.index_query import iq_in_place
@@ -384,6 +385,21 @@ def check_layer(key: kl.LayerBuild) -> None:
     check(record, layer_regions(key, both), require_epoch=True)
 
 
+def check_run(rkey: lr.RunBuild) -> None:
+    """Trace the run kernel for ``rkey`` (one iteration's body) and check its
+    hand-offs: its layer's, and PND (the reduce's columns, polled by the next
+    iteration's slices: a writer past its poller in the body, ``concurrent``)."""
+    key = rkey.layer
+    names1 = {d.name for d in k1_regions(key.pre)}
+    both = names1 & {d.name for d in k2_regions(key.post)}
+    record = layer_record(trace(lr.build_layer_run(rkey), lr.ABI), both)
+    regions = [
+        *layer_regions(key, both),
+        RegionDecl("pnd", S, "k2b.reduce", concurrent=True),
+    ]
+    check(record, regions, require_epoch=True)
+
+
 def engram_regions(key: eg.EngramBuild) -> list[RegionDecl]:
     """The Engram gate's (``kernels.engram``): the projection CTAs' flags the
     gate stage polls (EPF), and (``split``: a rank's columns of every row)
@@ -538,6 +554,7 @@ def width_jobs(plan: bp.StepPlan, s: int) -> list[tuple]:
         k1.AttnPreBuild: check_k1,
         k2.LayerPostBuild: check_k2,
         kl.LayerBuild: check_layer,
+        lr.RunBuild: check_run,
         eg.EngramBuild: check_engram,
     }
     jobs = [

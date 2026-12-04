@@ -44,6 +44,7 @@ from atom.models.deepseek_v41.mono.kernels import draft_head as dh
 from atom.models.deepseek_v41.mono.kernels import engram as eg
 from atom.models.deepseek_v41.mono.kernels import layer as kl
 from atom.models.deepseek_v41.mono.kernels import layer_post as k2
+from atom.models.deepseek_v41.mono.kernels import layer_run as lr
 from atom.models.deepseek_v41.mono.kernels import mla_rowgroup_stage
 from atom.models.deepseek_v41.mono.kernels import moe as k2b
 from atom.models.deepseek_v41.mono.kernels.dims import UG_PART, Dims
@@ -441,8 +442,9 @@ class StepPlan:
     def kernels(self, s: int) -> tuple:
         """Every build an s-row step runs: each layer's K1 and K2 (the
         runner runs a layer as the two where its layer kernel does not serve
-        the step), the layer kernel builds (``fused_builds``), or with K2
-        split K2a and K2b; the column gathers, the compressor a ratio, and the
+        the step), the layer kernel builds (``fused_builds``) and the run
+        kernel over each where it runs one (``run_build``), or with K2 split
+        K2a and K2b; the column gathers, the compressor a ratio, and the
         launches beside the layers that serve the step."""
         return _memoized(StepPlan._kernels_at, self, s)
 
@@ -454,7 +456,9 @@ class StepPlan:
         else:
             keys += posts
             for post in dict.fromkeys(posts):
-                keys += self.fused_builds(s, post=post).values()
+                fused = self.fused_builds(s, post=post).values()
+                keys += fused
+                keys += [self.run_build(b) for b in fused]
         keys += self.col_gathers(s).values()
         keys += [self.compress_key(s, ratio) for ratio, _ in self.compress_eps]
         keys += [
@@ -583,6 +587,15 @@ class StepPlan:
             pre=pre, post=post, compress_ratio=ratio, compress_eps=eps,
             compress_k_eps=k_eps,
         )  # fmt: skip
+
+    def run_build(self, build: kl.LayerBuild) -> lr.RunBuild | None:
+        """The run kernel over layer kernel build ``build`` (``layer_run``):
+        a run of the target's consecutive layers of that build in one launch,
+        where it is one the run kernel takes (``layer_run.runnable``); None
+        where the layer runs as its own launch."""
+        if self.draft or not lr.runnable(build):
+            return None
+        return lr.RunBuild(build)
 
     def fuses(self, s: int, shape: LayerShape, key) -> bool:
         """Whether a layer runs K1 and K2 as one launch (``kernels.layer``):
@@ -714,11 +727,18 @@ class StepPlan:
             0 if post_key.experts_mega else k2b.scratch_bytes(key_b),
             *(k2.scratch_bytes(post) for post in posts),
             # the layer kernel's hand-over flags past both, an indexing or
-            # compressing build's past a plain one's
+            # compressing build's past a plain one's; a run build's PND past
+            # its layer's
             *(
                 kl.scratch_bytes(b)
                 for post in posts
                 for b in self.fused_builds(s, False, post).values()
+            ),
+            *(
+                lr.run_scratch_bytes(r)
+                for post in posts
+                for b in self.fused_builds(s, False, post).values()
+                if (r := self.run_build(b)) is not None
             ),
         )
 
