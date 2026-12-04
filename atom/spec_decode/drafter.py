@@ -259,6 +259,7 @@ support_draft_model_arch_dict = {
     "Eagle3DeepseekMLAModel": "atom.models.eagle3_deepseek_mla.Eagle3DeepseekMLAModel",
     "K3DSparkModel": "atom.models.kimi_k3_dspark.KimiK3DSpark",
     "DSparkMiniMaxDraftModel": "atom.models.minimax_m3.dspark.MiniMaxM3DSpark",
+    "DFlash2DraftModel": "atom.models.muse_spark_dflash2.MuseSparkDFlash2",
     "K3DSparkGQAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQA",
 }
 
@@ -747,7 +748,11 @@ class Drafter(abc.ABC):
             return
 
         # Resolve the base model (unwrap multimodal wrapper if present)
-        target_base = getattr(target_model, "language_model", target_model)
+        target_base = (
+            target_model
+            if hasattr(target_model, "draft_embedding_and_head")
+            else getattr(target_model, "language_model", target_model)
+        )
 
         # Model-specific share hook escape valve. Models whose embed/lm_head
         # naming doesn't match the standard `model.embed_tokens` /

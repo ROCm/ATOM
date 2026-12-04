@@ -340,6 +340,7 @@ class DraftKvBuilder(PoolRowsMixin):
             v_cache=v_cache,
             k_scale=getattr(module, "k_scale", None),
             v_scale=getattr(module, "v_scale", None),
+            scale_is_per_tensor=self._kv_scale is not None,
         )
 
     def get_kv_transfer_tensors(self):
