@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""K2's front staging: past one token group the router's and latent's x staged
-``layer.EARLY_AHEAD`` units ahead, two latent passes a poll, and where
+"""K2's front staging: two latent passes a poll, and where
 ``layer.yield_pays`` the shared gate/up's x staged after theirs (ESTG). Each
 keeps every sum and its order; only when loads and polls are issued
 changes."""
@@ -21,12 +20,13 @@ from atom.mono.device import gemv
 from atom.mono.device.sync import POLL_MAX
 from atom.mono.plan.execution import THREADS
 from atom.mono.plan.trace import Space
-from atom.mono.runtime.compile import _code_object, kernel_resources, trace
+from atom.mono.runtime.code_objects import launcher_resources
+from atom.mono.runtime.compile import compile_kernels, trace
 
 
 def test_the_front_is_not_build_fields():
     names = {f.name for f in fields(k2.K2Build)}
-    assert not names & {"early_ahead", "latq_batch", "early_yield"}
+    assert not names & {"latq_batch", "early_yield"}
 
 
 @pytest.mark.parametrize("rows", [1, 4, 5, 9, 10, 15, 16, 17, 20, 35, 60, 64])
@@ -69,8 +69,9 @@ def test_batched_latent_gather_covers_every_block_once(s):
 
 
 def _resources(launcher):
-    (artifact,) = launcher._mem_cache.values()
-    return kernel_resources(_code_object(artifact._ir_text))
+    compile_kernels([(launcher, k2.ABI)])
+    (r,) = launcher_resources(launcher)
+    return r
 
 
 @pytest.mark.parametrize("rows", [5, 10, 20, 60])

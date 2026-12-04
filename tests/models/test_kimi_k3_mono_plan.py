@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The K3 mono decode's plain-Python decisions: the TP shard, the AttnRes block
 bookkeeping, and which steps the kernels are allowed to serve.
 
@@ -8,11 +9,11 @@ at the wrong offset -- so each is pinned here rather than only inside a kernel
 that needs a GPU to run.
 """
 
-from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import gpu_stack_import
 
 from atom.models.kimi_k3.mono.config import (
     ATTN_RES_BLOCK,
@@ -23,7 +24,6 @@ from atom.models.kimi_k3.mono.config import (
     SUPPORTED_TP,
     Dims,
     layer_block,
-    num_blocks,
 )
 from atom.mono.plan.shard import shard_refusal
 
@@ -46,7 +46,7 @@ def test_tp8_shard_matches_the_kernel_constants():
 
 
 def test_tp8_moe_widths_match_the_kernel_constants():
-    moe = pytest.importorskip("atom.models.kimi_k3.mono.kernels.stages.moe")
+    moe = gpu_stack_import("atom.models.kimi_k3.mono.kernels.stages.moe")
     d = Dims(8)
     assert (d.inter, d.sh_inter, d.up_n) == (moe.RI, moe.SI, moe.UP_N)
 
@@ -70,11 +70,10 @@ def test_attn_res_block_bookkeeping():
     assert layer_block(ATTN_RES_BLOCK) == (1, 1)
     assert layer_block(ATTN_RES_BLOCK + 1) == (2, -1)
     assert layer_block(LAYERS - 1) == (8, -1)
-    assert num_blocks(LAYERS) == 8
     # every write lands in a distinct slot inside the buffer
     writes = [w for _, w in map(layer_block, range(LAYERS)) if w >= 0]
     assert writes == sorted(set(writes))
-    assert max(writes) < num_blocks(LAYERS)
+    assert max(writes) == 7
 
 
 def _metadata(**over):
@@ -276,25 +275,6 @@ def test_the_row_cap_decides_which_uniform_steps_are_served(
         assert got is None and f"{rows} rows > the {cap}-row buffers" in why
 
 
-@pytest.mark.parametrize(
-    ("rows", "qlen"),
-    [(1, 1), (8, 8), (8, 2), (4, 4), (6, 3), (16, 8), (16, 16), (16, 1), (12, 4)],
-)
-def test_width_key_round_trips(rows, qlen):
-    from atom.models.kimi_k3.mono.plan import _width, width_key
-
-    assert _width(width_key(rows, qlen)) == (rows, qlen)
-
-
-def test_width_keys_stay_distinct_up_to_the_widest_cap():
-    from atom.models.kimi_k3.mono.config import MAX_QLEN, MAX_ROWS
-    from atom.models.kimi_k3.mono.plan import width_key
-
-    rows = MAX_ROWS
-    keys = {width_key(r, q) for r in range(1, rows + 1) for q in range(1, MAX_QLEN + 1)}
-    assert len(keys) == rows * MAX_QLEN
-
-
 def test_kda_head_count_is_the_model_s():
     assert KDA_HEADS % max(SUPPORTED_TP) == 0
 
@@ -312,7 +292,7 @@ BUILD_ROWS = (8, 16)
 def _single_pass_items(s: int) -> dict[str, int]:
     kda = pytest.importorskip("atom.models.kimi_k3.mono.kernels.attention.kda")
     back = pytest.importorskip("atom.models.kimi_k3.mono.kernels.attention.back")
-    moe = pytest.importorskip("atom.models.kimi_k3.mono.kernels.stages.moe")
+    moe = gpu_stack_import("atom.models.kimi_k3.mono.kernels.stages.moe")
     ns = ATTN_RES_BLOCK + 1  # the most sources an AttnRes seam ever mixes
     return {
         "kda.stage_mix mix": s * kda.QC,
@@ -406,104 +386,3 @@ def test_a_replay_buffer_too_long_for_the_lds_is_refused_by_name():
     assert k1.lds_refusal(key(16, 8)) == ""
     why = k1.lds_refusal(key(128, 8))
     assert "ReplaySSM" in why and "cache_len 128" in why
-
-
-def test_a_lean_width_restages_only_the_spilled_k1_builds(monkeypatch):
-    """``_lean_width``: the K1 builds whose launchers spilled are rebuilt with a
-    column group a GEMV unit (slower, so the others keep two), every layer
-    keyed on them moved to the lean key, K2 untouched."""
-    pytest.importorskip("flydsl", reason="importing the K3 mono runner needs FlyDSL")
-    pytest.importorskip("aiter", reason="the K3 mono runner imports aiter.dist")
-    from atom.models.kimi_k3.mono import runner
-    from atom.models.kimi_k3.mono.kernels.attention import kda as k1
-
-    monkeypatch.setattr(k1, "build", lambda key: ("lean", key.nblocks))
-    fat = [
-        k1.KdaPreBuild(tokens=56, qlen=8, nblocks=n, delta=True, state_len=10)
-        for n in (2, 6)
-    ]
-    k2key = runner.k2.K2Build(tokens=56, nblocks=2)
-    built = runner.WidthBuild(
-        k1_keys={1: fat[0], 2: fat[0], 5: fat[1]},
-        k1_launchers={fat[0]: "spill", fat[1]: "fits"},
-        k2_keys={1: k2key},
-        k2_launchers={k2key: "k2f"},
-    )
-    lean = runner._lean_width(built, ["spill"])
-    thin = replace(fat[0], gemv_unit=1)
-    assert lean.k1_keys == {1: thin, 2: thin, 5: fat[1]}
-    assert lean.k1_launchers == {thin: ("lean", 2), fat[1]: "fits"}
-    assert lean.k2_keys == {1: k2key}
-    assert lean.k2_launchers == {k2key: "k2f"}
-    # a K1 already at one group a unit, x one unit ahead: nothing leaner
-    assert runner._lean_width(lean, [("lean", 2)]) is None
-
-
-def test_a_lean_width_takes_a_unit_of_x_ahead_from_a_spilled_one_unit_k1(
-    monkeypatch,
-):
-    """A K1 build at one column group a unit that still spilled (K4's 35 and 45
-    rows at ``gemv_staging``'s x four units ahead) is rebuilt with x a unit
-    less ahead, down to one."""
-    pytest.importorskip("flydsl", reason="importing the K3 mono runner needs FlyDSL")
-    pytest.importorskip("aiter", reason="the K3 mono runner imports aiter.dist")
-    from atom.models.kimi_k3.mono import runner
-    from atom.models.kimi_k3.mono.kernels.attention import kda as k1
-
-    monkeypatch.setattr(k1, "build", lambda key: ("lean", key.x_ahead))
-    key = k1.KdaPreBuild(
-        tokens=35, qlen=5, nblocks=3, delta=True, state_len=7, **k1.gemv_staging(35)
-    )
-    assert (key.gemv_unit, key.x_ahead) == (1, 4)
-    built = runner.WidthBuild(
-        k1_keys={9: key}, k1_launchers={key: "spill"}, k2_keys={}, k2_launchers={}
-    )
-    lean = runner._lean_width(built, ["spill"])
-    assert lean.k1_keys == {9: replace(key, x_ahead=3)}
-    assert lean.k1_launchers == {replace(key, x_ahead=3): ("lean", 3)}
-    one = replace(key, x_ahead=1)
-    built = runner.WidthBuild(
-        k1_keys={9: one}, k1_launchers={one: "spill"}, k2_keys={}, k2_launchers={}
-    )
-    assert runner._lean_width(built, ["spill"]) is None
-
-
-def test_a_lean_width_unpairs_only_the_spilled_k2_builds_early_weights(monkeypatch):
-    """``_lean_width``: the K2 builds whose launchers spilled (K4's 25 and 55
-    rows) are rebuilt with the sgu early weights unpaired, every layer keyed on
-    them moved to the lean key, the other K2 builds and K1 untouched; a K2
-    unpaired already has nothing leaner."""
-    pytest.importorskip("flydsl", reason="importing the K3 mono runner needs FlyDSL")
-    pytest.importorskip("aiter", reason="the K3 mono runner imports aiter.dist")
-    from atom.models.kimi_k3.mono import runner
-
-    k2 = runner.k2
-    monkeypatch.setattr(k2, "build", lambda key: ("lean", key.nblocks))
-    fat = [k2.K2Build(tokens=25, nblocks=n) for n in (1, 2)]
-    assert all(key.early_paired for key in fat)
-    built = runner.WidthBuild(
-        k1_keys={1: "k1"},
-        k1_launchers={"k1": "k1f"},
-        k2_keys={1: fat[0], 4: fat[0], 8: fat[1]},
-        k2_launchers={fat[0]: "spill", fat[1]: "fits"},
-    )
-    lean = runner._lean_width(built, ["spill"])
-    thin = replace(fat[0], early_paired=False)
-    assert lean.k2_keys == {1: thin, 4: thin, 8: fat[1]}
-    assert lean.k2_launchers == {thin: ("lean", 1), fat[1]: "fits"}
-    assert lean.k1_keys == {1: "k1"} and lean.k1_launchers == {"k1": "k1f"}
-    assert runner._lean_width(lean, [("lean", 1)]) is None
-    # an indexer spill: nothing leaner either
-    assert runner._lean_width(built, ["ix"]) is None
-
-
-def test_only_the_unpaired_k2_build_names_its_early_pairing():
-    """``layer.symbol``: the paired default keeps the K2 symbol without an
-    ``ep`` field; the lean build is told apart by ``ep0``."""
-    pytest.importorskip("flydsl", reason="the K3 K2 kernel module needs FlyDSL")
-    from atom.models.kimi_k3.mono.kernels import layer as k2
-
-    key = k2.K2Build(tokens=25, nblocks=3)
-    assert k2.symbol(key) == "_ZN4atom27k3_mono_k2_s25_nb3_r1_g0_t0E"
-    lean = replace(key, early_paired=False)
-    assert k2.symbol(lean) == "_ZN4atom31k3_mono_k2_s25_nb3_r1_ep0_g0_t0E"

@@ -539,6 +539,13 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             if callable(offer):
                 offer(seqs)
 
+    def set_offload_lookups(self, enabled: bool) -> bool:
+        """Switch every sub's tier lookups; True if one took it and none refused."""
+        results = [
+            bool(switch(enabled)) for switch in self._sub_methods("set_offload_lookups")
+        ]
+        return bool(results) and all(results)
+
     def note_scheduled_tokens(
         self, scheduled_seqs: Any, num_scheduled_tokens: Any
     ) -> None:
@@ -666,6 +673,9 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             and self._connectors[0].supports_pd_admission
             and all(c.is_offload for c in self._connectors[1:])
         )
+
+    def supplies_state(self, seq) -> bool:
+        return any(c.supplies_state(seq) for c in self._connectors)
 
     def pd_receive_block_offset(self, seq, num_blocks, num_cached_blocks):
         winner = self._load_winner.get(seq.id)

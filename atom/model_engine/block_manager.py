@@ -236,6 +236,8 @@ class BlockManager:
         kv_connector: Any = None,
     ):
         self._min_load_tokens = config.offload_min_load_tokens
+        # Asked whether a P/D receive brings a request's state whole.
+        self._kv_connector = kv_connector
         block_size = config.kv_cache_block_size
         num_blocks = config.num_kvcache_blocks
         assert num_blocks > 0
@@ -621,6 +623,19 @@ class BlockManager:
     def complete_previous_state_batch(self) -> None:
         """Complete state reads and copies issued by the previous batch."""
         self.state.release_pins()
+        self.complete_previous_checkpoint_batch()
+
+    def complete_previous_checkpoint_batch(self) -> None:
+        """Complete the PAGE checkpoint copies and restores the previous batch
+        issued: stores turn READY (and are nominated for the CPU tier), restore
+        pins and scratch slots go back.
+
+        Idempotent, and safe with no pass in between: every op it completes
+        was begun by `take_checkpoint_ops` for a batch that has since been
+        issued. An idle DP pass, which builds no batch, calls this alone.
+        Not `state.release_pins`: that is a per-pass clock (a pin for the next
+        batch survives exactly one call), so only a scheduling pass may tick it.
+        """
         if self.paged_state_checkpoints is not None:
             self.paged_state_checkpoints.complete_previous_batch()
 
@@ -804,7 +819,7 @@ class BlockManager:
         """
         if self.dcp_world_size <= 1:
             return (seq_len + self.block_size - 1) // self.block_size
-        from atom.model_ops.dcp_ops import get_dcp_local_seq_lens
+        from atom.distributed.dcp_layout import get_dcp_local_seq_lens
 
         local_len = get_dcp_local_seq_lens(
             np.array([seq_len]),
@@ -1081,6 +1096,9 @@ class BlockManager:
         # nothing hands the state back unless the two are fetched together.
         if not seq.has_per_req_cache or self.paged_state_checkpoints is None:
             return self._no_joint("no_paged_checkpoints")
+        # A receive's producer writes the state whole: no boundary needs ours.
+        if self.receives_state_whole(seq):
+            return self._no_joint("state_supplied")
         hbs = self._hash_block_size()
         # Resolved once from config at construction (`state_tier_chunk_tokens`),
         # not off the connector object: the scheduler holds whatever
@@ -1334,7 +1352,11 @@ class BlockManager:
         # so a boundary is only resumable where somebody checkpointed the state.
         # `_gated_hit` settles the two gates jointly; neither can be applied to
         # the other's answer.
-        resumable = self._gated_hit(seq, compressed_hit, block_hashes)
+        resumable = (
+            compressed_hit
+            if self.receives_state_whole(seq)
+            else self._gated_hit(seq, compressed_hit, block_hashes)
+        )
         # A checkpoint far below the compressed hit loses to a bounded replay,
         # which keeps the whole hit and rebuilds the state at its end.
         num_cached_blocks = self._replay_hit(seq, compressed_hit, resumable)
@@ -1737,13 +1759,22 @@ class BlockManager:
                 return -1
         return h
 
+    def receives_state_whole(self, seq: Sequence) -> bool:
+        """A connector writes `seq`'s per-request state whole (a P/D receive),
+        so the hit here is KV-only and no state of this node's is resumed."""
+        conn = self._kv_connector
+        return conn is not None and conn.supplies_state(seq)
+
     def _state_resume_hash(self, seq: Sequence, joint_hash: int, hit_hash: int) -> int:
         """The hash whose state `seq` resumes from, or -1 for none.
 
         The joint boundary when there is one (above the HBM hit by
         construction), else the HBM hit's last block. A replay rebuilds the
-        state instead of restoring it, so it resumes from none.
+        state instead of restoring it, so it resumes from none, and a P/D
+        receive takes it from its producer.
         """
+        if self.receives_state_whole(seq):
+            return -1
         if joint_hash != -1:
             return joint_hash
         return -1 if self.tier_resume_replays(seq) else hit_hash
@@ -1899,7 +1930,7 @@ class BlockManager:
         if hit_hash == -1:
             return True
         if self.paged_state_checkpoints is not None:
-            if self.paged_state_checkpoints.begin_restore(hit_hash, seq.state_slot):
+            if self.paged_state_checkpoints.begin_restore(hit_hash, seq):
                 return True
             return self._request_state_load(seq, hit_hash)
         return self._request_state_load(seq, hit_hash)
@@ -2208,7 +2239,7 @@ class BlockManager:
             seq.state_fork_src = -1
             if hit_hash == -1:
                 return True  # cold start: nothing claimed, nothing to restore
-            if self.paged_state_checkpoints.begin_restore(hit_hash, seq.state_slot):
+            if self.paged_state_checkpoints.begin_restore(hit_hash, seq):
                 # Queued for the next batch, which gathers the image out of its
                 # PAGE units into the committed slot. What the caller holds is
                 # what it asked for.
@@ -3866,6 +3897,7 @@ class BlockManager:
         # go back on the free list, so the intent dies with it.
         if self.paged_state_checkpoints is not None:
             self.paged_state_checkpoints.forget_pending(seq)
+            self.paged_state_checkpoints.rerank_checkpoints(seq)
         # A midstep reservation is the same intent one step earlier: a slot
         # held for a forward that is now not going to run. Handed back vacant —
         # publishing it would file a hash over bytes nobody wrote. Before the

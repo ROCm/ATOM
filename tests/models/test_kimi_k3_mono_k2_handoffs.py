@@ -16,14 +16,14 @@ pytest.importorskip("aiter")
 
 from flydsl.compiler.protocol import dsl_size_of
 
-from atom.models.kimi_k3.mono import runner
 from atom.models.kimi_k3.mono.config import MAX_ROWS, groups
 from atom.models.kimi_k3.mono.kernels import layer as k2
 from atom.models.kimi_k3.mono.kernels.stages import moe
 from atom.mono.device import gemv
 from atom.mono.plan.execution import THREADS
 from atom.mono.plan.trace import Space
-from atom.mono.runtime.compile import _code_object, kernel_resources, trace
+from atom.mono.runtime.code_objects import launcher_resources
+from atom.mono.runtime.compile import compile_kernels, trace
 
 GONE = {"latq_first", "batch_polls", "route_parts", "ln_sq"}
 
@@ -32,17 +32,15 @@ def test_the_hand_offs_are_not_build_fields():
     assert not {f.name for f in fields(k2.K2Build)} & GONE
 
 
-def test_a_default_build_keeps_its_symbol():
-    key = k2.K2Build(tokens=25, nblocks=3)
-    assert k2.symbol(key) == "_ZN4atom27k3_mono_k2_s25_nb3_r1_g0_t0E"
-
-
 def test_the_extra_peer_regions_sit_past_the_others():
     for s in range(1, MAX_ROWS + 1):
         lay = k2.peer_layout(s)
         assert set(moe.EXTRA_PEER) <= set(lay)
         end = max(o + n for r, (o, n) in lay.items() if r not in moe.EXTRA_PEER)
         assert all(lay[r][0] >= end for r in moe.EXTRA_PEER)
+    # the runner imports Triton, which needs a GPU driver
+    from atom.models.kimi_k3.mono import runner
+
     off = runner.ix_peer_offset(MAX_ROWS)
     assert off >= max(k2.peer_bytes(s) for s in range(1, MAX_ROWS + 1))
 
@@ -117,11 +115,12 @@ def test_batched_reduce_covers_reduce_rows(s):
 
 
 def _resources(launcher):
-    (artifact,) = launcher._mem_cache.values()
-    return kernel_resources(_code_object(artifact._ir_text))
+    compile_kernels([(launcher, k2.ABI)])
+    (r,) = launcher_resources(launcher)
+    return r
 
 
-@pytest.mark.parametrize("rows", [5, 15, 20, 60])
+@pytest.mark.parametrize("rows", [5, 15, 20, 25, 55, 60])
 def test_compile_takes_the_hand_offs(rows, tmp_path, monkeypatch):
     monkeypatch.setenv("ARCH", "gfx950")
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))

@@ -47,9 +47,9 @@ from flydsl.expr.typing import Int32, Int64, T
 from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.kernels.dims import HEAD_DIM, HIDDEN, kvrow_scale0
 from atom.models.deepseek_v41.mono.kernels.index_query import FP4_MIN_AMAX, _e2m1
-from atom.models.deepseek_v41.mono.kernels.mx import AMAX_FLOOR
 from atom.models.deepseek_v41.mono.sources import SOURCES
-from atom.mono.device.mx import FP8_MAX, clamp_fp8, code_ceil, rcp_pow2
+from atom.mono.device.lane_max import lane_amax
+from atom.mono.device.mx import clamp_fp8, quantize_fp8_code
 from atom.mono.device.ops import (
     CM_DEV,
     CM_NT,
@@ -75,6 +75,7 @@ from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.layout import pair_layout
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.kernels import builds
 
 _CURRENT_STREAM = fx.Stream(None)
 
@@ -532,11 +533,9 @@ def _main_row(c, block, row, tt, mine, e, o, rid):
                 bo.buffer_store(word, rsrc(cdst), tt)
     else:
         x = [bf16_round(e), bf16_round(o)]
-        amax = butterfly(fx.max(abs(x[0]), abs(x[1])), (1, 2, 4, 8), fx.max)
-        code = code_ceil(
-            fx.max(amax, fx.Float32(AMAX_FLOOR)) * fx.Float32(1.0 / FP8_MAX)
-        )
-        q = [clamp_fp8(v * rcp_pow2(code)) for v in x]
+        amax = lane_amax(fx.max(abs(x[0]), abs(x[1])), 16)
+        code, inv = quantize_fp8_code(amax)
+        q = [clamp_fp8(v * inv) for v in x]
         nb = [xshfl(v, 1) for v in q]
         word = fp8_pack4(q[0], q[1], nb[0], nb[1])
         dst = a["pages"] + fx.Int64(block) * a["page_stride"] + fx.Int64(row) * HEAD_DIM
@@ -612,7 +611,7 @@ def _key_out(c, i, comp, flat):
     rot = lane >= KEY_NOPE_PAIRS
     e = rot.select(bf16_round(kn[0] * cs - kn[1] * sn), kn[0])
     o = rot.select(bf16_round(kn[1] * cs + kn[0] * sn), kn[1])
-    amax = butterfly(fx.max(abs(e), abs(o)), (1, 2, 4, 8), fx.max)
+    amax = lane_amax(fx.max(abs(e), abs(o)), 16)
     bits = (fx.max(amax, fx.Float32(FP4_MIN_AMAX)) * fx.Float32(1.0 / 6.0)).bitcast(
         fx.Int32
     )
@@ -679,6 +678,7 @@ def plan_rows(c):
         ring_row(c, i - n)
 
 
+@builds(CompressBuild, ABI)
 def build_compress(key: CompressBuild):
     keyed = key_tuple(key, SOURCES)
     regions = {r: off for r, (off, _) in scratch_layout(key.rows).items()}
@@ -723,6 +723,8 @@ def build_compress(key: CompressBuild):
             "r_w": rsrc(w, key.cols * HIDDEN * 2),
             "r_x": rsrc(x, key.rows * HIDDEN * 2),
             "r_parts": rsrc(parts, parts_bytes(key.rows)),
+            # no epoch: this launch's scratch is zeroed every step (it has no
+            # peer buffer to read the epoch from; ``StepPlan.every_step_clear``)
             "mb": Mailbox(layer),
             "cpf": sreg(scratch, regions["cpf"], "cpf"),
             "css": sreg(scratch, regions["css"], "css"),

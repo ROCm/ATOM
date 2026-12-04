@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The indexer's rows: a long row's scores and its share of the global top-K
 under DCP, and every row's KV slots at its CSR offset (``kernel`` places
 the stages).
@@ -26,6 +27,8 @@ A short row (``plan.short``) skips score and select: every key the
 rank holds, in local order (the original merge's answer whenever ctx <= K).
 """
 
+from dataclasses import replace
+
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr
@@ -51,7 +54,7 @@ from atom.mono.device.ops import (
 )
 from atom.mono.device.queue import word
 from atom.mono.device.select import INT_MIN, f32_key, u32_gt
-from atom.mono.device.sync import preg, publish, sleep_ticks
+from atom.mono.device.sync import publish, sleep_ticks
 from atom.mono.dsa_indexer import fp4
 from atom.mono.dsa_indexer.plan import (
     SCORE_KEYS,
@@ -1257,7 +1260,10 @@ def _row_add(c, r, p, g):
         v = fx.ptr_load(c["hist"] + b)
         if tid + k * THREADS < radix.bins:
             fx.llvm.atomic_add(
-                _row_word(c["rowhist"].value, _row_at(r, p, g % ROW_COPIES, b, radix)),
+                _row_word(
+                    c["rowhist"].base,
+                    c["rowhist"].at(_row_at(r, p, g % ROW_COPIES, b, radix)),
+                ),
                 v + ARRIVED, syncscope="agent",
             )  # fmt: skip
 
@@ -1267,11 +1273,11 @@ def _wait_bin(c, idxs, needs):
     """ROWHIST words ``idxs`` (device scope) once each holds its ``needs``
     segments (the mailbox's wait: bounded and named in a debug build): their
     counts summed."""
-    base = c["rowhist"].value
+    rowhist = c["rowhist"]
 
     def load_all():
         return fx.Vector.from_elements(
-            [fx.Int32(ld_dev(base, i)) for i in idxs], fx.Int32
+            [fx.Int32(ld_dev(rowhist.base, rowhist.at(i))) for i in idxs], fx.Int32
         )
 
     def pending(v):
@@ -1319,7 +1325,7 @@ def _row_clear(c, r):
         i = tid + k * THREADS
         if i < quads:
             bo.buffer_store(
-                zero, rsrc(c["rowhist"].value), (r * quads + i) * 4,
+                zero, rsrc(c["rowhist"].base), c["rowhist"].at((r * quads + i) * 4),
                 cache_modifier=CM_DEV,
             )  # fmt: skip
 
@@ -1339,17 +1345,15 @@ def _lead_push(c, r, p):
                 v = fx.ptr_load(c["hist"] + fx.min(b, radix.bins - 1))
                 cs.append((b < radix.bins).select(v, fx.Int32(0)))
             lo, hi = pack3(cs, c["tag"])
-            for dst in range_constexpr(world):
-                c["put_raw"](
-                    c["phist"][dst], phist_at(r, p, rank, tid, world, radix), lo, hi
-                )
+            for dst in c["phist"]:
+                c["put_raw"](dst, phist_at(r, p, rank, tid, world, radix), lo, hi)
     else:
         for k in range_constexpr(radix.bins_per_thread):
             b = _bin(tid, k, radix.bins)
             if tid + k * THREADS < radix.bins:
                 v = fx.ptr_load(c["hist"] + b)
-                for dst in range_constexpr(world):
-                    c["put"](c["phist"][dst], hist_at(r, p, rank, b, world, radix), v)
+                for dst in c["phist"]:
+                    c["put"](dst, hist_at(r, p, rank, b, world, radix), v)
 
 
 @traced
@@ -2005,8 +2009,9 @@ def _replicated_consumed(c, r, split):
             for dst in dsts:
                 c["put"](dst, index, value)
         else:
-            dst = preg(pick([a.value for a in dsts], src), 0, "rdone")
-            c["put"](dst, index, value)
+            # the owner's RDONE: its address picked, the region kept
+            picked = pick([a.value.address() for a in dsts], src)
+            c["put"](replace(dsts[0], base=picked, offset=0), index, value)
 
     publish(acknowledge, c["prdone"], r * world + c["rank"], fx.Int32(1), tid == 0)
     if split | (src == c["rank"]):
@@ -2033,7 +2038,8 @@ def _replicated_long(c, r, off, out, split):
             fx.ptr_store(fx.Int32(got[0][0]), sel + SEL_ROWS)
         gpu.barrier()
         cnt = fx.ptr_load(sel + SEL_ROWS)
-        _copy_winners(c, pick(c["pslab"], src), (r * world + src) * topk, cnt, out, off)
+        slab = pick([a.address() for a in c["pslab"]], src)
+        _copy_winners(c, slab, (r * world + src) * topk, cnt, out, off)
 
 
 @traced

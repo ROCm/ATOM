@@ -65,8 +65,9 @@ from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.device.sync import Mailbox, preg, sreg
 from atom.mono.plan.build_key import key_tuple, symbol_params
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
-from atom.mono.plan.layout import PAIR_BYTES, pair_layout
+from atom.mono.plan.layout import PAIR_BYTES, PeerLayout, Writers, pair_layout
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.kernels import builds
 
 TP = 8
 OROWS = HIDDEN  # o_proj rows (full hidden, a rank's K slice)
@@ -146,9 +147,18 @@ def group_view(c, g: int):
     )
 
 
+def peer_layout(s) -> PeerLayout:
+    """The standalone launch's peer regions: AR, then DG, both put into by the
+    TP ranks."""
+    return PeerLayout(
+        [("ar", ar_pairs(s), Writers.GROUP), ("dg", dg_pairs(s), Writers.GROUP)],
+        {Writers.GROUP: TP},
+    )
+
+
 def peer_bytes(max_tokens):
-    """The standalone launch's peer regions: AR, then DG."""
-    return (ar_pairs(max_tokens) + dg_pairs(max_tokens)) * 8
+    """The standalone launch's peer regions' bytes (``peer_layout``)."""
+    return max(o + n for o, n in peer_layout(max_tokens).values())
 
 
 def scratch_layout(key: AttnPostBuild) -> dict:
@@ -344,12 +354,8 @@ def reduce_owner(c, task):
             fx.ptr_store(hi, c["delta_lds"] + (t * COLS + 2 * cp + 1))
 
 
-_BUILDS: dict = {}
-
-
+@builds(AttnPostBuild, ABI)
 def build(key: AttnPostBuild):
-    if key in _BUILDS:
-        return _BUILDS[key]
     s, ns = key.tokens, key.nblocks + 1
     # ``stage_reduce`` strides, so only ``stage_o``'s single pass binds here
     assert s * (ROWS // 2) <= THREADS
@@ -390,6 +396,7 @@ def build(key: AttnPostBuild):
         lds = fx.SharedAllocator().allocate(Smem).peek()
         mb = Mailbox(layer)
         bases = peer_bases(peers, TP)
+        play = peer_layout(s)
         c = {
             "S": s,
             "NS": ns,
@@ -411,10 +418,10 @@ def build(key: AttnPostBuild):
             "vals": lds.vals.ptr,
             "delta_lds": lds.dl.ptr,
             "xbuf": x_out,
-            "ar_peer": [preg(b, 0, "ar") for b in bases],
-            "ar_own": preg(load_own(peers, rank), 0, "ar"),
-            "dg_peer": [preg(b, ar_pairs(s) * 8, "dg") for b in bases],
-            "dg_own": preg(load_own(peers, rank), ar_pairs(s) * 8, "dg"),
+            "ar_peer": [preg(b, play, "ar") for b in bases],
+            "ar_own": preg(load_own(peers, rank), play, "ar"),
+            "dg_peer": [preg(b, play, "dg") for b in bases],
+            "dg_own": preg(load_own(peers, rank), play, "dg"),
             "args": {
                 "core": core,
                 "w_o": w_o,
@@ -492,7 +499,6 @@ def build(key: AttnPostBuild):
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     ABI.check(attn_post, launch)
-    _BUILDS[key] = launch
     return launch
 
 

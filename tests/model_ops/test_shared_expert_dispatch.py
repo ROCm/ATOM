@@ -1,10 +1,13 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 from types import SimpleNamespace
 
 import pytest
 import torch
-from conftest import atom_config_double
+from conftest import atom_config_double, require_gpu_stack
 
-pytest.importorskip("aiter", reason="full dispatch tests require aiter")
+require_gpu_stack("aiter", reason="full dispatch tests require aiter")
 
 from aiter import QuantType, dtypes
 

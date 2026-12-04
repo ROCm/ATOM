@@ -49,16 +49,17 @@ from atom.models.kimi_k3.mono.kernels.attention.kda import (
 )
 from atom.models.kimi_k3.mono.kernels.stages import moe as k2b
 from atom.mono.device import gemv
-from atom.mono.device.ops import kernel_symbol, load_ptr64, traced
+from atom.mono.device.ops import kernel_symbol, traced
 from atom.mono.device.ranks import peer_bases
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.device.sync import Mailbox, preg, sreg
 from atom.mono.plan.build_key import key_tuple, symbol_params
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
-from atom.mono.plan.layout import byte_layout, pair_layout
+from atom.mono.plan.layout import PeerLayout, Writers, byte_layout
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
 from atom.mono.runtime.debug import region_ids
+from atom.mono.runtime.kernels import builds
 
 O0 = NA  # the CTAs past AttnRes's: o_proj's first round, then the early GEMVs
 OTASKS = k2a.OTASKS  # 448
@@ -97,11 +98,6 @@ class K2Build:
     ln_eps: float = 1e-5  # the latent RMSNorm
     # the final reduce here (else the next layer's K1)
     reduce: bool = field(default=True, metadata={"sym": "r"})
-    # the sgu early task's weights loaded paired (``gemv.chunk_ops``): whole
-    # lines, its pairs held to the select at its MFMAs. Unpaired, a slab a
-    # load, for a width that spilled paired (``runner._lean_width``); only
-    # that build's symbol names it (``symbol``)
-    early_paired: bool = field(default=True, metadata={"sym": "ep"})
     diag: bool = field(default=False, metadata={"sym": "g"})
     timeline: bool = field(default=False, metadata={"sym": "t"})
 
@@ -157,9 +153,6 @@ ABI = KernelAbi(
 #   waited for (``k2b.load_latq``; the route's bitmaps past the latent's LDS,
 #   ``k2b.mask_lds``)
 # - two of the latent's gather passes a poll (``k2b.load_latq_batched``)
-# - past one token group the router's and latent's x staged ``EARLY_AHEAD``
-#   units ahead of their MFMAs (``k2b.early_units``; the sgu keeps one: it
-#   spilled)
 # - where ``yield_pays``, the shared gate/up stages x once this rank's router
 #   and latent tasks multiplied theirs (ESTG, ``k2b.early_compute``)
 # Measured against K2 without them (8 ranks, K4, C12-weighted): -1.29% K2 for
@@ -168,9 +161,6 @@ ABI = KernelAbi(
 # Past this width the latent lands after the route, so gathering it first
 # only delays the route table: S15 0.8% faster with it, S20 0.6% slower.
 LATQ_FIRST_ROWS = 15
-# the router's and latent's x units ahead past one token group (their weights
-# 28 VGPRs; deeper only costs VGPRs)
-EARLY_AHEAD = 3
 
 
 def yield_pays(rows: int) -> bool:
@@ -182,15 +172,14 @@ def yield_pays(rows: int) -> bool:
     return groups(rows) == 1 and len(gemv.slabs(k2b.HIDDEN, rows)) > 1
 
 
-def peer_layout(s):
+def peer_layout(s) -> PeerLayout:
     """K2a's AR and DG regions, then K2b's (its RLOGP and LSQ past its
-    others, ``k2b.EXTRA_PEER``): name -> (byte offset, bytes)."""
-    pairs = {
-        "ar": k2a.ar_pairs(s),
-        "dg": k2a.dg_pairs(s),
-        **k2b.peer_pairs(s, k2b.EXTRA_PEER),
-    }
-    return pair_layout(pairs.items())
+    others, ``k2b.EXTRA_PEER``), every one put into by the TP ranks."""
+    pairs = [("ar", k2a.ar_pairs(s)), ("dg", k2a.dg_pairs(s))]
+    pairs += list(k2b.peer_pairs(s, k2b.EXTRA_PEER).items())
+    return PeerLayout(
+        ((name, n, Writers.GROUP) for name, n in pairs), {Writers.GROUP: TP_}
+    )
 
 
 def peer_bytes(s):
@@ -291,22 +280,8 @@ def stage_routes(c, bid):
     stamp(c["tl_on"], c["tls"], c["tid"], 10)
 
 
-_BUILDS: dict = {}
-
-
-def symbol(key: K2Build) -> str:
-    """``key``'s kernel symbol. Only the lean (unpaired) build names ``ep``:
-    the default's symbol is what log readers match, and LLVM's register
-    choice can shift with the symbol alone."""
-    sym = symbol_params(key)
-    if key.early_paired:
-        del sym["ep"]
-    return kernel_symbol("k3_mono_k2", **sym)
-
-
+@builds(K2Build, ABI)
 def build(key: K2Build):
-    if key in _BUILDS:
-        return _BUILDS[key]
     s, ns = key.tokens, key.nblocks + 1
     # past one token group (``TG``) the per-token stages run a group at a
     # time, so their LDS holds one group; the latent ug multiplies is the
@@ -351,7 +326,7 @@ def build(key: K2Build):
         tls: fx.Array[fx.Int64, TL_POINTS, 16]
 
     keyed = key_tuple(key, _SOURCES)
-    name = symbol(key)
+    name = kernel_symbol("k3_mono_k2", **symbol_params(key))
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def k2(
@@ -402,12 +377,11 @@ def build(key: K2Build):
         else:
             mb = Mailbox(layer)
         bases = peer_bases(peers, TP_)
-        own = load_ptr64(peers, rank)
+        own = bases[rank]
         peer = {}
         for region in k2b.PEER_REGIONS + ("ar", "dg") + k2b.EXTRA_PEER:
-            off = play[region][0]
-            peer[region] = [preg(b, off, region) for b in bases]
-            peer[region + "_own"] = preg(own, off, region)
+            peer[region] = [preg(b, play, region) for b in bases]
+            peer[region + "_own"] = preg(own, play, region)
         c = {
             "S": s,
             "G": G,
@@ -424,14 +398,12 @@ def build(key: K2Build):
             "eps": key.eps,
             "out_eps": key.out_eps,
             "ln_eps": key.ln_eps,
-            "early_paired": key.early_paired,
             # the hand-offs and front staging below, the same sums each
             # (``k2b``'s stages keep their original paths without them)
             "latq_first": latq_first,
             "batch_polls": True,
             "route_parts": True,
             "ln_sq": True,
-            "early_ahead": EARLY_AHEAD,
             "latq_batch": k2b.latq_passes(s) > 1,
             "early_yield": early_yield,
             "put": mb.put,
@@ -660,7 +632,6 @@ def build(key: K2Build):
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     ABI.check(k2, launch)
-    _BUILDS[key] = launch
     return launch
 
 

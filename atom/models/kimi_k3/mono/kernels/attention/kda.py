@@ -49,6 +49,7 @@ from atom.models.kimi_k3.mono.config import TOKEN_GROUP, group_rows, groups
 from atom.models.kimi_k3.mono.kernels import token_groups
 from atom.models.kimi_k3.mono.sources import SOURCES
 from atom.mono.device import gemv
+from atom.mono.device.lane_max import lane_max
 from atom.mono.device.ops import (
     CM_DEV,
     bf_hi,
@@ -68,7 +69,6 @@ from atom.mono.device.ops import (
     rsrc,
     traced,
     uniform,
-    wave_max,
 )
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.device.sync import Mailbox, publish, sreg
@@ -78,6 +78,7 @@ from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task
 from atom.mono.plan.layout import PAIR_BYTES, pair_layout
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.kernels import builds
 
 HIDDEN = 7168
 NA = 56  # attn CTAs
@@ -277,13 +278,12 @@ class KdaPreBuild:
     replay_window: int = field(default=0, metadata={"sym": "w"})
     # column groups a ``gemv_groups`` unit (a staging: a load round trip and a
     # barrier). Two take that latency half as often; one holds half the weights
-    # in flight, leaving the VGPRs x loaded ahead needs (``gemv_staging``), or
-    # a build that spilled with two (``runner._lean_width``)
+    # in flight, leaving the VGPRs x loaded ahead needs (``gemv_staging``)
     gemv_unit: int = field(default=2, metadata={"sym": "u"})
     # units a ``gemv_groups`` unit's x is loaded ahead of its MFMAs (held in
     # VGPRs meanwhile): x was just written by other CTAs, so one unit ahead
-    # left its L2 / MALL latency exposed every unit. A unit less for a build
-    # that spilled (``runner._lean_width``)
+    # left its L2 / MALL latency exposed every unit. Fewer where more spill
+    # (``LEAN_STAGING``)
     x_ahead: int = field(default=1, metadata={"sym": "a"})
     kda0: int = field(default=0, metadata={"sym": "k0"})  # the first KDA task's CTA
     # column-group units a ``gemv_groups`` unit's weights are issued ahead of
@@ -562,7 +562,7 @@ def stage_gate(c, t):
         rstd = hw_rsq(sq * fx.Float32(1.0 / HIDDEN) + fx.Float32(c["eps"]))
         logit = dt * rstd * fx.Float32(LOG2E)
         logit = (lane < ns).select(logit, fx.Float32(-3.0e38))
-        m = wave_max(logit)
+        m = lane_max(logit)
         ex = (lane < ns).select(hw_exp2(logit - m), fx.Float32(0.0))
         den = butterfly(ex, (32, 16, 8, 4, 2, 1))
         if lane < ns:
@@ -791,21 +791,23 @@ def attnres(c, task, sg, on, tls):
     stamp(on, tls, c["tid"], 3)
 
 
-def gemv_staging(s: int, w_ahead: bool = True) -> dict:
+def gemv_staging(s: int) -> dict:
     """``gemv_groups``' staging for an s-row step (``KdaPreBuild.gemv_unit`` /
     ``x_ahead``): from three token groups on, a column group a unit with x
-    four units ahead; else two groups a unit with x one ahead.
+    four units ahead; else two groups a unit with x one ahead; a width that
+    spills at those, its ``LEAN_STAGING``.
 
-    ``w_ahead``: at two groups whose second holds at most ``W_AHEAD_TAIL``
-    rows, the weights two column groups ahead (off: the staging a lean
-    rebuild falls back to, ``runner._lean_k1``). A wave's
+    At two groups whose second holds at most ``W_AHEAD_TAIL`` rows, the
+    weights two column groups ahead (``w_ahead``). A wave's
     loads complete in issue order (vmcnt), so an x load issued after a unit's
     weights, stored (waited for) ``x_ahead`` - 1 units on, waits for them too:
     the weights stay in flight their two column groups (2 G units) only with x
     2 G - 1 ahead, more only costs VGPRs. Only there does that fit them (the
     short group's x is one 16 B chunk a thread); elsewhere it spills."""
+    if s in LEAN_STAGING:
+        return dict(LEAN_STAGING[s])
     g = groups(s)
-    if w_ahead and g == 2 and s - TG <= W_AHEAD_TAIL:
+    if g == 2 and s - TG <= W_AHEAD_TAIL:
         return {"gemv_unit": 1, "w_ahead": 2, "x_ahead": 2 * g - 1}
     return {"gemv_unit": 1, "x_ahead": 4} if g >= 3 else {}
 
@@ -814,6 +816,12 @@ def gemv_staging(s: int, w_ahead: bool = True) -> dict:
 # thread up to 4 rows, the only shape where the deeper weights fit; S20-shaped
 # steps (B4 at K4) measured K1 -6.8% (T0, same sums)
 W_AHEAD_TAIL = 4
+
+# K4 (5-row) widths whose staging above spills (gfx950 AOT, both state pools,
+# with and without ReplaySSM): a column group a unit, x fewer units ahead --
+# the same sums, served on mono where the build gate would refuse them.
+# shortcut: K4 widths only; other widths that spill still take the original path
+LEAN_STAGING = {25: {"gemv_unit": 1}, 45: {"gemv_unit": 1, "x_ahead": 3}}
 
 
 def xu_row(unit):
@@ -1695,12 +1703,8 @@ def kda_tasks(c, on, tls):
 
 
 # ---------------------------------------------------------------- kernel
-_BUILDS: dict = {}
-
-
+@builds(KdaPreBuild, ABI)
 def build(key: KdaPreBuild):
-    if key in _BUILDS:
-        return _BUILDS[key]
     s, L = key.tokens, key.qlen
     ns = key.nblocks + 1
     lay = scratch_layout(key)
@@ -2021,5 +2025,4 @@ def build(key: KdaPreBuild):
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     ABI.check(kda_pre, launch)
-    _BUILDS[key] = launch
     return launch

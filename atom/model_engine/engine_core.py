@@ -14,7 +14,9 @@ import zmq
 from atom.config import Config
 from atom.distributed.group_agreement import group_max_each
 from atom.kv_transfer.disaggregation import KVOutputAggregator
+from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
 from atom.kv_transfer.disaggregation.types import connector_metadata_has_work
+from atom.kv_transfer.engine_step_hooks import kv_transfer_step_hooks
 from atom.metrics.scheduler import SchedulerMetrics
 from atom.model_engine.async_proc import AsyncIOProcManager
 from atom.model_engine.dp_sync_gate import MAX_DP_SYNC_INTERVAL, DPSyncGate
@@ -62,8 +64,29 @@ logger = logging.getLogger("atom")
 # would fire one worker RPC round per spin; 1ms matches the PP head's existing
 # idle token-poll timeout and is far below any transfer latency.
 KV_IDLE_DRAIN_INTERVAL_S = 0.001
+# ATOM_DP_IDLE_WHEN_BLOCKED: how long a DP loop whose only work is blocked on a
+# tier lookup or load sleeps before it votes again. A sleep rather than
+# `yield_gil`: the lookup and load threads it waits on share this process's
+# GIL, and a loop spinning on it slows them down.
+BLOCKED_IDLE_SLEEP_S = 0.0005
 # How long a busy loop that finds its engine held sleeps before it looks again.
 HELD_POLL_S = 0.01
+# Longest an idle busy loop waits for input before its periodic work runs again.
+IDLE_WAIT_S = 0.01
+
+
+def dp_idle_when_blocked(config: Config) -> bool:
+    """Whether `ATOM_DP_IDLE_WHEN_BLOCKED` asks this DP engine to vote only
+    work a pass could forward. An explicit value is used as is, on any role.
+    Unset, it is on only on a P/D prefill instance (`kv_producer`), where an
+    arrival at an idle P otherwise waits out a ~110 ms eager DP dummy behind
+    its own Store lookup; an aggregated server and a decode instance keep the
+    plain vote, as measured. The prefill delayer still turns it off
+    (`DPEngineCoreProc._resolve_idle_when_blocked`)."""
+    enabled = envs.ATOM_DP_IDLE_WHEN_BLOCKED
+    if enabled is None:
+        enabled = disaggregated_kv_role(config) == "kv_producer"
+    return enabled
 
 
 def yield_gil() -> None:
@@ -113,6 +136,10 @@ class EngineCore:
     # Whether the engine reports its prefill backlog to the CoreManager
     # (`share_cache` routing); the data-parallel engine turns it on.
     _report_backlog = False
+    # Objects called around every step: `before_schedule()` ahead of
+    # `schedule()`, `on_forward_done(seconds)` after a real forward or a DP
+    # dummy forward (`atom.kv_transfer.engine_step_hooks`). None by default.
+    step_hooks: tuple = ()
 
     def __init__(self, config: Config, input_address: str, output_address: str):
         self.label = "Engine Core"
@@ -121,7 +148,8 @@ class EngineCore:
         self._ingested_seqs = 0
         self._last_backlog_report: tuple[int, int] | None = None
         self._next_backlog_report = 0.0
-        self._kv_progress_event = threading.Event()
+        # Set by every input put and worker KV output: wakes a waiting busy loop.
+        self._wake_event = threading.Event()
         self.input_queue = queue.Queue[Sequence]()
         self.output_queue = queue.Queue[list[Sequence]]()
         self.stream_output_queue = (
@@ -189,7 +217,7 @@ class EngineCore:
                 config,
                 local_proc_num=config.tp_size_local if config.is_multinode_tp else None,
                 on_worker_failure=self._send_engine_dead,
-                kv_progress_event=self._kv_progress_event,
+                kv_progress_event=self._wake_event,
             )
             self._post_model_load_hook()
             block_info = self.runner_mgr.call_func("get_num_blocks", wait_out=True)
@@ -287,6 +315,7 @@ class EngineCore:
         self.kv_transfer_enabled = bool(config.kv_transfer_config)
         self._next_idle_kv_drain = 0.0
         if self.kv_transfer_enabled:
+            self.step_hooks = kv_transfer_step_hooks(self, config)
             # Physical: one output per launched worker, else this waits forever.
             self.kv_aggregator = KVOutputAggregator(world_size=config.tp_world_size)
 
@@ -329,6 +358,7 @@ class EngineCore:
                 token_usage_low_watermark=envs.ATOM_PREFILL_DELAYER_TOKEN_USAGE_LOW_WATERMARK,
                 max_queue_ms=envs.ATOM_PREFILL_DELAYER_MAX_QUEUE_MS,
                 prefill_decode_interval=envs.ATOM_PREFILL_DECODE_INTERVAL,
+                prefill_ramp=envs.ATOM_PREFILL_INITIAL_RAMP,
                 exchange_prefill_costs=self.scheduler.cost_balance,
                 cost_gate=envs.ATOM_PREFILL_DELAYER_COST_GATE,
                 admit_policy=config.prefill_admit_policy,
@@ -600,6 +630,8 @@ class EngineCore:
                     self.scheduler.engine_stats.note_idle(now)
                     if self.has_pending_kv_work():
                         self._advance_idle_kv_transfer()
+                    else:
+                        self._wait_for_input()
                     yield_gil()
         finally:
             try:
@@ -646,7 +678,9 @@ class EngineCore:
         # Clear before scheduling/polling, never between checking progress and
         # waiting. Arrivals during this step remain latched until the next step.
         if self.kv_transfer_enabled:
-            self._kv_progress_event.clear()
+            self._wake_event.clear()
+        for hook in self.step_hooks:
+            hook.before_schedule()
         result = self.scheduler.schedule()
 
         # Surface admit-rejected seqs (those `_unschedulable_reason` flags in
@@ -682,9 +716,12 @@ class EngineCore:
             self.scheduler.compute_detailed_aggregates(scheduled_batch, seqs)
             tracing.record_forward(scheduled_batch, seqs)
             self.scheduler.metrics.record_forward(scheduled_batch, seqs)
+            fwd_start = time.monotonic()
             fwd_out = self.runner_mgr.call_func(
                 "forward", scheduled_batch, wait_out=True
             )
+            for hook in self.step_hooks:
+                hook.on_forward_done(time.monotonic() - fwd_start)
             if (
                 self.scheduler.prefill_delayer is not None
                 and scheduled_batch.total_seqs_num_prefill > 0
@@ -713,7 +750,14 @@ class EngineCore:
         # Work queued before the event was cleared must also prevent sleeping.
         if not self.input_queue.empty() or not self.utility_queue.empty():
             return
-        self._kv_progress_event.wait(KV_IDLE_DRAIN_INTERVAL_S)
+        self._wake_event.wait(KV_IDLE_DRAIN_INTERVAL_S)
+
+    def _wait_for_input(self) -> None:
+        """Sleep until the input thread queues work, a worker's KV output arrives, or
+        `IDLE_WAIT_S` passes: a spinning loop holds the GIL the input thread needs."""
+        self._wake_event.clear()  # before the reads: a later put sets it again
+        if self.input_queue.empty() and self.utility_queue.empty():
+            self._wake_event.wait(IDLE_WAIT_S)
 
     def _postprocess(self, seqs, fwd_out, batch):
         if self._report_backlog:
@@ -824,6 +868,12 @@ class EngineCore:
     def _poll_kv_transfer_progress(self) -> bool:
         if not self.kv_transfer_enabled:
             return False
+        kvoutput = self._collect_kv_transfer_progress()
+        return kvoutput is not None and not kvoutput.is_empty()
+
+    def _collect_kv_transfer_progress(self):
+        """Apply the workers' completion answer if every rank has given it
+        (and request the next); None while it is still out."""
         kvoutput = self.runner_mgr.call_func_with_aggregation("async_proc_aggregation")
         self.scheduler._update_from_kv_xfer_finished(kvoutput)
         # Reclaim any offload save whose completion report never came (LMCache
@@ -832,7 +882,7 @@ class EngineCore:
         reconcile = getattr(self.scheduler, "_reconcile_stalled_deferred_saves", None)
         if callable(reconcile):
             reconcile()
-        return kvoutput is not None and not kvoutput.is_empty()
+        return kvoutput
 
     def _poll_dynamic_chunking_calibration(self) -> None:
         """Install a freshly calibrated chunk latency model, if one is ready.
@@ -1028,21 +1078,21 @@ class EngineCore:
                             f"{self.label}: input get {request_type} {req_ids}"
                         )
                         self.input_queue.put_nowait(reqs)
-                        self._kv_progress_event.set()
+                        self._wake_event.set()
                         self._offer_tier_lookups(reqs)
                     elif request_type == EngineCoreRequestType.DP_PREFIX_CREDIT:
                         self.input_queue.put_nowait((request_type, reqs))
-                        self._kv_progress_event.set()
+                        self._wake_event.set()
                     elif request_type == EngineCoreRequestType.UTILITY:
                         cmd = reqs.get("cmd") if isinstance(reqs, dict) else None
                         logger.debug(f"{self.label}: input get UTILITY command: {cmd}")
                         self.utility_queue.put_nowait((cmd, reqs))
                         self._has_pending_utility = True
-                        self._kv_progress_event.set()
+                        self._wake_event.set()
                     elif request_type == EngineCoreRequestType.SHUTDOWN:
                         logger.debug(f"{self.label}: input get {request_type}")
                         self.input_queue.put_nowait([get_exit_sequence()])
-                        self._kv_progress_event.set()
+                        self._wake_event.set()
                         alive = False
                         reason = request_type
             logger.debug(f"{self.label}: input thread exit due to {reason}")
@@ -1124,6 +1174,32 @@ class DPEngineCoreProc(EngineCore):
         self._init_prefill_delayer(config, self.dp_group)
         # `share_cache` routing reads each rank's own prefill backlog.
         self._report_backlog = config.dp_load_balance == "share_cache"
+        self._idle_when_blocked = self._resolve_idle_when_blocked(config)
+        # Reduced by `_sync_dp_state`: some rank's vote hid unfinished work.
+        self._dp_group_hidden_work = False
+        # Reduced by `_sync_dp_state`: some rank of the group has a running decode.
+        self.dp_group_decoding = False
+
+    def _resolve_idle_when_blocked(self, config: Config) -> bool:
+        """`ATOM_DP_IDLE_WHEN_BLOCKED`: whether this rank reports work to its DP
+        group only when a pass could produce a batch (`has_forward_work`).
+        Defaults by P/D role (`dp_idle_when_blocked`). Off with a prefill
+        delayer, whose cadence counts passes: it needs
+        `ATOM_ENABLE_PREFILL_DELAYER=0`. The delayer is on by default with DP,
+        so the role default alone stays quiet; only an explicit setting that
+        the delayer overrides is warned about."""
+        if not dp_idle_when_blocked(config):
+            return False
+        if self.scheduler.prefill_delayer is not None:
+            if envs.ATOM_DP_IDLE_WHEN_BLOCKED is not None:
+                logger.warning(
+                    "%s: ATOM_DP_IDLE_WHEN_BLOCKED ignored with the prefill "
+                    "delayer on (set ATOM_ENABLE_PREFILL_DELAYER=0)",
+                    self.label,
+                )
+            return False
+        logger.info("%s: ATOM_DP_IDLE_WHEN_BLOCKED on", self.label)
+        return True
 
     def _init_data_parallel(self, config: Config):
         dp_rank = config.parallel_config.data_parallel_rank
@@ -1155,6 +1231,9 @@ class DPEngineCoreProc(EngineCore):
 
     def busy_loop(self):
         shutdown = False
+        # Set once the group agreed to shut down: ATOM_DP_IDLE_WHEN_BLOCKED's
+        # narrower vote no longer applies (see the exit below), on every rank.
+        draining = False
         metrics_interval = envs.ATOM_METRICS_UPDATE_INTERVAL_S
         next_metrics_push = 0.0
         try:
@@ -1181,13 +1260,38 @@ class DPEngineCoreProc(EngineCore):
                     or self._weight_sync_fenced
                     or self._generation_paused
                 )
-                local_unfinished = not self.scheduler.is_finished() and not local_held
-
+                idle_when_blocked = self._idle_when_blocked and not draining
                 # MAX-reduced: one held rank holds every rank of the group, so
                 # their forwards stay paired.
                 if sync_now:
+                    # This rank's vote. By default any unfinished state,
+                    # `deferred_free_blocks` included, so a group whose only
+                    # work is waiting runs DP dummy forwards back to back. With
+                    # ATOM_DP_IDLE_WHEN_BLOCKED only what a pass could forward
+                    # (`has_forward_work`); the idle drain below advances the
+                    # rest. Only on rounds that sync, so a skipped round sends
+                    # no lookups and starts no defer windows.
+                    if not idle_when_blocked:
+                        local_unfinished = (
+                            not self.scheduler.is_finished() and not local_held
+                        )
+                        local_hidden = False
+                    elif local_held:
+                        # Held first: a held rank runs no pass, so it must not
+                        # send lookups or start their defer windows.
+                        local_unfinished = local_hidden = False
+                    else:
+                        local_unfinished = self.scheduler.has_forward_work()
+                        # Work this narrower vote hides (blocked requests,
+                        # deferred frees), reduced with the vote; see the
+                        # shutdown exit below.
+                        local_hidden = (
+                            not local_unfinished and not self.scheduler.is_finished()
+                        )
                     global_has_unfinished, global_shutdown, global_held = (
-                        self._sync_dp_state(local_unfinished, shutdown, local_held)
+                        self._sync_dp_state(
+                            local_unfinished, shutdown, local_held, local_hidden
+                        )
                     )
                     if gate is not None:
                         gate.synced(global_has_unfinished, global_shutdown, global_held)
@@ -1201,6 +1305,14 @@ class DPEngineCoreProc(EngineCore):
                     )
 
                 if global_shutdown and not global_has_unfinished:
+                    if self._dp_group_hidden_work:
+                        # Some rank's blocked request or deferred free voted
+                        # "no work": every rank votes as with the flag off from
+                        # here, so they settle before the exit as they do off.
+                        # A reduced value, so all ranks switch on this pass
+                        # whatever their own setting.
+                        draining = True
+                        continue
                     logger.info(
                         f"{self.label}: All DP ranks agreed to shutdown, exiting busy_loop"
                     )
@@ -1219,11 +1331,23 @@ class DPEngineCoreProc(EngineCore):
                     self.scheduler.engine_stats.note_idle(now)
                     if self.scheduler.prefill_delayer is not None:
                         self.scheduler.prefill_delayer.notify_idle()
-                    if self.has_pending_kv_work():
+                    # The PAGE checkpoint copies the last batch issued complete
+                    # in the next `schedule()`, which an idle pass never runs:
+                    # finish them here, before the drain publishes state work,
+                    # so they turn READY (reusable, evictable, storable to the
+                    # CPU tier) instead of staying COPYING with their pins
+                    # (`BlockManager.complete_previous_checkpoint_batch`).
+                    self.scheduler.block_manager.complete_previous_checkpoint_batch()
+                    blocked = idle_when_blocked and bool(self.scheduler.waiting)
+                    if self.has_pending_kv_work() or blocked:
                         # Local RPCs only. Anything that reaches schedule()
                         # would run the delayer's cross-DP all_reduce off
                         # lockstep, so the idle drain must stay off that path.
+                        # A request blocked on its tier load is waiting too:
+                        # the poll is what settles it.
                         self._advance_idle_kv_transfer()
+                    if blocked:
+                        time.sleep(BLOCKED_IDLE_SLEEP_S)
                     continue
 
                 self.scheduler.engine_stats.note_busy(now)
@@ -1281,7 +1405,12 @@ class DPEngineCoreProc(EngineCore):
         return value
 
     def _execute_dummy_batch(self):
+        fwd_start = time.monotonic()
         fwd_out = self.runner_mgr.call_func("dummy_execution", wait_out=True)
+        # The dummy is paired with the peers' forwards: its wall time is the
+        # group's step, which is what a step hook measures against.
+        for hook in self.step_hooks:
+            hook.on_forward_done(time.monotonic() - fwd_start)
         if self.scheduler.running:
             # The tokens this rank's last real step sampled come back with this
             # forward (deferred output), and land like any step's.
@@ -1292,16 +1421,30 @@ class DPEngineCoreProc(EngineCore):
         local_has_unfinished: bool,
         local_shutdown: bool = False,
         local_held: bool = False,
+        local_hidden: bool = False,
     ) -> tuple[bool, bool, bool]:
+        """MAX-reduce this rank's flags over the DP group. `local_hidden`
+        (ATOM_DP_IDLE_WHEN_BLOCKED: unfinished work the vote left out) is
+        reduced too, into `_dp_group_hidden_work`; every rank sends it, so the
+        collective is the same whatever each rank's setting. So is whether
+        this rank has a running decode (`Scheduler.has_running_decode`), into
+        `dp_group_decoding`: some rank of the group decodes, so anything that
+        delays this rank's next forward delays those decodes at the collective
+        too (a step hook reads it). Kept until the next sync."""
+        local_decoding = self.scheduler.has_running_decode()
+        self._dp_group_hidden_work = local_hidden
+        self.dp_group_decoding = local_decoding
         if self._shutting_down:
             return local_has_unfinished, True, local_held
 
         try:
             state_tensor = torch.tensor(
                 [
-                    1 if local_has_unfinished else 0,
-                    1 if local_shutdown else 0,
-                    1 if local_held else 0,
+                    int(local_has_unfinished),
+                    int(local_shutdown),
+                    int(local_held),
+                    int(local_hidden),
+                    int(local_decoding),
                 ],
                 dtype=torch.int64,
                 device="cpu",
@@ -1309,10 +1452,11 @@ class DPEngineCoreProc(EngineCore):
             torch.distributed.all_reduce(
                 state_tensor, op=torch.distributed.ReduceOp.MAX, group=self.dp_group
             )
-            global_has_unfinished = state_tensor[0].item() == 1
-            global_shutdown = state_tensor[1].item() == 1
-            global_held = state_tensor[2].item() == 1
-            return global_has_unfinished, global_shutdown, global_held
+            # One decode for the five flags.
+            unfinished, shutdown, held, hidden, decoding = state_tensor.tolist()
+            self._dp_group_hidden_work = hidden == 1
+            self.dp_group_decoding = decoding == 1
+            return unfinished == 1, shutdown == 1, held == 1
         except RuntimeError as e:
             logger.warning(f"{self.label}: _sync_dp_state failed: {e}")
             self._shutting_down = True

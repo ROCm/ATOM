@@ -12,7 +12,7 @@ The rank's heads (``Dims.heads``) are tiles of 16. A ragged tile's (TP8: 8
 heads) dead heads read the last live head and write nothing.
 
 A token's keys sit in ``ATTENTION_KEYS_MAX`` = 640 fixed slots
-(``config_refusal``): the selection's 512 then the window's 128, or in a build
+(``config.atom_refusal``): the selection's 512 then the window's 128, or in a build
 whose keys hold no selection (``AttnPostBuild.attn_sel``: the DSpark draft's
 window and block) the window's 640, in chunks of 64 (``attention_plan``: a
 pass's kind its position; ``c["sel_slots"]`` the build's selection slots).
@@ -52,18 +52,16 @@ from atom.models.deepseek_v41.mono.kernels.dims import (
     HEAD_TILE,
     kvrow_scale0,
 )
-from atom.models.deepseek_v41.mono.kernels.mx import AMAX_FLOOR
 from atom.models.deepseek_v41.mono.step_meta import KMETA
 from atom.mono.device.mx import (
-    FP8_MAX,
     UNIT_SCALE,
     clamp_fp8,
-    code_ceil,
     mfma_scaled,
     pow2,
-    rcp_pow2,
+    quantize_fp8_code,
 )
 from atom.mono.device.ops import (
+    ballot,
     bf16_round,
     butterflies,
     butterfly,
@@ -73,6 +71,8 @@ from atom.mono.device.ops import (
     ld_i32,
     mfma_bf16,
     mxfp8_to_bf16x8,
+    pin_s,
+    pin_v,
     readlane,
     readlane64,
     rsrc,
@@ -81,6 +81,7 @@ from atom.mono.device.ops import (
 )
 from atom.mono.device.sync import Quad
 from atom.mono.plan.execution import BLOCKS, THREADS
+from atom.mono.plan.shard import Tiles
 
 CH, CHUNKS = aplan.CH, aplan.CHUNKS  # keys a chunk, chunks a token
 BK = 16  # keys a score wave (an MFMA's 16 rows)
@@ -103,7 +104,14 @@ COLS = 32  # an FP8 quant group's dims
 # the merge's LDS (words): V [8-column block][key][8 columns] (4 words a key's
 # block), P [head][key] (bf16 pairs), the heads' chunk maxima and partial sums,
 # the second key half's P V and the output [head][dim]
-MERGE_V_WORDS = SLICE // 8 * ATTENTION_KEYS_MAX * 4
+# V's block: V_SLOTS key slots of 4 words, 10 past ATTENTION_KEYS_MAX
+# (a stride of 10 400 B): unpadded (10 240 B = 0 mod 256 B) a 16-B landing
+# store's 8 lanes of one key, 8 blocks, hit the same banks (8-way); padded,
+# distinct ones. The PV's transposing reads stay 2-way either way. The
+# addresses keep the unpadded ones' form (slots, then words): the keys'
+# offsets stay the stores' and reads' immediates
+V_SLOTS = ATTENTION_KEYS_MAX + 10
+MERGE_V_WORDS = SLICE // 8 * V_SLOTS * 4
 # words a head's P row, padded: the PV reads 16 heads at one key
 P_ROW = ATTENTION_KEYS_MAX // 2 + 4
 MERGE_P_WORDS = HEAD_TILE * P_ROW
@@ -111,16 +119,35 @@ MERGE_STAT_WORDS = HEAD_TILE * CHUNKS
 MERGE_SUM_WORDS = HEAD_TILE * CHUNKS
 MERGE_TREE_WORDS = SLICE // 16 * 64 * 4
 MERGE_OUT_WORDS = HEAD_TILE * SLICE
+PV_GROUP = 4  # the PV's 16-slot blocks a branch (``_merge_pv``)
 
 
-def merge_groups(tokens) -> int:
-    """Head groups a 16-head tile in the merge (``attention_plan.merge_heads``)."""
-    return HEAD_TILE // aplan.merge_heads(tokens)
+def live_heads(tiles: Tiles) -> int:
+    """A head tile's live heads: the rank's where they fill no tile (TP8's
+    8), the merge's groups over them alone."""
+    return min(tiles.n, HEAD_TILE)
 
 
-def merge_tasks(tokens, tiles) -> int:
-    """The merge stage's tasks a step: (token, tile, head group, slice)."""
-    return tokens * tiles * merge_groups(tokens) * SLICES
+def merge_heads(tokens, tiles: Tiles) -> int:
+    """Heads a merge task of a step over the rank's head ``tiles``
+    (``attention_plan.merge_heads``)."""
+    return aplan.merge_heads(tokens, tiles.count, SLICES, BLOCKS, live_heads(tiles))
+
+
+def merge_groups(tokens, tiles: Tiles) -> int:
+    """Head groups of a tile's live heads in the merge."""
+    return live_heads(tiles) // merge_heads(tokens, tiles)
+
+
+def merge_slices(tokens, tiles: Tiles) -> int:
+    """Dim slices a merge task (``attention_plan.merge_slices``)."""
+    return aplan.merge_slices(tokens, tiles.count, SLICES, BLOCKS, live_heads(tiles))
+
+
+def merge_tasks(tokens, tiles: Tiles) -> int:
+    """The merge stage's tasks a step: (token, tile, head group, slices)."""
+    per = SLICES // merge_slices(tokens, tiles)
+    return tokens * tiles.count * merge_groups(tokens, tiles) * per
 
 
 NEG = -3.4028234663852886e38
@@ -205,14 +232,16 @@ def _new_rows(c, t):
     block = c["block_rows"]
     if const_expr(block):
         return fx.Int32(block), t - t % block + (block - 1)
-    kmeta = c["args"]["kmeta"]
+    # a lane a step row (S <= a wave's lanes): the rows before t of another
+    # request, one load a lane; t's run its rows past the last of them (none:
+    # ctlz of 0 is the width, the last row -1)
+    assert c["S"] <= 64
+    kmeta, lane = c["args"]["kmeta"], c["lane"]
     base = ld_i32(kmeta, t * KMETA + 3)
-    run, own = fx.Int32(1), fx.Int32(1)
-    for k in range(1, c["S"]):
-        same = (t - k >= 0) & (ld_i32(kmeta, fx.max(t - k, 0) * KMETA + 3) == base)
-        own = same.select(own, fx.Int32(0))
-        run = run + own
-    return run, t
+    other = ld_i32(kmeta, fx.min(lane, c["S"] - 1) * KMETA + 3)
+    differ = ballot((lane < t) & (other != base))
+    last = fx.Int32(63) - fx.Int32(fx.ctlz(differ))
+    return t - last, t
 
 
 def _slot_valid(meta, slot):
@@ -310,10 +339,7 @@ def _q_step(c, row, g, st):
         for i in range_constexpr(16):
             amax = fx.max(amax, abs(v[i]))
         amax = butterfly(amax, (16,), fx.max)
-        code = code_ceil(
-            fx.max(amax, fx.Float32(AMAX_FLOOR)) * fx.Float32(1.0 / FP8_MAX)
-        )
-        inv = rcp_pow2(code)
+        code, inv = quantize_fp8_code(amax)
         words += [
             fp8_pack4(*[clamp_fp8(v[4 * k + i] * inv) for i in range(4)])
             for k in range(4)
@@ -488,15 +514,31 @@ def _keys(c, t):
     n_sel = ip.selected(fx.Int32(ld_dev(a["sbound"], t)))
     first_slot = first % a["ring_slots"]
     new = _new_rows(c, t)
-    fresh = None
-    if const_expr(c.get("cp_ratio")):
-        # a compressing layer kernel: (ratio, the request's first position of
-        # the step, the token's) -- which selected entries this launch writes;
-        # the request's rows before t and t itself: ``new`` less those past it
-        pos = ld_i32(a["pos"], 2 * t)
-        n_new, last = new
-        fresh = (c["cp_ratio"], pos - (n_new - (last - t) - 1), pos, c["S"])
-    return n_sel, first_slot, base, count, t, new, c["sel_slots"], fresh
+    return n_sel, first_slot, base, count, t, new, c["sel_slots"], fresh_span(c, t, new)
+
+
+def fresh_span(c, t, new):
+    """A compressing layer kernel (``cp_ratio``): (ratio, the request's first
+    position of the step, token t's, S) -- which selected entries this launch
+    writes (``fresh_entry``); the request's rows before t and t itself:
+    ``new`` (``_new_rows``) less those past it. None elsewhere."""
+    if const_expr(not c.get("cp_ratio")):
+        return None
+    pos = ld_i32(c["args"]["pos"], 2 * t)
+    n_new, last = new
+    return (c["cp_ratio"], pos - (n_new - (last - t) - 1), pos, c["S"])
+
+
+def fresh_entry(fresh, t, ci):
+    """Token t's selected entry of compressed index ``ci`` in a compressing
+    layer kernel (``fresh_span``): whether this launch writes it -- index in
+    [p_first // ratio, (pos + 1) // ratio): completed at or before t's
+    position, not before the step -- and its step row as ``_key_base`` takes
+    it, -1 - its ``kvrow`` row (S + r for the step row r completing it, <= t)."""
+    ratio, p_first, pos, s = fresh
+    step_row = -1 - (s + t - (pos - (ratio * ci + ratio - 1)))
+    this_step = (ci >= p_first // ratio) & (ci < (pos + 1) // ratio)
+    return this_step, step_row
 
 
 @traced
@@ -544,17 +586,12 @@ def _selected_row(meta, slot, word):
     indexer's ``(pool row, compressed index)``, ``index_score._selected_rows``),
     row 0 past the token's selection (its value masked; a layer without one
     passes a dummy ``sel``). A compressing layer kernel's entry this launch
-    writes for the token -- index in [p_first // ratio, (pos + 1) // ratio):
-    completed at or before its position, not before the step -- is
-    -1 - (S + r), r the step row completing it (<= t): its ``kvrow`` row
+    writes for the token (``fresh_entry``) is -1 - its ``kvrow`` row
     (``_key_base``)."""
     n_sel, fresh = meta[0], meta[7]
     row, ci = word
     if const_expr(fresh is not None):
-        ratio, p_first, pos, s = fresh
-        t = meta[4]
-        step_row = -1 - (s + t - (pos - (ratio * ci + ratio - 1)))
-        this_step = (ci >= p_first // ratio) & (ci < (pos + 1) // ratio)
+        this_step, step_row = fresh_entry(fresh, meta[4], ci)
         row = this_step.select(step_row, row)
     return fx.Int32((slot < n_sel).select(row, 0))
 
@@ -628,7 +665,8 @@ def stage_attn_score(c, task, per):
         aplan.chunk_written(cg * per + i, n_sel, count, sel_slots) for i in range(per)
     ]
     if written[0] if per == 1 else written[0] | written[1]:
-        slot_w = fx.min(wave, SCORE_WAVES * per - 1)
+        # opaque: the rows' LDS addresses (``_rows_to_lds``) stay in the task
+        slot_w = pin_s(fx.min(wave, SCORE_WAVES * per - 1))
         chunk = cg * per + slot_w // SCORE_WAVES
         key0 = chunk * CH + slot_w % SCORE_WAVES * BK
         slot = _key_row(a, t, meta, key0 + head)
@@ -721,16 +759,25 @@ def _score_keys(c, t, tile, chunk, key0, qh, live, meta, kws, qws):
 
 
 def merge_task(task, tokens, tiles):
-    """Merge task ``task`` -> (token, head tile, head group, slice)."""
-    t, tile, rest = tile_task(task, merge_groups(tokens) * SLICES, tiles)
-    return t, tile, rest // SLICES, rest % SLICES
+    """Merge task ``task`` -> (token, head tile, head group, first slice)."""
+    n = merge_slices(tokens, tiles)
+    per = SLICES // n
+    t, tile, rest = tile_task(task, merge_groups(tokens, tiles) * per, tiles)
+    return t, tile, rest // per, rest % per * n
 
 
 @traced
-def stage_attn_merge(c, t, tile, hg, sl, mh):
-    """Token t, heads ``mh`` hg .. of ``tile``, dims 64 sl .. -> ``att["out"]``
-    [head][64] (f32 of bf16), barriers included: every key's values landed
-    while the scores come, then one poll of them."""
+def stage_attn_merge(c, t, tile, head_group, sl0, mh, n, slice_out):
+    """Token t, heads ``mh`` head_group .. of ``tile``, dim slices sl0 .. sl0 + n: the
+    first slice's values landed while the scores come, then one poll of them
+    and the softmax, for every slice; a slice's P V -> ``att["out"]`` [head]
+    [64] (f32 of bf16), barriers included. A slice's values issue once the one
+    before has landed (the second's past the scores' poll, which they would
+    hold back), and land before the slice before puts its output (their wait
+    would take the puts' acknowledgements). ``slice_out`` (load, finish): a
+    slice's loads issued before its P V, ``finish(sl, loaded)`` after its
+    ``att["out"]``."""
+    load, finish = slice_out
     d, a = c["d"], c["args"]
     await_selection(c, t)
     sels = _sel_words(c, t)
@@ -738,7 +785,7 @@ def stage_attn_merge(c, t, tile, hg, sl, mh):
     h = c["tid"] // 32 % mh
     sink = fx.Float32(
         bo.buffer_load(
-            rsrc(a["sink"]), tile_head(d, tile, hg * mh + h)[0], vec_width=1,
+            rsrc(a["sink"]), tile_head(d, tile, head_group * mh + h)[0], vec_width=1,
             dtype=T.f32,
         )
     )  # fmt: skip
@@ -747,10 +794,24 @@ def stage_attn_merge(c, t, tile, hg, sl, mh):
         # (``_new_rows`` >= 1): the poll unconditional, in flight with the
         # metadata's loads instead of after them (``await_step_rows``)
         c["k1_poll"]([(c["krdy"], c["lane"] % c["S"], 1)])
-    _merge_values_land(c, _merge_values(c, t, meta, sl, sels), meta, sl)
-    _merge_softmax(c, t, tile, hg, mh, meta, sink * fx.Float32(LOG2E))
+    _merge_values_land(c, _merge_values(c, t, meta, sl0, sels), meta, sl0)
+    got = _merge_poll(c, t, tile, head_group, mh, meta)
+    ahead = _merge_values(c, t, meta, sl0 + 1, sels) if n > 1 else None
+    _merge_softmax(c, mh, meta, sink * fx.Float32(LOG2E), got)
     gpu.barrier()
-    _merge_out(c, _merge_pv(c, meta, mh), mh)
+    for k in range_constexpr(n):
+        sl = sl0 + k
+        loaded = load(sl)
+        pv = _merge_pv(c, meta, mh)
+        # ``_merge_out``'s barriers: every wave's P V read V before it lands again
+        _merge_out(c, pv, mh)
+        if const_expr(k + 1 < n):
+            _merge_values_land(c, ahead, meta, sl + 1)
+            if const_expr(k + 2 < n):
+                ahead = _merge_values(c, t, meta, sl + 2, sels)
+        finish(sl, loaded)
+        if const_expr(k + 1 < n):
+            gpu.barrier()
 
 
 def _sel_words(c, t):
@@ -782,6 +843,11 @@ def _merge_values(c, t, meta, sl, sels):
             row = _selected_row(meta, slot, sels[i])
         else:
             row = _window_row(a, t, meta, slot - sel_slots)
+        if merge_slices(c["S"], c["d"].head_tiles) > 1:
+            # the row's addresses at this slice's loads: a task's later
+            # slices would hold every pass's 64-bit pointers (an FP8 row's
+            # two planes') through the P V before them
+            row = pin_v(row)
         code = _ld_codes(c, row, col // COLS) if c["kv_fp8"] else None
         out.append((_ld_row4(c, a["pool"], row, col), code))
     return out
@@ -804,30 +870,38 @@ def _merge_values_land(c, vals, meta, sl):
             fx.Vector.from_elements(
                 [ok.select(words[e], fx.Int32(0)) for e in range(4)], fx.Int32
             ),
-            c["att"]["vt"] + (blk * ATTENTION_KEYS_MAX + key) * 4,
+            c["att"]["vt"] + (blk * V_SLOTS + key) * 4,
         )
 
 
-@traced
-def _merge_softmax(c, t, tile, hg, mh, meta, sink2):
+def _merge_poll(c, t, tile, head_group, mh, meta):
     """Thread (chunk group g, head h of the group, key pair j): the group's
     scores of chunks g, g + G, .. (``attention_plan.polled_chunk``; G =
-    512 / (32 mh)) in one poll; each chunk's max into LDS, then m = the max over
-    the chunks and the sink's (``sink2``: the sink x log2e); p = exp2(s - m),
-    bf16 into LDS P [head][key]; each chunk's sum of p (f32), m and the sink's
-    term's exponent per head into LDS."""
-    tid, d, att = c["tid"], c["d"], c["att"]
+    512 / (32 mh)) in one poll."""
+    tid, d = c["tid"], c["d"]
     groups = THREADS // (mh * 32)
     g, h, j = tid // (mh * 32), tid // 32 % mh, tid % 32
-    hh = tile_head(d, tile, hg * mh + h)[0] - tile * HEAD_TILE
+    hh = tile_head(d, tile, head_group * mh + h)[0] - tile * HEAD_TILE
     n_sel, count = meta[0], meta[3]
     ccs = [g + groups * i for i in range(-(-CHUNKS // groups))]
-    got = c["poll"](
+    return c["poll"](
         [
             (c["as"], Quad(_as(d, t, tile, aplan.polled_chunk(fx.min(cc, CHUNKS - 1), n_sel, count, c["sel_slots"]), hh, 2 * j) // 2), 2)
             for cc in ccs
         ]
     )  # fmt: skip
+
+
+@traced
+def _merge_softmax(c, mh, meta, sink2, got):
+    """``_merge_poll``'s scores ``got``: each chunk's max into LDS, then m =
+    the max over the chunks and the sink's (``sink2``: the sink x log2e);
+    p = exp2(s - m), bf16 into LDS P [head][key]; each chunk's sum of p (f32),
+    m and the sink's term's exponent per head into LDS."""
+    tid, att = c["tid"], c["att"]
+    groups = THREADS // (mh * 32)
+    g, h, j = tid // (mh * 32), tid // 32 % mh, tid % 32
+    ccs = [g + groups * i for i in range(-(-CHUNKS // groups))]
     svs = []
     for i in range_constexpr(len(ccs)):
         cc = ccs[i]
@@ -872,43 +946,69 @@ def _merge_softmax(c, t, tile, hg, mh, meta, sink2):
 def _merge_pv(c, meta, mh):
     """P V of the slice: wave w the 16 dims 16 (w % 4) .. over key half w // 4,
     a 16-slot block an MFMA (A = V^T by a transposing LDS read, B = P; a head
-    past the group zero), a block without a key skipped (the wave's
-    condition: the slots holding keys are a prefix of the selection's and of
-    the window's, which a block does not straddle, so its first slot says)."""
+    past the group zero), PV_GROUP blocks a branch: a group's LDS reads issue
+    together, one LDS round trip a group, not a block (20 a wave serially
+    before). A group without a key is skipped (the wave's condition: the slots
+    holding keys are a prefix of the selection's and of the window's, which a
+    block does not straddle, so its first slot says; a group inside one of
+    them likewise its first block). A block without a key in a taken group
+    adds exact +0 products (V +0 at its slots, ``_merge_values_land``; P +0,
+    exp2 of NEG - m): acc unchanged."""
     lane = c["lane"]
     wave, att = c["wave"], c["att"]
     g, n = lane // 16, lane % 16
     db, kh = wave % 4, wave // 4
     # ds_read_b64_tr_b16's source: lane (g, n) points at key 4 g + n // 4 of
     # the block, columns 4 (n % 4) .. + 4 of the dim block's 8-column pair
-    tr = ((2 * db + n % 4 // 2) * ATTENTION_KEYS_MAX + 4 * g + n // 4) * 4 + n % 2 * 2
+    tr = ((2 * db + n % 4 // 2) * V_SLOTS + 4 * g + n // 4) * 4 + n % 2 * 2
     nn = fx.min(n, mh - 1)
     blocks = ATTENTION_KEYS_MAX // 16 // 2
+    sb = c["sel_slots"] // 16  # the first window block
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
-    for b in range_constexpr(blocks):
-        kb = kh * blocks + b
+    for b0 in range_constexpr(0, blocks, PV_GROUP):
+        bs = list(range(b0, min(b0 + PV_GROUP, blocks)))
         nxt = acc
-        if _slot_valid(meta, kb * 16):
-            av = rocdl.ds_read_tr16_b64(
-                fx.Vector.make_type(4, fx.BFloat16),
-                fx.to_llvm_ptr(att["vt"] + (tr + kb * 16 * 4)),
-            ).result
-            pw = fx.Vector(
-                fx.ptr_load(
-                    att["p"] + (nn * P_ROW + (kb * 16 + 4 * g) // 2),
-                    result_type=fx.Vector.make_type(2, fx.Int32),
+        # one condition a group inside the selection or the window (either
+        # key half's: kh 0 or 1), its first block's; a group across their
+        # boundary takes any block's. (An OR of a group's four held the
+        # kernel's SGPRs, at their 104, to 36 B of scratch: refused.)
+        has_key = _slot_valid(meta, (kh * blocks + bs[0]) * 16)
+        if const_expr(any(h * blocks + b0 < sb <= h * blocks + bs[-1] for h in (0, 1))):
+            for b in bs[1:]:
+                has_key = has_key | _slot_valid(meta, (kh * blocks + b) * 16)
+        if has_key:
+            ops = []
+            for b in bs:
+                kb = kh * blocks + b
+                av = rocdl.ds_read_tr16_b64(
+                    fx.Vector.make_type(4, fx.BFloat16),
+                    fx.to_llvm_ptr(att["vt"] + (tr + kb * 16 * 4)),
+                ).result
+                pw = fx.Vector(
+                    fx.ptr_load(
+                        att["p"] + (nn * P_ROW + (kb * 16 + 4 * g) // 2),
+                        result_type=fx.Vector.make_type(2, fx.Int32),
+                    )
                 )
-            )
+                ops.append((av, pw))
+            group_acc = acc
+            # the head mask's compare in the group: not held over the loop
             live = n < mh
-            pw = fx.Vector.from_elements(
-                [live.select(pw[e], fx.Int32(0)) for e in range(2)], fx.Int32
-            )
-            nxt = fx.Vector(
-                rocdl.mfma_f32_16x16x16bf16_1k(
-                    T.vec(4, T.f32),
-                    [fx.Vector(av).bitcast(fx.Int16), pw.bitcast(fx.Int16), acc],
+            for av, pw in ops:
+                pw = fx.Vector.from_elements(
+                    [live.select(pw[e], fx.Int32(0)) for e in range(2)], fx.Int32
                 )
-            )
+                group_acc = fx.Vector(
+                    rocdl.mfma_f32_16x16x16bf16_1k(
+                        T.vec(4, T.f32),
+                        [
+                            fx.Vector(av).bitcast(fx.Int16),
+                            pw.bitcast(fx.Int16),
+                            group_acc,
+                        ],
+                    )
+                )
+            nxt = group_acc
         acc = nxt
     return acc
 

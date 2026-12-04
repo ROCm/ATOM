@@ -6,7 +6,7 @@ use axum::response::Response;
 use http::HeaderMap;
 use tracing::error;
 
-use super::engine::{Dispatcher, GrpcEngine};
+use super::engine::{DispatchContext, Dispatcher, GrpcEngine};
 use crate::{
     app_context::AppContext,
     core::{
@@ -36,7 +36,6 @@ use crate::{
             stop_decoder_builder::create_stop_decoder,
         },
         render,
-        token_handle::engine_error::EngineError,
     },
     tokenizer::{traits::Tokenizer, StopSequenceDecoder},
 };
@@ -170,15 +169,15 @@ impl Pipeline {
             .await
     }
 
-    /// `execute_chat`, with the prompt `rendered` outside the router when it
-    /// is given (`prepare::prepare_chat_with`).
+    /// `execute_chat`, rendering the prompt with the chat's body as `sent`
+    /// where the caller has it (`prepare::prepare_chat_with`).
     pub async fn execute_chat_with(
         &self,
         req: Arc<ChatCompletionRequest>,
         headers: Option<HeaderMap>,
         model_id: Option<String>,
         components: Arc<AppContext>,
-        rendered: Option<prepare::RenderedChat>,
+        sent: Option<Arc<serde_json::Map<String, serde_json::Value>>>,
     ) -> Response {
         let start = Instant::now();
         let model = req.model.clone();
@@ -197,7 +196,7 @@ impl Pipeline {
             headers,
             model_id,
             &components,
-            rendered,
+            sent.as_deref(),
             self.atom_output.is_some(),
         ) {
             Ok(t) => t,
@@ -209,9 +208,13 @@ impl Pipeline {
             Err(e) => return self.record_chat_err(&model, start, e),
         };
         let guards = make_load_guards(&placement, resp_ctx.headers.as_ref());
-        let stream = match self.engine.dispatch(&placement, &mut payload).await {
+        let stream = match self
+            .engine
+            .dispatch(&placement, &mut payload, DispatchContext::of(&resp_ctx))
+            .await
+        {
             Ok(s) => s,
-            Err(e) => return self.record_chat_err(&model, start, engine_err_to_response(e)),
+            Err(e) => return self.record_chat_err(&model, start, Response::from(e)),
         };
 
         let is_stream = resp_ctx.original.is_streaming();
@@ -265,15 +268,13 @@ impl Pipeline {
             Err(e) => return self.record_generate_err(&model_for_metric, start, e),
         };
         let guards = make_load_guards(&placement, resp_ctx.headers.as_ref());
-        let stream = match self.engine.dispatch(&placement, &mut payload).await {
+        let stream = match self
+            .engine
+            .dispatch(&placement, &mut payload, DispatchContext::of(&resp_ctx))
+            .await
+        {
             Ok(s) => s,
-            Err(e) => {
-                return self.record_generate_err(
-                    &model_for_metric,
-                    start,
-                    engine_err_to_response(e),
-                )
-            }
+            Err(e) => return self.record_generate_err(&model_for_metric, start, Response::from(e)),
         };
 
         let is_stream = resp_ctx.original.is_streaming();
@@ -314,9 +315,9 @@ impl Pipeline {
         let _guards = make_load_guards(&placement, resp_ctx.headers.as_ref());
         let stream = self
             .engine
-            .dispatch(&placement, &mut payload)
+            .dispatch(&placement, &mut payload, DispatchContext::of(&resp_ctx))
             .await
-            .map_err(engine_err_to_response)?;
+            .map_err(Response::from)?;
 
         render::chat_aggregator::process_typed(stream, resp_ctx).await
     }
@@ -397,32 +398,6 @@ fn placement_err_to_response_log(err: PlacementError, model_id: Option<&str>) ->
     placement_err_to_response(err, model_id)
 }
 
-fn engine_err_to_response(err: EngineError) -> Response {
-    match err {
-        EngineError::Transport(s) => {
-            error::service_unavailable("engine_transport_error", format!("transport error: {}", s))
-        }
-        EngineError::Prefill(m) => {
-            error::internal_error("engine_prefill_error", format!("prefill error: {}", m))
-        }
-        EngineError::DecodeError(m) => {
-            error::internal_error("engine_decode_error", format!("decode error: {}", m))
-        }
-        EngineError::PrefillEarlyClose => error::internal_error(
-            "engine_prefill_early_close",
-            "prefill stream closed without Complete",
-        ),
-        EngineError::DecodeIncomplete => error::internal_error(
-            "engine_decode_incomplete",
-            "decode stream closed without Complete",
-        ),
-        EngineError::ConnectionAcquireFailed(r) => {
-            error::service_unavailable("engine_connection_failed", r)
-        }
-        EngineError::RequestBuildFailed(r) => error::bad_request("engine_request_build_failed", r),
-    }
-}
-
 #[cfg(test)]
 mod atom_output_tests {
     use super::*;
@@ -456,6 +431,7 @@ mod atom_output_tests {
             stop_decoder,
             request_id: "gen-1".to_string(),
             created: 0,
+            started: std::time::Instant::now(),
             tool_parser_factory: None,
             reasoning_parser_factory: None,
             configured_tool_parser: None,
