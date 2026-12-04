@@ -1,0 +1,97 @@
+# Configuration plumbing example for synchronous online DSpark co-training.
+# Capture, draft optimization, and refit are not implemented by this task.
+# This config has not been validated on GPU.
+
+cluster:
+  num_nodes: 1
+  gpus_per_node: 1
+
+controller:
+  ray:
+    enabled: true
+    actor:
+      num_workers: 1
+      dispatch_mode: dp_compute_proto
+    # No dedicated rollout workers: training and rollout use the same GPU
+    # sequentially.
+    rollout:
+      num_workers: 0
+
+policy:
+  model_name: Qwen/Qwen3-8B
+  training_backend: fsdp2
+  generation_backend: atom
+  max_total_sequence_length: 4096
+  max_response_length: 2048
+  train_global_batch_size: 8
+  train_micro_batch_size: 1
+  learning_rate: 1.0e-6
+  training:
+    optimizer_dtype: bf16
+    fsdp_cfg:
+      param_offload: true
+      optimizer_offload: true
+      reshard_after_forward: true
+  generation:
+    atom_cfg:
+      transport: ray_http
+      tensor_parallel_size: 1
+      max_model_len: 4096
+      kv_cache_dtype: bf16
+      gpu_memory_utilization: 0.55
+      enable_prefix_caching: false
+      engine_kwargs:
+        method: dspark
+        draft_model: deepseek-ai/dspark_qwen3_8b_block7
+        num_speculative_tokens: 7
+    vllm_cfg:
+      transport: ray_http
+      ray_http_start_server: false
+      max_model_len: 4096
+      max_num_batched_tokens: 4096
+      max_num_seqs: 8
+      enforce_eager: true
+      enable_chunked_prefill: true
+      calculate_log_probs: true
+      enable_sleep_mode: true
+      sleep_level: 2
+  draft:
+    enabled: true
+    model_name: deepseek-ai/dspark_qwen3_8b_block7
+    speculator_type: dspark
+    loss_weight: 1.0
+    learning_rate: 1.0e-4
+    num_anchors: 32
+    ce_loss_alpha: 0.1
+    l1_loss_alpha: 0.9
+    confidence_loss_alpha: 1.0
+    loss_decay_gamma: 4.0
+    share_policy_embed_and_head: true
+
+algorithm:
+  name: grpo
+  grpo:
+    num_generations: 4
+    kl_coeff: 0.0
+    clip_ratio: 0.2
+
+reward:
+  type: function
+  function: math_reward
+  dataset: nvidia/OpenMathInstruct-2
+
+eval:
+  enabled: false
+
+checkpointing:
+  checkpoint_dir: results/qwen3_8b_rl_dspark
+  save_steps: 50
+  save_total_limit: 2
+  resume: true
+
+logger:
+  wandb_enabled: false
+  log_interval: 1
+
+num_training_steps: 1000
+seed: 42

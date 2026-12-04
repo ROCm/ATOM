@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -445,12 +446,64 @@ class GenerationConfig:
 
 
 @dataclass
+class PolicyDraftConfig:
+    """Online draft co-training configuration owned by the RL policy."""
+
+    enabled: bool = False
+    model_name: str | None = None
+    speculator_type: str = "dspark"
+    loss_weight: float = 1.0
+    learning_rate: float = 1e-4
+    num_anchors: int = 32
+    ce_loss_alpha: float = 0.1
+    l1_loss_alpha: float = 0.9
+    confidence_loss_alpha: float = 1.0
+    loss_decay_gamma: float = 4.0
+    share_policy_embed_and_head: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.enabled:
+            return
+        if not self.model_name:
+            raise ValueError(
+                "policy.draft.model_name is required when policy.draft.enabled=true"
+            )
+        if self.speculator_type != "dspark":
+            raise ValueError(
+                "policy.draft.speculator_type must be 'dspark' in the first version"
+            )
+        for field_name in ("loss_weight", "learning_rate", "loss_decay_gamma"):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"policy.draft.{field_name} must be positive")
+        if (
+            isinstance(self.num_anchors, bool)
+            or not isinstance(self.num_anchors, int)
+            or self.num_anchors <= 0
+        ):
+            raise ValueError("policy.draft.num_anchors must be a positive integer")
+        for field_name in (
+            "ce_loss_alpha",
+            "l1_loss_alpha",
+            "confidence_loss_alpha",
+        ):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"policy.draft.{field_name} cannot be negative")
+        if not self.share_policy_embed_and_head:
+            raise ValueError(
+                "policy.draft.share_policy_embed_and_head=false is not supported"
+            )
+
+
+@dataclass
 class PolicyConfig:
     model_name: str = ""
     training_backend: str = TrainingBackend.FSDP2.value
     generation_backend: str = GenerationBackend.ATOM.value
     training: TrainingConfig = field(default_factory=TrainingConfig)
     generation: GenerationConfig = field(default_factory=GenerationConfig)
+    draft: PolicyDraftConfig = field(default_factory=PolicyDraftConfig)
     max_total_sequence_length: int = 4096
     max_response_length: int = 20480
     # Prompt tokens the rollout keeps; longer prompts are truncated. 0 keeps the
@@ -1351,6 +1404,20 @@ class AtomRLConfig:
     val_batch_size: int = 16
 
     def __post_init__(self) -> None:
+        if (
+            self.policy.draft.enabled
+            and self.policy.generation_backend.lower() != GenerationBackend.ATOM.value
+        ):
+            raise ValueError(
+                "policy.draft.enabled=true requires policy.generation_backend='atom'"
+            )
+        if (
+            self.quantization.training.mxfp4
+            and self.algorithm.name.lower() != AlgorithmName.SPEC_DISTILL.value
+        ):
+            raise ValueError(
+                "quantization.training.mxfp4 requires algorithm.name=spec_distill"
+            )
         # Fail-close unsupported R3 combinations at construction. Reuses the
         # single source of truth in ``r3_scope`` (imported directly, not via
         # ``atomrl.moe``, to avoid cycling through ``R3Manager``). Runs on
