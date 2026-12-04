@@ -1871,33 +1871,6 @@ def _check_uniform_decode(
     return total_q
 
 
-@functools.cache
-def _split4_kwargs(score_decode) -> dict:
-    """``{"split4": True}`` when ``score_decode`` (aiter's NVFP4 decode scorer) takes
-    the four-GPU opt-in (ROCm/aiter#9217) and ATOM runs natively, else ``{}``.
-
-    With it, aiter scores a TP4 gfx950 decode of 32..256 requests (8 rows each)
-    on the four GPUs of the TP group, the same scores bit for bit; every other
-    call keeps the one-GPU scorer, inside aiter. ATOM opts in because its M3 decode
-    contexts are long (the split's fixed cost loses on short ones, and aiter cannot
-    see the lengths under a captured graph), and its TP ranks make the same scorer
-    calls in the same order with a replicated index cache, which the collective
-    needs. The plugin bridges keep the one-GPU scorer. An aiter without the
-    keyword keeps it too. ``AITER_MINIMAX_M3_INDEX_SPLIT4=0`` turns it off.
-    """
-    import inspect
-
-    from atom.plugin.prepare import is_plugin_mode
-
-    if is_plugin_mode():
-        return {}
-    try:
-        params = inspect.signature(score_decode).parameters
-    except (TypeError, ValueError):
-        return {}
-    return {"split4": True} if "split4" in params else {}
-
-
 @torch.no_grad()
 def minimax_m3_index_score_decode(
     idx_q: torch.Tensor,  # [total_q, num_idx_heads, head_dim]
@@ -1933,7 +1906,6 @@ def minimax_m3_index_score_decode(
         num_kv_heads * total_q, score_max_block
     ).view(num_kv_heads, total_q, score_max_block)
     k_data, k_scale = views(index_kv_cache)
-    opt_in = _split4_kwargs(score_decode) if index_scorer.nvfp4 else {}
     return score_decode(
         idx_q,
         k_data,
@@ -1946,7 +1918,6 @@ def minimax_m3_index_score_decode(
         score_max_block,
         work_map=index_scorer.work_map,
         out=score_out,
-        **opt_in,
     )
 
 
