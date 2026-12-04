@@ -980,7 +980,7 @@ def layer_part(E, Ly, part):
                                               mh + i64(L20_BLK_SLOT) * TK.MC_LAYER + i64(TK.MC_HIST),
                                               mh + i64(L20_OC_SLOT) * TK.MC_LAYER + i64(TK.OC_BYTES), r2, g2, GB,
                                               (bd2 + 7) // 8, TK.KBLK, cs_["ibmax"], cs_["ilw"] // 8, TK.MODE_BLK, q2)
-                        handoff(lc + i64(LY.SELECT0), t, True)
+                        # (layer 20: no SELECT0 handoff either: D polls its keys' tagged picks; the icand / ibmax stores are ordered by layer 24's SCORE handoff)
                 if fx.const_expr(TR <= TK.MC_ROWS):
                     iprod_tree = fx.Int32(0) != fx.Int32(0)
                 else:
