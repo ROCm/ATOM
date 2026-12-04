@@ -112,6 +112,8 @@ def test_one_front_gemm_feeds_what_three_did(block):
     assert merged is not None
     for lin in (moe.shared_experts.gate_up_proj, moe.gate, moe.routed_expert_down_proj):
         assert lin.weight.untyped_storage().data_ptr() == merged.data_ptr()
+    # The front merge holds the gate and the down-projection: no second copy.
+    assert moe.gate_down_proj.merged_weight is None
     routed, shared, seen, gemms = _run(block)
 
     assert merged.shape == (2 * 2 * SHARED_INTER + EXPERTS + LATENT, HIDDEN)
@@ -139,5 +141,30 @@ def test_layout_a_linear_settles_on_load_keeps_three_gemms(block):
     assert moe.front_proj.merged_weight is None
     assert len(gemms) == len(want_gemms)
     assert seen["router_logits"].shape == (TOKENS, EXPERTS)
+    assert torch.equal(routed, want_routed)
+    assert torch.equal(shared, want_shared)
+
+
+def test_padded_shared_gate_up_merges_gate_and_down(block, monkeypatch):
+    """When the shared gate_up is no plain GEMM (an FP8 shared expert in K3 on
+    gfx1250), the router gate and the latent down-projection still run as one."""
+    moe = block.moe
+    want_routed, want_shared, want_seen, want_gemms = _run(block)
+
+    monkeypatch.setattr(kimi, "get_gfx", lambda: "gfx1250")
+    moe.shared_experts.gate_up_proj.output_row_alignment = 32  # 16 rows pad to 32
+    _post_load(moe)
+    merged = moe.gate_down_proj.merged_weight
+    assert moe.front_proj.merged_weight is None
+    assert merged is not None and merged.shape == (EXPERTS + LATENT, HIDDEN)
+    for lin in (moe.gate, moe.routed_expert_down_proj):
+        assert lin.weight.untyped_storage().data_ptr() == merged.data_ptr()
+    routed, shared, seen, gemms = _run(block)
+
+    assert len(gemms) == len(want_gemms) - 1
+    assert sum(w is merged for w in gemms) == 1
+    for key in ("router_logits", "routed_input"):
+        assert torch.equal(seen[key], want_seen[key]), key
+    assert seen["routed_input"].is_contiguous()
     assert torch.equal(routed, want_routed)
     assert torch.equal(shared, want_shared)
