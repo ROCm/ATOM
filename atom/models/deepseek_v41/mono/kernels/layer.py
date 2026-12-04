@@ -51,6 +51,7 @@ from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.kernels import attn_post as k2a
 from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
 from atom.models.deepseek_v41.mono.kernels import compress as cp
+from atom.models.deepseek_v41.mono.kernels import index_score as isc
 from atom.models.deepseek_v41.mono.kernels import layer_post as k2
 from atom.models.deepseek_v41.mono.kernels import mla_rowgroup_stage
 from atom.models.deepseek_v41.mono.kernels.attn_post import (
@@ -207,15 +208,33 @@ ABI = KernelAbi(
 )  # fmt: skip
 
 
+def plain_lists(key: LayerBuild) -> bool:
+    """Does the launch's indexer hand its trees' lists off as plain words and a
+    flag a list (``index_score.plain_lists``)? A compressing launch's (c1 /
+    c2: its K2a's lists past its compressor's), but a prefiltering build's,
+    whose blocks' tree lists in the candidate blocks' regions
+    (``index_score.scratch_aliases``)."""
+    return (
+        key.compress is not None
+        and key.post.index_bound_max > 0
+        and not key.post.halves()[0].index_prefilter
+    )
+
+
 def scratch_layouts(key: LayerBuild) -> tuple[dict, dict]:
     """(K1's regions and the hand-over flags, K2's). K2's K2a seam regions lie
     at K1's offsets, its other regions past K1's; the flags past both. Two
     tables, not one: K1's ``x8`` / ``x8s`` and K2b's are different regions of
-    one name."""
+    one name. A plain-list launch's (``plain_lists``) list flags K2's, past
+    both programs' regions."""
     s = key.pre.tokens
     post = k2.scratch_layout(key.post)
     pre = dict(k1.scratch_layout(s))
     end = max(o + n for o, n in (*pre.values(), *post.values()))
+    if plain_lists(key):
+        flags = isc.list_flag_pairs(s, key.post.index_bound_max)
+        post = {**post, **pair_layout(flags.items(), start=end)}
+        end = max(o + n for o, n in post.values())
     heads = Dims(key.pre.tp).heads
     # IQDONE: a flag a (token, head), or a (token, head, group) where the
     # query is quantized in place (``iq_in_place``)
@@ -306,6 +325,10 @@ def build_layer(key: LayerBuild):
     rs = route_shape(key_b)
     layout_1, layout = scratch_layouts(key)
     layout_a, layout_b = half_layouts(post, layout)
+    if plain_lists(key):
+        # K2a's indexer's list flags (``scratch_layouts``)
+        flags = isc.list_flag_pairs(s, post.index_bound_max)
+        layout_a |= {name: layout[name] for name in flags}
     peer = peer_layout(post.peer)
     keyed = key_tuple(key, SOURCES)
     members_1 = attn_pre_smem(pre, fused=True)
@@ -461,6 +484,7 @@ def build_layer(key: LayerBuild):
             # the attention reads this launch's new entries from ``kvrow``
             # past their CRDY (``attention._selected_row`` / ``await_selection``)
             ca["cp_ratio"], ca["cp_ncap"], ca["crdy"] = comp.ratio, c_ncap, c1["crdy"]
+            ca["plain_lists"] = plain_lists(key)
         cb = moe_context(
             post.moe_tokens, rs, lds["moe"],
             mailbox(layer + MOE_TAG0, scratch, post.diag_off, layout, epoch),
