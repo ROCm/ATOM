@@ -55,6 +55,33 @@ def _text(value) -> str:
     return str(value).strip().lower()
 
 
+# switches that need batched_logp: the training graphs capture one forward per backward, and without the
+# batched call each backward follows several forwards that overwrite the activations it reads (wrong
+# gradients, then NaN log-probs); the other two only act inside the batched call
+NEEDS_BATCHED_LOGP = ("train_graph", "batched_gemm", "batched_logp_nograd")
+
+
+def _check_dependencies(simwam: dict) -> None:
+    """Refuse switch combinations that run but train wrongly, instead of changing them silently."""
+
+    def on(key):
+        return simwam[key] not in _OFF
+
+    if not on("batched_logp"):
+        bad = [k for k in NEEDS_BATCHED_LOGP if on(k)]
+        if bad:
+            env = " ".join(f"{ENV_PREFIX}{k.upper()}=0" for k in bad)
+            raise ValueError(
+                f"batched_logp is off, so {', '.join(bad)} must be off too ({env})"
+            )
+    if on("batched_gemm") != on("batched_logp_nograd"):
+        # one GEMM over the steps only in training makes the rollout's log-probs differ from the update's
+        raise ValueError(
+            "batched_gemm and batched_logp_nograd must be on or off together "
+            f"({ENV_PREFIX}BATCHED_GEMM, {ENV_PREFIX}BATCHED_LOGP_NOGRAD)"
+        )
+
+
 def resolve(defaults: dict, overlay: dict, environ) -> dict:
     """Merge ``overlay`` over ``defaults`` (both as read from YAML), then the environment overrides.
 
@@ -74,6 +101,7 @@ def resolve(defaults: dict, overlay: dict, environ) -> dict:
         env = environ.get(ENV_PREFIX + key.upper())
         if env is not None:
             simwam[key] = _text(env)
+    _check_dependencies(simwam)
     lumen = {**defaults["lumen"], **overlay["lumen"]}
     flags = [k for k, v in lumen.items() if v]
     spec = environ.get("LUMEN_PATCH")
