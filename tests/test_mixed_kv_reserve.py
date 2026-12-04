@@ -6,23 +6,37 @@
 import gc
 import math
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 import torch
-from aiter_stub import atom_under_stubs
+from aiter_stub import atom_without_aiter
 
+from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
-from atom.model_engine.mixed_profile import _batch, mixed_profile_shapes
+from atom.model_engine.mixed_profile import (
+    _batch,
+    mixed_profile_intermediate_shapes,
+    mixed_profile_shapes,
+)
 
 
 @pytest.fixture
 def runner_module():
-    with atom_under_stubs() as load:
+    with atom_without_aiter() as load:
         yield load("atom.model_engine.model_runner")
+
+
+@pytest.fixture(params=["base", "rollout"])
+def profile_runner_cls(request, runner_module):
+    if request.param == "rollout":
+        from atom.rollout.model_runner_ext import RLHFModelRunner
+
+        return RLHFModelRunner
+    return runner_module.ModelRunner
 
 
 @pytest.mark.parametrize("width", [1, 8])
@@ -51,6 +65,470 @@ def test_profile_covers_short_prefill_with_unused_token_budget(width):
 def test_impossible_mixed_shape_is_not_profiled():
     assert mixed_profile_shapes(8, 10, 8, 100) == []
     assert mixed_profile_shapes(2048, 1, 8, 4096) == []
+
+
+@pytest.mark.parametrize("fail_forward", [False, True])
+@pytest.mark.parametrize("speculative", [False, True])
+def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
+    monkeypatch, fail_forward, speculative
+):
+    from atom.model_engine import mixed_profile
+
+    events = []
+    pool = torch.zeros(8)
+    original_ptr = pool.data_ptr()
+    verify = SimpleNamespace(ell_by_req={})
+    memory = {"allocated": 100, "reserved": 120}
+    cuda = mixed_profile.torch.cuda
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    monkeypatch.setattr(cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(cuda, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(
+        cuda, "memory_stats", lambda: {"num_alloc_retries": 0, "num_ooms": 0}
+    )
+    monkeypatch.setattr(cuda, "memory_allocated", lambda: memory["allocated"])
+    monkeypatch.setattr(cuda, "memory_reserved", lambda: memory["reserved"])
+    monkeypatch.setattr(cuda, "mem_get_info", lambda: (1000 - memory["reserved"], 1000))
+
+    def empty_cache():
+        events.append("empty")
+        memory["reserved"] = memory["allocated"]
+
+    monkeypatch.setattr(cuda, "empty_cache", empty_cache)
+    monkeypatch.setattr(
+        mixed_profile, "_batch", lambda runner, p, d, q, **kw: ((p, d, q), 200)
+    )
+
+    def reset():
+        events.append("reset")
+        pool.zero_()
+
+    runner = SimpleNamespace(
+        config=SimpleNamespace(
+            enable_mixed_prefill_decode=True,
+            enable_dp_attention=True,
+            parallel_config=SimpleNamespace(data_parallel_size=8),
+            max_num_batched_tokens=16384,
+            num_kvcache_blocks=54513,
+            max_num_seqs=512,
+            max_model_len=1048576,
+            speculative_config=(
+                SimpleNamespace(use_dspark=lambda: True) if speculative else None
+            ),
+        ),
+        pool_plan=SimpleNamespace(paged_entries=54513),
+        warmup_max_tokens=lambda: 16384,
+        gpu_forward_metrics=object(),
+        tokenID_processor=SimpleNamespace(clean=lambda: events.append("clean")),
+        attn_metadata_builder=SimpleNamespace(reset_cache_after_capture=reset),
+    )
+    runner._dynamic_chunking = DynamicChunkingWorker(runner)
+    runner._dynamic_chunking._calibrator = object()
+    if speculative:
+        runner.drafter = SimpleNamespace(mtp_k=7, verify_scheduler=verify)
+    observed = []
+
+    def forward(batch):
+        # Only KV-initialization leftovers are cleared, before the first step.
+        # Every later priming step must retain the preceding steps' cache.
+        assert memory["reserved"] == 100 + len(observed)
+        assert runner.gpu_forward_metrics is None
+        assert runner._dynamic_chunking._calibrator is None
+        assert runner.pool_plan.paged_entries == 54513
+        pool.fill_(42)
+        if speculative:
+            verify.ell_by_req = {1: 1}
+        observed.append(batch)
+        memory["reserved"] += 1
+        if fail_forward:
+            raise RuntimeError("synthetic forward failed")
+
+    runner.forward = forward
+    original_metrics = runner.gpu_forward_metrics
+    original_calibrator = runner._dynamic_chunking._calibrator
+    if fail_forward:
+        with pytest.raises(RuntimeError, match="synthetic forward failed"):
+            mixed_profile.warmup_mixed_cache(runner)
+    else:
+        assert mixed_profile.warmup_mixed_cache(runner) is True
+        expected = [(16383, 1, 1), (15873, 511, 1), (0, 512, 1)]
+        if speculative:
+            expected = [(16376, 1, 8), (12296, 511, 8), *expected[:-1], (0, 512, 8)]
+        assert observed == expected
+        assert all(p + d * q <= 16384 for p, d, q in observed)
+    assert memory["reserved"] == 100 + len(observed)
+    assert events[0] == "empty" and events.count("empty") == 1
+    assert pool.data_ptr() == original_ptr and not pool.any()
+    assert runner.gpu_forward_metrics is original_metrics
+    assert runner._dynamic_chunking._calibrator is original_calibrator
+    assert verify.ell_by_req == {}
+    assert events[-2:] == ["clean", "reset"]
+
+
+@pytest.mark.parametrize("enabled,max_seqs", [(False, 512), (True, 1)])
+def test_cache_priming_skips_disabled_or_unschedulable_batches(
+    monkeypatch, runner_module, enabled, max_seqs
+):
+    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner.config = SimpleNamespace(
+        enable_mixed_prefill_decode=enabled,
+        max_num_seqs=max_seqs,
+        max_model_len=8192,
+        speculative_config=None,
+    )
+    runner.pool_plan = SimpleNamespace(paged_entries=512)
+    runner.warmup_max_tokens = lambda: 2048
+    runner.forward = Mock(side_effect=AssertionError("unexpected forward"))
+    monkeypatch.setattr(
+        torch.cuda, "synchronize", lambda: pytest.fail("unexpected GPU operation")
+    )
+    # A successful no-op must still reply to the eager-startup RPC.
+    assert runner.warmup_kv_cache() is False
+    runner.forward.assert_not_called()
+
+
+@pytest.mark.parametrize("local_pages", [100, 1000])
+def test_cache_priming_pool_limit_is_agreed_before_forward(
+    monkeypatch, caplog, local_pages
+):
+    from atom.model_engine import mixed_profile
+
+    runner = SimpleNamespace(
+        device="cpu",
+        config=SimpleNamespace(
+            enable_mixed_prefill_decode=True,
+            enable_dp_attention=True,
+            parallel_config=SimpleNamespace(data_parallel_size=8),
+            max_num_batched_tokens=16384,
+            max_num_seqs=512,
+            max_model_len=8192,
+            speculative_config=None,
+        ),
+        pool_plan=SimpleNamespace(paged_entries=local_pages),
+        warmup_max_tokens=lambda: 16384,
+        forward=Mock(side_effect=AssertionError("unexpected forward")),
+    )
+    monkeypatch.setattr(mixed_profile, "_batch", lambda *a, **kw: (None, 200))
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+
+    def agree(tensor, *, op):
+        assert tensor.item() == local_pages
+        assert op == torch.distributed.ReduceOp.MIN
+        tensor.fill_(100)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", agree)
+    monkeypatch.setattr(
+        torch.cuda, "synchronize", lambda: pytest.fail("unexpected GPU forward")
+    )
+    with caplog.at_level("WARNING", logger="atom"):
+        assert mixed_profile.warmup_mixed_cache(runner) is False
+    runner.forward.assert_not_called()
+    assert "smallest serving pool has 100" in caplog.text
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("fail_forward", [False, True])
+def test_capture_retains_eager_cache_only_in_startup_scope(
+    monkeypatch, enabled, fail_forward
+):
+    from contextlib import contextmanager
+
+    from atom.utils import region_graph
+
+    events = []
+    graph = SimpleNamespace(
+        capture_begin=lambda **kw: events.append(("begin", kw)),
+        capture_end=lambda: events.append("end"),
+    )
+
+    @contextmanager
+    def default_capture(g, pool, **kwargs):
+        assert g is graph and pool == (1, 2)
+        events.append("empty")
+        yield
+
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: graph)
+    monkeypatch.setattr(torch.cuda, "graph", default_capture)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: events.append("sync"))
+
+    def forward():
+        events.append("forward")
+        if fail_forward:
+            raise ValueError("forward failed")
+
+    def record():
+        with region_graph.retain_eager_cache(enabled):
+            region_graph._record_whole(forward, pool=(1, 2))
+
+    if fail_forward:
+        with pytest.raises(ValueError, match="forward failed"):
+            record()
+    else:
+        record()
+    if enabled:
+        assert events == [
+            "sync",
+            ("begin", {"pool": (1, 2), "capture_error_mode": "thread_local"}),
+            "forward",
+            "end",
+        ]
+    else:
+        assert events == ["empty", "forward"]
+    events.clear()
+    region_graph._record_whole(lambda: None, pool=(1, 2))
+    assert events == ["empty"]
+
+
+@pytest.mark.parametrize("primed", [False, True])
+def test_prefill_capture_preserves_primed_mixed_cache(
+    monkeypatch, runner_module, primed
+):
+    events = []
+    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner.config = SimpleNamespace(disagg_is_decode=False)
+    runner.attn_metadata_builder = SimpleNamespace(supports_token_graph=True)
+    runner._record_tr_graphs = lambda: events.append("token")
+    runner._record_prefill_req_graphs = lambda: events.append("request")
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty"))
+    runner._record_prefill_graphs(keep_eager_cache=primed)
+    assert events == (["token", "request"] if primed else ["token", "request", "empty"])
+
+
+@pytest.mark.parametrize("previous_sizes", [[0], [1, 2, 4]])
+def test_capture_priming_does_not_replay_released_decode_buckets(
+    monkeypatch, runner_module, previous_sizes
+):
+    from atom.distributed import indexer_cp
+
+    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner.device = "cpu"
+    runner.config = SimpleNamespace(
+        capture_sizes=[1, 2, 4],
+        max_num_seqs=4,
+        max_num_batched_tokens=32,
+        enable_mixed_prefill_decode=True,
+        enable_tbo_decode=False,
+    )
+    # A fresh startup has [0]; sleep/wake leaves the old ladder behind even
+    # though the recordings were released. Exercise the real capture entry.
+    runner.capture_sizes_np = np.asarray(previous_sizes, dtype=np.int32)
+    runner.forward_vars = {}
+    runner._tr_hybrid_active = lambda: False
+    runner.start_capture_profiler = lambda: None
+    monkeypatch.setattr(indexer_cp, "warmup_exchange", lambda *args: None)
+
+    def all_gather(outputs, local, group):
+        for output in outputs:
+            output.copy_(local)
+
+    monkeypatch.setattr(torch.distributed, "all_gather", all_gather)
+    batch = SimpleNamespace(
+        total_seqs_num=4,
+        total_tokens_num=4,
+        total_tokens_num_prefill=0,
+        total_tokens_num_decode=4,
+        has_prefill=False,
+        final_prefill_requests=lambda: 0,
+    )
+
+    class Primed(Exception):
+        pass
+
+    def prime():
+        mode = runner_module.ForwardMode.decide(
+            batch=batch,
+            dp_size=2,
+            dp_group=None,
+            enforce_eager=False,
+            step_needs_eager=False,
+            capture_sizes=runner.capture_sizes_np,
+            is_block_drafter=False,
+            tbo_on=False,
+            local_tbo=(False, False, 0, 0),
+            max_seqlen_q=1,
+            running_tokens_per_dp_rank=np.zeros(2, dtype=np.int32),
+        )
+        if mode.use_cudagraph:
+            # Reproduce the missing-key failure from the actual empty store.
+            runner.req_graph.replay(
+                key=runner_module.request_bucket(mode.running_bs, 1)
+            )
+        assert not mode.use_cudagraph and mode.running_bs == 4
+        raise Primed
+
+    runner.warmup_kv_cache = prime
+    with pytest.raises(Primed):
+        runner.capture_cudagraph()
+
+
+@pytest.mark.parametrize("primed", [False, True])
+def test_capture_uses_priming_result_for_request_and_prefill_cache(
+    monkeypatch, runner_module, primed
+):
+    from atom.distributed import indexer_cp
+    from atom.utils import region_graph
+
+    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner.device, runner.rank = "cpu", 0
+    runner.config = SimpleNamespace(
+        capture_sizes=[1],
+        max_num_seqs=1,
+        max_num_batched_tokens=32,
+        enable_tbo_decode=False,
+        disagg_is_decode=False,
+        enable_mixed_prefill_decode=True,
+    )
+    runner.forward_vars = {
+        name: SimpleNamespace(gpu=None)
+        for name in ("input_ids", "positions", "outputs")
+    }
+    runner._tr_hybrid_active = lambda: False
+    runner.start_capture_profiler = lambda: None
+    runner.warmup_kv_cache = Mock(return_value=primed)
+    # Exercise capture entry/exit and the final prefill recording without
+    # executing the unrelated per-bucket model kernels.
+    runner._dspark_capture_q_buckets = lambda _: []
+    runner.h2d_owner = Mock()
+    runner.attn_metadata_builder = SimpleNamespace(
+        blank_cache_write_targets=lambda: None,
+        build_for_cudagraph_capture=lambda bs: None,
+        supports_token_graph=False,
+    )
+    events = []
+    runner._record_prefill_req_graphs = lambda: events.append("prefill")
+    monkeypatch.setattr(indexer_cp, "warmup_exchange", lambda *args: None)
+    monkeypatch.setattr(runner_module, "graph_capture", nullcontext)
+    monkeypatch.setattr(runner_module, "reset_forward_context", lambda: None)
+    for name in ("memory_reserved", "memory_allocated"):
+        monkeypatch.setattr(torch.cuda, name, lambda: 0)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty"))
+    monkeypatch.setattr(
+        torch.cuda,
+        "CUDAGraph",
+        lambda: SimpleNamespace(
+            capture_begin=lambda **kw: events.append("begin"),
+            capture_end=lambda: events.append("end"),
+        ),
+    )
+
+    @contextmanager
+    def default_capture(*args, **kwargs):
+        torch.cuda.empty_cache()
+        yield
+
+    @contextmanager
+    def profiler():
+        region_graph._record_whole(lambda: events.append("request"))
+        yield
+
+    monkeypatch.setattr(torch.cuda, "graph", default_capture)
+    runner.capture_profiler = profiler()
+
+    class Recorded(Exception):
+        pass
+
+    def prefill(**kwargs):
+        runner_module.ModelRunner._record_prefill_graphs(runner, **kwargs)
+        raise Recorded
+
+    runner._record_prefill_graphs = prefill
+    with pytest.raises(Recorded):
+        runner.capture_cudagraph()
+    runner.warmup_kv_cache.assert_called_once_with()
+    assert events == (
+        ["begin", "request", "end", "prefill"]
+        if primed
+        else ["empty", "request", "prefill", "empty"]
+    )
+
+
+@pytest.mark.parametrize("eager", [False, True])
+def test_engine_startup_runs_cache_hook_without_graphs(monkeypatch, eager):
+    with atom_without_aiter() as load:
+        core = load("atom.model_engine.engine_core")
+        calls = []
+        config = SimpleNamespace(
+            parallel_config=SimpleNamespace(control_address="unused"),
+            tp_world_size=1,
+            pcp_group_size=1,
+            runner_qualname="unused",
+            is_multinode_tp=False,
+            enable_dynamic_chunking=False,
+            enforce_eager=eager,
+            disagg_is_decode=False,
+            weight_sync_runner=True,
+        )
+
+        def call(name, *args, **kwargs):
+            calls.append(name)
+            assert kwargs == {"wait_out": True}
+            if name == "get_num_blocks":
+                return {"num_kvcache_blocks": 16, "state_runtime": {}}
+            if name == "capture_cudagraph":
+                return 0, [1], 0
+            return name != "warmup_kv_cache"  # False still completes the RPC.
+
+        monkeypatch.setattr(
+            core, "AsyncIOProcManager", lambda *a, **kw: SimpleNamespace(call_func=call)
+        )
+        monkeypatch.setattr(core.threading, "Thread", Mock())
+        monkeypatch.setattr(
+            core, "init_exit_handler", lambda obj: setattr(obj, "_finalizer", Mock())
+        )
+        monkeypatch.setattr(
+            core, "StateRuntime", SimpleNamespace(from_wire=lambda _: None)
+        )
+        for name in ("_init_data_parallel", "_post_model_load_hook"):
+            monkeypatch.setattr(core.EngineCore, name, lambda *args: None)
+
+        class Initialized(Exception):
+            pass
+
+        def done(*args):
+            raise Initialized
+
+        monkeypatch.setattr(core, "ask_what_runners_cannot_take", done)
+        with pytest.raises(Initialized):
+            core.EngineCore(config, "unused", "unused")
+        assert calls == [
+            "get_num_blocks",
+            "allocate_kv_cache",
+            "warmup_kv_cache" if eager else "capture_cudagraph",
+        ]
+
+
+@pytest.mark.parametrize(
+    "budget,max_seqs,width,max_len",
+    [
+        (16384, 512, 8, 1048576),
+        (16384, 512, 1, 8192),
+        (16, 4, 8, 128),
+        (2048, 2, 8, 512),
+        (16, 1, 8, 128),
+        (8, 4, 8, 128),
+    ],
+)
+def test_intermediate_profile_has_bounded_schedulable_shapes(
+    budget, max_seqs, width, max_len
+):
+    shapes = mixed_profile_intermediate_shapes(budget, max_seqs, width, max_len)
+    if max_seqs < 2 or budget <= width:
+        assert not shapes
+        return
+    assert shapes[0][1] == 0
+    assert 2 <= len(shapes) <= 18
+    assert len({p for p, _, _ in shapes}) == 1
+    totals = [p + d * q for p, d, q in shapes]
+    assert totals == sorted(set(totals))
+    for p, d, q in shapes:
+        assert p > 0 and q == width and p + d * q <= budget
+        assert math.ceil(p / max_len) + d <= max_seqs
+    if budget == 16384 and width == 8 and max_seqs == 512:
+        assert shapes[1] == (16128, 2, 8)
+        assert shapes[-1] == (16128, 32, 8)
 
 
 def test_million_token_profile_does_not_materialize_history(monkeypatch):
@@ -126,6 +604,214 @@ def test_profile_addresses_include_full_draft_lookahead(
         )
 
 
+@pytest.mark.parametrize("decodes", [0, 2])
+def test_profile_prefill_does_not_claim_verification_output_width(decodes):
+    runner = SimpleNamespace(
+        config=SimpleNamespace(
+            max_model_len=1048576,
+            max_num_seqs=512,
+            speculative_config=SimpleNamespace(use_dspark=lambda: True),
+        ),
+        block_size=64,
+        drafter=SimpleNamespace(mtp_k=7),
+        pool_plan=SimpleNamespace(entries_per_req={STATE_SLOT_CLASS: 2}),
+    )
+    batch, _ = _batch(runner, 16128, decodes, 8, long_context=False)
+    assert batch.num_spec_step == (7 if decodes else 0)
+    assert batch.is_mixed == bool(decodes)
+    assert batch.total_tokens_num == 16128 + decodes * 8
+
+
+@pytest.mark.parametrize("width", [1, 8])
+@pytest.mark.parametrize("deferred", [False, True])
+def test_pure_decode_profile_preserves_full_k_through_postprocess(
+    runner_module, profile_runner_cls, monkeypatch, width, deferred
+):
+    from atom.model_ops import rejection_sampler
+
+    runner = profile_runner_cls.__new__(profile_runner_cls)
+    runner._true_vocab_size = 0
+    runner._pp_ipc_rx = None
+    runner.config = SimpleNamespace(
+        max_model_len=257,
+        max_num_seqs=4,
+        speculative_config=SimpleNamespace(use_dspark=lambda: True),
+        parallel_config=SimpleNamespace(data_parallel_size=2),
+        enable_tbo=False,
+        enable_tbo_decode=False,
+    )
+    runner.block_size = 64
+    runner.pool_plan = SimpleNamespace(entries_per_req={STATE_SLOT_CLASS: 2})
+    runner.drafter = SimpleNamespace(
+        mtp_k=7,
+        is_block_drafter=True,
+        uses_confidence_schedule=True,
+        verify_scheduler=SimpleNamespace(ell_by_req={}, ell_nonblocking=lambda: None),
+        context_kv_only=False,
+        compute_draft_kv=Mock(),
+        lossless=None,
+        runner=runner,
+    )
+    runner._dspark_apply_q_bucket = lambda batch: width if width < 8 else None
+    full, full_pages = _batch(runner, 0, 4, 8, long_context=True)
+    batch, pages = _batch(runner, 0, 4, width, long_context=True)
+    assert batch.block_tables == full.block_tables
+    assert pages == full_pages
+    assert batch.context_lens.tolist() == full.context_lens.tolist()
+    assert runner.drafter.mtp_k == 7
+
+    def all_gather(outputs, local, group):
+        for output in outputs:
+            output.copy_(local)
+
+    monkeypatch.setattr(torch.distributed, "all_gather", all_gather)
+    monkeypatch.setattr(
+        runner_module, "get_dp_group", lambda: SimpleNamespace(cpu_group=None)
+    )
+    runner.enforce_eager = True
+    runner.capture_sizes_np = np.array([0], dtype=np.int32)
+    runner.running_tokens_per_dp_rank = np.zeros(2, dtype=np.int32)
+    runner.tbo_decode_graphs = False
+    runner._local_tbo_eligibility = lambda batch: (False, False, 0, 0)
+    runner._producer_graph_shapes = lambda: None
+    runner._cut_ubatches = lambda mode, batch: mode
+    runner.prepare_sample = lambda batch, group: (None, None, None, True, False)
+    runner.h2d_groups = {"token_inputs": Mock(), "spec_decode": Mock()}
+    lengths = batch.num_scheduled_tokens
+    cu = np.concatenate(([0], np.cumsum(lengths))).astype(np.int32)
+    runner.attn_metadata_builder = Mock(
+        step_needs_eager=Mock(return_value=False),
+        consumes_device_verdict=Mock(return_value=False),
+        settles_spec_status=Mock(return_value=False),
+        query_lengths=Mock(return_value=batch.num_scheduled_tokens),
+        decode_spans=Mock(return_value=(4, lengths, cu)),
+    )
+    runner.arange_np = np.arange(32, dtype=np.int32)
+    runner.forward_vars = {}
+    for name in (
+        "target_logits_indices",
+        "cu_num_draft_tokens",
+        "bonus_logits_indices",
+    ):
+        host = np.zeros(32, dtype=np.int32)
+        runner.forward_vars[name] = SimpleNamespace(np=host, gpu=torch.from_numpy(host))
+    runner.drafter.prepare_spec_decode_indices = lambda *args: (
+        runner_module.Drafter.prepare_spec_decode_indices(runner.drafter, *args)
+    )
+    context = SimpleNamespace(spec_decode_metadata=None)
+
+    def prepare_inputs(batch, ids, *, forward_mode, spec_decode_indices):
+        context.spec_decode_metadata = runner_module.Drafter.calc_spec_decode_metadata(
+            runner.drafter, ids, spec_decode_indices
+        )
+        context.context = SimpleNamespace(
+            forward_mode=forward_mode,
+            pcp_split=False,
+            positions=torch.arange(4 * width),
+        )
+
+    runner.prepare_inputs = Mock(side_effect=prepare_inputs)
+    runner.tokenID_processor = SimpleNamespace(
+        is_pd_producer=False,
+        is_pipeline_parallel=False,
+        is_deferred_out=deferred,
+        prev_batch=None,
+        prev_rejected_num=np.zeros(4, dtype=np.int32),
+        prev_bonus_num=np.zeros(4, dtype=np.int32),
+        spec_status_queue=Mock(),
+        input_ids=SimpleNamespace(gpu=torch.zeros(4 * width + 1, dtype=torch.int32)),
+        prepare_input_ids=Mock(return_value=torch.zeros(4 * width, dtype=torch.int32)),
+        prepare_sampled_ids=Mock(
+            side_effect=lambda batch, ids, *args, **kwargs: (
+                {rid: row[row >= 0].tolist() for rid, row in zip(batch.req_ids, ids)},
+                {},
+            )
+        ),
+    )
+    for name in (
+        "_advance_forward_vars",
+        "_gate_staging_reuse",
+        "_mark_staging_h2d_enqueued",
+        "_record_forward_vars_event",
+        "_record_kv_cache_ready",
+        "_kv_after_forward",
+    ):
+        setattr(runner, name, Mock())
+    monkeypatch.setattr(runner_module, "get_forward_context", lambda: context)
+    monkeypatch.setattr(runner_module, "reset_forward_context", lambda: None)
+    for name in ("get_tp_group", "get_pp_group"):
+        monkeypatch.setattr(runner_module, name, lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(runner_module, "get_pcp_world_size", lambda: 1)
+    monkeypatch.setattr(runner_module, "pcp_is_enabled", lambda: False)
+    monkeypatch.setattr(runner_module, "sp_is_enabled", lambda: False)
+    runner._served = runner.verify_head = runner.structured_output = None
+    runner.forward_done_event = Mock()
+    runner.run_model = lambda ids, batch: torch.zeros(len(ids), 2)
+    runner.model = SimpleNamespace(
+        compute_logits=lambda hidden: torch.zeros(len(hidden), 8)
+    )
+    runner.sampler = lambda **kwargs: torch.arange(4, dtype=torch.int32)
+    runner.rejection_sampler = rejection_sampler.RejectionSampler()
+    drafts = np.zeros((4, 7), dtype=np.int32)
+    runner.propose_draft_token_ids = Mock(return_value=drafts)
+
+    # Replace only GPU kernels: retain the real sampler's full-K allocation,
+    # metadata construction, postprocess reshape/gather, and draft dispatch.
+    class AcceptAll:
+        def __getitem__(self, grid):
+            def launch(
+                out,
+                status,
+                cu_drafts,
+                ids,
+                indices,
+                target,
+                bonus,
+                bonus_indices,
+                k,
+                **kwargs,
+            ):
+                counts = torch.diff(cu_drafts, prepend=cu_drafts.new_zeros(1))
+                out.fill_(-1)
+                for i, n in enumerate(counts.tolist()):
+                    out[i, :n] = 0
+                    out[i, n] = bonus[i]
+                status[0] = counts
+                status[1] = k - counts
+                status[2] = bonus_indices
+
+            return launch
+
+    monkeypatch.setattr(
+        rejection_sampler, "rejection_greedy_sample_kernel", AcceptAll()
+    )
+    monkeypatch.setattr(
+        rejection_sampler,
+        "topk_select",
+        lambda logits, *a, **k: (None, logits.argmax(-1)),
+    )
+    monkeypatch.setattr(rejection_sampler, "RELAXED_TOP_N", 1)
+    result = runner.forward(batch)
+    mode = runner.prepare_inputs.call_args.kwargs["forward_mode"]
+    assert not mode.is_prefill and mode.running_tokens_are_unified
+    assert mode.max_seqlen_q == width
+    assert mode.running_bs == 4 and mode.running_tokens == 4 * width
+    assert runner.tokenID_processor.prepare_input_ids.call_args.args[1] == width
+    metadata = context.spec_decode_metadata
+    assert batch.num_spec_step == metadata.num_spec_steps == 7
+    assert metadata.num_draft_tokens_np.tolist() == [width - 1] * 4
+    sampled = runner.tokenID_processor.prepare_sampled_ids.call_args.args[1]
+    assert sampled.shape == (4, 8)
+    torch.testing.assert_close(
+        sampled[:, width - 1], torch.arange(4, dtype=torch.int32)
+    )
+    torch.testing.assert_close(
+        runner.propose_draft_token_ids.call_args.args[3],
+        torch.arange(4, dtype=torch.int32),
+    )
+    assert result.draft_token_ids is drafts
+
+
 @pytest.mark.parametrize("max_seqs", [512, 1024])
 @pytest.mark.parametrize("budget", [2048, 16384])
 @pytest.mark.parametrize("width", [1, 8])
@@ -162,8 +848,17 @@ def test_long_context_work_is_bounded_without_reducing_query_shapes(
 @pytest.mark.parametrize("confidence", [False, True])
 @pytest.mark.parametrize("dp_attention,dp_size", [(False, 1), (False, 2), (True, 2)])
 @pytest.mark.parametrize("token_budget", [17, 64])
-def test_profile_budgets_reserved_peak_and_releases_scratch(
-    monkeypatch, fail_unsplit, confidence, dp_attention, dp_size, token_budget
+@pytest.mark.parametrize("cache_multiplier", [1, 3])
+def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
+    monkeypatch,
+    runner_module,
+    profile_runner_cls,
+    fail_unsplit,
+    confidence,
+    dp_attention,
+    dp_size,
+    token_budget,
+    cache_multiplier,
 ):
     from atom.model_engine import mixed_profile
     from atom.spec_decode.dspark_verify import VerifyScheduler
@@ -186,6 +881,8 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
     memory = {"allocated": 80, "reserved": 80, "peak": 85, "reserved_peak": 85}
     observed = []
     decode_contexts = []
+    shapes = []
+    cache_clears = []
     pool_open = False
     pool_pages = 0
 
@@ -207,18 +904,25 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
             pool_open = False
             memory["allocated"] = 80
 
-    def forward(batch):
+    def forward(self, batch):
         assert runner.gpu_forward_metrics is None
         assert max(page for table in batch.block_tables for page in table) < pool_pages
         observed.append(memory["reserved"])
         pure_decode = not batch.has_prefill
+        width = 8 if confidence else 1
+        q = (
+            int(batch.num_scheduled_tokens[-1])
+            if batch.total_seqs_num_decode
+            else width
+        )
+        shapes.append((batch.total_tokens_num_prefill, batch.total_seqs_num_decode, q))
         if pure_decode:
             # Exercise the real batch, including the full-K metadata that
             # postprocess/drafting need. No profile-only forward argument.
             assert not batch.is_mixed and not batch.is_dummy_run
             width = 8 if confidence else 1
             assert batch.num_spec_step == width - 1
-            assert batch.total_seqs_num_decode == (
+            assert batch.total_seqs_num_decode <= (
                 2
                 if confidence and token_budget == 17 and (dp_attention or dp_size == 1)
                 else 4
@@ -249,17 +953,24 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
             assert mode.running_tokens_are_unified and not mode.is_prefill
             assert mode.running_tokens == batch.total_tokens_num
             assert not mode.use_cudagraph  # KV profiling precedes graph capture.
-            decode_contexts.append(max(batch.context_lens))
+            decode_contexts.append(
+                (batch.total_seqs_num_decode, width, max(batch.context_lens))
+            )
         if confidence:
             verify._ell_map = {42: 1}
             verify._ell_pending.append(object())
         if fail_unsplit and (pure_decode or dp_size == 1):
             raise RuntimeError("unsplit forward failed")
         allocated, reserved = (148, 170) if pure_decode else (128, 140)
+        # Only the cold priming pass is retained; discard the probes' history.
+        reserved *= cache_multiplier if len(cache_clears) == 3 else 100
         memory.update(peak=allocated, reserved_peak=reserved, reserved=reserved)
         memory["non_torch"] = 13 if pure_decode else 7
 
-    runner = SimpleNamespace(
+    # Retain the real rollout override between profiling and model execution.
+    monkeypatch.setattr(runner_module.ModelRunner, "forward", forward)
+    runner = profile_runner_cls.__new__(profile_runner_cls)
+    runner.__dict__.update(
         config=config,
         gpu_forward_metrics=object(),
         max_bs=4,
@@ -268,7 +979,6 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
         pool_plan=SimpleNamespace(entries_per_req={STATE_SLOT_CLASS: 2}),
         attn_metadata_builder=SimpleNamespace(temporary_profile_cache=temporary_pool),
         tokenID_processor=SimpleNamespace(clean=lambda: None),
-        forward=forward,
     )
     if confidence:
         runner.drafter = SimpleNamespace(mtp_k=7, verify_scheduler=verify)
@@ -276,7 +986,12 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
     monkeypatch.setattr(cuda, "synchronize", lambda: None)
     monkeypatch.setattr(cuda, "reset_peak_memory_stats", lambda: None)
     monkeypatch.setattr(
-        cuda, "empty_cache", lambda: memory.update(reserved=memory["allocated"])
+        cuda,
+        "empty_cache",
+        lambda: (
+            cache_clears.append(True),
+            memory.update(reserved=memory["allocated"]),
+        ),
     )
     monkeypatch.setattr(cuda, "memory_allocated", lambda: memory["allocated"])
     monkeypatch.setattr(cuda, "memory_reserved", lambda: memory["reserved"])
@@ -293,15 +1008,29 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
         with pytest.raises(RuntimeError, match="unsplit forward failed"):
             mixed_profile.profile_mixed_memory(runner)
     else:
-        # Include the unsplit reserved peak, excluding the temporary pool.
-        reserved_peak = 170 if dp_size > 1 else 140
+        # Charge live demand OR the cache left by the actual priming pass,
+        # excluding scratch KV and the 100x discarded workspace-probe history.
+        expected_retained = (170 if dp_size > 1 else 140) * cache_multiplier - 100
         assert mixed_profile.profile_mixed_memory(runner) == (
-            80 + (reserved_peak - 100),
-            13 if dp_size > 1 else 7,
+            80 + max(48, expected_retained),
+            13,
         )
-        # Both context sweeps reach pure decode for ordinary DP and DPA alike.
-        max_context = 16377 if confidence else 16384
-        assert decode_contexts == ([8192, max_context] if dp_size > 1 else [])
+        if dp_size > 1:
+            rows = 2 if confidence and token_budget == 17 and dp_attention else 4
+            width = 8 if confidence else 1
+            max_context = 16377 if confidence else 16384
+            assert (rows, width, 8192) in decode_contexts
+            assert (rows, width, max_context) in decode_contexts
+        intermediate = mixed_profile_intermediate_shapes(
+            token_budget, 4, 8 if confidence else 1, 16377 if confidence else 16384
+        )
+        assert set(intermediate) <= set(shapes)
+        assert {(0, n, q) for _, n, q in intermediate if n} <= set(shapes)
+        prime_shapes = mixed_profile._prime_shapes(runner)
+        assert shapes[-len(prime_shapes) :] == prime_shapes
+        probes = shapes[: -len(prime_shapes)]
+        assert len(probes) == len(set(probes))
+        assert observed[-len(prime_shapes)] == 100
     assert not pool_open
     assert runner.gpu_forward_metrics is original_metrics
     assert observed
@@ -309,9 +1038,9 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
     assert verify.ell_by_req == {}
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def builder_cls():
-    with atom_under_stubs() as load:
+    with atom_without_aiter() as load:
         yield load(
             "atom.model_ops.attentions.deepseek_v4_attn"
         ).DeepseekV4AttentionMetadataBuilder
