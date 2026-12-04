@@ -52,7 +52,12 @@ from atom.model_ops.minimax_m3.sparse_attn import (
     qkv_chain_step,
 )
 from atom.model_ops.moe import FusedMoE
-from atom.model_ops.swiglu_oai import swiglu_oai_split
+from atom.model_ops.swiglu_oai import (
+    swiglu_oai_mxfp8_fusable,
+    swiglu_oai_mxfp8_supported,
+    swiglu_oai_split,
+    swiglu_oai_split_mxfp8,
+)
 from atom.model_ops.utils import atom_parameter
 from atom.models.minimax_m3 import sp_prefill
 from atom.models.minimax_m3.config import every_attention_layer_sparse
@@ -294,11 +299,22 @@ class MiniMaxM3MLP(nn.Module):
         self.swiglu_alpha = getattr(config, "swiglu_alpha", 1.702)
         self.swiglu_beta = getattr(config, "swiglu_beta", 1.0)
         self.swiglu_limit = getattr(config, "swiglu_limit", 7.0)
+        # Resolved once here: the arch probe stays out of the graph, and
+        # LinearBase.__init__ fixes every down_proj attribute the gate reads.
+        self.fuse_swiglu_mxfp8 = swiglu_oai_mxfp8_fusable(self.down_proj)
 
     def forward(
         self, x: torch.Tensor, x_scale: torch.Tensor | None = None
     ) -> torch.Tensor:
         gate_up = self.gate_up_proj(x, x_scale=x_scale)
+        if self.fuse_swiglu_mxfp8 and swiglu_oai_mxfp8_supported(gate_up):
+            activated, activated_scale = swiglu_oai_split_mxfp8(
+                gate_up,
+                alpha=self.swiglu_alpha,
+                beta=self.swiglu_beta,
+                limit=self.swiglu_limit,
+            )
+            return self.down_proj(activated, x_scale=activated_scale)
         x = swiglu_oai_split(
             gate_up,
             alpha=self.swiglu_alpha,
