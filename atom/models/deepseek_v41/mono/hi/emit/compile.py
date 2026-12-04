@@ -33,7 +33,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 
 from atom.mono.runtime import srcloc
-from atom.mono.runtime.compile import _code_object
+from atom.mono.runtime.code_objects import code_objects
 from atom.process_env import scoped_env
 
 from ..plan.check import check, check_memory
@@ -173,21 +173,21 @@ def check_record(rec, program: Program):
 
 
 def resources(launcher, arch: str | None = None) -> list[dict]:
-    """Per compiled binary held by ``launcher``: name-less resource counts, the executable bytes
-    (``code_bytes``) and the CTAs per CU HIP admits (``max_blocks_per_cu``; None without a GPU of
-    ``arch``, the binary's)."""
+    """Per code object of every compiled binary held by ``launcher``: name-less resource counts,
+    the executable bytes (``code_bytes``) and the CTAs per CU HIP admits (``max_blocks_per_cu``;
+    None without a GPU of ``arch``, the binary's)."""
     out = []
     for artifact in launcher._mem_cache.values():
-        elf = _code_object(artifact._ir_text)
-        r = {
-            k: _note_uint(elf, key, optional=k in _OPTIONAL)
-            for k, key in _RESOURCE_KEYS.items()
-        }
-        r["max_blocks_per_cu"] = _admission(artifact, arch)
-        r["code_bytes"] = code_bytes(elf)
-        if r["scratch"]:  # (``gate``: a private segment the code never reaches)
-            r["scratch_ops"] = scratch_ops(elf, arch)
-        out.append(r)
+        for elf in code_objects(artifact._ir_text):
+            r = {
+                k: _note_uint(elf, key, optional=k in _OPTIONAL)
+                for k, key in _RESOURCE_KEYS.items()
+            }
+            r["max_blocks_per_cu"] = _admission(artifact, arch)
+            r["code_bytes"] = code_bytes(elf)
+            if r["scratch"]:  # (``gate``: a private segment the code never reaches)
+                r["scratch_ops"] = scratch_ops(elf, arch)
+            out.append(r)
     if not out:
         raise RuntimeError("no compiled binary to read")
     return out
