@@ -24,14 +24,17 @@ use crate::atom_engine::wire::PROTOCOL_VERSION;
 use crate::core::worker::{ConnectionMode, RuntimeType};
 use crate::core::{DPAwareWorkerBuilder, WorkerRegistry};
 use crate::routers::grpc::engine::atom::stream::AtomStream;
+use crate::routers::grpc::engine::atom::{request, PACKED_INTS_METADATA};
 use crate::routers::grpc::engine::worker_client_cache::GrpcClient;
 use crate::routers::token_handle::token_chunk::{FinishReason, MatchedStop, SeqTiming, TokenChunk};
 
 /// Bounds the waits that only stop a hang.
 const HANG: Duration = Duration::from_secs(60);
 
-/// A Session call as the server sees it: the client's messages, and a sender for its own.
+/// A Session call as the server sees it: the client's metadata and messages, and a
+/// sender for its own.
 struct Call {
+    metadata: tonic::metadata::MetadataMap,
     inbound: Streaming<Frames>,
     outbound: mpsc::UnboundedSender<Result<Frames, Status>>,
 }
@@ -59,6 +62,7 @@ impl AtomEngine for FakeAtom {
     ) -> Result<RpcResponse<Self::SessionStream>, Status> {
         let (outbound, frames) = mpsc::unbounded_channel();
         let call = Call {
+            metadata: request.metadata().clone(),
             inbound: request.into_inner(),
             outbound,
         };
@@ -827,7 +831,8 @@ fn a_submit_queued_after_an_abort_goes_out_after_it() {
         Command::Submit(Box::new(spec), vec![1], Vec::new())
     };
     // The Abort of seq_id 1 was queued before seq_id 1 was submitted again.
-    let messages = encode(vec![submit(1), Command::Abort(1), submit(1), submit(2)]);
+    let commands = vec![submit(1), Command::Abort(1), submit(1), submit(2)];
+    let messages = encode(commands, false);
     let bodies: Vec<_> = messages
         .into_iter()
         .map(
@@ -945,7 +950,7 @@ fn hash_chains_ride_in_the_frame_after_their_prompt() {
         submit(2, vec![4, 5], 0),
         submit(3, vec![6, 7, 8, 9], 2),
     ];
-    let [message]: [Frames; 1] = encode(commands).try_into().ok().expect("one message");
+    let [message]: [Frames; 1] = encode(commands, false).try_into().expect("one message");
     assert_eq!(message.frames.len(), 1 + 3 + 2);
     let message = Inbound::decode(message.frames).unwrap();
     let Body::Submit(batch) = &message.body else {
@@ -972,6 +977,166 @@ fn hash_chains_ride_in_the_frame_after_their_prompt() {
     ];
     assert_eq!(read, expected);
     assert_eq!(read[0].1.as_ref().unwrap().len(), 24);
+}
+
+/// The value under `key` in `map`, a map Value.
+fn entry<'a>(map: &'a mut pb::Value, key: &str) -> &'a mut pb::Value {
+    let Some(Kind::MapValue(map)) = &mut map.kind else {
+        panic!("not a map");
+    };
+    let named = |e: &&mut pb::MapEntry| {
+        matches!(e.key.as_ref().and_then(|k| k.kind.as_ref()),
+            Some(Kind::StringValue(name)) if name == key)
+    };
+    let found = map.entries.iter_mut().find(named).expect("no such key");
+    found.value.as_mut().expect("an entry with no value")
+}
+
+#[tokio::test]
+async fn block_ids_go_packed_only_to_an_instance_that_reads_them() {
+    let kv = serde_json::json!({"do_remote_prefill": true, "remote_block_ids": [7, 8, 9]});
+    for (info, packed) in [
+        (r#"{"packed_int_lists": true}"#, true),
+        ("{}", false), // an ATOM that reads none
+        (r#"{"packed_int_lists": false}"#, false),
+        (r#"{"packed_int_lists": 1}"#, false),
+    ] {
+        let (ranks, mut calls) = instance_with(info).await;
+        let sessions = AtomSessions::default();
+        let mut sent = spec("a");
+        sent.kv_transfer_params = Some(request::value(&kv).unwrap());
+        let first = sessions.submit(&ranks[0], sent, vec![1, 2], true);
+        let (mut call, _a) = opening(&mut calls, PROTOCOL_VERSION, first).await;
+        // Whatever the instance reads, the call says it reads them.
+        let says = call
+            .metadata
+            .get(PACKED_INTS_METADATA)
+            .map(|v| v.to_str().unwrap());
+        assert_eq!(says, Some("1"));
+        let message = next(&mut call).await;
+        let Body::Submit(batch) = &message.body else {
+            panic!("expected a SubmitBatch, got {:?}", message.body);
+        };
+        let mut read = batch.requests[0].kv_transfer_params.clone().unwrap();
+        assert_eq!(json(&read, &message).unwrap(), kv, "{info}");
+        let ids = &entry(&mut read, "remote_block_ids").kind;
+        assert_eq!(matches!(ids, Some(Kind::IntListValue(_))), packed, "{info}");
+    }
+}
+
+#[test]
+fn block_ids_ride_packed_in_the_frames_after_their_prompt() {
+    let submit = |id: u64, prompt: Vec<u32>, block: u32, kv: Json| {
+        let mut spec = spec("r");
+        spec.seq_id = id;
+        spec.kv_transfer_params = Some(request::value(&kv).unwrap());
+        let (chain, hashes) = hash_chain::prompt_hash_chain(&prompt, block).unzip();
+        spec.prompt_hash_chain = chain;
+        Command::Submit(Box::new(spec), prompt, hashes.unwrap_or_default())
+    };
+    let first = serde_json::json!({
+        "remote_block_ids": [3, -4, 1_i64 << 40],
+        "remote_swa_block_ids": [],
+        "draft_token_ids": [8],
+        "endpoint": {"remote_block_ids": [5], "ports": [1, 2]},
+        "remote_engine_id": "p0",
+    });
+    let second = serde_json::json!({"remote_block_ids": [6], "remote_swa_block_ids": [1, "x"]});
+    let commands = || {
+        vec![
+            submit(1, vec![1, 2], 1, first.clone()),
+            submit(2, vec![4], 0, second.clone()),
+        ]
+    };
+    let [message]: [Frames; 1] = encode(commands(), true).try_into().expect("one message");
+    // First's prompt, hashes, two lists; second's prompt, one list.
+    assert_eq!(message.frames.len(), 1 + 4 + 2);
+    assert_eq!(
+        message.frames[3],
+        [3_i64, -4, 1 << 40].map(i64::to_le_bytes).concat()
+    );
+    let message = Inbound::decode(message.frames).unwrap();
+    let Body::Submit(batch) = &message.body else {
+        panic!("{:?}", message.body);
+    };
+    let [one, two] = &batch.requests[..] else {
+        panic!("{batch:?}");
+    };
+    assert_eq!(
+        message.tokens(one.prompt_token_ids.as_ref()).unwrap(),
+        [1, 2]
+    );
+    assert_eq!(message.tokens(two.prompt_token_ids.as_ref()).unwrap(), [4]);
+    for (spec, kv) in [(one, &first), (two, &second)] {
+        assert_eq!(
+            &json(spec.kv_transfer_params.as_ref().unwrap(), &message).unwrap(),
+            kv
+        );
+    }
+    let (mut one, mut two) = (one.clone(), two.clone());
+    let one = one.kv_transfer_params.as_mut().unwrap();
+    let kind = |value: &pb::Value| match &value.kind {
+        Some(Kind::IntListValue(r)) => format!("frame {}", r.frame),
+        Some(Kind::ListValue(_)) => "list".to_string(),
+        other => format!("{other:?}"),
+    };
+    assert_eq!(kind(entry(one, "remote_block_ids")), "frame 3");
+    assert_eq!(kind(entry(one, "remote_swa_block_ids")), "list"); // empty
+    assert_eq!(kind(entry(one, "draft_token_ids")), "list");
+    let endpoint = entry(one, "endpoint");
+    assert_eq!(kind(entry(endpoint, "remote_block_ids")), "frame 4");
+    assert_eq!(kind(entry(endpoint, "ports")), "list");
+    let two = two.kv_transfer_params.as_mut().unwrap();
+    assert_eq!(kind(entry(two, "remote_block_ids")), "frame 6");
+    assert_eq!(kind(entry(two, "remote_swa_block_ids")), "list"); // not all ints
+
+    // An instance that does not read them gets each id as a Value.
+    let [message]: [Frames; 1] = encode(commands(), false).try_into().expect("one message");
+    assert_eq!(message.frames.len(), 1 + 3);
+}
+
+#[test]
+fn packed_ids_in_a_completion_read_back_as_the_json_list_they_stand_for() {
+    let (commands, _queued) = mpsc::unbounded_channel();
+    let (session, _) = Session::new(Arc::new(Mutex::new(Routes::default())), commands);
+    let completed = |ids: pb::BufferRef| {
+        let mut stream = session.submit(spec("p"), vec![1], false).unwrap();
+        let kv = serde_json::json!({"remote_block_ids": [], "remote_engine_id": "p0"});
+        let mut kv = request::value(&kv).unwrap();
+        entry(&mut kv, "remote_block_ids").kind = Some(Kind::IntListValue(ids));
+        let item = pb::Completion {
+            kv_transfer_params_output: Some(kv),
+            ..completion(stream.seq_id, "stop")
+        };
+        let ids = [3_i64, -4, 1 << 40].map(i64::to_le_bytes).concat();
+        let body = Body::Completions(pb::Completions { items: vec![item] });
+        let message = Inbound::decode(wire::encode(body, vec![ids])).unwrap();
+        let routed = session.routes.lock().route(&message);
+        routed.map(|_| match stream.rx.try_recv() {
+            Ok(Ok(GenerateResponse {
+                response: Some(Response::Complete(complete)),
+            })) => complete.kv_transfer_params_json.unwrap(),
+            other => panic!("{other:?}"),
+        })
+    };
+    let ids = |frame, offset, nbytes| pb::BufferRef {
+        frame,
+        offset,
+        nbytes,
+    };
+    let kv = completed(ids(1, 8, 16)).unwrap();
+    let expected = serde_json::json!({
+        "remote_block_ids": [-4, 1_i64 << 40],
+        "remote_engine_id": "p0",
+    });
+    assert_eq!(serde_json::from_str::<Json>(&kv).unwrap(), expected);
+    // One it cannot read fails the Session, as any message it cannot read does.
+    assert!(completed(ids(2, 0, 8))
+        .unwrap_err()
+        .contains("missing frame 2"));
+    assert!(completed(ids(1, 0, 12))
+        .unwrap_err()
+        .contains("multiple of 8"));
 }
 
 #[test]
@@ -1238,9 +1403,23 @@ mod routed {
     /// The one request `call`'s next SubmitBatch carries, its prompt, and its
     /// kv_transfer_params as JSON, null when it has none.
     async fn one_request(call: &mut Call) -> (pb::RequestSpec, Vec<u32>, Json) {
-        let (_, (spec, prompt)) = submitted(call, 1).await.into_iter().next().unwrap();
-        let kv = spec.kv_transfer_params.as_ref().map(json).transpose();
-        (spec, prompt, kv.unwrap().unwrap_or_default())
+        let message = next(call).await;
+        let Body::Submit(batch) = &message.body else {
+            panic!("expected a SubmitBatch, got {:?}", message.body);
+        };
+        let [spec] = &batch.requests[..] else {
+            panic!("expected one request, got {batch:?}");
+        };
+        let prompt = message.tokens(spec.prompt_token_ids.as_ref()).unwrap();
+        let kv = spec
+            .kv_transfer_params
+            .as_ref()
+            .map(|kv| json(kv, &message));
+        (
+            spec.clone(),
+            prompt,
+            kv.transpose().unwrap().unwrap_or_default(),
+        )
     }
 
     fn max_tokens(spec: &pb::RequestSpec) -> Option<i64> {

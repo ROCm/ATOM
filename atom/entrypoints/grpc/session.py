@@ -18,6 +18,7 @@ from atom.entrypoints.openai.frontend_workers import worker_seq_id_base, worker_
 from atom.entrypoints.openai.protocol import resolve_prompt_token_ids
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.zmq_protocol import engine_v1_pb2 as v1
+from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
@@ -103,6 +104,7 @@ class Session:
         self.open = True
         self.failed: str | None = None  # why the Session failed its client's call
         self.reader: asyncio.Task | None = None  # admits the client's messages
+        self.packs_ints = False  # its client reads packed int lists
 
     def submit(self, item, received: float) -> frames.Rejection | None:
         """Admits `item`, or queues it past ADMISSIONS; the Rejection of one the codec
@@ -293,10 +295,10 @@ class Session:
             self.send(frames.encode_rejected(rejections))
         if self.open and completed:
             try:
-                self.send(frames.encode_completions(completed))
+                self.send(frames.encode_completions(completed, self.packs_ints))
             except TypeError:  # kv_transfer_params engine_v1 cannot carry
                 for completion in completed:
-                    self.send(_completed_or_rejected(completion))
+                    self.send(_completed_or_rejected(completion, self.packs_ints))
         for submission, _ in done:
             self._end(submission)  # its seq_id is the client's again
             self.api.cleanup_stream(submission.engine_id)
@@ -320,6 +322,18 @@ def _streamed(output: RequestOutput) -> RequestOutput:
     return replace(output, kv_transfer_params_output=None)
 
 
+def _returned_kv(submission: Submission, output: RequestOutput) -> dict | None:
+    """The kv_transfer_params_output its Completions item carries: a prefill request's,
+    which its router hands to the decode instance. A decode request's is this
+    instance's own block table (an id per prompt block), which no router reads; it
+    stays here unless ATOM_GRPC_DECODE_KV_OUTPUT asks for it."""
+    returned = output.kv_transfer_params_output
+    if returned is None or envs.ATOM_GRPC_DECODE_KV_OUTPUT:
+        return returned
+    sent = submission.request.kv_transfer_params or {}
+    return None if sent.get("do_remote_prefill") else returned
+
+
 def _completion(
     submission: Submission, output: RequestOutput, delivered: float
 ) -> frames.Completion:
@@ -333,7 +347,7 @@ def _completion(
         arrive_time=submission.received,
         first_token_time=submission.first_token_time,
         leave_time=delivered,
-        kv_transfer_params_output=output.kv_transfer_params_output,
+        kv_transfer_params_output=_returned_kv(submission, output),
         external_request_id=submission.request.request_id,
     )
 
@@ -352,10 +366,10 @@ def _unstarted(submission: Submission, now: float) -> frames.Completion:
     )
 
 
-def _completed_or_rejected(completion: frames.Completion) -> list[bytes]:
+def _completed_or_rejected(completion: frames.Completion, packed: bool) -> list[bytes]:
     """Its Completions item, or a Rejected INTERNAL one as Generate answers a 500."""
     try:
-        return frames.encode_completions([completion])
+        return frames.encode_completions([completion], packed)
     except TypeError as error:
         logger.error("Session seq_id %d: %s", completion.seq_id, error)
         code = v1.RejectedRequest.INTERNAL

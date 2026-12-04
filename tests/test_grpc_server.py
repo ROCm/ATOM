@@ -125,8 +125,11 @@ class Aborted(Exception):
 
 
 class Context:
-    def __init__(self):
-        self.written, self.status = [], None
+    def __init__(self, metadata=()):
+        self.written, self.status, self.metadata = [], None, metadata
+
+    def invocation_metadata(self):
+        return self.metadata
 
     async def write(self, response):
         self.written.append(response)
@@ -504,6 +507,7 @@ def test_server_info_offers_the_hash_block_size_a_router_hashes_by(
     assert json.loads(info.server_info_json) == {
         "dp_size": 8,
         "prefix_hash_block_size": offered,
+        "packed_int_lists": True,
     }
 
 
@@ -515,7 +519,20 @@ def test_server_info_offers_no_hash_block_size_without_a_prefix_cache(
     engine = FakeEngine()  # its io_processor has no prefix_hash_block_size
     engine.core_mgr.kv_event_sources = {}
     info = asyncio.run(serve(engine).GetServerInfo(pb.GetServerInfoRequest(), None))
-    assert json.loads(info.server_info_json) == {"prefix_hash_block_size": 0}
+    assert json.loads(info.server_info_json) == {
+        "prefix_hash_block_size": 0,
+        "packed_int_lists": True,
+    }
+
+
+def test_server_info_offers_no_packed_int_lists_when_they_are_off(serve, monkeypatch):
+    monkeypatch.setenv("ATOM_GRPC_PACKED_INT_LISTS", "0")
+    monkeypatch.setattr(api_server, "kv_transfer_info_body", dict)
+    monkeypatch.setattr(api_server, "server_info_body", dict)
+    engine = FakeEngine()
+    engine.core_mgr.kv_event_sources = {}
+    info = asyncio.run(serve(engine).GetServerInfo(pb.GetServerInfoRequest(), None))
+    assert json.loads(info.server_info_json)["packed_int_lists"] is False
 
 
 def _ended(servicer, request, until, act, ending=asyncio.CancelledError):
@@ -1153,6 +1170,54 @@ def test_a_hash_chain_is_dropped_when_the_prompt_is_not_the_one_sent(serve):
     assert _preprocessed_prompt(serve, request) == [1, 2, 3]
 
 
+def _completed_kv(serve, sent, returned):
+    """The kv_transfer_params_output in the Completions item of a Session request sent
+    with kv_transfer_params `sent`, whose engine finishes it with `returned`."""
+    engine = FakeEngine()
+
+    def add_request(seqs):
+        output = RequestOutput(seqs[0].id, [5], True, "eos", returned)
+        seqs[0].callback(output)
+        engine.flush()
+
+    engine.core_mgr.add_request = add_request
+    servicer = serve(engine)
+    session = servicer.sessions.open()
+    request = replace(_submit(), kv_transfer_params=sent)
+
+    async def submitted():
+        await _submitting(servicer, session, request, 0.0)
+        for _ in range(5):  # the step's delivery, run on this loop
+            await asyncio.sleep(0)
+
+    asyncio.run(submitted())
+    messages = []
+    while not session.outbox.empty():
+        messages.append(_envelope(session.outbox.get_nowait()))
+    (done,) = messages[-1].completions.items
+    assert done.leave_reason == "eos"
+    if not done.HasField("kv_transfer_params_output"):
+        return None
+    return frames._get_value(done.kv_transfer_params_output)
+
+
+BLOCK_TABLE = {"remote_block_ids": [3, 4, 5], "remote_engine_id": "e", "tp_size": 8}
+
+
+def test_a_prefill_requests_kv_output_goes_in_its_completion(serve):
+    sent = {"do_remote_decode": True, "do_remote_prefill": False}
+    assert _completed_kv(serve, sent, dict(BLOCK_TABLE)) == BLOCK_TABLE
+    assert _completed_kv(serve, None, dict(BLOCK_TABLE)) == BLOCK_TABLE
+
+
+def test_a_decode_requests_own_block_table_stays_at_its_instance(serve, monkeypatch):
+    sent = {"do_remote_prefill": True, "remote_block_ids": [1, 2]}
+    assert _completed_kv(serve, dict(sent), dict(BLOCK_TABLE)) is None
+    assert _completed_kv(serve, dict(sent), None) is None
+    monkeypatch.setenv("ATOM_GRPC_DECODE_KV_OUTPUT", "1")
+    assert _completed_kv(serve, dict(sent), dict(BLOCK_TABLE)) == BLOCK_TABLE
+
+
 def test_session_token_times_are_taken_as_the_engine_delivers_them(serve, monkeypatch):
     clock = SimpleNamespace(now=0.0)
     monkeypatch.setattr(grpc_server, "time", SimpleNamespace(time=lambda: clock.now))
@@ -1204,7 +1269,7 @@ def test_a_session_request_arrives_when_read_not_when_admitted(serve, monkeypatc
         await ended.wait()
 
     async def admitted_late():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         await anext(call)  # Ready
         await _until(lambda: engine.preprocessed)
         clock.now = 5.0
@@ -1464,6 +1529,9 @@ def test_a_client_that_stops_reading_fails_its_session_past_the_outbox_bound(
     monkeypatch.setattr(servicer.sessions, "open", record_open)
 
     class Context:
+        def invocation_metadata(self):
+            return ()
+
         async def abort(self, code, details):
             self.code, self.details = code, details
             raise grpc.RpcError()
@@ -1509,7 +1577,7 @@ def test_a_failed_session_admits_no_submission_still_in_preprocess(serve, monkey
         await asyncio.Event().wait()
 
     async def fail_during_preprocess():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         await anext(call)  # Ready
         await _until(lambda: engine.preprocessed)
         opened[0].send([b"a step the client does not read"])
@@ -1550,6 +1618,9 @@ def test_a_session_failed_in_structured_admission_aborts_once_its_seq_is_enqueue
     )
 
     class Context:
+        def invocation_metadata(self):
+            return ()
+
         async def abort(self, code, details):
             raise grpc.RpcError()
 
@@ -1613,7 +1684,7 @@ def test_an_abort_is_applied_while_a_submission_is_in_admission(serve, monkeypat
         await sent.wait()
 
     async def abort_both_while_b_is_in_admission():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         await anext(call)  # Ready
         await _until(lambda: engine.aborted)
         aborted_in_admission = list(engine.aborted), not admit.is_set()
@@ -1660,7 +1731,7 @@ def test_a_finished_request_s_seq_id_is_reusable_while_its_admission_settles(
         await sent.wait()
 
     async def reuse_while_a_settles():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         await anext(call)  # Ready
         await _until(lambda: len(engine.made) == 2)
         reused_before_a_settled = not settle.is_set()
@@ -1708,7 +1779,7 @@ def test_a_finished_request_whose_send_then_fails_leaves_its_reused_seq_id_alone
         yield pb.Frames(frames=[abort.SerializeToString()])
 
     async def fail_a_after_b_reused_its_seq_id():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         await anext(call)  # Ready
         bodies = []
 
@@ -1752,7 +1823,7 @@ def test_a_duplicate_of_a_running_seq_id_is_refused_without_delaying_its_abort(
         await sent.wait()
 
     async def abort_a_after_its_duplicate():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         await anext(call)  # Ready
         await _until(lambda: engine.aborted)
         aborted_while_b_preprocessed = not engine.release.is_set()
@@ -1784,7 +1855,7 @@ def test_an_abort_is_applied_while_admissions_are_at_their_cap(serve, monkeypatc
         await sent.wait()
 
     async def abort_a_while_the_cap_is_held():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         await anext(call)  # Ready
         await _until(lambda: engine.aborted)
         aborted_at_cap = list(engine.aborted), len(engine.preprocessed)
@@ -1829,7 +1900,7 @@ def test_an_abort_ends_a_submission_waiting_for_admission_before_it_runs(
         await ended.wait()
 
     async def abort_b_while_it_waits():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         await anext(call)  # Ready
         message = await asyncio.wait_for(anext(call), 5)  # while A holds the cap
         engine.release.set()
@@ -1859,7 +1930,7 @@ def test_admissions_cancelled_before_they_began_free_the_window(serve):
         yield pb.Frames(frames=_submit_batch((3, "a", [1]), (4, "b", [2])))
 
     async def end_at_once():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         async for _ in call:  # Ready, then the call ends
             pass
 
@@ -1908,7 +1979,7 @@ def test_the_end_of_the_client_s_side_aborts_without_waiting_for_an_admission(se
         await _until(lambda: len(engine.preprocessed) == 2)  # then the side ends
 
     async def end_while_b_is_admitted():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         reading = asyncio.create_task(_drain(call))
         try:
             await _until(lambda: engine.aborted)
@@ -1960,7 +2031,7 @@ def test_the_end_of_the_client_s_side_aborts_before_a_structured_admission_settl
         await _until(entered.is_set)  # then the side ends
 
     async def end_while_b_is_submitted():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         reading = asyncio.create_task(_drain(call))
         try:
             await _until(lambda: engine.made and ("aborted", engine.made[0]) in events)
@@ -1995,7 +2066,7 @@ def test_a_submission_past_the_waiting_bound_is_rejected_overloaded(serve, monke
         await ended.wait()
 
     async def overflow():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         await anext(call)  # Ready
         message = await asyncio.wait_for(anext(call), 5)
         rejected = [
@@ -2032,7 +2103,7 @@ def test_a_submission_preprocessed_after_its_session_closed_never_runs(
         await ended.wait()
 
     async def close_while_it_preprocesses():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         await anext(call)  # Ready
         await _until(lambda: engine.preprocessed)
         session = opened[0]
@@ -2145,6 +2216,111 @@ def test_a_session_serves_a_submit_batch_over_the_wire(serve, monkeypatch):
         assert params.max_tokens == DEFAULT_MAX_TOKENS and params.max_tokens_is_default
     assert [list(p) for p, _, _ in engine.preprocessed] == [[1, 2], [4]]
     assert engine.io_processor.requests == {} and engine.aborted == []
+
+
+HANDOFF = {"do_remote_decode": True, "remote_block_ids": [3, 4, 5]}
+
+
+def _over_the_wire(serve, monkeypatch, engine, batch, metadata=()) -> list[list]:
+    """`batch` sent on a Session call with `metadata`: the call's messages, read
+    until its first Completions."""
+    stop, channel = _listen(serve, monkeypatch, engine)
+    read = threading.Event()
+
+    def client():
+        yield pb.Frames(frames=batch)
+        read.wait(10)
+
+    try:
+        stub = pb_grpc.AtomEngineStub(channel)
+        answers = stub.Session(client(), metadata=metadata, timeout=10)
+        messages = [list(next(answers).frames)]
+        while _envelope(messages[-1]).WhichOneof("body") != "completions":
+            messages.append(list(next(answers).frames))
+        read.set()
+        assert list(answers) == []
+    finally:
+        channel.close()
+        stop()
+    return messages
+
+
+@pytest.mark.parametrize(
+    "allowed, metadata, packed",
+    [
+        ("1", [(frames.PACKED_INTS_METADATA, "1")], True),
+        ("1", [], False),  # a client that has not said it reads them
+        ("0", [(frames.PACKED_INTS_METADATA, "1")], False),
+    ],
+)
+def test_a_session_packs_block_ids_for_a_client_that_reads_them(
+    serve, monkeypatch, allowed, metadata, packed
+):
+    monkeypatch.setenv("ATOM_GRPC_PACKED_INT_LISTS", allowed)
+    engine = FakeEngine()
+
+    def add_request(seqs):  # a P instance's last output names its KV blocks
+        (seq,) = seqs
+        seq.callback(RequestOutput(seq.id, [5], True, "eos", HANDOFF))
+        engine.flush()
+
+    engine.core_mgr.add_request = add_request
+    batch = _submit_batch((3, "a", [1, 2]))
+    message = _over_the_wire(serve, monkeypatch, engine, batch, metadata)[-1]
+    (done,) = _envelope(message).completions.items
+    entries = done.kv_transfer_params_output.map_value.entries
+    sent = {e.key.string_value: e.value for e in entries}
+    kind = "int_list_value" if packed else "list_value"
+    assert sent["remote_block_ids"].WhichOneof("kind") == kind
+    assert frames._get_value(done.kv_transfer_params_output, message) == HANDOFF
+
+
+def test_a_session_reads_packed_block_ids_into_kv_transfer_params(serve, monkeypatch):
+    engine = FakeEngine([([5], "eos")])
+    batch = _submit_batch((3, "a", [1, 2]))
+    envelope = v1.Envelope.FromString(batch[0])
+    kv = envelope.submit.requests[0].kv_transfer_params.map_value.entries.add()
+    kv.key.string_value = "remote_block_ids"
+    kv.value.int_list_value.CopyFrom(v1.BufferRef(frame=2, nbytes=16))
+    batch = [envelope.SerializeToString(), batch[1], struct.pack("<2q", 7, 1 << 40)]
+    _over_the_wire(serve, monkeypatch, engine, batch)
+    ((_, _, kwargs),) = engine.preprocessed
+    assert kwargs["kv_transfer_params"] == {"remote_block_ids": [7, 1 << 40]}
+    assert engine.io_processor.requests == {} and engine.aborted == []
+
+
+def test_a_decode_request_with_packed_block_ids_returns_no_block_table(
+    serve, monkeypatch
+):
+    # A decode instance behind a router that packs: the prefill's block ids arrive
+    # packed, and its own block table stays here, packed or not.
+    engine = FakeEngine()
+
+    def add_request(seqs):
+        (seq,) = seqs
+        seq.callback(RequestOutput(seq.id, [5], True, "eos", dict(BLOCK_TABLE)))
+        engine.flush()
+
+    engine.core_mgr.add_request = add_request
+    batch = _submit_batch((3, "a", [1, 2]))
+    envelope = v1.Envelope.FromString(batch[0])
+    entries = envelope.submit.requests[0].kv_transfer_params.map_value.entries
+    flag = entries.add()
+    flag.key.string_value = "do_remote_prefill"
+    flag.value.bool_value = True
+    ids = entries.add()
+    ids.key.string_value = "remote_block_ids"
+    ids.value.int_list_value.CopyFrom(v1.BufferRef(frame=2, nbytes=16))
+    batch = [envelope.SerializeToString(), batch[1], struct.pack("<2q", 7, 1 << 40)]
+    metadata = [(frames.PACKED_INTS_METADATA, "1")]
+    message = _over_the_wire(serve, monkeypatch, engine, batch, metadata)[-1]
+    ((_, _, kwargs),) = engine.preprocessed
+    sent = {"do_remote_prefill": True, "remote_block_ids": [7, 1 << 40]}
+    assert kwargs["kv_transfer_params"] == sent
+    (done,) = _envelope(message).completions.items
+    assert done.leave_reason == "eos"
+    assert not done.HasField("kv_transfer_params_output")
+    assert message[1:] == [b""]  # its (delivered) token ids' frame: none of block ids
 
 
 def test_shutdown_during_structured_admission_aborts_once_its_seq_is_enqueued(

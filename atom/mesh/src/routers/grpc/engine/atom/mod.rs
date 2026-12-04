@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use futures::Stream;
 use http::StatusCode;
-use tonic::{transport::Channel, Status, Streaming};
+use tonic::{metadata::MetadataValue, transport::Channel, Request, Status, Streaming};
 
 use self::session::AtomSessions;
 use self::stream::http_error;
@@ -28,6 +28,9 @@ use crate::atom_engine::grpc::{
 use crate::atom_engine::wire::pb::SamplingParams;
 use crate::core::Worker;
 use crate::routers::token_handle::engine_error::EngineError;
+
+/// The Session call metadata of a client that reads engine_v1's `Value.int_list_value`.
+pub(crate) const PACKED_INTS_METADATA: &str = "atom-packed-int-lists";
 
 /// A request's messages from ATOM, as its Generate call sends them.
 pub(crate) type Responses = Pin<Box<dyn Stream<Item = Result<GenerateResponse, Status>> + Send>>;
@@ -189,13 +192,18 @@ impl AtomClient {
     }
 
     /// The Session call: ATOM reads `frames` as they come and answers on the
-    /// returned stream.
+    /// returned stream. The call says it reads packed int lists, which an ATOM that
+    /// sends them then sends it.
     pub async fn session(
         &self,
         frames: impl Stream<Item = Frames> + Send + 'static,
     ) -> Result<Streaming<Frames>, Status> {
         let mut client = self.client.clone();
-        Ok(client.session(frames).await?.into_inner())
+        let mut request = Request::new(frames);
+        request
+            .metadata_mut()
+            .insert(PACKED_INTS_METADATA, MetadataValue::from_static("1"));
+        Ok(client.session(request).await?.into_inner())
     }
 
     pub async fn prepare_structured_output(

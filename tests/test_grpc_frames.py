@@ -33,6 +33,10 @@ def le32(*ids: int) -> bytes:
     return struct.pack(f"<{len(ids)}i", *ids)
 
 
+def le64(*ids: int) -> bytes:
+    return struct.pack(f"<{len(ids)}q", *ids)
+
+
 def ref(frame: int, nbytes: int, offset: int = 0) -> pb.BufferRef:
     return pb.BufferRef(frame=frame, offset=offset, nbytes=nbytes)
 
@@ -357,6 +361,73 @@ def test_completions_carry_usage_times_and_their_ids_by_ref():
     assert frames._get_value(items[1].kv_transfer_params_output) == KV
     assert items[2].external_request_id == "cmpl-5"
     assert message[1] == le32(21, 258)  # little-endian
+
+
+def entries(value: pb.Value) -> dict[str, pb.Value]:
+    return {e.key.string_value: e.value for e in value.map_value.entries}
+
+
+def test_completions_pack_block_ids_for_a_client_that_reads_them():
+    kv = {**KV, "remote_swa_block_ids": (1 << 40, -1), "draft_token_ids": [8, 9]}
+    done = frames.Completion(6, [21], "eos", kv_transfer_params_output=kv)
+    message = frames.encode_completions([done, done], packed=True)
+    first, second = envelope(message).completions.items
+    sent = entries(first.kv_transfer_params_output)
+    kinds = {key: value.WhichOneof("kind") for key, value in sent.items()}
+    assert kinds["remote_block_ids"] == "int_list_value"
+    assert kinds["remote_swa_block_ids"] == "int_list_value"
+    assert kinds["draft_token_ids"] == "list_value"  # only block ids go packed
+    assert buffer(message, sent["remote_block_ids"].int_list_value, "q") == [3, 4, 5]
+    assert message[1:4] == [le32(21), struct.pack("<3q", 3, 4, 5), le64(1 << 40, -1)]
+    read = {**kv, "remote_swa_block_ids": [1 << 40, -1]}
+    for item in (first, second):
+        assert frames._get_value(item.kv_transfer_params_output, message) == read
+    # A client that has not said it reads them gets each id as a Value.
+    (unpacked,) = envelope(frames.encode_completions([done])).completions.items
+    assert "int_list_value" not in str(unpacked)
+    assert frames._get_value(unpacked.kv_transfer_params_output) == read
+
+
+@pytest.mark.parametrize("block_ids", [[], [1, 2.5], ["7"], None])
+def test_block_ids_packed_ints_cannot_carry_go_as_values(block_ids):
+    kv = {**KV, "remote_block_ids": block_ids}
+    done = frames.Completion(6, [21], "eos", kv_transfer_params_output=kv)
+    message = frames.encode_completions([done], packed=True)
+    (item,) = envelope(message).completions.items
+    assert len(message) == 2  # the Envelope and the completion's ids
+    assert frames._get_value(item.kv_transfer_params_output, message) == kv
+
+
+def test_a_packed_int_list_reads_as_the_list_it_stands_for():
+    kv = json_value({"do_remote_prefill": True, "remote_block_ids": [], "x": [[]]})
+    sent = entries(kv)
+    sent["remote_block_ids"].int_list_value.CopyFrom(ref(2, 16, offset=8))
+    sent["x"].list_value.items[0].int_list_value.CopyFrom(ref(2, 8))
+    ids = le64(0, 9, -(1 << 63), (1 << 63) - 1)
+    spec = pb.RequestSpec(seq_id=1, prompt_token_ids=ref(1, 4), kv_transfer_params=kv)
+    _, [request] = frames.decode_client(submit([spec], le32(7), ids))
+    assert request.kv_transfer_params == {
+        "do_remote_prefill": True,
+        "remote_block_ids": [9, -(1 << 63)],
+        "x": [[0]],
+    }
+
+
+@pytest.mark.parametrize(
+    "packed, why",
+    [
+        (ref(3, 8), "names frame 3 of 3"),  # a frame the message lacks
+        (ref(2, 12), "not whole <i8 values"),
+        (ref(2, 8, offset=12), "not whole <i8 values"),  # overruns its frame
+    ],
+)
+def test_a_packed_int_list_the_session_cannot_read_is_rejected(packed, why):
+    kv = json_value({"remote_block_ids": []})
+    entries(kv)["remote_block_ids"].int_list_value.CopyFrom(packed)
+    spec = pb.RequestSpec(seq_id=1, prompt_token_ids=ref(1, 4), kv_transfer_params=kv)
+    _, [item] = frames.decode_client(submit([spec], le32(7), bytes(16)))
+    assert (type(item), item.code) == (frames.Rejection, frames.INVALID)
+    assert why in item.reason
 
 
 def test_kv_transfer_params_that_are_not_json_shaped_are_not_encoded():
