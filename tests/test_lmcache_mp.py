@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 from __future__ import annotations
 
@@ -1726,6 +1727,7 @@ def test_worker_pre_submit_drops_are_immediately_terminal(
         _step_event(worker),
     )
 
+    _settle(worker)
     output = worker.get_finished()
 
     assert output.failed_loading == {load_operation}

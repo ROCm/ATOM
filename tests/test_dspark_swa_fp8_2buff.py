@@ -1,4 +1,6 @@
-#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Offline gate for DSpark native 2buff fp8 SWA: kernel vs reference + roundtrip.
 
 Validates the read side of the fp8 draft window (DSPARK_SWA_FP8_PLAN.md step 3):
@@ -7,18 +9,14 @@ Validates the read side of the fp8 draft window (DSPARK_SWA_FP8_PLAN.md step 3):
 `pos == anchor`, gather a window ending at `anchor`, and recover the dequantized
 value at the last slot with unfilled slots zeroed. No model / engine needed."""
 
-import pytest
 import torch
-from import_guard import skip_if_dependency_missing
+from conftest import require_gpu_stack
 
-# Broad on purpose: under bare non-GPU pytest this import chain fails in more
-# ways than ImportError, and every one of them means the same thing here.
-try:
-    from aiter import dtypes
+# The v4_kernels import chain binds AITER kernels at import, which a host
+# without a GPU cannot.
+require_gpu_stack(reason="2buff gather is a GPU (Triton) kernel")
 
-    import atom.model_ops.v4_kernels  # noqa: F401  (heavy import chain)
-except ImportError as _e:
-    skip_if_dependency_missing(_e, "requires full atom import env")
+from aiter import dtypes
 
 from atom.model_ops.attentions.pool_layout.v4_pool_geometry import (
     CSA_RATIO,
@@ -37,10 +35,6 @@ from atom.model_ops.v4_kernels.v4_quant import (
     V4_DIM_ROPE,
     dequantize_v4_2buff_to_bf16,
     quantize_bf16_to_v4_2buff_triton,
-)
-
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="2buff gather is a GPU (Triton) kernel"
 )
 
 dev = "cuda"

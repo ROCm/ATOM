@@ -8,8 +8,9 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
+require_gpu_stack()
 
 import atom.config
 from atom.model_ops.moe import MegaMxfp4MoEMethod, Mxfp4MoEMethod
