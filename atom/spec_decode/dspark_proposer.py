@@ -1133,10 +1133,13 @@ class DSparkProposer(Drafter):
             return
 
         # A draft window kept as per-request state reads its ring through a
-        # table of the same shape (`DraftWindowStateBuilder.stage_step`).
-        block_tables = self.runner.forward_vars.get(
-            "draft_block_tables", self.runner.forward_vars["block_tables"]
-        ).gpu[:running_bs]
+        # device table of the same shape, built each step (`DraftWindowStateBuilder.stage_step`).
+        ring_tables = self.runner.forward_vars.get("draft_block_tables")
+        block_tables = (
+            self.runner.forward_vars["block_tables"].gpu
+            if ring_tables is None
+            else ring_tables
+        )[:running_bs]
         slots = self._blk_slots[: running_bs * T].view(running_bs, T)  # stable
         # Each request's KV spans [0, anchor] (context) ++ the T block rows.
         ctx_lens = self._blk_ctx_lens[:running_bs]  # stable

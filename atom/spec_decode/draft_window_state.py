@@ -64,6 +64,7 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         self._target_regions_cache = None
         self._copy_plan_cache = None
         self._staging = None
+        self._ring_columns = None  # j % ring_blocks for each table column j
 
     @property
     def has_pool(self) -> bool:
@@ -358,8 +359,9 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         )
 
     def declare_step_buffers(self, forward_vars: dict) -> None:
-        """The ring table and context slots, under a group of their own; before
-        the runner clones its forward variables and builds its H2D groups."""
+        """Each row's ring start and the context slots, under a group of their
+        own, and the device-only ring table; before the runner clones its
+        forward variables and builds its H2D groups."""
         tables = forward_vars["block_tables"]
         rows, cols = tables.cpu.shape
         tokens = forward_vars["slot_mapping"].cpu.shape[0]
@@ -369,17 +371,27 @@ class DraftWindowStateBuilder(DraftKvBuilder):
             "pin_memory": device.type == "cuda",
             "publication_group": DRAFT_STATE_GROUP,
         }
-        forward_vars["draft_block_tables"] = CpuGpuBuffer(
-            rows, cols, dtype=torch.int32, **kwargs
+        # (first ring entry, holds a ring) a row: the table is built from these on the GPU
+        forward_vars["draft_ring_starts"] = CpuGpuBuffer(
+            rows, 2, dtype=torch.int32, **kwargs
         )
         forward_vars["draft_ring_slots"] = CpuGpuBuffer(
             tokens, dtype=torch.int64, **kwargs
         )
+        # device-only: the stream orders each step's build after earlier readers
+        forward_vars["draft_block_tables"] = torch.zeros(
+            rows, cols, dtype=torch.int32, device=device
+        )
+        self._ring_columns = (
+            torch.arange(cols, dtype=torch.int32, device=device)
+            % self.window.ring_blocks
+        ).unsqueeze(0)
 
     def stage_step(self, batch, running_bs: int, running_tokens: int) -> None:
-        """Publish this step's ring table and the ring slot of every target row,
-        after the target's metadata (`AttentionMetadataBuilder.build`). A stage
-        without the draft has nothing that reads them."""
+        """Publish each row's ring start and the ring slot of every target row,
+        after the target's metadata (`AttentionMetadataBuilder.build`), then
+        build the rows' ring table from the starts on the GPU. A stage without
+        the draft has nothing that reads them."""
         if not self.has_pool:
             return
         runner = self.model_runner
@@ -389,11 +401,11 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         # batch rows. A row holding none keeps -1 and writes no ring.
         slots = np.full(running_bs, -1, dtype=np.int64)
         slots[batch.state_rows] = batch.state_slots_committed
-        tables = var["draft_block_tables"]
-        tables.acquire_write()
-        table = self.window.ring_table(slots, tables.np.shape[1])
-        tables.np[:running_bs] = table
-        group.set_count(tables, running_bs)
+        starts = var["draft_ring_starts"]
+        starts.acquire_write()
+        starts.np[:running_bs, 0] = self.window.ring_starts(slots)
+        starts.np[:running_bs, 1] = slots >= 0
+        group.set_count(starts, running_bs)
 
         ring_slots = var["draft_ring_slots"]
         ring_slots.acquire_write()
@@ -406,10 +418,16 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         real = row_seq >= 0
         np.maximum.at(seq_ends, row_seq[real], positions[real] + 1)
         ring_slots.np[:running_tokens] = self.window.context_slots(
-            positions, row_seq, seq_ends, table
+            positions, row_seq, seq_ends, slots
         )
         group.set_count(ring_slots, running_tokens)
         group.publish()
+        # Column j of a row holding a ring: start + j % ring_blocks; all 0 without
+        # one. On the stream the starts went up on, ahead of the draft reading it.
+        rows = starts.gpu[:running_bs]
+        table = var["draft_block_tables"][:running_bs]
+        torch.mul(rows[:, 1:], self._ring_columns, out=table)
+        table.add_(rows[:, :1])
 
 
 __all__ = ["DRAFT_STATE_GROUP", "DraftWindowStateBuilder"]

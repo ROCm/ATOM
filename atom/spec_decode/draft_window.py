@@ -43,34 +43,32 @@ class DraftWindow:
     def ring_tokens(self) -> int:
         return self.ring_blocks * self.block_size
 
-    def ring_table(self, slots: np.ndarray, cols: int) -> np.ndarray:
-        """Each slot's ring entry for logical blocks `[0, cols)`; slot -1 (a
-        pad row) reads the null entry 0."""
+    def ring_starts(self, slots: np.ndarray) -> np.ndarray:
+        """Each slot's first ring entry, 0 (the null entry) for slot -1: logical
+        block j of a slot is entry `start + j % ring_blocks`."""
         slots = np.asarray(slots, dtype=np.int64)
-        table = (
-            1
-            + slots[:, None] * self.ring_blocks
-            + (np.arange(cols, dtype=np.int64) % self.ring_blocks)
-        )
-        table[slots < 0] = 0
-        return table.astype(np.int32)
+        return np.where(slots >= 0, 1 + slots * self.ring_blocks, 0)
 
     def context_slots(
         self,
         positions: np.ndarray,
         row_seq: np.ndarray,
         seq_ends: np.ndarray,
-        ring_table: np.ndarray,
+        slots: np.ndarray,
     ) -> np.ndarray:
         """The ring slot of each target row's context K/V, -1 for none: a row below
-        its request's last `ring_tokens` would share a slot with a later one."""
+        its request's last `ring_tokens` would share a slot with a later one.
+        `slots[seq]` is each request's state slot; slot -1 lands on the null entry."""
         positions = np.asarray(positions, dtype=np.int64)
         row_seq = np.asarray(row_seq, dtype=np.int64)
         out = np.full(positions.shape, -1, dtype=np.int64)
         real = row_seq >= 0
         seq = row_seq[real]
         pos = positions[real]
-        blocks = ring_table[seq, pos // self.block_size].astype(np.int64)
+        starts = self.ring_starts(np.asarray(slots, dtype=np.int64)[seq])
+        blocks = np.where(
+            starts > 0, starts + (pos // self.block_size) % self.ring_blocks, 0
+        )
         slots = blocks * self.block_size + pos % self.block_size
         keep = pos >= np.asarray(seq_ends, dtype=np.int64)[seq] - self.ring_tokens
         out[real] = np.where(keep, slots, -1)

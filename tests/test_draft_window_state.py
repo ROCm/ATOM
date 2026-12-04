@@ -39,14 +39,29 @@ def _pool():
 
 
 class _Group:
+    """An H2D group: `publish` copies each counted member's rows up."""
+
     def __init__(self):
-        self.counts, self.published = {}, 0
+        self.counts, self.published, self._members = {}, 0, {}
 
     def set_count(self, buffer, count):
         self.counts[id(buffer)] = count
+        self._members[id(buffer)] = buffer
 
     def publish(self):
+        for key, count in self.counts.items():
+            buffer = self._members[key]
+            buffer.gpu[:count].copy_(buffer.cpu[:count])
         self.published += 1
+
+
+def _host_table(slots, cols, window=WINDOW):
+    """The table a step used to build on the host: entry 1 + s * ring + j % ring."""
+    slots = np.asarray(slots, dtype=np.int64)
+    ring = window.ring_blocks
+    table = 1 + slots[:, None] * ring + np.arange(cols) % ring
+    table[slots < 0] = 0
+    return table
 
 
 def _runner(max_bs=4, cols=12, tokens=64):
@@ -164,17 +179,42 @@ def test_a_step_publishes_the_ring_table_and_each_rows_ring_slot():
     batch = SimpleNamespace(state_rows=[0, 1], state_slots_committed=[2, 0])
     builder.stage_step(batch, running_bs=3, running_tokens=len(positions))
 
-    table = var["draft_block_tables"].np
-    assert table[0, 0] == 1 + 2 * WINDOW.ring_blocks and not table[2].any()
+    table = var["draft_block_tables"].numpy()
+    assert (table[:3] == _host_table([2, 0, -1], table.shape[1])).all()
     slots = var["draft_ring_slots"].np[: len(positions)]
     expected = WINDOW.context_slots(
-        np.array(positions),
-        np.array(rows),
-        np.array([100, 10, 0]),
-        table[:3],
+        np.array(positions), np.array(rows), np.array([100, 10, 0]), np.array([2, 0])
     )
     assert (slots == expected).all() and slots[-1] == -1
-    assert runner.h2d_groups[DRAFT_STATE_GROUP].published == 1
+    # a slot's ring entry for each row, as the table addresses it
+    for i, (pos, row) in enumerate(zip(positions[:-1], rows[:-1])):
+        block = table[row, pos // BLOCK]
+        assert slots[i] in (-1, block * BLOCK + pos % BLOCK)
+    group = runner.h2d_groups[DRAFT_STATE_GROUP]
+    assert group.published == 1
+    # what goes up: each row's start and each target row's slot, not the table
+    assert group.counts == {
+        id(var["draft_ring_starts"]): 3,
+        id(var["draft_ring_slots"]): len(positions),
+    }
+
+
+def test_the_table_is_rebuilt_on_the_device_each_step_and_rows_past_the_batch_kept():
+    runner = _runner()
+    builder = _builder(runner)
+    builder.allocate_per_req_cache({STATE_SLOT_CLASS: 3})
+    builder.declare_step_buffers(runner.forward_vars)
+    var = runner.forward_vars
+    var["batch_id_per_q_token"].np[:4] = [0, 1, 2, 3]
+    var["positions"].np[:4] = [5, 6, 7, 8]
+    first = SimpleNamespace(state_rows=[0, 1, 2, 3], state_slots_committed=[0, 1, 2, 1])
+    builder.stage_step(first, running_bs=4, running_tokens=4)
+    cols = var["draft_block_tables"].shape[1]
+    assert (var["draft_block_tables"].numpy() == _host_table([0, 1, 2, 1], cols)).all()
+    # A smaller batch, reordered: rows 0-1 are rebuilt, rows 2-3 keep the last step's.
+    second = SimpleNamespace(state_rows=[1], state_slots_committed=[2])
+    builder.stage_step(second, running_bs=2, running_tokens=2)
+    assert (var["draft_block_tables"].numpy() == _host_table([-1, 2, 2, 1], cols)).all()
 
 
 def test_a_row_holding_no_state_shifts_no_other_rows_ring():
@@ -191,14 +231,14 @@ def test_a_row_holding_no_state_shifts_no_other_rows_ring():
     batch = SimpleNamespace(state_rows=[0, 2], state_slots_committed=[2, 0])
     builder.stage_step(batch, running_bs=3, running_tokens=len(positions))
 
-    table = var["draft_block_tables"].np
+    table = var["draft_block_tables"].numpy()
     assert not table[1].any() and table[2, 0] == 1
     slots = var["draft_ring_slots"].np[: len(positions)]
     expected = WINDOW.context_slots(
         np.array(positions),
         np.array([0, 0, -1, -1, 2, 2]),
         np.array([100, 0, 10]),
-        table[:3],
+        np.array([2, -1, 0]),
     )
     assert (slots == expected).all() and (slots[2:4] == -1).all()
 
@@ -356,15 +396,12 @@ def test_the_m31_ring():
     assert M31.ring_blocks == 33
 
 
-def test_a_ring_table_wraps_and_pads_to_the_null_entry():
-    table = M31.ring_table(np.array([0, 2, -1]), cols=40)
-    assert table[0, 0] == 1 and table[0, 32] == 33 and table[0, 33] == 1
-    assert table[1, 0] == 1 + 2 * 33
-    assert not table[2].any()
+def test_a_rings_start_and_the_null_entry():
+    assert M31.ring_starts(np.array([0, 2, -1])).tolist() == [1, 1 + 2 * 33, 0]
 
 
 def test_a_window_holds_distinct_entries():
-    table = M31.ring_table(np.array([3]), cols=200)[0]
+    table = _host_table([3], 200, M31)[0]
     span = M31.ring_blocks
     for first in range(200 - span):
         assert len(set(table[first : first + span])) == span
@@ -384,8 +421,7 @@ def test_context_slots_drop_rows_below_the_ring_and_padding():
     positions, row_seq = _sequences_for(ends, [6_000, 300])
     positions = np.append(positions, 0)
     row_seq = np.append(row_seq, -1)
-    table = M31.ring_table(np.array([0, 1]), cols=100)
-    slots = M31.context_slots(positions, row_seq, ends, table)
+    slots = M31.context_slots(positions, row_seq, ends, np.array([0, 1]))
     first = slots[:6_000]
     kept = first >= 0
     assert kept.sum() == M31.ring_tokens
@@ -397,12 +433,26 @@ def test_context_slots_drop_rows_below_the_ring_and_padding():
 
 
 def test_a_kept_row_lands_at_its_block_and_offset():
-    table = M31.ring_table(np.array([1]), cols=100)
     slots = M31.context_slots(
-        np.array([4_500]), np.array([0]), np.array([4_501]), table
+        np.array([4_500]), np.array([0]), np.array([4_501]), np.array([1])
     )
     block = 1 + 33 + (4_500 // 128) % 33
     assert slots[0] == block * 128 + 4_500 % 128
+
+
+def test_context_slots_match_the_host_tables_entries():
+    """The slots without a table: the entry the old host table held for each row,
+    a slot -1 request's on the null entry."""
+    rng = np.random.default_rng(0)
+    slots = rng.permutation(64)[:24]
+    slots[0] = -1
+    ends = rng.integers(1, 200_000, size=24)
+    positions, row_seq = _sequences_for(ends, np.minimum(ends, 300))
+    got = M31.context_slots(positions, row_seq, ends, slots)
+    table = _host_table(slots, -(-200_000 // 128), M31)
+    blocks = table[row_seq, positions // 128]
+    keep = positions >= ends[row_seq] - M31.ring_tokens
+    assert (got == np.where(keep, blocks * 128 + positions % 128, -1)).all()
 
 
 def _config(arch="DSparkMiniMaxDraftModel", window=4096):
