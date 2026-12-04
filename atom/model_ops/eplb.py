@@ -1794,6 +1794,39 @@ class EPLBManager:
         """
         self._maybe_initialize_runtime(owner)
 
+    def _check_decode_stats_layers(self, layers: dict[int, Any]) -> None:
+        """ATOM_EPLB_DECODE_STATS needs every rank to record its own rows only.
+
+        Where the MoE gathers the DP group's routed rows to every rank
+        (``gathers_dp_rows``: all_gather + reduce_scatter, no all-to-all
+        kernel), each rank records the whole group's load but commits a pass
+        only when it ran tokens of its own: a step's group load would be
+        counted once per busy rank, and an idle rank would keep stale samples.
+        Refused at start-up; the prefill schedule is unaffected."""
+        if not self.decode_stats:
+            return
+        gathering = sorted(
+            layer_id
+            for layer_id, layer in layers.items()
+            if getattr(layer, "gathers_dp_rows", False)
+        )
+        if gathering:
+            raise RuntimeError(
+                "ATOM_EPLB_DECODE_STATS=1 is not supported when the MoE gathers "
+                "the DP group's routed rows to every rank (all_gather/"
+                "reduce_scatter with no all-to-all kernel: --all2all-backend "
+                "none, or auto with MoRI unavailable or ATOM_DISABLE_MORI_EP=1; "
+                f"{len(gathering)} EPLB layer(s), first {gathering[0]}). Every "
+                "rank would record the whole group's expert load but commit it "
+                "only on steps where it ran tokens of its own, so each step's "
+                "load would be counted once per busy rank and idle ranks would "
+                "keep stale samples. Use an all-to-all backend, where each rank "
+                "records only its own rows: MoRI (--all2all-backend "
+                "high-throughput / low-latency, or the default with MoRI "
+                "available) or --all2all-backend rccl; or unset "
+                "ATOM_EPLB_DECODE_STATS."
+            )
+
     def _maybe_initialize_runtime(self, owner: Any) -> None:
         if self.live_metadata is not None:
             return
@@ -1810,6 +1843,7 @@ class EPLBManager:
                 "EPLB is enabled but no EP MoE layers with expert weights "
                 "were found; check enable_expert_parallel and model wiring"
             )
+        self._check_decode_stats_layers(layers)
 
         first_layer = layers[min(layers)]
         num_physical = int(getattr(first_layer, "global_num_experts", 0))

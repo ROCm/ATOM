@@ -21,6 +21,7 @@ with atom_under_stubs() as load:
     v41_runtime = load("atom.models.deepseek_v41.runtime")
     v41_dspark = load("atom.models.deepseek_v41.dspark")
     mega = load("atom.model_ops.fused_moe.flydsl_mega_experts")
+    moe = load("atom.model_ops.moe")
 
 ENVS = (
     "ATOM_EPLB_DECODE_STATS",
@@ -189,6 +190,119 @@ def test_decode_stats_without_a_group_uniform_count_fails_loud(
     _, manager, _ = _setup(dp_is_migration_group=dp_is_migration_group)
     with pytest.raises(RuntimeError, match="ATOM_EPLB_DECODE_STATS"):
         manager.on_forward_pass_end(False, False, dp_group_tokens=group_tokens)
+
+
+# ------------------------------- decode statistics need each rank's own rows
+
+
+class _PastTheCheck(Exception):
+    """EPLB start-up went on past the decode-stats check."""
+
+
+class _MoELayer(SimpleNamespace):
+    """An EP MoE layer judged by FusedMoE's own gather-path predicate."""
+
+    gathers_dp_rows = moe.FusedMoE.gathers_dp_rows
+
+    @property
+    def global_num_experts(self):
+        # The first thing EPLB start-up reads off a layer after the check.
+        raise _PastTheCheck
+
+
+def _moe_layer(monkeypatch, backend, *, has_mori=True, disable_mori=False):
+    """A DP8 + EP8 MoE layer under DP attention, on ``backend`` (the
+    ``moe_all2all_backend`` the CLI maps --all2all-backend to)."""
+    monkeypatch.setattr(moe, "_has_module", lambda name: has_mori)
+    monkeypatch.setattr(moe.envs, "ATOM_DISABLE_MORI_EP", disable_mori)
+    monkeypatch.setattr(
+        moe,
+        "get_current_atom_config",
+        lambda: SimpleNamespace(enable_dp_attention=True),
+    )
+    config = moe.FusedMoEParallelConfig(
+        tp_size=1,
+        tp_rank=0,
+        dp_size=8,
+        dp_rank=0,
+        ep_size=8,
+        ep_rank=0,
+        use_ep=True,
+        local_ep_size=8,
+        requested_all2all_backend=backend,
+    )
+    return _MoELayer(dp_size=8, moe_parallel_config=config)
+
+
+def _bind(monkeypatch, layer):
+    """Run the manager's start-up over three EP MoE layers like ``layer``,
+    stopping at the step that follows the decode-stats check."""
+    _, manager, _ = _setup()
+    manager.live_metadata = None
+    monkeypatch.setattr(
+        eplb, "collect_ep_moe_layers", lambda model: {i: layer for i in (3, 4, 5)}
+    )
+    manager.bind_runtime_owner(SimpleNamespace(model=nn.Module()))
+
+
+@pytest.mark.parametrize(
+    "backend, has_mori, disable_mori",
+    [
+        ("none", True, False),  # --all2all-backend none
+        ("auto", False, False),  # default, MoRI not installed
+        ("auto", True, True),  # default, ATOM_DISABLE_MORI_EP=1
+    ],
+)
+def test_decode_stats_refused_on_the_dp_gather_path(
+    monkeypatch, backend, has_mori, disable_mori
+):
+    """Every rank records the whole DP group's gathered rows but commits only
+    when it ran tokens of its own: refused at start-up, naming the backends
+    that record each rank's own rows."""
+    monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
+    layer = _moe_layer(
+        monkeypatch, backend, has_mori=has_mori, disable_mori=disable_mori
+    )
+    assert layer.gathers_dp_rows
+    with pytest.raises(RuntimeError, match="ATOM_EPLB_DECODE_STATS=1") as err:
+        _bind(monkeypatch, layer)
+    message = str(err.value)
+    assert "gathers the DP group's routed rows" in message
+    assert "first 3" in message and "3 EPLB layer(s)" in message
+    assert "MoRI" in message and "--all2all-backend rccl" in message
+
+
+@pytest.mark.parametrize(
+    "backend, has_mori", [("mori", True), ("rccl", False), ("auto", True)]
+)
+def test_decode_stats_allowed_with_an_all2all_backend(monkeypatch, backend, has_mori):
+    """MoRI and RCCL place and record each rank's own rows before the
+    dispatch: decode statistics start up."""
+    monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
+    layer = _moe_layer(monkeypatch, backend, has_mori=has_mori)
+    assert not layer.gathers_dp_rows
+    with pytest.raises(_PastTheCheck):
+        _bind(monkeypatch, layer)
+
+
+def test_gather_path_unchanged_without_decode_stats(monkeypatch):
+    """Flag off, the DP gather path is still the gather path and EPLB (the
+    prefill schedule) starts up on it as before."""
+    layer = _moe_layer(monkeypatch, "none")
+    assert layer.gathers_dp_rows
+    with pytest.raises(_PastTheCheck):
+        _bind(monkeypatch, layer)
+
+
+def test_no_dp_attention_or_one_dp_rank_gathers_nothing(monkeypatch):
+    layer = _moe_layer(monkeypatch, "none")
+    monkeypatch.setattr(
+        moe,
+        "get_current_atom_config",
+        lambda: SimpleNamespace(enable_dp_attention=False),
+    )
+    assert not layer.gathers_dp_rows
+    assert not _MoELayer(dp_size=1, moe_parallel_config=None).gathers_dp_rows
 
 
 # ------------------------------------------------ the forward wrapper's gates

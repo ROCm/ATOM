@@ -4832,6 +4832,19 @@ class FusedMoE(torch.nn.Module):
     def use_ep(self):
         return self.moe_parallel_config.use_ep
 
+    @property
+    def gathers_dp_rows(self) -> bool:
+        """Whether a forward gathers every DP rank's routed rows to each rank
+        (all_gather + reduce_scatter: DP attention with no all-to-all kernel),
+        so that every rank places, records and runs the whole DP group's rows.
+        With an all-to-all kernel (MoRI, RCCL) each rank places and records
+        only its own rows before the dispatch."""
+        return (
+            self.dp_size > 1
+            and not self.moe_parallel_config.use_all2all_kernels
+            and get_current_atom_config().enable_dp_attention
+        )
+
     def _load_per_tensor_weight_scale(
         self,
         shard_id: str,
@@ -5929,11 +5942,7 @@ class FusedMoE(torch.nn.Module):
         # condition -- pre-seeding them with None would make a state the code
         # cannot reach look representable.
         # Use all_gather/reduce_scatter when DP > 1 but not using mori all2all kernels
-        use_dp_gather_scatter = (
-            self.dp_size > 1
-            and not self.moe_parallel_config.use_all2all_kernels
-            and get_current_atom_config().enable_dp_attention
-        )
+        use_dp_gather_scatter = self.gathers_dp_rows
         # Routed on the rank that owns the rows, before any gather: each rank's
         # routing masks its own pad rows, and the gather then moves top-k
         # weights and ids rather than router logits. With no gather at all, a

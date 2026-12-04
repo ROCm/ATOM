@@ -1344,8 +1344,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ran tokens commits its expert load, and the schedule advances once per
     # forward in which the DP group ran real tokens. A P/D decode instance
     # never prefills, so without this it never rebalances. Needs the DP group
-    # to be the EPLB migration group (DP attention + EP). 0 (default) =
-    # prefill-only statistics.
+    # to be the EPLB migration group (DP attention + EP) and an all-to-all MoE
+    # backend (MoRI or RCCL; the DP gather path is refused at start-up). 0
+    # (default) = prefill-only statistics.
     "ATOM_EPLB_DECODE_STATS": lambda: _flag_env("ATOM_EPLB_DECODE_STATS", "0"),
     # With ATOM_EPLB_DECODE_STATS: hold the schedule until the DP group has run
     # this many real scheduled tokens, then drop the load window and start.
