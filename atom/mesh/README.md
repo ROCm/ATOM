@@ -335,17 +335,17 @@ or lost batches, names it anew.
 With `--kv-host-weight` above 0, a worker's own host-memory tier is followed too: the
 blocks its device cache let go of and its engine keeps in host memory, which vLLM
 reports with `medium` `CPU` when a `SimpleCPUOffloadConnector` is among its KV
-connectors. `/kv_events/sources` counts them as `host_blocks`. `cache_aware` counts
-what a worker will restore from there at the weight per token, against 1 for a token on
-its device. A rank takes a second lane of the index for the tier with the first block
-it stores there, of the 64 lanes the ranks of a model and pool share: with the tier
-followed, 32 ranks are sure of both. At 0, the default, the tier is not followed: its
-events are counted in `dropped_events` as `tier`, and every lane is a rank's own. An
-event of the tier with an `ownership`, or a `locality` of `REMOTE`, is a store's object
-and not in the rank's own memory: it is left out and counted as `storage`. A clear that
-names no tier empties the rank's host lane with its own. Leave the weight at 0 where a
-pool reports its objects as the rank's own `CPU` blocks, as vLLM's UMBP connector does:
-they would count for the rank that wrote them alone.
+connectors. `/kv_events/sources` counts them as `host_blocks`. `cache_aware` and
+`agentic` count what a worker will restore from there at the weight per token, against 1
+for a token on its device. A rank takes a second lane of the index for the tier with the
+first block it stores there, of the 64 lanes the ranks of a model and pool share: with
+the tier followed, 32 ranks are sure of both. At 0, the default, the tier is not
+followed: its events are counted in `dropped_events` as `tier`, and every lane is a
+rank's own. An event of the tier with an `ownership`, or a `locality` of `REMOTE`, is a
+store's object and not in the rank's own memory: it is left out and counted as
+`storage`. A clear that names no tier empties the rank's host lane with its own. Leave
+the weight at 0 where a pool reports its objects as the rank's own `CPU` blocks, as
+vLLM's UMBP connector does: they would count for the rank that wrote them alone.
 
 `prefix_hash` routes on exact request tokens. Messages and Responses have no
 registered token-routing template, so under `prefix_hash` they return
