@@ -618,8 +618,13 @@ that it computes the same keys. A server whose ranks keep their blocks in a
 shared UMBP L1 pool (`umbp_pool`) also reports `kv_pool`, the same for every
 rank: `backend`, the UMBP server's `address`, the share `group` as the pools
 derive it when the setting is empty, `share_ratio` and `fetch`. Ranks on one
-node that report one `address` and `group`, with `fetch` on, copy the prefix
-they miss from each other's pools: a router counts what a rank's group holds.
+node that report one `address` and `group` are a share group: a rank with
+`fetch` on copies the prefix it misses from the other pools of its group, so a
+router counts for it what its group holds. A rank with `fetch` off copies
+nothing in, but its pool still publishes its blocks, and a router counts them
+for the other ranks of its group. A rank with a `share_ratio` below 1 keeps
+some blocks private, and its events do not say which: a router counts none of
+its blocks for its group.
 The report carries no identity of the UMBP server itself, so a router takes one
 server a node and `address`: engines on one node that reach different servers
 at the same `address` (separate containers on the host network, each with its
