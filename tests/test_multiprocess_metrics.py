@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Native metrics across spawned workers and independently scraped nodes."""
 
 import json
@@ -57,9 +60,10 @@ def _observe(rank):
 
 def _run_node():
     # This runs in a fresh interpreter, as a server launch does.
-    from atom.metrics.prometheus import initialize_metrics, start_metrics_server
+    from atom.metrics.prometheus import start_metrics_server
+    from atom.process_env import setup_api_server_metrics
 
-    initialize_metrics()
+    setup_api_server_metrics()
     from prometheus_client import values
     from prometheus_client.parser import text_string_to_metric_families
 

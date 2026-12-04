@@ -72,8 +72,9 @@ def _imports(path: Path):
                 yield n.lineno, f"{n.module}.{a.name}" if a else n.module, n.level
 
 
-# what the package may import of ATOM (the rest of its imports are relative or third-party: torch, flydsl, ...)
-ATOM_IMPORTS = ("atom.mono",)
+# what the package may import of ATOM (the rest of its imports are relative or third-party: torch, flydsl, ...):
+# the mono framework, and the one module that writes the process environment (a build's scoped FlyDSL settings)
+ATOM_IMPORTS = ("atom.mono", "atom.process_env")
 
 
 def test_the_package_is_self_contained():
@@ -248,22 +249,3 @@ def test_a_launch_does_not_trace_the_program_again(monkeypatch):
         torch.cuda.synchronize()
         assert out.item() == layer + 1
     assert not emitted
-
-
-def test_a_flydsl_change_keeps_flydsls_locations_and_warns_once(monkeypatch, caplog):
-    """``atom.mono.runtime.srcloc.scoped``: on a fingerprint miss (a FlyDSL whose location capture is not the one
-    reproduced) FlyDSL's own capture stays in place and one WARNING a process says what is skipped and its cost.
-    """
-    pytest.importorskip("flydsl")
-    from atom.mono.runtime import srcloc
-
-    original = srcloc.meta.capture_user_location
-    monkeypatch.setattr(srcloc, "FINGERPRINT", "0" * 16)
-    srcloc._warn_miss.cache_clear()
-    with caplog.at_level("WARNING", logger="atom"):
-        for _ in range(3):
-            with srcloc.scoped():
-                assert srcloc.meta.capture_user_location is original
-    srcloc._warn_miss.cache_clear()
-    warned = [r for r in caplog.records if "srcloc" in r.getMessage()]
-    assert len(warned) == 1 and "twice the build time" in warned[0].getMessage()

@@ -3,8 +3,8 @@ use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use crate::{
     config::{
         AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigError, ConfigResult,
-        HealthCheckConfig, MetricsConfig, PolicyConfig, RetryConfig, RouterConfig, RoutingMode,
-        TokenizerCacheConfig,
+        EncodeConfig, HealthCheckConfig, MetricsConfig, PolicyConfig, RetryConfig, RouterConfig,
+        RoutingMode, TokenizerCacheConfig,
     },
     core::ConnectionMode,
     observability::metrics::PrometheusConfig,
@@ -230,7 +230,7 @@ pub struct CliArgs {
     #[arg(
         long,
         default_value = "cache_aware",
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash"],
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic"],
         help_heading = "Routing Policy"
     )]
     pub policy: String,
@@ -262,6 +262,11 @@ pub struct CliArgs {
     /// Load factor threshold for prefix_hash policy
     #[arg(long, default_value_t = 1.25, help_heading = "Routing Policy")]
     pub prefix_hash_load_factor: f64,
+
+    /// Tokens the agentic policy charges per in-flight request; keep it equal to
+    /// the engine's ATOM_DP_LB_REQ_EQUIV
+    #[arg(long, default_value_t = 512, help_heading = "Routing Policy")]
+    pub agentic_request_token_equivalent: u64,
 
     /// Enable data parallelism aware scheduling
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
@@ -302,7 +307,7 @@ pub struct CliArgs {
     /// Specific policy for prefill nodes in PD mode
     #[arg(
         long,
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash"],
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic"],
         help_heading = "PD Disaggregation"
     )]
     pub prefill_policy: Option<String>,
@@ -310,10 +315,22 @@ pub struct CliArgs {
     /// Specific policy for decode nodes in PD mode
     #[arg(
         long,
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash"],
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic"],
         help_heading = "PD Disaggregation"
     )]
     pub decode_policy: Option<String>,
+
+    /// Encode server URLs in PD mode (can be specified multiple times)
+    #[arg(long, action = ArgAction::Append, help_heading = "PD Disaggregation")]
+    pub encode: Vec<String>,
+
+    /// Specific policy for encode nodes in PD mode
+    #[arg(
+        long,
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash"],
+        help_heading = "PD Disaggregation"
+    )]
+    pub encode_policy: Option<String>,
 
     /// ATOM-only policy for mapping selected prefill DP ranks to decode DP ranks; idx2idx
     /// selects decode first and prefill among the workers on its rank
@@ -586,6 +603,11 @@ impl CliArgs {
                 prefix_token_count: self.prefix_token_count,
                 load_factor: self.prefix_hash_load_factor,
             },
+            "agentic" => PolicyConfig::Agentic {
+                request_token_equivalent: self.agentic_request_token_equivalent,
+                eviction_interval_secs: self.eviction_interval,
+                max_tree_size: self.max_tree_size,
+            },
             _ => PolicyConfig::RoundRobin,
         }
     }
@@ -609,13 +631,22 @@ impl CliArgs {
         self.validate_tls_args()?;
 
         // Determine routing mode based on PD disaggregation flag
+        let encode = EncodeConfig {
+            urls: self.encode.clone(),
+            policy: self.encode_policy.as_ref().map(|p| self.parse_policy(p)),
+        };
         let mode = if self.pd_disaggregation {
             RoutingMode::PrefillDecode {
                 prefill_urls,
                 decode_urls: self.decode.clone(),
                 prefill_policy: self.prefill_policy.as_ref().map(|p| self.parse_policy(p)),
                 decode_policy: self.decode_policy.as_ref().map(|p| self.parse_policy(p)),
+                encode,
             }
+        } else if !encode.is_empty() {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "Encode workers require prefill-decode mode".to_string(),
+            });
         } else {
             RoutingMode::Regular {
                 worker_urls: self.worker_urls.clone(),
@@ -645,12 +676,14 @@ impl CliArgs {
             RoutingMode::PrefillDecode {
                 prefill_urls,
                 decode_urls,
+                encode,
                 ..
             } => {
                 for (url, _) in prefill_urls {
                     all_urls.push(url.clone());
                 }
                 all_urls.extend(decode_urls.clone());
+                all_urls.extend(encode.urls.clone());
             }
         }
         let connection_mode = Self::determine_connection_mode(&all_urls);
@@ -982,6 +1015,67 @@ mod tests {
             PolicyConfig::DpSticky
         ));
     }
+
+    #[test]
+    fn cli_encode_urls_and_policy_reach_router_config() {
+        let parse = |backend: &str| {
+            let cli = Cli::try_parse_from([
+                "atomesh",
+                "launch",
+                "--pd-disaggregation",
+                "--backend",
+                backend,
+                "--decode",
+                "http://decode:8000",
+                "--encode",
+                "http://encode1:8000",
+                "--encode",
+                "http://encode2:8000",
+                "--encode-policy",
+                "round_robin",
+            ])
+            .expect("--encode and --encode-policy should parse");
+            match cli.command {
+                Some(Commands::Launch { args }) => args,
+                None => cli.router_args,
+            }
+        };
+        let prefill = || vec![("http://prefill:8000".to_string(), None)];
+        let config = parse("atom").to_router_config(prefill()).unwrap();
+        let RoutingMode::PrefillDecode { encode, .. } = &config.mode else {
+            panic!("expected prefill-decode mode");
+        };
+        assert_eq!(
+            encode.urls,
+            vec!["http://encode1:8000", "http://encode2:8000"]
+        );
+        assert!(matches!(encode.policy, Some(PolicyConfig::RoundRobin)));
+        assert_eq!(config.mode.worker_count(), 4);
+
+        // Only the HTTP PD router of the atom backend sends to encode workers.
+        assert!(parse("vllm").to_router_config(prefill()).is_err());
+
+        let regular = CliArgs {
+            encode: vec!["http://encode1:8000".to_string()],
+            ..CliArgs::default()
+        };
+        assert!(regular.to_router_config(Vec::new()).is_err());
+    }
+
+    #[test]
+    fn cli_accepts_agentic_with_its_request_weight() {
+        let flags = "atomesh --pd-disaggregation --prefill-policy agentic \
+                     --agentic-request-token-equivalent 256";
+        let cli = Cli::try_parse_from(flags.split_whitespace());
+        let args = cli.expect("agentic is a prefill policy").router_args;
+        let expected = PolicyConfig::Agentic {
+            request_token_equivalent: 256,
+            eviction_interval_secs: 120,
+            max_tree_size: 67108864,
+        };
+        let parsed = args.parse_policy(args.prefill_policy.as_deref().unwrap());
+        assert_eq!(format!("{parsed:?}"), format!("{expected:?}"));
+    }
 }
 
 impl Default for CliArgs {
@@ -1002,6 +1096,7 @@ impl Default for CliArgs {
             max_tree_size: 67_108_864,
             prefix_token_count: 256,
             prefix_hash_load_factor: 1.25,
+            agentic_request_token_equivalent: 512,
             dp_aware: false,
             kv_events: false,
             mooncake_admin_port: 9003,
@@ -1011,6 +1106,8 @@ impl Default for CliArgs {
             decode: Vec::new(),
             prefill_policy: None,
             decode_policy: None,
+            encode: Vec::new(),
+            encode_policy: None,
             atom_pd_rank_mapping_policy: "none".to_string(),
             atom_pd_concurrent: false,
             worker_startup_timeout_secs: 1800,

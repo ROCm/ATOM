@@ -92,10 +92,10 @@ def _open_engine(
         enable_alternate_hca=enable_alternate_hca,
         hca_count=hca_count,
     )
-    mooncake_hca.configure_transport(protocol)
     ip = get_ip()
-    engine = TransferEngine()
-    ret = engine.initialize(ip, "P2PHANDSHAKE", protocol, devices)
+    with mooncake_hca.transfer_engine_env(protocol):
+        engine = TransferEngine()
+        ret = engine.initialize(ip, "P2PHANDSHAKE", protocol, devices)
     if ret != 0:
         raise RuntimeError(
             f"Mooncake TransferEngine.initialize() failed (ret={ret}) on ip={ip}, "

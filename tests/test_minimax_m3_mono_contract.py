@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The fused layer kernels' hand-off contract on real builds: traced compile-only
 for gfx950 (no GPU launch), every mailbox access checked against
 ``layout.mailbox_regions``.
@@ -30,15 +31,24 @@ WIDE_TOKENS = 8  # the expert-grouped MoE
 
 @pytest.fixture(scope="module")
 def traces():
+    """{name: a build's trace}."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("ARCH", "gfx950")
-        fused = contract.build_layer(TOKENS, INDEX_HEADS, fused_shared=True)
-        fused_wide = contract.build_layer(WIDE_TOKENS, 1, fused_shared=True)
+        patch.setenv("FLYDSL_GPU_ARCH", "gfx950")
+        launchers = {
+            "layer": (contract.build_layer(TOKENS, INDEX_HEADS), K4_ABI),
+            "fused": (
+                contract.build_layer(TOKENS, INDEX_HEADS, fused_shared=True),
+                K4_ABI,
+            ),
+            "fused_wide": (
+                contract.build_layer(WIDE_TOKENS, 1, fused_shared=True),
+                K4_ABI,
+            ),
+            "dense": (contract.build_dense(TOKENS), DENSE_POST_ABI),
+        }
         return {
-            "layer": trace(contract.build_layer(TOKENS, INDEX_HEADS), K4_ABI),
-            "fused": trace(fused, K4_ABI),
-            "fused_wide": trace(fused_wide, K4_ABI),
-            "dense": trace(contract.build_dense(TOKENS), DENSE_POST_ABI),
+            name: trace(launcher, abi) for name, (launcher, abi) in launchers.items()
         }
 
 

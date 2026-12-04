@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Mono K1 over a native MXFP8 1x32 qkv weight (``attn_mxfp8``; gfx950, standalone build).
 
 The data is chosen so that every number in the chain is exactly representable: the
@@ -44,6 +45,7 @@ from atom.models.minimax_m3.mono.kernels.pre_attn import (
     SCRATCH_QKV,
     SCRATCH_X8,
     SCRATCH_XSC,
+    K1Build,
     build_pre_attn_kernel,
 )
 from atom.mono.runtime.uncached import uncached_bytes
@@ -118,7 +120,13 @@ def _run(tokens, seed=0, ctx=300, real=None):
     )
     scratch = uncached_bytes(SCRATCH_BYTES, torch.device(dev))
     scratch.zero_()
-    launch = build_pre_attn_kernel(1e-6, SM_SCALE, 0, 1, tokens, attn_mxfp8=True)
+    launch = build_pre_attn_kernel(
+        K1Build(
+            tokens=tokens, init_blocks=0, local_blocks=1, index_heads=1,
+            index_own=0, timeline=False, dense=False, plain_norm=False, eps=1e-6,
+            sm_scale=SM_SCALE, attn_mxfp8=True,
+        )
+    )  # fmt: skip
     args = K1_ABI.pack(
         {
             "ar": ar.data_ptr(), "res": res.data_ptr(), "h_out": h_out.data_ptr(),
