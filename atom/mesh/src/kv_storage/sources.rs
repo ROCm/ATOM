@@ -159,7 +159,9 @@ impl StorageSource {
                 .collect(),
             Store::Declared { backend, .. } => {
                 let StorageBackend::MooncakeAdmin(admins) = backend;
-                (admins.iter().map(|admin| (admin.clone(), admin.clone()))).collect()
+                // The lookup appends its path: a trailing slash would double it.
+                let admin = |admin: &String| admin.trim_end_matches('/').to_string();
+                (admins.iter().map(|url| (url.clone(), admin(url)))).collect()
             }
         }
     }
@@ -180,7 +182,8 @@ pub struct StorageSourceStatus {
 pub struct PoolStatus {
     pub master: String,
     pub admin: String,
-    /// Whether the pool holds ATOM's taint key, so that the engine loads nothing from it.
+    /// Whether the pool holds ATOM's taint key, so that an ATOM engine loads nothing from
+    /// it. A vLLM engine's loads do not read the key, nor do a declared store's lookups.
     pub tainted: Option<bool>,
     pub error: Option<String>,
 }
@@ -205,7 +208,8 @@ impl StorageSources {
         }
     }
 
-    /// Makes `worker` a reader of the store `offload` reports, and of no other.
+    /// Makes `worker` a reader of the store `offload` reports, and of no other it read
+    /// before: it joins the declared stores that name it again with `join`.
     pub fn add(&self, worker: &str, model_id: &str, offload: &OffloadReport) {
         let mut sources = self.sources.lock();
         remove_reader(&mut sources, worker);
@@ -306,9 +310,10 @@ impl StorageSources {
     }
 
     /// The tokens of `tokens` each worker's engine reports cached, given the tokens its
-    /// device cache holds, after it loads what it will from the store it reads, if any;
-    /// None where that store does not answer. Every store is asked once a call, all at
-    /// once: a request routed again, as on a retry, asks again.
+    /// device cache holds, after it loads what it will from the stores it reads, if any:
+    /// of a worker that reads several, the one it reports and those declared that name
+    /// it, the most any of them gives it. None where none of them answers. Every store is
+    /// asked once a call, all at once: a request routed again, as on a retry, asks again.
     pub async fn cached_tokens(&self, tokens: &[u32], workers: &[(&str, u32)]) -> Vec<Option<u32>> {
         let reads: Vec<(Read, Vec<usize>)> = (self.sources.lock().iter())
             .filter_map(|source| {
@@ -330,9 +335,15 @@ impl StorageSources {
         let prompt = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
         let mut cached: Vec<Option<u32>> =
             workers.iter().map(|&(_, device)| Some(device)).collect();
+        let mut answered = vec![false; workers.len()];
         for ((read, readers), held) in reads.iter().zip(held) {
             for &i in readers {
-                cached[i] = held.map(|held| read.cached(held, prompt, workers[i].1));
+                let answer = held.map(|held| read.cached(held, prompt, workers[i].1));
+                // An answer counts above none, so one store that fails leaves the others'.
+                cached[i] = match std::mem::replace(&mut answered[i], true) {
+                    true => cached[i].max(answer),
+                    false => answer,
+                };
             }
         }
         cached

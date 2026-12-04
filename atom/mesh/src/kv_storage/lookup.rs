@@ -26,9 +26,9 @@ use super::{
 /// prompts neither runs the router out of connections nor floods the admin services.
 const MAX_REQUESTS: usize = 256;
 /// Chunks from the prompt's start a lookup asks after at most: 1M tokens of 256-token
-/// chunks, whose keys take about 5 ms. A longer prompt is looked up that far. Fewer when
-/// `MAX_REQUESTS` batches cannot hold the keys of every rank asked at every pool:
-/// ⌊256 / pools⌋ × 64 / ranks, 256 of 8 pools at 8 ranks.
+/// chunks. A longer prompt is looked up that far. Fewer when `MAX_REQUESTS` batches cannot
+/// hold the keys of every rank asked at every pool: ⌊256 / pools⌋ × the rule's batch /
+/// ranks, 256 of ATOM's chunks at 8 pools and 8 ranks, 2,720 of vLLM's blocks at 3 pools.
 const MAX_CHUNKS: usize = 4096;
 /// Failures in a row that open a source's breaker, which a lookup probes again after
 /// `BREAKER_OPEN`.
@@ -124,11 +124,15 @@ impl Rule {
         }
     }
 
-    /// Keys a request asks for at most: they go in its URL, and vLLM's are twice as long.
+    /// Keys a request asks for at most: they go in its URL, about 4 KiB of them. vLLM's
+    /// are twice as long as ATOM's, and longer with a long prefix.
     fn batch_keys(&self) -> usize {
         match self {
             Self::Atom(_) => mooncake::BATCH_KEYS,
-            Self::Vllm(_) => mooncake::BATCH_KEYS / 2,
+            Self::Vllm(rule) => {
+                let key = rule.key_prefix.len() + 1 + 64;
+                (4096 / key).clamp(1, mooncake::BATCH_KEYS / 2)
+            }
         }
     }
 }
@@ -150,7 +154,8 @@ impl Read {
     /// caches hold at least `device` of them: 0, unasked, when the engine would load
     /// nothing past that even if the store held the whole prompt; None when the store does
     /// not answer. A lookup costs the request the keys of at most `MAX_CHUNKS` chunks at
-    /// each rank asked, about 1.2 µs each, and at most `deadline` of waiting.
+    /// each rank asked (about 1.2 µs a key of ATOM's, 2.7 µs of vLLM's where 16 hash
+    /// blocks make a block), and then at most `deadline` of waiting.
     pub async fn held(&self, client: &reqwest::Client, tokens: &[u32], device: u32) -> Option<u32> {
         let prompt = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
         if self.cached(prompt, prompt, device) == device {
@@ -299,7 +304,7 @@ mod tests {
     use serde_json::{json, Map};
 
     use super::*;
-    use crate::kv_storage::StorageSources;
+    use crate::kv_storage::{KeyRule, StorageBackend, StorageSourceConfig, StorageSources};
 
     #[test]
     fn the_engine_loads_a_hit_that_adds_enough_past_its_device_cache() {
@@ -535,11 +540,80 @@ mod tests {
         assert_eq!(cached, [None, None, Some(10)]);
     }
 
+    /// A worker that reads two stores, the one it reports and a declared one that names
+    /// it, is credited the most either gives it, whichever the router heard of first, and
+    /// a store that does not answer leaves the other's answer.
+    #[tokio::test]
+    async fn a_worker_that_reads_two_stores_takes_the_most_either_gives() {
+        let prompt: Vec<u32> = (0..64).collect();
+        let workers = [("http://a:8000", 0)];
+        for declared_first in [true, false] {
+            let admin = Arc::new(Admin::default());
+            let read = source(admin.clone()).await;
+            let port = read.admins[0].rsplit_once(':').unwrap().1.parse().unwrap();
+            let sources = StorageSources::new(port, read.deadline, reqwest::Client::new());
+            let Rule::Atom(report) = &read.rule else {
+                unreachable!()
+            };
+            let report = OffloadReport {
+                masters: vec!["127.0.0.1:50051".into()],
+                chain_check: keys::chain_check(16),
+                ..report.clone()
+            };
+            // A declared store of blocks of 16 too, which holds the prompt's first. Its
+            // admin URL is given with a trailing slash.
+            let rule = VllmBlockRule {
+                key_prefix: "m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0".into(),
+                hash: Default::default(),
+                seed: "0".into(),
+                hash_block_tokens: 16,
+                block_tokens: 16,
+                lookahead_tokens: 0,
+            };
+            let (declared_admin, _) = counted_pool(rule.block_keys(&prompt, 1), false).await;
+            let declared = StorageSourceConfig {
+                id: "p-store".into(),
+                model: "m".into(),
+                backend: StorageBackend::MooncakeAdmin(vec![format!("{declared_admin}/")]),
+                key_rule: KeyRule::VllmBlock(rule),
+                readers: vec!["http://a:*".into()],
+            };
+            if declared_first {
+                sources.declare(&declared);
+            }
+            sources.add("http://a:8000", "m", &report);
+            if !declared_first {
+                sources.declare(&declared);
+            }
+            sources.join("http://a:8000", "m");
+            // The store it reports holds three chunks, the declared one a block: 48.
+            admin.held.store(3, Ordering::Relaxed);
+            let cached = sources.cached_tokens(&prompt, &workers).await;
+            assert_eq!(cached, [Some(48)], "{declared_first}");
+            // The store it reports holds none: the declared one's 16.
+            admin.held.store(0, Ordering::Relaxed);
+            let cached = sources.cached_tokens(&prompt, &workers).await;
+            assert_eq!(cached, [Some(16)], "{declared_first}");
+            // It does not answer: the declared one's answer stays.
+            admin.fail.store(true, Ordering::Relaxed);
+            let cached = sources.cached_tokens(&prompt, &workers).await;
+            assert_eq!(cached, [Some(16)], "{declared_first}");
+        }
+    }
+
     /// The admin service of a pool that holds `held`, and the taint key when `tainted`.
     async fn pool(held: Vec<String>, tainted: bool) -> String {
+        counted_pool(held, tainted).await.0
+    }
+
+    /// The same, with the requests it gets counted.
+    async fn counted_pool(held: Vec<String>, tainted: bool) -> (String, Arc<AtomicUsize>) {
         let taint = tainted.then(|| keys::TAINT_KEY.to_string());
         let held: HashSet<String> = held.into_iter().chain(taint).collect();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let asked = counter.clone();
         let answer = move |Query(query): Query<HashMap<String, String>>| {
+            asked.fetch_add(1, Ordering::Relaxed);
             let replicas = |key: &str| match held.contains(key) {
                 true => json!({"ok": true, "values": [{}]}),
                 false => json!({"ok": false, "error": "OBJECT_NOT_FOUND"}),
@@ -553,7 +627,7 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let service = Router::new().route("/batch_query_keys", get(answer));
         tokio::spawn(async move { axum::serve(listener, service).await });
-        url
+        (url, counter)
     }
 
     /// The tokens of `prompt` the store of pools `admins` holds, for ranks of 2 in chunks
@@ -635,15 +709,18 @@ mod tests {
         let client = reqwest::Client::new();
         // Both blocks held, in a pool that holds ATOM's taint key too: 256 of the 300
         // tokens, whatever the device holds short of them.
-        let read = vllm_store(pool(keys.clone(), true).await, 8, 128);
+        let (admin, asked) = counted_pool(keys.clone(), true).await;
+        let read = vllm_store(admin, 8, 128);
         let cached = |device| estimate(&read, &client, &prompt, device);
         assert_eq!(
             (cached(0).await, cached(100).await, cached(128).await),
             (Some(256), Some(256), Some(256))
         );
-        // Nothing to add past 256: the store is not asked, as the count of lookups shows.
+        assert_eq!(asked.load(Ordering::Relaxed), 3);
+        // Nothing to add past 256: the store is not asked, as the pool's count shows.
         assert_eq!(cached(256).await, Some(256));
         assert_eq!(cached(290).await, Some(290));
+        assert_eq!(asked.load(Ordering::Relaxed), 3);
         // A prompt that ends with its second block leaves that block to compute.
         assert_eq!(estimate(&read, &client, &prompt[..256], 0).await, Some(128));
         // The first block alone, and none.
@@ -668,12 +745,21 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, service).await });
         // The pool holds every key it is asked for: 70 blocks of 2 tokens in three requests.
         admin.held.store(mooncake::BATCH_KEYS, Ordering::Relaxed);
-        let read = vllm_store(url, 2, 2);
+        let read = vllm_store(url.clone(), 2, 2);
         let prompt: Vec<u32> = (0..141).collect();
         let cached = estimate(&read, &reqwest::Client::new(), &prompt, 0).await;
         assert_eq!(cached, Some(140));
         assert_eq!(admin.asked.load(Ordering::Relaxed), 3);
         assert_eq!(read.lookups.in_flight.load(Ordering::Relaxed), 0);
+        // A long prefix makes long keys: 15 of them fill a request's URL, five requests.
+        admin.asked.store(0, Ordering::Relaxed);
+        let mut long = vllm_store(url, 2, 2);
+        if let Rule::Vllm(rule) = &mut long.rule {
+            rule.key_prefix = "p".repeat(200);
+        }
+        let cached = estimate(&long, &reqwest::Client::new(), &prompt, 0).await;
+        assert_eq!(cached, Some(140));
+        assert_eq!(admin.asked.load(Ordering::Relaxed), 5);
     }
 
     #[tokio::test]

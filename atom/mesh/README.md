@@ -367,18 +367,28 @@ The key rule is the engines': `key_prefix` is a key of the connector up to its l
 the last component of the model's path and `<n>` the stored group's number among those
 the connector stores), `hash` is `--prefix-caching-hash-algo` (`sha256`, vLLM's default,
 or `sha256_cbor`), `seed` the engines' `PYTHONHASHSEED` (leave it out where they set
-none), `block_tokens` the stored group's block size and `hash_block_tokens` the
-engine's hash block size: the same, unless the engine sets a `prefix_match_unit` or a
-hybrid model caches the prefixes of several groups, whose block sizes' greatest common
-divisor it then is. DeepSeek-V4.1 with vLLM's defaults caches the prefix of one group,
-the fifth of its six: blocks and hash blocks of 128 tokens, and `group:0` in its keys.
-`lookahead_tokens`, 0 by default, is vLLM's `num_hash_lookahead_tokens`. `readers`
-lists the workers that read the store, by URL, `*` standing for any run of
-characters; only prefill and regular workers of the model are asked for. A text
-prompt's keys follow from its tokens; the engines must hash alike, so every one sets
-the same `PYTHONHASHSEED` or none. The connector's own events, of `medium` `cpu`, do
-not reach an engine's stream where it runs beside another connector, as the prefill
-engines of a P/D deployment have it; where they do, they stay dropped as `tier`.
+none), `block_tokens` the stored group's block size and `hash_block_tokens` the engine's
+hash block size: the same, unless the engine sets a `prefix_match_unit`. DeepSeek-V4.1
+with vLLM's defaults caches the prefix of one group, the fifth of its six: blocks and
+hash blocks of 128 tokens, and `group:0` in its keys. `lookahead_tokens`, 0 by default,
+is vLLM's `num_hash_lookahead_tokens`. `readers` lists the workers that read the store,
+by URL, `*` standing for any run of characters; only prefill and regular workers of the
+model are asked for. A text prompt's keys follow from its tokens; the engines must hash
+alike, so every one sets the same `PYTHONHASHSEED` or none. The connector's own events,
+of `medium` `cpu`, do not reach an engine's stream where it runs beside another
+connector, as the prefill engines of a P/D deployment have it; where they do, they stay
+dropped as `tier`.
+
+A declared store answers for engines whose KV neither ranks nor Store shards split and
+that cache the prefix of one group, as DeepSeek-V4.1 at TP1: such an engine writes one
+object a block, under one prefix. An engine with a Store TP, a TP-sharded model or
+several prefix-cacheable groups loads a block only when every one of its prefixes holds
+it, and a rule names one: the router would count blocks that engine does not load.
+Nothing checks a declared rule against the engines: a wrong `seed`, `hash` or
+`hash_block_tokens` shows as `miss` on every prompt. A request with a `cache_salt` is
+hashed by the engine with more than its tokens, and is asked by its tokens' keys, which
+the engine does not hold for it. A worker that reads several stores, the one it reports
+and those declared that name it, is counted the most any of them gives it.
 
 `prefix_hash` routes on exact request tokens. Messages and Responses have no
 registered token-routing template, so under `prefix_hash` they return

@@ -336,6 +336,20 @@ mod tests {
         ];
         assert_eq!(got, want);
         assert_eq!(pool.asked.load(Ordering::Relaxed), 1);
+
+        // A store that names the first of the two alone answers for it alone: the other,
+        // which the index knows, keeps what the index gave it.
+        let stores = declared_store(pool.clone(), &[URLS[2]], 2).await;
+        for worker in &workers {
+            stores.join(worker.url(), "model");
+        }
+        let tiers = KvTiers::new(
+            Arc::new(Index(hits.clone(), Mutex::default())),
+            Some(stores),
+        );
+        let got = tiers.tiered_hits(&prompt, &workers, &weights).await;
+        let want = vec![hits[0], None, loaded(hits[2], Some(10)), hits[3], hits[4]];
+        assert_eq!(got, want);
     }
 
     /// At a weight of 0 a tier is not asked: no request goes to a store, and the index is
