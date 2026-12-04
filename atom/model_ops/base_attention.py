@@ -186,6 +186,23 @@ _FLYDSL_PA_ARCHS = ("gfx942", "gfx950", "gfx1250")
 # Keep as an explicit validated whitelist rather than a negative exclusion
 # so unvalidated legacy archs (gfx908/gfx90a/gfx1030/gfx110x) fail fast.
 _TRITON_SHUFFLE_PA_ARCHS = frozenset({"gfx1201"})
+
+
+def _non_gluon_pa_decode_log_target(
+    k_cache: torch.Tensor, v_cache: torch.Tensor
+) -> str:
+    """Routing label for non-Gluon GPUs when ATOM_PA_FLYDSL=1 is declined."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    if (
+        get_gfx_runtime() in _TRITON_SHUFFLE_PA_ARCHS
+        and k_cache.dim() == 5
+        and v_cache.dim() == 5
+    ):
+        return "triton_shuffle"
+    return "unsupported(no gluon)"
+
+
 _flydsl_pa_routed: set[tuple] = set()
 _flydsl_plan_refused: set[tuple] = set()
 
@@ -746,7 +763,7 @@ def run_pa_decode(
                 else (
                     "gluon"
                     if pa_decode_gluon_supports_arch()
-                    else "unsupported(no gluon)"
+                    else _non_gluon_pa_decode_log_target(k_cache, v_cache)
                 )
             ),
             q.shape[0],

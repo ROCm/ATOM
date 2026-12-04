@@ -52,6 +52,9 @@ def _sdpa_ref_5d_shuffle(
         seq = row // max_seqlen_q
         qpos = row % max_seqlen_q
         eff_ctx = int(context_lens[seq].item()) - (max_seqlen_q - 1 - qpos)
+        if eff_ctx <= 0:
+            out[row].zero_()
+            continue
         st = max(0, eff_ctx - sliding_window) if sliding_window > 0 else 0
         nblk = (eff_ctx + bs - 1) // bs
         blks = block_tables[seq, :nblk].long()
@@ -238,17 +241,157 @@ def test_pa_decode_triton_shuffle_rejects_alibi_slopes():
         )
 
 
+def test_pa_decode_triton_shuffle_validates_v_cache_and_shape_preconditions():
+    # Mismatched 5D v_cache shape
+    with pytest.raises(ValueError, match="v_cache shape"):
+        rdna_pa.pa_decode_triton_shuffle(
+            output=_meta(1, 16, 256),
+            q=_meta(1, 16, 256),
+            k_cache=_meta(4, 4, 32, 16, 8),
+            v_cache=_meta(4, 4, 4, 256, 4),
+            context_lens=_meta(1, dtype=torch.int32),
+            block_tables=_meta(1, 4, dtype=torch.int32),
+            softmax_scale=0.0625,
+        )
+    # Non-power-of-2 head_dim (e.g. 192)
+    with pytest.raises(ValueError, match="power-of-2 head_dim"):
+        rdna_pa.pa_decode_triton_shuffle(
+            output=_meta(1, 16, 192),
+            q=_meta(1, 16, 192),
+            k_cache=_meta(4, 4, 24, 16, 8),
+            v_cache=_meta(4, 4, 2, 192, 8),
+            context_lens=_meta(1, dtype=torch.int32),
+            block_tables=_meta(1, 4, dtype=torch.int32),
+            softmax_scale=0.0625,
+        )
+    # block_size < 16
+    with pytest.raises(ValueError, match="power-of-2 block_size >= 16"):
+        rdna_pa.pa_decode_triton_shuffle(
+            output=_meta(1, 16, 256),
+            q=_meta(1, 16, 256),
+            k_cache=_meta(4, 4, 32, 8, 8),
+            v_cache=_meta(4, 4, 1, 256, 8),
+            context_lens=_meta(1, dtype=torch.int32),
+            block_tables=_meta(1, 4, dtype=torch.int32),
+            softmax_scale=0.0625,
+        )
+    # q.dim() != 3
+    with pytest.raises(ValueError, match="3D q"):
+        rdna_pa.pa_decode_triton_shuffle(
+            output=_meta(1, 1, 16, 256),
+            q=_meta(1, 1, 16, 256),
+            k_cache=_meta(4, 4, 32, 16, 8),
+            v_cache=_meta(4, 4, 2, 256, 8),
+            context_lens=_meta(1, dtype=torch.int32),
+            block_tables=_meta(1, 4, dtype=torch.int32),
+            softmax_scale=0.0625,
+        )
+    # num_q_heads not divisible by num_kv_heads
+    with pytest.raises(ValueError, match="num_q_heads"):
+        rdna_pa.pa_decode_triton_shuffle(
+            output=_meta(1, 15, 256),
+            q=_meta(1, 15, 256),
+            k_cache=_meta(4, 4, 32, 16, 8),
+            v_cache=_meta(4, 4, 2, 256, 8),
+            context_lens=_meta(1, dtype=torch.int32),
+            block_tables=_meta(1, 4, dtype=torch.int32),
+            softmax_scale=0.0625,
+        )
+    # num_rows not divisible by max_seqlen_q
+    with pytest.raises(ValueError, match="max_seqlen_q"):
+        rdna_pa.pa_decode_triton_shuffle(
+            output=_meta(3, 16, 256),
+            q=_meta(3, 16, 256),
+            k_cache=_meta(4, 4, 32, 16, 8),
+            v_cache=_meta(4, 4, 2, 256, 8),
+            context_lens=_meta(1, dtype=torch.int32),
+            block_tables=_meta(1, 4, dtype=torch.int32),
+            softmax_scale=0.0625,
+            max_seqlen_q=2,
+        )
+
+
+def test_pa_decode_triton_shuffle_validates_kv_scales():
+    # Only one of k_scale / v_scale provided
+    with pytest.raises(ValueError, match="both k_scale and v_scale"):
+        rdna_pa.pa_decode_triton_shuffle(
+            output=_meta(1, 16, 256),
+            q=_meta(1, 16, 256),
+            k_cache=_meta(4, 4, 32, 16, 8),
+            v_cache=_meta(4, 4, 2, 256, 8),
+            context_lens=_meta(1, dtype=torch.int32),
+            block_tables=_meta(1, 4, dtype=torch.int32),
+            softmax_scale=0.0625,
+            k_scale=_meta(1, dtype=torch.float32),
+            v_scale=None,
+        )
+    # Unsupported 1D/2D per-token scale shape
+    with pytest.raises(ValueError, match="unsupported k_scale shape"):
+        rdna_pa.pa_decode_triton_shuffle(
+            output=_meta(1, 16, 256),
+            q=_meta(1, 16, 256),
+            k_cache=_meta(4, 4, 32, 16, 8),
+            v_cache=_meta(4, 4, 2, 256, 8),
+            context_lens=_meta(1, dtype=torch.int32),
+            block_tables=_meta(1, 4, dtype=torch.int32),
+            softmax_scale=0.0625,
+            k_scale=_meta(4, 16, dtype=torch.float32),
+            v_scale=_meta(4, 16, dtype=torch.float32),
+        )
+
+
+def test_non_gluon_pa_decode_log_target_reports_triton_shuffle_on_gfx1201(monkeypatch):
+    from aiter.jit.utils import chip_info
+
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx1201")
+    kc_5d = _meta(4, 4, 32, 16, 8)
+    vc_5d = _meta(4, 4, 2, 256, 8)
+    assert ba._non_gluon_pa_decode_log_target(kc_5d, vc_5d) == "triton_shuffle"
+    assert (
+        ba._non_gluon_pa_decode_log_target(kc_5d, _meta(4, 4, 256, 16))
+        == "unsupported(no gluon)"
+    )
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx1250")
+    assert ba._non_gluon_pa_decode_log_target(kc_5d, vc_5d) == "unsupported(no gluon)"
+
+
 @pytest.mark.parametrize("num_rows", [1, 2, 4, 16, 32, 64, 128])
 def test_choose_num_splits_is_power_of_two(num_rows):
     s = rdna_pa._choose_num_splits(num_rows, 4)
     assert s in (1, 2, 4, 8, 16)
 
 
-@pytest.mark.parametrize(("batch", "ctx"), [(1, 256), (4, 512), (16, 1024)])
-def test_pa_decode_triton_shuffle_bf16_matches_torch_ref(batch, ctx):
-    """Execute the real Triton 5D-SHUFFLE kernel on GPU vs FP32 PyTorch SDPA."""
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(("batch", "ctx"), [(1, 256), (4, 512), (16, 1024), (32, 256)])
+def test_pa_decode_triton_shuffle_bf16_matches_torch_ref(batch, ctx, dtype):
+    """Execute the real Triton 5D-SHUFFLE kernel on GPU vs FP32 PyTorch SDPA.
+
+    Covers both Split-KV (batch in {1, 4, 16}, num_splits > 1) and the direct
+    single-split fast path (batch=32, hkv=4 -> base_ctas=128 -> num_splits=1).
+    """
     torch.manual_seed(42)
     hq, hkv, d, bs, xsz = 16, 4, 256, 16, 8
+    if batch == 32:
+        assert rdna_pa._choose_num_splits(batch, hkv) == 1
+    max_blks = ctx // bs
+    nb = batch * max_blks
+    q = torch.randn(batch, hq, d, device="cuda", dtype=dtype) * 0.2
+    kc = torch.randn(nb, hkv, d // xsz, bs, xsz, device="cuda", dtype=dtype) * 0.2
+    vc = torch.randn(nb, hkv, bs // xsz, d, xsz, device="cuda", dtype=dtype) * 0.2
+    cl = torch.randint(bs + 1, ctx + 1, (batch,), device="cuda", dtype=torch.int32)
+    bt = torch.arange(nb, device="cuda", dtype=torch.int32).reshape(batch, max_blks)
+    out = torch.empty_like(q)
+
+    rdna_pa.pa_decode_triton_shuffle(out, q, kc, vc, cl, bt, d**-0.5)
+    ref = _sdpa_ref_5d_shuffle(q, kc, vc, cl, bt, d**-0.5)
+    torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("batch", [4, 32], ids=["split_kv", "direct_single_split"])
+def test_pa_decode_triton_shuffle_zero_context_len_padded_sequences(batch):
+    """Padded ctx_len == 0 sequences (e.g. under HIP graph capture) emit finite zeros."""
+    torch.manual_seed(99)
+    ctx, hq, hkv, d, bs, xsz = 128, 16, 4, 256, 16, 8
     max_blks = ctx // bs
     nb = batch * max_blks
     q = torch.randn(batch, hq, d, device="cuda", dtype=torch.bfloat16) * 0.2
@@ -260,20 +403,35 @@ def test_pa_decode_triton_shuffle_bf16_matches_torch_ref(batch, ctx):
         torch.randn(nb, hkv, bs // xsz, d, xsz, device="cuda", dtype=torch.bfloat16)
         * 0.2
     )
-    cl = torch.randint(bs + 1, ctx + 1, (batch,), device="cuda", dtype=torch.int32)
+    cl = torch.full((batch,), ctx, device="cuda", dtype=torch.int32)
+    cl[1::2] = 0
     bt = torch.arange(nb, device="cuda", dtype=torch.int32).reshape(batch, max_blks)
-    out = torch.empty_like(q)
+    out = torch.full_like(q, float("nan"))
 
     rdna_pa.pa_decode_triton_shuffle(out, q, kc, vc, cl, bt, d**-0.5)
     ref = _sdpa_ref_5d_shuffle(q, kc, vc, cl, bt, d**-0.5)
+    assert torch.isfinite(out).all()
+    assert (out[1::2] == 0).all()
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
 
 
-@pytest.mark.parametrize("mode", ["fp8_per_token", "mtp_q4", "sinks", "sliding_window"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "fp8_per_token",
+        "fp8_per_token_single_split",
+        "mtp_q4",
+        "sinks",
+        "sliding_window",
+    ],
+)
 def test_pa_decode_triton_shuffle_features_match_torch_ref(mode):
     """Verify FP8 per-token KV scales, MTP, sinks, and sliding window on GPU."""
+    from aiter.utility.dtypes import fp8 as aiter_fp8
+
     torch.manual_seed(123)
-    batch, ctx, hq, hkv, d, bs, xsz = 4, 256, 16, 4, 256, 16, 8
+    batch = 32 if mode == "fp8_per_token_single_split" else 4
+    ctx, hq, hkv, d, bs, xsz = 256, 16, 4, 256, 16, 8
     max_q = 4 if mode == "mtp_q4" else 1
     max_blks = ctx // bs
     nb = batch * max_blks
@@ -291,9 +449,9 @@ def test_pa_decode_triton_shuffle_features_match_torch_ref(mode):
 
     ks = vs = sinks = None
     sw = -1
-    if mode == "fp8_per_token":
-        kc = kc.to(torch.float8_e4m3fn)
-        vc = vc.to(torch.float8_e4m3fn)
+    if mode in ("fp8_per_token", "fp8_per_token_single_split"):
+        kc = kc.to(aiter_fp8)
+        vc = vc.to(aiter_fp8)
         ks = torch.rand(nb, hkv, bs, 1, device="cuda", dtype=torch.float32) * 0.5 + 0.5
         vs = torch.rand(nb, hkv, bs, 1, device="cuda", dtype=torch.float32) * 0.5 + 0.5
     elif mode == "sinks":
