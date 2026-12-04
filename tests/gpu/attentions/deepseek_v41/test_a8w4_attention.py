@@ -9,7 +9,8 @@ import pytest
 import torch
 
 from atom.model_ops.attentions.deepseek_v41.a8w4_attention import (
-    supports_a8w4_attention,
+    a8w4_attention_backend,
+    configured_a8w4_attention,
 )
 from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
 from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
@@ -42,8 +43,9 @@ def nvfp4(planes):
 
 def make_case(heads, decode, ratio=2, *, cache_dtype="fp4"):
     query = torch.empty(1, 4, heads, 512, device="cuda", dtype=torch.bfloat16)
-    if cache_dtype == "fp4":
-        assert supports_a8w4_attention(query, 512**-0.5), "no AITER A8W4 backend"
+    # `run_case` drives the MXFP8-Q contract, which AITER serves with OPUS.
+    if cache_dtype == "fp4" and a8w4_attention_backend(query, 512**-0.5) != "opus":
+        pytest.skip("This AITER/device combination has no OPUS A8W4 backend")
     torch.manual_seed(7407 + heads + ratio)
     geo = V41PoolGeometry(
         1,
@@ -186,6 +188,37 @@ def test_a8w4_matches_dequantized_attention(heads, decode, ratio, splits):
     torch.testing.assert_close(output, expected, rtol=0.03, atol=0.02)
 
 
+@pytest.mark.parametrize("dp", [False, True])
+@pytest.mark.parametrize("heads", [64, 128])
+def test_gfx950_nvfp4_kv_selects_opus_a8w4(heads, dp, monkeypatch):
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    from atom.models.deepseek_v41.attention import Attention
+
+    if not torch.cuda.is_available() or get_gfx_runtime() != "gfx950":
+        pytest.skip("This regression exercises gfx950 OPUS attention")
+    monkeypatch.setenv("ATOM_DSV41_A8W4_ATTN", "auto")
+    config = SimpleNamespace(
+        kv_cache_dtype="fp4",
+        hf_config=SimpleNamespace(num_attention_heads=heads, head_dim=512),
+        tensor_parallel_size=4,
+        enable_dp_attention=dp,
+    )
+    assert configured_a8w4_attention(config, torch.cuda.current_device())
+    local = heads if dp else heads // 4
+    for rows in (1, 4, 256):
+        query = torch.empty(1, rows, local, 512, device="cuda", dtype=torch.bfloat16)
+        assert a8w4_attention_backend(query, 512**-0.5) == "opus"
+        for runs_bf16 in (False, True):
+            owner = SimpleNamespace(
+                softmax_scale=512**-0.5, wo_a=SimpleNamespace(runs_bf16=runs_bf16)
+            )
+            packed = SimpleNamespace(packed=True)
+            assert Attention._use_a8w4_attention(owner, query, packed) == "opus"
+            unpacked = SimpleNamespace(packed=False)
+            assert Attention._use_a8w4_attention(owner, query, unpacked) is None
+
+
 @pytest.mark.parametrize("heads", [64, 128])
 @pytest.mark.parametrize("decode", [False, True])
 @pytest.mark.parametrize("cache_dtype", ["fp4", "fp8"])
@@ -219,6 +252,7 @@ def test_gfx950_preserves_requested_cache_and_attention(
         spec=case.spec,
         attn_sink=case.sink,
         softmax_scale=512**-0.5,
+        wo_a=SimpleNamespace(runs_bf16=False),
     )
     owner._use_a8w4_attention = lambda query, cache: Attention._use_a8w4_attention(
         owner, query, cache
@@ -393,6 +427,7 @@ def test_native_token_graph_replays_different_request_counts(
         ),
         attn_sink=torch.zeros(heads, device="cuda"),
         softmax_scale=512**-0.5,
+        wo_a=SimpleNamespace(runs_bf16=False),
         index_stream=None,
         compress_stream=None,
         _use_fused_attention=lambda *a: False,
