@@ -47,3 +47,29 @@ def test_plugin_mode_keeps_the_one_gpu_scorer(plugin):
 def test_uninspectable_callable_keeps_the_call_unchanged(plugin):
     assert m._split4_kwargs(len) == {}
     assert m._split4_kwargs(object()) == {}
+
+
+def _min_reqs_aiter(
+    idx_q, k_data, k_scale, *args, split4=False, split4_min_reqs=None, **kwargs
+):
+    return split4, split4_min_reqs
+
+
+def test_long_model_starts_split4_at_16_requests(plugin):
+    assert m._split4_kwargs(_min_reqs_aiter, True) == {
+        "split4": True,
+        "split4_min_reqs": m.SPLIT4_LONG_MIN_REQS,
+    }
+
+
+def test_short_model_keeps_aiters_request_bound(plugin):
+    assert m._split4_kwargs(_min_reqs_aiter, False) == {"split4": True}
+
+
+def test_aiter_without_min_reqs_keeps_its_bound_on_a_long_model(plugin):
+    assert m._split4_kwargs(_new_aiter, True) == {"split4": True}
+
+
+def test_plugin_mode_ignores_a_long_model(plugin):
+    plugin["on"] = True
+    assert m._split4_kwargs(_min_reqs_aiter, True) == {}
