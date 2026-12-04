@@ -354,7 +354,7 @@ def test_a_non_ok_mismatch_reply_with_no_ok_values_stays_blocked_and_none_error_
     # if unguarded, misclassifying the mismatch as recoverable.
     handler = _handler(
         _engine(_idle()),
-        _Runners(RpcResult("id", 0, error=_MISMATCH, unanswered=False)),
+        _Runners(_rank(), errors={0: _MISMATCH}),
     )
 
     result = handler._handle_recapture({})["result"]
@@ -870,9 +870,7 @@ def test_capture_cudagraph_votes_before_warmup_exchange(model_runner, monkeypatc
     world = _World()
     monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
     warmed = []
-    monkeypatch.setattr(
-        indexer_cp, "warmup_exchange", lambda *a, **k: warmed.append(a)
-    )
+    monkeypatch.setattr(indexer_cp, "warmup_exchange", lambda *a, **k: warmed.append(a))
     runner = SimpleNamespace(
         capture_group=world.group,
         capture_failure=RuntimeError("release failed"),
