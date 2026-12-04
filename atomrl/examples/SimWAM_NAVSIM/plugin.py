@@ -32,17 +32,6 @@ def _switch(key: str) -> bool:
     return on
 
 
-_PATCHES = ("hf_attn_patch", "aiter_conv")
-# lumen flags that other patches apply, at their own point of the install order
-_APPLIED_ELSEWHERE = (
-    "hf_attn_mask_fallback",
-    "sdpa_drop_true_masks",
-    "sdpa_aiter_backward",
-    "sdpa_aiter_backward_deterministic",
-    "aiter_layernorm",
-)
-
-
 def install_grpo_hook() -> None:
     """Apply Lumen after ``configure_grpo`` without editing SimWAM sources.
 
@@ -144,8 +133,24 @@ def install_lean_lumen_attention() -> None:
     over the batch (stride 0) and resident scales give one launch for all samples. Other calls go
     to ``hf_attn_patch`` and are never captured. ``lean_attn``; ``lean_attn_verify`` compares
     every uncaptured call with ``hf_attn_patch``.
+
+    With ``sdpa_drop_true_masks`` those calls never reach it: the drop wrapper, outermost, sends
+    them to torch's SDPA without a mask. Only the CUDA graphs' mask flag is kept then, and no SDPA
+    wrapper is installed, so the order stays drop, then ``hf_attn_patch``.
     """
     if not options.on("lean_attn"):
+        return
+    if "sdpa_drop_true_masks" in options.load()["lumen"]:
+        _STATS["lean_attn"] = {"lean": 0}
+
+        def flag(cond, action_len):
+            from atomrl.lumen.ops.attention import hf_patch
+
+            if hf_patch._original_sdpa is None:
+                return None
+            return _masks_all_true(cond, action_len)
+
+        _LEAN_ATTN["flag"] = flag
         return
     import torch
     import torch.nn.functional as F
@@ -255,6 +260,7 @@ def install_lean_lumen_attention() -> None:
 
         if hf_patch._original_sdpa is not None and inner["sdpa"] is None:
             inner["sdpa"] = F.scaled_dot_product_attention
+            sdpa._simwam_lean_inner = inner["sdpa"]
             F.scaled_dot_product_attention = sdpa
             logger.info(
                 "hf_attn_patch: all-True masks inside action_velocity take one bias-free Triton launch "
@@ -318,8 +324,8 @@ def install_drop_true_masks() -> None:
     Here every mask of the action expert and the video prefill is all True (one-frame condition,
     NAVSIM text mask set to ones). Checked once per condition and per prefill, outside any CUDA
     graph; ``action_velocity`` and the prefill run inside ``hf_patch.sdpa_masks_all_true(flag)``.
-    The Lumen switch is applied here, after the lean attention, so it wraps it. ``lumen``
-    section: ``sdpa_drop_true_masks``, ``sdpa_aiter_backward`` and its ``_deterministic``.
+    ``enable_lumen`` installs the switch itself. ``lumen`` section: ``sdpa_drop_true_masks``,
+    ``sdpa_aiter_backward`` and its ``_deterministic``.
     """
     flags = options.load()["lumen"]
     if "sdpa_drop_true_masks" not in flags:
@@ -331,21 +337,6 @@ def install_drop_true_masks() -> None:
 
     if getattr(ActionGRPOMixin.action_velocity, "_drop_masks", False):
         return
-    original_cfg = ActionGRPOMixin.configure_grpo
-
-    def configure_grpo(self, grpo_cfg):
-        original_cfg(self, grpo_cfg)
-        from atomrl.lumen.config import LumenConfig
-
-        LumenConfig(
-            scaling="none",
-            sdpa_drop_true_masks=True,
-            sdpa_aiter_backward="sdpa_aiter_backward" in flags,
-            sdpa_aiter_backward_deterministic=(
-                "sdpa_aiter_backward_deterministic" in flags
-            ),
-        ).enable(self)
-
     build = ActionGRPOMixin.build_action_condition
     expand = ActionGRPOMixin.expand_condition
 
@@ -400,7 +391,6 @@ def install_drop_true_masks() -> None:
             )
 
     action_velocity._drop_masks = True
-    ActionGRPOMixin.configure_grpo = configure_grpo
     ActionGRPOMixin.build_action_condition = build_action_condition
     ActionGRPOMixin.expand_condition = expand_condition
     ActionGRPOMixin.action_velocity = action_velocity
@@ -1476,18 +1466,6 @@ def install_fused_lora_add() -> None:
     logger.info("LoRALinear adds the adapter with torch.add(alpha=scaling)")
 
 
-def install_aiter_layernorm() -> None:
-    """Lumen's ``aiter_layernorm`` route (``lumen`` section), installed with the other patches.
-
-    Affine ``nn.LayerNorm`` (the cross-attention input norm) on AITER's Triton ``layer_norm``.
-    """
-    if "aiter_layernorm" not in options.load()["lumen"]:
-        return
-    from atomrl.lumen.ops.normalization.class_routes import patch_torch_layernorm
-
-    patch_torch_layernorm()
-
-
 def install_overlap_reward_logprobs() -> None:
     """Score PDM rewards in the worker pool while the rollout's log-probs run on the GPU.
 
@@ -1691,40 +1669,29 @@ def install_overlap_reward_logprobs() -> None:
     )
 
 
-def enable_lumen(model, spec: str):
-    """Apply ``LumenConfig.enable`` once per requested patch (``hf_attn_mask_fallback`` modifies
-    ``hf_attn_patch``)."""
-    requested = []
-    for key in re.split(r"[,:]", str(spec)):
-        key = key.strip()
-        if not key or key.lower() in _OFF:
-            continue
-        requested.append(key)
-    if not requested:
+def enable_lumen(model, spec):
+    """Apply the Lumen flags (``,`` or ``:`` separated ``LumenConfig`` field names) with one ``LumenConfig``.
+
+    ``LumenConfig.enable`` installs the SDPA routes in a fixed order: ``hf_attn_patch``, then the
+    ``sdpa_drop_true_masks`` wrapper around it. ``install_lean_lumen_attention`` adds its wrapper
+    later, and only when the drop wrapper is off.
+    """
+    flags = [
+        k.strip() for k in re.split(r"[,:]", str(spec)) if k.strip().lower() not in _OFF
+    ]
+    if "lumen_linear" in flags:
+        # LumenConfig binds its GEMM on each nn.Linear instance, which bypasses the per-step GEMM split of
+        # install_batched_logprobs, and LoRA A/B have no route.
+        logger.warning("lumen_linear is not supported by this example; ignored")
+        flags.remove("lumen_linear")
+    known = options.lumen_fields()
+    for key in [k for k in flags if k not in known]:
+        logger.warning("Unknown LUMEN_PATCH flag %r; ignored", key)
+        flags.remove(key)
+    if not flags:
         return model
+    from atomrl.lumen.config import LumenConfig
 
-    fallback = "hf_attn_mask_fallback" in requested
-    applied = []
-    for key in requested:
-        if key in _APPLIED_ELSEWHERE:
-            continue
-        if key == "lumen_linear":
-            # LumenConfig binds its GEMM on each nn.Linear instance, which bypasses the
-            # per-step GEMM split of install_batched_logprobs, and LoRA A/B have no route.
-            logger.warning("lumen_linear is not supported by this example; ignored")
-            continue
-        if key not in _PATCHES:
-            logger.warning("Unknown LUMEN_PATCH flag %r; ignored", key)
-            continue
-        from atomrl.lumen.config import LumenConfig
-
-        flags = {key: True}
-        if key == "hf_attn_patch" and fallback:
-            flags["hf_attn_mask_fallback"] = True
-        try:
-            _, model = LumenConfig(scaling="none", **flags).enable(model)
-            applied.append(key)
-        except Exception as exc:  # noqa: BLE001 - one flag failing keeps the others
-            logger.warning("%s failed (%s); that op stays on torch", key, exc)
-    logger.info("Lumen enabled on SimWAM: %s (mask fallback %s)", applied, fallback)
+    _, model = LumenConfig(scaling="none", **dict.fromkeys(flags, True)).enable(model)
+    logger.info("Lumen enabled on SimWAM: %s", flags)
     return model

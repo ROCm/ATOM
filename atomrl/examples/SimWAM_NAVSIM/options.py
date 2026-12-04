@@ -12,8 +12,8 @@ file, which only needs the keys it changes (``configs/optimizations_bitexact.yam
   ``SIMWAM_GRPO_<KEY>`` override.
 
 Overrides, applied after the file: ``SIMWAM_GRPO_<KEY>`` sets ``simwam.<key>``, and ``LUMEN_PATCH``
-(``,`` or ``:`` separated, as in FlowGRPO) sets which Lumen patches run (the modifiers, ``hf_attn_mask_fallback`` and
-``sdpa_aiter_backward*``, keep the file's value unless listed). The resolved switches are logged once.
+(``,`` or ``:`` separated, as in FlowGRPO) replaces the ``lumen`` section. The resolved switches are
+logged once.
 """
 
 from __future__ import annotations
@@ -28,21 +28,17 @@ logger = logging.getLogger(__name__)
 _OFF = {"", "0", "false", "none", "off"}
 DEFAULT_CONFIG = Path(__file__).resolve().parent / "configs" / "optimizations.yaml"
 ENV_PREFIX = "SIMWAM_GRPO_"
-# LUMEN_PATCH selects these; the modifiers keep the file's value unless listed
-LUMEN_PATCHES = (
-    "hf_attn_patch",
-    "aiter_conv",
-    "sdpa_drop_true_masks",
-    "aiter_layernorm",
-)
-LUMEN_MODIFIERS = (
-    "hf_attn_mask_fallback",
-    "sdpa_aiter_backward",
-    "sdpa_aiter_backward_deterministic",
-)
-LUMEN_FLAGS = LUMEN_PATCHES + LUMEN_MODIFIERS
 
 _RESOLVED = {}
+
+
+def lumen_fields() -> set[str]:
+    """The ``LumenConfig`` switches that default to off: the keys the ``lumen`` section accepts."""
+    import dataclasses
+
+    from atomrl.lumen.config import LumenConfig
+
+    return {f.name for f in dataclasses.fields(LumenConfig) if f.default is False}
 
 
 def _read(path) -> dict:
@@ -72,7 +68,7 @@ def resolve(defaults: dict, overlay: dict, environ) -> dict:
     """
     known = set(defaults["simwam"])
     unknown = set(overlay["simwam"]) - known
-    unknown_lumen = (set(defaults["lumen"]) | set(overlay["lumen"])) - set(LUMEN_FLAGS)
+    unknown_lumen = (set(defaults["lumen"]) | set(overlay["lumen"])) - lumen_fields()
     if unknown or unknown_lumen:
         raise ValueError(
             f"unknown switches: simwam {sorted(unknown)}, lumen {sorted(unknown_lumen)}"
@@ -85,14 +81,12 @@ def resolve(defaults: dict, overlay: dict, environ) -> dict:
         if env is not None:
             simwam[key] = _text(env)
     lumen = {**defaults["lumen"], **overlay["lumen"]}
-    flags = [f for f in LUMEN_FLAGS if lumen.get(f)]
+    flags = [k for k, v in lumen.items() if v]
     spec = environ.get("LUMEN_PATCH")
     if spec is not None:
-        listed = [
+        flags = [
             k.strip() for k in re.split(r"[,:]", spec) if k.strip().lower() not in _OFF
         ]
-        keep = [f for f in flags if f not in LUMEN_PATCHES and f not in listed]
-        flags = listed + keep
     return {"lumen": flags, "simwam": simwam}
 
 
