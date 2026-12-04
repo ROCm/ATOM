@@ -68,7 +68,7 @@ With `optimizations_bitexact.yaml` a run is bit-identical to the same run with e
 | `lean_attn` | Masks inside `action_velocity` are all True, so one capturable Triton launch with a broadcast zero bias replaces one per sample. `lean_attn_verify` compares with `hf_attn_patch`. |
 | `cuda_graph` | No-grad `action_velocity` replays one CUDA graph per input shape. `cuda_graph_verify` compares with eager. |
 | `kv_slot` | In those graphs the per-layer `cat` of video and action K/V writes only the action rows of a static buffer (denoising -5.8%). |
-| `batched_logp` | The grad-enabled log-probs of the 3 stochastic steps run in one call; GEMMs still run per step. |
+| `batched_logp` | The grad-enabled log-probs of the 3 stochastic steps run in one call; GEMMs still run per step. `train_graph`, `batched_gemm` and `batched_logp_nograd` need it; turning it off alone is refused. |
 | `shared_kv` | The repeated condition lives in one set of buffers per shape that the graphs read in place (-8.8 GB per rank). |
 | `kv_slot_train` | `kv_slot` inside the training graphs (training forward -7.4%, -2.1 GB). |
 | `xattn_grouped` (`nograd`) | With `xattn_kv`, batched no-grad calls attend each step group to one copy of the context K/V. |
