@@ -21,6 +21,7 @@ import math
 import torch
 
 from atom.distributed.group_agreement import group_max
+from atom.utils.tbo import ubatching
 
 logger = logging.getLogger("atom")
 
@@ -482,9 +483,7 @@ class TPMegaMoE(SPMegaMoE):
                 f"ATOM_TOKEN_GRAPH_SIZES, x the speculative tokens per request) "
                 f"below {self.bigm_rows} rows"
             )
-        from atom.utils.tbo.ubatching import tbo_active, tbo_exclusive
-
-        if not self._tbo_seen and tbo_active():
+        if not self._tbo_seen and ubatching.tbo_active():
             self._tbo_seen = True
             if self.runtime.cfg.rank == 0:
                 logger.info("%s: first TBO step (exclusive), %d rows", self.name, rows)
@@ -492,7 +491,9 @@ class TPMegaMoE(SPMegaMoE):
         out = torch.empty_like(hidden_states)
         if rows % self.tp == 0 or self._big(rows):
             weights, ids = self._routes(layer, router_logits)
-            tbo_exclusive(self.runtime.forward, hidden_states, weights, ids, out)
+            ubatching.tbo_exclusive(
+                self.runtime.forward, hidden_states, weights, ids, out
+            )
             return out
         # The small engine's rows up to a multiple of tp, in the persistent
         # buffers: zero activations, routed to no expert; their outputs dropped.
@@ -503,7 +504,7 @@ class TPMegaMoE(SPMegaMoE):
         x[rows:].zero_()
         # (out=None: a view of AITER's output buffer, valid until its next
         # forward, of the padded rows)
-        out.copy_(tbo_exclusive(self.runtime.forward, x, weights, ids)[:rows])
+        out.copy_(ubatching.tbo_exclusive(self.runtime.forward, x, weights, ids)[:rows])
         return out
 
     def after_warmup(self, stage="startup warmup forward"):
@@ -582,9 +583,7 @@ class SPPrefillMegaMoE(SPMegaMoE):
     def before_step(self, rows):
         """Once per SP step (each TBO micro-batch's): the launch count, the
         timeout check; rank 0 logs the first step outside and under TBO."""
-        from atom.utils.tbo.ubatching import tbo_active
-
-        tbo = tbo_active()
+        tbo = ubatching.tbo_active()
         if tbo not in self._seen:
             self._seen.add(tbo)
             if self.runtime.cfg.rank == 0:
@@ -601,8 +600,6 @@ class SPPrefillMegaMoE(SPMegaMoE):
         block, reduced over the TP group; rows from ``real_rows`` on (the
         step's pad rows) are routed to the shared expert only. Exclusive under
         TBO (`tbo_exclusive`): the persistent kernel must not share the GPU."""
-        from atom.utils.tbo.ubatching import tbo_exclusive
-
         rows = hidden_states.shape[0]
         if rows > self.max_rows:
             raise ValueError(
@@ -614,7 +611,7 @@ class SPPrefillMegaMoE(SPMegaMoE):
             _route_nowhere(layer, weights, ids, real_rows)
         self.runtime.set_weights(**_weights(layer, shared))
         out = torch.empty_like(hidden_states)
-        tbo_exclusive(self.runtime.forward, hidden_states, weights, ids, out)
+        ubatching.tbo_exclusive(self.runtime.forward, hidden_states, weights, ids, out)
         return out
 
 

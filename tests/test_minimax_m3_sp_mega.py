@@ -245,3 +245,127 @@ def test_post_attention_phase_keeps_megas_input_local(sp, monkeypatch):
     assert done == []
     assert inp.local.eq(4).all() and inp.rows is None and inp.fp4 is None
     assert r.eq(2).all()
+
+
+class _TPRuntime(_Runtime):
+    def __init__(self):
+        super().__init__(max_local_tokens=16)
+        self.bigm_m = 0
+
+
+@pytest.mark.parametrize("rows", [8, 6])  # a multiple of tp, and padded rows
+def test_tp_launch_runs_alone_under_tbo(mega, in_tbo, monkeypatch, rows):
+    """Every TP MegaMoE launch of a TBO step goes through `tbo_exclusive`, the
+    even-rows launch and the padded one alike: the persistent kernel must not
+    share the GPU with the other micro-batch's collectives."""
+    log = in_tbo()
+    from atom.utils import forward_context
+
+    monkeypatch.setattr(forward_context, "pass_scheduled_tokens_gpu", lambda r: None)
+    monkeypatch.setattr(mega, "_topk_routes", lambda *a: None)
+    runtime, experts = _TPRuntime(), _experts()
+    launches = []
+    runtime.forward = lambda x, w, i, out=None: (
+        launches.append(log[-1]) or (out.copy_(2 * x) if out is not None else 2 * x)
+    )
+    backend = mega.TPMegaMoE(runtime, experts, 3, group=None)
+    x = torch.randn(rows, 16, dtype=torch.bfloat16)
+    out = backend.forward(experts, x, torch.zeros(rows, 8), {})
+    torch.testing.assert_close(out, 2 * x)
+    # The launch ran after the compute stream waited for comm, and comm then
+    # waited for it.
+    assert launches == ["compute waits comm"]
+    assert log == ["compute waits comm", "comm waits compute"]
+
+
+def test_sp_forward_runs_every_moe_layer_on_sp_prefill_mega(sp, monkeypatch):
+    """`sp_prefill.forward` on a model whose MoE blocks are TP MegaMoE: `_set_up`
+    takes the SP-prefill backend from a block's `tp_mega_backend.sp`; the step
+    counts its launches (`before_step(sp.rows)`), every MoE layer runs
+    `sp_mega_forward` on this rank's rows, and its output skips the
+    reduce-scatter (`reduced=True`)."""
+    calls = []
+    sp_backend = NS(
+        max_rows=64, before_step=lambda rows: calls.append(("before_step", rows))
+    )
+
+    class Block:
+        tp_mega = True
+        tp_mega_backend = NS(sp=sp_backend)
+
+        def __init__(self, lid):
+            self.lid = lid
+
+        def sp_mega_forward(self, x, real):
+            calls.append(("sp_mega_forward", self.lid))
+            return x
+
+        def __call__(self, x):
+            raise AssertionError("an SP step's MoE takes SP-prefill MegaMoE")
+
+    def layer(lid, moe):
+        attn = NS(
+            qkv_proj=lambda codes, x_scale: codes,
+            attend=lambda positions, qkv: qkv,
+        )
+        out = torch.nn.Module()
+        out.self_attn, out.is_moe_layer = attn, moe
+        if moe:
+            out.block_sparse_moe = Block(lid)
+        else:
+            out.mlp = lambda codes, x_scale: codes
+        return out
+
+    layers = [layer(0, False), layer(1, True), layer(2, True)]
+    model = NS(
+        layers=layers,
+        start_layer=0,
+        end_layer=3,
+        aux_hidden_state_layers=(),
+        sp_state=sp.SpState(True),
+    )
+    monkeypatch.setattr(sp, "_flydsl_moe_ok", lambda moe: False)
+    monkeypatch.setattr(sp, "_tp", lambda: NS(world_size=4, rank_in_group=0))
+    sp._set_up(model, model.sp_state)
+    assert model.sp_state.mega is sp_backend
+    assert model.sp_state.max_tokens == 64 * 4  # its local rows, every rank
+    monkeypatch.setattr(sp, "_mega_step", lambda state: state.mega is not None)
+
+    s = _shard()
+    h = torch.zeros(10, 8)
+    monkeypatch.setattr(
+        sp,
+        "_input_phase",
+        lambda shard, layer, x: (x, torch.zeros(10, 1), torch.zeros(4, 8)),
+    )
+
+    def post_attention(shard, layer, chain, attn_out, residual, mega):
+        local = torch.zeros(4, 8)
+        rows = None if mega else torch.zeros(16, 8)
+        codes = None if mega else torch.zeros(16, 8)
+        return (
+            sp.FfnInput(
+                local=local if mega else None,
+                rows=rows,
+                codes=codes,
+                scales=None if mega else torch.zeros(16, 1),
+            ),
+            residual,
+        )
+
+    monkeypatch.setattr(sp, "_post_attention_phase", post_attention)
+
+    def ffn_out(shard, model, partial, residual, nxt, want_full, reduced=False):
+        calls.append(("ffn_out", reduced))
+        return h, torch.zeros(10, 1), residual, None
+
+    monkeypatch.setattr(sp, "_ffn_out_phase", ffn_out)
+    sp.forward(model, None, h, s)
+    assert calls == [
+        ("before_step", s.rows),
+        ("ffn_out", False),  # the dense layer: TP partial, reduce-scattered
+        ("sp_mega_forward", 1),
+        ("ffn_out", True),
+        ("sp_mega_forward", 2),
+        ("ffn_out", True),
+    ]

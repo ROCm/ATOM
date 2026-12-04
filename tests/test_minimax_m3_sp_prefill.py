@@ -433,7 +433,11 @@ def chain_limits(monkeypatch):
 
 
 def chain_moe_of(hidden, topk):
-    return NS(experts=NS(w2_weight=NS(shape=(256, hidden, 384)), top_k=topk))
+    return NS(
+        experts=NS(w2_weight=NS(shape=(256, hidden, 384)), top_k=topk),
+        tp_mega=False,
+        tp_mega_backend=None,
+    )
 
 
 # Which steps run SP, and their token shards
@@ -765,6 +769,9 @@ class Mlp:
 class Moe:
     """Softmax-gated `Mlp` slices: a TP partial, as `MiniMaxM3MoE` returns it."""
 
+    tp_mega = False  # `MiniMaxM3MoE` sets it: not TP MegaMoE here
+    tp_mega_backend = None
+
     def __init__(self, gate, experts):
         self.gate, self.experts = gate, experts
 
@@ -795,6 +802,8 @@ class ChainMoe:
     routed_scaling_factor = 2.5
     fuse_shared_experts = False
     combine = None  # set by `replicas`
+    tp_mega = False
+    tp_mega_backend = None
 
     def __init__(self, gate, experts, shared_experts, kernel):
         self.gate, self.mlps, self.shared_experts = (
@@ -948,7 +957,7 @@ def replicas(kinds, aux_layers, kernel=None):
                 end_layer=len(layers),
                 aux_hidden_state_layers=aux_layers,
                 norm=final_norm,
-                sp_state=NS(chain=tuple(kind == "chain" for kind in kinds)),
+                sp_state=NS(chain=tuple(kind == "chain" for kind in kinds), mega=None),
             )
         )
     return models
