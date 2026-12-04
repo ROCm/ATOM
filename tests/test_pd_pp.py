@@ -540,6 +540,8 @@ def test_mooncake_control_address_is_independent_of_rdma_device(
         kv_cache_block_size=16,
         decode_context_parallel_size=1,
         dcp_config=SimpleNamespace(interleave_size=1),
+        speculative_config=None,
+        dspark=SimpleNamespace(draft_window_state=False),
         kv_transfer_config={
             "kv_role": role,
             "protocol": protocol,
@@ -648,6 +650,8 @@ def _one_row_staging_consumer(monkeypatch, send):
             kv_cache_block_size=16,
             decode_context_parallel_size=1,
             dcp_config=SimpleNamespace(interleave_size=1),
+            speculative_config=None,
+            dspark=SimpleNamespace(draft_window_state=False),
             kv_transfer_config={"kv_role": "kv_consumer", "protocol": "rdma"},
         )
     )

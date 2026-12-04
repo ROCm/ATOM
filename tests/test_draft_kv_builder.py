@@ -460,6 +460,7 @@ def test_the_real_builder_builds_the_pool_at_the_drafts_dtype_not_the_targets(
     runner.config = SimpleNamespace(
         kv_cache_dtype=target,
         speculative_config=SimpleNamespace(draft_kv_dtype=draft),
+        dspark=SimpleNamespace(draft_window_state=False),
     )
     builder = draft_kv_builder(
         runner, PretrainedConfig(model_type="llama"), model=nn.Module()

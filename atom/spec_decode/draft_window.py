@@ -80,7 +80,7 @@ def windowed_draft(config: Any) -> DraftWindow | None:
     not it is kept as per-request state (`draft_window`); None otherwise."""
     from atom.plugin import is_plugin_mode
 
-    spec = getattr(config, "speculative_config", None)
+    spec = config.speculative_config
     if is_plugin_mode() or spec is None:
         return None
     # The draft's architecture is the gate: every one in the table is DSpark.
@@ -99,20 +99,37 @@ def windowed_draft(config: Any) -> DraftWindow | None:
 
 
 def draft_window(config: Any) -> DraftWindow | None:
-    """`config`'s draft window when its draft keeps a sliding window as
-    per-request state; None otherwise, and where the draft keeps its pages: an
-    offload tier that cannot keep the window, or RapidServe, which takes no
-    copy checkpoint. Config only, so the API process can ask before any runner
-    exists."""
-    window = windowed_draft(config)
-    if window is None or getattr(config, "enable_rapidserve", False):
+    """`config`'s draft window when `DSparkConfig.draft_window_state` keeps it as
+    per-request state; None where the draft keeps its pages. Config only, so the
+    API process can ask before any runner exists; `draft_window_refusal` turned
+    away at startup what cannot keep it."""
+    if not config.dspark.draft_window_state:
         return None
+    return windowed_draft(config)
+
+
+def draft_window_refusal(config: Any) -> str | None:
+    """Why `config` cannot keep its draft's window as per-request state, or None."""
+    if windowed_draft(config) is None:
+        return "needs a sliding-window DSpark draft (MiniMax-M3.1's)"
+    if config.enable_rapidserve:
+        return "RapidServe takes no copy checkpoint of per-request state"
     from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+    from atom.kv_transfer.disaggregation.staging_config import (
+        minimax_landing_admitted,
+    )
 
-    # An offload tier that cannot keep the window would load a hit without it.
     if not KVConnectorFactory.topology_keeps_draft_window_state(config):
-        return None
-    return window
+        return (
+            "an offload tier that cannot keep the window (LMCache) would load "
+            "a hit without it; use the Mooncake Store or no offload tier"
+        )
+    if minimax_landing_admitted(config):
+        return (
+            "ATOM_PD_MINIMAX_LANDING stages PAGE units only and does not move "
+            "the ring; unset it (and ATOM_PD_SEND_PROCESS)"
+        )
+    return None
 
 
-__all__ = ["DraftWindow", "draft_window", "windowed_draft"]
+__all__ = ["DraftWindow", "draft_window", "draft_window_refusal", "windowed_draft"]

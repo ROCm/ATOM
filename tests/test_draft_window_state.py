@@ -455,34 +455,45 @@ def test_context_slots_match_the_host_tables_entries():
     assert (got == np.where(keep, blocks * 128 + positions % 128, -1)).all()
 
 
-def _config(arch="DSparkMiniMaxDraftModel", window=4096):
+def _config(arch="DSparkMiniMaxDraftModel", window=4096, *, on=True):
+    """An M3.1 TP1 config with a DSpark draft; ``on``: `draft_window_state`."""
     draft = SimpleNamespace(architectures=[arch], sliding_window=window)
     spec = SimpleNamespace(draft_model_hf_config=draft, num_speculative_tokens=7)
-    return SimpleNamespace(speculative_config=spec, kv_cache_block_size=128)
+    return SimpleNamespace(
+        speculative_config=spec,
+        kv_cache_block_size=128,
+        dspark=SimpleNamespace(draft_window_state=on),
+        enable_rapidserve=False,
+        kv_transfer_config={},
+        decode_context_parallel_size=1,
+        hf_config=SimpleNamespace(architectures=["MiniMaxM3ForCausalLM"]),
+    )
 
 
-def test_the_m31_draft_has_a_window():
+def test_the_m31_draft_keeps_its_window_as_state_when_asked():
     assert dw.draft_window(_config()) == M31
+    assert dw.draft_window_refusal(_config()) is None
 
 
-def test_rapidserve_leaves_the_draft_its_pages():
-    """RapidServe takes no copy checkpoint, which a ring is."""
-    config = _config()
-    config.enable_rapidserve = True
+def test_the_draft_keeps_its_pages_by_default():
+    config = _config(on=False)
     assert dw.draft_window(config) is None and dw.windowed_draft(config) == M31
 
 
 @pytest.mark.parametrize(
     "config",
-    [
-        _config(arch="K3DSparkModel"),
-        _config(window=0),
-        _config(arch=None),
-        SimpleNamespace(speculative_config=None, kv_cache_block_size=128),
-    ],
+    [_config(arch="K3DSparkModel"), _config(window=0), _config(arch=None)],
 )
-def test_other_drafts_have_none(config):
-    assert dw.draft_window(config) is None
+def test_other_drafts_have_no_window_and_refuse_one(config):
+    assert dw.windowed_draft(config) is None
+    assert "sliding-window DSpark draft" in dw.draft_window_refusal(config)
+
+
+def test_rapidserve_is_refused():
+    """RapidServe takes no copy checkpoint, which a ring is."""
+    config = _config()
+    config.enable_rapidserve = True
+    assert "RapidServe" in dw.draft_window_refusal(config)
 
 
 LMCACHE = {"kv_connector": "lmcache_offload", "kv_role": "offload"}
@@ -505,13 +516,11 @@ def _transferring(kv_transfer_config):
     ],
     ids=["lmcache_offload", "lmcache_mp", "multi-mooncake-lmcache"],
 )
-def test_an_offload_tier_with_no_window_state_leaves_the_draft_its_pages(
-    kv_transfer_config,
-):
+def test_an_offload_tier_with_no_window_state_is_refused(kv_transfer_config):
     """LMCache keeps no ring and bounds no hit by one: a hit would come back
     without its window."""
-    config = _transferring(kv_transfer_config)
-    assert dw.draft_window(config) is None and dw.windowed_draft(config) == M31
+    refusal = dw.draft_window_refusal(_transferring(kv_transfer_config))
+    assert "LMCache" in refusal
 
 
 @pytest.mark.parametrize(
@@ -520,4 +529,22 @@ def test_an_offload_tier_with_no_window_state_leaves_the_draft_its_pages(
     ids=["none", "mooncake_store", "mooncake", "multi-mooncake-store"],
 )
 def test_the_store_or_no_offload_tier_keeps_the_window(kv_transfer_config):
-    assert dw.draft_window(_transferring(kv_transfer_config)) == M31
+    assert dw.draft_window_refusal(_transferring(kv_transfer_config)) is None
+
+
+def test_the_minimax_landing_is_refused(monkeypatch):
+    """The head-cut staging and landing move PAGE units only."""
+    monkeypatch.setenv("ATOM_PD_MINIMAX_LANDING", "1")
+    assert "ATOM_PD_MINIMAX_LANDING" in dw.draft_window_refusal(
+        _transferring(PRODUCER)
+    )
+
+
+def test_the_config_refuses_a_window_it_cannot_keep_at_startup():
+    from atom.config import DSparkConfig
+
+    config = _transferring(LMCACHE)
+    dspark = DSparkConfig.from_dict({"draft_window_state": True})
+    with pytest.raises(ValueError, match="draft_window_state: an offload tier"):
+        dspark.validate_draft_window(config)
+    DSparkConfig().validate_draft_window(config)  # off: nothing to refuse

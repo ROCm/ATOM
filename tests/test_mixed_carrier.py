@@ -357,6 +357,7 @@ def test_runner_builds_the_banks_before_warmup(monkeypatch, mixed):
         ),
         torch_profiler_dir=None,
         speculative_config=None,
+        dspark=SimpleNamespace(draft_window_state=False),
         max_num_batched_tokens=8,
         max_num_seqs=4,
         max_model_len=16,
