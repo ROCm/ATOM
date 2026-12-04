@@ -433,6 +433,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_GROUP32_WEIGHT_PRESHUFFLE": lambda: (
         os.getenv("ATOM_GROUP32_WEIGHT_PRESHUFFLE", "1") == "1"
     ),
+    # gfx950: decode rows of the preshuffled MXFP8 1x32 linears aiter has rows for (MiniMax-M3.1
+    # TP4 QKV / o_proj) run aiter's shuffled-code quant + decode GEMM (model_ops/mxfp8_decode_linear.py).
+    "ATOM_MXFP8_DECODE_GEMM": lambda: (
+        os.getenv("ATOM_MXFP8_DECODE_GEMM", "1") == "1"
+    ),
     "ATOM_USE_TRITON_MXFP4_BMM": lambda: (
         os.getenv("ATOM_USE_TRITON_MXFP4_BMM", "0") == "1"
     ),
