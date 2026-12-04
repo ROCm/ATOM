@@ -73,3 +73,51 @@ def test_aiter_without_min_reqs_keeps_its_bound_on_a_long_model(plugin):
 def test_plugin_mode_ignores_a_long_model(plugin):
     plugin["on"] = True
     assert m._split4_kwargs(_min_reqs_aiter, True) == {}
+
+
+class _Scorer:
+    nvfp4 = True
+    max_block = 1536
+
+
+def test_fused_top16_needs_aiters_op(plugin, monkeypatch):
+    m._split4_topk_op.cache_clear()
+    monkeypatch.setattr(m, "_split4_topk_op", lambda: None)
+    assert (
+        m.minimax_m3_index_split4_topk_decode(
+            None, None, None, None, 0, 1, 1.0, 8, _Scorer(), None, 0, 0
+        )
+        is False
+    )
+
+
+def test_fused_top16_off_in_plugin_mode(plugin, monkeypatch):
+    plugin["on"] = True
+    m._split4_topk_op.cache_clear()
+    try:
+        assert m._split4_topk_op() is None
+    finally:
+        m._split4_topk_op.cache_clear()
+
+
+def test_fused_top16_passes_the_long_model_bound(plugin, monkeypatch):
+    import torch
+
+    seen = {}
+
+    def op(*args, **kwargs):
+        seen.update(kwargs)
+        return True
+
+    monkeypatch.setattr(m, "_split4_topk_op", lambda: op)
+    monkeypatch.setattr(m, "_check_uniform_decode", lambda *a: 8)
+    monkeypatch.setattr(m, "_fp4_index_ops", lambda s: (lambda c: (c, c), None, None))
+    q = torch.zeros(8, 1, 128)
+    assert m.minimax_m3_index_split4_topk_decode(
+        q, q, q, torch.zeros(1, dtype=torch.int32), 1000, 1, 1.0, 8, _Scorer(), q, 1, 2
+    )
+    assert seen == {
+        "init_blocks": 1,
+        "local_blocks": 2,
+        "min_reqs": m.SPLIT4_LONG_MIN_REQS,
+    }

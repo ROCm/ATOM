@@ -1972,6 +1972,71 @@ def minimax_m3_index_score_decode(
     )
 
 
+@functools.cache
+def _split4_topk_op():
+    """aiter's fused four-GPU scorer + top-16 (``minimax_m3_index_split4_topk``),
+    or None: an aiter without it, or ATOM in plugin mode (the bridges keep the
+    one-GPU scorer, as for ``_split4_kwargs``)."""
+    from atom.plugin.prepare import is_plugin_mode
+
+    if is_plugin_mode():
+        return None
+    return getattr(flydsl_ops(), "minimax_m3_index_split4_topk", None)
+
+
+def minimax_m3_index_split4_topk_decode(
+    idx_q: torch.Tensor,  # [total_q, num_idx_heads, head_dim]
+    index_kv_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    max_seq_len: int,
+    num_kv_heads: int,
+    sm_scale: float,
+    max_query_len: int,
+    index_scorer,
+    topk_idx: torch.Tensor,  # [num_kv_heads, >= total_q, 16] int32, written
+    init_blocks: int,
+    local_blocks: int,
+) -> bool:
+    """The step's top-16 ids from aiter's fused four-GPU scorer + selector into
+    ``topk_idx`` (the ids ``sparse_pa_nvfp4_decode(index_score=)`` would select
+    from :func:`minimax_m3_index_score_decode`'s scores, bit for bit), for the
+    attention's ``topk_idx`` path. False when the call is not the fused route's
+    (an NVFP4 index scorer, one index head, up to 128 rows, the split4 bounds and
+    a TP4 gfx950 group, see aiter), and the caller scores as usual. A collective
+    when it is taken: every TP rank makes this call, as for the scorer."""
+    op = _split4_topk_op() if index_scorer.nvfp4 else None
+    if op is None or num_kv_heads != 1:
+        return False
+    _check_uniform_decode(idx_q, num_kv_heads, max_query_len)
+    score_max_block = index_scorer.max_block
+    if triton.cdiv(max_seq_len, SPARSE_BLOCK_SIZE) > score_max_block:
+        raise ValueError(
+            f"a context of {max_seq_len} tokens is wider than the {score_max_block} "
+            "blocks the index scorer's work map was built at"
+        )
+    views, _, _ = _fp4_index_ops(index_scorer)
+    k_data, k_scale = views(index_kv_cache)
+    long_model = score_max_block * SPARSE_BLOCK_SIZE >= SPLIT4_LONG_TOKENS
+    return bool(
+        op(
+            idx_q,
+            k_data,
+            k_scale,
+            block_table,
+            seq_lens,
+            max_query_len,
+            num_kv_heads,
+            sm_scale,
+            score_max_block,
+            topk_idx,
+            init_blocks=init_blocks,
+            local_blocks=local_blocks,
+            min_reqs=SPLIT4_LONG_MIN_REQS if long_model else None,
+        )
+    )
+
+
 def minimax_m3_index_topk_decode(
     idx_q: torch.Tensor,  # [total_q == batch*max_query_len, num_idx_heads, head_dim]
     index_kv_cache: torch.Tensor,  # [num_blocks, 128, head_dim]
