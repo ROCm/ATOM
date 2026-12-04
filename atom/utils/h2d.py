@@ -134,6 +134,8 @@ class PublicationOwner:
         # else (a direct DMA) read host memory: see `finish`.
         self._flagged = []
         self._direct = False
+        # Groups whose publication waits for a partner (`PublicationGroup.hold`).
+        self._held = set()
 
     def bind(self, buffer, name, *, unit="rows"):
         if self._state != "idle":
@@ -160,6 +162,21 @@ class PublicationOwner:
         group = PublicationGroup(self, name, members)
         self._groups.append(group)
         return group
+
+    def merge(self, name, groups):
+        """A group of every member of ``groups``, each once and in order, whose
+        parts upload together as one when they publish together
+        (`PublicationGroup.publish_parts`). The parts keep their own
+        transport, for the steps that publish them apart."""
+        groups = tuple(groups)
+        members = []
+        for group in groups:
+            for member in group.members:
+                if member not in members:
+                    members.append(member)
+        union = self.group(name, members)
+        union.parts = groups
+        return union
 
     def use_packed_transport(self, boundaries=()):
         """Configure eligible groups once; covered producer groups stay direct.
@@ -236,6 +253,7 @@ class PublicationOwner:
                 self._state = "failed"
                 raise
         self._direct = False
+        self._held.clear()
         self.epoch += 1
         self._stream = stream
         self._stream_id = None if stream is None else stream.stream_id
@@ -257,6 +275,11 @@ class PublicationOwner:
     def finish(self):
         """Seal preparation and cover every queued source read."""
         self._check_active()
+        if self._held:
+            raise PublicationError(
+                "held groups never published: "
+                + ", ".join(sorted(group.name for group in self._held))
+            )
         try:
             # An epoch whose uploads were all packed has no host read left but
             # the DMA of each arena, and the arena's scatter kernel signals
@@ -445,6 +468,8 @@ class PublicationGroup:
     def __init__(self, owner, name, members):
         self.owner, self.name, self.members = owner, name, members
         self._single_member = members[0] if len(members) == 1 else None
+        # The groups a merged group (`PublicationOwner.merge`) uploads as one.
+        self.parts = ()
         # CPU-only producer scratch; it is never borrowed by the GPU.
         self.counts = [None] * len(members)
         self.indices = {member.name: i for i, member in enumerate(members)}
@@ -503,6 +528,32 @@ class PublicationGroup:
         self._backend, self.fallback_reason = backend, reason
         self.transport = "packed" if backend is not None else "direct"
         return self.transport
+
+    def hold(self):
+        """Leave this group unpublished, its counts recorded, for the group that
+        merges it (`PublicationOwner.merge`) to upload with its own: the host
+        producers have run, and no GPU work may read its destinations until
+        `publish_parts`. `finish` raises for a group still held."""
+        self.owner._check_active()
+        self.owner._held.add(self)
+
+    def publish_parts(self):
+        """Upload every part's recorded counts as one packed upload and clear
+        them, running the parts' `after_publish` callbacks after it."""
+        for part in self.parts:
+            for binding, count in zip(part.members, part.counts):
+                if count is None:
+                    continue
+                at = self.indices[binding.name]
+                if self.counts[at] is not None and self.counts[at] != count:
+                    raise PublicationError(
+                        f"{binding.name}: parts count it differently "
+                        f"({self.counts[at]} and {count})"
+                    )
+                self.counts[at] = count
+        self.publish()
+        for part in self.parts:
+            part._published()
 
     def after_publish(self, callback):
         """Run ``callback`` once this group's next publish has succeeded."""
@@ -580,6 +631,7 @@ class PublicationGroup:
         only what its producers count, then run the `after_publish` callbacks."""
         for i in range(len(self.counts)):
             self.counts[i] = None
+        self.owner._held.discard(self)
         callbacks, self._after_publish = self._after_publish, []
         for callback in callbacks:
             callback()
