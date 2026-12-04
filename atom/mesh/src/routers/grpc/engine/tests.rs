@@ -769,17 +769,27 @@ mod d_pd_stream_merge {
 }
 
 mod e_engine_dispatch {
-    use std::sync::Arc;
+    use std::sync::{Arc, LazyLock};
 
     use crate::core::placement::types::PlacementPlan;
     use crate::core::worker::WorkerType;
-    use crate::routers::grpc::engine::{Dispatcher, GrpcEngine};
+    use crate::routers::grpc::engine::{DispatchContext, Dispatcher, GrpcEngine};
     use crate::routers::prepare::generation_payload::{
         GenerationPayload, LogprobConfig, SamplingParams, StopConfig,
     };
     use crate::routers::test_mocks::{mock_grpc_worker, mock_http_only_worker, MockDispatcher};
     use crate::routers::token_handle::engine_error::EngineError;
     use crate::routers::token_handle::test_support::synthetic_single_stream;
+    use crate::tokenizer::MockTokenizer;
+
+    /// The mock tokenizer, and no headers.
+    fn context() -> DispatchContext<'static> {
+        static TOKENIZER: LazyLock<MockTokenizer> = LazyLock::new(MockTokenizer::new);
+        DispatchContext {
+            tokenizer: &*TOKENIZER,
+            headers: None,
+        }
+    }
 
     fn basic_payload() -> GenerationPayload {
         GenerationPayload {
@@ -828,7 +838,7 @@ mod e_engine_dispatch {
             policy_name: "rr",
             prefill_tokens: 0,
         };
-        match Dispatcher::dispatch(&e, &plan, &mut basic_payload()).await {
+        match Dispatcher::dispatch(&e, &plan, &mut basic_payload(), context()).await {
             Ok(_) => panic!("expected ConnectionAcquireFailed"),
             Err(err) => assert!(matches!(err, EngineError::ConnectionAcquireFailed(_))),
         }
@@ -844,7 +854,7 @@ mod e_engine_dispatch {
             decode_policy: "rr",
             prefill_tokens: 0,
         };
-        match Dispatcher::dispatch(&e, &plan, &mut basic_payload()).await {
+        match Dispatcher::dispatch(&e, &plan, &mut basic_payload(), context()).await {
             Ok(_) => panic!("expected ConnectionAcquireFailed"),
             Err(err) => assert!(matches!(err, EngineError::ConnectionAcquireFailed(_))),
         }
@@ -859,7 +869,10 @@ mod e_engine_dispatch {
             policy_name: "rr",
             prefill_tokens: 0,
         };
-        let _s = mock.dispatch(&plan, &mut basic_payload()).await.unwrap();
+        let _s = mock
+            .dispatch(&plan, &mut basic_payload(), context())
+            .await
+            .unwrap();
         let calls = mock.calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].placement_kind, "single");
@@ -882,7 +895,10 @@ mod e_engine_dispatch {
             decode_policy: "rr",
             prefill_tokens: 0,
         };
-        let _s = mock.dispatch(&plan, &mut basic_payload()).await.unwrap();
+        let _s = mock
+            .dispatch(&plan, &mut basic_payload(), context())
+            .await
+            .unwrap();
         let calls = mock.calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].placement_kind, "pair");
@@ -897,7 +913,7 @@ mod e_engine_dispatch {
             policy_name: "rr",
             prefill_tokens: 0,
         };
-        match mock.dispatch(&plan, &mut basic_payload()).await {
+        match mock.dispatch(&plan, &mut basic_payload(), context()).await {
             Ok(_) => panic!("expected RequestBuildFailed"),
             Err(err) => assert!(matches!(err, EngineError::RequestBuildFailed(_))),
         }

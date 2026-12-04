@@ -11,16 +11,17 @@ import pytest
 import torch
 from aiter_stub import atom_without_aiter
 
-qwen4_exp = qwen4_exp_mtp = None
+qwen4_exp = qwen4_exp_mtp = tp_rows = None
 
 
 @pytest.fixture(scope="module", autouse=True)
 def _qwen_models():
     """Use real model code on the CPU lane, stubbing only AITER / Triton."""
-    global qwen4_exp, qwen4_exp_mtp
+    global qwen4_exp, qwen4_exp_mtp, tp_rows
     with atom_without_aiter() as load:
         qwen4_exp = load("atom.models.qwen4_exp")
         qwen4_exp_mtp = load("atom.models.qwen4_exp_mtp")
+        tp_rows = load("atom.distributed.tp_rows")
         yield
 
 
@@ -71,7 +72,7 @@ def ranks(monkeypatch):
     `ranks` the TP world size is 1."""
     monkeypatch.setenv("ATOM_USE_CUSTOM_ALL_GATHER", "1")
     local = threading.local()
-    monkeypatch.setattr(qwen4_exp, "get_tp_group", lambda: local.group)
+    monkeypatch.setattr(tp_rows, "get_tp_group", lambda: local.group)
     monkeypatch.setattr(qwen4_exp, "get_tensor_model_parallel_rank", lambda: local.rank)
     monkeypatch.setattr(
         qwen4_exp,
@@ -202,7 +203,7 @@ def test_collectives_honor_custom_availability(
     elif communicator == "disabled":
         group.device_communicator.ca_comm.disabled = True
     monkeypatch.setenv("ATOM_USE_CUSTOM_ALL_GATHER", str(int(enabled)))
-    monkeypatch.setattr(qwen4_exp, "get_tp_group", lambda: group)
+    monkeypatch.setattr(tp_rows, "get_tp_group", lambda: group)
     sp = qwen4_exp._SequenceParallel(7, 2, 0)
     # The per-forward object binds availability once, before tensor queries.
     monkeypatch.setenv("ATOM_USE_CUSTOM_ALL_GATHER", str(int(not enabled)))
@@ -224,7 +225,7 @@ def test_collectives_query_each_contiguous_tensor(monkeypatch):
     ca = group.device_communicator.ca_comm
     ca.ag_max_size = ca.rs_max_size = 32
     monkeypatch.setenv("ATOM_USE_CUSTOM_ALL_GATHER", "1")
-    monkeypatch.setattr(qwen4_exp, "get_tp_group", lambda: group)
+    monkeypatch.setattr(tp_rows, "get_tp_group", lambda: group)
     sp = qwen4_exp._SequenceParallel(7, 2, 0)
     for dtype in (torch.bfloat16, torch.int32):
         local = torch.arange(32, dtype=dtype).view(4, 8)[:, ::2]
@@ -256,7 +257,7 @@ def test_all_gather_size_cutoff(monkeypatch, rows, max_size, use_custom):
     ca = group.device_communicator.ca_comm
     ca.ag_max_size = max_size
     monkeypatch.setenv("ATOM_USE_CUSTOM_ALL_GATHER", "1")
-    monkeypatch.setattr(qwen4_exp, "get_tp_group", lambda: group)
+    monkeypatch.setattr(tp_rows, "get_tp_group", lambda: group)
     sp = qwen4_exp._SequenceParallel(2 * rows, 2, 0)
     local = torch.empty(rows, 10240, dtype=torch.bfloat16, device="meta")
     assert sp.gather(local).shape == (2 * rows, 10240)
@@ -272,7 +273,7 @@ def test_reduce_scatter_size_cutoff_includes_padding(monkeypatch, tokens, use_cu
     group = _RecordingGroup()
     ca = group.device_communicator.ca_comm
     monkeypatch.setenv("ATOM_USE_CUSTOM_ALL_GATHER", "1")
-    monkeypatch.setattr(qwen4_exp, "get_tp_group", lambda: group)
+    monkeypatch.setattr(tp_rows, "get_tp_group", lambda: group)
     sp = qwen4_exp._SequenceParallel(tokens, 2, 0)
     partial = torch.empty(tokens, 2560, dtype=torch.bfloat16, device="meta")
     assert sp.scatter(partial).shape == (sp.chunk, 2560)
@@ -294,7 +295,7 @@ def test_collectives_keep_simulated_tp_shims(monkeypatch):
     group.rank_in_group = 0
     _patch_group(group, logical=4, physical=1)
     monkeypatch.setenv("ATOM_USE_CUSTOM_ALL_GATHER", "1")
-    monkeypatch.setattr(qwen4_exp, "get_tp_group", lambda: group)
+    monkeypatch.setattr(tp_rows, "get_tp_group", lambda: group)
     sp = qwen4_exp._SequenceParallel(7, 4, 0)
     local = torch.arange(6, dtype=torch.int32).view(2, 3)
     expected = torch.cat([local, torch.zeros(5, 3, dtype=torch.int32)])
@@ -337,7 +338,7 @@ class _FakeAllGatherWriter:
         assert all(b0 == a1 for (_, b0), (a1, _) in itertools.pairwise(self.pushed))
         assert self.pushed[0][0] == 0 and self.pushed[-1][1] == self.buf.shape[0]
         # The fake SDMA writer reuses the CPU collective transport.
-        return qwen4_exp.get_tp_group().all_gather(self.buf, use_custom=True)[
+        return tp_rows.get_tp_group().all_gather(self.buf, use_custom=True)[
             : self.num_tokens
         ]
 
@@ -352,8 +353,9 @@ class _FakeSdma:
         return True
 
     def reduce_scatter(self, x, local_rows, chunks):
-        padded = qwen4_exp._pad_rows(x, self.world * local_rows - x.shape[0])
-        summed = qwen4_exp.get_tp_group().reduce_scatter_tensor(padded)
+        padding = x.new_zeros(self.world * local_rows - x.shape[0], *x.shape[1:])
+        padded = torch.cat((x, padding), dim=0)
+        summed = tp_rows.get_tp_group().reduce_scatter_tensor(padded)
         bounds = [local_rows * j // chunks for j in range(chunks + 1)]
         return _fake_pending_reduce_scatter(summed, bounds)
 

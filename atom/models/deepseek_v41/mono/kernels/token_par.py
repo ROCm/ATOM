@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Token parallel: a rank's view of an S-row step as its own S / TP tokens, the
-per-token stages running on it unchanged."""
+"""Token parallel: a rank's view of an S-row step as its own S / TP tokens
+(``atom.mono.plan.shard.own_rows``), the per-token stages running on it
+unchanged."""
 
 import flydsl.expr as fx
 
 from atom.models.deepseek_v41.mono.kernels.dims import HC, HIDDEN, Q_RANK
+from atom.mono.plan.shard import own_rows
 
 # a token's row in each per-token kernel argument, in bytes
 TOKEN_ROW_BYTES = {
@@ -32,18 +34,6 @@ TOKEN_ROW_BYTES = {
 EMBED_ROW_BYTES = dict(TOKEN_ROW_BYTES, res_in=HIDDEN * 2)
 
 
-def own_count(s, tp):
-    """The tokens a rank owns in a token-parallel step: rank r owns r n .. + n."""
-    assert s % tp == 0, f"{s} rows do not split over {tp} ranks"
-    return s // tp
-
-
-def own_rows(s, tp, rank):
-    """(first row, rows) ``rank`` owns of a token-parallel s-row step."""
-    n = own_count(s, tp)
-    return rank * n, n
-
-
 def own_view(c, names, row_bytes=TOKEN_ROW_BYTES):
     """``c`` seen from this rank's tokens: S their count, ``t0`` the first one's
     row of the step, and each per-token argument in ``names`` moved to it (a
@@ -53,4 +43,4 @@ def own_view(c, names, row_bytes=TOKEN_ROW_BYTES):
     args = dict(c["args"])
     for name in names:
         args[name] = args[name] + lo * row_bytes[name]
-    return {**c, "S": n, "args": args, "t0": t0}
+    return c | {"S": n, "args": args, "t0": t0}
