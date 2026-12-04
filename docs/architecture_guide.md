@@ -272,7 +272,7 @@ opposite orders and each engine needs one slot. A DP engine holds the command in
 busy loop's DP vote carries it: the same all-reduce as the other flags carries
 ``(lacks, id, -id, expired)``, the id derived from the command's `request_id` (the same on every
 engine). When no rank lacks the command and the largest id is the smallest, every rank holds it:
-all of them run it in that round, before the step, held or not (`_dp_command_due`). The deadline
+all of them run it in that round, before the step, held or not (`_sync_dp_state` returns it with the other flags). The deadline
 is decided by the group (the maximum of `expired`, never a rank's clock alone), so a command that
 is past it before every engine had it fails on all of them and runs on none; a late copy of an
 expired command is dropped on arrival. An engine without a DP group just runs the command.
