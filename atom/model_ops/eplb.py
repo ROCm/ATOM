@@ -2800,10 +2800,18 @@ def with_eplb_forward_monitor(fn):
             # With ATOM_EPLB_DECODE_STATS on the DP group's real tokens instead.
             local_has_prefill = getattr(batch, "total_tokens_num_prefill", 0) > 0
             dp_any_has_prefill = getattr(self, "_eplb_any_rank_has_prefill", None)
+            # A dummy forward (start-up warm-up, the chunk-size sweep) carries
+            # rows on every rank at once but no request: not a step of the
+            # decode schedule. An idle DP rank's step is not a dummy forward
+            # (it schedules 0 tokens and counts the group's real ones), so
+            # every rank still advances on the same steps.
+            dp_group_tokens = (
+                0 if is_dummy_run else getattr(self, "_eplb_dp_group_tokens", None)
+            )
             manager.on_forward_pass_end(
                 local_has_prefill,
                 dp_any_has_prefill,
-                dp_group_tokens=getattr(self, "_eplb_dp_group_tokens", None),
+                dp_group_tokens=dp_group_tokens,
             )
 
     return wrapper

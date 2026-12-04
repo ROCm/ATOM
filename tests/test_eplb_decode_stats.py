@@ -191,6 +191,41 @@ def test_decode_stats_without_a_group_uniform_count_fails_loud(
         manager.on_forward_pass_end(False, False, dp_group_tokens=group_tokens)
 
 
+def _wrapped_forward(monkeypatch, manager):
+    """ModelRunner.forward as with_eplb_forward_monitor wraps it."""
+    monkeypatch.setattr(eplb, "_MANAGER", manager)
+    return eplb.with_eplb_forward_monitor(lambda runner, batch: None)
+
+
+def _batch(tokens, *, dummy=False, prefill=False):
+    return SimpleNamespace(
+        is_dummy_run=dummy,
+        total_tokens_num=tokens,
+        total_tokens_num_prefill=tokens if prefill else 0,
+        total_tokens_num_decode=0 if prefill else tokens,
+    )
+
+
+def test_dummy_forwards_do_not_arm_or_advance(monkeypatch):
+    """Start-up warm-up and the chunk-size sweep run dummy forwards that carry
+    rows on every rank (so the DP-gathered count is not 0): they must not
+    reach the arm point or the schedule."""
+    monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
+    monkeypatch.setenv("ATOM_EPLB_DECODE_ARM_TOKENS", "100")
+    monitor, manager, fired = _setup(interval=4)
+    forward = _wrapped_forward(monkeypatch, manager)
+    warmup = SimpleNamespace(_eplb_dp_group_tokens=8 * 16384)
+    for _ in range(3):
+        forward(warmup, _batch(16384, dummy=True, prefill=True))
+    assert not manager.armed and manager._real_forwards == 0
+    assert monitor._filled == 0 and fired == []
+    # Serving: a busy rank and an idle rank (0 tokens of its own, not a dummy
+    # forward) read the same group count, so both advance on the same step.
+    serving = SimpleNamespace(_eplb_dp_group_tokens=120)
+    forward(serving, _batch(0))
+    assert manager.armed and manager._real_forwards == 1
+
+
 def test_prefill_schedule_is_unchanged(monkeypatch):
     """Flag off, a prefill step still commits and advances as before; a
     decode step does neither."""
@@ -207,10 +242,22 @@ def test_prefill_schedule_is_unchanged(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "flag, replay, end", [("0", True, 40), ("0", False, None), ("1", True, None)]
+    "flag, decode_stats, replay, end",
+    [
+        ("0", "0", True, 40),
+        ("0", "0", False, None),
+        ("1", "1", True, None),
+        ("0", "1", True, 40),
+        # Without decode statistics the decoder layers would be placed on the
+        # prefill load they see only part of: the flag alone changes nothing.
+        ("1", "0", True, 40),
+    ],
 )
-def test_decoder_layers_flag_places_every_layer(monkeypatch, flag, replay, end):
+def test_decoder_layers_flag_places_every_layer(
+    monkeypatch, flag, decode_stats, replay, end
+):
     monkeypatch.setenv("ATOM_EPLB_DECODER_LAYERS", flag)
+    monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", decode_stats)
     model = SimpleNamespace(replay=replay, decoder_start=40)
     prop = v41_runtime.DeepseekV41RuntimeModel.eplb_layer_end
     assert prop.fget(model) == end

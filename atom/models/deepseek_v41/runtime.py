@@ -339,10 +339,13 @@ class DeepseekV41RuntimeModel(DeepseekV41MultimodalModel):
         """EPLB balances on prefill load, and under replay only the layers
         before the decoder run a prefill's every row: it places those.
 
-        ATOM_EPLB_DECODER_LAYERS=1 places every layer: a decode-only (P/D
-        decode) server balances on decode load (ATOM_EPLB_DECODE_STATS),
-        where every row runs every layer."""
-        if envs.ATOM_EPLB_DECODER_LAYERS:
+        ATOM_EPLB_DECODER_LAYERS=1 with ATOM_EPLB_DECODE_STATS=1 places every
+        layer: a decode-only (P/D decode) server balances on decode load,
+        where every row runs every layer. Without decode statistics the
+        decoder layers would be placed on prefill load, of which they see only
+        the tails (and a rank finishing no prompt, padding), so the flag
+        alone changes nothing."""
+        if envs.ATOM_EPLB_DECODER_LAYERS and envs.ATOM_EPLB_DECODE_STATS:
             return None
         return self.decoder_start if self.replay else None
 
@@ -403,7 +406,9 @@ class DeepseekV41RuntimeModel(DeepseekV41MultimodalModel):
         (`decoder_runs`): attention sees no request and writes no cache, so
         the rows only feed the collectives. EPLB places no decoder layer
         (`eplb_layer_end`), so their routing reaches no expert-load
-        statistics."""
+        statistics; with ATOM_EPLB_DECODER_LAYERS it does, but only under
+        ATOM_EPLB_DECODE_STATS, for a decode-only server that runs no replay
+        prefill."""
         forward = get_forward_context()
         metadata = forward.attn_metadata
         step, cache = metadata.step, metadata.cache

@@ -1356,10 +1356,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_EPLB_DECODE_ARM_FORWARDS": lambda: _int_env(
         "ATOM_EPLB_DECODE_ARM_FORWARDS", 0
     ),
-    # A model that places only some MoE layers (DeepSeek-V4.1 with decoder
-    # bounded replay places the layers before the decoder) places every layer:
-    # on decode load every row runs every layer. 0 (default) = the model's own
-    # choice.
+    # With ATOM_EPLB_DECODE_STATS: a model that places only some MoE layers
+    # (DeepSeek-V4.1 with decoder bounded replay places the layers before the
+    # decoder) places every layer: on decode load every row runs every layer.
+    # Ignored without decode statistics. 0 (default) = the model's own choice.
     "ATOM_EPLB_DECODER_LAYERS": lambda: _flag_env("ATOM_EPLB_DECODER_LAYERS", "0"),
     # --- Structured output ---
     # Hold tool calls to the declared schemas when the tool parser declares a
