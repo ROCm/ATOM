@@ -128,7 +128,7 @@ def fused_sparse_attn_v41_paged_2src(
 
 
 @mark_trace
-def fused_a8w4_prefill(
+def fused_a8w4_attention(
     query,
     pool,
     kv_indices_prefix,
