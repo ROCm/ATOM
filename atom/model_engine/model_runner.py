@@ -3206,6 +3206,12 @@ class ModelRunner:
         # Stash the DP-wide prefill OR for the EPLB prefill gate; reused free by
         # on_forward_pass_end when the DP group == the migration (EP) group.
         self._eplb_any_rank_has_prefill = forward_mode.sync.any_rank_has_prefill
+        # The step's real scheduled tokens over the DP group (0 for a rank with
+        # no request), from the same all_gather: identical on every rank. The
+        # decode-stats EPLB schedule (ATOM_EPLB_DECODE_STATS) counts these.
+        self._eplb_dp_group_tokens = int(
+            forward_mode.sync.scheduled_tokens_per_dp_rank.sum()
+        )
         token_group = self.h2d_groups["token_inputs"]
         spec_decode_indices = None
         temperatures, top_ks, top_ps, all_greedy, needs_independent_noise = (

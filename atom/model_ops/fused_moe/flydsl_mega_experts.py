@@ -12,7 +12,8 @@ MegaMoEV2 auto-selects its execution config from the runtime token count and
 ``max_tok_per_rank`` (MTPR): MTPR<=255 -> low-latency fixed-slot path,
 MTPR>=256 -> compact path (``FIXED_SLOT_MAX_MTPR``). MTPR must be a positive
 power of two. The configured ``max_num_tokens`` remains the fallback capacity.
-For native ATOM EP8 with 48 experts per rank, DP-unified forwards with at most 128
+For native ATOM EP8 with 48 experts per rank (plus EPLB redundant slots where
+AITER fuses that layout), DP-unified forwards with at most 128
 padded token rows can use a second, 128-token instance. Target verification
 and draft passes use their own token counts, including MTP and graph padding.
 MTPR also selects the p2p wire format, so the choice must use group-agreed
@@ -434,6 +435,65 @@ def _register_moe_forward_shared_mxfp8():
 _moe_forward_shared_mxfp8_op = _register_moe_forward_shared_mxfp8()
 
 
+@functools.cache
+def _redundant_layout_fused(
+    world: int,
+    model_dim: int,
+    inter_dim: int,
+    experts: int,
+    topk: int,
+    quant: str,
+    swiglu_limit: float,
+) -> bool:
+    """``mega_builds_fused_route`` for one layout, asked once: the decode
+    capacity check runs on every MegaMoE call."""
+    return mega_builds_fused_route(
+        world_size=world,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        experts=experts,
+        topk=topk,
+        quant=quant,
+        swiglu_limit=swiglu_limit,
+    )
+
+
+def _decode_capacity_layout(
+    layer,
+    *,
+    world: int,
+    model_dim: int,
+    inter_dim: int,
+    experts: int,
+    topk: int,
+    quant: str,
+    swiglu_limit: float,
+) -> bool:
+    """Whether the decode capacity may serve this layout: native EP8 with 48
+    routed experts a rank, or that layout widened by EPLB redundant slots
+    (384 + R physical experts) where AITER fuses it (ROCm/aiter#9148; an AITER
+    that does not answers False, which keeps the capacity off, as before).
+    Read from the layout alone, so every rank decides the same."""
+    if world != 8:
+        return False
+    if experts == world * 48:
+        return True
+    redundant = int(getattr(layer, "num_redundant_experts", 0) or 0)
+    return (
+        redundant > 0
+        and experts - redundant == world * 48
+        and _redundant_layout_fused(
+            world,
+            model_dim,
+            inter_dim,
+            experts,
+            topk,
+            quant,
+            float(swiglu_limit),
+        )
+    )
+
+
 def _max_tokens_hint(fc, *, pcp_merge: bool) -> int | None:
     """This step's max rows over the DP group, identical on every EP rank.
 
@@ -663,8 +723,16 @@ def run_mega_moe(
         # token rows. Some still report request counts for prefill.
         and not is_plugin_mode()
         and mtpr > _MEGA_DECODE_MTPR
-        and world == 8
-        and experts == world * 48
+        and _decode_capacity_layout(
+            layer,
+            world=world,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            experts=experts,
+            topk=topk,
+            quant=quant,
+            swiglu_limit=swiglu_limit,
+        )
         # The small-input route of the configured capacity serves these steps
         # with the kernel the decode capacity's own small-input route would.
         # It is built from the layout alone, so every rank decides the same.

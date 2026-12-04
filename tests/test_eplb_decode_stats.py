@@ -1,0 +1,290 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""EPLB on decode load (ATOM_EPLB_DECODE_STATS and its arm point), the
+DeepSeek-V4.1 knobs a decode-only server uses with it, and the MegaMoE decode
+capacity on an EPLB redundant layout.
+
+The modules are imported against the stand-in AITER, so Pre Checkin (no AITER)
+runs this file. Scheduling, window commits and layout decisions only; the
+rebalance itself is replaced by a recorder."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from aiter_stub import atom_under_stubs
+from torch import nn
+
+with atom_under_stubs() as load:
+    eplb = load("atom.model_ops.eplb")
+    v41_runtime = load("atom.models.deepseek_v41.runtime")
+    v41_dspark = load("atom.models.deepseek_v41.dspark")
+    mega = load("atom.model_ops.fused_moe.flydsl_mega_experts")
+
+ENVS = (
+    "ATOM_EPLB_DECODE_STATS",
+    "ATOM_EPLB_DECODE_ARM_TOKENS",
+    "ATOM_EPLB_DECODE_ARM_FORWARDS",
+    "ATOM_EPLB_DECODER_LAYERS",
+    "ATOM_EPLB_MAX_REBALANCES",
+)
+
+
+@pytest.fixture(autouse=True)
+def _env(monkeypatch):
+    monkeypatch.setattr(eplb, "get_tp_group", lambda: SimpleNamespace(world_size=1))
+    for name in ENVS:
+        monkeypatch.delenv(name, raising=False)
+
+
+def _setup(interval=8, window=4, *, dp_is_migration_group=True):
+    """A monitor over one layer of two physical experts, and its manager with
+    the rebalance replaced by a recorder of the load window it would plan on."""
+    monitor = eplb.ExpertLoadMonitor(enabled=True, window_size=window)
+    monitor.initialize(num_layers=1, num_physical=2, device=torch.device("cpu"))
+    manager = eplb.EPLBManager(
+        enabled=True,
+        monitor=monitor,
+        rebalance_interval=interval,
+        rebalance_min_balancedness=2.0,  # the gate always passes
+        rebalance_balancedness_agg="min",
+    )
+    manager.live_metadata = SimpleNamespace(ep_size=2)
+    manager._dp_is_migration_group = dp_is_migration_group
+    fired = []
+
+    def _rebalance():
+        fired.append(manager.monitor.dump_global_physical_load().clone())
+        return
+        yield  # pragma: no cover - makes this a generator
+
+    manager._execute_runtime_rebalance = _rebalance
+    return monitor, manager, fired
+
+
+def _step(monitor, manager, group_tokens, counts=(3, 1), *, prefill=False):
+    """One forward: this rank routes ``counts`` tokens to the two experts when
+    the DP group ran real tokens, then the wrapper's two calls."""
+    monitor.on_forward_start()
+    if group_tokens:
+        ids = [e for e, n in enumerate(counts) for _ in range(n)]
+        monitor.record(
+            layer_id=0,
+            topk_physical=torch.tensor(ids, dtype=torch.int32).view(-1, 1),
+            num_physical=2,
+        )
+    monitor.on_forward_end(
+        is_dummy_run=False, is_pure_prefill=prefill, has_tokens=group_tokens > 0
+    )
+    manager.on_forward_pass_end(prefill, prefill, dp_group_tokens=group_tokens)
+
+
+def test_default_ignores_decode_load_and_decode_steps():
+    monitor, manager, fired = _setup()
+    assert not monitor.count_all_steps and not manager.decode_stats
+    for _ in range(100):
+        _step(monitor, manager, 10)
+    assert monitor._filled == 0 and fired == [] and manager.rebalance_count == 0
+
+
+def test_decode_load_learns_once_and_freezes(monkeypatch):
+    monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
+    monkeypatch.setenv("ATOM_EPLB_MAX_REBALANCES", "1")
+    monitor, manager, fired = _setup(interval=8, window=4)
+    assert manager.armed  # no arm point: the schedule starts at once
+    # interval // 4 = 2 warm real-token forwards, the third plans.
+    _step(monitor, manager, 10)
+    _step(monitor, manager, 10)
+    assert fired == []
+    _step(monitor, manager, 10)
+    assert [t.tolist() for t in fired] == [[[9, 3]]]
+    assert manager.rebalancing_stopped
+    for _ in range(50):
+        _step(monitor, manager, 10)
+    assert len(fired) == 1
+
+
+def test_forwards_without_real_tokens_neither_commit_nor_advance(monkeypatch):
+    monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
+    monitor, manager, fired = _setup(interval=8)
+    for _ in range(1000):  # KV receive / idle DP dummies: no real rows
+        _step(monitor, manager, 0)
+    assert monitor._filled == 0 and manager._real_forwards == 0 and fired == []
+
+
+def test_dummy_runs_do_not_commit(monkeypatch):
+    monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
+    monitor, _, _ = _setup()
+    monitor.on_forward_start()
+    monitor.record(
+        layer_id=0,
+        topk_physical=torch.tensor([[0], [0]], dtype=torch.int32),
+        num_physical=2,
+    )
+    monitor.on_forward_end(is_dummy_run=True, is_pure_prefill=False, has_tokens=True)
+    assert monitor._filled == 0
+
+
+def test_arm_tokens_hold_the_schedule_then_drop_the_window(monkeypatch):
+    monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
+    monkeypatch.setenv("ATOM_EPLB_MAX_REBALANCES", "1")
+    monkeypatch.setenv("ATOM_EPLB_DECODE_ARM_TOKENS", "100")
+    monitor, manager, fired = _setup(interval=8, window=4)
+    for _ in range(9):  # 90 group tokens of warm-up load on expert 1
+        _step(monitor, manager, 10, counts=(0, 5))
+    assert not manager.armed and fired == []
+    _step(monitor, manager, 10, counts=(0, 5))  # 100: arms, drops the window
+    assert manager.armed and monitor._filled == 0 and fired == []
+    for _ in range(20):  # forwards with no real rows do not advance
+        _step(monitor, manager, 0)
+    _step(monitor, manager, 10, counts=(3, 0))
+    _step(monitor, manager, 10, counts=(3, 0))
+    assert fired == []
+    _step(monitor, manager, 10, counts=(3, 0))
+    # Only post-arm load: none of the warm-up traffic on expert 1.
+    assert [t.tolist() for t in fired] == [[[9, 0]]]
+    assert manager.rebalancing_stopped
+
+
+def test_arm_forwards_arm_first_when_tokens_are_few(monkeypatch):
+    monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
+    monkeypatch.setenv("ATOM_EPLB_DECODE_ARM_TOKENS", "1000000")
+    monkeypatch.setenv("ATOM_EPLB_DECODE_ARM_FORWARDS", "5")
+    monitor, manager, _ = _setup()
+    for _ in range(4):
+        _step(monitor, manager, 1)
+        _step(monitor, manager, 0)
+    assert not manager.armed
+    _step(monitor, manager, 1)  # the 5th real-token forward
+    assert manager.armed
+
+
+def test_arm_needs_decode_stats(monkeypatch):
+    monkeypatch.setenv("ATOM_EPLB_DECODE_ARM_TOKENS", "100")
+    _, manager, _ = _setup()
+    assert manager.armed and not manager.decode_stats
+
+
+def test_decode_steps_issue_no_collective(monkeypatch):
+    monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
+    monitor, manager, fired = _setup(interval=4)
+
+    def _collective(*args, **kwargs):  # pragma: no cover - must not run
+        raise AssertionError("a collective ran on a decode step")
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", _collective)
+    for _ in range(2):
+        _step(monitor, manager, 10)
+    assert len(fired) == 1
+
+
+@pytest.mark.parametrize(
+    "group_tokens, dp_is_migration_group", [(None, True), (10, False)]
+)
+def test_decode_stats_without_a_group_uniform_count_fails_loud(
+    monkeypatch, group_tokens, dp_is_migration_group
+):
+    monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
+    _, manager, _ = _setup(dp_is_migration_group=dp_is_migration_group)
+    with pytest.raises(RuntimeError, match="ATOM_EPLB_DECODE_STATS"):
+        manager.on_forward_pass_end(False, False, dp_group_tokens=group_tokens)
+
+
+def test_prefill_schedule_is_unchanged(monkeypatch):
+    """Flag off, a prefill step still commits and advances as before; a
+    decode step does neither."""
+    monitor, manager, fired = _setup(interval=4, window=4)
+    _step(monitor, manager, 10, prefill=False)
+    assert monitor._filled == 0
+    _step(monitor, manager, 10, prefill=True)
+    assert monitor._filled == 1 and fired == []
+    _step(monitor, manager, 10, prefill=True)
+    assert len(fired) == 1
+
+
+# ------------------------------------------------- DeepSeek-V4.1 decode knobs
+
+
+@pytest.mark.parametrize(
+    "flag, replay, end", [("0", True, 40), ("0", False, None), ("1", True, None)]
+)
+def test_decoder_layers_flag_places_every_layer(monkeypatch, flag, replay, end):
+    monkeypatch.setenv("ATOM_EPLB_DECODER_LAYERS", flag)
+    model = SimpleNamespace(replay=replay, decoder_start=40)
+    prop = v41_runtime.DeepseekV41RuntimeModel.eplb_layer_end
+    assert prop.fget(model) == end
+
+
+def test_dspark_draft_layers_get_no_eplb_slots(monkeypatch):
+    """EPLB never places a draft layer, so its MoE must not take redundant
+    slots (they would widen its layout off MegaMoE's fused routes)."""
+    seen = {}
+
+    def _block_init(self, config, spec, prefix="", **kwargs):
+        nn.Module.__init__(self)
+        seen.update(kwargs)
+
+    monkeypatch.setattr(v41_dspark.Block, "__init__", _block_init)
+    config = SimpleNamespace(num_nextn_predict_layers=3)
+    v41_dspark.DraftBlock(config, SimpleNamespace(), 1, moe_quant_config=None)
+    assert seen["enable_eplb"] is False
+
+
+# --------------------------------------- MegaMoE decode capacity, EPLB layout
+
+
+@pytest.fixture
+def fused(monkeypatch):
+    """AITER's fused-route answer for ``layouts``, recording each layout
+    asked about."""
+    state = SimpleNamespace(asked=[], layouts=set())
+
+    def _fused_route(**kwargs):
+        state.asked.append(kwargs["experts"])
+        return kwargs["experts"] in state.layouts
+
+    mega._redundant_layout_fused.cache_clear()
+    monkeypatch.setattr(mega, "mega_builds_fused_route", _fused_route)
+    yield state
+    mega._redundant_layout_fused.cache_clear()
+
+
+def _layout(layer, experts, world=8):
+    return mega._decode_capacity_layout(
+        layer,
+        world=world,
+        model_dim=4096,
+        inter_dim=2048,
+        experts=experts,
+        topk=6,
+        quant="a8w4",
+        swiglu_limit=0.0,
+    )
+
+
+def test_decode_capacity_serves_a_fused_redundant_layout(fused):
+    fused.layouts = {392}
+    layer = SimpleNamespace(num_redundant_experts=8)
+    assert _layout(layer, 392)
+    assert _layout(layer, 392)
+    assert fused.asked == [392]  # asked once per layout, not once per call
+
+
+def test_decode_capacity_stays_off_where_aiter_does_not_fuse(fused):
+    assert not _layout(SimpleNamespace(num_redundant_experts=8), 392)
+
+
+@pytest.mark.parametrize(
+    "redundant, experts, world",
+    [(0, 392, 8), (8, 400, 8), (0, 256, 8), (4, 196, 4)],
+)
+def test_decode_capacity_other_layouts_unchanged(fused, redundant, experts, world):
+    fused.layouts = {experts}
+    layer = SimpleNamespace(num_redundant_experts=redundant)
+    assert not _layout(layer, experts, world)
+
+
+def test_decode_capacity_native_layout_needs_no_query(fused):
+    assert _layout(SimpleNamespace(num_redundant_experts=0), 384)
+    assert fused.asked == []

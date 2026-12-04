@@ -1386,6 +1386,9 @@ class ExpertLoadMonitor:
         self._logged_first_record: bool = False
         self._logged_logical_without_metadata: bool = False
         self._load_group: Any | None = None
+        # ATOM_EPLB_DECODE_STATS: commit every real pass that ran tokens,
+        # decode included, not only pure-prefill ones.
+        self.count_all_steps: bool = bool(envs.ATOM_EPLB_DECODE_STATS)
 
     def set_load_group(self, group: Any) -> None:
         self._load_group = group
@@ -1513,24 +1516,39 @@ class ExpertLoadMonitor:
                 tuple(topk_physical.shape),
             )
 
-    def on_forward_end(self, is_dummy_run: bool, is_pure_prefill: bool = True) -> None:
+    def on_forward_end(
+        self,
+        is_dummy_run: bool,
+        is_pure_prefill: bool = True,
+        has_tokens: bool = True,
+    ) -> None:
         # Commit this pass's load to the sliding window ONLY on a real
         # (non-dummy) pure-prefill forward -- EPLB balances on prefill load
         # only, so decode / DP-mixed / dummy passes are dropped here. Committing
         # is a purely local op, so gating it per-rank never desyncs the
         # (step-driven, collective) rebalance -- lockstep is enforced separately
         # by on_forward_pass_end, which advances on a group-uniform prefill flag.
+        # With count_all_steps (ATOM_EPLB_DECODE_STATS) every real pass that
+        # ran tokens commits, decode included; a rank with no request (its pad
+        # rows routed to -1) would only dilute the window.
         if (
             not self.enabled
             or is_dummy_run
-            or not is_pure_prefill
             or self._cur_pass_count is None
             or self._expert_load_window is None
         ):
             return
+        if not (is_pure_prefill or (self.count_all_steps and has_tokens)):
+            return
         self._expert_load_window[self._slot].copy_(self._cur_pass_count)
         self._slot = (self._slot + 1) % self.window_size
         self._filled = min(self._filled + 1, self.window_size)
+
+    def reset_window(self) -> None:
+        """Forget every committed pass: the next rebalance plans on the load
+        committed from here on only (the window is read up to ``_filled``)."""
+        self._slot = 0
+        self._filled = 0
 
     def dump_global_physical_load(self) -> torch.Tensor | None:
         if self._expert_load_window is None or self._cur_pass_count is None:
@@ -1666,6 +1684,10 @@ def collect_ep_moe_layers(model: Any) -> dict[int, Any]:
     return layers
 
 
+# An arm threshold that is off: never reached.
+_NEVER_ARMS = 1 << 62
+
+
 class EPLBManager:
     """Module-B scheduler/trigger manager.
 
@@ -1701,6 +1723,24 @@ class EPLBManager:
         ), "eplb_rebalance_balancedness_agg must be one of {'min','mean'}"
         # 0 = rebalance for the life of the process.
         self.max_rebalances = max(0, envs.ATOM_EPLB_MAX_REBALANCES)
+        # ATOM_EPLB_DECODE_STATS: the schedule advances once per forward in
+        # which the DP group ran real tokens (decode included) instead of once
+        # per prefill step, so a P/D decode instance, which never prefills,
+        # rebalances too. The count comes from the step's DP all_gather, the
+        # same on every rank, so no collective is added. ARM_TOKENS /
+        # ARM_FORWARDS hold the schedule until that much real load has run
+        # (the first threshold reached arms), then drop the window and start:
+        # warm-up and the load ramp do not reach the learned placement.
+        self.decode_stats = bool(envs.ATOM_EPLB_DECODE_STATS)
+        arm_tokens = max(0, envs.ATOM_EPLB_DECODE_ARM_TOKENS)
+        arm_forwards = max(0, envs.ATOM_EPLB_DECODE_ARM_FORWARDS)
+        if not self.decode_stats:
+            arm_tokens = arm_forwards = 0
+        self._armed = arm_tokens == 0 and arm_forwards == 0
+        self.decode_arm_tokens = arm_tokens or _NEVER_ARMS
+        self.decode_arm_forwards = arm_forwards or _NEVER_ARMS
+        self._real_forwards = 0
+        self._group_tokens_seen = 0
         self._rebalancing_stopped = False
         self._gen = self._entrypoint()
         self._rebalance_count = 0
@@ -2229,15 +2269,24 @@ class EPLBManager:
     def rebalancing_stopped(self) -> bool:
         return self._rebalancing_stopped
 
+    @property
+    def armed(self) -> bool:
+        return self._armed
+
     def on_forward_pass_end(
         self,
         local_has_prefill: bool,
         dp_any_has_prefill: bool | None = None,
+        dp_group_tokens: int | None = None,
     ) -> None:
         # Once stopped there is nothing left to schedule, so skip the per-step
         # has-prefill reduction too. The stop latches on the same step on every
         # rank (rebalance counts move in lockstep), so all ranks skip it together.
         if not self.enabled or self._rebalancing_stopped:
+            return
+
+        if self.decode_stats:
+            self._decode_step(dp_group_tokens)
             return
 
         # Resolve a migration-group-uniform has-prefill flag.
@@ -2260,6 +2309,46 @@ class EPLBManager:
             # Pure-decode step across the migration group: do not advance.
             return
         next(self._gen)
+
+    def _decode_step(self, dp_group_tokens: int | None) -> None:
+        """One forward of the decode-stats schedule (ATOM_EPLB_DECODE_STATS).
+
+        ``dp_group_tokens``: the step's real scheduled tokens summed over the
+        DP group, from the step's DP all_gather -- the same number on every
+        rank, so arming and every advance happen on the same step everywhere.
+        It spans the migration group only when the DP group is that group."""
+        if dp_group_tokens is None or not self._dp_is_migration_group:
+            raise RuntimeError(
+                "ATOM_EPLB_DECODE_STATS needs the DP group to be the EPLB "
+                "migration group and the step's DP token count "
+                f"(dp_is_migration_group={self._dp_is_migration_group}, "
+                f"dp_group_tokens={dp_group_tokens})"
+            )
+        tokens = int(dp_group_tokens)
+        if tokens <= 0:
+            # No real rows anywhere in the group (KV receive, idle DP dummies):
+            # not a step of the schedule.
+            return
+        self._real_forwards += 1
+        if self._armed:
+            next(self._gen)
+            return
+        self._group_tokens_seen += tokens
+        if (
+            self._group_tokens_seen < self.decode_arm_tokens
+            and self._real_forwards < self.decode_arm_forwards
+        ):
+            return
+        self._armed = True
+        self.monitor.reset_window()
+        logger.info(
+            "EPLB armed by real decode load: %d group tokens over %d real-token "
+            "forwards; load window reset, first rebalance after %d real-token "
+            "forwards",
+            self._group_tokens_seen,
+            self._real_forwards,
+            max(1, self.rebalance_interval // 4),
+        )
 
     def add_commit_listener(self, listener: Callable[[int], None]) -> None:
         """``listener(layer_id)`` after each layer's placement commits, on the
@@ -2701,14 +2790,21 @@ def with_eplb_forward_monitor(fn):
                 getattr(batch, "total_tokens_num_prefill", 0) > 0
                 and getattr(batch, "total_tokens_num_decode", 0) == 0
             )
-            # Recording gate commits clean load on pure-prefill only (local op).
-            monitor.on_forward_end(is_dummy_run, is_pure_prefill)
+            # Recording gate commits clean load on pure-prefill only (local op);
+            # with ATOM_EPLB_DECODE_STATS on every pass that ran tokens.
+            has_tokens = getattr(batch, "total_tokens_num", 0) > 0
+            monitor.on_forward_end(is_dummy_run, is_pure_prefill, has_tokens)
             # Step gate advances on prefill ACTIVITY (has-prefill), reduced to a
             # group-uniform flag. Coincides with the pure-prefill commit above
             # under the no-mixed-batch invariant (see on_forward_pass_end).
+            # With ATOM_EPLB_DECODE_STATS on the DP group's real tokens instead.
             local_has_prefill = getattr(batch, "total_tokens_num_prefill", 0) > 0
             dp_any_has_prefill = getattr(self, "_eplb_any_rank_has_prefill", None)
-            manager.on_forward_pass_end(local_has_prefill, dp_any_has_prefill)
+            manager.on_forward_pass_end(
+                local_has_prefill,
+                dp_any_has_prefill,
+                dp_group_tokens=getattr(self, "_eplb_dp_group_tokens", None),
+            )
 
     return wrapper
 

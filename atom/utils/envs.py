@@ -1340,6 +1340,27 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # keep that expert placement for the rest of the process. Rebalances the
     # balancedness gate skips do not count. 0 (default) = no limit.
     "ATOM_EPLB_MAX_REBALANCES": lambda: _int_env("ATOM_EPLB_MAX_REBALANCES", 0),
+    # Learn the EPLB placement from decode load too: every real forward that
+    # ran tokens commits its expert load, and the schedule advances once per
+    # forward in which the DP group ran real tokens. A P/D decode instance
+    # never prefills, so without this it never rebalances. Needs the DP group
+    # to be the EPLB migration group (DP attention + EP). 0 (default) =
+    # prefill-only statistics.
+    "ATOM_EPLB_DECODE_STATS": lambda: _flag_env("ATOM_EPLB_DECODE_STATS", "0"),
+    # With ATOM_EPLB_DECODE_STATS: hold the schedule until the DP group has run
+    # this many real scheduled tokens, then drop the load window and start.
+    # 0 (default) = start at once.
+    "ATOM_EPLB_DECODE_ARM_TOKENS": lambda: _int_env("ATOM_EPLB_DECODE_ARM_TOKENS", 0),
+    # The same start point in forwards that ran real tokens; with both set the
+    # first one reached starts the schedule. 0 (default) = off.
+    "ATOM_EPLB_DECODE_ARM_FORWARDS": lambda: _int_env(
+        "ATOM_EPLB_DECODE_ARM_FORWARDS", 0
+    ),
+    # A model that places only some MoE layers (DeepSeek-V4.1 with decoder
+    # bounded replay places the layers before the decoder) places every layer:
+    # on decode load every row runs every layer. 0 (default) = the model's own
+    # choice.
+    "ATOM_EPLB_DECODER_LAYERS": lambda: _flag_env("ATOM_EPLB_DECODER_LAYERS", "0"),
     # --- Structured output ---
     # Hold tool calls to the declared schemas when the tool parser declares a
     # grammar for them (Kimi-K3) and the structured-output backend is available.
