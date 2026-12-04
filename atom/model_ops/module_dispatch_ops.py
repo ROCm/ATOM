@@ -23,6 +23,7 @@ Currently registered:
   - torch.ops.aiter.maybe_dual_stream_split_forward — K3 MoE (routed/shared unsummed)
   - torch.ops.aiter.indexer_score_topk         — V4 sparse indexer
   - torch.ops.aiter.tp_mega_moe_forward       — TP MegaMoE MoE block
+  - torch.ops.aiter.tp_mega_next_norm         — the input norm after that block
 
 and, taking no `layer_name`, the TBO-aware TP collectives that
 `communication_op` routes pure TP + TBO through:
@@ -274,6 +275,39 @@ tp_mega_moe_forward_op = direct_register_custom_op(
     mutates_args=(),
     fake_impl=lambda hidden_states, layer_name: torch.empty_like(hidden_states),
     tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+# The input norm of the layer after a TP MegaMoE block that may hand over a
+# TP-partial output (its decode-size steps, `MiniMaxM3MoE.tp_small_rows`):
+# whether this step's rows are all-reduced is known only here, at run time,
+# with the real row count (the row count is symbolic in compiled code).
+#
+# Caller contract (the MoE block looked up by `layer_name`):
+#   `tp_mega_next_norm(hidden_states, residual) -> (normed, residual)`
+
+
+def tp_mega_next_norm(
+    hidden_states: torch.Tensor, residual: torch.Tensor, layer_name: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    context = get_current_atom_config().compilation_config.static_forward_context
+    block = context.get(layer_name)
+    if block is None:
+        raise RuntimeError(
+            f"tp_mega_next_norm: no MoE block registered as {layer_name!r} in "
+            f"static_forward_context ({len(context)} entries)"
+        )
+    return block.tp_mega_next_norm(hidden_states, residual)
+
+
+tp_mega_next_norm_op = direct_register_custom_op(
+    op_name="tp_mega_next_norm",
+    op_func=tp_mega_next_norm,
+    mutates_args=(),
+    fake_impl=lambda hidden_states, residual, layer_name: (
+        torch.empty_like(hidden_states),
+        torch.empty_like(residual),
+    ),
 )
 
 

@@ -1335,6 +1335,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4": lambda: (
         os.getenv("ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4", "0") == "1"
     ),
+    # MiniMax-M3 `--moe-backend mega` on pure TP: decode-size steps (8-128
+    # rows) run aiter's decode MoE chain (`moe_route_quant` +
+    # `fused_moe(shared_folded=True)`), TP-partial, all-reduced by the next
+    # layer's fused AR + RMSNorm, instead of the MegaMoE kernel. "0": MegaMoE
+    # on every step. No effect on an aiter without the chain.
+    "ATOM_M3_TP_SMALL_MOE": lambda: os.getenv("ATOM_M3_TP_SMALL_MOE", "1") == "1",
     # Gate/Up interleave mode for MoE weight preshuffle and kernel gate_mode.
     # "0" (default) = SEPARATED layout; "1" = INTERLEAVE layout. Always
     # INTERLEAVE on gfx1250: aiter's gfx1250 fused_moe takes no other layout.
