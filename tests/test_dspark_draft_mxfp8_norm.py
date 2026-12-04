@@ -307,7 +307,7 @@ def test_shards_that_one_gemm_cannot_serve_do_not_concatenate(m, kw):
         (4, "gfx950", True, True),  # pull MXFP8 at TP4
         (4, "gfx950", False, False),  # an aiter without it
         (2, "gfx950", True, False),  # the pull schedule is TP4 only
-        (4, "gfx1250", False, True),  # aiter's gfx1250 fused MXFP8 op
+        (4, "gfx1250", True, False),  # not measured there
         (4, "gfx942", True, False),
         (1, "gfx950", True, False),  # nothing to reduce
     ],

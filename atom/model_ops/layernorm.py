@@ -862,7 +862,7 @@ class GemmaRMSNorm(nn.Module):
             )
         # A folded all-reduce with an MXFP8 output takes aiter's AR + Gemma
         # RMSNorm + MXFP8 op (`fused_allreduce_gemma_rms_norm_quant`); a caller
-        # checks `fused_allreduce_gemma_rms_norm_mxfp8_supported` first.
+        # checks `fused_allreduce_gemma_rms_norm_mxfp8_served` first.
         if self.fused_allreduce and self.mxfp8_quant and not fused_ar_mxfp8_served():
             raise ValueError(
                 "GemmaRMSNorm(fused_allreduce=True, mxfp8_out=True) needs aiter's "
@@ -1262,14 +1262,14 @@ def _aiter_pull_mxfp8() -> bool:
 
 
 def fused_ar_mxfp8_served() -> bool:
-    """Whether aiter's AR + Gemma RMSNorm + MXFP8 op serves this process: on
-    gfx1250, and on gfx950 at TP4 where its pull AR + Gemma RMSNorm writes the
-    MXFP8 output in the same launch (`_aiter_pull_mxfp8`; inside a registered
-    graph capture, else the op is the AR + RMSNorm and then aiter's
-    ``per_1x32_mx_quant_hip``, the same E4M3 / row-major E8M0 bytes)."""
-    arch = get_gfx_runtime()
-    return arch == "gfx1250" or (
-        arch == "gfx950"
+    """Whether aiter's AR + Gemma RMSNorm + MXFP8 op serves a folded norm here:
+    gfx950 at TP4, where its pull AR + Gemma RMSNorm writes the MXFP8 output in
+    the same launch (`_aiter_pull_mxfp8`; inside a registered graph capture,
+    else the op is the AR + RMSNorm and then aiter's ``per_1x32_mx_quant_hip``,
+    the same E4M3 / row-major E8M0 bytes). The configuration it was measured
+    on; gfx1250's fused op is not served to these callers until it is."""
+    return (
+        get_gfx_runtime() == "gfx950"
         and get_tensor_model_parallel_world_size() == 4
         and _aiter_pull_mxfp8()
     )
