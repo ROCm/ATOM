@@ -2574,12 +2574,12 @@ class MLAAttention(nn.Module):
         ``_DCP_AG_PREFETCH_MIN_NEW_TOKENS`` new tokens (``max_seqlen_q`` is the
         same on every rank).
         """
-        from atom.model_ops.dcp_ops import dcp_all_gather_ready
-
         if (
             getattr(chunk_meta, "is_dcp", False)
             and attn_metadata.max_seqlen_q >= _DCP_AG_PREFETCH_MIN_NEW_TOKENS
         ):
+            from atom.model_ops.dcp_ops import dcp_all_gather_ready
+
             return dcp_all_gather_ready(self.dcp_group)
         return None
 
@@ -2596,13 +2596,13 @@ class MLAAttention(nn.Module):
         then run in place) when ``ready`` is None, i.e. overlap is off; chunks
         with no local tokens are skipped on every rank.
         """
+        if ready is None:
+            return {}
         from atom.model_ops.dcp_ops import (
             DcpAllGatherHandle,
             dcp_gather_compressed_kv,
         )
 
-        if ready is None:
-            return {}
         return {
             c: DcpAllGatherHandle(
                 self.dcp_group,

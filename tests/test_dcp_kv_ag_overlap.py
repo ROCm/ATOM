@@ -325,3 +325,37 @@ def test_chunked_attention_threads_gathers_into_the_context_loop(prefetched):
         expected.append(("start", "cache", "ready"))
     expected += [("next", "ready"), ("context", pre if prefetched else own)]
     assert log == expected
+
+
+def test_split_tail_takes_the_prefetched_gathers(started, monkeypatch):
+    """A token-graph split tail (`_prefill_attend`) joins the gathers its
+    predecessor prefetched, as the eager path does, so none is left unjoined."""
+    _prefetch_setup(monkeypatch, [4, 8])
+    meta = _meta([4, 2])
+    meta.slot_mapping = None
+    meta.max_seqlen_q = mla._DCP_AG_PREFETCH_MIN_NEW_TOKENS
+    kv = {f"layer_{n}": SimpleNamespace(k_cache=torch.empty(0)) for n in (4, 8)}
+    monkeypatch.setattr(
+        mla,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            kv_cache_data=kv,
+            attn_metadata=meta,
+            context=SimpleNamespace(is_dummy_run=False),
+        ),
+    )
+    _layer(4)._dcp_prefetch_next(meta, meta.mla_chunk_meta, object())
+    passed = {}
+    l8 = _layer(8)
+    l8.num_heads, l8.v_head_dim = 1, 1
+    l8._dcp_prefetch_ready = lambda m, c: "ready"
+    l8._chunked_prefill_attention = lambda *a, **k: passed.update(k) or torch.zeros(
+        2, 1, 1
+    )
+    out = mla.MLAAttention._prefill_attend(
+        l8, "q", "k", "v", None, None, None, None, None, None
+    )
+    assert out.shape == (2, 1, 1)
+    assert sorted(passed["ctx_gathers"]) == [0, 1]
+    assert passed["gather_ready"] == "ready"
+    assert mla.MLAAttention._dcp_prefetched is None
