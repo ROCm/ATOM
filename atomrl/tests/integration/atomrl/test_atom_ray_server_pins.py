@@ -86,7 +86,7 @@ def test_the_shared_gate_reads_both_ways_of_asking_for_torch_compile() -> None:
 def _run_dapo_atom_branch() -> str:
     # The `if MODE = atomfp8|atombf16` block, up to the `fi` that closes it.
     text = (
-        Path(__file__).resolve().parents[2] / "examples/DAPO/run_dapo.sh"
+        Path(__file__).resolve().parents[3] / "examples/DAPO/run_dapo.sh"
     ).read_text(encoding="utf-8")
     start = text.index('if [ "$MODE" = "atomfp8" ]')
     return text[start : text.index("\nfi\n", start)]
