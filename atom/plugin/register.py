@@ -288,12 +288,9 @@ def _patch_sglang_dsv4_spec_cuda_graph() -> None:
     """
 
     try:
-        try:
-            from sglang.srt.model_executor.runner import (
-                DecodeCudaGraphRunner as CudaGraphRunner,
-            )
-        except ImportError:
-            from sglang.srt.model_executor.cuda_graph_runner import CudaGraphRunner
+        from sglang.srt.model_executor.runner import (
+            DecodeCudaGraphRunner as CudaGraphRunner,
+        )
         from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
             EAGLEDraftCudaGraphRunner,
         )

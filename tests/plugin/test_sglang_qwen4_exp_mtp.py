@@ -364,15 +364,15 @@ def test_draft_rewrite_rejects_unsupported_native_layout(layers, types):
 
 def test_qwen4_exp_identity_arms_flash_workarounds_without_is_qwen_qsa():
     """#2427 returns before the is_qwen_qsa hook, so prepare_model arms this."""
-    rocm_patch._qwen4_exp_hip = False
+    rocm_patch._qwen4_exp_loaded = False
     note_qwen4_exp_from_identity("DeepseekV4ForCausalLM", "deepseek_v4")
-    assert rocm_patch._qwen4_exp_hip is False
+    assert rocm_patch._qwen4_exp_loaded is False
     note_qwen4_exp_from_identity("Qwen4ExpForConditionalGeneration")
-    assert rocm_patch._qwen4_exp_hip is True
-    rocm_patch._qwen4_exp_hip = False
+    assert rocm_patch._qwen4_exp_loaded is True
+    rocm_patch._qwen4_exp_loaded = False
     note_qwen4_exp_from_identity("", "qwen4_exp")
-    assert rocm_patch._qwen4_exp_hip is True
-    rocm_patch._qwen4_exp_hip = False
+    assert rocm_patch._qwen4_exp_loaded is True
+    rocm_patch._qwen4_exp_loaded = False
 
 
 def test_qwen4_gfx950_bf16_hipblaslt_falls_back_to_torch():
@@ -411,7 +411,7 @@ def test_qwen4_gfx950_bf16_bypass_reads_the_gpu_arch_once(monkeypatch):
     monkeypatch.setattr(torch.version, "hip", "7.2", raising=False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_properties", device_properties)
-    monkeypatch.setattr(rocm_patch, "_qwen4_exp_hip", True)
+    monkeypatch.setattr(rocm_patch, "_qwen4_exp_loaded", True)
     rocm_patch._live_gfx.cache_clear()
     try:
         rocm_patch._install_gfx950_bf16_hipblaslt_bypass()
@@ -426,12 +426,12 @@ def test_qwen4_gfx950_bf16_bypass_reads_the_gpu_arch_once(monkeypatch):
         assert tuned["libtype"] == "hipblaslt"
 
         # Other models keep their hipBLASLt rows; no further device query.
-        monkeypatch.setattr(rocm_patch, "_qwen4_exp_hip", False)
+        monkeypatch.setattr(rocm_patch, "_qwen4_exp_loaded", False)
         assert lookup(M=1056, N=324, K=10240) is tuned
         assert queries == [0]
 
         # A gfx942 process (fresh cache) keeps the row.
-        monkeypatch.setattr(rocm_patch, "_qwen4_exp_hip", True)
+        monkeypatch.setattr(rocm_patch, "_qwen4_exp_loaded", True)
         arch["name"] = "gfx942:sramecc+:xnack-"
         rocm_patch._live_gfx.cache_clear()
         assert lookup(M=1056, N=324, K=10240) is tuned

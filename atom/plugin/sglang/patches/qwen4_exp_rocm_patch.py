@@ -18,15 +18,15 @@ logger = logging.getLogger("atom")
 
 # Set when this process loads Qwen4Exp. The hipBLASLt bypass reads it per call
 # so a non-Flash server keeps its tuned rows.
-_qwen4_exp_hip = False
+_qwen4_exp_loaded = False
 
 
 def note_qwen4_exp_loaded() -> None:
     """Mark this process as serving Qwen4Exp."""
-    global _qwen4_exp_hip
-    if _qwen4_exp_hip:
+    global _qwen4_exp_loaded
+    if _qwen4_exp_loaded:
         return
-    _qwen4_exp_hip = True
+    _qwen4_exp_loaded = True
     logger.info("Qwen4Exp loaded; Flash-only ROCm workarounds are active")
 
 
@@ -92,7 +92,7 @@ def _install_gfx950_bf16_hipblaslt_bypass() -> None:
     def get_GEMM_A16W16_config(*args, **kwargs):
         config = original(*args, **kwargs)
         replaced = bf16_config_avoiding_gfx950_hipblaslt(
-            config, qwen4=_qwen4_exp_hip, gfx=_live_gfx()
+            config, qwen4=_qwen4_exp_loaded, gfx=_live_gfx()
         )
         if replaced is not config and not getattr(
             tuned_gemm, "_atom_qwen4_gfx950_hipblaslt_logged", False

@@ -9,8 +9,10 @@ SIGSEGVs, including the xgrammar vocab-mask apply used by
 
 Replace that binding with a Torch GPU ``masked_fill_`` only when the
 current device arch is absent from ``common_ops*.so``. A gfx950 device
-keeps the native kernel. Other ``sgl_kernel`` ops (for example MTP
-``verify_tree_greedy``) have the same image gap and are not covered here.
+keeps the native kernel. MTP tree build / ``verify_tree_greedy`` on HIP
+no longer share that gap: since SGLang 0.5.22 they go through the JIT
+module ``sglang.kernels.ops.speculative.tree``. This patch covers only
+the xgrammar bitmask apply.
 
 TODO: remove this patch once the image ships a gfx942 ``sgl_kernel``.
 
