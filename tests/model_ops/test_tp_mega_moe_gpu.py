@@ -48,8 +48,9 @@ def _skip_reason():
 
     if torch.cuda.device_count() < 4:
         return "needs 4 GPUs"
-    if "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName:
-        return "needs gfx950"
+    arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
+    if torch.version.hip is None or "gfx950" not in arch:
+        return "needs gfx950 (ROCm)"
     return None
 
 

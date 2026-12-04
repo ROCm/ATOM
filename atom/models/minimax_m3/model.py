@@ -160,6 +160,17 @@ def _is_moe_layer(config: PretrainedConfig, layer_id: int) -> bool:
     return moe_layer_freq[layer_id] != 0
 
 
+def _register_tp_mega_block(block: nn.Module, prefix: str) -> None:
+    """A TP MegaMoE block in the static forward context under its ``prefix``
+    (its ``layer_name``), where `tp_mega_moe_forward_op` finds it; as attention
+    layers register, one name a model."""
+    block.layer_name = prefix
+    context = get_current_atom_config().compilation_config.static_forward_context
+    if prefix in context:
+        raise ValueError(f"Duplicate layer name: {prefix}")
+    context[prefix] = block
+
+
 def _tp_mega_layer(config: PretrainedConfig, layer_id: int) -> bool:
     """Whether layer ``layer_id``'s MoE runs TP MegaMoE (``--moe-backend mega``
     on pure TP). Its output is then all-reduced in the kernel on every step,
@@ -385,13 +396,7 @@ class MiniMaxM3MoE(nn.Module):
                     "--moe-backend mega on pure TP needs MiniMax-M3's MXFP8 shared "
                     "expert kept apart (unset ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4)"
                 )
-            self.layer_name = prefix
-            context = (
-                get_current_atom_config().compilation_config.static_forward_context
-            )
-            if prefix in context:
-                raise ValueError(f"Duplicate layer name: {prefix}")
-            context[prefix] = self
+            _register_tp_mega_block(self, prefix)
 
         self.shared_experts: MiniMaxM3MLP | None = None
         if getattr(config, "n_shared_experts", 0) and not self.fuse_shared_experts:
@@ -428,11 +433,19 @@ class MiniMaxM3MoE(nn.Module):
             self.register_buffer(f"tp_mega_{kwarg}", tensor, persistent=False)
         self.tp_mega_shared = shared
 
+    def _check_tp_mega_ready(self) -> None:
+        if self.tp_mega_shared is None or self.experts.sp_mega_moe is None:
+            raise RuntimeError(
+                f"{self.layer_name}: TP MegaMoE ran before its setup "
+                "(process_weights_after_loading, initialize_sp_mega_moe)"
+            )
+
     def tp_mega_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """The block's all-reduced output, from the TP MegaMoE kernel on every
         step (routed + shared expert + all-reduce). Behind the custom op
         `tp_mega_moe_forward`, which runs it eagerly (or while recording a
         graph bucket) with the real row count."""
+        self._check_tp_mega_ready()
         router_logits = self.gate(hidden_states)
         return self.experts.sp_mega_moe.forward(
             self.experts, hidden_states, router_logits, self.tp_mega_shared
@@ -447,6 +460,7 @@ class MiniMaxM3MoE(nn.Module):
         the step -> the block's output of them, reduced over the TP group (the
         kernel's ag_rs mode, the shared expert inside it); rows from
         ``real_rows`` on are the step's pad rows."""
+        self._check_tp_mega_ready()
         router_logits = self.gate(hidden_states)
         return self.experts.sp_mega_moe.sp.forward(
             self.experts,

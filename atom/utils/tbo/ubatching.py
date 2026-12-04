@@ -550,9 +550,8 @@ def tbo_exclusive(fn: Callable, *args):
         return fn(*args)
     ctx = _get_current_tbo_context()
     compute, comm = ctx.compute_stream, ctx.comm_stream
-    assert (
-        torch.cuda.current_stream() == compute
-    ), "tbo_exclusive off the compute stream"
+    if torch.cuda.current_stream() != compute:
+        raise RuntimeError("tbo_exclusive: called off the compute stream")
     compute.wait_stream(comm)
     out = fn(*args)
     comm.wait_stream(compute)

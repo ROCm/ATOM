@@ -431,6 +431,13 @@ class TPMegaMoE(SPMegaMoE):
         capture sizes must stay below `bigm_rows` (graphs are recorded at
         startup, so this refuses the deployment there)."""
         rows = hidden_states.shape[0]
+        # The pad buffer and AITER's kernel take bf16 activations: a padded and
+        # an unpadded step must see the same input.
+        if hidden_states.dtype != self._pad_x.dtype:
+            raise ValueError(
+                f"{self.name}: {hidden_states.dtype} activations, expected "
+                f"{self._pad_x.dtype}"
+            )
         if self._big(rows) and torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
                 f"--moe-backend mega on pure TP: a {rows}-row CUDA graph reaches "
@@ -670,8 +677,8 @@ def _runs_sp_prefill(model):
 def initialize_sp_mega_moe(model, config):
     """After weight processing, before warmup/capture.
 
-    Returns the shared backend, or None without `--moe-backend mega` under SP or
-    on pure TP. Raises on every rank when any layer or setting is outside what
+    Returns the shared backend (TP MegaMoE on pure TP, SP MegaMoE under Ulysses
+    SP), or None when `--moe-backend` is not `mega` or neither mode applies. Raises on every rank when any layer or setting is outside what
     it serves.
     """
     from aiter.dist.parallel_state import get_pcp_group, get_tp_group

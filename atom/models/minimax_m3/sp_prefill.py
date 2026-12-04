@@ -262,8 +262,8 @@ def attach_sp(model: nn.Module, quant_config) -> None:
         logger.info(
             "MiniMax-M3 sequence-parallel prefill off: it needs ATOM's own engine "
             "(not a vLLM / SGLang plugin), pure TP (TP > 1, no PP / DP / PCP), a "
-            "compilation level other than 1, no TP MegaMoE (--moe-backend mega) "
-            "and native MXFP8 attention and dense-MLP linears"
+            "compilation level other than 1 and "
+            "native MXFP8 attention and dense-MLP linears"
         )
     if not model.sp_state.supported:
         return
@@ -336,10 +336,12 @@ def _set_up(model: nn.Module, state: SpState) -> None:
         for x in layers
         if x.is_moe_layer and getattr(x.block_sparse_moe, "tp_mega", False)
     ]
-    if megas:
-        state.mega = megas[0].experts.sp_mega_moe.sp
-        if state.mega is not None:
-            state.max_tokens = state.mega.max_rows * _tp().world_size
+    # (Set up on the first SP-sized step, after `initialize_sp_mega_moe`; a
+    # layer without its backend keeps SP prefill's own path, TP-partial.)
+    backend = getattr(megas[0].experts, "sp_mega_moe", None) if megas else None
+    state.mega = getattr(backend, "sp", None)
+    if state.mega is not None:
+        state.max_tokens = state.mega.max_rows * _tp().world_size
     if chains:
         from aiter.ops.flydsl.kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill import (
             MIN_PREFILL_TOKENS,

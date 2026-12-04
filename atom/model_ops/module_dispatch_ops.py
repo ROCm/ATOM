@@ -257,10 +257,15 @@ direct_register_custom_op(
 
 
 def tp_mega_moe_forward(hidden_states: torch.Tensor, layer_name: str) -> torch.Tensor:
-    self = get_current_atom_config().compilation_config.static_forward_context[
-        layer_name
-    ]
-    return self.tp_mega_forward(hidden_states)
+    context = get_current_atom_config().compilation_config.static_forward_context
+    block = context.get(layer_name)
+    if block is None:
+        raise RuntimeError(
+            f"tp_mega_moe_forward: no MoE block registered as {layer_name!r} in "
+            f"static_forward_context ({len(context)} entries); a TP MegaMoE "
+            "MiniMaxM3MoE registers itself there under its prefix when built"
+        )
+    return block.tp_mega_forward(hidden_states)
 
 
 tp_mega_moe_forward_op = direct_register_custom_op(

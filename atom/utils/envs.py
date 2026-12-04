@@ -784,7 +784,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_M3_SP_FLYDSL_MOE": lambda: os.getenv("ATOM_M3_SP_FLYDSL_MOE", "1") == "1",
     # --moe-backend mega on pure TP with ATOM_M3_SP_PREFILL: SP prefill steps run
     # the MoE layers as MegaMoE in its sequence-parallel (ag_rs) mode, TP steps in
-    # its all-reduce (ar) mode. On SP steps that are also TBO (DBO) steps:
+    # its all-reduce (ar) mode. On SP steps that are also TBO (two-batch overlap)
+    # steps:
     # "native" (default) keeps SP prefill's own MoE path (FlyDSL chain or the MoE
     # layer, NCCL reduce-scatter), whose collectives overlap the other micro-batch;
     # "exclusive" runs MegaMoE there too, with both TBO streams synced around each

@@ -347,6 +347,43 @@ def test_the_block_forward_dispatches_to_the_kernel_op(m3, world, monkeypatch, t
     assert world.log == []
 
 
+def test_a_tp_mega_block_registers_under_its_prefix_once(m3, world, monkeypatch):
+    """The block registers itself in the static forward context under its
+    prefix (its `layer_name`), where the kernel op finds it; a second block of
+    the same name is refused, and the op names a missing one."""
+    context = {}
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context=context)
+    )
+    monkeypatch.setattr(m3, "get_current_atom_config", lambda: config)
+    moe = _moe(world.real_moe, SimpleNamespace(forward=lambda e, h, lg, s: h * 3))
+    m3._register_tp_mega_block(moe, "model.layers.1.block_sparse_moe")
+    assert moe.layer_name == "model.layers.1.block_sparse_moe"
+    assert context == {moe.layer_name: moe}
+    with pytest.raises(ValueError, match="Duplicate layer name"):
+        m3._register_tp_mega_block(moe, moe.layer_name)
+    op_globals = m3.tp_mega_moe_forward_op.__wrapped__.__globals__
+    monkeypatch.setitem(op_globals, "get_current_atom_config", lambda: config)
+    hidden = torch.ones(2, 4)
+    torch.testing.assert_close(
+        m3.tp_mega_moe_forward_op.__wrapped__(hidden, moe.layer_name), hidden * 3
+    )
+    with pytest.raises(RuntimeError, match="no MoE block registered as 'other'"):
+        m3.tp_mega_moe_forward_op.__wrapped__(hidden, "other")
+
+
+@pytest.mark.parametrize("missing", ["shared", "backend"])
+def test_tp_mega_forward_before_setup_names_the_missing_step(m3, world, missing):
+    moe = _moe(world.real_moe, SimpleNamespace(forward=lambda *a: None))
+    moe.layer_name = "model.layers.1.block_sparse_moe"
+    if missing == "shared":
+        moe.tp_mega_shared = None
+    else:
+        moe.experts.sp_mega_moe = None
+    with pytest.raises(RuntimeError, match="ran before its setup"):
+        moe.tp_mega_forward(torch.ones(2, 4))
+
+
 @pytest.mark.parametrize("selected", [True, False])
 def test_tp_mega_layer_is_the_moe_layers_under_the_mega_backend(
     m3, monkeypatch, selected
