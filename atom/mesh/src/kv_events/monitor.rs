@@ -55,7 +55,6 @@ const HELD_BATCHES: usize = 1024;
 /// The seq of ATOM's last replay message: `[b"", b"", REPLAY_DONE, window]`.
 const REPLAY_DONE: [u8; 8] = [0xff; 8];
 
-/// A batch and its seq.
 /// A batch and its seq. Which of its events are of the group followed is judged as it is
 /// applied, in the order of the stream: it may be held behind a replay until then.
 type Batch = (u64, OpenBatch);

@@ -14,8 +14,8 @@ use rmpv::Value;
 
 use super::model::{DropReason, EngineHash, KvEvent, StoredBlock};
 
-/// The kinds vLLM gives the specs of a full-attention group, its `FullAttentionSpec`
-/// subclasses: the blocks of such a group hold a prompt's prefix.
+/// The kinds vLLM gives a full-attention group, the ones its `FullAttentionManager`
+/// and that manager's subclasses keep: the blocks of such a group hold a prompt's prefix.
 const FULL_ATTENTION_KINDS: [&str; 3] = ["full_attention", "mla_attention", "sink_full_attention"];
 
 #[derive(Debug, Clone, PartialEq)]
