@@ -48,6 +48,41 @@ from atom.utils.forward_context import RoundService, get_forward_context
 logger = logging.getLogger("atom")
 
 
+def _xnack_off_codegen() -> None:
+    """The step kernel is built with xnack-off code generation (no s_wait_xcnt after loads that overwrite their address
+    registers, no REPLAY_MODE setreg): FlyDSL's LLVM reads LLVM_GFX1250_ANY_XNACK_CODEGEN for gfx1250 code objects with
+    xnack "any" (the code object loads the same either way; the kernel's memory is HBM / pinned host / peer buffers,
+    all resident, so no retry fault is expected). Chosen by the process's actual xnack mode: the device's gcnArchName
+    (measured on ct3 / ct15, ci455 image: plain "gfx1250" and rocminfo "XNACK enabled: NO" with HSA_XNACK unset, 1 and
+    0); a device reporting xnack+ keeps the default code generation. Also only where the driver's retry-fault replay
+    is off: with amdgpu.noretry=0 (retry on; c3-2 cmdline) the xnack-off code measured +30 us a step slower (same ELF,
+    ct7 noretry=-1 and e13-02 noretry=1 measured -19 us), so a driver that reads 0 (or cannot be read) keeps the default."""
+    import os
+
+    arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
+    try:
+        with open("/sys/module/amdgpu/parameters/noretry") as f:
+            noretry = f.read().strip()
+    except OSError:
+        noretry = "unreadable"
+    if "xnack+" not in arch and noretry not in ("0", "unreadable"):
+        os.environ["LLVM_GFX1250_ANY_XNACK_CODEGEN"] = "0"
+        logger.info(
+            "V4.1 mono: xnack-off code generation (HSA_XNACK=%s, %s, amdgpu noretry=%s)",
+            os.environ.get("HSA_XNACK"),
+            arch,
+            noretry,
+        )
+    else:
+        os.environ.pop("LLVM_GFX1250_ANY_XNACK_CODEGEN", None)
+        logger.info(
+            "V4.1 mono: default xnack code generation (HSA_XNACK=%s, %s, amdgpu noretry=%s)",
+            os.environ.get("HSA_XNACK"),
+            arch,
+            noretry,
+        )
+
+
 # The TileRT-structured step (kernels/step.py: one row cluster a request, the mix partials' [8]-row layout) is the
 # c1 shape: one request (6 rows). Wider steps take the production path.
 MAX_STEP_ROWS = 6
@@ -98,6 +133,7 @@ def import_kernels() -> dict:
 
 class SingleStepRunner(StepInputs):
     def __init__(self, model, drafter, atom_config) -> None:
+        _xnack_off_codegen()
         if get_tensor_model_parallel_world_size() != TP:
             raise MonoUnsupported(
                 f"TP {get_tensor_model_parallel_world_size()} (the step kernel is TP{TP})"
