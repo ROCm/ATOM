@@ -1698,7 +1698,6 @@ class LinearBase(nn.Module):
             envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE
         )
 
-    @mark_trace
     def release_weight_memory(self) -> None:
         """Rollout sleep that discards the weights (``MemoryManagerMixin``): drop the
         MXFP8 decode GEMM's scale copy (``mxfp8_decode_linear.prepare``), GPU memory
@@ -1718,6 +1717,7 @@ class LinearBase(nn.Module):
             self._mxfp8_decode_scale = torch.empty(shape, dtype=dtype, device=device)
             self._mxfp8_decode_scale_meta = None
 
+    @mark_trace
     def forward(
         self,
         x: torch.Tensor,
