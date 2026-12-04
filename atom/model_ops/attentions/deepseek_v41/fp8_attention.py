@@ -18,6 +18,33 @@ from atom.model_ops.blockscale_kernels.quantization import FP8_DTYPE
 from atom.model_ops.v4_kernels import sparse_attn_v4_paged_2src_reference
 from atom.utils.decorators import mark_trace
 
+try:
+    from aiter.ops.fused_norm_rope_attn_rope_cast import FusedAttentionTailPlan
+except ImportError:  # AITER builds predating ROCm/aiter#9115.
+    FusedAttentionTailPlan = None
+
+
+def decode_tail_plan(step, ratio, query, pool, prefix, pptr, extend, eptr):
+    """Share a plan across layers reading this step's CSR pair for the same ratio."""
+    tokens, heads, dim = query.shape
+    if (
+        FusedAttentionTailPlan is None
+        or heads != 64
+        or dim != 512
+        or not 144 <= tokens <= 768
+        or pool[0].shape[0] <= 0xFFFFFFFF // 512
+        or prefix.numel() != tokens * 512
+        or extend.numel() != tokens * 128
+    ):
+        return None
+    if step.tail_plans is None:
+        step.tail_plans = {}
+    if ratio not in step.tail_plans:
+        # The constructor records the update after fill_step_indptrs on this stream.
+        step.tail_plans[ratio] = FusedAttentionTailPlan(pptr, eptr)
+    return step.tail_plans[ratio]
+
+
 # Re-export the AITER predicate; the operator owns its capability rules.
 fused_attention_available = is_fused_norm_rope_attn_rope_cast_supported
 
@@ -100,6 +127,7 @@ def fused_sparse_attn_v41_paged_2src(
     positions,
     out=None,
     out_scale=None,
+    tail_plan=None,
 ):
     """Raw BF16 Q to inverse-rotated MXFP8 output."""
     dim = query.shape[-1]
@@ -121,6 +149,7 @@ def fused_sparse_attn_v41_paged_2src(
         q_is_rotated=False,
         q_norm=False,
         num_splits=0,
+        **({"tail_plan": tail_plan} if tail_plan is not None else {}),
     )
     return output, output_scale
 

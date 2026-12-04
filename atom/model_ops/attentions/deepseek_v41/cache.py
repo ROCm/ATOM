@@ -922,6 +922,7 @@ class PagedAttentionCache:
                 )
             return step.a8w4_indptrs
         if not step.indptrs:
+            step.tail_plans = None
             step.indptrs = fill_step_indptrs(
                 step, self.geometry, step.indptr_buffers or self.indptr_buffers
             )
