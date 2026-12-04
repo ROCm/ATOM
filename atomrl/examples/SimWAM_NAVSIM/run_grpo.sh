@@ -7,10 +7,11 @@
 # SimWAM ($SIMWAM_ROOT, default $WORK/src/SimWAM) stays unmodified.
 #
 # Usage (container):
-#   WORK=/path/to/work NPROC=4 CUDA_VISIBLE_DEVICES=4,5,6,7 bash run_grpo.sh \
+#   WORK=/path/to/work RUN_NAME=<name> NPROC=4 CUDA_VISIBLE_DEVICES=4,5,6,7 bash run_grpo.sh \
 #     data.train.scene_filter=$WORK/simwam/navtrain_pdm_score_below0p9_complete.yaml
-# Extra Hydra overrides are appended after the ones below. Logs: stdout, plus SimWAM's run
-# directory $SIMWAM_ROOT/runs/grpo/<task>/<RUN_ID> (checkpoints under checkpoints/weights/).
+# Extra Hydra overrides are appended after the ones below. The run directory is $WORK/runs/$RUN_NAME:
+# train.log, SimWAM's outputs and checkpoints (checkpoints/weights/). wandb.enabled=true logs to W&B,
+# online when WANDB_API_KEY is set, offline otherwise.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -65,24 +66,20 @@ CFG_OVERRIDES=(
   grpo.eval.num_batches=8
 )
 
-TASK_BASENAME="train_grpo"
-for arg in "${CFG_OVERRIDES[@]}" "$@"; do
-  case "${arg}" in
-    task=*)
-      cfg="${arg#task=}"
-      TASK_BASENAME="${cfg%.yaml}"
-      ;;
-  esac
-done
-RUN_ID="${RUN_ID:-$(date +%Y-%m-%d_%H-%M-%S)}"
+RUN_NAME="${RUN_NAME:-simwam-navsim-$(date +%Y%m%d-%H%M%S)}"
+RUN_DIR="${WORK:-$SIMWAM}/runs/$RUN_NAME"
+mkdir -p "$RUN_DIR"
+export WANDB_DIR="$RUN_DIR"
+if [[ -n "${WANDB_API_KEY:-}" ]]; then WANDB_MODE="${WANDB_MODE:-online}"; else WANDB_MODE=offline; fi
 
 cd "$SIMWAM"
-exec torchrun \
+torchrun \
   --nnodes 1 \
   --nproc_per_node "$NPROC" \
   --master_port "$MASTER_PORT" \
   "$TRAIN_PY" \
-  "output_dir=./runs/grpo/${TASK_BASENAME}/${RUN_ID}" \
-  "wandb.name=${TASK_BASENAME}" \
+  "output_dir=$RUN_DIR" \
+  "wandb.name=$RUN_NAME" \
+  "wandb.mode=$WANDB_MODE" \
   "${CFG_OVERRIDES[@]}" \
-  "$@"
+  "$@" 2>&1 | tee "$RUN_DIR/train.log"

@@ -11,8 +11,8 @@ file, which only needs the keys it changes (``configs/optimizations_bitexact.yam
 * ``simwam`` -- the patches of this directory; each key is the lower-case name of a
   ``SIMWAM_GRPO_<KEY>`` override.
 
-Overrides, applied after the file: ``SIMWAM_GRPO_<KEY>`` sets ``simwam.<key>``, and ``LUMEN_ENABLE``
-(comma-separated) sets which Lumen patches run (the modifiers, ``hf_attn_mask_fallback`` and
+Overrides, applied after the file: ``SIMWAM_GRPO_<KEY>`` sets ``simwam.<key>``, and ``LUMEN_PATCH``
+(``,`` or ``:`` separated, as in FlowGRPO) sets which Lumen patches run (the modifiers, ``hf_attn_mask_fallback`` and
 ``sdpa_aiter_backward*``, keep the file's value unless listed). The resolved switches are logged once.
 """
 
@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -27,7 +28,7 @@ logger = logging.getLogger(__name__)
 _OFF = {"", "0", "false", "none", "off"}
 DEFAULT_CONFIG = Path(__file__).resolve().parent / "configs" / "optimizations.yaml"
 ENV_PREFIX = "SIMWAM_GRPO_"
-# LUMEN_ENABLE selects these; the modifiers keep the file's value unless listed
+# LUMEN_PATCH selects these; the modifiers keep the file's value unless listed
 LUMEN_PATCHES = (
     "hf_attn_patch",
     "aiter_conv",
@@ -85,9 +86,11 @@ def resolve(defaults: dict, overlay: dict, environ) -> dict:
             simwam[key] = _text(env)
     lumen = {**defaults["lumen"], **overlay["lumen"]}
     flags = [f for f in LUMEN_FLAGS if lumen.get(f)]
-    spec = environ.get("LUMEN_ENABLE")
+    spec = environ.get("LUMEN_PATCH")
     if spec is not None:
-        listed = [k.strip() for k in spec.split(",") if k.strip().lower() not in _OFF]
+        listed = [
+            k.strip() for k in re.split(r"[,:]", spec) if k.strip().lower() not in _OFF
+        ]
         keep = [f for f in flags if f not in LUMEN_PATCHES and f not in listed]
         flags = listed + keep
     return {"lumen": flags, "simwam": simwam}
