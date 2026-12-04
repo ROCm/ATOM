@@ -932,7 +932,14 @@ def _unshare(rt, run, stitched: _StitchedMapping, _ptr: int) -> None:
 
 def _drop_sources(sources) -> None:
     """Unmap this process's checkpoint pages of `sources` (clean file pages
-    only, as `_copy` does chunk by chunk), leaving them to the page cache."""
+    only, as `_copy` does chunk by chunk), leaving them to the page cache.
+
+    This takes the pages out of this process's page tables (its RSS and the
+    node's `Mapped`); it does not evict them from the page cache, so `Cached`
+    is unchanged. They stay there as clean, unmapped file pages, which
+    reclaim can free without touching any process's page tables when the
+    node needs the memory, and which a later read (or the next load of the
+    same checkpoint) still finds there."""
     for src in sources:
         drop = _source_dropper(src)
         if drop is None:
@@ -1167,11 +1174,11 @@ def _stitched_copy(share: NodeShare, sources, offsets, total, members):
             raise SharedTablesError(
                 "engram: a DP rank could not fill the shared tables"
             )
-        # Every segment is filled, so no rank reads the checkpoint again. Each
-        # rank still maps all of it, which keeps those pages resident beside
-        # the copy: two copies of the tables in host memory, and none of it
-        # reclaimable while the server runs.
-        _drop_sources(sources)
+        # Every segment is filled, so no rank reads the checkpoint again; each
+        # rank still maps the pages it read. Unmap them (`_drop_sources`).
+        # Best effort: a failure here is logged, never raised past the
+        # agreement below that the other ranks wait in.
+        _attempt("unmapping the checkpoint pages", lambda: _drop_sources(sources))
         rt = _attempt("loading the CUDA runtime", torch.cuda.cudart)
         # the whole range in one call: one registration, one device range
         if rt is not None:
