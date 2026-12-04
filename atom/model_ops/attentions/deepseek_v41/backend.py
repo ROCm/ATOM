@@ -551,7 +551,8 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         order -- the order `StateCopies` cuts a checkpoint
         image into, which `build_native_state_mp_layout` aliases unit by unit.
 
-        For P/D (`slot_regions`): all regions belonging to a STATE slot.
+        For P/D, Mooncake or MoRI-IO (`slot_regions`): all regions belonging to
+        a STATE slot.
         Quantized windows use one data/scale region per layer. Together they hold every
         layer's window ring -- the decoder's bounded-replay tail and the DSpark
         context layers included -- plus the compressor rings and the cursor, so
@@ -598,13 +599,18 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         tp_size = int(getattr(runner.config, "tensor_parallel_size", 1) or 1)
         # The STATE slot travels as one slot-indexed region the connector
         # writes straight across (`src_slot * unit` to `dst_slot * unit`). The
-        # consumer posts the write only once its device ran the in-flight step
-        # of the slot's previous tenant (`MooncakeConnector._post_write_requests`).
-        from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+        # consumer asks for the write only once its device ran the in-flight
+        # step of the slot's previous tenant
+        # (`MooncakeConnector._post_queued_write_requests`,
+        # `MoRIIOConnector._fence_write_requests`).
+        from atom.kv_transfer.disaggregation.factory import (
+            PD_TRANSFER_BACKENDS,
+            KVConnectorFactory,
+        )
 
         states = self.cache.state_regions
         p_d = any(
-            name == "mooncake"
+            name in PD_TRANSFER_BACKENDS
             for name, _ in (KVConnectorFactory.leaf_connectors(runner.config) or [])
         )
         return KVTransferTensors(
