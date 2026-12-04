@@ -8,16 +8,18 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from aiter_stub import atom_under_stubs
-from conftest import require_gpu_stack
-
-require_gpu_stack("aiter")
+from aiter_stub import atom_without_aiter
 
 
-@pytest.fixture
-def runner_module():
-    with atom_under_stubs() as load:
-        yield load("atom.model_engine.model_runner")
+@pytest.fixture(scope="module")
+def load():
+    with atom_without_aiter() as load:
+        yield load
+
+
+@pytest.fixture(scope="module")
+def runner_module(load):
+    return load("atom.model_engine.model_runner")
 
 
 @pytest.mark.parametrize("max_model_len,warmup_tokens", [(4096, 16384), (8192, 4096)])
@@ -166,8 +168,7 @@ def test_every_stage_warms_up_on_the_rows_the_last_stage_does(
 
 
 def test_a_block_drafter_warms_up_on_no_more_sequences_than_a_step_holds(
-    runner_module,
-    monkeypatch,
+    runner_module, monkeypatch
 ):
     """``--max-num-seqs 1``: the step's buffers hold one sequence, so the
     block drafter's two-sequence warmup floor stops at one (a deployment that
@@ -201,156 +202,153 @@ def test_a_block_drafter_warms_up_on_no_more_sequences_than_a_step_holds(
 @pytest.mark.parametrize("dummy", [False, True])
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("width", [1, 8])
-def test_mla_dcp_decode_warmup_without_a_kv_pool(dummy, rank, width):
+def test_mla_dcp_decode_warmup_without_a_kv_pool(load, dummy, rank, width):
     """DP2/TP2/DCP2 reaches this host staging before the attention bypass."""
-    with atom_under_stubs() as load:
-        mla = load("atom.model_ops.attentions.aiter_mla")
-        from atom.utils import CpuGpuBuffer
+    from atom.utils import CpuGpuBuffer
 
-        running_bs, rows = 3, 2
-        tokens = running_bs * width
-        shapes = {
-            "slot_mapping": (tokens,),
-            "positions": (tokens,),
-            "context_lens": (running_bs,),
-            "kv_last_page_lens": (running_bs,),
-            "cu_seqlens_q": (running_bs + 1,),
-            "kv_indptr": (running_bs + 1,),
-            "g_kv_indptr": (running_bs + 1,),
-            "kv_indices": (tokens,),
-            "block_tables": (running_bs, 2),
-        }
-        var = {
-            name: CpuGpuBuffer(
-                *shape, dtype=torch.int32, device="cpu", pin_memory=False
-            )
-            for name, shape in shapes.items()
-        }
-        var["cu_seqlens_q"].np[:] = [0, width, 2 * width, 3 * width]
-        var["slot_mapping"].np[:] = 99
-        builder = object.__new__(mla.AiterMLAMetadataBuilder)
-        builder.model_runner = SimpleNamespace(
-            forward_vars=var,
-            block_size=16,
-            config=SimpleNamespace(max_model_len=32),
-            tokenID_processor=SimpleNamespace(verify_ctx_lens=lambda ctx: ctx),
-        )
-        builder.block_size, builder.dcp_world_size, builder.dcp_rank = 16, 2, rank
-        builder.cp_kv_cache_interleave_size = 1
-        builder.is_sparse = builder._publishes_dcp_local_lens = builder._indexer_fp4 = (
-            False
-        )
-        builder.index_kpool, builder.dtype_q = 1, torch.bfloat16
-        batch = SimpleNamespace(
-            total_seqs_num_decode=rows,
-            total_seqs_num_prefill=0,
-            total_tokens_num_decode=rows * width,
-            context_lens=np.full(rows, width + 1, dtype=np.int32),
-            num_scheduled_tokens=np.full(rows, width, dtype=np.int32),
-            block_tables=[] if dummy else [[2], [3]],
-            is_dummy_run=dummy,
-        )
-        counts = {}
-        group = SimpleNamespace(
-            set_counts=counts.update,
-            set_count=lambda *a: None,
-            after_publish=lambda callback: None,
-        )
-        metadata, _ = builder.stage_decode(batch, running_bs, tokens, width, group)
-        positions = list(range(1, width + 1)) * rows
-        expected = (
-            [-1] * (rows * width)
-            if dummy
-            else [
-                page * 16 + pos // 2 if pos % 2 == rank else -1
-                for page in (2, 3)
-                for pos in range(1, width + 1)
-            ]
-        )
-        assert var["slot_mapping"].np.tolist() == expected + [-1] * width
-        assert var["positions"].np.tolist() == positions + [0] * width
-        assert var["g_kv_indptr"].np.tolist() == [
-            0,
-            width + 1,
-            2 * (width + 1),
-            2 * (width + 1),
+    mla = load("atom.model_ops.attentions.aiter_mla")
+    running_bs, rows = 3, 2
+    tokens = running_bs * width
+    shapes = {
+        "slot_mapping": (tokens,),
+        "positions": (tokens,),
+        "context_lens": (running_bs,),
+        "kv_last_page_lens": (running_bs,),
+        "cu_seqlens_q": (running_bs + 1,),
+        "kv_indptr": (running_bs + 1,),
+        "g_kv_indptr": (running_bs + 1,),
+        "kv_indices": (tokens,),
+        "block_tables": (running_bs, 2),
+    }
+    var = {
+        name: CpuGpuBuffer(*shape, dtype=torch.int32, device="cpu", pin_memory=False)
+        for name, shape in shapes.items()
+    }
+    var["cu_seqlens_q"].np[:] = [0, width, 2 * width, 3 * width]
+    var["slot_mapping"].np[:] = 99
+    builder = object.__new__(mla.AiterMLAMetadataBuilder)
+    builder.model_runner = SimpleNamespace(
+        forward_vars=var,
+        block_size=16,
+        config=SimpleNamespace(max_model_len=32),
+        tokenID_processor=SimpleNamespace(verify_ctx_lens=lambda ctx: ctx),
+    )
+    builder.block_size, builder.dcp_world_size, builder.dcp_rank = 16, 2, rank
+    builder.cp_kv_cache_interleave_size = 1
+    builder.is_sparse = builder._publishes_dcp_local_lens = builder._indexer_fp4 = False
+    builder.index_kpool, builder.dtype_q = 1, torch.bfloat16
+    batch = SimpleNamespace(
+        total_seqs_num_decode=rows,
+        total_seqs_num_prefill=0,
+        total_tokens_num_decode=rows * width,
+        context_lens=np.full(rows, width + 1, dtype=np.int32),
+        num_scheduled_tokens=np.full(rows, width, dtype=np.int32),
+        block_tables=[] if dummy else [[2], [3]],
+        is_dummy_run=dummy,
+    )
+    counts = {}
+    group = SimpleNamespace(
+        set_counts=counts.update,
+        set_count=lambda *a: None,
+        after_publish=lambda callback: None,
+    )
+    metadata, _ = builder.stage_decode(batch, running_bs, tokens, width, group)
+    positions = list(range(1, width + 1)) * rows
+    expected = (
+        [-1] * (rows * width)
+        if dummy
+        else [
+            page * 16 + pos // 2 if pos % 2 == rank else -1
+            for page in (2, 3)
+            for pos in range(1, width + 1)
         ]
-        assert metadata.max_seqlen_q == width
-        assert counts["positions"] == counts["slot_mapping"] == tokens
+    )
+    assert var["slot_mapping"].np.tolist() == expected + [-1] * width
+    assert var["positions"].np.tolist() == positions + [0] * width
+    assert var["g_kv_indptr"].np.tolist() == [
+        0,
+        width + 1,
+        2 * (width + 1),
+        2 * (width + 1),
+    ]
+    assert metadata.max_seqlen_q == width
+    assert counts["positions"] == counts["slot_mapping"] == tokens
 
 
 @pytest.mark.parametrize("qwen4_exp", [False, True])
 @pytest.mark.parametrize(
     "dummy,replayssm", [(True, False), (True, True), (False, False)]
 )
-def test_gdn_decode_before_state_allocation(monkeypatch, qwen4_exp, dummy, replayssm):
+def test_gdn_decode_before_state_allocation(
+    load, monkeypatch, qwen4_exp, dummy, replayssm
+):
     """Dummy decode bypasses state; an empty live DP-sync batch still builds it."""
-    with atom_under_stubs() as load:
-        gdn = load("atom.model_ops.attentions.gdn_attn")
-        builder_type = gdn.GDNAttentionMetadataBuilder
-        if qwen4_exp:
-            builder_type = load(
-                "atom.model_ops.attentions.qwen4_exp_attn"
-            ).Qwen4ExpMetadataBuilder
-        builder = object.__new__(builder_type)
-        builder.block_size = 16
-        builder._dense_decode_metadata_read = builder._has_sparse_attention = False
-        builder.use_spec_decode = builder._has_state_fork = False
-        builder.replayssm = replayssm
-        builder.model_runner = SimpleNamespace(
-            config=SimpleNamespace(max_model_len=16), forward_vars={}
-        )
-        # Host staging buffers exist before the per-request state pool does.
-        for name in ("non_spec_state_indices", "non_spec_state_indices_in"):
-            builder.model_runner.forward_vars[name] = SimpleNamespace(
-                gpu=torch.full((2,), -1)
-            )
-        builder.non_spec_query_start_loc = torch.zeros(3, dtype=torch.int32)
-        extensions = []
+    gdn = load("atom.model_ops.attentions.gdn_attn")
 
-        def finish_extension(*args, **kwargs):
-            extensions.append(True)
-            return object()
+    builder_type = gdn.GDNAttentionMetadataBuilder
+    if qwen4_exp:
+        from atom.model_ops.attentions.qwen4_exp_attn import Qwen4ExpMetadataBuilder
 
-        builder._finish_qsa = builder._finish_ple = finish_extension
-        rows = 2 if dummy else 0
-        batch = SimpleNamespace(
-            is_dummy_run=dummy,
-            block_tables=[],
-            total_seqs_num_decode=rows,
-            total_tokens_num_decode=rows,
-            total_seqs_num_prefill=0,
-            total_tokens_num_prefill=0,
-            total_seqs_num=rows,
-            total_tokens_num=rows,
+        builder_type = Qwen4ExpMetadataBuilder
+    builder = object.__new__(builder_type)
+    builder.block_size = 16
+    builder._dense_decode_metadata_read = builder._has_sparse_attention = False
+    builder.use_spec_decode = builder._has_state_fork = False
+    builder.replayssm = replayssm
+    builder.model_runner = SimpleNamespace(
+        config=SimpleNamespace(max_model_len=16), forward_vars={}
+    )
+    # Host staging buffers exist before the per-request state pool does.
+    for name in ("non_spec_state_indices", "non_spec_state_indices_in"):
+        builder.model_runner.forward_vars[name] = SimpleNamespace(
+            gpu=torch.full((2,), -1)
         )
-        metadata = SimpleNamespace(
-            max_seqlen_k=2,
-            cu_seqlens_q=torch.tensor([0, 1, 2] if dummy else [0, 0, 0]),
-        )
-        builder.finish_decode(batch, metadata, 2, 2, 1)
-        if not dummy:
-            assert metadata.gdn_metadata is not None
-            assert metadata.gdn_metadata.num_actual_tokens == 0
-            assert len(extensions) == (2 if qwen4_exp else 0)
-            return
+    builder.non_spec_query_start_loc = torch.zeros(3, dtype=torch.int32)
+    extensions = []
 
-        # Call the real layer entry points with no serving KV/state allocated.
-        context = SimpleNamespace(attn_metadata=metadata, kv_cache_data=None)
-        layer = SimpleNamespace(layer_num=0)
-        gdn_layer = load("atom.model_ops.attention_gdn")
-        monkeypatch.setattr(gdn_layer, "get_forward_context", lambda: context)
-        out = torch.full((2, 4), float("nan"), dtype=torch.bfloat16)
-        result = gdn_layer.GatedDeltaNet.forward(
-            layer, None, None, None, out, "layer_0"
-        )
-        assert result is out and not out.count_nonzero()
-        kda = load("atom.models.kimi_k3.model")
-        monkeypatch.setattr(kda, "get_forward_context", lambda: context)
-        result = kda.KimiKDAAttention._forward_impl(layer, torch.ones_like(out))
-        torch.testing.assert_close(result, out)
-        assert metadata.gdn_metadata is None
-        if qwen4_exp:
-            assert metadata.qsa_metadata is None
-            assert metadata.ple_metadata is None
-            assert not extensions
+    def finish_extension(*args, **kwargs):
+        extensions.append(True)
+        return object()
+
+    builder._finish_qsa = builder._finish_ple = finish_extension
+    rows = 2 if dummy else 0
+    batch = SimpleNamespace(
+        is_dummy_run=dummy,
+        block_tables=[],
+        total_seqs_num_decode=rows,
+        total_tokens_num_decode=rows,
+        total_seqs_num_prefill=0,
+        total_tokens_num_prefill=0,
+        total_seqs_num=rows,
+        total_tokens_num=rows,
+    )
+    metadata = SimpleNamespace(
+        max_seqlen_k=2,
+        cu_seqlens_q=torch.tensor([0, 1, 2] if dummy else [0, 0, 0]),
+    )
+    builder.finish_decode(batch, metadata, 2, 2, 1)
+    if not dummy:
+        assert metadata.gdn_metadata is not None
+        assert metadata.gdn_metadata.num_actual_tokens == 0
+        assert len(extensions) == (2 if qwen4_exp else 0)
+        return
+
+    # Call the real layer entry points with no serving KV/state allocated.
+    context = SimpleNamespace(attn_metadata=metadata, kv_cache_data=None)
+    layer = SimpleNamespace(layer_num=0)
+    from atom.model_ops import attention_gdn as gdn_layer
+
+    monkeypatch.setattr(gdn_layer, "get_forward_context", lambda: context)
+    out = torch.full((2, 4), float("nan"), dtype=torch.bfloat16)
+    result = gdn_layer.GatedDeltaNet.forward(layer, None, None, None, out, "layer_0")
+    assert result is out and not out.count_nonzero()
+    from atom.models.kimi_k3 import model as kda
+
+    monkeypatch.setattr(kda, "get_forward_context", lambda: context)
+    result = kda.KimiKDAAttention._forward_impl(layer, torch.ones_like(out))
+    torch.testing.assert_close(result, out)
+    assert metadata.gdn_metadata is None
+    if qwen4_exp:
+        assert metadata.qsa_metadata is None
+        assert metadata.ple_metadata is None
+        assert not extensions
