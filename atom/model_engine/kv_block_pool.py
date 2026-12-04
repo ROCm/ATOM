@@ -292,8 +292,13 @@ def make_block_pool(
     protected_ratio: float = 0.5,
     reserve_null_block: bool = False,
     kv_connector: Any = None,
+    residue_classes: int = 1,
 ) -> KVBlockPool:
-    """The scheduler-side pool: the connector's if it provides one, else ATOM's."""
+    """The scheduler-side pool: the connector's if it provides one, else ATOM's.
+
+    ``residue_classes`` > 1 (MiniMax-M3's split index cache) needs ATOM's pool,
+    which hands out a block by its id's residue; a connector's pool cannot.
+    """
     if kv_connector is not None:
         pool = kv_connector.make_block_pool(
             config,
@@ -305,6 +310,12 @@ def make_block_pool(
             reserve_null_block=reserve_null_block,
         )
         if pool is not None:
+            if residue_classes > 1:
+                raise NotImplementedError(
+                    f"{type(kv_connector).__name__} provides its own block pool, "
+                    "which cannot place blocks by residue class "
+                    "(ATOM_M3_INDEX_CACHE_SPLIT)"
+                )
             return pool
     from atom.model_engine.block_pool import BlockPool
 
@@ -315,6 +326,7 @@ def make_block_pool(
         protected_ratio=protected_ratio,
         on_remap=on_remap,
         reserve_null_block=reserve_null_block,
+        residue_classes=residue_classes,
     )
 
 

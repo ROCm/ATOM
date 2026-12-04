@@ -13,6 +13,47 @@ from atom.model_engine.kv_block import Block
 from atom.model_engine.kv_block_pool import KVBlockPool
 
 
+class _ResidueCountingSet(set):
+    """The free-id set of a pool split into residue classes, counting each.
+
+    ``counts[r]`` is how many ids ``i`` with ``i % modulus == r`` are in the
+    set, kept exact by `add` / `discard` / `remove`, the only mutations the
+    pool makes; every other mutating set method refuses rather than let a
+    count drift.
+    """
+
+    def __init__(self, ids: Iterable[int], modulus: int):
+        super().__init__(ids)
+        self.modulus = modulus
+        self.counts = [0] * modulus
+        for block_id in self:
+            self.counts[block_id % modulus] += 1
+
+    def add(self, block_id: int) -> None:
+        if block_id not in self:
+            super().add(block_id)
+            self.counts[block_id % self.modulus] += 1
+
+    def discard(self, block_id: int) -> None:
+        if block_id in self:
+            super().discard(block_id)
+            self.counts[block_id % self.modulus] -= 1
+
+    def remove(self, block_id: int) -> None:
+        if block_id not in self:
+            raise KeyError(block_id)
+        self.discard(block_id)
+
+    def _uncounted(self, *args, **kwargs):
+        raise NotImplementedError(
+            "a residue-counting free set changes only through add / discard / remove"
+        )
+
+    pop = clear = update = difference_update = _uncounted
+    intersection_update = symmetric_difference_update = _uncounted
+    __ior__ = __isub__ = __iand__ = __ixor__ = _uncounted
+
+
 @dataclass(frozen=True)
 class BlockRetirement:
     """What taking the highest block out of the pool cost.
@@ -86,6 +127,7 @@ class BlockPool(KVBlockPool):
         protected_ratio: float = 0.5,
         on_remap: Callable[[int], None] | None = None,
         reserve_null_block: bool = False,
+        residue_classes: int = 1,
     ):
         cache_policy = cache_policy.strip().lower()
         if cache_policy not in {"lru", "slru"}:
@@ -125,7 +167,18 @@ class BlockPool(KVBlockPool):
         # stale entries.
         self._vacant: list[int] = list(range(self._first_block, num_blocks))
         self._cached: OrderedDict[int, float] = OrderedDict()
-        self._free: set[int] = set(self._vacant)
+        # `residue_classes` > 1: a block for position `b` of a table must have
+        # `id % residue_classes == b % residue_classes` (MiniMax-M3's split
+        # index cache, `index_cache_splits`), so the free set counts each class
+        # and `pop` takes from one.
+        if residue_classes < 1:
+            raise ValueError(f"residue_classes must be >= 1, got {residue_classes}")
+        self.residue_classes = residue_classes
+        self._free: set[int] = (
+            _ResidueCountingSet(self._vacant, residue_classes)
+            if residue_classes > 1
+            else set(self._vacant)
+        )
         self._used: set[int] = set()
         # Raw PAGE units reserved by multi-unit objects such as state checkpoints.
         self._raw_unit_owner: dict[int, tuple[Hashable, int]] = {}
@@ -165,6 +218,12 @@ class BlockPool(KVBlockPool):
 
     def has_free(self, n: int) -> bool:
         return len(self._free) >= n
+
+    def num_free_in_class(self, residue: int) -> int:
+        """Free ids ``i`` with ``i % residue_classes == residue``."""
+        if self.residue_classes == 1:
+            return len(self._free)
+        return self._free.counts[residue]
 
     def is_used(self, block_id: int) -> bool:
         return block_id in self._used
@@ -345,8 +404,58 @@ class BlockPool(KVBlockPool):
                 return block_id
         return -1
 
-    def pop(self) -> int:
-        block_id = self._take_free()
+    def _take_free_in_class(self, residue: int) -> int:
+        """`_take_free` restricted to ids with ``id % residue_classes ==
+        residue``, or -1.
+
+        Same order and the same staleness test: vacant before cached before
+        protected, lowest vacant id and least-recently-freed cached first. Free
+        ids of another class are put back where they were; stale entries are
+        dropped exactly as `_take_free` drops them. An empty class returns at
+        once rather than walking every other class's free ids.
+        """
+        modulus = self.residue_classes
+        if not self.num_free_in_class(residue):
+            return -1
+        skipped: list[int] = []
+        try:
+            while self._vacant:
+                block_id = heappop(self._vacant)
+                if block_id not in self._free or self.blocks[block_id].hash != -1:
+                    continue
+                if block_id % modulus == residue:
+                    self._free.discard(block_id)
+                    return block_id
+                skipped.append(block_id)
+        finally:
+            for block_id in skipped:
+                heappush(self._vacant, block_id)
+        for container in (self._cached, self._protected):
+            stale: list[int] = []
+            found = -1
+            for block_id in container:
+                if block_id not in self._free or self.blocks[block_id].hash == -1:
+                    stale.append(block_id)
+                elif block_id % modulus == residue:
+                    found = block_id
+                    break
+            for block_id in stale:
+                del container[block_id]
+            if found >= 0:
+                del container[found]
+                self._free.discard(found)
+                return found
+        return -1
+
+    def pop(self, residue: int | None = None) -> int:
+        """Take a free block; given ``residue``, one whose id is ``residue`` mod
+        ``residue_classes`` (a split index cache keeps a block on rank
+        ``id % P``, and the block for position ``b`` must live on rank
+        ``b % P``). Without it, any class: a raw unit has no position."""
+        if residue is not None and self.residue_classes > 1:
+            block_id = self._take_free_in_class(residue % self.residue_classes)
+        else:
+            block_id = self._take_free()
         if block_id < 0:
             raise AssertionError("No free blocks available")
         return block_id
@@ -529,7 +638,13 @@ class BlockPool(KVBlockPool):
                 self.blocks_retired += 1
             destination = -1
         else:
-            destination = self._take_free()
+            # The block keeps its class: a table holds it at a position of the
+            # same residue (`residue_classes`).
+            destination = (
+                self._take_free_in_class(top % self.residue_classes)
+                if self.residue_classes > 1
+                else self._take_free()
+            )
             if destination < 0:
                 return None
             self._adopt(destination, top)

@@ -213,6 +213,9 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
     # EagleProposer fuses the per-draft-step position bump into
     # prepare_mtp_decode's kernel when this is set (block-paged MHA draft).
     fuse_mtp_decode_position_update = True
+    # 1: the index cache is whole on every rank; `__init__` sets the split
+    # (`index_cache_splits`).
+    _index_cache_splits = 1
 
     def __init__(
         self,
@@ -311,6 +314,21 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 num_head_k * self.max_bs * max_qlen,
                 **i32_kwargs,
             )
+        # A split index cache's decode scorer reads `block_table // splits`
+        # (`index_cache_splits`); persistent for the same reason as the buffer
+        # above: `make_sparse_decode_metadata` fills it every step outside the
+        # graph, and a captured scorer reads the pointer baked in at capture.
+        from atom.distributed.indexer_cp import index_cache_splits
+
+        self._index_cache_splits = (
+            index_cache_splits(self.model_runner.config)
+            if self._has_sparse_attention
+            else 1
+        )
+        if self._index_cache_splits > 1:
+            self.model_runner.forward_vars["sparse_attention_index_block_tables"] = (
+                torch.empty(self.max_bs, self.max_num_blocks_per_seq, **i32_kwargs)
+            )
         self._index_scorers = (
             allocate_index_scorers(
                 self.model_runner.config,
@@ -384,6 +402,11 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             )
             if self.block_ratio > 1:
                 shapes["sparse_attention_block_tables"] = (
+                    self.max_bs,
+                    self.max_num_blocks_per_seq,
+                )
+            if self._index_cache_splits > 1:
+                shapes["sparse_attention_index_block_tables"] = (
                     self.max_bs,
                     self.max_num_blocks_per_seq,
                 )
@@ -493,7 +516,47 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         return pools
 
     def _index_cache_spec(self, entry_tokens: int) -> _IndexCacheSpec | None:
-        """MiniMax-M3's indexer key cache, or None where there is none.
+        """MiniMax-M3's indexer key cache as this rank holds it, or None.
+
+        Under ATOM_M3_INDEX_CACHE_SPLIT a rank holds 1/P of the pages
+        (`index_cache_splits`): each entry is charged a 1/P share of a page, so
+        one layer's region is `entries / P` whole pages, read through the same
+        page-shaped view. The runner keeps the entry count a multiple of P for
+        that.
+
+        aiter's fused QK-norm / index writer checks that the index cache it is
+        handed holds a page for every KV page, so a layer is bound to a span of
+        P layers' regions from its own (`_bind_index_cache`): P - 1 spare rows
+        past the last layer keep every span inside the field. Its index slots
+        only ever reach the layer's own first `entries / P` pages.
+        """
+        spec = self._replicated_index_cache_spec(entry_tokens)
+        if spec is None:
+            return None
+        splits = self._index_cache_splits
+        if splits == 1:
+            return spec
+        (entry_row_bytes,) = spec.field_shape
+        if entry_row_bytes % splits:
+            raise ValueError(
+                f"an index page of {entry_row_bytes} B does not split {splits} ways"
+            )
+        return spec._replace(
+            rows=spec.rows + splits - 1, field_shape=(entry_row_bytes // splits,)
+        )
+
+    def _bind_index_cache(self, pool, spec: _IndexCacheSpec, row: int):
+        """One sparse layer's index cache view: its own row, or under a split
+        cache the span of `index_cache_splits` rows from it (see
+        `_index_cache_spec`)."""
+        splits = self._index_cache_splits
+        if splits == 1:
+            return pool.field_view("index", row, spec.view_dtype, spec.view_shape)
+        return pool.field_span("index", row, splits, spec.view_dtype, spec.view_shape)
+
+    def _replicated_index_cache_spec(self, entry_tokens: int) -> _IndexCacheSpec | None:
+        """MiniMax-M3's indexer key cache, whole on every rank, or None where
+        there is none.
 
         Keyed off `_has_sparse_attention` -- the same answer the block size and
         the metadata buffers use -- not a second reading of the config. MiMo-V2
@@ -631,9 +694,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             pool = next(p for p in self.kv_pools.values() if p.extra_fields)
             spec = self._index_cache_spec(self.block_size * self.block_ratio)
             row = self.pool_rows[INDEX_ROWS][module]
-            module.impl.index_cache = pool.field_view(
-                "index", row, spec.view_dtype, spec.view_shape
-            )
+            module.impl.index_cache = self._bind_index_cache(pool, spec, row)
             module.impl.max_model_len = runner.config.max_model_len
             module.impl.index_topk_cache_state = getattr(
                 runner, "_sparse_attention_topk_cache_state", None
@@ -681,6 +742,18 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             k_scale=module.k_scale,
             v_scale=module.v_scale,
         )
+
+    def _index_block_table_kwargs(self, prefix: str = "") -> dict:
+        """`make_sparse_decode_metadata`'s split-index-cache arguments: the
+        ``prefix`` ubatch's persistent buffer and the split count, or none."""
+        if self._index_cache_splits == 1:
+            return {}
+        return {
+            "index_block_table_out": self.model_runner.forward_vars[
+                f"{prefix}sparse_attention_index_block_tables"
+            ],
+            "index_cache_splits": self._index_cache_splits,
+        }
 
     def _n_valid_column_per_row_buffer(self, prefix: str = "") -> torch.Tensor:
         """The decode buffer `make_sparse_decode_metadata` refills each step.
@@ -740,6 +813,14 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
 
         if not self.kv_pools:
             return None
+        from atom.distributed.indexer_cp import get_indexer_cp_rank
+
+        splits = self._index_cache_splits
+        # A split index cache publishes each layer's span of pages, tagged
+        # with this rank's split (`MhaKvPool.transfer_pages`).
+        field_splits = (
+            {"index": (splits, get_indexer_cp_rank())} if splits > 1 else None
+        )
         index = self._index_cache_spec(self.block_size * self.block_ratio)
         index_rows = self.pool_rows.get(INDEX_ROWS, {})
         pages = []
@@ -768,6 +849,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                     for m in modules
                 ],
                 extra,
+                field_splits=field_splits if pool.extra_fields else None,
             )
         return KVTransferTensors(
             pages=pages,
@@ -957,6 +1039,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 max_query_len=1,
                 num_idx_heads=self._num_idx_heads,
                 n_valid_column_per_row_out=self._n_valid_column_per_row_buffer(),
+                **self._index_block_table_kwargs(),
                 index_scorer=self._index_scorers.get(""),
                 # a warmup's attention is skipped: nothing would consume the codes
                 qkv_chain=not skip_update,
@@ -1166,6 +1249,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 max_query_len=int(max_seqlen_q),
                 num_idx_heads=self._num_idx_heads,
                 n_valid_column_per_row_out=self._n_valid_column_per_row_buffer(),
+                **self._index_block_table_kwargs(),
                 # a split decode (cut before the builder runs, `_cut_ubatches`) runs only its
                 # micro-batches' metadata, each with the map of its own (`finish_ubatch`):
                 # the whole batch's would be a launch nobody reads
@@ -1213,6 +1297,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 n_valid_column_per_row_out=self._n_valid_column_per_row_buffer(
                     f"ub{ubatch_idx}_"
                 ),
+                **self._index_block_table_kwargs(f"ub{ubatch_idx}_"),
                 # both ubatches' metadata are alive at once on one stream: a shared map
                 # would be overwritten by the second before the first one's layers ran
                 index_scorer=self._index_scorers.get(f"ub{ubatch_idx}_"),
@@ -1304,6 +1389,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 max_query_len=max_q_len,
                 num_idx_heads=self._num_idx_heads,
                 n_valid_column_per_row_out=self._n_valid_column_per_row_buffer(),
+                **self._index_block_table_kwargs(),
                 # a split bucket runs on its micro-batches' maps, as in `finish_decode`
                 index_scorer=(
                     None if decode_ubatch_slices else self._index_scorers.get("")
