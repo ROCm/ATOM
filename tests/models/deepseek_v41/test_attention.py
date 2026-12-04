@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """CSA2 operator/ownership differential tests against pinned upstream methods."""
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter", reason="the compressor and cached RoPE are AITER kernels")
+require_gpu_stack("aiter", reason="the compressor and cached RoPE are AITER kernels")
 
 from atom.model_ops.deepseek_v41.compressor import Compressor
 from atom.model_ops.deepseek_v41.rotary import RotaryEmbedding

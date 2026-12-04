@@ -164,8 +164,8 @@ def _serve_rank(rank: int, config, ready, index: int, all_serving) -> None:
     )
     tune_gc()
     gpu = torch.device("cuda", local_device_index(config, rank))
-    with contextlib.suppress(Exception):  # locality only, as in the engine's workers
-        numa_bind_to_node(gpu.index, f"weight cache rank {rank}")
+    # a failure warns, as in the engine's workers (numa_bind_to_node)
+    numa_bind_to_node(gpu.index, f"weight cache rank {rank}")
     t0 = time.perf_counter()
     # Hold the GPU first: until then servers and `stop` cannot see this daemon.
     path = socket_path(gpu)
