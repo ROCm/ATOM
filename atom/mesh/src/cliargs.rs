@@ -332,6 +332,10 @@ pub struct CliArgs {
     )]
     pub encode_policy: Option<String>,
 
+    /// Seconds to wait for an encode worker before prefill encodes the media itself
+    #[arg(long, default_value_t = 30, help_heading = "PD Disaggregation")]
+    pub encode_timeout_secs: u64,
+
     /// ATOM-only policy for mapping selected prefill DP ranks to decode DP ranks; idx2idx
     /// selects decode first and prefill among the workers on its rank
     #[arg(long, default_value = "none", value_parser = ["none", "idx2idx"], help_heading = "PD Disaggregation")]
@@ -634,6 +638,7 @@ impl CliArgs {
         let encode = EncodeConfig {
             urls: self.encode.clone(),
             policy: self.encode_policy.as_ref().map(|p| self.parse_policy(p)),
+            timeout_secs: self.encode_timeout_secs,
         };
         let mode = if self.pd_disaggregation {
             RoutingMode::PrefillDecode {
@@ -1033,6 +1038,8 @@ mod tests {
                 "http://encode2:8000",
                 "--encode-policy",
                 "round_robin",
+                "--encode-timeout-secs",
+                "7",
             ])
             .expect("--encode and --encode-policy should parse");
             match cli.command {
@@ -1050,6 +1057,7 @@ mod tests {
             vec!["http://encode1:8000", "http://encode2:8000"]
         );
         assert!(matches!(encode.policy, Some(PolicyConfig::RoundRobin)));
+        assert_eq!(encode.timeout_secs, 7);
         assert_eq!(config.mode.worker_count(), 4);
 
         // Only the HTTP PD router of the atom backend sends to encode workers.
@@ -1108,6 +1116,7 @@ impl Default for CliArgs {
             decode_policy: None,
             encode: Vec::new(),
             encode_policy: None,
+            encode_timeout_secs: 30,
             atom_pd_rank_mapping_policy: "none".to_string(),
             atom_pd_concurrent: false,
             worker_startup_timeout_secs: 1800,
