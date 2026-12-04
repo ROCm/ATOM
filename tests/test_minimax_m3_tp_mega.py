@@ -572,7 +572,7 @@ def test_a_paired_layer_runs_its_input_norm_through_the_block_op(
     assert world.log == ["fused_allreduce_rmsnorm"]  # the post-attention norm
 
 
-def _refuse(hidden):
+def _refuse(hidden, valid=None):
     raise NotImplementedError("no tuned row")
 
 
@@ -583,8 +583,8 @@ def test_a_step_the_chain_does_not_serve_takes_the_standard_path(m3, world, chai
     moe = _moe(world.real_moe, None)
     moe._forward = lambda hidden: hidden * 7
     moe._tp_small_chain = {
-        "serves": lambda hidden: hidden * 5,
-        "declines": lambda hidden: None,
+        "serves": lambda hidden, valid=None: hidden * 5,
+        "declines": lambda hidden, valid=None: None,
         "refuses": _refuse,
     }[chain]
     hidden = torch.ones(40, 4)
@@ -598,7 +598,7 @@ def test_the_load_probe_keeps_the_chain_only_where_aiter_serves_it(m3, world, ch
     refusal leaves the block on MegaMoE on every step."""
     seen = []
 
-    def serves(hidden):
+    def serves(hidden, valid=None):
         seen.append(tuple(hidden.shape))
         return hidden
 
@@ -607,7 +607,7 @@ def test_the_load_probe_keeps_the_chain_only_where_aiter_serves_it(m3, world, ch
     moe.register_buffer("tp_small_router_weight", moe.tp_small["router_weight"])
     moe._tp_small_chain = {
         "serves": serves,
-        "declines": lambda hidden: None,
+        "declines": lambda hidden, valid=None: None,
         "refuses": _refuse,
     }[chain]
     moe.post_load()
@@ -626,7 +626,7 @@ def test_the_load_probe_drops_only_the_window_aiter_does_not_serve(m3, world):
     refused there): the small window stays, 449-512 row steps run MegaMoE."""
     for decline in (lambda hidden: None, _refuse):
 
-        def chain(hidden, decline=decline):
+        def chain(hidden, valid=None, decline=decline):
             return decline(hidden) if hidden.shape[0] > 128 else hidden
 
         moe = _small_moe(world, [])
@@ -651,7 +651,7 @@ def test_the_chain_is_off_by_its_switch(m3, world, monkeypatch):
     moe = _small_moe(world, [])
     moe.tp_small = {"router_weight": torch.ones(2, 8)}
     moe.register_buffer("tp_small_router_weight", moe.tp_small["router_weight"])
-    moe._tp_small_chain = lambda hidden: hidden
+    moe._tp_small_chain = lambda hidden, valid=None: hidden
     moe.post_load()
     assert moe.tp_small is None and not hasattr(moe, "tp_small_router_weight")
 
@@ -665,20 +665,47 @@ def test_an_unpaired_block_builds_no_chain_buffers(m3, world):
     assert moe._tp_small_weights(None, None) is None
 
 
-def test_a_graph_buckets_pad_rows_reach_the_chain_as_zeros(m3, world, monkeypatch):
+@pytest.mark.parametrize("masks", [False, True])
+def test_a_graph_buckets_pad_rows_reach_the_chain_as_zeros(
+    m3, world, monkeypatch, masks
+):
     """The step's real row count (`pass_scheduled_tokens_gpu`) is below the
-    bucket's rows: the chain, which takes no row count, sees zeros past it."""
+    bucket's rows: an aiter router that takes it (``num_valid_rows``) gets the
+    rows as they are plus the count; otherwise the chain sees zeros past it."""
     from atom.utils import forward_context
 
     monkeypatch.setattr(
         forward_context, "pass_scheduled_tokens_gpu", lambda rows: torch.tensor(5)
     )
+    monkeypatch.setattr(m3, "_route_takes_valid_rows", lambda: masks)
     seen = []
     moe = _moe(world.real_moe, None)
-    moe._tp_small_chain = lambda hidden: seen.append(hidden) or hidden
+    moe._tp_small_chain = (
+        lambda hidden, valid=None: seen.append((hidden, valid)) or hidden
+    )
     hidden = torch.full((8, 4), 3.0)
     out = moe._tp_small_forward(hidden)
     torch.testing.assert_close(out[:5], hidden[:5])
-    assert out[5:].abs().sum() == 0
-    assert seen[0] is out
+    if masks:
+        assert seen[0][0] is hidden and int(seen[0][1]) == 5
+    else:
+        assert out[5:].abs().sum() == 0 and seen[0][1] is None
+        assert seen[0][0] is out
     torch.testing.assert_close(hidden, torch.full((8, 4), 3.0))  # input untouched
+
+
+def test_the_standard_path_fallback_sees_zero_pad_rows(m3, world, monkeypatch):
+    """With the count passed to aiter, a step aiter declines still reaches the
+    standard path with its pad rows zeroed."""
+    from atom.utils import forward_context
+
+    monkeypatch.setattr(
+        forward_context, "pass_scheduled_tokens_gpu", lambda rows: torch.tensor(5)
+    )
+    monkeypatch.setattr(m3, "_route_takes_valid_rows", lambda: True)
+    moe = _moe(world.real_moe, None)
+    moe._tp_small_chain = lambda hidden, valid=None: None
+    moe._forward = lambda hidden: hidden * 7
+    out = moe._tp_small_forward(torch.full((8, 4), 3.0))
+    torch.testing.assert_close(out[:5], torch.full((5, 4), 21.0))
+    assert out[5:].abs().sum() == 0

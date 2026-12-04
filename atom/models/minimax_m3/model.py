@@ -3,6 +3,7 @@
 
 """Inference-only MiniMax-M3 model support for ATOM."""
 
+import functools
 import itertools
 import logging
 from typing import ClassVar
@@ -201,6 +202,19 @@ def _tp_mega_layer(config: PretrainedConfig, layer_id: int) -> bool:
 # takes the smallest of them itself), and 57-64 requests (aiter's 449-512 row
 # chain); between and above them MegaMoE is the faster kernel.
 TP_SMALL_WINDOWS = {(8, 128): (8, 64, 128), (449, 512): (512,)}
+
+
+@functools.cache
+def _route_takes_valid_rows() -> bool:
+    """Whether aiter's `moe_route_quant` masks a step's pad rows itself
+    (``num_valid_rows``), so the decode-size path need not zero them first."""
+    try:
+        import inspect
+
+        from aiter.fused_moe import moe_route_quant
+    except ImportError:
+        return False
+    return "num_valid_rows" in inspect.signature(moe_route_quant).parameters
 
 
 def _rope_theta(config: PretrainedConfig) -> float:
@@ -571,27 +585,41 @@ class MiniMaxM3MoE(nn.Module):
         graph buckets' are probed at load (`post_load`)."""
         from atom.utils.forward_context import pass_scheduled_tokens_gpu
 
-        # A graph bucket's pad rows hold stale activations. The chain takes no
-        # row count: zero them, so they route like any other finite row.
+        # A graph bucket's pad rows hold stale activations: they must route
+        # like zero rows. An aiter router that takes the real row count
+        # (`num_valid_rows`) masks them inside its launch; otherwise zero them
+        # here first (one more pass over the rows).
         rows = hidden_states.shape[0]
         valid = pass_scheduled_tokens_gpu(rows)
-        if valid is not None:
-            row_ids = self._tp_small_row_ids.get(rows)
-            if row_ids is None:
-                row_ids = torch.arange(rows, device=hidden_states.device).view(rows, 1)
-                self._tp_small_row_ids[rows] = row_ids
-            hidden_states = torch.where(
-                row_ids < valid.view(1, 1),
-                hidden_states,
-                torch.zeros((), dtype=hidden_states.dtype, device=hidden_states.device),
-            )
+        if valid is not None and not _route_takes_valid_rows():
+            hidden_states, valid = self._zero_pad_rows(hidden_states, valid), None
         try:
-            output = self._tp_small_chain(hidden_states)
+            output = self._tp_small_chain(hidden_states, valid)
         except NotImplementedError:
             output = None
-        return self._forward(hidden_states) if output is None else output
+        if output is not None:
+            return output
+        if valid is not None:
+            hidden_states = self._zero_pad_rows(hidden_states, valid)
+        return self._forward(hidden_states)
 
-    def _tp_small_chain(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+    def _zero_pad_rows(
+        self, hidden_states: torch.Tensor, valid: torch.Tensor
+    ) -> torch.Tensor:
+        rows = hidden_states.shape[0]
+        row_ids = self._tp_small_row_ids.get(rows)
+        if row_ids is None:
+            row_ids = torch.arange(rows, device=hidden_states.device).view(rows, 1)
+            self._tp_small_row_ids[rows] = row_ids
+        return torch.where(
+            row_ids < valid.view(1, 1),
+            hidden_states,
+            torch.zeros((), dtype=hidden_states.dtype, device=hidden_states.device),
+        )
+
+    def _tp_small_chain(
+        self, hidden_states: torch.Tensor, valid: torch.Tensor | None = None
+    ) -> torch.Tensor | None:
         """aiter's decode MoE chain: router + top-k + activation quant
         (`moe_route_quant`), then the routed experts with the MXFP8 shared
         expert folded in (`fused_moe`, ``shared_folded``) -> the TP-partial
@@ -601,11 +629,15 @@ class MiniMaxM3MoE(nn.Module):
         from aiter.fused_moe import fused_moe, moe_route_quant
 
         small, experts = self.tp_small, self.experts
+        # (``valid``: the step's real row count, only passed to an aiter
+        # router that takes it -- `_route_takes_valid_rows`)
+        extra = {} if valid is None else {"num_valid_rows": valid}
         routed = moe_route_quant(
             hidden_states,
             small["router_weight"],
             small["router_bias"],
             float(self.routed_scaling_factor),
+            **extra,
         )
         if routed is None:
             return None
