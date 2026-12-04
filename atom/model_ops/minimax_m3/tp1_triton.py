@@ -2,9 +2,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Triton versions of aiter's MiniMax-M3.1 TP1 norm kernels (``aiter.ops.
-m3_tp1_prefill``'s ``norm_mx`` and ``mx8_quant``), with the same signatures and
-the same bits.
+"""The MiniMax-M3.1 TP1 norm kernels (``norm_mx`` and ``mx8_quant``), ported
+from the HIP ops of ROCm/aiter#9049 (closed; "aiter's" below means them), with
+their signatures and their bits.
 
 ``mx8_quant``: ``fp8_groups`` (``quantize_fp8``'s group math, the same MXFP8
 rule) over 32-element groups of the flattened tensor; the codes go row-major or

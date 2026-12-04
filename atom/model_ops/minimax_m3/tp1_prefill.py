@@ -20,8 +20,8 @@ A layer runs:
   it themselves (``materialize``).
 
 Every op is an opaque custom op: the model runs under torch.compile even with
---enforce-eager. Kernels (``norm_mx``, ``mx8_quant``): ATOM's Triton build
-(``tp1_triton``) or aiter's ``m3_tp1_prefill`` (`_load_ops`).
+--enforce-eager. Kernels (``norm_mx``, ``mx8_quant``): ATOM's Triton / Gluon
+build (``tp1_triton``).
 """
 
 import logging
@@ -35,15 +35,11 @@ from atom.utils.custom_register import direct_register_custom_op
 
 
 def _load_ops():
-    """The fused norm / MXFP8 quant ops: ATOM's Triton port (`tp1_triton`, the
-    default) or aiter's HIP build (`ATOM_M3_TP1_NORM_BACKEND=aiter`, needs
-    ROCm/aiter#9049). Both take the same arguments and the same NORM_* sets."""
+    """The fused norm / MXFP8 quant ops (`tp1_triton`), or None without a Triton
+    that has Gluon's AMD buffer ops."""
     try:
-        if envs.ATOM_M3_TP1_NORM_BACKEND == "aiter":
-            from aiter.ops import m3_tp1_prefill as ops
-        else:
-            from atom.model_ops.minimax_m3 import tp1_triton as ops
-    except ImportError:  # no Triton, or an aiter without the m3_tp1 ops
+        from atom.model_ops.minimax_m3 import tp1_triton as ops
+    except ImportError:
         return None
     return ops
 
@@ -76,7 +72,7 @@ def _deployment(atom_config) -> bool:
 
 
 def path_enabled(atom_config) -> bool:
-    """`_deployment` with aiter's ops (a compile cache key factor)."""
+    """`_deployment` with the ops (a compile cache key factor)."""
     return _deployment(atom_config) and kernels_available()
 
 
@@ -90,9 +86,7 @@ def model_enabled(atom_config, hidden_size: int) -> bool:
     if not _deployment(atom_config):
         return False
     if not kernels_available():
-        backend = envs.ATOM_M3_TP1_NORM_BACKEND
-        ops = "aiter's m3_tp1_prefill ops" if backend == "aiter" else "Triton"
-        need = ops if _K is None else "a gfx950 GPU"
+        need = "Triton" if _K is None else "a gfx950 GPU"
         logger.info(f"MiniMax-M3 TP1 prefill path off: it needs {need}")
         return False
     return (
