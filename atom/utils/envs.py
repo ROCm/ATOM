@@ -1336,7 +1336,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4", "0") == "1"
     ),
     # MiniMax-M3 `--moe-backend mega` on pure TP: decode-size steps (8-128
-    # rows) run aiter's decode MoE chain (`moe_route_quant` +
+    # and 449-512 rows) run aiter's MoE chain (`moe_route_quant` +
     # `fused_moe(shared_folded=True)`), TP-partial, all-reduced by the next
     # layer's fused AR + RMSNorm, instead of the MegaMoE kernel. "0": MegaMoE
     # on every step. No effect on an aiter without the chain.

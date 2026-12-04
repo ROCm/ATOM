@@ -195,12 +195,12 @@ def _tp_mega_layer(config: PretrainedConfig, layer_id: int) -> bool:
     )
 
 
-# The rows aiter's decode MoE chain serves (`MiniMaxM3MoE.tp_small_rows`):
+# The row windows aiter's MoE chain serves (`MiniMaxM3MoE.tp_small_rows`),
+# each with the row counts probed at load (the graph buckets inside it):
 # 1-16 requests of a DSpark k=7 decode step (the mono path, where enabled,
-# takes the smallest of them itself); above it MegaMoE is the faster kernel.
-TP_SMALL_ROWS = (8, 128)
-# The row counts probed at load: the window's ends and a middle bucket.
-TP_SMALL_PROBE_ROWS = (8, 64, 128)
+# takes the smallest of them itself), and 57-64 requests (aiter's 449-512 row
+# chain); between and above them MegaMoE is the faster kernel.
+TP_SMALL_WINDOWS = {(8, 128): (8, 64, 128), (449, 512): (512,)}
 
 
 def _rope_theta(config: PretrainedConfig) -> float:
@@ -444,6 +444,8 @@ class MiniMaxM3MoE(nn.Module):
         # (Row ids per row count, for the pad-row mask: built on the first such
         # step, a capture warmup included -- the buffer outlives the graph.)
         self._tp_small_row_ids: dict[int, torch.Tensor] = {}
+        # The row windows of `TP_SMALL_WINDOWS` the load probe kept (`post_load`).
+        self.tp_small_windows: tuple[tuple[int, int], ...] = tuple(TP_SMALL_WINDOWS)
         if self.tp_mega:
             if self.fuse_shared_experts or not getattr(config, "n_shared_experts", 0):
                 raise ValueError(
@@ -554,7 +556,7 @@ class MiniMaxM3MoE(nn.Module):
         so `tp_mega_forward` and `tp_mega_next_norm` agree without any state."""
         if self.tp_small is None or self.tp_small_layers is None:
             return False
-        if not TP_SMALL_ROWS[0] <= rows <= TP_SMALL_ROWS[1]:
+        if not any(lo <= rows <= hi for lo, hi in self.tp_small_windows):
             return False
         # (A hook on this layer's output, or a pre-hook on the next layer's
         # input, reads the block's output as all-reduced -- as `sp_prefill`.)
@@ -631,10 +633,11 @@ class MiniMaxM3MoE(nn.Module):
 
     def post_load(self) -> None:
         """Once every weight is final (`run_post_load_hooks`): run aiter's
-        decode chain once per graph-bucket row count of its window, outside
-        any graph capture -- its kernels and derived weights are built here --
-        and keep it only if aiter serves them all; else MegaMoE on every
-        step, as without the chain."""
+        chain once per graph-bucket row count of each window, outside any
+        graph capture -- its kernels and derived weights are built here --
+        and keep a window only if aiter serves all of its probe rows (an
+        older aiter has no 449-512 row chain); with no window left, MegaMoE
+        on every step, as without the chain."""
         if self.tp_small is None:
             return
         if not envs.ATOM_M3_TP_SMALL_MOE or self.tp_small_layers is None:
@@ -643,22 +646,33 @@ class MiniMaxM3MoE(nn.Module):
             self._drop_tp_small()
             return
         weight = self.tp_small["router_weight"]
-        why = None
-        try:
-            for rows in TP_SMALL_PROBE_ROWS:
-                hidden = torch.zeros(
-                    (rows, weight.shape[1]), dtype=torch.bfloat16, device=weight.device
+        kept = []
+        for window, probe_rows in TP_SMALL_WINDOWS.items():
+            why = None
+            try:
+                for rows in probe_rows:
+                    hidden = torch.zeros(
+                        (rows, weight.shape[1]),
+                        dtype=torch.bfloat16,
+                        device=weight.device,
+                    )
+                    if self._tp_small_chain(hidden) is None:
+                        why = f"aiter's router chain serves no {rows}-row step"
+                        break
+            except NotImplementedError as error:
+                why = str(error)
+            if why is None:
+                kept.append(window)
+            else:
+                logger.warning(
+                    "%s: %d-%d row steps stay on MegaMoE (%s)",
+                    self.layer_name,
+                    *window,
+                    why,
                 )
-                if self._tp_small_chain(hidden) is None:
-                    why = f"aiter's router chain serves no {rows}-row step"
-                    break
-        except NotImplementedError as error:
-            why = str(error)
-        if why is not None:
+        self.tp_small_windows = tuple(kept)
+        if not kept:
             self._drop_tp_small()
-            logger.warning(
-                "%s: decode-size steps stay on MegaMoE (%s)", self.layer_name, why
-            )
 
     def _drop_tp_small(self) -> None:
         """MegaMoE on every step from here on: the chain's buffers are freed."""

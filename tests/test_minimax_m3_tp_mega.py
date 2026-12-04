@@ -15,6 +15,7 @@ collective ops replaced, so each all-reduce is counted where it happens.
 
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -303,6 +304,7 @@ def _moe(cls, backend):
     moe.tp_small = None
     moe.tp_small_layers = None
     moe._tp_small_row_ids = {}
+    moe.tp_small_windows = tuple(sys.modules[cls.__module__].TP_SMALL_WINDOWS)
     moe.layer_name = "model.layers.1.block_sparse_moe"
     return moe
 
@@ -471,11 +473,12 @@ def _small_moe(world, calls, tapped=False, pre_hooked=False):
 @pytest.mark.parametrize(
     "rows, small",
     [(1, False), (7, False), (8, True), (64, True), (128, True)]
-    + [(129, False), (256, False), (8192, False)],
+    + [(129, False), (256, False), (448, False), (449, True), (512, True)]
+    + [(513, False), (8192, False)],
 )
 def test_only_a_decode_size_step_runs_the_decode_chain(m3, world, rows, small):
-    """8-128 rows: aiter's decode MoE chain, TP-partial, and no kernel launch;
-    any other step: the MegaMoE kernel, all-reduced there."""
+    """8-128 and 449-512 rows: aiter's MoE chain, TP-partial, and no kernel
+    launch; any other step: the MegaMoE kernel, all-reduced there."""
     calls = []
     moe = _small_moe(world, calls)
     hidden = torch.ones(rows, 4)
@@ -609,12 +612,30 @@ def test_the_load_probe_keeps_the_chain_only_where_aiter_serves_it(m3, world, ch
     }[chain]
     moe.post_load()
     if chain == "serves":
-        assert seen == [(rows, 8) for rows in m3.TP_SMALL_PROBE_ROWS]
-        assert moe.tp_small_rows(64)
+        probes = [rows for window in m3.TP_SMALL_WINDOWS.values() for rows in window]
+        assert seen == [(rows, 8) for rows in probes]
+        assert moe.tp_small_rows(64) and moe.tp_small_rows(512)
     else:
         assert moe.tp_small is None
         assert not moe.tp_small_rows(64)
         assert not hasattr(moe, "tp_small_router_weight")  # the buffers are freed
+
+
+def test_the_load_probe_drops_only_the_window_aiter_does_not_serve(m3, world):
+    """An aiter with the 8-128 row chain but not the 449-512 one (declined or
+    refused there): the small window stays, 449-512 row steps run MegaMoE."""
+    for decline in (lambda hidden: None, _refuse):
+
+        def chain(hidden, decline=decline):
+            return decline(hidden) if hidden.shape[0] > 128 else hidden
+
+        moe = _small_moe(world, [])
+        moe.tp_small = {"router_weight": torch.ones(2, 8)}
+        moe._tp_small_chain = chain
+        moe.post_load()
+        assert moe.tp_small is not None
+        assert moe.tp_small_windows == ((8, 128),)
+        assert moe.tp_small_rows(64) and not moe.tp_small_rows(512)
 
 
 def test_the_chain_is_off_by_its_switch(m3, world, monkeypatch):
