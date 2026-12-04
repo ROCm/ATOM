@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use axum::{http::HeaderMap, response::Response};
 use tracing::debug;
 
+use super::engine::atom::pair::AtomPairs;
 use super::{
     completion_adapter::{
         completion_to_generate, wrap_generate_response_as_completion,
@@ -45,7 +46,13 @@ impl GrpcPDRouter {
         }
 
         let worker_registry = ctx.worker_registry.clone();
-        let pipeline = Pipeline::new_pd(worker_registry.clone(), ctx.policy_registry.clone());
+        let mapping = ctx.router_config.atom_pd_rank_mapping_policy;
+        let pipeline = Pipeline::new_pd(
+            worker_registry.clone(),
+            ctx.policy_registry.clone(),
+            ctx.router_config.grpc_prefill_on_decode_rank(),
+        );
+        let pipeline = pipeline.with_atom_pairs(AtomPairs::new(worker_registry.clone(), mapping));
 
         Ok(GrpcPDRouter {
             worker_registry,

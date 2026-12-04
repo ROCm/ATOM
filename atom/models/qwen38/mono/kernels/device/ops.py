@@ -223,7 +223,12 @@ def torch_tree(vals):
 
 
 def _no_neg():
-    return ir.Attribute.parse("#rocdl<mfma_neg_modifier none>")
+    # FlyDSL 0.5.5's LLVM spells the enum attribute ``#rocdl.mfma_neg_modifier<none>``; earlier
+    # FlyDSL releases parse only ``#rocdl<mfma_neg_modifier none>``.
+    try:
+        return ir.Attribute.parse("#rocdl.mfma_neg_modifier<none>")
+    except ir.MLIRError:
+        return ir.Attribute.parse("#rocdl<mfma_neg_modifier none>")
 
 
 def mfma_f64_16x16x4(a, b, c):
