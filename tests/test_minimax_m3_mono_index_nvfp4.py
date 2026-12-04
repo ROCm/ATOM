@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Mono over an NVFP4 index cache (gfx950, single-buffer 9216 B pages): the block
 scores of ``build_index_score_kernel(nvfp4=True)`` against aiter's
 ``score_flydsl_nvfp4`` (``k_round="e4m3"`` with an e4m3 q, the served combination: K =
@@ -16,8 +17,9 @@ import sys
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-aiter = pytest.importorskip("aiter")
+aiter = require_gpu_stack("aiter")
 pytest.importorskip("flydsl")
 KERNELS = os.environ.get("ATOM_NVFP4_AITER_KERNELS")
 VLLM_REF = os.environ.get("ATOM_NVFP4_VLLM_REF")

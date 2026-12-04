@@ -9,8 +9,9 @@ from types import SimpleNamespace
 from typing import NamedTuple
 
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
+require_gpu_stack("aiter")
 pytest.importorskip("flydsl")
 
 from atom.models.kimi_k3.mono.build_plan import K3Plan, k1_constants, k2_constants

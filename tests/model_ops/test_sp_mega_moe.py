@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """CPU checks of SP MegaMoE dispatch, tiling and setup agreement."""
 
 import sys
@@ -8,6 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
 from atom.model_ops.fused_moe import sp_mega_moe as fusion
 from atom.model_ops.fused_moe.sp_mega_moe import SPMegaMoE, TPMegaMoE, local_token_tile
@@ -44,7 +47,7 @@ def test_small_decode_batches_keep_the_native_moe():
     """AITER's own resolver: at SP4, M3's MXFP4 SwiGLU MoE quantizes to FP4,
     so MegaMoE runs, from 256 global tokens, 64 rows a rank. First in the
     module, so that on a GPU host it imports the real MoE before any stub."""
-    resolver = pytest.importorskip("aiter.fused_moe")
+    resolver = require_gpu_stack("aiter.fused_moe")
     if not hasattr(resolver, "resolve_activation_dtype"):
         pytest.skip("AITER without resolve_activation_dtype")
     from atom.model_ops import moe

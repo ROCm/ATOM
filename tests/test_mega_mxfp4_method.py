@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 from types import SimpleNamespace
 
@@ -251,6 +253,7 @@ def test_mega_rejects_the_legacy_shared_expert_fusion(monkeypatch):
         "get_current_atom_config",
         lambda: SimpleNamespace(moe_backend="mega", enable_expert_parallel=True),
     )
+    monkeypatch.setattr(moe_mod, "sp_is_enabled", lambda: False)
     layer = SimpleNamespace(
         quant_method=object.__new__(moe_mod.MegaMxfp4MoEMethod),
         expert_layout=SimpleNamespace(mode=moe_mod.SharedExpertMode.LEGACY_AITER),
