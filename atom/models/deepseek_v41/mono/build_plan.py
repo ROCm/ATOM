@@ -462,8 +462,8 @@ class StepPlan:
         keys += self.col_gathers(s).values()
         keys += [self.compress_key(s, ratio) for ratio, _ in self.compress_eps]
         keys += [
-            self.lm_head_key(s), self.engram_key(s), self.draft_ctx_key(s),
-            self.draft_head_key(s),
+            self.lm_head_key(s), self.engram_key(s), self.engram_gate_key(s),
+            self.draft_ctx_key(s), self.draft_head_key(s),
         ]  # fmt: skip
         return tuple(key for key in dict.fromkeys(keys) if key is not None)
 
@@ -500,6 +500,34 @@ class StepPlan:
             return None
         split, n = rows
         return eg.EngramBuild(rows=n, tp=self.tp, eps=self.engram_eps, split=split)
+
+    def engram_hosts(self, s: int) -> bool:
+        """Whether an s-row step's Engram projections run in earlier layers'
+        launches (``kl.LayerBuild.engram_host``: layer 0's the first Engram
+        layer's, an Engram layer's the next one's), the Engram launch then its
+        gate alone (``engram_gate_key``): a sharded step's whose Engram launch
+        serves (``engram_rows``)."""
+        rows = None if self.engram_eps is None else self.engram_rows(s)
+        return rows is not None and rows[0]
+
+    def engram_gate_key(self, s: int) -> eg.EngramBuild | None:
+        """The Engram gate alone at s rows (``engram_key``'s, mode 2: on the
+        partials a host layer's launch left), None where no layer kernel build
+        of the step hosts a projection (``kl.engram_host_build``)."""
+        return _memoized(StepPlan._engram_gate_key_at, self, s)
+
+    def _engram_gate_key_at(self, s: int) -> eg.EngramBuild | None:
+        key = self.engram_key(s)
+        if key is None or not self.engram_hosts(s):
+            return None
+        builds = (
+            build
+            for post in dict.fromkeys(self.stage_post_keys(s))
+            for build in self.fused_builds(s, post=post).values()
+        )
+        if all(kl.engram_host_build(build) is None for build in builds):
+            return None
+        return replace(key, mode=2)
 
     def draft_ctx_key(self, s: int) -> dc.DraftCtxBuild | None:
         """The draft context write's build at s rows, its taps from TAPG where
@@ -581,7 +609,12 @@ class StepPlan:
         if self.attn_mla_rowgroup(s, post, compresses=ratio > 0):
             post = replace(post, attn_mla_rowgroup=True)
         if not ratio:
-            return kl.LayerBuild(pre=pre, post=post)
+            # layer 0 and an Engram layer (no fold, no index): an Engram
+            # projection's host (``engram_hosts``)
+            host = self.engram_hosts(s) and (
+                pre.embed_in or not (pre.fold or pre.feeds_index)
+            )
+            return kl.LayerBuild(pre=pre, post=post, engram_host=host)
         eps, k_eps = dict(self.compress_eps)[ratio]
         return kl.LayerBuild(
             pre=pre, post=post, compress_ratio=ratio, compress_eps=eps,

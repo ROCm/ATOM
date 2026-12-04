@@ -140,15 +140,17 @@ class RunBuild:
 
 def runnable(key: kl.LayerBuild) -> bool:
     """An ordinary layer build the run kernel takes: TP8, sharded, slice_x8,
-    folding; no indexer, compressor, aux tap, embedding, token parallel,
-    timeline, DP attention, MegaMoE, rowgroup units or collapse."""
+    folding; no indexer, compressor, Engram projection, aux tap, embedding,
+    token parallel, timeline, DP attention, MegaMoE, rowgroup units or
+    collapse."""
     pre, post = key.pre, key.post
     return (
         pre.tp == 8 and pre.shard and pre.slice_x8 and pre.fold
         and not pre.feeds_index and not pre.aux and pre.tap_plane < 0
         and not pre.embed_in and not pre.tok_par and not pre.timeline
         and pre.tokens <= RUN_MAX_TOKENS
-        and not key.compress_ratio and post.index_bound_max == 0
+        and not key.compress_ratio and not key.engram_host
+        and post.index_bound_max == 0
         and post.dp_ranks == 1 and not post.experts_mega
         and not post.attn_mla_rowgroup and not post.collapse_out
     )  # fmt: skip

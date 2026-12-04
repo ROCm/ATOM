@@ -416,9 +416,10 @@ def check_run(rkey: lr.RunBuild) -> None:
 
 def engram_regions(key: eg.EngramBuild) -> list[RegionDecl]:
     """The Engram gate's (``kernels.engram``): the projection CTAs' flags the
-    gate stage polls (EPF), and (``split``: a rank's columns of every row)
-    the gate's every-rank exchange of its row sums (ENG)."""
-    regions = [RegionDecl("epf", P, "eng.project")]
+    gate stage polls (EPF; none where the gate runs alone, mode 2, on a host
+    layer's partials), and (``split``: a rank's columns of every row) the
+    gate's every-rank exchange of its row sums (ENG)."""
+    regions = [] if key.mode == 2 else [RegionDecl("epf", P, "eng.project")]
     if key.split:
         regions.append(RegionDecl("eng", P, "eng.gate", exchange=True))
     return regions
