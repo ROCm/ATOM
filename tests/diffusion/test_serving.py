@@ -817,3 +817,39 @@ def test_a_malformed_index_is_a_missing_one(tmp_path):
 
     tmp_path.joinpath("model_index.json").write_text("{not json")
     assert pipeline_class_for_checkpoint(str(tmp_path)) is None
+
+
+def test_submit_wakes_the_dispatch_loop(monkeypatch):
+    """Submitting while the dispatcher blocks wakes it without its poll timeout."""
+    import threading
+
+    class WaitingQueue(queue.Queue):
+        def __init__(self):
+            super().__init__()
+            self.waiting = threading.Event()
+
+        def get(self, block=True, timeout=None):
+            if block and timeout is not None:
+                self.waiting.set()
+                timeout = 5.0
+            return super().get(block=block, timeout=timeout)
+
+    engine = make_engine()
+    outputs = WaitingQueue()
+    engine.manager.outputs = outputs
+    sent = threading.Event()
+    send = engine.manager.send
+
+    def record_send(request):
+        send(request)
+        sent.set()
+
+    monkeypatch.setattr(engine.manager, "send", record_send)
+    engine.start()
+    try:
+        assert outputs.waiting.wait(2.0)
+        job = engine.submit(make_job())
+        assert sent.wait(2.0), "dispatcher stayed blocked after submit"
+        assert engine.manager.sent[0].job_id == job.job_id
+    finally:
+        engine.close()
