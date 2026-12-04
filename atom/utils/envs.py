@@ -186,6 +186,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Experimental gfx1250 Gluon decode and TDM verification paths.
     "ATOM_KDA_CONV1D_GLUON": lambda: _flag_env("ATOM_KDA_CONV1D_GLUON", "0"),
     "ATOM_KDA_CONV1D_FAST_SILU": lambda: _flag_env("ATOM_KDA_CONV1D_FAST_SILU", "0"),
+    "ATOM_KDA_IN_PROJ_ALIGN_256B": lambda: _flag_env("ATOM_KDA_IN_PROJ_ALIGN_256B", "0"),
     # Optional standalone OpenTelemetry tracing (read once per process).
     "ATOM_ENABLE_OTEL_TRACE": lambda: os.getenv("ATOM_ENABLE_OTEL_TRACE", "0").lower()
     in {"1", "true"},
