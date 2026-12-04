@@ -360,8 +360,17 @@ impl AtomPairs {
         // else with its Complete, when the prefill has ended.
         let hop_isl = decode_request.prompt_token_ids.len();
         let mut hop_done = None;
+        // D's API process prepares the decode leg while P prefills: a round trip the
+        // decode's submit would otherwise wait for after P's answer, on the way to the
+        // first token.
+        let (answer, prepared) = tokio::join!(
+            start_prefill(calls, prefill, &prefill_client, prefill_request),
+            calls.prepare(&decode_client, &mut decode_request, true),
+        );
+        let answer = answer?;
+        let prepared = prepared.map_err(decode_error)?;
         let (kv, prefill_end) =
-            match start_prefill(calls, prefill, &prefill_client, prefill_request).await? {
+            match answer {
                 PrefillAnswer::Early(kv, rest) => {
                     (kv, Some(PrefillEnd::follow(rest, prefill_load)))
                 }
@@ -379,8 +388,10 @@ impl AtomPairs {
             .map_err(|e| bad_gateway(format!("Prefill kv_transfer_params parse error: {e}")))?;
         adapter.enrich_decode_kv(&mut kv, &ctx).map_err(internal)?;
         decode_request.kv_transfer_params_json = Some(kv.to_string());
+        let streamed = decode_request.stream;
         let Some(mut prefill_end) = prefill_end else {
-            let stream = open_decode(calls, decode, &decode_client, decode_request).await?;
+            let opening = calls.start_prepared(decode, &decode_client, decode_request, prepared);
+            let stream = open_stream(opening, streamed).await?;
             if let Some(done) = hop_done {
                 let ms = done.elapsed().as_secs_f64() * 1e3;
                 tracing::info!(isl = hop_isl, ms, "HOP decode_opened");
@@ -389,7 +400,8 @@ impl AtomPairs {
         };
         // D receives while P still prefills. P failing first ends the pair with P's
         // error; leaving here drops `prefill_end`, which hangs up on P.
-        let opening = open_decode(calls, decode, &decode_client, decode_request);
+        let opening = calls.start_prepared(decode, &decode_client, decode_request, prepared);
+        let opening = open_stream(opening, streamed);
         tokio::pin!(opening);
         let stream = loop {
             tokio::select! {
@@ -716,15 +728,28 @@ async fn open_decode(
     client: &AtomClient,
     request: GenerateRequest,
 ) -> Result<AtomStream, EngineError> {
-    let (streamed, started) = (request.stream, Instant::now());
-    let opened = match calls.start(decode, client, request).await {
+    let streamed = request.stream;
+    open_stream(calls.start(decode, client, request), streamed).await
+}
+
+/// D's stream from its call's start, `starting`.
+async fn open_stream(
+    starting: impl Future<Output = Result<super::Responses, EngineError>>,
+    streamed: bool,
+) -> Result<AtomStream, EngineError> {
+    let started = Instant::now();
+    let opened = match starting.await {
         Ok(responses) => AtomStream::start(responses, streamed, started).await,
         Err(e) => Err(e),
     };
-    opened.map_err(|e| match e {
+    opened.map_err(decode_error)
+}
+
+fn decode_error(e: EngineError) -> EngineError {
+    match e {
         EngineError::Transport(s) => bad_gateway(format!("Decode server error: {s}")),
         e => e,
-    })
+    }
 }
 
 /// Evaluation timing (HOP lines): wall clock in ms, to join with the engines' logs.

@@ -4,6 +4,7 @@
 """The Session's engine_v1 codec: a SubmitBatch decodes to what preprocess takes, each
 buffer read through its ref, and the server's messages carry what a client reads."""
 
+import array
 import struct
 
 import pytest
@@ -101,7 +102,7 @@ def test_a_submit_batch_decodes_to_what_preprocess_takes():
     assert kind == "submit"
     assert request == frames.SubmitRequest(
         seq_id=(1 << 24) - 1,
-        prompt_token_ids=[0, 5, 70000, 2**31 - 1],
+        prompt_token_ids=array.array("i", [0, 5, 70000, 2**31 - 1]),
         sampling={"temperature": 0.6, "top_k": 20, "top_p": 0.95, "max_tokens": 77},
         ignore_eos=True,
         structured={
@@ -155,7 +156,8 @@ def test_buffers_are_read_through_their_refs_in_shared_or_separate_frames():
         pb.RequestSpec(seq_id=3, prompt_token_ids=ref(1, 12)),
     ]
     _, items = frames.decode_client(submit(specs, shared, le32(6)))
-    prompts = [(r.seq_id, r.prompt_token_ids) for r in items]
+    assert all(isinstance(r.prompt_token_ids, array.array) for r in items)
+    prompts = [(r.seq_id, list(r.prompt_token_ids)) for r in items]
     assert prompts == [(1, [4, 5]), (2, [6]), (3, [1, 2, 3])]
 
 
@@ -184,7 +186,7 @@ def test_a_request_the_session_cannot_read_is_rejected_alone():
         for n, fields in unreadable.items()
     ]
     _, items = frames.decode_client(submit(specs, le32(7, 8), le32(-1)))
-    assert items[0] == frames.SubmitRequest(1, [7, 8])
+    assert items[0] == frames.SubmitRequest(1, array.array("i", [7, 8]))
     rejected = [(type(item), item.seq_id, item.code) for item in items[1:]]
     assert rejected == [(frames.Rejection, n, frames.INVALID) for n in unreadable]
 
