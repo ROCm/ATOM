@@ -546,41 +546,53 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             received_at = time.monotonic()
             for req in metadata.requests:
                 if req.save_spec is not None:
-                    req._kv_store_dispatched_at = self._dispatch_time(req, received_at)
+                    req._kv_store_dispatched_at = self._dispatch_time(
+                        req.dispatched_at,
+                        req.dispatch_clock,
+                        received_at,
+                        f"req={req.req_id}",
+                    )
         super().start_load_kv(metadata)
 
-    def _dispatch_time(self, req: LMCacheReqMeta, received_at: float) -> float:
-        """When the scheduler dispatched ``req``, on this worker's monotonic clock.
+    def _dispatch_time(
+        self,
+        dispatched_at: float | None,
+        dispatch_clock: str | None,
+        received_at: float,
+        what: str,
+    ) -> float:
+        """When the scheduler dispatched ``what``, on this worker's monotonic clock.
 
         The scheduler stamps it on its CLOCK_MONOTONIC, the clock its reclaim
         deadline runs on. Every process of an engine runs on one host -- the PP
         stages pass metadata over ipc:// sockets, the TP workers their calls
         over shared memory -- where that is one clock, shared by all and moved
-        by no wall-clock step: a save's age read off it is the age the
+        by no wall-clock step: a transfer's age read off it is the age the
         scheduler counts, never less. A stamp from another clock has no age
-        this worker can read, and one counted too short would let the save
-        read blocks the scheduler already handed to other requests: the save
-        is placed a whole read window before its receipt, so it reads nothing.
-        A save without a stamp counts from its receipt. Both sides refuse to
+        this worker can read, and one counted too short would let the transfer
+        touch memory the scheduler already handed to other requests: it is
+        placed a whole read window before its receipt, so it starts nothing (a
+        save reads no block, a state load writes no slot). A transfer without
+        a stamp counts from its receipt. Both sides refuse to
         start where the kernel does not name the boot
         (`require_monotonic_clock_id`), so the clock here is always named.
         """
-        if req.dispatched_at is None:
+        if dispatched_at is None:
             return received_at
         clock = monotonic_clock_id()
-        if req.dispatch_clock != clock:
+        if dispatch_clock != clock:
             self._warn_rate_limited(
                 "save:foreign_clock",
-                "%s: req=%s was dispatched on another clock "
-                "(boot %s; this worker's is %s); its save reads nothing",
+                "%s: %s was dispatched on another clock "
+                "(boot %s; this worker's is %s); it starts nothing",
                 self.LABEL,
-                req.req_id,
-                req.dispatch_clock,
+                what,
+                dispatch_clock,
                 clock,
             )
             return received_at - self._source_read_window_s
         # On one clock a dispatch never comes after its receipt.
-        return min(float(req.dispatched_at), received_at)
+        return min(float(dispatched_at), received_at)
 
     def _source_read_deadline(self, req: LMCacheReqMeta) -> float | None:
         """When a save must stop starting GPU reads of its source blocks.
@@ -910,13 +922,21 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             if not ok:
                 self._record_load_error_blocks(req)
             pusher = self._load_terminal_pusher
-            if pusher is not None and pusher.try_send(
-                KVConnectorOutput(finished_loading={completion})
-                if ok
-                else KVConnectorOutput(failed_loading={completion})
+            if (
+                pusher is not None
+                and self._pushes_load_terminal(completion)
+                and pusher.try_send(
+                    KVConnectorOutput(finished_loading={completion})
+                    if ok
+                    else KVConnectorOutput(failed_loading={completion})
+                )
             ):
                 return
             (self._done_load if ok else self._failed_load).add(completion)
+
+    def _pushes_load_terminal(self, completion) -> bool:
+        """Whether this load's terminal may skip this stage's poll."""
+        return True
 
     def _do_load_req(self, req: LMCacheReqMeta) -> None:
         ls = req.load_spec

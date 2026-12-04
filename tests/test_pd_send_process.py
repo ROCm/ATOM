@@ -39,6 +39,7 @@ from test_mha_landing import (  # noqa: F401 - host_gather, host_streams: autous
     mc,
 )
 
+from atom.config import KVCacheTensor
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.mooncake import send_process as sp
 from atom.kv_transfer.disaggregation.staging_config import staging_reserve_bytes
@@ -203,14 +204,16 @@ def prepare(
     monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", ",".join(map(str, h.partition)))
     h.req.update(src_block_ids=list(SRC), _deadline=time.monotonic() + deadline_s)
     prefill = {"block_ids": list(SRC), "slot_index": -1, "swa_block_ids": []}
+    # Only a TP-TP stage keeps saved prefills; a PP stage writes from the request.
+    saved = {"xfer-a": prefill} if len(h.partition) == 1 else {}
     if child:
         c = as_child(h, monkeypatch, ready, keep)
-        c.cache_saved_prefills({"xfer-a": prefill})
+        c.cache_saved_prefills(saved)
     else:
         c = h.c
         del c._notify_transfer_result  # the protocol fixture's mock
         c._transfer_refcount, c._transfer_refcount_lock = {}, threading.Lock()
-        c._completed_prefills = {"xfer-a": prefill}
+        c._completed_prefills = saved
         c._kv_cache_ready_events["xfer-a"] = h.event
     done, ready_sink = [], c._send_on_socket
 
@@ -278,7 +281,7 @@ def assert_same(child, inproc):
 
 
 def write_done(pp_rank, success, landed_slots):
-    return {
+    message = {
         "request_id": 21,
         "pp_rank": pp_rank,
         "tp_rank": 0,
@@ -287,6 +290,9 @@ def write_done(pp_rank, success, landed_slots):
         "landed_slots": landed_slots,
         "prefill_handoff": None,
     }
+    if not success:  # every failure here fails before posting a write
+        message["started_writes"] = False
+    return message
 
 
 # ---- T1: the send process's connector sends what the stage sends today ----
@@ -404,7 +410,7 @@ def test_a_duplicate_ready_is_one_entry_and_a_dropped_one_can_return():
 
 
 def test_the_stage_messages_mark_ready_and_cache_saved_until_stop(monkeypatch):
-    c = as_child(Harness(LAST, 0), monkeypatch, ready=())
+    c = as_child(Harness(SINGLE, 0), monkeypatch, ready=())
     reader, writer = multiprocessing.Pipe(duplex=False)
     entry = {"block_ids": SRC, "swa_block_ids": [], "slot_index": -1}
     for message in ((sp.SAVED, {"r": entry}), (sp.READY, ["r"]), (sp.STOP, None)):
@@ -730,6 +736,24 @@ def test_the_stage_hands_ready_saved_and_close_to_its_link(monkeypatch):
     link.close.assert_called_once_with()
 
 
+@pytest.mark.parametrize("pp_rank", [0, 1, 3])
+@pytest.mark.parametrize("send_process", [False, True])
+def test_a_pp_stage_keeps_no_saved_prefill(send_process, pp_rank):
+    # A PP stage's writes take blocks and slot from the consumer and can finish
+    # before its own save comes; a kept save would then outlive its transfer.
+    stage = protocol.producer(pp_rank=pp_rank, pp_size=4)[0]
+    stage._completed_prefills = {}
+    if send_process:
+        stage.__class__ = sp.stage_class()
+        stage._send_process = MagicMock()
+    meta = protocol.ConnectorMetadata()
+    meta.add_new_req_to_save(9, [4, 5], {"transfer_id": "xfer-b"})
+    stage.start_load_kv(meta)
+    assert stage._completed_prefills == {}
+    if send_process:
+        stage._send_process.saved.assert_not_called()
+
+
 @pytest.mark.parametrize("extra", [None, "slot", "window", "index", "host"])
 def test_registration_sends_staged_pages_only(extra, monkeypatch):
     stage = send_stage()
@@ -769,7 +793,7 @@ def test_registration_hands_the_pool_to_the_send_process_and_registers_nothing(
         pages=[PageRegion(region, view=view)], slot_regions=[], swa_block_regions=[]
     )
     transfer.set_block_count(12)
-    stage.register_kv_caches({"layer": None}, transfer_tensors=transfer)
+    stage.register_kv_caches({"layer": KVCacheTensor(0)}, transfer_tensors=transfer)
     assert started == [(stage, {0: view})] and stage._send_process == "link"
     stage.transfer_engine.batch_register_memory.assert_not_called()
     stage.transfer_engine.register_memory.assert_not_called()
@@ -817,12 +841,7 @@ def test_a_created_send_process_sends_and_releases_over_its_listener(monkeypatch
     c.serve()  # its listener has no stop: a daemon thread, it ends with pytest
     sources.append(c._kv_staging)  # the only memory its engine registered
     reader, writer = multiprocessing.Pipe(duplex=False)
-    prefill = {"block_ids": list(SRC), "swa_block_ids": [], "slot_index": -1}
-    for message in (
-        (sp.SAVED, {"xfer-a": prefill}),
-        (sp.READY, ["xfer-a"]),
-        (sp.STOP, None),
-    ):
+    for message in ((sp.READY, ["xfer-a"]), (sp.STOP, None)):
         writer.send(message)
     sp._follow_stage(c, reader)
     monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", ",".join(map(str, h.partition)))
@@ -854,6 +873,6 @@ def test_a_created_send_process_sends_and_releases_over_its_listener(monkeypatch
         context.term()
         c._send_executor.shutdown()
     assert released == ["xfer-a"]
-    assert "xfer-a" not in c._completed_prefills and not c._ready.wait("xfer-a", 0)
+    assert not c._ready.wait("xfer-a", 0)
     assert meta.engine_id == f"{state['local_ip']}:17002"
     assert meta.kv_caches_base_addr == [v.data_ptr() for v in h.src_views]

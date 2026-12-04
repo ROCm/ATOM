@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
-"""The real row-range hyper-connection kernels the SDMA sequence-parallel path
-uses: `mix_fused_rows` and the `out=` / `h_out=` of `hc_gated_mean` /
-`hc_combine_norm` write exactly their rows of a larger buffer, bit-identical
-to the allocating calls."""
+"""The real hyper-connection kernels. The row-range ones the SDMA
+sequence-parallel path uses: `mix_fused_rows` and the `out=` / `h_out=` of
+`hc_gated_mean` / `hc_combine_norm` write exactly their rows of a larger
+buffer, bit-identical to the allocating calls. And `mix_fused` at one and two
+tokens against the unfused `mix` / `combine`, with and without the row kernels."""
 
 import itertools
 import types
@@ -20,14 +21,14 @@ HIDDEN, HC, LOWRANK = 2560, 4, 320
 BF16 = torch.bfloat16
 
 
-def _hc(monkeypatch, has_block_inject=True):
+def _hc(monkeypatch, has_block_inject=True, hidden=HIDDEN, lowrank=LOWRANK, streams=HC):
     linear = gpu_stack_import("atom.model_ops.linear")
     hyperconnection = gpu_stack_import("atom.model_ops.qwen4_exp.hyperconnection")
     group = types.SimpleNamespace(rank_in_group=0, world_size=1)
     monkeypatch.setattr(linear, "get_tp_group", lambda: group)
     torch.manual_seed(0)
     hc = hyperconnection.Qwen4ExpHyperConnection(
-        HIDDEN, HC, LOWRANK, has_block_inject=has_block_inject
+        hidden, streams, lowrank, has_block_inject=has_block_inject
     ).to(device="cuda", dtype=BF16)
     with torch.no_grad():
         hc.hc_norm.weight.normal_(0, 0.1)
@@ -88,6 +89,51 @@ def test_mix_fused_rows_writes_its_rows(monkeypatch, combine):
     pending = (block_out, raw_prev) if combine else None
     ref_mixed, _ = hc.mix_fused(streams, pending)
     torch.testing.assert_close(mixed_all, ref_mixed, atol=2e-2, rtol=2e-2)
+
+
+def _unfused(hc, streams, pending):
+    """What `mix_fused` returns, by the unfused operators: the pending
+    `combine`, then `mix` and the inject logits `combine` takes."""
+    if pending is not None:
+        streams = hc.apply_pending(streams, pending)
+    mixed, (h, normed) = hc.mix(streams)
+    return mixed, h, hc.block_inject_weight(normed, otype=normed.dtype)
+
+
+# (hidden, streams, lowrank, row kernels). Five 512-wide K chunks and four take
+# the row kernels; a width that is neither, and two streams, take norm + GEMMs.
+GEOMETRIES = [
+    (HIDDEN, HC, LOWRANK, True),
+    (2048, HC, 256, True),
+    (2304, HC, 288, False),
+    (2048, 2, 256, False),
+]
+
+
+@pytest.mark.parametrize("hidden,n_streams,lowrank,row_kernels", GEOMETRIES)
+@pytest.mark.parametrize("combine", [False, True])
+@pytest.mark.parametrize("m", [1, 2])
+def test_small_batches_match_the_unfused_path(
+    monkeypatch, hidden, n_streams, lowrank, row_kernels, combine, m
+):
+    hc = _hc(monkeypatch, hidden=hidden, lowrank=lowrank, streams=n_streams)
+    module = gpu_stack_import("atom.model_ops.qwen4_exp.hyperconnection")
+    calls = []
+    hc_rows = module.hc_rows
+    monkeypatch.setattr(
+        module, "hc_rows", lambda *a, **kw: calls.append(a) or hc_rows(*a, **kw)
+    )
+    streams = torch.randn(m, n_streams * hidden, dtype=BF16, device="cuda")
+    pending = None
+    if combine:
+        pending = (
+            torch.randn(m, hidden, dtype=BF16, device="cuda"),
+            torch.randn(m, n_streams, dtype=BF16, device="cuda"),
+        )
+    mixed, (h, raw) = hc.mix_fused(streams, pending)
+    assert bool(calls) is row_kernels
+    for got, ref in zip((mixed, h, raw), _unfused(hc, streams, pending), strict=True):
+        torch.testing.assert_close(got, ref, atol=2e-2, rtol=2e-2)
 
 
 @pytest.mark.parametrize("m", [3, 200, 1700])
