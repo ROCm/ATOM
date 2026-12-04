@@ -3,7 +3,7 @@
 A session is one day's run of one scenario (Saturday: MLPerf Endpoint,
 Wednesday: 8K/1K on the previous Saturday's image), keyed by its test date."""
 
-from ci455_data import acc_cell, accuracy_history, perf_cells, perf_trend
+from ci455_data import acc_cell, accuracy_history, models, perf_cells, perf_trend
 
 
 def perf_row(
@@ -248,3 +248,20 @@ def test_a_cell_carries_its_session_parallelism_or_else_the_last_one_recorded():
     ]
     c4, c64 = perf_cells(rows, "endpoint", "kimi-k3", "2026-11-14")
     assert (c4.parallel, c64.parallel) == ("tp8dcp8ep8", "tp8dcp8")
+
+
+def test_a_replaced_model_is_listed_until_its_successor_has_a_result():
+    rows = [
+        perf_row("2026-12-02", 64, model="qwen-35b-a3b"),
+        perf_row("2026-12-05", 64, model="qwen3.6-35b-a3b"),
+    ]
+
+    def slugs(date):
+        return {s for s, _ in models("endpoint", date, rows)} & {
+            "qwen-35b-a3b",
+            "qwen3.6-35b-a3b",
+        }
+
+    assert slugs("2026-12-02") == {"qwen-35b-a3b"}  # a rebuilt older report
+    assert slugs("2026-12-05") == {"qwen3.6-35b-a3b"}
+    assert slugs("2026-12-09") == {"qwen3.6-35b-a3b"}  # still listed when it has no row

@@ -21,6 +21,7 @@ from ci455_data import (
     LABEL,
     MODELS,
     accuracy_history,
+    models,
     perf_trend,
     read_csv,
 )
@@ -69,9 +70,10 @@ def main(argv=None):
         print(f"no session on {day}: nothing to draw")
 
     for scenario in scenarios:
+        listed = models(scenario, day, perf + acc)
         panels = [
             (f"{name} · c{conc}", perf_trend(perf, scenario, slug, conc, day))
-            for slug, name in MODELS[scenario]
+            for slug, name in listed
             for conc in CONCURRENCIES
         ]
         if not any(r["scenario"] == scenario and r["test_date"] == day for r in perf):
@@ -88,8 +90,7 @@ def main(argv=None):
         else:
             print(f"skip perf-{scenario}.png: no {scenario} results up to {day}")
         histories = [
-            (name, accuracy_history(acc, scenario, slug, day))
-            for slug, name in MODELS[scenario]
+            (name, accuracy_history(acc, scenario, slug, day)) for slug, name in listed
         ]
         if any(hist for _, hist in histories):
             os.makedirs(out, exist_ok=True)
@@ -98,9 +99,7 @@ def main(argv=None):
                 os.path.join(out, f"accuracy-{scenario}.png"),
                 LABEL[scenario],
                 baselines={
-                    name: baselines[slug]
-                    for slug, name in MODELS[scenario]
-                    if slug in baselines
+                    name: baselines[slug] for slug, name in listed if slug in baselines
                 },
                 mock=args.mock,
             )

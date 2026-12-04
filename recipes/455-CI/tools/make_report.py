@@ -33,7 +33,7 @@ import io
 import json
 import os
 
-from ci455_data import FOLLOWUP_COLUMNS, MODELS, acc_cell, perf_cells, read_csv
+from ci455_data import FOLLOWUP_COLUMNS, MODELS, acc_cell, models, perf_cells, read_csv
 from ci455_report import (
     ModelResult,
     highlights_md,
@@ -161,7 +161,7 @@ def main(argv=None):
             optimizations=optimizations.get(slug, []),
         )
         for s in scenarios
-        for slug, name in MODELS[s]
+        for slug, name in models(s, day, perf + acc)
     ]
     env = environment(args.data_dir, [r for r in today if r["scenario"] in scenarios])
 
