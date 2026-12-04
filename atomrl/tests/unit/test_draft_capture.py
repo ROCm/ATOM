@@ -97,6 +97,11 @@ class _ToyQwenForCausalLM(nn.Module):
         return SimpleNamespace(logits=self.lm_head(hidden_states))
 
 
+class _FP32WeightBF16OutputEmbedding(nn.Embedding):
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return super().forward(input_ids).bfloat16()
+
+
 class _Wrapped(nn.Module):
     def __init__(self, module: nn.Module) -> None:
         super().__init__()
@@ -125,6 +130,7 @@ def test_resolver_handles_wrapped_qwen_structure() -> None:
 
     assert list(resolved.layers) == list(model.model.layers)
     assert resolved.final_norm is model.model.norm
+    assert resolved.embed_tokens is model.embed_tokens
 
 
 def test_capture_is_detached_packed_and_uses_post_layer_semantics() -> None:
@@ -132,7 +138,7 @@ def test_capture_is_detached_packed_and_uses_post_layer_semantics() -> None:
     response_mask = torch.tensor([[0, 0, 1, 1], [0, 1, 1, 1]])
     full_mask = build_full_width_draft_loss_mask(response_mask)
     model = _ToyQwenForCausalLM()
-    service = DraftCaptureService(model, target_layer_ids=[0, 1])
+    service = DraftCaptureService(model, target_layer_ids=[0, 1], mask_token_id=31)
 
     with service.capture(packed, full_mask) as capture:
         model(
@@ -152,6 +158,11 @@ def test_capture_is_detached_packed_and_uses_post_layer_semantics() -> None:
     assert batch.draft_loss_mask.tolist() == [[1, 1, 0, 1, 1, 1, 0]]
     assert batch.aux_hidden_states.shape == (1, 7, 8)
     assert batch.final_hidden_states.shape == (1, 7, 4)
+    expected_embeddings = model.embed_tokens(batch.packed_input_ids).detach()
+    torch.testing.assert_close(batch.token_embeddings, expected_embeddings)
+    torch.testing.assert_close(batch.mask_embedding, model.embed_tokens.weight[31])
+    assert batch.mask_embedding.data_ptr() != model.embed_tokens.weight[31].data_ptr()
+    assert batch.token_embeddings.dtype == batch.mask_embedding.dtype
     assert not batch.aux_hidden_states.requires_grad
     assert batch.aux_hidden_states.grad_fn is None
     assert not batch.final_hidden_states.requires_grad
@@ -164,6 +175,24 @@ def test_capture_is_detached_packed_and_uses_post_layer_semantics() -> None:
     # Layer zero exposes a semantic residual different from its tuple output.
     embedded = model.embed_tokens(batch.packed_input_ids).detach()
     torch.testing.assert_close(batch.aux_hidden_states[..., :4], embedded + 101)
+
+
+def test_mask_embedding_matches_mixed_precision_output_dtype_and_device() -> None:
+    _, _, packed = _packed_inputs()
+    model = _ToyQwenForCausalLM()
+    model.embed_tokens = _FP32WeightBF16OutputEmbedding(32, 4)
+    model.model = model.model.bfloat16()
+    service = DraftCaptureService(model, target_layer_ids=[0, 1], mask_token_id=31)
+
+    with service.capture(packed, torch.ones(2, 5)) as capture:
+        hidden = model.embed_tokens(packed.input_ids)
+        hidden = model.model(hidden)
+
+    assert model.embed_tokens.weight.dtype is torch.float32
+    assert capture.batch is not None
+    assert capture.batch.token_embeddings.dtype is torch.bfloat16
+    assert capture.batch.mask_embedding.dtype is torch.bfloat16
+    assert capture.batch.mask_embedding.device == capture.batch.token_embeddings.device
 
 
 def test_callable_aux_hidden_state_must_return_tensor() -> None:
@@ -211,9 +240,9 @@ def test_direct_tensor_layer_output_is_accepted() -> None:
     model = _ToyQwenForCausalLM()
     model.model.layers[0] = _TensorLayer()
     service = DraftCaptureService(model, target_layer_ids=[0])
-    hidden = model.embed_tokens(packed.input_ids)
 
     with service.capture(packed, torch.ones(2, 5)) as capture:
+        hidden = model.embed_tokens(packed.input_ids)
         hidden = model.model.layers[0](hidden)
         model.model.norm(hidden)
 

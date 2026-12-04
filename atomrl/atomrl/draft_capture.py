@@ -32,12 +32,15 @@ class DSparkTeacherBatch:
     draft_loss_mask: torch.Tensor
     aux_hidden_states: torch.Tensor
     final_hidden_states: torch.Tensor
+    token_embeddings: torch.Tensor | None = None
+    mask_embedding: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
 class QwenCaptureModules:
-    """Resolved Qwen decoder layers and post-decoder final norm."""
+    """Resolved Qwen embedding, decoder layers, and final norm."""
 
+    embed_tokens: nn.Module
     layers: tuple[nn.Module, ...]
     final_norm: nn.Module
 
@@ -78,6 +81,17 @@ def resolve_qwen_capture_modules(module: nn.Module) -> QwenCaptureModules:
     root = _unwrap_module(module)
     candidates: list[nn.Module] = [root]
     candidates.extend(_unwrap_module(child) for child in root.modules())
+    embeddings: dict[int, nn.Module] = {}
+    for candidate in candidates:
+        embedding = getattr(candidate, "embed_tokens", None)
+        if isinstance(embedding, nn.Module):
+            embedding = _unwrap_module(embedding)
+            embeddings[id(embedding)] = embedding
+    if len(embeddings) != 1:
+        raise DraftCaptureError(
+            f"expected exactly one Qwen embed_tokens module, found {len(embeddings)}"
+        )
+    embed_tokens = next(iter(embeddings.values()))
 
     matches: list[QwenCaptureModules] = []
     seen: set[tuple[int, int]] = set()
@@ -94,6 +108,7 @@ def resolve_qwen_capture_modules(module: nn.Module) -> QwenCaptureModules:
         seen.add(key)
         matches.append(
             QwenCaptureModules(
+                embed_tokens=embed_tokens,
                 layers=tuple(_unwrap_module(layer) for layer in layers),
                 final_norm=_unwrap_module(final_norm),
             )
@@ -138,6 +153,8 @@ class _Capture:
         self._capture_id: int | None = None
         self._writes: dict[int, torch.Tensor] = {}
         self._final_hidden: torch.Tensor | None = None
+        self._token_embeddings: torch.Tensor | None = None
+        self._mask_embedding: torch.Tensor | None = None
         self._handles: list[Any] = []
         self.batch: DSparkTeacherBatch | None = None
 
@@ -152,8 +169,44 @@ class _Capture:
         self._service._active = self
 
         try:
+            assert self._service.modules is not None
+
+            def capture_embedding(
+                hooked_module: nn.Module,
+                _inputs: tuple[Any, ...],
+                output: Any,
+            ) -> None:
+                if self._token_embeddings is not None:
+                    raise DraftCaptureError(
+                        f"duplicate embedding write for capture {self._capture_id}"
+                    )
+                if not isinstance(output, torch.Tensor):
+                    raise DraftCaptureError("Qwen embed_tokens did not return a tensor")
+                weight = getattr(hooked_module, "weight", None)
+                if not isinstance(weight, torch.Tensor):
+                    raise DraftCaptureError(
+                        "Qwen embed_tokens did not expose a tensor weight"
+                    )
+                mask_token_id = self._service.mask_token_id
+                if mask_token_id < 0 or mask_token_id >= weight.shape[0]:
+                    raise DraftCaptureError(
+                        f"mask_token_id {mask_token_id} is outside embedding vocab "
+                        f"size {weight.shape[0]}"
+                    )
+                self._token_embeddings = output.detach()
+                self._mask_embedding = (
+                    weight[mask_token_id]
+                    .detach()
+                    .to(device=output.device, dtype=output.dtype)
+                    .clone()
+                )
+
+            self._handles.append(
+                self._service.modules.embed_tokens.register_forward_hook(
+                    capture_embedding
+                )
+            )
             for layer_id in self._service.target_layer_ids:
-                assert self._service.modules is not None
                 layer = self._service.modules.layers[layer_id]
 
                 def capture_layer(
@@ -227,6 +280,10 @@ class _Capture:
             raise DraftCaptureError(
                 f"missing final norm write for capture {self._capture_id}"
             )
+        if self._token_embeddings is None or self._mask_embedding is None:
+            raise DraftCaptureError(
+                f"missing embedding write for capture {self._capture_id}"
+            )
         self.batch = self._build_batch()
 
     def _build_batch(self) -> DSparkTeacherBatch:
@@ -265,9 +322,12 @@ class _Capture:
         )
         assert self._capture_id is not None
         assert self._final_hidden is not None
+        assert self._token_embeddings is not None
+        assert self._mask_embedding is not None
         if (
             aux_hidden.shape[-2] != total_tokens
             or self._final_hidden.shape[-2] != total_tokens
+            or self._token_embeddings.shape[-2] != total_tokens
         ):
             raise DraftCaptureError(
                 "captured hidden-state length does not match packed input length"
@@ -282,6 +342,8 @@ class _Capture:
             draft_loss_mask=packed_loss_mask.detach(),
             aux_hidden_states=aux_hidden.detach().to(device=device),
             final_hidden_states=self._final_hidden.detach().to(device=device),
+            token_embeddings=self._token_embeddings.detach().to(device=device),
+            mask_embedding=self._mask_embedding.detach().to(device=device),
         )
 
 
@@ -293,10 +355,12 @@ class DraftCaptureService:
         module: nn.Module,
         target_layer_ids: list[int] | tuple[int, ...],
         *,
+        mask_token_id: int = 0,
         enabled: bool = True,
     ) -> None:
         self.enabled = bool(enabled)
         self.target_layer_ids = tuple(int(value) for value in target_layer_ids)
+        self.mask_token_id = int(mask_token_id)
         self._next_capture_id = 0
         self._active: _Capture | None = None
         self.modules: QwenCaptureModules | None = None

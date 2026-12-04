@@ -101,6 +101,51 @@ def _layers_in_bf16(config: dict[str, Any], key: str) -> int:
     return 0
 
 
+def _resolve_draft_parameter_dtype(
+    policy_module: torch.nn.Module, explicit_param_dtype: Any
+) -> torch.dtype:
+    if explicit_param_dtype is not None:
+        if isinstance(explicit_param_dtype, torch.dtype):
+            return explicit_param_dtype
+        aliases = {
+            "bf16": torch.bfloat16,
+            "bfloat16": torch.bfloat16,
+            "fp16": torch.float16,
+            "float16": torch.float16,
+            "fp32": torch.float32,
+            "float32": torch.float32,
+        }
+        try:
+            return aliases[str(explicit_param_dtype).lower()]
+        except KeyError as exc:
+            raise ValueError(
+                f"Unsupported FSDP parameter dtype: {explicit_param_dtype!r}"
+            ) from exc
+    for parameter in policy_module.parameters():
+        if parameter.is_floating_point():
+            return parameter.dtype
+    raise ValueError("policy module has no floating-point parameter dtype")
+
+
+def _build_draft_fsdp_config(
+    engine: BaseEngine, training_config: dict[str, Any]
+) -> dict[str, Any]:
+    del training_config
+    valid_keys = {
+        "param_dtype",
+        "reduce_dtype",
+        "reshard_after_forward",
+        "param_offload",
+    }
+    draft_config = {
+        key: value
+        for key, value in engine._make_fsdp_config().items()
+        if key in valid_keys
+    }
+    draft_config.update(enabled=True, strategy="full_shard")
+    return draft_config
+
+
 def _whole_tensors(params):
     """Each parameter whole, gathered on every rank in the same order.
 
@@ -130,6 +175,7 @@ class AtomActorWorker(BaseWorker):
     ) -> None:
         super().__init__(rank, world_size, config)
         self._engine: BaseEngine | None = None
+        self._draft_trainer = None
         self._device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self._peak_carry_alloc = 0.0
         self._peak_carry_reserved = 0.0
@@ -214,12 +260,64 @@ class AtomActorWorker(BaseWorker):
 
         draft_cfg = policy.get("draft", {}) or {}
         if backend_key in ("fsdp", "fsdp2") and bool(draft_cfg.get("enabled", False)):
-            from atomrl.draft_capture import DraftCaptureService
+            from types import SimpleNamespace
 
+            from transformers import AutoConfig
+
+            from atomrl.core.config import PolicyConfig, PolicyDraftConfig
+            from atomrl.draft_capture import DraftCaptureService
+            from atomrl.draft_trainer import build_qwen3_dspark_trainer
+
+            draft_config = PolicyDraftConfig(**draft_cfg)
+            optimizer_defaults = PolicyConfig()
+            optimizer_values = {
+                name: getattr(optimizer_defaults, name)
+                for name in (
+                    "optimizer",
+                    "learning_rate",
+                    "weight_decay",
+                    "muon_lr",
+                    "muon_weight_decay",
+                    "muon_momentum",
+                    "muon_nesterov",
+                    "muon_ns_steps",
+                    "muon_adjust_lr_fn",
+                    "warmup_ratio",
+                    "min_lr",
+                    "lr_decay_style",
+                    "wsd_decay_style",
+                    "wsd_decay_ratio",
+                )
+            }
+            optimizer_values.update(
+                {key: policy[key] for key in optimizer_values if key in policy}
+            )
+            optimizer_policy = SimpleNamespace(**optimizer_values)
+            draft_fsdp_config = _build_draft_fsdp_config(self._engine, training_cfg)
+            dtype = _resolve_draft_parameter_dtype(
+                self._engine.module, draft_fsdp_config.get("param_dtype")
+            )
+            policy_hf_config = AutoConfig.from_pretrained(
+                model_name, trust_remote_code=True
+            )
+            self._draft_trainer = build_qwen3_dspark_trainer(
+                self._engine.module,
+                policy_hf_config,
+                draft_config,
+                total_steps=int(self.config.get("num_training_steps", 1000)),
+                device=self._device,
+                dtype=dtype,
+                max_grad_norm=float(policy.get("max_grad_norm", 1.0)),
+                optimizer_policy=optimizer_policy,
+                fsdp_config=draft_fsdp_config,
+                world_size=self.world_size,
+            )
             self._engine.draft_capture_service = DraftCaptureService(
                 self._engine.module,
-                target_layer_ids=draft_cfg["target_layer_ids"],
+                target_layer_ids=self._draft_trainer.target_layer_ids,
+                mask_token_id=self._draft_trainer.mask_token_id,
             )
+            self._engine.draft_trainer = self._draft_trainer
 
         self._dispatch_dp_rank = self._engine.get_data_parallel_rank()
         self._is_collect = self._engine.is_mp_src_rank_with_outputs()
@@ -800,6 +898,13 @@ class AtomActorWorker(BaseWorker):
         self._sc = ScoreCentering.from_algo_config(batch.meta.get("algo_config", {}))
         if self._sc.enabled:
             data["sc_chunk_rows"] = self._sc.chunk_rows
+        if getattr(self, "_draft_trainer", None) is not None:
+            response_mask = data.get("response_mask")
+            if response_mask is None:
+                raise RuntimeError("online draft co-training requires a response_mask")
+            from atomrl.draft_capture import build_full_width_draft_loss_mask
+
+            data["draft_loss_mask"] = build_full_width_draft_loss_mask(response_mask)
         # Pack micros to the same token budget verl uses for
         # ppo_max_token_len_per_gpu. Falls back to one row per micro only if the
         # budget is unset.
@@ -910,9 +1015,39 @@ class AtomActorWorker(BaseWorker):
         L = token_log_probs.shape[-1]
         dev = token_log_probs.device
         meta = getattr(self, "_pol_meta", {}) or {}
+        draft_trainer = getattr(self, "_draft_trainer", None)
+
+        def add_draft_loss(
+            policy_loss: torch.Tensor, metrics: dict[str, float]
+        ) -> tuple[torch.Tensor, dict[str, float]]:
+            if draft_trainer is None:
+                return policy_loss, metrics
+            teacher_batch = model_output.pop("draft_teacher_batch", None)
+            if teacher_batch is None:
+                raise RuntimeError(
+                    "online draft co-training requires a captured teacher batch"
+                )
+            draft_loss, draft_metrics = draft_trainer.compute_loss(teacher_batch)
+            combined = policy_loss + draft_trainer.loss_weight * draft_loss
+            metrics.update(
+                {
+                    f"draft/{name}": (
+                        float(value.detach())
+                        if isinstance(value, torch.Tensor)
+                        else float(value)
+                    )
+                    for name, value in draft_metrics.items()
+                }
+            )
+            metrics["loss"] = float(combined.detach())
+            return combined, metrics
 
         # SFT dispatch: when task_type is "sft", use supervised loss instead of RL.
         if meta.get("task_type") == "sft":
+            if draft_trainer is not None:
+                raise NotImplementedError(
+                    "online draft co-training does not support SFT"
+                )
             lm = data.get("loss_mask")
             if lm is None:
                 lm = data.get("attention_mask")
@@ -947,7 +1082,7 @@ class AtomActorWorker(BaseWorker):
                 ),
                 shift_labels.reshape(-1),
             )
-            return loss, {"loss": float(loss.detach())}
+            return add_draft_loss(loss, {"loss": float(loss.detach())})
 
         # response mask aligned to [., L]
         resp_mask = data.get("response_mask")
@@ -1079,7 +1214,7 @@ class AtomActorWorker(BaseWorker):
                     out_metrics["rollout_corr_kl_sum"] = float(delta.sum())
                     out_metrics["rollout_corr_kl_tok"] = tok
                     out_metrics.update(self._mismatch_metrics(delta, mask, tok))
-        return loss, out_metrics
+        return add_draft_loss(loss, out_metrics)
 
     @staticmethod
     def _mismatch_metrics(delta, mask, tok: float) -> dict[str, float]:

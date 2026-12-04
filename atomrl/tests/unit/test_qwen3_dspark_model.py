@@ -520,6 +520,25 @@ def test_shared_embedding_and_lm_head_are_detached():
     assert any(parameter.grad is not None for parameter in model.parameters())
 
 
+def test_online_forward_uses_captured_embeddings_without_full_embedding():
+    model = _tiny_model()
+    embed, head = _shared_weights()
+    batch = _teacher_batch()
+    batch = replace(
+        batch,
+        token_embeddings=torch.nn.functional.embedding(
+            batch.packed_input_ids, embed
+        ).detach(),
+        mask_embedding=embed[VOCAB - 1].detach().clone(),
+    )
+
+    result = model(batch, lm_head_weight=head)
+    result["total_loss"].backward()
+
+    assert torch.isfinite(result["total_loss"])
+    assert any(parameter.grad is not None for parameter in model.parameters())
+
+
 def test_packed_document_matches_same_document_alone():
     model = _tiny_model(loss_denominator="count")
     embed, head = _shared_weights()

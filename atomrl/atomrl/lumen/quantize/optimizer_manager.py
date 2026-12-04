@@ -172,6 +172,33 @@ class FP32MasterWeightOptimizer(torch.optim.Optimizer):
 
     def step_with_grad_norm(self, max_grad_norm: float) -> torch.Tensor:
         """Clip FP32 gradients, update finite steps, and return their norm."""
+        grad_norm = self.clip_grad_norm(max_grad_norm)
+        if torch.isfinite(grad_norm) and grad_norm > 0:
+            self.step_after_grad_norm()
+        elif not torch.isfinite(grad_norm):
+            logger.warning(
+                "FP32MasterWeightOptimizer: skipping non-finite gradient step (%s)",
+                grad_norm,
+            )
+        return grad_norm
+
+    def step_after_grad_norm(self) -> None:
+        """Apply an update after :meth:`clip_grad_norm` prepared master grads."""
+        self._inner.step()
+        self._copy_masters_to_model()
+
+    def clip_grad_norm(self, max_grad_norm: float) -> torch.Tensor:
+        """Populate FP32 master gradients and clip without applying an update."""
+        nan_flags = []
+        if self._zero_nan_grads:
+            # Match the Muon recipe: zero the entire affected tensor before
+            # clipping, so a NaN in one parameter need not skip every update.
+            with torch.no_grad():
+                for param in self._model_params:
+                    if param.grad is not None:
+                        has_nan = torch.isnan(param.grad).any()
+                        param.grad.masked_fill_(has_nan, 0)
+                        nan_flags.append(has_nan)
         self._copy_model_grads_to_masters()
         params = [
             param
@@ -180,14 +207,16 @@ class FP32MasterWeightOptimizer(torch.optim.Optimizer):
             if param.grad is not None
         ]
         grad_norm = torch.nn.utils.clip_grad_norm_(params, max_grad_norm)
-        if torch.isfinite(grad_norm) and grad_norm > 0:
-            self._inner.step()
-            self._copy_masters_to_model()
-        elif not torch.isfinite(grad_norm):
-            logger.warning(
-                "FP32MasterWeightOptimizer: skipping non-finite gradient step (%s)",
-                grad_norm,
-            )
+        finite, positive = torch.isfinite(grad_norm), grad_norm > 0
+        if nan_flags:
+            finite, positive, nan_count = torch.stack(
+                (finite, positive, torch.stack(nan_flags).sum())
+            ).tolist()
+            if nan_count:
+                logger.warning(
+                    "FP32MasterWeightOptimizer: zeroed NaN gradients in %d parameters",
+                    nan_count,
+                )
         return grad_norm
 
     def zero_grad(self, set_to_none=True):

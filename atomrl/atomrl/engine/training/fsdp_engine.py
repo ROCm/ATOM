@@ -121,6 +121,8 @@ class FSDP2Engine(BaseEngine):
         self.optimizer: torch.optim.Optimizer | None = None
         self.lr_scheduler = None
         self.draft_capture_service = None
+        self.draft_trainer = None
+        self.last_optimizer_step_applied = True
 
     @property
     def is_param_offload_enabled(self) -> bool:
@@ -676,8 +678,7 @@ class FSDP2Engine(BaseEngine):
         if self.optimizer is not None:
             self.optimizer.zero_grad(set_to_none=True)
 
-    def optimizer_step(self) -> float:
-        assert self.optimizer is not None
+    def optimizer_grad_norm(self) -> torch.Tensor:
         assert self.module is not None
         clip = self.optimizer_config.clip_grad
 
@@ -700,18 +701,30 @@ class FSDP2Engine(BaseEngine):
 
         if isinstance(grad_norm, DTensor):
             grad_norm = grad_norm.full_tensor()
+        return torch.as_tensor(grad_norm)
 
+    def optimizer_apply_step(self) -> None:
+        assert self.optimizer is not None
+        self.optimizer.step()
+
+    def optimizer_step(self) -> float:
+        assert self.optimizer is not None
+        grad_norm = self.optimizer_grad_norm()
         if not torch.isfinite(grad_norm):
             logger.warning("grad_norm is not finite: %s — skipping update", grad_norm)
             self.optimizer.zero_grad(set_to_none=True)
         else:
-            self.optimizer.step()
+            self.optimizer_apply_step()
 
         return grad_norm.item()
 
     def lr_scheduler_step(self) -> float:
         if self.lr_scheduler is not None:
-            self.lr_scheduler.step()
+            draft_trainer = getattr(self, "draft_trainer", None)
+            if draft_trainer is None or getattr(
+                self, "last_optimizer_step_applied", True
+            ):
+                self.lr_scheduler.step()
             return self.lr_scheduler.get_last_lr()[0]
         return 0.0
 

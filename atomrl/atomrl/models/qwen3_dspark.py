@@ -271,8 +271,8 @@ class Qwen3DSparkModel(DSparkModel):
         self,
         teacher_batch: DSparkTeacherBatch,
         *,
-        embed_weight: Tensor,
         lm_head_weight: Tensor,
+        embed_weight: Tensor | None = None,
         ce_alpha: float = 0.1,
         l1_alpha: float = 0.9,
         conf_alpha: float = 1.0,
@@ -329,15 +329,29 @@ class Qwen3DSparkModel(DSparkModel):
                 document_ids=document_ids,
                 position_ids=position_ids,
             )
-        detached_embed = embed_weight.detach()
         detached_head = lm_head_weight.detach()
-        token_embeds = F.embedding(input_ids, detached_embed)
+        token_embeds = teacher_batch.token_embeddings
+        mask_embedding = teacher_batch.mask_embedding
+        if token_embeds is None or mask_embedding is None:
+            if embed_weight is None:
+                raise ValueError(
+                    "Qwen3 online forward requires captured token_embeddings and "
+                    "mask_embedding when embed_weight is absent"
+                )
+            detached_embed = embed_weight.detach()
+            token_embeds = F.embedding(input_ids, detached_embed)
+            mask_embedding = None
+        else:
+            detached_embed = None
+            token_embeds = self._batch_dim(token_embeds, "token embeddings", 2)
+            mask_embedding = mask_embedding.detach()
         return super().forward(
             input_ids=input_ids,
             token_embeds=token_embeds,
             aux_hidden_states=aux_hidden,
             teacher_lm_head_weight=detached_head,
             embed_weight=detached_embed,
+            mask_embedding=mask_embedding,
             loss_mask=loss_mask,
             target_hidden_states=final_hidden,
             ce_alpha=ce_alpha,

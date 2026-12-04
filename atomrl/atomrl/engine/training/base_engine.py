@@ -80,6 +80,14 @@ class BaseEngine:
         """Perform an optimisation step. Returns grad_norm."""
         raise NotImplementedError
 
+    def optimizer_grad_norm(self) -> torch.Tensor:
+        """Clip and return the policy gradient norm without stepping."""
+        raise NotImplementedError
+
+    def optimizer_apply_step(self) -> None:
+        """Apply a policy update after gradients have already been clipped."""
+        raise NotImplementedError
+
     def lr_scheduler_step(self) -> float:
         """Advance the LR scheduler. Returns current learning rate."""
         raise NotImplementedError
@@ -93,13 +101,74 @@ class BaseEngine:
         raise NotImplementedError
 
     def train_batch(self, data: dict[str, Any], loss_function: Callable) -> Any:
+        draft_trainer = getattr(self, "draft_trainer", None)
+        if draft_trainer is None:
+            self.optimizer_zero_grad()
+            outputs = self.forward_backward_batch(
+                data, loss_function, forward_only=False
+            )
+            grad_norm = self.optimizer_step()
+            # Legacy policy-only training advances its scheduler even when the
+            # optimizer skips a non-finite update. Reset a stale co-training
+            # rejection if the draft trainer was detached.
+            self.last_optimizer_step_applied = True
+            if self.is_mp_src_rank_with_outputs():
+                assert "grad_norm" not in outputs.get("metrics", {})
+                outputs.setdefault("metrics", {})["grad_norm"] = grad_norm
+            return outputs
+
         self.optimizer_zero_grad()
-        outputs = self.forward_backward_batch(data, loss_function, forward_only=False)
-        grad_norm = self.optimizer_step()
-        if self.is_mp_src_rank_with_outputs():
-            assert "grad_norm" not in outputs.get("metrics", {})
-            outputs.setdefault("metrics", {})["grad_norm"] = grad_norm
-        return outputs
+        step_applied = False
+        try:
+            draft_trainer.begin_train_batch()
+            outputs = self.forward_backward_batch(
+                data, loss_function, forward_only=False
+            )
+            policy_grad_norm = torch.as_tensor(self.optimizer_grad_norm())
+            draft_grad_norm = torch.as_tensor(draft_trainer.compute_grad_norm())
+            step_applied = bool(
+                torch.isfinite(policy_grad_norm)
+                and torch.isfinite(draft_grad_norm)
+                and draft_grad_norm > 0
+            )
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                decision_device = policy_grad_norm.device
+                decision = torch.tensor(
+                    int(step_applied), device=decision_device, dtype=torch.int32
+                )
+                torch.distributed.all_reduce(
+                    decision, op=torch.distributed.ReduceOp.MIN
+                )
+                step_applied = bool(decision.item())
+            if step_applied:
+                draft_trainer.apply_optimizer_step()
+                try:
+                    self.optimizer_apply_step()
+                except BaseException as exc:
+                    raise RuntimeError(
+                        "Policy optimizer failed after the draft optimizer updated; "
+                        "the worker is in fail-stop state and must restart worker "
+                        "from the last checkpoint."
+                    ) from exc
+                draft_trainer.step_scheduler()
+            else:
+                self.optimizer_zero_grad()
+                draft_trainer.zero_grad()
+            self.last_optimizer_step_applied = step_applied
+            if self.is_mp_src_rank_with_outputs():
+                metrics = outputs.setdefault("metrics", {})
+                assert "grad_norm" not in metrics
+                metrics["grad_norm"] = float(policy_grad_norm)
+                metrics["draft/grad_norm"] = float(draft_grad_norm)
+                metrics["optimizer_step_applied"] = float(step_applied)
+            return outputs
+        except BaseException:
+            self.optimizer_zero_grad()
+            draft_trainer.zero_grad()
+            self.last_optimizer_step_applied = False
+            raise
+        finally:
+            draft_trainer.finish_train_batch(step_applied=step_applied)
 
     def infer_batch(
         self,

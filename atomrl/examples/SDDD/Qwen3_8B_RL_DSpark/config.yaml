@@ -1,5 +1,5 @@
-# Configuration plumbing example for synchronous online DSpark co-training.
-# Capture, draft optimization, and refit are not implemented by this task.
+# Synchronous online DSpark co-training example.
+# Draft checkpoint/refit and sleep lifecycle remain out of scope.
 # This config has not been validated on GPU.
 
 cluster:

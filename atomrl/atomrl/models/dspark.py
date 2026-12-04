@@ -1065,7 +1065,7 @@ class DSparkModel(nn.Module):
         token_embeds: Tensor,
         aux_hidden_states: Tensor,
         teacher_lm_head_weight: Tensor,
-        embed_weight: Tensor,
+        embed_weight: Tensor | None,
         loss_mask: Tensor,
         target_hidden_states: Tensor | None = None,
         ce_alpha: float = 0.1,
@@ -1074,6 +1074,7 @@ class DSparkModel(nn.Module):
         decay_gamma: float = 4.0,
         loss_metadata: dict[str, Tensor] | None = None,
         global_denominator: Tensor | None = None,
+        mask_embedding: Tensor | None = None,
     ) -> dict[str, Tensor | list[Tensor]]:
         """DSpark forward aligned with TorchSpec's DSparkModel.
 
@@ -1090,7 +1091,8 @@ class DSparkModel(nn.Module):
             token_embeds: [B, T, H] — embed(input_ids)
             aux_hidden_states: [B, T, num_target_layers*H] — concatenated aux hidden
             teacher_lm_head_weight: [V, H] — frozen teacher lm_head
-            embed_weight: [V, H] — frozen teacher embedding
+            embed_weight: [V, H] — frozen teacher embedding; optional when
+                mask_embedding is provided
             loss_mask: [B, T] — 1 for valid positions
             target_hidden_states: [B, T, H] — teacher last hidden (post-norm)
             ce_alpha: Cross-entropy loss weight
@@ -1121,7 +1123,14 @@ class DSparkModel(nn.Module):
         context_feature = self.hidden_norm(self.fc(aux_hidden_states))
 
         # 3. Construct noise embeddings: anchor_token at slot 0, MASK elsewhere
-        mask_embed = embed_weight[self.mask_token_id]
+        if mask_embedding is None:
+            if embed_weight is None:
+                raise ValueError(
+                    "DSpark forward requires embed_weight or mask_embedding"
+                )
+            mask_embed = embed_weight[self.mask_token_id]
+        else:
+            mask_embed = mask_embedding
 
         anchor_embeds = torch.gather(
             token_embeds,
