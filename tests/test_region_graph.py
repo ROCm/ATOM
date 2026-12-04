@@ -31,6 +31,32 @@ pytestmark = pytest.mark.skipif(
 LIVE = {"scale": 1.0, "rows": 0}
 
 
+@pytest.mark.parametrize("retain", [False, True])
+def test_request_capture_replays_with_or_without_retained_eager_cache(
+    monkeypatch, retain
+):
+    calls = []
+    empty_cache = torch.cuda.empty_cache
+
+    def empty():
+        calls.append(True)
+        empty_cache()
+
+    monkeypatch.setattr(torch.cuda, "empty_cache", empty)
+    x = torch.ones(128, device="cuda")
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream), region_graph.retain_eager_cache(retain):
+        recording, output = region_graph._record_whole(
+            lambda: x * 3, pool=torch.cuda.graph_pool_handle()
+        )
+        x.fill_(2)
+        recording.replay()
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.testing.assert_close(output, torch.full_like(x, 6))
+    assert len(calls) == (0 if retain else 1)
+
+
 class Toy(torch.nn.Module):
     def __init__(self, dim=64):
         super().__init__()
