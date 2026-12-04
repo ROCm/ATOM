@@ -274,7 +274,7 @@ MODELS = {
         ("deepseek-r1", "DeepSeek R1"),
         ("deepseek-v4.1-flash", "DeepSeek-V4.1-Flash"),
         ("kimi-k3", "Kimi-K3 (2.8T)"),
-        ("qwen-35b-a3b", "Qwen-35B-A3B"),
+        ("qwen3.6-35b-a3b", "Qwen3.6-35B-A3B"),
     ],
     "8k1k": [
         ("deepseek-v4-pro", "DeepSeek-V4-Pro"),

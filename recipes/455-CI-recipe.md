@@ -2,7 +2,7 @@
 
 各模型在 455-CI 镜像（`rocm/fw-bringup-mlperf:gfx1250-atom-ci455-<YYYYMMDD>`，ATOM main + aiter main）上的 server、GSM8K 和 bench 命令。流程、指标口径和记录方式见 [`455-CI-guide.md`](455-CI-guide.md)；这里只写命令。
 
-收录了 [`455-CI-guide.md`](455-CI-guide.md) §1 的全部 8 个模型：Kimi-K3 (2.8T)、GLM-5.2、MiniMax-M3 (428B)、DeepSeek R1、DeepSeek-V4.1-Flash、DeepSeek-V4-Pro、Qwen-3.8 Flash、Qwen-35B-A3B。
+收录了 [`455-CI-guide.md`](455-CI-guide.md) §1 的全部 8 个模型：Kimi-K3 (2.8T)、GLM-5.2、MiniMax-M3 (428B)、DeepSeek R1、DeepSeek-V4.1-Flash、DeepSeek-V4-Pro、Qwen-3.8 Flash、Qwen3.6-35B-A3B。
 
 ## 通用约定
 
@@ -639,36 +639,64 @@ few-shot 数写在 yaml 里，命令行不再给 `--num_fewshot`。1319 题在 6
 
 ---
 
-## Qwen-35B-A3B
+## Qwen3.6-35B-A3B
 
-- 场景：MLPerf Endpoint；GPU：1（1 card）
-- 并行：TP1；MTP，每步 3 个草稿 token，草稿层的 MoE 专家在线量化成 MXFP4
-- MODEL_PATH：`/models/Qwen3.5-35B-A3B-MXFP4`（[`amd/Qwen3.5-35B-A3B-MXFP4`](https://huggingface.co/amd/Qwen3.5-35B-A3B-MXFP4) @ `2e19c6576db91e5d5a93455415619262218bf8a1`，仓库里带 MTP 层）；PORT：`8000`
+- 场景：MLPerf Endpoint；GPU：4（1 tray x 1P4G）
+- 并行：注意力 DP4（DP attention），MoE TP4（`perf.csv` 里记作 `dp4tp4`）；MTP，每步 3 个草稿 token，草稿层的 MoE 专家在线量化成 MXFP4；FP8 KV cache，block 128
+- MODEL_PATH：`/models/Qwen3.6-35B-A3B-MXFP4`；PORT：`8000`。权重是 `Qwen3.6-35B-A3B-MXFP4.tar.xz`（SHA-256 `63a4d90ce6fdb648f09bf0ea66489b66a91bf57321a408ecf871b6025660e90e`）解出来的目录，e15-07 上的 `/data/Qwen3.6-35B-A3B-MXFP4` 就是它。解包后检查：114 个文件、24,629,961,488 字节，`model.safetensors.index.json` 列的 42 个 shard 都在：
 
-命令由测试负责人提供（2026-11-13），按 455-CI 的规矩改了四处，其余参数原样：
-- 模型路径 `/data/Qwen3.5-35B-A3B-MXFP4` 换成容器里的 `/models/Qwen3.5-35B-A3B-MXFP4`；
-- `python` 换成 `python3`；
-- 加 `HIP_VISIBLE_DEVICES=0`：只给它 1 张卡（指南 §3.2）；
-- `--max-model-len` 从 32768 改成 262144，这是这个模型的原生上限。MLPerf Endpoint 的数据集里每个对话的第一条请求就有约 3.7 万 token，最长约 17 万，32768 会让几乎所有请求被拒。
+  ```bash
+  xz -T0 -dc Qwen3.6-35B-A3B-MXFP4.tar.xz | tar -x
+  find Qwen3.6-35B-A3B-MXFP4 -type f | wc -l    # 114
+  du -sb Qwen3.6-35B-A3B-MXFP4                   # 24629961488
+  ```
 
-MLPerf Endpoints 官方支持的是 Qwen3.6-35B-A3B，这里用的是 Qwen3.5，数字只在 455-CI 里自己比。
+  `config.json` 的 architectures 是 `Qwen3_5MoeForConditionalGeneration`，这是对的：Qwen3.6 沿用 3.5 的模型类。不要用名字相近的 `Qwen3.6-35B-A3B-MXFP4-experts-MXFP8-gemm-lmhead`，那是另一个 checkpoint。
+
+命令取自 Qwen3.6 的 MLPerf 镜像 `rocm/fw-bringup-mlperf:gfx1250-atom-qwen-20261121`（ID `081131e3edff`）里 `/opt/qwen35/official/official_point.sh 64`，即 2026-11-22 那轮 sweep 的 c64 点；server 参数和环境变量是在不挂 GPU 的容器里截下来的（2026-12-04）。按 455-CI 的规矩改了这些，其余参数原样：
+- 模型路径换成容器里的 `/models/Qwen3.6-35B-A3B-MXFP4`；`MORI_AMD_SMI_PATH` 换成 CI 镜像里的 `/opt/rocm/lib/libamd_smi.so.27`；`--disable_uvicorn_access_log` 改成 main 的拼法 `--disable-uvicorn-access-log`。
+- `--kv_cache_dtype fp8_k4v4pt` 改成 `fp8`。`fp8_k4v4pt`（K 用 NVFP4、V 用按 token 缩放的 FP4，见镜像的 `points.tsv`）只在镜像的分支里，main 的选项是 `bf16`、`fp8`、`fp4`、`nvfp4`。main 上 MHA 的 unified attention（`atom/model_ops/attention_mha.py`）处理的是 `fp8`；`fp4`、`nvfp4` 能不能用于这个模型没查。
+- 环境变量只留 main 上有代码读的（按变量名 `git grep` ATOM main `43d62ba04` 和 aiter main `95ee0ed96`）。脚本额外设的 109 个 `ATOM_*` / `AITER_*` 留了 17 个；去掉的 92 个只在镜像的分支里，main 上设了等于没开，按前缀分：`ATOM_MTP_*` 16 个、`ATOM_GDN_*` 8 个、`ATOM_FOLD_*` 8 个、`AITER_GFX12_*` 7 个、`AITER_GDN_*` 6 个、`ATOM_FUSED_*` 5 个，其余 42 个分在 22 个前缀里。另外去掉了镜像的 `PYTHONPATH`（指向它自带的 aiter、mori、FlyDSL）、只有 EP dispatch 读的 `MEGA_DISPATCH_WIRE`，以及只给脚本用的参数（`KV`、`MAXSEQ`、`SPEC` 等，已经体现在 server 参数里）。
+- **MoE 的并行方式和镜像不同**：镜像设了 `ATOM_DP_REPLICATE_EXPERTS=1` 和 `ATOM_DP_INDEPENDENT=1`，每张卡放全部专家，4 个 DP rank 各跑各的。这两个变量 main 上没有，同样的 `-tp 4 --enable-dp-attention` 在 main 上会把 MoE 按 TP4 切到 4 张卡（`atom/model_ops/moe.py` 把 DP 并进 TP），每层多出跨卡通信。所以这里的数字不能和 11-22 的 sweep 直接比。
+- c4 和 c64 用同一个 server，即 c64 点的参数：镜像的 `points.tsv` 没有比 c64 更低的点。
+
+**这套命令还没在 ATOM main 上跑过**（2026-12-04 写入）。第一场跑挂按指南 §3.7 处理。
+
+MLPerf Endpoints 官方支持的就是 Qwen3.6-35B-A3B。2026-12-04 之前 455-CI 测的是 Qwen3.5-35B-A3B（slug `qwen-35b-a3b`，TP1，1 张卡），那些数据留在原 slug 下，不和这里的比。
 
 ### server
 
 ```bash
-HIP_VISIBLE_DEVICES=0 python3 -m atom.entrypoints.openai_server \
-  --model /models/Qwen3.5-35B-A3B-MXFP4 \
-  --tensor-parallel-size 1 --max-model-len 262144 --server-port 8000 \
+export HIP_VISIBLE_DEVICES=0,1,2,3 OMP_NUM_THREADS=4 AITER_LOG_LEVEL=WARNING HF_HUB_OFFLINE=1 PYTHONFAULTHANDLER=1
+export MORI_AMD_SMI_PATH=/opt/rocm/lib/libamd_smi.so.27 MORI_GPU_ARCHS=gfx1250 FLYDSL_GPU_ARCH=gfx1250
+export HIP_FORCE_DEV_KERNARG=1 HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0 HSA_ENABLE_SDMA=1 HSA_USE_SVM=1 HSA_XNACK=1
+export TRITON_CACHE_AUTOTUNING=1 ATOM_GC_THRESHOLD=20000,50,50 AITER_CUSTOM_AR_MAX_SIZE=0
+export ATOM_DISABLE_MORI_EP=1 ATOM_MORI_V2=1 ATOM_MEGA_STAGE1_FUSED=0
+export ATOM_USE_UNIFIED_ATTN=1 ATOM_GDN_STATE_MIDSTEP=1
+export ATOM_DP_SESSION_AFFINITY=1 ATOM_DP_LM_HEAD_MODE=default ATOM_DP_DRAFT_ARGMAX=0
+export ATOM_DP_PREFILL_BALANCE_SLACK=0.02 ATOM_DP_PREFILL_BALANCE_TOKEN_WEIGHT=53000
+export ATOM_PREFILL_DECODE_INTERVAL=8 ATOM_PREFILL_DELAYER_STALL_TICKS=1 ATOM_TOKENIZE_CACHE_MB=0
+export ATOM_TOKEN_GRAPH_SIZES=256,512,1024,1536,2048,3072,4096,6144,8192,12288,16384
+python3 -u -m atom.entrypoints.openai_server --model /models/Qwen3.6-35B-A3B-MXFP4 --trust-remote-code \
+  --host 0.0.0.0 --server-port 8000 -tp 4 --enable-dp-attention \
+  --kv_cache_dtype fp8 --block-size 128 --gpu-memory-utilization 0.9 \
+  --max-model-len 262144 --max-num-batched-tokens 16384 --attn-prefill-chunk-size 16384 \
+  --level 0 --max-num-seqs 20 --cudagraph-capture-sizes "[1,2,3,4,5,6,7,8,12,16,20]" \
   --method mtp --num-speculative-tokens 3 \
-  --online_quant_config '{"layer_quant_config":{"mtp.layers.*.mlp.experts":"mxfp4"}}'
+  --online_quant_config '{"layer_quant_config":{"mtp.layers.*.mlp.experts":"mxfp4"}}' \
+  --disable-uvicorn-access-log
 ```
 
-c4 和 c64 用同一个 server。
+`--enable-dp-attention` 把 `-tp 4` 改成 4 个 DP rank，`--max-num-seqs` 是每个 rank 的上限：c64 平均每个 rank 16 个。
 
 ### gsm8k
 
-按指南 §3.3，`MODEL_PATH=/models/Qwen3.5-35B-A3B-MXFP4`，`PORT=8000`。
+按指南 §3.3，`MODEL_PATH=/models/Qwen3.6-35B-A3B-MXFP4`，`PORT=8000`。
 
 ### bench
 
-按通用约定的 MLPerf Endpoint 命令：`SERVED_NAME=/models/Qwen3.5-35B-A3B-MXFP4`，`TOKENIZER=<宿主机上的模型目录>/Qwen3.5-35B-A3B-MXFP4`，`SERVER=127.0.0.1:8000`。
+按通用约定的 MLPerf Endpoint 命令：`SERVED_NAME=/models/Qwen3.6-35B-A3B-MXFP4`，`TOKENIZER=<宿主机上的模型目录>/Qwen3.6-35B-A3B-MXFP4`，`SERVER=127.0.0.1:8000`。
+
+### 参考值
+
+镜像原样跑的 c64（2026-11-22，正式时长，测量窗口 3,570 s，不是 10 分钟）：12,609.2 tok/s，即 3,152.3 tok/s/GPU（÷ 4）；inline 精度 0.5615。MoE 的并行方式和这里不同，只用来判断量级。
