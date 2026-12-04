@@ -248,3 +248,38 @@ def test_pool_write_group_queries_rope_equals_rotate_then_write():
     assert torch.equal(vp_f, vp_r), "pool V rows differ"
     assert torch.equal(grouped, expected), "grouped queries differ"
     assert math.isfinite(float(grouped.float().sum()))
+
+
+def test_pool_write_group_queries_without_rope_passes_typed_empty_tables(monkeypatch):
+    """With ``rope=None`` the unused cos/sin pointers are empty tables in q's dtype."""
+    qk = _qk()
+    torch.manual_seed(4)
+    rows, n_kv, pool_rows = 4, 3, 64
+    q = torch.randn(rows, HQ, D, dtype=torch.bfloat16, device="cuda")
+    k_new = torch.randn(n_kv, HK, D, dtype=torch.bfloat16, device="cuda")
+    v_new = torch.randn(n_kv, HK, D, dtype=torch.bfloat16, device="cuda")
+    dst = torch.tensor([5, 9, 40], dtype=torch.long, device="cuda")
+    src = torch.tensor([0, 2, 3], dtype=torch.long, device="cuda")
+
+    seen = {}
+    real_launch = qk._launch
+
+    def spy(*launch_args):
+        seen["args"] = launch_args[4]
+        return real_launch(*launch_args)
+
+    monkeypatch.setattr(qk, "_launch", spy)
+    kp = torch.zeros(pool_rows, HK, D, dtype=torch.bfloat16, device="cuda")
+    vp = torch.zeros_like(kp)
+    grouped = qk.pool_write_group_queries(k_new, v_new, dst, kp, vp, q, src, HK)
+
+    pos, cos, sin = seen["args"][8:11]
+    assert pos.dtype == dst.dtype
+    for table in (cos, sin):
+        assert table.dtype == q.dtype and table.numel() == 0
+
+    kp_r = torch.zeros_like(kp)
+    vp_r = torch.zeros_like(kp)
+    qk.pool_write(k_new, v_new, dst, kp_r, vp_r)
+    assert torch.equal(kp, kp_r) and torch.equal(vp, vp_r)
+    assert torch.equal(grouped, qk.group_queries(q, src, HK))

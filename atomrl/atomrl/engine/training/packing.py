@@ -408,7 +408,13 @@ _warned_split_backward = False
 
 
 def _chunk_meta(cu_seqlens: torch.Tensor, total: int):
-    """Chunked causal index tensors for ``cu_seqlens``, shared by all layers of a forward."""
+    """Chunked causal index tensors for ``cu_seqlens``, shared by all layers of a forward.
+
+    The key is the tensor object, not its values. ``PackingContext`` hands every
+    layer of a forward the same ``cu_seqlens``, so layers after the first hit,
+    and a new forward builds the meta once (one ``tolist`` sync). Comparing
+    values would need a device compare and sync in every layer.
+    """
     from atomrl.engine.alignment.qlen1_kernels import causal_chunk_meta
 
     global _chunk_meta_cache

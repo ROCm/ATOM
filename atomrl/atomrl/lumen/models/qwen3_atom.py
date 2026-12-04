@@ -26,7 +26,10 @@ ATOM ``FusedMoE`` runs (``engine/alignment/align_moe.py``).
 
 from __future__ import annotations
 
+import copy
 import logging
+import threading
+import weakref
 
 import torch
 from aiter import rmsnorm2d_fwd, rmsnorm2d_fwd_with_add, silu_and_mul
@@ -247,10 +250,20 @@ class _SiluAndMulFn(torch.autograd.Function):
         return torch.cat([d_gate, d_up], dim=-1)
 
 
+# shared rotary -> {(device, dtype): private rotary with that cache}
+_ROPE_VARIANTS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_ROPE_LOCK = threading.Lock()
+
+
 class _CachedRoPE:
     """aiter's rotary with its cos/sin cache built on the activation's device.
 
     A CPU-built cache first differs at position 64 for Qwen3-8B.
+
+    ``get_rope`` hands every layer, and every engine of the process, the same
+    rotary object, so ``on`` never writes to it: a cache on another device or
+    in another dtype is a private copy, built once per (device, dtype) under a
+    lock and shared by all layers.
     """
 
     def __init__(self, rotary):
@@ -258,9 +271,21 @@ class _CachedRoPE:
 
     def on(self, q):
         rotary = self.rotary
+        if rotary.cos_cache.device == q.device and rotary.cos_cache.dtype == q.dtype:
+            return rotary
+        key = (q.device, q.dtype)
+        with _ROPE_LOCK:
+            variants = _ROPE_VARIANTS.setdefault(rotary, {})
+            variant = variants.get(key)
+            if variant is None:
+                variant = variants[key] = self._variant(rotary, q)
+        return variant
+
+    @staticmethod
+    def _variant(rotary, q):
         if rotary.cos_cache.device != q.device:
             with torch.device(q.device):
-                rotary = type(rotary)(
+                return type(rotary)(
                     rotary.head_size,
                     rotary.rotary_dim,
                     rotary.max_position_embeddings,
@@ -268,11 +293,10 @@ class _CachedRoPE:
                     rotary.is_neox_style,
                     q.dtype,
                 )
-            self.rotary = rotary
-        elif rotary.cos_cache.dtype != q.dtype:
-            rotary.cos_cache = rotary.cos_cache.to(device=q.device, dtype=q.dtype)
-            rotary.sin_cache = rotary.sin_cache.to(device=q.device, dtype=q.dtype)
-        return rotary
+        variant = copy.deepcopy(rotary)
+        variant.cos_cache = rotary.cos_cache.to(dtype=q.dtype)
+        variant.sin_cache = rotary.sin_cache.to(dtype=q.dtype)
+        return variant
 
 
 class _RoPEFn(torch.autograd.Function):
