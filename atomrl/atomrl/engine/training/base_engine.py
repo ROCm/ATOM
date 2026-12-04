@@ -150,6 +150,7 @@ class BaseEngine:
                         "the worker is in fail-stop state and must restart worker "
                         "from the last checkpoint."
                     ) from exc
+                draft_trainer.record_joint_step()
                 draft_trainer.step_scheduler()
             else:
                 self.optimizer_zero_grad()

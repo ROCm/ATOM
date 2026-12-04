@@ -148,7 +148,7 @@ def run_checkpoint_phase(
     if action is not None:
         try:
             action()
-        except (OSError, RuntimeError) as exc:
+        except Exception as exc:  # noqa: BLE001 - synchronize all normal failures
             local_error = exc
 
     if not torch.distributed.is_initialized():

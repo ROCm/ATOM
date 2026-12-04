@@ -2557,7 +2557,12 @@ class RLTrainer:
             except ValueError:
                 continue
             actor_dir = child / "actor"
-            if actor_dir.is_dir() and (best is None or step > best[0]):
+            controller_metadata = child / f"checkpoint_{step}.pt"
+            if (
+                actor_dir.is_dir()
+                and controller_metadata.is_file()
+                and (best is None or step > best[0])
+            ):
                 best = (step, actor_dir)
         return (best[0], str(best[1])) if best else None
 

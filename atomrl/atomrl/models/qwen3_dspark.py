@@ -243,6 +243,9 @@ class Qwen3DSparkModel(DSparkModel):
             require_compiled_flex=require_compiled_flex,
         )
         self.target_layer_ids = tuple(target_layer_ids)
+        self.num_heads = int(num_heads)
+        self.num_kv_heads = int(num_kv_heads)
+        self.head_dim = int(head_dim)
         self.layers = nn.ModuleList(
             [
                 Qwen3DSparkDecoderLayer(

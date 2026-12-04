@@ -6,12 +6,66 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
+import re
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import torch
 from torch import nn
+
+DRAFT_CHECKPOINT_VERSION = 4
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _stable_checkpoint_identity(
+    model_name: str,
+    checkpoint_path: str | Path,
+    *,
+    is_local: bool | None = None,
+) -> str:
+    """Return a cache-root-independent identity for official or local weights."""
+    path = Path(checkpoint_path)
+    if is_local is None:
+        original = Path(model_name)
+        is_local = original.is_dir() or original.is_absolute()
+    if not is_local:
+        parts = path.parts
+        for index, part in enumerate(parts[:-1]):
+            if part == "snapshots":
+                revision = parts[index + 1]
+                if re.fullmatch(r"[A-Za-z0-9._-]+", revision):
+                    return f"hf://{model_name}@{revision}"
+
+    relevant: dict[str, Path] = {}
+    config_path = path / "config.json"
+    if config_path.is_file():
+        relevant["config.json"] = config_path
+    for pattern in ("*.safetensors", "*.safetensors.index.json"):
+        for candidate in path.rglob(pattern):
+            if candidate.is_file():
+                relevant[candidate.relative_to(path).as_posix()] = candidate
+    digest = hashlib.sha256()
+    for relative_name, file_path in sorted(relevant.items()):
+        digest.update(relative_name.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(str(file_path.stat().st_size).encode("ascii"))
+        digest.update(b"\0")
+        with file_path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+    prefix = "local" if is_local else f"hf://{model_name}@content"
+    return f"{prefix}:{digest.hexdigest()}"
 
 
 def _resolve_policy_lm_head(module: nn.Module) -> torch.Tensor:
@@ -84,6 +138,10 @@ class DraftTrainer:
         max_grad_norm: float,
         target_layer_ids: tuple[int, ...] = (),
         mask_token_id: int = 0,
+        actor_rank: int = 0,
+        checkpoint_identity: str | None = None,
+        checkpoint_model_name: str | None = None,
+        anchor_seed: int | None = None,
     ) -> None:
         self.model = model
         self.optimizer = optimizer
@@ -94,6 +152,704 @@ class DraftTrainer:
         self.loss_weight = float(config.loss_weight)
         self.target_layer_ids = target_layer_ids
         self.mask_token_id = int(mask_token_id)
+        self.completed_steps = 0
+        self.joint_local_version = 0
+        self.model_name = str(
+            checkpoint_model_name or _config_value(config, "model_name", "")
+        )
+        self.checkpoint_identity = str(checkpoint_identity or self.model_name)
+        self.actor_rank = int(actor_rank)
+        self._anchor_model = self._find_anchor_model()
+        parameter = next(self._anchor_model.parameters(), None)
+        generator_device = (
+            parameter.device if parameter is not None else torch.device("cpu")
+        )
+        self.anchor_generator = torch.Generator(device=generator_device)
+        self.anchor_generator.manual_seed(
+            int(
+                _config_value(config, "seed", 0) if anchor_seed is None else anchor_seed
+            )
+            + self.actor_rank
+        )
+        self._anchor_model.anchor_generator = self.anchor_generator
+
+    def _find_anchor_model(self) -> nn.Module:
+        for module in self.model.modules():
+            if hasattr(module, "_sample_anchors") and hasattr(
+                module, "anchor_generator"
+            ):
+                return module
+        return self.model
+
+    @staticmethod
+    def checkpoint_paths(
+        path: str | Path, *, world_size: int, rank: int
+    ) -> dict[str, Path]:
+        root = Path(path)
+        suffix = f"world_size_{int(world_size)}_rank_{int(rank)}.pt"
+        return {
+            "manifest": root / f"draft_manifest_{suffix}",
+            "model": root / f"draft_model_{suffix}",
+            "optimizer": root / f"draft_optim_{suffix}",
+            "parameter_state": root / f"draft_optim_parameter_state_{suffix}",
+        }
+
+    @staticmethod
+    def _generation_payload_paths(
+        path: str | Path,
+        *,
+        world_size: int,
+        rank: int,
+        generation_id: str,
+    ) -> dict[str, Path]:
+        root = Path(path)
+        suffix = (
+            f"generation_{generation_id}_world_size_{int(world_size)}_"
+            f"rank_{int(rank)}.pt"
+        )
+        return {
+            "model": root / f"draft_model_{suffix}",
+            "optimizer": root / f"draft_optim_{suffix}",
+            "parameter_state": root / f"draft_optim_parameter_state_{suffix}",
+        }
+
+    def _geometry(self) -> dict[str, Any]:
+        model = self._anchor_model
+        return {
+            "hidden_size": int(model.hidden_dim),
+            "vocab_size": int(model.vocab_size),
+            "num_layers": len(model.layers),
+            "block_size": int(model.block_size),
+            "target_layer_ids": tuple(int(value) for value in self.target_layer_ids),
+            "num_target_layers": int(model.num_target_layers),
+            "num_anchors": int(model.anchor_num),
+            "markov_rank": int(model.markov_rank),
+            "num_attention_heads": int(getattr(model, "num_heads", 0)),
+            "num_key_value_heads": int(getattr(model, "num_kv_heads", 0)),
+            "head_dim": int(getattr(model, "head_dim", 0)),
+        }
+
+    @staticmethod
+    def _qualified_type(value: Any) -> str:
+        value_type = type(value)
+        return f"{value_type.__module__}.{value_type.__qualname__}"
+
+    def _optimizer_fingerprint(self) -> dict[str, Any]:
+        inner = getattr(self.optimizer, "_inner", None)
+        inner_optimizers = getattr(inner, "_optimizers", None)
+        if isinstance(inner_optimizers, dict):
+            algorithms = [
+                {"tag": str(tag), "type": self._qualified_type(optimizer)}
+                for tag, optimizer in sorted(inner_optimizers.items())
+            ]
+        elif inner is not None:
+            algorithms = [{"tag": "default", "type": self._qualified_type(inner)}]
+        else:
+            algorithms = [
+                {"tag": "default", "type": self._qualified_type(self.optimizer)}
+            ]
+        model_names = {
+            id(parameter): name for name, parameter in self.model.named_parameters()
+        }
+        optimizer_names = dict(model_names)
+        for optimizer_parameter, model_parameter in zip(
+            getattr(self.optimizer, "_optimizer_params", ()),
+            getattr(self.optimizer, "_model_params", ()),
+        ):
+            name = model_names.get(id(model_parameter))
+            if name is not None:
+                optimizer_names[id(optimizer_parameter)] = name
+        groups = []
+        for group in self.optimizer.param_groups:
+            parameters = []
+            for parameter in group["params"]:
+                name = optimizer_names.get(id(parameter))
+                if name is None:
+                    raise ValueError(
+                        "draft optimizer parameter is not mapped to a canonical "
+                        "model parameter name"
+                    )
+                parameters.append(
+                    {
+                        "name": name,
+                        "shape": tuple(int(value) for value in parameter.shape),
+                    }
+                )
+            groups.append(
+                {
+                    "algorithm": str(group.get("optimizer", "default")),
+                    "parameters": parameters,
+                }
+            )
+        return {
+            "outer_wrapper": self._qualified_type(self.optimizer),
+            "inner_algorithms": algorithms,
+            "groups": groups,
+        }
+
+    def checkpoint_manifest(
+        self,
+        *,
+        has_parameter_state: bool,
+        payloads: dict[str, dict[str, Any]],
+        generation_id: str,
+    ) -> dict[str, Any]:
+        return {
+            "version": DRAFT_CHECKPOINT_VERSION,
+            "architecture": type(self._anchor_model).__name__,
+            "model_name": self.model_name,
+            "checkpoint_identity": self.checkpoint_identity,
+            "geometry": self._geometry(),
+            "completed_steps": int(self.completed_steps),
+            "joint_local_version": int(self.joint_local_version),
+            "optimizer_fingerprint": self._optimizer_fingerprint(),
+            "has_optimizer_parameter_state": bool(has_parameter_state),
+            "payloads": payloads,
+            "generation_id": generation_id,
+            "scheduler_state": (
+                self.scheduler.state_dict() if self.scheduler is not None else None
+            ),
+            "anchor_rng_state": self.get_anchor_rng_state(),
+        }
+
+    def _validate_manifest(self, manifest: dict[str, Any]) -> None:
+        required = {
+            "version",
+            "architecture",
+            "model_name",
+            "checkpoint_identity",
+            "geometry",
+            "completed_steps",
+            "joint_local_version",
+            "optimizer_fingerprint",
+            "has_optimizer_parameter_state",
+            "payloads",
+            "generation_id",
+            "scheduler_state",
+            "anchor_rng_state",
+        }
+        missing = required - set(manifest)
+        if missing:
+            raise ValueError(
+                f"draft checkpoint manifest is missing: {sorted(missing)!r}"
+            )
+        version = manifest.get("version")
+        if version != DRAFT_CHECKPOINT_VERSION:
+            raise ValueError(
+                f"unsupported draft checkpoint version {version!r}; "
+                f"expected {DRAFT_CHECKPOINT_VERSION}"
+            )
+        if not isinstance(manifest["generation_id"], str) or not re.fullmatch(
+            r"[0-9a-f]{32}", manifest["generation_id"]
+        ):
+            raise ValueError("draft checkpoint generation ID is invalid")
+        architecture = type(self._anchor_model).__name__
+        if manifest.get("architecture") != architecture:
+            raise ValueError(
+                "draft architecture mismatch: "
+                f"checkpoint={manifest.get('architecture')!r}, current={architecture!r}"
+            )
+        saved_identity = (
+            manifest.get("model_name"),
+            manifest.get("checkpoint_identity"),
+        )
+        current_identity = (self.model_name, self.checkpoint_identity)
+        if saved_identity != current_identity:
+            raise ValueError(
+                "draft model identity mismatch: "
+                f"checkpoint={saved_identity!r}, current={current_identity!r}"
+            )
+        if manifest.get("geometry") != self._geometry():
+            raise ValueError(
+                "draft geometry mismatch: "
+                f"checkpoint={manifest.get('geometry')!r}, current={self._geometry()!r}"
+            )
+        if manifest.get("optimizer_fingerprint") != self._optimizer_fingerprint():
+            raise ValueError(
+                "draft optimizer fingerprint mismatch: "
+                f"checkpoint={manifest.get('optimizer_fingerprint')!r}, "
+                f"current={self._optimizer_fingerprint()!r}"
+            )
+        if (self.scheduler is None) != (manifest.get("scheduler_state") is None):
+            raise ValueError("draft scheduler presence mismatch")
+        if type(manifest["has_optimizer_parameter_state"]) is not bool:
+            raise ValueError("draft has_optimizer_parameter_state must be a boolean")
+        if (
+            isinstance(manifest["completed_steps"], bool)
+            or not isinstance(manifest["completed_steps"], int)
+            or manifest["completed_steps"] < 0
+        ):
+            raise ValueError("draft completed steps cannot be negative")
+        if (
+            isinstance(manifest["joint_local_version"], bool)
+            or not isinstance(manifest["joint_local_version"], int)
+            or manifest["joint_local_version"] < 0
+        ):
+            raise ValueError("draft joint local version cannot be negative")
+
+    @staticmethod
+    def _state_key_structure(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                key: DraftTrainer._state_key_structure(item)
+                for key, item in value.items()
+            }
+        if isinstance(value, (list, tuple)):
+            return (
+                "sequence",
+                len(value),
+                tuple(DraftTrainer._state_key_structure(item) for item in value),
+            )
+        return "value"
+
+    def _validate_model_state(self, state: Any) -> None:
+        if not isinstance(state, dict):
+            raise TypeError("draft model state must be a mapping")
+        current = self.model.state_dict()
+        if set(state) != set(current):
+            missing = sorted(set(current) - set(state))
+            unexpected = sorted(set(state) - set(current))
+            raise ValueError(
+                "draft model state keys mismatch: "
+                f"missing={missing!r}, unexpected={unexpected!r}"
+            )
+        for name, expected in current.items():
+            actual = state[name]
+            if not isinstance(actual, torch.Tensor):
+                raise TypeError(f"draft model state {name!r} is not a tensor")
+            if tuple(actual.shape) != tuple(expected.shape):
+                raise ValueError(
+                    f"draft model state shape mismatch for {name!r}: "
+                    f"checkpoint={tuple(actual.shape)!r}, "
+                    f"current={tuple(expected.shape)!r}"
+                )
+            if actual.dtype != expected.dtype:
+                raise ValueError(
+                    f"draft model state dtype mismatch for {name!r}: "
+                    f"checkpoint={actual.dtype}, current={expected.dtype}"
+                )
+
+    def _validate_optimizer_state(self, state: Any) -> None:
+        if not isinstance(state, dict):
+            raise TypeError("draft optimizer state must be a mapping")
+        saved_state = state.get("state")
+        if not isinstance(saved_state, dict):
+            raise TypeError("draft optimizer parameter state must be a mapping")
+        groups = state.get("param_groups")
+        if not isinstance(groups, list):
+            raise TypeError("draft optimizer state param_groups must be a list")
+        current_groups = self.optimizer.param_groups
+        if len(groups) != len(current_groups):
+            raise ValueError(
+                "draft optimizer param-group count mismatch: "
+                f"checkpoint={len(groups)}, current={len(current_groups)}"
+            )
+        optimizer_to_model = {
+            id(optimizer_parameter): model_parameter
+            for optimizer_parameter, model_parameter in zip(
+                getattr(self.optimizer, "_optimizer_params", ()),
+                getattr(self.optimizer, "_model_params", ()),
+            )
+        }
+        saved_to_current: dict[Any, torch.Tensor] = {}
+        for index, (saved, current) in enumerate(zip(groups, current_groups)):
+            saved_parameters = saved.get("params") if isinstance(saved, dict) else None
+            if not isinstance(saved_parameters, list):
+                raise TypeError(
+                    f"draft optimizer parameter list missing for group {index}"
+                )
+            if len(saved_parameters) != len(current["params"]):
+                raise ValueError(
+                    "draft optimizer parameter count mismatch for group "
+                    f"{index}: checkpoint={len(saved_parameters)}, "
+                    f"current={len(current['params'])}"
+                )
+            for saved_id, current_parameter in zip(saved_parameters, current["params"]):
+                if (
+                    saved_id in saved_to_current
+                    and saved_to_current[saved_id] is not current_parameter
+                ):
+                    raise ValueError(
+                        f"draft optimizer parameter ID {saved_id!r} is duplicated"
+                    )
+                model_parameter = optimizer_to_model.get(id(current_parameter))
+                if model_parameter is not None and tuple(
+                    model_parameter.shape
+                ) != tuple(current_parameter.shape):
+                    raise ValueError(
+                        "draft optimizer/model parameter shape mismatch for saved "
+                        f"parameter ID {saved_id!r}"
+                    )
+                saved_to_current[saved_id] = current_parameter
+
+        unknown_state_ids = set(saved_state) - set(saved_to_current)
+        if unknown_state_ids:
+            raise ValueError(
+                "draft optimizer state has unknown parameter IDs: "
+                f"{sorted(unknown_state_ids, key=str)!r}"
+            )
+        for saved_id, parameter_state in saved_state.items():
+            if not isinstance(parameter_state, dict):
+                raise TypeError(
+                    f"draft optimizer state for parameter {saved_id!r} "
+                    "must be a mapping"
+                )
+            current_parameter = saved_to_current[saved_id]
+            expected_shape = tuple(current_parameter.shape)
+            expected_dtype = current_parameter.dtype
+            for state_name, value in parameter_state.items():
+                if not isinstance(value, torch.Tensor):
+                    continue
+                if value.ndim == 0 and str(state_name).lower() in {"step", "steps"}:
+                    continue
+                if tuple(value.shape) != expected_shape:
+                    raise ValueError(
+                        "draft optimizer tensor shape mismatch for "
+                        f"parameter {saved_id!r} state {state_name!r}: "
+                        f"checkpoint={tuple(value.shape)!r}, "
+                        f"current={expected_shape!r}"
+                    )
+                if value.dtype != expected_dtype:
+                    raise ValueError(
+                        "draft optimizer tensor dtype mismatch for "
+                        f"parameter {saved_id!r} state {state_name!r}: "
+                        f"checkpoint={value.dtype}, current={expected_dtype}"
+                    )
+
+        current_masters = getattr(self.optimizer, "_fp32_masters", None)
+        saved_masters = state.get("_fp32_masters")
+        if current_masters is None:
+            if saved_masters is not None:
+                raise ValueError(
+                    "draft optimizer checkpoint has unexpected FP32 masters"
+                )
+            return
+        if not isinstance(saved_masters, dict):
+            raise TypeError("draft optimizer FP32 masters must be a mapping")
+        expected_master_keys = {
+            str(index)
+            for index, parameter in enumerate(current_masters)
+            if parameter is not None
+        }
+        if set(saved_masters) != expected_master_keys:
+            raise ValueError(
+                "draft optimizer FP32 master keys mismatch: "
+                f"checkpoint={sorted(saved_masters)!r}, "
+                f"current={sorted(expected_master_keys)!r}"
+            )
+        for key, value in saved_masters.items():
+            if not isinstance(value, torch.Tensor):
+                raise TypeError(f"draft optimizer FP32 master {key!r} is not a tensor")
+            current_master = current_masters[int(key)]
+            if tuple(value.shape) != tuple(current_master.shape):
+                raise ValueError(
+                    f"draft optimizer FP32 master shape mismatch for {key!r}: "
+                    f"checkpoint={tuple(value.shape)!r}, "
+                    f"current={tuple(current_master.shape)!r}"
+                )
+            if value.dtype != torch.float32:
+                raise ValueError(
+                    f"draft optimizer FP32 master dtype mismatch for {key!r}: "
+                    f"checkpoint={value.dtype}, current={torch.float32}"
+                )
+
+    def _validate_scheduler_state(self, state: Any) -> None:
+        if self.scheduler is None:
+            if state is not None:
+                raise ValueError("draft scheduler presence mismatch")
+            return
+        if not isinstance(state, dict):
+            raise TypeError("draft scheduler state must be a mapping")
+        current = self.scheduler.state_dict()
+        if self._state_key_structure(state) != self._state_key_structure(current):
+            raise ValueError(
+                "draft scheduler state keys or structure mismatch: "
+                f"checkpoint={self._state_key_structure(state)!r}, "
+                f"current={self._state_key_structure(current)!r}"
+            )
+
+    def _validate_anchor_rng_state(self, state: Any) -> None:
+        if not isinstance(state, torch.Tensor):
+            raise TypeError("draft anchor RNG state must be a tensor")
+        try:
+            temporary = torch.Generator(device=self.anchor_generator.device)
+            temporary.set_state(state.cpu())
+        except (RuntimeError, TypeError) as exc:
+            raise ValueError("draft anchor RNG state is invalid") from exc
+
+    @staticmethod
+    def _require_single_gpu(world_size: int) -> None:
+        if int(world_size) != 1:
+            raise NotImplementedError(
+                "online draft checkpointing supports one-GPU mode only; "
+                f"got world_size={world_size}"
+            )
+
+    @staticmethod
+    def _flush_file(path: Path) -> None:
+        with path.open("r+b") as stream:
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    @staticmethod
+    def _payload_metadata(path: Path, final_path: Path) -> dict[str, Any]:
+        return {
+            "filename": final_path.name,
+            "size": path.stat().st_size,
+            "sha256": _sha256_file(path),
+        }
+
+    def _verify_payload_integrity(
+        self,
+        root: Path,
+        *,
+        world_size: int,
+        rank: int,
+        manifest: dict[str, Any],
+    ) -> dict[str, Path]:
+        payloads = manifest.get("payloads")
+        if not isinstance(payloads, dict):
+            raise TypeError("draft checkpoint payload metadata must be a mapping")
+        expected_names = {"model", "optimizer"}
+        if manifest["has_optimizer_parameter_state"]:
+            expected_names.add("parameter_state")
+        if set(payloads) != expected_names:
+            raise ValueError(
+                "draft checkpoint payload set mismatch: "
+                f"checkpoint={sorted(payloads)!r}, current={sorted(expected_names)!r}"
+            )
+        expected_paths = self._generation_payload_paths(
+            root,
+            world_size=world_size,
+            rank=rank,
+            generation_id=manifest["generation_id"],
+        )
+        resolved: dict[str, Path] = {}
+        for name in sorted(expected_names):
+            metadata = payloads[name]
+            if not isinstance(metadata, dict):
+                raise TypeError(
+                    f"draft checkpoint payload metadata for {name!r} must be a mapping"
+                )
+            filename = metadata.get("filename")
+            if (
+                not isinstance(filename, str)
+                or not filename
+                or Path(filename).name != filename
+                or "/" in filename
+                or "\\" in filename
+            ):
+                raise ValueError(
+                    f"draft checkpoint payload filename is unsafe for {name}"
+                )
+            payload_path = root / filename
+            if filename != expected_paths[name].name:
+                raise ValueError(
+                    f"draft checkpoint payload filename mismatch for {name}"
+                )
+            resolved[name] = payload_path
+            if not payload_path.is_file():
+                raise FileNotFoundError(
+                    f"missing draft checkpoint {name}: {payload_path}"
+                )
+            actual_size = payload_path.stat().st_size
+            if metadata.get("size") != actual_size:
+                raise ValueError(
+                    f"draft checkpoint payload size mismatch for {name}: "
+                    f"checkpoint={metadata.get('size')!r}, current={actual_size}"
+                )
+            expected_digest = metadata.get("sha256")
+            actual_digest = _sha256_file(payload_path)
+            if expected_digest != actual_digest:
+                raise ValueError(f"draft checkpoint payload digest mismatch for {name}")
+        return resolved
+
+    def save_checkpoint(self, path: str | Path, *, world_size: int, rank: int) -> None:
+        self._require_single_gpu(world_size)
+        paths = self.checkpoint_paths(path, world_size=world_size, rank=rank)
+        paths["manifest"].parent.mkdir(parents=True, exist_ok=True)
+        save_parameter_state = getattr(self.optimizer, "save_parameter_state", None)
+        has_parameter_state = callable(save_parameter_state)
+        generation_id = uuid.uuid4().hex
+        generation_paths = self._generation_payload_paths(
+            path,
+            world_size=world_size,
+            rank=rank,
+            generation_id=generation_id,
+        )
+        temporary = {
+            name: final_path.with_name(f".{final_path.name}.tmp")
+            for name, final_path in generation_paths.items()
+        }
+        temporary["manifest"] = paths["manifest"].with_name(
+            f".{paths['manifest'].name}.{generation_id}.tmp"
+        )
+        payload_names = ["model", "optimizer"]
+        if has_parameter_state:
+            payload_names.append("parameter_state")
+        try:
+            torch.save(self.model.state_dict(), temporary["model"])
+            self._flush_file(temporary["model"])
+            torch.save(self.optimizer.state_dict(), temporary["optimizer"])
+            self._flush_file(temporary["optimizer"])
+            if has_parameter_state:
+                save_parameter_state(str(temporary["parameter_state"]))
+                self._flush_file(temporary["parameter_state"])
+            payloads = {
+                name: self._payload_metadata(
+                    temporary[name],
+                    generation_paths[name],
+                )
+                for name in payload_names
+            }
+            torch.save(
+                self.checkpoint_manifest(
+                    has_parameter_state=has_parameter_state,
+                    payloads=payloads,
+                    generation_id=generation_id,
+                ),
+                temporary["manifest"],
+            )
+            self._flush_file(temporary["manifest"])
+            for name in payload_names:
+                os.replace(temporary[name], generation_paths[name])
+            # The manifest is the commit marker and is always published last.
+            os.replace(temporary["manifest"], paths["manifest"])
+            retained = {generation_paths[name] for name in payload_names}
+            for prefix in (
+                "draft_model_generation_",
+                "draft_optim_generation_",
+                "draft_optim_parameter_state_generation_",
+            ):
+                pattern = f"{prefix}*_world_size_{int(world_size)}_rank_{int(rank)}.pt"
+                for orphan in paths["manifest"].parent.glob(pattern):
+                    if orphan not in retained:
+                        try:
+                            orphan.unlink()
+                        except OSError:
+                            pass
+        finally:
+            for temporary_path in temporary.values():
+                temporary_path.unlink(missing_ok=True)
+
+    def _read_validated_checkpoint(
+        self,
+        path: str | Path,
+        *,
+        world_size: int,
+        rank: int,
+        expected_manifest_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_single_gpu(world_size)
+        paths = self.checkpoint_paths(path, world_size=world_size, rank=rank)
+        if not paths["manifest"].is_file():
+            raise FileNotFoundError(
+                f"missing draft checkpoint manifest: {paths['manifest']}"
+            )
+        manifest_sha256 = _sha256_file(paths["manifest"])
+        if (
+            expected_manifest_sha256 is not None
+            and manifest_sha256 != expected_manifest_sha256
+        ):
+            raise ValueError("draft checkpoint manifest changed after preflight")
+        manifest = torch.load(paths["manifest"], map_location="cpu", weights_only=False)
+        if not isinstance(manifest, dict):
+            raise TypeError("draft checkpoint manifest must be a mapping")
+        self._validate_manifest(manifest)
+        payload_paths = self._verify_payload_integrity(
+            paths["manifest"].parent,
+            world_size=world_size,
+            rank=rank,
+            manifest=manifest,
+        )
+        model_state = torch.load(
+            payload_paths["model"], map_location="cpu", weights_only=False
+        )
+        optimizer_state = torch.load(
+            payload_paths["optimizer"], map_location="cpu", weights_only=False
+        )
+        has_parameter_state = bool(manifest["has_optimizer_parameter_state"])
+        load_parameter_state = getattr(self.optimizer, "load_parameter_state", None)
+        if has_parameter_state and not callable(load_parameter_state):
+            raise ValueError(
+                "draft checkpoint requires optimizer parameter-state loading"
+            )
+        self._validate_model_state(model_state)
+        self._validate_optimizer_state(optimizer_state)
+        self._validate_scheduler_state(manifest["scheduler_state"])
+        self._validate_anchor_rng_state(manifest["anchor_rng_state"])
+        return {
+            "manifest_sha256": manifest_sha256,
+            "manifest": manifest,
+            "model": model_state,
+            "optimizer": optimizer_state,
+            "load_parameter_state": load_parameter_state,
+            "payload_paths": payload_paths,
+        }
+
+    def validate_checkpoint(
+        self, path: str | Path, *, world_size: int, rank: int
+    ) -> dict[str, Any]:
+        """Validate payloads and return only a lightweight immutable marker."""
+        payload = self._read_validated_checkpoint(
+            path,
+            world_size=world_size,
+            rank=rank,
+        )
+        manifest_sha256 = payload["manifest_sha256"]
+        del payload
+        return {"manifest_sha256": manifest_sha256}
+
+    def load_checkpoint(
+        self,
+        path: str | Path,
+        *,
+        world_size: int,
+        rank: int,
+        validated_checkpoint: dict[str, Any] | None = None,
+    ) -> None:
+        """Restore a validated checkpoint.
+
+        A custom optimizer ``load_parameter_state`` call cannot be dry-run. If
+        it fails, the worker is fail-stop and must resume from the last valid
+        checkpoint. All ordinary structural mismatches are rejected first.
+        """
+        marker = validated_checkpoint or self.validate_checkpoint(
+            path,
+            world_size=world_size,
+            rank=rank,
+        )
+        payload = self._read_validated_checkpoint(
+            path,
+            world_size=world_size,
+            rank=rank,
+            expected_manifest_sha256=marker["manifest_sha256"],
+        )
+        manifest = payload["manifest"]
+        model_state = payload["model"]
+        optimizer_state = payload["optimizer"]
+        self.model.load_state_dict(model_state, strict=True)
+        self.optimizer.load_state_dict(optimizer_state)
+        if bool(manifest["has_optimizer_parameter_state"]):
+            payload["load_parameter_state"](
+                str(payload["payload_paths"]["parameter_state"])
+            )
+        scheduler_state = manifest.get("scheduler_state")
+        if self.scheduler is not None:
+            self.scheduler.load_state_dict(scheduler_state)
+        self.set_anchor_rng_state(manifest["anchor_rng_state"])
+        self.completed_steps = int(manifest["completed_steps"])
+        self.joint_local_version = int(manifest["joint_local_version"])
+
+    def get_anchor_rng_state(self) -> torch.Tensor:
+        return self.anchor_generator.get_state().cpu()
+
+    def set_anchor_rng_state(self, state: torch.Tensor) -> None:
+        self.anchor_generator.set_state(state.cpu())
+
+    def record_joint_step(self) -> None:
+        self.completed_steps += 1
+        self.joint_local_version += 1
 
     def begin_train_batch(self) -> None:
         self.weight_provider.begin_train_batch()
@@ -234,6 +990,8 @@ def build_qwen3_dspark_trainer(
     fsdp_config: dict[str, Any] | None = None,
     distributed_wrapper: Callable[[nn.Module, dict[str, Any]], nn.Module] | None = None,
     world_size: int | None = None,
+    actor_rank: int = 0,
+    anchor_seed: int = 0,
 ) -> DraftTrainer:
     """Strictly construct the official online Qwen3 DSpark trainer."""
     if config_loader is None:
@@ -268,10 +1026,9 @@ def build_qwen3_dspark_trainer(
             )
 
     model_name = str(draft_config.model_name)
+    is_local_checkpoint = Path(model_name).is_dir()
     checkpoint_path = (
-        model_name
-        if Path(model_name).is_dir()
-        else checkpoint_path_resolver(model_name)
+        model_name if is_local_checkpoint else checkpoint_path_resolver(model_name)
     )
     hf_config = config_loader(checkpoint_path)
     target_layer_ids = tuple(int(value) for value in draft_config.target_layer_ids)
@@ -353,10 +1110,19 @@ def build_qwen3_dspark_trainer(
         max_grad_norm=max_grad_norm,
         target_layer_ids=target_layer_ids,
         mask_token_id=mask_token_id,
+        actor_rank=actor_rank,
+        checkpoint_identity=_stable_checkpoint_identity(
+            model_name,
+            checkpoint_path,
+            is_local=is_local_checkpoint,
+        ),
+        checkpoint_model_name="local" if is_local_checkpoint else model_name,
+        anchor_seed=anchor_seed,
     )
 
 
 __all__ = [
+    "DRAFT_CHECKPOINT_VERSION",
     "DraftTrainer",
     "PolicyWeightProvider",
     "build_qwen3_dspark_trainer",

@@ -113,6 +113,25 @@ def test_save_now_writes_the_given_step_off_the_interval(tmp_path) -> None:
     assert payload["state_dict"]["step"] == 7
 
 
+def test_ray_checkpoint_fallback_skips_incomplete_newest_step(tmp_path) -> None:
+    from atomrl.trainer.rl_trainer import RLTrainer
+
+    complete = tmp_path / "global_step_4"
+    incomplete = tmp_path / "global_step_5"
+    for step_dir in (complete, incomplete):
+        (step_dir / "actor").mkdir(parents=True)
+    torch.save({}, complete / "checkpoint_4.pt")
+    trainer = object.__new__(RLTrainer)
+    trainer.config = SimpleNamespace(
+        checkpointing=SimpleNamespace(checkpoint_dir=str(tmp_path))
+    )
+
+    assert trainer._find_latest_ray_checkpoint() == (
+        4,
+        str(complete / "actor"),
+    )
+
+
 def test_on_step_end_still_saves_only_on_the_interval(tmp_path) -> None:
     trainer = _checkpointed_trainer()
     callback = CheckpointCallback(str(tmp_path), save_interval=2)

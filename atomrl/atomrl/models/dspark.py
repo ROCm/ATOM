@@ -631,6 +631,7 @@ class DSparkModel(nn.Module):
         self.ce_label = "data" if ce_label == "dataset" else ce_label
         self.loss_chunk_anchors = max(0, int(loss_chunk_anchors))
         self.require_compiled_flex = require_compiled_flex
+        self.anchor_generator: torch.Generator | None = None
 
         # Fusion: concatenated aux hidden states -> hidden_dim
         self.fc = nn.Linear(hidden_dim * num_target_layers, hidden_dim, bias=False)
@@ -708,7 +709,12 @@ class DSparkModel(nn.Module):
         indices = torch.arange(max_anchor + 1, device=device).unsqueeze(0).expand(B, -1)
         masked_indices = torch.where(valid, indices, seq_len + 1)
 
-        random_vals = torch.rand(B, max_anchor + 1, device=device)
+        random_vals = torch.rand(
+            B,
+            max_anchor + 1,
+            device=device,
+            generator=self.anchor_generator,
+        )
         random_vals = torch.where(valid, random_vals, 2.0)
 
         _, sorted_idx = random_vals.sort(dim=1)

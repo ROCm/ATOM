@@ -311,6 +311,8 @@ class AtomActorWorker(BaseWorker):
                 optimizer_policy=optimizer_policy,
                 fsdp_config=draft_fsdp_config,
                 world_size=self.world_size,
+                actor_rank=self.rank,
+                anchor_seed=int(self.config.get("seed", 0)),
             )
             self._engine.draft_capture_service = DraftCaptureService(
                 self._engine.module,
@@ -1572,6 +1574,14 @@ class AtomActorWorker(BaseWorker):
         """
         if self._engine is None:
             raise RuntimeError("init_model() must be called before save_checkpoint().")
+        rank = int(self.rank)
+        world = int(self.world_size)
+        draft_trainer = getattr(self, "_draft_trainer", None)
+        if draft_trainer is not None and world != 1:
+            raise NotImplementedError(
+                "online draft checkpointing supports one-GPU mode only; "
+                f"got world_size={world}"
+            )
         path = Path(local_path)
         path.mkdir(parents=True, exist_ok=True)
         # Native Megatron engine: use sharded dist-checkpoint (no DP duplication,
@@ -1582,8 +1592,6 @@ class AtomActorWorker(BaseWorker):
         if not use_rank_local and hasattr(self._engine, "save_dist_checkpoint"):
             self._engine.save_dist_checkpoint(str(path), global_step=global_step)
             return True
-        rank = int(self.rank)
-        world = int(self.world_size)
         module = getattr(self._engine, "module", None)
         optimizer = getattr(self._engine, "optimizer", None)
         scheduler = getattr(self._engine, "lr_scheduler", None)
@@ -1609,6 +1617,12 @@ class AtomActorWorker(BaseWorker):
                                 / f"optim_parameter_state_world_size_{world}_rank_{rank}.pt"
                             )
                         )
+                if draft_trainer is not None:
+                    draft_trainer.save_checkpoint(
+                        path,
+                        world_size=world,
+                        rank=rank,
+                    )
                 extra = {
                     "global_step": int(global_step),
                     "lr_scheduler": (
@@ -1667,14 +1681,20 @@ class AtomActorWorker(BaseWorker):
         """Load this actor rank's sharded training state and return global_step."""
         if self._engine is None:
             raise RuntimeError("init_model() must be called before load_checkpoint().")
+        rank = int(self.rank)
+        world = int(self.world_size)
+        draft_trainer = getattr(self, "_draft_trainer", None)
+        if draft_trainer is not None and world != 1:
+            raise NotImplementedError(
+                "online draft checkpointing supports one-GPU mode only; "
+                f"got world_size={world}"
+            )
         path = Path(local_path)
         use_rank_local = (
             os.environ.get("ATOMRL_CHECKPOINT_FORMAT", "").lower() == "rank_local"
         )
         if not use_rank_local and hasattr(self._engine, "load_dist_checkpoint"):
             return self._engine.load_dist_checkpoint(str(path))
-        rank = int(self.rank)
-        world = int(self.world_size)
         module = getattr(self._engine, "module", None)
         optimizer = getattr(self._engine, "optimizer", None)
         scheduler = getattr(self._engine, "lr_scheduler", None)
@@ -1688,9 +1708,36 @@ class AtomActorWorker(BaseWorker):
         )
         extra_path = path / f"extra_state_world_size_{world}_rank_{rank}.pt"
         global_step = 0
+        validated_draft = None
+        legacy_policy_only = False
+
+        def _preflight_draft_state() -> None:
+            nonlocal legacy_policy_only, validated_draft
+            draft_paths = draft_trainer.checkpoint_paths(
+                path,
+                world_size=world,
+                rank=rank,
+            )
+            if any(draft_path.is_file() for draft_path in draft_paths.values()):
+                # Keep all reads and structural checks ahead of every rank's
+                # policy/draft mutation pass.
+                validated_draft = draft_trainer.validate_checkpoint(
+                    path,
+                    world_size=world,
+                    rank=rank,
+                )
+            else:
+                legacy_policy_only = True
 
         def _load_rank_state() -> None:
             nonlocal global_step
+            if legacy_policy_only:
+                logger.warning(
+                    "Loading legacy policy-only checkpoint on actor rank %d; "
+                    "the online draft model and optimizer remain freshly "
+                    "initialized at draft step zero.",
+                    rank,
+                )
             if not model_path.is_file():
                 raise FileNotFoundError(f"Missing actor checkpoint shard: {model_path}")
             module_state = torch.load(
@@ -1733,6 +1780,13 @@ class AtomActorWorker(BaseWorker):
                 if torch.cuda.is_available() and rng.get("cuda") is not None:
                     torch.cuda.set_rng_state(rng["cuda"])
                 del extra
+            if validated_draft is not None:
+                draft_trainer.load_checkpoint(
+                    path,
+                    world_size=world,
+                    rank=rank,
+                    validated_checkpoint=validated_draft,
+                )
             import gc
 
             gc.collect()
@@ -1745,11 +1799,20 @@ class AtomActorWorker(BaseWorker):
 
         checkpoint_group = create_checkpoint_control_group(world)
         try:
-            for active_ranks in checkpoint_rank_phases(
+            phases = checkpoint_rank_phases(
                 rank,
                 world,
                 group=checkpoint_group,
-            ):
+            )
+            if draft_trainer is not None:
+                for active_ranks in phases:
+                    run_checkpoint_phase(
+                        rank,
+                        world,
+                        _preflight_draft_state if rank in active_ranks else None,
+                        group=checkpoint_group,
+                    )
+            for active_ranks in phases:
                 run_checkpoint_phase(
                     rank,
                     world,
