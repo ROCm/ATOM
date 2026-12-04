@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Which deployments and which steps the MiniMax-M3 mono decode takes."""
 
 from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
+require_gpu_stack()
 
 from minimax_m3_mono_config import CudagraphMode as _Mode
 from minimax_m3_mono_config import atom_config as _atom_config

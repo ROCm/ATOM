@@ -785,7 +785,17 @@ _PLAIN_CONFIG_MODEL_TYPES: frozenset[str] = frozenset({"k3_dspark"})
 # one entry for both
 ARCH_ALIASES: dict[str, str] = {
     "KimiK31ForConditionalGeneration": "KimiK3ForConditionalGeneration",
+    "Qwen4MoeForConditionalGeneration": "Qwen4ExpForConditionalGeneration",
 }
+
+# likewise the model_types of a multimodal checkpoint, its own and its
+# sub-configs' (``_load_hf_config``); a text-only root is not loaded by alias
+MODEL_TYPE_ALIASES: dict[str, str] = {
+    "qwen4_moe": "qwen4_exp",
+    "qwen4_moe_text": "qwen4_exp_text",
+    "qwen4_moe_vision": "qwen4_exp_vision",
+}
+_SUB_CONFIG_KEYS = ("text_config", "vision_config")
 
 _MULTIMODAL_MODEL_TYPES: dict[str, str] = {
     # Maps multimodal model_type -> key in config_dict for the text sub-config
@@ -844,6 +854,11 @@ def _load_hf_config(model: str, trust_remote_code: bool) -> PretrainedConfig:
     config_dict, _ = PretrainedConfig.get_config_dict(
         model,
     )
+    aliased = False
+    for sub in (config_dict, *(config_dict.get(k) for k in _SUB_CONFIG_KEYS)):
+        if isinstance(sub, dict) and sub.get("model_type") in MODEL_TYPE_ALIASES:
+            sub["model_type"] = MODEL_TYPE_ALIASES[sub["model_type"]]
+            aliased = True
     model_type = config_dict.get("model_type")
     if model_type == "deepseek_v41":
         from atom.models.deepseek_v41.config import normalize_hf_config
@@ -903,9 +918,13 @@ def _load_hf_config(model: str, trust_remote_code: bool) -> PretrainedConfig:
             hf_config.text_config = hf_config
         # Store full multimodal config (with vision_config) for vision encoder init
         try:
-            full_config = AutoConfig.from_pretrained(
-                model, trust_remote_code=trust_remote_code
-            )
+            if aliased:
+                # the file's own model_type has no class to load it by
+                full_config = AutoConfig.for_model(model_type).from_dict(config_dict)
+            else:
+                full_config = AutoConfig.from_pretrained(
+                    model, trust_remote_code=trust_remote_code
+                )
             hf_config._multimodal_config = full_config
         except Exception:  # noqa: BLE001 - transformers raises anything here
             # Consumers use None to report that their full multimodal config
@@ -2798,6 +2817,14 @@ class Config:
             raise ValueError(
                 "moe_backend='mega' owns its MoRI transport and cannot use the "
                 "experimental RCCL prepare/finalize backend"
+            )
+        # MegaMoE returns each rank the full routed sum of its own rows. Under TP
+        # attention every rank holds the same rows, and the MoE's TP all-reduce
+        # would add that sum once per rank.
+        if self.tensor_parallel_size > 1 and not self.enable_dp_attention:
+            raise ValueError(
+                "moe_backend='mega' needs distinct rows on each expert-parallel "
+                "rank; pass --enable-dp-attention with -tp > 1"
             )
 
     def _resolve_dcp_comm_backend(self) -> None:

@@ -2270,6 +2270,15 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
 
         return 0, False
 
+    def supplies_state(self, seq: Sequence) -> bool:
+        """A receive's producer writes each state slot whole (`_register_state`)."""
+        params = seq.kv_transfer_params or {}
+        return (
+            not self.is_producer
+            and seq.has_per_req_cache
+            and bool(params.get("do_remote_prefill"))
+        )
+
     def build_connector_meta(self) -> ConnectorMetadata:
         """Build a metadata snapshot of pending receive requests.
 

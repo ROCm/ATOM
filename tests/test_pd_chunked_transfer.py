@@ -16,6 +16,7 @@ from aiter_stub import stubbed_aiter
 with stubbed_aiter():
     from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
 
+from atom.config import KVCacheTensor
 from atom.kv_transfer.disaggregation.aggregator import KVOutputAggregator
 from atom.kv_transfer.disaggregation.chunked_prefill import (
     ChunkedPrefill,
@@ -894,7 +895,9 @@ def test_swa_only_pool_transfers_final_relocated_slot(monkeypatch, reverse_index
             num_slots=len(slots) // 4,
         )
         transfer.set_block_count(12)
-        connector.register_kv_caches({"layer": None}, transfer_tensors=transfer)
+        connector.register_kv_caches(
+            {"layer": KVCacheTensor(0)}, transfer_tensors=transfer
+        )
 
     meta = ConnectorMetadata()
     meta.add_new_req_to_recv(
@@ -978,7 +981,7 @@ def test_producer_registers_every_rail_before_its_write_listener_starts():
         num_slots=0,
     )
     transfer.set_block_count(12)
-    p.register_kv_caches({"layer": None}, transfer_tensors=transfer)
+    p.register_kv_caches({"layer": KVCacheTensor(0)}, transfer_tensors=transfer)
 
     assert [name for name, *_ in order.mock_calls] == [
         "rail_pool.set_regions",
@@ -1004,8 +1007,48 @@ def test_terminal_without_consumer_expires_but_live_rdma_cannot_expire(monkeypat
         lambda: now + 4,
     )
     assert not state.source_safe()
+    # The reader may be queued behind the send pool or still writing: it must
+    # find the handoff when it gets there, however late.
+    assert not state.cancelled
+    assert state.wait_handoff() == {"first_token_id": 42}
     state.release()
     assert state.source_safe()
+
+
+def test_terminal_timeout_restarts_when_a_reader_exits(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(
+        "atom.kv_transfer.disaggregation.chunked_prefill.time.monotonic",
+        lambda: clock[0],
+    )
+    state = ChunkedPrefill(1, [0], 4, 4, timeout=10)
+    state.finish({"first_token_id": 42})
+    state.acquire((1,), 2)  # One of two consumer ranks has asked.
+    clock[0] = 60.0
+    assert not state.source_safe() and not state.cancelled
+    state.release()
+    clock[0] = 69.0  # The other rank still has the window to ask.
+    assert not state.source_safe() and not state.cancelled
+    state.acquire((2,), 2)
+    assert state.wait_handoff() == {"first_token_id": 42}
+    state.release()
+    assert state.source_safe()
+
+
+def test_terminal_timeout_expires_a_source_whose_second_reader_never_asks(
+    monkeypatch,
+):
+    clock = [0.0]
+    monkeypatch.setattr(
+        "atom.kv_transfer.disaggregation.chunked_prefill.time.monotonic",
+        lambda: clock[0],
+    )
+    state = ChunkedPrefill(1, [0], 4, 4, timeout=10)
+    state.finish({"first_token_id": 42})
+    state.acquire((1,), 2)
+    state.release()
+    clock[0] = 10.0
+    assert state.source_safe() and state.cancelled
 
 
 @pytest.mark.parametrize("pp_size", [1, 3])
