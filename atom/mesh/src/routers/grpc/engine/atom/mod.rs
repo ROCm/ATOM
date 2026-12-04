@@ -98,8 +98,11 @@ impl AtomCalls {
     }
 }
 
-/// The kv_transfer_params a decode leg is prepared with before its prefill has answered:
-/// ATOM's preparation reads only that the request is a P/D leg.
+/// The kv_transfer_params a decode leg is prepared with before its prefill has answered.
+/// ATOM derives the structured fields from whether the request is a P/D leg, which this
+/// says; the checks it makes on the params' content (a chunked receive's topology,
+/// cache_seed, mrope_position_delta) find nothing here and run on the real params when
+/// the Session admits the submit.
 const HANDOFF_TO_COME: &str = r#"{"do_remote_prefill":true,"do_remote_decode":false}"#;
 
 /// The engine_v1 sampling the Session sends for `request`, whose StructuredOutput this

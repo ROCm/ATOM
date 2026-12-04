@@ -239,12 +239,26 @@ impl AtomPairs {
         // D's API process prepares the decode leg's structured output while P prefills:
         // over the Session that is a round trip of its own, which the decode's submit
         // would otherwise wait for after P's answer, on the way to the first token.
-        let (answer, prepared) = tokio::join!(
-            start_prefill(calls, prefill, &prefill_client, prefill_request),
-            calls.prepare(&decode_client, &mut decode_request, true),
-        );
-        let answer = answer?;
-        let prepared = prepared.map_err(decode_error)?;
+        // P's answer decides when the pair goes on: a prefill that fails ends the pair
+        // at once, with its error, whatever D's preparation is doing; one that answers
+        // waits for the preparation, as the decode's submit did before.
+        let (answer, prepared) = {
+            let prefilling = start_prefill(calls, prefill, &prefill_client, prefill_request);
+            let preparing = calls.prepare(&decode_client, &mut decode_request, true);
+            tokio::pin!(prefilling, preparing);
+            let mut prepared = None;
+            let answer = loop {
+                tokio::select! {
+                    answer = &mut prefilling => break answer?,
+                    done = &mut preparing, if prepared.is_none() => prepared = Some(done),
+                }
+            };
+            let prepared = match prepared {
+                Some(prepared) => prepared,
+                None => preparing.await,
+            };
+            (answer, prepared.map_err(decode_error)?)
+        };
         let (kv, prefill_end) = match answer {
             PrefillAnswer::Early(kv, rest) => (kv, Some(PrefillEnd::follow(rest, prefill_load))),
             PrefillAnswer::Done(complete) => {
