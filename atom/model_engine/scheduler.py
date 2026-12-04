@@ -5311,6 +5311,8 @@ class Scheduler:
             assert reclaimed, "the selected waiting KV owner became pinned"
             self._uncount_inflight_load(seq)
             self._early_load.note_gone(seq.id)
+        if owners:
+            logger.info(f"released the KV of {len(owners)} held waiting request(s)")
         return len(owners)
 
     def preempt_running(self) -> int:
