@@ -47,12 +47,10 @@ from flydsl.expr.typing import Int32, Int64, T
 from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
 from atom.models.deepseek_v41.mono.kernels import layer as kl
 from atom.models.deepseek_v41.mono.kernels import moe as k2b
-from atom.models.deepseek_v41.mono.kernels.attn_post import attn_post_smem
-from atom.models.deepseek_v41.mono.kernels.attn_pre import attn_pre_smem, lds_union
+from atom.models.deepseek_v41.mono.kernels.attn_pre import lds_union
 from atom.models.deepseek_v41.mono.kernels.debug import mailbox
-from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN, Dims
-from atom.models.deepseek_v41.mono.kernels.moe import RED_COLS, RED_TASKS, moe_smem
-from atom.models.deepseek_v41.mono.kernels.moe_shape import route_shape
+from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN
+from atom.models.deepseek_v41.mono.kernels.moe import RED_COLS, RED_TASKS
 from atom.models.deepseek_v41.mono.kernels.peer_layout import MOE_TAG0
 from atom.models.deepseek_v41.mono.sources import SOURCES
 from atom.mono.device.ops import (
@@ -380,21 +378,14 @@ def build_layer_run(rkey: RunBuild):
     assert runnable(key), rkey
     pre, post = key.pre, key.post
     s = pre.tokens
-    _, key_b = post.halves()
-    rs = route_shape(key_b)
     layouts = kl.body_layouts(key, *run_scratch_layouts(rkey))
     R = _Run(
         key=key, layouts=layouts, i32=int32_args(key),
         pnd_off=layouts[0]["pnd"][0],
     )  # fmt: skip
     keyed = key_tuple(rkey, SOURCES)
-    members_1 = attn_pre_smem(pre, fused=True)
-    members_a = attn_post_smem(
-        s, post.index_bound_max, Dims(post.tp), post.kv_fp8, post.attn_mla_rowgroup,
-    )  # fmt: skip
-    members = dict(members_1)
-    members.update(members_a)
-    members["moe"] = moe_smem(post.moe_tokens, rs)
+    # the layer kernel's union: ``layer_body`` reads its LDS by member name
+    members = kl.lds_members(key)
     Parts = lds_union("LayerLds", members)
 
     @fx.struct
