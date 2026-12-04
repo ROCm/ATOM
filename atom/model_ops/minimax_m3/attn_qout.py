@@ -10,6 +10,8 @@ exactly as ``native_quant_linear`` would (``quantize_fp8``): the codes are byte-
 The choice is made inside the custom op at run time, so the compiled graph has one shape for every row count.
 """
 
+import math
+
 import torch
 from aiter import dtypes
 from aiter.jit.utils.torch_guard import torch_compile_guard
@@ -21,8 +23,7 @@ FP8_DTYPE = dtypes.fp8
 
 
 def _fake(attn_output: torch.Tensor, layer_name: str):
-    m = attn_output.shape[0]
-    k = attn_output.numel() // m
+    m, k = attn_output.shape[0], math.prod(attn_output.shape[1:])
     return (
         torch.empty((m, k), dtype=FP8_DTYPE, device=attn_output.device),
         torch.empty(
@@ -35,14 +36,15 @@ def _fake(attn_output: torch.Tensor, layer_name: str):
 def oproj_input(
     attn_output: torch.Tensor, layer_name: str
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    impl = (
-        get_current_atom_config()
-        .compilation_config.static_forward_context[layer_name]
-        .impl
+    m, k = attn_output.shape[0], math.prod(attn_output.shape[1:])
+    layer = get_current_atom_config().compilation_config.static_forward_context.get(
+        layer_name
     )
-    res = impl.oproj_input_result
-    impl.oproj_input_result = None
-    m = attn_output.shape[0]
-    if res is not None and res[2] == m:
-        return res[0], res[1]
-    return quantize_fp8(attn_output.reshape(m, -1))
+    # (No registered layer: nothing can have parked codes; quantize here.)
+    if layer is not None:
+        impl = layer.impl
+        res = impl.oproj_input_result
+        impl.oproj_input_result = None
+        if res is not None and res[2] == m:
+            return res[0], res[1]
+    return quantize_fp8(attn_output.reshape(m, k))

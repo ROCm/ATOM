@@ -117,6 +117,23 @@ def test_consumer_rejects_a_row_mismatch_and_clears_it(m, consumer):
     assert calls == [(64, 2048)] and impl.oproj_input_result is None
 
 
+def test_consumer_quantizes_empty_steps_and_unregistered_layers(m, consumer):
+    """Zero rows (a dummy run) and a layer name nothing registered quantize the
+    bf16 output (no division by the row count, no KeyError)."""
+    impl, calls = consumer
+    impl.oproj_input_result = ("codes", "scales", 56)
+    empty = torch.zeros(0, 16, 128, dtype=torch.bfloat16)
+    assert m.attn_qout.oproj_input(empty, "L") == ("fallback-codes", "fallback-scales")
+    out = torch.zeros(8, 16, 128, dtype=torch.bfloat16)
+    assert m.attn_qout.oproj_input(out, "other") == (
+        "fallback-codes",
+        "fallback-scales",
+    )
+    assert calls == [(0, 2048), (8, 2048)]
+    codes, scales = m.attn_qout._fake(empty, "L")
+    assert codes.shape == (0, 2048) and scales.shape == (0, 64)
+
+
 # --- the layer gate: MiniMaxM3SparseAttention._attn_qout ---------------------------------------------------
 
 

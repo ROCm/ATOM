@@ -28,7 +28,7 @@ aiter = pytest.importorskip("aiter")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
-    or "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName,
+    or "gfx950" not in getattr(torch.cuda.get_device_properties(0), "gcnArchName", ""),
     reason="needs gfx950",
 )
 
