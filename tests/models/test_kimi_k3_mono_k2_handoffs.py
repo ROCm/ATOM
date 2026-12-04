@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """K2's hand-offs between its stages (``layer``'s notes above
 ``LATQ_FIRST_ROWS``): the latent gathered before the route is waited for up to
 ``LATQ_FIRST_ROWS`` rows, every pass's pairs in one poll, the router's K parts
@@ -32,12 +33,11 @@ def test_the_hand_offs_are_not_build_fields():
     assert not {f.name for f in fields(k2.K2Build)} & GONE
 
 
-def test_the_extra_peer_regions_sit_past_the_others():
+def test_the_indexer_starts_past_the_k2_regions():
     for s in range(1, MAX_ROWS + 1):
-        lay = k2.peer_layout(s)
-        assert set(moe.EXTRA_PEER) <= set(lay)
-        end = max(o + n for r, (o, n) in lay.items() if r not in moe.EXTRA_PEER)
-        assert all(lay[r][0] >= end for r in moe.EXTRA_PEER)
+        assert {"rlogp", "lsq"} <= set(k2.peer_layout(s))
+        assert not {"rlog", "rpart", "lmsq"} & set(k2.peer_layout(s))
+        assert not {"rpart", "lmsq"} & set(k2.scratch_layout(k2.K2Build(s, 2)))
     try:  # the runner imports Triton, which needs a GPU driver
         from atom.models.kimi_k3.mono import runner
     except (ImportError, RuntimeError) as why:
@@ -67,7 +67,7 @@ def test_route_parts_reads_every_part_the_router_writes(s):
         for t in range(s)
     ]
     assert sorted(wrote) == sorted(read) == list(range(len(read)))
-    assert len(read) == moe.peer_pairs(s, ("rlogp",))["rlogp"]
+    assert len(read) == moe.peer_pairs(s)["rlogp"]
 
 
 @pytest.mark.parametrize("s", range(1, MAX_ROWS + 1))
@@ -86,9 +86,9 @@ def test_the_latent_first_bitmaps_fit_the_stage_union(s):
 
 @pytest.mark.parametrize("s", range(1, MAX_ROWS + 1))
 def test_batched_lnorm_waits_on_its_own_half(s):
-    """``stage_lnorm_batched`` polls a pass past ``s * 64`` items at the last
+    """``stage_lnorm`` polls a pass past ``s * 64`` items at the last
     token: that token is in the same half (the last), so a half never waits
-    for the other's LMSQ / LSQ."""
+    for the other's LSQ."""
     n, halves = s * 64, moe.ln_halves(s)
     npass = moe.passes(n)
     for h in range(halves):

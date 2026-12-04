@@ -795,27 +795,24 @@ def gemv_staging(s: int) -> dict:
     ``x_ahead``): from three token groups on, a column group a unit with x
     four units ahead; else two groups a unit with x one ahead.
 
-    At two groups whose second holds at most ``W_AHEAD_TAIL`` rows, the
+    At ``W_AHEAD_ROWS`` rows (two groups, the second of four rows), the
     weights two column groups ahead (``w_ahead``). A wave's
     loads complete in issue order (vmcnt), so an x load issued after a unit's
     weights, stored (waited for) ``x_ahead`` - 1 units on, waits for them too:
     the weights stay in flight their two column groups (2 G units) only with x
-    2 G - 1 ahead, more only costs VGPRs. Only there does that fit them (the
-    short group's x is one 16 B chunk a thread); elsewhere it spills."""
+    2 G - 1 ahead, more only costs VGPRs. The one shape it was measured at
+    (S20, B4 at K4) and that fits them: a short group's x is one 16 B chunk a
+    thread; at 17-19 rows they spill (gfx950 AOT) and the build gate would
+    refuse the step."""
     g = groups(s)
-    if g == 2 and s - TG <= W_AHEAD_TAIL and s not in W_AHEAD_SPILLS:
+    if s == W_AHEAD_ROWS:
         return {"gemv_unit": 1, "w_ahead": 2, "x_ahead": 2 * g - 1}
     return {"gemv_unit": 1, "x_ahead": 4} if g >= 3 else {}
 
 
-# ``gemv_staging``'s w_ahead: a short second group's x is one 16 B chunk a
-# thread up to 4 rows, the only shape where the deeper weights fit; S20-shaped
-# steps (B4 at K4) measured K1 -6.8% (T0, same sums)
-W_AHEAD_TAIL = 4
-
-# where the weights ahead spill and main's staging does not (gfx950 AOT, qlen
-# 1): those keep main's
-W_AHEAD_SPILLS = (18,)
+# ``gemv_staging``'s w_ahead: S20-shaped steps (B4 at K4) measured K1 -6.8%
+# (T0, same sums)
+W_AHEAD_ROWS = TG + 4
 
 
 def xu_row(unit):

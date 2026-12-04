@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """K2's front staging: two latent passes a poll, and where
-``layer.yield_pays`` the shared gate/up's x staged after theirs (ESTG). Each
+``moe.yield_pays`` the shared gate/up's x staged after theirs (ESTG). Each
 keeps every sum and its order; only when loads and polls are issued
 changes."""
 
@@ -26,21 +27,20 @@ from atom.mono.runtime.compile import compile_kernels, trace
 
 def test_the_front_is_not_build_fields():
     names = {f.name for f in fields(k2.K2Build)}
-    assert not names & {"latq_batch", "early_yield"}
+    assert not names & {"latq_batch", "early_yield", "early_paired"}
 
 
 @pytest.mark.parametrize("rows", [1, 4, 5, 9, 10, 15, 16, 17, 20, 35, 60, 64])
 def test_the_yield_pays_within_one_group_of_two_slabs(rows):
-    assert k2.yield_pays(rows) == (10 <= rows <= 16)
-    assert k2.yield_pays(rows) == (
+    assert moe.yield_pays(rows) == (10 <= rows <= 16)
+    assert moe.yield_pays(rows) == (
         groups(rows) == 1 and len(gemv.slabs(moe.HIDDEN, rows)) > 1
     )
 
 
 @pytest.mark.parametrize("s", range(1, MAX_ROWS + 1))
 def test_the_yield_flags_sit_past_every_region(s):
-    """ESTG is laid out last: every other scratch region keeps its offset, and
-    it holds a flag per router and latent task."""
+    """ESTG holds a flag per router and latent task, past the others."""
     lay = moe.scratch_layout(moe.MoeBuild(tokens=s))
     names = list(lay)
     assert names[-1] == "estg"
@@ -53,8 +53,8 @@ def test_the_yield_flags_sit_past_every_region(s):
 
 @pytest.mark.parametrize("s", range(1, MAX_ROWS + 1))
 def test_batched_latent_gather_covers_every_block_once(s):
-    """``load_latq_batched``: each (token, 32-block) by the thread and pass the
-    unbatched gather gives it, a poll's pairs within ``POLL_MAX``."""
+    """``load_latq``: each (token, 32-block) by the thread and pass a one-pass
+    gather would give it, a poll's pairs within ``POLL_MAX``."""
     nblk, npass = s * (moe.LAT // 32), moe.latq_passes(s)
     assert 5 * moe.LATQ_BATCH <= POLL_MAX
     seen = []
@@ -76,7 +76,7 @@ def _resources(launcher):
 
 @pytest.mark.parametrize("rows", [5, 10, 20, 60])
 def test_compile_takes_the_front(rows, tmp_path, monkeypatch):
-    """ESTG only where ``layer.yield_pays``."""
+    """ESTG only where ``moe.yield_pays``."""
     monkeypatch.setenv("ARCH", "gfx950")
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
     cuda_was_initialized = torch.cuda.is_initialized()
@@ -91,7 +91,7 @@ def test_compile_takes_the_front(rows, tmp_path, monkeypatch):
         ("k2.early", "estg", Space.SCRATCH, "put"),
         ("k2.early", "estg", Space.SCRATCH, "poll"),
     }
-    if k2.yield_pays(rows):
+    if moe.yield_pays(rows):
         assert estg <= access
     else:
         assert not {a for a in access if a[1] == "estg"}
