@@ -4,6 +4,8 @@
 
 """CPU tests for hf_patch.install_drop_true_masks and LumenConfig.sdpa_drop_true_masks."""
 
+import types
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -102,6 +104,88 @@ def test_aiter_backward_only_for_grad_enabled_dropped_calls(
         F.scaled_dot_product_attention(*_qkv(True), mask, 0.0, False, 0.25)
     assert seen == [(16**-0.5, True), (0.0, True), (0.25, True)]
     assert recorder == []
+
+
+def _gqa(requires_grad=False):
+    # 8 query heads over 2 key / value heads, as a GQA model passes them with enable_gqa=True
+    g = torch.Generator().manual_seed(0)
+    return tuple(
+        torch.randn(2, h, 8, 16, generator=g).requires_grad_(requires_grad)
+        for h in (8, 2, 2)
+    )
+
+
+@pytest.mark.parametrize("aiter_backward", [False, True])
+def test_enable_gqa_goes_through_the_drop_path(
+    recorder, hf_patch, monkeypatch, aiter_backward
+):
+    def no_aiter(*args):
+        raise AssertionError("AITER's backward does not take enable_gqa")
+
+    monkeypatch.setattr(hf_patch.FlashFwdAiterBwd, "apply", no_aiter)
+    hf_patch.install_drop_true_masks(aiter_backward=aiter_backward)
+    q, k, v = _gqa(True)
+    mask = torch.ones(8, 8, dtype=torch.bool)
+    before = hf_patch._drop_stats["dropped"]
+    with hf_patch.sdpa_masks_all_true():
+        out = F.scaled_dot_product_attention(q, k, v, mask, enable_gqa=True)
+    assert recorder == [] and hf_patch._drop_stats["dropped"] == before + 1
+    ref_qkv = _gqa(True)
+    ref = torch._C._nn.scaled_dot_product_attention(*ref_qkv, None, enable_gqa=True)
+    assert torch.equal(out, ref)
+    w = torch.randn_like(ref)
+    got = torch.autograd.grad(out, (q, k, v), w)
+    want = torch.autograd.grad(ref, ref_qkv, w)
+    assert all(torch.equal(a, b) for a, b in zip(got, want))
+
+
+def test_lumen_config_drop_path_with_a_gqa_attention(load_hf_patch, monkeypatch):
+    """LumenConfig installs the SDPA route and the drop wrapper over it; a GQA attention that calls
+    SDPA the way transformers does (bool mask, ``enable_gqa=True``) gets PyTorch's maskless result
+    inside a declaration and keeps its mask outside one."""
+    routed = []
+
+    def lumen_attention(q, k, v, **kwargs):
+        routed.append(kwargs)
+        raise AssertionError("a bool-masked call does not reach Lumen's kernel")
+
+    hf_patch = load_hf_patch(lumen_attention)
+    # the quantization step imports AITER; nothing here is quantized
+    monkeypatch.setattr(
+        LumenConfig, "quant_config", types.SimpleNamespace(is_quantized=False)
+    )
+
+    class Attention(torch.nn.Module):
+        def forward(self, q, k, v, mask):
+            return F.scaled_dot_product_attention(q, k, v, mask, enable_gqa=True)
+
+    model = Attention()
+    LumenConfig(
+        scaling="none",
+        hf_attn_patch=True,
+        hf_attn_mask_fallback=True,
+        sdpa_drop_true_masks=True,
+    ).enable(model)
+    try:
+        drop = F.scaled_dot_product_attention
+        assert getattr(drop, "_lumen_drop_masks", False)
+        # the wrapper sits over Lumen's SDPA route, not PyTorch's
+        assert drop._lumen_inner is not torch._C._nn.scaled_dot_product_attention
+        q, k, v = _gqa()
+        ones = torch.ones(8, 8, dtype=torch.bool)
+        with hf_patch.sdpa_masks_all_true():
+            out = model(q, k, v, ones)
+        ref = torch._C._nn.scaled_dot_product_attention(q, k, v, None, enable_gqa=True)
+        assert torch.equal(out, ref)
+        causal = torch.ones(8, 8, dtype=torch.bool).tril()
+        out = model(q, k, v, causal)
+        ref = torch._C._nn.scaled_dot_product_attention(
+            q, k, v, causal, enable_gqa=True
+        )
+        torch.testing.assert_close(out, ref)
+        assert routed == []
+    finally:
+        hf_patch.uninstall_drop_true_masks()
 
 
 def test_aiter_backward_needs_drop_masks():
