@@ -77,8 +77,10 @@ async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (St
     (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
-/// `/kv_events/sources` once `done` holds for it. With a publisher, the startup clear is
-/// published meanwhile: a subscription misses what is published before it arrives.
+/// `/kv_events/sources` once `done` holds for it. With a publisher, a clear is published at
+/// seq 0 meanwhile, as an ATOM publisher's startup clear: a subscription misses what is
+/// published before it arrives. A vLLM publisher sends no such clear; of the mock vLLM
+/// workers here it only tells that the subscription has arrived.
 async fn sources_once(
     app: &Router,
     mut publisher: Option<&mut PubSocket>,
@@ -292,13 +294,13 @@ async fn a_hybrid_vllm_models_full_attention_group_is_followed() {
     assert_eq!(sources[0]["kv_cache_group"], Value::Null, "{sources}");
 
     // A prefill step and the session's next turn: three blocks of the full-attention
-    // group, and two stores and two removals of the other groups.
+    // group, and a store and two removals of a sliding-window group.
     publish(&mut publisher, 1, sample("prefill_step_mla_attention")).await;
     publish(&mut publisher, 2, sample("next_turn_mla_attention")).await;
     let indexed = |sources: &Value| sources[0]["indexed_blocks"] == 3;
     let sources = sources_once(&app, None, indexed).await;
     let want = json!({"kv_cache_group": 4, "last_seq": 2, "stored_blocks": 3,
-        "removed_blocks": 0, "dropped_events": {"group": 4}, "trust": "exact"});
+        "removed_blocks": 0, "dropped_events": {"group": 3}, "trust": "exact"});
     for (key, value) in want.as_object().unwrap() {
         assert_eq!(&sources[0][key], value, "{key}");
     }

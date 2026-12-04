@@ -24,7 +24,7 @@ token, and a hit that counts for anything is credited one token at least.
 | Input | Source |
 | --- | --- |
 | `prompt_tokens` | The request's tokens (`--model-path` or `--tokenizer-path`, prompts up to `--prepare-max-tokenize-bytes`); without them, its text bytes / 4. |
-| `cached_tokens` | The KV event index (`--kv-events`): the leading prompt tokens each worker's GPU cache holds, and with `--kv-storage-weight` what its engine will load from the store it reads. A store that gives no answer (past its deadline, its breaker open, too many requests out, or unreadable) counts for nothing in that decision. A request the index cannot match (no tokens, media, or no candidate's events indexed) uses a text tree of past placements: the healthy candidate with the longest text match is credited `prompt_tokens` times the share of the text it matched. The tree shares `--eviction-interval` and `--max-tree-size` (a per-worker cap) with `cache_aware`. |
+| `cached_tokens` | The KV event index (`--kv-events`): the leading prompt tokens each worker's GPU cache holds, and with `--kv-storage-weight` what its engine will load from the store it reads. A store that gives no answer (past its deadline, its pools not answering, its breaker open, too many requests out, or unreadable) counts for nothing in that decision. A request the index cannot match (no tokens, media, or no candidate's events indexed) uses a text tree of past placements: the healthy candidate with the longest text match is credited `prompt_tokens` times the share of the text it matched. The tree shares `--eviction-interval` and `--max-tree-size` (a per-worker cap) with `cache_aware`. |
 | `inflight_prefill_tokens` | Tokens charged to the worker whose prefill has not finished, `mesh_worker_prefill_tokens{worker}`. |
 | `inflight_requests` | `mesh_worker_requests_active{worker}`. |
 | `request_token_equivalent` | `--agentic-request-token-equivalent` (512). Keep it equal to the engine's `ATOM_DP_LB_REQ_EQUIV`. |
@@ -40,9 +40,9 @@ idx2idx the planner selects decode first, so `agentic` chooses among the
 prefill workers on its rank. For a request the index can match, `agentic`
 predicts the selected worker's blocks (`on_routed`) and reports an estimated
 hit ratio, reconciled with the cached tokens the engine reports: what the
-worker holds and loads, over the prompt. Where none of the stores the selected
-worker reads gave an answer, what its engine loads is not known and the
-decision carries no estimate.
+worker holds and loads, over the prompt. Where the stores the selected worker
+reads were asked and none gave an answer, what its engine loads is not known
+and the decision carries no estimate.
 
 ## Branches
 

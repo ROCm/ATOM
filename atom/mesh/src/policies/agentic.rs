@@ -1,5 +1,6 @@
 //! `agentic`: places each request on the worker (`url@rank`) with the lowest
-//! prefill cost, weighing the prefix the worker's GPU KV cache holds against the
+//! prefill cost, weighing the prefix the worker's GPU KV cache holds, and what its
+//! engine will load from the store it reads at `--kv-storage-weight`, against the
 //! prefill queued on it. [`AgenticCost`] scores snapshots and owns no state;
 //! [`AgenticPolicy`] feeds it live hits and load and reports the prefill charge.
 
@@ -46,9 +47,10 @@ impl Default for AgenticCost {
 pub struct Candidate {
     /// Index in the caller's worker list, preserved even after health filtering.
     pub worker_index: usize,
-    /// Leading prompt tokens the worker's GPU KV cache is estimated to hold.
-    /// `None` means unknown and receives no cache credit; `Some(0)` is a known
-    /// miss. Both stay eligible.
+    /// Leading prompt tokens the worker's GPU KV cache is estimated to hold, with
+    /// those its engine will load from the store it reads counted at
+    /// `--kv-storage-weight`. `None` means unknown and receives no cache credit;
+    /// `Some(0)` is a known miss. Both stay eligible.
     pub cached_tokens: Option<usize>,
     /// Tokens assigned to this worker whose prefill has not completed.
     pub inflight_prefill_tokens: usize,
@@ -56,7 +58,7 @@ pub struct Candidate {
     pub inflight_requests: usize,
 }
 
-/// A candidate's cost and the prefill charge to report on placement.
+/// The candidate selected: its cost, and the prompt tokens its credit does not cover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Selection {
     pub worker_index: usize,
@@ -720,6 +722,30 @@ mod tests {
         assert_eq!(decide(&policy, &workers, &info).await, on_device);
     }
 
+    /// A worker the index does not know is credited nothing, whatever the store it reads
+    /// holds: selected, it is charged the whole prompt and the decision has no estimate.
+    #[tokio::test]
+    async fn a_worker_the_index_does_not_know_is_credited_nothing_of_its_store() {
+        let workers = workers();
+        let tokens: Vec<u32> = (0..100).collect();
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        // The store both read holds the prompt's first 80 tokens. a holds 20 on its device
+        // and loads 60: 50 at half a token each. The index has nothing of b.
+        let held = vec![(A, Some(80)), (B, Some(80))];
+        let index = stored(vec![(A, 20)], 0.5, held);
+        let policy = agentic(512, Some(&index));
+        let loads = (Some(0), "hit", Some(0.8), Some(20));
+        assert_eq!(decide(&policy, &workers, &info).await, loads);
+        // With 60 queued on a, b costs less: the whole prompt to compute.
+        workers[0].charge_prefill_tokens(60);
+        let unknown = (Some(1), "relocate", None, Some(100));
+        assert_eq!(decide(&policy, &workers, &info).await, unknown);
+        workers[0].release_prefill_tokens(60);
+    }
+
     /// Tokens that count for less than half a token are still held: the worker that loads
     /// them is not a `miss`, whose estimate is of nothing.
     #[tokio::test]
@@ -770,8 +796,9 @@ mod tests {
         workers[1].set_healthy(true);
 
         // Media, and tokens without indexed events, use the tree too, with the tokens
-        // as the prompt; only the request without media predicts its blocks.
-        let index = index(vec![]);
+        // as the prompt; only the request without media predicts its blocks. No store is
+        // asked for them, at a weight above 0 either.
+        let index = stored(vec![], 0.5, vec![(A, Some(80)), (B, Some(80))]);
         let policy = agentic(512, Some(&index));
         let tokens: Vec<u32> = (0..10).collect();
         let media = SelectWorkerInfo {
@@ -805,5 +832,6 @@ mod tests {
             decide(&policy, &workers, &Default::default()).await,
             nothing
         );
+        assert_eq!(index.asked.load(Ordering::Relaxed), 0);
     }
 }

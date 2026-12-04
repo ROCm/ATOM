@@ -55,7 +55,6 @@ const HELD_BATCHES: usize = 1024;
 /// The seq of ATOM's last replay message: `[b"", b"", REPLAY_DONE, window]`.
 const REPLAY_DONE: [u8; 8] = [0xff; 8];
 
-/// A batch and its seq.
 /// A batch and its seq. Which of its events are of the group followed is judged as it is
 /// applied, in the order of the stream: it may be held behind a replay until then.
 type Batch = (u64, OpenBatch);
@@ -403,7 +402,7 @@ async fn follow(
         dp_rank,
         followed: Followed::new(source.block_size),
         status,
-        admission: RankState::default(),
+        admission: RankState::of_stream(source.first_batch_holds_events),
         holder,
         chain_watch,
     };
@@ -821,7 +820,7 @@ mod tests {
         panic!("not indexed at {:?}", status(monitor));
     }
 
-    /// Publishes the startup clear, as every publisher does at seq 0, until `done` holds:
+    /// Publishes the startup clear, as an ATOM publisher does at seq 0, until `done` holds:
     /// what is published before a subscription reaches the publisher is lost.
     async fn clear_until(
         publisher: &mut PubSocket,
@@ -1024,6 +1023,94 @@ mod tests {
         let lost = status_once(&monitor, |s| s.replays == 2 && s.last_seq == Some(6)).await;
         assert_eq!((lost.failed_replays, lost.resets), (1, base.resets + 1));
         assert_eq!(lost.trust, Trust::Partial);
+    }
+
+    /// A source says whether its stream's seq 0 holds events. A vLLM worker's does: joined at
+    /// seq 1 without a replay endpoint, its rank is a lower bound of the engine's cache. An
+    /// ATOM worker's seq 0 is the startup clear, and the same stream is whole.
+    #[tokio::test]
+    async fn a_source_whose_first_batch_holds_events_is_not_whole_from_its_second() {
+        let second = r#"[{"type": "BlockStored", "block_hashes": [11], "token_ids": [1, 2, 3, 4], "block_size": 4, "medium": "GPU"}]"#;
+        for (first_batch_holds_events, trust) in [(true, Trust::Partial), (false, Trust::Exact)] {
+            let endpoint = free_endpoint();
+            let mut publisher = bind(&endpoint).await;
+            let monitor = KvEventMonitor::start().unwrap();
+            let source = KvEventSource {
+                endpoint,
+                topic: "kv".into(),
+                block_size: 4,
+                first_batch_holds_events,
+                ..Default::default()
+            };
+            monitor.attach(WORKER, "model", "regular", 1, source);
+            // seq 0 went out before the router joined: seq 1 is the first batch it sees,
+            // sent until the subscription has arrived, the later copies duplicates.
+            let batch = payload(second, 1);
+            for _ in 0..500 {
+                send(&mut publisher, "kv", 1, batch.clone()).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                if status(&monitor).batches > 0 {
+                    break;
+                }
+            }
+            let joined = status_once(&monitor, |s| s.last_seq == Some(1)).await;
+            assert_eq!(
+                (joined.trust, joined.batches, joined.resets, joined.replays),
+                (trust, 1, 0, 0),
+                "{first_batch_holds_events}"
+            );
+            monitor.detach(WORKER);
+        }
+    }
+
+    /// A rank whose stream's seq 0 holds events, joined at seq 1, asks for seq 0. Where the
+    /// engine keeps it the rank is exact with both batches; where the engine keeps batches
+    /// from seq 1 on, and where it keeps none, the rank is a lower bound of its cache.
+    #[tokio::test]
+    async fn a_rank_joined_at_seq_1_has_seq_0_replayed_where_the_engine_keeps_it() {
+        let (first, second) = (payload("[]", 1), payload("[]", 1));
+        let vllm = || Rank {
+            admission: RankState::of_stream(true),
+            ..rank()
+        };
+        let endpoint = free_endpoint();
+        let mut router = RouterSocket::new();
+        router.bind(&endpoint).await.unwrap();
+        let both = vec![(0, first.clone()), (1, second.clone())];
+        let from_second = vec![(1, second.clone())];
+        for (kept, failed, batches, trust) in [
+            (both, 0, 2, Trust::Exact),
+            (from_second, 1, 1, Trust::Partial),
+        ] {
+            let mut joined = vllm();
+            let (from, held) = joined.admit(decoded(1, &second), true).await.unwrap();
+            assert_eq!((from, held.0), (0, 1));
+            let mut live = SubSocket::new();
+            let (_lost, mut events) = futures::channel::mpsc::channel(1);
+            let recovered = joined.recover(&endpoint, from, held, &mut live, &mut events);
+            tokio::join!(recovered, replay(&mut router, 0, &kept));
+            let status = joined.status.lock().clone();
+            assert_eq!(
+                (status.replays, status.failed_replays, status.resets),
+                (1, failed, 0)
+            );
+            assert_eq!(
+                (status.last_seq, status.batches, status.trust),
+                (Some(1), batches, trust)
+            );
+        }
+        // Without a replay endpoint the batch is applied and the batch before it given up.
+        let mut given_up = vllm();
+        assert!(given_up.admit(decoded(1, &second), false).await.is_none());
+        let status = given_up.status.lock().clone();
+        assert_eq!(
+            (status.last_seq, status.batches, status.trust, status.resets),
+            (Some(1), 1, Trust::Partial, 0)
+        );
+        // An ATOM rank joined at seq 1 has missed its engine's startup clear alone.
+        let mut atom = rank();
+        assert!(atom.admit(decoded(1, &second), true).await.is_none());
+        assert_eq!(atom.status.lock().trust, Trust::Exact);
     }
 
     /// A replay the engine never ends is given up at its deadline, with the batches it was
@@ -1423,13 +1510,13 @@ mod tests {
             Arc::new(BasicWorkerBuilder::new(urls[3]).build()),
             Arc::new(encode.build()),
         ];
-        // The store holds the first 5 of the prompt's 6 blocks of 2 tokens. The worker with
-        // nothing on its device loads 10 tokens, the one that holds 8 the 2 past them; the
-        // decode worker and the one the index does not know are not asked for, and the
-        // encode worker is not named. The store is asked once.
+        // The store names all five and holds the first 5 of the prompt's 6 blocks of 2
+        // tokens. The worker with nothing on its device loads 10 tokens, the one that holds
+        // 8 the 2 past them; the decode and encode workers and the one the index does not
+        // know are not asked for. The store is asked once.
         let prompt: Vec<u32> = (0..13).collect();
         let device = [Some(0), None, Some(0), Some(8), Some(0)];
-        let monitor = reading(&[urls[2], urls[3]]);
+        let monitor = reading(&urls);
         let cached = monitor.cached_tokens(&prompt, &workers, &device).await;
         assert_eq!(cached, [Some(0), None, Some(10), Some(10), Some(0)]);
         assert_eq!(asked.load(Ordering::Relaxed), 1);

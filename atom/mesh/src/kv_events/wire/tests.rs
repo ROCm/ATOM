@@ -198,10 +198,11 @@ fn a_captured_dsv41_stream_is_followed_whole() {
 /// Batches of DeepSeek-V4.1 on vLLM 8a13616 that no rank sent: packed by vLLM's own event
 /// structs with the fields its block pool, cache manager and host-memory tier set, for
 /// what the capture above has none of. Six KV cache groups, blocks of 32, 32, 32, 32, 128
-/// and 8 tokens, the full-attention group the fifth: stores and removals of the other
-/// groups, which a rank publishes only with `swa_bounded_replay` off, an eviction, and
-/// the host-memory tier. Once with the full-attention group's kind `mla_attention`, as
-/// captured, once `full_attention`.
+/// and 8 tokens, the full-attention group the fifth: stores and removals of a
+/// sliding-window group, which a rank publishes only with `swa_bounded_replay` off, an
+/// eviction, and the host-memory tier. The sixth group, the compressor's state, is not
+/// prefix-cached and publishes nothing. Once with the full-attention group's kind
+/// `mla_attention`, as captured, once `full_attention`.
 const VLLM_DSV41_SAMPLES: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/kv_events/vllm_dsv41_samples.jsonl"
@@ -232,7 +233,7 @@ fn a_hybrid_models_full_attention_group_is_followed() {
         assert_eq!(
             dsv41(kind, &mut followed),
             [
-                "prefill_step_ | rank 0: stored 2; drop group; drop group",
+                "prefill_step_ | rank 0: stored 2; drop group",
                 "next_turn_ | rank 0: stored 1 child; drop group; drop group",
                 "eviction_ | rank 0: removed 1",
                 "host_store_ | rank 0: removed 1; drop tier",

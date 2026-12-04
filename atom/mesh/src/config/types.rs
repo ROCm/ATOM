@@ -436,8 +436,10 @@ pub enum PolicyConfig {
 
     /// Lowest prefill cost: in-flight prefill tokens, plus the prompt tokens the
     /// worker's GPU cache does not hold, plus a token charge per in-flight request.
-    /// Cache hits come from the KV event index (`--kv-events`), or from a text tree
-    /// for requests the index cannot match. Prefill and regular pools only.
+    /// Cache hits come from the KV event index (`--kv-events`), with what a worker's
+    /// engine will load from the store it reads counted at `--kv-storage-weight`, or
+    /// from a text tree for requests the index cannot match. Prefill and regular
+    /// pools only.
     #[serde(rename = "agentic")]
     Agentic {
         /// Tokens charged per in-flight request; keep it equal to the engine's
