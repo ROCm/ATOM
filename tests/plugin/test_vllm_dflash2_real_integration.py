@@ -45,8 +45,7 @@ def isolated_atom_imports():
     yield
     for name in list(sys.modules):
         if name not in existing_modules and (
-            name == "atom"
-            or name.startswith(("atom.", "aiter.", "triton.", "flydsl."))
+            name == "atom" or name.startswith(("atom.", "aiter.", "triton.", "flydsl."))
         ):
             sys.modules.pop(name, None)
     sys.modules.update(existing_modules)

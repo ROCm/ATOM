@@ -54,9 +54,7 @@ def test_minimax_profile_accepts_published_text_config_without_model_type():
     assert profile.profile_id == "minimax_m31_flash"
 
 
-@pytest.mark.parametrize(
-    "text_model_type", ["minimax_m3_vl_text", "minimax_m3_text"]
-)
+@pytest.mark.parametrize("text_model_type", ["minimax_m3_vl_text", "minimax_m3_text"])
 def test_minimax_profile_accepts_vllm_normalized_text_model_type(text_model_type):
     draft, target = dflash2_profile_configs("minimax_m31_flash")
     target.text_config.model_type = text_model_type
