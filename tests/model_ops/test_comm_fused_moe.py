@@ -776,8 +776,13 @@ def test_dsv4_dual_stream_hands_the_shared_output_to_the_combine(
     moe.experts = SimpleNamespace(
         combine_accepts_shared=lambda rows: rows == 4, _shared_in_expert=None
     )
+    order = []
+    logits = MagicMock(name="router_logits")
+    moe.router_logits = MagicMock(
+        side_effect=lambda _x: order.append("router") or logits
+    )
     moe.shared_experts = MagicMock()
-    moe.shared_experts.forward.return_value = shared
+    moe.shared_experts.forward.side_effect = lambda _x: order.append("shared") or shared
     moe.routed_expert_forward = MagicMock(return_value=(routed, False))
     combined = torch.randn_like(hidden_states)
     moe.combine_outputs = MagicMock(return_value=combined)
@@ -785,8 +790,12 @@ def test_dsv4_dual_stream_hands_the_shared_output_to_the_combine(
     result = atom_modules.deepseek_v4.MoE.dual_stream_moe_forward(moe, hidden_states)
 
     assert result is combined
+    # The router GEMM is captured ahead of the fork, so under graph replay the
+    # routed chain keeps the launch stream and the shared expert is the branch.
+    assert order == ["router", "shared"]
+    moe.router_logits.assert_called_once_with(hidden_states)
     moe.routed_expert_forward.assert_called_once_with(
-        hidden_states, shared_partial=shared, shared_ready=ready
+        hidden_states, shared_partial=shared, shared_ready=ready, router_logits=logits
     )
     ready.record.assert_called_once_with(alt_stream)
     shared.record_stream.assert_called_once_with(routed_stream)
