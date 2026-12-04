@@ -26,11 +26,9 @@ except ImportError:  # AITER builds predating ROCm/aiter#9115.
 
 def decode_tail_plan(step, ratio, query, pool, prefix, pptr, extend, eptr):
     """Share a plan across layers reading this step's CSR pair for the same ratio."""
-    tokens, heads, dim = query.shape
+    tokens = query.shape[0]
     if (
         FusedAttentionTailPlan is None
-        or heads != 64
-        or dim != 512
         or not 144 <= tokens <= 768
         or pool[0].shape[0] <= 0xFFFFFFFF // 512
         or prefix.numel() != tokens * 512

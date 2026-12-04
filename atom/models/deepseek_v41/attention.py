@@ -364,7 +364,6 @@ class Attention(nn.Module):
             and not self.wo_a.runs_bf16
             and fused_attention_available(self.heads, self.head_dim)
         )
-        self._h64_tail_plan = self.heads == 64 and envs.ATOM_DSV41_H64_TAIL_PLAN
         self._fused_attention_support = None
         self.wo_b = RowParallelLinear(
             config.o_groups * self.o_rank,
@@ -802,7 +801,7 @@ class Attention(nn.Module):
             attend = packed_prefill if cache.packed else sparse_attn_v4_paged_2src
             attending = flat_query
         if step.decode:
-            if fused and queries is None and self._h64_tail_plan:
+            if fused and queries is None and self.heads == 64:
                 kwargs["tail_plan"] = decode_tail_plan(
                     step,
                     self.spec.ratio,

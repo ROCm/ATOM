@@ -692,11 +692,9 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
 def test_h64_tail_plan_decode_replay(fused_factory, monkeypatch):
     from atom.model_ops.attentions.deepseek_v41 import fp8_attention
 
-    monkeypatch.setenv("ATOM_DSV41_H64_TAIL_PLAN", "1")
     tokens = 264
     case = fused_factory(max_tokens=tokens, slots=44, speculative_tokens=5)
     cache, model = case.cache, case.model
-    assert model._h64_tail_plan
     # Cross the 32-bit byte-offset boundary without populating unused pool rows.
     compact = cache.main_view(0)
     cache.main_sources[0] = torch.empty(
@@ -736,16 +734,24 @@ def test_h64_tail_plan_decode_replay(fused_factory, monkeypatch):
     def output():
         return (values.float() * scales.float().repeat_interleave(32, -1)).bfloat16()
 
-    model._h64_tail_plan = False
     expected = []
-    for live in (positions, short):
-        step.positions.copy_(live)
-        forward()
-        expected.append(output())
-        assert step.tail_plans is None
+    with monkeypatch.context() as ordinary:
+        ordinary.setattr(fp8_attention, "FusedAttentionTailPlan", None)
+        for live in (positions, short):
+            step.positions.copy_(live)
+            forward()
+            expected.append(output())
+            assert step.tail_plans is None
     assert not torch.equal(expected[0][-6:], expected[1][-6:])
 
-    model._h64_tail_plan = True
+    received = []
+    fused = fp8_attention.fused_norm_rope_attn_rope_cast
+
+    def record_plan(*args, **kwargs):
+        received.append(kwargs.get("tail_plan"))
+        return fused(*args, **kwargs)
+
+    monkeypatch.setattr(fp8_attention, "fused_norm_rope_attn_rope_cast", record_plan)
     forward()  # warm the planned path before capture
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -755,7 +761,7 @@ def test_h64_tail_plan_decode_replay(fused_factory, monkeypatch):
         else:
             plan = step.tail_plans[model.spec.ratio]
             attend()
-            assert step.tail_plans[model.spec.ratio] is plan
+            assert received[-2] is received[-1] is plan
     for live, reference in (
         (positions, expected[0]),
         (short, expected[1]),

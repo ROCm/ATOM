@@ -43,7 +43,7 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 CORE_PREPARE_DIGEST = "9aa3c02a741f9b0b"
 # Native decode can share AITER tail plans on its step. The vLLM capture break
 # does not own those CSR buffers and continues to use ordinary fused dispatch.
-CORE_FORWARD_DIGEST = "92207f839da99d0e"
+CORE_FORWARD_DIGEST = "603cc65bf0b0a233"
 
 
 @pytest.fixture
@@ -309,7 +309,6 @@ def test_core_fused_output_scale_crosses_break_without_copy(core_attention, stag
         _fork_compress=Mock(),
         project_qkv=Mock(return_value=(hidden, kv)),
         _use_fused_attention=Mock(return_value=True),
-        _h64_tail_plan=False,
         _prepare_fused_attention=Mock(return_value=(hidden, None)),
         _fork_select=Mock(),
         wq_b=Mock(return_value=hidden),
