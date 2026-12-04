@@ -536,7 +536,8 @@ def _select_logical(
 
 class FusedMoEMethodBase(QuantizeMethodBase):
     apply_takes_out = False
-    # Whether apply() hands a strided `x` straight to AITER's fused_moe.
+    # Whether apply() hands a strided `x` straight to AITER's fused_moe, so a
+    # caller holding a row view may pass it without a copy.
     takes_views = False
 
     # Set by a method that fixes OCP E4M3 bytes up to E4M3FNUZ after loading.
@@ -2599,6 +2600,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 # writes the output in the model dtype, not x's.
                 a1_scale = x_scale
                 moe_extra_args["dtype"] = self.moe.in_dtype
+            if out is not None:
+                moe_extra_args["output"] = out
             return fused_moe(
                 x,
                 layer.w13_weight,
@@ -2616,7 +2619,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 bias1=layer.w13_bias,
                 bias2=layer.w2_bias,
                 num_local_tokens=scheduled_tokens_gpu,
-                output=out,
                 **moe_extra_args,
             )
         # Only the mori v2 modular kernel takes a shared output
@@ -5915,6 +5917,8 @@ class FusedMoE(torch.nn.Module):
         # SP marks its dummy and captured passes split too.
         split = merge and context.pcp_split and (pcp or sp_is_enabled())
         if split:
+            # The gather sends numel() contiguous elements from data_ptr().
+            hidden_states = hidden_states.contiguous()
             rows = pack_routed_rows(
                 self.quant_method.routed_rows_wire,
                 hidden_states,
@@ -6011,6 +6015,8 @@ class FusedMoE(torch.nn.Module):
             ctx = get_forward_context()
             dp_group = get_dp_group()
             dp_eager_mode = not ctx.context.running_tokens_are_unified
+            # The gather sends numel() contiguous elements from data_ptr().
+            hidden_states = hidden_states.contiguous()
             rows = pack_routed_rows(
                 self.quant_method.routed_rows_wire,
                 hidden_states,
@@ -6073,19 +6079,6 @@ class FusedMoE(torch.nn.Module):
 
         return final_hidden_states
 
-    def _prepare_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """A strided view goes on only to a method that hands it straight to
-        AITER (`takes_views`), which copies what it cannot take, and never to a
-        DP or PCP gather, which sends ``numel()`` contiguous elements."""
-        if (
-            self.quant_method.takes_views
-            and self.sp_mega_moe is None
-            and get_dp_group().world_size == 1
-            and not self.moe_parallel_config.pcp_merge
-        ):
-            return hidden_states
-        return hidden_states.contiguous()
-
     def forward_impl(
         self,
         hidden_states: torch.Tensor,
@@ -6096,14 +6089,14 @@ class FusedMoE(torch.nn.Module):
     ):
         """`shared_add` / `shared_ready`: see `forward_maybe_comm_fused`."""
         assert self.quant_method is not None
-        if not hidden_states.is_contiguous():
-            hidden_states = self._prepare_hidden_states(hidden_states)
 
         # Decided here, at run time: the row count is symbolic while compiling.
         if self.sp_mega_moe is not None and self.sp_mega_moe.runs(
             hidden_states.shape[0]
         ):
-            return self.sp_mega_moe.forward(self, hidden_states, router_logits)
+            return self.sp_mega_moe.forward(
+                self, hidden_states.contiguous(), router_logits
+            )
 
         if get_dp_group().world_size > 1:
             return self.forward_impl_graph(
@@ -6128,6 +6121,7 @@ class FusedMoE(torch.nn.Module):
                 repeat_rows(t, dp_repeat)
                 for t in (hidden_states, topk_weights, topk_ids)
             )
+            out = None
 
         # The stand-in copies make the rows the logical group's, as a gather
         # would.
@@ -6139,7 +6133,7 @@ class FusedMoE(torch.nn.Module):
             shared_add=shared_add,
             shared_ready=shared_ready,
             placed=placed,
-            out=out if dp_repeat == 1 else None,
+            out=out,
         )
 
         if dp_repeat > 1:

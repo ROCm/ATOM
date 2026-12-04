@@ -396,7 +396,7 @@ class MergedBF16Linears(nn.Module):
 
 def _front_merged(moe: nn.Module, hidden_states: torch.Tensor) -> bool:
     """Whether `moe.front_proj` merged its BF16 linears for this input."""
-    front = getattr(moe, "front_proj", None)
+    front = moe.front_proj
     return (
         front is not None
         and front.merged_weight is not None
@@ -696,6 +696,16 @@ class KimiSparseMoeBlock(nn.Module):
         """
         return self._assert_split(self.split_moe_forward(hidden_states))
 
+    def _front(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The merged front's outputs; the latent row view goes to the experts
+        as is only when their method hands it straight to AITER."""
+        gate_up, router_logits, routed_input = self.front_proj(hidden_states)
+        if not self.experts.quant_method.takes_views:
+            routed_input = routed_input.contiguous()
+        return gate_up, router_logits, routed_input
+
     def takes_row_tail(self, num_tokens: int) -> bool:
         """Row-shard eligible TP8 blocks outside capture/TBO, above the stream threshold
         and at least the row floor, for the decoder's post-attention path."""
@@ -717,7 +727,7 @@ class KimiSparseMoeBlock(nn.Module):
         fold prefix/routed/shared in FP32, then cast once and gather."""
         merged = _front_merged(self, hidden_states)
         if merged:
-            gate_up, router_logits, routed_input = self.front_proj(hidden_states)
+            gate_up, router_logits, routed_input = self._front(hidden_states)
         else:
             router_logits = self.gate(hidden_states)
             routed_input = self.routed_expert_down_proj(hidden_states)
@@ -754,7 +764,7 @@ class KimiSparseMoeBlock(nn.Module):
         """Routed and shared branches, returned unsummed where deferring is
         legal. See `forward` for why the add is worth deferring."""
         if _front_merged(self, hidden_states):
-            gate_up, router_logits, routed_input = self.front_proj(hidden_states)
+            gate_up, router_logits, routed_input = self._front(hidden_states)
             if self.tp_size > 1 and self.shared_experts.down_proj.supports_out():
                 return self._one_reduce_split(
                     hidden_states, gate_up, router_logits, routed_input

@@ -271,53 +271,106 @@ def test_merged_front_view_reaches_production_mxfp4(
     torch.testing.assert_close(actual, block.moe(x), rtol=0, atol=0)
 
 
+class _Gathered(Exception):
+    pass
+
+
 @pytest.mark.parametrize("gather", ["dp", "pcp"])
-def test_gathered_rows_get_contiguous_input(real_experts, modules, monkeypatch, gather):
+def test_gathers_pack_contiguous_rows(real_experts, modules, monkeypatch, gather):
     """A DP/PCP gather sends `numel()` contiguous elements from `data_ptr()`,
-    so a strided view must be copied before it reaches one."""
+    so the rows it packs are dense even when the caller passed a view."""
+    moe = modules.moe
     _direct_mxfp4(real_experts, modules, monkeypatch)
-    inputs = []
+    real_experts.quant_method.routed_rows_wire = None
+    packed = []
+
+    def pack(wire, hidden_states, *rest):
+        packed.append(hidden_states)
+        raise _Gathered
+
+    monkeypatch.setattr(moe, "pack_routed_rows", pack)
     if gather == "dp":
-        monkeypatch.setattr(
-            modules.moe, "get_dp_group", lambda: SimpleNamespace(world_size=2)
-        )
-
-        def graph(x, logits, **kwargs):
-            inputs.append(x)
-            return x * 3
-
-        real_experts.forward_impl_graph = graph
+        monkeypatch.setattr(moe, "get_dp_group", lambda: SimpleNamespace(world_size=2))
+        real_experts.moe_parallel_config.dp_size = 2
+        moe.get_forward_context().context.running_tokens_are_unified = True
+        moe.get_current_atom_config().enable_dp_attention = True
     else:
         real_experts.moe_parallel_config.pcp_merge = True
-        monkeypatch.setattr(modules.moe, "pcp_all_reduce", lambda x: x)
-        real_experts.quant_method.apply = lambda *, x, **kwargs: (
-            inputs.append(x) or x * 3
-        )
+        moe.get_forward_context().context.pcp_split = True
+        monkeypatch.setattr(moe, "get_pcp_group", lambda: SimpleNamespace(world_size=2))
     x = torch.arange(3 * 24).reshape(3, 24).bfloat16()[:, 8:16]
-    out = torch.empty(3, 8).bfloat16()
-    real_experts(x, torch.ones(3, 2).bfloat16(), out=out)
-    torch.testing.assert_close(out, x * 3, rtol=0, atol=0)
-    assert inputs[0] is not x and inputs[0].is_contiguous()
+    with pytest.raises(_Gathered):
+        real_experts.forward_impl(x, torch.ones(3, 2).bfloat16())
+    assert packed[0].is_contiguous()
+    torch.testing.assert_close(packed[0], x, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("backend", ["modular", "mega"])
-def test_other_mxfp4_receivers_keep_contiguous_input(
-    real_experts, modules, monkeypatch, backend
-):
+def test_sp_mega_moe_gets_contiguous_rows(real_experts, modules, monkeypatch):
+    _direct_mxfp4(real_experts, modules, monkeypatch)
+    seen = []
+    real_experts.sp_mega_moe = SimpleNamespace(
+        runs=lambda rows: True,
+        forward=lambda layer, x, logits: seen.append(x) or x,
+    )
+    x = torch.ones(3, 24).bfloat16()[:, 8:16]
+    real_experts.forward_impl(x, torch.ones(3, 2).bfloat16())
+    assert seen[0].is_contiguous()
+
+
+def test_split_pass_does_not_take_the_destination(real_experts, modules, monkeypatch):
+    """A split PCP pass runs the experts on gathered rows, so the caller's
+    local-row `out` must not reach them."""
+    moe = modules.moe
+    _direct_mxfp4(real_experts, modules, monkeypatch)
+    real_experts.quant_method.routed_rows_wire = None
+    real_experts.moe_parallel_config.pcp_merge = True
+    moe.get_forward_context().context.pcp_split = True
+    monkeypatch.setattr(moe, "pack_routed_rows", lambda wire, *rows: rows)
+    monkeypatch.setattr(moe, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(moe, "gather_rows", lambda fn, rows: rows)
+    monkeypatch.setattr(moe, "reassign_gathered_shared_ids", lambda *a: None)
+    monkeypatch.setattr(moe, "tbo_on_comm", lambda fn, *a: fn(*a))
+    monkeypatch.setattr(moe, "pcp_reduce_scatter", lambda x: x)
+    monkeypatch.setattr(moe, "sp_is_enabled", lambda: False)
+    kwargs = []
+    real_experts.quant_method.apply = lambda **kw: kwargs.append(kw) or kw["x"]
+    x = torch.ones(3, 8).bfloat16()
+    real_experts._run_experts(
+        x,
+        torch.ones(3, 2),
+        torch.zeros(3, 2, dtype=torch.long),
+        out=torch.empty_like(x),
+    )
+    assert "out" not in kwargs[0]
+
+
+@pytest.mark.parametrize(
+    "receiver", ["triton", "triton_ep", "modular", "mega", "unquantized", "fp8"]
+)
+def test_only_direct_mxfp4_takes_views(real_experts, modules, monkeypatch, receiver):
+    """Only the direct fused_moe call takes a row view; every other receiver
+    declares `takes_views` False, so the merged front copies for it."""
+    moe = modules.moe
     _direct_mxfp4(real_experts, modules, monkeypatch)
     method = real_experts.quant_method
-    method.hidden_pad = method.intermediate_pad = 0
-    if backend == "mega":
-        method.__class__ = modules.moe.MegaMxfp4MoEMethod
-    inputs = []
-
-    def experts(hidden_states, **kwargs):
-        inputs.append(hidden_states)
-        return hidden_states * 3
-
-    method.fused_experts = experts
-    x = torch.ones(3, 24).bfloat16()[:, 8:16]
-    out = torch.empty(3, 8).bfloat16()
-    real_experts(x, torch.ones(3, 2).bfloat16(), out=out)
-    torch.testing.assert_close(out, x * 3, rtol=0, atol=0)
-    assert inputs[0] is not x and inputs[0].is_contiguous()
+    assert method.takes_views
+    if receiver == "triton":
+        method.use_triton = True
+    elif receiver == "triton_ep":
+        method.use_triton_ep = True
+    elif receiver == "modular":
+        method.fused_experts = lambda **kwargs: None
+    elif receiver == "mega":
+        method.__class__ = moe.MegaMxfp4MoEMethod
+        method.fused_experts = lambda **kwargs: None
+    else:
+        cls = {
+            "unquantized": next(
+                c
+                for c in moe.FusedMoEMethodBase.__subclasses__()
+                if c.__name__ == "UnquantizedFusedMoEMethod"
+            ),
+            "fp8": moe.Fp8MoEMethod,
+        }[receiver]
+        method = object.__new__(cls)
+    assert not method.takes_views
