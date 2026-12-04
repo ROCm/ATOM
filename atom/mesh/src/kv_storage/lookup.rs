@@ -675,7 +675,7 @@ mod tests {
         sources.remove(b);
         sources.join(b, "m");
         assert_eq!(sources.cached_tokens(&prompt, &[(b, 16)]).await, [Some(48)]);
-        // A worker the store does not name tells nothing of it.
+        // A worker that has not joined the store tells nothing of it.
         sources.chain_started("http://c:8000", now(), &published(&reseeded, &prompt, 16));
         let checks = sources.status().await.remove(0).rule_check.unwrap();
         assert_eq!((checks.agreed, checks.disagreed), (2, 2));
