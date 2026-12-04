@@ -1,6 +1,6 @@
 # SimWAM NAVSIM FlowGRPO
 
-FlowGRPO for the action expert of [SimWAM](https://github.com/H-EmbodVis/SimWAM) on NAVSIM, on 4× AMD Instinct MI350X, with Lumen kernels and a faster training loop. SimWAM is a pinned, unmodified checkout; everything here is a runtime patch with a switch in `configs/optimizations.yaml`. Ported from [Lumen-RL#51](https://github.com/ZhangDanyang-AMD/Lumen-RL/pull/51) at its bit-identical round (`f3f3ca5`); see [Differences from Lumen-RL](#differences-from-lumen-rl).
+FlowGRPO for the action expert of [SimWAM](https://github.com/H-EmbodVis/SimWAM) on NAVSIM, on 4× AMD Instinct MI350X, with Lumen kernels and a faster training loop. SimWAM is a pinned, unmodified checkout; everything here is a runtime patch with a switch in `configs/optimizations.yaml`. Ported from [Lumen-RL#51](https://github.com/ZhangDanyang-AMD/Lumen-RL/pull/51) at its bit-identical round (`f3f3ca5`).
 
 ## What you need
 
@@ -53,8 +53,8 @@ RUN_NAME=<name> NPROC=4 bash run_grpo.sh data.train.scene_filter=$WORK/navtrain_
 | `hf_attn_patch` | on | SDPA through Lumen attention. Off sends everything to torch SDPA, which changes the log-probs. |
 | `hf_attn_mask_fallback` | on | Bool keep-masks become additive biases; masked calls that need a gradient stay on torch (Lumen's backward does not apply the bias). Without it every step logs `gnorm=inf`. |
 | `aiter_conv` | on | VAE `nn.Conv2d` / `nn.Conv3d` on AITER's Triton convolutions. Not bit-identical. |
-| `sdpa_drop_true_masks` | on | SDPA without the masks this example declares all True (checked per condition and per prefill, `hf_patch.sdpa_masks_all_true`), so torch takes its flash path in rollout and training. It is the outermost SDPA wrapper; with it on, `lean_attn` installs no wrapper of its own (those calls never reach it). Not bit-identical. |
-| `sdpa_aiter_backward` | on | Those calls, when grad-enabled: torch's flash forward, AITER's flash-attention backward (`sdpa_aiter_backward_deterministic`). |
+| `sdpa_drop_true_masks` | on | SDPA without the masks this example declares all True (checked per condition and per prefill, `hf_patch.sdpa_masks_all_true`), so torch takes its flash path in rollout and training. It is the outermost SDPA wrapper; with it on, `lean_attn` installs no wrapper of its own (those calls never reach it). Not bit-identical. Cycle 810 → 748 ms on Lumen-RL. |
+| `sdpa_aiter_backward` | on | Those calls, when grad-enabled: torch's flash forward, AITER's flash-attention backward (`sdpa_aiter_backward_deterministic`); -8.5% of GPU time on Lumen-RL. |
 | `aiter_layernorm` | on | Affine `nn.LayerNorm` (the cross-attention input norm) on AITER's Triton `layer_norm`. Not bit-identical. |
 
 ### `simwam`, bit-identical
@@ -81,17 +81,15 @@ With `optimizations_bitexact.yaml` a run is bit-identical to the same run with e
 
 ### `simwam`, faster, not bit-identical
 
-On by default, off in `optimizations_bitexact.yaml` (with `sdpa_drop_true_masks`, `sdpa_aiter_backward` and `aiter_layernorm`). With them the rollout's log-probs equal the first inner update's bit for bit.
+On by default, off in `optimizations_bitexact.yaml` (with `sdpa_drop_true_masks`, `sdpa_aiter_backward` and `aiter_layernorm`). With them the rollout's log-probs equal the first inner update's bit for bit. Gains on Lumen-RL: the cycle with each switch added in turn (4 GPUs, from 810 ms), or the share of GPU time (2 GPUs).
 
 | Key | What it does |
 |---|---|
-| `batched_gemm` | One GEMM over all batched steps instead of one per step. |
-| `batched_logp_nograd` | The rollout's log-probs are batched the same way. Keep it with `batched_gemm`. |
-| `aiter_rmsnorm` | SimWAM `RMSNorm` (width 3072) on AITER's CK `rms_norm` through Lumen's `patch_rmsnorm_class`; fp32 formula backward. |
-| `prefill_graph` | The frozen video prefill replays a CUDA graph. |
-| `xattn_kv` | Cross-attention K/V of the context once per condition (+0.76 GB per rank). |
-
-Lumen-RL, 4 GPUs, 60 steps, adding one switch at a time: 810 ms; `sdpa_drop_true_masks` 748; `batched_gemm` 625.5; `batched_logp_nograd` 606; `aiter_rmsnorm` 563.5. On 2 GPUs: `prefill_graph` -4.2%, `sdpa_aiter_backward` -8.5%, `xattn_kv` -8.9% of the GPU phases.
+| `batched_gemm` | One GEMM over all batched steps instead of one per step (625.5 ms). |
+| `batched_logp_nograd` | The rollout's log-probs are batched the same way; keep it with `batched_gemm` (606 ms). |
+| `aiter_rmsnorm` | SimWAM `RMSNorm` (width 3072) on AITER's CK `rms_norm` through Lumen's `patch_rmsnorm_class`; fp32 formula backward (563.5 ms). |
+| `prefill_graph` | The frozen video prefill replays a CUDA graph (-4.2%). |
+| `xattn_kv` | Cross-attention K/V of the context once per condition (-8.9%, +0.76 GB per rank). |
 
 ## Reference numbers (Lumen-RL, not yet re-measured on this image)
 
@@ -113,22 +111,3 @@ python3 tools/score_pdms.py --pred-dir $OUT/pred_actions --out $OUT/pdms.json \
 ```
 
 `run_navtest_eval.sh` applies `patches/eval_navsim_lumen.patch` to SimWAM once: merged weights come from `ckpt=`, and the `lumen` flags of `OPT_CONFIG` apply inside the eval. Inference is action-only, 384×672, 10 steps; `NAVSIM_SCENE_FILTER` restricts it to a subset. `score_pdms.py` scores the saved trajectories with NAVSIM v1's `pdm_score` at the reported weights (progress 5, TTC 5, comfort 2), not the training weights.
-
-## Differences from Lumen-RL
-
-- **Layout:** SimWAM is pinned and cloned by `setup_env.sh` (the FlowGRPO pattern); Lumen is the in-tree `atomrl.lumen`.
-- **In `atomrl.lumen`, off by default:** the mask fallback of `hf_attn_patch` (`hf_attn_mask_fallback`), capture-safe unit scales in the attention dispatcher, `sdpa_drop_true_masks` / `sdpa_aiter_backward`, `aiter_layernorm`, and `patch_rmsnorm_class`.
-- **Not ported:** `lumen_linear`'s LoRA GEMM hook and the DeepSpeed overflow-check patch. The switches that need unmerged AITER kernels come separately.
-
-## Files
-
-| File | Role |
-|---|---|
-| `launch_container.sh`, `setup_env.sh` | Container and pinned packages. |
-| `tools/make_scene_filter.py` | The loadable scene filter. |
-| `run_grpo.sh`, `train_grpo.py` | Training. |
-| `options.py`, `configs/optimizations*.yaml` | The switches. |
-| `plugin.py` | `enable_lumen` and the training-loop patches. |
-| `manual_dp.py`, `train_graphs.py` | Manual data parallel; training CUDA graphs. |
-| `run_navtest_eval.sh`, `patches/eval_navsim_lumen.patch`, `tools/score_pdms.py` | navtest inference and PDMS. |
-| `examples.yaml` | `run.sh` entries. |

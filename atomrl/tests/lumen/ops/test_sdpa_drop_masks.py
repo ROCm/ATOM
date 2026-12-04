@@ -4,30 +4,19 @@
 
 """CPU tests for hf_patch.install_drop_true_masks and LumenConfig.sdpa_drop_true_masks."""
 
-import importlib.util
-from pathlib import Path
-
 import pytest
 import torch
 import torch.nn.functional as F
 from atomrl.lumen.config import LumenConfig
 
-# hf_patch.py on its own: the attention package needs AITER and a GPU
-HF_PATCH = (
-    Path(__file__).resolve().parents[3]
-    / "atomrl"
-    / "lumen"
-    / "ops"
-    / "attention"
-    / "hf_patch.py"
-)
-_spec = importlib.util.spec_from_file_location("lumen_hf_patch_drop", HF_PATCH)
-hf_patch = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(hf_patch)
+
+@pytest.fixture
+def hf_patch(load_hf_patch):
+    return load_hf_patch()
 
 
 @pytest.fixture
-def recorder(monkeypatch):
+def recorder(monkeypatch, hf_patch):
     calls = []
     stock = F.scaled_dot_product_attention
 
@@ -49,7 +38,7 @@ def _qkv(requires_grad=False):
     return q, k, v
 
 
-def test_passes_through_outside_a_declaration(recorder):
+def test_passes_through_outside_a_declaration(recorder, hf_patch):
     hf_patch.install_drop_true_masks()
     q, k, v = _qkv()
     mask = torch.ones(8, 8, dtype=torch.bool)
@@ -57,7 +46,7 @@ def test_passes_through_outside_a_declaration(recorder):
     assert recorder == [mask]
 
 
-def test_drops_declared_bool_masks(recorder):
+def test_drops_declared_bool_masks(recorder, hf_patch):
     hf_patch.install_drop_true_masks()
     q, k, v = _qkv()
     mask = torch.ones(8, 8, dtype=torch.bool)
@@ -70,7 +59,7 @@ def test_drops_declared_bool_masks(recorder):
     assert torch.equal(out, ref)
 
 
-def test_declaration_nests_and_restores(recorder):
+def test_declaration_nests_and_restores(recorder, hf_patch):
     hf_patch.install_drop_true_masks()
     q, k, v = _qkv()
     mask = torch.ones(8, 8, dtype=torch.bool)
@@ -82,7 +71,7 @@ def test_declaration_nests_and_restores(recorder):
     assert recorder == [mask, mask]
 
 
-def test_install_is_idempotent_and_uninstalls(recorder):
+def test_install_is_idempotent_and_uninstalls(recorder, hf_patch):
     inner = F.scaled_dot_product_attention
     hf_patch.install_drop_true_masks()
     wrapped = F.scaled_dot_product_attention
@@ -92,7 +81,9 @@ def test_install_is_idempotent_and_uninstalls(recorder):
     assert F.scaled_dot_product_attention is inner
 
 
-def test_aiter_backward_only_for_grad_enabled_dropped_calls(recorder, monkeypatch):
+def test_aiter_backward_only_for_grad_enabled_dropped_calls(
+    recorder, hf_patch, monkeypatch
+):
     seen = []
 
     def fake_apply(q, k, v, scale, deterministic):

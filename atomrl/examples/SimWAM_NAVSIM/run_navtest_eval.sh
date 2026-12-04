@@ -13,26 +13,14 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export ATOMRL_ROOT="$(cd "$HERE/../.." && pwd)"
-SIMWAM="${SIMWAM_ROOT:-${WORK:?set WORK or SIMWAM_ROOT}/src/SimWAM}"
+NAVSIM_DATA_SPLIT=test
+source "$HERE/env.sh"
 CKPT="${CKPT:?Set CKPT to a LoRA-merged checkpoint, e.g. step_020000.pt}"
 OUT="${OUT:-$SIMWAM/evaluate_results/navtest}"
 NPROC="${NPROC:-4}"
 MASTER_PORT="${MASTER_PORT:-27891}"
 
-if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
-  export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-$CUDA_VISIBLE_DEVICES}"
-fi
-export OPT_CONFIG="${OPT_CONFIG:-$HERE/configs/optimizations.yaml}"
-export DIFFSYNTH_MODEL_BASE_PATH="${DIFFSYNTH_MODEL_BASE_PATH:-$SIMWAM/checkpoints}"
-export NUPLAN_MAP_VERSION="${NUPLAN_MAP_VERSION:-nuplan-maps-v1.0}"
-export NUPLAN_MAPS_ROOT="${NUPLAN_MAPS_ROOT:-$SIMWAM/data/navsim/maps}"
-export NAVSIM_DEVKIT_ROOT="${NAVSIM_DEVKIT_ROOT:-$SIMWAM/navsim}"
-export OPENSCENE_DATA_ROOT="${OPENSCENE_DATA_ROOT:-$SIMWAM/data/navsim}"
-export NAVSIM_LOG_PATH="${NAVSIM_LOG_PATH:-$OPENSCENE_DATA_ROOT/navsim_logs/test}"
-export NAVSIM_SENSOR_BLOBS_PATH="${NAVSIM_SENSOR_BLOBS_PATH:-$OPENSCENE_DATA_ROOT/sensor_blobs/test}"
 export NAVSIM_SPLIT=navtest
-export PYTHONPATH="${ATOMRL_ROOT}:${SIMWAM}/src:${NAVSIM_DEVKIT_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
 export HYDRA_FULL_ERROR=1
 mkdir -p "$OUT"
 

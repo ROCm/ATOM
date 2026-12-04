@@ -29,6 +29,15 @@ def _grads(seed):
     return [torch.randn(s, generator=g).bfloat16() for s in SHAPES]
 
 
+def _set_grads(params, grads):
+    for p, g in zip(params, grads):
+        p.grad = g
+
+
+def _equal(a, b):
+    return all(torch.equal(x.detach(), y.detach()) for x, y in zip(a, b))
+
+
 def _reference_step(params, grads):
     """fp32 master + torch AdamW on the flat buffer, rounded back to bf16."""
     master = torch.nn.Parameter(
@@ -45,12 +54,10 @@ def test_step_matches_fp32_master_adamw():
     params = _params(0)
     grads = _grads(0)
     expected = _reference_step(params, grads)
-    for p, g in zip(params, grads):
-        p.grad = g
+    _set_grads(params, grads)
     opt = MasterAdamW(torch.optim.AdamW(params, **HP), clip=None)
     norm = opt.step()
-    for p, e in zip(params, expected):
-        assert torch.equal(p.detach(), e)
+    assert _equal(params, expected)
     flat = torch.cat([g.reshape(-1).float() for g in grads])
     torch.testing.assert_close(norm, torch.linalg.vector_norm(flat))
 
@@ -62,18 +69,16 @@ def test_missing_gradient_counts_as_zero():
     expected = _reference_step(params, grads)
     params[0].grad, params[2].grad = grads[0], grads[2]
     MasterAdamW(torch.optim.AdamW(params, **HP), clip=None).step()
-    for p, e in zip(params, expected):
-        assert torch.equal(p.detach(), e)
+    assert _equal(params, expected)
 
 
 def test_clip_scales_the_update():
     params = _params(2)
-    for p, g in zip(params, _grads(2)):
-        p.grad = g * 100
+    _set_grads(params, [g * 100 for g in _grads(2)])
     before = [p.detach().clone() for p in params]
     opt = MasterAdamW(torch.optim.AdamW(params, **HP), clip=1e-3)
     assert float(opt.step()) > 1e-3
-    assert any(not torch.equal(p.detach(), b) for p, b in zip(params, before))
+    assert not _equal(params, before)
 
 
 def test_lr_follows_the_shell_optimizer():
@@ -81,20 +86,17 @@ def test_lr_follows_the_shell_optimizer():
     shell = torch.optim.AdamW(params, **HP)
     opt = MasterAdamW(shell, clip=None)
     shell.param_groups[0]["lr"] = 0.0
-    for p, g in zip(params, _grads(3)):
-        p.grad = g
+    _set_grads(params, _grads(3))
     before = [p.detach().clone() for p in params]
     opt.step()
     # weight decay is lr-scaled too, so lr 0 leaves the weights unchanged
-    for p, b in zip(params, before):
-        assert torch.equal(p.detach(), b)
+    assert _equal(params, before)
 
 
 def test_state_dict_round_trip():
     params = _params(4)
     opt = MasterAdamW(torch.optim.AdamW(params, **HP), clip=None)
-    for p, g in zip(params, _grads(4)):
-        p.grad = g
+    _set_grads(params, _grads(4))
     opt.step()
     # a checkpoint is serialized; the live state_dict shares the AdamW moments
     state = copy.deepcopy(opt.state_dict())
@@ -105,16 +107,12 @@ def test_state_dict_round_trip():
     assert not other.loaded
     other.load_state_dict(state)
     assert other.loaded
-    for p, s in zip(fresh, saved):
-        assert torch.equal(p.detach(), s)
-    for p, g in zip(params, _grads(6)):
-        p.grad = g
-    for p, g in zip(fresh, _grads(6)):
-        p.grad = g
+    assert _equal(fresh, saved)
+    _set_grads(params, _grads(6))
+    _set_grads(fresh, _grads(6))
     opt.step()
     other.step()
-    for a, b in zip(params, fresh):
-        assert torch.equal(a.detach(), b.detach())
+    assert _equal(params, fresh)
 
 
 def test_one_param_group_only():
@@ -131,8 +129,7 @@ def _worker(rank, world, port, results):
         params = _params(rank)
         opt = MasterAdamW(torch.optim.AdamW(params, **HP), clip=None)
         initial = [p.detach().clone() for p in params]
-        for p, g in zip(params, _grads(rank)):
-            p.grad = g
+        _set_grads(params, _grads(rank))
         norm = opt.step()
         results[rank] = (
             initial,
@@ -154,16 +151,14 @@ def test_two_ranks_broadcast_and_average():
 
     start = _params(0)
     for rank in range(world):
-        for p, s in zip(results[rank][0], start):
-            assert torch.equal(p, s.detach())
+        assert _equal(results[rank][0], start)
     mean = [
         (torch.stack([g.float() for g in gs]).sum(0) / world).bfloat16()
         for gs in zip(*(_grads(r) for r in range(world)))
     ]
     expected = _reference_step(start, mean)
     for rank in range(world):
-        for p, e in zip(results[rank][1], expected):
-            assert torch.equal(p, e)
+        assert _equal(results[rank][1], expected)
     assert torch.equal(results[0][2], results[1][2])
     flat = torch.cat([m.reshape(-1).float() for m in mean])
     torch.testing.assert_close(results[0][2], torch.linalg.vector_norm(flat))
@@ -187,5 +182,4 @@ def test_gradients_written_into_the_flat_buffer(monkeypatch):
         off += p.numel()
     assert opt._grads_are_flat([p.grad for p in params])
     opt.step()
-    for p, e in zip(params, expected):
-        assert torch.equal(p.detach(), e)
+    assert _equal(params, expected)

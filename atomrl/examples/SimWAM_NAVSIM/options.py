@@ -4,16 +4,10 @@
 
 """The optimization switches of this example, declared in YAML.
 
-``configs/optimizations.yaml`` is the default and lists every switch. ``OPT_CONFIG`` names another
-file, which only needs the keys it changes (``configs/optimizations_bitexact.yaml``). Two sections:
-
-* ``lumen`` -- ``LumenConfig`` flags applied by ``plugin.enable_lumen``;
-* ``simwam`` -- the patches of this directory; each key is the lower-case name of a
-  ``SIMWAM_GRPO_<KEY>`` override.
-
-Overrides, applied after the file: ``SIMWAM_GRPO_<KEY>`` sets ``simwam.<key>``, and ``LUMEN_PATCH``
-(``,`` or ``:`` separated, as in FlowGRPO) replaces the ``lumen`` section. The resolved switches are
-logged once.
+``configs/optimizations.yaml`` lists every switch; ``OPT_CONFIG`` names another file with only the
+keys it changes. ``lumen``: ``LumenConfig`` switches (``plugin.enable_lumen``); ``simwam``: the
+patches of this directory. ``SIMWAM_GRPO_<KEY>`` overrides ``simwam.<key>`` and ``LUMEN_PATCH``
+(``,`` or ``:`` separated, as in FlowGRPO) replaces the ``lumen`` section.
 """
 
 from __future__ import annotations
@@ -121,6 +115,6 @@ def on(key: str) -> bool:
     return text(key) not in _OFF
 
 
-def lumen_flags() -> str:
-    """The Lumen flags to apply, as the comma-separated spec ``plugin.enable_lumen`` takes."""
-    return ",".join(load()["lumen"])
+def lumen_flags() -> list[str]:
+    """The ``LumenConfig`` switches to turn on (``plugin.enable_lumen``)."""
+    return list(load()["lumen"])

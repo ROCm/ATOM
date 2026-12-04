@@ -13,14 +13,7 @@ import pytest
 import torch
 from torch import nn
 
-ROUTES = (
-    Path(__file__).resolve().parents[3]
-    / "atomrl"
-    / "lumen"
-    / "ops"
-    / "normalization"
-    / "class_routes.py"
-)
+ROUTES = Path(__file__).parents[3] / "atomrl/lumen/ops/normalization/class_routes.py"
 _spec = importlib.util.spec_from_file_location("lumen_norm_class_routes", ROUTES)
 routes = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(routes)
