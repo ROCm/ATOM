@@ -564,3 +564,31 @@ async fn an_atom_worker_reporting_dp_size_4_registers_four_ranks_each_sending_it
         [Some(0), Some(1), Some(2), Some(3)]
     );
 }
+
+/// Under `--dp-aware` a URL's workers are its ranks; an instance registered whole (a
+/// decode worker with `--engine-decode-rank`) is found by its own URL.
+#[test]
+fn a_dp_aware_lookup_finds_a_urls_ranks_or_its_whole_instance() {
+    use crate::core::{BasicWorkerBuilder, DPAwareWorkerBuilder, Worker, WorkerRegistry};
+
+    let registry = WorkerRegistry::new();
+    for rank in 0..2 {
+        let worker: Arc<dyn Worker> =
+            Arc::new(DPAwareWorkerBuilder::new("grpc://p:1", rank, 2).build());
+        registry.register(worker);
+    }
+    let whole: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://d:1").build());
+    registry.register(whole);
+    let found = |url: &str, dp_aware: bool| {
+        let mut urls: Vec<String> = super::find_workers_by_url(&registry, url, dp_aware)
+            .iter()
+            .map(|worker| worker.url().to_string())
+            .collect();
+        urls.sort();
+        urls
+    };
+    assert_eq!(found("grpc://p:1", true), ["grpc://p:1@0", "grpc://p:1@1"]);
+    assert_eq!(found("grpc://d:1", true), ["grpc://d:1"]);
+    assert!(found("grpc://x:1", true).is_empty());
+    assert_eq!(found("grpc://d:1", false), ["grpc://d:1"]);
+}

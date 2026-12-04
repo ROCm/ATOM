@@ -286,6 +286,13 @@ pub struct CliArgs {
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     pub dp_aware: bool,
 
+    /// With --dp-aware, leave a decode request's DP rank to its engine: decode workers
+    /// are registered per instance, not per rank, and the engine's --dp-load-balance
+    /// places each request when it arrives there (--decode-policy then only chooses
+    /// among decode instances)
+    #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
+    pub engine_decode_rank: bool,
+
     /// Follow the KV cache events each worker reports at /kv_event_sources (ATOM),
     /// replaying missed batches from engines that keep them
     /// (ATOM_KV_EVENTS_REPLAY_ENDPOINT); /kv_events/sources shows every subscription
@@ -775,6 +782,7 @@ impl CliArgs {
             .maybe_reasoning_parser(self.reasoning_parser.as_ref())
             .maybe_tool_call_parser(self.tool_call_parser.as_ref())
             .dp_aware(self.dp_aware)
+            .engine_decode_rank(self.engine_decode_rank)
             .kv_events(self.kv_events)
             .mooncake_admin_port(self.mooncake_admin_port)
             .kv_storage_deadline_ms(self.kv_storage_deadline_ms)
@@ -840,6 +848,28 @@ mod tests {
         for rate in ["-1", "2", "NaN"] {
             assert!(parse(rate).is_err(), "{rate} was accepted");
         }
+    }
+
+    #[test]
+    fn engine_decode_rank_keeps_decode_workers_off_the_ranks() {
+        let parse = |args: &[&str]| {
+            CliArgs::try_parse_from(args)
+                .unwrap()
+                .to_router_config(Vec::new())
+                .unwrap()
+        };
+        let (prefill, decode) = (false, true);
+        // --dp-aware alone: prefill and decode workers are both registered per rank.
+        let config = parse(&["atomesh", "--dp-aware"]);
+        assert!(!config.engine_decode_rank);
+        assert!(config.registers_per_rank(prefill) && config.registers_per_rank(decode));
+        // With the flag only the decode workers stay one per instance.
+        let config = parse(&["atomesh", "--dp-aware", "--engine-decode-rank"]);
+        assert!(config.registers_per_rank(prefill) && !config.registers_per_rank(decode));
+        // Without --dp-aware no worker is registered per rank, with or without the flag.
+        let config = parse(&["atomesh", "--engine-decode-rank"]);
+        assert!(!config.registers_per_rank(prefill) && !config.registers_per_rank(decode));
+        assert!(!CliArgs::default().engine_decode_rank);
     }
 
     #[test]
@@ -1153,6 +1183,7 @@ impl Default for CliArgs {
             share_cache_store_chunk_tokens: 256,
             share_cache_store_min_load_tokens: 512,
             dp_aware: false,
+            engine_decode_rank: false,
             kv_events: false,
             mooncake_admin_port: 9003,
             kv_storage_deadline_ms: 3,

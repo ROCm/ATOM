@@ -88,6 +88,11 @@ pub struct RouterConfig {
     pub worker_startup_timeout_secs: u64,
     pub worker_startup_check_interval_secs: u64,
     pub dp_aware: bool,
+    /// With `dp_aware`, register a decode worker per instance instead of per DP rank
+    /// (`--engine-decode-rank`): its requests carry no rank and the engine's own
+    /// `--dp-load-balance` places them when they reach it.
+    #[serde(default)]
+    pub engine_decode_rank: bool,
     /// Follow the KV cache events each worker reports at `/kv_event_sources`.
     #[serde(default)]
     pub kv_events: bool,
@@ -635,6 +640,7 @@ impl Default for RouterConfig {
             worker_startup_timeout_secs: 1800, // 30 minutes for large model loading
             worker_startup_check_interval_secs: 30,
             dp_aware: false,
+            engine_decode_rank: false,
             kv_events: false,
             mooncake_admin_port: default_mooncake_admin_port(),
             kv_storage_deadline_ms: default_kv_storage_deadline_ms(),
@@ -737,6 +743,13 @@ impl RouterConfig {
                 self.atom_pd_rank_mapping_policy,
                 AtomPdRankMappingPolicy::Idx2Idx
             )
+    }
+
+    /// Whether a worker is registered per DP rank (`url@rank`), which makes the router
+    /// place its requests on a rank: `dp_aware`, except a decode worker whose engine
+    /// keeps the choice (`engine_decode_rank`).
+    pub fn registers_per_rank(&self, decode: bool) -> bool {
+        self.dp_aware && !(decode && self.engine_decode_rank)
     }
 
     /// Whether the HTTP PD router dispatches an ATOM relay's decode leg

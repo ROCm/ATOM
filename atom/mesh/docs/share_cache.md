@@ -65,6 +65,9 @@ over the prompt, loaded tokens included.
   decode, including `--policy share_cache` in P/D mode without `--decode-policy`.
 - DP engines need `--dp-aware`, so that each rank is a worker and the engine
   runs the request on the rank the router selected.
+  With `--engine-decode-rank` this holds for the prefill pool only: a decode
+  instance stays one worker, its requests carry no rank, and the engine's
+  `--dp-load-balance` places each one when it arrives there.
 - The prefill workers of a model are taken to share one store.
 - Not ported from the engine: the lockstep placement rule; the backlog the
   ranks report (the router's own charge stands for it); charging a waiter for a

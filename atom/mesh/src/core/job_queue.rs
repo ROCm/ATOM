@@ -438,7 +438,8 @@ impl JobQueue {
                         health_failure_threshold: router_config.health_check.failure_threshold,
                         disable_health_check: router_config.health_check.disable_health_check,
                         max_connection_attempts: router_config.health_check.success_threshold * 10,
-                        dp_aware: router_config.dp_aware,
+                        dp_aware: router_config
+                            .registers_per_rank(worker_type == WorkerType::Decode.as_str()),
                     };
 
                     let job = Job::AddWorker {

@@ -382,6 +382,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn engine_decode_rank(mut self, enable: bool) -> Self {
+        self.config.engine_decode_rank = enable;
+        self
+    }
+
     pub fn kv_events(mut self, enable: bool) -> Self {
         self.config.kv_events = enable;
         self

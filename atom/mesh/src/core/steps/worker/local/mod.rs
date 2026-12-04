@@ -54,7 +54,9 @@ use crate::{
 
 /// Find workers by URL, supporting both DP-aware (prefix match) and regular (exact match) modes.
 ///
-/// For DP-aware workers, finds all workers with URL prefix `{url}@`.
+/// For DP-aware workers, finds all workers with URL prefix `{url}@`; a worker registered
+/// per instance under `--dp-aware` (a decode worker with `--engine-decode-rank`) has no
+/// such entries and is found by its exact URL.
 /// For regular workers, finds the single worker with exact URL match.
 pub(crate) fn find_workers_by_url(
     registry: &WorkerRegistry,
@@ -63,12 +65,17 @@ pub(crate) fn find_workers_by_url(
 ) -> Vec<Arc<dyn Worker>> {
     if dp_aware {
         let worker_url_prefix = format!("{}@", url);
-        registry
+        let per_rank: Vec<_> = registry
             .get_all()
             .iter()
             .filter(|worker| worker.url().starts_with(&worker_url_prefix))
             .cloned()
-            .collect()
+            .collect();
+        if per_rank.is_empty() {
+            registry.get_by_url(url).into_iter().collect()
+        } else {
+            per_rank
+        }
     } else {
         match registry.get_by_url(url) {
             Some(worker) => vec![worker],
