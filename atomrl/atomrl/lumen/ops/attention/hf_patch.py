@@ -49,10 +49,11 @@ def keep_mask_to_bias(
     """
     if attn_mask is None:
         return None
+    attn_mask = attn_mask.to(query.device)
     b, h, sq, _ = query.shape
     target = (b, h, sq, key.shape[-2])
     if attn_mask.dtype == torch.bool:
-        bias = torch.zeros(attn_mask.shape, dtype=query.dtype, device=attn_mask.device)
+        bias = torch.zeros(attn_mask.shape, dtype=query.dtype, device=query.device)
         bias = bias.masked_fill(~attn_mask, torch.finfo(query.dtype).min)
     else:
         bias = attn_mask
@@ -73,7 +74,9 @@ def keep_mask_to_bias(
 def patch_sdpa(mask_fallback: bool = False) -> None:
     """Route PyTorch SDPA calls through Lumen attention.
 
-    ``mask_fallback=False`` passes ``attn_mask`` to Lumen attention as it is.
+    ``mask_fallback=False`` passes ``attn_mask`` to Lumen attention as it is; Lumen
+    takes ``enable_gqa`` (fewer K/V heads) natively, and any other keyword goes to
+    PyTorch.
     ``mask_fallback=True`` converts a bool keep-mask to an additive bias and
     keeps masked calls that need a gradient, and calls with extra kwargs, on
     PyTorch: the Lumen/AITER backward does not apply an additive bias (the
@@ -95,10 +98,25 @@ def patch_sdpa(mask_fallback: bool = False) -> None:
             dropout_p: float = 0.0,
             is_causal: bool = False,
             scale: float | None = None,
-            **_kwargs,
+            enable_gqa: bool = False,
+            **kwargs,
         ) -> torch.Tensor:
             global _sdpa_calls
             _sdpa_calls += 1
+            if kwargs:
+                # not an SDPA argument Lumen takes: PyTorch handles it (or rejects it) instead of dropping it
+                return _original_sdpa(
+                    query,
+                    key,
+                    value,
+                    attn_mask=attn_mask,
+                    dropout_p=dropout_p,
+                    is_causal=is_causal,
+                    scale=scale,
+                    enable_gqa=enable_gqa,
+                    **kwargs,
+                )
+            # enable_gqa needs nothing more: Lumen takes fewer K/V heads than query heads as GQA
             output = lumen_attention(
                 query.transpose(1, 2),
                 key.transpose(1, 2),
