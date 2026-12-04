@@ -1,9 +1,11 @@
 //! Transport-neutral request preparation: HTTP request → (GenerationPayload, ResponseContext).
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use axum::response::Response;
 use http::HeaderMap;
+use serde::Serialize;
+use serde_json::Value;
 use tracing::error;
 use uuid::Uuid;
 
@@ -31,8 +33,10 @@ pub(crate) mod tool_constraints;
 #[cfg(test)]
 mod tests;
 
-use chat_template::ProcessedMessages;
-use generation_payload::{GenerationPayload, LogprobConfig, SamplingParams, StopConfig};
+use chat_template::{merged_template_kwargs, render_chat_messages, ProcessedMessages};
+use generation_payload::{
+    GenerationPayload, LogprobConfig, SamplingParams, StopConfig, StructuredOutput,
+};
 use response_context::{ProtocolRequest, ResponseContext};
 use stop_decoder_builder::create_stop_decoder;
 use tool_constraints::{filter_chat_request_by_tool_choice, generate_tool_constraints};
@@ -59,17 +63,21 @@ pub fn prepare_chat(
     prepare_chat_with(req, headers, model_id, components, None, false)
 }
 
-/// A chat's body as the client `sent` it (JSON bytes), for
-/// `prepare_chat_with`, where `model` renders with an encoder of its own
-/// (`chat_render`): the typed request drops or rewrites fields that encoder
-/// reads (`thinking`, a system message's `tools`, `tool_choice`). A chat
-/// whose model renders with a template is not parsed again.
+/// A chat's body as the client `sent` it (JSON bytes), for `prepare_chat_with`,
+/// where `model` renders with an encoder of its own (`chat_render`) or its workers are
+/// ATOM's, which read its `thinking` (`read_thinking`): the typed request drops or
+/// rewrites the fields these read (`thinking`, `tool_choice`). Any other chat is not
+/// parsed again.
 pub fn sent_chat_body(
     sent: &[u8],
     model: Option<&str>,
     components: &AppContext,
-) -> Result<Option<Arc<serde_json::Map<String, serde_json::Value>>>, Response> {
-    if model.and_then(|m| components.chat_controls_of(m)).is_none() {
+) -> Result<Option<Arc<serde_json::Map<String, Value>>>, Response> {
+    let kept = model.is_some_and(|model| {
+        components.chat_controls_of(model).is_some()
+            || components.model_rendering(model).is_some_and(|r| r.atom)
+    });
+    if !kept {
         return Ok(None);
     }
     serde_json::from_slice(sent)
@@ -77,16 +85,17 @@ pub fn sent_chat_body(
         .map_err(|e| error::bad_request("invalid_request", e.to_string()))
 }
 
-/// `prepare_chat`, rendering the prompt (`chat_render::render_chat`) with the
-/// chat's body as `sent` where the caller has it, and, with
-/// `reads_prompt_opener`, naming the opener the prompt ends on
+/// `prepare_chat`, rendering the prompt with the chat's body as `sent` where the
+/// caller has it: an encoder reads it (`chat_render::render_chat`), and for a model
+/// whose workers are ATOM's, so does its `thinking`.
+/// With `reads_prompt_opener`, names the opener the prompt ends on
 /// (`ResponseContext::prompt_opener`).
 pub fn prepare_chat_with(
     req: Arc<ChatCompletionRequest>,
     headers: Option<HeaderMap>,
     model_id: Option<String>,
     components: &AppContext,
-    sent: Option<&serde_json::Map<String, serde_json::Value>>,
+    sent: Option<&serde_json::Map<String, Value>>,
     reads_prompt_opener: bool,
 ) -> Result<(GenerationPayload, ResponseContext), Response> {
     let started = std::time::Instant::now();
@@ -109,11 +118,57 @@ pub fn prepare_chat_with(
         ));
     }
     let default_kwargs = rendering.as_ref().map(|r| &r.default_kwargs);
+    // An ATOM model's chats render, and are read, as ATOM's HTTP chat does.
+    let atom_rendering = rendering.as_deref().filter(|r| r.atom);
+    let atom = atom_rendering.is_some();
+    // ATOM reads `tool_choice` as sent: none sent is none, not ingress normalization's.
+    let unsent = sent.is_some_and(|sent| sent.get("tool_choice").is_none_or(Value::is_null));
+    let no_tools = req.tools.as_ref().is_some_and(Vec::is_empty);
+    let req = match atom && (no_tools || unsent && req.tool_choice.is_some()) {
+        true => Arc::new(ChatCompletionRequest {
+            tool_choice: req.tool_choice.clone().filter(|_| !unsent),
+            // An empty list declares no tool, so no reply is parsed for calls, as in ATOM.
+            tools: req.tools.clone().filter(|tools| !tools.is_empty()),
+            ..(*req).clone()
+        }),
+        false => req,
+    };
+    // ATOM's HTTP chat renders every tool, whatever the choice names.
+    let mut body_ref = match atom {
+        true => std::borrow::Cow::Borrowed(&*req),
+        false => filter_chat_request_by_tool_choice(&req),
+    };
+    if let Some(defaults) = default_kwargs.filter(|d| controls.is_some() && !d.is_empty()) {
+        // An encoder reads the defaults under the chat's own kwargs, as ATOM's HTTP chat does.
+        let own = body_ref.chat_template_kwargs.clone().unwrap_or_default();
+        let kwargs = defaults.clone().into_iter().chain(own).collect();
+        body_ref.to_mut().chat_template_kwargs = Some(kwargs);
+    }
+    // Only ATOM reads `thinking`: from the chat as sent where the caller has it.
+    let thinking = sent.filter(|_| atom).map(read_thinking).transpose();
+    let thinking = thinking
+        .map_err(|e| error::bad_request("invalid_request", e))?
+        .flatten();
 
-    let body_ref = filter_chat_request_by_tool_choice(&req);
-    let (text, prompt_opener) =
-        chat_render::render_chat(&body_ref, sent, &*tokenizer, controls, default_kwargs)
-            .map_err(|e| error::bad_request("process_messages_failed", e))?;
+    let template_kwargs = match controls.filter(|_| atom) {
+        // What its encoder renders the prompt with, so the worker reads the same kwargs.
+        Some(controls) => chat_render::merged_chat_kwargs(&body_ref, sent, controls)
+            .map(|kwargs| kwargs.into_iter().collect())
+            .map_err(|e| error::bad_request("invalid_reasoning_effort", e))?,
+        None if atom => {
+            let toggle = atom_rendering.and_then(|r| r.toggle.clone());
+            atom_template_kwargs(&body_ref, sent, thinking.as_ref(), default_kwargs, toggle)
+                .map_err(|e| error::bad_request("invalid_reasoning_effort", e))?
+        }
+        None => merged_template_kwargs(&body_ref, default_kwargs),
+    };
+    let (text, rendered_opener) = match controls {
+        Some(_) => chat_render::render_chat(&body_ref, sent, &*tokenizer, controls, None)
+            .map(|(text, opener)| (text, Some(opener))),
+        None => render_chat_messages(&body_ref, &body_ref.messages, &*tokenizer, &template_kwargs)
+            .map(|processed| (processed.text, None)),
+    }
+    .map_err(|e| error::bad_request("process_messages_failed", e))?;
     let processed = ProcessedMessages {
         text,
         stop_sequences: body_ref.stop.clone(),
@@ -122,13 +177,40 @@ pub fn prepare_chat_with(
         .encode(&processed.text, false)
         .map_err(|e| error::internal_error("tokenization_failed", format!("{}", e)))?;
     let token_ids = encoding.token_ids().to_vec();
-    let prompt_opener = prompt_opener.filter(|_| reads_prompt_opener);
 
-    let tool_constraints = if let Some(tools) = body_ref.tools.as_ref() {
+    // ATOM derives a forced choice's constraint from the structured output; atomesh makes none.
+    let tool_constraints = if let Some(tools) = body_ref.tools.as_ref().filter(|_| !atom) {
         generate_tool_constraints(tools, &req.tool_choice, &req.model)
             .map_err(|e| error::bad_request("invalid_tool_configuration", e))?
     } else {
         None
+    };
+
+    // The worker's reasoning opener the prompt ends on (ATOM's `prompt_starts_in_reasoning`).
+    let reasoning_opener = atom_rendering
+        .and_then(|r| response_context::prompt_opener(&processed.text, &r.open_markers));
+    let prompt_opener = match rendered_opener {
+        // A prompt its encoder rendered names its own opener, Kimi-K3's answer opener too.
+        Some(opener) if atom || reads_prompt_opener => opener,
+        Some(_) => None,
+        None if atom => reasoning_opener.clone(),
+        None if reads_prompt_opener => {
+            let think = [response_context::THINK_OPEN.to_string()];
+            response_context::prompt_opener(&processed.text, &think)
+        }
+        None => None,
+    };
+    let structured_output = atom
+        .then(|| {
+            let opens = reasoning_opener.is_some();
+            structured_output(&req, &template_kwargs, opens)
+        })
+        .transpose()
+        .map_err(|e| error::internal_error("invalid_structured_output", e))?;
+    // Else the opener the model's reply starts after unprompted, unless switched off.
+    let prompt_opener = match prompt_opener {
+        None => atom_rendering.and_then(|r| r.unprompted_opener(&template_kwargs)),
+        opener => opener,
     };
 
     let stop_decoder = create_stop_decoder(
@@ -147,6 +229,7 @@ pub fn prepare_chat_with(
         &processed.text,
         token_ids,
         tool_constraints,
+        structured_output,
     );
 
     let created = std::time::SystemTime::now()
@@ -169,6 +252,8 @@ pub fn prepare_chat_with(
         configured_tool_parser: components.configured_tool_parser.clone(),
         configured_reasoning_parser: components.configured_reasoning_parser.clone(),
         prompt_opener,
+        reads_as_atom: false,
+        usage_on_finish: false,
     };
 
     Ok((payload, ctx))
@@ -226,6 +311,8 @@ pub fn prepare_generate(
         configured_tool_parser: components.configured_tool_parser.clone(),
         configured_reasoning_parser: components.configured_reasoning_parser.clone(),
         prompt_opener: None,
+        reads_as_atom: false,
+        usage_on_finish: false,
     };
 
     Ok((payload, ctx))
@@ -238,6 +325,7 @@ pub(crate) fn build_chat_payload(
     text: &str,
     token_ids: Vec<u32>,
     tool_constraints: Option<(String, String)>,
+    structured_output: Option<StructuredOutput>,
 ) -> GenerationPayload {
     use crate::protocols::common::{ToolChoice, ToolChoiceValue};
 
@@ -287,7 +375,106 @@ pub(crate) fn build_chat_payload(
         stream: req.stream,
         return_hidden_states: req.return_hidden_states,
         log_metrics: false,
+        structured_output,
     }
+}
+
+/// The efforts ATOM's chat templates read (`VALID_TEMPLATE_EFFORTS` in
+/// atom/entrypoints/openai/reasoning.py); ATOM's HTTP chat drops any other.
+const ATOM_TEMPLATE_EFFORTS: [&str; 3] = ["low", "high", "max"];
+
+/// The kwargs ATOM's HTTP chat renders `request` with: the defaults, the request's own,
+/// its `request_kwargs` from its body as `sent`, then its `thinking` and
+/// `reasoning_effort` resolved (`resolve_reasoning_controls`) and applied
+/// (`apply_reasoning_controls`): a stated toggle sets `toggle`, an effort becomes
+/// `thinking_effort`.
+fn atom_template_kwargs(
+    request: &ChatCompletionRequest,
+    sent: Option<&serde_json::Map<String, Value>>,
+    thinking: Option<&Value>,
+    default_kwargs: Option<&HashMap<String, Value>>,
+    toggle: Option<(String, Value, Value)>,
+) -> Result<HashMap<String, Value>, String> {
+    let mut kwargs = default_kwargs.cloned().unwrap_or_default();
+    if let Some(own) = &request.chat_template_kwargs {
+        kwargs.extend(own.iter().map(|(key, value)| (key.clone(), value.clone())));
+    }
+    let sent = chat_render::body_as_sent(request, sent)?;
+    kwargs.extend(chat_render::request_kwargs(&sent));
+    let (enabled, effort) = reasoning_controls(thinking, request.reasoning_effort.as_deref())?;
+    if let (Some((name, off, on)), Some(enabled)) = (toggle, enabled) {
+        kwargs.insert(name, if enabled { on } else { off });
+    }
+    if let Some(effort) = effort {
+        kwargs.insert("thinking_effort".into(), effort);
+    }
+    Ok(kwargs)
+}
+
+/// Whether thinking is on, if stated, and the effort, as ATOM's HTTP chat resolves its
+/// `thinking` and `reasoning_effort` (`resolve_reasoning_controls`, chat rules).
+fn reasoning_controls(
+    thinking: Option<&Value>,
+    effort: Option<&str>,
+) -> Result<(Option<bool>, Option<Value>), String> {
+    let field = |name: &str| {
+        let value = thinking.and_then(Value::as_object)?.get(name);
+        value.filter(|value| !value.is_null())
+    };
+    let mut enabled = field("type").map(|kind| kind.as_str() != Some("disabled"));
+    if effort == Some("none") {
+        enabled = Some(false);
+    }
+    let effort = field("effort")
+        .cloned()
+        .or_else(|| effort.map(|e| Value::String(e.into())));
+    let effort = match effort {
+        Some(Value::Bool(_)) => {
+            return Err("reasoning effort must be an integer in [1, 100]".into())
+        }
+        Some(Value::Number(n)) if n.is_f64() => {
+            return Err("reasoning effort must be an integer in [1, 100]".into())
+        }
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(1..=100) => Some(Value::Number(n)),
+            _ => return Err("reasoning effort must be an integer in [1, 100]".into()),
+        },
+        Some(Value::String(e)) if ATOM_TEMPLATE_EFFORTS.contains(&e.as_str()) => {
+            Some(Value::String(e))
+        }
+        _ => None,
+    };
+    Ok((enabled, effort))
+}
+
+/// A chat's `thinking` control as `sent`, which the typed request has no field for: an
+/// object or none, as ATOM's request model refuses any other (the worker never sees it).
+pub fn read_thinking(sent: &serde_json::Map<String, Value>) -> Result<Option<Value>, String> {
+    match sent.get("thinking") {
+        None | Some(Value::Null) => Ok(None),
+        Some(thinking @ Value::Object(_)) => Ok(Some(thinking.clone())),
+        Some(_) => Err("thinking: Input should be a valid dictionary".into()),
+    }
+}
+
+/// What an ATOM worker's chat route derives `req`'s structured output from: its fields
+/// as sent, the `kwargs` its prompt rendered with, and whether that prompt opens reasoning.
+fn structured_output(
+    req: &ChatCompletionRequest,
+    kwargs: &HashMap<String, Value>,
+    prompt_opens_reasoning: bool,
+) -> Result<StructuredOutput, String> {
+    Ok(StructuredOutput {
+        tools_json: req.tools.as_ref().map(to_json).transpose()?,
+        tool_choice_json: req.tool_choice.as_ref().map(to_json).transpose()?,
+        response_format_json: req.response_format.as_ref().map(to_json).transpose()?,
+        chat_template_kwargs_json: to_json(kwargs)?,
+        prompt_opens_reasoning,
+    })
+}
+
+fn to_json<T: Serialize + ?Sized>(value: &T) -> Result<String, String> {
+    serde_json::to_string(value).map_err(|e| e.to_string())
 }
 
 pub(crate) fn build_generate_payload(
@@ -338,6 +525,7 @@ pub(crate) fn build_generate_payload(
         stream: req.stream,
         return_hidden_states: req.return_hidden_states,
         log_metrics: req.log_metrics,
+        structured_output: None,
     }
 }
 

@@ -8,7 +8,7 @@ use tracing::debug;
 
 use super::{
     completion_adapter::{
-        completion_to_generate, wrap_generate_response_as_completion,
+        completion_to_generate, without_logprobs, wrap_generate_response_as_completion,
         wrap_streaming_generate_as_completion,
     },
     pipeline::Pipeline,
@@ -19,7 +19,9 @@ use crate::{
     core::{is_retryable_status, RetryExecutor, WorkerRegistry, UNKNOWN_MODEL_ID},
     observability::metrics::{metrics_labels, MeshMetrics},
     protocols::{
-        chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
+        chat::{ChatCompletionRequest, ChatMessage},
+        completion::CompletionRequest,
+        generate::GenerateRequest,
         responses::ResponsesRequest,
     },
     routers::{
@@ -29,7 +31,8 @@ use crate::{
             handlers as responses_handlers,
             retrieve::{cancel_response_impl, get_response_impl},
         },
-        prepare, RouterTrait, SentChatBody,
+        prepare::{self, inference::ParsedInference},
+        RouterTrait, SentChatBody,
     },
 };
 
@@ -51,25 +54,28 @@ impl GrpcRouter {
             return Err("gRPC router requires tool parser factory".to_string());
         }
 
-        let worker_registry = ctx.worker_registry.clone();
-        let pipeline = Pipeline::new_regular(worker_registry.clone(), ctx.policy_registry.clone());
-        let app_context = ctx.clone();
+        let pipeline =
+            Pipeline::new_regular(ctx.worker_registry.clone(), ctx.policy_registry.clone());
+        Ok(Self::with_pipeline(ctx, pipeline))
+    }
 
+    /// The router over `pipeline`; `new` gives it the pipeline over `ctx`'s registries.
+    pub(super) fn with_pipeline(ctx: &Arc<AppContext>, pipeline: Pipeline) -> Self {
         let responses_context = ResponsesContext::new(
             Arc::new(pipeline.clone()),
-            app_context.clone(),
+            ctx.clone(),
             ctx.response_storage.clone(),
             ctx.conversation_storage.clone(),
             ctx.conversation_item_storage.clone(),
         );
 
-        Ok(GrpcRouter {
-            worker_registry,
+        GrpcRouter {
+            worker_registry: ctx.worker_registry.clone(),
             pipeline,
-            app_context,
+            app_context: ctx.clone(),
             responses_context,
             retry_config: ctx.router_config.effective_retry_config(),
-        })
+        }
     }
 
     /// Route a chat, its prompt rendered from its body as `sent` where the
@@ -189,6 +195,68 @@ impl GrpcRouter {
     }
 }
 
+/// Whether `model_id`'s workers are ATOM's (`ModelRendering::atom`); those serve neither
+/// media nor Responses.
+pub(super) fn atom_serves(context: &AppContext, model_id: Option<&str>) -> bool {
+    model_id.is_some_and(|model| context.model_rendering(model).is_some_and(|r| r.atom))
+}
+
+/// Why an ATOM gRPC worker of `model_id` cannot serve the chat `body`, as `sent` where
+/// the caller has it, if it cannot.
+pub(super) fn atom_chat_refusal(
+    context: &AppContext,
+    body: &ChatCompletionRequest,
+    sent: Option<&SentChatBody>,
+    model_id: Option<&str>,
+) -> Option<Response> {
+    if !atom_serves(context, model_id) {
+        return None;
+    }
+    if ParsedInference::chat_carries_media(body) {
+        return Some(media_refused());
+    }
+    if declares_message_tools(body, sent) {
+        return Some(error::bad_request(
+            "unsupported_message_tools",
+            "ATOM gRPC workers are not sent the tools a message declares; route such chats \
+             to ATOM over HTTP",
+        ));
+    }
+    // top_logprobs needs logprobs
+    body.logprobs.then(logprobs_refused)
+}
+
+/// ATOM gRPC workers take token ids alone, so a request's media would be dropped.
+/// Whether a message of the chat declares tools of its own, on any role as `sent`.
+fn declares_message_tools(body: &ChatCompletionRequest, sent: Option<&SentChatBody>) -> bool {
+    let declared = |tools: Option<&serde_json::Value>| {
+        tools
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|t| !t.is_empty())
+    };
+    let sent_messages = sent.and_then(|sent| sent.get("messages")?.as_array());
+    let typed = body.messages.iter().any(|message| {
+        matches!(message, ChatMessage::Developer { tools: Some(tools), .. } if !tools.is_empty())
+    });
+    typed || sent_messages.is_some_and(|messages| messages.iter().any(|m| declared(m.get("tools"))))
+}
+
+pub(super) fn media_refused() -> Response {
+    error::bad_request(
+        "unsupported_media",
+        "ATOM gRPC workers serve no image, video, audio or embedding input",
+    )
+}
+
+/// ATOM gRPC workers return no logprobs yet; /v1/completions keeps its null, as
+/// ATOM's HTTP route answers it.
+pub(super) fn logprobs_refused() -> Response {
+    error::bad_request(
+        "unsupported_logprobs",
+        "ATOM gRPC workers return no logprobs",
+    )
+}
+
 impl std::fmt::Debug for GrpcRouter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let stats = self.worker_registry.stats();
@@ -210,6 +278,14 @@ impl RouterTrait for GrpcRouter {
         body: &GenerateRequest,
         model_id: Option<&str>,
     ) -> Response {
+        if atom_serves(&self.app_context, model_id) {
+            if ParsedInference::generate_carries_media(body) {
+                return media_refused();
+            }
+            if body.return_logprob == Some(true) {
+                return logprobs_refused();
+            }
+        }
         self.route_generate_impl(headers, body, model_id).await
     }
 
@@ -228,6 +304,10 @@ impl RouterTrait for GrpcRouter {
         sent: Option<SentChatBody>,
         model_id: Option<&str>,
     ) -> Response {
+        let refused = atom_chat_refusal(&self.app_context, body, sent.as_ref(), model_id);
+        if let Some(refused) = refused {
+            return refused;
+        }
         self.route_chat_impl(headers, body, model_id, sent).await
     }
 
@@ -237,6 +317,9 @@ impl RouterTrait for GrpcRouter {
         body: &ChatCompletionRequest,
         model_id: Option<&str>,
     ) -> Response {
+        if let Some(refused) = atom_chat_refusal(&self.app_context, body, None, model_id) {
+            return refused;
+        }
         self.route_chat_impl(headers, body, model_id, None).await
     }
 
@@ -247,6 +330,7 @@ impl RouterTrait for GrpcRouter {
         model_id: Option<&str>,
     ) -> Response {
         let synthetic = match completion_to_generate(body) {
+            Ok(g) if atom_serves(&self.app_context, model_id) => without_logprobs(g),
             Ok(g) => g,
             Err(msg) => return error::bad_request("completion_unsupported_field", msg),
         };
@@ -275,6 +359,12 @@ impl RouterTrait for GrpcRouter {
         body: &ResponsesRequest,
         model_id: Option<&str>,
     ) -> Response {
+        if atom_serves(&self.app_context, model_id) {
+            return error::not_implemented(
+                "unsupported_api",
+                "Responses requires an HTTP backend for ATOM workers",
+            );
+        }
         self.route_responses_impl(headers, body, model_id).await
     }
 

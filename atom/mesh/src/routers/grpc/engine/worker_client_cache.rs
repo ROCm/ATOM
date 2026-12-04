@@ -222,6 +222,23 @@ impl ModelInfo {
                 }
             }
         }
+        // ATOM names its own formats; the parsers atomesh reads them with.
+        if let ModelInfo::Atom(info) = self {
+            use crate::routers::grpc::engine::atom::{reasoning_parser, tool_call_parser};
+            let format = info.tool_call_format.as_deref();
+            let end_marker = info.reasoning_end_marker.as_deref();
+            for (key, parser) in [
+                (
+                    "tool_call_parser",
+                    format.and_then(tool_call_parser).map(str::to_string),
+                ),
+                ("reasoning_parser", end_marker.and_then(reasoning_parser)),
+            ] {
+                if let Some(parser) = parser {
+                    labels.insert(key.to_string(), parser);
+                }
+            }
+        }
 
         labels
     }
