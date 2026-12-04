@@ -1062,26 +1062,18 @@ class ModelRunner:
         # read 0 ("no pool yet") rather than trip over a missing attribute.
         self.pool_plan = PoolPlan.empty()
         self.state_runtime = StateRuntime()
-        # Sanity-check: any builder that allocates a per-request cache must
-        # have its model_type listed in `InputOutputProcessor`'s
-        # `per_req_cache_model_types` set; otherwise sequences will be
-        # constructed with `has_per_req_cache=False`, the BlockManager will
-        # never assign them a slot, and the builder will silently read
-        # tensor[-1] on first decode. Catch the misconfiguration up front
-        # rather than producing wrong outputs at inference time. A draft window
-        # kept as state is exempt: `has_per_req_cache` reads the same `draft_window`.
-        from atom.spec_decode.draft_window import draft_window
-
-        if self._state_pool_names() and draft_window(self.config) is None:
-            from atom.model_engine.llm_engine import InputOutputProcessor as _IOProc
+        # Sanity-check: a builder declaring a per-request state pool needs a
+        # config `holds_per_request_state` answers yes for; otherwise sequences
+        # get no slot and the builder silently reads tensor[-1] on first decode.
+        if self._state_pool_names():
+            from atom.model_engine.per_request_state import holds_per_request_state
 
             mt = self.config.hf_config.model_type
-            known = _IOProc._per_req_cache_model_types()
-            assert mt in known, (
+            assert holds_per_request_state(self.config), (
                 f"Attention builder {type(self.attn_metadata_builder).__name__} "
-                f"declares a per-request state pool but model_type={mt!r} is not in "
-                f"InputOutputProcessor.per_req_cache_model_types ({sorted(known)}). "
-                "Add it to the set or sequences will not be assigned slots "
+                f"declares a per-request state pool but model_type={mt!r} holds "
+                "no per-request state (`per_request_state.STATE_MODEL_TYPES` or a "
+                "registered provider); sequences would get no slot "
                 "(silent corruption)."
             )
         if config.enable_tbo:
@@ -2006,26 +1998,15 @@ class ModelRunner:
             specs += self.draft_kv_builder.sub_pool_specs()
         return specs
 
-    def _declare_draft_window_state(self) -> None:
-        """Declare a draft window kept as state on every PP stage (no bytes where
-        the draft is not), before the forward variables are cloned."""
-        from atom.spec_decode.draft_window import draft_window
-        from atom.spec_decode.draft_window_state import DraftWindowStateBuilder
-
-        window = draft_window(self.config)
-        if window is None:
-            return
-        builder = getattr(self, "draft_kv_builder", None)
-        if builder is None:
-            builder = self.draft_kv_builder = DraftWindowStateBuilder(
-                self, None, window
-            )
-        builder.declare_step_buffers(self.forward_vars)
-
     def _bind_draft_state(self) -> None:
-        """Declare a draft window kept as state, then settle which builder holds
-        the per-request state (`state_builder`): every builder exists by now."""
-        self._declare_draft_window_state()
+        """Settle which builder holds the per-request state (`state_builder`):
+        every builder exists by now. A draft's state builder declares its step
+        buffers first, before the forward variables are cloned."""
+        from atom.spec_decode.draft_kv import stage_draft_state_builder
+
+        builder = stage_draft_state_builder(self)
+        if builder is not None:
+            builder.declare_step_buffers(self.forward_vars)
         self.attn_metadata_builder.state_owner = self._draft_state_owner()
 
     def _draft_state_owner(self):

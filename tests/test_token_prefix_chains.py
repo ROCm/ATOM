@@ -38,7 +38,6 @@ def processor(block_size):
     config = SimpleNamespace(
         hf_config=SimpleNamespace(model_type="llama"),
         speculative_config=None,
-        dspark=SimpleNamespace(draft_window_state=False),
         enable_prefix_caching=True,
         decode_context_parallel_size=1,
     )

@@ -663,8 +663,6 @@ def scheduler_connector(
     monkeypatch.setattr(mc, "get_open_port", lambda: 6400)
     return mc.MooncakeConnectorScheduler(
         SimpleNamespace(
-            dspark=SimpleNamespace(draft_window_state=False),
-            speculative_config=None,
             kv_transfer_config={
                 "kv_role": "kv_producer" if is_producer else "kv_consumer",
                 "enable_chunked_transfer": True,
@@ -2507,8 +2505,6 @@ def test_a_preempted_producer_request_rejected_on_readmission_hands_nothing_off(
     monkeypatch.setattr(mc, "get_open_port", lambda: 6400)
     producer = sched.kv_connector = mc.MooncakeConnectorScheduler(
         SimpleNamespace(
-            dspark=SimpleNamespace(draft_window_state=False),
-            speculative_config=None,
             kv_transfer_config={"kv_role": "kv_producer"},
             tensor_parallel_size=1,
             pipeline_parallel_size=1,

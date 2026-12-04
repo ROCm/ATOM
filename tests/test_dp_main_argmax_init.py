@@ -143,7 +143,6 @@ def _processor(le, monkeypatch, mode):
     )
     config = SimpleNamespace(
         speculative_config=None,
-        dspark=SimpleNamespace(draft_window_state=False),
         hf_config=SimpleNamespace(model_type="deepseek_v3"),
         enable_prefix_caching=False,
     )

@@ -540,8 +540,6 @@ def test_mooncake_control_address_is_independent_of_rdma_device(
         kv_cache_block_size=16,
         decode_context_parallel_size=1,
         dcp_config=SimpleNamespace(interleave_size=1),
-        speculative_config=None,
-        dspark=SimpleNamespace(draft_window_state=False),
         kv_transfer_config={
             "kv_role": role,
             "protocol": protocol,
@@ -650,8 +648,6 @@ def _one_row_staging_consumer(monkeypatch, send):
             kv_cache_block_size=16,
             decode_context_parallel_size=1,
             dcp_config=SimpleNamespace(interleave_size=1),
-            speculative_config=None,
-            dspark=SimpleNamespace(draft_window_state=False),
             kv_transfer_config={"kv_role": "kv_consumer", "protocol": "rdma"},
         )
     )
@@ -890,8 +886,7 @@ def _queue_only_consumer():
     conn._has_slot_regions = False
     conn._slot_region_tp_segments = None
     conn._slot_region_tp_replicated = None
-    conn._draft_window_state = False
-    conn._windowed_draft = False
+    conn._state_transfer = None
     conn.tp_size = 1
     conn._staging_slots = mc.SlotPool()
     return mc, conn
@@ -1065,27 +1060,22 @@ def test_nothing_is_posted_after_close_returns(monkeypatch):
     assert result == {"more": False}
 
 
-@pytest.mark.parametrize("consumer_ring", [True, False], ids=["ring", "pages"])
-def test_consumer_refuses_a_producer_keeping_the_draft_window_otherwise(
-    monkeypatch, consumer_ring
-):
-    """`draft_window_state` set on one side only leaves the draft a ring there
-    and its pages on the other: refused on first contact, before any write
-    request goes out."""
+RING = "copy:dspark-window-v1:w4096r33"
+
+
+def test_consumer_refuses_a_producer_transferring_state_another_way(monkeypatch):
+    """A decode keeping per-request state one way facing a prefill keeping it
+    another (a draft's window as a ring on one side only): refused on first
+    contact, before any write request goes out."""
     mc, conn = _queue_only_consumer()
     conn.__dict__.update(
-        _windowed_draft=True,
-        _draft_window_state=consumer_ring,
-        _has_slot_regions=consumer_ring,
-        _slot_regions=[(0, 4096)] if consumer_ring else [],
+        _has_slot_regions=True,
+        _slot_regions=[(0, 4096)],
+        _state_transfer=RING,
         _decoder=mc.msgspec.msgpack.Decoder(mc.MooncakeAgentMetadata),
     )
     producer = mc.MooncakeAgentMetadata(
-        engine_id="p",
-        rpc_port=1,
-        has_slot_regions=not consumer_ring,
-        slot_bps=None if consumer_ring else [4096],
-        draft_window_state=not consumer_ring,
+        engine_id="p", rpc_port=1, state_transfer="none:None"
     )
     sock = MagicMock()
     sock.poll.return_value = 1
@@ -1098,14 +1088,21 @@ def test_consumer_refuses_a_producer_keeping_the_draft_window_otherwise(
     conn._enqueue_write_requests([("tcp://p:1", [b"r0"])])
     assert not conn._post_queued_write_requests()
     assert sent == []
-    theirs = "in pages" if consumer_ring else "as a ring"
-    assert f"keeps the draft's window {theirs}" in str(conn._write_request_error)
+    assert "transfers per-request state as none:None" in str(conn._write_request_error)
 
 
-@pytest.mark.parametrize("slots", [True, False], ids=["with-draft", "without"])
-def test_a_producer_says_how_it_keeps_the_draft_window(slots):
-    """Both metadata branches carry it: a stage holding the draft's ring
-    publishes slot regions, a stage without the draft does not."""
+def test_a_consumer_holding_no_state_asks_no_producer():
+    """Without slot regions a consumer fetches no producer metadata, as on main."""
+    _mc, conn = _queue_only_consumer()
+    conn.zmq_context = MagicMock()
+    conn._verify_producer("tcp://p:1")
+    conn.zmq_context.socket.assert_not_called()
+
+
+@pytest.mark.parametrize("slots", [True, False], ids=["with-slots", "without"])
+def test_a_producer_publishes_its_state_transfer(slots):
+    """Both metadata branches carry it: a stage holding a state slot publishes
+    slot regions, a stage without one does not."""
     _mc, conn = _queue_only_consumer()
     conn.__dict__.update(
         engine_id="p",
@@ -1116,37 +1113,10 @@ def test_a_producer_says_how_it_keeps_the_draft_window(slots):
         _has_slot_regions=slots,
         _block_regions=[(0, 64)],
         _slot_regions=[(1024, 4096)],
-        _draft_window_state=True,
+        _state_transfer=RING,
     )
     meta = conn._make_local_metadata(0)
-    assert meta.has_slot_regions == slots and meta.draft_window_state
-
-
-def _windowed_config(on, arch="DSparkMiniMaxDraftModel"):
-    draft = SimpleNamespace(architectures=[arch], sliding_window=4096)
-    spec = SimpleNamespace(draft_model_hf_config=draft, num_speculative_tokens=7)
-    return SimpleNamespace(
-        speculative_config=spec,
-        kv_cache_block_size=128,
-        dspark=SimpleNamespace(draft_window_state=on),
-    )
-
-
-@pytest.mark.parametrize(
-    "config,flags",
-    [
-        (_windowed_config(True), (True, True)),
-        (_windowed_config(False), (False, True)),
-        (_windowed_config(True, arch="K3DSparkModel"), (False, False)),
-    ],
-    ids=["ring", "pages", "no-window"],
-)
-def test_a_connector_says_what_its_config_keeps(config, flags):
-    """What `_verify_producer` compares comes from the config each side runs."""
-    mc = pytest.importorskip(
-        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
-    )
-    assert mc.draft_window_flags(config) == flags
+    assert meta.has_slot_regions == slots and meta.state_transfer == RING
 
 
 def test_consumer_refuses_a_producer_with_other_slot_sizes(monkeypatch):

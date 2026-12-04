@@ -419,13 +419,12 @@ _EMPTY_IMAGE_BACKENDS = frozenset({"mooncake_store"})
 
 def tier_keeps_state(backend: str | None, layout: str, config) -> bool:
     """Whether `backend`'s state tier keeps `config`'s per-request state under
-    `layout`; M3 has some only with a draft window kept as state."""
-    if layout == "m3":
-        from atom.spec_decode.draft_window import draft_window
+    `layout`: a listed layout, for a config that holds such state."""
+    from atom.model_engine.per_request_state import holds_per_request_state
 
-        if draft_window(config) is None:
-            return False
-    return layout in STATE_TIER_LAYOUTS.get(backend, ())
+    return layout in STATE_TIER_LAYOUTS.get(backend, ()) and holds_per_request_state(
+        config
+    )
 
 
 #: Of those, the layouts that keep the tier under PP. K3's and M3's draft

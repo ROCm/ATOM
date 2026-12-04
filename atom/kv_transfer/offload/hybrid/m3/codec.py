@@ -10,3 +10,5 @@ same: existing Store objects outlive the servers that wrote them.
 """
 
 M3_CODEC_ID = "m3-page-regions"
+#: With a draft window kept as per-request state the draft's PAGE regions leave.
+M3_STATE_CODEC_ID = "m3-page-regions-draft-state"

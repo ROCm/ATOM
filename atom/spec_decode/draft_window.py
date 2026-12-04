@@ -87,7 +87,7 @@ def windowed_draft(config: Any) -> DraftWindow | None:
     if is_plugin_mode() or spec is None:
         return None
     # The draft's architecture is the gate: every one in the table is DSpark.
-    draft = getattr(spec, "draft_model_hf_config", None)
+    draft = spec.draft_model_hf_config
     architectures = getattr(draft, "architectures", None) or ()
     page = _WINDOW_READ_PAGES.get(architectures[0] if architectures else None)
     window = int(getattr(draft, "sliding_window", None) or 0)
@@ -106,9 +106,10 @@ def draft_window(config: Any) -> DraftWindow | None:
     per-request state; None where the draft keeps its pages. Config only, so the
     API process can ask before any runner exists; `draft_window_refusal` turned
     away at startup what cannot keep it."""
-    if not config.dspark.draft_window_state:
+    window = windowed_draft(config)
+    if window is None or not config.dspark.draft_window_state:
         return None
-    return windowed_draft(config)
+    return window
 
 
 def draft_window_refusal(config: Any) -> str | None:
@@ -131,6 +132,16 @@ def draft_window_refusal(config: Any) -> str | None:
         return (
             "ATOM_PD_MINIMAX_LANDING stages PAGE units only and does not move "
             "the ring; unset it (and ATOM_PD_SEND_PROCESS)"
+        )
+    heads = config.speculative_config.draft_model_hf_config.num_key_value_heads
+    transfers = any(
+        not KVConnectorFactory.is_offload_backend(name)
+        for name, _ in KVConnectorFactory.leaf_connectors(config) or ()
+    )
+    if transfers and config.tensor_parallel_size > heads:
+        return (
+            f"TP {config.tensor_parallel_size} replicates the draft's {heads} KV "
+            "heads, which the ring's P/D slot transfer does not describe"
         )
     return None
 

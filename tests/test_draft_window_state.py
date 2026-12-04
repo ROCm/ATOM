@@ -655,11 +655,14 @@ def test_checkpoint_addresses_are_each_units_regions_by_address(
 
 def _config(arch="DSparkMiniMaxDraftModel", window=4096, *, on=True):
     """An M3.1 TP1 config with a DSpark draft; ``on``: `draft_window_state`."""
-    draft = SimpleNamespace(architectures=[arch], sliding_window=window)
+    draft = SimpleNamespace(
+        architectures=[arch], sliding_window=window, num_key_value_heads=4
+    )
     spec = SimpleNamespace(draft_model_hf_config=draft, num_speculative_tokens=7)
     return SimpleNamespace(
         speculative_config=spec,
         kv_cache_block_size=128,
+        tensor_parallel_size=1,
         dspark=SimpleNamespace(draft_window_state=on),
         enable_rapidserve=False,
         kv_transfer_config={},
@@ -734,6 +737,24 @@ def test_the_minimax_landing_is_refused(monkeypatch):
     """The head-cut staging and landing move PAGE units only."""
     monkeypatch.setenv("ATOM_PD_MINIMAX_LANDING", "1")
     assert "ATOM_PD_MINIMAX_LANDING" in dw.draft_window_refusal(_transferring(PRODUCER))
+
+
+@pytest.mark.parametrize(
+    "kv_transfer_config,tp,refused",
+    [(PRODUCER, 8, True), (PRODUCER, 4, False), ({}, 8, False), (STORE, 8, False)],
+    ids=["pd-tp8", "pd-tp4", "agg-tp8", "store-tp8"],
+)
+def test_a_pd_tp_wider_than_the_drafts_kv_heads_is_refused(
+    kv_transfer_config, tp, refused
+):
+    """TP8 over 4 draft KV heads replicates them; the ring's slot transfer cuts
+    heads only, so a P/D role refuses it, agg and the Store do not."""
+    config = _transferring(kv_transfer_config)
+    config.tensor_parallel_size = tp
+    refusal = dw.draft_window_refusal(config)
+    assert (
+        refusal is not None and "replicates the draft's 4 KV heads" in refusal
+    ) == refused
 
 
 def test_the_config_refuses_a_window_it_cannot_keep_at_startup():

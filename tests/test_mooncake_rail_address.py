@@ -80,8 +80,6 @@ def _build_producer(monkeypatch, primary_device, netdev_ip, cuda_device=0):
         kv_cache_block_size=16,
         decode_context_parallel_size=1,
         dcp_config=SimpleNamespace(interleave_size=1),
-        dspark=SimpleNamespace(draft_window_state=False),
-        speculative_config=None,
         kv_transfer_config={
             "kv_role": "kv_producer",
             "protocol": "rdma",

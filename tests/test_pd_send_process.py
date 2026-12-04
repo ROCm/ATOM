@@ -88,8 +88,6 @@ def minimax_config(
         parallel_config=SimpleNamespace(pipeline_parallel_rank=pp_rank),
         kv_cache_block_size=block_size,
         dcp_config=SimpleNamespace(interleave_size=1),
-        dspark=SimpleNamespace(draft_window_state=False),
-        speculative_config=None,
         kv_transfer_config={
             "kv_connector": "mooncake",
             "kv_role": role,
@@ -163,6 +161,7 @@ def created_state(h, monkeypatch):
     for key in REGISTERED:
         setattr(stage, key, getattr(h.c, key))
     stage._side_channel_port = free_port()
+    stage._state_transfer = "none:None"
     specs = []
     monkeypatch.setattr(sp, "export_views", lambda views: (b"", []))
     monkeypatch.setattr(sp, "StageLink", specs.append)

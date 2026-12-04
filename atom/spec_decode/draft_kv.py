@@ -167,6 +167,25 @@ def draft_kv_builder(model_runner, draft_hf, model):
     )
 
 
+def stage_draft_state_builder(model_runner):
+    """The builder holding the draft's per-request state on this stage, None
+    where the draft keeps none; a PP stage without the draft declares the same
+    state with no pool."""
+    from atom.spec_decode.draft_window import draft_window
+
+    window = draft_window(model_runner.config)
+    if window is None:
+        return None
+    builder = getattr(model_runner, "draft_kv_builder", None)
+    if builder is None:
+        from atom.spec_decode.draft_window_state import DraftWindowStateBuilder
+
+        builder = model_runner.draft_kv_builder = DraftWindowStateBuilder(
+            model_runner, None, window
+        )
+    return builder
+
+
 class DraftKvBuilder(PoolRowsMixin):
     """A draft model's own KV pool, riding the target model's block ids.
 

@@ -111,6 +111,7 @@ from atom.kv_transfer.disaggregation.types import (
     produced_no_handoff,
 )
 from atom.model_engine.sequence import Sequence, SequenceStatus
+from atom.model_engine.state_runtime import StateTransfer
 from atom.models.utils import get_pp_indices
 from atom.utils import envs, get_open_port, make_zmq_path, mooncake_hca, zmq_socket_ctx
 from atom.utils.network import get_ip
@@ -380,8 +381,8 @@ class MooncakeAgentMetadata(
     num_slots: int = 0
     # None from a producer that predates the field: read as an equal TP.
     tp_size: int | None = None
-    # The draft keeps its window as a ring (`draft_window`), not in pages.
-    draft_window_state: bool = False
+    # How the builder holding per-request state transfers it ("kind:layout").
+    state_transfer: str | None = None
 
 
 def producer_slot_bps(
@@ -1345,13 +1346,6 @@ class _SendTransfer(threading.local):
     posted = True
 
 
-def draft_window_flags(config: Config) -> tuple[bool, bool]:
-    """(keeps its draft's window as a ring, its draft reads a window)."""
-    from atom.spec_decode.draft_window import draft_window, windowed_draft
-
-    return draft_window(config) is not None, windowed_draft(config) is not None
-
-
 class MooncakeConnector(KVConnectorBase):
     """Worker-side KV cache connector using Mooncake push-mode RDMA.
 
@@ -1366,13 +1360,8 @@ class MooncakeConnector(KVConnectorBase):
     # ``__init__`` aborted before the matched-rail block; both must fall back to
     # the single shared ``transfer_engine`` instead of raising AttributeError.
     _rail_pool: RailEnginePool | None = None
-    # Set by ``__init__``; class defaults for ``object.__new__`` instances, as above.
-    _draft_window_state: bool = False
-    _windowed_draft: bool = False
 
     def __init__(self, config: Config) -> None:
-        # How this side keeps a sliding-window draft: a pair must agree.
-        self._draft_window_state, self._windowed_draft = draft_window_flags(config)
         self.tp_rank = get_tp_group().rank_in_group
         self.dp_rank = get_dp_group().rank_in_group
         self.tp_size = get_tp_group().world_size
@@ -1821,6 +1810,13 @@ class MooncakeConnector(KVConnectorBase):
         tt: KVTransferTensors = transfer_tensors
 
         self._has_slot_regions = bool(tt.slot_regions or tt.staging_region is not None)
+        # None where no builder holds per-request state (`KVTransferTensors`).
+        transfer = (
+            StateTransfer.none()
+            if tt.state_backend is None
+            else tt.state_backend.state_transfer()
+        )
+        self._state_transfer = f"{transfer.kind}:{transfer.paged_layout_id}"
         if not self._has_slot_regions and any(
             c.per_request_state for c in kv_caches.values()
         ):
@@ -2140,7 +2136,7 @@ class MooncakeConnector(KVConnectorBase):
                 slot_bps=[bps for _, bps in self._slot_regions],
                 num_slots=num_slots,
                 tp_size=self.tp_size,
-                draft_window_state=self._draft_window_state,
+                state_transfer=self._state_transfer,
             )
         return MooncakeAgentMetadata(
             engine_id=self.engine_id,
@@ -2148,7 +2144,7 @@ class MooncakeConnector(KVConnectorBase):
             kv_caches_base_addr=self.kv_caches_base_addr,
             num_blocks=self.num_blocks,
             block_len=self.block_len,
-            draft_window_state=self._draft_window_state,
+            state_transfer=self._state_transfer,
         )
 
     def _build_landing(self) -> LandingReceiver | None:
@@ -2764,7 +2760,7 @@ class MooncakeConnector(KVConnectorBase):
 
     def _verify_producer(self, addr: str) -> None:
         """Refuse a producer whose state slot is not the size of ours, or that
-        keeps the draft's window another way (`draft_window_state`), once, on
+        transfers per-request state another way (`state_transfer`), once, on
         first contact.
 
         Both sizes are fixed at startup (DeepSeek-V4.1's follows the DSpark
@@ -2773,7 +2769,7 @@ class MooncakeConnector(KVConnectorBase):
         after its pages already moved. The producer re-checks per transfer
         for layouts this cannot map (pipeline-parallel producer stages).
         """
-        if not (self._has_slot_regions or self._windowed_draft):
+        if not self._has_slot_regions:
             return
         sock = self.zmq_context.socket(zmq.DEALER)
         try:
@@ -2783,8 +2779,7 @@ class MooncakeConnector(KVConnectorBase):
             if not sock.poll(PD_META_TIMEOUT_MS):
                 logger.warning(
                     "[CONSUMER] producer at %s did not send its metadata in "
-                    "%d ms; skipping the draft-window check and leaving the "
-                    "slot-size check to the producer",
+                    "%d ms; leaving the slot-size check to the producer",
                     addr,
                     PD_META_TIMEOUT_MS,
                 )
@@ -2792,15 +2787,12 @@ class MooncakeConnector(KVConnectorBase):
             meta = self._decoder.decode(sock.recv_multipart()[-1])
         finally:
             sock.close()
-        if meta.draft_window_state != self._draft_window_state:
+        if meta.state_transfer != self._state_transfer:
             raise RuntimeError(
-                f"Mooncake producer at {addr} keeps the draft's window "
-                f"{'as a ring' if meta.draft_window_state else 'in pages'}, this "
-                f"consumer {'as a ring' if self._draft_window_state else 'in pages'}: "
-                "set --dspark-config draft_window_state alike on both sides"
+                f"Mooncake producer at {addr} transfers per-request state as "
+                f"{meta.state_transfer}, this consumer as {self._state_transfer}; "
+                "prefill and decode must run the same model and spec config"
             )
-        if not self._has_slot_regions:
-            return
         mine = [bps for _, bps in self._slot_regions]
         theirs = list(meta.slot_bps or [])
         segments = self._slot_region_tp_segments or [None] * len(mine)
