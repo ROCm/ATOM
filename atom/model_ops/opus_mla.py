@@ -154,12 +154,13 @@ class OpusMla:
         """Whether a decode bucket of ``bs`` running requests of up to
         ``max_q_len`` query tokens runs the kernel. Graph capture and every
         step ask this, so a replayed graph always finds a plan for the kernel
-        it recorded."""
+        it recorded. MTP decode only: aiter also takes one token a request at
+        wide head counts, a decode ATOM keeps on ``mla_decode_fwd``."""
         least = min_batch(self.num_heads, max_q_len, self.cp_world_size)
         return (
             least is not None
             and least <= bs <= self.decoder.max_batch
-            and max_q_len <= self.max_q_len
+            and 2 <= max_q_len <= self.max_q_len
         )
 
     def check_kv(self, kv: torch.Tensor) -> bool:

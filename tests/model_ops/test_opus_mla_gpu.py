@@ -339,8 +339,10 @@ def _check_dcp1(o, ref_o):
 @pytest.mark.parametrize(
     "heads,q_len", DCP1_SHAPES, ids=[f"h{h}-q{q}" for h, q in DCP1_SHAPES]
 )
-@pytest.mark.parametrize("bs", [4, 11, 32])
+@pytest.mark.parametrize("bs", ["smallest", 11, 32])
 def test_dcp1_matches_default_decode_and_reference(bs, heads, q_len):
+    if bs == "smallest":
+        bs = mla_flat.min_batch(heads, q_len)
     ctxs = _contexts(bs, seed=bs * 10 + q_len + heads)
     step = _Step(bs, q_len, _local_tokens(ctxs, 1, 0), heads=heads, world=1, rank=0)
     step.fill(ctxs, seed=bs + q_len + heads)

@@ -156,6 +156,8 @@ def test_buckets_under_round_robin_cp(fake_decoder):
     opus = _opus(max_bs=128, max_q_len=6)
     assert [bs for bs in (0, 1, 2, 128, 129) if opus.takes(bs, 6)] == [1, 2, 128]
     assert opus.takes(32, 2)
+    # aiter takes one token a request from batch 8 at 96 heads; ATOM keeps
+    # the kernel to MTP decode
     assert not opus.takes(32, 1)
     # a query longer than the decoder was sized for
     assert not opus.takes(32, 7)
