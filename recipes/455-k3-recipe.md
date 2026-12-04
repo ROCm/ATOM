@@ -143,8 +143,9 @@ GSM8K 5-shot through the router: 0.966–0.968.
   - `tuned_table_diff.py <aiter repo> <old aiter> <new aiter> --model kimik3` and
     `kernel_ab.sh <old image> <new image> kimik3`, from the 455-CI tools (`recipes/455-CI/tools` on the `455-CI`
     branch, ROCm/ATOM#4129): K3's tuned rows removed or changed, and K3's a8w8 / BF16 GEMMs on both images on one GPU.
-  - `recipes/455-k3/stream_order_check.py` on one D trace: the router and the routed chain on the main stream, the
-    shared experts on a side stream.
+- **When D's decode slows down and a D profiler trace is at hand** (none is captured for this):
+  `recipes/455-k3/stream_order_check.py` on it checks that the router and the routed chain stay on the main stream and
+  the shared experts on a side stream.
 
 ## Host preparation (all four trays)
 

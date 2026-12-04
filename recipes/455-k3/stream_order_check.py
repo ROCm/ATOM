@@ -3,7 +3,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """stream_order_check.py <D trace .pt.trace.json.gz> [...]
 
-Per-image stream-order check for Kimi-K3 D (LLM-Booster #877), per MoE layer of every decode step:
+Stream-order check for Kimi-K3 D on a profiler trace already at hand (LLM-Booster #877), per MoE layer of every
+decode step:
   - the router GEMM runs on the main stream;
   - the routed chain (latent down, top-k, plan / dispatch, expert GEMMs, combine) stays on the main stream;
   - the shared-expert branch runs on a side stream, one per MoE layer;
