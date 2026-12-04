@@ -446,7 +446,7 @@ def test_the_mono_checker_feeds_and_reduces_the_original_layer_once(
 # -- decode-size steps on aiter's decode MoE chain ------------------------------
 
 
-def _small_moe(world, calls, tapped=False):
+def _small_moe(world, calls, tapped=False, pre_hooked=False):
     """A TP MegaMoE block paired with the next layer, its decode chain and
     its kernel replaced by stand-ins (x5 and x3)."""
 
@@ -459,7 +459,11 @@ def _small_moe(world, calls, tapped=False):
     if tapped:
         layer.register_forward_hook(lambda *args: None)
     moe.tp_small = {"router_weight": torch.ones(1)}
-    moe.tp_small_layers = (layer, SimpleNamespace(input_layernorm=_Norm()))
+    nxt = nn.Identity()
+    nxt.input_layernorm = _Norm()
+    if pre_hooked:
+        nxt.register_forward_pre_hook(lambda *args: None)
+    moe.tp_small_layers = (layer, nxt)
     moe._tp_small_forward = lambda hidden: hidden * 5
     return moe
 
@@ -482,15 +486,16 @@ def test_only_a_decode_size_step_runs_the_decode_chain(m3, world, rows, small):
     assert world.log == []
 
 
-@pytest.mark.parametrize("why", ["tapped", "tbo", "unpaired", "no chain"])
+@pytest.mark.parametrize("why", ["tapped", "pre-hook", "tbo", "unpaired", "no chain"])
 def test_a_decode_size_step_stays_on_the_kernel_where_partial_is_unsafe(
     m3, world, monkeypatch, why
 ):
-    """A DSpark-tapped layer (the tap reads the output as all-reduced), a TBO
+    """A DSpark-tapped layer or a pre-hook on the next layer (either reads
+    the output as all-reduced), a TBO
     micro-batch, a block no next layer was paired with, an aiter without the
     chain: MegaMoE as on every other step."""
     calls = []
-    moe = _small_moe(world, calls, tapped=why == "tapped")
+    moe = _small_moe(world, calls, tapped=why == "tapped", pre_hooked=why == "pre-hook")
     if why == "tbo":
         monkeypatch.setattr(m3.ubatching, "tbo_active", lambda: True)
     if why == "unpaired":
@@ -596,6 +601,7 @@ def test_the_load_probe_keeps_the_chain_only_where_aiter_serves_it(m3, world, ch
 
     moe = _small_moe(world, [])
     moe.tp_small = {"router_weight": torch.ones(2, 8)}
+    moe.register_buffer("tp_small_router_weight", moe.tp_small["router_weight"])
     moe._tp_small_chain = {
         "serves": serves,
         "declines": lambda hidden: None,
@@ -608,6 +614,7 @@ def test_the_load_probe_keeps_the_chain_only_where_aiter_serves_it(m3, world, ch
     else:
         assert moe.tp_small is None
         assert not moe.tp_small_rows(64)
+        assert not hasattr(moe, "tp_small_router_weight")  # the buffers are freed
 
 
 def test_the_chain_is_off_by_its_switch(m3, world, monkeypatch):
@@ -617,3 +624,40 @@ def test_the_chain_is_off_by_its_switch(m3, world, monkeypatch):
     moe = _moe(world.real_moe, None)
     moe.e_score_correction_bias = torch.zeros(2)
     assert moe._tp_small_weights(None, None) is None
+
+    # ... and a weight-cache hit that restored another process's buffers
+    # (no `process_weights_after_loading` there) drops them at `post_load`.
+    moe = _small_moe(world, [])
+    moe.tp_small = {"router_weight": torch.ones(2, 8)}
+    moe.register_buffer("tp_small_router_weight", moe.tp_small["router_weight"])
+    moe._tp_small_chain = lambda hidden: hidden
+    moe.post_load()
+    assert moe.tp_small is None and not hasattr(moe, "tp_small_router_weight")
+
+
+def test_an_unpaired_block_builds_no_chain_buffers(m3, world):
+    """No next layer takes a TP-partial output (the last layer's block, a
+    quantizing input norm): nothing is built for a chain no step would run."""
+    moe = _moe(world.real_moe, None)
+    moe.e_score_correction_bias = torch.zeros(2)
+    assert moe.tp_small_layers is None
+    assert moe._tp_small_weights(None, None) is None
+
+
+def test_a_graph_buckets_pad_rows_reach_the_chain_as_zeros(m3, world, monkeypatch):
+    """The step's real row count (`pass_scheduled_tokens_gpu`) is below the
+    bucket's rows: the chain, which takes no row count, sees zeros past it."""
+    from atom.utils import forward_context
+
+    monkeypatch.setattr(
+        forward_context, "pass_scheduled_tokens_gpu", lambda rows: torch.tensor(5)
+    )
+    seen = []
+    moe = _moe(world.real_moe, None)
+    moe._tp_small_chain = lambda hidden: seen.append(hidden) or hidden
+    hidden = torch.full((8, 4), 3.0)
+    out = moe._tp_small_forward(hidden)
+    torch.testing.assert_close(out[:5], hidden[:5])
+    assert out[5:].abs().sum() == 0
+    assert seen[0] is out
+    torch.testing.assert_close(hidden, torch.full((8, 4), 3.0))  # input untouched

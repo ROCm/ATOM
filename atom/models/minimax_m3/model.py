@@ -495,7 +495,13 @@ class MiniMaxM3MoE(nn.Module):
         row-major E8M0 scales) and the router's fp32 weight and bias. None:
         switched off, or this aiter has no chain."""
         bias = getattr(self, "e_score_correction_bias", None)
-        if not envs.ATOM_M3_TP_SMALL_MOE or bias is None:
+        # (Unpaired -- the last layer's block, or before a quantizing input
+        # norm -- no step would use them: no buffers.)
+        if (
+            not envs.ATOM_M3_TP_SMALL_MOE
+            or bias is None
+            or self.tp_small_layers is None
+        ):
             return None
         try:
             from aiter.fused_moe import moe_route_quant  # noqa: F401
@@ -543,14 +549,18 @@ class MiniMaxM3MoE(nn.Module):
         the MegaMoE kernel, its output then TP-partial: the chain's row window,
         where the next layer's input norm all-reduces this block's output
         (`tp_small_layers`), outside TBO (the two micro-batches would share
-        the chain's buffers) and not on a layer a DSpark drafter taps (the tap
-        reads this block's output as all-reduced). A pure function of the step,
+        the chain's buffers) and not where a hook reads this block's output as
+        all-reduced (a DSpark tap on this layer, a pre-hook on the next). A pure function of the step,
         so `tp_mega_forward` and `tp_mega_next_norm` agree without any state."""
         if self.tp_small is None or self.tp_small_layers is None:
             return False
         if not TP_SMALL_ROWS[0] <= rows <= TP_SMALL_ROWS[1]:
             return False
-        return not ubatching.tbo_active() and not self.tp_small_layers[0]._forward_hooks
+        # (A hook on this layer's output, or a pre-hook on the next layer's
+        # input, reads the block's output as all-reduced -- as `sp_prefill`.)
+        layer, nxt = self.tp_small_layers
+        hooked = layer._forward_hooks or nxt._forward_pre_hooks
+        return not ubatching.tbo_active() and not hooked
 
     def _tp_small_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """The block's TP-partial output of a decode-size step: aiter's decode
@@ -627,6 +637,11 @@ class MiniMaxM3MoE(nn.Module):
         step, as without the chain."""
         if self.tp_small is None:
             return
+        if not envs.ATOM_M3_TP_SMALL_MOE or self.tp_small_layers is None:
+            # (decided afresh on every load: a weight-cache hit restores the
+            # exporting process's buffers, whatever this process's switch says)
+            self._drop_tp_small()
+            return
         weight = self.tp_small["router_weight"]
         why = None
         try:
@@ -640,10 +655,16 @@ class MiniMaxM3MoE(nn.Module):
         except NotImplementedError as error:
             why = str(error)
         if why is not None:
-            self.tp_small = None
+            self._drop_tp_small()
             logger.warning(
                 "%s: decode-size steps stay on MegaMoE (%s)", self.layer_name, why
             )
+
+    def _drop_tp_small(self) -> None:
+        """MegaMoE on every step from here on: the chain's buffers are freed."""
+        for name in self.tp_small or ():
+            delattr(self, f"tp_small_{name}")
+        self.tp_small = None
 
     def tp_mega_next_norm(
         self, hidden_states: torch.Tensor, residual: torch.Tensor
