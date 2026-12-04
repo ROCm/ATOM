@@ -308,6 +308,7 @@ class TPMegaMoE(SPMegaMoE):
         super().__init__(runtime, layer, num_layers, group)
         # The SP prefill backend (`SPPrefillMegaMoE`), when SP prefill runs.
         self.sp: SPPrefillMegaMoE | None = None
+        self._tbo_seen = False
         tp = runtime.cfg.world_size
         self.max_rows = runtime.max_local_tokens * tp
         self.tp = tp
@@ -438,8 +439,12 @@ class TPMegaMoE(SPMegaMoE):
                 f"ATOM_TOKEN_GRAPH_SIZES, x the speculative tokens per request) "
                 f"below {self.bigm_rows} rows"
             )
-        from atom.utils.tbo.ubatching import tbo_exclusive
+        from atom.utils.tbo.ubatching import tbo_active, tbo_exclusive
 
+        if not self._tbo_seen and tbo_active():
+            self._tbo_seen = True
+            if self.runtime.cfg.rank == 0:
+                logger.info("%s: first TBO step (exclusive), %d rows", self.name, rows)
         self.runtime.set_weights(**_weights(layer, shared))
         out = torch.empty_like(hidden_states)
         if rows % self.tp == 0 or self._big(rows):
@@ -514,9 +519,27 @@ class SPPrefillMegaMoE(SPMegaMoE):
         self._route_scratch = TPMegaMoE._new_route_pair(
             layer, self.max_rows, layer.top_k, layer.w13_weight.device
         )
+        self._seen: set[bool] = set()
 
     def runs(self, rows):
         return True
+
+    def before_step(self, rows):
+        """Once per SP step (each TBO micro-batch's): the launch count, the
+        timeout check; rank 0 logs the first step outside and under TBO."""
+        from atom.utils.tbo.ubatching import tbo_active
+
+        tbo = tbo_active()
+        if tbo not in self._seen:
+            self._seen.add(tbo)
+            if self.runtime.cfg.rank == 0:
+                logger.info(
+                    "%s: first %s step, %d local rows",
+                    self.name,
+                    "TBO (exclusive)" if tbo else "SP",
+                    rows,
+                )
+        super().before_step(rows)
 
     def forward(self, layer, hidden_states, router_logits, shared, real_rows):
         """This rank's ``hidden_states`` rows of an SP step through the MoE
