@@ -2744,7 +2744,7 @@ class ModelRunner:
             # place the builder and the connector are both in scope.
             transfer_tensors.state_backend = self.state_builder
         if hasattr(self, "draft_kv_builder") and transfer_tensors is not None:
-            transfer_tensors.merge_pages(
+            transfer_tensors.merge_pages_and_slot_regions(
                 self.draft_kv_builder.get_kv_transfer_tensors()
             )
         if transfer_tensors is not None:
