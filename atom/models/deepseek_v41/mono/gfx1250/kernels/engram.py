@@ -68,7 +68,7 @@ KCH = 3072             # K bytes of A staged in LDS at a time (2 chunks)
 SPC = KCH // 128       # K128 steps a chunk
 RS = KCH + 16          # padded LDS row of the A chunk (bank spread)
 # (engtp) the kv sharded by TP rank: rank k computes the hidden columns [k * 1280, (k + 1) * 1280) of every branch
-# (ETL = 80 N tiles a branch, ENT = 400 a rank: CTAs 0..49 x 8 waves) and pushes them to the 3 peers' receive regions as
+# (ETL = HID / 16 / TP N tiles a branch, ENT = 5 ETL a rank: TP4 80 / 400, TP8 40 / 200) and pushes them to the TP - 1 peers' receive regions as
 # self-tagged LL words {rows 2p, 2p+1 | tag | rows 2p+2, 2p+3 | tag} (bf16, the same values it stores to its own engkv)
 ETL = HD5 // 16 // D.TP
 ENT = 5 * ETL
@@ -220,6 +220,15 @@ RSF = EK + 16          # padded LDS row of the whole A (bank spread)
 BRS = 144              # LDS row of a B stage (16 rows x 128 B, padded)
 BST = 16 * BRS         # one B stage of a wave
 NSLOT = 2              # Engram layers (rows before them: the layer table's rows with lflags ENG_ENTRY)
+# (engk2) The entry kv's K loop is one wave's serial chain (EK // 128 = 48 K128 steps over its 16-column tile), so a rank with
+# few tiles (ENT small: a wide TP) leaves CTAs idle while that chain runs. Each tile's K is cut in KS parts, one wave each
+# (the 8 waves of a CTA = 8 // KS tiles x KS parts), summed in LDS, as long as the CTAs the kv takes stay within
+# KV_CTA_BUDGET (the kv's CTAs at one wave a tile: the budget's own width, so a rank with ENT >= 400 tiles keeps KS = 1).
+KV_CTA_BUDGET = 100
+KS_ENT = 1
+while (KS_ENT * 2 <= 8 and (EK // 128) % (KS_ENT * 2 * ED_ENT) == 0 and NSLOT * ENT * (KS_ENT * 2) // 8 <= KV_CTA_BUDGET):
+    KS_ENT *= 2
+KV_CTAS = NSLOT * ENT * KS_ENT // 8   # CTAs the entry kv takes (stage_engkv_ent's CTA-tasks; the englook / enga CTAs follow)
 
 
 ENGA_CTAS = NSLOT * 16 * EG // 256   # stage_enga's CTAs: a (slot, row, 32-group) a thread (MT 1: 16 rows a slot)
@@ -227,7 +236,7 @@ ENGA_CTAS = NSLOT * 16 * EG // 256   # stage_enga's CTAs: a (slot, row, 32-group
 
 @ASTRewriter.transform
 def stage_enga(c, e0, S):
-    """The Engram rows' A for stage_engkv_ent, once (it quantized it in each of its 100 CTAs): thread (CTA b - e0) x 256 + t
+    """The Engram rows' A for stage_engkv_ent, once (it quantized it in each of the kv's CTAs): thread (CTA b - e0) x 256 + t
     = (slot, row, 32-group) of NSLOT x 16 x EG -- its 32 codes + scale from its column owner's pushes (stage_englook),
     dequantized as ATOM's UVA lookup does (code x 2^(s - 127) -> bf16), quantized to MXFP8 (e8m0_of / q8words; rows
     >= TR: zeros) -> eng8 [slot][row][EK] / engs [slot][row][EG]; the CTA's count (enga_cnt) past its stores."""
@@ -269,8 +278,8 @@ def stage_enga(c, e0, S):
 
 @ASTRewriter.transform
 def stage_engkv_ent(c, e0, ncta, EDL, S):
-    """The sharded kv (rank k's 400 16-column N tiles a layer: ENT) of NSLOT Engram layers on the CTAs e0 ..
-    e0 + ncta - 1 (the entry's CTAs without a front role): CTA-task j = (slot j // 50, tiles (j % 50) 8 + w), one a CTA.
+    """The sharded kv (rank k's ENT 16-column N tiles a layer) of NSLOT Engram layers on the CTAs e0 ..
+    e0 + ncta - 1 (the entry's CTAs without a front role): CTA-task j = (slot j // TPL, the tiles (j % TPL) (8 // KS) + w // KS, K part w % KS), one a CTA (TPL = ENT KS / 8).
     A (all of K): the slot's rows from stage_englook's pushes (polled), dequantized to bf16 and quantized in the CTA
     (e8m0_of / q8words per 32-group) into LDS once; the B
     loads come by whole rows into the wave's LDS ring (4 async copies of 4 rows a K128 step: the coalesced ring of the
@@ -288,7 +297,10 @@ def stage_engkv_ent(c, e0, ncta, EDL, S):
     obw = ob + (l // 8) * BRS + (l % 8) * 16
     obr = ob + (l % 16) * BRS + (l // 16) * 16
     NK = EK // 128
-    TPL = ENT // 8                      # CTA-tasks a slot
+    KS = KS_ENT                         # (engk2) K parts a tile (one wave each)
+    NKP = NK // KS                      # K128 steps a wave
+    assert NKP % EDL == 0, (NKP, EDL)
+    TPL = ENT * KS // 8                 # CTA-tasks a slot
     RAL = TR if MT == 1 else RA         # (eks2) A rows copied from eng8 (the rest: zeros written in LDS)
     bb = b - e0
     if (bb >= 0) & (bb < NSLOT * TPL) & (bb < ncta):
@@ -296,7 +308,12 @@ def stage_engkv_ent(c, e0, ncta, EDL, S):
         Sd = S(sl)   # (the slot's pointers / tag loaded for this CTA's slot only: fewer live scalars)
         engw, engws, etag, erecv = Sd["engw"], Sd["engws"], Sd["etag"], Sd["erecv"]
         engkv = c["engkv"] + i64(sl * (T * EN * 2))
-        q = (bb % TPL) * 8 + w
+        if fx.const_expr(KS == 1):
+            q = (bb % TPL) * 8 + w
+            kb0 = 0
+        else:   # (engk2) wave w = tile w // KS, K part w % KS of the CTA's 8 // KS tiles
+            q = (bb % TPL) * (8 // KS) + w // KS
+            kb0 = (w % KS) * NKP
         n0 = (q // ETL) * HD5 + (rank * ETL + q % ETL) * 16
         bsrc = engw + i64(n0 + l // 8) * EK + i64((l % 8) * 16)
         bsc = engws + i64(((n0 + l % 16) // 32) * EG)
@@ -309,8 +326,8 @@ def stage_engkv_ent(c, e0, ncta, EDL, S):
             return hx.gload(bsc + i64(k * 4), I32, align=4)
 
         for i in range_constexpr(EDL):   # the first EDL steps' B rows in flight while A is quantized
-            fbl(i, i)
-        sring = [fsc(i) for i in range(EDL)]
+            fbl(kb0 + i, i)
+        sring = [fsc(kb0 + i) for i in range(EDL)]
         if fx.const_expr(MT == 1):
             # A (the slot's RA x EK MXFP8 rows + their e8m0 codes, stage_enga's, quantized once for every CTA) -> LDS, past
             # the producers' count (one waiter a CTA, then acquire)
@@ -363,9 +380,9 @@ def stage_engkv_ent(c, e0, ncta, EDL, S):
                     hx.lstore(osc + row * EG + g, code.to(fx.Int8))
             hx.bar()
         acc = [fx.Vector.filled(8, 0.0, F32) for _ in range(MT)]
-        for ks in range(0, NK, EDL):
+        for ks in range(0, NKP, EDL):
             for i in range_constexpr(EDL):
-                kk = ks + i
+                kk = (ks + i) if KS == 1 else (kb0 + ks + i)
                 rocdl.s_wait_asynccnt((EDL - 1) * 4)
                 bp = [hx.lload(obr + i * BST + cc * 32, I32, 4) for cc in range(4)]
                 bv = fx.Vector.from_elements([bp[cc][e_] for cc in range(4) for e_ in range(4)], I32)
@@ -377,22 +394,40 @@ def stage_engkv_ent(c, e0, ncta, EDL, S):
                     asc = hx.lload(osc + (mi * 16 + l % 16) * EG + kk * 4, I32)
                     acc[mi] = hx.wmma_mx(av, asc, bv, bs, acc[mi])
                 llvm.inline_asm(None, [], "s_wait_dscnt 0x0", "", has_side_effects=True)
-                kn = fx.min(kk + EDL, I32(NK - 1))
+                kn = fx.min(kk + EDL, I32(NK - 1) if KS == 1 else (kb0 + (NKP - 1)))
                 fbl(kn, i)
                 sring[i] = fsc(kn)
         hx.wait_asynccnt0()
-        for mi in range_constexpr(MT):
-            for i in range_constexpr(8):
-                r = mi * 16 + (l // 16) * 8 + i
-                c["stx"](engkv + i64(r * EN + n0 + l % 16) * 2, acc[mi][i].to(BF16))
-            if mi * 16 + (l // 16) * 8 < TR:
-                for u in range_constexpr(2):
-                    v = fx.Vector.from_elements([_pk2(acc[mi][4 * u], acc[mi][4 * u + 1]), etag,
-                                                 _pk2(acc[mi][4 * u + 2], acc[mi][4 * u + 3]), etag], I32)
-                    slot = ((mi * 2 + l // 16) * ENT + q) * 32 + (l % 16) * 2 + u
-                    for o in range_constexpr(D.TP):
-                        if o != rank:
-                            hx.gstore(erecv[o] + i64(rank * ETP_TG + slot) * 16, v, nt=True)
+        if fx.const_expr(KS > 1):
+            # (engk2) the K parts of a tile summed in part order in LDS: each wave's own ring (idle past its loop: its copies
+            # landed above) holds its partial, the part-0 wave adds the others' (f32)
+            for mi in range_constexpr(MT):
+                hx.lstore(ob + (mi * 32 + l) * 32, acc[mi])
+            hx.bar()
+            for pj in range_constexpr(1, KS):
+                for mi in range_constexpr(MT):
+                    pv = hx.lload(ob + pj * (EDL * BST) + (mi * 32 + l) * 32, F32, 8)
+                    acc[mi] = fx.Vector.from_elements([acc[mi][e] + pv[e] for e in range(8)], F32)
+
+        def fin():   # the tile's stores and pushes (the part-0 wave's, when the K is cut)
+            for mi in range_constexpr(MT):
+                for i in range_constexpr(8):
+                    r = mi * 16 + (l // 16) * 8 + i
+                    c["stx"](engkv + i64(r * EN + n0 + l % 16) * 2, acc[mi][i].to(BF16))
+                if mi * 16 + (l // 16) * 8 < TR:
+                    for u in range_constexpr(2):
+                        v = fx.Vector.from_elements([_pk2(acc[mi][4 * u], acc[mi][4 * u + 1]), etag,
+                                                     _pk2(acc[mi][4 * u + 2], acc[mi][4 * u + 3]), etag], I32)
+                        slot = ((mi * 2 + l // 16) * ENT + q) * 32 + (l % 16) * 2 + u
+                        for o in range_constexpr(D.TP):
+                            if o != rank:
+                                hx.gstore(erecv[o] + i64(rank * ETP_TG + slot) * 16, v, nt=True)
+
+        if fx.const_expr(KS > 1):
+            if w % KS == 0:
+                fin()
+        else:
+            fin()
 
 
 # ---- (englook) the Engram rows' hash and host-table lookup in the target entry ------------------------------------------

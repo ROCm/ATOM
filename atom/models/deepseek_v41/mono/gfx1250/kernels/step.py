@@ -329,10 +329,10 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                                    engkv=fptr(fp, "engkv"), eng8=fptr(fp, "eng8"), engs=fptr(fp, "engs"),
                                    enga_cnt=TCNT + i64(LY.ENG_A))
                         # (englook) the rows' hash + host lookup on the wave tasks past the kv's CTA-tasks
-                        ES.stage_englook(ckv, FS.FRONT_CTAS + ES.NSLOT * (ES.ENT // 8),
-                                         CTAS - FS.FRONT_CTAS - ES.NSLOT * (ES.ENT // 8), SL)
+                        ES.stage_englook(ckv, FS.FRONT_CTAS + ES.KV_CTAS,
+                                         CTAS - FS.FRONT_CTAS - ES.KV_CTAS, SL)
                         if fx.const_expr(TR <= 16):   # (enga) the rows' A quantized once, on the englook CTAs past their lookups
-                            ES.stage_enga(ckv, FS.FRONT_CTAS + ES.NSLOT * (ES.ENT // 8), SL)
+                            ES.stage_enga(ckv, FS.FRONT_CTAS + ES.KV_CTAS, SL)
                         ES.stage_engkv_ent(ckv, FS.FRONT_CTAS, CTAS - FS.FRONT_CTAS, ES.ED_ENT, SL)
                         hx.wait_storecnt0()
                     handoff(TCNT + i64(LY.TARGET_FRONT), t, False)
