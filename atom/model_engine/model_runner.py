@@ -1622,11 +1622,12 @@ class ModelRunner:
             is_dummy_run=True,
         )
         self.forward(dummy_batch)
-        if self.sp_mega_moe is not None:
+        sp_mega_moe = getattr(self, "sp_mega_moe", None)
+        if sp_mega_moe is not None:
             # Collective: a MegaMoE wait this first forward timed out on (one
             # rank's JIT lagging) is agreed and reset here, not at the first
             # request.
-            self.sp_mega_moe.after_warmup()
+            sp_mega_moe.after_warmup()
         self.tokenID_processor.clean()
         torch.cuda.empty_cache()
         logger.info(
