@@ -2759,6 +2759,12 @@ def trigger_eplb_profile_rearrange() -> None:
     manager.trigger_offline_rebalance(reason="profile")
 
 
+# Set to True on a model runner around forwards on synthetic requests that are
+# not dummy runs (``mixed_profile.profile_mixed_memory``): they record no
+# expert load and do not advance the rebalance schedule.
+EPLB_EXCLUDED_ATTR = "eplb_excluded"
+
+
 def with_eplb_forward_monitor(fn):
     # Resolve once on the first call: if EPLB is disabled at that point the
     # inner function is replaced with a direct pass-through so subsequent calls
@@ -2775,6 +2781,12 @@ def with_eplb_forward_monitor(fn):
         # Pass through when EPLB is off, or defensively if init never bound
         # metadata (should not happen — init is fail-loud).
         if manager is None or manager.live_metadata is None:
+            return fn(self, batch, *args, **kwargs)
+        # A forward on synthetic requests (the start-up mixed memory profile,
+        # whose batches are not dummy runs) is neither load nor a step of the
+        # schedule. Every rank runs those forwards, so skipping them keeps the
+        # ranks in lockstep.
+        if getattr(self, EPLB_EXCLUDED_ATTR, False):
             return fn(self, batch, *args, **kwargs)
         monitor = manager.monitor
         monitor.on_forward_start()
@@ -2805,9 +2817,13 @@ def with_eplb_forward_monitor(fn):
             # decode schedule. An idle DP rank's step is not a dummy forward
             # (it schedules 0 tokens and counts the group's real ones), so
             # every rank still advances on the same steps.
-            dp_group_tokens = (
-                0 if is_dummy_run else getattr(self, "_eplb_dp_group_tokens", None)
-            )
+            dp_group_tokens = None
+            if is_dummy_run:
+                dp_group_tokens = 0
+            elif manager.decode_stats:
+                sync = getattr(self, "_eplb_dp_sync", None)
+                if sync is not None:
+                    dp_group_tokens = int(sync.scheduled_tokens_per_dp_rank.sum())
             manager.on_forward_pass_end(
                 local_has_prefill,
                 dp_any_has_prefill,

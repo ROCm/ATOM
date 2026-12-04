@@ -191,19 +191,42 @@ def test_decode_stats_without_a_group_uniform_count_fails_loud(
         manager.on_forward_pass_end(False, False, dp_group_tokens=group_tokens)
 
 
-def _wrapped_forward(monkeypatch, manager):
-    """ModelRunner.forward as with_eplb_forward_monitor wraps it."""
+# ------------------------------------------------ the forward wrapper's gates
+
+
+def _wrapped_forward(monkeypatch, manager, counts=(3, 1)):
+    """A model runner forward under ``with_eplb_forward_monitor`` that routes
+    ``counts`` tokens to the two experts, bound to ``manager``."""
     monkeypatch.setattr(eplb, "_MANAGER", manager)
-    return eplb.with_eplb_forward_monitor(lambda runner, batch: None)
+
+    @eplb.with_eplb_forward_monitor
+    def forward(runner, batch):
+        ids = [e for e, n in enumerate(counts) for _ in range(n)]
+        manager.monitor.record(
+            layer_id=0,
+            topk_physical=torch.tensor(ids, dtype=torch.int32).view(-1, 1),
+            num_physical=2,
+        )
+
+    return forward
 
 
-def _batch(tokens, *, dummy=False, prefill=False):
+def _batch(tokens, *, prefill=0, dummy=False):
     return SimpleNamespace(
         is_dummy_run=dummy,
         total_tokens_num=tokens,
-        total_tokens_num_prefill=tokens if prefill else 0,
-        total_tokens_num_decode=0 if prefill else tokens,
+        total_tokens_num_prefill=prefill,
+        total_tokens_num_decode=tokens - prefill,
     )
+
+
+def _runner(group_tokens, *, has_prefill=False):
+    """A runner after ``prepare_model``: the step's DP sync stashed, this
+    rank's row and an idle rank's."""
+    sync = SimpleNamespace(
+        scheduled_tokens_per_dp_rank=torch.tensor([group_tokens, 0]).numpy()
+    )
+    return SimpleNamespace(_eplb_dp_sync=sync, _eplb_any_rank_has_prefill=has_prefill)
 
 
 def test_dummy_forwards_do_not_arm_or_advance(monkeypatch):
@@ -214,15 +237,14 @@ def test_dummy_forwards_do_not_arm_or_advance(monkeypatch):
     monkeypatch.setenv("ATOM_EPLB_DECODE_ARM_TOKENS", "100")
     monitor, manager, fired = _setup(interval=4)
     forward = _wrapped_forward(monkeypatch, manager)
-    warmup = SimpleNamespace(_eplb_dp_group_tokens=8 * 16384)
+    warmup = _runner(8 * 16384, has_prefill=True)
     for _ in range(3):
-        forward(warmup, _batch(16384, dummy=True, prefill=True))
+        forward(warmup, _batch(16384, prefill=16384, dummy=True))
     assert not manager.armed and manager._real_forwards == 0
     assert monitor._filled == 0 and fired == []
     # Serving: a busy rank and an idle rank (0 tokens of its own, not a dummy
     # forward) read the same group count, so both advance on the same step.
-    serving = SimpleNamespace(_eplb_dp_group_tokens=120)
-    forward(serving, _batch(0))
+    forward(_runner(120), _batch(0))
     assert manager.armed and manager._real_forwards == 1
 
 
@@ -236,6 +258,54 @@ def test_prefill_schedule_is_unchanged(monkeypatch):
     assert monitor._filled == 1 and fired == []
     _step(monitor, manager, 10, prefill=True)
     assert len(fired) == 1
+
+
+def test_wrapper_counts_the_dp_group_tokens_of_the_step(monkeypatch):
+    monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
+    monkeypatch.setenv("ATOM_EPLB_DECODE_ARM_TOKENS", "25")
+    monitor, manager, _ = _setup()
+    forward = _wrapped_forward(monkeypatch, manager)
+    runner = _runner(10)
+    forward(runner, _batch(4))
+    forward(runner, _batch(4))
+    assert manager._group_tokens_seen == 20 and not manager.armed
+    forward(runner, _batch(4))
+    assert manager.armed and monitor._filled == 0  # armed: window dropped
+
+
+def test_wrapper_reads_no_dp_sync_without_decode_stats(monkeypatch):
+    """Flag off, the step's DP sync is never read (a sync without the token
+    row is fine), and the prefill schedule runs as before."""
+    monitor, manager, fired = _setup(interval=4, window=4)
+    forward = _wrapped_forward(monkeypatch, manager)
+    runner = SimpleNamespace(
+        _eplb_dp_sync=SimpleNamespace(), _eplb_any_rank_has_prefill=True
+    )
+    forward(runner, _batch(4, prefill=4))
+    assert monitor._filled == 1 and fired == []
+    forward(runner, _batch(4, prefill=4))
+    assert len(fired) == 1
+
+
+@pytest.mark.parametrize("decode_stats", ["0", "1"])
+def test_profile_forwards_neither_commit_nor_advance(monkeypatch, decode_stats):
+    """The start-up mixed memory profile runs synthetic requests that are not
+    dummy runs (prefill and decode rows on every rank): with the runner marked
+    excluded they are not load and not steps, whatever their shape."""
+    monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", decode_stats)
+    monkeypatch.setenv("ATOM_EPLB_MAX_REBALANCES", "1")
+    monitor, manager, fired = _setup(interval=4, window=4)
+    forward = _wrapped_forward(monkeypatch, manager, counts=(0, 5))
+    runner = _runner(10, has_prefill=True)
+    setattr(runner, eplb.EPLB_EXCLUDED_ATTR, True)
+    for prefill in (4, 0, 2) * 10:
+        forward(runner, _batch(4, prefill=prefill))
+    assert monitor._filled == 0 and fired == [] and manager.rebalance_count == 0
+    assert manager._real_forwards == 0 and manager._group_tokens_seen == 0
+    # Back to serving: the same forwards count again.
+    setattr(runner, eplb.EPLB_EXCLUDED_ATTR, False)
+    forward(runner, _batch(4, prefill=4))
+    assert monitor._filled == 1
 
 
 # ------------------------------------------------- DeepSeek-V4.1 decode knobs
