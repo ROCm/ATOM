@@ -159,9 +159,10 @@ GSM8K 5-shot through the router: 0.966–0.968.
   - P on 07 + 09 (rebooted together) answered fine, then both went down at the first P -> D write to 05 / 06 (older
     boots), twice;
   - with all four rebooted together and loaded at the same moment, every run worked.
-- **Check the trays before every run:** `bootbatch.sh <the four trays>` (455-CI tools) fails if their boot or
-  driver-load times are apart, a tray loaded `amdgpu` more than once, or the trays differ in vPOD, driver mode or the
-  GPU voltage offset of this boot's perf setup.
+- **Check the trays before every run:** `bootbatch.sh <the trays>` (455-CI tools) fails if their boots are more than
+  30 min or their `amdgpu` loads more than 60 min apart, a tray loaded `amdgpu` more than once, or the trays differ in
+  vPOD or driver mode. K3 runs at native GPU voltage; a different voltage offset is only noted, and runs compare only at
+  one voltage.
 - **Load `amdgpu` only once per boot.** `rmmod amdgpu` + `modprobe` hung on e15-09 and failed (`hw_init of IP block
   <smu> failed -62`); the tray needed a reboot. A tray whose driver someone else loaded stays as it is.
 - **`sudo sysctl -w net.ipv4.tcp_mtu_probing=1` on all four.** The gloo groups of D's DP8 cross the trays over TCP.
