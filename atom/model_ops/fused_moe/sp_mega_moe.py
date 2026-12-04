@@ -744,6 +744,14 @@ def initialize_sp_mega_moe(model, config):
     def warm_all(runtime):
         runtime.prepare_all()
 
+    def warm_sp_prefill(runtime):
+        # SP prefill's local row counts (multiples of its row alignment) the
+        # small-batch engine takes, so none compiles mid-serving (a compile
+        # stalls every rank); it also sets up and warms the big-M path.
+        small = runtime.bigm_m - 1 if runtime.bigm_m else runtime.max_local_tokens
+        small = min(small, runtime.max_local_tokens)
+        runtime.prepare(range(SP_ROW_ALIGN, small + 1, SP_ROW_ALIGN))
+
     tile = tp_local_token_tile if tp else local_token_tile
     runtime = build(
         TP_CONFIG if tp else SP_CONFIG,
@@ -769,7 +777,7 @@ def initialize_sp_mega_moe(model, config):
         local = math.ceil(local / SP_ROW_ALIGN) * SP_ROW_ALIGN
         try:
             sp_runtime = build(
-                SP_PREFILL_CONFIG, min(local, MAX_LOCAL_TOKENS), warm_all
+                SP_PREFILL_CONFIG, min(local, MAX_LOCAL_TOKENS), warm_sp_prefill
             )
         except BaseException:
             runtime.close()
