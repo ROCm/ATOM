@@ -5291,18 +5291,21 @@ class Scheduler:
         against it. Raises, releasing none, while one's blocks are in use: a load into
         them in flight, a KV connector holding the sequence, or its token in flight
         through the pipeline."""
+        # A load that landed since the last pass is settled here, as at the top of a tick.
+        self._prioritize_ready_remote_kv_requests()
         owners = [seq for seq in self.waiting if seq.block_table]
-        in_use = [
-            seq.id
-            for seq in owners
-            if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
-            or not self._is_preemptable(seq)
-            or seq.id in self._pp_inflight_token_block
-        ]
+        in_use = []
+        for seq in owners:
+            if self._still_loading(seq):
+                in_use.append(f"{seq.id} (a load in flight)")
+            elif not self._is_preemptable(seq):
+                in_use.append(f"{seq.id} (a connector holds it)")
+            elif seq.id in self._pp_inflight_token_block:
+                in_use.append(f"{seq.id} (its token is in the pipeline)")
         if in_use:
             raise RuntimeError(
                 f"cannot release the KV of {len(in_use)} waiting request(s) whose blocks "
-                f"are in use (a load, a connector or the pipeline): {in_use[:8]}"
+                f"are in use: {in_use[:8]}"
             )
         for seq in owners:
             self.waiting.remove(seq)

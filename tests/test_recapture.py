@@ -871,6 +871,17 @@ def test_requests_that_own_no_kv_are_left_alone():
     assert sched.release_held_kv() == 0 and list(sched.waiting) == [fresh]
 
 
+def test_a_tier_load_that_landed_is_settled_and_its_blocks_are_given_back():
+    sched = _idle()
+    owner = _held_owner(sched)
+    owner.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+    sched.finished_recving_kv_req_ids.add(owner.id)  # the load landed; no pass has seen it
+
+    assert sched.release_held_kv() == 1
+
+    assert not owner.block_table and owner.status == SequenceStatus.WAITING
+
+
 def test_kv_that_is_in_use_is_not_given_back_and_nothing_is_released(monkeypatch):
     sched = _idle()
     first, second = _held_owner(sched, 7), _held_owner(sched, 100)
