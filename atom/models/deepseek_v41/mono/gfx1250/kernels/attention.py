@@ -1023,8 +1023,9 @@ def stage_D(c):
                 if hx.likely(dwv):
                     # (hpp2) helper wave 8 polled C's flags from the layer's entry (step.target_layer): its LDS tag
                     if w == 0:
-                        h0 = hx.clock()
-                        while (hx.lload(sm + hpp_word(TR), I32, scope="workgroup") != c["ctag"]) & (hx.clock() - h0 < fx.Int64(hx.POLL_TICKS)):
+                        h0 = fx.Int64(0)
+                        while (hx.lload(sm + hpp_word(TR), I32, scope="workgroup") != c["ctag"]) & (h0 < fx.Int64(hx.POLL_ITERS)):
+                            h0 = h0 + fx.Int64(1)
                             hx.s_sleep(1)
                     hx.bar()
         for it in range(QV * HD // 8 // THREADS):
