@@ -31,7 +31,7 @@ use zeromq::{
 };
 
 use super::{
-    model::{DropReason, KvEvent},
+    model::{ChainWatch, DropReason, KvEvent},
     rank_state::{Admit, RankState, Trust},
     source::KvEventSource,
     wire::{self, DecodedBatch, Followed, OpenBatch},
@@ -71,6 +71,8 @@ pub struct KvEventMonitor {
     predictors: DashMap<String, Option<Predictor>>,
     partitions: DashMap<(String, &'static str, u32), Arc<Partition>>,
     stores: OnceLock<(Arc<StorageSources>, f64)>,
+    /// Told the chains the ranks attached from now on start on their devices.
+    chain_watch: Option<Arc<dyn ChainWatch>>,
     threads: Handle,
     runtime: Option<Runtime>,
 }
@@ -164,9 +166,17 @@ impl KvEventMonitor {
             predictors: DashMap::new(),
             partitions: DashMap::new(),
             stores: OnceLock::new(),
+            chain_watch: None,
             threads: runtime.handle().clone(),
             runtime: Some(runtime),
         })
+    }
+
+    /// Tells `watch` the chains the ranks attached from now on start on their devices:
+    /// the stores declared to the router, which check their key rules against them.
+    pub fn with_chain_watch(mut self, watch: Arc<dyn ChainWatch>) -> Self {
+        self.chain_watch = Some(watch);
+        self
     }
 
     /// Follows `source` as `worker`'s stream, in place of any earlier one, and indexes it
@@ -198,9 +208,14 @@ impl KvEventMonitor {
                 "Not indexing the rank's KV events: the 64 lanes of its model and pool are taken"
             ),
         }
-        let task = self
-            .threads
-            .spawn(follow(source, dp_rank, status.clone(), holder.clone()));
+        let watch = self.chain_watch.clone();
+        let task = self.threads.spawn(follow(
+            source,
+            dp_rank,
+            status.clone(),
+            holder.clone(),
+            watch,
+        ));
         let subscription = Subscription {
             status,
             partition,
@@ -367,6 +382,7 @@ async fn follow(
     dp_rank: u32,
     status: Arc<Mutex<SourceStatus>>,
     holder: Option<Arc<Holder>>,
+    chain_watch: Option<Arc<dyn ChainWatch>>,
 ) {
     let mut options = SocketOptions::default();
     options.no_connect_timeout();
@@ -389,6 +405,7 @@ async fn follow(
         status,
         admission: RankState::default(),
         holder,
+        chain_watch,
     };
     let mut recv_failed = false;
     loop {
@@ -435,6 +452,7 @@ struct Rank {
     status: Arc<Mutex<SourceStatus>>,
     admission: RankState,
     holder: Option<Arc<Holder>>,
+    chain_watch: Option<Arc<dyn ChainWatch>>,
 }
 
 impl Rank {
@@ -494,10 +512,35 @@ impl Rank {
             status.kv_cache_group = self.followed.group();
             record(&mut status, self.admission.trust(), seq, &batch, reset);
         }
+        self.tell_chain_starts(&batch);
         if let Some(holder) = &self.holder {
             holder.write(reset, batch.events).await;
         }
         None
+    }
+
+    /// Tells the watch, if any, the chains the batch starts on the rank's device: the
+    /// stores with tokens that no block precedes, a prompt's first blocks.
+    fn tell_chain_starts(&self, batch: &DecodedBatch) {
+        let Some(watch) = &self.chain_watch else {
+            return;
+        };
+        let mut starts = (batch.events.iter())
+            .filter_map(|event| match event {
+                KvEvent::Stored {
+                    parent: None,
+                    blocks,
+                } => Some(blocks),
+                _ => None,
+            })
+            .peekable();
+        if starts.peek().is_none() {
+            return;
+        }
+        let worker = self.status.lock().worker.clone();
+        for blocks in starts {
+            watch.chain_started(&worker, batch.ts, blocks);
+        }
     }
 
     /// Replays the batches from `from` on, holding the live ones, `first` the earliest,
@@ -659,7 +702,13 @@ mod tests {
     use zeromq::{util::PeerIdentity, PubSocket, RouterSocket};
 
     use super::*;
-    use crate::{core::BasicWorkerBuilder, kv_events::wire::tests::encode};
+    use crate::{
+        core::BasicWorkerBuilder,
+        kv_events::{
+            model::{EngineHash, StoredBlock},
+            wire::tests::encode,
+        },
+    };
 
     const WORKER: &str = "http://127.0.0.1:8000@1";
     const CLEAR: &str = r#"[{"type": "AllBlocksCleared"}]"#;
@@ -825,12 +874,55 @@ mod tests {
             status: Arc::new(Mutex::new(status)),
             admission: RankState::default(),
             holder: None,
+            chain_watch: None,
         }
     }
 
     fn decoded(seq: u64, payload: &Bytes) -> Batch {
         let frames = [Bytes::new(), seq_frame(seq), payload.clone()];
         batch(&frames, &Followed::new(4), 1).unwrap()
+    }
+
+    /// The chains a rank's device starts, a prompt's first blocks with their tokens, are
+    /// told the monitor's watch as the rank's batches are applied: not the blocks that
+    /// continue a chain. A block of another tier never reaches the watch: the decoder drops
+    /// it, as its own tests show.
+    #[tokio::test]
+    async fn the_chains_a_rank_starts_on_its_device_are_told_the_watch() {
+        #[derive(Default)]
+        struct Seen(Mutex<Vec<(String, Vec<StoredBlock>)>>);
+        impl ChainWatch for Seen {
+            fn chain_started(&self, worker: &str, ts: f64, blocks: &[StoredBlock]) {
+                assert!(ts > 0.0);
+                self.0.lock().push((worker.into(), blocks.to_vec()));
+            }
+        }
+        let seen = Arc::new(Seen::default());
+        let endpoint = free_endpoint();
+        let monitor = KvEventMonitor::start()
+            .unwrap()
+            .with_chain_watch(seen.clone());
+        let source = KvEventSource {
+            endpoint: endpoint.clone(),
+            topic: "kv".into(),
+            block_size: 4,
+            ..Default::default()
+        };
+        monitor.attach(WORKER, "model", "regular", 1, source);
+        let mut publisher = bind(&endpoint).await;
+        clear_until(&mut publisher, &monitor, |s| s.batches > 0).await;
+        let events = r#"[{"type": "BlockStored", "block_hashes": [11, 12], "token_ids": [1, 2, 3, 4, 5, 6, 7, 8], "block_size": 4, "medium": "GPU"},
+            {"type": "BlockStored", "block_hashes": [13], "parent_block_hash": 12, "token_ids": [9, 10, 11, 12], "block_size": 4, "medium": "GPU"},
+            {"type": "BlockStored", "block_hashes": [21], "token_ids": [21, 22, 23, 24], "block_size": 4, "medium": "CPU"}]"#;
+        publish(&mut publisher, "kv", 1, events, 1).await;
+        publish(&mut publisher, "kv", 2, CLEAR, 1).await;
+        status_once(&monitor, |s| s.last_seq == Some(2)).await;
+        let block = |hash, tokens: [u32; 4]| StoredBlock {
+            hash: EngineHash(hash),
+            tokens: tokens.into(),
+        };
+        let started = vec![block(11, [1, 2, 3, 4]), block(12, [5, 6, 7, 8])];
+        assert_eq!(*seen.0.lock(), [(WORKER.to_string(), started)]);
     }
 
     #[tokio::test]
