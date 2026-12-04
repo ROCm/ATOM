@@ -1699,6 +1699,25 @@ class LinearBase(nn.Module):
         )
 
     @mark_trace
+    def release_weight_memory(self) -> None:
+        """Rollout sleep that discards the weights (``MemoryManagerMixin``): drop the
+        MXFP8 decode GEMM's scale copy (``mxfp8_decode_linear.prepare``), GPU memory
+        outside the parameters; ``resume_weight_memory`` reallocates it."""
+        scale = getattr(self, "_mxfp8_decode_scale", None)
+        if scale is not None:
+            self._mxfp8_decode_scale_meta = (scale.shape, scale.dtype, scale.device)
+            self._mxfp8_decode_scale = None
+
+    def resume_weight_memory(self) -> None:
+        """Reallocate the scale copy with the parameters (before the graphs are
+        recaptured). Its contents, like the weights', are undefined until the sync
+        that follows every resume rewrites the scales (``refresh`` in the updater)."""
+        meta = getattr(self, "_mxfp8_decode_scale_meta", None)
+        if meta is not None:
+            shape, dtype, device = meta
+            self._mxfp8_decode_scale = torch.empty(shape, dtype=dtype, device=device)
+            self._mxfp8_decode_scale_meta = None
+
     def forward(
         self,
         x: torch.Tensor,
@@ -1730,6 +1749,7 @@ class LinearBase(nn.Module):
         elif (
             x_scale is None
             and otype == dtypes.bf16
+            and x.dtype == torch.bfloat16
             and getattr(self, "_mxfp8_decode_scale", None) is not None
         ):
             from atom.model_ops.mxfp8_decode_linear import mxfp8_decode_linear
