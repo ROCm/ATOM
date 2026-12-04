@@ -243,6 +243,10 @@ class KVTransferRegion:
     # and list positions are process-local implementation details; a named role
     # makes equal-sized planes distinguishable across code versions.
     semantic_role: str | None = None
+    # `(splits, rank)`: this rank holds unit `i` only when `i % splits == rank`,
+    # at `base_addr + (i // splits) * unit_bytes` (MiniMax-M3's index cache
+    # under ATOM_M3_INDEX_CACHE_SPLIT). A producer writes only those units there.
+    unit_split: tuple[int, int] | None = None
 
     @staticmethod
     def unit_offset(
@@ -272,6 +276,13 @@ class KVTransferRegion:
         return sizes
 
     def unit_addr(self, index: int) -> int:
+        if self.unit_split is not None:
+            splits, rank = self.unit_split
+            if index % splits != rank:
+                raise ValueError(
+                    f"unit {index} is not held by rank {rank} of a {splits}-way split"
+                )
+            return self.base_addr + (index // splits) * self.unit_bytes
         return self.base_addr + self.unit_offset(
             index, self.total_bytes, self.unit_bytes, self.reverse_indexed
         )

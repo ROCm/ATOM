@@ -782,6 +782,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # prefill chain where it supports the layer (0: gather bf16 rows and call the
     # layer).
     "ATOM_M3_SP_FLYDSL_MOE": lambda: os.getenv("ATOM_M3_SP_FLYDSL_MOE", "1") == "1",
+    # Keep 1/TP of the MiniMax-M3 index K cache per rank under indexer CP (page
+    # p on rank p % TP), for a Mooncake P/D decode only: a split rank cannot
+    # prefill. Off: every rank holds the whole index cache.
+    "ATOM_M3_INDEX_CACHE_SPLIT": lambda: (
+        os.getenv("ATOM_M3_INDEX_CACHE_SPLIT", "0") == "1"
+    ),
     # Fused decode for measured model/deployment/step geometries. Unsupported
     # configurations and forwards keep the production path. 0 disables it.
     "ATOM_MONO_ENABLE": lambda: os.getenv("ATOM_MONO_ENABLE", "1") == "1",

@@ -1,0 +1,322 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""MiniMax-M3's split index cache (``ATOM_M3_INDEX_CACHE_SPLIT``), off the GPU.
+
+Under indexer CP rank ``r`` scores only the blocks at positions ``b`` with
+``b % P == r``; split, it also holds only those pages, page ``p`` on rank
+``p % P`` at row ``p // P``. That holds only if every block a table puts at
+position ``b`` has ``p % P == b % P``, so the pieces tested here are the ones
+that keep or rely on that invariant:
+
+* the gate: off unless asked for, and refused wherever a rank would prefill;
+* the pool and the manager: a block per position class, and admission that
+  asks each class for its share instead of the pool for a total;
+* the scheduler: a request that would prefill on a split decode is finished,
+  not run;
+* the addressing: the index write's slot mapping, a split transfer region and
+  the producer's split writes.
+"""
+
+import array
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+from aiter_stub import stubbed_aiter
+from conftest import MockConfig
+
+from atom.distributed import indexer_cp
+from atom.kv_transfer.disaggregation.types import KVTransferRegion
+from atom.model_engine.block_manager import BlockManager
+from atom.model_engine.block_pool import BlockPool
+from atom.model_engine.scheduler import Scheduler
+from atom.model_ops.minimax_m3.geometry import split_index_slots
+
+with stubbed_aiter():
+    from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
+
+P = 4
+CONSUMER = {"kv_connector": "mooncake", "kv_role": "kv_consumer"}
+
+
+# ──────────────────────────────────────────────────────────────── gate ──
+
+
+def _config(indexer_cp=True, block=128, kvt=CONSUMER, tp=P):
+    return SimpleNamespace(
+        dcp_config=SimpleNamespace(indexer_dcp_only=indexer_cp),
+        kv_cache_block_size=block,
+        kv_transfer_config=kvt,
+        tensor_parallel_size=tp,
+    )
+
+
+@pytest.fixture
+def split_on(monkeypatch):
+    monkeypatch.setenv("ATOM_M3_INDEX_CACHE_SPLIT", "1")
+    monkeypatch.setattr(indexer_cp, "is_plugin_mode", lambda: False)
+
+
+def test_off_by_default_even_under_indexer_cp(monkeypatch):
+    # ATOM_M3_INDEXER_CP alone keeps the whole cache on every rank: aggregated
+    # serving with it prefills, which a split rank cannot.
+    monkeypatch.delenv("ATOM_M3_INDEX_CACHE_SPLIT", raising=False)
+    assert indexer_cp.index_cache_splits(_config(kvt={})) == 1
+    assert indexer_cp.index_cache_splits(_config()) == 1
+
+
+def test_mooncake_consumer_splits_tp_ways(split_on):
+    assert indexer_cp.index_cache_splits(_config()) == P
+
+
+@pytest.mark.parametrize(
+    "config, error, match",
+    [
+        (_config(indexer_cp=False), ValueError, "ATOM_M3_INDEXER_CP=1"),
+        (_config(block=64), ValueError, "--block-size 64"),
+        # aggregated serving: its prefills would need the whole cache
+        (_config(kvt={}), NotImplementedError, "Mooncake P/D decode"),
+        (
+            _config(kvt={"kv_connector": "mooncake", "kv_role": "kv_producer"}),
+            NotImplementedError,
+            "Mooncake P/D decode",
+        ),
+        (
+            _config(kvt={"kv_connector": "lmcache_offload", "kv_role": "kv_both"}),
+            NotImplementedError,
+            "Mooncake P/D decode",
+        ),
+    ],
+)
+def test_refused_where_a_rank_would_prefill(split_on, config, error, match):
+    with pytest.raises(error, match=match):
+        indexer_cp.index_cache_splits(config)
+
+
+def test_refused_in_plugin_mode(monkeypatch):
+    monkeypatch.setenv("ATOM_M3_INDEX_CACHE_SPLIT", "1")
+    monkeypatch.setattr(indexer_cp, "is_plugin_mode", lambda: True)
+    with pytest.raises(NotImplementedError, match="ATOM-native"):
+        indexer_cp.index_cache_splits(_config())
+
+
+# ──────────────────────────────────────────────────────────────── pool ──
+
+
+def _counts(pool):
+    return [pool.num_free_in_class(r) for r in range(pool.residue_classes)]
+
+
+class TestResidueClasses:
+    def test_pop_takes_the_class_asked_for(self):
+        pool = BlockPool(16, residue_classes=P)
+        for position in range(16):
+            block_id = pool.pop(position)
+            pool.allocate(block_id)
+            assert block_id % P == position % P
+        assert _counts(pool) == [0, 0, 0, 0]
+
+    def test_counts_follow_every_way_a_block_moves(self):
+        pool = BlockPool(8, max_blocks=12, residue_classes=P)
+        assert _counts(pool) == [2, 2, 2, 2]
+        block_id = pool.pop(1)
+        pool.allocate(block_id)
+        assert _counts(pool) == [2, 1, 2, 2]
+        # published and released: still free, still its class
+        pool.publish(block_id, 77, array.array("i", [77]))
+        pool.free(block_id)
+        assert _counts(pool) == [2, 2, 2, 2]
+        # a prefix hit claims that very block
+        pool.claim(block_id)
+        assert _counts(pool) == [2, 1, 2, 2]
+        pool.free(block_id)
+        assert pool.extend(4) == 4
+        assert _counts(pool) == [3, 3, 3, 3]
+
+    def test_empty_class_raises_without_spending_another(self):
+        pool = BlockPool(8, residue_classes=P)
+        for position in (2, 6):
+            pool.allocate(pool.pop(position))
+        with pytest.raises(AssertionError, match="No free blocks"):
+            pool.pop(2)
+        assert _counts(pool) == [2, 2, 0, 2]
+        assert pool.num_free == 6
+
+    def test_pop_prefers_vacant_then_cached_within_the_class(self):
+        pool = BlockPool(8, residue_classes=P)
+        ids = [pool.pop(0), pool.pop(0)]  # 0 and 4
+        for i, block_id in enumerate(ids):
+            pool.allocate(block_id)
+            pool.publish(block_id, 100 + i, array.array("i", [i]))
+        pool.free(ids[1])  # cached first: 4, then 0
+        pool.free(ids[0])
+        assert pool.pop(0) == 4  # least recently freed cached block
+        assert pool.pop(1) == 1  # vacant, lowest id
+
+    def test_raw_units_take_any_class(self):
+        pool = BlockPool(8, residue_classes=P)
+        units = pool.reserve_units(3, owner="ckpt")
+        assert units == [0, 1, 2]
+        assert _counts(pool) == [1, 1, 1, 2]
+
+    def test_retire_top_keeps_the_class_of_a_moved_block(self):
+        pool = BlockPool(8, residue_classes=P)
+        for position in range(8):
+            pool.allocate(pool.pop(position))
+        pool.free(3)  # the only free block of class 3
+        pool.free(0)
+        retired = pool.retire_top()  # block 7, class 3, in use
+        assert retired.retired == 7 and retired.moved_to == 3
+
+    def test_free_set_refuses_uncounted_mutations(self):
+        pool = BlockPool(8, residue_classes=P)
+        for mutate in (
+            lambda s: s.pop(),
+            lambda s: s.clear(),
+            lambda s: s.update({9}),
+            lambda s: s.difference_update({1}),
+        ):
+            with pytest.raises(NotImplementedError):
+                mutate(pool._free)
+
+
+# ───────────────────────────────────────────────────────────── manager ──
+
+
+def _split_manager(monkeypatch, num_blocks, prefix_caching=False):
+    monkeypatch.setattr(indexer_cp, "index_cache_splits", lambda config: P)
+    return BlockManager(
+        MockConfig(
+            num_kvcache_blocks=num_blocks,
+            kv_cache_block_size=4,
+            enable_prefix_caching=prefix_caching,
+            max_model_len=256,
+        )
+    )
+
+
+def _assert_classes(seq):
+    assert all(b % P == i % P for i, b in enumerate(seq.block_table)), seq.block_table
+
+
+class TestManager:
+    def test_every_position_gets_its_class(self, monkeypatch, seq_factory):
+        bm = _split_manager(monkeypatch, 32)
+        seq = seq_factory(list(range(1, 23)))  # 6 blocks
+        assert bm.can_allocate(seq) >= 0
+        bm.allocate(seq)
+        _assert_classes(seq)
+        for token in range(10):
+            seq.append_token(100 + token)
+            assert bm.can_append(seq)
+            bm.may_append(seq)
+        _assert_classes(seq)
+
+    def test_admission_asks_each_class_not_the_total(self, monkeypatch, seq_factory):
+        bm = _split_manager(monkeypatch, 16)
+        # four one-block requests take all of class 0
+        for i in range(4):
+            seq = seq_factory([10 * i + 1, 10 * i + 2, 10 * i + 3])
+            assert bm.can_allocate(seq) >= 0
+            bm.allocate(seq)
+            _assert_classes(seq)
+        assert bm.kv.num_free == 12 and bm.kv.num_free_in_class(0) == 0
+        # 12 blocks free, but a request's first block is class 0: refuse it
+        # rather than admit it and fail inside `allocate`
+        assert bm.can_allocate(seq_factory([7, 7, 7])) < 0
+
+    def test_append_needs_the_next_position_class(self, monkeypatch, seq_factory):
+        bm = _split_manager(monkeypatch, 8)
+        seq = seq_factory([1, 2, 3, 4])  # one full block, position 0
+        bm.allocate(seq)
+        other = seq_factory([5, 6, 7, 8, 9, 10, 11, 12, 13])  # positions 0..2
+        bm.allocate(other)
+        # take class 1's last free block: position 1 of `seq` has no class 1
+        bm.kv.allocate(bm.kv.pop(1))
+        assert bm.kv.num_free_in_class(1) == 0 and bm.kv.num_free > 0
+        seq.append_token(99)
+        assert not bm.can_append(seq)
+
+    def test_prefix_hit_blocks_stay_in_their_class(self, monkeypatch, seq_factory):
+        bm = _split_manager(monkeypatch, 32, prefix_caching=True)
+        prompt = list(range(1, 18))  # 5 blocks, 4 full
+        first = seq_factory(prompt)
+        bm.allocate(first, 0)
+        bm.hash_blocks(first, len(prompt))
+        _assert_classes(first)
+        resident = list(first.block_table[:4])
+        bm.deallocate(first)
+        second = seq_factory(prompt[:16] + [500, 501])
+        hit = bm.can_allocate(second)
+        assert hit == 4
+        bm.allocate(second, hit)
+        _assert_classes(second)
+        assert list(second.block_table[:hit]) == resident
+
+
+# ─────────────────────────────────────────────────────────── scheduler ──
+
+
+def _refusal(splits, kv_transfer_params):
+    host = SimpleNamespace(block_manager=SimpleNamespace(index_cache_splits=splits))
+    seq = SimpleNamespace(kv_transfer_params=kv_transfer_params)
+    return Scheduler._local_prefill_refusal(host, seq)
+
+
+def test_whole_cache_prefills_anything():
+    assert _refusal(1, None) is None
+
+
+def test_split_decode_admits_only_remote_prefills():
+    assert _refusal(P, {"do_remote_prefill": True}) is None
+    # preempted or a failed transfer (the connector cleared the flag at
+    # admission), or a request sent straight to the decode
+    assert "ATOM_M3_INDEX_CACHE_SPLIT" in _refusal(P, {"do_remote_prefill": False})
+    assert "ATOM_M3_INDEX_CACHE_SPLIT" in _refusal(P, None)
+
+
+# ────────────────────────────────────────────────────────── addressing ──
+
+
+def test_index_slot_mapping():
+    # page 5 (rank 1, row 1), page 9 (rank 1, row 2), page 6 (rank 2), a pad
+    slots = torch.tensor([5 * 128 + 3, 9 * 128, 6 * 128 + 7, -1])
+    assert split_index_slots(slots, P, 1).tolist() == [1 * 128 + 3, 2 * 128, -1, -1]
+    assert split_index_slots(slots, P, 2).tolist() == [-1, -1, 1 * 128 + 7, -1]
+
+
+def test_split_region_addresses_only_its_rank():
+    region = KVTransferRegion(
+        base_addr=1000, total_bytes=8 * 10, unit_bytes=10, unit_split=(P, 2)
+    )
+    assert region.unit_addr(2) == 1000
+    assert region.unit_addr(6) == 1010
+    with pytest.raises(ValueError, match="not held by rank 2 of a 4-way split"):
+        region.unit_addr(3)
+
+
+def test_producer_writes_each_block_to_its_rank_row():
+    adds = []
+    batch = SimpleNamespace(add=lambda s, d, n: adds.append((s, d, n)) or True)
+    host = SimpleNamespace(
+        kv_caches_base_addr=[0, 10_000], _per_block_bytes_list=[8, 16]
+    )
+    ok = mc.MooncakeConnector._write_split_regions(
+        host,
+        batch,
+        {1: (P, 3)},
+        SimpleNamespace(cuts=None),
+        consumer_base_addrs=[500_000, 900_000],
+        cmap=[0, 1],
+        src_block_ids=[0, 1, 2, 3],
+        dst_block_ids=[4, 7, 11, 15],
+    )
+    assert ok and len(adds) == 1
+    srcs, dsts, lens = (np.asarray(x).tolist() for x in adds[0])
+    # destination blocks 7, 11, 15 are rank 3's: rows 1, 2, 3
+    assert srcs == [10_000 + 1 * 16, 10_000 + 2 * 16, 10_000 + 3 * 16]
+    assert dsts == [900_000 + 1 * 16, 900_000 + 2 * 16, 900_000 + 3 * 16]
+    assert lens == [16, 16, 16]
