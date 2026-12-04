@@ -44,7 +44,7 @@ use crate::{
     routers::{
         atom_bridge::{self, AtomBridgeRuntime},
         comm::{conversations, parse, tokenize},
-        ingress::EndpointSpec,
+        ingress::{EndpointSpec, ATOM_BETA_PATHS},
         router_manager::RouterManager,
         RouterTrait,
     },
@@ -132,6 +132,15 @@ async fn atom_engine_route(State(state): State<Arc<AppState>>, uri: Uri) -> Resp
         Some(runtime) => atom_bridge::engine_route(runtime, uri.path().to_string()).await,
         None => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+/// ATOM's `/beta/chat/completions` and `/beta/completions`, parsed as their
+/// `/v1` APIs' bodies: ATOM standalone only.
+async fn atom_beta_inference(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    if state.context.atom_bridge_runtime.is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    EndpointSpec::inference(State(state), req).await
 }
 
 async fn v1_models(State(state): State<Arc<AppState>>, req: Request) -> Response {
@@ -413,7 +422,11 @@ pub fn build_app(
             .iter()
             .fold(Router::new(), |router, spec| spec.register(router))
     };
-    let protected_routes = inference_routes
+    let protected_routes = ATOM_BETA_PATHS
+        .iter()
+        .fold(inference_routes, |router, (beta, _)| {
+            router.route(beta, post(atom_beta_inference))
+        })
         .route("/v1/conversations", post(v1_conversations_create))
         .route(
             "/v1/conversations/{conversation_id}",

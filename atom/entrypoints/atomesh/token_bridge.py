@@ -53,7 +53,9 @@ from atom.entrypoints.openai.chat_encoders import (
     load_custom_message_encoder,
     render_probe_prompt,
     resolve_reasoning_toggle,
+    template_takes_mid_system,
 )
+from atom.entrypoints.openai.fim import resolve_fim_format
 from atom.entrypoints.openai.logprobs import TokenBytes, special_token_ids
 from atom.entrypoints.openai.model_capabilities import deployment_metadata
 from atom.entrypoints.openai.pd_handoff import (
@@ -107,8 +109,9 @@ class ChatFormat:
     """What admission needs to know of the model's chats, read at startup as
     the OpenAI server reads it: its message encoder (the output cap
     `deployment_metadata` takes), its tool-call format, the reasoning
-    channel a structured reply is held after, and the template's reasoning
-    switch. Rust renders the chats themselves."""
+    channel a structured reply is held after, and what `/v1/messages` and a
+    Jinja chat ask of the template (its reasoning switch, whether it takes a
+    system message mid-conversation). Rust renders the chats themselves."""
 
     def __init__(
         self, tokenizer: Any, model: str, tool_call_parser: str | None = None
@@ -119,18 +122,20 @@ class ChatFormat:
             tool_call_parser, tokenizer, self.encoder, model=model
         )
         self.checks_tool_call_grammar = self.holds_tool_calls(self.tool_parser_cls)
-        # The kwarg that switches a Jinja template's reasoning
-        # (`resolve_reasoning_toggle`); Rust knows each encoder's own.
-        self.reasoning_toggle = (
-            None if self.encoder is not None else resolve_reasoning_toggle(tokenizer)
-        )
+        # The kwarg that switches the template's reasoning, as the OpenAI
+        # server finds it (`resolve_reasoning_toggle`, the encoder's included).
+        self.reasoning_toggle = resolve_reasoning_toggle(tokenizer, self.encoder)
+        self.takes_mid_system = template_takes_mid_system(tokenizer, self.encoder)
+        source = chat_template_source(tokenizer, self.encoder)
+        # The template begins its reply inside reasoning with no opener in the
+        # prompt: read for the grammar's channel, and by Rust, which refuses
+        # a /beta assistant prefix on such a template.
+        self.model_starts_in_reasoning = template_opens_reasoning_implicitly(source)
         if not structured_output.available():
             return  # nothing is held: `channel` is never asked
-        source = chat_template_source(tokenizer, self.encoder)
         self.dialect, _ = resolve_dialect(
             source, render_probe_prompt(tokenizer, self.encoder, tools=False) or ""
         )
-        self.model_starts_in_reasoning = template_opens_reasoning_implicitly(source)
 
     @staticmethod
     def holds_tool_calls(tool_parser_cls: Any) -> bool:
@@ -247,8 +252,9 @@ class TokenBridge:
         self.checks_tool_call_grammar = self._format.checks_tool_call_grammar
         # Read by Rust: `thinking` / `reasoning_effort` go to a Jinja template
         # under this kwarg, as `_chat_completions` passes them; JSON
-        # `[name, off, on]`, or None where the template has no switch.
-        toggle = self._format.reasoning_toggle
+        # `[name, off, on]`, or None where the template has no switch. Rust
+        # knows each message encoder's own.
+        toggle = None if self._format.encoder else self._format.reasoning_toggle
         self.reasoning_toggle = json.dumps(list(toggle)) if toggle else None
         # What `tool_choice: "required"` holds a chat's output to: the
         # tool-call channel of the model's format, where it defines one (K3's).
@@ -271,6 +277,10 @@ class TokenBridge:
         # Built on the first chat that asks for logprobs: whether the
         # tokenizer is one `TokenBytes` reads, as the OpenAI server checks it.
         self._token_bytes = None
+        # Read by Rust: how `/beta/completions` writes a `suffix`'s prompt.
+        self.fim_markers = fim_markers(tokenizer)
+        # Read by Rust: what `/v1/messages` and `/v1/responses` take of the model.
+        self.model_defaults = model_defaults(config, self._format)
         self._max_model_len = getattr(config, "max_model_len", None)
         # The OpenAI server's cap, its message encoder's included (V4.1's).
         self._output_limit = deployment_metadata(config, self._format.encoder).get(
@@ -737,6 +747,47 @@ def _schema_of_generate(json_schema: str | None) -> str | None:
         {
             "type": "json_schema",
             "json_schema": {"name": "json_schema", "schema": json.loads(json_schema)},
+        }
+    )
+
+
+def fim_markers(tokenizer: Any) -> tuple[str, str, str] | None:
+    """The model's fill-in-the-middle markers (`resolve_fim_format`) as Rust
+    writes the prompt: what opens the prefix, the hole and the end. Rust
+    encodes without special tokens, so the BOS the OpenAI server's ids start
+    with -- written by the format, or added by the tokenizer -- opens it."""
+    fim = resolve_fim_format(tokenizer)
+    if fim is None:
+        return None
+    bos = fim.bos
+    token = getattr(tokenizer, "bos_token", None)
+    if (
+        not bos
+        and token
+        and tokenizer.encode("")[:1] == [tokenizer.get_vocab().get(token)]
+    ):
+        bos = token
+    return bos + fim.begin, fim.hole, fim.end
+
+
+def model_defaults(config: Any, chat_format: ChatFormat) -> str:
+    """What the OpenAI server's `/v1/messages` and `/v1/responses` read of
+    the model, as JSON: the template's reasoning switch, whether it takes a
+    system message inside the conversation (else a message's fold into user
+    turns), whether it begins its reply inside reasoning with no opener
+    (`/beta` refuses an assistant prefix there), and the `generation_config`
+    sampling both fall back on."""
+    generation = getattr(config, "generation_config", None)
+    sampling = {
+        name: getattr(generation, name, None)
+        for name in ("temperature", "top_p", "top_k")
+    }
+    return json.dumps(
+        {
+            "reasoning_toggle": chat_format.reasoning_toggle,
+            "takes_mid_system": chat_format.takes_mid_system,
+            "starts_in_reasoning": chat_format.model_starts_in_reasoning,
+            **{name: value for name, value in sampling.items() if value is not None},
         }
     )
 

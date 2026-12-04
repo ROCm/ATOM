@@ -214,6 +214,21 @@ impl Pipeline {
         components: Arc<AppContext>,
         sent: Option<Arc<serde_json::Map<String, serde_json::Value>>>,
     ) -> Response {
+        self.execute_chat_continuing(req, headers, model_id, components, sent, None)
+            .await
+    }
+
+    /// `execute_chat_with`, its prompt continued by an assistant `prefix`
+    /// (`prepare::prepare_chat_continuing`).
+    pub(crate) async fn execute_chat_continuing(
+        &self,
+        req: Arc<ChatCompletionRequest>,
+        headers: Option<HeaderMap>,
+        model_id: Option<String>,
+        components: Arc<AppContext>,
+        sent: Option<Arc<serde_json::Map<String, serde_json::Value>>>,
+        prefix: Option<prepare::prefix_completion::AssistantPrefix>,
+    ) -> Response {
         let start = Instant::now();
         let model = req.model.clone();
         let streaming = req.stream;
@@ -226,13 +241,14 @@ impl Pipeline {
             bool_to_static_str(streaming),
         );
 
-        let (mut payload, mut resp_ctx) = match prepare::prepare_chat_with(
+        let (mut payload, mut resp_ctx) = match prepare::prepare_chat_continuing(
             req,
             headers,
             model_id,
             &components,
             sent.as_deref(),
             self.atom_output.is_some(),
+            prefix.as_ref(),
         ) {
             Ok(t) => t,
             Err(e) => return self.record_chat_err(&model, start, e),

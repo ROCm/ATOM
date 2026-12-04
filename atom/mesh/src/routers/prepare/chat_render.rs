@@ -39,8 +39,10 @@ const ENCODER_KWARGS: [&str; 6] = [
     "return_multi_modal_data",
 ];
 
-/// Kimi-K3's channel openers (`kimi_k3_tokens.py`).
-const K3_OPENERS: [&str; 2] = ["<|open|>think<|sep|>", "<|open|>response<|sep|>"];
+/// Kimi-K3's think and answer channel openers (`kimi_k3_tokens.py`).
+pub(crate) const K3_THINK_OPEN: &str = "<|open|>think<|sep|>";
+pub(crate) const K3_RESPONSE_OPEN: &str = "<|open|>response<|sep|>";
+const K3_OPENERS: [&str; 2] = [K3_THINK_OPEN, K3_RESPONSE_OPEN];
 
 /// Every opener a prompt can end on, whichever renders it: `<think>` and
 /// Kimi-K3's channels (the Python server's `_REASONING_OPEN_MARKERS`).

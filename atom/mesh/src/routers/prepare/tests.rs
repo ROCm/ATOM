@@ -1243,7 +1243,8 @@ mod h_prepare_chat_generate {
     use crate::routers::prepare::generation_payload::GenerationPayload;
     use crate::routers::prepare::response_context::{ProtocolRequest, ResponseContext};
     use crate::routers::prepare::{
-        lookup_tokenizer, prepare_chat, prepare_chat_with, prepare_generate,
+        lookup_tokenizer, prefix_completion::AssistantPrefix, prepare_chat,
+        prepare_chat_continuing, prepare_chat_with, prepare_generate,
     };
     use crate::routers::test_mocks;
 
@@ -1329,6 +1330,28 @@ mod h_prepare_chat_generate {
         )
         .expect("HF tokenizer must succeed");
         assert_eq!(bridge.prompt_opener.as_deref(), Some("<think>"));
+
+        // A content prefix closes the opened channel and the reply is all answer.
+        let prefix = AssistantPrefix {
+            content: "Sure".into(),
+            reasoning_content: None,
+        };
+        let (payload, continued) = prepare_chat_continuing(
+            opened(),
+            None,
+            Some("m".into()),
+            components.as_ref(),
+            None,
+            true,
+            Some(&prefix),
+        )
+        .expect("HF tokenizer must succeed");
+        assert!(payload.text.ends_with("<think></think>Sure"));
+        assert_eq!(continued.prompt_opener, None);
+        let ProtocolRequest::Chat(chat) = &continued.original else {
+            panic!("a chat")
+        };
+        assert!(!chat.separate_reasoning);
     }
 
     #[test]

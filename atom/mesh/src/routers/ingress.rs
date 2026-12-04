@@ -98,6 +98,13 @@ pub enum Api {
     Generate,
 }
 
+/// ATOM's `/beta` routes (DeepSeek's beta contract), each its `/v1` API's
+/// body: ATOM standalone's Rust frontend serves them (`server.rs`).
+pub(crate) const ATOM_BETA_PATHS: [(&str, &str); 2] = [
+    ("/beta/chat/completions", "/v1/chat/completions"),
+    ("/beta/completions", "/v1/completions"),
+];
+
 #[derive(Clone, Copy)]
 pub struct EndpointSpec {
     pub path: &'static str,
@@ -167,6 +174,10 @@ impl EndpointSpec {
 
     pub fn find(path: &str) -> Option<&'static Self> {
         let path = path.split('?').next().unwrap_or(path);
+        let path = ATOM_BETA_PATHS
+            .iter()
+            .find_map(|(beta, v1)| (*beta == path).then_some(*v1))
+            .unwrap_or(path);
         Self::ALL.iter().find(|spec| spec.path == path)
     }
 
@@ -179,7 +190,10 @@ impl EndpointSpec {
         .response(request.uri().path())
     }
 
-    async fn inference(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    pub(crate) async fn inference(
+        State(state): State<Arc<AppState>>,
+        request: Request,
+    ) -> Response {
         let (parts, body) = request.into_parts();
         let path = parts.uri.path().to_owned();
         let router = &state.router;
