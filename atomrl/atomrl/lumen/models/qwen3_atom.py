@@ -16,7 +16,11 @@ trainer's logprob of a token equals the one rollout recorded:
 - RoPE: aiter's cached neox rotary; activation: ``silu_and_mul``.
 
 Attention is the packed q_len=1 path of ``engine/training/packing.py``.
-Backwards are plain matmuls and aiter's RMSNorm backward.
+Backwards are plain matmuls, PyTorch ops for ``silu_and_mul`` and RoPE, and
+aiter's RMSNorm backward. Bit-for-bit agreement with rollout covers the forward
+logprobs only. Gradients are not claimed to be bit-reproducible: they sum over
+the micro-batch's tokens, so they depend on its size, and the attention
+backward (``engine/training/packing.py``) is not a bitwise replay of the forward.
 
 Qwen3-MoE blocks route with ``fused_route`` on gate logits from ``router_gemm``
 (ATOMRL_BI_ROUTER_GEMM=1) or the BF16 linear above, and run the batch-invariant
@@ -246,6 +250,8 @@ class _SiluAndMulFn(torch.autograd.Function):
         (x,) = ctx.saved_tensors
         d = x.shape[-1] // 2
         gate, up = x[..., :d], x[..., d:]
+        # The exact derivative of silu(gate) * up in PyTorch ops, in x's dtype. The
+        # forward is aiter's fused kernel, so the two need not round alike.
         sig = torch.sigmoid(gate)
         d_gate = grad_out * up * (sig + gate * sig * (1.0 - sig))
         d_up = grad_out * (gate * sig)
@@ -315,9 +321,10 @@ class _RoPEFn(torch.autograd.Function):
     def backward(ctx, grad_q, grad_k):
         (positions,) = ctx.saved_tensors
         index = positions.reshape(-1)
-        # The cache is (positions, 1, 1, rotary_dim / 2), as forward_native squeezes it.
-        cos = ctx.rotary.cos_cache.index_select(0, index).squeeze(-2).squeeze(-2)
-        sin = ctx.rotary.sin_cache.index_select(0, index).squeeze(-2).squeeze(-2)
+        # One row of rotary_dim / 2 per position, whether the cache is stored as
+        # (positions, 1, 1, rotary_dim / 2) or with fewer singleton dims.
+        cos = ctx.rotary.cos_cache.index_select(0, index).reshape(index.shape[0], -1)
+        sin = ctx.rotary.sin_cache.index_select(0, index).reshape(index.shape[0], -1)
         grad_q = _apply_rotary_emb(grad_q, cos, -sin, True)
         grad_k = _apply_rotary_emb(grad_k, cos, -sin, True)
         return grad_q, grad_k, None, None

@@ -923,3 +923,79 @@ def test_add_rmsnorm_backward_returns_two_dx_tensors():
     assert dx is not dres
     assert dx.data_ptr() != dres.data_ptr()
     assert torch.equal(dx, dres)
+
+
+def test_pool_grow_starts_from_zeros_not_allocator_leftovers(monkeypatch):
+    """Rows no step wrote read as zeros; ``torch.empty`` would fill them with NaN here."""
+    monkeypatch.setattr(decode_align, "_num_slots", 1)
+    monkeypatch.setattr(decode_align, "_pool_cap", lambda: 16)
+    fill = torch.utils.deterministic.fill_uninitialized_memory
+    torch.utils.deterministic.fill_uninitialized_memory = True
+    torch.use_deterministic_algorithms(True)
+    try:
+        like = torch.ones(4, 2, 8)
+        k, v = decode_align._pool_grow(types.SimpleNamespace(), like)
+        grown = types.SimpleNamespace()
+        decode_align._pool_grow(grown, like)
+        monkeypatch.setattr(decode_align, "_num_slots", 9)
+        k2, v2 = decode_align._pool_grow(grown, like)
+    finally:
+        torch.use_deterministic_algorithms(False)
+        torch.utils.deterministic.fill_uninitialized_memory = fill
+    for pool in (k, v, k2, v2):
+        assert torch.count_nonzero(pool) == 0
+    assert k2.shape[0] == 16 * 16
+
+
+@pytest.mark.parametrize("new,end", [(-1, 4), (3, 2)])
+def test_step_spans_rejects_new_rows_that_are_not_a_tail_of_the_context(new, end):
+    with pytest.raises(ValueError, match="tail of the context"):
+        decode_align._step_spans([new], [end])
+    assert decode_align._step_spans([2, 1], [5, 3]) == [(0, 2, 3, 5), (2, 3, 2, 3)]
+
+
+def test_rowinv_config_refuses_a_block_k_that_halves_below_the_dot_minimum(
+    tmp_path, monkeypatch
+):
+    aligned_bf16 = pytest.importorskip("atomrl.lumen.ops.aligned_bf16")
+    table = tmp_path / "tiles.csv"
+    table.write_text(
+        "n,k,max_m,block_m,block_n,block_k,num_warps,num_stages\n"
+        "0,0,inf,16,16,32,4,2\n"
+        "64,192,inf,16,16,48,4,2\n"
+    )
+    monkeypatch.setenv("ATOMRL_ROWINV_TABLE", str(table))
+    assert aligned_bf16._config(8, 64, 192)[2] == 48
+    assert aligned_bf16._config(8, 7, 4096)[2] == 32
+    # K=100 halves 48 -> 24 -> 12 -> 6 -> 3 -> 1 on the (64, 192) row's tile.
+    with pytest.raises(ValueError, match="no BLOCK_K >= 16"):
+        aligned_bf16._config(8, 64, 100)
+    monkeypatch.delenv("ATOMRL_ROWINV_TABLE")
+    shipped = aligned_bf16._load_table(str(aligned_bf16._TABLE_PATH))
+    for n, k in shipped:
+        if k and k % 32 == 0:
+            assert aligned_bf16._config(1, n, k)[2] >= 16
+
+
+def test_rope_backward_takes_the_cache_with_or_without_singleton_dims():
+    q_dim, half, n = 8, 4, 5
+    cos4 = torch.rand(16, 1, 1, half)
+    sin4 = torch.rand(16, 1, 1, half)
+    positions = torch.tensor([3, 0, 7, 7, 15])
+    grad_q = torch.randn(n, 2, q_dim)
+    grad_k = torch.randn(n, 1, q_dim)
+
+    def run(cos, sin):
+        ctx = types.SimpleNamespace(
+            rotary=types.SimpleNamespace(cos_cache=cos, sin_cache=sin),
+            saved_tensors=(positions,),
+        )
+        return qwen3_atom._RoPEFn.backward(ctx, grad_q, grad_k)[:2]
+
+    ref = run(cos4, sin4)
+    for cos, sin in (
+        (cos4.view(16, 1, half), sin4.view(16, 1, half)),
+        (cos4.view(16, half), sin4.view(16, half)),
+    ):
+        for got, want in zip(run(cos, sin), ref):
+            assert torch.equal(got, want)
