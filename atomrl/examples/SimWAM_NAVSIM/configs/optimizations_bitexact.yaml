@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+# Bit-identical mode: the switches of optimizations.yaml that change results are off, so a run is
+# bit-identical to the same run with every patch of this example off (README.md).
+
+lumen:
+  aiter_conv: false
+  sdpa_drop_true_masks: false
+  sdpa_aiter_backward: false
+  sdpa_aiter_backward_deterministic: false
+  aiter_layernorm: false
+
+simwam:
+  batched_gemm: false
+  batched_logp_nograd: false
+  prefill_graph: false
+  xattn_kv: false
+  aiter_rmsnorm: false
