@@ -155,6 +155,36 @@ def _worker(rank, world, store, result):
         torch.cuda.synchronize()
         if not torch.equal(out, want):
             bad.append(f"ties bs={bs}: {(out != want).sum().item()} ids not the lowest")
+    # All-NaN rows (the warm-up's, over an unwritten fp8 KV pool) beside normal
+    # rows: no tile hits them, they are pushed as NOHIT and answer id 0, as the
+    # whole-vocab op does; eagerly and replayed over both epoch parities.
+    bs = 8
+    base, anchors = _inputs(4242, bs, 7, False, dev)
+    base[2] = float("nan")
+    base[5] = float("nan")
+    ref = _reference(base, anchors, w1, w2)
+    shard_buf = base[:, :, lo : lo + v_local].clone()
+    out = torch.full((bs, 7), -1, dtype=torch.int64, device=dev)
+    state.run(shard_buf, anchors, w1, w2, out, lo)
+    torch.cuda.synchronize()
+    if not torch.equal(out, ref) or bool(out[[2, 5]].any()):
+        bad.append(
+            f"nan rows eager: {out[[2, 5]].tolist()} vs ref {ref[[2, 5]].tolist()}"
+        )
+    dist.barrier()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        state.run(shard_buf, anchors, w1, w2, out, lo)
+    for rep in range(4):  # both parities, twice
+        out.fill_(-1)
+        torch.cuda.synchronize()
+        dist.barrier()
+        graph.replay()
+        torch.cuda.synchronize()
+        if not torch.equal(out, ref):
+            bad.append(
+                f"nan rows graph rep={rep}: {(out != ref).sum().item()} ids differ"
+            )
     with open(f"{result}.{rank}", "w") as f:
         f.write("\n".join(bad))
     dist.barrier()
