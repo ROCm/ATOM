@@ -2,21 +2,14 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """What the device gate asks the runtime instead of assuming: the target ISA and wave width the step's code object
-was built for (read from the code object), the device's ASIC revision (HSA agent info) and how many CTAs of the step
-the device keeps resident (HIP occupancy of the loaded code object). No sysfs path and no device constant.
+was built for (read from the code object) and how many CTAs of the step the device keeps resident (HIP occupancy of the
+loaded code object). No sysfs path and no device constant.
 """
 
 import ctypes
 
 from atom.mono.runtime.compile import _note_uint
 
-# HSA (hsa.h, hsa_ext_amd.h): agent attributes. hsa_agent_get_info takes the agent handle (a uint64) by value.
-_HSA_AGENT_INFO_DEVICE = 17
-_HSA_DEVICE_TYPE_GPU = 1
-_HSA_AMD_AGENT_INFO_BDFID = 0xA006  # bus << 8 | device << 3 | function
-_HSA_AMD_AGENT_INFO_DOMAIN = 0xA00F
-_HSA_AMD_AGENT_INFO_ASIC_REVISION = 0xA012
-_HSA_SONAMES = ("libhsa-runtime64.so.1", "libhsa-runtime64.so")
 _HIP_SONAMES = ("libamdhip64.so", "libamdhip64.so.7", "libamdhip64.so.6")
 
 
@@ -65,56 +58,6 @@ def code_object_target(elf: bytes) -> tuple[str | None, int | None]:
     if target is not None and target.count("-") >= 4:
         isa = target.split("-", 4)[-1].split(":")[0]
     return isa, _note_uint(elf, b".wavefront_size", optional=True)
-
-
-def asic_revision(props) -> int | None:
-    """The ASIC revision of the GPU ``props`` (``torch.cuda.get_device_properties``) describes, from the HSA agent
-    (HSA_AMD_AGENT_INFO_ASIC_REVISION) matched by PCI domain and location; None when the runtime does not say.
-    """
-    try:
-        hsa = _load(_HSA_SONAMES)
-        found = []
-        want_loc = (int(props.pci_bus_id) << 8) | (int(props.pci_device_id) << 3)
-        want_dom = int(props.pci_domain_id)
-        cb_t = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p)
-        hsa.hsa_agent_get_info.argtypes = [
-            ctypes.c_uint64,
-            ctypes.c_int,
-            ctypes.c_void_p,
-        ]
-        hsa.hsa_iterate_agents.argtypes = [cb_t, ctypes.c_void_p]
-
-        def info(agent, attr, ctype):
-            out = ctype()
-            if hsa.hsa_agent_get_info(agent, attr, ctypes.byref(out)):
-                raise OSError(f"hsa_agent_get_info {attr:#x}")
-            return out.value
-
-        def visit(agent, _):
-            try:
-                if (
-                    info(agent, _HSA_AGENT_INFO_DEVICE, ctypes.c_int)
-                    != _HSA_DEVICE_TYPE_GPU
-                ):
-                    return 0
-                if (
-                    info(agent, _HSA_AMD_AGENT_INFO_DOMAIN, ctypes.c_uint32) == want_dom
-                    and info(agent, _HSA_AMD_AGENT_INFO_BDFID, ctypes.c_uint32) & ~0x7
-                    == want_loc
-                ):
-                    found.append(
-                        info(agent, _HSA_AMD_AGENT_INFO_ASIC_REVISION, ctypes.c_uint32)
-                    )
-            except OSError:
-                pass
-            return 0
-
-        cb = cb_t(visit)
-        if hsa.hsa_iterate_agents(cb, None):
-            return None
-        return found[0] if found else None
-    except (OSError, AttributeError, ValueError, TypeError):
-        return None
 
 
 def blocks_per_cu(elf: bytes, symbol: str, threads: int, dyn_smem: int) -> int:

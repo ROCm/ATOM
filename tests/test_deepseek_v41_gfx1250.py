@@ -243,42 +243,31 @@ def test_every_kernel_is_asked():
     assert seen == [("step_kernel", 256, 315920), ("draft_kernel", 256, 1000)]
 
 
-def test_an_a0_by_hsa_revision_is_refused_at_any_cu_count():
-    why = real_device_refusal(gate_props(cus=256), revision=0)
-    assert why is not None and "A0" in why and "B0 only" in why
-
-
-def test_a_b0_or_an_unknown_revision_passes():
-    assert real_device_refusal(gate_props(), revision=1) is None
-    assert real_device_refusal(gate_props(), revision=None) is None
-
-
-def test_the_revision_comes_from_the_hsa_agent(monkeypatch):
-    monkeypatch.setattr(gate_query, "asic_revision", lambda props: 0)
-    assert "A0" in real_device_refusal(gate_props())
-
-
-def test_hsa_that_cannot_be_loaded_says_nothing(monkeypatch):
-    def no_lib(names):
-        raise OSError("no hsa")
-
-    monkeypatch.setattr(gate_query, "_load", no_lib)
-    assert gate_query.asic_revision(gate_props()) is None
+def test_an_a0_is_refused_by_its_isa_at_any_cu_count():
+    # an A0 names itself gfx1250-strict: the B0 step's code object does not match, 256 CUs or 192
+    for cus in (256, 192):
+        why = config.admission_refusal(
+            one(), gate_props(cus=cus, arch="gfx1250-strict"), resident(1)
+        )
+        assert why is not None and "gfx1250-strict" in why
 
 
 def test_a_cu_mask_in_the_environment_refuses(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setenv("HSA_CU_MASK", "0:0-191")
-    why = real_device_refusal(gate_props(), revision=1)
+    why = real_device_refusal()
     assert why is not None and "HSA_CU_MASK=0:0-191" in why
 
 
 def test_a_blank_cu_mask_does_not_refuse(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setenv("HSA_CU_MASK", "  ")
-    assert real_device_refusal(gate_props(), revision=1) is None
+    assert real_device_refusal() is None
 
 
 def test_no_gpu_no_device_refusal(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setenv("HSA_CU_MASK", "0:0-191")
     assert real_device_refusal() is None
 
 
