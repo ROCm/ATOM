@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The row floor that routes MiniMax-M3 sparse selection to ASM.
 
 `_gluon_one_pass_max_rows` is where split-KV stops buying parallelism, so it has
@@ -9,8 +11,9 @@ still match, and only a row sweep in the 33..64 band shows the loss.
 
 #2205 shipped without a test here because the floor "needs aiter and a live CUDA
 device, neither of which CI has". The device is only read for one integer, so
-stubbing `get_device_properties` turns this into arithmetic that runs anywhere
-aiter imports -- which is what makes the factor testable at all.
+stubbing `get_device_properties` turns this into arithmetic -- which is what
+makes the factor testable at all. Importing sparse_attn still needs aiter and a
+GPU for it.
 """
 
 from __future__ import annotations
@@ -18,9 +21,11 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("triton", reason="sparse_attn defines @triton.jit kernels")
-pytest.importorskip("aiter", reason="the floor reads aiter's own split ladder")
+# sparse_attn defines @triton.jit kernels, and the floor reads aiter's own
+# split ladder: its modules import only where aiter sees a GPU.
+require_gpu_stack(reason="the floor reads aiter's own split ladder")
 
 import torch
 from aiter.ops.triton.gluon import pa_decode_gluon

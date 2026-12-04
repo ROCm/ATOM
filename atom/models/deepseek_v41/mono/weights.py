@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The loaded layer tensors the mono kernels read in place.
 
 Nothing is copied or re-laid-out: a kernel reads a tensor where the original
@@ -15,7 +16,7 @@ from dataclasses import dataclass
 import torch
 
 from atom.models.deepseek_v41.config import AttentionMode
-from atom.models.deepseek_v41.mono.kernels.dims import SHARED_PAD, Dims
+from atom.models.deepseek_v41.mono.kernels.dims import SHARED_PAD, SORT_NETS, Dims
 from atom.mono.plan.shard import Shard, padded
 from atom.mono.runtime.consensus import MonoUnsupported
 
@@ -67,8 +68,8 @@ def expected(
         config.moe_intermediate_size, "routed intermediate"
     )
     inter_padded = -(-inter // MOE_PAD) * MOE_PAD
-    # the shared expert's rank share, padded as the loader pads it (``SHARED_PAD``)
-    sh_inter = padded(
+    # the shared expert's rank share as the loader stores it (``SHARED_PAD``)
+    sh_stored = padded(
         shard.split(config.moe_intermediate_size, "shared intermediate"), SHARED_PAD
     )
     mix = hc * (hc + 2)
@@ -92,8 +93,8 @@ def expected(
             config.num_attention_heads * head_dim // config.o_groups,
         ),
         "attn.wo_b": (hidden, groups * o_rank),
-        "ffn.shared_experts.gate_up_proj": (2 * sh_inter, hidden),
-        "ffn.shared_experts.w2": (hidden, sh_inter),
+        "ffn.shared_experts.gate_up_proj": (2 * sh_stored, hidden),
+        "ffn.shared_experts.w2": (hidden, sh_stored),
     }
     if mode in (AttentionMode.FULL, AttentionMode.REINDEX):
         index_heads, index_dim = config.index_n_heads, config.index_head_dim
@@ -112,13 +113,12 @@ def expected(
 def bind_layer(block, config, dims: Dims, moe_tp: int = 1) -> LayerWeights:
     """``block``'s parameters, each checked against ``expected``."""
     spec = block.attn.spec
-    method = block.ffn.experts.quant_method
+    experts = block.ffn.experts
+    method = experts.quant_method
     # K2b runs the original path's A8W4: w13 gate / up interleaved a 16-row
     # tile, MXFP8 activations
-    if not (
-        getattr(method, "is_guinterleave", False)
-        and getattr(method, "fp8_activations", False)
-    ):
+    interleaved = getattr(method, "is_guinterleave", False)
+    if not (interleaved and getattr(method, "fp8_activations", False)):
         raise MonoUnsupported(
             f"layer {spec.layer_id}: routed experts not A8W4 (interleaved gate/up "
             "rows, MXFP8 activations)"
@@ -144,3 +144,10 @@ def bind_layer(block, config, dims: Dims, moe_tp: int = 1) -> LayerWeights:
 def bind_model(model, dims: Dims, moe_tp: int = 1) -> list[LayerWeights]:
     """Every decoder block of the V4.1 runtime model, in layer order."""
     return [bind_layer(block, model.config, dims, moe_tp) for block in model.layers]
+
+
+def refuse_unsorted_experts(experts: int) -> None:
+    """``MonoUnsupported`` where the MoE's route lanes have no sorting network
+    for ``experts`` routed experts (``kernels.dims.SORT_NETS``)."""
+    if experts // 64 not in SORT_NETS:
+        raise MonoUnsupported(f"{experts} routed experts: no route lane sort")

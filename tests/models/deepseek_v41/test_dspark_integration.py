@@ -8,10 +8,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from conftest import require_gpu_stack
 
 from tests.attentions.deepseek_v41.helpers import PagedRequest, begin_step
 
-pytest.importorskip("aiter", reason="the draft stack builds AITER-backed layers")
+require_gpu_stack("aiter", reason="the draft stack builds AITER-backed layers")
 
 from torch import nn
 
@@ -25,6 +26,7 @@ from tests.attentions.deepseek_v41.helpers import metadata_buffers, stage_query_
 
 def test_v41_draft_uses_shared_block_capture():
     proposer = DSparkProposer.__new__(DSparkProposer)
+    proposer._fused_meta = False  # the generic block metadata path
     proposer.model = DeepseekV41DSpark.__new__(DeepseekV41DSpark)
     nn.Module.__init__(proposer.model)
     (block,) = proposer._declare_draft_graphs()
@@ -204,6 +206,7 @@ def capture_fixture(monkeypatch):
     nn.Module.__init__(draft)
     draft.config = SimpleNamespace(engram_layer_ids=())
     proposer = DSparkProposer.__new__(DSparkProposer)
+    proposer._fused_meta = False  # the generic block metadata path
     proposer.model = draft
     proposer.speculative_config = SimpleNamespace(
         draft_model_hf_config=SimpleNamespace(dspark_target_layer_ids=(0,)),
@@ -355,6 +358,10 @@ def test_draft_graph_replay_reads_serving_slots_after_reorder(monkeypatch, two_s
     draft.draft_src_buffers = dspark_ops.DraftSrcBuffers(4, 5)
     monkeypatch.setattr(dspark_ops, "two_source_draft", lambda: two_source)
     draft.draft_kv_dtype = "auto"
+    # Unshared, as the constructor leaves them: `block_backbone` then builds
+    # the step's index lists itself (no `fused_draft_prologue`), the ones this
+    # test checks; `draft_hidden` below never reads the embedding.
+    draft.embed = draft.head = None
     layer = nn.Module()
     layer.attn = nn.Module()
     layer.attn.spec = SimpleNamespace(layer_id=0)

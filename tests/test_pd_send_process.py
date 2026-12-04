@@ -39,6 +39,7 @@ from test_mha_landing import (  # noqa: F401 - host_gather, host_streams: autous
     mc,
 )
 
+from atom.config import KVCacheTensor
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.mooncake import send_process as sp
 from atom.kv_transfer.disaggregation.staging_config import staging_reserve_bytes
@@ -772,7 +773,7 @@ def test_registration_hands_the_pool_to_the_send_process_and_registers_nothing(
         pages=[PageRegion(region, view=view)], slot_regions=[], swa_block_regions=[]
     )
     transfer.set_block_count(12)
-    stage.register_kv_caches({"layer": None}, transfer_tensors=transfer)
+    stage.register_kv_caches({"layer": KVCacheTensor(0)}, transfer_tensors=transfer)
     assert started == [(stage, {0: view})] and stage._send_process == "link"
     stage.transfer_engine.batch_register_memory.assert_not_called()
     stage.transfer_engine.register_memory.assert_not_called()
