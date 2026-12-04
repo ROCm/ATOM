@@ -1,6 +1,6 @@
 # Lumen DSV4 Patch Registry
 
-> **Full catalog (recommended):** [Megatron Patch Registry](../../lumen-docs/docs/source/advance/patch_registry.md) in the Lumen docs.
+> **Full catalog (recommended):** the Megatron patch registry in [`atomrl/lumen/patches/`](../../../atomrl/lumen/patches/).
 
 Quick reference for DSV4 developers. Each patch is registered in `lumen/patches/` with a **phase** and optional **tags**.
 Tag filtering on the SOURCE CLI:
