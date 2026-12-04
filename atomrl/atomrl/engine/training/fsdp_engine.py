@@ -120,6 +120,7 @@ class FSDP2Engine(BaseEngine):
         self.module: nn.Module | None = None
         self.optimizer: torch.optim.Optimizer | None = None
         self.lr_scheduler = None
+        self.draft_capture_service = None
 
     @property
     def is_param_offload_enabled(self) -> bool:
@@ -368,17 +369,29 @@ class FSDP2Engine(BaseEngine):
 
         input_ids = micro_batch["input_ids"].to(device)
 
+        capture = None
         packed = micro_batch.get("_packed")
         if packed is not None:
             # Packed (varlen) forward: no pad tokens, exact per-token positions.
-            raw_output = self.module(
-                input_ids=packed.input_ids,
-                position_ids=packed.position_ids,
-                attention_mask=None,
-                use_cache=False,
+            capture_service = getattr(self, "draft_capture_service", None)
+            capture_context = (
+                capture_service.capture(packed, micro_batch["draft_loss_mask"])
+                if capture_service is not None and capture_service.enabled
+                else nullcontext(None)
             )
+            # Hooks exist only for this initial policy forward. In particular,
+            # they are gone before loss/backward can trigger checkpoint recompute.
+            with capture_context as capture:
+                raw_output = self.module(
+                    input_ids=packed.input_ids,
+                    position_ids=packed.position_ids,
+                    attention_mask=None,
+                    use_cache=False,
+                )
             logits = raw_output.logits if hasattr(raw_output, "logits") else raw_output
             model_output = self._prepare_packed_outputs(logits, packed, micro_batch)
+            if capture is not None and capture.batch is not None:
+                model_output["draft_teacher_batch"] = capture.batch
         else:
             attention_mask = micro_batch.get("attention_mask")
             position_ids = micro_batch.get("position_ids")
@@ -394,12 +407,19 @@ class FSDP2Engine(BaseEngine):
 
             model_output = self._prepare_model_outputs(logits, input_ids, micro_batch)
 
-        if loss_function is not None:
-            loss, metrics = loss_function(model_output=model_output, data=micro_batch)
-        else:
-            assert forward_only
-            loss = torch.tensor(0.0, device=device)
-            metrics = {}
+        try:
+            if loss_function is not None:
+                loss, metrics = loss_function(
+                    model_output=model_output, data=micro_batch
+                )
+            else:
+                assert forward_only
+                loss = torch.tensor(0.0, device=device)
+                metrics = {}
+        finally:
+            model_output.pop("draft_teacher_batch", None)
+            if capture is not None:
+                capture.batch = None
 
         # The score-centering head ([mb, S-1, k]) is only needed by the loss;
         # keeping it in the per-step outputs would hold it for every micro.
@@ -446,7 +466,7 @@ class FSDP2Engine(BaseEngine):
         logits: torch.Tensor,
         packed: Any,
         micro_batch: dict[str, Any],
-    ) -> dict[str, torch.Tensor]:
+    ) -> dict[str, Any]:
         """Compute log_probs (and optionally entropy) from packed (flat) logits.
 
         Mirrors :meth:`_prepare_model_outputs` but on the varlen-packed forward,
@@ -613,6 +633,10 @@ class FSDP2Engine(BaseEngine):
                         dummy["response_mask"] = torch.zeros_like(
                             dummy["response_mask"]
                         )
+                    if isinstance(dummy.get("draft_loss_mask"), torch.Tensor):
+                        dummy["draft_loss_mask"] = torch.zeros_like(
+                            dummy["draft_loss_mask"]
+                        )
                     batches.append(dummy)
         return batches
 
@@ -631,7 +655,7 @@ class FSDP2Engine(BaseEngine):
                 for key, val in o["metrics"].items():
                     aggregated_metrics.setdefault(key, []).append(val)
 
-        concat_output: dict[str, torch.Tensor] = {}
+        concat_output: dict[str, Any] = {}
         for key, vals in model_output.items():
             if all(isinstance(v, torch.Tensor) for v in vals):
                 concat_output[key] = torch.cat(vals, dim=0)

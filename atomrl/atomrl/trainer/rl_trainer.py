@@ -6126,6 +6126,12 @@ class RLTrainer:
                 rollout_lp=rollout_lp,
                 rollout_ragged=rollout_ragged,
             )
+            if self.config.policy.draft.enabled:
+                from atomrl.draft_capture import build_full_width_draft_loss_mask
+
+                tensors["draft_loss_mask"] = build_full_width_draft_loss_mask(
+                    response_mask
+                )
             batch = DataProto(
                 tensors=tensors,
                 meta={

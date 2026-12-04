@@ -12,11 +12,13 @@ import pytest
 from atomrl.core.config import (
     AlgorithmConfig,
     AtomRLConfig,
+    ControllerConfig,
     DatasetConfig,
     DraftModelConfig,
     EvalConfig,
     PolicyConfig,
     PolicyDraftConfig,
+    RayControllerConfig,
     SpecDistillConfig,
     WeightSyncConfig,
 )
@@ -104,17 +106,47 @@ def test_policy_draft_defaults() -> None:
 
 def test_enabled_policy_draft_accepts_atom_rollout() -> None:
     config = AtomRLConfig(
+        controller=ControllerConfig(ray=RayControllerConfig(enabled=True)),
         policy=PolicyConfig(
             generation_backend="atom",
             draft=PolicyDraftConfig(
                 enabled=True,
                 model_name="deepseek-ai/dspark_qwen3_8b_block7",
             ),
-        )
+        ),
     )
 
     assert config.policy.draft.enabled is True
     assert config.policy.draft.model_name == "deepseek-ai/dspark_qwen3_8b_block7"
+
+
+def test_enabled_policy_draft_requires_ray_controller() -> None:
+    with pytest.raises(ValueError, match="controller\\.ray\\.enabled"):
+        AtomRLConfig(
+            policy=PolicyConfig(
+                generation_backend="atom",
+                draft=PolicyDraftConfig(
+                    enabled=True,
+                    model_name="deepseek-ai/dspark_qwen3_8b_block7",
+                ),
+            )
+        )
+
+
+@pytest.mark.parametrize("training_backend", ["megatron", "megatron_native"])
+def test_enabled_policy_draft_requires_fsdp2(training_backend: str) -> None:
+    with pytest.raises(ValueError, match="training_backend.*fsdp"):
+        AtomRLConfig(
+            controller=ControllerConfig(ray=RayControllerConfig(enabled=True)),
+            policy=PolicyConfig(
+                training_backend=training_backend,
+                generation_backend="atom",
+                draft=PolicyDraftConfig(
+                    enabled=True,
+                    model_name="deepseek-ai/dspark_qwen3_8b_block7",
+                ),
+            ),
+        )
 
 
 def test_enabled_policy_draft_requires_model_name() -> None:
@@ -243,6 +275,7 @@ def test_qwen3_8b_rl_dspark_example_is_one_gpu_atom_config() -> None:
     assert config.policy.model_name == "Qwen/Qwen3-8B"
     assert config.policy.generation_backend == "atom"
     assert config.policy.draft.enabled is True
+    assert config.policy.draft.target_layer_ids == [1, 9, 17, 25, 33]
     assert config.policy.draft.model_name == "deepseek-ai/dspark_qwen3_8b_block7"
     assert atom_cfg.engine_kwargs == {
         "method": "dspark",

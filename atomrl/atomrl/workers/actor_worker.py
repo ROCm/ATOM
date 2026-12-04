@@ -212,6 +212,15 @@ class AtomActorWorker(BaseWorker):
 
         self._engine.initialize()
 
+        draft_cfg = policy.get("draft", {}) or {}
+        if backend_key in ("fsdp", "fsdp2") and bool(draft_cfg.get("enabled", False)):
+            from atomrl.draft_capture import DraftCaptureService
+
+            self._engine.draft_capture_service = DraftCaptureService(
+                self._engine.module,
+                target_layer_ids=draft_cfg["target_layer_ids"],
+            )
+
         self._dispatch_dp_rank = self._engine.get_data_parallel_rank()
         self._is_collect = self._engine.is_mp_src_rank_with_outputs()
         self._log.info(

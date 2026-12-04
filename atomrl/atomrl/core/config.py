@@ -452,6 +452,7 @@ class PolicyDraftConfig:
     enabled: bool = False
     model_name: str | None = None
     speculator_type: str = "dspark"
+    target_layer_ids: list[int] = field(default_factory=lambda: [1, 9, 17, 25, 33])
     loss_weight: float = 1.0
     learning_rate: float = 1e-4
     num_anchors: int = 32
@@ -471,6 +472,16 @@ class PolicyDraftConfig:
         if self.speculator_type != "dspark":
             raise ValueError(
                 "policy.draft.speculator_type must be 'dspark' in the first version"
+            )
+        if (
+            not self.target_layer_ids
+            or any(
+                type(value) is not int or value < 0 for value in self.target_layer_ids
+            )
+            or len(set(self.target_layer_ids)) != len(self.target_layer_ids)
+        ):
+            raise ValueError(
+                "policy.draft.target_layer_ids must be distinct non-negative integers"
             )
         for field_name in ("loss_weight", "learning_rate", "loss_decay_gamma"):
             value = getattr(self, field_name)
@@ -1410,6 +1421,17 @@ class AtomRLConfig:
         ):
             raise ValueError(
                 "policy.draft.enabled=true requires policy.generation_backend='atom'"
+            )
+        if self.policy.draft.enabled and not self.controller.ray.enabled:
+            raise ValueError(
+                "policy.draft.enabled=true requires controller.ray.enabled=true"
+            )
+        if self.policy.draft.enabled and self.policy.training_backend.lower() not in (
+            "fsdp",
+            "fsdp2",
+        ):
+            raise ValueError(
+                "policy.draft.enabled=true requires policy.training_backend='fsdp2'"
             )
         if (
             self.quantization.training.mxfp4

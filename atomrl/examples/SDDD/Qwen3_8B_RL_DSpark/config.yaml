@@ -59,6 +59,7 @@ policy:
     enabled: true
     model_name: deepseek-ai/dspark_qwen3_8b_block7
     speculator_type: dspark
+    target_layer_ids: [1, 9, 17, 25, 33]
     loss_weight: 1.0
     learning_rate: 1.0e-4
     num_anchors: 32
