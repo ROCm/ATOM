@@ -258,6 +258,18 @@ class Qwen3DecoderLayer(nn.Module):
         hidden_states = self.mlp(hidden_states)
         return hidden_states, residual
 
+    @staticmethod
+    def aux_hidden_state(
+        output: tuple[torch.Tensor, torch.Tensor | None],
+    ) -> torch.Tensor:
+        """Reconstruct the semantic post-layer residual stream.
+
+        Qwen keeps the current sublayer output separate from the running
+        residual so fused RMSNorm can consume both on the next layer.
+        """
+        hidden_states, residual = output
+        return hidden_states if residual is None else hidden_states + residual
+
 
 @token_graph
 @support_torch_compile(
