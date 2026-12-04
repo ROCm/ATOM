@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The FP4 sparse indexer: the predicate, the ABI shapes, the KV pool, and one
 component cross-check against the bytes the production writer emits.
 
@@ -1004,7 +1007,7 @@ def _fp4_decode_scorer(monkeypatch, rows, width, seed, max_bs=None):
 def test_v4_fp4_decode_graph_replays_every_layout_of_its_batch(
     on_gfx950, monkeypatch, running_bs, max_q
 ):
-    """The row-group launch is planned from the sequence count and the query
+    """The mqa_rowgroup launch is planned from the sequence count and the query
     span, so a captured scorer is valid for every step sharing both -- the key
     a request bucket (`ReqGraph`) uses: rectangular, ragged, DP/CG-padded with
     empty sequences, and all-empty."""

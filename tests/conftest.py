@@ -14,6 +14,7 @@
 # import here is a declared dependency, so a plain CPU runner has them.
 
 import dataclasses
+import importlib.machinery
 import os
 import sys
 import types
@@ -410,17 +411,43 @@ def _is_kernel_module(name: str) -> bool:
 
 
 def _is_stand_in(module) -> bool:
-    """No file and no package directory behind it: built by a test in place
-    of the real module (`aiter_stub`'s fakes, a hand-made `ModuleType`, a
-    `MagicMock` put in `sys.modules`)."""
+    """Built by a test in place of the real module (`aiter_stub`'s fakes, a
+    hand-made `ModuleType`, a `MagicMock` put in `sys.modules`): not
+    installed code (``_is_installed``), nor a submodule an installed
+    extension module made."""
     if not isinstance(module, types.ModuleType):
         return True
+    return not (_is_installed(module) or _is_extension_submodule(module))
+
+
+def _is_installed(module) -> bool:
+    """Whether the module's code came from a file or a package directory on
+    disk: its ``__file__`` (which a module served under a second name keeps,
+    aiter's moved-path aliases, when its spec there names no origin), its
+    spec's origin, or a package path."""
     spec = vars(module).get("__spec__")
-    if spec is None:
+    files = (vars(module).get("__file__"), getattr(spec, "origin", None))
+    if any(isinstance(f, str) and os.path.isfile(f) for f in files):
         return True
-    if spec.origin is not None and os.path.exists(spec.origin):
-        return False
-    return not any(os.path.isdir(p) for p in spec.submodule_search_locations or ())
+    paths = getattr(spec, "submodule_search_locations", None) or ()
+    return any(os.path.isdir(p) for p in paths)
+
+
+def _is_extension_submodule(module) -> bool:
+    """Whether an installed extension module made ``module`` (nanobind /
+    pybind's ``def_submodule``: FlyDSL's ``_mlir.ir``, no spec, no file): its
+    parent is loaded from a shared object, and the module is that parent's
+    attribute of its name."""
+    parent_name, _, child = module.__name__.rpartition(".")
+    parent = sys.modules.get(parent_name)
+    spec = vars(parent).get("__spec__") if parent is not None else None
+    return (
+        isinstance(
+            getattr(spec, "loader", None), importlib.machinery.ExtensionFileLoader
+        )
+        and _is_installed(parent)
+        and vars(parent).get(child) is module
+    )
 
 
 def _from_stand_in(value) -> bool:

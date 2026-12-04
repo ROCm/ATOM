@@ -49,16 +49,17 @@ from atom.models.kimi_k3.mono.kernels.attention.kda import (
 )
 from atom.models.kimi_k3.mono.kernels.stages import moe as k2b
 from atom.mono.device import gemv
-from atom.mono.device.ops import kernel_symbol, load_ptr64, traced
+from atom.mono.device.ops import kernel_symbol, traced
 from atom.mono.device.ranks import peer_bases
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.device.sync import Mailbox, preg, sreg
 from atom.mono.plan.build_key import key_tuple, symbol_params
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
-from atom.mono.plan.layout import byte_layout, pair_layout
+from atom.mono.plan.layout import PeerLayout, Writers, byte_layout
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
 from atom.mono.runtime.debug import region_ids
+from atom.mono.runtime.kernels import builds
 
 O0 = NA  # the CTAs past AttnRes's: o_proj's first round, then the early GEMVs
 OTASKS = k2a.OTASKS  # 448
@@ -139,10 +140,14 @@ ABI = KernelAbi(
 )
 
 
-def peer_layout(s):
-    """K2a's AR and DG regions, then K2b's: name -> (byte offset, bytes)."""
-    pairs = {"ar": k2a.ar_pairs(s), "dg": k2a.dg_pairs(s), **k2b.peer_pairs(s)}
-    return pair_layout(pairs.items())
+def peer_layout(s) -> PeerLayout:
+    """K2a's AR and DG regions, then K2b's, every one put into by the TP
+    ranks."""
+    pairs = [("ar", k2a.ar_pairs(s)), ("dg", k2a.dg_pairs(s))]
+    pairs += list(k2b.peer_pairs(s).items())
+    return PeerLayout(
+        ((name, n, Writers.GROUP) for name, n in pairs), {Writers.GROUP: TP_}
+    )
 
 
 def peer_bytes(s):
@@ -243,12 +248,8 @@ def stage_routes(c, bid):
     stamp(c["tl_on"], c["tls"], c["tid"], 10)
 
 
-_BUILDS: dict = {}
-
-
+@builds(K2Build, ABI)
 def build(key: K2Build):
-    if key in _BUILDS:
-        return _BUILDS[key]
     s, ns = key.tokens, key.nblocks + 1
     # past one token group (``TG``) the per-token stages run a group at a
     # time, so their LDS holds one group; the latent ug multiplies is the
@@ -342,12 +343,11 @@ def build(key: K2Build):
         else:
             mb = Mailbox(layer)
         bases = peer_bases(peers, TP_)
-        own = load_ptr64(peers, rank)
+        own = bases[rank]
         peer = {}
         for region in k2b.PEER_REGIONS + ("ar", "dg"):
-            off = play[region][0]
-            peer[region] = [preg(b, off, region) for b in bases]
-            peer[region + "_own"] = preg(own, off, region)
+            peer[region] = [preg(b, play, region) for b in bases]
+            peer[region + "_own"] = preg(own, play, region)
         c = {
             "S": s,
             "G": G,
@@ -581,7 +581,6 @@ def build(key: K2Build):
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     ABI.check(k2, launch)
-    _BUILDS[key] = launch
     return launch
 
 
