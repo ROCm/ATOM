@@ -10,6 +10,9 @@ from atom.plugin.sglang.models.kimi_k3_processor import (
 from atom.plugin.sglang.patches.prefill_compile_only_patch import (
     apply_prefill_compile_only_patch,
 )
+from atom.plugin.sglang.patches.qwen4_moe_alias_patch import (
+    apply_qwen4_moe_alias_patch,
+)
 from atom.plugin.sglang.patches.triton_kernel_retention_patch import (
     apply_triton_kernel_retention_patch,
 )
@@ -266,6 +269,10 @@ def register_plugin() -> None:
     apply_prefill_compile_only_patch()
     apply_triton_kernel_retention_patch()
     apply_xgrammar_hip_bitmask_patch()
+    # SGLang parses the checkpoint during resolve_once, before any ATOM model
+    # exists, so this alias has to be installed here rather than in
+    # `get_hf_config`. Without it a `qwen4_moe` checkpoint dies in Transformers.
+    apply_qwen4_moe_alias_patch()
     from atom.plugin.sglang.attention_backend.gdn_replayssm import (
         install_sglang_replayssm_commit,
     )
