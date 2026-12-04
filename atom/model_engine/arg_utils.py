@@ -363,8 +363,9 @@ class EngineArgs:
             default="bf16",
             help="KV cache type. Default is 'bf16'. 'fp4' is MiniMax-M3.1's MXFP4 K/V "
             "or DeepSeek-V4.1's own FP4 KV; 'nvfp4' is MiniMax-M3.1's NVFP4 K/V "
-            "(needs --index-cache-dtype nvfp4); other models refuse them. M3's "
-            "conditions are in the configuration guide.",
+            "(needs --index-cache-dtype nvfp4) or DeepSeek-V3/R1's NVFP4 MLA "
+            "pages; other models refuse them. The conditions are in the "
+            "configuration guide.",
         )
         parser.add_argument(
             "--index-cache-dtype",
