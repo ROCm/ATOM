@@ -34,6 +34,20 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from atomrl.insight.api.events import KIND_GROUP, KIND_ROLLOUT_STATE
+from atomrl.insight.api.observer import NULL_OBSERVER, Observer
+from atomrl.insight.api.stages import SPAN_SYNC_DRAIN, SPAN_SYNC_PAUSE
+
+# Submission states, as Insight's rollout_state events name them.
+STATE_SUBMITTING = "submitting"
+STATE_BUDGET_BLOCKED = "budget_blocked"
+STATE_INFLIGHT_CAP = "inflight_cap"
+STATE_PAUSED = "paused"
+STATE_CLOSED = "closed"
+
+# How long close() waits for the rollout thread to exit.
+CLOSE_TIMEOUT_S = 10.0
+
 
 class GroupBackend(Protocol):
     """How the rollout starts, collects and scores prompt groups."""
@@ -63,6 +77,10 @@ class RolloutGroup:
     finished_version: int
     submitted_at: float
     finished_at: float
+    # The prompt index that identifies the group, and its response tokens when
+    # the backend reports them (for Insight).
+    index: int = -1
+    response_tokens: int = 0
 
 
 class StreamingRollout:
@@ -82,6 +100,7 @@ class StreamingRollout:
         start_version: int = 0,
         start_index: int = 0,
         poll_s: float = 0.05,
+        observer: Observer = NULL_OBSERVER,
     ) -> None:
         if groups_per_step < 1 or sync_every < 1 or max_inflight < 1:
             raise ValueError(
@@ -100,9 +119,14 @@ class StreamingRollout:
         self._partial = partial_rollout
         self._max_drops = max_consecutive_drops
         self._poll_s = poll_s
+        self._observer = observer
+        self._group_stats = getattr(backend, "group_stats", None)
+        self._state: str | None = None
+        self._queued_tokens = 0
+        self._pause_started_ns: int | None = None
 
         self._cv = threading.Condition()
-        self._inflight: dict[Any, tuple[int, float]] = {}
+        self._inflight: dict[Any, tuple[int, float, int]] = {}
         self._ready: deque[RolloutGroup] = deque()
         self._version = start_version
         self._next_index = start_index
@@ -152,16 +176,46 @@ class StreamingRollout:
             and self._budget_used() < self._budget
         )
 
+    def _submission_state(self) -> str:
+        """Why the rollout is or isn't submitting; called with ``_cv`` held."""
+        if self._stop:
+            return STATE_CLOSED
+        if not self._submitting:
+            return STATE_PAUSED
+        if len(self._inflight) >= self._max_inflight:
+            return STATE_INFLIGHT_CAP
+        if self._budget_used() >= self._budget:
+            return STATE_BUDGET_BLOCKED
+        return STATE_SUBMITTING
+
+    def _publish_state(self, state: str, **attrs: Any) -> None:
+        self._observer.emit(
+            KIND_ROLLOUT_STATE,
+            state,
+            version=self._version,
+            groups_in_flight=len(self._inflight),
+            groups_queued=len(self._ready),
+            tokens_queued=self._queued_tokens,
+            **attrs,
+        )
+
     def _run(self) -> None:
+        observed = self._observer.enabled
         try:
             while True:
                 with self._cv:
                     if self._stop:
                         return
                     while self._can_submit():
-                        handle = self._backend.submit(self._next_index)
+                        index = self._next_index
+                        handle = self._backend.submit(index)
                         self._next_index += 1
-                        self._inflight[handle] = (self._version, time.time())
+                        self._inflight[handle] = (self._version, time.time(), index)
+                    if observed:
+                        state = self._submission_state()
+                        if state != self._state:
+                            self._state = state
+                            self._publish_state(state)
                     handles = list(self._inflight)
                     if not handles:
                         self._cv.wait(self._poll_s)
@@ -176,13 +230,25 @@ class StreamingRollout:
                 self._cv.notify_all()
 
     def _record(self, handle: Any, rows: Any | None) -> None:
+        stats = (
+            self._group_stats(handle)
+            if self._group_stats is not None and self._observer.enabled
+            else None
+        )
+        tokens = int((stats or {}).get("response_tokens") or 0)
+        failure: RuntimeError | None = None
         with self._cv:
-            version, submitted_at = self._inflight.pop(handle)
+            version, submitted_at, index = self._inflight.pop(handle)
+            # A group that finishes after the closed state was published is one
+            # of that state's unresolved groups, and gets no event of its own.
+            late = self._state == STATE_CLOSED
+            finished_at = time.time()
+            finished_version = self._version
             self._finished += 1
             if rows is None:
                 self._consecutive_drops += 1
                 if self._max_drops and self._consecutive_drops >= self._max_drops:
-                    raise RuntimeError(
+                    failure = RuntimeError(
                         f"dynamic sampling dropped {self._consecutive_drops} prompt "
                         "groups in a row; check data difficulty / max_num_gen_batches."
                     )
@@ -190,12 +256,36 @@ class StreamingRollout:
                 self._consecutive_drops = 0
                 self._kept += 1
                 self._kept_since_sync += 1
+                self._queued_tokens += tokens
                 self._ready.append(
                     RolloutGroup(
-                        rows, version, self._version, submitted_at, time.time()
+                        rows,
+                        version,
+                        finished_version,
+                        submitted_at,
+                        finished_at,
+                        index,
+                        tokens,
                     )
                 )
             self._cv.notify_all()
+        if self._observer.enabled and not late:
+            self._observer.emit(
+                KIND_GROUP,
+                group_id=index,
+                start_version=version,
+                finish_version=finished_version,
+                submitted_wall_ns=int(submitted_at * 1e9),
+                finished_wall_ns=int(finished_at * 1e9),
+                kept=rows is not None,
+                rows=(stats or {}).get("rows"),
+                response_tokens=(stats or {}).get("response_tokens"),
+                replica=(stats or {}).get("replica"),
+            )
+        # Raised once the group is published, so its tokens stay in the
+        # accounting of the run that fails here.
+        if failure is not None:
+            raise failure
 
     # -- trainer side --------------------------------------------------------
 
@@ -217,6 +307,7 @@ class StreamingRollout:
             if self._error is not None:
                 raise RuntimeError("streaming rollout failed") from self._error
             groups = [self._ready.popleft() for _ in range(self._groups_per_step)]
+            self._queued_tokens -= sum(g.response_tokens for g in groups)
             queued, in_flight = len(self._ready), len(self._inflight)
             keep_rate = self._kept / max(1, self._finished)
             self._updates_since_sync += 1
@@ -243,6 +334,7 @@ class StreamingRollout:
     def before_sync(self) -> float:
         """Make the engine safe to load weights; return the seconds this blocked."""
         started = time.perf_counter()
+        started_ns = time.time_ns()
         with self._cv:
             self._submitting = False
             if not self._partial:
@@ -250,6 +342,9 @@ class StreamingRollout:
                     self._cv.wait(1.0)
         if self._partial:
             self._backend.pause()
+            self._pause_started_ns = time.time_ns()
+        elif self._observer.enabled:
+            self._observer.record_span(SPAN_SYNC_DRAIN, started_ns, time.time_ns())
         return time.perf_counter() - started
 
     def after_sync(self, rollout_version: int) -> None:
@@ -261,6 +356,14 @@ class StreamingRollout:
             self._updates_since_sync = 0
         if self._partial:
             self._backend.resume()
+            if self._pause_started_ns is not None and self._observer.enabled:
+                self._observer.record_span(
+                    SPAN_SYNC_PAUSE,
+                    self._pause_started_ns,
+                    time.time_ns(),
+                    version=rollout_version,
+                )
+            self._pause_started_ns = None
         with self._cv:
             self._submitting = True
             self._cv.notify_all()
@@ -282,7 +385,25 @@ class StreamingRollout:
         with self._cv:
             self._stop = True
             self._cv.notify_all()
-        self._thread.join(timeout=10.0)
+        self._thread.join(timeout=CLOSE_TIMEOUT_S)
+        if not self._observer.enabled:
+            return
+        with self._cv:
+            # Counted after the join and under the lock _record() pops groups
+            # with, so each group is counted once wherever it finished: one that
+            # finished before this point is retained, the rest still in flight.
+            # Retained groups never consumed have expired. Groups an exited
+            # thread left generating are cancelled, their tokens unknown; a
+            # thread still running may finish some, so its groups are unresolved.
+            unresolved = len(self._inflight) if self._thread.is_alive() else 0
+            self._publish_state(
+                STATE_CLOSED,
+                groups_expired=len(self._ready),
+                tokens_expired=self._queued_tokens,
+                groups_cancelled=len(self._inflight) - unresolved,
+                groups_unresolved=unresolved,
+            )
+            self._state = STATE_CLOSED
 
 
 class BackgroundValidation:

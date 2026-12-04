@@ -31,6 +31,12 @@ from atomrl.algorithms.loss_functions import (
 from atomrl.core.protocol import DataProto
 from atomrl.core.types import AlgorithmName, TrainingBackend
 from atomrl.engine.training.base_engine import BaseEngine, EngineRegistry
+from atomrl.insight.api.markers import stage_marker
+from atomrl.insight.api.stages import (
+    STAGE_OLD_LOG_PROB,
+    STAGE_UPDATE_ACTOR,
+    STAGE_UPDATE_WEIGHTS,
+)
 from atomrl.moe.r3_scope import assert_supported_r3, r3_fields_from_config
 from atomrl.utils.checkpoint import (
     checkpoint_rank_phases,
@@ -533,6 +539,7 @@ class AtomActorWorker(BaseWorker):
             self._device,
         )
 
+    @stage_marker(STAGE_OLD_LOG_PROB)
     def compute_log_probs(self, batch: DataProto) -> DataProto:
         """Return per-token log-probs (and optionally entropy) for the policy.
 
@@ -698,6 +705,7 @@ class AtomActorWorker(BaseWorker):
         except (TypeError, ValueError):
             return 0
 
+    @stage_marker(STAGE_UPDATE_ACTOR)
     def update_policy(self, batch: DataProto) -> dict[str, float]:
         """verl-aligned worker-side PPO update over this actor's DP shard.
 
@@ -1116,6 +1124,7 @@ class AtomActorWorker(BaseWorker):
         )
         return True
 
+    @stage_marker(STAGE_UPDATE_WEIGHTS)
     def send_weights_rdma(
         self,
         version: int,
@@ -1206,6 +1215,7 @@ class AtomActorWorker(BaseWorker):
             self._rdma_weight_group = None
         return True
 
+    @stage_marker(STAGE_UPDATE_WEIGHTS)
     def export_state_dict_safetensors(
         self,
         sync_dir: str,
@@ -1536,6 +1546,7 @@ class AtomActorWorker(BaseWorker):
             itemsize = torch.bfloat16.itemsize
         return itemsize * param.numel()
 
+    @stage_marker(STAGE_UPDATE_WEIGHTS)
     def update_weights_ipc_send(
         self,
         bucket_size_mb: int = 512,

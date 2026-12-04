@@ -19,6 +19,7 @@ import os
 import socket
 import sys
 import time
+from collections import deque
 from multiprocessing import shared_memory
 from typing import Any
 from uuid import uuid4
@@ -26,7 +27,29 @@ from uuid import uuid4
 import torch
 import zmq
 
+from atomrl.controller.graceful_exit import stop_actors
+from atomrl.engine.inference.engine_stats_poll import EngineStatsPollMixin
+from atomrl.insight.api.engine import (
+    BOUNDARIES,
+    BOUNDARY_PAUSE,
+    BOUNDARY_RESUME,
+    BOUNDARY_WEIGHTS_LOADED,
+)
+from atomrl.insight.api.launch import (
+    NULL_LAUNCH_HOOK,
+    LaunchHook,
+    WorkerSpec,
+    apply_patch,
+)
+from atomrl.utils.process_info import process_info
+
 logger = logging.getLogger(__name__)
+
+# How often ATOM's engine cores push the snapshot get_metrics_statistics()
+# reads, so how much older than its read time a snapshot may be.
+_METRICS_RESOLUTION_S = float(os.environ.get("ATOM_METRICS_UPDATE_INTERVAL_S", "1.0"))
+# Boundary snapshots kept for Insight's next poll.
+_MAX_BOUNDARY_SNAPSHOTS = 64
 # A Ray actor configures no logging at all, so records fall through to
 # `logging.lastResort`, which drops anything below WARNING. Everything
 # this module says at INFO -- including the KV pool each engine actually
@@ -47,6 +70,11 @@ if not logger.handlers and not logging.getLogger().handlers:
 
 class ATOMRayServer:
     """Ray actor hosting one ATOM AsyncLLMEngine on a colocated GPU."""
+
+    # Insight: which engine process the counters belong to, and the boundary
+    # snapshots kept once a collector first asks for statistics.
+    _insight_instance: str | None = None
+    _insight_boundaries: deque | None = None
 
     def __init__(
         self,
@@ -77,6 +105,7 @@ class ATOMRayServer:
         kwargs.setdefault("port", self._get_free_port())
         self._pin_cudagraph_mode(kwargs)
         self.engine = AsyncLLMEngine(**kwargs)
+        self._insight_instance = uuid4().hex[:12]
         logger.info(
             "ATOMRayServer[%d]: AsyncLLMEngine ready (master=%s:%s online_quant=%s).",
             self.replica_rank,
@@ -158,6 +187,65 @@ class ATOMRayServer:
 
     def ready(self) -> bool:
         return self.engine is not None
+
+    def get_process_info(
+        self, attempt_dir: str | None = None, attempt_token: str | None = None
+    ) -> dict[str, Any]:
+        """This server's process, host and GPU identity, for Insight's manifest."""
+        return {
+            "replica": self.replica_rank,
+            **process_info(attempt_dir, attempt_token),
+        }
+
+    def wall_time_ns(self) -> int:
+        """This process's wall clock, for Insight's cross-host clock calibration."""
+        return time.time_ns()
+
+    def _insight_snapshot(self, boundary: str | None = None) -> dict[str, Any]:
+        stats: dict[str, Any] = {}
+        if self.engine is not None:
+            try:
+                stats = self.engine.get_metrics_statistics() or {}
+            except Exception:
+                logger.debug(
+                    "ATOM[%d]: statistics unavailable", self.replica_rank, exc_info=True
+                )
+        reported = bool(stats.get("enabled"))
+
+        def value(key: str) -> Any:
+            return stats.get(key) if reported else None
+
+        return {
+            "replica": self.replica_rank,
+            "instance": self._insight_instance,
+            "read_wall_ns": time.time_ns(),
+            "resolution_s": _METRICS_RESOLUTION_S,
+            "boundary": boundary,
+            "generation_tokens": value("generation_tokens"),
+            "prompt_tokens": value("prompt_tokens"),
+            "finished_requests": value("requests_finished"),
+            "preemptions": value("preemptions"),
+            "requests_running": value("requests_running"),
+            "requests_waiting": value("requests_waiting"),
+            "kv_cache_usage": value("kv_cache_usage_ratio"),
+        }
+
+    def _insight_boundary(self, boundary: str) -> None:
+        if self._insight_boundaries is not None:
+            self._insight_boundaries.append(self._insight_snapshot(boundary))
+
+    def engine_stats(self) -> dict[str, Any]:
+        """Insight's snapshot, with the boundary snapshots taken since the last call.
+
+        Boundary snapshots are kept only after the first call, so an engine
+        nobody collects from does no extra work.
+        """
+        if self._insight_boundaries is None:
+            self._insight_boundaries = deque(maxlen=_MAX_BOUNDARY_SNAPSHOTS)
+        snapshot = self._insight_snapshot()
+        snapshot[BOUNDARIES] = list(self._insight_boundaries)
+        self._insight_boundaries.clear()
+        return snapshot
 
     def _build_sampling_params(self, params: dict[str, Any], prompt_length: int):
         from atom.sampling_params import SamplingParams
@@ -475,6 +563,7 @@ class ATOMRayServer:
                 self._update_weights_from_shm_sync(version)
             else:
                 self._update_weights_from_ipc_sync(version)
+        self._insight_boundary(BOUNDARY_WEIGHTS_LOADED)
         return True
 
     def _get_zmq_handle(self) -> str:
@@ -731,6 +820,7 @@ class ATOMRayServer:
         await asyncio.get_event_loop().run_in_executor(
             None, lambda: self.engine.pause_generation(mode=mode)
         )
+        self._insight_boundary(BOUNDARY_PAUSE)
         return True
 
     async def resume_generation(self) -> bool:
@@ -739,6 +829,7 @@ class ATOMRayServer:
         await asyncio.get_event_loop().run_in_executor(
             None, self.engine.resume_generation
         )
+        self._insight_boundary(BOUNDARY_RESUME)
         return True
 
     async def collective_rpc(
@@ -876,12 +967,14 @@ class ATOMRayServer:
         timeout = float(os.environ.get("ATOMRL_RDMA_RECV_TIMEOUT_S", "1800"))
         # A weight sync: the engine fences serving around it and drops the
         # KV the old weights computed.
-        return await asyncio.get_event_loop().run_in_executor(
+        result = await asyncio.get_event_loop().run_in_executor(
             None,
             lambda: self.engine.receive_weights_rdma(
                 group_name, int(version), timeout=timeout
             ),
         )
+        self._insight_boundary(BOUNDARY_WEIGHTS_LOADED)
+        return result
 
     async def destroy_rdma_weight_group(self, group_name: str) -> bool:
         if self.engine is None:
@@ -981,10 +1074,11 @@ class ATOMRayServer:
         logger.info(
             "ATOMRayServer[%d]: reloaded weights from %s", self.replica_rank, weight_dir
         )
+        self._insight_boundary(BOUNDARY_WEIGHTS_LOADED)
         return True
 
 
-class ATOMReplicaManager:
+class ATOMReplicaManager(EngineStatsPollMixin):
     """Driver-side controller for colocated ATOM rollout actors."""
 
     def __init__(
@@ -995,6 +1089,7 @@ class ATOMReplicaManager:
         *,
         max_concurrency: int = 64,
         base_seed: int | None = None,
+        launch_hook: LaunchHook = NULL_LAUNCH_HOOK,
     ) -> None:
         self.actor_wg = actor_wg
         self.model_name = model_name
@@ -1003,6 +1098,8 @@ class ATOMReplicaManager:
         self.base_seed = base_seed
         self.num_replicas = actor_wg.num_workers
         self.servers: list = []
+        self.launch_hook = launch_hook
+        self._graceful_exit_s: list[float] = []
         # Retained rather than recomputed in create(): the RDMA rank striding
         # needs both, and a replica running DP internally contributes
         # tp * dp ranks to the group, not tp.
@@ -1094,6 +1191,16 @@ class ATOMReplicaManager:
                     engine_kwargs.get("runner_qualname", "default"),
                 )
 
+            patch = self.launch_hook.prepare_worker(
+                WorkerSpec(
+                    role="rollout",
+                    rank=r,
+                    engine="atom",
+                    spawns_children=True,
+                    env=dict(env_vars),
+                )
+            )
+            self._graceful_exit_s.append(patch.graceful_exit_s)
             server = remote_cls.options(
                 num_gpus=0,
                 num_cpus=1,
@@ -1102,7 +1209,7 @@ class ATOMReplicaManager:
                 scheduling_strategy=NodeAffinitySchedulingStrategy(
                     node_id=node_id, soft=False
                 ),
-                runtime_env={"env_vars": env_vars},
+                runtime_env=apply_patch({"env_vars": env_vars}, patch),
             ).remote(
                 model_name=self.model_name,
                 engine_kwargs=engine_kwargs,
@@ -1433,9 +1540,6 @@ class ATOMReplicaManager:
         # Actor teardown can surface backend exceptions through Ray wrappers.
         except Exception:  # noqa: BLE001,S110 -- best-effort cleanup boundary
             pass
-        for s in self.servers:
-            try:
-                ray.kill(s)
-            except Exception:  # noqa: BLE001,S110 -- best-effort cleanup boundary
-                pass
+        stop_actors(self.servers, self._graceful_exit_s)
         self.servers = []
+        self._graceful_exit_s = []
