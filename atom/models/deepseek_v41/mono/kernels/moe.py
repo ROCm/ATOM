@@ -3233,6 +3233,11 @@ def moe_reduce(c, key, bid, tls, tl0):
     """The reduce stage, stamped at ``tl0`` + 7."""
     timeline, tid = key.timeline, c["tid"]
     enter_stage("k2b.reduce")
+    # (run kernel, RQW) a caller's side work on the reduce CTAs' idle wave
+    # (``layer_run``)
+    reduce_side = c.get("reduce_side")
+    if const_expr(reduce_side is not None):
+        reduce_side()
     # token parallel: this rank's tokens' sums only (``out`` from its first
     # token's row, or from row 0: ``out_local``)
     if const_expr(c["tok_par"]):
