@@ -370,22 +370,50 @@ def _quant_blockwise2d_activation(x, dtype, block_size=128):
     return x_fp8.view(orig_shape), x_scale
 
 
+_BLOCKWISE2D_WEIGHT_POW2_SCALE = False
+
+
+def set_blockwise2d_weight_pow2_scale(enabled: bool) -> None:
+    """Select power-of-two weight scales for every blockwise2d weight quantization.
+
+    Process-wide so that the forward and the FP8 weight caches see the same scales.
+    """
+    global _BLOCKWISE2D_WEIGHT_POW2_SCALE
+    _BLOCKWISE2D_WEIGHT_POW2_SCALE = bool(enabled)
+
+
 def _quant_blockwise2d_weight(w, dtype, block_size=128):
-    """2D (block × block) FP8 weight quant via AITER's HIP per-token kernel.
+    """2D (block × block) FP8 weight quant.
 
     DeepSeek-V3 / Jet-RL scheme: weight ``(N, K)`` split into
-    ``block_size × block_size`` tiles, one scale per tile.  Reshapes
-    ``(M, N)`` into tile-major ``(sm·sn, block·block)`` so each tile is one
-    contiguous row, then runs HIP ``per_token_quant_hip`` (one scale per
-    row); reshapes back.  Returns ``(w_fp8 (N, K), w_scales (N/block, K/block))``.
-    """
-    from aiter.ops.quant import per_token_quant_hip
+    ``block_size × block_size`` tiles, one scale per tile.  Returns
+    ``(w_fp8 (N, K), w_scales (N/block, K/block))``.
 
+    With power-of-two scales (:func:`set_blockwise2d_weight_pow2_scale`) the tiles go
+    through :func:`~atomrl.lumen.ops.quantize.blockwise2d_pow2.quant_fp8_blockwise2d_weight_pow2`,
+    the DeepSeek FP8 checkpoint format.  Otherwise ``(M, N)`` is reshaped into
+    tile-major ``(sm·sn, block·block)`` rows for AITER's HIP ``per_token_quant_hip``
+    (scale = amax × fl(1/fp8_max)).
+    """
     assert (
         block_size == 128
     ), f"blockwise2d weight quant only supports block_size=128, got {block_size}"
     orig_shape = w.shape
     flat = _to_2d(w)
+    if _BLOCKWISE2D_WEIGHT_POW2_SCALE:
+        from atomrl.lumen.ops.quantize.blockwise2d_pow2 import (
+            quant_fp8_blockwise2d_weight_pow2,
+        )
+
+        M, N = flat.shape
+        assert (
+            M % block_size == 0 and N % block_size == 0
+        ), f"shape ({M}, {N}) not divisible by block_size={block_size}"
+        w_fp8, w_scale = quant_fp8_blockwise2d_weight_pow2(flat, dtype, block_size)
+        return w_fp8.view(orig_shape), w_scale
+
+    from aiter.ops.quant import per_token_quant_hip
+
     # per_token_quant_hip kernel does not support fp32; cast to bf16 first.
     if flat.dtype == torch.float32:
         flat = flat.bfloat16()
@@ -411,6 +439,58 @@ def _quant_blockwise2d_weight(w, dtype, block_size=128):
         .view(M, N)
     )
     return w_fp8.view(orig_shape), tile_scale.view(sm, sn)
+
+
+# Blockwise2d weight cache. A weight only changes when an optimizer steps, yet the forward
+# quantizes it once per micro batch (and again in each activation recompute): with 64 micro
+# batches a step, DSV4 re-quantized every weight over a hundred times, through the pure-PyTorch
+# power-of-two path (a chain of elementwise kernels: +6 s of a 33 s step on the 4-layer slice).
+# The cache keeps the quantized weight on the parameter, keyed by the number of optimizer steps
+# taken so far (a global post-step hook) and the storage it was read from (parameter offload
+# moves it). Same function, same input: the cached result is bit-identical to a fresh one.
+# Costs one FP8 copy of every cached weight (1 byte a parameter); off unless enabled.
+_BLOCKWISE2D_WEIGHT_CACHE = False
+_OPTIMIZER_STEPS = 0
+_STEP_HOOK = None
+
+
+def _count_optimizer_step(*_args, **_kwargs):
+    global _OPTIMIZER_STEPS
+    _OPTIMIZER_STEPS += 1
+
+
+def set_blockwise2d_weight_cache(enabled: bool) -> None:
+    """Reuse each weight's blockwise2d FP8 quantization until the next optimizer step."""
+    global _BLOCKWISE2D_WEIGHT_CACHE, _STEP_HOOK
+    _BLOCKWISE2D_WEIGHT_CACHE = bool(enabled)
+    if _BLOCKWISE2D_WEIGHT_CACHE and _STEP_HOOK is None:
+        from torch.optim.optimizer import register_optimizer_step_post_hook
+
+        _STEP_HOOK = register_optimizer_step_post_hook(_count_optimizer_step)
+
+
+def _cached_blockwise2d_weight(weight, fp8_dtype, block_size):
+    """``quantize_input(weight, "blockwise2d", is_weight=True)``, reused within an optimizer step."""
+    key = (
+        _OPTIMIZER_STEPS,
+        weight.data_ptr(),
+        tuple(weight.shape),
+        fp8_dtype,
+        block_size,
+        _BLOCKWISE2D_WEIGHT_POW2_SCALE,
+    )
+    cached = getattr(weight, "_lumen_bw2d_weight_cache", None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    desc = quantize_input(
+        weight.contiguous(), "blockwise2d", fp8_dtype, block_size, is_weight=True
+    )
+    try:
+        weight._lumen_bw2d_weight_cache = (key, desc)
+    except (AttributeError, RuntimeError):
+        # A plain tensor that cannot hold attributes: nothing to reuse next time.
+        pass
+    return desc
 
 
 _IN_GRAPH_CAPTURE = False
@@ -1627,6 +1707,8 @@ class QuantizedLinearFunction(torch.autograd.Function):
                 ),
                 fp8_dtype=fp8_dtype,
             )
+        elif _BLOCKWISE2D_WEIGHT_CACHE and scaling_type == "blockwise2d":
+            weight_desc = _cached_blockwise2d_weight(weight, fp8_dtype, block_size)
         else:
             weight_desc = quantize_input(
                 weight.contiguous(),

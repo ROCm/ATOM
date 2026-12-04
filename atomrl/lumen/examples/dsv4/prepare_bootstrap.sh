@@ -126,7 +126,6 @@ _install_site_packages() {
     local extract_source=""
     if extract_source="$(_resolve_extract_source)"; then
         echo "[bootstrap] optional docker overlay from ${extract_source}"
-        # tile_kernels remains a runtime dependency only for DSV4 FP8 QAT.
         for pkg in tile_kernels compressed_tensors ring_flash_attn torch_memory_saver tvm_ffi mooncake; do
             _copy_from_extract_source "${pkg}" "${extract_source}" || true
         done
