@@ -63,6 +63,53 @@ def _weights():
 # --- CPU -------------------------------------------------------------------------
 
 
+def test_conv_py_is_lumens_conv_module():
+    """The examples sit beside the package (atomrl/lumen/examples, atomrl/atomrl/lumen),
+    so the path climbs to atomrl/ and back down into the package."""
+    assert os.path.isfile(_CONV_PY)
+    assert _CONV_PY.endswith(
+        os.path.join("atomrl", "atomrl", "lumen", "ops", "conv.py")
+    )
+
+
+class _DilatedGroupedVAE(nn.Module):
+    """conv_signatures' interface (``.model.encode(x, scale)``, ``.scale``) over four
+    Conv2d: two alike but for dilation, one grouped."""
+
+    def __init__(self):
+        super().__init__()
+        self.model = self
+        self.scale = None
+        self.stem = nn.Conv2d(3, 4, 1)
+        self.plain = nn.Conv2d(4, 4, 3, padding=1)
+        self.dilated = nn.Conv2d(4, 4, 3, padding=1, dilation=2)
+        self.grouped = nn.Conv2d(4, 4, 3, padding=1, groups=2)
+
+    def encode(self, x, scale):
+        h = self.stem(x[:, :, 0])
+        return self.plain(h), self.dilated(h), self.grouped(h)
+
+
+def test_conv_signatures_key_dilation_and_groups():
+    sigs = W.conv_signatures(_DilatedGroupedVAE())
+    assert len(sigs) == 4
+    assert {sig[5:] for sig in sigs} == {((1, 1), 1), ((2, 2), 1), ((1, 1), 2)}
+
+
+def test_ternary_case_rebuilds_dilation_and_groups():
+    x_shape = (1, 4, 9, 11)
+    for sig in [
+        (2, x_shape, (4, 4, 3, 3), (1, 1), (1, 1), (2, 2), 1),
+        (2, x_shape, (4, 2, 3, 3), (1, 1), (1, 1), (1, 1), 2),
+        (3, (1, 4, 3, 9, 11), (6, 2, 1, 3, 3), (1, 2, 2), (0, 1, 1), (1, 2, 1), 2),
+    ]:
+        conv, x, ref = W.ternary_conv_case(sig, torch.Generator().manual_seed(0))
+        assert (tuple(conv.dilation), conv.groups) == sig[5:]
+        assert tuple(conv.weight.shape) == sig[2]
+        with torch.no_grad():
+            assert torch.equal(conv(x.float()).bfloat16(), ref)
+
+
 def test_structure_and_shapes_match_navsim():
     """Full width on the meta device: SimWAM NAVSIM's VAE and its shapes."""
     V = _simwam()
