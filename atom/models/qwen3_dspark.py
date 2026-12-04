@@ -296,6 +296,9 @@ class Qwen3DSparkBase(DSparkDraftModel):
 class Qwen3DSpark(Qwen3DSparkBase):
     """Official Qwen3 DSpark checkpoint, including inference confidence."""
 
+    supports_draft_weight_update = True
+    draft_weight_name_mapping: ClassVar[dict[str, str]] = {"norm.": "final_norm."}
+
     def __init__(self, atom_config, layer_offset: int = 0):
         super().__init__(atom_config, layer_offset)
         self.confidence_head = DSparkConfidenceHead(
@@ -313,13 +316,9 @@ class Qwen3DSpark(Qwen3DSparkBase):
         bs = anchor_ids.shape[0]
         base_logits = self.lm_head(hidden).view(bs, num_draft, -1)
         draft_ids = self._sample_block(base_logits, anchor_ids, greedy)
-        predecessor_ids = torch.cat(
-            (anchor_ids.view(bs, 1), draft_ids[:, :-1]), dim=1
-        )
+        predecessor_ids = torch.cat((anchor_ids.view(bs, 1), draft_ids[:, :-1]), dim=1)
         markov_embeds = self.markov_head.markov_w1(predecessor_ids)
-        confidence = self.confidence_head(
-            hidden.view(bs, num_draft, -1), markov_embeds
-        )
+        confidence = self.confidence_head(hidden.view(bs, num_draft, -1), markov_embeds)
         return draft_ids, confidence
 
 

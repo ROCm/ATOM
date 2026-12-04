@@ -210,6 +210,7 @@ class EngineCore:
         # Separate from memory residency: an update in progress, or one that
         # failed after an in-place write, must not serve.
         self._weight_sync_fenced = False
+        self._rl_inconsistent_weight_scopes: set[str] = set()
         self._rl_weights_inconsistent = False
         # pause_generation .. resume_generation, or a weight cache daemon's
         # weights_stopped .. weights_in_use: nothing new is scheduled.

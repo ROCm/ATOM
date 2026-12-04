@@ -119,7 +119,9 @@ class ReloadPolicyMixin:
     ModelRunner, gives it the model (``_sync_target_model``), ``config`` and
     ``attn_family``; ``WeightUpdaterMixin`` gives it ``_requantized_on_sync``."""
 
-    def _unreloadable_params(self) -> list[str]:
+    def _unreloadable_params(
+        self, allowed_param_ids: set[int] | None = None
+    ) -> list[str]:
         """Parameters a full-precision write cannot rewrite in place.
 
         A floating-point parameter of two bytes or more is written as sent,
@@ -133,12 +135,17 @@ class ReloadPolicyMixin:
         format, an int64 parameter is a constant, an index or a hash: no
         quantisation stores weights in it, and no sync sends a calibrated one
         (``is_calibrated``).
+
+        ``allowed_param_ids`` limits the scan to one ownership manifest. Policy
+        reloads omit it; draft reloads use it to exclude target-shared aliases.
         """
         unreloadable = []
         for prefix, module in self._sync_target_model().named_modules():
             if callable(getattr(module, "sync_weight", None)):
                 continue
             for name, param in module.named_parameters(recurse=False):
+                if allowed_param_ids is not None and id(param) not in allowed_param_ids:
+                    continue
                 if (
                     is_calibrated(name)
                     or param.dtype == torch.int64
