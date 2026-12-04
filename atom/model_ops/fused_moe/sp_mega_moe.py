@@ -394,6 +394,11 @@ class TPMegaMoE(SPMegaMoE):
             self._steps += 1
             if self._steps % 5000 == 0 and self.runtime.cfg.rank == 0:
                 logger.info("%s coverage: %s", self.name, self.coverage_summary())
+        # SP prefill's runtime too, every step: after a timed-out SP prefill
+        # launch the engine may only run TP steps (decode, native-TBO prefill),
+        # which never reach its own before_step. Polled without counting.
+        if self.sp is not None:
+            self.sp._raise_on_timeout()
         # One launch a layer.
         super().before_step(1 if rows > 0 else 0)
 

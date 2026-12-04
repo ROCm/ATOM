@@ -434,6 +434,31 @@ def test_a_clean_warmup_resets_nothing(monkeypatch):
     assert backend.launches == 5
 
 
+def test_tp_steps_poll_the_sp_prefill_runtime_for_a_timeout(host_copies):
+    # A timed-out SP prefill launch must fail later TP-only steps (decode,
+    # native-TBO prefill) too, which never call the SP backend's before_step.
+    backend = _tp_backend(
+        _tp_runtime(
+            error_flag=lambda: torch.zeros(1, dtype=torch.int32), poll_errors=lambda: 0
+        )
+    )
+    flag = torch.zeros(1, dtype=torch.int32)
+    sp = SPMegaMoE(
+        SimpleNamespace(error_flag=lambda: flag, cfg=Mock(rank=3), max_local_tokens=16),
+        None,
+        1,
+        None,
+    )
+    sp.runs = lambda rows: True
+    backend.sp = sp
+    sp.before_step(16)  # an SP prefill step launched
+    flag[0] = 4  # ... and one of its waits timed out
+    backend.before_step(1)  # TP decode: copies the SP bits
+    with pytest.raises(RuntimeError, match="rank 3: a MegaMoeTP wait timed out"):
+        backend.before_step(1)
+    assert sp.launches == 1  # polled, not counted
+
+
 def test_tp_after_warmup_covers_the_sp_prefill_runtime(monkeypatch):
     backend = _tp_backend(_tp_runtime())
     calls = []
