@@ -1096,9 +1096,9 @@ class V41MonoDecodeRunner:
     def _runs(self, rows: int, items) -> dict:
         """(run kernel) A run's first layer -> its length: consecutive layers
         of one layer kernel build the run kernel takes
-        (``StepPlan.run_build``), an Engram layer only as a run's first (its
-        Engram launch runs before the run's). A run of one too: every such
-        layer runs the run kernel, one code object."""
+        (``StepPlan.run_build``; an Engram layer's build does not fold, so it
+        is never one). A run of one too: every such layer runs the run kernel,
+        one code object."""
         got = self._run_spans.get(rows)
         if got is not None:
             return got
@@ -1118,9 +1118,7 @@ class V41MonoDecodeRunner:
                 i += 1
                 continue
             j = i + 1
-            while (
-                j < len(items) and builds[j] == builds[i] and items[j][1].engram is None
-            ):
+            while j < len(items) and builds[j] == builds[i]:
                 j += 1
             out[i] = j - i
             i = j
