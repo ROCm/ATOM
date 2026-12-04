@@ -864,6 +864,7 @@ class DSparkModel(nn.Module):
         anchors: Tensor | None = None,
         block_keep_mask: Tensor | None = None,
         document_ids: Tensor | None = None,
+        position_ids: Tensor | None = None,
     ) -> dict[str, Tensor]:
         """Build reusable anchors, labels, masks, and denominator metadata."""
         batch_size, seq_len = input_ids.shape
@@ -874,6 +875,10 @@ class DSparkModel(nn.Module):
             if document_ids.shape != input_ids.shape:
                 raise ValueError("DSpark document_ids must match input_ids [B, T]")
             document_ids = document_ids.to(device=device)
+        if position_ids is not None:
+            if position_ids.shape != input_ids.shape:
+                raise ValueError("DSpark position_ids must match input_ids [B, T]")
+            position_ids = position_ids.to(device=device)
         if anchors is None:
             if block_keep_mask is not None:
                 raise ValueError("DSpark block_keep_mask requires anchors")
@@ -936,9 +941,13 @@ class DSparkModel(nn.Module):
                 document_ids.gather(1, anchors).unsqueeze(-1) >= 0
             )
             packing = {
-                "position_ids": positions - doc_start,
+                "position_ids": (
+                    positions - doc_start if position_ids is None else position_ids
+                ),
                 "context_start": context_start,
             }
+        elif position_ids is not None:
+            packing = {"position_ids": position_ids}
         eval_mask = eval_bool.to(torch.int32).cumprod(dim=-1).bool().float()
         position = torch.arange(self.block_size, device=device).view(1, 1, -1)
         decay = (
