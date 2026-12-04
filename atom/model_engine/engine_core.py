@@ -163,6 +163,10 @@ class EngineCore:
         self._is_rl_weights_offloaded = (
             False  # True when weights are offloaded for RL training
         )
+        # True from a release_memory of the KV pool until its resume: the pool is
+        # gone, so nothing may be scheduled (a step would find no cache to
+        # write). Separate from the weights': either one alone holds the engine.
+        self._kv_pool_released = False
         # Separate from memory residency: an update in progress, or one that
         # failed after an in-place write, must not serve.
         self._weight_sync_fenced = False
@@ -517,11 +521,13 @@ class EngineCore:
                 engine.exit()
 
     def _is_engine_held(self) -> bool:
-        """Whether this tick runs no forward: the weights are offloaded, a
-        weight sync is fenced, or generation is paused. A loop that finds it
-        held sleeps for ``HELD_POLL_S`` before it looks again."""
+        """Whether this tick runs no forward: the weights are offloaded, the KV
+        pool is released, a weight sync is fenced, or generation is paused. A
+        loop that finds it held sleeps for ``HELD_POLL_S`` before it looks
+        again."""
         return (
             self._is_rl_weights_offloaded
+            or self._kv_pool_released
             or self._weight_sync_fenced
             or self._generation_paused
         )
@@ -534,7 +540,10 @@ class EngineCore:
         renewal. Runs nothing while the weights (and so the KV pool) may be
         released.
         """
-        if not self._is_rl_weights_offloaded and self.has_pending_kv_work():
+        if (
+            not (self._is_rl_weights_offloaded or self._kv_pool_released)
+            and self.has_pending_kv_work()
+        ):
             self._advance_idle_kv_transfer(dispatch_new=False)
 
     def pause_generation(self, deadline: float) -> None:
@@ -1257,6 +1266,7 @@ class DPEngineCoreProc(EngineCore):
                     self._report_prefill_backlog(time.monotonic())
                 local_held = (
                     self._is_rl_weights_offloaded
+                    or self._kv_pool_released
                     or self._weight_sync_fenced
                     or self._generation_paused
                 )

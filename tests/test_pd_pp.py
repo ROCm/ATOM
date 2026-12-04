@@ -2280,6 +2280,7 @@ def test_a_held_stage_still_reports_its_kv_transfers(weights_offloaded):
         kv_transfer_enabled=True,
         _is_engine_held=lambda: True,
         _is_rl_weights_offloaded=weights_offloaded,
+        _kv_pool_released=False,
     )
     stage.pull_and_process_input_queue = MagicMock(side_effect=[False, True])
 

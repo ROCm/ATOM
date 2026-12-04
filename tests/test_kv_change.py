@@ -74,6 +74,7 @@ def _engine(scheduler, cls=EngineCore):
     engine._next_idle_kv_drain = 0.0
     engine._has_pending_utility = True
     engine._is_rl_weights_offloaded = False
+    engine._kv_pool_released = False
     engine._weight_sync_fenced = False
     engine._rl_weights_inconsistent = False
     engine._generation_paused = False

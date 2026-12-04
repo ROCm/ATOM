@@ -85,6 +85,7 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
             _dp_group_hidden_work=False,
             _shutting_down=False,
             _is_rl_weights_offloaded=False,
+            _kv_pool_released=False,
             _weight_sync_fenced=False,
             _generation_paused=False,
             label=f"rank-{rank}",
@@ -144,6 +145,7 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
         def step(dummy=False, e=engine):
             assert not (
                 e._is_rl_weights_offloaded
+                or e._kv_pool_released
                 or e._weight_sync_fenced
                 or e._generation_paused
             )
@@ -228,7 +230,12 @@ def test_uneven_work_keeps_real_and_dummy_steps_paired(interval):
 
 @pytest.mark.parametrize(
     "attribute",
-    ["_generation_paused", "_is_rl_weights_offloaded", "_weight_sync_fenced"],
+    [
+        "_generation_paused",
+        "_is_rl_weights_offloaded",
+        "_kv_pool_released",
+        "_weight_sync_fenced",
+    ],
 )
 def test_one_rank_hold_releases_and_rearms_on_a_sync_round(attribute):
     engines, failures = _run(

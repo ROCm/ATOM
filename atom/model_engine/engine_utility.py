@@ -263,9 +263,10 @@ class EngineUtilityHandler:
         between the last empty get and a later clear lost its flag and sat
         unseen until another arrived. For a FINISH that cost a whole sync.
 
-        Memory residency stays on ``engine._is_rl_weights_offloaded``; weight
-        synchronization safety uses ``engine._weight_sync_fenced``. The busy
-        loop skips model execution while either is true.
+        Memory residency stays on ``engine._is_rl_weights_offloaded`` (weights)
+        and ``engine._kv_pool_released`` (the KV pool); weight synchronization
+        safety uses ``engine._weight_sync_fenced``. The busy loop skips model
+        execution while any is true.
 
         The fence goes up with a sync's first update and comes down at its
         FINISH. After a sync failed or was abandoned the weights are not whole
@@ -314,6 +315,12 @@ class EngineUtilityHandler:
                     reply = self._refuse(cmd, args, refusal)
                 # Track sleep/wake transitions
                 if cmd == "release_memory":
+                    if "kv_cache" in memory_tags(args):
+                        # Held until a resume brings the pool back, as for the
+                        # weights: a step with no pool to write would fail. Also
+                        # when the release failed on some rank (a peer may have
+                        # freed its pool), until an all-rank resume succeeds.
+                        engine._kv_pool_released = True
                     if "weights" in memory_tags(args):
                         # Some ranks may already have released their weights
                         # before a peer reports failure. Conservatively stop
@@ -333,6 +340,10 @@ class EngineUtilityHandler:
                         else:
                             logger.info(f"{self.label}: engine entered sleep mode")
                 elif cmd == "resume_memory":
+                    if "kv_cache" in memory_tags(args) and not (
+                        isinstance(reply, dict) and reply.get("error")
+                    ):
+                        engine._kv_pool_released = False
                     if "weights" in memory_tags(args) and not (
                         isinstance(reply, dict) and reply.get("error")
                     ):
