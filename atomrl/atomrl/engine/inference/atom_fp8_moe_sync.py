@@ -116,6 +116,10 @@ def _requantize(updater, name, module, param_name, param, tensor) -> None:
         )
     updater._await_readers_of(param)
     updater._await_readers_of(scale)
+    # Experts per upload and quantization call. It bounds the temporary device
+    # copy of the full-precision weights to this many experts instead of all of
+    # them; it is a memory bound only. The ``rows % 128`` check above keeps every
+    # 128-row block inside one expert, so the split does not change the result.
     batch = 8
     for start in range(0, num_experts, batch):
         end = min(start + batch, num_experts)
