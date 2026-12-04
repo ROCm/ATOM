@@ -2861,6 +2861,8 @@ def reduce_pair(c, task, idx):
     s, tp = c["S"], c["d"].ranks
     a = c["args"]
     hooks = c["collapse"]
+    # (run kernel) every iteration of a run: the columns to PND too (``layer_run``)
+    pnd = c.get("pnd")
     if idx < s * RED_COLS // 2:
         t = idx // (RED_COLS // 2)
         col = task * RED_COLS + 2 * (idx % (RED_COLS // 2))
@@ -2875,6 +2877,11 @@ def reduce_pair(c, task, idx):
         bo.buffer_store(word, rsrc(a["out"]), (t * HIDDEN + col) // 2)
         if const_expr(hooks is not None):
             hooks["push"](idx, t, col, word, got)
+        if const_expr(pnd is not None):
+            # this rank's columns, a tagged bf16 pair a (row, column pair):
+            # put_bf's index is the pair's element (= its first word)
+            per = RED_TASKS // tp * RED_COLS
+            c["put_bf"](pnd, t * per + (col - c["rank"] * per), [acc0, acc1])
 
 
 def moe_smem(s, rs):
