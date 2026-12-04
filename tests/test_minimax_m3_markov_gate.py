@@ -121,7 +121,7 @@ def _model(m, *, emit_confidence=False, tp_size=4, bias=None, fused=True):
     [
         ({}, True),
         ({"emit_confidence": True}, False),  # the head reads each W1[prev] row
-        ({"tp_size": 1}, False),
+        ({"tp_size": 1}, True),  # one shard: the whole vocab
         ({"bias": torch.zeros(8)}, False),
         ({"sp": True}, False),
         ({"fused": False}, False),
@@ -169,9 +169,11 @@ def test_the_confidence_flag_follows_the_schedule(monkeypatch, m, head, schedule
 
 def _stub_dense_path(model, bs, seen):
     """The all-gathered path: a head returning [bs * T, V] logits, a Markov
-    head writing ids and returning its W1 rows, a confidence head."""
+    head writing ids and returning its W1 rows, a confidence head. The Markov
+    head samples unfused (`ATOM_DSPARK_FUSED_MARKOV_SAMPLE=0`), so
+    `_sharded_markov_sample` is False."""
 
-    class DenseHead:  # TP 1: `_sharded_markov_sample` is False
+    class DenseHead:
         tp_size, bias = 1, None
 
         def __call__(self, hidden):
@@ -183,13 +185,14 @@ def _stub_dense_path(model, bs, seen):
         out.copy_(prev + 1)
         return torch.zeros(bs, 4)
 
-    model.markov_head = SimpleNamespace(sample_next=sample_next)
+    model.markov_head = SimpleNamespace(sample_next=sample_next, fused_sample=False)
     model.confidence_head = lambda h, embeds: seen.append(embeds.shape) or "conf"
 
 
 @pytest.mark.parametrize("emit", [True, False])
 def test_head_and_sample_returns_confidence_only_when_scheduled(monkeypatch, m, emit):
     bs, seen = 3, []
+    monkeypatch.setattr(m.dspark, "sp_is_enabled", lambda: False)
     model = _model(m, emit_confidence=emit, tp_size=1)
     _stub_dense_path(model, bs, seen)
     ids, confidence = model.head_and_sample(
@@ -202,7 +205,11 @@ def test_head_and_sample_returns_confidence_only_when_scheduled(monkeypatch, m, 
         assert confidence is None and seen == []
 
 
-def test_head_and_sample_sharded_calls_the_one_block_op(monkeypatch, m):
+# TP 1: the one shard is the whole vocab, from id 0.
+@pytest.mark.parametrize("tp_size, vocab_start", [(4, 8), (1, 0)])
+def test_head_and_sample_sharded_calls_the_one_block_op(
+    monkeypatch, m, tp_size, vocab_start
+):
     bs, calls = 3, []
     group = object()
     monkeypatch.setattr(m.dspark, "sp_is_enabled", lambda: False)
@@ -216,7 +223,8 @@ def test_head_and_sample_sharded_calls_the_one_block_op(monkeypatch, m):
         "dspark_markov_block_argmax_tp",
         lambda *a, **kw: calls.append((a, kw)),
     )
-    model = _model(m)
+    model = _model(m, tp_size=tp_size)
+    model.lm_head.vocab_start_idx = vocab_start
     model.confidence_head = lambda *a: pytest.fail("no confidence on this path")
     anchors = torch.zeros(bs, dtype=torch.int64)
     ids, confidence = model.head_and_sample(torch.zeros(bs * T, 2), anchors, T)
@@ -227,5 +235,35 @@ def test_head_and_sample_sharded_calls_the_one_block_op(monkeypatch, m):
     assert args[2] is model.markov_head.markov_w1.weight
     assert args[3] is model.markov_head.markov_w2.weight
     assert args[4] is ids and ids.shape == (bs, T)
-    assert args[5:] == (8, group, model._mk_packed)
+    assert args[5:] == (vocab_start, group, model._mk_packed)
     assert set(kw) == {"use_custom"}
+
+
+# Past the atomic fold's rows the block op is `dspark_markov_argmax_tp` per
+# position: at TP 1 that is the whole-vocab op plus a one-rank gather, so those
+# blocks keep the whole-vocab op; at TP > 1 the block still saves the gather of
+# the [B * T, V] logits.
+@pytest.mark.parametrize(
+    "tp_size, bs, block", [(1, 512, True), (1, 513, False), (4, 513, True)]
+)
+def test_tp1_takes_the_block_only_within_the_atomic_fold(m, tp_size, bs, block):
+    calls = []
+    model = _model(m, tp_size=tp_size)
+    model._sharded_markov_sample = lambda: True
+    model._head_and_sample_sharded = lambda *a: calls.append("block") or (None, None)
+
+    class Head:
+        bias = None
+
+        def __init__(self):
+            self.tp_size = tp_size
+
+        def __call__(self, hidden):
+            return torch.zeros(hidden.shape[0], 8)
+
+    model.lm_head = Head()
+    model.markov_head = SimpleNamespace(
+        sample_next=lambda prev, logits, out: calls.append("whole") or out.copy_(prev)
+    )
+    model.head_and_sample(torch.zeros(bs * T, 2), torch.zeros(bs, dtype=torch.int64), T)
+    assert calls[0] == ("block" if block else "whole")

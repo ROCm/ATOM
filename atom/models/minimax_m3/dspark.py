@@ -72,6 +72,7 @@ from atom.distributed.ulysses_sp import sp_is_enabled
 from atom.model_ops.blockscale import native_quant_linear
 from atom.model_ops.dspark_markov_argmax import (
     dspark_markov_block_argmax_tp,
+    markov_atomic_fits,
     markov_block_packed,
     markov_weights_unsupported,
 )
@@ -933,14 +934,17 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         """Whether the block is sampled off this rank's vocab shard: the ranks
         exchange each position's ``(max, id)`` instead of all-gathering the
         ``[B * T, V]`` logits, and each reads ``1/tp`` of ``W2`` per position
-        (see ``DeepseekV41DSpark._sharded_markov_sample``). Not with the
-        confidence head on, which reads each position's ``W1[prev]`` row: that
-        block keeps the all-gathered path."""
+        (see ``DeepseekV41DSpark._sharded_markov_sample``). At TP 1 the shard
+        is the whole vocab and the exchange hands back the rank's own word,
+        which the op copies (one int64 a row); each position's tiles still fold
+        into it by ``atomic_max`` inside the GEMV launch, where the whole-vocab
+        op runs a second, reducing launch. Not with the confidence head on,
+        which reads each position's ``W1[prev]`` row: that block keeps the
+        all-gathered path."""
         head, markov = self.lm_head, self.markov_head
         return (
             head is not None
             and not self.emit_confidence
-            and head.tp_size > 1
             and head.bias is None
             # `_head_and_sample_sharded` multiplies the raw shard, so the head
             # must be the plain TP-sharded one, with no sequence-parallel logits
@@ -980,7 +984,12 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         return out_ids, None
 
     def head_and_sample(self, hidden, anchor_ids, num_draft):
-        if self._sharded_markov_sample():
+        # At TP 1 the block op gains only as the atomic fold: past its rows it
+        # runs `dspark_markov_argmax_tp` per position, the whole-vocab op plus
+        # a one-rank gather, so those blocks keep the whole-vocab op.
+        if self._sharded_markov_sample() and (
+            self.lm_head.tp_size > 1 or markov_atomic_fits(anchor_ids.shape[0])
+        ):
             return self._head_and_sample_sharded(hidden, anchor_ids, num_draft)
         bs = anchor_ids.shape[0]
         base_logits = self.lm_head(hidden).view(bs, num_draft, -1)

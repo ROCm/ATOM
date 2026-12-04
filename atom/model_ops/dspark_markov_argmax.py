@@ -576,7 +576,10 @@ def dspark_markov_argmax_tp(
 # `dspark_markov_argmax_tp` per position: -43% up to 128 rows, -35% at 256,
 # -20% at 384, -5% at 512, a tie at about 768, within +/-5% up to 2048. So 512
 # is a TP4 gfx950 number: other TP sizes and archs take it unmeasured (fewer
-# ranks mean more tiles per row and an earlier crossover).
+# ranks mean more tiles per row and an earlier crossover), but for TP 1 on
+# MI455X (gfx1250, V = 200064, 1563 V tiles per row, CUDA graph), against
+# `dspark_markov_argmax` per position: -18% at 1 row, -11% at 4, -23% at 16,
+# -16% at 64; 65-512 rows unmeasured.
 MARKOV_ATOMIC_MAX_ROWS = 512
 
 
