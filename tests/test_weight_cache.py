@@ -196,6 +196,8 @@ def test_what_decides_fused_moe_communication_is_in_the_key(tmp_path, monkeypatc
         # Whether loading realigns a fused norm's quantization.
         "ATOM_ENABLE_ALLREDUCE_RMSNORM_FUSION",
         "ATOM_LLAMA_ENABLE_AITER_TRITON_FUSED_RMSNORM_QUANT",
+        # Whether a hyper-connection keeps an interleaved up weight.
+        "ATOM_QWEN38_HC_SILU_UP_MIX",
     ],
 )
 def test_a_backend_switch_loading_goes_by_is_in_the_key(tmp_path, monkeypatch, name):
@@ -204,6 +206,7 @@ def test_a_backend_switch_loading_goes_by_is_in_the_key(tmp_path, monkeypatch, n
     monkeypatch.setenv(name, "0")
     off = _key(tmp_path, monkeypatch)
     assert key._diff_key(on, off) == [f"env.{name}: daemon=1 client=0"]
+    assert key._diff_key(off, on) == [f"env.{name}: daemon=0 client=1"]
 
 
 def test_the_quantization_config_is_in_the_key(tmp_path, monkeypatch):

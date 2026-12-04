@@ -378,6 +378,33 @@ def test_a_weight_its_module_writes_counts_toward_a_full_sync(path, shards):
     assert runner._sync is None
 
 
+@pytest.mark.parametrize("path", PATHS)
+def test_a_copy_derived_from_a_weight_is_refreshed_once_the_sync_completes(path):
+    """A copy loading derived (as a Qwen3.8 hyper-connection's interleaved up
+    weight) is rebuilt in place after the last bucket, from the weights that
+    bucket and the ones before it wrote, by every module that keeps one."""
+    model = _dense_model()
+    derived = torch.zeros(HIDDEN, 4, dtype=torch.bfloat16)
+    address = derived.data_ptr()
+    seen = []
+
+    def refresh():
+        seen.append(model.attn.qkv_proj.weight.clone())
+        derived.copy_(model.attn.o_proj.weight * 2)
+
+    model.attn.refresh_derived_weights = refresh
+    checkpoint = _dense_checkpoint()
+    buckets = [
+        {k: v for k, v in checkpoint.items() if "o_proj" in k},
+        {k: v for k, v in checkpoint.items() if "o_proj" not in k},
+    ]
+    _sync(_Runner(model), path, buckets)
+    # The direct path makes each bucket a sync of its own.
+    assert len(seen) == (2 if path == "direct" else 1)
+    assert seen[-1].eq(1.0).all()
+    assert derived.eq(2.0).all() and derived.data_ptr() == address
+
+
 def test_a_module_that_writes_its_weights_knows_their_format():
     """An FP8 weight of no scheme the updater requantises is refused, unless
     its module writes it itself."""
