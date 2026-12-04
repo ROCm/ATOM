@@ -173,9 +173,6 @@ class SPMegaMoE:
     """Shared collective runtime; outputs own their storage across layer calls."""
 
     name = "SP MegaMoE"
-    # `FusedMoE.forward_impl` hands it its rows (Ulysses SP); the TP backends
-    # are called by the MoE block instead.
-    serves_fused_moe = True
 
     def __init__(self, runtime, layer, num_layers, group):
         self.runtime = runtime
@@ -302,7 +299,6 @@ class TPMegaMoE(SPMegaMoE):
     """
 
     name = "TP MegaMoE"
-    serves_fused_moe = False
 
     def __init__(self, runtime, layer, num_layers, group):
         super().__init__(runtime, layer, num_layers, group)
@@ -473,6 +469,13 @@ class TPMegaMoE(SPMegaMoE):
     def close(self):
         if self.coverage and self.runtime.cfg.rank == 0:
             logger.info("%s coverage: %s", self.name, self.coverage_summary())
+        # After a timeout in either runtime, neither collective close runs:
+        # peers may not have seen it, and the healthy one's barrier would
+        # block this rank's exit too.
+        if self.sp is not None and self.sp.failed:
+            self.failed = True
+        if self.failed:
+            return
         if self.sp is not None:
             self.sp.close()
         super().close()
@@ -514,7 +517,6 @@ class SPPrefillMegaMoE(SPMegaMoE):
     rest."""
 
     name = "SP-prefill MegaMoE"
-    serves_fused_moe = False
 
     def __init__(self, runtime, layer, num_layers, group):
         super().__init__(runtime, layer, num_layers, group)
@@ -782,13 +784,11 @@ def initialize_sp_mega_moe(model, config):
     if tp and _runs_sp_prefill(model):
         local = math.ceil(config.max_num_batched_tokens / group.world_size)
         local = math.ceil(local / SP_ROW_ALIGN) * SP_ROW_ALIGN
-        try:
-            sp_runtime = build(
-                SP_PREFILL_CONFIG, min(local, MAX_LOCAL_TOKENS), warm_sp_prefill
-            )
-        except BaseException:
-            runtime.close()
-            raise
+        # (A setup failure propagates as is, as `build` does: close() is
+        # collective, and a rank that failed alone must not wait in it.)
+        sp_runtime = build(
+            SP_PREFILL_CONFIG, min(local, MAX_LOCAL_TOKENS), warm_sp_prefill
+        )
         backend.sp = SPPrefillMegaMoE(
             sp_runtime, layers[0], len(layers), group.cpu_group
         )
@@ -802,8 +802,16 @@ def initialize_sp_mega_moe(model, config):
                 else "on SP prefill's own MoE path"
             ),
         )
-    for layer in layers:
-        layer.sp_mega_moe = backend
+    if tp:
+        # TP: the MoE blocks call it (`MiniMaxM3MoE.tp_mega_backend`); their
+        # FusedMoE keeps its own forward, which SP prefill's own path runs
+        # TP-partial.
+        for block in model.modules():
+            if getattr(block, "tp_mega_shared", None) is not None:
+                block.tp_mega_backend = backend
+    else:
+        for layer in layers:
+            layer.sp_mega_moe = backend
     logger.info(
         "%s enabled: %d layers, one shared runtime, tile=%d local tokens.",
         backend.name,

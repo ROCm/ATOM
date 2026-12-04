@@ -5738,11 +5738,7 @@ class FusedMoE(torch.nn.Module):
         backend = self._comm_fused_moe
         if backend is not None and backend.supports(rows):
             return False
-        if (
-            self.sp_mega_moe is not None
-            and self.sp_mega_moe.serves_fused_moe
-            and self.sp_mega_moe.runs(rows)
-        ):
+        if self.sp_mega_moe is not None and self.sp_mega_moe.runs(rows):
             return False
         if self.combine_output_is_reduced():
             return False
@@ -6025,13 +6021,11 @@ class FusedMoE(torch.nn.Module):
         assert self.quant_method is not None
 
         # Decided here, at run time: the row count is symbolic while compiling.
-        # (Not the TP backends: the model's MoE block calls them, shared expert
-        # included; a TP MegaMoE layer gets here only on SP prefill's own MoE
+        # (Ulysses SP only: on pure TP the MoE block calls TP MegaMoE itself and
+        # its FusedMoE has no backend; it gets here on SP prefill's own MoE
         # path, a TP-partial forward of its experts.)
-        if (
-            self.sp_mega_moe is not None
-            and self.sp_mega_moe.serves_fused_moe
-            and self.sp_mega_moe.runs(hidden_states.shape[0])
+        if self.sp_mega_moe is not None and self.sp_mega_moe.runs(
+            hidden_states.shape[0]
         ):
             return self.sp_mega_moe.forward(self, hidden_states, router_logits)
 

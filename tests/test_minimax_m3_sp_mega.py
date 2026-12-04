@@ -135,10 +135,19 @@ def test_sp_prefill_backend_holds_whole_aligned_rows(mega):
     assert backend.max_rows == 96
 
 
-def test_tp_backends_are_not_fused_moe_backends(mega):
-    assert mega.SPMegaMoE.serves_fused_moe
-    assert not mega.TPMegaMoE.serves_fused_moe
-    assert not mega.SPPrefillMegaMoE.serves_fused_moe
+@pytest.mark.parametrize("failed", [None, "tp", "sp"])
+def test_tp_close_skips_both_collective_closes_after_a_timeout(mega, failed):
+    """close() is collective: after a timeout in either runtime neither runs
+    (peers may not have seen it); otherwise both do."""
+    closed = []
+    tp = object.__new__(mega.TPMegaMoE)
+    sp = object.__new__(mega.SPPrefillMegaMoE)
+    tp.coverage, tp.sp = {}, sp
+    tp.runtime = NS(cfg=NS(rank=1), close=lambda: closed.append("tp"))
+    sp.runtime = NS(close=lambda: closed.append("sp"))
+    tp.failed, sp.failed = failed == "tp", failed == "sp"
+    tp.close()
+    assert closed == ([] if failed else ["sp", "tp"])
 
 
 @pytest.mark.parametrize("value", ["native", "exclusive", "bogus"])

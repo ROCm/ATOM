@@ -292,7 +292,8 @@ def _moe(cls, backend):
     moe.tp_mega = True
     moe.tp_mega_shared = {"w1_shared": torch.ones(1)}
     moe.gate = lambda hidden: hidden[:, :2]
-    moe.experts = SimpleNamespace(sp_mega_moe=backend)
+    moe.experts = SimpleNamespace()
+    moe.tp_mega_backend = backend
     return moe
 
 
@@ -379,7 +380,7 @@ def test_tp_mega_forward_before_setup_names_the_missing_step(m3, world, missing)
     if missing == "shared":
         moe.tp_mega_shared = None
     else:
-        moe.experts.sp_mega_moe = None
+        moe.tp_mega_backend = None
     with pytest.raises(RuntimeError, match="ran before its setup"):
         moe.tp_mega_forward(torch.ones(2, 4))
 

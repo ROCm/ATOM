@@ -338,7 +338,7 @@ def _set_up(model: nn.Module, state: SpState) -> None:
     ]
     # (Set up on the first SP-sized step, after `initialize_sp_mega_moe`; a
     # layer without its backend keeps SP prefill's own path, TP-partial.)
-    backend = getattr(megas[0].experts, "sp_mega_moe", None) if megas else None
+    backend = getattr(megas[0], "tp_mega_backend", None) if megas else None
     state.mega = getattr(backend, "sp", None)
     if state.mega is not None:
         state.max_tokens = state.mega.max_rows * _tp().world_size

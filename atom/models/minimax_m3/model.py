@@ -390,6 +390,8 @@ class MiniMaxM3MoE(nn.Module):
         # The MXFP8 shared expert in AITER's layout, owned here and handed to
         # the backend explicitly (`process_weights_after_loading`).
         self.tp_mega_shared: dict[str, torch.Tensor] | None = None
+        # TP MegaMoE's backend (`TPMegaMoE`), attached by `initialize_sp_mega_moe`.
+        self.tp_mega_backend = None
         if self.tp_mega:
             if self.fuse_shared_experts or not getattr(config, "n_shared_experts", 0):
                 raise ValueError(
@@ -434,7 +436,7 @@ class MiniMaxM3MoE(nn.Module):
         self.tp_mega_shared = shared
 
     def _check_tp_mega_ready(self) -> None:
-        if self.tp_mega_shared is None or self.experts.sp_mega_moe is None:
+        if self.tp_mega_shared is None or self.tp_mega_backend is None:
             raise RuntimeError(
                 f"{self.layer_name}: TP MegaMoE ran before its setup "
                 "(process_weights_after_loading, initialize_sp_mega_moe)"
@@ -447,7 +449,7 @@ class MiniMaxM3MoE(nn.Module):
         graph bucket) with the real row count."""
         self._check_tp_mega_ready()
         router_logits = self.gate(hidden_states)
-        return self.experts.sp_mega_moe.forward(
+        return self.tp_mega_backend.forward(
             self.experts, hidden_states, router_logits, self.tp_mega_shared
         )
 
@@ -462,7 +464,7 @@ class MiniMaxM3MoE(nn.Module):
         ``real_rows`` on are the step's pad rows."""
         self._check_tp_mega_ready()
         router_logits = self.gate(hidden_states)
-        return self.experts.sp_mega_moe.sp.forward(
+        return self.tp_mega_backend.sp.forward(
             self.experts,
             hidden_states,
             router_logits,

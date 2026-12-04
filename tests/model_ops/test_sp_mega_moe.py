@@ -562,14 +562,18 @@ def test_uneven_steps_pad_into_one_persistent_buffer(monkeypatch):
     )  # fmt: skip
     assert backend._pad_x.shape == (8188, 8)
     for rows in range(3073, 3081):
-        backend.forward(layer, torch.ones(rows, 8), torch.zeros(rows, 128), {})
+        backend.forward(
+            layer, torch.ones(rows, 8, dtype=torch.bfloat16), torch.zeros(rows, 128), {}
+        )
     pad, routes = backend._pad_x.data_ptr(), backend._route_scratch[0].data_ptr()
     for rows, (launched, x_ptr, w_ptr) in zip(range(3073, 3081), seen):
         assert launched % 4 == 0 and launched - rows < 4
         assert w_ptr == routes
         assert x_ptr == (pad if rows % 4 else x_ptr)
     # Big-M (from 8189 rows) is handed over as is.
-    backend.forward(layer, torch.ones(8189, 8), torch.zeros(8189, 128), {})
+    backend.forward(
+        layer, torch.ones(8189, 8, dtype=torch.bfloat16), torch.zeros(8189, 128), {}
+    )
     assert seen[-1][0] == 8189 and seen[-1][1] != pad
 
 
@@ -627,11 +631,20 @@ def test_a_captured_big_m_step_is_refused(monkeypatch, capturing):
     threshold is AITER's `ceil(rows / tp) >= bigm_m`: 8189 rows at TP4."""
     backend, layer, runtime = _tp_forward_backend(monkeypatch, capturing)
     for rows in (1, 8188):
-        backend.forward(layer, torch.zeros(rows, 8), torch.zeros(rows, 128), {})
+        backend.forward(
+            layer,
+            torch.zeros(rows, 8, dtype=torch.bfloat16),
+            torch.zeros(rows, 128),
+            {},
+        )
     assert runtime.forward.call_count == 2
     for rows in range(8189, 8193):
         big = partial(
-            backend.forward, layer, torch.zeros(rows, 8), torch.zeros(rows, 128), {}
+            backend.forward,
+            layer,
+            torch.zeros(rows, 8, dtype=torch.bfloat16),
+            torch.zeros(rows, 128),
+            {},
         )
         if not capturing:
             big()
@@ -686,10 +699,37 @@ def test_tp_runtime_is_the_ar_kernel_with_the_shared_expert(monkeypatch, sp_modu
     assert factory.call_args.kwargs["w1_shared"] == 5
     # Every local row count of the small-batch engine (below big-M's 2048).
     assert list(runtime.prepare.call_args.args[0]) == list(range(1, 2048))
-    assert isinstance(backend, TPMegaMoE) and layer.sp_mega_moe is backend
+    # The MoE block calls it; its FusedMoE keeps its own forward.
+    block = initialize.args[0].modules()[-1]
+    assert isinstance(backend, TPMegaMoE) and block.tp_mega_backend is backend
+    assert layer.sp_mega_moe is None
     assert backend.bigm_rows == 8189 and backend.max_rows == 32768
     # One route scratch for the largest step, allocated at setup.
     assert backend._route_scratch[1].shape == (32768, 5)
+
+
+def test_a_failed_sp_prefill_runtime_setup_closes_nothing(monkeypatch, sp_modules):
+    """With SP prefill the TP runtime is followed by an ag_rs one. A setup
+    failure there propagates as AITER raised it and closes neither runtime:
+    close() is collective, and a rank that failed alone must not wait in it."""
+    runtime = Mock(
+        max_local_tokens=8192,
+        bigm_m=2048,
+        cfg=SimpleNamespace(world_size=4, rank=0),
+        **{"poll_errors.return_value": 0},
+    )
+    factory = Mock(side_effect=[runtime, _AiterError("ag_rs warmup timed out")])
+    layer, initialize = _initialize(
+        monkeypatch, sp_modules, factory, 32768, tp=True, shared={"w1_shared": 5}
+    )
+    vars(layer).update(vars(_tp_servable_layer(sp_modules.moe)))
+    initialize.args[0].modules().append(
+        SimpleNamespace(sp_state=SimpleNamespace(supported=True))
+    )
+    with pytest.raises(_AiterError, match="ag_rs warmup timed out"):
+        initialize()
+    assert factory.call_args.args[0]["comm_mode"] == "ag_rs"
+    runtime.close.assert_not_called()
 
 
 def test_tp_refuses_a_fused_shared_expert(monkeypatch, sp_modules):
