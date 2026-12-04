@@ -860,7 +860,7 @@ mod tests {
     }
 
     /// An app, and the prepare pool it parses on (closed when dropped).
-    async fn app() -> (
+    pub(super) async fn app() -> (
         crate::core::prepare_pool::PreparePoolRuntime,
         Arc<AppContext>,
     ) {
@@ -876,7 +876,11 @@ mod tests {
         (pool, Arc::new(app))
     }
 
-    async fn extras(app: &Arc<AppContext>, path: &str, body: Value) -> Result<RequestExtras, u16> {
+    pub(super) async fn extras(
+        app: &Arc<AppContext>,
+        path: &str,
+        body: Value,
+    ) -> Result<RequestExtras, u16> {
         let request = InferenceEnvelope::parse(
             path.parse().unwrap(),
             headers(&[("content-type", "application/json")]),

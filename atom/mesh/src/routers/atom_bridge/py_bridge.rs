@@ -118,24 +118,6 @@ impl BridgeRequest {
         payload: &GenerationPayload,
         extras: &RequestExtras,
     ) -> Result<Self, String> {
-        let refused = [
-            (payload.token_ids.is_empty(), "the prompt is empty"),
-            (
-                payload.stream && payload.sampling.n > 1,
-                "streaming with n > 1 is not supported by the ATOM Rust frontend yet",
-            ),
-        ];
-        let frontend = refused
-            .into_iter()
-            .find_map(|(refuse, why)| refuse.then_some(why));
-        if let Some(reason) = frontend.or_else(|| super::unserved(payload)) {
-            return Err(reason.to_string());
-        }
-        let stop = match &payload.stop.stop {
-            None => Vec::new(),
-            Some(StringOrArray::String(s)) => vec![s.clone()],
-            Some(StringOrArray::Array(v)) => v.clone(),
-        };
         // A pre-tokenized prompt runs as sent, not the render of the request:
         // a decode runs the prompt its prefill ran.
         let token_ids = match &extras.prompt_token_ids {
@@ -151,6 +133,26 @@ impl BridgeRequest {
                 ids.to_vec()
             }
             None => payload.token_ids.clone(),
+        };
+        let refused = [
+            // The prompt the engine runs: an empty text sent with its ids is
+            // not an empty prompt.
+            (token_ids.is_empty(), "the prompt is empty"),
+            (
+                payload.stream && payload.sampling.n > 1,
+                "streaming with n > 1 is not supported by the ATOM Rust frontend yet",
+            ),
+        ];
+        let frontend = refused
+            .into_iter()
+            .find_map(|(refuse, why)| refuse.then_some(why));
+        if let Some(reason) = frontend.or_else(|| super::unserved(payload)) {
+            return Err(reason.to_string());
+        }
+        let stop = match &payload.stop.stop {
+            None => Vec::new(),
+            Some(StringOrArray::String(s)) => vec![s.clone()],
+            Some(StringOrArray::Array(v)) => v.clone(),
         };
         Ok(Self {
             request_id: payload.request_id.clone(),
@@ -471,6 +473,79 @@ fn py_err_to_engine(py: Python<'_>, error: &PyErr) -> EngineError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routers::prepare::generation_payload::{LogprobConfig, SamplingParams, StopConfig};
+
+    /// A completion's payload whose text rendered to `token_ids`.
+    fn payload(token_ids: Vec<u32>) -> GenerationPayload {
+        GenerationPayload {
+            request_id: "req-1".to_string(),
+            text: String::new(),
+            token_ids,
+            sampling: SamplingParams {
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: -1,
+                min_p: 0.0,
+                frequency_penalty: 0.0,
+                presence_penalty: 0.0,
+                repetition_penalty: 1.0,
+                max_new_tokens: Some(8),
+                min_new_tokens: 0,
+                n: 1,
+                ignore_eos: false,
+            },
+            stop: StopConfig {
+                stop: None,
+                stop_token_ids: None,
+                skip_special_tokens: true,
+                no_stop_trim: false,
+            },
+            logprob: LogprobConfig {
+                return_logprob: false,
+                top_logprobs_num: 0,
+                logprob_start_len: -1,
+                token_ids_logprob: Vec::new(),
+                input_logprobs: false,
+            },
+            tool_constraints: None,
+            pd_metadata: None,
+            stream: false,
+            return_hidden_states: false,
+            log_metrics: false,
+        }
+    }
+
+    /// The empty-prompt refusal reads the ids the engine runs: an empty text
+    /// sent with its prompt ids (top-level, or a decode leg's in
+    /// `kv_transfer_params`) runs those ids, and only a request with neither
+    /// is refused.
+    #[tokio::test]
+    async fn an_empty_text_sent_with_its_prompt_ids_runs_them() {
+        use super::super::tests::{app, extras};
+        use serde_json::json;
+        let (_pool, app) = app().await;
+        let path = "/v1/completions";
+        let top_level = json!({"model": "m", "prompt": "", "prompt_token_ids": [5, 6]});
+        let kv_carried = json!({
+            "model": "m",
+            "prompt": "",
+            "kv_transfer_params": {"do_remote_prefill": true, "prompt_token_ids": [7, 8]},
+        });
+        for (body, ids) in [(top_level, [5, 6]), (kv_carried, [7, 8])] {
+            let extras = extras(&app, path, body).await.unwrap();
+            let request = BridgeRequest::from_payload(&payload(Vec::new()), &extras).unwrap();
+            assert_eq!(request.token_ids, ids);
+        }
+        let neither = extras(&app, path, json!({"model": "m", "prompt": ""}))
+            .await
+            .unwrap();
+        assert_eq!(
+            BridgeRequest::from_payload(&payload(Vec::new()), &neither).unwrap_err(),
+            "the prompt is empty"
+        );
+        let rendered = BridgeRequest::from_payload(&payload(vec![1, 2]), &neither).unwrap();
+        assert_eq!(rendered.token_ids, [1, 2]);
+    }
 
     fn chain(token_ids: &[u32]) -> Vec<u64> {
         prompt_block_hashes(token_ids, 16)
