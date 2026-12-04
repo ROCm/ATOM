@@ -55,6 +55,17 @@ def _descended_row(temp, top_k, top_p, vocab_size, greedy_temperature, MAX_K):
 
 
 @triton.jit
+def _left_to_descend(resolved_ptr, row, SHORTLIST: tl.constexpr):
+    """Is this row's floor still the descent's to find? Every row's but one
+    `sampling_filter_shortlist` resolved (only in a ``SHORTLIST`` launch)."""
+    if SHORTLIST:
+        left = tl.load(resolved_ptr + row) == 0
+    else:
+        left = tl.full((), 1, tl.int1)
+    return left
+
+
+@triton.jit
 def _filter_pick(counts, masses, above_n, above_m, top_k, top_p, BINS: tl.constexpr):
     """The bin the floor lies in, among bins in logit order holding
     ``counts`` ids of mass ``masses``, below ``above_n`` ids of mass
@@ -219,6 +230,8 @@ def _ratio_filter_pass_kernel(
     P_PER_ROW: tl.constexpr,
     WEIGH: tl.constexpr,
     COUNTED: tl.constexpr,
+    resolved_ptr=None,  # [num_tokens] int32, SHORTLIST only
+    SHORTLIST: tl.constexpr = False,
 ):
     """One (draft row, vocab split) of filter pass ``filter_pass``: count, and
     weigh by p where the row has a top-p (only in a ``WEIGH`` launch, one
@@ -231,6 +244,8 @@ def _ratio_filter_pass_kernel(
     it reads: it reads the previous pass's bins and the state before them,
     and writes its own bins beside that state and the new state beside those
     bins.
+
+    ``SHORTLIST``: a row `sampling_filter_shortlist` resolved is skipped.
     """
     BINS: tl.constexpr = 1 << DIGIT_BITS
     row = tl.program_id(0)
@@ -240,7 +255,9 @@ def _ratio_filter_pass_kernel(
     top_k, top_p = _request_filter(
         top_k_ptr, top_k_val, top_p_ptr, top_p_val, req_idx, K_PER_ROW, P_PER_ROW
     )
-    if _descended_row(temp, top_k, top_p, vocab_size, greedy_temperature, COUNTED):
+    if _descended_row(
+        temp, top_k, top_p, vocab_size, greedy_temperature, COUNTED
+    ) & _left_to_descend(resolved_ptr, row, SHORTLIST):
         has_pass = filter_pass > 0
         prefix, above_n, above_m = _filter_descend(
             filter_i32_ptr,
@@ -414,6 +431,8 @@ def _ratio_filter_floor_kernel(
     WEIGHED: tl.constexpr,
     COUNTED: tl.constexpr,
     PREFIX: tl.constexpr,
+    resolved_ptr=None,  # [num_tokens] int32, SHORTLIST only
+    SHORTLIST: tl.constexpr = False,
 ):
     """One (draft row, vocab split): the key prefix (``PREFIX``: the last
     pass's step of the descent, or the recorded one), then count the ids
@@ -423,7 +442,8 @@ def _ratio_filter_floor_kernel(
     way. A tile with none skips the exponentials.
 
     `_PREFIX_ZERO` (unweighted bf16) instead counts every id by the key's top
-    ``LAST_BITS``, which `_ratio_filter_byte_pick_kernel` picks from."""
+    ``LAST_BITS``, which `_ratio_filter_byte_pick_kernel` picks from.
+    ``SHORTLIST``: a row `sampling_filter_shortlist` resolved is skipped."""
     BINS: tl.constexpr = 1 << DIGIT_BITS
     LAST_BINS: tl.constexpr = 1 << LAST_BITS
     row = tl.program_id(0)
@@ -433,7 +453,9 @@ def _ratio_filter_floor_kernel(
     top_k, top_p = _request_filter(
         top_k_ptr, top_k_val, top_p_ptr, top_p_val, req_idx, K_PER_ROW, P_PER_ROW
     )
-    if _descended_row(temp, top_k, top_p, vocab_size, greedy_temperature, COUNTED):
+    if _descended_row(
+        temp, top_k, top_p, vocab_size, greedy_temperature, COUNTED
+    ) & _left_to_descend(resolved_ptr, row, SHORTLIST):
         if PREFIX == _PREFIX_RECORDED:
             prefix, _, _ = _filter_state_load(
                 filter_i32_ptr,
@@ -540,13 +562,16 @@ def _ratio_filter_cut_kernel(
     WEIGHED: tl.constexpr,
     COUNTED: tl.constexpr,
     PREFIX: tl.constexpr,
+    resolved_ptr=None,  # [num_tokens] int32, SHORTLIST only
+    SHORTLIST: tl.constexpr = False,
 ):
     """One draft row: the floor, from the last count's splits added in
     order, under the prefix ``PREFIX`` names (the descent's or the recorded
     one, as the last count took it). Each of its bins is a single logit, so
     counting weighs it too (count times that logit's p) and the floor is
     exact. p_f's normalizer is the mass at or above the floor. An unfiltered
-    row's floor is -inf and its p is left as it was."""
+    row's floor is -inf and its p is left as it was. ``SHORTLIST``: a row
+    `sampling_filter_shortlist` resolved keeps the floor and 1/Z it wrote."""
     BINS: tl.constexpr = 1 << DIGIT_BITS
     LAST_BINS: tl.constexpr = 1 << LAST_BITS
     row = tl.program_id(0)
@@ -556,7 +581,11 @@ def _ratio_filter_cut_kernel(
         top_k_ptr, top_k_val, top_p_ptr, top_p_val, req_idx, K_PER_ROW, P_PER_ROW
     )
     floor = tl.full((), float("-inf"), tl.float32)
-    if _descended_row(temp, top_k, top_p, vocab_size, greedy_temperature, COUNTED):
+    left = _left_to_descend(resolved_ptr, row, SHORTLIST)
+    if (
+        _descended_row(temp, top_k, top_p, vocab_size, greedy_temperature, COUNTED)
+        & left
+    ):
         if PREFIX == _PREFIX_RECORDED:
             prefix, above_n, above_m = _filter_state_load(
                 filter_i32_ptr,
@@ -608,7 +637,7 @@ def _ratio_filter_cut_kernel(
         tl.store(row_inv_z_ptr + row, inv_z / (mass_above + m_add + m_at))
     # A counted row's floor is `_ratio_filter_count_kernel`'s.
     counted = _counted_row(temp, top_k, top_p, vocab_size, greedy_temperature, COUNTED)
-    tl.store(row_floor_ptr + row, floor, mask=~counted)
+    tl.store(row_floor_ptr + row, floor, mask=~counted & left)
 
 
 def descend_floor(
@@ -619,11 +648,14 @@ def descend_floor(
     rows: tuple[torch.Tensor, ...],
     parts: tuple[torch.Tensor, ...],
     counted: int,
+    resolved: torch.Tensor | None = None,
 ) -> None:
     """Each descended row's floor and renormalized ``row_inv_z``, in ``rows =
     (row_max, row_inv_z, row_floor)``, through ``parts = (filter_f32,
     floor_mass, filter_i32, floor_counts)``. ``counted`` is the count's
-    largest top-k, 0 when the batch counts none; those rows are skipped."""
+    largest top-k, 0 when the batch counts none; those rows are skipped, and
+    so are the rows ``resolved`` (`sampling_filter_shortlist`'s flags, when
+    given) marks."""
     num_tokens, vocab_size = target_logits.shape
     batch_size = cu_num_draft_tokens.shape[0]
     stride = target_logits.stride(0)
@@ -642,6 +674,7 @@ def descend_floor(
         "P_PER_ROW": filters.p_rows,
         "COUNTED": counted,
     }
+    shortlist = {"resolved_ptr": resolved, "SHORTLIST": resolved is not None}
     passes = (key_bits - _FILTER_LAST_BITS) // _FILTER_DIGIT_BITS
     weigh = filters.weigh
     # Unweighted bf16: the key's top byte is one 8-bit count (the floor
@@ -670,6 +703,7 @@ def descend_floor(
             BLOCK_V=block_v,
             **layout,
             WEIGH=weigh,
+            **shortlist,
             num_warps=_FILTER_WEIGH_WARPS if weigh else 8,
         )
     # The last count: one program per tile for a small batch, so a row's
@@ -709,6 +743,7 @@ def descend_floor(
             tiles_per_split,
             **floor,
             PREFIX=prefix.value,
+            **shortlist,
             num_warps=8,
         )
 
@@ -759,5 +794,6 @@ def descend_floor(
         BLOCK_TILE=triton.next_power_of_2(floor_n_tiles),
         **floor,
         PREFIX=prefix.value,
+        **shortlist,
         num_warps=4,
     )

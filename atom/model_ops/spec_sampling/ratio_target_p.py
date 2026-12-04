@@ -29,6 +29,7 @@ from atom.model_ops.spec_sampling.sampling_filter import (
 )
 from atom.model_ops.spec_sampling.sampling_filter_count import count_floor
 from atom.model_ops.spec_sampling.sampling_filter_descent import descend_floor
+from atom.model_ops.spec_sampling.sampling_filter_shortlist import shortlist_floor
 from atom.model_ops.spec_sampling.sampling_scratch import Region
 from atom.model_ops.spec_sampling.softmax_tiles import (
     softmax_combine_kernel,
@@ -164,6 +165,7 @@ def filter_floor(
     work: FilterScratch,
     runs: tuple[torch.Tensor, torch.Tensor] | None,
     stats_block_v: int,
+    part_max: torch.Tensor | None = None,
 ) -> None:
     """Each filtered draft row's floor, and its p's normalizer renormalized
     over the survivors.
@@ -172,7 +174,9 @@ def filter_floor(
     row_inv_z, row_floor)``, through ``work``. ``runs`` (`CountRuns`, given
     when the batch counts) are what the stats pass kept per ``stats_block_v``
     tile in a ``COUNT`` launch; ``row_max`` and ``row_inv_z`` are its combined
-    statistics."""
+    statistics. ``part_max`` (its per-tile max of ``l / T``), when given,
+    lets a top-p batch take its rows' floors from their shortlists
+    (`sampling_filter_shortlist`); the descent finds the rest."""
     if filters.counts:
         count_floor(
             target_logits,
@@ -185,6 +189,22 @@ def filter_floor(
             _FILTER_COUNT_MAX_K,
         )
     if filters.descends:
+        counted = _FILTER_COUNT_MAX_K if filters.counts else 0
+        resolved = None
+        # Only a top-p row has a shortlist; a batch without one never weighs.
+        if filters.weigh and part_max is not None:
+            shortlist_floor(
+                target_logits,
+                cu_num_draft_tokens,
+                temperatures,
+                filters,
+                rows,
+                part_max,
+                work.shortlist,
+                stats_block_v,
+                counted,
+            )
+            resolved = work.shortlist.resolved
         descend_floor(
             target_logits,
             cu_num_draft_tokens,
@@ -192,7 +212,8 @@ def filter_floor(
             filters,
             rows,
             (work.filter_f32, work.floor_mass, work.filter_i32, work.floor_counts),
-            _FILTER_COUNT_MAX_K if filters.counts else 0,
+            counted,
+            resolved,
         )
 
 
@@ -275,5 +296,6 @@ def _ratio_target_p(
         work.filter,
         runs,
         _RATIO_BLOCK_V,
+        work.part_max,
     )
     return True
