@@ -102,13 +102,23 @@ cv350, 4× MI350X, rank 0, median cycle (one rollout plus four optimizer steps) 
 | `f3f3ca5`, DeepSpeed | 1316.5 ms |
 | `f3f3ca5` defaults | 812.5 ms |
 
-A 20000-step run of `f3f3ca5` (`hf_attn_patch` only) averaged 1054.1 ms per cycle.
+A 20000-step run of `f3f3ca5` (`hf_attn_patch` only) averaged 1054.1 ms per cycle; its final checkpoint scored PDMS 91.13 on the full navtest.
+
+## navtest
+
+```bash
+CKPT=/path/to/step_020000.pt bash run_navtest_eval.sh
+python3 tools/score_pdms.py --pred-dir $OUT/pred_actions --out $OUT/pdms.json \
+  --metric-cache /path/to/metric_cache_navtest [--scene-filter <filter.yaml> ...]
+```
+
+`run_navtest_eval.sh` applies `patches/eval_navsim_lumen.patch` to SimWAM once: merged weights come from `ckpt=`, and the `lumen` flags of `OPT_CONFIG` apply inside the eval. Inference is action-only, 384×672, 10 steps; `NAVSIM_SCENE_FILTER` restricts it to a subset. `score_pdms.py` scores the saved trajectories with NAVSIM v1's `pdm_score` at the reported weights (progress 5, TTC 5, comfort 2), not the training weights.
 
 ## Differences from Lumen-RL
 
 - **Layout:** SimWAM is pinned and cloned by `setup_env.sh` (the FlowGRPO pattern); Lumen is the in-tree `atomrl.lumen`.
 - **In `atomrl.lumen`, off by default:** the mask fallback of `hf_attn_patch` (`hf_attn_mask_fallback`), capture-safe unit scales in the attention dispatcher, `sdpa_drop_true_masks` / `sdpa_aiter_backward`, `aiter_layernorm`, and `patch_rmsnorm_class`.
-- **Not ported:** `lumen_linear`'s LoRA GEMM hook and the DeepSpeed overflow-check patch. The switches that need unmerged AITER kernels and the navtest evaluation come separately.
+- **Not ported:** `lumen_linear`'s LoRA GEMM hook and the DeepSpeed overflow-check patch. The switches that need unmerged AITER kernels come separately.
 
 ## Files
 
@@ -120,4 +130,5 @@ A 20000-step run of `f3f3ca5` (`hf_attn_patch` only) averaged 1054.1 ms per cycl
 | `options.py`, `configs/optimizations*.yaml` | The switches. |
 | `plugin.py` | `enable_lumen` and the training-loop patches. |
 | `manual_dp.py`, `train_graphs.py` | Manual data parallel; training CUDA graphs. |
+| `run_navtest_eval.sh`, `patches/eval_navsim_lumen.patch`, `tools/score_pdms.py` | navtest inference and PDMS. |
 | `examples.yaml` | `run.sh` entries. |
