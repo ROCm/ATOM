@@ -25,7 +25,7 @@ from aiter.ops.inverse_rope_group_quant import inverse_rope_group_quant
 from torch import nn
 
 from atom.model_ops.attentions.deepseek_v41.a8w4_attention import (
-    supports_a8w4_attention,
+    a8w4_attention_backend,
 )
 from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
     fused_attention_available,
@@ -458,15 +458,12 @@ class Attention(nn.Module):
             "mxfp8 epilogue" if self._fuse_woa_quant else "shape unsupported",
         )
 
-    def _project_out(self, output, rope, positions, quantized=None):
+    def _project_out(self, output, rope, positions):
         """Inverse RoPE fused into the MXFP8 group quant, then the grouped FP8
         `wo_a` GEMM and `wo_b`. Where `wo_a.runs_bf16` (no group32 FP8 GEMM),
         the inverse RoPE runs in place in BF16 and `wo_a` is one bmm written
         through a strided view straight into `wo_b`'s input. `positions` are
         the rows' positions, in the order of `output`'s leading dims.
-        `quantized`: A8W4's `(values, scales)` MXFP8 output, already inverse
-        rotated and quantized by the attention kernel; `output` then only
-        gives the shape.
         """
         rows = output.shape[:-2].numel()
         if self.wo_a.runs_bf16:
@@ -541,13 +538,17 @@ class Attention(nn.Module):
         return self._fused_attention_support
 
     def _use_a8w4_attention(self, query, cache):
-        """The choice precedes RoPE: A8W4 rotates and quantizes BF16 Q in the
-        attention kernel, and emits the MXFP8 `wo_a` input itself."""
-        return (
-            cache.packed
-            and not self.wo_a.runs_bf16
-            and supports_a8w4_attention(query, self.softmax_scale)
-        )
+        """A8W4's AITER backend for this query, or None; the choice precedes
+        RoPE. "asm" rotates and quantizes BF16 Q in the attention kernel and
+        emits the MXFP8 `wo_a` input itself, so it needs the group32 FP8
+        `wo_a`. "opus" reads MXFP8 Q and returns BF16 rows for `_project_out`.
+        """
+        if not cache.packed:
+            return None
+        backend = a8w4_attention_backend(query, self.softmax_scale)
+        if backend == "asm" and self.wo_a.runs_bf16:
+            return None
+        return backend
 
     def _fused_output_buffers(self, rows, device):
         """Allocate the MXFP8 planes owned by the caller's captured graph."""
@@ -651,7 +652,7 @@ class Attention(nn.Module):
         # writes it.
         a8w4_out = (
             cache.query_fp8(query, a8w4=True)
-            if not fused and self._use_a8w4_attention(query, cache)
+            if not fused and self._use_a8w4_attention(query, cache) == "asm"
             else None
         )
         # A forked compressor was already waited at the scorer; it is named
@@ -754,12 +755,15 @@ class Attention(nn.Module):
         )
 
     def _attention_inputs(self, query, kv_normed, cache, step, rope, queries, *, a8w4):
-        if a8w4:
+        """`a8w4` is `_use_a8w4_attention`'s backend; the prepared tuple
+        carries whether A8W4 runs."""
+        if a8w4 == "asm":
             # The attention kernel rotates and quantizes BF16 Q itself.
             kv, window_kv = cache.rope_quant_window(
                 self.spec.layer_id, None, kv_normed, rope, step, a8w4=True
             )
-            return a8w4, None, kv, window_kv
+            return True, None, kv, window_kv
+        a8w4 = bool(a8w4)
         query_fp8 = cache.query_fp8(query, a8w4=a8w4)
         if queries is None:
             kv, window_kv = cache.rope_quant_window(
@@ -791,7 +795,7 @@ class Attention(nn.Module):
 
         `fused=True` writes inverse-rotated MXFP8 into the caller's `out` and
         `out_scale` graph buffers and returns None. Otherwise return BF16
-        attention for `_project_out`. `a8w4_out`: A8W4's `(values, scales)`
+        attention for `_project_out`. `a8w4_out`: the ASM A8W4 `(values, scales)`
         MXFP8 planes, which the A8W4 kernel writes inverse-rotated and
         quantized; it returns None then too.
         """
@@ -819,7 +823,7 @@ class Attention(nn.Module):
         )
         flat_query = query.flatten(0, 1)
         pool = cache.main_view(self.spec.kv_owner)
-        if a8w4:
+        if a8w4_out is not None:
             if step.decode:
                 cache.write_window(self.spec.layer_id, window_kv, step)
             sparse_attn_v41_a8w4_qo(
