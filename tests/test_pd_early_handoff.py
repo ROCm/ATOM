@@ -83,6 +83,8 @@ def _make_scheduler_connector(
     monkeypatch.setattr(mc, "get_ip", lambda: "127.0.0.1")
     monkeypatch.setattr(mc, "get_open_port", lambda: 6400)
     config = SimpleNamespace(
+        dspark=SimpleNamespace(draft_window_state=False),
+        speculative_config=None,
         kv_transfer_config={"kv_role": "kv_producer" if is_producer else "kv_consumer"},
         tensor_parallel_size=1,
         pipeline_parallel_size=1,
@@ -226,6 +228,8 @@ def test_connector_channel_uses_configured_handshake_port(monkeypatch):
     monkeypatch.setattr(mc, "get_ip", lambda: "127.0.0.1")
     monkeypatch.setattr(mc, "get_open_port", lambda: 6400)
     config = SimpleNamespace(
+        dspark=SimpleNamespace(draft_window_state=False),
+        speculative_config=None,
         kv_transfer_config={"kv_role": "kv_producer", "handshake_port": 31520},
         tensor_parallel_size=1,
         pipeline_parallel_size=1,
@@ -1515,6 +1519,8 @@ def api(monkeypatch):
 def _config(role="kv_producer", **kw):
     sub = {"kv_connector": "mooncake", "kv_role": role, "handshake_port": 31520}
     cfg = SimpleNamespace(
+        dspark=SimpleNamespace(draft_window_state=False),
+        speculative_config=None,
         kv_transfer_config={"kv_connector": "multi", "connectors": [sub]},
         tensor_parallel_size=kw.get("tp", 1),
         pipeline_parallel_size=kw.get("pp", 1),

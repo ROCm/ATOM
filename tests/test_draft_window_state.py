@@ -317,7 +317,7 @@ def test_a_wider_decode_tp_takes_its_heads_of_every_page():
             values = torch.cat(got).view(torch.bfloat16)
             assert bool((values == rank + 1).all()), (rank, values.unique())
     target = KVTransferTensors()
-    target.merge_pages(tensors)
+    target.merge_pages_and_slot_regions(tensors)
     assert target.slot_regions == tensors.slot_regions and target.num_slots == 3
     assert target.slot_region_tp_segments == tensors.slot_region_tp_segments
 

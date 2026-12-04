@@ -88,6 +88,8 @@ def minimax_config(
         parallel_config=SimpleNamespace(pipeline_parallel_rank=pp_rank),
         kv_cache_block_size=block_size,
         dcp_config=SimpleNamespace(interleave_size=1),
+        dspark=SimpleNamespace(draft_window_state=False),
+        speculative_config=None,
         kv_transfer_config={
             "kv_connector": "mooncake",
             "kv_role": role,
