@@ -11,12 +11,16 @@ import torch
 
 pytest.importorskip("aiter")
 
+import atom.config
+from atom.model_ops.moe import MegaMxfp4MoEMethod, Mxfp4MoEMethod
 from atom.models.deepseek_v41.config import AttentionMode
 from atom.models.deepseek_v41.mono import config as mono_config
 from atom.models.deepseek_v41.mono import dispatch
+from atom.models.deepseek_v41.mono import runner as mono_runner
 from atom.models.deepseek_v41.mono import weights as mono_weights
 from atom.models.deepseek_v41.mono.kernels.dims import Dims
 from atom.mono.runtime import deployment
+from atom.mono.runtime.consensus import MonoUnsupported
 
 
 class _Mode:
@@ -72,6 +76,7 @@ def _atom_config(**overrides):
         "enable_tbo": False,
         "enable_tbo_decode": False,
         "eplb_enable": False,
+        "moe_backend": "standard",
         "compilation_config": SimpleNamespace(level=0, cudagraph_mode=_Mode(False)),
         "kv_cache_dtype": "bf16",
         "index_cache_dtype": "fp8",
@@ -139,14 +144,6 @@ def test_per_request_verify_lengths_are_served(native, schedule, ragged):
         ({"enable_tbo_decode": True}, "TBO"),
         (
             {
-                **_DPA,
-                "eplb_enable": True,
-                "eplb_config": SimpleNamespace(num_redundant_experts=8),
-            },
-            "EPLB with redundant experts",
-        ),
-        (
-            {
                 "compilation_config": SimpleNamespace(
                     level=0, cudagraph_mode=_Mode(True)
                 )
@@ -164,6 +161,27 @@ def test_per_request_verify_lengths_are_served(native, schedule, ragged):
             "speculative method mtp",
         ),
         (
+            {"hf_config": _hf_with("fp4ptpc", True)},
+            "FP4PTPC checkpoint's per-channel FP8 linears",
+        ),
+    ],
+)
+def test_unsupported_deployment_is_refused(native, overrides, reason):
+    assert reason in mono_config.config_refusal(_atom_config(**overrides))
+
+
+@pytest.mark.parametrize(
+    "overrides, reason",
+    [
+        (
+            {
+                **_DPA,
+                "eplb_enable": True,
+                "eplb_config": SimpleNamespace(num_redundant_experts=8),
+            },
+            "EPLB with redundant experts",
+        ),
+        (
             {
                 "speculative_config": SimpleNamespace(
                     method="dspark", num_speculative_tokens=48
@@ -171,26 +189,10 @@ def test_per_request_verify_lengths_are_served(native, schedule, ragged):
             },
             "a verify of more than 48 rows",
         ),
-        (
-            {"hf_config": _hf_with("index_topk", 1024)},
-            "attention keys",
-        ),
-        (
-            {"hf_config": _hf_with("engram_layer_ids", [0, 14])},
-            "an Engram layer 0",
-        ),
-        (
-            {"hf_config": _hf_with("candidate_topk_blocks", 1024)},
-            "indexer shape",
-        ),
-        (
-            {"hf_config": _hf_with("index_n_heads", 64)},
-            "indexer shape",
-        ),
-        (
-            {"hf_config": _hf_with("fp4ptpc", True)},
-            "FP4PTPC checkpoint's per-channel FP8 linears",
-        ),
+        ({"hf_config": _hf_with("index_topk", 1024)}, "attention keys"),
+        ({"hf_config": _hf_with("engram_layer_ids", [0, 14])}, "an Engram layer 0"),
+        ({"hf_config": _hf_with("candidate_topk_blocks", 1024)}, "indexer shape"),
+        ({"hf_config": _hf_with("index_n_heads", 64)}, "indexer shape"),
         (
             # a producer whose ratio's FULL rows split would wait for its
             # blocks' scores on the other ranks for good
@@ -199,8 +201,16 @@ def test_per_request_verify_lengths_are_served(native, schedule, ragged):
         ),
     ],
 )
-def test_unsupported_deployment_is_refused(native, overrides, reason):
-    assert reason in mono_config.config_refusal(_atom_config(**overrides))
+def test_atoms_kernel_constraints_refuse_atom_mono_alone(native, overrides, reason):
+    # ATOM's kernels' constraints: the shared premises hold, the hi path may
+    # still serve (``atom_refusal`` is checked after ``hi_gate``)
+    config = _atom_config(**overrides)
+    assert mono_config.config_refusal(config) is None
+    assert reason in mono_config.atom_refusal(config)
+
+
+def test_a_supported_deployment_has_no_atom_refusal(native):
+    assert mono_config.atom_refusal(_atom_config()) is None
 
 
 def test_dp_attention_with_expert_parallel_is_served(native):
@@ -214,6 +224,7 @@ def test_eplb_without_redundant_experts_is_served(native):
         eplb_config=SimpleNamespace(num_redundant_experts=0),
     )
     assert mono_config.config_refusal(config) is None
+    assert mono_config.atom_refusal(config) is None
 
 
 def test_dp_attention_with_moe_tp_is_served(native):
@@ -267,6 +278,11 @@ def test_plugin_mode_is_refused(native, monkeypatch):
     assert mono_config.config_refusal(_atom_config()) == "plugin mode"
 
 
+# the deployment's plan as ``step_supported`` reads it: its widest step, DP
+# attention's ranks (``build_plan.StepPlan``)
+_PLAN = SimpleNamespace(max_rows=48, dp=1)
+
+
 def _context(monkeypatch, *, prefill=False, ubatch=None, **step_fields):
     fields = {
         "decode": True,
@@ -287,19 +303,19 @@ def _context(monkeypatch, *, prefill=False, ubatch=None, **step_fields):
 
 def test_verify_step_is_routed(monkeypatch):
     _context(monkeypatch)
-    assert dispatch.step_supported(6)
+    assert dispatch.step_supported(6, _PLAN)
 
 
 def test_plain_decode_step_is_routed(monkeypatch):
     # no drafter: a token a request, not a tentative verify
     _context(monkeypatch, tentative=False, requests=[object()] * 3, running_tokens=3)
-    assert dispatch.step_supported(3)
+    assert dispatch.step_supported(3, _PLAN)
 
 
 def test_ragged_verify_step_is_routed(monkeypatch):
     # requests verifying 2, 4 and 1 + 5 tokens: 12 rows, split unevenly
     _context(monkeypatch, requests=[object()] * 3, running_tokens=12)
-    assert dispatch.step_supported(12)
+    assert dispatch.step_supported(12, _PLAN)
 
 
 @pytest.mark.parametrize(
@@ -315,7 +331,7 @@ def test_ragged_verify_step_is_routed(monkeypatch):
 )
 def test_other_steps_keep_the_original_model(monkeypatch, tokens, kwargs):
     _context(monkeypatch, **kwargs)
-    assert not dispatch.step_supported(tokens)
+    assert not dispatch.step_supported(tokens, _PLAN)
 
 
 @pytest.mark.parametrize(
@@ -323,17 +339,18 @@ def test_other_steps_keep_the_original_model(monkeypatch, tokens, kwargs):
 )
 def test_the_target_is_routed_by_its_rows_alone(monkeypatch, tokens, routed):
     # a padded graph width: neither the scheduled request count nor how the rows
-    # split into requests is read
-    monkeypatch.setattr(dispatch, "MAX_ROWS", 12)
+    # split into requests is read, up to the plan's widest step
     _context(monkeypatch, running_tokens=tokens, requests=[object()])
-    assert dispatch.step_supported(tokens) is routed
+    plan = SimpleNamespace(max_rows=12, dp=1)
+    assert dispatch.step_supported(tokens, plan) is routed
 
 
 class _DraftRunner:
     def __init__(self):
         self.rows = []
 
-    def backbone(self, anchor_ids, anchor_positions):
+    def backbone(self, anchor_ids, anchor_positions, scheduled_tokens_gpu):
+        assert scheduled_tokens_gpu is not None
         return "mono"
 
 
@@ -345,6 +362,10 @@ class _Draft(torch.nn.Module):
         return "original"
 
 
+# the draft's plan: blocks of 5 rows, its widest step 8 of them
+_DRAFT_PLAN = SimpleNamespace(max_rows=40, block_rows=5)
+
+
 @pytest.mark.parametrize("draft_dtype", ["auto", "fp8"])
 @pytest.mark.parametrize("prefill", [False, True])
 @pytest.mark.parametrize("requests, routed", [(1, True), (8, True), (9, False)])
@@ -353,10 +374,13 @@ def test_the_draft_is_routed_by_its_request_count(
 ):
     # the target step before the draft pass (a prefill or a decode) is not read
     _context(monkeypatch, prefill=prefill)
+    monkeypatch.setattr(
+        dispatch, "pass_scheduled_tokens_gpu", lambda rows: torch.tensor([rows])
+    )
     draft = _Draft()
     draft.draft_kv_dtype = draft_dtype
     routed = routed and draft_dtype != "fp8"
-    model = dispatch.MonoDraftModel(draft)
+    model = dispatch.MonoDraftModel(draft, _DRAFT_PLAN)
     runner = _DraftRunner()
     model._mono = SimpleNamespace(
         runner=runner, ready=lambda rows: runner.rows.append(rows) or True
@@ -365,6 +389,20 @@ def test_the_draft_is_routed_by_its_request_count(
     out = model.block_backbone(ids, ids, None)
     assert out == ("mono" if routed else "original")
     assert runner.rows == ([requests * 5] if routed else [])
+
+
+def test_the_draft_keeps_its_own_backbone_without_the_pass_row_count(monkeypatch):
+    # rows that are not the pass's own (``pass_scheduled_tokens_gpu`` None):
+    # the draft's own backbone, the runner never asked
+    _context(monkeypatch)
+    monkeypatch.setattr(dispatch, "pass_scheduled_tokens_gpu", lambda rows: None)
+    model = dispatch.MonoDraftModel(_Draft(), _DRAFT_PLAN)
+    model._mono = SimpleNamespace(
+        runner=_DraftRunner(), ready=Mock(side_effect=AssertionError("asked"))
+    )
+    ids = torch.zeros(2, dtype=torch.int64)
+    assert model.block_backbone(ids, ids, None) == "original"
+    assert not model._served
 
 
 @pytest.mark.parametrize("draft_dtype", ["auto", "fp8"])
@@ -381,7 +419,7 @@ def test_explicit_fp8_draft_bypasses_hi_and_mono(monkeypatch, draft_dtype, reque
     draft.embed = torch.nn.Embedding(2, 4)
     draft._noise_embedding = lambda: None
     hook = SimpleNamespace(draft_serves=Mock(return_value=True), draft_run=Mock())
-    model = hi_dispatch.HiDraftModel(draft, 1, hook)
+    model = hi_dispatch.HiDraftModel(draft, _DRAFT_PLAN, hook)
     model._mono = SimpleNamespace(
         ready=Mock(side_effect=AssertionError("unexpected Mono draft"))
     )
@@ -400,9 +438,9 @@ def test_explicit_fp8_draft_bypasses_hi_and_mono(monkeypatch, draft_dtype, reque
 
 def test_embeddings_or_images_keep_the_original_model(monkeypatch):
     fwd = _context(monkeypatch)
-    assert not dispatch.step_supported(6, embeds=True)
+    assert not dispatch.step_supported(6, _PLAN, embeds=True)
     fwd.attn_metadata.image_mask = torch.zeros(6, dtype=torch.bool)
-    assert not dispatch.step_supported(6)
+    assert not dispatch.step_supported(6, _PLAN)
 
 
 def test_refused_deployment_is_not_wrapped(native, monkeypatch):
@@ -418,8 +456,11 @@ def test_refused_deployment_is_not_wrapped(native, monkeypatch):
         "outputs": None,
         "temperatures": SimpleNamespace(gpu=None),
         "top_ps": SimpleNamespace(gpu=None),
+        "input_ids": SimpleNamespace(gpu=None),
     }
     builder = SimpleNamespace(model_runner=SimpleNamespace(forward_vars=staged))
+    # the deployment's plan, made once at install (``runner.target_plan``)
+    monkeypatch.setattr(dispatch, "target_plan", lambda *a: _PLAN)
     wrapped = dispatch.install_mono_decode(
         model, _atom_config(), None, metadata_builder=builder
     )
@@ -527,11 +568,12 @@ def test_a_weight_off_the_table_is_refused():
 @pytest.mark.parametrize(
     "interleaved, fp8_activations", [(False, False), (True, False), (False, True)]
 )
-def test_routed_experts_off_a8w4_are_refused(interleaved, fp8_activations):
+def test_routed_experts_off_a8w4_are_refused(interleaved, fp8_activations, monkeypatch):
     from atom.models.deepseek_v41.config import AttentionMode
     from atom.models.deepseek_v41.mono import weights
     from atom.mono.runtime.consensus import MonoUnsupported
 
+    monkeypatch.setattr(atom.config, "_current_atom_config", _atom_config())
     table = weights.expected(_v41_config(), AttentionMode.FULL, Dims(4))
     block = _Block(
         table,
@@ -566,9 +608,8 @@ def test_routed_experts_are_read_where_the_moe_keeps_them():
 
     table = weights.expected(_v41_config(), AttentionMode.FULL, Dims(4))
     released, kept = _mega_copies(table)
-    bound = weights.bind_layer(
-        _Block(released, AttentionMode.FULL, kept=kept), _v41_config(), Dims(4)
-    )
+    block = _Block(released, AttentionMode.FULL, kept=kept)
+    bound = weights.bind_layer(block, _v41_config(), Dims(4))
     for name, tensor in kept.items():
         assert bound[f"ffn.experts.{name}"] is tensor
 
@@ -597,3 +638,32 @@ def test_only_mega_reads_routed_experts_outside_the_parameters():
     assert Mxfp4MoEMethod.routed_expert_copies(None, layer) == {}
     copies = MegaMxfp4MoEMethod.routed_expert_copies(None, layer)
     assert copies == {n: getattr(layer, m) for n, m in zip(names, mega)}
+
+
+def test_the_moe_backend_is_the_bound_layers_methods():
+    def block(cls):
+        method = cls.__new__(cls)
+        return SimpleNamespace(
+            ffn=SimpleNamespace(experts=SimpleNamespace(quant_method=method))
+        )
+
+    mega, plain = block(MegaMxfp4MoEMethod), block(Mxfp4MoEMethod)
+    assert mono_runner.experts_on_mega([mega, mega])
+    assert not mono_runner.experts_on_mega([plain, plain])
+    # the plan's derivation never refuses; the runner refuses a mix as it binds
+    assert not mono_runner.experts_on_mega([mega, plain])
+    mono_runner.refuse_mixed_moe([mega, mega])
+    mono_runner.refuse_mixed_moe([plain, plain])
+    with pytest.raises(MonoUnsupported, match="some layers only"):
+        mono_runner.refuse_mixed_moe([mega, plain])
+
+
+@pytest.mark.parametrize("experts, served", [(384, True), (128, True), (256, False)])
+def test_experts_without_a_route_lane_sort_are_refused(experts, served):
+    # ATOM's MoE kernel alone needs the network: a runner refusal, not the
+    # deployment's (``config_refusal`` also gates the hi path)
+    if served:
+        mono_weights.refuse_unsorted_experts(experts)
+        return
+    with pytest.raises(MonoUnsupported, match=f"{experts} routed experts"):
+        mono_weights.refuse_unsorted_experts(experts)

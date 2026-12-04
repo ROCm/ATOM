@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Kimi-K3 mono at 16 rows.
 
 A bs=2 x MTP7 verify is 16 rows. Under a cap of 8 every such step, and the
@@ -83,27 +84,15 @@ def test_the_runner_s_buffers_follow_the_cap(runner_module):
     assert runner_module.K3MonoDecodeRunner.max_rows == k3_config.MAX_ROWS
 
 
-@pytest.mark.parametrize(
-    ("max_rows", "rows", "qlen", "prepared"),
-    [
-        (8, 8, 8, True),
-        (8, 16, 8, False),  # past the cap: no build is even attempted
-        (16, 16, 8, True),
-        (16, 16, 16, True),
-        (16, 24, 8, False),
-        (16, 9, 4, False),  # not whole requests
-        (16, 0, 1, False),
-    ],
-)
-def test_prepare_builds_a_width_only_inside_the_cap(
-    runner_module, max_rows, rows, qlen, prepared
-):
+@pytest.mark.parametrize(("rows", "qlen"), [(8, 8), (16, 8), (16, 16), (1, 1)])
+def test_prepare_keys_a_step_by_its_rows_and_query_length(runner_module, rows, qlen):
+    """A step past the cap or of partial requests never reaches ``prepare``
+    (``plan.step_shape`` refuses it first); one that does is keyed by both."""
     built = []
     runner = object.__new__(runner_module.K3MonoDecodeRunner)
-    runner.max_rows = max_rows
-    runner.widths = SimpleNamespace(prepare=lambda key: built.append(key) or True)
-    assert runner.prepare(rows, qlen) is prepared
-    assert built == ([plan.width_key(rows, qlen)] if prepared else [])
+    runner.kernels = SimpleNamespace(prepare=lambda step: built.append(step) or True)
+    assert runner.prepare(rows, qlen)
+    assert built == [(rows, qlen)]
 
 
 def test_the_peer_buffer_doubles_from_8_to_16_rows(runner_module):

@@ -312,6 +312,7 @@ def test_prefill_confidence_cannot_change_decode_budget_or_request_mapping(
     monkeypatch.setattr(mr, "get_pcp_world_size", lambda: 1)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
     drafter = DSparkProposer.__new__(DSparkProposer)
+    drafter._fused_meta = False  # the generic block metadata path
     drafter._verify_scheduler = verify
     drafter.mtp_k = draft_width
     drafter._captures_aux = True
@@ -372,6 +373,7 @@ def test_separate_draft_handles_optional_confidence(scheduler_enabled, has_confi
         compute_ell=lambda rows: rows.sum(dim=1), set_last_ell=lengths.append
     )
     drafter = DSparkProposer.__new__(DSparkProposer)
+    drafter._fused_meta = False  # the generic block metadata path
     drafter._verify_scheduler = verify if scheduler_enabled else None
     drafter.mtp_k = 3
     drafter.model = SimpleNamespace()

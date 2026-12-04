@@ -310,6 +310,7 @@ def test_the_block_head_takes_the_sampled_block_only_when_bound(bound, greedy, s
         _dp_markov_sample_pad=lambda *a: None,
         _head_and_sample_q=lambda *a: "sampled",
         _head_and_sample_sharded=lambda *a: "greedy-sharded",
+        _lean_head_ok=lambda: False,
         _head_and_sample=lambda *a: "greedy",
     )
     got = cls.head_and_sample(model, ("normed", "hc"), "anchors", 5, greedy=greedy)
@@ -385,20 +386,27 @@ def cpu_draft():
         )
 
 
+@pytest.mark.parametrize("lean", [False, True])
 @pytest.mark.parametrize("pad", [None, 0, 8])
-def test_the_greedy_block_takes_the_dp_shard_where_a_pad_is_measured(cpu_draft, pad):
+def test_the_greedy_block_takes_the_dp_shard_where_a_pad_is_measured(
+    cpu_draft, pad, lean
+):
     """TP sharding first; else the DP shard when its gate hands back a pad;
-    else the replicated head. Never the DP shard for the sampled block."""
+    else the replicated head, lean where the fused Markov op runs on a
+    bias-free head. Never the DP shard for the sampled block."""
     cls = cpu_draft.dspark.DeepseekV41DSpark
     model = SimpleNamespace(
         draft_sampling=None,
         _sharded_markov_sample=lambda: False,
         _dp_markov_sample_pad=lambda *a: pad,
         _head_and_sample_dp=lambda *a: ("greedy-dp", a[-1]),
+        _lean_head_ok=lambda: lean,
+        _head_and_sample_lean=lambda *a: "greedy-lean",
         _head_and_sample=lambda *a: "greedy",
     )
     got = cls.head_and_sample(model, ("normed", "hc"), "anchors", 5)
-    assert got == ("greedy" if pad is None else ("greedy-dp", pad))
+    replicated = "greedy-lean" if lean else "greedy"
+    assert got == (replicated if pad is None else ("greedy-dp", pad))
     model.draft_sampling = "bound"
     model._head_and_sample_q = lambda *a: "sampled"
     assert cls.head_and_sample(model, ("normed", "hc"), "anchors", 5) == "sampled"
@@ -502,15 +510,17 @@ def _markov_argmax_shard(base, prev, w1, w2, out, start, group, **kwargs):
     kwargs["embed_out"].copy_(embed)
 
 
+@pytest.mark.parametrize("reads_confidence", [True, False])
 @pytest.mark.parametrize("pad", [0, 8])
 def test_the_dp_sharded_block_drafts_what_the_replicated_head_does(
-    cpu_draft, monkeypatch, pad
+    cpu_draft, monkeypatch, pad, reads_confidence
 ):
     """Two DP ranks with their own rows: each one's DP-sharded block (one
     gather of rows + anchors through the head's `_dp_gathered_shard_logits`,
     its vocab slice, the pick over both ranks) gives the ids and confidences
     its replicated head gives. Integer weights keep every sum exact, and the
-    narrow value range makes ties common."""
+    narrow value range makes ties common. With no confidence schedule the
+    confidence head does not run and the second value is None."""
     import functools
     import threading
 
@@ -544,7 +554,9 @@ def test_the_dp_sharded_block_drafts_what_the_replicated_head_does(
         return hidden.sum(-1) + embeds.sum(-1)
 
     model = SimpleNamespace(
-        head=head, mtp=[SimpleNamespace(markov_head=markov, confidence_head=confidence)]
+        head=head,
+        mtp=[SimpleNamespace(markov_head=markov, confidence_head=confidence)],
+        reads_confidence=reads_confidence,
     )
     model.forward_head = functools.partial(cls.forward_head, model)
 
@@ -569,4 +581,85 @@ def test_the_dp_sharded_block_drafts_what_the_replicated_head_does(
         ref_ids, ref_conf = cls._head_and_sample(model, *inputs[rank])
         ids, conf = got[rank]
         assert torch.equal(ids, ref_ids.to(ids.dtype))
+        if reads_confidence:
+            assert torch.equal(conf, ref_conf)
+        else:
+            assert conf is None
+
+
+@pytest.mark.parametrize("reads_confidence", [True, False])
+def test_the_lean_block_drafts_what_the_v4_head_does(cpu_draft, reads_confidence):
+    """`_head_and_sample_lean` against the V4 head it replaces
+    (`_DSparkInner.forward_head`): the same ids, and the same confidences
+    where a confidence schedule reads them (None otherwise). On the CPU lane
+    the Markov pick is its torch reference, the one the fused op is held to;
+    integer weights keep every sum exact and make ties common."""
+    import functools
+
+    cls = cpu_draft.dspark.DeepseekV41DSpark
+    B, T, V, r, dim = 3, 5, 16, 4, 8
+    gen = torch.Generator().manual_seed(1)
+
+    def ints(*shape):
+        return torch.randint(-2, 3, shape, generator=gen).float()
+
+    markov = DSparkMarkovHead(V, r)
+    markov.fused_sample = False
+    markov.markov_w1.weight.data = ints(V, r)
+    markov.markov_w2.weight.data = ints(V, r)
+    weight = ints(V, dim)
+    head = SimpleNamespace(bias=None, get_logits=lambda x: x @ weight.t())
+
+    def confidence(hidden, embeds):
+        return hidden.sum(-1) + embeds.sum(-1)
+
+    model = SimpleNamespace(
+        head=head,
+        mtp=[SimpleNamespace(markov_head=markov, confidence_head=confidence)],
+        reads_confidence=reads_confidence,
+    )
+    model.forward_head = functools.partial(cls.forward_head, model)
+    normed, hidden = ints(B * T, dim), ints(B, T, dim)
+    anchors = torch.randint(0, V, (B,), generator=gen).int()
+    ref_ids, ref_conf = cls._head_and_sample(model, normed, hidden, anchors)
+    ids, conf = cls._head_and_sample_lean(model, normed, hidden, anchors)
+    assert ids.dtype == anchors.dtype and torch.equal(ids, ref_ids.to(ids.dtype))
+    if reads_confidence:
         assert torch.equal(conf, ref_conf)
+    else:
+        assert conf is None
+
+
+def _prologue_model(*, tp_size=1, cuda=True, stride=1, head=True, peer=None):
+    weight = SimpleNamespace(is_cuda=cuda, dim=lambda: 2, stride=lambda _: stride)
+    model = SimpleNamespace(
+        embed=SimpleNamespace(weight=weight, tp_size=tp_size),
+        head=object() if head else None,
+        _embed_peer=peer,
+        bound=[],
+    )
+    model._bind_embedding = lambda: model.bound.append(True)
+    return model
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        {},
+        {"tp_size": 2},
+        {"tp_size": 0},
+        {"cuda": False},
+        {"stride": 2},
+        {"head": False},
+        {"peer": "peer-embedding"},
+    ],
+    ids=lambda c: ",".join(f"{k}={v}" for k, v in c.items()) or "local-table",
+)
+def test_the_fused_prologue_reads_a_local_table_only(cpu_draft, case):
+    """`fused_draft_prologue` gathers anchor rows straight out of the table:
+    a local (TP 1), CUDA, row-contiguous table with no peer read. Anything
+    else keeps `draft_step_indices` + `build_block_state`."""
+    cls = cpu_draft.dspark.DeepseekV41DSpark
+    model = _prologue_model(**case)
+    assert cls._fused_prologue_ok(model) == (not case)
+    assert not cls._fused_prologue_ok(SimpleNamespace(embed=None, head=object()))

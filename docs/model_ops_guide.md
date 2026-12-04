@@ -21,6 +21,7 @@ ATOM (AiTer Optimized Model) wraps AITER kernels with model-level abstractions f
 | `FusedMoE` | `moe.py` | `aiter.fused_moe.fused_moe`, `asm_moe` | Mixture of experts |
 | `RMSNorm` | `layernorm.py` | `rmsnorm2d_fwd`, `rmsnorm2d_fwd_with_add`, `fused_add_rmsnorm_pad` | RMS normalization |
 | `LayerNorm` | `layernorm.py` | `layernorm2d_fwd`, `layernorm2d_fwd_with_add` | Layer normalization |
+| `GemmaRMSNorm` (per_1x32 FP8 mode) | `layernorm.py`, `gemma_rmsnorm_mxfp8.py` | Triton `_gemma_rmsnorm_mxfp8_kernel` | Gemma RMSNorm (`x * (1 + w)`, optional residual add) writing the MXFP8 input (E4M3 values, an E8M0 scale per 32 columns) of the native 1x32 FP8 linear it feeds; opted into with `mxfp8_out=True` and a per_1x32 FP8 quant config (a DSpark draft passes `mxfp8_input_config(linear)`); a per_1x32 config alone keeps the bf16 norm |
 | `SiluAndMul` | `activation.py` | `aiter.silu_and_mul` | SiLU gated activation |
 | `VocabParallelEmbedding` | `embed_head.py` | `F.embedding` + TP all-reduce | Vocab embedding |
 | `ParallelLMHead` | `embed_head.py` | `tgemm.mm` + `tensor_model_parallel_all_gather` | LM output head |
@@ -610,6 +611,7 @@ ATOM uses fused kernels to reduce memory traffic by combining multiple operation
 | GEMM + split + cat (FP8) | KV_b_proj GEMM, split K_nope/V, cat K_rope | `ATOM_USE_TRITON_GEMM=True` + FP8 weights | `fused_gemm_a8w8_blockscale_preshuffle_split_cat` |
 | FP8 BMM + RoPE + cache (MLA) | Batched FP8 BMM, RoPE, MLA KV cache write | MLA decode with FP8 | `fused_fp8_bmm_rope_cat_and_cache_mla` |
 | FP4 BMM + RoPE + cache (MLA) | Batched FP4 BMM, RoPE, MLA KV cache write | MLA decode with MXFP4 | `fused_fp4_bmm_rope_cat_and_cache_mla` |
+| MiniMax-M3 QKV front chain | QKV MXFP8 GEMM, q/k/index RMSNorm, partial RoPE, NVFP4 K/V/index-K insert (1-128 decode rows) | `MiniMaxM3SparseAttention.qkv_front` (TP4, NVFP4 K/V + index caches, preshuffled 1x32 MXFP8 qkv weight; eager decode steps and CUDA-graph captured decode via `MiniMaxM3Model.runs_eager`, never compiled code) | `qkv_chain_insert` (`aiter.ops.flydsl.kernels.qkv_chain`) |
 
 ## Source files
 
@@ -620,6 +622,7 @@ ATOM uses fused kernels to reduce memory traffic by combining multiple operation
 | `linear.py` | `LinearBase`, `ColumnParallelLinear`, `RowParallelLinear`, `QKVParallelLinear`, `MergedColumnParallelLinear`, `ReplicatedLinear`, `MergedReplicatedLinear` |
 | `activation.py` | `SiluAndMul` with fused FP8/MXFP4 quantization |
 | `layernorm.py` | `RMSNorm`, `LayerNorm` with fused allreduce/quant/pad variants |
+| `gemma_rmsnorm_mxfp8.py` | `gemma_rmsnorm_mxfp8`: Gemma RMSNorm -> MXFP8, `GemmaRMSNorm`'s per_1x32 FP8 fused-quant mode |
 | `base_attention.py` | Top-level `Attention` dispatcher with custom op registration |
 | `attention_mha.py` | MHA implementation: prefill (flash), decode (ASM/Triton paged attention) |
 | `attention_mla.py` | `MLAAttention`, `MLAModules` — DeepSeek MLA with compressed KV |
@@ -649,6 +652,7 @@ ATOM uses fused kernels to reduce memory traffic by combining multiple operation
 | `required_channel.py` | `DeviceChannel` and the pure-torch twins of the channel kernels — `tool_choice="required"` channel mask (Kimi-K3) |
 | `triton_required_channel.py` | `constrain_logits`, `advance_states` — the channel mask kernels |
 | `base_config.py` | `QuantizeMethodBase` abstract class |
+| `minimax_m3/qkv_chain.py` | MiniMax-M3 decode QKV front chain: static eligibility (`layer_ok`, `linear_ok`), the per-call check (`takes_chain`: the step's sparse-metadata flag, then aiter's row window), the activation quantizer, the chain weight scale and the load-time warm-up around aiter's `qkv_chain_insert`; the layer's own path is `MiniMaxM3SparseAttention.qkv_front`, bound as its `project_qkv` by `post_load`, the insert `SparseMHAPagedAttentionImpl.rope_cache_chain` |
 | `utils.py` | Helper utilities: `shuffle_weights`, `normalize_e4m3fn_to_e4m3fnuz`, `per_tensor_dequantize`, etc. |
 
 ### `atom/spec_decode/` (lossless sampling)

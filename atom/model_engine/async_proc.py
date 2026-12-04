@@ -151,21 +151,12 @@ class AsyncIOProc:
         tune_gc()
         maybe_attach_gc_debug_callback(name)
 
-        # NUMA-local CPU/memory pinning (see atom.utils.numa_utils).
-        # Auto-detects the GPU's local node by default; gated by
-        # ATOM_NUMA_BIND. Must run before any large allocation / native
-        # (mooncake) thread spawn so the mask is inherited by child threads and
-        # first-touch lands memory locally. The GPU is the one ModelRunner
-        # picks (`local_device_index`).
-        # Best-effort: any failure here is logged and skipped rather than
-        # taking the worker down, hence the blanket except.
-        try:
-            numa_bind_to_node(local_device_index(args[0], rank), label)
-        except Exception as e:  # noqa: BLE001 - binding is an optimization
-            # NUMA binding only affects locality, never correctness, so any
-            # failure (missing libnuma, restricted cpuset, odd topology) must
-            # degrade to an unbound worker rather than kill it.
-            logger.warning(f"AsyncIOProc({label}): NUMA bind skipped: {e}")
+        # NUMA-local CPU/memory pinning (see atom.utils.numa_utils): the node
+        # of the GPU ModelRunner picks (`local_device_index`), gated by
+        # ATOM_NUMA_BIND. Before any large allocation, so first-touch lands
+        # memory locally. A failure warns and leaves the worker unbound
+        # (numa_bind_to_node's own handling).
+        numa_bind_to_node(local_device_index(args[0], rank), label)
         self.label = f"AsyncIOProc({label})"
         self.rank = rank
         self.io_addrs = io_addrs

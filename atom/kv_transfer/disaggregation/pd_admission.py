@@ -77,8 +77,13 @@ class PdAdmissionController:
             or pcp_group_size_of(config) != 1
         ):
             raise ValueError("pd_admission requires D PP=1, DCP=1, PCP=1 and SP=1")
-        # Credits are counted in pages, so the paged KV must be the only pool.
-        entry_bytes = list(config.pool_entry_bytes.values())
+        # Credits are counted in pages, so the paged KV must be the only paged
+        # pool. A per-request state class is a slot `can_allocate` admits.
+        entry_bytes = [
+            size
+            for name, size in config.pool_entry_bytes.items()
+            if not config.pool_entries_per_req.get(name)
+        ]
         if len(entry_bytes) != 1 or entry_bytes[0] <= 0:
             raise ValueError("pd_admission requires a single paged KV pool layout")
         block_bytes = entry_bytes[0]
@@ -264,10 +269,9 @@ class PdAdmissionController:
     def commit(self, seq, plan: ReceivePlan) -> None:
         """Charge the range `check` approved, before the receive is published.
 
-        That range is exact only while `allocate` keeps the probe's hit and
-        block count. It does for the layouts `from_config` accepts; supporting
-        per-request state (a joint boundary, a disowned prefix) has to
-        re-measure the receive from `seq.block_table` here.
+        That range is exact while `allocate` keeps the probe's hit and block
+        count, which it does: a receive's hit is KV-only, so no per-request
+        state gate moves it (`KVConnectorSchedulerBase.supplies_state`).
         """
         key = str(seq.id)
         if key in self.pending:

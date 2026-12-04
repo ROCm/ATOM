@@ -20,7 +20,10 @@ groups of 16, a wave each); every task resident, each waits on all of them:
 0. ``from_state``: CTA t < rows makes row t of x from the backbone's last
    stage (``tail_row``: the owed post, the collapse and the final norm, each
    rounded as the original) and flags it; the other rows are awaited past
-   each CTA's first weight loads;
+   each CTA's first weight loads. A column-sharded residual
+   (``gather_cols``): each rank's CTA t collapses its own columns of row t
+   and puts them to every rank's CG (``layer_pushes``: the last stage's K2
+   put them already), then lands the whole row from there;
 1. the dot, a block at a time: x [rows, K] (``x``, plain bf16, every
    request's positions) in LDS -- whole, or in ``kparts`` K slices landed in
    turn -- the wave's 16 W rows streamed over K in units of 128 elements
@@ -51,14 +54,20 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
-from atom.models.deepseek_v41.mono.kernels.dims import Dims
-from atom.models.deepseek_v41.mono.kernels.mailbox import Mailbox, preg
+from atom.models.deepseek_v41.mono.kernels import col_gather as cg
+from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN
 from atom.models.deepseek_v41.mono.kernels.mhc_cols import (
-    collapsed8,
+    collapsed,
     seam_mixes,
     settled8,
 )
-from atom.models.deepseek_v41.mono.kernels.peer_layout import peer_offsets
+from atom.models.deepseek_v41.mono.kernels.peer_layout import (
+    HEAD_TAG,
+    PeerKey,
+    WriterGroup,
+    peer_layout,
+    step_epoch,
+)
 from atom.models.deepseek_v41.mono.sources import SOURCES
 from atom.mono.device.ops import (
     CM_DEV,
@@ -75,29 +84,29 @@ from atom.mono.device.ops import (
     words4,
     xshfl,
 )
-from atom.mono.device.ranks import peer_bases
+from atom.mono.device.ranks import group_view
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
-from atom.mono.device.sync import publish
+from atom.mono.device.sync import Mailbox, preg, publish
 from atom.mono.lm_head import argmax as va
 from atom.mono.lm_head.dot import (
     KSTEP,
     LDS_BYTES,
     RG,
-    STAGE_WORDS,
     UNIT,
     VT,
+    dot_layout,
     dots,
     lds_quad,
     row_rstd,
+    stage_words,
 )
 from atom.mono.plan.build_key import key_tuple
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
+from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.kernels import builds
 
 _CURRENT_STREAM = fx.Stream(None)
-
-# the head launch's mailbox tag: past every layer's K1 / K2a / K2b
-HEAD_TAG = 192
 
 # ``confidence``'s arguments ``cw`` / ``conf``: the confidence head's weight
 # [hidden + r] (bf16, no bias) and [rows] its fp32 output. Else 0.
@@ -138,11 +147,27 @@ class DraftHeadBuild:
     # x from the backbone's last stage (``tail_row``: its owed post settled,
     # the streams collapsed, the final RMSNorm with epsilon ``eps``), not given
     from_state: bool = False
+    # ``from_state`` of a column-sharded residual (``StepPlan.shard``): a
+    # row's columns each settled and collapsed by its owner and gathered
+    # through every rank's CG (``push_own_quad``, ``gathered_row``)
+    gather_cols: bool = False
+    # ``gather_cols`` with every rank's columns pushed by the last stage's K2
+    # (``LayerPostBuild.collapse_out``): the tail only lands them
+    layer_pushes: bool = False
     eps: float = 0.0
     # the confidence head after the last position (``confidence_row``):
     # sigmoid(cw . [hidden ; embeds]) a row, from ``from_state``'s rows
     confidence: bool = False
     timeline: bool = field(default=False, metadata={"sym": "tl"})
+    # the deployment's MoE ranks under DP attention (``PeerKey.of``): the peer
+    # layout's, every rank's rows
+    ep: int = 1
+    moe_tp: int = 1
+
+    @property
+    def peer(self) -> PeerKey:
+        """The step's peer layout (``peer_layout``)."""
+        return PeerKey.of(self.rows, self.tp, self.ep, self.moe_tp)
 
     def refusal(self) -> str | None:
         """Why the launch is not built for this key (None: it is)."""
@@ -162,6 +187,12 @@ class DraftHeadBuild:
             return "a tail_row thread 8 columns a round, a tail row a CTA"
         if self.confidence and not self.from_state:
             return "a row's hidden on its CTA"
+        if self.gather_cols and (
+            not self.from_state or self.hidden != HIDDEN or self.peer.dp_attention
+        ):
+            return "gathered columns: the tail's, the model's width, CG's ranks"
+        if self.layer_pushes and not self.gather_cols:
+            return "the last stage's pushes are gathered columns"
         return None
 
     @property
@@ -172,6 +203,16 @@ class DraftHeadBuild:
     def tail_rounds(self) -> int:
         """``tail_row``'s rounds of 8 columns a thread."""
         return -(-self.hidden // (8 * THREADS))
+
+    @property
+    def own_quads(self) -> int:
+        """``gather_cols``: a row's 8-column quads this rank owns."""
+        return self.hidden // (8 * self.tp)
+
+    @property
+    def own_rounds(self) -> int:
+        """``push_own_quad``'s rounds of a quad a thread."""
+        return -(-self.own_quads // THREADS)
 
     @property
     def blocks(self) -> int:
@@ -187,26 +228,33 @@ class DraftHeadBuild:
         return -(-self.rows // RG)
 
     @property
+    def _layout(self) -> tuple:
+        """The dot's (fused, w2_lds, kparts) in the LDS (``dot.dot_layout``):
+        the W2 rows in LDS where some K slicing fits them."""
+        return dot_layout(
+            self.steps, self.blocks, self.chunks, self._words, options=(True, False)
+        )
+
+    @property
+    def fused(self) -> int:
+        """Blocks a pass of the dot takes (``dot.dot_layout``)."""
+        return self._layout[0]
+
+    @property
     def steps(self) -> int:
         return self.hidden // KSTEP
 
     @property
     def w2_lds(self) -> bool:
         """The task's W2 rows held in LDS over x once the dot is done (where
-        some K slicing fits them); else read from L2 at every position."""
-        return self._kparts(True) is not None
+        some K slicing fits them, ``dot.dot_layout``); else read from L2 at
+        every position."""
+        return self._layout[1]
 
     @property
     def kparts(self) -> int:
-        """K slices x lands in: the fewest (dividing the K steps) that fit."""
-        return self._kparts(self.w2_lds)
-
-    def _kparts(self, w2_lds):
-        units = self.steps // UNIT
-        for kp in range(1, units + 1):
-            if units % kp == 0 and self._words(kp, w2_lds) * 4 <= LDS_BYTES:
-                return kp
-        return None if w2_lds else units
+        """K slices x lands in (``dot.dot_layout``)."""
+        return self._layout[2]
 
     @property
     def w2pitch(self) -> int:
@@ -228,15 +276,16 @@ class DraftHeadBuild:
         """32-bit words a Markov table row."""
         return self.rank_r // 2
 
-    # LDS words: x's slice (the W2 rows over it, ``w2_lds``); the base logits
-    # [row][id of the task]; each request's W1 row; the waves' (key, id) a
-    # request; each request's x_{j-1}; every row's id
-    def _words(self, kp, w2_lds) -> int:
+    # LDS words: x's slice (the W2 rows over it, ``w2_lds``); the base
+    # logits [row][id of the task]; each request's W1 row; the waves' (key,
+    # id) a request; each request's x_{j-1}; every row's id; the staging
+    # tiles, one a fused block
+    def _words(self, kp, fused, w2_lds) -> int:
         x = self.rows * (self.steps // kp * KSTEP // 2 + 4)
         if w2_lds:
             x = max(x, self.blocks * VT * (self.rw + 4))
         tail = -(-(x + self.rows * VT * self.blocks + self._tail) // 4) * 4
-        return tail + STAGE_WORDS
+        return tail + stage_words(fused)
 
     @property
     def _tail(self) -> int:
@@ -266,9 +315,9 @@ class DraftHeadBuild:
 
     @property
     def a_stage(self) -> int:
-        """Each wave's staging tile of a weight unit (``stage_unit``), 16 B
-        aligned, past everything else."""
-        return self.lds_words - STAGE_WORDS
+        """Each wave's staging tiles of a weight unit (``stage_unit``), one a
+        fused block, 16 B aligned, past everything else."""
+        return self.lds_words - stage_words(self.fused)
 
     @property
     def x_in_launch(self) -> bool:
@@ -278,7 +327,7 @@ class DraftHeadBuild:
 
     @property
     def lds_words(self) -> int:
-        return self._words(self.kparts, self.w2_lds)
+        return self._words(self.kparts, self.fused, self.w2_lds)
 
 
 # ---------------------------------------------------------------- the tail
@@ -287,21 +336,64 @@ def tail_row(c, t):
     """``from_state``: row t of the backbone's last stage -> its owed post
     settled and the streams collapsed (``mhc_cols``, to ``hidden``) and the
     final RMSNorm (bf16((h rstd) w), to x at device scope), then the row's
-    flag. A thread 8 columns a round (``cols``)."""
+    flag. A thread 8 columns a round (``cols``); ``gather_cols``: each
+    column collapsed by its owner rank (``push_own_quad``; ``layer_pushes``:
+    by the last stage's K2) and gathered (``gathered_row``)."""
+    enter_stage("dh.tail")
     p, tid = c["key"], c["tid"]
-    a = c["args"]
-    mix = seam_mixes(a["post"], a["comb"], a["pre"], t)
     cols = [tid * 8 + 8 * THREADS * k for k in range(p.tail_rounds)]
     lives = [col < p.hidden for col in cols]
     cols = [fx.min(col, fx.Int32(p.hidden - 8)) for col in cols]
-    hss = [
-        collapsed8(settled8(a["res"], a["sub"], p.hidden, t, col, mix), mix)
-        for col in cols
-    ]
+    if const_expr(p.gather_cols and not p.layer_pushes):
+        for k in range_constexpr(p.own_rounds):
+            push_own_quad(c, t, tid + THREADS * k)
+    hss = gathered_row(c, t, cols) if p.gather_cols else collapsed_row(c, t, cols)
     rstd = row_rstd(c, hss, lives)
     for k in range_constexpr(p.tail_rounds):
         tail_out(c, t, cols[k], lives[k], hss[k], rstd)
     publish(c["mb"].put, c["hxr"], t, 1, tid == 0)
+
+
+def collapsed_row(c, t, cols):
+    """Row t's columns ``cols`` (8 each): the owed post settled, the streams
+    collapsed (``mhc_cols``), f32 each bf16-rounded."""
+    p, a = c["key"], c["args"]
+    mix = seam_mixes(a["post"], a["comb"], a["pre"], t)
+    return [
+        collapsed(settled8(a["res"], a["sub"], p.hidden, t, col, mix), mix)
+        for col in cols
+    ]
+
+
+@traced
+def push_own_quad(c, t, q):
+    """``gather_cols``: row t's own quad q (``own_quads``) collapsed
+    (``collapsed_row``) and put to every rank's CG, plane 0 (``cg_pair``)."""
+    p = c["key"]
+    if q < p.own_quads:
+        col = c["rank"] * (p.hidden // p.tp) + 8 * q
+        w = bf16_words(collapsed_row(c, t, [col])[0])
+        at = cg.cg_pair(t, 0, col)
+        for dst in c["cg_fan"]:
+            c["mb"].put_words(dst, at, [w[0], w[1]])
+            c["mb"].put_words(dst, at + 2, [w[2], w[3]])
+
+
+def gathered_row(c, t, cols):
+    """``gather_cols``: row t's collapsed columns ``cols`` (8 each) from their
+    owners' pushes into this rank's CG, one batched poll; f32 as
+    ``collapsed_row`` made them."""
+    specs = []
+    for col in cols:
+        at = cg.cg_pair(t, 0, col)
+        specs += [(c["cg"], at, 2), (c["cg"], at + 2, 2)]
+    got = c["mb"].poll(specs)
+    out = []
+    for k in range(len(cols)):
+        lo, hi = got[2 * k], got[2 * k + 1]
+        words = [lo[0], lo[1], hi[0], hi[1]]
+        out.append([bf2_f32(words[e // 2])[e % 2] for e in range(8)])
+    return out
 
 
 @traced
@@ -456,6 +548,7 @@ def wave_bests(c, kk, ii):
 def task_push(c, j):
     """Thread b < requests: request b's task best of position j into this
     rank's MTOP (row (b, j), task t)."""
+    enter_stage("dh.task_push")
     p, tid = c["key"], c["tid"]
     if tid < p.requests:
         kb, ib = va.red_waves(c, p.a_red + tid * WAVES * 2)
@@ -467,10 +560,11 @@ def rank_reduce(c, j):
     """CTA b < requests: request b's task bests of position j on this rank
     -> the rank's best, to every rank's MRANK (this rank, row (b, j)); its
     waves' bests in ``a_red``, once every request's was read (``task_push``)."""
+    enter_stage("dh.rank_reduce")
     p = c["key"]
     if c["t"] < p.requests:
         row = c["t"] * p.positions + j
-        va.rank_reduce(c, row, p.tasks, p.rows, p.tp, p.a_red)
+        va.rank_reduce(c, row, p.tasks, p.rows, p.a_red)
 
 
 @traced
@@ -478,6 +572,7 @@ def pick(c, j):
     """Every rank's best of each request (MRANK, lane b tp + src) -> each
     request's x_j into LDS (``a_prev``, and its row of ``a_ids``): the same
     on every CTA of every rank."""
+    enter_stage("dh.pick")
     p = c["key"]
     b, ii, lead = va.pick(c, p.requests, p.tp, p.rows, lambda b: b * p.positions + j)
     if lead:
@@ -611,10 +706,12 @@ def confidence(c):
         confidence_row(c, c["t"])
 
 
+@builds(DraftHeadBuild, ABI)
 def build_draft_head(key: DraftHeadBuild):
     assert key.refusal() is None, key.refusal()
     keyed = key_tuple(key, SOURCES)
-    peer = peer_offsets(key.rows, Dims(key.tp))
+    peer = peer_layout(key.peer)
+    attn_ranks = key.peer.ranks(WriterGroup.ATTN)
 
     points = tl_points(key.positions)
 
@@ -623,9 +720,15 @@ def build_draft_head(key: DraftHeadBuild):
         words: fx.Array[fx.Int32, key.lds_words, 16]
         tls: fx.Array[fx.Int64, points if key.timeline else 1, 16]
 
+    marks = {mark: n for mark, n in (("ep", key.ep), ("mtp", key.moe_tp)) if n > 1}
+    if key.gather_cols:
+        marks["gc"] = 1
+    if key.layer_pushes:
+        marks["lp"] = 1
     name = kernel_symbol(
         "v41_draft_head", b=key.requests, t=key.positions, n=key.vocab, tp=key.tp,
         fs=int(key.from_state), cf=int(key.confidence), tl=int(key.timeline),
+        **marks,
     )  # fmt: skip
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -638,7 +741,7 @@ def build_draft_head(key: DraftHeadBuild):
         tid = fx.thread_idx.x
         smem = fx.SharedAllocator().allocate(Smem).peek()
         lds, tls = smem.words.ptr, smem.tls.ptr
-        bases = peer_bases(peers, key.tp)
+        bases, rank, _ = group_view(peers, sym, rank, attn_ranks)
         c = {
             "key": key, "tid": tid, "lane": tid % 64, "wave": tid // 64,
             "t": fx.block_idx.x, "first": first, "rank": rank,
@@ -649,19 +752,21 @@ def build_draft_head(key: DraftHeadBuild):
                      "hidden": hidden, "cw": cw, "conf": conf},
             "r_w": rsrc(w, key.vocab * key.hidden * 2),
             "r_w2": rsrc(w2),
-            "mb": Mailbox(HEAD_TAG),
-            "mtop": preg(sym, peer["mtop"], "mtop"),
-            "mrank": preg(sym, peer["mrank"], "mrank"),
-            "mrank_fan": [
-                preg(bases[r], peer["mrank"], "mrank") for r in range(key.tp)
-            ],
-            "hxr": preg(sym, peer["hxr"], "hxr"),
+            "mb": Mailbox(HEAD_TAG, epoch=step_epoch(sym)),
+            "mtop": preg(sym, peer, "mtop"),
+            "mrank": preg(sym, peer, "mrank"),
+            "mrank_fan": [preg(base, peer, "mrank") for base in bases],
+            "hxr": preg(sym, peer, "hxr"),
         }  # fmt: skip
+        if const_expr(key.gather_cols):
+            c["cg"] = preg(sym, peer, "cg")
+            c["cg_fan"] = [preg(base, peer, "cg") for base in bases]
         c["stamp"] = lambda k: stamp(key.timeline, tls, tid, k)
         stamp_begin(key.timeline, tls, tid, points)
         if const_expr(key.from_state):
             tail(c)
         c["stamp"](1)
+        enter_stage("dh.dot")
         dots(c, base_put)
         c["stamp"](2)
         if const_expr(key.w2_lds):

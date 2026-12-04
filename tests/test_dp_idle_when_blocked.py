@@ -431,7 +431,7 @@ def test_idle_pass_completes_the_last_batchs_page_checkpoints(make, monkeypatch)
     assert store.begin_store(202, src_slot=1) is not None
     store.complete_inflight()
     restored = store.hash_to_checkpoint[202]
-    assert coordinator.begin_restore(202, dst_slot=4)
+    assert coordinator.begin_restore(202, SimpleNamespace(state_slot=4))
     # The last batch's ops, as `take_checkpoint_ops` began them for it.
     assert store.begin_store(101, src_slot=3) is not None
     copy = next(c for c, r in store.records.items() if r.prefix_hash == 101)
