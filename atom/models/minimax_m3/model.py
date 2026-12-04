@@ -36,6 +36,7 @@ from atom.model_ops.fused_moe.sp_mega_moe import tp_mega_moe_selected
 from atom.model_ops.layernorm import (
     GemmaRMSNorm,
     fused_allreduce_gemma_rms_norm,
+    fused_allreduce_gemma_rms_norm_mxfp8_supported,
     fused_allreduce_gemma_rms_norm_quant,
 )
 from atom.model_ops.linear import (
@@ -53,7 +54,12 @@ from atom.model_ops.minimax_m3.sparse_attn import (
 )
 from atom.model_ops.module_dispatch_ops import tp_mega_moe_forward_op
 from atom.model_ops.moe import FusedMoE
-from atom.model_ops.swiglu_oai import swiglu_oai_split
+from atom.model_ops.swiglu_oai import (
+    swiglu_oai_mxfp8_fusable,
+    swiglu_oai_mxfp8_supported,
+    swiglu_oai_split,
+    swiglu_oai_split_mxfp8,
+)
 from atom.model_ops.utils import atom_parameter
 from atom.models.minimax_m3 import sp_prefill
 from atom.models.minimax_m3.config import every_attention_layer_sparse
@@ -197,6 +203,17 @@ def _linear_consumes_per_token_fp8(linear: nn.Module) -> bool:
     )
 
 
+def _fused_ar_rms_quant(linear: nn.Module, mxfp8: bool):
+    """``fused_allreduce_gemma_rms_norm_quant``'s ``(quant_type, quant_dtype)``
+    for ``linear``, or None for a bf16 input: per-token FP8 for a per-token FP8
+    linear, else MXFP8 where ``mxfp8`` (decided at construction)."""
+    if _linear_consumes_per_token_fp8(linear):
+        return "per_token", None
+    if mxfp8:
+        return "per_1x32", torch.float8_e4m3fn
+    return None
+
+
 def _minimax_m3_cos_sin_cache(
     rotary_emb: nn.Module,
     query: torch.Tensor,
@@ -308,11 +325,22 @@ class MiniMaxM3MLP(nn.Module):
         self.swiglu_alpha = getattr(config, "swiglu_alpha", 1.702)
         self.swiglu_beta = getattr(config, "swiglu_beta", 1.0)
         self.swiglu_limit = getattr(config, "swiglu_limit", 7.0)
+        # Resolved once here: the arch probe stays out of the graph, and
+        # LinearBase.__init__ fixes every down_proj attribute the gate reads.
+        self.fuse_swiglu_mxfp8 = swiglu_oai_mxfp8_fusable(self.down_proj)
 
     def forward(
         self, x: torch.Tensor, x_scale: torch.Tensor | None = None
     ) -> torch.Tensor:
         gate_up = self.gate_up_proj(x, x_scale=x_scale)
+        if self.fuse_swiglu_mxfp8 and swiglu_oai_mxfp8_supported(gate_up):
+            activated, activated_scale = swiglu_oai_split_mxfp8(
+                gate_up,
+                alpha=self.swiglu_alpha,
+                beta=self.swiglu_beta,
+                limit=self.swiglu_limit,
+            )
+            return self.down_proj(activated, x_scale=activated_scale)
         x = swiglu_oai_split(
             gate_up,
             alpha=self.swiglu_alpha,
@@ -909,6 +937,18 @@ class MiniMaxM3DecoderLayer(nn.Module):
         )
         # A TP MegaMoE layer before this one all-reduced its output already.
         self.input_reduced = _tp_mega_layer(config, layer_num - 1)
+        # Fixed at construction, so the arch probe stays out of the graph.
+        self.input_ar_mxfp8, self.post_attention_ar_mxfp8 = self._fused_ar_mxfp8()
+
+    def _fused_ar_mxfp8(self) -> tuple[bool, bool]:
+        """Whether the input and the post-attention AR + RMSNorm emit MXFP8 for
+        the linear each feeds: the QKV projection, and the dense MLP's gate/up.
+        An MoE layer's post-attention norm stays bf16."""
+        return (
+            fused_allreduce_gemma_rms_norm_mxfp8_supported(self.self_attn.qkv_proj),
+            not self.is_moe_layer
+            and fused_allreduce_gemma_rms_norm_mxfp8_supported(self.mlp.gate_up_proj),
+        )
 
     # `sp_prefill.forward` mirrors this layer's norms, attention and FFN on SP
     # steps (its tests compare against a hand-written TP loop): change both.
@@ -923,22 +963,26 @@ class MiniMaxM3DecoderLayer(nn.Module):
         | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
     ):
         hidden_states_scale = None
-        fuse_input_ar_rmsnorm_quant = _linear_consumes_per_token_fp8(
-            self.self_attn.qkv_proj
+        input_ar_quant = _fused_ar_rms_quant(
+            self.self_attn.qkv_proj, self.input_ar_mxfp8
         )
-        fuse_post_attention_ar_rmsnorm_quant = (
-            not self.is_moe_layer
-            and _linear_consumes_per_token_fp8(self.mlp.gate_up_proj)
+        post_attention_ar_quant = (
+            None
+            if self.is_moe_layer
+            else _fused_ar_rms_quant(
+                self.mlp.gate_up_proj, self.post_attention_ar_mxfp8
+            )
         )
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
-        elif fuse_input_ar_rmsnorm_quant:
+        elif input_ar_quant is not None:
             hidden_states, hidden_states_scale, residual = (
                 fused_allreduce_gemma_rms_norm_quant(
                     hidden_states,
                     residual,
                     self.input_layernorm,
+                    *input_ar_quant,
                     reduced=self.input_reduced,
                 )
             )
@@ -962,10 +1006,13 @@ class MiniMaxM3DecoderLayer(nn.Module):
             hidden_states_scale=hidden_states_scale,
         )
         ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
-        if fuse_post_attention_ar_rmsnorm_quant:
+        if post_attention_ar_quant is not None:
             hidden_states, hidden_states_scale, residual = (
                 fused_allreduce_gemma_rms_norm_quant(
-                    hidden_states, residual, self.post_attention_layernorm
+                    hidden_states,
+                    residual,
+                    self.post_attention_layernorm,
+                    *post_attention_ar_quant,
                 )
             )
             hidden_states = ffn(hidden_states, x_scale=hidden_states_scale)

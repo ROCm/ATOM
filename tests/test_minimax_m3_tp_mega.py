@@ -90,7 +90,9 @@ def world(monkeypatch, mods):
         log.append("fused_allreduce_rmsnorm")
         return hidden + residual, hidden + residual
 
-    def fused_quant(hidden, residual, weight, eps, quant_type, gemma_norm):
+    def fused_quant(
+        hidden, residual, weight, eps, quant_type, gemma_norm, quant_dtype=None
+    ):
         log.append("fused_allreduce_rmsnorm_quant")
         return hidden + residual, hidden + residual, None
 

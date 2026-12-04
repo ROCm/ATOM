@@ -340,6 +340,8 @@ def test_the_decoder_layer_calls_its_attention_as_main_does(monkeypatch, m):
     layer.block_sparse_moe = lambda h: h
     layer.input_layernorm = lambda h: h
     layer.post_attention_layernorm = None
+    # The construction-time MXFP8 gates (`_fused_ar_mxfp8`), off: both norms bf16.
+    layer.input_ar_mxfp8 = layer.post_attention_ar_mxfp8 = False
     monkeypatch.setattr(m.model, "_linear_consumes_per_token_fp8", lambda lin: False)
     monkeypatch.setattr(
         m.model, "fused_allreduce_gemma_rms_norm", lambda h, r, norm: (h, r)
