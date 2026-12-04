@@ -2046,3 +2046,96 @@ def test_a_server_learns_what_its_daemon_holds_beside_the_weights(loop, client):
     loop.probes = [(True, [])]
     assert isinstance(_from_cache(client), _Model)
     assert client.daemon_load_extra() == 7 << 20
+
+
+# --------------------------------------------------------------------------
+# Where modules' post_load hooks run (run_post_load_hooks): in the serving
+# process after a checkpoint load or a cache hit, never inside the daemon's
+# load, whose process changes are exported to every client.
+# --------------------------------------------------------------------------
+
+
+class _Hooked(nn.Module):
+    """A module with a ``post_load`` hook, counting its runs."""
+
+    def __init__(self, config=None):
+        super().__init__()
+        self.w = nn.Parameter(torch.zeros(2), requires_grad=False)
+        self.post_loads = 0
+
+    def post_load(self):
+        self.post_loads += 1
+
+
+def _checkpoint_config(tmp_path):
+    return SimpleNamespace(
+        model=str(tmp_path),
+        hf_config=SimpleNamespace(num_hidden_layers=1),
+        load_dummy="empty",
+        speculative_config=None,
+    )
+
+
+def test_the_daemons_load_runs_no_post_load_hook(monkeypatch, tmp_path):
+    built = []
+
+    def build(config, model_class, device):
+        built.append(_Hooked())
+        return built[-1]
+
+    with atom_without_aiter() as load:
+        daemon = load("atom.model_loader.weight_cache.daemon")
+        monkeypatch.setattr(daemon, "compute_key", lambda config, rank: {})
+        monkeypatch.setattr(daemon, "build_model", build)
+        loader = daemon._DaemonLoad(0)
+        model = loader(_checkpoint_config(tmp_path), _Hooked, torch.device("cpu"))
+    assert model is built[0]
+    assert model.post_loads == 0
+
+
+def test_a_checkpoint_load_runs_post_load_hooks_once(monkeypatch, tmp_path):
+    monkeypatch.delenv("ATOM_PRELOAD", raising=False)
+    config = _checkpoint_config(tmp_path)
+    with atom_without_aiter() as load:
+        model_runner = load("atom.model_engine.model_runner")
+        monkeypatch.setattr(model_runner, "build_model", lambda c, cls, d: _Hooked())
+        runner = object.__new__(model_runner.ModelRunner)
+        runner.rank_name = "TP0"
+        model = runner._build_and_load_model(config, _Hooked, torch.device("cpu"))
+        assert model.post_loads == 1
+
+        drafter = SimpleNamespace(model=_Hooked(), load_model=lambda target: None)
+        monkeypatch.setattr(model_runner, "construct_drafter", lambda c, d, r: drafter)
+        runner.config = SimpleNamespace(
+            speculative_config=SimpleNamespace(method="mtp")
+        )
+        runner.device, runner.model = torch.device("cpu"), model
+        assert runner._build_and_load_drafter() is drafter
+    assert drafter.model.post_loads == 1
+    assert model.post_loads == 1  # the target's hooks are not run again
+
+
+class _HookedModel(_Model):
+    def __init__(self, config):
+        super().__init__(config)
+        self.post_loads = 0
+
+    def post_load(self):
+        self.post_loads += 1
+
+
+class _HookedDrafter(_Drafter):
+    def __init__(self, config):
+        self.model = _HookedModel(config)
+
+
+def test_a_cache_hit_runs_post_load_hooks_once(loop, client, monkeypatch):
+    monkeypatch.setattr(client, "construct_drafter", lambda c, d, r: _HookedDrafter(c))
+    cpu = torch.device("cpu")
+    loop.probes = [(True, [])]
+    config = _config()
+    target = client.load_from_cache(config, _HookedModel, cpu, rank=0)
+    assert isinstance(target, _HookedModel) and target.post_loads == 1
+    drafter = client.load_drafter_from_cache(config, cpu, None, target, rank=0)
+    assert drafter.model.post_loads == 1
+    assert target.post_loads == 1
