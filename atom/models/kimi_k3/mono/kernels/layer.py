@@ -156,7 +156,8 @@ ABI = KernelAbi(
 # - where ``yield_pays``, the shared gate/up stages x once this rank's router
 #   and latent tasks multiplied theirs (ESTG, ``k2b.early_compute``)
 # Measured against K2 without them (8 ranks, K4, C12-weighted): -1.29% K2 for
-# the first four, -0.31% more for the last three.
+# the first four, -0.31% more for the last two together with x staged ahead
+# (since replaced by main's LDS-DMA staging).
 #
 # Past this width the latent lands after the route, so gathering it first
 # only delays the route table: S15 0.8% faster with it, S20 0.6% slower.

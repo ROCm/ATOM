@@ -1563,7 +1563,9 @@ def head_conv_state_late(c, k):
     """A head split over parts: the part's share of the head's 3 HD conv
     channels, once
     every part has read the window (its partial norms, after its conv:
-    polled by ``kda_head_norm``)."""
+    polled by ``kda_head_norm``). The ONRM put has no store drain: a part's
+    window loads sit behind loads it waited for before its norm (loads
+    return in issue order), so keep them issued before those."""
     tid = c["tid"]
     share = 3 * HD // c["hparts"]
     if (tid < 3 * HD) & (tid // share == k["m0"] // head_chunks(c)):
