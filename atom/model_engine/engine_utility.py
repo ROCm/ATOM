@@ -1080,7 +1080,11 @@ class EngineUtilityHandler:
         self._forget_cached_prefixes()
         if status == "ok":
             self.graphs_fault = None
-        elif status == "failed" and _CA_GRAPH_BUFFER_MISMATCH in error:
+        elif (
+            status == "failed"
+            and _CA_GRAPH_BUFFER_MISMATCH in error
+            and not all(v["ca_recoverable"] for v in values)
+        ):
             self.graphs_fault = ("blocked", error)
         else:
             self.graphs_fault = (status, error)

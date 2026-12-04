@@ -92,12 +92,13 @@ class _Runners:
         return results
 
 
-def _rank(status="ok", error=None, capture=2.7, graphs=None):
+def _rank(status="ok", error=None, capture=2.7, graphs=None, ca_recoverable=False):
     return {
         "status": status,
         "graphs": graphs or ("captured" if status == "ok" else "failed"),
         "capture_s": capture,
         "error": error,
+        "ca_recoverable": ca_recoverable,
     }
 
 
@@ -308,11 +309,32 @@ def test_a_request_whose_blocks_cannot_be_given_back_refuses_the_capture_on_ever
     assert runners.asked == ["recapture_graphs"], "the ranks vote the refusal"
 
 
-def test_a_failure_that_leaves_the_all_reduce_buffers_unequal_cannot_be_retried():
-    mismatch = (
-        "RuntimeError('custom allreduce: ranks recorded different numbers of CUDA "
-        "graph buffers during capture (per rank: [2, 2, 1, 2])')"
+_MISMATCH = (
+    "RuntimeError('custom allreduce: ranks recorded different numbers of CUDA "
+    "graph buffers during capture (per rank: [2, 2, 1, 2])')"
+)
+
+
+def test_a_failure_that_leaves_the_all_reduce_buffers_unequal_can_be_retried_when_aiter_can_release_them():
+    handler = _handler(
+        _engine(_idle()),
+        _Runners(
+            _rank("failed", _MISMATCH, ca_recoverable=True),
+            _rank("failed", "a peer rank failed", ca_recoverable=True),
+        ),
     )
+
+    result = handler._handle_recapture({})["result"]
+
+    assert result["status"] == "failed" and result["restart_required"] is False
+    assert handler.graphs_fault[0] == "failed", "an ordinary failure: the next call tries"
+    handler.runner_mgr = _Runners(_rank("ok", ca_recoverable=True))
+    assert handler._handle_recapture({})["result"]["status"] == "ok"
+    assert handler.graphs_fault is None
+
+
+def test_a_failure_that_leaves_the_all_reduce_buffers_unequal_cannot_be_retried_without_it():
+    mismatch = _MISMATCH
     handler = _handler(_engine(_idle()), _Runners(_rank("failed", mismatch), _rank()))
 
     result = handler._handle_recapture({})["result"]
@@ -587,6 +609,73 @@ def test_host_code_that_raises_before_the_first_vote_is_told_at_that_vote(
     model_runner.ModelRunner.recapture_graphs(runner)
 
     assert voted.agree == [True], "its failure after that is told at the next vote"
+
+
+def _aiter_parallel_state(monkeypatch, log, *, release=True):
+    """aiter's `parallel_state` with or without `release_graph_buffers` (ROCm/aiter #9134)."""
+    ps = types.ModuleType("aiter.dist.parallel_state")
+    if release:
+        ps.release_graph_buffers = lambda: log.append("release_graph_buffers")
+    pkg = types.ModuleType("aiter.dist")
+    pkg.parallel_state = ps
+    monkeypatch.setitem(sys.modules, "aiter.dist", pkg)
+    monkeypatch.setitem(sys.modules, "aiter.dist.parallel_state", ps)
+
+
+def test_the_all_reduce_graph_buffers_are_released_after_the_graphs_and_before_the_pool_goes_back(
+    model_runner, monkeypatch
+):
+    log = []
+    _aiter_parallel_state(monkeypatch, log)
+    runner = _runner(model_runner, monkeypatch)
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.rollout.memory_manager",
+        SimpleNamespace(release_cudagraphs=lambda r: log.append("release_cudagraphs")),
+    )
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: log.append("empty_cache"))
+    runner.capture_cudagraph = lambda: log.append("capture")
+
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert log == ["release_cudagraphs", "release_graph_buffers", "empty_cache", "capture"]
+    assert report["status"] == "ok" and report["ca_recoverable"] is True
+
+
+def test_a_failed_capture_releases_the_all_reduce_buffers_again_when_it_cleans_up(
+    model_runner, monkeypatch
+):
+    log = []
+    _aiter_parallel_state(monkeypatch, log)
+    runner = _runner(model_runner, monkeypatch, fail=RuntimeError("capture faulted"))
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.rollout.memory_manager",
+        SimpleNamespace(release_cudagraphs=lambda r: log.append("release_cudagraphs")),
+    )
+
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert report["status"] == "failed" and report["ca_recoverable"] is True
+    assert log == [
+        "release_cudagraphs",
+        "release_graph_buffers",
+        "release_cudagraphs",
+        "release_graph_buffers",
+    ], "what the partial capture registered goes with the partial set"
+
+
+def test_an_aiter_without_release_graph_buffers_keeps_what_it_always_did(
+    model_runner, monkeypatch
+):
+    log = []
+    _aiter_parallel_state(monkeypatch, log, release=False)
+    runner = _runner(model_runner, monkeypatch)
+
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert log == [] and report["status"] == "ok"
+    assert report["ca_recoverable"] is False, "a mismatch there stays blocked"
 
 
 def test_a_rank_keeps_its_exception_for_the_vote_only_while_a_recapture_votes(
