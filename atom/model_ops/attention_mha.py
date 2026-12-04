@@ -2164,17 +2164,20 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         assert rows <= q.shape[0], (rows, q.shape)
         cached_topk = self._load_cached_topk(sparse_metadata, topk_key)
         fused_scores = None
+        fused_select = False
         if cached_topk is None:
             if index_q is None:
                 raise RuntimeError("MiniMax-M3 index cache miss on a skip-index layer")
             index_q = index_q[:rows]
             if self._fused_index_select(rows, sparse_metadata):
-                # scorer only: the attention below selects the top-16 itself
+                # scorer only: the attention below selects the top-16 itself,
+                # unless aiter's fused four-GPU scorer + top-16 takes the step
                 from atom.model_ops.minimax_m3.index_topk import (
                     minimax_m3_index_score_decode,
+                    minimax_m3_index_split4_topk_decode,
                 )
 
-                fused_scores = minimax_m3_index_score_decode(
+                index_args = (
                     index_q,
                     self.index_cache,
                     decode_md.block_table,
@@ -2190,6 +2193,14 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                     dtype=torch.int32,
                     device=index_q.device,
                 )
+                if not (
+                    self.topk == 16
+                    and minimax_m3_index_split4_topk_decode(
+                        *index_args, topk_idx, self.init_blocks, self.local_blocks
+                    )
+                ):
+                    fused_scores = minimax_m3_index_score_decode(*index_args)
+                fused_select = True
                 sparse_bt = sparse_ctx = None
             elif self.indexer_cp_group is not None:
                 selected = self._cp_index_topk_decode(
@@ -2219,7 +2230,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                     index_scorer=self._index_scorer(sparse_metadata),
                     **self._select_page_kwargs,
                 )
-            if fused_scores is None:
+            if not fused_select:
                 topk_idx, sparse_bt, sparse_ctx = self._selection_triple(selected)
             self._store_cached_topk(
                 sparse_metadata, topk_key, (topk_idx, sparse_bt, sparse_ctx)
