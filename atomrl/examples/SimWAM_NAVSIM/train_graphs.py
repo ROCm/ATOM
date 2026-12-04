@@ -22,10 +22,11 @@ from examples.SimWAM_NAVSIM.plugin import (
     _KV_TRAIN_SLOTS,
     _LEAN_ATTN,
     _OFF,
-    _RT,
     _STATS,
     _XKV,
     _copy_changed,
+    _freqs_to,
+    _graph_for,
     _kv_shared,
     _slot_cat_function,
 )
@@ -36,17 +37,13 @@ logger = logging.getLogger(__name__)
 def install_train_graphs() -> None:
     """Replay the policy's grad-enabled ``action_velocity`` forward and backward from CUDA graphs.
 
-    One forward and one backward graph per input shape/stride, wrapped in an autograd Function that
-    takes the LoRA parameters as inputs, so their gradients leave the graph as outputs and are
-    reduced and stepped outside it as in eager. Unlike ``make_graphed_callables``, outputs and
-    gradients are cloned out of the pool, the capture-time autograd graph is freed, and warmup
-    never touches ``.grad``. The per-step GEMM views and the lean-attention mask check are handled
-    as in the no-grad graphs; with ``kv_slot_train`` the per-layer ``cat`` writes only the action
-    rows of the shared buffers.
+    One forward and one backward graph per input shape/stride, in an autograd Function that takes
+    the LoRA parameters as inputs, so their gradients leave the graph and are reduced and stepped
+    as in eager. Unlike ``make_graphed_callables``, outputs and gradients are cloned out of the
+    pool, the capture-time autograd graph is freed, and warmup never touches ``.grad``.
 
-    Needs ``install_manual_data_parallel``: under DeepSpeed ZeRO-1 the backward capture segfaults
-    (DeepSpeed 0.19.8, ROCm 7.14). Install after ``install_action_velocity_graphs``.
-    ``train_graph``; ``train_graph_verify`` compares each replay with eager.
+    Needs ``install_manual_data_parallel`` (the backward capture segfaults under DeepSpeed 0.19.8,
+    ROCm 7.14). Install after ``install_action_velocity_graphs``. ``train_graph``.
     """
     if not options.on("train_graph"):
         return
@@ -182,10 +179,7 @@ def install_train_graphs() -> None:
         return bases, tuple(geometry), tuple(_CHUNK["sizes"] or ())
 
     def capture(self, args, cond, params, n_cond, geometry):
-        for expert in (self.action_expert, getattr(self, "ref_action_expert", None)):
-            freqs = getattr(expert, "freqs", None)
-            if torch.is_tensor(freqs) and freqs.device != args[0].device:
-                expert.freqs = freqs.to(args[0].device)
+        _freqs_to(self, args[0].device)
         layers = len(cond["video_kv_cache"])
         rest = {
             k: v for k, v in cond.items() if k not in _COND and k != "_cuda_graph_tag"
@@ -250,7 +244,7 @@ def install_train_graphs() -> None:
         with torch.cuda.graph(fwd, stream=side):
             out = run()
         grad_out = torch.zeros_like(out)
-        flat = _GRAD_FLAT.get("buf") if _RT.get("train_grad_flat") else None
+        flat = _GRAD_FLAT.get("buf") if options.on("train_grad_flat") else None
         meta = None
         if flat is not None and all(id(p) in _GRAD_FLAT["offsets"] for p in params):
             meta = [_GRAD_FLAT["offsets"][id(p)] for p in params]
@@ -304,19 +298,14 @@ def install_train_graphs() -> None:
             sizes,
             _XKV["reps"],
         )
-        g = graphs.get(key)
-        if g is None and lean is False:
-            g = graphs[key] = False
-        if g is None:
-            try:
-                g = capture(self, args, cond, params, len(cond_tensors), geometry)
-            except Exception as exc:  # noqa: BLE001 - any capture failure keeps eager
-                logger.warning(
-                    "CUDA graph capture of the training action_velocity failed (%s); using eager",
-                    exc,
-                )
-                g = False
-            graphs[key] = g
+        if lean is False:
+            graphs.setdefault(key, False)
+        g = _graph_for(
+            graphs,
+            key,
+            lambda: capture(self, args, cond, params, len(cond_tensors), geometry),
+            "the training action_velocity",
+        )
         if g is False:
             stats["eager"] += 1
             return eager(self, latents_action, timestep_action, cond, use_ref=False)
