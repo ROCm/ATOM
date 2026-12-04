@@ -41,7 +41,6 @@ class TestSelectorDispatch:
             arch="gfx950",
             selector_rows=1,
             compute_units=256,
-            num_idx_heads=1,
             decode_max_q=decode_max_q,
         )
 
@@ -131,7 +130,6 @@ class TestSelectorDispatch:
                 arch="gfx950",
                 selector_rows=rows,
                 compute_units=256,
-                num_idx_heads=1,
                 decode_max_q=0,
             )
             is want
@@ -144,7 +142,6 @@ class TestSelectorDispatch:
             "arch": "gfx950",
             "selector_rows": 8192,
             "decode_max_q": 0,
-            "num_idx_heads": 1,
         }
         assert m._aiter_selector_wins(640, compute_units=256, **kw)
         assert not m._aiter_selector_wins(640, compute_units=512, **kw)
@@ -152,7 +149,7 @@ class TestSelectorDispatch:
     def test_the_work_gate_is_gfx950_prefill_only(self, m):
         # A large emitting chunk below W2048: aiter on gfx950 prefill only;
         # gfx942 prefill and gfx950 decode keep the width gate.
-        kw = {"selector_rows": 16384, "compute_units": 256, "num_idx_heads": 1}
+        kw = {"selector_rows": 16384, "compute_units": 256}
         assert m._aiter_selector_wins(1024, True, arch="gfx950", decode_max_q=0, **kw)
         assert not m._aiter_selector_wins(
             1024, True, arch="gfx942", decode_max_q=0, **kw
@@ -170,7 +167,6 @@ class TestSelectorDispatch:
             arch="gfx942",
             selector_rows=1,
             compute_units=256,
-            num_idx_heads=1,
             decode_max_q=0,
         )
         # It still crosses at gfx942's (wider) decode gate.
@@ -180,7 +176,6 @@ class TestSelectorDispatch:
             arch="gfx942",
             selector_rows=1,
             compute_units=256,
-            num_idx_heads=1,
             decode_max_q=0,
         )
 
@@ -201,7 +196,6 @@ class TestSelectorDispatch:
                 arch="gfx1250",
                 selector_rows=selector_rows,
                 compute_units=256,
-                num_idx_heads=1,
             )
             == want
         )
@@ -223,56 +217,56 @@ class TestSelectorDispatch:
                 arch="gfx1250",
                 selector_rows=65536,
                 compute_units=256,
-                num_idx_heads=1,
                 decode_max_q=4,
             )
             is want
         )
 
 
-class TestHeadCountRouting:
-    """gfx950 prefill with 4 index heads per rank (TP1) follows #4100's rule:
-    aiter from 160 blocks once the call has >= 4096 rows, else the width-only
-    gate. Other head counts (1 per rank at TP4, where this PR measured) follow
-    the gate above."""
+class TestOneRuleForEveryHeadCount:
+    """gfx950 prefill: one rows * width rule for every TP size. Selector rows
+    count every index head of the rank (tokens * heads), so #3788's table
+    (1 head per rank) and #4100's 4-head (TP1) cells fall under the same gate,
+    and each measured cell goes to its wall-time winner."""
 
     @staticmethod
-    def _wins(m, width, rows, heads, emit=True, decode_max_q=0):
+    def _wins(m, width, rows, emit=True, decode_max_q=0):
         return m._aiter_selector_wins(
             width,
             emit,
             arch="gfx950",
             selector_rows=rows,
             compute_units=256,
-            num_idx_heads=heads,
             decode_max_q=decode_max_q,
         )
 
     @pytest.mark.parametrize(
-        "width,rows,heads,decode_max_q,want",
+        "width,rows,emit,want,cell",
         [
-            (159, 32768, 4, 0, False),
-            (160, 32768, 4, 0, True),
-            (160, 4095, 4, 0, False),
-            (160, 32768, 4, 4, False),  # decode keeps the width-only gate
-            (256, 4096, 4, 0, True),  # TP1: aiter, though the work gate says Triton
+            # #3788, emitting, exactly 4.19M cells: Triton won on wall.
+            (1024, 4096, True, False, "3788 R=4K W1024 31.5/24.2"),
+            (512, 8192, True, False, "3788 R=8K W512 30.7/22.9"),
+            # #3788, emitting, above the work: aiter won on wall.
+            (640, 8192, True, True, "3788 R=8K W640 30.9/40.2"),
+            (512, 16384, True, True, "3788 R=16K W512 30.5/43.4"),
+            # #4100, TP1 (4 heads) at 8192 tokens = 32768 selector rows:
+            # aiter from 160 blocks, Triton below ~136.
+            (160, 32768, True, True, "4100 W160"),
+            (128, 32768, True, False, "4100 below ~136"),
+            # #3788, few rows: without emission aiter from W512; with it Triton
+            # up to W2048 (any head count).
+            (512, 2048, False, True, "3788 short W512 no emit"),
+            (2048, 2048, True, False, "3788 R=2048 W2048 emit"),
         ],
     )
-    def test_four_heads_take_the_4100_rule(
-        self, m, width, rows, heads, decode_max_q, want
+    def test_measured_cells_take_their_wall_winner(
+        self, m, width, rows, emit, want, cell
     ):
-        assert self._wins(m, width, rows, heads, decode_max_q=decode_max_q) is want
+        assert self._wins(m, width, rows, emit) is want, cell
 
-    def test_the_same_call_with_one_head_uses_the_work_gate(self, m):
-        # 4096 rows x W256 is ~1M cells, below 256 CUs x 16K: Triton at 1 head
-        # per rank, aiter at 4.
-        assert not self._wins(m, 256, 4096, 1)
-        assert self._wins(m, 256, 4096, 4)
+    def test_decode_keeps_the_width_gate(self, m):
+        assert not self._wins(m, 160, 32768, decode_max_q=4)
+        assert self._wins(m, m._AITER_MIN_WIDTH_WITH_EMIT, 32768, decode_max_q=4)
 
-    def test_four_heads_below_the_rule_keep_the_width_gate(self, m):
-        # Below 4096 rows the 4-head case keeps main's width-only gate, not this
-        # PR's 512 prefill gate or work gate.
-        assert not self._wins(m, 512, 4095, 4, emit=False)
-        assert self._wins(m, m._AITER_MIN_WIDTH, 4095, 4, emit=False)
-        assert not self._wins(m, 2047, 4095, 4, emit=True)
-        assert self._wins(m, 2048, 4095, 4, emit=True)
+    def test_no_head_count_rule_is_left(self, m):
+        assert not hasattr(m, "_GFX950_PREFILL_AITER_IDX_HEADS")

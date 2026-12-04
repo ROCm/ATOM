@@ -837,7 +837,7 @@ def _alloc_emit(
 # k16_n2048_wave64_blk512 build for decode at W1536-2048 and prefill of <= 512
 # rows at W2048. Complete-path device us, aiter/Triton, gfx950 (MI355X),
 # torch.profiler median of 50 iters after 20 warmup, heads=1 topk=16
-# pages_per_block=8, R = selector rows; the two routes' outputs (ids, emitted
+# pages_per_block=8, R = selector rows (tokens * index heads of the rank); the two routes' outputs (ids, emitted
 # table, sparse ctx) were bit-exact in every cell:
 #
 #   PREFILL   R     W512       W640       W768       W1024      W1536       W2048
@@ -910,14 +910,14 @@ _AITER_MIN_PREFILL_WIDTH = 512
 _GFX1250_AITER_MIN_WIDTH = 512
 # Work (selector rows * width) per CU from which aiter repays its extra launch
 # in an eager prefill: gfx1250 prefill, and gfx950 prefill with emission.
+#
+# Selector rows count every index head of the rank (tokens * heads), so one
+# rule serves every TP size. It also holds for #4100's 4-head (TP1)
+# measurements: at 8192 tokens (32768 selector rows) aiter + its emit won from
+# 160 blocks and lost below ~136. Here the crossover is 4.19M / 32768 = 128
+# blocks, and from 160 every cell is aiter's. Its ragged multi-request steps
+# (180-399 blocks) sit above the work gate too.
 _AITER_MIN_CELLS_PER_CU = 1 << 14
-# gfx950 TP1 prefill (4 index heads, >= 4096 rows): aiter + its emit is 1.07-1.52x the
-# fused Triton selector from 160 blocks; Triton wins below ~136. Measured with 4
-# index heads per rank (#4100); the gate above was measured with 1 (TP4), so this
-# rule takes the 4-head case and the gate the rest.
-_GFX950_PREFILL_AITER_MIN_WIDTH = 160
-_GFX950_PREFILL_AITER_MIN_ROWS = 4096
-_GFX950_PREFILL_AITER_IDX_HEADS = 4
 
 
 def _aiter_selector_wins(
@@ -927,7 +927,6 @@ def _aiter_selector_wins(
     arch,
     selector_rows,
     compute_units,
-    num_idx_heads,
     decode_max_q=0,
 ):
     if arch == "gfx1250":
@@ -940,18 +939,10 @@ def _aiter_selector_wins(
             and selector_rows * width >= compute_units * _AITER_MIN_CELLS_PER_CU
         )
     if decode_max_q == 0 and arch == "gfx950":
-        if num_idx_heads == _GFX950_PREFILL_AITER_IDX_HEADS:
-            # 4 index heads per rank (TP1), measured in #4100: aiter from 160
-            # blocks once the call has >= 4096 rows, else the width-only gate.
-            if (
-                width >= _GFX950_PREFILL_AITER_MIN_WIDTH
-                and selector_rows >= _GFX950_PREFILL_AITER_MIN_ROWS
-            ):
-                return True
-            return width >= (_AITER_MIN_WIDTH_WITH_EMIT if emit else _AITER_MIN_WIDTH)
-        # Other head counts, from the table above (measured with 1 per rank):
-        # without emission a width gate, with it the work gate, or a row wider
-        # than any measured Triton wall win.
+        # One rule for every head count (``selector_rows`` already counts the
+        # heads), from the table above and #4100's 4-head cells: without
+        # emission a width gate, with it the work gate, or a row wider than any
+        # measured Triton wall win.
         if not emit:
             return width >= _AITER_MIN_PREFILL_WIDTH
         return (
@@ -1288,7 +1279,6 @@ def _launch_select(
         arch=arch,
         selector_rows=score.shape[0] * score.shape[1],
         compute_units=compute_units,
-        num_idx_heads=score.shape[0],
         decode_max_q=decode_max_q,
     )
     if take_aiter and _select_with_aiter(
@@ -1871,7 +1861,6 @@ def _check_uniform_decode(
     return total_q
 
 
-@torch.no_grad()
 def minimax_m3_index_score_decode(
     idx_q: torch.Tensor,  # [total_q, num_idx_heads, head_dim]
     index_kv_cache: torch.Tensor,
@@ -1921,6 +1910,7 @@ def minimax_m3_index_score_decode(
     )
 
 
+@torch.no_grad()
 def minimax_m3_index_topk_decode(
     idx_q: torch.Tensor,  # [total_q == batch*max_query_len, num_idx_heads, head_dim]
     index_kv_cache: torch.Tensor,  # [num_blocks, 128, head_dim]
