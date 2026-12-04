@@ -40,7 +40,7 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 # sha256 of core's attention forward/preparation helpers, comments and blank
 # lines stripped. vLLM keeps preparation inside its existing attention break;
 # native TokenGraph's fixed/live placement does not change the copied math.
-CORE_PREPARE_DIGEST = "9aa3c02a741f9b0b"
+CORE_PREPARE_DIGEST = "bffcf5cf56771259"
 CORE_FORWARD_DIGEST = "5e0b7a6b4b987668"
 
 

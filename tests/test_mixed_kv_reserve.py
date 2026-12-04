@@ -185,6 +185,7 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
     )
     memory = {"allocated": 80, "reserved": 80, "peak": 85, "reserved_peak": 85}
     observed = []
+    seeded = []
     decode_contexts = []
     pool_open = False
     pool_pages = 0
@@ -202,13 +203,18 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
         pool_pages = pages
         memory.update(allocated=100, reserved=100)
         try:
-            yield
+            # A stateful CSA2 probe restores its synthetic cached prefix.
+            # V4's temporary pool needs no seed hook.
+            yield None if confidence else seeded.append
         finally:
             pool_open = False
             memory["allocated"] = 80
 
     def forward(batch):
         assert runner.gpu_forward_metrics is None
+        if not confidence:
+            assert seeded == [batch]
+            seeded.clear()
         assert max(page for table in batch.block_tables for page in table) < pool_pages
         observed.append(memory["reserved"])
         pure_decode = not batch.has_prefill

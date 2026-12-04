@@ -225,6 +225,7 @@ class VllmDeepseekV41MetadataBuilder(DeepseekV41MetadataBuilder):
         engram_live=True,
         cache_override=None,
         final_heads=None,
+        buffers=None,
     ):
         """``engram_live`` False: Engram's forward kernels run on no token.
 
@@ -277,10 +278,13 @@ class VllmDeepseekV41MetadataBuilder(DeepseekV41MetadataBuilder):
             )
         if cache is None:
             raise RuntimeError("CSA2 cache must be allocated before serving")
-        # No runner token inputs carry the query metadata here.
-        self.publish_query_metadata(
-            np.asarray(batch.num_scheduled_tokens, np.int32), running_bs, running_tokens
-        )
+        # A caller supplying buffers already published its query layout.
+        if buffers is None:
+            self.publish_query_metadata(
+                np.asarray(batch.num_scheduled_tokens, np.int32),
+                running_bs,
+                running_tokens,
+            )
         with (
             _unverified_steps(cache)
             if tentative and batch.is_dummy_run
@@ -299,6 +303,7 @@ class VllmDeepseekV41MetadataBuilder(DeepseekV41MetadataBuilder):
                 engram_live=engram_live,
                 replay_layout=(resumes, floors, cached_until, histories),
                 final_heads=final_heads,
+                buffers=buffers,
             )
 
 
