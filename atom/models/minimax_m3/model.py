@@ -594,9 +594,10 @@ class MiniMaxM3MoE(nn.Module):
 
         # A graph bucket's pad rows hold stale activations: they must route
         # like zero rows. An aiter router that takes the real row count
-        # (`num_valid_rows`) reads them as zeros inside its launch -- routes
-        # and both input quants, so the folded shared expert sees zero codes
-        # too; otherwise zero them here first (one more pass over the rows).
+        # (`num_valid_rows`) is handed it: at 449-512 rows it reads them as
+        # zeros inside its launch (routes and both input quants, so the folded
+        # shared expert sees zero codes too); at 8-128 rows it still zeroes
+        # them first itself, the same pass as here. Without it, zero them here.
         rows = hidden_states.shape[0]
         valid = pass_scheduled_tokens_gpu(rows)
         if valid is not None and not _route_takes_valid_rows():

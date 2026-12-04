@@ -593,9 +593,14 @@ def test_a_step_the_chain_does_not_serve_takes_the_standard_path(m3, world, chai
 
 
 @pytest.mark.parametrize("chain", ["serves", "declines", "refuses"])
-def test_the_load_probe_keeps_the_chain_only_where_aiter_serves_it(m3, world, chain):
+def test_the_load_probe_keeps_the_chain_only_where_aiter_serves_it(
+    m3, world, monkeypatch, chain
+):
     """`post_load` runs the chain at the probe row counts; a decline or a
-    refusal leaves the block on MegaMoE on every step."""
+    refusal leaves the block on MegaMoE on every step. (An aiter router
+    without ``num_valid_rows``: one probe per row count; the masked variant's
+    probe has its own test.)"""
+    monkeypatch.setattr(m3, "_route_takes_valid_rows", lambda: False)
     seen = []
 
     def serves(hidden, valid=None):
@@ -621,9 +626,12 @@ def test_the_load_probe_keeps_the_chain_only_where_aiter_serves_it(m3, world, ch
         assert not hasattr(moe, "tp_small_router_weight")  # the buffers are freed
 
 
-def test_the_load_probe_drops_only_the_window_aiter_does_not_serve(m3, world):
+def test_the_load_probe_drops_only_the_window_aiter_does_not_serve(
+    m3, world, monkeypatch
+):
     """An aiter with the 8-128 row chain but not the 449-512 one (declined or
     refused there): the small window stays, 449-512 row steps run MegaMoE."""
+    monkeypatch.setattr(m3, "_route_takes_valid_rows", lambda: False)
     for decline in (lambda hidden: None, _refuse):
 
         def chain(hidden, valid=None, decline=decline):
