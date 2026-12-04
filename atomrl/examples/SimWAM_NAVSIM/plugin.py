@@ -1507,50 +1507,11 @@ def install_triton_rope() -> None:
     original = wvd.rope_apply
     stats = {"triton": 0, "fallback": 0}
     tables = {}
-    gptj = 1  # aiter.ops.triton.rope.rope.RotateStyle.GPTJ
 
     def cos_sin(freqs, seq):
         return _rope_tables(
             tables, freqs, seq, keep=not torch.cuda.is_current_stream_capturing()
         )
-
-    def rotate(x, cos, sin, heads, backward):
-        from aiter.ops.triton.rope import rope
-
-        b, s, width = x.shape
-        d = width // heads
-        out = torch.empty((b, s, heads, d), dtype=x.dtype, device=x.device)
-        fn = rope._rope_cached_bwd if backward else rope._rope_cached_fwd
-        fn(
-            x.view(b, s, heads, d).transpose(0, 1),
-            out.transpose(0, 1),
-            cos,
-            sin,
-            None,
-            None,
-            gptj,
-            True,
-            False,
-            False,
-        )
-        return out.view(b, s, width)
-
-    class _Rope(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, x, cos, sin, heads):
-            ctx.save_for_backward(cos, sin)
-            ctx.heads = heads
-            return rotate(x, cos, sin, heads, backward=False)
-
-        @staticmethod
-        def backward(ctx, grad):
-            cos, sin = ctx.saved_tensors
-            return (
-                rotate(grad.contiguous(), cos, sin, ctx.heads, True),
-                None,
-                None,
-                None,
-            )
 
     def rope_apply(x, freqs, num_heads):
         d = x.shape[-1] // num_heads if x.dim() == 3 else 0
@@ -1569,9 +1530,11 @@ def install_triton_rope() -> None:
         ):
             stats["fallback"] += 1
             return original(x, freqs, num_heads)
+        from examples.SimWAM_NAVSIM.aiter_fusions import rope
+
         cos, sin = cos_sin(freqs, x.shape[1])
         stats["triton"] += 1
-        return _Rope.apply(x, cos, sin, num_heads)
+        return rope(x, cos, sin, num_heads)
 
     rope_apply._triton = True
     _STATS["triton_rope"] = stats
