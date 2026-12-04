@@ -1318,6 +1318,14 @@ class KimiKDAAttention(nn.Module):
         # Grow in_proj's weight in place so the existing module (and its
         # unquantized tgemm.mm path) produces the wide fused output directly.
         self.in_proj.weight = nn.Parameter(fused, requires_grad=False)
+        if (
+            envs.ATOM_KDA_IN_PROJ_ALIGN_256B
+            and fused.dtype == torch.bfloat16
+            and fused.shape[0] == 6284
+        ):
+            # The child post-load hook pads the fused weight's N and preserves
+            # the logical output width. BF16 rows then start 12,800 bytes apart.
+            self.in_proj.output_row_alignment = 128
         # Release the tail weight storage. The modules stay as empty shells;
         # their bf16 post-load hooks are no-ops and are never re-run.
         for m in tails:
