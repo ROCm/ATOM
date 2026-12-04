@@ -48,7 +48,20 @@ def internode(atom_modules, monkeypatch):
         atom_modules.moe.ActivationType,
     )
     monkeypatch.setattr(module, "_INSTANCES", {})
+    monkeypatch.setattr(module, "_COMMUNICATORS", {})
+    monkeypatch.setattr(module, "_CAPACITY_LOGGED", set())
     monkeypatch.setattr(module, "_AGREED_BUDGETS", {})
+    communicators = []
+    real_communicator = module._communicator
+
+    def communicator(family, capacities, **shape):
+        communicators.append((family, capacities, shape))
+        return module._COMMUNICATORS.setdefault(family, object())
+
+    monkeypatch.setattr(module, "_communicator", communicator)
+    monkeypatch.setattr(
+        importlib.import_module("atom.model_ops.fused_moe.mega_cco"), "_CLOSERS", []
+    )
     monkeypatch.setattr(module, "_rank_world", lambda: (0, 16))
     monkeypatch.setattr(module, "_group_max_tokens", lambda max_tokens: max_tokens)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
@@ -58,6 +71,8 @@ def internode(atom_modules, monkeypatch):
     yield SimpleNamespace(
         module=module,
         built=built,
+        communicators=communicators,
+        real_communicator=real_communicator,
         moe=atom_modules.moe,
         group_max_tokens=group_max_tokens,
     )
@@ -91,6 +106,7 @@ def _weights(**overrides):
 
 def _instance(state, capacity=2, **overrides):
     settings = {
+        "capacities": (8, 2, 4),
         "model_dim": 64,
         "inter_dim": 32,
         "experts": 256,
@@ -302,7 +318,9 @@ def test_mixed_dp_phase_uses_group_chunks_even_on_an_idle_rank(
     context = SimpleNamespace(
         running_tokens=local_rows,
         running_tokens_are_unified=False,
+        running_tokens_across_dp=None,
         is_prefill=local_rows == group_rows,
+        is_draft=False,
     )
     metadata = forward_context.DPMetadata(np.array([local_rows, group_rows]))
     monkeypatch.setattr(
@@ -341,7 +359,9 @@ def test_group_rows_uses_the_agreed_step_width(
     from atom.utils import forward_context
 
     context = SimpleNamespace(
-        running_tokens=running, running_tokens_are_unified=unified
+        running_tokens=running,
+        running_tokens_are_unified=unified,
+        running_tokens_across_dp=None,
     )
     metadata = (
         forward_context.DPMetadata(np.array([running, dp_rows]))
@@ -381,6 +401,54 @@ def test_teardown_attempts_every_capacity_in_reverse_order(internode):
     with pytest.raises(RuntimeError, match="close failed"):
         internode.module.close_internode_instances()
     assert calls == [4, 2] and not internode.module._INSTANCES
+
+
+def test_the_operators_close_through_mega_cco(internode):
+    mega_cco = importlib.import_module("atom.model_ops.fused_moe.mega_cco")
+    op = _instance(internode)["op"]
+    assert mega_cco._CLOSERS == [internode.module.close_internode_instances]
+    mega_cco.close_mega_operators()
+    op.close.assert_called_once_with()
+    assert not internode.module._INSTANCES and not internode.module._COMMUNICATORS
+
+
+def test_a_family_sizes_one_communicator_for_all_its_capacities(internode, monkeypatch):
+    mega_cco = importlib.import_module("atom.model_ops.fused_moe.mega_cco")
+    asked, backends, own = [], [], []
+    manager = SimpleNamespace(
+        get_or_create_cco_communicator=lambda vmm: asked.append(vmm) or "manager"
+    )
+    ep = SimpleNamespace(
+        world_size=16,
+        rank_in_group=0,
+        ranks=list(range(16)),
+        device_communicator=SimpleNamespace(
+            get_or_create_all2all_manager=lambda b: backends.append(b) or manager
+        ),
+    )
+    state = importlib.import_module("aiter.dist.parallel_state")
+    monkeypatch.setattr(state, "get_ep_group", lambda: ep)
+    kernel = importlib.import_module("aiter.ops.flydsl.kernels.mega_moe_internode")
+    monkeypatch.setattr(
+        kernel.MegaMoEInternode,
+        "required_vmm_bytes",
+        classmethod(lambda cls, **shape: shape["max_tok_per_rank"] << 20),
+        raising=False,
+    )
+    monkeypatch.setattr(mega_cco, "_init_cco_comm", lambda *a: own.append(a) or "own")
+    monkeypatch.setattr(mega_cco, "_BORROWED_COMMUNICATOR", None)
+    monkeypatch.setattr(mega_cco, "_OWN_COMMUNICATORS", [])
+    shape = {"model_dim": 64, "inter_dim": 32, "experts": 256, "topk": 2}
+    target = internode.real_communicator("target", (8, 2, 4), **shape)
+    assert internode.real_communicator("target", (8, 2, 4), **shape) == target
+    draft = internode.real_communicator(
+        "draft", (8, 2, 4), **{**shape, "experts": 128, "topk": 1}
+    )
+    # The target borrows the MoRI v2 manager's; the draft gets its own.
+    assert (target, draft) == ("manager", "own")
+    assert asked == [14 << 20]
+    assert own == [(16, 0, 0, 14 << 20)]
+    assert backends == ["mori_v2", "mori_v2"]
 
 
 @pytest.mark.parametrize(
@@ -520,6 +588,20 @@ def test_mega_implementation_is_selected_by_topology(backend, sp, dp, local, exp
     )
     Config._init_moe_backend(config)
     assert is_internode_mega(config) is expected
+
+
+def test_a_single_node_worker_past_rank_zero_stays_single_node():
+    # In a DP worker data_parallel_rank is its own rank, so is_multinode_dp is
+    # true on ranks 1.. of a single-node group.
+    config = _config(
+        parallel_config=SimpleNamespace(
+            data_parallel_size=8,
+            data_parallel_size_local=8,
+            data_parallel_rank=3,
+            is_multinode_dp=True,
+        ),
+    )
+    assert not is_internode_mega(config)
 
 
 def test_removed_internode_selector_is_rejected():
@@ -894,7 +976,9 @@ def test_two_node_mega_keeps_shared_experts_out_of_the_routed_launch(
     config = SimpleNamespace(
         moe_backend="mega" if two_node else "standard",
         sequence_parallel_size=1,
-        parallel_config=SimpleNamespace(data_parallel_size=16, is_multinode_dp=True),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=16, data_parallel_size_local=8, is_multinode_dp=True
+        ),
         moe_ep_flatten_tp_across_dp=False,
         moe_all2all_backend="none",
         enable_expert_parallel=True,

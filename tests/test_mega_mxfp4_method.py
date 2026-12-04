@@ -25,7 +25,9 @@ def test_mxfp4_method_selection(monkeypatch, backend_name, sp):
     config = SimpleNamespace(
         moe_backend=backend_name,
         sequence_parallel_size=1,
-        parallel_config=SimpleNamespace(is_multinode_dp=False),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=8, data_parallel_size_local=8
+        ),
     )
     monkeypatch.setattr(moe_mod, "get_current_atom_config", lambda: config)
     monkeypatch.setattr(moe_mod, "sp_is_enabled", lambda: sp)

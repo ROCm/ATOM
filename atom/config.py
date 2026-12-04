@@ -2237,11 +2237,15 @@ def _hf_architecture_factor(hf_config) -> tuple:
 
 
 def is_internode_mega(config: "Config") -> bool:
-    """Select the internode implementation of `mega` from the DP topology."""
+    """Select the internode implementation of `mega` from the DP topology.
+
+    Not is_multinode_dp, which is also true of a worker's own rank > 0.
+    """
+    pc = config.parallel_config
     return (
         config.moe_backend == "mega"
         and config.sequence_parallel_size == 1
-        and config.parallel_config.is_multinode_dp
+        and pc.data_parallel_size_local < pc.data_parallel_size
     )
 
 

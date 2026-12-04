@@ -40,28 +40,33 @@ from contextlib import ExitStack
 
 import torch
 
+from atom.model_ops.fused_moe.mega_cco import mega_communicator, register_closer
+
 logger = logging.getLogger("atom")
 
 # Decode capacities, smallest first. A unified decode step (incl. speculative
 # verify: bs * (1 + num_spec)) runs on the smallest capacity that fits.
 _DECODE_MTPRS = (32, 64, 128, 256, 512, 1024)
-# Prefill capacity cap: each capacity owns its symmetric buffers and
-# communicator, so a larger prefill step runs in chunks of this size instead.
+# Prefill capacity cap: each capacity owns its symmetric buffers, so a larger
+# prefill step runs in chunks of this size instead.
 _PREFILL_MTPR = 4096
 
 _INSTANCES: dict = {}
+# Instance key without the capacity -> the cco communicator all of its
+# capacities allocate on (mega_cco.mega_communicator).
+_COMMUNICATORS: dict = {}
 # This process's token budget -> the budget the EP group agreed on.
 _AGREED_BUDGETS: dict[int, int] = {}
 
 
 def close_internode_instances() -> None:
-    """Close cached operators before ATOM destroys its distributed groups.
-
-    Each capacity owns a CCO communicator. Close in reverse construction
-    order, attempting every capacity even when one teardown raises.
-    """
+    """Close cached operators, newest first, while their communicators and
+    the distributed groups are alive (mega_cco.close_mega_operators runs this
+    first), attempting every close even when one raises."""
     instances = list(_INSTANCES.values())
     _INSTANCES.clear()
+    _COMMUNICATORS.clear()
+    _CAPACITY_LOGGED.clear()
     # A rebuilt runner agrees on its budget again, on every rank alike.
     _AGREED_BUDGETS.clear()
     if instances:
@@ -110,9 +115,44 @@ def _rank_world():
     return int(group.rank_in_group), int(group.world_size)
 
 
+def _communicator(family, capacities, *, model_dim, inter_dim, experts, topk):
+    """The cco communicator all ``capacities`` of one operator family allocate
+    on, sized for all of them before the first is built, as the gfx1250
+    MegaMoE sizes its own. Collective over the EP group."""
+    comm = _COMMUNICATORS.get(family)
+    if comm is not None:
+        return comm
+    from aiter.dist.parallel_state import get_ep_group
+    from aiter.ops.flydsl.kernels.mega_moe_internode import MegaMoEInternode
+
+    group = get_ep_group()
+    world = int(group.world_size)
+    per_rank_vmm = sum(
+        MegaMoEInternode.required_vmm_bytes(
+            world_size=world,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            experts=experts,
+            topk=topk,
+            quant="a8w4",
+            max_tok_per_rank=mtpr,
+        )
+        for mtpr in capacities
+    )
+    comm = _COMMUNICATORS[family] = mega_communicator(
+        group.device_communicator.get_or_create_all2all_manager("mori_v2"),
+        ep_size=world,
+        ep_rank=int(group.rank_in_group),
+        ep_src_global_rank=group.ranks[0],
+        per_rank_vmm=per_rank_vmm,
+    )
+    return comm
+
+
 def _get_instance(
     mtpr,
     *,
+    capacities,
     model_dim,
     inter_dim,
     experts,
@@ -123,13 +163,13 @@ def _get_instance(
     situ_beta=1.0,
     situ_linear_beta=1.0,
 ):
+    """The operator of ``mtpr``, one of the family's ``capacities``."""
     # Activation parameters are baked into GEMM1 at compile time.
     rank, world = _rank_world()
-    key = (
+    family = (
         torch.cuda.current_device(),
         rank,
         world,
-        mtpr,
         model_dim,
         inter_dim,
         experts,
@@ -139,6 +179,7 @@ def _get_instance(
         situ_beta,
         situ_linear_beta,
     )
+    key = (*family, mtpr)
     inst = _INSTANCES.get(key)
     if inst is None:
         if torch.cuda.is_current_stream_capturing():
@@ -147,6 +188,14 @@ def _get_instance(
             )
         from aiter.ops.flydsl.kernels.mega_moe_internode import MegaMoEInternode
 
+        communicator = _communicator(
+            family,
+            capacities,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            experts=experts,
+            topk=topk,
+        )
         with torch.inference_mode(False), torch.no_grad():
             op = MegaMoEInternode(
                 rank=rank,
@@ -165,9 +214,11 @@ def _get_instance(
                 swiglu_limit=swiglu_limit,
                 situ_beta=situ_beta,
                 situ_linear_beta=situ_linear_beta,
+                communicator=communicator,
             )
             inst = {"op": op}
             _INSTANCES[key] = inst
+            register_closer(close_internode_instances)
         if rank == 0:
             logger.info(
                 "[MEGA-INTERNODE] built capacity=%d ep=%d experts/rank=%d topk=%d",
@@ -192,13 +243,15 @@ def _run_chunk(inst, layer, x, ids, wts, start, n):
 
 
 def _group_rows() -> int:
-    """Return the row count agreed across ranks for this collective step."""
+    """This pass's row count, agreed across ranks (target verify and draft
+    passes each use their own), as the single-node Mega path hints it."""
+    from atom.model_ops.fused_moe.flydsl_mega_experts import _max_tokens_hint
     from atom.utils.forward_context import get_forward_context
 
     fc = get_forward_context()
-    ctx = fc.context
-    if ctx is not None and ctx.running_tokens_are_unified and ctx.running_tokens > 0:
-        return int(ctx.running_tokens)
+    rows = _max_tokens_hint(fc, pcp_merge=False)
+    if rows is not None:
+        return rows
     if fc.dp_metadata is not None:
         return int(fc.dp_metadata.max_tokens_across_dp)
     raise RuntimeError(
@@ -227,6 +280,27 @@ def _group_max_tokens(max_tokens: int) -> int:
         raise ValueError(f"internode MegaMoE token budgets must be positive: {budgets}")
     agreed = _AGREED_BUDGETS[max_tokens] = max(budgets)
     return agreed
+
+
+_CAPACITY_LOGGED: set = set()
+
+
+def _log_capacity(group_rows: int, capacity: int) -> None:
+    """Log each (phase, rows, capacity) once on rank 0, as the single-node path."""
+    from atom.utils.forward_context import get_forward_context
+
+    context = get_forward_context().context
+    is_draft = bool(context is not None and context.is_draft)
+    key = (is_draft, group_rows, capacity)
+    if key in _CAPACITY_LOGGED or _rank_world()[0] != 0:
+        return
+    _CAPACITY_LOGGED.add(key)
+    logger.info(
+        "[MEGA-CAPACITY] phase=%s tokens=%d capacity=%d",
+        "draft" if is_draft else "target",
+        group_rows,
+        capacity,
+    )
 
 
 class MegaInternodeFusedExperts:
@@ -302,6 +376,7 @@ class MegaInternodeFusedExperts:
                 "situ_beta": beta,
                 "situ_linear_beta": linear_beta,
             }
+            build["capacities"] = (self._prefill_mtpr, *self._decode_mtprs)
             # Same construction order on every rank (symmetric allocations).
             self._instances = (
                 _get_instance(self._prefill_mtpr, **build),
@@ -317,10 +392,12 @@ class MegaInternodeFusedExperts:
         out = torch.empty(rows, self._model_dim, dtype=torch.bfloat16, device=x.device)
         for inst_d in inst_ds:
             if group_rows <= inst_d["op"].mtpr:
+                _log_capacity(group_rows, inst_d["op"].mtpr)
                 res = _run_chunk(inst_d, layer, x, ids, wts, 0, rows)
                 out.copy_(res[:rows])
                 return out
         cap = self._prefill_mtpr
+        _log_capacity(group_rows, cap)
         for c in range((group_rows + cap - 1) // cap):
             start = c * cap
             n = max(0, min(rows - start, cap))
