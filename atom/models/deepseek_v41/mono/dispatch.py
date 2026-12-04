@@ -133,22 +133,27 @@ class MonoDecodeModel(nn.Module):
             return self.model(input_ids, positions)
         return self.model(input_ids, positions, inputs_embeds=inputs_embeds)
 
-    def write_context(self, taps, positions) -> bool:
+    def write_context(self, taps) -> bool:
         """The draft's context KV of the target step that just ran, in one
         launch (``V41MonoDecodeRunner.write_context``), True if it ran: only
         when the mono kernels served that step (``serves_step``), whose step
-        begin zeroed the launch's mailboxes."""
+        begin zeroed the launch's mailboxes. Addressed, as the draft's own
+        write is, by the step the taps' layers ran (a served step replays
+        nothing, so the step itself) at its positions, and run at the step's
+        width, which its build is keyed by; the launch skips the padding."""
         fwd = get_forward_context()
         if fwd.context is None or fwd.context.is_dummy_run:
             return False
         metadata = fwd.attn_metadata
-        rows = metadata.step.running_tokens
-        if not self.serves_step(rows):
+        step = metadata.step
+        if not self.serves_step(step.running_tokens):
             return False
         return self._mono.runner.write_context(
-            [tap[:rows] for tap in taps], positions[:rows], metadata.cache,
-            metadata.step,
-        )  # fmt: skip
+            [tap[: step.running_tokens] for tap in taps],
+            step.positions,
+            metadata.cache,
+            step,
+        )
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.model.compute_logits(hidden_states)
@@ -190,7 +195,7 @@ class MonoDraftModel(nn.Module):
         """The target step's context KV into the draft's windows: on the
         target's mono launch where it serves, else the draft's own."""
         writer = self.context_writer
-        if writer is not None and not kw and writer(taps, positions):
+        if writer is not None and not kw and writer(taps):
             return
         self.model.write_context_kv(taps, positions, slot_mapping, **kw)
 
