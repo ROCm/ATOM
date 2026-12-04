@@ -282,6 +282,13 @@ def filter_scratch(
         Region((2, num_tokens, _FILTER_I32_WIDTH), i32),
         Region((max(num_tokens, _FILTER_FLOOR_PROGRAMS) * _FILTER_LAST_BINS,), i32),
         CountRuns(Region((cells,), i32), Region((cells,), i32)),
+        # The shortlist is most of this scratch: 4 * (130 * stats_tiles + 1)
+        # bytes a row (count, dropped, resolved, and _SHORTLIST_TILE_CAP
+        # logits a stats tile). `ratio_verify_scratch` sizes it once for
+        # max_num_seqs * mtp_k rows in device memory, before the KV cache is
+        # sized, so it comes out of the KV budget: at max_num_seqs=512,
+        # mtp_k=5, V=163840 (40 tiles of 4096) that is 53,258,240 bytes
+        # (50.8 MiB) a rank.
         Shortlist(
             Region((num_tokens, stats_tiles), i32),
             Region((num_tokens, stats_tiles, _SHORTLIST_TILE_CAP), f32),
