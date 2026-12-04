@@ -3116,6 +3116,13 @@ class Scheduler:
                 and self._lower_hbm_hit_for_tier(seq, hbm_probe)
             ):
                 num_cached_blocks = hbm_probe.num_cached_blocks
+            if needs_remote_load and num_cached_blocks > 0:
+                # Before the budget and `pd_admission`: a receive that rewrites
+                # part of the hit takes private pages for it.
+                if not self._lower_hbm_hit_for_receive(seq, hbm_probe):
+                    self.waiting.appendleft(seq)
+                    break
+                num_cached_blocks = hbm_probe.num_cached_blocks
             if (
                 seq.replay_kv_load
                 and not needs_remote_load
@@ -4045,6 +4052,24 @@ class Scheduler:
             int(conn.chunk_size),
             int(conn.held_tier_hit(seq)),
         )
+
+    def _lower_hbm_hit_for_receive(self, seq: Sequence, probe: AdmissionProbe) -> bool:
+        """Lower a P/D receive's HBM hit to the prefix the receive keeps
+        (`pd_receive_block_offset`), charging the hit blocks past it that
+        other requests hold as new ones (`BlockManager.lower_hit_to_receive`),
+        so admission and `pd_admission` see the pages the receive really takes.
+        `allocate` then claims only the kept prefix. False when the lowered
+        demand no longer fits beside the decode reserve: the caller waits."""
+        conn = self.kv_connector
+        if conn is None or probe.num_cached_blocks <= 0:
+            return True
+        bm = self.block_manager
+        keep = conn.pd_receive_block_offset(
+            seq, bm.num_pool_blocks(len(seq)), probe.num_cached_blocks
+        )
+        if keep is None:
+            return True
+        return bm.lower_hit_to_receive(probe, keep)
 
     def _admission_probe(
         self, seq: Sequence

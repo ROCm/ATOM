@@ -1840,11 +1840,34 @@ class BlockManager:
             return False
         if lowered and self._gated_hit(seq, lowered, chain) != lowered:
             return False
-        # `probe.num_new_blocks` already counts a cached-free block of the hit
-        # as one to allocate: claiming it or taking a fresh one costs the same
-        # unit. Only a dropped block some request still holds is a new unit.
+        return self._lower_probe_hit(probe, lowered)
+
+    def lower_hit_to_receive(self, probe: AdmissionProbe, keep_blocks: int) -> bool:
+        """Lower `probe`'s hit to the `keep_blocks` a P/D receive keeps.
+
+        The receive writes every block past them, so `allocate` must give it
+        private ones there, not claim the hit's. Lowers `probe` in place and
+        returns True, or returns False, leaving it alone, when the lowered
+        demand does not fit beside the decode reserve (`_lower_probe_hit`).
+        True with nothing to lower otherwise.
+        """
+        if keep_blocks >= probe.num_cached_blocks or probe.num_new_blocks is None:
+            return True
+        return self._lower_probe_hit(probe, keep_blocks)
+
+    def _lower_probe_hit(self, probe: AdmissionProbe, lowered: int) -> bool:
+        """Lower `probe`'s hit to its first `lowered` blocks if the pool can
+        back the blocks past them beside the decode reserve.
+
+        `probe.num_new_blocks` already counts a cached-free block of the hit
+        as one to allocate: claiming it or taking a fresh one costs the same
+        unit. Only a dropped block some request still holds is a new unit.
+        Lowers `probe` in place and returns True, or returns False, leaving it
+        alone.
+        """
+        chain = probe.block_hashes
         in_use = 0
-        for i in range(lowered, hit_blocks):
+        for i in range(lowered, probe.num_cached_blocks):
             block_id = self.kv.lookup(chain[i])
             if block_id != -1 and self.kv.is_used(block_id):
                 in_use += 1
