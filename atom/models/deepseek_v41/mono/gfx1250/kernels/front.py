@@ -650,7 +650,7 @@ def router_gate_pre(c):
 def wait_own3(base, o0, o1, o2, tag):
     """(ffnf P1) every lane waits for the 3 LL flags base + 8 o (its 3 owners), all peeks issued together and re-polled
     together (as device.wait_flags, same bound and back-off); the lane's own loads follow."""
-    t0 = hx.clock()
+    t0 = I64(0)
     a0 = base + i64(o0) * 8
     a1 = base + i64(o1) * 8
     a2 = base + i64(o2) * 8
@@ -659,7 +659,8 @@ def wait_own3(base, o0, o1, o2, tag):
     p2 = hx.peek(a2)
     bad = ((p0[1] != tag) | (p1[1] != tag) | (p2[1] != tag)).select(I32(1), I32(0))
     rn = I32(0)
-    while (bad != 0) & (hx.clock() - t0 < I64(hx.POLL_TICKS)):
+    while (bad != 0) & (t0 < I64(hx.POLL_ITERS)):
+        t0 = t0 + I64(1)
         hx.s_sleep(4)
         rn = rn + 1
         if hx.unlikely(rn > I32(hx.BACKOFF_ROUNDS)):
@@ -768,12 +769,13 @@ def router_v2(c, TR):
 def scores_batch(base, tag, NI=NI):
     """The NI LL words base + 256 i (lane's experts l + 32 i): all issued at once, re-polled together until every tag
     matches (bounded); returns the payloads."""
-    t0 = hx.clock()
+    t0 = I64(0)
     pg = [hx.peek(base + i64(256 * i)) for i in range(NI)]
     bad = I32(0)
     for i in range_constexpr(NI):
         bad = bad | (pg[i][1] != tag).select(I32(1), I32(0))
-    while (bad != 0) & (hx.clock() - t0 < I64(hx.POLL_TICKS)):
+    while (bad != 0) & (t0 < I64(hx.POLL_ITERS)):
+        t0 = t0 + I64(1)
         hx.s_sleep(1)
         pg = [hx.peek(base + i64(256 * i)) for i in range(NI)]
         bad = I32(0)
@@ -884,12 +886,13 @@ def topk_take(c, NP, pid_off, wts_off):
         K = (NP + 31) // 32
         ad = [c["tkpub"] + i64(fx.min(l + 32 * k, I32(NP - 1))) * 16 for k in range(K)]
         ipf(16, nl=31)   # (the union and the UG after it)
-        t0 = hx.clock()
+        t0 = I64(0)
         pg = [hx.peek(ad[k]) for k in range(K)] + [hx.peek(ad[k] + i64(8)) for k in range(K)]
         bad = I32(0)
         for k in range_constexpr(2 * K):
             bad = bad | (pg[k][1] != c["tag"]).select(I32(1), I32(0))
-        while (bad != 0) & (hx.clock() - t0 < I64(hx.POLL_TICKS)):
+        while (bad != 0) & (t0 < I64(hx.POLL_ITERS)):
+            t0 = t0 + I64(1)
             hx.s_sleep(1)
             pg = [hx.peek(ad[k]) for k in range(K)] + [hx.peek(ad[k] + i64(8)) for k in range(K)]
             bad = I32(0)

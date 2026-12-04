@@ -1465,12 +1465,13 @@ def mid_ll(c, ad, l, dst):
     codes had."""
     if l < NUG:
         a = ad + i64(l * 72)
-        t0 = hx.clock()
+        t0 = I64(0)
         pg = [hx.peek(a + i64(8 * k)) for k in range(9)]
         bad = I32(0)
         for k in range_constexpr(9):
             bad = bad | (pg[k][1] != c["mtag"]).select(I32(1), I32(0))
-        while (bad != 0) & (hx.clock() - t0 < I64(hx.POLL_TICKS)):
+        while (bad != 0) & (t0 < I64(hx.POLL_ITERS)):
+            t0 = t0 + I64(1)
             hx.s_sleep(1)
             pg = [hx.peek(a + i64(8 * k)) for k in range(9)]
             bad = I32(0)
@@ -1493,12 +1494,13 @@ def sh_act_q8(c, r, l, sm):
     lanes 18, 19: the down's K pad (zeros, code 1)."""
     if l < NUG:
         ad = c["shact"] + i64(r * 288 + l * 16) * 8
-        t0 = hx.clock()
+        t0 = I64(0)
         pg = [hx.peek(ad + i64(8 * k)) for k in range(16)]
         bad = I32(0)
         for k in range_constexpr(16):
             bad = bad | (pg[k][1] != c["mtag"]).select(I32(1), I32(0))
-        while (bad != 0) & (hx.clock() - t0 < I64(hx.POLL_TICKS)):
+        while (bad != 0) & (t0 < I64(hx.POLL_ITERS)):
+            t0 = t0 + I64(1)
             hx.s_sleep(1)
             pg = [hx.peek(ad + i64(8 * k)) for k in range(16)]
             bad = I32(0)

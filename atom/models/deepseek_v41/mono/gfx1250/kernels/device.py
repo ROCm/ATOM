@@ -616,6 +616,12 @@ def likely(b):
 # 50-150 us a step) and a timed-out one shows in its launch's GPU time (>= POLL_TICKS). The host fails the run on
 # either before the step's outputs are handed out (runner.launch).
 POLL_TICKS = 2000000000   # (v2 study) 20 s: the first launch's rank skew (module load) must not time out a poll (a timeout desyncs the TP receive halves for every later step)
+# The plain polls (no STOP / diagnostic site) bound their loop by an iteration count, not a clock read: a GET_REALTIME
+# message each loop head (and one at each wait's start, queued behind the loads in flight) was a large share of the
+# waits' kmcnt stalls (ATT, 12-04). ~0.14 us an iteration => 150e6 ~ 20 s; the back-off loops (>= 15 us a round past
+# BACKOFF_ROUNDS) 1.5e6. The polls that carry the STOP check (_stop_due) keep the clock.
+POLL_ITERS = 150000000
+BACKOFF_POLL_ITERS = 1500000
 # A cross-rank poll reads the STOP word only after FAST_TICKS (the normal waits are microseconds: no extra load).
 FAST_TICKS = 10000        # 100 us
 
@@ -691,8 +697,9 @@ def wait_count(addr, n, site, acq=True):
     addr: an address, or a function giving it (evaluated in the loop, as the polls were written before this helper)."""
     for _q_off in range_constexpr(0, 4 * 1024, 4096):   # (Q ipw2) the code after this wait -> I$
         llvm.inline_asm(None, [], f"s_prefetch_inst_pc_rel {_q_off}, null, 31", "", has_side_effects=True)
-    t0 = clock()
-    while (gload(addr() if callable(addr) else addr, fx.Int32, scope="agent") < n) & (clock() - t0 < fx.Int64(POLL_TICKS)):
+    t0 = fx.Int64(0)
+    while (gload(addr() if callable(addr) else addr, fx.Int32, scope="agent") < n) & (t0 < fx.Int64(POLL_ITERS)):
+        t0 = t0 + fx.Int64(1)
         s_sleep(1)
     if fx.const_expr(acq):   # (acq False: the caller's reads past the count are at agent scope themselves)
         acquire_se()   # (GFX12.5) the agent acquire of the count: the CTA's WGP$ drops lines the counted producers may have changed
@@ -783,9 +790,10 @@ def peek(addr):
 @ASTRewriter.transform
 def get(addr, tag, site):
     """Spin until the LL word at addr carries tag (bounded: POLL_TICKS, a timeout counted at site); returns the payload."""
-    t0 = clock()
+    t0 = I64(0)
     p, g = peek(addr)
-    while (g != tag) & (clock() - t0 < I64(POLL_TICKS)):
+    while (g != tag) & (t0 < I64(POLL_ITERS)):
+        t0 = t0 + I64(1)
         s_sleep(1)
         p, g = peek(addr)
     return p
@@ -802,14 +810,15 @@ def wait_flags(base, n, tag, w, l, site, backoff=False):
     if w == 0:
         K = (n + 31) // 32
         ad = [base + I64(fx.min(l + 32 * k, I32(n - 1))) * I64(8) for k in range(K)]
-        t0 = clock()
+        t0 = I64(0)
         pg = [peek(ad[k]) for k in range(K)]
         bad = I32(0)
         for k in range_constexpr(K):
             bad = bad | (pg[k][1] != tag).select(I32(1), I32(0))
         if fx.const_expr(backoff):
             rn = I32(0)
-            while (bad != 0) & (clock() - t0 < I64(POLL_TICKS)):
+            while (bad != 0) & (t0 < I64(BACKOFF_POLL_ITERS)):
+                t0 = t0 + I64(1)
                 s_sleep(1)
                 rn = rn + 1
                 if unlikely(rn > I32(BACKOFF_ROUNDS)):
@@ -820,7 +829,8 @@ def wait_flags(base, n, tag, w, l, site, backoff=False):
                 for k in range_constexpr(K):
                     bad = bad | (pg[k][1] != tag).select(I32(1), I32(0))
         else:
-            while (bad != 0) & (clock() - t0 < I64(POLL_TICKS)):
+            while (bad != 0) & (t0 < I64(POLL_ITERS)):
+                t0 = t0 + I64(1)
                 s_sleep(1)
                 pg = [peek(ad[k]) for k in range(K)]
                 bad = I32(0)
