@@ -326,6 +326,22 @@ partner allocation pressure. The latter checks downstream output lifetime and
 completion-flag preservation, not real comm-fused backend internals. The CPU
 comm-fused integration tests verify that its factory rejects TBO and DP > 1.
 
+## Native mixed prefill and decode
+
+Launch with `--enable-mixed-prefill-decode --no-decoder-swa-bounded-replay`
+and leave speculative decoding disabled. The chunked scheduler can then append
+ordinary one-token decode requests after the prefill requests in a step. CSA2
+runs one ragged eager extend across these requests. Each request keeps its own
+positions, PAGE table, STATE slot, compression boundaries and Engram history.
+The LM head samples the final scheduled token of each request. Encoder SWA
+bounded replay may stay enabled.
+
+A mixed step makes every DP-attention rank run eagerly for that step. Pure
+steps retain their configured graph policy. Startup measures the workspace of
+real mixed forwards before allocating serving KV. To compare greedy
+generations against serial execution on four Instinct GPUs, run
+`torchrun --nproc_per_node=4 -m tests.attentions.deepseek_v41.validate_runtime --model /path/to/model --mixed --graph --output mixed.json`.
+
 ## Decoder SWA bounded replay
 
 Decoder SWA bounded replay is on by default; `--no-decoder-swa-bounded-replay`

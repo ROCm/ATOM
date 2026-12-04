@@ -849,6 +849,11 @@ def num_tokens(self, value):
 | `atom/config.py` | `Config` — scheduling-related fields (`max_num_seqs`, `max_num_batched_tokens`, `kv_cache_block_size`, `enable_prefix_caching`, `scheduler_delay_factor`), `SpeculativeConfig` |
 | `atom/sampling_params.py` | `SamplingParams` — `temperature`, `max_tokens`, `ignore_eos`, `stop_strings` |
 
+## Mixed prefill and decode on DeepSeek V4.1
+
+DeepSeek V4.1 uses a [native eager mixed extend](deepseek_v41_runtime.md#native-mixed-prefill-and-decode)
+with ordinary decode and full decoder execution.
+
 ## Mixed prefill and decode on DeepSeek V4
 
 `--enable-mixed-prefill-decode` packs a batch as `[prefill | decode]`.
