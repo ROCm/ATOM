@@ -83,7 +83,6 @@ from atom.kv_transfer.offload.dense.connector import DenseOffloadConnector
 from atom.kv_transfer.offload.kv_store.client import CallRefused, KVStoreClient
 from atom.kv_transfer.offload.kv_store.keys import DIGEST_BYTES, chunk_keys
 from atom.kv_transfer.offload.kv_store.pool import (
-    _MIN_WINDOWS_PER_REGION,
     Slot,
     SlotPoolExhausted,
     TransferSlotPool,
@@ -250,11 +249,6 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             raise ValueError(
                 "ATOM_STORE_LOAD_PIPELINE=2 needs copies on the forward stream"
             )
-        # Unpacks one load thread may leave queued while it gets the next
-        # window: its share of the region (`TransferSlotPool.window`) less the
-        # window it acquires, so the threads never wait on each other's slots.
-        share = max(_MIN_WINDOWS_PER_REGION, self.load_workers) // self.load_workers
-        self._unpack_depth = max(0, share - 1) if self._load_pipeline else 0
         # Every load thread's queued unpacks, for `close` to settle.
         self._all_pending_unpacks: list[deque] = []
         if self._sender is not None:  # the serial path keeps `_do_save_req` as is
@@ -543,6 +537,15 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         # saves into padded slots still stage. The fused kernel exists only on
         # the GPU.
         self._in_place = self._codec.has_fused_chunk_major_staging
+        if self._load_pipeline and self._queued_unpack_limit(pool) == 0:
+            logger.warning(
+                "%s: ATOM_STORE_LOAD_PIPELINE=%d with %d load threads: a "
+                "thread's share of the load region holds one window, so its "
+                "windows still wait for each other's unpack",
+                self.LABEL,
+                self._load_pipeline,
+                self.load_workers,
+            )
         self._next_stats_log_at = time.monotonic() + _STATS_LOG_INTERVAL_S
         logger.info(
             "%s worker rank=%d world=%d: namespace=%s %s "
@@ -1001,7 +1004,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 if refusal is not None:
                     failure, detail = "store_distrusted", refusal
                     break
-            settle_ms += self._settle_unpacks(pool, self._unpack_depth)
+            settle_ms += self._settle_unpacks(pool, self._queued_unpack_limit(pool))
             try:
                 slots = pool.acquire("load", len(window))
             except SlotPoolExhausted as exc:
@@ -1211,6 +1214,17 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         done = torch.cuda.Event(blocking=False)
         done.record(stream)
         return done
+
+    def _queued_unpack_limit(self, pool: TransferSlotPool) -> int:
+        """Unpacks one load thread may leave queued while it gets its next
+        window: the windows of its share of the load region's usable slots,
+        less the one it acquires. The threads then never wait on slots they
+        hold themselves or on each other's; 0 when not pipelined."""
+        if not self._load_pipeline:
+            return 0
+        window = pool.window("load", self.load_workers)
+        share = pool.usable("load") // self.load_workers
+        return max(0, share // window - 1)
 
     def _pending_unpacks(self) -> deque:
         """This load thread's queued unpacks: ``(slots, event, owner)``, oldest first."""

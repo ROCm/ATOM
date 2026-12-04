@@ -5059,11 +5059,13 @@ class _FakeDone:
         self.stream.synchronize()
 
 
-def _pipelined_in_place_worker(make_in_place_worker, monkeypatch, mode):
+def _pipelined_in_place_worker(make_in_place_worker, monkeypatch, mode, load_slots=8):
     """An in-place worker with ``ATOM_STORE_LOAD_PIPELINE=mode`` and the
     events its queued unpacks record."""
     monkeypatch.setenv("ATOM_STORE_LOAD_PIPELINE", str(mode))
-    worker, gpu, codec, stream = make_in_place_worker(save_slots=8, load_slots=8)
+    worker, gpu, codec, stream = make_in_place_worker(
+        save_slots=8, load_slots=load_slots
+    )
     events = []
     monkeypatch.setattr(
         worker, "_record_done", lambda stream: _FakeDone(stream, events)
@@ -5082,7 +5084,8 @@ def test_pipelined_load_queues_unpacks_and_settles_their_slots(
     worker, gpu, codec, stream, events = _pipelined_in_place_worker(
         make_in_place_worker, monkeypatch, mode
     )
-    assert worker._unpack_depth == 3  # a quarter of the region per window
+    # A quarter of the region per window: three queued while the fourth is got.
+    assert worker._queued_unpack_limit(worker._pool) == 3
     worker._do_save_req(_save_req(42, 40))
     codec.calls.clear()
     destination = list(range(100, 110))
@@ -5118,6 +5121,40 @@ def test_pipelined_load_queues_unpacks_and_settles_their_slots(
     worker.close()  # settles what is still queued before the pool closes
     assert len(pool_mod._UNSETTLED_ALLOCATIONS) == before
     assert all(not slot.leased for slot in pool._slots["load"])
+
+
+@pytest.mark.parametrize("mode", [1, 2])
+@pytest.mark.parametrize("load_slots", [1, 2, 3])
+def test_pipelined_load_on_a_small_region_never_waits_on_its_own_slots(
+    cluster, make_in_place_worker, monkeypatch, mode, load_slots
+):
+    # A region of fewer than four slots makes one-slot windows; a thread that
+    # queued four of them would wait for a slot it holds itself.
+    worker, _gpu, _codec, _stream, events = _pipelined_in_place_worker(
+        make_in_place_worker, monkeypatch, mode, load_slots=load_slots
+    )
+    worker._do_save_req(_save_req(45, 40))
+    load = _load_req(45, hbm=8, lmc=40, block_ids=list(range(100, 110)))
+    loader = threading.Thread(target=worker._do_load_req, args=(load,), daemon=True)
+    loader.start()
+    loader.join(10)
+    assert not loader.is_alive(), "the load waited on its own queued slots"
+    assert len(events) == 4  # four one-slot windows, each queued
+    assert len(worker._pending_unpacks()) <= load_slots
+    assert worker.get_finished().finished_loading == {load.load_operation}
+
+
+def test_queued_unpack_limit_is_the_threads_share_of_the_region(
+    cluster, make_in_place_worker, monkeypatch
+):
+    worker, *_ = _pipelined_in_place_worker(make_in_place_worker, monkeypatch, 1)
+    pool = worker._pool
+    for threads, limit in ((1, 3), (2, 1), (3, 0), (8, 0)):
+        monkeypatch.setattr(worker, "load_workers", threads)
+        assert worker._queued_unpack_limit(pool) == limit
+    monkeypatch.setattr(worker, "_load_pipeline", 0)
+    monkeypatch.setattr(worker, "load_workers", 1)
+    assert worker._queued_unpack_limit(pool) == 0
 
 
 @pytest.mark.parametrize("mode", [1, 2])
