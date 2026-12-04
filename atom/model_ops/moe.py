@@ -2758,8 +2758,10 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         """Activation x weight format of the MegaMoEV2 instances: a8w4 (MXFP8
         activations) unless ``ATOM_MEGA_MOE_QUANT`` picks a8w4 or a4w4. The
         MXFP4 expert weights and their layout are the same for both; only the
-        activations MegaMoE quantizes in its dispatch change. Every rank reads
-        the same environment, so every rank builds the same instances."""
+        activations MegaMoE quantizes in its dispatch change. Each process reads
+        its own environment, so the variable must be set the same on every
+        rank/node: EP ranks built with different formats cannot exchange
+        tokens."""
         quant = envs.ATOM_MEGA_MOE_QUANT
         if quant == "auto":
             return "a8w4"
@@ -2889,26 +2891,10 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         return views
 
 
-@cache
-def _warn_mega_quant_ignored_under_sp(quant: str) -> None:
-    """SP MegaMoE never reads ``ATOM_MEGA_MOE_QUANT``: only the non-SP
-    MegaMoE method builds its instances from it. Warn once per value rather
-    than refuse, so an SP deployment that already sets it keeps starting."""
-    if quant != "auto":
-        logger.warning(
-            "ATOM_MEGA_MOE_QUANT=%s is ignored under Ulysses SP (-sp > 1): "
-            "SP MegaMoE chooses its own activation format; the variable "
-            "applies to the non-SP --moe-backend mega path only.",
-            quant,
-        )
-
-
 def _mxfp4_moe_method_cls() -> type[Mxfp4MoEMethod]:
-    if get_current_atom_config().moe_backend == "mega":
-        if not sp_is_enabled():
-            return MegaMxfp4MoEMethod
-        # Under SP, `mega` runs SP MegaMoE over the native weights instead.
-        _warn_mega_quant_ignored_under_sp(envs.ATOM_MEGA_MOE_QUANT)
+    # Under SP, `mega` runs SP MegaMoE over the native weights instead.
+    if get_current_atom_config().moe_backend == "mega" and not sp_is_enabled():
+        return MegaMxfp4MoEMethod
     return Mxfp4MoEMethod
 
 
