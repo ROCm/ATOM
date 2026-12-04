@@ -357,7 +357,10 @@ class _World:
         if self.peers_eager is None:
             return tuple(values)
         eager, graphs = values
-        return (max(eager, int(self.peers_eager)), max(graphs, int(not self.peers_eager)))
+        return (
+            max(eager, int(self.peers_eager)),
+            max(graphs, int(not self.peers_eager)),
+        )
 
 
 def _runner(
@@ -396,9 +399,12 @@ def _runner(
         released=0,
         groups_seen=[],
     )
+
     def release_cudagraphs(r):
         r.released += 1
-        r._graphs_released_for_sleep = True  # the sleep path's marker, as main's sets it
+        r._graphs_released_for_sleep = (
+            True  # the sleep path's marker, as main's sets it
+        )
 
     release = SimpleNamespace(release_cudagraphs=release_cudagraphs)
     monkeypatch.setitem(sys.modules, "atom.rollout.memory_manager", release)
@@ -510,7 +516,9 @@ def test_ranks_that_disagree_on_having_graphs_all_refuse_an_eager_one_too(
 
         assert report["status"] == "refused" and "eager and others" in report["error"]
         assert runner.captures == 0 and runner.released == 0
-        assert world.agree == [False], "an eager rank takes part: its peers vote with it"
+        assert world.agree == [
+            False
+        ], "an eager rank takes part: its peers vote with it"
 
 
 def test_ranks_that_all_run_eager_record_nothing_and_say_so(model_runner, monkeypatch):
@@ -562,7 +570,10 @@ def test_host_code_that_raises_before_the_first_vote_is_told_at_that_vote(
     report = model_runner.ModelRunner.recapture_graphs(runner)
 
     assert report["status"] == "failed" and "sizes" in report["error"]
-    assert world.agree == [True, False], "the preflight, then the first vote its peers call"
+    assert world.agree == [
+        True,
+        False,
+    ], "the preflight, then the first vote its peers call"
 
     voted = _World()
     runner = _runner(model_runner, monkeypatch, world=voted)
@@ -735,15 +746,19 @@ def _held_owner(sched, first_token=7):
 def test_a_held_request_that_owns_kv_gives_it_back_and_recomputes_after_the_drain():
     sched = _idle()
     owner = _held_owner(sched)
-    free_before = sched.block_manager.kv.num_free if hasattr(
-        sched.block_manager.kv, "num_free"
-    ) else None
+    free_before = (
+        sched.block_manager.kv.num_free
+        if hasattr(sched.block_manager.kv, "num_free")
+        else None
+    )
     assert sched.is_finished(), "a drained engine: the request is held"
 
     assert sched.release_held_kv() == 1
 
     assert not owner.block_table and owner.num_cached_tokens == 0
-    assert list(sched.waiting) == [owner], "still queued, to be admitted after the drain"
+    assert list(sched.waiting) == [
+        owner
+    ], "still queued, to be admitted after the drain"
     assert owner.status == SequenceStatus.WAITING
     assert sched.is_finished(), "and still held"
     if free_before is not None:

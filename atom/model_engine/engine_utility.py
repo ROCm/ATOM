@@ -1053,7 +1053,9 @@ class EngineUtilityHandler:
                 "recapture_graphs", payload, timeout=capture_timeout
             )
         except Exception as exc:  # noqa: BLE001 - reported in the result
-            replies = [RpcResult(payload.request_id, 0, error=repr(exc), unanswered=True)]
+            replies = [
+                RpcResult(payload.request_id, 0, error=repr(exc), unanswered=True)
+            ]
         # A rank that gave no answer is stuck, or gone: wedged, whatever it was doing. One
         # that answered with an error failed.
         values = [r.value for r in replies if r.ok]

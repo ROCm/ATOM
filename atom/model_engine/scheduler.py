@@ -5305,7 +5305,9 @@ class Scheduler:
             )
         for seq in owners:
             self.waiting.remove(seq)
-            reclaimed = self.preempt(seq)  # frees its blocks; it recomputes when admitted
+            reclaimed = self.preempt(
+                seq
+            )  # frees its blocks; it recomputes when admitted
             assert reclaimed, "the selected waiting KV owner became pinned"
             self._uncount_inflight_load(seq)
             self._early_load.note_gone(seq.id)

@@ -4544,7 +4544,8 @@ class ModelRunner:
         dropped = False
         try:
             eager, graphs = group_max_each(
-                (int(self.enforce_eager), int(not self.enforce_eager)), self.capture_group
+                (int(self.enforce_eager), int(not self.enforce_eager)),
+                self.capture_group,
             )
             if not graphs:  # every rank runs eager: nothing to record
                 return {
