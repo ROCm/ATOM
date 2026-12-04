@@ -382,7 +382,7 @@ mod tests {
         // Both algorithms, either seed, hash blocks smaller than a block, lookahead tokens
         // and a prompt on either side of where they are there, the ids on either side of
         // each width an id is written in, and the largest hash block.
-        assert_eq!(checked(VECTORS), 35);
+        assert_eq!(checked(VECTORS), 37);
         // A block is hashed once its lookahead tokens are there
         // (vLLM's kv_cache_utils.py, `get_request_block_hasher`): 36 tokens are one token
         // short of the second 16-token block's five, 37 have them.
