@@ -991,7 +991,7 @@ impl IngressRouting {
         if let Some(messages) = sent.get_mut("messages").filter(|_| routed.is_some()) {
             digest_sent_media(messages);
         }
-        render_chat(chat, Some(&sent), &*entry.tokenizer, Some(controls))
+        render_chat(chat, Some(&sent), &*entry.tokenizer, Some(controls), None)
             .map(|(prompt, _)| prompt)
             .map_err(IngressError::invalid)
     }

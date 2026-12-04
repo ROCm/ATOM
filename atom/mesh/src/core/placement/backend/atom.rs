@@ -113,6 +113,20 @@ pub fn parse_atom_prefill_info(
     Ok((tp, chunked.cloned()))
 }
 
+/// What a pair's legs carry beside the request, written into HTTP's bodies and gRPC's
+/// requests alike: P's kv_transfer_params, and D's where D runs beside P (chunked). In
+/// a relay, D's come from P's answer (`AtomAdapter::enrich_decode_kv`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AtomPairPlan {
+    pub prefill_kv: Value,
+    pub decode_kv: Option<Value>,
+}
+
+impl AtomPairPlan {
+    /// P runs one token; D decodes from its KV.
+    pub const PREFILL_MAX_TOKENS: i64 = 1;
+}
+
 #[derive(Debug)]
 pub struct AtomAdapter {
     pub prefill_info: Arc<AtomPrefillInfo>,
@@ -177,6 +191,42 @@ impl AtomAdapter {
         body.get("prompt")
             .and_then(Value::as_array)
             .is_none_or(|items| items.iter().all(Value::is_number))
+    }
+
+    /// The plan of the pair `ctx` for a request that is one sequence without media
+    /// (`chunkable`), with early handoff where the relay offers it (HTTP's).
+    pub fn plan_pair(
+        &self,
+        ctx: &PairCtx,
+        chunkable: bool,
+        early_handoff: bool,
+    ) -> Result<AtomPairPlan, AdapterError> {
+        let pair = downcast(ctx)?;
+        let chunked = self.prefill_info.chunked_transfer.get(&pair.prefill_url);
+        let mut prefill_kv = json!({"do_remote_decode": true, "do_remote_prefill": false});
+        let Some(template) = chunked.filter(|_| chunkable) else {
+            if early_handoff {
+                // P may answer with the handoff right after DP dispatch; the
+                // relay then holds P's load until P reports the prefill's end.
+                prefill_kv["early_handoff"] = json!(true);
+            }
+            return Ok(AtomPairPlan {
+                prefill_kv,
+                decode_kv: None,
+            });
+        };
+        prefill_kv["chunked_transfer"] = json!(true);
+        prefill_kv["transfer_id"] = json!(pair.transfer_id);
+        let mut decode_kv = template.clone();
+        decode_kv["chunked_transfer"] = json!(true);
+        decode_kv["do_remote_prefill"] = json!(true);
+        decode_kv["do_remote_decode"] = json!(false);
+        decode_kv["transfer_id"] = json!(pair.transfer_id);
+        self.enrich_decode_kv(&mut decode_kv, ctx)?;
+        Ok(AtomPairPlan {
+            prefill_kv,
+            decode_kv: Some(decode_kv),
+        })
     }
 
     /// Fill in fields the prefill response omits but decode's ReqMeta needs:
@@ -275,32 +325,16 @@ impl BackendAdapter for AtomAdapter {
 
     fn inject_prefill_fields(&self, body: &mut Value, ctx: &PairCtx) -> Result<(), AdapterError> {
         let pair = downcast(ctx)?;
-        let chunked = Self::can_chunk_request(body, pair.carries_media)
-            && self
-                .prefill_info
-                .chunked_transfer
-                .contains_key(&pair.prefill_url);
+        let chunkable = Self::can_chunk_request(body, pair.carries_media);
         let early_handoff = self.early_handoff(body, pair);
+        let plan = self.plan_pair(ctx, chunkable, early_handoff)?;
         let obj = body.as_object_mut().ok_or(AdapterError::BodyNotObject)?;
-        obj.insert(
-            "kv_transfer_params".to_string(),
-            json!({
-                "do_remote_decode": true,
-                "do_remote_prefill": false,
-            }),
-        );
-        if chunked {
-            obj["kv_transfer_params"]["chunked_transfer"] = json!(true);
-            obj["kv_transfer_params"]["transfer_id"] = json!(pair.transfer_id);
-        } else if early_handoff {
-            // P may answer with the handoff right after DP dispatch; the
-            // relay then holds P's load until P reports the prefill's end.
-            obj["kv_transfer_params"]["early_handoff"] = json!(true);
-        }
+        obj.insert("kv_transfer_params".to_string(), plan.prefill_kv);
         obj.insert("stream".to_string(), Value::Bool(false));
-        obj.insert("max_tokens".to_string(), json!(1));
+        let max_tokens = json!(AtomPairPlan::PREFILL_MAX_TOKENS);
+        obj.insert("max_tokens".to_string(), max_tokens.clone());
         if obj.contains_key("max_completion_tokens") {
-            obj.insert("max_completion_tokens".to_string(), json!(1));
+            obj.insert("max_completion_tokens".to_string(), max_tokens);
         }
         obj.remove("stream_options");
         // Request prompt IDs for decode reuse; older servers may omit them.
@@ -316,16 +350,8 @@ impl BackendAdapter for AtomAdapter {
         body.as_object_mut()
             .ok_or(AdapterError::BodyNotObject)?
             .remove(EC_TRANSFER_PARAMS);
-        if !Self::can_chunk_request(body, pair.carries_media) {
-            return Ok(());
-        }
-        if let Some(template) = self.prefill_info.chunked_transfer.get(&pair.prefill_url) {
-            let mut kv = template.clone();
-            kv["chunked_transfer"] = json!(true);
-            kv["do_remote_prefill"] = json!(true);
-            kv["do_remote_decode"] = json!(false);
-            kv["transfer_id"] = json!(pair.transfer_id);
-            self.enrich_decode_kv(&mut kv, ctx)?;
+        let chunkable = Self::can_chunk_request(body, pair.carries_media);
+        if let Some(kv) = self.plan_pair(ctx, chunkable, false)?.decode_kv {
             body.as_object_mut()
                 .ok_or(AdapterError::BodyNotObject)?
                 .insert("kv_transfer_params".to_string(), kv);

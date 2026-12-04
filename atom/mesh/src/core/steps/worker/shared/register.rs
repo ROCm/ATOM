@@ -5,11 +5,13 @@ use std::{collections::HashSet, sync::Arc};
 use async_trait::async_trait;
 use tracing::debug;
 use wfaas::{
-    StepExecutor, StepResult, WorkflowContext, WorkflowData, WorkflowError, WorkflowResult,
+    StepExecutor, StepId, StepResult, WorkflowContext, WorkflowData, WorkflowError, WorkflowResult,
 };
 
 use crate::{
-    core::steps::workflow_data::WorkerRegistrationData, observability::metrics::MeshMetrics,
+    app_context::AppContext,
+    core::{steps::workflow_data::WorkerRegistrationData, worker_registry::WorkerId, Worker},
+    observability::metrics::MeshMetrics,
 };
 
 /// Unified step to register workers in the registry.
@@ -33,18 +35,12 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
             .get_actual_workers()
             .ok_or_else(|| WorkflowError::ContextValueNotFound("workers".to_string()))?;
 
-        let mut worker_ids = Vec::with_capacity(workers.len());
-
-        for worker in workers.iter() {
-            let worker_id = app_context.worker_registry.register(Arc::clone(worker));
-            debug!(
-                "Registered worker {} (model: {}) with ID {:?}",
-                worker.url(),
-                worker.model_id(),
-                worker_id
-            );
-            worker_ids.push(worker_id);
-        }
+        let worker_ids = register_workers(&app_context, workers).map_err(|message| {
+            WorkflowError::StepFailed {
+                step_id: StepId::new("register_workers"),
+                message,
+            }
+        })?;
 
         // Collect unique worker configurations to avoid redundant metric updates
         let unique_configs: HashSet<_> = workers
@@ -98,4 +94,28 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
     fn is_retryable(&self, _error: &WorkflowError) -> bool {
         false
     }
+}
+
+/// Registers one instance's `workers` once their model admits each one's rendering, under
+/// the renderings' lock: of two workers starting together, one sets it and the other is
+/// compared.
+fn register_workers(
+    app_context: &AppContext,
+    workers: &[Arc<dyn Worker>],
+) -> Result<Vec<WorkerId>, String> {
+    let mut renderings = app_context.model_renderings.lock();
+    for worker in workers {
+        renderings.admit(app_context, worker.as_ref())?;
+    }
+    let register = |worker: &Arc<dyn Worker>| {
+        let worker_id = app_context.worker_registry.register(Arc::clone(worker));
+        debug!(
+            "Registered worker {} (model: {}) with ID {:?}",
+            worker.url(),
+            worker.model_id(),
+            worker_id
+        );
+        worker_id
+    };
+    Ok(workers.iter().map(register).collect())
 }
