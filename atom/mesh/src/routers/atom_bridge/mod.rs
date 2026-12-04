@@ -19,7 +19,7 @@
 pub(crate) mod events;
 pub mod py_bridge;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use async_trait::async_trait;
 use axum::{
@@ -29,6 +29,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use metrics_exporter_prometheus::PrometheusHandle;
 use pyo3::prelude::*;
 use serde_json::{json, Map, Value};
 
@@ -62,7 +63,11 @@ use crate::{
             pipeline::{AtomOutput, Pipeline},
         },
         ingress::InferenceEnvelope,
-        prepare::{generation_payload::GenerationPayload, inference::ParsedInference},
+        prepare::{
+            chat_render::{apply_template_controls, ReasoningToggle},
+            generation_payload::GenerationPayload,
+            inference::ParsedInference,
+        },
         RouterTrait,
     },
 };
@@ -85,6 +90,11 @@ pub struct AtomBridgeRuntime {
     /// Tokens per block of the prompt hash chain submitted with each prompt
     /// (`TokenBridge.prompt_hash_block_size`); 0, none.
     pub(crate) prompt_hash_block_size: usize,
+    /// The `Content-Type` of the engine's `/metrics` (`TokenBridge.metrics`).
+    pub(crate) metrics_content_type: String,
+    /// The kwarg that switches a Jinja template's reasoning
+    /// (`TokenBridge.reasoning_toggle`), if it has one.
+    pub(crate) reasoning_toggle: Option<ReasoningToggle>,
 }
 
 impl AtomBridgeRuntime {
@@ -105,6 +115,22 @@ impl AtomBridgeRuntime {
         let prompt_hash_block_size = bridge
             .getattr("prompt_hash_block_size")?
             .extract::<usize>()?;
+        let metrics_content_type = bridge
+            .getattr("metrics_content_type")?
+            .extract::<String>()?;
+        let reasoning_toggle = bridge
+            .getattr("reasoning_toggle")?
+            .extract::<Option<String>>()?
+            .map(|raw| {
+                serde_json::from_str::<(String, Value, Value)>(&raw)
+                    .map(|(name, off, on)| ReasoningToggle { name, off, on })
+                    .map_err(|e| {
+                        pyo3::exceptions::PyValueError::new_err(format!(
+                            "reasoning_toggle must be JSON [name, off, on]: {e}"
+                        ))
+                    })
+            })
+            .transpose()?;
         let default_chat_template_kwargs = match default_chat_template_kwargs {
             None | Some("") => Map::new(),
             Some(raw) => serde_json::from_str(raw).map_err(|e| {
@@ -121,6 +147,8 @@ impl AtomBridgeRuntime {
             checks_tool_call_grammar,
             end_token_ids,
             prompt_hash_block_size,
+            metrics_content_type,
+            reasoning_toggle,
         })
     }
 
@@ -141,6 +169,97 @@ impl AtomBridgeRuntime {
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
         serde_json::from_str(&info).map_err(|e| e.to_string())
+    }
+
+    /// `TokenBridge.<method>()`, which answers a bool, off the async workers.
+    async fn call_bool(&self, method: &'static str) -> PyResult<bool> {
+        let bridge = Arc::clone(&self.bridge);
+        tokio::task::spawn_blocking(move || {
+            Python::attach(|py| bridge.bind(py).call_method0(method)?.extract::<bool>())
+        })
+        .await
+        .unwrap_or_else(|e| Err(pyo3::exceptions::PyRuntimeError::new_err(e.to_string())))
+    }
+}
+
+/// `GET /metrics`: the OpenAI server's series (`TokenBridge.metrics`), then
+/// the router's own (`router`), which this port served before and which
+/// the Prometheus port still serves alone.
+pub(crate) async fn metrics(
+    runtime: &AtomBridgeRuntime,
+    router: Option<&PrometheusHandle>,
+) -> Response {
+    let bridge = Arc::clone(&runtime.bridge);
+    let engine = tokio::task::spawn_blocking(move || {
+        Python::attach(|py| {
+            let text = bridge.bind(py).call_method0("metrics")?;
+            Ok::<_, PyErr>(text.extract::<std::borrow::Cow<[u8]>>()?.into_owned())
+        })
+    })
+    .await;
+    let mut body = match engine {
+        Ok(Ok(body)) => body,
+        Ok(Err(e)) => return (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+        Err(e) => return (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+    };
+    if let Some(router) = router {
+        body.extend_from_slice(router.render().as_bytes());
+    }
+    (
+        [(header::CONTENT_TYPE, runtime.metrics_content_type.clone())],
+        body,
+    )
+        .into_response()
+}
+
+/// One of the OpenAI server's routes that read the engine (`/start_profile`,
+/// `/stop_profile`, `/debug/mtp_stats`, `/debug/cache_stats`), answered by
+/// `TokenBridge.engine_route` with the status and JSON body it answers.
+pub(crate) async fn engine_route(runtime: &AtomBridgeRuntime, path: String) -> Response {
+    let bridge = Arc::clone(&runtime.bridge);
+    let answer = tokio::task::spawn_blocking(move || {
+        Python::attach(|py| {
+            bridge
+                .bind(py)
+                .call_method1("engine_route", (path,))?
+                .extract::<(u16, String)>()
+        })
+    })
+    .await;
+    match answer {
+        Ok(Ok((status, body))) => (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            [(header::CONTENT_TYPE, "application/json")],
+            body,
+        )
+            .into_response(),
+        Ok(Err(e)) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+    }
+}
+
+/// `GET /health` and `/readiness`, as the OpenAI server answers `/health`:
+/// ready once the router can prepare a request (the served model's
+/// tokenizer is loaded) and every engine worker is up
+/// (`CoreManager.is_healthy`); 503 with the reason otherwise.
+pub(crate) async fn health(runtime: &AtomBridgeRuntime, context: &AppContext) -> Response {
+    let unavailable = |detail: &str| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "detail": detail })),
+        )
+            .into_response()
+    };
+    if !context
+        .tokenizer_registry
+        .contains(&runtime.served_model_name)
+    {
+        return unavailable("Tokenizer is not loaded yet");
+    }
+    match runtime.call_bool("is_healthy").await {
+        Ok(true) => Json(json!({ "status": "ok" })).into_response(),
+        Ok(false) => unavailable("Engine workers unavailable"),
+        Err(e) => unavailable(&e.to_string()),
     }
 }
 
@@ -186,6 +305,17 @@ pub(crate) fn sent_prompt_token_ids() -> Option<Arc<Vec<u32>>> {
         .flatten()
 }
 
+/// The chat fields ATOM's server hands a Jinja template besides its
+/// `chat_template_kwargs` (`apply_template_controls`), as they appear in a
+/// JSON body: a chat naming one is read as sent.
+const TEMPLATE_CONTROL_KEYS: [&[u8]; 3] =
+    [b"\"thinking\"", b"\"reasoning_effort\"", b"\"tool_choice\""];
+
+fn names_any(body: &[u8], keys: &[&[u8]]) -> bool {
+    keys.iter()
+        .any(|key| memchr::memmem::find(body, key).is_some())
+}
+
 tokio::task_local! {
     /// What a request carries besides its typed body, for the dispatcher.
     /// Set around each request's pipeline, which dispatches on the same task.
@@ -224,6 +354,9 @@ pub(crate) struct RequestExtras {
     pub prompt_token_ids: Option<Arc<Vec<u32>>>,
     /// What the response carries back besides its render.
     pub returned: Option<Arc<Returned>>,
+    /// When the router took the request: its time to first token runs from
+    /// here, as the OpenAI server's runs from its arrival.
+    pub arrived_at: Option<Instant>,
 }
 
 /// The session headers, in the OpenAI server's order of preference.
@@ -297,11 +430,7 @@ impl RequestExtras {
             extras.data_parallel_rank = body.data_parallel_rank.map(i64::from);
         }
         let keeps_chat_body = keeps_chat_body && matches!(request.parsed, ParsedInference::Chat(_));
-        if !keeps_chat_body
-            && !RAW_KEYS
-                .iter()
-                .any(|key| memchr::memmem::find(&request.body, key).is_some())
-        {
+        if !keeps_chat_body && !names_any(&request.body, &RAW_KEYS) {
             return Ok(extras);
         }
         let raw = serde_json::from_slice::<Map<String, Value>>(&request.body)
@@ -578,15 +707,6 @@ impl AtomBridgeRouter {
     fn keeps_chat_body(&self) -> bool {
         self.renders_with_encoder() || self.runtime.checks_tool_call_grammar
     }
-
-    async fn call_bridge(&self, method: &'static str) -> PyResult<bool> {
-        let bridge = Arc::clone(&self.runtime.bridge);
-        tokio::task::spawn_blocking(move || {
-            Python::attach(|py| bridge.bind(py).call_method0(method)?.extract::<bool>())
-        })
-        .await
-        .unwrap_or_else(|e| Err(pyo3::exceptions::PyRuntimeError::new_err(e.to_string())))
-    }
 }
 
 /// Constrained output is the OpenAI server's to serve for now: the shared
@@ -645,7 +765,7 @@ impl RouterTrait for AtomBridgeRouter {
 
     async fn shutdown(&self) {
         self.runtime.registry.fail_all("server is shutting down");
-        if let Err(e) = self.call_bridge("close").await {
+        if let Err(e) = self.runtime.call_bool("close").await {
             tracing::warn!(error = %e, "TokenBridge.close failed");
         }
     }
@@ -656,8 +776,14 @@ impl RouterTrait for AtomBridgeRouter {
         request: InferenceEnvelope,
         _app: &Arc<AppContext>,
     ) -> Response {
-        let extras = match RequestExtras::read(&request, self.keeps_chat_body()) {
-            Ok(extras) => extras,
+        let arrived_at = Instant::now();
+        let keeps_chat_body = self.keeps_chat_body()
+            || (!self.renders_with_encoder() && names_any(&request.body, &TEMPLATE_CONTROL_KEYS));
+        let extras = match RequestExtras::read(&request, keeps_chat_body) {
+            Ok(extras) => RequestExtras {
+                arrived_at: Some(arrived_at),
+                ..extras
+            },
             Err(response) => return response,
         };
         let returned = extras.returned.clone();
@@ -692,7 +818,7 @@ impl RouterTrait for AtomBridgeRouter {
     }
 
     async fn health_generate(&self, _req: Request<Body>) -> Response {
-        match self.call_bridge("is_healthy").await {
+        match self.runtime.call_bool("is_healthy").await {
             Ok(true) => (StatusCode::OK, "OK").into_response(),
             Ok(false) => (StatusCode::SERVICE_UNAVAILABLE, "engine unhealthy").into_response(),
             Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
@@ -759,9 +885,15 @@ impl RouterTrait for AtomBridgeRouter {
         let mut extras = RequestExtras::current();
         // The chat as the client sent it, tool_choice included (K3's template
         // reads it), before the rewrite below. A chat reaching here without
-        // its body (not through `route_inference`) is read from the typed one.
+        // its body (not through `route_inference`) is read from the typed one
+        // where it names `reasoning_effort`. Not for its `tool_choice`: the
+        // parse's `normalize()` writes one into every chat with tools, which
+        // `_chat_completions` would not hand the template, and a chat whose
+        // client sent one kept its body in `route_inference`.
+        let names_template_controls =
+            !self.renders_with_encoder() && body.reasoning_effort.is_some();
         let chat_body = extras.chat_body.take().or_else(|| {
-            if !self.keeps_chat_body() {
+            if !self.keeps_chat_body() && !names_template_controls {
                 return None;
             }
             let typed = serde_json::to_value(&body).ok()?;
@@ -773,6 +905,22 @@ impl RouterTrait for AtomBridgeRouter {
             extras.chat_json = chat_body
                 .as_deref()
                 .map(|chat| Value::Object(chat.clone()).to_string());
+        }
+        if !self.renders_with_encoder() {
+            // The template takes `thinking` / `reasoning_effort` as ATOM's
+            // server hands them over (`thinking_effort`, under its switch),
+            // not the request's `reasoning_effort` as it is.
+            if let Some(sent) = chat_body.as_deref() {
+                let kwargs = body
+                    .chat_template_kwargs
+                    .get_or_insert_with(Default::default);
+                if let Err(e) =
+                    apply_template_controls(kwargs, sent, self.runtime.reasoning_toggle.as_ref())
+                {
+                    return error::bad_request("invalid_request", e);
+                }
+            }
+            body.reasoning_effort = None;
         }
         let sent = chat_body.filter(|_| self.renders_with_encoder());
         extras.tool_choice_required = matches!(
@@ -890,6 +1038,103 @@ mod tests {
         .await
         .unwrap();
         RequestExtras::read(&request, false).map_err(|r| r.status().as_u16())
+    }
+
+    /// A `TokenBridge` as Rust reads it, its engine routes answering as a
+    /// failing engine would.
+    const FAKE_BRIDGE: &std::ffi::CStr = c"
+class Bridge:
+    checks_tool_call_grammar = False
+    end_token_ids = []
+    prompt_hash_block_size = 0
+    metrics_content_type = 'text/plain; version=0.0.4; charset=utf-8'
+    reasoning_toggle = '[\"enable_thinking\", false, true]'
+    healthy = True
+
+    def is_healthy(self):
+        return self.healthy
+
+    def metrics(self):
+        return b'atom:requests_running 1.0\\n'
+
+    def engine_route(self, path):
+        return 500, '{\"detail\": \"Failed to get cache statistics: ' + path + '\"}'
+";
+
+    /// What the router answers for the engine: `/health` (ready only once
+    /// the tokenizer is loaded), `/metrics` (the engine's series, then the
+    /// router's) and an engine route's status and body, all as Python's.
+    #[tokio::test]
+    async fn the_engines_routes_answer_as_the_openai_server() {
+        let (_pool, app) = app().await;
+        let runtime = Python::attach(|py| {
+            let module = PyModule::from_code(py, FAKE_BRIDGE, c"fake_bridge.py", c"fake_bridge")?;
+            let bridge = module.getattr("Bridge")?.call0()?;
+            bridge.setattr("sink", Py::new(py, py_bridge::StepSink::new())?)?;
+            AtomBridgeRuntime::from_bridge(bridge, "m".into(), None)
+        })
+        .unwrap();
+        assert_eq!(
+            runtime.reasoning_toggle,
+            Some(ReasoningToggle::new(
+                "enable_thinking",
+                json!(false),
+                json!(true)
+            ))
+        );
+        let answer = |response: Response| async move {
+            let status = response.status().as_u16();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        };
+
+        let not_loaded = answer(health(&runtime, &app).await).await;
+        assert_eq!(
+            not_loaded,
+            (503, r#"{"detail":"Tokenizer is not loaded yet"}"#.into())
+        );
+        app.tokenizer_registry
+            .load("id", "m", "src", || async {
+                Ok(Arc::new(crate::tokenizer::MockTokenizer::new())
+                    as Arc<dyn crate::tokenizer::traits::Tokenizer>)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            answer(health(&runtime, &app).await).await,
+            (200, r#"{"status":"ok"}"#.into())
+        );
+        Python::attach(|py| runtime.bridge.bind(py).setattr("healthy", false)).unwrap();
+        let unhealthy = answer(health(&runtime, &app).await).await;
+        assert_eq!(
+            unhealthy,
+            (503, r#"{"detail":"Engine workers unavailable"}"#.into())
+        );
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        ::metrics::with_local_recorder(&recorder, || {
+            ::metrics::counter!("mesh_route_branch_total").increment(2);
+        });
+        let response = metrics(&runtime, Some(&recorder.handle())).await;
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/plain; version=0.0.4; charset=utf-8"
+        );
+        let (status, body) = answer(response).await;
+        assert_eq!(status, 200);
+        assert!(body.starts_with("atom:requests_running 1.0\n"), "{body}");
+        assert!(body.contains("mesh_route_branch_total 2"), "{body}");
+
+        let failed = answer(engine_route(&runtime, "/debug/cache_stats".into()).await).await;
+        assert_eq!(
+            failed,
+            (
+                500,
+                r#"{"detail": "Failed to get cache statistics: /debug/cache_stats"}"#.into()
+            )
+        );
     }
 
     #[tokio::test]

@@ -34,12 +34,16 @@ import array
 import json
 import logging
 import threading
+import time
 from collections.abc import Sequence
 from typing import Any
 
 from atom import SamplingParams, structured_output
 from atom.entrypoints.openai.api_server import (
     _coerce_n,
+    _metrics_exporter,
+    _request_metrics,
+    _stream_metrics,
     _validate_context_length,
     _validate_pool_capacity,
 )
@@ -47,6 +51,7 @@ from atom.entrypoints.openai.chat_encoders import (
     chat_template_source,
     load_custom_message_encoder,
     render_probe_prompt,
+    resolve_reasoning_toggle,
 )
 from atom.entrypoints.openai.model_capabilities import deployment_metadata
 from atom.entrypoints.openai.pd_handoff import (
@@ -65,6 +70,7 @@ from atom.entrypoints.openai.protocol import (
 from atom.entrypoints.openai.reasoning import template_opens_reasoning_implicitly
 from atom.entrypoints.openai.reasoning_dialects import resolve_dialect
 from atom.entrypoints.openai.serving_chat import normalize_chat_tools, request_tools
+from atom.entrypoints.openai.streaming_dispatch import StreamDeliveryTiming
 from atom.entrypoints.openai.tool_parser.registry import (
     required_call_channel,
     resolve_tool_call_parser,
@@ -89,8 +95,9 @@ EARLY_HANDOFF_REFUSAL = (
 class ChatFormat:
     """What admission needs to know of the model's chats, read at startup as
     the OpenAI server reads it: its message encoder (the output cap
-    `deployment_metadata` takes), its tool-call format, and the reasoning
-    opener a prompt can end on. Rust renders the chats themselves."""
+    `deployment_metadata` takes), its tool-call format, the reasoning
+    opener a prompt can end on, and the template's reasoning switch. Rust
+    renders the chats themselves."""
 
     def __init__(
         self, tokenizer: Any, model: str, tool_call_parser: str | None = None
@@ -101,6 +108,11 @@ class ChatFormat:
             tool_call_parser, tokenizer, self.encoder, model=model
         )
         self.checks_tool_call_grammar = self.holds_tool_calls(self.tool_parser_cls)
+        # The kwarg that switches a Jinja template's reasoning
+        # (`resolve_reasoning_toggle`); Rust knows each encoder's own.
+        self.reasoning_toggle = (
+            None if self.encoder is not None else resolve_reasoning_toggle(tokenizer)
+        )
         if not self.checks_tool_call_grammar:
             return
         source = chat_template_source(tokenizer, self.encoder)
@@ -176,6 +188,11 @@ class TokenBridge:
         self._format = ChatFormat(tokenizer, model, tool_call_parser)
         # Read by Rust: hand `submit_batch` a chat's body to check its tool calls.
         self.checks_tool_call_grammar = self._format.checks_tool_call_grammar
+        # Read by Rust: `thinking` / `reasoning_effort` go to a Jinja template
+        # under this kwarg, as `_chat_completions` passes them; JSON
+        # `[name, off, on]`, or None where the template has no switch.
+        toggle = self._format.reasoning_toggle
+        self.reasoning_toggle = json.dumps(list(toggle)) if toggle else None
         # What `tool_choice: "required"` holds a chat's output to: the
         # tool-call channel of the model's format, where it defines one (K3's).
         self._required_channel = required_call_channel(
@@ -197,6 +214,8 @@ class TokenBridge:
         self._output_limit = deployment_metadata(config, self._format.encoder).get(
             "max_output_tokens"
         )
+        # Read by Rust: the `Content-Type` of `metrics`.
+        self.metrics_content_type = _metrics_exporter.content_type
         self._lock = threading.Lock()
         # CoreManager has one request thread (the OpenAI server's event loop):
         # its DP and prefix routers are not written for concurrent
@@ -239,11 +258,15 @@ class TokenBridge:
         A ``ValueError`` is the request's fault and reaches the client as 400;
         anything else is the server's.
         """
+        # Rust reads each request's `seconds_since_arrival` as it builds the
+        # batch, just before this call: its arrival is counted back from
+        # here, not from its own turn after the requests ahead of it.
+        called_at = time.perf_counter()
         results: list[int | Exception] = []
         admitted = []  # (index in results, key, the request's sequences)
         for key, token_ids, params, block_hashes in requests:
             try:
-                seqs = self._admit(key, token_ids, params, block_hashes)
+                seqs = self._admit(key, token_ids, params, block_hashes, called_at)
             except Exception as exc:  # noqa: BLE001 - goes to its own client
                 results.append(exc)
                 continue
@@ -288,6 +311,52 @@ class TokenBridge:
     def is_healthy(self) -> bool:
         return bool(self.engine.core_mgr.is_healthy())
 
+    def metrics(self) -> bytes:
+        """``GET /metrics``: the OpenAI server's series (`AtomMetricsExporter`,
+        `RequestMetrics`, `StreamMetrics`, the same instruments), the engine's
+        snapshot taken as the scrape comes rather than on a timer."""
+        try:
+            _metrics_exporter.update(self.engine.get_metrics_statistics())
+        except Exception:
+            _metrics_exporter.record_refresh_error()
+            logger.warning("Failed to refresh Prometheus metrics", exc_info=True)
+        return _metrics_exporter.render()
+
+    def engine_route(self, path: str) -> tuple[int, str]:
+        """One of the OpenAI server's routes that read the engine
+        (`/start_profile`, `/stop_profile`, `/debug/mtp_stats`,
+        `/debug/cache_stats`), answered as it answers it: the status and the
+        JSON body, a failure a 500 with its `detail`."""
+        answer, failure = {
+            "/start_profile": (self._start_profile, "Failed to start profiling"),
+            "/stop_profile": (self._stop_profile, "Failed to stop profiling"),
+            "/debug/mtp_stats": (
+                self.engine.get_mtp_statistics,
+                "Failed to get MTP statistics",
+            ),
+            "/debug/cache_stats": (
+                self.engine.get_cache_statistics,
+                "Failed to get cache statistics",
+            ),
+        }[path]
+        try:
+            return 200, json.dumps(answer())
+        except Exception as exc:
+            logger.exception(failure)
+            return 500, json.dumps({"detail": f"{failure}: {exc!s}"})
+
+    def _start_profile(self) -> dict[str, Any]:
+        self.engine.start_profile()
+        return {"status": "success", "message": "Profiling started"}
+
+    def _stop_profile(self) -> dict[str, Any]:
+        traces = self.engine.stop_profile()
+        return {
+            "status": "success",
+            "message": "Profiling stopped. Trace files generated.",
+            "traces": traces,
+        }
+
     def close(self) -> bool:
         self.engine.core_mgr._flush_stream_batch_fn = None
         return True
@@ -296,18 +365,20 @@ class TokenBridge:
     # Engine -> Rust
     # ------------------------------------------------------------------
 
-    def _callback(self, key: int, index: int):
+    def _callback(self, key: int, index: int, series: _RequestSeries):
         local = self._local
 
         def record(request_output: Any) -> None:
             pending = getattr(local, "pending", None)
             if pending is None:
                 pending = local.pending = []
+            tokens = list(request_output.output_tokens or ())
+            series.record(len(tokens))
             pending.append(
                 (
                     key,
                     index,
-                    list(request_output.output_tokens or ()),
+                    tokens,
                     bool(request_output.finished),
                     request_output.finish_reason,
                     request_output.num_cached_tokens or 0,
@@ -360,14 +431,20 @@ class TokenBridge:
         token_ids: bytes | list[int],
         params: dict[str, Any],
         block_hashes: bytes | None,
+        called_at: float,
     ) -> list:
         """The request's sequences, preprocessed, fit to the context and known
-        by ``key``; not yet in CoreManager."""
+        by ``key``; not yet in CoreManager. ``called_at``: when its batch
+        reached ``submit_batch`` (``perf_counter``)."""
         if isinstance(token_ids, bytes):
             packed, token_ids = token_ids, array.array("i")
             token_ids.frombytes(packed)
         if params.get("chat"):
             self._format.refuse_unheld_tool_calls(json.loads(params["chat"]), token_ids)
+        series = _RequestSeries(
+            called_at - (params.get("seconds_since_arrival") or 0.0),
+            bool(params.get("stream")),
+        )
         sampling = self._sampling_params(params)
         kv_transfer_params = self._kv_transfer_params(params.get("kv_transfer_params"))
         if kv_transfer_params is not None and sampling.n > 1:
@@ -391,7 +468,9 @@ class TokenBridge:
         seqs = self.engine.io_processor.preprocess_fanout(
             prompt,
             sampling,
-            stream_callbacks=[self._callback(key, i) for i in range(sampling.n)],
+            stream_callbacks=[
+                self._callback(key, i, series) for i in range(sampling.n)
+            ],
             kv_transfer_params=kv_transfer_params,
             parent_request_id=params.get("request_id"),
             data_parallel_rank=params.get("data_parallel_rank"),
@@ -515,6 +594,36 @@ class TokenBridge:
             external = to_external.pop(seq_id, None)
             if external is not None and to_internal.get(external) == seq_id:
                 del to_internal[external]
+
+
+class _RequestSeries:
+    """A request's share of the OpenAI server's per-request series, read off
+    the engine steps it is handed: its time to first token from its arrival
+    at the router (`RequestMetrics`, once however many siblings it has) and,
+    streamed, its inter-token latency (`StreamMetrics`). Rust detokenizes and
+    writes the SSE, so a step is timed as it leaves for Rust, not as its
+    text reaches the client."""
+
+    __slots__ = ("arrived_at", "delivery", "first_token_seen", "streaming")
+
+    def __init__(self, arrived_at: float, streaming: bool) -> None:
+        self.arrived_at = arrived_at
+        self.streaming = streaming
+        self.first_token_seen = False
+        self.delivery = StreamDeliveryTiming()
+
+    def record(self, num_new_tokens: int) -> None:
+        if not num_new_tokens:
+            return
+        if not self.first_token_seen:
+            self.first_token_seen = True
+            _request_metrics.observe_time_to_first_token(
+                time.perf_counter() - self.arrived_at, self.streaming
+            )
+        if self.streaming:
+            self.delivery.record(
+                num_new_tokens, _stream_metrics.observe_inter_token_latency
+            )
 
 
 def _or(value: Any, default: Any) -> Any:

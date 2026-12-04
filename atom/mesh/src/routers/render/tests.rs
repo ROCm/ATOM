@@ -2717,6 +2717,55 @@ mod d_generate_aggregator {
         assert!(s.contains("meta_info"), "got: {s}");
     }
 
+    /// A completion is a generate re-wrapped: ATOM's timing reaches its
+    /// `usage` as `serving_completion.py` writes it, and not the generate's.
+    #[tokio::test]
+    async fn a_timed_completion_carries_atoms_usage_and_its_generate_does_not() {
+        use crate::routers::{
+            grpc::completion_adapter::wrap_generate_response_as_completion,
+            token_handle::token_chunk::SeqTiming,
+        };
+        let complete = |timing: Option<SeqTiming>| {
+            synthetic_single_stream(vec![Ok(TokenChunk::Complete {
+                token_ids: vec![10, 20],
+                finish_reason: FinishReason::Stop,
+                matched_stop: None,
+                usage: Usage {
+                    prompt_tokens: 1,
+                    completion_tokens: 2,
+                    total_tokens: 3,
+                },
+                logprobs: None,
+                input_logprobs: None,
+                meta: WorkerMeta {
+                    cached_tokens: 1,
+                    timing,
+                    ..meta()
+                },
+            })])
+        };
+        let timing = SeqTiming {
+            ttft: 0.12344,
+            tpot: 0.01,
+            latency: 0.5,
+        };
+        let generate = generate_aggregator::process(complete(Some(timing)), generate_ctx()).await;
+        let usage_of = |response: axum::response::Response| async move {
+            let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            body["usage"].clone()
+        };
+        let completion = wrap_generate_response_as_completion(generate, "m".into()).await;
+        assert_eq!(
+            usage_of(completion).await,
+            serde_json::json!({"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3,
+                "ttft_s": 0.1234, "tpot_s": 0.01, "latency_s": 0.5})
+        );
+        let untimed = generate_aggregator::process(complete(None), generate_ctx()).await;
+        let completion = wrap_generate_response_as_completion(untimed, "m".into()).await;
+        assert!(usage_of(completion).await.get("ttft_s").is_none());
+    }
+
     #[tokio::test]
     async fn test_generate_aggregator_propagates_engine_error() {
         use crate::routers::token_handle::engine_error::EngineError;

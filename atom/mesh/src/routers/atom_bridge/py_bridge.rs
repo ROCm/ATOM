@@ -110,6 +110,8 @@ pub(crate) struct BridgeRequest {
     pub max_tokens: Option<i32>,
     pub stop: Vec<String>,
     pub ignore_eos: bool,
+    /// Streamed: its inter-token latency is recorded too.
+    pub stream: bool,
     pub extras: RequestExtras,
 }
 
@@ -164,6 +166,7 @@ impl BridgeRequest {
             max_tokens: payload.sampling.max_new_tokens,
             stop,
             ignore_eos: payload.sampling.ignore_eos,
+            stream: payload.stream,
             extras: extras.clone(),
         })
     }
@@ -179,6 +182,11 @@ impl BridgeRequest {
         params.set_item("max_tokens", self.max_tokens)?;
         params.set_item("stop", PyList::new(py, &self.stop)?)?;
         params.set_item("ignore_eos", self.ignore_eos)?;
+        params.set_item("stream", self.stream)?;
+        params.set_item(
+            "seconds_since_arrival",
+            extras.arrived_at.map(|at| at.elapsed().as_secs_f64()),
+        )?;
         params.set_item("data_parallel_rank", extras.data_parallel_rank)?;
         params.set_item("tool_choice_required", extras.tool_choice_required)?;
         params.set_item("dp_session_id", &extras.dp_session_id)?;

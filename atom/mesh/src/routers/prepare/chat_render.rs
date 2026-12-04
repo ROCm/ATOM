@@ -8,6 +8,8 @@
 //! (`chat_encoder_adapters.py`). `test_requests_tokenize_as_on_atom` checks
 //! the tokens against ATOM's.
 
+use std::collections::HashMap;
+
 use serde_json::{json, Map, Value};
 
 use super::{
@@ -108,17 +110,12 @@ impl ChatControls {
             .flatten()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        if let Some(choice @ Value::String(_)) = field(sent, "tool_choice") {
-            kwargs.insert("tool_choice".into(), choice.clone());
-        }
         let v41 = self == Self::DeepseekV41;
         let toggle = match self {
-            Self::KimiK3 => ("thinking", json!(false), json!(true)),
-            _ => ("thinking_mode", json!("chat"), json!("thinking")),
+            Self::KimiK3 => ReasoningToggle::new("thinking", json!(false), json!(true)),
+            _ => ReasoningToggle::new("thinking_mode", json!("chat"), json!("thinking")),
         };
-        let effort = field(sent, "reasoning_effort").cloned();
-        let controls = resolve_reasoning_controls(field(sent, "thinking"), effort, v41)?;
-        apply_reasoning_controls(&mut kwargs, toggle, controls, v41);
+        apply_chat_controls(&mut kwargs, sent, Some(&toggle), v41)?;
         if self == Self::KimiK3 {
             // K3's encoder renders thinking unless `thinking` says otherwise;
             // llm-tokenizer's port would also read `enable_thinking`.
@@ -334,6 +331,59 @@ fn v32_tools_as_the_checkpoint_writes_them(prompt: &str) -> String {
     prompt.replace(&ports_head, V32_TOOLS_HEAD)
 }
 
+/// The template kwarg that switches a model's reasoning, with its off and on
+/// values: what `resolve_reasoning_toggle` finds by rendering the template
+/// with each candidate.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ReasoningToggle {
+    pub name: String,
+    pub off: Value,
+    pub on: Value,
+}
+
+impl ReasoningToggle {
+    pub(crate) fn new(name: &str, off: Value, on: Value) -> Self {
+        Self {
+            name: name.to_string(),
+            off,
+            on,
+        }
+    }
+}
+
+/// `_chat_completions`' controls over the template `kwargs` (the request's,
+/// over the deployment's defaults): a string `tool_choice` as `sent`, then
+/// `thinking` / `reasoning_effort` resolved and written under the template's
+/// `toggle`, if it has one, and as `thinking_effort`; V4.1's rules with `v41`.
+fn apply_chat_controls(
+    kwargs: &mut Map<String, Value>,
+    sent: &Map<String, Value>,
+    toggle: Option<&ReasoningToggle>,
+    v41: bool,
+) -> Result<(), String> {
+    if let Some(choice @ Value::String(_)) = field(sent, "tool_choice") {
+        kwargs.insert("tool_choice".into(), choice.clone());
+    }
+    let effort = field(sent, "reasoning_effort").cloned();
+    let controls = resolve_reasoning_controls(field(sent, "thinking"), effort, v41)?;
+    apply_reasoning_controls(kwargs, toggle, controls, v41);
+    Ok(())
+}
+
+/// `apply_chat_controls` under the chat rules, for a chat its Jinja template
+/// renders, as ATOM's server renders it: the ATOM bridge's. The router's
+/// own routing hands the template `reasoning_effort` as it is instead.
+pub(crate) fn apply_template_controls(
+    kwargs: &mut HashMap<String, Value>,
+    sent: &Map<String, Value>,
+    toggle: Option<&ReasoningToggle>,
+) -> Result<(), String> {
+    let mut merged: Map<String, Value> = kwargs.drain().collect();
+    apply_chat_controls(&mut merged, sent, toggle, false)?;
+    kwargs.extend(merged);
+    Ok(())
+}
+
 /// The prompt `chat` renders to with `tokenizer`, and the channel opener it
 /// ends on (`ResponseContext::prompt_opener`). An encoder reads the chat's
 /// body as `sent` where the caller has it: the typed request drops or
@@ -522,23 +572,26 @@ fn resolve_reasoning_controls(
 }
 
 /// `apply_reasoning_controls`: the controls written under the model's toggle
-/// and as `thinking_effort`; V4.1's rules (`v41`) reconcile an inherited
-/// `none` effort with the toggle.
+/// (none where its template has no switch) and as `thinking_effort`; V4.1's
+/// rules (`v41`) reconcile an inherited `none` effort with the toggle.
 fn apply_reasoning_controls(
     kwargs: &mut Map<String, Value>,
-    (name, off, on): (&str, Value, Value),
+    toggle: Option<&ReasoningToggle>,
     (enabled, effort): (Option<bool>, Option<Value>),
     v41: bool,
 ) {
     let none = json!("none");
-    let inherited = kwargs
-        .get("thinking_effort")
-        .or_else(|| kwargs.get("reasoning_effort"));
-    if v41 && enabled.is_none() && effort.is_some() && inherited == Some(&none) {
-        kwargs.insert(name.into(), off.clone());
-    }
-    if let Some(enabled) = enabled {
-        kwargs.insert(name.into(), if enabled { on } else { off });
+    if let Some(toggle) = toggle {
+        let inherited = kwargs
+            .get("thinking_effort")
+            .or_else(|| kwargs.get("reasoning_effort"));
+        if v41 && enabled.is_none() && effort.is_some() && inherited == Some(&none) {
+            kwargs.insert(toggle.name.clone(), toggle.off.clone());
+        }
+        if let Some(enabled) = enabled {
+            let value = if enabled { &toggle.on } else { &toggle.off };
+            kwargs.insert(toggle.name.clone(), value.clone());
+        }
     }
     if let Some(effort) = effort {
         kwargs.insert("thinking_effort".into(), effort);
@@ -607,6 +660,36 @@ mod tests {
             let controls = ChatControls::of_model_type(case[0].as_str().unwrap()).unwrap();
             let (chat, body) = chat(&case[1]);
             let got = controls.kwargs(&chat, &body).ok().map(Value::Object);
+            assert_eq!(got.unwrap_or(Value::Null), case[2], "{case}");
+        }
+    }
+
+    /// A Jinja-rendered chat's controls, as `_chat_completions` merges them
+    /// under the chat rules: over the request's kwargs, the switch the
+    /// template has (Qwen3's `enable_thinking`) or none.
+    #[test]
+    fn template_controls_are_atoms() {
+        let qwen = ReasoningToggle::new("enable_thinking", json!(false), json!(true));
+        #[rustfmt::skip]
+        let cases = json!([
+            [true, {}, {}],
+            [true, {"thinking": {"type": "disabled"}}, {"enable_thinking": false}],
+            [true, {"reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": true}}, {"enable_thinking": false}],
+            [true, {"reasoning_effort": "high"}, {"thinking_effort": "high"}],
+            [true, {"reasoning_effort": "medium"}, {}],
+            [true, {"thinking": {"type": "enabled", "effort": 30}, "tool_choice": "none"}, {"enable_thinking": true, "thinking_effort": 30, "tool_choice": "none"}],
+            [true, {"thinking": {"effort": 0}}, null],
+            // Tools with no tool_choice: none is handed over, as the server's.
+            [true, {"tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}]}, {}],
+            [false, {"thinking": {"type": "disabled"}, "reasoning_effort": "low"}, {"thinking_effort": "low"}],
+        ]);
+        for case in cases.as_array().unwrap() {
+            let toggle = case[0].as_bool().unwrap().then_some(&qwen);
+            let (chat, body) = chat(&case[1]);
+            let mut kwargs = chat.chat_template_kwargs.clone().unwrap_or_default();
+            let got = apply_template_controls(&mut kwargs, &body, toggle)
+                .ok()
+                .map(|()| json!(kwargs));
             assert_eq!(got.unwrap_or(Value::Null), case[2], "{case}");
         }
     }
