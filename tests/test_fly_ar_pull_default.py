@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """AITER's pull all-reduce + Gemma RMSNorm is on by default for MiniMax-M3 at
 TP 4 on gfx950, and an explicit AITER_FLY_AR_PULL keeps deciding."""
 
