@@ -24,8 +24,10 @@ def gfx(monkeypatch):
     chip = types.ModuleType("aiter.jit.utils.chip_info")
     monkeypatch.setitem(sys.modules, "aiter.jit.utils.chip_info", chip)
 
-    def set_arch(name: str):
-        chip.get_gfx = lambda: name
+    def set_arch(name: str, build: str | None = None):
+        # The runtime arch decides; the build arch (GPU_ARCHS) may differ.
+        chip.get_gfx_runtime = lambda: name
+        chip.get_gfx = lambda: build or name
 
     return set_arch
 
@@ -42,6 +44,17 @@ def gfx(monkeypatch):
 def test_default_only_for_m3_tp4_gfx950(gfx, tp, arch, gfx_name, expected):
     gfx(gfx_name)
     assert atom_config.fly_ar_pull_default(_config(tp, arch)) is expected
+
+
+@pytest.mark.parametrize(
+    "runtime,build,expected",
+    [("gfx950", "gfx942", True), ("gfx942", "gfx950", False)],
+)
+def test_the_live_gpu_decides_not_the_build_arch(gfx, runtime, build, expected):
+    # e.g. an MI355X worker built with GPU_ARCHS='gfx950;gfx942'
+    gfx(runtime, build)
+    cfg = _config(4, "MiniMaxM3ForCausalLM")
+    assert atom_config.fly_ar_pull_default(cfg) is expected
 
 
 def _setup(fly_ar_pull: bool):

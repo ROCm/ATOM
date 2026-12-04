@@ -4131,9 +4131,10 @@ def fly_ar_pull_default(config: Config) -> bool:
         return False
     if not _is_minimax_m3_config(config.hf_config):
         return False
-    from aiter.jit.utils.chip_info import get_gfx
+    # The live GPU, not `get_gfx()`, which follows GPU_ARCHS (a build setting).
+    from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    return get_gfx() == "gfx950"
+    return get_gfx_runtime() == "gfx950"
 
 
 _current_atom_config: Config | None = None
