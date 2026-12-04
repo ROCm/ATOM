@@ -286,3 +286,34 @@ def test_fused_bytes_match_wo_b_own_quant():
     if proc.returncode == _SKIP:
         pytest.skip((proc.stdout.strip().splitlines() or ["skipped"])[-1])
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-4000:]
+
+
+@pytest.mark.parametrize("case", ["fused", "wo_b_quantizes"])
+def test_attention_pair_goes_to_wo_a_as_is(case):
+    """With `_attn_quant_out`, the attention kernel has already applied the
+    inverse RoPE and the quant, and hands `_attn_post` wo_a's fp8 input and
+    scales as a pair. wo_a's GEMM gets those tensors unchanged, and the inverse
+    RoPE + quant does not run again. (A bf16 attention output, such as the OPUS
+    fallback's, still gets them: the tests above.)"""
+    k = _projection(**({} if case == "fused" else INELIGIBLE["wo_b_per_1x32"]))
+    x_fp8 = torch.randn(M, G, K).to(torch.float8_e4m3fn)
+    x_scale = torch.full((M, G, K // 128), 127, dtype=torch.uint8)
+    result = k.model._attn_post((x_fp8, x_scale), torch.arange(M))
+
+    k.inverse.assert_not_called()
+    gemm, other = (k.fused, k.plain) if case == "fused" else (k.plain, k.fused)
+    gemm.assert_called_once()
+    other.assert_not_called()
+    args = gemm.call_args.args
+    assert args[0] is x_fp8 and args[2] is x_scale
+    assert args[1] is k.model._wo_a_w_fp8 and args[3] is k.model._wo_a_w_scale
+
+    k.model.wo_b.assert_called_once()
+    args, kwargs = k.model.wo_b.call_args
+    if case == "fused":
+        assert len(args) == 1 and args[0] is k.y8
+        assert kwargs.keys() == {"x_scale"} and kwargs["x_scale"] is k.y_scale
+    else:
+        assert not kwargs
+        assert len(args) == 1 and torch.equal(args[0], k.y.flatten(1))
+    assert result is k.model.wo_b.return_value
