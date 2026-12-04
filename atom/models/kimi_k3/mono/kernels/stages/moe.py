@@ -141,8 +141,8 @@ REGIONS = (
 PEER_REGIONS = ("rlog", "latq", "latsc", "latr", "latg", "fin", "fing")
 # opt-in peer regions, laid out past every default one (``peer_pairs``): a
 # build without them keeps every offset. RLOGP: the router's K parts
-# (``K2Build.route_parts``); LSQ: the latent norm's sums of squares
-# (``K2Build.ln_sq``).
+# (the layer kernel's ``route_parts``); LSQ: the latent norm's sums of
+# squares (its ``ln_sq``).
 EXTRA_PEER = ("rlogp", "lsq")
 
 
@@ -355,7 +355,7 @@ def scratch_layout(key: MoeBuild) -> dict:
         "lnrdy": LN_TASKS * LN_HALVES_MAX,
         "shrdy": UP_TASKS,
         # past every other region (their offsets stay): a router / latent
-        # task's flag, its x slice multiplied (``K2Build.early_yield``)
+        # task's flag, its x slice multiplied (the layer kernel's ``early_yield``)
         "estg": R_TASKS + L_TASKS,
     }
     return pair_layout(pairs.items())

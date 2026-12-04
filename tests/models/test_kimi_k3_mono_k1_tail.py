@@ -30,14 +30,14 @@ def test_no_qk_hand_off_region():
     assert "qk" not in k1.scratch_layout(key)
 
 
-@pytest.mark.parametrize("rows", [17, 18, 19, 20])
+@pytest.mark.parametrize("rows", [17, 19, 20])
 def test_w_ahead_at_two_groups_with_a_short_second(rows):
     assert k1.groups(rows) == 2 and rows - k1.TG <= k1.W_AHEAD_TAIL
     got = k1.gemv_staging(rows)
     assert got == {"gemv_unit": 1, "w_ahead": 2, "x_ahead": 3}
 
 
-@pytest.mark.parametrize("rows", [5, 10, 16, 25, 30, 35, 60])
+@pytest.mark.parametrize("rows", [5, 10, 16, 18, 25, 30, 35, 60])
 def test_w_ahead_nowhere_else(rows):
     assert "w_ahead" not in k1.gemv_staging(rows)
 

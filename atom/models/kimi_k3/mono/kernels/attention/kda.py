@@ -817,11 +817,17 @@ def gemv_staging(s: int) -> dict:
 # steps (B4 at K4) measured K1 -6.8% (T0, same sums)
 W_AHEAD_TAIL = 4
 
-# K4 (5-row) widths whose staging above spills (gfx950 AOT, both state pools,
-# with and without ReplaySSM): a column group a unit, x fewer units ahead --
+# Widths whose staging above spills (gfx950 AOT, both state pools, with and
+# without ReplaySSM): K4's 25 and 45 rows a column group a unit, x fewer units
+# ahead; 18 rows main's default (w_ahead spills there, main's does not) --
 # the same sums, served on mono where the build gate would refuse them.
-# shortcut: K4 widths only; other widths that spill still take the original path
-LEAN_STAGING = {25: {"gemv_unit": 1}, 45: {"gemv_unit": 1, "x_ahead": 3}}
+# shortcut: swept at K4 widths and qlen 1; other spilling widths still take
+# the original path
+LEAN_STAGING = {
+    18: {},
+    25: {"gemv_unit": 1},
+    45: {"gemv_unit": 1, "x_ahead": 3},
+}
 
 
 def xu_row(unit):

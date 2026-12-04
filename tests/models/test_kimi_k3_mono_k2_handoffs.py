@@ -38,8 +38,10 @@ def test_the_extra_peer_regions_sit_past_the_others():
         assert set(moe.EXTRA_PEER) <= set(lay)
         end = max(o + n for r, (o, n) in lay.items() if r not in moe.EXTRA_PEER)
         assert all(lay[r][0] >= end for r in moe.EXTRA_PEER)
-    # the runner imports Triton, which needs a GPU driver
-    from atom.models.kimi_k3.mono import runner
+    try:  # the runner imports Triton, which needs a GPU driver
+        from atom.models.kimi_k3.mono import runner
+    except (ImportError, RuntimeError) as why:
+        pytest.skip(f"importing the K3 mono runner: {why}")
 
     off = runner.ix_peer_offset(MAX_ROWS)
     assert off >= max(k2.peer_bytes(s) for s in range(1, MAX_ROWS + 1))
