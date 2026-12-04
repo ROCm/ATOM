@@ -21,9 +21,11 @@ def proposer_module():
         yield load("atom.spec_decode.dspark_proposer")
 
 
-def _context(monkeypatch, module, service):
+def _context(monkeypatch, module, service, slot_mapping=None):
     fwd = SimpleNamespace(
-        attn_metadata=SimpleNamespace(served_by_round=service, slot_mapping=None),
+        attn_metadata=SimpleNamespace(
+            served_by_round=service, slot_mapping=slot_mapping
+        ),
         context=SimpleNamespace(scheduled_bs=1),
     )
     monkeypatch.setattr(module, "get_forward_context", lambda: fwd)
@@ -73,6 +75,24 @@ def test_the_context_write_follows_the_routing_decision(
     p = _proposer(proposer_module, writes)
     p.compute_draft_kv(torch.arange(6), torch.zeros(6, 4), None)
     assert writes == ([[torch.Size([6, 4])] * 2] if written else [])
+
+
+def test_a_draft_window_kept_as_state_writes_the_context_at_its_ring_slots(
+    monkeypatch, proposer_module
+):
+    """Each row's ring slot (`draft_ring_slots`), not the target's slot, which
+    would address the ring pool with the target's page ids."""
+    slots = []
+    _context(monkeypatch, proposer_module, RoundService.NONE, torch.arange(6))
+    p = _proposer(proposer_module, [])
+    p.model.write_context_kv = lambda taps, positions, slot_mapping: slots.append(
+        slot_mapping
+    )
+    ring = SimpleNamespace(gpu=torch.arange(100, 108))
+    p.runner = SimpleNamespace(forward_vars={"draft_ring_slots": ring})
+    p.compute_draft_kv(torch.arange(6), torch.zeros(6, 4), None)
+    [written] = slots
+    assert written.tolist() == list(range(100, 106))
 
 
 @pytest.mark.parametrize(
