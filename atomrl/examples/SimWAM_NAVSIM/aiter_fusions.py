@@ -13,9 +13,16 @@ original ops. Imported on first use, after the trainer has set the device.
 
 from __future__ import annotations
 
+import inspect
+from collections import OrderedDict
+
 import torch
 
-_INDICES = {}
+# int32 row indices per (kind, b, s, device): an LRU of eager entries, plus the entries a CUDA graph
+# capture read, which stay as long as the process (a replay reads their memory)
+_INDICES = OrderedDict()
+_INDICES_MAX = 64
+_CAPTURED_INDICES = {}
 
 
 def _index_kind(t, b, s):
@@ -36,13 +43,24 @@ def _index_kind(t, b, s):
 def _table_and_indices(t, kind, b, s):
     """``t`` as a ``[G, D]`` table and the int32 table row of each of the ``b * s`` tokens."""
     key = (kind, b, s, t.device)
-    idx = _INDICES.get(key)
+    capturing = t.is_cuda and torch.cuda.is_current_stream_capturing()
+    idx = _CAPTURED_INDICES.get(key)
     if idx is None:
-        m = torch.arange(b * s, dtype=torch.int32, device=t.device)
-        idx = {"token": m, "batch": m // s, "position": m % s, "shared": m * 0}[kind]
-        # built eagerly before any capture; inside a capture it is not kept
-        if not torch.cuda.is_current_stream_capturing():
+        idx = _INDICES.pop(key, None)
+        if idx is None:
+            m = torch.arange(b * s, dtype=torch.int32, device=t.device)
+            idx = {"token": m, "batch": m // s, "position": m % s, "shared": m * 0}[
+                kind
+            ]
+            # built eagerly before any capture; one built inside a capture lives in its graph's pool
+            if capturing:
+                return t.reshape(-1, t.shape[-1]), idx
+        if capturing:
+            _CAPTURED_INDICES[key] = idx
+        else:
             _INDICES[key] = idx
+            while len(_INDICES) > _INDICES_MAX:
+                _INDICES.popitem(last=False)
     return t.reshape(-1, t.shape[-1]), idx
 
 
@@ -73,6 +91,10 @@ class _LayerNormModulate(torch.autograd.Function):
         dy = dy.contiguous()
         dx = dshift = dscale = None
         if ctx.needs_input_grad[0]:
+            # the second result is the per-row scale gradient, None without need_scale_grad: it is
+            # dy * layernorm(x) in fp32, which does not depend on scale, so the torch dscale below
+            # is the same formula (equal to fp32 rounding), and it is only computed when scale
+            # needs a gradient, which happens for x alone too
             dx, _ = fused_layernorm_indexed_adaln_backward(
                 dy.view(b * s, n), x2, scale_t, idx, ctx.eps
             )
@@ -130,11 +152,15 @@ class _GateResidual(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
-        # the ops autograd runs for x + gate * residual; the engine reduces the full-size
-        # gate gradient over its broadcast dims, as for the original ops
+        # the ops autograd runs for x + gate * residual; gate broadcasts over x, residual does not
         gate, residual = ctx.saved_tensors
-        dgate = (grad * residual).to(gate.dtype) if ctx.needs_input_grad[1] else None
-        dres = (grad * gate).to(residual.dtype) if ctx.needs_input_grad[2] else None
+        dgate = dres = None
+        if ctx.needs_input_grad[1]:
+            red = [i for i in range(2) if gate.shape[i] == 1 and grad.shape[i] != 1]
+            p = grad * residual
+            dgate = (p.sum(dim=red, keepdim=True) if red else p).to(gate.dtype)
+        if ctx.needs_input_grad[2]:
+            dres = (grad * gate).to(residual.dtype)
         return grad, dgate, dres, None, None
 
 
@@ -157,3 +183,89 @@ def gate_residual(x, gate, residual):
         x.requires_grad or gate.requires_grad or residual.requires_grad
     )
     return _GateResidual.apply(x, gate, residual, kind, save)
+
+
+_ROPE_ARGS = (
+    "x",
+    "out",
+    "cos",
+    "sin",
+    "positions",
+    "offsets",
+    "rotate_style",
+    "reuse_freqs_front_part",
+    "nope_first",
+    "inplace",
+)
+_ROPE = {}
+
+
+def _check_rope(rope):
+    """AITER's ``_rope_cached_fwd`` / ``_rope_cached_bwd`` and ``RotateStyle.GPTJ`` from ``rope``.
+
+    The private launchers take a preallocated ``out``, so the SBHD kernel writes the ``[B, S, H, D]``
+    result through a transposed view; the public ``rope_cached_fwd`` / ``_bwd`` allocate an SBHD output
+    that would need a copy back. Private names carry no stability contract, so the names and the
+    leading parameters are checked, and the launchers are called by keyword.
+    """
+    fwd = getattr(rope, "_rope_cached_fwd", None)
+    bwd = getattr(rope, "_rope_cached_bwd", None)
+    gptj = getattr(getattr(rope, "RotateStyle", None), "GPTJ", None)
+    n = len(_ROPE_ARGS)
+    if gptj is None or not all(
+        callable(f) and tuple(inspect.signature(f).parameters)[:n] == _ROPE_ARGS
+        for f in (fwd, bwd)
+    ):
+        raise RuntimeError(
+            f"triton_rope: {rope.__name__} no longer provides RotateStyle.GPTJ and "
+            f"_rope_cached_fwd / _rope_cached_bwd({', '.join(_ROPE_ARGS)}, ...); "
+            "turn triton_rope off or update aiter_fusions.rope"
+        )
+    return fwd, bwd, gptj
+
+
+def _rope_launchers():
+    if not _ROPE:
+        from aiter.ops.triton.rope import rope
+
+        _ROPE["launchers"] = _check_rope(rope)
+    return _ROPE["launchers"]
+
+
+def _rotate(x, cos, sin, heads, backward):
+    fwd, bwd, gptj = _rope_launchers()
+    b, s, width = x.shape
+    d = width // heads
+    out = torch.empty((b, s, heads, d), dtype=x.dtype, device=x.device)
+    (bwd if backward else fwd)(
+        x=x.view(b, s, heads, d).transpose(0, 1),
+        out=out.transpose(0, 1),
+        cos=cos,
+        sin=sin,
+        positions=None,
+        offsets=None,
+        rotate_style=gptj,
+        reuse_freqs_front_part=True,
+        nope_first=False,
+        inplace=False,
+    )
+    return out.view(b, s, width)
+
+
+class _Rope(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, cos, sin, heads):
+        ctx.save_for_backward(cos, sin)
+        ctx.heads = heads
+        return _rotate(x, cos, sin, heads, backward=False)
+
+    @staticmethod
+    def backward(ctx, grad):
+        cos, sin = ctx.saved_tensors
+        return _rotate(grad.contiguous(), cos, sin, ctx.heads, True), None, None, None
+
+
+def rope(x, cos, sin, heads):
+    """GPT-J RoPE of ``x`` ``[B, S, heads * D]`` with fp32 ``cos`` / ``sin`` ``[S, 1, 1, D / 2]``,
+    one AITER launch each way (the backward rotates by the negated angle)."""
+    return _Rope.apply(x, cos, sin, heads)
