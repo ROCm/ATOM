@@ -194,9 +194,14 @@ def profile_mixed_memory(runner) -> tuple[int, int]:
         fixed = torch.cuda.memory_allocated()
         metrics = runner.gpu_forward_metrics
         runner.gpu_forward_metrics = None
-        # Synthetic requests: not EPLB load, not steps of its rebalance
-        # schedule (``eplb.EPLB_EXCLUDED_ATTR``; a plain attribute, so this
-        # module does not import the EPLB module and AITER with it).
+        # Defensive guard, unreachable today: this profile runs only under
+        # --enable-mixed-prefill-decode, which Config refuses together with
+        # EPLB (_validate_mixed_prefill_decode), and without EPLB the forward
+        # monitor is a pass-through. Kept so that, if that combination is ever
+        # allowed, these synthetic requests are not EPLB load and not steps of
+        # its rebalance schedule (``eplb.EPLB_EXCLUDED_ATTR``; a plain
+        # attribute, so this module does not import the EPLB module and AITER
+        # with it).
         runner.eplb_excluded = True
         try:
             for long_context in (False, True):

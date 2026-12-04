@@ -210,7 +210,9 @@ class _MoELayer(SimpleNamespace):
         raise _PastTheCheck
 
 
-def _moe_layer(monkeypatch, backend, *, has_mori=True, disable_mori=False):
+def _moe_layer(
+    monkeypatch, backend, *, has_mori=True, disable_mori=False, dp_logical_ratio=1
+):
     """A DP8 + EP8 MoE layer under DP attention, on ``backend`` (the
     ``moe_all2all_backend`` the CLI maps --all2all-backend to)."""
     monkeypatch.setattr(moe, "_has_module", lambda name: has_mori)
@@ -230,6 +232,7 @@ def _moe_layer(monkeypatch, backend, *, has_mori=True, disable_mori=False):
         use_ep=True,
         local_ep_size=8,
         requested_all2all_backend=backend,
+        dp_logical_ratio=dp_logical_ratio,
     )
     return _MoELayer(dp_size=8, moe_parallel_config=config)
 
@@ -283,6 +286,23 @@ def test_decode_stats_allowed_with_an_all2all_backend(monkeypatch, backend, has_
     assert not layer.gathers_dp_rows
     with pytest.raises(_PastTheCheck):
         _bind(monkeypatch, layer)
+
+
+def test_decode_stats_refused_under_simulated_dp_whatever_the_backend(
+    monkeypatch,
+):
+    """Simulated DP (dp_logical_size above the real DP size) takes the gather
+    path even with MoRI or RCCL requested: the refusal names simulated DP and
+    does not send the user to an all-to-all backend that cannot help."""
+    monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
+    for backend in ("rccl", "mori", "auto"):
+        layer = _moe_layer(monkeypatch, backend, has_mori=True, dp_logical_ratio=2)
+        assert layer.gathers_dp_rows
+        with pytest.raises(RuntimeError, match="under simulated DP") as err:
+            _bind(monkeypatch, layer)
+        message = str(err.value)
+        assert "first 3" in message and "3 EPLB layer(s)" in message
+        assert "Use an all-to-all backend" not in message
 
 
 def test_gather_path_unchanged_without_decode_stats(monkeypatch):

@@ -1345,8 +1345,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # forward in which the DP group ran real tokens. A P/D decode instance
     # never prefills, so without this it never rebalances. Needs the DP group
     # to be the EPLB migration group (DP attention + EP) and an all-to-all MoE
-    # backend (MoRI or RCCL; the DP gather path is refused at start-up). 0
-    # (default) = prefill-only statistics.
+    # backend (MoRI or RCCL; the DP gather path is refused at start-up).
+    # Not supported under simulated DP (dp_logical_size above the real DP size),
+    # which always takes the gather path whatever the backend. 0 (default) =
+    # prefill-only statistics.
     "ATOM_EPLB_DECODE_STATS": lambda: _flag_env("ATOM_EPLB_DECODE_STATS", "0"),
     # With ATOM_EPLB_DECODE_STATS: hold the schedule until the DP group has run
     # this many real scheduled tokens, then drop the load window and start.

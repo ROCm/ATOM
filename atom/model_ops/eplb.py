@@ -1802,7 +1802,12 @@ class EPLBManager:
         kernel), each rank records the whole group's load but commits a pass
         only when it ran tokens of its own: a step's group load would be
         counted once per busy rank, and an idle rank would keep stale samples.
-        Refused at start-up; the prefill schedule is unaffected."""
+        Refused at start-up; the prefill schedule is unaffected.
+
+        Simulated DP (``dp_logical_size`` above the real DP size, under
+        ``--fake-eplb``) always takes the gather path whatever
+        ``--all2all-backend`` asks for, so it gets its own message: switching
+        backend does not help there."""
         if not self.decode_stats:
             return
         gathering = sorted(
@@ -1810,6 +1815,28 @@ class EPLBManager:
             for layer_id, layer in layers.items()
             if getattr(layer, "gathers_dp_rows", False)
         )
+        simulated = [
+            layer_id
+            for layer_id in gathering
+            if getattr(
+                getattr(layers[layer_id], "moe_parallel_config", None),
+                "dp_logical_ratio",
+                1,
+            )
+            > 1
+        ]
+        if simulated:
+            raise RuntimeError(
+                "ATOM_EPLB_DECODE_STATS=1 is not supported under simulated DP "
+                "(dp_logical_size above the real DP size, --fake-eplb on fewer "
+                f"devices; {len(simulated)} EPLB layer(s), first {simulated[0]}). "
+                "Simulated DP always gathers the DP group's routed rows to every "
+                "rank (all_gather/reduce_scatter) whatever --all2all-backend "
+                "requests, so no all-to-all backend is available: every rank "
+                "would record the whole group's expert load but commit it only "
+                "on steps where it ran tokens of its own. Unset "
+                "ATOM_EPLB_DECODE_STATS, or launch the full DP size."
+            )
         if gathering:
             raise RuntimeError(
                 "ATOM_EPLB_DECODE_STATS=1 is not supported when the MoE gathers "
@@ -2795,7 +2822,9 @@ def trigger_eplb_profile_rearrange() -> None:
 
 # Set to True on a model runner around forwards on synthetic requests that are
 # not dummy runs (``mixed_profile.profile_mixed_memory``): they record no
-# expert load and do not advance the rebalance schedule.
+# expert load and do not advance the rebalance schedule. Defensive only: that
+# profile runs only under --enable-mixed-prefill-decode, which Config refuses
+# with EPLB, so no current launch reaches it with a live EPLB manager.
 EPLB_EXCLUDED_ATTR = "eplb_excluded"
 
 
@@ -2819,7 +2848,8 @@ def with_eplb_forward_monitor(fn):
         # A forward on synthetic requests (the start-up mixed memory profile,
         # whose batches are not dummy runs) is neither load nor a step of the
         # schedule. Every rank runs those forwards, so skipping them keeps the
-        # ranks in lockstep.
+        # ranks in lockstep. Unreachable today (that profile needs
+        # --enable-mixed-prefill-decode, refused with EPLB); a defensive guard.
         if getattr(self, EPLB_EXCLUDED_ATTR, False):
             return fn(self, batch, *args, **kwargs)
         monitor = manager.monitor
