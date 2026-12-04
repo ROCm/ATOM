@@ -65,12 +65,14 @@ pytestmark = pytest.mark.skipif(
     not MODEL
     or not os.path.isdir(MODEL)
     or not torch.cuda.is_available()
-    or "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName,
+    or "gfx950" not in getattr(torch.cuda.get_device_properties(0), "gcnArchName", ""),
     reason="needs gfx950 and ATOM_M3_TEST_MODEL (a MiniMax-M3.1 checkpoint)",
 )
 
 # Imported by every Python process of the engine (PYTHONPATH): counts the
-# prefill token-graph replays per process into $COUNT_DIR.
+# prefill token-graph replays per process into $COUNT_DIR, while the child
+# measures (the file $COUNT_DIR/measuring exists: the mixed workload, not the
+# prefix warming).
 _SITECUSTOMIZE = textwrap.dedent("""
     import os
 
@@ -79,9 +81,11 @@ _SITECUSTOMIZE = textwrap.dedent("""
 
         replay = region_graph.TokenGraph.replay
         path = os.path.join(os.environ["COUNT_DIR"], f"replays.{os.getpid()}")
+        measuring = os.path.join(os.environ["COUNT_DIR"], "measuring")
 
         def counted(self, args=(), kwargs=None, key=None, phase=None):
-            if phase == "prefill" or region_graph._phase() == "prefill":
+            prefill = phase == "prefill" or region_graph._phase() == "prefill"
+            if prefill and os.path.exists(measuring):
                 with open(path, "a") as f:
                     f.write("1\\n")
             return replay(self, args, kwargs, key=key, phase=phase)
@@ -100,10 +104,12 @@ def _cut_checkpoint(dst) -> str:
     symlinked, config.json rewritten (the layer count lives in ``text_config``
     on the M3.1 checkpoints, which ``--hf-overrides`` does not reach)."""
     dst.mkdir()
-    for name in os.listdir(MODEL):
+    # (absolute: a relative target would resolve from ``dst``)
+    model = os.path.abspath(MODEL)
+    for name in os.listdir(model):
         if name != "config.json":
-            os.symlink(os.path.join(MODEL, name), dst / name)
-    with open(os.path.join(MODEL, "config.json")) as f:
+            os.symlink(os.path.join(model, name), dst / name)
+    with open(os.path.join(model, "config.json")) as f:
         config = json.load(f)
     text = config.get("text_config", config)
     text["num_hidden_layers"] = LAYERS
@@ -177,15 +183,28 @@ def _child(model: str, out_path: str) -> None:
     warm = SamplingParams(temperature=0, max_tokens=1)
     first = SamplingParams(temperature=0, max_tokens=1, logprobs=True, top_logprobs=TOP)
     llm.generate(prefixes, warm)
+    # Count replays from here: the mixed cached-prefix workload only.
+    measuring = os.path.join(os.environ["COUNT_DIR"], "measuring")
+    open(measuring, "w").close()
     outputs = _first_tokens(llm, mix, first)
+    os.remove(measuring)
     llm.close()
     with open(out_path, "w") as f:
         json.dump(outputs, f)
 
 
-def _run(mode: str, tmp_path, model: str) -> tuple[list, int]:
+def _replays(count_dir) -> int:
+    return sum(
+        len(p.read_text().split())
+        for p in count_dir.iterdir()
+        if p.name.startswith("replays.")
+    )
+
+
+def _run(mode: str, tmp_path, model: str) -> tuple[list, list[int]]:
     """The workload in two fresh engines of ``mode``: (both runs' outputs, the
-    prefill token-graph replays counted over both)."""
+    prefill token-graph replays of each engine's mixed workload, prefix
+    warming excluded)."""
     count_dir = tmp_path / f"count-{mode}"
     count_dir.mkdir()
     (tmp_path / "site").mkdir(exist_ok=True)
@@ -199,8 +218,9 @@ def _run(mode: str, tmp_path, model: str) -> tuple[list, int]:
             + [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
         ),
     )
-    runs = []
+    runs, replays = [], []
     for i in range(2):
+        before = _replays(count_dir)
         out = tmp_path / f"{mode}-{i}.json"
         subprocess.run(
             [sys.executable, __file__, "--child", model, str(out)],
@@ -209,7 +229,7 @@ def _run(mode: str, tmp_path, model: str) -> tuple[list, int]:
             timeout=3600,
         )
         runs.append(json.loads(out.read_text()))
-    replays = sum(len(p.read_text().split()) for p in count_dir.iterdir())
+        replays.append(_replays(count_dir) - before)
     return runs, replays
 
 
@@ -272,8 +292,11 @@ def test_each_mode_reproduces_itself(runs):
 
 
 def test_only_the_recorded_buckets_replay(runs):
-    assert runs["eager"][1] == 0
-    assert runs["replay"][1] > 0
+    """Eager replays nothing; with buckets recorded, each engine replays during
+    the mixed multi-request cached-prefix workload itself (not only while
+    warming the prefixes), so eager vs replay compares a replayed run."""
+    assert runs["eager"][1] == [0, 0]
+    assert all(n > 0 for n in runs["replay"][1]), runs["replay"][1]
 
 
 def test_replay_matches_eager(runs):
