@@ -222,6 +222,14 @@ def make_minimax_m3_expert_params_mapping(
                 param_prefix = "experts.w2_"
                 scale_param = "experts.w2_weight_scale"
             for weight_name in weight_names:
+                mapping.append(
+                    (
+                        f"{param_prefix}weight_scale_2",
+                        f"experts.{expert_id}.{weight_name}.weight_global_scale",
+                        expert_id,
+                        shard_id,
+                    )
+                )
                 for scale_name in ("scale", "weight_scale"):
                     mapping.append(
                         (

@@ -36,14 +36,14 @@ COMMON_ARGS=(
   --tensor-parallel-size 4
   --trust-remote-code
   --default-chat-template-kwargs '{"thinking_mode":"enabled"}'
-  --gpu-memory-utilization 0.90
+  --gpu-memory-utilization 0.85
   --block-size 128
   --max-model-len 131072
   --max-num-seqs 128
   --max-num-batched-tokens 32768
   --kv_cache_dtype fp8
   --index-cache-dtype fp8
-  --online_quant_config '{"global_quant_config":"ptpc_fp8","exclude_layer":["lm_head","model.embed_tokens","vision_tower","multi_modal_projector","patch_merge_mlp","*block_sparse_moe"]}'
+  --online_quant_config '{"global_quant_config":"ptpc_fp8","layer_quant_config":{"*block_sparse_moe.experts":"mxfp4"},"exclude_layer":["lm_head","model.embed_tokens","vision_tower","multi_modal_projector","patch_merge_mlp"]}'
   --no-enable_prefix_caching
   --server-port 8000
 )
