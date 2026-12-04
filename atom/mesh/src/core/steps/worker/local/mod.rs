@@ -384,7 +384,7 @@ pub fn create_worker_update_workflow_data(
 }
 
 #[cfg(test)]
-mod tests {
+mod url_lookup_tests {
     use super::*;
     use crate::core::{BasicWorkerBuilder, WorkerType};
 
