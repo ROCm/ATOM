@@ -35,7 +35,7 @@ ALL_LUMEN = [
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
     monkeypatch.setattr(options, "_RESOLVED", {})
-    for key in ("OPT_CONFIG", "LUMEN_ENABLE"):
+    for key in ("OPT_CONFIG", "LUMEN_PATCH"):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -81,10 +81,18 @@ def test_lumen_enable_keeps_the_mask_fallback():
         "sdpa_aiter_backward_deterministic",
     ]
     assert (
-        _resolve(environ={"LUMEN_ENABLE": "hf_attn_patch"})["lumen"]
+        _resolve(environ={"LUMEN_PATCH": "hf_attn_patch"})["lumen"]
         == ["hf_attn_patch"] + modifiers
     )
-    assert _resolve(environ={"LUMEN_ENABLE": "off"})["lumen"] == modifiers
+    assert _resolve(environ={"LUMEN_PATCH": "off"})["lumen"] == modifiers
+    assert (
+        _resolve(environ={"LUMEN_PATCH": "hf_attn_patch:aiter_conv"})["lumen"]
+        == [
+            "hf_attn_patch",
+            "aiter_conv",
+        ]
+        + modifiers
+    )
 
 
 def test_unknown_switches_are_rejected(tmp_path):
@@ -110,7 +118,7 @@ def test_lumen_linear_and_unknown_flags_are_ignored(caplog):
     assert out is model
     assert model.forward == forward
     assert "lumen_linear is not supported" in caplog.text
-    assert "Unknown LUMEN_ENABLE flag 'nope'" in caplog.text
+    assert "Unknown LUMEN_PATCH flag 'nope'" in caplog.text
 
 
 def test_off_values_apply_nothing():

@@ -12,6 +12,7 @@ CUDA graphs live in ``manual_dp.py`` and ``train_graphs.py``.
 from __future__ import annotations
 
 import logging
+import re
 
 from examples.SimWAM_NAVSIM import options
 from examples.SimWAM_NAVSIM.options import _OFF
@@ -1694,7 +1695,7 @@ def enable_lumen(model, spec: str):
     """Apply ``LumenConfig.enable`` once per requested patch (``hf_attn_mask_fallback`` modifies
     ``hf_attn_patch``)."""
     requested = []
-    for key in str(spec).split(","):
+    for key in re.split(r"[,:]", str(spec)):
         key = key.strip()
         if not key or key.lower() in _OFF:
             continue
@@ -1713,7 +1714,7 @@ def enable_lumen(model, spec: str):
             logger.warning("lumen_linear is not supported by this example; ignored")
             continue
         if key not in _PATCHES:
-            logger.warning("Unknown LUMEN_ENABLE flag %r; ignored", key)
+            logger.warning("Unknown LUMEN_PATCH flag %r; ignored", key)
             continue
         from atomrl.lumen.config import LumenConfig
 
