@@ -94,3 +94,13 @@ def test_compare_drops_only_times_below_the_peak(tmp_path, capsys):
     # 20x faster at M16 is real (an untuned shape got a row); 20.6 us at M16384 is 770 PFLOPS
     assert "left out: 1, e.g. [(16384, 67584, 7168, '128x128')]" in out
     assert "geomean 0.052" in out
+
+
+def test_compare_with_one_shape_left(tmp_path, capsys):
+    row = "(16, 7168, 14336, 128x128) | {} | OK\n"
+    for name, us in (("old", 200.0), ("new", 10.5), ("rep", 199.0)):
+        write(tmp_path / f"{name}.log", row.format(us))
+    kernel_ab.compare(*(str(tmp_path / f"{x}.log") for x in ("old", "new", "rep")))
+    out = capsys.readouterr().out
+    assert "noise (old repeat / old): 1 shapes, p50 0.995" in out
+    assert "geomean 0.052, p50 0.052" in out

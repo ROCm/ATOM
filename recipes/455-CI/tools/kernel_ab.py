@@ -104,6 +104,14 @@ def flops_floor_us(shape):
     return 2 * m * n * k / PEAK["bf16" if "bfloat16" in rest else "fp8"] * 1e6
 
 
+def spread(xs):
+    """p5 / p50 / p95; statistics.quantiles needs two values on Python <= 3.12."""
+    if len(xs) < 2:
+        return f"p50 {statistics.median(xs):.3f}" if xs else "no shapes"
+    q = statistics.quantiles(xs, n=20)
+    return f"p5 {q[0]:.3f} p50 {statistics.median(xs):.3f} p95 {q[-1]:.3f}"
+
+
 def gmean(xs):
     return math.exp(sum(math.log(x) for x in xs) / len(xs))
 
@@ -132,15 +140,13 @@ def compare(old_log, new_log, rep_log=None):
         )
         r = {s: v for s, v in r.items() if s not in suspect}
         common = sorted(r)
+    if not r:
+        return
     if rep:
         noise = [rep[s] / old[s] for s in common if s in rep]
-        q = statistics.quantiles(noise, n=20)
-        print(
-            f"noise (old repeat / old): {len(noise)} shapes, p5 {q[0]:.3f} p50 {statistics.median(noise):.3f} p95 {q[-1]:.3f}"
-        )
-    q = statistics.quantiles(list(r.values()), n=20)
+        print(f"noise (old repeat / old): {len(noise)} shapes, {spread(noise)}")
     print(
-        f"new / old: geomean {gmean(r.values()):.3f}, p5 {q[0]:.3f} p50 {statistics.median(r.values()):.3f} p95 {q[-1]:.3f}; "
+        f"new / old: geomean {gmean(r.values()):.3f}, {spread(list(r.values()))}; "
         f"faster > 5%: {sum(v < 0.95 for v in r.values())}, slower > 5%: {sum(v > 1.05 for v in r.values())}"
     )
     print(
