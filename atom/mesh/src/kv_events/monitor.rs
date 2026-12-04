@@ -105,8 +105,11 @@ struct Subscription {
     task: JoinHandle<()>,
     /// The share group of the rank's device pool, if it is in one.
     share: Option<String>,
-    /// Whether the rank keeps some of its blocks private.
+    /// Whether the rank keeps some of its blocks private: its events do not say which, so
+    /// its group is not counted to hold any of them.
     shares_part: bool,
+    /// Whether the rank copies in what the other pools of its group hold.
+    fetches: bool,
 }
 
 impl Subscription {
@@ -117,16 +120,11 @@ impl Subscription {
         Some((holder.lane(), self.status.lock().trust == Trust::Exact))
     }
 
-    /// The rank's share group, its lane and the lane of the blocks its group copies from it,
-    /// while its stream is followed: its own lane unless it keeps some blocks private, and
-    /// then the lane of those it has reported shared, None while it has reported none.
+    /// The rank's share group, its lane and the lane its group copies from, while its
+    /// stream is followed: its own, or None where it keeps some of its blocks private.
     fn shared(&self) -> Option<(&str, Lane, Option<Lane>)> {
         let (lane, _) = self.events()?;
-        let shared = if self.shares_part {
-            self.holder.as_ref()?.shared_lane()
-        } else {
-            Some(lane.clone())
-        };
+        let shared = (!self.shares_part).then(|| lane.clone());
         Some((self.share.as_deref()?, lane, shared))
     }
 }
@@ -167,9 +165,6 @@ pub struct SourceStatus {
     pub dropped_batches: u64,
     /// The rank's blocks in the router's index; null when its partition had no lane left.
     pub indexed_blocks: Option<u64>,
-    /// Those its share group copies from, where it keeps some private; null unless it has
-    /// a lane for them.
-    pub shared_blocks: Option<u64>,
 }
 
 impl KvEventMonitor {
@@ -209,26 +204,16 @@ impl KvEventMonitor {
         }));
         let partition = self.partition(model_id, pool, source.block_size);
         let share = source.share_group();
-        let shares_part = share.is_some() && source.shares_part();
-        let mut holder = partition.hold(status.clone());
-        if shares_part {
-            holder = holder.map(Holder::sharing);
-        }
-        let holder = holder.map(Arc::new);
+        let shares_part = source.shares_part();
+        let fetches = source.fetches();
+        let holder = partition.hold(status.clone()).map(Arc::new);
         match &holder {
-            Some(_) => {
-                let mut status = status.lock();
-                status.indexed_blocks = Some(0);
-                // A rank that shares part of its pool takes its shared lane with the
-                // first event of that tier.
-                status.shared_blocks = shares_part.then_some(0);
-            }
+            Some(_) => status.lock().indexed_blocks = Some(0),
             None => warn!(
                 worker,
                 model_id,
                 pool,
-                "Not indexing the rank's KV events: the 64 lanes of its model and pool are taken \
-                 (one a rank, and one more for a rank that reports blocks it shares in part)"
+                "Not indexing the rank's KV events: the 64 lanes of its model and pool are taken"
             ),
         }
         let task = self
@@ -245,6 +230,7 @@ impl KvEventMonitor {
             task,
             share,
             shares_part,
+            fetches,
         };
         let earlier = self.subscriptions.insert(worker.into(), subscription);
         if earlier.is_some_and(|earlier| earlier.share.is_some()) {
@@ -386,18 +372,18 @@ impl KvEventMonitor {
         if self.shared_ranks.load(Ordering::Relaxed) < 2 {
             return None;
         }
-        let ranks: Vec<(String, String, Lane, Option<Lane>)> = (self.subscriptions.iter())
+        let ranks: Vec<(String, String, Lane, Option<Lane>, bool)> = (self.subscriptions.iter())
             .filter_map(|s| {
                 let (share, lane, shared) = s.shared()?;
-                Some((s.key().clone(), share.to_string(), lane, shared))
+                Some((s.key().clone(), share.to_string(), lane, shared, s.fetches))
             })
             .collect();
         // The lanes each group's followed ranks share, a group's ranks in one partition,
-        // how many ranks it has, and each rank's group. A rank that has reported no block
-        // it shares is of its group and adds no lane.
+        // how many ranks it has, and each rank's group. A rank that keeps some of its
+        // blocks private is of its group and adds no lane.
         let mut groups: Vec<(&str, &Lane, Vec<Lane>, usize)> = Vec::new();
         let mut group_of = Vec::with_capacity(ranks.len());
-        for (_, share, lane, shared) in &ranks {
+        for (_, share, lane, shared, _) in &ranks {
             let same = |(key, first, ..): &(&str, &Lane, Vec<Lane>, usize)| {
                 key == share && Arc::ptr_eq(&first.0, &lane.0)
             };
@@ -409,15 +395,15 @@ impl KvEventMonitor {
             groups[g].3 += 1;
             group_of.push(g);
         }
-        // The workers whose rank shares its group with another, each with its own lane and
-        // those its group shares.
+        // The workers whose rank copies in from a group it shares with another, each with
+        // its own lane and those its group shares.
         let (mut asked, mut lanes) = (Vec::new(), Vec::new());
         for (i, worker) in workers.iter().enumerate() {
             let Some(rank) = ranks.iter().position(|(url, ..)| url == worker.url()) else {
                 continue;
             };
             let (_, _, group, members) = &groups[group_of[rank]];
-            if *members > 1 {
+            if *members > 1 && ranks[rank].4 {
                 asked.push(i);
                 lanes.push([group.as_slice(), &[ranks[rank].2.clone()]].concat());
             }
@@ -588,7 +574,7 @@ impl Rank {
             reset,
         );
         if let Some(holder) = &self.holder {
-            holder.write(reset, batch.events, batch.shared).await;
+            holder.write(reset, batch.events).await;
         }
         None
     }
@@ -1221,7 +1207,7 @@ mod tests {
             let subscription = monitor.subscriptions.get(&urls[rank]).unwrap();
             let holder = subscription.holder.clone().unwrap();
             drop(subscription);
-            holder.write(false, vec![stored(blocks)], vec![]).await;
+            holder.write(false, vec![stored(blocks)]).await;
         }
         let workers: Vec<Arc<dyn Worker>> = (urls.iter())
             .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
@@ -1254,45 +1240,59 @@ mod tests {
         assert_eq!(hits(0.9), [hit(8, 0), None, hit(12, 0), hit(12, 0)]);
     }
 
-    /// A rank that keeps some of its blocks private shares with its group only those its
-    /// stream reports in the shared tier.
+    /// A rank that keeps some of its blocks private adds none to what its group holds, as
+    /// its events do not say which it shares, and copies in what the others hold. A rank
+    /// that does not copy in is copied from all the same.
     #[tokio::test]
-    async fn a_rank_that_keeps_blocks_private_shares_what_it_reports_shared() {
-        const PEER: &str = "http://127.0.0.1:8000@2";
+    async fn a_group_counts_the_ranks_that_share_all_and_serves_those_that_copy_in() {
         let monitor = KvEventMonitor::start().unwrap();
-        let endpoint = free_endpoint();
-        let mut publisher = bind(&endpoint).await;
-        let source = |endpoint: &str| KvEventSource {
-            endpoint: endpoint.into(),
-            topic: "kv".into(),
-            block_size: 4,
-            kv_pool: Some(KvPoolReport {
+        let pool = |share_ratio, fetch| {
+            Some(KvPoolReport {
                 backend: "umbp_pool".into(),
                 address: "unix:///a".into(),
                 group: "atom-5f0e3c9a2b7d41e6".into(),
-                share_ratio: 0.5,
-                fetch: true,
-            }),
-            ..Default::default()
+                share_ratio,
+                fetch,
+            })
         };
-        monitor.attach(WORKER, "model", "regular", 1, source(&endpoint));
-        monitor.attach(PEER, "model", "regular", 2, source("tcp://127.0.0.1:1"));
-        clear_until(&mut publisher, &monitor, |s| s.last_seq == Some(0)).await;
-        // Of its two blocks, the rank shares the first; another tier is dropped.
-        let events = r#"[
-            {"type": "BlockStored", "block_hashes": [11, 12], "token_ids": [1, 2, 3, 4, 5, 6, 7, 8], "block_size": 4},
-            {"type": "BlockStored", "block_hashes": [11], "token_ids": [], "block_size": 4, "medium": "GPU_SHARED"},
-            {"type": "BlockStored", "block_hashes": [12], "token_ids": [], "block_size": 4, "medium": "CPU"}]"#;
-        publish(&mut publisher, "kv", 1, events, 1).await;
-        let status = status_once(&monitor, |s| s.shared_blocks == Some(1)).await;
-        assert_eq!(status.indexed_blocks, Some(2));
-        let dropped = BTreeMap::from([(DropReason::Tier, 1)]);
-        assert_eq!(status.dropped_events, dropped);
-        let workers: Vec<Arc<dyn Worker>> = [WORKER, PEER]
+        // Rank 0 keeps half its blocks private, rank 1 does not copy in, rank 2 does both.
+        let pools = [pool(0.5, true), pool(1.0, false), pool(1.0, true)];
+        let urls: Vec<String> = (0..3)
+            .map(|rank| format!("http://127.0.0.1:8000@{rank}"))
+            .collect();
+        for (rank, (url, kv_pool)) in urls.iter().zip(pools).enumerate() {
+            // Its engine never binds, so only the test writes the rank's lane.
+            let source = KvEventSource {
+                endpoint: "tcp://127.0.0.1:1".into(),
+                topic: "kv".into(),
+                block_size: 4,
+                kv_pool,
+                ..Default::default()
+            };
+            monitor.attach(url, "model", "regular", rank as u32, source);
+        }
+        assert_eq!(monitor.shared_ranks.load(Ordering::Relaxed), 3);
+        let prompt: Vec<u32> = (1..=13).collect();
+        let stored = |blocks: usize| KvEvent::Stored {
+            parent: None,
+            blocks: (0..blocks)
+                .map(|b| StoredBlock {
+                    hash: EngineHash(b as u64 + 1),
+                    tokens: prompt[b * 4..(b + 1) * 4].into(),
+                })
+                .collect(),
+        };
+        for (rank, blocks) in [(0, 3), (1, 2), (2, 1)] {
+            let subscription = monitor.subscriptions.get(&urls[rank]).unwrap();
+            let holder = subscription.holder.clone().unwrap();
+            drop(subscription);
+            holder.write(false, vec![stored(blocks)]).await;
+        }
+        let workers: Vec<Arc<dyn Worker>> = (urls.iter())
             .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
-            .into();
-        let (prompt, device): (Vec<u32>, _) = ((1..=10).collect(), [Some(8), Some(0)]);
-        assert_eq!(monitor.match_workers(&prompt, &workers), device);
+            .collect();
+        let device = [Some(12), Some(8), Some(4)];
+        matched(&monitor, &prompt, &workers, &device).await;
         let counted = TierWeights {
             shared: 0.9,
             stored: 0.0,
@@ -1305,7 +1305,9 @@ mod tests {
                 stored: Some(0),
             })
         };
-        assert_eq!(hits, [hit(8, 0), hit(0, 4)]);
+        // Rank 2 copies in 4 more tokens, up to the 8 rank 1 holds, not the 12 of rank 0;
+        // rank 1 copies nothing in; rank 0 holds more than its group does.
+        assert_eq!(hits, [hit(12, 0), hit(8, 0), hit(4, 4)]);
     }
 
     /// A worker is predicted from its registration to its detach: in the partition of its

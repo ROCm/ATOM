@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, OnceLock, Weak,
+        Arc, Weak,
     },
     time::Duration,
 };
@@ -26,10 +26,7 @@ use super::{
     index::{find_matches, HolderTable, Op, PrefixIndex},
     HolderId, PrefixHash,
 };
-use crate::kv_events::{
-    model::{DropReason, KvEvent},
-    SourceStatus,
-};
+use crate::kv_events::{model::KvEvent, SourceStatus};
 
 /// Admitted batches a partition's writer may fall behind by before its ranks wait.
 const QUEUED_BATCHES: usize = 1024;
@@ -61,14 +58,11 @@ pub(crate) struct Partition {
 }
 
 enum Write {
-    /// A rank's admitted batch; `reset` clears what the rank held first. The events of its
-    /// shared tier go to its `shared` lane, if it has one.
+    /// A rank's admitted batch; `reset` clears what the rank held first.
     Batch {
         holder: HolderId,
-        shared: Option<HolderId>,
         reset: bool,
         events: Vec<KvEvent>,
-        shared_events: Vec<KvEvent>,
         status: Arc<Mutex<SourceStatus>>,
     },
     /// The rank is no longer followed: its blocks leave the index and its lane is free.
@@ -117,9 +111,6 @@ impl Partition {
     pub(crate) fn hold(self: &Arc<Self>, status: Arc<Mutex<SourceStatus>>) -> Option<Holder> {
         take(&self.lanes).map(|id| Holder {
             id,
-            shares_part: false,
-            shared: OnceLock::new(),
-            crowded: AtomicBool::new(false),
             partition: self.clone(),
             status,
         })
@@ -153,15 +144,6 @@ fn take(lanes: &Mutex<u64>) -> Option<HolderId> {
 /// A rank's lane, held while the rank is followed.
 pub(crate) struct Holder {
     id: HolderId,
-    /// The rank's pool shares part of its blocks with its share group and keeps the rest
-    /// private.
-    shares_part: bool,
-    /// The lane of the blocks such a rank shares, taken with the first event of its
-    /// shared tier: a rank whose engine never reports the tier costs its partition one
-    /// lane, not two.
-    shared: OnceLock<HolderId>,
-    /// The shared lane was wanted and all 64 were taken, which warns once.
-    crowded: AtomicBool,
     partition: Arc<Partition>,
     status: Arc<Mutex<SourceStatus>>,
 }
@@ -171,49 +153,12 @@ impl Holder {
         (self.partition.clone(), self.id)
     }
 
-    /// The holder of a rank that shares part of its pool: it takes a lane for the blocks
-    /// the rank shares once the rank reports one.
-    pub(crate) fn sharing(mut self) -> Self {
-        self.shares_part = true;
-        self
-    }
-
-    /// The lane of the blocks the rank shares; None until it has reported one, and when
-    /// all 64 lanes were taken by then.
-    pub(crate) fn shared_lane(&self) -> Option<Lane> {
-        Some((self.partition.clone(), *self.shared.get()?))
-    }
-
-    /// Takes the shared lane for the first batch that carries the shared tier.
-    fn shared_for(&self, shared: &[KvEvent]) -> Option<HolderId> {
-        if !self.shares_part || shared.is_empty() || self.shared.get().is_some() {
-            return self.shared.get().copied();
-        }
-        match take(&self.partition.lanes) {
-            Some(id) => {
-                if self.shared.set(id).is_err() {
-                    let partition = &self.partition;
-                    release(&partition.runtime, &partition.writes, Write::Release(id));
-                }
-            }
-            None if !self.crowded.swap(true, Ordering::Relaxed) => warn!(
-                "Not indexing what a rank shares with its share group: \
-                 the 64 lanes of its model and pool are taken"
-            ),
-            None => {}
-        }
-        self.shared.get().copied()
-    }
-
-    /// Queues an admitted batch, waiting while the writer is behind: `events` of the rank's
-    /// device tier and `shared` of its shared tier.
-    pub(crate) async fn write(&self, reset: bool, events: Vec<KvEvent>, shared: Vec<KvEvent>) {
+    /// Queues an admitted batch, waiting while the writer is behind.
+    pub(crate) async fn write(&self, reset: bool, events: Vec<KvEvent>) {
         let batch = Write::Batch {
             holder: self.id,
-            shared: self.shared_for(&shared),
             reset,
             events,
-            shared_events: shared,
             status: self.status.clone(),
         };
         // The writer runs as long as the partition does.
@@ -226,9 +171,11 @@ impl Holder {
 impl Drop for Holder {
     fn drop(&mut self) {
         let partition = &self.partition;
-        for id in std::iter::once(self.id).chain(self.shared.get().copied()) {
-            release(&partition.runtime, &partition.writes, Write::Release(id));
-        }
+        release(
+            &partition.runtime,
+            &partition.writes,
+            Write::Release(self.id),
+        );
     }
 }
 
@@ -339,46 +286,21 @@ async fn write(
         match write {
             Write::Batch {
                 holder,
-                shared,
                 reset,
                 events,
-                shared_events,
                 status,
             } => {
                 let table = tables.entry(holder).or_default();
                 if reset {
                     table.clear(&mut ops);
                 }
-                let mut dropped: Vec<_> = events
+                let dropped: Vec<_> = events
                     .iter()
                     .filter_map(|event| table.apply(event, &mut ops).err())
                     .collect();
                 partition.index.apply(holder, &mut ops);
-                let indexed = table.len() as u64;
-                let shared_blocks = match shared {
-                    Some(lane) => {
-                        let mut shares = tables.remove(&lane).unwrap_or_default();
-                        if reset {
-                            shares.clear(&mut ops);
-                        }
-                        let rank = &tables[&holder];
-                        dropped.extend(shares.share(rank, &events, &shared_events, &mut ops));
-                        partition.index.apply(lane, &mut ops);
-                        let blocks = shares.len() as u64;
-                        tables.insert(lane, shares);
-                        Some(blocks)
-                    }
-                    None => {
-                        dropped.extend(shared_events.iter().map(|_| DropReason::Tier));
-                        None
-                    }
-                };
                 let mut status = status.lock();
-                status.indexed_blocks = Some(indexed);
-                // Without a shared lane the count stays what attach gave the rank.
-                if shared_blocks.is_some() {
-                    status.shared_blocks = shared_blocks;
-                }
+                status.indexed_blocks = Some(table.len() as u64);
                 for reason in dropped {
                     *status.dropped_events.entry(reason).or_default() += 1;
                 }

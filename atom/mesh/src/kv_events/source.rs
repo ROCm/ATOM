@@ -55,11 +55,12 @@ fn always() -> bool {
 }
 
 impl KvEventSource {
-    /// The share group of the rank: its node, UMBP server and group. Only a rank that copies
-    /// in what its group shares is in one.
+    /// The share group of the rank: its node, UMBP server and group. A rank that does not
+    /// copy in what its group shares (`fetch` off) is in one too: its pool still publishes
+    /// its blocks, and the other ranks of the group copy from it.
     pub(crate) fn share_group(&self) -> Option<String> {
         let pool = self.kv_pool.as_ref()?;
-        let shares = pool.backend == "umbp_pool" && pool.fetch && !pool.group.is_empty();
+        let shares = pool.backend == "umbp_pool" && !pool.group.is_empty();
         // A rank publishes on its own node, an IPC endpoint on the router's.
         let node = (self.endpoint.strip_prefix("tcp://"))
             .and_then(|bound| bound.rsplit_once(':'))
@@ -67,10 +68,15 @@ impl KvEventSource {
         shares.then(|| format!("{node}|{}|{}", pool.address, pool.group))
     }
 
-    /// Whether the rank keeps some of its blocks private: its group then copies from it
-    /// only those it reports in the shared tier, `GPU_SHARED`.
+    /// Whether the rank keeps some of its blocks private. Its events do not say which of
+    /// its blocks its group can copy, so a router counts none of them for its group.
     pub(crate) fn shares_part(&self) -> bool {
         (self.kv_pool.as_ref()).is_some_and(|pool| pool.share_ratio < 1.0)
+    }
+
+    /// Whether the rank copies in what the other pools of its share group hold.
+    pub(crate) fn fetches(&self) -> bool {
+        (self.kv_pool.as_ref()).is_some_and(|pool| pool.fetch)
     }
 
     /// The source as a router reaches it for the worker at `worker_url`.
@@ -218,8 +224,8 @@ mod tests {
         assert!(sources(one("0", 0)).is_err());
     }
 
-    /// Ranks share a group on one node, server and group, and only while they copy in their
-    /// group's, whether they share all their blocks or part of them.
+    /// Ranks share a group on one node, server and group, whether they share all their
+    /// blocks or part of them, and whether or not they copy in their group's.
     #[test]
     fn ranks_share_a_group_on_one_node_server_and_group() {
         let source = |endpoint: &str, worker: &str, pool| {
@@ -252,11 +258,8 @@ mod tests {
         };
         assert_ne!(altered("group", json!("atom-other")), here);
         assert_eq!(altered("share_ratio", json!(0.5)), here);
-        for (field, value) in [
-            ("backend", json!("lmcache")),
-            ("group", json!("")),
-            ("fetch", json!(false)),
-        ] {
+        assert_eq!(altered("fetch", json!(false)), here);
+        for (field, value) in [("backend", json!("lmcache")), ("group", json!(""))] {
             assert_eq!(altered(field, value), None, "{field}");
         }
         let part = |ratio| {
@@ -264,6 +267,13 @@ mod tests {
             source("tcp://*:5557", "http://10.1.2.3:8000", pool).shares_part()
         };
         assert_eq!((part(json!(0.5)), part(json!(1.0))), (true, false));
+        let fetches = |fetch| {
+            let pool = json!({"backend": "umbp_pool", "group": "g", "fetch": fetch});
+            source("tcp://*:5557", "http://10.1.2.3:8000", pool).fetches()
+        };
+        assert_eq!((fetches(json!(true)), fetches(json!(false))), (true, false));
+        let none = source("tcp://*:5557", "http://10.1.2.3:8000", json!(null));
+        assert!(!none.fetches());
         assert_eq!(
             group("tcp://*:5557", "http://10.1.2.3:8000", json!(null)),
             None

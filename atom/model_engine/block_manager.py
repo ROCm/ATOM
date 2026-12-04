@@ -1535,16 +1535,14 @@ class BlockManager:
             if started and self._events_enabled:
                 self._shared_fetches[seq.id] = (seq, local, chain)
             return
-        landed = self.kv.fetch(chain[local:], tokens_of)
-        if landed and self._events_enabled:
-            self._record_fetched(seq, local, chain, range(landed))
+        self.kv.fetch(chain[local:], tokens_of)
 
     def poll_shared_fetches(self) -> None:
         """Index what finished background copies brought in, and report those
         blocks to the event stream. A consumer of the events otherwise never
         learns that this rank holds them, and cannot place the blocks the rank
         then computes after them, whose parent it has not seen stored here."""
-        for owner, indexed in self.kv.poll_fetches() or ():
+        for owner, indexed in self.kv.poll_fetches():
             entry = self._shared_fetches.pop(owner, None)
             if entry is not None and indexed:
                 self._record_fetched(*entry, indexed)
