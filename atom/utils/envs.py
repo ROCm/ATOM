@@ -710,13 +710,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_V4_INDEXER_QSPLIT_MIN_LOGITS": lambda: int(
         os.getenv("ATOM_V4_INDEXER_QSPLIT_MIN_LOGITS", str(1 << 26))
     ),
-    # gfx1250 FP4 indexer: send small steps to AITER's query projection.
+    # gfx1250 FP4 indexer: let AITER select the implementation for prefill
+    # and decode steps within _MAX_FUSED_PROJECT_ROWS. Off always uses the
+    # standalone GEMM and query quantization.
     "ATOM_DSV41_FUSE_WEIGHTS_PROJ": lambda: _flag_env(
         "ATOM_DSV41_FUSE_WEIGHTS_PROJ", "1"
-    ),
-    # Keep 128 rows as the default for existing AITER builds.
-    "ATOM_DSV41_FUSE_WEIGHTS_PROJ_MAX_ROWS": lambda: _nonnegative_int_env(
-        "ATOM_DSV41_FUSE_WEIGHTS_PROJ_MAX_ROWS", 128
     ),
     # DCP sparse (DSA) prefill, "q" transport: when QREP is active, produce the
     # whole DCP group's query heads locally, as decode does, instead of

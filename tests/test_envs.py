@@ -96,19 +96,6 @@ def test_dp_sync_interval_env(monkeypatch, raw, expected):
     assert _get_envs().ATOM_DP_SYNC_INTERVAL == expected
 
 
-@pytest.mark.parametrize(
-    "raw, expected",
-    [(None, 128), ("3071", 3071), ("0", 0), ("-1", 128), ("invalid", 128)],
-)
-def test_dsv41_fuse_weights_proj_max_rows(monkeypatch, raw, expected):
-    name = "ATOM_DSV41_FUSE_WEIGHTS_PROJ_MAX_ROWS"
-    if raw is None:
-        monkeypatch.delenv(name, raising=False)
-    else:
-        monkeypatch.setenv(name, raw)
-    assert _get_envs().ATOM_DSV41_FUSE_WEIGHTS_PROJ_MAX_ROWS == expected
-
-
 class TestEnvsDefaults:
     """Test default values when env vars are NOT set."""
 
