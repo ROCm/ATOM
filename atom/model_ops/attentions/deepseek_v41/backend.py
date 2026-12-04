@@ -294,6 +294,10 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 self.device,
             )
 
+    @property
+    def keeps_checkpoint_state(self) -> bool:
+        return self.engram is not None  # its tables, read when it was built
+
     step_planners = ()
     _decoder_replays = False
     # The model's decode round (`use_decode_round`), None for a model without

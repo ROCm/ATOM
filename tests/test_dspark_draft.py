@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 """The shared DSpark draft base, `atom/models/dspark_draft.py`, on CPU.
 
 - `AllocationCap`, the allocation staging the paged block drafts share
@@ -18,6 +19,7 @@ run on the CPU-only CI job.
 import types
 
 import pytest
+from aiter_stub import atom_without_aiter
 from conftest import gpu_stack_import
 
 
@@ -133,6 +135,42 @@ def test_minimax_m31_dspark_kv_heads_a_rank(monkeypatch, tp, kv_heads):
             types.SimpleNamespace(kv_cache_dtype="fp8"), config, None, layer_num=60
         )
     assert attn.num_kv_heads == kv_heads
+
+
+@pytest.mark.parametrize("heads", [2, 4])
+@pytest.mark.parametrize("window", [0, 64])
+def test_minimax_m31_dspark_rows_per_kv_head(host_staging, window, heads):
+    """A rank holding H KV heads (2 at -tp 2, 4 at attention TP1) gets one
+    table row per (block row, KV head): the one-head row's pages KV-head
+    encoded (page * H + head), its length repeated -- what
+    `sparse_pa_per_row` reads over its collapsed cache view."""
+    import torch
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        m3_dspark = load("atom.models.minimax_m3.dspark")
+
+    def run(heads):
+        draft = m3_dspark.MiniMaxM3DSpark.__new__(m3_dspark.MiniMaxM3DSpark)
+        draft.max_num_seqs, draft._bt16 = 4, None
+        draft.sliding_window = window
+        draft.kv_heads_per_rank = heads
+        pos = torch.tensor([[126, 127, 128], [5, 6, 7], [1, 2, 3]])
+        slots = torch.tensor([[10, 11, 12], [20, 21, 22], [-1, -1, -1]])
+        ctx = torch.tensor([129, 8, 4], dtype=torch.int32)
+        block_tables = torch.tensor([[3, 0], [4, 5], [0, 0]], dtype=torch.int32)
+        md = types.SimpleNamespace()
+        draft.prepare_paged_block(md, block_tables, pos, slots, ctx, [1, 2], 2, 128)
+        return md.dspark_bt16_rows.clone(), md.dspark_ctx_rows.clone()
+
+    tables, lens = run(1)
+    kv_tables, kv_lens = run(heads)
+    rows, P = tables.shape
+    H = heads
+    assert kv_tables.shape == (rows * H, P) and kv_lens.shape == (rows * H,)
+    head_ids = torch.arange(H, dtype=torch.int32).view(1, H, 1)
+    assert torch.equal(kv_tables.view(rows, H, P), tables.unsqueeze(1) * H + head_ids)
+    assert kv_lens.tolist() == [n for n in lens.tolist() for _ in range(H)]
 
 
 # ---- the base draft's defaults --------------------------------------------
@@ -577,16 +615,20 @@ def test_a_draft_accepts_only_the_schemes_it_runs():
     """`check_draft_quant` reads the draft's own quantization (the config
     `Drafter._standalone_draft_config` built from the draft checkpoint): BF16,
     or a pair the draft accepts."""
-    from atom.config import QuantizationConfig
-    from atom.models.dspark_draft import check_draft_quant
+    # A quant config reads AITER's `QuantType`.
+    with atom_without_aiter() as load:
+        QuantizationConfig = load("atom.config").QuantizationConfig
+        check_draft_quant = load("atom.models.dspark_draft").check_draft_quant
 
-    bf16 = types.SimpleNamespace(quantization_config=None)
-    check_draft_quant(QuantizationConfig(bf16), draft="test")
+        bf16 = types.SimpleNamespace(quantization_config=None)
+        check_draft_quant(QuantizationConfig(bf16), draft="test")
 
-    fp8 = types.SimpleNamespace(quantization_config={"quant_method": "fp8"})
-    with pytest.raises(ValueError, match="test draft does not support"):
-        check_draft_quant(QuantizationConfig(fp8), draft="test")
-    check_draft_quant(QuantizationConfig(fp8), draft="test", accepted={_spec_of(fp8)})
+        fp8 = types.SimpleNamespace(quantization_config={"quant_method": "fp8"})
+        with pytest.raises(ValueError, match="test draft does not support"):
+            check_draft_quant(QuantizationConfig(fp8), draft="test")
+        check_draft_quant(
+            QuantizationConfig(fp8), draft="test", accepted={_spec_of(fp8)}
+        )
 
 
 def test_the_drafts_that_skip_the_runs_online_quant():

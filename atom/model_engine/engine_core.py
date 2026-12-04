@@ -140,6 +140,9 @@ class EngineCore:
     # `schedule()`, `on_forward_done(seconds)` after a real forward or a DP
     # dummy forward (`atom.kv_transfer.engine_step_hooks`). None by default.
     step_hooks: tuple = ()
+    # The reason every request ends with as soon as it comes, once the weights
+    # the engine maps are gone for good (`abort_requests`); None: none does.
+    _ends_new: str | None = None
 
     def __init__(self, config: Config, input_address: str, output_address: str):
         self.label = "Engine Core"
@@ -167,7 +170,8 @@ class EngineCore:
         # failed after an in-place write, must not serve.
         self._weight_sync_fenced = False
         self._rl_weights_inconsistent = False
-        # pause_generation .. resume_generation: nothing new is scheduled.
+        # pause_generation .. resume_generation, or a weight cache daemon's
+        # weights_stopped .. weights_in_use: nothing new is scheduled.
         self._generation_paused = False
         self.input_address = input_address
         self.output_address = output_address
@@ -544,6 +548,11 @@ class EngineCore:
     def resume_generation(self) -> None:
         self._generation_paused = False
 
+    def hold_round(self) -> None:
+        """One round of a held engine's loop, for a utility command that
+        waits meanwhile for what its runners do with other engines'."""
+        time.sleep(HELD_POLL_S)
+
     def prepare_weight_sync(self, deadline: float) -> None:
         """Get ready for a weight sync's first update, or raise.
 
@@ -591,6 +600,44 @@ class EngineCore:
         # a prefill scheduler has no preempt_running.
         if scheduler.can_recompute_prompts:
             scheduler.preempt_running()
+
+    def weights_stop_refusal(self) -> str | None:
+        """Why this engine takes no stop of its weights that ends its requests
+        or has them rewritten (None: it does), asked before it pauses: a KV
+        connector exchanges KV with a node the stop does not reach, or keeps
+        it in an offload tier that cannot forget it (`drop_cached_kv`)."""
+        connector = self.scheduler.kv_connector
+        if connector is not None:
+            return (
+                f"its KV connector ({type(connector).__name__}) exchanges or "
+                "keeps KV: a server with one takes no stop or load of its weights"
+            )
+        return None
+
+    def abort_requests(
+        self, reason: str, deadline: float, closed: bool = False
+    ) -> tuple[int, int]:
+        """End every request this engine has as ``reason``: (how many ran,
+        how many waited); ``closed``: and each that comes later, as it comes.
+        No engine that cannot preempt its requests comes here: one with a KV
+        connector was refused before it paused (`weights_stop_refusal`), the
+        others' launches go without the weight cache (`unsupported`)."""
+        running = len(self.scheduler.running)
+        self.prepare_kv_change(weights=False, deadline=deadline)
+        ended = self._end_waiting(reason)
+        if closed:
+            self._ends_new = reason
+        return running, ended - running
+
+    def _end_waiting(self, reason: str) -> int:
+        """End every request that waits as ``reason``; how many. Answered
+        from here: a held engine runs no step to hand them out."""
+        ended = self.scheduler.abort_waiting(reason)
+        rejected = self.scheduler.take_rejected()
+        if rejected:
+            self._release_request_resources(rejected)
+            self.output_queue.put_nowait(rejected)
+        return ended
 
     def busy_loop(self):
         shutdown = False
@@ -970,6 +1017,8 @@ class EngineCore:
             logger.debug(f"{self.label}: put {len(recv_reqs)} reqs to scheduler")
             self.scheduler.extend(recv_reqs)
             self._ingested_seqs += len(recv_reqs)
+            if self._ends_new is not None:
+                self._end_waiting(self._ends_new)
         self._apply_prefix_credit_updates(credit_updates)
         return False
 
@@ -1228,6 +1277,12 @@ class DPEngineCoreProc(EngineCore):
         super().exit()
         if dp_group := getattr(self, "dp_group", None):
             stateless_destroy_torch_distributed_process_group(dp_group)
+
+    def hold_round(self) -> None:
+        # A peer reads its utility command only after the state sync it is
+        # in, which waits for this rank's.
+        self._sync_dp_state(False, False, True)
+        super().hold_round()
 
     def busy_loop(self):
         shutdown = False

@@ -162,7 +162,7 @@ fn parse_worker_type(config: &WorkerConfigRequest) -> WorkerType {
     }
 }
 
-fn determine_runtime_type(
+pub(super) fn determine_runtime_type(
     connection_mode: &ConnectionMode,
     data: &LocalWorkerWorkflowData,
     config: &WorkerConfigRequest,
@@ -171,19 +171,12 @@ fn determine_runtime_type(
         return RuntimeType::Sglang;
     }
 
-    if let Some(ref detected_runtime) = data.detected_runtime_type {
-        match detected_runtime.as_str() {
-            "vllm" => RuntimeType::Vllm,
-            _ => RuntimeType::Sglang,
-        }
-    } else if let Some(ref runtime) = config.runtime {
-        match runtime.as_str() {
-            "vllm" => RuntimeType::Vllm,
-            _ => RuntimeType::Sglang,
-        }
-    } else {
-        RuntimeType::Sglang
-    }
+    // The detected runtime, else the configured one; an unknown name is SGLang.
+    data.detected_runtime_type
+        .as_deref()
+        .or(config.runtime.as_deref())
+        .and_then(|runtime| runtime.parse().ok())
+        .unwrap_or(RuntimeType::Sglang)
 }
 
 fn build_circuit_breaker_config(app_context: &AppContext) -> CircuitBreakerConfig {

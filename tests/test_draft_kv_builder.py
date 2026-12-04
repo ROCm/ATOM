@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Where a draft's pool learns how many rows it has, and who owns one at all.
 
@@ -22,6 +23,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import gpu_stack_import, require_gpu_stack
 from torch import nn
 from transformers import PretrainedConfig
 
@@ -326,7 +328,7 @@ def test_each_tp4_rank_gets_its_head_in_the_pages_its_binding_views(page):
 
 
 def test_the_m31_dspark_draft_is_cut_as_its_attention_views_it(monkeypatch):
-    dspark = pytest.importorskip("atom.models.minimax_m3.dspark", exc_type=ImportError)
+    dspark = gpu_stack_import("atom.models.minimax_m3.dspark")
     from atom.model_ops.minimax_m3.sparse_attn import to_page16_shuffle
 
     monkeypatch.setattr(dspark, "get_tensor_model_parallel_world_size", lambda: 4)
@@ -483,7 +485,7 @@ def test_an_eagle3_draft_attention_is_built_at_the_dtype_of_its_pool(
     """The draft's attention reads its dtype off the config it is built with and its
     pool is built at `draft_kv_dtype`: one value; the target's config keeps its own."""
     # eagle_proposer pulls aiter in through atom.distributed.pcp_utils
-    pytest.importorskip("aiter", reason="the proposer imports aiter at module load")
+    require_gpu_stack(reason="the proposer imports aiter at module load")
     import atom.spec_decode.eagle_proposer as mod
     from atom.config import CompilationConfig, resolve_draft_kv_dtype
 

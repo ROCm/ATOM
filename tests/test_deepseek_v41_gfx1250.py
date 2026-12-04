@@ -18,6 +18,7 @@ from unittest import mock
 
 import pytest
 import torch
+from aiter_stub import importable
 from torch import nn
 
 from atom.models.deepseek_v41.mono import gfx1250
@@ -424,7 +425,7 @@ class Z(int):
 def load(name):
     """kernels/<name>.py with its FlyDSL names (``fx``, ``I32``) bound to the integer stand-in."""
     stub = {}  # without FlyDSL (CI): a stand-in, only while the file loads
-    if importlib.util.find_spec("flydsl") is None:
+    if not importable("flydsl"):
         fl = types.ModuleType("flydsl")
         fl.expr = types.ModuleType("flydsl.expr")
         fl.expr.Int32 = Z
@@ -615,12 +616,14 @@ def test_lds_regions():
 
 
 def test_the_step_kernel_traces_on_several_threads_at_once(monkeypatch):
-    """Four ranks' target kernels traced at once on four threads, compile-only (``ARCH``: no GPU): every trace counts
+    """Four ranks' target kernels traced at once on four threads, compile-only for gfx1250 (``ARCH`` and FlyDSL's own
+    ``FLYDSL_GPU_ARCH``, which it reads in place of the device: the host's GPU is not a gfx1250): every trace counts
     its poll timeouts through its own kernel's counter, and no IR value of one trace reaches another (a module-level
     counter pointer failed this: 'operand from a different MLIRContext', or an LLVM abort).
     """
     pytest.importorskip("flydsl")
     monkeypatch.setenv("ARCH", "gfx1250")
+    monkeypatch.setenv("FLYDSL_GPU_ARCH", "gfx1250")
     from atom.models.deepseek_v41.mono.gfx1250.kernels import device as hx
     from atom.models.deepseek_v41.mono.gfx1250.kernels import step
     from atom.mono.runtime.compile import compile_only
@@ -638,16 +641,17 @@ def test_the_step_kernel_traces_on_several_threads_at_once(monkeypatch):
     def build(rank):
         try:
             launcher = step.build(6, rank, part="target", trd=5)[0]
-            with compile_only():
-                launcher(0, 0, 0, 0, 0, 0, 1.0, 0, 0)
+            launcher(0, 0, 0, 0, 0, 0, 1.0, 0, 0)
         except Exception as error:  # noqa: BLE001 - reported below, per rank
             errors[rank] = error
 
     threads = [threading.Thread(target=build, args=(rank,)) for rank in range(4)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    # one scope for every thread: scoped_env is for one thread at a time
+    with compile_only():
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
     assert not errors, errors
     assert len(seen) == 4 and all(v == {True} for v in seen.values()), seen
     assert (

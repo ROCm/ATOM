@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """
 ATOM OpenAI-compatible API Server.
@@ -13,9 +14,9 @@ Usage:
 """
 
 if __name__ == "__main__":
-    from atom.metrics.prometheus import initialize_metrics
+    from atom.process_env import setup_api_server_metrics
 
-    initialize_metrics()
+    setup_api_server_metrics()
 
 import asyncio
 import contextlib
@@ -50,6 +51,10 @@ from transformers import AutoProcessor, AutoTokenizer
 from atom import SamplingParams
 from atom.entrypoints.chat_utils import has_multimodal_content, parse_chat_messages
 from atom.kv_transfer.disaggregation.chunked_prefill import chunked_topology_supported
+from atom.kv_transfer.disaggregation.mooncake.early_answer import (
+    EarlyAnswerListener,
+    early_answer_address,
+)
 from atom.kv_transfer.disaggregation.mooncake.endpoint import (
     DEFAULT_HANDSHAKE_PORT,
     producer_endpoint,
@@ -59,11 +64,13 @@ from atom.model_engine.llm_engine import InputOutputProcessor, load_tokenizer
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.segment_tokenizer import PrefixEncoding
 from atom.model_engine.sequence import leaves_media_on_prefill, new_token_ids
+from atom.model_loader.weight_cache import session as weight_session
 from atom.multimodal.processing import prepare_multimodal_inputs
 from atom.multimodal.registry import get_native_multimodal_processor
 from atom.observability.tracing import TraceMiddleware, set_request_id
 from atom.observability.tracing import initialize as initialize_tracing
 from atom.observability.tracing import shutdown as shutdown_tracing
+from atom.process_env import scoped_env
 from atom.sampling_params import RequiredChannel
 from atom.structured_output import is_structured
 from atom.structured_output.validation import (
@@ -115,8 +122,10 @@ from .protocol import (
     CompletionRequest,
     ModelCard,
     ModelList,
+    ServerAborted,
     check_media_handoff,
     ended_by_stop,
+    raise_for_server_abort,
     validate_max_tokens,
 )
 from .reasoning import (
@@ -415,9 +424,10 @@ def anthropic_drop_reasoning(request: Any) -> bool:
 
 
 # The engine's `leave_reason` in Anthropic's vocabulary. The scheduler emits
-# exactly seven shapes; the three here line up by name, `stop_<token_id>` is
-# handled below, and `aborted` / `unschedulable: ...` / "" have no counterpart
-# in Anthropic's vocabulary and keep the default.
+# exactly eight shapes; the three here line up by name, `stop_<token_id>` is
+# handled below, `aborted` / `unschedulable: ...` / "" have no counterpart
+# in Anthropic's vocabulary and keep the default, and `server_abort: ...` (a
+# request the server ended itself) is answered as an error before this.
 _ANTHROPIC_STOP_REASON = {
     "eos": "end_turn",
     "max_tokens": "max_tokens",
@@ -1048,15 +1058,19 @@ class _TokenTiming:
 # P offers it in /kv_transfer_info (`early_handoff`), D declares what it can
 # receive (`chunked_receive`), and the router asks P for it per request
 # (`kv_transfer_params.early_handoff`) only for a compatible pair. P then
-# answers at DP dispatch: an NDJSON body whose line 1 is the usual prefill
-# response with chunked-transfer metadata and whose line 2 is written when the
-# prefill ends, so the router holds P's load for the whole prefill and sees a
-# P failure after the early answer.
+# answers when its scheduler first schedules the request's prefill (the
+# Mooncake scheduler connector says when, over `early_answer`): an NDJSON body
+# whose line 1 is the usual prefill response with chunked-transfer metadata
+# and whose line 2 is written when the prefill ends, so the router holds P's
+# load for the whole prefill and sees a P failure after the early answer.
 EARLY_HANDOFF_HEADER = "x-atom-pd-early-handoff"
 EARLY_HANDOFF_DONE_KEY = "atom_pd_prefill_done"
 # Wire version of `early_handoff` / `chunked_receive`.
 EARLY_HANDOFF_VERSION = 1
 _early_handoff_endpoint_cache: list[dict[str, Any] | None] = []
+_early_answer_listener: list[EarlyAnswerListener] = []
+# The token-queue item `_early_answers` posts when P schedules the request.
+_EARLY_SCHEDULED = "pd_early_scheduled"
 
 
 def _mooncake_connector(cfg, role: str) -> dict[str, Any] | None:
@@ -1103,6 +1117,19 @@ def _early_handoff_endpoint() -> dict[str, Any] | None:
             endpoint["tp_size"] = cfg.tensor_parallel_size
     _early_handoff_endpoint_cache.append(endpoint)
     return endpoint
+
+
+def _early_answers() -> EarlyAnswerListener:
+    """Where P's scheduler connectors say an early request was scheduled;
+    bound on first use (an early request implies `_early_handoff_endpoint`)."""
+    if not _early_answer_listener:
+        sub = _mooncake_connector(engine.config, "kv_producer")
+        _early_answer_listener.append(
+            EarlyAnswerListener(
+                early_answer_address(sub.get("handshake_port", DEFAULT_HANDSHAKE_PORT))
+            )
+        )
+    return _early_answer_listener[0]
 
 
 def chunked_receive_capability(cfg) -> dict[str, Any]:
@@ -1192,8 +1219,41 @@ def _prefill_succeeded(finish_reason: str | None) -> bool:
     )
 
 
+async def _wait_until_scheduled(seq, token_queue: asyncio.Queue, transfer_id) -> None:
+    """Hold the early answer until P's scheduler schedules the request's
+    prefill (`_early_answers` posts `_EARLY_SCHEDULED`). A request that ends
+    first and handed its KV off was scheduled, its notice still on the way:
+    answer it, and line 2 follows at once. One that ends otherwise was never
+    prefilled: fail it like a prefill error. The router leaving aborts it."""
+    ended = False
+    try:
+        while True:
+            item = await token_queue.get()
+            if item.get(_EARLY_SCHEDULED):
+                return
+            if item.get("finished", False):
+                ended = True
+                reason = item.get("finish_reason")
+                if _prefill_succeeded(reason):
+                    token_queue.put_nowait(item)  # line 2's
+                    return
+                raise RuntimeError(
+                    "P/D early handoff: prefill ended before it was scheduled "
+                    f"({reason})"
+                )
+    except BaseException:
+        if not ended:
+            with contextlib.suppress(Exception):
+                engine.core_mgr.abort_request(seq.id)
+        engine.io_processor.requests.pop(seq.id, None)
+        raise
+    finally:
+        _early_answers().forget(transfer_id)
+
+
 class _EarlyPrefill:
-    """A prefill whose HTTP answer left at dispatch, until the engine ends it."""
+    """A prefill whose HTTP answer left when P scheduled it, until the engine
+    ends it."""
 
     def __init__(self, seq, token_queue: asyncio.Queue):
         self.seq = seq
@@ -1316,17 +1376,34 @@ async def generate_async(
     except Exception:
         engine.io_processor.requests.pop(seq.id, None)
         raise
-    await _submit_engine_requests([seq])
+    if early_params is None:
+        await _submit_engine_requests([seq])
+    else:
+        transfer_id = early_params["transfer_id"]
+        # Before the submit: P may schedule the request at once.
+        _early_answers().expect(
+            transfer_id,
+            lambda: loop.call_soon_threadsafe(
+                token_queue.put_nowait, {_EARLY_SCHEDULED: True}
+            ),
+        )
+        try:
+            await _submit_engine_requests([seq])
+        except BaseException:
+            _early_answers().forget(transfer_id)
+            raise
 
     if early_params is not None:
         dp_rank = seq.pd_routed_dp_rank
         if dp_rank is None:
             # Admission happened somewhere that does not report the rank, so
             # no D could find this source. Fail closed instead of stranding P.
+            _early_answers().forget(transfer_id)
             with contextlib.suppress(Exception):
                 engine.core_mgr.abort_request(seq.id)
             engine.io_processor.requests.pop(seq.id, None)
             raise RuntimeError("P/D early handoff: DP rank unknown at dispatch")
+        await _wait_until_scheduled(seq, token_queue, transfer_id)
         response = {
             "text": "",
             "token_ids": new_token_ids(),
@@ -1385,6 +1462,7 @@ async def generate_async(
                     engine.core_mgr.abort_request(seq.id)
             engine.io_processor.requests.pop(seq.id, None)
 
+    raise_for_server_abort(finish_reason)
     decoded = decode and not sampling_params.logprobs
     text = delivered_text(all_token_ids) if decoded else ""
     num_tokens_input = (
@@ -1491,6 +1569,7 @@ async def generate_async_multimodal(
                     engine.core_mgr.abort_request(seq.id)
             engine.io_processor.requests.pop(seq.id, None)
 
+    raise_for_server_abort(finish_reason)
     response = {
         "text": delivered_text(all_token_ids),
         "token_ids": all_token_ids,
@@ -1609,6 +1688,9 @@ async def generate_async_fanout(
                 if per_logprobs is not None:
                     per_logprobs[idx].extend(item.get("logprobs") or [])
             if item.get("finished", False):
+                # One the server ended: the others are not waited for (one
+                # the engine had not taken in yet goes on), but aborted below.
+                raise_for_server_abort(item.get("finish_reason"))
                 per_finish_reason[idx] = item.get("finish_reason")
                 finished[idx] = True
         _all_finished = True
@@ -3052,6 +3134,8 @@ async def _chat_completions(
     except ValueError as e:
         logger.error(f"Validation error in {route}: {e}")
         raise HTTPException(status_code=400, detail=str(e))
+    except ServerAborted:
+        raise  # 503 and why, as it is
     except Exception as e:
         logger.exception("Error in %s", route)
         raise HTTPException(status_code=500, detail=str(e)) from e
@@ -3386,6 +3470,8 @@ async def _completions(
     except ValueError as e:
         logger.error(f"Validation error in {route}: {e}")
         raise HTTPException(status_code=400, detail=str(e))
+    except ServerAborted:
+        raise  # 503 and why, as it is
     except Exception as e:
         logger.exception("Error in %s", route)
         raise HTTPException(status_code=500, detail=str(e)) from e
@@ -3673,7 +3759,10 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                     # time the generator runs, so a raise from the collector,
                     # the reasoning filter or a tool parser cut the response
                     # mid-frame with an open block and no terminator.
-                    logger.exception("Error streaming anthropic response")
+                    if isinstance(exc, ServerAborted):
+                        aborted = False  # the engine ended it: nothing to abort
+                    else:
+                        logger.exception("Error streaming anthropic response")
                     for _frame in stream_failure_frames(
                         exc,
                         blocks,
@@ -3779,9 +3868,11 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
             },
         )
     except Exception as e:
-        logger.exception("Error in anthropic_messages")
+        ended = isinstance(e, ServerAborted)  # by the server: 503, as its stream
+        if not ended:
+            logger.exception("Error in anthropic_messages")
         return JSONResponse(
-            status_code=500,
+            status_code=e.status_code if ended else 500,
             content={
                 "type": "error",
                 "error": {"type": "api_error", "message": str(e)},
@@ -4064,7 +4155,10 @@ async def responses_create(raw_request: Request):
                                 yield _frame
                             break
                 except Exception as exc:
-                    logger.exception("Error streaming responses")
+                    if isinstance(exc, ServerAborted):
+                        aborted = False  # the engine ended it: nothing to abort
+                    else:
+                        logger.exception("Error streaming responses")
                     for _frame in responses_stream_failure_frames(
                         exc, emitter, opened=opened
                     ):
@@ -4128,6 +4222,8 @@ async def responses_create(raw_request: Request):
         return JSONResponse(status_code=499, content={"detail": "client disconnected"})
     except ValueError as exc:
         return await value_error_handler(raw_request, exc)
+    except ServerAborted as exc:
+        return await openai_http_error_handler(raw_request, exc)
     except Exception as e:
         logger.exception("Error in responses_create")
         return JSONResponse(
@@ -4163,6 +4259,8 @@ def health_problem() -> str | None:
         return None
     if engine is None or not engine.core_mgr.is_healthy():
         return "Engine workers unavailable"
+    if (lost := weight_session.lost()) is not None:
+        return lost
     dead = _frontend_hub.dead_workers() if _frontend_hub is not None else []
     if dead:
         return f"Front-end workers {dead} exited"
@@ -4319,6 +4417,79 @@ def server_info_body() -> dict:
         "tp_size": cfg.tensor_parallel_size,
         "dp_size": cfg.parallel_config.data_parallel_size,
     }
+
+
+def _model_weight_reply(why: list[str], done: str, said: dict):
+    """``said``: what the daemon answered (`session.change_weights`). 400:
+    refused, the weights are as they were. 409: another stop, load or restore
+    is under way. 503: the daemon could not be asked. 500: not done after it began,
+    and its ``stopped`` / ``server_not_resumed`` say which servers serve
+    nothing until a load (a daemon that went meanwhile aside: `_change`)."""
+    if not why:
+        return {"success": True, "message": done}
+    reply = {"success": False, "message": "\n".join(why)}
+    if "stopped" in said:
+        reply.update(weight_session.server_state(said))
+    status = 400
+    for code, kind in ((500, "failed"), (409, "busy"), (503, "unreachable")):
+        if said.get(kind):
+            status = code
+            break
+    return JSONResponse(reply, status_code=status)
+
+
+@_engine_route("/model_weight/load", methods=["POST"])
+async def model_weight_load(raw_request: Request):
+    """Write the checkpoint at ``model_path`` (another one of this model) into
+    the weights this server has from its weight cache daemon, for every server
+    that has them. Answers once they serve it."""
+    try:
+        body = await raw_request.json()
+    except ValueError:
+        body = None
+    model = body.get("model_path") if isinstance(body, dict) else None
+    if not isinstance(model, str) or not model:
+        return _model_weight_reply(['body must be {"model_path": checkpoint}'], "", {})
+    said: dict = {}
+    why = await asyncio.to_thread(weight_session.change_weights, "load", model, said)
+    return _model_weight_reply(why, f"The weights are now {model}'s.", said)
+
+
+@_engine_route("/model_weight/stop", methods=["POST"])
+async def model_weight_stop():
+    """The servers that have this server's weight cache daemon's weights run
+    nothing on them until a load or a restore."""
+    said: dict = {}
+    why = await asyncio.to_thread(weight_session.change_weights, "stop", None, said)
+    done = "The weights are stopped until a load or a restore."
+    return _model_weight_reply(why, done, said)
+
+
+@_engine_route("/model_weight/restore", methods=["POST"])
+async def model_weight_restore():
+    """The weights this server has from its weight cache daemon as their load
+    left them: the servers undo what they did to them, and what then still
+    differs is written again from the checkpoint. Says what was done."""
+    said: dict = {}
+    why = await asyncio.to_thread(weight_session.change_weights, "restore", None, said)
+    done = "The weights are as their load left them."
+    reply = _model_weight_reply(why, done, said)
+    if why:
+        return reply
+    did = ("undone", "storages_differed", "bytes_rewritten")
+    return {**reply, **{k: said.get(k) for k in did}}
+
+
+@_engine_route("/model_weight/status")
+async def model_weight_status():
+    """The checkpoint this server's weight cache daemon holds."""
+    status = await asyncio.to_thread(weight_session.weights_status)
+    if status is None:
+        detail = "No weight cache daemon holds this server's weights."
+        raise HTTPException(status_code=404, detail=detail)
+    if "error" in status:  # its daemon has gone
+        return JSONResponse(status, status_code=503)
+    return status
 
 
 @_engine_route("/start_profile", methods=["POST"])
@@ -4499,10 +4670,6 @@ def main():
 
         run_daemon(EngineArgs.from_cli_args(args))
         return
-    if envs.ATOM_PRELOAD == "server":
-        from atom.model_loader.weight_cache.preload import record_launch
-
-        record_launch()  # the runners start a daemon with it
 
     _setup_frontend(args)
     if args.grpc_port is not None:
@@ -4753,14 +4920,8 @@ def _frontend_allocator_env():
         )
         yield None
         return
-    os.environ["LD_PRELOAD"] = f"{lib}:{old}" if old else lib
-    try:
+    with scoped_env(LD_PRELOAD=f"{lib}:{old}" if old else lib):
         yield lib
-    finally:
-        if old is None:
-            os.environ.pop("LD_PRELOAD", None)
-        else:
-            os.environ["LD_PRELOAD"] = old
 
 
 def _start_frontend_workers(args) -> None:
@@ -4780,8 +4941,8 @@ def _start_frontend_workers(args) -> None:
     hub.start()
     _frontend_hub = hub
     _metrics_exporter.attach_frontend_board(hub.stats)
-    engine.core_mgr._flush_stream_batch_fn = _flush_local_and_hub(
-        engine.core_mgr._flush_stream_batch_fn, hub
+    engine.core_mgr._flush_stream_batch_fn = chain_flush(
+        engine.core_mgr._flush_stream_batch_fn, hub.flush
     )
     ctx = multiprocessing.get_context("spawn")
     processes = []
@@ -4816,17 +4977,17 @@ def _start_frontend_workers(args) -> None:
     )
 
 
-def _flush_local_and_hub(local_flush, hub):
-    """The engine output thread's per-step flush with a hub: this process's
-    own streams, then each worker's batch. The hub's flush runs even if the
-    local one fails, or every worker's clients would stall."""
+def chain_flush(first, then):
+    """The engine output thread's per-step flush run as `first`, then `then`:
+    with a hub, this process's own streams, then each worker's batch. `then`
+    runs even if `first` fails, or the streams it serves would stall."""
 
     def flush():
         try:
-            if local_flush is not None:
-                local_flush()
+            if first is not None:
+                first()
         finally:
-            hub.flush()
+            then()
 
     return flush
 

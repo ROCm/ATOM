@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 import abc
 import copy
 import logging
@@ -292,6 +295,9 @@ class Drafter(abc.ABC):
     # Whether a serial draft's steps 1+ reuse step 0's sparse top-k
     # (`EagleProposer`); read once by the attention builder.
     share_mtp_indices = False
+    # Whether the draft reads the target's decode `kv_indices` and FlyDSL work
+    # plan; read once by the attention builder, which skips them for no reader.
+    reads_dense_decode_metadata = True
 
     def __init__(self, atom_config: Config, device: torch.device, runner):
         self.config = atom_config
@@ -347,6 +353,12 @@ class Drafter(abc.ABC):
         """Arm lossless speculative sampling, or return None and keep the
         greedy pair. Only a DSpark drafter arms it."""
         return None
+
+    def stage_sampling(self, batch, bs: int, group) -> None:
+        """Stage this drafter's own members of the runner's `sampling`
+        publication for ``batch``'s ``bs`` requests into their host buffers and
+        claim their counts in ``group`` (`ModelRunner.prepare_sample`). Base:
+        none."""
 
     # ---- draft passes ----
     def _declare_draft_graphs(self) -> tuple[DraftGraph, ...]:
@@ -422,11 +434,14 @@ class Drafter(abc.ABC):
                 # running counts are the same number.
                 running_tokens = bs * self.draft_tokens_per_seq
                 runner.running_tokens_per_dp_rank.fill(running_tokens)
+                # A captured pass warms and records inside this context, as the
+                # target's capture loop does under in_hipgraph.
                 set_forward_context(
                     attn_metadata=attn_metadata,
                     atom_config=self.config,
                     context=context,
                     running_tokens_per_dp_rank=runner.running_tokens_per_dp_rank,
+                    in_hipgraph=pass_.will_capture,
                 )
                 self._publish_draft_shape(
                     get_forward_context(),
@@ -637,6 +652,13 @@ class Drafter(abc.ABC):
         if spec is None:
             return
         self.aux_extract = spec.extract
+        # A target that runs some layers on a subset of rows (V4.1 bounded
+        # replay) refuses taps whose rows the draft could not read.
+        check_taps = _descend_wrappers(
+            target_model, lambda m: getattr(m, "check_aux_taps", None)
+        )
+        if check_taps is not None:
+            check_taps(tuple(spec.layer_ids))
         layers = _resolve_decoder_layers(target_model)
         # A tap on an earlier PP stage reaches `take_relayed_aux` instead, so it
         # gets no rows and no hook. install_aux_taps still rejects bad ids.
@@ -659,15 +681,6 @@ class Drafter(abc.ABC):
             ),
         )
         self._captures_aux = True
-        # A target that runs some layers on a subset of rows (V4.1 bounded
-        # replay) moves those layers' captures to their forward rows itself.
-        # The hooks above bind these buffers now, so the target gets the same
-        # tensors.
-        rows_hook = _descend_wrappers(
-            target_model, lambda m: getattr(m, "set_aux_hidden_state_rows", None)
-        )
-        if rows_hook is not None:
-            rows_hook(tuple(spec.layer_ids), tuple(self._aux_buffers))
         logger.info(
             f"{type(self).__name__} aux capture on target layers: {spec.layer_ids}"
         )

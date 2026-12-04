@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # Core pipeline-parallel unit tests (GPU-free).
 
 import argparse
@@ -13,72 +15,33 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 import zmq
+from aiter_stub import stubbed_aiter
+from conftest import MockConfig
 from torch import nn
 
-# pp_comm imports aiter.dist.parallel_state and aiter.ops.communication, which
-# need a GPU build; stub them so the wrapper logic can be tested on CPU.
-# The top-level name is taken back down below.
-_stubbed: list[str] = []
-for _name, _mod in (
-    ("aiter", types.ModuleType("aiter")),
-    ("aiter.ops", types.ModuleType("aiter.ops")),
-    ("aiter.dist", types.ModuleType("aiter.dist")),
-):
-    if _name not in sys.modules:
-        sys.modules[_name] = _mod
-        _stubbed.append(_name)
-
-_ps_stub = sys.modules.get("aiter.dist.parallel_state") or types.ModuleType(
-    "aiter.dist.parallel_state"
-)
-for _fn in (
-    "get_pp_group",
-    "get_tp_group",
-    "init_distributed_environment",
-    "ensure_model_parallel_initialized",
-    "_split_tensor_dict",
-):
-    if not hasattr(_ps_stub, _fn):
-        setattr(_ps_stub, _fn, MagicMock())
-sys.modules["aiter.dist.parallel_state"] = _ps_stub
-
-_comm_stub = sys.modules.get("aiter.ops.communication") or types.ModuleType(
-    "aiter.ops.communication"
-)
-if not hasattr(_comm_stub, "set_custom_all_reduce"):
-    _comm_stub.set_custom_all_reduce = lambda *a, **k: None
-sys.modules["aiter.ops.communication"] = _comm_stub
-
-from atom.config import Config
-from atom.distributed import pp_comm
-from atom.distributed.pp_transport import PPStageTransport
-from atom.model_engine.arg_utils import EngineArgs
-from atom.model_engine.dynamic_chunking import ChunkSizePredictor
-from atom.model_engine.scheduler import (
-    ChunkKind,
-    ScheduledBatch,
-    ScheduledBatchOutput,
-    Scheduler,
-)
-from atom.model_engine.sequence import Sequence, SequenceStatus, SequenceType
-from atom.models.utils import (
-    IntermediateTensors,
-    PPMissingLayer,
-    get_pp_indices,
-    make_layers,
-    pp_holds_embedding,
-)
-from tests.conftest import MockConfig
-
-# Drop the top-level name now that the imports above are bound. The submodules
-# stay -- the connectors reach for them lazily, at call time -- but `aiter`
-# itself has no reader here, and leaving it is what made
-# `pytest.importorskip("aiter")` succeed in every module collected after this
-# one: the skip did not fire, and the real `from aiter import ...` inside the
-# module under test then raised ImportError during collection, which takes the
-# whole run down instead of skipping one file.
-if "aiter" in _stubbed:
-    del sys.modules["aiter"]
+# pp_comm binds `aiter.dist.parallel_state` and `aiter.ops.communication` names
+# at import, which need a GPU build: import it against stand-ins so the
+# wrapper logic can be tested on CPU.
+with stubbed_aiter("aiter.ops", "aiter.ops.communication"):
+    from atom.config import Config
+    from atom.distributed import pp_comm
+    from atom.distributed.pp_transport import PPStageTransport
+    from atom.model_engine.arg_utils import EngineArgs
+    from atom.model_engine.dynamic_chunking import ChunkSizePredictor
+    from atom.model_engine.scheduler import (
+        ChunkKind,
+        ScheduledBatch,
+        ScheduledBatchOutput,
+        Scheduler,
+    )
+    from atom.model_engine.sequence import Sequence, SequenceStatus, SequenceType
+    from atom.models.utils import (
+        IntermediateTensors,
+        PPMissingLayer,
+        get_pp_indices,
+        make_layers,
+        pp_holds_embedding,
+    )
 
 # ---------------------------------------------------------------------------
 # Layer partition
