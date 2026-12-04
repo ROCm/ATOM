@@ -18,8 +18,8 @@ impl PolicyFactory {
         Self::create_from_config_with_tier_weights(config, TierWeights::default())
     }
 
-    /// Create a policy from configuration for a router: a cache-aware one counts the KV
-    /// tiers below a worker's device cache at the router's `tier_weights`
+    /// Create a policy from configuration for a router: a cache-aware or agentic one
+    /// counts the KV tiers below a worker's device cache at the router's `tier_weights`
     pub fn create_from_config_with_tier_weights(
         config: &PolicyConfig,
         tier_weights: TierWeights,
@@ -64,6 +64,7 @@ impl PolicyFactory {
                 cost: AgenticCost {
                     request_token_equivalent: *request_token_equivalent,
                 },
+                tier_weights,
                 eviction_interval_secs: *eviction_interval_secs,
                 max_tree_size: *max_tree_size,
             })),
@@ -75,7 +76,8 @@ impl PolicyFactory {
         Self::create_by_name_with_tier_weights(name, TierWeights::default())
     }
 
-    /// Create a policy by name for a router, a cache-aware one with its `tier_weights`
+    /// Create a policy by name for a router, a cache-aware or agentic one with its
+    /// `tier_weights`
     pub fn create_by_name_with_tier_weights(
         name: &str,
         tier_weights: TierWeights,
@@ -93,7 +95,13 @@ impl PolicyFactory {
                 Some(Arc::new(CacheAwarePolicy::with_config(config)))
             }
             "prefix_hash" | "prefixhash" => Some(Arc::new(PrefixHashPolicy::with_defaults())),
-            "agentic" => Some(Arc::new(AgenticPolicy::default())),
+            "agentic" => {
+                let config = AgenticConfig {
+                    tier_weights,
+                    ..Default::default()
+                };
+                Some(Arc::new(AgenticPolicy::new(config)))
+            }
             _ => None,
         }
     }

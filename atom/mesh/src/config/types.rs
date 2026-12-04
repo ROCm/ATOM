@@ -436,8 +436,9 @@ pub enum PolicyConfig {
 
     /// Lowest prefill cost: in-flight prefill tokens, plus the prompt tokens the
     /// worker's GPU cache does not hold, plus a token charge per in-flight request.
-    /// Cache hits come from the KV event index (`--kv-events`), or from a text tree
-    /// for requests the index cannot match. Prefill and regular pools only.
+    /// Cache hits come from the KV tiers (`--kv-events`): the KV event index, and the
+    /// tiers below a worker's GPU cache at the router's tier weights; or from a text
+    /// tree for requests the index cannot match. Prefill and regular pools only.
     #[serde(rename = "agentic")]
     Agentic {
         /// Tokens charged per in-flight request; keep it equal to the engine's
@@ -749,7 +750,7 @@ impl RouterConfig {
     }
 
     /// What `kv_share_weight` and `kv_storage_weight` count the tiers below a worker's
-    /// device cache for, as each cache-aware policy takes them in its config.
+    /// device cache for, as each cache-aware and agentic policy takes them in its config.
     pub fn kv_tier_weights(&self) -> TierWeights {
         TierWeights {
             shared: self.kv_share_weight,

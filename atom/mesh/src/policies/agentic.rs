@@ -1,7 +1,8 @@
 //! `agentic`: places each request on the worker (`url@rank`) with the lowest
-//! prefill cost, weighing the prefix the worker's GPU KV cache holds against the
-//! prefill queued on it. [`AgenticCost`] scores snapshots and owns no state;
-//! [`AgenticPolicy`] feeds it live hits and load and reports the prefill charge.
+//! prefill cost, weighing the prefix the worker's GPU KV cache holds, and what its
+//! engine takes from the tiers below it at their weights, against the prefill queued
+//! on it. [`AgenticCost`] scores snapshots and owns no state; [`AgenticPolicy`] feeds
+//! it live hits and load and reports the prefill charge.
 
 use std::sync::{Arc, OnceLock};
 
@@ -15,15 +16,8 @@ use super::{
 };
 use crate::{
     core::Worker,
-    kv_index::PrefixMatchProvider,
-    kv_tiers::{TierWeights, TieredHit},
-};
-
-/// The policy counts what a worker's device cache holds by its own KV events: the tiers
-/// below it count for nothing, so the index leaves them out of its walk.
-const DEVICE_ONLY: TierWeights = TierWeights {
-    shared: 0.0,
-    stored: 0.0,
+    kv_tiers::{effective_cached, TierWeights, TieredHit},
+    policies::KvTiers,
 };
 
 /// Text bytes standing in for one token when a request's tokens are unknown.
@@ -57,9 +51,10 @@ impl Default for AgenticCost {
 pub struct Candidate {
     /// Index in the caller's worker list, preserved even after health filtering.
     pub worker_index: usize,
-    /// Leading prompt tokens the worker's GPU KV cache is estimated to hold.
-    /// `None` means unknown and receives no cache credit; `Some(0)` is a known
-    /// miss. Both stay eligible.
+    /// Leading prompt tokens the worker's GPU KV cache is estimated to hold, with
+    /// those its engine will take from a tier below it counted at that tier's
+    /// weight. `None` means unknown and receives no cache credit; `Some(0)` is a
+    /// known miss. Both stay eligible.
     pub cached_tokens: Option<usize>,
     /// Tokens assigned to this worker whose prefill has not completed.
     pub inflight_prefill_tokens: usize,
@@ -67,7 +62,7 @@ pub struct Candidate {
     pub inflight_requests: usize,
 }
 
-/// A candidate's cost and the prefill charge to report on placement.
+/// The candidate selected: its cost, and the prompt tokens its credit does not cover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Selection {
     pub worker_index: usize,
@@ -119,9 +114,13 @@ impl AgenticCost {
 }
 
 /// Configuration for the `agentic` policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AgenticConfig {
     pub cost: AgenticCost,
+    /// With `--kv-events`, what a token a worker's engine takes from a tier below its
+    /// device cache counts for in the cost, against one on its device: `--kv-share-weight`
+    /// and `--kv-storage-weight`. At 0 a tier is not asked.
+    pub tier_weights: TierWeights,
     /// Seconds between text tree evictions; 0 never evicts.
     pub eviction_interval_secs: u64,
     /// Characters each worker keeps in the text tree after an eviction, as
@@ -133,6 +132,7 @@ impl Default for AgenticConfig {
     fn default() -> Self {
         Self {
             cost: AgenticCost::default(),
+            tier_weights: TierWeights::default(),
             eviction_interval_secs: 120,
             max_tree_size: 1 << 26,
         }
@@ -149,14 +149,19 @@ enum Hits {
 
 /// The `agentic` routing policy.
 ///
-/// A request the KV event index can match takes its hits from the index. Others
-/// (without tokens, with media, or with no candidate's events indexed) take them
-/// from a text tree of the requests this policy placed, which only credits the
-/// healthy candidate holding the longest text match.
+/// A request the KV event index can match takes its hits from the KV tiers: what
+/// each worker's device cache holds, and what its engine will copy in from its share
+/// group and load from the store it reads, each counted at its tier's weight. The
+/// worker selected is charged what it computes,
+/// the prompt less every tier's tokens. Others (without tokens, with media, or
+/// with no candidate's events indexed) take their hits from a text tree of the
+/// requests this policy placed, which only credits the healthy candidate holding
+/// the longest text match.
 #[derive(Debug)]
 pub struct AgenticPolicy {
     cost: AgenticCost,
-    kv_events: OnceLock<Arc<dyn PrefixMatchProvider>>,
+    tier_weights: TierWeights,
+    kv_tiers: OnceLock<KvTiers>,
     trees: Arc<DashMap<String, Arc<Tree>>>,
     _eviction_task: Option<PeriodicTask>,
 }
@@ -178,15 +183,23 @@ impl AgenticPolicy {
         });
         Self {
             cost: config.cost,
-            kv_events: OnceLock::new(),
+            tier_weights: config.tier_weights,
+            kv_tiers: OnceLock::new(),
             trees,
             _eviction_task: eviction_task,
         }
     }
 
-    /// Credits cache hits from the KV event index from now on.
-    pub(crate) fn set_kv_events(&self, provider: Arc<dyn PrefixMatchProvider>) {
-        let _ = self.kv_events.set(provider);
+    /// Credits cache hits from the KV tiers from now on: the KV event index, and the
+    /// stores the workers read.
+    pub(crate) fn set_kv_tiers(&self, tiers: KvTiers) {
+        let _ = self.kv_tiers.set(tiers);
+    }
+
+    /// What the tiers below a worker's device cache count for in the cost.
+    #[cfg(test)]
+    pub(crate) fn tier_weights(&self) -> TierWeights {
+        self.tier_weights
     }
 
     /// Forgets a removed worker's text in every tree.
@@ -266,29 +279,35 @@ impl LoadBalancingPolicy for AgenticPolicy {
         };
         // The index cannot match media.
         let matchable = tokens.filter(|_| !info.carries_media);
-        let provider = self.kv_events.get();
-        let index_hits = matchable
-            .zip(provider)
-            .map(|(tokens, provider)| {
-                let hits = provider.tiered_hits(tokens, workers, &DEVICE_ONLY);
-                let device = |hit: Option<TieredHit>| hit.map(|hit| hit.device);
-                hits.into_iter().map(device).collect::<Vec<Option<u32>>>()
-            })
-            .filter(|hits| healthy.iter().any(|&idx| hits[idx].is_some()));
-        let tree = text.map(|_| self.tree(workers[healthy[0]].as_ref()));
-        let (source, hits) = match (index_hits, text.zip(tree.as_deref())) {
-            (Some(hits), _) => (
-                Hits::Index,
-                hits.into_iter()
-                    .map(|hit| hit.map(|tokens| tokens as usize))
-                    .collect(),
-            ),
-            (None, Some((text, tree))) => (
-                Hits::Text,
-                text_hits(tree, text, prompt_tokens, workers, &healthy),
-            ),
-            (None, None) => (Hits::Unmatched, vec![None; workers.len()]),
+        let tiers = self.kv_tiers.get();
+        let tiered = match matchable.zip(tiers) {
+            Some((tokens, tiers)) => {
+                let hits = tiers.tiered_hits(tokens, workers, &self.tier_weights);
+                Some(hits.await).filter(|hits| healthy.iter().any(|&idx| hits[idx].is_some()))
+            }
+            None => None,
         };
+        // A token of a tier below the device counts at the tier's weight: what the
+        // workers are ranked by. The one selected is charged by what it will hold. A hit
+        // that counts for anything is credited one token at least, so that `miss` is of
+        // candidates that hold nothing the policy counts.
+        let credited = |hit: &TieredHit| {
+            let credit = effective_cached(hit, &self.tier_weights);
+            (credit.round() as usize).max(usize::from(credit > 0.0))
+        };
+        let index_hits = tiered
+            .as_ref()
+            .map(|hits| hits.iter().map(|hit| hit.as_ref().map(credited)).collect());
+        let tree = text.map(|_| self.tree(workers[healthy[0]].as_ref()));
+        let (source, hits): (Hits, Vec<Option<usize>>) =
+            match (index_hits, text.zip(tree.as_deref())) {
+                (Some(hits), _) => (Hits::Index, hits),
+                (None, Some((text, tree))) => (
+                    Hits::Text,
+                    text_hits(tree, text, prompt_tokens, workers, &healthy),
+                ),
+                (None, None) => (Hits::Unmatched, vec![None; workers.len()]),
+            };
 
         let candidates: Vec<Candidate> = healthy
             .iter()
@@ -303,8 +322,8 @@ impl LoadBalancingPolicy for AgenticPolicy {
             return (None, RouteDecision::branch(NO_HEALTHY_WORKERS));
         };
         let selected = workers[selection.worker_index].as_ref();
-        if let (Some(tokens), Some(provider)) = (matchable, provider) {
-            provider.on_routed(tokens, selected);
+        if let (Some(tokens), Some(tiers)) = (matchable, tiers) {
+            tiers.on_routed(tokens, selected);
         }
         if let (Some(text), Some(tree)) = (text, &tree) {
             tree.insert(text, selected.url());
@@ -317,13 +336,29 @@ impl LoadBalancingPolicy for AgenticPolicy {
             .max()
             .unwrap_or(0);
         let reused = prompt_tokens - selection.uncached_tokens;
+        // The selected worker computes what neither its device cache holds nor its
+        // engine takes from a tier below it, and its queue is charged that alone: a
+        // copy or a load waits on memory or a store while the GPU serves others. Its
+        // engine reports all of them cached. A store that did not answer
+        // is taken to hold nothing, and the decision then carries no estimate: what the
+        // engine loads from it is not known.
+        let held = (tiered.as_ref()).and_then(|hits| hits[selection.worker_index]);
+        let cached = held.map_or(reused, |hit| {
+            let held = hit.cached().unwrap_or_else(|| hit.on_device());
+            (held as usize).min(prompt_tokens)
+        });
         let ratio =
             |tokens: usize| (prompt_tokens > 0).then(|| tokens as f64 / prompt_tokens as f64);
+        let answered = held.is_none_or(|hit| hit.stored.is_some());
+        let estimate = ratio(cached).filter(|_| answered);
         let selected_known = hits[selection.worker_index].is_some();
         let (branch, estimated_hit_ratio) = match source {
-            Hits::Index if longest == 0 => ("miss", ratio(0).filter(|_| selected_known)),
-            Hits::Index if reused == longest => ("hit", ratio(reused)),
-            Hits::Index => ("relocate", ratio(reused).filter(|_| selected_known)),
+            Hits::Index if longest == 0 => ("miss", estimate.filter(|_| selected_known)),
+            // Another candidate is credited more: its queue outweighed the reuse, whatever
+            // the tiers the selected one takes its own from.
+            Hits::Index if reused != longest => ("relocate", estimate.filter(|_| selected_known)),
+            Hits::Index if held.is_some_and(|hit| hit.shared > 0) => ("shared", estimate),
+            Hits::Index => ("hit", estimate),
             Hits::Text if longest == 0 => ("text_miss", None),
             Hits::Text if reused == longest => ("text_hit", ratio(reused)),
             Hits::Text => ("text_relocate", None),
@@ -335,7 +370,7 @@ impl LoadBalancingPolicy for AgenticPolicy {
                 .then(|| ratio(longest))
                 .flatten(),
             estimated_hit_ratio,
-            prefill_tokens: Some(selection.uncached_tokens),
+            prefill_tokens: Some(prompt_tokens - cached),
         };
         (Some(selection.worker_index), decision)
     }
@@ -359,10 +394,16 @@ impl LoadBalancingPolicy for AgenticPolicy {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use rand::{rngs::StdRng, SeedableRng};
 
     use super::*;
-    use crate::core::BasicWorkerBuilder;
+    use crate::{
+        core::BasicWorkerBuilder,
+        kv_index::PrefixMatchProvider,
+        policies::tiers::testing::{stores, Pool},
+    };
 
     fn candidate(index: usize, cached: Option<usize>, queued: usize, requests: usize) -> Candidate {
         Candidate {
@@ -477,10 +518,11 @@ mod tests {
     }
 
     /// The KV event index's hits by worker URL (unlisted workers are not indexed),
-    /// recording the prompts routed to each worker.
+    /// recording the prompts routed to each worker. As the index does, it leaves a
+    /// tier that counts for nothing out of a hit.
     #[derive(Debug, Default)]
     struct Index {
-        hits: Vec<(&'static str, u32)>,
+        hits: Vec<(&'static str, TieredHit)>,
         routed: std::sync::Mutex<Vec<(usize, String)>>,
     }
 
@@ -489,15 +531,14 @@ mod tests {
             &self,
             _tokens: &[u32],
             workers: &[Arc<dyn Worker>],
-            _: &TierWeights,
+            weights: &TierWeights,
         ) -> Vec<Option<TieredHit>> {
             let hit = |w: &Arc<dyn Worker>| self.hits.iter().find(|(url, _)| *url == w.url());
-            let on_device = |&(_, device): &(&str, u32)| TieredHit {
-                device,
-                shared: 0,
-                stored: Some(0),
+            let counted = |&(_, hit): &(&str, TieredHit)| TieredHit {
+                shared: if weights.shared > 0.0 { hit.shared } else { 0 },
+                ..hit
             };
-            workers.iter().map(|w| hit(w).map(on_device)).collect()
+            workers.iter().map(|w| hit(w).map(counted)).collect()
         }
 
         fn on_routed(&self, tokens: &[u32], worker: &dyn Worker) {
@@ -506,27 +547,51 @@ mod tests {
         }
     }
 
-    fn index(hits: Vec<(&'static str, u32)>) -> Arc<Index> {
+    /// A hit of `device` tokens on the device and `shared` in the share group past them.
+    fn hit(device: u32, shared: u32) -> TieredHit {
+        TieredHit {
+            device,
+            shared,
+            stored: Some(0),
+        }
+    }
+
+    fn tiered(hits: Vec<(&'static str, TieredHit)>) -> Arc<Index> {
         Arc::new(Index {
             hits,
             ..Index::default()
         })
     }
 
-    fn agentic(request_token_equivalent: u64, index: Option<&Arc<Index>>) -> AgenticPolicy {
+    fn index(hits: Vec<(&'static str, u32)>) -> Arc<Index> {
+        let on_device = |(url, device)| (url, hit(device, 0));
+        tiered(hits.into_iter().map(on_device).collect())
+    }
+
+    fn weighing(
+        request_token_equivalent: u64,
+        tier_weights: TierWeights,
+        tiers: Option<KvTiers>,
+    ) -> AgenticPolicy {
         let cost = AgenticCost {
             request_token_equivalent,
         };
         let config = AgenticConfig {
             cost,
+            tier_weights,
             eviction_interval_secs: 0,
             ..AgenticConfig::default()
         };
         let policy = AgenticPolicy::new(config);
-        if let Some(index) = index {
-            policy.set_kv_events(index.clone());
+        if let Some(tiers) = tiers {
+            policy.set_kv_tiers(tiers);
         }
         policy
+    }
+
+    fn agentic(request_token_equivalent: u64, index: Option<&Arc<Index>>) -> AgenticPolicy {
+        let tiers = index.map(|index| KvTiers::new(index.clone(), None));
+        weighing(request_token_equivalent, TierWeights::default(), tiers)
     }
 
     const A: &str = "http://a:8000";
@@ -584,6 +649,149 @@ mod tests {
         workers[1].set_healthy(false);
         let none = (None, NO_HEALTHY_WORKERS, None, None);
         assert_eq!(decide(&policy, &workers, &info).await, none);
+    }
+
+    /// A token a worker's engine takes from a tier below its device cache counts at
+    /// the tier's weight in the cost, and the worker selected is charged what it
+    /// computes: the prompt less what it holds and takes.
+    #[tokio::test]
+    async fn tokens_of_the_tiers_below_the_device_count_at_their_weights() {
+        let workers = workers();
+        let tokens: Vec<u32> = (0..100).collect();
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        // a's device cache holds 20 of the 100 tokens and its share group the 60 that
+        // follow; b's device cache holds 60.
+        let grouped = || tiered(vec![(A, hit(20, 60)), (B, hit(60, 0))]);
+        let shared = |shared| TierWeights {
+            shared,
+            ..Default::default()
+        };
+        let decided = |weights, queued: usize| {
+            let (workers, info) = (&workers, &info);
+            async move {
+                let tiers = KvTiers::new(grouped(), None);
+                let policy = weighing(512, weights, Some(tiers));
+                workers[0].charge_prefill_tokens(queued);
+                let outcome = decide(&policy, workers, info).await;
+                workers[0].release_prefill_tokens(queued);
+                outcome
+            }
+        };
+        // 100 − (20 + 0.9 × 60) = 26 to pay on a, against 40 on b: a copies the 60 in
+        // and computes 20, and its engine reports 80 cached.
+        let copies = (Some(0), "shared", Some(0.8), Some(20));
+        assert_eq!(decided(shared(0.9), 0).await, copies);
+        // 15 queued on a turn that around: 41 against 40.
+        let relocate = (Some(1), "relocate", Some(0.6), Some(40));
+        assert_eq!(decided(shared(0.9), 15).await, relocate);
+        // At half a token each, a pays 50; at nothing, the default, its share group is
+        // not asked.
+        let on_device = (Some(1), "hit", Some(0.6), Some(40));
+        assert_eq!(decided(shared(0.5), 0).await, on_device);
+        assert_eq!(decided(TierWeights::default(), 0).await, on_device);
+    }
+
+    /// `shared` is of a selected worker that is credited the most. One that copies some
+    /// tokens in and is selected because the queue of a worker that holds more
+    /// outweighs them is a `relocate`, as before the tiers counted.
+    #[tokio::test]
+    async fn a_worker_selected_over_one_that_holds_more_is_a_relocation_whatever_it_copies_in() {
+        let workers = workers();
+        let tokens: Vec<u32> = (0..100).collect();
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        // a holds 20 on its device and 10 in its share group: 25 at half a token each,
+        // 75 to pay. b holds 60, with 50 queued: 90.
+        let grouped = tiered(vec![(A, hit(20, 10)), (B, hit(60, 0))]);
+        let weights = TierWeights {
+            shared: 0.5,
+            ..Default::default()
+        };
+        let policy = weighing(512, weights, Some(KvTiers::new(grouped, None)));
+        workers[1].charge_prefill_tokens(50);
+        let relocate = (Some(0), "relocate", Some(0.3), Some(70));
+        assert_eq!(decide(&policy, &workers, &info).await, relocate);
+        workers[1].release_prefill_tokens(50);
+        // Without the queue b is selected for what its device holds.
+        let on_device = (Some(1), "hit", Some(0.6), Some(40));
+        assert_eq!(decide(&policy, &workers, &info).await, on_device);
+    }
+
+    /// Tokens that count for less than half a token are still held: the worker that
+    /// copies them in is not a `miss`, whose estimate is of nothing.
+    #[tokio::test]
+    async fn a_hit_that_counts_for_less_than_a_token_is_not_a_miss() {
+        let workers = workers();
+        let tokens: Vec<u32> = (0..100).collect();
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        // 16 tokens in a's share group at 0.02 each: 0.32 of a token.
+        let grouped = tiered(vec![(A, hit(0, 16)), (B, hit(0, 0))]);
+        let weights = TierWeights {
+            shared: 0.02,
+            ..Default::default()
+        };
+        let policy = weighing(512, weights, Some(KvTiers::new(grouped, None)));
+        let copies = (Some(0), "shared", Some(0.16), Some(84));
+        assert_eq!(decide(&policy, &workers, &info).await, copies);
+        // With nothing held anywhere it is a miss, of which the estimate is 0.
+        let empty = tiered(vec![(A, hit(0, 0)), (B, hit(0, 0))]);
+        let policy = weighing(512, weights, Some(KvTiers::new(empty, None)));
+        let (_, branch, estimate, charged) = decide(&policy, &workers, &info).await;
+        assert_eq!((branch, estimate, charged), ("miss", Some(0.0), Some(100)));
+    }
+
+    /// What a worker's engine will load from the store it reads counts at the storage
+    /// weight, past what its device cache will hold.
+    #[tokio::test]
+    async fn tokens_a_worker_loads_from_its_store_count_at_the_storage_weight() {
+        let workers = workers();
+        let tokens: Vec<u32> = (0..100).collect();
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        // The store holds the prompt's first 80 tokens, in chunks of 10, for both
+        // workers; a's device cache holds 20 and b's 60.
+        let outcome = |stored: f64, answers: bool| {
+            let (workers, info) = (&workers, &info);
+            async move {
+                let pool = Arc::new(Pool::default());
+                pool.held.store(8, Ordering::Relaxed);
+                pool.fail.store(!answers, Ordering::Relaxed);
+                let stores = stores(pool.clone(), &[A, B], 10, 0).await;
+                let index = index(vec![(A, 20), (B, 60)]);
+                let weights = TierWeights {
+                    stored,
+                    ..Default::default()
+                };
+                let policy = weighing(512, weights, Some(KvTiers::new(index, Some(stores))));
+                let outcome = decide(&policy, workers, info).await;
+                (outcome, pool.asked.load(Ordering::Relaxed))
+            }
+        };
+        // 20 + 0.5 × 60 on a against 60 + 0.5 × 20 on b: b loads 20, computes 20, and
+        // its engine reports 80 cached. The store is asked once.
+        let loads = (Some(1), "hit", Some(0.8), Some(20));
+        assert_eq!(outcome(0.5, true).await, (loads, 1));
+        // At a weight of 1 a load is as good as a device hit: 80 on either, a tie.
+        let (tie, _) = outcome(1.0, true).await;
+        assert_eq!((tie.2, tie.3), (Some(0.8), Some(20)));
+        // At nothing the store is not asked.
+        let on_device = (Some(1), "hit", Some(0.6), Some(40));
+        assert_eq!(outcome(0.0, true).await, (on_device, 0));
+        // A store that does not answer counts for nothing: b by what its device holds,
+        // charged the 40 its device does not. What its engine then loads is not known,
+        // so the decision carries no estimate.
+        let unanswered = (Some(1), "hit", None, Some(40));
+        assert_eq!(outcome(0.5, false).await, (unanswered, 1));
     }
 
     #[tokio::test]

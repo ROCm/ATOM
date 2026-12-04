@@ -43,11 +43,6 @@ impl KvTiers {
         hits
     }
 
-    /// The KV event index alone, for a policy that counts a worker's device cache only.
-    pub(crate) fn index(&self) -> Arc<dyn PrefixMatchProvider> {
-        self.index.clone()
-    }
-
     /// Predicts that `worker` will hold `tokens`, routed to it.
     pub(crate) fn on_routed(&self, tokens: &[u32], worker: &dyn Worker) {
         self.index.on_routed(tokens, worker);
