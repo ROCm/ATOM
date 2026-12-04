@@ -709,3 +709,21 @@ def test_the_standard_path_fallback_sees_zero_pad_rows(m3, world, monkeypatch):
     out = moe._tp_small_forward(torch.full((8, 4), 3.0))
     torch.testing.assert_close(out[:5], torch.full((5, 4), 21.0))
     assert out[5:].abs().sum() == 0
+
+
+def test_the_load_probe_builds_the_masked_router_too(m3, world, monkeypatch):
+    """Where aiter masks pad rows itself, `post_load` also runs every probe row
+    count with a row-count tensor, so graph capture builds nothing new."""
+    monkeypatch.setattr(m3, "_route_takes_valid_rows", lambda: True)
+    seen = []
+
+    def serves(hidden, valid=None):
+        seen.append((hidden.shape[0], None if valid is None else int(valid)))
+        return hidden
+
+    moe = _small_moe(world, [])
+    moe.tp_small = {"router_weight": torch.ones(2, 8)}
+    moe._tp_small_chain = serves
+    moe.post_load()
+    probes = [rows for window in m3.TP_SMALL_WINDOWS.values() for rows in window]
+    assert seen == [(rows, v) for rows in probes for v in (None, rows)]

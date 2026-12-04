@@ -197,11 +197,16 @@ def _tp_mega_layer(config: PretrainedConfig, layer_id: int) -> bool:
 
 
 # The row windows aiter's MoE chain serves (`MiniMaxM3MoE.tp_small_rows`),
-# each with the row counts probed at load (the graph buckets inside it):
-# 1-16 requests of a DSpark k=7 decode step (the mono path, where enabled,
-# takes the smallest of them itself), and 57-64 requests (aiter's 449-512 row
-# chain); between and above them MegaMoE is the faster kernel.
+# each with the row counts probed at load: 1-16 requests of a DSpark k=7
+# decode step (the mono path, where enabled, takes the smallest of them
+# itself), and the 64-request bucket of a DSpark k=7 step (aiter's 449-512
+# row chain, which compiles one set of kernels for every row count of its
+# window, so one probe covers it); between and above them MegaMoE is the
+# faster kernel.
 TP_SMALL_WINDOWS = {(8, 128): (8, 64, 128), (449, 512): (512,)}
+# (window -> logged once per process: the warning names an expected setup,
+# e.g. an aiter without the 449-512 row chain, not a per-layer problem)
+_TP_SMALL_WINDOW_WARNED: set[tuple[int, int]] = set()
 
 
 @functools.cache
@@ -212,9 +217,11 @@ def _route_takes_valid_rows() -> bool:
         import inspect
 
         from aiter.fused_moe import moe_route_quant
-    except ImportError:
+
+        return "num_valid_rows" in inspect.signature(moe_route_quant).parameters
+    except (ImportError, TypeError, ValueError):
+        # (no aiter, or an entry without a Python signature: zero the rows)
         return False
-    return "num_valid_rows" in inspect.signature(moe_route_quant).parameters
 
 
 def _rope_theta(config: PretrainedConfig) -> float:
@@ -587,8 +594,9 @@ class MiniMaxM3MoE(nn.Module):
 
         # A graph bucket's pad rows hold stale activations: they must route
         # like zero rows. An aiter router that takes the real row count
-        # (`num_valid_rows`) masks them inside its launch; otherwise zero them
-        # here first (one more pass over the rows).
+        # (`num_valid_rows`) reads them as zeros inside its launch -- routes
+        # and both input quants, so the folded shared expert sees zero codes
+        # too; otherwise zero them here first (one more pass over the rows).
         rows = hidden_states.shape[0]
         valid = pass_scheduled_tokens_gpu(rows)
         if valid is not None and not _route_takes_valid_rows():
@@ -688,16 +696,26 @@ class MiniMaxM3MoE(nn.Module):
                         dtype=torch.bfloat16,
                         device=weight.device,
                     )
-                    if self._tp_small_chain(hidden) is None:
+                    # Both router variants a step can launch: without and, where
+                    # aiter masks pad rows itself, with the step's row count.
+                    counts = [None]
+                    if _route_takes_valid_rows():
+                        counts.append(
+                            torch.full(
+                                (1,), rows, dtype=torch.int32, device=weight.device
+                            )
+                        )
+                    if any(self._tp_small_chain(hidden, c) is None for c in counts):
                         why = f"aiter's router chain serves no {rows}-row step"
                         break
             except NotImplementedError as error:
                 why = str(error)
             if why is None:
                 kept.append(window)
-            else:
+            elif window not in _TP_SMALL_WINDOW_WARNED:
+                _TP_SMALL_WINDOW_WARNED.add(window)
                 logger.warning(
-                    "%s: %d-%d row steps stay on MegaMoE (%s)",
+                    "%s (and every such block): %d-%d row steps stay on MegaMoE (%s)",
                     self.layer_name,
                     *window,
                     why,
