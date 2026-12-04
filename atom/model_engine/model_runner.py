@@ -4928,6 +4928,20 @@ class ModelRunner:
 
     @torch.inference_mode()
     def capture_cudagraph(self):
+        # Every rank of every engine agrees (`group_agree`) before each step that runs
+        # collectives, so a rank that fails does not strand the others: its exceptions are
+        # kept in `capture_failure` and told at the next vote, where every rank stops.
+        group = self.capture_group
+        if group is not None:
+            # Vote before `warmup_exchange()` (a cross-rank all-to-all): if releasing
+            # the old graphs or host prep failed on any rank, every rank stops here.
+            agreed = group_agree(self.capture_failure is None, group)
+            self.capture_voted = True  # what raises before this is told there
+            if not agreed:
+                raise self.capture_failure or RuntimeError(
+                    "a peer rank failed during the capture"
+                )
+
         # M3 indexer-only CP puts an all-to-all in the captured decode path, and
         # NCCL sets up peer connections on a group's FIRST collective -- doing
         # that inside a capture hangs. warmup_model() does not cover it: its
@@ -4936,12 +4950,10 @@ class ModelRunner:
         from atom.distributed.indexer_cp import warmup_exchange
 
         full_q_len = self.drafter.mtp_k + 1 if hasattr(self, "drafter") else 1
-        warmup_exchange(self.device, self.config.max_num_seqs * full_q_len)
-
-        # Every rank of every engine agrees (`group_agree`) before each step that runs
-        # collectives, so a rank that fails does not strand the others: its exceptions are
-        # kept in `capture_failure` and told at the next vote, where every rank stops.
-        group = self.capture_group
+        try:
+            warmup_exchange(self.device, self.config.max_num_seqs * full_q_len)
+        except Exception as exc:  # noqa: BLE001 - told at the next vote
+            self.note_capture_failure(exc)
 
         tr_hybrid = self._tr_hybrid_active()
         if tr_hybrid:
@@ -5106,16 +5118,16 @@ class ModelRunner:
             return self._build_capture(stage_and_build, *args, **kwargs)
 
         # Entering `graph_capture()` agrees the custom all-reduce's capture path across the
-        # ranks (a collective), so a rank that failed before this point says so first.
-        if group is not None:
-            agreed = group_agree(self.capture_failure is None, group)
-            self.capture_voted = True  # what raises before this is told there
-            if not agreed:
-                raise self.capture_failure or RuntimeError(
-                    "a peer rank failed during the capture"
-                )
+        # ranks (a collective), so a rank that failed in `warmup_exchange` or setup says so.
+        if group is not None and not group_agree(self.capture_failure is None, group):
+            raise self.capture_failure or RuntimeError(
+                "a peer rank failed during the capture"
+            )
         with pause_gc(), graph_capture(), self.capture_profiler as prof:
+            failed = False
             for max_q_len in q_buckets:
+                if failed:
+                    break
                 capture_range = (
                     tqdm.tqdm(self.capture_sizes)
                     if self.rank == 0
@@ -5174,6 +5186,7 @@ class ModelRunner:
                     if group is not None and not group_agree(
                         self.capture_failure is None, group
                     ):
+                        failed = True
                         break  # every rank stops here, paired
                     try:
                         # Warmup
@@ -5398,12 +5411,10 @@ class ModelRunner:
                     )
                 except Exception as exc:  # noqa: BLE001 - told at the next vote
                     self.note_capture_failure(exc)
-                if (
-                    mode is None
-                    and group is not None
-                    and not group_agree(self.capture_failure is None, group)
+                if group is not None and not group_agree(
+                    self.capture_failure is None, group
                 ):
-                    break  # the warmup pass runs the model's collectives
+                    return  # every pass runs the model's collectives: stop paired
                 try:
                     self._run_capture_prefill(*step, mode)
                 except Exception as exc:  # noqa: BLE001 - told at the next vote
@@ -5441,12 +5452,10 @@ class ModelRunner:
                         self.running_tokens_per_dp_rank.fill(step[1].scheduled_tokens)
                     except Exception as exc:  # noqa: BLE001 - told at the next vote
                         self.note_capture_failure(exc)
-                    if (
-                        mode is None
-                        and group is not None
-                        and not group_agree(self.capture_failure is None, group)
+                    if group is not None and not group_agree(
+                        self.capture_failure is None, group
                     ):
-                        break  # the warmup pass runs the model's collectives
+                        return  # every pass runs the model's collectives: stop paired
                     try:
                         self._run_capture_prefill(*step, mode)
                     except Exception as exc:  # noqa: BLE001 - told at the next vote

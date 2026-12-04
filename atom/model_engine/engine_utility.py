@@ -1110,8 +1110,9 @@ class EngineUtilityHandler:
             self.graphs_fault = None
         elif (
             status == "failed"
+            and error is not None
             and _CA_GRAPH_BUFFER_MISMATCH in error
-            and not all(v["ca_recoverable"] for v in values)
+            and not (values and all(v["ca_recoverable"] for v in values))
         ):
             self.graphs_fault = ("blocked", error)
         else:

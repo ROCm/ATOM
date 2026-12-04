@@ -364,9 +364,27 @@ class LLMEngine:
                 )
             except TimeoutError as exc:
                 self._wedged_scope = scope.pop_all()  # as below
-                raise RuntimeError(
-                    f"restart required: no engine answered: {exc}"
-                ) from exc
+                capture_s = time.perf_counter() - drained
+                return {
+                    "recaptured": False,
+                    "restart_required": True,
+                    "phases": {
+                        "drain_s": drained - started,
+                        "capture_s": capture_s,
+                        "total_s": time.perf_counter() - started,
+                    },
+                    "engines": [
+                        {
+                            "engine": i,
+                            "status": "wedged",
+                            "graphs": "failed",
+                            "capture_s": capture_s,
+                            "error": f"no engine answered: {exc}",
+                            "restart_required": True,
+                        }
+                        for i in range(self.data_parallel_size)
+                    ],
+                }
             engines = [
                 {"engine": i, **reply["result"]} for i, reply in enumerate(replies)
             ]

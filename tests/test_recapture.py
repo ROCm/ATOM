@@ -349,6 +349,26 @@ def test_a_failure_that_leaves_the_all_reduce_buffers_unequal_cannot_be_retried_
     assert handler.runner_mgr.payloads[0].args[0].startswith("restart required")
 
 
+def test_a_non_ok_mismatch_reply_with_no_ok_values_stays_blocked_and_none_error_is_safe():
+    # Every rank answered with a non-ok RpcResult (`values == []`): all([]) would be True
+    # if unguarded, misclassifying the mismatch as recoverable.
+    handler = _handler(
+        _engine(_idle()),
+        _Runners(RpcResult("id", 0, error=_MISMATCH, unanswered=False)),
+    )
+
+    result = handler._handle_recapture({})["result"]
+
+    assert result["status"] == "failed" and result["restart_required"] is True
+    assert handler.graphs_fault[0] == "blocked"
+
+    # A failed status with error=None must not TypeError on `_CA_GRAPH_BUFFER_MISMATCH in error`.
+    handler2 = _handler(_engine(_idle()), _Runners(_rank("failed", None)))
+    result2 = handler2._handle_recapture({})["result"]
+    assert result2["status"] == "failed" and result2["restart_required"] is False
+    assert handler2.graphs_fault == ("failed", None)
+
+
 # -- the runner ----------------------------------------------------------------------
 
 
@@ -786,6 +806,87 @@ def test_a_recapture_stops_every_rank_at_the_vote_before_a_warmup(
     assert world.agree == [True] and runner.capture_failure is None
 
 
+def test_a_recapture_votes_before_the_record_pass_of_prefill_req_and_tr_graphs(
+    model_runner, monkeypatch
+):
+    # Failure in `_build_capture` on the second pass ("record_req") must vote before
+    # `_run_capture_prefill` so peers do not enter collectives alone, and must return
+    # instead of continuing to a second bucket.
+    world = _World()
+    runner = _prefill_runner(
+        model_runner, monkeypatch, group=world.group, agree=world.group_agree
+    )
+    runner.attn_metadata_builder.prefill_req_graph_sizes = [4, 2]
+    calls = 0
+
+    def fail_on_record(builder, *args):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("build failed on record_req")
+        return None, SimpleNamespace(scheduled_tokens=3)
+
+    runner._build_capture = fail_on_record
+    model_runner.ModelRunner._record_prefill_req_graphs(runner)
+
+    assert runner.ran == [None], "warmup ran, record_req did not, bucket 2 did not"
+    assert world.agree == [True, False]
+    assert isinstance(runner.capture_failure, RuntimeError)
+
+    # Same contract for `_record_tr_graphs` on mode == "record".
+    world_tr = _World()
+    monkeypatch.setattr(
+        model_runner,
+        "envs",
+        SimpleNamespace(ATOM_TOKEN_GRAPH_SIZES=(64, 32)),
+    )
+    tr_runner = _prefill_runner(
+        model_runner, monkeypatch, group=world_tr.group, agree=world_tr.group_agree
+    )
+    tr_runner.warmup_max_tokens = lambda: 128
+    tr_runner.attn_metadata_builder.build_for_token_graph_capture = object()
+    tr_calls = 0
+
+    def fail_tr_record(builder, *args):
+        nonlocal tr_calls
+        tr_calls += 1
+        if tr_calls == 2:
+            raise RuntimeError("build failed on record")
+        return None, SimpleNamespace(scheduled_tokens=64)
+
+    tr_runner._build_capture = fail_tr_record
+    model_runner.ModelRunner._record_tr_graphs(tr_runner)
+
+    assert tr_runner.ran == [None]
+    assert world_tr.agree == [True, False]
+    assert isinstance(tr_runner.capture_failure, RuntimeError)
+
+
+def test_capture_cudagraph_votes_before_warmup_exchange(model_runner, monkeypatch):
+    # If release_cudagraphs/empty_cache left `capture_failure` set, `capture_cudagraph`
+    # must agree and raise BEFORE calling `warmup_exchange` (a cross-rank all-to-all).
+    from atom.distributed import indexer_cp
+
+    world = _World()
+    monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
+    warmed = []
+    monkeypatch.setattr(
+        indexer_cp, "warmup_exchange", lambda *a, **k: warmed.append(a)
+    )
+    runner = SimpleNamespace(
+        capture_group=world.group,
+        capture_failure=RuntimeError("release failed"),
+        capture_voted=False,
+    )
+
+    with pytest.raises(RuntimeError, match="release failed"):
+        model_runner.ModelRunner.capture_cudagraph(runner)
+
+    assert runner.capture_voted is True
+    assert world.agree == [False]
+    assert warmed == [], "warmup_exchange must not run after a failed release"
+
+
 def _drafter(model_runner, group):
     runner = SimpleNamespace(
         rank=1, capture_sizes=[1], capture_group=group, capture_failure=None
@@ -943,6 +1044,7 @@ def _llm(mgr):
     engine = LLMEngine.__new__(LLMEngine)
     engine.core_mgr = mgr
     engine._wedged_scope = None
+    engine.data_parallel_size = 2
     return engine
 
 
@@ -990,9 +1092,11 @@ def test_engines_that_do_not_answer_after_their_watchdogs_leave_the_hold_in_plac
     mgr = _Mgr(fail=TimeoutError("no reply"))
     engine = _llm(mgr)
 
-    with pytest.raises(RuntimeError, match="restart required"):
-        engine.recapture()
+    report = engine.recapture()
 
+    assert report["recaptured"] is False and report["restart_required"] is True
+    assert [e["status"] for e in report["engines"]] == ["wedged", "wedged"]
+    assert all(e["restart_required"] for e in report["engines"])
     assert ("reopen",) not in mgr.log
     # Engines that never answered push nothing: the front end says it for them, to
     # /health and to the metrics.
