@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A TP rank's share of a model's widths (``atom.mono.plan.shard``), and V4.1's
 ``Dims`` built on it at every TP size mono serves."""
 
@@ -44,7 +45,11 @@ def test_v41_dims_tile_the_full_model(tp):
     d = Dims(tp)
     assert d.heads * tp == 64 and d.groups * tp == 8
     assert d.o_rows == d.groups * 1024 and d.group_k == 8 * 512
-    assert d.inter_real * tp == 2304 and d.sh_inter * tp == 2304
+    assert d.inter_real * tp == 2304
+    # the shared expert's share, computed as split; stored as the loader pads it to the group32 FP8 GEMM's 64-k
+    # step (SHARED_PAD): at TP8 288 stored as 320
+    assert d.sh_inter * tp == 2304
+    assert d.sh_stored == {2: 1152, 4: 576, 8: 320}[tp]
     assert d.inter % 128 == 0 and 0 <= d.inter - d.inter_real < 128
     assert d.down_scale_cols % 8 == 0 and d.down_scale_cols >= d.inter // 32
     # ug covers the real width, a task of 32 ug_groups columns, inside the
@@ -58,5 +63,5 @@ def test_v41_dims_tile_the_full_model(tp):
 def test_v41_dims_at_tp8_leave_a_ragged_head_tile():
     d = Dims(8)
     assert (d.heads, d.head_tiles.count, d.head_tiles.ragged) == (8, 1, True)
-    # the shared expert's down projection: K = 288, a last quarter FP8 step
-    assert d.sh_inter % 64 == 32
+    # the shared expert's down projection: K = 288 computed (a last half FP8 step), rows stored 320 long
+    assert (d.sh_inter, d.sh_stored, d.shared_tasks) == (288, 320, 18)

@@ -106,7 +106,15 @@ from atom.models.glm52.mono.kernels.layout import (
     dcp_summary_index,
     dcp_uv_owner,
     dn_tile,
+    down_index_vector,
     down_prefetch_batch,
+    down_shared_hoisted,
+    down_units_per_wave,
+    down_waves_per_row_group,
+    o_stage_words,
+    q_b_stage_words,
+    qkv_prefetch_first,
+    qkv_sample_tile_rows,
     down_x_words,
     fp8_kv_upper_pair_lane,
     fp8_pe_upper_pair_lane,
@@ -131,6 +139,7 @@ from atom.models.glm52.mono.kernels.layout import (
     ug_split,
     ptpc_stage_chunk,
     ug_task_rounds,
+    uv_by_head,
 )
 from atom.models.glm52.mono.kernels.geometry import (
     CM_DEV,
@@ -141,10 +150,12 @@ from atom.models.glm52.mono.kernels.geometry import (
     THREADS,
     TL_COLS,
 )
+from atom.mono.plan.build_key import source_digest
 from atom.mono.plan.tiles import (
     atom_mxfp4_scale_index,
     atom_mxfp4_scale_pair,
 )
+from atom.mono.device.lane_max import lane_amax, lane_max
 from atom.mono.device.ops import (
     bpermute_i32,
     div_rn,
@@ -154,7 +165,6 @@ from atom.mono.device.ops import (
     mem_realtime,
     read_lane_i32,
     spin_pause,
-    wave_umax_dpp,
     write_lane_i32,
 )
 from atom.mono.device.ops import exp as _exp
@@ -165,6 +175,7 @@ from atom.mono.device.ops import rcp as _rcp
 from atom.mono.device.ops import rsq as _rsq
 from atom.mono.device.ops import rsrc as _rsrc
 from atom.mono.device.ops import uniform as _uniform
+from atom.mono.device.ops import uniform_below as _uniform_below
 from atom.mono.device.ops import uniform_f32 as _uniform_f32
 from atom.mono.device.ops import xred as _xred
 from atom.mono.device.ops import xshfl as _xshfl
@@ -269,6 +280,11 @@ def build_glm5_monokernel(
     int64 ``[sum(task counts), TL_COLS]`` (start, hint seen, inputs staged, compute
     done, end, then free debug marks) in ``stage_tasks`` order.
     """
+    # Shared retry primitives can be outside FlyDSL's traced helper walk.
+    # Capture their contents in the real launcher's scalar closure cache key.
+    source_key = source_digest(
+        "models/glm52/mono/kernels", "mono/device", "mono/plan", "mono/polling.py"
+    )
     assert uv_scale_rows in (64, 128)
     assert heads % WAVES == 0, "split attention maps one local head to each wave"
     assert kv_cache_dtype in ("bf16", "fp8")
@@ -276,8 +292,12 @@ def build_glm5_monokernel(
     assert rope_dtype in ("fp32", "bf16")
     attention_weight = AttentionWeight(attention_weight)
     cache_layout = as_kv_cache_layout(kv_cache_layout)
-    attention_bf16 = attention_weight is AttentionWeight.BF16
+    # q_a/kv_a, q_b and W_o follow `attention_*`; W_UK / W_UV follow
+    # `absorb_ptpc`: production keeps them per-tensor FP8 on a BF16 checkpoint.
+    attention_bf16_rows = attention_weight is AttentionWeight.BF16_ABSORB_FP8
+    attention_bf16 = attention_bf16_rows or attention_weight is AttentionWeight.BF16
     attention_ptpc = attention_weight is AttentionWeight.FP8_PTPC
+    absorb_ptpc = attention_ptpc or attention_bf16_rows
     use_atom_kv_cache = cache_layout is KvCacheLayout.ATOM
     cache_fp8 = kv_cache_dtype == "fp8"
     # ATOM's production index plane; "bf16" is the private plane PR #1256 wrote.
@@ -286,6 +306,7 @@ def build_glm5_monokernel(
     assert not atom_experts or expert_mxfp4
     assert not native_fp4_mfma or atom_experts
     attention_k_chunks_per_unit = 1 if attention_bf16 else 2
+    absorb_k_chunks_per_unit = 1 if attention_weight is AttentionWeight.BF16 else 2
     SPLIT_KEYS = sparse_keys_per_task(S, heads)
     assert topk % SPLIT_KEYS == 0 and 1 <= S <= 12
     assert 1 <= launches_per_step <= LAYER_SLOTS
@@ -304,6 +325,7 @@ def build_glm5_monokernel(
     L = H if output_heads is None else output_heads
     W = npes
     D = dcp_size
+    UV_BY_HEAD = uv_by_head(S, D)
     expert_inter = inter
     assert expert_inter in (256, 512), "GLM TP8/TP4 requires complete 256-CTA expert rounds"
     paired_ug_rows = expert_mxfp4 and not atom_experts
@@ -371,7 +393,12 @@ def build_glm5_monokernel(
     # 16 N columns and uses 4 of them. Raising the tile trades LDS for weight
     # traffic; it is bit-identical, because the samples are independent output
     # columns and each one's K chunks accumulate in the same order either way.
-    SAMPLE_TILE = min(S, qkv_sample_tile)
+    # The row-major BF16 weight is 32 MB: S=8 reads it once, staging the tile
+    # before the prefetch to stay in registers.
+    SAMPLE_TILE = qkv_sample_tile_rows(S, attention_bf16_rows, qkv_sample_tile)
+    QA_NKC = HIDDEN // 64
+    QA_UNITS = QA_NKC // (attention_k_chunks_per_unit * WAVES)
+    QA_PREFETCH_FIRST = qkv_prefetch_first(S, attention_bf16_rows, attention_k_chunks_per_unit, qkv_sample_tile)
     # Per-sample strides of the MoE FP8 activation tile and its block scales,
     # in LDS.  ``HIDDEN // 4`` (1536) and ``XQ_GROUPS`` (192) are both multiples
     # of the 32 LDS banks, so when the up/gate MFMA's B column is the SAMPLE --
@@ -408,7 +435,7 @@ def build_glm5_monokernel(
     # process. All of them are bit-identical.
     _R2_OFF = os.environ.get("MONO_R2_OFF", "0") == "1"
     # How many (sample, group) cells of ``stage_x_pairs_ptpc`` share one poll
-    # batch and one ``block_maxs``. 1 restores the per-cell walk; <= 0 batches
+    # batch and one ``block_amaxs``. 1 restores the per-cell walk; <= 0 batches
     # every cell. Changing it is bit-identical; see ``ptpc_stage_chunk``.
     PTPC_CHUNK = 1 if _R2_OFF else ptpc_stage_chunk(S)
     _PTPC_LEGACY_POLL = _R2_OFF
@@ -435,6 +462,8 @@ def build_glm5_monokernel(
     X_WORDS = max(
         SAMPLE_TILE * HIDDEN // 2,
         S * XQ_X_STRIDE,
+        q_b_stage_words(S, attention_ptpc),
+        o_stage_words(S, L, attention_ptpc),
         SPLIT_X_WORDS,
         index_lds_words,
         (INDEX_BF16_OFF + SAMPLE_TILE * HIDDEN // 2) if with_indexer and attention_ptpc else 0,
@@ -445,7 +474,7 @@ def build_glm5_monokernel(
     MISC_WORDS = max(
         8 + S * XQ_S_STRIDE,
         S * MOE_SLOTS * (expert_inter // (32 if native_fp4_mfma else 128)),
-        N_SPLIT + 2 + (4 if attention_ptpc else 0),
+        N_SPLIT + 2 + (4 if absorb_ptpc else 0),
     )
     KEYS_OFF = MISC_OFF + MISC_WORDS
     DNW_OFF = KEYS_OFF + LDS_KEYS
@@ -495,6 +524,7 @@ def build_glm5_monokernel(
     for name, n in stage_tasks(
         S, H, topk, with_indexer, index_max_seq, expert_mxfp4, indexer_cp=indexer_cp, npes=W,
         inter=expert_inter, split_head_merge=bool(split_head_merge) and H // WAVES > 1,
+        uv_by_head=UV_BY_HEAD,
     ):
         first[name] = acc
         acc += n
@@ -504,6 +534,7 @@ def build_glm5_monokernel(
         stage_tasks(
             S, H, topk, with_indexer, index_max_seq, expert_mxfp4, indexer_cp=indexer_cp, npes=W,
         inter=expert_inter, split_head_merge=bool(split_head_merge) and H // WAVES > 1,
+        uv_by_head=UV_BY_HEAD,
         )
     )
     acc = 0
@@ -539,6 +570,7 @@ def build_glm5_monokernel(
         cp=indexer_cp,
         dcp=dcp_size,
         kv=kv_cache_dtype,
+        aw=attention_weight.value,
         t=timeline,
     )
 
@@ -848,11 +880,6 @@ def build_glm5_monokernel(
                 v = _xred(v, 32 >> sh, lambda a, b: a + b)
             return v
 
-        def wave_max(v):
-            for sh in range_constexpr(6):
-                v = _xred(v, 32 >> sh, fx.max)
-            return v
-
         def block_sums(vs):
             """Block-wide sums of several per-thread values with one LDS exchange."""
             ws = [wave_sum(v) for v in vs]
@@ -869,9 +896,10 @@ def build_glm5_monokernel(
             gpu.barrier()
             return tots
 
-        def block_maxs(vs):
-            """Block-wide maxima of several per-thread values with one LDS exchange."""
-            ws = [wave_max(v) for v in vs]
+        def block_amaxs(vs):
+            """Block-wide maxima of several per-thread values (each +0 or more:
+            ``lane_amax``) with one LDS exchange."""
+            ws = [lane_amax(v) for v in vs]
             if lane == 0:
                 for i in range_constexpr(len(vs)):
                     lds_st(red, i * WAVES + wave, ws[i])
@@ -1033,10 +1061,24 @@ def build_glm5_monokernel(
             ]
             return ("bf16", wv, None, b_word + (lane // 16) * 4)
 
-        def unit_attention(w_rsrc, s_rsrc, rg, kc, NKC, K, BK, b_word, ln=None, scale_rows=SCALE_BM, coef=None):
-            if const_expr(attention_bf16):
+        def unit_bf16_rows(w_rsrc, rg, kc, K, b_word, ln=None):
+            """``unit_bf16``'s operand, read from a row-major ``[N, K]`` weight in place."""
+            ln = lane if ln is None else ln
+            first = (rg * 16 + ln % 16) * K + kc * 64 + (ln // 16) * 8
+            wv = [
+                fx.Vector(bo.buffer_load(w_rsrc, (first + sp * 32) // 2, vec_width=4, dtype=T.i32))
+                for sp in range(2)
+            ]
+            return ("bf16", wv, None, b_word + (lane // 16) * 4)
+
+        def unit_attention(
+            w_rsrc, s_rsrc, rg, kc, NKC, K, BK, b_word, ln=None, scale_rows=SCALE_BM, coef=None, ptpc=attention_ptpc
+        ):
+            if const_expr(attention_bf16 and not ptpc):
+                if const_expr(attention_bf16_rows):
+                    return unit_bf16_rows(w_rsrc, rg, kc, K, b_word, ln)
                 return unit_bf16(w_rsrc, rg, kc, NKC, b_word, ln)
-            if const_expr(attention_ptpc):
+            if const_expr(ptpc):
                 if const_expr(BK == 64):
                     return unit_ptpc64(w_rsrc, rg, kc, NKC, b_word, coef=coef, ln=ln)
                 return unit_ptpc(w_rsrc, rg, kc, NKC, b_word, coef=coef, ln=ln)
@@ -1155,8 +1197,8 @@ def build_glm5_monokernel(
                 value = (index == i).select(values[i], value)
             return value
 
-        def attention_b_word(element):
-            return element // 4 if const_expr(attention_ptpc) else element // 2
+        def attention_b_word(element, ptpc=attention_ptpc):
+            return element // 4 if const_expr(ptpc) else element // 2
 
         def emit_ptpc(stride, row_base, scale_rsrc, x_scales):
             def f(rl, n, v):
@@ -1201,7 +1243,7 @@ def build_glm5_monokernel(
                     for value in normed[s * per + i]:
                         amax = fx.max(amax, fmath.absf(value))
                 local_max.append(amax)
-            maxima = block_maxs(local_max)
+            maxima = block_amaxs(local_max)
             scales = []
             for s in range_constexpr(count):
                 scale = (maxima[s] == 0.0).select(fx.Float32(1.0), maxima[s] * (1.0 / FP8_MAX))
@@ -1229,7 +1271,7 @@ def build_glm5_monokernel(
             The (sample, group) cells are walked ``PTPC_CHUNK`` at a time. Both
             of the costs this helper used to pay per cell are **per-call**
             costs, not per-word ones: ``poll`` resolves a whole batch in one
-            round trip after its last producer lands, and ``block_maxs``
+            round trip after its last producer lands, and ``block_amaxs``
             reduces a whole *list* in two ``gpu.barrier()``s. Walking one cell
             at a time therefore paid ``count * groups`` dependent round trips
             and twice that many barriers -- a clean O(S) term in ``q_b``,
@@ -1239,7 +1281,7 @@ def build_glm5_monokernel(
             ``mono-r2/kernel_with_diags.diff``): **9.74 us
             of a 204 us launch at S=12** and 1.35 of 114 at S=6.
 
-            Chunking is **bit-identical**. Each list element of ``block_maxs``
+            Chunking is **bit-identical**. Each list element of ``block_amaxs``
             reduces through its own ``red`` slots, so a cell's block maximum
             does not depend on how many cells share the call; the per-cell
             local maximum is taken over the same values in the same order; and
@@ -1289,7 +1331,7 @@ def build_glm5_monokernel(
                     cell_values.append(row_values)
                     cell_valids.append(valids)
                     local_maxs.append(local_max)
-                maxima = block_maxs(local_maxs)
+                maxima = block_amaxs(local_maxs)
                 for ci in range_constexpr(len(chunk)):
                     s, g, words, per = chunk[ci]
                     scale = (maxima[ci] == 0.0).select(fx.Float32(1.0), maxima[ci] * (1.0 / FP8_MAX))
@@ -1370,7 +1412,7 @@ def build_glm5_monokernel(
 
         def quant_scaled(a0, a1):
             """Per-wave FP8 quant of a 128-block held as 2 f32 per lane -> (scaled q0, q1, scale)."""
-            amax = wave_max(fx.max(fmath.absf(a0), fmath.absf(a1)))
+            amax = lane_amax(fx.max(fmath.absf(a0), fmath.absf(a1)))
             nz = amax > 0.0
             qs = nz.select(amax * (1.0 / FP8_MAX), fx.Float32(1.0))
             inv = nz.select(_rcp(amax) * FP8_MAX, fx.Float32(1.0))  # hardware rcp, no IEEE divide
@@ -1380,9 +1422,7 @@ def build_glm5_monokernel(
 
         def quant_mxfp8(a0, a1):
             """Per-32 E4M3 values and E8M0 scale used by ATOM/AITER W4A8."""
-            amax = fx.max(fmath.absf(a0), fmath.absf(a1))
-            for offset in (1, 2, 4, 8):
-                amax = _xred(amax, offset, fx.max)
+            amax = lane_amax(fx.max(fmath.absf(a0), fmath.absf(a1)), 16)
             bits = (amax * fx.Float32(1.0 / FP8_MAX)).bitcast(fx.Int32)
             exponent = (bits >> 23) & fx.Int32(0xFF)
             exponent = exponent + ((bits & fx.Int32(0x7FFFFF)) != 0).select(fx.Int32(1), fx.Int32(0))
@@ -1473,8 +1513,8 @@ def build_glm5_monokernel(
             ids = ids + [fx.Int32(N_EXPERTS)]
             mv = fx.Int32(0)  # lane k: the expert ID of pick k
             for k in range_constexpr(TOP_K):
-                m = wave_umax_dpp(ks[0])
-                winner = wave_umax_dpp((ks[0] == m).select(255 - ids[0], fx.Int32(0)))
+                m = fx.Int32(lane_max(fx.Uint32(ks[0])))
+                winner = fx.Int32(lane_max(fx.Uint32((ks[0] == m).select(255 - ids[0], fx.Int32(0)))))
                 expert = 255 - winner
                 hit = (ks[0] == m) & (ids[0] == expert)
                 ks = [hit.select(ks[i + 1], ks[i]) for i in range(4)] + [ks[4]]
@@ -1571,7 +1611,7 @@ def build_glm5_monokernel(
                     valid = lane < D
                     m = valid.select(values[0][0].bitcast(fx.Float32), fx.Float32(NEG))
                     local_sum = valid.select(values[1][0].bitcast(fx.Float32), fx.Float32(0.0))
-                    m_all = wave_max(m)
+                    m_all = lane_max(m)
                     z = local_sum * _exp(m - m_all)
                     den = wave_sum(z)
                     if valid:
@@ -1611,8 +1651,6 @@ def build_glm5_monokernel(
         # ================================================= 1. q_a / kv_a GEMV
         # 1 row group x 96 chunks: 8 waves split K, 12 chunks each (all prefetched)
         r_wqa, r_sqa = _rsrc(w_qkv_a), _rsrc(s_qkv_a)
-        QA_NKC = HIDDEN // 64
-        QA_UNITS = QA_NKC // (attention_k_chunks_per_unit * WAVES)
         if const_expr(with_indexer):
             r_wik, r_sik = _rsrc(index_arg(0)), _rsrc(index_arg(1))
             r_wiw = _rsrc(index_arg(2))
@@ -1645,7 +1683,7 @@ def build_glm5_monokernel(
                         res.append([v[j] for j in range(4)])
                     return res
 
-                if const_expr(S <= SAMPLE_TILE):
+                if const_expr(QA_PREFETCH_FIRST):
                     h_ld = load_x_rmsnorm(ld_h, HIDDEN, g_in, group_count)
                     pre = [u_qa(c) for c in range(QA_UNITS)]
                     if const_expr(attention_ptpc):
@@ -1865,7 +1903,7 @@ def build_glm5_monokernel(
                             # fp32 scales in a separate per-page segment.
                             v0, v1 = bf16_round(v0), bf16_round(v1)
                             amax = fx.max(
-                                wave_max(fx.max(fmath.absf(v0), fmath.absf(v1))),
+                                lane_amax(fx.max(fmath.absf(v0), fmath.absf(v1))),
                                 fx.Float32(1.0e-4),
                             )
                             # exp2(ceil(log2(amax / 448))) as an exact statement
@@ -2080,16 +2118,17 @@ def build_glm5_monokernel(
                     UK_NKC,
                     NOPE_DIM,
                     64,
-                    attention_b_word(n_sel() * NOPE_DIM + c * 64),
+                    attention_b_word(n_sel() * NOPE_DIM + c * 64, ptpc=absorb_ptpc),
                     coef=(
                         (
                             lambda: pick(
                                 [uk_scales[sample * ((NOPE_DIM + 127) // 128) + c // 2] for sample in range(S)], n_sel()
                             )
                         )
-                        if const_expr(attention_ptpc)
+                        if const_expr(absorb_ptpc)
                         else None
                     ),
+                    ptpc=absorb_ptpc,
                 )
 
             pre = [u_uk(c) for c in range(UK_NKC)]
@@ -2098,7 +2137,7 @@ def build_glm5_monokernel(
                 lambda k: (mb("q_nope"), ((S - 1) * H + head) * NOPE_DIM + k * Q_B_TILE + Q_B_TILE - 1),
                 mark=("uk", t),
             )
-            if const_expr(attention_ptpc):
+            if const_expr(absorb_ptpc):
                 uk_scales = stage_x_pairs_ptpc(
                     "q_nope", S, NOPE_DIM, lambda k: ((k // NOPE_DIM) * H + head) * NOPE_DIM + k % NOPE_DIM, group=128
                 )
@@ -2115,13 +2154,13 @@ def build_glm5_monokernel(
                 s = k // UK_TILE
                 r0 = k % UK_TILE
                 vals = []
-                if const_expr(attention_ptpc):
+                if const_expr(absorb_ptpc):
                     ptpc_scale = ld_f32(r_suk, 0)
                 for j in range_constexpr(4):
                     r = r0 + j
                     ww = r // 16
                     value = lds_ld(red, (ww * 64 + s + 16 * ((r % 16) // 4)) * 4 + r % 4)
-                    if const_expr(attention_ptpc):
+                    if const_expr(absorb_ptpc):
                         value = bf16_round(value * ptpc_scale)
                     vals.append(value)
                 put_bf(mb("q_lat"), (s * H + head) * KV_LORA + (t % UK_PER_HEAD) * UK_TILE + r0, vals)
@@ -3018,7 +3057,7 @@ def build_glm5_monokernel(
                     red, ((key_rg + half_stride) * 64 + cl) * 4 + r16 % 4
                 )
                 sc_v = valid.select(raw * scale, fx.Float32(NEG))
-                m = wave_max(sc_v)
+                m = lane_max(sc_v)
                 p = valid.select(_exp(sc_v - m), fx.Float32(0.0))
                 lsum = wave_sum(p)
                 p_n = _xshfl(p, 1)
@@ -3057,126 +3096,226 @@ def build_glm5_monokernel(
                 stamp("split", tt, 4)
 
         # ========================== 6. split merge + W_UV: o = W_UV (softmax . KV)
-        # 4 row groups x 8 chunks: 2 waves per row group, 4 chunks each
+        # Without the by-head schedule (S < 4 or DCP > 1), a task covers one
+        # 64-row UV tile: four row groups, eight K chunks, two waves per row
+        # group, four chunks per wave.
         r_wuv, r_suv = _rsrc(w_uv), _rsrc(s_uv)
         UV_NKC = KV_LORA // 64
         UV_R = UV_TILE // 16
         UV_WPR = WAVES // UV_R
-        UV_UNITS = UV_NKC // (attention_k_chunks_per_unit * UV_WPR)
-        for tt in range(start("uv"), S * N_UV, G):
-            tt = fx.Int32(tt)
-            stamp("uv", tt, 0)
-            s = tt // N_UV  # sample
-            t = tt % N_UV  # global 64-row tile
-            local_t = dcp_local_uv_tile(t, L)
-            head = t // (V_DIM // UV_TILE)
+        UV_UNITS = UV_NKC // (absorb_k_chunks_per_unit * UV_WPR)
+        # From four rows a task takes a (sample, head) and 16 * WAVES output rows,
+        # so split partials merge once per part (twice per head at V_DIM=256),
+        # rather than once per UV_TILE.
+        def uv_split_weights(ml_got):
+            """wave 0: a head's per-split weights exp(m - M) / L -> misc[split], then
+            M and L, from each split's polled (m, l)."""
+            ok_sp = lane < N_SPLIT
+            m_sp = ok_sp.select(ml_got[0][0].bitcast(fx.Float32), fx.Float32(NEG))
+            l_sp = ok_sp.select(ml_got[1][0].bitcast(fx.Float32), fx.Float32(0.0))
+            m_all = lane_max(m_sp)
+            w_sp = _exp(m_sp - m_all)
+            den = wave_sum(l_sp * w_sp)
+            if ok_sp:
+                lds_st(misc, lane, w_sp * (den > 0.0).select(_rcp(den), fx.Float32(0.0)))
+            if lane == 0:
+                lds_st(misc, N_SPLIT, m_all)
+                lds_st(misc, N_SPLIT + 1, den)
 
-            def u_uv(c):
-                kc = ((wave % UV_WPR) * UV_UNITS + c) * attention_k_chunks_per_unit
-                return unit_attention(
-                    r_wuv,
-                    r_suv,
-                    local_t * UV_R + wave // UV_WPR,
-                    kc,
-                    UV_NKC,
-                    KV_LORA,
-                    128,
-                    attention_b_word(kc * 64),
-                    scale_rows=uv_scale_rows,
-                    coef=((lambda: lds_ld(misc, N_SPLIT + 2 + kc // 2)) if const_expr(attention_ptpc) else None),
-                )
+        def sum_quarters():
+            o0 = fx.Float32(0.0)
+            o1 = fx.Float32(0.0)
+            for q in range_constexpr(4):
+                o0 = o0 + lds_ld(red, (q * (KV_LORA // 2) + tid) * 2)
+                o1 = o1 + lds_ld(red, (q * (KV_LORA // 2) + tid) * 2 + 1)
+            return o0, o1
 
-            pre = [u_uv(c) for c in range(UV_UNITS)]
-            hint_wait(N_SPLIT, lambda k: (mb("sp_l"), (s * N_SPLIT + k) * H + head), mark=("uv", tt))
-            pre_poll(N_SPLIT, lambda k: (mb("sp_l"), (s * N_SPLIT + k) * H + head))
-            stamp("uv", tt, 5)
-            # Four 16-split quarters keep each poll and its live payload bounded.
-            # Every thread owns one (quarter, half-of-latent) pair and processes
-            # its two latent-pair positions sequentially; red holds quarter sums.
-            SPH = N_SPLIT // 4
-            dp_lo = tid % (KV_LORA // 4)
-            hf = tid // (KV_LORA // 4)
-            spi = fx.min(lane, N_SPLIT - 1)
-            ml = (s * N_SPLIT + spi) * H + head
-            ml_got = poll([(mb("sp_m"), ml, 1), (mb("sp_l"), ml, 1)])
-            if wave == 0:  # per-split weights exp(m - M) / L for this head -> misc[sp]
-                ok_sp = lane < N_SPLIT
-                m_sp = ok_sp.select(ml_got[0][0].bitcast(fx.Float32), fx.Float32(NEG))
-                l_sp = ok_sp.select(ml_got[1][0].bitcast(fx.Float32), fx.Float32(0.0))
-                m_all = wave_max(m_sp)
-                w_sp = _exp(m_sp - m_all)
-                den = wave_sum(l_sp * w_sp)
-                if ok_sp:
-                    lds_st(misc, lane, w_sp * (den > 0.0).select(_rcp(den), fx.Float32(0.0)))
-                if lane == 0:
-                    lds_st(misc, N_SPLIT, m_all)
-                    lds_st(misc, N_SPLIT + 1, den)
-            gpu.barrier()
-            for dh in range_constexpr(2):
-                dp = dp_lo + dh * (KV_LORA // 4)
-                got = poll(
-                    [
-                        (mb("sp_acc"), ((s * N_SPLIT + hf * SPH + j) * H + head) * (KV_LORA // 2) + dp, 1)
-                        for j in range(SPH)
-                    ]
-                )
-                o0 = fx.Float32(0.0)
-                o1 = fx.Float32(0.0)
-                for j in range_constexpr(SPH):
-                    wj = lds_ld(misc, hf * SPH + j)
-                    a0, a1 = bf2_f32(got[j][0])
-                    o0 = o0 + a0 * wj
-                    o1 = o1 + a1 * wj
-                lds_st(red, (hf * (KV_LORA // 2) + dp) * 2, o0)
-                lds_st(red, (hf * (KV_LORA // 2) + dp) * 2 + 1, o1)
-            gpu.barrier()
+        def uv_latent(merged):
+            """Thread tid's (< KV_LORA / 2) latent pair, ``merged()`` of red's partial
+            sums, rounded to bf16 -> xs, or for the FP8 W_UV quantized with a scale a
+            128 dims -> its LDS tile."""
             uv_valid = tid < KV_LORA // 2
             uv0, uv1 = fx.Float32(0.0), fx.Float32(0.0)
             if uv_valid:
-                o0 = fx.Float32(0.0)
-                o1 = fx.Float32(0.0)
-                for q in range_constexpr(4):
-                    o0 = o0 + lds_ld(red, (q * (KV_LORA // 2) + tid) * 2)
-                    o1 = o1 + lds_ld(red, (q * (KV_LORA // 2) + tid) * 2 + 1)
+                o0, o1 = merged()
                 uv0, uv1 = bf16_round(o0), bf16_round(o1)
-                if const_expr(not attention_ptpc):
+                if const_expr(not absorb_ptpc):
                     lds_st(xs, tid, bf16_pair(uv0, uv1))
-            if const_expr(attention_ptpc):
-                uv_max = wave_max(uv_valid.select(fx.max(fmath.absf(uv0), fmath.absf(uv1)), fx.Float32(0.0)))
+            if const_expr(absorb_ptpc):
+                uv_max = lane_amax(uv_valid.select(fx.max(fmath.absf(uv0), fmath.absf(uv1)), fx.Float32(0.0)))
                 if (lane == 0) & (wave < KV_LORA // 128):
                     lds_st(misc, N_SPLIT + 2 + wave, (uv_max == 0.0).select(fx.Float32(1.0), uv_max * (1.0 / FP8_MAX)))
             gpu.barrier()
-            if const_expr(attention_ptpc):
+            if const_expr(absorb_ptpc):
                 if uv_valid:
                     uv_scale = lds_ld(misc, N_SPLIT + 2 + tid // 64)
                     uv_rcp = 1.0 / uv_scale
                     st_ptpc(tid * 2, div_rn(uv0, uv_scale, uv_rcp), div_rn(uv1, uv_scale, uv_rcp))
                 gpu.barrier()
-            # Debug stamp placed HERE, not after the per-split weights where it
-            # used to sit, so ``timeline_report``'s "stage" and "compute" cut
-            # this stage where the question is: everything above reconstructs
-            # ONE sample's attention latent (two polls of `sp_acc`, the
-            # weighted sum, the FP8 quant) and is per (sample, head); every-
-            # thing below is the UV GEMM, whose weight tile depends only on
-            # ``t`` and is therefore re-read identically by all S samples.
-            # Merging the samples into the MFMA's spare N columns would divide
-            # the second by S and leave the first alone -- but it also cuts the
-            # stage to ``N_UV`` tasks, a quarter of the grid. So it pays only
-            # if "compute" dominates "stage"; this stamp is what says which.
-            stamp("uv", tt, 2)
-            owner = dcp_merge_latent(s, t)
-            if owner:
-                acc = run_units(u_uv, UV_UNITS, UV_UNITS, pre)
-                if const_expr(attention_ptpc):
-                    reduce_rows(UV_R, acc, emit_ptpc_scalar(UV_TILE, ld_f32(r_suv, 0)))
+
+        UV_PARTS = V_DIM // (16 * WAVES)
+        if const_expr(UV_BY_HEAD):
+            assert V_DIM % (16 * WAVES) == 0 and THREADS == KV_LORA and N_SPLIT <= 64
+            UVH_UNITS = UV_NKC // absorb_k_chunks_per_unit
+            UVH_SPLITS = N_SPLIT // 2  # a thread sums one half of the splits
+            for tt in range(start("uv"), S * H * UV_PARTS, G):
+                tt = fx.Int32(tt)
+                stamp("uv", tt, 0)
+                s = tt // (H * UV_PARTS)
+                head = (tt // UV_PARTS) % H
+                part = tt % UV_PARTS
+
+                def u_uvh(c):
+                    kc = c * absorb_k_chunks_per_unit
+                    return unit_attention(
+                        r_wuv,
+                        r_suv,
+                        (head * UV_PARTS + part) * WAVES + wave,
+                        kc,
+                        UV_NKC,
+                        KV_LORA,
+                        128,
+                        attention_b_word(kc * 64, ptpc=absorb_ptpc),
+                        scale_rows=uv_scale_rows,
+                        coef=((lambda: lds_ld(misc, N_SPLIT + 2 + kc // 2)) if const_expr(absorb_ptpc) else None),
+                        ptpc=absorb_ptpc,
+                    )
+
+                pre = [u_uvh(c) for c in range(UVH_UNITS)]
+                hint_wait(N_SPLIT, None, mark=("uv", tt))
+                if wave == 0:
+                    spi = fx.min(lane, N_SPLIT - 1)
+                    ml = (s * N_SPLIT + spi) * H + head
+                    uv_split_weights(poll([(mb("sp_m"), ml, 1), (mb("sp_l"), ml, 1)]))
+                gpu.barrier()
+                stamp("uv", tt, 5)
+                hf = tid // (KV_LORA // 2)
+                dp = tid % (KV_LORA // 2)
+                got = poll(
+                    [
+                        (mb("sp_acc"), ((s * N_SPLIT + hf * UVH_SPLITS + i) * H + head) * (KV_LORA // 2) + dp, 1)
+                        for i in range(UVH_SPLITS)
+                    ],
+                    batch=UVH_SPLITS,
+                )
+                o0 = fx.Float32(0.0)
+                o1 = fx.Float32(0.0)
+                for i in range_constexpr(UVH_SPLITS):
+                    wj = lds_ld(misc, hf * UVH_SPLITS + i)
+                    a0, a1 = bf2_f32(got[i][0])
+                    o0 = o0 + a0 * wj
+                    o1 = o1 + a1 * wj
+                lds_st(red, (hf * (KV_LORA // 2) + dp) * 2, o0)
+                lds_st(red, (hf * (KV_LORA // 2) + dp) * 2 + 1, o1)
+                gpu.barrier()
+                uv_latent(
+                    lambda: (
+                        lds_ld(red, tid * 2) + lds_ld(red, (KV_LORA // 2 + tid) * 2),
+                        lds_ld(red, tid * 2 + 1) + lds_ld(red, (KV_LORA // 2 + tid) * 2 + 1),
+                    )
+                )
+                stamp("uv", tt, 2)
+                acc = run_units(u_uvh, UVH_UNITS, UVH_UNITS, pre)
+                if const_expr(absorb_ptpc):
+                    reduce_rows(WAVES, acc, emit_ptpc_scalar(16 * WAVES, ld_f32(r_suv, 0)), count=1)
                 else:
-                    reduce_rows(UV_R, acc, emit_out(UV_TILE))
+                    reduce_rows(WAVES, acc, emit_out(16 * WAVES), count=1)
                 stamp("uv", tt, 3)
                 gpu.barrier()
-                if tid < UV_TILE // 4:
+                if tid < 16 * WAVES // 4:
                     r = tid * 4
-                    put_bf(mb("o"), s * O_K + local_t * UV_TILE + r, [lds_ld(outs, r + j) for j in range(4)])
-            stamp("uv", tt, 4)
+                    put_bf(
+                        mb("o"),
+                        s * O_K + head * V_DIM + part * (16 * WAVES) + r,
+                        [lds_ld(outs, r + e) for e in range(4)],
+                    )
+                stamp("uv", tt, 4)
+        else:
+            for tt in range(start("uv"), S * N_UV, G):
+                tt = fx.Int32(tt)
+                stamp("uv", tt, 0)
+                s = tt // N_UV  # sample
+                t = tt % N_UV  # global 64-row tile
+                local_t = dcp_local_uv_tile(t, L)
+                head = t // (V_DIM // UV_TILE)
+
+                def u_uv(c):
+                    kc = ((wave % UV_WPR) * UV_UNITS + c) * absorb_k_chunks_per_unit
+                    return unit_attention(
+                        r_wuv,
+                        r_suv,
+                        local_t * UV_R + wave // UV_WPR,
+                        kc,
+                        UV_NKC,
+                        KV_LORA,
+                        128,
+                        attention_b_word(kc * 64, ptpc=absorb_ptpc),
+                        scale_rows=uv_scale_rows,
+                        coef=((lambda: lds_ld(misc, N_SPLIT + 2 + kc // 2)) if const_expr(absorb_ptpc) else None),
+                        ptpc=absorb_ptpc,
+                    )
+
+                pre = [u_uv(c) for c in range(UV_UNITS)]
+                hint_wait(N_SPLIT, lambda k: (mb("sp_l"), (s * N_SPLIT + k) * H + head), mark=("uv", tt))
+                pre_poll(N_SPLIT, lambda k: (mb("sp_l"), (s * N_SPLIT + k) * H + head))
+                stamp("uv", tt, 5)
+                # Four 16-split quarters keep each poll and its live payload bounded.
+                # Every thread owns one (quarter, half-of-latent) pair and processes
+                # its two latent-pair positions sequentially; red holds quarter sums.
+                SPH = N_SPLIT // 4
+                dp_lo = tid % (KV_LORA // 4)
+                hf = tid // (KV_LORA // 4)
+                spi = fx.min(lane, N_SPLIT - 1)
+                ml = (s * N_SPLIT + spi) * H + head
+                ml_got = poll([(mb("sp_m"), ml, 1), (mb("sp_l"), ml, 1)])
+                if wave == 0:
+                    uv_split_weights(ml_got)
+                gpu.barrier()
+                for dh in range_constexpr(2):
+                    dp = dp_lo + dh * (KV_LORA // 4)
+                    got = poll(
+                        [
+                            (mb("sp_acc"), ((s * N_SPLIT + hf * SPH + j) * H + head) * (KV_LORA // 2) + dp, 1)
+                            for j in range(SPH)
+                        ]
+                    )
+                    o0 = fx.Float32(0.0)
+                    o1 = fx.Float32(0.0)
+                    for j in range_constexpr(SPH):
+                        wj = lds_ld(misc, hf * SPH + j)
+                        a0, a1 = bf2_f32(got[j][0])
+                        o0 = o0 + a0 * wj
+                        o1 = o1 + a1 * wj
+                    lds_st(red, (hf * (KV_LORA // 2) + dp) * 2, o0)
+                    lds_st(red, (hf * (KV_LORA // 2) + dp) * 2 + 1, o1)
+                gpu.barrier()
+                uv_latent(sum_quarters)
+                # Debug stamp placed HERE, not after the per-split weights where it
+                # used to sit, so ``timeline_report``'s "stage" and "compute" cut
+                # this stage where the question is: everything above reconstructs
+                # ONE sample's attention latent (two polls of `sp_acc`, the
+                # weighted sum, the FP8 quant) and is per (sample, head); every-
+                # thing below is the UV GEMM, whose weight tile depends only on
+                # ``t`` and is therefore re-read identically by all S samples.
+                # Merging the samples into the MFMA's spare N columns would divide
+                # the second by S and leave the first alone -- but it also cuts the
+                # stage to ``N_UV`` tasks, a quarter of the grid. So it pays only
+                # if "compute" dominates "stage"; this stamp is what says which.
+                stamp("uv", tt, 2)
+                owner = dcp_merge_latent(s, t)
+                if owner:
+                    acc = run_units(u_uv, UV_UNITS, UV_UNITS, pre)
+                    # one sample's latent a task: column 0 alone is read
+                    if const_expr(absorb_ptpc):
+                        reduce_rows(UV_R, acc, emit_ptpc_scalar(UV_TILE, ld_f32(r_suv, 0)), count=1)
+                    else:
+                        reduce_rows(UV_R, acc, emit_out(UV_TILE), count=1)
+                    stamp("uv", tt, 3)
+                    gpu.barrier()
+                    if tid < UV_TILE // 4:
+                        r = tid * 4
+                        put_bf(mb("o"), s * O_K + local_t * UV_TILE + r, [lds_ld(outs, r + j) for j in range(4)])
+                stamp("uv", tt, 4)
 
         # ====================== 7. W_o + attention TP peer reduce + residual -> a
         # 2 row groups x 32 chunks: 4 waves per row group, 8 chunks each
@@ -3195,7 +3334,11 @@ def build_glm5_monokernel(
                     r_wo, r_so, t * O_R + wave // O_WPR, kc, O_NKC, O_K, 128, attention_b_word(n_sel() * O_K + kc * 64)
                 )
 
-            pre = [u_o(c) for c in range(O_UNITS)]
+            # A wave's loads complete in issue order, so the input polls below wait for
+            # every W_o load issued ahead of them: from four rows issue at most four
+            # units (128 B a lane) first, the rest once the inputs are in.
+            O_PRE = min(O_UNITS, 4) if S >= 4 else O_UNITS
+            pre = [u_o(c) for c in range(O_PRE)]
             hint_wait(
                 S * N_UV, lambda k: (mb("o"), (k // N_UV) * O_K + (k % N_UV) * UV_TILE + UV_TILE - 1), mark=("o", t)
             )
@@ -3203,6 +3346,7 @@ def build_glm5_monokernel(
                 o_scales = stage_x_pairs_ptpc("o", S, O_K, lambda k: k)
             else:
                 stage_x_pairs("o", S * O_K, lambda k: k)
+            pre += [u_o(c) for c in range(O_PRE, O_UNITS)]
             stamp("o", t, 2)
             gpu.barrier()
             acc = run_units(u_o, O_UNITS, O_UNITS, pre)
@@ -3842,7 +3986,7 @@ def build_glm5_monokernel(
         # in-flight weight batches fit comfortably in LDS/VGPRs.
         DN_NKC = expert_inter // 64
         DN_R = (DN_TILE + 15) // 16  # 16-row groups touched by a tile (24-row tiles start at row 0 or 8 of one)
-        DN_WPR = WAVES // DN_R
+        DN_WPR = down_waves_per_row_group(S, expert_mxfp4)
         DN_W_BYTES = HIDDEN * expert_inter // (2 if expert_mxfp4 else 1)
         DN_S_BYTES = HIDDEN * (expert_inter // 32) if expert_mxfp4 else HIDDEN // SCALE_BM * (expert_inter // 128) * 4
         # ---- the hoisted shared expert (``dn_shared_hoist``)
@@ -3874,7 +4018,7 @@ def build_glm5_monokernel(
         # S=6 (1.5), which therefore keeps the old schedule. Widen this only
         # with a measurement that re-checks bit-exactness, not by relaxing the
         # test.
-        DN_SHARED = bool(dn_shared_hoist) and S > 1 and S % DN_WPR == 0
+        DN_SHARED = down_shared_hoisted(S, expert_mxfp4, dn_shared_hoist)
         DN_SPW = S // DN_WPR if DN_SHARED else 0  # samples a wave owns
         for t in range(start("down"), N_DN_TILES, G):
             t = fx.Int32(t)
@@ -3896,7 +4040,8 @@ def build_glm5_monokernel(
             # layout either way -- the hoist moves units, not activations.
             DN_SLOTS = TOP_K if DN_SHARED else MOE_SLOTS
             DN_SLOT0 = 1 if DN_SHARED else 0  # stream slot 0 -> `keys` slot
-            DN_NU = S * DN_SLOTS * DN_NKC // 2
+            DN_UPP = DN_NKC // 2  # units a (sample, slot) pair: one expert's 128-k chunks
+            DN_NU = S * DN_SLOTS * DN_UPP
             DN_UPW = (DN_NU + DN_WPR - 1) // DN_WPR
             DN_BLK = S * MOE_SLOTS * expert_inter // 128
 
@@ -3916,19 +4061,38 @@ def build_glm5_monokernel(
             # out, because there `num_records_bytes` is per-unit.
             DN_HOIST = math.gcd(DN_NKC // 2, DN_UPW) if (_DN_HOIST and DN_NU % DN_WPR == 0) else 1
             dn_experts: dict[int, tuple] = {}
+            # Vector unit indices (``layout.down_index_vector``) or, past what a
+            # wave holds in VGPRs across the tile loop, wave-uniform scalar ones.
+            DN_VECTOR_INDEX = down_index_vector(S, expert_inter, expert_mxfp4, dn_shared_hoist)
+            assert DN_UPW == down_units_per_wave(S, expert_inter, expert_mxfp4, dn_shared_hoist)
+
+            def dn_first_unit():
+                """The wave's first stream unit: a vector index, or (unsigned,
+                so a ``//`` / ``%`` by a constant is one udiv / urem) a scalar
+                one."""
+                if const_expr(DN_VECTOR_INDEX):
+                    return (wave % DN_WPR) * DN_UPW
+                return fx.Uint32(_uniform_below(wave, WAVES)) % DN_WPR * DN_UPW
 
             def dn_expert(cc):
-                """``(s_q, slot_q, wb, sb)`` for the (sample, slot) owning ``cc``."""
+                """``(s_q, key, wb, sb)`` for the (sample, slot) owning ``cc``:
+                its sample and its index ``s_q * MOE_SLOTS + slot`` in the full
+                (s, MOE_SLOTS) space of ``keys`` / ``dnw``."""
                 group = cc // DN_HOIST
                 got = dn_experts.get(group)
                 if got is not None:
                     return got
-                qu = (wave % DN_WPR) * DN_UPW + group * DN_HOIST
+                qu = dn_first_unit() + group * DN_HOIST
                 live = qu < DN_NU
-                q = fx.min(qu, DN_NU - 1) * 2  # 64-k chunk index over (s, slot, kc)
-                s_q = q // (DN_SLOTS * DN_NKC)
-                slot_q = (q // DN_NKC) % DN_SLOTS + DN_SLOT0
-                e = _uniform(lds_ld(keys, s_q * MOE_SLOTS + slot_q))
+                if const_expr(DN_VECTOR_INDEX):
+                    q = fx.min(qu, DN_NU - 1) * 2  # 64-k chunk index over (s, slot, kc)
+                    s_q = q // (DN_SLOTS * DN_NKC)
+                    slot_q = (q // DN_NKC) % DN_SLOTS + DN_SLOT0
+                    key = s_q * MOE_SLOTS + slot_q
+                else:  # the stream is every (s, slot): its pair is the key
+                    key = fx.min(qu, DN_NU - 1) // DN_UPP
+                    s_q, key = fx.Int32(key // DN_SLOTS), fx.Int32(key)
+                e = _uniform(lds_ld(keys, key))
                 wb = bo.create_buffer_resource_from_addr(
                     w_dn + fx.Int64(e) * fx.Int64(DN_W_BYTES),
                     num_records_bytes=(None if DN_NU % DN_WPR == 0 else live.select(fx.Int32(DN_W_BYTES), fx.Int32(0))),
@@ -3937,57 +4101,53 @@ def build_glm5_monokernel(
                     s_dn + fx.Int64(e) * fx.Int64(DN_S_BYTES),
                     num_records_bytes=(None if DN_NU % DN_WPR == 0 else live.select(fx.Int32(DN_S_BYTES), fx.Int32(0))),
                 )
-                got = (s_q, slot_q, wb, sb)
+                got = (s_q, key, wb, sb)
                 dn_experts[group] = got
                 return got
 
             def u_dn(cc):  # cc: 128-k chunk of this wave
-                qu = (wave % DN_WPR) * DN_UPW + cc
-                unit = fx.min(qu, DN_NU - 1)
-                q = unit * 2  # 64-k chunk index over (s, slot, kc) of the stream
-                kc = q % DN_NKC
-                s_q, slot_q, wb, sb = dn_expert(cc)
+                unit = fx.min(dn_first_unit() + cc, DN_NU - 1)
+                if const_expr(DN_VECTOR_INDEX):
+                    q = unit * 2  # 64-k chunk index over (s, slot, kc) of the stream
+                    kc = q % DN_NKC
+                else:  # the stream is every (s, slot): its units are the mid's
+                    kp = fx.Int32(unit % DN_UPP)
+                    unit = fx.Int32(unit)
+                s_q, key, wb, sb = dn_expert(cc)
                 # The mid activation and ``misc`` are addressed in the full
                 # (s, MOE_SLOTS, kc) space, which the stream only coincides
                 # with while it still carries slot 0.
                 if const_expr(DN_SHARED):
-                    unit = (s_q * MOE_SLOTS + slot_q) * (DN_NKC // 2) + kc // 2
+                    unit = key * DN_UPP + kc // 2
                     q = unit * 2
+                if const_expr(DN_VECTOR_INDEX):
+                    kp = unit % DN_UPP  # the 128-k chunk within its expert
 
                 def coef():  # mid block scale * route weight, only in this sample's column
-                    return (lane % 16 == s_q).select(_uniform_f32(lds_ld(misc, q // 2)), fx.Float32(0.0))
+                    mid = q // 2 if DN_VECTOR_INDEX else unit
+                    return (lane % 16 == s_q).select(_uniform_f32(lds_ld(misc, mid)), fx.Float32(0.0))
 
                 if const_expr(expert_mxfp4):
 
                     def bf16_coef():
-                        return (lane % 16 == s_q).select(
-                            _uniform_f32(lds_ld(dnw, s_q * MOE_SLOTS + slot_q)),
-                            fx.Float32(0.0),
-                        )
+                        return (lane % 16 == s_q).select(_uniform_f32(lds_ld(dnw, key)), fx.Float32(0.0))
 
                     if const_expr(native_fp4_mfma):
                         return unit_native_mxfp4(
                             wb,
                             sb,
                             dn_rg + gu,
-                            unit % (expert_inter // 128),
+                            kp,
                             expert_inter,
                             unit * 32,
                             unit * 4 + lane // 16,
                             bf16_coef,
                             dn_ln,
                         )
-                    return unit_mxfp4_bf16(
-                        wb,
-                        sb,
-                        dn_rg + gu,
-                        unit % (expert_inter // 128),
-                        expert_inter,
-                        unit * 64,
-                        bf16_coef,
-                        dn_ln,
-                    )
-                return unit_f8f8(wb, sb, dn_rg + gu, kc, DN_NKC, expert_inter, q * 16, coef, dn_ln)
+                    return unit_mxfp4_bf16(wb, sb, dn_rg + gu, kp, expert_inter, unit * 64, bf16_coef, dn_ln)
+                if const_expr(DN_VECTOR_INDEX):
+                    return unit_f8f8(wb, sb, dn_rg + gu, kc, DN_NKC, expert_inter, q * 16, coef, dn_ln)
+                return unit_f8f8(wb, sb, dn_rg + gu, kp * 2, DN_NKC, expert_inter, unit * 32, coef, dn_ln)
 
             def u_dn_shared(cc):
                 """One k-chunk pair of the shared expert, covering every sample
@@ -4185,6 +4345,7 @@ def build_glm5_monokernel(
         layer: Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
+        _ = source_key
         glm5_monokernel(
             h_in,
             x_out,

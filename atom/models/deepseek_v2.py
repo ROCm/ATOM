@@ -40,6 +40,7 @@ from aiter.dist.parallel_state import (
     get_tensor_model_parallel_world_size,
 )
 from aiter.jit.utils.torch_guard import torch_compile_guard
+from aiter.ops.rmsnorm import qkv_a_rmsnorm_fp4, qkv_a_rmsnorm_fp4_supported
 from aiter.ops.triton.fused_fp8_quant import fused_reduce_rms_fp8_group_quant
 from aiter.ops.triton.fused_mxfp4_quant import (
     fused_reduce_rms_mxfp4_quant,
@@ -53,6 +54,7 @@ from atom.config import Config, QuantizationConfig, get_current_atom_config
 from atom.distributed.pcp_utils import (
     get_pcp_world_size,
     pcp_allgather_rerange,
+    pcp_allgather_rerange_many,
     pcp_is_enabled,
     pcp_pad_dense,
     pcp_pad_len,
@@ -79,6 +81,7 @@ from atom.model_ops.embed_head import (
 # Side-effect import: registers `torch.ops.aiter.sparse_attn_indexer`, the op
 # `Indexer.forward_impl` runs.
 from atom.model_ops.indexer import indexer_forward as _indexer_forward  # noqa: F401
+from atom.model_ops.indexer.layout import MFMA, PRESHUFFLE
 from atom.model_ops.indexer.schedule import skips_index_topk
 from atom.model_ops.layernorm import LayerNorm, RMSNorm
 from atom.model_ops.linear import (
@@ -474,6 +477,7 @@ def _fused_rms_fp8_quant_fake(
     quant_type: int | None = None,
     output_unquantized_inp1: bool = False,
     transpose_scale: bool = False,
+    e8m0_scale: bool = False,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -493,7 +497,11 @@ def _fused_rms_fp8_quant_fake(
         out1_bs = torch.empty((m, 1), dtype=torch.float32, device=x1.device)
     else:
         num_bs_cols = (n1 + group_size - 1) // group_size
-        out1_bs = torch.empty((m, num_bs_cols), dtype=torch.float32, device=x1.device)
+        out1_bs = torch.empty(
+            (m, num_bs_cols),
+            dtype=dtypes.fp8_e8m0 if e8m0_scale else torch.float32,
+            device=x1.device,
+        )
     out1_unquantized = torch.empty_like(x1) if output_unquantized_inp1 else None
     out2 = None
     if x2 is not None:
@@ -543,7 +551,9 @@ def _fuse_rmsnorm_fp4_quant(
     return out1_quantized, out1_bs, out1_unquantized, out2, out_res1
 
 
-@torch_compile_guard(gen_fake=_fused_rms_fp8_quant_fake)
+# Its outputs are fresh tensors: as a mutating op, Inductor could not remove the
+# auto_functionalized_v2 around it once it returns an E8M0 scale.
+@torch_compile_guard(gen_fake=_fused_rms_fp8_quant_fake, mutates_args=[])
 def _fused_rms_fp8_quant(
     x1: torch.Tensor,
     x1_weight: torch.Tensor,
@@ -557,6 +567,7 @@ def _fused_rms_fp8_quant(
     quant_type: int | None = None,
     output_unquantized_inp1: bool = False,
     transpose_scale: bool = False,
+    e8m0_scale: bool = False,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -578,6 +589,7 @@ def _fused_rms_fp8_quant(
             quant_type,
             output_unquantized_inp1,
             transpose_scale,
+            e8m0_scale,
         )
     )
 
@@ -606,6 +618,51 @@ def _fused_rms_fp8_quant(
     return out1_quantized, out1_bs, out1_unquantized, out2, out_res1
 
 
+def _qkv_a_rmsnorm_fp4_fake(
+    q_c: torch.Tensor,
+    q_weight: torch.Tensor,
+    q_eps: float,
+    kv_c: torch.Tensor,
+    kv_weight: torch.Tensor,
+    kv_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, qn = q_c.shape
+    dev = q_c.device
+    return (
+        torch.empty((m, qn // 2), dtype=torch.uint8, device=dev),
+        torch.empty(((m + 31) // 32, qn // 128, 32, 4), dtype=torch.uint8, device=dev),
+        torch.empty((m, kv_c.shape[-1]), dtype=kv_c.dtype, device=dev),
+    )
+
+
+@torch_compile_guard(gen_fake=_qkv_a_rmsnorm_fp4_fake, mutates_args=[])
+def _qkv_a_rmsnorm_fp4(
+    q_c: torch.Tensor,
+    q_weight: torch.Tensor,
+    q_eps: float,
+    kv_c: torch.Tensor,
+    kv_weight: torch.Tensor,
+    kv_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """q_a RMSNorm + MXFP4 quant (32x4 scale tiles for gemm_a4w4) and kv_a RMSNorm."""
+    q, q_scale, kv = _qkv_a_rmsnorm_fp4_fake(
+        q_c, q_weight, q_eps, kv_c, kv_weight, kv_eps
+    )
+    qkv_a_rmsnorm_fp4(q, q_scale, kv, q_c, kv_c, q_weight, kv_weight, q_eps, kv_eps)
+    return q, q_scale, kv
+
+
+def _qkv_a_norm_fp4_supported(attn: nn.Module) -> bool:
+    # The fused Q/K-norm kernels ignore ATOM_USE_MODEL_SENSITIVE_RMSNORM; with it
+    # set, keep main's fused route unchanged.
+    return (
+        not envs.ATOM_USE_MODEL_SENSITIVE_RMSNORM
+        and attn.q_lora_rank is not None
+        and attn.indexer is None
+        and qkv_a_rmsnorm_fp4_supported(attn.q_lora_rank, attn.kv_lora_rank)
+    )
+
+
 @mark_trace(prefix="rmsnorm_quant", torch_compile=True)
 def _fuse_rmsnorm_quant(
     x1: torch.Tensor,
@@ -622,6 +679,7 @@ def _fuse_rmsnorm_quant(
     quant_type: int | None = None,
     output_unquantized_inp1: bool = False,
     transpose_scale: bool = False,
+    e8m0_scale: bool = False,
 ):
     if dtype_quant == dtypes.fp4x2:
         out1_quantized, out1_bs, out1_unquantized, out2, out_res1 = (
@@ -653,6 +711,7 @@ def _fuse_rmsnorm_quant(
                 quant_type=quant_type,
                 output_unquantized_inp1=output_unquantized_inp1,
                 transpose_scale=transpose_scale,
+                e8m0_scale=e8m0_scale,
             )
         )
     else:
@@ -1137,6 +1196,8 @@ class DeepseekV2MoE(nn.Module):
         # computation using a separate CUDA stream. Registered as a custom op
         # (dual_stream_moe_forward) so it is opaque to torch.compile/Dynamo.
         self._use_dual_stream = False
+        self._dual_stream_token_threshold = envs.ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD
+        self._dual_stream_decode_token_threshold = self._dual_stream_token_threshold
         self.alt_stream = alt_stream
         self.prefix = prefix
         self.is_rocm_aiter_fusion_shared_expert_enabled = (
@@ -1151,7 +1212,11 @@ class DeepseekV2MoE(nn.Module):
             and not self.is_rocm_aiter_fusion_shared_expert_enabled
         ):
             tbo_active = get_current_atom_config().enable_tbo
-            if envs.ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD > 0 and not tbo_active:
+            if (
+                envs.ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD > 0
+                and not tbo_active
+                and self.experts.allows_concurrent_shared_stream
+            ):
                 self._use_dual_stream = True
             intermediate_size = config.moe_intermediate_size * config.n_shared_experts
             self.shared_experts = DeepseekV2MLP(
@@ -1267,6 +1332,10 @@ class DeepseekV32IndexerCache(nn.Module):
     ):
         super().__init__()
         self.kv_cache = [torch.tensor([])]
+        # Warmup compiles the OPUS custom op before the KV pool is bound.
+        # Keep a tensor input so rebinding the real scale plane after warmup
+        # cannot freeze a constant None into the level-3 compiled graph.
+        self.kv_cache_scale: torch.Tensor | None = torch.empty(0, dtype=torch.uint8)
         self.head_dim = head_dim
         self.prefix = prefix
         self.cache_config = cache_config
@@ -1524,11 +1593,32 @@ class Indexer(nn.Module):
         self._indexer_fp4 = sparse_indexer_fp4_enabled(
             atom_config.index_cache_dtype, config
         )
+        self._index_cache_layout = (
+            (atom_config.index_cache_layout or PRESHUFFLE)
+            if self._indexer_fp4
+            else PRESHUFFLE
+        )
+        self._indexer_opus = self._indexer_fp4 and self._index_cache_layout == MFMA
         # self.indexer_cfg = config.attn_module_list_cfg[0]["attn_index"]
         self.topk_tokens = config.index_topk
         self.n_head = config.index_n_heads  # 64
         self.head_dim = config.index_head_dim  # 128
         self.rope_dim = getattr(config, "index_rope_dim", config.qk_rope_head_dim)
+        if self._indexer_opus:
+            if self.n_head not in (32, 64) or self.rope_dim not in (0, 64):
+                raise ValueError("OPUS DSA FP4 requires 32/64 heads and RoPE 0/64")
+            from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+
+            connector = KVConnectorFactory.connector_name(
+                atom_config.kv_transfer_config
+            )
+            if atom_config.plugin_config or (
+                atom_config.kv_transfer_config and connector != "lmcache_mp"
+            ):
+                raise ValueError(
+                    "OPUS DSA FP4 supports only standalone lmcache_mp cache transfer; "
+                    "other connectors and plugin routes are not yet supported"
+                )
         # A NoPE FP8 cache has its own writer: the RoPE writer requires 64
         # rotary lanes and uses a different Q scale policy. Under DCP every
         # rank still projects all Q rows; the writer skips negative K slots.
@@ -1542,6 +1632,7 @@ class Indexer(nn.Module):
         # the q latent it is handed comes quantized with a scale (the owner's
         # fused q norm + quant for q_b_proj); set by the owning attention
         self.quantized_q = False
+        self.exchange_stream = None
         if external_k_weights and pcp_is_enabled():
             raise ValueError(
                 "External indexer projections require PCP1: the PCP op "
@@ -1601,7 +1692,7 @@ class Indexer(nn.Module):
         self._weights_scale = self.softmax_scale * self.n_head**-0.5
         if self._indexer_fp4:
             assert_fp4_indexer_supported(
-                fused_writer=self.use_qk_rope_cache_fusion,
+                packed_writer=self.use_qk_rope_cache_fusion or self._indexer_opus,
                 prefill_context_parallel=pcp_is_enabled(),
             )
 
@@ -1720,7 +1811,7 @@ class Indexer(nn.Module):
         # for padded rows, and only the owner rank writes K cache.
         unfused_qk_rope = (not self.use_qk_rope_cache_fusion) or pcp
         positions_op = positions
-        if self.use_nope_cache_fusion:
+        if self.use_nope_cache_fusion or self._indexer_opus:
             # The custom op publishes the normalized K and folds Q scales into
             # head weights in one launch. Pass the unnormalized BF16 projections.
             q_input = q
@@ -1728,8 +1819,7 @@ class Indexer(nn.Module):
             if pcp:
                 pcp_ws = get_pcp_world_size()
                 # k is 1/pcp (from 1/pcp hidden); gather to full padded [S_pad].
-                k = pcp_allgather_rerange(k, pcp_ws)
-                positions_op = pcp_allgather_rerange(positions, pcp_ws)
+                k, positions_op = pcp_allgather_rerange_many([k, positions], pcp_ws)
             k = self.k_norm(k)
             if self.rope_dim:
                 q_pe, _ = torch.split(
@@ -1795,6 +1885,11 @@ class Indexer(nn.Module):
             rotary_emb.is_neox_style if self.rope_dim else False,
             not unfused_qk_rope,
             self.stable_topk,
+            **(
+                {"kv_cache_scale": self.k_cache.kv_cache_scale}
+                if self._indexer_opus
+                else {}
+            ),
         )
 
 
@@ -2136,6 +2231,11 @@ class DeepseekV2MLAAttention(nn.Module):
             and eff_dtype in (dtypes.fp8, dtypes.fp4x2)
         ):
             self.fuse_qknorm_quant = True
+        # The default fused Q/K norm path runs both norms and q_b_proj's MXFP4
+        # input quant in one launch where aiter serves the widths (gfx1250).
+        self.qkv_a_norm_fp4 = (
+            self.fuse_qknorm_quant or self.fuse_qknorm
+        ) and _qkv_a_norm_fp4_supported(self)
         if self.indexer is not None:
             # the fused q norm quantizes q for q_b_proj (``_fuse_rmsnorm_quant``)
             self.indexer.quantized_q = (
@@ -2202,8 +2302,27 @@ class DeepseekV2MLAAttention(nn.Module):
                     qkv_lora, self.qkv_a_split, dim=-1
                 )
                 projected_k_weights = tuple(index_kw) or None
+                if (
+                    self.qkv_a_norm_fp4
+                    and q_c.dtype == torch.bfloat16
+                    and uses_mxfp4_n32k4_scale(self.q_b_proj)
+                ):
+                    # both norms and q_b_proj's MXFP4 input quant in one launch,
+                    # the scale in 32x4 tiles
+                    (
+                        hidden_states_or_q_c,
+                        hidden_states_or_q_c_scale,
+                        kv_c_normed,
+                    ) = _qkv_a_rmsnorm_fp4(
+                        q_c,
+                        self.q_a_layernorm.weight,
+                        self.q_a_layernorm.eps,
+                        kv_c,
+                        self.kv_a_layernorm.weight,
+                        self.kv_a_layernorm.eps,
+                    )
                 # fuse q_c norm + kv_c norm + quant of hidden_states_or_q_c
-                if self.fuse_qknorm_quant or self.fuse_qknorm:
+                elif self.fuse_qknorm_quant or self.fuse_qknorm:
                     q_shuffle = False
                     q_scale_shuffle_padding = False
                     if self.quant_dtype == dtypes.fp4x2 and (
@@ -2852,9 +2971,12 @@ class DeepseekV2ForCausalLM(nn.Module):
         # forward IntermediateTensors (already 1/pcp) unchanged.
         if pcp and get_pp_group().is_last_rank:
             if isinstance(hidden_states, tuple):
-                hs, aux = hidden_states
-                hs = pcp_allgather_rerange(hs, pcp_ws)[:n_global]
-                aux = [pcp_allgather_rerange(a, pcp_ws)[:n_global] for a in aux]
+                hs, *aux = (
+                    g[:n_global]
+                    for g in pcp_allgather_rerange_many(
+                        [hidden_states[0], *hidden_states[1]], pcp_ws
+                    )
+                )
                 hidden_states = (hs, aux)
             elif isinstance(hidden_states, torch.Tensor):
                 hidden_states = pcp_allgather_rerange(hidden_states, pcp_ws)[:n_global]

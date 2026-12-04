@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # ruff: noqa
 # fmt: off
 """The whole decode step as one persistent FlyDSL kernel (4-GPU TP, one build per rank and target width).
@@ -215,7 +216,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
     def body(recv0: Int64, recv1: Int64, recv2: Int64, recv3: Int64, cnt: Int64, st: Int64, scale: fx.Float32, fp: Int64,
              tp: Int64):
         recv = [recv0, recv1, recv2, recv3]
-        hx.TOFLAG[0] = fptr(fp, "cyc")   # (poll-timeout counter: hx.note_timeout)
+        hx.timeout_counter(fptr(fp, "cyc"))   # (poll-timeout counter: hx.note_timeout; this trace's only)
         recv, tep = tp_epoch_begin(recv, fp, rank)
         for si in range_constexpr(len(SEGS)):   # layer segments, each its own loop and body (kind 1: target, 4: draft)
             seg_lo, seg_hi, seg_kind = SEGS[si]
@@ -255,6 +256,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                 # attention front (layer-table row NL + NDR)
                 if b == 0:
                     CX.draft_meta(dict(t=t, verdict=ST.tptr(tp, "verdict"), rpos=fptr(fp, "rpos"), dgeom=fptr(fp, "dgeom"),
+                                       kvw=fptr(fp, "kvw"),
                                        kmeta_d=fptr(fp, "kmeta_d"), kvw_d=fptr(fp, "kvw_d"), rpos_d=fptr(fp, "rpos_d")),
                                   TRD // DSPARK_W, DSPARK_W)
                 CX.stage_block_state(dict(t=t, b=b, aid=ST.tptr(tp, "anc"), emb=fptr(fp, "emb"), noise=fptr(fp, "noise"),
@@ -471,7 +473,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                 hx.gstore(st + i64(b) * (32 * 8) + i64(26 * 8), hx.clock())
             ST.draft(tp, t, b, sm, st, cnt + i64((NL + NDR) * LCB), recv, rank, head_d=4)
         tp_epoch_end(fp, tep)
-        hx.TOFLAG[0] = None   # (the counter pointer belongs to this kernel's trace only)
+        hx.timeout_counter(None)
         _ = keyed
 
     @flyc.jit

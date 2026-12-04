@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A DP gather moves a rank's routed rows -- hidden states, top-k weights,
 top-k ids -- in one `all_gatherv`, eager or uniform, not one gather per
 tensor. CPU only: the group is a stand-in for two ranks, rank 1 holding
 `peer_rows` rows of zeros."""
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -21,6 +24,7 @@ with (
         "aiter.jit.utils.torch_guard",
         "aiter.ops.flydsl.moe_common",
         "aiter.ops.shuffle",
+        "aiter.ops.topk",
         "aiter.ops.triton.quant",
         "aiter.utility.fp4_utils",
         "triton",
@@ -89,8 +93,8 @@ def test_uniform_rows_travel_in_one_collective(monkeypatch):
         sent, False, SimpleNamespace(), group
     )
 
-    # ids travel as the float of their width, the collectives' contract.
-    assert group.calls == [([torch.bfloat16, torch.float32, torch.float32], [3, 3])]
+    # Every dtype travels as is but one-byte ones (`comm_utils.gather_rows`).
+    assert group.calls == [([torch.bfloat16, torch.float32, torch.int32], [3, 3])]
     assert local_tokens == 3 and sizes is None
     _check(rows, sent, 3)
 
@@ -121,7 +125,7 @@ def test_eager_rows_travel_in_one_collective_with_the_dp_sizes():
 
     rows, local_tokens, sizes = moe.dp_gather_routed_rows(sent, True, ctx, group)
 
-    assert group.calls == [([torch.bfloat16, torch.float32, torch.float32], [3, 5])]
+    assert group.calls == [([torch.bfloat16, torch.float32, torch.int32], [3, 5])]
     assert local_tokens == 3 and sizes == [3, 5]
     _check(rows, sent, 5)
 
@@ -227,9 +231,15 @@ def test_gathered_shared_reassignment_bypasses_other_layouts(monkeypatch, mode):
 @pytest.mark.parametrize("num_shared", [1, 3])
 @pytest.mark.parametrize("rows", ["mixed", "all-dummy", "empty"])
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
-def test_shared_placement_preserves_padding(placement, num_shared, rows, compiled):
+def test_shared_placement_preserves_padding(
+    monkeypatch, placement, num_shared, rows, compiled
+):
     """Shared placement agrees across the two torch fallback layouts, including
     a partially masked real row, an idle rank, and multiple shared columns."""
+    # Dynamo reads an inlined function's globals by importing its module by
+    # name, and `eplb` left `sys.modules` with the stand-ins it was imported
+    # under: publish the module this file holds, for this test only.
+    monkeypatch.setitem(sys.modules, eplb.__name__, eplb)
     ids = torch.tensor([[0, 4], [3, -1], [-1, -1]], dtype=torch.int32)
     weights = torch.tensor([[0.7, 0.3], [0.6, 0.0], [0.0, 0.0]])
     if rows == "all-dummy":

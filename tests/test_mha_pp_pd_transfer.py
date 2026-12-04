@@ -10,8 +10,10 @@ import msgpack
 import numpy as np
 import pytest
 import torch
+from aiter_stub import atom_without_aiter
 
 from atom.kv_transfer.disaggregation.page_region import page_region
+from atom.kv_transfer.disaggregation.types import PageUnitSpec
 from atom.model_ops.attentions.mha_kv_pool import MhaKvPool
 from atom.model_ops.attentions.pool_layout.entry_arena import EntryField
 from atom.model_ops.attentions.pool_layout.pool_rows import KvGeometry
@@ -25,19 +27,15 @@ from tests.test_page_unit_layout import (
     stage_pages,
 )
 
-# `exc_type`: collected after a test that stubs `sys.modules["aiter"]`, the
-# import reaches the stub and fails on a symbol rather than on the module.
-mc = pytest.importorskip(
-    "atom.kv_transfer.disaggregation.mooncake.mooncake_connector",
-    exc_type=ImportError,
-)
-aiter_attention = pytest.importorskip(
-    "atom.model_ops.attentions.aiter_attention", exc_type=ImportError
-)
-from atom.model_ops.attention_mha import (
-    PagedAttentionImpl,
-    SparseMHAPagedAttentionImpl,
-)
+# The connector and the attention backend import aiter; the CPU job loads
+# them against the stand-ins.
+with atom_without_aiter() as load:
+    mc = load("atom.kv_transfer.disaggregation.mooncake.mooncake_connector")
+    aiter_attention = load("atom.model_ops.attentions.aiter_attention")
+    attention_mha = load("atom.model_ops.attention_mha")
+    sparse_attn = load("atom.model_ops.minimax_m3.sparse_attn")
+PagedAttentionImpl = attention_mha.PagedAttentionImpl
+SparseMHAPagedAttentionImpl = attention_mha.SparseMHAPagedAttentionImpl
 
 
 class _Memory:
@@ -83,9 +81,13 @@ def _producer(pages, mem, heads, partition, rank, monkeypatch):
             mc._pack_unit_layout(pages) and tuple(p.unit_spec for p in pages)
         ),
         _block_region_consumer_indices=None,
+        _slot_region_consumer_indices=None,
+        _slot_region_tp_segments=None,
+        _slot_region_tp_replicated=None,
         _unit_plans={},
         _slot_regions=[],
         _swa_block_regions=[],
+        _gather_slot=None,
         _fp4_index_layout=False,
         _num_local_layers=len(pages),
         tp_size=4 // heads,
@@ -95,7 +97,7 @@ def _producer(pages, mem, heads, partition, rank, monkeypatch):
         num_hidden_layers=LAYERS,
         _start_layer=sum(partition[:rank]),
         block_size=BLOCK,
-        _mla_staging=None,
+        _kv_staging=None,
         _MAX_RDMA_ENTRIES_PER_BATCH=7,
         _rdma_write=lambda target, s, d, n, *a, **k: mem.write(s, d, n) or True,
     )
@@ -115,14 +117,27 @@ def _request(theirs, bases, rank):
     return msgpack.loads(msgpack.dumps(request))
 
 
+def _slot_request(request):
+    """A state-slot consumer's request: its PAGE bases under the slot key."""
+    request.update(
+        consumer_block_base_addrs=request.pop("consumer_base_addrs"),
+        consumer_slot_base_addrs=[],
+        consumer_slot_bps=[],
+        dst_slot_index=0,
+    )
+    return request
+
+
 @pytest.mark.parametrize("heads", [1, 4])
 @pytest.mark.parametrize("rank, partition", [(0, (2, 2, 2, 2)), (3, (3, 2, 2, 1))])
 @pytest.mark.parametrize("draft", [False, True])
+@pytest.mark.parametrize("slot", [False, True])
 def test_stage_fills_each_tp4_rank_with_its_head(
-    heads, rank, partition, draft, monkeypatch
+    heads, rank, partition, draft, slot, monkeypatch
 ):
     """`heads` 4 is a TP1 stage, cut by head; 1 is a TP4 stage, copied whole.
-    The last stage also holds the MTP row and, with `draft`, a draft pool."""
+    The last stage also holds the MTP row and, with `draft`, a draft pool.
+    With `slot` the request also carries per-request state (a draft window)."""
     mem, src_ids, dst_ids = _Memory(), [3, 1], [0, 2]
     theirs = stage_pages([*range(LAYERS), MTP], 1, draft=draft)
     layers, _, _ = stage_layers(partition, rank)
@@ -133,13 +148,20 @@ def test_stage_fills_each_tp4_rank_with_its_head(
     for consumer_rank in range(4):
         bases = [mem.add(4 * p.region.unit_bytes, False) for p in theirs]
         consumers.append({p.unit_spec: (b, p) for p, b in zip(theirs, bases)})
-        assert producer._execute_block_transfer(
-            _request(theirs, bases, consumer_rank),
-            "consumer",
-            src_ids,
-            dst_ids,
-            f"req-{consumer_rank}",
-        )
+        request = _request(theirs, bases, consumer_rank)
+        if slot:
+            assert producer._execute_block_slot_transfer(
+                _slot_request(request),
+                "consumer",
+                src_ids,
+                dst_ids,
+                {"slot_index": 0},
+                f"req-{consumer_rank}",
+            )
+        else:
+            assert producer._execute_block_transfer(
+                request, "consumer", src_ids, dst_ids, f"req-{consumer_rank}"
+            )
     for page, base in zip(ours, producer.kv_caches_base_addr):
         src = mem.at(base, 4 * page.region.unit_bytes).reshape(4, -1)
         runs = page.head_major_runs
@@ -149,7 +171,7 @@ def test_stage_fills_each_tp4_rank_with_its_head(
             for s, d in zip(src_ids, dst_ids):
                 want = src[s]
                 if runs is not None and heads > 1:
-                    want = want.reshape(runs[0], heads, -1)[:, consumer_rank]
+                    want = want.reshape(len(runs[1]), heads, -1)[:, consumer_rank]
                 assert np.array_equal(dst[d], want.ravel()), page.unit_spec
             assert not dst[[1, 3]].any()
     held = {p.unit_spec for p in ours}
@@ -158,6 +180,20 @@ def test_stage_fills_each_tp4_rank_with_its_head(
             if spec not in held:
                 assert not mem.at(base, 4 * page.region.unit_bytes).any()
     assert len(producer._unit_plans) == 4  # one plan per consumer rank
+
+
+def test_equal_tp_pairs_named_widths_after_the_wire(monkeypatch):
+    # One spelling on both ends, still equal once msgpack turned its tuples to lists.
+    page = page_region(
+        torch.zeros(4, 24, dtype=torch.uint8),
+        semantic_role="kv",
+        head_major_runs=(1, (8, 4, 8, 4)),
+        unit_spec=PageUnitSpec("mha", "kv", 0, 1, "torch.uint8"),
+    )
+    producer = _producer([page], _Memory(), 1, (1,), 0, monkeypatch)
+    layout = msgpack.loads(mc._pack_unit_layout([page]))
+    plan = producer._unit_plan(layout, 4, 2, 1)
+    assert (plan.cmap, plan.cuts) == ([0], None)
 
 
 def _refused(producer, request, mem, match, slot=False):
@@ -225,16 +261,46 @@ def test_a_producer_that_may_not_cut_heads_is_refused(slot, monkeypatch):
     _refused(producer, request, mem, "needs a TP1 producer", slot)
 
 
-def test_the_state_slot_path_refuses_a_head_cut(monkeypatch):
-    """GDN hybrids' state slots are TP-sharded and never cut by head."""
+def test_a_head_cut_with_slots_no_segment_cuts_is_refused(monkeypatch):
+    """GDN hybrids' state slots are TP-sharded without segments: a TP1 slot
+    cannot be cut for a TP4 consumer, so nothing is written."""
     mem = _Memory()
     layers, _, _ = stage_layers((2, 2, 2, 2), 1)
     producer = _producer(stage_pages(layers, 4), mem, 4, (2, 2, 2, 2), 1, monkeypatch)
+    producer._slot_regions = [(mem.add(4096, True), 1024)]
+    producer._slot_region_consumer_indices = [0]
     theirs = stage_pages([*range(LAYERS), MTP], 1)
     request = _request(
         theirs, [mem.add(4 * p.region.unit_bytes, False) for p in theirs], 0
     )
-    _refused(producer, request, mem, "state slots", slot=True)
+    with pytest.raises(RuntimeError, match="State slot size mismatch"):
+        request = _slot_request(request)
+        request.update(consumer_slot_base_addrs=[mem.add(1024, False)])
+        request.update(consumer_slot_bps=[256])
+        producer._execute_block_slot_transfer(
+            request, "consumer", [0], [0], {"slot_index": 0}, "slot"
+        )
+    assert mem.writes == 0
+
+
+def test_an_fp4_layout_is_checked_before_head_cut_pages_go_out(monkeypatch):
+    """The slot path refuses an FP4 consumer naming no region roles before
+    its head-cut PAGEs are written, not after."""
+    mem = _Memory()
+    layers, _, _ = stage_layers((2, 2, 2, 2), 1)
+    producer = _producer(stage_pages(layers, 4), mem, 4, (2, 2, 2, 2), 1, monkeypatch)
+    producer._fp4_index_layout = True
+    theirs = stage_pages([*range(LAYERS), MTP], 1)
+    request = _slot_request(
+        _request(theirs, [mem.add(4 * p.region.unit_bytes, False) for p in theirs], 0)
+    )
+    request["consumer_block_base_addrs_fp4"] = request.pop("consumer_block_base_addrs")
+    del request["consumer_region_roles"]
+    with pytest.raises(RuntimeError, match="advertise region roles"):
+        producer._execute_block_slot_transfer(
+            request, "consumer", [0], [0], {"slot_index": 0}, "slot"
+        )
+    assert mem.writes == 0
 
 
 class _Layer:
@@ -249,9 +315,6 @@ class _Layer:
 
 
 def test_the_backend_views_sparse_layers_as_the_sparse_writer_lays_heads_out():
-    sparse_attn = pytest.importorskip(
-        "atom.model_ops.minimax_m3.sparse_attn", exc_type=ImportError
-    )
     modules = [_Layer(n) for n in (5, 6)]  # a stage: one dense, one sparse layer
     pool = MhaKvPool(
         layers=2,
@@ -274,7 +337,7 @@ def test_the_backend_views_sparse_layers_as_the_sparse_writer_lays_heads_out():
     )
     pages = builder.get_kv_transfer_tensors().pages
     by_unit = {(p.unit_spec.field, p.unit_spec.layer): p for p in pages}
-    assert by_unit["k", 5].head_major_runs == (1, 4)
+    assert by_unit["k", 5].head_major_runs == (4, (BLOCK * HEAD_DIM,))
     assert by_unit["index", 6].head_major_runs is None
     views = sparse_attn.to_page16_shuffle(*pool.kv_views(1), *pool.scale_views(1))
     for view in views:
@@ -282,7 +345,8 @@ def test_the_backend_views_sparse_layers_as_the_sparse_writer_lays_heads_out():
             view.view(torch.uint8)[:, head].fill_(head + 1)
     for field in ("k", "v", "k_scale", "v_scale"):
         page = by_unit[field, 6]
-        runs, heads = page.head_major_runs
+        heads, widths = page.head_major_runs
+        runs = len(widths)
         assert runs == BLOCK // sparse_attn.ASM_PAGE_SIZE
         unit = page.view[2].view(runs, heads, -1)
         for head in range(heads):

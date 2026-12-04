@@ -80,6 +80,15 @@ def dp_attention_ranks(atom_config) -> int:
     return dp if dpa and dp > 1 else 0
 
 
+def peer_memory_refusals(atom_config) -> list[tuple[bool, str]]:
+    """``(holds, why not)`` of any launch that maps its TP group's peer
+    buffers (HIP IPC): a model's mono kernels and the shared mono LM head
+    alike. HIP IPC cannot reach a GPU on another node."""
+    return [
+        (not atom_config.is_multinode_tp, "TP group spans nodes (HIP IPC peer memory)")
+    ]
+
+
 def common_refusals(
     atom_config,
     dims,
@@ -88,6 +97,7 @@ def common_refusals(
     *,
     refuse_tr_hybrid: bool = True,
     refuse_decode_cp: bool = True,
+    refuse_prefill_tbo: bool = True,
 ) -> list[tuple[bool, str]]:
     """``(holds, why not)`` of the conditions every mono model needs: ``dims``
     (the model's ``Dims``) shards at this TP, which is one of ``supported_tp``,
@@ -112,7 +122,19 @@ def common_refusals(
     (its attention layers stay on the production path, which handles the
     split) or are written for that split and refuse any other themselves
     (the shared DSA indexer, ``dsa_indexer.bind``) passes
-    ``refuse_decode_cp=False``."""
+    ``refuse_decode_cp=False``.
+
+    ``refuse_prefill_tbo`` keeps prefill-only TBO refused. That splits only
+    prefill steps of the target model, which every mono dispatcher declines,
+    and never the drafter. But ``model_runner`` wraps the model in
+    ``UBatchWrapper`` before it installs mono, so a dispatcher that wraps the
+    model calls ``UBatchWrapper.forward`` on the steps it declines, and that
+    takes ``(input_ids, positions)`` only: Kimi-K3's, Qwen3.8's and the
+    gfx1250 DeepSeek-V4.1's dispatchers pass ``intermediate_tensors`` /
+    ``inputs_embeds`` too, and the DSA indexer's does on every step.
+    MiniMax-M3 routes inside the model, under ``UBatchWrapper`` (its
+    ``install_mono_decode`` returns the model), so it passes
+    ``refuse_prefill_tbo=False``."""
     tp = atom_config.tensor_parallel_size
     dpa = dp_attention_ranks(atom_config)
     if dpa not in (0, *supported_dpa):
@@ -141,7 +163,9 @@ def common_refusals(
             "decode CP",
         ),
         (pcp_group_size_of(atom_config) == 1, "prefill CP or Ulysses SP"),
-        (not (atom_config.enable_tbo or atom_config.enable_tbo_decode), "TBO"),
+        *peer_memory_refusals(atom_config),
+        (not atom_config.enable_tbo_decode, "decode TBO"),
+        (not (refuse_prefill_tbo and atom_config.enable_tbo), "prefill TBO"),
         (not (is_vllm() or is_sglang()), "plugin mode"),
         (
             not _takes_weight_updates(atom_config),
@@ -185,10 +209,19 @@ def _cu_count() -> int | None:
 def resident_grid_refusals(atom_config, connectors=()) -> list[tuple[bool, str]]:
     """``(holds, why not)`` of a kernel whose CTAs, one a CU, are all resident
     and spin on each other (``plan.execution.BLOCKS``). ``connectors``: the KV
-    connectors a model admits, whose copy kernels finish on their own."""
+    connectors a model admits anyway. A copy kernel beside these kernels can
+    still wedge them (``tools/mono_mailbox_copy_repro.md``); the polling backoff
+    only mitigates that, see ROCm/ATOM#3369."""
+    from atom.kv_transfer.disaggregation import KVConnectorFactory
+
     cus = _cu_count()
     kv = getattr(atom_config, "kv_transfer_config", None)
     connector = kv.get("kv_connector") if isinstance(kv, dict) else None
+    # The name the factory builds: any casing or padding, or a registered alias.
+    try:
+        name = KVConnectorFactory.canonical_name(connector)
+    except (TypeError, ValueError):
+        name = None
     return [
         # a spin wait on another CTA only makes progress while that CTA runs
         (cus in (None, BLOCKS), f"{cus} CUs, the kernels need {BLOCKS}"),
@@ -196,7 +229,7 @@ def resident_grid_refusals(atom_config, connectors=()) -> list[tuple[bool, str]]
         # which wedges a kernel that waits on every one of them. The field is a
         # dict that defaults to empty, so this is a truthiness test, as every
         # other reader of it in ATOM does: `is None` refuses every deployment.
-        (not kv or connector in connectors, f"KV connector {connector}"),
+        (not kv or name in connectors, f"KV connector {connector}"),
     ]
 
 

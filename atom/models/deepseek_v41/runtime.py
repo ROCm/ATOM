@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """ModelRunner interface over the V4.1 multimodal backbone."""
 
 import logging
@@ -16,6 +18,7 @@ from atom.utils.region_graph import eager_region, token_graph
 
 from .bounded_replay import (
     carry_selections,
+    check_replay_taps,
     decoder_replay_unsupported,
     decoder_runs,
     decoder_stages,
@@ -254,20 +257,27 @@ class DeepseekV41RuntimeModel(DeepseekV41MultimodalModel):
         # Validate their final width here, before allocating model parameters.
         if getattr(config, "enable_tbo", False):
             validate_tbo_parallelism(config)
+        replay_requested = getattr(config, "enable_decoder_swa_bounded_replay", False)
+        reason = (
+            decoder_replay_unsupported(config.hf_config) if replay_requested else None
+        )
+        # Decide before constructing the MoE weights. The same boundary owns
+        # both their layout and the runtime model's EPLB collection contract.
+        self.replay = replay_requested and reason is None
+        if self.replay:
+            self.decoder_start = late_layer_start(config.hf_config) - 1
         super().__init__(
             config.hf_config,
             max_length=config.max_model_len,
             online_quant_config=config.online_quant_config,
+            eplb_layer_end=self.eplb_layer_end,
         )
         for i, layer in enumerate(self.layers):
             atom_config.compilation_config.static_forward_context[layer.layer_name] = (
                 layer,
                 self._rope(i),
             )
-        self.replay = False
-        self.late_aux_layers, self.aux_buffers = (), None
-        if getattr(config, "enable_decoder_swa_bounded_replay", False):
-            reason = decoder_replay_unsupported(config.hf_config)
+        if replay_requested:
             if reason is None:
                 self._build_replay_stages(config)
             else:
@@ -323,22 +333,16 @@ class DeepseekV41RuntimeModel(DeepseekV41MultimodalModel):
         it (`Config.min_final_prefill_rows`)."""
         return self.replay
 
-    def set_aux_hidden_state_rows(self, layer_ids, buffers):
-        """DSpark's aux capture buffers, one per id in ``layer_ids`` -- the
-        tensors its hooks write. A replay's decoder layers capture the tail's
-        rows only, which ``_replayed`` moves to their forward rows; it runs the
-        decoder's KV source outside its module, so no capture may hook it."""
-        if not self.replay:
-            return
-        if self.decoder_start in layer_ids:
-            raise ValueError(
-                f"decoder bounded replay cannot capture layer {self.decoder_start}"
-            )
-        start = self.late.first
-        self.late_aux_layers = tuple(
-            k for k, layer in enumerate(layer_ids) if layer >= start
-        )
-        self.aux_buffers = buffers
+    @property
+    def eplb_layer_end(self) -> int | None:
+        """EPLB balances on prefill load, and under replay only the layers
+        before the decoder run a prefill's every row: it places those."""
+        return self.decoder_start if self.replay else None
+
+    def check_aux_taps(self, layer_ids):
+        """The drafter's tap check (`Drafter.arm_aux_capture`):
+        `check_replay_taps`."""
+        check_replay_taps(self, layer_ids)
 
     def _rope(self, i):
         return self.global_rope if self.topology[i].ratio else self.window_rope
@@ -390,8 +394,8 @@ class DeepseekV41RuntimeModel(DeepseekV41MultimodalModel):
         none has its logits discarded. A rank finishing no prompt runs the
         decoder on its tail of padding while a DP peer runs it
         (`decoder_runs`): attention sees no request and writes no cache, so
-        the rows only feed the collectives. V4.1 rejects EPLB
-        (`validate_runtime_config`), so their routing reaches no expert-load
+        the rows only feed the collectives. EPLB places no decoder layer
+        (`eplb_layer_end`), so their routing reaches no expert-load
         statistics."""
         forward = get_forward_context()
         metadata = forward.attn_metadata
@@ -407,20 +411,9 @@ class DeepseekV41RuntimeModel(DeepseekV41MultimodalModel):
             carry_selections(step, plan, self.decoder_specs)
             last = self.decoder.run(forward, plan, normed, seam)
             if plan.tail.requests:
-                self._move_aux_rows(plan.tail_rows[: plan.filled])
                 full[plan.last_rows] = last[: plan.last_rows.numel()]
         self.end_forward(full, None)
         return full
-
-    def _move_aux_rows(self, rows):
-        """Decoder-layer aux captures wrote the tail's rows at the buffer's head;
-        move each to its forward ``rows``. The other rows hold stale values:
-        the draft's context write puts them in ring slots whose positions lie
-        below its window, which no draft block reads."""
-        n = rows.numel()
-        for k in self.late_aux_layers:
-            buffer = self.aux_buffers[k]
-            buffer[rows] = buffer[:n].clone()
 
     def compute_logits(self, hidden):
         return self.head.get_logits(self.norm(hidden))

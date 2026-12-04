@@ -26,6 +26,7 @@ from flydsl.expr.typing import T
 from atom.models.deepseek_v4.mono.kernels import buffer_ops as bo
 from atom.models.deepseek_v4.mono.kernels import dpp_utils
 from atom.models.deepseek_v4.mono.kernels import primitives as ops
+from atom.mono import polling
 
 EPS, FP8_MAX, SCALE_BM = 1e-5, 448.0, 128
 CM_DEV, CM_SYS, POLL_MAX = 16, 17, 12
@@ -51,11 +52,29 @@ from atom.models.deepseek_v4.mono.kernels.primitives import (
 )
 
 # A kernel's JIT disk-cache key covers only the sources in its own directory. A kernel that binds these
-# helpers captures this digest of the shared device sources, so editing this file or ops.py recompiles it.
+# helpers captures this digest of the shared device sources, so editing this file, primitives.py or mono/polling.py
+# recompiles it.
 SHARED_SOURCE_KEY = hashlib.sha256(
-    b"".join(Path(module.__file__).read_bytes() for module in (ops, bo, dpp_utils))
+    b"".join(
+        Path(module.__file__).read_bytes() for module in (ops, bo, dpp_utils, polling)
+    )
     + Path(__file__).read_bytes()
+    + polling.CACHE_TAG
 ).hexdigest()[:16]
+
+
+# The pause between two polls: main's ``s_nop 0`` when ATOM_MONO_POLL_SLEEP_UNITS
+# is 1, else the sleep. Picked here, so the traced loops see one plain call.
+if polling.MAIN_POLLING:
+
+    def _retry_pause():
+        rocdl.s_nop(0)
+
+else:
+
+    def _retry_pause():
+        rocdl.s_sleep(polling.POLL_SLEEP_UNITS)
+
 
 # Helpers with dynamic control flow need flydsl's AST rewriting (as a @flyc.kernel body gets), so that
 # their ``if`` / ``while`` / ``for range`` over traced values lower to scf ops. ASTRewriter is not part of
@@ -69,7 +88,7 @@ traced = ASTRewriter.transform
 def mb(st, name):
     SC = st.SC
     scratch = st.scratch
-    return scratch + fx.Int64(SC[name])
+    return scratch + fx.Int64(SC.offset(name))
 
 
 def put(st, base_addr, i, v, cm=CM_DEV):
@@ -173,7 +192,7 @@ def poll(
         t0 = mem_realtime()
         stop = fx.Int32(0)
         while pending(v) & (stop == 0):
-            rocdl.s_nop(0)
+            _retry_pause()
             v = load_all()
             flagged = (
                 uniform(
@@ -192,7 +211,7 @@ def poll(
             if const_expr(retry_spin_pause):
                 spin_pause()
             else:
-                rocdl.s_nop(0)
+                _retry_pause()
             v = load_all()
     return unpack(v)
 
@@ -1033,10 +1052,8 @@ def peer_reduce(
     """Push BF16 partials in tagged pairs to every peer, then sum all ranks' pairs from the own
     symmetric buffer in rank order (W = 1: no exchange). ``residual`` is fn(s, row) -> (r0, r1)
     (plain loads, issued first), a mailbox base (pairs s * HIDDEN + row, polled with the peers),
-    or None when the caller adds its own. With ``peer_slot`` consecutive epochs use alternating
-    ``_part_stride`` slots: a rank cannot finish epoch k + 1 before every peer enters it, so no
-    rank reaches k + 2 soon enough to overwrite epoch k while it is still being consumed. With
-    ``owner_reduce`` each tile is summed once by the rank that owns its rows and sent back.
+    or None when the caller adds its own. With ``owner_reduce`` each tile is summed once by the
+    rank that owns its rows and sent back.
     """
     HIDDEN = st.HIDDEN
     S = st.S
@@ -1045,7 +1062,6 @@ def peer_reduce(
     lane = st.lane
     outs = st.outs
     peer_dst = st.peer_dst
-    peer_slot = st.peer_slot
     rank = st.rank
     sym = st.sym
     tid = st.tid
@@ -1053,9 +1069,7 @@ def peer_reduce(
     owner_peer_reduce = st.owner_peer_reduce
     poll = st.poll
     put_bf = st.put_bf
-    region_base = fx.Int64(SY[region])
-    if const_expr(peer_slot is not None):
-        region_base = region_base + fx.Int64(peer_slot) * fx.Int64(SY["_part_stride"])
+    region_base = fx.Int64(SY.offset(region))
     if const_expr(owner_reduce and W > 1):
         owner_peer_reduce(region_base, t, residual, out_fn, tile, r_peers=r_peers)
         return
@@ -1189,7 +1203,6 @@ class LaunchState:
         peer_dst=None,
         sym=None,
         SY=None,
-        peer_slot=None,
         eps=EPS,
     ):
         assert (
@@ -1220,7 +1233,6 @@ class LaunchState:
         self.peer_dst = peer_dst
         self.sym = sym
         self.SY = SY
-        self.peer_slot = peer_slot
         self.eps = eps
         for fn in HELPERS:
             setattr(self, fn.__name__, partial(fn, self))

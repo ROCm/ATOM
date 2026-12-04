@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Decoder SWA bounded replay (`models/deepseek_v41/bounded_replay.py`)."""
 
 from itertools import pairwise
@@ -7,6 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from conftest import require_gpu_stack
 
 from atom.model_ops.attentions.deepseek_v41.metadata import RequestSpan
 from atom.models.deepseek_v41.bounded_replay import (
@@ -443,28 +446,29 @@ def test_a_row_step_sees_its_rows_image_mask():
     assert outer.indptrs == {} and outer.tiles == {}
 
 
-def test_aux_captures_land_back_at_their_forward_rows():
-    """A decoder layer's DSpark capture wrote the tail's rows at the buffer's
-    head; they move to the forward rows, an early layer's capture untouched."""
-    pytest.importorskip("aiter")
+def test_a_replay_refuses_taps_before_the_late_layers():
+    """A replay's taps hold the tail's rows, which only the late layers run
+    on: a tap on an encoder layer or the decoder's KV source is refused, a
+    model that does not replay takes any."""
+    require_gpu_stack("aiter")
     from atom.models.deepseek_v41 import runtime
 
     model = runtime.DeepseekV41RuntimeModel.__new__(runtime.DeepseekV41RuntimeModel)
     torch.nn.Module.__init__(model)
-    rows = torch.tensor([3, 4, 9, 10, 11])
-    aux = [torch.full((16, 2), -1.0), torch.full((16, 2), -2.0)]
-    aux[1][:5] = rows[:, None].float()
-    model.late_aux_layers, model.aux_buffers = (1,), aux
-    model._move_aux_rows(rows)
-    torch.testing.assert_close(aux[1][rows], rows[:, None].float().expand(-1, 2))
-    assert torch.all(aux[0] == -1.0)
+    model.replay, model.late = True, SimpleNamespace(first=21)
+    model.check_aux_taps((37, 38, 39))
+    for taps in ((19, 38), (20, 38)):
+        with pytest.raises(ValueError, match="late layers >= 21"):
+            model.check_aux_taps(taps)
+    model.replay = False
+    model.check_aux_taps((19, 38))
 
 
 def test_hidden_state_export_refuses_a_replaying_model():
     """TorchSpec export reads every prefill row; replay is fixed at launch, so
     the export refuses a model that replays rather than turning it off under
     a prompt whose earlier chunks already skipped the decoder."""
-    pytest.importorskip("aiter")
+    require_gpu_stack("aiter")
     from atom.rollout.model_runner_ext import RLHFModelRunner
 
     runner = SimpleNamespace(label="r", _find_model_attr=lambda name: lambda: True)
@@ -477,7 +481,7 @@ def test_a_replayed_history_marks_image_positions_dead(image):
     """The Engram history a replayed forward starts at reads the tokens
     before it as a full prefill does: an image position (it carries the
     image id) is DEAD."""
-    pytest.importorskip("aiter")
+    require_gpu_stack("aiter")
     from atom.model_engine.sequence import Replay
     from atom.model_ops.attentions.deepseek_v41.backend import (
         DeepseekV41MetadataBuilder,
@@ -659,3 +663,19 @@ def test_decoder_stages_run_each_layer_under_its_counts():
     assert all(sizes == (384, 40) for i, sizes in log if i < 39)
     assert log[-1] == (39, (3, 40))
     assert forward.dp_metadata.get_sizes_across_dp() == [512, 40]
+
+
+def test_query_rows_take_keeps_a_none_scale(monkeypatch):
+    """A BF16 Q has no scale: the Q is gathered, its None passes through."""
+    from atom.models.deepseek_v41 import bounded_replay
+
+    monkeypatch.setattr(
+        bounded_replay,
+        "_gather_rows",
+        lambda rows, *tensors, dim: tuple(t.index_select(dim, rows) for t in tensors),
+    )
+    rows = torch.tensor([2, 0])
+    q = torch.arange(12.0).view(1, 3, 4)
+    taken = bounded_replay.QueryRows.take(SimpleNamespace(rows=rows), q, None)
+    assert len(taken) == 2 and taken[1] is None
+    assert torch.equal(taken[0], q[:, [2, 0]])

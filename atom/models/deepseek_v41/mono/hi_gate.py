@@ -1,16 +1,19 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Whether DeepSeek-V4.1's high-interactivity (hi) monokernels serve this deployment (``ATOM_DSV41_MONO_HI``).
 
-- "auto" (the default): on for exactly the deployment they are built for, gfx950 (MI355X, every CU) at TP4 without
-  DP attention, a bf16 KV cache with the FP4 index cache (either gfx950 layout, ``INDEX_LAYOUTS``), ATOM's 128-token
-  V4.1 pages, the DSpark draft with its 5 drafts, ATOM's Engram runtime on its UVA lookup with overlap staging, no KV
-  transfer, a context up to ``MAX_CTX`` (the programs' context bucket), DeepSeek-V4.1-Flash's geometry and FlyDSL
-  installed. Any other deployment keeps ATOM's own mono decode, unchanged, with one info line saying why.
+- "auto" (the default): on for exactly the deployment they are built for, gfx950 (MI355X, every CU) at TP2, TP4 or
+  TP8 (``SERVED_TPS``) without DP attention, a bf16 KV cache with the FP4 index cache (either gfx950 layout,
+  ``INDEX_LAYOUTS``), ATOM's 128-token V4.1 pages, the DSpark draft with its 5 drafts, ATOM's Engram runtime on its
+  UVA lookup with overlap staging, no KV transfer, a context up to ``MAX_CTX`` (the programs' context bucket),
+  DeepSeek-V4.1-Flash's geometry and FlyDSL installed. Any other deployment keeps ATOM's own mono decode, unchanged,
+  with one info line saying why.
 - "1": the same, but a deployment they do not serve is an error (raised, naming why).
 - "0": never.
 
-Decided once, at ``install_mono_decode`` (after ATOM's own mono refusals, ``config.config_refusal``), before anything
+Decided once, at ``install_mono_decode`` (after the refusals mono's two paths share, ``config.config_refusal``; ATOM's
+own kernels' refusals, ``config.atom_refusal``, come after it and leave the hi path alone), before anything
 of the hi path is imported or allocated: this module reads the configuration, the environment and the device's
 properties only. Every configuration field it reads is the value ATOM's ``Config`` settled on (after its own
 overrides: V4.1's KV page is 128 tokens whatever ``--block-size`` says), the one the hook and ATOM's cache use.
@@ -28,7 +31,10 @@ from atom.utils import envs
 logger = logging.getLogger("atom")
 
 MODES = ("auto", "1", "0")
-SERVED_TP = 4  # the tensor-parallel size the hi programs are built for (MI355X, the validated configuration)
+# the tensor-parallel sizes the hi programs are built for (MI355X, the validated configurations; at TP8 ATOM's own path
+# starts on gfx950 through the shared expert's in-place K pad, 288 -> 320, ``linear.fp8_group32_k_pad_align``, which
+# goes away with ROCm/aiter#7967)
+SERVED_TPS = (2, 4, 8)
 REQ_ROWS = 6  # a verify's rows a request: DSpark's 5 drafts + the anchor
 # the KV cache's page in tokens: ATOM's for V4.1 (``Config`` sets ``kv_cache_block_size`` to 128 for
 # ``deepseek_v41_text`` whatever ``--block-size`` asks); the cache bridge reads the page geometry from ATOM's cache
@@ -101,8 +107,8 @@ def refusal(atom_config, drafter, metadata_builder, dp_ranks: int) -> str:
     tp = int(getattr(cfg, "tensor_parallel_size", 1) or 1)
     if dp_ranks:
         return "DP attention"
-    if tp != SERVED_TP:
-        return f"TP{tp} (the hi path serves TP{SERVED_TP})"
+    if tp not in SERVED_TPS:
+        return f"TP{tp} (the hi path serves {' / '.join(f'TP{t}' for t in SERVED_TPS)})"
     arch, cus = _device()
     if arch is not None and arch != ARCH:
         return f"{arch} (the hi path serves {ARCH})"
@@ -129,6 +135,11 @@ def refusal(atom_config, drafter, metadata_builder, dp_ranks: int) -> str:
         return "no DSpark draft"
     if not hasattr(getattr(drafter, "model", None), "block_backbone"):
         return "no DSpark block draft"
+    if drafter.lossless is not None:
+        # Its block draft is greedy and its verify sample-and-match: a step it
+        # served would leave the q slots ATOM_SPEC_LOSSLESS_SAMPLING claimed
+        # holding another draft's q.
+        return "lossless speculative sampling (the hi draft does not publish its q)"
     drafts = getattr(spec, "num_speculative_tokens", None)
     block_drafts = getattr(hf, "dspark_block_size", None)
     if (drafts, block_drafts) != (REQ_ROWS - 1, REQ_ROWS - 1):

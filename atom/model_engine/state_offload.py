@@ -400,10 +400,36 @@ def tier_verified_for_s(pool_gib: float) -> float:
     return min(max(window, _TIER_VERIFIED_MIN_S), _TIER_VERIFIED_MAX_S)
 
 
-#: Offload layouts whose worker half builds a `StateOffloadTier`. Not every
-#: `lmcache_offload` does: `dense` has no per-request state at all and `hybrid`
+#: The offload layouts whose state each tier backend keeps (a worker half that
+#: builds a `StateOffloadTier`): the one table the engine's capability and the
+#: Store's connector classes read. `dense` has no per-request state and `hybrid`
 #: (DSV4) keeps its own in the SLOT sidecar. `qwen` subclasses the K3 tier.
-_STATE_TIER_LAYOUTS = frozenset({"kimi_k3", "qwen"})
+STATE_TIER_LAYOUTS = {
+    "lmcache_offload": frozenset({"kimi_k3", "qwen"}),
+    "mooncake_store": frozenset({"kimi_k3"}),
+}
+
+#: The connector backends whose worker half can build a `StateOffloadTier`.
+#: `multi` qualifies when it lists exactly one.
+_STATE_TIER_BACKENDS = frozenset(STATE_TIER_LAYOUTS)
+
+
+def tier_keeps_state(backend: str | None, layout: str) -> bool:
+    """Whether `backend`'s state tier keeps `layout`'s per-request state."""
+    return layout in STATE_TIER_LAYOUTS.get(backend, ())
+
+
+#: Of those, the layouts that keep the tier under PP. Only K3's PAGE
+#: checkpoints span the stages (`paged_checkpoints_span_pipeline`); Qwen keeps
+#: fork checkpoints under PP, publishes no layout id, and its worker turns the
+#: tier off.
+_PP_STATE_TIER_LAYOUTS = frozenset({"kimi_k3"})
+
+
+def state_tier_spans_pipeline(layout: str) -> bool:
+    """Whether `layout` keeps its state tier under PP."""
+    return layout in _PP_STATE_TIER_LAYOUTS
+
 
 #: Roles from which the worker will save / load. Mirrors `_do_save` / `_do_load`
 #: in `OffloadWorkerMixin`; the state legs ride those same halves.
@@ -417,12 +443,13 @@ class StateTierCapability:
 
     Derived from configuration, not from the connector's public name. The name
     only says which connector class is constructed; whether that class builds a
-    `StateOffloadTier` depends on the layout it resolves, the pipeline depth,
-    and the role it was given. The engine used to install a `StateOffloadIndex`
-    for any `lmcache_offload`, so a K3 run under PP>1 -- or any `dense`/`hybrid`
-    run -- got an index against a worker that would never build the tier. That
-    mismatch is what left stores emitted with nowhere to go, and it is the
-    common root of the tier-none fallback paths.
+    `StateOffloadTier` depends on the layout it resolves, the pipeline depth
+    for a layout whose checkpoints do not span stages, and the role it was
+    given. The engine used to install a `StateOffloadIndex` for any
+    `lmcache_offload`, so any `dense`/`hybrid` run got an index against a
+    worker that would never build the tier. That mismatch is what left stores
+    emitted with nowhere to go, and it is the common root of the tier-none
+    fallback paths.
 
     `reason` is filled in whenever the tier is off, so the log names which check
     refused it rather than leaving the operator to guess.
@@ -506,9 +533,9 @@ def state_tier_capability(config) -> StateTierCapability:
 
     A capability descriptor rather than a name check, because the two are not
     the same question and the worker refuses on conditions the name cannot see
-    (no transfer config, a `multi` composite with no offload sub, `pp_size > 1`,
-    an unknown explicit override, a layout that offloads no state, or a `kv_role`
-    that neither saves nor loads). Config alone because this runs in the engine
+    (no transfer config, a `multi` composite with no offload sub, an unknown
+    explicit override, a layout that offloads no state, `pp_size > 1` for a
+    layout other than K3's, or a `kv_role` that neither saves nor loads). Config alone because this runs in the engine
     process at
     `BlockManager.__init__`, before any worker connector exists -- so it must
     agree with the worker by construction, which is why the layout comes from
@@ -522,38 +549,31 @@ def state_tier_capability(config) -> StateTierCapability:
     from atom.kv_transfer.offload.config import select_offload_layout
 
     none = StateTierCapability(False, False, "")
-    cfg = getattr(config, "kv_transfer_config", None) or {}
-    if not isinstance(cfg, dict):
-        return replace(none, reason="no kv_transfer_config")
-
-    name = cfg.get("kv_connector", "moriio")
-    layout_config = config
-    if name == "multi":
-        sub, why = _offload_subconfig(cfg)
-        if sub is None:
-            return replace(none, reason=why)
-        cfg = sub
-        name = cfg.get("kv_connector")
-        # The layout selector reads `config.kv_transfer_config`, and under
-        # `multi` the interesting one is the sub-connector's -- an
-        # `offload_layout` override lives there, not on the composite. Model
-        # fields still come from the real config.
-        layout_config = _SubConnectorView(config, cfg)
+    name, cfg, why = _offload_connector(config)
+    if name is None:
+        return replace(none, reason=why)
     if name not in _STATE_TIER_BACKENDS:
         return replace(none, reason=f"connector {name!r} hosts no state tier")
 
-    # The worker refuses PP outright: `CacheEngineKey` has no PP component, so
-    # two stages at the same TP rank would overwrite each other's entries.
-    pp_size = int(getattr(config, "pipeline_parallel_size", 1) or 1)
-    if pp_size > 1:
-        return replace(none, reason=f"pipeline_parallel_size={pp_size}")
-
+    # The layout selector reads `config.kv_transfer_config`, and under `multi`
+    # the interesting one is the sub-connector's -- an `offload_layout`
+    # override lives there, not on the composite. Model fields still come
+    # from the real config.
+    top = getattr(config, "kv_transfer_config", None)
+    layout_config = config if cfg is top else _SubConnectorView(config, cfg)
     try:
         layout = select_offload_layout(layout_config)
     except ValueError as exc:  # an unknown explicit override
         return replace(none, reason=str(exc))
-    if layout not in _STATE_TIER_LAYOUTS:
-        return replace(none, reason=f"layout {layout!r} offloads no state")
+    if not tier_keeps_state(name, layout):
+        return replace(none, reason=f"{name} keeps no {layout!r} state")
+    pp_size = int(getattr(config, "pipeline_parallel_size", 1) or 1)
+    if pp_size > 1 and not state_tier_spans_pipeline(layout):
+        return replace(
+            none,
+            reason=f"layout {layout!r} keeps no state tier at "
+            f"pipeline_parallel_size={pp_size}",
+        )
 
     role = cfg.get("kv_role", "offload")
     can_store = role in _SAVE_ROLES
@@ -567,8 +587,13 @@ def state_tier_cpu_bytes() -> int:
     """CPU bytes the state tier may keep per worker (`OFFLOAD_STATE_CPU_SIZE`,
     GiB, default 32), carved from the paged-KV LMCache pool it shares.
 
-    One reader for both halves: the worker's `StateByteCodec` evicts against
-    it and the engine's `StateOffloadIndex` mirrors the resulting entry bound.
+    Under PP this is the stages' average, not each stage's cap: the stages pool
+    it and every stage keeps the same number of images
+    (`state_tier_cpu_entries`), so a stage holds that count times its own image.
+    A stage whose image is larger than the average holds more than this, while
+    `scale_cpu_size_for_pp` gives it a pool by layer count, so
+    `LMCACHE_MAX_LOCAL_CPU_SIZE` has to fit the stage with the most state per
+    layer (stage 0 of Kimi-K3 at PP8).
     """
     return int(float(os.environ.get("OFFLOAD_STATE_CPU_SIZE", "32")) * (1 << 30))
 
@@ -578,21 +603,55 @@ def _lmcache_engine_config(config):
     LMCache or its config cannot be read."""
     from atom.kv_transfer.offload.config import build_lmcache_config
 
-    kvcfg = getattr(config, "kv_transfer_config", None) or {}
     # Under `multi` the lmcache.* keys (chunk_size, offload_layout) live on
-    # the offload SUB-connector, not the composite. Passing the raw
-    # composite here read a zero chunk grid. Unwrap the sub the same way
-    # `state_tier_capability` does, so the gate's chunk size and the tier
-    # the capability check builds stay consistent.
-    if isinstance(kvcfg, dict) and kvcfg.get("kv_connector") == "multi":
-        sub, _why = _offload_subconfig(kvcfg)
-        if sub is not None:
-            kvcfg = sub
-    return build_lmcache_config(kvcfg)
+    # the offload SUB-connector, not the composite: passing the composite read
+    # a zero chunk grid. Unwrapped as `state_tier_capability` unwraps it.
+    return build_lmcache_config(_offload_connector(config)[1])
+
+
+def _offload_connector(config) -> tuple[str | None, dict, str]:
+    """The state tier's connector name and transfer config, `multi` unwrapped;
+    a None name comes with the reason there is none."""
+    cfg = getattr(config, "kv_transfer_config", None) or {}
+    if not isinstance(cfg, dict):
+        return None, {}, "no kv_transfer_config"
+    if cfg.get("kv_connector") == "multi":
+        sub, why = _offload_subconfig(cfg)
+        if sub is None:
+            return None, {}, why
+        cfg = sub
+    return cfg.get("kv_connector", "moriio"), cfg, ""
+
+
+def state_tier_cpu_entries(spec, config) -> int:
+    """Checkpoint images each worker's state tier keeps.
+
+    One reader for both halves: the worker's `StateByteCodec` evicts against
+    it and the engine's `StateOffloadIndex` mirrors it.
+
+    Under PP the stages' budgets are pooled and split by image bytes, as
+    `scale_cpu_size_for_pp` splits the KV pool by layers, so every stage keeps
+    the same count. Split evenly, a stage with a smaller image would keep
+    images whose other parts the largest-image stage had already evicted, and
+    a load needs every stage's part. The total across stages is unchanged.
+    """
+    if not spec.pipeline_op_bytes:
+        return state_tier_cpu_bytes() // spec.image_bytes
+    stages = int(getattr(config, "pipeline_parallel_size", 1) or 1)
+    return state_tier_cpu_bytes() * stages // spec.pipeline_op_bytes
+
+
+def state_tier_index_cap(spec, config) -> int | None:
+    """The engine index's entry cap: the CPU tier's, or None for the Mooncake
+    Store, which evicts on its own and whose touches report what is gone."""
+    if spec is None or _offload_connector(config)[0] == "mooncake_store":
+        return None
+    return state_tier_cpu_entries(spec, config)
 
 
 def state_tier_chunk_tokens(config) -> int:
-    """The LMCache chunk size in tokens for the joint KV leg, or 0.
+    """The tier's chunk size in tokens for the joint KV leg (LMCache's, or
+    the Mooncake Store's `mooncake_store.chunk_tokens`), or 0.
 
     Decided from config for the same reason `state_tier_capability` is: this
     runs in the engine process at `BlockManager.__init__`, and the scheduler
@@ -609,6 +668,13 @@ def state_tier_chunk_tokens(config) -> int:
     disable the joint KV load.
     """
     try:
+        name, cfg, _ = _offload_connector(config)
+        if name == "mooncake_store":
+            from atom.kv_transfer.offload.mooncake_store.config import (
+                store_chunk_tokens,
+            )
+
+            return store_chunk_tokens(cfg)
         return int(_lmcache_engine_config(config).chunk_size)
     except Exception:
         # Blind on purpose: this runs at model load, the import reaches a
@@ -625,8 +691,11 @@ def state_tier_chunk_tokens(config) -> int:
 
 def state_tier_verified_for_s(config) -> float:
     """`tier_verified_for_s` for one worker's LMCache CPU pool, the floor
-    when it cannot be read. Like `state_tier_chunk_tokens`, call it only when
-    a tier is hosted."""
+    when it cannot be read or the tier is a Mooncake Store. Like
+    `state_tier_chunk_tokens`, call it only when a tier is hosted."""
+    if _offload_connector(config)[0] == "mooncake_store":
+        # The Store evicts on its own clock; a touch's read lease lasts 10 s.
+        return _TIER_VERIFIED_MIN_S
     try:
         pool_gib = float(_lmcache_engine_config(config).max_local_cpu_size)
     except Exception:  # noqa: BLE001 - `state_tier_chunk_tokens` logged why
@@ -637,8 +706,3 @@ def state_tier_verified_for_s(config) -> float:
         )
         pool_gib = 0.0
     return tier_verified_for_s(pool_gib)
-
-
-#: The connector backends whose worker half can build a `StateOffloadTier`.
-#: `multi` qualifies when it lists exactly one.
-_STATE_TIER_BACKENDS = frozenset({"lmcache_offload"})

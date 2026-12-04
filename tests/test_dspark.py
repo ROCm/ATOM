@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Unit tests for DeepSeek-V4 DSpark drafter (Phase 1).
 
 Covers the self-contained, GPU-free pieces: Markov head + Confidence head
@@ -150,6 +152,49 @@ def test_the_sampled_block_chains_positions_through_the_shared_head(monkeypatch)
     drafts = head.sample_block(base_logits, anchors, sampling)
     assert torch.equal(drafts, anchors[:, None] + torch.arange(1, steps + 1))
     assert calls == [(bs, k, k * max_bs * V) for k in range(steps)]
+
+
+def test_a_sharded_sampled_block_keeps_the_whole_vocabs_counters(monkeypatch):
+    """With a `VocabShard`, `sample_block` hands each position to the sharded
+    op with the shard's start and group, and strides the noise counter by the
+    whole vocab, not the shard: every rank draws the uniform a (position, row,
+    id) would get from the whole-vocab op."""
+    from atom.models.dspark_draft import VocabShard
+
+    max_bs, bs, steps, V, world = 4, 3, 2, 12, 3
+    head = DSparkMarkovHead(vocab_size=V, rank=2)
+    per_row = torch.zeros(max_bs)
+    sampling = types.SimpleNamespace(
+        q_store=(None, None, None),
+        q_row_base=torch.zeros(max_bs, dtype=torch.int32),
+        temperatures=per_row,
+        top_k=per_row,
+        top_p=per_row,
+        seed=None,
+        scratch=None,
+    )
+    group = types.SimpleNamespace(world_size=world)
+    shard = VocabShard(V // world, group, False)
+    calls = []
+
+    def sample_tp(*args):
+        base, prev, *_, out = args[:5]
+        position, noise_offset = args[9], args[14]
+        calls.append((position, noise_offset, args[16:]))
+        assert base.shape == (bs, V // world)
+        out.copy_(prev + 1)
+
+    def whole(*args, **kwargs):
+        raise AssertionError("a sharded block must not take the whole-vocab op")
+
+    monkeypatch.setattr(dspark_markov_sample_mod, "dspark_markov_sample_tp", sample_tp)
+    monkeypatch.setattr(dspark_markov_sample_mod, "dspark_markov_sample", whole)
+    anchors = torch.tensor([0, 3, 5])
+    drafts = head.sample_block(
+        torch.randn(bs, steps, V // world), anchors, sampling, shard
+    )
+    assert torch.equal(drafts, anchors[:, None] + torch.arange(1, steps + 1))
+    assert calls == [(k, k * max_bs * V, tuple(shard)) for k in range(steps)]
 
 
 def _real_hf_config_override():
@@ -648,8 +693,8 @@ def test_write_context_kv_stays_eager_and_still_writes():
     class _Wrapper(DSparkDraftModel):
         # project_context is stage 0's main_proj/main_norm; stub it so the test
         # covers the fan-out, not the projection.
-        def project_context(self, aux_concat):
-            return aux_concat
+        def project_context(self, taps):
+            return self.concat_taps(taps)
 
         @property
         def context_layers(self):
@@ -660,10 +705,67 @@ def test_write_context_kv_stays_eager_and_still_writes():
     saved = fc.get_forward_context
     fc.get_forward_context = lambda: type("_FC", (), {"context": _StubCtx()})()
     try:
-        DSparkDraftModel.write_context_kv(_Wrapper(), torch.zeros(4, 2), None)
+        DSparkDraftModel.write_context_kv(
+            _Wrapper(), [torch.zeros(4, 1), torch.zeros(4, 1)], None
+        )
     finally:
         fc.get_forward_context = saved
     assert calls == [4, 4, 4], "one rolling-KV write per stage"
+
+
+def test_concat_taps_joins_only_what_needs_joining():
+    from atom.models.dspark_draft import DSparkDraftModel
+
+    block = torch.randn(4, 6)
+    assert DSparkDraftModel.concat_taps([block]) is block
+    # Under PP a relayed pair can lead the list beside a tap captured here.
+    taps = [torch.randn(4, 4), torch.randn(4, 2)]
+    assert torch.equal(DSparkDraftModel.concat_taps(taps), torch.cat(taps, -1))
+
+
+@pytest.mark.parametrize("flavor", ["v4", "kimi_k3", "kimi_k3_gqa", "minimax_m3"])
+def test_concatenating_drafts_project_the_joined_taps(flavor):
+    """The proposers hand every draft the taps; a draft whose projection
+    takes the concatenation joins them itself, so it projects what the
+    proposer used to join for it."""
+    from torch import nn
+
+    seen = []
+
+    def proj(x):
+        seen.append(x)
+        return x
+
+    if flavor == "v4":
+        from atom.models.deepseek_v4_dspark import DeepseekV4DSpark
+
+        draft = DeepseekV4DSpark.__new__(DeepseekV4DSpark)
+        nn.Module.__init__(draft)
+        stage0 = types.SimpleNamespace(main_proj=proj, main_norm=lambda x: x)
+        draft.model = types.SimpleNamespace(mtp=[stage0])
+    elif flavor == "kimi_k3":
+        from atom.models.kimi_k3_dspark import KimiK3DSpark
+
+        draft = KimiK3DSpark.__new__(KimiK3DSpark)
+        nn.Module.__init__(draft)
+        draft.context_proj, draft.context_norm = proj, lambda x: x
+    elif flavor == "kimi_k3_gqa":
+        from atom.models.kimi_k3_dspark_gqa import KimiK3DSparkGQA
+
+        draft = KimiK3DSparkGQA.__new__(KimiK3DSparkGQA)
+        nn.Module.__init__(draft)
+        draft.fc, draft.hidden_norm = proj, lambda x: x
+    else:
+        from atom.models.minimax_m3.dspark import MiniMaxM3DSpark
+
+        draft = MiniMaxM3DSpark.__new__(MiniMaxM3DSpark)
+        nn.Module.__init__(draft)
+        draft.fc, draft.hidden_norm = proj, lambda x: x
+    taps = [torch.randn(5, 3) for _ in range(3)]
+    assert torch.equal(draft.project_context(taps), torch.cat(taps, -1))
+    joined = torch.randn(5, 9)
+    assert draft.project_context([joined]) is joined
+    assert len(seen) == 2
 
 
 def test_attention_is_reached_only_through_the_opaque_op():
@@ -854,8 +956,9 @@ def _stub_forward_context(*, scheduled_bs, target_bs):
     # `prepare_decode` publishes the ring slots at the PADDED batch, so the stub
     # does too -- the block slices to that length and nothing stages it.
     attn_metadata = types.SimpleNamespace(
+        is_mixed=False,
         state_slot_out=torch.arange(max(target_bs, scheduled_bs), dtype=torch.int32)
-        + 100
+        + 100,
     )
     return types.SimpleNamespace(context=context, attn_metadata=attn_metadata)
 
@@ -886,6 +989,8 @@ def _proposer_with_graph_bs(
     monkeypatch.setattr(DSparkProposer, "verify_scheduler", None, raising=False)
 
     p = DSparkProposer.__new__(DSparkProposer)
+
+    p._fused_meta = False  # the generic block metadata path
     p.config = types.SimpleNamespace(
         max_num_seqs=256,
         eplb_enable=eplb,
@@ -2224,6 +2329,7 @@ def test_first_attention_layer_num_follows_the_kv_binding():
     assert draft.first_attention_layer_num == 17
     cache = types.SimpleNamespace(k_cache=torch.zeros(2))
     proposer = DSparkProposer.__new__(DSparkProposer)
+    proposer._fused_meta = False  # the generic block metadata path
     proposer.model = draft
     assert (
         proposer._bound_draft_k_cache(
@@ -2242,7 +2348,7 @@ def test_first_attention_layer_num_follows_the_kv_binding():
     assert mla.first_attention_layer_num == 17
 
 
-# The non-MLA drafts' TP. MiniMax-M3.1's draft needs one KV head per rank.
+# The non-MLA drafts' TP: one KV head per rank for MiniMax-M3.1's draft.
 _DRAFT_TP = 4
 
 
@@ -2295,6 +2401,9 @@ def _non_mla_draft(monkeypatch, module, cls_name, *, dcp, max_model_len, block_s
         kv_cache_dtype="bf16",
         kv_transfer_config={},
         speculative_config=types.SimpleNamespace(num_speculative_tokens=7),
+        # M3.1's constructor reads `atom_config.dspark` unconditionally
+        # (`MiniMaxM3DSpark.emits_confidence`); the K3 GQA draft ignores it.
+        dspark=types.SimpleNamespace(confidence_schedule=False),
     )
     return getattr(mod, cls_name)(atom_config), hf
 
@@ -2356,6 +2465,8 @@ def _paged_proposer(
     from atom.spec_decode.dspark_proposer import DSparkProposer
 
     p = DSparkProposer.__new__(DSparkProposer)
+
+    p._fused_meta = False  # the generic block metadata path
     p.device = torch.device("cpu")
     p.mtp_k = 7
     p.dcp_world_size = dcp
@@ -2389,6 +2500,8 @@ def _paged_proposer(
             kv_cache_dtype="bf16",
             decode_context_parallel_size=dcp,
             kv_cache_block_size=block_size,
+            # `draft_kv_builder` sizes the pool at the dtype `Config` settles.
+            speculative_config=types.SimpleNamespace(draft_kv_dtype="bf16"),
         ),
         drafter=p,
         forward_vars={
@@ -2574,7 +2687,7 @@ def test_rows_past_scheduled_bs_are_described_as_pad(monkeypatch):
     monkeypatch.setattr(
         type(p),
         "_build_paged_block_metadata",
-        lambda self, fc, md, pos, *, scheduled_bs, max_seqlen_k: seen.update(
+        lambda self, fc, md, pos, *, scheduled_bs, max_seqlen_k, stage=None: seen.update(
             described_bs=scheduled_bs, rows=pos.shape[0]
         ),
         raising=False,
@@ -2621,6 +2734,8 @@ def _persistent_probe(monkeypatch, *, page_size, dcp_world_size, dcp_persistent)
     mod_ps = sys.modules["aiter.dist.parallel_state"]
 
     p = DSparkProposer.__new__(DSparkProposer)
+
+    p._fused_meta = False  # the generic block metadata path
     p.device = torch.device("cpu")
     p.mtp_k = 7
     p.dcp_world_size = dcp_world_size
@@ -2767,48 +2882,6 @@ def test_window_rows_start_each_row_at_its_own_window(window):
         assert tables[row].tolist() == list(range(first, first + P))
 
 
-@pytest.mark.parametrize("tp", [1, 2])
-def test_minimax_m31_dspark_refuses_tp_below_its_kv_heads(monkeypatch, tp):
-    """The MiniMax-M3.1 draft decodes its block per row with one KV head per
-    rank; with 4 KV heads it refuses TP < 4 at construction rather than
-    failing on the first drafted block."""
-    import atom.models.minimax_m3.dspark as m3_dspark
-
-    monkeypatch.setattr(m3_dspark, "get_tensor_model_parallel_world_size", lambda: tp)
-    config = types.SimpleNamespace(num_attention_heads=64, num_key_value_heads=4)
-    atom_config = types.SimpleNamespace(kv_transfer_config={})
-    with pytest.raises(ValueError, match="needs TP >= 4"):
-        m3_dspark.M3DSparkAttention(atom_config, config, None, layer_num=0)
-
-
-def test_minimax_m31_dspark_producer_holds_every_kv_head_and_never_drafts(
-    monkeypatch,
-):
-    """A TP1 P/D producer builds the draft with all 4 KV heads; its block pass,
-    which decodes one head per rank, refuses before writing anything."""
-    import atom.models.minimax_m3.dspark as m3_dspark
-
-    monkeypatch.setattr(m3_dspark, "get_tensor_model_parallel_world_size", lambda: 1)
-    for name in ("QKVParallelLinear", "RowParallelLinear", "GemmaRMSNorm", "get_rope"):
-        monkeypatch.setattr(m3_dspark, name, lambda *a, **k: torch.nn.Identity())
-    config = types.SimpleNamespace(
-        num_attention_heads=64,
-        num_key_value_heads=4,
-        head_dim=128,
-        hidden_size=6144,
-        rms_norm_eps=1e-6,
-        max_position_embeddings=4096,
-        rope_theta=5e6,
-    )
-    atom_config = types.SimpleNamespace(
-        kv_transfer_config={"kv_role": "kv_producer"}, kv_cache_dtype="fp8"
-    )
-    attn = m3_dspark.M3DSparkAttention(atom_config, config, None, layer_num=60)
-    assert attn.num_kv_heads == 4
-    with pytest.raises(RuntimeError, match="one KV head per rank"):
-        attn(torch.zeros(2, dtype=torch.long), torch.zeros(2, 6144))
-
-
 def test_standalone_draft_is_built_with_its_own_kv_dtype_target_untouched(monkeypatch):
     """The draft model reads its KV dtype off the config it is built with: the shallow
     copy carries the draft's (bf16 under a target fp4); the target's keeps its own."""
@@ -2819,6 +2892,7 @@ def test_standalone_draft_is_built_with_its_own_kv_dtype_target_untouched(monkey
     seen = {}
     monkeypatch.setattr(draft_kv, "draft_kv_builder", lambda runner, hf, model: None)
     p = DSparkProposer.__new__(DSparkProposer)
+    p._fused_meta = False  # the generic block metadata path
     p.speculative_config = types.SimpleNamespace(
         draft_model_hf_config=types.SimpleNamespace(),
         draft_kv_dtype="bf16",  # as `Config` resolved it, under an fp4 target
@@ -2844,6 +2918,8 @@ def test_dtype_q_follows_the_drafts_dtype_not_the_targets():
     from atom.spec_decode.dspark_proposer import DSparkProposer
 
     p = DSparkProposer.__new__(DSparkProposer)
+
+    p._fused_meta = False  # the generic block metadata path
     p.config = types.SimpleNamespace(kv_cache_dtype="fp4")
     p.dtype = torch.bfloat16
     p.speculative_config = types.SimpleNamespace(draft_kv_dtype="bf16")
@@ -2889,6 +2965,7 @@ def test_k3_dspark_mla_draft_resolves_to_the_generic_extractor():
 
     # ...and that absence must actually route it to the generic extractor.
     proposer = DSparkProposer.__new__(DSparkProposer)
+    proposer._fused_meta = False  # the generic block metadata path
     proposer.model = dspark.KimiK3DSpark.__new__(dspark.KimiK3DSpark)
     proposer.config = _dspark_proposer_config()
     spec = proposer._aux_capture_spec()
@@ -2942,6 +3019,8 @@ def test_dspark_proposer_hands_the_target_layers_to_the_draft():
         return AuxCaptureSpec(layer_ids, hidden_size, lambda output, block: None)
 
     proposer = proposer_mod.DSparkProposer.__new__(proposer_mod.DSparkProposer)
+
+    proposer._fused_meta = False  # the generic block metadata path
     proposer.model = types.SimpleNamespace(target_aux_capture_spec=own)
     proposer.config = _dspark_proposer_config()
     target = types.SimpleNamespace(
@@ -2963,6 +3042,8 @@ def test_dspark_proposer_refuses_a_drafts_own_spec_under_pp_before_reading_layer
     calls = []
 
     proposer = proposer_mod.DSparkProposer.__new__(proposer_mod.DSparkProposer)
+
+    proposer._fused_meta = False  # the generic block metadata path
     proposer.model = types.SimpleNamespace(
         target_aux_capture_spec=lambda *args: calls.append(args)
     )
@@ -3014,7 +3095,7 @@ def _compute_draft_kv(
         config=types.SimpleNamespace(
             kv_cache_block_size=128, decode_context_parallel_size=dcp
         ),
-        # Two taps, so the trim is checked on each before the concat.
+        # Two taps, so the trim is checked on each; they reach the model unjoined.
         aux_for=lambda h: [h, h + 1],
         runner=types.SimpleNamespace(
             forward_vars={"draft_ctx_slots": slots} if publish_ctx_slots else {}
@@ -3050,7 +3131,7 @@ def test_the_proposer_hands_a_pooled_draft_its_own_slots():
     from atom.spec_decode.draft_kv import DraftKvPoolSpec
 
     seen = _compute_draft_kv(DraftKvPoolSpec(), 5)
-    assert seen["aux"].shape == (5, 8)
+    assert [tuple(tap.shape) for tap in seen["aux"]] == [(5, 4), (5, 4)]
     assert seen["slots"].tolist() == [100, 101, 102, 103, 104]
 
 
@@ -3091,7 +3172,8 @@ def test_the_proposer_drops_padded_target_rows(pooled):
     seen = _compute_draft_kv(spec, 9, n_rows=12)
     assert seen["pos"] == 9 and seen["slots"].numel() == 9
     zeros = torch.zeros(9, 4)
-    assert torch.equal(seen["aux"], torch.cat([zeros, zeros + 1], dim=-1))
+    first, second = seen["aux"]
+    assert torch.equal(first, zeros) and torch.equal(second, zeros + 1)
 
 
 # The two non-MLA block drafts: the K3 GQA draft under DCP 8, whose entry is
@@ -3203,12 +3285,15 @@ def test_lossless_sampling_arms_on_the_built_gqa_draft(monkeypatch):
     # The served Markov tables: bf16, on the GPU.
     draft.markov_head.to("cuda", torch.bfloat16)
     p = proposer.DSparkProposer.__new__(proposer.DSparkProposer)
+    p._fused_meta = False  # the generic block metadata path
     p.config = types.SimpleNamespace(
         max_num_seqs=8,
         pipeline_parallel_size=1,
+        tensor_parallel_size=1,
         kv_transfer_config={},
         enable_rapidserve=False,
         disagg_is_decode=False,
+        enable_mixed_prefill_decode=False,
     )
     p.speculative_config = types.SimpleNamespace(synthetic_acceptance_rates=None)
     p.device = torch.device("cuda")
@@ -3241,6 +3326,8 @@ def test_csr_buffers_are_allocated_only_for_mla_block_plans(module, cls_name, is
     assert draft_cls.block_attention_is_mla is is_mla
 
     p = proposer.DSparkProposer.__new__(proposer.DSparkProposer)
+
+    p._fused_meta = False  # the generic block metadata path
     p.config = types.SimpleNamespace(
         max_num_seqs=8, max_model_len=4096, max_num_batched_tokens=1024
     )

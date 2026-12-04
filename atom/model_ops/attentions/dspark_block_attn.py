@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 """Page-table read of a DSpark block over a FLASH-layout `MhaKvPool`.
 
 The caller writes the block's own T rows into the pool before the read, so
@@ -21,17 +22,55 @@ by one program. The block rows come back out of the pool with the prefix, so
 over an fp8 pool they are read quantized.
 
 Over an fp8 pool the query is cast to the pool's dtype only where aiter's own
-Gluon gate (``unified_attention_gluon_supported``) accepts this read with q in
-that dtype, because Gluon needs q and KV in one dtype; anywhere else the cast
-would quantize q for nothing. aiter decides that per architecture. The read
-asks the gate once, when it is built. The cast is clamped to the fp8 range
-first, since a plain cast turns an out-of-range value into NaN.
+gfx950 Gluon gate accepts this read with q in that dtype, because Gluon needs q
+and KV in one dtype; anywhere else the cast would quantize q for nothing. The
+read asks the gate once, when it is built. The cast is clamped to the fp8
+range first, since a plain cast turns an out-of-range value into NaN. On
+gfx1250 the 3D Gluon path needs ``shuffled_kv_cache``, which this FLASH-layout
+pool is not, so q stays bf16 there, as everywhere else.
 """
 
 from __future__ import annotations
 
+import logging
+
 import torch
 from aiter.ops.triton.attention import unified_attention as ua
+
+logger = logging.getLogger("atom")
+
+
+def gluon_takes_pool_dtype_q(
+    head_size: int, block_size: int, kv_dtype: torch.dtype
+) -> bool:
+    """Whether aiter's gfx950 Gluon gate accepts this read with q in ``kv_dtype``.
+
+    Asked through aiter's public gate (``gfx950_gluon_supported``) with what
+    the read fixes, as `DSparkGQABlockAttention.__call__` passes it: q and
+    the pool in ``kv_dtype``, the pool's head and entry sizes, a FLASH-layout
+    (unshuffled) pool, and no softcap, ALiBi slopes or qq bias. An aiter
+    without the gate leaves q uncast and says so.
+    """
+    supported = getattr(ua, "gfx950_gluon_supported", None)
+    if supported is None:
+        logger.warning(
+            "aiter unified_attention has no gfx950_gluon_supported; "
+            "the DSpark block read keeps q in bf16 over an fp8 pool"
+        )
+        return False
+    return bool(
+        supported(
+            q_dtype=kv_dtype,
+            kv_cache_dtype=kv_dtype,
+            head_size=head_size,
+            block_size=block_size,
+            head_size_v=head_size,
+            shuffled_kv_cache=False,
+            softcap=0.0,
+            use_alibi_slopes=False,
+            use_qq_bias=False,
+        )
+    )
 
 
 def fold_block_queries(
@@ -72,9 +111,9 @@ def unfold_block_output(
 class DSparkGQABlockAttention:
     """aiter ``unified_attention`` (3D split-KV) on the folded draft block.
 
-    Built once per deployment, for the pool it reads: ``num_kv_heads`` KV heads
-    per rank, K and V heads of ``head_size``, entries of ``block_size`` tokens,
-    stored in ``kv_dtype``.
+    Built once per deployment, for the pool it reads: ``num_kv_heads`` K and
+    V heads per rank of ``head_size``, entries of ``block_size`` tokens,
+    stored in ``kv_dtype``. The folded block comes with each call's q.
     """
 
     def __init__(
@@ -98,13 +137,9 @@ class DSparkGQABlockAttention:
         self.block_size = block_size
         self.kv_dtype = kv_dtype
         self.softmax_scale = softmax_scale
-        # Whether a read casts q to the pool's dtype: over an fp8 pool, where
-        # aiter's Gluon gate takes this read with q in that dtype.
-        self.casts_q = kv_dtype.itemsize == 1 and ua.unified_attention_gluon_supported(
-            q_dtype=kv_dtype,
-            kv_cache_dtype=kv_dtype,
-            head_size=head_size,
-            block_size=block_size,
+        # Whether a read casts q to the pool's dtype.
+        self.casts_q = kv_dtype.itemsize == 1 and gluon_takes_pool_dtype_q(
+            head_size, block_size, kv_dtype
         )
         # q's descale when it is cast: the cast is a plain one, so 1.0.
         self._q_descale = torch.ones(1, dtype=torch.float32, device=device)

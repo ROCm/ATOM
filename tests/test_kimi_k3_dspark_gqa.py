@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 """Unit tests for the Kimi-K3 DSpark GQA draft (RadixArk/Kimi-K3-DSpark, a
 SpecForge DFlash checkpoint).
 
@@ -19,6 +20,7 @@ The checkpoint these mirror is ``RadixArk/Kimi-K3-DSpark``: a 5-layer Qwen3-styl
 GQA draft (64 q / 16 kv heads, head_dim 64) for the Kimi-K3 MLA+KDA target.
 """
 
+import inspect
 import types
 
 import pytest
@@ -172,13 +174,18 @@ def test_gqa_context_write_clamps_verify_rows_to_the_rope_cache(monkeypatch):
     monkeypatch.setattr(
         mod.DSparkDraftModel,
         "write_context_kv",
-        lambda self, aux, positions, slots=None: seen.update(positions=positions),
+        lambda self, taps, positions, slots=None, pcp_num_tokens=None: seen.update(
+            taps=taps, positions=positions, pcp_num_tokens=pcp_num_tokens
+        ),
     )
     draft = object.__new__(mod.KimiK3DSparkGQA)
     draft._rope_max_row = 99
     positions = torch.tensor([97, 98, 99, 100, 101])
-    draft.write_context_kv(torch.zeros(5, 4), positions, None)
+    taps = [torch.zeros(5, 4), torch.zeros(5, 4)]
+    draft.write_context_kv(taps, positions, None, pcp_num_tokens=5)
+    assert seen["taps"] is taps
     assert seen["positions"].tolist() == [97, 98, 99, 99, 99]
+    assert seen["pcp_num_tokens"] == 5
     assert positions.tolist() == [97, 98, 99, 100, 101]
 
 
@@ -556,19 +563,22 @@ def _k3_target_stub(hidden=16, n_layers=16, block_size=4, enabled=True):
     import torch
 
     layer_cls = gpu_stack_import("atom.models.kimi_k3.model").KimiDecoderLayer
+    site_cls = gpu_stack_import("atom.model_ops.attention_residual").AttnRes
     torch.manual_seed(0)
     layers = []
     for i in range(n_layers):
+        site = site_cls(
+            torch.nn.Identity(),
+            torch.nn.Identity(),
+            enabled=enabled,
+            block_size=block_size,
+            layer_idx=i,
+        )
+        site.eps, site.out_eps = 1e-6, 1e-5
+        site.score_weight = torch.randn(hidden) * 0.1
         layer = types.SimpleNamespace(
             layer_idx=i,
-            self_attention_attn_res=types.SimpleNamespace(
-                enabled=enabled,
-                block_size=block_size,
-                layer_idx=i,
-                eps=1e-6,
-                out_eps=1e-5,
-                score_weight=torch.randn(hidden) * 0.1,
-            ),
+            self_attention_attn_res=site,
         )
         for name in ("check_aggregate_source", "aggregate_hidden_state"):
             setattr(layer, name, types.MethodType(getattr(layer_cls, name), layer))
@@ -874,6 +884,7 @@ def test_a_ragged_decode_stages_each_request_at_its_own_length(monkeypatch):
     batch = types.SimpleNamespace(
         is_dummy_run=False,
         block_tables=_TABLES,
+        total_seqs_num_prefill=0,
         total_seqs_num_decode=2,
         num_scheduled_tokens=np.array([3, 1], dtype=np.int32),
     )
@@ -1083,19 +1094,22 @@ def test_gqa_draft_is_refused_on_a_non_k3_target():
 
 
 def test_fp8_q_cast_asks_aiters_gluon_gate_with_the_reads_arguments(monkeypatch):
-    """The cast follows aiter's own gate, asked once when the read is built,
-    with what the gate reads: q in the pool's dtype, the pool's head and entry
-    sizes. Everything else keeps the gate's defaults, which are the read's: no
-    softcap, alibi or qq_bias, and an unshuffled cache."""
+    """The cast follows aiter's public gate, asked once when the read is built,
+    with what the read fixes: q in the pool's dtype, the pool's head and entry
+    sizes, an unshuffled pool, no softcap, ALiBi slopes or qq bias. The
+    signature is aiter's own, so a renamed or dropped argument raises."""
     torch = pytest.importorskip("torch")
     dba = _fold_mod()
+    ua = dba.ua
+    real = inspect.signature(ua.gfx950_gluon_supported)
     seen = []
 
     def gate(**kwargs):
+        real.bind(**kwargs)
         seen.append(kwargs)
         return kwargs["head_size"] == 64
 
-    monkeypatch.setattr(dba.ua, "unified_attention_gluon_supported", gate)
+    monkeypatch.setattr(ua, "gfx950_gluon_supported", gate)
     fp8 = torch.float8_e4m3fn
 
     def build(head_size, kv_dtype):
@@ -1111,14 +1125,26 @@ def test_fp8_q_cast_asks_aiters_gluon_gate_with_the_reads_arguments(monkeypatch)
         )
 
     assert build(64, fp8).casts_q
-    assert seen == [
-        {"q_dtype": fp8, "kv_cache_dtype": fp8, "head_size": 64, "block_size": 1024}
-    ]
+    (p,) = seen
+    assert p == {
+        "q_dtype": fp8,
+        "kv_cache_dtype": fp8,
+        "head_size": 64,
+        "block_size": 1024,
+        "head_size_v": 64,
+        "shuffled_kv_cache": False,
+        "softcap": 0.0,
+        "use_alibi_slopes": False,
+        "use_qq_bias": False,
+    }
 
     assert not build(96, fp8).casts_q
     # A bf16 pool takes q as it is, without asking.
     assert not build(64, torch.bfloat16).casts_q
     assert len(seen) == 2
+
+    monkeypatch.delattr(ua, "gfx950_gluon_supported")
+    assert not build(64, fp8).casts_q
 
 
 def test_the_block_read_refuses_a_pool_it_was_not_built_for():

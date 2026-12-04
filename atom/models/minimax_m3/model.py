@@ -3,6 +3,7 @@
 
 """Inference-only MiniMax-M3 model support for ATOM."""
 
+import logging
 from typing import ClassVar
 
 import torch
@@ -21,7 +22,10 @@ from atom.config import Config, QuantizationConfig
 from atom.distributed.indexer_cp import indexer_cp_enabled
 from atom.distributed.ulysses_sp import local_num_kv_heads
 from atom.model_ops import module_dispatch_ops as _module_dispatch_ops  # noqa: F401
-from atom.model_ops.attention_mha import SparseMHAPagedAttentionImpl
+from atom.model_ops.attention_mha import (
+    MiniMaxM3DenseAttentionImpl,
+    SparseMHAPagedAttentionImpl,
+)
 from atom.model_ops.base_attention import (
     Attention,
     _flydsl_arch_supported,
@@ -31,6 +35,7 @@ from atom.model_ops.embed_head import ParallelLMHead, VocabParallelEmbedding
 from atom.model_ops.layernorm import (
     GemmaRMSNorm,
     fused_allreduce_gemma_rms_norm,
+    fused_allreduce_gemma_rms_norm_mxfp8_supported,
     fused_allreduce_gemma_rms_norm_quant,
 )
 from atom.model_ops.linear import (
@@ -43,10 +48,19 @@ from atom.model_ops.linear import (
 )
 from atom.model_ops.minimax_m3.sparse_attn import (
     SPARSE_BLOCK_SIZE,
+    QkvChainCodes,
+    qkv_chain_step,
 )
 from atom.model_ops.moe import FusedMoE
-from atom.model_ops.swiglu_oai import swiglu_oai_split
+from atom.model_ops.swiglu_oai import (
+    swiglu_oai_mxfp8_fusable,
+    swiglu_oai_mxfp8_supported,
+    swiglu_oai_split,
+    swiglu_oai_split_mxfp8,
+)
 from atom.model_ops.utils import atom_parameter
+from atom.models.minimax_m3 import sp_prefill
+from atom.models.minimax_m3.config import every_attention_layer_sparse
 from atom.models.minimax_m3.mono.dispatch import MonoDecode
 from atom.models.utils import (
     IntermediateTensors,
@@ -59,7 +73,10 @@ from atom.models.utils import (
 from atom.quant_spec import effective_layer_quant
 from atom.utils import envs
 from atom.utils.decorators import support_torch_compile
+from atom.utils.forward_context import get_forward_context
 from atom.utils.region_graph import token_graph
+
+logger = logging.getLogger("atom")
 
 
 def _get_text_config(config: PretrainedConfig) -> PretrainedConfig:
@@ -158,6 +175,17 @@ def _linear_consumes_per_token_fp8(linear: nn.Module) -> bool:
         quant_type_value == QuantType.per_Token.value
         and getattr(linear, "params_dtype", None) == dtypes.fp8
     )
+
+
+def _fused_ar_rms_quant(linear: nn.Module, mxfp8: bool):
+    """``fused_allreduce_gemma_rms_norm_quant``'s ``(quant_type, quant_dtype)``
+    for ``linear``, or None for a bf16 input: per-token FP8 for a per-token FP8
+    linear, else MXFP8 where ``mxfp8`` (decided at construction)."""
+    if _linear_consumes_per_token_fp8(linear):
+        return "per_token", None
+    if mxfp8:
+        return "per_1x32", torch.float8_e4m3fn
+    return None
 
 
 def _minimax_m3_cos_sin_cache(
@@ -271,11 +299,22 @@ class MiniMaxM3MLP(nn.Module):
         self.swiglu_alpha = getattr(config, "swiglu_alpha", 1.702)
         self.swiglu_beta = getattr(config, "swiglu_beta", 1.0)
         self.swiglu_limit = getattr(config, "swiglu_limit", 7.0)
+        # Resolved once here: the arch probe stays out of the graph, and
+        # LinearBase.__init__ fixes every down_proj attribute the gate reads.
+        self.fuse_swiglu_mxfp8 = swiglu_oai_mxfp8_fusable(self.down_proj)
 
     def forward(
         self, x: torch.Tensor, x_scale: torch.Tensor | None = None
     ) -> torch.Tensor:
         gate_up = self.gate_up_proj(x, x_scale=x_scale)
+        if self.fuse_swiglu_mxfp8 and swiglu_oai_mxfp8_supported(gate_up):
+            activated, activated_scale = swiglu_oai_split_mxfp8(
+                gate_up,
+                alpha=self.swiglu_alpha,
+                beta=self.swiglu_beta,
+                limit=self.swiglu_limit,
+            )
+            return self.down_proj(activated, x_scale=activated_scale)
         x = swiglu_oai_split(
             gate_up,
             alpha=self.swiglu_alpha,
@@ -358,6 +397,8 @@ class MiniMaxM3MoE(nn.Module):
                 prefix=f"{prefix}.shared_experts",
             )
 
+    # `sp_prefill` mirrors this forward on the FlyDSL chain path (`_route`,
+    # `_moe_chain`: router, experts, shared expert, `combine`): change both.
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         orig_shape = hidden_states.shape
         hidden_states = hidden_states.view(-1, orig_shape[-1])
@@ -367,13 +408,21 @@ class MiniMaxM3MoE(nn.Module):
             hidden_states=hidden_states,
             router_logits=router_logits,
         )
-        if not self.fuse_shared_experts and self.routed_scaling_factor != 1.0:
-            routed_output = routed_output * self.routed_scaling_factor
-
+        shared_output = None
         if self.shared_experts is not None:
-            routed_output = routed_output + self.shared_experts(hidden_states)
+            shared_output = self.shared_experts(hidden_states)
+        return self.combine(routed_output, shared_output).view(orig_shape)
 
-        return routed_output.view(orig_shape)
+    def combine(
+        self, routed_output: torch.Tensor, shared_output: torch.Tensor | None
+    ) -> torch.Tensor:
+        """The routed experts' output scaled, plus the shared expert's, in place on
+        ``routed_output`` (SP prefill's FlyDSL chain output too)."""
+        if not self.fuse_shared_experts and self.routed_scaling_factor != 1.0:
+            routed_output.mul_(self.routed_scaling_factor)
+        if shared_output is not None:
+            routed_output.add_(shared_output)
+        return routed_output
 
 
 class MiniMaxM3Attention(nn.Module):
@@ -441,7 +490,12 @@ class MiniMaxM3Attention(nn.Module):
             prefix=f"{prefix}.attn",
             per_token_fp8_out=effective_layer_quant(quant_config, f"{prefix}.o_proj")
             == (QuantType.per_Token, dtypes.fp8),
+            impl_cls=MiniMaxM3DenseAttentionImpl,
         )
+
+    def attend(self, positions: torch.Tensor, qkv: torch.Tensor):
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        return self.attn(q, k, v, positions=positions, qkv=qkv)
 
     def forward(
         self,
@@ -450,8 +504,7 @@ class MiniMaxM3Attention(nn.Module):
         hidden_states_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         qkv = self.qkv_proj(hidden_states, x_scale=hidden_states_scale)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        attn_output = self.attn(q, k, v, positions=positions, qkv=qkv)
+        attn_output = self.attend(positions, qkv)
         if isinstance(attn_output, tuple):
             return self.o_proj(*attn_output)
         return self.o_proj(attn_output)
@@ -595,6 +648,107 @@ class MiniMaxM3SparseAttention(nn.Module):
             per_token_fp8_out=effective_layer_quant(quant_config, f"{prefix}.o_proj")
             == (QuantType.per_Token, dtypes.fp8),
         )
+        # QKV front chain (`minimax_m3/qkv_chain.py`): decode steps run this layer's qkv
+        # projection + norm / RoPE / NVFP4 inserts as aiter's fused chain. Set up after
+        # load (`post_load`); `qkv_chain` stays False wherever that never runs.
+        self.qkv_chain = False
+        # The qkv projection `forward` calls, bound per layer: the qkv linear (main's
+        # call, nothing added per step), or `qkv_front` where `post_load` enables the
+        # chain. A plain attribute (a bound method), not a submodule: no second name
+        # for the weights, and no nn.Module.__getattr__ lookup per call.
+        self.project_qkv = self.qkv_proj.__call__
+        self.qkv_chain_scale: torch.Tensor | None = None
+        self.qkv_width = (
+            self.q_size + 2 * self.kv_size + self.index_q_size + self.idx_head_dim
+        )
+        self.qkv_front_name = prefix
+        # NVFP4 caches exist on gfx950 only (`config.py`), the arch the chain serves.
+        self.qkv_chain_eligible = False
+        if cache_config == "nvfp4":
+            from atom.model_ops.minimax_m3 import qkv_chain
+
+            self.qkv_chain_eligible = qkv_chain.layer_ok(
+                self.num_heads,
+                self.num_kv_heads,
+                self.num_idx_heads,
+                rotary_dim,
+                cache_config,
+                index_cache_config,
+                self.skip_index_topk,
+                effective_layer_quant(quant_config, f"{prefix}.o_proj")
+                == (QuantType.per_Token, dtypes.fp8),
+            ) and qkv_chain.linear_ok(self.qkv_proj)
+
+    def post_load(self) -> None:
+        """Once every weight is final, on either load path (`run_post_load_hooks`):
+        the chain's weight scale and its warm-up (outside any graph capture).
+        Decided afresh on every load: a weight-cache hit restores the exporting
+        process's `qkv_chain` / `project_qkv`, which this layer may not be eligible
+        for."""
+        self.qkv_chain = False
+        self.project_qkv = self.qkv_proj.__call__
+        if not self.qkv_chain_eligible:
+            return
+        from atom.model_ops.minimax_m3 import qkv_chain
+
+        weight = self.qkv_proj.weight
+        if not getattr(weight, "is_shuffled", False):
+            # the chain's GEMM reads the (16, 16)-preshuffled weight only
+            logger.warning(
+                "%s: the M3 QKV chain needs a preshuffled MXFP8 qkv weight "
+                "(ATOM_GROUP32_WEIGHT_PRESHUFFLE); chain off for this layer",
+                self.qkv_front_name,
+            )
+            return
+        self.qkv_chain_scale = qkv_chain.chain_weight_scale(
+            self.qkv_proj.weight_scale.data
+        )
+        qkv_chain.warm(weight, self.qkv_chain_scale)
+        # bound once here: no import on the per-layer path (the module imports
+        # FlyDSL, which a deployment without an NVFP4 cache must not need)
+        self._takes_chain = qkv_chain.takes_chain
+        self._quant_activation = qkv_chain.quant_activation
+        # the linear as a plain attribute too: a step that does not take the chain
+        # skips nn.Module.__getattr__ (a submodule lookup) on its way to it
+        self._qkv_linear = self.qkv_proj.__call__
+        self.qkv_chain = True
+        self.project_qkv = self.qkv_front
+
+    def release_weight_memory(self) -> None:
+        """Rollout sleep that discards the weights (`MemoryManagerMixin`): drop the
+        chain's weight scale (GPU memory outside the parameters) and go back to the
+        qkv linear. The chain stays off after the wake: the scale is derived from
+        the weights, so only a load (`post_load`) builds it again."""
+        self.qkv_chain = False
+        self.qkv_chain_scale = None
+        self.project_qkv = self.qkv_proj.__call__
+
+    def resume_weight_memory(self) -> None:
+        """Nothing to restore: the parameters are placeholders until a load."""
+
+    def qkv_front(
+        self, hidden_states: torch.Tensor, x_scale: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """The qkv projection of a chain layer (`project_qkv`). Eagerly, on a step
+        whose sparse metadata allows the chain and whose rows aiter serves
+        (`takes_chain`): only the activation's quant, the codes parked on this
+        layer's attention impl, whose rope_cache runs the chain; the returned qkv
+        is then not computed (nothing reads it). In compiled code (traced once, it
+        serves every step: it holds no chain), with a pre-quantized input, or on
+        any other step: the qkv linear."""
+        if x_scale is None and not torch.compiler.is_compiling():
+            m = hidden_states.shape[0]
+            if self._takes_chain(m):
+                codes, scales = self._quant_activation(hidden_states)
+                self.attn.impl.park_qkv_chain_codes(
+                    QkvChainCodes(
+                        codes, scales, self.qkv_proj.weight, self.qkv_chain_scale
+                    )
+                )
+                return hidden_states.new_empty(
+                    (m, self.qkv_width), dtype=torch.bfloat16
+                )
+        return self._qkv_linear(hidden_states, x_scale=x_scale)
 
     def forward(
         self,
@@ -604,7 +758,14 @@ class MiniMaxM3SparseAttention(nn.Module):
     ) -> torch.Tensor:
         # Keep index Q/K packed with main QKV. Layers that reuse cached top-k skip
         # the indexer norm/rope/top-k path, but still compute the packed GEMM.
-        qkv = self.qkv_proj(hidden_states, x_scale=hidden_states_scale)
+        # `project_qkv`: the qkv linear, or `qkv_front` on a chain layer (post_load).
+        qkv = self.project_qkv(hidden_states, x_scale=hidden_states_scale)
+        attn_output = self.attend(positions, qkv)
+        if isinstance(attn_output, tuple):
+            return self.o_proj(*attn_output)
+        return self.o_proj(attn_output)
+
+    def attend(self, positions: torch.Tensor, qkv: torch.Tensor):
         q, k, v, _, _ = qkv.split(
             [
                 self.q_size,
@@ -615,10 +776,7 @@ class MiniMaxM3SparseAttention(nn.Module):
             ],
             dim=-1,
         )
-        attn_output = self.attn(q, k, v, positions, qkv=qkv)
-        if isinstance(attn_output, tuple):
-            return self.o_proj(*attn_output)
-        return self.o_proj(attn_output)
+        return self.attn(q, k, v, positions, qkv=qkv)
 
 
 class MiniMaxM3DecoderLayer(nn.Module):
@@ -669,7 +827,21 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self.post_attention_layernorm = GemmaRMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
+        # Fixed at construction, so the arch probe stays out of the graph.
+        self.input_ar_mxfp8, self.post_attention_ar_mxfp8 = self._fused_ar_mxfp8()
 
+    def _fused_ar_mxfp8(self) -> tuple[bool, bool]:
+        """Whether the input and the post-attention AR + RMSNorm emit MXFP8 for
+        the linear each feeds: the QKV projection, and the dense MLP's gate/up.
+        An MoE layer's post-attention norm stays bf16."""
+        return (
+            fused_allreduce_gemma_rms_norm_mxfp8_supported(self.self_attn.qkv_proj),
+            not self.is_moe_layer
+            and fused_allreduce_gemma_rms_norm_mxfp8_supported(self.mlp.gate_up_proj),
+        )
+
+    # `sp_prefill.forward` mirrors this layer's norms, attention and FFN on SP
+    # steps (its tests compare against a hand-written TP loop): change both.
     def forward(
         self,
         positions: torch.Tensor,
@@ -681,20 +853,23 @@ class MiniMaxM3DecoderLayer(nn.Module):
         | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
     ):
         hidden_states_scale = None
-        fuse_input_ar_rmsnorm_quant = _linear_consumes_per_token_fp8(
-            self.self_attn.qkv_proj
+        input_ar_quant = _fused_ar_rms_quant(
+            self.self_attn.qkv_proj, self.input_ar_mxfp8
         )
-        fuse_post_attention_ar_rmsnorm_quant = (
-            not self.is_moe_layer
-            and _linear_consumes_per_token_fp8(self.mlp.gate_up_proj)
+        post_attention_ar_quant = (
+            None
+            if self.is_moe_layer
+            else _fused_ar_rms_quant(
+                self.mlp.gate_up_proj, self.post_attention_ar_mxfp8
+            )
         )
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
-        elif fuse_input_ar_rmsnorm_quant:
+        elif input_ar_quant is not None:
             hidden_states, hidden_states_scale, residual = (
                 fused_allreduce_gemma_rms_norm_quant(
-                    hidden_states, residual, self.input_layernorm
+                    hidden_states, residual, self.input_layernorm, *input_ar_quant
                 )
             )
         else:
@@ -714,10 +889,13 @@ class MiniMaxM3DecoderLayer(nn.Module):
             hidden_states_scale=hidden_states_scale,
         )
         ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
-        if fuse_post_attention_ar_rmsnorm_quant:
+        if post_attention_ar_quant is not None:
             hidden_states, hidden_states_scale, residual = (
                 fused_allreduce_gemma_rms_norm_quant(
-                    hidden_states, residual, self.post_attention_layernorm
+                    hidden_states,
+                    residual,
+                    self.post_attention_layernorm,
+                    *post_attention_ar_quant,
                 )
             )
             hidden_states = ffn(hidden_states, x_scale=hidden_states_scale)
@@ -740,13 +918,15 @@ class MiniMaxM3DecoderLayer(nn.Module):
         reduced here first. That costs one all-reduce per tapped layer per
         target forward, only when a DSpark drafter taps this layer.
         """
+        if isinstance(output, sp_prefill.GatheredLayerOutput):
+            return output[0]
         hidden_states, residual = output[0], output[1]
         if get_tensor_model_parallel_world_size() > 1:
             hidden_states = tensor_model_parallel_all_reduce(hidden_states)
         return hidden_states + residual
 
 
-@token_graph
+@token_graph(per_phase=True)
 @support_torch_compile
 class MiniMaxM3Model(nn.Module):
     def __init__(
@@ -785,11 +965,16 @@ class MiniMaxM3Model(nn.Module):
             prefix=f"{prefix}.layers",
             layer_num_offset=0,
         )
+        sp_prefill.attach_sp(self, quant_config)
 
         if get_pp_group().is_last_rank:
             self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = PPMissingLayer()
+
+        # aiter's chain row predicate, bound by `post_load` when a layer enabled the
+        # QKV chain; None: no step asks the chain anything (`runs_eager`)
+        self._qkv_chain_rows = None
 
         # Eagle3 aux hidden-state capture layer ids. Empty unless an Eagle3 drafter
         # registers them via MiniMaxM3SparseForCausalLM.set_aux_hidden_state_layers.
@@ -802,6 +987,41 @@ class MiniMaxM3Model(nn.Module):
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
+    def post_load(self) -> None:
+        """Bind aiter's chain row predicate when some layer did enable the QKV chain
+        (`run_post_load_hooks`, after the layers' own hooks: an eligible layer whose
+        weight is not preshuffled stays off, and alone it must not make a capture
+        run the eager forward, `runs_eager`)."""
+        self._qkv_chain_rows = None
+        if any(
+            getattr(self.layers[i].self_attn, "qkv_chain", False)
+            for i in range(self.start_layer, self.end_layer)
+        ):
+            from atom.model_ops.minimax_m3 import qkv_chain
+
+            self._qkv_chain_rows = qkv_chain.chain_supported
+
+    def release_weight_memory(self) -> None:
+        """Weight-discarding sleep: every layer drops its chain (see
+        `MiniMaxM3SparseAttention.release_weight_memory`), so no capture runs the
+        eager forward for it."""
+        self._qkv_chain_rows = None
+
+    def resume_weight_memory(self) -> None:
+        """Nothing to restore: only a load (`post_load`) enables the chain again."""
+
+    def runs_eager(self, input_ids, positions, *args, **kwargs) -> bool:
+        """`support_torch_compile` (asked outside compilation only): a CUDA-graph
+        capture of a decode step the QKV chain takes -- the step's sparse-metadata
+        flag and aiter's row window -- records the eager forward (the chain is not
+        in the compiled code); every other compiled step runs the compiled code."""
+        chain_rows = self._qkv_chain_rows
+        if chain_rows is None or not get_forward_context().in_hipgraph:
+            return False
+        return qkv_chain_step() and chain_rows(positions.shape[-1])
+
+    # `sp_prefill.forward` mirrors this loop (aux taps, final norm) on SP
+    # steps: change both.
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -894,6 +1114,10 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
         )
+        # A sparse layer's decode reads neither the dense `kv_indices` nor the
+        # FlyDSL work plan: its pages come from the indexer's top-k and its plans
+        # are its own. A dense layer (M3's original checkpoints) reads both.
+        self.reads_dense_decode_metadata = not every_attention_layer_sparse(config)
         self._mono = MonoDecode(self, atom_config)
         # Set by a VL model with a vision tower: its compiled MiniMaxM3Model is
         # captured once, so it must always see inputs_embeds -- a text-only
@@ -936,6 +1160,15 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
             return self._mono.forward(input_ids, positions)
         if self.embed_before_model and inputs_embeds is None:
             inputs_embeds = self.embed_input_ids(input_ids)
+        if intermediate_tensors is None:
+            sp = sp_prefill.plan_model(
+                self.model,
+                input_ids.numel() if inputs_embeds is None else inputs_embeds.shape[0],
+            )
+            if sp is not None:
+                if inputs_embeds is None:
+                    inputs_embeds = self.model.get_input_embeddings(input_ids)
+                return sp_prefill.forward(self.model, positions, inputs_embeds, sp)
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
@@ -985,6 +1218,9 @@ class MiniMaxM3SparseForConditionalGenerationTextOnly(nn.Module):
         )
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
+        )
+        self.reads_dense_decode_metadata = (
+            self.language_model.reads_dense_decode_metadata
         )
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:

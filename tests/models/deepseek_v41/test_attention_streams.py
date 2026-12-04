@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Which branches of a layer leave the main stream, and where each rejoins.
 
 `ATOM_DSV41_SIDE_STREAMS` picks between three arrangements, and every one of
@@ -17,12 +19,13 @@ to `None` would pass just as well with the streams unplumbed.
 """
 
 import contextlib
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter", reason="the attention module is built on AITER kernels")
+require_gpu_stack("aiter", reason="the attention module is built on AITER kernels")
 
 from atom.models.deepseek_v41.attention import Attention
 from atom.utils import envs, forward_context
@@ -225,22 +228,41 @@ def test_indexer_forks_and_carries_the_compressor_join_into_its_own_stream(
     ]
 
 
-def test_a_compressor_forked_alone_is_joined_before_attention(monkeypatch, recorded):
-    """`ATOM_DSV41_SIDE_STREAMS` 1 forks the compressor and no scorer: the
-    layer still joins it, or a TR recording ends with it pending."""
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("fork_index", [False, True])
+def test_forward_orders_window_and_side_stream_joins(
+    monkeypatch, recorded, fused, fork_index
+):
+    """Norm/window writes precede the scorer fork; attention joins both readers."""
     log, streams = recorded
     context(monkeypatch, streams.main, in_hipgraph=True)
-    instance = stub(log, compress=streams.compress)
+    instance = stub(
+        log, compress=streams.compress, index=streams.index if fork_index else None
+    )
     instance._fork_compress = lambda *a: Attention._fork_compress(instance, *a)
     instance._fork_select = lambda *a, **k: Attention._fork_select(instance, *a, **k)
     instance.project_qkv = lambda *a: (None, None)
     instance.qk_norm = lambda *a: (None, None, None)
-    instance.wq_b = lambda *a, **k: torch.zeros(1, 4)
-    instance.heads, instance.head_dim = 2, 2
+    instance.wq_b = lambda *a, **k: torch.zeros(1, 32)
+    instance.heads, instance.head_dim, instance.groups = 8, 4, 1
     instance.spec = SimpleNamespace(layer_id=0)
-    instance._attend = lambda query, *a: (log.append("attend"), query)[1]
+    instance._prepare_attention = lambda *a: None
+    instance._prepare_fused_attention = lambda *a: (
+        log.append("norm/window"),
+        (None, None),
+    )[1]
+    instance._use_fused_attention = lambda *a: fused
+    instance._fused_output_buffers = MethodType(
+        Attention._fused_output_buffers, instance
+    )
+    instance._attend = lambda query, *a, **k: (log.append("attend"), query)[1]
     instance._project_out = lambda *a: None
+    instance._project_quantized_out = lambda *a: None
     cache = SimpleNamespace(
+        norm_rope_quant_window=lambda *a: (
+            log.append("norm/window"),
+            (None, None, None, None),
+        )[1],
         rope_quant_window=lambda *a: (None, None),
         rope_positions=lambda step: None,
         query_fp8=lambda query: None,
@@ -249,6 +271,12 @@ def test_a_compressor_forked_alone_is_joined_before_attention(monkeypatch, recor
     Attention.forward(instance, None, None, cache, SELECT_ARGS[4], None)
 
     assert log.index("main waits compress") < log.index("attend")
+    if fork_index:
+        assert log.index("main waits index") < log.index("attend")
+    if fused:
+        assert log.index("norm/window") < log.index("project")
+        if fork_index:
+            assert log.index("norm/window") < log.index("index waits main")
 
 
 def test_a_layer_without_an_indexer_forks_nothing_to_select(monkeypatch, recorded):

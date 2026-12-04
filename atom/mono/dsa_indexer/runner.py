@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A model's DSA indexers on the mono indexer kernel: their binding, the step
 widths the kernel serves, what they take of a step's scratch, plain words and
 peer buffer, each width's launch, and their routing (``bind.IndexerHook``).
@@ -17,13 +18,15 @@ from aiter.dist.parallel_state import (
     get_tp_group,
 )
 
+from atom.config import get_current_atom_config
 from atom.mono.dsa_indexer import kernel as kix
 from atom.mono.dsa_indexer.bind import IndexerHook, bind_indexers, logits_plane
+from atom.mono.runtime.code_objects import COMPILED_CODE
 from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
 from atom.mono.runtime.lifecycle import owned_peer_buffer
 from atom.mono.runtime.mailboxes import StepMailboxes
+from atom.mono.runtime.step_kernels import StepKernels
 from atom.mono.runtime.uncached import uncached_bytes
-from atom.mono.runtime.widths import WidthBuilds
 
 logger = logging.getLogger("atom")
 
@@ -55,6 +58,12 @@ class IndexerRunner:
             raise MonoUnsupported("no logits plane for a replicated step's ILOG")
         self.ix = replace(ix, peer_offset=peer_offset)
         self.device = next(iter(ix.modules.values())).wq_b.weight.device
+        # Bound decode and qlen-6 verify independently by reachable requests.
+        # Retain all legacy decode widths.
+        max_rows = min(
+            max_rows,
+            max(kix.MAX_LEGACY_TOKENS, get_current_atom_config().max_num_seqs),
+        )
         # the widest step it serves: its buffers are sized for it
         self.rows = max(
             (r for r in range(1, max_rows + 1) if self.ix.serves(r, 1, self.ilog)),
@@ -62,6 +71,17 @@ class IndexerRunner:
         )
         if not self.rows:
             raise MonoUnsupported("no step width the kernel serves")
+        verify_limit = min(
+            kix.MAX_VERIFY_TOKENS, get_current_atom_config().max_num_seqs * 6
+        )
+        self.verify_rows = max(
+            (
+                r
+                for r in range(6, verify_limit + 1, 6)
+                if self.ix.serves(r, 6, self.ilog)
+            ),
+            default=0,
+        )
         built = max(r for r in range(1, max_rows + 1) if not kix.unfit(self.ix.key(r)))
         if self.rows < built:
             logger.info(
@@ -70,11 +90,14 @@ class IndexerRunner:
                 self.rows,
                 built,
             )
-        widest = self.ix.key(self.rows)
-        self.scratch_bytes = kix.scratch_bytes(widest)
-        self.plain_bytes = kix.plain_bytes(widest)
+        # Compact-radix buckets can need less peer storage than a smaller
+        # legacy width. Cover every reachable layout, not only the last one.
+        keys = [self.ix.key(r) for r in range(1, self.rows + 1)]
+        keys += [self.ix.key(r, 6) for r in range(6, self.verify_rows + 1, 6)]
+        self.scratch_bytes = max(kix.scratch_bytes(key) for key in keys)
+        self.plain_bytes = max(kix.plain_bytes(key) for key in keys)
         # its regions start ``peer_offset`` into the peer buffer it shares
-        self.peer_bytes = peer_offset + kix.peer_bytes(widest)
+        self.peer_bytes = peer_offset + max(kix.peer_bytes(key) for key in keys)
         # the routing: a compiled stack's is installed before its first trace
         # (``dispatch``), an eager one's at ``attach``
         self.hook = hook
@@ -82,14 +105,14 @@ class IndexerRunner:
 
     def serves(self, rows: int, qlen: int) -> bool:
         return (
-            0 < rows <= self.rows
+            0 < rows <= (self.verify_rows if qlen == 6 else self.rows)
             and not rows % qlen
             and self.ix.serves(rows, qlen, self.ilog)
         )
 
-    def launcher(self, rows: int, qlen: int):
+    def key(self, rows: int, qlen: int) -> kix.IxBuild | None:
         """This step's build, or None: the DSA layers run their own forward."""
-        return kix.build(self.ix.key(rows, qlen)) if self.serves(rows, qlen) else None
+        return self.ix.key(rows, qlen) if self.serves(rows, qlen) else None
 
     def attach(self, scratch, plain, peers, tag0: int) -> None:
         """The step's buffers (the indexers' regions ``peer_offset`` into
@@ -104,44 +127,54 @@ class IndexerRunner:
     # ------------------------------------------- a model's only mono launches
     @classmethod
     def alone(cls, inner, hook: IndexerHook, metadata_builder) -> "IndexerRunner":
-        """Every rank's indexers with buffers, mailboxes and width builds of
+        """Every rank's indexers with buffers, mailboxes and step kernels of
         their own, or none (``bind_agreed``)."""
         group = get_tp_group().cpu_group
         made = []
-        bind_agreed(lambda: made.append(cls(inner, metadata_builder, hook=hook)), group)
+
+        def bind() -> None:
+            runner = cls(inner, metadata_builder, hook=hook)
+            runner.scratch = uncached_bytes(
+                -(-runner.scratch_bytes // 16) * 16, runner.device
+            )
+            made.append(runner)
+
+        bind_agreed(bind, group)
         (runner,) = made
-        runner._own_buffers(group)
+        runner.peers, runner._finalizer = owned_peer_buffer(
+            runner,
+            runner.peer_bytes,
+            group,
+            runner.rank,
+            runner.tp,
+            runner.device,
+            plain_bytes=runner.plain_bytes,
+        )
+        bind_agreed(lambda: runner._bind_after_handshake(group), group)
         return runner
 
-    def _own_buffers(self, group) -> None:
-        self.scratch = uncached_bytes(-(-self.scratch_bytes // 16) * 16, self.device)
-        self.peers, self._finalizer = owned_peer_buffer(
-            self,
-            self.peer_bytes,
-            group,
-            self.rank,
-            self.tp,
-            self.device,
-            plain_bytes=self.plain_bytes,
-        )
+    def _bind_after_handshake(self, group) -> None:
+        """This rank's own step on its peer buffer: its mailboxes, the step
+        kernels and the indexers hooked."""
         self.mailboxes = StepMailboxes(self.peers, self.scratch)
-        self.widths = WidthBuilds(
-            lambda width: self.launcher(*width),
-            lambda launcher: [(launcher, kix.ABI)],
-            group,
-            "DSA indexer mono",
+        self.kernels = StepKernels(
+            lambda step: [self.key(*step)], group, "DSA indexer mono", COMPILED_CODE
         )
         self.attach(self.scratch, self.peers.plain, self.peers, TAG0)
 
     def prepare(self, rows: int, qlen: int) -> bool:
-        """Whether every rank holds this step's build (``WidthBuilds``)."""
-        return self.serves(rows, qlen) and self.widths.prepare((rows, qlen))
+        """Whether this step is one the kernel serves (``serves``) and every
+        rank holds its build (``StepKernels``)."""
+        return self.serves(rows, qlen) and self.kernels.prepare((rows, qlen))
 
     def serving(self, rows: int, qlen: int):
-        """The step's forward with the indexers on its build: the mailboxes
-        cleared and the peers fenced first, on the step's stream."""
-        self.mailboxes.begin_step()
-        return self.hook.serving(self.widths[(rows, qlen)])
+        """Serve this build after its local reset or original peer fence,
+        on the step's stream."""
+        from atom.mono.dsa_indexer.local_step import begin
+
+        begin(self, rows, qlen)
+        launcher = self.kernels[(rows, qlen)][self.key(rows, qlen)]
+        return self.hook.serving(launcher)
 
     def unhook(self) -> None:
         """Give the indexers their own forward back if ``attach`` hooked them."""

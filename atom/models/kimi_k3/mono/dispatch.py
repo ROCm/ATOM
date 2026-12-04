@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Which Kimi-K3 forwards take the mono path.
 
 K3's registered class (``KimiK3ForConditionalGeneration``) is an uncompiled
@@ -40,7 +41,8 @@ class MonoDecodeModel(nn.Module):
 
         # Created on its first eligible step outside a graph capture
         # (``LazyRunner``: the allocation and the peer handshake cannot be
-        # captured), then each width prepared on its first step. The import
+        # captured), then each step's kernels prepared on its first occurrence
+        # (``StepKernels``, a step its (rows, query length)). The import
         # sits in the factory rather than at module scope for the same
         # reason: resolving this installer must not pull ``runner`` -- and
         # through it K1/K2 and FlyDSL, 97 modules -- before
@@ -124,5 +126,26 @@ def install_mono_decode(
     if why is not None:
         logger.info("Kimi-K3 mono decode off: %s", why)
         return model
-    logger.info("Kimi-K3 mono decode armed (TP%d)", atom_config.tensor_parallel_size)
+    try:
+        from atom.mono.dsa_indexer.bind import (
+            indexer_modules,
+            prepare_weights,
+            routing_refusal,
+        )
+    except ImportError as error:
+        logger.info("Kimi-K3 mono decode off: mono kernels unavailable: %s", error)
+        return model
+    inner = getattr(getattr(model, "language_model", model), "model", None)
+    if inner is None:
+        logger.info("Kimi-K3 mono decode off: model has no layer stack")
+        return model
+    indexers = indexer_modules(inner)
+    why = routing_refusal(atom_config, indexers)
+    if why:
+        logger.info("Kimi-K3 mono indexer off: %s", why)
+    else:
+        prepare_weights(indexers)
+    logger.info(
+        "Kimi-K3 mono decode wrapper installed (TP%d)", atom_config.tensor_parallel_size
+    )
     return MonoDecodeModel(model, drafter, metadata_builder)

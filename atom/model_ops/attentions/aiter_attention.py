@@ -10,7 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
-from atom.config import _is_minimax_m3_config
+from atom.config import _is_minimax_m3_config, kv_cache_torch_dtype
 from atom.distributed.ulysses_sp import local_num_kv_heads
 from atom.model_engine.scheduler import ScheduledBatch
 from atom.model_ops.attention_mha import PagedAttentionImpl, use_pa_decode_bf16_asm
@@ -47,6 +47,21 @@ from .token_layout.decode import (
 from .token_layout.slots import slot_mapping
 
 logger = logging.getLogger("atom")
+
+
+def _dense_decode_metadata_read(model_runner) -> bool:
+    """Whether a decode step's dense-attention metadata, `kv_indices` and the
+    FlyDSL work plan, has a reader.
+
+    The model and its drafter each say (`reads_dense_decode_metadata`): a model
+    whose attention layers all find their pages another way, or a drafter that
+    builds its own, says no. One that does not say reads them.
+    """
+    model = getattr(model_runner, "model", None)
+    drafter = getattr(model_runner, "drafter", None)
+    return getattr(model, "reads_dense_decode_metadata", True) or (
+        drafter is not None and getattr(drafter, "reads_dense_decode_metadata", True)
+    )
 
 
 def cdiv(a, b):
@@ -213,6 +228,12 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         self._has_sparse_attention = bool(sparse_cfg) and _is_minimax_m3_config(
             hf_config
         )
+        self._dense_decode_metadata_read = _dense_decode_metadata_read(model_runner)
+        if not self._dense_decode_metadata_read:
+            logger.info(
+                "decode steps build no kv_indices / FlyDSL work plan: neither "
+                "the model nor its drafter reads them"
+            )
         # The backend's own, from the one rule `make_kv_pool` also reads, so a
         # draft resolving here gets it from its own config the same way.
         # `CommonAttentionBuilder` holds it to dividing the scheduler's.
@@ -297,6 +318,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 max_bs=self.max_bs,
                 max_qlen=max_qlen,
                 num_idx_heads=self._num_idx_heads,
+                cp=self._index_cp_shard(),
             )
             if self._has_sparse_attention
             else {}
@@ -436,8 +458,6 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         a second geometry sharing one block-id space, which is what sizing
         summed for it all along. Nothing here asks which model it is.
         """
-        from aiter import dtypes
-
         runner = self.model_runner
         # `INDEX_ROWS` is a row space, not a pool: the indexer keys ride the
         # first geometry's pool, since declaring them per pool would charge for
@@ -463,13 +483,9 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 blocks_per_entry=self.block_ratio,
                 num_kv_heads=geometry.num_kv_heads,
                 head_dim=geometry.head_dim,
-                # An MXFP4 layout declares its own bytes (uint8 pages); the dtype
-                # is read only by the dtype-wide cache, which `fp4` is not.
-                kv_dtype=(
-                    torch.uint8
-                    if geometry.layout is not None
-                    else dtypes.d_dtypes[runner.config.kv_cache_dtype]
-                ),
+                # An FP4 (MXFP4 / NVFP4) layout declares its own bytes (uint8 pages);
+                # the dtype is read only by the dtype-wide cache, which FP4 is not.
+                kv_dtype=kv_cache_torch_dtype(runner.config.kv_cache_dtype),
                 extra_fields=extra_fields,
                 layout=geometry.layout,
             )
@@ -486,7 +502,6 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         """
         if not self._has_sparse_attention:
             return None
-        from aiter import dtypes
 
         config = self.model_runner.config
         text_config = getattr(config.hf_config, "text_config", config.hf_config)
@@ -507,11 +522,26 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             # the one geometry check of an MXFP4 page, as the K / V layout makes it
             Mxfp4KvLayout().check(self.block_size, dim, entry_tokens // self.block_size)
             return _IndexCacheSpec(rows, (PAGE_BYTES,), torch.uint8, (-1, PAGE_BYTES))
+        if index_dtype == "nvfp4":
+            from atom.model_ops.minimax_m3.nvfp4_pages import (
+                HEAD_DIM,
+                INDEX_PAGE_BYTES,
+            )
+
+            if dim != HEAD_DIM or entry_tokens != self.block_size:
+                raise ValueError(
+                    "the NVFP4 index cache is 128-wide keys, one block an entry; "
+                    f"got dim {dim}, {entry_tokens} tokens an entry"
+                )
+            return _IndexCacheSpec(
+                rows, (INDEX_PAGE_BYTES,), torch.uint8, (-1, INDEX_PAGE_BYTES)
+            )
         if index_dtype not in ("bf16", "fp8"):
             raise ValueError(
-                f"index_cache_dtype must be 'bf16', 'fp8' or 'fp4', got {index_dtype!r}"
+                "index_cache_dtype must be 'bf16', 'fp8', 'fp4' or 'nvfp4', got "
+                f"{index_dtype!r}"
             )
-        dtype = dtypes.d_dtypes[index_dtype]
+        dtype = kv_cache_torch_dtype(index_dtype)
         return _IndexCacheSpec(
             rows,
             (entry_tokens * dim * dtype.itemsize,),
@@ -593,7 +623,9 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             # the layout has scale planes): page-128 SHUFFLE, which
             # SparseMHAPagedAttentionImpl.rope_cache re-views as page-16 at attention
             # time; under `--kv-cache-dtype fp4`, scale-less MXFP4 pages (8704 B a page
-            # and kv head) used as they are. Only the separate indexer-key cache is
+            # and kv head), under `nvfp4` NVFP4 pages (data and scales in one buffer,
+            # 18432 B a page and kv head), used as they are. Only the separate
+            # indexer-key cache is
             # bound here; each sparse layer has its own row in that second space.
             runner = self.model_runner
             pool = next(p for p in self.kv_pools.values() if p.extra_fields)
@@ -622,11 +654,22 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         row = self.pool_rows[geometry][module]
 
         k_cache, v_cache = pool.kv_views(row)
-        # A layout with scale planes hands them over; an MXFP4 pool has none, its
-        # pages carry their own (the sparse impl takes the (data, scale) views of
-        # them, mxfp4_pages.page_views).
+        # A layout with scale planes hands them over; an FP4 (MXFP4 / NVFP4) pool has
+        # none, its pages carry their own (the sparse impl takes the (data, scale)
+        # views of them, mxfp4_pages.page_views).
         if pool.scale_fields:
             module.k_scale, module.v_scale = pool.scale_views(row)
+
+        if config.kv_cache_dtype == "nvfp4" and _is_indexed_sparse_attention(module):
+            # The layer's fp32 global K / V scale, one element each, outside the
+            # page. 1.0: the M3.1 checkpoint carries no k_scale / v_scale and vLLM's
+            # default is the same; the kernels take whatever value is here.
+            module.impl.nvfp4_k_scale = torch.ones(
+                1, dtype=torch.float32, device=k_cache.device
+            )
+            module.impl.nvfp4_v_scale = torch.ones(
+                1, dtype=torch.float32, device=k_cache.device
+            )
 
         module.max_model_len = config.max_model_len
         module.k_cache = k_cache
@@ -650,6 +693,20 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         return self.model_runner.forward_vars[
             f"{prefix}sparse_attention_n_valid_column_per_row"
         ]
+
+    @staticmethod
+    def _index_cp_shard() -> tuple[int, int]:
+        """This rank's indexer-CP ``(world, rank)``, ``(1, 0)`` without CP: under it the
+        FP4 decode scorer runs every index head over the rank's 1/P of the blocks."""
+        from atom.distributed.indexer_cp import (
+            get_indexer_cp_rank,
+            get_indexer_cp_world_size,
+            indexer_cp_enabled,
+        )
+
+        if not indexer_cp_enabled():
+            return 1, 0
+        return get_indexer_cp_world_size(), get_indexer_cp_rank()
 
     def _get_sparse_attention_block_tables(
         self,
@@ -901,6 +958,8 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 num_idx_heads=self._num_idx_heads,
                 n_valid_column_per_row_out=self._n_valid_column_per_row_buffer(),
                 index_scorer=self._index_scorers.get(""),
+                # a warmup's attention is skipped: nothing would consume the codes
+                qkv_chain=not skip_update,
             )
         # Same short-circuit as the metadata launch above. A dummy step would
         # refresh the live work_info from synthetic lengths, but every real
@@ -945,6 +1004,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 num_prefill_tokens=batch.scheduled_tokens,
                 num_idx_heads=self._num_idx_heads,
                 index_scorer=self._index_scorers.get(""),
+                nvfp4_kv=self.model_runner.config.kv_cache_dtype == "nvfp4",
             )
 
     def _refuse_ragged_on_rectangular_layers(
@@ -992,7 +1052,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         if not query_is_uniform(lengths, max_seqlen_q):
             self._refuse_ragged_on_rectangular_layers(lengths, max_seqlen_q)
         positions = decode_positions(context_lens, lengths, cu_seqlens_q)
-        max_seqlen_k = context_lens.max(initial=0)
+        max_seqlen_k = int(context_lens.max(initial=0))
 
         # Before the slots, not after: `slot_mapping` reads this packed table.
         self.prepare_block_tables(batch, running_bs)
@@ -1067,32 +1127,32 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 running_bs, self.model_runner.forward_vars["max_qlen"]
             ).items():
                 setattr(attn_metadata, name, value)
-        kv_indices_generate_triton(
-            attn_metadata.block_tables,
-            attn_metadata.kv_indices,
-            attn_metadata.kv_indptr,
-            self.block_ratio,
-            max_seqlen_k,
-        )
-        attn_metadata.flydsl_work_plan = self.refresh_flydsl_plan(
-            attn_metadata.context_lens
-        )
+        if self._dense_decode_metadata_read:
+            kv_indices_generate_triton(
+                attn_metadata.block_tables,
+                attn_metadata.kv_indices,
+                attn_metadata.kv_indptr,
+                self.block_ratio,
+                max_seqlen_k,
+            )
+            attn_metadata.flydsl_work_plan = self.refresh_flydsl_plan(
+                attn_metadata.context_lens
+            )
         if self._has_sparse_attention:
             # Plain decode (q==1) and eagle3 spec-verify (q==num_spec+1) both run
             # the DECODE sparse path; the decode kernels handle q>1 per-token
             # causal internally via max_query_len.
-            # The MXFP4 scorer takes its batch off the rows of idx_q, which a DP step
-            # can make more or fewer than `running_bs * q`; `_sparse_decode` slices q /
-            # idx_q to this batch. The other index caches keep the padded batch.
-            index_bs = running_bs
-            if "" in self._index_scorers:  # the MXFP4 index cache
-                index_bs = min(running_bs, running_tokens // max_seqlen_q)
-                if index_bs < batch.total_seqs_num_decode:
-                    raise ValueError(
-                        f"MXFP4 index decode: {running_tokens} rows of {max_seqlen_q} "
-                        f"query tokens do not cover the {batch.total_seqs_num_decode} "
-                        "scheduled requests"
-                    )
+            # A DP or packed (DSpark token-bucket) step can hand this rank more or
+            # fewer rows than `running_bs * q` (`ForwardMode`): for every index cache
+            # the decode metadata is the requests the rows cover, and `_sparse_decode`
+            # slices q / idx_q to it.
+            index_bs = min(running_bs, running_tokens // max_seqlen_q)
+            if index_bs < batch.total_seqs_num_decode:
+                raise ValueError(
+                    f"sparse index decode: {running_tokens} rows of {max_seqlen_q} "
+                    f"query tokens do not cover the {batch.total_seqs_num_decode} "
+                    "scheduled requests"
+                )
             sparse_block_tables = self._get_sparse_attention_block_tables(
                 attn_metadata.block_tables[:index_bs],
                 attn_metadata.context_lens[:index_bs],
@@ -1123,7 +1183,10 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         ub_attn: AttentionMetaData,
         max_seqlen_q: int,
     ) -> None:
-        super().finish_ubatch(ubatch_idx, ub, ub_attn, max_seqlen_q)
+        # The base's work is the micro-batch's kv_indices, built only for a
+        # reader (`_dense_decode_metadata_read`).
+        if self._dense_decode_metadata_read:
+            super().finish_ubatch(ubatch_idx, ub, ub_attn, max_seqlen_q)
         running_bs = ub.running_bs
         if self.block_size in (256, 1024):
             self.set_aiter_persistent_worker_buffers(
@@ -1154,6 +1217,45 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 # would be overwritten by the second before the first one's layers ran
                 index_scorer=self._index_scorers.get(f"ub{ubatch_idx}_"),
             )
+
+    @property
+    def supports_token_graph(self) -> bool:
+        """MiniMax-M3 sizes every launch outside its attention by the token
+        count alone, so its prefill may pad to a recorded token-graph bucket;
+        its attention impls keep to the step's rows themselves. Their cache
+        writes take the bucket's rows and skip the pads' -1 slots; the sparse
+        one runs its index top-k and attention on the rows the prefill
+        metadata covers (`SparseMHAPagedAttentionImpl._metadata_rows`), a
+        dense layer's attends the scheduled rows
+        (`MiniMaxM3DenseAttentionImpl`).
+        Only a MiniMax-M3 config with its sparse attention sets
+        `_has_sparse_attention`, so the other models this builder serves keep
+        eager prefills.
+
+        Not under DP: a decoding or idle rank would replay the prefill
+        recording (`ForwardMode._pad_to_token_graph`), whose regions serve a
+        prefill alone. Nor under Ulysses SP, whose attention records inline
+        into the decode token graphs on the premise that no prefill one is
+        recorded (`sp_attention`). Nor under PCP: a bucket is recorded on a
+        dummy step, whose MoE skips the PCP all-reduce a live prefill needs."""
+        config = self.model_runner.config
+        return (
+            self._has_sparse_attention
+            and config.parallel_config.data_parallel_size == 1
+            and config.sequence_parallel_size == 1
+            and config.prefill_context_parallel_size == 1
+        )
+
+    def step_needs_eager(self, batch: ScheduledBatch) -> bool:
+        # the batch's own fields first: only a prefill carrying images
+        # evaluates `supports_token_graph`
+        if (
+            batch.multimodal_data
+            and batch.total_tokens_num_prefill > 0
+            and self.supports_token_graph
+        ):
+            return True
+        return super().step_needs_eager(batch)
 
     def build_for_cudagraph_capture(
         self, bs: int, *, decode_ubatch_slices=None

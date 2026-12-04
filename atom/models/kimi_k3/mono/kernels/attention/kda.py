@@ -48,6 +48,7 @@ from atom.models.kimi_k3.mono.config import TOKEN_GROUP, group_rows, groups
 from atom.models.kimi_k3.mono.kernels import token_groups
 from atom.models.kimi_k3.mono.sources import SOURCES
 from atom.mono.device import gemv
+from atom.mono.device.lane_max import lane_max
 from atom.mono.device.ops import (
     CM_DEV,
     bf_hi,
@@ -67,7 +68,6 @@ from atom.mono.device.ops import (
     rsrc,
     traced,
     uniform,
-    wave_max,
 )
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.device.sync import Mailbox, publish, sreg
@@ -77,6 +77,7 @@ from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task
 from atom.mono.plan.layout import PAIR_BYTES, pair_layout
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.kernels import builds
 
 HIDDEN = 7168
 NA = 56  # attn CTAs
@@ -262,6 +263,9 @@ class KdaPreBuild:
     timeline: bool = field(default=False, metadata={"sym": "t"})
     # a block-write layer's block: the updated prefix stored there
     write_idx: int = field(default=-1, metadata={"sym": "wi"})
+    # the recurrent state pool is fp16, else fp32: widened on load, every state
+    # written back rounded to fp16 (``state_loads`` / ``store_states``)
+    state16: bool = field(default=False, metadata={"sym": "h"})
     # ReplaySSM (``fla_ops.replayssm``): the record buffer's length (its
     # ``cache_len``), 0 without. A request's state is its checkpoint plus the
     # (k, u, g) records committed since (``write_pos``), rebuilt here; each
@@ -272,8 +276,7 @@ class KdaPreBuild:
     replay_window: int = field(default=0, metadata={"sym": "w"})
     # column groups a ``gemv_groups`` unit (a staging: a load round trip and a
     # barrier). Two take that latency half as often; one holds half the weights
-    # in flight, leaving the VGPRs x loaded ahead needs (``gemv_staging``), or
-    # a build that spilled with two (``runner._lean_width``)
+    # in flight, leaving the VGPRs x loaded ahead needs (``gemv_staging``)
     gemv_unit: int = field(default=2, metadata={"sym": "u"})
     # units a ``gemv_groups`` unit's x is loaded ahead of its MFMAs (held in
     # VGPRs meanwhile): x was just written by other CTAs, so one unit ahead
@@ -539,7 +542,7 @@ def stage_gate(c, t):
         rstd = hw_rsq(sq * fx.Float32(1.0 / HIDDEN) + fx.Float32(c["eps"]))
         logit = dt * rstd * fx.Float32(LOG2E)
         logit = (lane < ns).select(logit, fx.Float32(-3.0e38))
-        m = wave_max(logit)
+        m = lane_max(logit)
         ex = (lane < ns).select(hw_exp2(logit - m), fx.Float32(0.0))
         den = butterfly(ex, (32, 16, 8, 4, 2, 1))
         if lane < ns:
@@ -1023,18 +1026,37 @@ def kda_stage(c, req, h, ch):
 def state_late(s: int) -> bool:
     """Whether a KDA task issues its initial state rows after its last poll
     (``kda_gates``) rather than with its other inputs: vmcnt counts loads in
-    issue order, so polls issued behind 64 KB of state wait for all of it.
+    issue order, so polls issued behind a head's state (64 KB at fp32, 32 KB
+    on an fp16 pool) wait for all of it.
     Below 8 rows the gates are too short to cover the state's latency: it
     goes with the other inputs."""
     return s >= 8
 
 
-def state_loads(k):
-    """A task's initial state rows ``k["rows"]`` into ``k["st"]``."""
-    k["st"] = [
-        fx.Vector(bo.buffer_load(rsrc(k["st_base"]), off, vec_width=4, dtype=T.f32))
-        for off in k["head_offs"]
-    ]
+def state_at(c, slot):
+    """Where ``slot``'s recurrent state starts: 4 B an element, 2 an fp16 pool's."""
+    a = c["args"]
+    return a["rstate"] + fx.Int64(slot) * fx.Int64(a["rs_seq"]) * (
+        2 if c["state16"] else 4
+    )
+
+
+def state_loads(c, k):
+    """A task's initial state rows ``k["rows"]`` into ``k["st"]``, fp32."""
+    if const_expr(c["state16"]):
+        k["st"] = [
+            fx.Vector(
+                bo.buffer_load(rsrc(k["st_base"]), off // 2, vec_width=2, dtype=T.i32)
+            )
+            .bitcast(fx.Float16)
+            .to(fx.Float32)
+            for off in k["head_offs"]
+        ]
+    else:
+        k["st"] = [
+            fx.Vector(bo.buffer_load(rsrc(k["st_base"]), off, vec_width=4, dtype=T.f32))
+            for off in k["head_offs"]
+        ]
 
 
 def fb_loads(c, k):
@@ -1097,11 +1119,9 @@ def kda_task_inputs(c, req, h, m0, channels, rows):
     k0 = (tid % 32) * 4
     k["rows"] = rows
     k["head_offs"] = [(h * HD + r) * HD + k0 for r in rows]
-    k["st_base"] = (
-        a["rstate"] + fx.Int64(fx.max(k["slot0"], 0)) * fx.Int64(a["rs_seq"]) * 4
-    )
+    k["st_base"] = state_at(c, fx.max(k["slot0"], 0))
     if const_expr(not state_late(c["S"])):
-        state_loads(k)
+        state_loads(c, k)
     # f_b: wave w's rows 16 w .. of head h, a lane 64 B of its row
     fr = h * HD + wave * 16 + lane % 16
     fb = (fr * HD + (lane // 16) * 32) // 2
@@ -1156,7 +1176,7 @@ def kda_gates(c, k, req, h):
     if const_expr(L > 1):
         fb_loads(c, k)
     if const_expr(state_late(c["S"])):
-        state_loads(k)
+        state_loads(c, k)
     if const_expr(not c["kda_head"]):
         gpu.barrier()
     gates_compute(c, k, h)
@@ -1257,12 +1277,14 @@ def kda_recur(c, k, req, h, ch):
 
 def store_states(c, k, slot, stv):
     """The task's state rows ``stv`` (a chunk's each) into ``slot``."""
-    a = c["args"]
-    dst = rsrc(a["rstate"] + fx.Int64(slot) * fx.Int64(a["rs_seq"]) * 4)
+    dst = rsrc(state_at(c, slot))
     for m in range_constexpr(len(stv)):
-        bo.buffer_store(
-            fx.Vector.from_elements(stv[m], fx.Float32), dst, k["head_offs"][m]
-        )
+        st = fx.Vector.from_elements(stv[m], fx.Float32)
+        if const_expr(c["state16"]):
+            st16 = st.to(fx.Float16).bitcast(fx.Int32)
+            bo.buffer_store(st16, dst, k["head_offs"][m] // 2)
+        else:
+            bo.buffer_store(st, dst, k["head_offs"][m])
 
 
 @traced
@@ -1601,12 +1623,8 @@ def kda_tasks(c, on, tls):
 
 
 # ---------------------------------------------------------------- kernel
-_BUILDS: dict = {}
-
-
+@builds(KdaPreBuild, ABI)
 def build(key: KdaPreBuild):
-    if key in _BUILDS:
-        return _BUILDS[key]
     s, L = key.tokens, key.qlen
     ns = key.nblocks + 1
     lay = scratch_layout(key)
@@ -1731,6 +1749,7 @@ def build(key: KdaPreBuild):
             "lb": key.lower_bound,
             "kda0": key.kda0,
             "write_idx": key.write_idx,
+            "state16": key.state16,
             "put": mb.put,
             "poll": mb.poll,
             "red": lds.red.ptr,
@@ -1925,5 +1944,4 @@ def build(key: KdaPreBuild):
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     ABI.check(kda_pre, launch)
-    _BUILDS[key] = launch
     return launch

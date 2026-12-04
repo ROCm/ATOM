@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The mono framework's trace-time hand-off contract: each breach is reported."""
 
 import dataclasses
@@ -98,6 +99,27 @@ def test_an_unnamed_address():
         note_unnamed("poll")
     with pytest.raises(ContractError, match="poll on an unnamed address in down"):
         check(rec, DECLS)
+
+
+def _with_epoch(steps, epoch):
+    return [s if isinstance(s, str) else (*s, epoch) for s in steps]
+
+
+def test_an_epoch_kernel_passes_the_epoch_gate():
+    check(_trace(_with_epoch(GOOD, True)), DECLS, require_epoch=True)
+
+
+def test_a_mailbox_without_the_epoch_fails_the_epoch_gate():
+    # the step begin no longer zeroes the buffer: a pair without the epoch
+    # an earlier step left passes for this one's
+    steps = _with_epoch(GOOD, True)
+    steps[3] = ("mid", S, "poll", False)
+    with pytest.raises(ContractError, match="poll of mid in down by a mailbox without"):
+        check(_trace(steps), DECLS, require_epoch=True)
+
+
+def test_the_epoch_gate_is_off_for_a_kernel_zeroed_every_step():
+    check(_trace(_with_epoch(GOOD, False)), DECLS)
 
 
 @dataclasses.dataclass(frozen=True)

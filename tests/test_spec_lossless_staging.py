@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """ATOM_SPEC_LOSSLESS_SAMPLING's proposer wiring: arming and its fallbacks, the
 publication the staged buffers ride, the draft-graph warmup, and the verify
 policy, run through the real `DSparkProposer` methods on CPU buffers.
 
-Imports the proposer, hence aiter, so the CPU unit job skips this file; the
+Imports the proposer, hence aiter's sampler ops, which probe the GPU arch at
+import, so the CPU unit job and a host without a GPU skip this file; the
 row-by-row staging policy itself is `DraftQStaging`, tested without aiter in
 `tests/test_draft_q_staging.py`.
 """
@@ -13,9 +16,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from conftest import require_gpu_stack
 from torch import nn
 
-pytest.importorskip("aiter", reason="the proposer imports the AITER sampler ops")
+require_gpu_stack(reason="the proposer imports the AITER sampler ops")
 
 from atom.model_ops.sampler import Sampler
 from atom.model_ops.spec_sampling import sparse_q_store
@@ -40,6 +44,7 @@ LOSSLESS = (
 
 class FakeDraftModel:
     supports_lossless_draft = True
+    lossless_block_verify = False
     vocab_size = VOCAB
 
     def __init__(self):
@@ -67,13 +72,16 @@ def proposer(
         dspark_lossless, "markov_weights_unsupported", lambda w1, w2: None
     )
     prop = DSparkProposer.__new__(DSparkProposer)
+    prop._fused_meta = False  # the generic block metadata path
     prop.config = SimpleNamespace(
         max_num_seqs=MAX_BS,
         pipeline_parallel_size=pp,
+        tensor_parallel_size=1,
         **{
             "kv_transfer_config": {},
             "enable_rapidserve": False,
             "disagg_is_decode": False,
+            "enable_mixed_prefill_decode": False,
             **config,
         },
     )
@@ -337,21 +345,23 @@ def test_the_ops_scratch_is_allocated_once_when_armed(monkeypatch):
     assert prop.lossless.draft_scratch.nbytes
 
 
-def test_the_rejection_sampler_owns_the_verify_scratch_and_warmup(monkeypatch):
-    """The ratio verify compiles per store width, draft count, vocab and
-    logits dtype, so the warmup must use the ones serving will; its scratch,
-    warmup and step counter are the rejection sampler's, not the drafter's."""
+@pytest.mark.parametrize("block", [False, True])
+def test_the_rejection_sampler_owns_the_verify_scratch_and_warmup(monkeypatch, block):
+    """The ratio verify compiles per store width, draft count, vocab, logits
+    dtype and verify rule, so the warmup must use the ones serving will; its
+    scratch, warmup and step counter are the rejection sampler's, not the
+    drafter's."""
     from atom.model_ops import rejection_sampler as rs_mod
 
     sampler = rs_mod.RejectionSampler()
     monkeypatch.setattr(sparse_q_store, "Q_WIDTH", 8)
     calls = []
     monkeypatch.setattr(rs_mod, "warmup_ratio_verify", lambda *a: calls.append(a))
-    sampler.arm_ratio(MAX_BS, T, VOCAB, torch.bfloat16, "cpu")
+    sampler.arm_ratio(MAX_BS, T, VOCAB, torch.bfloat16, "cpu", block=block)
     assert sampler._ratio_scratch.nbytes
-    ((steps, vocab, width, dtype, scratch),) = calls
+    ((steps, vocab, width, dtype, scratch, rule),) = calls
     # The store's width, as the drafter sizes it (`store_width`).
-    assert (steps, vocab, width, dtype) == (T, VOCAB, 8, torch.bfloat16)
+    assert (steps, vocab, width, dtype, rule) == (T, VOCAB, 8, torch.bfloat16, block)
     assert scratch is sampler._ratio_scratch
 
 
@@ -398,6 +408,7 @@ def test_every_flavors_propose_claims_its_staging(monkeypatch):
 
     prop = proposer(monkeypatch)
     mono = MonoDSparkProposer.__new__(MonoDSparkProposer)
+    mono._fused_meta = False  # the generic block metadata path
     mono.__dict__.update(vars(prop))
     drafted = []
     monkeypatch.setattr(
@@ -442,6 +453,7 @@ def test_the_v4_mono_draft_graph_warmup_writes_through_no_row_base(monkeypatch):
     stage(prop, batch(["a", "b", "c"]))
     assert any(base >= 0 for base in dest(prop)[:3])
     mono = MonoDSparkProposer.__new__(MonoDSparkProposer)
+    mono._fused_meta = False  # the generic block metadata path
     mono.__dict__.update(vars(prop))
     seen = {}
 

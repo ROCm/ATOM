@@ -12,7 +12,10 @@ from atom.model_ops.fused_moe.expert_layout import SharedExpertMode
 from atom.model_ops.fused_moe.gathered_shared_ids import copy_shared_expert_ids_
 from atom.model_ops.triton_topk_softmax import triton_topk_softmax
 from atom.model_ops.utils import _has_module
-from atom.quant_spec import fuses_mxfp8_shared_into_mxfp4
+from atom.quant_spec import (
+    fuses_mxfp8_shared_into_mxfp4,
+    fuses_ptpc_shared_into_online_ptpc,
+)
 from atom.utils import envs
 from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.forward_context import get_forward_context
@@ -32,10 +35,15 @@ def is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
     # layout (set by the vLLM plugin under DP+EP); disable it there.
     if dp_size > 1 and config.moe_ep_flatten_tp_across_dp:
         return False
-    # Only the selected MoRI transport needs this switch; the TP fusion is a
-    # different mechanism, and an explicitly selected RCCL/none backend must
+    # Only the selected MoRI transport needs this switch. EP runs on it
+    # whenever it exchanges tokens across DP ranks, with or without DP
+    # attention (``FusedMoEParallelConfig.use_mori_kernels``). The TP fusion is
+    # a different mechanism, and an explicitly selected RCCL/none backend must
     # not be inferred from the mere presence of the ``mori`` Python package.
-    # EPLB always fuses, otherwise the env decides.
+    # On a layer EPLB places, the shared expert is an ordinary routed expert.
+    # Otherwise it is a LOCAL_REPLICA, fused when the env asks and the
+    # selected dispatch takes its rows; under EPLB, FusedMoE checks a layer
+    # EPLB does not place against the dispatch.
     requested_all2all = getattr(config, "moe_all2all_backend", "auto")
     mori_selected = (
         requested_all2all in {"auto", "mori"}
@@ -45,8 +53,12 @@ def is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
     if (
         dp_size > 1
         and mori_selected
-        and config.enable_dp_attention
-        and not (getattr(config, "eplb_enable", False) or envs.ATOM_FUSE_SHARED_EXPERT)
+        and config.enable_expert_parallel
+        and not config.eplb_enable
+        and not (
+            envs.ATOM_FUSE_SHARED_EXPERT
+            and _dispatch_accepts_local_replica_shared_expert()
+        )
     ):
         return False
 
@@ -64,10 +76,21 @@ def is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
             else quant_config.global_quant_config
         )
         return (
-            shared_spec.quant_dtype == routed_spec.quant_dtype
-            and shared_spec.quant_type == routed_spec.quant_type
-            and shared_spec.is_dynamic == routed_spec.is_dynamic
-        ) or fuses_mxfp8_shared_into_mxfp4(shared_spec, routed_spec)
+            (
+                shared_spec.quant_dtype == routed_spec.quant_dtype
+                and shared_spec.quant_type == routed_spec.quant_type
+                and shared_spec.is_dynamic == routed_spec.is_dynamic
+            )
+            or fuses_mxfp8_shared_into_mxfp4(shared_spec, routed_spec)
+            or (
+                routed_expert_prefix is not None
+                # The FP8 online method has no all2all shared-expert dispatch.
+                and not (dp_size > 1 and config.enable_expert_parallel)
+                and fuses_ptpc_shared_into_online_ptpc(
+                    quant_config, routed_expert_prefix, shared_spec, routed_spec
+                )
+            )
+        )
 
     # Resolve actual dtypes for shared experts vs routed experts.
     # Find a representative shared expert entry from the exclude list to
@@ -89,6 +112,17 @@ def is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
             break
 
     return True
+
+
+def _dispatch_accepts_local_replica_shared_expert() -> bool:
+    """Whether the selected EP dispatch (MoRI's: the gate asks only there)
+    takes LOCAL_REPLICA shared-expert rows. The transport answers, imported on
+    that path only."""
+    from atom.model_ops.fused_moe.mori_prepare_finalize import (
+        accepts_local_replica_shared_expert,
+    )
+
+    return accepts_local_replica_shared_expert()
 
 
 @torch_compile_guard()

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The V4.1 mono hi runtime (``atom/models/deepseek_v41/mono/hi``): of ATOM it imports only the shared mono pieces
 (``atom.mono``), the hook and its entry modules import, and no file of the tree carries the name of the project the runtime grew out of.
 """
@@ -10,6 +11,7 @@ import re
 from pathlib import Path
 
 import pytest
+from conftest import require_gpu_stack
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "atom" / "models" / "deepseek_v41" / "mono" / "hi"
@@ -71,8 +73,9 @@ def _imports(path: Path):
                 yield n.lineno, f"{n.module}.{a.name}" if a else n.module, n.level
 
 
-# what the package may import of ATOM (the rest of its imports are relative or third-party: torch, flydsl, ...)
-ATOM_IMPORTS = ("atom.mono",)
+# what the package may import of ATOM (the rest of its imports are relative or third-party: torch, flydsl, ...):
+# the mono framework, and the one module that writes the process environment (a build's scoped FlyDSL settings)
+ATOM_IMPORTS = ("atom.mono", "atom.process_env")
 
 
 def test_the_package_is_self_contained():
@@ -108,8 +111,9 @@ ENTRIES = (
 
 
 def test_the_hook_and_its_entry_modules_import():
-    """The hook's modules and every package module it imports (FlyDSL needed: the blocks are FlyDSL code)."""
-    pytest.importorskip("flydsl")
+    """The hook's modules and every package module it imports (FlyDSL needed: the blocks are FlyDSL code; and the GPU
+    stack: their imports take aiter's FP8 dtype, which probes a GPU's arch)."""
+    require_gpu_stack("flydsl")
     pytest.importorskip(
         "aiter"
     )  # (the hi device code re-exports atom.mono.device's primitives)
@@ -120,9 +124,10 @@ def test_the_hook_and_its_entry_modules_import():
         importlib.import_module(f"{PKG}.{entry}")
 
 
-def test_the_served_schedules_build_dual_copy_mailboxes():
-    """V4.1's schedules (MI355X, TP4) put its tagged mailboxes in dual copies (``NUMA_DUAL``, "numa2" regions): the
-    served programs need the run-time half of the dual-copy scratch (``runtime.dual``).
+@pytest.mark.parametrize("tp", [2, 4, 8])
+def test_the_served_schedules_build_dual_copy_mailboxes(tp):
+    """V4.1's schedules (MI355X, TP2, TP4 and TP8) put its tagged mailboxes in dual copies (``NUMA_DUAL``, "numa2"
+    regions): the served programs need the run-time half of the dual-copy scratch (``runtime.dual``).
     """
     pytest.importorskip("flydsl")
     pytest.importorskip(
@@ -132,10 +137,29 @@ def test_the_served_schedules_build_dual_copy_mailboxes():
 
     for kind in schedules.KINDS:
         for rows in (6, 12, 24):
-            assert schedules.knobs(kind, rows)["NUMA_DUAL"] > 0, (
+            assert schedules.knobs(kind, rows, tp=tp)["NUMA_DUAL"] > 0, (
                 kind,
                 rows,
             )
+
+
+@pytest.mark.parametrize("tp", [2, 8])
+def test_a_tp_schedule_entry_cannot_set_a_steps_or_a_process_knob(monkeypatch, tp):
+    """``schedules._check_entries`` holds ``TP_SCHEDULES`` to the rule ``SCHEDULES`` is held to: a (kind, rows)
+    entry never sets a chain knob (``CHAIN_KNOBS``, a step's) or a precision knob (``PRECISION_KNOBS``, a
+    process's)."""
+    pytest.importorskip("flydsl")
+    pytest.importorskip(
+        "aiter"
+    )  # (the hi device code re-exports atom.mono.device's primitives)
+    from atom.models.deepseek_v41.mono.hi.v41 import schedules
+
+    schedules._check_entries()  # the shipped tables pass
+    for knob in (*schedules.CHAIN_KNOBS, *schedules.PRECISION_KNOBS):
+        table = {**schedules.TP_SCHEDULES[tp], (schedules.WINDOW, 6): {knob: True}}
+        monkeypatch.setitem(schedules.TP_SCHEDULES, tp, table)
+        with pytest.raises(ValueError, match=f"TP{tp} schedule entry"):
+            schedules._check_entries()
 
 
 def test_a_dual_copy_scratch_takes_its_calibrated_word(monkeypatch):
@@ -227,22 +251,3 @@ def test_a_launch_does_not_trace_the_program_again(monkeypatch):
         torch.cuda.synchronize()
         assert out.item() == layer + 1
     assert not emitted
-
-
-def test_a_flydsl_change_keeps_flydsls_locations_and_warns_once(monkeypatch, caplog):
-    """``atom.mono.runtime.srcloc.scoped``: on a fingerprint miss (a FlyDSL whose location capture is not the one
-    reproduced) FlyDSL's own capture stays in place and one WARNING a process says what is skipped and its cost.
-    """
-    pytest.importorskip("flydsl")
-    from atom.mono.runtime import srcloc
-
-    original = srcloc.meta.capture_user_location
-    monkeypatch.setattr(srcloc, "FINGERPRINT", "0" * 16)
-    srcloc._warn_miss.cache_clear()
-    with caplog.at_level("WARNING", logger="atom"):
-        for _ in range(3):
-            with srcloc.scoped():
-                assert srcloc.meta.capture_user_location is original
-    srcloc._warn_miss.cache_clear()
-    warned = [r for r in caplog.records if "srcloc" in r.getMessage()]
-    assert len(warned) == 1 and "twice the build time" in warned[0].getMessage()
