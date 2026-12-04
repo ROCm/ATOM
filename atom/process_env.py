@@ -36,9 +36,6 @@ from contextlib import contextmanager
 from atom.metrics.prometheus import metrics_directory
 from atom.mono import polling_env
 
-# The launch an ATOM_PRELOAD=1 API server names for its processes, which they
-# start a weight cache daemon from (atom.model_loader.weight_cache.preload).
-PRELOAD_LAUNCH_ENV = "ATOM_PRELOAD_LAUNCH"
 # A diffusion worker's packed attention backend
 # (atom.diffusion.attention.resolve_attention_backend).
 DIFFUSION_ATTENTION_BACKEND_ENV = "ATOM_DIFFUSION_ATTN_BACKEND"
@@ -80,13 +77,6 @@ def setup_api_server_metrics() -> None:
         os.environ[_METRICS_DIR_ENV] = metrics_directory()
 
 
-def setup_api_server_launch(preload_launch: str | None) -> None:
-    """The API server's main under ATOM_PRELOAD=server, before it starts any
-    process: the launch its runners start a weight cache daemon from
-    (``preload.record_launch``); None: the launch goes without the cache."""
-    _apply({PRELOAD_LAUNCH_ENV: preload_launch})
-
-
 def setup_model_runner_process(
     *,
     master_addr: str,
@@ -112,7 +102,8 @@ def setup_model_runner_process(
 
 
 def setup_weight_cache_rank_process(*, master_addr: str, master_port: str) -> None:
-    """A weight cache daemon's rank process, before it joins its group:
+    """A weight cache daemon's rank process (one that holds a GPU's weights,
+    or writes them for a `load`), before it joins its group:
     torch.distributed's rendezvous, as a model runner's."""
     os.environ["MASTER_ADDR"] = master_addr
     os.environ["MASTER_PORT"] = master_port

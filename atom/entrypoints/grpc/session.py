@@ -15,8 +15,8 @@ from functools import partial
 
 from atom.entrypoints.grpc import frames
 from atom.entrypoints.openai.frontend_workers import worker_seq_id_base, worker_seq_ids
-from atom.entrypoints.openai.protocol import resolve_prompt_token_ids
-from atom.model_engine.request import RequestOutput
+from atom.entrypoints.openai.protocol import ServerAborted, resolve_prompt_token_ids
+from atom.model_engine.request import RequestOutput, server_abort
 from atom.model_engine.zmq_protocol import engine_v1_pb2 as v1
 
 logger = logging.getLogger("atom")
@@ -259,13 +259,10 @@ class Session:
                 done.append((submission, _completion(submission, output, delivered)))
         if self.open and entries:
             self.send(frames.encode_stream(entries))
-        failed = [c for _, c in done if c.leave_reason == STRUCTURED_ERROR]
-        completed = [c for _, c in done if c.leave_reason != STRUCTURED_ERROR]
-        if self.open and failed:  # HTTP chat answers a grammar failure with a 500
-            code = v1.RejectedRequest.INTERNAL
-            refused = [
-                frames.Rejection(c.seq_id, STRUCTURED_FAILED, code) for c in failed
-            ]
+        ends = [(c, _rejection(c)) for _, c in done]
+        refused = [r for _, r in ends if r is not None]
+        completed = [c for c, r in ends if r is None]
+        if self.open and refused:
             self.send(frames.encode_rejected(refused))
         if self.open and completed:
             try:
@@ -289,6 +286,21 @@ class Session:
         if not self.open and not self.by_engine and self.window is not None:
             self.sessions.free.append(self.window)
             self.window = None
+
+
+def _rejection(completion: frames.Completion) -> frames.Rejection | None:
+    """The Rejected item of a request that ended as HTTP answers an error: a
+    grammar failure (chat's 500) or one the server ended itself (its 503). It
+    may follow the request's stream entries."""
+    reason, codes = completion.leave_reason, v1.RejectedRequest
+    if reason == STRUCTURED_ERROR:
+        return frames.Rejection(completion.seq_id, STRUCTURED_FAILED, codes.INTERNAL)
+    why = server_abort(reason)
+    if why is None:
+        return None
+    return frames.Rejection(
+        completion.seq_id, str(ServerAborted(why)), codes.OVERLOADED
+    )
 
 
 def _streamed(output: RequestOutput) -> RequestOutput:

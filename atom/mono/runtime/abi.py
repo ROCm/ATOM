@@ -13,13 +13,18 @@ import inspect
 from dataclasses import dataclass
 
 
-def _python_params(fn) -> tuple[str, ...]:
-    """Parameter names of a ``@flyc.kernel`` / ``@flyc.jit`` object's Python
+def python_signature(fn) -> inspect.Signature:
+    """The signature of a ``@flyc.kernel`` / ``@flyc.jit`` object's Python
     function (FlyDSL keeps it as ``_func`` / ``func``)."""
     py = getattr(fn, "func", None) or getattr(fn, "_func", None)
     if py is None:
         raise TypeError(f"no Python function behind {fn!r}")
-    return tuple(inspect.signature(py).parameters)
+    return inspect.signature(py)
+
+
+def _python_params(fn) -> tuple[str, ...]:
+    """Parameter names of ``python_signature``'s."""
+    return tuple(python_signature(fn).parameters)
 
 
 @dataclass(frozen=True)
