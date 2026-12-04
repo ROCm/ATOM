@@ -47,6 +47,8 @@ impl StepExecutor<WorkerRemovalWorkflowData> for RemoveFromWorkerRegistryStep {
             })
             .collect();
 
+        // Under admission's lock, so a model forgotten here has no worker registering.
+        let mut renderings = app_context.model_renderings.lock();
         let mut removed_count = 0;
         for worker_url in worker_urls.iter() {
             if app_context
@@ -57,6 +59,10 @@ impl StepExecutor<WorkerRemovalWorkflowData> for RemoveFromWorkerRegistryStep {
                 removed_count += 1;
             }
         }
+        for (_, _, model) in &unique_configs {
+            renderings.forget(app_context, model);
+        }
+        drop(renderings);
 
         // Log if some workers were already removed (e.g., by another process)
         if removed_count != worker_urls.len() {
