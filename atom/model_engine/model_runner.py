@@ -1068,7 +1068,8 @@ class ModelRunner:
         # constructed with `has_per_req_cache=False`, the BlockManager will
         # never assign them a slot, and the builder will silently read
         # tensor[-1] on first decode. Catch the misconfiguration up front
-        # rather than producing wrong outputs at inference time.
+        # rather than producing wrong outputs at inference time. A draft window
+        # kept as state is exempt: `has_per_req_cache` reads the same `draft_window`.
         from atom.spec_decode.draft_window import draft_window
 
         if self._state_pool_names() and draft_window(self.config) is None:
@@ -1118,9 +1119,7 @@ class ModelRunner:
             else None
         )
         self._served = None
-        self._declare_draft_window_state()
-        # Every builder exists from here on: settle which one holds the state.
-        self.attn_metadata_builder.state_owner = self._draft_state_owner()
+        self._bind_draft_state()
         self._init_forward_vars_ring()
         self._init_h2d_publication()
         if config.enable_mixed_prefill_decode:
@@ -2023,6 +2022,12 @@ class ModelRunner:
             )
         builder.declare_step_buffers(self.forward_vars)
 
+    def _bind_draft_state(self) -> None:
+        """Declare a draft window kept as state, then settle which builder holds
+        the per-request state (`state_builder`): every builder exists by now."""
+        self._declare_draft_window_state()
+        self.attn_metadata_builder.state_owner = self._draft_state_owner()
+
     def _draft_state_owner(self):
         """The draft's builder when it keeps its KV as per-request state of its
         own (a STATE class), else None. Both declaring one is refused."""
@@ -2677,6 +2682,25 @@ class ModelRunner:
             )
         return pool
 
+    def _allocate_per_req_state(self) -> None:
+        """Per-request cache allocation (model-agnostic, delegated to the
+        builders). For GDN this returns `{"mamba_k_cache": ..., "mamba_v_cache":
+        ...}`; for stateless attentions an empty dict (no-op). Values are
+        setattr'd on `self` so model layers can access them as
+        `model_runner.<name>`. The state owner allocates it; the target always
+        gets the call, as a stateless one answers with nothing."""
+        builders = [self.attn_metadata_builder]
+        if self.state_builder is not self.attn_metadata_builder:
+            builders.append(self.state_builder)
+        for builder in builders:
+            per_req_state = builder.allocate_per_req_cache(self.pool_plan.entries)
+            for name, value in per_req_state.items():
+                setattr(self, name, value)
+        # The pools are reachable through `self` only now, which is the
+        # earliest the builder can touch its own addresses — and the last
+        # moment before a request could. Only the owner warms its state copies.
+        self.state_builder.warmup_per_req_cache()
+
     def allocate_kv_cache(self, num_kvcache_blocks):
         pre_alloc = torch.cuda.memory_stats()["allocated_bytes.all.current"]
 
@@ -2699,24 +2723,7 @@ class ModelRunner:
         if pool.numel():
             self.kv_cache = pool
 
-        # Per-request cache allocation (model-agnostic, delegated to the
-        # attention metadata builder). For GDN this returns
-        # `{"mamba_k_cache": ..., "mamba_v_cache": ...}`; for stateless
-        # attentions it returns an empty dict (no-op). Values are setattr'd
-        # on `self` so model layers can access them as `model_runner.<name>`.
-        # The state owner allocates it; the target always gets the call, as a
-        # stateless one answers with nothing.
-        builders = [self.attn_metadata_builder]
-        if self.state_builder is not self.attn_metadata_builder:
-            builders.append(self.state_builder)
-        for builder in builders:
-            per_req_state = builder.allocate_per_req_cache(self.pool_plan.entries)
-            for name, value in per_req_state.items():
-                setattr(self, name, value)
-        # The pools are reachable through `self` only now, which is the
-        # earliest the builder can touch its own addresses — and the last
-        # moment before a request could. Only the owner warms its state copies.
-        self.state_builder.warmup_per_req_cache()
+        self._allocate_per_req_state()
 
         # Build KVCacheConfig
         # lirong TODO: This is a simple solution to build KVCacheConfig,

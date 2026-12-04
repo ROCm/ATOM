@@ -9,20 +9,58 @@ stages that hold none of it."""
 from types import SimpleNamespace
 
 import pytest
+import torch
 from aiter_stub import atom_without_aiter
 
+from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.page_unit_checkpoint import PagedStateCheckpointSpec
 from atom.model_engine.state_runtime import StateTransfer
+from atom.model_ops.attentions.mha_kv_pool import MhaKvPool
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
     page_pool,
     state_pool,
 )
+from atom.spec_decode.draft_kv import DRAFT_KV_ROWS
+from atom.spec_decode.draft_window import draft_window
+from atom.spec_decode.draft_window_state import (
+    DRAFT_STATE_GROUP,
+    DraftWindowStateBuilder,
+)
+from atom.utils import CpuGpuBuffer
 
 
 @pytest.fixture(scope="module")
-def runner_module():
-    with atom_without_aiter() as load:
-        yield load("atom.model_engine.model_runner")
+def load():
+    """Every module taken from the stand-ins, in one block: a test entering
+    `atom_without_aiter()` again would find them and skip."""
+    with atom_without_aiter() as importer:
+        yield importer
+
+
+@pytest.fixture(scope="module")
+def runner_module(load):
+    return load("atom.model_engine.model_runner")
+
+
+BLOCK = 16
+
+
+def _config(*, window_state=False):
+    """An M3.1 config with a DSpark draft; `window_state` keeps its window as
+    per-request state (a ring of 4 entries)."""
+    draft = SimpleNamespace(
+        architectures=["DSparkMiniMaxDraftModel"], sliding_window=40
+    )
+    return SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            draft_model_hf_config=draft, num_speculative_tokens=2
+        ),
+        dspark=SimpleNamespace(draft_window_state=window_state),
+        kv_cache_block_size=BLOCK,
+        decode_context_parallel_size=1,
+        max_num_seqs=4,
+        hf_config=SimpleNamespace(model_type="minimax_m3"),
+    )
 
 
 class _Builder:
@@ -30,19 +68,28 @@ class _Builder:
 
     def __init__(self, *specs):
         self._specs = list(specs)
+        self.calls = []
 
     def sub_pool_specs(self):
         return self._specs
 
+    def allocate_per_req_cache(self, entries):
+        self.calls.append(("allocate", dict(entries)))
+        return {"target_cache": "target"}
+
+    def warmup_per_req_cache(self):
+        self.calls.append(("warmup",))
+
 
 def _runner(runner_module, target, draft=None):
-    """A runner past `__init__`'s owner settlement."""
+    """A runner past `__init__`'s owner settlement, its draft window off."""
     ModelRunner = runner_module.ModelRunner
     runner = ModelRunner.__new__(ModelRunner)
+    runner.config = _config()
     runner.attn_metadata_builder = target
     if draft is not None:
         runner.draft_kv_builder = draft
-    target.state_owner = runner._draft_state_owner()
+    runner._bind_draft_state()
     return runner
 
 
@@ -72,6 +119,111 @@ def test_both_declaring_state_is_refused(runner_module):
         )
 
 
+# -- a draft window kept as state ------------------------------------------------
+
+
+class _Binding:
+    """A draft attention module as the pool walk sees it."""
+
+    def __init__(self, layer_num, page_tokens):
+        self.layer_num, self.page_tokens = layer_num, page_tokens
+
+
+def _buffer(*shape, dtype):
+    return CpuGpuBuffer(*shape, dtype=dtype, device="cpu", pin_memory=False)
+
+
+def _window_runner(runner_module, *, pool, window_state=True):
+    """A runner before `_bind_draft_state`; `pool`: on the stage holding the
+    draft's layers, which built its builder."""
+    ModelRunner = runner_module.ModelRunner
+    runner = ModelRunner.__new__(ModelRunner)
+    runner.config = _config(window_state=window_state)
+    runner.device = torch.device("cpu")
+    runner.block_size = BLOCK
+    runner.forward_vars = {
+        "block_tables": _buffer(4, 12, dtype=torch.int32),
+        "slot_mapping": _buffer(64, dtype=torch.int64),
+    }
+    runner.attn_metadata_builder = _Builder(page_pool(64))
+    if pool:
+        draft = DraftWindowStateBuilder(
+            runner, lambda **_: None, draft_window(runner.config)
+        )
+        draft._kv_pool = MhaKvPool(
+            layers=2,
+            block_size=BLOCK,
+            num_kv_heads=1,
+            head_dim=16,
+            kv_dtype=torch.bfloat16,
+        )
+        draft._pool_rows = {DRAFT_KV_ROWS: {_Binding(n, 16): n for n in range(2)}}
+        runner.draft_kv_builder = draft
+    return runner
+
+
+@pytest.mark.parametrize("pool", [True, False], ids=["draft-stage", "other-stage"])
+def test_a_draft_window_kept_as_state_is_bound_as_the_owner(runner_module, pool):
+    """On every stage: its builder holds the state and declares the step
+    buffers, the ring starts and slots going up as a group of their own."""
+    runner = _window_runner(runner_module, pool=pool)
+    built = vars(runner).get("draft_kv_builder")
+    runner._bind_draft_state()
+    owner = runner.draft_kv_builder
+    assert isinstance(owner, DraftWindowStateBuilder) and owner.has_pool is pool
+    assert built is (owner if pool else None)
+    assert runner.attn_metadata_builder.state_owner is owner
+    assert runner.state_builder is owner
+    fv = runner.forward_vars
+    assert fv["draft_ring_starts"].cpu.shape == (4, 2)
+    assert fv["draft_ring_slots"].cpu.shape == (64,)
+    assert fv["draft_block_tables"].shape == (4, 12)
+    grouped = {
+        name
+        for name, buffer in fv.items()
+        if isinstance(buffer, CpuGpuBuffer)
+        and buffer.publication_group == DRAFT_STATE_GROUP
+    }
+    assert grouped == {"draft_ring_starts", "draft_ring_slots"}
+
+
+def test_without_the_window_no_draft_state_is_bound(runner_module):
+    runner = _window_runner(runner_module, pool=False, window_state=False)
+    runner._bind_draft_state()
+    assert runner.attn_metadata_builder.state_owner is None
+    assert "draft_kv_builder" not in vars(runner)
+    assert set(runner.forward_vars) == {"block_tables", "slot_mapping"}
+
+
+def test_the_owner_allocates_its_rings_and_only_it_warms(runner_module):
+    """The target still gets its call; the rings are the owner's to allocate,
+    and its state copies the owner's to warm."""
+    runner = _window_runner(runner_module, pool=True)
+    runner._bind_draft_state()
+    target, owner = runner.attn_metadata_builder, runner.draft_kv_builder
+    warmed = []
+    owner.warmup_per_req_cache = lambda: warmed.append(owner)
+    entries = {STATE_SLOT_CLASS: 3, "page": 100}
+    runner.pool_plan = SimpleNamespace(entries=entries)
+    runner._allocate_per_req_state()
+    assert target.calls == [("allocate", entries)]
+    assert runner.target_cache == "target"
+    assert owner.num_state_slots == 3
+    assert owner.kv_pool.entries == 1 + 3 * owner.window.ring_blocks
+    assert warmed == [owner]
+
+
+@pytest.mark.parametrize("window_state", [True, False])
+def test_the_engine_gives_requests_a_state_slot_for_the_window(load, window_state):
+    """`has_per_req_cache` for an M3.1 DSpark config, whose model type is not
+    among the stateful ones: the window kept as state is its state."""
+    engine = load("atom.model_engine.llm_engine")
+    config = _config(window_state=window_state)
+    config.enable_prefix_caching = False
+    processor = engine.InputOutputProcessor(config, tokenizer=None, block_size=BLOCK)
+    assert processor.has_per_req_cache is window_state
+
+
 class _Owner(_Builder):
     """A draft holding the state: records the state work the target hands it."""
 
@@ -90,9 +242,8 @@ class _Owner(_Builder):
 
 
 @pytest.mark.parametrize("is_prefill", [True, False])
-def test_the_targets_build_hands_the_owner_its_state_work(is_prefill):
-    with atom_without_aiter() as load:
-        backends = load("atom.model_ops.attentions.backends")
+def test_the_targets_build_hands_the_owner_its_state_work(load, is_prefill):
+    backends = load("atom.model_ops.attentions.backends")
     owner, staged = _Owner(), []
     metadata = SimpleNamespace(batch_id_per_q_token="published")
     target = SimpleNamespace(
@@ -195,11 +346,10 @@ def test_a_stage_holding_none_is_refused_with_an_offload_state_tier(
             runner._agree_pipeline_checkpoint_spec(spec)
 
 
-def test_a_stage_holding_none_of_the_state_copies_no_byte():
+def test_a_stage_holding_none_of_the_state_copies_no_byte(load):
     """Its ops pass the joint checks and stop there: no decode image, slot base
     or staging of a state pool this stage does not have."""
-    with atom_without_aiter() as load:
-        gdn = load("atom.model_ops.attentions.gdn_attn")
+    gdn = load("atom.model_ops.attentions.gdn_attn")
     spec = PagedStateCheckpointSpec(
         page_unit_bytes=10,
         slot_bytes=0,
