@@ -2124,6 +2124,15 @@ def fake_attention_triton_mxfp8_backward_triton_impl(
 ###########################################################################
 
 
+def _unit_scales(device):
+    """Unit q/k/v descales, filled on the device.
+
+    ``torch.tensor([1.0], device=...)`` copies from the host, which raises
+    during CUDA graph capture; ``torch.ones`` is a device fill.
+    """
+    return tuple(torch.ones(1, device=device, dtype=torch.float32) for _ in range(3))
+
+
 def attention_forward(
     q,
     k,
@@ -2168,9 +2177,7 @@ def attention_forward(
                 True,
                 return_softmax,
             )
-            q_scale = torch.tensor([1.0], device=q.device)
-            k_scale = torch.tensor([1.0], device=q.device)
-            v_scale = torch.tensor([1.0], device=q.device)
+            q_scale, k_scale, v_scale = _unit_scales(q.device)
             p_scale = 1.0
             return (
                 out,
@@ -2258,9 +2265,7 @@ def attention_forward(
         k, k_scale = ScalingManager.quantize_block_fp8(k, FIXED_BLOCK_M, fp8_dt)
         v, v_scale, p_scale = ScalingManager.quantize_v_fp8(v, fp8_dt)
     else:
-        q_scale = torch.tensor([1.0], device=q.device)
-        k_scale = torch.tensor([1.0], device=q.device)
-        v_scale = torch.tensor([1.0], device=q.device)
+        q_scale, k_scale, v_scale = _unit_scales(q.device)
         p_scale = 1.0
     output, softmax_lse, exp_scores = attention_triton_forward_impl(
         q,

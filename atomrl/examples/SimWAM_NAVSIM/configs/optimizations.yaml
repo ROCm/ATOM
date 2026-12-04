@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+# Optimization switches of the SimWAM NAVSIM example (options.py, README.md). This file is the
+# default and lists every switch; another OPT_CONFIG only lists what it changes.
+# SIMWAM_GRPO_<KEY> overrides simwam.<key>; LUMEN_PATCH replaces the lumen section.
+
+lumen:
+  hf_attn_patch: true
+  # keep-masks as additive biases, masked grad-enabled calls on torch; without it every step logs gnorm=inf
+  hf_attn_mask_fallback: true
+  aiter_conv: true          # not bit-identical (Wan2.2 VAE convolutions)
+  # not bit-identical: all-True masks dropped, AITER attention backward, AITER LayerNorm
+  sdpa_drop_true_masks: true
+  sdpa_aiter_backward: true
+  sdpa_aiter_backward_deterministic: true
+  aiter_layernorm: true
+
+simwam:
+  # bit-identical to the same run without them
+  lora_seed: 42             # off: no seeding before the LoRA init
+  ref_cache: true
+  lean_attn: true
+  lean_attn_verify: false
+  cuda_graph: true
+  cuda_graph_verify: false
+  kv_slot: true
+  batched_logp: true
+  shared_kv: true
+  kv_slot_train: true
+  xattn_grouped: nograd     # nograd or off
+  pdm_workers: 8            # 0: serial scoring
+  pdm_prefetch: true
+  overlap_reward: true
+  fused_lora: true
+  manual_dp: true           # false: DeepSpeed ZeRO-1
+  train_graph: true
+  train_graph_verify: false
+  train_grad_flat: true
+  # faster, not bit-identical
+  batched_gemm: true
+  batched_logp_nograd: true
+  prefill_graph: true
+  xattn_kv: true
+  aiter_rmsnorm: true
