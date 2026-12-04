@@ -394,11 +394,12 @@ def _aiter_backward_sdpa(query, key, value, args, kwargs, deterministic):
     ):
         return None
     _drop_stats["aiter_backward"] += 1
+    scale = opts.get("scale")
     return FlashFwdAiterBwd.apply(
         query,
         key,
         value,
-        opts.get("scale") or query.shape[-1] ** (-0.5),
+        scale if scale is not None else query.shape[-1] ** (-0.5),
         deterministic,
     )
 

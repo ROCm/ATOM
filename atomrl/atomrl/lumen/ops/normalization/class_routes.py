@@ -15,6 +15,11 @@ from torch import nn
 logger = logging.getLogger(__name__)
 
 
+def _is_cuda(x) -> bool:
+    # the AITER kernels run on the GPU only; a separate function so CPU tests can stand in for the device
+    return x.is_cuda
+
+
 # ---------------------------------------------------------------------------
 # torch.nn.LayerNorm class-level route
 # ---------------------------------------------------------------------------
@@ -42,7 +47,7 @@ def patch_torch_layernorm() -> None:
         if (
             w is not None
             and b is not None
-            and x.is_cuda
+            and _is_cuda(x)
             and x.dtype == torch.bfloat16
             and w.dtype == x.dtype
             and b.dtype == x.dtype
@@ -115,7 +120,7 @@ def patch_rmsnorm_class(cls, widths=None) -> bool:
     """Route ``cls.forward`` (an RMSNorm with ``weight`` and ``eps``) to AITER's CK ``rms_norm``.
 
     For models whose RMSNorm class only the caller knows; ``widths`` limits the route to
-    those hidden sizes. bf16 input and weight only; other calls keep the original forward.
+    those hidden sizes. bf16 input and weight on the GPU only; other calls keep the original forward.
     The kernel normalizes and multiplies by the weight in one pass without the bf16
     rounding in between, so it is not bit-identical to the eager formula. It has no
     backward: grad-enabled calls compute the gradients from the formula in fp32.
@@ -129,7 +134,8 @@ def patch_rmsnorm_class(cls, widths=None) -> bool:
 
     def forward(self, x):
         if (
-            x.dtype != torch.bfloat16
+            not _is_cuda(x)
+            or x.dtype != torch.bfloat16
             or self.weight.dtype != torch.bfloat16
             or (allowed is not None and x.shape[-1] not in allowed)
         ):

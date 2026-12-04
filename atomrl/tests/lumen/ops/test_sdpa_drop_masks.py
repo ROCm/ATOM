@@ -97,7 +97,10 @@ def test_aiter_backward_only_for_grad_enabled_dropped_calls(
         F.scaled_dot_product_attention(*_qkv(), attn_mask=mask)
         F.scaled_dot_product_attention(*_qkv(True), attn_mask=mask, dropout_p=0.1)
         F.scaled_dot_product_attention(*_qkv(True), attn_mask=mask)
-    assert seen == [(16**-0.5, True)]
+        # an explicit scale is kept, 0.0 included; None means 1/sqrt(head_dim)
+        F.scaled_dot_product_attention(*_qkv(True), attn_mask=mask, scale=0.0)
+        F.scaled_dot_product_attention(*_qkv(True), mask, 0.0, False, 0.25)
+    assert seen == [(16**-0.5, True), (0.0, True), (0.25, True)]
     assert recorder == []
 
 
