@@ -616,7 +616,10 @@ def test_hi_registers_what_it_packs_and_rebuilds_it_in_place(hi_load):
     address = packed["w.packed"].data_ptr()
     with torch.no_grad():
         block.weight.fill_(1.5)
-    # serving's torch defaults: whatever dtype the caller left, no default device installed
+    # serving's torch defaults: whatever dtype the caller left, no default device installed (``ModelRunner``'s init
+    # ends so; an earlier test in this process may have left one, restored below)
+    installed = getattr(torch._GLOBAL_DEVICE_CONTEXT, "device_context", None)
+    torch.set_default_device(None)
     torch.set_default_dtype(torch.bfloat16)
     try:
         assert fake.derived.rebuild().rebuilt == ("hi layer 0",)
@@ -627,6 +630,7 @@ def test_hi_registers_what_it_packs_and_rebuilds_it_in_place(hi_load):
         assert getattr(torch._GLOBAL_DEVICE_CONTEXT, "device_context", None) is None
     finally:
         torch.set_default_dtype(torch.float32)
+        torch.set_default_device(None if installed is None else installed.device)
     assert packed["w.packed"].data_ptr() == address
     assert torch.equal(packed["w.packed"], torch.full((8, 8), 3.0))
     # a shared destination is registered once, by its first set
