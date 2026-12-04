@@ -98,3 +98,47 @@ def test_env_is_registered_and_documented():
         pathlib.Path(__file__).parents[1] / "docs" / "environment_variables.md"
     ).read_text()
     assert "**ATOM_MEGA_MOE_QUANT**" in doc
+
+
+class _Log:
+    def __init__(self):
+        self.warnings = []
+
+    def warning(self, msg, *args):
+        self.warnings.append(msg % args)
+
+
+@pytest.mark.parametrize("sp, raw", [(True, "auto"), (False, "a4w4")])
+def test_no_warning_off_sp_or_on_auto(monkeypatch, sp, raw):
+    log = _Log()
+    monkeypatch.setattr(moe_mod, "logger", log)
+    monkeypatch.setattr(moe_mod, "sp_is_enabled", lambda: sp)
+    monkeypatch.setattr(
+        moe_mod,
+        "get_current_atom_config",
+        lambda: SimpleNamespace(moe_backend="mega"),
+    )
+    monkeypatch.setenv("ATOM_MEGA_MOE_QUANT", raw)
+    moe_mod._warn_mega_quant_ignored_under_sp.cache_clear()
+    expected = Method if not sp else moe_mod.Mxfp4MoEMethod
+    assert moe_mod._mxfp4_moe_method_cls() is expected
+    assert log.warnings == []
+
+
+def test_sp_warns_once_that_a_set_quant_is_ignored(monkeypatch):
+    """Under -sp > 1, `mega` takes SP MegaMoE, which never calls mega_quant():
+    a non-auto value is logged once (not per MoE layer) and does not fail."""
+    log = _Log()
+    monkeypatch.setattr(moe_mod, "logger", log)
+    monkeypatch.setattr(moe_mod, "sp_is_enabled", lambda: True)
+    monkeypatch.setattr(
+        moe_mod,
+        "get_current_atom_config",
+        lambda: SimpleNamespace(moe_backend="mega"),
+    )
+    monkeypatch.setenv("ATOM_MEGA_MOE_QUANT", "a4w4")
+    moe_mod._warn_mega_quant_ignored_under_sp.cache_clear()
+    for _ in range(3):  # one call per MoE layer
+        assert moe_mod._mxfp4_moe_method_cls() is moe_mod.Mxfp4MoEMethod
+    assert len(log.warnings) == 1
+    assert "ATOM_MEGA_MOE_QUANT=a4w4 is ignored under Ulysses SP" in log.warnings[0]

@@ -2889,10 +2889,26 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         return views
 
 
+@cache
+def _warn_mega_quant_ignored_under_sp(quant: str) -> None:
+    """SP MegaMoE never reads ``ATOM_MEGA_MOE_QUANT``: only the non-SP
+    MegaMoE method builds its instances from it. Warn once per value rather
+    than refuse, so an SP deployment that already sets it keeps starting."""
+    if quant != "auto":
+        logger.warning(
+            "ATOM_MEGA_MOE_QUANT=%s is ignored under Ulysses SP (-sp > 1): "
+            "SP MegaMoE chooses its own activation format; the variable "
+            "applies to the non-SP --moe-backend mega path only.",
+            quant,
+        )
+
+
 def _mxfp4_moe_method_cls() -> type[Mxfp4MoEMethod]:
-    # Under SP, `mega` runs SP MegaMoE over the native weights instead.
-    if get_current_atom_config().moe_backend == "mega" and not sp_is_enabled():
-        return MegaMxfp4MoEMethod
+    if get_current_atom_config().moe_backend == "mega":
+        if not sp_is_enabled():
+            return MegaMxfp4MoEMethod
+        # Under SP, `mega` runs SP MegaMoE over the native weights instead.
+        _warn_mega_quant_ignored_under_sp(envs.ATOM_MEGA_MOE_QUANT)
     return Mxfp4MoEMethod
 
 
