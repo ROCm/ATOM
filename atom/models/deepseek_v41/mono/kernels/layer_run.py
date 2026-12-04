@@ -41,7 +41,7 @@ import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm, scf
-from flydsl.expr import const_expr, gpu
+from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.meta import capture_user_location
 from flydsl.expr.typing import Int32, Int64, T
 
@@ -100,10 +100,13 @@ from atom.mono.device.ops import (
     own_kernarg_s32,
     own_kernarg_s64,
     pin_v,
+    rsrc,
+    traced,
+    uniform,
 )
 from atom.mono.device.sync import sreg
 from atom.mono.plan.build_key import key_tuple
-from atom.mono.plan.execution import BLOCKS, THREADS
+from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task
 from atom.mono.plan.layout import pair_layout
 from atom.mono.runtime.abi import KernelAbi
 from atom.mono.runtime.kernels import builds
@@ -118,6 +121,9 @@ RUN_ARG_NAMES = kl.ABI.names
 RUN_ARGS = len(RUN_ARG_NAMES)
 # the table slot of a layer's id (the previous iteration's: PND's MoE tag)
 K_LAYER = RUN_ARG_NAMES.index("layer")
+# the table slots of a layer's wqkv_a weights and scales (RQW: the next's)
+K_WQKV = RUN_ARG_NAMES.index("k1_wqkv")
+K_WQKV_S = RUN_ARG_NAMES.index("k1_wqkv_s")
 # the launch's own arguments, not the table's
 _TAIL = ("scratch", "numa_word", "sym", "peers", "rank", "tl")
 
@@ -225,6 +231,38 @@ class LayerTable:
         }
 
 
+def _rqw_loads(tid, w, ws, task):
+    """(RQW) The 16 rows of q task ``task`` (``attn_pre._fp8_step_load``'s
+    row group: 16 x HIDDEN fp8, contiguous) a dword an L2 line, and its scale
+    row (``(task // 2)``'s HIDDEN // 32 bytes) whole, every load in flight at
+    once, kept by one sink: one wait, after the last issue."""
+    lane = tid % 64
+    r = rsrc(w + fx.Int64(task) * (16 * HIDDEN), 16 * HIDDEN)
+    vals = [
+        fx.Int32(bo.buffer_load(r, (lane + 64 * k) * 32, vec_width=1, dtype=T.i32))
+        for k in range_constexpr(16 * HIDDEN // (64 * 128))
+    ]
+    rs = rsrc(ws + fx.Int64(task // 2) * (HIDDEN // 32), HIDDEN // 32)
+    vals.append(
+        fx.Int32(bo.buffer_load(rs, lane % (HIDDEN // 128), vec_width=1, dtype=T.i32))
+    )
+    llvm.inline_asm(
+        None, [v.ir_value() for v in vals],
+        "; rqw l2 " + " ".join(f"${i}" for i in range(len(vals))),
+        ",".join(["v"] * len(vals)), has_side_effects=True,
+    )  # fmt: skip
+
+
+@traced
+def _rqw_site(tid, on, ltab, nxt, task):
+    """(RQW) The reduce CTAs' idle wave 7 where ``on``: the next iteration's
+    (table row ``nxt``) q task ``task``'s wqkv_a weights into L2, so its q
+    front starts warm (they would issue only past the reduce)."""
+    if on & (uniform(tid // 64) == WAVES - 1):
+        row = LayerTable(ltab, nxt)
+        _rqw_loads(tid, row.i64(K_WQKV), row.i64(K_WQKV_S), task)
+
+
 def pend_of(mb, pnd, later, tp, rank):
     """(``attn_pre.slice_direct_pair``) A slice thread's two pend values at
     (row t, column col): where ``later`` (an iteration past the run's first),
@@ -254,7 +292,7 @@ class _Run:
     pnd_off: int
 
 
-def _iter(R: _Run, ltab, it, bid, lds, tls, tail):
+def _iter(R: _Run, ltab, it, nlay, tid, bid, lds, tls, tail):
     """Iteration ``it``: layer ``it`` of the run as ``layer.build_layer``'s
     body, its arguments from the table."""
     key = R.key
@@ -348,6 +386,14 @@ def _iter(R: _Run, ltab, it, bid, lds, tls, tail):
     # K2b's placements turned with seam F's (``seam_rot``)
     mbid = (bid - rot + BLOCKS) % BLOCKS
     cb["bid"] = mbid
+    # (RQW) the next iteration's q weights of this CTA's wqkv task (K1's:
+    # one token tile, slice_x8) from the reduce CTAs' idle wave
+    q_task = first_task(bid, k1.GATE0)
+    cb["reduce_side"] = lambda: _rqw_site(
+        tid,
+        (it + 1 < nlay) & (q_task < k1.Q_TASKS) & (mbid < k2b.RED_TASKS // pre.tp),
+        ltab, fx.min(it + 1, nlay - 1), q_task,
+    )  # fmt: skip
     # the FFN gates on the CTAs past the route's (K2b's placement, turned):
     # the ug tasks' first round reaches them only with many experts
     gates0 = (rs.route0 + s + rot) % BLOCKS
@@ -425,7 +471,7 @@ def _loop(R, ltab, nlay, tid, bid, lds, tls, tail):
             _volatile(sym, True), _volatile(peers, True), _volatile(rank, False),
         )  # fmt: skip
         with _iter_ids(t, b):
-            _iter(R, ltab, it, b, lds, tls, tail_i)
+            _iter(R, ltab, it, nlay, t, b, lds, tls, tail_i)
         # the iteration's LDS union handed over to the next
         gpu.barrier()
         scf.YieldOp([], loc=capture_user_location())
