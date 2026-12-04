@@ -2009,11 +2009,17 @@ def minimax_m3_index_split4_topk_decode(
     (an NVFP4 index scorer, one index head, up to 128 rows, the split4 bounds and
     a TP4 gfx950 group, see aiter), and the caller scores as usual. A collective
     when it is taken: every TP rank makes this call, as for the scorer."""
-    op = _split4_topk_op() if index_scorer.nvfp4 else None
-    if op is None or num_kv_heads != 1:
+    score_max_block = getattr(index_scorer, "max_block", None)
+    if (
+        num_kv_heads != 1
+        or not getattr(index_scorer, "nvfp4", False)
+        or not isinstance(score_max_block, int)
+    ):
+        return False
+    op = _split4_topk_op()
+    if op is None:
         return False
     _check_uniform_decode(idx_q, num_kv_heads, max_query_len)
-    score_max_block = index_scorer.max_block
     if triton.cdiv(max_seq_len, SPARSE_BLOCK_SIZE) > score_max_block:
         raise ValueError(
             f"a context of {max_seq_len} tokens is wider than the {score_max_block} "

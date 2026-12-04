@@ -139,6 +139,11 @@ def test_fused_decode_select_reaches_attention_and_is_replayed_by_a_skip_layer(
 
     monkeypatch.setattr(m.index_topk, "minimax_m3_index_score_decode", score_decode)
     monkeypatch.setattr(m.index_topk, "minimax_m3_index_topk_decode", select_decode)
+    # aiter's fused four-GPU top-16 declines the step: the scorer + in-attention
+    # selection below (its taken case: the test after this one)
+    monkeypatch.setattr(
+        m.index_topk, "minimax_m3_index_split4_topk_decode", lambda *a, **kw: False
+    )
 
     ctx = _sparse_decode_ctx(rows)
     q = torch.zeros(rows, heads, 8)
@@ -220,3 +225,60 @@ def test_score_decode_checks_the_decode_rows(m, shape, num_kv_heads, max_query_l
             max_query_len,
             None,
         )
+
+
+def test_fused_split4_top16_ids_reach_attention_and_are_replayed(monkeypatch, m):
+    """aiter's fused four-GPU scorer + top-16 takes the step: neither the scorer
+    nor the selector runs, the attention reads the hook's ids (no ``index_score``),
+    and a later skip-index layer replays those ids."""
+    rows, heads = 4, 1
+    calls = {"hook": [], "attend": []}
+
+    def no_call(*a, **kw):
+        raise AssertionError("the fused top-16 took the step")
+
+    def hook(idx_q, cache, bt, seq_lens, max_seq, nkv, scale, mql, scorer, ids, i, l):
+        calls["hook"].append((nkv, mql, i, l))
+        ids.fill_(7)
+        return True
+
+    def attend(q, k_cache, topk_idx, block_table, seq_lens, scale, *, out, **kw):
+        assert "index_score" not in kw
+        calls["attend"].append(topk_idx)
+        assert bool((topk_idx == 7).all())
+        out.fill_(1)
+
+    monkeypatch.setattr(m.index_topk, "minimax_m3_index_score_decode", no_call)
+    monkeypatch.setattr(m.index_topk, "minimax_m3_index_topk_decode", no_call)
+    monkeypatch.setattr(m.index_topk, "minimax_m3_index_split4_topk_decode", hook)
+
+    ctx = _sparse_decode_ctx(rows)
+    q = torch.zeros(rows, heads, 8)
+    producer = _sparse_decode_layer(m, skip_index_topk=False)
+    producer._sparse_pa_nvfp4_decode = attend
+    producer._index_q = torch.zeros(rows, heads, 8)
+    key = (
+        tuple(producer._index_q.shape),
+        producer._index_q.dtype,
+        producer._index_q.device,
+    )
+    producer._index_q_cache_key_info = None
+    out1 = producer._sparse_decode(q, None, None, None, None, None, None, ctx)
+    assert calls["hook"] == [(1, 1, 1, 2)]  # one KV head, the layer's pins
+    assert bool((out1 == 1).all())
+
+    consumer = _sparse_decode_layer(m, skip_index_topk=True)
+    consumer._sparse_pa_nvfp4_decode = attend
+    consumer._index_q = None
+    consumer._index_q_cache_key_info = key
+    consumer._sparse_decode(q, None, None, None, None, None, None, ctx)
+    assert len(calls["hook"]) == 1  # replayed, not rescored
+    assert calls["attend"][1].data_ptr() == calls["attend"][0].data_ptr()
+
+
+def test_fused_split4_top16_declines_a_scorer_without_a_bound(m):
+    """A scorer record without ``max_block`` (or not NVFP4) never reaches aiter."""
+    f = m.index_topk.minimax_m3_index_split4_topk_decode
+    args = (None, None, None, None, 100, 1, 1.0, 1)
+    assert f(*args, SimpleNamespace(nvfp4=True), None, 0, 0) is False
+    assert f(*args, SimpleNamespace(nvfp4=False, max_block=1536), None, 0, 0) is False
