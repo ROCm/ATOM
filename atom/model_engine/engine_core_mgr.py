@@ -2533,9 +2533,7 @@ class CoreManager:
         sent: list[int] = []
         unsent: list[int] = []
         with self._rpc_router.register(request_id) as replies:
-            phases = (
-                self._utility_phases(cmd, kwargs) if _ranks is None else [_ranks]
-            )
+            phases = self._utility_phases(cmd, kwargs) if _ranks is None else [_ranks]
             for index, ranks in enumerate(phases):
                 if sent and time.monotonic() >= deadline:
                     # The phase before answered, but past the deadline: the
