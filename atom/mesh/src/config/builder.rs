@@ -3,7 +3,7 @@ use super::{
     FastokensConfig, HealthCheckConfig, MetricsConfig, PolicyConfig, PreparePoolConfig,
     RetryConfig, RouterConfig, RoutingMode, TokenizerCacheConfig,
 };
-use crate::core::ConnectionMode;
+use crate::{core::ConnectionMode, kv_storage::StorageSourceConfig};
 
 /// Builder for RouterConfig that wraps the config itself
 /// This eliminates field duplication and stays in sync automatically
@@ -388,6 +388,11 @@ impl RouterConfigBuilder {
 
     pub fn kv_storage_deadline_ms(mut self, ms: u64) -> Self {
         self.config.kv_storage_deadline_ms = ms;
+        self
+    }
+
+    pub fn kv_storage_sources(mut self, sources: Vec<StorageSourceConfig>) -> Self {
+        self.config.kv_storage_sources = sources;
         self
     }
 

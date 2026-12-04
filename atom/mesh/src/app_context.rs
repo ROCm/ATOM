@@ -296,7 +296,11 @@ impl AppContextBuilder {
         let kv_storage = (router_config.kv_events).then(|| {
             let deadline = Duration::from_millis(router_config.kv_storage_deadline_ms);
             let port = router_config.mooncake_admin_port;
-            Arc::new(StorageSources::new(port, deadline, client.clone()))
+            let sources = StorageSources::new(port, deadline, client.clone());
+            for declared in &router_config.kv_storage_sources {
+                sources.declare(declared);
+            }
+            Arc::new(sources)
         });
         // The policies read the index and ask the stores themselves, each at the tier
         // weights in its own config.

@@ -240,9 +240,11 @@ every `affinity` decision and any `relocate` that happened to pick it. With
 `--kv-events`, its `kv_affinity` decisions estimate the selection from the KV
 event index, short of the block of the prompt's last token, which the engine
 always computes. `kv_shared` decisions add what the engine will copy in from
-the device pools of its share group, which it reports cached as well. With
+the device pools of its share group, which ATOM reports cached. With
 `--kv-storage-weight`, they add what the engine will load from the Mooncake
-Store the worker reads, by ATOM's load rule. When that store does not answer,
+Store the worker reads, by ATOM's load rule or, of a declared store, by that
+of vLLM's connector, whose loads a vLLM engine reports cached too. When that
+store does not answer,
 the match rate leaves the store out and the decision has no estimate. The
 router drops the estimate when it sends the prompt to a different worker than
 the policy chose, because DP ranks keep separate KV caches; under
@@ -269,9 +271,11 @@ negative one means the engine reused more than predicted.
 
 ### Store lookups
 
-With `--kv-storage-weight` above 0, `cache_aware` and `agentic` ask each
-Mooncake Store their candidate workers read what it holds of the prompt, by
-ATOM's keys, before choosing. `result` says how a lookup ended:
+With `--kv-storage-weight` above 0, `cache_aware` and `agentic` ask each Mooncake
+Store their candidate workers read what it holds of the prompt, before choosing:
+by ATOM's keys of a store its workers report, and by the keys of vLLM's Mooncake
+Store connector of one declared with `--kv-storage-source`. `result` says how a
+lookup ended:
 
 - `skipped`: not asked, as the engine would load nothing past the device
   cache's hit even if the store held the whole prompt.
@@ -285,7 +289,9 @@ ATOM's keys, before choosing. `result` says how a lookup ended:
   the store's breaker; after 10 s one lookup probes the store again.
 - `overloaded`: not asked, as its requests would take the store's lookups past
   256 requests out to its pools.
-- `unreadable`: not asked, as the store failed ATOM's chain check.
+- `unreadable`: not asked, as the store failed ATOM's chain check. A declared
+  store has no such check: keys the router computes otherwise than the engines
+  show as `miss` on prompts the engines have stored.
 
 A lookup without an answer gives the workers that read the store no store hit.
 
