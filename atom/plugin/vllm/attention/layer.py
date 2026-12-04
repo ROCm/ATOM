@@ -29,6 +29,9 @@ def _minimax_m3_attention_cls_for_vllm(atom_config, kwargs):
     impl_cls = kwargs.get("impl_cls")
     if impl_cls is not None:
         from atom.model_ops.attention_mha import (
+            MiniMaxM3DenseAttentionImpl,
+        )
+        from atom.model_ops.attention_mha import (
             SparseMHAPagedAttentionImpl as AtomSparseMHAPagedAttentionImpl,
         )
 
@@ -38,7 +41,9 @@ def _minimax_m3_attention_cls_for_vllm(atom_config, kwargs):
             )
 
             return MiniMaxM3SparseAttentionForVllm
-        return None
+        # M3's native dense impl names a dense layer: vLLM's own, below
+        if impl_cls is not MiniMaxM3DenseAttentionImpl:
+            return None
 
     if (
         kwargs.get("rotary_emb") is not None

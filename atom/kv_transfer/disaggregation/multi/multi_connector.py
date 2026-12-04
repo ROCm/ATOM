@@ -674,6 +674,9 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             and all(c.is_offload for c in self._connectors[1:])
         )
 
+    def supplies_state(self, seq) -> bool:
+        return any(c.supplies_state(seq) for c in self._connectors)
+
     def pd_receive_block_offset(self, seq, num_blocks, num_cached_blocks):
         winner = self._load_winner.get(seq.id)
         if winner is None:

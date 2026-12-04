@@ -6,6 +6,22 @@ the upstream license and attribution shown below. The Apache-2.0 text shipped
 with this repository is `atom/mesh/LICENSE`; the DeepSeek MIT terms are
 reproduced in the upstream `LICENSE` linked below.
 
+## Lumen DeepSpeed integration
+
+- Upstream: <https://github.com/ZhangDanyang-AMD/Lumen/tree/dev/deepspeed-support>
+  at `cb64385c1143b17eeee6cf9183ea26138f487e75` (MIT)
+- Upstream notice: Copyright (c) 2025, Advanced Micro Devices, Inc. All rights
+  reserved. The MIT license text is included in `atomrl/LICENSE`.
+- Adapted into:
+  - `atomrl/atomrl/lumen/models/deepspeed.py`
+  - `atomrl/atomrl/lumen/models/llama2/deepspeed/`
+  - `atomrl/atomrl/lumen/models/llama31/deepspeed/`
+  - related Lumen config, quantization, RoPE, attention, and SwiGLU integration
+
+The ATOM adaptation preserves the upstream behavior while using ATOM package
+paths, SPDX headers, public AITER APIs, and the repository's existing AITER
+runtime rather than the upstream experiment branch's submodule revision.
+
 ## verl-derived sources
 
 - Upstream: <https://github.com/volcengine/verl> (Apache-2.0)
