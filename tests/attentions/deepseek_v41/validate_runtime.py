@@ -48,7 +48,7 @@ def scheduler_cases(runner, tokenizer):
             id=serial,
         )
 
-    def run(name, sequences, *, reorder=False, preempt=False, cancel=False):
+    def run(name, sequences, *, reorder=False, preempt=False, cancel=False, late=None):
         for seq in sequences:
             scheduler.add(seq)
         changed = False
@@ -65,10 +65,14 @@ def scheduler_cases(runner, tokenizer):
                 "cached": list(batch.num_cached_tokens),
                 "stores": len(batch.state_maintenance_ops.checkpoint_stores),
                 "restores": len(batch.state_maintenance_ops.checkpoint_restores),
+                "mixed": batch.is_mixed,
             }
             events.append(event)
             output = runner.forward(batch)
             scheduler.postprocess(list(seqs.values()), output, batch=batch)
+            if late is not None and batch.total_tokens_num_decode:
+                scheduler.add(late)
+                late = None
             if reorder:
                 scheduler.running = deque(reversed(scheduler.running))
             target = sequences[0]
@@ -102,6 +106,18 @@ def scheduler_cases(runner, tokenizer):
     other = (
         tokenizer.encode("A Python function can return a list of prime numbers. ") * 10
     )[:81]
+    if runner.config.enable_mixed_prefill_decode:
+        # Each prompt first runs alone. Admit the second one again after the
+        # first request has a live decode slot and a deferred sample to gather.
+        serial_runs = [sequence(base, 8), sequence(other, 8)]
+        for seq in serial_runs:
+            run("serial", [seq])
+        packed = [sequence(base, 8), sequence(other, 8)]
+        steps = run("mixed", packed[:1], late=packed[1], reorder=True)
+        assert any(event["mixed"] for event in steps)
+        for actual, reference in zip(packed, serial_runs):
+            assert list(actual.token_ids) == list(reference.token_ids)
+        return events
     # An uninterrupted scheduled run, which is what every case below claims to
     # reproduce. Previously an offline oracle, which stopped matching the
     # engine past ~600 tokens and so capped how long these prompts could be.
@@ -159,6 +175,11 @@ def main():
     parser.add_argument("--output", required=True)
     parser.add_argument("--cache-dtype", choices=("bf16", "fp4"), default="bf16")
     parser.add_argument("--graph", action="store_true")
+    parser.add_argument(
+        "--mixed",
+        action="store_true",
+        help="Compare mixed and serial greedy generations",
+    )
     args = parser.parse_args()
     rank, size = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     port = int(os.environ["MASTER_PORT"])
@@ -170,6 +191,8 @@ def main():
         model=args.model,
         tensor_parallel_size=size,
         enable_expert_parallel=True,
+        enable_mixed_prefill_decode=args.mixed,
+        enable_decoder_swa_bounded_replay=not args.mixed,
         enforce_eager=not args.graph,
         compilation_config=CompilationConfig(
             level=0,
@@ -246,8 +269,13 @@ def main():
                 request_bucket(bs, q) for q in buckets for bs in capture_sizes
             ), f"captured {shapes}, declared {capture_sizes} x {buckets}"
         report = {
+            "mixed": args.mixed,
             "graph": args.graph,
-            "reference": "uncaptured execution, private BF16 cache",
+            "reference": (
+                "serial greedy requests under the same serving configuration"
+                if args.mixed
+                else "uncaptured execution, private BF16 cache"
+            ),
             "target_graphs": len(shapes),
             "target_graph_shapes": shapes,
             "passed": True,

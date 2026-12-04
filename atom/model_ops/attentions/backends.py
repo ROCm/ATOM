@@ -1758,6 +1758,9 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
     # (`ModelRunner._record_prefill_req_graphs`). Empty: none.
     prefill_req_graph_sizes: tuple[int, ...] = ()
 
+    def build_mixed_prefill_banks(self) -> None:
+        """Reserve separate prefill publication banks if a backend splits mixed attention."""
+
     def prepare_mixed(self, batch, running_bs, running_tokens, ubatch_slices=None):
         raise NotImplementedError(
             f"{type(self).__name__} does not support mixed prefill+decode "

@@ -188,7 +188,7 @@ def profile_mixed_memory(runner) -> tuple[int, int]:
     baseline = torch.cuda.memory_allocated()
     max_workspace = 0
     max_non_torch = 0
-    with runner.attn_metadata_builder.temporary_profile_cache(pages):
+    with runner.attn_metadata_builder.temporary_profile_cache(pages) as seed_state:
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         fixed = torch.cuda.memory_allocated()
@@ -205,6 +205,8 @@ def profile_mixed_memory(runner) -> tuple[int, int]:
                             f"mixed profile needs {needed} pages, allocated {pages}"
                         )
                     runner.tokenID_processor.clean()
+                    if seed_state is not None:
+                        seed_state(batch)
                     torch.cuda.reset_peak_memory_stats()
                     runner.forward(batch)
                     torch.cuda.synchronize()

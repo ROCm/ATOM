@@ -2421,8 +2421,8 @@ class Config:
     # Floor for solved chunks. Every extra chunk re-pays the cached-prefix
     # rebuild, so the floor is what bounds that amplification.
     dynamic_chunking_min_chunk_size: int = 4096
-    # Mix prefill chunks and decode seqs into the same forward pass. DeepSeek-V4
-    # only (`_validate_mixed_prefill_decode` refuses the rest at launch). Off:
+    # Mix prefill chunks and decode seqs into the same forward pass on V4/V4.1
+    # (`_validate_mixed_prefill_decode` checks the combinations). Off:
     # the scheduler emits prefill-only or decode-only batches as before.
     enable_mixed_prefill_decode: bool = False
     port: int = 8006
@@ -3849,16 +3849,21 @@ class Config:
                 "TBO",
                 "mixed microbatch splitting is not enabled; disable both TBO modes",
             ),
-            # Only the V4 builder implements `prepare_mixed`. Compared by
-            # family, not `is_mla`: V4 is its own family despite its latent
-            # rank, and dense MLA (DeepSeek-V2/V3/R1, Kimi) is not supported.
+            # V4 splits the attention tail; CSA2 processes a ragged extend.
             (
-                family != Family.V4,
+                family not in (Family.V4, Family.CSA2),
                 f"the {family} attention family",
-                (
-                    "mixed prefill+decode batching is implemented for "
-                    "DeepSeek-V4 only"
-                ),
+                "mixed prefill+decode requires DeepSeek-V4 or DeepSeek-V4.1",
+            ),
+            (
+                family == Family.CSA2 and spec is not None,
+                "DeepSeek-V4.1 speculative decoding",
+                "CSA2 mixed extends commit every row; draft verification needs tentative state",
+            ),
+            (
+                family == Family.CSA2 and self.enable_decoder_swa_bounded_replay,
+                "DeepSeek-V4.1 decoder SWA bounded replay",
+                "use --no-decoder-swa-bounded-replay so decode rows keep their full window",
             ),
             # The same predicate `DeepseekV4Attention.forward` routes on: a
             # TR_HYBRID V4 layer takes its narrow split order on EVERY forward,
