@@ -1878,6 +1878,10 @@ def _check_uniform_decode(
 # 16K: 7.0 -> 11.8 us), which a long-context deployment takes as the price.
 SPLIT4_LONG_TOKENS = 128 * 1024
 SPLIT4_LONG_MIN_REQS = 16
+# aiter's fused four-GPU scorer + top-16 (no restore, no in-attention selection)
+# wins from 8 requests there: scorer + attention, 8 requests at 142K, 27.1 -> 24.6
+# us a layer (16: 44.4 -> 31.6).
+SPLIT4_TOPK_LONG_MIN_REQS = 8
 
 
 @functools.cache
@@ -2032,7 +2036,7 @@ def minimax_m3_index_split4_topk_decode(
             topk_idx,
             init_blocks=init_blocks,
             local_blocks=local_blocks,
-            min_reqs=SPLIT4_LONG_MIN_REQS if long_model else None,
+            min_reqs=SPLIT4_TOPK_LONG_MIN_REQS if long_model else None,
         )
     )
 
