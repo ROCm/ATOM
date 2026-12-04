@@ -458,7 +458,7 @@ def _redundant_layout_fused(
     )
 
 
-def _decode_capacity_layout(
+def _redundant_decode_layout(
     layer,
     *,
     world: int,
@@ -469,19 +469,13 @@ def _decode_capacity_layout(
     quant: str,
     swiglu_limit: float,
 ) -> bool:
-    """Whether the decode capacity may serve this layout: native EP8 with 48
-    routed experts a rank, or that layout widened by EPLB redundant slots
-    (384 + R physical experts) where AITER fuses it (ROCm/aiter#9148; an AITER
-    that does not answers False, which keeps the capacity off, as before).
-    Read from the layout alone, so every rank decides the same."""
-    if world != 8:
-        return False
-    if experts == world * 48:
-        return True
-    redundant = int(getattr(layer, "num_redundant_experts", 0) or 0)
+    """Whether the decode capacity may serve an EPLB layout with redundant
+    slots: native EP8 with 48 routed experts a rank widened by R slots
+    (384 + R physical experts), where AITER fuses it (an AITER that does not
+    answers False, which keeps the capacity off). Asked only for R > 0 and
+    read from the layout alone, so every rank decides the same."""
     return (
-        redundant > 0
-        and experts - redundant == world * 48
+        experts - layer.num_redundant_experts == world * 48
         and _redundant_layout_fused(
             world,
             model_dim,
@@ -723,15 +717,22 @@ def run_mega_moe(
         # token rows. Some still report request counts for prefill.
         and not is_plugin_mode()
         and mtpr > _MEGA_DECODE_MTPR
-        and _decode_capacity_layout(
-            layer,
-            world=world,
-            model_dim=model_dim,
-            inter_dim=inter_dim,
-            experts=experts,
-            topk=topk,
-            quant=quant,
-            swiglu_limit=swiglu_limit,
+        and world == 8
+        and (
+            experts == world * 48
+            or (
+                layer.num_redundant_experts > 0
+                and _redundant_decode_layout(
+                    layer,
+                    world=world,
+                    model_dim=model_dim,
+                    inter_dim=inter_dim,
+                    experts=experts,
+                    topk=topk,
+                    quant=quant,
+                    swiglu_limit=swiglu_limit,
+                )
+            )
         )
         # The small-input route of the configured capacity serves these steps
         # with the kernel the decode capacity's own small-input route would.

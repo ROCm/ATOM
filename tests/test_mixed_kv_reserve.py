@@ -210,8 +210,6 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
     def forward(batch):
         assert runner.gpu_forward_metrics is None
         assert max(page for table in batch.block_tables for page in table) < pool_pages
-        # synthetic requests: not EPLB load, not steps of its schedule
-        assert runner.eplb_excluded is True
         observed.append(memory["reserved"])
         pure_decode = not batch.has_prefill
         if pure_decode:
@@ -306,16 +304,9 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
         assert decode_contexts == ([8192, max_context] if dp_size > 1 else [])
     assert not pool_open
     assert runner.gpu_forward_metrics is original_metrics
-    assert runner.eplb_excluded is False
     assert observed
     assert verify._ell_pending == []
     assert verify.ell_by_req == {}
-
-
-def test_profile_marks_the_attribute_the_eplb_wrapper_reads():
-    with atom_under_stubs() as load:
-        eplb = load("atom.model_ops.eplb")
-    assert eplb.EPLB_EXCLUDED_ATTR == "eplb_excluded"
 
 
 @pytest.fixture(scope="module")

@@ -100,10 +100,7 @@ def config_refusal(atom_config) -> str | None:
         # steps it serves would commit empty load and the learned placement
         # would never see them
         (
-            not (
-                getattr(atom_config, "eplb_enable", False)
-                and envs.ATOM_EPLB_DECODE_STATS
-            ),
+            not (atom_config.eplb_enable and envs.ATOM_EPLB_DECODE_STATS),
             (
                 "EPLB decode statistics (ATOM_EPLB_DECODE_STATS: the mono MoE "
                 "records no expert load)"
