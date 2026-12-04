@@ -1340,15 +1340,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # keep that expert placement for the rest of the process. Rebalances the
     # balancedness gate skips do not count. 0 (default) = no limit.
     "ATOM_EPLB_MAX_REBALANCES": lambda: _int_env("ATOM_EPLB_MAX_REBALANCES", 0),
-    # Learn the EPLB placement from decode load too: every real forward that
-    # ran tokens commits its expert load, and the schedule advances once per
-    # forward in which the DP group ran real tokens. A P/D decode instance
-    # never prefills, so without this it never rebalances. Needs the DP group
-    # to be the EPLB migration group (DP attention + EP) and an all-to-all MoE
-    # backend (MoRI or RCCL; the DP gather path is refused at start-up).
-    # Not supported under simulated DP (dp_logical_size above the real DP size),
-    # which always takes the gather path whatever the backend. 0 (default) =
-    # prefill-only statistics.
+    # Learn the EPLB placement from decode load too: on every real forward in
+    # which the DP group ran tokens, every rank commits its expert load (an
+    # idle rank a zero pass) and the schedule advances once. A P/D decode
+    # instance never prefills, so without this it never rebalances. Needs the
+    # DP group to be the EPLB migration group (DP attention + EP; refused at
+    # EPLB init otherwise) and an all-to-all MoE backend (MoRI or RCCL; the DP
+    # gather path is refused at start-up). Not supported under simulated DP
+    # (dp_logical_size above the real DP size), which takes the gather path
+    # whatever the backend when there is more than one real DP rank.
+    # 0 (default) = prefill-only statistics.
     "ATOM_EPLB_DECODE_STATS": lambda: _flag_env("ATOM_EPLB_DECODE_STATS", "0"),
     # With ATOM_EPLB_DECODE_STATS: hold the schedule until the DP group has run
     # this many real scheduled tokens, then drop the load window and start.
