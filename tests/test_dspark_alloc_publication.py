@@ -194,6 +194,27 @@ def test_pages_are_staged_into_the_ring_slot_the_step_uploads(m):
     assert p.metadata_buffers["draft_alloc_pages"].np[:2].tolist() == [0, 0]
 
 
+def test_a_draft_window_ring_table_reaches_the_fused_kernel(m):
+    """A draft window kept as per-request state (`draft_window_state.py`): the
+    fused route reads the ring's device table, not the target's block table."""
+    runner, p, _, _ = _setup(m)
+    ring = torch.full((MAX_BS, 4), 7, dtype=torch.int32)
+    runner.forward_vars["draft_block_tables"] = ring
+    seen = []
+    p.model.build_block_metadata = lambda md, tables, *a, **kw: seen.append(tables)
+    md = SimpleNamespace()
+    p._build_paged_block_metadata(
+        SimpleNamespace(),
+        md,
+        torch.zeros(3, dtype=torch.int64),
+        scheduled_bs=3,
+        max_seqlen_k=1 + T,
+        stage=STAGE,
+    )
+    assert seen[0].data_ptr() == ring.data_ptr() and seen[0].shape == (3, 4)
+    assert md.block_tables.data_ptr() == ring.data_ptr()
+
+
 def test_an_unfused_drafter_stages_nothing(m):
     runner, p, group, _ = _setup(m)
     p._fused_meta = False
