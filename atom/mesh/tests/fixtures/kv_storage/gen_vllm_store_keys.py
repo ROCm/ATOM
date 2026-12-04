@@ -4,7 +4,7 @@
 """Writes vllm_store_keys.jsonl: the object keys vLLM's Mooncake Store connector gives the
 blocks of given prompts, and the hashes its KV events carry of them, by vLLM's own code.
 
-    python -I -B gen_vllm_store_keys.py <vllm source dir> vllm_store_keys.jsonl      (python with cbor2)
+    python -I -B gen_vllm_store_keys.py <vllm source dir> vllm_store_keys.jsonl      (python with cbor2 and numpy)
 
 <vllm source dir> is the `vllm` package directory of the engine's image (the fixture in the
 tree is of vllm/vllm-openai-rocm:deepseek-v41-flash-8a13616). The package is not imported,
@@ -312,6 +312,11 @@ cases.append(
         prompt(8192 + 64, 65_536),
     )
 )
+# the two sizes of a tuple no case above pickles: one item, a hash block of one token, and
+# four, a block's None with three lookahead tokens, the first past pickle's short tuples
+cases.append(case("sha256/default-seed/block-1", "sha256", None, 1, 1, 0, prompt(3)))
+name = "sha256/default-seed/block-16/lookahead-3"
+cases.append(case(name, "sha256", None, 16, 16, 3, prompt(2 * 16 + 3)))
 
 with open(out, "w") as f:  # one case a line
     f.writelines(json.dumps(c, separators=(",", ":")) + "\n" for c in cases)
