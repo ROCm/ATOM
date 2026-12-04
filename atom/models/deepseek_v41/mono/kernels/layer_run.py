@@ -127,8 +127,10 @@ K_WQKV_S = RUN_ARG_NAMES.index("k1_wqkv_s")
 # the launch's own arguments, not the table's
 _TAIL = ("scratch", "numa_word", "sym", "peers", "rank", "tl")
 
-# widths the run kernel is built for: past 10 rows the layer body spills
-RUN_MAX_TOKENS = 10
+# widths the run kernel is built for: up to two 6-row verify steps. Past 12
+# rows runnable() has no seam to take: slice_x8 is capped at 12 rows
+# (``attn_pre.SLICE_X8_MAX_TOKENS``; its wider builds spill)
+RUN_MAX_TOKENS = 12
 
 
 @dataclass(frozen=True)
