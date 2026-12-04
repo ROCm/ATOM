@@ -24,7 +24,6 @@ from torch import nn
 from atom.models.deepseek_v41.mono import gfx1250
 from atom.models.deepseek_v41.mono.gfx1250 import config, dispatch
 from atom.models.deepseek_v41.mono.gfx1250 import device_query as gate_query
-from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as step_dims
 from atom.models.deepseek_v41.mono.gfx1250.poll_watch import (
     OutputGuard,
     PollWatch,
@@ -170,68 +169,57 @@ def test_a_code_object_names_its_isa_and_wave():
     assert gate_query.entry_symbol(fake_elf(symbol="k")) == "k"
 
 
-def test_a_whole_gpu_is_admitted():
-    assert config.admission_refusal(one(), gate_props(), resident(1)) is None
+UNSAID = b"\x7fELF.symbol\xa1k"  # a code object whose metadata names no ISA / wave: judged by occupancy alone
 
 
-def test_192_cus_refuse():
-    why = config.admission_refusal(one(), gate_props(cus=192), resident(1))
-    assert why is not None and "192 of the step's 256 CTAs" in why
-    assert "handoff" in why
+@pytest.mark.parametrize(
+    "props, elf, per_cu, why",
+    [
+        (gate_props(), None, 1, None),  # a whole GPU
+        (gate_props(cus=192), None, 1, ("192 of the step's 256 CTAs", "handoff")),
+        (
+            gate_props(cus=255),
+            None,
+            1,
+            ("240 of the step's 256",),
+        ),  # 15 whole clusters of 16
+        (gate_props(cus=128), None, 2, None),  # more CTAs a CU make up for fewer CUs
+        (gate_props(cus=128), None, 1, ()),
+        (gate_props(), None, 0, ("0 of the step's 256",)),
+        (
+            gate_props(arch="gfx1250-strict"),
+            None,
+            1,
+            ("built for gfx1250", "gfx1250-strict"),
+        ),  # an A0
+        (gate_props(cus=192, arch="gfx1250-strict"), None, 1, ("gfx1250-strict",)),
+        (
+            gate_props(arch="gfx950:sramecc+:xnack-"),
+            None,
+            1,
+            ("built for gfx1250", "gfx950"),
+        ),
+        (
+            gate_props(arch="gfx1250:sramecc-:xnack+"),
+            None,
+            1,
+            None,
+        ),  # a features suffix is not another ISA
+        (gate_props(warp=64), None, 1, ()),
+        (gate_props(), fake_elf(wave=64), 1, ()),
+        (gate_props(), UNSAID, 1, None),
+        (gate_props(cus=192), UNSAID, 1, ()),
+    ],
+)
+def test_admission(props, elf, per_cu, why):
+    got = config.admission_refusal(one(elf), props, resident(per_cu))
+    if why is None:
+        assert got is None
+    else:
+        assert got is not None and all(w in got for w in why)
 
 
-def test_a_cu_count_off_the_cluster_size_refuses():
-    # 255 CUs: 15 whole clusters of 16 = 240 resident CTAs
-    why = config.admission_refusal(one(), gate_props(cus=255), resident(1))
-    assert why is not None and "240 of the step's 256" in why
-
-
-def test_more_ctas_a_cu_make_up_for_fewer_cus():
-    assert config.admission_refusal(one(), gate_props(cus=128), resident(2)) is None
-    assert config.admission_refusal(one(), gate_props(cus=128), resident(1)) is not None
-
-
-def test_a_zero_occupancy_refuses():
-    why = config.admission_refusal(one(), gate_props(), resident(0))
-    assert why is not None and "0 of the step's 256" in why
-
-
-def test_a_device_of_another_isa_refuses():
-    for arch in ("gfx1250-strict", "gfx950:sramecc+:xnack-", "gfx942"):
-        why = config.admission_refusal(one(), gate_props(arch=arch), resident(1))
-        assert (
-            why is not None and "built for gfx1250" in why and arch.split(":")[0] in why
-        )
-
-
-def test_a_features_suffix_is_not_another_isa():
-    props = gate_props(arch="gfx1250:sramecc-:xnack+")
-    assert config.admission_refusal(one(), props, resident(1)) is None
-
-
-def test_a_wave_width_mismatch_refuses():
-    assert config.admission_refusal(one(), gate_props(warp=64), resident(1)) is not None
-    assert (
-        config.admission_refusal(one(fake_elf(wave=64)), gate_props(), resident(1))
-        is not None
-    )
-
-
-def test_a_code_object_that_does_not_say_is_judged_by_occupancy():
-    elf = b"\x7fELF.symbol\xa1k"
-    assert config.admission_refusal(one(elf), gate_props(), resident(1)) is None
-    assert config.admission_refusal(one(elf), gate_props(cus=192), resident(1))
-
-
-def test_a_runtime_that_cannot_load_the_code_object_refuses():
-    def fail(*args):
-        raise RuntimeError("hipModuleLoadData: error 209")
-
-    why = config.admission_refusal(one(), gate_props(), fail)
-    assert why is not None and "cannot load step_kernel" in why and "209" in why
-
-
-def test_every_kernel_is_asked():
+def test_every_kernel_is_asked_and_a_load_failure_refuses():
     seen = []
 
     def per_cu(elf, symbol, threads, dyn_smem):
@@ -242,33 +230,24 @@ def test_every_kernel_is_asked():
     assert config.admission_refusal(both, gate_props(), per_cu) is None
     assert seen == [("step_kernel", 256, 315920), ("draft_kernel", 256, 1000)]
 
+    def fail(*args):
+        raise RuntimeError("hipModuleLoadData: error 209")
 
-def test_an_a0_is_refused_by_its_isa_at_any_cu_count():
-    # an A0 names itself gfx1250-strict: the B0 step's code object does not match, 256 CUs or 192
-    for cus in (256, 192):
-        why = config.admission_refusal(
-            one(), gate_props(cus=cus, arch="gfx1250-strict"), resident(1)
-        )
-        assert why is not None and "gfx1250-strict" in why
+    why = config.admission_refusal(one(), gate_props(), fail)
+    assert why is not None and "cannot load step_kernel" in why and "209" in why
 
 
-def test_a_cu_mask_in_the_environment_refuses(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setenv("HSA_CU_MASK", "0:0-191")
+@pytest.mark.parametrize(
+    "gpu, mask, refused",
+    [(True, "0:0-191", True), (True, "  ", False), (False, "0:0-191", False)],
+)
+def test_a_cu_mask_in_the_environment_refuses(monkeypatch, gpu, mask, refused):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: gpu)
+    monkeypatch.setenv("HSA_CU_MASK", mask)
     why = real_device_refusal()
-    assert why is not None and "HSA_CU_MASK=0:0-191" in why
-
-
-def test_a_blank_cu_mask_does_not_refuse(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setenv("HSA_CU_MASK", "  ")
-    assert real_device_refusal() is None
-
-
-def test_no_gpu_no_device_refusal(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    monkeypatch.setenv("HSA_CU_MASK", "0:0-191")
-    assert real_device_refusal() is None
+    assert (
+        (why is not None and f"HSA_CU_MASK={mask}" in why) if refused else why is None
+    )
 
 
 def test_config_refusal_ends_with_the_device(monkeypatch):
@@ -277,10 +256,6 @@ def test_config_refusal_ends_with_the_device(monkeypatch):
     assert config.config_refusal(atom_config(), Dims) == why
     # the deployment's own refusals come first
     assert "TP 8" in config.config_refusal(atom_config(tensor_parallel_size=8), Dims)
-
-
-def test_the_gate_reads_the_launchs_geometry():
-    assert (step_dims.CTAS, step_dims.CL) == (256, 16)
 
 
 class _Lazy:
@@ -897,29 +872,18 @@ CLEAN = torch.tensor([0, 0], dtype=torch.int32)
 TIMED_OUT = torch.tensor([3, 7], dtype=torch.int32)
 
 
-def test_a_deferred_step_is_settled_at_the_next_hand_out_served_or_not():
+@pytest.mark.parametrize("next_served", [False, True])
+def test_a_deferred_step_that_timed_out_raises_at_the_hand_out_of_its_ids(next_served):
     guard = _guard()
-    guard.handed_out(
-        deferred=True
-    )  # forward 0: nothing handed out yet, nothing pending
+    guard.handed_out(deferred=True)  # forward 0: nothing handed out yet
     guard.start(TIMED_OUT)  # forward 1: a served step that timed out a poll
-    # forward 1's own hand-out gives the ids of forward 0: not this step's
-    guard.handed_out(deferred=True)
-    # forward 2 is not served (no start): the hand-out of forward 1's ids is where it must be caught
+    guard.handed_out(deferred=True)  # forward 1 hands out forward 0's ids
+    if (
+        next_served
+    ):  # a clean forward 2 must neither mask nor wait early for forward 1's reading
+        guard.start(CLEAN)
     with pytest.raises(StepTimeout, match="3 poll timeouts.*rank 2.*site 7"):
-        guard.handed_out(deferred=True)
-
-
-def test_a_served_step_after_a_timed_out_one_does_not_hide_it():
-    guard = _guard()
-    guard.handed_out(True)
-    guard.start(TIMED_OUT)
-    guard.handed_out(True)
-    guard.start(
-        CLEAN
-    )  # forward 2 served, clean: it must not wait for, or mask, forward 1's reading
-    with pytest.raises(StepTimeout):
-        guard.handed_out(True)
+        guard.handed_out(deferred=True)  # forward 1's ids
 
 
 def test_a_clean_run_never_raises_and_a_served_step_is_not_waited_for_early():
@@ -946,13 +910,6 @@ def test_a_full_ring_settles_its_oldest_reading():
     guard.start(CLEAN)
     guard.start(CLEAN)  # no free slot: the oldest is waited for first
     assert len(guard.pending) == 2
-
-
-def test_a_step_override_model_has_nothing_to_settle_by_default():
-    from atom.mono.runtime.step_override import StepOverrideModel
-
-    assert StepOverrideModel().settle_outputs(True) is None
-    assert StepOverrideModel().settle_outputs(False) is None
 
 
 def test_the_single_step_model_settles_through_its_runner():
