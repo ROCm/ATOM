@@ -255,10 +255,14 @@ def _merge_partials(o, lse, o_strides, l_strides, idx, npart, dst, out, rep):
     at ``e * se + (h // rep) * skv + (h % rep) * sj`` in ``o`` (strides
     ``o_strides``) and in ``lse`` (``l_strides``), which covers the grouped
     decode layout and the flat training layout with one kernel.
+
+    Every row needs ``npart[r] >= 1`` with a finite lse in one of them, or the
+    weight sum is 0 and the row becomes NaN. The planners guarantee it: a row
+    has at least one key (``decode_split_plan`` and ``_static_lists`` refuse
+    an empty one), and a padded row merges one scratch entry.
     """
     global _merge_kernel
     if _merge_kernel is None:
-
         # The partials of a row are summed one by one in block order. The
         # unrolled CHUNK only lets the loads of CHUNK partials overlap. A
         # partial past npart reads lse -inf and o 0, so it adds exactly 0 to
@@ -741,6 +745,12 @@ def decode_split_plan(src, starts, lens, pool_rows, rep, device):
     """
     if max(lens, default=0) <= SPLIT_KEYS:
         return None
+    if min(lens) < 1:
+        # A row with no key would have no partial, and the merge divides by
+        # the sum of their weights.
+        raise ValueError(
+            f"decode_split_plan needs at least one key per row, got {lens}"
+        )
     gather, cu_q, cu_k, k_start, idx = [], [0], [0], [], []
     for row, start, length in zip(src, starts, lens):
         mine = []

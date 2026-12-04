@@ -29,7 +29,6 @@ import dataclasses
 import functools
 import os
 import threading
-import weakref
 
 import torch
 import triton
@@ -37,6 +36,7 @@ import triton.language as tl
 from torch import nn
 
 from atomrl.lumen.ops.gemm.fp8_dense import _store_tile
+from atomrl.lumen.ops.gemm.weight_generation import WeightGeneration
 from atomrl.moe.batch_invariant_experts import (
     _dense,
     _expanded_reduce,
@@ -272,17 +272,9 @@ def batch_invariant_fp8_experts_core(
     return _expanded_reduce(y, top_weights)
 
 
-_GEN = [0]
-_HOOK = [None]
-_OWNERS = weakref.WeakSet()
-
-
-def _bump_generation(*_args, **_kwargs) -> None:
-    """Free every cached FP8 expert weight after ``optimizer.step()``."""
-    _GEN[0] += 1
-    for owner in list(_OWNERS):
-        owner.__dict__.pop("_atomrl_fp8_w", None)
-    _OWNERS.clear()
+# Frees every cached FP8 expert weight after ``optimizer.step()``.
+_WEIGHTS = WeightGeneration("_atomrl_fp8_w")
+_OWNERS = _WEIGHTS.owners
 
 
 def _cached_weights(owner, gate_up, down):
@@ -290,20 +282,18 @@ def _cached_weights(owner, gate_up, down):
 
     ``ATOMRL_FP8_MOE_WEIGHT_CACHE=0`` requantizes on every forward.
     """
+    generation = _WEIGHTS.value
     entry = owner.__dict__.get("_atomrl_fp8_w")
-    if entry is not None and entry[0] == _GEN[0]:
+    if entry is not None and entry[0] == generation:
         return entry[1]
     with torch.no_grad():
         w13, s13 = quant_weight_atom(gate_up.detach())
         w2, s2 = quant_weight_atom(down.detach())
     weights = (w13, s13, w2, s2)
     if os.environ.get("ATOMRL_FP8_MOE_WEIGHT_CACHE", "1") == "1":
-        if _HOOK[0] is None:
-            from torch.optim.optimizer import register_optimizer_step_post_hook
-
-            _HOOK[0] = register_optimizer_step_post_hook(_bump_generation)
-        owner.__dict__["_atomrl_fp8_w"] = (_GEN[0], weights)
-        _OWNERS.add(owner)
+        _WEIGHTS.ensure_hook()
+        owner.__dict__["_atomrl_fp8_w"] = (generation, weights)
+        _WEIGHTS.track(owner)
     return weights
 
 

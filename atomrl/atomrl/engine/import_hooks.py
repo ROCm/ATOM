@@ -24,16 +24,18 @@ class _AfterImportFinder(importlib.abc.MetaPathFinder):
     def __init__(self, fullname, callback) -> None:
         self._fullname = fullname
         self._callback = callback
+        self._finding = False
 
     def find_spec(self, fullname, path, target=None):
-        if fullname != self._fullname:
+        if fullname != self._fullname or self._finding:
             return None
-        # Step aside while asking PathFinder, or this finder recurses into itself.
-        sys.meta_path.remove(self)
+        # A guard flag, not a temporary removal from sys.meta_path: another
+        # thread iterating the list during an import would skip a finder.
+        self._finding = True
         try:
             spec = importlib.machinery.PathFinder.find_spec(fullname, path)
         finally:
-            sys.meta_path.insert(0, self)
+            self._finding = False
         if spec is None or spec.loader is None:
             return spec
         orig_exec = spec.loader.exec_module

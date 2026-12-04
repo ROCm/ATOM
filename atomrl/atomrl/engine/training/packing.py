@@ -433,6 +433,13 @@ class _RowwiseAttention(torch.autograd.Function):
     ``SPLIT_KEYS`` keys add the forward's split-KV merge to that difference.
     So the gradient is that of an equal function in exact arithmetic, not
     bit for bit the gradient of the values the forward returned.
+
+    Cost: the backward runs the ordinary varlen forward again to get the
+    softmax statistics, so one attention layer does about two forwards and one
+    backward. Measured on gfx950 (32 query heads, 8 KV heads, head dim 128,
+    forward plus backward against plain ``flash_attn_varlen_func``): 1.1x for
+    8 x 512 tokens, 1.7x for 4 x 4096, 1.9x for 2 x 8192. It applies only with
+    ``ATOMRL_CONSISTENT=1``.
     """
 
     @staticmethod
