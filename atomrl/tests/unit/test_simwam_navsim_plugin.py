@@ -4,7 +4,6 @@
 
 """CPU tests for how the SimWAM NAVSIM example reads its switches (options.py) and Lumen flags."""
 
-import importlib.util
 import logging
 import sys
 import types
@@ -34,14 +33,6 @@ ALL_LUMEN = [
     "sdpa_aiter_backward_deterministic",
     "aiter_layernorm",
 ]
-HF_PATCH = (
-    Path(__file__).resolve().parents[2]
-    / "atomrl"
-    / "lumen"
-    / "ops"
-    / "attention"
-    / "hf_patch.py"
-)
 
 
 @pytest.fixture(autouse=True)
@@ -118,30 +109,18 @@ def test_opt_config_and_env_are_read_once(monkeypatch):
     monkeypatch.setenv("SIMWAM_GRPO_PDM_WORKERS", "2")
     assert options.text("pdm_workers") == "2"
     assert not options.on("xattn_kv")
-    assert options.lumen_flags() == "hf_attn_patch,hf_attn_mask_fallback"
+    assert options.lumen_flags() == ["hf_attn_patch", "hf_attn_mask_fallback"]
 
 
-def test_lumen_linear_and_unknown_flags_are_ignored(caplog):
+def test_unsupported_unknown_and_no_flags_apply_nothing(caplog):
     model = torch.nn.Linear(4, 4)
     forward = model.forward
     with caplog.at_level(logging.WARNING, logger=plugin.__name__):
-        out = plugin.enable_lumen(model, "lumen_linear, nope")
-    assert out is model
+        assert plugin.enable_lumen(model, ["lumen_linear", "nope"]) is model
+    assert plugin.enable_lumen(model, []) is model
     assert model.forward == forward
     assert "lumen_linear is not supported" in caplog.text
     assert "Unknown LUMEN_PATCH flag 'nope'" in caplog.text
-
-
-def test_off_values_apply_nothing():
-    model = torch.nn.Linear(4, 4)
-    for spec in (
-        "",
-        "0",
-        "off",
-        "none, false",
-        "lumen_linear",
-    ):
-        assert plugin.enable_lumen(model, spec) is model
 
 
 def test_one_lumenconfig_for_all_flags(monkeypatch):
@@ -160,28 +139,10 @@ def test_one_lumenconfig_for_all_flags(monkeypatch):
     monkeypatch.setattr(options, "lumen_fields", lambda: fields)
     monkeypatch.setattr(config, "LumenConfig", FakeConfig)
     model = torch.nn.Linear(4, 4)
-    plugin.enable_lumen(model, "hf_attn_patch,aiter_conv:hf_attn_mask_fallback")
+    plugin.enable_lumen(model, ["hf_attn_patch", "aiter_conv", "hf_attn_mask_fallback"])
     assert seen == [
         {"hf_attn_patch": True, "aiter_conv": True, "hf_attn_mask_fallback": True}
     ]
-
-
-@pytest.fixture
-def lumen_attention_stub(monkeypatch):
-    """hf_patch.py on its own, under a stand-in ``atomrl.lumen.ops.attention`` (which needs AITER)."""
-    pkg = types.ModuleType("atomrl.lumen.ops.attention")
-    pkg.attention = lambda q, k, v, **kwargs: q
-    monkeypatch.setitem(sys.modules, "atomrl.lumen.ops.attention", pkg)
-    spec = importlib.util.spec_from_file_location(
-        "atomrl.lumen.ops.attention.hf_patch", HF_PATCH
-    )
-    hf_patch = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(hf_patch)
-    pkg.hf_patch = hf_patch
-    monkeypatch.setitem(sys.modules, "atomrl.lumen.ops.attention.hf_patch", hf_patch)
-    original = F.scaled_dot_product_attention
-    yield hf_patch
-    F.scaled_dot_product_attention = original
 
 
 def _fake_simwam(monkeypatch):
@@ -236,7 +197,8 @@ def _configure(monkeypatch, opt_config, lumen_patch):
     return F.scaled_dot_product_attention
 
 
-def test_sdpa_order_default(monkeypatch, lumen_attention_stub):
+def test_sdpa_order_default(monkeypatch, load_hf_patch):
+    load_hf_patch()
     sdpa = _configure(
         monkeypatch,
         options.DEFAULT_CONFIG,
@@ -250,7 +212,8 @@ def test_sdpa_order_default(monkeypatch, lumen_attention_stub):
     assert plugin._LEAN_ATTN["flag"] is not None
 
 
-def test_sdpa_order_bitexact(monkeypatch, lumen_attention_stub):
+def test_sdpa_order_bitexact(monkeypatch, load_hf_patch):
+    load_hf_patch()
     sdpa = _configure(monkeypatch, BITEXACT, "hf_attn_patch:hf_attn_mask_fallback")
     # lean -> _lumen_sdpa, no drop wrapper
     assert not getattr(sdpa, "_lumen_drop_masks", False)

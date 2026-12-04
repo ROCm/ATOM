@@ -12,7 +12,6 @@ CUDA graphs live in ``manual_dp.py`` and ``train_graphs.py``.
 from __future__ import annotations
 
 import logging
-import re
 
 from examples.SimWAM_NAVSIM import options
 from examples.SimWAM_NAVSIM.options import _OFF
@@ -21,15 +20,6 @@ logger = logging.getLogger(__name__)
 
 # counters of the verify modes, by patch
 _STATS = {}
-# values of the switches read inside other patches (set when those patches are installed)
-_RT = {}
-
-
-def _switch(key: str) -> bool:
-    """Record whether ``simwam.<key>`` is on in ``_RT`` and return it."""
-    on = options.on(key)
-    _RT[key] = on
-    return on
 
 
 def install_grpo_hook() -> None:
@@ -46,9 +36,9 @@ def install_grpo_hook() -> None:
 
     def configure_grpo(self, grpo_cfg):
         original(self, grpo_cfg)
-        spec = options.lumen_flags()
-        if spec:
-            enable_lumen(self, spec)
+        flags = options.lumen_flags()
+        if flags:
+            enable_lumen(self, flags)
 
     configure_grpo._lumen_hook = True
     ActionGRPOMixin.configure_grpo = configure_grpo
@@ -125,18 +115,13 @@ _LEAN_ATTN = {"on": False, "flag": None}
 
 
 def install_lean_lumen_attention() -> None:
-    """One capturable Triton launch for ``hf_attn_patch``'s masked no-grad attention.
+    """One capturable Triton launch for ``hf_attn_patch``'s masked no-grad attention (``lean_attn``).
 
-    ``hf_attn_patch`` copies unit scales from the host, which raises under CUDA graph capture and
-    silently falls back to torch SDPA. Inside ``action_velocity`` the masks are all True (checked
-    once per condition, outside capture), so its bias is all zeros: a resident zero bias broadcast
-    over the batch (stride 0) and resident scales give one launch for all samples. Other calls go
-    to ``hf_attn_patch`` and are never captured. ``lean_attn``; ``lean_attn_verify`` compares
-    every uncaptured call with ``hf_attn_patch``.
-
-    With ``sdpa_drop_true_masks`` those calls never reach it: the drop wrapper, outermost, sends
-    them to torch's SDPA without a mask. Only the CUDA graphs' mask flag is kept then, and no SDPA
-    wrapper is installed, so the order stays drop, then ``hf_attn_patch``.
+    ``hf_attn_patch`` copies unit scales from the host, which falls back to torch SDPA under capture.
+    Inside ``action_velocity`` the masks are all True (checked per condition, outside capture), so a
+    resident zero bias broadcast over the batch gives one launch for all samples; other calls go to
+    ``hf_attn_patch`` and are never captured. With ``sdpa_drop_true_masks`` those calls are dropped
+    before they reach it, so only the graphs' mask flag is kept and no wrapper is installed.
     """
     if not options.on("lean_attn"):
         return
@@ -319,13 +304,11 @@ def _prefill_masks_all_true(video_context_payload, video_attention_mask) -> bool
 
 
 def install_drop_true_masks() -> None:
-    """Declare the all-True masks to Lumen's ``sdpa_drop_true_masks``, which then calls SDPA without them.
+    """Declare the all-True masks to Lumen's ``sdpa_drop_true_masks`` (installed by ``enable_lumen``).
 
-    Here every mask of the action expert and the video prefill is all True (one-frame condition,
-    NAVSIM text mask set to ones). Checked once per condition and per prefill, outside any CUDA
-    graph; ``action_velocity`` and the prefill run inside ``hf_patch.sdpa_masks_all_true(flag)``.
-    ``enable_lumen`` installs the switch itself. ``lumen`` section: ``sdpa_drop_true_masks``,
-    ``sdpa_aiter_backward`` and its ``_deterministic``.
+    The action expert's and the video prefill's masks are all True here; they are checked once per
+    condition and per prefill, outside any CUDA graph, and the calls run inside
+    ``hf_patch.sdpa_masks_all_true(flag)``.
     """
     flags = options.load()["lumen"]
     if "sdpa_drop_true_masks" not in flags:
@@ -397,15 +380,55 @@ def install_drop_true_masks() -> None:
     MoT.prefill_video_cache = prefill_video_cache
 
 
-def install_action_velocity_graphs() -> None:
-    """Replay no-grad ``action_velocity`` from CUDA graphs.
+def _freqs_to(model, device) -> None:
+    """ActionDiT keeps its RoPE table as a plain CPU attribute and copies it to the device on every forward; a
+    pageable host copy cannot be captured, so the experts get a device copy before a capture.
+    """
+    import torch
 
-    The action expert runs on 8 tokens per sample and is launch-bound. Rollout denoising and the
-    old and reference log-probs call it under ``no_grad`` with fixed shapes: one graph per (expert,
-    shapes), inputs copied into static tensors, a condition's KV cache once per condition. With
-    ``kv_slot`` the per-layer ``cat`` of video and action K/V writes only the action rows of a
-    static buffer (bit-identical; the eval keeps the plain ``cat``). ``cuda_graph``;
-    ``cuda_graph_verify`` compares every replay with eager.
+    for expert in (model.action_expert, getattr(model, "ref_action_expert", None)):
+        freqs = getattr(expert, "freqs", None)
+        if torch.is_tensor(freqs) and freqs.device != device:
+            expert.freqs = freqs.to(device)
+
+
+def _capture_nograd(run):
+    """Run ``run`` twice on a side stream, then capture it into a CUDA graph; returns (graph, output)."""
+    import torch
+
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        for _ in range(2):
+            run()
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = run()
+    return graph, out
+
+
+def _graph_for(graphs, key, capture, what):
+    """``graphs[key]``, captured on first use; ``False`` (run eagerly) if the capture fails."""
+    g = graphs.get(key)
+    if g is None:
+        try:
+            g = capture()
+        except Exception as exc:  # noqa: BLE001 - any capture failure keeps eager
+            logger.warning(
+                "CUDA graph capture of %s failed (%s); using eager", what, exc
+            )
+            g = False
+        graphs[key] = g
+    return g
+
+
+def install_action_velocity_graphs() -> None:
+    """Replay no-grad ``action_velocity`` (rollout denoising, old and reference log-probs) from CUDA graphs.
+
+    The action expert is launch-bound on 8 tokens per sample. One graph per (expert, shapes); a
+    condition's KV cache is copied once per condition. ``kv_slot``: the per-layer ``cat`` of video
+    and action K/V writes only the action rows of a static buffer (the eval keeps the plain ``cat``).
     """
     if not options.on("cuda_graph"):
         return
@@ -416,7 +439,8 @@ def install_action_velocity_graphs() -> None:
         return
     eager = ActionGRPOMixin.action_velocity
     verify = options.on("cuda_graph_verify")
-    kv_slot = _switch("kv_slot")
+    kv_slot = options.on("kv_slot")
+    xattn_kv = options.on("xattn_kv")
     graphs = {}
     stats = {
         "replay": 0,
@@ -498,12 +522,7 @@ def install_action_velocity_graphs() -> None:
         xkv=None,
         slot=False,
     ):
-        # ActionDiT keeps its RoPE table as a plain CPU attribute and copies it to the
-        # device on every forward; a pageable host copy cannot be captured.
-        for expert in (self.action_expert, getattr(self, "ref_action_expert", None)):
-            freqs = getattr(expert, "freqs", None)
-            if torch.is_tensor(freqs) and freqs.device != latents.device:
-                expert.freqs = freqs.to(latents.device)
+        _freqs_to(self, latents.device)
         # Keep the caller's strides: rollout log-probs pass ``chain[:, k]`` slices, and a
         # contiguous copy takes a different GEMM path that differs in the last bf16 bit.
         s_lat = torch.empty_strided(
@@ -525,15 +544,9 @@ def install_action_velocity_graphs() -> None:
                 for i, b in enumerate(expert.blocks)
             }
         try:
-            side = torch.cuda.Stream()
-            side.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(side):
-                for _ in range(2):
-                    eager(self, s_lat, s_t, s_cond, use_ref=use_ref)
-            torch.cuda.current_stream().wait_stream(side)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                out = eager(self, s_lat, s_t, s_cond, use_ref=use_ref)
+            graph, out = _capture_nograd(
+                lambda: eager(self, s_lat, s_t, s_cond, use_ref=use_ref)
+            )
         finally:
             torch.cat = torch_cat
             slots.clear()
@@ -556,7 +569,7 @@ def install_action_velocity_graphs() -> None:
         # deduplicate them inside the graph (install_cross_attn_kv)
         xkv = (
             _xattn_precompute(self, cond, use_ref, xshared)
-            if _RT.get("xattn_kv") and _XKV["reps"] <= 1 and not _XKV.get("no_pre")
+            if xattn_kv and _XKV["reps"] <= 1 and not _XKV.get("no_pre")
             else None
         )
         # the lean attention path bakes "masks are all True" into the graph
@@ -578,30 +591,25 @@ def install_action_velocity_graphs() -> None:
             _XKV["reps"],
             slot,
         )
-        g = graphs.get(key)
-        if g is None and lean is False:
+        if lean is False:
             # hf_attn_patch falls back to torch SDPA when a host copy fails under capture, so a
             # masked call outside the lean path would be recorded with a different kernel
-            g = graphs[key] = False
-        if g is None:
-            try:
-                g = capture(
-                    self,
-                    latents_action,
-                    timestep_action,
-                    cond,
-                    use_ref,
-                    tensors,
-                    xkv,
-                    slot,
-                )
-            except Exception as exc:  # noqa: BLE001 - any capture failure keeps eager
-                logger.warning(
-                    "CUDA graph capture of action_velocity failed (%s); using eager",
-                    exc,
-                )
-                g = False
-            graphs[key] = g
+            graphs.setdefault(key, False)
+        g = _graph_for(
+            graphs,
+            key,
+            lambda: capture(
+                self,
+                latents_action,
+                timestep_action,
+                cond,
+                use_ref,
+                tensors,
+                xkv,
+                slot,
+            ),
+            "action_velocity",
+        )
         if g is False:
             stats["eager"] += 1
             return eager(self, latents_action, timestep_action, cond, use_ref=use_ref)
@@ -667,7 +675,7 @@ def install_prefill_graph() -> None:
     launch-bound. One graph per input signature (shapes, strides, dtypes, whether the masks are
     all True); grad-enabled calls, non-GPU inputs and failed captures run eagerly. ``prefill_graph``.
     """
-    if not _switch("prefill_graph"):
+    if not options.on("prefill_graph"):
         return
     import torch
     from simwam.models.wan22.mot import MoT
@@ -696,16 +704,10 @@ def install_prefill_graph() -> None:
                 x = s
             static_leaves.append(x)
         args = tree_unflatten(static_leaves, spec)
-        side = torch.cuda.Stream()
-        side.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(side):
-            for _ in range(2):
-                eager(self, *args)
-        torch.cuda.current_stream().wait_stream(side)
-        graph = torch.cuda.CUDAGraph()
+        # read by install_drop_true_masks while capturing; the eager warm-up calls check the masks themselves
         _DROP["prefill_flag"] = flag
-        with torch.cuda.graph(graph):
-            out = eager(self, *args)
+        graph, out = _capture_nograd(lambda: eager(self, *args))
+        stats["captured"] += 1
         return {"graph": graph, "static": static, "out": out}
 
     def prefill_video_cache(
@@ -747,18 +749,9 @@ def install_prefill_graph() -> None:
                 for x in leaves
             ),
         )
-        g = graphs.get(key)
-        if g is None:
-            try:
-                g = capture(self, leaves, spec, flag)
-                stats["captured"] += 1
-            except Exception as exc:  # noqa: BLE001 - any capture failure keeps eager
-                logger.warning(
-                    "CUDA graph capture of the video prefill failed (%s); using eager",
-                    exc,
-                )
-                g = False
-            graphs[key] = g
+        g = _graph_for(
+            graphs, key, lambda: capture(self, leaves, spec, flag), "the video prefill"
+        )
         if g is False:
             stats["eager"] += 1
             return eager(self, *args)
@@ -821,7 +814,7 @@ def install_cross_attn_kv() -> None:
     graphs). A batched call's context is ``W`` copies, so K/V come from the first copy. Not
     bit-identical (projections on fewer rows). ``xattn_kv``.
     """
-    if not _switch("xattn_kv"):
+    if not options.on("xattn_kv"):
         return
     import torch
     from simwam.models.wan22 import wan_video_dit as wvd
@@ -833,7 +826,7 @@ def install_cross_attn_kv() -> None:
     # xattn_grouped: a batched no-grad call attends each of the W step groups to the one copy of the context
     # K/V instead of W repeats (same keys and values per query row, so bit-identical). Not for grad-enabled
     # calls: W attention backwards cost about what the forward saves.
-    _switch("xattn_grouped")
+    grouped = options.on("xattn_grouped")
 
     def forward(self, x, ctx, ctx_mask=None):
         pre = _XKV["pre"].get(id(self))
@@ -844,7 +837,7 @@ def install_cross_attn_kv() -> None:
         elif (
             reps > 1
             and ctx.shape[0] % reps == 0
-            and _RT["xattn_grouped"]
+            and grouped
             and not torch.is_grad_enabled()
             and (ctx_mask is None or ctx_mask.shape[0] in (1, ctx.shape[0]))
         ):
@@ -965,11 +958,9 @@ def _chunk_active(x) -> bool:
 def _install_chunked_ops() -> None:
     """Run the GEMMs of a batched call once per original step.
 
-    While ``_CHUNK["sizes"]`` is set, every ``nn.Linear`` and LoRA matmul whose input has that total
-    batch runs per step and concatenates, so the GEMMs keep the unbatched shapes and kernels and
-    each LoRA weight gradient accumulates in the same order. ``_CHUNK["views"]`` maps
-    ``id(weight)`` to per-step inputs that replace the slices (the action encoder reads the
-    non-contiguous ``chain[:, k]``).
+    While ``_CHUNK["sizes"]`` is set, ``nn.Linear`` and LoRA matmuls over that total batch run per step,
+    so they keep the unbatched shapes, kernels and LoRA gradient order. ``_CHUNK["views"]`` maps
+    ``id(weight)`` to per-step inputs that replace the slices (the action encoder reads ``chain[:, k]``).
     """
     import torch
     from simwam.models.wan22.lora import LoRALinear
@@ -1013,12 +1004,9 @@ def _install_chunked_ops() -> None:
 def install_batched_logprobs() -> None:
     """Score all stochastic steps of a chain with one grad-enabled ``action_velocity`` call.
 
-    The steps are stacked along the batch, so the element-wise kernels launch once instead of
-    ``W`` times. GEMMs still run per step (``_install_chunked_ops``), which keeps it bit-identical.
-    Only the rigorous-SDE, unmerged path is batched. ``batched_logp``. Not bit-identical:
-    ``batched_gemm`` (one GEMM over all steps) and ``batched_logp_nograd`` (the rollout's no-grad
-    log-probs take the same path). ``shared_kv`` keeps the repeated condition in one set of
-    buffers per shape that the CUDA graphs read in place.
+    The steps are stacked along the batch; GEMMs still run per step (``_install_chunked_ops``), so it
+    is bit-identical. Only the rigorous-SDE, unmerged path. ``batched_gemm`` and
+    ``batched_logp_nograd`` (not bit-identical) and ``shared_kv``: see README.md.
     """
     if not options.on("batched_logp"):
         return
@@ -1033,8 +1021,9 @@ def install_batched_logprobs() -> None:
     _install_chunked_ops()
     one_gemm = options.on("batched_gemm")
     nograd = options.on("batched_logp_nograd")
-    share = _switch("shared_kv")
-    train_slot = share and _switch("kv_slot_train")
+    share = options.on("shared_kv")
+    train_slot = share and options.on("kv_slot_train")
+    xattn_kv = options.on("xattn_kv")
     shared, share_serial = {}, [0]
     stats = {
         "batched": 0,
@@ -1151,7 +1140,7 @@ def install_batched_logprobs() -> None:
         if not one_gemm:
             _CHUNK["sizes"] = [batch_size] * len(steps)
             _CHUNK["views"] = {id(expert.action_encoder.weight): x_views}
-        if _RT.get("xattn_kv"):
+        if xattn_kv:
             _XKV["reps"] = len(steps)
         try:
             v_all = self.action_velocity(
@@ -1439,7 +1428,7 @@ def install_fused_lora_add() -> None:
     With ``alpha / r = 2.0`` the scale is a power of two, so it rounds like SimWAM's multiply and
     add. Inside a batched call the LoRA matmuls still run per step. ``fused_lora``.
     """
-    if not _switch("fused_lora"):
+    if not options.on("fused_lora"):
         return
     import torch
     from simwam.models.wan22.lora import LoRALinear
@@ -1467,13 +1456,11 @@ def install_fused_lora_add() -> None:
 
 
 def install_overlap_reward_logprobs() -> None:
-    """Score PDM rewards in the worker pool while the rollout's log-probs run on the GPU.
+    """Score PDM rewards in the worker pool while the rollout's old and reference log-probs run.
 
-    The rewards are submitted right after sampling; the old log-probs and the first epoch's
-    reference log-probs (where ``install_ref_logprob_cache`` looks) run while the workers
-    simulate. Otherwise follows ``SimWAMGRPOTrainer._rollout``. Needs
-    ``install_parallel_pdm_reward``. ``overlap_reward``; with ``pdm_prefetch`` the next batch's
-    metric caches are loaded into the workers while the current batch trains.
+    Otherwise follows ``SimWAMGRPOTrainer._rollout``; the reference log-probs land where
+    ``install_ref_logprob_cache`` looks. Needs ``install_parallel_pdm_reward``. With ``pdm_prefetch``
+    the next batch's metric caches load into the workers while the current batch trains.
     """
     if not options.on("overlap_reward"):
         return
@@ -1492,7 +1479,7 @@ def install_overlap_reward_logprobs() -> None:
         return
     rollout_orig = SimWAMGRPOTrainer._rollout
     workers = int(options.text("pdm_workers") or 8)
-    prefetch = _switch("pdm_prefetch")
+    prefetch = options.on("pdm_prefetch")
     if prefetch:
         # Some metric caches take 0.3-0.6 s to load. The next batch is fetched one call early and its caches are
         # loaded into every worker while the current batch trains (see collect); the epoch / batch counters are
@@ -1669,16 +1656,14 @@ def install_overlap_reward_logprobs() -> None:
     )
 
 
-def enable_lumen(model, spec):
-    """Apply the Lumen flags (``,`` or ``:`` separated ``LumenConfig`` field names) with one ``LumenConfig``.
+def enable_lumen(model, flags):
+    """Turn on the ``LumenConfig`` switches named in ``flags`` with one ``LumenConfig``.
 
     ``LumenConfig.enable`` installs the SDPA routes in a fixed order: ``hf_attn_patch``, then the
     ``sdpa_drop_true_masks`` wrapper around it. ``install_lean_lumen_attention`` adds its wrapper
     later, and only when the drop wrapper is off.
     """
-    flags = [
-        k.strip() for k in re.split(r"[,:]", str(spec)) if k.strip().lower() not in _OFF
-    ]
+    flags = list(flags)
     if "lumen_linear" in flags:
         # LumenConfig binds its GEMM on each nn.Linear instance, which bypasses the per-step GEMM split of
         # install_batched_logprobs, and LoRA A/B have no route.
