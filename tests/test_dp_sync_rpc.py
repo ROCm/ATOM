@@ -216,7 +216,12 @@ def test_a_group_that_is_shutting_down_runs_nothing():
     rank.receive(("recapture", _args(1)))
     rank.engine._shutting_down = True
 
-    assert rank.engine._sync_dp_state(False, False, False) == (False, True, False, False)
+    assert rank.engine._sync_dp_state(False, False, False) == (
+        False,
+        True,
+        False,
+        False,
+    )
 
 
 # ── the group: same command, same round ────────────────────────────────────
