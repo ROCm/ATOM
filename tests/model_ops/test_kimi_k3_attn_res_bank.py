@@ -512,7 +512,6 @@ def _mono_methods(modules):
         "torch": torch,
         "nullcontext": nullcontext,
         "MonoUnsupported": RuntimeError,
-        "width_key": lambda *args: None,
         "kda_metadata": lambda ctx: None,
         "get_forward_context": lambda: None,
         "layer_block": layer_block,
@@ -533,7 +532,7 @@ def test_mono_fallback_reuses_forward_with_one_aux_tap(monkeypatch, modules):
     x = model.get_input_embeddings(ids)
     reference = _cat_reference(layers, x)
     runner = _mono_methods(modules)
-    runner.inner, runner.widths, runner.ix = model, {None: None}, None
+    runner.inner, runner.kernels, runner.ix = model, {(4, 1): None}, None
     runner.plans = [
         SimpleNamespace(layer_id=i, mono=False, ffn_only=False) for i in range(LAYERS)
     ]

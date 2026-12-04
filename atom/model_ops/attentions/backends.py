@@ -113,6 +113,10 @@ class AttentionBackend(ABC):
 class AttentionMetadataBuilder(ABC, Generic[T]):
     """Abstract class for attention metadata builders."""
 
+    # Whether the builder keeps state it read from the checkpoint itself: a
+    # write of other weights in place (a weight cache `load`) leaves it.
+    keeps_checkpoint_state = False
+
     @abstractmethod
     def __init__(self, block_size: int) -> None:
         """Create the builder, remember some configuration and parameters."""

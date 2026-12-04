@@ -1575,19 +1575,20 @@ def test_stateful_transfer_without_final_source_slot_fails_closed(caplog, invali
 
 
 @pytest.mark.parametrize("pp_rank", [0, 1])
-def test_only_a_pp_stage_past_0_drops_its_producer_entry_once_served(pp_rank):
+def test_only_a_pp_stage_past_0_frees_its_ready_event_once_served(pp_rank):
     captured = []
     conn = _make_transfer_connector({}, captured)
     conn.pp_size = 2
     conn.pp_rank = pp_rank
-    conn._completed_prefills["prefill-1"] = {"block_ids": [3], "slot_index": 7}
+    conn._kv_cache_ready_events["prefill-1"] = MagicMock()
 
     conn._execute_transfer(_stateful_write_request(src_block_ids=[3]))
 
     assert len(captured) == 1
-    # Stage 0 keeps its entry for the release, which only it receives.
-    assert ("prefill-1" in conn._completed_prefills) == (pp_rank == 0)
-    assert conn.done_sending == set()
+    assert captured[0][4]["slot_index"] == 7  # the consumer's src_slot_index
+    # Stage 0 keeps its event for the release, which only it receives.
+    assert ("prefill-1" in conn._kv_cache_ready_events) == (pp_rank == 0)
+    assert conn._completed_prefills == {} and conn.done_sending == set()
 
 
 @pytest.mark.parametrize(

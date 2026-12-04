@@ -283,7 +283,10 @@ def test_a_lossless_draft_gets_every_rows_filters_published(ks, ps):
     group = sampling_group(buffers)
     runner = SimpleNamespace(
         forward_vars=buffers,
-        drafter=SimpleNamespace(lossless=SimpleNamespace(stage=mock.Mock())),
+        drafter=SimpleNamespace(
+            lossless=SimpleNamespace(stage=mock.Mock()),
+            stage_sampling=lambda batch, bs, group: None,
+        ),
         _verifies_drafts=lambda batch, is_prefill: not is_prefill,
         _is_pure_middle_chunk=lambda batch: False,
     )
@@ -334,7 +337,10 @@ def test_the_draft_q_lookup_is_gated_like_its_consumer(temps, prefill, verifies)
     staged = mock.Mock()
     runner = SimpleNamespace(
         forward_vars=buffers,
-        drafter=SimpleNamespace(lossless=SimpleNamespace(stage=staged)),
+        drafter=SimpleNamespace(
+            lossless=SimpleNamespace(stage=staged),
+            stage_sampling=lambda batch, bs, group: None,
+        ),
         _verifies_drafts=lambda batch, is_prefill: not is_prefill,
         _is_pure_middle_chunk=lambda batch: False,
     )
