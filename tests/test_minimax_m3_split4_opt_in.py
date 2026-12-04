@@ -119,5 +119,5 @@ def test_fused_top16_passes_the_long_model_bound(plugin, monkeypatch):
     assert seen == {
         "init_blocks": 1,
         "local_blocks": 2,
-        "min_reqs": m.SPLIT4_LONG_MIN_REQS,
+        "min_reqs": m.SPLIT4_TOPK_LONG_MIN_REQS,
     }
