@@ -194,11 +194,12 @@ def _finite_float_env(name: str, default: float, *, allow_zero: bool) -> float:
     return value
 
 
-def _nonneg_int_env(name: str) -> int:
-    """Unset or empty reads as 0 (off); a set value must be an integer >= 0."""
+def _nonneg_int_env(name: str, default: int = 0) -> int:
+    """Unset or empty reads as ``default`` (0: off); a set value must be an
+    integer >= 0."""
     raw = os.getenv(name)
     if raw is None or raw == "":
-        return 0
+        return default
     try:
         value = int(raw)
     except ValueError as exc:
@@ -1553,14 +1554,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # at most _LEFT tokens to go, for at most _MAX_MS per hold. 0: off.
     # Reads max_tokens as the output length (fixed-length, ignore-EOS traffic);
     # a request that may stop on EOS is still held for as if it ran to it.
-    "ATOM_SCHED_FINISH_HOLD_LEFT": lambda: int(
-        os.getenv("ATOM_SCHED_FINISH_HOLD_LEFT", "0")
+    "ATOM_SCHED_FINISH_HOLD_LEFT": lambda: _nonneg_int_env(
+        "ATOM_SCHED_FINISH_HOLD_LEFT"
     ),
     "ATOM_SCHED_FINISH_HOLD_MAX_MS": lambda: _finite_float_env(
         "ATOM_SCHED_FINISH_HOLD_MAX_MS", 500.0, allow_zero=True
     ),
-    "ATOM_SCHED_FINISH_HOLD_MAX_TOKENS": lambda: int(
-        os.getenv("ATOM_SCHED_FINISH_HOLD_MAX_TOKENS", "400")
+    "ATOM_SCHED_FINISH_HOLD_MAX_TOKENS": lambda: _nonneg_int_env(
+        "ATOM_SCHED_FINISH_HOLD_MAX_TOKENS", 400
     ),
     # ITL-risk prefill hold (prefill_itl_risk.py). Hold
     # prefill while its stall would push a running request's ITL from at or

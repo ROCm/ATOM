@@ -465,3 +465,70 @@ def test_a_head_parked_for_remote_kv_is_not_probed(seq_factory):
         assert sched._capped_prefill_budget(512) == 16
     probe.assert_not_called()
     assert seq.replays_hit and seq.replay_kv_load
+
+
+def test_caps_and_holds_are_off_with_mixed_prefill_decode(caplog):
+    # A mixed step schedules decodes inside the prefill budget: a cap would
+    # leave tail decodes behind the prefill, and the holds would count every
+    # mixed step as a prefill stall.
+    import logging
+
+    env = {
+        "ATOM_SCHED_DECODE_PREFILL_CAP": "512",
+        "ATOM_SCHED_IDLE_PREFILL_CAP": "256",
+        "ATOM_SCHED_PREFILL_DUTY": "0.5",
+        "ATOM_SCHED_FINISH_HOLD_LEFT": "64",
+        "ATOM_SCHED_ITL_RISK_MS": "5",
+    }
+    cfg = MockConfig(
+        max_num_seqs=4,
+        max_num_batched_tokens=512,
+        max_model_len=4096,
+        num_kvcache_blocks=400,
+        enable_chunked_prefill=True,
+        enable_mixed_prefill_decode=True,
+    )
+    with mock.patch.dict("os.environ", env), caplog.at_level(logging.WARNING):
+        sched = Scheduler(cfg)
+    assert sched._decode_prefill_cap == 0 and sched._idle_prefill_cap == 0
+    assert sched._prefill_duty is None
+    assert sched._finish_hold is None and sched._itl_risk is None
+    assert "enable_mixed_prefill_decode" in caplog.text
+
+
+def test_floors_skip_a_head_phase2_walks_past(seq_factory):
+    # A head parked on a tier lookup is walked past by Phase 2; the atomic
+    # floor is sized for the waiter it would admit instead, so that one is not
+    # held back until the head's lookup resolves.
+    sched = _sched(ATOM_SCHED_IDLE_PREFILL_CAP=256)
+    parked = seq_factory(list(range(64)))
+    atomic = seq_factory(list(range(400)))
+    atomic.multimodal_data = {}  # no embedding spans: atomic
+    sched.add(parked)
+    sched.add(atomic)
+    with mock.patch.object(
+        sched, "_head_waits_on_tier_lookup", side_effect=lambda s: s is parked
+    ):
+        assert sched._first_admissible_waiter() is atomic
+        assert sched._capped_prefill_budget(512) == 400
+    # Without the parked head in front, the same waiter gets the same floor.
+    with mock.patch.object(sched, "_head_waits_on_tier_lookup", return_value=False):
+        assert sched._first_admissible_waiter() is parked
+        assert sched._capped_prefill_budget(512) == 256
+
+
+def test_finish_hold_knobs_read_through_the_validated_helper(monkeypatch):
+    import pytest
+
+    from atom.utils import envs
+
+    monkeypatch.setenv("ATOM_SCHED_FINISH_HOLD_LEFT", "")
+    monkeypatch.setenv("ATOM_SCHED_FINISH_HOLD_MAX_TOKENS", "")
+    assert envs.ATOM_SCHED_FINISH_HOLD_LEFT == 0
+    assert envs.ATOM_SCHED_FINISH_HOLD_MAX_TOKENS == 400
+    monkeypatch.setenv("ATOM_SCHED_FINISH_HOLD_MAX_TOKENS", "-1")
+    with pytest.raises(ValueError, match="ATOM_SCHED_FINISH_HOLD_MAX_TOKENS"):
+        _ = envs.ATOM_SCHED_FINISH_HOLD_MAX_TOKENS
+    monkeypatch.setenv("ATOM_SCHED_FINISH_HOLD_LEFT", "x")
+    with pytest.raises(ValueError, match="ATOM_SCHED_FINISH_HOLD_LEFT"):
+        _ = envs.ATOM_SCHED_FINISH_HOLD_LEFT

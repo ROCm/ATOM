@@ -990,6 +990,25 @@ class Scheduler:
             )
             self._prefill_duty = None
             self._itl_risk = None
+        if getattr(config, "enable_mixed_prefill_decode", False) and (
+            self._decode_prefill_cap
+            or self._idle_prefill_cap
+            or self._prefill_duty is not None
+            or self._finish_hold is not None
+            or self._itl_risk is not None
+        ):
+            # They assume a step is either prefill or decode. A mixed step
+            # (DeepSeek-V4) schedules decodes inside the prefill budget, so a
+            # cap would leave tail decodes waiting behind the prefill, and the
+            # holds would count every mixed step as a prefill stall.
+            logger.warning(
+                "ATOM_SCHED_DECODE_PREFILL_CAP / ATOM_SCHED_IDLE_PREFILL_CAP / "
+                "ATOM_SCHED_PREFILL_DUTY / ATOM_SCHED_FINISH_HOLD_LEFT / "
+                "ATOM_SCHED_ITL_RISK_MS ignored: mixed prefill+decode steps "
+                "(enable_mixed_prefill_decode) are on"
+            )
+            self._decode_prefill_cap = self._idle_prefill_cap = 0
+            self._prefill_duty = self._finish_hold = self._itl_risk = None
         # DP prefill cost balancing, on whenever DP attention runs more than
         # one rank: every rank estimates the cost of its chunk at the whole
         # batch budget; the ranks then aim at one cost target, a costlier rank
@@ -2746,6 +2765,24 @@ class Scheduler:
         self._rejected = []
         return out
 
+    def _first_admissible_waiter(self) -> Sequence | None:
+        """The first waiter Phase 2 would try to admit this tick, for the cap's
+        floors: Phase 2 walks past an aborted waiter, one whose early load is
+        in flight, one whose prefix is still being copied in, and one parked on
+        a tier lookup (`prefix_waiters`), so a floor sized for those would hold
+        back the request behind them until they resolve."""
+        for seq in self.waiting:
+            if seq.status == SequenceStatus.ABORTED:
+                continue
+            if seq.id in self._early_load.entries and self._still_loading(seq):
+                continue
+            if self.block_manager.shared_prefix_pending(seq):
+                continue
+            if self._head_waits_on_tier_lookup(seq):
+                continue
+            return seq
+        return None
+
     def _capped_prefill_budget(self, full: int) -> int:
         """This tick's prefill token budget under ATOM_SCHED_DECODE_PREFILL_CAP /
         ATOM_SCHED_IDLE_PREFILL_CAP, or 0 when no cap applies (the default:
@@ -2760,7 +2797,7 @@ class Scheduler:
             return 0
         bm = self.block_manager
         hbs = bm.hash_block_size
-        head = self.waiting[0] if self.waiting else None
+        head = self._first_admissible_waiter()
         if head is not None and self._requires_atomic_prefill(head):
             # An atomic prompt cannot be split: a cap below its size would
             # requeue it on every tick (a head-of-line stall), so the budget
