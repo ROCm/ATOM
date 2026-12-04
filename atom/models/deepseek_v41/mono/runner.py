@@ -184,6 +184,9 @@ class V41MonoDecodeRunner:
     # a sharded step's Engram gate in one launch (``engram_launch``); None:
     # the column gather and the original
     engram = None
+    # the Engram layers a host layer's launch projected this step
+    # (``_engram_host_args``; a forward's own set)
+    _engram_hosted = frozenset()
     # the draft's context KV write after the step in one launch
     # (``draft_ctx_launch``); None: the draft's ``write_context_kv``
     draft_ctx = None
@@ -850,6 +853,9 @@ class V41MonoDecodeRunner:
         rows_staged = metadata.engram_embeddings
         if getattr(rows_staged, "stage", None) is not None:
             rows_staged.join()
+        # the Engram layers whose projection a host layer's launch ran this
+        # step (``_engram_host_args``)
+        self._engram_hosted = set()
         write_step_meta(
             step,
             cache.geometry,
@@ -972,16 +978,38 @@ class V41MonoDecodeRunner:
             launcher, rows, spec, cache, step, rope, self.normed
         )
 
+    def _engram_host_args(self, layer_id, build) -> dict:
+        """Host layer kernel ``build``'s compressor-slot arguments for the
+        Engram projection layer ``layer_id`` hosts this step (layer 0 the
+        first Engram layer's, an Engram layer the next one's:
+        ``StepPlan.engram_hosts``), that layer then in ``_engram_hosted``
+        (its launch the gate alone); {} where it hosts none."""
+        if self.engram is None or kl.engram_host_build(build) is None:
+            return {}
+        ids = sorted(self.engram.blocks)
+        target = {h: t for h, t in zip((0, *ids), ids) if h < t}.get(layer_id)
+        if target is None:
+            return {}
+        metadata = get_forward_context().attn_metadata
+        got = self.engram.host_args(target, metadata, build.pre.tokens)
+        if got is None:
+            return {}
+        self._engram_hosted.add(target)
+        return got
+
     def _engram(self, launchers, rows, spec, block, state, metadata, sharded):
         """An Engram layer's gated residual (settled, owing nothing): one launch
         (``engram_launch``) of the step's build where it serves
-        (``StepPlan.engram_key``), on this rank's own rows of a token-parallel
-        step; else the original on every column (gathered first where
-        sharded)."""
-        launcher = optional_launcher(launchers, self.plan.engram_key(rows))
+        (``StepPlan.engram_key``; the gate alone, ``engram_gate_key``, where a
+        host layer projected it, ``_engram_host_args``), on this rank's own
+        rows of a token-parallel step; else the original on every column
+        (gathered first where sharded)."""
+        hosted = spec.layer_id in self._engram_hosted
+        key = (self.plan.engram_gate_key if hosted else self.plan.engram_key)(rows)
+        launcher = optional_launcher(launchers, key)
         if launcher is not None and self.engram.launch(
             launcher, spec.layer_id, state, metadata,
-            self.peers.kernel_args(), t0=self._own_rows(rows)[0],
+            self.peers.kernel_args(), t0=self._own_rows(rows)[0], hosted=hosted,
         ):  # fmt: skip
             return SinglePassHCState(self.engram.gated(rows), state.pre_mix)
         if sharded:
@@ -1229,6 +1257,8 @@ class V41MonoDecodeRunner:
             cargs = self.compressor.layer_args(key.tokens, spec, cache, step, rope)
             if cargs is None:
                 return None
+        elif build.engram_host:
+            cargs.update(self._engram_host_args(layer_id, build))
         own, residual, gates = self._front_args(
             layer_id, key, weights, state, cache, step, rope
         )
