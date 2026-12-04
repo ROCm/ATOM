@@ -193,6 +193,11 @@ def test_what_decides_fused_moe_communication_is_in_the_key(tmp_path, monkeypatc
         "ATOM_MORI_FP4_DISPATCH",
         "ATOM_MORI_V2",
         "ATOM_USE_TRITON_MOE_A4W4",
+        # They pick MegaMoE's dispatch, which decides whether the shared
+        # expert is fused.
+        "ATOM_MEGA_STAGE1_FUSED",
+        "ATOM_MEGA_STAGE2_FUSED",
+        "MEGA_DISPATCH_WIRE",
         # Whether loading realigns a fused norm's quantization.
         "ATOM_ENABLE_ALLREDUCE_RMSNORM_FUSION",
         "ATOM_LLAMA_ENABLE_AITER_TRITON_FUSED_RMSNORM_QUANT",
