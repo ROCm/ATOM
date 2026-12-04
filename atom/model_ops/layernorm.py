@@ -806,11 +806,15 @@ def fused_ar_gemma_per_token_supported() -> bool:
     return True
 
 
+@functools.lru_cache(maxsize=1)
 def _gemma_rmsnorm_hip_supported() -> bool:
     """Whether aiter's HIP fused_qk_rmsnorm_group_quant supports the active GPU.
 
     That HIP kernel emits CDNA-only ``v_pk_mul_f32`` instructions, which fail
     hipcc JIT compilation on RDNA wave32 GPUs (``gfx11*`` / ``gfx120*``).
+    Evaluated lazily on first call and cached as a plain bool so importing this
+    module in a CPU parent process before GPU/HIP init does not permanently
+    latch the Triton fallback on CDNA workers, while remaining TorchDynamo-safe.
     Defaults to ``False`` (safe Triton fallback) when the GPU arch cannot be
     determined, matching the defensive pattern of ``_runs_on_gfx950``.
     """
@@ -818,7 +822,7 @@ def _gemma_rmsnorm_hip_supported() -> bool:
         from aiter.jit.utils.chip_info import get_gfx_runtime
 
         arch = get_gfx_runtime()
-        if not arch:
+        if not isinstance(arch, str) or not arch:
             return False
         return not arch.startswith(("gfx11", "gfx120"))
     except Exception:  # noqa: BLE001
@@ -831,11 +835,6 @@ def _gemma_rmsnorm_hip_supported() -> bool:
 # (e.g. M=1024, N=4096: 23.04 us vs 29.34 us; N=1024: 26.07 us vs 38.62 us)
 # while staying within <=0.7 us of optimal on decode shapes (M=1..128).
 _GEMMA_RMSNORM_TRITON_NUM_WARPS: int = 8
-
-
-# Evaluated once at import time as a plain bool so TorchDynamo traces without
-# graph breaks while preserving the CDNA fast path unchanged.
-_GEMMA_RMSNORM_USE_TRITON: bool = not _gemma_rmsnorm_hip_supported()
 
 
 @triton.jit
@@ -889,7 +888,7 @@ def _triton_gemma_rmsnorm_fake(
     weight: torch.Tensor,
     eps: float,
 ) -> torch.Tensor:
-    return torch.empty_like(x_2d)
+    return torch.empty(x_2d.shape, dtype=x_2d.dtype, device=x_2d.device)
 
 
 @torch_compile_guard(gen_fake=_triton_gemma_rmsnorm_fake)
@@ -898,8 +897,13 @@ def _triton_gemma_rmsnorm_nores(
     weight: torch.Tensor,
     eps: float,
 ) -> torch.Tensor:
+    # Kernel assumes unit inner stride (stride(-1) == 1).
+    x_2d = x_2d.contiguous()
+    weight = weight.contiguous()
     M, N = x_2d.shape
     out = torch.empty_like(x_2d)
+    if M == 0:
+        return out
     BLOCK_N = triton.next_power_of_2(N)
     _gemma_rmsnorm_triton_kernel[(M,)](
         x_2d,
@@ -926,7 +930,10 @@ def _triton_gemma_rmsnorm_res_fake(
     residual_2d: torch.Tensor,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return torch.empty_like(x_2d), torch.empty_like(x_2d)
+    return (
+        torch.empty(x_2d.shape, dtype=x_2d.dtype, device=x_2d.device),
+        torch.empty(x_2d.shape, dtype=x_2d.dtype, device=x_2d.device),
+    )
 
 
 @torch_compile_guard(gen_fake=_triton_gemma_rmsnorm_res_fake)
@@ -936,9 +943,15 @@ def _triton_gemma_rmsnorm_res(
     residual_2d: torch.Tensor,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    # Kernel assumes unit inner stride (stride(-1) == 1).
+    x_2d = x_2d.contiguous()
+    residual_2d = residual_2d.contiguous()
+    weight = weight.contiguous()
     M, N = x_2d.shape
     out = torch.empty_like(x_2d)
     res_out = torch.empty_like(x_2d)
+    if M == 0:
+        return out, res_out
     BLOCK_N = triton.next_power_of_2(N)
     _gemma_rmsnorm_triton_kernel[(M,)](
         x_2d,
@@ -1051,17 +1064,6 @@ class GemmaRMSNorm(nn.Module):
         x: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        if _GEMMA_RMSNORM_USE_TRITON:
-            ori_shape = x.shape
-            x_2d = x.reshape(-1, ori_shape[-1])
-            if residual is not None:
-                residual_2d = residual.reshape(-1, ori_shape[-1])
-                out, res_out = _triton_gemma_rmsnorm_res(
-                    x_2d, self.weight, residual_2d, self.variance_epsilon
-                )
-                return out.view(ori_shape), res_out.view(ori_shape)
-            out = _triton_gemma_rmsnorm_nores(x_2d, self.weight, self.variance_epsilon)
-            return out.view(ori_shape)
         return gemma_rms_norm(x, residual, self.weight.data, self.variance_epsilon)
 
     def _forward_fused_fp8(self, x, residual=None):
@@ -1072,12 +1074,6 @@ class GemmaRMSNorm(nn.Module):
             # per-token variant; this branch exists so layer 0 and any
             # all-reduce-free configuration return the same contract.
             return per_token_fp8_quant(self.forward_cuda(x, residual), self.write_bf16)
-        if _GEMMA_RMSNORM_USE_TRITON:
-            raise NotImplementedError(
-                "GemmaRMSNorm per-group fused FP8 quant requires aiter's HIP "
-                "fused_qk_rmsnorm_group_quant kernel (CDNA v_pk_mul_f32), "
-                "which is unsupported on RDNA (gfx11*/gfx120*) architectures."
-            )
         return rms_norm_per_group_fp8_quant(
             x,
             residual,
@@ -1093,6 +1089,8 @@ class GemmaRMSNorm(nn.Module):
         # Same return contracts as _forward_fused_fp8 / forward_cuda. The kernel
         # reads the raw weight and applies (1 + w) itself (gemma_norm), so an
         # in-place weight update (rollout sync) is seen on the next call.
+        # Note: TP>1 fused all-reduce GemmaRMSNorm uses CDNA HIP kernels and is
+        # not supported on RDNA (gfx11*/gfx120*).
         if self.use_fused_quant:
             # group_size stays at aiter's default 128 for per-token: its fast
             # one-kernel branch is keyed on `quant_type == "per_token" and
@@ -1148,11 +1146,20 @@ def gemma_rms_norm(
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Gemma RMSNorm, ``x * (1 + w)`` from the raw weight, after an optional
     residual add: ``out``, or ``(out, residual_out)``."""
+    ori_shape = x.shape
+    if not _gemma_rmsnorm_hip_supported():
+        x_2d = x.reshape(-1, ori_shape[-1])
+        if residual is not None:
+            residual_2d = residual.reshape(-1, ori_shape[-1])
+            out, res_out = _triton_gemma_rmsnorm_res(x_2d, weight, residual_2d, eps)
+            return out.view(ori_shape), res_out.view(ori_shape)
+        out = _triton_gemma_rmsnorm_nores(x_2d, weight, eps)
+        return out.view(ori_shape)
+
     # Use the aiter HIP fused_qk_rmsnorm_group_quant kernel in no-quant mode
     # (q_out_scale=None) to perform Gemma RMSNorm + optional residual add.
     # Same math as the Triton kernel: out = rmsnorm(x [+ residual]) * (1 + w),
     # but executed by the aiter kernel for higher achieved bandwidth.
-    ori_shape = x.shape
     x_2d = x.view(-1, ori_shape[-1])
 
     out = torch.empty_like(x_2d)
@@ -1227,6 +1234,13 @@ def rms_norm_per_group_fp8_quant(
     activation if ``emit_bf16``, else None; ``transpose_scale`` lays ``scale``
     out column-major."""
     from aiter.utility.dtypes import fp8
+
+    if gemma_norm and not _gemma_rmsnorm_hip_supported():
+        raise NotImplementedError(
+            "GemmaRMSNorm per-group fused FP8 quant requires aiter's HIP "
+            "fused_qk_rmsnorm_group_quant kernel (CDNA v_pk_mul_f32), "
+            "which is unsupported on RDNA (gfx11*/gfx120*) architectures."
+        )
 
     M = x.shape[0]
     N = x.shape[1]

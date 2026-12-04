@@ -3,9 +3,6 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Unit and GPU numerical tests for GemmaRMSNorm RDNA Triton fallback."""
 
-import sys
-import types
-
 import pytest
 import torch
 
@@ -36,8 +33,12 @@ def test_gemma_rmsnorm_hip_supported_four_arch_matrix(
 ):
     from aiter.jit.utils import chip_info
 
-    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: arch)
-    assert ln._gemma_rmsnorm_hip_supported() is expected_hip_supported
+    ln._gemma_rmsnorm_hip_supported.cache_clear()
+    try:
+        monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: arch)
+        assert ln._gemma_rmsnorm_hip_supported() is expected_hip_supported
+    finally:
+        ln._gemma_rmsnorm_hip_supported.cache_clear()
 
 
 def test_gemma_rmsnorm_hip_supported_defaults_to_triton_on_probe_error(monkeypatch):
@@ -46,12 +47,16 @@ def test_gemma_rmsnorm_hip_supported_defaults_to_triton_on_probe_error(monkeypat
     def _boom():
         raise OSError("rocminfo unavailable")
 
-    monkeypatch.setattr(chip_info, "get_gfx_runtime", _boom)
-    assert ln._gemma_rmsnorm_hip_supported() is False
+    ln._gemma_rmsnorm_hip_supported.cache_clear()
+    try:
+        monkeypatch.setattr(chip_info, "get_gfx_runtime", _boom)
+        assert ln._gemma_rmsnorm_hip_supported() is False
+    finally:
+        ln._gemma_rmsnorm_hip_supported.cache_clear()
 
 
-def test_gemma_rmsnorm_forward_cuda_routes_to_triton_on_rdna(monkeypatch):
-    monkeypatch.setattr(ln, "_GEMMA_RMSNORM_USE_TRITON", True)
+def test_gemma_rmsnorm_routes_to_triton_across_all_entry_points_on_rdna(monkeypatch):
+    monkeypatch.setattr(ln, "_gemma_rmsnorm_hip_supported", lambda: False)
     calls = []
 
     def fake_nores(x_2d, weight, eps):
@@ -69,6 +74,7 @@ def test_gemma_rmsnorm_forward_cuda_routes_to_triton_on_rdna(monkeypatch):
     x = torch.zeros((2, 4, 64), dtype=torch.bfloat16)
     r = torch.ones((2, 4, 64), dtype=torch.bfloat16)
 
+    # GemmaRMSNorm.forward_cuda
     out = norm.forward_cuda(x)
     assert out.shape == (2, 4, 64)
     assert calls[-1] == ("nores", (8, 64), 1e-6)
@@ -78,18 +84,25 @@ def test_gemma_rmsnorm_forward_cuda_routes_to_triton_on_rdna(monkeypatch):
     assert res_out.shape == (2, 4, 64)
     assert calls[-1] == ("res", (8, 64), (8, 64), 1e-6)
 
+    # Direct gemma_rms_norm() and add_rms_norm(..., gemma_norm=True)
+    out_direct = ln.gemma_rms_norm(x, None, norm.weight.data, 1e-6)
+    assert out_direct.shape == (2, 4, 64)
+    assert calls[-1] == ("nores", (8, 64), 1e-6)
+
+    out_add, res_add = ln.add_rms_norm(x, r, norm.weight.data, 1e-6, gemma_norm=True)
+    assert out_add.shape == (2, 4, 64)
+    assert res_add.shape == (2, 4, 64)
+    assert calls[-1] == ("res", (8, 64), (8, 64), 1e-6)
+
 
 def test_gemma_rmsnorm_forward_cuda_preserves_cdna_hip_path(monkeypatch):
-    monkeypatch.setattr(ln, "_GEMMA_RMSNORM_USE_TRITON", False)
+    monkeypatch.setattr(ln, "_gemma_rmsnorm_hip_supported", lambda: True)
     seen = []
-
-    fake_mod = types.ModuleType("aiter.ops.fused_qk_rmsnorm_group_quant")
 
     def fake_hip(**kwargs):
         seen.append(kwargs)
 
-    fake_mod.fused_qk_rmsnorm_group_quant = fake_hip
-    monkeypatch.setitem(sys.modules, "aiter.ops.fused_qk_rmsnorm_group_quant", fake_mod)
+    monkeypatch.setattr(ln, "fused_qk_rmsnorm_group_quant", fake_hip)
 
     norm = ln.GemmaRMSNorm(64, eps=1e-6)
     x = torch.zeros((4, 64), dtype=torch.bfloat16)
@@ -101,13 +114,24 @@ def test_gemma_rmsnorm_forward_cuda_preserves_cdna_hip_path(monkeypatch):
 
 
 def test_gemma_rmsnorm_per_group_fp8_fails_fast_on_rdna(monkeypatch):
-    monkeypatch.setattr(ln, "_GEMMA_RMSNORM_USE_TRITON", True)
+    monkeypatch.setattr(ln, "_gemma_rmsnorm_hip_supported", lambda: False)
     norm = ln.GemmaRMSNorm(128, eps=1e-6)
     norm.use_fused_quant = True
     norm.per_token_quant = False
     x = torch.zeros((4, 128), dtype=torch.bfloat16)
     with pytest.raises(NotImplementedError, match="v_pk_mul_f32"):
         norm._forward_fused_fp8(x)
+    with pytest.raises(NotImplementedError, match="v_pk_mul_f32"):
+        ln.rms_norm_per_group_fp8_quant(
+            x,
+            None,
+            norm.weight,
+            1e-6,
+            group_size=128,
+            transpose_scale=False,
+            emit_bf16=False,
+            gemma_norm=True,
+        )
 
 
 @pytest.mark.parametrize("shape", [(16, 256), (16, 4096), (2, 8, 256), (2, 8, 4096)])
@@ -117,7 +141,7 @@ def test_gemma_rmsnorm_triton_kernel_matches_forward_static(
     monkeypatch, shape, with_residual, dtype
 ):
     """Run the real Triton kernel on GPU against GemmaRMSNorm.forward_static."""
-    monkeypatch.setattr(ln, "_GEMMA_RMSNORM_USE_TRITON", True)
+    monkeypatch.setattr(ln, "_gemma_rmsnorm_hip_supported", lambda: False)
     hidden = shape[-1]
     torch.manual_seed(0)
     norm = ln.GemmaRMSNorm(hidden, eps=1e-6).to(device="cuda", dtype=dtype)
@@ -141,6 +165,50 @@ def test_gemma_rmsnorm_triton_kernel_matches_forward_static(
         torch.testing.assert_close(got, ref, atol=atol, rtol=rtol)
 
 
+@pytest.mark.parametrize("with_residual", [False, True])
+def test_gemma_rmsnorm_triton_non_contiguous_and_empty_batch(
+    monkeypatch, with_residual
+):
+    """Verify non-unit inner stride inputs and empty (M == 0) batches."""
+    monkeypatch.setattr(ln, "_gemma_rmsnorm_hip_supported", lambda: False)
+    torch.manual_seed(11)
+    norm = ln.GemmaRMSNorm(256, eps=1e-6).to(device="cuda", dtype=torch.bfloat16)
+    norm.weight.data.normal_(mean=0.0, std=0.2)
+
+    # Non-contiguous transpose where stride(-1) != 1
+    x_nc = torch.randn((256, 12), device="cuda", dtype=torch.bfloat16).transpose(0, 1)
+    assert x_nc.stride(-1) != 1
+    r_nc = (
+        torch.randn((256, 12), device="cuda", dtype=torch.bfloat16).transpose(0, 1)
+        if with_residual
+        else None
+    )
+    got = ln.gemma_rms_norm(x_nc, r_nc, norm.weight.data, norm.variance_epsilon)
+    ref = ln.GemmaRMSNorm.forward_static(
+        norm.weight.data, norm.variance_epsilon, x_nc, r_nc
+    )
+    if with_residual:
+        torch.testing.assert_close(got[1], ref[1], atol=2e-2, rtol=1e-2)
+        torch.testing.assert_close(got[0], ref[0], atol=2e-2, rtol=1e-2)
+    else:
+        torch.testing.assert_close(got, ref, atol=2e-2, rtol=1e-2)
+
+    # Empty batch (M == 0) early return
+    x_empty = torch.empty((0, 256), device="cuda", dtype=torch.bfloat16)
+    r_empty = (
+        torch.empty((0, 256), device="cuda", dtype=torch.bfloat16)
+        if with_residual
+        else None
+    )
+    got_empty = ln.gemma_rms_norm(
+        x_empty, r_empty, norm.weight.data, norm.variance_epsilon
+    )
+    if with_residual:
+        assert got_empty[0].shape == (0, 256) and got_empty[1].shape == (0, 256)
+    else:
+        assert got_empty.shape == (0, 256)
+
+
 @pytest.mark.parametrize("write_bf16", [False, True])
 @pytest.mark.parametrize("with_residual", [False, True])
 def test_gemma_rmsnorm_per_token_fp8_on_gpu(monkeypatch, write_bf16, with_residual):
@@ -148,7 +216,7 @@ def test_gemma_rmsnorm_per_token_fp8_on_gpu(monkeypatch, write_bf16, with_residu
     from aiter import QuantType, get_hip_quant
     from aiter.utility.dtypes import fp8 as aiter_fp8
 
-    monkeypatch.setattr(ln, "_GEMMA_RMSNORM_USE_TRITON", True)
+    monkeypatch.setattr(ln, "_gemma_rmsnorm_hip_supported", lambda: False)
     torch.manual_seed(7)
     norm = ln.GemmaRMSNorm(4096, eps=1e-6, write_bf16=write_bf16).to(
         device="cuda", dtype=torch.bfloat16
