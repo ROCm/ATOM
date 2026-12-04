@@ -8,7 +8,9 @@ injection GEMM and the injection combine: seven launches around two small
 replicated GEMMs. Here the combine of the previous sub-layer is deferred into
 the next hyper-connection and the work is regrouped as:
 
-* one or two tokens of a geometry `hc_row_chunks` covers, two launches:
+* up to the hyper-connection's row limit (`hyperconnection.HC_ROWS_MAX`, or its
+  `HC_ROWS_MAX_BY_ARCH_CUS` entry for BF16 non-quantized mixes) of a geometry
+  `hc_row_chunks` covers, two launches:
   `_hc_pre_kernel` combines, normalizes and multiplies by the concatenated
   `[down | inject]` weight, split-K over the four streams (each program
   normalizes only its own stream); `_hc_mix_kernel` sums the four partials,

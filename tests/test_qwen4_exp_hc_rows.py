@@ -48,9 +48,10 @@ def _same(a, b):
     assert torch.equal(a.view(torch.int16), b.view(torch.int16))
 
 
-# Chunks across `hc_rows` (<= 2 rows), both `hc_combine_norm` kernels (below
-# and above 256 rows) and the tiled `hc_gated_mean`.
-BOUNDS = [0, 2, 3, 200, 457, 1700, 3001]
+# Chunks cover `hc_rows` (<= 2 rows and the gated gfx942 BF16 M3 shape),
+# both `hc_combine_norm` kernels (below and above 256 rows), and the tiled
+# `hc_gated_mean`.
+BOUNDS = [0, 2, 3, 6, 200, 457, 1700, 3001]
 
 
 @pytest.mark.parametrize("combine", [False, True])
@@ -173,3 +174,60 @@ def test_hc_combine_norm_h_out_rows(m):
         ops.hc_combine_norm(
             h, weight, 1e-6, HC, block_out, raw, h_out=_nan(m, 2 * HC * HIDDEN)[:, ::2]
         )
+
+
+@pytest.mark.parametrize("combine", [False, True])
+@pytest.mark.parametrize("inject", [False, True])
+def test_m3_matches_gemm_path(monkeypatch, combine, inject):
+    """The automatic M3 route and FP8 fallback preserve the GEMM outputs."""
+    module = gpu_stack_import("atom.model_ops.qwen4_exp.hyperconnection")
+    if (module.get_gfx_runtime(), module.get_cu_num()) != ("gfx942", 80):
+        pytest.skip("M3 dispatch is restricted to the measured gfx942/80-CU cohort")
+    hc = _hc(monkeypatch, has_block_inject=inject)
+    streams = torch.randn(3, HC * HIDDEN, dtype=BF16, device="cuda")
+    pending = (
+        (
+            torch.randn(3, HIDDEN, dtype=BF16, device="cuda"),
+            torch.randn(3, HC, dtype=BF16, device="cuda"),
+        )
+        if combine
+        else None
+    )
+    original = streams.clone()
+    calls = []
+    rows_op, combine_op = module.hc_rows, module.hc_combine_norm
+
+    def observed_rows(*args, **kwargs):
+        calls.append("hc_rows")
+        return rows_op(*args, **kwargs)
+
+    def observed_combine(*args, **kwargs):
+        calls.append("hc_combine_norm")
+        return combine_op(*args, **kwargs)
+
+    monkeypatch.setattr(module, "hc_rows", observed_rows)
+    monkeypatch.setattr(module, "hc_combine_norm", observed_combine)
+    assert hc._hc_rows_max == 3
+    candidate = hc._mix_fused(streams, pending, None)
+    assert calls == ["hc_rows"]
+    # FP8 consumers must retain their allocating GEMM/quantization path.
+    quant_dtype = torch.float8_e4m3fnuz
+    quant_candidate = hc._mix_fused(streams, pending, quant_dtype)
+    assert calls == ["hc_rows", "hc_combine_norm"]
+    with monkeypatch.context() as patch:
+        patch.setattr(hc, "_hc_rows_max", module.HC_ROWS_MAX)
+        reference = hc._mix_fused(streams, pending, None)
+        quant_reference = hc._mix_fused(streams, pending, quant_dtype)
+    assert calls == ["hc_rows", "hc_combine_norm", "hc_combine_norm", "hc_combine_norm"]
+    torch.testing.assert_close(candidate[0], reference[0], atol=2e-2, rtol=2e-2)
+    _same(candidate[2][0], reference[2][0])
+    if inject:
+        torch.testing.assert_close(
+            candidate[2][1], reference[2][1], atol=2e-2, rtol=2e-2
+        )
+    else:
+        assert candidate[2][1] is reference[2][1] is None
+    assert candidate[1] is reference[1] is None
+    for actual, expected in zip(quant_candidate[1], quant_reference[1]):
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    _same(streams, original)

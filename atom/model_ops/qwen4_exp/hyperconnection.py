@@ -23,6 +23,7 @@ import functools
 import logging
 
 import torch
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.tuned_gemm import tgemm
 from torch import nn
 
@@ -44,9 +45,12 @@ from atom.model_ops.qwen4_exp.ops.hc_fused import (
 # always builds the `[down | inject]` weight and the decoder layer always defers the
 # combine into the next mix. `mix`/`combine` stay for the MTP drafter, which mixes and
 # combines in two separate calls.
-# Up to this many tokens the two fused kernels beat norm + GEMMs; each row
-# re-reads the (cache resident) weights, so the cost grows with the batch.
+# General small-row cutoff: each row re-reads the cache-resident weights.
+# BF16 graph replay of the served combine + inject chain crosses over
+# between rows 3 and 4 on the 80-CU gfx942 device. Resolve its limit at load;
+# other CU counts and architectures keep the general cutoff.
 HC_ROWS_MAX = 2
+HC_ROWS_MAX_BY_ARCH_CUS = {("gfx942", 80): 3}
 # Up to this many tokens `mix_fused_quant` emits the FP8 activation from the
 # gated-mean kernel itself (see `hc_gated_mean_quant`); above it the consumer
 # GEMM quantizes the BF16 output on its own.
@@ -174,6 +178,20 @@ class Qwen4ExpHyperConnection(nn.Module):
             self.block_inject_weight.weight.data = fused[rank:]
         self.fused_w_cat = fused
         self.fused_rank = rank
+        self._hc_rows_max = self.rows_max
+        if (
+            self.hidden_size == 2560
+            and self.hc_count == 4
+            and rank == 320
+            and fused.dtype == torch.bfloat16
+            and self.input_mix_weight_up.weight.dtype == torch.bfloat16
+            and self.input_mix_weight_up.weight.is_contiguous()
+            and self.hc_norm.weight.dtype == torch.bfloat16
+            and self.hc_norm.weight.is_contiguous()
+        ):
+            self._hc_rows_max = HC_ROWS_MAX_BY_ARCH_CUS.get(
+                (get_gfx_runtime(), get_cu_num()), HC_ROWS_MAX
+            )
 
     def mix_fused(
         self,
@@ -242,7 +260,9 @@ class Qwen4ExpHyperConnection(nn.Module):
         has_inject = self.block_inject_weight is not None
         w_up = self.input_mix_weight_up.weight
         eps = self.hc_norm.variance_epsilon
-        if hyper_input.shape[0] <= self.rows_max:
+        if hyper_input.shape[0] <= (
+            self._hc_rows_max if quant_dtype is None else self.rows_max
+        ):
             h, mixed, raw = hc_rows(
                 hyper_input,
                 self.hc_norm.weight,
