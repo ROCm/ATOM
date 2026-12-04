@@ -5,7 +5,7 @@
 //! hashed them otherwise is not asked the store for, as its engine asks the store for other
 //! keys than the rule's. Hashes that agree say nothing of the key prefix, nor of the
 //! engines' writes arriving: `/kv_storage/sources` asks the store for the first block of
-//! each of the latest chains the rule agreed with, while the store can be expected to
+//! each chain it keeps of those the rule agreed with, while the store can be expected to
 //! hold it.
 
 use std::{
@@ -513,7 +513,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_first_blocks_of_the_latest_chains_are_kept_to_ask_the_store_for() {
+    fn the_first_block_of_each_chain_kept_is_asked_of_the_store_while_it_may_hold_it() {
         let declared = rule(16, 16, 0);
         let checks = Checks::default();
         let prompt = |n: u32| -> Vec<u32> { (n..n + 32).collect() };
