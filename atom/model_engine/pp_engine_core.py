@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # Pipeline-parallel EngineCore: one per PP stage.
 # Head (stage 0) owns the Scheduler; downstream stages are stateless executors.
 # Hidden states move over NCCL (pp_comm.py) or HIP IPC (pp_ipc.py); batch
