@@ -35,7 +35,7 @@ print("PINS " + json.dumps(out))'
 RUN='a=/root/venv/atom-venv-${ARCH:-gfx1250}/bin/activate; [ -f "$a" ] && . "$a"; echo "PY $(command -v python3)"; python3 -c "$PY"'
 if docker inspect -f '{{.State.Running}}' "$T" 2> /dev/null | grep -q true; then
   raw=$(docker exec -w /tmp -e PY="$PY" -e ARCH="${ARCH:-}" "$T" bash -c "$RUN" 2> /dev/null)
-  IMG=$(docker inspect -f '{{.Config.Image}}' "$T")
+  IMG=$(docker inspect -f '{{.Image}}' "$T")  # its own image: a tag may have moved since
 elif docker container inspect "$T" > /dev/null 2>&1; then
   echo "container $T is not running"; exit 2
 else
