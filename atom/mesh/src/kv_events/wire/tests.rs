@@ -113,6 +113,31 @@ fn atom_samples_decode_as_specified() {
     }
 }
 
+/// Batches a native vLLM worker published (8d0f05a0c, MiniMax-M3.1, blocks of 128).
+const VLLM_SAMPLES: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/kv_events/vllm_samples.jsonl"
+));
+
+#[test]
+fn vllm_samples_decode() {
+    let rendered: Vec<String> = VLLM_SAMPLES
+        .lines()
+        .map(|line| serde_json::from_str::<Json>(line).unwrap())
+        .map(|sample| {
+            let batch = decode(&unhex(sample["payload"].as_str().unwrap()), 128).unwrap();
+            format!("{} | {}", sample["name"].as_str().unwrap(), render(&batch))
+        })
+        .collect();
+    assert_eq!(
+        rendered,
+        [
+            "stored_child | rank 0: stored 4 child",
+            "cleared_then_stored_root | rank 0: cleared; stored 26",
+        ]
+    );
+}
+
 /// A batch written as JSON, encoded as msgpack.
 pub(crate) fn encode(batch: &str) -> Vec<u8> {
     let mut payload = Vec::new();
@@ -138,6 +163,18 @@ fn only_the_device_tier_of_the_full_attention_group_is_followed() {
         (
             r#", "kv_cache_spec_kind": "sliding_window""#,
             "rank 0: drop group",
+        ),
+        (
+            r#", "kv_cache_spec_kind": "sliding_window_mla""#,
+            "rank 0: drop group",
+        ),
+        (
+            r#", "kv_cache_spec_kind": "mla_attention""#,
+            "rank 0: stored 1",
+        ),
+        (
+            r#", "kv_cache_spec_kind": "sink_full_attention""#,
+            "rank 0: stored 1",
         ),
         (r#", "lora_name": "adapter""#, "rank 0: drop namespace"),
         (

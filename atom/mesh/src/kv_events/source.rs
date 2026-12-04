@@ -1,4 +1,4 @@
-//! Where a worker's DP ranks publish KV events: ATOM serves them at
+//! Where a worker's DP ranks publish KV events: ATOM and vLLM serve them at
 //! `GET /kv_event_sources`, keyed by the global DP rank each publisher binds for.
 
 use std::{collections::BTreeMap, time::Duration};
@@ -6,7 +6,11 @@ use std::{collections::BTreeMap, time::Duration};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::kv_storage::OffloadReport;
+use crate::{
+    config::BackendType,
+    core::worker_manager::{get_text, label_value, samples},
+    kv_storage::OffloadReport,
+};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct KvEventSource {
@@ -14,7 +18,8 @@ pub struct KvEventSource {
     pub endpoint: String,
     #[serde(default)]
     pub topic: String,
-    /// Tokens per hashed block.
+    /// Tokens per hashed block; vLLM leaves it out, and its `/metrics` gives it.
+    #[serde(default)]
     pub block_size: u32,
     /// The ZMQ ROUTER endpoint that replays recent batches, if the engine keeps them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -52,6 +57,7 @@ pub async fn fetch(
     client: &reqwest::Client,
     base_url: &str,
     api_key: Option<&str>,
+    backend: BackendType,
 ) -> Result<BTreeMap<u32, KvEventSource>, String> {
     let url = format!("{}/kv_event_sources", base_url.trim_end_matches('/'));
     let mut request = client.get(&url).timeout(Duration::from_secs(5));
@@ -63,8 +69,39 @@ pub async fn fetch(
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(|e| format!("{url}: {e}"))?;
-    let sources = response.json().await.map_err(|e| format!("{url}: {e}"))?;
+    let mut sources: BTreeMap<String, KvEventSource> =
+        response.json().await.map_err(|e| format!("{url}: {e}"))?;
+    if backend == BackendType::Vllm && !sources.is_empty() {
+        let block_size = vllm_block_size(client, base_url, api_key).await?;
+        sources.values_mut().for_each(|s| s.block_size = block_size);
+    }
     parse(sources, base_url).map_err(|e| format!("{url}: {e}"))
+}
+
+/// The tokens per block the vLLM worker at `base_url` hashes, from its `/metrics`.
+async fn vllm_block_size(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Result<u32, String> {
+    let url = format!("{}/metrics", base_url.trim_end_matches('/'));
+    let metrics = get_text(client, &url, api_key)
+        .await
+        .ok_or_else(|| format!("{url}: unreadable"))?;
+    block_size_of(&metrics).ok_or_else(|| format!("{url}: no vllm:cache_config_info block size"))
+}
+
+/// The tokens per block of `vllm:cache_config_info`, at least 1: a `BlockStored` holds
+/// `effective_attention_block_size` tokens (`block_size` times the DCP world size), and
+/// `block_size` stands in only where that is `None`.
+fn block_size_of(metrics: &str) -> Option<u32> {
+    samples(metrics, "vllm:cache_config_info")
+        .find_map(|(labels, _)| {
+            let label = |name| label_value(labels, name).filter(|&v| v != "None");
+            let size = label("effective_attention_block_size").or_else(|| label("block_size"));
+            size?.parse().ok()
+        })
+        .filter(|&size| size > 0)
 }
 
 fn parse(
@@ -123,6 +160,109 @@ mod tests {
             assert_eq!(source.endpoint, want, "{endpoint}");
             assert_eq!(source.replay_endpoint.as_deref(), Some(want), "{endpoint}");
         }
+    }
+
+    #[test]
+    fn vllm_block_size_is_the_effective_attention_block_size() {
+        let info = |labels: &str| format!("vllm:cache_config_info{{{labels}}} 1.0");
+        for (labels, want) in [
+            // As vLLM 8d0f05a0c exports it, trimmed.
+            (
+                r#"_block_size_resolved="True",block_size="128",effective_attention_block_size="128",engine="0",hash_block_size="None",mamba_block_size="None",user_specified_block_size="True""#,
+                Some(128),
+            ),
+            // DCP: a stored block spans `block_size` tokens on each of the DCP ranks.
+            (
+                r#"block_size="64",effective_attention_block_size="256",engine="0""#,
+                Some(256),
+            ),
+            // Prometheus leaves label order free: look-alikes may come first.
+            (
+                r#"hash_block_size="16",mamba_block_size="32",max_effective_attention_block_size="8",effective_attention_block_size="512", block_size="128""#,
+                Some(512),
+            ),
+            (
+                r#"block_size="128",effective_attention_block_size="None""#,
+                Some(128),
+            ),
+            (r#"_block_size_resolved="True",block_size="128""#, Some(128)),
+            (
+                r#"max_effective_attention_block_size="8",block_size="128""#,
+                Some(128),
+            ),
+            (
+                r#"hash_block_size="16",mamba_block_size="32",user_specified_block_size="True""#,
+                None,
+            ),
+            (
+                r#"block_size="None",effective_attention_block_size="None""#,
+                None,
+            ),
+            (r#"block_size="0""#, None),
+        ] {
+            assert_eq!(block_size_of(&info(labels)), want, "{labels}");
+        }
+        let other = r#"vllm:cache_config_info_total{block_size="16"} 1.0"#;
+        assert_eq!(block_size_of(other), None);
+    }
+
+    /// A worker serving `sources` at `/kv_event_sources` and `metrics`, if any, at `/metrics`.
+    async fn serve(sources: serde_json::Value, metrics: Option<&'static str>) -> String {
+        use axum::routing::get;
+        let mut app = axum::Router::new().route(
+            "/kv_event_sources",
+            get(move || async move { axum::Json(sources) }),
+        );
+        if let Some(metrics) = metrics {
+            app = app.route("/metrics", get(move || async move { metrics }));
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        base_url
+    }
+
+    #[tokio::test]
+    async fn each_vllm_rank_is_found_at_its_kv_event_sources() {
+        // vLLM serves each publisher's resolved KVEventsConfig, with no block size.
+        let config = |endpoint, replay| {
+            json!({"enable_kv_cache_events": true, "publisher": "zmq", "endpoint": endpoint,
+                "replay_endpoint": replay, "buffer_steps": 10000, "hwm": 100000,
+                "max_queue_size": 100000, "topic": "kv"})
+        };
+        let sources = json!({"0": config("tcp://*:5557", json!("tcp://*:5567")),
+            "1": config("tcp://10.0.0.5:41234", json!(null))});
+        let metrics = r#"vllm:cache_config_info{block_size="64",effective_attention_block_size="128",engine="0"} 1.0"#;
+        let base_url = serve(sources.clone(), Some(metrics)).await;
+        let client = reqwest::Client::new();
+        let found = fetch(&client, &base_url, None, BackendType::Vllm)
+            .await
+            .unwrap();
+        let want = |endpoint: &str, replay: Option<&str>| KvEventSource {
+            endpoint: endpoint.into(),
+            topic: "kv".into(),
+            block_size: 128,
+            replay_endpoint: replay.map(Into::into),
+            offload: None,
+        };
+        assert_eq!(
+            found[&0],
+            want("tcp://127.0.0.1:5557", Some("tcp://127.0.0.1:5567"))
+        );
+        assert_eq!(found[&1], want("tcp://10.0.0.5:41234", None));
+        assert_eq!(found.len(), 2);
+        // Another backend reports its block size or none.
+        assert!(fetch(&client, &base_url, None, BackendType::Atom)
+            .await
+            .is_err());
+        let no_metrics = serve(sources, None).await;
+        assert!(fetch(&client, &no_metrics, None, BackendType::Vllm)
+            .await
+            .is_err());
+        // KV events off: nothing to follow, and no block size to read.
+        let off = serve(json!({}), None).await;
+        let off = fetch(&client, &off, None, BackendType::Vllm).await.unwrap();
+        assert!(off.is_empty());
     }
 
     #[test]

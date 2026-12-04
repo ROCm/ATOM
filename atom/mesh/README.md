@@ -304,11 +304,24 @@ Supported tool parsers: `json`, `python`, `xml`.
 | `random` | Uniform random selection |
 | `round_robin` | Sequential rotation with atomic counters |
 | `cache_aware` | Prefix-tree matching for cache reuse, with configurable balance thresholds; with `--kv-events`, a request the router can tokenize goes by the blocks each worker's device cache holds, and with `--kv-storage-weight` by what its engine will load from the Mooncake Store it reads, at that weight per token, once one holds more of it than `cache_threshold`. Requests with media, imbalanced load and workers without indexed events stay on the tree |
-| `power_of_two` | Chooses the lighter of two randomly sampled workers |
+| `power_of_two` | Chooses the lighter of two randomly sampled workers, by the load the monitor samples from each worker: `num_tokens` from `/get_load` for SGLang, `/metrics` requests for ATOM, and `/metrics` requests with the KV cache usage as a tie-break for vLLM, per `url@rank`. A worker whose read fails falls back, with its pair, to the router's in-flight request counts |
 | `prefix_hash` | Consistent prefix hashing |
 | `agentic` | Prefill and regular pools. Lowest prefill cost: queued prefill tokens, plus the prompt tokens the worker's GPU cache does not hold (from `--kv-events`, or a text tree for requests the index cannot match), plus `--agentic-request-token-equivalent` (512) per in-flight request. See [agentic routing](docs/agentic_cost.md) |
 
 In PD mode, use `--prefill-policy`, `--decode-policy` and `--encode-policy` for per-mode overrides.
+
+`--kv-events` follows each worker's DP ranks at the KV event sources the worker
+reports at `/kv_event_sources`. ATOM and vLLM serve it. Start vLLM with KV events
+on and its stats on (no `--disable-log-stats`): the router reads the block size from
+`vllm:cache_config_info` on `/metrics`. Choose the ports you like (`tcp://*:0` too);
+the router reads them from the server. Keep the wildcard host: vLLM binds only a
+wildcard endpoint and connects out to any other. For example:
+
+```bash
+vllm serve <model> --enable-prefix-caching --kv-events-config \
+  '{"enable_kv_cache_events": true, "publisher": "zmq", "endpoint": "tcp://*:5557", "replay_endpoint": "tcp://*:5567", "topic": "kv"}'
+atomesh launch --backend vllm --policy cache_aware --kv-events --worker-urls http://<host>:8000
+```
 
 `prefix_hash` routes on exact request tokens. Messages and Responses have no
 registered token-routing template, so under `prefix_hash` they return
