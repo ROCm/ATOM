@@ -16,9 +16,8 @@ import pytest
 import torch
 import zmq
 from aiter_stub import stubbed_aiter
+from conftest import MockConfig
 from torch import nn
-
-from tests.conftest import MockConfig
 
 # pp_comm binds `aiter.dist.parallel_state` and `aiter.ops.communication` names
 # at import, which need a GPU build: import it against stand-ins so the
