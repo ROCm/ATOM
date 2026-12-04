@@ -218,6 +218,9 @@ class CheckpointCallback(Callback):
             "metrics": metrics,
             "algo": trainer.config.algorithm.name,
             "format": "verl_ray_sharded",
+            "rollout_weight_version": int(
+                getattr(trainer, "_rollout_weight_version", 0)
+            ),
         }
         self._manager.save(meta, step_dir / f"checkpoint_{global_step}.pt", global_step)
         (ckpt_root / "latest_checkpointed_iteration.txt").write_text(

@@ -1,0 +1,712 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import sys
+from types import ModuleType, SimpleNamespace
+from typing import ClassVar
+
+import pytest
+import torch
+from torch import nn
+
+try:
+    import resource  # noqa: F401
+except ModuleNotFoundError:
+    sys.modules["resource"] = SimpleNamespace(
+        RUSAGE_SELF=0,
+        getrusage=lambda _: SimpleNamespace(ru_maxrss=0),
+    )
+
+from atomrl.core.config import WeightSyncConfig
+from atomrl.draft_trainer import DraftTrainer, PolicyWeightProvider
+from atomrl.engine.inference.atom_ray_server import ATOMRayServer
+from atomrl.trainer.rl_trainer import RLTrainer
+from atomrl.workers.actor_worker import AtomActorWorker
+
+
+class _Policy(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.lm_head = nn.Linear(2, 3, bias=False)
+
+
+class _Draft(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.norm = nn.LayerNorm(2, elementwise_affine=True, bias=False)
+        self.q_proj = nn.Linear(2, 2, bias=False)
+        self.gate_proj = nn.Linear(2, 4, bias=False)
+
+
+def _draft_trainer(model: nn.Module | None = None) -> DraftTrainer:
+    model = model or _Draft()
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    return DraftTrainer(
+        model,
+        optimizer,
+        None,
+        SimpleNamespace(loss_weight=1.0),
+        PolicyWeightProvider(_Policy(), target_dtype=torch.bfloat16),
+        max_grad_norm=1.0,
+    )
+
+
+def test_draft_export_uses_atom_source_names_bf16_values_and_no_shared_weights():
+    trainer = _draft_trainer()
+    with torch.no_grad():
+        for index, parameter in enumerate(trainer.model.parameters(), 1):
+            parameter.fill_(index)
+
+    exported = dict(trainer.iter_export_parameters(world_size=1))
+
+    assert set(exported) == {"norm.weight", "q_proj.weight", "gate_proj.weight"}
+    assert all(tensor.dtype is torch.bfloat16 for tensor in exported.values())
+    assert all(
+        tensor.is_contiguous() and not tensor.requires_grad
+        for tensor in exported.values()
+    )
+    assert exported["q_proj.weight"].float().eq(2).all()
+    assert not any(name.startswith(("embed_tokens.", "lm_head.")) for name in exported)
+
+
+def test_draft_export_names_do_not_convert_and_tensor_export_is_lazy(monkeypatch):
+    trainer = _draft_trainer()
+    conversions = []
+    original_to = torch.Tensor.to
+
+    def observed_to(tensor, *args, **kwargs):
+        conversions.append((args, kwargs))
+        return original_to(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", observed_to)
+    names = trainer.export_parameter_names(world_size=1)
+    stream = trainer.iter_export_parameters(world_size=1)
+
+    assert names == ("norm.weight", "q_proj.weight", "gate_proj.weight")
+    assert conversions == []
+    first_name, first_tensor = next(stream)
+    assert first_name == "norm.weight"
+    assert first_tensor.dtype is torch.bfloat16
+    assert len(conversions) == 1
+
+
+def test_actor_sender_passes_lazy_draft_stream_without_materializing(monkeypatch):
+    events = []
+    tensors = [
+        torch.ones(2, dtype=torch.bfloat16),
+        torch.ones(3, dtype=torch.bfloat16),
+    ]
+
+    class Draft:
+        joint_local_version = 4
+        model = SimpleNamespace(named_parameters=lambda: iter(zip(("a", "b"), tensors)))
+
+        @staticmethod
+        def export_parameter_names(*, world_size):
+            assert world_size == 1
+            events.append("names")
+            return ("a", "b")
+
+        @staticmethod
+        def iter_export_parameters(*, world_size):
+            assert world_size == 1
+            for name, tensor in zip(("a", "b"), tensors):
+                events.append(f"yield:{name}")
+                yield name, tensor
+
+    class Sender:
+        stats: ClassVar[dict] = {}
+
+        def __init__(self, **kwargs):
+            assert kwargs["expected_names"] == ("a", "b")
+            assert events == ["names"]
+            events.append("sender:init")
+
+        async def async_send_weights(self, stream):
+            for name, _tensor in stream:
+                events.append(f"send:{name}")
+
+    fake_ray = ModuleType("ray")
+    fake_ray.get_runtime_context = lambda: SimpleNamespace(get_job_id=lambda: "job")
+    monkeypatch.setitem(sys.modules, "ray", fake_ray)
+    transfer = ModuleType("atomrl.engine.inference.bucketed_weight_transfer")
+    transfer.BucketedWeightSender = Sender
+    monkeypatch.setitem(
+        sys.modules,
+        "atomrl.engine.inference.bucketed_weight_transfer",
+        transfer,
+    )
+    original_to = torch.Tensor.to
+
+    def no_cuda_copy(tensor, *args, **kwargs):
+        if args and args[0] == "cuda":
+            return tensor
+        return original_to(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", no_cuda_copy)
+    worker = object.__new__(AtomActorWorker)
+    worker.rank = 0
+    worker.world_size = 1
+    worker.config = {
+        "policy": {
+            "generation_backend": "atom",
+            "generation": {"vllm_cfg": {"tensor_parallel_size": 1}},
+        }
+    }
+    worker._engine = object()
+    worker._draft_trainer = Draft()
+    worker._peak_carry_alloc = 0.0
+    worker._peak_carry_reserved = 0.0
+
+    worker.update_draft_weights_ipc_send(version=3)
+
+    assert events == [
+        "names",
+        "sender:init",
+        "yield:a",
+        "send:a",
+        "yield:b",
+        "send:b",
+    ]
+
+
+def test_draft_export_rejects_multi_actor_and_dtensor():
+    trainer = _draft_trainer()
+    with pytest.raises(NotImplementedError, match="one actor GPU"):
+        list(trainer.iter_export_parameters(world_size=2))
+
+    class FakeDTensor(nn.Parameter):
+        pass
+
+    trainer = _draft_trainer()
+    with pytest.raises(NotImplementedError, match="DTensor"):
+        list(trainer.iter_export_parameters(world_size=1, dtensor_type=nn.Parameter))
+
+
+class _Engine:
+    @contextlib.contextmanager
+    def weight_sync_session(self):
+        yield
+
+
+def _server(*, joint: bool) -> ATOMRayServer:
+    server = ATOMRayServer(
+        "model",
+        {},
+        0,
+        draft_cotraining_enabled=joint,
+    )
+    server.engine = _Engine()
+    server._update_weights_from_ipc_sync = lambda version, scope="policy": None
+    server._update_weights_from_shm_sync = lambda version, scope="policy": None
+    return server
+
+
+@pytest.mark.parametrize("use_shm", [False, True])
+def test_target_and_draft_publish_one_version_and_policy_only_is_unchanged(use_shm):
+    joint = _server(joint=True)
+    asyncio.run(joint.update_weights_from_ipc(use_shm, 1))
+    assert joint.get_joint_weight_status() == {
+        "target_version": 1,
+        "draft_version": 0,
+        "active_version": 0,
+        "proposed_version": 1,
+        "in_progress": True,
+        "failed": False,
+    }
+    asyncio.run(joint.update_draft_weights_from_ipc(use_shm, 1))
+    assert joint.get_joint_weight_status()["active_version"] == 1
+    assert joint.get_joint_weight_status()["in_progress"] is False
+
+    policy_only = _server(joint=False)
+    asyncio.run(policy_only.update_weights_from_ipc(use_shm, 1))
+    assert policy_only.get_joint_weight_status()["active_version"] == 1
+
+
+def test_server_starts_from_resume_baseline():
+    server = ATOMRayServer(
+        "model",
+        {},
+        0,
+        draft_cotraining_enabled=True,
+        initial_weight_version=6,
+    )
+
+    assert server.get_joint_weight_status() == {
+        "target_version": 6,
+        "draft_version": 6,
+        "active_version": 6,
+        "proposed_version": None,
+        "in_progress": False,
+        "failed": False,
+    }
+
+
+def test_generation_is_guarded_until_resume_refit():
+    trainer = object.__new__(RLTrainer)
+    trainer._joint_resume_refit_required = True
+
+    with pytest.raises(RuntimeError, match="resumed joint rollout refit"):
+        trainer._rollout_with_ray_vllm(["prompt"], 1)
+
+
+def test_draft_failure_stays_inactive_and_same_version_retry_completes():
+    server = _server(joint=True)
+    asyncio.run(server.update_weights_from_ipc(False, 1))
+
+    def fail(_version, scope="policy"):
+        raise RuntimeError("draft load failed")
+
+    server._update_weights_from_ipc_sync = fail
+    with pytest.raises(RuntimeError, match="draft load failed"):
+        asyncio.run(server.update_draft_weights_from_ipc(False, 1))
+    status = server.get_joint_weight_status()
+    assert status["active_version"] == 0
+    assert status["failed"] is True
+    with pytest.raises(RuntimeError, match="joint weight update"):
+        server._assert_generation_ready()
+
+    server._update_weights_from_ipc_sync = lambda version, scope="policy": None
+    asyncio.run(server.update_draft_weights_from_ipc(False, 1))
+    assert server.get_joint_weight_status()["active_version"] == 1
+
+
+def test_stale_skipped_and_scope_order_versions_are_rejected():
+    server = _server(joint=True)
+    with pytest.raises(RuntimeError, match="skipped"):
+        asyncio.run(server.update_weights_from_ipc(False, 2))
+    with pytest.raises(RuntimeError, match="target"):
+        asyncio.run(server.update_draft_weights_from_ipc(False, 1))
+
+    asyncio.run(server.update_weights_from_ipc(False, 1))
+    asyncio.run(server.update_draft_weights_from_ipc(False, 1))
+    with pytest.raises(RuntimeError, match="stale"):
+        asyncio.run(server.update_weights_from_ipc(False, 1))
+
+
+@pytest.mark.parametrize("backend", ["rdma", "shared_folder"])
+def test_online_draft_rejects_unsupported_weight_transport(backend):
+    with pytest.raises(ValueError, match="online draft"):
+        WeightSyncConfig(backend=backend).validate_online_draft_transport(True)
+
+
+def test_online_draft_accepts_ipc_or_shm_auto_transport():
+    WeightSyncConfig(backend="auto").validate_online_draft_transport(True)
+
+
+class _Ref:
+    def __init__(self, name, action):
+        self.name = name
+        self.action = action
+
+
+class _Ray:
+    prefer_name = None
+    drained: ClassVar[list[str]] = []
+    cancelled: ClassVar[list[tuple[str, bool]]] = []
+
+    @staticmethod
+    def wait(refs, num_returns=1, timeout=None):
+        del num_returns, timeout
+        index = next(
+            (index for index, ref in enumerate(refs) if ref.name == _Ray.prefer_name),
+            0,
+        )
+        return [refs[index]], refs[:index] + refs[index + 1 :]
+
+    @staticmethod
+    def get(value):
+        if isinstance(value, list):
+            return [_Ray.get(item) for item in value]
+        _Ray.drained.append(value.name)
+        return value.action()
+
+    @staticmethod
+    def cancel(ref, force=False):
+        _Ray.cancelled.append((ref.name, force))
+
+
+class _Remote:
+    def __init__(self, name, action):
+        self.name = name
+        self.action = action
+
+    def remote(self, *args, **kwargs):
+        return _Ref(self.name, lambda: self.action(*args, **kwargs))
+
+
+def _controller(*, fail_once=None, sleeping=False, topology=None):
+    events = []
+    state = {
+        "target": 0,
+        "draft": 0,
+        "active": 0,
+        "in_progress": False,
+        "failed": False,
+        "fail_once": fail_once,
+    }
+
+    def record(name, version):
+        events.append((name, version))
+        if state["fail_once"] == name:
+            state["fail_once"] = None
+            raise RuntimeError(f"{name} failed")
+
+    def target(_use_shm, version):
+        record("target_recv", version)
+        state["target"] = version
+        state["in_progress"] = True
+        state["failed"] = False
+        return True
+
+    def draft(_use_shm, version):
+        record("draft_recv", version)
+        state["draft"] = version
+        state["active"] = version
+        state["in_progress"] = False
+        state["failed"] = False
+        return True
+
+    server = SimpleNamespace(
+        update_weights_from_ipc=_Remote("target_recv", target),
+        update_draft_weights_from_ipc=_Remote("draft_recv", draft),
+        get_joint_weight_status=_Remote(
+            "status",
+            lambda: {
+                "target_version": state["target"],
+                "draft_version": state["draft"],
+                "active_version": state["active"],
+                "in_progress": state["in_progress"],
+                "failed": state["failed"],
+            },
+        ),
+    )
+
+    class Actors:
+        num_workers = 1
+
+        @staticmethod
+        def execute_all_async(method, **kwargs):
+            return [
+                _Ref(
+                    method,
+                    lambda: record(method, kwargs["version"]) or {"total_s": 0.0},
+                )
+            ]
+
+    topology = topology or {}
+    trainer = object.__new__(RLTrainer)
+    trainer.config = SimpleNamespace(
+        policy=SimpleNamespace(
+            draft=SimpleNamespace(enabled=True),
+            generation=SimpleNamespace(
+                vllm_cfg=SimpleNamespace(
+                    update_weights_bucket_megabytes=1,
+                    use_shm=False,
+                )
+            ),
+        ),
+        weight_sync=WeightSyncConfig(backend="auto"),
+    )
+    trainer._ray_rollout_mgr = SimpleNamespace(
+        servers=[server],
+        num_replicas=topology.get("replicas", 1),
+        tensor_parallel_size=topology.get("tp", 1),
+        data_parallel_size=topology.get("dp", 1),
+    )
+    trainer._actor_wg = Actors()
+    trainer._actor_wg.num_workers = topology.get("actors", 1)
+    trainer._rollout_wg = None
+    trainer._ray_vllm_engine = SimpleNamespace(enable_sleep=sleeping)
+    trainer._ray_use_vllm = False
+    trainer._rollout_weight_version = 0
+    trainer._pending_rollout_weight_version = None
+    trainer._joint_weight_sync_fail_stop = False
+    trainer._resume_rollout_refit_completed = False
+    trainer._last_weight_sync_metrics = {}
+    trainer._test_joint_state = state
+    trainer._test_server = server
+    return trainer, events
+
+
+def test_controller_sends_target_then_draft_and_commits_after_both(monkeypatch):
+    monkeypatch.setitem(sys.modules, "ray", _Ray)
+    _Ray.prefer_name = None
+    _Ray.drained = []
+    _Ray.cancelled = []
+    trainer, events = _controller()
+
+    trainer._sync_weights_ipc()
+
+    assert [name for name, _ in events] == [
+        "update_weights_ipc_send",
+        "target_recv",
+        "update_draft_weights_ipc_send",
+        "draft_recv",
+    ]
+    assert trainer._rollout_weight_version == 1
+    assert trainer._pending_rollout_weight_version is None
+
+
+@pytest.mark.parametrize(
+    ("failed_peer", "peer"),
+    [
+        ("target_recv", "update_weights_ipc_send"),
+        ("update_weights_ipc_send", "target_recv"),
+    ],
+)
+def test_controller_failure_drains_peers_and_retries_same_version(
+    monkeypatch, failed_peer, peer
+):
+    monkeypatch.setitem(sys.modules, "ray", _Ray)
+    _Ray.prefer_name = failed_peer
+    _Ray.drained = []
+    _Ray.cancelled = []
+    trainer, events = _controller(fail_once=failed_peer)
+    original_target = trainer._test_server.update_weights_from_ipc
+    if failed_peer == "update_weights_ipc_send":
+        trainer._test_server.update_weights_from_ipc = _Remote(
+            "target_recv",
+            lambda _use_shm, version: events.append(("target_recv", version)) or True,
+        )
+
+    with pytest.raises(RuntimeError, match=f"{failed_peer} failed"):
+        trainer._sync_weights_ipc()
+    assert failed_peer in _Ray.drained
+    assert peer in _Ray.drained
+    assert _Ray.cancelled == []
+    assert trainer._rollout_weight_version == 0
+    assert trainer._pending_rollout_weight_version == 1
+
+    _Ray.prefer_name = None
+    trainer._test_server.update_weights_from_ipc = original_target
+    trainer._sync_weights_ipc()
+    assert trainer._rollout_weight_version == 1
+    assert [version for _, version in events] == [1] * len(events)
+    assert [name for name, _ in events].count("update_weights_ipc_send") == 2
+
+
+def test_target_error_reconciles_committed_target_and_continues_draft(monkeypatch):
+    monkeypatch.setitem(sys.modules, "ray", _Ray)
+    trainer, events = _controller()
+    state = trainer._test_joint_state
+
+    def committed_then_error(_use_shm, version):
+        events.append(("target_recv", version))
+        state["target"] = version
+        raise RuntimeError("ambiguous target reply")
+
+    trainer._test_server.update_weights_from_ipc = _Remote(
+        "target_recv", committed_then_error
+    )
+
+    trainer._sync_weights_ipc()
+
+    assert trainer._rollout_weight_version == 1
+    assert [name for name, _ in events].count("update_weights_ipc_send") == 1
+    assert [name for name, _ in events].count("update_draft_weights_ipc_send") == 1
+
+
+def test_draft_error_reconciles_active_version_as_success(monkeypatch):
+    monkeypatch.setitem(sys.modules, "ray", _Ray)
+    trainer, events = _controller()
+    state = trainer._test_joint_state
+
+    def committed_then_error(_use_shm, version):
+        events.append(("draft_recv", version))
+        state.update(
+            target=version,
+            draft=version,
+            active=version,
+            in_progress=False,
+            failed=False,
+        )
+        raise RuntimeError("ambiguous draft reply")
+
+    trainer._test_server.update_draft_weights_from_ipc = _Remote(
+        "draft_recv", committed_then_error
+    )
+
+    trainer._sync_weights_ipc()
+
+    assert trainer._rollout_weight_version == 1
+    assert trainer._pending_rollout_weight_version is None
+
+
+def test_pending_retry_reconciles_active_without_resend(monkeypatch):
+    monkeypatch.setitem(sys.modules, "ray", _Ray)
+    trainer, events = _controller()
+    trainer._pending_rollout_weight_version = 1
+    trainer._test_joint_state.update(target=1, draft=1, active=1)
+
+    trainer._sync_weights_ipc()
+
+    assert events == []
+    assert trainer._rollout_weight_version == 1
+    assert trainer._pending_rollout_weight_version is None
+
+
+def test_pending_retry_with_target_committed_runs_draft_only(monkeypatch):
+    monkeypatch.setitem(sys.modules, "ray", _Ray)
+    trainer, events = _controller()
+    trainer._pending_rollout_weight_version = 1
+    trainer._test_joint_state.update(
+        target=1, draft=0, active=0, in_progress=True, failed=True
+    )
+
+    trainer._sync_weights_ipc()
+
+    assert [name for name, _ in events] == [
+        "update_draft_weights_ipc_send",
+        "draft_recv",
+    ]
+    assert trainer._rollout_weight_version == 1
+
+
+def test_join_cancels_only_refs_still_pending_at_timeout(monkeypatch):
+    monkeypatch.setitem(sys.modules, "ray", _Ray)
+    _Ray.cancelled = []
+    trainer, _events = _controller()
+    trainer.config.weight_sync.timeout_s = 0
+    refs = [
+        ("sender", _Ref("stuck-sender", lambda: None)),
+        ("receiver", _Ref("stuck-receiver", lambda: None)),
+    ]
+
+    with pytest.raises(TimeoutError, match="target weight sync timed out"):
+        trainer._join_weight_sync_refs(refs, phase="target")
+
+    assert _Ray.cancelled == [
+        ("stuck-sender", False),
+        ("stuck-receiver", False),
+    ]
+    assert trainer._joint_weight_sync_fail_stop is False
+
+
+def test_undrainable_timeout_sets_fail_stop_and_blocks_new_refs(monkeypatch):
+    class StuckRay:
+        cancelled: ClassVar[list[tuple[str, bool]]] = []
+
+        @staticmethod
+        def wait(refs, num_returns=1, timeout=None):
+            del refs, num_returns, timeout
+            return [], []
+
+        @staticmethod
+        def cancel(ref, force=False):
+            StuckRay.cancelled.append((ref.name, force))
+
+    monkeypatch.setitem(sys.modules, "ray", StuckRay)
+    trainer, events = _controller()
+    trainer.config.weight_sync.timeout_s = 0
+    refs = [
+        ("sender", _Ref("stuck-sender", lambda: None)),
+        ("receiver", _Ref("stuck-receiver", lambda: None)),
+    ]
+
+    with pytest.raises(RuntimeError, match="fail-stop"):
+        trainer._join_weight_sync_refs(refs, phase="target")
+    assert trainer._joint_weight_sync_fail_stop is True
+    assert ("stuck-sender", True) in StuckRay.cancelled
+    assert ("stuck-receiver", True) in StuckRay.cancelled
+
+    with pytest.raises(RuntimeError, match="restart"):
+        trainer._sync_weights_ipc()
+    assert events == []
+
+
+def test_mixed_server_statuses_fail_stop_instead_of_guessing(monkeypatch):
+    monkeypatch.setitem(sys.modules, "ray", _Ray)
+    trainer, _events = _controller()
+    complete = SimpleNamespace(
+        get_joint_weight_status=_Remote(
+            "status-complete",
+            lambda: {
+                "target_version": 1,
+                "draft_version": 1,
+                "active_version": 1,
+                "in_progress": False,
+                "failed": False,
+            },
+        )
+    )
+    partial = SimpleNamespace(
+        get_joint_weight_status=_Remote(
+            "status-partial",
+            lambda: {
+                "target_version": 1,
+                "draft_version": 0,
+                "active_version": 0,
+                "in_progress": False,
+                "failed": True,
+            },
+        )
+    )
+    manager = SimpleNamespace(servers=[complete, partial])
+
+    with pytest.raises(RuntimeError, match="mixed joint weight states"):
+        trainer._reconcile_joint_weight_status(manager, 1)
+
+    assert trainer._joint_weight_sync_fail_stop is True
+
+
+def test_resume_refit_runs_once_and_does_not_advance_version(monkeypatch):
+    monkeypatch.setitem(sys.modules, "ray", _Ray)
+    trainer, events = _controller()
+    trainer._rollout_weight_version = 6
+    trainer._pending_rollout_weight_version = 7
+    trainer._joint_resume_refit_required = True
+    trainer._test_joint_state.update(target=6, draft=6, active=6)
+
+    trainer._ensure_resumed_rollout_refit()
+    trainer._ensure_resumed_rollout_refit()
+
+    assert trainer._rollout_weight_version == 7
+    assert trainer._pending_rollout_weight_version is None
+    assert [name for name, _ in events].count("update_weights_ipc_send") == 1
+    assert [name for name, _ in events].count("update_draft_weights_ipc_send") == 1
+
+
+def test_joint_sync_rejects_sleep_before_starting_refs(monkeypatch):
+    monkeypatch.setitem(sys.modules, "ray", _Ray)
+    trainer, events = _controller(sleeping=True)
+
+    with pytest.raises(ValueError, match="sleep"):
+        trainer._sync_weights_ipc()
+
+    assert events == []
+
+
+@pytest.mark.parametrize(
+    "topology",
+    [
+        {"actors": 2},
+        {"replicas": 2},
+        {"tp": 2},
+        {"dp": 2},
+    ],
+)
+def test_joint_sync_rejects_unsupported_topology_before_refs(monkeypatch, topology):
+    monkeypatch.setitem(sys.modules, "ray", _Ray)
+    trainer, events = _controller(topology=topology)
+
+    with pytest.raises(ValueError, match="one actor"):
+        trainer._sync_weights_ipc()
+
+    assert events == []
+
+
+def test_joint_sync_rejects_separated_rollout_before_refs(monkeypatch):
+    monkeypatch.setitem(sys.modules, "ray", _Ray)
+    trainer, events = _controller()
+    trainer._rollout_wg = object()
+
+    with pytest.raises(ValueError, match="colocated"):
+        trainer._sync_weights_ipc()
+
+    assert events == []

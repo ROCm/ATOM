@@ -132,6 +132,52 @@ def test_ray_checkpoint_fallback_skips_incomplete_newest_step(tmp_path) -> None:
     )
 
 
+def test_ray_checkpoint_saves_rollout_weight_version(tmp_path) -> None:
+    actor_wg = Mock()
+    actor_wg.execute_all_sync.return_value = [True]
+    trainer = _checkpointed_trainer(
+        _use_ray_controller=True,
+        _actor_wg=actor_wg,
+        _rollout_weight_version=9,
+    )
+
+    CheckpointCallback(str(tmp_path), save_interval=1).save_now(trainer, 4, {})
+
+    payload = CheckpointManager.load(tmp_path / "global_step_4" / "checkpoint_4.pt")[
+        "state_dict"
+    ]
+    assert payload["rollout_weight_version"] == 9
+
+
+def test_ray_resume_restores_joint_refit_as_pending_version(tmp_path) -> None:
+    from atomrl.trainer.rl_trainer import RLTrainer
+
+    step_dir = tmp_path / "global_step_4"
+    actor_dir = step_dir / "actor"
+    actor_dir.mkdir(parents=True)
+    CheckpointManager.save(
+        {"step": 4, "rollout_weight_version": 7},
+        step_dir / "checkpoint_4.pt",
+        step=4,
+    )
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text("4")
+    trainer = object.__new__(RLTrainer)
+    trainer.config = SimpleNamespace(
+        checkpointing=SimpleNamespace(checkpoint_dir=str(tmp_path), resume=True),
+        policy=SimpleNamespace(draft=SimpleNamespace(enabled=True)),
+    )
+    trainer._actor_wg = SimpleNamespace(execute_all_sync=lambda *_args, **_kwargs: [4])
+    trainer._rollout_weight_version = 0
+    trainer._pending_rollout_weight_version = None
+    trainer._joint_resume_refit_required = False
+
+    trainer._try_resume_ray_checkpoint()
+
+    assert trainer._rollout_weight_version == 6
+    assert trainer._pending_rollout_weight_version == 7
+    assert trainer._joint_resume_refit_required is True
+
+
 def test_on_step_end_still_saves_only_on_the_interval(tmp_path) -> None:
     trainer = _checkpointed_trainer()
     callback = CheckpointCallback(str(tmp_path), save_interval=2)

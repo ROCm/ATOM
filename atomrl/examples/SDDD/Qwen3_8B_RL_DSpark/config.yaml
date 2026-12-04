@@ -53,7 +53,7 @@ policy:
       enforce_eager: true
       enable_chunked_prefill: true
       calculate_log_probs: true
-      enable_sleep_mode: true
+      enable_sleep_mode: false
       sleep_level: 2
   draft:
     enabled: true

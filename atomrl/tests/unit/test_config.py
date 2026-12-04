@@ -105,19 +105,35 @@ def test_policy_draft_defaults() -> None:
 
 
 def test_enabled_policy_draft_accepts_atom_rollout() -> None:
+    policy = PolicyConfig(
+        generation_backend="atom",
+        draft=PolicyDraftConfig(
+            enabled=True,
+            model_name="deepseek-ai/dspark_qwen3_8b_block7",
+        ),
+    )
+    policy.generation.vllm_cfg.enable_sleep_mode = False
     config = AtomRLConfig(
         controller=ControllerConfig(ray=RayControllerConfig(enabled=True)),
-        policy=PolicyConfig(
-            generation_backend="atom",
-            draft=PolicyDraftConfig(
-                enabled=True,
-                model_name="deepseek-ai/dspark_qwen3_8b_block7",
-            ),
-        ),
+        policy=policy,
     )
 
     assert config.policy.draft.enabled is True
     assert config.policy.draft.model_name == "deepseek-ai/dspark_qwen3_8b_block7"
+
+
+def test_enabled_policy_draft_rejects_sleep_mode() -> None:
+    with pytest.raises(ValueError, match="enable_sleep_mode=false"):
+        AtomRLConfig(
+            controller=ControllerConfig(ray=RayControllerConfig(enabled=True)),
+            policy=PolicyConfig(
+                generation_backend="atom",
+                draft=PolicyDraftConfig(
+                    enabled=True,
+                    model_name="deepseek-ai/dspark_qwen3_8b_block7",
+                ),
+            ),
+        )
 
 
 def test_enabled_policy_draft_requires_ray_controller() -> None:

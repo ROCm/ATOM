@@ -596,6 +596,14 @@ class RLTrainer:
     def __init__(self, config: AtomRLConfig) -> None:
         self.config = config
         self.global_step: int = 0
+        # Rollout refits are independent of optimizer/global steps. A failed
+        # joint target+draft proposal remains pending and is retried in full.
+        self._rollout_weight_version: int = 0
+        self._pending_rollout_weight_version: int | None = None
+        self._joint_resume_refit_required = False
+        self._resume_rollout_refit_completed = False
+        self._joint_weight_sync_fail_stop = False
+        self._joint_weight_sync_fail_stop_reason: str | None = None
         self.last_metrics: dict[str, float] = {}
         self.callbacks: list[Callback] = []
         self._algorithm: Any = None
@@ -1147,6 +1155,13 @@ class RLTrainer:
             vcfg, "max_model_len", None
         )
         quant_cfg = getattr(atom_cfg, "online_quant_config", None)
+        socket_timeout_ms = str(int(self.config.weight_sync.timeout_s) * 1000)
+        if self.config.policy.draft.enabled:
+            os.environ["LUMEN_WEIGHT_TRANSFER_ZMQ_TIMEOUT_MS"] = socket_timeout_ms
+        else:
+            os.environ.setdefault(
+                "LUMEN_WEIGHT_TRANSFER_ZMQ_TIMEOUT_MS", socket_timeout_ms
+            )
         vllm_quant = str(getattr(vcfg, "quantization", "") or "")
         if quant_cfg is None and vllm_quant in {"fp8_per_block", "per_block_fp8"}:
             quant_cfg = {"global_quant_config": "per_block_fp8"}
@@ -1198,6 +1213,8 @@ class RLTrainer:
             max_concurrency=max(8, int(vcfg.max_num_seqs)),
             base_seed=(int(seed) if seed is not None else None),
             launch_hook=self.launch_hook,
+            draft_cotraining_enabled=bool(self.config.policy.draft.enabled),
+            initial_weight_version=int(self._rollout_weight_version),
         )
         mgr.create()
         self._ray_rollout_mgr = mgr
@@ -1262,6 +1279,10 @@ class RLTrainer:
         ``[batch, seq_len-1, num_layers, top_k]`` and align with the left-padded
         token/log-prob positions.
         """
+        if getattr(self, "_joint_resume_refit_required", False):
+            raise RuntimeError(
+                "generation is guarded until the resumed joint rollout refit completes"
+            )
         want_lp = bool(self.config.policy.generation.vllm_cfg.calculate_log_probs)
         expanded = [
             ids
@@ -1618,6 +1639,199 @@ class RLTrainer:
         tp = int(getattr(mgr, "tensor_parallel_size", 1) or 1)
         return bool(getattr(self, "_ray_use_vllm", False)) and replicas * tp == workers
 
+    def _join_weight_sync_refs(
+        self,
+        refs: list[tuple[str, Any]],
+        *,
+        phase: str,
+    ) -> list[tuple[str, Any]]:
+        """Drain every started transfer task before surfacing the first failure."""
+        import ray
+
+        pending = {ref: role for role, ref in refs}
+        results: list[tuple[str, Any]] = []
+        first_error: Exception | None = None
+        timeout_s = float(getattr(self.config.weight_sync, "timeout_s", 600))
+        deadline = time.monotonic() + timeout_s
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if first_error is None:
+                    first_error = TimeoutError(
+                        f"{phase} weight sync timed out after {timeout_s:.1f}s"
+                    )
+                break
+            done, _ = ray.wait(
+                list(pending),
+                num_returns=1,
+                timeout=remaining,
+            )
+            if not done:
+                continue
+            ref = done[0]
+            role = pending.pop(ref)
+            try:
+                results.append((role, ray.get(ref)))
+            except Exception as exc:  # noqa: BLE001 - drain every peer first
+                if first_error is None:
+                    first_error = exc
+
+        # Ask only timed-out tasks to cancel, then give actor methods and their
+        # ZMQ timeout handlers a bounded chance to unwind.
+        for ref in pending:
+            try:
+                ray.cancel(ref, force=False)
+            except Exception:
+                logger.warning(
+                    "Could not cooperatively cancel timed-out %s task",
+                    phase,
+                    exc_info=True,
+                )
+        grace_s = min(5.0, max(0.1, timeout_s * 0.1))
+        grace_deadline = time.monotonic() + grace_s
+        while pending:
+            remaining = grace_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            done, _ = ray.wait(
+                list(pending),
+                num_returns=1,
+                timeout=remaining,
+            )
+            if not done:
+                continue
+            ref = done[0]
+            role = pending.pop(ref)
+            try:
+                results.append((role, ray.get(ref)))
+            except Exception as exc:  # noqa: BLE001 - drain every peer first
+                if first_error is None:
+                    first_error = exc
+        if pending:
+            reason = (
+                f"{phase} weight sync left {len(pending)} task(s) running after "
+                f"timeout and {grace_s:.1f}s cancellation grace"
+            )
+            joint = bool(self.config.policy.draft.enabled)
+            if joint:
+                self._mark_joint_weight_sync_fail_stop(reason)
+            for ref in pending:
+                try:
+                    ray.cancel(ref, force=True)
+                except Exception:
+                    logger.warning(
+                        "Could not force-cancel fail-stop %s task",
+                        phase,
+                        exc_info=True,
+                    )
+            if joint:
+                raise RuntimeError(
+                    f"joint weight sync entered fail-stop: {reason}; restart actor "
+                    "and rollout servers before retrying"
+                ) from first_error
+            raise first_error or TimeoutError(reason)
+        if first_error is not None:
+            raise first_error
+        return results
+
+    def _mark_joint_weight_sync_fail_stop(self, reason: str) -> None:
+        if bool(self.config.policy.draft.enabled):
+            self._joint_weight_sync_fail_stop = True
+            self._joint_weight_sync_fail_stop_reason = str(reason)
+
+    def _commit_rollout_weight_version(self, version: int) -> None:
+        self._rollout_weight_version = int(version)
+        self._pending_rollout_weight_version = None
+        self._joint_resume_refit_required = False
+
+    def _reconcile_joint_weight_status(self, mgr, version: int) -> str:
+        """Return ``committed``, ``draft``, or ``target`` for one exact state."""
+        import ray
+
+        statuses = []
+        first_error: Exception | None = None
+        for server in mgr.servers:
+            try:
+                statuses.append(ray.get(server.get_joint_weight_status.remote()))
+            except Exception as exc:  # noqa: BLE001 - query every server
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise RuntimeError(
+                f"could not reconcile joint weight version {version} on every server"
+            ) from first_error
+        if not statuses:
+            raise RuntimeError("joint weight reconciliation found no rollout servers")
+
+        fingerprints = {
+            (
+                int(status.get("target_version", -1)),
+                int(status.get("draft_version", -1)),
+                int(status.get("active_version", -1)),
+                bool(status.get("in_progress")),
+                bool(status.get("failed")),
+            )
+            for status in statuses
+        }
+        if len(fingerprints) != 1:
+            reason = (
+                f"mixed joint weight states for proposed version {version}: {statuses}"
+            )
+            self._mark_joint_weight_sync_fail_stop(reason)
+            raise RuntimeError(
+                f"{reason}; fail-stop rather than guessing which scope to resend"
+            )
+
+        target, draft, active, in_progress, failed = next(iter(fingerprints))
+        if active == version and not in_progress and not failed:
+            return "committed"
+        if target == version and draft < version and active < version:
+            return "draft"
+        baseline = int(self._rollout_weight_version)
+        if (
+            target == draft == active == baseline
+            and baseline < version
+            and not in_progress
+        ):
+            return "target"
+
+        reason = (
+            f"ambiguous joint weight state for proposed version {version}: "
+            f"{statuses[0]}"
+        )
+        self._mark_joint_weight_sync_fail_stop(reason)
+        raise RuntimeError(f"{reason}; restart actor and rollout servers")
+
+    def _ensure_resumed_rollout_refit(self) -> bool:
+        """Perform a resumed rollout reconstruction at most once."""
+        if self._resume_rollout_refit_completed:
+            return False
+        self._sync_weights_ipc()
+        self._resume_rollout_refit_completed = True
+        return True
+
+    def _validate_joint_weight_sync_runtime(self, mgr, *, sleeping: bool) -> None:
+        workers = int(getattr(self._actor_wg, "num_workers", 0) or 0)
+        replicas = int(getattr(mgr, "num_replicas", 0) or 0)
+        tp = int(getattr(mgr, "tensor_parallel_size", 1) or 1)
+        dp = int(getattr(mgr, "data_parallel_size", 1) or 1)
+        separated = getattr(self, "_rollout_wg", None) is not None
+        if separated:
+            raise ValueError(
+                "online draft co-training requires a colocated rollout until Task 11"
+            )
+        if (workers, replicas, tp, dp) != (1, 1, 1, 1):
+            raise ValueError(
+                "online draft co-training first version requires one actor worker, "
+                "one rollout replica, TP=1, and DP=1; got "
+                f"actors={workers}, replicas={replicas}, TP={tp}, DP={dp}"
+            )
+        if sleeping:
+            raise ValueError(
+                "online draft co-training does not support rollout sleep until "
+                "Task 11; set enable_sleep_mode=false"
+            )
+
     def _sync_weights_ipc(self) -> None:
         """verl-aligned weight sync: wake weights -> ZMQ IPC -> wake KV cache.
 
@@ -1629,13 +1843,27 @@ class RLTrainer:
         back to a safetensors-on-disk path: actors export HF weights, the engine
         reloads. See ``_ipc_endpoints_match_actors`` for when that applies.
         """
-        import ray
-
         mgr = self._ray_rollout_mgr
         if mgr is None or self._actor_wg is None:
             return
 
+        joint = bool(self.config.policy.draft.enabled)
+        rollout_engine = self._ray_vllm_engine
+        sleeping = bool(getattr(rollout_engine, "enable_sleep", False))
+        if joint:
+            if getattr(self, "_joint_weight_sync_fail_stop", False):
+                raise RuntimeError(
+                    "joint weight sync is fail-stop and cannot retry safely; "
+                    "restart actor and rollout servers. Reason: "
+                    f"{self._joint_weight_sync_fail_stop_reason}"
+                )
+            self._validate_joint_weight_sync_runtime(mgr, sleeping=sleeping)
         backend = str(getattr(self.config.weight_sync, "backend", "auto"))
+        if joint and backend != "auto":
+            raise ValueError(
+                "online draft co-training supports only colocated IPC/SHM "
+                f"weight sync, got backend={backend!r}"
+            )
         if backend == "rdma":
             self._sync_weights_rdma(mgr)
             return
@@ -1651,6 +1879,12 @@ class RLTrainer:
         fp8_sync = self.config.weight_sync.resolve_fp8_quantize()
         separated = getattr(self, "_rollout_wg", None) is not None
         if separated or not self._ipc_endpoints_match_actors(mgr):
+            if joint:
+                raise RuntimeError(
+                    "online draft co-training requires one colocated actor GPU "
+                    "and one TP1 ATOM draft checkpoint; safetensors fallback is "
+                    "not supported"
+                )
             if fp8_sync:
                 # The safetensors fallback exports BF16 through disk and has no
                 # quantization hook, so honouring fp8_quantize here would silently
@@ -1676,20 +1910,26 @@ class RLTrainer:
         vcfg = self.config.policy.generation.vllm_cfg
         bmb = int(vcfg.update_weights_bucket_megabytes)
         use_shm = bool(vcfg.use_shm)
-        sleeping = bool(getattr(self._ray_vllm_engine, "enable_sleep", False))
-
-        rollout_engine = self._ray_vllm_engine
 
         # Same numbering as the RDMA path, so a mismatch between the two ends is
         # an error here instead of a slow train/rollout divergence later.
-        version = int(self.global_step) + 1
+        version = self._pending_rollout_weight_version
+        if version is None:
+            version = self._rollout_weight_version + 1
+            self._pending_rollout_weight_version = version
+        joint_action = (
+            self._reconcile_joint_weight_status(mgr, version) if joint else "target"
+        )
+        if joint_action == "committed":
+            self._commit_rollout_weight_version(version)
+            return
 
         # 0) return the actors' training-peak allocator cache first: the receivers
         # allocate their reload buffers as soon as they start, in their own
         # processes, and cannot reclaim it (204 of 206 GB on MI300X otherwise).
         self._actor_wg.execute_all_sync("free_cached_memory")
         # 1) wake weight memory before loading (only when sleep is in use).
-        if sleeping:
+        if sleeping and not joint:
             rollout_engine.wake(tags=["weights"])
         # 2) start receivers + senders concurrently, then join both.
         # Keyword, and only when it is on: `prequantized_fp8` exists on the vLLM
@@ -1700,37 +1940,85 @@ class RLTrainer:
         # ATOM on its existing two-arg call; on, it is a vLLM-only feature and
         # weight_sync.validate_fp8_quantization_location already requires a vLLM
         # fp8_per_block model.
-        recv_kw = {"prequantized_fp8": True} if fp8_sync else {}
-        recv = [
-            s.update_weights_from_ipc.remote(use_shm, version, **recv_kw)
-            for s in mgr.servers
-        ]
-        send = self._actor_wg.execute_all_async(
-            "update_weights_ipc_send",
-            bucket_size_mb=bmb,
-            use_shm=use_shm,
-            version=version,
-            fp8_quantize=fp8_sync,
-        )
-        # Join as they finish rather than senders-then-receivers. The two sides
-        # are a ZMQ REQ/REP pair, so a receiver that raises leaves its socket
-        # closed with the sender parked in recv() forever: waiting on the
-        # senders first turns any receiver-side error into a silent hang that
-        # only a stack dump explains. Taking whichever finishes first re-raises
-        # the real exception within a bucket's time.
-        send_set = set(send)
         send_results: list[dict] = []
         recv_results: list[dict] = []
-        pending = list(send) + list(recv)
-        while pending:
-            done, pending = ray.wait(pending, num_returns=1)
-            val = ray.get(done[0])
-            if done[0] in send_set:
-                if isinstance(val, dict):
-                    send_results.append(val)
-            elif isinstance(val, list):
-                recv_results.extend(
-                    r for r in val if isinstance(r, dict) and "total_s" in r
+        if joint_action == "target":
+            recv_kw = {"prequantized_fp8": True} if fp8_sync else {}
+            recv = [
+                s.update_weights_from_ipc.remote(use_shm, version, **recv_kw)
+                for s in mgr.servers
+            ]
+            send = self._actor_wg.execute_all_async(
+                "update_weights_ipc_send",
+                bucket_size_mb=bmb,
+                use_shm=use_shm,
+                version=version,
+                fp8_quantize=fp8_sync,
+            )
+            try:
+                joined = self._join_weight_sync_refs(
+                    [("sender", ref) for ref in send]
+                    + [("receiver", ref) for ref in recv],
+                    phase="target",
+                )
+            except Exception:
+                if not joint:
+                    raise
+                if self._joint_weight_sync_fail_stop:
+                    raise
+                reconciled = self._reconcile_joint_weight_status(mgr, version)
+                if reconciled == "committed":
+                    self._commit_rollout_weight_version(version)
+                    return
+                if reconciled != "draft":
+                    raise
+                joint_action = "draft"
+            else:
+                for role, val in joined:
+                    if role == "sender" and isinstance(val, dict):
+                        send_results.append(val)
+                    elif role == "receiver" and isinstance(val, list):
+                        recv_results.extend(
+                            r for r in val if isinstance(r, dict) and "total_s" in r
+                        )
+                if joint:
+                    joint_action = self._reconcile_joint_weight_status(mgr, version)
+                    if joint_action == "committed":
+                        self._commit_rollout_weight_version(version)
+                        return
+                    if joint_action != "draft":
+                        raise RuntimeError(
+                            f"target phase for version {version} completed but "
+                            f"reconciled to {joint_action!r}"
+                        )
+
+        if joint:
+            draft_recv = [
+                server.update_draft_weights_from_ipc.remote(use_shm, version)
+                for server in mgr.servers
+            ]
+            draft_send = self._actor_wg.execute_all_async(
+                "update_draft_weights_ipc_send",
+                bucket_size_mb=bmb,
+                use_shm=use_shm,
+                version=version,
+            )
+            try:
+                self._join_weight_sync_refs(
+                    [("sender", ref) for ref in draft_send]
+                    + [("receiver", ref) for ref in draft_recv],
+                    phase="draft",
+                )
+            except Exception:
+                if self._joint_weight_sync_fail_stop:
+                    raise
+                if self._reconcile_joint_weight_status(mgr, version) == "committed":
+                    self._commit_rollout_weight_version(version)
+                    return
+                raise
+            if self._reconcile_joint_weight_status(mgr, version) != "committed":
+                raise RuntimeError(
+                    f"draft phase for version {version} returned without publishing it"
                 )
         if send_results:
 
@@ -1799,7 +2087,8 @@ class RLTrainer:
                     "\n        ".join(_fmt(r) for r in recv_results),
                 )
         # 3) wake KV cache so the next rollout can run.
-        if sleeping:
+        self._commit_rollout_weight_version(version)
+        if sleeping and not joint:
             rollout_engine.wake(tags=["kv_cache"])
 
     def _sync_weights_rdma(self, mgr) -> None:
@@ -2228,6 +2517,8 @@ class RLTrainer:
         elif self._ray_use_atom:
             self._release_actor_cached_memory()
             self._setup_ray_atom_rollout(model_name, vcfg, atom_cfg)
+            if self._joint_resume_refit_required:
+                self._ensure_resumed_rollout_refit()
             self._atom_engine = None
         else:
             from atomrl.engine.inference.atom_engine import AtomEngine
@@ -2582,6 +2873,26 @@ class RLTrainer:
             return
         step, actor_dir = latest
         logger.info("Resuming Ray actor checkpoint from %s (step=%d).", actor_dir, step)
+        from atomrl.utils.checkpoint import CheckpointManager
+
+        metadata_path = Path(actor_dir).parent / f"checkpoint_{step}.pt"
+        metadata_payload = CheckpointManager.load(metadata_path)
+        metadata = metadata_payload.get("state_dict", {})
+        saved_rollout_version = int(metadata.get("rollout_weight_version", 0) or 0)
+        if saved_rollout_version < 0:
+            raise ValueError(
+                "checkpoint rollout_weight_version cannot be negative: "
+                f"{saved_rollout_version}"
+            )
+        if self.config.policy.draft.enabled and saved_rollout_version > 0:
+            self._rollout_weight_version = saved_rollout_version - 1
+            self._pending_rollout_weight_version = saved_rollout_version
+            self._joint_resume_refit_required = True
+        else:
+            self._rollout_weight_version = saved_rollout_version
+            self._pending_rollout_weight_version = None
+            self._joint_resume_refit_required = False
+        self._resume_rollout_refit_completed = False
         loaded = self._actor_wg.execute_all_sync("load_checkpoint", actor_dir)
         # Checkpoint directories use verl-style 1-based global steps. The
         # internal loop is 0-based, so global_step_N resumes at internal step N
@@ -5932,7 +6243,7 @@ class RLTrainer:
                 logger.info(
                     "Resume: syncing restored actor weights to Ray rollout before first rollout."
                 )
-                self._sync_weights_ipc()
+                self._ensure_resumed_rollout_refit()
 
         # Policy version loaded in the rollout engine, counted in optimizer steps.
         rollout_version = start_step

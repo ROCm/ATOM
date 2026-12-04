@@ -160,6 +160,14 @@ def check_bucket_version(metadata: dict, expected_version: int | None) -> None:
         )
 
 
+def check_bucket_scope(metadata: dict, expected_scope: str) -> None:
+    scope = metadata.get("scope", "policy")
+    if scope != expected_scope:
+        raise RuntimeError(
+            f"IPC weight scope mismatch: expected {expected_scope!r}, got {scope!r}"
+        )
+
+
 class TensorMetadata(TypedDict):
     name: str
     shape: torch.Size
@@ -208,6 +216,8 @@ class BucketedWeightSender:
         bucket_size_mb: int = 512,
         use_shm: bool = False,
         version: int | None = None,
+        scope: str = "policy",
+        expected_names: Iterable[str] | None = None,
         min_bucket_bytes: int = 0,
         gc_collect: bool = False,
         double_buffer: bool = True,
@@ -222,6 +232,17 @@ class BucketedWeightSender:
         self.bucket_size = max(int(bucket_size_mb) << 20, int(min_bucket_bytes))
         self.use_shm = use_shm
         self.version = version
+        if scope not in {"policy", "draft"}:
+            raise ValueError(f"invalid weight scope {scope!r}")
+        self.scope = scope
+        self.expected_names = (
+            tuple(str(name) for name in expected_names)
+            if expected_names is not None
+            else None
+        )
+        if self.scope == "draft" and self.expected_names is None:
+            raise ValueError("draft weight sender requires expected_names")
+        self._first_bucket = True
         self.gc_collect = gc_collect
         self.double_buffer = double_buffer
         self.num_slots = 2 if double_buffer else 1
@@ -249,9 +270,16 @@ class BucketedWeightSender:
         feeds straight to ``rebuild_ipc``. Per-bucket also matches the RDMA
         path, where every header carries the version.
         """
-        message = {"bucket_meta": bucket_meta, "is_last": is_last}
+        message = {
+            "bucket_meta": bucket_meta,
+            "is_last": is_last,
+            "scope": self.scope,
+        }
         if self.version is not None:
             message["version"] = int(self.version)
+        if self._first_bucket and self.expected_names is not None:
+            message["expected_names"] = list(self.expected_names)
+        self._first_bucket = False
         if ack_early:
             message["ack_early"] = True
         return message
@@ -269,6 +297,7 @@ class BucketedWeightSender:
             "bytes": 0,
         }
         self._slot = 0
+        self._first_bucket = True
 
         def _flush(meta: dict, is_last: bool) -> None:
             t0 = time.perf_counter()
@@ -412,11 +441,13 @@ class BucketedWeightReceiver:
         device: torch.device,
         use_shm: bool = False,
         expected_version: int | None = None,
+        expected_scope: str = "policy",
     ):
         self.zmq_handle = zmq_handle
         self.device = device
         self.use_shm = use_shm
         self.expected_version = expected_version
+        self.expected_scope = expected_scope
 
         self.zmq_context = zmq.Context.instance()
         self.socket = None
@@ -448,6 +479,7 @@ class BucketedWeightReceiver:
                 metadata = self.socket.recv_pyobj()
                 st["wait_s"] += time.perf_counter() - t0
                 check_bucket_version(metadata, self.expected_version)
+                check_bucket_scope(metadata, self.expected_scope)
                 weights, tensor = [], None
                 for name, meta in metadata["bucket_meta"].items():
                     shape, dtype, offset, handle = (

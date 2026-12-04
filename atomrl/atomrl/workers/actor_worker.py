@@ -1832,6 +1832,37 @@ class AtomActorWorker(BaseWorker):
         version: int | None = None,
         fp8_quantize: bool = False,
     ) -> dict[str, float]:
+        return self._update_weights_ipc_send(
+            scope="policy",
+            bucket_size_mb=bucket_size_mb,
+            use_shm=use_shm,
+            version=version,
+            fp8_quantize=fp8_quantize,
+        )
+
+    def update_draft_weights_ipc_send(
+        self,
+        bucket_size_mb: int = 512,
+        use_shm: bool = False,
+        version: int | None = None,
+    ) -> dict[str, float]:
+        return self._update_weights_ipc_send(
+            scope="draft",
+            bucket_size_mb=bucket_size_mb,
+            use_shm=use_shm,
+            version=version,
+            fp8_quantize=False,
+        )
+
+    def _update_weights_ipc_send(
+        self,
+        *,
+        scope: str,
+        bucket_size_mb: int,
+        use_shm: bool,
+        version: int | None,
+        fp8_quantize: bool,
+    ) -> dict[str, float]:
         """Stream full (all-gathered) weights to the colocated vLLM replica.
 
         With ``fp8_quantize=True`` the weights are cast to FP8 e4m3 with
@@ -1861,6 +1892,21 @@ class AtomActorWorker(BaseWorker):
             raise RuntimeError(
                 "init_model() must be called before update_weights_ipc_send()."
             )
+        if scope not in {"policy", "draft"}:
+            raise ValueError(f"invalid weight scope {scope!r}")
+        if scope == "draft" and fp8_quantize:
+            raise ValueError("online draft weight sync does not support FP8 transport")
+        if scope == "draft":
+            timeout_s = int(
+                get_nested_config(
+                    self.config,
+                    "weight_sync",
+                    "timeout_s",
+                    default=600,
+                )
+                or 600
+            )
+            os.environ["LUMEN_WEIGHT_TRANSFER_ZMQ_TIMEOUT_MS"] = str(timeout_s * 1000)
 
         import asyncio
 
@@ -1928,9 +1974,19 @@ class AtomActorWorker(BaseWorker):
             not is_atom
             and os.environ.get("ATOMRL_WEIGHT_SYNC_STACK_EXPERTS", "1") != "0"
         )
-        params, _ = self._engine.get_per_tensor_param(
-            stack_experts=stack_experts, stage_on_gpu=False
-        )
+        expected_names = None
+        if scope == "draft":
+            draft_trainer = getattr(self, "_draft_trainer", None)
+            if draft_trainer is None:
+                raise RuntimeError("online draft trainer is not initialized")
+            expected_names = draft_trainer.export_parameter_names(
+                world_size=self.world_size
+            )
+            params = draft_trainer.iter_export_parameters(world_size=self.world_size)
+        else:
+            params, _ = self._engine.get_per_tensor_param(
+                stack_experts=stack_experts, stage_on_gpu=False
+            )
         gather_s = 0.0
 
         def _gen():
@@ -1964,9 +2020,20 @@ class AtomActorWorker(BaseWorker):
         # bucket and needs no such floor.
         # The engine says how large that is: the Megatron engines hand out a
         # one-shot stream gathered by collectives, which only the send drains.
-        min_bucket_bytes = (
-            self._engine.largest_export_tensor_bytes(keep_fp32) if is_atom else 0
-        )
+        min_bucket_bytes = 0
+        if is_atom:
+            if scope == "draft":
+                min_bucket_bytes = max(
+                    (
+                        self._sent_nbytes(p, keep_fp32)
+                        for _, p in self._draft_trainer.model.named_parameters()
+                    ),
+                    default=0,
+                )
+            else:
+                min_bucket_bytes = self._engine.largest_export_tensor_bytes(
+                    keep_fp32
+                )
 
         # ATOM's receive loop needs the whole bucket for its largest tensor
         # and one mapping per cycle, so it keeps the verl protocol.
@@ -1998,6 +2065,8 @@ class AtomActorWorker(BaseWorker):
             bucket_size_mb=int(bucket_size_mb),
             use_shm=bool(use_shm),
             version=version,
+            scope=scope,
+            expected_names=expected_names,
             min_bucket_bytes=min_bucket_bytes,
             **legacy,
         )
@@ -2007,7 +2076,7 @@ class AtomActorWorker(BaseWorker):
         peak_alloc = 0.0
         if torch.cuda.is_available():
             peak_alloc = float(torch.cuda.max_memory_allocated())
-        return {
+        result = {
             "gather_s": gather_s,
             "send_s": max(0.0, total_s - gather_s),
             "total_s": total_s,
@@ -2015,6 +2084,12 @@ class AtomActorWorker(BaseWorker):
             "peak_extra_gb": max(0.0, peak_alloc - alloc0) / gb,
             **{f"sender_{k}": float(v) for k, v in sender.stats.items()},
         }
+        if scope == "draft":
+            result["joint_local_version"] = float(
+                self._draft_trainer.joint_local_version
+            )
+            result["rollout_refit_version"] = float(version or 0)
+        return result
 
     def cleanup(self) -> None:
         self._engine = None

@@ -86,6 +86,8 @@ class ATOMRayServer:
         engine_kwargs: dict[str, Any],
         replica_rank: int,
         base_seed: int | None = None,
+        draft_cotraining_enabled: bool = False,
+        initial_weight_version: int = 0,
     ) -> None:
         self.model_name = model_name
         self.engine_kwargs = dict(engine_kwargs)
@@ -99,6 +101,16 @@ class ATOMRayServer:
         # Set by the first generate_group(); from then on every request goes
         # through it (see AtomGroupPump).
         self._pump: Any = None
+        self.draft_cotraining_enabled = bool(draft_cotraining_enabled)
+        initial_weight_version = int(initial_weight_version)
+        if initial_weight_version < 0:
+            raise ValueError("initial_weight_version cannot be negative")
+        self.target_version = initial_weight_version
+        self.draft_version = initial_weight_version
+        self.active_version = initial_weight_version
+        self._proposed_version: int | None = None
+        self._joint_update_in_progress = False
+        self._joint_update_failed = False
 
     async def launch(self) -> bool:
         from atom.rollout.async_engine import AsyncLLMEngine
@@ -251,6 +263,94 @@ class ATOMRayServer:
         self._insight_boundaries.clear()
         return snapshot
 
+    def _ensure_joint_weight_state(self) -> None:
+        if not hasattr(self, "draft_cotraining_enabled"):
+            self.draft_cotraining_enabled = False
+        if not hasattr(self, "target_version"):
+            self.target_version = 0
+            self.draft_version = 0
+            self.active_version = 0
+            self._proposed_version = None
+            self._joint_update_in_progress = False
+            self._joint_update_failed = False
+
+    def get_joint_weight_status(self) -> dict[str, Any]:
+        self._ensure_joint_weight_state()
+        return {
+            "target_version": self.target_version,
+            "draft_version": self.draft_version,
+            "active_version": self.active_version,
+            "proposed_version": self._proposed_version,
+            "in_progress": self._joint_update_in_progress,
+            "failed": self._joint_update_failed,
+        }
+
+    def _assert_generation_ready(self) -> None:
+        self._ensure_joint_weight_state()
+        if not self.draft_cotraining_enabled:
+            return
+        if (
+            self._joint_update_in_progress
+            or self._joint_update_failed
+            or self.target_version != self.draft_version
+        ):
+            raise RuntimeError(
+                "generation refused while a joint weight update is incomplete "
+                f"or failed: {self.get_joint_weight_status()}"
+            )
+
+    def _begin_weight_update(self, scope: str, version: int) -> None:
+        self._ensure_joint_weight_state()
+        if scope not in {"policy", "draft"}:
+            raise ValueError(f"invalid weight scope {scope!r}")
+        version = int(version)
+        expected = self.active_version + 1
+        if version <= self.active_version:
+            raise RuntimeError(
+                f"stale {scope} weight version {version}; active={self.active_version}"
+            )
+        if self.draft_cotraining_enabled and version > expected:
+            raise RuntimeError(
+                f"skipped {scope} weight version {version}; expected={expected}"
+            )
+        if self._proposed_version not in (None, version):
+            raise RuntimeError(
+                f"mismatched proposed weight version {version}; "
+                f"pending={self._proposed_version}"
+            )
+        if (
+            self.draft_cotraining_enabled
+            and scope == "draft"
+            and self.target_version != version
+        ):
+            raise RuntimeError(
+                f"draft version {version} requires target version {version}; "
+                f"target={self.target_version}"
+            )
+        self._proposed_version = version
+        self._joint_update_in_progress = self.draft_cotraining_enabled
+        self._joint_update_failed = False
+
+    def _complete_weight_update(self, scope: str, version: int) -> None:
+        if scope == "policy":
+            self.target_version = int(version)
+        else:
+            self.draft_version = int(version)
+        if not self.draft_cotraining_enabled:
+            self.draft_version = self.target_version
+            self.active_version = int(version)
+        elif self.target_version == self.draft_version == int(version):
+            self.active_version = int(version)
+        if self.active_version == int(version):
+            self._proposed_version = None
+            self._joint_update_in_progress = False
+            self._joint_update_failed = False
+
+    def _fail_weight_update(self) -> None:
+        if self.draft_cotraining_enabled:
+            self._joint_update_in_progress = False
+            self._joint_update_failed = True
+
     def _build_sampling_params(self, params: dict[str, Any], prompt_length: int):
         from atom.sampling_params import SamplingParams
 
@@ -324,6 +424,7 @@ class ATOMRayServer:
             raise RuntimeError(
                 "ATOMRayServer.launch() must be called before generate()."
             )
+        self._assert_generation_ready()
 
         prompt_ids = list(prompt)
         rid = request_id or uuid4().hex
@@ -354,6 +455,7 @@ class ATOMRayServer:
             raise RuntimeError(
                 "ATOMRayServer.launch() must be called before generate_batch()."
             )
+        self._assert_generation_ready()
 
         prompt_ids_list = [list(p) for p in prompts]
         grouped_prompts: list[list[int]] = []
@@ -427,6 +529,7 @@ class ATOMRayServer:
             raise RuntimeError(
                 "ATOMRayServer.launch() must be called before generate_group()."
             )
+        self._assert_generation_ready()
         if self._pump is None:
             from atomrl.engine.inference.atom_group_pump import AtomGroupPump
 
@@ -562,15 +665,46 @@ class ATOMRayServer:
             raise RuntimeError(
                 "ATOMRayServer.launch() must be called before weight sync."
             )
-        # AsyncLLMEngine.weight_sync_session wraps the core manager's session;
-        # the ATOM in the release image has only the core manager's.
-        session = getattr(self.engine, "weight_sync_session", None)
-        with (session or self.engine.core_mgr.weight_sync_session)():
-            if use_shm:
-                self._update_weights_from_shm_sync(version)
-            else:
-                self._update_weights_from_ipc_sync(version)
+        if version is None:
+            raise ValueError("version is required for ATOM weight sync")
+        self._begin_weight_update("policy", version)
+        try:
+            session = getattr(self.engine, "weight_sync_session", None)
+            with (session or self.engine.core_mgr.weight_sync_session)():
+                if use_shm:
+                    self._update_weights_from_shm_sync(version)
+                else:
+                    self._update_weights_from_ipc_sync(version)
+        except BaseException:
+            self._fail_weight_update()
+            raise
+        self._complete_weight_update("policy", version)
         self._insight_boundary(BOUNDARY_WEIGHTS_LOADED)
+        return True
+
+    async def update_draft_weights_from_ipc(
+        self, use_shm: bool = False, version: int | None = None
+    ) -> bool:
+        if self.engine is None:
+            raise RuntimeError(
+                "ATOMRayServer.launch() must be called before weight sync."
+            )
+        if not self.draft_cotraining_enabled:
+            raise RuntimeError("draft weight sync is not enabled on this ATOM server")
+        if version is None:
+            raise ValueError("version is required for ATOM draft weight sync")
+        self._begin_weight_update("draft", version)
+        try:
+            session = getattr(self.engine, "weight_sync_session", None)
+            with (session or self.engine.core_mgr.weight_sync_session)():
+                if use_shm:
+                    self._update_weights_from_shm_sync(version, scope="draft")
+                else:
+                    self._update_weights_from_ipc_sync(version, scope="draft")
+        except BaseException:
+            self._fail_weight_update()
+            raise
+        self._complete_weight_update("draft", version)
         return True
 
     def _get_zmq_handle(self) -> str:
@@ -611,15 +745,19 @@ class ATOMRayServer:
             used_bytes = max(used_bytes, offset + nbytes)
         return bucket_meta, used_bytes
 
-    def _update_weights_from_ipc_sync(self, version: int | None = None) -> None:
+    def _update_weights_from_ipc_sync(
+        self, version: int | None = None, *, scope: str = "policy"
+    ) -> None:
         from atom.rollout.weight_sync import rebuild_ipc_handle
         from atomrl.engine.inference.bucketed_weight_transfer import (
+            _configure_socket,
+            check_bucket_scope,
             check_bucket_version,
         )
 
         ctx = zmq.Context()
         socket = ctx.socket(zmq.REP)
-        socket.setsockopt(zmq.LINGER, 0)
+        _configure_socket(socket, "atom-receiver", self._get_zmq_handle())
         socket.connect(self._get_zmq_handle())
 
         per_gpu_buffers = None
@@ -641,6 +779,12 @@ class ATOMRayServer:
             stats = {"buckets": 0, "weights": 0}
             first_metadata = socket.recv_pyobj()
             check_bucket_version(first_metadata, version)
+            check_bucket_scope(first_metadata, scope)
+            expected_names = first_metadata.get("expected_names")
+            if scope == "draft" and not expected_names:
+                raise RuntimeError(
+                    "first draft IPC bucket must carry a complete expected_names manifest"
+                )
             first_used_bytes = self._bucket_meta(first_metadata["bucket_meta"])[1]
             public_bucket_mb = max(
                 1,
@@ -660,6 +804,11 @@ class ATOMRayServer:
                     if metadata is None:
                         metadata = socket.recv_pyobj()
                     check_bucket_version(metadata, version)
+                    check_bucket_scope(metadata, scope)
+                    if metadata is not first_metadata and "expected_names" in metadata:
+                        raise RuntimeError(
+                            "expected_names is allowed only on the first draft bucket"
+                        )
                     raw_bucket_meta = metadata["bucket_meta"]
                     is_last = bool(metadata["is_last"])
                     bucket_meta, used_bytes = self._bucket_meta(raw_bucket_meta)
@@ -724,12 +873,21 @@ class ATOMRayServer:
                         return
                     metadata = None
 
-            self.engine.load_weights(
-                weights(),
-                bucket_size_mb=public_bucket_mb,
-                num_gpus=num_gpus,
-                mode="ipc",
-            )
+            if scope == "draft":
+                self.engine.load_draft_weights(
+                    weights(),
+                    expected_names=expected_names,
+                    bucket_size_mb=public_bucket_mb,
+                    num_gpus=num_gpus,
+                    mode="ipc",
+                )
+            else:
+                self.engine.load_weights(
+                    weights(),
+                    bucket_size_mb=public_bucket_mb,
+                    num_gpus=num_gpus,
+                    mode="ipc",
+                )
             if pending_ack or last_bucket_seen:
                 socket.send(b"")
             logger.info(
@@ -746,28 +904,46 @@ class ATOMRayServer:
             torch.cuda.ipc_collect()
             torch.cuda.empty_cache()
 
-    def _update_weights_from_shm_sync(self, version: int | None = None) -> None:
+    def _update_weights_from_shm_sync(
+        self, version: int | None = None, *, scope: str = "policy"
+    ) -> None:
         from atomrl.engine.inference.bucketed_weight_transfer import (
+            _configure_socket,
+            check_bucket_scope,
             check_bucket_version,
         )
 
         ctx = zmq.Context()
         socket = ctx.socket(zmq.REP)
-        socket.setsockopt(zmq.LINGER, 0)
+        _configure_socket(socket, "atom-receiver", self._get_zmq_handle())
         socket.connect(self._get_zmq_handle())
         shm = None
         try:
             comm_metadata = socket.recv_pyobj()
             socket.send(b"")
             shm = shared_memory.SharedMemory(name=comm_metadata["name"])
+            first_metadata = socket.recv_pyobj()
+            check_bucket_version(first_metadata, version)
+            check_bucket_scope(first_metadata, scope)
+            expected_names = first_metadata.get("expected_names")
+            if scope == "draft" and not expected_names:
+                raise RuntimeError(
+                    "first draft SHM bucket must carry a complete expected_names manifest"
+                )
 
             def weights():
                 pending_ack = False
+                metadata = first_metadata
                 while True:
                     if pending_ack:
                         socket.send(b"")
-                    metadata = socket.recv_pyobj()
+                        metadata = socket.recv_pyobj()
                     check_bucket_version(metadata, version)
+                    check_bucket_scope(metadata, scope)
+                    if metadata is not first_metadata and "expected_names" in metadata:
+                        raise RuntimeError(
+                            "expected_names is allowed only on the first draft bucket"
+                        )
                     raw_bucket_meta = metadata["bucket_meta"]
                     for name, meta in raw_bucket_meta.items():
                         nbytes = int(
@@ -784,7 +960,21 @@ class ATOMRayServer:
                     if metadata["is_last"]:
                         return
 
-            self.engine.load_weights(weights(), mode="shm")
+            bucket_size_mb = max(1, (int(comm_metadata["size"]) + (1 << 20) - 1) >> 20)
+            if scope == "draft":
+                self.engine.load_draft_weights(
+                    weights(),
+                    expected_names=expected_names,
+                    bucket_size_mb=bucket_size_mb,
+                    mode="shm",
+                )
+            else:
+                self.engine.load_weights(
+                    weights(),
+                    bucket_size_mb=bucket_size_mb,
+                    mode="shm",
+                )
+            socket.send(b"")
         finally:
             if shm is not None:
                 shm.close()
@@ -1111,12 +1301,16 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         max_concurrency: int = 64,
         base_seed: int | None = None,
         launch_hook: LaunchHook = NULL_LAUNCH_HOOK,
+        draft_cotraining_enabled: bool = False,
+        initial_weight_version: int = 0,
     ) -> None:
         self.actor_wg = actor_wg
         self.model_name = model_name
         self.engine_kwargs = dict(engine_kwargs)
         self.max_concurrency = int(max_concurrency)
         self.base_seed = base_seed
+        self.draft_cotraining_enabled = bool(draft_cotraining_enabled)
+        self.initial_weight_version = int(initial_weight_version)
         self.num_replicas = actor_wg.num_workers
         self.servers: list = []
         self.launch_hook = launch_hook
@@ -1213,6 +1407,7 @@ class ATOMReplicaManager(EngineStatsPollMixin):
                 "ATOM_USE_TRITON_GEMM",
                 "AITER_CONFIG_GEMM_BF16",
                 "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE",
+                "LUMEN_WEIGHT_TRANSFER_ZMQ_TIMEOUT_MS",
                 "VERL_ATOM_AGENT_LOG",
                 "VERL_MEMORY_AGENT_LOG",
             ):
@@ -1261,6 +1456,8 @@ class ATOMReplicaManager(EngineStatsPollMixin):
                 engine_kwargs=engine_kwargs,
                 replica_rank=r,
                 base_seed=self.base_seed,
+                draft_cotraining_enabled=self.draft_cotraining_enabled,
+                initial_weight_version=self.initial_weight_version,
             )
             self.servers.append(server)
 

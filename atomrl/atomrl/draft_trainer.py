@@ -847,6 +847,39 @@ class DraftTrainer:
     def set_anchor_rng_state(self, state: torch.Tensor) -> None:
         self.anchor_generator.set_state(state.cpu())
 
+    def iter_export_parameters(
+        self,
+        *,
+        world_size: int,
+        dtensor_type: type | tuple[type, ...] | None = None,
+    ):
+        """Yield draft-private checkpoint tensors in ATOM's accepted source format."""
+        if int(world_size) != 1:
+            raise NotImplementedError(
+                "online draft weight export supports one actor GPU only; "
+                f"got world_size={world_size}"
+            )
+        if dtensor_type is None:
+            from torch.distributed.tensor import DTensor
+
+            dtensor_type = DTensor
+        for name, parameter in self.model.named_parameters():
+            if isinstance(parameter, dtensor_type):
+                raise NotImplementedError(
+                    "online draft weight export does not support DTensor or "
+                    "multi-actor gathering in the first version"
+                )
+            yield name, parameter.detach().to(dtype=torch.bfloat16).contiguous()
+
+    def export_parameter_names(self, *, world_size: int) -> tuple[str, ...]:
+        """Return the source manifest without gathering or converting tensors."""
+        if int(world_size) != 1:
+            raise NotImplementedError(
+                "online draft weight export supports one actor GPU only; "
+                f"got world_size={world_size}"
+            )
+        return tuple(name for name, _ in self.model.named_parameters())
+
     def record_joint_step(self) -> None:
         self.completed_steps += 1
         self.joint_local_version += 1

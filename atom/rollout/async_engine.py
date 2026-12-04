@@ -232,6 +232,42 @@ class AsyncLLMEngine(LLMEngine):
         else:
             load_weights_via_shm(self.core_mgr, weights, bucket_size_mb)
 
+    def load_draft_weights(
+        self,
+        weights,
+        *,
+        expected_names,
+        bucket_size_mb: int = 2048,
+        num_gpus: int = 1,
+        mode: str = "auto",
+    ):
+        """Load one complete Qwen3 DSpark private-weight manifest."""
+        import torch
+
+        if mode == "auto":
+            mode = "ipc" if torch.cuda.is_available() else "shm"
+        kwargs = {
+            "scope": "draft",
+            "expected_names": expected_names,
+        }
+        if mode == "ipc":
+            load_weights_via_ipc(
+                self.core_mgr,
+                weights,
+                bucket_size_mb,
+                num_gpus=num_gpus,
+                **kwargs,
+            )
+        elif mode == "shm":
+            load_weights_via_shm(
+                self.core_mgr,
+                weights,
+                bucket_size_mb,
+                **kwargs,
+            )
+        else:
+            raise ValueError(f"unsupported draft weight load mode {mode!r}")
+
     def configure_hidden_states(self, aux_layer_ids, mooncake_config):
         """Configure hidden states extraction on all model runners.
 

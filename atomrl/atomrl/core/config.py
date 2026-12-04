@@ -1217,6 +1217,15 @@ class WeightSyncConfig:
                 "policy.generation.vllm_cfg.quantization='fp8_per_block'"
             )
 
+    def validate_online_draft_transport(self, enabled: bool) -> None:
+        """The first online-draft version is colocated IPC/SHM only."""
+        if enabled and self.backend != "auto":
+            raise ValueError(
+                "online draft co-training requires weight_sync.backend='auto' "
+                "(colocated CUDA IPC or SHM); RDMA and safetensors/shared-folder "
+                f"draft sync are not supported, got {self.backend!r}"
+            )
+
 
 @dataclass
 class AsyncTrainingConfig:
@@ -1415,6 +1424,7 @@ class AtomRLConfig:
     val_batch_size: int = 16
 
     def __post_init__(self) -> None:
+        self.weight_sync.validate_online_draft_transport(self.policy.draft.enabled)
         if (
             self.policy.draft.enabled
             and self.policy.generation_backend.lower() != GenerationBackend.ATOM.value
@@ -1432,6 +1442,14 @@ class AtomRLConfig:
         ):
             raise ValueError(
                 "policy.draft.enabled=true requires policy.training_backend='fsdp2'"
+            )
+        if (
+            self.policy.draft.enabled
+            and self.policy.generation.vllm_cfg.enable_sleep_mode
+        ):
+            raise ValueError(
+                "policy.draft.enabled=true requires "
+                "policy.generation.vllm_cfg.enable_sleep_mode=false until Task 11"
             )
         if (
             self.quantization.training.mxfp4
