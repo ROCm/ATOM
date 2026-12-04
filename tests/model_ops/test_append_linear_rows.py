@@ -12,9 +12,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 from torch import nn
 
-pytest.importorskip("aiter")  # atom.model_ops.linear imports aiter at module scope
+require_gpu_stack("aiter", reason="atom.model_ops.linear imports AITER at module scope")
 
 from aiter import QuantType
 
