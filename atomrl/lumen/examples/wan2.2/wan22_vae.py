@@ -146,7 +146,8 @@ class ConvCalls:
 def conv_signatures(vae):
     """Every distinct convolution one NAVSIM GRPO (1-frame) encode makes, traced on meta.
 
-    Each is ``(spatial_rank, x_shape, w_shape, stride, padding)`` as
+    Each is ``(spatial_rank, x_shape, w_shape, stride, padding, dilation, groups)``, the
+    key flydsl_conv.Trace records less the bias flag, as
     ``_conv_forward`` -- and so aiter -- receives it: after the causal pad and the
     cache concat.
     """
@@ -162,6 +163,8 @@ def conv_signatures(vae):
                 tuple(w.shape),
                 tuple(self.stride),
                 tuple(self.padding),
+                tuple(self.dilation),
+                self.groups,
             )
             seen.setdefault(key, None)
             return _orig(x, w, b)
@@ -174,24 +177,48 @@ def conv_signatures(vae):
 
 def aiter_route(sig):
     """aiter's own route name for a signature (the kernel family it dispatches to)."""
-    rank, x, w, stride, padding = sig
+    rank, x, w, stride, padding, dilation, _ = sig
     if rank == 3:
         from aiter.ops.triton.conv.conv3d import _resolve_route
 
         N, C, D, H, W = x
         return _resolve_route(
-            *w[2:], stride, (1, 1, 1), N, C, D, H, W, w[0], "ncdhw", padding
+            *w[2:], stride, dilation, N, C, D, H, W, w[0], "ncdhw", padding
         ).name
     from aiter.ops.triton.conv.conv2d import _resolve_route
 
     N, C, H, W = x
     return _resolve_route(
-        *w[2:], stride, (1, 1), N, C, H, W, w[0], "nchw", padding
+        *w[2:], stride, dilation, N, C, H, W, w[0], "nchw", padding
     ).name
 
 
 def is_winograd(route):
     return route is not None and ("WINOGRAD" in route or "WF4X3" in route)
+
+
+def ternary_conv_case(sig, generator):
+    """The module, {-1, 0, 1} input and CPU fp32 reference for :func:`ternary_conv_check`,
+    all on CPU: (conv, x, reference)."""
+    rank, x_shape, w_shape, stride, padding, dilation, groups = sig
+    Conv = nn.Conv3d if rank == 3 else nn.Conv2d
+    conv = Conv(
+        w_shape[1] * groups,
+        w_shape[0],
+        w_shape[2:],
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+        groups=groups,
+    )
+    x = torch.randint(-1, 2, x_shape, generator=generator).to(torch.bfloat16)
+    with torch.no_grad():
+        conv.weight.copy_(torch.randint(-1, 2, w_shape, generator=generator))
+        conv.bias.copy_(torch.randint(-1, 2, (w_shape[0],), generator=generator))
+    ref = (F.conv3d if rank == 3 else F.conv2d)(
+        x.float(), conv.weight, conv.bias, stride, padding, dilation, groups
+    ).bfloat16()
+    return conv, x, ref
 
 
 def ternary_conv_check(sig, generator):
@@ -206,16 +233,7 @@ def ternary_conv_check(sig, generator):
     """
     from atomrl.lumen.config import LumenConfig
 
-    rank, x_shape, w_shape, stride, padding = sig
-    Conv = nn.Conv3d if rank == 3 else nn.Conv2d
-    conv = Conv(w_shape[1], w_shape[0], w_shape[2:], stride=stride, padding=padding)
-    x = torch.randint(-1, 2, x_shape, generator=generator).to(torch.bfloat16)
-    with torch.no_grad():
-        conv.weight.copy_(torch.randint(-1, 2, w_shape, generator=generator))
-        conv.bias.copy_(torch.randint(-1, 2, (w_shape[0],), generator=generator))
-    ref = (F.conv3d if rank == 3 else F.conv2d)(
-        x.float(), conv.weight, conv.bias, stride, padding
-    ).bfloat16()
+    conv, x, ref = ternary_conv_case(sig, generator)
     conv = conv.cuda().bfloat16()
     LumenConfig(aiter_conv=True).enable(conv)
     with ConvCalls(conv) as calls, torch.no_grad():
