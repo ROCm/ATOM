@@ -3,14 +3,16 @@ use std::sync::Arc;
 use super::types::{PlacementError, RequestDescriptor};
 use crate::core::{HashRing, Worker};
 use crate::observability::{metrics::MeshMetrics, route_trace};
-use crate::policies::{LoadBalancingPolicy, RouteDecision, SelectWorkerInfo};
+use crate::policies::{LoadBalancingPolicy, RouteDecision, RouteLease, SelectWorkerInfo};
 
 /// A worker chosen by a policy, with the policy's estimate of the prompt tokens it
-/// still has to prefill.
+/// still has to prefill and, from a policy that records its placements, the request's
+/// lease on that record.
 #[derive(Debug)]
 pub struct PlacedWorker {
     pub worker: Arc<dyn Worker>,
     pub prefill_tokens: Option<usize>,
+    pub lease: Option<RouteLease>,
 }
 
 pub async fn apply_policy(
@@ -29,7 +31,7 @@ pub async fn apply_policy(
         hash_ring,
         carries_media: descriptor.carries_media(),
     };
-    let (idx, decision) = policy.select_with_decision(candidates, &info).await;
+    let (idx, decision, lease) = policy.select_tracked(candidates, &info).await;
     let selected = idx.map(|idx| candidates[idx].clone());
     // The planner passes the candidates of one pool.
     let pool = candidates[0].worker_type().as_metric_label();
@@ -38,6 +40,7 @@ pub async fn apply_policy(
     Ok(PlacedWorker {
         worker,
         prefill_tokens: decision.prefill_tokens,
+        lease,
     })
 }
 

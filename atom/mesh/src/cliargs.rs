@@ -230,7 +230,7 @@ pub struct CliArgs {
     #[arg(
         long,
         default_value = "cache_aware",
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic"],
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "share_cache"],
         help_heading = "Routing Policy"
     )]
     pub policy: String,
@@ -267,6 +267,20 @@ pub struct CliArgs {
     /// the engine's ATOM_DP_LB_REQ_EQUIV
     #[arg(long, default_value_t = 512, help_heading = "Routing Policy")]
     pub agentic_request_token_equivalent: u64,
+
+    /// Tokens the share_cache policy charges per in-flight request; keep it equal to
+    /// the engine's ATOM_DP_LB_REQ_EQUIV
+    #[arg(long, default_value_t = 512, help_heading = "Routing Policy")]
+    pub share_cache_request_token_equivalent: u64,
+
+    /// Chunk size, in tokens, of the store the share_cache policy's workers share (the
+    /// engines' mooncake_store.chunk_tokens); 0 if they share no store
+    #[arg(long, default_value_t = 256, help_heading = "Routing Policy")]
+    pub share_cache_store_chunk_tokens: usize,
+
+    /// The fewest tokens an engine loads from that store rather than recomputes
+    #[arg(long, default_value_t = 512, help_heading = "Routing Policy")]
+    pub share_cache_store_min_load_tokens: usize,
 
     /// Enable data parallelism aware scheduling
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
@@ -307,7 +321,7 @@ pub struct CliArgs {
     /// Specific policy for prefill nodes in PD mode
     #[arg(
         long,
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic"],
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "share_cache"],
         help_heading = "PD Disaggregation"
     )]
     pub prefill_policy: Option<String>,
@@ -315,7 +329,7 @@ pub struct CliArgs {
     /// Specific policy for decode nodes in PD mode
     #[arg(
         long,
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic"],
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "share_cache"],
         help_heading = "PD Disaggregation"
     )]
     pub decode_policy: Option<String>,
@@ -612,6 +626,11 @@ impl CliArgs {
                 request_token_equivalent: self.agentic_request_token_equivalent,
                 eviction_interval_secs: self.eviction_interval,
                 max_tree_size: self.max_tree_size,
+            },
+            "share_cache" => PolicyConfig::ShareCache {
+                request_token_equivalent: self.share_cache_request_token_equivalent,
+                store_chunk_tokens: self.share_cache_store_chunk_tokens,
+                store_min_load_tokens: self.share_cache_store_min_load_tokens,
             },
             _ => PolicyConfig::RoundRobin,
         }
@@ -1092,6 +1111,23 @@ mod tests {
         let parsed = args.parse_policy(args.prefill_policy.as_deref().unwrap());
         assert_eq!(format!("{parsed:?}"), format!("{expected:?}"));
     }
+
+    #[test]
+    fn cli_accepts_share_cache_with_its_store() {
+        let flags = "atomesh --pd-disaggregation --prefill-policy share_cache \
+                     --share-cache-request-token-equivalent 64 \
+                     --share-cache-store-chunk-tokens 128 \
+                     --share-cache-store-min-load-tokens 256";
+        let cli = Cli::try_parse_from(flags.split_whitespace());
+        let args = cli.expect("share_cache is a prefill policy").router_args;
+        let expected = PolicyConfig::ShareCache {
+            request_token_equivalent: 64,
+            store_chunk_tokens: 128,
+            store_min_load_tokens: 256,
+        };
+        let parsed = args.parse_policy(args.prefill_policy.as_deref().unwrap());
+        assert_eq!(format!("{parsed:?}"), format!("{expected:?}"));
+    }
 }
 
 impl Default for CliArgs {
@@ -1113,6 +1149,9 @@ impl Default for CliArgs {
             prefix_token_count: 256,
             prefix_hash_load_factor: 1.25,
             agentic_request_token_equivalent: 512,
+            share_cache_request_token_equivalent: 512,
+            share_cache_store_chunk_tokens: 256,
+            share_cache_store_min_load_tokens: 512,
             dp_aware: false,
             kv_events: false,
             mooncake_admin_port: 9003,

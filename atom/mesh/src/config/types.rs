@@ -447,6 +447,39 @@ pub enum PolicyConfig {
         #[serde(default = "default_agentic_max_tree_size")]
         max_tree_size: usize,
     },
+
+    /// ATOM's `share_cache` DP routing across the workers of a model: the lowest
+    /// prefill cost, where a worker reuses the prefix it holds or is still prefilling,
+    /// and loads what another worker finished from the store they share. The router
+    /// records the prefixes itself, from the requests it placed; with `--kv-events` a
+    /// worker's device cache is what its events show. Prefill and regular pools only.
+    #[serde(rename = "share_cache")]
+    ShareCache {
+        /// Tokens charged per in-flight request; keep it equal to the engine's
+        /// `ATOM_DP_LB_REQ_EQUIV` (default: 512)
+        #[serde(default = "default_request_token_equivalent")]
+        request_token_equivalent: u64,
+        /// Chunk size, in tokens, of the store the workers share: the engines'
+        /// `mooncake_store.chunk_tokens` (default: 256). 0: they share no store.
+        #[serde(default = "default_share_cache_store_chunk_tokens")]
+        store_chunk_tokens: usize,
+        /// The fewest tokens an engine loads from the store rather than recomputes
+        /// (default: 512)
+        #[serde(default = "default_share_cache_store_min_load_tokens")]
+        store_min_load_tokens: usize,
+    },
+}
+
+fn default_share_cache_store_chunk_tokens() -> usize {
+    crate::policies::ShareCacheConfig::default()
+        .tier
+        .chunk_tokens
+}
+
+fn default_share_cache_store_min_load_tokens() -> usize {
+    crate::policies::ShareCacheConfig::default()
+        .tier
+        .min_load_tokens
 }
 
 fn default_request_token_equivalent() -> u64 {
@@ -481,6 +514,7 @@ impl PolicyConfig {
             PolicyConfig::PowerOfTwo { .. } => "power_of_two",
             PolicyConfig::PrefixHash { .. } => "prefix_hash",
             PolicyConfig::Agentic { .. } => "agentic",
+            PolicyConfig::ShareCache { .. } => "share_cache",
         }
     }
 }

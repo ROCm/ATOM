@@ -73,12 +73,16 @@ impl Router {
     ) -> Response {
         use super::comm::error::IngressError;
         let metadata = &request.metadata;
-        let (worker, policy_name, prefill_tokens) = match planner.plan(descriptor).await {
-            Ok(PlacementPlan::Single {
-                worker,
-                policy_name,
-                prefill_tokens,
-            }) => (worker, policy_name, prefill_tokens),
+        let planned = planner.plan_tracked(descriptor).await;
+        let (worker, policy_name, prefill_tokens, lease) = match planned {
+            Ok((
+                PlacementPlan::Single {
+                    worker,
+                    policy_name,
+                    prefill_tokens,
+                },
+                lease,
+            )) => (worker, policy_name, prefill_tokens, lease),
             Ok(_) => {
                 return IngressError::new(
                     StatusCode::NOT_IMPLEMENTED,
@@ -96,7 +100,8 @@ impl Router {
             policy_name,
         );
         let load = WorkerLoadGuard::new(worker.clone(), Some(&request.headers))
-            .with_prefill_tokens(prefill_tokens);
+            .with_prefill_tokens(prefill_tokens)
+            .with_lease(lease);
         let headers = match header_utils::inference_request_headers(
             &request.headers,
             metadata.route,

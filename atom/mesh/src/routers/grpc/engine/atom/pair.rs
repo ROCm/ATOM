@@ -32,6 +32,7 @@ use crate::core::placement::PlacementPlan;
 use crate::core::worker::RuntimeType;
 use crate::core::{Worker, WorkerLoadGuard, WorkerRegistry};
 use crate::observability::events::{Event, RequestPDSentEvent};
+use crate::policies::RouteLease;
 use crate::routers::grpc::engine::worker_client_cache::{get_grpc_client_from_worker, GrpcClient};
 use crate::routers::prepare::generation_payload::GenerationPayload;
 use crate::routers::token_handle::engine_error::EngineError;
@@ -151,22 +152,33 @@ impl AtomPairs {
 
     /// One attempt on the planned pair (P by the rank mapping), each leg through `calls`. Both
     /// loads are taken first, as `ReservedPair` takes them, P's with the `prefill_tokens`
-    /// the plan charges it: what a token-aware prefill policy (agentic) weighs the
-    /// next request against. P's ends when P completes.
+    /// the plan charges it: what a token-aware prefill policy (agentic, share_cache)
+    /// weighs the next request against. P's ends when P completes, which `lease`, the
+    /// request in the record of the policy that selected P, is told of.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn dispatch(
         &self,
         calls: &AtomCalls,
-        prefill: &Arc<dyn Worker>,
+        selected: &Arc<dyn Worker>,
         decode: &Arc<dyn Worker>,
         payload: &GenerationPayload,
         tokenizer: &dyn Tokenizer,
         prefill_tokens: usize,
+        lease: Option<RouteLease>,
     ) -> Result<TokenHandle, EngineError> {
         let started = Instant::now();
-        let prefill =
-            apply_atom_pd_rank_mapping_policy(self.mapping, &self.workers, prefill.clone(), decode);
-        let prefill_load =
-            WorkerLoadGuard::new(prefill.clone(), None).with_prefill_tokens(prefill_tokens);
+        let prefill = apply_atom_pd_rank_mapping_policy(
+            self.mapping,
+            &self.workers,
+            selected.clone(),
+            decode,
+        );
+        // A prefill moved off the worker its policy selected never runs there: the
+        // lease ends here, as for a prefill that did not finish.
+        let lease = lease.filter(|_| prefill.url() == selected.url());
+        let prefill_load = WorkerLoadGuard::new(prefill.clone(), None)
+            .with_prefill_tokens(prefill_tokens)
+            .with_lease(lease);
         let decode_load = WorkerLoadGuard::new(decode.clone(), None);
         RequestPDSentEvent {
             prefill_url: prefill.url(),
@@ -227,7 +239,7 @@ impl AtomPairs {
             let (_, stream) = tokio::try_join!(
                 async {
                     run_prefill(calls, prefill, &prefill_client, prefill_request).await?;
-                    drop(prefill_load);
+                    prefill_load.complete();
                     Ok::<_, EngineError>(())
                 },
                 open_decode(calls, decode, &decode_client, decode_request),
@@ -243,7 +255,7 @@ impl AtomPairs {
                 }
                 PrefillAnswer::Done(complete) => {
                     // P has completed; D's stream must not keep P loaded.
-                    drop(prefill_load);
+                    prefill_load.complete();
                     (complete.kv_transfer_params_json, None)
                 }
             };
@@ -365,9 +377,14 @@ impl PrefillEnd {
     fn follow(mut rest: super::Responses, load: WorkerLoadGuard) -> Self {
         let (tx, rx) = oneshot::channel();
         let following = tokio::spawn(async move {
-            let _load = load;
-            if let Err(error) = prefill_complete(&mut rest).await {
-                let _ = tx.send(error);
+            match prefill_complete(&mut rest).await {
+                // The prefill ended: P's load goes, and the policy that follows the
+                // request counts its prompt as held there.
+                Ok(_) => load.complete(),
+                Err(error) => {
+                    drop(load);
+                    let _ = tx.send(error);
+                }
             }
         });
         Self {

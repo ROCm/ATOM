@@ -20,7 +20,7 @@ use crate::{
         AttachedBody, Worker, WorkerLoadGuard, WorkerRegistry, UNKNOWN_MODEL_ID,
     },
     observability::metrics::{bool_to_static_str, metrics_labels, MeshMetrics},
-    policies::PolicyRegistry,
+    policies::{PolicyRegistry, RouteLease},
     protocols::{
         chat::{ChatCompletionRequest, ChatCompletionResponse},
         generate::GenerateRequest,
@@ -364,34 +364,41 @@ impl Pipeline {
         payload: &mut GenerationPayload,
         ctx: &mut ResponseContext,
     ) -> Result<(Vec<WorkerLoadGuard>, TokenHandle), Response> {
-        let placement = self.plan_for(payload, ctx).await?;
+        let (placement, lease) = self.plan_for(payload, ctx).await?;
         self.read_as_atom(&placement, ctx);
-        let guards = self.load_guards(&placement, ctx.headers.as_ref());
+        let (guards, lease) = self.loads(&placement, lease, ctx.headers.as_ref());
         let stream = self
             .engine
-            .dispatch(&placement, payload, &ctx.tokenizer)
+            .dispatch_tracked(&placement, payload, &ctx.tokenizer, lease)
             .await
             .map_err(Response::from)?;
         Ok((guards, stream))
     }
 
-    /// The loads held until the response ends; none when dispatch holds them.
-    fn load_guards(
+    /// The loads held until the response ends, and no lease; or, when dispatch takes
+    /// the loads, none and `lease`, the prefill selection's, which it takes with them.
+    fn loads(
         &self,
         plan: &PlacementPlan,
+        lease: Option<RouteLease>,
         headers: Option<&HeaderMap>,
-    ) -> Vec<WorkerLoadGuard> {
+    ) -> (Vec<WorkerLoadGuard>, Option<RouteLease>) {
         if self.engine.holds_load(plan) {
-            return Vec::new();
+            return (Vec::new(), lease);
         }
-        make_load_guards(plan, headers)
+        // Nothing tells these guards that the prefill ended: the prompt counts as held
+        // where it was placed from now on.
+        if let Some(lease) = lease {
+            lease.detach();
+        }
+        (make_load_guards(plan, headers), None)
     }
 
     async fn plan_for(
         &self,
         payload: &GenerationPayload,
         resp_ctx: &ResponseContext,
-    ) -> Result<PlacementPlan, Response> {
+    ) -> Result<(PlacementPlan, Option<RouteLease>), Response> {
         let tokens = if payload.token_ids.is_empty() {
             None
         } else {
@@ -409,7 +416,7 @@ impl Pipeline {
             media_count: 0,
         };
         self.planner
-            .plan(&descriptor)
+            .plan_tracked(&descriptor)
             .await
             .map_err(|e| placement_err_to_response_log(e, resp_ctx.model_id.as_deref()))
     }
@@ -652,6 +659,73 @@ mod atom_output_tests {
         let mut ctx = generate_ctx(&tokenizer, STOPPED_AT_DOT);
         pipeline().read_as_atom(&pair, &mut ctx);
         assert_eq!(decode(&mut ctx.stop_decoder, &output), "ab. c");
+    }
+
+    /// A dispatcher that takes a placement's load itself, as ATOM pairs do.
+    struct HoldsLoad;
+
+    #[async_trait::async_trait]
+    impl Dispatcher for HoldsLoad {
+        async fn dispatch(
+            &self,
+            _placement: &PlacementPlan,
+            _payload: &mut GenerationPayload,
+            _tokenizer: &Arc<dyn Tokenizer>,
+        ) -> Result<TokenHandle, crate::routers::token_handle::engine_error::EngineError> {
+            unreachable!("the test takes the loads only")
+        }
+
+        fn holds_load(&self, _placement: &PlacementPlan) -> bool {
+            true
+        }
+    }
+
+    /// What a policy that follows its requests is told of one.
+    #[derive(Debug, Default)]
+    struct Told(std::sync::Mutex<Vec<&'static str>>);
+
+    impl crate::policies::RouteTracker for Told {
+        fn prefill_complete(&self, _request: u64) {
+            self.0.lock().unwrap().push("prefilled");
+        }
+        fn released(&self, _request: u64) {
+            self.0.lock().unwrap().push("released");
+        }
+    }
+
+    #[test]
+    fn a_prefill_lease_goes_to_whoever_takes_the_pairs_load() {
+        let worker =
+            |url: &str| -> Arc<dyn Worker> { Arc::new(BasicWorkerBuilder::new(url).build()) };
+        let plan = PlacementPlan::Pair {
+            prefill: worker("grpc://p:1"),
+            decode: worker("grpc://d:1"),
+            prefill_policy: "share_cache",
+            decode_policy: "random",
+            prefill_tokens: 0,
+        };
+        let told = Arc::new(Told::default());
+        let lease = || Some(RouteLease::new(told.clone(), 7));
+        let seen = || std::mem::take(&mut *told.0.lock().unwrap());
+
+        // The pipeline's guards do not see the prefill end: the prompt counts as held
+        // on its worker at once, and no lease is left to dispatch.
+        let (guards, left) = pipeline().loads(&plan, lease(), None);
+        assert_eq!(guards.len(), 2);
+        assert!(left.is_none());
+        assert_eq!(seen(), ["prefilled", "released"]);
+
+        // A dispatch that takes the pair's load takes the lease with it, untold.
+        let holding = Pipeline::with_injected(
+            Arc::new(MockPdPlanner::new(vec![])),
+            Arc::new(HoldsLoad),
+            "regular",
+        );
+        let (guards, left) = holding.loads(&plan, lease(), None);
+        assert!(guards.is_empty());
+        assert!(seen().is_empty());
+        drop(left);
+        assert_eq!(seen(), ["released"]);
     }
 
     #[test]

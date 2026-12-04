@@ -327,6 +327,7 @@ one message per engine step.
 | `power_of_two` | Chooses the lighter of two randomly sampled workers |
 | `prefix_hash` | Consistent prefix hashing |
 | `agentic` | Prefill and regular pools. Lowest prefill cost: queued prefill tokens, plus the prompt tokens the worker's GPU cache does not hold (from `--kv-events`, or a text tree for requests the index cannot match), plus `--agentic-request-token-equivalent` (512) per in-flight request. See [agentic routing](docs/agentic_cost.md) |
+| `share_cache` | Prefill and regular pools. ATOM's `share_cache` DP routing across the workers of a model: the lowest prefill cost, where a worker reuses the prefix it holds or is still prefilling, and loads from the store the workers share what another worker finished. The router records the prefixes from the requests it placed; with `--kv-events` a worker's device cache is what its events show. See [share_cache routing](docs/share_cache.md) |
 
 In PD mode, use `--prefill-policy`, `--decode-policy` and `--encode-policy` for per-mode overrides.
 

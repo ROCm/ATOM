@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     core::{BasicWorkerBuilder, WorkerLoadGuard},
-    policies::{LoadBalancingPolicy, RouteDecision, SelectWorkerInfo},
+    policies::{LoadBalancingPolicy, RouteDecision, RouteLease, RouteTracker, SelectWorkerInfo},
 };
 use http_body::Body as _;
 use http_body_util::BodyExt;
@@ -146,6 +146,54 @@ async fn stream_eof_error_and_early_drop_record_distinct_outcomes() {
             u64::from(end == "error")
         );
         assert_eq!(worker.load(), 0);
+        server.abort();
+    }
+}
+
+#[derive(Debug, Default)]
+struct Followed(Mutex<Vec<&'static str>>);
+impl RouteTracker for Followed {
+    fn prefill_complete(&self, _: u64) {
+        self.0.lock().unwrap().push("prefilled");
+    }
+    fn released(&self, _: u64) {
+        self.0.lock().unwrap().push("released");
+    }
+}
+
+#[tokio::test]
+async fn only_a_success_reports_its_prefill_to_the_policy_that_follows_the_request() {
+    for status in [
+        StatusCode::OK,
+        StatusCode::BAD_REQUEST,
+        StatusCode::SERVICE_UNAVAILABLE,
+    ] {
+        let response = Response::builder()
+            .status(status)
+            .body(Body::from("{}"))
+            .unwrap();
+        let (response, server) = upstream(response).await;
+        let worker: Arc<dyn Worker> =
+            Arc::new(BasicWorkerBuilder::new("http://test-worker").build());
+        let followed = Arc::new(Followed::default());
+        let load = WorkerLoadGuard::new(worker.clone(), None)
+            .with_prefill_tokens(5)
+            .with_lease(Some(RouteLease::new(followed.clone(), 0)));
+        let policy = Arc::new(RecordingPolicy::default());
+        let mut body = ProxyBody::response(response, worker.clone(), policy, load).into_body();
+        assert!(followed.0.lock().unwrap().is_empty());
+        // The first frame follows the prefill, unless it is an error's.
+        assert!(body.frame().await.unwrap().unwrap().is_data());
+        let prefilled: &[&str] = if status.is_success() {
+            &["prefilled"]
+        } else {
+            &[]
+        };
+        assert_eq!(*followed.0.lock().unwrap(), prefilled);
+        assert_eq!(worker.prefill_tokens(), 0);
+        drop(body);
+        assert_eq!(followed.0.lock().unwrap().last(), Some(&"released"));
+        assert_eq!(followed.0.lock().unwrap().len(), prefilled.len() + 1);
         server.abort();
     }
 }

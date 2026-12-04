@@ -11,7 +11,7 @@ use crate::observability::{
     metrics::{metrics_labels, MeshMetrics},
     route_trace,
 };
-use crate::policies::{LoadBalancingPolicy, NO_HEALTHY_WORKERS};
+use crate::policies::{LoadBalancingPolicy, RouteLease, NO_HEALTHY_WORKERS};
 
 fn health_filter(pool: Vec<Arc<dyn Worker>>) -> Vec<Arc<dyn Worker>> {
     pool.into_iter().filter(|w| w.is_available()).collect()
@@ -109,7 +109,7 @@ impl DefaultPlanner {
         &self,
         req: &RequestDescriptor<'_>,
         regular_pool_raw: Vec<Arc<dyn Worker>>,
-    ) -> Result<PlacementPlan, PlacementError> {
+    ) -> Result<(PlacementPlan, Option<RouteLease>), PlacementError> {
         let candidates = health_filter(regular_pool_raw);
         let policy = self.policies.regular_policy(req.model_id);
         if candidates.is_empty() {
@@ -120,7 +120,7 @@ impl DefaultPlanner {
         let hash_ring = self.hash_ring_for(req.model_id);
         let chosen = apply_policy(&candidates, policy.as_ref(), req, hash_ring).await?;
 
-        Ok(PlacementPlan::Single {
+        let plan = PlacementPlan::Single {
             policy_name: policy.name(),
             // The router releases the charge at the response's first frame, which a
             // non-streaming response sends only after decoding.
@@ -130,7 +130,8 @@ impl DefaultPlanner {
                 0
             },
             worker: chosen.worker,
-        })
+        };
+        Ok((plan, chosen.lease))
     }
 
     async fn plan_pair(
@@ -138,7 +139,7 @@ impl DefaultPlanner {
         req: &RequestDescriptor<'_>,
         prefill_pool_raw: Vec<Arc<dyn Worker>>,
         decode_pool_raw: Vec<Arc<dyn Worker>>,
-    ) -> Result<PlacementPlan, PlacementError> {
+    ) -> Result<(PlacementPlan, Option<RouteLease>), PlacementError> {
         let prefill_policy = self.policies.prefill_policy();
         let decode_policy = self.policies.decode_policy();
         let prefill_candidates = health_filter(prefill_pool_raw);
@@ -186,19 +187,37 @@ impl DefaultPlanner {
             "prefill and decode workers selected"
         );
 
-        Ok(PlacementPlan::Pair {
+        // Nothing follows a request on its decode worker: a decode policy that records
+        // its placements counts the prompt as held there.
+        if let Some(lease) = decode.lease {
+            lease.detach();
+        }
+        let plan = PlacementPlan::Pair {
             prefill_tokens: prefill_tokens(&prefill, req),
             prefill: prefill.worker,
             decode: decode.worker,
             prefill_policy: prefill_policy.name(),
             decode_policy: decode_policy.name(),
-        })
+        };
+        Ok((plan, prefill.lease))
     }
 }
 
 #[async_trait]
 impl PdPlanner for DefaultPlanner {
     async fn plan(&self, req: &RequestDescriptor<'_>) -> Result<PlacementPlan, PlacementError> {
+        let (plan, lease) = self.plan_tracked(req).await?;
+        // The caller does not follow the request: its prompt counts as held from now on.
+        if let Some(lease) = lease {
+            lease.detach();
+        }
+        Ok(plan)
+    }
+
+    async fn plan_tracked(
+        &self,
+        req: &RequestDescriptor<'_>,
+    ) -> Result<(PlacementPlan, Option<RouteLease>), PlacementError> {
         route_trace::record_media_count(req.media_count);
         let conn_mode = self.connection_mode(req);
 

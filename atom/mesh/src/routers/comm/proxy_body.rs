@@ -76,8 +76,12 @@ impl http_body::Body for ProxyBody {
         let result = std::pin::Pin::new(&mut this.inner).poll_frame(cx);
         match &result {
             std::task::Poll::Ready(Some(Ok(frame))) => {
-                // The first frame follows the prefill.
-                this.load.release_prefill();
+                // The first frame follows the prefill; an error's answers for none.
+                if this.status.is_success() {
+                    this.load.prefill_complete();
+                } else {
+                    this.load.release_prefill();
+                }
                 if let (Some(remaining), Some(data)) = (&mut this.remaining, frame.data_ref()) {
                     *remaining = remaining.saturating_sub(data.len() as u64);
                 }

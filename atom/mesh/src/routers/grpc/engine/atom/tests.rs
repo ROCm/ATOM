@@ -674,9 +674,9 @@ mod pairs {
     use tokio::time::timeout;
 
     use super::*;
-    use crate::config::types::{AtomPdRankMappingPolicy, RetryConfig};
+    use crate::config::types::{AtomPdRankMappingPolicy, RetryConfig, RouterConfig};
     use crate::core::{WorkerRegistry, WorkerType};
-    use crate::policies::RoundRobinPolicy;
+    use crate::policies::{LoadBalancingPolicy, RoundRobinPolicy};
     use crate::routers::grpc::engine::{atom::pair::AtomPairs, Dispatcher};
     use crate::routers::grpc::pd_router::GrpcPDRouter;
     use crate::routers::RouterTrait;
@@ -818,6 +818,126 @@ mod pairs {
     async fn output_ids(response: HttpResponse) -> Value {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         serde_json::from_slice::<Value>(&body).unwrap()[0]["output_ids"].clone()
+    }
+
+    /// Places on its first worker, follows every request it places, and records what
+    /// it is told of each.
+    #[derive(Debug, Default)]
+    struct Following {
+        placed: std::sync::atomic::AtomicU64,
+        told: Arc<Told>,
+    }
+
+    #[derive(Debug, Default)]
+    struct Told(Mutex<Vec<(&'static str, u64)>>);
+
+    impl crate::policies::RouteTracker for Told {
+        fn prefill_complete(&self, request: u64) {
+            self.0.lock().unwrap().push(("prefilled", request));
+        }
+        fn released(&self, request: u64) {
+            self.0.lock().unwrap().push(("released", request));
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LoadBalancingPolicy for Following {
+        async fn select_with_decision(
+            &self,
+            _: &[Arc<dyn Worker>],
+            _: &crate::policies::SelectWorkerInfo<'_>,
+        ) -> (Option<usize>, crate::policies::RouteDecision) {
+            (Some(0), crate::policies::RouteDecision::branch("followed"))
+        }
+        async fn select_tracked(
+            &self,
+            workers: &[Arc<dyn Worker>],
+            info: &crate::policies::SelectWorkerInfo<'_>,
+        ) -> (
+            Option<usize>,
+            crate::policies::RouteDecision,
+            Option<crate::policies::RouteLease>,
+        ) {
+            let (selected, decision) = self.select_with_decision(workers, info).await;
+            let request = self
+                .placed
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let lease = crate::policies::RouteLease::new(self.told.clone(), request);
+            (selected, decision, Some(lease))
+        }
+        fn name(&self) -> &'static str {
+            "following-test"
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// The gRPC P/D router over a P and a D, with a prefill policy that follows its
+    /// requests: what that policy is told.
+    async fn followed_router(
+        p: &Arc<dyn Worker>,
+        d: &Arc<dyn Worker>,
+    ) -> (GrpcPDRouter, Arc<Told>) {
+        let config = RouterConfig::default();
+        let context = test_mocks::app_context::app_context_with_router_config(config);
+        let id = TokenizerRegistry::generate_id();
+        let tokenizer = || async { Ok(test_mocks::tokenizer()) };
+        let loaded = context.tokenizer_registry.load(&id, "m", "mock", tokenizer);
+        loaded.await.unwrap();
+        for worker in [p, d] {
+            context.worker_registry.register(worker.clone());
+        }
+        let following = Arc::new(Following::default());
+        let told = following.told.clone();
+        context.policy_registry.set_prefill_policy(following);
+        (GrpcPDRouter::new(&context).await.unwrap(), told)
+    }
+
+    /// What `worker` holds: requests, and prefill tokens charged.
+    fn held(worker: &Arc<dyn Worker>) -> (usize, usize) {
+        (worker.load(), worker.prefill_tokens())
+    }
+
+    #[tokio::test]
+    async fn a_pair_is_followed_for_the_policy_that_placed_its_prefill() {
+        let (p, p_url) = instance(vec![vec![]], true, prefill_info(2, None)).await;
+        let (_, d_url) = instance(vec![vec![complete(&[21], "eos")]], false, None).await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let (router, told) = followed_router(&pw, &dw).await;
+        let request = start(router, false);
+
+        // While P prefills the prompt [7, 8, 9]: P is charged it, and D holds the
+        // request.
+        let prefill_call = calls(&p, 1).await.unwrap();
+        assert_eq!((held(&pw), held(&dw)), ((1, 3), (1, 0)));
+        assert!(told.0.lock().unwrap().is_empty());
+        prefill_call
+            .send(Ok(prefill_done(json!({}))))
+            .await
+            .unwrap();
+        drop(prefill_call);
+        let response = finish(request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        // The prefill policy heard of the prefill, then that the request left P.
+        assert_eq!(*told.0.lock().unwrap(), [("prefilled", 0), ("released", 0)]);
+        assert_eq!((held(&pw), held(&dw)), ((0, 0), (0, 0)));
+    }
+
+    #[tokio::test]
+    async fn a_pair_whose_prefill_fails_is_released_unprefilled() {
+        // Every call ends before P's Complete, on every retry.
+        let (_, p_url) = instance(Vec::new(), false, prefill_info(2, None)).await;
+        let (_, d_url) = instance(Vec::new(), false, None).await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let (router, told) = followed_router(&pw, &dw).await;
+        let response = finish(start(router, false)).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let retries = RetryConfig::default().max_retries as u64;
+        let released: Vec<_> = (0..retries).map(|request| ("released", request)).collect();
+        assert_eq!(*told.0.lock().unwrap(), released);
+        assert_eq!((held(&pw), held(&dw)), ((0, 0), (0, 0)));
     }
 
     #[tokio::test]

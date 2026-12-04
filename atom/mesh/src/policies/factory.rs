@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::{
     AgenticConfig, AgenticCost, AgenticPolicy, CacheAwareConfig, CacheAwarePolicy, DpStickyPolicy,
     LoadBalancingPolicy, PowerOfTwoPolicy, PrefixHashConfig, PrefixHashPolicy, RandomPolicy,
-    RoundRobinPolicy,
+    RoundRobinPolicy, ShareCacheConfig, ShareCachePolicy, TierProfile,
 };
 use crate::config::PolicyConfig;
 
@@ -57,6 +57,15 @@ impl PolicyFactory {
                 eviction_interval_secs: *eviction_interval_secs,
                 max_tree_size: *max_tree_size,
             })),
+            PolicyConfig::ShareCache {
+                request_token_equivalent,
+                store_chunk_tokens,
+                store_min_load_tokens,
+            } => Arc::new(ShareCachePolicy::new(ShareCacheConfig {
+                request_token_equivalent: *request_token_equivalent,
+                tier: TierProfile::mooncake_store(*store_chunk_tokens, *store_min_load_tokens),
+                ..ShareCacheConfig::default()
+            })),
         }
     }
 
@@ -70,6 +79,7 @@ impl PolicyFactory {
             "cache_aware" | "cacheaware" => Some(Arc::new(CacheAwarePolicy::new())),
             "prefix_hash" | "prefixhash" => Some(Arc::new(PrefixHashPolicy::with_defaults())),
             "agentic" => Some(Arc::new(AgenticPolicy::default())),
+            "share_cache" | "sharecache" => Some(Arc::new(ShareCachePolicy::default())),
             _ => None,
         }
     }
@@ -215,6 +225,8 @@ mod tests {
             ("prefixhash", "prefix_hash"),
             ("agentic", "agentic"),
             ("Agentic", "agentic"),
+            ("share_cache", "share_cache"),
+            ("ShareCache", "share_cache"),
         ];
 
         for (input, expected_name) in cases {

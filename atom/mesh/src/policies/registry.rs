@@ -9,7 +9,9 @@ use tracing::{debug, info, warn};
 /// When the first worker of a new model is added, it determines the policy for that model.
 /// All subsequent workers of the same model use the established policy.
 /// When the last worker of a model is removed, the policy mapping is cleaned up.
-use super::{AgenticPolicy, CacheAwarePolicy, LoadBalancingPolicy, PolicyFactory};
+use super::{
+    AgenticPolicy, CacheAwarePolicy, LoadBalancingPolicy, PolicyFactory, ShareCachePolicy,
+};
 use crate::{
     config::types::PolicyConfig,
     core::{Worker, WorkerRegistry, WorkerType},
@@ -41,13 +43,15 @@ pub struct PolicyRegistry {
     kv_events: Arc<OnceLock<Arc<dyn PrefixMatchProvider>>>,
 }
 
-/// Drops `worker_url` from the trees of a policy that keeps them.
+/// Drops `worker_url` from the trees, or the prefix index, of a policy that keeps them.
 fn forget_worker(policy: &Arc<dyn LoadBalancingPolicy>, worker_url: &str) {
     let policy = policy.as_any();
     if let Some(cache_aware) = policy.downcast_ref::<CacheAwarePolicy>() {
         cache_aware.remove_worker_by_url(worker_url);
     } else if let Some(agentic) = policy.downcast_ref::<AgenticPolicy>() {
         agentic.remove_worker_by_url(worker_url);
+    } else if let Some(share_cache) = policy.downcast_ref::<ShareCachePolicy>() {
+        share_cache.remove_worker_by_url(worker_url);
     }
 }
 
@@ -89,6 +93,8 @@ impl PolicyRegistry {
             cache_aware.set_kv_events(provider.clone());
         } else if let Some(agentic) = policy.downcast_ref::<AgenticPolicy>() {
             agentic.set_kv_events(provider.clone());
+        } else if let Some(share_cache) = policy.downcast_ref::<ShareCachePolicy>() {
+            share_cache.set_kv_events(provider.clone());
         }
     }
 
@@ -349,7 +355,8 @@ impl PolicyRegistry {
         }
     }
 
-    /// Remove a worker from the trees of cache-aware and agentic policies.
+    /// Remove a worker from the trees of cache-aware and agentic policies, and from the
+    /// prefix index of share_cache.
     /// This should be called when a worker is being removed
     pub fn remove_worker_from_trees(&self, model_id: &str, worker_url: &str) {
         if let Some(policy) = self.get_policy(model_id) {

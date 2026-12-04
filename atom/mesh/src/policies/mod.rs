@@ -18,6 +18,7 @@ mod prefix_hash;
 mod random;
 mod registry;
 mod round_robin;
+mod share_cache;
 pub mod tree;
 pub(crate) mod utils;
 pub use agentic::{AgenticConfig, AgenticCost, AgenticPolicy};
@@ -29,6 +30,7 @@ pub use prefix_hash::{PrefixHashConfig, PrefixHashPolicy};
 pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;
 pub use round_robin::RoundRobinPolicy;
+pub use share_cache::{ShareCacheConfig, ShareCachePolicy, TierProfile};
 pub use tree::PrefixMatchResult;
 
 /// Branch for selections that found no healthy candidate.
@@ -44,7 +46,8 @@ pub struct RouteDecision {
     /// cached tokens its response reports. `cache_aware`'s tree branches set it only
     /// when the selected worker is the best candidate, its KV event branch unless the
     /// store the worker loads from does not answer; `agentic` sets it when it knows the
-    /// selected worker's hit; other policies leave it None.
+    /// selected worker's hit; `share_cache` for every prompt it can match, counting what
+    /// the worker loads from the store; other policies leave it None.
     pub estimated_hit_ratio: Option<f64>,
     /// Prompt tokens the selected worker still has to prefill, for policies that
     /// estimate its cache reuse. `None` charges the whole prompt.
@@ -59,6 +62,48 @@ impl RouteDecision {
             estimated_hit_ratio: None,
             prefill_tokens: None,
         }
+    }
+}
+
+/// A policy's record of the requests it placed, for one that follows them past the
+/// selection.
+pub trait RouteTracker: Send + Sync + Debug {
+    /// The worker finished the request's prefill: it holds the prompt.
+    fn prefill_complete(&self, request: u64);
+    /// The request left the worker. Without [`Self::prefill_complete`] before it, the
+    /// worker never prefilled the prompt.
+    fn released(&self, request: u64);
+}
+
+/// One placed request in its policy's record, from [`LoadBalancingPolicy::select_tracked`].
+/// The router holds it with the request's load on the selected worker, reports the
+/// prefill's end, and drops it when the request leaves the worker.
+#[derive(Debug)]
+pub struct RouteLease {
+    tracker: Arc<dyn RouteTracker>,
+    request: u64,
+}
+
+impl RouteLease {
+    pub fn new(tracker: Arc<dyn RouteTracker>, request: u64) -> Self {
+        Self { tracker, request }
+    }
+
+    /// The worker finished the request's prefill.
+    pub fn prefill_complete(&self) {
+        self.tracker.prefill_complete(self.request);
+    }
+
+    /// Ends the lease of a request nothing follows: the worker counts as holding its
+    /// prompt from now on.
+    pub fn detach(self) {
+        self.prefill_complete();
+    }
+}
+
+impl Drop for RouteLease {
+    fn drop(&mut self) {
+        self.tracker.released(self.request);
     }
 }
 
@@ -83,6 +128,19 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         workers: &[Arc<dyn Worker>],
         info: &SelectWorkerInfo<'_>,
     ) -> (Option<usize>, RouteDecision);
+
+    /// [`Self::select_with_decision`] for a caller that follows the request on the
+    /// selected worker: a policy that keeps a record of its placements returns the
+    /// request's lease on it. The caller holds the lease while the request is on that
+    /// worker, and drops it at once if the request goes elsewhere.
+    async fn select_tracked(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+    ) -> (Option<usize>, RouteDecision, Option<RouteLease>) {
+        let (selected, decision) = self.select_with_decision(workers, info).await;
+        (selected, decision, None)
+    }
 
     /// [`Self::select_with_decision`] without the decision.
     async fn select_worker(

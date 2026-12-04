@@ -17,6 +17,7 @@ use futures::Stream;
 
 use crate::core::placement::PlacementPlan;
 use crate::core::Worker;
+use crate::policies::RouteLease;
 use crate::routers::grpc::engine::proto_stream_wrapper::{
     ProtoGenerateRequest, ProtoResponseVariant, ProtoStream,
 };
@@ -44,6 +45,20 @@ pub(crate) trait Dispatcher: Send + Sync {
     fn holds_load(&self, _placement: &PlacementPlan) -> bool {
         false
     }
+
+    /// [`Self::dispatch`] of a placement whose load dispatch takes (`holds_load`), with
+    /// `lease`: the request in the record of the policy that selected the placement's
+    /// prefill worker (`PdPlanner::plan_tracked`). Dispatch tells it when the prefill
+    /// completes, and drops it when the request leaves that worker.
+    async fn dispatch_tracked(
+        &self,
+        placement: &PlacementPlan,
+        payload: &mut GenerationPayload,
+        tokenizer: &Arc<dyn Tokenizer>,
+        _lease: Option<RouteLease>,
+    ) -> Result<TokenHandle, EngineError> {
+        self.dispatch(placement, payload, tokenizer).await
+    }
 }
 
 #[async_trait]
@@ -59,6 +74,16 @@ impl Dispatcher for GrpcEngine {
 
     fn holds_load(&self, placement: &PlacementPlan) -> bool {
         self.atom_pairs.is_some() && atom::pair::atom_pair(placement).is_some()
+    }
+
+    async fn dispatch_tracked(
+        &self,
+        placement: &PlacementPlan,
+        payload: &mut GenerationPayload,
+        tokenizer: &Arc<dyn Tokenizer>,
+        lease: Option<RouteLease>,
+    ) -> Result<TokenHandle, EngineError> {
+        GrpcEngine::dispatch_tracked(self, placement, payload, tokenizer, lease).await
     }
 }
 
@@ -106,6 +131,20 @@ impl GrpcEngine {
         payload: &mut GenerationPayload,
         tokenizer: &Arc<dyn Tokenizer>,
     ) -> Result<TokenHandle, EngineError> {
+        self.dispatch_tracked(placement, payload, tokenizer, None)
+            .await
+    }
+
+    /// [`Self::dispatch`] with the prefill selection's `lease`, which an ATOM pair
+    /// follows on its prefill worker. Any other placement leaves it: the pipeline
+    /// hands one over only with the load (`Dispatcher::holds_load`).
+    pub(crate) async fn dispatch_tracked(
+        &self,
+        placement: &PlacementPlan,
+        payload: &mut GenerationPayload,
+        tokenizer: &Arc<dyn Tokenizer>,
+        lease: Option<RouteLease>,
+    ) -> Result<TokenHandle, EngineError> {
         let atom_pair = atom::pair::atom_pair(placement);
         if let (Some(pairs), Some([prefill, decode])) = (&self.atom_pairs, atom_pair) {
             return pairs
@@ -116,6 +155,7 @@ impl GrpcEngine {
                     payload,
                     tokenizer.as_ref(),
                     placement.prefill_tokens(),
+                    lease,
                 )
                 .await;
         }
