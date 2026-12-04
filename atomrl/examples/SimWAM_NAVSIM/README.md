@@ -31,18 +31,18 @@ SIMWAM_ROOT=$WORK/src/SimWAM NAVSIM_LOG_PATH=... NAVSIM_SENSOR_BLOBS_PATH=... NA
 ## Training
 
 ```bash
-NPROC=4 bash run_grpo.sh data.train.scene_filter=$WORK/navtrain_pdm_score_below0p9_complete.yaml
+RUN_NAME=<name> NPROC=4 bash run_grpo.sh data.train.scene_filter=$WORK/navtrain_pdm_score_below0p9_complete.yaml
 ```
 
 - `run_grpo.sh` passes SimWAM's Hydra overrides (`max_steps=20000`, `save_every=1000`, ...); extra overrides go after the script. Task `navsim_grpo_action_pdm_384x672_flowgrpo_lora`: bf16, LoRA r=16 on q/k/v/o, group size 8, 10 denoising steps of which 3 are stochastic.
 - `run.sh` entries: `simwam-navsim-grpo` (default switches) and `simwam-navsim-grpo-bitexact`.
 - The first run in a fresh container JIT-compiles AITER's `mha_fwd` (about 5 minutes).
-- Logs go to stdout: one `[grpo] ep=... step=... loss=... kl=... gnorm=...` line per step; `gnorm=inf` means the mask fallback is missing, and the `run.sh` entries fail on it.
-- The run directory is `$SIMWAM_ROOT/runs/grpo/<task>/<RUN_ID>` (`RUN_ID` defaults to the start time): SimWAM's logs and LoRA-merged checkpoints (`checkpoints/weights/`, about 12 GB per 1000 steps with optimizer state).
+- The run directory is `$WORK/runs/$RUN_NAME` (`RUN_NAME` defaults to the start time), as in FlowGRPO: `train.log`, SimWAM's outputs and the LoRA-merged checkpoints (`checkpoints/weights/`, about 12 GB per 1000 steps with optimizer state). `wandb.enabled=true` logs to W&B, online when `WANDB_API_KEY` is set.
+- The log has one `[grpo] ep=... step=... loss=... kl=... gnorm=...` line per step; `gnorm=inf` means the mask fallback is missing, and the `run.sh` entries fail on it.
 
 ## Switches: `OPT_CONFIG`
 
-`configs/optimizations.yaml` is the default and lists every switch; `OPT_CONFIG=<file>` picks another file, which lists only what it changes (`configs/optimizations_bitexact.yaml`). Then `SIMWAM_GRPO_<KEY>=<value>` overrides `simwam.<key>` and `LUMEN_ENABLE=<flags>` the Lumen patches. The resolved switches are logged at startup.
+`configs/optimizations.yaml` is the default and lists every switch; `OPT_CONFIG=<file>` picks another file, which lists only what it changes (`configs/optimizations_bitexact.yaml`). Then `SIMWAM_GRPO_<KEY>=<value>` overrides `simwam.<key>` and `LUMEN_PATCH=<flags>` (`,` or `:` separated, as in FlowGRPO) the Lumen patches. The resolved switches are logged at startup.
 
 ### `lumen`
 
@@ -99,28 +99,16 @@ cv350, 4× MI350X, rank 0, median cycle (one rollout plus four optimizer steps) 
 
 | Code | Cycle |
 |---|---:|
-| Base example (`d0ada15`, DeepSpeed, `hf_attn_patch,lumen_linear`) | 6076 ms |
 | `f3f3ca5`, DeepSpeed | 1316.5 ms |
 | `f3f3ca5` defaults | 812.5 ms |
 
-A 20000-step run of `f3f3ca5` (`hf_attn_patch` only) averaged 1054.1 ms per cycle; its final checkpoint scored PDMS 91.13 on the full navtest.
-
-## navtest
-
-```bash
-CKPT=/path/to/step_020000.pt bash run_navtest_eval.sh
-python3 tools/score_pdms.py --pred-dir $OUT/pred_actions --out $OUT/pdms.json \
-  --metric-cache /path/to/metric_cache_navtest [--scene-filter <filter.yaml> ...]
-```
-
-`run_navtest_eval.sh` applies `patches/eval_navsim_lumen.patch` to SimWAM once: merged weights come from `ckpt=`, and the `lumen` flags of `OPT_CONFIG` apply inside the eval. Inference is action-only, 384×672, 10 steps; `NAVSIM_SCENE_FILTER` restricts it to a subset. `score_pdms.py` scores the saved trajectories with NAVSIM v1's `pdm_score` at the reported weights (progress 5, TTC 5, comfort 2), not the training weights.
+A 20000-step run of `f3f3ca5` (`hf_attn_patch` only) averaged 1054.1 ms per cycle.
 
 ## Differences from Lumen-RL
 
 - **Layout:** SimWAM is pinned and cloned by `setup_env.sh` (the FlowGRPO pattern); Lumen is the in-tree `atomrl.lumen`.
 - **In `atomrl.lumen`, off by default:** the mask fallback of `hf_attn_patch` (`hf_attn_mask_fallback`), capture-safe unit scales in the attention dispatcher, `sdpa_drop_true_masks` / `sdpa_aiter_backward`, `aiter_layernorm`, and `patch_rmsnorm_class`.
-- **Switches:** YAML instead of about 40 environment variables. Dropped: `AITER_FMHA_GRAD`, `COMPILE_RMSNORM`, `FUSED_MODULATE`, `LORA_ADDMM`, `NUMA_AFFINITY`, `PREFILL_NOCOPY`, `CAPTURE_OPLOG`, `BATCHED_LOGP_VERIFY`, `BATCHED_CHUNK`, `LEAN_ATTN=loop`, `XATTN_GROUPED=1`, `TRAIN_GRAPH_WARMUP` (fixed at 3), `PDM_PREFETCH=rollout` and `MANUAL_DP_GRAD_AVG=fp32` (all off by default or diagnostic), and the bit-identical `KV_SLOT_SHARED_NOGRAD`, `KV_SLOT_STEP_SHARED`, `EXPAND_VIEW`, `VIS_BACKGROUND` and `EVAL_EMPTY_CACHE`.
-- **Not ported:** `lumen_linear`'s LoRA GEMM hook and the DeepSpeed overflow-check patch. The switches that need unmerged AITER kernels come separately.
+- **Not ported:** `lumen_linear`'s LoRA GEMM hook and the DeepSpeed overflow-check patch. The switches that need unmerged AITER kernels and the navtest evaluation come separately.
 
 ## Files
 
@@ -132,5 +120,4 @@ python3 tools/score_pdms.py --pred-dir $OUT/pred_actions --out $OUT/pdms.json \
 | `options.py`, `configs/optimizations*.yaml` | The switches. |
 | `plugin.py` | `enable_lumen` and the training-loop patches. |
 | `manual_dp.py`, `train_graphs.py` | Manual data parallel; training CUDA graphs. |
-| `run_navtest_eval.sh`, `patches/eval_navsim_lumen.patch`, `tools/score_pdms.py` | navtest inference and PDMS. |
 | `examples.yaml` | `run.sh` entries. |
