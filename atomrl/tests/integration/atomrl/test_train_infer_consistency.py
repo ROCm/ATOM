@@ -4,7 +4,7 @@
 
 """Train/infer consistency (ATOMRL_CONSISTENT=1) helpers.
 
-Run inside the ATOM image: pytest tests/atomrl/test_train_infer_consistency.py
+Run inside the ATOM image: pytest tests/integration/atomrl/test_train_infer_consistency.py
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import pytest
 import torch
 
 decode_align = pytest.importorskip("atomrl.engine.alignment.decode_align")
-qwen3_atom = pytest.importorskip("atomrl.lumen.models.qwen3_atom")
+qwen3_atom = pytest.importorskip("atomrl.lumen.models.qwen3.qwen3_atom")
 
 
 @pytest.fixture

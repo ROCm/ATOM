@@ -32,7 +32,7 @@ from atom.config import get_current_atom_config
 from atom.model_ops.rotary_embedding import RotaryEmbedding
 from atomrl.engine.alignment import align_moe, qlen1_kernels
 from atomrl.engine.import_hooks import after_import
-from atomrl.lumen.models.qwen3_atom import stable_mm
+from atomrl.lumen.models.qwen3.qwen3_atom import stable_mm
 from atomrl.lumen.ops import aligned_bf16
 
 logger = logging.getLogger("atomrl.alignment.decode")

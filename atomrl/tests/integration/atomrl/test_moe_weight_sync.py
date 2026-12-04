@@ -10,7 +10,7 @@ relies on: a 3D ``loaded_weight`` selects the full-load branch, ``w1``/``w3``
 address the first/second half of ``w13_weight`` along the intermediate dim, and
 a non-local expert id makes the loader return False instead of writing.
 
-Run: python -m pytest atomrl/tests/atomrl/test_moe_weight_sync.py
+Run: python -m pytest atomrl/tests/integration/atomrl/test_moe_weight_sync.py
 """
 
 import os

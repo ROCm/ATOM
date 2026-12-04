@@ -294,7 +294,7 @@ def _apply_lumen_fp8(model: nn.Module, quant_config: dict[str, Any]) -> nn.Modul
     if os.environ.get("ATOMRL_CONSISTENT", "0") == "1":
         # Train-inference consistency replaces the Lumen features: every op of
         # the forward runs the kernel ATOM rollout runs.
-        from atomrl.lumen.models.qwen3_atom import enable_atom_forward
+        from atomrl.lumen.models.qwen3.qwen3_atom import enable_atom_forward
 
         fp8 = bool(
             (quant_config or {}).get("fp8") or os.environ.get("LUMEN_FP8", "0") == "1"
