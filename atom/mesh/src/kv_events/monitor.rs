@@ -34,7 +34,7 @@ use super::{
     model::{DropReason, KvEvent},
     rank_state::{Admit, RankState, Trust},
     source::KvEventSource,
-    wire::{self, DecodedBatch},
+    wire::{self, DecodedBatch, Followed, OpenBatch},
 };
 use crate::{
     core::{Worker, WorkerType},
@@ -56,7 +56,9 @@ const HELD_BATCHES: usize = 1024;
 const REPLAY_DONE: [u8; 8] = [0xff; 8];
 
 /// A batch and its seq.
-type Batch = (u64, DecodedBatch);
+/// A batch and its seq. Which of its events are of the group followed is judged as it is
+/// applied, in the order of the stream: it may be held behind a replay until then.
+type Batch = (u64, OpenBatch);
 /// What a socket reports of its connections.
 type SocketEvents = futures::channel::mpsc::Receiver<SocketEvent>;
 
@@ -122,6 +124,10 @@ pub struct SourceStatus {
     pub dp_rank: u32,
     #[serde(flatten)]
     pub source: KvEventSource,
+    /// The KV cache group followed, once a store has named its kind: a hybrid model's
+    /// full-attention group. Null of a source whose events name no kind, as ATOM's, and
+    /// group 0 is followed.
+    pub kv_cache_group: Option<u32>,
     pub connected: bool,
     /// Why the subscription stopped, if it did: its socket could not connect or subscribe.
     pub error: Option<String>,
@@ -379,7 +385,7 @@ async fn follow(
     let replay = source.replay_endpoint.as_deref();
     let mut rank = Rank {
         dp_rank,
-        block_size: source.block_size,
+        followed: Followed::new(source.block_size),
         status,
         admission: RankState::default(),
         holder,
@@ -425,7 +431,7 @@ async fn follow(
 /// A followed rank: what its stream carried, and where its batches go.
 struct Rank {
     dp_rank: u32,
-    block_size: u32,
+    followed: Followed,
     status: Arc<Mutex<SourceStatus>>,
     admission: RankState,
     holder: Option<Arc<Holder>>,
@@ -455,7 +461,7 @@ impl Rank {
 
     /// The batch in `[topic, seq, payload]`, or None, counted, if there is none.
     fn decode(&self, frames: &[Bytes]) -> Option<Batch> {
-        match batch(frames, self.block_size, self.dp_rank) {
+        match batch(frames, &self.followed, self.dp_rank) {
             Ok(batch) => Some(batch),
             Err(e) => {
                 let mut status = self.status.lock();
@@ -471,21 +477,23 @@ impl Rank {
     /// Applies the batch unless it was already. A batch with batches missing before it
     /// is returned, with the first missing seq, when `replay`; else they are given up.
     async fn admit(&mut self, (seq, batch): Batch, replay: bool) -> Option<(u64, Batch)> {
-        let clears = batch.events.contains(&KvEvent::Cleared);
-        let reset = match self.admission.admit(seq, batch.ts, clears) {
+        let reset = match self.admission.admit(seq, batch.ts, batch.clears()) {
             Admit::Apply => false,
             Admit::ClearAndApply => true,
             Admit::Duplicate => return None,
             Admit::Missing { from } if replay => return Some((from, (seq, batch))),
             Admit::Missing { .. } => self.admission.lose(seq, batch.ts) == Admit::ClearAndApply,
         };
-        record(
-            &mut self.status.lock(),
-            self.admission.trust(),
-            seq,
-            &batch,
-            reset,
-        );
+        if reset {
+            // Nothing is held of the rank from here, and its engine may be another.
+            self.followed.start_over();
+        }
+        let batch = batch.judge(&mut self.followed);
+        {
+            let mut status = self.status.lock();
+            status.kv_cache_group = self.followed.group();
+            record(&mut status, self.admission.trust(), seq, &batch, reset);
+        }
         if let Some(holder) = &self.holder {
             holder.write(reset, batch.events).await;
         }
@@ -608,7 +616,7 @@ impl Rank {
 }
 
 /// A message's seq and batch: `[topic, seq as 8 big-endian bytes, payload]`.
-fn batch(frames: &[Bytes], block_size: u32, dp_rank: u32) -> Result<Batch, String> {
+fn batch(frames: &[Bytes], followed: &Followed, dp_rank: u32) -> Result<Batch, String> {
     let [_topic, seq, payload] = frames else {
         return Err(format!(
             "{} frames, not [topic, seq, payload]",
@@ -616,7 +624,7 @@ fn batch(frames: &[Bytes], block_size: u32, dp_rank: u32) -> Result<Batch, Strin
         ));
     };
     let seq = seq.as_ref().try_into().map_err(|_| "seq is not 8 bytes")?;
-    let batch = wire::decode(payload, block_size).map_err(|e| e.to_string())?;
+    let batch = wire::open(payload, followed).map_err(|e| e.to_string())?;
     match batch.dp_rank {
         Some(rank) if rank != dp_rank => Err(format!("a batch of DP rank {rank}")),
         _ => Ok((u64::from_be_bytes(seq), batch)),
@@ -813,7 +821,7 @@ mod tests {
         };
         Rank {
             dp_rank: 1,
-            block_size: 4,
+            followed: Followed::new(4),
             status: Arc::new(Mutex::new(status)),
             admission: RankState::default(),
             holder: None,
@@ -821,7 +829,8 @@ mod tests {
     }
 
     fn decoded(seq: u64, payload: &Bytes) -> Batch {
-        batch(&[Bytes::new(), seq_frame(seq), payload.clone()], 4, 1).unwrap()
+        let frames = [Bytes::new(), seq_frame(seq), payload.clone()];
+        batch(&frames, &Followed::new(4), 1).unwrap()
     }
 
     #[tokio::test]
@@ -988,6 +997,78 @@ mod tests {
         );
         rank.admit(decoded(3, &payload("[]", 1)), false).await;
         assert_eq!(rank.status.lock().resets, 1);
+    }
+
+    /// A hybrid model's store, which names its full-attention group, and a removal of it.
+    fn group_store(group: u32, hashes: &str, tokens: &str) -> String {
+        format!(
+            r#"[{{"type": "BlockStored", "block_hashes": {hashes}, "token_ids": {tokens}, "block_size": 4, "medium": "GPU", "group_idx": {group}, "kv_cache_spec_kind": "mla_attention"}}]"#
+        )
+    }
+
+    fn group_removal(group: u32, hash: u64) -> String {
+        format!(
+            r#"[{{"type": "BlockRemoved", "block_hashes": [{hash}], "medium": "GPU", "group_idx": {group}}}]"#
+        )
+    }
+
+    /// A live batch held behind a replay is judged once the batches replayed are applied:
+    /// its removal arrived before the store that names its group, and is of that group.
+    #[tokio::test]
+    async fn a_batch_held_behind_a_replay_is_judged_after_the_batches_replayed() {
+        let (endpoint, replay_endpoint) = (free_endpoint(), free_endpoint());
+        let mut router = RouterSocket::new();
+        router.bind(&replay_endpoint).await.unwrap();
+        let mut publisher = bind(&endpoint).await;
+        let monitor = KvEventMonitor::start().unwrap();
+        let source = KvEventSource {
+            endpoint,
+            topic: "kv".into(),
+            block_size: 4,
+            replay_endpoint: Some(replay_endpoint),
+            ..Default::default()
+        };
+        monitor.attach(WORKER, "model", "regular", 1, source);
+        let base = clear_until(&mut publisher, &monitor, |s| s.batches > 0).await;
+        assert_eq!(base.kv_cache_group, None);
+
+        // seq 1, the store that names group 4, never arrives live. seq 2 asks for its
+        // replay, and seq 3, the removal, arrives before the replay does.
+        let second = payload("[]", 1);
+        send(&mut publisher, "kv", 2, second.clone()).await;
+        let peer = request(&mut router, 1).await;
+        publish(&mut publisher, "kv", 3, &group_removal(4, 12), 1).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let stored = group_store(4, "[11, 12]", "[1, 2, 3, 4, 5, 6, 7, 8]");
+        answer(&mut router, &peer, &[(1, payload(&stored, 1)), (2, second)]).await;
+
+        indexed(&monitor, 1, 4).await;
+        let status = status_once(&monitor, |s| s.replays == 1 && s.last_seq == Some(3)).await;
+        assert_eq!((status.failed_replays, status.resets), (0, base.resets));
+        assert_eq!(status.kv_cache_group, Some(4));
+        assert_eq!((status.stored_blocks, status.removed_blocks), (2, 1));
+        assert_eq!(status.dropped_events, BTreeMap::new());
+    }
+
+    /// A rank that starts over forgets the group its stores named: the engine that follows
+    /// may give its full-attention group another index.
+    #[tokio::test]
+    async fn a_rank_that_starts_over_names_its_group_anew() {
+        let mut rank = rank();
+        let stored = |group| payload(&group_store(group, "[11]", "[1, 2, 3, 4]"), 1);
+        rank.admit(decoded(0, &payload(CLEAR, 1)), false).await;
+        rank.admit(decoded(1, &stored(4)), false).await;
+        assert_eq!(rank.status.lock().kv_cache_group, Some(4));
+
+        // The connection is lost and the engine restarts, its stream at seq 0 again.
+        rank.disconnected();
+        rank.admit(decoded(0, &payload(CLEAR, 1)), false).await;
+        assert_eq!(rank.status.lock().kv_cache_group, None);
+        rank.admit(decoded(1, &stored(2)), false).await;
+        let status = rank.status.lock().clone();
+        assert_eq!((status.kv_cache_group, status.resets), (Some(2), 1));
+        assert_eq!(status.stored_blocks, 2);
+        assert_eq!(status.dropped_events, BTreeMap::new());
     }
 
     #[tokio::test]
@@ -1173,11 +1254,14 @@ mod tests {
         let seq = Bytes::copy_from_slice(&7u64.to_be_bytes());
         let frames = |frames: &[&Bytes]| frames.iter().map(|&f| f.clone()).collect::<Vec<_>>();
         let topic = Bytes::new();
-        let (seq_no, decoded) = batch(&frames(&[&topic, &seq, &payload]), 4, 1).unwrap();
+        let (seq_no, opened) =
+            batch(&frames(&[&topic, &seq, &payload]), &Followed::new(4), 1).unwrap();
+        assert!(opened.clears());
+        let decoded = opened.judge(&mut Followed::new(4));
         assert_eq!((seq_no, decoded.events), (7, vec![KvEvent::Cleared]));
-        assert!(batch(&frames(&[&topic, &seq, &payload]), 4, 2).is_err());
-        assert!(batch(&frames(&[&seq, &payload]), 4, 1).is_err());
-        assert!(batch(&frames(&[&topic, &payload, &payload]), 4, 1).is_err());
-        assert!(batch(&frames(&[&topic, &seq, &seq]), 4, 1).is_err());
+        assert!(batch(&frames(&[&topic, &seq, &payload]), &Followed::new(4), 2).is_err());
+        assert!(batch(&frames(&[&seq, &payload]), &Followed::new(4), 1).is_err());
+        assert!(batch(&frames(&[&topic, &payload, &payload]), &Followed::new(4), 1).is_err());
+        assert!(batch(&frames(&[&topic, &seq, &seq]), &Followed::new(4), 1).is_err());
     }
 }
