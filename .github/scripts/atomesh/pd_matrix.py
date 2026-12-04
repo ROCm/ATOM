@@ -425,6 +425,16 @@ def build_cell(
             f"{suite_cfg.get('name', model_name)} needs at least "
             f"{required_nodes} node(s)"
         )
+    # Held submit (pd_held_submit.sh): one list for every cell. A cell's ranks
+    # take its first nodes in order, the prefill side first.
+    held_nodes = resolve_nodes(os.environ.get("ATOMESH_HELD_NODES", "").strip())
+    if held_nodes:
+        if len(held_nodes) < required_nodes:
+            raise ValueError(
+                f"{suite_cfg.get('name', model_name)} needs {required_nodes} "
+                f"held node(s), ATOMESH_HELD_NODES names {len(held_nodes)}"
+            )
+        nodes = held_nodes[:required_nodes]
     num_nodes = (
         required_nodes if not nodes or requires_explicit_candidate_nodes else len(nodes)
     )

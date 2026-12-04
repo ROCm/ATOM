@@ -40,9 +40,10 @@ def _bf16_vector(t, n: int) -> bool:
 
 
 class MonoDraftContext:
-    """The draft's context weights bound for the launch, its buffers and an
-    S-row step's build. ``tp``: the attention TP group the projection's
-    columns are split over."""
+    """The draft's context weights bound for the launch, its norms'
+    epsilons (an S-row step's build: ``StepPlan.draft_ctx_key``) and its
+    buffers. ``tp``: the attention TP group the projection's columns are
+    split over."""
 
     @classmethod
     def bind(cls, draft, tp: int, max_rows: int, dev) -> "MonoDraftContext | None":
@@ -61,7 +62,6 @@ class MonoDraftContext:
         fused, tail = draft._context_kv_fusion(), draft._draft_kv_tail_fusion()
         layers = draft.context_layers
         kv_norms = [a.kv_norm.weight for a in layers]
-        self.tp = tp
         self.proj, self.wkv = (proj.weight, proj.weight_scale), fused[:2]
         self.mnorm_w, self.mnorm_eps = mnorm.weight, float(mnorm.eps)
         self.kv_norms, self.kv_eps = kv_norms, float(tail[1])
@@ -130,18 +130,12 @@ class MonoDraftContext:
         ]
         return next((why for ok, why in checks if not ok), None)
 
-    def build(self, rows: int):
-        """An S-row step's launcher."""
-        return dc.build_draft_ctx(
-            dc.DraftCtxBuild(
-                rows=rows, tp=self.tp, mnorm_eps=self.mnorm_eps, kv_eps=self.kv_eps
-            )
-        )
-
     def launch(self, launcher, taps, positions, cache, step, peers: dict) -> bool:
         """The step's context rows into the draft's fp8 windows on
         ``launcher`` (the step's build), True if it ran; False leaves them to
-        the original path."""
+        the original path (also where the width has no build of it)."""
+        if launcher is None:
+            return False
         args = self._args(taps, positions, cache, step, peers)
         if args is None:
             return False

@@ -35,7 +35,8 @@ from atom.models.deepseek_v4.mono.config import (
 from atom.models.deepseek_v4.mono.runtime import require_resident_grid
 from atom.models.deepseek_v4.mono.state import Dsv4Variant
 from atom.models.deepseek_v4.mono.weights import pack_layer_weights
-from atom.mono.runtime.compile import compile_only, kernel_names, launcher_resources
+from atom.mono.runtime.code_objects import kernel_names, launcher_resources
+from atom.mono.runtime.compile import compile_only
 from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
 
 logger = logging.getLogger("atom")
