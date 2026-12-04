@@ -186,7 +186,9 @@ class _AddRMSNormFn(torch.autograd.Function):
         if grad_residual is not None:
             dx = dx + grad_residual.reshape(-1, grad_residual.shape[-1])
         dx = dx.view(ctx.shape)
-        return dx, dx, dw, None
+        # Two inputs, two storages. Autograd may accumulate each gradient in
+        # place, and one shared tensor would be added into twice.
+        return dx, dx.clone(), dw, None
 
 
 def _rmsnorm_rows_backward(grad, x, weight, eps, dim):
