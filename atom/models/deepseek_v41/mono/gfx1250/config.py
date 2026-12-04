@@ -21,28 +21,18 @@ MAX_ROWS = MAX_REQUESTS * ROWS_PER_REQ
 NL, NDR = 40, 3  # target layers, draft stages
 
 
-A0_REVISION = 0  # the HSA ASIC revision of an A0 part (a B0 reports 1)
+def device_refusal() -> str | None:
+    """Why the process's environment cannot run the single-launch step, from what is known before anything is built, or
+    None (no GPU: nothing to refuse here). What the built code objects ask of the device -- their ISA and wave width, and
+    the CTAs it keeps resident -- is ``admission_refusal``; that is also what refuses an A0 (its ISA is not the code
+    object's)."""
+    import torch
 
-
-def device_refusal(props=None, revision=None) -> str | None:
-    """Why the device this process runs on cannot take the single-launch step, from what is known before anything is
-    built, or None. ``props``: ``torch.cuda.get_device_properties`` of the current device (None: that one; no GPU: no
-    refusal here); ``revision``: its ASIC revision (None: asked of the HSA agent, ``device_query.asic_revision``). What
-    the built code objects ask of the device -- their ISA and wave width, and the CTAs it keeps resident -- is
-    ``admission_refusal``."""
-    if props is None:
-        import torch
-
-        if not torch.cuda.is_available():
-            return None
-        props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    # an A0 part (ASIC revision 0): the step's code is validated on B0 only, whatever its CU count and ISA name
-    if revision is None:
-        revision = _query.asic_revision(props)
-    if revision == A0_REVISION:
-        return "device is gfx1250 A0 (ASIC revision 0): single-launch step is built and validated for B0 only"
+    if not torch.cuda.is_available():
+        return None
     # a CU mask in this process's environment: the launch's 16-CTA clusters do not dispatch on a masked device (measured on
-    # g21: HSA_CU_MASK = 192 CUs hangs even a kernel with no handoff) -- a refusal of the environment, not a switch
+    # g21: HSA_CU_MASK = 192 CUs hangs even a kernel with no handoff), and HSA / torch / the occupancy query all still
+    # report the unmasked device (measured on a B0) -- a refusal of the environment, not a switch
     mask = os.environ.get("HSA_CU_MASK", "").strip()
     if mask:
         return f"HSA_CU_MASK={mask} (a masked device does not dispatch the step's clusters of {_dims.CL})"
