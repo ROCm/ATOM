@@ -83,6 +83,7 @@ def _markov_sample_stage1(
     BLOCK_ROW: tl.constexpr,
     BLOCK_V: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    ROWS_FIRST: tl.constexpr = False,
 ):
     """One (V tile, row tile): the greedy op's stage 1 (bias GEMV, base
     logits, the tile's (max, lowest id) of the logits), then scale by 1/T,
@@ -95,9 +96,18 @@ def _markov_sample_stage1(
     rank's shard of it (`dspark_markov_sample_tp`), whose published ids are
     global. The partials are ``[tiles, ...]`` with tiles ``stride_part`` apart
     (``num_rows`` unless they are interleaved for one gather).
+
+    ``ROWS_FIRST`` launches the grid ``(row tiles, V tiles)``: a V tile's row
+    tiles run next to each other and share its W2 slice in L2 rather than
+    each fetching it from HBM. Every program computes what it did.
     """
-    tile = tl.program_id(0)
-    offs_row = tl.program_id(1) * BLOCK_ROW + tl.arange(0, BLOCK_ROW)
+    if ROWS_FIRST:
+        tile = tl.program_id(1)
+        row_tile = tl.program_id(0)
+    else:
+        tile = tl.program_id(0)
+        row_tile = tl.program_id(1)
+    offs_row = row_tile * BLOCK_ROW + tl.arange(0, BLOCK_ROW)
     offs_v = tile * BLOCK_V + tl.arange(0, BLOCK_V)
     row_mask = offs_row < num_rows
     v_mask = offs_v < vocab_size
@@ -157,6 +167,15 @@ def _markov_sample_stage1(
         tl.max(scaled, axis=1),
         mask=row_mask,
     )
+
+
+def _stage1_grid(geometry) -> tuple[int, int]:
+    """`_markov_sample_stage1`'s grid: ``(row tiles, V tiles)`` (its
+    ``ROWS_FIRST``) once there is more than one row tile, so the row tiles
+    of one V tile share its W2 slice; ``(V tiles, 1)`` otherwise."""
+    if geometry.row_tiles > 1:
+        return (geometry.row_tiles, geometry.v_tiles)
+    return (geometry.v_tiles, geometry.row_tiles)
 
 
 def _dspark_markov_sample_fake(
@@ -335,10 +354,9 @@ def dspark_markov_sample(
     # Stage 1's GEMV keeps the greedy op's narrow V tile (its accumulator is the
     # MFMA one); the q stages tile wide, because they only stream.
     geometry = markov_launch_geometry(num_rows, vocab_size)
-    gemv_tiles = geometry.v_tiles
     work = carve(scratch, _sample_scratch(num_rows, vocab_size))
 
-    _markov_sample_stage1[(gemv_tiles, geometry.row_tiles)](
+    _markov_sample_stage1[_stage1_grid(geometry)](
         base_logits,
         prev_ids,
         markov_w1,
@@ -363,6 +381,7 @@ def dspark_markov_sample(
         BLOCK_ROW=geometry.block_row,
         BLOCK_V=BLOCK_V,
         BLOCK_K=BLOCK_K,
+        ROWS_FIRST=geometry.row_tiles > 1,
         num_warps=geometry.num_warps,
         num_stages=2,
     )
@@ -482,12 +501,11 @@ def dspark_markov_sample_tp(
     if num_rows == 0:
         return
     geometry = markov_launch_geometry(num_rows, local_vocab)
-    gemv_tiles = geometry.v_tiles
     work = carve(
         scratch, _sample_tp_scratch(num_rows, vocab_size, world, q_ids.shape[1])
     )
     parts = work.parts
-    _markov_sample_stage1[(gemv_tiles, geometry.row_tiles)](
+    _markov_sample_stage1[_stage1_grid(geometry)](
         base_logits,
         prev_ids,
         markov_w1,
@@ -512,6 +530,7 @@ def dspark_markov_sample_tp(
         BLOCK_ROW=geometry.block_row,
         BLOCK_V=BLOCK_V,
         BLOCK_K=BLOCK_K,
+        ROWS_FIRST=geometry.row_tiles > 1,
         num_warps=geometry.num_warps,
         num_stages=2,
     )
