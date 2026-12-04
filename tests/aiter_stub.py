@@ -420,6 +420,19 @@ def atom_without_aiter():
             yield load
 
 
+def _binds_flydsl_stand_in(module) -> bool:
+    """Whether ``module`` holds a FlyDSL stand-in (a `flydsl` module served by
+    `_FlydslFinder`, or a name read from one)."""
+    for value in vars(module).values():
+        if isinstance(value, MagicMock):
+            return True
+        if isinstance(value, types.ModuleType) and (
+            value.__name__ == "flydsl" or value.__name__.startswith("flydsl.")
+        ):
+            return True
+    return False
+
+
 class _FlydslFinder(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path, target=None):
         if fullname == "flydsl" or fullname.startswith("flydsl."):
@@ -434,10 +447,11 @@ def stubbed_flydsl():
     """Serve `flydsl` imports from MagicMock stand-ins where FlyDSL is not
     installed (the CPU job), for modules that only import FlyDSL kernels; a host
     with FlyDSL keeps it. The stand-ins are dropped again afterwards, and so is
-    every ATOM module first imported under them (a consumer bound to a
-    stand-in), with its binding on its parent package, as `atom_under_stubs`
-    does: on a host whose real AITER imports ATOM directly, nothing else would
-    drop them, and a later test would reuse them."""
+    every ATOM or AITER module first imported under them (a consumer bound to
+    a stand-in, e.g. an AITER FlyDSL kernel module an ATOM module imports), with
+    its binding on its parent package, as `atom_under_stubs` does: on a host
+    whose real AITER imports ATOM directly, nothing else would drop them, and a
+    later import would reuse them and hide a missing FlyDSL."""
     if importlib.util.find_spec("flydsl") is not None:
         yield
         return
@@ -449,7 +463,12 @@ def stubbed_flydsl():
     finally:
         sys.meta_path.remove(finder)
         for name in list(sys.modules):
-            if name in before or not (name.split(".")[0] in ("flydsl", "atom")):
+            top = name.split(".")[0]
+            if name in before or top not in ("flydsl", "atom", "aiter"):
+                continue
+            # An AITER module only when it bound a stand-in: dropping the rest
+            # would re-import real AITER modules (and re-register their ops).
+            if top == "aiter" and not _binds_flydsl_stand_in(sys.modules[name]):
                 continue
             module = sys.modules.pop(name)
             parent_name, _, child = name.rpartition(".")

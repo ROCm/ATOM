@@ -156,9 +156,9 @@ def test_a_stand_in_set_on_an_installed_parent_is_still_one(monkeypatch):
 
 
 def test_stubbed_flydsl_drops_the_atom_consumers_it_served(monkeypatch, tmp_path):
-    """Where FlyDSL is missing, an ATOM module first imported under the
-    stand-ins is dropped afterwards with its parent binding, as the stand-ins
-    are; a module imported before stays."""
+    """Where FlyDSL is missing, an ATOM or AITER module first imported under
+    the stand-ins is dropped afterwards with its parent binding, as the
+    stand-ins are; a module imported before stays."""
     import atom
 
     pkg = tmp_path / "atom" / "_flydsl_consumer_pkg"
@@ -179,6 +179,16 @@ def test_stubbed_flydsl_drops_the_atom_consumers_it_served(monkeypatch, tmp_path
     with stubbed_flydsl():
         consumer = importlib.import_module("atom._flydsl_consumer_pkg.consumer")
         assert isinstance(consumer.KERNEL, types.ModuleType)
+        # An AITER module first imported here that bound a stand-in (a FlyDSL
+        # kernel module an ATOM consumer pulls in) goes too; one that did not
+        # stays (dropping it would re-import a real AITER module).
+        bound = types.ModuleType("aiter._flydsl_consumer_probe")
+        bound.fx = sys.modules["flydsl.expr"]
+        monkeypatch.setitem(sys.modules, bound.__name__, bound)
+        plain = types.ModuleType("aiter._plain_probe")
+        monkeypatch.setitem(sys.modules, plain.__name__, plain)
+    assert "aiter._flydsl_consumer_probe" not in sys.modules
+    assert sys.modules["aiter._plain_probe"] is plain
     assert "atom._flydsl_consumer_pkg.consumer" not in sys.modules
     assert "atom._flydsl_consumer_pkg" not in sys.modules
     assert not hasattr(atom, "_flydsl_consumer_pkg")
