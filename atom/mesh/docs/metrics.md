@@ -116,11 +116,11 @@ Defaults are the CLI defaults.
 | | `no_tokens` | The request has no tokens: no worker. | |
 | `dp_sticky` | `hit`, `new`, `rebind`, `expired` | See [session affinity](#session-affinity). | |
 | | `no_session` | No `x-session-id` header: the least-loaded worker. | |
-| `agentic` | `hit` | The lowest [prefill cost](agentic_cost.md); the KV event index says it holds the longest prefix. | ratio, estimate |
-| | `relocate` | The lowest cost, though the index says another worker holds a longer prefix: that worker's queue outweighs the reuse. | ratio, estimate when the index knows the worker |
+| `agentic` | `hit` | The lowest [prefill cost](agentic_cost.md); the KV event index says it holds the longest prefix, the tiers below its device counted at their weights. | ratio, estimate unless the store the worker reads gave no answer |
+| | `relocate` | The lowest cost, though the index says another worker holds a longer prefix: that worker's queue outweighs the reuse, whatever the selected worker copies or restores. | ratio, estimate when the index knows the worker and its store answered |
 | | `miss` | The lowest cost; by the index, no candidate holds any of the prompt. | ratio, estimate when the index knows the worker |
-| | `shared` | The lowest cost, where the selected worker's engine copies part of the prefix in from the device pools of its share group, counted at `--kv-share-weight` per token (0 by default, so the branch appears only once the flag is set). | ratio, estimate |
-| | `host` | The same, where it restores part of the prefix from its own host memory, counted at `--kv-host-weight` per token (0 by default), and copies nothing in. | ratio, estimate |
+| | `shared` | A `hit` where the selected worker's engine copies part of the prefix in from the device pools of its share group, counted at `--kv-share-weight` per token (0 by default, so the branch appears only once the flag is set). | ratio, estimate as `hit` |
+| | `host` | A `hit` where it restores part of the prefix from its own host memory, counted at `--kv-host-weight` per token (0 by default), and copies nothing in. | ratio, estimate as `hit` |
 | | `text_hit` | The request cannot match the index (no tokens, media, or no candidate's events indexed): the lowest cost, crediting the healthy candidate holding the longest match in the text tree. | ratio, estimate |
 | | `text_relocate` | The same, but another worker holds the longest text match. | ratio |
 | | `text_miss` | The same; nothing in the text tree matches. | ratio |
@@ -256,8 +256,10 @@ between planning and reservation.
 `estimated` and `actual` compare like for like.
 `agentic` estimates what the selected worker holds on its device and takes
 from every tier below it that counts, at one token each whatever the tier's
-weight: the weights rank the workers, and the engine reports a restored, copied
-or loaded token cached like any other.
+weight: the weights rank the workers, and an engine reports a token it
+restored, copied or loaded cached like any other (vLLM by its source, to be
+confirmed on a run, as above). Where the store the selected worker reads gave
+no answer the decision has no estimate, as `cache_aware`'s.
 
 On the tree's branches, the two differ because the ratio counts characters
 while the engine counts tokens in blocks, and the tree does not see engine
