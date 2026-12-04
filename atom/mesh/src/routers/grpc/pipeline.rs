@@ -19,7 +19,7 @@ use crate::{
         WorkerRegistry, UNKNOWN_MODEL_ID,
     },
     observability::metrics::{bool_to_static_str, metrics_labels, MeshMetrics},
-    policies::PolicyRegistry,
+    policies::{PolicyRegistry, RouteLease},
     protocols::{
         chat::{ChatCompletionRequest, ChatCompletionResponse},
         generate::GenerateRequest,
@@ -267,8 +267,8 @@ impl Pipeline {
         payload: &mut GenerationPayload,
         ctx: &ResponseContext,
     ) -> Result<TokenHandle, Response> {
-        let placement = self.plan_for(payload, ctx).await?;
-        let loads = PlanLoads::reserve(&placement, ctx.headers.as_ref());
+        let (placement, lease) = self.plan_for(payload, ctx).await?;
+        let loads = PlanLoads::reserve(&placement, ctx.headers.as_ref()).with_lease(lease);
         self.engine
             .dispatch(&placement, loads, payload, DispatchContext::of(ctx))
             .await
@@ -279,7 +279,7 @@ impl Pipeline {
         &self,
         payload: &GenerationPayload,
         resp_ctx: &ResponseContext,
-    ) -> Result<PlacementPlan, Response> {
+    ) -> Result<(PlacementPlan, Option<RouteLease>), Response> {
         let tokens = if payload.token_ids.is_empty() {
             None
         } else {
@@ -297,7 +297,7 @@ impl Pipeline {
             media_count: 0,
         };
         self.planner
-            .plan(&descriptor)
+            .plan_tracked(&descriptor)
             .await
             .map_err(|e| placement_err_to_response_log(e, resp_ctx.model_id.as_deref()))
     }

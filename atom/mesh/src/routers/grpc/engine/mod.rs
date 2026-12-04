@@ -19,6 +19,7 @@ use http::HeaderMap;
 
 use crate::core::placement::PlacementPlan;
 use crate::core::{Worker, WorkerLoadGuard};
+use crate::policies::RouteLease;
 use crate::routers::grpc::engine::proto_stream_wrapper::{
     ProtoGenerateRequest, ProtoResponseVariant, ProtoStream,
 };
@@ -82,6 +83,19 @@ impl PlanLoads {
         }
     }
 
+    /// Follow the request for the policy that selected the worker that prefills it
+    /// (`PdPlanner::plan_tracked`): `lease` goes with that worker's load, which tells
+    /// the policy when the prefill ends and that the request left.
+    pub(crate) fn with_lease(self, lease: Option<RouteLease>) -> Self {
+        match self {
+            Self::Single(load) => Self::Single(load.with_lease(lease)),
+            Self::Pair { prefill, decode } => Self::Pair {
+                prefill: prefill.with_lease(lease),
+                decode,
+            },
+        }
+    }
+
     /// P's load, for P's leg, and the loads left.
     fn take_prefill(self) -> (Option<WorkerLoadGuard>, Self) {
         match self {
@@ -90,8 +104,8 @@ impl PlanLoads {
         }
     }
 
-    /// `handle`, holding these loads until it drops; their prefill charges end at its
-    /// first output, as HTTP's proxy body ends them at its first frame.
+    /// `handle`, holding these loads until it drops; their prefills end at its first
+    /// output, as HTTP's proxy body ends them at its first frame.
     pub(crate) fn held_by(self, handle: TokenHandle) -> TokenHandle {
         let loads = match self {
             Self::Single(load) => vec![load],
@@ -124,8 +138,16 @@ impl PrefillLeg {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<TokenChunk, EngineError>>> {
         let item = Pin::new(&mut self.handle).poll_next(cx);
-        if let Poll::Ready(None | Some(Err(_)) | Some(Ok(TokenChunk::Complete { .. }))) = &item {
-            self.load = None;
+        match &item {
+            // P ended its prefill: the policy that follows the request is told.
+            Poll::Ready(None | Some(Ok(TokenChunk::Complete { .. }))) => {
+                if let Some(load) = self.load.take() {
+                    load.complete();
+                }
+            }
+            // A failed prefill leaves as one that never finished.
+            Poll::Ready(Some(Err(_))) => self.load = None,
+            _ => {}
         }
         item
     }
@@ -171,7 +193,7 @@ impl Stream for HoldingLoads {
         if let Poll::Ready(Some(Ok(_))) = &item {
             self.loads
                 .iter_mut()
-                .for_each(WorkerLoadGuard::release_prefill);
+                .for_each(WorkerLoadGuard::prefill_complete);
         }
         item
     }

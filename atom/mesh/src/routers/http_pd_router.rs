@@ -726,9 +726,21 @@ impl PDRouter {
         })
     }
 
+    #[cfg(any(test, feature = "ext-proc"))]
     pub(crate) fn reserve_pair(
         &self,
         plan: PlacementPlan,
+        headers: Option<&HeaderMap>,
+    ) -> Result<Arc<ReservedPair>, Response> {
+        self.reserve_tracked(plan, None, headers)
+    }
+
+    /// [`Self::reserve_pair`], following the request on its prefill worker for the
+    /// policy that selected it (`PdPlanner::plan_tracked`'s lease).
+    fn reserve_tracked(
+        &self,
+        plan: PlacementPlan,
+        lease: Option<crate::policies::RouteLease>,
         headers: Option<&HeaderMap>,
     ) -> Result<Arc<ReservedPair>, Response> {
         let PlacementPlan::Pair {
@@ -747,11 +759,15 @@ impl PDRouter {
         // Under idx2idx the planner selects decode first, and a prefill idx2idx keeps unless
         // none is available, when this keeps the selected one too. It moves a prefill only
         // if health or membership changed since planning.
+        let selected = prefill.url().to_string();
         let prefill = if matches!(self.backend, BackendType::Atom) {
             self.apply_atom_pd_rank_mapping_policy(prefill, &decode)
         } else {
             prefill
         };
+        // A prefill moved off the worker its policy selected never runs there: the
+        // lease ends here, as for a prefill that did not finish.
+        let lease = lease.filter(|_| prefill.url() == selected);
         for (worker, kind, policy) in [
             (&prefill, metrics_labels::WORKER_PREFILL, prefill_policy),
             (&decode, metrics_labels::WORKER_DECODE, decode_policy),
@@ -765,7 +781,9 @@ impl PDRouter {
         }
         Ok(Arc::new(ReservedPair {
             load: parking_lot::Mutex::new(Some([
-                WorkerLoadGuard::new(prefill.clone(), headers).with_prefill_tokens(prefill_tokens),
+                WorkerLoadGuard::new(prefill.clone(), headers)
+                    .with_prefill_tokens(prefill_tokens)
+                    .with_lease(lease),
                 WorkerLoadGuard::new(decode.clone(), headers),
             ])),
             canceled: tokio::sync::watch::channel(false).0,
@@ -1255,11 +1273,11 @@ impl PDRouter {
             stream: context.is_stream,
             media_count: context.media_count,
         };
-        let plan = planner
-            .plan(&descriptor)
+        let (plan, lease) = planner
+            .plan_tracked(&descriptor)
             .await
             .map_err(|error| placement_err_to_response(error, context.model_id))?;
-        self.reserve_pair(plan, context.headers.as_deref())
+        self.reserve_tracked(plan, lease, context.headers.as_deref())
     }
 
     async fn execute_reserved(
@@ -1403,7 +1421,7 @@ impl PDRouter {
         // A failed prefill (its status and P's body, or a transport error) ends
         // D: D would otherwise wait for KV that never comes.
         let work = async move {
-            let _prefill_guard = prefill_guard;
+            let mut prefill_guard = prefill_guard;
             let res = prefill_router
                 .send_worker(prefill_post, prefill_worker, prefill_headers.as_ref())
                 .await
@@ -1433,6 +1451,7 @@ impl PDRouter {
             if let Err(error) = res.drain().await {
                 warn!(%error, "failed to drain prefill response");
             }
+            prefill_guard.prefill_complete();
             Ok(())
         };
         let mut prefill_task = PrefillTask::spawn(work, placement.canceled.subscribe());
@@ -1769,7 +1788,7 @@ impl PDRouter {
                 )
             })?;
             // P has completed its work; D's output stream must not keep P loaded.
-            drop(prefill_guard);
+            prefill_guard.complete();
             (prefill_body, None)
         };
 
@@ -2083,13 +2102,16 @@ impl PDRouter {
                 done = async { prefill_end.as_mut().unwrap().await }, if prefill_end.is_some() => {
                     // P's prefill ended: release its load now, not at D's answer.
                     prefill_end = None;
-                    guard = None;
+                    let ended = guard.take();
                     if let Err(e) = done {
                         error!(
                             "ATOM prefill {} request_id={} {} before decode answered",
                             prefill_url, correlation, e
                         );
                         return Err(error::bad_gateway("prefill_error", e));
+                    }
+                    if let Some(ended) = ended {
+                        ended.complete();
                     }
                 }
                 result = &mut decode_send => break result,
@@ -2112,13 +2134,13 @@ impl PDRouter {
         let prefill_url = prefill_url.to_string();
         let correlation = correlation.to_string();
         tokio::spawn(crate::observability::route_trace::carry(async move {
-            if let Err(e) = prefill_end.await {
-                warn!(
+            match prefill_end.await {
+                Ok(()) => guard.complete(),
+                Err(e) => warn!(
                     "ATOM prefill {} request_id={} {} after decode answered",
                     prefill_url, correlation, e
-                );
+                ),
             }
-            drop(guard);
         }));
         Ok((decode_result, None))
     }
@@ -2195,7 +2217,7 @@ impl PDRouter {
                 response.drain().await.map_err(|e| {
                     ChunkedError::Response(error::bad_gateway("prefill_read_error", e.to_string()))
                 })?;
-                drop(prefill_guard);
+                prefill_guard.complete();
                 Ok(())
             },
             async {
@@ -2430,7 +2452,9 @@ impl PDRouter {
                     .process_prefill_response(result, prefill.url(), context.return_logprob)
                     .await
                     .map_err(DispatchError::Response);
-                drop(prefill_guard);
+                if result.is_ok() {
+                    prefill_guard.complete();
+                }
                 result
             },
             async {
@@ -3482,6 +3506,144 @@ mod tests {
         }
         assert!(!rendered.contains(r#"pool="decode",kind="#), "{rendered}");
         server.abort();
+    }
+
+    /// Follows every request it places, and records what the router reports of each.
+    #[derive(Debug, Default)]
+    struct FollowingPolicy {
+        placed: std::sync::atomic::AtomicU64,
+        followed: Arc<Followed>,
+    }
+
+    #[derive(Debug, Default)]
+    struct Followed(parking_lot::Mutex<Vec<(&'static str, u64)>>);
+
+    impl crate::policies::RouteTracker for Followed {
+        fn prefill_complete(&self, request: u64) {
+            self.0.lock().push(("prefilled", request));
+        }
+        fn released(&self, request: u64) {
+            self.0.lock().push(("released", request));
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::policies::LoadBalancingPolicy for FollowingPolicy {
+        async fn select_with_decision(
+            &self,
+            _: &[Arc<dyn Worker>],
+            _: &crate::policies::SelectWorkerInfo<'_>,
+        ) -> (Option<usize>, crate::policies::RouteDecision) {
+            (Some(0), crate::policies::RouteDecision::branch("followed"))
+        }
+        async fn select_tracked(
+            &self,
+            workers: &[Arc<dyn Worker>],
+            info: &crate::policies::SelectWorkerInfo<'_>,
+        ) -> (
+            Option<usize>,
+            crate::policies::RouteDecision,
+            Option<crate::policies::RouteLease>,
+        ) {
+            let (selected, decision) = self.select_with_decision(workers, info).await;
+            let request = self
+                .placed
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let lease = crate::policies::RouteLease::new(self.followed.clone(), request);
+            (selected, decision, Some(lease))
+        }
+        fn name(&self) -> &'static str {
+            "following-test"
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[tokio::test]
+    async fn pd_reports_the_prefill_to_the_policy_that_follows_the_request() {
+        use crate::core::prepare_pool::PreparePoolRuntime;
+        for prefill_status in [StatusCode::OK, StatusCode::INTERNAL_SERVER_ERROR] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let app = axum::Router::new().fallback(move |uri: http::Uri| async move {
+                let status = if uri.path().starts_with("/prefill") {
+                    prefill_status
+                } else {
+                    StatusCode::OK
+                };
+                (status, [(CONTENT_TYPE, "application/json")], "{}")
+            });
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let pool = PreparePoolRuntime::new(
+                crate::config::RouterConfig::default()
+                    .resolved_prepare_pool()
+                    .unwrap(),
+            )
+            .unwrap();
+            let config = crate::config::RouterConfig {
+                mode: crate::config::RoutingMode::PrefillDecode {
+                    prefill_urls: vec![],
+                    decode_urls: vec![],
+                    prefill_policy: None,
+                    decode_policy: None,
+                    encode: Default::default(),
+                },
+                ..Default::default()
+            };
+            let app_context = Arc::new(
+                crate::app_context::AppContext::from_config(config, 5, pool.handle())
+                    .await
+                    .unwrap(),
+            );
+            let mut router = create_test_pd_router();
+            router.worker_registry = app_context.worker_registry.clone();
+            let policy = Arc::new(FollowingPolicy::default());
+            router.policy_registry.set_prefill_policy(policy.clone());
+            router.worker_registry.register(Arc::new(
+                BasicWorkerBuilder::new(format!("{url}/prefill"))
+                    .worker_type(WorkerType::Prefill {
+                        bootstrap_port: Some(8001),
+                    })
+                    .build(),
+            ));
+            router.worker_registry.register(Arc::new(
+                BasicWorkerBuilder::new(format!("{url}/decode"))
+                    .worker_type(WorkerType::Decode)
+                    .build(),
+            ));
+            let body = json!({"model": UNKNOWN_MODEL_ID, "prompt": "test"});
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            let request = super::super::ingress::InferenceEnvelope::parse(
+                "/v1/completions".parse().unwrap(),
+                headers,
+                serde_json::to_vec(&body).unwrap().into(),
+                &app_context,
+            )
+            .await
+            .unwrap();
+
+            let response = router.route_inference(request, &app_context).await;
+            assert_eq!(response.status().is_success(), prefill_status.is_success());
+            axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+
+            let followed = policy.followed.0.lock().clone();
+            if prefill_status.is_success() {
+                assert_eq!(followed, [("prefilled", 0), ("released", 0)]);
+            } else {
+                // Every attempt was placed, and none of them prefilled.
+                let placed = policy.placed.load(std::sync::atomic::Ordering::Relaxed);
+                let released: Vec<_> = (0..placed).map(|request| ("released", request)).collect();
+                assert!(placed > 0);
+                assert_eq!(followed, released);
+            }
+            server.abort();
+        }
     }
 
     // --- --atom-pd-concurrent (late-kv concurrent dispatch) ---

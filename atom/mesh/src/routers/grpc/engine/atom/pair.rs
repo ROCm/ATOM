@@ -152,7 +152,10 @@ impl AtomPairs {
 
     /// One attempt on the planned pair, P picked by the rank mapping, each leg through
     /// `calls`, with the pair's reserved `loads`: P's, moved with P, ends when P completes,
-    /// D's with D's stream.
+    /// D's with D's stream. P's load carries the request's lease on the record of the
+    /// policy that selected P, which is told when P completes; a prefill moved off the
+    /// worker its policy selected never runs there, and its lease ends with the move, as
+    /// for a prefill that did not finish.
     pub(crate) async fn dispatch(
         &self,
         calls: &AtomCalls,
@@ -228,7 +231,7 @@ impl AtomPairs {
             let (_, stream) = tokio::try_join!(
                 async {
                     run_prefill(calls, prefill, &prefill_client, prefill_request).await?;
-                    drop(prefill_load);
+                    prefill_load.complete();
                     Ok::<_, EngineError>(())
                 },
                 open_decode(calls, decode, &decode_client, decode_request),
@@ -244,7 +247,7 @@ impl AtomPairs {
                 }
                 PrefillAnswer::Done(complete) => {
                     // P has completed; D's stream must not keep P loaded.
-                    drop(prefill_load);
+                    prefill_load.complete();
                     (complete.kv_transfer_params_json, None)
                 }
             };
@@ -361,9 +364,14 @@ impl PrefillEnd {
     fn follow(mut rest: super::Responses, load: WorkerLoadGuard) -> Self {
         let (tx, rx) = oneshot::channel();
         let following = tokio::spawn(async move {
-            let _load = load;
-            if let Err(error) = prefill_complete(&mut rest).await {
-                let _ = tx.send(error);
+            match prefill_complete(&mut rest).await {
+                // The prefill ended: P's load goes, and the policy that follows the
+                // request counts its prompt as held there.
+                Ok(_) => load.complete(),
+                Err(error) => {
+                    drop(load);
+                    let _ = tx.send(error);
+                }
             }
         });
         Self {

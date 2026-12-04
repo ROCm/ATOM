@@ -1046,3 +1046,139 @@ mod f_drop_propagation {
         );
     }
 }
+
+mod g_followed_loads {
+    use std::sync::{Arc, Mutex};
+
+    use futures::StreamExt;
+
+    use crate::core::placement::PlacementPlan;
+    use crate::core::{BasicWorkerBuilder, Worker};
+    use crate::policies::{RouteLease, RouteTracker};
+    use crate::routers::grpc::engine::{PlanLoads, PrefillLeg};
+    use crate::routers::token_handle::engine_error::EngineError;
+    use crate::routers::token_handle::test_support::synthetic_single_stream;
+    use crate::routers::token_handle::token_chunk::{FinishReason, TokenChunk, Usage, WorkerMeta};
+
+    /// What a policy that follows its requests is told of one.
+    #[derive(Debug, Default)]
+    struct Told(Mutex<Vec<&'static str>>);
+
+    impl RouteTracker for Told {
+        fn prefill_complete(&self, _request: u64) {
+            self.0.lock().unwrap().push("prefilled");
+        }
+        fn released(&self, _request: u64) {
+            self.0.lock().unwrap().push("released");
+        }
+    }
+
+    impl Told {
+        fn lease(self: &Arc<Self>) -> Option<RouteLease> {
+            Some(RouteLease::new(self.clone(), 7))
+        }
+
+        fn seen(&self) -> Vec<&'static str> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    fn worker(url: &str) -> Arc<dyn Worker> {
+        Arc::new(BasicWorkerBuilder::new(url).build())
+    }
+
+    fn single() -> PlacementPlan {
+        PlacementPlan::Single {
+            worker: worker("grpc://w:1"),
+            policy_name: "share_cache",
+            prefill_tokens: 3,
+        }
+    }
+
+    fn pair() -> PlacementPlan {
+        PlacementPlan::Pair {
+            prefill: worker("grpc://p:1"),
+            decode: worker("grpc://d:1"),
+            prefill_policy: "share_cache",
+            decode_policy: "random",
+            prefill_tokens: 3,
+        }
+    }
+
+    fn done() -> TokenChunk {
+        TokenChunk::Complete {
+            token_ids: vec![],
+            finish_reason: FinishReason::Stop,
+            matched_stop: None,
+            usage: Usage {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+            },
+            logprobs: None,
+            input_logprobs: None,
+            meta: WorkerMeta {
+                request_id: "r".to_string(),
+                weight_version: None,
+                cached_tokens: 0,
+                timing: None,
+            },
+        }
+    }
+
+    /// P's leg of `pair()`, reading `chunks`, with P's load and the lease it carries.
+    fn prefill_leg(told: &Arc<Told>, chunks: Vec<Result<TokenChunk, EngineError>>) -> PrefillLeg {
+        let loads = PlanLoads::reserve(&pair(), None).with_lease(told.lease());
+        let (load, _decode) = loads.take_prefill();
+        assert!(load.is_some());
+        PrefillLeg::new(synthetic_single_stream(chunks), load)
+    }
+
+    #[tokio::test]
+    async fn a_single_workers_lease_hears_of_its_first_output_then_that_it_left() {
+        let told = Arc::new(Told::default());
+        let loads = PlanLoads::reserve(&single(), None).with_lease(told.lease());
+        let mut handle = loads.held_by(synthetic_single_stream(vec![Ok(done())]));
+        assert!(told.seen().is_empty());
+        assert!(matches!(handle.next().await, Some(Ok(_))));
+        assert_eq!(told.seen(), ["prefilled"]);
+        drop(handle);
+        assert_eq!(told.seen(), ["released"]);
+    }
+
+    #[tokio::test]
+    async fn a_single_worker_that_fails_first_leaves_unprefilled() {
+        let told = Arc::new(Told::default());
+        let loads = PlanLoads::reserve(&single(), None).with_lease(told.lease());
+        let failed = Err(EngineError::Prefill(String::new()));
+        let mut handle = loads.held_by(synthetic_single_stream(vec![failed]));
+        assert!(matches!(handle.next().await, Some(Err(_))));
+        drop(handle);
+        assert_eq!(told.seen(), ["released"]);
+    }
+
+    #[tokio::test]
+    async fn a_pairs_lease_goes_with_the_prefill_legs_load() {
+        // P's Complete ends the prefill and P's load with it.
+        let told = Arc::new(Told::default());
+        let mut leg = prefill_leg(&told, vec![Ok(done())]);
+        leg.drain().await;
+        assert_eq!(told.seen(), ["prefilled", "released"]);
+
+        // A prefill that fails never finished.
+        let told = Arc::new(Told::default());
+        let failed = Err(EngineError::Prefill(String::new()));
+        let mut leg = prefill_leg(&told, vec![failed]);
+        leg.drain().await;
+        assert_eq!(told.seen(), ["released"]);
+
+        // The decode's load carries no lease.
+        let told = Arc::new(Told::default());
+        let loads = PlanLoads::reserve(&pair(), None).with_lease(told.lease());
+        let (prefill, decode) = loads.take_prefill();
+        drop(decode.held_by(synthetic_single_stream(vec![Ok(done())])));
+        assert!(told.seen().is_empty());
+        drop(prefill);
+        assert_eq!(told.seen(), ["released"]);
+    }
+}

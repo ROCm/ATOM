@@ -4,7 +4,7 @@ use async_trait::async_trait;
 
 use super::types::{EncodePlan, PlacementError, PlacementPlan, RequestDescriptor};
 use crate::core::{ConnectionMode, HashRing, Worker, WorkerType};
-use crate::policies::LoadBalancingPolicy;
+use crate::policies::{LoadBalancingPolicy, RouteLease};
 
 pub trait WorkerSource: Send + Sync {
     /// `worker_type` is matched by variant: `Prefill { bootstrap_port: _ }` returns
@@ -46,5 +46,16 @@ pub trait PdPlanner: Send + Sync {
         _req: &RequestDescriptor<'_>,
     ) -> Result<Option<EncodePlan>, PlacementError> {
         Ok(None)
+    }
+
+    /// [`Self::plan`] for a router that follows the request on the worker that prefills
+    /// it (`worker` of a single plan, `prefill` of a pair): also the request's lease on
+    /// the record of the policy that selected that worker, if it keeps one. The router
+    /// holds the lease with the worker's load (`WorkerLoadGuard::with_lease`).
+    async fn plan_tracked(
+        &self,
+        req: &RequestDescriptor<'_>,
+    ) -> Result<(PlacementPlan, Option<RouteLease>), PlacementError> {
+        Ok((self.plan(req).await?, None))
     }
 }
