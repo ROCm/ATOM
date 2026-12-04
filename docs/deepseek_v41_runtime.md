@@ -138,7 +138,10 @@ with `enforce_eager=False` and `CompilationConfig(level=0, ...)`:
   a capture to freeze. Prefill stays eager -- the runner only ever captures
   decode shapes.
 - `cudagraph_mode=CUDAGraphMode.TR_HYBRID` records the forward as token
-  graphs, attention running eagerly between their segments.
+  graphs. Attention runs eagerly between segments except for eligible native
+  quantized prefill with decoder SWA bounded replay disabled. TP FP8 and
+  direct A8W4 can capture prefill MLA. FP8 with DPA keeps attention eager.
+  See [DeepSeek V4.1 quantized prefill](compilation_cudagraph_guide.md#deepseek-v41-quantized-prefill).
 
 Under either mode a decode forward runs the width the step declares --
 `running_bs` requests and `running_tokens` rows -- rather than the scheduled
