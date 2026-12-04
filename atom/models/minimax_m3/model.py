@@ -440,6 +440,22 @@ class MiniMaxM3MoE(nn.Module):
 
     # `sp_prefill` mirrors `_forward` on the FlyDSL chain path (`_route`,
     # `_moe_chain`: router, experts, shared expert, `combine`): change both.
+    def sp_mega_forward(
+        self, hidden_states: torch.Tensor, real_rows: int
+    ) -> torch.Tensor:
+        """SP prefill (`sp_prefill`) on SP-prefill MegaMoE: this rank's rows of
+        the step -> the block's output of them, reduced over the TP group (the
+        kernel's ag_rs mode, the shared expert inside it); rows from
+        ``real_rows`` on are the step's pad rows."""
+        router_logits = self.gate(hidden_states)
+        return self.experts.sp_mega_moe.sp.forward(
+            self.experts,
+            hidden_states,
+            router_logits,
+            self.tp_mega_shared,
+            real_rows,
+        )
+
     def _forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         router_logits = self.gate(hidden_states)
 

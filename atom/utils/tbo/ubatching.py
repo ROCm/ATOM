@@ -539,6 +539,26 @@ def tbo_on_comm(fn: Callable, *args, hold: bool = True):
     return out
 
 
+def tbo_exclusive(fn: Callable, *args):
+    """`fn(*args)` on the compute stream with nothing else of this TBO step
+    running beside it: the compute stream first waits for every collective
+    enqueued on the comm stream (either micro-batch's), and the comm stream's
+    later work waits for what `fn` enqueued. For a persistent kernel that
+    needs the whole GPU (MegaMoE). Outside TBO, just `fn(*args)`. Runs without
+    a yield, so the partner micro-batch enqueues nothing in between."""
+    if not tbo_active():
+        return fn(*args)
+    ctx = _get_current_tbo_context()
+    compute, comm = ctx.compute_stream, ctx.comm_stream
+    assert (
+        torch.cuda.current_stream() == compute
+    ), "tbo_exclusive off the compute stream"
+    compute.wait_stream(comm)
+    out = fn(*args)
+    comm.wait_stream(compute)
+    return out
+
+
 def tbo_yield_and_switch_from_comm_to_compute():
     """Record comm-done event, yield to other thread, switch to compute stream."""
     _get_current_tbo_context().yield_and_switch_from_comm_to_compute()

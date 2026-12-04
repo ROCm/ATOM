@@ -782,6 +782,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # prefill chain where it supports the layer (0: gather bf16 rows and call the
     # layer).
     "ATOM_M3_SP_FLYDSL_MOE": lambda: os.getenv("ATOM_M3_SP_FLYDSL_MOE", "1") == "1",
+    # --moe-backend mega on pure TP with ATOM_M3_SP_PREFILL: SP prefill steps run
+    # the MoE layers as MegaMoE in its sequence-parallel (ag_rs) mode, TP steps in
+    # its all-reduce (ar) mode. On SP steps that are also TBO (DBO) steps:
+    # "native" (default) keeps SP prefill's own MoE path (FlyDSL chain or the MoE
+    # layer, NCCL reduce-scatter), whose collectives overlap the other micro-batch;
+    # "exclusive" runs MegaMoE there too, with both TBO streams synced around each
+    # launch (the persistent kernel must not share the GPU).
+    "ATOM_M3_SP_MEGA_MOE_TBO": lambda: os.getenv("ATOM_M3_SP_MEGA_MOE_TBO", "native"),
     # Fused decode for measured model/deployment/step geometries. Unsupported
     # configurations and forwards keep the production path. 0 disables it.
     "ATOM_MONO_ENABLE": lambda: os.getenv("ATOM_MONO_ENABLE", "1") == "1",

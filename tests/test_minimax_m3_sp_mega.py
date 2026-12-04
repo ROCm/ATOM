@@ -1,0 +1,238 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""MegaMoE on both MiniMax-M3 step kinds under pure TP, on the CPU, AITER
+stubbed (`tests/aiter_stub.py`): SP prefill steps run the MoE layers on
+SP-prefill MegaMoE (the kernel's ag_rs mode, this rank's rows in and reduced
+rows out), TP steps on TP MegaMoE (ar); on an SP step that is also a TBO step
+``ATOM_M3_SP_MEGA_MOE_TBO`` picks MegaMoE (exclusive) or SP prefill's own MoE
+path, and every MegaMoE launch under TBO runs alone (`tbo_exclusive`)."""
+
+from types import SimpleNamespace as NS
+
+import pytest
+import torch
+from aiter_stub import atom_under_stubs
+
+
+@pytest.fixture(scope="module")
+def load():
+    with atom_under_stubs() as load:
+        yield load
+
+
+@pytest.fixture(scope="module")
+def sp(load):
+    return load("atom.models.minimax_m3.sp_prefill")
+
+
+@pytest.fixture(scope="module")
+def mega(load):
+    return load("atom.model_ops.fused_moe.sp_mega_moe")
+
+
+@pytest.fixture(scope="module")
+def ubatching(load):
+    return load("atom.utils.tbo.ubatching")
+
+
+@pytest.fixture
+def in_tbo(ubatching, monkeypatch):
+    """Run as a TBO micro-batch on fake streams that log their ordering."""
+    log = []
+
+    class Stream:
+        def __init__(self, name):
+            self.name = name
+
+        def wait_stream(self, other):
+            log.append(f"{self.name} waits {other.name}")
+
+    compute, comm = Stream("compute"), Stream("comm")
+    ctx = NS(compute_stream=compute, comm_stream=comm)
+
+    def enter(active=True):
+        monkeypatch.setattr(ubatching, "tbo_active", lambda: active)
+        monkeypatch.setattr(ubatching, "_get_current_tbo_context", lambda: ctx)
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda: compute)
+        return log
+
+    return enter
+
+
+def test_tbo_exclusive_runs_alone_between_both_streams(ubatching, in_tbo):
+    log = in_tbo()
+    assert ubatching.tbo_exclusive(lambda x: log.append("launch") or x, 7) == 7
+    assert log == ["compute waits comm", "launch", "comm waits compute"]
+
+
+def test_tbo_exclusive_outside_tbo_just_runs(ubatching, in_tbo):
+    log = in_tbo(active=False)
+    assert ubatching.tbo_exclusive(lambda: log.append("launch") or 3) == 3
+    assert log == ["launch"]
+
+
+class _Runtime:
+    def __init__(self, max_local_tokens=64):
+        self.cfg = NS(rank=0, world_size=4)
+        self.max_local_tokens = max_local_tokens
+        self.weights = self.launch = None
+
+    def set_weights(self, **weights):
+        self.weights = weights
+
+    def forward(self, x, weights, ids, out=None):
+        self.launch = (x, weights.clone(), ids.clone())
+        out.copy_(2 * x)
+        return out
+
+
+def _experts(top_k=2, num_experts=8, hidden=16):
+    return NS(
+        top_k=top_k,
+        local_num_experts=num_experts,
+        hidden_size=hidden,
+        w13_weight=torch.zeros(1),
+        w13_weight_scale=torch.zeros(1),
+        w2_weight=torch.zeros(1),
+        w2_weight_scale=torch.zeros(1),
+    )
+
+
+def test_sp_prefill_backend_routes_pad_rows_to_the_shared_expert_only(
+    mega, in_tbo, monkeypatch
+):
+    """This rank's rows in, the launch's rows out; the routing scratch keeps the
+    shared expert (the last one, weight 1) in its last column, and the step's
+    pad rows reach no routed expert. Under TBO the launch runs alone."""
+    log = in_tbo()
+
+    def routes(layer, logits, weights, ids, valid):
+        assert valid is None  # a shard of the step: every row runs
+        ids[: logits.shape[0], : layer.top_k] = 3
+        weights[: logits.shape[0], : layer.top_k] = 0.5
+
+    monkeypatch.setattr(mega, "_topk_routes", routes)
+    runtime, experts = _Runtime(), _experts()
+    backend = mega.SPPrefillMegaMoE(runtime, experts, 3, group=None)
+    assert backend.max_rows == 64
+    x = torch.randn(8, 16)
+    shared = {"w1_shared": torch.ones(1)}
+    out = backend.forward(experts, x, torch.zeros(8, 8), shared, real_rows=5)
+    torch.testing.assert_close(out, 2 * x)
+    _, weights, ids = runtime.launch
+    assert ids[:5, :2].eq(3).all() and ids[5:, :2].eq(-1).all()
+    assert weights[5:, :2].eq(0).all()
+    assert ids[:, 2].eq(8).all() and weights[:, 2].eq(1).all()
+    assert runtime.weights["w1_shared"] is shared["w1_shared"]
+    assert log == ["compute waits comm", "comm waits compute"]
+    with pytest.raises(ValueError, match="local rows"):
+        backend.forward(experts, torch.zeros(65, 16), torch.zeros(65, 8), shared, 65)
+
+
+def test_sp_prefill_backend_holds_whole_aligned_rows(mega):
+    backend = mega.SPPrefillMegaMoE(_Runtime(100), _experts(), 3, group=None)
+    assert backend.max_rows == 96
+
+
+def test_tp_backends_are_not_fused_moe_backends(mega):
+    assert mega.SPMegaMoE.serves_fused_moe
+    assert not mega.TPMegaMoE.serves_fused_moe
+    assert not mega.SPPrefillMegaMoE.serves_fused_moe
+
+
+@pytest.mark.parametrize("value", ["native", "exclusive", "bogus"])
+@pytest.mark.parametrize("tbo", [False, True])
+def test_mega_step_by_tbo_and_knob(sp, load, in_tbo, monkeypatch, value, tbo):
+    """Outside TBO an SP step always runs MegaMoE; on a TBO step only with
+    ATOM_M3_SP_MEGA_MOE_TBO=exclusive."""
+    in_tbo(active=tbo)
+    envs = load("atom.utils.envs")
+    monkeypatch.setenv("ATOM_M3_SP_MEGA_MOE_TBO", value)
+    assert envs.ATOM_M3_SP_MEGA_MOE_TBO == value
+    assert sp._mega_step(NS(mega=None)) is False
+    if value == "bogus" and tbo:
+        with pytest.raises(ValueError, match="ATOM_M3_SP_MEGA_MOE_TBO"):
+            sp._mega_step(NS(mega=object()))
+        return
+    assert sp._mega_step(NS(mega=object())) is (not tbo or value == "exclusive")
+
+
+def _shard(t=10, rows=4, rank=2):
+    return NS(
+        num_tokens=t,
+        rows=rows,
+        world=4,
+        rank=rank,
+        padded=rows * 4,
+        local_tokens=min(rows, max(0, t - rank * rows)),
+        pad=lambda x: torch.cat([x, x.new_zeros(16 - x.shape[0], *x.shape[1:])]),
+    )
+
+
+def test_seq_shard_counts_its_real_rows(sp):
+    for rank, real in [(0, 4), (2, 2), (3, 0)]:
+        assert sp.SeqShard(10, 4, 4, rank).local_tokens == real
+
+
+def test_ffn_runs_mega_on_local_rows_and_a_tp_mega_block_partially(sp):
+    calls = []
+
+    class Block:
+        tp_mega = True
+
+        def sp_mega_forward(self, x, real):
+            calls.append(("mega", x.shape[0], real))
+            return x
+
+        def _forward(self, x):
+            calls.append(("partial", x.shape[0]))
+            return x
+
+        def __call__(self, x):
+            raise AssertionError("a TP MegaMoE block's forward is all-reduced")
+
+    layer = NS(is_moe_layer=True, block_sparse_moe=Block())
+    s = _shard()
+    sp._ffn(s, layer, sp.FfnInput(local=torch.zeros(4, 2)))
+    out = sp._ffn(s, layer, sp.FfnInput(rows=torch.ones(16, 2)))
+    assert calls == [("mega", 4, 2), ("partial", 10)]
+    assert out.shape == (16, 2) and out[10:].eq(0).all()
+
+
+@pytest.mark.parametrize("reduced", [False, True])
+def test_ffn_out_phase_skips_the_reduce_scatter_of_reduced_rows(
+    sp, monkeypatch, reduced
+):
+    done = []
+    coll = NS(
+        reduce_scatter=lambda out, x: done.append("reduce_scatter") or out.copy_(x[:4]),
+        all_gather=lambda outs, ins: done.append("all_gather"),
+    )
+    monkeypatch.setattr(sp, "_run_phase", lambda fn: fn(coll))
+    seen = []
+    model = NS(norm=NS(forward_cuda=lambda h, r: seen.append(h.clone()) or (h, r + h)))
+    partial = torch.full((4 if reduced else 16, 8), 3.0, dtype=torch.bfloat16)
+    residual = torch.zeros(4, 8, dtype=torch.bfloat16)
+    _, _, r, _ = sp._ffn_out_phase(
+        _shard(), model, partial, residual, None, False, reduced=reduced
+    )
+    assert done == (["all_gather"] if reduced else ["reduce_scatter", "all_gather"])
+    assert seen[0].eq(3).all() and r.eq(3).all()
+
+
+def test_post_attention_phase_keeps_megas_input_local(sp, monkeypatch):
+    done = []
+    coll = NS(all_gather=lambda outs, ins: done.append("all_gather"))
+    monkeypatch.setattr(sp, "_run_phase", lambda fn: fn(coll))
+    monkeypatch.setattr(sp, "_o_proj_all_to_all", lambda attn, a, s, c: a + 1)
+    layer = NS(
+        self_attn=None,
+        post_attention_layernorm=NS(forward_cuda=lambda h, r: (2 * h, r + h)),
+    )
+    inp, r = sp._post_attention_phase(
+        _shard(), layer, True, torch.ones(4, 8), torch.zeros(4, 8), mega=True
+    )
+    assert done == []
+    assert inp.local.eq(4).all() and inp.rows is None and inp.fp4 is None
+    assert r.eq(2).all()

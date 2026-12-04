@@ -2801,12 +2801,14 @@ class Config:
                     "moe_backend='mega' without expert parallelism or "
                     "--sequence-parallel-size needs TP >= 2 without PP, DP or PCP"
                 )
-            # One persistent MegaMoeTP runtime and route scratch serve every
-            # step, one at a time: TBO would run two micro-batches on them.
-            if self.enable_tbo or self.enable_tbo_decode:
+            # A prefill TBO step's micro-batches take the persistent runtime
+            # and route scratch in turn, each launch exclusive on the compute
+            # stream (`tbo_exclusive`). Decode TBO would split CUDA-graph
+            # steps, whose replays cannot be made exclusive that way.
+            if self.enable_tbo_decode:
                 raise ValueError(
-                    "moe_backend='mega' on pure TP does not support TBO "
-                    "(--enable-tbo / --enable-tbo-decode)"
+                    "moe_backend='mega' on pure TP does not support decode TBO "
+                    "(--enable-tbo-decode)"
                 )
             # The shuffled MXFP8 shared-expert copies are derived once, at
             # load: a sleep would not release them, a weight sync would leave

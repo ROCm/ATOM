@@ -85,8 +85,8 @@ def test_sp_support_is_known_from_the_linears_before_the_weights_load(sp):
         assert not sp._native_mxfp8(not_native)
     assert sp._layer_supports_sp(layer()) and sp._layer_supports_sp(layer(moe=True))
     assert not sp._layer_supports_sp(layer(native=False))
-    # TP MegaMoE's output is all-reduced already; SP would reduce-scatter it again.
-    assert not sp._layer_supports_sp(layer(moe=True, tp_mega=True))
+    # TP MegaMoE layers run SP steps on SP-prefill MegaMoE (or a TP-partial path).
+    assert sp._layer_supports_sp(layer(moe=True, tp_mega=True))
     per_token = layer()
     per_token.self_attn.attn.per_token_fp8_out = True
     assert not sp._layer_supports_sp(per_token)
