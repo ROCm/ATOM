@@ -49,7 +49,7 @@
 - **DeepSeek R1 的权重固定用 [`amd/Deepseek-S3_sq_a05_v2_mlperf6_1`](https://huggingface.co/amd/Deepseek-S3_sq_a05_v2_mlperf6_1)**，即 MLPerf v6.1 closed division 的 Quark MXFP4 权重。不要换成其他 DeepSeek R1 checkpoint，换了数字就和历史对不上。
 - **GPU 数**是每卡吞吐的分母：1 tray x 1P4G 为 4 张，2 tray 为 8 张，1 card 为 1 张。
 - **slug** 用作目录名，以及 `perf.csv`、`accuracy.csv` 的 `model` 列。定下来就不要改，否则新旧数据对不上。
-- **Qwen 从 2026-12-04 起测 Qwen3.6-35B-A3B**（MLPerf Endpoints 官方支持的模型，4 卡），slug 是 `qwen3.6-35b-a3b`。之前测的 Qwen3.5-35B-A3B（1 张卡 TP1）的数据留在 `qwen-35b-a3b` 下，两者不比。
+- **Qwen 从 2026-12-04 起测 Qwen3.6-35B-A3B**（MLPerf Endpoints 官方支持的模型，4 卡），slug 是 `qwen3.6-35b-a3b`。之前测的 Qwen3.5-35B-A3B（1 张卡 TP1）的数据留在 `qwen-35b-a3b` 下，两者不比。报告工具在 Qwen3.6 有结果之前的场次仍列 Qwen3.5（`tools/ci455_data.py` 的 `REPLACES`），重建旧报告不会少这一行。
 - **两场都测全部 8 个模型**：周六每个模型先测 GSM8K 精度（§3.3），再按它的场景测表里的性能；周三每个模型只测 GSM8K，不测性能。场景只决定性能怎么测（MLPerf Endpoint 或 8K/1K）。
 - 8K/1K 的输入输出长度、请求数等参数以 recipe 为准。
 

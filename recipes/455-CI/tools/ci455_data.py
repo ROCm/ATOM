@@ -274,6 +274,7 @@ MODELS = {
         ("deepseek-r1", "DeepSeek R1"),
         ("deepseek-v4.1-flash", "DeepSeek-V4.1-Flash"),
         ("kimi-k3", "Kimi-K3 (2.8T)"),
+        ("qwen-35b-a3b", "Qwen-35B-A3B"),
         ("qwen3.6-35b-a3b", "Qwen3.6-35B-A3B"),
     ],
     "8k1k": [
@@ -284,3 +285,15 @@ MODELS = {
     ],
 }
 LABEL = {"endpoint": "MLPerf Endpoint", "8k1k": "8K/1K"}
+
+
+# A model that replaced another: new slug -> old slug. A session lists the old one until the
+# new one has a result on or before its date, so a rebuilt older report keeps its model.
+REPLACES = {"qwen3.6-35b-a3b": "qwen-35b-a3b"}
+
+
+def models(scenario, date, rows):
+    """MODELS[scenario] as of the session on `date`; `rows`: perf.csv and accuracy.csv rows."""
+    started = {r["model"] for r in rows if r["test_date"] <= date}
+    gone = {old if new in started else new for new, old in REPLACES.items()}
+    return [m for m in MODELS[scenario] if m[0] not in gone]

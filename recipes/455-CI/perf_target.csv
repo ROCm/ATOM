@@ -10,5 +10,7 @@ deepseek-r1,endpoint,4,11.8,"qichu, 2026-11-26: estimate, main 2026-11-21 9.06 x
 deepseek-r1,endpoint,64,107.6,"qichu, 2026-11-26: estimate, main 2026-11-21 82.75 x 1.3 (no endpoint number from the owner; the owner image is MLPerf Offline only)"
 deepseek-v4-pro,8k1k,4,317,"qichu, 2026-11-26: estimate, 1.3 x 243.9 measured with the CI recipe on gfx1250-atom-dsv41-pd-20261119 (runs/20261125/targets)"
 deepseek-v4-pro,8k1k,64,8968,"qichu, 2026-11-26: estimate, 1.3 x 6,898.7 measured with the CI recipe on gfx1250-atom-dsv41-pd-20261119 (runs/20261125/targets)"
+qwen-35b-a3b,endpoint,64,10736,"qichu, 2026-11-26: Vinayak's sweep (Qwen3.6, 4 x MI455X), c256 = 64 users per GPU as CI's c64 on 1 GPU: 42,945.8 tok/s / 4"
+qwen-35b-a3b,endpoint,4,788,"qichu, 2026-11-26: estimate from Vinayak's c64 (16 users per GPU): 12,609.2 tok/s / 4 x 4/16"
 qwen3.6-35b-a3b,endpoint,64,3152,"qichu, 2026-12-04: Vinayak's sweep on gfx1250-atom-qwen-20261121 (4 x MI455X, every expert on every GPU), c64: 12,609.2 tok/s / 4"
 kimi-k3,endpoint,4,21.4,"qichu, 2026-11-26: estimate, main 2026-11-21 14.29 x 1.5"

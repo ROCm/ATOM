@@ -643,14 +643,16 @@ few-shot 数写在 yaml 里，命令行不再给 `--num_fewshot`。1319 题在 6
 
 - 场景：MLPerf Endpoint；GPU：4（1 tray x 1P4G）
 - 并行：注意力 DP4（DP attention），MoE TP4（`perf.csv` 里记作 `dp4tp4`）；MTP，每步 3 个草稿 token，草稿层的 MoE 专家在线量化成 MXFP4；FP8 KV cache，block 128
-- MODEL_PATH：`/models/Qwen3.6-35B-A3B-MXFP4`；PORT：`8000`。权重是 `Qwen3.6-35B-A3B-MXFP4.tar.xz`（SHA-256 `63a4d90ce6fdb648f09bf0ea66489b66a91bf57321a408ecf871b6025660e90e`）解出来的目录，e15-07 上的 `/data/Qwen3.6-35B-A3B-MXFP4` 就是它。解包后检查：114 个文件、24,629,961,488 字节，`model.safetensors.index.json` 列的 42 个 shard 都在：
+- MODEL_PATH：`/models/Qwen3.6-35B-A3B-MXFP4`；PORT：`8000`。权重是 `Qwen3.6-35B-A3B-MXFP4.tar.xz` 解出来的目录。SHA-256 和下面三个检查值取自 2026-11-22 那轮 sweep 的说明，写这份 recipe 时没有重算：
 
   ```bash
+  echo "63a4d90ce6fdb648f09bf0ea66489b66a91bf57321a408ecf871b6025660e90e  Qwen3.6-35B-A3B-MXFP4.tar.xz" | sha256sum -c
   xz -T0 -dc Qwen3.6-35B-A3B-MXFP4.tar.xz | tar -x
   find Qwen3.6-35B-A3B-MXFP4 -type f | wc -l    # 114
   du -sb Qwen3.6-35B-A3B-MXFP4                   # 24629961488
   ```
 
+  `model.safetensors.index.json` 列的 42 个 shard 都要在。e15-07 上的 `/data/Qwen3.6-35B-A3B-MXFP4` 不是从这个 tar.xz 解出来的：它是 2026-11-06 用 `hf download` 下的（HF commit `95a723d08a9490559dae23d0cff1d9466213d989`，仓库名没有记录）。它的这三个检查值都对得上，其中 59 个文件是 `.cache/huggingface` 下的下载记录，但没有和 tar.xz 逐个文件比过。
   `config.json` 的 architectures 是 `Qwen3_5MoeForConditionalGeneration`，这是对的：Qwen3.6 沿用 3.5 的模型类。不要用名字相近的 `Qwen3.6-35B-A3B-MXFP4-experts-MXFP8-gemm-lmhead`，那是另一个 checkpoint。
 
 命令取自 Qwen3.6 的 MLPerf 镜像 `rocm/fw-bringup-mlperf:gfx1250-atom-qwen-20261121`（ID `081131e3edff`）里 `/opt/qwen35/official/official_point.sh 64`，即 2026-11-22 那轮 sweep 的 c64 点；server 参数和环境变量是在不挂 GPU 的容器里截下来的（2026-12-04）。按 455-CI 的规矩改了这些，其余参数原样：
