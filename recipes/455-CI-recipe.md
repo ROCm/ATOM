@@ -658,7 +658,7 @@ few-shot 数写在 yaml 里，命令行不再给 `--num_fewshot`。1319 题在 6
 命令取自 Qwen3.6 的 MLPerf 镜像 `rocm/fw-bringup-mlperf:gfx1250-atom-qwen-20261121`（ID `081131e3edff`）里 `/opt/qwen35/official/official_point.sh 64`，即 2026-11-22 那轮 sweep 的 c64 点；server 参数和环境变量是在不挂 GPU 的容器里截下来的（2026-12-04）。按 455-CI 的规矩改了这些，其余参数原样：
 - 模型路径换成容器里的 `/models/Qwen3.6-35B-A3B-MXFP4`；`MORI_AMD_SMI_PATH` 换成 CI 镜像里的 `/opt/rocm/lib/libamd_smi.so.27`；`--disable_uvicorn_access_log` 改成 main 的拼法 `--disable-uvicorn-access-log`。
 - `--kv_cache_dtype fp8_k4v4pt` 改成 `fp8`。`fp8_k4v4pt`（K 用 NVFP4、V 用按 token 缩放的 FP4，见镜像的 `points.tsv`）只在镜像的分支里，main 的选项是 `bf16`、`fp8`、`fp4`、`nvfp4`。main 上 MHA 的 unified attention（`atom/model_ops/attention_mha.py`）处理的是 `fp8`；`fp4`、`nvfp4` 能不能用于这个模型没查。
-- 环境变量只留 main 上有代码读的（按变量名 `git grep` ATOM main `43d62ba04` 和 aiter main `95ee0ed96`）。脚本额外设的 109 个 `ATOM_*` / `AITER_*` 留了 17 个；去掉的 92 个只在镜像的分支里，main 上设了等于没开，按前缀分：`ATOM_MTP_*` 16 个、`ATOM_GDN_*` 8 个、`ATOM_FOLD_*` 8 个、`AITER_GFX12_*` 7 个、`AITER_GDN_*` 6 个、`ATOM_FUSED_*` 5 个，其余 42 个分在 22 个前缀里。另外去掉了镜像的 `PYTHONPATH`（指向它自带的 aiter、mori、FlyDSL）、只有 EP dispatch 读的 `MEGA_DISPATCH_WIRE`，以及只给脚本用的参数（`KV`、`MAXSEQ`、`SPEC` 等，已经体现在 server 参数里）。
+- 环境变量只留 main 上有代码读的（按变量名 `git grep` ATOM main `43d62ba04` 和 aiter main `95ee0ed96`）。脚本额外设的 109 个 `ATOM_*` / `AITER_*` 留了 15 个；去掉的 92 个只在镜像的分支里，main 上设了等于没开，按前缀分：`ATOM_MTP_*` 16 个、`ATOM_GDN_*` 8 个、`ATOM_FOLD_*` 8 个、`AITER_GFX12_*` 7 个、`AITER_GDN_*` 6 个、`ATOM_FUSED_*` 5 个，其余 42 个分在 22 个前缀里。另外去掉了镜像的 `PYTHONPATH`（指向它自带的 aiter、mori、FlyDSL）、main 上只有 EP 路径读的 `MEGA_DISPATCH_WIRE`、`ATOM_MORI_V2`、`ATOM_MEGA_STAGE1_FUSED`（这里不开 EP），以及只给脚本用的参数（`KV`、`MAXSEQ`、`SPEC` 等，已经体现在 server 参数里）。`ATOM_DISABLE_MORI_EP=1` 留着：不开 EP 它也起作用，DP attention 下镜像里装了 mori 时，`atom/model_ops/topK.py` 会关掉 shared expert 和 MoE 的融合，设成 1 才允许融合。
 - **MoE 的并行方式和镜像不同**：镜像设了 `ATOM_DP_REPLICATE_EXPERTS=1` 和 `ATOM_DP_INDEPENDENT=1`，每张卡放全部专家，4 个 DP rank 各跑各的。这两个变量 main 上没有，同样的 `-tp 4 --enable-dp-attention` 在 main 上会把 MoE 按 TP4 切到 4 张卡（`atom/model_ops/moe.py` 把 DP 并进 TP），每层多出跨卡通信。所以这里的数字不能和 11-22 的 sweep 直接比。
 - c4 和 c64 用同一个 server，即 c64 点的参数：镜像的 `points.tsv` 没有比 c64 更低的点。
 
@@ -673,7 +673,7 @@ export HIP_VISIBLE_DEVICES=0,1,2,3 OMP_NUM_THREADS=4 AITER_LOG_LEVEL=WARNING HF_
 export MORI_AMD_SMI_PATH=/opt/rocm/lib/libamd_smi.so.27 MORI_GPU_ARCHS=gfx1250 FLYDSL_GPU_ARCH=gfx1250
 export HIP_FORCE_DEV_KERNARG=1 HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0 HSA_ENABLE_SDMA=1 HSA_USE_SVM=1 HSA_XNACK=1
 export TRITON_CACHE_AUTOTUNING=1 ATOM_GC_THRESHOLD=20000,50,50 AITER_CUSTOM_AR_MAX_SIZE=0
-export ATOM_DISABLE_MORI_EP=1 ATOM_MORI_V2=1 ATOM_MEGA_STAGE1_FUSED=0
+export ATOM_DISABLE_MORI_EP=1
 export ATOM_USE_UNIFIED_ATTN=1 ATOM_GDN_STATE_MIDSTEP=1
 export ATOM_DP_SESSION_AFFINITY=1 ATOM_DP_LM_HEAD_MODE=default ATOM_DP_DRAFT_ARGMAX=0
 export ATOM_DP_PREFILL_BALANCE_SLACK=0.02 ATOM_DP_PREFILL_BALANCE_TOKEN_WEIGHT=53000
