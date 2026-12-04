@@ -50,13 +50,6 @@ def test_only_a_build_ahead_names_w_ahead():
     assert "_wa2" in k1.symbol(ahead)
 
 
-def test_lean_widths_keep_the_sums_staging_only():
-    """``LEAN_STAGING``: only the gemv staging fields move (the same sums)."""
-    for rows, staging in k1.LEAN_STAGING.items():
-        assert k1.gemv_staging(rows) == staging
-        assert set(staging) <= {"gemv_unit", "x_ahead"}
-
-
 def _plan():
     c = K1Constants(
         layer_id=7,
@@ -78,7 +71,7 @@ def _plan():
     )
 
 
-@pytest.mark.parametrize("rows", [5, 20, 25, 35, 45])
+@pytest.mark.parametrize("rows", [5, 18, 20, 35])
 def test_keys_take_the_staging(rows):
     key = _plan().k1_keys(rows, 5)[7]
     staging = k1.gemv_staging(rows)
@@ -92,12 +85,11 @@ def _resources(launcher):
 
 
 @pytest.mark.parametrize("state16", [False, True])
-@pytest.mark.parametrize("rows", [5, 10, 20, 25, 30, 45])
+@pytest.mark.parametrize("rows", [5, 10, 20, 30])
 def test_compile_has_no_qk_hand_off(rows, state16, tmp_path, monkeypatch):
     """Chunk tasks (5, 10 rows) and head tasks over four and two parts (20,
-    30; 20 with the weights two units ahead; 25 and 45 at ``LEAN_STAGING``),
-    ReplaySSM records issued with the inputs (replay_cap 16): no QK region,
-    no spill."""
+    30; 20 with the weights two units ahead), ReplaySSM records issued with
+    the inputs (replay_cap 16): no QK region, no spill."""
     assert not k1.head_tasks(10, 5) and k1.head_tasks(20, 5)
     assert k1.head_parts(20, 5) == 4 and k1.head_parts(30, 5) == 2
     monkeypatch.setenv("ARCH", "gfx950")

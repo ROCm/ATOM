@@ -282,8 +282,7 @@ class KdaPreBuild:
     gemv_unit: int = field(default=2, metadata={"sym": "u"})
     # units a ``gemv_groups`` unit's x is loaded ahead of its MFMAs (held in
     # VGPRs meanwhile): x was just written by other CTAs, so one unit ahead
-    # left its L2 / MALL latency exposed every unit. Fewer where more spill
-    # (``LEAN_STAGING``)
+    # left its L2 / MALL latency exposed every unit
     x_ahead: int = field(default=1, metadata={"sym": "a"})
     kda0: int = field(default=0, metadata={"sym": "k0"})  # the first KDA task's CTA
     # column-group units a ``gemv_groups`` unit's weights are issued ahead of
@@ -794,8 +793,7 @@ def attnres(c, task, sg, on, tls):
 def gemv_staging(s: int) -> dict:
     """``gemv_groups``' staging for an s-row step (``KdaPreBuild.gemv_unit`` /
     ``x_ahead``): from three token groups on, a column group a unit with x
-    four units ahead; else two groups a unit with x one ahead; a width that
-    spills at those, its ``LEAN_STAGING``.
+    four units ahead; else two groups a unit with x one ahead.
 
     At two groups whose second holds at most ``W_AHEAD_TAIL`` rows, the
     weights two column groups ahead (``w_ahead``). A wave's
@@ -804,10 +802,8 @@ def gemv_staging(s: int) -> dict:
     the weights stay in flight their two column groups (2 G units) only with x
     2 G - 1 ahead, more only costs VGPRs. Only there does that fit them (the
     short group's x is one 16 B chunk a thread); elsewhere it spills."""
-    if s in LEAN_STAGING:
-        return dict(LEAN_STAGING[s])
     g = groups(s)
-    if g == 2 and s - TG <= W_AHEAD_TAIL:
+    if g == 2 and s - TG <= W_AHEAD_TAIL and s not in W_AHEAD_SPILLS:
         return {"gemv_unit": 1, "w_ahead": 2, "x_ahead": 2 * g - 1}
     return {"gemv_unit": 1, "x_ahead": 4} if g >= 3 else {}
 
@@ -817,17 +813,9 @@ def gemv_staging(s: int) -> dict:
 # steps (B4 at K4) measured K1 -6.8% (T0, same sums)
 W_AHEAD_TAIL = 4
 
-# Widths whose staging above spills (gfx950 AOT, both state pools, with and
-# without ReplaySSM): K4's 25 and 45 rows a column group a unit, x fewer units
-# ahead; 18 rows main's default (w_ahead spills there, main's does not) --
-# the same sums, served on mono where the build gate would refuse them.
-# shortcut: swept at K4 widths and qlen 1; other spilling widths still take
-# the original path
-LEAN_STAGING = {
-    18: {},
-    25: {"gemv_unit": 1},
-    45: {"gemv_unit": 1, "x_ahead": 3},
-}
+# where the weights ahead spill and main's staging does not (gfx950 AOT, qlen
+# 1): those keep main's
+W_AHEAD_SPILLS = (18,)
 
 
 def xu_row(unit):

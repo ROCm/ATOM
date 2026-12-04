@@ -16,8 +16,7 @@ run -- calls the indexer's own forward on every rank alike.
 
 import logging
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
-from functools import cache
+from dataclasses import dataclass
 
 import torch
 from aiter.dist.parallel_state import (
@@ -46,19 +45,6 @@ from atom.utils.forward_context import (
 )
 
 logger = logging.getLogger("atom")
-
-
-@cache
-def _log_dc1_dropped(names: tuple[str, ...], why: str) -> None:
-    """Once per set of options and reason: a build one of its DC1 options
-    does not fit runs with none of them (``IndexerBinding.key``)."""
-    logger.info(
-        "mono DSA indexer: kernel options %s off for this build (%s)",
-        ", ".join(names),
-        why,
-    )
-
-
 DUAL_SCORE_ROWS = (160, 192, 224, 256)
 
 
@@ -74,7 +60,6 @@ class IndexerBinding:
     peer_offset: int = 0
     dual_score: bool = False
     short_gemm: bool = False
-    dc1: int = 0  # ``IxBuild.dc1`` where it fits the build
 
     def key(self, rows: int, qlen: int = 1) -> kix.IxBuild:
         dual = (
@@ -85,10 +70,7 @@ class IndexerBinding:
                 or rows in DUAL_SCORE_ROWS
             )
         )
-        dc1 = self.dc1
-        if rows < kix.PACKED_HIST_MIN_ROWS:
-            dc1 &= ~kix.DC1_PACKED_HIST
-        key = kix.IxBuild(
+        return kix.IxBuild(
             self.shape,
             rows,
             self.world,
@@ -97,17 +79,7 @@ class IndexerBinding:
             qlen=qlen,
             score_blocks=2 * BLOCKS if dual else BLOCKS,
             short_gemm=self.short_gemm,
-            dc1=dc1,
         )
-        if key.dc1:
-            why = kix.unfit(key)
-            if why:
-                plain = replace(key, dc1=0)
-                # a width or shape miss is not the options': no build either way
-                if not kix.unfit(plain):
-                    _log_dc1_dropped(kix.dc1_names(key.dc1), why)
-                key = plain
-        return key
 
     def serves(self, rows: int, qlen: int, ilog) -> bool:
         """Whether the kernel has a build for this step and, replicated, the
@@ -293,13 +265,6 @@ def bind_indexers(inner, tp: int, rank: int) -> IndexerBinding | None:
         and shape.q_lora in (1024, 1536, 2048)
         and kix.dual_score_device(device)
     )
-    dc1 = kix.dc1_default(shape)
-    if not dc1:
-        logger.info(
-            "mono DSA indexer: kernel options off for %s (checked on %s only)",
-            shape.tag,
-            kix.DC1_SHAPE.tag,
-        )
     return IndexerBinding(
         indexers,
         shape,
@@ -308,7 +273,6 @@ def bind_indexers(inner, tp: int, rank: int) -> IndexerBinding | None:
         replicated,
         dual_score=dual,
         short_gemm=short_gemm,
-        dc1=dc1,
     )
 
 
