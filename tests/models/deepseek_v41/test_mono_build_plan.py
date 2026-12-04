@@ -77,8 +77,16 @@ def real_attention(single_rank, unallocated_moe, monkeypatch):
 
 def test_target_plan_from_config_is_the_models(flash_config, real_attention):
     model, _ = real_attention
-    with torch.device("meta"):
-        target = model.DeepseekV41ForCausalLM(flash_config, max_length=32)
+    # built in serving's dtype (``ModelRunner`` sets the config's torch_dtype
+    # before it builds the model): the compressor's norms are bf16, read in
+    # place by its launch (``compress_launch.compress_norms``)
+    dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        with torch.device("meta"):
+            target = model.DeepseekV41ForCausalLM(flash_config, max_length=32)
+    finally:
+        torch.set_default_dtype(dtype)
     for deploy in TARGET_DEPLOYS:
         from_config = bp.of_target_config(flash_config, deploy)
         assert from_config == bp.of_target(target, deploy), deploy
