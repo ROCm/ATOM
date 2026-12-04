@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796315148281,
+  "lastUpdate": 1796364190642,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -5872,6 +5872,48 @@ window.BENCHMARK_DATA = {
             "value": 0.7877,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47087493732 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612031117 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.135 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "103567126+valarLip@users.noreply.github.com",
+            "name": "Lingpeng Jin",
+            "username": "valarLip"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "91d9b77e9fe8975fdb51952366c88b800ed88ccf",
+          "message": "ci: V4-Pro / Kimi-K3 accuracy nightly; unit-suite audit and two RPC/DSpark fixes (#4141)\n\n* ci: run DeepSeek-V4-Pro and Kimi-K3 accuracy nightly instead of per PR\n\nMove four ATOM Test accuracy entries from test_level \"pr\" to \"nightly\":\nDeepSeek-V4-Pro, DeepSeek-V4-Pro DSpark, Kimi-K3 and Kimi-K3 DSpark. Each\nis a full 8-GPU job on linux-atom-do-mi350x-8 for every approved PR that\ntouches the product code; the nightly and manual runs still cover them.\nKimi-K3 DSpark PP2 stays per PR: it is the only per-PR test of pipeline\nparallelism with DSpark. Kimi-K3.1-Pro and its DSpark entry are unchanged.\n\n* test: audit the unit suite; keep replies that arrived by an RPC deadline\n\nProduct fixes:\n- CoreManager.collective_rpc / _broadcast_and_wait and the diffusion\n  _await_ready: past the deadline a reply already queued is still taken;\n  only an empty queue is a timeout. A later PP phase is no longer sent once\n  the deadline has passed; its ranks count as not having answered.\n- dspark_block_attn: ask aiter's public gfx950_gluon_supported instead of\n  building the private _UAParams, which gained required fields\n  (v_cache_dtype, spec_decode) and made an fp8-KV DSpark GQA read raise at\n  construction. DSparkGQABlockAttention drops the num_heads / block_rows it\n  no longer reads.\n\nTest suite:\n- Timing races, state, port and host-environment leaks fixed; stale\n  docstrings and dead branches removed.\n- A host with AITER but no GPU skips cleanly: guards go through\n  require_gpu_stack / gpu_stack_import (88 modules), and atom_without_aiter\n  skips there rather than mixing the real AITER with the stand-ins.\n- The stand-in leak gate no longer flags aiter's alias-loaded modules or\n  nested native submodules, nor crashes on MagicMock(spec=ModuleType).\n- GPU-host tests it had hidden, and others that had rotted, follow the\n  current contracts (FusedMoE._route, e_score_correction_bias,\n  state_transfer_slots, ple_layer_ids, _indexer_opus, runs_bf16, DCP8 BF16\n  prefill heads, ...).\n- Cross-test pollution fixed: tests.conftest resolving to aiter's tests\n  package, set_default_device(None), a half-failed moe import, lazy AITER\n  names resolved before a stub; a srcloc test a merge brought back after\n  #3348 removed it is dropped; the gfx1250 trace sets FLYDSL_GPU_ARCH.",
+          "timestamp": "2026-12-04T11:06:14+08:00",
+          "tree_id": "e80bbe2002182ae4e1e5572f393262d5b7432fb8",
+          "url": "https://github.com/ROCm/ATOM/commit/91d9b77e9fe8975fdb51952366c88b800ed88ccf"
+        },
+        "date": 1796364189797,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9515,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47256641546 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612031551 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9469 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.9007,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47256641546 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612031551 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.16 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8954,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47256641546 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612031551 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1524 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
