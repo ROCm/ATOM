@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, LazyLock},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -11,7 +11,6 @@ use axum::{
     http::{header::CONTENT_TYPE, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
-use dashmap::DashSet;
 use futures_util::StreamExt;
 
 #[cfg(test)]
@@ -30,12 +29,14 @@ use crate::{
     core::{
         placement::{
             backend::{
-                atom::{offers_early_handoff, AtomAdapter, AtomChunkedReceive, AtomPrefillInfo},
+                atom::{
+                    self, offers_early_handoff, AtomAdapter, AtomChunkedReceive, AtomPrefillInfo,
+                },
                 sglang::SglangAdapter,
                 vllm::{VllmAdapter, VllmPrefillInfo},
                 BackendAdapter, PairCtx,
             },
-            planner::{idx2idx, DefaultPlanner, Idx2Idx},
+            planner::DefaultPlanner,
             registry_adapters::{PolicyRegistryAdapter, WorkerRegistryAdapter},
             traits::PdPlanner,
             types::{PlacementPlan, Protocol, RequestDescriptor},
@@ -669,80 +670,12 @@ impl PDRouter {
         prefill: Arc<dyn Worker>,
         decode: &Arc<dyn Worker>,
     ) -> Arc<dyn Worker> {
-        match self.atom_pd_rank_mapping_policy {
-            AtomPdRankMappingPolicy::None => prefill,
-            AtomPdRankMappingPolicy::Idx2Idx => self.map_atom_prefill_idx2idx(prefill, decode),
-        }
-    }
-
-    fn map_atom_prefill_idx2idx(
-        &self,
-        prefill: Arc<dyn Worker>,
-        decode: &Arc<dyn Worker>,
-    ) -> Arc<dyn Worker> {
-        let decode_dp_rank = match idx2idx(prefill.as_ref(), decode.as_ref()) {
-            Idx2Idx::Move(rank) => rank,
-            Idx2Idx::Keep => {
-                debug!(
-                    "ATOM PD rank mapping policy=idx2idx keeps prefill={} decode={}",
-                    prefill.url(),
-                    decode.url()
-                );
-                return prefill;
-            }
-            Idx2Idx::OutOfRange { rank, size } => {
-                // A deployment fault rather than a request's: warn once per prefill.
-                static WARNED: LazyLock<DashSet<String>> = LazyLock::new(DashSet::new);
-                if WARNED.insert(prefill.base_url().to_string()) {
-                    warn!(
-                        "ATOM PD rank mapping policy=idx2idx: decode rank {} is outside prefill {} dp_size {}, so its ranks are not mapped; check the prefill and decode DP sizes",
-                        rank,
-                        prefill.base_url(),
-                        size
-                    );
-                }
-                return prefill;
-            }
-        };
-
-        let mapped_url = format!("{}@{}", prefill.base_url(), decode_dp_rank);
-        match self.worker_registry.get_by_url(&mapped_url) {
-            Some(mapped)
-                if mapped.is_available()
-                    && mapped.model_id() == prefill.model_id()
-                    && matches!(
-                        mapped.worker_type(),
-                        crate::core::WorkerType::Prefill { .. }
-                    )
-                    && mapped.connection_mode().matches(prefill.connection_mode()) =>
-            {
-                info!(
-                    "ATOM PD rank mapping policy=idx2idx: prefill {} -> {}, decode={}",
-                    prefill.url(),
-                    mapped.url(),
-                    decode.url()
-                );
-                mapped
-            }
-            Some(mapped) => {
-                warn!(
-                    "ATOM PD rank mapping policy=idx2idx target {} is unhealthy; keeping prefill {} (decode={})",
-                    mapped.url(),
-                    prefill.url(),
-                    decode.url()
-                );
-                prefill
-            }
-            None => {
-                warn!(
-                    "ATOM PD rank mapping policy=idx2idx target {} not found; keeping prefill {} (decode={})",
-                    mapped_url,
-                    prefill.url(),
-                    decode.url()
-                );
-                prefill
-            }
-        }
+        atom::apply_atom_pd_rank_mapping_policy(
+            self.atom_pd_rank_mapping_policy,
+            &self.worker_registry,
+            prefill,
+            decode,
+        )
     }
 
     async fn fetch_vllm_prefill_info(
@@ -886,26 +819,11 @@ impl PDRouter {
                 .await
                 .map_err(|e| format!("Parse {} response: {}", info_url, e))?;
 
-            let tp = data
-                .get("tp_size")
-                .and_then(|v| v.as_u64())
-                .ok_or_else(|| format!("Missing tp_size in {} response", info_url))?
-                as usize;
-            let kv_role = data.get("kv_role").and_then(|v| v.as_str());
-            if kv_role != Some("kv_producer") {
-                return Err(format!(
-                    "{} is not a prefill (kv_role={:?}, expected kv_producer)",
-                    base_url, kv_role
-                ));
-            }
+            let (tp, chunked) = atom::parse_atom_prefill_info(&data, &info_url, &base_url)?;
             let offers_early = offers_early_handoff(&data);
-            info!(
-                "ATOM prefill {} tp_size={} early_handoff={}",
-                base_url, tp, offers_early
-            );
-            if let Some(meta) = data.get("chunked_transfer").filter(|v| v.is_object()) {
+            if let Some(meta) = chunked {
                 chunked_transfer.insert(base_url.clone(), meta.clone());
-                chunked_transfer.insert(worker_url.clone(), meta.clone());
+                chunked_transfer.insert(worker_url.clone(), meta);
             }
             if offers_early {
                 early_handoff.insert(base_url.clone());
@@ -4260,7 +4178,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_session_worker_change_follows_the_mapped_prefill_rank() {
-        use crate::policies::{DpStickyPolicy, LoadBalancingPolicy, SelectWorkerInfo};
+        use crate::policies::{LoadBalancingPolicy, SelectWorkerInfo, SessionAffinityPolicy};
 
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
@@ -4268,7 +4186,8 @@ mod tests {
         let mut router = create_test_pd_router();
         router.backend = BackendType::Atom;
         router.atom_pd_rank_mapping_policy = AtomPdRankMappingPolicy::Idx2Idx;
-        let prefill_policy: Arc<dyn LoadBalancingPolicy> = Arc::new(DpStickyPolicy::new());
+        let prefill_policy: Arc<dyn LoadBalancingPolicy> =
+            Arc::new(SessionAffinityPolicy::dp_sticky());
         router
             .policy_registry
             .set_prefill_policy(prefill_policy.clone());
@@ -4352,14 +4271,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_a_transport_error_releases_the_session_binding() {
-        use crate::policies::{DpStickyPolicy, LoadBalancingPolicy, SelectWorkerInfo};
+        use crate::policies::{LoadBalancingPolicy, SelectWorkerInfo, SessionAffinityPolicy};
 
         let closed = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             format!("http://{}", listener.local_addr().unwrap())
         };
         let router = create_test_pd_router();
-        let decode_policy: Arc<dyn LoadBalancingPolicy> = Arc::new(DpStickyPolicy::new());
+        let decode_policy: Arc<dyn LoadBalancingPolicy> =
+            Arc::new(SessionAffinityPolicy::dp_sticky());
         router
             .policy_registry
             .set_decode_policy(decode_policy.clone());
@@ -4390,7 +4310,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_idx2idx_prefill_failure_releases_the_decode_binding() {
-        use crate::policies::{DpStickyPolicy, LoadBalancingPolicy, SelectWorkerInfo};
+        use crate::policies::{LoadBalancingPolicy, SelectWorkerInfo, SessionAffinityPolicy};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -4418,7 +4338,8 @@ mod tests {
             let mut router = create_test_pd_router();
             router.backend = BackendType::Atom;
             router.atom_pd_rank_mapping_policy = mapping;
-            let decode_policy: Arc<dyn LoadBalancingPolicy> = Arc::new(DpStickyPolicy::new());
+            let decode_policy: Arc<dyn LoadBalancingPolicy> =
+                Arc::new(SessionAffinityPolicy::dp_sticky());
             router
                 .policy_registry
                 .set_decode_policy(decode_policy.clone());

@@ -76,7 +76,7 @@ async fn run_chat_stream(
     cfg: ChatStreamConfig,
     tx: &UnboundedSender<Result<Bytes, io::Error>>,
 ) -> Result<(), String> {
-    let start_time = Instant::now();
+    let start_time = ctx.started;
     let mut first_token_time: Option<Instant> = None;
 
     let separate_reasoning = chat_request.separate_reasoning;

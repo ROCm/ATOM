@@ -257,7 +257,10 @@ class EngramStaging:
             )
 
     def start(self, width):
-        from atom.utils.forward_context import graph_records_single_stream
+        from atom.utils.forward_context import (
+            get_forward_context,
+            graph_records_single_stream,
+        )
 
         # A step whose model looks the rows up itself: only the cursor advance
         # (no snapshot, no side stream), and `join` waits on nothing.
@@ -269,10 +272,16 @@ class EngramStaging:
         host = self.host
         self._snapshot(width)
         compute = torch.cuda.current_stream(host.device)
-        if graph_records_single_stream():
-            # A graph window kept on one stream (ATOM_GRAPH_SIDE_STREAMS): the
-            # lookup runs inline after the cursor advance, which reads the
-            # snapshot too, and `join` has no fork to close.
+        context = get_forward_context().context
+        if graph_records_single_stream() or (
+            context is not None and not context.is_prefill
+        ):
+            # A graph window kept on one stream (ATOM_GRAPH_SIDE_STREAMS), or a
+            # decode step: the lookup runs inline after the cursor advance,
+            # which reads the snapshot too, and `join` has no fork to close.
+            # On a decode step the fork and join cost the graph its other side
+            # streams' overlap (the MoE's shared expert): 1 ms a 16-request TP4
+            # step, for a lookup of a fraction of that.
             self._inline = True
             self._advance_cursor(width)
             self._lookup(width, compute)

@@ -533,7 +533,7 @@ def test_incremental_restore_supersedes_queued_local_state_restore(monkeypatch):
     scheduler, checkpoints, _ = make_scheduler(monkeypatch)
     seq = sequence(computed=0)
     local_hash, _ = checkpoint(scheduler, checkpoints, seq, 8)
-    assert checkpoints.begin_restore(local_hash, seq.state_slot)
+    assert checkpoints.begin_restore(local_hash, seq)
     local_id = checkpoints.store.lookup(local_hash)
     assert checkpoints.store.records[local_id].pin_count == 1
 
@@ -553,7 +553,7 @@ def test_incremental_restore_failure_resumes_queued_local_state_restore(monkeypa
     scheduler, checkpoints, _ = make_scheduler(monkeypatch)
     seq = sequence(computed=0)
     local_hash, _ = checkpoint(scheduler, checkpoints, seq, 8)
-    assert checkpoints.begin_restore(local_hash, seq.state_slot)
+    assert checkpoints.begin_restore(local_hash, seq)
 
     scheduler.get_num_new_matched_tokens(seq)
     seq.num_cached_tokens = 8

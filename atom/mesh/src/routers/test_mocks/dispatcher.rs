@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 
 use crate::core::placement::PlacementPlan;
-use crate::routers::grpc::engine::Dispatcher;
+use crate::routers::grpc::engine::{DispatchContext, Dispatcher};
 use crate::routers::prepare::generation_payload::GenerationPayload;
 use crate::routers::token_handle::engine_error::EngineError;
 use crate::routers::token_handle::token_handle::TokenHandle;
@@ -56,6 +56,7 @@ impl Dispatcher for MockDispatcher {
         &self,
         placement: &PlacementPlan,
         _payload: &mut GenerationPayload,
+        _ctx: DispatchContext<'_>,
     ) -> Result<TokenHandle, EngineError> {
         let (placement_kind, worker_url) = match placement {
             PlacementPlan::Single { worker, .. } => ("single", worker.url().to_string()),
