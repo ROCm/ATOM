@@ -2212,7 +2212,8 @@ class MooncakeConnector(KVConnectorBase):
 
         self.request_id_to_transfer_id = metadata.request_id_to_transfer_id
 
-        # Producer: cache block_ids + slot_index from completed prefills
+        # Producer: admit chunked transfers; at TP-TP cache each save's
+        # block_ids + slot_index.
         if self.is_producer:
             with self._completed_prefills_lock:
                 for req_id, transfer_id in metadata.chunked_admissions.items():
