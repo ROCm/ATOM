@@ -10,13 +10,17 @@ rollout and the navtest action-only eval do (neither decodes), through the stock
 BF16 WanVideoVAE38 and through the patched one, and reports:
 
   * convolution calls on aiter vs torch (a fallback is otherwise silent)
-  * patched against stock BF16 at rtol = atol = 1e-5: max|d|, how many elements
-    are outside, PASS/FAIL
+  * patched against stock BF16 at rtol = atol = 1e-5: max|d| and how many elements
+    are outside, for information only (BF16 ulp drift puts most of them outside; the
+    tests mark this comparison xfail)
   * SNR of stock and patched against an FP32 encode, and ms per call
 
 then runs every distinct convolution of that encode on {-1, 0, 1} data, where the
 exact answer is known (wan22_vae.ternary_conv_check / flydsl_conv.ternary_check), at
 the same tolerance.
+
+RESULT is PASS when the encode made no torch convolution call and the ternary check
+found no failure (``--skip-ternary``: the call count alone).
 
 ``--backend triton`` (default) patches with ``LumenConfig(aiter_conv=True)``, Lumen's
 library path (aiter's Triton conv). ``--backend flydsl`` patches with this example's
@@ -140,10 +144,11 @@ def main():
     ms_stock = timed(lambda: W.encode(stock, x), args.iters)
     ms_patched = timed(lambda: W.encode(patched, x), args.iters)
     d, outside, n = compare(got, want)
-    ok = outside == 0 and cc["torch"] == 0
+    ok = cc["torch"] == 0
     verdict &= ok
-    print(f"encode: conv calls {cc}   patched vs stock BF16 max|d| {d:.3e}, "
-          f"{outside}/{n} outside rtol=atol=1e-5 -> {'PASS' if ok else 'FAIL'}")  # fmt: skip
+    print(f"encode: conv calls {cc} -> {'PASS' if ok else 'FAIL'}")
+    print(f"        patched vs stock BF16 max|d| {d:.3e}, "
+          f"{outside}/{n} outside rtol=atol=1e-5 (informational)")  # fmt: skip
     print(f"        SNR vs FP32: stock {snr_db(z32, want):5.1f} dB, patched {snr_db(z32, got):5.1f} dB;"
           f"   ms: stock {ms_stock:7.1f}, patched {ms_patched:7.1f}")  # fmt: skip
 

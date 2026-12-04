@@ -42,7 +42,7 @@ Both checks run in BF16 on the GPU through the aiter path, with every call count
 
 1. **The 1-frame encode, patched against stock BF16, at rtol = atol = 1e-5.**
    - Each layer rounds its fp32 accumulator to BF16. A different summation order therefore moves an element by one BF16 ulp, and later layers carry it.
-   - About 56% (FlyDSL) and 59% (Triton) of the latent elements end up outside 1e-5, with max|d| 0.031. The tests mark this comparison `xfail`.
+   - About 56% (FlyDSL) and 59% (Triton) of the latent elements end up outside 1e-5, with max|d| 0.031. The tests mark this comparison `xfail`, and `verify_vae.py` prints it without counting it in `RESULT`.
    - The acceptance is the full navtest PDMS above.
 2. **Each of the 16 distinct convolutions on {-1, 0, 1} inputs, weights and bias, against a CPU fp32 reference.**
    - Every partial sum is an exact integer, so a direct, GEMM or implicit-GEMM kernel must match bit for bit.
@@ -63,7 +63,7 @@ export PYTHONPATH=/path/to/ATOM/atomrl:$PYTHONPATH
 cd atomrl/lumen/examples/wan2.2
 
 python3 -m pytest -q test_wan22_vae.py           # 3 CPU tests; GPU tests skip without CUDA / aiter
-python3 verify_vae.py --backend triton            # calls, 1e-5 comparison, SNR, ms, ternary check
+python3 verify_vae.py --backend triton            # calls, 1e-5 comparison (informational), SNR, ms, ternary check
 python3 verify_vae.py --backend flydsl
 python3 bench_encode.py --order torch,torchdet,flydsl --out round1.json   # same-card timing, kernel split
 ```
@@ -74,7 +74,7 @@ python3 bench_encode.py --order torch,torchdet,flydsl --out round1.json   # same
 |---|---|
 | `wan22_vae.py` | Loads SimWAM's VAE file and the weights (`strict=True`). Holds the GRPO shapes, `ConvCalls` (aiter / torch counts on the Triton path, from `atomrl.lumen.ops.conv.conv_calls()`) and the Triton per-convolution check. |
 | `flydsl_conv.py` | The FlyDSL patch, with the T=1 rewrite, call counts, `Trace` and the ternary check. |
-| `verify_vae.py` | One GPU, `--backend {triton,flydsl}`: calls, the comparison against stock, SNR, timing and the ternary check. |
+| `verify_vae.py` | One GPU, `--backend {triton,flydsl}`: calls, the comparison against stock (informational), SNR, timing and the ternary check. `RESULT` is PASS when no convolution fell back to torch and the ternary check found no failure. |
 | `bench_encode.py` | Same-card timing of torch BF16 (deterministic off and on) against FlyDSL, plus the torch.profiler kernel split. |
 | `test_wan22_vae.py` | CPU and GPU tests for both backends. |
 
