@@ -875,7 +875,7 @@ def test_a_tier_load_that_landed_is_settled_and_its_blocks_are_given_back():
     sched = _idle()
     owner = _held_owner(sched)
     owner.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
-    sched.finished_recving_kv_req_ids.add(owner.id)  # the load landed; no pass has seen it
+    sched.finished_recving_kv_req_ids.append(owner.id)  # the load landed; no pass has seen it
 
     assert sched.release_held_kv() == 1
 
