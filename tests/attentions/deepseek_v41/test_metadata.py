@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from conftest import require_gpu_stack
 
 from tests.attentions.deepseek_v41.helpers import (
     PagedRequest,
@@ -15,7 +16,7 @@ from tests.attentions.deepseek_v41.helpers import (
     publish_tables,
 )
 
-pytest.importorskip("aiter", reason="the V4.1 backend and cache reach AITER")
+require_gpu_stack("aiter", reason="the V4.1 backend and cache reach AITER")
 
 from atom.model_ops.attentions.deepseek_v41.backend import DeepseekV41MetadataBuilder
 from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache

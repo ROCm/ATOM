@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """The generic collective-RPC transport in ``AsyncIOProc``.
 
@@ -908,9 +909,8 @@ def test_a_reply_that_arrived_is_taken_even_after_the_deadline():
     spend all of it before the next rank's turn. That rank answered meanwhile,
     and with no time left the poll still takes what is already queued."""
     mgr = _mgr(2)
-    threading.Timer(
-        0.05, _reply, args=(mgr, 1, "r1"), kwargs={"value": "answered"}
-    ).start()
+    # Queued before rank 0's turn, which then spends the whole deadline.
+    _reply(mgr, 1, "r1", value="answered")
 
     results = mgr.collective_rpc("m", RpcPayload("r1"), timeout=0.3)
 

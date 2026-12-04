@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 import asyncio
 import copy
@@ -68,7 +69,7 @@ from atom.model_engine.engine_utility import (
     kv_change,
 )
 from atom.model_engine.prefix_hash import hash_block_size_for, take_shipped_chains
-from atom.model_engine.request import RequestOutput
+from atom.model_engine.request import RequestOutput, server_abort
 from atom.model_engine.sequence import Sequence
 from atom.observability import tracing
 from atom.structured_output import is_structured
@@ -293,6 +294,19 @@ def engine_config(
     rank_config.parallel_config.data_parallel_rank_local = local_dp_rank
     rank_config.parallel_config.pipeline_parallel_rank = pp_rank
     return rank_config
+
+
+def launch_ranks(config: Config) -> list[tuple[int, Config]]:
+    """(rank, its engine's Config) of every rank process a launch runs on
+    this node, in the order CoreManager lays them out. Rewrites ``config``
+    as that does (DP attention): give it a copy to keep."""
+    engines = layout_engines(config)
+    span = config.tp_world_size * config.pcp_group_size
+    return [
+        (rank, engine_config(config, dp, local))
+        for dp, local in engines
+        for rank in range(span)
+    ]
 
 
 def _add_frame(seqs: list[Sequence]) -> bytes:
@@ -987,7 +1001,9 @@ class CoreManager:
                         # is ever built for them. An online client is still
                         # holding a callback and would wait forever, so the
                         # terminal output it is owed has to be raised here.
-                        # Anything already delivered through STREAM has had its
+                        # A request the server ended itself (`server_abort`)
+                        # may have streamed, and gets its terminal output here
+                        # too. Anything else delivered through STREAM has had its
                         # callback popped by then (STREAM is enqueued ahead of
                         # the finished-seq list and this socket is FIFO), so a
                         # normal completion finds nothing to do below.
@@ -1861,11 +1877,12 @@ class CoreManager:
         self._seq_load[seq.id] = (dp_rank, req_cost, tok_cost)
 
     def _deliver_terminal_output(self, seq) -> bool:
-        """Give an online client the terminal output for a seq that never streamed.
+        """Give an online client the terminal output no STREAM chunk carried.
 
         A sequence the scheduler rejected before it ran produced no tokens and
-        no STREAM chunk, so nothing has answered the client yet. Synthesises the
-        finished `RequestOutput` the normal path would have built in
+        no STREAM chunk, so nothing has answered the client yet; one the server
+        ended itself (`server_abort`) may have streamed, and ends here too.
+        Synthesises the finished `RequestOutput` the normal path would have built in
         `postprocess`, carrying `leave_reason` as the finish reason so the
         response says why it ended rather than closing empty.
 
@@ -1897,9 +1914,12 @@ class CoreManager:
                 exc_info=True,
             )
             return False
-        logger.info(
-            "%s: seq %s returned without running: %s", self.label, seq.id, reason
-        )
+        # A stop counts the ones it ends; those a closed stop ends later, as
+        # they come, are not logged.
+        if server_abort(reason) is None:
+            logger.info(
+                "%s: seq %s returned without running: %s", self.label, seq.id, reason
+            )
         return True
 
     # Two releases. `_release_load` undoes a seq's per-rank charge only;
@@ -2197,11 +2217,15 @@ class CoreManager:
             by_dp_rank: dict[int, dict] = {}
             while len(by_dp_rank) < engine_count:
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
+                # Past the deadline the get no longer waits, but a reply that
+                # has already arrived is still taken: only an empty queue
+                # after the deadline is a DP rank that did not answer (as
+                # AsyncIOProcManager._await_rank_reply does for TP ranks).
                 try:
-                    dp_rank, body = replies.get(timeout=min(1.0, remaining))
+                    dp_rank, body = replies.get(timeout=max(0.0, min(1.0, remaining)))
                 except queue.Empty:
+                    if remaining <= 0:
+                        break
                     continue
                 if dp_rank in by_dp_rank:
                     logger.warning(
@@ -2461,8 +2485,16 @@ class CoreManager:
         worker_deadline = time.time() + engine_budget(timeout)
         by_dp_rank: dict[int, object] = {}
         sent: list[int] = []
+        unsent: list[int] = []
         with self._rpc_router.register(request_id) as replies:
-            for ranks in self._utility_phases(cmd, kwargs):
+            phases = self._utility_phases(cmd, kwargs)
+            for index, ranks in enumerate(phases):
+                if sent and time.monotonic() >= deadline:
+                    # The phase before answered, but past the deadline: the
+                    # rest is not sent with no time left to answer, and its
+                    # engines count as not having answered in time.
+                    unsent = [rank for later in phases[index:] for rank in later]
+                    break
                 try:
                     self.broadcast_utility_command(
                         cmd,
@@ -2481,11 +2513,15 @@ class CoreManager:
                 sent.extend(ranks)
                 while not by_dp_rank.keys() >= set(sent):
                     remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
+                    # Past the deadline a reply already queued is still taken;
+                    # only an empty queue is a timeout (as in collective_rpc).
                     try:
-                        dp_rank, body = replies.get(timeout=min(1.0, remaining))
+                        dp_rank, body = replies.get(
+                            timeout=max(0.0, min(1.0, remaining))
+                        )
                     except queue.Empty:
+                        if remaining <= 0:
+                            break
                         continue
                     by_dp_rank.setdefault(dp_rank, body)
                 if not by_dp_rank.keys() >= set(sent) or any(
@@ -2495,7 +2531,7 @@ class CoreManager:
                     break
 
         responses = [by_dp_rank[dp_rank] for dp_rank in sorted(by_dp_rank)]
-        missing = sorted(set(sent) - set(by_dp_rank))
+        missing = sorted(set(sent) - set(by_dp_rank)) + unsent
         if missing and cmd == RECEIVE_WEIGHTS_RDMA_CMD:
             # Still being received: an engine waits for its runners to decide
             # the stream, and a discard would fence it over what they wrote.
@@ -2524,7 +2560,8 @@ class CoreManager:
             raise RuntimeError(
                 f"{self.label}: utility command {cmd!r} failed on {len(failed)} "
                 f"of {len(responses)} engine(s): "
-                + "; ".join(str(r["error"]) for r in failed)
+                # What several engines say alike is said once.
+                + "; ".join(dict.fromkeys(str(r["error"]) for r in failed))
             )
         if completes_weight_sync(cmd, kwargs):
             try:
