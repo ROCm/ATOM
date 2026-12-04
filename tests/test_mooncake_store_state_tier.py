@@ -135,7 +135,7 @@ def k3_worker(cluster, monkeypatch):
     )
     built = []
 
-    def build(namespace="atomkv1-k3"):
+    def build(namespace="atomkv1-k3", backend=None):
         worker = store_k3.MooncakeStoreStateConnector(_k3_config())
         client = store_client.MooncakeStoreClient(
             local_hostname="10.0.0.2",
@@ -148,7 +148,7 @@ def k3_worker(cluster, monkeypatch):
         worker._taint_marker = taint_mod.TaintMarker(client)
         worker._namespace = namespace
         worker._codec = SimpleNamespace(device=torch.device("cpu"))
-        backend = Backend()
+        backend = backend or Backend()
         worker._build_state_tier(SimpleNamespace(state_backend=backend))
         built.append(worker)
         return worker, backend, cluster.stores[-1]
@@ -1089,6 +1089,46 @@ def test_m3_draft_window_state_stays_off_lmcache(monkeypatch):
         kv_transfer_config={"kv_connector": "lmcache_offload", "kv_role": "offload"}
     )
     assert not state_offload.state_tier_capability(config).hosts_state_tier
+
+
+def _m3_dspark(window_state):
+    """An M3.1 model with a DSpark draft; `window_state` keeps its window as state."""
+    draft = SimpleNamespace(
+        architectures=["DSparkMiniMaxDraftModel"], sliding_window=4096
+    )
+    return {
+        "hf_config": SimpleNamespace(num_hidden_layers=4, model_type="minimax_m3"),
+        "speculative_config": SimpleNamespace(
+            draft_model_hf_config=draft, num_speculative_tokens=7
+        ),
+        "dspark": SimpleNamespace(draft_window_state=window_state),
+    }
+
+
+@pytest.mark.parametrize("window_state", [True, False])
+def test_an_m3_draft_window_keeps_the_store_state_tier_under_pp(window_state):
+    """Its PAGE checkpoints span the stages, a stage without the draft joining
+    at no bytes."""
+    config = _config(pp=2, kv_transfer_config=_store_kvc(), **_m3_dspark(window_state))
+    capability = state_offload.state_tier_capability(config)
+    assert capability.hosts_state_tier is window_state, capability.reason
+    assert capability.keeps_empty_images is window_state
+
+
+class EmptyBackend(Backend):
+    """A PP stage holding none of the state: no slot bytes, no image."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.model_runner.state_runtime.checkpoint_spec.image_bytes = 0
+
+    def state_entry_views(self, slot):
+        return []
+
+
+def test_a_stage_holding_no_state_gets_the_null_codec(k3_worker):
+    worker, _, _ = k3_worker(backend=EmptyBackend())
+    assert isinstance(worker._state_tier.codec, store_k3.NullStateCodec)
 
 
 def test_a_stage_holding_no_state_answers_every_image_whole():
