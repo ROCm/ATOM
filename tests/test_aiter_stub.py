@@ -172,6 +172,10 @@ def test_stubbed_flydsl_drops_the_atom_consumers_it_served(monkeypatch, tmp_path
         "find_spec",
         lambda name, *a: None if name == "flydsl" else real_find_spec(name, *a),
     )
+    # On a host with FlyDSL, an earlier test may have imported it: hide those
+    # entries for the missing-package branch (monkeypatch restores them).
+    for name in [n for n in sys.modules if n == "flydsl" or n.startswith("flydsl.")]:
+        monkeypatch.delitem(sys.modules, name)
     with stubbed_flydsl():
         consumer = importlib.import_module("atom._flydsl_consumer_pkg.consumer")
         assert isinstance(consumer.KERNEL, types.ModuleType)
