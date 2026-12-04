@@ -50,14 +50,15 @@ def mods():
         )
 
 
-def _plan(m, tp: int):
-    """``census_sha.plan()``'s: the CI deployment's target plan, scratch placed."""
+def _plan(m, tp: int, draft: bool = False):
+    """The CI deployment's target (or DSpark draft) plan over the fixture, scratch placed."""
     deploy = m.bp.Deploy(
         tp=tp, kv_fp8=True, index_fp4=True, index_layout=m.fp4_mfma,
         max_model_len=1 << 20, aux_ids=tuple(m.config.dspark_target_layer_ids),
         num_speculative_tokens=m.config.dspark_block_size,
     )  # fmt: skip
-    return m.bp.of_target_config(m.config, deploy).with_scratch_placed()
+    of = m.bp.of_draft_config if draft else m.bp.of_target_config
+    return of(m.config, deploy).with_scratch_placed()
 
 
 @pytest.fixture(scope="module")
@@ -141,6 +142,18 @@ def test_runnable_takes_the_plain_tp8_layers_and_refuses_the_special_ones(mods, 
     assert builds[2].compress_ratio and builds[20].compress_ratio
     assert builds[24].pre.feeds_index and builds[36].pre.feeds_index
     assert all(builds[i].pre.aux for i in TAPPED)
+
+
+@pytest.mark.parametrize("s", [6, 12])
+def test_the_draft_plan_builds_no_run(mods, s):
+    """The DSpark draft's own layers are ``runnable`` builds, but ``run_build`` keeps run builds out of the draft
+    plan: its step never launches one, and a refused build would send the whole draft step to the original path.
+    """
+    draft = _plan(mods, 8, draft=True)
+    builds = _builds(draft, s)
+    assert any(mods.lr.runnable(b) for b in builds.values())
+    assert all(draft.run_build(b) is None for b in builds.values())
+    assert not any(isinstance(k, mods.lr.RunBuild) for k in draft.kernels(s))
 
 
 # -- kernels and scratch ------------------------------------------------------------------------------------------
