@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """``dsa_indexer.bind``: the hook that routes a model's DSA indexers through
 the mono launch on the steps a runner serves with it, and a layer's refusal
 read from the Indexer alone (its k projected outside, its q unscaled bf16)."""
@@ -8,9 +9,9 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("flydsl", reason="the indexer kernel module imports FlyDSL")
-pytest.importorskip("aiter", reason="the indexer binding imports aiter")
+require_gpu_stack("flydsl", reason="the indexer kernel module imports FlyDSL")
 
 import torch
 

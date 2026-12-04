@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Which Kimi-K3 forwards take the mono path.
 
 K3's registered class (``KimiK3ForConditionalGeneration``) is an uncompiled
@@ -41,7 +42,8 @@ class MonoDecodeModel(nn.Module):
 
         # Created on its first eligible step outside a graph capture
         # (``LazyRunner``: the allocation and the peer handshake cannot be
-        # captured), then each width prepared on its first step. The import
+        # captured), then each step's kernels prepared on its first occurrence
+        # (``StepKernels``, a step its (rows, query length)). The import
         # sits in the factory rather than at module scope for the same
         # reason: resolving this installer must not pull ``runner`` -- and
         # through it K1/K2 and FlyDSL, 97 modules -- before

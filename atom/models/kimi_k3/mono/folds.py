@@ -14,7 +14,7 @@ Two folds move an MLA layer's glue into K2 launches the runner already makes
   stages' ``q_out`` (``_prepped_seam``).
 
 Here: which layers fold (``_bind_mla_post`` / ``_bind_mla_prep``, static
-refusals every rank shares), their K2 build-key fields (``_fold_key``) and
+refusals every rank shares), their K2 build constants (``_fold_constants``) and
 launch arguments (``_fold_args``), the prep stages' buffers, and the
 production seam's pool allocations replayed (``_seam_mirror``), so a folded
 step's CUDA-graph pool layout matches the unfused one's outside the production
@@ -26,13 +26,14 @@ and argument is the unfused path's.
 
 import logging
 from collections.abc import Mapping
+from dataclasses import replace
 from types import MappingProxyType
 
 import torch
 
+from atom.models.kimi_k3.mono.build_plan import MlaPrepConstants
 from atom.models.kimi_k3.mono.config import layer_block
 from atom.models.kimi_k3.mono.kernels.stages import mla_post as k2mp
-from atom.models.kimi_k3.mono.kernels.stages import mla_post_plan
 from atom.models.kimi_k3.mono.kernels.stages import mla_prep as k2pr
 from atom.models.kimi_k3.mono.weights import bind_mla_post, bind_mla_prep
 from atom.mono.runtime.consensus import MonoUnsupported
@@ -66,12 +67,18 @@ class MlaFolds:
         self._pref_hold_next = None
         self._positions = positions
 
-    def _fold_key(self, layer_id: int, rows: int) -> dict:
-        """K2(``layer_id``)'s build-key fields at ``rows``: its own post stage
-        up to the stage's width (a wider step runs the layer's attention tail
-        unfused, ``_pre_o_core``) and the next layer's prep (``_prep_key``)."""
-        post = layer_id in self.mla_post and rows <= mla_post_plan.MAX_ROWS
-        return {"mla_post": post, **self._prep_key(layer_id, rows)}
+    def _fold_constants(self, constants: tuple) -> tuple:
+        """K2's ``constants`` (``build_plan.k2_constants``) with the folds each
+        layer runs: its own post stage (``mla_post``) and the next layer's prep
+        (``mla_prep``); ``K3Plan.k2_keys`` bounds both by the stages' widths."""
+        return tuple(
+            replace(
+                c,
+                mla_post=c.layer_id in self.mla_post,
+                mla_prep=self._prep_constants(c.layer_id),
+            )
+            for c in constants
+        )
 
     def _fold_args(self, key, layer_id: int, prefix: torch.Tensor, post) -> dict:
         """K2(``layer_id``)'s arguments past ``k2.ABI`` for build ``key``: the
@@ -268,10 +275,10 @@ class MlaFolds:
         self, prefix: torch.Tensor, block_residual: torch.Tensor, add=None, add2=None
     ) -> tuple:
         """The production attention seam's pool allocations, in its order and
-        sizes (``attention_residual._apply_attn_res_impl``: ``br`` -- only for a
-        block bank strided along H; a slice of the bank is read in place --,
-        ``y``, ``y_scale``, the addends' copies, ``pref``; ``br`` and the copies
-        released when it returns), with no kernel. Returns ``(y, y_scale)`` for
+        sizes (``attention_residual._apply_attn_res_impl``: ``y``, ``y_scale``,
+        the addends' copies, ``pref``; the copies released when it returns),
+        with no kernel; a block bank strided along H it refuses alike (the
+        bank, a slice of it, is read in place). Returns ``(y, y_scale)`` for
         the caller to keep alive as long as the production ``normed``; ``pref``
         waits in ``_pref_hold_next`` for the forward loop to keep as long as the
         production prefix. A change to that function's allocations must change
@@ -279,10 +286,9 @@ class MlaFolds:
         fails otherwise)."""
         dev = prefix.device
         rows = prefix.size(0)
-        br = None
         if block_residual.stride(-1) != 1:
-            br = torch.empty(
-                block_residual.shape, dtype=block_residual.dtype, device=dev
+            raise ValueError(
+                "block_residual must have unit stride in the hidden dimension"
             )
         ps = prefix.contiguous()
         y = torch.empty((rows, prefix.size(1)), dtype=FP8, device=dev)
@@ -290,30 +296,25 @@ class MlaFolds:
         hs = add.contiguous() if add is not None else None
         hs2 = add2.contiguous() if add2 is not None else None
         self._pref_hold_next = torch.empty_like(ps) if add is not None else None
-        del br, hs, hs2
+        del hs, hs2
         return y, y_scale
 
-    def _prep_key(self, layer_id: int, rows: int) -> dict:
-        """K2 build-key fields for layer ``layer_id`` (an M - 1) at ``rows``, or
-        none (past the stage's width the next layer keeps its own seam; so does
-        a layer whose P0 sums do not fit K2's ``red`` at this width, e.g. 16 rows
-        on 7+ blocks: ``build`` would refuse the whole width)."""
+    def _prep_constants(self, layer_id: int) -> MlaPrepConstants | None:
+        """The prep constants K2(``layer_id``) (an M - 1) runs layer M's prep
+        with, or None where it runs none."""
         m = self.mla_prep_prev.get(layer_id)
-        if m is None or rows > k2pr.MAX_ROWS:
-            return {}
+        if m is None:
+            return None
         w = self.mla_prep[m]
-        if not k2pr.red_fits(rows, w.blocks + 1):
-            return {}
-        return {
-            "mla_prep": True,
-            "prep_nblocks": w.blocks,
-            "prep_eps": w.seam.eps,
-            "prep_out_eps": w.seam.out_eps,
-            "qa_eps": w.qa_eps,
-            "kva_eps": w.kva_eps,
-            "rope_neox": w.rope_neox,
-            "rope_maxpos": w.cos.numel() // 32,
-        }
+        return MlaPrepConstants(
+            nblocks=w.blocks,
+            eps=w.seam.eps,
+            out_eps=w.seam.out_eps,
+            qa_eps=w.qa_eps,
+            kva_eps=w.kva_eps,
+            rope_neox=w.rope_neox,
+            rope_maxpos=w.cos.numel() // 32,
+        )
 
     def _prep_args(self, layer_id: int, prefix: torch.Tensor) -> dict:
         """The prep stages' arguments of K2(``layer_id``) for MLA layer ``m`` =

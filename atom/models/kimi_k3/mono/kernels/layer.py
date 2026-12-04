@@ -27,7 +27,7 @@ shared gate/up GEMVs issue their weights before they first wait.
                      lnorm (56 .. 83), up (0 .. 55), reduce (200 .. 255)
 """
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -56,16 +56,17 @@ from atom.models.kimi_k3.mono.kernels.stages import mla_prep as pr
 from atom.models.kimi_k3.mono.kernels.stages import mla_prep_qkv as pq
 from atom.models.kimi_k3.mono.kernels.stages import moe as k2b
 from atom.mono.device import gemv
-from atom.mono.device.ops import kernel_symbol, lds_bytes, load_ptr64, traced
+from atom.mono.device.ops import kernel_symbol, lds_bytes, traced
 from atom.mono.device.ranks import peer_bases
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.device.sync import Mailbox, preg, sreg
 from atom.mono.plan.build_key import key_tuple, symbol_params
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
-from atom.mono.plan.layout import byte_layout, pair_layout
+from atom.mono.plan.layout import PeerLayout, Writers, byte_layout, pair_layout
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
 from atom.mono.runtime.debug import region_ids
+from atom.mono.runtime.kernels import AbiOfKey, builds
 
 E0 = 160  # router / latent CTAs (their weights in flight under their o_proj)
 # timeline points: 0 start, 1 o_proj done / AR reduced, 2 early done / slice,
@@ -114,11 +115,6 @@ class K2Build:
     # the MLA layer's rotary module (neox style; cos / sin rows)
     rope_neox: bool = True
     rope_maxpos: int = 1
-    # a fold build's LLVM machine scheduler (``amdgpu-sched-strategy``, one of
-    # ``FOLD_SCHEDULERS``), "" for LLVM's default. Set only by the width guard's
-    # lean rebuild (``runner._lean_width``) when the default build needs
-    # scratch; in the symbol only when set
-    sched: str = ""
 
 
 ABI = KernelAbi(
@@ -165,50 +161,21 @@ ABI_PREP = KernelAbi(ABI_POST.names + pr.ARGS)
 
 
 def abi_for(key: K2Build) -> KernelAbi:
+    """The arguments ``key``'s launcher takes: K2's, then the MLA post / prep
+    stages' where the key folds them (``kernels.abi`` reads it)."""
     if key.mla_prep:
         return ABI_PREP
     return ABI_POST if key.mla_post else ABI
 
 
-# the fields only the MLA post / prep folds read
-FOLD_FIELDS = (
-    "mla_post",
-    "mla_prep",
-    "prep_nblocks",
-    "prep_eps",
-    "prep_out_eps",
-    "qa_eps",
-    "kva_eps",
-    "rope_neox",
-    "rope_maxpos",
-    "sched",
-)
-
-# The schedulers a fold build that needs scratch is rebuilt with, in order,
-# before its layer falls back to the default build. Near K2's register limit
-# the allocator can rematerialize every reload of a spilled SGPR value (a
-# kernel-argument load) and leave its spill slot unreferenced; SILowerSGPRSpills
-# frees only the slots it moved to VGPR lanes, so the orphan, and the emergency
-# slot frame finalization adds for it, become a private segment no instruction
-# touches, which the scratch guard refuses all the same. Another schedule
-# changes which values the allocator spills; the computation is the same.
-# Tracked in: https://github.com/llvm/llvm-project/issues/242766
-# This retry chain (and ``K2Build.sched``) can go once the LLVM that FlyDSL
-# ships has the fix.
-FOLD_SCHEDULERS = ("iterative-ilp", "iterative-minreg")
-
-
-def unfolded(key: K2Build) -> K2Build:
-    """``key`` without the MLA post / prep folds: the default build of its
-    layer (the same key, so the same launcher and code object)."""
-    fields = K2Build.__dataclass_fields__
-    return replace(key, **{name: fields[name].default for name in FOLD_FIELDS})
-
-
-def peer_layout(s):
-    """K2a's AR and DG regions, then K2b's: name -> (byte offset, bytes)."""
-    pairs = {"ar": k2a.ar_pairs(s), "dg": k2a.dg_pairs(s), **k2b.peer_pairs(s)}
-    return pair_layout(pairs.items())
+def peer_layout(s) -> PeerLayout:
+    """K2a's AR and DG regions, then K2b's, every one put into by the TP
+    ranks."""
+    pairs = [("ar", k2a.ar_pairs(s)), ("dg", k2a.dg_pairs(s))]
+    pairs += list(k2b.peer_pairs(s).items())
+    return PeerLayout(
+        ((name, n, Writers.GROUP) for name, n in pairs), {Writers.GROUP: TP_}
+    )
 
 
 def peer_bytes(s):
@@ -308,12 +275,11 @@ def _body(
     else:
         mb = Mailbox(layer)
     bases = peer_bases(peers, TP_)
-    own = load_ptr64(peers, rank)
+    own = bases[rank]
     peer = {}
     for region in k2b.PEER_REGIONS + ("ar", "dg"):
-        off = play[region][0]
-        peer[region] = [preg(b, off, region) for b in bases]
-        peer[region + "_own"] = preg(own, off, region)
+        peer[region] = [preg(b, play, region) for b in bases]
+        peer[region + "_own"] = preg(own, play, region)
     c = {
         "S": s,
         "G": G,
@@ -512,12 +478,8 @@ def _body(
     stamp_flush(on, tls, tl, tid, bid, TL_POINTS)
 
 
-_BUILDS: dict = {}
-
-
+@builds(K2Build, AbiOfKey(abi_for))
 def build(key: K2Build):
-    if key in _BUILDS:
-        return _BUILDS[key]
     s, ns = key.tokens, key.nblocks + 1
     # past one token group (``TG``) the per-token stages run a group at a
     # time, so their LDS holds one group; the latent ug multiplies is the
@@ -550,7 +512,6 @@ def build(key: K2Build):
         red: fx.Array[fx.Float32, WAVES * 64 * 4, 16]
         tls: fx.Array[fx.Int64, TL_POINTS, 16]
 
-    assert not key.sched or key.mla_post or key.mla_prep, "sched is a fold build's"
     if key.mla_prep:
         # P2 on P0's first 2 S CTAs
         assert 2 * s <= NA
@@ -597,8 +558,6 @@ def build(key: K2Build):
     ext_sym = {"mp": 1} if key.mla_post else {}
     if key.mla_prep:
         ext_sym["pp"] = 1
-    if key.sched:
-        ext_sym["ss"] = key.sched.removeprefix("iterative-")
     name = kernel_symbol("k3_mono_k2", **symbol_params(key), **ext_sym)
 
     bk = {
@@ -618,8 +577,7 @@ def build(key: K2Build):
         # (imported here: ``layer_folds`` builds on this module's ``_body``)
         from atom.models.kimi_k3.mono.kernels import layer_folds
 
-        _BUILDS[key] = launch = layer_folds.build(key, name, keyed, bk)
-        return launch
+        return layer_folds.build(key, name, keyed, bk)
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def k2(
@@ -758,7 +716,6 @@ def build(key: K2Build):
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     ABI.check(k2, launch)
-    _BUILDS[key] = launch
     return launch
 
 

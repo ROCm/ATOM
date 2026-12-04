@@ -7199,7 +7199,7 @@ def test_shell_has_state_tier_tracks_the_face_not_forward_presence():
 def _k3_worker(*, tier: bool = True) -> KimiK3OffloadConnector:
     """Only what the joint overrides touch.
 
-    `_state_tier` is a truthy sentinel by default and never called: these tests
+    `_state_tier` is a stand-in with no load running by default: these tests
     drive `_arm_joint_loads`/`_settle_joint` directly. A joint load is armed
     with or without a tier -- with no tier the state leg is failed for recompute
     (`_fail_state_loads`) and the park settles the pair into `failed_loading`
@@ -7208,7 +7208,7 @@ def _k3_worker(*, tier: bool = True) -> KimiK3OffloadConnector:
     """
     c = KimiK3OffloadConnector.__new__(KimiK3OffloadConnector)
     c._joint_park = _JointPark()
-    c._state_tier = object() if tier else None
+    c._state_tier = SimpleNamespace(loads_unreported=set) if tier else None
     c._do_load = True
     return c
 
@@ -7317,9 +7317,7 @@ class TestJointParkExpiry:
         assert park.take_ready() == (set(), set())
         assert "old" not in park._alias and old not in park._alias_of
 
-    def test_a_report_after_reclaim_passes_through_instead_of_wedging(
-        self, monkeypatch
-    ):
+    def test_a_report_after_reclaim_fails_instead_of_wedging(self, monkeypatch):
         clock = {"t": 500.0}
         monkeypatch.setattr(
             "atom.kv_transfer.offload.hybrid.kimi_k3.state_tier.monotonic",
@@ -7331,15 +7329,18 @@ class TestJointParkExpiry:
         clock["t"] = 500.0 + 120.0
         assert park.reclaim_stale_parks(60.0) == 1
 
-        # The lost report finally lands: the key is gone, so it is not held.
-        assert not park.waits_for("r1")
+        # The lost report finally lands: not held, and it fails the pair.
+        assert not park.waits_for("r1") and not park.waits_for(kv_id)
+        assert park.fail_expired(kv_id) and park.take_ready() == (set(), {kv_id})
 
     def test_reclaim_lets_a_reused_kv_id_wake_a_new_load(self, monkeypatch):
         """The wedge finding #3 names: a stranded park swallowing later loads.
 
-        Age a park past the window and reclaim it, then let a fresh load reuse
-        the same `LoadOperationId`. Its KV completion must pass through as a real
-        wake, not be absorbed by a surviving `waits_for` from the lost load.
+        Age a park past the window and reclaim it, then let a load report under
+        the same `LoadOperationId`. Its completion must wake the request, not be
+        absorbed by a surviving `waits_for` from the lost load: as a failure
+        while it is the expired park's (no leg vouches for its state), normally
+        once a new park is armed under it.
         """
         clock = {"t": 0.0}
         monkeypatch.setattr(
@@ -7357,10 +7358,20 @@ class TestJointParkExpiry:
         assert worker._joint_park.reclaim_stale_parks(60.0) == 1
         assert not worker._joint_park.waits_for(req.load_operation)
 
-        # A later load reuses the same operation id (id reuse across admissions).
+        # The expired park's own KV report: woken, as a failure.
         done, failed = worker._settle_joint({req.load_operation}, set(), set(), set())
+        assert done == set() and failed == {req.load_operation}
+
+        # Reused by a new joint load, which arms afresh and settles normally.
+        worker._arm_joint_loads(
+            SimpleNamespace(state_loads=[("r1", 99, 0)], requests=[req])
+        )
+        done, failed = worker._settle_joint({req.load_operation}, set(), {"r1"}, set())
         assert done == {req.load_operation}, "reused kv_id must not be swallowed"
         assert failed == set()
+        # The new park superseded the expired one's tombstone for good.
+        done, failed = worker._settle_joint({req.load_operation}, set(), set(), set())
+        assert done == {req.load_operation} and failed == set()
 
     def test_worker_reclaim_uses_the_save_abandon_window(self, monkeypatch):
         """`get_finished`'s sweep derives its window from LMCache's own
@@ -7676,7 +7687,9 @@ def _lru_codec(storage, max_entries):
         backend=SimpleNamespace(
             page_unit_views=lambda units: [], state_entry_views=lambda slot: []
         ),
-        staged=SimpleNamespace(pack=lambda views, obj: None, unpack=lambda o, v: None),
+        staged=SimpleNamespace(
+            pack_units=lambda backend, units, obj: None, unpack=lambda o, v: None
+        ),
         entry_bytes=1024,
         model_name="qwen",
         world_size=1,
@@ -7986,17 +7999,20 @@ class TestStateLoadsAndStoresRunInSeparateLanes:
     class _BlockingCodec:
         """A codec whose stores hang until released; loads always land."""
 
+        def close(self):
+            pass
+
         def __init__(self):
             self.gate = threading.Event()
             self.loaded = threading.Event()
 
-        def put(self, h, unit_ids, on_source_released=None):
+        def put(self, h, unit_ids, on_source_released=None, deadline=None):
             self.gate.wait(timeout=5)
             if on_source_released is not None:
                 on_source_released()
             return True
 
-        def get(self, h, slot):
+        def get(self, h, slot, deadline=None):
             self.loaded.set()
             return True
 
@@ -8063,18 +8079,21 @@ class TestStateLoadsAndStoresRunInSeparateLanes:
         store completes -- exactly the window the source/store split exists
         for."""
 
+        def close(self):
+            pass
+
         def __init__(self):
             self.released = threading.Event()
             self.gate = threading.Event()
 
-        def put(self, h, unit_ids, on_source_released=None):
+        def put(self, h, unit_ids, on_source_released=None, deadline=None):
             if on_source_released is not None:
                 on_source_released()  # D2H is done here, CPU put is not
             self.released.set()
             self.gate.wait(timeout=5)
             return True
 
-        def get(self, h, slot):
+        def get(self, h, slot, deadline=None):
             return True
 
     def test_source_release_is_emitted_once_early_not_again_at_store_end(self):
@@ -8104,10 +8123,13 @@ class TestStateLoadsAndStoresRunInSeparateLanes:
         image out of the KV pool until the stale reclaimer noticed."""
 
         class _RefuseCodec:
-            def put(self, h, unit_ids, on_source_released=None):
+            def close(self):
+                pass
+
+            def put(self, h, unit_ids, on_source_released=None, deadline=None):
                 return False  # allocation refused; callback never reached
 
-            def get(self, h, slot):
+            def get(self, h, slot, deadline=None):
                 return True
 
         tier = self._tier(_RefuseCodec())
@@ -8126,10 +8148,13 @@ class TestStateLoadsAndStoresRunInSeparateLanes:
         releases them and the store is reported failed, not lost."""
 
         class _ThrowCodec:
-            def put(self, h, unit_ids, on_source_released=None):
+            def close(self):
+                pass
+
+            def put(self, h, unit_ids, on_source_released=None, deadline=None):
                 raise RuntimeError("pack blew up")
 
-            def get(self, h, slot):
+            def get(self, h, slot, deadline=None):
                 return True
 
         tier = self._tier(_ThrowCodec())
@@ -8226,10 +8251,13 @@ class TestAStateStoreWaitsForTheCopyThatFillsItsUnits:
                 raise RuntimeError("HIP error: an illegal memory access")
 
     class _Codec:
+        def close(self):
+            pass
+
         def __init__(self, log):
             self.log = log
 
-        def put(self, h, unit_ids, on_source_released):
+        def put(self, h, unit_ids, on_source_released, deadline=None):
             self.log.append("put")
             on_source_released()
             return True
@@ -8263,7 +8291,8 @@ class TestAStateStoreWaitsForTheCopyThatFillsItsUnits:
         submitted = []
 
         class _Tier:
-            def submit_store(self, *args):
+            def submit_store(self, *args, deadline):
+                assert deadline is None  # LMCache sets no read deadline
                 log.append("submit")
                 submitted.append(args)
 
@@ -8377,7 +8406,7 @@ class TestBothSavePathsKeepTheAsyncSaveContract:
         submitted = []
 
         class _Tier:
-            def submit_store(self, *args):
+            def submit_store(self, *args, deadline):
                 log.append("submit_store")
                 submitted.append(args)
 

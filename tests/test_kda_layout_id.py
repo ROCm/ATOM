@@ -80,6 +80,7 @@ def builder(
         "_uses_paged_checkpoints",
         "_reads_midstep",
         "_conv_state_len",
+        "_midstep_min_offset",
         "_decode_keep",
         "_decode_image_is_conv_and_ssm",
     ):

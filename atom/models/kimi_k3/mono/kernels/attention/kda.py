@@ -48,6 +48,7 @@ from atom.models.kimi_k3.mono.config import TOKEN_GROUP, group_rows, groups
 from atom.models.kimi_k3.mono.kernels import token_groups
 from atom.models.kimi_k3.mono.sources import SOURCES
 from atom.mono.device import gemv
+from atom.mono.device.lane_max import lane_max
 from atom.mono.device.ops import (
     CM_DEV,
     bf_hi,
@@ -67,7 +68,6 @@ from atom.mono.device.ops import (
     rsrc,
     traced,
     uniform,
-    wave_max,
 )
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.device.sync import Mailbox, publish, sreg
@@ -77,6 +77,7 @@ from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task
 from atom.mono.plan.layout import PAIR_BYTES, pair_layout
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.kernels import builds
 
 HIDDEN = 7168
 NA = 56  # attn CTAs
@@ -275,8 +276,7 @@ class KdaPreBuild:
     replay_window: int = field(default=0, metadata={"sym": "w"})
     # column groups a ``gemv_groups`` unit (a staging: a load round trip and a
     # barrier). Two take that latency half as often; one holds half the weights
-    # in flight, leaving the VGPRs x loaded ahead needs (``gemv_staging``), or
-    # a build that spilled with two (``runner._lean_width``)
+    # in flight, leaving the VGPRs x loaded ahead needs (``gemv_staging``)
     gemv_unit: int = field(default=2, metadata={"sym": "u"})
     # units a ``gemv_groups`` unit's x is loaded ahead of its MFMAs (held in
     # VGPRs meanwhile): x was just written by other CTAs, so one unit ahead
@@ -547,7 +547,7 @@ def stage_gate(c, t):
         rstd = hw_rsq(sq * fx.Float32(1.0 / HIDDEN) + fx.Float32(c["eps"]))
         logit = dt * rstd * fx.Float32(LOG2E)
         logit = (lane < ns).select(logit, fx.Float32(-3.0e38))
-        m = wave_max(logit)
+        m = lane_max(logit)
         ex = (lane < ns).select(hw_exp2(logit - m), fx.Float32(0.0))
         den = butterfly(ex, (32, 16, 8, 4, 2, 1))
         if lane < ns:
@@ -1628,12 +1628,8 @@ def kda_tasks(c, on, tls):
 
 
 # ---------------------------------------------------------------- kernel
-_BUILDS: dict = {}
-
-
+@builds(KdaPreBuild, ABI)
 def build(key: KdaPreBuild):
-    if key in _BUILDS:
-        return _BUILDS[key]
     s, L = key.tokens, key.qlen
     ns = key.nblocks + 1
     lay = scratch_layout(key)
@@ -1953,5 +1949,4 @@ def build(key: KdaPreBuild):
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     ABI.check(kda_pre, launch)
-    _BUILDS[key] = launch
     return launch

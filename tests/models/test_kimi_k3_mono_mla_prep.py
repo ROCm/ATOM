@@ -53,18 +53,32 @@ def _prep(blocks=1, q_heads=16):
     return prep
 
 
+def _prep_fields(r, layer_id: int, rows: int) -> dict:
+    """K2(``layer_id``)'s prep fields at ``rows``, as ``K3Plan.k2_keys`` names
+    them from the runner's fold constants (``_fold_constants``)."""
+    from atom.models.kimi_k3.mono.build_plan import K2Constants, _fold_fields
+
+    plain = K2Constants(
+        layer_id=layer_id, nblocks=8, eps=1e-5, out_eps=1e-5, ln_eps=1e-5
+    )
+    (c,) = r._fold_constants((plain,))
+    fields = _fold_fields(c, rows)
+    assert fields.pop("mla_post") is False
+    return fields
+
+
 def test_unbound_runner_builds_no_prep(runner_module):
     r = _runner(runner_module)
-    assert r._prep_key(2, 1) == {}
+    assert _prep_fields(r, 2, 1) == {}
 
 
-def test_prep_key_only_on_the_preceding_layer_and_inside_the_width(
+def test_prep_fields_only_on_the_preceding_layer_and_inside_the_width(
     runner_module,
 ):
     from atom.models.kimi_k3.mono.kernels.stages import mla_prep as k2pr
 
     r = _runner(runner_module, _prep(blocks=1))
-    assert r._prep_key(2, 1) == {
+    assert _prep_fields(r, 2, 1) == {
         "mla_prep": True,
         "prep_nblocks": 1,
         "prep_eps": 1e-5,
@@ -74,20 +88,20 @@ def test_prep_key_only_on_the_preceding_layer_and_inside_the_width(
         "rope_neox": False,
         "rope_maxpos": 4096,
     }
-    assert r._prep_key(2, k2pr.MAX_ROWS)["mla_prep"] is True
-    assert r._prep_key(2, k2pr.MAX_ROWS + 1) == {}
-    assert r._prep_key(3, 1) == {}
+    assert _prep_fields(r, 2, k2pr.MAX_ROWS)["mla_prep"] is True
+    assert _prep_fields(r, 2, k2pr.MAX_ROWS + 1) == {}
+    assert _prep_fields(r, 3, 1) == {}
 
 
-def test_prep_key_none_where_p0s_sums_do_not_fit_red(runner_module):
+def test_no_prep_fields_where_p0s_sums_do_not_fit_red(runner_module):
     """16 rows on 7+ blocks overflow K2's ``red`` (``build`` asserts, which
-    would refuse the whole width): that layer keeps its own seam there."""
+    would refuse the whole step): that layer keeps its own seam there."""
     from atom.models.kimi_k3.mono.kernels.stages import mla_prep as k2pr
 
     r = _runner(runner_module, _prep(blocks=7))
     assert not k2pr.red_fits(16, 8) and k2pr.red_fits(12, 8)
-    assert r._prep_key(2, 16) == {}
-    assert r._prep_key(2, 12)["prep_nblocks"] == 7
+    assert _prep_fields(r, 2, 16) == {}
+    assert _prep_fields(r, 2, 12)["prep_nblocks"] == 7
 
 
 def test_the_flag_off_binds_no_prep(runner_module, monkeypatch):
@@ -212,6 +226,13 @@ def test_seam_mirror_allocates_as_the_production_seam(
     second = add.clone() if add2 else None
     w = torch.ones(HIDDEN, dtype=torch.bfloat16)
 
+    if bank == "strided":
+        # production refuses a bank strided along H; so does the mirror
+        with pytest.raises(ValueError, match="unit stride"):
+            ar._apply_attn_res_impl(prefix, br, w, 1e-6, add)
+        with pytest.raises(ValueError, match="unit stride"):
+            _runner(runner_module)._seam_mirror(prefix, br, add, second)
+        return
     trace = _pool_trace(monkeypatch)
     held = ar._apply_attn_res_impl(
         prefix, br, w, 1e-6, add, out_norm_weight=w, add_hidden2=second,

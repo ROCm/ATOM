@@ -47,10 +47,10 @@ from atom.mono.device.ops import (
     butterfly,
     fp8_pack4,
     fp8x8_bf16_pk,
-    fresh,
     hw_rcp,
     hw_rsq,
     mfma_bf16,
+    pin_v,
     row_sum,
     rsrc,
     traced,
@@ -137,7 +137,7 @@ def p2_norm(c, k):
     )
     # the n of aiter's ``rcp[0] / n``: v_cvt_f32 + v_rcp_f32 at run time
     # (fast-math division), so not folded to the correctly rounded 1/n here
-    rn = ftz(hw_rcp(fresh(n).to(fx.Float32)))
+    rn = ftz(hw_rcp(pin_v(n).to(fx.Float32)))
     eps = is_kv.select(_f32(c["kva_eps"]), _f32(c["qa_eps"]))
     r = ftz(hw_rsq(ftz(_f32(fmath.fma(tot, rn, eps)))))
     y = [ftz(ftz(x[i] * r) * wv[i]) for i in range(P2_TDS)]

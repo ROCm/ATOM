@@ -44,11 +44,11 @@ import torch
 from atom.model_ops.kimi_k3 import attention_residual as AR
 from atom.models.kimi_k3.mono import folds as F
 from atom.models.kimi_k3.mono import runner as R
-from atom.models.kimi_k3.mono.config import layer_block, num_blocks
+from atom.models.kimi_k3.mono.config import ATTN_RES_BLOCK, layer_block
 from atom.models.kimi_k3.mono.kernels import layer as k2
 from atom.models.kimi_k3.mono.kernels.stages import moe as k2b
-from atom.models.kimi_k3.mono.plan import width_key
 from atom.mono.runtime.aux_taps import AuxTaps
+from atom.mono.runtime.step_kernels import StepLaunchers
 
 FP8 = torch.float8_e4m3fn
 BF = torch.bfloat16
@@ -321,8 +321,9 @@ class _SeamKernel:
         ):
             assert kw["QUANT"] and kw["OUT_NORM"] and kw["DO_ADD"]
             add = hs.float() + hs2.float() if kw["DO_ADD2"] else hs
+            # the kernel mixes the bank's first ``B`` blocks (``num_blocks``)
             x8, xs, p = seam_ref(
-                ps, br, add, NS(eps=eps, out_eps=out_eps, qk=sw, out_nw=ow)
+                ps, br[:, :B], add, NS(eps=eps, out_eps=out_eps, qk=sw, out_nw=ow)
             )
             y.copy_(x8)
             y_scale.copy_(xs)
@@ -337,9 +338,9 @@ AR.triton = NS(next_power_of_2=lambda n: 1 << (int(n) - 1).bit_length())
 
 
 class SeamModule:
-    """``AttnRes`` -> the tree's own ``_apply_attn_res_impl`` (its allocations:
-    a copy of the block slice only when the bank is strided along H), the
-    triton kernel replaced by the shared seam arithmetic."""
+    """``AttnRes`` -> the tree's own ``_apply_attn_res_impl`` on the whole bank
+    and the blocks behind the layer (``num_blocks``), as ``AttnRes.forward``
+    calls it, the triton kernel replaced by the shared seam arithmetic."""
 
     def __init__(self, lid):
         self.lid = lid
@@ -349,6 +350,7 @@ class SeamModule:
         y, ys, pref = AR._apply_attn_res_impl(
             prefix, block_residual, s.qk, s.eps, add, out_norm_weight=s.out_nw,
             out_eps=s.out_eps, add_hidden2=add2, quant_dtype=FP8,
+            num_blocks=layer_block(self.lid)[0],
         )  # fmt: skip
         return (y, ys), pref
 
@@ -482,7 +484,7 @@ class K2Launch:
             kv_write(kvc, at(a["slots"], (s,), torch.int64), kv)
 
 
-def k1_stub(self, build, plan, prefix, delta, blocks, metadata, taps=None, tag=0):
+def k1_stub(self, launchers, step, plan, prefix, delta, blocks, metadata):
     _, widx = layer_block(plan.layer_id)
     if delta is not None:
         prefix.copy_((prefix.float() + delta.float()).to(BF))
@@ -559,13 +561,20 @@ def run(prep, post, rows_steps, only=None):
         h.copy_((prefix.float() + add.float()).to(BF))
         return h, None
 
+    def block_bank(prefix):
+        # the model's ``block_bank`` (one slot a block of layers), zeroed so a
+        # stand-in's read of a slot no layer wrote yet compares alike
+        bank = prefix.new_empty(prefix.size(0), -(-LAYERS // ATTN_RES_BLOCK), H)
+        return bank.zero_()
+
     r.inner = NS(
         layers=layers,
         config=NS(hidden_size=H),
         get_input_embeddings=embed,
+        block_bank=block_bank,
         output_attn_res=output_attn_res,
     )
-    r.plans, r.num_blocks, r.debug, r.rank = plans, num_blocks(LAYERS), False, 0
+    r.plans, r.debug, r.rank = plans, False, 0
     r.tl1 = r.tl2 = None
     r.diag_off = -1
     r.dims = R.Dims(8)
@@ -606,7 +615,17 @@ def run(prep, post, rows_steps, only=None):
                 for b in (v if isinstance(v, tuple) else (v,))
             ]
         )
-    r.widths = {}
+    # K2's keys as the runner's plan names them, its folds included
+    r.plan = R.K3Plan(
+        k1_layers=(),
+        k2_layers=R.K3MonoDecodeRunner._fold_constants(r, R.k2_constants(plans)),
+        state_len=0,
+        state16=False,
+        replay_cap=0,
+        replay_window=0,
+        diag=False,
+    )
+    r.kernels = {}
     # paged as production's (blocks of PAGE slots)
     kv = {m: torch.zeros(NSLOTS // PAGE, PAGE, 1, ENTRY, dtype=FP8) for m in MLA}
     for t in kv.values():
@@ -615,11 +634,8 @@ def run(prep, post, rows_steps, only=None):
     snaps = []
     TR.ev, TR.n = [], 0
     for step, rows in enumerate(rows_steps):
-        keys = R.K3MonoDecodeRunner._k2_keys(r, rows)
-        r.widths[width_key(rows, QLEN)] = NS(
-            k2_keys=keys,
-            k2_launchers={k: K2Launch(k, outs) for k in set(keys.values())},
-        )
+        keys = r.plan.k2_keys(rows).values()
+        r.kernels[(rows, QLEN)] = StepLaunchers({k: K2Launch(k, outs) for k in keys})
         c = Ctx(rows, step)
         FC.attn_metadata = NS(slot_mapping=c.slots, dtype_q=FP8)
         outs.clear()
