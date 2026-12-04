@@ -140,7 +140,20 @@ def test_default_sends_masked_grad_calls_to_lumen(hf_patch):
 
 
 @plain
-def test_default_ignores_extra_kwargs(hf_patch):
+def test_default_takes_enable_gqa_and_hands_other_kwargs_to_torch(hf_patch):
     q, k, v = _qkv()
     F.scaled_dot_product_attention(q, k, v, enable_gqa=False)
     assert len(hf_patch.calls) == 1
+    # not dropped: PyTorch gets it, and rejects an argument it does not know
+    with pytest.raises(TypeError):
+        F.scaled_dot_product_attention(q, k, v, not_an_sdpa_arg=True)
+    assert len(hf_patch.calls) == 1
+
+
+def test_bias_is_built_on_the_query_device(load_hf_patch):
+    hf_patch = load_hf_patch()
+    q = torch.empty(2, 2, 5, 8, device="meta")
+    k = torch.empty(2, 2, 7, 8, device="meta")
+    for mask in (torch.ones(5, 7, dtype=torch.bool), torch.zeros(5, 7)):
+        bias = hf_patch.keep_mask_to_bias(q, k, mask)
+        assert bias.device == q.device and bias.shape == (2, 2, 5, 7)
