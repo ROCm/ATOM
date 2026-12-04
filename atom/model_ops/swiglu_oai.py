@@ -123,15 +123,20 @@ def _swiglu_oai_mxfp8_kernel(
     )
 
 
+# Where the fused kernel's bytes were checked against the split route's
+# (tests/model_ops/test_swiglu_oai.py).
+_FUSED_ARCHS = ("gfx1250", "gfx950")
+
+
 def swiglu_oai_mxfp8_fusable(down_proj: torch.nn.Module) -> bool:
-    """Whether an MLP can feed ``down_proj`` from the fused kernel: gfx1250 and a
-    native MXFP8 1x32 projection that runs in FP8.
+    """Whether an MLP can feed ``down_proj`` from the fused kernel: gfx1250 or
+    gfx950 and a native MXFP8 1x32 projection that runs in FP8.
 
     ``LinearBase.__init__`` sets all three attributes, and sets
     ``native_a8_group_rows`` only for a native ``per_1x32`` source.
     """
     return (
-        get_gfx_runtime() == "gfx1250"
+        get_gfx_runtime() in _FUSED_ARCHS
         and down_proj.native_a8_group_rows == 1
         and down_proj.params_dtype == FP8_DTYPE
         and not down_proj.runs_bf16
