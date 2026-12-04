@@ -21,6 +21,7 @@ from aiter.dist.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
+from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.triton.attention.kda_gating import (
     kda_gating_decode as aiter_kda_gating_decode,
 )
@@ -293,7 +294,7 @@ _MOE_FRONT_MERGE_MAX_TOKENS = int(
 )
 # The router gate + latent down-projection merge alone (`gate_down_proj`) up to this
 # many tokens: on gfx1250 it wins 2-14 us from 1 to 1024 rows, ties at 2048 and loses
-# 4.8 us at 3072 against the two GEMMs (#880 GEMM UT).
+# 4.8 us at 3072 against the two GEMMs (GEMM UT in ROCm/aiter#9236).
 _MOE_GATE_DOWN_MERGE_MAX_TOKENS = int(
     __import__("os").environ.get("K3_MOE_GATE_DOWN_MERGE_MAX_TOKENS", "2048")
 )
@@ -485,13 +486,17 @@ class MergedBF16Linears(nn.Module):
     def process_weights_after_loading(self) -> None:
         linears = self.linears()
         weights = [linear.weight for linear in linears]
-        if self.merged_weight is not None or self.skip() or not all(
-            linear.quant_type.value == QuantType.No.value
-            and linear.native_a8_group_rows is None
-            and not linear.is_output_padded
-            and linear.bias is None
-            and w.dtype == torch.bfloat16
-            for linear, w in zip(linears, weights)
+        if (
+            self.merged_weight is not None
+            or self.skip()
+            or not all(
+                linear.quant_type.value == QuantType.No.value
+                and linear.native_a8_group_rows is None
+                and not linear.is_output_padded
+                and linear.bias is None
+                and w.dtype == torch.bfloat16
+                for linear, w in zip(linears, weights)
+            )
         ):
             return
         self.merged_weight = torch.cat(weights)
@@ -642,12 +647,16 @@ class KimiSparseMoeBlock(nn.Module):
         )
         # The router gate and the latent down-projection alone, when the front
         # merge cannot hold the shared gate_up (an FP8 shared expert): one GEMM
-        # of N = experts + latent over the same input instead of two.
+        # of N = experts + latent over the same input instead of two. gfx1250
+        # only, where it was measured and its shape is tuned.
         self.gate_down_proj = (
             MergedBF16Linears(
                 lambda: (self.gate, self.routed_expert_down_proj),
-                skip=lambda: self.front_proj is not None
-                and self.front_proj.merged_weight is not None,
+                skip=lambda: get_gfx() != "gfx1250"
+                or (
+                    self.front_proj is not None
+                    and self.front_proj.merged_weight is not None
+                ),
             )
             if self.use_latent_moe
             else None
