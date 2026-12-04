@@ -1138,6 +1138,53 @@ mod routed {
     }
 
     #[tokio::test]
+    async fn a_decode_leg_is_prepared_before_its_handoff_and_starts_without_asking_again() {
+        use crate::atom_engine::grpc::StructuredOutput;
+        use crate::routers::grpc::engine::atom::AtomCalls;
+
+        let (url, fake, mut calls) = serve("{}").await;
+        let decode = worker(&url, WorkerType::Decode);
+        let client = AtomClient::connect(&url).await.unwrap();
+        let over = AtomCalls::Session(Arc::new(AtomSessions::default()));
+        let mut request = GenerateRequest {
+            request_id: "r".into(),
+            prompt_token_ids: vec![1, 2],
+            structured_output: Some(StructuredOutput {
+                response_format_json: Some(r#"{"type":"json_object"}"#.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // Prepared while its prefill still runs: ATOM is asked now, for a P/D leg
+        // whose kv_transfer_params are still to come.
+        let prepared = over.prepare(&client, &mut request, true).await.unwrap();
+        let asked = fake.asked.lock().clone();
+        let [asked] = &asked[..] else {
+            panic!("{asked:?}")
+        };
+        let kv = asked.kv_transfer_params_json.as_deref().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Json>(kv).unwrap(),
+            json!({"do_remote_prefill": true, "do_remote_decode": false})
+        );
+        assert!(request.structured_output.is_none());
+
+        // The prefill has answered: the decode starts with what was prepared, its
+        // submit the first thing ATOM hears of it since.
+        request.kv_transfer_params_json = Some(r#"{"transfer_id":"t"}"#.into());
+        let starting = over.start_prepared(&decode, &client, request, prepared);
+        let (mut call, started) = tokio::join!(accept(&mut calls, PROTOCOL_VERSION), starting);
+        assert!(started.is_ok());
+        let (spec, prompt, kv) = one_request(&mut call).await;
+        assert_eq!(fake.asked.lock().len(), 1);
+        assert_eq!((prompt, kv), (vec![1, 2], json!({"transfer_id": "t"})));
+        let (sampling, derived) = (spec.sampling.unwrap(), derived());
+        assert_eq!(sampling.json_schema, derived.json_schema);
+        assert_eq!(sampling.required_channel, derived.required_channel);
+    }
+
+    #[tokio::test]
     async fn a_chat_runs_over_the_session_after_atom_prepares_its_structured_output() {
         let (url, fake, mut calls) = serve("{}").await;
         let context = test_mocks::app_context_with_hf_tokenizer("m");

@@ -48,7 +48,38 @@ impl AtomCalls {
         &self,
         worker: &Arc<dyn Worker>,
         client: &AtomClient,
+        mut request: GenerateRequest,
+    ) -> Result<Responses, EngineError> {
+        let prepared = self.prepare(client, &mut request, false).await?;
+        self.start_prepared(worker, client, request, prepared).await
+    }
+
+    /// What `start_prepared` sends `request` with. Over the Session that is its
+    /// engine_v1 sampling, for which ATOM's API process is asked once when the request
+    /// has a StructuredOutput (taken from it here); a Generate call carries its own.
+    /// `awaits_handoff`: a decode leg prepared before its prefill has answered, whose
+    /// kv_transfer_params are still to come; ATOM prepares it as the P/D leg it is.
+    pub(crate) async fn prepare(
+        &self,
+        client: &AtomClient,
+        request: &mut GenerateRequest,
+        awaits_handoff: bool,
+    ) -> Result<Option<SamplingParams>, EngineError> {
+        match self {
+            Self::Generate => Ok(None),
+            Self::Session(_) => prepare_structured_output(client, request, awaits_handoff)
+                .await
+                .map(Some),
+        }
+    }
+
+    /// `start`, with what `prepare` returned for `request`.
+    pub(crate) async fn start_prepared(
+        &self,
+        worker: &Arc<dyn Worker>,
+        client: &AtomClient,
         request: GenerateRequest,
+        prepared: Option<SamplingParams>,
     ) -> Result<Responses, EngineError> {
         match self {
             Self::Generate => {
@@ -56,7 +87,8 @@ impl AtomCalls {
                 Ok(Box::pin(call.map_err(EngineError::Transport)?))
             }
             Self::Session(sessions) => {
-                let (request, sampling) = prepare_structured_output(client, request).await?;
+                let sampling =
+                    prepared.unwrap_or_else(|| request::engine_sampling(request.sampling.as_ref()));
                 let stream = request.stream;
                 let (spec, prompt) = request::request_spec(request, sampling)?;
                 let submitted = sessions.submit(worker, spec, prompt, stream).await?;
@@ -66,22 +98,31 @@ impl AtomCalls {
     }
 }
 
-/// `request`, its StructuredOutput taken, and the engine_v1 sampling the Session sends
-/// for it: its own fields and those ATOM's PrepareStructuredOutput derives from that
+/// The kv_transfer_params a decode leg is prepared with before its prefill has answered:
+/// ATOM's preparation reads only that the request is a P/D leg.
+const HANDOFF_TO_COME: &str = r#"{"do_remote_prefill":true,"do_remote_decode":false}"#;
+
+/// The engine_v1 sampling the Session sends for `request`, whose StructuredOutput this
+/// takes: its own fields and those ATOM's PrepareStructuredOutput derives from that
 /// StructuredOutput, when it has one.
 async fn prepare_structured_output(
     client: &AtomClient,
-    mut request: GenerateRequest,
-) -> Result<(GenerateRequest, SamplingParams), EngineError> {
+    request: &mut GenerateRequest,
+    awaits_handoff: bool,
+) -> Result<SamplingParams, EngineError> {
     let mut sampling = request::engine_sampling(request.sampling.as_ref());
     let Some(structured_output) = request.structured_output.take() else {
-        return Ok((request, sampling));
+        return Ok(sampling);
+    };
+    let kv_transfer_params_json = match &request.kv_transfer_params_json {
+        None if awaits_handoff => Some(HANDOFF_TO_COME.to_string()),
+        kv => kv.clone(),
     };
     let asked = PrepareStructuredOutputRequest {
         structured_output: Some(structured_output),
         sampling: Some(sampling.clone()),
         stop_token_sequences: request.stop_token_sequences.clone(),
-        kv_transfer_params_json: request.kv_transfer_params_json.clone(),
+        kv_transfer_params_json,
     };
     let answer = client.prepare_structured_output(asked).await;
     let derived = match answer.map_err(EngineError::Transport)?.response {
@@ -98,7 +139,7 @@ async fn prepare_structured_output(
     sampling.json_schema = derived.json_schema;
     sampling.structured_tool_format = derived.structured_tool_format;
     sampling.structured_reasoning_end = derived.structured_reasoning_end;
-    Ok((request, sampling))
+    Ok(sampling)
 }
 
 /// atomesh's tool-call parser for ATOM's tool-call format (its parser's NAME); None
