@@ -75,6 +75,7 @@ from atom.model_ops.dspark_markov_argmax import (
     markov_block_packed,
     markov_weights_unsupported,
 )
+from atom.model_ops.dspark_markov_persistent import MarkovPersistent
 from atom.model_ops.gemma_rmsnorm_mxfp8 import gemma_rmsnorm_mxfp8
 from atom.model_ops.layernorm import GemmaRMSNorm
 from atom.model_ops.linear import QKVParallelLinear, ReplicatedLinear, RowParallelLinear
@@ -660,6 +661,9 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         # The sharded Markov block's per-position packed bests, allocated with
         # the block rows (`markov_block_packed`)
         self._mk_packed = None
+        # the whole block in one launch (`_alloc_markov_block`, which keeps
+        # one per block length), or None
+        self._mk_persistent = None
 
     def _context_kv_weight(self):
         """The K/V rows of every context layer's qkv_proj as one MXFP8 weight
@@ -764,10 +768,23 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         self._start16 = torch.zeros(rows, dtype=torch.int64, device=device)
         self._ctx_eff = torch.zeros(max_bs, dtype=torch.int32, device=device)
         self._kv_heads = torch.arange(H, dtype=torch.int32, device=device)
-        self._alloc_markov_packed(T, device)
+        self._alloc_markov_block(T, device)
 
-    def _alloc_markov_packed(self, num_draft: int, device) -> None:
+    def _alloc_markov_block(self, num_draft: int, device) -> None:
         self._mk_packed = markov_block_packed(num_draft, self.max_num_seqs, device)
+        # Collective (the slot buffers' IPC exchange): every rank allocates the
+        # block buffers at the same point, eagerly. Built once per block length
+        # and kept: a captured graph holds its buffers.
+        by_t = self.__dict__.setdefault("_mk_persistent_by_t", {})
+        if (
+            envs.ATOM_DSPARK_MARKOV_PERSISTENT
+            and num_draft not in by_t
+            # the LM head is the target's, bound after the draft is built
+            and getattr(self, "lm_head", None) is not None
+            and self._sharded_markov_sample()
+        ):
+            by_t[num_draft] = MarkovPersistent.build(num_draft, get_tp_group(), device)
+        self._mk_persistent = by_t.get(num_draft)
 
     def prepare_paged_block(
         self,
@@ -964,7 +981,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         # Sized with the block buffers ahead of graph capture; a forward that
         # runs before them (the profile pass) sizes it on first use.
         if self._mk_packed is None:
-            self._alloc_markov_packed(num_draft, base_logits.device)
+            self._alloc_markov_block(num_draft, base_logits.device)
         out_ids = anchor_ids.new_empty(bs, num_draft)
         dspark_markov_block_argmax_tp(
             base_logits,
@@ -976,6 +993,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             get_tp_group(),
             self._mk_packed,
             use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER,
+            persistent=getattr(self, "_mk_persistent", None),
         )
         return out_ids, None
 
