@@ -743,3 +743,59 @@ def test_other_device_rejects_before_publication(fast):
         owner.finish()
         owner.completion.synchronize()
         assert [buf.gpu.cpu().tolist() for buf in buffers] == [[41] * 8, [42] * 8]
+
+
+def _merged_pair():
+    owner = PublicationOwner("cpu", None)
+    a, b, c, d = (buffer(16) for _ in range(4))
+    x, y, z, w = (
+        owner.bind(buf, n) for buf, n in ((a, "a"), (b, "b"), (c, "c"), (d, "d"))
+    )
+    first = owner.group("first", (x, y))
+    second = owner.group("second", (y, z, w))  # shares `b` with the first
+    union = owner.merge("union", (first, second))
+    return owner, (a, b, c, d), first, second, union
+
+
+def test_merged_parts_upload_as_one_and_callbacks_follow():
+    owner, (a, b, c, d), first, second, union = _merged_pair()
+    assert [m.name for m in union.members] == ["a", "b", "c", "d"]
+    order = []
+    owner.begin()
+    for buf, v in ((a, 1), (b, 2), (c, 3), (d, 4)):
+        buf.cpu.fill_(v)
+    first.set_counts({"a": 8, "b": 4})
+    first.hold()
+    first.after_publish(lambda: order.append("first"))
+    # Held: nothing reached the destinations yet.
+    assert torch.all(a.gpu == 0) and torch.all(b.gpu == 0)
+    second.set_counts({"b": 4, "c": 6})
+    second.after_publish(lambda: order.append("second"))
+    union.publish_parts()
+    assert torch.all(a.gpu[:8] == 1) and torch.all(a.gpu[8:] == 0)
+    assert torch.all(b.gpu[:4] == 2) and torch.all(b.gpu[4:] == 0)
+    assert torch.all(c.gpu[:6] == 3) and torch.all(d.gpu == 0)
+    assert order == ["first", "second"]
+    assert first.counts == [None, None] and second.counts == [None] * 3
+    owner.finish()  # nothing is held any more
+
+
+def test_finish_refuses_a_group_still_held():
+    owner, _, first, second, union = _merged_pair()
+    owner.begin()
+    first.set_counts({"a": 8})
+    first.hold()
+    with pytest.raises(PublicationError, match="held groups never published"):
+        owner.finish()
+    first.publish()  # the fallback: published alone, no longer held
+    owner.finish()
+
+
+def test_parts_that_count_a_shared_member_differently_are_refused():
+    owner, _, first, second, union = _merged_pair()
+    owner.begin()
+    first.set_counts({"b": 4})
+    first.hold()
+    second.set_counts({"b": 5})
+    with pytest.raises(PublicationError, match="count it differently"):
+        union.publish_parts()

@@ -399,3 +399,33 @@ def test_a_flag_that_never_lands_falls_back_to_an_event(monkeypatch, caplog):
     owner.finish()
     torch.cuda.synchronize()
     assert torch.all(a.gpu.cpu() == 7) and torch.all(b.gpu.cpu() == 8)
+
+
+def test_merged_parts_take_one_packed_upload():
+    owner = PublicationOwner("cuda", _CountingEvent())
+    names = "abcd"
+    bufs = {n: buffer(64, device="cuda") for n in names}
+    members = {n: owner.bind(bufs[n], n) for n in names}
+    first = owner.group("first", (members["a"], members["b"]))
+    second = owner.group("second", (members["c"], members["d"]))
+    union = owner.merge("union", (first, second))
+    for g in (first, second, union):
+        assert g.use_packed() == "packed"
+    for step in range(3):
+        owner.begin()
+        for i, n in enumerate(names):
+            bufs[n].cpu.fill_(step * 10 + i + 1)
+        first.set_counts({"a": 64, "b": 3})
+        first.hold()
+        second.set_counts({"c": 5, "d": 64})
+        union.publish_parts()
+        assert first._backend.seq == 0 and second._backend.seq == 0
+        assert union._backend.seq == step + 1  # one packed upload a step
+        owner.finish()
+        torch.cuda.synchronize()
+        assert torch.all(bufs["a"].gpu.cpu() == step * 10 + 1)
+        assert torch.all(bufs["b"].gpu.cpu()[:3] == step * 10 + 2)
+        assert torch.all(bufs["c"].gpu.cpu()[:5] == step * 10 + 3)
+        assert torch.all(bufs["d"].gpu.cpu() == step * 10 + 4)
+    # All uploads were packed: the epochs recorded no event.
+    assert owner.completion.records == 0

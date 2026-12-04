@@ -866,7 +866,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         if final_heads is None:
             for staged in (group, *map(self._step_group, ubatch_groups)):
                 if staged is not None:
-                    staged.publish()
+                    self.model_runner.publish_step_group(staged)
         # A serving prefill, an idle rank's included; not a warmup's, which
         # computes every row.
         if self._decoder_replays and is_prefill and cache is self.cache:
@@ -1345,6 +1345,20 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             start_positions=heads,
             final_heads=final_heads,
         )
+
+    def publishes_step_in_build(self, batch, max_seqlen_q, defer_spec_status) -> bool:
+        """A decode step is published by `_prepare_step` itself unless it owes
+        the previous verify's status past the build (`prepare_decode`'s
+        ``final_heads``: `_settle` publishes it then, after the wait)."""
+        if batch.has_prefill or batch.is_mixed or batch.is_dummy_run:
+            return False
+        owed = (
+            bool(self.geometry.speculative_tokens)
+            and bool(batch.total_seqs_num)
+            and defer_spec_status
+            and not self.model_runner.spec_status_deferred
+        )
+        return not owed
 
     def settles_spec_status(self, batch, max_seqlen_q) -> bool:
         """A decode verify is staged before the previous verify's status and
