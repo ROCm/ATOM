@@ -1709,7 +1709,7 @@ def test_an_abort_is_applied_while_admissions_are_at_their_cap(serve, monkeypatc
     # A's Abort was read and applied with B and C still in preprocess and D not begun.
     assert aborted_at_cap == ([a], 3)
     # D was admitted once a slot freed, after B and C.
-    assert [prompt for prompt, *_ in engine.preprocessed] == [[1], [2], [3], [4]]
+    assert [list(prompt) for prompt, *_ in engine.preprocessed] == [[1], [2], [3], [4]]
 
 
 def test_an_abort_ends_a_submission_waiting_for_admission_before_it_runs(
@@ -1756,7 +1756,7 @@ def test_an_abort_ends_a_submission_waiting_for_admission_before_it_runs(
     )
     assert done.num_prompt_tokens == 2
     # B never reached preprocess or the engine, and its seq_id was free again at once.
-    assert [prompt for prompt, *_ in engine.preprocessed] == [[1], [7]]
+    assert [list(prompt) for prompt, *_ in engine.preprocessed] == [[1], [7]]
 
 
 def test_admissions_cancelled_before_they_began_free_the_window(serve):
@@ -1922,7 +1922,7 @@ def test_a_submission_past_the_waiting_bound_is_rejected_overloaded(serve, monke
     assert rejected == [(5, v1.RejectedRequest.OVERLOADED)]
     # B waited for A's admission, then was admitted; C never was.
     assert preprocessed == 1
-    assert [prompt for prompt, *_ in engine.preprocessed] == [[1], [2]]
+    assert [list(prompt) for prompt, *_ in engine.preprocessed] == [[1], [2]]
 
 
 def test_a_submission_preprocessed_after_its_session_closed_never_runs(
@@ -2053,7 +2053,7 @@ def test_a_session_serves_a_submit_batch_over_the_wire(serve, monkeypatch):
     # Omitted sampling fields read as /v1/completions fills them.
     for prompt, params, _ in engine.preprocessed:
         assert params.max_tokens == DEFAULT_MAX_TOKENS and params.max_tokens_is_default
-    assert [p for p, _, _ in engine.preprocessed] == [[1, 2], [4]]
+    assert [list(p) for p, _, _ in engine.preprocessed] == [[1, 2], [4]]
     assert engine.io_processor.requests == {} and engine.aborted == []
 
 
