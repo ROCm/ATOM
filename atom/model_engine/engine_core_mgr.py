@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 import asyncio
 import copy
@@ -2203,11 +2204,15 @@ class CoreManager:
             by_dp_rank: dict[int, dict] = {}
             while len(by_dp_rank) < engine_count:
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
+                # Past the deadline the get no longer waits, but a reply that
+                # has already arrived is still taken: only an empty queue
+                # after the deadline is a DP rank that did not answer (as
+                # AsyncIOProcManager._await_rank_reply does for TP ranks).
                 try:
-                    dp_rank, body = replies.get(timeout=min(1.0, remaining))
+                    dp_rank, body = replies.get(timeout=max(0.0, min(1.0, remaining)))
                 except queue.Empty:
+                    if remaining <= 0:
+                        break
                     continue
                 if dp_rank in by_dp_rank:
                     logger.warning(
@@ -2526,10 +2531,18 @@ class CoreManager:
         worker_deadline = time.time() + engine_budget(timeout)
         by_dp_rank: dict[int, object] = {}
         sent: list[int] = []
+        unsent: list[int] = []
         with self._rpc_router.register(request_id) as replies:
-            for ranks in (
+            phases = (
                 self._utility_phases(cmd, kwargs) if _ranks is None else [_ranks]
-            ):
+            )
+            for index, ranks in enumerate(phases):
+                if sent and time.monotonic() >= deadline:
+                    # The phase before answered, but past the deadline: the
+                    # rest is not sent with no time left to answer, and its
+                    # engines count as not having answered in time.
+                    unsent = [rank for later in phases[index:] for rank in later]
+                    break
                 try:
                     self.broadcast_utility_command(
                         cmd,
@@ -2548,11 +2561,15 @@ class CoreManager:
                 sent.extend(ranks)
                 while not by_dp_rank.keys() >= set(sent):
                     remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
+                    # Past the deadline a reply already queued is still taken;
+                    # only an empty queue is a timeout (as in collective_rpc).
                     try:
-                        dp_rank, body = replies.get(timeout=min(1.0, remaining))
+                        dp_rank, body = replies.get(
+                            timeout=max(0.0, min(1.0, remaining))
+                        )
                     except queue.Empty:
+                        if remaining <= 0:
+                            break
                         continue
                     by_dp_rank.setdefault(dp_rank, body)
                 if not by_dp_rank.keys() >= set(sent) or any(
@@ -2562,7 +2579,7 @@ class CoreManager:
                     break
 
         responses = [by_dp_rank[dp_rank] for dp_rank in sorted(by_dp_rank)]
-        missing = sorted(set(sent) - set(by_dp_rank))
+        missing = sorted(set(sent) - set(by_dp_rank)) + unsent
         if missing and cmd == RECEIVE_WEIGHTS_RDMA_CMD:
             # Still being received: an engine waits for its runners to decide
             # the stream, and a discard would fence it over what they wrote.

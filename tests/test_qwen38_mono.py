@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import gpu_stack_import, require_gpu_stack
 
 from atom.models.qwen38.mono import config as mono_config
 from atom.models.qwen38.mono import dispatch, step_meta
@@ -452,7 +453,7 @@ def test_expert_layout_checks_reject_dirty_padding(gate_up):
 
 def test_a_shape_that_does_not_build_stops_startup(monkeypatch):
     """An admitted deployment is served whole: a build failure is raised at startup, and a step never builds."""
-    pytest.importorskip("flydsl")
+    require_gpu_stack("flydsl")
     from atom.models.qwen38.mono import runner
     from atom.models.qwen38.mono.kernels.geometry import G
     from atom.models.qwen38.mono.kernels.program import PlanError
@@ -524,8 +525,7 @@ def test_fallback_draft_attention_runs_the_module_without_a_position_cache(
     monkeypatch,
 ):
     """The wiring: a text-only pool's step goes to ATOM's module before any fused preparation (GPU libraries)."""
-    pytest.importorskip("triton")
-    pytest.importorskip("aiter")
+    require_gpu_stack()
     from atom.models.qwen38.mono import draft_fallback
 
     calls = []
@@ -927,10 +927,7 @@ def test_draft_program_writes_the_rope_position_cache(programs, monkeypatch, spe
 
 
 def _ple():
-    pytest.importorskip("triton")
-    from atom.models.qwen38.mono import ple
-
-    return ple
+    return gpu_stack_import("atom.models.qwen38.mono.ple")
 
 
 DIM = 160

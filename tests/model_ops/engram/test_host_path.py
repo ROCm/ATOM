@@ -19,22 +19,23 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pytest
 import torch
+from aiter_stub import gpu_stack_missing
 
 
 @pytest.fixture(autouse=True)
 def _single_rank(monkeypatch):
     """`EngramOp` builds an ATOM layer, and those read the process group.
 
-    `linear` reaches AITER, which a CPU-only runner does not have. Nothing that
-    needs this patch can construct there either -- `make_op` skips first -- so
-    the absence is a no-op rather than a failure for the host-path tests.
+    `linear` reaches AITER, which runs only where `gpu_stack_missing` says
+    so. Nothing that needs this patch can construct elsewhere either --
+    `make_op` skips first -- so there it is a no-op rather than a failure for
+    the host-path tests.
     """
     from types import SimpleNamespace
 
-    try:
-        from atom.model_ops import linear
-    except ModuleNotFoundError:
+    if gpu_stack_missing() is not None:
         return
+    from atom.model_ops import linear
 
     monkeypatch.setattr(
         linear, "get_tp_group", lambda: SimpleNamespace(rank_in_group=0, world_size=1)
@@ -354,7 +355,9 @@ def make_op(hidden=16, engram_hidden=24, hc=2):
     here rather than at module scope: everything above this line is host
     arithmetic that a CPU-only runner can and should still check.
     """
-    pytest.importorskip("aiter", reason="EngramOp builds an AITER-backed layer")
+    missing = gpu_stack_missing()
+    if missing is not None:
+        pytest.skip(f"EngramOp builds an AITER-backed layer: {missing}")
     from atom.model_ops.engram.device.layer import EngramOp
 
     op = EngramOp(
@@ -1212,8 +1215,10 @@ def test_closing_a_dropper_waits_for_a_drop_in_progress(tmp_path, monkeypatch):
     src.sum()
     real_pread, closed_fds, reads = hm.os.pread, [], []
     real_close = hm.os.close
+    reading = threading.Event()
 
     def slow_pread(fd, n, off):
+        reading.set()
         time.sleep(0.05)
         reads.append(fd in closed_fds)
         return real_pread(fd, n, off)
@@ -1227,7 +1232,7 @@ def test_closing_a_dropper_waits_for_a_drop_in_progress(tmp_path, monkeypatch):
     drop = hm._source_dropper(src)
     worker = threading.Thread(target=drop, args=(0, src.nbytes))
     worker.start()
-    time.sleep(0.01)
+    assert reading.wait(5), "the drop never started reading"
     drop.close()
     worker.join()
     assert reads and not any(reads)

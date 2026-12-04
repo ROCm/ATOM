@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Envelopes of the two paged decode kernels.
 
 Launch policy only -- `gluon_decode_over_limit` is integer arithmetic and needs
-no device. It still needs triton and aiter to be importable, because it lives
+no device. It still needs the triton/aiter stack to run here, because it lives
 beside the kernel wrappers it describes and `atom.model_ops.base_attention`
-pulls both at import. The CPU CI runner installs neither (`pre-checks.yaml`
-installs cpu torch and pytest), so this file self-skips there, the same way
-every other attention test in this directory does. Its coverage comes from a
-GPU environment.
+pulls both at import, which probes a GPU's arch. The CPU CI runner installs
+neither (`pre-checks.yaml` installs cpu torch and pytest) and a compile-only
+host has no GPU, so this file self-skips there, the same way every other
+attention test in this directory does. Its coverage comes from a GPU
+environment.
 
 What is worth asserting here is the coupling to aiter, since nothing else
 watches it: the gluon kernel picks its register layout from a table keyed on
@@ -24,9 +27,10 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("triton", reason="base_attention defines @triton.jit kernels")
-pytest.importorskip("aiter", reason="base_attention imports the AITER runtime")
+require_gpu_stack("triton", reason="base_attention defines @triton.jit kernels")
+require_gpu_stack("aiter", reason="base_attention imports the AITER runtime")
 # The wiring tests monkeypatch "aiter.ops.flydsl.pa_decode.plan_pa_decode" by
 # string, which pytest resolves by importing the module -- raising=False covers
 # a missing attribute, not a missing module. Without #4332 those tests ERROR

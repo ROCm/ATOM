@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The real SDMA reduce-scatter / all-gather (mori + FlyDSL) on 2 and 4 GPUs.
 
 Each rank builds every rank's inputs from one seed, so it checks its own
@@ -11,7 +13,6 @@ alternate all-gather and reduce-scatter so both receive slots get reused."""
 import importlib
 import itertools
 import os
-import socket
 
 import pytest
 import torch
@@ -51,10 +52,10 @@ def _sdma_stack_missing() -> str | None:
     return None
 
 
-def _rank(rank, world, port, failures):
+def _rank(rank, world, init_file, failures):
     torch.cuda.set_device(rank)
     dist.init_process_group(
-        "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=world
     )
     from atom.model_ops.qwen4_exp import sp_sdma
 
@@ -101,14 +102,8 @@ def _rank(rank, world, port, failures):
     dist.destroy_process_group()
 
 
-def _port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 @pytest.mark.parametrize("world", [2, 4])
-def test_sdma_collectives_match_reference(monkeypatch, world):
+def test_sdma_collectives_match_reference(monkeypatch, tmp_path, world):
     missing = _sdma_stack_missing()
     if missing:
         pytest.skip(missing)
@@ -125,7 +120,8 @@ def test_sdma_collectives_match_reference(monkeypatch, world):
         preload = os.environ.get("LD_PRELOAD", "")
         monkeypatch.setenv("LD_PRELOAD", ":".join(drm + ([preload] if preload else [])))
     failures = mp.Manager().dict()
-    ctx = mp.spawn(_rank, args=(world, _port(), failures), nprocs=world, join=False)
+    init_file = tmp_path / "init"
+    ctx = mp.spawn(_rank, args=(world, init_file, failures), nprocs=world, join=False)
     for _ in range(600):  # a missed signal shows up as a timeout
         if ctx.join(timeout=1):
             break

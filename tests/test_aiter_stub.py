@@ -6,9 +6,11 @@ import importlib.machinery
 import sys
 import types
 from pathlib import Path
-from unittest.mock import NonCallableMock
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
+import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from aiter_stub import stubbed_aiter
@@ -41,10 +43,12 @@ def test_a_lazy_aiter_name_first_read_under_the_stub_is_put_back(monkeypatch):
     for name in [n for n in sys.modules if n == "aiter" or n.startswith("aiter.")]:
         monkeypatch.delitem(sys.modules, name)
     before = quant_spec.QuantType._value
+    served_under_the_stub = SimpleNamespace(No=0)
     with stubbed_aiter():
+        monkeypatch.setattr(sys.modules["aiter"], "QuantType", served_under_the_stub)
         quant_spec.QuantType._value = None
         quant_spec.QuantType.No  # noqa: B018 - resolves the lazy name
-        assert isinstance(quant_spec.QuantType._value, NonCallableMock)
+        assert quant_spec.QuantType._value is served_under_the_stub
     assert quant_spec.QuantType._value is before
 
 
@@ -93,20 +97,39 @@ def test_a_submodule_an_extension_module_made_is_no_stand_in():
     assert not _is_stand_in(ir)
 
 
+def test_a_submodule_of_an_extension_submodule_is_no_stand_in(monkeypatch):
+    """The bindings nest (Triton's ``_C.libtriton.amd.passes.ttgpuir``): a
+    submodule of an extension module's submodule is installed code too, and
+    only where each parent up to the extension holds it. ``torch._C`` stands
+    for the extension: torch's bindings are always a shared object."""
+    built = types.ModuleType(f"{torch._C.__name__}.built")
+    nested = types.ModuleType(f"{built.__name__}.nested")
+    del built.__spec__, nested.__spec__  # as ``def_submodule`` makes them
+    monkeypatch.setitem(sys.modules, built.__name__, built)
+    monkeypatch.setitem(sys.modules, nested.__name__, nested)
+    built.nested = nested
+    assert _is_stand_in(built) and _is_stand_in(nested)
+
+    monkeypatch.setattr(torch._C, "built", built, raising=False)
+    assert not _is_stand_in(built) and not _is_stand_in(nested)
+
+
 @pytest.mark.parametrize(
     "make",
     [
         # a hand-made module, and the stub's: its file names no file on disk
         lambda name: types.ModuleType(name),
         lambda name: _stub_module(name),
+        # passes `isinstance(_, ModuleType)` and has no `__name__`
+        lambda name: MagicMock(spec=types.ModuleType),
     ],
-    ids=["module_type", "stub_loader"],
+    ids=["module_type", "stub_loader", "mock_module"],
 )
 def test_a_stand_in_is_still_one(make, monkeypatch):
-    stand_in = make("triton.language.fake_for_the_check")
+    name = "triton.language.fake_for_the_check"
     before = _stand_in_state()
-    monkeypatch.setitem(sys.modules, stand_in.__name__, stand_in)
-    assert _stand_ins_left(before) == ["stand-in triton.language.fake_for_the_check"]
+    monkeypatch.setitem(sys.modules, name, make(name))
+    assert _stand_ins_left(before) == [f"stand-in {name}"]
 
 
 def _stub_module(name):
