@@ -113,9 +113,9 @@ Defaults are the CLI defaults.
 | | `no_tokens` | The request has no tokens: no worker. | |
 | `dp_sticky` | `hit`, `new`, `rebind`, `expired` | See [session affinity](#session-affinity). | |
 | | `no_session` | No `x-session-id` header: the least-loaded worker. | |
-| `agentic` | `hit` | The lowest [prefill cost](agentic_cost.md); the KV event index says it holds the longest prefix. | ratio, estimate |
-| | `relocate` | The lowest cost, though the index says another worker holds a longer prefix: that worker's queue outweighs the reuse. | ratio, estimate when the index knows the worker |
-| | `miss` | The lowest cost; by the index, no candidate holds any of the prompt. | ratio, estimate when the index knows the worker |
+| `agentic` | `hit` | The lowest [prefill cost](agentic_cost.md); by the KV event index it is credited the most, what its engine will load from its store counted at `--kv-storage-weight`. | ratio, estimate unless none of the stores the worker reads gave an answer |
+| | `relocate` | The lowest cost, though the index credits another worker more: that worker's queue outweighs the reuse, whatever the selected worker loads. | ratio, estimate when the index knows the worker and a store it reads answered |
+| | `miss` | The lowest cost; no candidate holds anything that counts, on its device or in its store. | ratio, estimate when the index knows the worker and a store it reads answered |
 | | `text_hit` | The request cannot match the index (no tokens, media, or no candidate's events indexed): the lowest cost, crediting the healthy candidate holding the longest match in the text tree. | ratio, estimate |
 | | `text_relocate` | The same, but another worker holds the longest text match. | ratio |
 | | `text_miss` | The same; nothing in the text tree matches. | ratio |
@@ -246,6 +246,11 @@ the policy chose, because DP ranks keep separate KV caches; under
 between planning and reservation.
 `kind="actual"` repeats the engine count for exactly those requests, so
 `estimated` and `actual` compare like for like.
+`agentic` estimates what the selected worker holds on its device and loads
+from its store, at one token each whatever the store's weight: the weight
+ranks the workers, and an engine reports a token it loaded cached like any
+other. Where none of the stores the selected worker reads gave an answer the
+decision has no estimate, as `cache_aware`'s.
 
 On the tree's branches, the two differ because the ratio counts characters
 while the engine counts tokens in blocks, and the tree does not see engine

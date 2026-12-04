@@ -290,8 +290,9 @@ pub struct CliArgs {
     pub kv_storage_deadline_ms: u64,
 
     /// With --kv-events, what a token a worker's engine will load from the Mooncake Store
-    /// it reads counts for in cache_aware's match rate (0 to 1), against one its device
-    /// cache holds. Above 0, a request waits for the stores that could add to it; 0 asks none
+    /// it reads counts for in cache_aware's match rate and in agentic's cost (0 to 1),
+    /// against one its device cache holds. Above 0, a request waits for the stores that
+    /// could add to it; 0 asks none
     #[arg(long, default_value_t = 0.0, value_parser = parse_fraction, help_heading = "Routing Policy")]
     pub kv_storage_weight: f64,
 
