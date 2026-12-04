@@ -4,7 +4,6 @@
 
 """Qwen3.8 offload: QSA pages are the checkpoint destination, PLE rides along."""
 
-import logging
 from types import SimpleNamespace
 
 import pytest
@@ -16,7 +15,7 @@ require_gpu_stack("aiter", reason="needs the AITER GPU kernel library")
 
 from atom.kv_transfer.disaggregation.page_region import page_region
 from atom.kv_transfer.disaggregation.types import KVTransferTensors
-from atom.model_ops.attentions import gdn_attn, qwen4_exp_attn
+from atom.model_ops.attentions import gdn_attn
 from atom.model_ops.attentions.gdn_attn import (
     LINEAR_STATE_ROWS,
     GDNAttentionMetadataBuilder,
@@ -161,45 +160,6 @@ def test_layout_id_names_ple_and_forks_under_pipeline_parallel(one_tp_rank):
     builder.model_runner.config.pipeline_parallel_size = 2
     assert not cls._uses_paged_checkpoints(builder)
     assert not cls.state_transfer(builder).copies
-
-
-@pytest.mark.parametrize("ple", [True, False])
-@pytest.mark.parametrize("pages", [True, False])
-def test_ple_keeps_midstep_off_on_the_page_and_the_fork_path(
-    monkeypatch, one_tp_rank, caplog, pages, ple
-):
-    """The PLE windows are snapshotted only where a forward ends, so under
-    `ATOM_GDN_STATE_MIDSTEP=1` a PLE build reads no state midstep, whether it
-    copies PAGE images (an offload tier) or forks slots (none, the default).
-    A build without PLE keeps the parent's answer on both."""
-    monkeypatch.setenv("ATOM_GDN_STATE_MIDSTEP", "1")
-    qwen4_exp_attn._log_ple_midstep_off.cache_clear()
-    builder, cls = _builder()
-    config = builder.model_runner.config
-    if not pages:
-        config.kv_transfer_config = None
-    if not ple:
-        config.hf_config.ple_layer_ids = []
-    with caplog.at_level(logging.WARNING, logger="atom"):
-        transfer = cls.state_transfer(builder)
-    assert transfer.copies == pages
-    assert transfer.readable_midstep == (not ple)
-    assert (transfer.midstep_grid, transfer.midstep_min_offset) == (
-        (0, 0) if ple else (64, 3)
-    )
-    assert ("ATOM_GDN_STATE_MIDSTEP=1 does not apply" in caplog.text) == ple
-    if pages:
-        assert (":ple_conv=" in transfer.paged_layout_id) == ple
-
-
-def test_the_ple_midstep_warning_is_logged_once(monkeypatch, one_tp_rank, caplog):
-    monkeypatch.setenv("ATOM_GDN_STATE_MIDSTEP", "1")
-    qwen4_exp_attn._log_ple_midstep_off.cache_clear()
-    with caplog.at_level(logging.WARNING, logger="atom"):
-        for _ in range(3):
-            builder, cls = _builder()
-            cls.state_transfer(builder)
-    assert caplog.text.count("ATOM_GDN_STATE_MIDSTEP=1 does not apply") == 1
 
 
 @pytest.mark.parametrize(

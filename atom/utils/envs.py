@@ -650,8 +650,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Set to 1 to read Qwen GDN state checkpoints out of the chunk kernel's
     # interior states instead of cutting prefill chunks onto them, on both the
-    # PAGE and the fork-slot path; see `StateCache.publish_midstep`. Not
-    # Qwen3.8, whose PLE windows are checkpointed only where a forward ends.
+    # PAGE and the fork-slot path; see `StateCache.publish_midstep`. Qwen3.8's
+    # PLE layer writes its windows at the same positions.
     "ATOM_GDN_STATE_MIDSTEP": lambda: os.getenv("ATOM_GDN_STATE_MIDSTEP", "0") == "1",
     # Set to 0 to keep Qwen3.5's GDN input projection as two layers
     # (`in_proj_qkvz` + `in_proj_ba`) when the checkpoint quantizes them with
