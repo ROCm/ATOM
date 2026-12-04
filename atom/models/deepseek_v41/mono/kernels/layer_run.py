@@ -33,7 +33,6 @@ an earlier iteration is never returned.
 """
 
 import contextlib
-import inspect
 from dataclasses import dataclass
 
 import flydsl.compiler as flyc
@@ -41,58 +40,22 @@ import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm, scf
-from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr import gpu, range_constexpr
 from flydsl.expr.meta import capture_user_location
 from flydsl.expr.typing import Int32, Int64, T
 
-from atom.models.deepseek_v41.mono.kernels import attn_post as k2a
 from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
 from atom.models.deepseek_v41.mono.kernels import layer as kl
 from atom.models.deepseek_v41.mono.kernels import moe as k2b
-from atom.models.deepseek_v41.mono.kernels.attn_post import (
-    attn_post_args,
-    attn_post_context,
-    attn_post_smem,
-    run_attn_post,
-    run_gates,
-)
-from atom.models.deepseek_v41.mono.kernels.attn_pre import (
-    attn_pre_args,
-    attn_pre_context,
-    attn_pre_smem,
-    lds_union,
-    run_attn_pre,
-    shard_seam,
-)
+from atom.models.deepseek_v41.mono.kernels.attn_post import attn_post_smem
+from atom.models.deepseek_v41.mono.kernels.attn_pre import attn_pre_smem, lds_union
 from atom.models.deepseek_v41.mono.kernels.debug import mailbox
 from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN, Dims
-from atom.models.deepseek_v41.mono.kernels.layer_post import (
-    attention_normed,
-    bind_collapse_out,
-    bind_pad_row,
-    group_views,
-    half_layouts,
-    moe_handoff,
-    seam_dot_norm,
-)
-from atom.models.deepseek_v41.mono.kernels.moe import (
-    RED_COLS,
-    RED_TASKS,
-    moe_args,
-    moe_context,
-    moe_smem,
-    run_moe,
-)
+from atom.models.deepseek_v41.mono.kernels.moe import RED_COLS, RED_TASKS, moe_smem
 from atom.models.deepseek_v41.mono.kernels.moe_shape import route_shape
-from atom.models.deepseek_v41.mono.kernels.peer_layout import (
-    MOE_TAG0,
-    POST_TAG0,
-    peer_layout,
-    step_epoch,
-)
+from atom.models.deepseek_v41.mono.kernels.peer_layout import MOE_TAG0
 from atom.models.deepseek_v41.mono.sources import SOURCES
 from atom.mono.device.ops import (
-    CM_DEV,
     bf_hi,
     bf_lo,
     kernel_symbol,
@@ -108,7 +71,7 @@ from atom.mono.device.sync import sreg
 from atom.mono.plan.build_key import key_tuple
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task
 from atom.mono.plan.layout import pair_layout
-from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.abi import KernelAbi, python_signature
 from atom.mono.runtime.kernels import builds
 from atom.mono.runtime.kernels import launcher as built_launcher
 
@@ -140,16 +103,17 @@ class RunBuild:
 
 def runnable(key: kl.LayerBuild) -> bool:
     """An ordinary layer build the run kernel takes: TP8, sharded, slice_x8,
-    folding; no indexer, compressor, Engram projection, aux tap, embedding,
-    token parallel, timeline, DP attention, MegaMoE, rowgroup units or
-    collapse."""
+    folding (so not an Engram projection's host: ``StepPlan.layer_build``
+    hosts one on layer 0 and on non-folding layers only); no indexer,
+    compressor, aux tap, embedding, token parallel, timeline, DP attention,
+    MegaMoE, rowgroup units or collapse."""
     pre, post = key.pre, key.post
     return (
         pre.tp == 8 and pre.shard and pre.slice_x8 and pre.fold
         and not pre.feeds_index and not pre.aux and pre.tap_plane < 0
         and not pre.embed_in and not pre.tok_par and not pre.timeline
         and pre.tokens <= RUN_MAX_TOKENS
-        and not key.compress_ratio and not key.engram_host
+        and not key.compress_ratio
         and post.index_bound_max == 0
         and post.dp_ranks == 1 and not post.experts_mega
         and not post.attn_mla_rowgroup and not post.collapse_out
@@ -179,9 +143,7 @@ def run_scratch_bytes(rkey: RunBuild) -> int:
 def int32_args(key: kl.LayerBuild) -> frozenset:
     """The layer kernel's Int32 arguments (a table word read as one dword),
     from its launcher's signature."""
-    fn = built_launcher(key)
-    py = getattr(fn, "func", None) or fn._func
-    params = inspect.signature(py).parameters
+    params = python_signature(built_launcher(key)).parameters
     return frozenset(n for n in RUN_ARG_NAMES if params[n].annotation is Int32)
 
 
@@ -288,123 +250,54 @@ class _Run:
     """What every iteration's body shares."""
 
     key: kl.LayerBuild
-    layout_1: dict
-    layout: dict
-    layout_a: dict
-    layout_b: dict
+    layouts: tuple
     i32: frozenset
     pnd_off: int
 
 
-def _iter(R: _Run, ltab, it, nlay, tid, bid, lds, tls, tail):
-    """Iteration ``it``: layer ``it`` of the run as ``layer.build_layer``'s
-    body, its arguments from the table."""
-    key = R.key
-    pre, post = key.pre, key.post
-    s = pre.tokens
-    key_a, key_b = post.halves()
-    rs = route_shape(key_b)
-    peer = peer_layout(post.peer)
-    scratch, numa_word, sym, peers, rank = tail
-    v = LayerTable(ltab, it).args(R.i32)
-    layer = v["layer"]
+@dataclass
+class _Iter:
+    """Iteration ``it`` of a run: what it adds to the layer body
+    (``layer.layer_body``'s ``run``)."""
+
+    ltab: object
+    it: object
+    nlay: object
     # the previous iteration's layer: PND's tag is its MoE's
+    prev: object
+    # an iteration past the run's first
+    later: object
+    pnd_off: int
+    pnd: object = None
+
+    def pend(self, pre, c1, co1, scratch, layout_1, epoch, rank):
+        """The reduce -> next iteration's seam A hand-off (module
+        docstring): seam A's pend from PND past the run's first iteration."""
+        self.pnd = sreg(scratch, self.pnd_off, "pnd")
+        mb_p = mailbox(self.prev + MOE_TAG0, scratch, pre.diag_off, layout_1, epoch)
+        c1["pend_of"] = co1["pend_of"] = pend_of(
+            mb_p, self.pnd, self.later, pre.tp, rank
+        )
+
+    def reduce_side(self, pre, tid, bid, mbid):
+        """(RQW) The next iteration's q weights of this CTA's wqkv task (K1's:
+        one token tile, slice_x8), from the reduce CTAs' idle wave."""
+        q_task = first_task(bid, k1.GATE0)
+        it, nlay = self.it, self.nlay
+        return lambda: _rqw_site(
+            tid,
+            (it + 1 < nlay) & (q_task < k1.Q_TASKS) & (mbid < k2b.RED_TASKS // pre.tp),
+            self.ltab, fx.min(it + 1, nlay - 1), q_task,
+        )  # fmt: skip
+
+
+def _iter(R: _Run, ltab, it, nlay, tid, bid, lds, tls, tail):
+    """Iteration ``it``: layer ``it`` of the run, the layer kernel's body
+    (``layer.layer_body``) on its table row's arguments."""
+    v = LayerTable(ltab, it).args(R.i32)
     prev = LayerTable(ltab, fx.max(it - 1, fx.Int32(0))).i32(K_LAYER)
-    later = it > 0
-    (bases_a, rank_a, _), (bases, rank_b, _) = group_views(post, peers, sym, rank)
-    normed_a = attention_normed(post, rank, v["normed"])
-    upto = lambda abi: abi.names[: abi.names.index("scratch")]
-    args_1 = attn_pre_args(
-        *(v[n] if n == "ibound" else v[f"k1_{n}"] for n in upto(k1.ABI))
-    )
-    args_1["kvrow"] = v["kvrow"]
-    # hand-off rows this launch rereads (the run's residual and gates, the
-    # window rows in ``kvrow``) at device scope: a CU's resident line of an
-    # earlier iteration is never returned (the default policy can return it
-    # stale)
-    args_1["hand_cm"] = CM_DEV
-    args_a = attn_post_args(
-        *(normed_a if n == "normed" else v[n] for n in upto(k2a.ABI))
-    )
-    args_a["kvrow"] = v["kvrow"]
-    args_a["hand_cm"] = CM_DEV
-    args_b = moe_args(*(v["normed"] if n == "x" else v[n] for n in upto(k2b.ABI)))
-    args_1["numa_word"] = args_a["numa_word"] = args_b["numa_word"] = numa_word
-    epoch = step_epoch(sym)
-    mb_1 = mailbox(layer, scratch, pre.diag_off, R.layout_1, epoch)
-    c1, co1 = attn_pre_context(
-        pre, lds, mb_1, R.layout_1, scratch, args_1, rank, sym, peers, fused=True
-    )
-    # the reduce -> next iteration's seam A hand-off (module docstring)
-    pnd = sreg(scratch, R.pnd_off, "pnd")
-    mb_p = mailbox(prev + MOE_TAG0, scratch, pre.diag_off, R.layout_1, epoch)
-    c1["pend_of"] = co1["pend_of"] = pend_of(mb_p, pnd, later, pre.tp, rank)
-    ca = attn_post_context(
-        key_a, s, lds,
-        mailbox(layer + POST_TAG0, scratch, post.diag_off, R.layout, epoch),
-        bases_a, peer, R.layout_a, scratch, args_a, rank_a, sym,
-    )  # fmt: skip
-    ca["normed_cm"] = CM_DEV
-    ca["fused"] = True
-    # seam F sharded as seam A (``attn_pre_context`` from ``pre.shard``)
-    shard_seam(ca, peer, bases_a, sym, "pmixgf")
-    ca["k1_poll"] = mb_1.poll
-    for flag in kl.FLAGS:
-        ca[flag] = c1[flag]
-    cb = moe_context(
-        post.moe_tokens, rs, lds["moe"],
-        mailbox(layer + MOE_TAG0, scratch, post.diag_off, R.layout, epoch),
-        bases, peer, R.layout_b, scratch, args_b, rank_b, sym, key_b.numa,
-    )  # fmt: skip
-    cb["x_cm"], cb["x_ready"] = CM_DEV, True
-    bind_pad_row(cb, args_a["kmeta"])
-    # every iteration's reduce puts its columns to PND too
-    cb["pnd"] = pnd
-    # the MoE output reduce-scattered too: the next seam A folds this
-    # rank's columns only
-    cb["shard_f"] = pre.shard
-    assert key_b.after_seam != pre.tok_par
-    bind_collapse_out(post, ca, cb, peer, bases_a)
-    after_norm = moe_handoff(post, ca, cb)
-    if const_expr(rs.router_reads_seam):
-        cb["dot_norm"] = seam_dot_norm(ca)
-    # seam A's gates after the attention, off the wo_a CTAs
-    # (``seam_a_gates0``): only seam F reads them, and in K1 they would
-    # hold up the wq_b tasks on their CTAs
-    to_owner = k2a.wob_to_owner(ca)
-    rot = k2a.seam_rot(s, ca["d"], to_owner, key_a.score0)
-    gates_first = k2a.gates_past_units(0, s)
-    gates_at = k2a.seam_a_gates0(s, ca["d"], to_owner, key_a.score0, 0, s)
-    run_attn_pre(
-        c1, co1, pre, tls, 0, lds["k1_iw"].nbl.ptr, gates=False,
-        q_apart=key.q_apart, wqb0=k1.WQB_LAYER0,
-    )  # fmt: skip
-    # the LDS union is handed over by K2a's first barrier (``run_attn_post``)
-    tl1 = len(k1.TL_STAGES)
-    seam_a_gates = lambda: k1.run_seam_a_gates(c1, co1, bid, s, gates_at)
-    run_attn_post(
-        ca, key_a, bid, tls, tl1, after_norm, gates=False,
-        before_woa=None if gates_first else seam_a_gates,
-        before_units=seam_a_gates if gates_first else None,
-    )  # fmt: skip
-    # K2b's placements turned with seam F's (``seam_rot``)
-    mbid = (bid - rot + BLOCKS) % BLOCKS
-    cb["bid"] = mbid
-    # (RQW) the next iteration's q weights of this CTA's wqkv task (K1's:
-    # one token tile, slice_x8) from the reduce CTAs' idle wave
-    q_task = first_task(bid, k1.GATE0)
-    cb["reduce_side"] = lambda: _rqw_site(
-        tid,
-        (it + 1 < nlay) & (q_task < k1.Q_TASKS) & (mbid < k2b.RED_TASKS // pre.tp),
-        ltab, fx.min(it + 1, nlay - 1), q_task,
-    )  # fmt: skip
-    # the FFN gates on the CTAs past the route's (K2b's placement, turned):
-    # the ug tasks' first round reaches them only with many experts
-    gates0 = (rs.route0 + s + rot) % BLOCKS
-    run_moe(
-        cb, key_b, mbid, tls, tl1 + len(k2a.TL_STAGES) - 1,
-        before_ug=lambda: run_gates(ca, key_a, bid, gates0),
-    )  # fmt: skip
+    run = _Iter(ltab, it, nlay, prev, it > 0, R.pnd_off)
+    kl.layer_body(R.key, v, tail, lds, tls, tid, bid, R.layouts, run=run)
 
 
 # the run's loop: no LICM (a value hoisted out of it is live through the
@@ -489,11 +382,10 @@ def build_layer_run(rkey: RunBuild):
     s = pre.tokens
     _, key_b = post.halves()
     rs = route_shape(key_b)
-    layout_1, layout = run_scratch_layouts(rkey)
-    layout_a, layout_b = half_layouts(post, layout)
+    layouts = kl.body_layouts(key, *run_scratch_layouts(rkey))
     R = _Run(
-        key=key, layout_1=layout_1, layout=layout, layout_a=layout_a,
-        layout_b=layout_b, i32=int32_args(key), pnd_off=layout_1["pnd"][0],
+        key=key, layouts=layouts, i32=int32_args(key),
+        pnd_off=layouts[0]["pnd"][0],
     )  # fmt: skip
     keyed = key_tuple(rkey, SOURCES)
     members_1 = attn_pre_smem(pre, fused=True)

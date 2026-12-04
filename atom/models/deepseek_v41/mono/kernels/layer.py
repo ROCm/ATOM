@@ -394,19 +394,198 @@ def _engram_hosted_run(eng, on, q, tid, lds, rank, emb, w, ws, parts):
         eg.host_project(eng, q, tid, lds, rank, emb, w, ws, parts)
 
 
-@builds(LayerBuild, ABI)
-def build_layer(key: LayerBuild):
+def body_layouts(key: LayerBuild, layout_1: dict, layout: dict) -> tuple:
+    """``layer_body``'s scratch layouts from a build's K1 and K2 ones
+    (``scratch_layouts``; the run kernel's add PND): K1's, K2's, K2a's and
+    K2b's."""
+    layout_a, layout_b = half_layouts(key.post, layout)
+    if plain_lists(key):
+        # K2a's indexer's list flags (``scratch_layouts``)
+        flags = isc.list_flag_pairs(key.pre.tokens, key.post.index_bound_max)
+        layout_a |= {name: layout[name] for name in flags}
+    return layout_1, layout, layout_a, layout_b
+
+
+def layer_body(key: LayerBuild, v, tail, lds, tls, tid, bid, layouts, run=None):
+    """The layer kernel's body (``build_layer``), also each iteration of the run
+    kernel (``layer_run``): ``v`` every ``ABI`` argument up to ``scratch`` (and
+    ``layer``, ``tl``) by name, ``tail`` (scratch, numa_word, sym, peers,
+    rank), ``layouts`` ``body_layouts``'s. ``run`` (the run kernel's
+    iteration, None in the layer kernel) adds its hand-offs: the hand-off rows
+    reread at device scope (``hand_cm``), seam A's pend from the previous
+    iteration's reduce (``run.pend``), each reduce's columns put to PND
+    (``run.pnd``) and the reduce CTAs' idle-wave prefetch
+    (``run.reduce_side``). Trace time only: a build traces one or the other."""
     pre, post = key.pre, key.post
     s, timeline = pre.tokens, pre.timeline
     key_a, key_b = post.halves()
     rs = route_shape(key_b)
-    layout_1, layout = scratch_layouts(key)
-    layout_a, layout_b = half_layouts(post, layout)
-    if plain_lists(key):
-        # K2a's indexer's list flags (``scratch_layouts``)
-        flags = isc.list_flag_pairs(s, post.index_bound_max)
-        layout_a |= {name: layout[name] for name in flags}
     peer = peer_layout(post.peer)
+    layout_1, layout, layout_a, layout_b = layouts
+    comp = key.compress
+    eng = engram_host_build(key)
+    scratch, numa_word, sym, peers, rank = tail
+    layer = v["layer"]
+    (bases_a, rank_a, _), (bases, rank_b, _) = group_views(post, peers, sym, rank)
+    normed_a = attention_normed(post, rank, v["normed"])
+    upto = lambda abi: abi.names[: abi.names.index("scratch")]
+    args_1 = attn_pre_args(
+        *(v[n] if n == "ibound" else v[f"k1_{n}"] for n in upto(k1.ABI))
+    )
+    args_1["kvrow"] = v["kvrow"]
+    if const_expr(run is not None):
+        # hand-off rows a run's iteration rereads (the run's residual and
+        # gates, the window rows in ``kvrow``) at device scope: a CU's
+        # resident line of an earlier iteration is never returned (the
+        # default policy can return it stale)
+        args_1["hand_cm"] = CM_DEV
+    args_a = attn_post_args(
+        *(normed_a if n == "normed" else v[n] for n in upto(k2a.ABI))
+    )
+    args_a["kvrow"] = v["kvrow"]
+    if const_expr(run is not None):
+        args_a["hand_cm"] = CM_DEV
+    args_b = moe_args(*(v["normed"] if n == "x" else v[n] for n in upto(k2b.ABI)))
+    args_1["numa_word"] = args_a["numa_word"] = args_b["numa_word"] = numa_word
+    epoch = step_epoch(sym)
+    mb_1 = mailbox(layer, scratch, pre.diag_off, layout_1, epoch)
+    c1, co1 = attn_pre_context(
+        pre, lds, mb_1, layout_1, scratch, args_1, rank, sym, peers, fused=True
+    )
+    if const_expr(run is not None):
+        # the previous iteration's reduce -> this seam A (``layer_run``)
+        run.pend(pre, c1, co1, scratch, layout_1, epoch, rank)
+    if const_expr(comp is not None):
+        # the compressor reads K1's normed rows in this launch
+        c1["normed_cm"] = co1["normed_cm"] = CM_DEV
+    ca = attn_post_context(
+        key_a, s, lds,
+        mailbox(layer + POST_TAG0, scratch, post.diag_off, layout, epoch),
+        bases_a, peer, layout_a, scratch, args_a, rank_a, sym,
+    )  # fmt: skip
+    ca["normed_cm"] = CM_DEV
+    ca["fused"] = True
+    # seam F sharded as seam A (``attn_pre_context`` from ``pre.shard``)
+    if const_expr(pre.shard):
+        shard_seam(ca, peer, bases_a, sym, "pmixgf")
+    ca["k1_poll"] = mb_1.poll
+    for flag in FLAGS:
+        ca[flag] = c1[flag]
+    if const_expr(comp is not None):
+        # the attention reads this launch's new entries from ``kvrow``
+        # past their CRDY (``attention._selected_row`` / ``await_selection``)
+        ca["cp_ratio"], ca["cp_ncap"], ca["crdy"] = comp.ratio, v["c_ncap"], c1["crdy"]
+        ca["plain_lists"] = plain_lists(key)
+    cb = moe_context(
+        post.moe_tokens, rs, lds["moe"],
+        mailbox(layer + MOE_TAG0, scratch, post.diag_off, layout, epoch),
+        bases, peer, layout_b, scratch, args_b, rank_b, sym, key_b.numa,
+    )  # fmt: skip
+    cb["x_cm"], cb["x_ready"] = CM_DEV, True
+    bind_pad_row(cb, args_a["kmeta"])
+    if const_expr(run is not None):
+        # every iteration's reduce puts its columns to PND too
+        cb["pnd"] = run.pnd
+    # the MoE output reduce-scattered too: the next seam A folds this
+    # rank's columns only
+    cb["shard_f"] = pre.shard
+    assert key_b.after_seam != pre.tok_par
+    bind_collapse_out(post, ca, cb, peer, bases_a)
+    after_norm = moe_handoff(post, ca, cb)
+    if const_expr(rs.router_reads_seam):
+        cb["dot_norm"] = seam_dot_norm(ca)
+    stamp_begin(timeline, tls, tid, TL_POINTS)
+    # seam A's gates after the attention, off the wo_a CTAs
+    # (``seam_a_gates0``): only seam F reads them, and in K1 they would
+    # hold up the wq_b tasks on their CTAs
+    to_owner = k2a.wob_to_owner(ca)
+    rot = k2a.seam_rot(s, ca["d"], to_owner, key_a.score0)
+    own_n = s // pre.tp if pre.tok_par else s
+    # with the rowgroup units, past them where they fit, run before the
+    # units (``run_attn_post``'s ``before_units``)
+    units_end, wqb0 = (
+        mla_rowgroup_stage.units_place(key_a, ca["d"], True)
+        if key_a.attn_mla_rowgroup
+        else (0, k1.WQB_LAYER0)
+    )
+    gates_first = k2a.gates_past_units(units_end, own_n)
+    gates_at = k2a.seam_a_gates0(s, ca["d"], to_owner, key_a.score0, units_end, own_n)
+    cc = None
+    proj_split = split_projection(key)
+    if const_expr(comp is not None):
+        cargs = {n[2:]: v[n] for n in ABI.names if n.startswith("c_")}
+        cc = compress_context(
+            comp, c1, cargs, lds["cp"].cpw.ptr, mb_1, v["k1_normed"], v["kvrow"],
+            tid, bid, s, k1.APART_PROJ0 if key.q_apart else 0,
+            # the split's second span: the wqkv_a CTAs (``run_attn_pre``'s)
+            (k1.GATE0 if c1.get("slice_x8", False) else k1.WQKV0)
+            if proj_split
+            else None,
+        )  # fmt: skip
+    # the compressor: its projection right after K1's norm (its rows the
+    # earliest, the pool's partials with them), its pool / key / ring
+    # tasks after K1's stages; its LDS between barriers
+    # (``split_projection``: its units hosted off the qkv / wq_b CTAs,
+    # the wqkv_a CTAs' past their wqkv_a task)
+    run_attn_pre(
+        c1, co1, pre, tls, 0, lds["k1_iw"].nbl.ptr, gates=False,
+        after_norm=None if comp is None else (
+            lambda when=None: compress_stage(lambda x: cp.project(x, when), cc)
+        ),
+        q_apart=key.q_apart, wqb0=wqb0, proj_split=proj_split,
+    )  # fmt: skip
+    if const_expr(comp is not None):
+        compress_stage(cp.plan_rows, cc)
+    # the LDS union is handed over by K2a's first barrier (``run_attn_post``)
+    tl1 = len(k1.TL_STAGES)
+    seam_a_gates = lambda: k1.run_seam_a_gates(c1, co1, bid, own_n, gates_at)
+    run_attn_post(
+        ca, key_a, bid, tls, tl1, after_norm, gates=False,
+        before_woa=None if gates_first else seam_a_gates,
+        before_units=seam_a_gates if gates_first else None,
+        after_index=(
+            (lambda: k1.run_wqb_late(c1, pre, bid)) if pre.feeds_index else None
+        ),
+    )  # fmt: skip
+    # K2b's placements turned with seam F's (``seam_rot``)
+    mbid = (bid - rot + BLOCKS) % BLOCKS
+    cb["bid"] = mbid
+    if const_expr(run is not None):
+        # (RQW) the next iteration's q weights from the reduce CTAs' idle wave
+        cb["reduce_side"] = run.reduce_side(pre, tid, bid, mbid)
+    # the FFN gates on the CTAs past the route's (K2b's placement, turned):
+    # the ug tasks' first round reaches them only with many experts
+    gates0 = (rs.route0 + s + rot) % BLOCKS
+    if const_expr(post.experts_mega):
+        # the MoE the original path's, after this launch (``layer_post``'s)
+        run_gates(ca, key_a, bid, gates0)
+        stamp(timeline, tls, tid, tl1 + len(k2a.TL_STAGES) - 1 + 5)
+    else:
+
+        def before_ug():
+            # the hosted Engram projection on the CTAs waiting for the routes
+            if const_expr(eng is not None):
+                _engram_hosted(
+                    eng, post.moe_tokens, rs, mbid, tid, lds["moe"], rank_a,
+                    v["c_ape"], v["c_w"], v["c_wk"], v["c_parts"],
+                )  # fmt: skip
+            run_gates(ca, key_a, bid, gates0)
+
+        run_moe(
+            cb, key_b, mbid, tls, tl1 + len(k2a.TL_STAGES) - 1,
+            before_ug=before_ug,
+        )  # fmt: skip
+    # (a run's iteration has no ``tl``: no timeline build is runnable)
+    stamp_flush(timeline, tls, v.get("tl"), tid, bid, TL_POINTS)
+
+
+@builds(LayerBuild, ABI)
+def build_layer(key: LayerBuild):
+    pre, post = key.pre, key.post
+    s, timeline = pre.tokens, pre.timeline
+    _, key_b = post.halves()
+    rs = route_shape(key_b)
+    layouts = body_layouts(key, *scratch_layouts(key))
     keyed = key_tuple(key, SOURCES)
     members_1 = attn_pre_smem(pre, fused=True)
     members_a = attn_post_smem(
@@ -418,7 +597,6 @@ def build_layer(key: LayerBuild):
     comp = key.compress
     if comp is not None:
         members["cp"] = compress_smem(comp)
-    eng = engram_host_build(key)
     Parts = lds_union("LayerLds", members)
     # the seam norm's CTAs end before WQKV0 or at NORM0 + its rows
     norm_rows = s // pre.tp if pre.tok_par else s
@@ -494,6 +672,9 @@ def build_layer(key: LayerBuild):
         scratch: Int64, numa_word: Int64, sym: Int64, peers: Int64, rank: Int32,
         layer: Int32, tl: Int64,
     ):  # fmt: skip
+        # the arguments by name (``layer_body``), before any other local
+        got = locals()
+        v = {n: got[n] for n in ABI.names}
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
         warm_layer_code(tid, bid)
@@ -509,167 +690,11 @@ def build_layer(key: LayerBuild):
             own_kernarg_s64(peers),
             own_kernarg_s64(numa_word),
         )
-        rank, layer = own_kernarg_s32(rank), own_kernarg_s32(layer)
-        (bases_a, rank_a, _), (bases, rank_b, _) = group_views(post, peers, sym, rank)
-        normed_a = attention_normed(post, rank, normed)
-        args_1 = attn_pre_args(
-            k1_res_in, k1_pend, k1_post_in, k1_comb_in, k1_pre_in, k1_hc_fn,
-            k1_hc_scale, k1_hc_base, k1_attn_w, k1_wqkv, k1_wqkv_s, k1_qn_w, k1_kvn_w,
-            k1_wqb, k1_wqb_s, k1_cos, k1_sin, k1_pos, k1_ring, k1_ring_scale,
-            k1_ring_rows, k1_ring_off, k1_res_out, k1_post_out, k1_comb_out, k1_pre_out, k1_q_out,
-            k1_normed, k1_qr_out, k1_qrs_out, k1_aux, k1_iq_w, k1_iq_ws, k1_iw_w,
-            k1_iq_out, k1_iqs_out, k1_iw_out, ibound,
+        rank, v["layer"] = own_kernarg_s32(rank), own_kernarg_s32(layer)
+        layer_body(
+            key, v, (scratch, numa_word, sym, peers, rank), lds, tls, tid, bid,
+            layouts,
         )  # fmt: skip
-        args_1["kvrow"] = kvrow
-        args_a = attn_post_args(
-            iact, iq, iw, plane, iqs, pscale, iplan, itab, itab_stride, itab_len,
-            ibatch, ishift, ibound, ilog, lstride,
-            isel, icand, ilift, iprod, ibmax, bstride, icout, irow, ixsel, sbound,
-            q, pool, pool_scale, window, window_scale, sel, topk, kmeta, table,
-            rows_per_page, page_rows, main_off, ring_off, ring_slots, sink, qk_scale,
-            pos, cos, sin, woa, woa_s, wob, wob_s, res_in, post_in, comb_in, pre_in,
-            hc_fn, hc_scale, hc_base, ffn_w, res_out, post_out, comb_out, pre_out,
-            normed_a,
-        )  # fmt: skip
-        args_a["kvrow"] = kvrow
-        args_b = moe_args(
-            normed, gate_w, bias, w13, w13_s, w2, w2_s, sgu, sgu_s, sw2, sw2_s, out,
-            queue_words,
-        )  # fmt: skip
-        args_1["numa_word"] = args_a["numa_word"] = args_b["numa_word"] = numa_word
-        epoch = step_epoch(sym)
-        mb_1 = mailbox(layer, scratch, pre.diag_off, layout_1, epoch)
-        c1, co1 = attn_pre_context(
-            pre, lds, mb_1, layout_1, scratch, args_1, rank, sym, peers, fused=True
-        )
-        if const_expr(comp is not None):
-            # the compressor reads K1's normed rows in this launch
-            c1["normed_cm"] = co1["normed_cm"] = CM_DEV
-        ca = attn_post_context(
-            key_a, s, lds,
-            mailbox(layer + POST_TAG0, scratch, post.diag_off, layout, epoch),
-            bases_a, peer, layout_a, scratch, args_a, rank_a, sym,
-        )  # fmt: skip
-        ca["normed_cm"] = CM_DEV
-        ca["fused"] = True
-        # seam F sharded as seam A (``attn_pre_context`` from ``pre.shard``)
-        if const_expr(pre.shard):
-            shard_seam(ca, peer, bases_a, sym, "pmixgf")
-        ca["k1_poll"] = mb_1.poll
-        for flag in FLAGS:
-            ca[flag] = c1[flag]
-        if const_expr(comp is not None):
-            # the attention reads this launch's new entries from ``kvrow``
-            # past their CRDY (``attention._selected_row`` / ``await_selection``)
-            ca["cp_ratio"], ca["cp_ncap"], ca["crdy"] = comp.ratio, c_ncap, c1["crdy"]
-            ca["plain_lists"] = plain_lists(key)
-        cb = moe_context(
-            post.moe_tokens, rs, lds["moe"],
-            mailbox(layer + MOE_TAG0, scratch, post.diag_off, layout, epoch),
-            bases, peer, layout_b, scratch, args_b, rank_b, sym, key_b.numa,
-        )  # fmt: skip
-        cb["x_cm"], cb["x_ready"] = CM_DEV, True
-        bind_pad_row(cb, args_a["kmeta"])
-        # the MoE output reduce-scattered too: the next seam A folds this
-        # rank's columns only
-        cb["shard_f"] = pre.shard
-        assert key_b.after_seam != pre.tok_par
-        bind_collapse_out(post, ca, cb, peer, bases_a)
-        after_norm = moe_handoff(post, ca, cb)
-        if const_expr(rs.router_reads_seam):
-            cb["dot_norm"] = seam_dot_norm(ca)
-        stamp_begin(timeline, tls, tid, TL_POINTS)
-        # seam A's gates after the attention, off the wo_a CTAs
-        # (``seam_a_gates0``): only seam F reads them, and in K1 they would
-        # hold up the wq_b tasks on their CTAs
-        to_owner = k2a.wob_to_owner(ca)
-        rot = k2a.seam_rot(s, ca["d"], to_owner, key_a.score0)
-        own_n = s // pre.tp if pre.tok_par else s
-        # with the rowgroup units, past them where they fit, run before the
-        # units (``run_attn_post``'s ``before_units``)
-        units_end, wqb0 = (
-            mla_rowgroup_stage.units_place(key_a, ca["d"], True)
-            if key_a.attn_mla_rowgroup
-            else (0, k1.WQB_LAYER0)
-        )
-        gates_first = k2a.gates_past_units(units_end, own_n)
-        gates_at = k2a.seam_a_gates0(
-            s, ca["d"], to_owner, key_a.score0, units_end, own_n
-        )
-        cc = None
-        proj_split = split_projection(key)
-        if const_expr(comp is not None):
-            cargs = {
-                "w": c_w, "parts": c_parts, "cplan": c_cplan, "ncap": c_ncap,
-                "wplan": c_wplan, "nwcap": c_nwcap, "slots": c_slots,
-                "kv_state": c_kv_state, "score_state": c_score_state,
-                "state_stride": c_state_stride, "ring": c_ring, "ape": c_ape,
-                "norm_w": c_norm_w, "cos": c_cos, "sin": c_sin, "pages": c_pages,
-                "page_stride": c_page_stride, "page_scale": c_page_scale,
-                "scale_stride": c_scale_stride, "tables": c_tables,
-                "table_stride": c_table_stride, "per_page": c_per_page, "wk": c_wk,
-                "k_norm_w": c_k_norm_w, "ivals": c_ivals, "iscales": c_iscales,
-                "latent": c_latent, "keys": c_keys,
-            }  # fmt: skip
-            cc = compress_context(
-                comp, c1, cargs, lds["cp"].cpw.ptr, mb_1, k1_normed, kvrow, tid,
-                bid, s, k1.APART_PROJ0 if key.q_apart else 0,
-                # the split's second span: the wqkv_a CTAs (``run_attn_pre``'s)
-                (k1.GATE0 if c1.get("slice_x8", False) else k1.WQKV0)
-                if proj_split
-                else None,
-            )  # fmt: skip
-        # the compressor: its projection right after K1's norm (its rows the
-        # earliest, the pool's partials with them), its pool / key / ring
-        # tasks after K1's stages; its LDS between barriers
-        # (``split_projection``: its units hosted off the qkv / wq_b CTAs,
-        # the wqkv_a CTAs' past their wqkv_a task)
-        run_attn_pre(
-            c1, co1, pre, tls, 0, lds["k1_iw"].nbl.ptr, gates=False,
-            after_norm=None if comp is None else (
-                lambda when=None: compress_stage(lambda x: cp.project(x, when), cc)
-            ),
-            q_apart=key.q_apart, wqb0=wqb0, proj_split=proj_split,
-        )  # fmt: skip
-        if const_expr(comp is not None):
-            compress_stage(cp.plan_rows, cc)
-        # the LDS union is handed over by K2a's first barrier (``run_attn_post``)
-        tl1 = len(k1.TL_STAGES)
-        seam_a_gates = lambda: k1.run_seam_a_gates(c1, co1, bid, own_n, gates_at)
-        run_attn_post(
-            ca, key_a, bid, tls, tl1, after_norm, gates=False,
-            before_woa=None if gates_first else seam_a_gates,
-            before_units=seam_a_gates if gates_first else None,
-            after_index=(
-                (lambda: k1.run_wqb_late(c1, pre, bid)) if pre.feeds_index else None
-            ),
-        )  # fmt: skip
-        # K2b's placements turned with seam F's (``seam_rot``)
-        mbid = (bid - rot + BLOCKS) % BLOCKS
-        cb["bid"] = mbid
-        # the FFN gates on the CTAs past the route's (K2b's placement, turned):
-        # the ug tasks' first round reaches them only with many experts
-        gates0 = (rs.route0 + s + rot) % BLOCKS
-        if const_expr(post.experts_mega):
-            # the MoE the original path's, after this launch (``layer_post``'s)
-            run_gates(ca, key_a, bid, gates0)
-            stamp(timeline, tls, tid, tl1 + len(k2a.TL_STAGES) - 1 + 5)
-        else:
-
-            def before_ug():
-                # the hosted Engram projection on the CTAs waiting for the routes
-                if const_expr(eng is not None):
-                    _engram_hosted(
-                        eng, post.moe_tokens, rs, mbid, tid, lds["moe"], rank_a,
-                        c_ape, c_w, c_wk, c_parts,
-                    )  # fmt: skip
-                run_gates(ca, key_a, bid, gates0)
-
-            run_moe(
-                cb, key_b, mbid, tls, tl1 + len(k2a.TL_STAGES) - 1,
-                before_ug=before_ug,
-            )  # fmt: skip
-        stamp_flush(timeline, tls, tl, tid, bid, TL_POINTS)
         _ = keyed
 
     @launcher(name)
