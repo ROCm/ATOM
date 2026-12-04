@@ -180,7 +180,7 @@ def _common_command(port: int) -> list[str]:
         "--load-format",
         "auto",
         "--gpu-memory-utilization",
-        "0.90",
+        "0.85",
         "--max-model-len",
         "4096",
         "--max-num-batched-tokens",
@@ -206,8 +206,10 @@ def _common_command(port: int) -> list[str]:
                         "vision_tower",
                         "multi_modal_projector",
                         "patch_merge_mlp",
-                        "*block_sparse_moe",
                     ],
+                    "layer_quant_config": {
+                        "*block_sparse_moe.experts": "mxfp4",
+                    },
                 }
             },
             separators=(",", ":"),
@@ -223,6 +225,7 @@ def _server(command: list[str], log_path: Path):
         "AITER_LOG_LEVEL": "WARNING",
         "AITER_QUICK_REDUCE_QUANTIZATION": "INT4",
         "ATOM_FORCE_ATTN_TRITON": "1",
+        "ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4": "1",
         "ATOM_MONO_ENABLE": "0",
         "VLLM_USE_V2_MODEL_RUNNER": "1",
     }
