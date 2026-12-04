@@ -689,6 +689,90 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
 
 
 @torch.inference_mode()
+def test_h64_tail_plan_decode_replay(fused_factory, monkeypatch):
+    from atom.model_ops.attentions.deepseek_v41 import fp8_attention
+
+    tokens = 264
+    case = fused_factory(max_tokens=tokens, slots=44, speculative_tokens=5)
+    cache, model = case.cache, case.model
+    # Cross the 32-bit byte-offset boundary without populating unused pool rows.
+    compact = cache.main_view(0)
+    cache.main_sources[0] = torch.empty(
+        ((1 << 23) + 1) * 528, device="cuda", dtype=torch.uint8
+    )
+    for wide, old in zip(cache.main_view(0), compact):
+        wide[: old.shape[0]].copy_(old)
+    step, _ = make_step(case, (6,) * 44, prefill=False, tentative=True)
+    query = torch.randn(1, tokens, 64, 512, device="cuda", dtype=torch.bfloat16)
+    values, scales = model._fused_output_buffers(tokens, query.device)
+    positions = step.positions.clone()
+    short = positions.clone()
+    short[-6:] = torch.arange(6, device=short.device)
+
+    def attend():
+        model._attend(
+            query,
+            cache,
+            step,
+            None,
+            (False, None, None, None),
+            rope=case.rope,
+            fused=True,
+            out=values,
+            out_scale=scales,
+        )
+
+    def forward():
+        step.begin_forward()
+        # The scorer pads unused top-k entries with -1; CSR lengths follow
+        # the live positions on replay, including the shortened last request.
+        step.selected[0] = case.selection.masked_fill(
+            case.selection > step.positions[:, None], -1
+        )
+        attend()
+
+    def output():
+        return (values.float() * scales.float().repeat_interleave(32, -1)).bfloat16()
+
+    expected = []
+    with monkeypatch.context() as ordinary:
+        ordinary.setattr(fp8_attention, "FusedAttentionTailPlan", None)
+        for live in (positions, short):
+            step.positions.copy_(live)
+            forward()
+            expected.append(output())
+            assert step.tail_plans is None
+    assert not torch.equal(expected[0][-6:], expected[1][-6:])
+
+    received = []
+    fused = fp8_attention.fused_norm_rope_attn_rope_cast
+
+    def record_plan(*args, **kwargs):
+        received.append(kwargs.get("tail_plan"))
+        return fused(*args, **kwargs)
+
+    monkeypatch.setattr(fp8_attention, "fused_norm_rope_attn_rope_cast", record_plan)
+    forward()  # warm the planned path before capture
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        forward()
+        if fp8_attention.FusedAttentionTailPlan is None:
+            assert step.tail_plans is None
+        else:
+            plan = step.tail_plans[model.spec.ratio]
+            attend()
+            assert received[-2] is received[-1] is plan
+    for live, reference in (
+        (positions, expected[0]),
+        (short, expected[1]),
+        (positions, expected[0]),
+    ):
+        step.positions.copy_(live)
+        graph.replay()
+        assert_output(output().reshape(tokens, -1), reference.reshape(tokens, -1))
+
+
+@torch.inference_mode()
 def test_fused_dummy_initializes_both_output_planes(fused_factory):
     case = fused_factory(64)
     step, _ = make_step(case, (), running_tokens=8)

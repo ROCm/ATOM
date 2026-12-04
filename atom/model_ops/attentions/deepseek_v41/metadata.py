@@ -96,6 +96,7 @@ class BatchStep:
     # addresses for every such step. None where no replay can run.
     decoder: object | None = None
     indptrs: dict[int, tuple] = field(default_factory=dict)
+    tail_plans: dict | None = None
     # A8W4 separates CSA/SWA even when the same step also uses the BF16
     # adapter (for example, an ASM query shape outside its supported range).
     a8w4_indptrs: dict[int, tuple] = field(default_factory=dict)

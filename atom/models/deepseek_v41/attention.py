@@ -28,6 +28,7 @@ from atom.model_ops.attentions.deepseek_v41.a8w4_attention import (
     supports_a8w4_attention,
 )
 from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
+    decode_tail_plan,
     fused_attention_available,
     fused_sparse_attn_v41_paged_2src,
     sparse_attn_v41_paged_2src,
@@ -800,6 +801,17 @@ class Attention(nn.Module):
             attend = packed_prefill if cache.packed else sparse_attn_v4_paged_2src
             attending = flat_query
         if step.decode:
+            if fused and queries is None and self.heads == 64:
+                kwargs["tail_plan"] = decode_tail_plan(
+                    step,
+                    self.spec.ratio,
+                    flat_query,
+                    pool,
+                    prefix,
+                    prefix_indptr,
+                    second,
+                    second_indptr,
+                )
             cache.write_window(self.spec.layer_id, window_kv, step)
             if cache.packed and not a8w4:
                 output = packed_decode(
