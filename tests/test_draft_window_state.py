@@ -733,9 +733,7 @@ def test_the_store_or_no_offload_tier_keeps_the_window(kv_transfer_config):
 def test_the_minimax_landing_is_refused(monkeypatch):
     """The head-cut staging and landing move PAGE units only."""
     monkeypatch.setenv("ATOM_PD_MINIMAX_LANDING", "1")
-    assert "ATOM_PD_MINIMAX_LANDING" in dw.draft_window_refusal(
-        _transferring(PRODUCER)
-    )
+    assert "ATOM_PD_MINIMAX_LANDING" in dw.draft_window_refusal(_transferring(PRODUCER))
 
 
 def test_the_config_refuses_a_window_it_cannot_keep_at_startup():

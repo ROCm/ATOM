@@ -258,6 +258,7 @@ def test_processor_initialization_uses_one_cache_by_default(tokenizer, monkeypat
     monkeypatch.delenv("ATOM_TOKENIZE_CACHE_BLOCK_HASHES", raising=False)
     config = SimpleNamespace(
         speculative_config=None,
+        dspark=SimpleNamespace(draft_window_state=False),
         hf_config=SimpleNamespace(model_type="llama"),
         enable_prefix_caching=True,
         decode_context_parallel_size=2,
