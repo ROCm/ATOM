@@ -20,6 +20,19 @@ with atom_without_aiter() as _load:
     eplb_swap = _load("atom.model_ops.eplb_swap")
 
 
+class _FakeMegaMethod:
+    """Stands in for a MoE layer's ``quant_method``: records every
+    `decode_m_tile` call and answers a fixed tile (None: no tile model)."""
+
+    def __init__(self, tile=32):
+        self.tile = tile
+        self.calls = []
+
+    def decode_m_tile(self, rows_per_rank, *, dp_size):
+        self.calls.append((rows_per_rank, dp_size))
+        return self.tile
+
+
 def _skewed(layers, experts, seed):
     rng = np.random.default_rng(seed)
     pf = rng.lognormal(0.0, 1.2, size=(layers, experts)) * 1e4
@@ -107,6 +120,15 @@ def test_expected_tiles_is_the_poisson_tile_count():
     assert np.allclose(tiles, expect, atol=1e-9)
     many = eplb_swap.expected_tiles(np.array([1.0]), rows=3200.0, top_k=1, tile_rows=32)
     assert abs(many[0] - 100.5) < 1.0
+
+
+def test_expected_tiles_follows_the_tile_the_kernel_reports():
+    # A coarser tile (what aiter#8623's c512 DEP8 decode runs) packs more rows
+    # into one tile, so fewer tiles are expected for the same load.
+    dec = np.array([1.0, 2.0, 5.0])
+    finer = eplb_swap.expected_tiles(dec, rows=512.0, top_k=8, tile_rows=32)
+    coarser = eplb_swap.expected_tiles(dec, rows=512.0, top_k=8, tile_rows=64)
+    assert np.all(coarser <= finer) and np.any(coarser < finer)
 
 
 def _counting(placement):
@@ -205,7 +227,7 @@ def test_counts_fold_through_the_old_placement_before_a_chunk_commits(monkeypatc
     assert mgr.policy.prefill[1].tolist() == [1, 1, 1, 1]
 
 
-def _swap_manager(monkeypatch, prefill, decode, samples):
+def _swap_manager(monkeypatch, prefill, decode, samples, tile=32):
     monkeypatch.setattr(
         eplb, "get_tp_group", lambda: types.SimpleNamespace(world_size=1)
     )
@@ -227,7 +249,10 @@ def _swap_manager(monkeypatch, prefill, decode, samples):
         ep_rank=0,
         device=torch.device("cpu"),
     )
-    mgr._moe_layers = {i: types.SimpleNamespace(top_k=2) for i in range(layers)}
+    mgr._moe_layers = {
+        i: types.SimpleNamespace(top_k=2, quant_method=_FakeMegaMethod(tile))
+        for i in range(layers)
+    }
     mgr._ep_group = object()
     mgr.replica_spread = (4, 0)
     mgr.policy.start(monitor, mgr.live_metadata)
@@ -891,9 +916,10 @@ def test_the_plan_hands_swap_rebalance_the_groups_loads(monkeypatch):
         return real(prefill, decode, rows, old_p2l, **kwargs)
 
     monkeypatch.setattr(eplb_swap, "swap_rebalance", _spy)
+    method = _FakeMegaMethod(tile=64)
     ctx = eplb.PlanContext(
         live=live,
-        moe_layers={0: types.SimpleNamespace(top_k=3)},
+        moe_layers={0: types.SimpleNamespace(top_k=3, quant_method=method)},
         num_nodes=1,
         dp_size=4,
     )
@@ -903,8 +929,51 @@ def test_the_plan_hands_swap_rebalance_the_groups_loads(monkeypatch):
     assert decode.tolist() == [[0] * 24 + [9] * 8]
     assert rows == 50 * 4  # a sampled pass's rows times dp_size
     assert old_p2l is live.physical_to_logical_map
-    # The tile the measured build's MegaMoE decode kernel runs.
-    assert kwargs == {"num_gpus": 4, "top_k": 3, "tile_rows": 32}
+    # decode_m_tile is asked for this rank's own rows (the group's rows a
+    # step, 50 * 4, divided by dp_size), and its answer is the tile the
+    # objective uses.
+    assert method.calls == [(50, 4)]
+    assert kwargs == {"num_gpus": 4, "top_k": 3, "tile_rows": 64}
+
+
+def test_a_plan_drops_the_tile_term_when_decode_m_tile_has_no_model(monkeypatch):
+    monkeypatch.setattr(
+        eplb, "get_tp_group", lambda: types.SimpleNamespace(world_size=1)
+    )
+    live = eplb.ExpertLocationMetadata.from_trivial(
+        num_layers=1,
+        num_logical_experts=32,
+        num_physical_experts=32,
+        ep_size=4,
+        ep_rank=0,
+        device=torch.device("cpu"),
+    )
+    monitor, policy = _counting(live.physical_to_logical_map)
+    _pass(monitor, [[1000] * 8 + [1] * 24], prefill=100)
+    for _ in range(eplb_swap.DECODE_SAMPLE_EVERY):
+        _pass(monitor, [[0] * 24 + [9] * 8], decode=50)
+    calls = []
+    real = eplb_swap.swap_rebalance
+
+    def _spy(prefill, decode, rows, old_p2l, **kwargs):
+        calls.append(kwargs)
+        return real(prefill, decode, rows, old_p2l, **kwargs)
+
+    monkeypatch.setattr(eplb_swap, "swap_rebalance", _spy)
+    method = _FakeMegaMethod(tile=None)
+    ctx = eplb.PlanContext(
+        live=live,
+        moe_layers={0: types.SimpleNamespace(top_k=3, quant_method=method)},
+        num_nodes=1,
+        dp_size=4,
+    )
+    assert policy.plan(monitor, ctx) is not None
+    assert method.calls == [(50, 4)]
+    assert calls[0]["tile_rows"] is None
+    values = eplb_swap.swap_terms(
+        [1000] * 8 + [1] * 24, [0] * 24 + [9] * 8, 200.0, 3, 4, None
+    )
+    assert not values[:, 1].any()  # the tile term is dropped, not guessed
 
 
 def test_rebalance_policy_passes_slots_and_ranks_not_logical_or_dp(monkeypatch):

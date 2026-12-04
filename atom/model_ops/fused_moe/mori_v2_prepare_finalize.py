@@ -854,6 +854,27 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
             )
 
 
+def mori_v2_decode_m_tile(
+    fused_experts: MoriV2ModularKernel, rows_per_rank: int, *, dp_size: int
+) -> int | None:
+    """The MegaMoEGfx1250 tile a decode step of ``rows_per_rank`` rows a
+    rank, ``dp_size`` ranks, would launch: the same ``recv_token_bound``
+    ``forward`` computes for it (``MoriV2ModularKernel._recv_bound``'s
+    ``sum(running_tokens_across_dp)``, here ``rows_per_rank * dp_size``),
+    through to the bound ``MegaMoEGfx1250``'s own ``m_tile``. None before a
+    transport is bound, or for a non-positive row count.
+    """
+    mega = fused_experts.prepare_finalize.mega
+    if mega is None or rows_per_rank <= 0:
+        return None
+    arena_rows = (
+        fused_experts.prepare_finalize.num_dispatchers() * mega.max_tokens_per_rank
+    )
+    group_rows = rows_per_rank * dp_size
+    bound = group_rows if group_rows < arena_rows else None
+    return mega.m_tile(bound)
+
+
 def _mega_kinds(mega: Any) -> tuple[bool, bool]:
     """(the compact dispatch, the fused combine), read off the recipe."""
     api = _import_mega_recipe()

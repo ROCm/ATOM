@@ -89,6 +89,15 @@ def _os_env(k):
     return os.environ.get(k, "<unset>")
 
 
+def _select_decode_mtpr_rows(rows: int, mtpr: int) -> int:
+    """The MTPR a unified decode step of ``rows`` rows this rank selects:
+    the rule behind both `_select_decode_mtpr`'s live context read and
+    `MegaFusedExperts.decode_m_tile`'s hypothetical row count."""
+    if 0 < rows <= _MEGA_DECODE_MTPR:
+        return _MEGA_DECODE_MTPR
+    return mtpr
+
+
 def _select_decode_mtpr(
     mtpr: int, context, *, tbo_active: bool, pcp_merge: bool = False
 ) -> int:
@@ -104,9 +113,21 @@ def _select_decode_mtpr(
     if context is None or not context.running_tokens_are_unified or tbo_active:
         return mtpr
     rows = _pcp_merged_rows(int(context.running_tokens), pcp_merge)
-    if 0 < rows <= _MEGA_DECODE_MTPR:
-        return _MEGA_DECODE_MTPR
-    return mtpr
+    return _select_decode_mtpr_rows(rows, mtpr)
+
+
+def _mega_rank_world() -> tuple[int, int]:
+    """This rank's EP (rank, world_size), read the way ``run_mega_moe``
+    always has: the all2all manager, not a parallel-config mirror of it.
+
+    Reading ``device_communicator.all2all_manager`` is load-bearing: that
+    property lazily constructs the all2all manager, and building
+    MoriAll2AllManager is what initializes the mori symmetric shmem heap.
+    """
+    from aiter.dist.parallel_state import get_ep_group
+
+    am = get_ep_group().device_communicator.all2all_manager
+    return int(am.rank), int(am.world_size)
 
 
 def _pcp_merged_rows(rows: int, pcp_merge: bool) -> int:
@@ -488,6 +509,55 @@ def _redundant_decode_layout(
     )
 
 
+def _use_decode_capacity(
+    layer,
+    mega,
+    *,
+    mtpr: int,
+    world: int,
+    model_dim: int,
+    inter_dim: int,
+    experts: int,
+    topk: int,
+    quant: str,
+    swiglu_limit: float,
+) -> bool:
+    """Whether a decode step may take the decode-capacity instance: the rule
+    `run_mega_moe` and `MegaFusedExperts.decode_m_tile` share."""
+    return (
+        envs.ATOM_MEGA_DECODE_FAST_PATH
+        # Plugin bridges do not all publish native ForwardMode's group-agreed
+        # token rows. Some still report request counts for prefill.
+        and not is_plugin_mode()
+        and mtpr > _MEGA_DECODE_MTPR
+        # The small-input route of the configured capacity serves these steps
+        # with the kernel the decode capacity's own small-input route would.
+        # It is built from the layout alone, so every rank decides the same.
+        # Checked before the layout clause: where it is False
+        # (`small_m_mtpr >= ATOM_MEGA_DECODE_MTPR`, e.g. MI355X at the default
+        # capacity), a redundant EPLB layout asks AITER nothing.
+        and mega.small_m_mtpr < _MEGA_DECODE_MTPR
+        and world == 8
+        and (
+            experts == world * 48
+            or (
+                layer.num_redundant_experts > 0
+                and _redundant_decode_layout(
+                    layer,
+                    world=world,
+                    model_dim=model_dim,
+                    inter_dim=inter_dim,
+                    experts=experts,
+                    topk=topk,
+                    quant=quant,
+                    swiglu_limit=swiglu_limit,
+                )
+            )
+        )
+    )
+
+
+
 def _max_tokens_hint(fc, *, pcp_merge: bool) -> int | None:
     """This step's max rows over the DP group, identical on every EP rank.
 
@@ -567,6 +637,27 @@ def build_mega_weights(layer) -> None:
         )
 
 
+def _mega_cache_key(
+    *, rank, world_size, model_dim, inter_dim, experts, topk, quant, mtpr, swiglu_limit
+):
+    # swiglu_limit belongs in the key: aiter bakes the clamp into the GEMM1
+    # kernel at trace time (gemm_util.py `if self._swiglu_limit <= 0`), so two
+    # layers with different limits cannot share one instance. Without it in the
+    # key they would silently reuse whichever limit was built first -- wrong
+    # numerics, no error.
+    return (
+        rank,
+        world_size,
+        model_dim,
+        inter_dim,
+        experts,
+        topk,
+        quant,
+        mtpr,
+        swiglu_limit,
+    )
+
+
 def get_or_build_mega_moe(
     *,
     rank,
@@ -583,21 +674,16 @@ def get_or_build_mega_moe(
     w2,
     w2_scale,
 ):
-    # swiglu_limit belongs in the key: aiter bakes the clamp into the GEMM1
-    # kernel at trace time (gemm_util.py `if self._swiglu_limit <= 0`), so two
-    # layers with different limits cannot share one instance. Without it in the
-    # key they would silently reuse whichever limit was built first -- wrong
-    # numerics, no error.
-    key = (
-        rank,
-        world_size,
-        model_dim,
-        inter_dim,
-        experts,
-        topk,
-        quant,
-        mtpr,
-        swiglu_limit,
+    key = _mega_cache_key(
+        rank=rank,
+        world_size=world_size,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        experts=experts,
+        topk=topk,
+        quant=quant,
+        mtpr=mtpr,
+        swiglu_limit=swiglu_limit,
     )
     m = _MEGA_CACHE.get(key)
     if m is None:
@@ -674,14 +760,7 @@ def run_mega_moe(
     """Replace EP experts with MegaMoEV2. x: [tokens, model_dim] bf16 (this rank's
     local tokens, pre-dispatch). topk_ids: global (physical) expert ids. Returns
     [tokens, model_dim] bf16."""
-    from aiter.dist.parallel_state import get_ep_group
-
-    # Do NOT "simplify" this to get_ep_group().rank_in_group / .world_size.
-    # Reading device_communicator.all2all_manager is load-bearing: that property
-    # lazily constructs the all2all manager, and building MoriAll2AllManager is
-    # what initializes the mori symmetric shmem heap.
-    am = get_ep_group().device_communicator.all2all_manager
-    rank, world = int(am.rank), int(am.world_size)
+    rank, world = _mega_rank_world()
 
     run_tokens = int(x.shape[0])
     if run_tokens > mtpr:
@@ -712,36 +791,17 @@ def run_mega_moe(
     # only the locally selected capacity could leave peers in different calls.
     mega = get_or_build_mega_moe(mtpr=mtpr, **build_args)
     pcp_merge = layer.moe_parallel_config.pcp_merge
-    use_decode_capacity = (
-        envs.ATOM_MEGA_DECODE_FAST_PATH
-        # Plugin bridges do not all publish native ForwardMode's group-agreed
-        # token rows. Some still report request counts for prefill.
-        and not is_plugin_mode()
-        and mtpr > _MEGA_DECODE_MTPR
-        # The small-input route of the configured capacity serves these steps
-        # with the kernel the decode capacity's own small-input route would.
-        # It is built from the layout alone, so every rank decides the same.
-        # Checked before the layout clause: where it is False
-        # (`small_m_mtpr >= ATOM_MEGA_DECODE_MTPR`, e.g. MI355X at the default
-        # capacity), a redundant EPLB layout asks AITER nothing.
-        and mega.small_m_mtpr < _MEGA_DECODE_MTPR
-        and world == 8
-        and (
-            experts == world * 48
-            or (
-                layer.num_redundant_experts > 0
-                and _redundant_decode_layout(
-                    layer,
-                    world=world,
-                    model_dim=model_dim,
-                    inter_dim=inter_dim,
-                    experts=experts,
-                    topk=topk,
-                    quant=quant,
-                    swiglu_limit=swiglu_limit,
-                )
-            )
-        )
+    use_decode_capacity = _use_decode_capacity(
+        layer,
+        mega,
+        mtpr=mtpr,
+        world=world,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        experts=experts,
+        topk=topk,
+        quant=quant,
+        swiglu_limit=swiglu_limit,
     )
     if use_decode_capacity:
         from atom.utils.tbo.ubatching import tbo_active
@@ -907,3 +967,51 @@ class MegaFusedExperts:
             swiglu_limit=mega_swiglu_limit(self._layer),
             quant=self._quant,
         )
+
+    def decode_m_tile(self, rows_per_rank: int) -> int | None:
+        """The Stage1 tile (``MegaMoEV2.m_tile``) a decode step of
+        ``rows_per_rank`` rows this rank would launch: the same instance
+        and (max_tokens, run_tokens) pair ``run_mega_moe`` selects for a
+        unified decode step this size, the decode-capacity switch included
+        (``_use_decode_capacity``, ``_select_decode_mtpr_rows``). None
+        for a non-positive row count, or while the instance that step runs
+        is not built yet: the query only reads instances a forward built.
+        """
+        if rows_per_rank <= 0:
+            return None
+        layer = self._layer
+        rank, world = _mega_rank_world()
+        experts = layer.global_num_experts
+        key_args = {
+            "rank": rank,
+            "world_size": world,
+            "model_dim": self._model_dim,
+            "inter_dim": self._inter_dim,
+            "experts": experts,
+            "topk": layer.top_k,
+            "quant": self._quant,
+            "swiglu_limit": mega_swiglu_limit(layer),
+        }
+        mtpr = self._mtpr
+        mega = _MEGA_CACHE.get(_mega_cache_key(mtpr=mtpr, **key_args))
+        if mega is None:
+            return None
+        if (
+            _use_decode_capacity(
+                layer,
+                mega,
+                mtpr=mtpr,
+                world=world,
+                model_dim=self._model_dim,
+                inter_dim=self._inter_dim,
+                experts=experts,
+                topk=layer.top_k,
+                quant=self._quant,
+                swiglu_limit=mega_swiglu_limit(layer),
+            )
+            and _select_decode_mtpr_rows(rows_per_rank, mtpr) != mtpr
+        ):
+            mega = _MEGA_CACHE.get(_mega_cache_key(mtpr=_MEGA_DECODE_MTPR, **key_args))
+            if mega is None:
+                return None
+        return mega.m_tile(rows_per_rank, rows_per_rank)

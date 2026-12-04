@@ -39,12 +39,6 @@ SWAP_BUDGET = 16
 SWAP_EPS = 0.005
 # One pure-decode pass a rank in this many is counted.
 DECODE_SAMPLE_EVERY = 8
-# A decode step's expert M-tiles are modelled as this many rows. The MoE
-# kernel picks its own tile per call: the measured build's MegaMoE decode
-# kernel runs 32-row tiles, while aiter main picks 32, 64 or 128 by the
-# call's rows, the EP size and the activation dtype (select_fused_config,
-# select_mega_moe_config). A follow-up reads it from the MoE plan instead.
-DECODE_TILE_ROWS = 32
 
 
 def rank_loads(values: np.ndarray, rk: np.ndarray, num_ranks: int) -> np.ndarray:
@@ -86,19 +80,22 @@ def swap_terms(
     rows: float,
     top_k: int,
     num_ranks: int,
-    tile_rows: int,
+    tile_rows: int | None,
 ) -> np.ndarray:
     """[experts, 3] objective terms of one layer from its prefill and decode
-    pick counts; a term with no data is zero (it then weighs nothing)."""
+    pick counts; a term with no data is zero (it then weighs nothing).
+    ``tile_rows`` None (the MoE method's `decode_m_tile` has no tile model
+    for this backend) drops the M-tile term the same way: zero, no data."""
     pf = np.asarray(pf, dtype=np.float64)
     dec = np.asarray(dec, dtype=np.float64)
     values = np.zeros((pf.shape[0], 3), dtype=np.float64)
     if pf.sum() > 0:
         values[:, 0] = pf / pf.sum() * num_ranks
     if dec.sum() > 0:
-        tiles = expected_tiles(dec, rows, top_k, tile_rows)
-        if tiles.sum() > 0:
-            values[:, 1] = tiles / tiles.sum() * num_ranks
+        if tile_rows is not None:
+            tiles = expected_tiles(dec, rows, top_k, tile_rows)
+            if tiles.sum() > 0:
+                values[:, 1] = tiles / tiles.sum() * num_ranks
         values[:, 2] = dec / dec.sum() * num_ranks
     return values
 
@@ -208,7 +205,7 @@ def swap_rebalance(
     *,
     num_gpus: int,
     top_k: int,
-    tile_rows: int,
+    tile_rows: int | None,
     budget: int = SWAP_BUDGET,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[int, int]]:
     """A placement whose ranks differ from ``old_p2l`` by at most ``budget``
@@ -398,6 +395,21 @@ class SwapPolicy(PlacementPolicy):
             int(payload[-1].item()),
         )
 
+    def _decode_tile_rows(self, layer: Any, dp_size: int) -> int | None:
+        """The decode M-tile `swap_terms` models, from ``layer``'s MoE
+        method's own `decode_m_tile` query at the current decode operating
+        point (`self.decode_rows`, the group's decode rows a step). None
+        (no decode sample yet, or the backend has no tile model) drops the
+        tile term. Every MoE layer of a model shares one method/operator
+        geometry (flydsl_mega_experts.py, mori_v2_prepare_finalize.py: one
+        MegaMoE instance serves them all), so the first placed layer
+        answers for all of them.
+        """
+        if self.decode_rows <= 0:
+            return None
+        rows_per_rank = round(self.decode_rows / dp_size)
+        return layer.quant_method.decode_m_tile(rows_per_rank, dp_size=dp_size)
+
     def plan(self, monitor: Any, ctx: PlanContext) -> PlacementPlan | None:
         live = ctx.live
         self._fold()
@@ -412,13 +424,15 @@ class SwapPolicy(PlacementPolicy):
             return None
         self.planned_prefill_picks = picks
         first_id = min(ctx.moe_layers)
-        top_k = int(ctx.moe_layers[first_id].top_k)
+        first_layer = ctx.moe_layers[first_id]
+        top_k = int(first_layer.top_k)
         # The group's decode rows a step since the last plan: a rank's mean
         # rows a sampled pass, times the row sets the group serves. A window
         # without a sample keeps the last one's.
         if samples:
             self.decode_rows = rows / samples * ctx.dp_size
         self.window_rows = self.window_samples = 0
+        tile_rows = self._decode_tile_rows(first_layer, ctx.dp_size)
         t0 = time.perf_counter()
         p2l, l2p, logcnt, swaps = swap_rebalance(
             prefill,
@@ -427,7 +441,7 @@ class SwapPolicy(PlacementPolicy):
             live.physical_to_logical_map,
             num_gpus=live.ep_size,
             top_k=top_k,
-            tile_rows=DECODE_TILE_ROWS,
+            tile_rows=tile_rows,
         )
         rearrange_ms = (time.perf_counter() - t0) * 1000.0
         moved = sorted(i for i, n in swaps.items() if n)
