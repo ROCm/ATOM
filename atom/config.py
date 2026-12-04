@@ -2387,6 +2387,9 @@ class Config:
     # atom.mono.polling is imported (_resolve_mono_poll_sleep_units); None:
     # as the runner inherits it.
     mono_poll_sleep_units: int | None = field(default=None, init=False)
+    # The weight cache daemon the launch's main process found or started for
+    # its ranks (weight_cache.session.open_session); None: they load from disk.
+    weight_cache_session: dict | None = field(default=None, init=False)
     kv_cache_dtype: str = "bf16"
     index_cache_dtype: str | None = None
     # FP4 physical layout, resolved before config is sent to scheduler/workers.
