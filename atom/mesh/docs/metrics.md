@@ -243,10 +243,12 @@ every `affinity` decision and any `relocate` that happened to pick it. With
 event index, short of the block of the prompt's last token, which the engine
 always computes. `kv_shared` decisions add what the engine will copy in from
 the device pools of its share group, which ATOM reports cached, and `kv_host`
-decisions what it will restore from its own host memory, taken to be reported
-cached as well: for vLLM that is to be confirmed on a run. With
-`--kv-storage-weight`, they add what the engine will load from the Mooncake
-Store the worker reads, by ATOM's load rule. When that store does not answer,
+decisions what it will restore from its own host memory, which vLLM reports
+cached as well: `vllm:prompt_tokens_cached_by_source{source="host"}` is part of
+its cached tokens. With `--kv-storage-weight`, they add what the engine will
+load from the Mooncake Store the worker reads, by ATOM's load rule or, of a
+declared store, by that of vLLM's connector, whose loads a vLLM engine reports
+cached too. When that store does not answer,
 the match rate leaves the store out and the decision has no estimate. The
 router drops the estimate when it sends the prompt to a different worker than
 the policy chose, because DP ranks keep separate KV caches; under
@@ -257,9 +259,8 @@ between planning and reservation.
 `agentic` estimates what the selected worker holds on its device and takes
 from every tier below it that counts, at one token each whatever the tier's
 weight: the weights rank the workers, and an engine reports a token it
-restored, copied or loaded cached like any other (vLLM by its source, to be
-confirmed on a run, as above). Where the store the selected worker reads gave
-no answer the decision has no estimate, as `cache_aware`'s.
+restored, copied or loaded cached like any other. Where the store the selected
+worker reads gave no answer the decision has no estimate, as `cache_aware`'s.
 
 On the tree's branches, the two differ because the ratio counts characters
 while the engine counts tokens in blocks, and the tree does not see engine
