@@ -64,6 +64,7 @@ from atom.models.muse_spark_slots import has_native_slots, muse_native_slots
 from atom.models.utils import IntermediateTensors, make_layers, maybe_prefix
 from atom.plugin.prepare import is_plugin_mode
 from atom.utils import envs
+from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.decorators import support_torch_compile
 from atom.utils.forward_context import get_forward_context
 
@@ -156,6 +157,41 @@ def _use_muse_flydsl(atom_config: Config) -> bool:
     )
 
 
+def _muse_attention_output_gate_impl(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    head_dim: int,
+    eps: float,
+    unit_weight: torch.Tensor | None,
+) -> torch.Tensor:
+    from aiter.ops.triton.fusions.fused_sigmoid_mul import fused_sigmoid_mul
+
+    if unit_weight is not None and x.shape[0] != 0:
+        from aiter import rms_norm
+
+        norm = rms_norm(x.view(-1, head_dim), unit_weight, eps).view_as(x)
+        return fused_sigmoid_mul(norm, gate, round_sigmoid=True)
+
+    return fused_sigmoid_mul(
+        x,
+        gate,
+        torch.empty_like(x, memory_format=torch.contiguous_format),
+        rms_group_size=head_dim,
+        rms_eps=eps,
+        round_sigmoid=True,
+    )
+
+
+_muse_attention_output_gate = direct_register_custom_op(
+    "muse_attention_output_gate",
+    _muse_attention_output_gate_impl,
+    [],
+    lambda x, gate, head_dim, eps, unit_weight: torch.empty_like(
+        x, memory_format=torch.contiguous_format
+    ),
+)
+
+
 class MuseRMSNorm(nn.Module):
     """Zero-centred RMSNorm: effective weight ``bf16(w + gain_center)``.
 
@@ -232,9 +268,11 @@ class MuseRouter(nn.Module):
             low = (self.weight - high.float()).to(torch.bfloat16)
             self.split_weight = torch.cat((high, low), dim=0)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, return_split: bool = False) -> torch.Tensor:
         if self.split_weight is not None and x.dtype == torch.bfloat16:
             parts = tgemm.mm(x, self.split_weight, otype=torch.float32)
+            if return_split:
+                return parts
             high, low = parts.chunk(2, dim=-1)
             return high + low
         return F.linear(x.float(), self.weight)
@@ -254,6 +292,7 @@ class MuseSparkAttention(nn.Module):
         self.qk_scale = config.qk_scale_factor
 
         self.register_buffer("qkvg_weight", None, persistent=False)
+        self.register_buffer("output_gate_unit_weight", None, persistent=False)
         self.qkv_proj = QKVParallelLinear(
             hidden_size=config.hidden_size,
             head_size=self.head_dim,
@@ -335,6 +374,14 @@ class MuseSparkAttention(nn.Module):
 
     def process_weights_after_loading(self) -> None:
         qkv, gate = self.qkv_proj, self.gate_proj
+        if (
+            self.use_muse_flydsl
+            and self.head_dim == 64
+            and os.environ.get("ATOM_MUSE_ATTN_GATE_TWO_LAUNCH", "0") == "1"
+        ):
+            self.output_gate_unit_weight = torch.ones(
+                self.head_dim, dtype=torch.bfloat16, device=gate.weight.device
+            )
         if not (
             get_gfx() == "gfx1250"
             and qkv.weight.is_cuda
@@ -380,7 +427,23 @@ class MuseSparkAttention(nn.Module):
             if self.rotary_emb is not None:
                 q, k = self.rotary_emb(positions, q, k)
             o = self.attn(q, k, v.contiguous(), positions)
-        o = self._head_rms(o).to(dtype) * torch.sigmoid(gate)
+        if (
+            self.use_muse_flydsl
+            and self.head_dim == 64
+            and o.is_cuda
+            and o.dtype == gate.dtype == dtype == torch.bfloat16
+            and o.ndim == gate.ndim == 2
+            and o.shape == gate.shape
+            and o.stride(1) == gate.stride(1) == 1
+            and o.stride(0) >= o.shape[1]
+            and gate.stride(0) >= gate.shape[1]
+            and (self.output_gate_unit_weight is None or o.is_contiguous())
+        ):
+            o = _muse_attention_output_gate(
+                o, gate, self.head_dim, self.norm_eps, self.output_gate_unit_weight
+            )
+        else:
+            o = self._head_rms(o).to(dtype) * torch.sigmoid(gate)
         return self.o_proj(o)
 
 
@@ -493,6 +556,21 @@ class MuseSparkMoE(nn.Module):
         )
 
     def _route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            self.use_muse_flydsl
+            and self.use_aiter_routing
+            and self.gate.split_weight is not None
+            and x.dtype == torch.bfloat16
+        ):
+            from aiter import biased_grouped_topk_split
+
+            return biased_grouped_topk_split(
+                self.gate(x, return_split=True),
+                self.gate.e_score_correction_bias,
+                self.top_k,
+                self.multiplier,
+                self.route_scale,
+            )
         logits = self.gate(x)
         if self.use_aiter_routing:
             # One group covers all experts. The bias affects selection only.
@@ -518,7 +596,20 @@ class MuseSparkMoE(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         tokens = x.shape[0]
         scores, ids = self._route(x)
-        h = self.pre_expert_norm(self.pre_expert_proj(x)).to(x.dtype)
+        h = self.pre_expert_proj(x)
+        if (
+            self.use_muse_flydsl
+            and h.is_cuda
+            and h.shape[0] != 0
+            and h.dtype == x.dtype == torch.bfloat16
+        ):
+            from aiter import rms_norm
+
+            h = rms_norm(
+                h, self.pre_expert_norm.effective_weight, self.pre_expert_norm.eps
+            )
+        else:
+            h = self.pre_expert_norm(h).to(x.dtype)
         if self.use_native_slots:
             ex = self.experts
             y = muse_native_slots(
