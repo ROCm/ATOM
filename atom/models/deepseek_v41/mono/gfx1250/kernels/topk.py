@@ -269,6 +269,13 @@ def _n_of_rt(c, mode, tok, bd):
     return nx
 
 
+def _sel_put(c, fslot, real, prow):
+    """A pick of the final list -> its irow slot, one b128 at device scope {real, tag, pool row, tag} (each half self-tagged:
+    a reader polls its 8-byte half for this layer's tag; attention._selr). fslot: 4 bytes a slot (the list's index); the
+    slot is attention.SEL_SLOT bytes. isel (real rows) has no reader in the step: its copy is the slot's first word."""
+    hx.gstore_b128_dev(c["irow"] + fslot * 4, fx.Vector.from_elements([real, c["seltag"], prow, c["seltag"]], I32))
+
+
 @ASTRewriter.transform
 def _emit_any(c, mode, lev, final, tok, j, q, k, lstride, cur, pbase, pos, bits, ii):
     """lds_topk's emit of a selection task (the mode and the level traced): the token's final list -> icand (blk) or
@@ -289,8 +296,7 @@ def _emit_any(c, mode, lev, final, tok, j, q, k, lstride, cur, pbase, pos, bits,
         rc = fx.max(real, I32(0))
         page = hx.gload(c["btab"] + (i64(q) * i64(c["bstride"]) + i64(rc // c["irpp"])) * 4, I32)
         prow = i64(page) * i64(c["cprow"]) + i64(c["imain"] + rc % c["irpp"])
-        c["stx"](c["isel"] + fslot, real)
-        c["stx"](c["irow"] + fslot, (real >= 0).select(fx.Int32(prow), I32(0)))
+        _sel_put(c, fslot, real, (real >= 0).select(fx.Int32(prow), I32(0)))
     if final.select(I32(0), I32(1)) != I32(0):   # a final list goes to isel / irow / icand only
         lslot = (i64(tok) * i64(lstride) + i64(j * k + pos)) * 8
         c["stx"](cur + lslot, fx.Vector.from_elements([(ii >= 0).select(bits, I32(0)), col], I32))
@@ -726,9 +732,7 @@ def _ma_lift(c, r, q, col):
 
 
 def _ma_put(c, r, pos, real, prow):
-    fslot = i64(r * KSEL + pos) * 4
-    c["stx"](c["isel"] + fslot, real)
-    c["stx"](c["irow"] + fslot, prow)
+    _sel_put(c, i64(r * KSEL + pos) * 4, real, prow)
 
 
 @ASTRewriter.transform

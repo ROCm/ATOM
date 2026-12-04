@@ -58,13 +58,13 @@ class StepTables:
         self.step = {
             "kmeta": z32(T * 4),
             "knsel": z32(T),
-            "ksel": z32(T * 512),
+            "ksel": z32(T * 512 * 4),   # (ll1) 16 B a slot {real, tag, prow, tag}
             "kvw": z32(T, -1),
             "rpos": torch.zeros(T, dtype=torch.int64, device=dev),
             "kmeta_d": z32(T * 4),
             "kvw_d": z32(T, -1),
             "rpos_d": torch.zeros(T, dtype=torch.int64, device=dev),
-            "ksel_d": z32(NDR * T * 512),
+            "ksel_d": z32(NDR * T * 512 * 4),
             "knsel_d": z32(T),
             "rcos": torch.zeros(T * 32, dtype=torch.float32, device=dev),
             "rsin": torch.zeros(T * 32, dtype=torch.float32, device=dev),
@@ -134,7 +134,7 @@ class StepTables:
             assert sorted(i // 6 for i in full + cand) == list(range(len(full) + len(cand))), (full, cand)
             assert len(full) + len(cand) <= M.TK.MF_SLOTS, (full, cand)
             self.isel = {i: z32((T + 1) * 512, -1) for i in self.selecting}
-            self.irow = {i: z32((T + 1) * 512) for i in self.selecting}
+            self.irow = {i: z32((T + 1) * 512 * 4) for i in self.selecting}   # (ll1) 16 B a slot
             self.ilog = torch.zeros((T + 1) * ILW, dtype=torch.float32, device=dev)
             self.ibmax = torch.zeros(
                 (T + 1) * (ILW // 8), dtype=torch.float32, device=dev
@@ -514,7 +514,7 @@ class StepTables:
         else:
             j = min(Ly - NL, NDR - 1)
             p.update(
-                ksel=self.step["ksel_d"].data_ptr() + j * T * 512 * 4,
+                ksel=self.step["ksel_d"].data_ptr() + j * T * 512 * 16,
                 knsel=self.step["knsel_d"].data_ptr(),
                 kring=0,
                 lflags=0,

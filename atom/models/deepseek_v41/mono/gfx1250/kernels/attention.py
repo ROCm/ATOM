@@ -782,8 +782,33 @@ def stage_C(c):
 
 
 # ------------------------------------------------------------------ D: attention (gathered keys), o as MXFP8
+SEL_SLOT = 16   # bytes a pick slot of a selecting layer's irow table: {real, tag, pool row, tag} (topk._sel_put); ksel's reads use the pool row at +8
+
+
 @ASTRewriter.transform
-def _kg_rows(c, t, r0, jj, sm, o, RPC, TR):
+def _selr(c, tok, key, poll):
+    """The pool row of a pick: slot (tok, key) of the SEL_SLOT-byte {real, tag, prow, tag} table, prow at +8. poll (a runtime
+    bool, or None): the layer's own selection -- the word is polled until it carries this layer's tag (bounded: POLL_TICKS;
+    the selection's CTAs publish it as data, no handoff precedes D); else a plain load (an earlier layer's selection, or the
+    draft's: complete before this layer's chain began)."""
+    ad = c["ksel"] + i64(tok * KG_TOPK + fx.min(key, I32(KG_TOPK - 1))) * SEL_SLOT + 8
+    if fx.const_expr(poll is None):
+        return hx.gload(ad, I32)
+    r = I32(0)
+    if poll:
+        t0 = hx.clock()
+        pg = hx.peek(ad)
+        while (pg[1] != c["seltag"]) & (hx.clock() - t0 < fx.Int64(hx.POLL_TICKS)):
+            hx.s_sleep(16)   # (polite poll: s_sleep(1) from 256 CTAs starved the pick stores, 0.5 s-class stalls at n ~ 500..4000)
+            pg = hx.peek(ad)
+        r = pg[0]
+    else:
+        r = hx.gload(ad, I32)
+    return r
+
+
+@ASTRewriter.transform
+def _kg_rows(c, t, r0, jj, sm, o, RPC, TR, poll=None):
     """This CTA's KC keys of each of its RPC rows -> absolute pool rows in LDS ids (attention.py _key_row: the
     n_sel selected rows first, then the window rows oldest first base + ring_off + (first + key - n_sel) % ring_slots); keys
     past kv_len = n_sel + count clamp to the last valid key's row (masked in the softmax); kv_len -> LDS kvl."""
@@ -799,7 +824,7 @@ def _kg_rows(c, t, r0, jj, sm, o, RPC, TR):
         kvl = nsel + count
         key = fx.min(jj * KC + t % KC, kvl - 1)
         picked = key < nsel
-        selr = hx.gload(c["ksel"] + i64(tok * KG_TOPK + fx.min(key, I32(KG_TOPK - 1))) * 4, I32)
+        selr = _selr(c, tok, key, None if poll is None else (poll & picked))
         win = base + c["kring_off"] + (first + key - nsel) % KG_RING
         if fx.const_expr(kv_fp4_of(c)):
             # FP4 KV: a key is a row of one of two sources, tagged (packed_rows' tagged rows): 2 r a main pool row (E2M1),
@@ -813,7 +838,7 @@ def _kg_rows(c, t, r0, jj, sm, o, RPC, TR):
 
 
 KDQ_IT = KC * 32 // THREADS   # (FP4 KV) decode: a wave a key, a lane 16 dims -- the CTA's KC keys in KDQ_IT passes
-def _kg_rows_wave(c, l, tok, jj, kg0, NIT, TR):
+def _kg_rows_wave(c, l, tok, jj, kg0, NIT, TR, poll=None):
     """(e1w) _kg_rows' pool row of key kg0 + l (lane l < NIT; other lanes a clamped copy) of row tok, computed by the
     wave that gathers it (the same loads / arithmetic as _kg_rows: the same integers), so the gather needs no CTA
     barrier behind _kg_rows' LDS ids."""
@@ -824,7 +849,7 @@ def _kg_rows_wave(c, l, tok, jj, kg0, NIT, TR):
     kvl = nsel + count
     key = fx.min(jj * KC + kg0 + fx.min(l, I32(NIT - 1)), kvl - 1)
     picked = key < nsel
-    selr = hx.gload(c["ksel"] + i64(tok * KG_TOPK + fx.min(key, I32(KG_TOPK - 1))) * 4, I32)
+    selr = _selr(c, tok, key, None if poll is None else (poll & picked))
     win = base + c["kring_off"] + (first + key - nsel) % KG_RING
     return picked.select(selr, win)
 
@@ -930,12 +955,12 @@ def stage_D(c):
         _iprefetch(12)
     # every row: ceil(TR / RPC) clusters (a draft width 5 B need not be a multiple of RPC)
     # dwait (the caller's, a wave's vector load of the layer's lflags issued here, used only at the q copies below):
-    # False on the indexer layers -- there every C CTA's q tiles are written and stored out (s_wait_storecnt 0) before
-    # its flag and before the device-wide handoff of all CTAS CTAs that precedes D (SELECT0, or INDEX_QUANT with no
-    # scorer: step.py), so the q copies need no cflag poll (a satisfied poll is a ~0.6-0.9 us round trip on D's path).
-    # Absent (the draft launch): always poll.
+    # False on the indexer layers -- there C's q tiles are polled early (the cflag wait before the picks: selown), or
+    # (INDEX_QUANT with no scorer: step.py) every C CTA's q tiles are stored out before a device-wide handoff. Absent
+    # (the draft launch): always poll.
     dw = "dwait" in c
     dwv = c["dwait"] if dw else None
+    poll = c["selown"] if "selown" in c else None   # (an indexer layer: its picks are polled as data, C's flags polled below)
     if cl < (TR + RPC - 1) // RPC:
         # (p1a) the merge's RoPE cos / sin (last 64 dims; position -> table row: two dependent loads) and sink weight: step
         # tables / weights only (no C output, no selection) -- issued before the kv-ring flag wait, rpos's round trip under the poll
@@ -952,7 +977,11 @@ def stage_D(c):
             hx.bar()
         rcv = hx.gload(c["rcos"] + (rpp * 32 + i64(rf0 + 2 * (t % 8))) * 2, BF16, 2)   # this lane's 2 pairs
         rsv = hx.gload(c["rsin"] + (rpp * 32 + i64(rf0 + 2 * (t % 8))) * 2, BF16, 2)   # this lane's 2 pairs
-        _kg_rows(c, t, r0, jj, sm, o, RPC, TR)
+        if fx.const_expr(("selown" in c) and ("cflag" in c)):   # (selown) no device handoff before D on an indexer layer: C's q tiles here (long done)
+            if poll:
+                hx.wait_flags(c["cflag"], CTAS, c["ctag"], w, l, 8)
+                hx.bar()
+        _kg_rows(c, t, r0, jj, sm, o, RPC, TR, poll)
         if fx.const_expr(kv_fp4_of(c)):   # (e1w) only the FP4 fetch reads _kg_rows' LDS ids across waves
             hx.bar()
         if fx.const_expr(kv_fp4_of(c)):   # FP4 KV: the raw key rows staged by async copies (decoded below)
@@ -971,7 +1000,7 @@ def stage_D(c):
                 tok_ = r0 + rr
                 if fx.const_expr(TR % RPC != 0):
                     tok_ = fx.min(tok_, I32(TR - 1))
-                idw = _kg_rows_wave(c, l, tok_, jj, kg0, NIT, TR)
+                idw = _kg_rows_wave(c, l, tok_, jj, kg0, NIT, TR, poll)
                 idl = [hx.lane_gather(idw, I32(j)) for j in range(NIT)]   # absolute pool rows
                 for j in range_constexpr(NIT):
                     hx.async_to_lds_b128(c["kv"] + (i64(idl[j]) * KG_ROW + i64(cc * 8)) * 2,

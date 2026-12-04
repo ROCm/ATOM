@@ -872,6 +872,8 @@ def layer_part(E, Ly, part):
                             iscale=ltab(fp, Ly, "iscale")(),
                             prewait=lambda: SC.iq_wait(lc + i64(LY.IQ_DONE), lc + i64(LY.INDEX_QUANT), hx.opaque_v(fx.thread_idx.x), iqonly, NIQC),
                             early=early, crflag=crf, crtag=crtag, codeend=fptr(fp, "cyc") + i64(CODE_END_OFF), niq=NIQC)
+                cs_._th["seltag"] = lambda: hx.epoch32(tep, Ly, 3)   # (the layer's irow tag, made where used: no value live across the chain)
+                dict.__setitem__(cs_, "seltag", None)
                 lfl3 = ltab(fp, Ly, "lflags")()
                 isrx = (lfl3 & fx.Int64(64)) != fx.Int64(0)
                 cs_ = cwith(cs_, ibmax=ltab(fp, Ly, "ibmax")(), icand=ltab(fp, Ly, "icand")(), lvl=fptr(fp, "ilvl"),
@@ -1020,7 +1022,7 @@ def layer_part(E, Ly, part):
                     else:
                         TK.select_mc(cwith(cs_, ts=None), mh + i64(Ly) * TK.MC_LAYER,
                                      mh + i64(Ly) * TK.MC_LAYER + i64(TK.MC_HIST), isrx, gsel)
-                    handoff(lc + i64(LY.SELECT0), t, False)
+                    # (no SELECT0 handoff: the picks are tagged data in irow, D polls its keys' words; selown)
 
     # ---- D (on cflag / kvflag) -> dflag;  D-idle CTAs: this layer's attention mix partials + Sinkhorn
     # (design 8 A/B, 11-12: TileRT's separate A2 merge CTAs +2.1 us; the merge stays in the hardware cluster)
@@ -1031,6 +1033,11 @@ def layer_part(E, Ly, part):
     else:   # the indexer layers (lflags bit 8): the all-CTA handoff before D -- INDEX_QUANT (no scorer) or SELECT0 (every
         # selection path above) -- follows every C CTA's stored-out q tiles, so D's q copies skip the cflag poll (dwait)
         cD = cwith(c, **v3f, **v3a)
+        cD._th["seltag"] = lambda: hx.epoch32(tep, Ly, 3)
+        dict.__setitem__(cD, "seltag", None)
+        cD._th["selown"] = lambda: (hx.gload(fp + (i64(len(FPTRS) + len(ATAB)) + i64(Ly) * len(LKEYS) + i64(LKEYS.index("lflags"))) * 8,
+                                             fx.Int64) & fx.Int64(8)) != fx.Int64(0)   # (the layer selects: its picks polled)
+        dict.__setitem__(cD, "selown", None)
         # (a vector load of the layer's lflags word: a scalar one kept live across the layer added an SGPR spill)
         cD._th["dwait"] = lambda: (hx.gload(fp + (i64(len(FPTRS) + len(ATAB)) + i64(Ly) * len(LKEYS) + i64(LKEYS.index("lflags"))) * 8,
                                             fx.Int64) & fx.Int64(8)) == fx.Int64(0)
