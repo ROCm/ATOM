@@ -457,6 +457,24 @@ def group_queries(q, src, hk):
 
 _write_group_kernel = None
 _write_group_compiled = {}
+_no_rope_tables = {}
+
+
+def _no_rope(dst, q):
+    """``(pos, cos, sin)`` for a launch without RoPE.
+
+    The kernel never loads them when ``ROPE`` is false, but the launch still
+    takes three pointers. ``pos`` is ``dst``, an integer index tensor like the
+    positions; ``cos`` and ``sin`` are empty tables in ``q``'s dtype, like a
+    real RoPE's. A branch that read them later would see empty floating-point
+    tables, not row indices read as rotation values.
+    """
+    table = _no_rope_tables.get((q.device, q.dtype))
+    if table is None:
+        table = _no_rope_tables[(q.device, q.dtype)] = torch.empty(
+            0, dtype=q.dtype, device=q.device
+        )
+    return dst, table, table
 
 
 def pool_write_group_queries(k_new, v_new, dst, k_pool, v_pool, q, src, hk, rope=None):
@@ -572,7 +590,7 @@ def pool_write_group_queries(k_new, v_new, dst, k_pool, v_pool, q, src, hk, rope
     _rows, hq, dim = q.shape
     out = torch.empty((n_q * (hq // hk), hk, dim), dtype=q.dtype, device=q.device)
     width = k_new.shape[1] * k_new.shape[2]
-    pos, cos, sin = rope if rope is not None else (dst, dst, dst)
+    pos, cos, sin = rope if rope is not None else _no_rope(dst, q)
     tensors = (k_new, v_new, dst, k_pool, v_pool, q, src, out, pos, cos, sin)
     args = (*tensors, n_kv, n_q, k_new.stride(0), v_new.stride(0), q.stride(0))
     grid = (max(n_kv, n_q), 3, 1)

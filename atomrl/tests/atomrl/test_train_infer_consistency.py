@@ -774,3 +774,118 @@ def test_add_rmsnorm_backward_sums_the_gradient_it_returns_for_both_inputs():
     ref_out = s * torch.rsqrt(s.pow(2).mean(-1, keepdim=True) + eps) * weight.float()
     ((ref_out * g_out.float()).sum() + (s * g_res.float()).sum()).backward()
     torch.testing.assert_close(a.grad.float(), ref.grad, rtol=5e-2, atol=5e-2)
+
+
+class _FakeRotary(torch.nn.Module):
+    """The attributes ``_CachedRoPE`` reads from aiter's rotary, caches in float32."""
+
+    def __init__(
+        self,
+        head_size=8,
+        rotary_dim=8,
+        max_position_embeddings=16,
+        base=10000.0,
+        is_neox_style=True,
+        dtype=torch.float32,
+    ):
+        super().__init__()
+        self.head_size = head_size
+        self.rotary_dim = rotary_dim
+        self.max_position_embeddings = max_position_embeddings
+        self.base = base
+        self.is_neox_style = is_neox_style
+        shape = (max_position_embeddings, 1, 1, rotary_dim // 2)
+        self.register_buffer("cos_cache", torch.rand(shape, dtype=dtype), False)
+        self.register_buffer("sin_cache", torch.rand(shape, dtype=dtype), False)
+
+
+def test_cached_rope_never_writes_to_the_shared_rotary_under_concurrent_dtypes():
+    """``get_rope`` shares one rotary; casting for a q dtype must not touch it."""
+    import threading
+
+    shared = _FakeRotary()
+    cos0, sin0 = shared.cos_cache.clone(), shared.sin_cache.clone()
+    layers = [qwen3_atom._CachedRoPE(shared) for _ in range(4)]
+    dtypes = [torch.bfloat16, torch.float16, torch.float32]
+    qs = {dt: torch.zeros(2, 8, dtype=dt) for dt in dtypes}
+    results = []
+
+    def work(layer, dt):
+        for _ in range(50):
+            results.append((dt, layer.on(qs[dt])))
+
+    threads = [
+        threading.Thread(target=work, args=(layer, dt))
+        for layer in layers
+        for dt in dtypes
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(results) == len(threads) * 50  # no thread died
+    assert shared.cos_cache.dtype == torch.float32
+    assert torch.equal(shared.cos_cache, cos0) and torch.equal(shared.sin_cache, sin0)
+    by_dtype = {}
+    for dt, rotary in results:
+        assert rotary.cos_cache.dtype == dt and rotary.sin_cache.dtype == dt
+        by_dtype.setdefault(dt, set()).add(id(rotary))
+    # One private copy per dtype shared by all layers; float32 is the shared object.
+    assert all(len(ids) == 1 for ids in by_dtype.values())
+    assert by_dtype[torch.float32] == {id(shared)}
+    assert torch.equal(
+        layers[0].on(qs[torch.bfloat16]).cos_cache, cos0.to(torch.bfloat16)
+    )
+
+
+def test_chunk_meta_is_built_once_per_cu_seqlens_tensor(monkeypatch):
+    """All layers of a forward share one ``cu_seqlens`` and hit; a new tensor rebuilds."""
+    packing = pytest.importorskip("atomrl.engine.training.packing")
+    qlen1 = pytest.importorskip("atomrl.engine.alignment.qlen1_kernels")
+    calls = []
+
+    def fake_meta(bounds, _bounds, total, device):
+        calls.append((tuple(bounds), total))
+        return object()
+
+    monkeypatch.setattr(qlen1, "causal_chunk_meta", fake_meta)
+    monkeypatch.setattr(packing, "_chunk_meta_cache", None)
+
+    cu = torch.tensor([0, 3, 7], dtype=torch.int32)
+    metas = [packing._chunk_meta(cu, 7) for _ in range(28)]  # 28 layers
+    assert len(calls) == 1
+    assert all(m is metas[0] for m in metas)
+
+    same_values = cu.clone()  # the next forward's tensor
+    packing._chunk_meta(same_values, 7)
+    assert len(calls) == 2
+    assert packing._chunk_meta(same_values, 7) is packing._chunk_meta(same_values, 7)
+    assert len(calls) == 2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("how", ["same_leaf", "views"])
+def test_add_rmsnorm_backward_aliased_grad_accumulation(how):
+    """One ``dx`` goes to x and residual; with a third consumer of the leaf, grads still add."""
+    torch.manual_seed(1)
+    n, dim, eps = 8, 128, 1e-6
+    dev, dt = "cuda", torch.bfloat16
+    a = torch.randn(n, dim, device=dev, dtype=dt, requires_grad=True)
+    weight = torch.rand(dim, device=dev, dtype=dt) + 0.5
+    g_out = torch.randn(n, dim, device=dev, dtype=dt)
+    g_res = torch.randn(n, dim, device=dev, dtype=dt)
+    g_extra = torch.randn(n, dim, device=dev, dtype=dt)
+
+    norm = qwen3_atom.AtomRMSNorm(weight, eps)
+    x, residual = (a, a) if how == "same_leaf" else (a.view_as(a), a.view_as(a))
+    out, res = norm(x, residual)
+    loss = (out * g_out).sum() + (res * g_res).sum() + (a * g_extra).sum()
+    loss.backward()
+
+    ref = a.detach().float().requires_grad_()
+    s = ref + ref
+    ref_out = s * torch.rsqrt(s.pow(2).mean(-1, keepdim=True) + eps) * weight.float()
+    ref_loss = (ref_out * g_out.float()).sum() + (s * g_res.float()).sum()
+    (ref_loss + (ref * g_extra.float()).sum()).backward()
+    torch.testing.assert_close(a.grad.float(), ref.grad, rtol=5e-2, atol=5e-2)
