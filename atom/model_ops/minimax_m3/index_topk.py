@@ -1871,10 +1871,21 @@ def _check_uniform_decode(
     return total_q
 
 
+# A model length of at least this many tokens (the scorer's score bound) starts
+# aiter's four-GPU scorer from SPLIT4_LONG_MIN_REQS requests instead of aiter's
+# 32 (``split4_min_reqs``). MI355X, scorer alone, cold, 142K contexts: 16
+# requests 28.9 -> 21.8 us a layer; it loses on short contexts (16 requests at
+# 16K: 7.0 -> 11.8 us), which a long-context deployment takes as the price.
+SPLIT4_LONG_TOKENS = 128 * 1024
+SPLIT4_LONG_MIN_REQS = 16
+
+
 @functools.cache
-def _split4_kwargs(score_decode) -> dict:
+def _split4_kwargs(score_decode, long_model: bool = False) -> dict:
     """``{"split4": True}`` when ``score_decode`` (aiter's NVFP4 decode scorer) takes
-    the four-GPU opt-in (ROCm/aiter#9217) and ATOM runs natively, else ``{}``.
+    the four-GPU opt-in (ROCm/aiter#9217) and ATOM runs natively, else ``{}``;
+    with ``long_model`` (a model length of ``SPLIT4_LONG_TOKENS`` or more) and an
+    aiter that takes ``split4_min_reqs``, also ``split4_min_reqs=16``.
 
     With it, aiter scores a TP4 gfx950 decode of 32..256 requests (8 rows each)
     on the four GPUs of the TP group, the same scores bit for bit; every other
@@ -1895,7 +1906,11 @@ def _split4_kwargs(score_decode) -> dict:
         params = inspect.signature(score_decode).parameters
     except (TypeError, ValueError):
         return {}
-    return {"split4": True} if "split4" in params else {}
+    if "split4" not in params:
+        return {}
+    if long_model and "split4_min_reqs" in params:
+        return {"split4": True, "split4_min_reqs": SPLIT4_LONG_MIN_REQS}
+    return {"split4": True}
 
 
 @torch.no_grad()
@@ -1933,7 +1948,14 @@ def minimax_m3_index_score_decode(
         num_kv_heads * total_q, score_max_block
     ).view(num_kv_heads, total_q, score_max_block)
     k_data, k_scale = views(index_kv_cache)
-    opt_in = _split4_kwargs(score_decode) if index_scorer.nvfp4 else {}
+    opt_in = (
+        _split4_kwargs(
+            score_decode,
+            score_max_block * SPARSE_BLOCK_SIZE >= SPLIT4_LONG_TOKENS,
+        )
+        if index_scorer.nvfp4
+        else {}
+    )
     return score_decode(
         idx_q,
         k_data,
