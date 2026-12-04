@@ -69,6 +69,7 @@ class _FakeConfig:
         self.max_num_batched_tokens = max_num_batched_tokens
         self.compilation_config = SimpleNamespace(cudagraph_mode=cudagraph_mode)
         self.enable_chunked_prefill = chunked_prefill
+        self.enable_decoder_swa_bounded_replay = False
         self.prefill_context_parallel_size = pcp
         self.decode_context_parallel_size = dcp
 
@@ -136,6 +137,25 @@ def test_mixed_refuses_only_a_lossless_draft_that_would_arm(
 def test_validator_allows_v4_dspark():
     """The one speculative combination the mixed split is wired for."""
     _FakeConfig(hf=_v4_hf(), spec=_spec())._validate_mixed_prefill_decode()
+
+
+@pytest.mark.parametrize(
+    "spec,replay,refusal",
+    [
+        (None, False, None),
+        (_spec(), False, "V4.1 speculative decoding"),
+        (None, True, "--no-decoder-swa-bounded-replay"),
+    ],
+)
+def test_v41_mixed_requires_ordinary_decode_and_full_decoder(spec, replay, refusal):
+    hf = _FakeHF()
+    hf.model_type = "deepseek_v41"
+    cfg = _FakeConfig(hf=hf, spec=spec)
+    cfg.enable_decoder_swa_bounded_replay = replay
+    with pytest.raises(ValueError, match=refusal) if refusal else nullcontext():
+        cfg._validate_mixed_prefill_decode()
+    cfg.enable_mixed_prefill_decode = False
+    cfg._validate_mixed_prefill_decode()
 
 
 def _wrap_connectors(entry, depth):
@@ -324,7 +344,8 @@ def test_context_parallel_is_allowed_when_mixed_is_disabled():
 _FAMILY_CASES = [
     # (model_type, kv_lora_rank, supported?)
     ("deepseek_v4", 512, True),  # the feature's reason to exist
-    ("deepseek_v3", 512, False),  # dense MLA; mixed is V4-only
+    ("deepseek_v41", 512, True),
+    ("deepseek_v3", 512, False),  # dense MLA
     ("kimi_linear", 512, False),  # hybrid; no prepare_mixed
     ("qwen3_next", None, False),  # GDN
     ("llama", None, False),  # MHA

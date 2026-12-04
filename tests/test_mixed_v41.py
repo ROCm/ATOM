@@ -1,0 +1,144 @@
+# SPDX-License-Identifier: MIT
+"""Native CSA2 mixed extends, including publication of two independent query layouts."""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+from aiter_stub import atom_without_aiter
+
+from atom.model_engine.sequence import BlockTable
+from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
+from atom.utils.h2d import PublicationOwner
+from tests.attentions.deepseek_v41.helpers import metadata_buffers, stage_query_layout
+
+
+@pytest.fixture
+def builder():
+    with atom_without_aiter() as load:
+        backend = load("atom.model_ops.attentions.deepseek_v41.backend")
+        cls = backend.DeepseekV41MetadataBuilder
+        b = cls.__new__(cls)
+        b.geometry = V41PoolGeometry(1, ((0, 2),), 32, 4, 512, 32)
+        b.device, b.block_size, b.max_num_batched_tokens = "cpu", 32, 16
+        b.score_workspace = b._prefill_window_staging = b.cache = b.engram = None
+        b.config = SimpleNamespace(
+            engram_layer_ids=(),
+            engram_max_ngram_size=2,
+            engram_n_heads=1,
+            engram_head_dim=2,
+        )
+        b.model_runner = SimpleNamespace(
+            forward_vars=metadata_buffers(4, 16, 4, "cpu", b.geometry),
+            config=SimpleNamespace(enable_tbo=False),
+            pool_plan=SimpleNamespace(entries={backend.STATE_SLOT_CLASS: 4}),
+        )
+        var = b.model_runner.forward_vars
+        var["positions"].publication_group = "v41_step"
+        var.update(
+            b._step_buffer_copies("mixed_", ("cu_seqlens_q", "batch_id_per_q_token"))
+        )
+        yield b
+
+
+def test_mixed_extend_preserves_two_layouts_and_commits_each_request(builder):
+    var = builder.model_runner.forward_vars
+    members = builder.h2d_group_members()["step_metadata"]
+    owner = PublicationOwner("cpu")
+    group = owner.group("step_metadata", [owner.bind(var[n], n) for n in members])
+    builder.model_runner.h2d_groups = {"step_metadata": group}
+    cache = builder.cache = builder._allocate_cache(8, 4)
+    batch = SimpleNamespace(
+        is_dummy_run=False,
+        is_final_chunk=[False, True, False],
+        replaying={},
+        req_ids=(82, 47, 16),
+        num_scheduled_tokens=np.asarray([3, 2, 1], np.int32),
+        state_slots_committed=[2, 0, 3],
+        context_lens=[35, 2, 6],
+        block_tables=[BlockTable([1, 4]), BlockTable([3]), BlockTable([6])],
+        total_seqs_num=3,
+        total_tokens_num=6,
+        total_tokens_num_decode=1,
+        total_seqs_num_decode=1,
+        is_mixed=True,
+        state_maintenance_ops=SimpleNamespace(
+            relocations=(),
+            checkpoint_stores=(),
+            checkpoint_restores=(),
+            block_copies=(),
+        ),
+    )
+    cache.cursor[:, 0] = torch.tensor([0, 111, 32, 5])
+    # The runner has already published the one local decode input row.
+    stage_query_layout(builder, [1], 1, 1)
+    owner.begin()
+    assert builder.step_needs_eager(batch)
+    metadata, positions = builder.build(batch, 4, 8, 3, is_prefill=True)
+    builder.prepare_model_inputs(torch.arange(6), metadata)
+    owner.finish()
+    assert (
+        metadata.is_mixed and metadata.step.is_prefill and not metadata.step.tentative
+    )
+    assert metadata.step.slots.tolist() == [2, 0, 3, 0]
+    assert metadata.cu_seqlens_q.tolist() == [0, 3, 5, 6, 6]
+    assert metadata.batch_id_per_q_token.tolist() == [0, 0, 0, 1, 1, 2, -1, -1]
+    assert positions.tolist() == [32, 33, 34, 0, 1, 5, 0, 0]
+    assert metadata.step.block_tables[:3, :2].tolist() == [[1, 4], [3, 0], [6, 0]]
+    assert metadata.sampled_token_indices.tolist() == [2, 4, 5]
+    assert var["cu_seqlens_q"].gpu[:2].tolist() == [0, 1]
+    assert var["batch_id_per_q_token"].gpu[:1].tolist() == [0]
+    assert cache.cursor[:, 0].tolist() == [2, 111, 35, 6]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_private_profile_state_and_release(builder, monkeypatch, fail):
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    try:
+        with builder.temporary_profile_cache(5) as seed:
+            assert builder.cache.num_pages == 5
+            seed(
+                SimpleNamespace(
+                    state_slots_committed=[3, 1],
+                    context_lens=[1024, 16],
+                    num_scheduled_tokens=np.array([3, 1], dtype=np.int32),
+                )
+            )
+            assert builder.cache.cursor[:, 0].tolist() == [0, 15, 0, 1021]
+            if fail:
+                raise RuntimeError("failed probe")
+    except RuntimeError as exc:
+        assert fail and str(exc) == "failed probe"
+    assert builder.cache is None
+
+
+@pytest.mark.parametrize("local", ["mixed", "decode", "idle"])
+def test_dp_mixed_vote_keeps_all_ranks_eager(builder, monkeypatch, local):
+    from test_forward_mode import _batch, _decide, _fake_sync
+
+    mixed = local == "mixed"
+    seqs = 2 if local != "idle" else 0
+    batch = _batch(
+        seqs=seqs, tokens=5 if mixed else seqs, prefill_tokens=4 if mixed else 0
+    )
+    batch.is_mixed = mixed
+    batch.multimodal_data = {}
+    batch.context_lens = [8] * seqs
+    if mixed:
+        batch.num_scheduled_tokens = np.array([4, 1], np.int32)
+        batch.total_seqs_num_prefill = batch.total_tokens_num_decode = 1
+    builder.score_workspace = SimpleNamespace(fits=lambda *args: True)
+    vote = builder.step_needs_eager(batch)
+    assert vote == mixed
+    _fake_sync(
+        monkeypatch,
+        peer_tokens=2 if mixed else 5,
+        peer_bs=2,
+        peer_prefill=not mixed,
+        peer_needs_eager=not mixed,
+    )
+    mode = _decide(batch, dp_size=2, dp_group=object(), step_needs_eager=vote)
+    assert mode.sync.any_rank_needs_eager
+    assert not mode.use_cudagraph and not mode.token_graph and not mode.req_graphs
+    assert mode.is_prefill == (local != "decode")
