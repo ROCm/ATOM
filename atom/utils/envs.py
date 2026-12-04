@@ -774,6 +774,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # occupancy in the block scorer, winning above ~1M batch*context tokens and
     # losing below. Unset leaves the config field alone.
     "ATOM_M3_INDEXER_CP": lambda: os.getenv("ATOM_M3_INDEXER_CP"),
+    # MiniMax-M3 sequence-parallel prefill (atom/models/minimax_m3/sp_prefill.py),
+    # in ATOM's own engine (not the vLLM / SGLang plugins) under pure TP only (no
+    # PP / DP / PCP): from ATOM_M3_SP_MIN_TOKENS tokens (each TBO micro-batch from
+    # ATOM_M3_SP_MIN_UBATCH_TOKENS) the residual stream is sharded by tokens and
+    # the two per-layer TP all-reduces become an all-to-all + reduce-scatter and
+    # gathers. Costs an unsharded o_proj (~3.1 GB per rank at TP4).
+    "ATOM_M3_SP_PREFILL": lambda: os.getenv("ATOM_M3_SP_PREFILL", "0") == "1",
+    "ATOM_M3_SP_MIN_TOKENS": lambda: int(os.getenv("ATOM_M3_SP_MIN_TOKENS", "4096")),
+    "ATOM_M3_SP_MIN_UBATCH_TOKENS": lambda: int(
+        os.getenv("ATOM_M3_SP_MIN_UBATCH_TOKENS", "8192")
+    ),
+    # SP MoE layers: gather MXFP4 codes + routing and run aiter's FlyDSL MXFP4
+    # prefill chain where it supports the layer (0: gather bf16 rows and call the
+    # layer).
+    "ATOM_M3_SP_FLYDSL_MOE": lambda: os.getenv("ATOM_M3_SP_FLYDSL_MOE", "1") == "1",
     # Fused decode for measured model/deployment/step geometries. Unsupported
     # configurations and forwards keep the production path. 0 disables it.
     "ATOM_MONO_ENABLE": lambda: os.getenv("ATOM_MONO_ENABLE", "1") == "1",
@@ -1572,18 +1587,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_TBO_TP_AR_MODE": lambda: os.getenv("ATOM_TBO_TP_AR_MODE", "overlap"),
     # --- NUMA binding ---
     # Master switch: pin each GPU worker to its GPU-local NUMA node's CPU cores
-    # and preferred memory. Default off so baseline/pinned A/B stays clean.
-    "ATOM_NUMA_BIND": lambda: os.getenv("ATOM_NUMA_BIND", "0") == "1",
-    # Auto-detect the GPU->NUMA-node mapping (amdsmi first, sysfs fallback).
-    # Default on, so `ATOM_NUMA_BIND=1` alone is zero-config.
-    "ATOM_AUTO_NUMA_BIND": lambda: os.getenv("ATOM_AUTO_NUMA_BIND", "1") == "1",
-    # Explicit per-global-rank node ids (comma separated), overriding auto, e.g.
-    # ATOM_NUMA_NODE="0,0,0,0,1,1,1,1". A single value applies to all ranks.
+    # and preferred memory (the node sysfs gives the GPU's PCI address). Default
+    # on: an unbound worker lands on either socket, and the ranks on the far
+    # one launch late every step.
+    "ATOM_NUMA_BIND": lambda: os.getenv("ATOM_NUMA_BIND", "1") == "1",
+    # Explicit node ids by the worker's local GPU index (comma separated),
+    # overriding the detected node, e.g. ATOM_NUMA_NODE="0,0,0,0,1,1,1,1". A
+    # single value applies to every GPU; an index past the list takes its last.
     "ATOM_NUMA_NODE": lambda: os.getenv("ATOM_NUMA_NODE", ""),
-    # Raise instead of warn when binding fails.
-    "ATOM_CRASH_ON_NUMA_BIND_FAILURE": lambda: (
-        os.getenv("ATOM_CRASH_ON_NUMA_BIND_FAILURE", "0") == "1"
-    ),
     # PP-boundary hidden_states/residual are TP-replicated; when on, each rank
     # sends only its 1/tp_size slice and the receiver all-gathers, cutting PP
     # link traffic by tp_size. Default on; set "0" for full-tensor sends.
@@ -1591,10 +1602,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Batches the PP head keeps in flight, middle prefill chunks included,
     # before it waits for the oldest to come back. At the default (the stage
     # count), one slow batch stalls the head while the stages ahead of it
-    # drain. Unset or 0 means pipeline_parallel_size; negative is an error.
+    # drain. Unset or 0 means pipeline_parallel_size (twice it over the IPC
+    # boundary below); negative is an error.
     "ATOM_PP_MAX_INFLIGHT": lambda: (
         _optional_int_env("ATOM_PP_MAX_INFLIGHT", min_value=0) or 0
     ),
+    # PP stage boundary over HIP IPC (`pp_ipc.py`) on a MiniMax-M3 P/D prefill
+    # producer at PP4 with one rank a stage on gfx950; 0 keeps NCCL everywhere.
+    "ATOM_PP_IPC": lambda: os.getenv("ATOM_PP_IPC", "1") == "1",
     # Engram: read the n-gram tables with a device kernel over UVA instead of
     # gathering them on the host. Each rank's shard stays in host memory,
     # page-locked (`engram.host_memory.pin_rows`), not copied to HBM; the

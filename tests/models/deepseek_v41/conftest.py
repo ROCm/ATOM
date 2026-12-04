@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Pinned model math, isolated per differential test."""
 
 import os
@@ -7,6 +9,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
+
+from atom.model_ops.deepseek_v41.fused_route import FusedRoute
 
 from .reference import load_reference
 
@@ -23,7 +28,7 @@ def reference():
 @pytest.fixture
 def linear_modules(monkeypatch):
     """ATOM's real linear module, on a fake 4-rank TP group a test resizes."""
-    pytest.importorskip("aiter")
+    require_gpu_stack("aiter", reason="ATOM's linear module is AITER-backed")
     from atom.model_ops import linear
 
     group = SimpleNamespace(rank_in_group=0, world_size=4)
@@ -45,7 +50,7 @@ def single_rank(monkeypatch):
     # Every module patched here reaches AITER, so a test that asks for this
     # fixture cannot run without it; say so as a skip rather than letting the
     # import fail during setup.
-    pytest.importorskip("aiter", reason="the patched layers are AITER-backed")
+    require_gpu_stack("aiter", reason="the patched layers are AITER-backed")
     from atom.model_ops import embed_head, layernorm, linear
     from atom.model_ops import moe as fused_moe
     from atom.models.deepseek_v41 import attention, model
@@ -107,17 +112,34 @@ def unallocated_moe(monkeypatch):
         self, layer_id, args, prefix="", alt_stream=None, *, enable_eplb=True
     ):
         nn.Module.__init__(self)
-        self.gate = nn.Module()
-        self.experts = nn.Module()
-        self.experts.custom_routing_function = None
+        self.enable_eplb = enable_eplb
         self.quant_config = args.quant_config
+        # V4's own fields, as its constructor sets them from ``args``
+        self.layer_id = layer_id
         self.prefix = prefix
-        self.alt_stream = alt_stream
+        self.dim = args.dim
         self.n_routed_experts = args.n_routed_experts
         self.n_activated_experts = args.n_activated_experts
+        self.is_hash_layer = layer_id < args.n_hash_layers
+        self.routed_scaling_factor = args.route_scale
+        self.swiglu_limit = args.swiglu_limit
+        self.alt_stream = alt_stream
+        # its gate, unallocated, with the routing bias of every layer it does
+        # not hash-route
+        self.gate = nn.Module()
+        if not self.is_hash_layer:
+            self.gate.e_score_correction_bias = nn.Parameter(
+                torch.empty(args.n_routed_experts, dtype=torch.float32),
+                requires_grad=False,
+            )
+        self.experts = nn.Module()
+        self.experts.custom_routing_function = None
         self._fuse_shared_into_routed = True
 
     monkeypatch.setattr(V4MoE, "__init__", capture_v4)
+    # the one-launch routing kernel reads the experts' FusedMoE layout, which
+    # the recorder's unallocated experts do not have: no layer routes by it
+    monkeypatch.setattr(FusedRoute, "for_layer", staticmethod(lambda *a, **k: None))
 
     hf = get_hf_config(str(FIXTURES))
     hf.engram_layer_ids = ()

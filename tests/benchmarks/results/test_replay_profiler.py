@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Exercise real subprocess/HTTP cleanup without loading an engine or GPU."""
 
 import json
@@ -32,10 +34,23 @@ ROOT = Path(__file__).resolve().parents[3]
 def test_replay_profiler_window_and_cleanup(tmp_path, mode):
     calls = []
     started = threading.Event()
+    stopped = threading.Event()
+    # Whether the stop came while the replay still ran, one per replay asking.
+    stopped_before_the_replay_ended = []
 
     class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            # The success replay's last step: it ends once the profiler window
+            # has closed, or after 5 s if nothing closes it before its end.
+            stopped_before_the_replay_ended.append(stopped.wait(5))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
         def do_POST(self):
             calls.append((self.path, time.monotonic()))
+            if self.path == "/stop_profile":
+                stopped.set()
             if mode == "shell_cancel" and self.path == "/stop_profile":
                 time.sleep(0.6)
             code = (
@@ -58,7 +73,7 @@ def test_replay_profiler_window_and_cleanup(tmp_path, mode):
     thread.start()
     replay = tmp_path / "replay.py"
     replay.write_text(
-        "import time, sys\n"
+        "import time, sys, urllib.request\n"
         "print('AIPerf System is PROFILING', flush=True)\n"
         "print('Phase warmup (warmup) started', flush=True)\n"
         "time.sleep(0.25)\n"
@@ -67,7 +82,12 @@ def test_replay_profiler_window_and_cleanup(tmp_path, mode):
             if mode == "no_phase"
             else "print('Phase profiling (profiling) started | target: 900s', flush=True)\n"
         )
-        + "time.sleep(0.8)\n"
+        + (
+            f"urllib.request.urlopen('http://127.0.0.1:{server.server_port}/', "
+            "timeout=30).read()\n"
+            if mode == "success"
+            else "time.sleep(0.8)\n"
+        )
         + f"sys.exit({17 if mode == 'client_failure' else 0})\n"
     )
     report = tmp_path / "profile.json"
@@ -129,7 +149,9 @@ def test_replay_profiler_window_and_cleanup(tmp_path, mode):
         if mode == "success":
             assert process.returncode == 0, stderr
             assert data["complete"]
-            assert 0.05 <= calls[1][1] - calls[0][1] < 0.7
+            assert calls[1][1] - calls[0][1] >= 0.05
+            # The window closed on its own `--seconds`, not at the replay's end.
+            assert stopped_before_the_replay_ended == [True]
             assert b"Phase warmup" in stdout
         elif mode == "client_failure":
             assert process.returncode == 17

@@ -24,7 +24,7 @@ support_model_arch_dict = {
 }
 ```
 
-ATOM resolves the HuggingFace `architectures` field from a model's `config.json` against this dictionary. If the architecture string matches a key, ATOM imports and instantiates the corresponding class. An architecture that is another's model under a new name (`KimiK31ForConditionalGeneration`) is listed in `ARCH_ALIASES` (`atom/config.py`) instead: `get_hf_config` loads it as that model, so every table keyed by architecture holds one entry for both.
+ATOM resolves the HuggingFace `architectures` field from a model's `config.json` against this dictionary. If the architecture string matches a key, ATOM imports and instantiates the corresponding class. An architecture that is another's model under a new name (`KimiK31ForConditionalGeneration`) is listed in `ARCH_ALIASES` (`atom/config.py`) instead: `get_hf_config` loads it as that model, so every table keyed by architecture holds one entry for both. Where the `model_type` of a multimodal checkpoint and of its text and vision sub-configs is renamed too (`qwen4_moe`), `MODEL_TYPE_ALIASES` beside it maps those.
 
 ## Supported model architectures
 
