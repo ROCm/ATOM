@@ -67,7 +67,7 @@ pub fn rank_keys(
     keys
 }
 
-fn push_hex(to: &mut String, bytes: &[u8]) {
+pub(super) fn push_hex(to: &mut String, bytes: &[u8]) {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     for byte in bytes {
         to.push(DIGITS[usize::from(byte >> 4)].into());
