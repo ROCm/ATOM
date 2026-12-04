@@ -250,6 +250,14 @@ def filter_duplicate_safetensors_files(
     return hf_weights_files
 
 
+def zeroed_like(param: nn.Parameter, device) -> torch.Tensor:
+    """Memory of ``param``'s shape and dtype on ``device`` with every byte
+    zero, the padding bytes of a packed dtype among them."""
+    buf = torch.empty(tuple(param.shape), dtype=param.dtype, device=device)
+    buf.view(torch.uint8).zero_()
+    return buf
+
+
 def swap_param(old, new: nn.Parameter, attrs: dict) -> bool:
     """Move ``new``'s data into ``old``, keeping the Parameter object other
     references hold, with attributes ``attrs``. False: it cannot be swapped

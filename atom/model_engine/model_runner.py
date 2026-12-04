@@ -113,7 +113,7 @@ from atom.model_loader.weight_cache.client import (
     load_drafter_from_cache,
     load_from_cache,
 )
-from atom.model_loader.weight_cache.export import run_post_load_hooks
+from atom.model_loader.weight_cache.export import has_post_load, run_post_load_hooks
 from atom.model_loader.weight_utils import params_on_meta
 from atom.model_ops.attentions.pool_layout.entry_arena import plan_regions
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
@@ -130,6 +130,8 @@ from atom.model_ops.decode_input_ids import (
 )
 from atom.model_ops.eplb import (
     initialize_eplb_runtime,
+    reset_eplb_placement,
+    restore_eplb_placement,
     with_eplb_forward_monitor,
 )
 from atom.model_ops.indexer.schedule import skips_index_topk
@@ -1189,11 +1191,10 @@ class ModelRunner:
         Override point: subclasses (e.g. the rapidserve decode process) may
         construct on the meta device and import weights via IPC instead.
         """
-        if envs.ATOM_PRELOAD == "server":
-            # A weight cache daemon's weights, if it can give them.
-            model = load_from_cache(config, model_class, device, rank=self.rank)
-            if model is not None:
-                return model
+        # A weight cache daemon's weights, if it can give them.
+        model = load_from_cache(config, model_class, device, rank=self.rank)
+        if model is not None:
+            return model
         model = build_model(config, model_class, device)
         load_start = time.perf_counter()
         loaded = load_weights(model, config)
@@ -1213,12 +1214,11 @@ class ModelRunner:
     def _build_and_load_drafter(self) -> Drafter:
         """Construct the drafter and load its weights, sharing with the loaded
         model what the draft does not hold itself."""
-        if envs.ATOM_PRELOAD == "server":
-            drafter = load_drafter_from_cache(
-                self.config, self.device, self, self.model, rank=self.rank
-            )
-            if drafter is not None:
-                return drafter
+        drafter = load_drafter_from_cache(
+            self.config, self.device, self, self.model, rank=self.rank
+        )
+        if drafter is not None:
+            return drafter
         drafter = construct_drafter(self.config, self.device, self)
         logger.info("Loading drafter model...")
         load_start = time.perf_counter()
@@ -3786,6 +3786,47 @@ class ModelRunner:
 
     def release_constraints(self, request_ids):
         release_token_constraints(self, request_ids)
+
+    def await_forwards(self) -> None:
+        """Return once everything this rank sent to its device has run: a
+        weight cache daemon's `stop` waits for it."""
+        torch.cuda.synchronize(self.device)
+
+    def other_weights_refusal(self) -> str | None:
+        """Why this rank could not go on once the weights it maps hold other
+        values (None: it could), the same on every rank of the launch: a
+        write in place leaves what is kept of the checkpoint or made of the
+        weights elsewhere (mono kernels' copies, an attention backend's own
+        tables, what a post-load hook made). Not asked of a drafter: the
+        daemon writes no other values for a launch that has one."""
+        if envs.ATOM_MONO_ENABLE:
+            return (
+                "mono kernels may serve, and keep copies of the weights "
+                "(ATOM_MONO_ENABLE=0 serves without them)"
+            )
+        if self.attn_metadata_builder.keeps_checkpoint_state:
+            return (
+                "its attention backend keeps tables it read from the "
+                "checkpoint: a load leaves them"
+            )
+        if any(has_post_load(mod) for mod in self.model.modules()):
+            return (
+                "a module keeps what its post_load hook made of the weights: "
+                "a load leaves it"
+            )
+        return None
+
+    def weights_changed(self) -> None:
+        """A weight cache daemon wrote other values into the weights, the
+        experts where a load leaves them: EPLB, if on, starts again from that
+        placement (collective on the EP group)."""
+        reset_eplb_placement()
+
+    def undo_weight_changes(self) -> list[str]:
+        """A weight cache daemon's `restore`: undo what this rank's components
+        did to the weights since their load (collective on the EP group).
+        Returns what was undone."""
+        return restore_eplb_placement()
 
     def prepare_structured_output(
         self,
