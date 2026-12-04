@@ -55,7 +55,7 @@ from atom.models.kimi_k3.mono.kernels.stages import mla_prep_qkv as pq
 from atom.mono.device.ops import kernel_symbol, load_ptr64
 from atom.mono.device.sync import Mailbox, preg, sreg
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
-from atom.mono.plan.layout import pair_layout
+from atom.mono.plan.layout import PeerLayout, Writers, pair_layout
 
 FP8 = torch.float8_e4m3fn
 NB = 4  # layer M's seam blocks (prep_nblocks): 5 sources with the prefix
@@ -67,6 +67,12 @@ SLOTS = 64  # KV-cache rows: 16 blocks of 4 (a paged cache, block size > 1)
 BLOCK = 4
 XQ_BUDGET = 64 * 1024
 LAYER = 1  # the launch's tag: LAYER + 1
+# the harness holds FING in a buffer of its own, from its start (``_fing``),
+# so the region's address is offset 0 with this rank its only writer: a
+# one-region peer layout gives exactly that (``offset`` 0, ``ranks`` 1), as
+# the pre-#4032 ``preg(base, 0, "fing")`` did before ``preg`` took a layout.
+_FING_LAYOUT = PeerLayout([("fing", 1, Writers.SELF)], {Writers.SELF: 1})
+
 # the harness kernel's pointer table (one i64 each), its Int32 arguments apart
 PTRS = (
     "fing",
@@ -147,7 +153,7 @@ def _build(s: int, build: str, neox: bool = True):
             "red": lds.red.ptr,
             "vals": lds.vals.ptr,
             "delta_lds": lds.dl.ptr,
-            "peer": {"fing_own": preg(ptr["fing"], 0, "fing")},
+            "peer": {"fing_own": preg(ptr["fing"], _FING_LAYOUT, "fing")},
             "prep_xl": lds.xq.ptr,
             "prep_slabs": slabs,
             "qa_eps": EPS,
