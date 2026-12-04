@@ -20,7 +20,6 @@ row rollout computed. WGrad is BF16.
 from __future__ import annotations
 
 import os
-import weakref
 from pathlib import Path
 
 import torch
@@ -28,25 +27,11 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-_GEN = [0]
-_HOOK = [None]
-_OWNERS = weakref.WeakSet()
+from atomrl.lumen.ops.gemm.weight_generation import WeightGeneration
 
-
-def bump_generation(*_args, **_kwargs) -> None:
-    """Invalidate every cached FP8 weight and free it (each holds a full,
-    unsharded copy of its weight), so rollout never runs next to the cache."""
-    _GEN[0] += 1
-    for owner in list(_OWNERS):
-        owner.__dict__.pop("_lumen_fp8_dense_w", None)
-    _OWNERS.clear()
-
-
-def _ensure_hook() -> None:
-    if _HOOK[0] is None:
-        from torch.optim.optimizer import register_optimizer_step_post_hook
-
-        _HOOK[0] = register_optimizer_step_post_hook(bump_generation)
+_WEIGHTS = WeightGeneration("_lumen_fp8_dense_w")
+# Invalidate every cached FP8 weight and free it after an optimizer step.
+bump_generation = _WEIGHTS.bump
 
 
 def _fp8():
@@ -145,12 +130,13 @@ def _quant_weights(weights):
 
 
 def _weight_entry(owner, weights):
+    generation = _WEIGHTS.value
     entry = owner.__dict__.get("_lumen_fp8_dense_w")
-    if entry is None or entry[0] != _GEN[0]:
+    if entry is None or entry[0] != generation:
         with torch.no_grad():
-            entry = (_GEN[0], *_quant_weights([w.detach() for w in weights]))
+            entry = (generation, *_quant_weights([w.detach() for w in weights]))
         owner.__dict__["_lumen_fp8_dense_w"] = entry
-        _OWNERS.add(owner)
+        _WEIGHTS.track(owner)
     return entry
 
 
@@ -236,6 +222,11 @@ class _FP8DenseFn(torch.autograd.Function):
         x_q, x_s = _act_quant(x2)
         y = _gemm(x_q, x_s, q, s)
         ctx.save_for_backward(x2)
+        # t and t_s are neither inputs nor outputs of this Function; they are
+        # copies made by _quant_weights, not views of the weights or of FSDP's
+        # unsharded buffers. Holding them on ctx keeps them alive until this
+        # node's backward has run, even after bump_generation drops the cache
+        # entry; save_for_backward is for inputs and outputs.
         ctx.t = (t, t_s)
         ctx.sizes = tuple(w.shape[0] for w in weights)
         ctx.x_shape = x.shape
@@ -261,5 +252,5 @@ class _FP8DenseFn(torch.autograd.Function):
 
 def fp8_dense(x, owner, *weights):
     """``x @ cat(weights).T`` in blockwise FP8; ``owner`` holds the weight cache."""
-    _ensure_hook()
+    _WEIGHTS.ensure_hook()
     return _FP8DenseFn.apply(x, owner, *weights)

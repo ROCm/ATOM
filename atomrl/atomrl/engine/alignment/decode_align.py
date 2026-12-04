@@ -37,18 +37,32 @@ from atomrl.lumen.ops import aligned_bf16
 
 logger = logging.getLogger("atomrl.alignment.decode")
 
+# Concurrency model: each global below is read and written by one thread only,
+# so there is no lock. ATOM calls Scheduler.schedule/postprocess/preempt from
+# the engine core's one scheduling loop (its other threads only move socket
+# messages) and ModelRunner.prepare_inputs/run_model from each worker's one
+# forward loop. Scheduler and workers are separate processes: they share no
+# objects, and the scheduler hands retirements to the workers inside the
+# pickled batch. A caller that runs these hooks from several threads must add
+# its own lock.
+
 # One engine step, published from ModelRunner.prepare_inputs. Layers share it.
 # req_ids, new token counts, context length after this step, row offset of
 # each sequence in k_out. None while no real batch is active.
 _step = None
-# Requests whose KV was freed, as the worker knows them: it adds the ids the
-# scheduler stamped on its batches and drops its own copy once a layer has read it.
+# Requests whose KV was freed, as the worker knows them: the ids the scheduler
+# stamped on the batch. _plan_step frees their slots and empties the set in the
+# same prepare_inputs call, so an id is never applied to a later step.
 _retired: set[int] = set()
-_retired_seen = False
-# Scheduler process: request id -> batches that still carry it. The scheduler
-# does not hear back from the workers, so each id is stamped on this many
-# batches and then forgotten.
+# Scheduler process: request id -> batches that still carry it, oldest first.
+# The scheduler does not hear back from the workers, so each id rides on this
+# many batches and is then forgotten. One batch that reaches a worker is enough;
+# a batch may never reach one (an idle tick), hence the margin.
 _RETIRE_STAMPS = 256
+# Most ids the scheduler keeps, and pickles on every batch. Past it the oldest
+# is dropped, after riding _RETIRE_MAX / (retirements per batch) batches. Below
+# _RETIRE_MAX / _RETIRE_STAMPS = 16 retirements per batch it is never reached.
+_RETIRE_MAX = 4096
 _sched_retired: dict[int, int] = {}
 _capacity = 8192
 
@@ -73,10 +87,9 @@ def reset_state() -> None:
     K/V pools hang off the attention modules and go with them. Never call it
     while a CUDA graph captured against ``_static`` can still replay.
     """
-    global _step, _retired_seen, _capacity, _num_slots, _plan, _prefill_plan, _static
+    global _step, _capacity, _num_slots, _plan, _prefill_plan, _static
     _step = None
     _retired.clear()
-    _retired_seen = False
     _sched_retired.clear()
     _capacity = 8192
     _slot_of.clear()
@@ -188,6 +201,8 @@ def _patch_qwen3_moe(module) -> None:
 
 def _patch_score_rows(module) -> None:
     orig = module._score_rows
+    # Idempotent: the replacement below carries this marker, so a second call
+    # finds it on ``module._score_rows`` and returns without patching again.
     if getattr(orig, "_atomrl_log_softmax", False):
         return
 
@@ -257,7 +272,11 @@ def _plan_step():
     """Assign pool slots and build this step's write and attention indices."""
     global _plan, _num_slots
     _plan = None
-    for req in _retired:
+    # Apply each retirement once, here. A request that was preempted and runs
+    # again gets a new slot below, so a stale id must not outlive this call.
+    retired = tuple(_retired)
+    _retired.clear()
+    for req in retired:
         _paged_write_skipped.discard(req)
         slot = _slot_of.pop(req, None)
         _slot_len.pop(req, None)
@@ -606,6 +625,9 @@ def _static_lists(row_starts, row_lens, order, rows, width, scratch, split, rep)
             gather.append(i)
             k_start.append(row_starts[i] + p)
             k_len.append(min(split, row_lens[i] - p))
+        if parts == 0:
+            # No partial to merge: the merge would divide by a zero weight sum.
+            raise RuntimeError(f"batched decode: row {i} has no keys to attend")
         if parts > width:
             raise RuntimeError(
                 f"batched decode: row of {row_lens[i]} keys needs {parts} > {width} blocks"
@@ -800,7 +822,9 @@ def _split_plan(device, rep, pool_rows):
 def _pool_attention(module, q):
     qa = qlen1_kernels
     pool = module.__dict__.get("_atomrl_pool")
-    if pool is None or pool[0].shape[0] < (max(_plan["slots"]) + 1) * _plan["cap"]:
+    slots = _plan["slots"]
+    # An empty plan has no sequence whose K/V could have reached the pool.
+    if not slots or pool is None or pool[0].shape[0] < (max(slots) + 1) * _plan["cap"]:
         raise RuntimeError(
             "batched decode: attention before this step's K/V reached the pool"
         )
@@ -859,19 +883,21 @@ def _patch_runner_kv_plan(module):
         return orig_prepare(self, batch, *args, **kwargs)
 
     def run_model(self, *args, **kwargs):
-        global _retired_seen
-        _retired_seen = False
         try:
             return orig_run(self, *args, **kwargs)
         finally:
             _finish_step()
-            # Clear only after a layer has copied the ids. A dummy forward that
-            # never reaches attention must leave them for the next real one.
-            if _retired_seen:
-                _retired.clear()
 
     runner.prepare_inputs = prepare_inputs
     runner.run_model = run_model
+
+
+def _stamp_retired(req_id: int) -> None:
+    """Name ``req_id`` on the next ``_RETIRE_STAMPS`` batches; keep at most ``_RETIRE_MAX`` ids."""
+    _sched_retired.pop(req_id, None)  # a re-retired id goes to the newest end
+    _sched_retired[req_id] = _RETIRE_STAMPS
+    while len(_sched_retired) > _RETIRE_MAX:
+        del _sched_retired[next(iter(_sched_retired))]
 
 
 def _patch_scheduler(module) -> None:
@@ -884,13 +910,13 @@ def _patch_scheduler(module) -> None:
     def postprocess(self, seqs, fwd_output, *args, **kwargs):
         finished = orig_post(self, seqs, fwd_output, *args, **kwargs)
         for seq in finished or ():
-            _sched_retired[int(seq.id)] = _RETIRE_STAMPS
+            _stamp_retired(int(seq.id))
         return finished
 
     def preempt(self, seq, *args, **kwargs):
         ok = orig_preempt(self, seq, *args, **kwargs)
         if ok:
-            _sched_retired[int(seq.id)] = _RETIRE_STAMPS
+            _stamp_retired(int(seq.id))
         return ok
 
     def schedule(self, *args, **kwargs):
@@ -1007,7 +1033,6 @@ def patch_attention(module):
     orig_rope = impl.rope_cache
 
     def rope_cache(self, q, k, v, qkv, position, fwd_ctx):
-        global _retired_seen
         prefill = bool(getattr(getattr(fwd_ctx, "context", None), "is_prefill", False))
         static = not prefill and _static_decode(self, fwd_ctx, q.shape[0])
         result = (
@@ -1022,7 +1047,6 @@ def patch_attention(module):
             # arithmetic from the aiter rotary_emb the trainer runs.
             self.use_triton_attn = False
             result = orig_rope(self, q, k, v, qkv, position, fwd_ctx)
-        _retired_seen = True
         if static:
             _q_out, k_out, v_out, *_ = result
             self._atomrl_static_kv = (k_out, v_out)

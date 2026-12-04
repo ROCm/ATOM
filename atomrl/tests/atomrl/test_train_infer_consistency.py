@@ -292,7 +292,6 @@ def test_reset_state_clears_a_previous_engines_singletons(monkeypatch):
         ("_prefill_plan", ("key", "plan")),
         ("_num_slots", 3),
         ("_capacity", 4096),
-        ("_retired_seen", True),
     ):
         monkeypatch.setattr(decode_align, name, value)
     decode_align._slot_of[7] = 0
@@ -311,7 +310,6 @@ def test_reset_state_clears_a_previous_engines_singletons(monkeypatch):
     assert decode_align._prefill_plan is None
     assert decode_align._num_slots == 0
     assert decode_align._capacity == 8192
-    assert decode_align._retired_seen is False
     assert not (
         decode_align._slot_of
         or decode_align._slot_len
@@ -580,3 +578,199 @@ def test_to_device_keeps_its_pinned_buffer_until_the_copy_has_run():
         expected = torch.arange(trial * n, (trial + 1) * n, dtype=torch.int32)
         assert torch.equal(view.cpu(), expected), f"trial {trial}"
         del reused
+
+
+def _prepare(runner, req_ids, ends, retired=()):
+    """What ``ModelRunner.prepare_inputs`` does for one decode batch."""
+    batch = types.SimpleNamespace(
+        req_ids=list(req_ids),
+        total_seqs_num=len(req_ids),
+        num_scheduled_tokens=[1] * len(req_ids),
+        context_lens=list(ends),
+        is_dummy_run=False,
+    )
+    if retired:
+        batch.atomrl_retired = tuple(retired)
+    decode_align._publish_step(runner, batch)
+    decode_align._plan_step()
+
+
+def test_retired_ids_are_applied_by_the_step_that_receives_them_and_no_later():
+    """A preempted request that runs again must keep the slot it gets back.
+
+    The ids ride on the batch that re-schedules it. If they outlived that step
+    (no forward ran to clear them), the next step would free the new slot.
+    """
+    decode_align.reset_state()
+    runner = types.SimpleNamespace(config=types.SimpleNamespace(max_model_len=64))
+    try:
+        _prepare(runner, [5, 6], [4, 4])
+        slot6 = decode_align._slot_of[6]
+        _prepare(runner, [5, 6], [5, 5], retired=[5])
+        assert decode_align._retired == set()
+        decode_align._slot_len[5] = 5  # what the step's forward would have stored
+        slot5 = decode_align._slot_of[5]
+        _prepare(runner, [5, 6], [6, 6])  # a step that carries no retirement
+        assert decode_align._slot_of[5] == slot5
+        assert decode_align._slot_len[5] == 5
+        assert decode_align._slot_of[6] == slot6
+    finally:
+        decode_align.reset_state()
+
+
+def test_retired_request_frees_its_slot_for_the_next_request():
+    decode_align.reset_state()
+    runner = types.SimpleNamespace(config=types.SimpleNamespace(max_model_len=64))
+    try:
+        _prepare(runner, [1], [3])
+        freed = decode_align._slot_of[1]
+        _prepare(runner, [2], [3], retired=[1])
+        assert 1 not in decode_align._slot_of
+        assert decode_align._slot_of[2] == freed
+    finally:
+        decode_align.reset_state()
+
+
+def test_scheduler_retired_ids_stay_within_the_cap(monkeypatch):
+    monkeypatch.setattr(decode_align, "_sched_retired", {})
+    monkeypatch.setattr(decode_align, "_RETIRE_MAX", 3)
+    monkeypatch.setattr(decode_align, "_RETIRE_STAMPS", 5)
+    for req in (1, 2, 3, 4, 5):
+        decode_align._stamp_retired(req)
+    assert list(decode_align._sched_retired) == [3, 4, 5]  # the oldest went first
+    decode_align._stamp_retired(3)  # retired again: newest, with fresh stamps
+    assert list(decode_align._sched_retired) == [4, 5, 3]
+    assert decode_align._sched_retired[3] == 5
+
+
+def test_split_plan_and_static_lists_refuse_a_row_without_keys():
+    """The merge divides by the partials' weight sum: no key, no partial, NaN."""
+    qlen1 = pytest.importorskip("atomrl.engine.alignment.qlen1_kernels")
+    with pytest.raises(ValueError, match="at least one key"):
+        qlen1.decode_split_plan(
+            [0, 1], [0, 0], [0, qlen1.SPLIT_KEYS + 1], 8192, 4, "cpu"
+        )
+    with pytest.raises(RuntimeError, match="row 0 has no keys"):
+        decode_align._static_lists([0], [0], [0], 2, 2, 100, 1024, 4)
+
+
+def test_pool_attention_names_the_missing_pool_for_an_empty_plan(monkeypatch):
+    monkeypatch.setattr(decode_align, "_plan", {"slots": [], "cap": 16})
+    module = types.SimpleNamespace(
+        _atomrl_pool=(torch.zeros(4, 1, 1), torch.zeros(4, 1, 1))
+    )
+    with pytest.raises(RuntimeError, match="before this step's K/V"):
+        decode_align._pool_attention(module, None)
+
+
+def test_after_import_finder_stays_on_meta_path_while_it_asks_pathfinder(
+    tmp_path, monkeypatch, clean_finders
+):
+    """Another thread iterating ``sys.meta_path`` must never see the finder missing."""
+    import importlib.machinery
+
+    (tmp_path / "atomrl_hook_guard_mod.py").write_text("VALUE = 1\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    name = "atomrl_hook_guard_mod"
+    decode_align.after_import(name, lambda module: None)
+    finder = sys.meta_path[0]
+    during = []
+    real = importlib.machinery.PathFinder.find_spec
+
+    def spy(fullname, path=None, target=None):
+        if fullname == name:
+            during.append(finder in sys.meta_path)
+        return real(fullname, path, target)
+
+    monkeypatch.setattr(importlib.machinery.PathFinder, "find_spec", staticmethod(spy))
+    try:
+        importlib.import_module(name)
+    finally:
+        sys.modules.pop(name, None)
+    assert during == [True]
+
+
+def test_weight_generation_bump_drops_entries_and_forgets_owners():
+    from atomrl.lumen.ops.gemm.weight_generation import WeightGeneration
+
+    gen = WeightGeneration("_probe")
+    owner = torch.nn.Linear(1, 1)
+    owner.__dict__["_probe"] = (gen.value, "weights")
+    gen.track(owner)
+    gen.bump()
+    assert gen.value == 1
+    assert "_probe" not in owner.__dict__
+    assert len(gen.owners) == 0
+
+
+def test_weight_generation_tracking_waits_for_a_bump_in_progress():
+    """A recompute on the autograd thread may track while the main thread bumps.
+
+    The owner set is paused mid-iteration and another thread tracks a module.
+    Without the lock the add lands inside the iteration and the set changes
+    size under it; with it the add waits until the bump has finished.
+    """
+    import threading
+    import weakref
+
+    from atomrl.lumen.ops.gemm.weight_generation import WeightGeneration
+
+    gen = WeightGeneration("_probe")
+    first, second, late = (torch.nn.Linear(1, 1) for _ in range(3))
+    gen.track(first)
+    gen.track(second)
+    tracked = threading.Event()
+
+    def late_track():
+        gen.track(late)
+        tracked.set()
+
+    class PausingOwners(weakref.WeakSet):
+        def __iter__(self):
+            items = super().__iter__()
+            yield next(items)
+            thread = threading.Thread(target=late_track)
+            thread.start()
+            thread.join(0.3)  # a locked bump keeps the thread waiting here
+            yield from items
+
+    gen.owners = PausingOwners(gen.owners)
+    gen.bump()
+    assert tracked.wait(5)
+    assert list(gen.owners) == [late]
+    assert gen.value == 1
+
+
+def test_both_fp8_weight_caches_use_the_shared_generation_counter():
+    from atomrl.lumen.ops.gemm.weight_generation import WeightGeneration
+
+    fp8 = pytest.importorskip("atomrl.lumen.ops.gemm.fp8_dense")
+    experts = pytest.importorskip("atomrl.moe.batch_invariant_fp8_experts")
+    assert isinstance(fp8._WEIGHTS, WeightGeneration)
+    assert isinstance(experts._WEIGHTS, WeightGeneration)
+    assert fp8._WEIGHTS is not experts._WEIGHTS
+    before = fp8._WEIGHTS.value
+    fp8.bump_generation()
+    assert fp8._WEIGHTS.value == before + 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_add_rmsnorm_backward_sums_the_gradient_it_returns_for_both_inputs():
+    """x and residual get the one ``dx`` tensor; autograd must add it twice, not alias it."""
+    torch.manual_seed(0)
+    n, dim, eps = 8, 128, 1e-6
+    dev, dt = "cuda", torch.bfloat16
+    a = torch.randn(n, dim, device=dev, dtype=dt, requires_grad=True)
+    weight = torch.rand(dim, device=dev, dtype=dt) + 0.5
+    g_out = torch.randn(n, dim, device=dev, dtype=dt)
+    g_res = torch.randn(n, dim, device=dev, dtype=dt)
+
+    norm = qwen3_atom.AtomRMSNorm(weight, eps)
+    out, res = norm(a * 1.0, a * 1.0)  # both inputs come from ``a``
+    ((out * g_out).sum() + (res * g_res).sum()).backward()
+
+    ref = a.detach().float().requires_grad_()
+    s = ref + ref
+    ref_out = s * torch.rsqrt(s.pow(2).mean(-1, keepdim=True) + eps) * weight.float()
+    ((ref_out * g_out.float()).sum() + (s * g_res.float()).sum()).backward()
+    torch.testing.assert_close(a.grad.float(), ref.grad, rtol=5e-2, atol=5e-2)
