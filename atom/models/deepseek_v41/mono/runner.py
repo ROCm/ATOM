@@ -77,6 +77,7 @@ from atom.models.deepseek_v41.mono.kernels.peer_layout import (
     plain_layout,
 )
 from atom.models.deepseek_v41.mono.step_meta import KMETA, write_step_meta
+from atom.models.deepseek_v41.mono.weight_refresh import draft_of
 from atom.models.deepseek_v41.mono.weights import bind_model, refuse_unsorted_experts
 from atom.mono.plan.execution import BLOCKS
 from atom.mono.plan.layout import NUMA_PAGE
@@ -127,15 +128,6 @@ def optional_launcher(launchers: StepLaunchers, key):
     return None if key is None else launchers[key]
 
 
-def _draft_of(drafter):
-    """The draft model under a proposer (None: no drafter), unwrapped from the
-    mono draft's routing wrapper (``MonoDraftModel.model``)."""
-    if drafter is None:
-        return None
-    draft = drafter.model
-    return getattr(draft, "model", draft)
-
-
 def f32_bits(x: float) -> int:
     """``x`` rounded to fp32, as the int32 of its bits (a kernel's Int32 arg)."""
     return struct.unpack("<i", struct.pack("<f", x))[0]
@@ -177,9 +169,15 @@ class V41MonoDecodeRunner:
     # buffer of the runner's own
     outputs = None
 
+    # the deployment's derived weights and audits (``weight_refresh``); None:
+    # no weight-update audit
+    derived = None
+    # this runner's name in the audit
+    audit_path = "V4.1 mono layer kernel"
+
     def __init__(
         self, model, drafter, plan: build_plan.StepPlan, outputs, verify_inputs,
-        draft_context: bool = True,
+        draft_context: bool = True, derived=None,
     ) -> None:  # fmt: skip
         # the deployment's plan (``target_plan``); the forward's output buffer;
         # the step's staged (temperatures, top-p, input ids) the mono LM head
@@ -190,6 +188,7 @@ class V41MonoDecodeRunner:
         self.plan = plan
         self.outputs, self.verify_inputs = outputs, verify_inputs
         self.draft_context = draft_context
+        self.derived = derived
         self._bind_agreed(lambda: self._bind(model, drafter))
         if self._eplb_follow is not None:
             # every rank serves: a refused bind leaves no listener behind
@@ -264,6 +263,52 @@ class V41MonoDecodeRunner:
             debug=self.debug,
         )
         self.kernels = StepKernels(self.plan.kernels, group, "V4.1 mono", COMPILED_CODE)
+        self._audit_agreed(group)
+
+    def _audit_agreed(self, group) -> None:
+        """The weight-update audit of what this runner bound (``derived``:
+        every weight pointer a launch is handed, ``weight_pointers``, in a
+        parameter's storage or a registered derived buffer), agreed over the
+        group: under a runner that takes weight updates a pointer that is
+        neither refuses the runner on every rank."""
+        if self.derived is None:
+            return
+        refused = None
+        try:
+            self._audit()
+        except Exception as why:  # noqa: BLE001 - any error is this rank's refusal
+            # a rank that raised alone would leave the others in the agreement
+            refused = (
+                why
+                if isinstance(why, MonoUnsupported)
+                else MonoUnsupported(f"weight-update audit failed: {why!r}")
+            )
+        if not group_agree(refused is None, group):
+            raise refused or MonoUnsupported(
+                "another TP rank's weight-update audit refused mono"
+            )
+
+    def _audit(self) -> None:
+        self.derived.audit(self.audit_path, self.weight_pointers())
+
+    def weight_pointers(self) -> dict[str, torch.Tensor]:
+        """Every weight a launch of this runner is handed, by name (the
+        weight-update audit's): the layers' parameters, and the bound
+        launches' weights beside them. Every other pointer a launch takes is
+        scratch, an activation, a mailbox, the KV cache or a RoPE table."""
+        out = {}
+        for lw in self.layers:
+            out.update({f"layer {lw.layer_id} {n}": t for n, t in lw.tensors.items()})
+        if self.compressor is not None:
+            out.update(self.compressor.weight_pointers())
+        if self.lm_head is not None:
+            out["lm head weight"] = self.lm_head.weight
+            out["lm head norm"] = self.lm_head.norm[0]
+        if self.engram is not None:
+            out.update(self.engram.weight_pointers())
+        if self.draft_ctx is not None:
+            out.update(self.draft_ctx.weight_pointers())
+        return out
 
     def _place_index_outputs(self, plain: dict) -> None:
         """Each selecting layer's pool rows (the attention's keys), the
@@ -361,7 +406,7 @@ class V41MonoDecodeRunner:
             self.engram = MonoEngram.bind(model, self.tp, rows, dev)
             if self.draft_context:
                 self.draft_ctx = MonoDraftContext.bind(
-                    _draft_of(drafter), self.tp, rows, dev
+                    draft_of(drafter), self.tp, rows, dev
                 )
         self._keep_planned_launches()
         self._allocate(model.config)
