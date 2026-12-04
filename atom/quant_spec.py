@@ -836,9 +836,7 @@ class GenericParser(QuantConfigParser):
         layer_pattern_specs: list[tuple[str, LayerQuantConfig]] = []
         moe_quant_algo = str(hf_quant_config.get("moe_quant_algo", "")).upper()
         if moe_quant_algo == "NVFP4":
-            moe_quant_format = str(
-                hf_quant_config.get("moe_quant_format", "")
-            ).lower()
+            moe_quant_format = str(hf_quant_config.get("moe_quant_format", "")).lower()
             if moe_quant_format != "nvfp4-pack-quantized":
                 raise ValueError(
                     "Generic MXFP8/NVFP4 checkpoints require "

@@ -1162,9 +1162,7 @@ def test_minimax_m3_nvfp4_global_scales_map_to_second_stage_parameters():
     prefixes = sorted(mapping, key=lambda entry: len(entry[1]), reverse=True)
 
     def match(checkpoint_name):
-        return next(
-            entry for entry in prefixes if entry[1] in checkpoint_name
-        )
+        return next(entry for entry in prefixes if entry[1] in checkpoint_name)
 
     assert match("experts.0.w1.weight_global_scale") == (
         "experts.w13_weight_scale_2",
