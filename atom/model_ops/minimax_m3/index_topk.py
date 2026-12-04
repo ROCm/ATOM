@@ -912,10 +912,13 @@ _GFX1250_AITER_MIN_WIDTH = 512
 # in an eager prefill: gfx1250 prefill, and gfx950 prefill with emission.
 #
 # Selector rows count every index head of the rank (tokens * heads), so one
-# rule serves every TP size. It also holds for #4100's 4-head (TP1)
-# measurements: at 8192 tokens (32768 selector rows) aiter + its emit won from
-# 160 blocks and lost below ~136. Here the crossover is 4.19M / 32768 = 128
-# blocks, and from 160 every cell is aiter's. Its ragged multi-request steps
+# rule serves every TP size. Against #4100's 4-head (TP1) measurements: at
+# 8192 tokens (32768 selector rows) aiter + its emit won from 160 blocks, and
+# #4100 estimated it loses below ~136. This rule's crossover there is
+# 4.19M / 32768 = 128 blocks, so widths 129-135 (unmeasured, between the two)
+# move to aiter against that estimate -- a few us of one selector call per
+# indexed layer, on steps of about 16.5K-17.3K context tokens. From 160 every
+# measured cell is aiter's, and #4100's ragged multi-request steps
 # (180-399 blocks) sit above the work gate too.
 _AITER_MIN_CELLS_PER_CU = 1 << 14
 
