@@ -658,8 +658,7 @@ impl PDRouter {
                 }
             }
             Ok(res) => {
-                let status = StatusCode::from_u16(res.status().as_u16())
-                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                let status = res.status();
                 error::create_error(
                     status,
                     "server_error",
@@ -2139,7 +2138,9 @@ impl PDRouter {
             Ok(((), res)) => res,
             Err(ChunkedError::Response(response)) => return response,
             Err(ChunkedError::Prefill(response, _prefill_guard)) => {
-                // D is dropped; keep only P reserved while reading its error body.
+                // D's request is dropped; release its reservation too, so only P
+                // stays reserved while its error body is read.
+                drop(decode_guard);
                 return PrefillError::from_response(response).await.into_response();
             }
         };
@@ -2154,8 +2155,7 @@ impl PDRouter {
         decode: Arc<dyn Worker>,
         decode_guard: WorkerLoadGuard,
     ) -> Response {
-        let status = StatusCode::from_u16(res.status().as_u16())
-            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let status = res.status();
 
         if !status.is_success() {
             error!(
@@ -2258,15 +2258,11 @@ impl PDRouter {
                         String::from_utf8_lossy(&error_body).to_string()
                     };
 
-                    let status_code = StatusCode::from_u16(status.as_u16())
-                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                    error::create_error(status_code, "decode_error", error_message)
+                    error::create_error(status, "decode_error", error_message)
                 }
                 Err(e) => {
                     let error_message = format!("Decode server error: {}", e);
-                    let status_code = StatusCode::from_u16(status.as_u16())
-                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                    error::create_error(status_code, "decode_read_failed", error_message)
+                    error::create_error(status, "decode_read_failed", error_message)
                 }
             }
         }
@@ -2557,9 +2553,8 @@ impl PDRouter {
             Ok(response) => response,
             Err(e) => {
                 error!(
-                    "Prefill server failed (CRITICAL) prefill_url={} error={}. Decode will timeout without prefill KV cache.",
-                    prefill_url,
-                    e
+                    "Prefill server failed (CRITICAL) prefill_url={} error={}",
+                    prefill_url, e
                 );
 
                 // Return error immediately - don't wait for decode to timeout

@@ -1434,8 +1434,9 @@ async fn atom_chunked_prefill_error_drops_decode_before_reading_the_body() {
     d.wait_entered().await;
     let (response, body) = stream_response(StatusCode::SERVICE_UNAVAILABLE);
     p.respond(response);
-    // P's body has not ended, yet D's request is already dropped.
+    // P's body has not ended, yet D's request and reservation are already gone.
     d.wait_handler_dropped().await;
+    wait_load(&d.worker, 0).await;
     assert!(!task.is_finished());
     body.send(Ok(Bytes::from_static(b"prefill overloaded")))
         .unwrap();
