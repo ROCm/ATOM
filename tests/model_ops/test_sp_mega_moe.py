@@ -384,6 +384,70 @@ def test_epoch_reset_first_fails_on_any_rank_timeout(
     runtime.reset.assert_not_called()
 
 
+def _warmed(monkeypatch, bits_by_rank, after_reset=0):
+    """A backend whose startup warmup forward left ``bits_by_rank`` (this rank
+    first, then its peers), agreed through a stand-in ``group_max``."""
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    state = {"bits": bits_by_rank}
+
+    def reset():
+        state["bits"] = [after_reset] + [0] * (len(bits_by_rank) - 1)
+
+    monkeypatch.setattr(
+        fusion, "group_max", lambda bits, group: max([bits, *state["bits"][1:]])
+    )
+    runtime = SimpleNamespace(
+        poll_errors=lambda: state["bits"][0],
+        reset=Mock(side_effect=reset),
+        cfg=Mock(rank=1),
+        max_local_tokens=16,
+    )
+    backend = _counted(runtime)
+    # A copy of the bits enqueued by the warmup step's before_step.
+    backend._copy_pending = backend._uncopied = True
+    backend.launches = 5
+    return backend, runtime
+
+
+@pytest.mark.parametrize("bits", [[0, 4], [4, 0]])
+def test_a_warmup_timeout_on_any_rank_resets_every_rank_and_serving_continues(
+    monkeypatch, bits, caplog
+):
+    # One rank's first-forward JIT lags its peers past AITER's wait timeout:
+    # agreed and reset after warmup_model, not raised at the first request.
+    backend, runtime = _warmed(monkeypatch, bits)
+    with caplog.at_level("WARNING"):
+        backend.after_warmup()
+    runtime.reset.assert_called_once_with()
+    assert backend.launches == 0 and not backend.failed
+    # The stale copy of the pre-reset bits is dropped, not read later.
+    assert not backend._copy_pending and not backend._uncopied
+    assert "during the startup warmup forward" in caplog.text
+
+
+def test_a_clean_warmup_resets_nothing(monkeypatch):
+    backend, runtime = _warmed(monkeypatch, [0, 0])
+    backend.after_warmup()
+    runtime.reset.assert_not_called()
+    assert backend.launches == 5
+
+
+def test_a_timeout_that_survives_the_warmup_reset_is_fatal(monkeypatch):
+    backend, _ = _warmed(monkeypatch, [4, 0], after_reset=4)
+    with pytest.raises(RuntimeError, match="rank 1: a MegaMoeTP wait timed out"):
+        backend.after_warmup()
+    assert backend.failed
+
+
+def test_tp_after_warmup_covers_the_sp_prefill_runtime(monkeypatch):
+    backend = _tp_backend(_tp_runtime())
+    calls = []
+    monkeypatch.setattr(SPMegaMoE, "after_warmup", lambda self: calls.append(self))
+    backend.sp = SimpleNamespace(after_warmup=lambda: calls.append("sp"))
+    backend.after_warmup()
+    assert calls == [backend, "sp"]
+
+
 # -- pure TP (TPMegaMoE) --------------------------------------------------------
 
 

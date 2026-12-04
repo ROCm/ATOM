@@ -245,6 +245,39 @@ class SPMegaMoE:
             self.runtime.reset()
             self.launches = 0
 
+    def after_warmup(self):
+        """Collective over the group, on every rank right after the startup
+        dummy forward (`ModelRunner.warmup_model`).
+
+        That forward is the first big-M launch through the model, and a rank's
+        first-forward JIT can lag its peers past AITER's wait timeout. The
+        sticky bit it leaves would otherwise surface only in the first real
+        step's `before_step`, failing the first request. The warmup output is
+        discarded, so a timeout here costs nothing but the collective reset():
+        the ranks agree on the bits, reset together if any rank timed out, and
+        serving starts clean. A timeout that survives the reset is fatal.
+        """
+        # Settle the step's launches and any copy of the bits still in flight;
+        # a copy read before the reset would raise on stale bits.
+        torch.cuda.synchronize()
+        self._copy_pending = self._uncopied = False
+        bits = group_max(self.runtime.poll_errors(), self.group)
+        if not bits:
+            return
+        logger.warning(
+            "%s rank %d: a MegaMoeTP wait timed out during the startup warmup "
+            "forward (error bits %#x, a rank's first-forward compile lagging its "
+            "peers); resetting the runtime on every rank.",
+            self.name,
+            self.runtime.cfg.rank,
+            bits,
+        )
+        self.runtime.reset()
+        self.launches = 0
+        bits = group_max(self.runtime.poll_errors(), self.group)
+        if bits:
+            self._timed_out(bits)
+
     def close(self):
         """Collective over the SP group: every rank calls it before the group
         is destroyed. Skipped after a timeout, which peers may not have seen:
@@ -465,6 +498,12 @@ class TPMegaMoE(SPMegaMoE):
         # forward, of the padded rows)
         out.copy_(tbo_exclusive(self.runtime.forward, x, weights, ids)[:rows])
         return out
+
+    def after_warmup(self):
+        """Both runtimes, TP MegaMoE's and SP prefill's (`SPMegaMoE.after_warmup`)."""
+        super().after_warmup()
+        if self.sp is not None:
+            self.sp.after_warmup()
 
     def close(self):
         if self.coverage and self.runtime.cfg.rank == 0:
