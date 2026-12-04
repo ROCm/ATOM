@@ -85,6 +85,17 @@ impl<F: Deref<Target = [u8]>> Inbound<F> {
             .collect())
     }
 
+    pub fn ints(&self, r: Option<&pb::BufferRef>) -> Result<Vec<i64>, String> {
+        let bytes = self.buffer(r)?;
+        if bytes.len() % 8 != 0 {
+            return Err("an int64 buffer must be a multiple of 8 bytes".into());
+        }
+        Ok(bytes
+            .chunks_exact(8)
+            .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
+            .collect())
+    }
+
     pub fn floats(&self, r: Option<&pb::BufferRef>) -> Result<Vec<f64>, String> {
         let bytes = self.buffer(r)?;
         if bytes.len() % 8 != 0 {

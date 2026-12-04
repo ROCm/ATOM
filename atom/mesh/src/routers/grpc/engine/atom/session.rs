@@ -53,6 +53,10 @@ const UNSENT_BYTES: usize = 256 << 20;
 /// The outputs a streamed request may leave unread; past them it fails and is aborted.
 const ROUTE_BUFFER: usize = 4096;
 
+/// The kv_transfer_params lists sent packed to an instance that reads packed int lists:
+/// the KV connectors' block ids, one per KV block of the prompt. As ATOM packs its own.
+const PACKED_KEYS: [&str; 2] = ["remote_block_ids", "remote_swa_block_ids"];
+
 type Output = Result<GenerateResponse, Status>;
 
 /// A Session being opened, which every request waiting for it shares.
@@ -364,31 +368,37 @@ async fn start(
         .await
         .map_err(|_| EngineError::ConnectionAcquireFailed(url.to_string()))?;
     let mut inbound = client
-        .session(writer(queued, routes))
+        .session(writer(queued, routes.clone()))
         .await
         .map_err(EngineError::Transport)?;
     let first = inbound.message().await.map_err(EngineError::Transport)?;
     match first.map(|message| Inbound::decode(message.frames).map(|m| m.body)) {
         Some(Ok(Body::Ready(_))) => {
-            let hash_block_size = hash_block_size(&client).await;
-            Ok((client, inbound, hash_block_size))
+            let info = server_info(&client).await;
+            // Before the Session is handed out, so before any Submit is encoded.
+            routes.lock().packs_ints = info.get("packed_int_lists") == Some(&Json::Bool(true));
+            Ok((client, inbound, hash_block_size(&info)))
         }
         Some(Err(e)) => Err(refused(&e)),
         _ => Err(refused("the call did not start with Ready")),
     }
 }
 
-/// The instance's `prefix_hash_block_size`, from GetServerInfo's server_info_json: the
-/// block size it ships prompt hash chains by, which a Session may hash for it. 0 when
-/// it names none (an ATOM that reads no chain from a Session, or has it turned off, or
-/// no prefix cache) or cannot be asked: the Session then sends none.
-async fn hash_block_size(client: &AtomClient) -> u32 {
+/// The instance's GetServerInfo server_info_json; null when it cannot be asked or read.
+async fn server_info(client: &AtomClient) -> Json {
     let Ok(info) = client.get_server_info().await else {
-        return 0;
+        return Json::Null;
     };
-    serde_json::from_str::<Json>(&info.server_info_json)
-        .ok()
-        .and_then(|info| info.get("prefix_hash_block_size")?.as_u64())
+    serde_json::from_str(&info.server_info_json).unwrap_or(Json::Null)
+}
+
+/// The instance's `prefix_hash_block_size`, from its server info: the block size it
+/// ships prompt hash chains by, which a Session may hash for it. 0 when it names none
+/// (an ATOM that reads no chain from a Session, or has it turned off, or no prefix
+/// cache) or cannot be asked: the Session then sends none.
+fn hash_block_size(info: &Json) -> u32 {
+    info.get("prefix_hash_block_size")
+        .and_then(Json::as_u64)
         .and_then(|size| u32::try_from(size).ok())
         .unwrap_or(0)
 }
@@ -413,16 +423,20 @@ fn writer(
             while let Ok(command) = queued.try_recv() {
                 commands.push(command);
             }
-            let commands = routes.lock().take_unsent(commands);
-            Some((encode(commands), queued))
+            let (commands, packs) = {
+                let mut routes = routes.lock();
+                (routes.take_unsent(commands), routes.packs_ints)
+            };
+            Some((encode(commands, packs), queued))
         }
     })
     .flat_map(stream::iter)
 }
 
 /// `commands` as messages: each run of Submits then Aborts as one SubmitBatch then
-/// one Abort, a Submit after an Abort starting the next run.
-fn encode(commands: Vec<Command>) -> Vec<Frames> {
+/// one Abort, a Submit after an Abort starting the next run. With `packs`, each
+/// request's block ids ride packed in frames after its prompt's.
+fn encode(commands: Vec<Command>, packs: bool) -> Vec<Frames> {
     let (mut requests, mut prompts, mut aborts) = (Vec::new(), Vec::new(), Vec::new());
     let mut messages = Vec::new();
     for command in commands {
@@ -448,6 +462,9 @@ fn encode(commands: Vec<Command>) -> Vec<Frames> {
                     });
                     prompts.push(hashes);
                 }
+                if let Some(kv) = spec.kv_transfer_params.as_mut().filter(|_| packs) {
+                    pack(kv, &mut prompts);
+                }
                 requests.push(*spec);
             }
             Command::Abort(seq_id) => aborts.push(seq_id),
@@ -456,6 +473,53 @@ fn encode(commands: Vec<Command>) -> Vec<Frames> {
     }
     flush(&mut messages, &mut requests, &mut prompts, &mut aborts);
     messages
+}
+
+/// Each `PACKED_KEYS` list of ints in `value` as an int_list_value, its ids in a frame
+/// pushed onto `frames`, the message's data frames so far.
+fn pack(value: &mut pb::Value, frames: &mut Vec<Vec<u8>>) {
+    match &mut value.kind {
+        Some(Kind::MapValue(map)) => {
+            for entry in &mut map.entries {
+                let key = entry.key.as_ref().and_then(|key| key.kind.as_ref());
+                let packed = matches!(key, Some(Kind::StringValue(key))
+                    if PACKED_KEYS.contains(&key.as_str()));
+                if let Some(item) = entry.value.as_mut() {
+                    if !(packed && pack_ints(item, frames)) {
+                        pack(item, frames);
+                    }
+                }
+            }
+        }
+        Some(Kind::ListValue(list)) => list.items.iter_mut().for_each(|item| pack(item, frames)),
+        _ => {}
+    }
+}
+
+/// `value` as an int_list_value in a frame of its own; false, with nothing changed,
+/// for an empty list or one that is not all ints.
+fn pack_ints(value: &mut pb::Value, frames: &mut Vec<Vec<u8>>) -> bool {
+    let Some(Kind::ListValue(list)) = &value.kind else {
+        return false;
+    };
+    if list.items.is_empty() {
+        return false;
+    }
+    let mut ids = Vec::with_capacity(8 * list.items.len());
+    for item in &list.items {
+        let Some(Kind::IntValue(id)) = item.kind else {
+            return false;
+        };
+        ids.extend_from_slice(&id.to_le_bytes());
+    }
+    let nbytes = ids.len() as u64;
+    frames.push(ids);
+    value.kind = Some(Kind::IntListValue(pb::BufferRef {
+        frame: frames.len() as u32,
+        offset: 0,
+        nbytes,
+    }));
+    true
 }
 
 /// The run so far as its SubmitBatch, then its Abort, onto `messages`.
@@ -530,6 +594,8 @@ struct Routes {
     /// UNSENT_BYTES but in tests.
     unsent_budget: usize,
     next_ticket: u64,
+    /// The instance reads packed int lists (its server info's `packed_int_lists`).
+    packs_ints: bool,
 }
 
 impl Default for Routes {
@@ -542,6 +608,7 @@ impl Default for Routes {
             unsent_bytes: 0,
             unsent_budget: UNSENT_BYTES,
             next_ticket: 0,
+            packs_ints: false,
         }
     }
 }
@@ -617,7 +684,7 @@ impl Routes {
                 let mut read = Vec::with_capacity(completions.items.len());
                 for item in &completions.items {
                     let kv = item.kv_transfer_params_output.as_ref();
-                    read.push((item, kv.map(json).transpose()?));
+                    read.push((item, kv.map(|kv| json(kv, message)).transpose()?));
                 }
                 for (item, kv) in read {
                     let Some(mut route) = self.open.remove(&item.seq_id) else {
@@ -754,15 +821,21 @@ fn http_status(code: Code) -> u32 {
     }
 }
 
-/// A JSON-shaped engine_v1 Value, as ATOM's frames codec reads one.
-fn json(value: &pb::Value) -> Result<Json, String> {
+/// A JSON-shaped engine_v1 Value of `message`, which holds its packed int lists, as
+/// ATOM's frames codec reads one.
+fn json(value: &pb::Value, message: &Inbound<Vec<u8>>) -> Result<Json, String> {
     Ok(match &value.kind {
         Some(Kind::NullValue(_)) => Json::Null,
         Some(Kind::BoolValue(b)) => Json::Bool(*b),
         Some(Kind::IntValue(i)) => Json::from(*i),
         Some(Kind::FloatValue(f)) => Json::from(*f),
         Some(Kind::StringValue(s)) => Json::String(s.clone()),
-        Some(Kind::ListValue(list)) => list.items.iter().map(json).collect::<Result<_, _>>()?,
+        Some(Kind::IntListValue(ids)) => message.ints(Some(ids))?.into(),
+        Some(Kind::ListValue(list)) => list
+            .items
+            .iter()
+            .map(|item| json(item, message))
+            .collect::<Result<_, _>>()?,
         Some(Kind::MapValue(map)) => {
             let mut object = serde_json::Map::new();
             for entry in &map.entries {
@@ -770,7 +843,7 @@ fn json(value: &pb::Value) -> Result<Json, String> {
                 let (Some(Kind::StringValue(key)), Some(value)) = (key, &entry.value) else {
                     return Err("a map entry needs a string key and a value".into());
                 };
-                object.insert(key.clone(), json(value)?);
+                object.insert(key.clone(), json(value, message)?);
             }
             Json::Object(object)
         }

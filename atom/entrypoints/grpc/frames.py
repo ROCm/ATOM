@@ -30,6 +30,11 @@ STRUCTURED_FIELDS = (
     "structured_reasoning_end",
 )
 _ROUTING = ("data_parallel_rank", "dp_session_id", "dp_parent_session_id")
+# The Session call metadata of a client that reads Value.int_list_value.
+PACKED_INTS_METADATA = "atom-packed-int-lists"
+# The kv_transfer_params lists that go packed to such a client: the KV connectors'
+# block ids, list[int] by their contract, one per KV block of the prompt.
+_PACKED_KEYS = frozenset(("remote_block_ids", "remote_swa_block_ids"))
 # What the Session reads of a RequestSpec and of its SamplingParams. Any other field
 # set is refused, so one engine_v1 adds later is not dropped unnoticed.
 _READ = frozenset(
@@ -156,7 +161,9 @@ def encode_stream(entries: list[tuple[int, RequestOutput]]) -> list[bytes]:
     return _finish(envelope, [])
 
 
-def encode_completions(items: list[Completion]) -> list[bytes]:
+def encode_completions(items: list[Completion], packed: bool = False) -> list[bytes]:
+    """`items`; `packed` for a client that reads packed int lists, whose
+    kv_transfer_params block ids then ride in data frames."""
     envelope, data = pb.Envelope(completions=pb.Completions()), []
     for c in items:
         msg = envelope.completions.items.add(
@@ -166,7 +173,11 @@ def encode_completions(items: list[Completion]) -> list[bytes]:
         )
         _attach(data, c.completion_token_ids, "<i4", msg.completion_token_ids)
         if c.kv_transfer_params_output is not None:
-            _put_value(c.kv_transfer_params_output, msg.kv_transfer_params_output)
+            _put_value(
+                c.kv_transfer_params_output,
+                msg.kv_transfer_params_output,
+                data if packed else None,
+            )
     return _finish(envelope, data)
 
 
@@ -251,7 +262,7 @@ def _request(spec: pb.RequestSpec, frames) -> SubmitRequest:
     prompt = _read(frames, spec, "prompt_token_ids", "<i4")
     if (prompt < 0).any():
         raise FrameError("prompt token ids must be non-negative")
-    kv = _value_field(spec, "kv_transfer_params")
+    kv = _value_field(spec, "kv_transfer_params", frames)
     if kv is not None and not isinstance(kv, dict):
         raise FrameError("kv_transfer_params must be a map")
     sampling = spec.sampling
@@ -311,8 +322,9 @@ def _structured(msg: pb.SamplingParams) -> dict:
 # ---------------------------------------------------------------- values ---
 
 
-def _put_value(value, msg: pb.Value) -> None:
-    """A JSON-shaped value; tuples go as lists, as json.dumps writes them."""
+def _put_value(value, msg: pb.Value, data: list[bytes] | None = None) -> None:
+    """A JSON-shaped value; tuples go as lists, as json.dumps writes them. With
+    `data`, the message's data frames, a _PACKED_KEYS list goes packed into one."""
     if value is None:
         msg.null_value = True
     elif isinstance(value, bool):
@@ -326,32 +338,53 @@ def _put_value(value, msg: pb.Value) -> None:
     elif isinstance(value, (list, tuple)):
         msg.list_value.SetInParent()
         for item in value:
-            _put_value(item, msg.list_value.items.add())
+            _put_value(item, msg.list_value.items.add(), data)
     elif isinstance(value, dict) and all(isinstance(key, str) for key in value):
         msg.map_value.SetInParent()
         for key, item in value.items():
             entry = msg.map_value.entries.add()
             entry.key.string_value = key
-            _put_value(item, entry.value)
+            packs = data is not None and key in _PACKED_KEYS
+            if not (packs and _put_ints(item, entry.value, data)):
+                _put_value(item, entry.value, data)
     else:
         raise TypeError(f"{value!r} is not JSON-shaped")
 
 
-def _get_value(msg: pb.Value):
-    """`msg`'s JSON-shaped value; bytes, tuples, tensors and pickles are refused."""
+def _put_ints(values, msg: pb.Value, data: list[bytes]) -> bool:
+    """`values` as an int_list_value in a data frame of its own; False, with nothing
+    written, for an empty list or one that is not all ints."""
+    if not isinstance(values, (list, tuple)) or not values:
+        return False
+    try:
+        packed = array.array("q", values)
+    except (TypeError, OverflowError):
+        return False
+    if sys.byteorder == "big":
+        packed.byteswap()
+    data.append(packed.tobytes())
+    msg.int_list_value.frame, msg.int_list_value.nbytes = len(data), len(data[-1])
+    return True
+
+
+def _get_value(msg: pb.Value, frames=()):
+    """`msg`'s JSON-shaped value, its packed int lists read from `frames`; bytes,
+    tuples, tensors and pickles are refused."""
     kind = msg.WhichOneof("kind")
     if kind == "null_value":
         return None
     if kind in ("bool_value", "int_value", "float_value", "string_value"):
         return getattr(msg, kind)
+    if kind == "int_list_value":
+        return _read(frames, msg, kind, "<i8").tolist()
     if kind == "list_value":
-        return [_get_value(item) for item in msg.list_value.items]
+        return [_get_value(item, frames) for item in msg.list_value.items]
     if kind == "map_value":
         entries = msg.map_value.entries
         if all(e.key.HasField("string_value") for e in entries):
-            return {e.key.string_value: _get_value(e.value) for e in entries}
+            return {e.key.string_value: _get_value(e.value, frames) for e in entries}
     raise FrameError(f"a Value of kind {kind} is not JSON-shaped")
 
 
-def _value_field(parent, name: str):
-    return _get_value(getattr(parent, name)) if parent.HasField(name) else None
+def _value_field(parent, name: str, frames=()):
+    return _get_value(getattr(parent, name), frames) if parent.HasField(name) else None

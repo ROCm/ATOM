@@ -332,6 +332,7 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             await context.abort(
                 grpc.StatusCode.RESOURCE_EXHAUSTED, "no Session window free"
             )
+        session.packs_ints = _reads_packed_ints(context)
         reader = session.reader = asyncio.create_task(
             self._read(session, request_iterator)
         )
@@ -511,6 +512,8 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             **self.api.server_info_body(),
             # What a Session's client hashes its prompt chains by; 0: it sends none.
             "prefix_hash_block_size": _router_hash_block_size(self.api.engine),
+            # Whether a Session's client may send Value.int_list_value.
+            "packed_int_lists": envs.ATOM_GRPC_PACKED_INT_LISTS,
         }
         return pb.GetServerInfoResponse(
             protocol_version=pb.PROTOCOL_VERSION_CURRENT,
@@ -526,6 +529,15 @@ def _router_hash_block_size(engine) -> int:
     if not (envs.ATOM_FRONTEND_PREFIX_HASH and envs.ATOM_GRPC_ROUTER_PREFIX_HASH):
         return 0
     return int(getattr(engine.io_processor, "prefix_hash_block_size", 0) or 0)
+
+
+def _reads_packed_ints(context) -> bool:
+    """Whether the Session's client reads packed int lists, as its call's metadata
+    says, and this server sends them."""
+    if not envs.ATOM_GRPC_PACKED_INT_LISTS:
+        return False
+    metadata = tuple(context.invocation_metadata() or ())
+    return (frames.PACKED_INTS_METADATA, "1") in metadata
 
 
 def _with_chain(prompt, chain):

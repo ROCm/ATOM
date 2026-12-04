@@ -185,6 +185,10 @@ message Value {
     ValueList tuple_value = 8;
     ValueMap map_value = 9;
     Tensor tensor_value = 10;
+    // A list of ints, int64 each, packed in a data frame: it reads as the
+    // `list_value` of `int_value`s it stands for. A Session sends one only to a
+    // peer that reads it (atom_grpc.proto's Session), so no older peer gets one.
+    BufferRef int_list_value = 11;
     // Python-only escape hatch: a pickled object the typed kinds cannot
     // express. Non-Python clients never send it.
     BufferRef pickled_value = 15;
