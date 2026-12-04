@@ -4,7 +4,7 @@
 
 # Optimization switches of the SimWAM NAVSIM example (options.py, README.md). This file is the
 # default and lists every switch; another OPT_CONFIG only lists what it changes.
-# SIMWAM_GRPO_<KEY> overrides simwam.<key>; LUMEN_PATCH overrides the Lumen patches.
+# SIMWAM_GRPO_<KEY> overrides simwam.<key>; LUMEN_PATCH replaces the lumen section.
 
 lumen:
   hf_attn_patch: true

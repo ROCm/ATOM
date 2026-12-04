@@ -42,18 +42,18 @@ RUN_NAME=<name> NPROC=4 bash run_grpo.sh data.train.scene_filter=$WORK/navtrain_
 
 ## Switches: `OPT_CONFIG`
 
-`configs/optimizations.yaml` is the default and lists every switch; `OPT_CONFIG=<file>` picks another file, which lists only what it changes (`configs/optimizations_bitexact.yaml`). Then `SIMWAM_GRPO_<KEY>=<value>` overrides `simwam.<key>` and `LUMEN_PATCH=<flags>` (`,` or `:` separated, as in FlowGRPO) the Lumen patches. The resolved switches are logged at startup.
+`configs/optimizations.yaml` is the default and lists every switch; `OPT_CONFIG=<file>` picks another file, which lists only what it changes (`configs/optimizations_bitexact.yaml`). Then `SIMWAM_GRPO_<KEY>=<value>` overrides `simwam.<key>` and `LUMEN_PATCH=<flags>` (`,` or `:` separated, as in FlowGRPO) replaces the `lumen` section. The resolved switches are logged at startup.
 
 ### `lumen`
 
-`LumenConfig` flags, each applied on its own after `configure_grpo`. `lumen_linear` is not accepted: it binds its GEMM per `nn.Linear`, bypassing the per-step GEMM split of `batched_logp`.
+`LumenConfig` switches, applied with one `LumenConfig(...).enable(model)` after `configure_grpo`, as in FlowGRPO. `lumen_linear` is not accepted: it binds its GEMM per `nn.Linear`, bypassing the per-step GEMM split of `batched_logp`.
 
 | Key | Default | What it changes |
 |---|---|---|
 | `hf_attn_patch` | on | SDPA through Lumen attention. Off sends everything to torch SDPA, which changes the log-probs. |
 | `hf_attn_mask_fallback` | on | Bool keep-masks become additive biases; masked calls that need a gradient stay on torch (Lumen's backward does not apply the bias). Without it every step logs `gnorm=inf`. |
 | `aiter_conv` | on | VAE `nn.Conv2d` / `nn.Conv3d` on AITER's Triton convolutions. Not bit-identical. |
-| `sdpa_drop_true_masks` | on | SDPA without the masks this example declares all True (checked per condition and per prefill, `hf_patch.sdpa_masks_all_true`), so torch takes its flash path in rollout and training. Applied after `lean_attn`, which it wraps. Not bit-identical. |
+| `sdpa_drop_true_masks` | on | SDPA without the masks this example declares all True (checked per condition and per prefill, `hf_patch.sdpa_masks_all_true`), so torch takes its flash path in rollout and training. It is the outermost SDPA wrapper; with it on, `lean_attn` installs no wrapper of its own (those calls never reach it). Not bit-identical. |
 | `sdpa_aiter_backward` | on | Those calls, when grad-enabled: torch's flash forward, AITER's flash-attention backward (`sdpa_aiter_backward_deterministic`). |
 | `aiter_layernorm` | on | Affine `nn.LayerNorm` (the cross-attention input norm) on AITER's Triton `layer_norm`. Not bit-identical. |
 
