@@ -179,6 +179,8 @@ impl Dispatcher for GrpcEngine {
 pub struct GrpcEngine {
     /// Runs ATOM pairs; without it, an ATOM pair fails.
     atom_pairs: Option<Arc<atom::pair::AtomPairs>>,
+    /// How each ATOM request is sent, alone or as a pair's leg.
+    atom_calls: atom::AtomCalls,
 }
 
 impl GrpcEngine {
@@ -190,7 +192,25 @@ impl GrpcEngine {
     pub(crate) fn with_atom_pairs(pairs: atom::pair::AtomPairs) -> Self {
         Self {
             atom_pairs: Some(Arc::new(pairs)),
+            ..Self::default()
         }
+    }
+
+    /// With `workers`, an ATOM request goes over its instance's Session rather than a
+    /// Generate call of its own, but one sampling `n` above 1; a Session is released once
+    /// none of its instance's workers is in `workers`.
+    pub(crate) fn with_atom_session(
+        self,
+        workers: Option<Arc<crate::core::WorkerRegistry>>,
+    ) -> Self {
+        let atom_calls = match workers {
+            Some(workers) => {
+                let sessions = atom::session::AtomSessions::releasing_removed(workers);
+                atom::AtomCalls::Session(Arc::new(sessions))
+            }
+            None => atom::AtomCalls::Generate,
+        };
+        Self { atom_calls, ..self }
     }
 
     pub(crate) async fn dispatch(
@@ -210,7 +230,9 @@ impl GrpcEngine {
                     decode: d,
                 },
             ) => {
-                return pairs.dispatch(prefill, decode, [p, d], payload, ctx).await;
+                return pairs
+                    .dispatch(&self.atom_calls, prefill, decode, [p, d], payload, ctx)
+                    .await;
             }
             (_, _, loads) => loads,
         };
@@ -279,7 +301,9 @@ impl GrpcEngine {
             }
             GrpcClient::Atom(atom_client) => {
                 let request = atom::request::generate_request(payload, worker.as_ref(), ctx)?;
-                let stream = atom::stream::AtomStream::open(atom_client, request).await?;
+                let streamed = request.stream;
+                let responses = self.atom_calls.start(worker, atom_client, request).await?;
+                let stream = atom::stream::AtomStream::start(responses, streamed).await?;
                 return Ok(TokenHandle::new(stream));
             }
         };
