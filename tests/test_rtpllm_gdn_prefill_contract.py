@@ -1,16 +1,19 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """CPU contracts for generic hooks used by RTP prefix checkpoints."""
 
 import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
 import torch
 from aiter_stub import atom_without_aiter
+from conftest import require_gpu_stack
 
 
 def test_rtp_native_snapshot_keeps_shared_prefill_operations(monkeypatch):
-    pytest.importorskip("triton", reason="GDN prefill requires Triton")
+    require_gpu_stack("triton", reason="GDN prefill requires Triton")
     from atom.model_ops.fla_ops import gdn_flydsl
     from atom.plugin import prepare
 

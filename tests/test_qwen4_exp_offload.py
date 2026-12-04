@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """Qwen3.8 offload: QSA pages are the checkpoint destination, PLE rides along."""
 
@@ -6,9 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("triton")
-pytest.importorskip("aiter", reason="needs the AITER GPU kernel library")
+require_gpu_stack("triton")
+require_gpu_stack("aiter", reason="needs the AITER GPU kernel library")
 
 from atom.kv_transfer.disaggregation.page_region import page_region
 from atom.kv_transfer.disaggregation.types import KVTransferTensors

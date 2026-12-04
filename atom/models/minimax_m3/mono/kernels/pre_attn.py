@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """K1 ``mono_pre``: one MiniMax-M3 sparse layer, input norm through cache insert.
 
 One launch per layer and rank, ``BLOCKS`` CTAs x ``THREADS`` threads, for S =
@@ -35,7 +36,6 @@ from atom.models.minimax_m3.mono.config import (
     LOCAL_Q_HEADS,
     MAX_QKV_ROWS,
     MAX_TOKENS,
-    ONE_INDEX_HEAD,
     PAGE16,
     ROTARY_DIM,
     TP,
@@ -58,6 +58,7 @@ from atom.models.minimax_m3.mono.kernels.index_score import (
 )
 from atom.models.minimax_m3.mono.layout import XSCB_ROW
 from atom.models.minimax_m3.mono.sources import SOURCES
+from atom.mono.device.lane_max import lane_amax
 from atom.mono.device.mx import FP8_MAX, clamp_fp8, code_ceil, mfma_scaled, rcp_pow2
 from atom.mono.device.ops import (
     CM_DEV,
@@ -78,7 +79,6 @@ from atom.mono.device.ops import (
     rsrc,
     traced,
     uniform,
-    wave_max,
 )
 from atom.mono.device.stamps import stamp as stamp_point
 from atom.mono.device.stamps import stamp_begin, stamp_flush
@@ -87,6 +87,7 @@ from atom.mono.plan.build_key import key_tuple, symbol_params
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.trace import Space, enter_stage
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.kernels import builds
 
 ROWS_PER_TASK = 16
 K_CHUNKS = HIDDEN // 64  # 64-k chunks: one dwordx4 of weight per lane
@@ -313,14 +314,14 @@ def emit_pre_attn(
             normed.append(nj)
         if const_expr(attn_mxfp8):
             # per 1x32 (the native linear's quantize_fp8): a 32-block is 4 consecutive
-            # logical threads = 4 lanes, so its amax is a quad butterfly inside the wave
+            # logical threads = 4 lanes, so its amax is a 4-lane max inside the wave
             for j in range_constexpr(len(toks)):
                 for i in range_constexpr(2):
                     v = normed[j][i]
                     am = fmath.absf(v[0])
                     for e in range_constexpr(1, 8):
                         am = fx.max(am, fmath.absf(v[e]))
-                    am = butterfly(am, (1, 2), fx.max)
+                    am = lane_amax(am, 4)
                     code = code_ceil(
                         fx.max(am, fx.Float32(1e-10)) * fx.Float32(1.0 / FP8_MAX)
                     )
@@ -352,7 +353,7 @@ def emit_pre_attn(
                     amax,
                     (lane < 32).select(fmath.absf(normed[j][1][e]), fx.Float32(0.0)),
                 )
-            w_max = wave_max(amax)
+            w_max = lane_amax(amax)
             if lane == 0:
                 fx.ptr_store(w_max, red + (j * WAVES + wave))
         gpu.barrier()
@@ -682,7 +683,7 @@ def emit_pre_attn(
                     am = fx.Float32(0.0)
                     for j in range_constexpr(ELEMS):
                         am = fx.max(am, fmath.absf(e[j]))
-                    am = butterfly(am, (16, 8, 4, 2, 1), fx.max)
+                    am = lane_amax(am, 32)
                     vs = (am > 0.0).select(am / FP8_MAX, fx.Float32(1.0))
                     if slot >= 0:
                         b = slot // PAGE16
@@ -727,7 +728,7 @@ def emit_pre_attn(
                         am = fx.Float32(0.0)
                         for j in range_constexpr(ELEMS):
                             am = fx.max(am, fmath.absf(out[j]))
-                        am = butterfly(am, (16, 8, 4, 2, 1), fx.max)
+                        am = lane_amax(am, 32)
                         ksc = (am > 0.0).select(am / FP8_MAX, fx.Float32(1.0))
                         if slot >= 0:
                             b = slot // PAGE16
@@ -963,35 +964,24 @@ class K1Build:
     attn_mxfp8: bool = False
 
 
-def build_pre_attn_kernel(
-    eps: float,
-    sm_scale: float,
-    init_blocks: int,
-    local_blocks: int,
-    tokens: int = 1,
-    timeline: bool = False,
-    heads: IndexHeads = ONE_INDEX_HEAD,
-    dense: bool = False,
-    plain_norm: bool = False,
-    kv_nvfp4: bool = False,
-    index_nvfp4: bool = False,
-    attn_mxfp8: bool = False,
-):
-    """``@flyc.jit`` launcher of K1 for this model's RMSNorm epsilon, attention
-    scale and sparse pinned blocks, a decode batch of ``tokens`` (<= MAX_TOKENS)
-    rows and the fused projection's index q ``heads``. ``dense``: a dense layer's
+@builds(K1Build, K1_ABI)
+def build_pre_attn_kernel(key: K1Build):
+    """``@flyc.jit`` launcher of K1 build ``key``: this model's RMSNorm
+    epsilon, attention scale and sparse pinned blocks, a decode batch of
+    ``tokens`` (<= MAX_TOKENS) rows and the fused projection's
+    ``index_heads`` index q heads, this rank's ``index_own``
+    (``IndexHeads``). ``dense``: a dense layer's
     (``dense_pre``): q | k | v rows only, no indexer, K inserted as the dense
     path's rope-cache does; ``plain_norm``: layer 0's input norm
     (``emit_pre_attn``). ``kv_nvfp4`` / ``index_nvfp4``: NVFP4 K/V / index pages
     (``emit_k1``). ``attn_mxfp8``: ``s_qkv`` is a native MXFP8 1x32 weight's row-major
     E8M0 scales ``[rows, HIDDEN / 32]`` (``emit_pre_attn``)."""
+    eps, sm_scale, tokens, timeline = key.eps, key.sm_scale, key.tokens, key.timeline
+    init_blocks, local_blocks = key.init_blocks, key.local_blocks
+    heads = IndexHeads(key.index_heads, key.index_own)
+    dense, plain_norm = key.dense, key.plain_norm
+    kv_nvfp4, index_nvfp4, attn_mxfp8 = key.kv_nvfp4, key.index_nvfp4, key.attn_mxfp8
     assert 1 <= tokens <= MAX_TOKENS
-    key = K1Build(
-        tokens=tokens, init_blocks=init_blocks, local_blocks=local_blocks,
-        index_heads=heads.count, index_own=heads.own, timeline=timeline,
-        dense=dense, plain_norm=plain_norm, eps=eps, sm_scale=sm_scale,
-        kv_nvfp4=kv_nvfp4, index_nvfp4=index_nvfp4, attn_mxfp8=attn_mxfp8,
-    )  # fmt: skip
     build_key = key_tuple(key, SOURCES)  # the launcher references it: keyed
     index_scale = index_scale_log2e(sm_scale)
 

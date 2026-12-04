@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 import logging
 import os
 
@@ -13,20 +16,23 @@ from atom.plugin.sglang.patches.triton_kernel_retention_patch import (
 from atom.plugin.sglang.patches.xgrammar_hip_bitmask_patch import (
     apply_xgrammar_hip_bitmask_patch,
 )
+from atom.process_env import setup_sglang_plugin_process
 
 logger = logging.getLogger("atom.plugin.sglang.register")
 
 
-def _ensure_aiter_gpu_archs_env() -> None:
-    """Bridge ATOM image arch env names to aiter's runtime JIT env."""
+def _aiter_gpu_archs() -> str | None:
+    """The ``GPU_ARCHS`` aiter's runtime JIT is to read, bridged from the ATOM
+    image's arch variables; None: leave it as it is (set already, or no
+    variable to bridge from)."""
 
     if os.environ.get("GPU_ARCHS"):
-        return
+        return None
     for env_name in ("GPU_ARCH_LIST", "PYTORCH_ROCM_ARCH"):
         archs = os.environ.get(env_name)
         if archs:
-            os.environ["GPU_ARCHS"] = _native_arch_in(archs)
-            return
+            return _native_arch_in(archs)
+    return None
 
 
 def _native_arch_in(archs: str) -> str:
@@ -245,7 +251,7 @@ def _keep_atom_full_attn_for_native_qwen4_exp() -> None:
 def register_plugin() -> None:
     """Install ATOM patches that must run before SGLang parses server args."""
 
-    _ensure_aiter_gpu_archs_env()
+    setup_sglang_plugin_process(_aiter_gpu_archs())
     _install_model_config_quant_patch()
     _install_loader_quant_patch()
     _register_tc_piecewise_attention_split_ops()
