@@ -197,7 +197,7 @@ the `aiperf` executable used here belongs to
 set -euo pipefail
 /opt/venv/bin/python -m pip install --no-deps \
   'https://rocm.frameworks-nightlies.amd.com/whl-staging/gfx942-gfx950/amd_aiter-0.1.1.dev1%2Bgd17ee8dfe-cp312-cp312-linux_x86_64.whl' \
-  'flydsl==0.5.0'
+  'flydsl==0.5.5'
 /opt/venv/bin/python - <<'PY_METADATA'
 from pathlib import Path
 import shutil
@@ -223,7 +223,7 @@ import torch
 assert torch.cuda.device_count() == 1
 assert torch.cuda.get_device_properties(0).gcnArchName.split(':')[0] == 'gfx950'
 assert Path(atom.__file__).resolve().is_relative_to('/workspace/ATOM')
-assert version('flydsl') == flydsl.__version__ == '0.5.0'
+assert version('flydsl') == flydsl.__version__ == '0.5.5'
 assert version('transformers') == '5.16.1'
 print('ATOM:', atom.__file__, 'FlyDSL:', version('flydsl'))
 PY
