@@ -315,7 +315,13 @@ reports at `/kv_event_sources`. ATOM and vLLM serve it. Start vLLM with KV event
 on and its stats on (no `--disable-log-stats`): the router reads the block size from
 `vllm:cache_config_info` on `/metrics`. Choose the ports you like (`tcp://*:0` too);
 the router reads them from the server. Keep the wildcard host: vLLM binds only a
-wildcard endpoint and connects out to any other. For example:
+wildcard endpoint and connects out to any other. Give it a `replay_endpoint`: a
+router that joins a rank after its first batch has the earlier batches replayed
+while the engine still keeps them (`buffer_steps`). Otherwise, as without the
+endpoint, it holds only a lower bound of the rank's cache (`trust` `partial`)
+until the rank next clears its cache or restarts. A vLLM rank's first batch
+holds its first events, where ATOM's is its publisher's startup clear. For
+example:
 
 ```bash
 vllm serve <model> --enable-prefix-caching --kv-events-config \

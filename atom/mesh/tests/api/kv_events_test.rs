@@ -74,8 +74,10 @@ async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (St
     (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
-/// `/kv_events/sources` once `done` holds for it. With a publisher, the startup clear is
-/// published meanwhile: a subscription misses what is published before it arrives.
+/// `/kv_events/sources` once `done` holds for it. With a publisher, a clear is published at
+/// seq 0 meanwhile, as an ATOM publisher's startup clear: a subscription misses what is
+/// published before it arrives. A vLLM publisher sends no such clear; of the mock vLLM
+/// workers here it only tells that the subscription has arrived.
 async fn sources_once(
     app: &Router,
     mut publisher: Option<&mut PubSocket>,
