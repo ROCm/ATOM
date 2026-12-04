@@ -359,7 +359,7 @@ def test_all_reasons_are_reported_not_just_the_first():
 
 
 @pytest.mark.parametrize(
-    "mode,refused",
+    "mode,buckets",
     [
         ("FULL", False),  # the CLI default
         ("NONE", False),
@@ -368,17 +368,25 @@ def test_all_reasons_are_reported_not_just_the_first():
         ("FULL_AND_TR_HYBRID", True),
     ],
 )
-def test_v4_refuses_every_tr_hybrid_mode(mode, refused):
-    """Keyed off `uses_tr_hybrid`, the predicate V4's forward routes on -- not
-    off one enum member."""
+def test_v4_mixed_accepts_graph_modes_and_advertises_token_buckets(mode, buckets):
+    from aiter_stub import atom_without_aiter
+
     from atom.config import CUDAGraphMode
 
     cfg = _FakeConfig(hf=_v4_hf(), cudagraph_mode=CUDAGraphMode[mode])
-    if refused:
-        with pytest.raises(ValueError, match=f"--cudagraph-mode {mode} on DeepSeek-V4"):
-            cfg._validate_mixed_prefill_decode()
-    else:
-        cfg._validate_mixed_prefill_decode()
+    cfg._validate_mixed_prefill_decode()
+    with atom_without_aiter():
+        from atom.model_ops.attentions.deepseek_v4_attn import (
+            DeepseekV4AttentionMetadataBuilder,
+        )
+
+        builder = DeepseekV4AttentionMetadataBuilder.__new__(
+            DeepseekV4AttentionMetadataBuilder
+        )
+        builder.model_runner = SimpleNamespace(config=cfg)
+        assert builder.supports_token_graph is buckets
+        cfg.enable_mixed_prefill_decode = False
+        assert not builder.supports_token_graph
 
 
 def test_mixed_rejects_eplb_until_loads_can_exclude_decode_rows():
