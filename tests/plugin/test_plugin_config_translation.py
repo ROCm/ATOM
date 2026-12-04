@@ -165,7 +165,6 @@ def test_generate_atom_config_requires_plugin_mode(monkeypatch):
         ("FP8", "ptpc_fp8"),
         ("fp8_per_channel", "ptpc_fp8"),
         ("fp8_per_tensor", "ptpc_fp8"),
-        ("fp8_per_block", "per_block_fp8"),
     ],
 )
 def test_vllm_online_fp8_flag_bridges_to_atom_online_quant(
@@ -196,6 +195,7 @@ def test_vllm_online_fp8_flag_bridges_to_atom_online_quant(
         "*.mlp.gate",
         "*.mlp.shared_expert_gate",
         "*.block_sparse_moe.gate",
+        "*.eh_proj",
         "model.layers.0.self_attn.q_proj",
         "model.layers.1.mlp.down_proj",
     ):
@@ -297,7 +297,7 @@ def test_vllm_online_fp8_skips_prequantized_checkpoints(
 
 
 @pytest.mark.parametrize(
-    "quant_flag", [None, "awq", "gptq", "mxfp4", "compressed-tensors"]
+    "quant_flag", [None, "awq", "gptq", "mxfp4", "compressed-tensors", "fp8_per_block"]
 )
 def test_vllm_non_online_fp8_quant_methods_not_bridged(monkeypatch, quant_flag):
     _patch_atom_config_module(monkeypatch)
@@ -343,7 +343,7 @@ def test_vllm_online_fp8_excludes_routers_and_conv1d_but_quantizes_mlp_and_attn(
         spec = qc.get_layer_quant_config(quantized_layer, use_online_quant=True)
         assert spec.quant_type == QuantType.per_Token, quantized_layer
 
-    # High-precision exclusions (routers, conv1d, separate ba, lm_head, vision)
+    # High-precision exclusions (routers, conv1d, separate ba, eh_proj, lm_head, vision)
     for excluded_layer in (
         "lm_head",
         "model.embed_tokens",
@@ -352,6 +352,8 @@ def test_vllm_online_fp8_excludes_routers_and_conv1d_but_quantizes_mlp_and_attn(
         "model.layers.0.mlp.gate",
         "model.layers.0.mlp.shared_expert_gate",
         "model.layers.0.block_sparse_moe.gate",
+        "model.layers.61.eh_proj",
+        "mtp.fc",
         "visual.blocks.0.attn.qkv",
     ):
         spec = qc.get_layer_quant_config(excluded_layer, use_online_quant=True)

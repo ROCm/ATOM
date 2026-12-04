@@ -414,17 +414,24 @@ def _vllm_kv_transfer_config(config: Any) -> dict:
 # (`atom/quant_spec.py`). ATOM's online quantizer does not expose a per-tensor
 # FP8 target; per-token activation / per-channel weight (`ptpc_fp8`) is finer-
 # grained and runs through AITER's PTPC FP8 GEMM on every supported arch.
+# `fp8_per_block` is intentionally left unbridged until verified end-to-end on
+# CDNA (use `--additional-config '{"online_quant_config": {"global_quant_config":
+# "per_block_fp8", ...}}'` when block-scale online quantization is desired).
 _VLLM_ONLINE_FP8_FORMAT_MAP: dict[str, str] = {
     "fp8": "ptpc_fp8",
     "fp8_per_channel": "ptpc_fp8",
     "fp8_per_tensor": "ptpc_fp8",
-    "fp8_per_block": "per_block_fp8",
 }
 
 # Modules kept in checkpoint precision when bridging vLLM online FP8 flags:
-# embeddings/LM/MTP/vision towers, 3D depthwise conv1d and separate GDN a/b/ba
-# projections, and MoE router gates (`*.mlp.gate` / `*.block_sparse_moe.gate`,
-# scoped with a leading dot so MLP `gate_proj` and `gate_up_proj` still quantize).
+# embeddings/LM/vision towers, `mtp.*`-prefixed draft modules (e.g. Qwen3-Next,
+# Qwen3.5, DeepSeek-V4) plus `*.eh_proj` (DeepSeek/MiMo MTP embedding-hidden
+# projection; DeepSeek/GLM4 MTP draft transformer layers live under
+# `model.layers.<N>` and follow the main model unless excluded via
+# `additional_config["online_quant_config"]`), 3D depthwise conv1d and separate
+# GDN a/b/ba projections, and MoE router gates (`*.mlp.gate` /
+# `*.block_sparse_moe.gate`, scoped with a leading dot so MLP `gate_proj` and
+# `gate_up_proj` still quantize).
 _VLLM_ONLINE_FP8_DEFAULT_EXCLUDES: tuple[str, ...] = (
     "lm_head",
     "*embed_tokens*",
@@ -435,6 +442,7 @@ _VLLM_ONLINE_FP8_DEFAULT_EXCLUDES: tuple[str, ...] = (
     "*.mlp.gate",
     "*.mlp.shared_expert_gate",
     "*.block_sparse_moe.gate",
+    "*.eh_proj",
     "*mtp*",
     "*visual*",
     "*vision_tower*",
@@ -475,8 +483,8 @@ def _vllm_online_quant_config(config: Any) -> dict[str, Any] | None:
     checkpoints are left alone so ATOM parses the checkpoint's own quantization
     config. Otherwise, an unquantized float checkpoint launched with vLLM's
     online FP8 flags (``--quantization fp8`` / ``fp8_per_channel`` /
-    ``fp8_per_tensor`` / ``fp8_per_block``) is bridged to ATOM's online
-    quantizer rather than silently staying in BF16.
+    ``fp8_per_tensor``) is bridged to ATOM's ``ptpc_fp8`` online quantizer
+    rather than silently staying in BF16.
     """
     additional_config = getattr(config, "additional_config", None) or {}
     if "online_quant_config" in additional_config:
