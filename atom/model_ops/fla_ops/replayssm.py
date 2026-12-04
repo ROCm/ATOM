@@ -2153,7 +2153,9 @@ def _replayssm_kda_fused_kernel(
         return
     slot = tl.load(slot_idx + i_n).to(tl.int64)
     coord_in = tl.load(conv_idx_in + i_n * stride_conv_idx_in).to(tl.int64)
-    if (slot < 0) | (coord_in < 0):
+    if (slot < 0) | (coord_in < 0):  # padded / idle batch entry
+        o_k = tl.arange(0, K)
+        zero_pad_output(o + (bos * HV + i_hv) * K + o_k, T, o_k < K, HV * K)
         return
     coord_out = tl.load(conv_idx + i_n * stride_conv_idx).to(tl.int64)
     if HAS_NUM_ACCEPTED:

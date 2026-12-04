@@ -301,3 +301,24 @@ def test_flush_folds_records_before_the_step_rewrites_them():
         torch.testing.assert_close(
             got["ckpt"][slot], replayed[slot], rtol=1e-5, atol=4e-6
         )
+
+
+@pytest.mark.parametrize("scene", ["T8_decode", "T20_fork_some_none"])
+def test_a_padded_sequence_writes_zero_rows(scene):
+    """As the recurrent kernels do: a sequence with no slot (CUDA-graph padding)
+    gets +0 output rows, whatever its buffer held, and the others are unchanged."""
+    lens, accepted, write_pos, fork = SCENES[scene]
+    inp = make_inputs(lens, write_pos)
+    a = step_args(lens, accepted, fork)
+    want, _ = run_fused(inp, a)
+    pad = len(lens) - 1
+    a["slot_idx"] = a["slot_idx"].clone()
+    a["slot_idx"][pad] = -1
+    out = torch.full_like(want, float("nan"))
+    got, _ = run_fused(inp, a, out)
+    rows = slice(sum(lens[:pad]), sum(lens))
+    assert torch.equal(got[rows], torch.zeros_like(got[rows]))
+    assert not torch.signbit(got[rows]).any()
+    keep = torch.ones(got.shape[0], dtype=torch.bool, device=got.device)
+    keep[rows] = False
+    assert torch.equal(got[keep], want[keep])
