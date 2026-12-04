@@ -41,7 +41,7 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 # lines stripped. vLLM keeps preparation inside its existing attention break;
 # native TokenGraph's fixed/live placement does not change the copied math.
 CORE_PREPARE_DIGEST = "9aa3c02a741f9b0b"
-CORE_FORWARD_DIGEST = "5e0b7a6b4b987668"
+CORE_FORWARD_DIGEST = "77109eb94d5f076a"
 
 
 @pytest.fixture
@@ -86,6 +86,7 @@ def test_plugin_forward_passes_fused_quant_into_capture_break(
             hidden_fp8=None,
             *,
             fused=False,
+            asm_prefill=False,
         ):
             calls.append(
                 (
@@ -99,6 +100,7 @@ def test_plugin_forward_passes_fused_quant_into_capture_break(
                     queries,
                     hidden_fp8,
                     fused,
+                    asm_prefill,
                 )
             )
 
@@ -110,7 +112,7 @@ def test_plugin_forward_passes_fused_quant_into_capture_break(
     )
     scale = torch.empty(1, 2, 1, dtype=torch.uint8) if fused_quant else None
     positions = object()
-    cache = SimpleNamespace(rope_positions=Mock(return_value=positions))
+    cache = SimpleNamespace(packed=False, rope_positions=Mock(return_value=positions))
     queries = SimpleNamespace(positions=object()) if bounded_queries else None
     step, rope = object(), object()
     kwargs = {"hidden_fp8": hidden_fp8} if fused_quant else {}
@@ -129,6 +131,7 @@ def test_plugin_forward_passes_fused_quant_into_capture_break(
     assert call[4] is cache and call[5] is step and call[6] is rope
     assert call[7] is queries and call[8] is hidden_fp8
     assert call[9] is False
+    assert call[10] is False
     attention._project_out.assert_called_once_with(
         attn_out, rope, queries.positions if bounded_queries else positions
     )
@@ -155,7 +158,7 @@ def test_plugin_forward_carries_mx_scale_across_the_break_as_bytes(
     hidden = torch.empty(1, 2, 32, dtype=torch.bfloat16)
     hidden_fp8 = torch.empty_like(hidden, dtype=torch.float8_e4m3fn)
     scale = torch.empty(1, 2, 1, dtype=torch.float8_e8m0fnu)
-    cache = SimpleNamespace(rope_positions=Mock(return_value=object()))
+    cache = SimpleNamespace(packed=False, rope_positions=Mock(return_value=object()))
 
     plugin_attention._forward(
         attention, hidden, scale, cache, object(), object(), None, hidden_fp8=hidden_fp8
@@ -166,7 +169,11 @@ def test_plugin_forward_carries_mx_scale_across_the_break_as_bytes(
     assert crossed.dtype == torch.uint8
     assert crossed.data_ptr() == scale.data_ptr() and crossed.shape == scale.shape
     assert args[7] is hidden_fp8
-    assert kwargs == {"hidden_scale_dtype": torch.float8_e8m0fnu, "fused": False}
+    assert kwargs == {
+        "hidden_scale_dtype": torch.float8_e8m0fnu,
+        "fused": False,
+        "asm_prefill": False,
+    }
 
 
 def test_plugin_attend_block_restores_the_mx_scale(plugin_attention):
@@ -372,6 +379,7 @@ def _core_forward() -> str:
             "_prepare_attention",
             "_prepare_attention_live",
             "_attention_inputs",
+            "_attend_a8w4_prefill",
             "_attend",
         )
         for fn in cls.body
@@ -451,6 +459,7 @@ def test_the_copy_still_covers_both_dispatch_arms():
         "rope_quant_window",
         "norm_rope_quant_window",
         "fused_sparse_attn_v41_paged_2src",
+        "_attend_a8w4_prefill",
         "_project_quantized_out",
     ):
         assert name in copy, f"the attention copy lost {name}"
@@ -515,15 +524,18 @@ def test_copied_model_and_staging_sources_have_not_drifted(
 
 
 @pytest.mark.parametrize("bounded", [False, True])
+@pytest.mark.parametrize("asm_prefill", [False, True])
 def test_plugin_fused_forward_owns_both_output_planes(
-    plugin_attention, core_attention, bounded
+    plugin_attention, core_attention, bounded, asm_prefill, monkeypatch
 ):
     calls = []
 
     class Attention:
         heads, head_dim, groups = 16, 64, 2
-        _use_fused_attention = staticmethod(lambda *args: True)
+        _use_fused_attention = staticmethod(lambda *args: not asm_prefill)
         _fused_output_buffers = core_attention._fused_output_buffers
+        wo_a = SimpleNamespace(runs_bf16=False)
+        softmax_scale = 0.5
 
         def _atom_v41_attend_block(self, *args, **kwargs):
             calls.append((args, kwargs))
@@ -540,8 +552,17 @@ def test_plugin_fused_forward_owns_both_output_planes(
         if bounded
         else None
     )
+    probe = Mock(return_value=True)
+    monkeypatch.setitem(
+        plugin_attention._forward.__globals__, "supports_fused_a8w4_prefill", probe
+    )
+    cache, step, rope = (
+        SimpleNamespace(packed=asm_prefill),
+        SimpleNamespace(decode=False),
+        object(),
+    )
     result = plugin_attention._forward(
-        model, hidden, hidden_scale, object(), object(), object(), queries
+        model, hidden, hidden_scale, cache, step, rope, queries
     )
     ((args, kwargs),) = calls
     values, scales, leading, dtype = model._project_quantized_out.call_args.args
@@ -551,7 +572,8 @@ def test_plugin_fused_forward_owns_both_output_planes(
     assert values.dtype == torch.float8_e4m3fn
     assert scales.shape == (rows, 2, 8 * model.head_dim // 32)
     assert scales.dtype == torch.float8_e8m0fnu
-    assert kwargs["fused"] is True
+    assert kwargs["fused"] is not asm_prefill
+    assert kwargs["asm_prefill"] is asm_prefill
     assert kwargs["attn_out_scale"].dtype == torch.uint8
     assert kwargs["attn_out_scale"].data_ptr() == scales.data_ptr()
     assert args[2].dtype == torch.uint8
@@ -562,6 +584,52 @@ def test_plugin_fused_forward_owns_both_output_planes(
     assert torch.all(scales.view(torch.uint8) == 127)
     model._project_out.assert_not_called()
     assert result is model._project_quantized_out.return_value
+    if asm_prefill:
+        probe.assert_called_once_with(
+            hidden, model.softmax_scale, rope, q_shape=(rows, 16, 64)
+        )
+    else:
+        probe.assert_not_called()
+
+
+def test_plugin_asm_prefill_delegates_with_unrotated_q(plugin_attention, monkeypatch):
+    hidden = torch.empty(1, 2, 32, dtype=torch.bfloat16)
+    kv = torch.empty(1, 2, 4, dtype=torch.bfloat16)
+    live = SimpleNamespace(requests=(object(),))
+    cache = SimpleNamespace(current_step=live)
+    model = SimpleNamespace(
+        heads=8,
+        head_dim=4,
+        index_stream=None,
+        compress_stream=None,
+        _fork_compress=Mock(),
+        project_qkv=Mock(return_value=(hidden, kv)),
+        qk_norm=Mock(return_value=(hidden, None, kv)),
+        _fork_select=Mock(),
+        wq_b=Mock(return_value=hidden),
+        _attend_a8w4_prefill=Mock(),
+    )
+    out = torch.empty((2, 1, 32), dtype=torch.float8_e4m3fn)
+    scales = torch.empty((2, 1, 1), dtype=torch.uint8)
+    rope = object()
+    join = Mock()
+    monkeypatch.setitem(plugin_attention._attend_block.__globals__, "join_stream", join)
+    plugin_attention._attend_block(
+        model,
+        out,
+        hidden,
+        None,
+        cache,
+        object(),
+        rope,
+        None,
+        attn_out_scale=scales,
+        asm_prefill=True,
+    )
+    join.assert_called_once_with(None, None)
+    query, *rest = model._attend_a8w4_prefill.call_args.args
+    assert query.shape == (1, 2, 8, 4) and query.data_ptr() == hidden.data_ptr()
+    assert rest == [kv, cache, live, rope, None, out, scales]
 
 
 @pytest.mark.parametrize("decode", [False, True])

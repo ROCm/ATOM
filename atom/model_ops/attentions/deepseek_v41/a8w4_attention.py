@@ -12,12 +12,14 @@ except ImportError:
     _asm_sparse_prefill_v41 = None
 
 
-def _a8w4_backend(query, softmax_scale, q_dtype):
+def _a8w4_backend(query, softmax_scale, q_dtype, q_shape=None):
     if envs.ATOM_DSV41_A8W4_ATTN == "off":
         return None
+    if q_shape is None:
+        q_shape = (query.shape[:-2].numel(), *query.shape[-2:])
     return get_mla_sparse_prefill_v41_backend(
         query.device,
-        (query.shape[:-2].numel(), *query.shape[-2:]),
+        q_shape,
         unified_kv_dtype=torch.uint8,
         softmax_scale=softmax_scale,
         q_dtype=q_dtype,
@@ -38,14 +40,14 @@ def supports_a8w4_attention(query, softmax_scale):
     return _a8w4_backend(query, softmax_scale, torch.float8_e4m3fn) is not None
 
 
-def supports_fused_a8w4_prefill(query, softmax_scale, rope):
+def supports_fused_a8w4_prefill(query, softmax_scale, rope, *, q_shape=None):
     """Check the raw-Q, quantized-output ASM interface."""
     return (
         _asm_sparse_prefill_v41 is not None
         and query.dtype == torch.bfloat16
         and rope.rope_dim == 64
         and rope.cos_cache.dtype == rope.sin_cache.dtype == torch.bfloat16
-        and _a8w4_backend(query, softmax_scale, torch.bfloat16) == "asm"
+        and _a8w4_backend(query, softmax_scale, torch.bfloat16, q_shape) == "asm"
     )
 
 
