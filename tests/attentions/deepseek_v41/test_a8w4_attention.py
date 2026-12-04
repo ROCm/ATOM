@@ -14,9 +14,11 @@ require_gpu_stack("aiter", reason="V4.1 device attention needs AITER")
 
 from atom.model_ops.attentions.deepseek_v41.a8w4_attention import (
     supports_a8w4_attention,
+    supports_fused_a8w4_prefill,
 )
 from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
 from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
+    dequantize_rows,
     sparse_attn_v41_paged_2src,
 )
 from atom.model_ops.attentions.deepseek_v41.metadata import BatchStep, RequestSpan
@@ -44,11 +46,15 @@ def nvfp4(planes):
     return values * scale.view(torch.float8_e4m3fn).float().repeat_interleave(16, -1)
 
 
-def make_case(heads, decode, ratio=2, *, cache_dtype="fp4"):
+def make_case(heads, decode, ratio=2, *, cache_dtype="fp4", legacy_only=True):
     if not torch.cuda.is_available():
         pytest.skip("GPU required")
     query = torch.empty(1, 4, heads, 512, device="cuda", dtype=torch.bfloat16)
-    if cache_dtype == "fp4" and not supports_a8w4_attention(query, 512**-0.5):
+    if (
+        legacy_only
+        and cache_dtype == "fp4"
+        and not supports_a8w4_attention(query, 512**-0.5)
+    ):
         pytest.skip("This AITER/device combination has no A8W4 backend")
     torch.manual_seed(7407 + heads + ratio)
     geo = V41PoolGeometry(
@@ -189,6 +195,48 @@ def test_a8w4_matches_dequantized_attention(heads, decode, ratio, splits):
     output, inputs = run_case(case, splits)
     expected = reference(case, inputs)
     torch.testing.assert_close(output, expected, rtol=0.03, atol=0.02)
+
+
+@torch.inference_mode()
+def test_fused_a8w4_prefill_matches_dequantized_attention(monkeypatch):
+    from atom.models.deepseek_v41.attention import Attention
+
+    monkeypatch.setenv("ATOM_DSV41_A8W4_ATTN", "auto")
+    case = make_case(64, False, legacy_only=False)
+    if not supports_fused_a8w4_prefill(case.query, 512**-0.5, case.rope):
+        pytest.skip("This AITER/device combination has no fused A8W4 prefill")
+
+    cache, step = case.cache, case.step
+    step.begin_forward()
+    step.selected[0] = case.selected
+    q8 = cache.query_fp8(case.query, a8w4=True)
+    cache.rotate_query(case.query.clone(), case.rope, step.positions, q8)
+    source, _ = cache.rope_quant_window(0, None, case.kv, case.rope, step, a8w4=True)
+    indices = cache.attention_indices(case.spec, step, a8w4=True)
+    expected = reference(
+        case,
+        (
+            tuple(part.flatten(0, 1) for part in q8),
+            cache.main_view(case.spec.kv_owner),
+            source,
+            indices,
+        ),
+    )
+    case.rope(expected.unsqueeze(0), step.positions, inverse=True)
+
+    owner = SimpleNamespace(
+        spec=case.spec, attn_sink=case.sink, softmax_scale=512**-0.5
+    )
+    owner._attend = Attention._attend.__get__(owner)
+    out = torch.empty((4, 8, 4096), device="cuda", dtype=torch.float8_e4m3fn)
+    scale = torch.empty((4, 8, 128), device="cuda", dtype=torch.uint8)
+    raw_query = case.query.clone()
+    Attention._attend_a8w4_prefill(
+        owner, case.query, case.kv, cache, step, case.rope, None, out, scale
+    )
+    torch.testing.assert_close(case.query, raw_query, rtol=0, atol=0)
+    actual = dequantize_rows(out, scale).view_as(expected)
+    torch.testing.assert_close(actual, expected.float(), rtol=0.13, atol=0.0625)
 
 
 @pytest.mark.parametrize("heads", [64, 128])
