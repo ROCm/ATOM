@@ -197,8 +197,9 @@ class DraftBlock(Block):
             moe_quant_config=moe_quant_config,
             alt_stream=alt_stream,
             # EPLB never places a draft layer (`_eplb_owns_layer`): redundant
-            # slots there would only widen its expert layout (384 + R physical
-            # experts) off the layout MegaMoE's fused routes serve.
+            # slots there would only widen its expert layout (the draft's
+            # routed experts + R physical experts, 128 + R on V4.1-Flash) off
+            # the layout MegaMoE's fused routes serve.
             enable_eplb=False,
         )
         if stage == 0:
