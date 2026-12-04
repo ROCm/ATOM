@@ -35,7 +35,7 @@ Measured on cv350 (MI350X, gfx950) with aiter main `78a14ae5d`, the Wan2.2 table
 - **Host-bound:** the FlyDSL encode is host-bound (GPU kernels are 57% of its wall time), so its time follows host CPU load.
 - **Share of a GRPO step:** the VAE is about 0.4% of a step, so FlyDSL saves about 0.07% of an optimizer step.
 - **Triton path:** 30 / 30 calls on aiter. The ternary check is bit-exact on 15 / 16 convolutions; one Winograd route is reported, not asserted.
-- **Correctness only:** the Triton backend is here for the correctness checks and is not tuned for these shapes; the timings in the table are FlyDSL's. The ms that `verify_vae.py` prints come from 5 iterations and are indicative only.
+- **Correctness only:** the Triton backend is here for the correctness checks and is not tuned for these shapes; the table has no Triton timings. The ms that `verify_vae.py` prints come from 5 iterations and are indicative only.
 
 ## Correctness
 
