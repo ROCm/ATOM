@@ -268,7 +268,9 @@ class _RouterGemm(torch.autograd.Function):
 
 def router_gemm(x, weight):
     """Gate logits ``x @ weight.T`` (x (M, K), weight (E, K), bf16 out, fp32
-    accumulation); each row is independent of M. Backward is plain matmul."""
+    accumulation); each row is independent of M. Backward is plain matmul.
+    K % 512 == 0 and E % 16 == 0 (ValueError otherwise): a model whose hidden
+    size or expert count is not aligned has to leave ATOMRL_BI_ROUTER_GEMM off."""
     if torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad):
         return _RouterGemm.apply(x, weight)
     return _router_gemm_launch(x, weight)

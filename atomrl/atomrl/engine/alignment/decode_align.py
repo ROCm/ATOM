@@ -115,6 +115,11 @@ def _step_spans(new_tokens, ends):
     for new, end in zip(new_tokens, ends):
         new = int(new)
         end = int(end)
+        if new < 0 or end < new:
+            raise ValueError(
+                f"decode step has {new} new tokens for a context of {end}; "
+                "the new rows must be a tail of the context"
+            )
         spans.append((row, row + new, end - new, end))
         row += new
     return spans
@@ -511,10 +516,12 @@ def _pool_grow(module, like):
     if pool is not None and pool[0].shape[0] >= _num_slots * cap:
         return pool
     slots = (max(_num_slots, 1) + 7) // 8 * 8
-    k = torch.empty(
+    # Zeros, as in ``_pool_fixed``: a slot-assignment bug that reads rows nobody
+    # wrote then attends over zeros instead of whatever the allocator left there.
+    k = torch.zeros(
         (slots * cap, *like.shape[1:]), dtype=like.dtype, device=like.device
     )
-    v = torch.empty_like(k)
+    v = torch.zeros_like(k)
     if pool is not None:
         k[: pool[0].shape[0]].copy_(pool[0])
         v[: pool[1].shape[0]].copy_(pool[1])

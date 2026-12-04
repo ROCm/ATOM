@@ -46,6 +46,8 @@ from atomrl.moe.batch_invariant_experts import (
 _BLOCK = 128
 _FP8_MAX = 448.0
 _INV_FP8_MAX = (torch.ones((), dtype=torch.float32) / _FP8_MAX).item()
+# Floor of a block scale, so an all-zero block divides by a normal number.
+_FP32_TINY = torch.finfo(torch.float32).tiny
 # aiter's per_1x128 heuristic picks block_m 16 at 16 tokens and 64 at 4096.
 _SMALL_TOKEN = 16
 _PIN_TOKEN = 4096
@@ -108,7 +110,7 @@ def quant_weight_atom(w):
             n_cb,
             _FP8_MAX,
             _INV_FP8_MAX,
-            torch.finfo(torch.float32).tiny,
+            _FP32_TINY,
             BLOCK=_BLOCK,
             num_warps=8,
         )

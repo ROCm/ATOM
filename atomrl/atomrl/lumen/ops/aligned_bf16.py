@@ -93,6 +93,7 @@ def _rowinv_mm_kernel(
 
 _TABLE_PATH = Path(__file__).parent / "configs" / "rowinv_mm_tiles_gfx950.csv"
 _INF = 1 << 62
+_MIN_BLOCK_K = 16
 
 
 @functools.cache
@@ -125,6 +126,14 @@ def _config(m: int, n: int, k: int):
     bm, bn, bk, warps, stages = cfg
     while k % bk:
         bk //= 2
+    # tl.dot needs a K tile of at least 16. Rows of the shipped table are powers
+    # of two and ``supports`` needs K % 32 == 0, so they stop at 16 or more; a
+    # custom ATOMRL_ROWINV_TABLE with another BLOCK_K could halve down to 1.
+    if bk < _MIN_BLOCK_K:
+        raise ValueError(
+            f"rowinv_mm: no BLOCK_K >= {_MIN_BLOCK_K} divides K={k} "
+            f"(table row {cfg}); fix the BLOCK_K of the ATOMRL_ROWINV_TABLE row"
+        )
     return bm, bn, bk, warps, stages
 
 
