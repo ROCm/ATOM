@@ -327,7 +327,9 @@ def test_a_failure_that_leaves_the_all_reduce_buffers_unequal_can_be_retried_whe
     result = handler._handle_recapture({})["result"]
 
     assert result["status"] == "failed" and result["restart_required"] is False
-    assert handler.graphs_fault[0] == "failed", "an ordinary failure: the next call tries"
+    assert (
+        handler.graphs_fault[0] == "failed"
+    ), "an ordinary failure: the next call tries"
     handler.runner_mgr = _Runners(_rank("ok", ca_recoverable=True))
     assert handler._handle_recapture({})["result"]["status"] == "ok"
     assert handler.graphs_fault is None
@@ -638,7 +640,12 @@ def test_the_all_reduce_graph_buffers_are_released_after_the_graphs_and_before_t
 
     report = model_runner.ModelRunner.recapture_graphs(runner)
 
-    assert log == ["release_cudagraphs", "release_graph_buffers", "empty_cache", "capture"]
+    assert log == [
+        "release_cudagraphs",
+        "release_graph_buffers",
+        "empty_cache",
+        "capture",
+    ]
     assert report["status"] == "ok" and report["ca_recoverable"] is True
 
 
