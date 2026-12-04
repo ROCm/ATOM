@@ -1686,7 +1686,7 @@ class Indexer(nn.Module):
             )
         if self._layout == MFMA:
             return IndexCache(self.kv_cache, self.kv_scale, self.kv_cache.size(2), MFMA)
-        # The row-group readers' packed-dword scale contract (N_PHYS == 1)
+        # The mqa_rowgroup readers' packed-dword scale contract (N_PHYS == 1)
         # holds at 64 rows a block only: fail loudly on any other.
         assert self.kv_cache.size(3) == 64, (
             f"FP4 indexer requires 64 CSA rows per block, got "

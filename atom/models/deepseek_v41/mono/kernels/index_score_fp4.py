@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""K2a's indexer scores on the FP4 index plane: 8-row pages in the row-group
+"""K2a's indexer scores on the FP4 index plane: 8-row pages in the mqa_rowgroup
 layout (aiter ``pa_mqa_logits_fp4_rowgroup``, page 8), E2M1 keys with an E8M0
 per 32 dims, E2M1 queries with theirs. The logits and block maxima land where
 ``index_score``'s do (``ilog`` / ``ibmax``, then the ISF flags), so the
@@ -24,12 +24,16 @@ alone.
 The CTA stages the piece's query rows in LDS and its waves walk the task's
 64-key steps side by side, DEPTH steps of keys in flight. A wave scores every
 row of the piece off each key load (one 16x16x128 scaled MFMA per row, head
-tile and key tile); lane (g, l) of tile nt holds key 4 l + nt, so its page is
-looked up once a step and its four tiles' scales are one dword. Two
-permlane32 swaps and a permlane16 swap leave lane (g, l) with key 4 l + g's
-logit: one dword store a row covers the step. The row-group kernel's
-arithmetic, step for step (relu as x + |x| against half the weight, the
-lane's heads in one fma chain, then the swaps): its logits bit for bit.
+tile and key tile); which key a tile's column holds is ``_col_key``'s (on the
+page-8 plane lane (g, l) of tile nt holds key 4 l + nt, so its page is looked
+up once a step and its four tiles' scales are one dword; on the FP4_MFMA
+plane a tile is two blocks' rows, its loads whole lines). Two permlane32
+swaps and a permlane16 swap leave lane (g, l) with tile g's column l's logit
+(``_lane_key``): one dword store a row covers the step. The model's
+arithmetic: relu(q . k) times the head's weight, the lane's heads in one fma
+chain, then the swaps -- the mqa_rowgroup kernel's logits bit for bit but
+where its relu as x + |x| against half the weight differs (a subnormal half
+weight, an infinite q . k).
 """
 
 import flydsl.expr as fx
@@ -37,7 +41,6 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
-from flydsl.expr import math as fmath
 from flydsl.expr.typing import Int32, T, as_ir_value
 
 from atom.models.deepseek_v41.mono import index_plan as ip
@@ -45,15 +48,19 @@ from atom.models.deepseek_v41.mono.kernels.index_query import (
     await_queries,
     step_queried,
 )
+from atom.mono.device.key_walk import WalkModel, pair_split, walk
 from atom.mono.device.mx import FP4, mfma_scaled
 from atom.mono.device.ops import (
     CM_DEV,
+    butterflies,
     butterfly,
-    fresh,
+    byte_perm,
     global_load,
     ld_i32,
     permlane_swap,
+    pin_v,
     rsrc,
+    swizzle,
     traced,
 )
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
@@ -72,7 +79,10 @@ ROWS_LDS_WORDS = BOUNDS_AT + ip.WALK_ROWS
 # waves whose threads hold the rows' words
 ROW_WAVES = -(-ROW_WORDS // (4 * 64))
 DEPTH = 2  # steps of keys a wave has in flight
-OLDER_SHARE = 55  # percent of a SIMD pair's steps the older wave walks
+# a SIMD pair's waves' relative time a step, side by side (issue goes to the
+# older wave first), over a power of two (``key_walk.pair_split``: a shift,
+# no division)
+OLDER_STEP, YOUNGER_STEP = 7, 9
 N_KV = 5  # a step's key buffer: four tiles and their scales
 # a REINDEX task's fewest chunks: a step a wave
 REINDEX_TASK_CHUNKS = WAVES * ip.STEP // ip.CHUNK
@@ -82,7 +92,8 @@ FLT_MAX = 3.4028234663852886e38
 
 def _vop(asm, *args):
     """One unpacked f32 op in asm: the SLP vectorizer would pair it into a
-    packed op, which does not co-issue in an MFMA's shadow."""
+    packed op, which does not co-issue in an MFMA's shadow. Its operands must
+    be VALU results: LLVM inserts no MFMA -> VALU wait states before an asm."""
     return fx.Float32(
         llvm.inline_asm(
             T.f32,
@@ -122,6 +133,51 @@ def _lane_lg(tid):
     thread id: LLVM recomputes it at a use instead of holding it, a VGPR the
     walk needs, from the stage's start to its end (a spill at 256 VGPRs)."""
     return tid & 15, (tid >> 4) & 3
+
+
+# A step's 64 keys over the MFMA's 4 tiles of 16 columns. Which key tile t's
+# column n holds (``_col_key``) is free -- a column's dot products are its
+# own, the head reduction's order the same for every column -- and it fixes
+# the rest: the key loads (``_keys``), the key lane (l, g)'s logits are of
+# after the head reduction (tile g's column l: ``_lane_key``), that key's
+# block (``_lane_block``) and the block reductions. The page-8 plane: key
+# 4 n + t (lane (l, g) ends with key 4 l + g). The FP4_MFMA plane: key
+# 16 t + n -- a tile's columns are 2 blocks' 8 rows, so a key load (its
+# 16-byte chunk of a block's 128 B line, a line a (block, g)) fills whole
+# lines, 8 an instruction.
+MFMA_TILE_KEYS = 16
+
+
+def _col_key(c, t, n, base=0):
+    """The key MFMA tile t's column n holds, past ``base`` (a step's first
+    key, added first: the sum's order every use's)."""
+    if const_expr(c["index_mfma"]):
+        return base + t * MFMA_TILE_KEYS + n
+    return base + n * 4 + t
+
+
+def _lane_key(c, l, g, base=0):
+    """The key lane (l, g)'s logits are of after the head reduction: tile
+    g's column l (``_step_logits``'s swaps), past ``base``."""
+    return _col_key(c, g, l, base)
+
+
+def _page_block(c, l):
+    """The block (of a step) whose page lane l looks up (``_page``): the
+    page-8 plane's tiles read l // 2's; on the FP4_MFMA plane block b sits at
+    lane (b & 1) << 3 | (b >> 1) << 1, so tile t's column l (block 2 t + l //
+    PAGE) finds its page at lane (l & PAGE) | 2 t: one swizzle a tile
+    (``_mfma_keys``)."""
+    if const_expr(c["index_mfma"]):
+        return ((l >> 1) & 3) << 1 | (l >> 3) & 1
+    return l // 2
+
+
+def _lane_block(c, l, g):
+    """``_lane_key(c, l, g) // PAGE``, one shift on either plane."""
+    if const_expr(c["index_mfma"]):
+        return g * (MFMA_TILE_KEYS // PAGE) + l // PAGE
+    return l // 2
 
 
 def _read_all(args):
@@ -206,7 +262,7 @@ def _stage_rows(c, lead, span, first_keys=None):
 
 def _rows(c, rows):
     """The piece's first ``rows`` rows as a wave holds them, from LDS:
-    (bound, query operands [mi], scale dword, half-weights [mi][e]) a row;
+    (bound, query operands [mi], scale dword, weights [mi][e]) a row;
     rows past the span repeat its last and write nothing (bound 0)."""
     lds = c["sel_lds"]["keys"]
     l, g = _lane_lg(c["tid"])
@@ -227,54 +283,98 @@ def _rows(c, rows):
                     row + (Q_WORDS + QS_WORDS + mi * 16 + g * 4), result_type=v4
                 )
             ).bitcast(fx.Float32)
-            w.append([w4[e] * fx.Float32(0.5) for e in range(4)])
+            w.append([w4[e] for e in range(4)])
         out.append((bound, q, qs, w))
     return out
 
 
 def _page(c, trow, st):
-    """This lane's page of step st: keys 4 l .. 4 l + 3, off table row
+    """This lane's page of step st: block ``_page_block``'s, off table row
     ``trow``, whose entries name 2 ** ishift pages each (a request's PAGE
     table; a REINDEX token's candidates, ishift 0)."""
     a, l = _stage_args(c), _lane_lg(c["tid"])[0]
     shift = a["ishift"]
-    blk = fx.min(st * (ip.STEP // PAGE) + l // 2, (a["itab_len"] << shift) - 1)
+    blk = fx.min(
+        st * (ip.STEP // PAGE) + _page_block(c, l), (a["itab_len"] << shift) - 1
+    )
     entry = ld_i32(a["itab"], trow * a["itab_stride"] + (blk >> shift))
     return (entry << shift) | (blk & ((fx.Int32(1) << shift) - 1))
 
 
-def _keys(c, page, nt):
-    """A step's four key tiles (16 B a lane each) and their scales (a dword);
+def _keys(c, page, nt, tiles=None):
+    """A step's four key tiles (16 B a lane each: the K block g of tile t's
+    column l key, ``_col_key``) and their scales (a dword, tile t's byte t);
     ``nt``: nontemporal, for keys no other wave reads (a piece's rows all on
     one wave) -- not a REINDEX row's candidate pages, its request's other
-    rows' too."""
+    rows' too. ``page``: this lane's (``_page``); ``tiles``: its tiles'
+    pages if swizzled ahead (``_tile_pages``)."""
     a = _stage_args(c)
     l, g = _lane_lg(c["tid"])
+    if const_expr(c["index_mfma"]):
+        return _mfma_keys(c, _tile_pages(c, page) if tiles is None else tiles, nt)
     # 64-bit addresses: a pool past 4 GiB is out of a buffer offset's reach
     page = fx.Int64(page)
-    if const_expr(c["index_mfma"]):
-        # A logical page names eight rows inside a 64-row OPUS group.
-        # Keep this scorer's 16x16x128 operands and query layout: only the
-        # key/scale addresses change, preserving Mono's accumulation order.
-        group = page // 8
-        row = (page % 8) * 8 + fx.Int64((l % 2) * 4)
-        base = a["plane"] + group * 4096 + fx.Int64(g * 1024) + row * 16
-        kv = [fx.Vector(global_load(base + t * 16, 4, nt)) for t in range(4)]
-        scale_base = (
-            a["pscale"] + group * 256 + fx.Int64((g % 2) * 128) + (row % 32) * 4
-        )
-        byte = fx.Int32(g // 2 * 2) + fx.Int32(row // 32)
-        kvs = fx.Int32(0)
-        for t in range_constexpr(4):
-            word = fx.Int32(global_load(scale_base + t * 4))
-            kvs = kvs | (((word >> (byte * 8)) & 255) << (t * 8))
-        return kv, kvs
     kvs = fx.Int32(
         global_load(a["pscale"] + page * PAGE_SCALES + fx.Int64(g * 8 + (l % 2) * 4))
     )
     base = a["plane"] + page * PAGE_BYTES + fx.Int64(g * 32 + (l % 2) * 16)
     kv = [fx.Vector(global_load(base + t * 128, 4, nt)) for t in range(4)]
     return kv, kvs
+
+
+def _tile_pages(c, page):
+    """On the FP4_MFMA plane, tile t's page for this lane (block 2 t + l //
+    PAGE's, ``_col_key``) off ``page`` (``_page``'s): the lanes (l & PAGE) |
+    2 t hold it (``_page_block``), one swizzle a tile -- bit 4 (g's low bit)
+    kept, the swizzle works within 32 lanes. None on the page-8 plane."""
+    if const_expr(not c["index_mfma"]):
+        return None
+    return [swizzle(page, 0b11000, 2 * t) for t in range(4)]
+
+
+def _mfma_keys(c, pages, nt):
+    """``_keys`` on the FP4_MFMA plane, ``pages`` the tiles' (``_tile_pages``).
+    A logical page names eight rows inside a 64-row OPUS group: K block g of
+    its row r is 16 B at group * 4096 + g * 1024 + (page % 8) * 128 + r * 16,
+    its E8M0 byte g // 2 * 2 + row // 32 of the word at group * 256 + (g % 2)
+    * 128 + (row % 32) * 4 (row = (page % 8) * 8 + r). Tile t's column l is
+    key ``_col_key`` -- block 2 t + l // PAGE's row l % PAGE -- so a tile's
+    lanes read 8 whole lines. Pages are >= 0 (the block-table writers'
+    checks): a group's 64-bit offset off one shift, the rest disjoint bit
+    fields of one 32-bit word; the scale bytes picked two words a
+    ``byte_perm``."""
+    a = _stage_args(c)
+    l, g = _lane_lg(c["tid"])
+    r = l % PAGE
+    key_lane = g * 1024 + r * 16  # bits 4..6, 10..11; (page % 8) * 128: 7..9
+    scale_lane = (g % 2) * 128 + r * 4  # bits 2..4, 7; (page % 4) * 32: 5..6
+    kv, words, halves = [], [], []
+    for p in pages:
+        group = fx.Int64(p >> 3)
+        kv.append(
+            fx.Vector(
+                global_load(
+                    a["plane"] + (group << 12) + fx.Int64(((p & 7) << 7) | key_lane),
+                    4, nt,
+                )
+            )
+        )  # fmt: skip
+        words.append(
+            fx.Int32(
+                global_load(
+                    a["pscale"] + (group << 8) + fx.Int64(((p & 3) << 5) | scale_lane)
+                )
+            )
+        )
+        # the high half of a group's rows (row // 32) picks the word's byte
+        halves.append((p >> 2) & 1)
+    # tile t's byte g // 2 * 2 + its half, at byte t: two tiles' bytes a
+    # ``byte_perm`` (0..3 the low word's, 4..7 the high one's, 0x0c zero)
+    first = g // 2 * 2
+    sel = first | (first + 4) << 8 | 0x0C0C0000
+    lo = byte_perm(words[1], words[0], sel + halves[0] + (halves[1] << 8))
+    hi = byte_perm(words[3], words[2], sel + halves[2] + (halves[3] << 8))
+    return kv, lo | (hi << 16)
 
 
 def _first_keys(c, pages, nt):
@@ -287,55 +387,200 @@ def _first_keys(c, pages, nt):
     return init + pages[DEPTH:]
 
 
-@traced
-def _step(c, lead, rows, outs, kv, kvs, st, after_mfmas):
-    """Step st's logits of every row (and block maxima on a candidate
-    producer); ``after_mfmas`` once its keys are read."""
+def _logit_windows(c, lead, span, rows):
+    """Where a walk's logits go (``_put_logits``). A build without the
+    prefilter: a buffer a row, its bound's columns (a column past it
+    dropped). A prefiltering build's, whose larger kernel leaves the walk no
+    SGPRs for six: one buffer over the piece's ``span`` rows (a row past it
+    dropped), a row's columns past its bound -- inside its piece's last
+    scored step -- written too: no reader takes them (a row's lists rank
+    its bound's columns; one within its candidates none past its bound,
+    ``index_plan.candidate_bound``)."""
     a = _stage_args(c)
-    l, g = _lane_lg(c["tid"])
-    zero = fx.Vector.filled(4, 0.0, fx.Float32)
-    per_tile = []
-    for nt in range_constexpr(4):
-        # raised while a tile's MFMAs issue, so the SIMD's other wave is not
-        # interleaved into the burst
-        rocdl.s_setprio(1)
-        accs = [
-            [
-                mfma_scaled(q[mi], kv[nt], zero, qs, kvs, FP4, FP4, mi, nt)
-                for mi in range(M_TILES)
-            ]
-            for _, q, qs, _ in rows
+    if const_expr(not c["index_prefilter"]):
+        return [
+            rsrc(
+                a["ilog"] + fx.Int64(lead + r) * fx.Int64(a["lstride"]) * 4,
+                rows[r][0] * fx.Int32(4),
+            )
+            for r in range(len(rows))
         ]
-        rocdl.s_setprio(0)
-        if const_expr(nt == 3):
-            rocdl.sched_barrier(0)
-            after_mfmas()
-            rocdl.sched_barrier(0)
-        sums = []
-        for r in range_constexpr(len(rows)):
-            w = rows[r][3]
-            total = None
-            for mi in range_constexpr(M_TILES):
-                for e in range_constexpr(4):
-                    x = fx.Float32(accs[r][mi][e])
-                    t = x + fx.Float32(fmath.absf(x))
-                    total = (
-                        _vop("v_mul_f32 $0, $1, $2", t, w[mi][e])
-                        if total is None
-                        else _vop("v_fma_f32 $0, $1, $2, $3", t, w[mi][e], total)
-                    )
-            sums.append(total)
-        per_tile.append(sums)
-    key = st * ip.STEP + l * 4 + g
+    return rsrc(
+        a["ilog"] + fx.Int64(lead) * fx.Int64(a["lstride"]) * 4,
+        a["lstride"] * span * 4,
+    )
+
+
+def _put_logits(c, logits, r, key, logit):
+    """Row r's logit of column ``key`` into ``_logit_windows``' ``logits``."""
+    if const_expr(isinstance(logits, list)):
+        bo.buffer_store(logit, logits[r], key, cache_modifier=CM_DEV)
+    else:
+        at = key + _stage_args(c)["lstride"] * r
+        bo.buffer_store(logit, logits, at, cache_modifier=CM_DEV)
+
+
+def _weighted(acc, w):
+    """One (row, key tile)'s logit before the swaps: relu of each head's
+    q . k times the head's weight, the lane's heads in one fma chain."""
+    total = None
+    for mi in range_constexpr(M_TILES):
+        for e in range_constexpr(4):
+            # the compiler's relu: its MFMA read gets LLVM's wait states,
+            # which an asm does not
+            t = fx.Float32(acc[mi][e]).maximumf(fx.Float32(0.0))
+            total = (
+                _vop("v_mul_f32 $0, $1, $2", t, w[mi][e])
+                if total is None
+                else _vop("v_fma_f32 $0, $1, $2, $3", t, w[mi][e], total)
+            )
+    return total
+
+
+def _step_lanes(c):
+    """What a step computes before its rows (``WalkModel.prologue``): the
+    lane's (l, g) and the MFMAs' zero accumulator."""
+    l, g = _lane_lg(c["tid"])
+    return l, g, fx.Vector.filled(4, 0.0, fx.Float32)
+
+
+def _burst(lanes, row, kv, kvs):
+    """A row's scaled FP4 MFMAs over a step's four key tiles, a tile's
+    results per head tile (``WalkModel.burst``)."""
+    _, q, qs, _ = row
+    return [
+        [
+            mfma_scaled(q[mi], kv[nt], lanes[2], qs, kvs, FP4, FP4, mi, nt)
+            for mi in range(M_TILES)
+        ]
+        for nt in range(4)
+    ]
+
+
+@traced
+def _step_logits(c, lead, logits, blocks, lanes, rows, per_row, st):
+    """Step st's logits of every row from its tiles' chains
+    (``WalkModel.finish``), and block maxima on a candidate producer
+    (``blocks``: a prefiltering build's piece's ``_block_mode``, None in a
+    build without the prefilter)."""
+    a = _stage_args(c)
+    l, g, _ = lanes
+    key = _lane_key(c, l, g, st * ip.STEP)
     totals = []
     for r in range_constexpr(len(rows)):
-        p = [per_tile[nt][r] for nt in range(4)]
+        p = per_row[r]
         lo = _swap_add(32, p[0], p[2])
         hi = _swap_add(32, p[1], p[3])
         totals.append(_swap_add(16, lo, hi))
-        bo.buffer_store(totals[r], outs[r], key, cache_modifier=CM_DEV)
-    if a["iprod"] != 0:
-        _block_maxima(c, lead, rows, totals, key, st)
+        _put_logits(c, logits, r, key, totals[r])
+    if const_expr(blocks is None):
+        if a["iprod"] != 0:
+            _block_maxima(c, lead, rows, totals, key, st)
+    else:
+        # one branch a step, as without the prefilter: the piece's blocks
+        # (``_block_mode``) decide which
+        if blocks != NO_BLOCKS:
+            if blocks == BLOCK_MAXIMA:
+                _block_maxima(c, lead, rows, totals, key, st)
+            else:
+                _block_keys(c, lead, rows, totals, key, st)
+
+
+# what a walk's steps write past the logits (``_block_mode``)
+NO_BLOCKS, BLOCK_MAXIMA, BLOCK_KEYS = 0, 1, 2
+
+
+def _block_mode(c, rows, keys):
+    """What a prefiltering build's walk writes past its piece's logits, read
+    once a piece: a candidate producer's block maxima (``_block_maxima``),
+    on a prefiltering step (``keys``) a piece reaching past TOPK blocks its
+    block keys (``_block_keys``), else nothing."""
+    longest = rows[0][0]
+    for r in range_constexpr(1, len(rows)):
+        longest = fx.max(longest, rows[r][0])
+    mode = (_stage_args(c)["iprod"] != 0).select(Int32(BLOCK_MAXIMA), Int32(NO_BLOCKS))
+    return (keys & ip.prefilters(longest)).select(Int32(BLOCK_KEYS), mode)
+
+
+def _sortable(bits):
+    """Float bits ``bits`` as an Int32 whose signed order is the selection's
+    (``select.order_key``'s unsigned one: a negative value's magnitude bits
+    flipped, NaN and the infinities ranked as the select ranks them, -0
+    below +0). Its own inverse."""
+    return bits ^ (bits < 0).select(Int32(0x7FFFFFFF), Int32(0))
+
+
+def _swap_max_i(off, x, y):
+    """``_swap_max`` of ``_sortable`` keys."""
+    a, b = permlane_swap(off, x, y)
+    return fx.max(a, b)
+
+
+@traced
+def _block_keys(c, lead, rows, totals, key, st):
+    """A prefiltering FULL row's block maxima of step st
+    (``index_plan.prefilters``): each 8-key block's best visible logit under
+    the selection's order (``_sortable``), nothing ignored, capped or pinned --
+    what keeps the prefilter's selection the whole row's. The lanes and the
+    reductions as ``_block_maxima``'s, on the keys."""
+    a = _stage_args(c)
+    l, g = _lane_lg(pin_v(c["tid"]))
+    lowest = Int32(-(1 << 31))
+    vals = [
+        (key < rows[r][0]).select(_sortable(totals[r].bitcast(Int32)), lowest)
+        for r in range(len(rows))
+    ]
+    if const_expr(c["index_mfma"]):
+        best, row, bound, blk, holds = _column_blocks(c, rows, vals, st)
+        if holds & (blk < ip.blocks(bound)):
+            bo.buffer_store(
+                _sortable(best), rsrc(a["ibmax"]), (lead + row) * a["bstride"] + blk,
+                cache_modifier=CM_DEV,
+            )  # fmt: skip
+        return
+    if const_expr(len(rows) == ip.WALK_ROWS):
+        h01, h23, h45 = (_swap_max_i(32, vals[i], vals[i + 1]) for i in (0, 2, 4))
+        packed = [_swap_max_i(16, h01, h23), _swap_max_i(16, h45, h45)]
+        quarter_rows = ((0, 2, 1, 3), (4, 4, 5, 5))
+    else:
+        packed = [butterfly(v, (16, 32), fx.max) for v in vals]
+        quarter_rows = tuple((r,) * 4 for r in range(len(rows)))
+    blk = st * (ip.STEP // PAGE) + _lane_block(c, l, g)
+    for k in range_constexpr(len(packed)):
+        best = _sortable(butterfly(packed[k], (1,), fx.max))
+        row = fx.Int32(quarter_rows[k][0])
+        bound = rows[quarter_rows[k][0]][0]
+        for q in range_constexpr(1, 4):
+            here = g == q
+            row = here.select(fx.Int32(quarter_rows[k][q]), row)
+            bound = here.select(rows[quarter_rows[k][q]][0], bound)
+        first = None
+        for q in range_constexpr(4):
+            if const_expr(quarter_rows[k][q] not in quarter_rows[k][:q]):
+                first = (g == q) if first is None else first | (g == q)
+        if first & (l % 2 == 0) & (blk < ip.blocks(bound)):
+            bo.buffer_store(
+                best, rsrc(a["ibmax"]), (lead + row) * a["bstride"] + blk,
+                cache_modifier=CM_DEV,
+            )  # fmt: skip
+
+
+def _column_blocks(c, rows, vals, st):
+    """The FP4_MFMA plane's blocks (``_col_key``): a block is 8 consecutive
+    lanes of one g, so each row's ``vals`` are reduced over them (offsets 1,
+    2, 4, every row's side by side) and lane l % PAGE == r keeps row r's --
+    one store a step for every row. Returns (that value, its row, the row's
+    bound, the lane's block of step st, whether the lane keeps a row)."""
+    l, g = _lane_lg(pin_v(c["tid"]))
+    best = butterflies(vals, (1, 2, 4), fx.max)
+    row = l % PAGE
+    value, bound = best[0], rows[0][0]
+    for r in range_constexpr(1, len(rows)):
+        here = row == r
+        value = here.select(best[r], value)
+        bound = here.select(rows[r][0], bound)
+    blk = st * (ip.STEP // PAGE) + _lane_block(c, l, g)
+    return value, row, bound, blk, row < len(rows)
 
 
 def _swap_max(off, x, y):
@@ -357,11 +602,22 @@ def _block_maxima(c, lead, rows, totals, key, st):
     a = _stage_args(c)
     # afresh a step: the store's row term is invariant over the walk, and
     # hoisted it is a VGPR held through every step
-    l, g = _lane_lg(fresh(c["tid"]))
+    l, g = _lane_lg(pin_v(c["tid"]))
     vals = []
     for r in range_constexpr(len(rows)):
         best = fx.Float32(fx.isnan(totals[r]).select(fx.Float32(NEG), totals[r]))
         vals.append(fx.Float32((key < rows[r][0]).select(best, fx.Float32(NEG))))
+    if const_expr(c["index_mfma"]):
+        best, row, bound, blk, holds = _column_blocks(c, rows, vals, st)
+        blocks = ip.blocks(bound)
+        best = fx.min(best, fx.Float32(FLT_MAX))
+        best = fx.Float32((blk == blocks - 1).select(fx.Float32(float("inf")), best))
+        if holds & (blk < blocks):
+            bo.buffer_store(
+                best, rsrc(a["ibmax"]), (lead + row) * a["bstride"] + blk,
+                cache_modifier=CM_DEV,
+            )  # fmt: skip
+        return
     if const_expr(len(rows) == ip.WALK_ROWS):
         h01, h23, h45 = (_swap_max(32, vals[i], vals[i + 1]) for i in (0, 2, 4))
         # quarter q (lanes 16 q ..) of packed[k] holds row quarter_rows[k][q]
@@ -370,7 +626,7 @@ def _block_maxima(c, lead, rows, totals, key, st):
     else:
         packed = [butterfly(v, (16, 32), fx.max) for v in vals]
         quarter_rows = tuple((r,) * 4 for r in range(len(rows)))
-    blk = st * (ip.STEP // PAGE) + l // 2
+    blk = st * (ip.STEP // PAGE) + _lane_block(c, l, g)
     for k in range_constexpr(len(packed)):
         best = fx.min(butterfly(packed[k], (1,), fx.max), fx.Float32(FLT_MAX))
         row = fx.Int32(quarter_rows[k][0])
@@ -394,59 +650,41 @@ def _block_maxima(c, lead, rows, totals, key, st):
 
 
 @traced
-def _walk(c, lead, trow, count, step_of, init, rows_n):
+def _walk(c, lead, span, trow, count, step_of, init, rows_n, keys):
     """This wave's ``count`` steps ``step_of(k)`` of the piece's first
-    ``rows_n`` rows, off the keys ``init`` holds in flight: DEPTH buffers,
-    each refilled with the keys DEPTH steps on right after its step's MFMAs;
-    pages a trip further ahead."""
-    a = _stage_args(c)
+    ``rows_n`` rows (``span`` of them its own), off the keys ``init`` holds in
+    flight: DEPTH buffers, each refilled with the keys DEPTH steps on right
+    after its step's MFMAs; pages a trip further ahead. ``keys``:
+    ``stage_iscore4``'s."""
     rows = _rows(c, rows_n)
-    # a row's window: its bound, so columns past it are dropped
-    outs = [
-        rsrc(
-            a["ilog"] + fx.Int64(lead + r) * fx.Int64(a["lstride"]) * 4,
-            rows[r][0] * fx.Int32(4),
-        )
-        for r in range(rows_n)
-    ]
-    # (names bound out here must not be rebound in the loop body, or the
-    # rewriter carries them as loop state)
-    trips = count // DEPTH
-    for j, state in range(0, fx.Int64(trips), 1, init=init):
-        k0 = fx.Int32(j) * DEPTH
-        pages_in = [state[DEPTH * N_KV + i] for i in range(DEPTH)]
-        bufs, pages = [], []
-        for i in range_constexpr(DEPTH):
-            k = k0 + i
-
-            def refill(i=i, k=k, pages_in=pages_in, bufs=bufs, pages=pages):
-                page = (k + DEPTH < count).select(pages_in[i], fx.Int32(0))
-                kv, kvs = _keys(c, page, rows_n > 1)
-                bufs.append(kv + [kvs])
-                pages.append(_page(c, trow, step_of(k + 2 * DEPTH)))
-
-            mine = [state[i * N_KV + e] for e in range(N_KV)]
-            _step(c, lead, rows, outs, mine[:4], mine[4], step_of(k), refill)
-        out = []
-        for b in bufs:
-            out += b
-        carried = yield out + pages
-
-    tail = count - trips * DEPTH
-    for i in range_constexpr(DEPTH - 1):
-        if fx.Int32(i) < tail:
-            mine = [carried[i * N_KV + e] for e in range(N_KV)]
-            _step(
-                c, lead, rows, outs, mine[:4], mine[4], step_of(trips * DEPTH + i),
-                lambda: None,
-            )  # fmt: skip
+    logits = _logit_windows(c, lead, span, rows)
+    blocks = None if keys is None else _block_mode(c, rows, keys)
+    model = WalkModel(
+        depth=DEPTH,
+        tiles=4,
+        buffer=N_KV,
+        prologue=_step_lanes,
+        burst=_burst,
+        combine=lambda acc, row: _weighted(acc, row[3]),
+        finish=lambda lanes, rows, per_row, st: _step_logits(
+            c, lead, logits, blocks, lanes, rows, per_row, st
+        ),
+        # the refill's tiles' pages swizzled ahead of the step's MFMAs
+        # (``_tile_pages``); the page-8 plane has none
+        early=(lambda page: _tile_pages(c, page)) if c["index_mfma"] else None,
+        load=lambda page, early: _keys(c, page, rows_n > 1, early),
+        page=lambda k: _page(c, trow, step_of(k)),
+    )
+    walk(c, model, rows, count, step_of, init)
 
 
 @traced
-def stage_iscore4(c, lead, span, ch0, ch1, max_chunks, rows):
+def stage_iscore4(c, lead, span, ch0, ch1, max_chunks, rows, keys=None):
     """Chunks [ch0, ch1) of the ``span`` tokens from ``lead`` (a piece), each
     wave holding ``rows`` (a build constant: WALK_ROWS, or 1 for a REINDEX
-    token); then one drain and the (token, chunk) flags.
+    token); then one drain and the (token, chunk) flags. ``keys``: whether
+    the step's prefiltering rows' block keys are written (``_block_keys``;
+    None: never).
 
     A piece of WALK_ROWS issues its first keys after the rows' barrier (before
     it, the younger wave of each SIMD pair waited 1.8 us to issue its own
@@ -456,12 +694,11 @@ def stage_iscore4(c, lead, span, ch0, ch1, max_chunks, rows):
     nt = rows > 1
 
     # a SIMD's two waves (w, w + WAVES / 2) split one stream of every
-    # (WAVES / 2)-th step, the older taking OLDER_SHARE of it: issue goes to
-    # the older wave first, and on equal shares it finished ~11% ahead
+    # (WAVES / 2)-th step (``key_walk.pair_split``)
     pair, older = wave % (WAVES // 2), wave < WAVES // 2
     n_pair = ch1 * (ip.CHUNK // ip.STEP) - s_lo - pair
     n_pair = (n_pair > 0).select((n_pair + WAVES // 2 - 1) // (WAVES // 2), 0)
-    split = n_pair * OLDER_SHARE // 100
+    split = pair_split(n_pair, OLDER_STEP, YOUNGER_STEP, DEPTH)
     first = older.select(fx.Int32(0), split)
 
     def step_of(k):
@@ -491,7 +728,7 @@ def stage_iscore4(c, lead, span, ch0, ch1, max_chunks, rows):
     steps = (rem > 0).select((rem + WAVES // 2 - 1) // (WAVES // 2), fx.Int32(0))
     count = older.select(fx.min(split, steps), fx.max(steps - split, 0))
     if count > 0:
-        _walk(c, lead, trow, count, step_of, init, rows)
+        _walk(c, lead, span, trow, count, step_of, init, rows, keys)
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
     n = ch1 - ch0
@@ -556,9 +793,24 @@ def run_scores4(c, t0, n, bid, max_chunks):
             stage_iscore4(c, t0 + bid // per, fx.Int32(1), ch0, ch1, max_chunks, 1)
     else:
         task = sload4(a["iplan"] + fx.Int64(bid) * 16)
+        # a prefiltering build's FULL layer: block keys on a step that
+        # prefilters (a candidate producer's are ``_block_maxima``)
+        keys = None
+        if const_expr(c["index_prefilter"]):
+            keys = (a["iprod"] == 0) & step_prefilters(c)
         if task[1] > 0:
             # this launch's new keys only where the piece's chunks reach them
             await_new_keys(c, new_keys_reached(c, task[0], task[1], task[3]))
             stage_iscore4(
-                c, task[0], task[1], task[2], task[3], max_chunks, ip.WALK_ROWS
-            )
+                c, task[0], task[1], task[2], task[3], max_chunks, ip.WALK_ROWS,
+                keys,
+            )  # fmt: skip
+
+
+def step_prefilters(c):
+    """Does a prefiltering build's FULL layer rank this step's rows
+    prefiltered (``index_plan.prefilter_step``: word ``PREFILTER_WORD`` of
+    the step plan's share row of step row 0, ``index_plan.prefilter_at``)? A
+    scalar load."""
+    share0 = sload4(c["args"]["iplan"] + fx.Int64(ip.share_row(BLOCKS, 0) * 16))
+    return share0[ip.PREFILTER_WORD] != 0

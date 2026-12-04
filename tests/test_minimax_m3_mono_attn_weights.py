@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """``weights._attn_gemm``: a native MXFP8 1x32 attention linear (E8M0 scales per 32-block)
 and a ptpc-FP8 one (f32 scale a row) are both accepted, each with its own flag; a
 scale of the wrong shape or dtype is refused (CPU, no kernel)."""
@@ -8,8 +9,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
+require_gpu_stack()
 from aiter import QuantType, dtypes
 
 from atom.models.minimax_m3.mono import weights

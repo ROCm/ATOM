@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The gfx1250 TDM-gather QSA kernel must match the portable Triton kernel."""
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("triton")
+require_gpu_stack("triton")
 pytest.importorskip("aiter.ops.enum", exc_type=ImportError)
 
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime

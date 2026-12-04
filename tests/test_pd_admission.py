@@ -39,6 +39,7 @@ def build(monkeypatch, mooncake_module, seq_factory):
         config = MockConfig(
             num_kvcache_blocks=64,
             pool_entry_bytes={"kv": 1024},
+            pool_entries_per_req={"kv": 0},
             tensor_parallel_size=4,
             pipeline_parallel_size=1,
             parallel_config=SimpleNamespace(
@@ -895,6 +896,36 @@ def test_invalid_config_rejected(build, options):
 def test_unsupported_layout_rejected(build, override):
     with pytest.raises(ValueError):
         build(**override)
+
+
+def test_a_state_class_is_admitted_beside_the_pages(build):
+    """A per-request state class is one slot a request; only pages are credited."""
+    scheduler, _ = build(
+        pool_entry_bytes={"kv": 1024, "state": 64},
+        pool_entries_per_req={"kv": 0, "state": 1},
+    )
+    assert scheduler.pd_admission.block_bytes == 1024
+
+
+def test_a_state_receive_keeps_its_delta(build, seq_factory):
+    """The state moves whole as a slot: blocks the decode holds are skipped."""
+    scheduler, _ = build()
+    seq = seq_factory(list(range(8)))
+    seq.has_per_req_cache = True
+    assert scheduler.kv_connector._receive_prefix(seq, 1, (4, 1)) == (1, 1)
+
+
+def test_the_block_manager_asks_the_connector_whether_state_comes_whole(
+    build, seq_factory
+):
+    """A Mooncake consumer supplies the state of a state model's receive only."""
+    scheduler, _ = build()
+    seq = seq_factory(list(range(8)), kv_transfer_params={"do_remote_prefill": True})
+    assert not scheduler.block_manager.receives_state_whole(seq)
+    seq.has_per_req_cache = True
+    assert scheduler.block_manager.receives_state_whole(seq)
+    seq.kv_transfer_params = {}
+    assert not scheduler.block_manager.receives_state_whole(seq)
 
 
 def test_physical_targets_are_deduplicated_and_release_is_idempotent():
