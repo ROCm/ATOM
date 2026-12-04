@@ -26,6 +26,9 @@ from functools import wraps
 import numpy as np
 import torch
 
+from atom.model_ops.attentions.deepseek_v41.a8w4_attention import (
+    supports_fused_a8w4_attention,
+)
 from atom.model_ops.attentions.deepseek_v41.backend import (
     DeepseekV41MetadataBuilder,
 )
@@ -550,6 +553,7 @@ def _attend_block(
     attn_out_scale=None,
     *,
     fused=False,
+    fused_a8w4=False,
 ):
     """Everything from the compressor fork to the attention rows, in place.
 
@@ -561,18 +565,20 @@ def _attend_block(
 
     `hidden_scale_dtype` is set when `_forward` passed the scale as a uint8
     view; the scale is viewed back to it here. `fused` explicitly selects
-    MXFP8 output and requires both `attn_out` and `attn_out_scale`; the latter
+    MXFP8 output; `fused_a8w4` uses the same buffers for packed A8W4. Both
+    require `attn_out` and `attn_out_scale`; the latter
     crosses the capture break as uint8. A fused step with no requests zeros
     the data, writes unit scales and returns before launching attention.
     """
     if hidden_scale_dtype is not None:
         hidden_scale = hidden_scale.view(hidden_scale_dtype)
     step = getattr(cache, "current_step", None) or _step
-    if fused:
+    quantized_out = fused or fused_a8w4
+    if quantized_out:
         assert attn_out is not None and attn_out_scale is not None
     else:
         assert attn_out_scale is None
-    if fused and not step.requests:
+    if quantized_out and not step.requests:
         self._zero_mxfp8(attn_out, attn_out_scale)
         return
     compressed = self._fork_compress(hidden, cache, step, rope)
@@ -592,6 +598,12 @@ def _attend_block(
     if queries is not None:
         qr, qr_scale = queries.take(qr, qr_scale)
     query = self.wq_b(qr, x_scale=qr_scale).unflatten(-1, (self.heads, self.head_dim))
+    if fused_a8w4:
+        join_stream(self.index_stream, self.compress_stream)
+        self._attend_fused_a8w4(
+            query, kv_normed, cache, step, rope, queries, attn_out, attn_out_scale
+        )
+        return
     # On the unfused path, one launch for both rotations, KV FP8 bytes and, where a
     # decode allows it, the window write. `window_kv` is what is left for
     # `write_window` below, which is nothing when that fold happened. The
@@ -701,13 +713,27 @@ def _forward(
 ):
     """`Attention.forward` with its attention half inside a capture break."""
     fused = self._use_fused_attention(hidden, cache, rope)
-    scale_view_kwargs = {}
-    if fused:
+    fused_a8w4 = (
+        not fused
+        and cache.packed
+        and self.groups * 8 == self.heads
+        and not self.wo_a.runs_bf16
+    )
+    if fused or fused_a8w4:
         leading_shape = (
             hidden.shape[:-1]
             if queries is None
             else torch.Size((*hidden.shape[:-2], queries.rows.numel()))
         )
+    if fused_a8w4:
+        fused_a8w4 = supports_fused_a8w4_attention(
+            hidden,
+            self.softmax_scale,
+            rope,
+            q_shape=(leading_shape.numel(), self.heads, self.head_dim),
+        )
+    scale_view_kwargs = {}
+    if fused or fused_a8w4:
         attn_out, attn_out_scale = self._fused_output_buffers(
             leading_shape.numel(), hidden.device
         )
@@ -733,9 +759,10 @@ def _forward(
         queries,
         hidden_fp8,
         fused=fused,
+        fused_a8w4=fused_a8w4,
         **scale_view_kwargs,
     )
-    if fused:
+    if fused or fused_a8w4:
         return self._project_quantized_out(
             attn_out, attn_out_scale, leading_shape, hidden.dtype
         )

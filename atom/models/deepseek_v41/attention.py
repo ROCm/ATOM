@@ -26,8 +26,10 @@ from torch import nn
 
 from atom.model_ops.attentions.deepseek_v41.a8w4_attention import (
     supports_a8w4_attention,
+    supports_fused_a8w4_attention,
 )
 from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
+    fused_a8w4_attention,
     fused_attention_available,
     fused_sparse_attn_v41_paged_2src,
     sparse_attn_v41_paged_2src,
@@ -632,9 +634,15 @@ class Attention(nn.Module):
         query = self.wq_b(qr, x_scale=qr_scale).unflatten(
             -1, (self.heads, self.head_dim)
         )
+        fused_a8w4 = (
+            cache.packed
+            and self.groups * 8 == self.heads
+            and not self.wo_a.runs_bf16
+            and supports_fused_a8w4_attention(query, self.softmax_scale, rope)
+        )
         prepared = (
             None
-            if fused
+            if fused or fused_a8w4
             else self._prepare_attention(query, kv_normed, cache, step, rope, queries)
         )
         # A forked compressor was already waited at the scorer; it is named
@@ -642,21 +650,27 @@ class Attention(nn.Module):
         # joined -- with or without a forked scorer (`ATOM_DSV41_SIDE_STREAMS`
         # 1 forks the compressor alone).
         join_stream(self.index_stream, self.compress_stream)
-        if fused:
+        if fused or fused_a8w4:
             x_fp8, x_scale = self._fused_output_buffers(
                 query.shape[:-2].numel(), query.device
             )
-            self._attend(
-                query,
-                cache,
-                step,
-                queries,
-                rope=rope,
-                fused=True,
-                out=x_fp8,
-                # The eager recorder weak-refs bytes; vLLM may reject E8M0.
-                out_scale=x_scale.view(torch.uint8),
-            )
+            # The eager recorder weak-refs bytes; vLLM may reject E8M0.
+            out_scale = x_scale.view(torch.uint8)
+            if fused_a8w4:
+                self._attend_fused_a8w4(
+                    query, kv_normed, cache, step, rope, queries, x_fp8, out_scale
+                )
+            else:
+                self._attend(
+                    query,
+                    cache,
+                    step,
+                    queries,
+                    rope=rope,
+                    fused=True,
+                    out=x_fp8,
+                    out_scale=out_scale,
+                )
             return self._project_quantized_out(
                 x_fp8, x_scale, query.shape[:-2], query.dtype
             )
@@ -737,6 +751,30 @@ class Attention(nn.Module):
         return a8w4, query_fp8, kv, window_kv
 
     @eager_region(live=_live_rows)
+    def _attend_fused_a8w4(
+        self, query, kv_normed, cache, step, rope, queries, out, out_scale
+    ):
+        if not step.requests:
+            self._zero_mxfp8(out, out_scale)
+            return
+        # ASM rotates Q. Write Decode's KV into the ring now, or stage
+        # Prefill's KV until attention has consumed the previous window.
+        kv, window_kv = cache.rope_quant_window(
+            self.spec.layer_id, None, kv_normed, rope, step, a8w4=True
+        )
+        self._attend(
+            query,
+            cache,
+            step,
+            queries,
+            (True, None, kv, window_kv),
+            rope=rope,
+            fused=True,
+            out=out,
+            out_scale=out_scale,
+        )
+
+    @eager_region(live=_live_rows)
     def _attend(
         self,
         query,
@@ -781,7 +819,7 @@ class Attention(nn.Module):
             pool = (pool, cache.ring_view(self.spec.layer_id))
         kwargs = {"out": flat_query}
         if fused:
-            attend = fused_sparse_attn_v41_paged_2src
+            attend = fused_a8w4_attention if a8w4 else fused_sparse_attn_v41_paged_2src
             attending = flat_query
             kwargs = {
                 "rope": rope,

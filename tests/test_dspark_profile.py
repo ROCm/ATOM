@@ -200,3 +200,30 @@ def test_fp4_calibration_distinguishes_actual_target_backend(
     validate_calibration(
         {**profile(), "identity": adapter}, fallback, width=5, max_batch=4
     )
+
+
+def test_fp4_calibration_detects_raw_bf16_asm_backend(
+    tmp_path, monkeypatch, a8w4_runtime
+):
+    name = "atom.model_ops.attentions.deepseek_v41.a8w4_attention"
+    monkeypatch.setattr(sys.modules[name], "_asm_sparse_prefill_v41", Mock())
+    monkeypatch.setenv("ATOM_DSV41_A8W4_ATTN", "auto")
+    a8w4_runtime.side_effect = lambda *args, q_dtype, **kwargs: (
+        "asm" if q_dtype == torch.bfloat16 else None
+    )
+    identity = identity_of(
+        tmp_path,
+        monkeypatch,
+        hf_config=SimpleNamespace(
+            model_type="deepseek_v41_text",
+            num_attention_heads=64,
+            head_dim=512,
+            qk_rope_head_dim=64,
+            o_groups=8,
+        ),
+        enable_dp_attention=True,
+        kv_cache_dtype="fp4",
+        speculative_config=SimpleNamespace(draft_kv_dtype="fp4"),
+        dspark=SimpleNamespace(draft_kv_dtype="auto"),
+    )
+    assert identity["target_attention_dtype"] == "a8w4"

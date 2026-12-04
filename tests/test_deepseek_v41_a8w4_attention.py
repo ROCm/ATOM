@@ -38,10 +38,11 @@ def functions(path, names, scope=None, *, class_name=None):
 def api():
     scope = functions(
         OPS + "a8w4_attention.py",
-        ["supports_a8w4_attention"],
+        ["_a8w4_backend", "supports_a8w4_attention", "supports_fused_a8w4_attention"],
         {
             "envs": SimpleNamespace(ATOM_DSV41_A8W4_ATTN="auto"),
             "get_mla_sparse_prefill_v41_backend": Mock(return_value="opus"),
+            "_asm_sparse_prefill_v41": Mock(),
             "mla_sparse_prefill_v41": Mock(side_effect=lambda *a, **kw: kw["out"]),
         },
     )
@@ -90,6 +91,20 @@ def test_query_errors_are_not_silently_treated_as_fallback(api):
     query = SimpleNamespace(shape=torch.Size((1, 2, 64, 512)), device="cuda")
     with pytest.raises(ValueError, match="bad metadata"):
         api["supports_a8w4_attention"](query, 512**-0.5)
+
+
+def test_fused_attention_probes_raw_bf16_q(api):
+    rope = SimpleNamespace(
+        rope_dim=64,
+        cos_cache=torch.empty((0, 32), dtype=torch.bfloat16),
+        sin_cache=torch.empty((0, 32), dtype=torch.bfloat16),
+    )
+    query = torch.empty((1, 2, 64, 512), dtype=torch.bfloat16)
+    probe = api["get_mla_sparse_prefill_v41_backend"]
+    probe.return_value = "asm"
+    assert api["supports_fused_a8w4_attention"](query, 512**-0.5, rope)
+    assert probe.call_args.args == (query.device, (2, 64, 512))
+    assert probe.call_args.kwargs["q_dtype"] == torch.bfloat16
 
 
 @pytest.mark.parametrize("rows,splits", [(0, None), (5, 1), (5, 4)])
@@ -249,6 +264,7 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
         "packed_prefill": attend,
         "packed_decode": lambda *args: attend(*args, out=args[0]),
         "join_stream": lambda *args: events.append("join"),
+        "supports_fused_a8w4_attention": Mock(return_value=False),
     }
     if plugin:
         scope = functions(
@@ -307,6 +323,8 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
     model = SimpleNamespace(
         heads=64,
         head_dim=512,
+        groups=8,
+        wo_a=SimpleNamespace(runs_bf16=False),
         spec=SimpleNamespace(layer_id=0, kv_owner=0),
         index_stream=None,
         compress_stream=None,
