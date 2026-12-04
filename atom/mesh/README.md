@@ -389,22 +389,26 @@ asked by its tokens' keys, which the engine does not hold for it. A worker that 
 several stores, the one it reports and those declared that name it, is counted the most
 any of them gives it.
 
-A declared rule is held to the engines. The KV events of a prompt a reader computes from
-its first token carry the engine's own hashes of its blocks, and the router hashes the
-first four by the rule. A reader whose engine hashed them otherwise, as with another
-`seed`, `hash`, `hash_block_tokens` or `lookahead_tokens`, asks the store for other keys
-than the rule's: the store is not asked for it, and it counts as reading none, until a
-chain of its agrees again. `/kv_storage/sources` shows the store's `rule_check`: the
-chains that `agreed` and `disagreed`, and the `disagreeing_readers`. Until a reader has
-computed such a prompt its engine has told nothing, and the store is asked for it.
+A declared rule is held to the engines. The KV events of a prompt a reader's device
+takes in from its first token, computed or loaded from the store, carry the engine's own
+hashes of its blocks, and the router hashes the first four by the rule. A reader whose
+engine hashed them otherwise, as with another `seed`, `hash`, `hash_block_tokens` or
+`lookahead_tokens`, asks the store for other keys than the rule's: the store is not asked
+for it, and it counts as reading none, until a chain of its agrees again.
+`/kv_storage/sources` shows the store's `rule_check`: the chain starts that `agreed` and
+`disagreed`, one counted each time its batch is applied, a replayed one again, and the
+`disagreeing_readers`. Until a reader has taken in such a prompt its engine has told
+nothing, and the store is asked for it.
 
-Hashes that agree say nothing of `key_prefix`, nor of the engines' writes reaching the
-store. So `rule_check.written` gives, as the endpoint is read, how many of the first
-blocks of the latest chains the rule agreed with the store was `asked` for and `held`:
-16 chains at most, each from 5 s after it arrived, and none from a batch that arrived
-more than 10 minutes old, as a replay's. `held` staying at 0 means the engines write
-under another prefix, or their writes fail; it is `null` with nothing to ask for yet,
-and when no pool answers.
+Hashes that agree say nothing of `key_prefix` or `block_tokens`, nor of the engines'
+writes reaching the store. So `rule_check.written` gives, as the endpoint is read, how
+many of the first blocks of the chains the rule agreed with lately the store's pools
+answered for (`asked`) and hold (`held`): 16 chains at most, each from 5 s to 10 minutes
+after it arrived, and none from a batch that was more than 10 minutes old as it arrived,
+as a replay's. Each pool has a second to answer. `held` staying at 0 while `agreed` grows
+means the store does not hold what its readers take in: they write under another prefix
+or in blocks of another size, their writes fail, or they do not write. It is `null` with
+nothing to ask for, and when no pool answered.
 
 `prefix_hash` routes on exact request tokens. Messages and Responses have no
 registered token-routing template, so under `prefix_hash` they return

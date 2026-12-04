@@ -619,12 +619,13 @@ mod tests {
         }
     }
 
-    /// A store declared with `rule` to the workers of model `m`, its pool at `admin`.
-    fn declare(sources: &StorageSources, id: &str, rule: &VllmBlockRule, admin: String) {
+    /// A store declared with `rule` to the workers of model `m`, its pools at `admins`.
+    fn declare(sources: &StorageSources, id: &str, rule: &VllmBlockRule, admins: &[&str]) {
+        let admins = admins.iter().map(|admin| admin.to_string()).collect();
         sources.declare(&StorageSourceConfig {
             id: id.into(),
             model: "m".into(),
-            backend: StorageBackend::MooncakeAdmin(vec![admin]),
+            backend: StorageBackend::MooncakeAdmin(admins),
             key_rule: KeyRule::VllmBlock(rule.clone()),
             readers: vec!["http://*".into()],
         });
@@ -645,7 +646,7 @@ mod tests {
         let rule = block_rule();
         let (admin, asked) = counted_pool(rule.block_keys(&prompt, usize::MAX), false).await;
         let sources = StorageSources::new(9003, Duration::from_secs(10), reqwest::Client::new());
-        declare(&sources, "p-store", &rule, admin);
+        declare(&sources, "p-store", &rule, &[&admin]);
         sources.join(a, "m");
         sources.join(b, "m");
         // Neither engine has told: the store, which holds the prompt, is asked for both.
@@ -690,21 +691,17 @@ mod tests {
         let a = "http://a:8000";
         let rule = block_rule();
         let chain = |from: u32| -> Vec<u32> { (from..from + 32).collect() };
-        let held = rule.block_keys(&chain(0), 1);
+        let holding = pool(rule.block_keys(&chain(0), 1), false).await;
         let sources = StorageSources::new(9003, Duration::from_secs(10), reqwest::Client::new());
-        declare(&sources, "p-store", &rule, pool(held, false).await);
+        declare(&sources, "p-store", &rule, &[&holding]);
         // Another prefix than the engines write under, and a pool that does not answer.
         let misnamed = VllmBlockRule {
             key_prefix: "m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:4".into(),
             ..rule.clone()
         };
-        declare(
-            &sources,
-            "misnamed",
-            &misnamed,
-            pool(Vec::new(), false).await,
-        );
-        declare(&sources, "down", &rule, "http://127.0.0.1:9".into());
+        let empty = pool(Vec::new(), false).await;
+        declare(&sources, "misnamed", &misnamed, &[&empty]);
+        declare(&sources, "down", &rule, &["http://127.0.0.1:9"]);
         sources.join(a, "m");
         let checks = || async {
             let shown = sources.status().await;
@@ -747,6 +744,38 @@ mod tests {
             shown[0]["rule_check"],
             json!({"agreed": 3, "disagreed": 0, "disagreeing_readers": [],
                    "written": {"asked": 2, "held": 1}})
+        );
+    }
+
+    /// Each pool of a declared store has a second to say what it holds of the blocks its
+    /// readers stored: one that takes longer leaves the others' answers standing.
+    #[tokio::test]
+    async fn a_pool_that_hangs_does_not_undo_what_another_answers() {
+        let a = "http://a:8000";
+        let rule = block_rule();
+        let chain = |from: u32| -> Vec<u32> { (from..from + 32).collect() };
+        let holding = pool(rule.block_keys(&chain(0), 1), false).await;
+        let slow = Arc::new(Admin::default());
+        slow.delay_ms.store(3000, Ordering::Relaxed);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hanging = format!("http://{}", listener.local_addr().unwrap());
+        let service = Router::new()
+            .route("/batch_query_keys", get(answer))
+            .with_state(slow);
+        tokio::spawn(async move { axum::serve(listener, service).await });
+        let sources = StorageSources::new(9003, Duration::from_secs(10), reqwest::Client::new());
+        declare(&sources, "p-store", &rule, &[&hanging, &holding]);
+        sources.join(a, "m");
+        let ago = now() - 10.0;
+        sources.chain_started_at(ago, a, ago, &published(&rule, &chain(0), 16));
+        sources.chain_started_at(ago, a, ago, &published(&rule, &chain(1000), 16));
+        let started = Instant::now();
+        let check = sources.status().await.remove(0).rule_check.unwrap();
+        assert_eq!(check.written, Some(Written { asked: 2, held: 1 }));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
         );
     }
 

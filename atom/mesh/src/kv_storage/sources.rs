@@ -415,8 +415,9 @@ impl StorageSources {
         .await
     }
 
-    /// A declared store's checks, its pools asked for the first blocks of the latest
-    /// chains its readers stored; None of a reported store.
+    /// A declared store's checks, each of its pools asked for the first blocks of the
+    /// chains its readers stored lately and given a second to answer; None of a reported
+    /// store.
     async fn rule_check(
         &self,
         source: &StorageSource,
@@ -427,20 +428,26 @@ impl StorageSources {
         };
         let KeyRule::VllmBlock(rule) = key_rule;
         let keys = source.checks.settled(check::now());
-        let written = match keys.is_empty() {
-            true => None,
-            false => {
-                let admins: Vec<String> = pools.iter().map(|(_, admin)| admin.clone()).collect();
-                let batch = Rule::Vllm(rule.clone()).batch_keys();
-                let asked = mooncake::query_pools(&self.client, &admins, &keys, batch, false);
-                let states = tokio::time::timeout(PROBE_TIMEOUT, asked).await;
-                states.ok().and_then(|states| {
-                    let asked = states.iter().filter(|&&s| s != KeyState::Unknown).count();
-                    let held = states.iter().filter(|state| state.is_held()).count();
-                    (asked > 0).then_some(Written { asked, held })
-                })
-            }
+        let batch = Rule::Vllm(rule.clone()).batch_keys();
+        // A pool at a time, so that one that hangs does not take the others' answers.
+        let answers = join_all(pools.iter().map(|(_, admin)| {
+            let admin = std::slice::from_ref(admin);
+            let asked = mooncake::query_pools(&self.client, admin, &keys, batch, false);
+            tokio::time::timeout(PROBE_TIMEOUT, asked)
+        }));
+        let answers: Vec<Vec<KeyState>> = match keys.is_empty() {
+            true => Vec::new(),
+            false => answers.await.into_iter().flatten().collect(),
         };
+        let count = |is: fn(&KeyState) -> bool| {
+            let any = |key: usize| answers.iter().any(|pool| is(&pool[key]));
+            (0..keys.len()).filter(|&key| any(key)).count()
+        };
+        let asked = count(|state| *state != KeyState::Unknown);
+        let written = (asked > 0).then(|| Written {
+            asked,
+            held: count(|state| state.is_held()),
+        });
         Some(source.checks.status(written))
     }
 

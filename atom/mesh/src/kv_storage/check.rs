@@ -5,7 +5,8 @@
 //! hashed them otherwise is not asked the store for, as its engine asks the store for other
 //! keys than the rule's. Hashes that agree say nothing of the key prefix, nor of the
 //! engines' writes arriving: `/kv_storage/sources` asks the store for the first block of
-//! each of the latest chains the rule agreed with.
+//! each of the latest chains the rule agreed with, while the store can be expected to
+//! hold it.
 
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -27,8 +28,9 @@ const KEPT_CHAINS: usize = 16;
 /// The seconds a block is given to reach the store after its chain arrives: the connector
 /// writes a block once the step that computed it is done.
 const SETTLE_SECS: f64 = 5.0;
-/// A chain whose batch is older than this as it arrives, as a replay's, is not kept: the
-/// store may have evicted its blocks since.
+/// The seconds past which a store may have let go of a chain's blocks, evicted or lost
+/// in a restart: a chain whose batch is older as it arrives, as a replay's, is not kept,
+/// and a kept one is asked for no longer.
 const FRESH_SECS: f64 = 600.0;
 
 /// What a chain's first blocks say of a rule.
@@ -42,13 +44,17 @@ enum Verdict {
 
 /// `rule` held to `blocks`, a prompt's first as an engine's KV events carry them: the
 /// engine names each by the chain's hash at its end, whatever the size of a stored block.
-/// None when they cannot tell: blocks without their tokens, of a size that is no multiple
-/// of the rule's hash block, or too few for a hash block's lookahead tokens.
+/// An engine's block is a whole number of its hash blocks, so a rule whose hash block
+/// does not divide the blocks is not the engine's. None when they cannot tell: blocks
+/// without their tokens, or too few for a hash block's lookahead tokens.
 fn verdict(rule: &VllmBlockRule, blocks: &[StoredBlock]) -> Option<Verdict> {
     let size = blocks.first()?.tokens.len();
     let hash_block = rule.hash_block_tokens as usize;
-    if hash_block == 0 || size == 0 || size % hash_block != 0 {
+    if hash_block == 0 || size == 0 {
         return None;
+    }
+    if size % hash_block != 0 {
+        return Some(Verdict::Disagrees);
     }
     // One block past those checked: the last one's lookahead tokens are of the next.
     let taken = &blocks[..blocks.len().min(CHECK_BLOCKS + 1)];
@@ -76,14 +82,17 @@ fn verdict(rule: &VllmBlockRule, blocks: &[StoredBlock]) -> Option<Verdict> {
 /// A declared store's rule against its readers' chains, as `/kv_storage/sources` shows it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct RuleCheck {
-    /// The chains its readers started whose block hashes the rule gave, and did not give.
+    /// The chain starts of its readers whose block hashes the rule gave, and did not
+    /// give: one each time a batch that starts a chain is applied, a replayed one again.
     pub agreed: u64,
     pub disagreed: u64,
     /// The readers whose engine hashed its latest chain otherwise than the rule: the
     /// store is not asked for them.
     pub disagreeing_readers: Vec<String>,
-    /// Of the first blocks of the latest chains the rule agreed with, those the store
-    /// holds as it is asked now. Null with none to ask for yet, and when no pool answers.
+    /// Of the first blocks of the chains the rule agreed with lately, those the store
+    /// holds as it is asked now: a key counts as asked when a pool answered for it within
+    /// a second, as held when one of them holds it. Null with none to ask for, and when
+    /// no pool answered.
     pub written: Option<Written>,
 }
 
@@ -180,10 +189,12 @@ impl Checks {
         self.0.lock().disagreeing.remove(worker);
     }
 
-    /// The keys kept whose blocks have had the time to reach the store by `now`.
+    /// The keys kept whose blocks have had the time to reach the store by `now`, and
+    /// not yet the time to leave it.
     pub fn settled(&self, now: f64) -> Vec<String> {
         let state = self.0.lock();
-        let settled = |(arrived, _): &&(f64, String)| now - arrived >= SETTLE_SECS;
+        let settled =
+            |(arrived, _): &&(f64, String)| (SETTLE_SECS..=FRESH_SECS).contains(&(now - arrived));
         (state.kept.iter().filter(settled))
             .map(|(_, key)| key.clone())
             .collect()
@@ -280,7 +291,8 @@ pub(super) mod tests {
             Some(Verdict::Agrees(first(&coarse)))
         );
         assert_eq!(verdict(&coarse, &blocks[..3]), Some(Verdict::Agrees(None)));
-        // Another seed, hash block, algorithm or lookahead is another chain.
+        // Another seed, hash block, algorithm or lookahead is another chain. So is a hash
+        // block the engine's blocks are no whole number of: 5 or 32 tokens against 16.
         let cbor = VllmBlockRule {
             hash: crate::kv_storage::HashAlgo::Sha256Cbor,
             ..engine.clone()
@@ -289,7 +301,15 @@ pub(super) mod tests {
             seed: "1".into(),
             ..engine.clone()
         };
-        for other in [reseeded, rule(16, 16, 0), cbor, rule(8, 16, 2)] {
+        let others = [
+            reseeded,
+            rule(16, 16, 0),
+            cbor,
+            rule(8, 16, 2),
+            rule(5, 15, 0),
+            rule(32, 32, 0),
+        ];
+        for other in others {
             assert_eq!(
                 verdict(&other, &blocks),
                 Some(Verdict::Disagrees),
@@ -313,8 +333,6 @@ pub(super) mod tests {
         let tokens: Vec<u32> = (0..64).collect();
         let engine = rule(8, 16, 0);
         let blocks = published(&engine, &tokens, 16);
-        // A hash block of 5 tokens does not end where a block of 16 does.
-        assert_eq!(verdict(&rule(5, 15, 0), &blocks), None);
         assert_eq!(verdict(&engine, &[]), None);
         // Named by hash alone, as a tier's blocks whose tokens the engine no longer has.
         let bare = StoredBlock {
@@ -468,13 +486,16 @@ pub(super) mod tests {
         observe(100.0, 0, 160.0, &declared);
         assert!(checks.settled(104.0).is_empty());
         assert_eq!(checks.settled(105.0), [key(0)]);
-        // A chain the rule does not give, and one a replay brings long after its batch, are
-        // not kept; one started again is kept once, from its latest arrival.
+        // A chain the rule does not give, and one a replay brings 15 minutes after its
+        // batch, are not kept; one started again is kept once, from its latest arrival.
         observe(110.0, 1, 110.0, &rule(8, 16, 0));
-        observe(1000.0, 2, 100.0, &declared);
+        observe(115.0, 2, -785.0, &declared);
         observe(120.0, 0, 120.0, &declared);
         assert!(checks.settled(124.0).is_empty());
         assert_eq!(checks.settled(125.0), [key(0)]);
+        // Ten minutes after it arrived the store may have let go of it: asked for no more.
+        assert_eq!(checks.settled(720.0), [key(0)]);
+        assert!(checks.settled(721.0).is_empty());
         // The latest 16 chains.
         for n in 1..=20 {
             observe(200.0, n * 100, 200.0, &declared);

@@ -636,7 +636,8 @@ async fn a_declared_stores_rule_is_held_to_the_block_hashes_its_reader_publishes
     assert_eq!(sources[0]["stored_blocks"], 11, "{sources}");
     let held = |stores: &Value| stores[1]["rule_check"]["disagreed"] == 1;
     let stores = storage_once(&app, held).await;
-    // The batches are days old: their blocks are not asked the store for.
+    // Nothing is asked the store for: the chain has just arrived, and its batch is hours
+    // old, which would keep it from being asked for at any time.
     let agreed = json!({"agreed": 1, "disagreed": 0, "disagreeing_readers": [], "written": null});
     let disagreed =
         json!({"agreed": 0, "disagreed": 1, "disagreeing_readers": [url], "written": null});
