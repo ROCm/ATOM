@@ -1526,6 +1526,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_FRONTEND_PREFIX_HASH": lambda: (
         os.getenv("ATOM_FRONTEND_PREFIX_HASH", "1") == "1"
     ),
+    # gRPC Session: tell the router this engine's hash block size (GetServerInfo's
+    # `prefix_hash_block_size`), so it hashes each prompt's block chain itself
+    # and sends it as RequestSpec.prompt_hash_chain; the API process then ships
+    # that chain instead of hashing. "0": the router is told 0 and sends none.
+    "ATOM_GRPC_ROUTER_PREFIX_HASH": lambda: (
+        os.getenv("ATOM_GRPC_ROUTER_PREFIX_HASH", "1") == "1"
+    ),
     # Read a chat request's `prompt_token_ids_b64` (base64 of
     # `array("I", ids).tobytes()`, uint32 little-endian) instead of a JSON id
     # list. A P/D prefill leg (`do_remote_decode`) whose ids came this way does

@@ -27,6 +27,7 @@ use crate::atom_engine::grpc::{
     generate_response::Response, Frames, GenerateComplete, GenerateError, GenerateResponse,
     GenerateStreamChunk,
 };
+use crate::atom_engine::hash_chain;
 use crate::atom_engine::wire::{
     self,
     pb::{self, envelope::Body, rejected_request::Code, value::Kind},
@@ -187,12 +188,17 @@ fn cloned(e: &EngineError) -> EngineError {
 struct Session {
     routes: Arc<Mutex<Routes>>,
     commands: mpsc::UnboundedSender<Command>,
+    /// The instance's `prefix_hash_block_size`: the tokens per block its prefix cache
+    /// hashes prompts by, so each prompt's chain is hashed here and sent with it; 0
+    /// when the instance names none, and it hashes the prompts itself.
+    hash_block_size: u32,
     /// Dropped with the last handle, which ends the reader whether or not ATOM ends the call.
     _owners: Arc<oneshot::Sender<()>>,
 }
 
 enum Command {
-    Submit(Box<pb::RequestSpec>, Vec<u32>),
+    /// A request, its prompt, and the prompt's block hashes (`hash_chain`; empty: none).
+    Submit(Box<pb::RequestSpec>, Vec<u32>, Vec<u8>),
     /// A Submit whose prompt and bytes wait in `Routes::unsent` under this ticket.
     Queued(Box<pb::RequestSpec>, u64),
     Abort(u64),
@@ -210,6 +216,7 @@ impl Session {
             Self {
                 routes,
                 commands,
+                hash_block_size: 0,
                 _owners,
             },
             released,
@@ -224,13 +231,13 @@ impl Session {
         let routes = Arc::new(Mutex::new(Routes::default()));
         let (opened, ready) = oneshot::channel();
         let (read_into, aborts) = (routes.clone(), commands.downgrade());
-        let (session, released) = Self::new(routes, commands);
+        let (mut session, released) = Self::new(routes, commands);
         thread::Builder::new()
             .name("atom-session".into())
             .spawn(move || run(url, bound, queued, read_into, aborts, opened, released))
             .map_err(|e| EngineError::Transport(Status::internal(e.to_string())))?;
         let gone = |_| EngineError::Transport(Status::internal("the Session thread ended"));
-        ready.await.map_err(gone).and_then(|opened| opened)?;
+        session.hash_block_size = ready.await.map_err(gone).and_then(|opened| opened)?;
         Ok(session)
     }
 
@@ -244,8 +251,16 @@ impl Session {
         prompt: Vec<u32>,
         stream: bool,
     ) -> Result<SessionStream, EngineError> {
+        // Hashed before the lock: the one part of a submit that grows with the prompt.
+        let hashes = match hash_chain::prompt_hash_chain(&prompt, self.hash_block_size) {
+            Some((chain, hashes)) => {
+                spec.prompt_hash_chain = Some(chain);
+                hashes
+            }
+            None => Vec::new(),
+        };
         let mut routes = self.routes.lock();
-        let bytes = 4 * prompt.len() + spec.encoded_len();
+        let bytes = 4 * prompt.len() + hashes.len() + spec.encoded_len();
         if bytes > routes.unsent_budget {
             return Err(EngineError::Http {
                 status: StatusCode::BAD_REQUEST,
@@ -285,7 +300,7 @@ impl Session {
         }
         routes.next_ticket += 1;
         routes.unsent_bytes += bytes;
-        let prompt = Some(prompt);
+        let prompt = Some((prompt, hashes));
         routes.unsent.insert(ticket, Unsent { prompt, bytes });
         routes.open.insert(seq_id, route);
         Ok(SessionStream {
@@ -306,7 +321,7 @@ fn run(
     queued: mpsc::UnboundedReceiver<Command>,
     routes: Arc<Mutex<Routes>>,
     aborts: mpsc::WeakUnboundedSender<Command>,
-    mut opened: oneshot::Sender<Result<(), EngineError>>,
+    mut opened: oneshot::Sender<Result<u32, EngineError>>,
     released: oneshot::Receiver<()>,
 ) {
     let runtime = match runtime::Builder::new_current_thread().enable_all().build() {
@@ -326,8 +341,8 @@ fn run(
             _ = opened.closed() => return,
         };
         match started {
-            Ok((_client, inbound)) => {
-                if opened.send(Ok(())).is_ok() {
+            Ok((_client, inbound, hash_block_size)) => {
+                if opened.send(Ok(hash_block_size)).is_ok() {
                     read(inbound, routes, aborts, url, released).await;
                 }
             }
@@ -339,12 +354,12 @@ fn run(
 }
 
 /// Connects to `url`, opens the call and reads ATOM's Ready; the client keeps the
-/// connection the call runs on.
+/// connection the call runs on. Its last is the instance's hash block size.
 async fn start(
     url: &str,
     queued: mpsc::UnboundedReceiver<Command>,
     routes: Arc<Mutex<Routes>>,
-) -> Result<(AtomClient, Streaming<Frames>), EngineError> {
+) -> Result<(AtomClient, Streaming<Frames>, u32), EngineError> {
     let client = AtomClient::connect(url)
         .await
         .map_err(|_| EngineError::ConnectionAcquireFailed(url.to_string()))?;
@@ -354,10 +369,28 @@ async fn start(
         .map_err(EngineError::Transport)?;
     let first = inbound.message().await.map_err(EngineError::Transport)?;
     match first.map(|message| Inbound::decode(message.frames).map(|m| m.body)) {
-        Some(Ok(Body::Ready(_))) => Ok((client, inbound)),
+        Some(Ok(Body::Ready(_))) => {
+            let hash_block_size = hash_block_size(&client).await;
+            Ok((client, inbound, hash_block_size))
+        }
         Some(Err(e)) => Err(refused(&e)),
         _ => Err(refused("the call did not start with Ready")),
     }
+}
+
+/// The instance's `prefix_hash_block_size`, from GetServerInfo's server_info_json: the
+/// block size it ships prompt hash chains by, which a Session may hash for it. 0 when
+/// it names none (an ATOM that reads no chain from a Session, or has it turned off, or
+/// no prefix cache) or cannot be asked: the Session then sends none.
+async fn hash_block_size(client: &AtomClient) -> u32 {
+    let Ok(info) = client.get_server_info().await else {
+        return 0;
+    };
+    serde_json::from_str::<Json>(&info.server_info_json)
+        .ok()
+        .and_then(|info| info.get("prefix_hash_block_size")?.as_u64())
+        .and_then(|size| u32::try_from(size).ok())
+        .unwrap_or(0)
 }
 
 fn refused(reason: &str) -> EngineError {
@@ -394,7 +427,7 @@ fn encode(commands: Vec<Command>) -> Vec<Frames> {
     let mut messages = Vec::new();
     for command in commands {
         match command {
-            Command::Submit(mut spec, prompt) => {
+            Command::Submit(mut spec, prompt, hashes) => {
                 if !aborts.is_empty() {
                     flush(&mut messages, &mut requests, &mut prompts, &mut aborts);
                 }
@@ -405,6 +438,16 @@ fn encode(commands: Vec<Command>) -> Vec<Frames> {
                     nbytes: frame.len() as u64,
                 });
                 prompts.push(frame);
+                // The prompt's block hashes ride in the frame after it.
+                let chain = spec.prompt_hash_chain.as_mut();
+                if let Some(chain) = chain.filter(|_| !hashes.is_empty()) {
+                    chain.hashes = Some(pb::BufferRef {
+                        frame: prompts.len() as u32 + 1,
+                        offset: 0,
+                        nbytes: hashes.len() as u64,
+                    });
+                    prompts.push(hashes);
+                }
                 requests.push(*spec);
             }
             Command::Abort(seq_id) => aborts.push(seq_id),
@@ -503,10 +546,10 @@ impl Default for Routes {
     }
 }
 
-/// A queued request's prompt, gone once its stream drops, and the bytes it holds of the
-/// budget, held until the writer takes its Queued with its spec.
+/// A queued request's prompt and its block hashes, gone once its stream drops, and the
+/// bytes it holds of the budget, held until the writer takes its Queued with its spec.
 struct Unsent {
-    prompt: Option<Vec<u32>>,
+    prompt: Option<(Vec<u32>, Vec<u8>)>,
     bytes: usize,
 }
 
@@ -680,7 +723,8 @@ impl Routes {
             Command::Queued(spec, ticket) => {
                 let unsent = self.unsent.remove(&ticket)?;
                 self.unsent_bytes -= unsent.bytes;
-                Some(Command::Submit(spec, unsent.prompt?))
+                let (prompt, hashes) = unsent.prompt?;
+                Some(Command::Submit(spec, prompt, hashes))
             }
             command => Some(command),
         };

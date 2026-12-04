@@ -51,7 +51,7 @@ futures-util = "0.3"
 futures = "0.3"
 dashmap = "6.1.0"
 blake3 = "1.5"
-xxhash-rust = { version = "0.8", features = ["xxh3"] }
+xxhash-rust = { version = "0.8", features = ["xxh3", "xxh64"] }
 bytemuck = { version = "1.21", features = ["derive"] }
 http = "1.1.0"
 tokio = { version = "1.42.0", features = ["full"] }
