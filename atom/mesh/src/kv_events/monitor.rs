@@ -1331,13 +1331,13 @@ mod tests {
             Arc::new(BasicWorkerBuilder::new(urls[3]).build()),
             Arc::new(encode.build()),
         ];
-        // The store holds the first 5 of the prompt's 6 blocks of 2 tokens. The worker with
-        // nothing on its device loads 10 tokens, the one that holds 8 the 2 past them; the
-        // decode worker and the one the index does not know are not asked for, and the
-        // encode worker is not named. The store is asked once.
+        // The store names all five and holds the first 5 of the prompt's 6 blocks of 2
+        // tokens. The worker with nothing on its device loads 10 tokens, the one that holds
+        // 8 the 2 past them; the decode and encode workers and the one the index does not
+        // know are not asked for. The store is asked once.
         let prompt: Vec<u32> = (0..13).collect();
         let device = [Some(0), None, Some(0), Some(8), Some(0)];
-        let monitor = reading(&[urls[2], urls[3]]);
+        let monitor = reading(&urls);
         let cached = monitor.cached_tokens(&prompt, &workers, &device).await;
         assert_eq!(cached, [Some(0), None, Some(10), Some(10), Some(0)]);
         assert_eq!(asked.load(Ordering::Relaxed), 1);
