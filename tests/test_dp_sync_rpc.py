@@ -53,7 +53,6 @@ class _Rank:
         engine._shutting_down = False
         engine.dp_group = object()
         engine._dp_slot = None
-        engine._dp_command_due = False
         engine._dp_expired_id = 0
         engine._has_pending_utility = True
         engine.output_queue = queue.Queue()
@@ -97,8 +96,8 @@ def _vote(rank, monkeypatch, peers=(NONE,)):
             tensor[8] = max(int(tensor[8]), expired)
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
-    rank.engine._sync_dp_state(False, False, False)
-    return sent[0][5:], rank.engine._dp_command_due
+    due = rank.engine._sync_dp_state(False, False, False)[3]
+    return sent[0][5:], due
 
 
 # ── what a rank does with the command ───────────────────────────────────────
@@ -216,10 +215,8 @@ def test_a_group_that_is_shutting_down_runs_nothing():
     rank = _Rank()
     rank.receive(("recapture", _args(1)))
     rank.engine._shutting_down = True
-    rank.engine._dp_command_due = True
 
-    assert rank.engine._sync_dp_state(False, False, False) == (False, True, False)
-    assert not rank.engine._dp_command_due
+    assert rank.engine._sync_dp_state(False, False, False) == (False, True, False, False)
 
 
 # ── the group: same command, same round ────────────────────────────────────
@@ -267,8 +264,7 @@ def test_every_rank_runs_each_command_in_the_same_round(monkeypatch):
             current[i] = tick
             if tick in arrival[i]:
                 rank.receive(("recapture", _args(arrival[i][tick])))
-            rank.engine._sync_dp_state(False, False, False)
-            if rank.engine._dp_command_due:
+            if rank.engine._sync_dp_state(False, False, False)[3]:
                 _, cmd, args = rank.engine._dp_slot
                 rank.engine._dp_slot = None
                 rank.handler._execute_utility_command(cmd, args)

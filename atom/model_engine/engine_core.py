@@ -1180,11 +1180,9 @@ class DPEngineCoreProc(EngineCore):
         # Reduced by `_sync_dp_state`: some rank of the group has a running decode.
         self.dp_group_decoding = False
         # The one `dp_sync` utility command this engine holds, as (id, cmd, args), until
-        # every rank of the group holds it (`_sync_dp_state`); `_dp_command_due`: the
-        # last sync says every rank does, so all run it now. `_dp_expired_id`: the last
-        # command the group found past its deadline (a late copy of it is dropped).
+        # every rank of the group holds it (`_sync_dp_state` says when). `_dp_expired_id`:
+        # the last command the group found past its deadline (a late copy of it is dropped).
         self._dp_slot: tuple[int, str, dict] | None = None
-        self._dp_command_due = False
         self._dp_expired_id = 0
 
     def _resolve_idle_when_blocked(self, config: Config) -> bool:
@@ -1295,14 +1293,17 @@ class DPEngineCoreProc(EngineCore):
                         local_hidden = (
                             not local_unfinished and not self.scheduler.is_finished()
                         )
-                    global_has_unfinished, global_shutdown, global_held = (
-                        self._sync_dp_state(
-                            local_unfinished, shutdown, local_held, local_hidden
-                        )
+                    (
+                        global_has_unfinished,
+                        global_shutdown,
+                        global_held,
+                        command_due,
+                    ) = self._sync_dp_state(
+                        local_unfinished, shutdown, local_held, local_hidden
                     )
                     if gate is not None:
                         gate.synced(global_has_unfinished, global_shutdown, global_held)
-                    if self._dp_command_due:
+                    if command_due:
                         # Every rank holds this command: all run it now, paired, held
                         # or not, as a command that is not a KV change or a weight sync.
                         _, cmd, args = self._dp_slot
@@ -1435,7 +1436,7 @@ class DPEngineCoreProc(EngineCore):
         local_shutdown: bool = False,
         local_held: bool = False,
         local_hidden: bool = False,
-    ) -> tuple[bool, bool, bool]:
+    ) -> tuple[bool, bool, bool, bool]:
         """MAX-reduce this rank's flags over the DP group. `local_hidden`
         (ATOM_DP_IDLE_WHEN_BLOCKED: unfinished work the vote left out) is
         reduced too, into `_dp_group_hidden_work`; every rank sends it, so the
@@ -1446,17 +1447,16 @@ class DPEngineCoreProc(EngineCore):
         too (a step hook reads it). Kept until the next sync.
 
         The held `dp_sync` command rides the same all-reduce as ``(lacks, id, -id,
-        expired)``: it is due (`_dp_command_due`) when no rank lacks one and the largest
+        expired)``: it is due (the fourth result) when no rank lacks one and the largest
         id is the smallest, i.e. every rank holds the same command. ``expired`` is the
         id of a command past its deadline on this rank's clock; the reduced value is the
         group's verdict, read alike by every rank, so the command fails on all of them
-        and runs on none."""
+        and runs on none. Returns ``(unfinished, shutdown, held, command_due)``."""
         local_decoding = self.scheduler.has_running_decode()
         self._dp_group_hidden_work = local_hidden
         self.dp_group_decoding = local_decoding
-        self._dp_command_due = False
         if self._shutting_down:
-            return local_has_unfinished, True, local_held
+            return local_has_unfinished, True, local_held, False
 
         slot = self._dp_slot
         dp_id = slot[0] if slot else 0
@@ -1493,6 +1493,7 @@ class DPEngineCoreProc(EngineCore):
             ) = state_tensor.tolist()
             self._dp_group_hidden_work = hidden == 1
             self.dp_group_decoding = decoding == 1
+            due = False
             if expired:
                 self._dp_expired_id = expired
                 if dp_id == expired:
@@ -1511,12 +1512,12 @@ class DPEngineCoreProc(EngineCore):
                         )
                     )
             else:
-                self._dp_command_due = not lacks and head == -neg_head
-            return unfinished == 1, shutdown == 1, held == 1
+                due = not lacks and head == -neg_head
+            return unfinished == 1, shutdown == 1, held == 1, due
         except RuntimeError as e:
             logger.warning(f"{self.label}: _sync_dp_state failed: {e}")
             self._shutting_down = True
-            return local_has_unfinished, True, local_held
+            return local_has_unfinished, True, local_held, False
 
 
 # ---------------------------------------------------------------------------
