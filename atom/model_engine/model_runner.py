@@ -3124,6 +3124,8 @@ class ModelRunner:
                 "logprob_request_indices": logprob_count,
             }
         )
+        if hasattr(self, "drafter"):
+            self.drafter.stage_sampling(batch, bs, publication_group)
         # The draft's own inputs (its Philox key and where its q goes), staged into
         # the same publication so the upload stays a single batched H2D and is
         # covered by this forward's staging window.
