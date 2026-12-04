@@ -173,14 +173,17 @@ _M3_CONFIG = SimpleNamespace(
 )
 
 
-def _m3_layer(m, monkeypatch, native_mxfp8):
-    """`M3DSparkDecoderLayer` through its own `__init__` at TP 1, on a native
-    1x32 FP8 checkpoint config or an unquantized one. Only the TP size and the
-    rope (which build no linear or norm) are stood in."""
-    group = SimpleNamespace(world_size=1, rank_in_group=0)
+def _m3_layer(m, monkeypatch, native_mxfp8, tp=1, first=True, arch="gfx950", pull=True):
+    """`M3DSparkDecoderLayer` through its own `__init__` at TP ``tp`` (rank 0),
+    on a native 1x32 FP8 checkpoint config or an unquantized one. Only the TP
+    size, the arch, aiter's pull MXFP8 probe and the rope (which build no
+    linear or norm) are stood in."""
+    group = SimpleNamespace(world_size=tp, rank_in_group=0)
     monkeypatch.setattr(m.linear, "get_tp_group", lambda: group)
-    for mod in (m.m3, m.m3_mlp):
-        monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    for mod in (m.m3, m.m3_mlp, m.layernorm):
+        monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: tp)
+    monkeypatch.setattr(m.layernorm, "get_gfx_runtime", lambda: arch)
+    monkeypatch.setattr(m.layernorm, "_aiter_pull_mxfp8", lambda: pull)
     monkeypatch.setattr(m.m3, "get_rope", lambda *a, **k: torch.nn.Identity())
     qc = None
     if native_mxfp8:
@@ -192,7 +195,7 @@ def _m3_layer(m, monkeypatch, native_mxfp8):
         )
     atom_config = SimpleNamespace(kv_cache_dtype="fp8", kv_transfer_config={})
     return m.m3.M3DSparkDecoderLayer(
-        atom_config, _M3_CONFIG, qc, layer_num=0, prefix="layers.0"
+        atom_config, _M3_CONFIG, qc, layer_num=0, prefix="layers.0", first=first
     )
 
 
@@ -296,3 +299,44 @@ def test_shards_that_one_gemm_cannot_serve_do_not_concatenate(m, kw):
     # a shard that is not native A8, runs bf16 or has a bias: not even alone
     if {"runs_bf16", "bias"} & kw.keys() or kw.get("native_a8_group_rows", 1) is None:
         assert m.draft.concat_row_shards([other, other]) is None
+
+
+@pytest.mark.parametrize(
+    "tp, arch, pull, folds",
+    [
+        (4, "gfx950", True, True),  # pull MXFP8 at TP4
+        (4, "gfx950", False, False),  # an aiter without it
+        (2, "gfx950", True, False),  # the pull schedule is TP4 only
+        (4, "gfx1250", False, True),  # aiter's gfx1250 fused MXFP8 op
+        (4, "gfx942", True, False),
+        (1, "gfx950", True, False),  # nothing to reduce
+    ],
+)
+@pytest.mark.parametrize("first", [True, False])
+def test_the_m31_draft_layer_folds_its_all_reduces_where_aiter_serves_mxfp8(
+    m, monkeypatch, tp, arch, pull, folds, first
+):
+    layer = _m3_layer(
+        m, monkeypatch, native_mxfp8=True, tp=tp, first=first, arch=arch, pull=pull
+    )
+    assert layer.fused_ar == folds
+    assert layer.self_attn.o_proj.reduce_results == (not folds)
+    assert layer.mlp.down_proj.reduce_results == (not folds)
+    # the first layer's input is the replicated block embedding: nothing to fold
+    assert layer.input_layernorm.fused_allreduce == (folds and not first)
+    assert layer.post_attention_layernorm.fused_allreduce == folds
+    for norm in (layer.input_layernorm, layer.post_attention_layernorm):
+        assert norm.mxfp8_quant
+
+
+def test_an_unquantized_m31_draft_layer_never_folds(m, monkeypatch):
+    layer = _m3_layer(m, monkeypatch, native_mxfp8=False, tp=4)
+    assert not layer.fused_ar
+    assert layer.mlp.down_proj.reduce_results
+
+
+def test_the_mxfp8_fold_refuses_where_aiter_does_not_serve_it(m, monkeypatch):
+    monkeypatch.setattr(m.layernorm, "get_tensor_model_parallel_world_size", lambda: 4)
+    monkeypatch.setattr(m.layernorm, "get_gfx_runtime", lambda: "gfx942")
+    with pytest.raises(ValueError, match="fused_ar_mxfp8_served"):
+        _norm(m, "per_1x32", mxfp8_out=True, fused_allreduce=True)
