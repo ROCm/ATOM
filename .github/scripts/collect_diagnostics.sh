@@ -1,0 +1,48 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+#
+# collect_diagnostics.sh <port> <out_dir> <tag>
+# For catalog cases with output_length_check, after lm_eval with the server
+# still up: the host fingerprint (which machine, virtualized or not, driver and
+# firmware) and every rank's state checksums (POST /debug/state_checksum, served
+# because the launch set ATOM_DIAG_DIR). Reporting only; never fails the job.
+set -uo pipefail
+PORT=${1:-8000}
+OUT=${2:-accuracy_test_results/diag}
+TAG=${3:-post_eval}
+mkdir -p "$OUT"
+
+first() { command -v "$1" >/dev/null 2>&1; }
+{
+  echo "runner: ${RUNNER_NAME:-unknown}"
+  echo "hostname: $(hostname)"
+  echo "kernel: $(uname -r)"
+  echo "cmdline: $(cat /proc/cmdline 2>/dev/null)"
+  echo "amdgpu: $(cat /sys/module/amdgpu/version 2>/dev/null)"
+  echo "numa_balancing: $(cat /proc/sys/kernel/numa_balancing 2>/dev/null)"
+  echo "dmi: $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null) / $(cat /sys/class/dmi/id/product_name 2>/dev/null)"
+  echo "virt: $(first systemd-detect-virt && systemd-detect-virt 2>/dev/null || echo n/a)"
+  lscpu 2>/dev/null | grep -iE 'hypervisor|model name|^CPU\(s\)' | sed 's/^/lscpu: /'
+  uuids=$(rocminfo 2>/dev/null | grep -oE 'Uuid: +GPU-[0-9a-f]+' | awk '{print $2}' | sort)
+  echo "gpu_uuids: $(echo $uuids)"
+  echo "host_fingerprint: $(echo "$uuids" | sha256sum | cut -c1-16)"
+  first amd-smi && amd-smi firmware 2>/dev/null | grep -E 'FW_ID|FW_VERSION' | paste - - | sort -u | head -20 | sed 's/^/firmware: /'
+  first amd-smi && amd-smi metric --ecc 2>/dev/null | grep -E 'TOTAL_(CORRECTABLE|UNCORRECTABLE|DEFERRED)_COUNT' | sort | uniq -c | sed 's/^/ecc: /'
+  first amd-smi && amd-smi xgmi 2>/dev/null | head -30 | sed 's/^/xgmi: /'
+} > "$OUT/fingerprint.txt" 2>&1
+grep -E '^(runner|amdgpu|virt|dmi|host_fingerprint):' "$OUT/fingerprint.txt"
+
+curl -sf -X POST "http://localhost:${PORT}/debug/state_checksum?tag=${TAG}&timeout=300" \
+  -o "$OUT/state_checksum_${TAG}.json" --max-time 330 \
+  || { echo "state_checksum: request failed (route off or engine busy)"; exit 0; }
+python3 - "$OUT/state_checksum_${TAG}.json" <<'PY'
+import json, sys
+replies = json.load(open(sys.argv[1]))
+for r in replies:
+    v = r.get("value") or {}
+    print(f"state_checksum rank {r['tp_rank']}: ok={r['ok']} tensors={v.get('tensors')} "
+          f"param_digest={v.get('param_digest')} {v.get('seconds')}s {r.get('error') or ''}")
+PY
+exit 0

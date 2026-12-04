@@ -710,12 +710,15 @@ jobs:
           echo ".github/scripts/atom_test.sh launch $model_path $launch_args" | \
             docker exec \
               -e ATOM_DEBUG_DEVICE_MAPPING="${ATOM_DEBUG_DEVICE_MAPPING}" \
+              -e ATOM_DIAG_DIR="${{ matrix.output_length_check && 'accuracy_test_results/diag' || '' }}" \
               -i "$CONTAINER_NAME" bash -l
           echo ""
           echo "========== Running accuracy test =========="
           docker exec \
             -e CLIENT_COMMAND="${CLIENT_COMMAND}" \
             -e ACCURACY_TIMEOUT_MINUTES="${ACCURACY_TIMEOUT_MINUTES}" \
+            -e OUTPUT_LENGTH_CHECK="${{ matrix.output_length_check && '1' || '0' }}" \
+            -e RUNNER_NAME="${RUNNER_NAME}" \
             -e GPU_NAME="${{ steps.gpu-info.outputs.gpu_name }}" \
             -e GPU_VRAM_GB="${{ steps.gpu-info.outputs.gpu_vram_gb }}" \
             -e ROCM_VERSION="${{ steps.gpu-info.outputs.rocm_version }}" \
@@ -732,6 +735,18 @@ jobs:
         if: always()
         run: |
           docker exec "$CONTAINER_NAME" cat /tmp/atom_client.log 2>/dev/null || true
+
+      - name: Output length health
+        if: always()
+        run: |
+          # Written by .github/scripts/output_length_health.py. Reporting
+          # only, never fails the job.
+          result_file=$(ls -1t accuracy_test_results/*.json 2>/dev/null | head -n 1)
+          [ -n "$result_file" ] || exit 0
+          health=$(jq -c '.atom_ci_metadata.output_length_health // empty' "$result_file" 2>/dev/null || true)
+          [ -n "$health" ] || exit 0
+          echo "Output length health: $health"
+          echo "Output length health (${RUNNER_NAME}): \`$health\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Check accuracy test results
         if: success()
@@ -834,6 +849,17 @@ jobs:
         with:
           name: accuracy-${{ matrix.model_name }}
           path: accuracy_test_results/*.json
+          if-no-files-found: ignore
+
+      # Fingerprint and per-rank state checksums of output_length_check cases
+      # (collect_diagnostics.sh); kept out of accuracy-* so the dashboard
+      # job's recursive *.json scan only sees lm_eval results.
+      - name: Upload diagnostics
+        if: always() && matrix.output_length_check
+        uses: actions/upload-artifact@v7
+        with:
+          name: diag-${{ matrix.model_name }}
+          path: accuracy_test_results/diag/
           if-no-files-found: ignore
 
       - name: Clean Up

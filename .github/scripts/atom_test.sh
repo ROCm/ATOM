@@ -70,6 +70,14 @@ if [ "$TYPE" == "launch" ]; then
   fi
 
   ATOM_SERVER_LOG="${ATOM_SERVER_LOG:-/tmp/atom_server.log}"
+  # Set by the workflow for output_length_check cases; the accuracy step's
+  # collect_diagnostics.sh reads the same directory from the repo root.
+  if [ -n "${ATOM_DIAG_DIR:-}" ]; then
+    [[ "$ATOM_DIAG_DIR" = /* ]] || ATOM_DIAG_DIR="$PWD/$ATOM_DIAG_DIR"
+    mkdir -p "$ATOM_DIAG_DIR"
+    export ATOM_DIAG_DIR
+    echo "ATOM_DIAG_DIR=$ATOM_DIAG_DIR"
+  fi
   SERVER_PORT_ARGS=("--server-port" "$ATOM_SERVER_PORT")
   print_device_mapping_debug
   echo ""
@@ -368,6 +376,19 @@ with open(server_log, encoding="utf-8", errors="replace") as f:
 with open(result_file, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
 PY
+  fi
+
+  # Catalog cases with output_length_check: the server is still up; flag a run
+  # whose every request ran to the generation limit (no stop ever emitted).
+  # Reads /metrics only; reporting only, pass/fail is unchanged.
+  # Then the host fingerprint and every rank's state checksums, kept for every
+  # run of such a case so a bad run has good ones of the same commit to diff.
+  if [ "${OUTPUT_LENGTH_CHECK:-0}" = "1" ]; then
+    python3 .github/scripts/output_length_health.py \
+      --result-file "${RESULT_FILENAME}" \
+      --port "$ATOM_SERVER_PORT" || true
+    bash .github/scripts/collect_diagnostics.sh "$ATOM_SERVER_PORT" \
+      accuracy_test_results/diag post_eval || true
   fi
 
   echo "Accuracy test results saved to ${RESULT_FILENAME}"

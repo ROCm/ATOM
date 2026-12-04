@@ -1327,6 +1327,23 @@ class ModelRunner:
     def release_multimodal_requests(self, request_ids):
         self.vision_embeddings.release(request_ids)
 
+    def state_checksum(self, tag: str) -> dict:
+        """Checksum this rank's model and drafter state into ATOM_DIAG_DIR
+        (POST /debug/state_checksum); runs between steps, reads only."""
+        from atom.utils.debug_helper.state_checksum import write_state_checksum
+
+        if not envs.ATOM_DIAG_DIR:
+            raise RuntimeError("ATOM_DIAG_DIR is not set")
+        summary = write_state_checksum(
+            getattr(self, "model", None),
+            getattr(self, "drafter", None),
+            self.rank,
+            tag,
+            envs.ATOM_DIAG_DIR,
+        )
+        logger.info(f"[{self.rank_name}] state checksum: {summary}")
+        return summary
+
     def exit(self):
         if not self.still_running:
             return

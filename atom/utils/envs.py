@@ -1462,6 +1462,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_WEIGHT_DUMP_DIR": lambda: os.getenv("ATOM_WEIGHT_DUMP_DIR", ""),
     "ATOM_WEIGHT_DUMP_LAYERS": lambda: os.getenv("ATOM_WEIGHT_DUMP_LAYERS", "0"),
     "ATOM_WEIGHT_DUMP_EXIT": lambda: os.getenv("ATOM_WEIGHT_DUMP_EXIT", "1") == "1",
+    # Per-rank checksums of every model and drafter parameter and buffer,
+    # written here on demand by POST /debug/state_checksum (the route answers
+    # only while this is set). Empty disables.
+    "ATOM_DIAG_DIR": lambda: os.getenv("ATOM_DIAG_DIR", ""),
     # Sampler top-K logits log — int K, 0/empty disables.
     "ATOM_DEBUG_TOPK": lambda: int(os.getenv("ATOM_DEBUG_TOPK", "0") or "0"),
     "ATOM_DEBUG_TOPK_PATH": lambda: os.getenv("ATOM_DEBUG_TOPK_PATH", ""),

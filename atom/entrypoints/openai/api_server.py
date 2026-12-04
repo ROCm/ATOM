@@ -24,6 +24,7 @@ import contextvars
 import json
 import logging
 import os
+import re
 import sys
 import time
 import uuid
@@ -4310,6 +4311,36 @@ async def get_cache_stats():
         raise HTTPException(
             status_code=500, detail=f"Failed to get cache statistics: {e}"
         ) from e
+
+
+_STATE_CHECKSUM_TAG = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+@_engine_route("/debug/state_checksum", methods=["POST"])
+async def post_state_checksum(tag: str = "manual", timeout: float = 300.0):
+    """Checksum every rank's model and drafter state into ATOM_DIAG_DIR.
+
+    Off (404) unless ATOM_DIAG_DIR is set. Each runner writes
+    ``checksum_<tag>_r<rank>.tsv`` between steps and answers its summary.
+    """
+    if not envs.ATOM_DIAG_DIR:
+        raise HTTPException(status_code=404, detail="ATOM_DIAG_DIR is not set")
+    if not _STATE_CHECKSUM_TAG.fullmatch(tag):
+        raise HTTPException(
+            status_code=422, detail="tag must match [A-Za-z0-9_-]{1,64}"
+        )
+    if engine is None:
+        raise HTTPException(status_code=503, detail="Engine is not initialized")
+    results = await asyncio.to_thread(
+        engine.core_mgr.collective_rpc,
+        "state_checksum",
+        kwargs={"tag": tag},
+        timeout=timeout,
+    )
+    return [
+        {"tp_rank": r.tp_rank, "ok": r.ok, "value": r.value, "error": r.error}
+        for r in results
+    ]
 
 
 @app.get("/debug/gc_census")
