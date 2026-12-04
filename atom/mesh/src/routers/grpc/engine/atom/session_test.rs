@@ -1338,7 +1338,7 @@ mod routed {
         let items = vec![pb::RejectedRequest {
             seq_id: p_spec.seq_id,
             reason: "prefill refused".into(),
-            code: pb::rejected_request::Code::Invalid as i32,
+            code: Code::Invalid as i32,
         }];
         let rejected = frames(Body::Rejected(pb::Rejected { items }), Vec::new());
         p_call.outbound.send(rejected).unwrap();
