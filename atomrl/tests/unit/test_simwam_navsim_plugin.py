@@ -299,3 +299,30 @@ def test_ref_logprob_cache_keeps_the_terms(monkeypatch):
     fresh = {}
     assert torch.is_tensor(trainer._policy_loss(model, fresh))
     assert "_ref_logprobs" not in fresh
+
+
+def test_rope_tables_are_tied_to_their_freqs():
+    angles = torch.arange(12, dtype=torch.float64).view(3, 1, 4) / 7
+    freqs = torch.polar(torch.ones_like(angles), angles)
+    tables = {}
+    cos, sin = plugin._rope_tables(tables, freqs, 3)
+    assert torch.equal(cos.squeeze(2), angles.cos().float())
+    assert torch.equal(sin.squeeze(2), angles.sin().float())
+    (entry,) = tables.values()
+    # the entry keeps freqs alive, so its address cannot be reused by another table
+    assert entry[0] is freqs
+    assert plugin._rope_tables(tables, freqs, 3)[0] is cos
+    # an entry for another tensor at the same address (one that was freed) is not used
+    other = torch.polar(torch.ones_like(angles), angles * 2)
+    key = (other.data_ptr(), tuple(other.shape), 3)
+    tables[key] = (freqs, cos, sin)
+    cos2, _ = plugin._rope_tables(tables, other, 3)
+    assert torch.equal(cos2.squeeze(2), (angles * 2).cos().float())
+    assert tables[key][0] is other
+    # inside a capture nothing is kept
+    assert plugin._rope_tables({}, freqs, 3, keep=False)
+    # one position broadcast over each length: one entry per length
+    first = freqs[:1].clone()
+    plugin._rope_tables(tables, first, 2)
+    plugin._rope_tables(tables, first, 5)
+    assert len(tables) == 4

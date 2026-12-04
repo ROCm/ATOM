@@ -1464,6 +1464,29 @@ def install_fused_lora_add() -> None:
     logger.info("LoRALinear adds the adapter with torch.add(alpha=scaling)")
 
 
+def _rope_tables(tables, freqs, seq, keep=True):
+    """fp32 cos / sin tables ``[S, 1, 1, D/2]`` of the complex RoPE table ``freqs`` for ``seq`` positions.
+
+    Cached per (table, length); built eagerly before any capture (``keep=False`` inside one). An entry holds
+    ``freqs`` itself, so its address cannot be reused by another table while the entry lives, and a hit must
+    be that same tensor.
+    """
+    import torch
+
+    key = (freqs.data_ptr(), tuple(freqs.shape), seq)
+    hit = tables.get(key)
+    if hit is not None and hit[0] is freqs:
+        return hit[1:]
+    fr = torch.view_as_real(freqs).float()
+    cos, sin = (
+        fr[..., i].unsqueeze(2).expand(seq, 1, 1, fr.shape[2]).contiguous()
+        for i in (0, 1)
+    )
+    if keep:
+        tables[key] = (freqs, cos, sin)
+    return cos, sin
+
+
 def install_triton_rope() -> None:
     """SimWAM's ``rope_apply`` on AITER's Triton cached-table RoPE, forward and backward.
 
@@ -1487,18 +1510,9 @@ def install_triton_rope() -> None:
     gptj = 1  # aiter.ops.triton.rope.rope.RotateStyle.GPTJ
 
     def cos_sin(freqs, seq):
-        # fp32 tables [S, 1, 1, D/2] per (table, length); built eagerly before any capture
-        key = (freqs.data_ptr(), tuple(freqs.shape), seq)
-        hit = tables.get(key)
-        if hit is None:
-            fr = torch.view_as_real(freqs).float()
-            hit = tuple(
-                fr[..., i].unsqueeze(2).expand(seq, 1, 1, fr.shape[2]).contiguous()
-                for i in (0, 1)
-            )
-            if not torch.cuda.is_current_stream_capturing():
-                tables[key] = hit
-        return hit
+        return _rope_tables(
+            tables, freqs, seq, keep=not torch.cuda.is_current_stream_capturing()
+        )
 
     def rotate(x, cos, sin, heads, backward):
         from aiter.ops.triton.rope import rope
