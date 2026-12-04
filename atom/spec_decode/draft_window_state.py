@@ -16,6 +16,11 @@ import torch
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.page_unit_checkpoint import checkpoint_copy_ops_per_batch
 from atom.model_engine.state_runtime import StateTransfer
+from atom.model_ops.attentions.pool_layout.layer_major_page_unit_geometry import (
+    layer_major_page_unit_bases,
+    layer_major_page_unit_segments,
+    layer_major_page_unit_stream_sizes,
+)
 from atom.model_ops.attentions.pool_layout.paged_state_copy import (
     DescriptorStaging,
     launch_copy_descriptor,
@@ -62,6 +67,7 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         self.num_state_slots = 0
         self._slot_regions_cache = None
         self._target_regions_cache = None
+        self._target_units_cache = None
         self._copy_plan_cache = None
         self._staging = None
         self._ring_columns = None  # j % ring_blocks for each table column j
@@ -122,7 +128,8 @@ class DraftWindowStateBuilder(DraftKvBuilder):
                 f"the draft ring's entries are {pool.block_size} tokens and the "
                 f"scheduler's blocks {runner.block_size}; a ring entry is one block"
             )
-        pool.allocate(1 + self.num_state_slots * self.window.ring_blocks, runner.device)
+        # The null entry and every slot's ring: up to the first entry past them.
+        pool.allocate(self.window.first_entry(self.num_state_slots), runner.device)
         logger.info(
             "Allocated draft window rings: %d slots x %d entries of %d B "
             "(window %d)",
@@ -138,6 +145,7 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         super().invalidate_pool_rows()
         self._slot_regions_cache = None
         self._target_regions_cache = None
+        self._target_units_cache = None
         self._copy_plan_cache = None
 
     def warmup_per_req_cache(self) -> None:
@@ -149,8 +157,9 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         plan = self._copy_plan()
         staging = self._checkpoint_staging()
         rows = staging.rows(0)[: plan.num_spans]
-        slots = np.array([[r.unit_addr(0) for r in self.slot_regions()]], np.int64)
-        units = np.zeros((1, self._own_units() * len(self._target_regions())), np.int64)
+        slots = layer_major_page_unit_bases(_unit_regions(self.slot_regions()), [[0]])
+        (bases, _), _ = self._target_units()
+        units = np.zeros((1, self._own_units() * len(bases)), np.int64)
         plan.write_descriptor(rows, slots, units)
         rows[:, 1] = rows[:, 0]
         launch_copy_descriptor(staging.upload(0, plan.num_spans), plan)
@@ -177,7 +186,7 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         return self.window.ring_blocks * per_entry
 
     def _slot_rows(self, slot: int) -> slice:
-        first = 1 + slot * self.window.ring_blocks
+        first = self.window.first_entry(slot)
         return slice(first, first + self.window.ring_blocks)
 
     def _region_tensors(self) -> list[torch.Tensor]:
@@ -202,16 +211,15 @@ class DraftWindowStateBuilder(DraftKvBuilder):
     def page_unit_segments(self, unit_ids) -> tuple[np.ndarray, np.ndarray]:
         """`(addresses, sizes)` int64 arrays of an image's bytes in the target's
         PAGE units, in copy order: what a state tier puts from."""
-        ptrs, sizes, left = [], [], self.checkpoint_image_bytes() or 0
-        for unit in list(unit_ids)[: self._own_units()]:
-            for region in self._target_regions():
-                if left <= 0:
-                    break
-                size = min(region.unit_bytes, left)
-                ptrs.append(region.unit_addr(unit))
-                sizes.append(size)
-                left -= size
-        return np.asarray(ptrs, dtype=np.int64), np.asarray(sizes, dtype=np.int64)
+        if not self.has_pool:
+            return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+        regions, entries = self._target_units()
+        return layer_major_page_unit_segments(
+            regions,
+            np.asarray(unit_ids, dtype=np.int64)[: self._own_units()],
+            entries=entries,
+            image_bytes=self.checkpoint_image_bytes(),
+        )
 
     def page_unit_views(self, unit_ids):
         """A draft window's images are read as `page_unit_segments`."""
@@ -223,7 +231,9 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         if self._slot_regions_cache is None:
             from atom.kv_transfer.disaggregation.types import KVTransferRegion
 
-            ring = self.window.ring_blocks
+            window = self.window
+            # A slot's ring is `ring_blocks` entries from `first_entry(slot)`.
+            first, ring = window.first_entry(0), window.ring_blocks
             regions = []
             if self.has_pool:
                 roles = [role for role, _ in self.kv_pool.region_tensors()]
@@ -232,7 +242,7 @@ class DraftWindowStateBuilder(DraftKvBuilder):
                 ):
                     regions.append(
                         KVTransferRegion(
-                            base_addr=base + entry_bytes,
+                            base_addr=base + first * entry_bytes,
                             total_bytes=self.num_state_slots * ring * entry_bytes,
                             unit_bytes=ring * entry_bytes,
                             semantic_role=f"draft-ring:{role}",
@@ -253,18 +263,29 @@ class DraftWindowStateBuilder(DraftKvBuilder):
             self._target_regions_cache = [page.region for page in tensors.pages]
         return self._target_regions_cache
 
+    def _target_units(self) -> tuple[tuple[np.ndarray, np.ndarray], int]:
+        """`_target_regions` as the layer-major helpers' `(base, stride)` arrays,
+        and the blocks each region holds."""
+        if self._target_units_cache is None:
+            regions = self._target_regions()
+            self._target_units_cache = (
+                _unit_regions(regions),
+                min(r.total_bytes // r.unit_bytes for r in regions),
+            )
+        return self._target_units_cache
+
     def _copy_plan(self):
         if self._copy_plan_cache is None:
             spec = self.model_runner.state_runtime.checkpoint_spec
-            unit_sizes = [r.unit_bytes for r in self._target_regions()]
-            if sum(unit_sizes) != spec.page_unit_bytes:
+            regions, _ = self._target_units()
+            if int(regions[1].sum()) != spec.page_unit_bytes:
                 raise RuntimeError(
-                    f"the target publishes {sum(unit_sizes)} B a block but its "
-                    f"checkpoint unit is {spec.page_unit_bytes} B"
+                    f"the target publishes {int(regions[1].sum())} B a block but "
+                    f"its checkpoint unit is {spec.page_unit_bytes} B"
                 )
             self._copy_plan_cache = plan_segmented_copy(
                 [r.unit_bytes for r in self.slot_regions()],
-                unit_sizes * self._own_units(),
+                layer_major_page_unit_stream_sizes(regions, self._own_units()),
                 spec.image_bytes,
             )
         return self._copy_plan_cache
@@ -315,21 +336,15 @@ class DraftWindowStateBuilder(DraftKvBuilder):
                 f"a step asked to copy {total // per_op} draft window "
                 f"checkpoints, more than its descriptor holds"
             )
-        slot_regions, unit_regions = self.slot_regions(), self._target_regions()
-        at = 0
+        slot_regions = _unit_regions(self.slot_regions())
+        (unit_regions, _), at = self._target_units(), 0
         for ops, storing in ((store_ops, True), (restore_ops, False)):
             if not ops:
                 continue
-            slots = [op.src_slot if storing else op.dst_slot for op in ops]
-            slot_bases = np.array(
-                [[r.unit_addr(s) for r in slot_regions] for s in slots], np.int64
-            )
-            unit_bases = np.array(
-                [
-                    [r.unit_addr(u) for u in op.unit_ids[:units] for r in unit_regions]
-                    for op in ops
-                ],
-                np.int64,
+            slots = [[op.src_slot if storing else op.dst_slot] for op in ops]
+            slot_bases = layer_major_page_unit_bases(slot_regions, slots)
+            unit_bases = layer_major_page_unit_bases(
+                unit_regions, [op.unit_ids[:units] for op in ops]
             )
             end = at + len(ops) * per_op
             plan.write_descriptor(rows[at:end], slot_bases, unit_bases, forward=storing)
@@ -382,9 +397,8 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         forward_vars["draft_block_tables"] = torch.zeros(
             rows, cols, dtype=torch.int32, device=device
         )
-        self._ring_columns = (
+        self._ring_columns = self.window.entry_offset(
             torch.arange(cols, dtype=torch.int32, device=device)
-            % self.window.ring_blocks
         ).unsqueeze(0)
 
     def stage_step(self, batch, running_bs: int, running_tokens: int) -> None:
@@ -409,17 +423,16 @@ class DraftWindowStateBuilder(DraftKvBuilder):
 
         ring_slots = var["draft_ring_slots"]
         ring_slots.acquire_write()
-        positions = var["positions"].np[:running_tokens]
-        row_seq = var["batch_id_per_q_token"].np[:running_tokens].astype(np.int64)
-        in_batch = (row_seq >= 0) & (row_seq < running_bs)
-        row_seq[~in_batch] = -1
-        row_seq[in_batch & (slots[np.clip(row_seq, 0, running_bs - 1)] < 0)] = -1
-        seq_ends = np.zeros(running_bs, dtype=np.int64)
-        real = row_seq >= 0
-        np.maximum.at(seq_ends, row_seq[real], positions[real] + 1)
-        ring_slots.np[:running_tokens] = self.window.context_slots(
-            positions, row_seq, seq_ends, slots
+        # Request b's rows are [cu[b], cu[b + 1]) (`build_query_layout`), at ascending
+        # positions (`prefill_positions`, `decode_positions`); the rest are padding.
+        cu = var["cu_seqlens_q"].np[: running_bs + 1]
+        scheduled = int(cu[running_bs])
+        positions, row_seq = var["positions"].np, var["batch_id_per_q_token"].np
+        seq_ends = positions[np.maximum(cu[1:] - 1, 0)] + 1
+        ring_slots.np[:scheduled] = self.window.context_slots(
+            positions[:scheduled], row_seq[:scheduled], seq_ends, slots
         )
+        ring_slots.np[scheduled:running_tokens] = -1
         group.set_count(ring_slots, running_tokens)
         group.publish()
         # Column j of a row holding a ring: start + j % ring_blocks; all 0 without
@@ -428,6 +441,17 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         table = var["draft_block_tables"][:running_bs]
         torch.mul(rows[:, 1:], self._ring_columns, out=table)
         table.add_(rows[:, :1])
+
+
+def _unit_regions(regions) -> tuple[np.ndarray, np.ndarray]:
+    """`KVTransferRegion`s as `(base, stride)` arrays: unit i of region r at
+    `base[r] + i * stride[r]`, which a reverse-indexed region is not."""
+    if any(r.reverse_indexed for r in regions):
+        raise RuntimeError("a draft window checkpoint addresses its units forward")
+    return (
+        np.array([r.base_addr for r in regions], dtype=np.int64),
+        np.array([r.unit_bytes for r in regions], dtype=np.int64),
+    )
 
 
 __all__ = ["DRAFT_STATE_GROUP", "DraftWindowStateBuilder"]

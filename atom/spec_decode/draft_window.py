@@ -43,11 +43,20 @@ class DraftWindow:
     def ring_tokens(self) -> int:
         return self.ring_blocks * self.block_size
 
+    def first_entry(self, slot):
+        """Slot `slot`'s first ring entry (an int or an array of slots): entry 0
+        is the null page, and slot s holds `ring_blocks` entries from here."""
+        return 1 + slot * self.ring_blocks
+
+    def entry_offset(self, block):
+        """Logical block `block`'s entry past its slot's first (numpy or torch)."""
+        return block % self.ring_blocks
+
     def ring_starts(self, slots: np.ndarray) -> np.ndarray:
         """Each slot's first ring entry, 0 (the null entry) for slot -1: logical
-        block j of a slot is entry `start + j % ring_blocks`."""
+        block j of a slot is entry `start + entry_offset(j)`."""
         slots = np.asarray(slots, dtype=np.int64)
-        return np.where(slots >= 0, 1 + slots * self.ring_blocks, 0)
+        return np.where(slots >= 0, self.first_entry(slots), 0)
 
     def context_slots(
         self,
@@ -56,23 +65,17 @@ class DraftWindow:
         seq_ends: np.ndarray,
         slots: np.ndarray,
     ) -> np.ndarray:
-        """The ring slot of each target row's context K/V, -1 for none: a row below
-        its request's last `ring_tokens` would share a slot with a later one.
-        `slots[seq]` is each request's state slot; slot -1 lands on the null entry."""
+        """The ring slot of each target row's context K/V, -1 for none: a request
+        without a slot (-1) keeps none, and a row below its request's last
+        `ring_tokens` would share a slot with a later one. Every row names a
+        request: `slots[row_seq]` its state slot, `seq_ends[row_seq]` its end."""
         positions = np.asarray(positions, dtype=np.int64)
-        row_seq = np.asarray(row_seq, dtype=np.int64)
-        out = np.full(positions.shape, -1, dtype=np.int64)
-        real = row_seq >= 0
-        seq = row_seq[real]
-        pos = positions[real]
-        starts = self.ring_starts(np.asarray(slots, dtype=np.int64)[seq])
-        blocks = np.where(
-            starts > 0, starts + (pos // self.block_size) % self.ring_blocks, 0
-        )
-        slots = blocks * self.block_size + pos % self.block_size
-        keep = pos >= np.asarray(seq_ends, dtype=np.int64)[seq] - self.ring_tokens
-        out[real] = np.where(keep, slots, -1)
-        return out
+        starts = self.ring_starts(slots)[row_seq]
+        ends = np.asarray(seq_ends, dtype=np.int64)[row_seq]
+        keep = (starts > 0) & (positions >= ends - self.ring_tokens)
+        entries = starts + self.entry_offset(positions // self.block_size)
+        slots = entries * self.block_size + positions % self.block_size
+        return np.where(keep, slots, -1)
 
 
 def windowed_draft(config: Any) -> DraftWindow | None:

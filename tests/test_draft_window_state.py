@@ -12,7 +12,11 @@ import torch
 
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_ops.attentions.mha_kv_pool import MhaKvPool
+from atom.model_ops.attentions.pool_layout.paged_state_copy import plan_segmented_copy
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import Pool
+from atom.model_ops.attentions.token_layout.batch_ids import build_query_layout
+from atom.model_ops.attentions.token_layout.decode import decode_positions
+from atom.model_ops.attentions.token_layout.prefill import prefill_positions
 from atom.spec_decode import draft_window as dw
 from atom.spec_decode.draft_kv import DRAFT_KV_ROWS
 from atom.spec_decode.draft_window import DraftWindow
@@ -28,12 +32,12 @@ WINDOW = DraftWindow(
 )  # 48 tokens a reader takes: 3 ring entries
 
 
-def _pool():
+def _pool(layers=2, heads=1, head_dim=16):
     return MhaKvPool(
-        layers=2,
+        layers=layers,
         block_size=BLOCK,
-        num_kv_heads=1,
-        head_dim=16,
+        num_kv_heads=heads,
+        head_dim=head_dim,
         kv_dtype=torch.bfloat16,
     )
 
@@ -56,7 +60,7 @@ class _Group:
 
 
 def _host_table(slots, cols, window=WINDOW):
-    """The table a step used to build on the host: entry 1 + s * ring + j % ring."""
+    """The ring table by formula: entry 1 + s * ring + j % ring, 0 for slot -1."""
     slots = np.asarray(slots, dtype=np.int64)
     ring = window.ring_blocks
     table = 1 + slots[:, None] * ring + np.arange(cols) % ring
@@ -73,6 +77,7 @@ def _runner(max_bs=4, cols=12, tokens=64):
         "slot_mapping": buffer(tokens, dtype=torch.int64),
         "positions": buffer(tokens, dtype=torch.int64),
         "batch_id_per_q_token": buffer(tokens, dtype=torch.int32),
+        "cu_seqlens_q": buffer(max_bs + 1, dtype=torch.int32),
     }
     return SimpleNamespace(
         config=SimpleNamespace(decode_context_parallel_size=1, max_num_seqs=max_bs),
@@ -80,6 +85,17 @@ def _runner(max_bs=4, cols=12, tokens=64):
         block_size=BLOCK,
         forward_vars=forward_vars,
         h2d_groups={DRAFT_STATE_GROUP: _Group()},
+    )
+
+
+def _query(var, lengths, running_bs, running_tokens):
+    """A step's query layout, as `prepare_query_metadata` stages it."""
+    build_query_layout(
+        np.asarray(lengths, dtype=np.int32),
+        running_bs,
+        running_tokens,
+        cu_seqlens_q=var["cu_seqlens_q"].np,
+        batch_ids=var["batch_id_per_q_token"].np,
     )
 
 
@@ -165,7 +181,7 @@ def test_relocating_a_slot_moves_its_ring_and_only_its_ring():
     assert all(not v.any() for v in builder.state_entry_views(1))
 
 
-def test_a_step_publishes_the_ring_table_and_each_rows_ring_slot():
+def test_a_step_publishes_each_rows_ring_start_and_slot_and_builds_the_table_on_device():
     runner = _runner()
     builder = _builder(runner)
     builder.allocate_per_req_cache({STATE_SLOT_CLASS: 3})
@@ -175,7 +191,8 @@ def test_a_step_publishes_the_ring_table_and_each_rows_ring_slot():
     positions = [94, 95, 96, 97, 98, 99, 7, 8, 9, 0]
     rows = [0, 0, 0, 0, 0, 0, 1, 1, 1, -1]
     var["positions"].np[: len(positions)] = positions
-    var["batch_id_per_q_token"].np[: len(rows)] = rows
+    _query(var, [6, 3], 3, len(positions))
+    assert var["batch_id_per_q_token"].np[: len(rows)].tolist() == rows
     batch = SimpleNamespace(state_rows=[0, 1], state_slots_committed=[2, 0])
     builder.stage_step(batch, running_bs=3, running_tokens=len(positions))
 
@@ -183,9 +200,9 @@ def test_a_step_publishes_the_ring_table_and_each_rows_ring_slot():
     assert (table[:3] == _host_table([2, 0, -1], table.shape[1])).all()
     slots = var["draft_ring_slots"].np[: len(positions)]
     expected = WINDOW.context_slots(
-        np.array(positions), np.array(rows), np.array([100, 10, 0]), np.array([2, 0])
+        np.array(positions[:-1]), np.array(rows[:-1]), [100, 10], [2, 0]
     )
-    assert (slots == expected).all() and slots[-1] == -1
+    assert (slots[:-1] == expected).all() and slots[-1] == -1
     # a slot's ring entry for each row, as the table addresses it
     for i, (pos, row) in enumerate(zip(positions[:-1], rows[:-1])):
         block = table[row, pos // BLOCK]
@@ -205,7 +222,7 @@ def test_the_table_is_rebuilt_on_the_device_each_step_and_rows_past_the_batch_ke
     builder.allocate_per_req_cache({STATE_SLOT_CLASS: 3})
     builder.declare_step_buffers(runner.forward_vars)
     var = runner.forward_vars
-    var["batch_id_per_q_token"].np[:4] = [0, 1, 2, 3]
+    _query(var, [1, 1, 1, 1], 4, 4)
     var["positions"].np[:4] = [5, 6, 7, 8]
     first = SimpleNamespace(state_rows=[0, 1, 2, 3], state_slots_committed=[0, 1, 2, 1])
     builder.stage_step(first, running_bs=4, running_tokens=4)
@@ -213,6 +230,7 @@ def test_the_table_is_rebuilt_on_the_device_each_step_and_rows_past_the_batch_ke
     assert (var["draft_block_tables"].numpy() == _host_table([0, 1, 2, 1], cols)).all()
     # A smaller batch, reordered: rows 0-1 are rebuilt, rows 2-3 keep the last step's.
     second = SimpleNamespace(state_rows=[1], state_slots_committed=[2])
+    _query(var, [1, 1], 2, 2)
     builder.stage_step(second, running_bs=2, running_tokens=2)
     assert (var["draft_block_tables"].numpy() == _host_table([-1, 2, 2, 1], cols)).all()
 
@@ -225,9 +243,8 @@ def test_a_row_holding_no_state_shifts_no_other_rows_ring():
     var = runner.forward_vars
     # Rows 0 and 2 hold slots 2 and 0; row 1 holds no state.
     positions = [98, 99, 40, 41, 8, 9]
-    rows = [0, 0, 1, 1, 2, 2]
     var["positions"].np[: len(positions)] = positions
-    var["batch_id_per_q_token"].np[: len(rows)] = rows
+    _query(var, [2, 2, 2], 3, len(positions))
     batch = SimpleNamespace(state_rows=[0, 2], state_slots_committed=[2, 0])
     builder.stage_step(batch, running_bs=3, running_tokens=len(positions))
 
@@ -235,12 +252,9 @@ def test_a_row_holding_no_state_shifts_no_other_rows_ring():
     assert not table[1].any() and table[2, 0] == 1
     slots = var["draft_ring_slots"].np[: len(positions)]
     expected = WINDOW.context_slots(
-        np.array(positions),
-        np.array([0, 0, -1, -1, 2, 2]),
-        np.array([100, 0, 10]),
-        np.array([2, -1, 0]),
+        np.array([98, 99, 8, 9]), np.array([0, 0, 1, 1]), [100, 10], [2, 0]
     )
-    assert (slots == expected).all() and (slots[2:4] == -1).all()
+    assert (slots[[0, 1, 4, 5]] == expected).all() and (slots[2:4] == -1).all()
 
 
 def test_dcp_is_refused():
@@ -360,9 +374,11 @@ def test_a_rebuilt_pool_moves_the_rings_and_images_with_it():
     builder.allocate_per_req_cache({STATE_SLOT_CLASS: 3})
     old_pool = builder.kv_pool  # held, so the new pool cannot reuse its memory
     builder._target_regions_cache = _image_regions(builder)
+    builder._target_units()
     builder.slot_regions()
     builder.invalidate_pool_rows()
     assert builder._target_regions_cache is None
+    assert builder._target_units_cache is None
     builder._kv_pool = _pool()
     builder._pool_rows = {
         DRAFT_KV_ROWS: {_Binding(n, WINDOW.read_page): n for n in range(2)}
@@ -400,9 +416,19 @@ def test_a_rings_start_and_the_null_entry():
     assert M31.ring_starts(np.array([0, 2, -1])).tolist() == [1, 1 + 2 * 33, 0]
 
 
-def test_a_window_holds_distinct_entries():
-    table = _host_table([3], 200, M31)[0]
+def test_a_window_holds_distinct_entries_of_its_own_ring():
+    """The table a step builds: any `ring_blocks` columns of a row in a row,
+    distinct entries of that row's ring alone."""
+    runner = _runner(cols=200)
+    builder = _builder(runner, window=M31)
+    builder.declare_step_buffers(runner.forward_vars)
+    var = runner.forward_vars
+    _query(var, [1], 1, 1)
+    var["positions"].np[0] = 0
+    builder.stage_step(SimpleNamespace(state_rows=[0], state_slots_committed=[3]), 1, 1)
+    table = var["draft_block_tables"].numpy()[0]
     span = M31.ring_blocks
+    assert table.min() >= M31.first_entry(3) and table.max() < M31.first_entry(4)
     for first in range(200 - span):
         assert len(set(table[first : first + span])) == span
 
@@ -416,11 +442,9 @@ def _sequences_for(ends, lengths):
     return np.array(positions), np.array(row_seq)
 
 
-def test_context_slots_drop_rows_below_the_ring_and_padding():
+def test_context_slots_drop_rows_below_the_ring():
     ends = np.array([10_000, 300])
     positions, row_seq = _sequences_for(ends, [6_000, 300])
-    positions = np.append(positions, 0)
-    row_seq = np.append(row_seq, -1)
     slots = M31.context_slots(positions, row_seq, ends, np.array([0, 1]))
     first = slots[:6_000]
     kept = first >= 0
@@ -429,7 +453,6 @@ def test_context_slots_drop_rows_below_the_ring_and_padding():
     # Every kept row of one launch lands on its own slot.
     assert len(set(first[kept])) == kept.sum()
     assert (slots[6_000:6_300] >= 0).all()
-    assert slots[-1] == -1
 
 
 def test_a_kept_row_lands_at_its_block_and_offset():
@@ -440,9 +463,9 @@ def test_a_kept_row_lands_at_its_block_and_offset():
     assert slots[0] == block * 128 + 4_500 % 128
 
 
-def test_context_slots_match_the_host_tables_entries():
-    """The slots without a table: the entry the old host table held for each row,
-    a slot -1 request's on the null entry."""
+def test_context_slots_are_the_ring_tables_entries():
+    """Each kept row's slot is the entry the ring formula (`_host_table`) gives
+    its block; a request without a slot (-1) keeps none."""
     rng = np.random.default_rng(0)
     slots = rng.permutation(64)[:24]
     slots[0] = -1
@@ -451,8 +474,183 @@ def test_context_slots_match_the_host_tables_entries():
     got = M31.context_slots(positions, row_seq, ends, slots)
     table = _host_table(slots, -(-200_000 // 128), M31)
     blocks = table[row_seq, positions // 128]
-    keep = positions >= ends[row_seq] - M31.ring_tokens
+    keep = (positions >= ends[row_seq] - M31.ring_tokens) & (slots[row_seq] >= 0)
     assert (got == np.where(keep, blocks * 128 + positions % 128, -1)).all()
+    assert (got[row_seq == 0] == -1).all()
+
+
+def _ring_slots_by_scatter_max(window, slots, positions, batch_ids, bs, tokens):
+    """Each row's ring slot with every request's end a scatter-max of its rows'
+    positions, rows of no request or no slot -1: what `stage_step` must match."""
+    positions = positions[:tokens]
+    row_seq = batch_ids[:tokens].astype(np.int64)
+    real = (row_seq >= 0) & (row_seq < bs)
+    real[real] &= slots[row_seq[real]] >= 0
+    seq_ends = np.zeros(bs, dtype=np.int64)
+    np.maximum.at(seq_ends, row_seq[real], positions[real] + 1)
+    out = np.full(tokens, -1, dtype=np.int64)
+    seq, pos = row_seq[real], positions[real]
+    start = 1 + slots[seq] * window.ring_blocks
+    ring = (start + (pos // window.block_size) % window.ring_blocks) * window.block_size
+    keep = pos >= seq_ends[seq] - window.ring_tokens
+    out[real] = np.where(keep, ring + pos % window.block_size, -1)
+    return out
+
+
+def _random_step(rng, var, max_bs, max_tokens):
+    """A random decode or prefill step staged as its builder stages it; returns
+    `(slots, running_bs, running_tokens)`."""
+    running_bs = int(rng.integers(1, max_bs + 1))
+    scheduled_bs = int(rng.integers(0, running_bs + 1))
+    decode = bool(rng.integers(2))
+    if decode:
+        lengths = np.full(scheduled_bs, rng.integers(1, 9), dtype=np.int32)
+    else:
+        lengths = rng.integers(1, 200, size=scheduled_bs).astype(np.int32)
+    total = int(lengths.sum())
+    running_tokens = min(total + int(rng.integers(0, 6)), max_tokens)
+    query = lengths
+    if not scheduled_bs and not decode:
+        running_tokens = max(running_tokens, 1)
+        query = np.array([running_tokens], dtype=np.int32)  # a padding request
+    var["positions"].np[:] = rng.integers(0, 1 << 20, size=max_tokens)
+    var["batch_id_per_q_token"].np[:] = rng.integers(-1, max_bs, size=max_tokens)
+    _query(var, query, running_bs, running_tokens)
+    cu = var["cu_seqlens_q"].np
+    if decode:
+        context = lengths + rng.integers(0, 400, size=scheduled_bs)
+        positions = decode_positions(context, lengths, cu)
+    else:
+        cached = rng.integers(0, 400, size=scheduled_bs)
+        positions = prefill_positions(
+            np.arange(total), cached, cu[: scheduled_bs + 1], lengths
+        )
+    var["positions"].np[:total] = positions
+    var["positions"].np[total:running_tokens] = 0
+    slots = np.full(running_bs, -1, dtype=np.int64)
+    held = rng.random(scheduled_bs) < 0.8
+    slots[:scheduled_bs][held] = rng.permutation(16)[: int(held.sum())]
+    return slots, running_bs, running_tokens
+
+
+def test_a_steps_ring_slots_match_a_scatter_max_of_each_requests_end():
+    """`stage_step` reads a request's end off its last row (`cu_seqlens_q`):
+    the same slots as a scatter-max over every row, on random steps."""
+    max_bs, max_tokens = 8, 2048
+    runner = _runner(max_bs=max_bs, tokens=max_tokens)
+    builder = _builder(runner)
+    builder.declare_step_buffers(runner.forward_vars)
+    var = runner.forward_vars
+    rng = np.random.default_rng(0)
+    for _ in range(500):
+        slots, bs, tokens = _random_step(rng, var, max_bs, max_tokens)
+        rows = np.flatnonzero(slots >= 0)
+        batch = SimpleNamespace(state_rows=rows, state_slots_committed=slots[rows])
+        builder.stage_step(batch, bs, tokens)
+        expected = _ring_slots_by_scatter_max(
+            WINDOW,
+            slots,
+            var["positions"].np,
+            var["batch_id_per_q_token"].np,
+            bs,
+            tokens,
+        )
+        assert (var["draft_ring_slots"].np[:tokens] == expected).all()
+        assert (var["draft_ring_starts"].np[:bs, 0] == WINDOW.ring_starts(slots)).all()
+
+
+def _segments_by_address(regions, unit_ids, units, image):
+    """An image's `(addresses, sizes)` a unit and a region at a time."""
+    ptrs, sizes, left = [], [], image
+    for unit in list(unit_ids)[:units]:
+        for region in regions:
+            if left <= 0:
+                break
+            ptrs.append(region.unit_addr(unit))
+            sizes.append(min(region.unit_bytes, left))
+            left -= sizes[-1]
+    return ptrs, sizes
+
+
+@pytest.mark.parametrize(
+    "layers,heads,head_dim", [(2, 4, 16), (2, 2, 16), (2, 1, 16), (3, 1, 8)]
+)
+def test_checkpoint_addresses_are_each_units_regions_by_address(
+    monkeypatch, layers, heads, head_dim
+):
+    """On a real target pool: the plan's sizes, a state tier's segments and a
+    step's copy descriptor are what `unit_addr` gives a unit and region at a time."""
+    import atom.spec_decode.draft_window_state as dws
+
+    builder = _builder()
+    builder.allocate_per_req_cache({STATE_SLOT_CLASS: 3})
+    target = _pool(layers, heads, head_dim)
+    target.allocate(40, torch.device("cpu"))
+    pages = target.transfer_pages("mha", "mha", list(range(layers)))
+    regions = [page.region for page in pages]
+    runner = builder.model_runner
+    runner.attn_metadata_builder = SimpleNamespace(
+        get_kv_transfer_tensors=lambda: SimpleNamespace(pages=pages)
+    )
+    image = builder.checkpoint_image_bytes()
+    unit = sum(r.unit_bytes for r in regions)
+    units = -(-image // unit)
+    runner.state_runtime = SimpleNamespace(
+        checkpoint_spec=SimpleNamespace(
+            image_bytes=image,
+            page_unit_bytes=unit,
+            layout_id="w",
+            op_bytes=(units + 1) * unit,
+        )
+    )
+    plan = builder._copy_plan()
+    expected = plan_segmented_copy(
+        [r.unit_bytes for r in builder.slot_regions()],
+        [r.unit_bytes for r in regions] * units,
+        image,
+    )
+    for field in ("src_seg", "src_off", "dst_seg", "dst_off", "length"):
+        assert (getattr(plan, field) == getattr(expected, field)).all(), field
+
+    rng = np.random.default_rng(units)
+    # One id past the image's units, as a PP op naming the stages' joint count.
+    ids = [rng.permutation(40)[: units + 1].tolist() for _ in range(5)]
+    for unit_ids in ids:
+        ptrs, sizes = builder.page_unit_segments(unit_ids)
+        want_ptrs, want_sizes = _segments_by_address(regions, unit_ids, units, image)
+        assert ptrs.tolist() == want_ptrs and sizes.tolist() == want_sizes
+    with pytest.raises(IndexError):
+        builder.page_unit_segments([40])
+
+    def op(unit_ids, src=-7, dst=-7):
+        return SimpleNamespace(
+            layout_id="w",
+            total_bytes=(units + 1) * unit,
+            unit_ids=unit_ids,
+            src_slot=src,
+            dst_slot=dst,
+        )
+
+    stores = [op(ids[0], src=2), op(ids[1], src=0), op(ids[2], src=1)]
+    restores = [op(ids[3], dst=1), op(ids[4], dst=2)]
+    launched = []
+    monkeypatch.setattr(dws, "launch_copy_descriptor", lambda d, p: launched.append(d))
+    builder.execute_paged_state_copies(stores, restores)
+    [descriptor] = launched
+    want = np.zeros((5 * plan.num_spans, 3), dtype=np.int64)
+    at = 0
+    for ops, storing in ((stores, True), (restores, False)):
+        slots = [o.src_slot if storing else o.dst_slot for o in ops]
+        slot_bases = np.array(
+            [[r.unit_addr(s) for r in builder.slot_regions()] for s in slots]
+        )
+        unit_bases = np.array(
+            [[r.unit_addr(u) for u in o.unit_ids[:units] for r in regions] for o in ops]
+        )
+        end = at + len(ops) * plan.num_spans
+        plan.write_descriptor(want[at:end], slot_bases, unit_bases, forward=storing)
+        at = end
+    assert (descriptor.numpy() == want).all()
 
 
 def _config(arch="DSparkMiniMaxDraftModel", window=4096, *, on=True):
