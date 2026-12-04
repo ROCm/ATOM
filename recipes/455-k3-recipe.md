@@ -137,6 +137,14 @@ GSM8K 5-shot through the router: 0.966–0.968.
   JIT modules stay valid; clear `/root/.cache/atom` afterwards.
 - **Model.** `Kimi-K3` and the DSpark draft `Kimi-K3-DSpark` (Inferact), mounted at `/models/Kimi-K3` and
   `/models/Kimi-K3-DSpark` (on the e15 trays: `/mnt/data/k3/Kimi-K3`, `/mnt/data/gyu/Kimi-K3-DSpark`).
+- **When the image or the code changes** (LLM-Booster #877), before measuring:
+  - `recipes/455-k3/pins.sh <container>`: the ATOM / aiter / mori commits the container imports, local changes, and
+    whether each commit is on `k3-455-dev` (a commit from a git bundle or a PR head is not).
+  - `tuned_table_diff.py <aiter repo> <old aiter> <new aiter> --model kimik3` and
+    `kernel_ab.sh <old image> <new image> kimik3`, from the 455-CI tools (`recipes/455-CI/tools` on the `455-CI`
+    branch, ROCm/ATOM#4129): K3's tuned rows removed or changed, and K3's a8w8 / BF16 GEMMs on both images on one GPU.
+  - `recipes/455-k3/stream_order_check.py` on one D trace: the router and the routed chain on the main stream, the
+    shared experts on a side stream.
 
 ## Host preparation (all four trays)
 
@@ -150,6 +158,9 @@ GSM8K 5-shot through the router: 0.966–0.968.
   - P on 07 + 09 (rebooted together) answered fine, then both went down at the first P -> D write to 05 / 06 (older
     boots), twice;
   - with all four rebooted together and loaded at the same moment, every run worked.
+- **Check the trays before every run:** `bootbatch.sh <the four trays>` (455-CI tools) fails if their boot or
+  driver-load times are apart, a tray loaded `amdgpu` more than once, or the trays differ in vPOD, driver mode or the
+  GPU voltage offset of this boot's perf setup.
 - **Load `amdgpu` only once per boot.** `rmmod amdgpu` + `modprobe` hung on e15-09 and failed (`hw_init of IP block
   <smu> failed -62`); the tray needed a reboot. A tray whose driver someone else loaded stays as it is.
 - **`sudo sysctl -w net.ipv4.tcp_mtu_probing=1` on all four.** The gloo groups of D's DP8 cross the trays over TCP.
