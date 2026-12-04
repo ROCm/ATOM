@@ -1124,6 +1124,12 @@ class DSparkModel(nn.Module):
         local_den = loss_metadata["local_den"]
         context_start = loss_metadata.get("context_start")
         context_position_ids = loss_metadata.get("position_ids")
+        if global_denominator is not None:
+            if global_denominator.ndim != 0:
+                raise ValueError("DSpark global_denominator must be a scalar")
+            if global_denominator.requires_grad:
+                raise ValueError("DSpark global_denominator must be detached")
+            global_denominator = global_denominator.to(device=device)
 
         # 2. Extract context features from full sequence (TorchSpec extract_context_feature)
         context_feature = self.hidden_norm(self.fc(aux_hidden_states))

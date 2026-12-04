@@ -294,6 +294,23 @@ class FSDP2Engine(BaseEngine):
         # (which the AITER attention bias path does not reliably mask). This is
         # the path validated to match verl to 1e-4; the padded SDPA path is not.
         use_packing = bool(data.get("use_packed_forward"))
+        draft_trainer = getattr(self, "draft_trainer", None)
+        if draft_trainer is not None and not forward_only:
+            if not use_packing:
+                raise ValueError("online draft co-training requires packed forward")
+            from atomrl.engine.training.packing import pack_sequences
+
+            device = self._device_or_cuda()
+            for micro_batch in micro_batches:
+                ids = micro_batch["input_ids"]
+                attention_mask = micro_batch.get("attention_mask")
+                if attention_mask is None:
+                    attention_mask = torch.ones_like(ids)
+                micro_batch["_packed"] = pack_sequences(
+                    ids.to(device), attention_mask.to(device)
+                )
+                micro_batch["_padded_seq_len"] = int(ids.shape[1])
+            draft_trainer.prepare_microbatch_loss_metadata(micro_batches)
 
         output_lst: list[dict] = []
         ctx = torch.no_grad() if forward_only else nullcontext()
@@ -313,15 +330,17 @@ class FSDP2Engine(BaseEngine):
                 )
                 from atomrl.moe.rollout_routing import RoutingReplayContext
 
-                ids = mb["input_ids"]
-                am = mb.get("attention_mask")
-                if am is None:
-                    am = torch.ones_like(ids)
-                packed = pack_sequences(
-                    ids.to(self._device_or_cuda()), am.to(self._device_or_cuda())
-                )
-                mb["_packed"] = packed
-                mb["_padded_seq_len"] = int(ids.shape[1])
+                packed = mb.get("_packed")
+                if packed is None:
+                    ids = mb["input_ids"]
+                    am = mb.get("attention_mask")
+                    if am is None:
+                        am = torch.ones_like(ids)
+                    packed = pack_sequences(
+                        ids.to(self._device_or_cuda()), am.to(self._device_or_cuda())
+                    )
+                    mb["_packed"] = packed
+                    mb["_padded_seq_len"] = int(ids.shape[1])
                 r3_idx, r3_valid = self._packed_rollout_routing(mb, packed)
                 # Both contexts must stay alive through backward so gradient
                 # checkpointing recompute sees the same varlen metadata and the
@@ -376,9 +395,15 @@ class FSDP2Engine(BaseEngine):
         if packed is not None:
             # Packed (varlen) forward: no pad tokens, exact per-token positions.
             capture_service = getattr(self, "draft_capture_service", None)
+            draft_trainer = getattr(self, "draft_trainer", None)
             capture_context = (
                 capture_service.capture(packed, micro_batch["draft_loss_mask"])
-                if capture_service is not None and capture_service.enabled
+                if (
+                    not forward_only
+                    and draft_trainer is not None
+                    and capture_service is not None
+                    and capture_service.enabled
+                )
                 else nullcontext(None)
             )
             # Hooks exist only for this initial policy forward. In particular,

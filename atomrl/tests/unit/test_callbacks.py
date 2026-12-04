@@ -149,14 +149,20 @@ def test_ray_checkpoint_saves_rollout_weight_version(tmp_path) -> None:
     assert payload["rollout_weight_version"] == 9
 
 
-def test_ray_resume_restores_joint_refit_as_pending_version(tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("saved_version", "baseline", "pending"),
+    [(0, 0, 1), (7, 6, 7)],
+)
+def test_ray_resume_always_restores_joint_refit_as_pending_version(
+    tmp_path, saved_version, baseline, pending
+) -> None:
     from atomrl.trainer.rl_trainer import RLTrainer
 
     step_dir = tmp_path / "global_step_4"
     actor_dir = step_dir / "actor"
     actor_dir.mkdir(parents=True)
     CheckpointManager.save(
-        {"step": 4, "rollout_weight_version": 7},
+        {"step": 4, "rollout_weight_version": saved_version},
         step_dir / "checkpoint_4.pt",
         step=4,
     )
@@ -173,8 +179,8 @@ def test_ray_resume_restores_joint_refit_as_pending_version(tmp_path) -> None:
 
     trainer._try_resume_ray_checkpoint()
 
-    assert trainer._rollout_weight_version == 6
-    assert trainer._pending_rollout_weight_version == 7
+    assert trainer._rollout_weight_version == baseline
+    assert trainer._pending_rollout_weight_version == pending
     assert trainer._joint_resume_refit_required is True
 
 

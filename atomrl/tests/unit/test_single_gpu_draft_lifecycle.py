@@ -401,8 +401,13 @@ def test_online_draft_sleep_accepts_only_sync_single_gpu_level_two():
             _online_draft_config(**kwargs)
 
 
-def test_online_draft_non_sleep_remains_allowed():
-    assert _online_draft_config(sleep=False, level=1).policy.draft.enabled is True
+@pytest.mark.parametrize(
+    ("sleep", "level"),
+    [(False, 2), (False, 1), (True, 1), (True, 3)],
+)
+def test_online_draft_requires_sleep_level_two(sleep, level):
+    with pytest.raises(ValueError, match="enable_sleep_mode=true.*sleep_level=2"):
+        _online_draft_config(sleep=sleep, level=level)
 
 
 @pytest.mark.parametrize("level", [0, 1, 2, 3])

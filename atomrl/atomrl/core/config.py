@@ -1425,6 +1425,10 @@ class AtomRLConfig:
 
     def __post_init__(self) -> None:
         self.weight_sync.validate_online_draft_transport(self.policy.draft.enabled)
+        if self.policy.draft.enabled and not self.weight_sync.enabled:
+            raise ValueError(
+                "policy.draft.enabled=true requires weight_sync.enabled=true"
+            )
         if (
             self.policy.draft.enabled
             and self.policy.generation_backend.lower() != GenerationBackend.ATOM.value
@@ -1464,8 +1468,11 @@ class AtomRLConfig:
                     "with actor.num_workers=1, rollout.num_workers=0, TP=1, "
                     f"and DP=1; got {topology}"
                 )
-            if vllm_cfg.enable_sleep_mode and int(vllm_cfg.sleep_level) != 2:
-                raise ValueError("online draft sleep requires sleep_level=2")
+            if not vllm_cfg.enable_sleep_mode or int(vllm_cfg.sleep_level) != 2:
+                raise ValueError(
+                    "online draft co-training requires "
+                    "enable_sleep_mode=true and sleep_level=2"
+                )
         if (
             self.quantization.training.mxfp4
             and self.algorithm.name.lower() != AlgorithmName.SPEC_DISTILL.value

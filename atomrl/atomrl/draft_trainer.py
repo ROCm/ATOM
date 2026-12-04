@@ -172,6 +172,9 @@ class DraftTrainer:
             + self.actor_rank
         )
         self._anchor_model.anchor_generator = self.anchor_generator
+        self._prepared_microbatches: list[dict[str, Any]] = []
+        self._prepared_microbatch_index = 0
+        self._global_loss_denominator: torch.Tensor | None = None
 
     def _find_anchor_model(self) -> nn.Module:
         for module in self.model.modules():
@@ -889,15 +892,70 @@ class DraftTrainer:
         self.optimizer.zero_grad(set_to_none=True)
         self.model.train()
 
+    def prepare_microbatch_loss_metadata(
+        self, microbatches: list[dict[str, Any]]
+    ) -> None:
+        """Sample every microbatch's anchors and pool one train-batch denominator."""
+        self._prepared_microbatches = microbatches
+        self._prepared_microbatch_index = 0
+        local_denominators = []
+        decay_gamma = float(self.config.loss_decay_gamma)
+        for microbatch in microbatches:
+            packed = microbatch["_packed"]
+            full_loss_mask = microbatch["draft_loss_mask"].to(
+                device=packed.input_ids.device
+            )
+            seq_lens = packed.seq_lens.to(device=packed.input_ids.device)
+            width = int(full_loss_mask.shape[1])
+            positions = torch.arange(width, device=packed.input_ids.device).unsqueeze(0)
+            real_tokens = positions >= (width - seq_lens).unsqueeze(1)
+            packed_loss_mask = full_loss_mask[real_tokens].unsqueeze(0)
+            document_ids = torch.arange(
+                int(seq_lens.shape[0]),
+                dtype=torch.long,
+                device=packed.input_ids.device,
+            ).repeat_interleave(seq_lens)
+            metadata = self._anchor_model.prepare_loss_metadata(
+                packed.input_ids,
+                packed_loss_mask,
+                decay_gamma,
+                document_ids=document_ids.unsqueeze(0),
+                position_ids=packed.position_ids,
+            )
+            microbatch["_draft_loss_metadata"] = metadata
+            local_denominators.append(metadata["local_den"])
+
+        if not local_denominators:
+            raise ValueError("draft co-training requires at least one microbatch")
+        denominator = torch.stack(local_denominators).sum().detach()
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.all_reduce(denominator, op=torch.distributed.ReduceOp.SUM)
+        self._global_loss_denominator = denominator
+
     def finish_train_batch(self, *, step_applied: bool) -> None:
         del step_applied
         self.weight_provider.invalidate()
+        for microbatch in self._prepared_microbatches:
+            microbatch.pop("_draft_loss_metadata", None)
+        self._prepared_microbatches = []
+        self._prepared_microbatch_index = 0
+        self._global_loss_denominator = None
 
     def zero_grad(self) -> None:
         self.optimizer.zero_grad(set_to_none=True)
 
     def compute_loss(self, teacher_batch: Any) -> tuple[torch.Tensor, dict[str, float]]:
         lm_head_weight = self.weight_provider.snapshot()
+        prepared_kwargs: dict[str, Any] = {}
+        if self._prepared_microbatches:
+            if self._prepared_microbatch_index >= len(self._prepared_microbatches):
+                raise RuntimeError("draft loss metadata was exhausted")
+            microbatch = self._prepared_microbatches[self._prepared_microbatch_index]
+            self._prepared_microbatch_index += 1
+            prepared_kwargs = {
+                "loss_metadata": microbatch["_draft_loss_metadata"],
+                "global_denominator": self._global_loss_denominator,
+            }
         result = self.model(
             teacher_batch,
             lm_head_weight=lm_head_weight,
@@ -905,6 +963,7 @@ class DraftTrainer:
             l1_alpha=float(self.config.l1_loss_alpha),
             conf_alpha=float(self.config.confidence_loss_alpha),
             decay_gamma=float(self.config.loss_decay_gamma),
+            **prepared_kwargs,
         )
         loss = result["total_loss"]
         metrics: dict[str, float] = {}

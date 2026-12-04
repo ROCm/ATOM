@@ -458,7 +458,7 @@ def test_prebuilt_metadata_path_has_no_gpu_scalar_validation():
     assert "torch.equal" not in source
 
 
-def test_qwen_packed_forward_rejects_external_global_denominator():
+def test_qwen_packed_forward_uses_validated_global_denominator(monkeypatch):
     model = _tiny_model()
     batch = _teacher_batch()
     metadata = model.prepare_loss_metadata(
@@ -468,14 +468,23 @@ def test_qwen_packed_forward_rejects_external_global_denominator():
     )
     embed, head = _shared_weights()
 
-    with pytest.raises(ValueError, match="rebuilt local_den"):
-        model(
-            batch,
-            embed_weight=embed,
-            lm_head_weight=head,
-            loss_metadata=metadata,
-            global_denominator=torch.tensor(1.0),
-        )
+    captured = {}
+
+    def capture_forward(_self, **kwargs):
+        captured.update(kwargs)
+        return {"total_loss": torch.tensor(0.0)}
+
+    monkeypatch.setattr(DSparkModel, "forward", capture_forward)
+    denominator = torch.tensor(17.0)
+    model(
+        batch,
+        embed_weight=embed,
+        lm_head_weight=head,
+        loss_metadata=metadata,
+        global_denominator=denominator,
+    )
+
+    assert captured["global_denominator"] is denominator
 
 
 def test_teacher_batch_forward_has_finite_objective_and_private_gradients():

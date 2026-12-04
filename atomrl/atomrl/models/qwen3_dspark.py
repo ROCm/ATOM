@@ -287,14 +287,9 @@ class Qwen3DSparkModel(DSparkModel):
 
         Only the anchor selection in ``loss_metadata`` is reusable; all derived
         masks and its local denominator are rebuilt from ``teacher_batch``.
-        Packed Qwen batches normalize by that rebuilt local denominator, so an
-        external pooled denominator is rejected as potentially stale.
+        The caller may provide a validated train-batch denominator while the
+        derived masks and local denominator are still rebuilt for safety.
         """
-        if global_denominator is not None:
-            raise ValueError(
-                "Qwen3 DSpark packed forward uses rebuilt local_den; "
-                "global_denominator must be None"
-            )
         input_ids = self._batch_dim(teacher_batch.packed_input_ids, "input IDs", 1)
         loss_mask = self._batch_dim(teacher_batch.draft_loss_mask, "loss mask", 1)
         document_ids = self._batch_dim(teacher_batch.document_ids, "document IDs", 1)
@@ -362,7 +357,7 @@ class Qwen3DSparkModel(DSparkModel):
             conf_alpha=conf_alpha,
             decay_gamma=decay_gamma,
             loss_metadata=loss_metadata,
-            global_denominator=None,
+            global_denominator=global_denominator,
         )
 
 

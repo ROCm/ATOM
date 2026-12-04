@@ -162,6 +162,183 @@ def test_policy_lm_head_snapshot_once_per_train_batch():
     assert provider.snapshot_count == 2
 
 
+def test_packed_microbatch_metadata_is_sampled_once_and_uses_one_dp_denominator(
+    monkeypatch,
+):
+    class PreparedDraft(_Draft):
+        def __init__(self):
+            super().__init__()
+            self.prepared = []
+            self.forward_metadata = []
+
+        def prepare_loss_metadata(
+            self,
+            input_ids,
+            loss_mask,
+            decay_gamma,
+            *,
+            document_ids,
+            position_ids,
+        ):
+            del decay_gamma, document_ids, position_ids
+            metadata = {
+                "anchors": torch.tensor([[len(self.prepared)]]),
+                "block_keep_mask": torch.tensor([[True]]),
+                "local_den": loss_mask.sum(),
+            }
+            self.prepared.append((input_ids.clone(), loss_mask.clone()))
+            return metadata
+
+        def forward(
+            self,
+            teacher_batch,
+            *,
+            lm_head_weight,
+            loss_metadata,
+            global_denominator,
+            **kwargs,
+        ):
+            self.forward_metadata.append((loss_metadata, global_denominator))
+            return super().forward(
+                teacher_batch, lm_head_weight=lm_head_weight, **kwargs
+            )
+
+    draft = PreparedDraft()
+    trainer = _trainer(draft=draft)
+    packed = SimpleNamespace(
+        input_ids=torch.tensor([[1, 2, 3]]),
+        position_ids=torch.tensor([[0, 1, 2]]),
+        seq_lens=torch.tensor([3]),
+    )
+    micros = [
+        {"_packed": packed, "draft_loss_mask": torch.tensor([[1.0, 1.0, 0.0]])},
+        {"_packed": packed, "draft_loss_mask": torch.zeros(1, 3)},
+    ]
+    collectives = []
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+
+    def all_reduce(value, op=None):
+        collectives.append((value.clone(), op))
+        value.add_(5)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+
+    trainer.prepare_microbatch_loss_metadata(micros)
+    trainer.compute_loss(_teacher())
+    trainer.compute_loss(_teacher())
+
+    assert len(draft.prepared) == 2
+    assert len(collectives) == 1
+    assert collectives[0][0].item() == 2
+    assert [item[0] for item in draft.forward_metadata] == [
+        micros[0]["_draft_loss_metadata"],
+        micros[1]["_draft_loss_metadata"],
+    ]
+    assert all(item[1].item() == 7 for item in draft.forward_metadata)
+    assert micros[1]["_draft_loss_metadata"]["local_den"].item() == 0
+
+    trainer.finish_train_batch(step_applied=False)
+    assert all("_draft_loss_metadata" not in micro for micro in micros)
+
+
+def test_uneven_microbatch_split_has_identical_draft_gradient_and_update():
+    from atomrl.engine.training.packing import pack_sequences
+
+    class NormalizedDraft(_Draft):
+        def prepare_loss_metadata(
+            self,
+            input_ids,
+            loss_mask,
+            decay_gamma,
+            *,
+            document_ids,
+            position_ids,
+        ):
+            del input_ids, decay_gamma, document_ids, position_ids
+            return {
+                "anchors": torch.zeros(1, 1, dtype=torch.long),
+                "block_keep_mask": torch.ones(1, 1, dtype=torch.bool),
+                "local_den": loss_mask.sum(),
+            }
+
+        def forward(
+            self,
+            teacher_batch,
+            *,
+            lm_head_weight,
+            loss_metadata,
+            global_denominator,
+            **kwargs,
+        ):
+            del lm_head_weight, loss_metadata, kwargs
+            numerator = (
+                teacher_batch.packed_input_ids.float() * teacher_batch.draft_loss_mask
+            ).sum() * self.proj.weight.sum()
+            loss = numerator / global_denominator
+            return {"total_loss": loss}
+
+    input_ids = torch.tensor(
+        [
+            [0, 0, 1, 2],
+            [0, 3, 4, 5],
+            [6, 7, 8, 9],
+        ]
+    )
+    attention_mask = input_ids.ne(0).long()
+    draft_loss_mask = attention_mask.float()
+
+    def run(max_tokens):
+        torch.manual_seed(7)
+        draft = NormalizedDraft()
+        trainer = _trainer(draft=draft)
+        engine = FSDP2Engine.__new__(FSDP2Engine)
+        data = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "draft_loss_mask": draft_loss_mask,
+            "max_token_len_per_gpu": max_tokens,
+        }
+        micros = FSDP2Engine._prepare_micro_batches(engine, data)
+        for micro in micros:
+            micro["_packed"] = pack_sequences(
+                micro["input_ids"], micro["attention_mask"]
+            )
+        trainer.begin_train_batch()
+        trainer.prepare_microbatch_loss_metadata(micros)
+        total = torch.zeros(())
+        for index, micro in enumerate(micros):
+            packed = micro["_packed"]
+            metadata = micro["_draft_loss_metadata"]
+            teacher = DSparkTeacherBatch(
+                capture_id=index,
+                packed_input_ids=packed.input_ids,
+                packed_position_ids=packed.position_ids,
+                cu_seqlens=packed.cu_seqlens,
+                seq_lens=packed.seq_lens,
+                document_ids=torch.zeros_like(packed.input_ids),
+                draft_loss_mask=torch.ones_like(packed.input_ids, dtype=torch.float),
+                aux_hidden_states=torch.zeros(1, packed.input_ids.shape[1], 4),
+                final_hidden_states=torch.zeros(1, packed.input_ids.shape[1], 4),
+            )
+            loss, _ = trainer.compute_loss(teacher)
+            total = total + loss
+            assert metadata["local_den"] > 0
+        total.backward()
+        gradient = draft.proj.weight.grad.detach().clone()
+        trainer.apply_optimizer_step()
+        updated = draft.proj.weight.detach().clone()
+        trainer.finish_train_batch(step_applied=True)
+        return len(micros), gradient, updated
+
+    whole_count, whole_gradient, whole_updated = run(None)
+    split_count, split_gradient, split_updated = run(6)
+
+    assert (whole_count, split_count) == (1, 2)
+    torch.testing.assert_close(split_gradient, whole_gradient)
+    torch.testing.assert_close(split_updated, whole_updated)
+
+
 def test_dtensor_lm_head_gathers_once_per_train_batch_and_casts():
     class FakeDTensor:
         def __init__(self, tensor, events=None):

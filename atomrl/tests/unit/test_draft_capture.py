@@ -395,6 +395,7 @@ def test_engine_captures_from_exactly_one_policy_forward() -> None:
     model = _ToyQwenForCausalLM()
     engine = FSDP2Engine.__new__(FSDP2Engine)
     engine.module = model
+    engine.draft_trainer = object()
     engine.draft_capture_service = DraftCaptureService(model, target_layer_ids=[0, 1])
     seen = {}
 
@@ -420,4 +421,35 @@ def test_engine_captures_from_exactly_one_policy_forward() -> None:
     result = FSDP2Engine._postprocess_batch(engine, [meta])
     assert "draft_teacher_batch" not in result["model_output"]
     loss.backward()
+    assert engine.draft_capture_service.active_hook_count == 0
+
+
+def test_engine_forward_only_skips_enabled_draft_capture_without_loss_mask() -> None:
+    input_ids, attention_mask, packed = _packed_inputs()
+    model = _ToyQwenForCausalLM()
+    engine = FSDP2Engine.__new__(FSDP2Engine)
+    engine.module = model
+    engine.draft_trainer = object()
+    engine.draft_capture_service = DraftCaptureService(model, target_layer_ids=[0, 1])
+    seen = {}
+
+    def loss_function(model_output, data):
+        del data
+        seen.update(model_output)
+        return torch.tensor(0.0), {}
+
+    FSDP2Engine.forward_step(
+        engine,
+        {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "_packed": packed,
+            "_padded_seq_len": input_ids.shape[1],
+        },
+        loss_function,
+        forward_only=True,
+    )
+
+    assert model.forward_calls == 1
+    assert "draft_teacher_batch" not in seen
     assert engine.draft_capture_service.active_hook_count == 0

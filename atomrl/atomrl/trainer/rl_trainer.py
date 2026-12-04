@@ -602,6 +602,7 @@ class RLTrainer:
         self._pending_rollout_weight_version: int | None = None
         self._joint_resume_refit_required = False
         self._resume_rollout_refit_completed = False
+        self._resume_rollout_refit_started = False
         self._joint_weight_sync_fail_stop = False
         self._joint_weight_sync_fail_stop_reason: str | None = None
         self.last_metrics: dict[str, float] = {}
@@ -1814,7 +1815,12 @@ class RLTrainer:
         """Perform a resumed rollout reconstruction at most once."""
         if self._resume_rollout_refit_completed:
             return False
-        self._sync_weights_ipc()
+        rollout_engine = self._ray_vllm_engine
+        if not bool(getattr(rollout_engine, "is_sleeping", False)):
+            rollout_engine.sleep()
+        first_attempt = not getattr(self, "_resume_rollout_refit_started", False)
+        self._resume_rollout_refit_started = True
+        self._sync_weights_ipc(resume_refit=first_attempt)
         self._resume_rollout_refit_completed = True
         return True
 
@@ -1832,9 +1838,10 @@ class RLTrainer:
                 "one rollout replica, TP=1, and DP=1; got "
                 f"actors={workers}, replicas={replicas}, TP={tp}, DP={dp}"
             )
-        if sleeping and int(self.config.policy.generation.vllm_cfg.sleep_level) != 2:
+        if not sleeping or int(self.config.policy.generation.vllm_cfg.sleep_level) != 2:
             raise ValueError(
-                "online draft co-training rollout sleep requires sleep_level=2"
+                "online draft co-training requires rollout "
+                "enable_sleep_mode=true and sleep_level=2"
             )
 
     def _complete_joint_rollout_sync(self, version: int, *, sleeping: bool) -> None:
@@ -1843,7 +1850,7 @@ class RLTrainer:
             self._ray_vllm_engine.wake(tags=["kv_cache"])
         self._commit_rollout_weight_version(version)
 
-    def _sync_weights_ipc(self) -> None:
+    def _sync_weights_ipc(self, *, resume_refit: bool = False) -> None:
         """verl-aligned weight sync: wake weights -> ZMQ IPC -> wake KV cache.
 
         The training actors (senders) and colocated vLLM workers (receivers) run
@@ -1925,7 +1932,7 @@ class RLTrainer:
         # Same numbering as the RDMA path, so a mismatch between the two ends is
         # an error here instead of a slow train/rollout divergence later.
         version = self._pending_rollout_weight_version
-        retrying = version is not None
+        retrying = version is not None and not resume_refit
         if version is None:
             version = self._rollout_weight_version + 1
             self._pending_rollout_weight_version = version
@@ -2893,15 +2900,16 @@ class RLTrainer:
                 "checkpoint rollout_weight_version cannot be negative: "
                 f"{saved_rollout_version}"
             )
-        if self.config.policy.draft.enabled and saved_rollout_version > 0:
-            self._rollout_weight_version = saved_rollout_version - 1
-            self._pending_rollout_weight_version = saved_rollout_version
+        if self.config.policy.draft.enabled:
+            self._rollout_weight_version = max(saved_rollout_version - 1, 0)
+            self._pending_rollout_weight_version = max(saved_rollout_version, 1)
             self._joint_resume_refit_required = True
         else:
             self._rollout_weight_version = saved_rollout_version
             self._pending_rollout_weight_version = None
             self._joint_resume_refit_required = False
         self._resume_rollout_refit_completed = False
+        self._resume_rollout_refit_started = False
         loaded = self._actor_wg.execute_all_sync("load_checkpoint", actor_dir)
         # Checkpoint directories use verl-style 1-based global steps. The
         # internal loop is 0-based, so global_step_N resumes at internal step N

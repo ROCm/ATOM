@@ -346,7 +346,16 @@ class _Remote:
         return _Ref(self.name, lambda: self.action(*args, **kwargs))
 
 
-def _controller(*, fail_once=None, sleeping=False, topology=None):
+def _controller(
+    *,
+    fail_once=None,
+    sleeping=True,
+    topology=None,
+    record_wakes=False,
+    record_status=False,
+    initially_sleeping=False,
+    fail_sleep=False,
+):
     events = []
     state = {
         "target": 0,
@@ -378,19 +387,21 @@ def _controller(*, fail_once=None, sleeping=False, topology=None):
         state["failed"] = False
         return True
 
+    def status():
+        if record_status:
+            events.append(("status", -1))
+        return {
+            "target_version": state["target"],
+            "draft_version": state["draft"],
+            "active_version": state["active"],
+            "in_progress": state["in_progress"],
+            "failed": state["failed"],
+        }
+
     server = SimpleNamespace(
         update_weights_from_ipc=_Remote("target_recv", target),
         update_draft_weights_from_ipc=_Remote("draft_recv", draft),
-        get_joint_weight_status=_Remote(
-            "status",
-            lambda: {
-                "target_version": state["target"],
-                "draft_version": state["draft"],
-                "active_version": state["active"],
-                "in_progress": state["in_progress"],
-                "failed": state["failed"],
-            },
-        ),
+        get_joint_weight_status=_Remote("status", status),
     )
 
     class Actors:
@@ -429,10 +440,22 @@ def _controller(*, fail_once=None, sleeping=False, topology=None):
     trainer._actor_wg = Actors()
     trainer._actor_wg.num_workers = topology.get("actors", 1)
     trainer._rollout_wg = None
-    trainer._ray_vllm_engine = SimpleNamespace(
+    rollout_engine = SimpleNamespace(
         enable_sleep=sleeping,
-        wake=lambda tags: events.append((f"wake:{'+'.join(tags)}", -1)),
+        is_sleeping=initially_sleeping,
+        wake=lambda tags: (
+            events.append((f"wake:{'+'.join(tags)}", -1)) if record_wakes else None
+        ),
     )
+
+    def sleep():
+        events.append(("sleep", -1))
+        if fail_sleep:
+            raise RuntimeError("resume sleep failed")
+        rollout_engine.is_sleeping = True
+
+    rollout_engine.sleep = sleep
+    trainer._ray_vllm_engine = rollout_engine
     trainer._ray_use_vllm = False
     trainer._rollout_weight_version = 0
     trainer._pending_rollout_weight_version = None
@@ -665,26 +688,108 @@ def test_mixed_server_statuses_fail_stop_instead_of_guessing(monkeypatch):
     assert trainer._joint_weight_sync_fail_stop is True
 
 
-def test_resume_refit_runs_once_and_does_not_advance_version(monkeypatch):
+@pytest.mark.parametrize(
+    ("baseline", "pending", "published"),
+    [(0, 1, 1), (6, 7, 7)],
+)
+def test_resume_refit_runs_once_and_publishes_pending_version(
+    monkeypatch, baseline, pending, published
+):
     monkeypatch.setitem(sys.modules, "ray", _Ray)
     trainer, events = _controller()
-    trainer._rollout_weight_version = 6
-    trainer._pending_rollout_weight_version = 7
+    trainer._rollout_weight_version = baseline
+    trainer._pending_rollout_weight_version = pending
     trainer._joint_resume_refit_required = True
-    trainer._test_joint_state.update(target=6, draft=6, active=6)
+    trainer._test_joint_state.update(target=baseline, draft=baseline, active=baseline)
 
     trainer._ensure_resumed_rollout_refit()
     trainer._ensure_resumed_rollout_refit()
 
-    assert trainer._rollout_weight_version == 7
+    assert trainer._rollout_weight_version == published
     assert trainer._pending_rollout_weight_version is None
     assert [name for name, _ in events].count("update_weights_ipc_send") == 1
     assert [name for name, _ in events].count("update_draft_weights_ipc_send") == 1
 
 
+@pytest.mark.parametrize(
+    ("baseline", "pending"),
+    [(0, 1), (6, 7)],
+)
+def test_resume_refit_sleeps_before_exactly_one_joint_sync(
+    monkeypatch, baseline, pending
+):
+    monkeypatch.setitem(sys.modules, "ray", _Ray)
+    trainer, events = _controller(record_wakes=True, record_status=True)
+    trainer._rollout_weight_version = baseline
+    trainer._pending_rollout_weight_version = pending
+    trainer._joint_resume_refit_required = True
+    trainer._test_joint_state.update(target=baseline, draft=baseline, active=baseline)
+
+    trainer._ensure_resumed_rollout_refit()
+    trainer._ensure_resumed_rollout_refit()
+
+    lifecycle = [
+        name
+        for name, _ in events
+        if name
+        in {
+            "sleep",
+            "wake:weights",
+            "target_recv",
+            "draft_recv",
+            "status",
+            "wake:kv_cache",
+        }
+    ]
+    assert lifecycle == [
+        "sleep",
+        "wake:weights",
+        "target_recv",
+        "draft_recv",
+        "status",
+        "wake:kv_cache",
+    ]
+    assert trainer._rollout_weight_version == pending
+    assert trainer._joint_resume_refit_required is False
+
+
+def test_resume_sleep_failure_starts_no_transfer_and_keeps_generation_fenced(
+    monkeypatch,
+):
+    monkeypatch.setitem(sys.modules, "ray", _Ray)
+    trainer, events = _controller(
+        fail_sleep=True, record_wakes=True, record_status=True
+    )
+    trainer._pending_rollout_weight_version = 1
+    trainer._joint_resume_refit_required = True
+
+    with pytest.raises(RuntimeError, match="resume sleep failed"):
+        trainer._ensure_resumed_rollout_refit()
+
+    assert events == [("sleep", -1)]
+    assert trainer._resume_rollout_refit_completed is False
+    assert trainer._joint_resume_refit_required is True
+    with pytest.raises(RuntimeError, match="generation is guarded"):
+        trainer._rollout_with_ray_vllm(["prompt"], 1)
+
+
+def test_resume_refit_does_not_sleep_rollout_twice(monkeypatch):
+    monkeypatch.setitem(sys.modules, "ray", _Ray)
+    trainer, events = _controller(
+        initially_sleeping=True, record_wakes=True, record_status=True
+    )
+    trainer._pending_rollout_weight_version = 1
+    trainer._joint_resume_refit_required = True
+
+    trainer._ensure_resumed_rollout_refit()
+
+    assert "sleep" not in [name for name, _ in events]
+    assert trainer._rollout_weight_version == 1
+
+
 def test_joint_sync_sleep_wraps_transaction_with_weight_and_kv_wakes(monkeypatch):
     monkeypatch.setitem(sys.modules, "ray", _Ray)
-    trainer, events = _controller(sleeping=True)
+    trainer, events = _controller(sleeping=True, record_wakes=True)
 
     trainer._sync_weights_ipc()
 
@@ -696,6 +801,16 @@ def test_joint_sync_sleep_wraps_transaction_with_weight_and_kv_wakes(monkeypatch
         "draft_recv",
         "wake:kv_cache",
     ]
+
+
+def test_joint_sync_rejects_non_sleep_rollout_before_refs(monkeypatch):
+    monkeypatch.setitem(sys.modules, "ray", _Ray)
+    trainer, events = _controller(sleeping=False)
+
+    with pytest.raises(ValueError, match="enable_sleep_mode=true.*sleep_level=2"):
+        trainer._sync_weights_ipc()
+
+    assert events == []
 
 
 @pytest.mark.parametrize(
