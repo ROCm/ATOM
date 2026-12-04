@@ -742,7 +742,7 @@ def test_a_held_request_that_owns_kv_gives_it_back_and_recomputes_after_the_drai
 
     assert sched.release_held_kv() == 1
 
-    assert owner.block_table == [] and owner.num_cached_tokens == 0
+    assert not owner.block_table and owner.num_cached_tokens == 0
     assert list(sched.waiting) == [owner], "still queued, to be admitted after the drain"
     assert owner.status == SequenceStatus.WAITING
     assert sched.is_finished(), "and still held"
