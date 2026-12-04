@@ -29,14 +29,19 @@ use crate::{
     routers::{
         grpc::engine::{DispatchContext, Dispatcher},
         prepare::generation_payload::GenerationPayload,
-        token_handle::{engine_error::EngineError, token_handle::TokenHandle},
+        token_handle::{
+            engine_error::EngineError,
+            token_chunk::{TokenLogprob, TokenLogprobs},
+            token_handle::TokenHandle,
+        },
     },
 };
 
 /// One sequence's share of an engine step, as `TokenBridge` pushes it:
 /// `(key, sibling_index, new_token_ids, finished, finish_reason,
-/// num_cached_tokens, handoff)`, the last a finished prefill's
-/// `kv_transfer_params` as JSON.
+/// num_cached_tokens, handoff, logprobs)`: `handoff` a finished prefill's
+/// `kv_transfer_params` as JSON, `logprobs` the engine's record of each new
+/// token where the request asked for them (`EngineLogprob`).
 type StepOutput = (
     u64,
     u32,
@@ -45,7 +50,47 @@ type StepOutput = (
     Option<String>,
     u32,
     Option<String>,
+    Option<Vec<EngineLogprob>>,
 );
+
+/// A token's record as the engine writes it (`token_logprobs.TokenLogprob`):
+/// `(logprob, rank, top_id_0, top_logprob_0, top_id_1, ...)`.
+type EngineLogprob = Vec<f64>;
+
+/// The rank past which the OpenAI server writes a token's logprob as
+/// -9999 (`LogprobsProcessor.take_ranges`): it does not trust it as a value.
+const TRUSTED_RANK: f64 = 20.0;
+
+/// A step's records as the render reads them, each token's top candidates
+/// in the engine's order.
+fn token_logprobs(token_ids: &[u32], records: Vec<EngineLogprob>) -> TokenLogprobs {
+    let items = token_ids
+        .iter()
+        .zip(records)
+        .map(|(&token_id, record)| {
+            let (logprob, rank) = (record.first().copied(), record.get(1).copied());
+            let logprob = match (logprob, rank) {
+                (Some(_), Some(rank)) if rank > TRUSTED_RANK => -9999.0,
+                (Some(logprob), _) => logprob as f32,
+                (None, _) => f32::NAN,
+            };
+            let top = record
+                .get(2..)
+                .unwrap_or_default()
+                .chunks_exact(2)
+                .filter(|pair| pair[0] >= 0.0)
+                .map(|pair| (pair[0] as u32, pair[1] as f32, None))
+                .collect();
+            TokenLogprob {
+                token_id,
+                logprob,
+                decoded_text: None,
+                top,
+            }
+        })
+        .collect();
+    TokenLogprobs { items }
+}
 
 /// Where the engine's steps arrive. Python builds one, gives it to its
 /// `TokenBridge`, and Rust finds it there (`AtomBridgeRuntime`).
@@ -65,17 +110,19 @@ impl StepSink {
 
     /// One engine step: a `StepOutput` per request that moved.
     fn push(&self, outputs: Vec<StepOutput>) {
-        for (key, index, token_ids, finished, reason, cached_tokens, handoff) in outputs {
+        for (key, index, token_ids, finished, reason, cached_tokens, handoff, records) in outputs {
             let finish = finished.then_some(SeqFinish {
                 reason,
                 cached_tokens,
                 handoff,
             });
+            let logprobs = records.map(|records| token_logprobs(&token_ids, records));
             self.registry.deliver(
                 key,
                 SeqEvent::Step {
                     index,
                     token_ids,
+                    logprobs,
                     finish,
                 },
             );
@@ -112,6 +159,9 @@ pub(crate) struct BridgeRequest {
     pub ignore_eos: bool,
     /// Streamed: its inter-token latency is recorded too.
     pub stream: bool,
+    /// Each output token's logprob, and its `top_logprobs` best candidates.
+    pub logprobs: bool,
+    pub top_logprobs: u32,
     pub extras: RequestExtras,
 }
 
@@ -141,14 +191,27 @@ impl BridgeRequest {
             // not an empty prompt.
             (token_ids.is_empty(), "the prompt is empty"),
             (
-                payload.stream && payload.sampling.n > 1,
-                "streaming with n > 1 is not supported by the ATOM Rust frontend yet",
+                payload.stream && payload.sampling.n > 1 && !extras.is_chat,
+                "streaming with n > 1 is served on /v1/chat/completions only by the ATOM Rust \
+                 frontend",
+            ),
+            (
+                payload.logprob.logprob_start_len >= 0
+                    || !payload.logprob.token_ids_logprob.is_empty(),
+                "prompt logprobs (logprob_start_len, token_ids_logprob) are not supported by the \
+                 ATOM engine",
+            ),
+            (
+                payload.logprob.return_logprob
+                    && payload.logprob.top_logprobs_num > 0
+                    && !extras.is_chat,
+                "top_logprobs_num is not rendered by /generate; use /v1/chat/completions",
             ),
         ];
         let frontend = refused
             .into_iter()
             .find_map(|(refuse, why)| refuse.then_some(why));
-        if let Some(reason) = frontend.or_else(|| super::unserved(payload)) {
+        if let Some(reason) = frontend.or_else(|| super::unserved_besides_logprobs(payload)) {
             return Err(reason.to_string());
         }
         let stop = match &payload.stop.stop {
@@ -167,8 +230,17 @@ impl BridgeRequest {
             stop,
             ignore_eos: payload.sampling.ignore_eos,
             stream: payload.stream,
+            logprobs: payload.logprob.return_logprob,
+            top_logprobs: payload.logprob.top_logprobs_num,
             extras: extras.clone(),
         })
+    }
+
+    /// Whether `TokenBridge` may hold its output to a grammar, which waits
+    /// on the workers: a chat it reads (`chat_json`: one with a response
+    /// format, or any chat where tool calls may be held) or a `json_schema`.
+    fn may_be_held(&self) -> bool {
+        self.extras.chat_json.is_some() || self.extras.json_schema.is_some()
     }
 
     fn params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -187,11 +259,16 @@ impl BridgeRequest {
             "seconds_since_arrival",
             extras.arrived_at.map(|at| at.elapsed().as_secs_f64()),
         )?;
+        params.set_item("logprobs", self.logprobs)?;
+        params.set_item("top_logprobs", self.top_logprobs)?;
+        params.set_item("chat_logprobs", extras.is_chat && self.logprobs)?;
         params.set_item("data_parallel_rank", extras.data_parallel_rank)?;
         params.set_item("tool_choice_required", extras.tool_choice_required)?;
         params.set_item("dp_session_id", &extras.dp_session_id)?;
         params.set_item("dp_parent_session_id", &extras.dp_parent_session_id)?;
         params.set_item("chat", &extras.chat_json)?;
+        params.set_item("json_schema", &extras.json_schema)?;
+        params.set_item("thinking_switched_off", extras.thinking_switched_off)?;
         params.set_item("kv_transfer_params", &extras.kv_transfer_params)?;
         Ok(params)
     }
@@ -279,6 +356,8 @@ impl Dispatcher for BridgeDispatcher {
         let request_id = request.request_id.clone();
         let prompt_tokens = request.token_ids.len() as u32;
         let returned = request.extras.returned.clone();
+        let top_logprobs = request.top_logprobs as usize;
+        let streamed = payload.stream;
         if let Some(returned) = returned.as_ref().filter(|r| r.wants_prompt_token_ids()) {
             let _ = returned.prompt_token_ids.set(request.token_ids.clone());
         }
@@ -286,19 +365,27 @@ impl Dispatcher for BridgeDispatcher {
             .then(|| prompt_block_hashes(&request.token_ids, self.prompt_hash_block_size));
 
         let (done, outcome) = oneshot::channel();
-        self.submits
-            .send(Submission {
-                key,
-                request,
-                block_hashes,
-                stage: admission.stage(),
-                done,
-            })
-            .map_err(|_| {
+        let held = request.may_be_held();
+        let submission = Submission {
+            key,
+            request,
+            block_hashes,
+            stage: admission.stage(),
+            done,
+        };
+        if held {
+            // Holding it to a grammar waits on the workers (preparing the
+            // grammar, binding it): on a thread of its own, not the one
+            // every other request is submitted from.
+            let bridge = Arc::clone(&self.bridge);
+            tokio::task::spawn_blocking(move || submit_batch(&bridge, vec![submission]));
+        } else {
+            self.submits.send(submission).map_err(|_| {
                 EngineError::Transport(tonic::Status::unavailable(
                     "the token bridge's submit thread has stopped",
                 ))
             })?;
+        }
         let siblings = outcome.await.map_err(|_| {
             EngineError::Transport(tonic::Status::internal(
                 "the token bridge's submit thread dropped the request",
@@ -315,7 +402,9 @@ impl Dispatcher for BridgeDispatcher {
                 siblings,
                 started_at,
             )
-            .returning(returned),
+            .returning(returned)
+            .keeping_top_logprobs(top_logprobs)
+            .streaming(streamed),
         ))
     }
 }
@@ -467,14 +556,22 @@ fn prompt_block_hashes(token_ids: &[u32], block_size: usize) -> Vec<u8> {
     hashes
 }
 
-/// A `ValueError` is the request's fault (400); anything else, the server's.
+/// As the OpenAI server answers an exception: a `ValueError` is the
+/// request's fault (400), a `ContextLengthError` with OpenAI's
+/// `context_length_exceeded` code; anything else, the server's (500).
 /// Called holding the GIL.
 fn py_err_to_engine(py: Python<'_>, error: &PyErr) -> EngineError {
     let message = error.value(py).to_string();
-    if error.is_instance_of::<PyValueError>(py) {
+    let context_length = py
+        .import("atom.entrypoints.openai.api_server")
+        .and_then(|module| module.getattr("ContextLengthError"))
+        .is_ok_and(|class| error.value(py).is_instance(&class).unwrap_or(false));
+    if context_length {
+        EngineError::ContextLengthExceeded(message)
+    } else if error.is_instance_of::<PyValueError>(py) {
         EngineError::RequestBuildFailed(message)
     } else {
-        EngineError::Transport(tonic::Status::unavailable(message))
+        EngineError::Internal(message)
     }
 }
 
@@ -575,5 +672,17 @@ mod tests {
         edges.extend([5, 6, 7]);
         assert_eq!(chain(&edges), [0x8c6fe29d37cbc9a1, 0x19fd50204d35ff74]);
         assert!(chain(&counting[..15]).is_empty());
+    }
+
+    #[test]
+    fn engine_records_read_as_the_openai_server_reads_them() {
+        let logprobs = token_logprobs(
+            &[5, 6],
+            vec![vec![-0.5, 1.0, 5.0, -0.5, 7.0, -1.25], vec![-30.0, 21.0]],
+        );
+        assert_eq!(logprobs.items[0].logprob, -0.5);
+        assert_eq!(logprobs.items[0].top, [(5, -0.5, None), (7, -1.25, None)]);
+        // Past rank 20, the value is not trusted.
+        assert_eq!(logprobs.items[1].logprob, -9999.0);
     }
 }

@@ -54,7 +54,7 @@ use crate::{
         generate::GenerateRequest,
     },
     routers::{
-        comm::error::{self, IngressError},
+        comm::error::{self, IngressError, MeshLocalError},
         grpc::{
             completion_adapter::{
                 completion_to_generate, wrap_generate_response_as_completion,
@@ -95,6 +95,8 @@ pub struct AtomBridgeRuntime {
     /// The kwarg that switches a Jinja template's reasoning
     /// (`TokenBridge.reasoning_toggle`), if it has one.
     pub(crate) reasoning_toggle: Option<ReasoningToggle>,
+    /// The ids a chat's logprobs leave out (`TokenBridge.special_token_ids`).
+    pub(crate) special_token_ids: Vec<u32>,
 }
 
 impl AtomBridgeRuntime {
@@ -131,6 +133,7 @@ impl AtomBridgeRuntime {
                     })
             })
             .transpose()?;
+        let special_token_ids = bridge.getattr("special_token_ids")?.extract::<Vec<u32>>()?;
         let default_chat_template_kwargs = match default_chat_template_kwargs {
             None | Some("") => Map::new(),
             Some(raw) => serde_json::from_str(raw).map_err(|e| {
@@ -149,6 +152,7 @@ impl AtomBridgeRuntime {
             prompt_hash_block_size,
             metrics_content_type,
             reasoning_toggle,
+            special_token_ids,
         })
     }
 
@@ -341,12 +345,25 @@ pub(crate) struct RequestExtras {
     /// encoder reads (`thinking`, a system message's `tools`, a tool message's
     /// `name`) and normalizes others (`tool_choice`).
     pub chat_body: Option<Arc<Map<String, Value>>>,
-    /// The chat's body as JSON, for `TokenBridge.submit` to check its tool
-    /// calls against the grammar (`checks_tool_call_grammar`).
+    /// The chat's body as JSON, for `TokenBridge.submit` to hold its output
+    /// as the OpenAI server does: to its `response_format`'s schema, or its
+    /// tool calls to theirs (`checks_tool_call_grammar`).
     pub chat_json: Option<String>,
+    /// A `/generate`'s (or completion's) `json_schema`, which the engine
+    /// holds its output to.
+    pub json_schema: Option<String>,
+    /// A Jinja chat's merged template kwargs carry its template's reasoning
+    /// switch at off (`thinking_switched_off`): a template that begins
+    /// inside reasoning does not, for the grammar's reasoning channel.
+    pub thinking_switched_off: bool,
     /// A P/D leg's `kv_transfer_params` as JSON, for `TokenBridge.submit`,
     /// without the prompt ids a prefill handed its decode (`prompt_token_ids`).
     pub kv_transfer_params: Option<String>,
+    /// The request is a chat: its logprobs are written against its reply's
+    /// text, as the OpenAI server writes them, which `TokenBridge.submit`
+    /// checks the tokenizer can (`TokenBytes`), and its siblings stream side
+    /// by side (`chat_streaming`).
+    pub is_chat: bool,
     /// The prompt ids the request was sent (`prompt_token_ids`,
     /// `prompt_token_ids_b64`, or a decode leg's prefill's in
     /// `kv_transfer_params`), submitted in place of its own render, as the
@@ -378,18 +395,25 @@ pub(crate) fn session_ids(headers: &HeaderMap) -> (Option<String>, Option<String
     )
 }
 
-/// Why an ATOM worker cannot serve `payload`, over the bridge or gRPC alike, rather
-/// than drop what it asks for.
+/// Why an ATOM gRPC worker cannot serve `payload`, rather than drop what it
+/// asks for: logprobs, which only the bridge carries, and what no ATOM worker
+/// serves (`unserved_besides_logprobs`).
 pub(crate) fn unserved(payload: &GenerationPayload) -> Option<&'static str> {
     let logprob = &payload.logprob;
+    let asks_logprobs = logprob.return_logprob
+        || logprob.logprob_start_len >= 0
+        || logprob.top_logprobs_num > 0
+        || !logprob.token_ids_logprob.is_empty();
+    asks_logprobs
+        .then_some("logprobs are not served by ATOM gRPC workers yet")
+        .or_else(|| unserved_besides_logprobs(payload))
+}
+
+/// Why no ATOM worker can serve `payload`, over the bridge or gRPC alike,
+/// logprobs aside: the bridge carries those and refuses its own
+/// (`BridgeRequest::from_payload`).
+pub(crate) fn unserved_besides_logprobs(payload: &GenerationPayload) -> Option<&'static str> {
     let refused = [
-        (
-            logprob.return_logprob
-                || logprob.logprob_start_len >= 0
-                || logprob.top_logprobs_num > 0
-                || !logprob.token_ids_logprob.is_empty(),
-            "logprobs are not served by ATOM workers yet",
-        ),
         (
             (payload.stop.stop_token_ids.as_ref()).is_some_and(|ids| !ids.is_empty()),
             "stop_token_ids is not supported by ATOM workers",
@@ -429,7 +453,10 @@ impl RequestExtras {
             }
             extras.data_parallel_rank = body.data_parallel_rank.map(i64::from);
         }
-        let keeps_chat_body = keeps_chat_body && matches!(request.parsed, ParsedInference::Chat(_));
+        let keeps_chat_body = match &request.parsed {
+            ParsedInference::Chat(body) => keeps_chat_body || holds_to_response_format(body),
+            _ => false,
+        };
         if !keeps_chat_body && !names_any(&request.body, &RAW_KEYS) {
             return Ok(extras);
         }
@@ -681,7 +708,10 @@ impl AtomBridgeRouter {
             ),
             metrics_labels::BACKEND_REGULAR,
         )
-        .reading_output_as_atom(AtomOutput::new(runtime.end_token_ids.clone()));
+        .reading_output_as_atom(AtomOutput::new(
+            runtime.end_token_ids.clone(),
+            &runtime.special_token_ids,
+        ));
         Ok(Self {
             runtime,
             pipeline,
@@ -709,23 +739,56 @@ impl AtomBridgeRouter {
     }
 }
 
-/// Constrained output is the OpenAI server's to serve for now: the shared
-/// prepare step does not carry a grammar to the engine, so serving these here
-/// would answer unconstrained without saying so.
-fn structured_output_refused() -> Response {
+/// The routes this router serves whose errors the OpenAI server writes in
+/// the OpenAI envelope (`_OPENAI_ERROR_ROUTES`).
+const OPENAI_ERROR_ROUTES: [&str; 2] = ["/v1/chat/completions", "/v1/completions"];
+
+/// A mesh-local error on an OpenAI route, written as the OpenAI server's
+/// handlers write theirs (`openai_http_error_handler`, `value_error_handler`):
+/// `type` by the status' class, `code` the status itself or OpenAI's
+/// `context_length_exceeded`. Other routes keep the mesh's envelope.
+fn as_openai_server_error(path: &str, response: Response) -> Response {
+    let route = path.split('?').next().unwrap_or(path);
+    let error = response.extensions().get::<MeshLocalError>().cloned();
+    let Some(error) = error.filter(|_| OPENAI_ERROR_ROUTES.contains(&route)) else {
+        return MeshLocalError::format_response(path, response);
+    };
+    let (mut parts, _) = response.into_parts();
+    let status = parts.status;
+    let code = match error.code() {
+        code @ "context_length_exceeded" => json!(code),
+        _ => json!(status.as_u16()),
+    };
+    let kind = if status.is_server_error() {
+        "internal_server_error"
+    } else {
+        "invalid_request_error"
+    };
+    let body = json!({"error": {"message": error.message(), "type": kind, "code": code}});
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    Response::from_parts(parts, Body::from(body.to_string()))
+}
+
+/// The engine holds output to a JSON Schema only: a regex or EBNF grammar
+/// would be answered unconstrained without a word.
+fn grammar_refused() -> Response {
     error::bad_request(
         "structured_output_unsupported",
-        "response_format, json_schema, regex and ebnf are not supported by the ATOM Rust \
-         frontend yet; use the OpenAI server (USE_ATOMESH_ENTRYPOINTS=0)",
+        "regex and ebnf are not supported by the ATOM engine; use response_format \
+         (json_object, json_schema) or json_schema",
     )
 }
 
-fn chat_wants_structured_output(body: &ChatCompletionRequest) -> bool {
+/// A chat whose `response_format` the engine holds its reply to.
+fn holds_to_response_format(body: &ChatCompletionRequest) -> bool {
     matches!(
         body.response_format,
         Some(ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. })
-    ) || body.regex.is_some()
-        || body.ebnf.is_some()
+    )
 }
 
 /// The kind of the first non-text part in a chat's messages: the engine is
@@ -743,10 +806,10 @@ fn media_in(body: &ChatCompletionRequest) -> Option<String> {
     })
 }
 
-fn generate_wants_structured_output(body: &GenerateRequest) -> bool {
+fn generate_wants_grammar(body: &GenerateRequest) -> bool {
     body.sampling_params
         .as_ref()
-        .is_some_and(|p| p.json_schema.is_some() || p.regex.is_some() || p.ebnf.is_some())
+        .is_some_and(|p| p.regex.is_some() || p.ebnf.is_some())
 }
 
 impl std::fmt::Debug for AtomBridgeRouter {
@@ -855,8 +918,8 @@ impl RouterTrait for AtomBridgeRouter {
         body: &ChatCompletionRequest,
         _model_id: Option<&str>,
     ) -> Response {
-        if chat_wants_structured_output(body) {
-            return structured_output_refused();
+        if body.regex.is_some() || body.ebnf.is_some() {
+            return grammar_refused();
         }
         if let Some(kind) = media_in(body) {
             return error::bad_request(
@@ -892,16 +955,18 @@ impl RouterTrait for AtomBridgeRouter {
         // client sent one kept its body in `route_inference`.
         let names_template_controls =
             !self.renders_with_encoder() && body.reasoning_effort.is_some();
+        let holds_output = holds_to_response_format(&body);
         let chat_body = extras.chat_body.take().or_else(|| {
-            if !self.keeps_chat_body() && !names_template_controls {
+            if !self.keeps_chat_body() && !names_template_controls && !holds_output {
                 return None;
             }
             let typed = serde_json::to_value(&body).ok()?;
             typed.as_object().cloned().map(Arc::new)
         });
-        // Every chat goes to `submit`'s check, whose `request_tools` also reads
-        // the tools a message declares (K3's dynamic tools).
-        if self.runtime.checks_tool_call_grammar {
+        // A chat with a response format goes to `submit`, and every chat
+        // where tool calls may be held, whose `request_tools` also reads the
+        // tools a message declares (K3's dynamic tools).
+        if self.runtime.checks_tool_call_grammar || holds_output {
             extras.chat_json = chat_body
                 .as_deref()
                 .map(|chat| Value::Object(chat.clone()).to_string());
@@ -921,8 +986,16 @@ impl RouterTrait for AtomBridgeRouter {
                 }
             }
             body.reasoning_effort = None;
+            extras.thinking_switched_off = match (
+                self.runtime.reasoning_toggle.as_ref(),
+                body.chat_template_kwargs.as_ref(),
+            ) {
+                (Some(toggle), Some(kwargs)) => kwargs.get(&toggle.name) == Some(&toggle.off),
+                _ => false,
+            };
         }
         let sent = chat_body.filter(|_| self.renders_with_encoder());
+        extras.is_chat = true;
         extras.tool_choice_required = matches!(
             body.tool_choice,
             Some(ToolChoice::Value(ToolChoiceValue::Required))
@@ -954,17 +1027,21 @@ impl RouterTrait for AtomBridgeRouter {
         _model_id: Option<&str>,
     ) -> Response {
         // Completions arrive here too, converted to a generate.
-        if generate_wants_structured_output(body) {
-            return structured_output_refused();
+        if generate_wants_grammar(body) {
+            return grammar_refused();
         }
-        self.pipeline
-            .execute_generate(
-                Arc::new(body.clone()),
-                headers.cloned(),
-                self.model_id(),
-                Arc::clone(&self.app_context),
-            )
-            .await
+        let mut extras = RequestExtras::current();
+        extras.json_schema = body
+            .sampling_params
+            .as_ref()
+            .and_then(|p| p.json_schema.clone());
+        let pipeline = self.pipeline.execute_generate(
+            Arc::new(body.clone()),
+            headers.cloned(),
+            self.model_id(),
+            Arc::clone(&self.app_context),
+        );
+        REQUEST_EXTRAS.scope(extras, pipeline).await
     }
 
     async fn route_completion(
@@ -973,10 +1050,20 @@ impl RouterTrait for AtomBridgeRouter {
         body: &CompletionRequest,
         model_id: Option<&str>,
     ) -> Response {
-        let synthetic = match completion_to_generate(body) {
+        let mut synthetic = match completion_to_generate(body) {
             Ok(g) => g,
             Err(msg) => return error::bad_request("completion_unsupported_field", msg),
         };
+        // The OpenAI server's completion takes no `logprobs` (its request
+        // ignores the field) and answers `logprobs: null`, as the wrapper does.
+        synthetic.return_logprob = None;
+        synthetic.top_logprobs_num = None;
+        // Nor `json_schema`, `regex` or `ebnf`: its output is not held.
+        if let Some(sampling) = synthetic.sampling_params.as_mut() {
+            sampling.json_schema = None;
+            sampling.regex = None;
+            sampling.ebnf = None;
+        }
         let upstream = self.route_generate(headers, &synthetic, model_id).await;
         let model = self.runtime.served_model_name.clone();
         if body.stream {
@@ -988,6 +1075,10 @@ impl RouterTrait for AtomBridgeRouter {
 
     fn router_type(&self) -> &'static str {
         "atom_bridge"
+    }
+
+    fn format_local_error(&self, path: &str, response: Response) -> Response {
+        as_openai_server_error(path, response)
     }
 
     fn is_pd_mode(&self) -> bool {
@@ -1046,6 +1137,7 @@ mod tests {
 class Bridge:
     checks_tool_call_grammar = False
     end_token_ids = []
+    special_token_ids = []
     prompt_hash_block_size = 0
     metrics_content_type = 'text/plain; version=0.0.4; charset=utf-8'
     reasoning_toggle = '[\"enable_thinking\", false, true]'
@@ -1311,6 +1403,53 @@ class Bridge:
         assert_eq!(kept["messages"][1]["name"], "f");
         // As sent: an empty tool list is not read as `tool_choice: "none"`.
         assert!(kept.get("tool_choice").is_none());
+
+        // A response format's chat goes to `submit` whatever renders it.
+        let held = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_object"}});
+        let read = extras(&app, "/v1/chat/completions", held).await.unwrap();
+        assert_eq!(
+            read.chat_body.unwrap()["response_format"]["type"],
+            "json_object"
+        );
+    }
+
+    #[tokio::test]
+    async fn errors_on_openai_routes_are_written_as_the_openai_server_writes_them() {
+        let body = |response: Response| async {
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        let chat = "/v1/chat/completions";
+        for (response, code, kind) in [
+            (
+                error::bad_request("x", "bad"),
+                json!(400),
+                "invalid_request_error",
+            ),
+            (
+                error::bad_request("context_length_exceeded", "bad"),
+                json!("context_length_exceeded"),
+                "invalid_request_error",
+            ),
+            (
+                error::internal_error("y", "bad"),
+                json!(500),
+                "internal_server_error",
+            ),
+        ] {
+            let error = body(as_openai_server_error(chat, response)).await["error"].clone();
+            assert_eq!(error, json!({"message": "bad", "type": kind, "code": code}));
+        }
+        // `/generate` is not one of the OpenAI server's: the mesh's envelope.
+        let error = body(as_openai_server_error(
+            "/generate",
+            error::bad_request("x", "bad"),
+        ))
+        .await;
+        assert_eq!(error["error"]["code"], "x");
     }
 
     #[test]
@@ -1328,19 +1467,38 @@ class Bridge:
         }
     }
 
-    /// Each condition alone is refused, by `unserved` and so by the bridge.
+    /// Each condition alone is refused by a gRPC worker (`unserved`). The
+    /// bridge refuses what no ATOM worker serves for the same reason, and of
+    /// the logprobs only the prompt's: it carries the output's.
     #[test]
     fn what_an_atom_worker_cannot_serve_is_refused() {
         let payload = || {
             let body = serde_json::from_value(json!({"input_ids": [7, 8, 9]})).unwrap();
             crate::routers::prepare::build_generate_payload("r".into(), &body, None, vec![7])
         };
+        let bridge = |request: &GenerationPayload| {
+            py_bridge::BridgeRequest::from_payload(request, &RequestExtras::default()).err()
+        };
         assert_eq!(unserved(&payload()), None);
-        let refused: [fn(&mut GenerationPayload); 7] = [
-            |p| p.logprob.return_logprob = true,
-            |p| p.logprob.logprob_start_len = 0,
-            |p| p.logprob.top_logprobs_num = 2,
-            |p| p.logprob.token_ids_logprob = vec![42],
+        assert_eq!(bridge(&payload()), None);
+        let logprobs: [(fn(&mut GenerationPayload), bool); 4] = [
+            (|p| p.logprob.return_logprob = true, false),
+            (|p| p.logprob.top_logprobs_num = 2, false),
+            (|p| p.logprob.logprob_start_len = 0, true),
+            (|p| p.logprob.token_ids_logprob = vec![42], true),
+        ];
+        for (condition, (refuse, bridge_refuses)) in logprobs.into_iter().enumerate() {
+            let mut request = payload();
+            refuse(&mut request);
+            assert!(unserved(&request).is_some(), "logprobs {condition}");
+            assert_eq!(unserved_besides_logprobs(&request), None);
+            assert_eq!(
+                bridge(&request).is_some(),
+                bridge_refuses,
+                "logprobs {condition}"
+            );
+        }
+        let refused: [fn(&mut GenerationPayload); 3] = [
             |p| p.stop.stop_token_ids = Some(vec![42]),
             |p| p.tool_constraints = Some(("json_schema".into(), "{}".into())),
             |p| p.return_hidden_states = true,
@@ -1350,9 +1508,7 @@ class Bridge:
             refuse(&mut request);
             let reason = unserved(&request);
             assert!(reason.is_some(), "condition {condition}");
-            let bridge =
-                py_bridge::BridgeRequest::from_payload(&request, &RequestExtras::default());
-            assert_eq!(bridge.err().as_deref(), reason, "condition {condition}");
+            assert_eq!(bridge(&request).as_deref(), reason, "condition {condition}");
         }
     }
 

@@ -26,6 +26,7 @@ use crate::{
             },
         },
         render::{
+            atom_logprobs::{LogprobClaims, TokenBytes},
             atom_usage::{self, AtomUsage},
             logprob_conversion::token_logprobs_to_chat,
         },
@@ -135,6 +136,7 @@ async fn aggregate(
             ctx.configured_tool_parser.as_deref(),
             ctx.configured_reasoning_parser.as_deref(),
             ctx.prompt_opener.as_deref(),
+            ctx.token_bytes.as_ref(),
         )
         .await;
         match res {
@@ -194,6 +196,7 @@ async fn process_choice(
     configured_tool_parser: Option<&str>,
     configured_reasoning_parser: Option<&str>,
     prompt_opener: Option<&str>,
+    token_bytes: Option<&Arc<TokenBytes>>,
 ) -> Result<ChatChoice, String> {
     let (token_ids, finish_reason, matched_stop, logprobs) = match complete {
         TokenChunk::Complete {
@@ -300,7 +303,14 @@ async fn process_choice(
         MatchedStop::TokenId(t) => Value::Number(serde_json::Number::from(*t)),
     });
 
-    let chat_logprobs = logprobs.map(|lp| token_logprobs_to_chat(lp, tokenizer));
+    let chat_logprobs = logprobs.and_then(|lp| match token_bytes {
+        Some(codec) => {
+            let mut claims = LogprobClaims::new(Arc::clone(codec));
+            claims.feed(lp);
+            claims.fields(reasoning_text.as_deref(), Some(&processed_text))
+        }
+        None => Some(token_logprobs_to_chat(lp, tokenizer)),
+    });
 
     Ok(ChatChoice {
         index,

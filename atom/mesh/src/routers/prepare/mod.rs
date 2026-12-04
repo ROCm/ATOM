@@ -156,6 +156,8 @@ pub fn prepare_chat_with(
         configured_tool_parser: components.configured_tool_parser.clone(),
         configured_reasoning_parser: components.configured_reasoning_parser.clone(),
         prompt_opener,
+        token_bytes: None,
+        sibling_stop_decoders: Vec::new(),
     };
 
     Ok((payload, ctx))
@@ -213,6 +215,8 @@ pub fn prepare_generate(
         configured_tool_parser: components.configured_tool_parser.clone(),
         configured_reasoning_parser: components.configured_reasoning_parser.clone(),
         prompt_opener: None,
+        token_bytes: None,
+        sibling_stop_decoders: Vec::new(),
     };
 
     Ok((payload, ctx))

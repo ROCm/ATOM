@@ -9,7 +9,7 @@ use http::HeaderMap;
 use crate::{
     protocols::{chat::ChatCompletionRequest, generate::GenerateRequest},
     reasoning_parser::ParserFactory as ReasoningParserFactory,
-    routers::prepare::chat_template::ProcessedMessages,
+    routers::{prepare::chat_template::ProcessedMessages, render::atom_logprobs::TokenBytes},
     tokenizer::{traits::Tokenizer, StopSequenceDecoder},
     tool_parser::ParserFactory as ToolParserFactory,
 };
@@ -51,6 +51,14 @@ pub struct ResponseContext {
     /// When preparing the request began, on every route: TTFT and `e2e_latency` count
     /// from here, for every backend.
     pub started: Instant,
+    /// Where a chat's logprobs are written as ATOM's Python server writes
+    /// them (`render::atom_logprobs`): the ATOM standalone backend's, for a
+    /// chat that asked for them. Otherwise they are rendered per token.
+    pub token_bytes: Option<Arc<TokenBytes>>,
+    /// The decoders of a streamed chat's further choices (`n > 1`), the
+    /// first reading with `stop_decoder`: set where the backend streams its
+    /// siblings (`TokenSource::choice_index`), the ATOM standalone backend.
+    pub sibling_stop_decoders: Vec<StopSequenceDecoder>,
 }
 
 /// The opener a `<think>` template's generation prompt can end on.

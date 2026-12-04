@@ -1,6 +1,6 @@
 //! Transport-neutral 4-step gRPC pipeline: prepare → plan → engine.dispatch → render.
 
-use std::{sync::Arc, time::Instant};
+use std::{collections::HashSet, sync::Arc, time::Instant};
 
 use axum::response::Response;
 use http::HeaderMap;
@@ -35,7 +35,7 @@ use crate::{
             response_context::{ProtocolRequest, ResponseContext},
             stop_decoder_builder::create_stop_decoder,
         },
-        render,
+        render::{self, atom_logprobs::TokenBytes},
     },
     tokenizer::{traits::Tokenizer, StopSequenceDecoder},
 };
@@ -57,14 +57,42 @@ pub(crate) struct Pipeline {
 /// - the engine ends an output where a stop string's ids match and the
 ///   server returns all of it, so the router cuts at none of the stops;
 /// - the server's decode leaves the model's end-of-sequence ids out of the
-///   text, which the tiktoken decoder would not do by `skip_special_tokens`.
+///   text, which the tiktoken decoder would not do by `skip_special_tokens`;
+/// - a chat's logprobs are written per visible field, each token's own bytes,
+///   special tokens (`special_token_ids`) left out (`render::atom_logprobs`).
 pub(crate) struct AtomOutput {
     end_token_ids: Vec<u32>,
+    special_token_ids: Arc<HashSet<u32>>,
 }
 
 impl AtomOutput {
-    pub(crate) fn new(end_token_ids: Vec<u32>) -> Self {
-        Self { end_token_ids }
+    pub(crate) fn new(end_token_ids: Vec<u32>, special_token_ids: &[u32]) -> Self {
+        Self {
+            end_token_ids,
+            special_token_ids: Arc::new(special_token_ids.iter().copied().collect()),
+        }
+    }
+
+    /// A decoder for each further choice of a streamed chat with `n > 1`,
+    /// which the backend streams side by side.
+    fn sibling_stop_decoders(&self, ctx: &ResponseContext) -> Vec<StopSequenceDecoder> {
+        match &ctx.original {
+            ProtocolRequest::Chat(req) if req.stream => (1..req.n.unwrap_or(1))
+                .map(|_| self.stop_decoder(ctx))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Where a chat that asked for logprobs has them written.
+    fn token_bytes(&self, ctx: &ResponseContext) -> Option<Arc<TokenBytes>> {
+        match &ctx.original {
+            ProtocolRequest::Chat(req) if req.logprobs => Some(Arc::new(TokenBytes::new(
+                Arc::clone(&ctx.tokenizer),
+                Arc::clone(&self.special_token_ids),
+            ))),
+            _ => None,
+        }
     }
 
     /// The request's decoder: none of its stops, and the end-of-sequence ids
@@ -123,6 +151,8 @@ impl Pipeline {
             if let Some(ids) = crate::routers::atom_bridge::sent_prompt_token_ids() {
                 ctx.prompt_opener = prepare::chat_render::prompt_ids_opener(&ids, &*ctx.tokenizer);
             }
+            ctx.token_bytes = atom.token_bytes(ctx);
+            ctx.sibling_stop_decoders = atom.sibling_stop_decoders(ctx);
         }
     }
 }
@@ -442,6 +472,8 @@ mod atom_output_tests {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
+            token_bytes: None,
+            sibling_stop_decoders: Vec::new(),
         }
     }
 
@@ -485,7 +517,7 @@ mod atom_output_tests {
         // The router's own reading cuts at the stop.
         assert_eq!(decode(&mut ctx.stop_decoder, &output), "ab");
 
-        let atom = pipeline.reading_output_as_atom(AtomOutput::new(vec![eos]));
+        let atom = pipeline.reading_output_as_atom(AtomOutput::new(vec![eos], &[]));
         let mut ctx = generate_ctx(
             &tokenizer,
             r#"{"text": "hi", "sampling_params": {"stop": ["."]}}"#,

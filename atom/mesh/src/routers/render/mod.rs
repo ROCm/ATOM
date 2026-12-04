@@ -1,5 +1,6 @@
 //! Transport-neutral response rendering: TokenHandle<TokenChunk> + ResponseContext → axum::Response.
 
+pub mod atom_logprobs;
 pub(crate) mod atom_usage;
 pub mod chat_aggregator;
 pub mod chat_streaming;

@@ -30,7 +30,7 @@ use crate::{
     policies::{LoadBalancingPolicy, PolicyRegistry},
     protocols::chat::ChatCompletionRequest,
     routers::{
-        comm::error::{IngressError, MeshLocalError},
+        comm::error::IngressError,
         prepare::{
             chat_render::{render_chat, ChatControls},
             chat_template::{render_chat_messages, template_kwargs},
@@ -182,9 +182,10 @@ impl EndpointSpec {
     async fn inference(State(state): State<Arc<AppState>>, request: Request) -> Response {
         let (parts, body) = request.into_parts();
         let path = parts.uri.path().to_owned();
+        let router = &state.router;
         let body = match read_body(body, state.context.router_config.max_payload_size).await {
             Ok(body) => body,
-            Err(error) => return error.response(&path),
+            Err(error) => return router.format_local_error(&path, error.response(&path)),
         };
         let envelope = match InferenceEnvelope::parse_for_routing(
             parts.uri,
@@ -196,11 +197,11 @@ impl EndpointSpec {
         .await
         {
             Ok(envelope) => envelope,
-            Err(error) => return error.response(&path),
+            Err(error) => return router.format_local_error(&path, error.response(&path)),
         };
-        MeshLocalError::format_response(
+        router.format_local_error(
             &path,
-            state.router.route_inference(envelope, &state.context).await,
+            router.route_inference(envelope, &state.context).await,
         )
     }
 

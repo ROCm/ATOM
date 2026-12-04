@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 
 use crate::routers::token_handle::{
     engine_error::EngineError,
-    token_chunk::{FinishReason, SeqTiming, TokenChunk, Usage, WorkerMeta},
+    token_chunk::{FinishReason, SeqTiming, TokenChunk, TokenLogprobs, Usage, WorkerMeta},
     token_handle::TokenSource,
 };
 
@@ -35,6 +35,8 @@ pub(crate) enum SeqEvent {
         /// The sibling's index, under `n > 1`; 0 otherwise.
         index: u32,
         token_ids: Vec<u32>,
+        /// One per token, where the request asked for logprobs.
+        logprobs: Option<TokenLogprobs>,
         finish: Option<SeqFinish>,
     },
     /// The backend gave up on the request (engine death, shutdown).
@@ -201,8 +203,9 @@ impl Drop for Admission {
 
 /// One request's events as a `TokenSource`, as the gRPC engines send them:
 /// a `Partial` per step with tokens, then a `Complete` carrying all of them.
-/// Under `n > 1` (never streamed) only the siblings' `Complete`s, in index
-/// order.
+/// Under `n > 1` the siblings' `Complete`s come in index order; streamed,
+/// their `Partial`s come as their steps do, each naming its sibling
+/// (`choice_index`).
 pub(crate) struct SeqEventSource {
     events: mpsc::UnboundedReceiver<SeqEvent>,
     admission: Admission,
@@ -213,15 +216,24 @@ pub(crate) struct SeqEventSource {
     siblings: Vec<Sibling>,
     /// The next sibling whose `Complete` is due.
     next_complete: usize,
-    ready: VecDeque<TokenChunk>,
+    /// What is ready to yield, each with the sibling it belongs to.
+    ready: VecDeque<(u32, Result<TokenChunk, EngineError>)>,
+    /// The sibling of the chunk yielded last.
+    yielded: u32,
+    /// The request is streamed: every sibling's steps go out as they come.
+    streamed: bool,
     done: bool,
     returned: Option<Arc<Returned>>,
+    /// How many of each token's top candidates the request asked for: the
+    /// engine's records carry as many as the step's widest request.
+    top_logprobs: usize,
 }
 
 /// One of a request's sequences, as far as its steps have come.
 #[derive(Default)]
 struct Sibling {
     output: Vec<u32>,
+    logprobs: Option<TokenLogprobs>,
     finish: Option<SeqFinish>,
     first_token_at: Option<Instant>,
     last_token_at: Option<Instant>,
@@ -248,8 +260,11 @@ impl SeqEventSource {
             siblings: (0..siblings.max(1)).map(|_| Sibling::default()).collect(),
             next_complete: 0,
             ready: VecDeque::new(),
+            yielded: 0,
+            streamed: false,
             done: false,
             returned: None,
+            top_logprobs: 0,
         }
     }
 
@@ -259,9 +274,36 @@ impl SeqEventSource {
         self
     }
 
+    /// Stream every sibling's steps, not only a lone sequence's.
+    pub(crate) fn streaming(mut self, streamed: bool) -> Self {
+        self.streamed = streamed;
+        self
+    }
+
+    /// Keep `top_logprobs` of each token's top candidates.
+    pub(crate) fn keeping_top_logprobs(mut self, top_logprobs: usize) -> Self {
+        self.top_logprobs = top_logprobs;
+        self
+    }
+
     /// Take in one step; queue what it makes ready.
-    fn step(&mut self, index: u32, token_ids: Vec<u32>, finish: Option<SeqFinish>) {
-        let streamed = self.siblings.len() == 1;
+    fn step(
+        &mut self,
+        index: u32,
+        token_ids: Vec<u32>,
+        mut logprobs: Option<TokenLogprobs>,
+        finish: Option<SeqFinish>,
+    ) {
+        if let Some(message) = finish
+            .as_ref()
+            .and_then(|f| engine_failure(f.reason.as_deref()))
+        {
+            self.ready
+                .push_back((index, Err(EngineError::DecodeError(message.to_string()))));
+            self.done = true;
+            return;
+        }
+        let streamed = self.streamed || self.siblings.len() == 1;
         let Some(sibling) = self.siblings.get_mut(index as usize) else {
             return;
         };
@@ -271,11 +313,19 @@ impl SeqEventSource {
             sibling.last_token_at = Some(now);
         }
         sibling.output.extend_from_slice(&token_ids);
+        if let Some(logprobs) = &mut logprobs {
+            for item in &mut logprobs.items {
+                item.top.truncate(self.top_logprobs);
+            }
+            let kept = sibling.logprobs.get_or_insert_with(TokenLogprobs::default);
+            kept.items.extend_from_slice(&logprobs.items);
+        }
         if streamed && !token_ids.is_empty() {
-            self.ready.push_back(TokenChunk::Partial {
+            let partial = TokenChunk::Partial {
                 token_ids,
-                logprobs: None,
-            });
+                logprobs,
+            };
+            self.ready.push_back((index, Ok(partial)));
         }
         if let Some(mut finish) = finish {
             if let (Some(returned), Some(handoff)) = (&self.returned, finish.handoff.take()) {
@@ -292,7 +342,8 @@ impl SeqEventSource {
             // Each reports the prompt it shares with the others, as each
             // `/generate` item does; a chat counts it once (`AtomUsage`).
             let complete = self.complete(sibling);
-            self.ready.push_back(complete);
+            self.ready
+                .push_back((self.next_complete as u32, Ok(complete)));
             self.next_complete += 1;
         }
         if self.next_complete == self.siblings.len() {
@@ -315,7 +366,7 @@ impl SeqEventSource {
                 completion_tokens,
                 total_tokens: prompt_tokens + completion_tokens,
             },
-            logprobs: None,
+            logprobs: sibling.logprobs,
             input_logprobs: None,
             meta: WorkerMeta {
                 request_id: self.request_id.clone(),
@@ -358,13 +409,26 @@ pub(crate) fn finish_reason(reason: Option<&str>) -> FinishReason {
     }
 }
 
+/// An engine end that fails the request, as the OpenAI server reads it: the
+/// message its error carries.
+fn engine_failure(reason: Option<&str>) -> Option<&'static str> {
+    match reason {
+        // `LogprobError`, from `_build_chat_choice` or the stream.
+        Some("logprob_error") => Some("Engine returned missing or misaligned token logprobs"),
+        // `raise_for_structured_error`.
+        Some("structured_output_error") => Some("Structured decoding failed for this request"),
+        _ => None,
+    }
+}
+
 impl Stream for SeqEventSource {
     type Item = Result<TokenChunk, EngineError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         loop {
-            if let Some(chunk) = self.ready.pop_front() {
-                return Poll::Ready(Some(Ok(chunk)));
+            if let Some((index, chunk)) = self.ready.pop_front() {
+                self.yielded = index;
+                return Poll::Ready(Some(chunk));
             }
             if self.done {
                 return Poll::Ready(None);
@@ -385,8 +449,9 @@ impl Stream for SeqEventSource {
                 Some(SeqEvent::Step {
                     index,
                     token_ids,
+                    logprobs,
                     finish,
-                }) => self.step(index, token_ids, finish),
+                }) => self.step(index, token_ids, logprobs, finish),
             }
         }
     }
@@ -395,6 +460,10 @@ impl Stream for SeqEventSource {
 impl TokenSource for SeqEventSource {
     fn mark_completed(&mut self) {
         self.admission.finish();
+    }
+
+    fn choice_index(&self) -> u32 {
+        self.yielded
     }
 }
 
@@ -405,6 +474,7 @@ mod tests {
     use futures::StreamExt;
 
     use super::*;
+    use crate::routers::token_handle::token_chunk::TokenLogprob;
 
     #[derive(Default)]
     struct CountingAborter(AtomicUsize);
@@ -425,13 +495,26 @@ mod tests {
         let returned = Arc::new(Returned::new(false));
         let mut source =
             SeqEventSource::new(events, admission, "req-1".into(), 4, 1, Instant::now())
-                .returning(Some(Arc::clone(&returned)));
+                .returning(Some(Arc::clone(&returned)))
+                .keeping_top_logprobs(1);
+        let logprobs = |ids: &[u32]| TokenLogprobs {
+            items: ids
+                .iter()
+                .map(|&token_id| TokenLogprob {
+                    token_id,
+                    logprob: -0.5,
+                    decoded_text: None,
+                    top: vec![(token_id, -0.5, None), (9, -1.5, None)],
+                })
+                .collect(),
+        };
 
         registry.deliver(
             key,
             SeqEvent::Step {
                 index: 0,
                 token_ids: vec![1, 2],
+                logprobs: Some(logprobs(&[1, 2])),
                 finish: None,
             },
         );
@@ -440,6 +523,7 @@ mod tests {
             SeqEvent::Step {
                 index: 0,
                 token_ids: vec![3],
+                logprobs: Some(logprobs(&[3])),
                 finish: Some(SeqFinish {
                     reason: Some("eos".into()),
                     cached_tokens: 2,
@@ -456,6 +540,19 @@ mod tests {
             TokenChunk::Partial { .. },
             TokenChunk::Complete { token_ids, finish_reason: FinishReason::Stop, usage, meta, .. },
         ] if token_ids == &[1, 2, 3] && usage.total_tokens == 7 && meta.cached_tokens == 2));
+        // Every token's logprob, with as many candidates as were asked for.
+        let TokenChunk::Complete {
+            logprobs: Some(kept),
+            ..
+        } = &items[2]
+        else {
+            panic!("no logprobs kept");
+        };
+        assert_eq!(
+            kept.items.iter().map(|i| i.token_id).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert!(kept.items.iter().all(|i| i.top.len() == 1));
         // A prefill's handoff, for the response.
         assert_eq!(
             returned.kv_transfer_params.get().unwrap(),
@@ -494,6 +591,7 @@ mod tests {
                 SeqEvent::Step {
                     index,
                     token_ids,
+                    logprobs: None,
                     finish,
                 },
             );
@@ -508,6 +606,141 @@ mod tests {
         assert_eq!(outputs, vec![vec![5, 6], vec![7]]);
         drop(source);
         assert_eq!(aborter.0.load(Ordering::SeqCst), 0);
+    }
+
+    /// A streamed `n > 1`, as the chat render writes it: each sibling's text
+    /// under its own index as it comes, every finish once all have ended.
+    #[tokio::test]
+    async fn streamed_siblings_render_side_by_side_under_their_indices() {
+        use crate::{
+            protocols::chat::ChatCompletionRequest,
+            routers::{
+                prepare::{
+                    response_context::{ProtocolRequest, ResponseContext},
+                    stop_decoder_builder::create_stop_decoder,
+                },
+                render::chat_streaming,
+                token_handle::token_handle::TokenHandle,
+            },
+            tokenizer::{traits::Tokenizer, MockTokenizer},
+        };
+
+        let registry = Arc::new(EventRegistry::default());
+        let (key, events) = registry.register();
+        let admission = Admission::new(
+            key,
+            Arc::clone(&registry),
+            Arc::new(CountingAborter::default()),
+        );
+        assert!(!submitted(&admission.stage()));
+        let source = SeqEventSource::new(events, admission, "req-s".into(), 4, 2, Instant::now())
+            .streaming(true);
+        // "Hello" from sibling 1, "world" from 0, then each ends with ".".
+        for (index, token_ids, finished) in
+            [(1, 1, false), (0, 2, false), (1, 6, true), (0, 6, true)]
+        {
+            registry.deliver(
+                key,
+                SeqEvent::Step {
+                    index,
+                    token_ids: vec![token_ids],
+                    logprobs: None,
+                    finish: finished.then(SeqFinish::default),
+                },
+            );
+        }
+
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
+        let decoder = || create_stop_decoder(&tokenizer, None, None, true, false);
+        let request: ChatCompletionRequest =
+            serde_json::from_value(serde_json::json!({"messages": [], "stream": true, "n": 2}))
+                .unwrap();
+        let ctx = ResponseContext {
+            original: ProtocolRequest::Chat(Arc::new(request)),
+            model_id: Some("m".into()),
+            headers: None,
+            original_text: None,
+            processed_messages: None,
+            tokenizer: Arc::clone(&tokenizer),
+            stop_decoder: decoder(),
+            request_id: "req-s".into(),
+            created: 0,
+            tool_parser_factory: None,
+            reasoning_parser_factory: None,
+            configured_tool_parser: None,
+            configured_reasoning_parser: None,
+            prompt_opener: None,
+            token_bytes: None,
+            sibling_stop_decoders: vec![decoder()],
+            started: Instant::now(),
+        };
+        let response = chat_streaming::process(TokenHandle::new(source), ctx, "regular");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let frames: Vec<serde_json::Value> = String::from_utf8(body.to_vec())
+            .unwrap()
+            .split("\n\n")
+            .filter_map(|frame| frame.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        let written: Vec<(u64, String)> = frames
+            .iter()
+            .map(|frame| {
+                let choice = &frame["choices"][0];
+                let what = match (&choice["delta"]["content"], &choice["finish_reason"]) {
+                    (serde_json::Value::String(text), _) => text.clone(),
+                    (_, serde_json::Value::String(reason)) => format!("<{reason}>"),
+                    _ => "<role>".into(),
+                };
+                (choice["index"].as_u64().unwrap(), what)
+            })
+            .collect();
+        let expected = [
+            (1, "<role>"),
+            (1, "Hello"),
+            (0, "<role>"),
+            (0, "world"),
+            (1, " ."),
+            (0, " ."),
+            (0, "<stop>"),
+            (1, "<stop>"),
+        ]
+        .map(|(index, what)| (index, what.to_string()));
+        assert_eq!(written, expected);
+    }
+
+    #[tokio::test]
+    async fn an_engine_end_the_server_reads_as_an_error_fails_the_request() {
+        for reason in ["logprob_error", "structured_output_error"] {
+            let registry = Arc::new(EventRegistry::default());
+            let (key, events) = registry.register();
+            let admission = Admission::new(
+                key,
+                Arc::clone(&registry),
+                Arc::new(CountingAborter::default()),
+            );
+            let mut source =
+                SeqEventSource::new(events, admission, "req-e".into(), 4, 1, Instant::now());
+            registry.deliver(
+                key,
+                SeqEvent::Step {
+                    index: 0,
+                    token_ids: vec![],
+                    logprobs: None,
+                    finish: Some(SeqFinish {
+                        reason: Some(reason.into()),
+                        ..SeqFinish::default()
+                    }),
+                },
+            );
+            assert!(
+                matches!(source.next().await, Some(Err(EngineError::DecodeError(_)))),
+                "{reason}"
+            );
+            assert!(source.next().await.is_none());
+        }
     }
 
     #[test]

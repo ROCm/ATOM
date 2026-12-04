@@ -63,6 +63,8 @@ fn chat_ctx() -> ResponseContext {
         configured_tool_parser: None,
         configured_reasoning_parser: None,
         prompt_opener: None,
+        token_bytes: None,
+        sibling_stop_decoders: Vec::new(),
     }
 }
 
@@ -88,6 +90,8 @@ fn generate_ctx() -> ResponseContext {
         configured_tool_parser: None,
         configured_reasoning_parser: None,
         prompt_opener: None,
+        token_bytes: None,
+        sibling_stop_decoders: Vec::new(),
     }
 }
 

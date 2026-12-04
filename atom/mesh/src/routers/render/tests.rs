@@ -29,6 +29,8 @@ mod test_support {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
+            token_bytes: None,
+            sibling_stop_decoders: Vec::new(),
         }
     }
 
@@ -55,6 +57,8 @@ mod test_support {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
+            token_bytes: None,
+            sibling_stop_decoders: Vec::new(),
         }
     }
 }
@@ -220,6 +224,8 @@ mod b2_chat_aggregator_branches {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
+            token_bytes: None,
+            sibling_stop_decoders: Vec::new(),
         }
     }
 
@@ -560,6 +566,8 @@ mod b3_chat_aggregator_typed {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
+            token_bytes: None,
+            sibling_stop_decoders: Vec::new(),
         }
     }
 
@@ -974,6 +982,8 @@ mod c2_chat_streaming_branches {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
+            token_bytes: None,
+            sibling_stop_decoders: Vec::new(),
         }
     }
 
@@ -1341,6 +1351,8 @@ mod c3_chat_streaming_parsers {
             configured_tool_parser: configured_tool.map(|s| s.to_string()),
             configured_reasoning_parser: configured_reasoning.map(|s| s.to_string()),
             prompt_opener: None,
+            token_bytes: None,
+            sibling_stop_decoders: Vec::new(),
         }
     }
 
@@ -1551,6 +1563,8 @@ mod c4_chat_streaming_coverage {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
+            token_bytes: None,
+            sibling_stop_decoders: Vec::new(),
         }
     }
 
@@ -1574,6 +1588,8 @@ mod c4_chat_streaming_coverage {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
+            token_bytes: None,
+            sibling_stop_decoders: Vec::new(),
         }
     }
 
@@ -1596,6 +1612,8 @@ mod c4_chat_streaming_coverage {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
+            token_bytes: None,
+            sibling_stop_decoders: Vec::new(),
         }
     }
 
@@ -2221,6 +2239,8 @@ mod c4_chat_streaming_coverage {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
+            token_bytes: None,
+            sibling_stop_decoders: Vec::new(),
         };
         let stream = synthetic_single_stream(vec![
             Ok(TokenChunk::Partial {
@@ -3050,6 +3070,8 @@ mod d2_generate_aggregator_branches {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
+            token_bytes: None,
+            sibling_stop_decoders: Vec::new(),
         };
         let stream = synthetic_single_stream(vec![Ok(TokenChunk::Complete {
             token_ids: vec![1, 2, 3],
@@ -3098,6 +3120,8 @@ mod d2_generate_aggregator_branches {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
+            token_bytes: None,
+            sibling_stop_decoders: Vec::new(),
         };
         let lp = TokenLogprobs {
             items: vec![TokenLogprob {
@@ -3560,6 +3584,8 @@ mod e2_generate_streaming_branches {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
+            token_bytes: None,
+            sibling_stop_decoders: Vec::new(),
         }
     }
 
