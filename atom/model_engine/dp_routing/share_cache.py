@@ -10,23 +10,13 @@ from typing import ClassVar
 
 from atom.model_engine.dp_routing.prefix_spread import PrefixSpreadRouter
 
-# Offload tiers the `LockstepCostPlacement` constants were fitted and validated
-# on (DeepSeek-V4.1-Flash DEP8 with a shared Mooncake Store). Other tiers
-# (`lmcache_mp`, a pool the ranks share such as `umbp_pool`, ...) have their own
-# load bandwidth and HBM-hit behaviour, so they keep `SharedWorkPlacement`.
+# Offload tiers the `LockstepCostPlacement` constants were fitted on
+# (DeepSeek-V4.1-Flash DEP8 with a shared Mooncake Store), matched against
+# `OffloadTierProfile.loading_tiers`. The rule is opt-in
+# (`--dp-share-cache-lockstep`); other tiers (`lmcache_mp`, a pool the ranks
+# share such as `umbp_pool`, ...) have their own load bandwidth and HBM-hit
+# behaviour and always keep `SharedWorkPlacement`.
 LOCKSTEP_TIERS = frozenset({"mooncake_store"})
-
-
-def lockstep_tier(leaves) -> bool:
-    """Whether the connectors `leaves` ((name, config) pairs, `multi` expanded)
-    load from a tier in `LOCKSTEP_TIERS`: one with kv_role offload or kv_both."""
-    for name, sub in leaves or ():
-        role = (getattr(sub, "kv_transfer_config", None) or {}).get(
-            "kv_role", "offload"
-        )
-        if name in LOCKSTEP_TIERS and role in ("offload", "kv_both"):
-            return True
-    return False
 
 
 def _smooth_max_rises(values, adds, temp: float) -> list[float]:
@@ -94,10 +84,13 @@ class LockstepCostPlacement:
     constants were fitted on DeepSeek-V4.1-Flash DEP8 with an agentic
     workload: the decode step cost per lane of the widest rank, the prefill
     pass plus the step after it per token of the busiest rank, the mean decode
-    steps of a request, and the tier load time per token. Only their ratios matter, and choices change little when
-    any of them is scaled by 4x either way. `LOAD_MS_PER_TOKEN` is the
-    Mooncake Store's, so `ShareCacheRouter` uses this rule only on the tiers in
-    `LOCKSTEP_TIERS`. Ties go to the prefix owner, then round-robin.
+    steps of a request, and the tier load time per token. Only their ratios
+    matter, and choices change little when any of them is scaled by 4x either
+    way. They describe that model only: `LOAD_MS_PER_TOKEN` is its KV bytes
+    per token over the Mooncake Store's load bandwidth, and other models are
+    unvalidated. The rule is opt-in (`--dp-share-cache-lockstep`) and applies
+    only to the tiers in `LOCKSTEP_TIERS`. Ties go to the prefix owner, then
+    round-robin.
     """
 
     # Group step ms per prefill token of the busiest rank.
@@ -110,7 +103,8 @@ class LockstepCostPlacement:
     LANE_TEMP = 2.0
     TOKEN_TEMP = 4096.0
     # Tier load ms per token: KV bytes per token / tier load bandwidth, for
-    # DeepSeek-V4.1-Flash KV pages read from a Mooncake Store.
+    # DeepSeek-V4.1-Flash KV pages read from a Mooncake Store. Another model's
+    # load cost differs by its KV-size ratio.
     LOAD_MS_PER_TOKEN = 1490 / 1.25e9 * 1e3
 
     def __init__(self) -> None:
@@ -142,10 +136,12 @@ class LockstepCostPlacement:
 class SharedWorkPlacement:
     """Balance actual backlog plus this request's cost and decode slot pressure.
 
-    The rule for P/D prefill and decode engines, where one engine does not run
-    both the prefill and the decode of a request, so the lockstep costs above
-    (fitted on engines that do both) do not describe its step, and for tiers
-    outside `LOCKSTEP_TIERS`, where those costs were not fitted."""
+    The default `share_cache` rule. It is also kept when the lockstep rule is
+    enabled but does not apply: on P/D prefill and decode engines, where one
+    engine does not run both the prefill and the decode of a request, so the
+    lockstep costs above (fitted on engines that do both) do not describe its
+    step, and for tiers outside `LOCKSTEP_TIERS`, where those costs were not
+    fitted."""
 
     def __init__(self, req_equiv: int) -> None:
         self.req_equiv = int(req_equiv)
@@ -169,10 +165,10 @@ class ShareCacheRouter(PrefixSpreadRouter):
     """Shared-tier placement: the prefix router's index, balanced on lockstep cost.
 
     All prefix state belongs to `PrefixSpreadRouter`; this class only picks the
-    placement rule and names the decision counters. `backlog_req_equiv` is set
-    on a P/D prefill or decode engine and on a tier outside `LOCKSTEP_TIERS`:
-    it keeps `SharedWorkPlacement` with that per-request weight instead of
-    `LockstepCostPlacement`.
+    placement rule and names the decision counters. With `backlog_req_equiv`
+    it uses `SharedWorkPlacement` with that per-request weight; without it,
+    `LockstepCostPlacement`. `CoreManager._build_prefix_router` passes it
+    unless the lockstep rule is enabled and applies.
     """
 
     DECISIONS: ClassVar[dict[str, str]] = {

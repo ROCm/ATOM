@@ -23,6 +23,7 @@ mod test_support {
             stop_decoder,
             request_id: "req-1".to_string(),
             created: 0,
+            started: std::time::Instant::now(),
             tool_parser_factory: None,
             reasoning_parser_factory: None,
             configured_tool_parser: None,
@@ -48,6 +49,7 @@ mod test_support {
             stop_decoder,
             request_id: "gen-1".to_string(),
             created: 0,
+            started: std::time::Instant::now(),
             tool_parser_factory: None,
             reasoning_parser_factory: None,
             configured_tool_parser: None,
@@ -212,6 +214,7 @@ mod b2_chat_aggregator_branches {
             stop_decoder,
             request_id: "rid".to_string(),
             created: 0,
+            started: std::time::Instant::now(),
             tool_parser_factory: Some(test_mocks::tool_parser_factory()),
             reasoning_parser_factory: Some(test_mocks::reasoning_parser_factory()),
             configured_tool_parser: None,
@@ -551,6 +554,7 @@ mod b3_chat_aggregator_typed {
             stop_decoder,
             request_id: "rid".to_string(),
             created: 1234,
+            started: std::time::Instant::now(),
             tool_parser_factory: None,
             reasoning_parser_factory: None,
             configured_tool_parser: None,
@@ -964,6 +968,7 @@ mod c2_chat_streaming_branches {
             stop_decoder,
             request_id: "rid".to_string(),
             created: 0,
+            started: std::time::Instant::now(),
             tool_parser_factory: None,
             reasoning_parser_factory: None,
             configured_tool_parser: None,
@@ -1330,6 +1335,7 @@ mod c3_chat_streaming_parsers {
             stop_decoder,
             request_id: "rid".to_string(),
             created: 0,
+            started: std::time::Instant::now(),
             tool_parser_factory: Some(test_mocks::tool_parser_factory()),
             reasoning_parser_factory: Some(test_mocks::reasoning_parser_factory()),
             configured_tool_parser: configured_tool.map(|s| s.to_string()),
@@ -1539,6 +1545,7 @@ mod c4_chat_streaming_coverage {
             stop_decoder,
             request_id: "rid".to_string(),
             created: 42,
+            started: std::time::Instant::now(),
             tool_parser_factory: None,
             reasoning_parser_factory: None,
             configured_tool_parser: None,
@@ -1561,6 +1568,7 @@ mod c4_chat_streaming_coverage {
             stop_decoder,
             request_id: "rid".to_string(),
             created: 42,
+            started: std::time::Instant::now(),
             tool_parser_factory: Some(test_mocks::tool_parser_factory()),
             reasoning_parser_factory: Some(test_mocks::reasoning_parser_factory()),
             configured_tool_parser: None,
@@ -1582,6 +1590,7 @@ mod c4_chat_streaming_coverage {
             stop_decoder,
             request_id: "rid".to_string(),
             created: 0,
+            started: std::time::Instant::now(),
             tool_parser_factory: None,
             reasoning_parser_factory: None,
             configured_tool_parser: None,
@@ -2206,6 +2215,7 @@ mod c4_chat_streaming_coverage {
             stop_decoder,
             request_id: "rid".to_string(),
             created: 0,
+            started: std::time::Instant::now(),
             tool_parser_factory: None,
             reasoning_parser_factory: None,
             configured_tool_parser: None,
@@ -2985,6 +2995,7 @@ mod d2_generate_aggregator_branches {
             stop_decoder,
             request_id: "rid".to_string(),
             created: 0,
+            started: std::time::Instant::now(),
             tool_parser_factory: None,
             reasoning_parser_factory: None,
             configured_tool_parser: None,
@@ -3032,6 +3043,7 @@ mod d2_generate_aggregator_branches {
             stop_decoder,
             request_id: "rid".to_string(),
             created: 0,
+            started: std::time::Instant::now(),
             tool_parser_factory: None,
             reasoning_parser_factory: None,
             configured_tool_parser: None,
@@ -3493,6 +3505,7 @@ mod e2_generate_streaming_branches {
             stop_decoder,
             request_id: "rid".to_string(),
             created: 0,
+            started: std::time::Instant::now(),
             tool_parser_factory: None,
             reasoning_parser_factory: None,
             configured_tool_parser: None,
@@ -3730,5 +3743,71 @@ mod e2_generate_streaming_branches {
         })]);
         let resp = generate_streaming::process(stream, generate_ctx(), "pd");
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+}
+
+/// A streamed response dropped while its source waits for output drops the source,
+/// which ends its call and frees the loads it holds.
+mod c3_streaming_client_disconnect {
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    use axum::response::Response;
+    use futures::Stream;
+
+    use super::test_support::{chat_ctx, generate_ctx};
+    use crate::routers::render::{chat_streaming, generate_streaming};
+    use crate::routers::token_handle::engine_error::EngineError;
+    use crate::routers::token_handle::token_chunk::TokenChunk;
+    use crate::routers::token_handle::token_handle::{TokenHandle, TokenSource};
+
+    /// A source with no output yet, as a decode is before its first token.
+    struct Waiting(Arc<AtomicBool>);
+
+    impl Stream for Waiting {
+        type Item = Result<TokenChunk, EngineError>;
+
+        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Pending
+        }
+    }
+
+    impl TokenSource for Waiting {
+        fn mark_completed(&mut self) {}
+    }
+
+    impl Drop for Waiting {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    async fn assert_dropped_with_its_response(render: impl FnOnce(TokenHandle) -> Response) {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let response = render(TokenHandle::new(Waiting(dropped.clone())));
+        tokio::task::yield_now().await;
+        drop(response);
+        let released = async {
+            while !dropped.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), released)
+            .await
+            .expect("the source outlived its response");
+    }
+
+    #[tokio::test]
+    async fn test_chat_stream_drops_its_source_when_the_client_leaves() {
+        assert_dropped_with_its_response(|s| chat_streaming::process(s, chat_ctx(), "pd")).await;
+    }
+
+    #[tokio::test]
+    async fn test_generate_stream_drops_its_source_when_the_client_leaves() {
+        let render = |s| generate_streaming::process(s, generate_ctx(), "pd");
+        assert_dropped_with_its_response(render).await;
     }
 }

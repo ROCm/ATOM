@@ -48,6 +48,7 @@ from atom.distributed.pp_comm import (
     commit_pp_send_work,
     recv_intermediate_tensors,
 )
+from atom.distributed.pp_ipc import pp_ipc_enabled
 from atom.distributed.ulysses_sp import (
     get_sp_world_size,
     local_num_kv_heads,
@@ -64,6 +65,7 @@ from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
+from atom.model_engine.mixed_budget import max_schedulable_decode_bs
 from atom.model_engine.mixed_profile import profile_mixed_memory
 from atom.model_engine.model_setup import (
     build_model,
@@ -87,6 +89,7 @@ from atom.model_engine.sequence import (
     Sequence,
     SequenceType,
 )
+from atom.model_engine.state_offload import state_tier_capability
 from atom.model_engine.state_runtime import StateRuntime
 from atom.model_engine.token_constraints import (
     TokenConstraints,
@@ -110,6 +113,7 @@ from atom.model_loader.weight_cache.client import (
     load_drafter_from_cache,
     load_from_cache,
 )
+from atom.model_loader.weight_cache.export import has_post_load, run_post_load_hooks
 from atom.model_loader.weight_utils import params_on_meta
 from atom.model_ops.attentions.pool_layout.entry_arena import plan_regions
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
@@ -126,6 +130,8 @@ from atom.model_ops.decode_input_ids import (
 )
 from atom.model_ops.eplb import (
     initialize_eplb_runtime,
+    reset_eplb_placement,
+    restore_eplb_placement,
     with_eplb_forward_monitor,
 )
 from atom.model_ops.indexer.schedule import skips_index_topk
@@ -203,24 +209,9 @@ class GreedyIdsOrSample:
 # ATOM's Triton picks (`_bind_verify_head`)
 MONO_VERIFY_HEAD = "atom.mono.lm_head.head.bind_verify_head"
 
-
-def max_schedulable_decode_bs(
-    max_num_seqs: int, max_num_batched_tokens: int, full_q_len: int
-) -> int:
-    """Largest decode batch the scheduler can admit.
-
-    `Scheduler.schedule_decode` stops on either of two bounds: `max_num_seqs`
-    sequences, or `max_num_batched_tokens` tokens. It charges every decode
-    sequence the full speculative width `full_q_len` (== ``mtp_k + 1``) up
-    front, whatever query length the step later replays, so dividing by
-    `full_q_len` is exact rather than conservative — and it bounds every
-    smaller q bucket too.
-
-    Lives here so CUDAGraph capture can refuse to build a bucket the scheduler
-    would never hand it. Must stay in step with `schedule_decode`'s
-    `tokens_per_decode_seq`.
-    """
-    return min(max_num_seqs, max_num_batched_tokens // full_q_len)
+# The last PP stage's forward() result while its sampled ids are still being
+# copied to the host (`_defer_pp_last_output`).
+PP_OUTPUT_PENDING = "PP_OUTPUT_PENDING"
 
 
 def split_rows_graph_ladder(sizes, step: int, max_bs: int) -> list[int]:
@@ -903,6 +894,9 @@ class ModelRunner:
     # past the target's launch (`prepare_model`).
     verify_head: VerifyHead | None = None
     spec_status_deferred = False
+    # Last PP stage under the IPC boundary: return before the sampled ids
+    # reach the host, once the stage loop asks (`set_pp_async_out`).
+    _pp_last_async_out = False
 
     def __init__(self, rank: int, config: Config):
         self.config = config
@@ -998,6 +992,11 @@ class ModelRunner:
         )
 
         self._pp_pending_send: list = []
+        # PP boundary over HIP IPC (`pp_ipc`), its ends built on first use.
+        self._pp_ipc = pp_ipc_enabled(config)
+        self._pp_ipc_rx = None
+        self._pp_ipc_tx = None
+        self._pp_pending_out: list = []
         self.tokenID_processor = tokenIDProcessor(
             self,
             self.config.max_num_batched_tokens,
@@ -1192,14 +1191,17 @@ class ModelRunner:
         Override point: subclasses (e.g. the rapidserve decode process) may
         construct on the meta device and import weights via IPC instead.
         """
-        if envs.ATOM_PRELOAD == "server":
-            # A weight cache daemon's weights, if it can give them.
-            model = load_from_cache(config, model_class, device, rank=self.rank)
-            if model is not None:
-                return model
+        # A weight cache daemon's weights, if it can give them.
+        model = load_from_cache(config, model_class, device, rank=self.rank)
+        if model is not None:
+            return model
         model = build_model(config, model_class, device)
         load_start = time.perf_counter()
         loaded = load_weights(model, config)
+        # Here, not in load_weights: the weight-cache daemon loads through that
+        # too, and what a hook does there (GPU state, module globals) would be
+        # exported to clients, which run the hooks themselves on a cache hit.
+        run_post_load_hooks(model)
         # The parameters the checkpoint wrote, by name; None if none was read.
         self._checkpoint_param_names = None if config.load_dummy else frozenset(loaded)
         load_elapsed = time.perf_counter() - load_start
@@ -1212,16 +1214,16 @@ class ModelRunner:
     def _build_and_load_drafter(self) -> Drafter:
         """Construct the drafter and load its weights, sharing with the loaded
         model what the draft does not hold itself."""
-        if envs.ATOM_PRELOAD == "server":
-            drafter = load_drafter_from_cache(
-                self.config, self.device, self, self.model, rank=self.rank
-            )
-            if drafter is not None:
-                return drafter
+        drafter = load_drafter_from_cache(
+            self.config, self.device, self, self.model, rank=self.rank
+        )
+        if drafter is not None:
+            return drafter
         drafter = construct_drafter(self.config, self.device, self)
         logger.info("Loading drafter model...")
         load_start = time.perf_counter()
         drafter.load_model(self.model)
+        run_post_load_hooks(drafter.model)
         load_elapsed = time.perf_counter() - load_start
         logger.info(
             f"[{self.rank_name}] Drafter load done: "
@@ -1345,9 +1347,17 @@ class ModelRunner:
         builder = getattr(self, "attn_metadata_builder", None)
         if builder is not None:
             builder.close()
+        for end in (
+            getattr(self, "_pp_ipc_rx", None),
+            getattr(self, "_pp_ipc_tx", None),
+        ):
+            if end is not None:
+                end.close()
         # Close operators while their communicators and distributed groups
-        # are alive. Attempt every backend and the remaining teardown if one
-        # close fails.
+        # are alive: MegaMoE's arenas live on cco communicators, SP MegaMoE's
+        # runtime on the SP group, and destroy_dist_env() destroys the groups.
+        # Every close is attempted; an error propagates once the rest of the
+        # teardown has run.
         try:
             with ExitStack() as cleanup:
                 from atom.model_ops.fused_moe.mega_cco import close_mega_operators
@@ -1570,6 +1580,10 @@ class ModelRunner:
                 f"Using {num_seqs} seq(s) with length {seq_len} for warmup."
             )
 
+        # Peak-prefill warmup does not cover every Triton specialization,
+        # such as Qwen GDN short tails with T < 64. The first request using an
+        # unseen key may still compile/autotune; repeated keys reuse the cache.
+        # Dedicated scratch warmup is tracked in ROCm/ATOM issue #4077.
         seqs = [
             Sequence(
                 [0] * seq_len,
@@ -1595,6 +1609,49 @@ class ModelRunner:
         )
         self.forward(dummy_batch)
         self.tokenID_processor.clean()
+        if dp_size > 1:
+            # A DP-unified decode can use a different LM-head collective from
+            # prefill, with ordinary DP as well as DP attention. Profile it
+            # before KV sizing, including when mixed is off.
+            # Dummy attention needs no KV pool; the head and sampler still run.
+            width = 1 + (
+                spec_config.num_speculative_tokens
+                if spec_config and not self.tokenID_processor.is_pd_producer
+                else 0
+            )
+            decode_bs = max_schedulable_decode_bs(
+                self.config.max_num_seqs, self.config.max_num_batched_tokens, width
+            )
+            if decode_bs:
+                decode_seqs = {}
+                for _ in range(decode_bs):
+                    seq = Sequence([0] * (width + 1), block_size=self.block_size)
+                    seq.type = SequenceType.DECODE
+                    seq.num_cached_tokens = 1
+                    decode_seqs[seq.id] = seq
+                decode_batch = ScheduledBatch(
+                    seqs=decode_seqs,
+                    num_scheduled_tokens=[width] * decode_bs,
+                    total_tokens_num=decode_bs * width,
+                    total_tokens_num_decode=decode_bs * width,
+                    total_seqs_num=decode_bs,
+                    total_seqs_num_decode=decode_bs,
+                    num_spec_step=width - 1,
+                    scheduled_spec_decode_tokens={
+                        rid: np.zeros(width - 1, dtype=np.int32) for rid in decode_seqs
+                    },
+                    is_dummy_run=True,
+                )
+                try:
+                    self.forward(decode_batch)
+                finally:
+                    self.tokenID_processor.clean()
+                logger.info(
+                    "%s: DP decode warmup %d reqs x %d tokens before KV sizing",
+                    self.label,
+                    decode_bs,
+                    width,
+                )
         torch.cuda.empty_cache()
         logger.info(
             f"{self.label}: warmup_model {time.time() - start_time:.2f} seconds with {num_seqs} reqs {total_tokens_num} tokens"
@@ -2084,9 +2141,11 @@ class ModelRunner:
         which change whenever any stage's geometry does. Collective over the
         PP group, which holds one rank per stage in stage order.
 
-        A stage that holds no recurrent state passes None, and then every
-        stage refuses with the same error: one raising alone would leave the
-        others waiting here for its geometry.
+        A stage that holds none of the state passes None and takes the joint
+        units with a 0-byte image. An offload state tier keeps no 0-byte image,
+        so with one on, such a stage is refused; so is a run where no stage
+        holds any. Every stage refuses with the same error, since one raising
+        alone would leave the others waiting here for its geometry.
         """
         pp = get_pp_group()
         stages: list = [None] * pp.world_size
@@ -2104,16 +2163,21 @@ class ModelRunner:
             ),
             group=pp.cpu_group,
         )
-        stateless = [i for i, entry in enumerate(stages) if entry is None]
-        if stateless:
+        stateful = [entry for entry in stages if entry is not None]
+        if not stateful:
             raise RuntimeError(
-                f"PP stages {stateless} of {len(stages)} hold no recurrent "
-                "state, so they cannot keep PAGE-backed state checkpoints; "
-                "give every stage a linear-attention layer "
-                "(VLLM_PP_LAYER_PARTITION)"
+                f"none of the {len(stages)} PP stages holds per-request state, "
+                "so there is nothing for PAGE-backed state checkpoints to keep"
             )
-        units = max(entry[3] for entry in stages)
-        op_bytes = sum(entry[1] for entry in stages)
+        stateless = [i for i, entry in enumerate(stages) if entry is None]
+        if stateless and state_tier_capability(self.config).hosts_state_tier:
+            raise RuntimeError(
+                f"PP stages {stateless} hold no per-request state, and the "
+                "offload state tier keeps no 0-byte image; turn the offload "
+                "connector off or split the layers so every stage holds state"
+            )
+        units = max(entry[3] for entry in stateful)
+        op_bytes = sum(entry[1] for entry in stateful)
         digest = hashlib.sha256(repr(stages).encode()).hexdigest()[:16]
         layout_id = f"pp{len(stages)}-joint:{digest}"
         logger.info(
@@ -2121,10 +2185,19 @@ class ModelRunner:
             "(per stage %s), op_bytes=%d, layout=%s",
             len(stages),
             units,
-            [entry[3] for entry in stages],
+            [0 if entry is None else entry[3] for entry in stages],
             op_bytes,
             layout_id,
         )
+        if spec is None:
+            return PagedStateCheckpointSpec(
+                page_unit_bytes=published_page_unit_bytes(self.attn_metadata_builder),
+                slot_bytes=0,
+                image_bytes=0,
+                layout_id=layout_id,
+                pipeline_units=units,
+                pipeline_op_bytes=op_bytes,
+            )
         return spec.for_pipeline(layout_id, units, op_bytes)
 
     def _state_runtime_for_plan(self, plan: PoolPlan) -> StateRuntime:
@@ -2162,7 +2235,7 @@ class ModelRunner:
                     "distributed groups initialized first"
                 )
             slot_bytes = int(plan.entry_bytes[STATE_SLOT_CLASS])
-            # A PP stage without a linear-attention layer has no image.
+            # A PP stage holding none of the state has no image.
             local_spec = (
                 self._local_checkpoint_spec(transfer, slot_bytes)
                 if slot_bytes
@@ -2356,7 +2429,8 @@ class ModelRunner:
                 checkpoint_spec.page_unit_bytes,
                 checkpoint_spec.slot_bytes,
                 checkpoint_spec.image_bytes,
-                100.0 * checkpoint_spec.image_bytes / checkpoint_spec.slot_bytes,
+                # A PP stage holding none of a joint image has no slot.
+                100.0 * checkpoint_spec.image_bytes / (checkpoint_spec.slot_bytes or 1),
                 checkpoint_spec.units_per_checkpoint,
                 checkpoint_spec.layout_id,
             )
@@ -3079,6 +3153,8 @@ class ModelRunner:
                 "logprob_request_indices": logprob_count,
             }
         )
+        if hasattr(self, "drafter"):
+            self.drafter.stage_sampling(batch, bs, publication_group)
         # The draft's own inputs (its Philox key and where its q goes), staged into
         # the same publication so the upload stays a single batched H2D and is
         # covered by this forward's staging window.
@@ -3515,18 +3591,22 @@ class ModelRunner:
 
                 intermediate_tensors = recv_aux = None
                 if pp_enabled and not pp_group.is_first_rank:
-                    intermediate_tensors = recv_intermediate_tensors()
-                    # GLM-5.2 IndexShare: load prior rank's top-k for leading
-                    # shared layers. Pop so compiled model sees only hidden_states.
-                    recv_sparse = intermediate_tensors.tensors.pop(
-                        "sparse_kv_indices", None
-                    )
-                    if recv_sparse is not None and self._pp_recv_needs_sparse:
-                        tgt = self.attn_metadata_builder._sparse_kv_indices_gpu
-                        tgt[: recv_sparse.numel()].copy_(recv_sparse)
-                    # DSpark aux hidden states from target layers on earlier
-                    # stages. Popped for the same reason as the top-k above.
-                    recv_aux = intermediate_tensors.tensors.pop(PP_AUX_KEY, None)
+                    if self._pp_ipc:
+                        # Its aux block (if any) is filled by `_finish_pp_aux`.
+                        intermediate_tensors, recv_aux = self._pp_ipc_receiver().recv()
+                    else:
+                        intermediate_tensors = recv_intermediate_tensors()
+                        # GLM-5.2 IndexShare: load prior rank's top-k for leading
+                        # shared layers. Pop so compiled model sees only hidden_states.
+                        recv_sparse = intermediate_tensors.tensors.pop(
+                            "sparse_kv_indices", None
+                        )
+                        if recv_sparse is not None and self._pp_recv_needs_sparse:
+                            tgt = self.attn_metadata_builder._sparse_kv_indices_gpu
+                            tgt[: recv_sparse.numel()].copy_(recv_sparse)
+                        # DSpark aux hidden states from target layers on earlier
+                        # stages. Popped for the same reason as the top-k above.
+                        recv_aux = intermediate_tensors.tensors.pop(PP_AUX_KEY, None)
                     if self.pp_aux_relay is not None and pp_group.is_last_rank:
                         self.pp_aux_relay.absorb(recv_aux, self.drafter)
 
@@ -3546,7 +3626,19 @@ class ModelRunner:
                         input_ids, positions, inputs_embeds=inputs_embeds
                     )
                 self._dynamic_chunking.finish_sample(chunk_sample)
-                if pp_enabled and not pp_group.is_last_rank:
+                if pp_enabled and not pp_group.is_last_rank and self._pp_ipc:
+                    aux = None
+                    if self.pp_aux_relay is not None:
+                        self._finish_pp_aux()
+                        aux = self.pp_aux_relay.pack(
+                            recv_aux,
+                            model_output.tensors["hidden_states"].shape[0],
+                        )
+                    # The forward's own outputs go straight into the next
+                    # stage's ring: nothing is cloned.
+                    self._pp_ipc_sender().send(model_output, aux)
+                    hidden_states = None
+                elif pp_enabled and not pp_group.is_last_rank:
                     # GLM-5.2 IndexShare: carry top-k for next rank's shared layers.
                     if self._pp_send_needs_sparse:
                         # Use hidden_states rows (correct under PCP shard).
@@ -3660,8 +3752,81 @@ class ModelRunner:
             commit_pp_send_work(self._pp_pending_send)
         return True
 
+    def _pp_ipc_receiver(self):
+        if self._pp_ipc_rx is None:
+            from atom.distributed.pp_ipc import PPIpcReceiver
+
+            relay = self.pp_aux_relay
+            aux_cols = 0
+            if relay is not None and relay.incoming_ids:
+                aux_cols = len(relay.incoming_ids) * relay.spec.hidden_size
+            self._pp_ipc_rx = PPIpcReceiver(
+                self.config.max_num_batched_tokens,
+                self.hf_text_config.hidden_size,
+                self.config.torch_dtype,
+                aux_cols,
+            )
+        return self._pp_ipc_rx
+
+    def _pp_ipc_sender(self):
+        if self._pp_ipc_tx is None:
+            from atom.distributed.pp_ipc import PPIpcSender
+
+            # The sender copies the forward's outputs without a clone, safe
+            # only while no graph owns them (the NCCL path clones for that).
+            assert self.enforce_eager, "PP IPC sends uncloned outputs: eager only"
+            self._pp_ipc_tx = PPIpcSender()
+        return self._pp_ipc_tx
+
+    def _finish_pp_aux(self) -> None:
+        """Fill this step's relayed aux block from the IPC ring (a stream wait:
+        its copy ran under the forward); call before the aux is first read."""
+        if self._pp_ipc_rx is not None:
+            self._pp_ipc_rx.finish_aux()
+
     def release_constraints(self, request_ids):
         release_token_constraints(self, request_ids)
+
+    def await_forwards(self) -> None:
+        """Return once everything this rank sent to its device has run: a
+        weight cache daemon's `stop` waits for it."""
+        torch.cuda.synchronize(self.device)
+
+    def other_weights_refusal(self) -> str | None:
+        """Why this rank could not go on once the weights it maps hold other
+        values (None: it could), the same on every rank of the launch: a
+        write in place leaves what is kept of the checkpoint or made of the
+        weights elsewhere (mono kernels' copies, an attention backend's own
+        tables, what a post-load hook made). Not asked of a drafter: the
+        daemon writes no other values for a launch that has one."""
+        if envs.ATOM_MONO_ENABLE:
+            return (
+                "mono kernels may serve, and keep copies of the weights "
+                "(ATOM_MONO_ENABLE=0 serves without them)"
+            )
+        if self.attn_metadata_builder.keeps_checkpoint_state:
+            return (
+                "its attention backend keeps tables it read from the "
+                "checkpoint: a load leaves them"
+            )
+        if any(has_post_load(mod) for mod in self.model.modules()):
+            return (
+                "a module keeps what its post_load hook made of the weights: "
+                "a load leaves it"
+            )
+        return None
+
+    def weights_changed(self) -> None:
+        """A weight cache daemon wrote other values into the weights, the
+        experts where a load leaves them: EPLB, if on, starts again from that
+        placement (collective on the EP group)."""
+        reset_eplb_placement()
+
+    def undo_weight_changes(self) -> list[str]:
+        """A weight cache daemon's `restore`: undo what this rank's components
+        did to the weights since their load (collective on the EP group).
+        Returns what was undone."""
+        return restore_eplb_placement()
 
     def prepare_structured_output(
         self,
@@ -3945,6 +4110,13 @@ class ModelRunner:
         self.forward_done_event.record(
             None if self._served is None else self._served.output_stream
         )
+        if (
+            self._pp_last_async_out
+            and not need_logprobs
+            and constraints is None
+            and not hasattr(self, "drafter")
+        ):
+            return self._defer_pp_last_output(batch, sampled_tokens)
         # Capture before prepare_sampled_ids(), which advances self.prev_batch to current batch.
         prev_batch = self.tokenID_processor.prev_batch
         token_id_dict, logprobs_map = self.tokenID_processor.prepare_sampled_ids(
@@ -4024,6 +4196,37 @@ class ModelRunner:
             constraint_errors=constraint_errors(self),
         )
 
+    def _defer_pp_last_output(self, batch: ScheduledBatch, sampled_tokens):
+        """Last PP stage: queue the sampled ids' D2H copy and return at once;
+        `pp_collect_output` takes them after the next forward is launched."""
+        # A non_blocking device-to-host copy lands in pinned memory
+        # (`_to_copy`), so this returns before the copy finishes.
+        cpu = sampled_tokens.to("cpu", non_blocking=True)
+        done = torch.cuda.Event()
+        done.record()
+        errors = constraint_errors(self)
+        self._pp_pending_out.append((list(batch.req_ids), cpu, done, errors))
+        return PP_OUTPUT_PENDING
+
+    def set_pp_async_out(self) -> bool:
+        """The last stage's engine loop runs: defer sampled ids from now on."""
+        self._pp_last_async_out = True
+        return True
+
+    def pp_collect_output(self) -> ScheduledBatchOutput:
+        """The oldest deferred last-stage output, once its copy has landed."""
+        req_ids, cpu, done, errors = self._pp_pending_out.pop(0)
+        done.synchronize()
+        bs = len(req_ids)
+        return ScheduledBatchOutput(
+            req_ids=req_ids,
+            token_ids=[(tid,) for tid in cpu.tolist()],
+            draft_token_ids=None,
+            num_rejected=np.zeros(bs, dtype=np.int32),
+            num_bonus=np.zeros(bs, dtype=np.int32),
+            constraint_errors=errors,
+        )
+
     def _kv_after_forward(self) -> None:
         """Let the KV connector act behind this step's enqueued KV writes.
 
@@ -4097,6 +4300,8 @@ class ModelRunner:
         if self.spec_status_deferred:
             self.tokenID_processor.take_deferred_spec_status()
         self._settle_target_pcp_split()
+        # The drafter reads the relayed aux from here on (draft K/V, propose).
+        self._finish_pp_aux()
         drafter = getattr(self, "drafter", None)
 
         pp_group = get_pp_group()

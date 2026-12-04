@@ -1,16 +1,14 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 from types import SimpleNamespace
 
 import pytest
 import torch
-from import_guard import skip_if_dependency_missing
+from conftest import gpu_stack_import
 
-try:
-    # aiter/triton absent under bare non-GPU pytest
-    import atom.model_ops.moe as moe_mod
-except ImportError as exc:
-    skip_if_dependency_missing(exc, "requires full atom import env")
+moe_mod = gpu_stack_import("atom.model_ops.moe")
 
 
 def test_mega_method_is_mxfp4_specialization():
@@ -244,9 +242,15 @@ def test_mega_eplb_views_include_shared_expert():
 
 
 def test_mega_rejects_the_legacy_shared_expert_fusion(monkeypatch):
-    monkeypatch.setattr(
-        moe_mod, "get_current_atom_config", lambda: SimpleNamespace(moe_backend="mega")
+    config = SimpleNamespace(
+        moe_backend="mega",
+        sequence_parallel_size=1,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=8, data_parallel_size_local=8
+        ),
     )
+    monkeypatch.setattr(moe_mod, "get_current_atom_config", lambda: config)
+    monkeypatch.setattr(moe_mod, "sp_is_enabled", lambda: False)
     layer = SimpleNamespace(
         quant_method=object.__new__(moe_mod.MegaMxfp4MoEMethod),
         expert_layout=SimpleNamespace(mode=moe_mod.SharedExpertMode.LEGACY_AITER),

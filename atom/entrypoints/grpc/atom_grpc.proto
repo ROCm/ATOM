@@ -31,6 +31,15 @@ service AtomEngine {
   rpc GetModelInfo(GetModelInfoRequest) returns (GetModelInfoResponse);
   rpc GetServerInfo(GetServerInfoRequest) returns (GetServerInfoResponse);
   rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse);
+  // Many requests on one stream: each Frames is one engine_v1 message. A client's
+  // seq_ids lie below 2^24, 1 << _SEQ_ID_SHIFT (frontend_workers.py), which SEQ_IDS
+  // in atom/mesh/src/routers/grpc/engine/atom/session.rs must equal. A client that
+  // leaves 4096 messages unread ends its Session with RESOURCE_EXHAUSTED.
+  rpc Session(stream Frames) returns (stream Frames);
+  // The structured-output fields of a chat sent over the Session, derived as the
+  // HTTP chat route derives them; the request's SamplingParams takes them.
+  rpc PrepareStructuredOutput(PrepareStructuredOutputRequest)
+      returns (PrepareStructuredOutputResponse);
 }
 
 // The version GetServerInfo reports; a client refuses a server with another.
@@ -175,4 +184,26 @@ message HealthCheckRequest {}
 message HealthCheckResponse {
   bool healthy = 1;  // false exactly when /health answers 503
   string message = 2;  // why not, as /health's 503 detail says
+}
+
+// One engine_v1 message: frame 0 its Envelope, then the data frames its
+// BufferRefs point into.
+message Frames {
+  repeated bytes frames = 1;
+}
+
+// The chat's StructuredOutput and the request fields the chat route also reads,
+// each as the Session's RequestSpec carries it.
+message PrepareStructuredOutputRequest {
+  StructuredOutput structured_output = 1;
+  atom.engine.v1.SamplingParams sampling = 2;
+  repeated atom.engine.v1.TokenIds stop_token_sequences = 3;
+  optional string kv_transfer_params_json = 4;
+}
+
+message PrepareStructuredOutputResponse {
+  oneof response {
+    atom.engine.v1.SamplingParams sampling = 1;  // only the fields the chat route derives
+    GenerateError error = 2;
+  }
 }

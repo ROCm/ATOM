@@ -143,6 +143,7 @@ class KVConnectorFactory:
     # "module:function" taking the leaf's `kv_transfer_config`, returning what
     # routing may count on (`pool_sharing`).
     _shares_pool: ClassVar[dict[str, str]] = {}
+    _classes_for: ClassVar[dict[str, tuple[str, str]]] = {}
 
     @classmethod
     def register(
@@ -166,6 +167,8 @@ class KVConnectorFactory:
         moves_nvfp4_pages: bool = False,
         moves_own_dtype_draft: bool = False,
         shares_pool: str | None = None,
+        worker_class_for: str | None = None,
+        scheduler_class_for: str | None = None,
     ) -> None:
         """Register a KV connector backend.
 
@@ -200,6 +203,9 @@ class KVConnectorFactory:
                 paged pool and shares it across DP ranks, returning from the
                 leaf's ``kv_transfer_config`` what routing may count on
                 (`pool_sharing`).
+            worker_class_for, scheduler_class_for: ``"module:function"``
+                returning the class to build for the engine config, for a
+                backend whose classes depend on the model; both or neither.
         """
         cls._registry[name] = {
             "worker_module": worker_module,
@@ -239,6 +245,10 @@ class KVConnectorFactory:
             cls._chunk_tokens[name] = chunk_tokens
         if shares_pool:
             cls._shares_pool[name] = shares_pool
+        if (worker_class_for is None) != (scheduler_class_for is None):
+            raise ValueError("worker_class_for and scheduler_class_for go together")
+        if worker_class_for:
+            cls._classes_for[name] = (worker_class_for, scheduler_class_for)
 
     @classmethod
     def canonical_name(cls, value: object, *, path: str = "kv_transfer_config") -> str:
@@ -334,6 +344,7 @@ class KVConnectorFactory:
         tier = shared = False
         chunk_tokens = 1
         lowers_hbm_hit_to_chunk = False
+        loading: set[str] = set()
         for name, sub in cls.leaf_connectors(config) or ():
             role = (getattr(sub, "kv_transfer_config", None) or {}).get(
                 "kv_role", "offload"
@@ -358,6 +369,7 @@ class KVConnectorFactory:
                                 "distinct master/metadata pairs"
                             )
                 tier = True
+                loading.add(name)
                 shared |= cls._shared_tier.get(name, False)
                 lowers_hbm_hit_to_chunk |= cls._lowers_hbm_hit_to_chunk.get(name, False)
                 hook = cls._chunk_tokens.get(name)
@@ -373,6 +385,7 @@ class KVConnectorFactory:
             min_load_tokens=config.offload_min_load_tokens,
             load_chunk_tokens=chunk_tokens,
             lowers_hbm_hit_to_chunk=lowers_hbm_hit_to_chunk,
+            loading_tiers=frozenset(loading),
         )
 
     @classmethod
@@ -546,11 +559,29 @@ class KVConnectorFactory:
         # An unparsable `multi` (None) reserves nothing: building it raises
         # before any buffer is allocated.
         for name, leaf_config in cls.leaf_connectors(config) or ():
-            entry = cls._registry[name]
-            mod = importlib.import_module(entry["worker_module"])
-            klass = getattr(mod, entry["worker_class"])
+            klass = cls._worker_class(name, leaf_config)
             total += klass.kv_budget_reserve_bytes(leaf_config)
         return total
+
+    @classmethod
+    def _worker_class(cls, name: str, config: Any) -> type:
+        """The worker connector class backend *name* builds for *config*."""
+        entry = cls._registry[name]
+        mod = importlib.import_module(entry["worker_module"])
+        if name == "mooncake":
+            from atom.kv_transfer.disaggregation.mooncake import send_process
+
+            # ATOM_PD_SEND_PROCESS: a producer stage sends from its own process.
+            if send_process.send_process_enabled(config):
+                return send_process.stage_class()
+        if name in cls._classes_for:
+            return cls._class_for(cls._classes_for[name][0], config)
+        return getattr(mod, entry["worker_class"])
+
+    @staticmethod
+    def _class_for(target: str, config: Any) -> type:
+        module, attr = target.split(":", 1)
+        return getattr(importlib.import_module(module), attr)(config)
 
     @classmethod
     def create_connector(
@@ -577,8 +608,9 @@ class KVConnectorFactory:
         entry = cls._registry[backend_name]
 
         if role == "worker":
-            mod = importlib.import_module(entry["worker_module"])
-            klass = getattr(mod, entry["worker_class"])
+            klass = cls._worker_class(backend_name, config)
+        elif role == "scheduler" and backend_name in cls._classes_for:
+            klass = cls._class_for(cls._classes_for[backend_name][1], config)
         elif role == "scheduler":
             mod = importlib.import_module(entry["scheduler_module"])
             klass = getattr(mod, entry["scheduler_class"])
