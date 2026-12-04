@@ -406,6 +406,25 @@ def body_layouts(key: LayerBuild, layout_1: dict, layout: dict) -> tuple:
     return layout_1, layout, layout_a, layout_b
 
 
+def lds_members(key: LayerBuild) -> dict:
+    """The layer kernel's LDS union members (``lds_union``) by name: K1's, K2a's,
+    the MoE's and a compressing build's compressor's. ``layer_body`` reads its
+    LDS by these names, so the run kernel's union is this one too
+    (``layer_run``)."""
+    pre, post = key.pre, key.post
+    members = dict(attn_pre_smem(pre, fused=True))
+    dims = Dims(post.tp)
+    members.update(
+        attn_post_smem(
+            pre.tokens, post.index_bound_max, dims, post.kv_fp8, post.attn_mla_rowgroup
+        )
+    )
+    members["moe"] = moe_smem(post.moe_tokens, route_shape(post.halves()[1]))
+    if key.compress is not None:
+        members["cp"] = compress_smem(key.compress)
+    return members
+
+
 def layer_body(key: LayerBuild, v, tail, lds, tls, tid, bid, layouts, run=None):
     """The layer kernel's body (``build_layer``), also each iteration of the run
     kernel (``layer_run``): ``v`` every ``ABI`` argument up to ``scratch`` (and
@@ -583,20 +602,9 @@ def layer_body(key: LayerBuild, v, tail, lds, tls, tid, bid, layouts, run=None):
 def build_layer(key: LayerBuild):
     pre, post = key.pre, key.post
     s, timeline = pre.tokens, pre.timeline
-    _, key_b = post.halves()
-    rs = route_shape(key_b)
     layouts = body_layouts(key, *scratch_layouts(key))
     keyed = key_tuple(key, SOURCES)
-    members_1 = attn_pre_smem(pre, fused=True)
-    members_a = attn_post_smem(
-        s, post.index_bound_max, Dims(post.tp), post.kv_fp8, post.attn_mla_rowgroup,
-    )  # fmt: skip
-    members = dict(members_1)
-    members.update(members_a)
-    members["moe"] = moe_smem(post.moe_tokens, rs)
-    comp = key.compress
-    if comp is not None:
-        members["cp"] = compress_smem(comp)
+    members = lds_members(key)
     Parts = lds_union("LayerLds", members)
     # the seam norm's CTAs end before WQKV0 or at NORM0 + its rows
     norm_rows = s // pre.tp if pre.tok_par else s
