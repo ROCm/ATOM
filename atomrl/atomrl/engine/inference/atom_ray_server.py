@@ -111,6 +111,9 @@ class ATOMRayServer:
         self._proposed_version: int | None = None
         self._joint_update_in_progress = False
         self._joint_update_failed = False
+        self._weights_residency_ready = True
+        self._kv_residency_ready = True
+        self._sleep_incomplete = False
 
     async def launch(self) -> bool:
         from atom.rollout.async_engine import AsyncLLMEngine
@@ -273,6 +276,13 @@ class ATOMRayServer:
             self._proposed_version = None
             self._joint_update_in_progress = False
             self._joint_update_failed = False
+        legacy_ready = bool(getattr(self, "_generation_residency_ready", True))
+        if not hasattr(self, "_weights_residency_ready"):
+            self._weights_residency_ready = legacy_ready
+        if not hasattr(self, "_kv_residency_ready"):
+            self._kv_residency_ready = legacy_ready
+        if not hasattr(self, "_sleep_incomplete"):
+            self._sleep_incomplete = False
 
     def get_joint_weight_status(self) -> dict[str, Any]:
         self._ensure_joint_weight_state()
@@ -283,10 +293,19 @@ class ATOMRayServer:
             "proposed_version": self._proposed_version,
             "in_progress": self._joint_update_in_progress,
             "failed": self._joint_update_failed,
+            "weights_residency_ready": self._weights_residency_ready,
+            "kv_residency_ready": self._kv_residency_ready,
+            "sleep_incomplete": self._sleep_incomplete,
         }
 
     def _assert_generation_ready(self) -> None:
         self._ensure_joint_weight_state()
+        if self._sleep_incomplete or not (
+            self._weights_residency_ready and self._kv_residency_ready
+        ):
+            raise RuntimeError(
+                "generation refused while rollout residency is incomplete"
+            )
         if not self.draft_cotraining_enabled:
             return
         if (
@@ -984,13 +1003,51 @@ class ATOMRayServer:
     async def sleep(self, level: int = 2) -> bool:
         if self.engine is None:
             raise RuntimeError("ATOMRayServer.launch() must be called first.")
-        self.engine.sleep(level=level)
+        self._ensure_joint_weight_state()
+        effective_level = int(level)
+        release_kv = effective_level >= 1
+        release_weights = effective_level >= 2
+        if not release_kv:
+            self.engine.sleep(level=effective_level)
+            return True
+        requested_resources_asleep = not self._kv_residency_ready and (
+            not release_weights or not self._weights_residency_ready
+        )
+        if requested_resources_asleep and not self._sleep_incomplete:
+            return True
+        self._kv_residency_ready = False
+        if release_weights:
+            self._weights_residency_ready = False
+        self._sleep_incomplete = True
+        self.engine.sleep(level=effective_level)
+        self._sleep_incomplete = False
         return True
 
     async def wake_up(self, tags: list[str] | None = None) -> bool:
         if self.engine is None:
             raise RuntimeError("ATOMRayServer.launch() must be called first.")
-        self.engine.wake_up(tags=tags or ["weights", "kv_cache"])
+        self._ensure_joint_weight_state()
+        requested = {"weights", "kv_cache"} if tags is None else set(tags)
+        missing: list[str] = []
+        if "weights" in requested and not self._weights_residency_ready:
+            missing.append("weights")
+        if "kv_cache" in requested and not self._kv_residency_ready:
+            missing.append("kv_cache")
+        if not missing:
+            return True
+        if "kv_cache" in missing and not (
+            self._weights_residency_ready or "weights" in missing
+        ):
+            raise RuntimeError(
+                "cannot wake KV cache while rollout weights are not ready"
+            )
+        self.engine.wake_up(tags=missing)
+        if "weights" in missing:
+            self._weights_residency_ready = True
+        if "kv_cache" in missing:
+            self._kv_residency_ready = True
+        if self._weights_residency_ready and self._kv_residency_ready:
+            self._sleep_incomplete = False
         return True
 
     async def generation_pause_modes(self) -> list[str]:

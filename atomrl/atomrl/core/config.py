@@ -1443,14 +1443,29 @@ class AtomRLConfig:
             raise ValueError(
                 "policy.draft.enabled=true requires policy.training_backend='fsdp2'"
             )
-        if (
-            self.policy.draft.enabled
-            and self.policy.generation.vllm_cfg.enable_sleep_mode
-        ):
-            raise ValueError(
-                "policy.draft.enabled=true requires "
-                "policy.generation.vllm_cfg.enable_sleep_mode=false until Task 11"
+        if self.policy.draft.enabled:
+            ray = self.controller.ray
+            if ray.one_step_off_policy or ray.fully_async.enabled:
+                raise ValueError(
+                    "online draft co-training requires synchronous rollout/training; "
+                    "disable one_step_off_policy and fully_async"
+                )
+            vllm_cfg = self.policy.generation.vllm_cfg
+            atom_cfg = self.policy.generation.atom_cfg
+            topology = (
+                int(ray.actor.num_workers),
+                int(ray.rollout.num_workers),
+                int(atom_cfg.tensor_parallel_size),
+                int(atom_cfg.data_parallel_size),
             )
+            if topology != (1, 0, 1, 1):
+                raise ValueError(
+                    "online draft co-training requires one colocated actor/replica "
+                    "with actor.num_workers=1, rollout.num_workers=0, TP=1, "
+                    f"and DP=1; got {topology}"
+                )
+            if vllm_cfg.enable_sleep_mode and int(vllm_cfg.sleep_level) != 2:
+                raise ValueError("online draft sleep requires sleep_level=2")
         if (
             self.quantization.training.mxfp4
             and self.algorithm.name.lower() != AlgorithmName.SPEC_DISTILL.value

@@ -1,5 +1,5 @@
 # Synchronous online DSpark co-training example.
-# Draft checkpoint/refit and sleep lifecycle remain out of scope.
+# Draft checkpoint/refit and synchronous level-2 sleep lifecycle are enabled.
 # This config has not been validated on GPU.
 
 cluster:
@@ -29,8 +29,8 @@ policy:
   training:
     optimizer_dtype: bf16
     fsdp_cfg:
-      param_offload: true
-      optimizer_offload: true
+      param_offload: false
+      optimizer_offload: false
       reshard_after_forward: true
   generation:
     atom_cfg:
@@ -53,7 +53,7 @@ policy:
       enforce_eager: true
       enable_chunked_prefill: true
       calculate_log_probs: true
-      enable_sleep_mode: false
+      enable_sleep_mode: true
       sleep_level: 2
   draft:
     enabled: true

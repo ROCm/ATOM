@@ -218,6 +218,9 @@ def test_target_and_draft_publish_one_version_and_policy_only_is_unchanged(use_s
         "proposed_version": 1,
         "in_progress": True,
         "failed": False,
+        "weights_residency_ready": True,
+        "kv_residency_ready": True,
+        "sleep_incomplete": False,
     }
     asyncio.run(joint.update_draft_weights_from_ipc(use_shm, 1))
     assert joint.get_joint_weight_status()["active_version"] == 1
@@ -244,6 +247,9 @@ def test_server_starts_from_resume_baseline():
         "proposed_version": None,
         "in_progress": False,
         "failed": False,
+        "weights_residency_ready": True,
+        "kv_residency_ready": True,
+        "sleep_incomplete": False,
     }
 
 
@@ -408,6 +414,7 @@ def _controller(*, fail_once=None, sleeping=False, topology=None):
                 vllm_cfg=SimpleNamespace(
                     update_weights_bucket_megabytes=1,
                     use_shm=False,
+                    sleep_level=2,
                 )
             ),
         ),
@@ -422,7 +429,10 @@ def _controller(*, fail_once=None, sleeping=False, topology=None):
     trainer._actor_wg = Actors()
     trainer._actor_wg.num_workers = topology.get("actors", 1)
     trainer._rollout_wg = None
-    trainer._ray_vllm_engine = SimpleNamespace(enable_sleep=sleeping)
+    trainer._ray_vllm_engine = SimpleNamespace(
+        enable_sleep=sleeping,
+        wake=lambda tags: events.append((f"wake:{'+'.join(tags)}", -1)),
+    )
     trainer._ray_use_vllm = False
     trainer._rollout_weight_version = 0
     trainer._pending_rollout_weight_version = None
@@ -672,14 +682,20 @@ def test_resume_refit_runs_once_and_does_not_advance_version(monkeypatch):
     assert [name for name, _ in events].count("update_draft_weights_ipc_send") == 1
 
 
-def test_joint_sync_rejects_sleep_before_starting_refs(monkeypatch):
+def test_joint_sync_sleep_wraps_transaction_with_weight_and_kv_wakes(monkeypatch):
     monkeypatch.setitem(sys.modules, "ray", _Ray)
     trainer, events = _controller(sleeping=True)
 
-    with pytest.raises(ValueError, match="sleep"):
-        trainer._sync_weights_ipc()
+    trainer._sync_weights_ipc()
 
-    assert events == []
+    assert [name for name, _ in events] == [
+        "wake:weights",
+        "update_weights_ipc_send",
+        "target_recv",
+        "update_draft_weights_ipc_send",
+        "draft_recv",
+        "wake:kv_cache",
+    ]
 
 
 @pytest.mark.parametrize(

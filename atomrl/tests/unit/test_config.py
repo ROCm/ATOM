@@ -19,6 +19,7 @@ from atomrl.core.config import (
     PolicyConfig,
     PolicyDraftConfig,
     RayControllerConfig,
+    RayWorkerRoleConfig,
     SpecDistillConfig,
     WeightSyncConfig,
 )
@@ -114,7 +115,12 @@ def test_enabled_policy_draft_accepts_atom_rollout() -> None:
     )
     policy.generation.vllm_cfg.enable_sleep_mode = False
     config = AtomRLConfig(
-        controller=ControllerConfig(ray=RayControllerConfig(enabled=True)),
+        controller=ControllerConfig(
+            ray=RayControllerConfig(
+                enabled=True,
+                actor=RayWorkerRoleConfig(num_workers=1),
+            )
+        ),
         policy=policy,
     )
 
@@ -122,18 +128,25 @@ def test_enabled_policy_draft_accepts_atom_rollout() -> None:
     assert config.policy.draft.model_name == "deepseek-ai/dspark_qwen3_8b_block7"
 
 
-def test_enabled_policy_draft_rejects_sleep_mode() -> None:
-    with pytest.raises(ValueError, match="enable_sleep_mode=false"):
-        AtomRLConfig(
-            controller=ControllerConfig(ray=RayControllerConfig(enabled=True)),
-            policy=PolicyConfig(
-                generation_backend="atom",
-                draft=PolicyDraftConfig(
-                    enabled=True,
-                    model_name="deepseek-ai/dspark_qwen3_8b_block7",
-                ),
+def test_enabled_policy_draft_accepts_supported_sleep_mode() -> None:
+    config = AtomRLConfig(
+        controller=ControllerConfig(
+            ray=RayControllerConfig(
+                enabled=True,
+                actor=RayWorkerRoleConfig(num_workers=1),
             ),
-        )
+        ),
+        policy=PolicyConfig(
+            generation_backend="atom",
+            draft=PolicyDraftConfig(
+                enabled=True,
+                model_name="deepseek-ai/dspark_qwen3_8b_block7",
+            ),
+        ),
+    )
+
+    assert config.policy.generation.vllm_cfg.enable_sleep_mode is True
+    assert config.policy.generation.vllm_cfg.sleep_level == 2
 
 
 def test_enabled_policy_draft_requires_ray_controller() -> None:
@@ -291,6 +304,10 @@ def test_qwen3_8b_rl_dspark_example_is_one_gpu_atom_config() -> None:
     assert config.policy.model_name == "Qwen/Qwen3-8B"
     assert config.policy.generation_backend == "atom"
     assert config.policy.draft.enabled is True
+    assert config.policy.generation.vllm_cfg.enable_sleep_mode is True
+    assert config.policy.generation.vllm_cfg.sleep_level == 2
+    assert config.policy.training.fsdp_cfg["param_offload"] is False
+    assert config.policy.training.fsdp_cfg["optimizer_offload"] is False
     assert config.policy.draft.target_layer_ids == [1, 9, 17, 25, 33]
     assert config.policy.draft.model_name == "deepseek-ai/dspark_qwen3_8b_block7"
     assert atom_cfg.engine_kwargs == {

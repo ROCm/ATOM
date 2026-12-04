@@ -1143,6 +1143,14 @@ class RLTrainer:
             len(stats),
         )
 
+    def _collect_sync_rollout_and_sleep(self, step: int, num_generations: int) -> tuple:
+        """Run the exclusive one-GPU rollout phase and release target residency."""
+        if self.config.policy.draft.enabled:
+            self._release_actor_cached_memory()
+        rollout = self._collect_rollout_batch(step, num_generations)
+        self._ray_vllm_engine.sleep()
+        return rollout
+
     def _setup_ray_atom_rollout(
         self, model_name: str, vcfg: Any, atom_cfg: Any
     ) -> None:
@@ -1817,20 +1825,23 @@ class RLTrainer:
         dp = int(getattr(mgr, "data_parallel_size", 1) or 1)
         separated = getattr(self, "_rollout_wg", None) is not None
         if separated:
-            raise ValueError(
-                "online draft co-training requires a colocated rollout until Task 11"
-            )
+            raise ValueError("online draft co-training requires a colocated rollout")
         if (workers, replicas, tp, dp) != (1, 1, 1, 1):
             raise ValueError(
                 "online draft co-training first version requires one actor worker, "
                 "one rollout replica, TP=1, and DP=1; got "
                 f"actors={workers}, replicas={replicas}, TP={tp}, DP={dp}"
             )
-        if sleeping:
+        if sleeping and int(self.config.policy.generation.vllm_cfg.sleep_level) != 2:
             raise ValueError(
-                "online draft co-training does not support rollout sleep until "
-                "Task 11; set enable_sleep_mode=false"
+                "online draft co-training rollout sleep requires sleep_level=2"
             )
+
+    def _complete_joint_rollout_sync(self, version: int, *, sleeping: bool) -> None:
+        """Publish a verified joint version only after generation residency returns."""
+        if sleeping:
+            self._ray_vllm_engine.wake(tags=["kv_cache"])
+        self._commit_rollout_weight_version(version)
 
     def _sync_weights_ipc(self) -> None:
         """verl-aligned weight sync: wake weights -> ZMQ IPC -> wake KV cache.
@@ -1914,14 +1925,17 @@ class RLTrainer:
         # Same numbering as the RDMA path, so a mismatch between the two ends is
         # an error here instead of a slow train/rollout divergence later.
         version = self._pending_rollout_weight_version
+        retrying = version is not None
         if version is None:
             version = self._rollout_weight_version + 1
             self._pending_rollout_weight_version = version
         joint_action = (
-            self._reconcile_joint_weight_status(mgr, version) if joint else "target"
+            self._reconcile_joint_weight_status(mgr, version)
+            if joint and retrying
+            else "target"
         )
         if joint_action == "committed":
-            self._commit_rollout_weight_version(version)
+            self._complete_joint_rollout_sync(version, sleeping=sleeping)
             return
 
         # 0) return the actors' training-peak allocator cache first: the receivers
@@ -1929,7 +1943,7 @@ class RLTrainer:
         # processes, and cannot reclaim it (204 of 206 GB on MI300X otherwise).
         self._actor_wg.execute_all_sync("free_cached_memory")
         # 1) wake weight memory before loading (only when sleep is in use).
-        if sleeping and not joint:
+        if sleeping:
             rollout_engine.wake(tags=["weights"])
         # 2) start receivers + senders concurrently, then join both.
         # Keyword, and only when it is on: `prequantized_fp8` exists on the vLLM
@@ -1968,7 +1982,7 @@ class RLTrainer:
                     raise
                 reconciled = self._reconcile_joint_weight_status(mgr, version)
                 if reconciled == "committed":
-                    self._commit_rollout_weight_version(version)
+                    self._complete_joint_rollout_sync(version, sleeping=sleeping)
                     return
                 if reconciled != "draft":
                     raise
@@ -1982,15 +1996,7 @@ class RLTrainer:
                             r for r in val if isinstance(r, dict) and "total_s" in r
                         )
                 if joint:
-                    joint_action = self._reconcile_joint_weight_status(mgr, version)
-                    if joint_action == "committed":
-                        self._commit_rollout_weight_version(version)
-                        return
-                    if joint_action != "draft":
-                        raise RuntimeError(
-                            f"target phase for version {version} completed but "
-                            f"reconciled to {joint_action!r}"
-                        )
+                    joint_action = "draft"
 
         if joint:
             draft_recv = [
@@ -2013,7 +2019,7 @@ class RLTrainer:
                 if self._joint_weight_sync_fail_stop:
                     raise
                 if self._reconcile_joint_weight_status(mgr, version) == "committed":
-                    self._commit_rollout_weight_version(version)
+                    self._complete_joint_rollout_sync(version, sleeping=sleeping)
                     return
                 raise
             if self._reconcile_joint_weight_status(mgr, version) != "committed":
@@ -2087,7 +2093,10 @@ class RLTrainer:
                     "\n        ".join(_fmt(r) for r in recv_results),
                 )
         # 3) wake KV cache so the next rollout can run.
-        self._commit_rollout_weight_version(version)
+        if joint:
+            self._complete_joint_rollout_sync(version, sleeping=sleeping)
+        else:
+            self._commit_rollout_weight_version(version)
         if sleeping and not joint:
             rollout_engine.wake(tags=["kv_cache"])
 
@@ -6329,9 +6338,7 @@ class RLTrainer:
                     ground_truths_expanded,
                     rollout_lp,
                     rollout_ragged,
-                ) = self._collect_rollout_batch(step, num_generations)
-                # free rollout KV so the FSDP training pass has GPU headroom.
-                self._ray_vllm_engine.sleep()
+                ) = self._collect_sync_rollout_and_sleep(step, num_generations)
             else:
                 prompts, ground_truths = self._get_batch_prompts(step)
                 sequences, seq_mask, prompt_lengths = self._rollout_with_atom(
