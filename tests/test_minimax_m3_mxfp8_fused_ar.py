@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""MiniMax-M3 native MXFP8 fused all-reduce: the gate, the helper, and the
-decoder layer's wiring of its two fused norms.
+"""MiniMax-M3 native MXFP8 fused all-reduce: the gate, the helper, the TP
+wrapper's hand-off to aiter, and the decoder layer's wiring of its two fused
+norms.
 
 Loaded through ``atom_without_aiter``, so these run in the CPU job against the
 AITER stand-ins, and on a GPU host against the real modules.
@@ -11,7 +12,7 @@ AITER stand-ins, and on a GPU host against the real modules.
 import sys
 import types
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, create_autospec
 
 import pytest
 import torch
@@ -27,6 +28,7 @@ def mods():
         yield SimpleNamespace(
             layernorm=load("atom.model_ops.layernorm"),
             blockscale=load("atom.model_ops.blockscale"),
+            communication_op=load("atom.model_ops.communication_op"),
         )
 
 
@@ -89,7 +91,12 @@ def test_the_helper_asks_the_fused_op_for_its_quant(
 ):
     ln = mods.layernorm
     monkeypatch.setattr(ln, "get_tensor_model_parallel_world_size", lambda: 4)
-    fused = Mock(side_effect=lambda *a, **kw: _fake_fused_quant(**kw))
+    # autospec: a keyword the TP wrapper does not take fails here, as it would
+    # on a GPU (a bare Mock takes any).
+    fused = create_autospec(
+        mods.communication_op.tensor_model_parallel_fused_allreduce_rmsnorm_quant,
+        side_effect=lambda *a, **kw: _fake_fused_quant(**kw),
+    )
     monkeypatch.setattr(
         ln, "tensor_model_parallel_fused_allreduce_rmsnorm_quant", fused
     )
@@ -116,6 +123,67 @@ def test_the_helper_asks_the_fused_op_for_its_quant(
     assert scales.shape == scale_shape
     assert residual_out.shape == (ROWS, HIDDEN)
     assert residual_out.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize(
+    "quant_type, quant_dtype, tbo",
+    [
+        ("per_token", None, False),
+        ("per_1x32", torch.float8_e4m3fn, False),
+        # MXFP8 under TBO keeps the fused kernel: the TBO op is FP8 per-token /
+        # per-group only.
+        ("per_1x32", torch.float8_e4m3fn, True),
+    ],
+)
+def test_the_tp_wrapper_hands_quant_dtype_to_aiter(
+    mods, monkeypatch, quant_type, quant_dtype, tbo
+):
+    """atom's ``tensor_model_parallel_fused_allreduce_rmsnorm_quant`` passes
+    ``quant_dtype`` on to aiter's op (without it ``"per_1x32"`` is aiter's
+    MXFP4), and leaves it out when unset, as before."""
+    comm = mods.communication_op
+    calls = []
+
+    def aiter_fused(*args, **kwargs):
+        calls.append((args, kwargs))
+        return "out", "residual_out", "scale"
+
+    aiter_comm = types.ModuleType("aiter.dist.communication_op")
+    aiter_comm.tensor_model_parallel_fused_allreduce_rmsnorm_quant = aiter_fused
+    aiter_ps = types.ModuleType("aiter.dist.parallel_state")
+    aiter_ps.get_tp_group = lambda: SimpleNamespace(world_size=4)
+    monkeypatch.setattr(comm, "_tbo_aware_tp_reduce", lambda world: tbo)
+    monkeypatch.setattr(
+        comm, "_register_tbo_ops", lambda: pytest.fail("took the TBO op")
+    )
+    x = torch.randn(ROWS, HIDDEN)
+    residual = torch.randn_like(x)
+
+    # aiter's modules swapped in and back by hand, inside the test: a
+    # monkeypatch undo would run after `mods` has taken its stand-ins back.
+    fakes = {m.__name__: m for m in (aiter_comm, aiter_ps)}
+    saved = {name: sys.modules.get(name) for name in fakes}
+    sys.modules.update(fakes)
+    try:
+        out = comm.tensor_model_parallel_fused_allreduce_rmsnorm_quant(
+            x, residual, "w", 1e-6, quant_type=quant_type, gemma_norm=True,
+            quant_dtype=quant_dtype,
+        )  # fmt: skip
+    finally:
+        for name, module in saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+
+    assert out == ("out", "residual_out", "scale")
+    ((args, kwargs),) = calls
+    assert args == (x, residual, "w", 1e-6)
+    assert kwargs["quant_type"] == quant_type and kwargs["gemma_norm"] is True
+    if quant_dtype is None:
+        assert "quant_dtype" not in kwargs
+    else:
+        assert kwargs["quant_dtype"] is quant_dtype
 
 
 def test_tp1_mxfp8_norms_then_quantizes_to_mxfp8(mods, monkeypatch):
