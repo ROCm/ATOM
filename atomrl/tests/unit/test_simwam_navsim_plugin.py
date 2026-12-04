@@ -77,6 +77,20 @@ def test_environment_overrides():
     assert out["simwam"]["aiter_rmsnorm"] == "0"
 
 
+def test_switches_that_need_batched_logp_are_refused_without_it():
+    with pytest.raises(ValueError) as err:
+        _resolve(environ={"SIMWAM_GRPO_BATCHED_LOGP": "0"})
+    for key in ("TRAIN_GRAPH", "BATCHED_GEMM", "BATCHED_LOGP_NOGRAD"):
+        assert f"SIMWAM_GRPO_{key}=0" in str(err.value)
+    off = {
+        f"SIMWAM_GRPO_{k}": "0"
+        for k in ("BATCHED_LOGP", "TRAIN_GRAPH", "BATCHED_GEMM", "BATCHED_LOGP_NOGRAD")
+    }
+    assert _resolve(environ=off)["simwam"]["batched_logp"] == "0"
+    with pytest.raises(ValueError, match="on or off together"):
+        _resolve(environ={"SIMWAM_GRPO_BATCHED_GEMM": "0"})
+
+
 def test_lumen_patch_replaces_the_lumen_section():
     assert _resolve(environ={"LUMEN_PATCH": "hf_attn_patch"})["lumen"] == [
         "hf_attn_patch"
