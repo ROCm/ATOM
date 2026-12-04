@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""The attention kernel writing wo_a's fp8 input (`quant_out`): both routes to
-the ASM kernel hand it the buffers, other kernels return bf16, the attention
-returns the buffers as a pair only when the kernel wrote them, and vLLM's
-`_sparse_attention` override takes the native call."""
+"""The attention kernel writing wo_a's fp8 input (`quant_out`): the gate reads
+the kernel's registered op schema, both routes to the ASM kernel hand it the
+buffers, other kernels return bf16, the attention returns the buffers as a pair
+only when the kernel wrote them, and vLLM's `_sparse_attention` override takes
+the native call."""
 
 import ast
+import functools
 import importlib
 import inspect
 import textwrap
@@ -52,6 +54,33 @@ def _quant():
 def _passed(kwargs, quant):
     """Every buffer of `quant` reached the kernel as the same tensor."""
     return all(kwargs.get(name) is value for name, value in quant.items())
+
+
+@functools.cache
+def _schema_ops():
+    """The ASM kernel's op registered as aiter registers it, with and without
+    the fused epilogue's keywords, in a namespace of this test's own. Cached:
+    the library must stay alive, and an op is defined only once per process."""
+    library = torch.library.Library("atom_test_v4_quant_out", "FRAGMENT")
+    library.define(
+        "with_epilogue(Tensor q_nope, Tensor? out=None, Tensor? out_scale=None, "
+        "Tensor? positions=None) -> Tensor"
+    )
+    library.define("without_epilogue(Tensor q_nope, Tensor? out=None) -> Tensor")
+    return library, torch.ops.atom_test_v4_quant_out
+
+
+@pytest.mark.parametrize(
+    "op, takes_quant",
+    [("with_epilogue", True), ("without_epilogue", False), ("missing", False)],
+)
+def test_quant_gate_reads_the_registered_op_schema(kernels, op, takes_quant):
+    """`HAS_PREFILL_ASM_QUANT` reads the ASM kernel's registered op schema, as
+    blockscale.py does: True only when the op takes `out_scale`; False when it
+    lacks the keyword, or when aiter lacks the op."""
+    _, ops = _schema_ops()
+    gate = kernels.paged_2src._has_out_scale
+    assert gate(getattr(ops, op, None)) is takes_quant
 
 
 @pytest.mark.parametrize("route", ["asm", "asm_raises", "opus_forced"])

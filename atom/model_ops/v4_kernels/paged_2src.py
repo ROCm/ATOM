@@ -48,8 +48,6 @@ Numerics: identical online-softmax + sink finalization to
 (then equivalent to a decode call with the same prefix indices).
 """
 
-import inspect
-
 import torch
 import triton
 import triton.language as tl
@@ -82,14 +80,22 @@ from aiter.ops.triton.attention.pa_prefill_sparse import pa_prefill_sparse
 # raises there rather than dispatching, so we filter on it up front.
 _PREFILL_ASM_HEADS = 128
 
+
+def _has_out_scale(op) -> bool:
+    """Whether a registered aiter op takes `out_scale`. Read from its op schema,
+    as blockscale.py does: the schema lists the kernel's own parameters, whatever
+    signature aiter's guarded wrapper shows. False for a missing op (None)."""
+    try:
+        return any(arg.name == "out_scale" for arg in op.default._schema.arguments)
+    except AttributeError:
+        return False
+
+
 # Whether the asm kernel takes the `quant` keywords (its fused inverse RoPE +
 # quant epilogue). An aiter can ship the kernel without them.
-try:
-    HAS_PREFILL_ASM_QUANT = (
-        "out_scale" in inspect.signature(mla_sparse_prefill_fp8_asm).parameters
-    )
-except (TypeError, ValueError):  # no kernel (None), or no readable signature
-    HAS_PREFILL_ASM_QUANT = False
+HAS_PREFILL_ASM_QUANT = _HAS_PREFILL_ASM and _has_out_scale(
+    getattr(torch.ops.aiter, "mla_sparse_prefill_fp8_asm", None)
+)
 
 # Fixed best-known Triton meta for DeepSeek-V4 TP=8 / local H=8 prefill.
 _BLOCK_H = 16
