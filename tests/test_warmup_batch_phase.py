@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The warmup forward is a prefill, read off the batch's own sequences."""
 
 from types import SimpleNamespace
 
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
+require_gpu_stack("aiter")
 
 from atom.model_engine import model_runner as runner_module
 

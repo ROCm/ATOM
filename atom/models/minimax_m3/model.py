@@ -53,6 +53,7 @@ from atom.model_ops.minimax_m3.sparse_attn import (
 from atom.model_ops.moe import FusedMoE
 from atom.model_ops.swiglu_oai import swiglu_oai_split
 from atom.model_ops.utils import atom_parameter
+from atom.models.minimax_m3 import sp_prefill
 from atom.models.minimax_m3.config import every_attention_layer_sparse
 from atom.models.minimax_m3.mono.dispatch import MonoDecode
 from atom.models.utils import (
@@ -368,6 +369,8 @@ class MiniMaxM3MoE(nn.Module):
                 prefix=f"{prefix}.shared_experts",
             )
 
+    # `sp_prefill` mirrors this forward on the FlyDSL chain path (`_route`,
+    # `_moe_chain`: router, experts, shared expert, `combine`): change both.
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         orig_shape = hidden_states.shape
         hidden_states = hidden_states.view(-1, orig_shape[-1])
@@ -377,13 +380,21 @@ class MiniMaxM3MoE(nn.Module):
             hidden_states=hidden_states,
             router_logits=router_logits,
         )
-        if not self.fuse_shared_experts and self.routed_scaling_factor != 1.0:
-            routed_output = routed_output * self.routed_scaling_factor
-
+        shared_output = None
         if self.shared_experts is not None:
-            routed_output = routed_output + self.shared_experts(hidden_states)
+            shared_output = self.shared_experts(hidden_states)
+        return self.combine(routed_output, shared_output).view(orig_shape)
 
-        return routed_output.view(orig_shape)
+    def combine(
+        self, routed_output: torch.Tensor, shared_output: torch.Tensor | None
+    ) -> torch.Tensor:
+        """The routed experts' output scaled, plus the shared expert's, in place on
+        ``routed_output`` (SP prefill's FlyDSL chain output too)."""
+        if not self.fuse_shared_experts and self.routed_scaling_factor != 1.0:
+            routed_output.mul_(self.routed_scaling_factor)
+        if shared_output is not None:
+            routed_output.add_(shared_output)
+        return routed_output
 
 
 class MiniMaxM3Attention(nn.Module):
@@ -454,6 +465,10 @@ class MiniMaxM3Attention(nn.Module):
             impl_cls=MiniMaxM3DenseAttentionImpl,
         )
 
+    def attend(self, positions: torch.Tensor, qkv: torch.Tensor):
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        return self.attn(q, k, v, positions=positions, qkv=qkv)
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -461,8 +476,7 @@ class MiniMaxM3Attention(nn.Module):
         hidden_states_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         qkv = self.qkv_proj(hidden_states, x_scale=hidden_states_scale)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        attn_output = self.attn(q, k, v, positions=positions, qkv=qkv)
+        attn_output = self.attend(positions, qkv)
         if isinstance(attn_output, tuple):
             return self.o_proj(*attn_output)
         return self.o_proj(attn_output)
@@ -718,6 +732,12 @@ class MiniMaxM3SparseAttention(nn.Module):
         # the indexer norm/rope/top-k path, but still compute the packed GEMM.
         # `project_qkv`: the qkv linear, or `qkv_front` on a chain layer (post_load).
         qkv = self.project_qkv(hidden_states, x_scale=hidden_states_scale)
+        attn_output = self.attend(positions, qkv)
+        if isinstance(attn_output, tuple):
+            return self.o_proj(*attn_output)
+        return self.o_proj(attn_output)
+
+    def attend(self, positions: torch.Tensor, qkv: torch.Tensor):
         q, k, v, _, _ = qkv.split(
             [
                 self.q_size,
@@ -728,10 +748,7 @@ class MiniMaxM3SparseAttention(nn.Module):
             ],
             dim=-1,
         )
-        attn_output = self.attn(q, k, v, positions, qkv=qkv)
-        if isinstance(attn_output, tuple):
-            return self.o_proj(*attn_output)
-        return self.o_proj(attn_output)
+        return self.attn(q, k, v, positions, qkv=qkv)
 
 
 class MiniMaxM3DecoderLayer(nn.Module):
@@ -783,6 +800,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps
         )
 
+    # `sp_prefill.forward` mirrors this layer's norms, attention and FFN on SP
+    # steps (its tests compare against a hand-written TP loop): change both.
     def forward(
         self,
         positions: torch.Tensor,
@@ -853,6 +872,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         reduced here first. That costs one all-reduce per tapped layer per
         target forward, only when a DSpark drafter taps this layer.
         """
+        if isinstance(output, sp_prefill.GatheredLayerOutput):
+            return output[0]
         hidden_states, residual = output[0], output[1]
         if get_tensor_model_parallel_world_size() > 1:
             hidden_states = tensor_model_parallel_all_reduce(hidden_states)
@@ -898,6 +919,7 @@ class MiniMaxM3Model(nn.Module):
             prefix=f"{prefix}.layers",
             layer_num_offset=0,
         )
+        sp_prefill.attach_sp(self, quant_config)
 
         if get_pp_group().is_last_rank:
             self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -952,6 +974,8 @@ class MiniMaxM3Model(nn.Module):
             return False
         return qkv_chain_step() and chain_rows(positions.shape[-1])
 
+    # `sp_prefill.forward` mirrors this loop (aux taps, final norm) on SP
+    # steps: change both.
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -1090,6 +1114,15 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
             return self._mono.forward(input_ids, positions)
         if self.embed_before_model and inputs_embeds is None:
             inputs_embeds = self.embed_input_ids(input_ids)
+        if intermediate_tensors is None:
+            sp = sp_prefill.plan_model(
+                self.model,
+                input_ids.numel() if inputs_embeds is None else inputs_embeds.shape[0],
+            )
+            if sp is not None:
+                if inputs_embeds is None:
+                    inputs_embeds = self.model.get_input_embeddings(input_ids)
+                return sp_prefill.forward(self.model, positions, inputs_embeds, sp)
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:

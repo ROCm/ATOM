@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """DSA-only reset: local scratch for short steps, original fence otherwise.
 
 Shared whole-model runners retain their own reset and peer fence.
@@ -29,10 +32,9 @@ from atom.mono.plan.execution import BLOCKS, THREADS
 from atom.mono.runtime.step_begin import (
     ARRIVED,
     EPOCH,
-    _fence,
     _ld64,
-    _wait_arrived,
     _zero,
+    fence_step,
 )
 from atom.utils.forward_context import get_forward_context
 
@@ -85,8 +87,10 @@ def build(rows, qlen, world, compact, debug=False):
                     cache_modifier=CM_DEV,
                 )
             if (bid == 0) & (tid < 64):
-                _wait_arrived(state, epoch)
-                _fence(peers, peer_size, rank, state, epoch, world, debug)
+                # every such step zeroed the peer data above
+                fence_step(
+                    peers, peer_size, rank, state, epoch, world, debug, zeroed=True
+                )
         if local:
             _zero(scratch, fx.Int64(prefix), first, stride)
             _zero(scratch + fx.Int64(suffix), fx.Int64(total - suffix), first, stride)

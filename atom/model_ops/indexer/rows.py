@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """What the indexer scores against, and the step's query rows as it scores
 them. The attention builder binds the first and publishes the second once a
@@ -280,7 +281,7 @@ def fp4_rows(
     storage: Fp4LaunchStorage | None = None,
 ) -> IndexRows:
     """FP4 rows, a sequence's together (`sequences`), each band's launch
-    prepared here, once: the row-group plan (preshuffle) or the OPUS config
+    prepared here, once: the mqa_rowgroup plan (preshuffle) or the OPUS config
     (natural/MFMA). `is_decode` enables a shared schedule for short V4 decode
     groups; prefill (including short chunks) and V4.1 keep the config's mode.
     `page_size` is the cache's index rows a block. Without `sequences` each

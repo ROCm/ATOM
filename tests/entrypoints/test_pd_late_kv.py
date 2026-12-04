@@ -6,6 +6,7 @@
 
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 
 import httpx
@@ -30,7 +31,9 @@ KV = {
 @pytest.fixture
 def server(monkeypatch):
     """Stub generation and record what reaches the engine."""
-    calls = SimpleNamespace(templates=0, generate=[], events=[])
+    calls = SimpleNamespace(
+        templates=0, generate=[], events=[], validated=threading.Event()
+    )
 
     def record_template(*_args, **_kwargs):
         calls.templates += 1
@@ -50,6 +53,7 @@ def server(monkeypatch):
         @classmethod
         def model_validate(cls, *args, **kwargs):
             calls.events.append("validated")
+            calls.validated.set()
             return super().model_validate(*args, **kwargs)
 
     monkeypatch.setattr(api_server, "ChatCompletionRequest", SpyRequest)
@@ -238,7 +242,6 @@ def test_chunked_http_body_through_uvicorn(server):
     """The router streams with Transfer-Encoding: chunked; check the real
     uvicorn + middleware stack hands the lines over as they arrive."""
     import socket
-    import threading
 
     import uvicorn
 
@@ -260,7 +263,8 @@ def test_chunked_http_body_through_uvicorn(server):
 
         async def body():
             yield _head()
-            await asyncio.sleep(0.2)
+            # The KV line goes out once the server thread has the first one.
+            assert await asyncio.to_thread(server.validated.wait, 5)
             server.events.append("kv_sent")
             yield _kv_line()
 
