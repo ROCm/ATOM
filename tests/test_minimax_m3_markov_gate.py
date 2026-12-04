@@ -228,4 +228,6 @@ def test_head_and_sample_sharded_calls_the_one_block_op(monkeypatch, m):
     assert args[3] is model.markov_head.markov_w2.weight
     assert args[4] is ids and ids.shape == (bs, T)
     assert args[5:] == (8, group, model._mk_packed)
-    assert set(kw) == {"use_custom"}
+    assert set(kw) == {"use_custom", "persistent"}
+    # the persistent launch's state of this block length, or None (none built)
+    assert kw["persistent"] is getattr(model, "_mk_persistent", None)

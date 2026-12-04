@@ -279,6 +279,8 @@ class MarkovPersistent:
         self.peer_slots = [
             _Ptr(a, torch.int64) for a in addrs + [addrs[rank]] * (4 - world)
         ]
+        # the TP group's smallest CU count (`build`); this GPU's until agreed
+        self.cus = torch.cuda.get_device_properties(device).multi_processor_count
         torch.cuda.synchronize(device)
 
     @staticmethod
@@ -299,7 +301,12 @@ class MarkovPersistent:
             failure = error
         # The rank-local half (after the exchange) may fail on one rank alone:
         # every rank keeps the state only where every rank built it.
-        if group_min(int(state is not None), tp_group.cpu_group) == 0:
+        # every rank decides `fits` alike: on the group's smallest CU count
+        cus = torch.cuda.get_device_properties(device).multi_processor_count
+        agreed = group_min(cus if state is not None else 0, tp_group.cpu_group)
+        if state is not None:
+            state.cus = agreed
+        if agreed == 0:
             logger.warning(
                 "persistent DSpark Markov block disabled: %s",
                 failure if failure is not None else "another rank failed to build it",
@@ -314,11 +321,11 @@ class MarkovPersistent:
 
     def fits(self, base_logits: torch.Tensor, markov_w2: torch.Tensor) -> bool:
         """Whether this block runs here: its row count, length and rank, and
-        the grid fitting the GPU at one workgroup per CU (co-residency; the
+        the grid fitting the group's smallest GPU at one workgroup per CU
+        (``cus``, agreed in `build`, so every rank decides alike; co-residency: the
         launch is the only one on its stream, and no other stream of the
         process runs a kernel beside it at decode)."""
         bs, T, v_local = base_logits.shape
-        cus = torch.cuda.get_device_properties(base_logits.device).multi_processor_count
         return (
             0 < bs <= MAXB
             and T == self.T
@@ -326,7 +333,7 @@ class MarkovPersistent:
             and base_logits.stride(2) == 1
             # every counter group has tiles, and the tiles reset every packed
             # word (`pub`) of the other parity
-            and self.T * self.S <= triton.cdiv(v_local, BLOCK_V) <= cus
+            and self.T * self.S <= triton.cdiv(v_local, BLOCK_V) <= self.cus
         )
 
     def run(

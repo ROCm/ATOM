@@ -39,7 +39,7 @@ def _inputs(seed, bs, T, ties, device):
     g.manual_seed(seed)
     base = torch.randn(bs, T, V, generator=g, device=device)
     if ties:
-        base = (base * 2).round()  # few distinct values: ties everywhere
+        base = (base * 2).round()  # few distinct logit values
     anchors = torch.randint(0, V, (bs,), generator=g, device=device)
     return base.to(torch.bfloat16), anchors
 
@@ -132,6 +132,29 @@ def _worker(rank, world, store, result):
                     flush=True,
                 )
         dist.barrier()
+    # Exact ties across ranks and counter groups: W2 = 0 (no bias), every
+    # position's maximum at several ids on different ranks' shards and in
+    # different 256-wide tiles (so different counter groups): the lowest id wins.
+    w2z = torch.zeros_like(w2)
+    state = states[7]
+    for bs in (1, 8, 64):
+        base = torch.zeros(bs, 7, V, device=dev)
+        for k in range(7):
+            for i in range(bs):
+                hi = 3.0 + k
+                for r in range(world):
+                    for t in (1, 2, 5):  # tiles 1, 2, 5 of each shard
+                        base[i, k, r * v_local + t * 256 + (i + k) % 256] = hi
+        base = base.to(torch.bfloat16)
+        anchors = torch.arange(bs, device=dev)
+        want = torch.empty(bs, 7, dtype=torch.int64, device=dev)
+        for k in range(7):
+            want[:, k] = 1 * 256 + (torch.arange(bs, device=dev) + k) % 256
+        out = torch.full((bs, 7), -1, dtype=torch.int64, device=dev)
+        state.run(base[:, :, lo : lo + v_local], anchors, w1, w2z, out, lo)
+        torch.cuda.synchronize()
+        if not torch.equal(out, want):
+            bad.append(f"ties bs={bs}: {(out != want).sum().item()} ids not the lowest")
     with open(f"{result}.{rank}", "w") as f:
         f.write("\n".join(bad))
     dist.barrier()
@@ -153,7 +176,14 @@ def test_persistent_block_matches_whole_vocab_chain():
             )
             for r in range(world)
         ]
-        codes = [p.wait(timeout=1200) for p in procs]
+        try:
+            codes = [p.wait(timeout=1200) for p in procs]
+        finally:
+            # a hang (or one worker's failure) must not leave the others spinning
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
         assert codes == [0] * world, codes
         bad = []
         for r in range(world):
