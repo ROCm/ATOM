@@ -161,8 +161,15 @@ to a worker (URL and DP rank) in router memory:
   failed request since it was placed, and whose worker is a usable candidate:
   the session goes to its parent's worker, so a subagent reuses its parent's
   prefix cache, and is pinned there like a `new` one. Nested subagents chain
-  through their direct parent. Otherwise the session is `new`; the header is
-  ignored for an established, rebound or expired session;
+  through their direct parent. The parent's worker must hold at most the
+  fewest live sessions of any usable candidate plus `max(1, 10% of their
+  mean)`; a parent's worker above that bound places the subagent as `new`, so
+  an agent with many subagents does not pile its whole tree on one rank.
+  Otherwise the session is `new`; the header is ignored for an established,
+  rebound or expired session. The client must send the header: aiperf's
+  agentic mode sends it with
+  `AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID`, not with the
+  X-Session-ID option alone, and without it `inherit` never fires;
 - `rebind`: the pinned worker is unhealthy, removed or circuit-open, or under
   idx2idx not among the prefill candidates the decode's rank leaves, or a
   request of the session failed on the pinned worker with a server error or got

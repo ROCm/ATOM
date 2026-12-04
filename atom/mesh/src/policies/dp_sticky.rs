@@ -624,18 +624,32 @@ mod tests {
     async fn new_session_with_known_parent_goes_to_the_parent_worker() {
         let policy = SessionAffinityPolicy::dp_sticky();
         let ranks = dp_workers();
+        let new_session = |session: &'static str, rank| {
+            let policy = &policy;
+            let ranks = &ranks;
+            async move {
+                assert_eq!(
+                    route_with(policy, ranks, &headers(session)).await,
+                    (Some(rank), "new")
+                );
+            }
+        };
 
+        new_session("parent", 0).await;
+        // Unrelated sessions keep rank 1 level with rank 0, so the subagents stay
+        // within the live-session bound of their parent's rank.
+        new_session("other-1", 1).await;
+        // Least sessions would pick either rank; the subagent follows its parent to rank 0.
         assert_eq!(
-            route_with(&policy, &ranks, &headers("parent")).await,
-            (Some(0), "new")
+            route_with(&policy, &ranks, &child_headers("child-1", "parent")).await,
+            (Some(0), "inherit")
         );
-        // Least sessions would pick rank 1; the subagents follow their parent to rank 0.
-        for child in ["child-1", "child-2"] {
-            assert_eq!(
-                route_with(&policy, &ranks, &child_headers(child, "parent")).await,
-                (Some(0), "inherit")
-            );
-        }
+        new_session("other-2", 1).await;
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child-2", "parent")).await,
+            (Some(0), "inherit")
+        );
+        new_session("other-3", 1).await;
         // A nested subagent chains through its direct parent.
         assert_eq!(
             route_with(&policy, &ranks, &child_headers("grandchild", "child-1")).await,
@@ -651,9 +665,33 @@ mod tests {
             (Some(0), "hit")
         );
         // A session without a parent still goes to the rank with the fewest sessions.
+        new_session("other-4", 1).await;
+    }
+
+    #[tokio::test]
+    async fn a_parent_worker_over_the_session_bound_is_not_inherited() {
+        let policy = SessionAffinityPolicy::dp_sticky();
+        let ranks = dp_workers();
+
         assert_eq!(
-            route_with(&policy, &ranks, &headers("other")).await,
+            route_with(&policy, &ranks, &headers("parent")).await,
+            (Some(0), "new")
+        );
+        // Rank 0 holds 1 session, rank 1 none: 1 <= 0 + max(1, 10% of 0.5), so inherit.
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child-1", "parent")).await,
+            (Some(0), "inherit")
+        );
+        // Rank 0 now holds 2, rank 1 still none: 2 > 0 + 1, so the next subagent is
+        // placed as new, on the rank with the fewest sessions.
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child-2", "parent")).await,
             (Some(1), "new")
+        );
+        // Once rank 1 catches up, inheritance resumes.
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child-3", "parent")).await,
+            (Some(0), "inherit")
         );
     }
 

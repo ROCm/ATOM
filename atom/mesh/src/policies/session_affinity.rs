@@ -7,10 +7,13 @@
 //! rank mapping, a failed prefill also releases the decode binding, although
 //! the decode was never sent.
 //!
-//! With [`SessionProfile::inherit_parent`], a new session whose
-//! `X-Dynamo-Parent-Session-ID` names a session bound to a usable candidate
-//! goes to that worker instead (`inherit`), so an agent's subagents reuse its
-//! prefix cache.
+//! With [`SessionProfile::inherit_parent`], the inner policy does not place
+//! every first request: a new session whose `X-Dynamo-Parent-Session-ID` names
+//! a session bound to a usable candidate goes to that worker instead
+//! (`inherit`), so an agent's subagents reuse its prefix cache, unless that
+//! worker holds more live sessions than the fewest any usable candidate holds
+//! plus a slack of `max(1, 10% of the mean)`; then the inner policy places it
+//! as `new`.
 
 use std::{
     collections::HashMap,
@@ -31,12 +34,10 @@ use crate::{
         },
         MeshMetrics,
     },
-    routers::comm::header_utils::extract_sticky_routing_key,
+    routers::comm::header_utils::{extract_parent_session_id, extract_sticky_routing_key},
 };
 
 const SESSION_REASSIGNMENT_IDLE_TIMEOUT: Duration = Duration::from_secs(120 * 60);
-/// Parent session of a subagent's session (sent by aiperf's agentic mode and Dynamo clients).
-const PARENT_SESSION_HEADER: &str = "x-dynamo-parent-session-id";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct WorkerIdentity {
@@ -225,14 +226,16 @@ impl SessionTable {
 }
 
 /// What a composition of the session layer and an inner policy is: the name
-/// it reports, and whether a placement reports the session result (`new`,
-/// `rebind`, `expired`) instead of the inner policy's branch.
+/// it reports, whether a placement reports the session result (`new`,
+/// `rebind`, `expired`) instead of the inner policy's branch, and whether a
+/// new session may inherit its parent session's worker (`inherit`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SessionProfile {
     pub name: &'static str,
     pub result_as_branch: bool,
     /// A new session whose `X-Dynamo-Parent-Session-ID` names a session bound
-    /// to a usable candidate goes to that worker, reported as `inherit`.
+    /// to a usable candidate goes to that worker, reported as `inherit`, while
+    /// the worker is within the live-session bound (see the module docs).
     pub inherit_parent: bool,
 }
 
@@ -280,17 +283,27 @@ impl SessionAffinityPolicy {
     }
 
     /// The worker of a new session's parent session, when the parent is bound
-    /// to a usable candidate. An empty or self-referencing parent finds none:
-    /// no session is bound under an empty key, and a new session is not bound
-    /// yet while the caller holds `assign_lock`.
+    /// to a usable candidate that is within the live-session bound: at most
+    /// the fewest live sessions any usable candidate holds, plus
+    /// `max(1, 10% of their mean)`. A self-referencing parent finds none: a new
+    /// session is not bound yet while the caller holds `assign_lock`.
     fn parent_index(
         &self,
         headers: Option<&http::HeaderMap>,
         workers: &[Arc<dyn Worker>],
         now: Instant,
     ) -> Option<usize> {
-        let parent = headers?.get(PARENT_SESSION_HEADER)?.to_str().ok()?;
-        self.table.bound_index(parent, workers, now)
+        let parent = extract_parent_session_id(headers)?;
+        let index = self.table.bound_index(parent, workers, now)?;
+        let counts = self.table.counts_for(workers, now);
+        let usable: Vec<usize> = (0..workers.len())
+            .filter(|&candidate| workers[candidate].is_available())
+            .map(|candidate| counts[candidate])
+            .collect();
+        let fewest = usable.iter().copied().min()?;
+        let mean = usable.iter().sum::<usize>() as f64 / usable.len() as f64;
+        let slack = (0.1 * mean).max(1.0);
+        (counts[index] as f64 <= fewest as f64 + slack).then_some(index)
     }
 
     fn hit(index: usize) -> (Option<usize>, RouteDecision) {
@@ -361,10 +374,11 @@ fn available_index(workers: &[Arc<dyn Worker>], identity: &WorkerIdentity) -> Op
 
 #[async_trait]
 impl LoadBalancingPolicy for SessionAffinityPolicy {
-    /// A hit reports `hit`. A placement reports the inner policy's decision, or
-    /// the session result (`new`, `rebind`, `expired`) when the profile asks
-    /// for it, as `dp_sticky`'s does. A request without a session key is the
-    /// inner policy's alone.
+    /// A hit reports `hit`. An inherited new session reports `inherit`. Any
+    /// other placement reports the inner policy's decision, or the session
+    /// result (`new`, `rebind`, `expired`) when the profile asks for it, as
+    /// `dp_sticky`'s does. A request without a session key is the inner
+    /// policy's alone.
     async fn select_with_decision(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -561,7 +575,10 @@ mod tests {
             let mut headers = http::HeaderMap::new();
             headers.insert("x-session-id", session.parse().unwrap());
             if let Some(parent) = parent {
-                headers.insert(PARENT_SESSION_HEADER, parent.parse().unwrap());
+                headers.insert(
+                    crate::routers::comm::header_utils::PARENT_SESSION_HEADER,
+                    parent.parse().unwrap(),
+                );
             }
             headers
         };
