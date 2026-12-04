@@ -24,7 +24,7 @@ use crate::{
     core::placement::types::PlacementPlan,
     protocols::common::StringOrArray,
     routers::{
-        grpc::engine::{DispatchContext, Dispatcher},
+        grpc::engine::{DispatchContext, Dispatcher, PlanLoads},
         prepare::generation_payload::GenerationPayload,
         token_handle::{engine_error::EngineError, token_handle::TokenHandle},
     },
@@ -201,6 +201,7 @@ impl Dispatcher for BridgeDispatcher {
     async fn dispatch(
         &self,
         _placement: &PlacementPlan,
+        loads: PlanLoads,
         payload: &mut GenerationPayload,
         _ctx: DispatchContext<'_>,
     ) -> Result<TokenHandle, EngineError> {
@@ -227,14 +228,15 @@ impl Dispatcher for BridgeDispatcher {
             })??;
 
         debug!(key, %request_id, prompt_tokens, siblings, "Submitted to the token bridge");
-        Ok(TokenHandle::new(SeqEventSource::new(
+        let handle = TokenHandle::new(SeqEventSource::new(
             events,
             admission,
             request_id,
             prompt_tokens,
             siblings,
             started_at,
-        )))
+        ));
+        Ok(loads.held_by(handle))
     }
 }
 

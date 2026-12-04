@@ -8,10 +8,12 @@
 //! (`chat_encoder_adapters.py`). `test_requests_tokenize_as_on_atom` checks
 //! the tokens against ATOM's.
 
+use std::collections::HashMap;
+
 use serde_json::{json, Map, Value};
 
 use super::{
-    chat_template::process_chat_messages,
+    chat_template::{merged_template_kwargs, process_chat_messages, render_chat_messages},
     response_context::{prompt_opener, THINK_OPEN},
 };
 use crate::{
@@ -313,15 +315,24 @@ fn v32_tools_as_the_checkpoint_writes_them(prompt: &str) -> String {
 /// ends on (`ResponseContext::prompt_opener`). An encoder reads the chat's
 /// body as `sent` where the caller has it: the typed request drops or
 /// rewrites fields it reads (`thinking`, a system message's `tools`,
-/// `tool_choice`).
+/// `tool_choice`). A template renders with `default_kwargs` under the chat's own; an
+/// encoder reads the chat's alone.
 pub(crate) fn render_chat(
     chat: &ChatCompletionRequest,
     sent: Option<&Map<String, Value>>,
     tokenizer: &dyn Tokenizer,
     controls: Option<ChatControls>,
+    default_kwargs: Option<&HashMap<String, Value>>,
 ) -> Result<(String, Option<String>), String> {
     let Some(controls) = controls else {
-        let text = process_chat_messages(chat, tokenizer)?.text;
+        let text = match default_kwargs {
+            Some(defaults) => {
+                let kwargs = merged_template_kwargs(chat, Some(defaults));
+                render_chat_messages(chat, &chat.messages, tokenizer, &kwargs)
+            }
+            None => process_chat_messages(chat, tokenizer),
+        }?
+        .text;
         let opener = prompt_opener(&text);
         return Ok((text, opener));
     };
@@ -669,7 +680,7 @@ mod tests {
         let tokenizer = create_tokenizer(hf_tokenizer_path()).unwrap();
         let render = |controls, fields: Value| {
             let (chat, body) = chat(&fields);
-            render_chat(&chat, Some(&body), &*tokenizer, Some(controls))
+            render_chat(&chat, Some(&body), &*tokenizer, Some(controls), None)
         };
         for controls in [ChatControls::DeepseekV32, ChatControls::DeepseekV4] {
             let (text, opener) = render(controls, json!({})).unwrap();
@@ -737,6 +748,7 @@ mod tests {
                 Some(&body),
                 &*tokenizer,
                 Some(ChatControls::DeepseekV32),
+                None,
             )
             .unwrap();
             assert_eq!(&text, expected.as_str().unwrap(), "{mode}");

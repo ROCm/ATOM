@@ -749,6 +749,15 @@ def test_sync_raises_the_cause_when_an_engine_reports_an_error():
     assert _discarded(mgr) == [0, 1]
 
 
+def test_sync_says_once_what_every_engine_says_alike():
+    mgr = _mgr(2)
+    refused = {"cmd": "update_weights", "error": "RuntimeError: loader rejected"}
+    mgr.broadcast_utility_command = _answering(mgr, [refused, refused])
+    with pytest.raises(RuntimeError, match="2 of 2 engine") as raised:
+        mgr.broadcast_utility_command_sync("update_weights", named_tensors=[])
+    assert str(raised.value).count("loader rejected") == 1
+
+
 def test_a_timeout_cleans_update_scratch_on_every_dp_engine_too():
     mgr = _mgr(2)
     mgr.broadcast_utility_command = _answering(

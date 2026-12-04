@@ -67,6 +67,12 @@ UTILITY_MANAGED_RUNNER_METHODS = frozenset(
         "resume_memory",
         "clear_kv_cache",
         "recapture_graphs",
+        # A weight cache daemon's stop / load / restore (weights_stopped,
+        # weights_in_use): run on an engine that is held.
+        "await_forwards",
+        "other_weights_refusal",
+        "weights_changed",
+        "undo_weight_changes",
     }
 )
 

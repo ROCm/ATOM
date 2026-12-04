@@ -71,6 +71,7 @@ from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
+from atom.model_engine.mixed_budget import max_schedulable_decode_bs
 from atom.model_engine.mixed_profile import profile_mixed_memory
 from atom.model_engine.model_setup import (
     build_model,
@@ -118,7 +119,7 @@ from atom.model_loader.weight_cache.client import (
     load_drafter_from_cache,
     load_from_cache,
 )
-from atom.model_loader.weight_cache.export import run_post_load_hooks
+from atom.model_loader.weight_cache.export import has_post_load, run_post_load_hooks
 from atom.model_loader.weight_utils import params_on_meta
 from atom.model_ops.attentions.pool_layout.entry_arena import plan_regions
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
@@ -135,6 +136,8 @@ from atom.model_ops.decode_input_ids import (
 )
 from atom.model_ops.eplb import (
     initialize_eplb_runtime,
+    reset_eplb_placement,
+    restore_eplb_placement,
     with_eplb_forward_monitor,
 )
 from atom.model_ops.indexer.schedule import skips_index_topk
@@ -215,25 +218,6 @@ MONO_VERIFY_HEAD = "atom.mono.lm_head.head.bind_verify_head"
 # The last PP stage's forward() result while its sampled ids are still being
 # copied to the host (`_defer_pp_last_output`).
 PP_OUTPUT_PENDING = "PP_OUTPUT_PENDING"
-
-
-def max_schedulable_decode_bs(
-    max_num_seqs: int, max_num_batched_tokens: int, full_q_len: int
-) -> int:
-    """Largest decode batch the scheduler can admit.
-
-    `Scheduler.schedule_decode` stops on either of two bounds: `max_num_seqs`
-    sequences, or `max_num_batched_tokens` tokens. It charges every decode
-    sequence the full speculative width `full_q_len` (== ``mtp_k + 1``) up
-    front, whatever query length the step later replays, so dividing by
-    `full_q_len` is exact rather than conservative — and it bounds every
-    smaller q bucket too.
-
-    Lives here so CUDAGraph capture can refuse to build a bucket the scheduler
-    would never hand it. Must stay in step with `schedule_decode`'s
-    `tokens_per_decode_seq`.
-    """
-    return min(max_num_seqs, max_num_batched_tokens // full_q_len)
 
 
 def split_rows_graph_ladder(sizes, step: int, max_bs: int) -> list[int]:
@@ -1227,11 +1211,10 @@ class ModelRunner:
         Override point: subclasses (e.g. the rapidserve decode process) may
         construct on the meta device and import weights via IPC instead.
         """
-        if envs.ATOM_PRELOAD == "server":
-            # A weight cache daemon's weights, if it can give them.
-            model = load_from_cache(config, model_class, device, rank=self.rank)
-            if model is not None:
-                return model
+        # A weight cache daemon's weights, if it can give them.
+        model = load_from_cache(config, model_class, device, rank=self.rank)
+        if model is not None:
+            return model
         model = build_model(config, model_class, device)
         load_start = time.perf_counter()
         loaded = load_weights(model, config)
@@ -1251,12 +1234,11 @@ class ModelRunner:
     def _build_and_load_drafter(self) -> Drafter:
         """Construct the drafter and load its weights, sharing with the loaded
         model what the draft does not hold itself."""
-        if envs.ATOM_PRELOAD == "server":
-            drafter = load_drafter_from_cache(
-                self.config, self.device, self, self.model, rank=self.rank
-            )
-            if drafter is not None:
-                return drafter
+        drafter = load_drafter_from_cache(
+            self.config, self.device, self, self.model, rank=self.rank
+        )
+        if drafter is not None:
+            return drafter
         drafter = construct_drafter(self.config, self.device, self)
         logger.info("Loading drafter model...")
         load_start = time.perf_counter()
@@ -1618,6 +1600,10 @@ class ModelRunner:
                 f"Using {num_seqs} seq(s) with length {seq_len} for warmup."
             )
 
+        # Peak-prefill warmup does not cover every Triton specialization,
+        # such as Qwen GDN short tails with T < 64. The first request using an
+        # unseen key may still compile/autotune; repeated keys reuse the cache.
+        # Dedicated scratch warmup is tracked in ROCm/ATOM issue #4077.
         seqs = [
             Sequence(
                 [0] * seq_len,
@@ -1643,6 +1629,49 @@ class ModelRunner:
         )
         self.forward(dummy_batch)
         self.tokenID_processor.clean()
+        if dp_size > 1:
+            # A DP-unified decode can use a different LM-head collective from
+            # prefill, with ordinary DP as well as DP attention. Profile it
+            # before KV sizing, including when mixed is off.
+            # Dummy attention needs no KV pool; the head and sampler still run.
+            width = 1 + (
+                spec_config.num_speculative_tokens
+                if spec_config and not self.tokenID_processor.is_pd_producer
+                else 0
+            )
+            decode_bs = max_schedulable_decode_bs(
+                self.config.max_num_seqs, self.config.max_num_batched_tokens, width
+            )
+            if decode_bs:
+                decode_seqs = {}
+                for _ in range(decode_bs):
+                    seq = Sequence([0] * (width + 1), block_size=self.block_size)
+                    seq.type = SequenceType.DECODE
+                    seq.num_cached_tokens = 1
+                    decode_seqs[seq.id] = seq
+                decode_batch = ScheduledBatch(
+                    seqs=decode_seqs,
+                    num_scheduled_tokens=[width] * decode_bs,
+                    total_tokens_num=decode_bs * width,
+                    total_tokens_num_decode=decode_bs * width,
+                    total_seqs_num=decode_bs,
+                    total_seqs_num_decode=decode_bs,
+                    num_spec_step=width - 1,
+                    scheduled_spec_decode_tokens={
+                        rid: np.zeros(width - 1, dtype=np.int32) for rid in decode_seqs
+                    },
+                    is_dummy_run=True,
+                )
+                try:
+                    self.forward(decode_batch)
+                finally:
+                    self.tokenID_processor.clean()
+                logger.info(
+                    "%s: DP decode warmup %d reqs x %d tokens before KV sizing",
+                    self.label,
+                    decode_bs,
+                    width,
+                )
         torch.cuda.empty_cache()
         logger.info(
             f"{self.label}: warmup_model {time.time() - start_time:.2f} seconds with {num_seqs} reqs {total_tokens_num} tokens"
@@ -3777,6 +3806,47 @@ class ModelRunner:
 
     def release_constraints(self, request_ids):
         release_token_constraints(self, request_ids)
+
+    def await_forwards(self) -> None:
+        """Return once everything this rank sent to its device has run: a
+        weight cache daemon's `stop` waits for it."""
+        torch.cuda.synchronize(self.device)
+
+    def other_weights_refusal(self) -> str | None:
+        """Why this rank could not go on once the weights it maps hold other
+        values (None: it could), the same on every rank of the launch: a
+        write in place leaves what is kept of the checkpoint or made of the
+        weights elsewhere (mono kernels' copies, an attention backend's own
+        tables, what a post-load hook made). Not asked of a drafter: the
+        daemon writes no other values for a launch that has one."""
+        if envs.ATOM_MONO_ENABLE:
+            return (
+                "mono kernels may serve, and keep copies of the weights "
+                "(ATOM_MONO_ENABLE=0 serves without them)"
+            )
+        if self.attn_metadata_builder.keeps_checkpoint_state:
+            return (
+                "its attention backend keeps tables it read from the "
+                "checkpoint: a load leaves them"
+            )
+        if any(has_post_load(mod) for mod in self.model.modules()):
+            return (
+                "a module keeps what its post_load hook made of the weights: "
+                "a load leaves it"
+            )
+        return None
+
+    def weights_changed(self) -> None:
+        """A weight cache daemon wrote other values into the weights, the
+        experts where a load leaves them: EPLB, if on, starts again from that
+        placement (collective on the EP group)."""
+        reset_eplb_placement()
+
+    def undo_weight_changes(self) -> list[str]:
+        """A weight cache daemon's `restore`: undo what this rank's components
+        did to the weights since their load (collective on the EP group).
+        Returns what was undone."""
+        return restore_eplb_placement()
 
     def prepare_structured_output(
         self,
