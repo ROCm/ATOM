@@ -323,6 +323,15 @@ pub struct CliArgs {
     #[arg(long, default_value_t = 0.0, value_parser = parse_fraction, help_heading = "Routing Policy")]
     pub kv_share_weight: f64,
 
+    /// With --kv-events, what a token a worker's engine will restore from its own host
+    /// memory, where it keeps blocks its device cache let go of (vLLM's
+    /// SimpleCPUOffloadConnector), counts for in cache_aware's match rate and in agentic's
+    /// cost (0 to 1), against one its device cache holds. Above 0 the workers' host tiers
+    /// are followed, each rank on a second lane of the 64 its model and pool have; 0, the
+    /// default, ignores them. For workers whose CPU tier is their own, not a pool's
+    #[arg(long, default_value_t = 0.0, value_parser = parse_fraction, help_heading = "Routing Policy")]
+    pub kv_host_weight: f64,
+
     // ==================== PD Disaggregation ====================
     /// Enable PD (Prefill-Decode) disaggregated mode
     #[arg(long, default_value_t = false, help_heading = "PD Disaggregation")]
@@ -785,6 +794,7 @@ impl CliArgs {
             .kv_storage_sources(self.kv_storage_source.clone())
             .kv_storage_weight(self.kv_storage_weight)
             .kv_share_weight(self.kv_share_weight)
+            .kv_host_weight(self.kv_host_weight)
             .retries(!self.disable_retries)
             .circuit_breaker(!self.disable_circuit_breaker)
             .build()
@@ -921,7 +931,7 @@ mod tests {
         }
     }
 
-    /// The two weights on the command line are the `TierWeights` in the config of each
+    /// The three weights on the command line are the `TierWeights` in the config of each
     /// cache-aware policy of the `AppContext` built from it: the default policy, one a
     /// worker's `policy` label asks for by name, and one the PD routers create. Leaving
     /// either out of the `RouterConfig`, or of what the registry creates policies with,
@@ -934,7 +944,8 @@ mod tests {
             policies::{CacheAwarePolicy, LoadBalancingPolicy, TierWeights},
         };
 
-        let flags = "atomesh --kv-events --kv-share-weight 0.5 --kv-storage-weight 0.25";
+        let flags =
+            "atomesh --kv-events --kv-host-weight 0.75 --kv-share-weight 0.5 --kv-storage-weight 0.25";
         let args = CliArgs::try_parse_from(flags.split_whitespace()).unwrap();
         let config = args.to_router_config(Vec::new()).unwrap();
         let runtime = PreparePoolRuntime::new(config.resolved_prepare_pool().unwrap()).unwrap();
@@ -950,6 +961,7 @@ mod tests {
         for policy in policies {
             let cache_aware = policy.as_any().downcast_ref::<CacheAwarePolicy>().unwrap();
             let want = TierWeights {
+                host: 0.75,
                 shared: 0.5,
                 stored: 0.25,
             };
@@ -964,7 +976,7 @@ mod tests {
 
         let parsed = CliArgs::try_parse_from(["atomesh"]).unwrap();
         let mut saved = serde_json::to_value(RouterConfig::default()).unwrap();
-        for weight in ["kv_share_weight", "kv_storage_weight"] {
+        for weight in ["kv_host_weight", "kv_share_weight", "kv_storage_weight"] {
             assert!(saved.as_object_mut().unwrap().remove(weight).is_some());
         }
         for config in [
@@ -1225,6 +1237,7 @@ impl Default for CliArgs {
             kv_storage_source: Vec::new(),
             kv_storage_weight: 0.0,
             kv_share_weight: 0.0,
+            kv_host_weight: 0.0,
             pd_disaggregation: false,
             decode: Vec::new(),
             prefill_policy: None,

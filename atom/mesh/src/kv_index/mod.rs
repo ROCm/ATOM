@@ -1,8 +1,10 @@
-//! The router's index of the prefixes each worker rank's device cache holds, fed by the
-//! rank's KV events and predicted from the prompts routed to it, and the matches
-//! `cache_aware` routes by.
+//! The router's index of the prefixes each worker rank's device cache holds, and of
+//! those it keeps in its host memory where that tier is followed, fed by the rank's KV
+//! events and predicted from the prompts routed to it, and the matches `cache_aware` and
+//! `agentic` route by.
 //!
-//! One partition per model, pool and block size, each rank on a lane of its own. The partition's
+//! One partition per model, pool and block size, each rank on a lane of its own, with one
+//! more for what it shares in part and one for what its host memory holds. The partition's
 //! writer thread alone applies the ranks' admitted batches (`partition`); requests walk the
 //! index concurrently (`index`). Keys chain hashes of the blocks' tokens (`hash`), so the
 //! engines' own block hashes are only translated, never compared.
@@ -38,7 +40,9 @@ pub(crate) trait PrefixMatchProvider: Send + Sync + Debug {
     /// those prompts alone when it has none indexed. `shared` is what its engine will then
     /// copy in from the pools of the other ranks of its share group: 0 where none can,
     /// and where `weights` counts the tier for nothing, as the groups are then left out
-    /// of the walk. `stored` is not the index's to tell, and `Some(0)`. The walk
+    /// of the walk. `host` is what it will restore, past those, from its own host memory:
+    /// 0 where that tier is not followed or has stored nothing, and where `weights`
+    /// counts it for nothing. `stored` is not the index's to tell, and `Some(0)`. The walk
     /// read-locks the shards of the partitions it reads.
     fn tiered_hits(
         &self,

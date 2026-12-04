@@ -294,8 +294,10 @@ impl AppContextBuilder {
         let kv_event_monitor = kv_storage
             .clone()
             .map(|storage| {
+                // A rank's host tier costs its partition a lane: only where it counts.
+                let hosts = router_config.kv_host_weight > 0.0;
                 // The declared stores hold their rules to the chains the ranks start.
-                let monitor = KvEventMonitor::start()?;
+                let monitor = KvEventMonitor::start()?.with_host_tier(hosts);
                 Ok::<_, std::io::Error>(Arc::new(monitor.with_chain_watch(storage)))
             })
             .transpose()

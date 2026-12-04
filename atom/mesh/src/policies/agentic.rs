@@ -118,8 +118,8 @@ impl AgenticCost {
 pub struct AgenticConfig {
     pub cost: AgenticCost,
     /// With `--kv-events`, what a token a worker's engine takes from a tier below its
-    /// device cache counts for in the cost, against one on its device: `--kv-share-weight`
-    /// and `--kv-storage-weight`. At 0 a tier is not asked.
+    /// device cache counts for in the cost, against one on its device: `--kv-share-weight`,
+    /// `--kv-host-weight` and `--kv-storage-weight`. At 0 a tier is not asked.
     pub tier_weights: TierWeights,
     /// Seconds between text tree evictions; 0 never evicts.
     pub eviction_interval_secs: u64,
@@ -151,8 +151,8 @@ enum Hits {
 ///
 /// A request the KV event index can match takes its hits from the KV tiers: what
 /// each worker's device cache holds, and what its engine will copy in from its share
-/// group and load from the store it reads, each counted at its tier's weight. The
-/// worker selected is charged what it computes,
+/// group, restore from its host memory and load from the store it reads, each
+/// counted at its tier's weight. The worker selected is charged what it computes,
 /// the prompt less every tier's tokens. Others (without tokens, with media, or
 /// with no candidate's events indexed) take their hits from a text tree of the
 /// requests this policy placed, which only credits the healthy candidate holding
@@ -338,8 +338,8 @@ impl LoadBalancingPolicy for AgenticPolicy {
         let reused = prompt_tokens - selection.uncached_tokens;
         // The selected worker computes what neither its device cache holds nor its
         // engine takes from a tier below it, and its queue is charged that alone: a
-        // copy or a load waits on memory or a store while the GPU serves others. Its
-        // engine reports all of them cached. A store that did not answer
+        // restore, a copy or a load waits on memory or a store while the GPU serves
+        // others. Its engine reports all of them cached. A store that did not answer
         // is taken to hold nothing, and the decision then carries no estimate: what the
         // engine loads from it is not known.
         let held = (tiered.as_ref()).and_then(|hits| hits[selection.worker_index]);
@@ -358,6 +358,7 @@ impl LoadBalancingPolicy for AgenticPolicy {
             // the tiers the selected one takes its own from.
             Hits::Index if reused != longest => ("relocate", estimate.filter(|_| selected_known)),
             Hits::Index if held.is_some_and(|hit| hit.shared > 0) => ("shared", estimate),
+            Hits::Index if held.is_some_and(|hit| hit.host > 0) => ("host", estimate),
             Hits::Index => ("hit", estimate),
             Hits::Text if longest == 0 => ("text_miss", None),
             Hits::Text if reused == longest => ("text_hit", ratio(reused)),
@@ -535,6 +536,7 @@ mod tests {
         ) -> Vec<Option<TieredHit>> {
             let hit = |w: &Arc<dyn Worker>| self.hits.iter().find(|(url, _)| *url == w.url());
             let counted = |&(_, hit): &(&str, TieredHit)| TieredHit {
+                host: if weights.host > 0.0 { hit.host } else { 0 },
                 shared: if weights.shared > 0.0 { hit.shared } else { 0 },
                 ..hit
             };
@@ -547,10 +549,12 @@ mod tests {
         }
     }
 
-    /// A hit of `device` tokens on the device and `shared` in the share group past them.
-    fn hit(device: u32, shared: u32) -> TieredHit {
+    /// A hit of `device` tokens on the device, `host` in host memory past them and
+    /// `shared` in the share group past those.
+    fn hit(device: u32, host: u32, shared: u32) -> TieredHit {
         TieredHit {
             device,
+            host,
             shared,
             stored: Some(0),
         }
@@ -564,7 +568,7 @@ mod tests {
     }
 
     fn index(hits: Vec<(&'static str, u32)>) -> Arc<Index> {
-        let on_device = |(url, device)| (url, hit(device, 0));
+        let on_device = |(url, device)| (url, hit(device, 0, 0));
         tiered(hits.into_iter().map(on_device).collect())
     }
 
@@ -662,17 +666,17 @@ mod tests {
             tokens: Some(&tokens),
             ..Default::default()
         };
-        // a's device cache holds 20 of the 100 tokens and its share group the 60 that
+        // a's device cache holds 20 of the 100 tokens and its host memory the 60 that
         // follow; b's device cache holds 60.
-        let grouped = || tiered(vec![(A, hit(20, 60)), (B, hit(60, 0))]);
-        let shared = |shared| TierWeights {
-            shared,
+        let hosted = || tiered(vec![(A, hit(20, 60, 0)), (B, hit(60, 0, 0))]);
+        let host = |host| TierWeights {
+            host,
             ..Default::default()
         };
         let decided = |weights, queued: usize| {
             let (workers, info) = (&workers, &info);
             async move {
-                let tiers = KvTiers::new(grouped(), None);
+                let tiers = KvTiers::new(hosted(), None);
                 let policy = weighing(512, weights, Some(tiers));
                 workers[0].charge_prefill_tokens(queued);
                 let outcome = decide(&policy, workers, info).await;
@@ -680,39 +684,61 @@ mod tests {
                 outcome
             }
         };
-        // 100 − (20 + 0.9 × 60) = 26 to pay on a, against 40 on b: a copies the 60 in
+        // 100 − (20 + 0.9 × 60) = 26 to pay on a, against 40 on b: a restores the 60
         // and computes 20, and its engine reports 80 cached.
-        let copies = (Some(0), "shared", Some(0.8), Some(20));
-        assert_eq!(decided(shared(0.9), 0).await, copies);
+        let restores = (Some(0), "host", Some(0.8), Some(20));
+        assert_eq!(decided(host(0.9), 0).await, restores);
         // 15 queued on a turn that around: 41 against 40.
         let relocate = (Some(1), "relocate", Some(0.6), Some(40));
-        assert_eq!(decided(shared(0.9), 15).await, relocate);
-        // At half a token each, a pays 50; at nothing, the default, its share group is
+        assert_eq!(decided(host(0.9), 15).await, relocate);
+        // At half a token each, a pays 50; at nothing, the default, its host memory is
         // not asked.
         let on_device = (Some(1), "hit", Some(0.6), Some(40));
-        assert_eq!(decided(shared(0.5), 0).await, on_device);
+        assert_eq!(decided(host(0.5), 0).await, on_device);
         assert_eq!(decided(TierWeights::default(), 0).await, on_device);
+
+        // The same of what a's engine copies in from its share group.
+        let shared = tiered(vec![(A, hit(20, 0, 60)), (B, hit(60, 0, 0))]);
+        let weights = TierWeights {
+            shared: 0.9,
+            ..Default::default()
+        };
+        let policy = weighing(512, weights, Some(KvTiers::new(shared, None)));
+        let copies = (Some(0), "shared", Some(0.8), Some(20));
+        assert_eq!(decide(&policy, &workers, &info).await, copies);
+
+        // A worker that copies and restores is `shared`: 20 + 0.9 × 30 + 0.9 × 20 = 65
+        // against b's 60, and its engine reports all 70 cached.
+        let both = tiered(vec![(A, hit(20, 20, 30)), (B, hit(60, 0, 0))]);
+        let weights = TierWeights {
+            host: 0.9,
+            shared: 0.9,
+            ..Default::default()
+        };
+        let policy = weighing(512, weights, Some(KvTiers::new(both, None)));
+        let copies = (Some(0), "shared", Some(0.7), Some(30));
+        assert_eq!(decide(&policy, &workers, &info).await, copies);
     }
 
-    /// `shared` is of a selected worker that is credited the most. One that copies some
-    /// tokens in and is selected because the queue of a worker that holds more
-    /// outweighs them is a `relocate`, as before the tiers counted.
+    /// `shared` and `host` are of a selected worker that is credited the most. One that
+    /// restores some tokens and is selected because the queue of a worker that holds
+    /// more outweighs them is a `relocate`, as before the tiers counted.
     #[tokio::test]
-    async fn a_worker_selected_over_one_that_holds_more_is_a_relocation_whatever_it_copies_in() {
+    async fn a_worker_selected_over_one_that_holds_more_is_a_relocation_whatever_it_restores() {
         let workers = workers();
         let tokens: Vec<u32> = (0..100).collect();
         let info = SelectWorkerInfo {
             tokens: Some(&tokens),
             ..Default::default()
         };
-        // a holds 20 on its device and 10 in its share group: 25 at half a token each,
-        // 75 to pay. b holds 60, with 50 queued: 90.
-        let grouped = tiered(vec![(A, hit(20, 10)), (B, hit(60, 0))]);
+        // a holds 20 on its device and 10 in host memory: 25 at half a token each, 75 to
+        // pay. b holds 60, with 50 queued: 90.
+        let hosted = tiered(vec![(A, hit(20, 10, 0)), (B, hit(60, 0, 0))]);
         let weights = TierWeights {
-            shared: 0.5,
+            host: 0.5,
             ..Default::default()
         };
-        let policy = weighing(512, weights, Some(KvTiers::new(grouped, None)));
+        let policy = weighing(512, weights, Some(KvTiers::new(hosted, None)));
         workers[1].charge_prefill_tokens(50);
         let relocate = (Some(0), "relocate", Some(0.3), Some(70));
         assert_eq!(decide(&policy, &workers, &info).await, relocate);
@@ -723,7 +749,7 @@ mod tests {
     }
 
     /// Tokens that count for less than half a token are still held: the worker that
-    /// copies them in is not a `miss`, whose estimate is of nothing.
+    /// restores them is not a `miss`, whose estimate is of nothing.
     #[tokio::test]
     async fn a_hit_that_counts_for_less_than_a_token_is_not_a_miss() {
         let workers = workers();
@@ -732,17 +758,17 @@ mod tests {
             tokens: Some(&tokens),
             ..Default::default()
         };
-        // 16 tokens in a's share group at 0.02 each: 0.32 of a token.
-        let grouped = tiered(vec![(A, hit(0, 16)), (B, hit(0, 0))]);
+        // 16 tokens in a's host memory at 0.02 each: 0.32 of a token.
+        let hosted = tiered(vec![(A, hit(0, 16, 0)), (B, hit(0, 0, 0))]);
         let weights = TierWeights {
-            shared: 0.02,
+            host: 0.02,
             ..Default::default()
         };
-        let policy = weighing(512, weights, Some(KvTiers::new(grouped, None)));
-        let copies = (Some(0), "shared", Some(0.16), Some(84));
-        assert_eq!(decide(&policy, &workers, &info).await, copies);
+        let policy = weighing(512, weights, Some(KvTiers::new(hosted, None)));
+        let restores = (Some(0), "host", Some(0.16), Some(84));
+        assert_eq!(decide(&policy, &workers, &info).await, restores);
         // With nothing held anywhere it is a miss, of which the estimate is 0.
-        let empty = tiered(vec![(A, hit(0, 0)), (B, hit(0, 0))]);
+        let empty = tiered(vec![(A, hit(0, 0, 0)), (B, hit(0, 0, 0))]);
         let policy = weighing(512, weights, Some(KvTiers::new(empty, None)));
         let (_, branch, estimate, charged) = decide(&policy, &workers, &info).await;
         assert_eq!((branch, estimate, charged), ("miss", Some(0.0), Some(100)));

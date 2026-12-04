@@ -65,8 +65,8 @@ impl PolicyRegistry {
     }
 
     /// The registry of a router: its default policy, and the tier weights of its
-    /// `kv_share_weight` and `kv_storage_weight` for every cache-aware and agentic
-    /// policy it creates
+    /// `kv_host_weight`, `kv_share_weight` and `kv_storage_weight` for every cache-aware
+    /// and agentic policy it creates
     pub fn for_router(config: &RouterConfig) -> Self {
         Self::with_tier_weights(config.policy.clone(), config.kv_tier_weights())
     }
@@ -702,6 +702,7 @@ mod tests {
         };
         let registry = PolicyRegistry::for_router(&config);
         let want = TierWeights {
+            host: 0.0,
             shared: 0.5,
             stored: 0.25,
         };
@@ -729,6 +730,7 @@ mod tests {
         };
         let config = RouterConfig {
             policy: agentic.clone(),
+            kv_host_weight: 0.75,
             kv_share_weight: 0.5,
             kv_storage_weight: 0.25,
             ..Default::default()
@@ -739,6 +741,7 @@ mod tests {
         };
         let registry = PolicyRegistry::for_router(&config);
         let want = TierWeights {
+            host: 0.75,
             shared: 0.5,
             stored: 0.25,
         };
@@ -767,6 +770,7 @@ mod tests {
         ) -> Vec<Option<TieredHit>> {
             let all = TieredHit {
                 device: tokens.len() as u32,
+                host: 0,
                 shared: 0,
                 stored: Some(0),
             };

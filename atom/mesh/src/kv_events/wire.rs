@@ -1,9 +1,10 @@
 //! KV event payloads as vLLM encodes them, and ATOM after it (ROCm/ATOM#3275): a batch
 //! is the msgpack array `[ts, events, data_parallel_rank]`, each event a map tagged by
-//! `type`, and fields not read here are ignored. Only the device tier of the
-//! full-attention group is followed, and the part of it a rank shares: group 0, or the
-//! group a hybrid model's stores name (DeepSeek-V4.1's on vLLM is its fifth). Any other
-//! event shape, such as the arrays ATOM sent before #3275, is dropped as `Decode`.
+//! `type`, and fields not read here are ignored. Of the full-attention group, the device
+//! tier is followed, the part of it a rank shares, and the rank's own host-memory tier:
+//! group 0, or the group a hybrid model's stores name (DeepSeek-V4.1's on vLLM is its
+//! fifth). Any other event shape, such as the arrays ATOM sent before #3275, is dropped
+//! as `Decode`.
 //!
 //! A payload is decoded in two steps. [`open`] reads it as it arrives, every event with
 //! the group it is of. [`OpenBatch::judge`] keeps the events of the group followed, and is
@@ -20,6 +21,13 @@ use super::model::{DropReason, EngineHash, KvEvent, StoredBlock};
 /// rank keeps the rest private.
 const SHARED_TIER: &str = "GPU_SHARED";
 
+/// The tier of the blocks a rank keeps in its own host memory once its device cache let go
+/// of them, and restores from there: vLLM's `CPU` (its `SimpleCPUOffloadConnector`), and
+/// the other names the KV events design takes for the tier. A name is matched as it is
+/// written: vLLM's Mooncake Store connector reports its pool's objects as `cpu`, which is
+/// not one.
+const HOST_TIERS: [&str; 4] = ["CPU", "HOST", "HOST_PINNED", "CPU_PINNED"];
+
 /// The kinds vLLM gives the specs of a full-attention group, its `FullAttentionSpec`
 /// subclasses: the blocks of such a group hold a prompt's prefix.
 const FULL_ATTENTION_KINDS: [&str; 3] = ["full_attention", "mla_attention", "sink_full_attention"];
@@ -32,7 +40,11 @@ pub struct DecodedBatch {
     /// The events of the shared tier, which name blocks by hash alone: stored ones carry
     /// no tokens.
     pub shared: Vec<KvEvent>,
-    /// Why each event missing from `events` and `shared` was left out.
+    /// The events of the rank's host-memory tier: a stored block carries its tokens, or
+    /// none when the engine no longer has them, and is then named by its hash alone. A
+    /// clear that names no tier is of every tier: it is here too, where it came.
+    pub host: Vec<KvEvent>,
+    /// Why each event missing from `events`, `shared` and `host` was left out.
     pub dropped: Vec<DropReason>,
 }
 
@@ -40,6 +52,9 @@ pub struct DecodedBatch {
 enum Tier {
     Device,
     Shared,
+    Host,
+    /// A clear that names no tier: the rank's whole cache, as the engines mean it.
+    Every,
 }
 
 /// A payload read as it arrived: its events decoded but for which of them are of the KV
@@ -73,8 +88,10 @@ struct Group {
 impl OpenBatch {
     /// Whether the batch clears the device tier, which no group decides.
     pub fn clears(&self) -> bool {
-        let clear =
-            |opened: &Opened| opened.tier == Tier::Device && opened.event == Ok(KvEvent::Cleared);
+        let clear = |opened: &Opened| {
+            matches!(opened.tier, Tier::Device | Tier::Every)
+                && opened.event == Ok(KvEvent::Cleared)
+        };
         self.events.iter().flatten().any(clear)
     }
 
@@ -87,6 +104,7 @@ impl OpenBatch {
             dp_rank: self.dp_rank,
             events: Vec::with_capacity(self.events.len()),
             shared: Vec::new(),
+            host: Vec::new(),
             dropped: Vec::new(),
         };
         for opened in self.events {
@@ -99,6 +117,12 @@ impl OpenBatch {
             match judged {
                 Ok((event, Tier::Device)) => batch.events.push(event),
                 Ok((event, Tier::Shared)) => batch.shared.push(event),
+                Ok((event, Tier::Host)) => batch.host.push(event),
+                // The shared lane follows the device tier's events.
+                Ok((event, Tier::Every)) => {
+                    batch.host.push(event.clone());
+                    batch.events.push(event);
+                }
                 Err(reason) => batch.dropped.push(reason),
             }
         }
@@ -198,11 +222,21 @@ fn open_event(event: &Value, block_size: u32) -> Result<Opened, DropReason> {
         _ => return Err(DropReason::Decode),
     };
     let (group, event) = match kind {
-        Some("AllBlocksCleared") => (None, Ok(KvEvent::Cleared)),
-        Some("BlockStored") if tier == Tier::Device => {
+        Some("AllBlocksCleared") => {
+            let tier = match fields.get("medium") {
+                None => Tier::Every,
+                Some(_) => tier,
+            };
+            return Ok(Opened {
+                tier,
+                group: None,
+                event: Ok(KvEvent::Cleared),
+            });
+        }
+        Some("BlockStored") if tier != Tier::Shared => {
             let size = fields.get("block_size").and_then(as_u32);
             let group = group(&fields, size == Some(block_size))?;
-            (Some(group), stored(&fields, size, block_size))
+            (Some(group), stored(&fields, size, block_size, tier))
         }
         _ => {
             let event = hashes(&fields).map(|hashes| {
@@ -224,8 +258,15 @@ fn open_event(event: &Value, block_size: u32) -> Result<Opened, DropReason> {
     Ok(Opened { tier, group, event })
 }
 
-/// A device store of blocks of `size` tokens, where the source's hold `block_size`.
-fn stored(fields: &Fields, size: Option<u32>, block_size: u32) -> Result<KvEvent, DropReason> {
+/// A store of blocks of `size` tokens, where the source's hold `block_size`, with their
+/// tokens. One of the host tier may carry none, as vLLM's does of a block whose tokens it
+/// no longer has: its blocks are then named by hash alone.
+fn stored(
+    fields: &Fields,
+    size: Option<u32>,
+    block_size: u32,
+    tier: Tier,
+) -> Result<KvEvent, DropReason> {
     // ATOM marks every block of a multimodal prompt with the request's media seed.
     let marked = match fields.get("extra_keys") {
         None => false,
@@ -243,13 +284,23 @@ fn stored(fields: &Fields, size: Option<u32>, block_size: u32) -> Result<KvEvent
         .get("parent_block_hash")
         .map(|hash| engine_hash(hash).ok_or(DropReason::Decode))
         .transpose()?;
-    let tokens = fields
-        .get("token_ids")
-        .and_then(Value::as_array)
-        .ok_or(DropReason::Decode)?
-        .iter()
-        .map(|token| as_u32(token).ok_or(DropReason::Decode))
-        .collect::<Result<Vec<_>, _>>()?;
+    let tokens = match fields.get("token_ids") {
+        None if tier == Tier::Host => Vec::new(),
+        tokens => tokens
+            .and_then(Value::as_array)
+            .ok_or(DropReason::Decode)?
+            .iter()
+            .map(|token| as_u32(token).ok_or(DropReason::Decode))
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    if tokens.is_empty() && tier == Tier::Host {
+        let block = |hash| StoredBlock {
+            hash,
+            tokens: Arc::from([]),
+        };
+        let blocks = hashes.into_iter().map(block).collect();
+        return Ok(KvEvent::Stored { parent, blocks });
+    }
     if tokens.len() != hashes.len() * block_size as usize {
         return Err(DropReason::Decode);
     }
@@ -264,11 +315,22 @@ fn stored(fields: &Fields, size: Option<u32>, block_size: u32) -> Result<KvEvent
     Ok(KvEvent::Stored { parent, blocks })
 }
 
-/// The device tier is `GPU`, or no medium at all; the shared tier is `GPU_SHARED`.
+/// The device tier is `GPU`, or no medium at all; the shared tier is `GPU_SHARED`; the
+/// host tier is one of `HOST_TIERS`, unless the event says the blocks are not in the
+/// rank's own host memory: an `ownership` names a secondary offloading tier, and a
+/// `locality` of `REMOTE` one off the publisher's node. Those are a store's or a pool's
+/// objects, which the store is asked for.
 fn tier(fields: &Fields) -> Result<Tier, DropReason> {
     match fields.get("medium").map(Value::as_str) {
         None | Some(Some("GPU")) => Ok(Tier::Device),
         Some(Some(SHARED_TIER)) => Ok(Tier::Shared),
+        Some(Some(medium)) if HOST_TIERS.contains(&medium) => {
+            let remote = fields.get("locality").and_then(Value::as_str) == Some("REMOTE");
+            if remote || fields.get("ownership").is_some() {
+                return Err(DropReason::Storage);
+            }
+            Ok(Tier::Host)
+        }
         Some(Some(_)) => Err(DropReason::Tier),
         Some(None) => Err(DropReason::Decode),
     }

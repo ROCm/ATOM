@@ -296,6 +296,7 @@ impl ConfigValidator {
         for (field, weight) in [
             ("kv_storage_weight", config.kv_storage_weight),
             ("kv_share_weight", config.kv_share_weight),
+            ("kv_host_weight", config.kv_host_weight),
         ] {
             if !(0.0..=1.0).contains(&weight) {
                 return Err(ConfigError::InvalidValue {
@@ -559,6 +560,12 @@ mod tests {
             };
             let error = config.validate().unwrap_err();
             assert!(error.to_string().contains("kv_share_weight"), "{error}");
+            let config = RouterConfig {
+                kv_host_weight: weight,
+                ..Default::default()
+            };
+            let error = config.validate().unwrap_err();
+            assert!(error.to_string().contains("kv_host_weight"), "{error}");
         }
     }
 

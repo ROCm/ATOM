@@ -604,6 +604,62 @@ impl HolderTable {
         dropped
     }
 
+    /// Translates into `ops` a batch for the lane of the blocks a rank keeps in its host
+    /// memory: `hosted`, the events of its host tier. A stored block is placed where the
+    /// rank's device tier holds it, by its table `rank`, or held it until this batch,
+    /// `gone`: an engine copies a block to its host memory as its device cache lets go of
+    /// it, the two events in either order. A block neither held is chained from its
+    /// tokens to its parent, where the event carries them and the parent is placed. One
+    /// that cannot be placed drops itself and the rest of its event, as one of an unknown
+    /// parent. The device tier's removals leave the lane alone: the host memory holds the
+    /// blocks on. A clear that names no tier is among `hosted` where it came, and empties
+    /// the lane as it empties the rank's own.
+    pub(super) fn host(
+        &mut self,
+        rank: &HolderTable,
+        gone: &HashMap<EngineHash, PrefixHash>,
+        hosted: &[KvEvent],
+        ops: &mut Vec<Op>,
+    ) -> Vec<DropReason> {
+        let mut dropped = Vec::new();
+        for event in hosted {
+            let KvEvent::Stored { parent, blocks } = event else {
+                let _ = self.apply(event, ops);
+                continue;
+            };
+            let placed = |host: &Self, hash: &EngineHash| {
+                (host.prefixes.get(hash))
+                    .or_else(|| rank.prefixes.get(hash))
+                    .or_else(|| gone.get(hash))
+                    .copied()
+            };
+            // None: the event starts a chain, or its parent is not placed.
+            let mut prev = parent.as_ref().and_then(|parent| placed(self, parent));
+            let mut chains = parent.is_none() || prev.is_some();
+            for block in blocks {
+                let prefix = match placed(self, &block.hash) {
+                    Some(prefix) => prefix,
+                    None if chains && !block.tokens.is_empty() => hash::chain(prev, &block.tokens),
+                    None => {
+                        dropped.push(DropReason::UnknownParent);
+                        break;
+                    }
+                };
+                if !self.prefixes.contains_key(&block.hash) {
+                    if self.prefixes.len() >= self.max_blocks {
+                        dropped.push(DropReason::Capacity);
+                        break;
+                    }
+                    self.prefixes.insert(block.hash, prefix);
+                    ops.push(Op::Store(prefix));
+                }
+                prev = Some(prefix);
+                chains = true;
+            }
+        }
+        dropped
+    }
+
     /// Removes the holder's own blocks, so a clear costs its entries, not the partition's.
     pub(super) fn clear(&mut self, ops: &mut Vec<Op>) {
         ops.extend(

@@ -13,7 +13,7 @@ const SAMPLES: &str = include_str!(concat!(
 
 /// Each sample decoded for a source with blocks of 4 tokens: its rank, then its events.
 const EXPECTED: &str = r#"
-startup_clear         | rank 0: cleared
+startup_clear         | rank 0: cleared; host cleared
 stored_root           | rank 0: stored 2
 stored_child          | rank 0: stored 1 child
 removed               | rank 0: removed 1; removed 1; removed 1
@@ -27,21 +27,25 @@ fn decode_first(payload: &[u8], block_size: u32) -> Result<DecodedBatch, DecodeE
     decode(payload, &mut Followed::new(block_size))
 }
 
+/// The batch's rank, the events of its device tier, those of its host tier, each marked
+/// `host`, and its drops.
 fn render(batch: &DecodedBatch) -> String {
-    let events = batch.events.iter().map(|event| match event {
+    let event = |event: &KvEvent| match event {
         KvEvent::Stored { parent, blocks } => {
             let child = if parent.is_some() { " child" } else { "" };
             format!("stored {}{child}", blocks.len())
         }
         KvEvent::Removed { hashes } => format!("removed {}", hashes.len()),
         KvEvent::Cleared => "cleared".into(),
-    });
+    };
+    let events = batch.events.iter().map(event);
+    let host = batch.host.iter().map(|e| format!("host {}", event(e)));
     let dropped = batch
         .dropped
         .iter()
         .map(|reason| format!("drop {reason:?}"));
     let rank = batch.dp_rank.map_or("-".into(), |rank| rank.to_string());
-    let parts: Vec<String> = events.chain(dropped).collect();
+    let parts: Vec<String> = events.chain(host).chain(dropped).collect();
     format!("rank {rank}: {}", parts.join("; ")).to_lowercase()
 }
 
@@ -138,7 +142,7 @@ fn vllm_samples_decode() {
         rendered,
         [
             "stored_child | rank 0: stored 4 child",
-            "cleared_then_stored_root | rank 0: cleared; stored 26",
+            "cleared_then_stored_root | rank 0: cleared; stored 26; host cleared",
         ]
     );
 }
@@ -234,8 +238,8 @@ fn a_hybrid_models_full_attention_group_is_followed() {
                 "prefill_step_ | rank 0: stored 2; drop group; drop group",
                 "next_turn_ | rank 0: stored 1 child; drop group; drop group",
                 "eviction_ | rank 0: removed 1",
-                "host_store_ | rank 0: removed 1; drop tier",
-                "host_removal_ | rank 0: drop tier",
+                "host_store_ | rank 0: removed 1; host stored 1 child",
+                "host_removal_ | rank 0: host removed 1",
             ],
             "{kind}"
         );
@@ -310,11 +314,14 @@ fn a_batch_is_judged_as_it_is_applied() {
     assert!(held.clears() && !replayed.clears());
     // Judged as it arrived, the removal would be of no group followed.
     let at_once = held.clone().judge(&mut Followed::new(4));
-    assert_eq!(render(&at_once), "rank 0: cleared; drop group");
+    assert_eq!(
+        render(&at_once),
+        "rank 0: cleared; host cleared; drop group"
+    );
     assert_eq!(render(&replayed.judge(&mut followed)), "rank 0: stored 1");
     assert_eq!(
         render(&held.judge(&mut followed)),
-        "rank 0: removed 1; cleared"
+        "rank 0: removed 1; cleared; host cleared"
     );
     assert_eq!(followed.group(), Some(4));
     followed.start_over();
@@ -333,15 +340,18 @@ fn decode_json(batch: &str, block_size: u32) -> Result<DecodedBatch, DecodeError
     decode_first(&encode(batch), block_size)
 }
 
+/// What is kept of the device tier's stores: those of the tier, the full-attention group,
+/// the plain namespace and the source's block size. A clear that names no tier is of every
+/// tier, the host tier's too.
 #[test]
-fn only_the_device_tier_of_the_full_attention_group_is_followed() {
+fn a_device_store_is_kept_by_its_tier_group_namespace_and_block_size() {
     let stored = |fields: &str| {
         let event = r#"{"type": "BlockStored", "block_hashes": [1], "token_ids": [1, 2, 3, 4]"#;
         format!(r#"[1.0, [{event}, "block_size": 4{fields}}}], 0]"#)
     };
     for (fields, want) in [
         (r#", "medium": "GPU""#, "rank 0: stored 1"),
-        (r#", "medium": "CPU""#, "rank 0: drop tier"),
+        (r#", "medium": "DISK""#, "rank 0: drop tier"),
         (r#", "group_idx": 1"#, "rank 0: drop group"),
         (
             r#", "kv_cache_spec_kind": "sliding_window""#,
@@ -387,10 +397,10 @@ fn only_the_device_tier_of_the_full_attention_group_is_followed() {
         }]
     );
     let cleared =
-        r#"[1.0, [{"type": "AllBlocksCleared", "medium": "CPU"}, {"type": "AllBlocksCleared"}]]"#;
+        r#"[1.0, [{"type": "AllBlocksCleared", "medium": "DISK"}, {"type": "AllBlocksCleared"}]]"#;
     assert_eq!(
         render(&decode_json(cleared, 4).unwrap()),
-        "rank -: cleared; drop tier"
+        "rank -: cleared; host cleared; drop tier"
     );
 }
 
@@ -405,7 +415,95 @@ fn the_shared_tier_is_removed_and_cleared_apart_from_the_device_tier() {
         hashes: vec![EngineHash(1)],
     };
     assert_eq!(batch.shared, vec![removed, KvEvent::Cleared]);
-    assert_eq!(render(&batch), "rank -: cleared");
+    assert_eq!(render(&batch), "rank -: cleared; host cleared");
+}
+
+/// The host tier is a rank's own host memory: `CPU`, `HOST`, `HOST_PINNED` or
+/// `CPU_PINNED`, and not the objects of a store or a pool it reads, which an `ownership` or
+/// a `REMOTE` locality marks. Its stores carry their tokens, or none, and then name their
+/// blocks by hash alone; the group, namespace and block size of a store count as on the
+/// device tier. Its events go to `host`, never to the device tier's; a clear that names
+/// no tier goes to both.
+#[test]
+fn the_host_tier_is_decoded_apart_from_the_device_tier() {
+    let stored = |fields: &str| {
+        let event = r#"{"type": "BlockStored", "block_hashes": [1], "block_size": 4"#;
+        format!(r#"[1.0, [{event}{fields}}}], 0]"#)
+    };
+    let tokens = r#", "token_ids": [1, 2, 3, 4]"#;
+    for (fields, want) in [
+        (format!(r#", "medium": "CPU"{tokens}"#), "host stored 1"),
+        (
+            format!(r#", "medium": "HOST"{tokens}, "parent_block_hash": 7"#),
+            "host stored 1 child",
+        ),
+        (
+            format!(r#", "medium": "HOST_PINNED"{tokens}, "locality": "LOCAL""#),
+            "host stored 1",
+        ),
+        // No tokens: the block is named by its hash alone.
+        (
+            r#", "medium": "CPU", "token_ids": []"#.to_string(),
+            "host stored 1",
+        ),
+        (r#", "medium": "CPU""#.to_string(), "host stored 1"),
+        (
+            format!(r#", "medium": "CPU_PINNED"{tokens}"#),
+            "host stored 1",
+        ),
+        // A store's or a pool's objects: a secondary tier's, and one off the rank's node.
+        (
+            format!(r#", "medium": "CPU"{tokens}, "ownership": "umbp""#),
+            "drop storage",
+        ),
+        (
+            format!(r#", "medium": "CPU"{tokens}, "locality": "REMOTE""#),
+            "drop storage",
+        ),
+        // A tier's name is matched as written: vLLM's Mooncake Store connector's `cpu`
+        // is not the host tier.
+        (format!(r#", "medium": "cpu"{tokens}"#), "drop tier"),
+        // As on the device tier.
+        (
+            format!(r#", "medium": "CPU"{tokens}, "group_idx": 1"#),
+            "drop group",
+        ),
+        (
+            format!(r#", "medium": "CPU"{tokens}, "lora_name": "adapter""#),
+            "drop namespace",
+        ),
+        (
+            r#", "medium": "CPU", "token_ids": [1, 2, 3]"#.to_string(),
+            "drop decode",
+        ),
+    ] {
+        let batch = decode_json(&stored(&fields), 4).unwrap();
+        assert_eq!(render(&batch), format!("rank 0: {want}"), "{fields}");
+        assert!(batch.events.is_empty(), "{fields}");
+    }
+    let other_size = decode_json(&stored(&format!(r#", "medium": "CPU"{tokens}"#)), 8);
+    assert_eq!(render(&other_size.unwrap()), "rank 0: drop blocksize");
+    let named = decode_json(&stored(r#", "medium": "CPU", "token_ids": []"#), 4).unwrap();
+    let block = StoredBlock {
+        hash: EngineHash(1),
+        tokens: Arc::from([]),
+    };
+    let named_by_hash = KvEvent::Stored {
+        parent: None,
+        blocks: vec![block],
+    };
+    assert_eq!(named.host, vec![named_by_hash]);
+    // The tier's removal and its clear, then a clear that names no tier: of every tier,
+    // it is among the host tier's events where it came. The device tier's own is not.
+    let batch = r#"[1.0, [{"type": "BlockRemoved", "block_hashes": [1], "medium": "CPU", "locality": "LOCAL"},
+        {"type": "AllBlocksCleared", "medium": "CPU"}, {"type": "AllBlocksCleared"},
+        {"type": "BlockStored", "block_hashes": [2], "block_size": 4, "medium": "CPU"},
+        {"type": "AllBlocksCleared", "medium": "GPU"}]]"#;
+    let batch = decode_json(batch, 4).unwrap();
+    assert_eq!(
+        render(&batch),
+        "rank -: cleared; cleared; host removed 1; host cleared; host cleared; host stored 1"
+    );
 }
 
 #[test]

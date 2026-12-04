@@ -43,8 +43,13 @@ pub trait ChainWatch: Send + Sync {
 pub enum DropReason {
     /// Not an event of a documented type and shape.
     Decode,
-    /// Another tier than the device's (`GPU`), the only one followed.
+    /// Another tier than the rank's own: its device's (`GPU`), the part of it the rank
+    /// shares, and its host memory. Also a host tier's event the partition has no lane for.
     Tier,
+    /// An object of a store or a pool the rank reads, not of its own host memory: a host
+    /// tier's event with an `ownership`, or a `locality` of `REMOTE`. What a store holds
+    /// is asked of the store.
+    Storage,
     /// Another KV cache group than the full-attention one followed: group 0, or the one a
     /// hybrid model's stores name.
     Group,

@@ -110,6 +110,10 @@ pub struct RouterConfig {
     /// one on its device; 0, the default, ignores share groups.
     #[serde(default)]
     pub kv_share_weight: f64,
+    /// What a token a worker restores from its own host memory counts for in routing,
+    /// against one on its device; 0, the default, ignores the workers' host tiers.
+    #[serde(default)]
+    pub kv_host_weight: f64,
     pub api_key: Option<String>,
     pub metrics: Option<MetricsConfig>,
     pub log_dir: Option<String>,
@@ -617,6 +621,7 @@ impl Default for RouterConfig {
             kv_storage_sources: Vec::new(),
             kv_storage_weight: 0.0,
             kv_share_weight: 0.0,
+            kv_host_weight: 0.0,
             api_key: None,
             metrics: None,
             log_dir: None,
@@ -755,10 +760,12 @@ impl RouterConfig {
         matches!(self.backend, BackendType::Atom) && self.atom_pd_concurrent
     }
 
-    /// What `kv_share_weight` and `kv_storage_weight` count the tiers below a worker's
-    /// device cache for, as each cache-aware and agentic policy takes them in its config.
+    /// What `kv_host_weight`, `kv_share_weight` and `kv_storage_weight` count the tiers
+    /// below a worker's device cache for, as each cache-aware and agentic policy takes
+    /// them in its config.
     pub fn kv_tier_weights(&self) -> TierWeights {
         TierWeights {
+            host: self.kv_host_weight,
             shared: self.kv_share_weight,
             stored: self.kv_storage_weight,
         }
