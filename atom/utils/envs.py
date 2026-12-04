@@ -47,13 +47,6 @@ def _positive_float_env(name: str, default: str) -> float:
     return float(default)
 
 
-def _choice_env(name: str, default: str, choices: tuple[str, ...]) -> str:
-    value = os.getenv(name, default).strip().lower()
-    if value not in choices:
-        raise ValueError(f"{name}={value!r}: expected one of {', '.join(choices)}")
-    return value
-
-
 def _flag_env(name: str, default: str = "0") -> bool:
     # Stripped, and empty reads as off: `VAR=` is how a shell script clears a
     # flag inline, and a bare membership test reads the empty string as ON --
@@ -1333,11 +1326,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MiniMax-M3.1 as a TP1 P/D prefill producer on gfx950: decoder layers on fused
     # kernels, same bits (atom/model_ops/minimax_m3/tp1_prefill.py). 0: generic.
     "ATOM_M3_TP1_PREFILL": lambda: _flag_env("ATOM_M3_TP1_PREFILL", "1"),
-    # Which build of the TP1 path's fused norm / MXFP8 quant ops it runs: "triton"
-    # (atom/model_ops/minimax_m3/tp1_triton.py) or "aiter" (ROCm/aiter#9049's HIP ops).
-    "ATOM_M3_TP1_NORM_BACKEND": lambda: _choice_env(
-        "ATOM_M3_TP1_NORM_BACKEND", "triton", ("triton", "aiter")
-    ),
     # Gate/Up interleave mode for MoE weight preshuffle and kernel gate_mode.
     # "0" (default) = SEPARATED layout; "1" = INTERLEAVE layout. Always
     # INTERLEAVE on gfx1250: aiter's gfx1250 fused_moe takes no other layout.
