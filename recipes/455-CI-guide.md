@@ -217,6 +217,36 @@ docker pull "$NEW_IMAGE"
 
 能看到 `com.amd.ci455.*` 这几个 label，而且 commit 和 §2.4 记下的一致，才开测。
 
+再在 e15-07 上核对两个节点的开机、驱动加载、驱动模式和 GPU 电压。这一步只读，需要能从这台 ssh 到另一台。输出存进本场目录：
+
+```bash
+"$CI_DIR/tools/bootbatch.sh" $(hostname) <e15-06 的主机名> | tee "$CI_DIR/runs/$DATE/nodes.txt"
+```
+
+- 结果是 FAIL 也照常测，但要把两台的驱动模式和电压 offset 写进 Findings。两场之间电压或驱动模式变了，性能就不能直接比。
+- 如果是开机或驱动加载时间相差太远（FAIL 的前两项），先告诉 user，再测 Kimi-K3。K3 recipe（`455-k3-recipe.md` 的 Host preparation）记录过：开机批次不同的 tray，遇到跨 tray 流量时会一起宕机。
+- 阈值现在是占位值：开机相差 30 min、加载相差 5 min，可以用 `BOOT_SPREAD_S`、`LOAD_SPREAD_S` 改。
+
+### 2.6 调优表检查
+
+镜像推上去之后、开测之前，在任一节点上对比上一场和本场 aiter commit 之间各模型调优行的变化。不用 GPU，只读 CSV，不到 1 分钟。输出存进本场目录，随第一个模型的数据一起推上去（§3.5）：
+
+```bash
+cd "$CI_DIR/tools"
+[ -d /tmp/aiter-tables ] || git clone -q --filter=blob:none --no-checkout https://github.com/ROCm/aiter.git /tmp/aiter-tables
+git -C /tmp/aiter-tables fetch -q origin main
+PREV=$(ls -d ../runs/2*/ | grep -v "/$DATE/" | tail -1)      # 上一场的目录
+aiter_of() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["aiter"]["commit"])' "$1"; }
+python3 tuned_table_diff.py /tmp/aiter-tables "$(aiter_of "$PREV/image.json")" "$(aiter_of "../runs/$DATE/image.json")" \
+  | tee "../runs/$DATE/tuned_tables.txt"
+```
+
+- **`tuned_table_diff.py` 报了变化**：不一定有问题，main 一直在加调优行。它按 aiter 合并和查表的规则重建两边的表，按文件列出每个模型调优行的新增、删除和改动。有下面三种情况时要写进 Findings：
+  - **duplicate keys**：两个文件给了同一个形状。aiter 启动时会报错，留下 `us` 最小的那一行并改写源 CSV，所以一个模型的行可能被另一个模型的行顶掉。
+  - **某个模型的文件有 removed 或 changed**：这个模型本场性能回退时，这是第一条线索（§3.7）。
+  - **grouped-MoE picks 里有 from another file**：一个模型的 MoE 形状选中了别的文件的行。查表时空单元格是通配符，`us` 最小的胜出。
+- **只看一个模型**：加 `--model <正则>`，按文件名匹配，例如 `--model kimik3`、`--model dsv41`。
+
 ## 3. 跑测试
 
 ### 3.1 命令从哪来
@@ -370,7 +400,7 @@ CI 只负责记录。要查根因就另开任务，从 ATOM 的 `/debug-guide` �
    git status -sb | head -1                # 出现 [ahead N] 就是还没推上去
    ```
 
-- 每场第一个模型的这次提交会把本场的 `runs/<YYYYMMDD>/image.json`（§2.4）一起带上去。
+- 每场第一个模型的这次提交会把本场的 `runs/<YYYYMMDD>/image.json`（§2.4），以及 `nodes.txt`（§2.5）、`tuned_tables.txt`（§2.6）一起带上去。
 - 两个节点同时追加 CSV 不会冲突：`recipes/455-CI/.gitattributes` 给 `perf.csv`、`accuracy.csv` 设了 `merge=union`，rebase 时两边新加的行都保留。其他结果文件按模型分目录，互不影响。
 - 推不上去（例如网络问题）时本地 commit 还在，可以先接着测，下一个模型上传时会一起推。不要 force push。
 - commit message 不加 `Co-Authored-By` trailer，这是 ROCm/ATOM 维护者的要求。§5.6 的提交也一样。
@@ -435,7 +465,26 @@ awk -F, -v d=<YYYY-MM-DD> '$2 == d {print $4}' perf.csv accuracy.csv | sort -u
 
    找到了，说法就是 `open_pr`（PR 还开着）或 `merged_pr`（镜像构建之后已经合进 main），链接写这个 PR；要一起合入的一组 PR 都写上，空格隔开。
 
-2. **没人在修，就评估好不好修**：根因清楚、改动小、能在 455 机器上验证，就算好修。回退先看上一场和这一场之间 ATOM、aiter 的 commit（两场的 sha 在报告的 Environment 和 `perf.csv` 里），能定位到具体 commit 的通常好修。好修就自己修：
+2. **没人在修，就评估好不好修**：根因清楚、改动小、能在 455 机器上验证，就算好修。回退先看上一场和这一场之间 ATOM、aiter 的 commit（两场的 sha 在报告的 Environment 和 `perf.csv` 里），能定位到具体 commit 的通常好修。性能回退还要先做两项检查，看回退是不是出在 GEMM 上：
+   - 看 §2.6 的 `tuned_tables.txt`：这个模型的文件有没有 removed、changed，grouped-MoE 的 pick 有没有被别的文件拿走。
+   - 在一张空闲的卡上做 kernel 级对比，约 10 min：
+
+     ```bash
+     GPU=0 "$CI_DIR/tools/kernel_ab.sh" <上一场镜像> <本场镜像> <模型文件名的正则，例如 dsv41> "$RUN_DIR/$MODEL/kernel_ab"
+     ```
+
+     它做这些事：
+     - 从本场镜像的调优表里取出这个模型的 GEMM 形状，目前支持 a8w8 blockscale e8m0 和 BF16 两类；
+     - 两个镜像各在同一张卡上用生产算子跑一遍，再把上一场镜像跑一遍当噪声；
+     - 每类写一份 `summary_<类>.txt`：新/旧的几何平均、噪声范围、每种 N × K 的变化、变化最大的形状。
+
+     怎么读结果：
+     - 超出噪声的变慢，说明回退在 GEMM 上，就从变化最大的形状去找对应的调优行或 kernel 改动；
+     - 两类都没有变化，只说明这两类 GEMM 没变。`shapes` 会列出这个模型不在覆盖范围里的调优文件（其他 GEMM 类和 grouped MoE），先在 `tuned_tables.txt` 里看它们有没有变化；也都没变，再往 GEMM 以外找。
+
+     `summary_*.txt` 拷进 `runs/<YYYYMMDD>/<slug>/`。
+
+   好修就自己修：
    - 从对应仓库的 main 拉分支，改动尽量小，按那个仓库的规矩跑测试和 lint（ATOM 见 `/ci-pr-guide`，commit 不加 `Co-Authored-By`）。
    - 在 455 机器上验证：用本场镜像另起一个容器，装上这个修复，重跑出问题的那一项（跑挂的那个并发或 GSM8K、回退的那个指标），确认好了。不要把修复装进 CI 镜像，也不要推镜像。
    - 开 PR，描述里写清楚问题、根因和 455 上的验证结果。说法是 `our_pr`，链接写这个 PR，`note` 写验证结果。
@@ -594,9 +643,11 @@ recipes/
     ├── followups.csv      每个问题的说法：已有 PR、我们的 PR 或复现文档（§3.7）
     ├── pending_fixes.csv  已知还没合入、某个模型在等的 PR（§3.7）
     ├── .gitattributes     三个 CSV 设了 merge=union，两个节点同时提交不冲突（§3.5）
-    ├── tools/             生成图和结果的脚本、样例数据（§5.5）
+    ├── tools/             生成图和结果的脚本、样例数据（§5.5）；节点核对、调优表检查和回退定位的脚本（§2.5、§2.6、§3.7）
     └── runs/<YYYYMMDD>/   一场一个目录：本场的原始结果和图
         ├── image.json     本场镜像的信息（§2.4）
+        ├── nodes.txt      两个节点的开机、驱动和电压（§2.5）
+        ├── tuned_tables.txt   调优表检查（§2.6）
         ├── findings.md    本场的发现，放进 result 的 Findings（§5）
         ├── charts/        perf-<scenario>.png、accuracy-<scenario>.png
         └── <slug>/        本场每个模型一个目录
@@ -604,6 +655,7 @@ recipes/
             ├── gsm8k/         lm_eval 的 results_*.json
             ├── c4/  c64/      性能结果文件
             ├── error.log      只在失败时有
+            ├── kernel_ab/     summary_*.txt，只在 §3.7 查性能回退时有
             └── repro.md       复现文档，只在 §3.7 第 3 步时有
 ```
 
