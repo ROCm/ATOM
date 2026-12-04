@@ -682,7 +682,16 @@ class MuseSparkDecoderLayer(nn.Module):
 
             self._flydsl_gate = flydsl_muse_residual_gate_rmsnorm
 
-    def forward(self, positions: torch.Tensor, stream: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        positions: torch.Tensor,
+        stream: torch.Tensor,
+        attn_in: torch.Tensor | None = None,
+        next_norm: MuseRMSNorm | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
+        if attn_in is not None:
+            # Fused block boundary: the caller holds this layer's normalized input.
+            return self.forward_flydsl(positions, stream, attn_in, next_norm)
         attn_in = self.input_layernorm(stream).to(torch.bfloat16)
         attn_out = self.self_attn(positions, attn_in)
         # post_attn_norm is weightless and leaves the branch in its dtype.
@@ -729,6 +738,14 @@ class MuseSparkDecoderLayer(nn.Module):
             post_eps=post.eps,
             pre_eps=next_norm.eps,
         )
+
+    @staticmethod
+    def aux_hidden_state(output) -> torch.Tensor:
+        """The residual stream after this layer, which a DSpark draft taps.
+
+        The fused path returns it with the next layer's normalized input.
+        """
+        return output[0] if isinstance(output, tuple) else output
 
 
 @support_torch_compile
@@ -793,9 +810,9 @@ class MuseSparkTextModel(nn.Module):
                     if index + 1 < len(layers)
                     else None
                 )
-                stream, attn_in = layer.forward_flydsl(
-                    positions, stream, attn_in, next_norm
-                )
+                # Called as a module: a DSpark drafter taps the residual stream
+                # with forward hooks on the decoder layers.
+                stream, attn_in = layer(positions, stream, attn_in, next_norm)
         else:
             for layer in layers:
                 stream = layer(positions, stream)
