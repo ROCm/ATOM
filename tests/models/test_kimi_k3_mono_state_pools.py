@@ -25,7 +25,6 @@ catches it and the width runs production end to end, with no mono kernel
 launched at all.
 """
 
-from collections import namedtuple
 from types import SimpleNamespace
 
 import pytest
@@ -140,12 +139,14 @@ def test_a_step_takes_only_the_pool_its_build_was_made_for(monkeypatch, rec, bui
     caches.update({lid: _pools(rec=rec) for lid in range(4)})
     runner.ones = None
     monkeypatch.setattr(runner_mod, "state_slots", _past_the_checks)
-    key = namedtuple("Key", "state_len")(WINDOW)
-    build = SimpleNamespace(k1_keys={1: key}, k1_launchers={key: None})
+    runner.plan = SimpleNamespace(
+        state_len=WINDOW, k1_keys=lambda rows, qlen: {1: "k1"}
+    )
+    launchers = {"k1": None}
     plan = SimpleNamespace(layer_id=1, kda=None)
     if rec == built:
         with pytest.raises(_PastTheChecks):
-            runner._k1(build, plan, None, None, None, None)
+            runner._k1(launchers, (1, 1), plan, None, None, None, None)
     else:
         with pytest.raises(MonoUnsupported, match=f"{rec}, K1 is built for {built}$"):
-            runner._k1(build, plan, None, None, None, None)
+            runner._k1(launchers, (1, 1), plan, None, None, None, None)

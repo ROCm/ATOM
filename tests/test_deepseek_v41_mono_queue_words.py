@@ -20,7 +20,7 @@ require_gpu_stack("flydsl")
 
 from atom.models.deepseek_v41.mono.kernels import layer_post as k2
 from atom.models.deepseek_v41.mono.kernels import moe as k2b
-from atom.models.deepseek_v41.mono.runner import MOE_TAG0
+from atom.models.deepseek_v41.mono.kernels.peer_layout import MOE_TAG0
 
 
 def _post_key(rows, tp, bound):

@@ -3,106 +3,122 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """DeepSeek-V4.1 mono column gather (``kernels.col_gather``): a sharded step
 leaves each rank only its own columns, and one launch pushes them to every
-rank and lands every column in place. Here, with no launch, the plan:
+rank and lands every column in place. Here, without a GPU, the plan:
 every (rank, plane, row, column) pushed once, every (row, plane, column)
 landed once, each in its own CG pairs inside the peer buffer's CG region,
-and the runner's choice of gathers."""
+and the plan's choice of gathers (``StepPlan.col_gathers``)."""
 
+import sys
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
-from conftest import require_gpu_stack
+from aiter_stub import _drop, atom_without_aiter
 
-# The kernels' modules read Triton constants at import (`mx.AMAX_FLOOR`) and
-# bind AITER kernels, which only import where the GPU stack does.
-require_gpu_stack("flydsl")
-
-from atom.models.deepseek_v41.mono import runner
-from atom.models.deepseek_v41.mono.kernels import col_gather, peer_layout
+pytest.importorskip("flydsl")
 
 
 @pytest.fixture(scope="module")
 def M():
-    return SimpleNamespace(cg=col_gather, layout=peer_layout, runner=runner)
+    before = set(sys.modules)
+    with atom_without_aiter() as load:
+        cg = load("atom.models.deepseek_v41.mono.kernels.col_gather")
+        layout = load("atom.models.deepseek_v41.mono.kernels.peer_layout")
+        build_plan = load("atom.models.deepseek_v41.mono.build_plan")
+        yield SimpleNamespace(cg=cg, layout=layout, build_plan=build_plan)
+    for name in set(sys.modules) - before:
+        if name.startswith("atom.models.deepseek_v41.mono"):
+            _drop(name)
 
 
-def _settle_past_a_wave(cg, state, taps, tp) -> bool:
-    """A settle whose (row, quad) pushes span more than one wave (refused)."""
-    lanes = cg.THREADS // cg.WAVES
-    return state == cg.State.SETTLE and lanes % ((cg.HC + taps) * tp) != 0
+TAP_LAYERS = (1, 21, 41)
 
 
 def builds(cg):
     for state in cg.State:
-        for taps in range(cg.MAX_TAPS + 1):
-            if state == cg.State.NONE and taps == 0:
-                continue
-            for tp in (2, 4, 8):
-                if _settle_past_a_wave(cg, state, taps, tp):
-                    continue
-                for rows in (1, 6, 11, 48):
-                    yield cg.ColGatherBuild(rows=rows, taps=taps, state=state, tp=tp)
+        taps = len(TAP_LAYERS) if state == cg.State.NONE else 0
+        for tp in (2, 4, 8):
+            for rows in (1, 6, 11, 48):
+                yield cg.ColGatherBuild(rows=rows, state=state, tp=tp, taps=taps)
 
 
-def test_a_settle_past_one_wave_is_refused(M):
-    """SETTLE lands into the residual its pushes read: only where a (row,
-    quad)'s pushes are one wave's lanes, every one reads before a land."""
+def test_the_taps_are_only_landed_alone(M):
+    """The taps come from TAPG (their layers pushed them), with no residual
+    plane; a residual gather carries no tap."""
     cg = M.cg
-    refused = [
-        (taps, tp)
-        for taps in range(cg.MAX_TAPS + 1)
-        for tp in (2, 4, 8)
-        if _settle_past_a_wave(cg, cg.State.SETTLE, taps, tp)
-    ]
-    assert refused and (0, 8) not in refused  # the runner's settle builds
-    for taps, tp in refused:
-        with pytest.raises(AssertionError, match="past one wave"):
-            cg.ColGatherBuild(rows=6, taps=taps, state=cg.State.SETTLE, tp=tp)
+    with pytest.raises(AssertionError, match="landed from TAPG"):
+        cg.ColGatherBuild(rows=6, state=cg.State.COLLAPSE, taps=3)
+    with pytest.raises(AssertionError, match="landed from TAPG"):
+        cg.ColGatherBuild(rows=6, state=cg.State.NONE)
+    taps = cg.ColGatherBuild(rows=6, state=cg.State.NONE, taps=3)
+    assert taps.pushes == 0 and taps.lands == 6 * cg.HIDDEN // 8 * 3
+
+
+def test_tap_lands_read_distinct_tapg_pairs_inside_the_region(M):
+    cg, layout = M.cg, M.layout
+    for p in builds(cg):
+        if p.state != cg.State.NONE:
+            continue
+        t, pl, col = cg.land_task(np.arange(p.lands), p)
+        at = np.sort(layout.tapg_pair(pl, p.rows, t, col))
+        assert (np.diff(at) >= 4).all()
+        _, nbytes = layout.peer_layout(p.peer)["tapg"]
+        assert at[-1] + 3 < nbytes // 8
+
+
+def tuple_keys(columns, extents):
+    """Tuples of ``columns`` (int arrays), each inside [0, its extent), as one
+    mixed-radix key each: distinct tuples, distinct keys; every tuple of the
+    extents' product, keys ``arange(prod(extents))``."""
+    key = np.zeros_like(columns[0])
+    for c, n in zip(columns, extents):
+        assert ((0 <= c) & (c < n)).all(), n
+        key = key * n + c
+    return key
 
 
 def test_every_column_is_pushed_to_every_rank_once(M):
     cg = M.cg
     hidden = cg.HIDDEN
     for p in builds(cg):
+        if p.state == cg.State.NONE:
+            # the taps' layers pushed them: the gather lands only
+            assert p.pushes == 0
+            continue
+        g = np.arange(p.pushes)
         for rank in range(p.tp):
-            seen = {cg.push_task(g, p, rank) for g in range(p.pushes)}
-            assert len(seen) == p.pushes
+            dst, pl, t, col = cg.push_task(g, p, rank)
             width = hidden // p.tp
-            assert {col for *_, col in seen} == set(
-                range(rank * width, (rank + 1) * width, 8)
-            )
-            assert {(d, pl, t) for d, pl, t, _ in seen} == {
-                (d, pl, t)
-                for d in range(p.tp)
-                for pl in range(p.planes)
-                for t in range(p.rows)
-            }
+            own = np.arange(rank * width, (rank + 1) * width, 8)
+            assert np.array_equal(np.unique(col), own)
+            extents = (p.tp, p.planes, p.rows)
+            key = tuple_keys((dst, pl, t), extents)
+            assert np.array_equal(np.unique(key), np.arange(np.prod(extents)))
+            whole = tuple_keys((key, col), (np.prod(extents), hidden))
+            assert np.unique(whole).size == p.pushes
 
 
 def test_every_column_lands_once(M):
     cg = M.cg
     for p in builds(cg):
-        seen = {cg.land_task(g, p) for g in range(p.lands)}
-        assert seen == {
-            (t, pl, col)
-            for t in range(p.rows)
-            for pl in range(p.planes)
-            for col in range(0, cg.HIDDEN, 8)
-        }
+        t, pl, col = cg.land_task(np.arange(p.lands), p)
+        assert (col % 8 == 0).all()
+        extents = (p.rows, p.planes + p.taps, cg.HIDDEN // 8)
+        key = tuple_keys((t, pl, col // 8), extents)
+        assert np.array_equal(np.unique(key), np.arange(np.prod(extents)))
 
 
 def test_cg_pairs_are_distinct_and_inside_the_region(M):
     cg, layout = M.cg, M.layout
     for p in builds(cg):
-        # a land reads pairs at and at + 2, of 2 pairs each: 4 pairs a quad
-        pairs = set()
-        for t, pl, col in (cg.land_task(g, p) for g in range(p.lands)):
-            at = cg.cg_pair(t, pl, col)
-            quad = set(range(at, at + 4))
-            assert not pairs & quad
-            pairs |= quad
-        _, nbytes = layout.peer_layout(p.rows, layout.Dims(p.tp))["cg"]
-        assert max(pairs) < nbytes // 8
+        if p.state == cg.State.NONE:
+            continue
+        # a land reads pairs at and at + 2, of 2 pairs each: 4 pairs a quad,
+        # [at, at + 4): disjoint when sorted starts lie 4 or more apart
+        at = np.sort(cg.cg_pair(*cg.land_task(np.arange(p.lands), p)))
+        assert (np.diff(at) >= 4).all()
+        _, nbytes = layout.peer_layout(p.peer)["cg"]
+        assert at[-1] + 3 < nbytes // 8
 
 
 def test_enough_threads_for_one_round_of_each(M):
@@ -114,25 +130,27 @@ def test_enough_threads_for_one_round_of_each(M):
 
 
 @pytest.mark.parametrize(
-    ("shards", "engram", "expect"),
+    ("shards", "engram", "taps", "expect"),
     [
-        (False, True, set()),
-        (True, False, {"COLLAPSE"}),
-        (True, True, {"COLLAPSE", "SETTLE"}),
+        (False, True, TAP_LAYERS, set()),
+        (True, False, (), {"COLLAPSE"}),
+        (True, False, TAP_LAYERS, {"COLLAPSE", "NONE"}),
+        (True, True, TAP_LAYERS, {"COLLAPSE", "SETTLE", "NONE"}),
     ],
 )
-def test_runner_builds_the_gathers_a_sharded_step_reads(M, shards, engram, expect):
-    R, cg = M.runner, M.cg
-    runner = R.V41MonoDecodeRunner.__new__(R.V41MonoDecodeRunner)
-    runner.tp = 4
-    runner.aux = SimpleNamespace(buffers=(object(), object(), object()))
-    runner.model = SimpleNamespace(
-        layers=[SimpleNamespace(engram=object() if engram else None)]
+def test_the_plan_keys_the_gathers_a_sharded_step_reads(
+    M, shards, engram, taps, expect
+):
+    cg = M.cg
+    plan = SimpleNamespace(
+        tp=4,
+        aux_layer_ids=taps,
+        layers=(SimpleNamespace(engram=engram),),
+        shard=lambda s: shards,
     )
-    runner._shard = lambda s: shards
-    got = runner._gathers(6)
+    plan.pushes_taps = lambda s: M.build_plan.StepPlan.pushes_taps(plan, s)
+    got = M.build_plan.StepPlan.col_gathers(plan, 6)
     assert {state.name for state in got} == expect
-    if shards:
-        assert got[cg.State.COLLAPSE].taps == 3
-        if engram:
-            assert got[cg.State.SETTLE].taps == 0
+    # the residual's gathers carry no tap: the tap layers pushed them
+    for state in got:
+        assert got[state].taps == (len(taps) if state == cg.State.NONE else 0)

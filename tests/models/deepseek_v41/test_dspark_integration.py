@@ -26,6 +26,7 @@ from tests.attentions.deepseek_v41.helpers import metadata_buffers, stage_query_
 
 def test_v41_draft_uses_shared_block_capture():
     proposer = DSparkProposer.__new__(DSparkProposer)
+    proposer._fused_meta = False  # the generic block metadata path
     proposer.model = DeepseekV41DSpark.__new__(DeepseekV41DSpark)
     nn.Module.__init__(proposer.model)
     (block,) = proposer._declare_draft_graphs()
@@ -205,6 +206,7 @@ def capture_fixture(monkeypatch):
     nn.Module.__init__(draft)
     draft.config = SimpleNamespace(engram_layer_ids=())
     proposer = DSparkProposer.__new__(DSparkProposer)
+    proposer._fused_meta = False  # the generic block metadata path
     proposer.model = draft
     proposer.speculative_config = SimpleNamespace(
         draft_model_hf_config=SimpleNamespace(dspark_target_layer_ids=(0,)),

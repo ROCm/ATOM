@@ -435,6 +435,9 @@ def test_fused_layer_op_forwards_width_and_stride_to_the_kernel_not_its_defaults
             pass
 
     monkeypatch.setattr(tp4_op, "Glm5TP4MonoKernel", _FakeKernel)
+    # The build gate compiles the kernel's launcher, which the fake has none
+    # of; what is asked here is only what the op hands the kernel.
+    monkeypatch.setattr(runner_mod, "_gate", lambda op: None)
     monkeypatch.setattr(runner_mod, "get_tensor_model_parallel_rank", lambda: 2)
     monkeypatch.setattr(runner_mod, "get_tensor_model_parallel_world_size", lambda: 4)
     monkeypatch.setattr(

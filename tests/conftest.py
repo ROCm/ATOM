@@ -425,43 +425,46 @@ def _is_kernel_module(name: str) -> bool:
 
 
 def _is_stand_in(module) -> bool:
-    """No file and no package directory behind it: built by a test in place
-    of the real module (`aiter_stub`'s fakes, a hand-made `ModuleType`, a
-    `MagicMock` put in `sys.modules`).
-
-    Two real kinds look file-less by their spec alone: a module an alias
-    loader re-exports under an old path (aiter's `ops.triton` names; the
-    alias spec has no origin, the module keeps its `__file__`), and a
-    submodule a native extension builds itself (flydsl's MLIR bindings,
-    no `__spec__` at all). The type is read, not `isinstance`: a
-    `MagicMock(spec=ModuleType)` passes `isinstance` and has no `__name__`."""
+    """Built by a test in place of the real module (`aiter_stub`'s fakes, a
+    hand-made `ModuleType`, a `MagicMock` put in `sys.modules`): not
+    installed code (``_is_installed``), nor a submodule an installed
+    extension module made. The type is read, not ``isinstance``: a
+    ``MagicMock(spec=ModuleType)`` passes ``isinstance`` and has no
+    ``__name__``."""
     if not issubclass(type(module), types.ModuleType):
         return True
-    file = vars(module).get("__file__")
-    if isinstance(file, str) and os.path.isfile(file):
-        return False
+    return not (_is_installed(module) or _is_extension_submodule(module))
+
+
+def _is_installed(module) -> bool:
+    """Whether the module's code came from a file or a package directory on
+    disk: its ``__file__`` (which a module served under a second name keeps,
+    aiter's moved-path aliases, when its spec there names no origin), its
+    spec's origin, or a package path."""
     spec = vars(module).get("__spec__")
-    if spec is None:
-        return not _built_by_its_native_parent(module)
-    if spec.origin is not None and os.path.exists(spec.origin):
-        return False
-    return not any(os.path.isdir(p) for p in spec.submodule_search_locations or ())
+    files = (vars(module).get("__file__"), getattr(spec, "origin", None))
+    if any(isinstance(f, str) and os.path.isfile(f) for f in files):
+        return True
+    paths = getattr(spec, "submodule_search_locations", None) or ()
+    return any(os.path.isdir(p) for p in paths)
 
 
-def _built_by_its_native_parent(module) -> bool:
-    """A submodule a native extension made: each parent up to a real
-    extension module holds it under its own name (the extension's bindings
-    nest, e.g. `triton._C.libtriton.amd.passes.ttgpuir`)."""
-    parent_name, _, leaf = module.__name__.rpartition(".")
+def _is_extension_submodule(module) -> bool:
+    """Whether an installed extension module made ``module`` (nanobind /
+    pybind's ``def_submodule``: FlyDSL's ``_mlir.ir``, no spec, no file): the
+    module is its parent's attribute of its name, and the parent is loaded
+    from a shared object or is itself such a submodule (the bindings nest:
+    Triton's ``_C.libtriton.amd.passes.ttgpuir``)."""
+    parent_name, _, child = module.__name__.rpartition(".")
     parent = sys.modules.get(parent_name)
-    if parent is None or getattr(parent, leaf, None) is not module:
+    if parent is None or vars(parent).get(child) is not module:
         return False
-    parent_file = vars(parent).get("__file__")
-    if isinstance(parent_file, str):
-        return parent_file.endswith(
-            tuple(importlib.machinery.EXTENSION_SUFFIXES)
-        ) and not _is_stand_in(parent)
-    return vars(parent).get("__spec__") is None and _built_by_its_native_parent(parent)
+    spec = vars(parent).get("__spec__")
+    if spec is None:
+        return _is_extension_submodule(parent)
+    return isinstance(
+        spec.loader, importlib.machinery.ExtensionFileLoader
+    ) and _is_installed(parent)
 
 
 def _from_stand_in(value) -> bool:
