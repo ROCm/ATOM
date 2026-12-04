@@ -54,6 +54,7 @@ def _ref_rms_norm(x, weight, eps):
 
 @pytest.fixture
 def fake_ck(monkeypatch):
+    """A stand-in for AITER's CK ``rms_norm``; the tests' CPU tensors count as GPU tensors."""
     calls = []
 
     def rms_norm(x, weight, eps):
@@ -63,8 +64,18 @@ def fake_ck(monkeypatch):
     module = types.ModuleType("aiter.ops.rmsnorm")
     module.rms_norm = rms_norm
     monkeypatch.setitem(sys.modules, "aiter.ops.rmsnorm", module)
+    monkeypatch.setattr(routes, "_is_cuda", lambda x: True)
     yield calls
     routes.unpatch_rmsnorm_class(_Norm)
+
+
+def test_rmsnorm_class_route_keeps_cpu_tensors(fake_ck, monkeypatch):
+    monkeypatch.setattr(routes, "_is_cuda", lambda x: x.is_cuda)
+    routes.patch_rmsnorm_class(_Norm, widths=[16])
+    norm = _Norm(16).bfloat16()
+    x = torch.randn(2, 16, dtype=torch.bfloat16)
+    assert torch.equal(norm(x), _Norm.forward._lumen_previous(norm, x))
+    assert fake_ck == []
 
 
 def test_rmsnorm_class_route_filters_widths_and_dtypes(fake_ck):

@@ -241,3 +241,45 @@ def test_masks_all_true_is_cached_per_action_length():
     assert plugin._masks_all_true(cond, 2)
     assert plugin._masks_all_true(cond, 4) is cond["_masks_all_true"]
     assert cond["_masks_all_true_2"] is True
+
+
+def test_ref_logprob_cache_keeps_the_terms(monkeypatch):
+    calls = []
+
+    class ActionGRPOMixin:
+        def action_chain_logprobs(self, *args, use_ref=False, return_terms=False):
+            calls.append((use_ref, return_terms))
+            logp = torch.tensor([float(len(calls))])
+            return (logp, {"mean": logp}) if return_terms else logp
+
+    class SimWAMGRPOTrainer:
+        def _policy_loss(self, model, rollout):
+            # SimWAM's KL term: the only use_ref call, with the terms
+            return model.action_chain_logprobs(use_ref=True, return_terms=True)
+
+    for name in ("simwam", "simwam.models", "simwam.models.wan22"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    grpo = types.ModuleType("simwam.models.wan22.simwam_grpo")
+    grpo.ActionGRPOMixin = ActionGRPOMixin
+    trainer_mod = types.ModuleType("simwam.trainer_grpo")
+    trainer_mod.SimWAMGRPOTrainer = SimWAMGRPOTrainer
+    monkeypatch.setitem(sys.modules, grpo.__name__, grpo)
+    monkeypatch.setitem(sys.modules, trainer_mod.__name__, trainer_mod)
+    plugin.install_ref_logprob_cache()
+
+    model, trainer, rollout = ActionGRPOMixin(), SimWAMGRPOTrainer(), {}
+    first = trainer._policy_loss(model, rollout)
+    second = trainer._policy_loss(model, rollout)
+    assert first is second and isinstance(first, tuple)
+    assert calls == [(True, True)]
+
+    # a call without the terms gets the cached log-probs, or computes them without caching
+    def no_terms(self, model, rollout):
+        return model.action_chain_logprobs(use_ref=True)
+
+    monkeypatch.setattr(SimWAMGRPOTrainer, "_policy_loss", no_terms)
+    plugin.install_ref_logprob_cache()
+    assert trainer._policy_loss(model, rollout) is first[0]
+    fresh = {}
+    assert torch.is_tensor(trainer._policy_loss(model, fresh))
+    assert "_ref_logprobs" not in fresh
