@@ -258,6 +258,9 @@ class AttentionMetaData_DSV4(AttentionMetaData):
     step's (`stage_ubatch_prefill`)."""
 
     # ----- CPU mirrors (avoid GPU→CPU `.item()` / `.tolist()` syncs) -----
+    local_decode_tokens: int | None = None
+    """A decode peer's local attention width when its group's prefill token
+    bucket is wider than the decode index storage."""
     state_slot_out_cpu: Any | None = None
     """[bs] np.int32 — per-seq state cache slot id (host copy)."""
     n_committed_csa_per_seq_cpu: Any | None = None
@@ -588,6 +591,18 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
     # gather / reduce-scatter is scheduled while the other ubatch computes
     # instead of waiting for the compute queue to drain.
     tbo_comm_stream_priority = -1
+
+    @property
+    def supports_token_graph(self) -> bool:
+        # The mixed-capable model breaks its recording at the whole attention.
+        # Each replay runs that region against its own live segment metadata.
+        config = self.model_runner.config
+        mode = config.compilation_config.cudagraph_mode
+        return (
+            config.enable_mixed_prefill_decode
+            and mode is not None
+            and mode.uses_tr_hybrid()
+        )
 
     # The prefill builder also publishes compressor/indexer metadata. Its
     # bank needs input, state, indexer and plan groups, but never
@@ -2763,6 +2778,25 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             raise
         else:
             owner.finish()
+
+    def prepare_decode(
+        self, batch, running_bs, running_tokens, max_seqlen_q, decode_ubatch_slices=None
+    ):
+        # A DP peer's prefill graph can exceed max_bs * (1 + max_spec_steps).
+        # Only the model needs that width. Keep decode plans and cache indices
+        # within their request-sized pool and rejoin the bucket after attention.
+        rows = running_tokens
+        if rows > self.max_decode_tokens and self.supports_token_graph:
+            rows = batch.total_tokens_num_decode
+        metadata, positions = super().prepare_decode(
+            batch, running_bs, rows, max_seqlen_q, decode_ubatch_slices
+        )
+        if rows < running_tokens:
+            metadata.local_decode_tokens = rows
+            # The model sees the padded bank. The drafter sees the positions
+            # returned here, which only cover tokens with a local KV mapping.
+            self.model_runner.forward_vars["positions"].gpu[rows:running_tokens].zero_()
+        return metadata, positions
 
     def prepare_mixed(self, batch, running_bs, running_tokens, ubatch_slices=None):
         """Build each segment once with independent metadata publication."""

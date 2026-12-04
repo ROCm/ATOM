@@ -2064,6 +2064,14 @@ class ModelRunner:
             if dp_size > 1 and hasattr(self, "drafter"):
                 _dp_cap = envs.ATOM_TOKEN_GRAPH_DP_MAX_TOKENS
                 all_shapes = [s for s in all_shapes if s <= _dp_cap]
+            if (
+                self.config.enable_mixed_prefill_decode
+                and self.attn_metadata_builder.supports_token_graph
+                and not self.config.disagg_is_decode
+            ):
+                # Prefill buckets include long prompts even under DP+spec.
+                # Widths in both sets are recorded once per phase.
+                all_shapes = sorted(all_shapes + self._prefill_token_graph_sizes())
             captured = []
             acc = 0
             for running_tokens in all_shapes:
@@ -3435,7 +3443,9 @@ class ModelRunner:
                 self._pp_index_topk,
             )
 
-    def _padded_inputs(self, forward_mode: ForwardMode):
+    def _padded_inputs(
+        self, forward_mode: ForwardMode, positions: torch.Tensor | None = None
+    ):
         """The step's ids and positions at the height it runs, whatever its
         phase: metadata and collectives already use `running_tokens`, so the
         model's activations take that height too, with legal ids/positions
@@ -3443,11 +3453,15 @@ class ModelRunner:
         scheduled = forward_mode.scheduled_tokens
         running = forward_mode.running_tokens
         ids = self.forward_vars["input_ids"].gpu[:running]
-        positions = (
-            self._mrope_positions_view(running)
-            if self.use_mrope
-            else self.forward_vars["positions"].gpu[:running]
-        )
+        if positions is None:
+            positions = (
+                self._mrope_positions_view(running)
+                if self.use_mrope
+                else self.forward_vars["positions"].gpu[:running]
+            )
+        elif positions.shape[-1] != running:
+            assert positions.shape[-1] == scheduled
+            positions = torch.nn.functional.pad(positions, (0, running - scheduled))
         assert ids.shape[0] == running and positions.shape[-1] == running
         if running > scheduled:
             # The builders publish `positions` (and the MRoPE plane) out to
@@ -3536,7 +3550,12 @@ class ModelRunner:
             # still replay a token graph (`ForwardMode.token_graph`).
             with record_function(label):
                 if forward_mode.running_tokens > forward_mode.scheduled_tokens:
-                    input_ids, positions = self._padded_inputs(forward_mode)
+                    # Keep the mixed step's combined positions in the context
+                    # for the drafter. Pad only the model's graph input.
+                    input_ids, positions = self._padded_inputs(
+                        forward_mode,
+                        positions if batch is not None and batch.is_mixed else None,
+                    )
                 # The multimodal runtime owns request leases and span scatter.
                 # Only the first PP stage embeds tokens; later stages receive
                 # hidden states.
@@ -4670,7 +4689,7 @@ class ModelRunner:
             per_token *= float(dp_size) ** 0.6
         return per_token
 
-    def _skip_token_bucket(self, running_tokens: int) -> bool:
+    def _skip_token_bucket(self, running_tokens: int, *, prefill: bool = False) -> bool:
         """Whether to skip recording a token bucket of ``running_tokens`` rows.
 
         Two guards, both DP-safe (the decision must be identical on every rank,
@@ -4688,7 +4707,7 @@ class ModelRunner:
            PCP groups so all ranks skip the same set.
         """
         dp_size = self.config.parallel_config.data_parallel_size
-        if dp_size > 1 and hasattr(self, "drafter"):
+        if not prefill and dp_size > 1 and hasattr(self, "drafter"):
             dp_cap = envs.ATOM_TOKEN_GRAPH_DP_MAX_TOKENS
             if running_tokens > dp_cap:
                 if self.rank == 0:
@@ -5103,18 +5122,25 @@ class ModelRunner:
         # graphs' pool; nothing holds them now.
         torch.cuda.empty_cache()
 
+    def _prefill_token_graph_sizes(self) -> list[int]:
+        limit = self.warmup_max_tokens()
+        return sorted(
+            {n for n in envs.ATOM_TOKEN_GRAPH_SIZES if 0 < n <= limit}, reverse=True
+        )
+
     def _record_tr_graphs(self) -> None:
         """Record the model's token graphs (`atom/utils/region_graph.py`) at
         each prefill bucket of `ATOM_TOKEN_GRAPH_SIZES`, on the builder's
         synthetic prompt: one warmup forward, then one recording forward."""
         builder = self.attn_metadata_builder
-        limit = self.warmup_max_tokens()
         # Largest first: each module's buckets share one pool and one input
         # buffer, which the first recording sizes (`TokenGraph`).
-        sizes = sorted(
-            {n for n in envs.ATOM_TOKEN_GRAPH_SIZES if 0 < n <= limit}, reverse=True
-        )
+        sizes = self._prefill_token_graph_sizes()
         for running_tokens in sizes:
+            if self.config.enable_mixed_prefill_decode and self._skip_token_bucket(
+                sp_local_len(running_tokens), prefill=True
+            ):
+                continue
             # Every rank records this bucket at once and replays it only
             # together, a decoding rank included (`ForwardMode.
             # _pad_to_token_graph`), so the recording's collectives -- the

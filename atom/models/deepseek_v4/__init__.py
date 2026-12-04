@@ -142,7 +142,7 @@ from atom.utils.forward_context import (
     graph_may_fork,
     pass_scheduled_tokens_gpu,
 )
-from atom.utils.region_graph import token_graph
+from atom.utils.region_graph import eager_region, token_graph
 from atom.utils.tbo.ubatching import tbo_active, tbo_on_comm
 
 logger = logging.getLogger(__name__)
@@ -197,10 +197,8 @@ def v4_attention_with_output(
     positions: torch.Tensor,
     layer_name: str,
 ) -> torch.Tensor:
-    # WIDE split (legacy / FULL cudagraph path): the whole attention (pre + core
-    # + post) is a single eager splitting op. Used when NOT doing TR_HYBRID
-    # cudagraph — the manual whole-forward FULL capture graphs everything at once
-    # so there are no inter-piece tensors to stabilise. Unchanged from baseline.
+    # The wide op covers the whole attention. A mixed-capable token graph
+    # re-enters it on each replay to bind the current segment metadata.
     atom_config = get_current_atom_config()
     self = atom_config.compilation_config.static_forward_context[layer_name]
     return self.forward_impl(x, positions)
@@ -1932,7 +1930,8 @@ class DeepseekV4Attention(nn.Module):
         )
         self.layer_name = prefix
         atom_config = get_current_atom_config()
-        if atom_config.enable_mixed_prefill_decode:
+        self.mixed_batching_enabled = atom_config.enable_mixed_prefill_decode
+        if self.mixed_batching_enabled:
             self.forward_impl_default = self.forward_impl
             self.forward_impl = self._forward_impl_mixed
         atom_config.compilation_config.static_forward_context[self.layer_name] = self
@@ -2141,7 +2140,11 @@ class DeepseekV4Attention(nn.Module):
         positions: torch.Tensor,
     ) -> torch.Tensor:
         cg_mode = get_current_atom_config().compilation_config.cudagraph_mode
-        if cg_mode is not None and cg_mode.uses_tr_hybrid():
+        if (
+            cg_mode is not None
+            and cg_mode.uses_tr_hybrid()
+            and not self.mixed_batching_enabled
+        ):
             return self._forward_tr_hybrid_attention(x, positions)
         return torch.ops.aiter.v4_attention_with_output(x, positions, self.layer_name)
 
@@ -2152,11 +2155,7 @@ class DeepseekV4Attention(nn.Module):
     ) -> torch.Tensor:
         """TR_HYBRID order: compressor launch -> pre/proj+norm -> paged core
         (which joins the compressors) -> post, each a piece of its own."""
-        # No mixed form: a mixed batch runs only on the FULL path
-        # (`forward_impl`), and `Config._validate_mixed_prefill_decode` refuses
-        # TR_HYBRID with mixed at launch. Not checked here: this order is
-        # traced, and Dynamo would fold an `is_mixed` read against the warmup
-        # batch, so the check could never fire.
+        # This narrow recording is used by deployments with homogeneous batches.
         torch.ops.aiter.v4_attn_compress_launch(x, self.layer_name)
 
         (
@@ -2382,18 +2381,33 @@ class DeepseekV4Attention(nn.Module):
         o = self._sparse_attention(qkn, positions, x=x, qr=qr, qr_scale=qr_scale)
         return self._attn_post(o, positions)
 
+    @eager_region()
     def _forward_impl_mixed(self, x: torch.Tensor, positions: torch.Tensor):
+        # The compiler sees one opaque attention op. Token graphs break here,
+        # so every replay reads the current step's segment metadata and runs
+        # its compressors and indexers on the cache/state slots for this step.
         fc = get_forward_context()
         if fc.context.is_dummy_run or os.environ.get("ATOM_V4_BYPASS_ATTN") == "1":
             return torch.zeros_like(x)
         if not fc.attn_metadata.is_mixed:
-            return self.forward_impl_default(x, positions)
+            rows = fc.attn_metadata.local_decode_tokens
+            if rows is None:
+                return self.forward_impl_default(x, positions)
+            result = self.forward_impl_default(x[:rows], positions[:rows])
+            return F.pad(result, (0, 0, 0, x.size(0) - rows))
+        # Padding belongs to neither segment. The mixed builder published its
+        # QK/RoPE store mask and per-segment plans for precisely the live rows.
+        rows = fc.attn_metadata.num_prefill_tokens + fc.attn_metadata.num_decode_tokens
+        padding = x.size(0) - rows
+        if padding:
+            x, positions = x[:rows], positions[:rows]
         # Each half owns its compressor plan; the carrier has none.
         q, kv_pre, qr, qr_scale, *_ = self._attn_pre(
             x, positions, run_indexer_proj=False
         )
         o = self._attn_mixed(fc.attn_metadata, q, kv_pre, qr, qr_scale, x, positions)
-        return self._attn_post(o, positions)
+        result = self._attn_post(o, positions)
+        return F.pad(result, (0, 0, 0, padding)) if padding else result
 
     def _attn_mixed(
         self,
@@ -4099,7 +4113,7 @@ class DeepseekV4Model(nn.Module):
 
 # The recording unit, not `DeepseekV4Model`: the DP-attention ids gather below
 # feeds the hash MoE, which a replay would otherwise read at its recorded address.
-@token_graph
+@token_graph(per_phase=True)
 class DeepseekV4ForCausalLM(nn.Module):
     """ATOM model contract wrapper.
 
