@@ -7,6 +7,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+from aiter.jit.utils.chip_info import get_cu_num
 
 
 @triton.jit
@@ -288,6 +289,99 @@ def fp8_embedding_lookup(
 
 
 @triton.jit
+def _sharded_table_lookup_kernel(
+    Ids,
+    Bases,
+    Scale,
+    Output,
+    num_ids,
+    START,
+    END,
+    SHARD_ROWS: tl.constexpr,
+    DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    FP8: tl.constexpr,
+    FNUZ: tl.constexpr,
+):
+    """Gather rows of a table held as shards; `Bases[s]` is the address (host
+    over UVA, or HBM) of global row `s * SHARD_ROWS`. Rows outside
+    `[START, END)` are zeros. The grid is persistent: over the bus the cost is
+    latency, and fewer programs keep more address translations warm."""
+    cols = tl.arange(0, BLOCK_D)
+    in_row = cols < DIM
+    out_dtype = Output.dtype.element_ty
+    if FP8:
+        row_dtype = tl.float8e4b8 if FNUZ else tl.float8e4nv
+        scale = tl.load(Scale).to(out_dtype).to(tl.float32)
+    else:
+        row_dtype = out_dtype
+    for first in tl.range(
+        tl.program_id(0) * BLOCK_R, num_ids, tl.num_programs(0) * BLOCK_R
+    ):
+        rows = first + tl.arange(0, BLOCK_R)
+        valid = rows < num_ids
+        token = tl.load(Ids + rows, mask=valid, other=-1).to(tl.int64)
+        owned = valid & (token >= START) & (token < END)
+        token = tl.where(owned, token, 0)
+        shard = token // SHARD_ROWS
+        base = tl.load(Bases + shard, mask=owned, other=0)
+        src = base.to(tl.pointer_type(row_dtype))
+        offsets = (token - shard * SHARD_ROWS)[:, None] * DIM + cols[None, :]
+        values = tl.load(
+            src[:, None] + offsets, mask=owned[:, None] & in_row[None, :], other=0.0
+        )
+        if FP8:
+            values = values.to(out_dtype).to(tl.float32) * scale
+        tl.store(
+            Output + rows.to(tl.int64)[:, None] * DIM + cols[None, :],
+            values,
+            mask=valid[:, None] & in_row[None, :],
+        )
+
+
+def sharded_table_lookup(
+    ids: torch.Tensor,
+    bases: torch.Tensor,
+    scale: torch.Tensor | None,
+    vocab_start_idx: int,
+    vocab_end_idx: int,
+    shard_rows: int,
+    dim: int,
+    output_dtype: torch.dtype,
+    table_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Rows `ids` of a sharded table, `[N, dim]`. With `scale` the rows are FP8
+    E4M3 (FN or FNUZ, per `table_dtype`), dequantized like
+    `fp8_embedding_lookup`; otherwise they are copied as they are."""
+    ids = ids.reshape(-1)
+    output = torch.empty((ids.numel(), dim), dtype=output_dtype, device=ids.device)
+    if ids.numel() == 0:
+        return output
+    units = get_cu_num()
+    # Rows per program: one per compute unit while the batch is small, then
+    # up to 16.
+    block_rows = min(16, triton.next_power_of_2(triton.cdiv(ids.numel(), units)))
+    grid = min(triton.cdiv(ids.numel(), block_rows), 4 * units)
+    _sharded_table_lookup_kernel[(grid,)](
+        ids,
+        bases,
+        bases if scale is None else scale,
+        output,
+        ids.numel(),
+        vocab_start_idx,
+        vocab_end_idx,
+        shard_rows,
+        dim,
+        triton.next_power_of_2(dim),
+        block_rows,
+        scale is not None,
+        table_dtype == torch.float8_e4m3fnuz,
+    )
+    return output
+
+
+@triton.jit
 def _ple_gate_kernel(
     key_ptr,
     query_ptr,
@@ -551,3 +645,125 @@ def dilated_causal_conv1d(
             triton.next_power_of_2(capacity),
         )
     return output
+
+
+@triton.jit
+def _write_ple_checkpoints_kernel(
+    ids,
+    normalized,
+    ngram,
+    conv,
+    starts,
+    rows,
+    slots,
+    offsets,
+    ids_stride,
+    norm_stride_token,
+    norm_stride_channel,
+    ngram_stride_slot,
+    ngram_stride_pos,
+    conv_stride_slot,
+    conv_stride_channel,
+    conv_stride_pos,
+    CHANNELS: tl.constexpr,
+    NGRAM: tl.constexpr,
+    HISTORY: tl.constexpr,
+    BLOCK: tl.constexpr,
+    WINDOW: tl.constexpr,
+):
+    target = tl.program_id(0)
+    channel_block = tl.program_id(1)
+    row = tl.load(rows + target)
+    slot = tl.load(slots + target)
+    end = tl.load(starts + row) + tl.load(offsets + target)
+    if channel_block == 0:
+        positions = tl.arange(0, WINDOW)
+        tokens = tl.load(
+            ids + (end - NGRAM + positions) * ids_stride, positions < NGRAM, 0
+        )
+        tl.store(
+            ngram + slot * ngram_stride_slot + positions * ngram_stride_pos,
+            tokens,
+            positions < NGRAM,
+        )
+    channels = channel_block * BLOCK + tl.arange(0, BLOCK)
+    history = tl.arange(0, WINDOW)
+    values = tl.load(
+        normalized
+        + (end - HISTORY + history[None, :]) * norm_stride_token
+        + channels[:, None] * norm_stride_channel,
+        (channels[:, None] < CHANNELS) & (history[None, :] < HISTORY),
+        0,
+    )
+    tl.store(
+        conv
+        + slot * conv_stride_slot
+        + channels[:, None] * conv_stride_channel
+        + history[None, :] * conv_stride_pos,
+        values,
+        (channels[:, None] < CHANNELS) & (history[None, :] < HISTORY),
+    )
+
+
+def write_ple_checkpoint_windows(
+    input_ids: torch.Tensor,
+    normalized: torch.Tensor,
+    ngram_state: torch.Tensor,
+    conv_state: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    rows: torch.Tensor,
+    slots: torch.Tensor,
+    offs: torch.Tensor,
+    *,
+    history_width: int,
+    conv_state_len: int,
+) -> None:
+    """Store both PLE windows a forward ending at each target would leave.
+
+    A target is `(row, slot, off)`: the state checkpoint at token `off` of
+    batch row `row`'s slice of this step, filed in state slot `slot`, the same
+    triples the GDN state checkpoints of the step are written from. The
+    n-gram window is the `history_width` token ids before the target and the
+    convolution window the `conv_state_len` rows of the convolution input
+    (`normalized`) before it. Both land oldest first at positions
+    `[0, width)` of the slot, where `advance_ngram_state` and
+    `dilated_causal_conv1d` read a resumed prefill's history.
+
+    Both windows are sliced out of this step's tokens, so every target needs
+    `max(history_width, conv_state_len)` tokens of its row before it; the
+    scheduler only reserves such positions (`midstep_min_offset`).
+    """
+    width = int(history_width)
+    history = int(conv_state_len)
+    if normalized.ndim != 2 or normalized.shape[1] != conv_state.shape[1]:
+        raise ValueError("PLE checkpoint convolution width mismatch")
+    if width <= 0 or history <= 0 or max(width, history) > 64:
+        raise ValueError("PLE checkpoint history must fit one prefix block")
+    if ngram_state.shape[1] < width or conv_state.shape[2] < history:
+        raise ValueError("PLE checkpoint pool is narrower than model history")
+    if rows.numel() == 0:
+        return
+    ids = input_ids.reshape(-1)
+    _write_ple_checkpoints_kernel[(rows.numel(), triton.cdiv(normalized.shape[1], 32))](
+        ids,
+        normalized,
+        ngram_state,
+        conv_state,
+        query_start_loc,
+        rows,
+        slots,
+        offs,
+        ids.stride(0),
+        normalized.stride(0),
+        normalized.stride(1),
+        ngram_state.stride(0),
+        ngram_state.stride(1),
+        conv_state.stride(0),
+        conv_state.stride(1),
+        conv_state.stride(2),
+        normalized.shape[1],
+        width,
+        history,
+        32,
+        triton.next_power_of_2(max(width, history)),
+    )

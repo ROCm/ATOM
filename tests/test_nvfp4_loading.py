@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Load-only coverage for Quark and NVIDIA ModelOpt NVFP4 tensors."""
 
 import importlib
@@ -6,9 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 from torch import nn
 
-aiter = pytest.importorskip("aiter")
+aiter = require_gpu_stack("aiter")
 QuantType = aiter.QuantType
 dtypes = aiter.dtypes
 
@@ -698,7 +701,9 @@ def _nvfp4_moe_layer(
         layer_quant_config=source,
         source_is_nvfp4=True,
         params_dtype=NVFP4_DTYPE,
-        quant_method=SimpleNamespace(intermediate_pad=0),
+        quant_method=SimpleNamespace(
+            intermediate_pad=0, need_normalize_e4m3fn_to_e4m3fnuz=False
+        ),
         moe_config=SimpleNamespace(),
         moe_quant_params={"params_dtype": NVFP4_DTYPE},
         _stream_online_quant=False,

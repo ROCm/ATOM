@@ -276,3 +276,52 @@ def test_prefetch_ready_only_for_big_dcp_steps(started, max_seqlen_q, is_dcp, ex
     chunks = SimpleNamespace(is_dcp=is_dcp)
     ready = mla.MLAAttention._dcp_prefetch_ready(_impl(), meta, chunks)
     assert (ready is not None) is expect
+
+
+@pytest.mark.parametrize("prefetched", [False, True])
+def test_chunked_attention_threads_gathers_into_the_context_loop(prefetched):
+    """The first DCP layer starts its own gathers behind the new-token
+    attention; a prefetched layer uses its predecessor's. Either way the next
+    layer's are started, and the context loop gets this layer's."""
+    log = []
+    own = {0: "own"}
+    pre = {0: "prefetched"}
+
+    def start(kv_cache, chunk_meta, ready):
+        log.append(("start", kv_cache, ready))
+        return own
+
+    def context(*_a, ctx_gathers=None, **_k):
+        log.append(("context", ctx_gathers))
+        return None, None  # no cached chunk: step 3 returns the new tokens
+
+    impl = SimpleNamespace(
+        _flash_attn_prefill=lambda *a, **k: (log.append("new") or "new_out", "lse"),
+        _dcp_start_context_gathers=start,
+        _dcp_prefetch_next=lambda meta, chunks, ready: log.append(("next", ready)),
+        _dcp_compute_prefill_context=context,
+    )
+    meta = SimpleNamespace(
+        cu_seqlens_q=None, max_seqlen_q=1, min_seqlen_q=1, dropout_p=0.0
+    )
+    chunks = SimpleNamespace(is_dcp=True)
+    out = mla.MLAAttention._chunked_prefill_attention(
+        impl,
+        "q",
+        "k",
+        "v",
+        None,
+        None,
+        None,
+        "cache",
+        meta,
+        chunks,
+        ctx_gathers=pre if prefetched else None,
+        gather_ready="ready",
+    )
+    assert out == "new_out"
+    expected = ["new"]
+    if not prefetched:
+        expected.append(("start", "cache", "ready"))
+    expected += [("next", "ready"), ("context", pre if prefetched else own)]
+    assert log == expected

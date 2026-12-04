@@ -4,14 +4,15 @@ use crate::{
     app_context::AppContext,
     core::{
         placement::{
-            planner::DefaultPlanner,
-            registry_adapters::{PolicyRegistryAdapter, WorkerRegistryAdapter},
+            registry_adapters::PolicyRegistryAdapter,
             traits::{PdPlanner, PolicySource},
             types::{PlacementPlan, Protocol, RequestDescriptor},
         },
-        ConnectionMode, Worker, WorkerLoadGuard, WorkerType,
+        Worker, WorkerLoadGuard,
     },
+    observability::metrics::metrics_labels::WORKER_REGULAR,
     policies::LoadBalancingPolicy,
+    routers::ingress::{dp_ranked_body, IngressRouting},
 };
 
 use super::{
@@ -23,13 +24,16 @@ use super::{
 pub(super) struct RoutingDecision {
     pub target: ExecutionTarget,
     pub address: SocketAddr,
-    pub authorization: Option<String>,
+    pub api_key: Option<String>,
 }
 
 pub(super) enum ExecutionTarget {
     Single {
         worker: Arc<dyn Worker>,
         policy: Arc<dyn LoadBalancingPolicy>,
+        /// The request's headers, moved in at dispatch, for the policy's
+        /// failure hook.
+        headers: http::HeaderMap,
         _load: WorkerLoadGuard,
     },
     Pair(ExecutionLease),
@@ -43,12 +47,38 @@ impl ExecutionTarget {
         }
     }
 
+    /// Envoy sends a single-worker request itself; mesh reports it to the
+    /// policy when it hands the route to Envoy, and keeps the request's headers.
+    pub fn dispatched(&mut self, request_headers: &mut http::HeaderMap) {
+        if let Self::Single {
+            worker,
+            policy,
+            headers,
+            ..
+        } = self
+        {
+            *headers = std::mem::take(request_headers);
+            policy.on_dispatch(WORKER_REGULAR, Some(headers), worker);
+        }
+    }
+
     pub fn complete(&self, health: Option<bool>, success: bool) {
-        if let Self::Single { worker, policy, .. } = self {
+        if let Self::Single {
+            worker,
+            policy,
+            headers,
+            ..
+        } = self
+        {
             if let Some(health) = health {
                 worker.record_outcome(health);
             }
             policy.on_request_complete(worker.url(), success);
+            // An unhealthy outcome is a 5xx from the worker, no response, or an
+            // upstream reset or timeout, even after the response started.
+            if health == Some(false) {
+                policy.on_dispatch_failed(Some(headers), worker);
+            }
         }
         // PD worker outcomes belong to the individual HTTP attempts. A pair's
         // aggregate status must not charge a decode error to the prefill worker.
@@ -65,11 +95,19 @@ impl ExecutionTarget {
 pub(super) struct EndpointRouter {
     app: Arc<AppContext>,
     executor: Option<Arc<PdExecutor>>,
+    routing: IngressRouting,
+    policies: Arc<PolicyRegistryAdapter>,
 }
 
 impl EndpointRouter {
     pub fn new(app: Arc<AppContext>, executor: Option<Arc<PdExecutor>>) -> Self {
-        Self { app, executor }
+        let policies = Arc::new(PolicyRegistryAdapter::new(app.policy_registry.clone()));
+        Self {
+            routing: IngressRouting::new(&app),
+            app,
+            executor,
+            policies,
+        }
     }
 
     pub async fn select(
@@ -78,27 +116,10 @@ impl EndpointRouter {
         input: &RoutingInput,
     ) -> Result<RoutingDecision, ProcessingError> {
         let model = input.model.as_deref();
-        let pool = match model {
-            Some(model) => self
-                .app
-                .worker_registry
-                .get_by_model(model)
-                .iter()
-                .cloned()
-                .collect(),
-            None => self.app.worker_registry.get_all(),
-        };
-        let mut workers = pool
-            .into_iter()
-            .filter(|w| {
-                matches!(w.connection_mode(), ConnectionMode::Http)
-                    && if self.executor.is_some() {
-                        !matches!(w.worker_type(), WorkerType::Regular)
-                    } else {
-                        matches!(w.worker_type(), WorkerType::Regular)
-                    }
-            })
-            .collect::<Vec<_>>();
+        let mut workers = self
+            .routing
+            .candidates(&input.metadata, input.state_reference)
+            .map_err(ProcessingError::from)?;
         let mut resolved = HashMap::new();
         if let Some(subset) = &request.subset {
             let mut candidates = Vec::new();
@@ -122,12 +143,7 @@ impl EndpointRouter {
             }
             workers = candidates;
         }
-        let source = Arc::new(WorkerRegistryAdapter::with_candidates(
-            self.app.worker_registry.clone(),
-            workers,
-        ));
-        let policies = Arc::new(PolicyRegistryAdapter::new(self.app.policy_registry.clone()));
-        let planner = DefaultPlanner::new(source, policies.clone());
+        let planner = self.routing.planner(workers, self.policies.clone());
         let descriptor = RequestDescriptor {
             model_id: model,
             protocol: Some(Protocol::Http),
@@ -135,11 +151,13 @@ impl EndpointRouter {
             tokens: input.tokens.as_deref(),
             headers: Some(&request.headers),
             stream: input.stream,
+            media_count: input.media_count,
         };
-        let plan = planner
-            .plan(&descriptor)
-            .await
-            .map_err(|e| ProcessingError::new(503, "placement_failed", e.to_string()))?;
+        let plan = planner.plan(&descriptor).await.map_err(|e| {
+            ProcessingError::from(crate::routers::comm::error::IngressError::placement(
+                e, model,
+            ))
+        })?;
         let worker = match plan {
             PlacementPlan::Single { worker, .. } => worker,
             pair @ PlacementPlan::Pair { .. } => {
@@ -157,7 +175,7 @@ impl EndpointRouter {
                         &input.metadata,
                     )?),
                     address: executor.address,
-                    authorization: None,
+                    api_key: None,
                 });
             }
         };
@@ -166,26 +184,24 @@ impl EndpointRouter {
             Some(address) => *address,
             None => Self::address(worker.as_ref()).await?,
         };
-        if worker.is_dp_aware() {
-            let body = serde_json::from_slice(&request.raw)?;
-            let body = worker
-                .prepare_request(body)
-                .await
-                .map_err(|e| ProcessingError::invalid(e.to_string()))?;
-            request.replace_body(
-                serde_json::to_vec(&body)?,
-                self.app.router_config.ext_proc.max_body_bytes,
-            )?;
+        if let Some(body) = dp_ranked_body(
+            worker.as_ref(),
+            input.metadata.route,
+            input.dp_rank_body.as_ref(),
+            &request.raw,
+        )? {
+            request.replace_body(body.into(), self.app.router_config.ext_proc.max_body_bytes)?;
         }
-        let authorization = worker.api_key().as_ref().map(|key| format!("Bearer {key}"));
+        let api_key = worker.api_key().clone();
         Ok(RoutingDecision {
             target: ExecutionTarget::Single {
                 worker,
                 _load: load,
-                policy: policies.regular_policy(model),
+                policy: self.policies.regular_policy(model),
+                headers: http::HeaderMap::new(),
             },
             address,
-            authorization,
+            api_key,
         })
     }
 

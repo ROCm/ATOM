@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import ClassVar
 
 import torch
+from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
 from atom.models.deepseek_v4.mono.build import _build_launches, kernel_kwargs
 from atom.models.deepseek_v4.mono.config import (
@@ -19,7 +20,11 @@ from atom.models.deepseek_v4.mono.config import (
     shape_dims,
     validate_shard,
 )
-from atom.models.deepseek_v4.mono.kernels.plan import layout, stage_tasks
+from atom.models.deepseek_v4.mono.kernels.plan import (
+    LAYOUT_ALIGN,
+    layout,
+    stage_tasks,
+)
 from atom.mono.runtime.consensus import bind_agreed
 
 __all__ = ["Dsv4Variant"]
@@ -147,8 +152,11 @@ class Dsv4Variant:
             cfg.index_topk_refresh if cfg.indexed else True
         ]
         # the step advance clears mailbox pairs; the plain-f32 "xqd" region sits last and is skipped
-        self.scr_pairs = self.scr_layout["xqd"] // 8
-        self.sym_pairs = self.sym_layout["_bytes"] // 8
+        scr, sym = self.scr_layout, self.sym_layout
+        self.scr_bytes = scr.extent(scr, LAYOUT_ALIGN)
+        self.sym_bytes = sym.extent(sym, LAYOUT_ALIGN)
+        self.scr_pairs = scr.offset("xqd") // 8
+        self.sym_pairs = self.sym_bytes // 8
         adv_key = (self.scr_pairs, self.sym_pairs)
         if adv_key not in Dsv4Variant._adv_cache:
             Dsv4Variant._adv_cache[adv_key] = build_advance_step(*adv_key)
@@ -166,26 +174,25 @@ class Dsv4Variant:
         group = dist.group.WORLD if npes > 1 and group is None else group
 
         def allocate():
-            self.scratch = torch.zeros(
-                self.scr_layout["_bytes"], dtype=torch.uint8, device=dev
-            )
+            self.scratch = torch.zeros(self.scr_bytes, dtype=torch.uint8, device=dev)
             self.step = torch.zeros(1, dtype=torch.int32, device=dev)
             self.hang = torch.zeros(1, dtype=torch.int32, device=dev)
 
         bind_agreed(allocate, group)
         self.peer_buffer = EpochPeerBuffer(
-            self.sym_layout["_bytes"], rank=rank, npes=npes, group=group
+            self.sym_bytes, rank=rank, npes=npes, group=group
         )
         self.sym = self.peer_buffer.local_address
         self.peers = self.peer_buffer.addresses
 
     def advance_step(self):
         """``step += 1`` and clear a slice of stale mailbox pairs so tags can wrap; graph-capturable."""
-        self._advance(
+        _run_compiled(
+            self._advance,
             self.step.data_ptr(),
             self.scratch.data_ptr(),
             self.sym,
-            stream=torch.cuda.current_stream(),
+            torch.cuda.current_stream(),
         )
 
     def close(self):

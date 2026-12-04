@@ -25,6 +25,7 @@ from atom.models.glm52.mono.kernels.geometry import (
     QKV_A_TILE,
     ROUTER_TILE,
     ROW_TILE,
+    THREADS,
     UG_TILE,
     UK_TILE,
     UV_TILE,
@@ -238,6 +239,97 @@ def dn_tile(samples: int, expert_mxfp4: bool = False) -> int:
     return 32 if samples == 1 or (samples > 4 and expert_mxfp4) else HIDDEN // BLOCKS
 
 
+# The most routed-down units a wave walks whose indices stay vector
+# (``down_index_vector``): each unit's vector index holds a few VGPRs across the
+# tile loop, and past this many units a wave they are taken on scalars instead,
+# which costs scalar instructions a unit where the vector form fits.
+DOWN_VECTOR_INDEX_UNITS = 32
+
+# The most VGPRs the input projection may hold prefetch-first
+# (``qkv_prefetch_vgprs``): past it the x values are normalized before the
+# weights are issued, so the two sets are not live together.
+QKV_PREFETCH_FIRST_VGPRS = 160
+
+
+def down_waves_per_row_group(samples: int, expert_mxfp4: bool = False) -> int:
+    """Waves sharing one 16-row group of a down tile (a tile touches
+    ``(dn_tile + 15) // 16`` groups, its waves split evenly over them)."""
+
+    return WAVES // ((dn_tile(samples, expert_mxfp4) + 15) // 16)
+
+
+def down_shared_hoisted(samples: int, expert_mxfp4: bool = False, dn_shared_hoist: bool = True) -> bool:
+    """Whether the shared expert leaves the down's indexed stream: only where
+    every wave owns whole samples."""
+
+    return bool(dn_shared_hoist) and samples > 1 and samples % down_waves_per_row_group(samples, expert_mxfp4) == 0
+
+
+def down_units_per_wave(
+    samples: int, expert_inter: int, expert_mxfp4: bool = False, dn_shared_hoist: bool = True
+) -> int:
+    """The routed down's units (one expert's 128-k chunk of one (sample, slot)
+    pair) a wave walks."""
+
+    slots = TOP_K if down_shared_hoisted(samples, expert_mxfp4, dn_shared_hoist) else MOE_SLOTS
+    units = samples * slots * (expert_inter // 128)
+    waves = down_waves_per_row_group(samples, expert_mxfp4)
+    return (units + waves - 1) // waves
+
+
+def down_index_vector(
+    samples: int, expert_inter: int, expert_mxfp4: bool = False, dn_shared_hoist: bool = True
+) -> bool:
+    """Whether the down's unit indices are vector (main's form) rather than
+    scalar: where a wave owns whole samples they fold into one per-wave value
+    and build-time offsets; otherwise up to ``DOWN_VECTOR_INDEX_UNITS`` units a
+    wave."""
+
+    return down_shared_hoisted(samples, expert_mxfp4, dn_shared_hoist) or (
+        down_units_per_wave(samples, expert_inter, expert_mxfp4, dn_shared_hoist) <= DOWN_VECTOR_INDEX_UNITS
+    )
+
+
+def qkv_sample_tile_rows(samples: int, attention_bf16_rows: bool, qkv_sample_tile: int = 6) -> int:
+    """Samples the input projection takes a tile (the row-major BF16 weight is
+    read once up to 8 samples)."""
+
+    return samples if attention_bf16_rows and samples <= 8 else min(samples, qkv_sample_tile)
+
+
+def qkv_prefetch_vgprs(
+    samples: int, attention_bf16_rows: bool, k_chunks_per_unit: int, qkv_sample_tile: int = 6
+) -> int:
+    """VGPRs the prefetch-first input projection holds: every unit's two 16-byte
+    weight loads, beside the f32 x values the input norm reduces."""
+
+    units = HIDDEN // 64 // (k_chunks_per_unit * WAVES)
+    return units * 2 * 4 + qkv_sample_tile_rows(samples, attention_bf16_rows, qkv_sample_tile) * HIDDEN // THREADS
+
+
+def qkv_prefetch_first(
+    samples: int, attention_bf16_rows: bool, k_chunks_per_unit: int, qkv_sample_tile: int = 6
+) -> bool:
+    """Whether the input projection issues its weights before the input norm."""
+
+    return samples <= qkv_sample_tile and (
+        qkv_prefetch_vgprs(samples, attention_bf16_rows, k_chunks_per_unit, qkv_sample_tile)
+        <= QKV_PREFETCH_FIRST_VGPRS
+    )
+
+
+def q_b_stage_words(samples: int, attention_ptpc: bool) -> int:
+    """LDS words of q_b's staged activations (FP8 under PTPC, BF16 pairs otherwise)."""
+
+    return samples * Q_LORA // (4 if attention_ptpc else 2)
+
+
+def o_stage_words(samples: int, heads: int, attention_ptpc: bool) -> int:
+    """LDS words of o's staged activations (FP8 under PTPC, BF16 pairs otherwise)."""
+
+    return samples * heads * V_DIM // (4 if attention_ptpc else 2)
+
+
 def sparse_keys_per_task(samples: int, heads: int = WAVES) -> int:
     """Use narrower sparse tiles when samples or attention heads fill LDS."""
 
@@ -282,7 +374,7 @@ def ptpc_stage_chunk(samples: int) -> int:
     """How many (sample, group) cells ``stage_x_pairs_ptpc`` stages together.
 
     The helper's two per-cell costs are per-*call* costs: ``poll`` resolves a
-    whole batch in one round trip and ``block_maxs`` reduces a whole list in
+    whole batch in one round trip and ``block_amaxs`` reduces a whole list in
     two barriers.  Batching cells is bit-identical and removes a clean O(S)
     term from ``q_b``, ``uk`` and ``o`` -- stages whose task count and weight
     bytes do not depend on ``S`` at all.
@@ -476,6 +568,11 @@ def layout(
     return scratch, symmetric
 
 
+def uv_by_head(samples: int, dcp_size: int) -> bool:
+    """Whether UV tasks merge one head's ``16 * WAVES``-row output parts."""
+    return samples >= 4 and dcp_size == 1
+
+
 def stage_tasks(
     samples: int,
     heads: int,
@@ -487,12 +584,14 @@ def stage_tasks(
     indexer_cp: bool = False,
     npes: int = 1,
     split_head_merge: bool = False,
+    uv_by_head: bool = False,
 ):
     """Return ``(stage name, task count)`` pairs in execution order.
 
     ``split_head_merge`` folds the two head groups of an (sample, key-chunk)
-    cell into one task, halving ``split``. It must be given the same value the
-    kernel was built with: these counts set the CTA placement rotation and the
+    cell into one task, halving ``split``. ``uv_by_head`` makes one task per
+    ``16 * WAVES``-row output part instead of per ``UV_TILE``. Both must match
+    the kernel build: these counts set the CTA placement rotation and the
     timeline's per-stage offsets, so a disagreement silently mis-seats both.
     """
 
@@ -530,7 +629,12 @@ def stage_tasks(
             * (1 if split_head_merge else heads // WAVES)
             * (sparse_attention_topk // sparse_keys_per_task(samples, heads)),
         ),
-        ("uv", samples * (heads * V_DIM // UV_TILE)),
+        (
+            "uv",
+            samples
+            * heads
+            * (V_DIM // ((16 * WAVES) if uv_by_head else UV_TILE)),
+        ),
         ("o", N_ROW_TILES),
         ("router", samples * N_ROUTER),
         (

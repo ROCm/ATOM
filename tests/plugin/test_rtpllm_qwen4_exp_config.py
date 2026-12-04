@@ -55,6 +55,7 @@ def test_qwen4_exp_rtp_gdn_policy_requires_vk_decode_state(
         num_spec_decodes=spec_decodes,
         non_spec_query_start_loc=torch.tensor([0, 2, 5], dtype=torch.int32),
         flydsl_prefill_metadata=None,
+        replayssm=False,
     )
     state = torch.empty((4, 2, 128, 128), dtype=torch.float32)
     if vk_layout:
@@ -91,7 +92,12 @@ def test_qwen4_exp_rtp_gdn_decode_does_not_build_prefill_schedule(monkeypatch):
         allow_aiter_flydsl=True,
         dt_bias=torch.empty((), dtype=torch.bfloat16),
     )
-    metadata = SimpleNamespace(num_prefills=0, flydsl_prefill_metadata=None)
+    metadata = SimpleNamespace(
+        num_prefills=0,
+        num_spec_decodes=0,
+        flydsl_prefill_metadata=None,
+        replayssm=False,
+    )
     monkeypatch.setattr(
         qwen4_exp_context,
         "select_policy",
@@ -119,7 +125,7 @@ def test_qwen4_exp_rtp_gdn_decode_supports_non_128_head_dimensions(monkeypatch):
         allow_aiter_flydsl=True,
         dt_bias=torch.empty((), dtype=torch.bfloat16),
     )
-    metadata = SimpleNamespace(num_prefills=0, num_spec_decodes=0)
+    metadata = SimpleNamespace(num_prefills=0, num_spec_decodes=0, replayssm=False)
     monkeypatch.setattr(
         qwen4_exp_context,
         "select_policy",
@@ -628,7 +634,7 @@ def test_lazy_model_registry_mapping_accessors_resolve_classes():
     assert list(registry.items()) == [("thing", Counter)]
 
 
-def test_qwen4_exp_plugin_config_and_registration(tmp_path):
+def test_qwen4_exp_plugin_config_and_registration(tmp_path, monkeypatch):
     text_config = {
         "num_attention_heads": 24,
         "num_key_value_heads": 2,
@@ -684,7 +690,13 @@ def test_qwen4_exp_plugin_config_and_registration(tmp_path):
     qsa_bytes = (64 + 16) * 128 * 2
     ple_bytes = (3 - 1) * 8 + (2560 * 4) * ((4 - 1) * 3) * 2
     assert config.auxiliary_paged_cache_bytes_per_block == qsa_bytes + ple_bytes
-    assert kv_cache_config.reuse_cache is False
+    assert kv_cache_config.reuse_cache is True
+    assert config.atom_qwen4_exp_prefix_cache_enabled is True
+
+    disabled = SimpleNamespace(seq_size_per_block=64, reuse_cache=False)
+    ATOMQwen4Exp._apply_kv_cache_config(config, disabled)
+    assert disabled.reuse_cache is False
+    assert config.atom_qwen4_exp_prefix_cache_enabled is False
 
     with pytest.raises(ValueError, match="cached task prompts"):
         ATOMQwen4Exp._apply_kv_cache_config(
@@ -1574,6 +1586,188 @@ def test_qwen4_exp_qsa_cache_binding_reuses_paged_kv_storage(monkeypatch):
     caches = module.caches
     RTPQwen4ExpContext._bind_qsa_caches(runtime, [module], block_size=64)
     assert module.caches is caches
+
+
+def test_qwen4_exp_prefix_copy_follows_full_and_linear_tags():
+    qsa = SimpleNamespace(
+        is_qsa_attention=True,
+        raw_key_cache=torch.arange(12).reshape(3, 4).clone(),
+        compressed_key_cache=torch.arange(12, 24).reshape(3, 4).clone(),
+        rope_position_cache=torch.arange(24, 36).reshape(3, 4).clone(),
+    )
+    ple_ngram = torch.arange(9).reshape(3, 3).clone()
+    ple_conv = torch.arange(18).reshape(3, 2, 3).clone()
+    runtime = SimpleNamespace(
+        _rtp_layer_maps=({0: object()}, {1: qsa}, {}),
+        _rtp_forward_context_cls=SimpleNamespace(
+            _bind_qsa_caches=lambda *args: None,
+            _bind_ple_caches=lambda *args: None,
+        ),
+        kv_cache=SimpleNamespace(get_seq_size_per_block=lambda tag: 64),
+        model=object(),
+        _rtp_ple_ngram=ple_ngram,
+        _rtp_ple_conv=ple_conv,
+    )
+    original = [
+        tensor.clone()
+        for tensor in (
+            qsa.raw_key_cache,
+            qsa.compressed_key_cache,
+            qsa.rope_position_cache,
+            ple_ngram,
+            ple_conv,
+        )
+    ]
+    _ATOMQwen4ExpRuntime.copy_plugin_cache_blocks(
+        runtime,
+        torch.tensor([[1, 0, 2], [0, 1, 2]], dtype=torch.int32),
+        ["linear", "full"],
+    )
+    for tensor, before in zip(
+        (
+            qsa.raw_key_cache,
+            qsa.compressed_key_cache,
+            qsa.rope_position_cache,
+            ple_ngram,
+            ple_conv,
+        ),
+        original,
+    ):
+        source = 1 if tensor is ple_ngram or tensor is ple_conv else 0
+        torch.testing.assert_close(tensor[2], before[source])
+    with pytest.raises(ValueError, match="out-of-range"):
+        _ATOMQwen4ExpRuntime.copy_plugin_cache_blocks(
+            runtime,
+            torch.tensor([[1, 0, 5]], dtype=torch.int32),
+            ["linear", "full"],
+        )
+    before_invalid = ple_ngram.clone()
+    with pytest.raises(ValueError, match="out-of-range"):
+        _ATOMQwen4ExpRuntime.copy_plugin_cache_blocks(
+            runtime,
+            torch.tensor([[0, 0, 1], [0, 1, 99]], dtype=torch.int32),
+            ["linear", "full"],
+        )
+    torch.testing.assert_close(ple_ngram, before_invalid)
+
+
+def test_qwen4_exp_prefix_prefill_targets_interior_blocks():
+    inputs = SimpleNamespace(
+        input_lengths=torch.tensor([130], dtype=torch.int32),
+        prefix_lengths=torch.tensor([0], dtype=torch.int32),
+        kv_cache_block_id=torch.tensor([[5, 6, 7]], dtype=torch.int32),
+    )
+    metadata = SimpleNamespace(non_spec_query_start_loc=torch.tensor([0, 130]))
+    targets = RTPQwen4ExpContext._prefill_state_checkpoints(inputs, metadata, 64, 64)
+    assert targets is not None
+    assert targets["rows"].tolist() == [0, 0]
+    assert targets["slots"].tolist() == [5, 6]
+    assert targets["offs"].tolist() == [64, 128]
+    assert targets["is_end"].tolist() == [0, 0]
+    assert metadata.ssm_chunk_offsets.tolist() == [0, 3]
+
+    # A block-aligned prefix hit keeps the next interior checkpoint on the
+    # GDN chunk grid, as guaranteed by RTP's chunk scheduler.
+    inputs.prefix_lengths = torch.tensor([64], dtype=torch.int32)
+    inputs.kv_cache_block_id = torch.tensor([[5, 6, 7, 8]], dtype=torch.int32)
+    prefixed = RTPQwen4ExpContext._prefill_state_checkpoints(inputs, metadata, 64, 64)
+    assert prefixed["slots"].tolist() == [6, 7]
+    assert prefixed["offs"].tolist() == [64, 128]
+
+
+def test_qwen4_exp_prefix_prefill_targets_skip_empty_graph_padding():
+    metadata = SimpleNamespace(non_spec_query_start_loc=torch.tensor([0, 0]))
+    inputs = SimpleNamespace(
+        input_lengths=torch.tensor([0], dtype=torch.int32),
+        prefix_lengths=torch.tensor([0], dtype=torch.int32),
+        kv_cache_block_id=torch.empty((1, 0), dtype=torch.int32),
+    )
+    assert (
+        RTPQwen4ExpContext._prefill_state_checkpoints(inputs, metadata, 64, 64) is None
+    )
+
+    inputs.input_lengths = torch.tensor([130, 0], dtype=torch.int32)
+    inputs.prefix_lengths = torch.tensor([0, 0], dtype=torch.int32)
+    inputs.kv_cache_block_id = torch.tensor([[5, 6, 7], [-1, -1, -1]])
+    metadata.non_spec_query_start_loc = torch.tensor([0, 130, 130])
+    targets = RTPQwen4ExpContext._prefill_state_checkpoints(inputs, metadata, 64, 64)
+    assert targets is not None
+    assert targets["rows"].tolist() == [0, 0]
+    assert targets["slots"].tolist() == [5, 6]
+
+
+def test_qwen4_exp_prefix_prefill_targets_reject_truncated_block_table():
+    inputs = SimpleNamespace(
+        input_lengths=torch.tensor([130], dtype=torch.int32),
+        prefix_lengths=torch.tensor([0], dtype=torch.int32),
+        kv_cache_block_id=torch.tensor([[5]], dtype=torch.int32),
+    )
+    metadata = SimpleNamespace(non_spec_query_start_loc=torch.tensor([0, 130]))
+    with pytest.raises(ValueError, match="exceeds LINEAR block table"):
+        RTPQwen4ExpContext._prefill_state_checkpoints(inputs, metadata, 64, 64)
+    inputs.kv_cache_block_id = torch.tensor([[5, 6, 7]], dtype=torch.int32)
+    with pytest.raises(ValueError, match="matching LINEAR kernel blocks"):
+        RTPQwen4ExpContext._prefill_state_checkpoints(inputs, metadata, 64, 128)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires ROCm/CUDA")
+def test_qwen4_exp_prefix_ple_checkpoints_match_token_windows():
+    from atom.model_ops.qwen4_exp.ops.ple import write_ple_checkpoint_windows
+
+    ids = torch.arange(130, device="cuda", dtype=torch.int64)
+    normalized = torch.arange(130 * 4, device="cuda", dtype=torch.bfloat16).reshape(
+        130, 4
+    )
+    ngram = torch.zeros((3, 2), device="cuda", dtype=torch.int64)
+    conv = torch.zeros((3, 4, 9), device="cuda", dtype=torch.bfloat16)
+    metadata = SimpleNamespace(
+        ngram_state=ngram,
+        conv_state=conv,
+        query_start_loc=torch.tensor([0, 130], device="cuda", dtype=torch.int32),
+        num_accepted_tokens=None,
+        checkpoint_targets={
+            "rows": torch.tensor([0, 0], device="cuda", dtype=torch.int32),
+            "slots": torch.tensor([0, 1], device="cuda", dtype=torch.int32),
+            "offs": torch.tensor([64, 128], device="cuda", dtype=torch.int32),
+        },
+    )
+    targets = metadata.checkpoint_targets
+    write_ple_checkpoint_windows(
+        ids,
+        normalized,
+        metadata.ngram_state,
+        metadata.conv_state,
+        metadata.query_start_loc,
+        targets["rows"],
+        targets["slots"],
+        targets["offs"],
+        history_width=2,
+        conv_state_len=9,
+    )
+    for slot, end in ((0, 64), (1, 128)):
+        torch.testing.assert_close(ngram[slot], ids[end - 2 : end])
+        torch.testing.assert_close(
+            conv[slot], normalized[end - 9 : end].transpose(0, 1)
+        )
+    ngram_wide = torch.full((3, 4), -1, device="cuda", dtype=torch.int64)
+    conv_wide = torch.full((3, 4, 12), -1, device="cuda", dtype=torch.bfloat16)
+    metadata.ngram_state = ngram_wide
+    metadata.conv_state = conv_wide
+    write_ple_checkpoint_windows(
+        ids,
+        normalized,
+        metadata.ngram_state,
+        metadata.conv_state,
+        metadata.query_start_loc,
+        targets["rows"],
+        targets["slots"],
+        targets["offs"],
+        history_width=2,
+        conv_state_len=9,
+    )
+    torch.testing.assert_close(ngram_wide[0, :2], ids[62:64])
+    assert torch.all(ngram_wide[:, 2:] == -1)
+    assert torch.all(conv_wide[:, :, 9:] == -1)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires ROCm/CUDA")

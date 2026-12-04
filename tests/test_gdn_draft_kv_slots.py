@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Where an MTP draft mid-step writes its KV on a GDN hybrid (Qwen3.5 / Next).
 
-`EagleProposer.propose` takes the draft's write slots from what
+`EagleProposer._propose` takes the draft's write slots from what
 `prepare_mtp_decode` returns, and falls back to `kv_indices[kv_indptr[1:] - 1]`
 when it returns none. That fallback is a token slot only at page size 1 (MLA).
 The GDN builder used to return none, so at `block_size` 16 the draft wrote its
@@ -13,10 +15,10 @@ that way restores as garbage, and the resumed request answers in one token
 
 from types import SimpleNamespace
 
-import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter", reason="needs the AITER GPU kernel library")
+require_gpu_stack(reason="needs the AITER GPU kernel library")
 
 from atom.model_ops.attentions import gdn_attn
 from atom.model_ops.attentions.gdn_attn import GDNAttentionMetadataBuilder
@@ -83,7 +85,7 @@ def builder(monkeypatch):
 
 
 def proposer_slots(workinfos, var, running_bs):
-    """The slots `EagleProposer.propose` hands the draft's KV write."""
+    """The slots `EagleProposer._propose` hands the draft's KV write."""
     if "slot_mapping" in workinfos:
         return workinfos["slot_mapping"][:running_bs]
     indptr = var["kv_indptr"].gpu
@@ -125,7 +127,6 @@ def test_pad_rows_write_nowhere():
     assert out.tolist() == expected()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="the kernel path needs a GPU")
 def test_the_kernel_matches_the_reference():
     tables = torch.tensor(TABLES, dtype=torch.int32)
     ctx = torch.tensor(CTX, dtype=torch.int32)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import wraps
@@ -1611,6 +1612,11 @@ def get_live_expert_location_metadata() -> ExpertLocationMetadata | None:
     return _MANAGER.live_metadata if _MANAGER is not None else None
 
 
+def add_eplb_commit_listener(listener: Callable[[int], None]) -> None:
+    """``EPLBManager.add_commit_listener`` on the live manager."""
+    _MANAGER.add_commit_listener(listener)
+
+
 def _replica_spread(gathered: bool = False) -> tuple[int, int]:
     """`(dp_size, dp_rank)` the forced-remote spread mixes into a row's hash
     (see `EPLBManager.replica_spread`). `gathered` rows are the DP group's,
@@ -1621,12 +1627,24 @@ def _replica_spread(gathered: bool = False) -> tuple[int, int]:
     return _MANAGER.replica_spread
 
 
+def _eplb_layer_end(model: Any) -> int | None:
+    """The first layer EPLB leaves alone where the model declares one
+    (`eplb_layer_end`), else None: every EP MoE layer is placed."""
+    end = getattr(model, "eplb_layer_end", None)
+    return None if end is None else int(end)
+
+
 def collect_ep_moe_layers(model: Any) -> dict[int, Any]:
-    """Map checkpoint layer id -> EP MoE module that owns expert weights."""
+    """Map checkpoint layer id -> EP MoE module that owns expert weights, for
+    the layers before the model's `eplb_layer_end`. A layer past the placed
+    ones is never owned (`_eplb_owns_layer`): no remap, record or migration."""
+    end = _eplb_layer_end(model)
     layers: dict[int, Any] = {}
     for module in model.modules():
         layer_id = getattr(module, "layer_id", None)
         if isinstance(layer_id, bool) or not isinstance(layer_id, int):
+            continue
+        if end is not None and layer_id >= end:
             continue
         if not bool(getattr(module, "use_ep", False)):
             continue
@@ -1685,6 +1703,7 @@ class EPLBManager:
         self._expert_weights_of_layer: dict[int, list[torch.Tensor]] = {}
         self._reusable_temp_buffers: list[torch.Tensor] | None = None
         self._expert_map_tails: dict[int, torch.Tensor] = {}
+        self._commit_listeners: list[Callable[[int], None]] = []
         self._ep_group: Any | None = None
         # Dedicated process group for EPLB weight-migration P2P, isolated from the
         # EP group that the forward pass (MoE all-to-all etc.) runs on. NCCL/RCCL
@@ -1844,9 +1863,11 @@ class EPLBManager:
             self._p2p_batch_chunk_size = 32
 
         logger.info(
-            "EPLB runtime initialized: layers=%d num_logical=%d "
+            "EPLB runtime initialized: layers=%d (%d..%d) num_logical=%d "
             "num_physical=%d ep_size=%d ep_rank=%d",
             len(layers),
+            min(layers),
+            max(layers),
             num_logical,
             num_physical,
             ep_size,
@@ -2117,6 +2138,11 @@ class EPLBManager:
             return
         next(self._gen)
 
+    def add_commit_listener(self, listener: Callable[[int], None]) -> None:
+        """``listener(layer_id)`` after each layer's placement commits, on the
+        stream the migration ran on, before any later forward reads it."""
+        self._commit_listeners.append(listener)
+
     def trigger_offline_rebalance(self, reason: str = "manual") -> None:
         if not self.enabled:
             return
@@ -2173,7 +2199,18 @@ class EPLBManager:
         physical_load = self.monitor.dump_global_physical_load()
         if physical_load is None:
             return
-        if not self._need_rebalance(physical_load):
+        # One host readback for both the balancedness and the has-load flag.
+        balancedness, has_load = self._compute_balancedness_stats(physical_load)
+        # The window holds no real (non-dummy pure-prefill) load, e.g. only
+        # warm-up/dummy steps ran: a plan from zeros is meaningless, and with
+        # ATOM_EPLB_MAX_REBALANCES it would freeze that placement for good.
+        # Skip without counting and without recording its balancedness. The
+        # flag comes from the all-reduced load, so every rank agrees.
+        if not has_load:
+            logger.info("EPLB gate @interval: window has no load -> SKIP")
+            return
+        self._last_balancedness = balancedness
+        if not self._balancedness_needs_rebalance(balancedness):
             return
         yield from self._execute_rebalance()
 
@@ -2273,7 +2310,8 @@ class EPLBManager:
                     p2p_batch_chunk_size=self._p2p_batch_chunk_size,
                     cuda_stream=None,
                 )
-                # if needed, just refresh relayer expert_map/mask here
+                for listener in self._commit_listeners:
+                    listener(layer_id)
             _chunk_ms = (_time.perf_counter() - _tc) * 1000.0
             logger.info(
                 "EPLB rebalance #%d ep_rank=%d chunk %d/%d layers=%s migrate=%.1fms",
@@ -2327,6 +2365,9 @@ class EPLBManager:
 
     def _need_rebalance(self, physical_load: torch.Tensor) -> bool:
         balancedness = self._compute_balancedness_and_update(physical_load)
+        return self._balancedness_needs_rebalance(balancedness)
+
+    def _balancedness_needs_rebalance(self, balancedness: float) -> bool:
         if balancedness >= self.rebalance_min_balancedness:
             logger.info(
                 "EPLB gate @interval: balancedness=%.3f >= threshold=%.3f -> SKIP",
@@ -2347,6 +2388,15 @@ class EPLBManager:
         return balancedness
 
     def _compute_balancedness(self, physical_load: torch.Tensor) -> float:
+        return self._compute_balancedness_stats(physical_load)[0]
+
+    def _compute_balancedness_stats(
+        self, physical_load: torch.Tensor
+    ) -> tuple[float, bool]:
+        """Return (balancedness, has_load) of the window with ONE host readback.
+
+        has_load: whether the (globally reduced) window holds any load at all.
+        """
         # Per-GPU balancedness of the live placement on THIS window, from the
         # MEASURED per-physical-slot load: sum each GPU's contiguous slot block
         # into a per-(layer, GPU) load, take per-layer mean/max over GPUs, then
@@ -2360,16 +2410,28 @@ class EPLBManager:
         meta = self.live_metadata
         ep = int(meta.ep_size) if meta is not None else 0
         if ep <= 0 or num_p % ep != 0:
-            return 0.0
+            # No per-GPU view: balancedness 0.0 (always rebalance a loaded
+            # window); only the has-load flag needs the device.
+            return 0.0, bool((load_f != 0).any().item())
         perg = load_f.view(num_l, ep, num_p // ep).sum(dim=2)
         per_layer_max = perg.max(dim=1).values
         per_layer_mean = perg.mean(dim=1)
-        per_layer_bal = torch.ones_like(per_layer_mean)
         nonzero = per_layer_max > 0
-        per_layer_bal[nonzero] = per_layer_mean[nonzero] / per_layer_max[nonzero]
+        # torch.where with a safe denominator, not boolean indexing: no
+        # data-dependent shape, so no implicit sync before the readback below.
+        safe_max = torch.where(nonzero, per_layer_max, torch.ones_like(per_layer_max))
+        per_layer_bal = torch.where(
+            nonzero, per_layer_mean / safe_max, torch.ones_like(per_layer_mean)
+        )
         if self.rebalance_balancedness_agg == "mean":
-            return float(per_layer_bal.mean().item())
-        return float(per_layer_bal.min().item())
+            balancedness = per_layer_bal.mean()
+        else:
+            balancedness = per_layer_bal.min()
+        has_load = nonzero.any()
+        balancedness_value, has_load_value = (
+            torch.stack((balancedness, has_load.to(balancedness.dtype))).cpu().tolist()
+        )
+        return float(balancedness_value), bool(has_load_value)
 
 
 def get_eplb_manager(
@@ -2495,8 +2557,9 @@ def with_eplb_forward_monitor(fn):
 def _eplb_owns_layer(meta: Any, layer_id: Any) -> bool:
     """True when ``layer_id`` is one of the MoE layers EPLB places.
 
-    EPLB covers the target model's MoE layers only. Drafter/MTP MoE layers
-    (e.g. the DSpark drafter's layer 61 on DSV4-Pro) are never migrated, so
+    EPLB covers the target model's placed MoE layers only. Layers at or past
+    its ``eplb_layer_end``, and drafter/MTP MoE layers (e.g. the DSpark
+    drafter's layer 61 on DSV4-Pro), are never migrated, so
     their logical ids already are physical ids and their load is not tracked.
     Redundant slots do not change that: an EPLB-routed shared expert is a
     logical id and loads into physical slot e like the routed experts.
@@ -2579,6 +2642,45 @@ def record_eplb_expert_load(layer: Any, topk_physical: torch.Tensor) -> None:
 if _EPLB_HAS_TRITON:
 
     @triton.jit
+    def _eplb_map_ids(
+        lid,  # int64 logical ids; < 0 (pad) kept, >= num_logical: tail
+        row,  # the ids' row, for the forced-remote spread
+        mask,  # lanes to load for
+        dispatch_ptr,
+        l2p_ptr,
+        cnt_ptr,
+        num_logical,
+        id_delta,
+        R,
+        dp_size,
+        dp_rank,
+    ):
+        """Logical -> physical ids, as `eplb_map_logical_to_physical`."""
+        valid = (lid >= 0) & (lid < num_logical)
+        is_tail = lid >= num_logical
+        safe_lid = tl.where(valid, lid, 0)
+        # dispatch: this rank's local physical slot, or -1 => forced remote.
+        mapped = tl.load(dispatch_ptr + safe_lid, mask=mask & valid, other=0).to(
+            tl.int64
+        )
+        # Forced-remote (mapped < 0): spread this rank's tokens across the
+        # expert's replicas at TOKEN granularity via a deterministic Knuth
+        # multiplicative hash of the row's index across the DP group --
+        # each DP rank routes its own rows, so its row r is r * dp_size +
+        # dp_rank (cudagraph-safe, no RNG/counter).
+        need_spread = valid & (mapped < 0)
+        cnt = tl.load(cnt_ptr + safe_lid, mask=mask & valid, other=1).to(tl.int64)
+        cnt = tl.maximum(cnt, 1)
+        token_idx = row.to(tl.int64) * dp_size + dp_rank
+        replica_idx = ((token_idx * 2654435769) & 0xFFFFFFFF) % cnt
+        remote = tl.load(
+            l2p_ptr + safe_lid * R + replica_idx, mask=mask & need_spread, other=0
+        ).to(tl.int64)
+        mapped = tl.where(need_spread, remote, mapped)
+        # valid -> mapped; tail -> lid + id_delta; invalid(<0) -> lid (keep)
+        return tl.where(valid, mapped, tl.where(is_tail, lid + id_delta, lid))
+
+    @triton.jit
     def _eplb_route_kernel(
         ids_ptr,  # [rows, TOP_K]    logical routed ids (in dtype)
         w_ptr,  # [rows, TOP_K]      routed weights (NUM_SHARED only)
@@ -2624,29 +2726,19 @@ if _EPLB_HAS_TRITON:
             tl.store(out_w_ptr + offs, w, mask=mask)
         phys = lid
         if MAP:
-            valid = (lid >= 0) & (lid < num_logical)
-            is_tail = lid >= num_logical
-            safe_lid = tl.where(valid, lid, 0)
-            # dispatch: this rank's local physical slot, or -1 => forced remote.
-            mapped = tl.load(dispatch_ptr + safe_lid, mask=mask & valid, other=0).to(
-                tl.int64
+            phys = _eplb_map_ids(
+                lid,
+                row,
+                mask,
+                dispatch_ptr,
+                l2p_ptr,
+                cnt_ptr,
+                num_logical,
+                id_delta,
+                R,
+                dp_size,
+                dp_rank,
             )
-            # Forced-remote (mapped < 0): spread this rank's tokens across the
-            # expert's replicas at TOKEN granularity via a deterministic Knuth
-            # multiplicative hash of the row's index across the DP group --
-            # each DP rank routes its own rows, so its row r is r * dp_size +
-            # dp_rank (cudagraph-safe, no RNG/counter).
-            need_spread = valid & (mapped < 0)
-            cnt = tl.load(cnt_ptr + safe_lid, mask=mask & valid, other=1).to(tl.int64)
-            cnt = tl.maximum(cnt, 1)
-            token_idx = row.to(tl.int64) * dp_size + dp_rank
-            replica_idx = ((token_idx * 2654435769) & 0xFFFFFFFF) % cnt
-            remote = tl.load(
-                l2p_ptr + safe_lid * R + replica_idx, mask=mask & need_spread, other=0
-            ).to(tl.int64)
-            mapped = tl.where(need_spread, remote, mapped)
-            # valid -> mapped; tail -> lid + id_delta; invalid(<0) -> lid (keep)
-            phys = tl.where(valid, mapped, tl.where(is_tail, lid + id_delta, lid))
         tl.store(out_ids_ptr + offs, phys, mask=mask)
         if RECORD:
             # Histogram-aggregated: one atomic per distinct slot a block saw.
@@ -2704,6 +2796,64 @@ def _append_shared_torch(topk_weights, topk_ids, num_shared, base, weight):
     )
 
 
+@dataclass(frozen=True)
+class EplbRouteTables:
+    """What the route kernels read for a layer EPLB places: fixed-address
+    views into the live metadata (a rebalance commits them in place), so
+    cudagraph-safe."""
+
+    dispatch: torch.Tensor  # [num_logical] this rank's local physical, or -1
+    l2p: torch.Tensor  # [num_logical, num_replicas] replicas (-1 padded)
+    cnt: torch.Tensor  # [num_logical] replica count
+    load: torch.Tensor | None  # [num_physical] pass load counts, None: no record
+    num_logical: int
+    id_delta: int
+    num_physical: int
+    num_replicas: int
+
+
+def eplb_route_tables(layer: Any, device: torch.device) -> EplbRouteTables | None:
+    """The tables `layer`'s routes are placed and recorded with, or None where
+    EPLB does not own the layer (no remap, no record)."""
+    meta = get_live_expert_location_metadata()
+    layer_id = getattr(layer, "layer_id", None)
+    if not _eplb_owns_layer(meta, layer_id):
+        return None
+    dispatch = meta.logical_to_rank_dispatch_physical_map[layer_id]
+    # Full replica table + counts feed the forced-remote token-spread path
+    # (dispatch[e] == -1 -> pick a replica per token).
+    l2p = meta.logical_to_physical_map[layer_id]
+    cnt = meta.logical_replica_count[layer_id]
+    if dispatch.device != device:
+        dispatch = dispatch.to(device)
+    if l2p.device != device:
+        l2p = l2p.to(device)
+    if cnt.device != device:
+        cnt = cnt.to(device)
+    num_logical = int(dispatch.numel())
+    num_physical = int(meta.num_physical_experts)
+    # Record buffer (== _cur_pass_count[layer_id]); None disables it.
+    # eplb_enable is static (server lifetime), so RECORD is a compile-time
+    # constexpr -> cudagraph capture fixes it, no per-step host branch.
+    load = None
+    atom_cfg = get_current_atom_config()
+    if bool(getattr(atom_cfg, "eplb_enable", False)):
+        monitor = get_expert_load_monitor(
+            enabled=True, window_size=atom_cfg.eplb_config.load_window_size
+        )
+        load = monitor.pass_count_buffer(layer_id, num_physical)
+    return EplbRouteTables(
+        dispatch=dispatch,
+        l2p=l2p,
+        cnt=cnt,
+        load=load,
+        num_logical=num_logical,
+        id_delta=num_physical - num_logical,
+        num_physical=num_physical,
+        num_replicas=int(l2p.shape[-1]),
+    )
+
+
 def _eplb_route(
     layer: Any,
     topk_weights: torch.Tensor | None,
@@ -2738,39 +2888,18 @@ def _eplb_route(
     if numel == 0:
         return out_w, out_ids
 
+    tables = eplb_route_tables(layer, topk_ids.device) if owned else None
     dispatch = l2p = cnt = load_buf = None
     num_logical = id_delta = num_physical = num_replicas = 0
-    if owned:
-        # Per-rank dispatch table (int32, [num_logical]); a fixed-address view
-        # into the meta tensor (rebalance writes it in place via copy_), so
-        # cudagraph-safe.
-        dispatch = meta.logical_to_rank_dispatch_physical_map[layer_id]
-        if dispatch.device != topk_ids.device:
-            dispatch = dispatch.to(topk_ids.device)
-        num_logical = int(dispatch.numel())
-        num_physical = int(meta.num_physical_experts)
-        id_delta = num_physical - num_logical
-        # Full replica table + counts feed the forced-remote token-spread path
-        # (dispatch[e] == -1 -> pick a replica per token). Fixed-address meta
-        # views committed in place by update() (like `dispatch`).
-        l2p = meta.logical_to_physical_map[layer_id]
-        cnt = meta.logical_replica_count[layer_id]
-        if l2p.device != topk_ids.device:
-            l2p = l2p.to(topk_ids.device)
-        if cnt.device != topk_ids.device:
-            cnt = cnt.to(topk_ids.device)
-        num_replicas = int(l2p.shape[-1])
-
-        # Resolve record buffer (== _cur_pass_count[layer_id]); None disables
-        # it. eplb_enable is static (server lifetime), so RECORD is a
-        # compile-time constexpr -> cudagraph capture fixes it, no per-step
-        # host branch.
-        atom_cfg = get_current_atom_config()
-        if bool(getattr(atom_cfg, "eplb_enable", False)):
-            monitor = get_expert_load_monitor(
-                enabled=True, window_size=atom_cfg.eplb_config.load_window_size
-            )
-            load_buf = monitor.pass_count_buffer(layer_id, num_physical)
+    if tables is not None:
+        dispatch, l2p, cnt, load_buf = (
+            tables.dispatch,
+            tables.l2p,
+            tables.cnt,
+            tables.load,
+        )
+        num_logical, id_delta = tables.num_logical, tables.id_delta
+        num_physical, num_replicas = tables.num_physical, tables.num_replicas
     record = load_buf is not None
 
     def grid(meta_kw):

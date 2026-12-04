@@ -19,7 +19,11 @@ mod a_pipeline_construction {
     #[test]
     fn test_new_pd_sets_backend_label() {
         let ctx = shared();
-        let p = Pipeline::new_pd(ctx.worker_registry.clone(), ctx.policy_registry.clone());
+        let p = Pipeline::new_pd(
+            ctx.worker_registry.clone(),
+            ctx.policy_registry.clone(),
+            false,
+        );
         let _ = p;
     }
 }
@@ -71,6 +75,7 @@ mod b_execute_chat {
                     request_id: "req-test".to_string(),
                     weight_version: None,
                     cached_tokens: 0,
+                    timing: None,
                 },
             }),
         ]
@@ -300,6 +305,7 @@ mod c_execute_generate {
                     request_id: "req-test".to_string(),
                     weight_version: None,
                     cached_tokens: 0,
+                    timing: None,
                 },
             }),
         ]
@@ -411,6 +417,7 @@ mod d_execute_for_responses {
                     request_id: "req-test".to_string(),
                     weight_version: None,
                     cached_tokens: 0,
+                    timing: None,
                 },
             }),
         ]
@@ -513,6 +520,7 @@ mod e_metrics_labels {
                 request_id: "req-test".to_string(),
                 weight_version: None,
                 cached_tokens: 0,
+                timing: None,
             },
         })]
     }

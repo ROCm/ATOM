@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 import ast
 import re
@@ -10,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from conftest import require_gpu_stack
 
 from atom.models.glm52.mono.config import native_config as glm52_native_config
 from atom.models.glm52.mono.kernels import layout as glm_layout
@@ -43,9 +45,10 @@ def _mono_module(name):
 def _glm_mono_module():
     # `mono.dispatch` reaches `mono.runner`, which imports `model_ops.
     # attention_mla` and so Triton. `stubbed_aiter` covers AITER but not
-    # Triton, and the only automated gate for tests/ is CPU-only, so this
-    # skips there and runs wherever the GPU toolchain is present.
-    pytest.importorskip("triton", reason="mono.runner imports attention_mla")
+    # Triton, whose kernels in attention_mla probe the GPU arch at import, so
+    # this skips on the CPU-only gate and on a host without a GPU, and runs
+    # wherever the GPU toolchain and a GPU are present.
+    require_gpu_stack("triton", reason="mono.runner imports attention_mla")
     return _mono_module("atom.models.glm52.mono.dispatch")
 
 
@@ -62,7 +65,7 @@ def _glm_mono_weights_module():
 
 
 def _glm_mono_runner_module():
-    pytest.importorskip("triton", reason="mono.runner imports attention_mla")
+    require_gpu_stack("triton", reason="mono.runner imports attention_mla")
     return _mono_module("atom.models.glm52.mono.runner")
 
 
@@ -190,7 +193,7 @@ def test_peer_buffer_allocation_failure_is_collective(monkeypatch):
         gathers.append((local, group))
         output[:] = [local, (None, (b"peer-handle", 0))]
 
-    monkeypatch.setattr(runtime.torch, "zeros", fail_allocation)
+    monkeypatch.setattr(runtime, "uncached_bytes", fail_allocation)
     monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
     monkeypatch.setattr(
         torch.distributed,
@@ -225,7 +228,7 @@ def test_peer_buffer_remote_open_failure_is_collective(monkeypatch):
     closed = []
     open_calls = []
     monkeypatch.setattr(runtime.torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(runtime.torch, "zeros", lambda *_args, **_kwargs: Storage())
+    monkeypatch.setattr(runtime, "uncached_bytes", lambda *_args: Storage())
     monkeypatch.setattr(runtime, "get_allocation_base", lambda _address: 0x1000)
     monkeypatch.setattr(runtime, "get_ipc_handle", lambda _base: b"local-handle")
 
@@ -379,7 +382,7 @@ def test_glm_native_fp4_agentx_concurrency_contract():
     "override",
     [
         {"samples": 4},
-        {"tp_size": 8},
+        {"tp_size": 2},
         {"kv_cache_dtype": "auto"},
         {"kv_cache_dtype": "bf16"},
         {"mtp": False},
@@ -410,7 +413,7 @@ def test_glm_announces_samples_once_on_rank_zero(monkeypatch):
     layers = [SimpleNamespace(layer_idx=layer_idx) for layer_idx in (1, 2)]
 
     class FakeOwned:
-        op = object()
+        op = SimpleNamespace(launch="glm5_mono_s5_tp4")
 
         def close(self):
             pass
@@ -430,6 +433,8 @@ def test_glm_announces_samples_once_on_rank_zero(monkeypatch):
         module, "tp_uniform_local_validation", lambda *_args, **_kwargs: None
     )
     monkeypatch.setattr(module.logger, "info", lambda *args: messages.append(args))
+    # a compiled launcher's kernel names: here the fake launcher is its name
+    monkeypatch.setattr(module, "kernel_names", lambda launch: [launch])
 
     def runner():
         value = object.__new__(module.Glm52MonoRunner)
@@ -466,6 +471,7 @@ def test_glm_announces_samples_once_on_rank_zero(monkeypatch):
         ):
             setattr(value, attribute, {})
         value._refused, value._announced = set(), set()
+        value._attention = module.AttentionWeight.FP8_PTPC
         value._cur_pos = None
         value._fused_indexer_on = False
         value._indexer_cp = False
@@ -476,15 +482,19 @@ def test_glm_announces_samples_once_on_rank_zero(monkeypatch):
     assert rank_zero.prepare(5)
     assert rank_zero.prepare(5)
     assert rank_zero.prepare(10)
+    # a width's first forward announces it, once: its kernels by name (a name
+    # carries the build, the fused indexer included), so an arm is verifiable
+    # from its log alone
+    assert messages == []
+    for chunk in (5, 5, 10):
+        rank_zero._announce(chunk)
     rank[0] = 1
-    assert runner().prepare(5)
-    # The announcement names the one thing a build still varies on -- the
-    # indexer, `external` with the fused path off -- so an arm is verifiable
-    # from its log alone. Everything else about the schedule is fixed, so
-    # there is nothing else to say.
+    other = runner()
+    assert other.prepare(5)
+    other._announce(5)
     assert messages == [
-        ("GLM-5.2 MonoKernel on: S=%d chunk=%d indexer=%s", 5, 5, "external"),
-        ("GLM-5.2 MonoKernel on: S=%d chunk=%d indexer=%s", 10, 10, "external"),
+        ("GLM-5.2 MonoKernel on: %s", "glm5_mono_s5_tp4"),
+        ("GLM-5.2 MonoKernel on: %s", "glm5_mono_s5_tp4"),
     ]
     rank_zero.close()
     assert rank_zero._announced == set()
@@ -499,6 +509,18 @@ def test_glm_scaled_fp4_dispatch_contract():
         query_length=5,
     )
     assert config == glm5_tp_config(4)
+
+
+def test_glm_tp8_dispatches_the_reference_shard():
+    # TP8 is the kernel's reference shard (8 heads / 256 intermediate per rank).
+    config = glm52_native_config(
+        samples=4,
+        tp_size=8,
+        kv_cache_dtype="fp8",
+        mtp=True,
+        query_length=4,
+    )
+    assert config == glm5_tp_config(8) == GLM5_CONFIG
 
 
 def test_glm_tp4_geometry_and_padded_graph_ladder():
@@ -547,6 +569,9 @@ def test_glm_q6_sparse_rows_are_intra_request_causal():
 
 def test_glm_tp4_symmetric_and_split_schedule_contracts():
     cfg, samples = glm5_tp_config(4), 12
+    assert glm_layout.uv_by_head(4, 1)
+    assert not glm_layout.uv_by_head(3, 1)
+    assert not glm_layout.uv_by_head(4, 4)
     scratch, symmetric = glm_layout.layout(
         samples, cfg.local_heads, 4, 2048, inter=cfg.inter
     )
@@ -555,12 +580,18 @@ def test_glm_tp4_symmetric_and_split_schedule_contracts():
     assert symmetric["_part_stride"] == part and symmetric["_bytes"] == 4 * part
     stages = dict(
         glm_layout.stage_tasks(
-            samples, cfg.local_heads, 2048, expert_mxfp4=True, inter=cfg.inter
+            samples,
+            cfg.local_heads,
+            2048,
+            expert_mxfp4=True,
+            inter=cfg.inter,
+            uv_by_head=glm_layout.uv_by_head(samples, 1),
         )
     )
     assert stages["split"] == samples * 2 * (
         2048 // glm_layout.sparse_keys_per_task(samples, cfg.local_heads)
     )
+    assert stages["uv"] == samples * cfg.local_heads * 2
     assert stages["ug"] >= samples * 9 * (cfg.inter // glm_layout.UG_TILE)
     assert [glm_layout.down_prefetch_batch(s, True) for s in (4, 5, 6, 8, 12)] == [
         9,
@@ -829,6 +860,7 @@ def test_glm_default_page_size_accepted_and_segmented_refused(monkeypatch):
         decode_context_parallel_size=1,
         prefill_context_parallel_size=1,
         pipeline_parallel_size=1,
+        is_multinode_tp=False,
         enable_expert_parallel=False,
         enable_tbo=False,
         enable_tbo_decode=False,
@@ -1266,6 +1298,70 @@ def test_glm_kernel_routes_every_rope_load_through_the_dtype_switch():
             assert f"{loader}(_rsrc({table})" not in kernel
         assert len(re.findall(rf"ld_rope\(\s*_rsrc\({table}\)", kernel)) == 3
     assert 'if const_expr(rope_dtype == "bf16"):' in kernel
+
+
+def test_glm_down_index_form_follows_units_a_wave():
+    """The routed down keeps main's vector unit indices where a wave owns whole
+    samples or walks at most ``DOWN_VECTOR_INDEX_UNITS`` units, and takes them on
+    scalars past it (where the vector copies, held across the tile loop, spill)."""
+    tp4, tp8 = glm5_tp_config(4).inter, GLM5_CONFIG.inter
+    units = {
+        (tp, s): glm_layout.down_units_per_wave(s, inter, True)
+        for tp, inter in ((4, tp4), (8, tp8))
+        for s in (1, 2, 5, 6, 10)
+    }
+    assert units == {
+        (4, 1): 9, (4, 2): 18, (4, 5): 45, (4, 6): 54, (4, 10): 90,
+        (8, 1): 5, (8, 2): 9, (8, 5): 23, (8, 6): 27, (8, 10): 45,
+    }  # fmt: skip
+    vector = {
+        (tp, s): glm_layout.down_index_vector(s, inter, True)
+        for tp, inter in ((4, tp4), (8, tp8))
+        for s in (1, 2, 4, 5, 6, 8, 10, 12)
+    }
+    scalar = {key for key, is_vector in vector.items() if not is_vector}
+    assert scalar == {(4, 5), (4, 6), (4, 10), (8, 10)}
+    for s in (4, 8, 12):
+        assert glm_layout.down_shared_hoisted(s, True)
+        assert not glm_layout.down_shared_hoisted(s, True, dn_shared_hoist=False)
+
+
+def test_glm_qkv_prefetch_first_within_its_vgpr_budget():
+    """The input projection issues its weights before the input norm up to
+    ``qkv_sample_tile`` samples, unless the weights and the held x exceed
+    ``QKV_PREFETCH_FIRST_VGPRS`` (the BF16-row attention at six samples)."""
+
+    def first(samples, bf16_rows):
+        return glm_layout.qkv_prefetch_first(samples, bf16_rows, 1 if bf16_rows else 2)
+
+    assert [s for s in range(1, 13) if first(s, False)] == [1, 2, 3, 4, 5, 6]
+    assert [s for s in range(1, 13) if first(s, True)] == [1, 2, 3, 4, 5]
+    assert (
+        glm_layout.qkv_prefetch_vgprs(5, True, 1) <= glm_layout.QKV_PREFETCH_FIRST_VGPRS
+    )
+    assert (
+        glm_layout.qkv_prefetch_vgprs(6, True, 1) > glm_layout.QKV_PREFETCH_FIRST_VGPRS
+    )
+    assert (
+        glm_layout.qkv_prefetch_vgprs(6, False, 2)
+        <= glm_layout.QKV_PREFETCH_FIRST_VGPRS
+    )
+
+
+def test_glm_q_b_and_o_staging_words():
+    """q_b's and o's staged activations, the X region's terms: an FP8 byte a
+    value under PTPC, a BF16 pair a word otherwise."""
+    heads = glm5_tp_config(4).local_heads
+    for samples in (1, 6, 12):
+        for ptpc, per_word in ((True, 4), (False, 2)):
+            assert (
+                glm_layout.q_b_stage_words(samples, ptpc) * per_word
+                == samples * glm_layout.Q_LORA
+            )
+            assert (
+                glm_layout.o_stage_words(samples, heads, ptpc) * per_word
+                == samples * heads * glm_layout.V_DIM
+            )
 
 
 def test_glm_mono_kernel_is_always_built_for_atom_bf16_rope_tables():
