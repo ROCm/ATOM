@@ -435,6 +435,8 @@ def cluster(monkeypatch):
     # The flag is opt-in: every test here runs the default synchronous renewal
     # unless it sets ATOM_STORE_ASYNC_RENEW itself.
     monkeypatch.delenv("ATOM_STORE_ASYNC_RENEW", raising=False)
+    # Loads run their windows serially unless a test opts in.
+    monkeypatch.delenv("ATOM_STORE_LOAD_PIPELINE", raising=False)
     cluster = FakeCluster()
     monkeypatch.setattr(store_client, "_new_distributed_store", cluster.new_store)
     monkeypatch.setattr(
@@ -5040,6 +5042,161 @@ def test_in_place_load_unpacks_each_window_once(cluster, make_in_place_worker):
     output = worker.get_finished()
     assert output.finished_loading == {load.load_operation}
     assert output.failed_loading == set()
+
+
+class _FakeDone:
+    """A CPU stand-in for the event recorded after a queued unpack."""
+
+    def __init__(self, stream, log):
+        self.stream, self.done = stream, False
+        log.append(self)
+
+    def query(self):
+        return self.done
+
+    def synchronize(self):
+        self.done = True
+        self.stream.synchronize()
+
+
+def _pipelined_in_place_worker(make_in_place_worker, monkeypatch, mode):
+    """An in-place worker with ``ATOM_STORE_LOAD_PIPELINE=mode`` and the
+    events its queued unpacks record."""
+    monkeypatch.setenv("ATOM_STORE_LOAD_PIPELINE", str(mode))
+    worker, gpu, codec, stream = make_in_place_worker(save_slots=8, load_slots=8)
+    events = []
+    monkeypatch.setattr(
+        worker, "_record_done", lambda stream: _FakeDone(stream, events)
+    )
+    return worker, gpu, codec, stream, events
+
+
+def _free_load_slots(worker):
+    return len(worker._pool._free["load"])
+
+
+@pytest.mark.parametrize("mode", [1, 2])
+def test_pipelined_load_queues_unpacks_and_settles_their_slots(
+    cluster, make_in_place_worker, monkeypatch, mode
+):
+    worker, gpu, codec, stream, events = _pipelined_in_place_worker(
+        make_in_place_worker, monkeypatch, mode
+    )
+    assert worker._unpack_depth == 3  # a quarter of the region per window
+    worker._do_save_req(_save_req(42, 40))
+    codec.calls.clear()
+    destination = list(range(100, 110))
+    load = _load_req(42, hbm=8, lmc=40, block_ids=destination)
+    synced = stream.synchronized
+    worker._do_load_req(load)
+
+    assert gpu.calls == []
+    unpacks = [call[1] for call in codec.calls if call[0] == "unpack"]
+    assert unpacks == [[102, 103, 104, 105], [106, 107, 108, 109]]
+    assert len(events) == 2  # one event per queued unpack, no fence per window
+    if mode == 1:  # reported once the device ran both
+        assert stream.synchronized - synced == 2
+        assert not worker._pending_unpacks() and _free_load_slots(worker) == 8
+    else:  # reported at enqueue; the slots wait
+        assert stream.synchronized == synced
+        assert len(worker._pending_unpacks()) == 2 and _free_load_slots(worker) == 4
+    for chunk in range(1, 5):
+        for half in range(2):
+            source = 2 * chunk + half
+            assert codec.kv[destination[source]] == _page_pattern(source)
+    assert worker.get_finished().finished_loading == {load.load_operation}
+    # Two more loads: never more queued than the region holds, no deadlock.
+    for generation in (1, 2):
+        again = _load_req(
+            42, hbm=8, lmc=40, block_ids=destination, generation=generation
+        )
+        worker._do_load_req(again)
+        assert worker.get_finished().finished_loading == {again.load_operation}
+        assert len(worker._pending_unpacks()) <= 4
+    pool = worker._pool
+    before = len(pool_mod._UNSETTLED_ALLOCATIONS)
+    worker.close()  # settles what is still queued before the pool closes
+    assert len(pool_mod._UNSETTLED_ALLOCATIONS) == before
+    assert all(not slot.leased for slot in pool._slots["load"])
+
+
+@pytest.mark.parametrize("mode", [1, 2])
+def test_pipelined_load_that_fails_settles_its_queued_unpacks_first(
+    cluster, make_in_place_worker, monkeypatch, mode
+):
+    worker, _gpu, _codec, _stream, events = _pipelined_in_place_worker(
+        make_in_place_worker, monkeypatch, mode
+    )
+    worker._do_save_req(_save_req(43, 40))
+    store = worker._client._store
+    get = store.batch_get_into
+    gets = []
+
+    def second_get_misses(names, ptrs, sizes):
+        gets.append(names)
+        if len(gets) == 2:
+            return [store_client.OBJECT_NOT_FOUND] * len(names)
+        return get(names, ptrs, sizes)
+
+    store.batch_get_into = second_get_misses
+    load = _load_req(43, hbm=8, lmc=40, block_ids=list(range(100, 110)))
+    worker._do_load_req(load)
+    assert len(gets) == 2 and len(events) == 1
+    assert all(event.done for event in events)  # waited for before the report
+    assert not worker._pending_unpacks() and _free_load_slots(worker) == 8
+    assert worker.get_finished().failed_loading == {load.load_operation}
+
+
+@pytest.mark.parametrize("mode", [0, 1])
+def test_load_looks_for_the_marker_per_get_unless_pipelined(
+    cluster, make_in_place_worker, monkeypatch, mode
+):
+    worker, _gpu, _codec, _stream, _events = _pipelined_in_place_worker(
+        make_in_place_worker, monkeypatch, mode
+    )
+    worker._do_save_req(_save_req(44, 40))
+    store = worker._client._store
+
+    def looks():
+        return sum(
+            c[0] == "exists" and c[1] == [keys.STORE_TAINT_KEY] for c in store.calls
+        )
+
+    def gets():
+        return sum(c[0] == "get" for c in store.calls)
+
+    looks0, gets0 = looks(), gets()
+    load = _load_req(44, hbm=8, lmc=40, block_ids=list(range(100, 110)))
+    worker._do_load_req(load)
+    # Two windows, two gets; serial: a look before each and one after the
+    # last, pipelined: one before the first and one after the last.
+    assert gets() - gets0 == 2
+    assert looks() - looks0 == (3 if mode == 0 else 2)
+    assert worker.get_finished().finished_loading == {load.load_operation}
+
+
+@pytest.mark.parametrize("raw", ["3", "-1"])
+def test_load_pipeline_refuses_an_unknown_mode(cluster, monkeypatch, raw):
+    monkeypatch.setenv("ATOM_STORE_LOAD_PIPELINE", raw)
+    with pytest.raises(ValueError, match="ATOM_STORE_LOAD_PIPELINE needs 0, 1 or 2"):
+        MooncakeStoreOffloadConnector(_config())
+
+
+def test_load_reported_at_enqueue_needs_the_forward_stream(cluster, monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_LOAD_PIPELINE", "2")
+    monkeypatch.setattr(
+        MooncakeStoreOffloadConnector, "STAGES_ON_FORWARD_STREAM", False
+    )
+    with pytest.raises(ValueError, match="needs copies on the forward stream"):
+        MooncakeStoreOffloadConnector(_config())
+    monkeypatch.setattr(MooncakeStoreOffloadConnector, "STAGES_ON_FORWARD_STREAM", True)
+    worker = MooncakeStoreOffloadConnector(_config())
+    first, second = object(), object()
+    worker.set_forward_stream(first)
+    worker.set_forward_stream(first)
+    with pytest.raises(RuntimeError, match="needs one forward stream"):
+        worker.set_forward_stream(second)
+    worker.close()
 
 
 class _UnreadBlock:
