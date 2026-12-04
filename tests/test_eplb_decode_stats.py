@@ -502,6 +502,19 @@ def test_idle_rank_commits_zero_passes_with_the_group(monkeypatch):
     assert all(manager._real_forwards == 24 for _, manager, *_ in ranks)
 
 
+def test_wrapper_commits_nothing_when_the_group_ran_no_token(monkeypatch):
+    """A non-dummy forward in which no DP rank ran a token (KV receive, idle
+    DP dummies) is neither load nor a step, on any rank."""
+    monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
+    monitor, manager, fired = _setup(interval=4)
+    forward = _wrapped_forward(monkeypatch, manager)
+    for _ in range(10):
+        forward(_runner(0), _batch(0))
+    assert monitor._filled == 0 and manager._real_forwards == 0 and fired == []
+    forward(_runner(6), _batch(0))  # another rank ran tokens: commits
+    assert monitor._filled == 1 and manager._real_forwards == 1
+
+
 def test_prefill_schedule_is_unchanged(monkeypatch):
     """Flag off, a prefill step still commits and advances as before; a
     decode step does neither."""
