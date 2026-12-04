@@ -1092,10 +1092,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # like the other directory knobs.
     "ATOM_RTL_TRACE_DIR": lambda: _optional_path_env("ATOM_RTL_TRACE_DIR"),
     # --- Model Loading ---
-    # Weight cache (docs/environment_variables.md): off, server or daemon.
+    # Weight cache (docs/weight_cache.md): off, server or daemon.
     "ATOM_PRELOAD": _preload_mode,
-    # The launch's name, set by its API server for its own processes.
-    "ATOM_PRELOAD_LAUNCH": lambda: os.getenv("ATOM_PRELOAD_LAUNCH"),
     "ATOM_DISABLE_MMAP": lambda: (
         os.getenv("ATOM_DISABLE_MMAP", "false").lower() == "true"
     ),
