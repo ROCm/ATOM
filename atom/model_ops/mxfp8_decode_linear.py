@@ -42,7 +42,11 @@ def prepare(weight: torch.Tensor, weight_scale: torch.Tensor) -> torch.Tensor | 
     row for this shape (the layer then keeps ``native_quant_linear``)."""
     op = _op()
     n, k = weight.shape
-    if op is None or weight.dtype != torch.float8_e4m3fn or op.config(op.MAX_ROWS, n, k) is None:
+    if (
+        op is None
+        or weight.dtype != torch.float8_e4m3fn
+        or op.config(op.MAX_ROWS, n, k) is None
+    ):
         return None
     scale = op.shuffle_weight_scale(weight_scale.data.contiguous())
     op.warmup(weight, scale)
@@ -63,7 +67,8 @@ def mxfp8_decode_linear(
     decode_scale: torch.Tensor,
 ) -> torch.Tensor:
     """bf16 ``x @ W^T`` of a preshuffled MXFP8 1x32 linear (``prepare``'d): aiter's decode linear at
-    the row counts it serves, else ``native_quant_linear`` (bit for bit today's path)."""
+    the row counts it serves, else ``native_quant_linear`` (bit for bit today's path).
+    """
     n, k = weight.shape
     lead = x.shape[:-1]
     x2 = x.reshape(-1, k)
