@@ -340,3 +340,33 @@ def test_the_mxfp8_fold_refuses_where_aiter_does_not_serve_it(m, monkeypatch):
     monkeypatch.setattr(m.layernorm, "get_gfx_runtime", lambda: "gfx942")
     with pytest.raises(ValueError, match="fused_ar_mxfp8_served"):
         _norm(m, "per_1x32", mxfp8_out=True, fused_allreduce=True)
+
+
+def test_the_folded_mxfp8_norm_returns_the_fused_ops_outputs_in_order(m, monkeypatch):
+    """`GemmaRMSNorm(fused_allreduce=True, mxfp8_out=True)` runs aiter's AR +
+    Gemma RMSNorm + MXFP8 op on its input, residual and raw weight, and hands
+    on `(values, scales, None, residual_out)`: the fused-quant contract
+    `_pre_norm` unpacks."""
+    monkeypatch.setattr(m.layernorm, "get_tensor_model_parallel_world_size", lambda: 4)
+    monkeypatch.setattr(m.layernorm, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(m.layernorm, "_aiter_pull_mxfp8", lambda: True)
+    norm = _norm(m, "per_1x32", mxfp8_out=True, fused_allreduce=True)
+    assert norm.fused_allreduce and norm.mxfp8_quant
+    x, residual = torch.randn(3, 64), torch.randn(3, 64)
+    q, s, res = torch.zeros(3, 64), torch.ones(3, 2), torch.full((3, 64), 2.0)
+    seen = []
+
+    def fused(hidden, resid, n, quant_type, quant_dtype):
+        seen.append((hidden, resid, n, quant_type, quant_dtype))
+        return q, s, res
+
+    monkeypatch.setattr(m.layernorm, "fused_allreduce_gemma_rms_norm_quant", fused)
+    out = norm(x, residual)
+    assert len(out) == 4
+    assert out[0] is q and out[1] is s and out[2] is None and out[3] is res
+    ((hidden, resid, n, quant_type, quant_dtype),) = seen
+    assert hidden is x and resid is residual and n is norm
+    assert (quant_type, quant_dtype) == ("per_1x32", E4M3)
+    # what the draft layer takes from it
+    a, a_scale, r = m.draft._pre_norm(norm, x, residual)
+    assert a is q and a_scale is s and r is res
