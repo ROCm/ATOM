@@ -65,9 +65,23 @@ def test_generate_from_vllm_translates_core_fields(monkeypatch):
     assert cfg.plugin_config.is_sglang is False
 
 
-def _vllm_cfg(additional_config=None):
+def _vllm_cfg(
+    additional_config=None,
+    *,
+    quantization=None,
+    hf_config=None,
+    hf_text_config=None,
+    quant_config=None,
+):
+    model_kwargs = {"model": "m1", "max_model_len": 4096}
+    if quantization is not None:
+        model_kwargs["quantization"] = quantization
+    if hf_config is not None:
+        model_kwargs["hf_config"] = hf_config
+    if hf_text_config is not None:
+        model_kwargs["hf_text_config"] = hf_text_config
     return _Obj(
-        model_config=_Obj(model="m1", max_model_len=4096),
+        model_config=_Obj(**model_kwargs),
         scheduler_config=_Obj(max_num_batched_tokens=2048, max_num_seqs=8),
         cache_config=_Obj(
             gpu_memory_utilization=0.5,
@@ -80,7 +94,7 @@ def _vllm_cfg(additional_config=None):
             rank=1, tensor_parallel_size=2, enable_expert_parallel=False
         ),
         compilation_config=_Obj(mode=3),
-        quant_config=_Obj(name="q"),
+        quant_config=quant_config if quant_config is not None else _Obj(name="q"),
         additional_config=additional_config if additional_config is not None else {},
     )
 
@@ -158,16 +172,13 @@ def test_vllm_online_fp8_flag_bridges_to_atom_online_quant(
     monkeypatch, quant_flag, expected_format
 ):
     _patch_atom_config_module(monkeypatch)
-    vllm_cfg = _vllm_cfg()
-    vllm_cfg.model_config = _Obj(
-        model="m1",
-        max_model_len=4096,
+    vllm_cfg = _vllm_cfg(
         quantization=quant_flag,
         hf_config=_Obj(quantization_config=None),
-    )
-    vllm_cfg.quant_config = _Obj(
-        ignored_layers=["model.layers.0.self_attn.q_proj"],
-        args=_Obj(ignore=["model.layers.1.mlp.down_proj", "lm_head"]),
+        quant_config=_Obj(
+            ignored_layers=["model.layers.0.self_attn.q_proj"],
+            args=_Obj(ignore=["model.layers.1.mlp.down_proj", "lm_head"]),
+        ),
     )
 
     cfg = plugin_config._generate_atom_config_from_vllm_config(vllm_cfg)
@@ -193,13 +204,24 @@ def test_vllm_online_fp8_flag_bridges_to_atom_online_quant(
     assert excludes.count("lm_head") == 1
 
 
+def test_vllm_online_fp8_treats_empty_hf_quant_dict_as_unquantized(monkeypatch):
+    _patch_atom_config_module(monkeypatch)
+    vllm_cfg = _vllm_cfg(
+        quantization="fp8",
+        hf_config=_Obj(quantization_config={}),
+    )
+
+    cfg = plugin_config._generate_atom_config_from_vllm_config(vllm_cfg)
+
+    assert cfg.online_quant_config is not None
+    assert cfg.online_quant_config["global_quant_config"] == "ptpc_fp8"
+
+
 def test_vllm_online_fp8_does_not_override_explicit_additional_config(monkeypatch):
     _patch_atom_config_module(monkeypatch)
     explicit = {"global_quant_config": "mxfp4", "exclude_layer": ["lm_head"]}
-    vllm_cfg = _vllm_cfg({"online_quant_config": explicit})
-    vllm_cfg.model_config = _Obj(
-        model="m1",
-        max_model_len=4096,
+    vllm_cfg = _vllm_cfg(
+        {"online_quant_config": explicit},
         quantization="fp8",
         hf_config=_Obj(quantization_config=None),
     )
@@ -211,10 +233,8 @@ def test_vllm_online_fp8_does_not_override_explicit_additional_config(monkeypatc
 
 def test_vllm_online_fp8_respects_explicit_none_additional_config(monkeypatch):
     _patch_atom_config_module(monkeypatch)
-    vllm_cfg = _vllm_cfg({"online_quant_config": None})
-    vllm_cfg.model_config = _Obj(
-        model="m1",
-        max_model_len=4096,
+    vllm_cfg = _vllm_cfg(
+        {"online_quant_config": None},
         quantization="fp8",
         hf_config=_Obj(quantization_config=None),
     )
@@ -241,6 +261,14 @@ def test_vllm_online_fp8_respects_explicit_none_additional_config(monkeypatch):
             _Obj(name="fp8"),
         ),
         (
+            _Obj(
+                quantization_config=None,
+                text_config={"quantization_config": {"quant_method": "fp8"}},
+            ),
+            _Obj(quantization_config=None),
+            _Obj(name="fp8"),
+        ),
+        (
             _Obj(quantization_config=None),
             _Obj(quantization_config={"quant_method": "fp8"}),
             _Obj(name="fp8"),
@@ -256,15 +284,12 @@ def test_vllm_online_fp8_skips_prequantized_checkpoints(
     monkeypatch, hf_config, hf_text_config, quant_config
 ):
     _patch_atom_config_module(monkeypatch)
-    vllm_cfg = _vllm_cfg()
-    vllm_cfg.model_config = _Obj(
-        model="m1",
-        max_model_len=4096,
+    vllm_cfg = _vllm_cfg(
         quantization="fp8",
         hf_config=hf_config,
         hf_text_config=hf_text_config,
+        quant_config=quant_config,
     )
-    vllm_cfg.quant_config = quant_config
 
     cfg = plugin_config._generate_atom_config_from_vllm_config(vllm_cfg)
 
@@ -276,10 +301,7 @@ def test_vllm_online_fp8_skips_prequantized_checkpoints(
 )
 def test_vllm_non_online_fp8_quant_methods_not_bridged(monkeypatch, quant_flag):
     _patch_atom_config_module(monkeypatch)
-    vllm_cfg = _vllm_cfg()
-    vllm_cfg.model_config = _Obj(
-        model="m1",
-        max_model_len=4096,
+    vllm_cfg = _vllm_cfg(
         quantization=quant_flag,
         hf_config=_Obj(quantization_config=None),
     )
@@ -296,15 +318,12 @@ def test_vllm_online_fp8_excludes_routers_and_conv1d_but_quantizes_mlp_and_attn(
     from atom.config import QuantizationConfig
     from atom.quant_spec import QuantType
 
-    vllm_cfg = _vllm_cfg()
-    vllm_cfg.model_config = _Obj(
-        model="m1",
-        max_model_len=4096,
+    vllm_cfg = _vllm_cfg(
         quantization="fp8",
         hf_config=_Obj(quantization_config=None, torch_dtype=torch.bfloat16),
     )
 
-    online_cfg = plugin_config._resolve_vllm_online_quant_config(vllm_cfg)
+    online_cfg = plugin_config._vllm_online_quant_config(vllm_cfg)
     assert online_cfg is not None
 
     hf_cfg = _Obj(torch_dtype=torch.bfloat16, quantization_config=None)
