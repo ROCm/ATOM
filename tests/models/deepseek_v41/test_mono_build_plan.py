@@ -12,8 +12,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
+require_gpu_stack("aiter")
 pytest.importorskip("flydsl")
 
 from atom.config import DSparkConfig, get_hf_config

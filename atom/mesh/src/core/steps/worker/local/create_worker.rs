@@ -162,7 +162,7 @@ pub(super) fn parse_worker_type(config: &WorkerConfigRequest) -> WorkerType {
     }
 }
 
-fn determine_runtime_type(
+pub(super) fn determine_runtime_type(
     connection_mode: &ConnectionMode,
     data: &LocalWorkerWorkflowData,
     config: &WorkerConfigRequest,

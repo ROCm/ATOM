@@ -65,6 +65,7 @@ from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
+from atom.model_engine.mixed_budget import max_schedulable_decode_bs
 from atom.model_engine.mixed_profile import profile_mixed_memory
 from atom.model_engine.model_setup import (
     build_model,
@@ -209,25 +210,6 @@ MONO_VERIFY_HEAD = "atom.mono.lm_head.head.bind_verify_head"
 # The last PP stage's forward() result while its sampled ids are still being
 # copied to the host (`_defer_pp_last_output`).
 PP_OUTPUT_PENDING = "PP_OUTPUT_PENDING"
-
-
-def max_schedulable_decode_bs(
-    max_num_seqs: int, max_num_batched_tokens: int, full_q_len: int
-) -> int:
-    """Largest decode batch the scheduler can admit.
-
-    `Scheduler.schedule_decode` stops on either of two bounds: `max_num_seqs`
-    sequences, or `max_num_batched_tokens` tokens. It charges every decode
-    sequence the full speculative width `full_q_len` (== ``mtp_k + 1``) up
-    front, whatever query length the step later replays, so dividing by
-    `full_q_len` is exact rather than conservative — and it bounds every
-    smaller q bucket too.
-
-    Lives here so CUDAGraph capture can refuse to build a bucket the scheduler
-    would never hand it. Must stay in step with `schedule_decode`'s
-    `tokens_per_decode_seq`.
-    """
-    return min(max_num_seqs, max_num_batched_tokens // full_q_len)
 
 
 def split_rows_graph_ladder(sizes, step: int, max_bs: int) -> list[int]:
@@ -1623,6 +1605,49 @@ class ModelRunner:
         )
         self.forward(dummy_batch)
         self.tokenID_processor.clean()
+        if dp_size > 1:
+            # A DP-unified decode can use a different LM-head collective from
+            # prefill, with ordinary DP as well as DP attention. Profile it
+            # before KV sizing, including when mixed is off.
+            # Dummy attention needs no KV pool; the head and sampler still run.
+            width = 1 + (
+                spec_config.num_speculative_tokens
+                if spec_config and not self.tokenID_processor.is_pd_producer
+                else 0
+            )
+            decode_bs = max_schedulable_decode_bs(
+                self.config.max_num_seqs, self.config.max_num_batched_tokens, width
+            )
+            if decode_bs:
+                decode_seqs = {}
+                for _ in range(decode_bs):
+                    seq = Sequence([0] * (width + 1), block_size=self.block_size)
+                    seq.type = SequenceType.DECODE
+                    seq.num_cached_tokens = 1
+                    decode_seqs[seq.id] = seq
+                decode_batch = ScheduledBatch(
+                    seqs=decode_seqs,
+                    num_scheduled_tokens=[width] * decode_bs,
+                    total_tokens_num=decode_bs * width,
+                    total_tokens_num_decode=decode_bs * width,
+                    total_seqs_num=decode_bs,
+                    total_seqs_num_decode=decode_bs,
+                    num_spec_step=width - 1,
+                    scheduled_spec_decode_tokens={
+                        rid: np.zeros(width - 1, dtype=np.int32) for rid in decode_seqs
+                    },
+                    is_dummy_run=True,
+                )
+                try:
+                    self.forward(decode_batch)
+                finally:
+                    self.tokenID_processor.clean()
+                logger.info(
+                    "%s: DP decode warmup %d reqs x %d tokens before KV sizing",
+                    self.label,
+                    decode_bs,
+                    width,
+                )
         torch.cuda.empty_cache()
         logger.info(
             f"{self.label}: warmup_model {time.time() - start_time:.2f} seconds with {num_seqs} reqs {total_tokens_num} tokens"

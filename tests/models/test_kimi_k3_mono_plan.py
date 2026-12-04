@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import gpu_stack_import
 
 from atom.models.kimi_k3.mono.config import (
     ATTN_RES_BLOCK,
@@ -45,7 +46,7 @@ def test_tp8_shard_matches_the_kernel_constants():
 
 
 def test_tp8_moe_widths_match_the_kernel_constants():
-    moe = pytest.importorskip("atom.models.kimi_k3.mono.kernels.stages.moe")
+    moe = gpu_stack_import("atom.models.kimi_k3.mono.kernels.stages.moe")
     d = Dims(8)
     assert (d.inter, d.sh_inter, d.up_n) == (moe.RI, moe.SI, moe.UP_N)
 
@@ -291,7 +292,7 @@ BUILD_ROWS = (8, 16)
 def _single_pass_items(s: int) -> dict[str, int]:
     kda = pytest.importorskip("atom.models.kimi_k3.mono.kernels.attention.kda")
     back = pytest.importorskip("atom.models.kimi_k3.mono.kernels.attention.back")
-    moe = pytest.importorskip("atom.models.kimi_k3.mono.kernels.stages.moe")
+    moe = gpu_stack_import("atom.models.kimi_k3.mono.kernels.stages.moe")
     ns = ATTN_RES_BLOCK + 1  # the most sources an AttnRes seam ever mixes
     return {
         "kda.stage_mix mix": s * kda.QC,

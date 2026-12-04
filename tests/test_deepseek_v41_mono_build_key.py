@@ -3,15 +3,16 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Every V4.1 mono build parameter reaches FlyDSL's JIT cache key: a build that
 differs in any one field is compiled anew, not served another build's binary.
-Compile-only for gfx950, no GPU launch."""
+Compile-only for gfx950, no GPU launch; the kernels' modules import only where
+the GPU stack does."""
 
 import dataclasses
 import pathlib
 
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
-pytest.importorskip("flydsl")
+require_gpu_stack("aiter", "flydsl")
 
 from atom.models.deepseek_v41.mono.kernels import attn_post as k2a
 from atom.models.deepseek_v41.mono.kernels import attn_pre as k1

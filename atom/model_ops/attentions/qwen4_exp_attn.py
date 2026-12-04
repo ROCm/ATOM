@@ -815,6 +815,11 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
         super().finish_decode(
             batch, attn_metadata, running_bs, running_tokens, max_seqlen_q
         )
+        if batch.is_dummy_run:
+            # QSA uses its scratch profiling path until the serving pool exists.
+            attn_metadata.qsa_metadata = None
+            attn_metadata.ple_metadata = None
+            return
         attn_metadata.qsa_metadata = self._finish_qsa(
             attn_metadata,
             running_bs,
