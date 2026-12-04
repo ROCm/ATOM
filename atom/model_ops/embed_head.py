@@ -396,6 +396,69 @@ class ParallelLMHead(VocabParallelEmbedding):
         bias = None if self.bias is None else self.bias[vocab]
         return tgemm.mm(x, self.weight[vocab], bias)
 
+    @staticmethod
+    def payload_fits_row(x: torch.Tensor, payload: torch.Tensor) -> bool:
+        """Whether ``payload``'s bytes fit in one row of ``x``, the extra row
+        `_dp_gathered_shard_logits` carries it in."""
+        return payload.numel() * payload.element_size() <= (
+            x.shape[1] * x.element_size()
+        )
+
+    def _dp_gathered_shard_logits(
+        self,
+        x: torch.Tensor,
+        dp_group,
+        *,
+        pad: int = 0,
+        payload: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Every DP rank's rows over this rank's vocab slice: all-gather ``x``
+        ``[rows, dim]`` over ``dp_group`` (every rank the same ``rows``) and
+        project the ``[dp * rows, dim]`` rank-major result onto the slice ->
+        ``[dp * rows, V / dp]``.
+
+        ``pad`` zero rows are appended to the GEMM's ``M`` and dropped from its
+        output: the pad `dp_vocab_shard_pad.shard_gemm_pad` measured to keep
+        the slice bit-identical to the replicated head's.
+
+        ``payload`` (at most one row's bytes, `payload_fits_row`) rides the
+        same collective as one extra row, copied as raw bytes so no value of
+        it is ever read as a (possibly NaN) float; every rank's comes back as
+        ``[dp, *payload.shape]``, else None.
+        """
+        world, rank = dp_group.world_size, dp_group.rank_in_group
+        use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
+        rows, dim = x.shape
+        payloads = None
+        if payload is None:
+            # [rows, dim] -> [dp * rows, dim] (rank-major concat).
+            gathered = dp_group.all_gather(x.contiguous(), dim=0, use_custom=use_custom)
+            if pad:
+                gathered = torch.cat([gathered, gathered.new_zeros(pad, dim)])
+        else:
+            payload_bytes = payload.contiguous().reshape(-1).view(torch.uint8)
+            nbytes = payload_bytes.numel()
+            send = x.new_zeros(rows + 1, dim)
+            send[:rows].copy_(x)
+            send[rows].view(torch.uint8)[:nbytes].copy_(payload_bytes)
+            sent = dp_group.all_gather(send, dim=0, use_custom=use_custom)
+            sent = sent.view(world, rows + 1, dim)
+            payloads = (
+                sent[:, rows]
+                .contiguous()
+                .view(torch.uint8)[:, :nbytes]
+                .contiguous()
+                .view(payload.dtype)
+                .reshape(world, *payload.shape)
+            )
+            gathered = x.new_empty(world * rows + pad, dim)
+            gathered[world * rows :].zero_()
+            gathered[: world * rows].view(world, rows, dim).copy_(sent[:, :rows])
+        logits = self._vocab_shard_logits(gathered, rank, world)
+        if pad:
+            logits = logits[: world * rows]
+        return logits, payloads
+
     def _sp_sharded_logits(self, x: torch.Tensor) -> torch.Tensor:
         """Every Ulysses SP rank (TP1) holds the same rows here: project them
         onto this rank's vocab slice and gather the slices, rather than have
@@ -473,10 +536,8 @@ class ParallelLMHead(VocabParallelEmbedding):
         if local_rows < max_rows:
             x = torch.cat([x, x.new_zeros(max_rows - local_rows, x.shape[1])], dim=0)
 
-        # [max_rows, dim] -> [dp_size * max_rows, dim] (rank-major concat).
-        gathered = dp_group.all_gather(x.contiguous(), dim=0, use_custom=use_custom)
         # [dp_size * max_rows, V/dp]
-        logits_shard = self._vocab_shard_logits(gathered, dp_rank, dp_size)
+        logits_shard, _ = self._dp_gathered_shard_logits(x, dp_group)
         start = dp_rank * max_rows
 
         if mode == "argmax":

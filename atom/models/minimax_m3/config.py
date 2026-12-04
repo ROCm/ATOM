@@ -137,9 +137,8 @@ def validate_runtime_config(config):
             f"{config.prefill_context_parallel_size} (> 1)"
         )
     if kv in FP4_CACHE_DTYPES and index != kv:
-        # `sparse_pa_{mxfp4,nvfp4}` walk every row of q; only the matching FP4 index
-        # scorer is sized to those rows, the other index caches' selectors can leave
-        # some unwritten. An FP4 index under a different FP4 KV is no pairing either.
+        # an FP4 KV runs with its own FP4 index only: no other pairing has been
+        # validated. An FP4 index under a different FP4 KV is no pairing either.
         raise ValueError(
             f"--kv-cache-dtype {kv} needs --index-cache-dtype {kv}, got {index}"
         )

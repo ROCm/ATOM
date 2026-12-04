@@ -631,6 +631,21 @@ def _leftover_meta(model: nn.Module) -> list[str]:
     return left
 
 
+def run_post_load_hooks(model: nn.Module) -> int:
+    """Each module's ``post_load()``, once its weights are final, in the serving
+    process only: after a checkpoint load (``ModelRunner._build_and_load_model``)
+    and after a weight-cache hit (the client), which never re-runs
+    ``process_weights_after_loading``. Never inside the daemon's load: its
+    process changes would be exported to every client."""
+    n = 0
+    # children first: a parent's hook sees what its children's hooks decided
+    for mod in reversed(list(model.modules())):
+        if callable(getattr(type(mod), "post_load", None)):
+            mod.post_load()
+            n += 1
+    return n
+
+
 def _run_prepare_finalize(model: nn.Module) -> int:
     from atom.model_ops.moe import FusedMoEMethodBase
 

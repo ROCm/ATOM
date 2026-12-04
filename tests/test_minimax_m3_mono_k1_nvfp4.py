@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Mono K1 over NVFP4 pages (gfx950): the standalone K1 build with ``kv_nvfp4`` /
 ``index_nvfp4`` against the FP8 build on the same inputs, and against the reference
 trees' kernels on the pages it wrote:
@@ -54,6 +55,7 @@ from atom.models.minimax_m3.mono.kernels.pre_attn import (
     SCRATCH_BYTES,
     SCRATCH_QKV,
     V_OFF,
+    K1Build,
     build_pre_attn_kernel,
 )
 from atom.mono.runtime.uncached import uncached_bytes
@@ -193,8 +195,12 @@ class _Case:
         scratch.zero_()
         # the index scores read per-token tables (q_len 1: a row a request)
         launch = build_pre_attn_kernel(
-            1e-6, SM_SCALE, 0, 1, t, kv_nvfp4=nvfp4, index_nvfp4=nvfp4
-        )
+            K1Build(
+                tokens=t, init_blocks=0, local_blocks=1, index_heads=1,
+                index_own=0, timeline=False, dense=False, plain_norm=False,
+                eps=1e-6, sm_scale=SM_SCALE, kv_nvfp4=nvfp4, index_nvfp4=nvfp4,
+            )
+        )  # fmt: skip
         args = K1_ABI.pack(
             dict(
                 ar=self.ar.data_ptr(), res=self.res.data_ptr(), h_out=h_out.data_ptr(),

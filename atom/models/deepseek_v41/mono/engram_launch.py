@@ -47,9 +47,9 @@ def _engram_served(block) -> bool:
 
 
 class MonoEngram:
-    """The Engram layers the launch serves (layer id -> block), their shared
-    buffers (the projection's partials, the gated residual) and an S-row
-    step's build."""
+    """The Engram layers the launch serves (layer id -> block), their norm's
+    epsilon (an S-row step's build: ``StepPlan.engram_key``) and their shared
+    buffers (the projection's partials, the gated residual)."""
 
     @classmethod
     def bind(cls, model, tp: int, max_rows: int, dev) -> "MonoEngram | None":
@@ -66,19 +66,12 @@ class MonoEngram:
         return cls(blocks, eps.pop(), tp, max_rows, dev)
 
     def __init__(self, blocks: dict, eps: float, tp: int, max_rows: int, dev) -> None:
-        self.blocks, self.eps, self.tp = blocks, eps, tp
+        self.blocks, self.eps = blocks, eps
         self.max_rows = max_rows
         self.parts = uncached_bytes(eg.parts_bytes(max_rows, tp), dev)
         self.out = torch.empty(
             1, max_rows, HC, HIDDEN, dtype=torch.bfloat16, device=dev
         )
-
-    def build(self, rows: int, split: bool):
-        """The launcher of an S-row step's gate over ``rows`` rows (``split``:
-        a column-sharded step, every rank its columns of every row; else the
-        rows' every column)."""
-        key = eg.EngramBuild(rows=rows, tp=self.tp, eps=self.eps, split=split)
-        return eg.build_engram(key)
 
     def launch(self, launcher, layer_id, state, metadata, peer_args, t0=0) -> bool:
         """``state`` (owing its post) through the layer's gate into ``out``,

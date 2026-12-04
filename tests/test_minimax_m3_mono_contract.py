@@ -31,16 +31,24 @@ WIDE_TOKENS = 8  # the expert-grouped MoE
 
 @pytest.fixture(scope="module")
 def traces():
+    """{name: a build's trace}."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("ARCH", "gfx950")
         patch.setenv("FLYDSL_GPU_ARCH", "gfx950")
-        fused = contract.build_layer(TOKENS, INDEX_HEADS, fused_shared=True)
-        fused_wide = contract.build_layer(WIDE_TOKENS, 1, fused_shared=True)
+        launchers = {
+            "layer": (contract.build_layer(TOKENS, INDEX_HEADS), K4_ABI),
+            "fused": (
+                contract.build_layer(TOKENS, INDEX_HEADS, fused_shared=True),
+                K4_ABI,
+            ),
+            "fused_wide": (
+                contract.build_layer(WIDE_TOKENS, 1, fused_shared=True),
+                K4_ABI,
+            ),
+            "dense": (contract.build_dense(TOKENS), DENSE_POST_ABI),
+        }
         return {
-            "layer": trace(contract.build_layer(TOKENS, INDEX_HEADS), K4_ABI),
-            "fused": trace(fused, K4_ABI),
-            "fused_wide": trace(fused_wide, K4_ABI),
-            "dense": trace(contract.build_dense(TOKENS), DENSE_POST_ABI),
+            name: trace(launcher, abi) for name, (launcher, abi) in launchers.items()
         }
 
 

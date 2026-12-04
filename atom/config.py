@@ -2079,8 +2079,9 @@ def indexer_cp_unsupported_reason(
     num_kv_heads: int,
     sparse_block_size: int,
     dcp_size: int,
-    enable_tbo: bool,
+    enable_tbo_decode: bool,
     plugin_mode: bool = False,
+    dp_attention: bool = False,
 ) -> str | None:
     """Why MiniMax-M3 indexer-only context parallelism cannot run here, or None.
 
@@ -2108,6 +2109,13 @@ def indexer_cp_unsupported_reason(
         # error. ``indexer_cp_enabled`` refuses them at runtime; this clears the
         # flag so nothing downstream (log line, compile hash) disagrees.
         return "plugin mode (the vLLM/SGLang bridges keep the TP indexer path)"
+    if dp_attention:
+        # `tp_size` is still -tp here: CoreManager folds it into DP later, and each
+        # rank then runs attention at TP 1 with every index head and no replica.
+        return (
+            "--enable-dp-attention (attention runs at TP 1: each rank scores all "
+            "index heads over its own requests, so no index K is replicated)"
+        )
     if dcp_size > 1:
         return (
             "decode_context_parallel_size > 1 (KV-cache DCP owns the context "
@@ -2140,10 +2148,11 @@ def indexer_cp_unsupported_reason(
     # TP's N is 16 for every qlen <= 16 (flat: 90.2/92.2/90.8us at q=1/4/8)
     # while CP's doubles at q=5 (20.3/20.4/24.0us). q=4 is CP's exact fill point
     # and free; q=8 costs it 17% for nothing. Pair this flag with MTP3.
-    if enable_tbo:
+    if enable_tbo_decode:
         # Two ubatch threads issuing all-to-alls on one group with no ordering
-        # discipline deadlock.
-        return "TBO (two-batch overlap)"
+        # discipline deadlock. The exchange runs in decode top-k only, so
+        # prefill-only TBO keeps it.
+        return "decode TBO (two-batch overlap)"
     return None
 
 
@@ -2790,6 +2799,14 @@ class Config:
                 "moe_backend='mega' owns its MoRI transport and cannot use the "
                 "experimental RCCL prepare/finalize backend"
             )
+        # MegaMoE returns each rank the full routed sum of its own rows. Under TP
+        # attention every rank holds the same rows, and the MoE's TP all-reduce
+        # would add that sum once per rank.
+        if self.tensor_parallel_size > 1 and not self.enable_dp_attention:
+            raise ValueError(
+                "moe_backend='mega' needs distinct rows on each expert-parallel "
+                "rank; pass --enable-dp-attention with -tp > 1"
+            )
 
     def _resolve_dcp_comm_backend(self) -> None:
         """``dcp.comm_backend="auto"``: the mailbox combine where it has been
@@ -3308,8 +3325,9 @@ class Config:
                 getattr(text_cfg, "num_key_value_heads", 0),
                 sparse_cfg.get("sparse_block_size", 0),
                 self.decode_context_parallel_size,
-                self.enable_tbo or self.enable_tbo_decode,
+                self.enable_tbo_decode,
                 is_plugin_mode(),
+                dp_attention=self.enable_dp_attention,
             )
             if indexer_cp_off is not None:
                 logger.warning(

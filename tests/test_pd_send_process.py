@@ -39,6 +39,7 @@ from test_mha_landing import (  # noqa: F401 - host_gather, host_streams: autous
     mc,
 )
 
+from atom.config import KVCacheTensor
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.mooncake import send_process as sp
 from atom.kv_transfer.disaggregation.staging_config import staging_reserve_bytes
@@ -61,6 +62,9 @@ def harness_connector_module(monkeypatch):
     monkeypatch.setitem(sys.modules, mc.__name__, mc)
     monkeypatch.setattr(package, "mooncake_connector", mc, raising=False)
     monkeypatch.delenv("ATOM_PD_SEND_PROCESS", raising=False)
+    # Early handoff is on by default and the send process refuses it; a send
+    # process deployment sets ATOM_PD_EARLY_HANDOFF=0, as these tests do.
+    monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "0")
 
 
 @pytest.fixture
@@ -275,7 +279,7 @@ def assert_same(child, inproc):
 
 
 def write_done(pp_rank, success, landed_slots):
-    return {
+    message = {
         "request_id": 21,
         "pp_rank": pp_rank,
         "tp_rank": 0,
@@ -284,6 +288,9 @@ def write_done(pp_rank, success, landed_slots):
         "landed_slots": landed_slots,
         "prefill_handoff": None,
     }
+    if not success:  # every failure here fails before posting a write
+        message["started_writes"] = False
+    return message
 
 
 # ---- T1: the send process's connector sends what the stage sends today ----
@@ -766,7 +773,7 @@ def test_registration_hands_the_pool_to_the_send_process_and_registers_nothing(
         pages=[PageRegion(region, view=view)], slot_regions=[], swa_block_regions=[]
     )
     transfer.set_block_count(12)
-    stage.register_kv_caches({"layer": None}, transfer_tensors=transfer)
+    stage.register_kv_caches({"layer": KVCacheTensor(0)}, transfer_tensors=transfer)
     assert started == [(stage, {0: view})] and stage._send_process == "link"
     stage.transfer_engine.batch_register_memory.assert_not_called()
     stage.transfer_engine.register_memory.assert_not_called()

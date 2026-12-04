@@ -182,6 +182,11 @@ class KVConnectorSchedulerBase(ABC):
         """First destination block for this PD load; None for other loads."""
         return None
 
+    def supplies_state(self, seq: Any) -> bool:
+        """Whether this connector writes `seq`'s per-request state whole into
+        its slot, so admission resumes none of this node's own."""
+        return False
+
     @abstractmethod
     def get_num_new_matched_tokens(self, seq: Any) -> tuple[int, bool]:
         """Check if *seq* needs remote KV prefill.

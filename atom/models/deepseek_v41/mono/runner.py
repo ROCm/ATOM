@@ -18,10 +18,8 @@ the layer or the step); before an Engram layer the original Engram runs.
 """
 
 import logging
-import math
 import struct
-from dataclasses import dataclass, field, replace
-from functools import partial
+from dataclasses import replace
 
 import torch
 from aiter.dist.parallel_state import (
@@ -38,11 +36,13 @@ from atom.model_ops.deepseek_v41.candidate_table import candidate_block_table
 from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
 from atom.model_ops.deepseek_v41.mhc import SinglePassHCState, initial_pre_mix
 from atom.model_ops.embed_head import VocabParallelEmbedding
+from atom.model_ops.eplb import add_eplb_commit_listener
+from atom.model_ops.moe import MegaMxfp4MoEMethod
 from atom.model_ops.peer_embedding import shared_peer_embedding
 from atom.model_ops.v4_kernels.paged_decode import LOG2E
 from atom.model_ops.verify_ids import IdVerifiers
-from atom.models.deepseek_v41.config import AttentionMode
 from atom.models.deepseek_v41.dspark import DeepseekV41DSpark
+from atom.models.deepseek_v41.mono import build_plan
 from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.check import (
     check_front,
@@ -53,71 +53,50 @@ from atom.models.deepseek_v41.mono.check import (
     decode_keys,
 )
 from atom.models.deepseek_v41.mono.compress_launch import MonoCompressor
-from atom.models.deepseek_v41.mono.config import MAX_MOE_ROWS, MAX_ROWS
 from atom.models.deepseek_v41.mono.draft_ctx_launch import MonoDraftContext
 from atom.models.deepseek_v41.mono.engram_launch import MonoEngram
+from atom.models.deepseek_v41.mono.eplb_gate import bind_eplb_gates
 from atom.models.deepseek_v41.mono.head_launch import bind_lm_head
 from atom.models.deepseek_v41.mono.kernels import attn_post as k2a
 from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
 from atom.models.deepseek_v41.mono.kernels import col_gather as cg
-from atom.models.deepseek_v41.mono.kernels import compress as cp
 from atom.models.deepseek_v41.mono.kernels import debug as kernel_debug
-from atom.models.deepseek_v41.mono.kernels import draft_ctx as dc
-from atom.models.deepseek_v41.mono.kernels import engram as eg
 from atom.models.deepseek_v41.mono.kernels import layer as kl
 from atom.models.deepseek_v41.mono.kernels import layer_post as k2
 from atom.models.deepseek_v41.mono.kernels import moe as k2b
-from atom.models.deepseek_v41.mono.kernels.dims import UG_PART, Dims, kvrow_bytes
+from atom.models.deepseek_v41.mono.kernels.dims import Dims, kvrow_bytes
 from atom.models.deepseek_v41.mono.kernels.index_query import (
     QS_BYTES,
     QS_M_TILES,
 )
-from atom.models.deepseek_v41.mono.kernels.moe_shape import EXPERTS, TOPK
-from atom.models.deepseek_v41.mono.kernels.peer_layout import peer_bytes, plain_layout
-from atom.models.deepseek_v41.mono.kernels.token_par import own_rows
-from atom.models.deepseek_v41.mono.numa_plan import numa_table
+from atom.models.deepseek_v41.mono.kernels.peer_layout import (
+    EPOCH_AT,
+    MOE_TAG0,
+    POST_TAG0,
+    peer_bytes,
+    plain_layout,
+)
 from atom.models.deepseek_v41.mono.step_meta import KMETA, write_step_meta
-from atom.models.deepseek_v41.mono.weights import bind_model
-from atom.mono.lm_head import kernel as lk
+from atom.models.deepseek_v41.mono.weights import bind_model, refuse_unsorted_experts
 from atom.mono.plan.execution import BLOCKS
 from atom.mono.plan.layout import NUMA_PAGE
-from atom.mono.runtime.aux_taps import AuxTaps, bind_aux_taps
+from atom.mono.plan.shard import own_rows
+from atom.mono.runtime.aux_taps import AuxTaps, aux_tap_layer_ids, bind_aux_taps
+from atom.mono.runtime.code_objects import COMPILED_CODE
 from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
 from atom.mono.runtime.debug import DIAG_BYTES, given_up_waits, raise_if_given_up
 from atom.mono.runtime.lifecycle import owned_peer_buffer
 from atom.mono.runtime.mailboxes import StepMailboxes
 from atom.mono.runtime.numa import scratch_word
 from atom.mono.runtime.step_begin import ZERO_ALIGN
+from atom.mono.runtime.step_kernels import StepKernels, StepLaunchers
 from atom.mono.runtime.timeline import LayerTimeline
-from atom.mono.runtime.uncached import uncached_bytes
-from atom.mono.runtime.widths import WidthBuilds
+from atom.mono.runtime.uncached import hand_off, uncached_bytes
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
 
-# token parallel from this many rows (and a multiple of the TP size), by TP
-# size: the sublayers' all-reduces become reduce-scatters, the per-token stages
-# run on each rank's own tokens. Below it the gather's extra hop costs more than
-# a rank's few tokens save; at TP 2 it never paid (12-48 rows: a K2 equal or
-# 0.5-4.9 us slower), so a TP size not here runs without it
-TOK_PAR_FROM = {4: 12}
-# ... where the layer kernel serves the step (``_layer_capable``): below it the
-# layer kernel's seams fold a rank's columns instead (``_shard``). TP4 from 12:
-# the sharded 12-row K1 (``attn_pre_s12_..._sh1``) spills 68 B of scratch a
-# lane, which ``_lean_rows`` cannot leave out, so the whole width was refused
-# and its steps (two requests) took the original path; token parallel 12 rows
-# build as 24-48 do
-LAYER_TOK_PAR_FROM = {4: 12}
-# the widths below which the layer kernel serves an index-only layer
-# (``_fuses``): the layer build with the indexer uses scratch at TP4 from 24
-# rows, at TP8 at 30 (25..29, no served width, never built: kept out); a TP
-# size not here runs those layers as K1 then K2
-INDEX_LAYER_BELOW = {4: 24, 8: 25}
-
-# K2a's and K2b's mailbox tags start past every layer's K1 and K2a
-POST_TAG0 = 64
-MOE_TAG0 = 128
 # the step's row buffers, allocated for the widest step (``_allocate``,
 # ``_place_index_outputs``) and narrowed to a step's rows (``_use_rows``): each
 # with its row dim
@@ -142,36 +121,10 @@ def _rows(x, dim, s):
     return x.narrow(dim, 0, s)
 
 
-@dataclass(frozen=True)
-class RowsBuild:
-    """The kernels of an S-row step: K1's build a layer and their launchers,
-    and K2 (or, with ``check``, K2a and K2b apart)."""
-
-    keys: list
-    launchers: dict
-    layer_post: object = None
-    # ``layer_post``'s build key (``_lean_rows`` rebuilds it)
-    post_key: object = None
-    attn_post: object = None
-    moe: object = None
-    # K1 key -> the layer kernel of K1 and K2 in one launch (``_fuses``)
-    layers: dict = field(default_factory=dict)
-    # a sharded step's column gathers (``_gather_cols``): ``col_gather.State``
-    # -> its launcher
-    gathers: dict = field(default_factory=dict)
-    # the compressing layers' compressor (``MonoCompressor``): ratio -> its
-    # launcher
-    compress: dict = field(default_factory=dict)
-    # the final norm and LM head (``MonoLmHead``), None where not served
-    head: object = None
-    # a sharded step's Engram gate (``MonoEngram``), None where not served
-    engram: object = None
-    # the draft's context KV write (``MonoDraftContext``), None where not served
-    ctx: object = None
-
-
-# the layers whose attention norm has other readers (the compressor, the indexer)
-_FEEDS_INDEX = (AttentionMode.FULL, AttentionMode.REINDEX)
+def optional_launcher(launchers: StepLaunchers, key):
+    """The launcher of ``key`` among a step's ``launchers``; None where the
+    plan has no such build for the step (``key`` None: the original path)."""
+    return None if key is None else launchers[key]
 
 
 def _draft_of(drafter):
@@ -192,15 +145,13 @@ class V41MonoDecodeRunner:
     """Binds every rank's weights and buffers, or none: a rank that cannot is a
     refusal every rank agrees on (``group_agree``) before anything collective.
 
-    A step is up to ``max_rows`` rows, whatever requests they belong to (a
-    row's window comes from its own batch id, ``write_step_meta``); the buffers
-    hold the widest and every width has its own kernel builds. The rows, the
-    routing, the K1 builds and where RoPE positions come from are the target's
-    here; ``draft_runner.DraftMonoRunner`` sets its own."""
+    A step is up to the runner's ``plan`` (``build_plan.StepPlan``)
+    ``max_rows`` rows, whatever requests they belong to (a row's window comes
+    from its own batch id, ``write_step_meta``); the buffers hold the widest
+    and every width runs the builds its plan names (``StepPlan.kernels``),
+    each launched by its key. The plan and where RoPE positions come from are
+    the target's here; ``draft_runner.DraftMonoRunner`` sets its own."""
 
-    max_rows = MAX_ROWS
-    experts, topk = EXPERTS, TOPK
-    ug_groups = 2
     # the compressing layers' compressor in one launch (``compress_launch``);
     # None: the original compressor
     compressor = None
@@ -214,7 +165,8 @@ class V41MonoDecodeRunner:
     # (``draft_ctx_launch``); None: the draft's ``write_context_kv``
     draft_ctx = None
     # the launches a rank binds or leaves to the original path on its own
-    # (None: not served): served on every rank of the group or on none
+    # (None: not served): served on every rank of the group or on none, their
+    # builds the plan's where served (``_with_optional_keys``)
     optional_launches = ("lm_head", "engram", "draft_ctx")
     # the embedding read from every rank's vocab shard (``_bind_embedding``);
     # None: the module's own
@@ -224,98 +176,94 @@ class V41MonoDecodeRunner:
     # runner's copy of the forward's output into it is a no-op; None: a
     # buffer of the runner's own
     outputs = None
-    # below this many rows an ug task takes one FP4 group, not ug_groups: a
-    # small step's tasks end closer together. The outputs are the same to the
-    # bit either way
-    fine_ug_below = 4
-
-    # ... and past one token tile up to this many, where every token's x is
-    # resident (``moe.ug_x_resident``: the tasks read it in place, more of
-    # them balance better)
-    fine_ug_tiled_max = 22
-
-    # ... and wherever ``ug_groups`` would leave a slot fewer ug tasks than
-    # this: an expert's slice on a rank narrows as TP grows while the CTAs
-    # streaming it do not, so fewer, larger tasks leave CTAs idle and each
-    # task bound by one CTA's streaming rate
-    min_ug_parts = 8
-
-    @classmethod
-    def ug_groups_at(cls, rows: int, tok_par: bool, inter: int) -> int:
-        """An ug task's FP4 groups for a MoE of ``rows`` rows (``tok_par``: a
-        token-parallel step's) whose experts are ``inter`` columns a rank: one
-        below ``fine_ug_below``, where every token's x is resident up to
-        ``fine_ug_tiled_max``, and where ``ug_groups`` would give a slot fewer
-        than ``min_ug_parts`` tasks; else ``ug_groups``."""
-        fine = (
-            rows < cls.fine_ug_below
-            or (k2b.ug_x_resident(rows, tok_par) and rows <= cls.fine_ug_tiled_max)
-            or inter // (UG_PART * cls.ug_groups) < cls.min_ug_parts
-        )
-        return 1 if fine else cls.ug_groups
-
-    # the index plane is FP4: K1 quantizes the indexer query for, and K2a
-    # scores with, ``index_score_fp4``
-    index_fp4 = False
-    index_layout = "fp8"
 
     def __init__(
-        self, model, drafter, max_model_len: int, index_fp4: bool, outputs,
-        sampling, draft_context: bool = True,
+        self, model, drafter, plan: build_plan.StepPlan, outputs, verify_inputs,
+        draft_context: bool = True,
     ) -> None:  # fmt: skip
-        # the forward's output buffer; the step's staged (temperatures, top-p)
-        # the mono LM head draws by, None where the owner verifies otherwise
-        # (no head bound); whether the owner routes the draft's context write
-        # here (``write_context``; else no launch bound for it)
-        self.outputs, self.sampling = outputs, sampling
+        # the deployment's plan (``target_plan``); the forward's output buffer;
+        # the step's staged (temperatures, top-p, input ids) the mono LM head
+        # draws by and verifies the drafts of (ModelRunner's staging buffers:
+        # a replayed step's as an eager one's), None where the owner verifies
+        # otherwise (no head bound); whether the owner routes the draft's
+        # context write here (``write_context``; else no launch bound for it)
+        self.plan = plan
+        self.outputs, self.verify_inputs = outputs, verify_inputs
         self.draft_context = draft_context
-        # the indexer's widest bound: a ratio-1 layer sees every position. No
-        # token's bound may exceed it (positions stay below max_model_len): its
-        # selection would never reach a final level nor publish IRDY
-        self.index_bound_max = ip.cdiv(max_model_len, ip.CHUNK) * ip.CHUNK
-        self.index_fp4 = index_fp4
-        self.index_layout = (
-            get_current_atom_config().index_cache_layout if index_fp4 else "fp8"
-        )
         self._bind_agreed(lambda: self._bind(model, drafter))
+        if self._eplb_follow is not None:
+            # every rank serves: a refused bind leaves no listener behind
+            add_eplb_commit_listener(self._eplb_follow)
+
+    @property
+    def index_fp4(self) -> bool:
+        """The index plane is FP4: K1 quantizes the indexer query for, and K2a
+        scores with, ``index_score_fp4``."""
+        return self.plan.index_fp4
+
+    @property
+    def index_layout(self) -> str:
+        return self.plan.index_layout
 
     def _bind_agreed(self, bind) -> None:
         """``bind()`` on every rank, then, once every rank agreed it did, the
         collective peer buffer (``peer_layout``: the MoE's rows, every rank's
-        under DP attention)."""
+        under DP attention), then what this rank builds on it, agreed the same
+        way: no step a rank may fail on alone outside a vote."""
         group = self._group().cpu_group
         bind_agreed(bind, group)
         # a launch one rank serves alone waits for ever on the others' pushes
         for name in self.optional_launches:
             if not group_agree(getattr(self, name) is not None, group):
                 setattr(self, name, None)
+        self.plan = self._with_optional_keys(self.plan)
         if self.lm_head is not None:
             # its own peer buffer (served only without DP attention: the
             # group is the TP group)
             self.lm_head.open_peers(group, self.rank)
-        plain = plain_layout(self.max_rows, len(self.selecting), self.tp)
+        plain = plain_layout(self.plan.max_rows, len(self.selecting), self.tp)
         self.peers, self._finalizer = owned_peer_buffer(
             self,
-            peer_bytes(self.max_rows * self.dp, self.moe_dims),
+            peer_bytes(self.plan.peer_key(self.plan.max_rows)),
             group,
             self.rank,
             self.moe_dims.ranks,
             self.scratch.device,
             plain_bytes=sum(n for _, n in plain.values()),
         )
-        self._place_index_outputs(plain)
         self._bind_embedding(group)
+        bind_agreed(lambda: self._bind_after_handshake(plain, group), group)
+
+    def _with_optional_keys(self, plan: build_plan.StepPlan) -> build_plan.StepPlan:
+        """``plan`` without the builds of a launch beside the layers some rank
+        did not bind (``optional_launches``): the LM head's, the Engram
+        gate's, the draft context write's."""
+        return replace(
+            plan,
+            lm_head_keys=plan.lm_head_keys if self.lm_head is not None else (),
+            engram_eps=plan.engram_eps if self.engram is not None else None,
+            draft_ctx_eps=plan.draft_ctx_eps if self.draft_ctx is not None else None,
+        )
+
+    def _bind_after_handshake(self, plain: dict, group) -> None:
+        """This rank's step on the peer buffer: the index outputs placed in
+        it, the row buffers, the step's mailboxes and the step kernels."""
+        self._place_index_outputs(plain)
+        # every build reads the peer table's ranks, the same at every width
+        self.peers.check_ranks(
+            self.plan.post_key(self.plan.max_rows).peer_ranks, "V4.1 mono"
+        )
+        # the draft's first K1 reads the peer gather's rows where it is bound
+        # (``embed_in``); no scratch layout depends on it
+        self.plan = replace(self.plan, embed_peer=self.embed_peer is not None)
         self._full = {name: getattr(self, name) for name, _ in _ROW_BUFFERS}
         self.mailboxes = StepMailboxes(
             self.peers,
             self.scratch,
-            *(buf for buf, _ in self._launch_scratch()),
+            *self._launch_scratch(),
             debug=self.debug,
         )
-        self.widths = WidthBuilds(
-            self._rows_build, self._row_kernels, group, "V4.1 mono",
-            lean=self._lean_rows,
-        )  # fmt: skip
+        self.kernels = StepKernels(self.plan.kernels, group, "V4.1 mono", COMPILED_CODE)
 
     def _place_index_outputs(self, plain: dict) -> None:
         """Each selecting layer's pool rows (the attention's keys), the
@@ -323,28 +271,37 @@ class V41MonoDecodeRunner:
         never-zeroed part at one offset on every rank (``plain_layout``): a
         token-parallel step's indexer writes a row's into every rank's
         (``index_score._st_out``), a split row's answer goes to every rank's
-        merge (``index_score._put_answer``)."""
+        merge (``index_score._put_place``)."""
         words = self.peers.plain.view(torch.int32)
 
         def region(name, *shape):
             off, n = plain[name]
             return words[off // 4 : (off + n) // 4].view(*shape)
 
-        irow = region("irow", len(self.selecting), self.max_rows, ip.TOPK)
+        rows = self.plan.max_rows
+        irow = region("irow", len(self.selecting), rows, ip.TOPK)
         # every layer sharing a selection shares its KV owner
         # (``index_score._selected_rows``)
         self.irow = dict(zip(self.selecting, irow))
-        self.icand = region("icand", self.max_rows, ip.TOPK_BLOCKS)
-        self.ixsel = region("ixsel", self.max_rows, self.tp, ip.TOPK, 2)
+        self.icand = region("icand", rows, ip.TOPK_BLOCKS)
+        self.ixsel = region("ixsel", rows, self.tp, ip.TOPK, 2)
 
     def prepare(self, rows: int) -> bool:
-        """Whether every rank holds the ``rows``-row kernels (``WidthBuilds``)."""
-        return 0 < rows <= self.max_rows and self.widths.prepare(rows)
+        """Whether every rank holds the ``rows``-row step's kernels
+        (``StepKernels``)."""
+        return self.kernels.prepare(rows)
 
     def _bind(self, model, drafter) -> None:
         self.model = model
         self._bind_rank()
-        self.layers = bind_model(model, self.dims, self.moe_tp)
+        why = self.plan.tag_space_refusal() or self._index_page_refusal(model)
+        if why is not None:
+            raise MonoUnsupported(why)
+        refuse_mixed_moe(model.layers)
+        refuse_unsorted_experts(model.config.n_routed_experts)
+        self.layers, self._eplb_follow = bind_eplb_gates(
+            bind_model(model, self.dims, self.moe_tp)
+        )
         # without a drafter no layer taps its residual
         self.aux = (
             AuxTaps((), ())
@@ -355,35 +312,16 @@ class V41MonoDecodeRunner:
                 DeepseekV41DSpark._target_layer_input,
             )
         )
-        taps = len(self.aux.buffers)
-        # every layer's residual column-sharded (``_shard``), gathered by column
-        # where a reader needs every column (``_gather_cols``: one
-        # ``col_gather`` launch, the taps' planes included)
-        self.shards = self.tp > 1 and self.dp == 1 and taps <= cg.MAX_TAPS
         for rope in (model.window_rope, model.global_rope):
             for table in (rope.cos_cache, rope.sin_cache):
                 if table.dtype != torch.bfloat16 or table.shape[-1] != k1.HALF:
                     raise MonoUnsupported(
                         f"rope table {table.dtype} {tuple(table.shape)}"
                     )
-        self.check = envs.ATOM_MONO_CHECK
+        self.check, self.debug = self.plan.check, self.plan.debug
         if self.check and self.dp > 1:
             # its K2b alone would wait for rows no K2a of this launch publishes
             raise MonoUnsupported("ATOM_MONO_CHECK under DP attention")
-        # check mode compares K2a's and K2b's outputs: two launches
-        self.split_k2 = self.check
-        from_rows = LAYER_TOK_PAR_FROM if self._layer_capable() else TOK_PAR_FROM
-        self.tok_par_from = from_rows.get(self.tp, self.max_rows + 1)
-        # DP attention gathers no rows: a rank's step is its own
-        if self.dp == 1 and not self._custom_gather_fits(
-            (self.max_rows // self.tp, 1 + taps, k1.HIDDEN)
-        ):
-            logger.warning(
-                "V4.1 mono: token parallel is off, its row gather has no custom "
-                "all-gather (the NCCL one cannot be captured)"
-            )
-            self.tok_par_from = self.max_rows + 1
-        self.debug = envs.ATOM_MONO_DEBUG
         tl_prefix = envs.ATOM_MONO_TIMELINE
         dev = torch.device("cuda", torch.cuda.current_device())
         # the layer kernel's (``_layer``) beside the two launches' of the layers
@@ -403,39 +341,81 @@ class V41MonoDecodeRunner:
             if tl_prefix
             else {}
         )
-        self.timeline = bool(self.timelines)
         # the layers that select (FULL / REINDEX): each its selection buffer
         self.selecting = [
             spec.layer_id
             for spec, block in zip(model.topology, model.layers)
             if block.attn.indexer is not None
         ]
+        rows = self.plan.max_rows
         if not self.check:
             # check mode runs the original compressor and head, the reference
-            self.compressor = MonoCompressor.bind(
-                model, self.max_rows, self.kv_fp8, dev
-            )
+            self.compressor = MonoCompressor.bind(model, rows, self.kv_fp8, dev)
             if self.dp == 1 and (verifiers := self._id_verifiers(dev)) is not None:
                 # DP attention shards the head over the DP ranks instead; the
                 # launch picks a verify's ids, none without a drafter
+                input_ids = self.verify_inputs[2]
                 self.lm_head = bind_lm_head(
-                    model, self.tp, self.max_rows, verifiers, lambda: self.step_ids
+                    model, self.tp, rows, verifiers, lambda: input_ids
                 )
-            self.engram = MonoEngram.bind(model, self.tp, self.max_rows, dev)
+            self.engram = MonoEngram.bind(model, self.tp, rows, dev)
             if self.draft_context:
                 self.draft_ctx = MonoDraftContext.bind(
-                    _draft_of(drafter), self.tp, self.max_rows, dev
+                    _draft_of(drafter), self.tp, rows, dev
                 )
+        self._keep_planned_launches()
         self._allocate(model.config)
+
+    def _keep_planned_launches(self) -> None:
+        """Each launch beside the layers this rank bound kept only where it
+        builds what the plan names for it from the config
+        (``StepPlan.lm_head_keys``, ``engram_eps``, ``draft_ctx_eps``), else
+        left to its original path (logged): a runner builds the keys every
+        harness and check builds."""
+        plan = self.plan
+        head_keys = lambda head: tuple(
+            key for rows in range(1, plan.max_rows + 1)
+            if (key := head.key(rows)) is not None
+        )  # fmt: skip
+        planned = {
+            "lm_head": lambda head: head_keys(head) == plan.lm_head_keys,
+            "engram": lambda engram: engram.eps == plan.engram_eps,
+            "draft_ctx": lambda ctx: (ctx.mnorm_eps, ctx.kv_eps) == plan.draft_ctx_eps,
+        }
+        for name, as_planned in planned.items():
+            launch = getattr(self, name)
+            if launch is not None and not as_planned(launch):
+                logger.warning(
+                    "V4.1 mono: the bound %s is not the config's, it takes the "
+                    "original path",
+                    name,
+                )
+                setattr(self, name, None)
+
+    def _index_page_refusal(self, model) -> str | None:
+        """Why the FP4 index plane's pages do not fit the indexer's page
+        table walk, None where they do: a FULL layer's scorer steps a
+        request's PAGE table by a shift (``_selection_args``), so the index
+        blocks a PAGE holds at its ratio are a power of two."""
+        if not self.index_fp4:
+            return None
+        geometry = get_forward_context().attn_metadata.cache.geometry
+        for spec, block in zip(model.topology, model.layers):
+            if block.attn.indexer is None or spec.candidate_source is not None:
+                continue
+            per_page = geometry.index_blocks_per_page(spec.ratio)
+            if per_page & (per_page - 1):
+                return f"{per_page} FP4 index blocks a page at ratio {spec.ratio}"
+        return None
 
     def _id_verifiers(self, dev):
         """The head's verifies on its ids (``head_launch``), its draws by the
-        step's staged sampling; None without a drafter or that sampling (its
-        owner verifies otherwise)."""
+        step's staged sampling; None without a drafter or staged verify
+        inputs (their owner verifies otherwise)."""
         spec = get_current_atom_config().speculative_config
-        if spec is None or self.sampling is None:
+        if spec is None or self.verify_inputs is None:
             return None
-        temps, top_ps = self.sampling
+        temps, top_ps, _ = self.verify_inputs
         return IdVerifiers.from_spec(spec, dev, lambda: temps, lambda: top_ps)
 
     def index_query(self):
@@ -468,193 +448,35 @@ class V41MonoDecodeRunner:
     def kv_fp8(self) -> bool:
         """The pool's rows are MXFP8 (``V41PoolGeometry.kv_dtype`` fp8): the
         attention dequantizes them, K1 writes its window row so."""
-        return get_current_atom_config().kv_cache_dtype == "fp8"
+        return self.plan.kv_fp8
 
     def _bind_rank(self) -> None:
-        """This rank, the TP size every build is for and DP attention's ranks,
-        the MoE expert parallel or TP over them (``config_refusal`` refused the
-        ones the kernels are not built for)."""
-        self.tp = get_tensor_model_parallel_world_size()
-        group = self._group()
-        self.dp = group.world_size // self.tp
-        ep = get_current_atom_config().enable_expert_parallel
-        # ATOM's EP group: the experts over every TP and DP rank
-        self.ep = self.tp * self.dp if ep else 1
-        self.moe_tp = 1 if ep else self.dp
+        """This rank, and the plan's TP size, DP attention's ranks and the MoE
+        expert parallel or TP over them."""
+        plan = self.plan
+        self.tp, self.dp, self.ep, self.moe_tp = plan.tp, plan.dp, plan.ep, plan.moe_tp
         self.rank = (
-            group.rank_in_group if self.dp > 1 else get_tensor_model_parallel_rank()
+            self._group().rank_in_group
+            if self.dp > 1
+            else get_tensor_model_parallel_rank()
         )
         # attention's and the shared expert's widths, and under expert parallel
         # the routed experts a rank holds; the MoE's (its widths, its ranks)
         self.dims = Dims(self.tp, self.ep)
-        self.moe_dims = Dims(self.tp * self.moe_tp, self.ep, self.moe_tp > 1)
-        # the MoE runs every rank's rows: its widest build bounds a rank's step
-        self.max_rows = min(self.max_rows, MAX_MOE_ROWS // self.dp)
-
-    def _custom_gather_fits(self, widest: tuple[int, ...]) -> bool:
-        """Whether an all-gather of a rank's bf16 ``widest`` (the widest step's)
-        takes aiter's custom one (``ATOM_USE_CUSTOM_ALL_GATHER``, the group's
-        ``ca_comm`` and its size limit): the same on every rank."""
-        if not envs.ATOM_USE_CUSTOM_ALL_GATHER:
-            return False
-        group = get_tp_group()
-        ca = getattr(group.device_communicator, "ca_comm", None)
-        if ca is None or ca.disabled:
-            return False
-        return bool(
-            ca.should_custom_ag(
-                torch.empty(widest, dtype=torch.bfloat16, device="meta")
-            )
-        )
-
-    def _tok_par(self, s: int) -> bool:
-        """Whether an s-row step runs token parallel (``tok_par_from``); never
-        in check mode, which compares each kernel's whole rows, nor with K2
-        split, whose separate K2b would read rows K2a's owner never gathered.
-        DP attention owns its rows already (``LayerPostBuild.dp_ranks``)."""
-        return (
-            self.dp == 1
-            and not self.check
-            and not self.split_k2
-            and s >= self.tok_par_from
-            and s % self.tp == 0
-        )
-
-    def _shard(self, s: int) -> bool:
-        """Whether an s-row step's seams fold a rank's columns (``shards``):
-        not token parallel (rows split instead), nor in check mode, which
-        compares each kernel's whole outputs, nor at a TP size whose slices a
-        rank are not whole gate blocks (``attn_pre.seam_shardable``)."""
-        return (
-            self.shards
-            and k1.seam_shardable(self.tp)
-            and not self.split_k2
-            and not self._tok_par(s)
-        )
+        self.moe_dims = plan.moe_dims
 
     def _own_rows(self, s: int) -> tuple[int, int]:
         """(first row, rows) of an s-row step this rank's indexer selects
         (``index_score._own_rows``)."""
-        return own_rows(s, self.tp, self.rank) if self._tok_par(s) else (0, s)
+        return own_rows(s, self.tp, self.rank) if self.plan.tok_par(s) else (0, s)
 
     def _split_over(self, s: int) -> tuple[int, int]:
         """(ranks, this rank) an s-row step's FULL rows may split over
         (``index_plan.row_shares``): the TP group, or none where a rank selects
         its own rows (token parallel) or ranks are DP attention's."""
-        if self._tok_par(s) or self.dp > 1:
+        if self.plan.tok_par(s) or self.dp > 1:
             return 1, 0
         return self.tp, self.rank
-
-    @staticmethod
-    def _lean_rows(built: RowsBuild, spilled: list) -> RowsBuild | None:
-        """``WidthBuilds``' leaner build of a width whose spilled kernels are
-        layer kernels or K2: without the layer kernels, those layers run K1
-        and K2 apart (their builds are the width's anyway, ``_layer``); K2
-        rebuilt with its split rows' answers staged (``staged_answer``). None
-        where another kernel spilled, or K2 did in a build that splits no row
-        (staging would rebuild the same kernel): the width is refused."""
-        post, key = built.layer_post, built.post_key
-        if post in spilled:
-            if key is None or key.staged_answer or not key.index_split:
-                return None
-            key = replace(key, staged_answer=True)
-            post = k2.build_layer_post(key)
-        rest = [f for f in spilled if f is not built.layer_post]
-        layers = {k: f for k, f in built.layers.items() if f not in rest}
-        if len(built.layers) - len(layers) != len(rest):
-            return None
-        return replace(built, layers=layers, layer_post=post, post_key=key)
-
-    def _layer_blocks(self) -> list:
-        """(spec, block) of every layer this runner runs, in order (the
-        draft's: its stages, ``DraftMonoRunner``)."""
-        return list(zip(self.model.topology, self.model.layers))
-
-    def _layer_keys(self, s: int, numa: bool = True) -> list:
-        """K1's build of every layer for an s-row step (``numa`` False: before
-        the step's dual table, which these builds' layouts decide)."""
-        # layer 0 starts from the embeddings and an Engram layer settles first:
-        # neither seam has an owed post to fold
-        return [
-            k1.AttnPreBuild(
-                tokens=s,
-                fold=spec.layer_id != 0 and block.engram is None,
-                embed_in=spec.layer_id == 0,
-                feeds_index=spec.mode in _FEEDS_INDEX,
-                index_fp4=self.index_fp4,
-                aux=spec.layer_id in self.aux.layer_ids,
-                tp=self.tp,
-                timeline=self.timeline,
-                diag_off=self.diag_off,
-                tok_par=self._tok_par(s),
-                kv_fp8=self.kv_fp8,
-                numa=self._numa(s) if numa else "",
-                shard=self._shard(s),
-            )
-            for spec, block in zip(self.model.topology, self.model.layers)
-        ]
-
-    def _numa(self, s: int) -> str:
-        """The s-row step's regions kept in two copies, one on each I/O die
-        (``numa_plan``), in the dual area from ``numa_start``: none without
-        one, nor token parallel (its seam regions per owner), DP attention
-        (its routes in peer regions) or K2 split (K2b's scratch its own
-        launch's)."""
-        if self.numa_start < 0 or self._tok_par(s) or self.dp > 1 or self.split_k2:
-            return ""
-        return numa_table(self._numa_layouts(s), self.numa_start)[0]
-
-    def _numa_layouts(self, s: int) -> tuple:
-        """The s-row step's scratch layouts: K1's and K2's, and every layer
-        kernel build of the step's (``_fused_builds``: an indexing or
-        compressing one places its flags past a plain one's)."""
-        fused = self._fused_builds(s, numa=False).values()
-        return (
-            k1.scratch_layout(s),
-            k2.scratch_layout(self._post_key(s, False)),
-            *(layout for build in fused for layout in kl.scratch_layouts(build)),
-        )
-
-    def _fused_builds(self, s: int, numa: bool = True) -> dict:
-        """The layer kernel builds an s-row step runs, keyed (K1 key, the
-        compressor's ratio): one a distinct layer that fuses (``_fuses``).
-        ``numa`` False: before the step's dual table."""
-        if not self._layer_serves(s):
-            return {}
-        return {
-            (key, ratio): self._layer_build(s, key, numa, ratio)
-            for (spec, block), key in zip(
-                self._layer_blocks(), self._layer_keys(s, numa)
-            )
-            if self._fuses(s, spec, key, block)
-            for ratio in (self._compress_ratio(spec, block),)
-        }
-
-    def _layer_capable(self) -> bool:
-        """Whether the layer kernel (K1 and K2 in one launch) covers this
-        runner's layers at some width: not under the check's split K2 or DP
-        attention, where every layer runs K1 then K2."""
-        return not (self.split_k2 or self.dp > 1)
-
-    def _layer_serves(self, s: int) -> bool:
-        """Whether an s-row step's layers may run as one launch (``_fuses``),
-        token parallel or not."""
-        return self._layer_capable()
-
-    def _layer_build(self, s: int, pre, numa: bool = True, ratio: int = 0):
-        """The layer kernel over K1 build ``pre`` at s rows: K2's build with
-        the indexer where K1 feeds one, else without; ``ratio``: a compressing
-        layer's compressor in the launch (``LayerBuild.compress_ratio``)."""
-        post = self._post_key(s, numa)
-        if not pre.feeds_index:
-            post = replace(post, index_bound_max=0, index_fp4=False, index_mfma=False)
-        if not ratio:
-            return kl.LayerBuild(pre=pre, post=post)
-        eps, k_eps = self.compressor.eps[ratio]
-        return kl.LayerBuild(
-            pre=pre, post=post, compress_ratio=ratio, compress_eps=eps,
-            compress_k_eps=k_eps,
-        )  # fmt: skip
 
     def _candidate_table(self, spec, step, cache) -> None:
         """After a candidate-producing layer (its K2a's indexer wrote
@@ -668,103 +490,6 @@ class V41MonoDecodeRunner:
             cache.geometry.index_blocks_per_page(spec.ratio),
             step.visible[spec.ratio],
             rows_per_block=ip.BLOCK_ROWS,
-        )
-
-    def _compress_ratio(self, spec, block) -> int:
-        """The ratio a layer's compressor runs at inside its layer kernel, 0
-        for a layer that compresses nothing (or one the launch does not
-        serve: ``MonoCompressor.ratio_of``)."""
-        if not spec.ratio or block.attn.compressor is None or self.compressor is None:
-            return 0
-        return self.compressor.ratio_of(spec.layer_id)
-
-    def _fuses(self, s: int, spec, key, block) -> bool:
-        """Whether a layer runs K1 and K2 as one launch (``kernels.layer``):
-        nothing runs between its K1 and its K2 (its K1 folds the owed post or,
-        layer 0 and an Engram layer, takes a settled residual) but a
-        compressor the launch carries (``_compress_ratio``: a step it is not
-        built for runs them apart, ``_layer``). A layer with an indexer runs
-        its scorer in the launch (a candidate producer's table follows it,
-        ``_candidate_table``); ``feeds_index`` without an indexer is a
-        compressor's alone."""
-        compresses = bool(spec.ratio) and block.attn.compressor is not None
-        indexes = block.attn.indexer is not None
-        carried = (
-            self._compress_ratio(spec, block) > 0
-            # the compressor reads every row's normed
-            and not self._tok_par(s)
-        )
-        return (
-            self._layer_serves(s)
-            and (not compresses or carried)
-            and key.feeds_index == indexes
-            and (not indexes or s < INDEX_LAYER_BELOW.get(self.tp, 0))
-        )
-
-    def _post_key(self, s: int, numa: bool = True) -> k2.LayerPostBuild:
-        return k2.LayerPostBuild(
-            tokens=s,
-            index_bound_max=self.index_bound_max,
-            index_fp4=self.index_fp4,
-            index_mfma=self.index_layout == FP4_MFMA,
-            experts=self.experts,
-            topk=self.topk,
-            tp=self.tp,
-            timeline=self.timeline,
-            diag_off=self.diag_off,
-            # the MoE's rows decide it (every rank's under DP attention)
-            ug_groups=self.ug_groups_at(
-                s * self.dp, self._tok_par(s), self.moe_dims.inter_real
-            ),
-            tok_par=self._tok_par(s),
-            ep=self.ep,
-            moe_tp=self.moe_tp,
-            kv_fp8=self.kv_fp8,
-            numa=self._numa(s) if numa else "",
-            shard=self._shard(s),
-        )
-
-    def _rows_build(self, s: int) -> RowsBuild:
-        """The s-row step's kernels."""
-        keys = self._layer_keys(s)
-        launchers = {key: k1.build_attn_pre(key) for key in set(keys)}
-        post_key = self._post_key(s)
-        gathers = {
-            state: cg.build_col_gather(key) for state, key in self._gathers(s).items()
-        }
-        if self.split_k2:
-            key_a, key_b = post_key.halves()
-            return RowsBuild(
-                keys,
-                launchers,
-                attn_post=k2a.build_attn_post(key_a),
-                moe=k2b.build_moe(key_b),
-                gathers=gathers,
-            )
-        # a compressing layer's build carries its compressor: keyed apart from
-        # an index-only layer's of the same K1 key
-        layers = {
-            key: kl.build_layer(build) for key, build in self._fused_builds(s).items()
-        }
-        compress = (
-            {}
-            if self.compressor is None
-            else {
-                ratio: cp.build_compress(key)
-                for ratio, key in self.compressor.builds(s).items()
-            }
-        )
-        return RowsBuild(
-            keys,
-            launchers,
-            layer_post=k2.build_layer_post(post_key),
-            post_key=post_key,
-            layers=layers,
-            gathers=gathers,
-            compress=compress,
-            head=None if self.lm_head is None else self.lm_head.build(s),
-            engram=self._engram_build(s),
-            ctx=None if self.draft_ctx is None else self.draft_ctx.build(s),
         )
 
     def _bind_embedding(self, group) -> None:
@@ -798,72 +523,42 @@ class V41MonoDecodeRunner:
         return self.embed_peer(ids, self.embedded[: ids.numel()])
 
     def _launch_scratch(self) -> list:
-        """The bound launches' own flags, zeroed with the step's others:
-        (buffer, its bytes at an s-row step) of the compressor and the draft
-        context write."""
-        out = []
-        if self.compressor is not None:
-            out.append((self.compressor.scratch, cp.scratch_bytes))
-        if self.draft_ctx is not None:
-            out.append((self.draft_ctx.scratch, partial(dc.scratch_bytes, tp=self.tp)))
-        return out
+        """The bound launches' own flag buffers, cleared with the step's
+        others (``_step_clear``): the compressor's and the draft context
+        write's."""
+        launches = (self.compressor, self.draft_ctx)
+        return [launch.scratch for launch in launches if launch is not None]
 
     def write_context(self, taps, positions, cache, step) -> bool:
         """The draft's context KV of the step this runner just served, in
         one launch (``draft_ctx_launch``), True if it ran: its mailboxes are
-        the step's (zeroed at its begin), so only right after that step."""
-        if self.draft_ctx is None:
-            return False
-        build = self.widths[positions.numel()]
-        return self.draft_ctx.launch(
-            build.ctx, taps, positions, cache, step, self.peers.kernel_args()
-        )
-
-    def _gathers(self, s: int) -> dict:
-        """An s-row step's column gathers (``_gather_cols``), none unsharded:
-        the settle before an Engram layer, if any, and the step's end."""
-        if not self._shard(s):
-            return {}
-        out = {
-            cg.State.COLLAPSE: cg.ColGatherBuild(
-                rows=s, taps=len(self.aux.buffers), state=cg.State.COLLAPSE, tp=self.tp
-            )
-        }
-        if any(block.engram is not None for block in self.model.layers):
-            out[cg.State.SETTLE] = cg.ColGatherBuild(
-                rows=s, taps=0, state=cg.State.SETTLE, tp=self.tp
-            )
-        return out
-
-    @staticmethod
-    def _row_kernels(build: RowsBuild) -> list:
-        """Every kernel of ``build``, each with its ABI."""
-        kernels = [(launcher, k1.ABI) for launcher in build.launchers.values()]
-        kernels += [(launcher, kl.ABI) for launcher in build.layers.values()]
-        kernels += [(launcher, cg.ABI) for launcher in build.gathers.values()]
-        kernels += [(launcher, cp.ABI) for launcher in build.compress.values()]
-        if build.head is not None:
-            kernels.append((build.head, lk.ABI))
-        if build.engram is not None:
-            kernels.append((build.engram, eg.ABI))
-        if build.ctx is not None:
-            kernels.append((build.ctx, dc.ABI))
-        if build.layer_post is not None:
-            return kernels + [(build.layer_post, k2.ABI)]
-        return kernels + [(build.attn_post, k2a.ABI), (build.moe, k2b.ABI)]
+        the step's (tagged with its epoch, ``_step_clear``), so only right
+        after that step.
+        False leaves it to the draft, from the tap buffers: a sharded step's
+        taps are landed there first (``_land_taps``). The step's launchers
+        are its own row count's: a replayed step ran no ``forward``."""
+        rows = positions.numel()
+        launchers = self.kernels[rows]
+        launcher = optional_launcher(launchers, self.plan.draft_ctx_key(rows))
+        if launcher is not None and self.draft_ctx.launch(
+            launcher, taps, positions, cache, step, self.peers.kernel_args()
+        ):
+            return True
+        if self.plan.pushes_taps(rows):
+            self._land_taps(launchers, rows)
+        return False
 
     def _use_rows(self, s: int) -> None:
-        """This step is s rows: its kernels, and every row buffer narrowed."""
-        if not 0 < s <= self.max_rows:
+        """This step is s rows: every row buffer narrowed."""
+        if not 0 < s <= self.plan.max_rows:
             raise ValueError(f"{s} rows is not a step of this runner")
-        self.build = self.widths[s]
         for name, dim in _ROW_BUFFERS:
             rows = s * self.dp if name in _MOE_ROW_BUFFERS else s
             setattr(self, name, _rows(self._full[name], dim, rows))
 
     def _allocate(self, config) -> None:
         dev = torch.device("cuda", torch.cuda.current_device())
-        s, hc, h = self.max_rows, config.hc_mult, config.hidden_size
+        s, hc, h = self.plan.max_rows, config.hc_mult, config.hidden_size
         bf = torch.bfloat16
         # explicit dtypes: the runner is built inside a warmup forward, whose
         # default dtype is the model's (bf16)
@@ -872,13 +567,17 @@ class V41MonoDecodeRunner:
         def plain(*shape, dtype):
             return torch.empty(*shape, device=dev, dtype=dtype)
 
-        def hand(*shape, dtype):
-            """K1's output for K2: uncached under the layer kernel, whose readers
-            on other XCDs must not hit a line an earlier step left in their L2."""
-            if not self._layer_capable():
-                return plain(*shape, dtype=dtype)
-            n = math.prod(shape) * dtype.itemsize
-            return uncached_bytes(-(-n // 16) * 16, dev)[:n].view(dtype).view(*shape)
+        # K1's hand-offs to K2 (``StepPlan.k1_state_in_launch``) and the FFN
+        # seam's state (``StepPlan.ffn_state_in_launch``): each uncached where
+        # the launch that writes it reads it (``uncached.hand_off``)
+        k1_in = self.plan.k1_state_in_launch
+        ffn_in = self.plan.ffn_state_in_launch
+
+        def k1_out(*shape, dtype):
+            return hand_off(shape, dtype, dev, k1_in)
+
+        def ffn(*shape, dtype):
+            return hand_off(shape, dtype, dev, ffn_in)
 
         def gates(alloc):
             return (
@@ -889,21 +588,19 @@ class V41MonoDecodeRunner:
 
         # each seam's residual and gates: the attention seam reads the FFN seam's
         # and the FFN seam the attention seam's, so one of each suffices
-        self.res_attn = hand(1, s, hc, h, dtype=bf)
-        self.res_ffn = plain(1, s, hc, h, dtype=bf)
+        self.res_attn = k1_out(1, s, hc, h, dtype=bf)
+        self.res_ffn = ffn(1, s, hc, h, dtype=bf)
         # layer 0's residual, its streams written from the embedding by its
         # seam (``AttnPreBuild.embed_in``)
-        self.res_embed = hand(1, s, hc, h, dtype=bf)
+        self.res_embed = k1_out(1, s, hc, h, dtype=bf)
         # the step's embedding rows (``PeerEmbedding``: one gather from every
         # rank's vocab shard), layer 0's input
         self.embedded = plain(s, h, dtype=bf)
-        self.gates_attn, self.gates_ffn = gates(hand), gates(plain)
+        self.gates_attn, self.gates_ffn = gates(k1_out), gates(ffn)
         # the layer kernel's window rows of this step (``kernels.layer``), laid
         # out as the pool's planes
         self.kvrow = (
-            hand(kvrow_bytes(s, self.kv_fp8), dtype=torch.uint8)
-            if self._layer_capable()
-            else None
+            k1_out(kvrow_bytes(s, self.kv_fp8), dtype=torch.uint8) if k1_in else None
         )
         # the embedding's pre gates, constant: the first layer reads them
         self.pre_init = initial_pre_mix((1, s), hc, dev)
@@ -930,22 +627,13 @@ class V41MonoDecodeRunner:
         # selection, a zero bound for a layer without keys from a selection,
         # and each selection's bound this step (its pool rows and the candidate
         # blocks live in the peer buffer: ``_place_index_outputs``)
-        width = self.index_bound_max
+        width = self.plan.index_bound_max
         self.ilog = torch.empty(s, width, device=dev, dtype=f32)
         self.ibmax = torch.empty(s, ip.blocks(width), device=dev, dtype=f32)
-        # each selecting layer's lists' anchors in front of its selection
-        # (``index_plan.anchor_bytes``, read and written by its K2a's selects
-        # step after step; zero: a first step's windows miss)
-        assert s <= ip.ANCHOR_ROWS, (s, ip.ANCHOR_ROWS)
-        anchor_words = ip.anchor_bytes(width) // 4
-
-        def selection():
-            words = torch.zeros(
-                anchor_words + s * ip.TOPK, device=dev, dtype=torch.int32
-            )
-            return words[anchor_words:].view(s, ip.TOPK)
-
-        self.isel = {layer: selection() for layer in self.selecting}
+        self.isel = {
+            layer: torch.empty(s, ip.TOPK, device=dev, dtype=torch.int32)
+            for layer in self.selecting
+        }
         self.no_bound = torch.zeros(s, device=dev, dtype=torch.int32)
         # the FP4 score stage's FULL-layer tasks a ratio, then each row's share
         # (``index_plan.fill_shares``), each step's written by ``write_step_meta``
@@ -969,91 +657,77 @@ class V41MonoDecodeRunner:
         # the indexer's query, its scales and the scaled head weights: e4m3 and
         # a scale a head, or E2M1 and E8M0s in the FP4 scorer's packed order
         # (its padding never written: zero, as ``pack_q_scales`` pads)
-        # K1's hand-off to K2a's scorer: under the layer kernel within one launch
-        # (``hand``)
+        # K1's hand-off to K2a's scorer
         heads, dim = config.index_n_heads, config.index_head_dim
         if self.index_fp4:
-            self.iq = hand(s, heads, dim // 2, dtype=torch.uint8)
+            self.iq = k1_out(s, heads, dim // 2, dtype=torch.uint8)
             # the FP4 scales' padding is never written: zero
-            self.iq_scale = hand(s, QS_BYTES, dtype=torch.uint8).zero_()
+            self.iq_scale = k1_out(s, QS_BYTES, dtype=torch.uint8).zero_()
         else:
-            self.iq = hand(s, heads, dim, dtype=torch.float8_e4m3fn)
-            self.iq_scale = hand(s, heads, dtype=f32)
-        self.iw = hand(s, heads, dtype=f32)
-        self.diag_off = -1
-        self.numa_start, self.numa_word = -1, 0
-        # every width's: a narrower step's builds may place their regions
-        # further out than the widest's (token parallel from some width on)
-        nbytes = max(self._scratch_need(w) for w in range(1, s + 1))
-        # a debug build's wait records: past every kernel's regions, cleared
-        # with them every step
-        if self.debug:
-            self.diag_off = nbytes
-            nbytes += DIAG_BYTES
-        self._allocate_scratch(nbytes, dev)
-        # each width's zeroing (``_zero_extents``), once the peer buffer exists
-        self._extents = {}
+            self.iq = k1_out(s, heads, dim, dtype=torch.float8_e4m3fn)
+            self.iq_scale = k1_out(s, heads, dtype=f32)
+        self.iw = k1_out(s, heads, dtype=f32)
+        # a debug build's wait records past every kernel's regions, cleared
+        # with them every step, then the dual area
+        self.plan = self.plan.with_scratch_placed()
+        self.numa_word = 0
+        self._allocate_scratch(dev)
+        # each width's step clear (``_step_clear``), once the peer buffer exists
+        self._clears = {}
 
-    def _scratch_need(self, s: int) -> int:
-        """The step scratch's regions an s-row step's kernels use."""
-        post_key = self._post_key(s)
-        key_a, key_b = post_key.halves()
-        return max(
-            k1.scratch_bytes(s),
-            k2a.scratch_bytes(key_a),
-            k2b.scratch_bytes(key_b),
-            k2.scratch_bytes(post_key),
-            # the layer kernel's hand-over flags past both, an indexing or
-            # compressing build's past a plain one's
-            *(kl.scratch_bytes(b) for b in self._fused_builds(s, numa=False).values()),
-        )
-
-    def _zero_extents(self, s: int):
-        """What an s-row step zeroes (``StepMailboxes.begin_step``): the peer
-        data and the scratch ranges its kernels' regions lie in -- every one a
-        pair of this step may land in, none past them (a wider step zeroes its
-        own wider ranges before it reads them)."""
-        got = self._extents.get(s)
+    def _step_clear(self, s: int):
+        """``StepMailboxes.begin_step``'s (extents, epoch) for an s-row step.
+        The mailboxes' tags carry the step's epoch (``peer_layout.step_epoch``),
+        so the extents are zeroed only where the epoch wraps: every buffer
+        whole, since a pair any width left would pass for that width's at the
+        epoch's next turn. Every step, the words no tag guards
+        (``StepPlan.every_step_clear``)."""
+        got = self._clears.get(s)
         if got is not None:
             return got
         align = lambda n: -(-n // ZERO_ALIGN) * ZERO_ALIGN
-        base = self.scratch.data_ptr()
-        # the debug words lie past every width's regions in the same scratch,
-        # the queue words right before them: one range through them all
-        # (``step_begin.MAX_SCRATCH`` ranges a step)
-        end = (
-            self.diag_off + DIAG_BYTES if self.diag_off >= 0 else self._scratch_need(s)
+        # the queue words right before the scratch (its dual area included):
+        # one allocation (``_allocate_scratch``)
+        assert (
+            self.queue_words.data_ptr() + self.queue_words.nbytes
+            == self.scratch.data_ptr()
         )
-        ranges = [(self.queue_words.data_ptr(), k2b.QUEUE_BYTES + align(end))]
-        if self.numa_start >= 0 and self._numa(s):
-            end = numa_table(self._numa_layouts(s), self.numa_start)[1]
-            ranges.append((base + self.numa_start, align(end - self.numa_start)))
-        for buf, nbytes in self._launch_scratch():
-            ranges.append((buf.data_ptr(), align(nbytes(s))))
-        peer = max(peer_bytes(s * self.dp, self.moe_dims), peer_bytes(s, Dims(self.tp)))
-        got = self._extents[s] = (min(peer, self.peers.bytes.nbytes), ranges)
+        whole = [
+            (
+                self.queue_words.data_ptr(),
+                align(self.queue_words.nbytes + self.scratch.nbytes),
+            )
+        ]
+        whole += [(buf.data_ptr(), align(buf.nbytes)) for buf in self._launch_scratch()]
+        at = {
+            "queue": self.queue_words.data_ptr(),
+            "diag": self.scratch.data_ptr() + self.plan.diag_off,
+        }
+        if self.compressor is not None:
+            # (check mode runs the original compressor: its plan asks none)
+            at["compress"] = self.compressor.scratch.data_ptr()
+        every = [
+            (at[name], align(nbytes))
+            for name, nbytes in self.plan.every_step_clear(s).items()
+        ]
+        extents = (self.peers.bytes.nbytes, whole)
+        got = self._clears[s] = (extents, (EPOCH_AT, every))
         return got
 
-    def _allocate_scratch(self, nbytes: int, dev) -> None:
-        """The step scratch: ``nbytes`` of regions, then the dual area every
-        width's two-copy regions share (``_numa``), from a page boundary so that
-        one calibration of it (``numa.scratch_word``) holds for every width.
-        The word is each rank's own (its pages' homes), a kernel argument
+    def _allocate_scratch(self, dev) -> None:
+        """The step scratch as the plan places it
+        (``StepPlan.with_scratch_placed``): its regions, then the dual area
+        every width's two-copy regions share from a page boundary, which one
+        calibration of it (``numa.scratch_word``) holds for every width. The
+        word is each rank's own (its pages' homes), a kernel argument
         (``_tail_args``), not a build's constant: every rank and every start
         runs the same binaries. Right before the regions, the
         launches' queue words (``k2b.QUEUES``): outside every build's layout,
         which the step's layer builds lay out apart."""
         qbytes = k2b.QUEUE_BYTES
-        start = -(-nbytes // NUMA_PAGE) * NUMA_PAGE
-        self.numa_start = start
-        widths = [w for w in range(1, self.max_rows + 1) if self._numa(w)]
-        area = max(
-            (numa_table(self._numa_layouts(w), start)[1] - start for w in widths),
-            default=0,
-        )
-        if not area:
-            self.numa_start = -1
-            raw = uncached_bytes(qbytes + nbytes, dev)
+        start, area = self.plan.numa_start, self.plan.numa_area
+        if start < 0:
+            raw = uncached_bytes(qbytes + self.plan.scratch_bytes, dev)
             self.queue_words, self.scratch = raw[:qbytes], raw[qbytes:]
             return
         # a page more: the regions from the first page boundary past the
@@ -1072,9 +746,8 @@ class V41MonoDecodeRunner:
             raise MonoUnsupported("packed KV cache")
         rows = input_ids.numel()
         self._use_rows(rows)
-        # the drafts the head's verdict checks (``head``)
-        self.step_ids = input_ids
-        self.mailboxes.begin_step(self._zero_extents(rows))
+        launchers = self.kernels[rows]
+        self.mailboxes.begin_step(*self._step_clear(rows))
         hidden = self._embed(model.embed, input_ids).view(1, rows, -1)
         model.begin_forward(hidden, None)
         # Engram staging's side-stream all-gather spins on CUs until every
@@ -1098,28 +771,34 @@ class V41MonoDecodeRunner:
         # state's residual is it, unexpanded, until layer 0's seam writes the
         # streams to ``res_embed``
         state = SinglePassHCState(hidden, self.pre_init)
-        # a sharded layer (``_shard``) leaves only this rank's columns of the
-        # residual and its output, and of its drafter tap; token parallel, only
-        # its own rows of every column (gathered at the end)
-        shards = self._shard(rows)
+        # a sharded layer (``StepPlan.shard``) leaves only this rank's columns
+        # of the residual and its output, and of its drafter tap; token
+        # parallel, only its own rows of every column (gathered at the end)
+        shards = self.plan.shard(rows)
         sharded = False
-        for spec, block, weights, key in zip(
-            model.topology, model.layers, self.layers, self.build.keys
-        ):
+        for spec, block, shape, weights, key, k2_key in zip(
+            model.topology, model.layers, self.plan.layers, self.layers,
+            self.plan.layer_keys(rows), self.plan.stage_post_keys(rows),
+        ):  # fmt: skip
             rope = model.global_rope if spec.ratio else model.window_rope
-            fuses = self._fuses(rows, spec, key, block)
+            fuses = self.plan.fuses(rows, shape, key)
             if block.engram is not None:
-                state = self._engram(rows, spec, block, state, metadata, sharded)
+                state = self._engram(
+                    launchers, rows, spec, block, state, metadata, sharded
+                )
             # this layer leaves its columns only, as every one past it
             sharded = shards
             if fuses and self._layer(
-                spec, block, weights, key, state, cache, step, rope
-            ):
+                launchers, spec, block, weights, key, k2_key,
+                shape.compress_ratio, state, cache, step, rope,
+            ):  # fmt: skip
                 self._candidate_table(spec, step, cache)
                 pre, post, comb = self.gates_ffn
                 state = SinglePassHCState(self.res_ffn, pre, self.ffn_out, post, comb)
                 continue
-            residual, gates = self._front(spec, key, weights, state, cache, step, rope)
+            residual, gates = self._front(
+                launchers, spec, key, weights, state, cache, step, rope
+            )
             if self.check:
                 check_front(
                     self,
@@ -1140,20 +819,18 @@ class V41MonoDecodeRunner:
                     gates,
                 )
             if block.attn.indexer is not None:
-                if self.compressor is None or not self.compressor.launch(
-                    self.build.compress, rows, spec, cache, step, rope, self.normed
-                ):
+                if not self._compress(launchers, rows, spec, cache, step, rope):
                     block.attn._compress_batch(self.normed, cache, step, rope)
                 if self.check:
                     # the original scorer, the reference the selection is held to
                     check_index_score(self, block.attn.indexer, cache, step)
             post = (spec, block, weights, residual, gates, step, cache, rope)
-            if self.split_k2:
-                self._attn_post(*post)
+            if self.plan.split_k2:
+                self._attn_post(launchers, rows, *post)
                 if not self.check:
-                    self._moe(spec.layer_id, weights)
+                    self._moe(launchers, rows, spec.layer_id, weights)
             else:
-                self._layer_post(*post)
+                self._layer_post(launchers, *post, k2_key)
             self._candidate_table(spec, step, cache)
             if self.check:
                 if block.attn.indexer is not None:
@@ -1161,18 +838,12 @@ class V41MonoDecodeRunner:
                 # the original index build, for the reference attention alone
                 keys = decode_keys(cache, spec, step)
                 check_post(self, block, keys, residual, gates, rope, cache, step)
-                self._moe(spec.layer_id, weights)
+                self._moe(launchers, rows, spec.layer_id, weights)
                 check_moe(self, block)
             pre, post, comb = self.gates_ffn
             state = SinglePassHCState(self.res_ffn, pre, self.ffn_out, post, comb)
-        if sharded:
-            # every column of the hidden state and of the drafter's taps
-            hidden = self._gather_cols(
-                rows, state, cg.State.COLLAPSE, len(model.topology)
-            )
-        else:
-            hidden = state.collapse()
-        if self._tok_par(rows):
+        hidden = self._collapsed(launchers, rows, state, len(model.topology))
+        if self.plan.tok_par(rows):
             hidden = self._gather_rows(hidden, rows)
         model.end_forward(hidden, None)
         self._raise_on_given_up_waits(rows)
@@ -1180,37 +851,35 @@ class V41MonoDecodeRunner:
             timeline.step_done(rows)
         return hidden.squeeze(0)
 
-    def _engram_rows(self, s: int):
-        """(split, first row, rows) of an s-row step's Engram launch: a
-        sharded step's every row on the rank's columns; a token-parallel
-        step's own rows; at TP 1 every row; None under DP attention."""
-        if self._shard(s):
-            return True, 0, s
-        if self._tok_par(s):
-            t0, n = own_rows(s, self.tp, self.rank)
-            return False, t0, n
-        return (False, 0, s) if self.tp == 1 and self.dp == 1 else None
+    def _compress(self, launchers, rows, spec, cache, step, rope) -> bool:
+        """Layer ``spec``'s compressor in one launch (``compress_launch``) of
+        the step's build at the ratio it compresses the layer at, True if it
+        ran; False leaves it to the original path."""
+        if self.compressor is None:
+            return False
+        key = self.plan.compress_key(rows, self.compressor.ratio_of(spec.layer_id))
+        launcher = optional_launcher(launchers, key)
+        return launcher is not None and self.compressor.launch(
+            launcher, rows, spec, cache, step, rope, self.normed
+        )
 
-    def _engram_build(self, s: int):
-        rows = None if self.engram is None else self._engram_rows(s)
-        if rows is None:
-            return None
-        split, _, n = rows
-        return self.engram.build(n, split)
-
-    def _engram(self, rows, spec, block, state, metadata, sharded):
+    def _engram(self, launchers, rows, spec, block, state, metadata, sharded):
         """An Engram layer's gated residual (settled, owing nothing): one launch
-        (``engram_launch``) where built, else the original on every column
-        (gathered first where sharded)."""
-        how = None if self.engram is None else self._engram_rows(rows)
-        if how is not None and self.engram.launch(
-            self.build.engram, spec.layer_id, state, metadata,
-            self.peers.kernel_args(), t0=how[1],
+        (``engram_launch``) of the step's build where it serves
+        (``StepPlan.engram_key``), on this rank's own rows of a token-parallel
+        step; else the original on every column (gathered first where
+        sharded)."""
+        launcher = optional_launcher(launchers, self.plan.engram_key(rows))
+        if launcher is not None and self.engram.launch(
+            launcher, spec.layer_id, state, metadata,
+            self.peers.kernel_args(), t0=self._own_rows(rows)[0],
         ):  # fmt: skip
             return SinglePassHCState(self.engram.gated(rows), state.pre_mix)
         if sharded:
             # the original reads the settled residual's every column
-            state = self._gather_cols(rows, state, cg.State.SETTLE, spec.layer_id)
+            state = self._gather_cols(
+                launchers, rows, state, cg.State.SETTLE, spec.layer_id
+            )
         state = state.settle()
         return SinglePassHCState(
             block.engram_forward(state.residual, None, None), state.pre_mix
@@ -1221,10 +890,11 @@ class V41MonoDecodeRunner:
         replayed), the final norm and LM head in one launch
         (``MonoLmHead.launch``) of that width's build: (output ids, spec
         status); None where the width has no head launch."""
-        head = self.widths[hidden.shape[0]].head
-        if head is None or not hidden.is_contiguous():
+        rows = hidden.shape[0]
+        key = self.plan.lm_head_key(rows)
+        if key is None or not hidden.is_contiguous():
             return None
-        return self.lm_head.launch(head, hidden)
+        return self.lm_head.launch(self.kernels[rows][key], hidden)
 
     def _gather_rows(self, hidden, rows):
         """A token-parallel step's every row from its owner: the collapsed
@@ -1239,32 +909,52 @@ class V41MonoDecodeRunner:
             buf[:rows].copy_(every[:, k + 1])
         return self.hidden_out[:rows].copy_(every[:, 0]).unsqueeze(0)
 
-    def _gather_cols(self, rows, state, mode, call):
-        """A sharded step's every column from its owner (``_shard``: a rank's
-        layers write their own columns only), one ``col_gather`` launch on
-        ``state`` (which owes its post): ``SETTLE`` -> the state settled in
-        place (an Engram layer's input); ``COLLAPSE`` -> the step's collapsed
-        hidden state [1, rows, dim], the drafter's taps gathered with it.
+    def _collapsed(self, launchers, rows, state, call):
+        """``state`` (which owes its post) collapsed: [1, rows, dim], every
+        column from its owner where the step is sharded (``_gather_cols``;
+        the drafter's taps its tap layers pushed, ``StepPlan.pushes_taps``)."""
+        if self.plan.shard(rows):
+            return self._gather_cols(launchers, rows, state, cg.State.COLLAPSE, call)
+        return state.collapse()
+
+    def _gather_cols(self, launchers, rows, state, mode, call):
+        """A sharded step's every column from its owner (``StepPlan.shard``: a rank's
+        layers write their own columns only), one ``col_gather`` launch of
+        the step's build on ``state`` (which owes its post): ``SETTLE`` ->
+        the state settled in place (an Engram layer's input); ``COLLAPSE`` ->
+        the step's collapsed hidden state [1, rows, dim].
         ``call``: this gather's place in the step (its pairs' tag)."""
         p = torch.Tensor.data_ptr
-        peers = self.peers.kernel_args()
         args = {
             "res": p(state.residual), "sub": p(state.pending),
             "post": p(state.post_mix), "comb": p(state.combination),
             "pre": p(state.pre_mix), "out": p(self.hidden_out), "call": call,
-            "sym": peers["sym"], "peers": peers["peers"], "rank": peers["rank"],
         }  # fmt: skip
-        taps = self.aux.buffers if mode == cg.State.COLLAPSE else ()
-        for k, name in enumerate(cg.TAPS):
-            args[name] = p(taps[k]) if k < len(taps) else 0
-        _run_compiled(
-            self.build.gathers[mode], *cg.ABI.pack(args), torch.cuda.current_stream()
-        )
+        self._run_gather(launchers, rows, mode, args)
         if mode == cg.State.SETTLE:
             return SinglePassHCState(state.residual, state.pre_mix)
         return self.hidden_out[:rows].unsqueeze(0)
 
-    def _front(self, spec, key, weights, state, cache, step, rope):
+    def _land_taps(self, launchers, rows) -> None:
+        """A sharded step's DSpark taps, every column, from TAPG (where the
+        tap layers' seams put them) into the drafter's buffers: one
+        ``col_gather`` launch of the step's build (``State.NONE``)."""
+        p = torch.Tensor.data_ptr
+        taps = self.aux.buffers
+        args = {name: p(taps[k]) for k, name in enumerate(cg.TAPS[: len(taps)])}
+        self._run_gather(launchers, rows, cg.State.NONE, args)
+
+    def _run_gather(self, launchers, rows, mode, args) -> None:
+        """The ``mode`` gather of the step's build on ``args`` (the rest of
+        ``cg.ABI`` zero, the peer buffer's own)."""
+        peers = self.peers.kernel_args()
+        args = {name: args.get(name, 0) for name in cg.ABI.names} | {
+            "sym": peers["sym"], "peers": peers["peers"], "rank": peers["rank"],
+        }  # fmt: skip
+        launcher = launchers[self.plan.col_gathers(rows)[mode]]
+        _run_compiled(launcher, *cg.ABI.pack(args), torch.cuda.current_stream())
+
+    def _front(self, launchers, spec, key, weights, state, cache, step, rope):
         """K1 -> (the residual after the owed post, the seam's (pre, post, comb));
         the query, the window row and the indexer's inputs land in this runner's
         buffers."""
@@ -1281,22 +971,24 @@ class V41MonoDecodeRunner:
         args["tl"] = self._timeline_ptr("k1", layer_id)
         # the caller's stream: a FlyDSL launcher left to its default submits on the
         # NULL stream, outside a graph capture
-        _run_compiled(
-            self.build.launchers[key], *k1.ABI.pack(args), torch.cuda.current_stream()
-        )
+        _run_compiled(launchers[key], *k1.ABI.pack(args), torch.cuda.current_stream())
         return res_out, gates
 
-    def _layer(self, spec, block, weights, key, state, cache, step, rope) -> bool:
-        """K1 and K2 in one launch (``kernels.layer``), a compressing layer's
-        compressor between them; K2's outputs as ``_layer_post``'s. False (and
-        nothing run) where the width has no such build (it spilled:
-        ``_lean_rows``) or this step is one the compressor is not built for
-        (``MonoCompressor.layer_args``): the caller runs them apart."""
+    def _layer(
+        self, launchers, spec, block, weights, key, k2_key, ratio, state, cache,
+        step, rope,
+    ) -> bool:  # fmt: skip
+        """K1 build ``key`` and K2 build ``k2_key`` in one launch
+        (``kernels.layer``, a layer the step runs so: ``StepPlan.fuses``), a
+        compressing layer's compressor at ``ratio`` between them
+        (``LayerShape.compress_ratio``); K2's outputs as ``_layer_post``'s,
+        the MegaMoE after it where the build's MoE is (``experts_mega``).
+        False (and nothing run) where this step is one the compressor is not
+        built for (``MonoCompressor.layer_args``): the caller runs them
+        apart."""
         layer_id = spec.layer_id
-        ratio = self._compress_ratio(spec, block)
-        launcher = self.build.layers.get((key, ratio))
-        if launcher is None:
-            return False
+        build = self.plan.layer_build(key.tokens, key, ratio=ratio, post=k2_key)
+        launcher = launchers[build]
         cargs = {name: 0 for name in kl.COMPRESS_ARGS}
         if ratio:
             cargs = self.compressor.layer_args(key.tokens, spec, cache, step, rope)
@@ -1316,8 +1008,6 @@ class V41MonoDecodeRunner:
         args["kvrow"] = self.kvrow.data_ptr()
         args.update(cargs)
         args["layer"] = layer_id
-        args["post_layer"] = POST_TAG0 + layer_id
-        args["moe_layer"] = MOE_TAG0 + layer_id
         args["queue_words"] = self._queue_words(layer_id)
         args["tl"] = self._timeline_ptr("layer", layer_id)
         _run_compiled(
@@ -1325,6 +1015,8 @@ class V41MonoDecodeRunner:
             *kl.ABI.pack(args),
             torch.cuda.current_stream(),
         )
+        if k2_key.experts_mega:
+            self._mega_ffn(block, k2_key)
         return True
 
     def _front_args(self, layer_id, key, weights, state, cache, step, rope):
@@ -1381,33 +1073,62 @@ class V41MonoDecodeRunner:
             "iw_out": p(self.iw),
         }  # fmt: skip
 
-    def _layer_post(self, spec, block, weights, residual, gates, step, cache, rope):
-        """K2: K2a's work, then K2b's, in one launch."""
+    def _layer_post(
+        self, launchers, spec, block, weights, residual, gates, step, cache, rope,
+        k2_key,
+    ):  # fmt: skip
+        """K2 build ``k2_key``: K2a's work, then K2b's, in one launch."""
         layer_id = spec.layer_id
-        args = k2.ABI.pack({
-            **self._attn_post_args(spec, block, weights, residual, gates, step, cache, rope),
-            **self._moe_args(weights),
-            **self._tail_args(),
-            "layer": POST_TAG0 + layer_id, "moe_layer": MOE_TAG0 + layer_id,
-            "queue_words": self._queue_words(layer_id),
-            "tl": self._timeline_ptr("k2", layer_id),
-        })  # fmt: skip
-        _run_compiled(self.build.layer_post, *args, torch.cuda.current_stream())
+        attn_args = self._attn_post_args(
+            spec, block, weights, residual, gates, step, cache, rope
+        )
+        args = k2.ABI.pack(
+            attn_args
+            | self._moe_args(weights)
+            | self._tail_args()
+            | {
+                "layer": POST_TAG0 + layer_id,
+                "queue_words": self._queue_words(layer_id),
+                "tl": self._timeline_ptr("k2", layer_id),
+            }
+        )
+        _run_compiled(launchers[k2_key], *args, torch.cuda.current_stream())
+        if k2_key.experts_mega:
+            self._mega_ffn(block, k2_key)
 
-    def _attn_post(self, spec, block, weights, residual, gates, step, cache, rope):
-        """K2a: the decode sparse attention over this layer's keys (its class's
+    def _mega_ffn(self, block, k2_key) -> None:
+        """``experts_mega``: the original path's MoE (router, shared expert,
+        aiter MegaMoE) on this rank's rows of K2 build ``k2_key``'s
+        ``ffn_normed`` -> ``ffn_out``."""
+        s = k2_key.tokens
+        rows = self.ffn_normed.view(-1, self.ffn_normed.shape[-1])
+        own = rows[self.rank * s : (self.rank + 1) * s]
+        self.ffn_out.view(-1, own.shape[-1])[:s].copy_(block.ffn(own))
+
+    def _attn_post(
+        self, launchers, rows, spec, block, weights, residual, gates, step, cache,
+        rope,
+    ):  # fmt: skip
+        """K2a of the ``rows``-row step's split K2 (``LayerPostBuild.halves``):
+        the decode sparse attention over this layer's keys (its class's
         ``key_meta``, the selection of its top-k owner, the window), the output
         projections and their all-reduce, folded into the residual by the FFN
         seam -> ``res_ffn``, the FFN gates, ``ffn_normed``."""
         layer_id = spec.layer_id
-        args = k2a.ABI.pack({
-            **self._attn_post_args(spec, block, weights, residual, gates, step, cache, rope),
-            **self._tail_args(),
-            # its own tags: K1's regions of this layer share the scratch
-            "layer": POST_TAG0 + layer_id,
-            "tl": self._timeline_ptr("k2a", layer_id),
-        })  # fmt: skip
-        _run_compiled(self.build.attn_post, *args, torch.cuda.current_stream())
+        attn_args = self._attn_post_args(
+            spec, block, weights, residual, gates, step, cache, rope
+        )
+        args = k2a.ABI.pack(
+            attn_args
+            | self._tail_args()
+            | {
+                # its own tags: K1's regions of this layer share the scratch
+                "layer": POST_TAG0 + layer_id,
+                "tl": self._timeline_ptr("k2a", layer_id),
+            }
+        )
+        key_a, _ = self.plan.post_key(rows).halves()
+        _run_compiled(launchers[key_a], *args, torch.cuda.current_stream())
 
     def _tail_args(self) -> dict:
         """The layer launches' shared tail: the step scratch, its dual area's
@@ -1417,8 +1138,7 @@ class V41MonoDecodeRunner:
         return {
             "scratch": p(self.scratch),
             "numa_word": self.numa_word,
-            **self.peers.kernel_args(),
-        }
+        } | self.peers.kernel_args()
 
     def _queue_words(self, layer_id: int) -> int:
         """Layer ``layer_id``'s K2b queue words (``k2b.queue_offset``)."""
@@ -1435,8 +1155,7 @@ class V41MonoDecodeRunner:
         meta = self.key_meta
         index = self._selection_args(spec, attn, cache, step)
         owner = spec.topk_owner if spec.ratio else None
-        return {
-            **index,
+        args = index | {
             "q": p(self.q),
             "pool": p(cache.main_view(spec.kv_owner)[0]) if cache.kv_fp8 else p(cache.pool),
             "pool_scale": p(cache.main_view(spec.kv_owner)[1]) if cache.kv_fp8 else 0,
@@ -1469,20 +1188,28 @@ class V41MonoDecodeRunner:
             "post_out": p(post_out), "comb_out": p(comb_out), "pre_out": p(pre_out),
             "normed": p(self.ffn_normed),
         }  # fmt: skip
+        k2a.check_kv_planes(args, owner is not None, cache.kv_fp8)
+        return args
 
-    def _moe(self, layer_id, weights) -> None:
-        """K2b: router, routed and shared experts and their all-reduce ->
-        ``ffn_out``."""
-        key_a, _ = self._post_key(self.ffn_normed.shape[1]).halves()
-        args = k2b.ABI.pack({
-            "x": self.ffn_normed.data_ptr(), **self._moe_args(weights),
-            **self._tail_args(), "layer": MOE_TAG0 + layer_id,
-            "queue_words": self._queue_words(layer_id),
-            "tl": self._timeline_ptr("k2b", layer_id),
-            # where the merged launch's layout puts K2b's regions
-            "scratch": self.scratch.data_ptr() + k2.moe_base(key_a),
-        })  # fmt: skip
-        _run_compiled(self.build.moe, *args, torch.cuda.current_stream())
+    def _moe(self, launchers, rows, layer_id, weights) -> None:
+        """K2b of the ``rows``-row step's split K2: router, routed and shared
+        experts and their all-reduce -> ``ffn_out``."""
+        post = self.plan.post_key(rows)
+        _, key_b = post.halves()
+        layout = k2.scratch_layout(post)
+        args = k2b.ABI.pack(
+            {"x": self.ffn_normed.data_ptr()}
+            | self._moe_args(weights)
+            | self._tail_args()
+            | {
+                "layer": MOE_TAG0 + layer_id,
+                "queue_words": self._queue_words(layer_id),
+                "tl": self._timeline_ptr("k2b", layer_id),
+                # where the merged launch's layout puts K2b's regions: past XRDY
+                "scratch": self.scratch.data_ptr() + sum(layout["xrdy"]),
+            }
+        )
+        _run_compiled(launchers[key_b], *args, torch.cuda.current_stream())
 
     def _moe_args(self, weights) -> dict:
         """K2b's own arguments but its input."""
@@ -1506,11 +1233,11 @@ class V41MonoDecodeRunner:
         (a graph replay runs no Python: run it with ``--enforce-eager``)."""
         if not self.debug or torch.cuda.is_current_stream_capturing():
             return
-        regions = {
-            *k1.scratch_layout(rows),
-            *k2.scratch_layout(self._post_key(rows)),
-        }
-        diag = self.scratch[self.diag_off : self.diag_off + DIAG_BYTES]
+        regions = {*k1.scratch_layout(rows)}
+        for key in self.plan.stage_post_keys(rows):
+            regions.update(k2.scratch_layout(key))
+        diag_off = self.plan.diag_off
+        diag = self.scratch[diag_off : diag_off + DIAG_BYTES]
         waits = given_up_waits(diag, kernel_debug.region_names(regions))
         raise_if_given_up("V4.1 mono", self.rank, rows, waits, self.mailboxes)
 
@@ -1554,6 +1281,7 @@ class V41MonoDecodeRunner:
             table = self.candidate_table[0]
         elif self.index_fp4:
             # the request's PAGE table, an entry 2 ** shift pages of the plane
+            # (a power of two: ``_index_page_refusal``)
             per_page = cache.geometry.index_blocks_per_page(spec.ratio)
             assert per_page & (per_page - 1) == 0, per_page
             shift = per_page.bit_length() - 1
@@ -1582,3 +1310,80 @@ class V41MonoDecodeRunner:
             "irow": p(self.irow[spec.layer_id]), "ixsel": p(self.ixsel),
         })  # fmt: skip
         return args
+
+
+def deploy_ranks() -> tuple[int, int]:
+    """(the TP size every build is for, DP attention's ranks: 1 without it):
+    the group one mono step spans (``V41MonoDecodeRunner._group``)."""
+    tp = get_tensor_model_parallel_world_size()
+    return tp, V41MonoDecodeRunner._group().world_size // tp
+
+
+def _on_mega(block) -> bool:
+    return isinstance(block.ffn.experts.quant_method, MegaMxfp4MoEMethod)
+
+
+def experts_on_mega(blocks) -> bool:
+    """Whether the routed experts of every one of ``blocks`` run on the
+    original path's MegaMoE (``MegaMxfp4MoEMethod``); a runner refuses blocks
+    that differ (``refuse_mixed_moe``)."""
+    return all(_on_mega(block) for block in blocks)
+
+
+def refuse_mixed_moe(blocks) -> None:
+    """``MonoUnsupported`` where some of ``blocks`` run their routed experts on
+    MegaMoE and others not: a plan has one MoE backend."""
+    if len({_on_mega(block) for block in blocks}) > 1:
+        raise MonoUnsupported("routed experts on MegaMoE in some layers only")
+
+
+def custom_gather_fits(widest: tuple[int, ...]) -> bool:
+    """Whether an all-gather of a rank's bf16 ``widest`` (the widest step's)
+    takes aiter's custom one (``ATOM_USE_CUSTOM_ALL_GATHER``, the group's
+    ``ca_comm`` and its size limit): the same on every rank."""
+    if not envs.ATOM_USE_CUSTOM_ALL_GATHER:
+        return False
+    ca = getattr(get_tp_group().device_communicator, "ca_comm", None)
+    if ca is None or ca.disabled:
+        return False
+    return bool(
+        ca.should_custom_ag(torch.empty(widest, dtype=torch.bfloat16, device="meta"))
+    )
+
+
+def target_plan(model, drafter, atom_config) -> build_plan.StepPlan:
+    """The target runner's plan (``build_plan.of_target``) of the loaded
+    ``model``: the engine config's deployment, the routed experts' backend
+    (``experts_on_mega``), the DSpark taps ``drafter`` arms (none without
+    one), and a token-parallel step's row gather off where the custom
+    all-gather does not take the widest step's rows. A derivation only: what
+    the runner refuses it refuses when it binds (``_bind``)."""
+    tp, dp = deploy_ranks()
+    aux_ids = () if drafter is None else aux_tap_layer_ids(drafter)
+    index_fp4 = atom_config.index_cache_dtype == "fp4"
+    spec = atom_config.speculative_config
+    deploy = build_plan.Deploy(
+        tp=tp,
+        dp=dp,
+        ep_on=atom_config.enable_expert_parallel,
+        mega=experts_on_mega(model.layers),
+        kv_fp8=atom_config.kv_cache_dtype == "fp8",
+        index_fp4=index_fp4,
+        index_layout=atom_config.index_cache_layout if index_fp4 else "fp8",
+        max_model_len=atom_config.max_model_len,
+        aux_ids=tuple(aux_ids),
+        check=envs.ATOM_MONO_CHECK,
+        timeline=bool(envs.ATOM_MONO_TIMELINE),
+        debug=envs.ATOM_MONO_DEBUG,
+        num_speculative_tokens=0 if spec is None else spec.num_speculative_tokens,
+    )
+    plan = build_plan.of_target(model, deploy)
+    # DP attention gathers no rows: a rank's step is its own
+    widest = (plan.max_rows // tp, 1 + len(aux_ids), k1.HIDDEN)
+    if dp > 1 or custom_gather_fits(widest):
+        return plan
+    logger.warning(
+        "V4.1 mono: token parallel is off, its row gather has no custom "
+        "all-gather (the NCCL one cannot be captured)"
+    )
+    return build_plan.of_target(model, replace(deploy, custom_gather=False))
