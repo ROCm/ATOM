@@ -150,13 +150,13 @@ Then: register → `--list` or unit test → update this catalog.
 
 | Phase | Count | Module(s) |
 |-------|------:|-----------|
-| **SOURCE** | 21 | `source/dsv4.py` (12), `source/rocm.py` (2), `source/llama.py` (3), `source/llama_lora.py` (4) |
+| **SOURCE** | 22 | `source/dsv4.py` (13), `source/rocm.py` (2), `source/llama.py` (3), `source/llama_lora.py` (4) |
 | **IMPORT** | 20 | `runtime/megatron_import.py` (19), `runtime/moe_fused_router.py` (1) |
 | **ARGS** | 3 | `builders/megatron_args.py`, `builders/dsv4.py`, `builders/llama.py` |
 | **CONFIG_BUILD** | 4 | `builders/dsv4.py`, `builders/llama.py` |
 | **MODEL_BUILD** | 11 | `builders/dsv4.py`, `builders/megatron_model.py` |
 | **TRAINING** | 4 | `training/megatron_hooks.py` |
-| **Total** | **63** | |
+| **Total** | **64** | |
 
 IMPORT patches: **14 default-on**, **2 opt-in** (`split_along_dim`, `cross_entropy`).
 
@@ -245,6 +245,7 @@ Applied by: `prepare_rocm_megatron.sh`, `setup_dsv4_container_env()`
 | `dist_ckpt_skip_dsv4_norms` | dsv4, checkpoint, megatron | — | `LUMEN_DSV4_SKIP_OPTIONAL_NORMS=1` (default) | Skip missing optional q/kv norm and router expert_bias ckpt keys |
 | `shared_expert_clamp` | dsv4, moe, megatron | `dsv4_training_config` | — | Honor `activation_func_clamp_shared_expert` on shared experts |
 | `dsv4_transformer_block` | dsv4, hc, megatron | `dsv4_transformer_config` | — | mHC expand/collapse hooks in TransformerBlock |
+| `dsv4_mtp` | dsv4, hc, megatron | `dsv4_transformer_block` | — | Pass the decoder's mHC state to the DSV4 MTP layer |
 | `dsv4_transformer_layer` | dsv4, hc, megatron | `dsv4_transformer_config` | — | Per-layer HC params; mHC pre/post around attention and MLP |
 | `dsv4_eav_specs` | dsv4, attention, megatron | `dsv4_transformer_config` | — | Add `dsv4` branch to experimental attention variant specs |
 | `tp_layers_condition_init` | dsv4, tp, megatron, rocm | — | — | `condition_init_method` shim for Lumen parallel linears |
