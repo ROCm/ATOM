@@ -3,18 +3,21 @@
 //! prompt's hash blocks from a seed, as vLLM's `hash_block_tokens` chains them
 //! (`vllm/v1/core/kv_cache_utils.py`), and the prefix names the model, the ranks and the
 //! KV cache group, as the connector's `PoolKey` builds it
-//! (`mooncake_store/layout.py`). A text prompt's keys follow from its tokens alone: one
-//! with a LoRA, media, a cache salt or prompt embeddings is hashed with more, and is
-//! not looked up.
+//! (`mooncake_store/layout.py`). A text prompt's keys follow from its tokens alone. One
+//! with a LoRA, media, a cache salt or prompt embeddings is hashed with more than its
+//! tokens: nothing here tells such a prompt, and the keys its tokens give are not the
+//! engine's.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// vLLM's `--prefix-caching-hash-algo`, of those every process hashes alike with.
+/// vLLM's `--prefix-caching-hash-algo`: its two SHA-256 algorithms. The xxhash ones are
+/// not written here, and a rule that names one is refused.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HashAlgo {
-    /// SHA-256 of the block's pickle, protocol 5: vLLM's default.
+    /// SHA-256 of the block's pickle at Python's highest protocol, 5 since Python 3.8:
+    /// vLLM's default.
     #[default]
     Sha256,
     /// SHA-256 of the block's canonical CBOR.
@@ -25,10 +28,14 @@ pub enum HashAlgo {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct VllmBlockRule {
-    /// A key up to its last `@`: `[<cache_prefix>@]<model>@tp_rank:0@pcp0@dcp0@pp_rank:0@group:<n>`,
-    /// the model its path's last component and `n` the stored group's number among those
-    /// the connector stores: 0 for DeepSeek-V4.1, whose one stored group is the engine's
-    /// fifth.
+    /// A key up to its last `@`. Of an engine whose KV neither its ranks nor Store shards
+    /// split, as an MLA model at TP1, it is
+    /// `[<cache_prefix>@]<model>@tp_rank:0@pcp0@dcp0@pp_rank:0@group:<n>`, the model its
+    /// path's last component and `n` the stored group's number among those the connector
+    /// stores: 0 for DeepSeek-V4.1, whose one stored group is the engine's fifth. With a
+    /// Store TP the connector writes a namespace after the model, and a rank that holds
+    /// its own KV writes its own rank fields: the prefix is then read off an engine's keys,
+    /// and the rule vouches for the objects under that one prefix alone.
     pub key_prefix: String,
     #[serde(default)]
     pub hash: HashAlgo,
@@ -36,9 +43,9 @@ pub struct VllmBlockRule {
     /// the seed vLLM gives the SHA-256 algorithms.
     #[serde(default = "default_seed")]
     pub seed: String,
-    /// The tokens of a hash block, the engine's `hash_block_size`: its block size, unless
-    /// the engine sets a `prefix_match_unit` or caches the prefixes of several KV cache
-    /// groups, whose block sizes' greatest common divisor it then is.
+    /// The tokens of a hash block, the engine's `hash_block_size`, which vLLM resolves
+    /// from its KV cache groups and `prefix_match_unit`: the block size of a model with
+    /// one group. At most `MAX_HASH_BLOCK_TOKENS`.
     pub hash_block_tokens: u32,
     /// The tokens of a stored block, one object: a multiple of `hash_block_tokens`.
     pub block_tokens: u32,
@@ -55,6 +62,11 @@ fn default_seed() -> String {
     DEFAULT_SEED.into()
 }
 
+/// The most tokens of a hash block: its pickle, with every id of four bytes and the
+/// most lookahead tokens, is then under the 64 KiB past which Python's pickler opens a
+/// second frame, where one frame is written here.
+const MAX_HASH_BLOCK_TOKENS: u32 = 8192;
+
 type Hash = [u8; 32];
 
 impl VllmBlockRule {
@@ -70,6 +82,11 @@ impl VllmBlockRule {
         if hash_blocks.is_none_or(|n| n * self.hash_block_tokens != self.block_tokens) {
             return Err("block_tokens must be a multiple of hash_block_tokens, above 0".into());
         }
+        if self.hash_block_tokens > MAX_HASH_BLOCK_TOKENS {
+            return Err(format!(
+                "hash_block_tokens must be at most {MAX_HASH_BLOCK_TOKENS}"
+            ));
+        }
         if self.seed.len() > 255 || self.lookahead_tokens > 64 {
             return Err("seed must hold at most 255 bytes, lookahead_tokens be at most 64".into());
         }
@@ -78,16 +95,18 @@ impl VllmBlockRule {
 
     /// The hash of every full stored block of `tokens`, of at most `blocks` from the
     /// prompt's start, in order. A block whose lookahead tokens the prompt does not have
-    /// yet has no hash, as in the engine.
+    /// yet has no hash, as in the engine (`get_request_block_hasher`). None of a rule that
+    /// fails its check, and none of a prompt with an id past a signed 32 bits, which an
+    /// engine's token buffer cannot hold.
     pub fn block_hashes(&self, tokens: &[u32], blocks: usize) -> Vec<Hash> {
         let (hash_block, block) = (self.hash_block_tokens as usize, self.block_tokens as usize);
         let lookahead = self.lookahead_tokens as usize;
-        if hash_block == 0 || block == 0 || block % hash_block != 0 {
+        if self.check().is_err() || tokens.iter().any(|&token| token > i32::MAX as u32) {
             return Vec::new();
         }
         let hashed = tokens.len().saturating_sub(lookahead) / block * block;
         let hashed = hashed.min(blocks.saturating_mul(block));
-        let mut link = self.digest(|buf| self.write_seed(buf));
+        let mut link = self.seed_hash();
         let mut buf = Vec::with_capacity(64 + 5 * (hash_block + lookahead));
         let mut hashes = Vec::with_capacity(hashed / block);
         for end in (hash_block..=hashed).step_by(hash_block) {
@@ -123,16 +142,13 @@ impl VllmBlockRule {
         hashes.iter().map(|hash| self.key(hash)).collect()
     }
 
-    fn write_seed(&self, buf: &mut Vec<u8>) {
-        match self.hash {
-            HashAlgo::Sha256 => pickle::text(buf, &self.seed),
-            HashAlgo::Sha256Cbor => cbor::text(buf, &self.seed),
-        }
-    }
-
-    fn digest(&self, write: impl FnOnce(&mut Vec<u8>)) -> Hash {
+    /// What the chain starts from, vLLM's `NONE_HASH`: the hash of the seed.
+    fn seed_hash(&self) -> Hash {
         let mut buf = Vec::new();
-        write(&mut buf);
+        match self.hash {
+            HashAlgo::Sha256 => pickle::text(&mut buf, &self.seed),
+            HashAlgo::Sha256Cbor => cbor::text(&mut buf, &self.seed),
+        }
         Sha256::digest(&buf).into()
     }
 }
@@ -146,6 +162,8 @@ fn event_hash(hash: &Hash) -> u64 {
 
 /// `pickle.dumps(x, protocol=5)` of what vLLM hashes: `(parent, tokens, extra)`, the
 /// parent 32 bytes, the tokens a tuple of ints, and `extra` None, or `(None, *lookahead)`.
+/// Of a rule that passed its check and of ids up to a signed 32 bits, as `block_hashes`
+/// sees to: one frame holds it, and the seed is a short string.
 mod pickle {
     const PROTO_5: [u8; 2] = [0x80, 5];
     const FRAME: u8 = 0x95;
@@ -172,15 +190,9 @@ mod pickle {
                 buf.push(b'M');
                 buf.extend_from_slice(&(value as u16).to_le_bytes());
             }
-            0x1_0000..=0x7fff_ffff => {
+            _ => {
                 buf.push(b'J');
                 buf.extend_from_slice(&value.to_le_bytes());
-            }
-            // LONG1: past a signed 32 bits, five bytes of two's complement.
-            _ => {
-                buf.extend_from_slice(&[0x8a, 5]);
-                buf.extend_from_slice(&value.to_le_bytes());
-                buf.push(0);
             }
         }
     }
@@ -224,13 +236,7 @@ mod pickle {
 
     pub(super) fn text(buf: &mut Vec<u8>, text: &str) {
         framed(buf, |buf| {
-            match u8::try_from(text.len()) {
-                Ok(len) => buf.extend_from_slice(&[0x8c, len]),
-                Err(_) => {
-                    buf.push(b'X');
-                    buf.extend_from_slice(&(text.len() as u32).to_le_bytes());
-                }
-            }
+            buf.extend_from_slice(&[0x8c, text.len() as u8]);
             buf.extend_from_slice(text.as_bytes());
             buf.push(MEMOIZE);
         });
@@ -298,8 +304,9 @@ mod tests {
     use super::*;
 
     /// Keys vLLM's own code gives prompts, at the image
-    /// `vllm/vllm-openai-rocm:deepseek-v41-flash-8a13616`: `hash_block_tokens` and the
-    /// two SHA-256 hash functions for the chain, the connector's `PoolKey` for the key.
+    /// `vllm/vllm-openai-rocm:deepseek-v41-flash-8a13616`: its request hasher from its
+    /// seed's hash on, its two SHA-256 hash functions, and its Store connector's chunking
+    /// and key layout, run by `tests/fixtures/kv_storage/gen_vllm_store_keys.py`.
     const VECTORS: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/kv_storage/vllm_store_keys.jsonl"
@@ -307,7 +314,8 @@ mod tests {
 
     /// Keys a DeepSeek-V4.1-Flash engine wrote, of the same image: four prompts whose
     /// blocks the Mooncake Store of four prefill rank servers on MI355X held under these
-    /// keys, with the hashes the engines' KV events carried of the blocks.
+    /// keys, with the hashes the engines' KV events carried of the blocks
+    /// (`tests/fixtures/kv_storage/gen_vllm_store_keys_dsv41.py`).
     const ENGINE_VECTORS: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/kv_storage/vllm_store_keys_dsv41.jsonl"
@@ -349,6 +357,12 @@ mod tests {
             let want: Vec<String> = serde_json::from_value(case["keys"].clone()).unwrap();
             assert_eq!(keys, want, "{name}");
             assert!(!keys.is_empty(), "{name}");
+            // vLLM's `NONE_HASH`, where the case has it.
+            if let Some(none_hash) = case["none_hash"].as_str() {
+                let mut seed_hash = String::new();
+                crate::kv_storage::keys::push_hex(&mut seed_hash, &rule.seed_hash());
+                assert_eq!(seed_hash, none_hash, "{name}");
+            }
             // What the engine's KV events carry of the same blocks.
             let events: Vec<String> = hashes.iter().map(|h| event_hash(h).to_string()).collect();
             let want: Vec<String> = serde_json::from_value(case["event_hashes"].clone()).unwrap();
@@ -361,8 +375,24 @@ mod tests {
 
     #[test]
     fn keys_are_vllms() {
-        // Both algorithms, either seed, hash blocks smaller than a block and a lookahead.
-        assert_eq!(checked(VECTORS), 24);
+        // Both algorithms, either seed, hash blocks smaller than a block, lookahead tokens
+        // and a prompt on either side of where they are there, and the largest hash block.
+        assert_eq!(checked(VECTORS), 33);
+        // A block is hashed once its lookahead tokens are there
+        // (vLLM's kv_cache_utils.py, `get_request_block_hasher`): 36 tokens are one token
+        // short of the second 16-token block's five, 37 have them.
+        let keys = |name: &str| {
+            let case = cases(VECTORS).find(|(case, ..)| case == name);
+            let (_, rule, tokens, _) = case.unwrap();
+            (tokens.len(), rule.block_keys(&tokens, usize::MAX).len())
+        };
+        assert_eq!(keys("sha256/seed-0/block-16/lookahead-5-short"), (36, 1));
+        assert_eq!(keys("sha256/seed-0/block-16/lookahead-5-there"), (37, 2));
+        // The largest hash block, of four-byte ids with 64 lookahead tokens.
+        assert_eq!(
+            keys("sha256/seed-0/block-8192/lookahead-64"),
+            (8192 + 64, 1)
+        );
     }
 
     /// DeepSeek-V4.1 as it runs: `sha256`, `PYTHONHASHSEED` 0, hash blocks of a block's
@@ -431,10 +461,40 @@ mod tests {
                 lookahead_tokens: 65,
                 ..good.clone()
             },
+            VllmBlockRule {
+                key_prefix: "p".repeat(257),
+                ..good.clone()
+            },
+            VllmBlockRule {
+                seed: "s".repeat(256),
+                ..good.clone()
+            },
+            VllmBlockRule {
+                block_tokens: 65_544,
+                ..good.clone()
+            },
+            // A hash block whose pickle Python may write in two frames.
+            VllmBlockRule {
+                hash_block_tokens: 8200,
+                block_tokens: 8200,
+                ..good.clone()
+            },
         ] {
             assert!(bad.check().is_err(), "{bad:?}");
-            assert!(bad.block_hashes(&[0; 512], 4).len() <= 4);
+            assert!(bad.block_hashes(&[0; 16_400], 4).is_empty(), "{bad:?}");
         }
+        // The largest hash block is taken, and an id no engine's token buffer holds
+        // leaves the prompt without keys.
+        let largest = VllmBlockRule {
+            hash_block_tokens: 8192,
+            block_tokens: 8192,
+            ..good.clone()
+        };
+        assert_eq!(largest.check(), Ok(()));
+        let mut tokens = vec![7; 256];
+        assert_eq!(good.block_hashes(&tokens, usize::MAX).len(), 2);
+        tokens[200] = i32::MAX as u32 + 1;
+        assert!(good.block_hashes(&tokens, usize::MAX).is_empty());
         let unknown =
             r#"{"key_prefix": "m", "hash_block_tokens": 16, "block_tokens": 16, "salt": 1}"#;
         assert!(serde_json::from_str::<VllmBlockRule>(unknown).is_err());
@@ -446,7 +506,7 @@ mod tests {
     fn bench_keys_of_100k_tokens() {
         let tokens: Vec<u32> = (0..100_000u32).map(|i| (i * 7919) % 150_000).collect();
         for (name, rule, _, _) in
-            cases(VECTORS).filter(|(name, ..)| name.ends_with("default-seed/hybrid-8-128"))
+            cases(VECTORS).filter(|(name, ..)| name.ends_with("default-seed/hash-8-block-128"))
         {
             let mut samples: Vec<_> = (0..200)
                 .map(|_| {
