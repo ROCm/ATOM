@@ -5283,6 +5283,34 @@ class Scheduler:
             return True
         return False
 
+    def release_held_kv(self) -> int:
+        """Give back the KV blocks the waiting requests own, so that each recomputes once
+        it is admitted; return how many. A drain holds the requests whose tier load
+        landed (`_held_back`), and a capture that rewrites the pool would resume them
+        against it. Raises, releasing none, while one's blocks are in use: a load into
+        them in flight, a KV connector holding the sequence, or its token in flight
+        through the pipeline."""
+        owners = [seq for seq in self.waiting if seq.block_table]
+        in_use = [
+            seq.id
+            for seq in owners
+            if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+            or not self._is_preemptable(seq)
+            or seq.id in self._pp_inflight_token_block
+        ]
+        if in_use:
+            raise RuntimeError(
+                f"cannot release the KV of {len(in_use)} waiting request(s) whose blocks "
+                f"are in use (a load, a connector or the pipeline): {in_use[:8]}"
+            )
+        for seq in owners:
+            self.waiting.remove(seq)
+            reclaimed = self.preempt(seq)  # frees its blocks; it recomputes when admitted
+            assert reclaimed, "the selected waiting KV owner became pinned"
+            self._uncount_inflight_load(seq)
+            self._early_load.note_gone(seq.id)
+        return len(owners)
+
     def preempt_running(self) -> int:
         """Preempt every running sequence ahead of a KV change; return how many.
 

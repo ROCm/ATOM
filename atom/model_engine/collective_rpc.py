@@ -174,9 +174,9 @@ class RpcResult:
     # WeightReloadRefused, or was never sent. Carried apart from *error*,
     # whose text is free.
     refused_before_writing: bool = False
-    # The rank did not answer within its deadline (it may be stuck in a collective):
-    # not that it answered with a failure.
-    timed_out: bool = False
+    # The rank gave no answer (it timed out, perhaps stuck in a collective, or it died):
+    # *error* is then the reason there is none, not something it answered.
+    unanswered: bool = False
 
     @property
     def ok(self) -> bool:

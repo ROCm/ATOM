@@ -1031,25 +1031,37 @@ class EngineUtilityHandler:
         a restart recovers it (``restart_required``). A rank that cannot capture, or an
         engine that needs a restart already, refuses before anything is dropped.
         """
-        if self.graphs_fault is not None and self.graphs_fault[0] != "failed":
-            return self._refuse(
-                RECAPTURE_CMD, args, f"restart required: {self.graphs_fault[1]}"
-            )
         capture_timeout = checked_timeout(
             args.get("capture_timeout", DEFAULT_CAPTURE_TIMEOUT_S)
         )
-        payload = RpcPayload(request_id=f"{RECAPTURE_CMD}-{uuid.uuid4().hex}")
+        # What keeps this engine from capturing is told to its ranks, not answered here:
+        # every rank of every engine takes part in the vote that refuses, or its peers wait.
+        blocked = None
+        if self.graphs_fault is not None and self.graphs_fault[0] != "failed":
+            blocked = f"restart required: {self.graphs_fault[1]}"
+        else:
+            try:
+                # The capture may rewrite the pool: nothing may be left that reads it.
+                self.scheduler.release_held_kv()
+            except RuntimeError as exc:
+                blocked = str(exc)
+        payload = RpcPayload(
+            request_id=f"{RECAPTURE_CMD}-{uuid.uuid4().hex}", args=(blocked,)
+        )
         try:
             replies = self.runner_mgr.utility_rpc(
                 "recapture_graphs", payload, timeout=capture_timeout
             )
         except Exception as exc:  # noqa: BLE001 - reported in the result
-            replies = [RpcResult(payload.request_id, 0, error=repr(exc))]
-        # A rank that did not answer is stuck, or gone: wedged, whatever it was doing.
+            replies = [RpcResult(payload.request_id, 0, error=repr(exc), unanswered=True)]
+        # A rank that gave no answer is stuck, or gone: wedged, whatever it was doing. One
+        # that answered with an error failed.
         values = [r.value for r in replies if r.ok]
-        statuses = {v["status"] for v in values} | {
-            "wedged" for r in replies if not r.ok
-        }
+        statuses = (
+            {v["status"] for v in values}
+            | {"wedged" for r in replies if r.unanswered}
+            | {"failed" for r in replies if not r.ok and not r.unanswered}
+        )
         status = next(s for s in ("wedged", "refused", "failed", "ok") if s in statuses)
         error = (
             "; ".join(

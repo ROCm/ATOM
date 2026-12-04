@@ -902,7 +902,7 @@ class AsyncIOProcManager:
         procs: list,
     ) -> RpcResult:
         """Wait for one rank's reply, or synthesise the reason there is none."""
-        timed_out = False
+        unanswered = False
         while True:
             remaining = deadline - time.monotonic()
             try:
@@ -918,11 +918,13 @@ class AsyncIOProcManager:
                 # still the reason this one never answered.
                 dead = dict(self._dead_ranks)
                 if rank in dead:
+                    unanswered = True
                     error = (
                         f"TP rank {rank} died before answering {func_name!r} "
                         f"(exitcode={dead[rank]})"
                     )
                 elif not self.still_running:
+                    unanswered = True
                     # Teardown stops every rank and their reply threads with
                     # them, so no answer can come any more.
                     cause = f", after TP rank(s) {sorted(dead)} died" if dead else ""
@@ -931,9 +933,10 @@ class AsyncIOProcManager:
                         f"{func_name!r}{cause}"
                     )
                 elif rank < len(procs) and not _alive(procs[rank]):
+                    unanswered = True
                     error = f"TP rank {rank} died before answering {func_name!r}"
                 elif remaining <= 0:
-                    timed_out = True
+                    unanswered = True
                     error = f"timed out waiting for {func_name!r} on TP rank {rank}"
                 else:
                     continue
@@ -971,7 +974,9 @@ class AsyncIOProcManager:
                     )
                 else:
                     return reply
-            return RpcResult(payload.request_id, rank, error=error, timed_out=timed_out)
+            return RpcResult(
+                payload.request_id, rank, error=error, unanswered=unanswered
+            )
 
     def _break_barrier_for_dead_ranks(self, procs: list) -> None:
         """Release the ranks waiting at the barrier once one can never arrive.

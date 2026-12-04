@@ -962,10 +962,11 @@ def test_admission_state_is_exported_from_the_metrics_snapshot(build):
     def exported():
         """The admission series a scrape serves, through the engine's DP aggregation."""
         engine = SimpleNamespace(
+            _wedged_scope=None,
             core_mgr=SimpleNamespace(
                 latest_metrics={0: handler.collect_metrics()},
                 get_dp_router_statistics=dict,
-            )
+            ),
         )
         snapshot = LLMEngine.get_metrics_statistics(engine)
         return {

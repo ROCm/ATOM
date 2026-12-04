@@ -98,6 +98,8 @@ class LLMEngine:
     def __init__(self, model, tokenizer=None, **kwargs):
         config, self.tokenizer = prepare_config(model, tokenizer, **kwargs)
         self.config = config
+        # Holds the drain scope of a recapture that left the engines wedged: the hold stays.
+        self._wedged_scope = None
         self.data_parallel_size = config.parallel_config.data_parallel_size
         self.io_processor = InputOutputProcessor(
             config, self.tokenizer, config.kv_cache_block_size
@@ -267,11 +269,14 @@ class LLMEngine:
 
     def graph_faults(self) -> list[str]:
         """What each engine's last recapture left it with, as it pushed it
-        (`EngineUtilityHandler.graphs_fault`): "failed", "blocked", "wedged" or ""."""
-        return [
+        (`EngineUtilityHandler.graphs_fault`): "failed", "blocked", "wedged" or "". A
+        recapture that no engine answered left the hold in place (`_wedged_scope`): those
+        engines cannot push anything, so they count as wedged."""
+        faults = [
             s.get("graphs_fault", "")
             for s in self.core_mgr.latest_metrics.copy().values()
         ]
+        return faults + ["wedged"] * (self._wedged_scope is not None)
 
     def recapture(
         self,
@@ -621,6 +626,7 @@ class LLMEngine:
         kv_total = summed("kv_blocks_total")
         kv_used = summed("kv_blocks_used")
         faults = [stats.get("graphs_fault", "") for stats in rank_stats]
+        faults += ["wedged"] * (self._wedged_scope is not None)
 
         mtp_rank_stats = [
             stats.get("mtp", {})

@@ -33,7 +33,12 @@ from torch.profiler import record_function
 
 from atom import structured_output
 from atom.config import Config, set_current_atom_config
-from atom.distributed.group_agreement import agree_kv_budget, group_agree, group_min
+from atom.distributed.group_agreement import (
+    agree_kv_budget,
+    group_agree,
+    group_max_each,
+    group_min,
+)
 from atom.distributed.pcp_utils import (
     PcpBalGroup,
     cut_pcp_prefill_ubatches,
@@ -4510,32 +4515,49 @@ class ModelRunner:
                 f"{needed / (1 << 30):.2f} GiB needed)"
             )
 
-    def recapture_graphs(self) -> dict:
+    def recapture_graphs(self, blocked: str | None = None) -> dict:
         """Drop the CUDA graphs and record them again over the weights and the KV pool this
         runner holds, with nothing running (the engine's ``recapture`` command,
         `EngineUtilityHandler._handle_recapture`); say how it went, never raise.
 
         The ranks of all engines agree (`group_agree` on the world's CPU group) at the
-        points `capture_cudagraph` names; the first is "can every rank capture?"
-        (``"refused"``, nothing dropped), the last the verdict: when any rank failed, every
-        rank drops its graphs (``"failed"``: it serves eagerly, ``graphs_failed`` says why,
-        and the next call records them again). A rank that never reaches a vote leaves the
+        points `capture_cudagraph` names; every rank takes part, an eager one too. The
+        first is "can every rank capture?" (``"refused"``, nothing dropped: a rank that
+        cannot, *blocked* by the engine (a reason it cannot), or ranks that disagree on
+        whether they have graphs), the last the verdict: when any rank failed, every rank
+        drops its graphs (``"failed"``: it serves eagerly, ``graphs_failed`` says why, and
+        the next call records them again). A rank that never reaches a vote leaves the
         others in it: the engine's watchdog says so (``"wedged"``).
         """
         started = time.perf_counter()
-        if self.enforce_eager:
-            return {"status": "ok", "graphs": "eager", "capture_s": 0.0, "error": None}
         # The graphs sit in more than one store (token, request and draft graphs):
-        # the one function that releases them all is the sleep path's.
+        # the one function that releases them all is the sleep path's, which also sets the
+        # marker its wake reads; that is the sleep path's state, and left as it was found.
         from atom.rollout.memory_manager import release_cudagraphs
 
+        marker = self.__dict__.get("_graphs_released_for_sleep", None)
         self.capture_failure = error = None
+        self.capture_voted = False
         self.capture_group = (
             world.cpu_group if (world := get_world_group()).world_size > 1 else None
         )
         dropped = False
         try:
+            eager, graphs = group_max_each(
+                (int(self.enforce_eager), int(not self.enforce_eager)), self.capture_group
+            )
+            if not graphs:  # every rank runs eager: nothing to record
+                return {
+                    "status": "ok",
+                    "graphs": "eager",
+                    "capture_s": 0.0,
+                    "error": None,
+                }
             try:
+                if eager:
+                    raise RuntimeError("some ranks run eager and others have graphs")
+                if blocked:
+                    raise RuntimeError(blocked)
                 self._check_can_recapture()
             except Exception as exc:  # noqa: BLE001 - told to the other ranks
                 self.capture_failure = exc
@@ -4555,6 +4577,11 @@ class ModelRunner:
                 logger.exception(
                     f"[{self.rank_name}] recapture of the CUDA graphs failed"
                 )
+            if self.capture_group is not None and dropped and not self.capture_voted:
+                # Host code before the capture's first vote raised: it is this rank's
+                # failure there, the vote its peers are about to call.
+                self.capture_failure = exc
+                group_agree(False, self.capture_group)
             error = exc
         finally:
             self.capture_group = None  # what runs next is the boot capture's path again
@@ -4563,6 +4590,10 @@ class ModelRunner:
             self.graphs_failed = repr(error)
             release_cudagraphs(self)
             self.req_graph = None
+        if marker is None:
+            self.__dict__.pop("_graphs_released_for_sleep", None)
+        else:
+            self._graphs_released_for_sleep = marker
         return {
             "status": "ok" if error is None else "failed" if dropped else "refused",
             "graphs": (
@@ -4858,10 +4889,13 @@ class ModelRunner:
 
         # Entering `graph_capture()` agrees the custom all-reduce's capture path across the
         # ranks (a collective), so a rank that failed before this point says so first.
-        if group is not None and not group_agree(self.capture_failure is None, group):
-            raise self.capture_failure or RuntimeError(
-                "a peer rank failed during the capture"
-            )
+        if group is not None:
+            agreed = group_agree(self.capture_failure is None, group)
+            self.capture_voted = True  # what raises before this is told there
+            if not agreed:
+                raise self.capture_failure or RuntimeError(
+                    "a peer rank failed during the capture"
+                )
         with pause_gc(), graph_capture(), self.capture_profiler as prof:
             for max_q_len in q_buckets:
                 capture_range = (

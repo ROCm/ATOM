@@ -27,6 +27,7 @@ from atom.model_engine.engine_utility import (
     EngineUtilityHandler,
 )
 from atom.model_engine.scheduler import Scheduler
+from atom.model_engine.sequence import Sequence, SequenceStatus
 
 
 @pytest.fixture(scope="module")
@@ -59,28 +60,36 @@ def _engine(scheduler):
 class _Runners:
     """The runner side of one engine: what `utility_rpc` is asked, and its replies."""
 
-    def __init__(self, *values, stuck=()):
+    def __init__(self, *values, stuck=(), errors=None):
+        """*stuck*: ranks that give no answer; *errors*: ranks that answer with an error."""
         self.values, self.stuck, self.asked, self.payloads = values, set(stuck), [], []
-        self.timeouts = {}
+        self.errors, self.timeouts = errors or {}, {}
 
     def utility_rpc(self, method, payload, timeout):
         self.asked.append(method)
         self.payloads.append(payload)
         self.timeouts[method] = timeout
-        return [
-            RpcResult(
-                payload.request_id,
-                rank,
-                value=None if rank in self.stuck else value,
-                error=(
-                    f"timed out waiting for {method!r} on TP rank {rank}"
-                    if rank in self.stuck
-                    else None
-                ),
-                timed_out=rank in self.stuck,
-            )
-            for rank, value in enumerate(self.values)
-        ]
+        blocked = payload.args[0] if payload.args else None
+        results = []
+        for rank, value in enumerate(self.values):
+            if blocked:  # the ranks vote the engine's reason: every rank refuses
+                value = _rank("refused", blocked)
+            if rank in self.stuck:
+                results.append(
+                    RpcResult(
+                        payload.request_id,
+                        rank,
+                        error=f"timed out waiting for {method!r} on TP rank {rank}",
+                        unanswered=True,
+                    )
+                )
+            elif rank in self.errors:
+                results.append(
+                    RpcResult(payload.request_id, rank, error=self.errors[rank])
+                )
+            else:
+                results.append(RpcResult(payload.request_id, rank, value=value))
+        return results
 
 
 def _rank(status="ok", error=None, capture=2.7, graphs=None):
@@ -234,15 +243,31 @@ def test_a_rank_that_does_not_answer_in_time_wedges_the_engine_and_says_so_at_on
     assert handler.collect_metrics()["graphs_fault"] == "wedged"
 
 
-def test_a_rank_whose_vote_timed_out_wedges_the_engine():
-    handler = _handler(_engine(_idle()), _Runners(_rank("wedged", "vote"), _rank()))
+def test_a_rank_that_answered_with_an_error_failed_it_did_not_wedge_the_engine():
+    handler = _handler(
+        _engine(_idle()), _Runners(_rank(), None, errors={1: "TP rank 1 exploded"})
+    )
 
     result = handler._handle_recapture({})["result"]
 
-    assert result["status"] == "wedged" and handler.graphs_fault[0] == "wedged"
+    assert result["status"] == "failed" and "exploded" in result["error"]
+    assert result["restart_required"] is False
+    assert handler.graphs_fault[0] == "failed", "the next call tries again"
 
 
-def test_an_engine_that_needs_a_restart_refuses_every_later_recapture():
+def test_a_runner_rpc_that_raised_got_no_answer_and_wedges_the_engine():
+    class _Broken:
+        def utility_rpc(self, *a, **k):
+            raise OSError("the pipe is gone")
+
+    handler = _handler(_engine(_idle()), _Broken())
+
+    result = handler._handle_recapture({})["result"]
+
+    assert result["status"] == "wedged" and "pipe" in result["error"]
+
+
+def test_an_engine_that_needs_a_restart_has_every_rank_refuse_the_next_recapture():
     for fault in (("wedged", "engine 0: timed out"), ("blocked", "unequal buffers")):
         runners = _Runners(_rank(), _rank())
         handler = _handler(_engine(_idle()), runners)
@@ -251,7 +276,36 @@ def test_an_engine_that_needs_a_restart_refuses_every_later_recapture():
         reply = handler._handle_recapture({})
 
         assert "restart required" in reply["error"] and fault[1] in reply["error"]
-        assert runners.asked == [], "no runner was asked"
+        # Not refused here alone: the ranks vote it with the others (a peer waits for them).
+        assert runners.asked == ["recapture_graphs"]
+        assert runners.payloads[0].args == (f"restart required: {fault[1]}",)
+
+
+def test_the_kv_held_waiting_requests_own_is_given_back_before_the_ranks_capture():
+    sched = _idle()
+    released = []
+    sched.release_held_kv = lambda: released.append(1) or 1
+    runners = _Runners(_rank(), _rank())
+
+    _recapture(_engine(sched), runners)
+
+    assert released == [1] and runners.payloads[0].args == (None,)
+
+
+def test_a_request_whose_blocks_cannot_be_given_back_refuses_the_capture_on_every_rank():
+    sched = _idle()
+
+    def pinned():
+        raise RuntimeError("cannot release the KV of 1 waiting request(s)")
+
+    sched.release_held_kv = pinned
+    runners = _Runners(_rank(), _rank())
+
+    reply = _recapture(_engine(sched), runners)
+
+    assert "cannot release the KV" in reply["error"]
+    assert runners.payloads[0].args[0].startswith("cannot release the KV")
+    assert runners.asked == ["recapture_graphs"], "the ranks vote the refusal"
 
 
 def test_a_failure_that_leaves_the_all_reduce_buffers_unequal_cannot_be_retried():
@@ -265,10 +319,10 @@ def test_a_failure_that_leaves_the_all_reduce_buffers_unequal_cannot_be_retried(
 
     assert result["status"] == "failed" and result["restart_required"] is True
     assert handler.graphs_fault[0] == "blocked"
-    # The engine serves eagerly: the next call is refused, not attempted.
+    # The engine serves eagerly: the next call is refused by its ranks, not attempted.
     handler.runner_mgr = _Runners(_rank())
     assert "restart required" in handler._handle_recapture({})["error"]
-    assert handler.runner_mgr.asked == []
+    assert handler.runner_mgr.payloads[0].args[0].startswith("restart required")
 
 
 # -- the runner ----------------------------------------------------------------------
@@ -286,14 +340,24 @@ class _World:
     """The ranks of a recapture, from one of them: ``agree`` is every `group_agree` of
     this rank (what it passed), ``peers_ok`` what the others pass."""
 
-    def __init__(self, peers_ok=True):
-        self.peers_ok, self.agree = peers_ok, []
+    def __init__(self, peers_ok=True, peers_eager=None):
+        """*peers_eager*: whether the others run eager (None: as this rank does)."""
+        self.peers_ok, self.peers_eager, self.agree = peers_ok, peers_eager, []
         self.group = object()
+        self.max_each = []
 
     def group_agree(self, ok, group):
         assert group is self.group, "the votes are on the world's CPU group"
         self.agree.append(ok)
         return ok and self.peers_ok
+
+    def group_max_each(self, values, group):
+        assert group is self.group
+        self.max_each.append(tuple(values))
+        if self.peers_eager is None:
+            return tuple(values)
+        eager, graphs = values
+        return (max(eager, int(self.peers_eager)), max(graphs, int(not self.peers_eager)))
 
 
 def _runner(
@@ -317,12 +381,14 @@ def _runner(
     )
     if world is not None:
         monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
+        monkeypatch.setattr(model_runner, "group_max_each", world.group_max_each)
     runner = SimpleNamespace(
         rank_name="r0",
         enforce_eager=enforce_eager,
         graphs_failed=None,
         capture_failure=None,
         capture_group=None,
+        capture_voted=False,
         req_graph=_Buckets(1, 2),
         fail=fail,
         not_ready=not_ready,
@@ -330,9 +396,11 @@ def _runner(
         released=0,
         groups_seen=[],
     )
-    release = SimpleNamespace(
-        release_cudagraphs=lambda r: setattr(r, "released", r.released + 1)
-    )
+    def release_cudagraphs(r):
+        r.released += 1
+        r._graphs_released_for_sleep = True  # the sleep path's marker, as main's sets it
+
+    release = SimpleNamespace(release_cudagraphs=release_cudagraphs)
     monkeypatch.setitem(sys.modules, "atom.rollout.memory_manager", release)
 
     def check():
@@ -429,6 +497,85 @@ def test_a_failed_capture_degrades_the_runner_and_a_later_call_records_them_agai
     assert report["status"] == "ok" and report["graphs"] == "captured"
     assert runner.graphs_failed is None
     assert not model_runner.ModelRunner.graphs_off.fget(runner)
+
+
+def test_ranks_that_disagree_on_having_graphs_all_refuse_an_eager_one_too(
+    model_runner, monkeypatch
+):
+    for eager in (False, True):
+        world = _World(peers_eager=not eager)
+        runner = _runner(model_runner, monkeypatch, enforce_eager=eager, world=world)
+
+        report = model_runner.ModelRunner.recapture_graphs(runner)
+
+        assert report["status"] == "refused" and "eager and others" in report["error"]
+        assert runner.captures == 0 and runner.released == 0
+        assert world.agree == [False], "an eager rank takes part: its peers vote with it"
+
+
+def test_ranks_that_all_run_eager_record_nothing_and_say_so(model_runner, monkeypatch):
+    world = _World(peers_eager=True)
+    runner = _runner(model_runner, monkeypatch, enforce_eager=True, world=world)
+
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert report["status"] == "ok" and report["graphs"] == "eager"
+    assert world.max_each == [(1, 0)] and world.agree == []
+    assert runner.captures == 0
+
+
+def test_a_reason_the_engine_gives_refuses_the_capture_on_this_rank(
+    model_runner, monkeypatch
+):
+    runner = _runner(model_runner, monkeypatch)
+
+    report = model_runner.ModelRunner.recapture_graphs(runner, "restart required: x")
+
+    assert report["status"] == "refused" and "restart required: x" in report["error"]
+    assert runner.captures == 0 and runner.released == 0
+
+
+def test_the_sleep_paths_marker_is_left_as_it_was_found(model_runner, monkeypatch):
+    for before in ("absent", False):
+        for fail in (None, RuntimeError("capture faulted")):
+            runner = _runner(model_runner, monkeypatch, fail=fail)
+            if before != "absent":
+                runner._graphs_released_for_sleep = before
+
+            model_runner.ModelRunner.recapture_graphs(runner)
+
+            assert runner.released >= 1
+            assert runner.__dict__.get("_graphs_released_for_sleep", "absent") == before
+
+
+def test_host_code_that_raises_before_the_first_vote_is_told_at_that_vote(
+    model_runner, monkeypatch
+):
+    world = _World()
+    runner = _runner(model_runner, monkeypatch, world=world)
+
+    def raises_first():  # a rank that never reached the capture's first vote
+        raise KeyError("sizes")
+
+    runner.capture_cudagraph = raises_first
+
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert report["status"] == "failed" and "sizes" in report["error"]
+    assert world.agree == [True, False], "the preflight, then the first vote its peers call"
+
+    voted = _World()
+    runner = _runner(model_runner, monkeypatch, world=voted)
+
+    def raises_after_the_vote():
+        runner.capture_voted = True
+        raise KeyError("later")
+
+    runner.capture_cudagraph = raises_after_the_vote
+
+    model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert voted.agree == [True], "its failure after that is told at the next vote"
 
 
 def test_a_rank_keeps_its_exception_for_the_vote_only_while_a_recapture_votes(
@@ -572,6 +719,63 @@ def test_the_draft_warmup_votes_only_during_a_recapture(model_runner, monkeypatc
     ], "told to the others before the warmup runs collectives"
 
 
+# -- the KV the held requests own -------------------------------------------------------
+
+
+def _held_owner(sched, first_token=7):
+    """A waiting request the drain holds that owns KV blocks (a tier load landed)."""
+    seq = Sequence(list(range(first_token, first_token + 40)), 16)
+    assert sched.block_manager.allocate(seq)
+    assert seq.block_table
+    sched.waiting.append(seq)
+    sched.admission_closed = True
+    return seq
+
+
+def test_a_held_request_that_owns_kv_gives_it_back_and_recomputes_after_the_drain():
+    sched = _idle()
+    owner = _held_owner(sched)
+    free_before = sched.block_manager.kv.num_free if hasattr(
+        sched.block_manager.kv, "num_free"
+    ) else None
+    assert sched.is_finished(), "a drained engine: the request is held"
+
+    assert sched.release_held_kv() == 1
+
+    assert owner.block_table == [] and owner.num_cached_tokens == 0
+    assert list(sched.waiting) == [owner], "still queued, to be admitted after the drain"
+    assert owner.status == SequenceStatus.WAITING
+    assert sched.is_finished(), "and still held"
+    if free_before is not None:
+        assert sched.block_manager.kv.num_free > free_before
+    assert sched.release_held_kv() == 0, "nothing is left to give back"
+
+
+def test_requests_that_own_no_kv_are_left_alone():
+    sched = _idle()
+    fresh = Sequence(list(range(30, 70)), 16)
+    sched.waiting.append(fresh)
+    sched.admission_closed = True
+
+    assert sched.release_held_kv() == 0 and list(sched.waiting) == [fresh]
+
+
+def test_kv_that_is_in_use_is_not_given_back_and_nothing_is_released(monkeypatch):
+    sched = _idle()
+    first, second = _held_owner(sched, 7), _held_owner(sched, 100)
+    second.status = SequenceStatus.WAITING_FOR_REMOTE_KVS  # a load into its blocks
+
+    with pytest.raises(RuntimeError, match="cannot release the KV of 1"):
+        sched.release_held_kv()
+    assert first.block_table and second.block_table
+
+    second.status = SequenceStatus.WAITING
+    monkeypatch.setattr(sched, "_connector_should_defer_free", lambda seq: True)
+    with pytest.raises(RuntimeError, match="cannot release the KV of 2"):
+        sched.release_held_kv()
+    assert first.block_table and second.block_table
+
+
 # -- the engine class ------------------------------------------------------------------
 
 
@@ -615,6 +819,7 @@ def _ok(i, **extra):
 def _llm(mgr):
     engine = LLMEngine.__new__(LLMEngine)
     engine.core_mgr = mgr
+    engine._wedged_scope = None
     return engine
 
 
@@ -660,11 +865,18 @@ def test_a_drain_that_is_refused_runs_no_command():
 
 def test_engines_that_do_not_answer_after_their_watchdogs_leave_the_hold_in_place():
     mgr = _Mgr(fail=TimeoutError("no reply"))
+    engine = _llm(mgr)
 
     with pytest.raises(RuntimeError, match="restart required"):
-        _llm(mgr).recapture()
+        engine.recapture()
 
     assert ("reopen",) not in mgr.log
+    # Engines that never answered push nothing: the front end says it for them, to
+    # /health and to the metrics.
+    assert engine.graph_faults() == ["wedged"]
+    with pytest.raises(RuntimeError, match="restart required"):
+        engine.recapture()
+    assert [entry[0] for entry in mgr.log].count("drain") == 1, "nothing was sent again"
 
 
 def test_a_wedged_engine_keeps_the_hold_and_the_report_says_restart():
