@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The ratio verify's top-p floor from a shortlist instead of a radix descent.
 
 A top-p row's floor only ever lies among its ids of non-negligible p. With
