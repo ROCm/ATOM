@@ -756,7 +756,7 @@ def test_both_fp8_weight_caches_use_the_shared_generation_counter():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_add_rmsnorm_backward_sums_the_gradient_it_returns_for_both_inputs():
-    """x and residual get the one ``dx`` tensor; autograd must add it twice, not alias it."""
+    """x and residual each get ``dx``; autograd adds both into the shared leaf."""
     torch.manual_seed(0)
     n, dim, eps = 8, 128, 1e-6
     dev, dt = "cuda", torch.bfloat16
@@ -863,11 +863,18 @@ def test_chunk_meta_is_built_once_per_cu_seqlens_tensor(monkeypatch):
     assert packing._chunk_meta(same_values, 7) is packing._chunk_meta(same_values, 7)
     assert len(calls) == 2
 
+    packing._chunk_meta(cu, 7)  # the cache key is ``cu`` again
+    assert len(calls) == 3
+    cu[1] += 1  # same object, written in place
+    packing._chunk_meta(cu, 7)
+    assert len(calls) == 4
+    assert calls[-1][0] == tuple(cu.tolist())
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize("how", ["same_leaf", "views"])
 def test_add_rmsnorm_backward_aliased_grad_accumulation(how):
-    """One ``dx`` goes to x and residual; with a third consumer of the leaf, grads still add."""
+    """x and residual get separate ``dx`` copies; a third consumer of the leaf still sums."""
     torch.manual_seed(1)
     n, dim, eps = 8, 128, 1e-6
     dev, dt = "cuda", torch.bfloat16
@@ -889,3 +896,30 @@ def test_add_rmsnorm_backward_aliased_grad_accumulation(how):
     ref_loss = (ref_out * g_out.float()).sum() + (s * g_res.float()).sum()
     (ref_loss + (ref * g_extra.float()).sum()).backward()
     torch.testing.assert_close(a.grad.float(), ref.grad, rtol=5e-2, atol=5e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_add_rmsnorm_backward_returns_two_dx_tensors():
+    """The two ``dx`` gradients are equal and do not share storage."""
+    torch.manual_seed(2)
+    n, dim, eps = 4, 64, 1e-6
+    dev, dt = "cuda", torch.bfloat16
+    x = torch.randn(n, dim, device=dev, dtype=dt, requires_grad=True)
+    residual = torch.randn(n, dim, device=dev, dtype=dt, requires_grad=True)
+    weight = torch.rand(dim, device=dev, dtype=dt) + 0.5
+
+    class _Capture(qwen3_atom._AddRMSNormFn):
+        grads = None
+
+        @staticmethod
+        def backward(ctx, grad_out, grad_residual):
+            grads = qwen3_atom._AddRMSNormFn.backward(ctx, grad_out, grad_residual)
+            _Capture.grads = grads
+            return grads
+
+    out, res = _Capture.apply(x, residual, weight, eps)
+    (out.sum() + res.sum()).backward()
+    dx, dres = _Capture.grads[0], _Capture.grads[1]
+    assert dx is not dres
+    assert dx.data_ptr() != dres.data_ptr()
+    assert torch.equal(dx, dres)

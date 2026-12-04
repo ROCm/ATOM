@@ -410,21 +410,28 @@ _warned_split_backward = False
 def _chunk_meta(cu_seqlens: torch.Tensor, total: int):
     """Chunked causal index tensors for ``cu_seqlens``, shared by all layers of a forward.
 
-    The key is the tensor object, not its values. ``PackingContext`` hands every
-    layer of a forward the same ``cu_seqlens``, so layers after the first hit,
-    and a new forward builds the meta once (one ``tolist`` sync). Comparing
-    values would need a device compare and sync in every layer.
+    The key is the tensor object and its ``_version``, not its values.
+    ``PackingContext`` hands every layer of a forward the same ``cu_seqlens``,
+    so layers after the first hit and a new forward builds the meta once (one
+    ``tolist`` sync). An in-place write bumps ``_version`` and rebuilds, with
+    no device compare; comparing the values would sync every layer.
     """
     from atomrl.engine.alignment.qlen1_kernels import causal_chunk_meta
 
     global _chunk_meta_cache
     cached = _chunk_meta_cache
-    if cached is not None and cached[0] is cu_seqlens and cached[1] == total:
+    version = cu_seqlens._version
+    if (
+        cached is not None
+        and cached[0] is cu_seqlens
+        and cached[1] == total
+        and cached[3] == version
+    ):
         return cached[2]
     bounds = cu_seqlens.tolist()
     meta = causal_chunk_meta(bounds, bounds, total, cu_seqlens.device)
     # Holding the tensor keeps its id unique while it is the cache key.
-    _chunk_meta_cache = (cu_seqlens, total, meta)
+    _chunk_meta_cache = (cu_seqlens, total, meta, version)
     return meta
 
 
