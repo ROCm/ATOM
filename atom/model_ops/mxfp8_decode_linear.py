@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Decode rows of a preshuffled MXFP8 1x32 linear through aiter's MXFP8 decode linear
 (``aiter.ops.flydsl.mxfp8_decode_linear``, gfx950): the activation is quantized straight into the
 weight's (16, 16) code layout and the decode GEMM reads both operands as contiguous 1 KB blocks,
@@ -60,7 +61,12 @@ def prepare(weight: torch.Tensor, weight_scale: torch.Tensor) -> torch.Tensor | 
 
 def refresh(decode_scale: torch.Tensor, weight_scale: torch.Tensor) -> None:
     """After a weight sync rewrote ``weight_scale`` (row-major [N, K / 32] e8m0): write the
-    decode GEMM's copy again, in place (a captured graph holds its address)."""
+    decode GEMM's copy again, in place (a captured graph holds its address).
+
+    Future-proofing today: a full-precision sync refuses per_1x32 FP8 parameters before
+    writing (``ReloadPolicyMixin._unreloadable_params``), so the updater reaches its 1x32
+    scale branch, and this call, only for a module that syncs its own weights, or once
+    that refusal is lifted. The call keeps the copy from going stale on that day."""
     decode_scale.copy_(_op().shuffle_weight_scale(weight_scale.data.contiguous()))
 
 
