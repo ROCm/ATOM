@@ -196,9 +196,11 @@ def _tp_mega_layer(config: PretrainedConfig, layer_id: int) -> bool:
 
 
 # The rows aiter's decode MoE chain serves (`MiniMaxM3MoE.tp_small_rows`):
-# 1-16 requests of a DSpark k=7 decode step. Below it the mono path takes the
-# step; above it MegaMoE is the faster kernel.
+# 1-16 requests of a DSpark k=7 decode step (the mono path, where enabled,
+# takes the smallest of them itself); above it MegaMoE is the faster kernel.
 TP_SMALL_ROWS = (8, 128)
+# The row counts probed at load: the window's ends and a middle bucket.
+TP_SMALL_PROBE_ROWS = (8, 64, 128)
 
 
 def _rope_theta(config: PretrainedConfig) -> float:
@@ -439,6 +441,8 @@ class MiniMaxM3MoE(nn.Module):
         # layer's input norm can all-reduce this block's TP-partial output.
         self.tp_small: dict[str, torch.Tensor] | None = None
         self.tp_small_layers: tuple[nn.Module, nn.Module] | None = None
+        # (Row ids per row count, for the pad-row mask: built on the first such
+        # step, a capture warmup included -- the buffer outlives the graph.)
         self._tp_small_row_ids: dict[int, torch.Tensor] = {}
         if self.tp_mega:
             if self.fuse_shared_experts or not getattr(config, "n_shared_experts", 0):
@@ -549,17 +553,12 @@ class MiniMaxM3MoE(nn.Module):
         return not ubatching.tbo_active() and not self.tp_small_layers[0]._forward_hooks
 
     def _tp_small_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """The block's TP-partial output of a decode-size step: router + top-k
-        + activation quant (`moe_route_quant`), then the routed experts with
-        the MXFP8 shared expert folded in (`fused_moe`, ``shared_folded``).
-        Where the router chain declines the step, the standard path (also
-        TP-partial)."""
-        from aiter import ActivationType, QuantType
-        from aiter.fused_moe import fused_moe, moe_route_quant
-
+        """The block's TP-partial output of a decode-size step: aiter's decode
+        chain, or the standard path (TP-partial as well, so the next layer's
+        norm is the same) for a row count the chain does not serve -- the
+        graph buckets' are probed at load (`post_load`)."""
         from atom.utils.forward_context import pass_scheduled_tokens_gpu
 
-        small, experts = self.tp_small, self.experts
         # A graph bucket's pad rows hold stale activations. The chain takes no
         # row count: zero them, so they route like any other finite row.
         rows = hidden_states.shape[0]
@@ -574,6 +573,22 @@ class MiniMaxM3MoE(nn.Module):
                 hidden_states,
                 torch.zeros((), dtype=hidden_states.dtype, device=hidden_states.device),
             )
+        try:
+            output = self._tp_small_chain(hidden_states)
+        except NotImplementedError:
+            output = None
+        return self._forward(hidden_states) if output is None else output
+
+    def _tp_small_chain(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        """aiter's decode MoE chain: router + top-k + activation quant
+        (`moe_route_quant`), then the routed experts with the MXFP8 shared
+        expert folded in (`fused_moe`, ``shared_folded``) -> the TP-partial
+        output; None (or NotImplementedError) where aiter serves no such
+        step."""
+        from aiter import ActivationType, QuantType
+        from aiter.fused_moe import fused_moe, moe_route_quant
+
+        small, experts = self.tp_small, self.experts
         routed = moe_route_quant(
             hidden_states,
             small["router_weight"],
@@ -581,7 +596,7 @@ class MiniMaxM3MoE(nn.Module):
             float(self.routed_scaling_factor),
         )
         if routed is None:
-            return self._forward(hidden_states)
+            return None
         (fp4, fp4_scale), shared_a1, topk_weights, topk_ids = routed
         w13, w2 = experts.w13_weight, experts.w2_weight
         return fused_moe(
@@ -597,11 +612,38 @@ class MiniMaxM3MoE(nn.Module):
             a1_scale=fp4_scale,
             shared_a1=shared_a1,
             shared_folded=True,
+            swiglu_limit=experts.swiglu_limit,
             shared_w1=small["shared_w1"],
             shared_w2=small["shared_w2"],
             shared_w1_scale=small["shared_w1_scale"],
             shared_w2_scale=small["shared_w2_scale"],
         )
+
+    def post_load(self) -> None:
+        """Once every weight is final (`run_post_load_hooks`): run aiter's
+        decode chain once per graph-bucket row count of its window, outside
+        any graph capture -- its kernels and derived weights are built here --
+        and keep it only if aiter serves them all; else MegaMoE on every
+        step, as without the chain."""
+        if self.tp_small is None:
+            return
+        weight = self.tp_small["router_weight"]
+        why = None
+        try:
+            for rows in TP_SMALL_PROBE_ROWS:
+                hidden = torch.zeros(
+                    (rows, weight.shape[1]), dtype=torch.bfloat16, device=weight.device
+                )
+                if self._tp_small_chain(hidden) is None:
+                    why = f"aiter's router chain serves no {rows}-row step"
+                    break
+        except NotImplementedError as error:
+            why = str(error)
+        if why is not None:
+            self.tp_small = None
+            logger.warning(
+                "%s: decode-size steps stay on MegaMoE (%s)", self.layer_name, why
+            )
 
     def tp_mega_next_norm(
         self, hidden_states: torch.Tensor, residual: torch.Tensor

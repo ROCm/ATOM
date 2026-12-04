@@ -38,13 +38,20 @@ def _reference_input(layer, ar, zeros, rank):
     ``ar`` itself on every rank when its input is reduced already (after a
     TP MegaMoE layer the norm adds no all-reduce), else ``ar`` on rank 0 and
     zeros elsewhere, which the norm's fused all-reduce sums back to ``ar``."""
-    return ar if layer.input_reduced or rank == 0 else zeros
+    reduced = layer.input_reduced
+    prev = layer.prev_tp_small_block
+    if prev is not None:
+        # (a decode-size step of the previous block is TP-partial: the norm reduces)
+        reduced = not prev[0].tp_small_rows(ar.shape[0])
+    return ar if reduced or rank == 0 else zeros
 
 
 def _reference_reduced(layer, out):
     """The original layer's output, all-reduced exactly once: a TP MegaMoE
-    block's output is reduced in the kernel already."""
-    if layer.is_moe_layer and layer.block_sparse_moe.tp_mega:
+    block's output is reduced in the kernel already (its decode-size steps on
+    aiter's decode chain are not, `MiniMaxM3MoE.tp_small_rows`)."""
+    moe = layer.block_sparse_moe if layer.is_moe_layer else None
+    if moe is not None and moe.tp_mega and not moe.tp_small_rows(out.shape[0]):
         return out
     return tensor_model_parallel_all_reduce(out)
 

@@ -76,6 +76,9 @@ class _Block(nn.Module):
     def forward(self, hidden_states, x_scale=None):
         return hidden_states
 
+    def tp_small_rows(self, rows):
+        return False  # (unpaired: MegaMoE on every step)
+
 
 @pytest.fixture
 def world(monkeypatch, mods):
@@ -299,6 +302,8 @@ def _moe(cls, backend):
     moe.tp_mega_backend = backend
     moe.tp_small = None
     moe.tp_small_layers = None
+    moe._tp_small_row_ids = {}
+    moe.layer_name = "model.layers.1.block_sparse_moe"
     return moe
 
 
@@ -557,3 +562,58 @@ def test_a_paired_layer_runs_its_input_norm_through_the_block_op(
     layer.forward(None, x, torch.zeros_like(x))
     assert seen == ["model.layers.1.moe"]
     assert world.log == ["fused_allreduce_rmsnorm"]  # the post-attention norm
+
+
+def _refuse(hidden):
+    raise NotImplementedError("no tuned row")
+
+
+@pytest.mark.parametrize("chain", ["serves", "declines", "refuses"])
+def test_a_step_the_chain_does_not_serve_takes_the_standard_path(m3, world, chain):
+    """Inside the window the output is TP-partial either way: the chain's, or
+    the standard path's where aiter declines (None) or refuses the step."""
+    moe = _moe(world.real_moe, None)
+    moe._forward = lambda hidden: hidden * 7
+    moe._tp_small_chain = {
+        "serves": lambda hidden: hidden * 5,
+        "declines": lambda hidden: None,
+        "refuses": _refuse,
+    }[chain]
+    hidden = torch.ones(40, 4)
+    out = moe._tp_small_forward(hidden)
+    torch.testing.assert_close(out, hidden * (5 if chain == "serves" else 7))
+
+
+@pytest.mark.parametrize("chain", ["serves", "declines", "refuses"])
+def test_the_load_probe_keeps_the_chain_only_where_aiter_serves_it(m3, world, chain):
+    """`post_load` runs the chain at the probe row counts; a decline or a
+    refusal leaves the block on MegaMoE on every step."""
+    seen = []
+
+    def serves(hidden):
+        seen.append(tuple(hidden.shape))
+        return hidden
+
+    moe = _small_moe(world, [])
+    moe.tp_small = {"router_weight": torch.ones(2, 8)}
+    moe._tp_small_chain = {
+        "serves": serves,
+        "declines": lambda hidden: None,
+        "refuses": _refuse,
+    }[chain]
+    moe.post_load()
+    if chain == "serves":
+        assert seen == [(rows, 8) for rows in m3.TP_SMALL_PROBE_ROWS]
+        assert moe.tp_small_rows(64)
+    else:
+        assert moe.tp_small is None
+        assert not moe.tp_small_rows(64)
+
+
+def test_the_chain_is_off_by_its_switch(m3, world, monkeypatch):
+    """ATOM_M3_TP_SMALL_MOE=0: no chain weights are built, so every step
+    stays on MegaMoE."""
+    monkeypatch.setenv("ATOM_M3_TP_SMALL_MOE", "0")
+    moe = _moe(world.real_moe, None)
+    moe.e_score_correction_bias = torch.zeros(2)
+    assert moe._tp_small_weights(None, None) is None
