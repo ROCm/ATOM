@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The draft heads (``MonoDraftModel.compute_draft_ids_from_head``): one row on ``HeadScreenGlobalCertificate``, two
 or four rows on ``BatchHeadScreenW4`` (the same packed weights and certificates, one pass for every row). Each returns
 the original BF16 head's argmax ids (``kernels.head``)."""
@@ -13,6 +14,7 @@ from aiter import topk_select
 
 from atom.models.qwen38.mono.config import HEAD_ROWS
 from atom.models.qwen38.mono.kernels import head as K
+from atom.mono.runtime.consensus import MonoUnsupported
 
 logger = logging.getLogger("atom")
 
@@ -186,11 +188,12 @@ def prepare(weight):
     assert weight.shape == (248320, 2560) and weight.dtype == torch.bfloat16
     assert weight.is_contiguous() and not torch.cuda.is_current_stream_capturing()
     one = HeadScreenGlobalCertificate(weight)
-    assert bool(
+    if not bool(
         (one.we_global <= 2.0**40).all()
         & (one.wq_global <= 2.0**40).all()
         & (one.wnorm <= 2.0**40).all()
-    )
+    ):
+        raise MonoUnsupported("the checkpoint head's certificate bounds past 2^40")
     example = (
         torch.linspace(-1.0, 1.0, 2560, device=weight.device)
         .to(torch.bfloat16)
@@ -206,7 +209,11 @@ def prepare(weight):
         ("anchor", one.last_anchor),
         ("refine", one.last_refine),
     ]:
-        assert binary.n_spills == 0 and binary.metadata.shared <= 65536
+        if binary.n_spills or binary.metadata.shared > 65536:
+            raise MonoUnsupported(
+                f"draft head {name}: {binary.n_spills} spills, "
+                f"{binary.metadata.shared} B LDS"
+            )
         resources[name] = {
             "vgpr": binary.n_regs,
             "spills": binary.n_spills,

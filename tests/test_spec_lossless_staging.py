@@ -68,6 +68,7 @@ def proposer(
         dspark_lossless, "markov_weights_unsupported", lambda w1, w2: None
     )
     prop = DSparkProposer.__new__(DSparkProposer)
+    prop._fused_meta = False  # the generic block metadata path
     prop.config = SimpleNamespace(
         max_num_seqs=MAX_BS,
         pipeline_parallel_size=pp,
@@ -403,6 +404,7 @@ def test_every_flavors_propose_claims_its_staging(monkeypatch):
 
     prop = proposer(monkeypatch)
     mono = MonoDSparkProposer.__new__(MonoDSparkProposer)
+    mono._fused_meta = False  # the generic block metadata path
     mono.__dict__.update(vars(prop))
     drafted = []
     monkeypatch.setattr(
@@ -447,6 +449,7 @@ def test_the_v4_mono_draft_graph_warmup_writes_through_no_row_base(monkeypatch):
     stage(prop, batch(["a", "b", "c"]))
     assert any(base >= 0 for base in dest(prop)[:3])
     mono = MonoDSparkProposer.__new__(MonoDSparkProposer)
+    mono._fused_meta = False  # the generic block metadata path
     mono.__dict__.update(vars(prop))
     seen = {}
 
