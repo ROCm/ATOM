@@ -1,17 +1,21 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # pins.sh <container | image> [ATOM / aiter branch, default k3-455-dev]: record the code a container or image imports
 # and check each commit upstream (455-k3-recipe.md, "When the image or the code changes"; LLM-Booster #877).
 #   In the container: for atom / aiter / mori, the checkout Python actually imports (not a label, not whatever sits
 #   in /app), its HEAD, branch and number of modified files (a dirty tree is a local change too: aiter's duplicate-
 #   shape dedup rewrites tuned CSVs in place); flydsl / triton / torch versions; the image labels for comparison.
-#   On the host: GitHub compare <branch>...<sha> per repo: identical / behind = on the branch; diverged = on GitHub
+#   On the host: GitHub compare <branch>...<sha> per repo (mori against main): identical / behind = on the branch; diverged = on GitHub
 #   but not on the branch (a PR head, a personal branch); 404 = not on GitHub at all (a local commit or bundle).
 # Read-only. An image is started with --rm --network none and no GPU devices. Exit 1 if any pin is off the branch, or
-# if ATOM or aiter is not a git checkout (mori may be an installed wheel: its version is printed).
+# if ATOM or aiter is not a git checkout (mori may be an installed wheel: its version is printed). Exit 2 if the pins
+# cannot be read or checked (no gh on the host, a GitHub API error).
 set -uo pipefail
 T=${1:?usage: pins.sh <container | image> [branch]}
 BR=${2:-k3-455-dev}
 GH=${GH:-gh}
+command -v "$GH" > /dev/null || { echo "no $GH on the host: cannot check the pins upstream"; exit 2; }
 # find_spec / metadata only: importing aiter would merge (and may dedup-rewrite) its tuned CSVs inside a live container
 PY='import importlib.metadata as md, importlib.util as iu, json, os, subprocess
 out = {}
@@ -64,7 +68,10 @@ for mod, (r, b, lab) in repo.items():
         bad |= not ok
         continue
     res = subprocess.run([gh, "api", f"repos/{r}/compare/{b}...{sha}", "--jq", ".status"], capture_output=True, text=True)
-    st = res.stdout.strip() or ("404" if "404" in res.stderr else res.stderr.strip()[:60])
+    if res.returncode and "404" not in res.stderr:  # not an answer about the commit: an error, not a FAIL
+        print(f"  ERROR {mod}: gh api {r} compare failed: {res.stderr.strip()[:120]}")
+        sys.exit(2)
+    st = res.stdout.strip() or "404"
     on = st in ("identical", "behind")
     label = labels.get(lab, "")
     note = "" if not label or label == sha else f"; image label says {label[:10]}"

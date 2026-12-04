@@ -139,7 +139,7 @@ GSM8K 5-shot through the router: 0.966–0.968.
   `/models/Kimi-K3-DSpark` (on the e15 trays: `/mnt/data/k3/Kimi-K3`, `/mnt/data/gyu/Kimi-K3-DSpark`).
 - **When the image or the code changes** (LLM-Booster #877), before measuring:
   - `recipes/455-k3/pins.sh <container>`: the ATOM / aiter / mori commits the container imports, local changes, and
-    whether each commit is on `k3-455-dev` (a commit from a git bundle or a PR head is not).
+    whether ATOM and aiter are on `k3-455-dev` and mori on `main` (a commit from a git bundle or a PR head is not).
   - `tuned_table_diff.py <aiter repo> <old aiter> <new aiter> --model kimik3` and
     `kernel_ab.sh <old image> <new image> kimik3`, from the 455-CI tools (`recipes/455-CI/tools` on the `455-CI`
     branch, ROCm/ATOM#4129): K3's tuned rows removed or changed, and K3's a8w8 / BF16 GEMMs on both images on one GPU.

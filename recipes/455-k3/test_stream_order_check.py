@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """Tests for stream_order_check.py on a made-up two-layer eager decode trace."""
 
 import gzip
@@ -86,3 +88,11 @@ def test_routed_chain_on_the_side_stream_fails(tmp_path):
 def test_shared_branch_launched_first_fails(tmp_path):
     code, out = run(trace(tmp_path / "t.json.gz", shared_launched_first=True))
     assert code == 1 and "CPU launches router first 0/2" in out
+
+
+def test_a_trace_without_decode_steps_fails_as_not_analysed(tmp_path):
+    path = tmp_path / "empty.json.gz"
+    with gzip.open(path, "wt") as f:
+        json.dump({"traceEvents": []}, f)
+    code, out = run(str(path))
+    assert code == 1 and "not analysed" in out

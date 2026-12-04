@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """stream_order_check.py <D trace .pt.trace.json.gz> [...]
 
 Per-image stream-order check for Kimi-K3 D (LLM-Booster #877), per MoE layer of every decode step:
@@ -51,6 +53,8 @@ def check(path):
     with gzip.open(path, "rb") as f:
         ev = json.load(f)["traceEvents"]
     K = sorted((e for e in ev if e.get("cat") == "kernel"), key=lambda e: e["ts"])
+    if not K:
+        return None, {}
     main = collections.Counter(e["args"]["stream"] for e in K).most_common(1)[0][0]
     launch = {
         e["args"]["correlation"]: e["ts"]
@@ -130,6 +134,9 @@ def main():
     for path in sys.argv[1:]:
         main_stream, rows = check(path)
         print(f"== {os.path.basename(path)}: main stream {main_stream}")
+        if not any(kind != "prefill" for kind in rows):  # nothing judged is not a pass
+            bad = 1
+            print("  FAIL: no kernels or no decode steps in the trace, not analysed")
         for kind, r in rows.items():
             st, cpu = r["start_us"], r["cpu_router_first"]
             line = (
