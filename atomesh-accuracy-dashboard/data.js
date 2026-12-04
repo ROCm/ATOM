@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796364190642,
+  "lastUpdate": 1796373932367,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -5914,6 +5914,48 @@ window.BENCHMARK_DATA = {
             "value": 0.8954,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47256641546 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612031551 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1524 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "yajizhan@amd.com",
+            "name": "jasen",
+            "username": "Jasen2201"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5e31560aa06b7eeacdb40cc6364867efe705fb02",
+          "message": "[ATOM gRPC] atomesh: discover ATOM gRPC workers and run ATOM P/D over gRPC (#3676)\n\nAn ATOM gRPC port never registered with atomesh, DP-aware discovery asked HTTP for its DP size, and the gRPC P/D router refused every ATOM pair with 400.\n\n- Detection probes ATOM after SGLang and vLLM, in the one order metadata discovery also uses (`GrpcClient::PROBE_ORDER`), and refuses an ATOM worker whose health is not healthy (`GrpcClient::must_say_healthy`). GetModelInfo's fields become labels.\n- A model's first worker sets how its chats render (`core::model_rendering`, held by `AppContext` per model id): its template, unless `--chat-template` or the worker's own template file is set, and its default template kwargs, under the request's own. The rendering, none included, holds while any of the model's workers is registered: a later worker advertising another, or a rendering label that does not parse, is refused at registration (`RenderingsLock::admit`, under one lock with the registry insert), and an update cannot change these labels. The last worker's removal forgets the model under the same lock, and its tokenizer where its workers advertised a rendering, unless it is the router's own; a model without one keeps its tokenizer, as on main. The first worker's tokenizer job loads the model's tokenizer with its template; a tokenizer loaded without that template (the router's own, named as its startup job names it, or one the model's workers without a rendering left) is loaded again when that worker brings a template the router's `--chat-template` does not set, the router's own from its own source. A template model whose worker advertises no template, with no `--chat-template`, gets 501 naming HTTP routing. A template renders through `chat_render::render_chat` with the worker's default kwargs; a model with `ChatControls` (DeepSeek V3.2/V4/V4.1, Kimi-K3) renders with its encoder, as main's `chat_render` does, without them. The reasoning toggle, `thinking`, ATOM's kwarg order and reasoning openers other than `<think>` come with #3677.\n- With `--dp-aware`, an ATOM worker's DP size comes from GetServerInfo, read within its health timeout as a pair reads it (`server_info_within`); a `url@rank` gRPC worker of any runtime connects to its instance's URL.\n- `AtomPairs` (`engine/atom/pair.rs`) runs an ATOM pair as ATOM's HTTP P/D router does, relay or chunked, from the plan `AtomAdapter::plan_pair` gives HTTP's bodies and gRPC's requests alike (`AtomPairPlan`); early handoff and `--atom-pd-concurrent` are not used over gRPC. Under idx2idx every gRPC pair is planned decode first (`RouterConfig::grpc_prefill_on_decode_rank`), and an ATOM pair's prefill runs on the decode's DP rank, its load moved with it. P's GetServerInfo is read on its instance's first pair, within P's health timeout (504), and cached; a failed read fails the pair, and a D call that ends unanswered gets 502. A pair of an ATOM worker and another runtime's is refused before either call.\n- The gRPC pipeline reserves each plan's loads as HTTP's `ReservedPair` does, the plan's prefill tokens on the worker that prefills (`PlanLoads`), and hands them to dispatch: a pair's P load ends at P's Complete (a dual dispatch reads P's leg from its opening, apart from D's), a single worker's prefill charge at its first output, the rest with the stream.\n- A streamed response whose client leaves drops its source, which ends the call and frees its loads.\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-04T15:05:38+08:00",
+          "tree_id": "6bb09947ecd3febcac153f6b887ce5f9653da107",
+          "url": "https://github.com/ROCm/ATOM/commit/5e31560aa06b7eeacdb40cc6364867efe705fb02"
+        },
+        "date": 1796373931674,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9538,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47286454331 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612031551 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9515 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8901,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47286454331 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612031551 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1789 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8969,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47286454331 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612031551 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.163 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
