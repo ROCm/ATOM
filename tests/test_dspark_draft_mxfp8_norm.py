@@ -370,3 +370,29 @@ def test_the_folded_mxfp8_norm_returns_the_fused_ops_outputs_in_order(m, monkeyp
     # what the draft layer takes from it
     a, a_scale, r = m.draft._pre_norm(norm, x, residual)
     assert a is q and a_scale is s and r is res
+
+
+@pytest.mark.parametrize(
+    "folds, want",
+    [
+        ((True, True, True), True),
+        ((False, False), False),
+        ((True, False, True), False),  # disagreement: everyone unfolds
+        ((), False),
+    ],
+)
+def test_the_draft_folds_its_final_norm_only_where_every_layer_folds(
+    m, monkeypatch, folds, want
+):
+    layers = [
+        _m3_layer(m, monkeypatch, native_mxfp8=True, tp=4, first=i == 0, pull=f)
+        for i, f in enumerate(folds)
+    ]
+    assert [layer.fused_ar for layer in layers] == list(folds)
+    assert m.m3.agree_draft_fold(layers) == want
+    for i, layer in enumerate(layers):
+        assert layer.fused_ar == want
+        assert layer.self_attn.o_proj.reduce_results == (not want)
+        assert layer.mlp.down_proj.reduce_results == (not want)
+        assert layer.input_layernorm.fused_allreduce == (want and i > 0)
+        assert layer.post_attention_layernorm.fused_allreduce == want

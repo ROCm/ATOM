@@ -519,6 +519,20 @@ class M3DSparkAttention(nn.Module):
         return out.view(rows, -1)
 
 
+def agree_draft_fold(layers) -> bool:
+    """Whether the draft's layers fold their TP all-reduces into their norms
+    (`M3DSparkDecoderLayer.fused_ar`), and so its final norm folds the last
+    one. Only all of them or none: a layer's input norm folds the previous
+    layer's down_proj sum. Where they disagree (layers quantized differently),
+    every folding layer is unfolded back to the linears' own all-reduces."""
+    fold = bool(layers) and all(layer.fused_ar for layer in layers)
+    if not fold:
+        for layer in layers:
+            if layer.fused_ar:
+                layer.unfold_all_reduce()
+    return fold
+
+
 class M3DSparkDecoderLayer(DSparkGQADecoderLayer):
     """One draft layer: pre-norm attention + pre-norm dense SwiGLU-OAI MLP."""
 
@@ -585,6 +599,15 @@ class M3DSparkDecoderLayer(DSparkGQADecoderLayer):
             mxfp8_out=mlp_in is not None,
             fused_allreduce=self.fused_ar,
         )
+
+    def unfold_all_reduce(self) -> None:
+        """Back to the linears' own TP all-reduces and plain MXFP8 norms (see
+        `agree_draft_fold`)."""
+        self.fused_ar = False
+        self.self_attn.o_proj.reduce_results = True
+        self.mlp.down_proj.reduce_results = True
+        self.input_layernorm.fused_allreduce = False
+        self.post_attention_layernorm.fused_allreduce = False
 
 
 class MiniMaxM3DSpark(DSparkDraftModel):
@@ -654,15 +677,12 @@ class MiniMaxM3DSpark(DSparkDraftModel):
                 for i in range(config.num_hidden_layers)
             ]
         )
-        fused_ar = {layer.fused_ar for layer in self.layers}
-        if len(fused_ar) > 1:
-            raise ValueError("DSpark draft layers disagree on the folded all-reduce")
         # The last layer's down_proj sum arrives partial where the layers fold
         # their all-reduces into the norms (`M3DSparkDecoderLayer.fused_ar`).
         self.final_norm = GemmaRMSNorm(
             self.hidden_size,
             eps=config.rms_norm_eps,
-            fused_allreduce=fused_ar == {True},
+            fused_allreduce=agree_draft_fold(self.layers),
         )
         # KV heads a rank holds: 4 at TP1, 2 at TP2, one at TP >= the KV head count.
         self.kv_heads_per_rank = self.layers[0].self_attn.num_kv_heads
