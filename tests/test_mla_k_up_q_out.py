@@ -112,6 +112,7 @@ def projection(monkeypatch):
     layer.W_K_scale = None
     layer.q_proj = lambda x, scale=None: x
     layer.layer_num = 0
+    layer.kv_format = None
     layer.kv_shuffled = envs.ATOM_MLA_KV_SHUFFLED
     layer._decode_q_writer = writers["select_decode_q_writer"](layer)
     layer.use_seg_mla = layer._fused_q_head_pad = False

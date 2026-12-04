@@ -210,7 +210,7 @@ def test_a_stop_ends_every_request_the_engine_has_and_later_ones_wait():
     engine, released = _engine(sched), []
     engine.output_queue = queue.Queue()
     engine.runner_mgr = SimpleNamespace(
-        call_func=lambda name, ids: released.append((name, ids))
+        call_func=lambda name, *ids: released.append((name, *ids))
     )
     why = "server_abort: other weights are loaded"
 
@@ -223,7 +223,7 @@ def test_a_stop_ends_every_request_the_engine_has_and_later_ones_wait():
     assert all(seq.leave_reason == why for seq in ended)
     assert not sched.running and not sched.waiting
     # What an ended request held on the workers is given back.
-    assert released == [("release_multimodal_requests", [seqs[0].id])]
+    assert released == [("release_requests", [], [seqs[0].id], [])]
     # One that comes during the stop waits, and runs on the weights after it.
     later = Sequence([30, 31, 32], 4, SamplingParams(max_tokens=40))
     sched.add(later)
@@ -237,7 +237,7 @@ def test_a_stop_of_weights_that_are_gone_ends_later_requests_as_they_come():
     engine = _engine(sched)
     engine.label, engine._ingested_seqs = "test", 0
     engine.input_queue, engine.output_queue = queue.Queue(), queue.Queue()
-    engine.runner_mgr = SimpleNamespace(call_func=lambda name, ids: None)
+    engine.runner_mgr = SimpleNamespace(call_func=lambda name, *ids: None)
     why = "server_abort: the weights are gone"
     stop = {"abort": why, "closed": True}
 

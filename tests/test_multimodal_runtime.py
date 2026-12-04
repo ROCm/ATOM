@@ -142,11 +142,10 @@ def test_scheduler_ack_retry_preempt_abort_and_no_decode_payload():
     assert finished == [seq]
     assert seq.multimodal_data is None
     calls = []
-    core = SimpleNamespace(
-        runner_mgr=SimpleNamespace(call_func=lambda *args: calls.append(args))
-    )
-    EngineCore._release_request_resources(core, finished)
-    assert calls == [("release_multimodal_requests", [seq.id])]
+    core = EngineCore.__new__(EngineCore)
+    core.runner_mgr = SimpleNamespace(call_func=lambda *args: calls.append(args))
+    core._release_request_resources(finished)
+    assert calls == [("release_requests", [], [seq.id], [])]
 
 
 def test_different_images_do_not_share_published_prefix():
