@@ -44,3 +44,8 @@ simwam:
   prefill_graph: true
   xattn_kv: true
   aiter_rmsnorm: true
+  # AITER Triton kernels, off until their GPU checks are done
+  exact_gate: false         # bit-identical
+  triton_rope: false
+  triton_rmsnorm_bwd: false # needs aiter#8979
+  fused_ln_modulate: false  # needs aiter#8980
