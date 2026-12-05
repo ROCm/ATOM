@@ -601,9 +601,14 @@ def _attend_block(
     # decode allows it, the window write. `window_kv` is what is left for
     # `write_window` below, which is nothing when that fold happened. The
     # unfused FP8 attention reads MXFP8 Q (`query_fp8`); fused attention takes BF16 Q.
+    # A8W4 runs here only on AITER's MXFP8-Q contract ("opus"), which returns
+    # BF16 rows into `attn_out`. Core's "asm" contract writes MXFP8 O into
+    # planes its forward allocates outside the eager region; this copy does not
+    # carry those planes across the break, so a packed cache served only by
+    # "asm" attends through the BF16 packed kernels here.
     a8w4, query_fp8 = False, None
     if not fused:
-        a8w4 = self._use_a8w4_attention(query, cache)
+        a8w4 = self._use_a8w4_attention(query, cache) == "opus"
         query_fp8 = cache.query_fp8(query, a8w4=a8w4)
         if queries is None:
             kv, window_kv = cache.rope_quant_window(
