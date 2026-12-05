@@ -28,6 +28,7 @@ from contextlib import nullcontext
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import torch
 
@@ -1969,7 +1970,34 @@ class RLTrainer:
         dp = int(getattr(mgr, "data_parallel_size", 1) or 1)
         separated = getattr(self, "_rollout_wg", None) is not None
         if separated:
-            raise ValueError("online draft co-training requires a colocated rollout")
+            backend = str(getattr(self.config.weight_sync, "backend", "auto"))
+            controller = getattr(self.config, "controller", None)
+            ray_config = getattr(controller, "ray", None)
+            one_step = bool(
+                getattr(ray_config, "one_step_off_policy", False)
+            )
+            manager_actor_wg = getattr(mgr, "actor_wg", None)
+            if (
+                not one_step
+                or backend != "shared_folder"
+                or workers != 4
+                or replicas != 4
+                or tp != 1
+                or dp != 1
+                or manager_actor_wg is not self._rollout_wg
+            ):
+                raise ValueError(
+                    "separated online draft co-training currently requires the "
+                    "one-step 4-trainer + 4-rollout topology, ATOM TP=1/DP=1, "
+                    "and weight_sync.backend='shared_folder'; got "
+                    f"one_step={one_step}, actors={workers}, replicas={replicas}, "
+                    f"TP={tp}, DP={dp}, backend={backend!r}"
+                )
+            if sleeping:
+                raise ValueError(
+                    "separated one-step online draft co-training cannot sleep"
+                )
+            return
         manager_actor_wg = getattr(mgr, "actor_wg", self._actor_wg)
         if (
             workers < 1
@@ -2022,9 +2050,10 @@ class RLTrainer:
                 )
             self._validate_joint_weight_sync_runtime(mgr, sleeping=sleeping)
         backend = str(getattr(self.config.weight_sync, "backend", "auto"))
-        if joint and backend != "auto":
+        if joint and backend not in {"auto", "shared_folder"}:
             raise ValueError(
-                "online draft co-training supports only colocated IPC/SHM "
+                "online draft co-training supports colocated IPC/SHM or the "
+                "separated one-step shared-folder transport, "
                 f"weight sync, got backend={backend!r}"
             )
         if backend == "rdma":
@@ -2373,6 +2402,109 @@ class RLTrainer:
         )
         sync_dir = Path(configured_dir)
         sync_dir.mkdir(parents=True, exist_ok=True)
+        joint = bool(self.config.policy.draft.enabled)
+        if joint:
+            version = self._pending_rollout_weight_version
+            if version is None:
+                version = self._rollout_weight_version + 1
+                self._pending_rollout_weight_version = version
+            run_id = getattr(self, "_joint_weight_sync_run_id", None)
+            if run_id is None:
+                run_id = uuid4().hex
+                self._joint_weight_sync_run_id = run_id
+            version_dir = sync_dir / f"run-{run_id}" / f"version-{version}"
+            manifest_path = version_dir / "manifest.json"
+            if not manifest_path.is_file():
+                if version_dir.exists():
+                    shutil.rmtree(version_dir)
+                policy_dir = version_dir / "policy"
+                draft_dir = version_dir / "draft"
+                policy_results = self._actor_wg.execute_all_sync(
+                    "export_state_dict_safetensors",
+                    sync_dir=str(policy_dir),
+                    publish_http=False,
+                )
+                draft_results = self._actor_wg.execute_all_sync(
+                    "export_draft_state_dict_safetensors",
+                    sync_dir=str(draft_dir),
+                )
+                policy_meta = next(
+                    result for result in policy_results if result.get("writer")
+                )
+                draft_meta = next(
+                    result for result in draft_results if result.get("writer")
+                )
+                manifest = {
+                    "format_version": 1,
+                    "run_id": run_id,
+                    "joint_version": int(version),
+                    "policy": {
+                        "path": "policy",
+                        "tensor_names": list(policy_meta["tensor_names"]),
+                        "total_bytes": int(policy_meta["total_bytes"]),
+                    },
+                    "draft": {
+                        "path": "draft",
+                        "tensor_names": list(draft_meta["tensor_names"]),
+                        "total_bytes": int(draft_meta["total_bytes"]),
+                    },
+                }
+                temporary_manifest = version_dir / "manifest.json.tmp"
+                temporary_manifest.write_text(
+                    json.dumps(manifest, indent=2),
+                    encoding="utf-8",
+                )
+                temporary_manifest.replace(manifest_path)
+            else:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if manifest.get("run_id") != run_id:
+                    raise RuntimeError(
+                        f"joint snapshot run mismatch at {manifest_path}"
+                    )
+                policy_meta = {
+                    "total_bytes": int(manifest["policy"]["total_bytes"])
+                }
+                draft_meta = {
+                    "total_bytes": int(manifest["draft"]["total_bytes"])
+                }
+
+            try:
+                mgr.reload_joint_weights_from_path(
+                    str(version_dir),
+                    int(version),
+                    timeout_s=float(self.config.weight_sync.timeout_s),
+                )
+            except BaseException as exc:
+                self._mark_joint_weight_sync_fail_stop(
+                    f"joint shared-folder activation failed for version {version}: {exc}"
+                )
+                if version_dir.exists():
+                    shutil.rmtree(version_dir)
+                raise
+            self._commit_rollout_weight_version(version)
+            save_time = time.time() - t0
+            self._last_weight_sync_metrics = {
+                "timing/weight_sync_export_s": save_time,
+                "weight_sync/bytes": float(
+                    policy_meta["total_bytes"] + draft_meta["total_bytes"]
+                ),
+                "weight_sync/backend_shared_folder": 1.0,
+                "weight_sync/joint_version": float(version),
+            }
+            logger.info(
+                "Joint target+draft weight sync committed: version=%d path=%s "
+                "elapsed=%.1fs",
+                version,
+                version_dir,
+                save_time,
+            )
+            shutil.rmtree(version_dir)
+            try:
+                version_dir.parent.rmdir()
+            except OSError:
+                pass
+            return
+
         export_results = self._actor_wg.execute_all_sync(
             "export_state_dict_safetensors",
             sync_dir=str(sync_dir),

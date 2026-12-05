@@ -1450,6 +1450,7 @@ class AtomActorWorker(BaseWorker):
         sync_dir: str,
         max_shard_bytes: int = 4 * 1024 * 1024 * 1024,
         include_names: list[str] | None = None,
+        publish_http: bool = True,
     ) -> dict[str, Any]:
         """Collectively export HF weights without returning them through Ray.
 
@@ -1527,13 +1528,98 @@ class AtomActorWorker(BaseWorker):
                 json.dumps(index, indent=2)
             )
 
-        weight_url = self._ensure_weight_http_server(output_dir) if is_writer else ""
+        weight_url = (
+            self._ensure_weight_http_server(output_dir)
+            if is_writer and publish_http
+            else ""
+        )
         return {
             "writer": is_writer,
             "num_params": num_params,
             "total_bytes": total_bytes,
             "num_shards": len(temp_paths),
             "weight_url": weight_url,
+            "tensor_names": list(weight_map) if is_writer else [],
+        }
+
+    def export_draft_state_dict_safetensors(
+        self,
+        sync_dir: str,
+        max_shard_bytes: int = 4 * 1024 * 1024 * 1024,
+    ) -> dict[str, Any]:
+        """Collectively export the private draft weights under ATOM names."""
+        draft_trainer = getattr(self, "_draft_trainer", None)
+        if draft_trainer is None:
+            raise RuntimeError("online draft trainer is not initialized")
+
+        import json
+
+        from safetensors.torch import save_file
+
+        output_dir = Path(sync_dir)
+        is_writer = self.rank == 0
+        if is_writer:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            for old in output_dir.glob("model-*.safetensors"):
+                old.unlink()
+
+        params = draft_trainer.iter_export_parameters(world_size=self.world_size)
+        shard: dict[str, torch.Tensor] = {}
+        shard_keys: list[list[str]] = []
+        temp_paths: list[Path] = []
+        current_bytes = 0
+        total_bytes = 0
+        num_params = 0
+
+        def flush_shard() -> None:
+            nonlocal shard, current_bytes
+            if not shard:
+                return
+            idx = len(temp_paths) + 1
+            path = output_dir / f"model-{idx:05d}.safetensors.tmp"
+            save_file(shard, str(path))
+            temp_paths.append(path)
+            shard_keys.append(list(shard))
+            shard = {}
+            current_bytes = 0
+
+        for name, param in params:
+            if not is_writer:
+                continue
+            tensor = param.detach().to("cpu").contiguous()
+            tensor_bytes = tensor.numel() * tensor.element_size()
+            if shard and current_bytes + tensor_bytes > max_shard_bytes:
+                flush_shard()
+            shard[name] = tensor
+            current_bytes += tensor_bytes
+            total_bytes += tensor_bytes
+            num_params += 1
+
+        weight_map: dict[str, str] = {}
+        if is_writer:
+            flush_shard()
+            shard_count = len(temp_paths)
+            for idx, (temp_path, keys) in enumerate(zip(temp_paths, shard_keys), 1):
+                filename = f"model-{idx:05d}-of-{shard_count:05d}.safetensors"
+                temp_path.replace(output_dir / filename)
+                for key in keys:
+                    weight_map[key] = filename
+            (output_dir / "model.safetensors.index.json").write_text(
+                json.dumps(
+                    {
+                        "metadata": {"total_size": total_bytes},
+                        "weight_map": weight_map,
+                    },
+                    indent=2,
+                )
+            )
+
+        return {
+            "writer": is_writer,
+            "num_params": num_params,
+            "total_bytes": total_bytes,
+            "num_shards": len(temp_paths),
+            "tensor_names": list(weight_map) if is_writer else [],
         }
 
     def _ensure_weight_http_server(self, output_dir: Path) -> str:

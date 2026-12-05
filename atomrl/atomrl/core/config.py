@@ -1224,13 +1224,23 @@ class WeightSyncConfig:
                 "policy.generation.vllm_cfg.quantization='fp8_per_block'"
             )
 
-    def validate_online_draft_transport(self, enabled: bool) -> None:
-        """The first online-draft version is colocated IPC/SHM only."""
-        if enabled and self.backend != "auto":
+    def validate_online_draft_transport(
+        self,
+        enabled: bool,
+        *,
+        separated_one_step: bool = False,
+    ) -> None:
+        """Allow shared-folder draft sync only for the separated one-step layout."""
+        if not enabled:
+            return
+        if self.backend == "shared_folder" and separated_one_step:
+            return
+        if self.backend != "auto":
             raise ValueError(
                 "online draft co-training requires weight_sync.backend='auto' "
-                "(colocated CUDA IPC or SHM); RDMA and safetensors/shared-folder "
-                f"draft sync are not supported, got {self.backend!r}"
+                "for colocated CUDA IPC/SHM, or backend='shared_folder' for a "
+                "one-step separated rollout; "
+                f"got backend={self.backend!r}, separated_one_step={separated_one_step}"
             )
 
 
@@ -1431,7 +1441,13 @@ class AtomRLConfig:
     val_batch_size: int = 16
 
     def __post_init__(self) -> None:
-        self.weight_sync.validate_online_draft_transport(self.policy.draft.enabled)
+        self.weight_sync.validate_online_draft_transport(
+            self.policy.draft.enabled,
+            separated_one_step=bool(
+                self.controller.ray.one_step_off_policy
+                and self.controller.ray.rollout.num_workers > 0
+            ),
+        )
         if self.policy.draft.enabled and not self.weight_sync.enabled:
             raise ValueError(
                 "policy.draft.enabled=true requires weight_sync.enabled=true"
@@ -1461,10 +1477,9 @@ class AtomRLConfig:
                     "online draft co-training supports one node only; "
                     f"got cluster.num_nodes={self.cluster.num_nodes}"
                 )
-            if ray.one_step_off_policy or ray.fully_async.enabled:
+            if ray.fully_async.enabled:
                 raise ValueError(
-                    "online draft co-training requires synchronous rollout/training; "
-                    "disable one_step_off_policy and fully_async"
+                    "online draft co-training does not support fully_async"
                 )
             vllm_cfg = self.policy.generation.vllm_cfg
             atom_cfg = self.policy.generation.atom_cfg
@@ -1475,18 +1490,47 @@ class AtomRLConfig:
                 int(atom_cfg.tensor_parallel_size),
                 int(atom_cfg.data_parallel_size),
             )
-            if actor_workers < 1 or topology[1:] != (0, 1, 1):
-                raise ValueError(
-                    "online draft co-training requires one or more colocated "
-                    "actor/replicas with actor.num_workers>=1, "
-                    "rollout.num_workers=0, TP=1, "
-                    f"and DP=1; got {topology}"
-                )
-            if not vllm_cfg.enable_sleep_mode or int(vllm_cfg.sleep_level) != 2:
-                raise ValueError(
-                    "online draft co-training requires "
-                    "enable_sleep_mode=true and sleep_level=2"
-                )
+            if ray.one_step_off_policy:
+                if (
+                    topology != (4, 4, 1, 1)
+                    or self.weight_sync.backend != "shared_folder"
+                ):
+                    raise ValueError(
+                        "one-step online draft co-training currently requires "
+                        "4 trainer workers + 4 rollout workers, ATOM TP=1/DP=1, "
+                        "and weight_sync.backend='shared_folder'; "
+                        f"got topology={topology}, backend={self.weight_sync.backend!r}"
+                    )
+                if vllm_cfg.enable_sleep_mode:
+                    raise ValueError(
+                        "one-step online draft co-training requires "
+                        "enable_sleep_mode=false"
+                    )
+                if (
+                    self.checkpointing.resume
+                    or bool(self.checkpointing.checkpoint_dir)
+                ):
+                    raise ValueError(
+                        "one-step 4+4 online draft checkpoint/resume is not "
+                        "implemented yet; set checkpointing.resume=false and "
+                        "checkpointing.checkpoint_dir=''"
+                    )
+            else:
+                if actor_workers < 1 or topology[1:] != (0, 1, 1):
+                    raise ValueError(
+                        "synchronous online draft co-training requires one or more "
+                        "colocated actor/replicas with actor.num_workers>=1, "
+                        "rollout.num_workers=0, TP=1, "
+                        f"and DP=1; got {topology}"
+                    )
+                if (
+                    not vllm_cfg.enable_sleep_mode
+                    or int(vllm_cfg.sleep_level) != 2
+                ):
+                    raise ValueError(
+                        "synchronous online draft co-training requires "
+                        "enable_sleep_mode=true and sleep_level=2"
+                    )
         if (
             self.quantization.training.mxfp4
             and self.algorithm.name.lower() != AlgorithmName.SPEC_DISTILL.value

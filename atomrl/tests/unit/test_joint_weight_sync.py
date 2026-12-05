@@ -7,8 +7,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
+import json
 import sys
 import weakref
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import ClassVar
 
@@ -26,7 +28,7 @@ except ModuleNotFoundError:
 
 from atomrl.core.config import WeightSyncConfig
 from atomrl.draft_trainer import DraftTrainer, PolicyWeightProvider
-from atomrl.engine.inference.atom_ray_server import ATOMRayServer
+from atomrl.engine.inference.atom_ray_server import ATOMRayServer, ATOMReplicaManager
 from atomrl.engine.inference.bucketed_weight_transfer import ensure_async_iterator
 from atomrl.trainer.rl_trainer import RLTrainer
 from atomrl.workers.actor_worker import AtomActorWorker
@@ -558,6 +560,242 @@ def test_online_draft_accepts_ipc_or_shm_auto_transport():
     WeightSyncConfig(backend="auto").validate_online_draft_transport(True)
 
 
+def test_online_draft_accepts_shared_folder_only_for_separated_one_step():
+    config = WeightSyncConfig(backend="shared_folder")
+
+    config.validate_online_draft_transport(True, separated_one_step=True)
+
+    with pytest.raises(ValueError, match="one-step separated"):
+        config.validate_online_draft_transport(True, separated_one_step=False)
+
+
+def test_draft_export_writes_atom_named_safetensors(tmp_path):
+    trainer = _draft_trainer()
+    worker = object.__new__(AtomActorWorker)
+    worker.rank = 0
+    worker.world_size = 1
+    worker._draft_trainer = trainer
+
+    result = worker.export_draft_state_dict_safetensors(str(tmp_path))
+
+    from safetensors.torch import load_file
+
+    index = json.loads((tmp_path / "model.safetensors.index.json").read_text())
+    loaded = {}
+    for filename in sorted(set(index["weight_map"].values())):
+        loaded.update(load_file(str(tmp_path / filename)))
+    assert result["writer"] is True
+    assert set(loaded) == {"norm.weight", "q_proj.weight", "gate_proj.weight"}
+    assert all(value.dtype is torch.bfloat16 for value in loaded.values())
+
+
+def test_policy_export_can_skip_unused_http_server(tmp_path):
+    worker = object.__new__(AtomActorWorker)
+    worker.rank = 0
+    worker._engine = SimpleNamespace(
+        get_per_tensor_param=lambda: (iter([("model.weight", torch.ones(2))]), None)
+    )
+    worker._ensure_weight_http_server = lambda _path: pytest.fail(
+        "shared-folder export must not start an HTTP server"
+    )
+
+    result = worker.export_state_dict_safetensors(
+        str(tmp_path),
+        publish_http=False,
+    )
+
+    assert result["weight_url"] == ""
+
+
+def test_server_joint_path_reload_commits_only_after_target_and_draft(tmp_path):
+    from safetensors.torch import save_file
+
+    root = tmp_path / "version-1"
+    policy_dir = root / "policy"
+    draft_dir = root / "draft"
+    policy_dir.mkdir(parents=True)
+    draft_dir.mkdir()
+    save_file({"model.weight": torch.ones(2)}, str(policy_dir / "model.safetensors"))
+    save_file({"q_proj.weight": torch.ones(2)}, str(draft_dir / "model.safetensors"))
+    manifest = {
+        "format_version": 1,
+        "joint_version": 1,
+        "policy": {"path": "policy", "tensor_names": ["model.weight"]},
+        "draft": {"path": "draft", "tensor_names": ["q_proj.weight"]},
+    }
+    (root / "manifest.json").write_text(json.dumps(manifest))
+
+    events = []
+
+    class DiskEngine(_Engine):
+        def load_weights(self, weights, **_kwargs):
+            events.append(("policy", tuple(name for name, _ in weights)))
+
+        def load_draft_weights(self, weights, *, expected_names, **_kwargs):
+            events.append(
+                ("draft", tuple(name for name, _ in weights), tuple(expected_names))
+            )
+
+    server = ATOMRayServer(
+        "model",
+        {},
+        0,
+        draft_cotraining_enabled=True,
+    )
+    server.engine = DiskEngine()
+
+    asyncio.run(server.reload_joint_weights_from_path(str(root), version=1))
+
+    assert events == [
+        ("policy", ("model.weight",)),
+        ("draft", ("q_proj.weight",), ("q_proj.weight",)),
+    ]
+    assert server.get_joint_weight_status()["active_version"] == 1
+
+
+def test_server_joint_path_reload_failure_fences_generation(tmp_path):
+    root = tmp_path / "version-1"
+    root.mkdir()
+    (root / "manifest.json").write_text(
+        json.dumps(
+            {
+                "format_version": 1,
+                "joint_version": 1,
+                "policy": {"path": "missing", "tensor_names": ["model.weight"]},
+                "draft": {"path": "missing", "tensor_names": ["q_proj.weight"]},
+            }
+        )
+    )
+    server = _server(joint=True)
+
+    with pytest.raises(FileNotFoundError):
+        asyncio.run(server.reload_joint_weights_from_path(str(root), version=1))
+
+    assert server.get_joint_weight_status()["active_version"] == 0
+    assert server.get_joint_weight_status()["failed"] is True
+    with pytest.raises(RuntimeError, match="joint weight update"):
+        server._assert_generation_ready()
+
+
+def test_external_fail_stop_cannot_be_cleared_by_late_reload_completion():
+    server = _server(joint=True)
+    server.prepare_joint_weight_update(1)
+    server.fail_joint_weight_update()
+
+    server._complete_weight_update("policy", 1)
+    server._complete_weight_update("draft", 1)
+
+    assert server.get_joint_weight_status()["failed"] is True
+    with pytest.raises(RuntimeError, match="joint weight update"):
+        server._assert_generation_ready()
+    with pytest.raises(RuntimeError, match="fail-stop"):
+        server.prepare_joint_weight_update(2)
+
+
+def test_separated_one_step_publishes_versioned_joint_snapshot(tmp_path, monkeypatch):
+    from safetensors.torch import save_file
+
+    events = []
+    published = []
+
+    class Actors:
+        num_workers = 4
+
+        def execute_all_sync(self, method, **kwargs):
+            output = Path(kwargs["sync_dir"])
+            output.mkdir(parents=True)
+            if method == "export_state_dict_safetensors":
+                name = "model.weight"
+                events.append("policy_export")
+            elif method == "export_draft_state_dict_safetensors":
+                name = "q_proj.weight"
+                events.append("draft_export")
+            else:
+                raise AssertionError(method)
+            filename = "model-00001-of-00001.safetensors"
+            save_file({name: torch.ones(2)}, str(output / filename))
+            (output / "model.safetensors.index.json").write_text(
+                json.dumps(
+                    {
+                        "metadata": {"total_size": 8},
+                        "weight_map": {name: filename},
+                    }
+                )
+            )
+            result = {
+                "writer": True,
+                "num_params": 1,
+                "total_bytes": 8,
+                "num_shards": 1,
+                "tensor_names": [name],
+            }
+            return [result, {"writer": False}, {"writer": False}, {"writer": False}]
+
+    class Manager:
+        num_replicas = 4
+        tensor_parallel_size = 1
+        data_parallel_size = 1
+
+        def __init__(self, rollout_wg):
+            self.actor_wg = rollout_wg
+
+        def reload_joint_weights_from_path(self, version_dir, version, timeout_s):
+            assert timeout_s == 600
+            manifest_path = Path(version_dir) / "manifest.json"
+            assert manifest_path.is_file()
+            manifest = json.loads(manifest_path.read_text())
+            assert manifest["joint_version"] == version
+            assert manifest["run_id"] in Path(version_dir).parent.name
+            published.append((Path(version_dir), manifest))
+            events.append("joint_reload")
+
+    rollout_wg = object()
+    trainer = object.__new__(RLTrainer)
+    trainer._actor_wg = Actors()
+    trainer._rollout_wg = rollout_wg
+    trainer._ray_rollout_mgr = Manager(rollout_wg)
+    trainer._ray_vllm_engine = SimpleNamespace(enable_sleep=False)
+    trainer._rollout_weight_version = 0
+    trainer._pending_rollout_weight_version = None
+    trainer._joint_weight_sync_fail_stop = False
+    trainer._last_weight_sync_metrics = {}
+    trainer.config = SimpleNamespace(
+        policy=SimpleNamespace(
+            model_name=str(tmp_path / "model"),
+            draft=SimpleNamespace(enabled=True),
+            generation=SimpleNamespace(
+                vllm_cfg=SimpleNamespace(
+                    sleep_level=2,
+                    update_weights_bucket_megabytes=1,
+                    use_shm=False,
+                )
+            ),
+        ),
+        controller=SimpleNamespace(
+            ray=SimpleNamespace(one_step_off_policy=True),
+        ),
+        weight_sync=WeightSyncConfig(
+            backend="shared_folder",
+            shared_folder=str(tmp_path / "sync"),
+        ),
+    )
+
+    trainer._sync_weights_ipc()
+
+    assert events == ["policy_export", "draft_export", "joint_reload"]
+    assert trainer._rollout_weight_version == 1
+    assert trainer._pending_rollout_weight_version is None
+    version_dir, manifest = published[0]
+    assert manifest["policy"]["tensor_names"] == ["model.weight"]
+    assert manifest["draft"]["tensor_names"] == ["q_proj.weight"]
+    assert not version_dir.exists()
+
+    trainer._sync_weights_ipc()
+
+    assert published[0][0].parent == published[1][0].parent
+    assert not published[1][0].exists()
+
+
 class _Ref:
     def __init__(self, name, action):
         self.name = name
@@ -597,6 +835,61 @@ class _Remote:
 
     def remote(self, *args, **kwargs):
         return _Ref(self.name, lambda: self.action(*args, **kwargs))
+
+
+@pytest.mark.parametrize("fail_phase", ["prepare", "reload"])
+def test_replica_manager_fences_all_servers_after_partial_joint_failure(
+    monkeypatch, fail_phase
+):
+    class Ray:
+        @staticmethod
+        def get(value, timeout=None):
+            assert timeout is not None
+            if isinstance(value, list):
+                return [Ray.get(item, timeout=timeout) for item in value]
+            return value.action()
+
+    monkeypatch.setitem(sys.modules, "ray", Ray)
+    states = [
+        {"in_progress": False, "failed": False, "active": 0},
+        {"in_progress": False, "failed": False, "active": 0},
+    ]
+    servers = []
+    for index, state in enumerate(states):
+        def prepare(version, state=state, index=index):
+            if index == 1 and fail_phase == "prepare":
+                raise RuntimeError("replica prepare failed")
+            state["in_progress"] = True
+            state["proposed"] = version
+            return True
+
+        def reload(_path, version, state=state, index=index):
+            if index == 1 and fail_phase == "reload":
+                raise RuntimeError("replica reload failed")
+            state.update(in_progress=False, active=version)
+            return True
+
+        def fail(state=state):
+            state.update(in_progress=False, failed=True)
+            return True
+
+        servers.append(
+            SimpleNamespace(
+                prepare_joint_weight_update=_Remote("prepare", prepare),
+                reload_joint_weights_from_path=_Remote("reload", reload),
+                fail_joint_weight_update=_Remote("fail", fail),
+                get_joint_weight_status=_Remote("status", lambda: {}),
+            )
+        )
+
+    manager = object.__new__(ATOMReplicaManager)
+    manager.servers = servers
+
+    with pytest.raises(RuntimeError, match=f"replica {fail_phase} failed"):
+        manager.reload_joint_weights_from_path("snapshot", 1, timeout_s=7)
+
+    assert all(state["failed"] for state in states)
+    assert all(not state["in_progress"] for state in states)
 
 
 def _controller(
@@ -1110,7 +1403,7 @@ def test_joint_sync_rejects_separated_rollout_before_refs(monkeypatch):
     trainer, events = _controller()
     trainer._rollout_wg = object()
 
-    with pytest.raises(ValueError, match="colocated"):
+    with pytest.raises(ValueError, match="one-step 4-trainer"):
         trainer._sync_weights_ipc()
 
     assert events == []

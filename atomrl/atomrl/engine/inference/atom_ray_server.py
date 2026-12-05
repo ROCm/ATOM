@@ -111,6 +111,7 @@ class ATOMRayServer:
         self._proposed_version: int | None = None
         self._joint_update_in_progress = False
         self._joint_update_failed = False
+        self._joint_fail_stop = False
         self._weights_residency_ready = True
         self._kv_residency_ready = True
         self._sleep_incomplete = False
@@ -325,6 +326,9 @@ class ATOMRayServer:
             self._proposed_version = None
             self._joint_update_in_progress = False
             self._joint_update_failed = False
+            self._joint_fail_stop = False
+        if not hasattr(self, "_joint_fail_stop"):
+            self._joint_fail_stop = False
         legacy_ready = bool(getattr(self, "_generation_residency_ready", True))
         if not hasattr(self, "_weights_residency_ready"):
             self._weights_residency_ready = legacy_ready
@@ -346,6 +350,23 @@ class ATOMRayServer:
             "kv_residency_ready": self._kv_residency_ready,
             "sleep_incomplete": self._sleep_incomplete,
         }
+
+    def prepare_joint_weight_update(self, version: int) -> bool:
+        """Fence generation before a manager starts a multi-replica reload."""
+        if not self.draft_cotraining_enabled:
+            raise RuntimeError("joint weight sync is not enabled on this ATOM server")
+        if self._joint_fail_stop:
+            raise RuntimeError(
+                "joint weight sync is fail-stop; recreate the ATOM replica"
+            )
+        self._begin_weight_update("policy", int(version))
+        return True
+
+    def fail_joint_weight_update(self) -> bool:
+        """Keep this replica fenced after any peer fails the joint transaction."""
+        self._joint_fail_stop = True
+        self._fail_weight_update()
+        return True
 
     def _assert_generation_ready(self) -> None:
         self._ensure_joint_weight_state()
@@ -369,6 +390,10 @@ class ATOMRayServer:
 
     def _begin_weight_update(self, scope: str, version: int) -> None:
         self._ensure_joint_weight_state()
+        if self._joint_fail_stop:
+            raise RuntimeError(
+                "joint weight sync is fail-stop; recreate the ATOM replica"
+            )
         if scope not in {"policy", "draft"}:
             raise ValueError(f"invalid weight scope {scope!r}")
         version = int(version)
@@ -409,6 +434,10 @@ class ATOMRayServer:
             self.active_version = int(version)
         elif self.target_version == self.draft_version == int(version):
             self.active_version = int(version)
+        if self._joint_fail_stop:
+            self._joint_update_in_progress = False
+            self._joint_update_failed = True
+            return
         if self.active_version == int(version):
             self._proposed_version = None
             self._joint_update_in_progress = False
@@ -1323,6 +1352,133 @@ class ATOMRayServer:
         self.engine = None
         return True
 
+    async def reload_joint_weights_from_path(
+        self, version_dir: str, version: int
+    ) -> bool:
+        """Load one immutable target+draft snapshot and publish it atomically."""
+        if self.engine is None:
+            raise RuntimeError(
+                "ATOMRayServer.launch() must be called before joint weight reload."
+            )
+        if not self.draft_cotraining_enabled:
+            raise RuntimeError("joint path reload requires online draft co-training")
+
+        import json
+        from pathlib import Path
+
+        from safetensors.torch import load_file
+
+        root = Path(version_dir).resolve()
+        manifest_path = root / "manifest.json"
+        if not manifest_path.is_file():
+            raise FileNotFoundError(f"joint weight manifest is missing: {manifest_path}")
+        manifest = json.loads(manifest_path.read_text())
+        if manifest.get("format_version") != 1:
+            raise ValueError(
+                f"unsupported joint weight format {manifest.get('format_version')!r}"
+            )
+        if int(manifest.get("joint_version", -1)) != int(version):
+            raise ValueError(
+                f"joint weight version mismatch: manifest="
+                f"{manifest.get('joint_version')!r}, requested={version}"
+            )
+
+        def inspect(scope: str) -> tuple[Path, list[str], tuple[str, ...], int]:
+            section = manifest.get(scope)
+            if not isinstance(section, dict):
+                raise ValueError(f"joint weight manifest is missing {scope!r}")
+            relative = section.get("path")
+            expected = section.get("tensor_names")
+            if not isinstance(relative, str) or not isinstance(expected, list):
+                raise ValueError(f"invalid {scope} entry in joint weight manifest")
+            directory = (root / relative).resolve()
+            if not directory.is_relative_to(root) or not directory.is_dir():
+                raise FileNotFoundError(
+                    f"joint {scope} weight directory is missing: {directory}"
+                )
+            index_path = directory / "model.safetensors.index.json"
+            if index_path.is_file():
+                index = json.loads(index_path.read_text())
+                weight_map = index.get("weight_map")
+                if not isinstance(weight_map, dict):
+                    raise ValueError(f"invalid {scope} safetensors index")
+                indexed_names = tuple(weight_map)
+                filenames = sorted(set(weight_map.values()))
+            else:
+                filenames = sorted(path.name for path in directory.glob("*.safetensors"))
+                indexed_names = None
+            if not filenames:
+                raise FileNotFoundError(f"no {scope} safetensors found in {directory}")
+            largest = 0
+            actual_names: list[str] = []
+            for filename in filenames:
+                if not isinstance(filename, str) or Path(filename).name != filename:
+                    raise ValueError(
+                        f"unsafe {scope} safetensors filename {filename!r}"
+                    )
+                shard_path = (directory / filename).resolve()
+                if not shard_path.is_relative_to(directory) or not shard_path.is_file():
+                    raise FileNotFoundError(
+                        f"joint {scope} safetensors shard is missing: {shard_path}"
+                    )
+                with open(shard_path, "rb") as weight_file:
+                    header_size = int.from_bytes(weight_file.read(8), "little")
+                    header = json.loads(weight_file.read(header_size))
+                for name, entry in header.items():
+                    if name != "__metadata__":
+                        actual_names.append(name)
+                        begin, end = entry["data_offsets"]
+                        largest = max(largest, int(end) - int(begin))
+            if indexed_names is not None and set(indexed_names) != set(actual_names):
+                raise ValueError(
+                    f"joint {scope} safetensors index does not match shard headers"
+                )
+            if set(actual_names) != set(expected):
+                raise ValueError(
+                    f"joint {scope} tensor manifest mismatch: "
+                    f"expected={sorted(expected)!r}, actual={sorted(actual_names)!r}"
+                )
+            return directory, filenames, tuple(expected), largest
+
+        self._begin_weight_update("policy", version)
+        try:
+            policy = inspect("policy")
+            draft = inspect("draft")
+
+            def weights(source):
+                directory, filenames, _expected, _largest = source
+                for filename in filenames:
+                    yield from load_file(str(directory / filename)).items()
+
+            def load_joint() -> None:
+                with self.engine.weight_sync_session():
+                    self.engine.load_weights(
+                        weights(policy),
+                        bucket_size_mb=max(2048, -(-policy[3] // (1 << 20))),
+                        mode="shm",
+                    )
+                    self._complete_weight_update("policy", version)
+                    self._begin_weight_update("draft", version)
+                    self.engine.load_draft_weights(
+                        weights(draft),
+                        expected_names=draft[2],
+                        bucket_size_mb=max(1, -(-draft[3] // (1 << 20))),
+                        mode="shm",
+                    )
+                    self._complete_weight_update("draft", version)
+
+            await asyncio.to_thread(load_joint)
+        except BaseException:
+            self._fail_weight_update()
+            raise
+        logger.info(
+            "ATOMRayServer[%d]: activated joint target+draft version %d from %s",
+            self.replica_rank,
+            version,
+            root,
+        )
+        return True
+
     async def reload_weights_from_path(self, weight_dir: str) -> bool:
         """Reload weights from a safetensors directory (for multi-GPU TP replicas)."""
         if self.engine is None:
@@ -1949,6 +2105,62 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         import ray
 
         ray.get([s.reload_weights_from_path.remote(weight_dir) for s in self.servers])
+
+    def reload_joint_weights_from_path(
+        self,
+        version_dir: str,
+        version: int,
+        *,
+        timeout_s: float = 600.0,
+    ) -> None:
+        """Activate the same immutable target+draft version on every replica."""
+        import ray
+
+        timeout_s = float(timeout_s)
+        prepare_refs = [
+            server.prepare_joint_weight_update.remote(version)
+            for server in self.servers
+        ]
+        try:
+            ray.get(prepare_refs, timeout=timeout_s)
+            ray.get(
+                [
+                    server.reload_joint_weights_from_path.remote(version_dir, version)
+                    for server in self.servers
+                ],
+                timeout=timeout_s,
+            )
+            statuses = ray.get(
+                [server.get_joint_weight_status.remote() for server in self.servers],
+                timeout=timeout_s,
+            )
+        except BaseException:
+            fence_refs = [
+                server.fail_joint_weight_update.remote() for server in self.servers
+            ]
+            try:
+                ray.get(fence_refs, timeout=min(timeout_s, 30.0))
+            except BaseException:
+                logger.exception(
+                    "failed to fence every ATOM replica after joint reload failure"
+                )
+            raise
+        invalid = [
+            (replica, status)
+            for replica, status in enumerate(statuses)
+            if int(status.get("active_version", -1)) != int(version)
+            or bool(status.get("in_progress"))
+            or bool(status.get("failed"))
+        ]
+        if invalid:
+            ray.get(
+                [server.fail_joint_weight_update.remote() for server in self.servers],
+                timeout=min(timeout_s, 30.0),
+            )
+            raise RuntimeError(
+                f"joint version {version} was not activated on every ATOM replica: "
+                f"{invalid}"
+            )
 
     def shutdown(self) -> None:
         import ray
