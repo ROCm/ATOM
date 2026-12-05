@@ -74,7 +74,7 @@ class MonoIndexerModel(nn.Module):
         ]
 
         def create():
-            from aiter.dist.parallel_state import get_tp_group
+            from aiter.dist.parallel_state import get_dp_group, get_tp_group
 
             from atom.models.deepseek_v41.mono.indexer import MonoIndexer
 
@@ -90,6 +90,9 @@ class MonoIndexerModel(nn.Module):
                 # agrees nothing after the precompile
                 get_tp_group().cpu_group,
                 replicated=not dp,
+                # under DP attention the TP group is the rank alone: the DP
+                # ranks build the same binaries and share the compiles out
+                share_group=get_dp_group().cpu_group if dp else None,
                 workspace=workspace,
                 precompile=precompile,
             )

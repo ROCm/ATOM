@@ -43,11 +43,13 @@ class MonoIndexer:
         replicated=True,
         workspace,
         precompile=(),
+        share_group=None,
     ):
         if not fp4:
             raise MonoUnsupported("standalone V4.1 indexer requires FP4")
         self._replicated = replicated
-        self._group = group
+        # the ranks the precompile's compiles are shared over
+        self._group = share_group if share_group is not None else group
         self.workspace = workspace
         self.model, self.fp4 = model, fp4
         self.layout = layout
