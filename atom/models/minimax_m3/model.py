@@ -971,6 +971,9 @@ class MiniMaxM3SparseAttention(nn.Module):
         # projection + norm / RoPE / NVFP4 inserts as aiter's fused chain. Set up after
         # load (`post_load`); `qkv_chain` stays False wherever that never runs.
         self.qkv_chain = False
+        # Attention -> o_proj MXFP8 hand-off (`_attn_qout`), decided in `post_load`:
+        # outside the traced forward, whose aiter probes would break the graph.
+        self.attn_qout = False
         # The qkv projection `forward` calls, bound per layer: the qkv linear (main's
         # call, nothing added per step), or `qkv_front` where `post_load` enables the
         # chain. A plain attribute (a bound method), not a submodule: no second name
@@ -1004,6 +1007,7 @@ class MiniMaxM3SparseAttention(nn.Module):
         Decided afresh on every load: a weight-cache hit restores the exporting
         process's `qkv_chain` / `project_qkv`, which this layer may not be eligible
         for."""
+        self._attn_qout()
         self.qkv_chain = False
         self.project_qkv = self.qkv_proj.__call__
         if not self.qkv_chain_eligible:
@@ -1087,7 +1091,7 @@ class MiniMaxM3SparseAttention(nn.Module):
         attn_output = self.attend(positions, qkv)
         if isinstance(attn_output, tuple):
             return self.o_proj(*attn_output)
-        if self._attn_qout():
+        if self.attn_qout:
             from atom.model_ops.minimax_m3 import attn_qout
 
             x, x_scale = attn_qout.oproj_input(attn_output, self.attn.layer_name)
@@ -1110,30 +1114,29 @@ class MiniMaxM3SparseAttention(nn.Module):
     def _attn_qout(self) -> bool:
         """Whether the attention writes o_proj's MXFP8 input: only where it was measured (gfx950 with
         aiter's ``quant_out``, TP4) and with a native E4M3FN MXFP8 o_proj that does not run BF16, an NVFP4 KV
-        cache, no indexer CP, no TR_HYBRID token graphs and no Ulysses SP; decided once, at the first trace.
+        cache, no indexer CP, no TR_HYBRID token graphs and no Ulysses SP. Sets ``attn_qout``; called by
+        ``post_load``, never in the traced forward (the aiter probes there are not traceable).
         """
-        ok = getattr(self, "_qout_ok", None)
-        if ok is None:
-            ok = self._qout_ok = bool(
-                get_tensor_model_parallel_world_size() == 4
-                and _attn_qout_kernel_served()
-                and getattr(self.o_proj, "native_a8_group_rows", None) is not None
-                # E4M3FN weights (not W4A8 FP4): the path the codes were validated on
-                and getattr(self.o_proj, "params_dtype", None) == torch.float8_e4m3fn
-                # A BF16-fallback o_proj asserts ``x_scale is None``.
-                and not getattr(self.o_proj, "runs_bf16", False)
-                # TR_HYBRID replays the captured o_proj while attention re-runs as
-                # an eager region: the codes/scales handed over in Python would
-                # be stale at replay, so keep the ordinary BF16 hand-off there.
-                and not _uses_tr_hybrid_graph()
-                and self.attn.impl.kv_cache_dtype == "nvfp4"
-                and self.attn.impl.indexer_cp_group is None
-                # Ulysses SP: gather_heads consumes the BF16 output after the head
-                # exchange, which the parked codes/scales do not take part in.
-                and getattr(self.attn, "sp_columns", None) is None
-            )
-            if ok:
-                self.attn.impl.writes_oproj_input = True
+        ok = bool(
+            get_tensor_model_parallel_world_size() == 4
+            and _attn_qout_kernel_served()
+            and getattr(self.o_proj, "native_a8_group_rows", None) is not None
+            # E4M3FN weights (not W4A8 FP4): the path the codes were validated on
+            and getattr(self.o_proj, "params_dtype", None) == torch.float8_e4m3fn
+            # A BF16-fallback o_proj asserts ``x_scale is None``.
+            and not getattr(self.o_proj, "runs_bf16", False)
+            # TR_HYBRID replays the captured o_proj while attention re-runs as
+            # an eager region: the codes/scales handed over in Python would
+            # be stale at replay, so keep the ordinary BF16 hand-off there.
+            and not _uses_tr_hybrid_graph()
+            and self.attn.impl.kv_cache_dtype == "nvfp4"
+            and self.attn.impl.indexer_cp_group is None
+            # Ulysses SP: gather_heads consumes the BF16 output after the head
+            # exchange, which the parked codes/scales do not take part in.
+            and getattr(self.attn, "sp_columns", None) is None
+        )
+        self.attn_qout = ok
+        self.attn.impl.writes_oproj_input = ok
         return ok
 
 

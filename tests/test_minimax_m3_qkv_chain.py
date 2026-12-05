@@ -157,6 +157,7 @@ def _layer(m, chain=True):
     layer.qkv_chain_scale = torch.full((1,), 3.0)
     layer.qkv_chain_eligible = chain
     layer.qkv_front_name = "L.self_attn"
+    layer.attn_qout = False  # as __init__ sets it
     return layer
 
 
