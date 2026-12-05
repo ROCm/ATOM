@@ -1954,6 +1954,26 @@ def minimax_m3_index_score_decode(
     )
 
 
+# aiter's minimax_m3_index_split4_topk (ROCm/aiter#9258), called by keyword only
+_SPLIT4_TOPK_KWARGS = frozenset(
+    [
+        "idx_q",
+        "k_data",
+        "k_scale",
+        "block_table",
+        "seq_lens",
+        "S",
+        "H",
+        "sm_scale",
+        "max_block",
+        "topk_idx",
+        "init_blocks",
+        "local_blocks",
+        "min_reqs",
+    ]
+)
+
+
 @functools.cache
 def _split4_topk_op():
     """aiter's fused four-GPU scorer + top-16, or None (plugin mode, older aiter)."""
@@ -1968,7 +1988,7 @@ def _split4_topk_op():
         params = inspect.signature(op).parameters if op else {}
     except (TypeError, ValueError):
         return None
-    return op if {"init_blocks", "local_blocks", "min_reqs"} <= set(params) else None
+    return op if _SPLIT4_TOPK_KWARGS <= set(params) else None
 
 
 def minimax_m3_index_split4_topk_decode(
@@ -2002,16 +2022,16 @@ def minimax_m3_index_split4_topk_decode(
     long_model = max_block * SPARSE_BLOCK_SIZE >= SPLIT4_LONG_TOKENS
     return bool(
         op(
-            idx_q,
-            k_data,
-            k_scale,
-            block_table,
-            seq_lens,
-            max_query_len,
-            num_kv_heads,
-            sm_scale,
-            max_block,
-            topk_idx,
+            idx_q=idx_q,
+            k_data=k_data,
+            k_scale=k_scale,
+            block_table=block_table,
+            seq_lens=seq_lens,
+            S=max_query_len,
+            H=num_kv_heads,
+            sm_scale=sm_scale,
+            max_block=max_block,
+            topk_idx=topk_idx,
             init_blocks=init_blocks,
             local_blocks=local_blocks,
             min_reqs=SPLIT4_TOPK_LONG_MIN_REQS if long_model else None,

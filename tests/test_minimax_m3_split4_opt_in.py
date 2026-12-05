@@ -66,7 +66,25 @@ def test_fused_top16_hook(m, plugin, monkeypatch):
 
     seen = {}
 
-    def op(*a, init_blocks, local_blocks, min_reqs):
+    def op(
+        *,
+        idx_q,
+        k_data,
+        k_scale,
+        block_table,
+        seq_lens,
+        S,
+        H,
+        sm_scale,
+        max_block,
+        topk_idx,
+        init_blocks,
+        local_blocks,
+        min_reqs,
+    ):
+        # keyword-only, as aiter#9258's names: a positional call or a renamed
+        # argument fails here
+        seen.update(S=S, H=H, max_block=max_block, topk_idx=topk_idx is q)
         seen.update(init=init_blocks, local=local_blocks, min_reqs=min_reqs)
         return True
 
@@ -77,7 +95,15 @@ def test_fused_top16_hook(m, plugin, monkeypatch):
     q = torch.zeros(8, 1, 128)
     args = (q, q, q, torch.zeros(1, dtype=torch.int32), 1000, 1, 1.0, 8)
     assert m.minimax_m3_index_split4_topk_decode(*args, _Scorer(), q, 1, 2)
-    assert seen == {"init": 1, "local": 2, "min_reqs": m.SPLIT4_TOPK_LONG_MIN_REQS}
+    assert seen == {
+        "S": 8,
+        "H": 1,
+        "max_block": 1536,
+        "topk_idx": True,
+        "init": 1,
+        "local": 2,
+        "min_reqs": m.SPLIT4_TOPK_LONG_MIN_REQS,
+    }
     # declined before aiter: no bound on the scorer record, not NVFP4, plugin mode
     nobound = type("S", (), {"nvfp4": True})()
     assert not m.minimax_m3_index_split4_topk_decode(*args, nobound, q, 1, 2)
