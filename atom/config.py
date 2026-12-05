@@ -4055,6 +4055,9 @@ class Config:
         # three-output norm, x_scale into qkv).
         factors.append(bool(envs.ATOM_M3_ATTN_QOUT))
         factors.append(os.environ.get("AITER_FLY_AR_PULL_MXFP8", "").strip() == "1")
+        # TBO keeps that norm bf16 (MiniMaxM3DecoderLayer._fused_ar_mxfp8), so
+        # it decides the same output contract.
+        factors.append(bool(getattr(self, "enable_tbo", False)))
         # The sparse-attention indexer bakes max_model_len and max_num_seqs into
         # the graph as constants, so a cache built for a smaller max_model_len
         # faults on the first decode past the old width.

@@ -70,3 +70,16 @@ def test_hash_ignores_settings_that_stay_out_of_the_graph():
 
 def test_hash_changes_with_mixed_prefill_decode():
     assert _hash(enable_mixed_prefill_decode=True) != _hash()
+
+
+def test_hash_changes_with_the_m3_mxfp8_hand_offs(monkeypatch):
+    # The attention's o_proj input (ATOM_M3_ATTN_QOUT) and the AR + norm's QKV
+    # input (aiter's pull MXFP8 kernels, off under TBO) change the traced graph.
+    monkeypatch.delenv("ATOM_M3_ATTN_QOUT", raising=False)
+    monkeypatch.delenv("AITER_FLY_AR_PULL_MXFP8", raising=False)
+    base = _hash()
+    monkeypatch.setenv("ATOM_M3_ATTN_QOUT", "1")
+    qout = _hash()
+    monkeypatch.setenv("AITER_FLY_AR_PULL_MXFP8", "1")
+    pull = _hash()
+    assert len({base, qout, pull, _hash(enable_tbo=True)}) == 4
