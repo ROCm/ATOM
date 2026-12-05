@@ -840,12 +840,12 @@ class DSparkModel(nn.Module):
             anchor_pos = anchors[b, safe_q_block]
             context_visible = (kv_idx < ctx_len) & (kv_idx < anchor_pos)
             if starts is not None:
-                context_visible &= kv_idx >= starts[b, safe_q_block]
+                context_visible = context_visible & (kv_idx >= starts[b, safe_q_block])
             kv_draft_offset = kv_idx - ctx_len
             kv_block = kv_draft_offset // block_size
             draft_visible = (kv_draft_offset >= 0) & (q_block == kv_block)
             if block_causal:
-                draft_visible &= kv_draft_offset <= q_idx
+                draft_visible = draft_visible & (kv_draft_offset <= q_idx)
             return (q_idx < draft_len) & (context_visible | draft_visible)
 
         block_mask = create_block_mask(

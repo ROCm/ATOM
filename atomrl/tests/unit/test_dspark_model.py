@@ -370,3 +370,37 @@ def test_flex_block_mask_expresses_the_same_visibility_as_the_dense_mask(
     dense = model._build_dual_source_mask(anchors, keep, ctx_len)
     assert torch.equal(visible & keep_rows, dense)
     assert visible[0, 0, 2 * BLOCK :, ctx_len + 2 * BLOCK :].all()
+
+
+def test_flex_mask_subgraph_has_no_inplace_boolean_ops():
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    captured = {}
+
+    def capture_mask(mask_mod, **_kwargs):
+        captured["mask_mod"] = mask_mod
+        return object()
+
+    class RejectInplaceBoolean(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            del types
+            if str(func).startswith("aten.bitwise_and_."):
+                raise AssertionError(f"in-place boolean op in flex mask: {func}")
+            return func(*args, **(kwargs or {}))
+
+    model = tiny_dspark_model(block_causal=True)
+    model._build_dual_source_block_mask(
+        torch.tensor([[2, 6]]),
+        torch.tensor([[True, True]]),
+        ctx_len=8,
+        context_start=torch.tensor([[0, 4]]),
+        create_block_mask=capture_mask,
+    )
+
+    with RejectInplaceBoolean():
+        captured["mask_mod"](
+            torch.tensor(0),
+            torch.tensor(0),
+            torch.tensor(1),
+            torch.tensor(5),
+        )
