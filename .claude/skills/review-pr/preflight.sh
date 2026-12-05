@@ -11,8 +11,13 @@ chk() { if eval "$2" >/dev/null 2>&1; then echo "  ✅ $1"; ok=$((ok+1)); else e
 
 echo "=== atom-review-bot runner preflight (user=$(whoami)) ==="
 
-echo "[skill scripts present]"
-for s in fetch.sh triage.py render.sh run_one.sh _lib.py _gates.py _collect.py _publish.py _notify.py _apply_refutation.py; do
+# Every module triage.py, fetch.sh and the gates import: a module left off this list
+# can be missing with preflight green, and each card gate then dies on ImportError
+# (_forensics_test.py checks the list covers every _*.py module here).
+# and fails each card gate later with ImportError (_forensics_test.py checks it).
+for s in fetch.sh triage.py render.sh run_one.sh _lib.py _gates.py _collect.py _publish.py \
+         _notify.py _apply_refutation.py _identity.py _gitobj.py _merged_tree.py \
+         _init_bypass.py _rust_calls.py _stale_text.py _provenance.py _call_names.py; do
   chk "$s present" "[ -f '$S/$s' ]" "missing $S/$s"
 done
 

@@ -34,16 +34,21 @@ def balanced(text, i):
 
 def split_top(s, angle=False):
     """Top-level comma-separated items. A closure's `|a, b|` parameter list, opened
-    at an argument's start, is one item, not two."""
+    at an argument's start, is one item, not two; so is a turbofish's `::<K, V>`
+    (`x.collect::<HashMap<K, V>>()`), whose `<` cannot be a comparison."""
     s = s.replace("->", "  ").replace("=>", "  ")
-    out, depth, cur, pipe = [], 0, "", False
+    out, depth, cur, pipe, fish = [], 0, "", False, 0
     opens, closes = ("([{<", ")]}>") if angle else ("([{", ")]}")
-    for c in s:
+    for i, c in enumerate(s):
         if c == "|" and not angle and (pipe or cur.strip() in ("", "move")):
             pipe = not pipe
+        if not angle and c == "<" and (fish or s[max(i - 2, 0) : i] == "::"):
+            fish += 1
+        elif not angle and c == ">" and fish:
+            fish -= 1
         depth += c in opens
         depth -= c in closes
-        if c == "," and depth == 0 and not pipe:
+        if c == "," and depth == 0 and not pipe and not fish:
             out.append(cur)
             cur = ""
         else:

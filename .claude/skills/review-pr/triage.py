@@ -1597,15 +1597,17 @@ def derive(files, title="", raw_diff="", artifacts=None):
     # happen, so the reviewer does it by hand rather than reading silence as clean.
     # After the generic fallback on purpose: these add to a rule set, never stand in.
     # No work dir (a hand run) asks nothing of the trees: neither is derived.
+    # A PARTIAL artifact with finding rows derives both: the rows, and the checks it
+    # left unrun -- a found row is not a sign the rest ran.
     callers = tree_verdict(artifacts, "main_callers.txt")
-    if callers == "found":
+    if callers in ("found", "found-partial"):
         hit("callers-on-main", "B5")
-    elif callers == "not-run":
+    if callers in ("not-run", "found-partial"):
         hit("callers-on-main-not-run", "B5")
     text = tree_verdict(artifacts, "stale_text.txt")
-    if text == "found":
+    if text in ("found", "found-partial"):
         hit("text-outside-diff", "S1")
-    elif text == "not-run":
+    if text in ("not-run", "found-partial"):
         hit("text-outside-diff-not-run", "S1")
     # STEP6: Step 6's method checks, on a diff that adds a condition to non-test code.
     if any(STEP6_CONDITION.search(strip_trailing_comment(l))
@@ -1629,13 +1631,14 @@ DERIVE_ARTIFACTS = tuple(TREE_VERDICTS)
 
 
 def tree_verdict(artifacts, name):
-    """"found" | "clean" | "not-run" (NOT RUN, PARTIAL, unreadable) | None (not given)."""
+    """"found" | "found-partial" (finding rows in a PARTIAL artifact) | "clean" |
+    "not-run" (NOT RUN, PARTIAL, unreadable) | None (not given)."""
     text = (artifacts or {}).get(name)
     if text is None:
         return None
     found, clean = TREE_VERDICTS[name]
     if re.search(found, text, re.M):
-        return "found"
+        return "found-partial" if re.search(r"^PARTIAL -- ", text, re.M) else "found"
     return "clean" if re.search(clean, text, re.M) else "not-run"
 
 

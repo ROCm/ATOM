@@ -52,6 +52,8 @@ from _rust_calls import RsSig, removed_hits, rs_bad_calls, rs_sigs
 from triage import parse
 
 Sig = collections.namedtuple("Sig", "name path line pos varargs kwonly varkw kind")
+# The review tooling, not the product: neither a caller nor a definition B5 reads.
+NOT_PRODUCT = ".claude/"
 BLIND_SPOTS = (
     "not checked by construction: names with more than one def (old file or merged "
     "tree), dunders, defs/classes under decorators other than "
@@ -166,13 +168,16 @@ def _param_names(s):
 
 
 def narrows(old, new):
-    """True when a call valid against `old` can fail against `new`."""
+    """True when a call valid against `old` can fail against `new`. Fewer positional
+    slots and no `*args` narrows even when every name survives: `f(a, b)` ->
+    `f(a, *, b)`, or `f(a, b=1)` -> `f(a, **kw)`, and `f(1, 2)` no longer binds."""
     if isinstance(old, RsSig):
         return old.arity != new.arity
     on = [n for n, _ in old.pos]
     nn = [n for n, _ in new.pos]
     return (
         on[: len(nn)] != nn[: len(on)]
+        or (len(nn) < len(on) and not new.varargs)
         or bool(_param_names(old) - _param_names(new) and not new.varkw)
         or bool(_required(new) - _required(old))
         or (old.varargs and not new.varargs)
@@ -321,7 +326,9 @@ _TREE_DEFS = {}
 def tree_defs(root, tree):
     """name -> [paths], one entry per definition in `tree` (Python def/class, Rust
     fn). Two plain greps for every definition, not one alternation of the names
-    wanted: git's regex engine takes seconds over a 150-name alternation."""
+    wanted: git's regex engine takes seconds over a 150-name alternation. NOT_PRODUCT
+    is left out, as check_calls leaves it out: this skill's own helpers are not
+    product code, and a same-named one made a product def look ambiguous."""
     if (root, tree) not in _TREE_DEFS:
         defs = collections.defaultdict(list)
         for pat, spec, rx in (
@@ -332,7 +339,9 @@ def tree_defs(root, tree):
             ),
             (r"\bfn\s+\w", "*.rs", r"\bfn\s+(\w+)"),
         ):
-            for ln in grep(root, "-n", "-E", "-e", pat, tree, "--", spec).splitlines():
+            spec_args = (spec, f":(exclude){NOT_PRODUCT}")
+            out = grep(root, "-n", "-E", "-e", pat, tree, "--", *spec_args)
+            for ln in out.splitlines():
                 parts = ln.split(":", 3)
                 if len(parts) == 4:
                     for m in re.finditer(rx, parts[3]):
@@ -383,7 +392,7 @@ def added_calls(diff_text):
     """(path -> {stripped added line}), {names called on added lines}."""
     texts, names = {}, set()
     for path, f in parse(diff_text).items():
-        if not path.endswith((".py", ".rs")) or path.startswith(".claude/"):
+        if not path.endswith((".py", ".rs")) or path.startswith(NOT_PRODUCT):
             continue
         texts[path] = {x.strip() for x in f["add"] if x.strip()}
         for x in f["add"]:
@@ -498,7 +507,7 @@ def check_calls(scan, targets, added):
     files = set(files_naming(scan.root, scan.tree, every)) if every else set()
     files |= {p for p in added if blob(scan.root, scan.tree, p) is not None}
     for path in sorted(files):
-        if path.startswith(".claude/"):
+        if path.startswith(NOT_PRODUCT):
             continue
         src = blob(scan.root, scan.tree, path) or ""
         if path.endswith(".rs"):
@@ -571,7 +580,7 @@ def removed_refs(scan, changed, ndefs):
     where = {c[0]: f"{c[3]}:{c[4]}" for c in changed}
     out = []
     for path in files_naming(scan.root, scan.tree, gone) if gone else []:
-        if path.startswith(".claude/"):
+        if path.startswith(NOT_PRODUCT):
             continue
         src = blob(scan.root, scan.tree, path) or ""
         if path.endswith(".py"):

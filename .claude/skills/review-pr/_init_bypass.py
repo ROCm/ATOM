@@ -21,6 +21,8 @@ from triage import TEST_PATH, parse
 
 ASSIGNS = (ast.Assign, ast.AnnAssign, ast.AugAssign)
 FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
+# `try` and, from 3.11, `try` with `except*`.
+TRIES = (ast.Try, getattr(ast, "TryStar", ast.Try))
 LAZY = (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 
 
@@ -69,10 +71,11 @@ def _is_self_attr(e):
 
 def always_reads(fn):
     """(self fields read, self methods called) on EVERY run of `fn`: its
-    straight-line statements (with/try bodies included), an `if`'s test, the first
-    operand of `and`/`or`. A field read only inside a branch raises only when that
-    branch runs; measured on main, "read anywhere" flagged a test on most PRs that
-    add an __init__ field, all green."""
+    straight-line statements (with/try bodies and `finally` included), an `if`'s
+    test, a `match`'s subject, the first operand of `and`/`or`. A field read only
+    inside a branch -- an `if` body, one `case` -- raises only when that branch runs;
+    measured on main, "read anywhere" flagged a test on most PRs that add an
+    __init__ field, all green."""
     reads, calls = set(), set()
 
     def expr(e):
@@ -101,8 +104,11 @@ def always_reads(fn):
                 for it in st.items:
                     expr(it.context_expr)
                 stmts(st.body)
-            elif isinstance(st, ast.Try):
+            elif isinstance(st, TRIES):
                 stmts(st.body)
+                stmts(st.finalbody)
+            elif isinstance(st, ast.Match):
+                expr(st.subject)
             elif not isinstance(st, FUNCS + (ast.ClassDef,)):
                 expr(st)
 
