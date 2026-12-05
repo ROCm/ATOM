@@ -5,7 +5,11 @@
 
 from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.kernels.dims import Dims
-from atom.mono.runtime.deployment import common_refusals, first_refusal
+from atom.mono.runtime.deployment import (
+    _takes_weight_updates,
+    common_refusals,
+    first_refusal,
+)
 from atom.utils import envs
 
 # the TP sizes the kernels are built for (``kernels.dims``); at TP8 on gfx950 the
@@ -78,7 +82,13 @@ def config_refusal(atom_config) -> str | None:
     method = None if spec is None else spec.method
     hf = atom_config.hf_config
     checks = [(envs.ATOM_MONO_ENABLE, "switched off")]
-    checks += common_refusals(atom_config, Dims, SUPPORTED_TP, SUPPORTED_DPA) + [
+    # the shared refusals but the one of a runner that takes rollout weight
+    # updates: the mono path registers what it derives from the weights and
+    # audits its weight pointers at bind (``weight_refresh``), so such a runner
+    # is refused there, by a path whose audit fails, not here
+    checks += common_refusals(
+        atom_config, Dims, SUPPORTED_TP, SUPPORTED_DPA, refuse_weight_updates=False
+    ) + [
         # the kernels read the native 32x32 FP8 dense weights
         (not hf.fp4ptpc, "an FP4PTPC checkpoint's per-channel FP8 linears"),
         (
@@ -95,6 +105,21 @@ def config_refusal(atom_config) -> str | None:
         # a side-stream compressor would run beside the persistent kernels and
         # contend for their CUs
         (envs.ATOM_DSV41_SIDE_STREAMS == 0, "ATOM_DSV41_SIDE_STREAMS"),
+        # a runner that takes weight updates also sleeps: unless the weights
+        # and the KV pool stay resident (with graphs), a sleep reallocates
+        # both under the addresses the mono launches hold
+        (
+            not _takes_weight_updates(atom_config)
+            or (
+                getattr(atom_config, "sleep_keeps_memory_resident", False)
+                and not getattr(atom_config, "enforce_eager", True)
+            ),
+            (
+                "rollout weight updates without sleep_keeps_memory_resident "
+                "and CUDA graphs (enforce_eager off): a sleep would move the "
+                "weights and the KV pool mono binds"
+            ),
+        ),
     ]
     return first_refusal(checks)
 
