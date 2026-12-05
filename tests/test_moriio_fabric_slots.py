@@ -337,11 +337,9 @@ class RegistrationTest(unittest.TestCase):
         self.assertIsNone(meta.slot_layout)
         self.assertIsNone(conn._slot_layout)
 
-    def test_an_empty_pool_is_not_allocated(self):
+    def test_the_kv_pool_is_allocated_in_fabric_memory(self):
         cfg = types.SimpleNamespace(kv_transfer_config={"moriio_backend": "fabric"})
         with mock.patch.object(mc, "allocate_fabric_pool") as alloc:
-            self.assertIsNone(mc.MoRIIOConnector.allocate_kv_pool(cfg, 0, "cuda:0"))
-            alloc.assert_not_called()
             mc.MoRIIOConnector.allocate_kv_pool(cfg, 4096, "cuda:0")
             alloc.assert_called_once_with(4096, "cuda:0")
 

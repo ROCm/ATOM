@@ -543,12 +543,11 @@ class MoRIIOConnector(KVConnectorBase):
     def allocate_kv_pool(cls, config, nbytes: int, device):
         """moriio_backend fabric keeps the KV pool in fabric-exportable memory.
 
-        None for an empty pool: a backend that allocates its own PAGE storage
-        (DeepSeek-V4) asks for 0 bytes, and mori cannot allocate 0.
+        The caller asks only for a non-empty pool (a backend that allocates its
+        own PAGE storage, such as DeepSeek-V4, asks for none), and mori cannot
+        allocate 0 bytes.
         """
         if not is_fabric_backend(config.kv_transfer_config or {}):
-            return None
-        if nbytes <= 0:
             return None
         return allocate_fabric_pool(nbytes, device)
 
