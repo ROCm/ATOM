@@ -108,7 +108,14 @@ class Qwen3DSparkAttention(nn.Module):
 
         if block_mask is not None:
             if flex_attention_fn is None:
-                raise RuntimeError("Qwen3 DSpark block mask requires flex attention")
+                from atomrl.models.dspark import _flex_kernel
+
+                kernel = _flex_kernel()
+                if kernel is None:
+                    raise RuntimeError(
+                        "Qwen3 DSpark block mask requires flex attention"
+                    )
+                flex_attention_fn = kernel[1]
             output = flex_attention_fn(
                 q,
                 k,

@@ -175,6 +175,28 @@ def test_gqa_keeps_kv_heads_compact_for_flex_attention():
     assert captured["kwargs"]["enable_gqa"] is True
 
 
+def test_block_mask_resolves_cached_flex_kernel_when_callable_not_passed(
+    monkeypatch,
+):
+    attention = _tiny_model(num_layers=1).layers[0].self_attn
+    captured = {}
+
+    def fake_flex(q, k, v, **kwargs):
+        captured.update(kwargs)
+        return torch.zeros_like(q)
+
+    monkeypatch.setattr(dspark, "_flex_kernel", lambda: (object(), fake_flex))
+    attention(
+        draft_hidden=torch.randn(1, 3, HIDDEN),
+        context_hidden=torch.randn(1, 5, HIDDEN),
+        draft_position_ids=torch.tensor([[5, 6, 7]]),
+        context_position_ids=torch.arange(5).unsqueeze(0),
+        block_mask=object(),
+    )
+
+    assert captured["enable_gqa"] is True
+
+
 def test_gqa_keeps_kv_heads_compact_for_sdpa(monkeypatch):
     attention = _tiny_model(num_layers=1).layers[0].self_attn
     captured = {}
