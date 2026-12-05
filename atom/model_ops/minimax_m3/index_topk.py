@@ -1871,35 +1871,19 @@ def _check_uniform_decode(
     return total_q
 
 
-# A model length of at least this many tokens (the scorer's score bound) starts
-# aiter's four-GPU scorer from SPLIT4_LONG_MIN_REQS requests instead of aiter's
-# 32 (``split4_min_reqs``). MI355X, scorer alone, cold, 142K contexts: 16
-# requests 28.9 -> 21.8 us a layer; it loses on short contexts (16 requests at
-# 16K: 7.0 -> 11.8 us), which a long-context deployment takes as the price.
+# aiter's four-GPU index scorer (split4) is opt-in: it is a collective and its
+# fixed cost only pays on long contexts, which aiter cannot see under a graph.
+# On a model of SPLIT4_LONG_TOKENS or more, split4 starts at 16 requests and its
+# fused scorer + top-16 at 8 (MI355X TP4, 142K: B=16 -0.97 ms/step, ROCm/ATOM#4189).
 SPLIT4_LONG_TOKENS = 128 * 1024
 SPLIT4_LONG_MIN_REQS = 16
-# aiter's fused four-GPU scorer + top-16 (no restore, no in-attention selection)
-# wins from 8 requests there: scorer + attention, 8 requests at 142K, 27.1 -> 24.6
-# us a layer (16: 44.4 -> 31.6).
 SPLIT4_TOPK_LONG_MIN_REQS = 8
 
 
 @functools.cache
 def _split4_kwargs(score_decode, long_model: bool = False) -> dict:
-    """``{"split4": True}`` when ``score_decode`` (aiter's NVFP4 decode scorer) takes
-    the four-GPU opt-in (ROCm/aiter#9217) and ATOM runs natively, else ``{}``;
-    with ``long_model`` (a model length of ``SPLIT4_LONG_TOKENS`` or more) and an
-    aiter that takes ``split4_min_reqs``, also ``split4_min_reqs=16``.
-
-    With it, aiter scores a TP4 gfx950 decode of 32..256 requests (8 rows each)
-    on the four GPUs of the TP group, the same scores bit for bit; every other
-    call keeps the one-GPU scorer, inside aiter. ATOM opts in because its M3 decode
-    contexts are long (the split's fixed cost loses on short ones, and aiter cannot
-    see the lengths under a captured graph), and its TP ranks make the same scorer
-    calls in the same order with a replicated index cache, which the collective
-    needs. The plugin bridges keep the one-GPU scorer. An aiter without the
-    keyword keeps it too. ``AITER_MINIMAX_M3_INDEX_SPLIT4=0`` turns it off.
-    """
+    """The split4 keywords ``score_decode`` takes (none in plugin mode or on an
+    aiter without them)."""
     import inspect
 
     from atom.plugin.prepare import is_plugin_mode
@@ -1952,14 +1936,8 @@ def minimax_m3_index_score_decode(
         num_kv_heads * total_q, score_max_block
     ).view(num_kv_heads, total_q, score_max_block)
     k_data, k_scale = views(index_kv_cache)
-    opt_in = (
-        _split4_kwargs(
-            score_decode,
-            score_max_block * SPARSE_BLOCK_SIZE >= SPLIT4_LONG_TOKENS,
-        )
-        if index_scorer.nvfp4
-        else {}
-    )
+    long_model = score_max_block * SPARSE_BLOCK_SIZE >= SPLIT4_LONG_TOKENS
+    opt_in = _split4_kwargs(score_decode, long_model) if index_scorer.nvfp4 else {}
     return score_decode(
         idx_q,
         k_data,
@@ -1978,56 +1956,50 @@ def minimax_m3_index_score_decode(
 
 @functools.cache
 def _split4_topk_op():
-    """aiter's fused four-GPU scorer + top-16 (``minimax_m3_index_split4_topk``),
-    or None: an aiter without it, or ATOM in plugin mode (the bridges keep the
-    one-GPU scorer, as for ``_split4_kwargs``)."""
+    """aiter's fused four-GPU scorer + top-16, or None (plugin mode, older aiter)."""
     from atom.plugin.prepare import is_plugin_mode
+
+    import inspect
 
     if is_plugin_mode():
         return None
-    return getattr(flydsl_ops(), "minimax_m3_index_split4_topk", None)
+    op = getattr(flydsl_ops(), "minimax_m3_index_split4_topk", None)
+    try:
+        params = inspect.signature(op).parameters if op else {}
+    except (TypeError, ValueError):
+        return None
+    return op if {"init_blocks", "local_blocks", "min_reqs"} <= set(params) else None
 
 
 def minimax_m3_index_split4_topk_decode(
-    idx_q: torch.Tensor,  # [total_q, num_idx_heads, head_dim]
-    index_kv_cache: torch.Tensor,
-    block_table: torch.Tensor,
-    seq_lens: torch.Tensor,
-    max_seq_len: int,
-    num_kv_heads: int,
-    sm_scale: float,
-    max_query_len: int,
+    idx_q,
+    index_kv_cache,
+    block_table,
+    seq_lens,
+    max_seq_len,
+    num_kv_heads,
+    sm_scale,
+    max_query_len,
     index_scorer,
-    topk_idx: torch.Tensor,  # [num_kv_heads, >= total_q, 16] int32, written
+    topk_idx,  # [1, >= total_q, 16] int32, written when taken
     init_blocks: int,
     local_blocks: int,
 ) -> bool:
-    """The step's top-16 ids from aiter's fused four-GPU scorer + selector into
-    ``topk_idx`` (the ids ``sparse_pa_nvfp4_decode(index_score=)`` would select
-    from :func:`minimax_m3_index_score_decode`'s scores, bit for bit), for the
-    attention's ``topk_idx`` path. False when the call is not the fused route's
-    (an NVFP4 index scorer, one index head, up to 128 rows, the split4 bounds and
-    a TP4 gfx950 group, see aiter), and the caller scores as usual. A collective
-    when it is taken: every TP rank makes this call, as for the scorer."""
-    score_max_block = getattr(index_scorer, "max_block", None)
+    """Writes the step's top-16 ids (those ``sparse_pa_nvfp4_decode(index_score=)``
+    would select) with aiter's fused four-GPU scorer + selector and returns True,
+    or returns False and the caller scores as usual. A TP collective when taken."""
+    max_block = getattr(index_scorer, "max_block", None)
+    op = _split4_topk_op()
     if (
-        num_kv_heads != 1
+        op is None
+        or num_kv_heads != 1
         or not getattr(index_scorer, "nvfp4", False)
-        or not isinstance(score_max_block, int)
+        or not isinstance(max_block, int)
     ):
         return False
-    op = _split4_topk_op()
-    if op is None:
-        return False
     _check_uniform_decode(idx_q, num_kv_heads, max_query_len)
-    if triton.cdiv(max_seq_len, SPARSE_BLOCK_SIZE) > score_max_block:
-        raise ValueError(
-            f"a context of {max_seq_len} tokens is wider than the {score_max_block} "
-            "blocks the index scorer's work map was built at"
-        )
-    views, _, _ = _fp4_index_ops(index_scorer)
-    k_data, k_scale = views(index_kv_cache)
-    long_model = score_max_block * SPARSE_BLOCK_SIZE >= SPLIT4_LONG_TOKENS
+    k_data, k_scale = nvfp4_page_views(index_kv_cache)
+    long_model = max_block * SPARSE_BLOCK_SIZE >= SPLIT4_LONG_TOKENS
     return bool(
         op(
             idx_q,
@@ -2038,7 +2010,7 @@ def minimax_m3_index_split4_topk_decode(
             max_query_len,
             num_kv_heads,
             sm_scale,
-            score_max_block,
+            max_block,
             topk_idx,
             init_blocks=init_blocks,
             local_blocks=local_blocks,

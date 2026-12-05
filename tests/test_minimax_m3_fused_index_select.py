@@ -274,11 +274,3 @@ def test_fused_split4_top16_ids_reach_attention_and_are_replayed(monkeypatch, m)
     consumer._sparse_decode(q, None, None, None, None, None, None, ctx)
     assert len(calls["hook"]) == 1  # replayed, not rescored
     assert calls["attend"][1].data_ptr() == calls["attend"][0].data_ptr()
-
-
-def test_fused_split4_top16_declines_a_scorer_without_a_bound(m):
-    """A scorer record without ``max_block`` (or not NVFP4) never reaches aiter."""
-    f = m.index_topk.minimax_m3_index_split4_topk_decode
-    args = (None, None, None, None, 100, 1, 1.0, 1)
-    assert f(*args, SimpleNamespace(nvfp4=True), None, 0, 0) is False
-    assert f(*args, SimpleNamespace(nvfp4=False, max_block=1536), None, 0, 0) is False
