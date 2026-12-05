@@ -8,6 +8,7 @@ unsupported decode widths continue through Indexer.project/score.
 """
 
 import logging
+import time
 
 import torch
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
@@ -41,6 +42,7 @@ class MonoIndexer:
         *,
         replicated=True,
         workspace,
+        precompile=(),
     ):
         if not fp4:
             raise MonoUnsupported("standalone V4.1 indexer requires FP4")
@@ -101,6 +103,27 @@ class MonoIndexer:
         )
         self.active = False
         self.engram_staged = None
+        self._frozen = False
+        self._precompile(precompile)
+
+    def _precompile(self, widths) -> None:
+        """Every width a step may take (the decode graphs' row counts) built,
+        compiled and loaded now, before serving: a width's first build at a
+        serving step stalls every rank for its JIT -- under DP attention the
+        others spinning in the MoE's EP kernels -- and, with a group, is a
+        collective a rank at another width never joins. Past here a width not
+        built runs the native indexer instead (``prepare``)."""
+        widths = sorted({w for w in widths if 0 < w <= self.max_rows})
+        if not widths:
+            return
+        start = time.monotonic()
+        ready = [w for w in widths if self._prepare(w)]
+        self._frozen = True
+        logger.info(
+            "V4.1 Mono indexer: %d of %d widths precompiled in %.0f s (%s)",
+            len(ready), len(widths), time.monotonic() - start,
+            ",".join(map(str, ready)),
+        )
 
     def _join_staging(self):
         # The native backbone starts this fork after the outer wrapper's
@@ -227,6 +250,17 @@ class MonoIndexer:
         return build.full_build(self._key(rows), self.full_ratio)
 
     def prepare(self, rows):
+        if self._frozen:
+            # no build past the precompile (``_precompile``)
+            return (
+                0 < rows <= self.max_rows
+                and self.widths.holds(rows)
+                and (self.local_widths is None or self.local_widths.holds(rows))
+                and (self.full_widths is None or self.full_widths.holds(rows))
+            )
+        return self._prepare(rows)
+
+    def _prepare(self, rows):
         return (
             0 < rows <= self.max_rows
             and self.widths.prepare(rows)

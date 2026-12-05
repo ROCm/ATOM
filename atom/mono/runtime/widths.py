@@ -37,6 +37,10 @@ class WidthBuilds:
         self._built = {}
         self._refused = set()
 
+    def holds(self, width: int) -> bool:
+        """Whether ``width`` is built already: no build, no collective."""
+        return width in self._built
+
     def prepare(self, width: int) -> bool:
         """Whether every rank holds the ``width`` build.
 

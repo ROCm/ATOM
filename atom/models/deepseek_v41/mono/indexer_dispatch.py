@@ -49,6 +49,16 @@ def pieces_fit(rows):
     return min(rows, requests * -(-max_q // WALK_ROWS)) < BLOCKS
 
 
+def graph_widths(config) -> list[int]:
+    """The row counts of the decode graphs: each captured batch size times a
+    request's rows (its draft tokens and one); a capture list given in rows
+    (a whole number of requests) is taken as is too."""
+    sizes = getattr(config.compilation_config, "cudagraph_capture_sizes", None) or []
+    spec = getattr(config, "speculative_config", None)
+    per = 1 + (getattr(spec, "num_speculative_tokens", None) or 0)
+    return sorted({int(s) * per for s in sizes} | {int(s) for s in sizes if s % per == 0})
+
+
 class MonoIndexerModel(nn.Module):
     """Activate the native layer hook for one supported decode forward."""
 
@@ -61,14 +71,19 @@ class MonoIndexerModel(nn.Module):
 
             from atom.models.deepseek_v41.mono.indexer import MonoIndexer
 
+            dp = config.enable_dp_attention
             return MonoIndexer(
                 raw,
                 config.max_model_len,
                 config.index_cache_dtype == "fp4",
                 config.index_cache_layout,
-                get_tp_group().cpu_group,
-                replicated=not config.enable_dp_attention,
+                # under DP attention a rank's indexer is its own (world 1):
+                # nothing to agree on, and its widths are its own rows, which
+                # the other ranks' do not match
+                None if dp else get_tp_group().cpu_group,
+                replicated=not dp,
                 workspace=workspace,
+                precompile=graph_widths(config),
             )
 
         self._mono = LazyRunner(create, "V4.1 Mono indexer")
