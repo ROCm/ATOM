@@ -183,6 +183,7 @@ from atom.utils.tbo import (
     prefill_tbo_vote,
 )
 from atom.utils.tbo.ubatch_wrapper import UBatchWrapper
+from atom.utils.tbo.ubatching import DPSyncResult
 
 logger = logging.getLogger("atom")
 
@@ -979,6 +980,8 @@ class ModelRunner:
         # as a TBO graph, so a decode the DP group splits replays
         # (`ForwardMode.decide`).
         self.tbo_decode_graphs = False
+        # The last step's DP sync (`prepare_model`); None before the first.
+        self.step_dp_sync: DPSyncResult | None = None
 
         init_exit_handler(self)
         default_dtype = self.config.torch_dtype
@@ -3203,9 +3206,9 @@ class ModelRunner:
             tbo_decode_graphs=self.tbo_decode_graphs,
         )
         forward_mode = self._cut_ubatches(forward_mode, batch)
-        # Stash the DP-wide prefill OR for the EPLB prefill gate; reused free by
-        # on_forward_pass_end when the DP group == the migration (EP) group.
-        self._eplb_any_rank_has_prefill = forward_mode.sync.any_rank_has_prefill
+        # The step's DP sync, identical on every rank, for readers after the
+        # forward (the EPLB forward monitor: its prefill OR and token row).
+        self.step_dp_sync = forward_mode.sync
         token_group = self.h2d_groups["token_inputs"]
         spec_decode_indices = None
         temperatures, top_ks, top_ps, all_greedy, needs_independent_noise = (
