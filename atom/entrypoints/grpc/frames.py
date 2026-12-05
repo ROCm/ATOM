@@ -4,6 +4,8 @@
 """Codec for the Session's engine_v1 messages, each an Envelope then the frames its
 BufferRefs name: what the server reads from its client and writes back."""
 
+import array
+import sys
 from dataclasses import dataclass, field
 from itertools import chain
 from typing import NamedTuple
@@ -66,7 +68,9 @@ class SubmitRequest:
     server admits as Generate's, and the rest as `preprocess` takes it."""
 
     seq_id: int
-    prompt_token_ids: list[int]
+    # The type a Sequence stores, as HTTP's prompt_token_ids_b64 decodes to: admission
+    # copies it with a memcpy and hashes it in place, never through a list.
+    prompt_token_ids: array.array
     sampling: dict = field(default_factory=dict)  # the SAMPLING_FIELDS set
     ignore_eos: bool = False
     # STRUCTURED_FIELDS by name, as PrepareStructuredOutput answered them.
@@ -201,6 +205,15 @@ def _read(frames, parent, name: str, dtype: str) -> np.ndarray:
     return np.frombuffer(frames[ref.frame], dtype, ref.nbytes // size, ref.offset)
 
 
+def _token_array(ids: np.ndarray) -> array.array:
+    """`ids`, little-endian int32 values, as an ``array("i")``."""
+    tokens = array.array("i")
+    tokens.frombytes(ids.tobytes())
+    if sys.byteorder != "little":
+        tokens.byteswap()
+    return tokens
+
+
 def _unread(msg, read: frozenset) -> list[str]:
     """The fields set in `msg` that are not in `read`."""
     return sorted(f.name for f, _ in msg.ListFields() if f.name not in read)
@@ -228,7 +241,7 @@ def _request(spec: pb.RequestSpec, frames) -> SubmitRequest:
     sampling = spec.sampling
     return SubmitRequest(
         seq_id=spec.seq_id,
-        prompt_token_ids=prompt.tolist(),
+        prompt_token_ids=_token_array(prompt),
         sampling={
             n: getattr(sampling, n) for n in SAMPLING_FIELDS if sampling.HasField(n)
         },
