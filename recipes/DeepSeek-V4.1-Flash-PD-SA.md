@@ -1,8 +1,9 @@
 # DeepSeek-V4.1-Flash P/D on MI355X (ATOM): smaller-P ladder for InferenceX (SA) deployment
 
-Status as of 2026-12-04 23:00 (Beijing). Every number is a 3600 s point
-measured on MI355X between 2026-12-03 and 2026-12-04 (AgentX trace,
-InferenceX scoring). Every flag, variable and mount below was checked against
+Status as of 2026-12-05 (Beijing). Every number is a 3600 s point
+measured on MI355X between 2026-12-03 and 2026-12-05 (AgentX trace,
+InferenceX scoring); c256, c768, c1280 and c2048 were re-measured on 12-05 on
+the upstream stack (§0). Every flag, variable and mount below was checked against
 the launch spec the run actually used.
 
 This recipe replaces the layouts of the merged recipe
@@ -16,34 +17,62 @@ an estimate.
 
 ## 0. For the deployer: read this first
 
-**What to wait for.** The recipe targets upstream main after these merge:
+**The recipe is built on the upstream stack.** c256, c768, c1280 and c2048
+were re-measured on 12-05 with nothing local except the patched Mooncake
+(§3.4) [measured]:
 
-| PR | What it brings | State 2026-12-04 22:30 BJ | Used by |
+| Component | Measured (c256-c2048) |
+|---|---|
+| ATOM | main `394e4e915` + #3877 (`21fcad08a`, merged into main since) + #4177 head `d6e93984c` + #4178 head `d520e6e9a`, cherry-picked; no other change |
+| aiter | aiter main `ab1d4e690` (#9116 merged, includes #9148): its `aiter/ops/flydsl` and `aiter/aot/flydsl` directories mounted over the image; every other aiter op from the image |
+| Image | `rocm/atom-dev:nightly_202612011644` |
+| Not used | no local aiter overlay, no local ATOM switch, no capture/diagnostic code patch, no `ATOM_MEGA_SHARED_IN_ROUTES` (shared-expert fusion is main's default), no `AITER_MEGA_*` variable |
+| Mooncake | patched `-800` fix v2 (`MC_RDMA_FLUSH_REKICK_MS=1000`), §3.4 |
+
+All four points came out better than the earlier local-overlay runs (§2):
+x +6.3% to +14.9% and y_SA +1.4% to +2.3% over the best earlier run of each
+layout, TTFT mean within +4% (c768, c1280, c2048) or −17% (c256).
+
+**What to wait for.**
+
+| Item | What it brings | State (12-05) | Used by |
 |---|---|---|---|
-| ATOM [#4177](https://github.com/ROCm/ATOM/pull/4177) | `ATOM_MEGA_MOE_QUANT=a4w4` (MegaMoE MXFP4 activations) | open, head `fa14f3bb0`, mergeable | P and D, c256-c2048 |
-| ATOM [#4178](https://github.com/ROCm/ATOM/pull/4178) | D-side EPLB learned on decode load (`ATOM_EPLB_DECODE_*`) | open, head `ea2a4eba6`, mergeable | D, c1280 and c2048 |
-| aiter [#9116](https://github.com/ROCm/aiter/pull/9116) | MegaMoE EP optimizations; carries [#9148](https://github.com/ROCm/aiter/pull/9148) (fused routes with EPLB redundant experts, merged into #9116's branch on 12-04) and the `shared_in` fix `dcab294d4` | open, head `ee56cbd9a`, **conflicting with aiter main** | P and D MegaMoE, c2-c2048 |
+| ATOM [#4177](https://github.com/ROCm/ATOM/pull/4177) | `ATOM_MEGA_MOE_QUANT=a4w4` (MegaMoE MXFP4 activations) | open; measured head `d6e93984c` = current head | P and D, c256-c2048 |
+| ATOM [#4178](https://github.com/ROCm/ATOM/pull/4178) | D-side EPLB learned on decode load (`ATOM_EPLB_DECODE_*`) | open; measured head `d520e6e9a` = current head | D, c1280 and c2048 |
+| Fix for ATOM [#4087](https://github.com/ROCm/ATOM/pull/4087) | see the warning below | fix in progress | DEP8 D (c64-c2048), single-node DEP |
+| aiter [#9116](https://github.com/ROCm/aiter/pull/9116) (with [#9148](https://github.com/ROCm/aiter/pull/9148)) | MegaMoE EP optimizations, fused routes with EPLB redundant experts, `shared_in` | merged; measured on aiter main `ab1d4e690` | P and D MegaMoE |
+| ATOM [#3877](https://github.com/ROCm/ATOM/pull/3877) | weight cache / EPLB placement | merged (`21fcad08a`) | in the measured tree |
 
-Then use an `rocm/atom-dev` nightly image built **after** the aiter #9116 merge
-(it then also contains #8975, #8985 and #8878, which the measured runs mounted
-as overlays). Never use an image older than `nightly_202612011644`: ATOM main
-does not import on the 11-24 image (aiter `spec_verify_pick` and
-`q_nope_prestored_supported` are compiled ops, not overlayable) [measured].
+**Warning: ATOM #4087 breaks D on current main.** #4087 (`b932633ee`, merged
+after `394e4e915`) adds a DP decode warm-up. With it, every V4.1 DSpark server
+with DP > 1 that is not a P/D producer (that is, every DEP8 D of this recipe,
+c64-c2048, and single-node DEP) fails at start-up warm-up with `ValueError: Tentative
+verification needs a prefix and sufficient window slack` [measured, main
+`73442a394`]. A fix is in progress. **Until it merges, run D on a main that
+does not contain #4087**: the measured tree (`394e4e915` + #3877 + #4177 +
+#4178 cherry-picked), mounted over `/app/ATOM` (§5.1). Use the same tree for P
+(P producers do not hit the error, but they were measured on it). After the
+fix merges, use main with #4177, #4178 and the fix, and re-validate one point
+(c1280 or c2048) before quoting numbers, because main then also carries the
+commits of §3.2.
+
+**Image.** As measured: `rocm/atom-dev:nightly_202612011644` with aiter main's
+`aiter/ops/flydsl` and `aiter/aot/flydsl` (at or after `ab1d4e690`) mounted
+over the image copy. Never use an image older than `nightly_202612011644`:
+ATOM main does not import on the 11-24 image (aiter `spec_verify_pick` and
+`q_nope_prestored_supported` are compiled ops, not overlayable) [measured]. A
+later nightly that already ships aiter ≥ `ab1d4e690` can drop the flydsl
+mounts; that also changes the non-FlyDSL aiter ops and was not measured.
 
 **What is not upstream and stays a manual step:** the patched Mooncake
 (`-800` fix v2, §3.4). Without it the recipe still runs, but a single RDMA path
 error can turn into minutes of `-800` load failures; §5.8 lists symptoms and
 what to do.
 
-**How close is "upstream main" to what was measured.** c64 and c2048 were
-measured on ATOM main (+#4177, #4178) [measured]; c256 is queued. All points used local aiter overlays
-on P (redundant-expert layout and tuning switches that are not in #9116) and
-the patched Mooncake. §3.3 lists every difference and its expected cost. In
-short: D is the same or newer than measured; P on upstream uses #9148's native
-redundant route, measured about 4% slower in prefill on DEP2 than our overlay
-[measured, single P server], so the P-bound points (c768-c2048) can lose a
-few % of TTFT / y [estimate]. Re-validate c2048 (and c1280) on the
-post-merge main before quoting numbers.
+**Low band.** c1-c32 and c512 were not re-run on the upstream stack; they keep
+their 12-03/04 numbers on older stacks (Mono branch or local trees with aiter
+overlays, labelled in §1 and §3.1). c64 was measured on ATOM main
+(`394e4e915` + #4177 + #4178, 12-01 image) with #9116 overlays.
 
 **Where to start:** §1 (pick the layout for the concurrency), §5 (commands),
 §5.6-5.8 (startup order, health checks, failures), §6 (accuracy gate).
@@ -56,21 +85,24 @@ prefill instances of 2 GPUs each and one decode instance of 8 GPUs.
 - x = 1000 / P90 ITL (tok/s/user).
 - y_SA = Σ(ISL+OSL) of successful profiling records / their wall-clock span / all GPUs of the point (P included). InferenceX formula.
 - P90 E2E = 1 / P90(request latency / OSL) (tok/s/user, higher is better; InferenceX `p90_e2e_norm_intvty`).
-- Every point: AgentX scenario, 3600 s, 10 warm-up requests per lane, seed 42, forced acceptance `--spec-decode-acceptance-length 3.51` on P and D, 0 request errors, 0 Store `-800`. 0 FlyDSL/aiter compiles inside the window, except c2048 (P0 37 / P1 24 compiles in the first 2 minutes on the 12-01 image).
+- Every point: AgentX scenario, 3600 s, 10 warm-up requests per lane, seed 42, forced acceptance `--spec-decode-acceptance-length 3.51` on P and D, 0 request errors, 0 Store `-800`. 0 FlyDSL/aiter compiles inside the window, except c256 (P 1) and c2048 (P0 21 / P1 9 / D 16, all in the first minutes of the window: first run of aiter main's FlyDSL kernels on a fresh cache).
 
 ## 1. Recommended configuration per concurrency
 
 | Conc | P instances (GPUs) | D (GPUs) | Total GPUs | Store (size, placement) | EPLB | MoE | Measured on |
 |---|---|---|---:|---|---|---|---|
-| c1 | 1x DEP2 (2) | TP8 Mono, `--max-num-seqs 1`, capture `[1]`, poll 4 | 10 | 256 GiB, 1 owner on the P node, master on the P node | off | P MegaMoE A8W4; D standard MoE | Mono branch `697a3bb` (12-03) |
-| c2, c4, c8, c16 | 1x DEP2 (2) | TP8 Mono, `--max-num-seqs 64`, Mono capture table, poll 16 | 10 | 256 GiB, 1 owner on the P node, master on the D node | off | P MegaMoE A8W4 (#9116); D standard | Mono `697a3bb` + P #9116 (12-04) |
-| c32 | 1x DEP2 (2) | TP8 Mono, `--max-num-seqs 64` | 10 | as c2 | off | P MegaMoE A8W4; D standard | Mono `697a3bb` (12-03) |
-| c64 | 1x DEP2 (2) | DEP8 Mono, MegaMoE, `--max-num-seqs 16`, capture 1-16 | 10 | as c2 | off | A8W4, #9116 on P and D | **ATOM main + #4177 + #4178**, 12-01 nightly (12-04); earlier Mono `697a3bb` (12-03) |
-| c256 | 1x DEP2 (2) | DEP8, 1 API server | 10 | 256 GiB = 4 x 64 GiB on the P node | P learn-once R=32; D off | A4W4 | pre-main tree (12-03) |
-| c512 | 2x DEP2 (4) | DEP8, 4 API servers | 12 | 1 TiB = 4 x 256 GiB on the P node | P learn-once R=32; D off | A4W4, P #9116 | pre-main tree (12-04) |
-| c768 | 2x DEP2 (4) | DEP8, 4 API servers, shared-expert fusion on D | 12 | 1 TiB = 4 x 256 GiB on the P node | P learn-once R=32; D off | A4W4, #9116 on P and D | pre-main tree + #3894/#3940 (12-04) |
-| c1280 | 3x DEP2 (6) | DEP8 with D-side EPLB, 4 API servers, shared-expert fusion on D | 14 | 2 TiB = 2 x 512 GiB on the P node + 2 x 512 GiB on the D node, master on D | P learn-once R=32; **D learn-once R=8** (arm 3000 forwards) | A4W4, P #9116, D #9148 | pre-main tree + #3894/#3940 + D-side EPLB (12-04) |
-| c2048 | 2x DEP4 (8) | DEP8 with D-side EPLB, 4 API servers | 16 | 2 TiB split 1:1 as c1280 | P learn-once R=64; **D learn-once R=8** (arm 8000 forwards) | A4W4, P #8985, D #9148 | **ATOM main + #4177 + #4178**, 12-01 nightly (12-04) |
+| c1 | 1x DEP2 (2) | TP8 Mono, `--max-num-seqs 1`, capture `[1]`, poll 4 | 10 | 256 GiB, 1 owner on the P node, master on the P node | off | P MegaMoE A8W4; D standard MoE | Mono branch `697a3bb`, 11-24 image + overlays (12-03) |
+| c2, c4, c8, c16 | 1x DEP2 (2) | TP8 Mono, `--max-num-seqs 64`, Mono capture table, poll 16 | 10 | 256 GiB, 1 owner on the P node, master on the D node | off | P MegaMoE A8W4 (#9116); D standard | Mono `697a3bb` + P #9116 overlay, 11-24 image (12-04) |
+| c32 | 1x DEP2 (2) | TP8 Mono, `--max-num-seqs 64` | 10 | as c2 | off | P MegaMoE A8W4; D standard | Mono `697a3bb`, 11-24 image + overlays (12-03) |
+| c64 | 1x DEP2 (2) | DEP8 Mono, MegaMoE, `--max-num-seqs 16`, capture 1-16 | 10 | as c2 | off | A8W4, #9116 on P and D | ATOM main `394e4e915` + #4177 + #4178, 12-01 image, #9116 overlays + local P tune switch (12-04) |
+| c256 | 1x DEP2 (2) | DEP8, 1 API server | 10 | 256 GiB = 4 x 64 GiB on the P node | P learn-once R=32 (aiter-native 416-expert layout); D off | A4W4 | **upstream stack** (12-05) |
+| c512 | 2x DEP2 (4) | DEP8, 4 API servers | 12 | 1 TiB = 4 x 256 GiB on the P node | P learn-once R=32; D off | A4W4, P #9116 | local tree + aiter overlays, 11-24 image (12-04) |
+| c768 | 2x DEP2 (4) | DEP8, 4 API servers | 12 | 1 TiB = 4 x 256 GiB on the P node | P learn-once R=32; D off | A4W4 | **upstream stack** (12-05) |
+| c1280 | 3x DEP2 (6) | DEP8 with D-side EPLB (#4178 decode stats), 4 API servers | 14 | 2 TiB = 2 x 512 GiB on the P node + 2 x 512 GiB on the D node, master on D | P learn-once R=32; **D learn-once R=8** (arm 3000 forwards) | A4W4 | **upstream stack** (12-05) |
+| c2048 | 2x DEP4 (8) | DEP8 with D-side EPLB, 4 API servers | 16 | 2 TiB split 1:1 as c1280 | P learn-once R=64 (aiter-native redundant layout); **D learn-once R=8** (arm 8000 forwards) | A4W4 | **upstream stack** (12-05) |
+
+"Upstream stack" = §0 table (ATOM `394e4e915` + #3877 + #4177 + #4178, aiter
+main `ab1d4e690` FlyDSL, 12-01 image, Mooncake v2).
 
 Common to every point: DSpark 5, FP8 KV, FP4 index, block 16,
 `--gpu-memory-utilization 0.9` (TP8 Mono D: 0.65), P
@@ -85,31 +117,32 @@ Router policy (every point): atomesh `--prefill-policy cache_aware
 --decode-policy cache_aware --cache-threshold 1.0 --balance-abs-threshold 0
 --balance-rel-threshold 1.0`, one `--prefill` per P instance (§5.5).
 
-Shared-expert fusion (`shared_in`, ATOM #3894/#3940 + aiter #8878): on main it
-turns itself on for every MegaMoE layer whose aiter accepts it, on P and on D;
-there is no switch. The measured c768/c1280 points used a local switch to keep
-it on D's small-input route only and off on P (§3.3, item S1).
+Shared-expert fusion (`shared_in`, ATOM #3894/#3940 + aiter #8878/#9116): on
+main it turns itself on for every MegaMoE layer whose aiter accepts it, on P
+and on D; there is no switch. The c256-c2048 upstream runs used exactly this
+default. P redundant experts use aiter's native fused layouts
+(`V41_FLASH_FUSED_REDUNDANT`: EP2 R=32 → 416 physical experts, EP4 R=64 → 448);
+D-side EPLB uses the EP8 R=8 layout (392).
 
 ## 2. Results (MI355X, 3600 s, measured)
 
 y_SA and P90 E2E use the same script as the old recipe. c2-c16 baselines are
 the 11-26 stack (12 GPUs), so their x change includes the stack change.
 
-| Conc | Layout (GPUs) | x (vs old) | y_SA tok/s/GPU (vs old) | P90 E2E (vs old) | TTFT mean ms (vs old) | TTFT P50 / P90 / P99 (ms) | Requests | D rows/rank, step (ms) |
+| Conc | Layout (GPUs), stack | x (vs old) | y_SA tok/s/GPU (vs old) | P90 E2E (vs old) | TTFT mean ms (vs old) | TTFT P50 / P90 / P99 (ms) | Requests | D rows/rank, step (ms) |
 |---|---|---|---|---|---|---|---:|---|
-| c1 | 1xDEP2 + TP8 Mono (10) | 1309.8 (+0.8%) | 3,402 (+20.0%) | 328.1 (−7.3%) | 315 (+2.9%) | 251 / 471 / 2,064 | 507 | 1.00, 2.58 |
+| c1 | 1xDEP2 + TP8 Mono (10), Mono branch | 1309.8 (+0.8%) | 3,402 (+20.0%) | 328.1 (−7.3%) | 315 (+2.9%) | 251 / 471 / 2,064 | 507 | 1.00, 2.58 |
 | c2 | same, P #9116 | 1162.6 (+10.8%) | 3,599 (+14.0%) | 354.1 (−2.4%) | 521 (+100%, one ~70 s stall) | 239 / 474 / 1,221 | 551 | 1.02, 2.76 |
 | c4 | same | 1109.3 (+6.3%) | 4,642 (+20.9%) | 376.8 (+0.2%) | 230 (+0.9%) | 181 / 414 / 845 | 888 | 1.06, 2.73 |
 | c8 | same | 934.2 (+0.7%) | 7,495 (+21.1%) | 434.1 (−7.1%) | 312 (+59%, few stalled requests) | 163 / 402 / 887 | 1,537 | 1.23, 2.97 |
 | c16 | same | 810.6 (+7.5%) | 12,763 (+18.7%) | 358.8 (−5.1%) | 340 (+72%, few stalled requests) | 174 / 402 / 1,155 | 2,843 | 1.39, 3.23 |
-| c32 | 1xDEP2 + TP8 Mono (10) | 593.1 (−1.6%) | 27,519 (+21.3%) | 250.0 (−1.0%) | 360 (−19%) | 211 / 546 / 1,504 | 5,243 | 2.15, 4.30 |
-| c64 | 1xDEP2 + DEP8 Mono (10) | 446.8 (+3.7%) | 53,269 (+21.9%) | 238.2 (+6.9%) | 312 (−57%) | 195 / 477 / 1,331 | 12,495 | 1.22, 6.77 |
-| **c64 main stack** | same layout, ATOM main + #4177 + #4178, 12-01 image (10) | **493.5** (+14.5%) | **53,777** (+23.0%) | 286.4 (+28.5%) | **278** (−62%) | 146 / 352 / 1,209 | 12,561 | 1.18, 6.18 |
-| c256 | 1xDEP2 + DEP8 (10) | 266.0 (+0.1%) | 182,400 (+19.3%) | 123.4 (**−21.3%**) | 496 (**+58%**) | 351 / 845 / 2,875 | 43,517 | 5.49, 12.69 |
-| c512 | 2xDEP2 + DEP8 (12) | 227.3 (+1.2%) | 283,900 (+0.4%) | 122.9 (+10.8%) | 447 (−20%) | 332 / 711 / 2,541 | 83,930 | 12.73, 14.94 |
-| c768 | 2xDEP2 + DEP8, D shared_in (12) | **199.2** (+2.6%) | **416,300** (+5.5%) | 89.9 (old: not computed) | **764** (−66%) | 506 / 1,157 / 7,053 | 123,971 | 20.5, 16.5 |
-| c1280 | 3xDEP2 + DEP8 D-EPLB, D shared_in (14) | **144.3** (+6.9%) | **551,000** (+5.1%) | 69.2 (+65.6%) | **926** (−50%) | 631 / 1,400 / 7,021 | 193,890 | 42.9, 22.3 |
-| c2048 | 2xDEP4 + DEP8 D-EPLB (16), main stack | **95.3** (+13.9%) | **674,200** (+4.6%) | 40.0 (+6.1%) | 1,747 (−0.3%) | 1,240 / 2,736 / 12,340 | 279,319 | 88.8, 33.3 |
+| c32 | 1xDEP2 + TP8 Mono (10), Mono branch | 593.1 (−1.6%) | 27,519 (+21.3%) | 250.0 (−1.0%) | 360 (−19%) | 211 / 546 / 1,504 | 5,243 | 2.15, 4.30 |
+| c64 | 1xDEP2 + DEP8 Mono (10), ATOM main + overlays | **493.5** (+14.5%) | **53,777** (+23.0%) | 286.4 (+28.5%) | **278** (−62%) | 146 / 352 / 1,209 | 12,561 | 1.18, 6.18 |
+| c256 | 1xDEP2 + DEP8 (10), **upstream** | **305.7** (+15.0%) | **186,648** (+22.1%) | 144.2 (−8.0%) | 414 (+32%) | 290 / 703 / 2,510 | 44,230 | 4.74, 10.7 |
+| c512 | 2xDEP2 + DEP8 (12), local tree | 227.3 (+1.2%) | 283,900 (+0.4%) | 122.9 (+10.8%) | 447 (−20%) | 332 / 711 / 2,541 | 83,930 | 12.73, 14.94 |
+| c768 | 2xDEP2 + DEP8 (12), **upstream** | **214.1** (+10.2%) | **422,032** (+7.0%) | 92.0 (old: not computed) | **774** (−66%) | 501 / 1,191 / 7,407 | 125,115 | 19.3, 15.3 |
+| c1280 | 3xDEP2 + DEP8 D-EPLB (14), **upstream** | **154.3** (+14.3%) | **561,769** (+7.2%) | 72.1 (+72.5%) | **925** (−50%) | 618 / 1,384 / 7,773 | 196,456 | 40.3, 20.7 |
+| c2048 | 2xDEP4 + DEP8 D-EPLB (16), **upstream** | **101.3** (+21.0%) | **686,871** (+6.6%) | 40.2 (+6.6%) | 1,819 (+3.8%) | 1,274 / 2,911 / 13,208 | 283,742 | 84.4, 31.1 |
 
 Old-recipe values used: c1 1300.0 / 2,835 / 353.8 / 306; c2 1049.4 / 3,156 /
 362.7 / 261; c4 1043.8 / 3,839 / 376.1 / 228; c8 927.6 / 6,189 / 467.1 / 196;
@@ -118,79 +151,78 @@ c16 753.8 / 10,754 / 378.0 / 198; c32 602.7 / 22,691 / 252.6 / 445; c64 431.0 /
 111.0 / 559; c768 194.2 / 394,524 / – / 2,251; c1280 135.0 / 524,189 / 41.8 /
 1,855; c2048 83.7 / 644,264 / 37.7 / 1,753.
 
-Same-day A/Bs behind the c768 / c1280 / c2048 rows [measured]:
+The upstream stack against the earlier runs of the same layouts [measured]
+(same pair of nodes, same client; "local" = local ATOM tree with local aiter
+overlays):
 
-| Point | Arm | x | y_SA | TTFT mean (ms) | D step (ms) |
-|---|---|---|---|---|---|
-| c768 | P 2xDEP2 + D DEP8, no shared_in (12-02, "clean-mc800") | 190.7 | 411.7K | 890 | 17.4 |
-| c768 | same + D-side EPLB R=8 (12-04 am) | 186.1 | 410.9K | 771 | 17.9 |
-| c768 | **D shared_in on the small route, no D EPLB (recipe)** | **199.2** | **416.3K** | 764 | 16.5 |
-| c1280 | P 3xDEP2 + D DEP8, no D EPLB (12-03/04) | 134.5 | 540.5K | 924 | 24.4 |
-| c1280 | + D-side EPLB R=8 (12-04 am) | 137.0 | 541.7K | 946 | 24.1 |
-| c1280 | **+ D-side EPLB + D shared_in small (recipe)** | **144.3** | **551.0K** | 926 | 22.3 |
-| c2048 | D-side EPLB on the local tree (12-04 am) | 93.7 | 667.9K | 1,792 | 34.8 |
-| c2048 | **same layout on ATOM main + #4177 + #4178, 12-01 image (recipe)** | **95.3** | **674.2K** | 1,747 | 33.3 |
+| Point | Arm | x | y_SA | TTFT mean (ms) | D step (ms) | P busy (vs 46K tok/s/instance) |
+|---|---|---|---|---|---|---|
+| c256 | local tree, R16 P overlay (12-03) | 266.0 | 182.4K | 496 | 12.7 | 0.60 |
+| c256 | **upstream** | **305.7** | **186.6K** | 414 | 10.7 | 0.61 |
+| c768 | local tree, no shared_in (12-02) | 190.7 | 411.7K | 890 | 17.4 | 0.85 |
+| c768 | local tree, D shared_in on the small route only (12-04) | 199.2 | 416.3K | 764 | 16.5 | 0.86 |
+| c768 | **upstream** | **214.1** | **422.0K** | 774 | 15.3 | 0.87 |
+| c1280 | local tree + D-side EPLB, no shared_in (12-04) | 137.0 | 541.7K | 946 | 24.1 | 0.88-0.90 |
+| c1280 | local tree + D-side EPLB + D shared_in small (12-04) | 144.3 | 551.0K | 926 | 22.3 | 0.90-0.91 |
+| c1280 | **upstream** | **154.3** | **561.8K** | 925 | 20.7 | 0.91-0.93 |
+| c2048 | local tree + D-side EPLB (12-04) | 93.7 | 667.9K | 1,792 | 34.8 | – |
+| c2048 | ATOM main + #4177 + #4178 with local aiter overlays (12-04) | 95.3 | 674.2K | 1,747 | 33.3 | 0.98-0.99 |
+| c2048 | **upstream** | **101.3** | **686.9K** | 1,819 | 31.1 | 1.00-1.01 |
+
+What the upstream stack changed: the D step is 7% shorter at c768, c1280 and
+c2048 and 16% at c256, with 5-14% fewer rows per rank [measured]; this raises x
+and y at every point. The likely source is aiter main's MegaMoE (in a
+single-node D test its a8w4 decode was about 10% faster than the older overlay
+[measured]; attribution of the end-to-end gain [estimate]). P on aiter's native redundant layouts instead of the
+local overlay: TTFT equal at c1280 (925 vs 926 ms), +1% at c768, −17% at c256,
++4% at c2048 where P is now fully busy (1.00-1.01).
 
 Public B300 Dynamo reference (same y formula): c768 214.1 / 420.2K, c1280
-175.4 / 576.6K, c2048 120.5 / 738.1K. Here: c768 93% of B300 x / 99% of y,
-c1280 82% / 96%, c2048 79% / 91%.
+175.4 / 576.6K, c2048 120.5 / 738.1K. Here: c768 100% of B300 x / 100% of y,
+c1280 88% / 97%, c2048 84% / 93%.
 
 **Trade-offs to know before submitting.**
 
-- c1-c64: shrinking P from DEP4 to one DEP2 buys about +20% y per GPU at the same x. c256 also gains +19% y with x flat, but **TTFT mean +58% and P90 E2E −21%** (P ρ 0.45 instead of about 0.25). If SA's comparison weights E2E interactivity, the old c256 (P 2x DEP2, 12 GPUs) is the E2E-better point; both are on the ladder.
-- c512 keeps the old shape; the gain is TTFT (−20%) and P90 E2E (+11%) from P #9116 and the absence of Store `-800`.
-- c768/c1280: shared-expert fusion on D shortened the D step by 7-8% at equal rows (x +4.5% / +5.3%). The D-side EPLB is worth it at c1280 (D 43 rows/rank) and not at c768 (22 rows/rank, x −2.4%).
-- c2048: the D-side EPLB is the main gain (x +12% over the old recipe on the local tree); on main + #4177 + #4178 it measured 95.3 / 674.2K.
-- P is close to saturation from c1280 on (P busy fraction 0.90 at c1280, 0.98-0.99 at c2048, against a 46K tok/s/instance capacity estimate); anything that slows P (§3.3, item P1) shows up in TTFT and y there first.
+- c1-c64: shrinking P from DEP4 to one DEP2 buys about +20% y per GPU at the same x.
+- c256 (one DEP2 P, 10 GPUs): +15% x and +22% y over the old c256, but TTFT mean +32% and P90 E2E −8% (P busy 0.61 instead of about 0.33 with the old P 2x DEP2). If SA's comparison weights E2E interactivity, the old c256 (P 2x DEP2, 12 GPUs) is the E2E-better point; both are on the ladder.
+- c512 keeps the old shape and was not re-run on the upstream stack; its gain is TTFT (−20%) and P90 E2E (+11%) from P #9116 and the absence of Store `-800`. Since c256 and c768 gained 7-15% x on the upstream stack, c512 is expected to gain too [estimate, not run].
+- c768: D without EPLB. The D-side EPLB at 20-22 rows/rank cost x (186.1 with it vs 190.7 without, older stack).
+- c1280/c2048: the D-side EPLB is part of the gain (c1280: +1.9% x on the older stack before shared_in; c2048: x +12% over the old recipe on the local tree).
+- P is the limit from c1280 on (busy 0.91-0.93 at c1280, 1.00-1.01 at c2048); anything that slows P shows up in TTFT and y there first.
 
-## 3. Software: versions, gates and differences from what was measured
+## 3. Software: versions and differences
 
 ### 3.1 Versions
 
 | Component | Upstream target | Measured |
 |---|---|---|
-| Image | `rocm/atom-dev` nightly built after the aiter #9116 merge (not older than `nightly_202612011644`) | c1-c1280: `rocm/atom-dev:agentx-v41-mega-p2-t1-20261124@sha256:dfab9398…` (aiter `7ecd46b07`, flydsl 0.5.3); c2048 and the c64 re-run: `rocm/atom-dev:nightly_202612011644` (image id `5d435452f283`, aiter `3a124681d`, triton 3.9) |
-| ATOM | main after #4177 and #4178 merge | c1-c64: Mono branch `697a3bb` (#4032, merged 12-04 at a later head); c256-c1280: a pre-main tree (de7d8ec1c + #3952 + #3741 commits + a local copy of the #4177 switch + local L3 capture switch + #4064 first commit), with the #4178 logic on D (c1280) and #3894/#3940 (c768, c1280); c2048: main `394e4e915` + #4177 `bca9b0501` + #4178 `87d5e466a` (merged locally as `152ed0772`) |
-| aiter MegaMoE | aiter main after #9116 (with #9148) | file overlays of `ops/flydsl/kernels/mega_moe/` + `communication_ops_utils.py`: P #9116 `3815e37e5` (c2-c16), #8806 (c1, c32), #9116 `1a354e242` + local tuning/redundancy patches (c64-c1280 P), `best8985` (#8985 `f45e1fb3b` + local R16 EP4 + T8985 switch, c2048 P); D aiter main `4122ef51` (c256, c512), #9116 `1a354e242` (c64, c768), #9148 `8567e84a7` on #9116 `f86bef0ba` (c1280, c2048) |
-| aiter GEMM / mhc | image's aiter | local snapshot of 5 files (`dsv41_a8w8_…_tuned_gemm.csv`, `dsv41_bf16_tuned_gemm.csv`, `bmm_a8w8_mxscale_gfx950.py`, `gemm_op_a8w8.py`, `mhc.py`) on every point; 4 of the 5 differ from both `3a124681d` and today's aiter main [source]; TP8 Mono D used the 11-26 file set |
-| Mooncake | patched build (§3.4) mounted over the image's `.so` | v2 (flush re-kick) at c768, c1280, c2048, c64 re-run; v1 at c1-c512 |
-| Router | atomesh (ATOM repo) | frozen 11-18 build (c1-c64), late-November main build (c256-c2048) |
+| Image | `rocm/atom-dev:nightly_202612011644` + aiter main FlyDSL mount (§0); later nightlies not measured | c256-c2048 and c64: `rocm/atom-dev:nightly_202612011644` (image id `5d435452f283`, aiter `3a124681d`, triton 3.9). c1-c32, c512: `rocm/atom-dev:agentx-v41-mega-p2-t1-20261124@sha256:dfab9398…` (aiter `7ecd46b07`, flydsl 0.5.3) |
+| ATOM | until the #4087 fix: `394e4e915` + #3877 + #4177 + #4178 (as measured); after: main with #4177, #4178 and the fix | c256-c2048: `394e4e915` + #3877 `21fcad08a` + #4177 `d6e93984c` + #4178 `d520e6e9a` (cherry-picked, no other change). c64: `394e4e915` + #4177 `bca9b0501` + #4178 `87d5e466a` (earlier heads). c1-c32: Mono branch `697a3bb` (#4032, merged 12-04 at a later head). c512: local tree (`de7d8ec1c` + local switches) |
+| aiter MegaMoE (FlyDSL) | aiter main ≥ `ab1d4e690` | c256-c2048: aiter main `ab1d4e690` `aiter/ops/flydsl` + `aiter/aot/flydsl`. c64: #9116 `1a354e242` overlays + local P tune switch. c2-c16: P #9116 `3815e37e5`; c1, c32: #8806; c512: P #9116 `1a354e242` + local redundancy/tuning patches, D aiter main `4122ef51` |
+| aiter GEMM / mhc | image's aiter | c256-c2048: the image's (no snapshot). c1-c64, c512: a local 5-file snapshot (tuned GEMM CSVs, `bmm_a8w8_mxscale_gfx950.py`, `gemm_op_a8w8.py`, `mhc.py`) |
+| Mooncake | patched build (§3.4) mounted over the image's `.so` | v2 (flush re-kick) at c64-c2048 except c512; v1 at c1-c32 and c512 |
+| Router | atomesh (ATOM repo) | late-November main build (c256-c2048, c512); frozen 11-18 build (c1-c32) |
 
-ATOM #4177 and #4178 heads moved after the measurement, without changing the
-measured path [source]: #4177 `fa14f3bb0` only adds a warning when Ulysses SP
-ignores the variable; #4178 `ea2a4eba6` adds the gather-path refusal (§5.4)
-and was rebased on main `f09a56583`.
+### 3.2 Main commits after the measured base
 
-### 3.2 Main commits after the measured base (not in any point)
+Main moved from `394e4e915` to `73442a394` (12-04 22:59 BJ). The measured
+tree already carries #3877. The other commits that touch the measured path
+were **not measured with this recipe**:
 
-Main moved from `394e4e915` to `2ad698db4` (12-04 13:54 UTC). Among the new
-commits, these touch the measured path and were **not measured with this
-recipe**: #4119 (Mooncake block runs as one RDMA descriptor, default, no flag),
-#4114 (D receive writes only owned pages, default), #4205 (DSpark draft window
-rows), #4001 (Mono TP8 kernels), #3902 (Store state tier), #3877, #4140.
-#4114 + #4119 were measured together as open PRs on the old stack: c64 TTFT
-mean −16% with x/y flat; c2048 equal for the first 41 minutes, then three
-unexplained P-wide stalls (whole run y −2.1%, TTFT +47%; stalls coincided with
-Store evictions and with `-800` retires, not isolated). [measured, old stack]
-#2616 (shared expert kept unfused on MegaMoE's MoRI dispatch) applies to the
-gfx1250 `ATOM_MORI_V2` path, not to gfx950 MegaMoEV2 [source].
+- #4087 (DP decode warm-up): **breaks D start-up**, see §0.
+- #4119 (Mooncake block runs as one RDMA descriptor, default, no flag) and #4114 (D receive writes only owned pages, default). Measured together as open PRs on an older stack: c64 TTFT mean −16% with x/y flat; c2048 equal for the first 41 minutes, then three unexplained P-wide stalls (whole run y −2.1%, TTFT +47%; the stalls coincided with Store evictions and `-800` retires, not isolated) [measured, old stack].
+- #4205 (DSpark draft window rows), #4001 and #4221 (Mono TP8 kernels and step begin), #3902 (Store state tier), #4140 (PP producer).
+- #2616 (shared expert kept unfused on MegaMoE's MoRI dispatch) applies to the gfx1250 `ATOM_MORI_V2` path, not to gfx950 MegaMoEV2 [source]; with #4178 it passed a P DEP2 R=32 start-up and GSM8K check [measured].
 
-### 3.3 Differences between the measured runs and the upstream recipe
+### 3.3 Differences between the measured runs and an upstream deployment
 
-| # | Item | Measured | Upstream after the merges | Expected effect |
+| # | Item | Measured | Upstream | Effect |
 |---|---|---|---|---|
-| S1 | Shared-expert fusion routes | c768/c1280: local `ATOM_MEGA_SHARED_IN_ROUTES` = `small` on D, `none` on P. c2048 main stack: D on (all routes), P off (its overlay aiter has no `SharedExpertInput`) | on for every MegaMoE call on P and D, no switch | D at c768/c1280 runs 20-43 rows/rank, i.e. the small-input route, where "all" and "small" are the same [estimate]. P: on #9116 ≥ `dcab294d4` the in-kernel shared expert at EP2 A4W4 16K/8K is −1.2% / −1.8% vs a separate dense pass (kernel replay; it was +10% on earlier heads) [measured, kernel]. So c768/c1280 with "all" are expected within about ±1% of the measured rows; **not run** [estimate]. c2048 with "all" was run (95.3) except that P had no shared_in. |
-| P1 | P redundant-expert layout | local overlay (`AITER_MEGA_EP2_REDUNDANT=1`, R16 tables; EP4: `best8985` + `AITER_MEGA_EP4_A4W4_T8985=1`) | #9148 native fused route: `V41_FLASH_FUSED_REDUNDANT` lists EP2 R=32 and EP4 R=64 [source] | EP2: native P prefill TTFT p50 +4.3% vs the overlay (2.66 vs 2.55 s, one P server, #9148 `8567e84a7`) [measured]. EP4 R=64 native: not measured. On the P-bound points (c1280, c2048) TTFT and y can drop by a few % [estimate]. |
-| P2 | `AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1` | P c64-c1280 (local tune patch `tune.diff`) | not in #9116 or main; the variable is ignored | Part of P1's gap on c256-c1280; c64 negligible (P ρ 0.12) [estimate]. Needs a re-scan on #9116 before it can go upstream. |
-| P3 | `AITER_MEGA_EP4_A4W4_T8985=1` | c2048 P | not upstream; ignored | −2 ms per 20 layers in the kernel replay (73.1 vs 75.0 ms) [measured, kernel]; under 1% of the P step [estimate]. |
-| D1 | D MoE aiter | #9116 `1a354e242` (c768), #9148 `8567e84a7` (c1280, c2048) | merged #9116 head with #9148 `6a762e0a3` | Newer. With D EPLB R=8 the in-kernel shared expert at 630 rows/rank dropped from 338.5 to 312.3 µs/layer [measured, kernel] → c2048 D can only gain [estimate]. |
-| D2 | L3 `ATOM_MEGA_CAPTURE_LARGE=1` (local, D c256-c1280) | — | not needed: on main the large-input route is captured in the CUDA graph | Verified on main: at 576 rows/rank all 30,920 `megamoe_large*` launches are under `hipGraphLaunch`, 0 eager [measured, trace]. c768/c1280 D stay below the large route anyway. |
-| G1 | UUID GPU selection patch (`numa_utils.py`, `mooncake_connector.py`) and `ATOM_GPU_UUID_ORDER` | mounted on c2-c1280 | not needed: main resolves the PCI bus from `ROCR_VISIBLE_DEVICES=GPU-<uuid>` | Verified on main at c2048: P1 on physical GPUs 4-7 bound NUMA node 1 and chose rdma4-7 [measured]. |
-| G2 | Diagnostics: `--torch-profiler-dir`, `ATOM_EPLB_PLACEMENT_DUMP` | on D | dropped (the profiler was never triggered; the dump does not exist on main) | none |
-| G3 | Env main does not read: `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS`, `ATOM_DSV41_MOE_FP8_ACTIVATIONS`, `ATOM_GPU_UUID_ORDER`, `ATOM_MEGA_CAPTURE_LARGE`, `ATOM_MEGA_SHARED_IN_ROUTES`, `ATOM_EPLB_PLACEMENT_DUMP` | set | dropped from the commands | none [source: no reader on main] |
-| G4 | aiter GEMM/mhc snapshot | mounted on every point | image's aiter main versions | not measured |
-| M1 | Mooncake `-800` fix v2 | mounted | not upstream (§3.4) | none while the fabric is clean; otherwise see §5.8 |
-| A1 | ATOM tree | Mono branch (c1-c32), local trees (c256-c1280) | main | c64 and c2048: measured on main. c64 on main was better than on the Mono branch (x 493.5 vs 446.8, y +1.0%, TTFT 278 vs 312 ms, D step 6.18 vs 6.77 ms) [measured]. Others: not re-run on main; c256 queued |
+| U1 | ATOM #4087 | not in the measured tree (`394e4e915` base) | on main since 12-04; D (and any non-producer DSpark DEP server) fails at start-up warm-up until the fix merges | Use the measured tree until then (§0). After the fix, main also brings the §3.2 commits: re-validate before quoting numbers |
+| M1 | Mooncake `-800` fix v2 | mounted in every P, D, Store master and owner (`MC_RDMA_RETIRE_ON_FLUSH=1 MC_RDMA_QP_ERR_WATCHDOG_MS=1000 MC_RDMA_FLUSH_REKICK_MS=1000`) | not upstream (§3.4) | none while the fabric is clean (the four upstream runs: 0 re-kicks, 0 `-800`); otherwise see §3.4 and §5.8 |
+
+The measured commands also set a few variables that the measured ATOM tree
+does not read; they are dropped from §5 (§5.2). Nothing else differs.
 
 ### 3.4 Not upstream: patched Mooncake (`-800` fix)
 
@@ -212,7 +244,9 @@ gfx1250 `ATOM_MORI_V2` path, not to gfx950 MegaMoEV2 [source].
   `MC_RDMA_FLUSH_REKICK_MS=1000`): a retired endpoint with outstanding WRs is
   moved to ERR again every second, which makes ionic flush them. On the c2048
   main-stack run it fired once (20:22 BJ: 202 outstanding WRs, cleared after
-  one kick in 1.7 s, 0 `-800`, TTFT mean of that minute 1.50 s). [measured]
+  one kick in 1.7 s, 0 `-800`, TTFT mean of that minute 1.50 s). On the four
+  12-05 upstream-stack runs it was mounted and never needed (clean retires
+  only, no re-kick, 0 `-800`). [measured]
 - Build: Mooncake `206d6340` (the images' version) + the v2 diff, production
   cmake options, built in a CPU-only container from the 11-24 image; unit
   tests flush-rekick 5/5, endpoint state 10/10, posted FIFO 9/9. The 11-24 and
@@ -226,18 +260,17 @@ gfx1250 `ATOM_MORI_V2` path, not to gfx950 MegaMoEV2 [source].
 
 ### 3.5 Which point needs what
 
-`✓` = needed as measured; `–` = not used. Columns are upstream items unless marked local.
+`✓` = needed as measured; `–` = not used.
 
-| Conc | #4177 a4w4 | #4178 D EPLB | aiter #9116 | aiter #9148 | Mono (main) | Mooncake v2 (local) |
+| Conc | #4177 a4w4 | #4178 D EPLB | aiter main ≥ `ab1d4e690` FlyDSL (#9116, #9148) | Mono (main, #4032) | Tree without #4087 (until fixed) | Mooncake v2 (local) |
 |---|---|---|---|---|---|---|
-| c1 | – | – | – (A8W4 from aiter main) | – | ✓ P and D | ✓ |
-| c2-c16 | – | – | ✓ P | – | ✓ | ✓ |
-| c32 | – | – | – | – | ✓ | ✓ |
-| c64 | – | – | ✓ P and D | – | ✓ (D DEP8 Mono) | ✓ |
-| c256, c512 | ✓ P and D | – | ✓ P (c512); D any | ✓ P (native R=32) | – | ✓ |
-| c768 | ✓ | – | ✓ P and D | ✓ P | – | ✓ |
-| c1280 | ✓ | ✓ D | ✓ | ✓ P and D | – | ✓ |
-| c2048 | ✓ | ✓ D | ✓ | ✓ P (R=64) and D | – | ✓ |
+| c1 | – | – | – (measured with #8806 A8W4 overlay) | ✓ P and D | – (TP8 D has DP 1) | ✓ |
+| c2-c16 | – | – | ✓ P (measured with #9116 overlay) | ✓ | – (TP8 D has DP 1) | ✓ |
+| c32 | – | – | – (measured with #8806 overlay) | ✓ | – (TP8 D has DP 1) | ✓ |
+| c64 | – | – | ✓ P and D (measured with #9116 overlay) | ✓ (D DEP8 Mono) | ✓ | ✓ |
+| c256, c512, c768 | ✓ P and D | – | ✓ P (native R=32) and D | – | ✓ | ✓ |
+| c1280 | ✓ | ✓ D | ✓ P (R=32) and D (R=8) | – | ✓ | ✓ |
+| c2048 | ✓ | ✓ D | ✓ P (native R=64) and D (R=8) | – | ✓ | ✓ |
 
 ## 4. InferenceX KV-offload rule
 
@@ -265,25 +298,29 @@ evicting after about 60 minutes with 96.8% prompt-cache hits.
 ### 5.1 Assets and variables
 
 ```bash
-IMAGE=<rocm/atom-dev nightly built after the aiter #9116 merge, with ATOM main after #4177/#4178>
+IMAGE=rocm/atom-dev:nightly_202612011644   # as measured; see §0 before using a later nightly
 MODEL=/models/deepseek-ai/DeepSeek-V4.1-Flash-1017
 MODEL_VIEW=<checkpoint config/tokenizer dir; weights link into /model-weights>   MODEL_WEIGHTS=<safetensors dir>
 CACHE=<persistent per-image cache dir: aiter-jit (seeded from the image), atom, mori>
 P_HOST=<P node IP>  D_HOST=<D node IP>
 MC_BUILD=<dir with the patched engine/_store .so (§3.4)>
-# Only if the image predates a merge: mount the merged source over the image copy.
-SRC_MNT=()
-# SRC_MNT+=(-v <ATOM main checkout>:/app/ATOM)
-# SRC_MNT+=(-v <aiter main>/aiter/ops/flydsl/kernels/mega_moe:/app/aiter-test/aiter/ops/flydsl/kernels/mega_moe:ro
-#           -v <aiter main>/aiter/ops/flydsl/kernels/communication_ops_utils.py:/app/aiter-test/aiter/ops/flydsl/kernels/communication_ops_utils.py:ro)
+# ATOM: until the #4087 fix merges, ATOM main 394e4e915 + #3877 (21fcad08a) + #4177 + #4178 cherry-picked
+#       (the measured tree); afterwards main with #4177, #4178 and the fix (§0).
+ATOM_SRC=<ATOM checkout>
+AITER_SRC=<aiter main checkout at or after ab1d4e690>
+SRC_MNT=(-v $ATOM_SRC:/app/ATOM
+  -v $AITER_SRC/aiter/ops/flydsl:/app/aiter-test/aiter/ops/flydsl:ro
+  -v $AITER_SRC/aiter/aot/flydsl:/app/aiter-test/aiter/aot/flydsl:ro)
 # Physical GPU UUIDs of a node, in PCI order (run on that node); select GPUs by UUID, never by HIP index.
 GPU_UUIDS=$(python3 -c "import subprocess,re; o=subprocess.check_output(['rocm-smi','--showuniqueid']).decode(); u={int(m.group(1)):'GPU-%016x'%int(m.group(2),16) for m in re.finditer(r'GPU\[(\d+)\]\s*:\s*Unique ID: 0x([0-9a-f]+)',o)}; print(','.join(u[i] for i in sorted(u)))")
 uuids() { echo $GPU_UUIDS | cut -d, -f$1; }   # uuids 1-2 = physical GPUs 0-1
 ```
 
-The aiter overlay mounts are how every measured point received aiter changes
-(FlyDSL kernels are Python + JIT); the measured c2048 ran the 12-01 image with
-such mounts. Keep one `CACHE` per image: a JIT cache from another aiter build
+These are exactly the mounts of the measured c256-c2048 runs (FlyDSL kernels
+are Python + JIT, so aiter main's FlyDSL directories run on the 12-01 image;
+every other aiter op is the image's). Once an image ships ATOM with #4177,
+#4178 and the #4087 fix plus aiter ≥ `ab1d4e690`, `SRC_MNT=()` [not measured].
+Keep one `CACHE` per image + aiter: a JIT cache from another aiter build
 recompiles inside the window.
 
 The RDMA library mounts, `MC_GID_INDEX=1` and `MOONCAKE_DISABLE_HIP_DMABUF=1`
@@ -356,12 +393,14 @@ p_eplb() { echo "{\"load_window_size\":128,\"rebalance_interval\":4096,\"num_red
 wait_p() { until [ "$(docker logs atom-P$1 2>&1 | grep -c 'Mooncake KV registration complete')" -ge $2 ]; do sleep 5; done; }
 ```
 
-Dropped from the measured commands because main does not read them (§3.3
-G3): `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS=20`, `ATOM_DSV41_MOE_FP8_ACTIVATIONS=0`,
-`ATOM_GPU_UUID_ORDER`, `ATOM_MEGA_CAPTURE_LARGE`, `ATOM_MEGA_SHARED_IN_ROUTES`,
-`ATOM_EPLB_PLACEMENT_DUMP`; and the local aiter switches
-`AITER_MEGA_EP2_REDUNDANT`, `AITER_MEGA_EP2_LARGE_TUNE`, `AITER_MEGA_EP4_A4W4_T8985`
-(not in #9116; §3.3 P1-P3).
+Dropped from the measured c256-c2048 commands because the measured ATOM tree
+has no reader for them [source: grep of the measured tree]:
+`ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS=20`, `ATOM_DSV41_MOE_FP8_ACTIVATIONS=0`,
+`ATOM_GPU_UUID_ORDER=<all eight UUIDs>`; also D's `--torch-profiler-dir` (the
+profiler was never triggered). The local switches of earlier runs
+(`ATOM_MEGA_CAPTURE_LARGE`, `ATOM_MEGA_SHARED_IN_ROUTES`, `ATOM_EPLB_PLACEMENT_DUMP`,
+`AITER_MEGA_EP2_REDUNDANT`, `AITER_MEGA_EP2_LARGE_TUNE`, `AITER_MEGA_EP4_A4W4_T8985`)
+were not set in the c256-c2048 runs and are not needed.
 
 ### 5.3 Mooncake Store
 
@@ -492,7 +531,9 @@ No EPLB at c1-c64 (P and D). MegaMoE runs A8W4 here (no `ATOM_MEGA_MOE_QUANT`).
 The c64 main-stack row of §2 ran exactly this shape on main (P GPUs 0-1, D
 DEP8 Mono, `--max-num-seqs 16`, capture 1-16; P and D both logged `V4.1 mono
 decode on`; shared_in on for P and D; 0 compiles in the window), still with
-the P tune switch `bnt0ep1` and the aiter GEMM snapshot mounted (§3.3 P2, G4).
+#9116 `1a354e242` overlays, the local P tune switch `AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1`
+(not upstream; upstream aiter ignores the variable) and the aiter GEMM snapshot mounted
+(§3.1). It was not re-run on the upstream stack.
 
 **H, c256-c2048.**
 
@@ -559,7 +600,7 @@ traffic and freezes. `ATOM_EPLB_DECODER_LAYERS=1` places all 40 layers
 - DP attention + EP over the same ranks (DEP8).
 - An all-to-all MoE backend: MoRI (`--all2all-backend high-throughput` or `low-latency`) or `--all2all-backend rccl`. On the DP gather path (`--all2all-backend none`, MoRI unavailable, or `ATOM_DISABLE_MORI_EP=1`) EPLB start-up refuses the flag with an error naming the supported backends. Do not set `ATOM_DISABLE_MORI_EP=1` on an EPLB D.
 - Mono decode is switched off under decode stats (`V4.1 mono decode off: EPLB decode statistics …` on every rank). Expected.
-- aiter with #9148: the 392-expert (384 + 8) EP8 layout must be a fused layout, otherwise the 128-row decode capacity stays off and D is slower.
+- aiter main (≥ `ab1d4e690`, includes #9148): the 392-expert (384 + 8) EP8 layout must be a fused layout, otherwise the 128-row decode capacity stays off and D is slower.
 - The DSpark draft MoE gets no redundant slots (a default-path change of #4178 for any `--enable-eplb`).
 - Use it at c1280 and c2048 only. At c256-c768 (5-22 rows/rank) the redundant layout's own cost cancels the balance gain (c768, both without shared_in: x 186.1 with it vs 190.7 without); below c256 the warm-up is shorter than the arm point and the rebalance (~1.5 s migration) lands in the window.
 
@@ -587,9 +628,9 @@ client flags unchanged.
 1. Page cache drop (fadvise) on every Store node; Store master, then owners; Store gate: every owner `ready.json`, memory PSI some/full avg10 = 0 twice.
 2. P instances; wait for one `Mooncake KV registration complete` per rank (`wait_p`). Then D. Both `/health` 200.
 3. Router and ingress; startup gate: 32 parallel + 8 serial requests through the ingress, all 200.
-4. Pre-warm until two consecutive passes add 0 FlyDSL/aiter compiles on every P and D. On a new image the first passes compile for minutes; the c2048 main-stack run still compiled 61 kernels in its first 2 window minutes, so warm up longer on a fresh cache.
+4. Pre-warm until two consecutive passes add 0 FlyDSL/aiter compiles on every P and D. On a new image the first passes compile for minutes; the c2048 upstream run (fresh cache, first run of aiter main's FlyDSL kernels) still compiled P0 21 / P1 9 / D 16 kernels in the first minutes of the window, so warm up longer on a fresh cache.
 5. Rail warm-up (`max_tokens` 1 rounds) until each P instance logs one `PD_RAIL_READY` per P rank x D NIC (14 per DEP2, 28 per DEP4) and no `Failed to register`.
-6. D-side EPLB points: before the client, D must have **no** `EPLB gate @interval` / `EPLB rebalance #` line. The client's warm-up then arms D, D rebalances once and logs `EPLB stopped after` on all eight ranks. This must happen **before** the profiling window (measured: c1280 froze 4.7 min, c2048 4.8 min before the window).
+6. D-side EPLB points: before the client, D must have **no** `EPLB gate @interval` / `EPLB rebalance #` line. The client's warm-up then arms D, D rebalances once and logs `EPLB stopped after` on all eight ranks. This must happen **before** the profiling window (measured upstream: c1280 froze 4.4 min, c2048 4.7 min before the window).
 7. P EPLB: one rebalance per P instance during the client warm-up, then frozen (`ATOM_EPLB_MAX_REBALANCES=1`).
 8. Client, full 3600 s. Watch P/D/Store logs for `-800` / `TRANSFER_FAIL` / `finishDestroy timed out` (expected 0).
 
@@ -620,7 +661,8 @@ client flags unchanged.
 | D `EPLB rebalance` inside the window; one ~1.5-2 s stall | warm-up shorter than the arm point | keep ARM_FORWARDS 3000 (c1280) / 8000 (c2048); check `EPLB stopped after` x8 before the window; do not use D-side EPLB below c1280 |
 | FlyDSL/aiter compiles inside the window, TTFT spike in the first minutes | cold or foreign JIT cache | one persistent `CACHE` per image; pre-warm until 0 new compiles twice |
 | P rank bound to the wrong NUMA node / NIC | GPUs selected by HIP index, or NICs not next to the GPUs | select GPUs by UUID in `ROCR_VISIBLE_DEVICES`; check the `NUMA bind` / `Auto-selecting RDMA devices` lines and the PCI buses |
-| TTFT much higher than §2 with no errors | early handoff on (main's default) or P slower than measured | `ATOM_PD_EARLY_HANDOFF=0` on P; check P busy fraction; see §3.3 P1 |
+| TTFT much higher than §2 with no errors | early handoff on (main's default) or P slower than measured | `ATOM_PD_EARLY_HANDOFF=0` on P; compare the P busy fraction with §2 (c1280 0.91-0.93, c2048 1.00 against 46K tok/s per instance) |
+| D (or a single-node DEP server) fails during start-up warm-up with `ValueError: Tentative verification needs a prefix and sufficient window slack` | ATOM main with #4087 and without its fix | use the measured tree (`394e4e915` + #3877 + #4177 + #4178) or a main that has the fix (§0) |
 | One D node consistently slower | node issue (one node of our pool was slow as D on every run) | screen SA nodes with a D-only step test (same D command, fixed load) before assigning D |
 
 ## 6. Correctness gate (GSM8K)
@@ -638,37 +680,50 @@ lm_eval --model local-completions \
 
 Gate (our choice): flexible-extract ≥ 0.93 on the 200-question run (measured
 baselines 0.945-0.950, one SE ≈ 0.016). Between 0.92 and 0.93, rerun on the
-full 1,319 questions and require ≥ 0.925. Measured on the main stack
-(single-node DEP8, D configuration of c2048, 12-01 image) [measured]:
+full 1,319 questions and require ≥ 0.925.
 
-| Arm | GSM8K 200q 5-shot |
-|---|---|
-| base (D-EPLB kit, 11-24 image) | 0.945-0.950 |
-| #4177 a4w4, initial placement | 0.935 ± 0.018 (another run 0.925 ± 0.019) |
-| #4178 learned placement (8 ranks frozen) | 0.950 ± 0.015 |
-| P/D through the router, D after its rebalance (11-24 stack) | 0.950 / 0.955 |
-| #4177 PR, full 1,319, DEP4, a8w4 vs a4w4 | 93.10% vs 93.10% |
+GSM8K on the upstream stack was measured single-node (DEP8 or DEP2, natural
+acceptance, aiter main `ab1d4e690` FlyDSL on the 12-01 image); a P/D GSM8K run
+on the upstream stack has not been done [measured]:
 
-a4w4 raises the MoE output error about 3x vs a8w4 on real activations
-(relL2 0.013-0.044 → 0.041-0.153); GSM8K does not show it, long-context and
-long-output tasks were not run. If SA requires a stricter accuracy check, run
-c256-c2048 without `ATOM_MEGA_MOE_QUANT` (a8w4); that costs P prefill (−11%
-per 16K forward with a4w4) and was not measured end to end.
+| Stack / arm | 200q 5-shot | full 1,319 |
+|---|---|---|
+| upstream, #4177, DEP8, a8w4 (default) | 0.950 ± 0.015 | 0.9295 ± 0.0071 |
+| upstream, #4177, DEP8, **a4w4** | **0.915 ± 0.020** | **0.9204 ± 0.0075** |
+| upstream, #4178 D DEP8 R=8 decode stats (a8w4): before arming / after the freeze | 0.945 / 0.940 | – |
+| upstream, #4178 P DEP2 R=32 + DSpark (a8w4): after the freeze; full set during learning | 0.945 | 0.9265 / 0.9303 |
+| older aiter overlay, #4177 a4w4, DEP8, initial placement | 0.935 ± 0.018 (another run 0.925 ± 0.019) | – |
+| older aiter overlay, #4178 learned placement (8 ranks frozen) | 0.950 ± 0.015 | – |
+| P/D through the router, D after its rebalance (11-24 stack) | 0.950 / 0.955 | – |
+| #4177 PR, DEP4, a8w4 vs a4w4 | – | 93.10% vs 93.10% |
+
+**a4w4 on aiter main is at the gate boundary.** Single-node DEP8 a4w4 scored
+0.915 on 200 questions and 0.920 on the full set, against 0.950 / 0.930 for
+a8w4: the full-set difference (0.009) is about one SE, but 0.920 is below the
+0.925 full-set threshold above. Run the gate on the deployed P/D pair before
+submitting. a4w4 raises the MoE output error about 3x vs a8w4 on real
+activations (relL2 0.013-0.044 → 0.041-0.153); long-context and long-output
+tasks were not run. If the gate fails or SA requires a stricter accuracy
+check, run c256-c2048 without `ATOM_MEGA_MOE_QUANT` (a8w4); that costs P
+prefill (a4w4 cut P MegaMoE time per layer by 8.5% / 9.3% at 16K / 8K tokens,
+kernel test on the #9148 kernel files; c256-c2048 with a8w4 were not measured end to end).
 
 ## 7. Caveats
 
 - **Forced acceptance 3.51** on every point: fixed workload for comparability, synthetic text.
 - **TTFT tails at c2, c8, c16.** Rare stalls of about 70 s: at c2 one in minute 3 of the window hit 2 requests and is 48% of the TTFT sum (mean 521 ms vs P50 239 ms); c8 and c16 means are lifted by a few stalled requests while P50/P90 stay at the old level. Cause not isolated. c1, c4 and c32 had no such stall. The c64 main-stack run had one request at 67.5 s (TTFT mean 278 ms, P99 1.2 s).
 - **c2048 TTFT spike in minute 5** (mean 13.5 s) is the workload: arrivals rise from about 27/s to 66/s; the local-tree run had 13.6 s in the same minute.
-- **c256/c512 D-side EPLB not worth it.** c256 with it: 261.5 / 182.6K / TTFT 453 ms vs 266.0 / 182.4K without; D at 5.5-12.7 rows/rank gains nothing measurable.
+- **c256/c512 D-side EPLB not worth it** (older stack). c256 with it: 261.5 / 182.6K / TTFT 453 ms vs 266.0 / 182.4K without; D at 5.5-12.7 rows/rank gains nothing measurable.
 - **c2048 4x DEP2 P is worse than 2x DEP4** (83.7 / 624.5K, about 4 minutes of global stall); keep 2x DEP4.
 - **gpu-memory-utilization** stays at 0.9 (TP8 Mono D 0.65). Redundant experts cost KV: P with R=32 about 7.6 GB less per rank; D R=8 −1.8% KV blocks.
 - **`--timeout-keep-alive 75`** on P/D (old recipe advice for the router's 50 s idle pool) was not set in these runs.
-- **Low band (c1-c32) not re-run on main.** The Mono branch merged (#4032) at a later head ("TP8 / DEP8 latency round") and main has #4001 since; re-validate one point (c16) on the post-merge image.
+- **Low band (c1-c32) and c512 not re-run on the upstream stack.** The Mono branch merged (#4032) at a later head ("TP8 / DEP8 latency round") and main has #4001/#4221 since; c512 ran a local tree with aiter overlays. Re-validate c16 and c512 on the post-merge image before quoting them.
+- **c2048 P is at its limit** on the upstream stack (busy 1.00-1.01); TTFT mean is 4% above the overlay run there. A third P instance does not fit 16 GPUs; 4x DEP2 was worse (next item).
 - **Slow nodes.** One node of our pool was consistently slow as a D node; the earlier "#9116 slows D" readings (c2048, c768 + #9116) were that node's effect and are void.
 
 ## 8. Packaging
 
-The measured runs mounted ATOM trees, aiter overlays and the patched Mooncake
-build from local copies. For SA, ship one image (or a tarball with md5 lists)
+The measured runs mounted the ATOM tree, aiter's FlyDSL directories (aiter
+main on the upstream points, overlays on the older points) and the patched
+Mooncake build from local copies. For SA, ship one image (or a tarball with checksum lists)
 instead of per-node copies.
