@@ -45,13 +45,15 @@ def _layer(model):
     layer.mlp = lambda hidden: hidden
     layer.mlp.gate_up_proj = SimpleNamespace()
     layer.input_ar_mxfp8 = layer.post_attention_ar_mxfp8 = False
+    # (attributes a TP MegaMoE build of the layer reads; inert here)
+    layer.prev_tp_small_block, layer.input_reduced = None, False
     return layer
 
 
 def _stage(model, monkeypatch, n=3, taps=(0, 2)):
     reduced = []
 
-    def fused(hidden, residual, norm):
+    def fused(hidden, residual, norm, **kwargs):
         reduced.append(hidden)  # the fused all-reduce + add + norm
         return hidden + residual, hidden + residual
 
