@@ -73,13 +73,17 @@ def test_hash_changes_with_mixed_prefill_decode():
 
 
 def test_hash_changes_with_the_m3_mxfp8_hand_offs(monkeypatch):
-    # The attention's o_proj input (ATOM_M3_ATTN_QOUT) and the AR + norm's QKV
-    # input (aiter's pull MXFP8 kernels, off under TBO) change the traced graph.
-    monkeypatch.delenv("ATOM_M3_ATTN_QOUT", raising=False)
+    # The attention's o_proj input (TP4 where aiter's decode attention writes
+    # it) and the AR + norm's QKV input (aiter's pull MXFP8 kernels, off under
+    # TBO) change the traced graph.
+    from atom import config
+
     monkeypatch.delenv("AITER_FLY_AR_PULL_MXFP8", raising=False)
+    monkeypatch.setattr(config, "_m3_attn_qout_kernel", lambda: False)
     base = _hash()
-    monkeypatch.setenv("ATOM_M3_ATTN_QOUT", "1")
+    monkeypatch.setattr(config, "_m3_attn_qout_kernel", lambda: True)
     qout = _hash()
+    assert _hash(tensor_parallel_size=8) == base  # TP8: never taken
     monkeypatch.setenv("AITER_FLY_AR_PULL_MXFP8", "1")
     pull = _hash()
     assert len({base, qout, pull, _hash(enable_tbo=True)}) == 4

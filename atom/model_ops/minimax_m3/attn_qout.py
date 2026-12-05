@@ -1,15 +1,20 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""ATOM_M3_ATTN_QOUT: o_proj's MXFP8 input straight from the NVFP4 sparse decode attention.
+"""MiniMax-M3: o_proj's MXFP8 input straight from the NVFP4 sparse decode attention.
 
-On pure-decode steps of 8..128 rows the attention (aiter ``sparse_pa_nvfp4_decode(quant_out=...)``) writes the
+On where it was measured (``kernel_served``: gfx950 with an aiter whose ``sparse_pa_nvfp4_decode`` takes
+``quant_out``; ``MiniMaxM3SparseAttention._attn_qout`` adds TP4 and the layer's own conditions).
+
+On pure-decode steps of ``ROWS`` rows the attention (aiter ``sparse_pa_nvfp4_decode(quant_out=...)``) writes the
 e4m3 codes and E8M0 scales of o_proj's input and parks them on its impl; ``oproj_input`` hands them to the
-o_proj. Everything else (prefill, pad rows, dummy runs, rows outside 8..128) quantizes the bf16 attention output
+o_proj. Everything else (prefill, pad rows, dummy runs, rows outside ``ROWS``) quantizes the bf16 attention output
 exactly as ``native_quant_linear`` would (``quantize_fp8``): the codes are byte-identical.
 The choice is made inside the custom op at run time, so the compiled graph has one shape for every row count.
 """
 
+import functools
+import inspect
 import math
 
 import torch
@@ -20,6 +25,25 @@ from atom.config import get_current_atom_config
 from atom.model_ops.blockscale import quantize_fp8
 
 FP8_DTYPE = dtypes.fp8
+# Decode rows (inclusive) where the attention writes the MXFP8 output: every row count the kernel takes.
+# Measured (MI355X, CUDA-graph replay, 1 kv head x 16 q heads, k7 rows 8..128 step 8, ctx 8k / 32k / 128k):
+# attention(quant_out) is 1.4-2.1 us faster than attention(bf16) + quantize_fp8 at every point, same bytes.
+ROWS = (8, 128)
+
+
+@functools.cache
+def kernel_served() -> bool:
+    """gfx950, and this aiter's NVFP4 sparse decode attention writes the MXFP8
+    output (``quant_out``): the arch the hand-off was validated on."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    if get_gfx_runtime() != "gfx950":
+        return False
+    try:
+        from aiter.ops.flydsl import sparse_pa_nvfp4_decode
+    except ImportError:
+        return False
+    return "quant_out" in inspect.signature(sparse_pa_nvfp4_decode).parameters
 
 
 def _fake(attn_output: torch.Tensor, layer_name: str):

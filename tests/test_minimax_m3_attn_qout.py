@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""ATOM_M3_ATTN_QOUT: ``SparseMHAPagedAttentionImpl._qout_buffers`` (when the NVFP4 decode attention writes
+"""MiniMax-M3 attention -> o_proj MXFP8 hand-off: ``SparseMHAPagedAttentionImpl._qout_buffers`` (when the NVFP4 decode attention writes
 o_proj's MXFP8 input itself), ``attn_qout.oproj_input`` (the o_proj side of the hand-off) and the layer gate
 ``MiniMaxM3SparseAttention._attn_qout``. Runs on the CPU job against the aiter stand-ins.
 """
@@ -152,23 +152,33 @@ def test_consumer_quantizes_empty_steps_and_unregistered_layers(m, consumer):
 
 
 def _qout_layer(
-    m, monkeypatch, *, flag=True, runs_bf16=False, mode=None, sp_columns=None
+    m,
+    monkeypatch,
+    *,
+    served=True,
+    tp=4,
+    runs_bf16=False,
+    mode=None,
+    sp_columns=None,
+    params_dtype=torch.float8_e4m3fn,
+    kv="nvfp4",
 ):
     """A MiniMaxM3SparseAttention stand-in that reaches ``_attn_qout`` with every other gate open."""
     m3 = m.m3
-    monkeypatch.setattr(m3.envs, "ATOM_M3_ATTN_QOUT", flag, raising=False)
+    monkeypatch.setattr(m3, "_attn_qout_kernel_served", lambda: served)
+    monkeypatch.setattr(m3, "get_tensor_model_parallel_world_size", lambda: tp)
     cc = SimpleNamespace(cudagraph_mode=mode)
     monkeypatch.setattr(
         m3, "get_current_atom_config", lambda: SimpleNamespace(compilation_config=cc)
     )
     impl = SimpleNamespace(
-        kv_cache_dtype="nvfp4", indexer_cp_group=None, writes_oproj_input=False
+        kv_cache_dtype=kv, indexer_cp_group=None, writes_oproj_input=False
     )
     layer = SimpleNamespace(
         o_proj=SimpleNamespace(
             native_a8_group_rows=4,
             runs_bf16=runs_bf16,
-            params_dtype=torch.float8_e4m3fn,
+            params_dtype=params_dtype,
         ),
         attn=SimpleNamespace(impl=impl, sp_columns=sp_columns),
     )
@@ -180,8 +190,18 @@ def test_attn_qout_gate_open(m, monkeypatch):
     assert ok and impl.writes_oproj_input
 
 
-def test_attn_qout_off_without_the_flag(m, monkeypatch):
-    ok, impl = _qout_layer(m, monkeypatch, flag=False)
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"served": False},  # not gfx950, or an aiter without quant_out
+        {"tp": 8},  # measured at TP4 only
+        {"tp": 2},
+        {"params_dtype": torch.float4_e2m1fn_x2},  # a W4A8 o_proj
+        {"kv": "fp8"},  # the NVFP4 decode attention writes the codes
+    ],
+)
+def test_attn_qout_off_outside_where_it_was_measured(m, monkeypatch, kw):
+    ok, impl = _qout_layer(m, monkeypatch, **kw)
     assert not ok and not impl.writes_oproj_input
 
 

@@ -2292,6 +2292,16 @@ def _resolve_mono_poll_sleep_units(kv_copies: bool) -> int | None:
 
 
 @dataclass
+def _m3_attn_qout_kernel() -> bool:
+    """MiniMax-M3's attention -> o_proj MXFP8 hand-off kernel is available
+    (``attn_qout.kernel_served``); False without a usable aiter."""
+    try:
+        from atom.model_ops.minimax_m3.attn_qout import kernel_served
+    except ImportError:
+        return False
+    return kernel_served()
+
+
 class Config:
     model: str
     trust_remote_code: bool = False
@@ -4050,10 +4060,12 @@ class Config:
         # 128 / top-4), so it changes the compiled graph the same way.
         factors.append(bool(envs.ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4))
         # MiniMax-M3's MXFP8 hand-offs change the graph too: the attention's
-        # o_proj input (ATOM_M3_ATTN_QOUT: an oproj_input op, x_scale into o_proj)
-        # and the AR + norm's for QKV (aiter's opt-in pull MXFP8 kernels: a
-        # three-output norm, x_scale into qkv).
-        factors.append(bool(envs.ATOM_M3_ATTN_QOUT))
+        # o_proj input (TP4 where aiter's decode attention writes it: an
+        # oproj_input op, x_scale into o_proj) and the AR + norm's for QKV
+        # (aiter's opt-in pull MXFP8 kernels: a three-output norm, x_scale into qkv).
+        factors.append(
+            getattr(self, "tensor_parallel_size", None) == 4 and _m3_attn_qout_kernel()
+        )
         factors.append(os.environ.get("AITER_FLY_AR_PULL_MXFP8", "").strip() == "1")
         # TBO keeps that norm bf16 (MiniMaxM3DecoderLayer._fused_ar_mxfp8), so
         # it decides the same output contract.

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""ATOM_M3_ATTN_QOUT on the GPU: the MXFP8 codes and scales the NVFP4 sparse decode
+"""The attention -> o_proj MXFP8 hand-off on the GPU: the MXFP8 codes and scales the NVFP4 sparse decode
 attention writes for o_proj (``sparse_pa_nvfp4_decode(quant_out=)``) against the
 unfused path, the bf16 attention output quantized by ``quantize_fp8`` (what
 ``native_quant_linear`` does), and the hand-off through the layer's impl:

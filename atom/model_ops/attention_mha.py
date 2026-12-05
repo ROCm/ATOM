@@ -1273,7 +1273,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
     """
 
     is_indexed_sparse_attention = True
-    # ATOM_M3_ATTN_QOUT: the model's ``_attn_qout`` turns this on for a layer whose
+    # MiniMax-M3: the model's ``_attn_qout`` turns this on for a layer whose
     # o_proj takes the attention's MXFP8 codes (``attn_qout.oproj_input``); each NVFP4
     # decode call then parks ``(codes, scales, rows)`` in ``oproj_input_result``.
     writes_oproj_input = False
@@ -2112,13 +2112,18 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         )
 
     def _qout_buffers(self, q, rows: int):
-        """ATOM_M3_ATTN_QOUT: (codes, scales) byte buffers for the attention to write o_proj's MXFP8 input
-        into, parked in ``oproj_input_result`` for the layer's o_proj (``attn_qout.oproj_input``); None keeps
-        the bf16 output. Only when every row of q is a metadata row (no pad rows)."""
+        """(codes, scales) byte buffers for the attention to write o_proj's MXFP8 input into, parked in
+        ``oproj_input_result`` for the layer's o_proj (``attn_qout.oproj_input``); None keeps the bf16 output.
+        Only when every row of q is a metadata row (no pad rows), at the decode rows where the hand-off is
+        faster (``attn_qout.ROWS``): a captured graph has one row count, so its choice is fixed.
+        """
         self.oproj_input_result = None
-        if not self.writes_oproj_input or rows != q.shape[0] or not 8 <= rows <= 128:
+        if not self.writes_oproj_input or rows != q.shape[0]:
             return None
         from atom.model_ops.minimax_m3 import attn_qout
+
+        if not attn_qout.ROWS[0] <= rows <= attn_qout.ROWS[1]:
+            return None
 
         codes = torch.empty(
             (rows, q.shape[1] * q.shape[2]), dtype=torch.uint8, device=q.device

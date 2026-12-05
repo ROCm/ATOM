@@ -431,6 +431,13 @@ def _enable_tbo() -> bool:
     return bool(getattr(get_current_atom_config(), "enable_tbo", False))
 
 
+def _attn_qout_kernel_served() -> bool:
+    """`attn_qout.kernel_served` (imported here: the module needs aiter)."""
+    from atom.model_ops.minimax_m3 import attn_qout
+
+    return attn_qout.kernel_served()
+
+
 def _uses_tr_hybrid_graph() -> bool:
     """True when the running config records TR_HYBRID token graphs (absent config or mode: False)."""
     try:
@@ -804,13 +811,15 @@ class MiniMaxM3SparseAttention(nn.Module):
         return self.attn(q, k, v, positions, qkv=qkv)
 
     def _attn_qout(self) -> bool:
-        """ATOM_M3_ATTN_QOUT: the attention writes o_proj's MXFP8 input (needs a native MXFP8 o_proj that does
-        not run BF16, an NVFP4 KV cache, no indexer CP, no TR_HYBRID token graphs and no Ulysses SP); decided
-        once, at the first trace."""
+        """Whether the attention writes o_proj's MXFP8 input: only where it was measured (gfx950 with
+        aiter's ``quant_out``, TP4) and with a native E4M3FN MXFP8 o_proj that does not run BF16, an NVFP4 KV
+        cache, no indexer CP, no TR_HYBRID token graphs and no Ulysses SP; decided once, at the first trace.
+        """
         ok = getattr(self, "_qout_ok", None)
         if ok is None:
             ok = self._qout_ok = bool(
-                envs.ATOM_M3_ATTN_QOUT
+                get_tensor_model_parallel_world_size() == 4
+                and _attn_qout_kernel_served()
                 and getattr(self.o_proj, "native_a8_group_rows", None) is not None
                 # E4M3FN weights (not W4A8 FP4): the path the codes were validated on
                 and getattr(self.o_proj, "params_dtype", None) == torch.float8_e4m3fn
