@@ -231,3 +231,13 @@ def test_head_and_sample_sharded_calls_the_one_block_op(monkeypatch, m):
     assert set(kw) == {"use_custom", "persistent"}
     # the persistent launch's state of this block length, or None (none built)
     assert kw["persistent"] is getattr(model, "_mk_persistent", None)
+
+
+@pytest.mark.parametrize("world, T_", [(8, 7), (2, 7), (1, 7), (4, 9)])
+def test_the_persistent_block_is_built_only_at_tp4(world, T_):
+    """Outside TP4 (e.g. MiniMax-M3 TP8) or past 8 positions nothing is built,
+    no collective runs, and the per-position path stays."""
+    with atom_without_aiter() as load:
+        mp = load("atom.model_ops.dspark_markov_persistent")
+    group = SimpleNamespace(world_size=world, rank_in_group=0, cpu_group=None)
+    assert mp.MarkovPersistent.build(T_, group, "cpu") is None

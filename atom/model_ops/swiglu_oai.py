@@ -21,6 +21,7 @@ existing BF16 activation path unchanged.
 import torch
 import triton
 import triton.language as tl
+from aiter.dist.parallel_state import get_tensor_model_parallel_world_size
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from .blockscale_kernels.quantization import FP8_DTYPE, fp8_groups
@@ -126,17 +127,21 @@ def _swiglu_oai_mxfp8_kernel(
 # Where the fused kernel's bytes were checked against the split route's
 # (tests/model_ops/test_swiglu_oai.py).
 _FUSED_ARCHS = ("gfx1250", "gfx950")
+# gfx950 serves it at the TP size it was measured at (MiniMax-M3.1 TP4).
+_GFX950_TP = 4
 
 
 def swiglu_oai_mxfp8_fusable(down_proj: torch.nn.Module) -> bool:
-    """Whether an MLP can feed ``down_proj`` from the fused kernel: gfx1250 or
-    gfx950 and a native MXFP8 1x32 projection that runs in FP8.
+    """Whether an MLP can feed ``down_proj`` from the fused kernel: gfx1250, or
+    gfx950 at TP4, and a native MXFP8 1x32 projection that runs in FP8.
 
     ``LinearBase.__init__`` sets all three attributes, and sets
     ``native_a8_group_rows`` only for a native ``per_1x32`` source.
     """
+    gfx = get_gfx_runtime()
     return (
-        get_gfx_runtime() in _FUSED_ARCHS
+        gfx in _FUSED_ARCHS
+        and (gfx != "gfx950" or get_tensor_model_parallel_world_size() == _GFX950_TP)
         and down_proj.native_a8_group_rows == 1
         and down_proj.params_dtype == FP8_DTYPE
         and not down_proj.runs_bf16
