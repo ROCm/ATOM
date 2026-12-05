@@ -125,6 +125,13 @@ def test_mono_eplb_refusal_is_cpu_tested(monkeypatch):
         config.eplb_config = SimpleNamespace(num_redundant_experts=redundant)
         assert config_refusal(config) is None
         assert atom_refusal(config) == "EPLB with redundant experts"
+    # EPLB on decode load: the mono MoE records no expert load, so neither
+    # mono path serves (the steps it served would commit empty load)
+    config.eplb_config = SimpleNamespace(num_redundant_experts=0)
+    monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
+    assert "ATOM_EPLB_DECODE_STATS" in config_refusal(config)
+    config.eplb_enable = False
+    assert config_refusal(config) is None
 
 
 def test_production_geometry_has_only_four_global_owners():

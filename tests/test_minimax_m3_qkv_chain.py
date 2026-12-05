@@ -288,6 +288,7 @@ def _m3_model(m, rows=None):
     model = object.__new__(m.model.MiniMaxM3Model)
     torch.nn.Module.__init__(model)
     model._qkv_chain_rows = rows
+    model.norm_input_reduced = False
     return model
 
 
@@ -305,7 +306,9 @@ def test_the_model_forward_calls_every_layer_as_main_does(monkeypatch, m):
         lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
     )
     monkeypatch.setattr(
-        m.model, "fused_allreduce_gemma_rms_norm", lambda h, r, norm: (h, r)
+        m.model,
+        "fused_allreduce_gemma_rms_norm",
+        lambda h, r, norm, reduced=False: (h, r),
     )
     calls = []
 
