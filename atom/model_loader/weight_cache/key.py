@@ -52,6 +52,8 @@ _ENV_VARS = (
     "ATOM_DISABLE_MORI_EP",
     "ATOM_FUSE_SHARED_EXPERT",
     "ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4",
+    # A column-sharded DSpark fc stores each rank's rows only.
+    "ATOM_M3_DRAFT_FC_SHARDED",
     "ATOM_MEGA_STAGE1_FUSED",
     "ATOM_MEGA_STAGE2_FUSED",
     "MEGA_DISPATCH_WIRE",

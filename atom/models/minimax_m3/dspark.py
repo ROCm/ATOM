@@ -77,7 +77,12 @@ from atom.model_ops.dspark_markov_argmax import (
 )
 from atom.model_ops.gemma_rmsnorm_mxfp8 import gemma_rmsnorm_mxfp8
 from atom.model_ops.layernorm import GemmaRMSNorm
-from atom.model_ops.linear import QKVParallelLinear, ReplicatedLinear, RowParallelLinear
+from atom.model_ops.linear import (
+    ColumnParallelLinear,
+    QKVParallelLinear,
+    ReplicatedLinear,
+    RowParallelLinear,
+)
 from atom.model_ops.minimax_m3.sparse_attn import (
     ASM_PAGE_SIZE,
     PAGES_PER_SPARSE_BLOCK,
@@ -605,9 +610,18 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         self.hidden_size = config.hidden_size
         self.vocab_size = int(config.vocab_size)
 
-        # Replicated: the aux hidden states arrive replicated, and the
-        # checkpoint keeps this projection BF16 (an ignored layer).
-        self.fc = ReplicatedLinear(
+        # The aux hidden states arrive replicated and the checkpoint keeps this
+        # projection BF16 (an ignored layer). Its 5 x hidden input makes it the
+        # draft's largest weight, so with ATOM_M3_DRAFT_FC_SHARDED each rank
+        # holds and computes its share of the output columns and `_fc_out`
+        # gathers them.
+        self._fc_tp = (
+            get_tensor_model_parallel_world_size()
+            if envs.ATOM_M3_DRAFT_FC_SHARDED
+            else 1
+        )
+        fc_cls = ColumnParallelLinear if self._fc_tp > 1 else ReplicatedLinear
+        self.fc = fc_cls(
             self.hidden_size * len(config.dspark_target_layer_ids),
             self.hidden_size,
             bias=False,
@@ -692,6 +706,20 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             self._ctx_kv = fused or ()
         return self._ctx_kv or None
 
+    def _fc_out(self, taps):
+        """``fc(concat(taps))``; with a column-sharded fc, this rank's columns
+        gathered from every rank."""
+        out = linear_out(self.fc(self.concat_taps(taps)))
+        if self._fc_tp == 1:
+            return out
+        return get_tp_group().all_gather(
+            out, use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER, dim=-1
+        )
+
+    def project_context(self, taps):
+        """``hidden_norm(fc(concat(taps)))`` (see ``_fc_out``)."""
+        return self.hidden_norm(self._fc_out(taps))
+
     def write_context_kv(
         self, taps, positions, slot_mapping=None, pcp_num_tokens=None
     ) -> None:
@@ -717,7 +745,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         weight, scale, group_rows, _ = kv_weight
         norm = self.hidden_norm
         xq, xs, _ = gemma_rmsnorm_mxfp8(
-            linear_out(self.fc(self.concat_taps(taps))),
+            self._fc_out(taps),
             norm.weight,
             norm.variance_epsilon,
         )
