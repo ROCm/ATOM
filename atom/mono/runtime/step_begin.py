@@ -43,11 +43,11 @@ from atom.mono.device.ops import (
     ballot,
     kernel_symbol,
     launcher,
-    load_ptr64,
     memrealtime,
     rsrc,
     traced,
 )
+from atom.mono.device.ranks import peer_bases
 from atom.mono.device.sync import DIAG_TICKS
 from atom.mono.plan.build_key import key_tuple, source_digest
 from atom.mono.plan.execution import BLOCKS, THREADS
@@ -135,17 +135,20 @@ def _keep_epoch(state, e):
 
 
 @traced
-def _fence(peers, fence_off, rank, state, e, tp, debug):
-    """Epoch ``e`` into this rank's slot at every rank, then this rank's slots
-    polled (lane p: source rank p's) until every one reaches it. A debug build
-    gives up after DIAG_TICKS, a rank that never arrived leaving its last epoch
-    seen + 1 in its MISSING word."""
+def _fence(bases, fence_off, rank, state, e, tp, debug):
+    """Epoch ``e`` into this rank's slot at every rank (``bases``: the
+    kernel's `device.ranks.PeerBases`, loaded where it starts, so no push
+    waits on a load of its address -- which would wait on the push before
+    it), then this rank's slots polled (lane p: source rank p's) until every
+    one reaches it. A debug build gives up after DIAG_TICKS, a rank that never
+    arrived leaving its last epoch seen + 1 in its MISSING word."""
     tid = fx.thread_idx.x
     if tid == 0:
         for p in range_constexpr(tp):
-            tail = load_ptr64(peers, p) + fence_off
-            bo.buffer_store(_words(e), rsrc(tail), rank * 2, cache_modifier=CM_SYS)
-    own = rsrc(load_ptr64(peers, rank) + fence_off)
+            bo.buffer_store(
+                _words(e), rsrc(bases[p] + fence_off), rank * 2, cache_modifier=CM_SYS
+            )
+    own = rsrc(bases[rank] + fence_off)
     src = fx.min(tid, tp - 1)
 
     def seen_now():
@@ -168,8 +171,9 @@ def _fence(peers, fence_off, rank, state, e, tp, debug):
 
 
 @traced
-def fence_step(peers, fence_off, rank, state, e, tp, debug, zeroed, announce=None):
-    """CTA 0's wave 0 opening step ``e`` with every rank. Where the step zeroed
+def fence_step(bases, fence_off, rank, state, e, tp, debug, zeroed, announce=None):
+    """CTA 0's wave 0 opening step ``e`` with every rank (``bases``: the
+    kernel's `device.ranks.PeerBases`). Where the step zeroed
     peer data (``zeroed``) every CTA's flag comes first, so the epoch goes out
     (``announce``, then the fence) only past their zeroing; else the fence
     goes at once and the CTAs meet past it -- one meet either way. The epoch
@@ -181,7 +185,7 @@ def fence_step(peers, fence_off, rank, state, e, tp, debug, zeroed, announce=Non
         _wait_arrived(state, e)
     if announce is not None:
         announce()
-    _fence(peers, fence_off, rank, state, e, tp, debug)
+    _fence(bases, fence_off, rank, state, e, tp, debug)
     if late:
         _wait_arrived(state, e)
     _keep_epoch(state, e)
@@ -211,6 +215,10 @@ def _build(key: StepBeginBuild):
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
         lane0, stride = bid * THREADS + tid, BLOCKS * THREADS
+        # every rank's base loaded once, here: no store below waits on a load
+        # of its own address
+        bases = peer_bases(peers, tp)
+        own = bases[rank]
         # this step's epoch: CTA 0 stores it only once every CTA flagged
         e = _ld64(rsrc(state), EPOCH) + 1
         # an epoch word (``epoch_off`` >= 0): the mailboxes' tags carry the
@@ -223,7 +231,7 @@ def _build(key: StepBeginBuild):
         zero_n = lambda n: whole.select(n, fx.Int64(0))
         # the peer data first (``peer_n`` of it: what the step uses), at system
         # scope: in memory before the epoch announces it to a peer
-        _zero(load_ptr64(peers, rank), zero_n(peer_n), lane0, stride, CM_SYS)
+        _zero(own, zero_n(peer_n), lane0, stride, CM_SYS)
         rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
         if (bid != 0) & (tid == 0):
@@ -241,11 +249,11 @@ def _build(key: StepBeginBuild):
                 if (tid == 0) & (epoch_off >= 0):
                     bo.buffer_store(
                         fx.Int32(e & 0xFFFFFFFF),
-                        rsrc(load_ptr64(peers, rank) + epoch_off), 0,
+                        rsrc(own + epoch_off), 0,
                         cache_modifier=CM_DEV,
                     )  # fmt: skip
 
-            fence_step(peers, fence_off, rank, state, e, tp, debug, whole, epoch_word)
+            fence_step(bases, fence_off, rank, state, e, tp, debug, whole, epoch_word)
         _zero(s0, zero_n(n0), lane0, stride)
         _zero(s1, zero_n(n1), lane0, stride)
         _zero(s2, zero_n(n2), lane0, stride)

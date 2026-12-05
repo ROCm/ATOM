@@ -2823,22 +2823,25 @@ class Config:
                     "moe_backend='mega' without expert parallelism or "
                     "--sequence-parallel-size needs TP >= 2 without PP, DP or PCP"
                 )
-            # A prefill TBO step's micro-batches take the persistent runtime
-            # and route scratch in turn, each launch exclusive on the compute
-            # stream (`tbo_exclusive`). Decode TBO would split CUDA-graph
-            # steps, whose replays cannot be made exclusive that way.
+            # Prefill TBO launches run exclusive (`tbo_exclusive`); decode
+            # TBO's graph replays cannot.
             if self.enable_tbo_decode:
                 raise ValueError(
                     "moe_backend='mega' on pure TP does not support decode TBO "
                     "(--enable-tbo all)"
                 )
-            # The shuffled MXFP8 shared-expert copies are derived once, at
-            # load: a sleep would not release them, a weight sync would leave
-            # them stale.
+            # The shuffled shared-expert copies are derived once, at load.
             if self.weight_sync_runner:
                 raise ValueError(
                     "moe_backend='mega' on pure TP does not support a runner "
                     "that sleeps or syncs weights (AsyncLLMEngine)"
+                )
+            # RapidServe's decode runner imports its weights over IPC after the
+            # MegaMoE setup, which needs them processed.
+            if self.enable_rapidserve:
+                raise ValueError(
+                    "moe_backend='mega' on pure TP does not support "
+                    "--enable-rapidserve"
                 )
             return
         if self.moe_all2all_backend == "rccl":

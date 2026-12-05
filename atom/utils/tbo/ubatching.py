@@ -540,12 +540,8 @@ def tbo_on_comm(fn: Callable, *args, hold: bool = True):
 
 
 def tbo_exclusive(fn: Callable, *args):
-    """`fn(*args)` on the compute stream with nothing else of this TBO step
-    running beside it: the compute stream first waits for every collective
-    enqueued on the comm stream (either micro-batch's), and the comm stream's
-    later work waits for what `fn` enqueued. For a persistent kernel that
-    needs the whole GPU (MegaMoE). Outside TBO, just `fn(*args)`. Runs without
-    a yield, so the partner micro-batch enqueues nothing in between."""
+    """`fn(*args)` with nothing else of this TBO step beside it, for a
+    persistent kernel that needs the whole GPU (MegaMoE); no yield inside."""
     if not tbo_active():
         return fn(*args)
     ctx = _get_current_tbo_context()

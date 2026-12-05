@@ -8,10 +8,8 @@ modules, compared where they hand the first sparse layer its (ar, res); the
 step goes on from mono's. Every sparse
 layer runs twice on the same (ar, res): first the mono layer kernel, then the
 original decoder layer, fed ``ar`` on rank 0 and zeros elsewhere so its fused
-all-reduce reproduces ``ar`` exactly -- or ``ar`` on every rank after a TP
-MegaMoE layer, whose input norm adds no all-reduce (`_reference_input`); its
-output is all-reduced once, unless the TP MegaMoE block reduced it already
-(`_reference_reduced`). Both write the same cache bytes for the
+all-reduce reproduces ``ar`` exactly (TP MegaMoE layers: `_reference_input`,
+`_reference_reduced`). Both write the same cache bytes for the
 step's tokens (K1 is bit-exact with the original insert), so running both is
 side-effect free; mono going first reads only the cache entries it inserted.
 Rank 0 logs, per layer and token, the difference of the residual and of the
@@ -34,10 +32,9 @@ logger = logging.getLogger("atom")
 
 
 def _reference_input(layer, ar, zeros, rank):
-    """What the original layer is fed so that its input norm sees ``ar``:
-    ``ar`` itself on every rank when its input is reduced already (after a
-    TP MegaMoE layer the norm adds no all-reduce), else ``ar`` on rank 0 and
-    zeros elsewhere, which the norm's fused all-reduce sums back to ``ar``."""
+    """``ar`` on every rank when the input norm adds no all-reduce (after a
+    TP MegaMoE layer's MegaMoE step), else on rank 0 only, summed back by the
+    norm's."""
     reduced = layer.input_reduced
     prev = layer.prev_tp_small_block
     if prev is not None:
@@ -47,9 +44,8 @@ def _reference_input(layer, ar, zeros, rank):
 
 
 def _reference_reduced(layer, out):
-    """The original layer's output, all-reduced exactly once: a TP MegaMoE
-    block's output is reduced in the kernel already (its decode-size steps on
-    aiter's decode chain are not, `MiniMaxM3MoE.tp_small_rows`)."""
+    """The output all-reduced once: a TP MegaMoE block's is already, except
+    on its decode-size steps (`MiniMaxM3MoE.tp_small_rows`)."""
     moe = layer.block_sparse_moe if layer.is_moe_layer else None
     if moe is not None and moe.tp_mega and not moe.tp_small_rows(out.shape[0]):
         return out

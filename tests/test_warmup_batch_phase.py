@@ -387,3 +387,13 @@ def test_warmup_agrees_on_a_mega_moe_timeout_after_the_dummy_forward(
     runner.warmup_model()
 
     assert order == ["forward", ("after_warmup", ())]
+
+
+def test_capture_agrees_on_a_mega_moe_timeout_after_its_warmup_runs(runner_module):
+    # Capture's warmup runs call the model outside before_step; a MegaMoE wait
+    # they timed out on is agreed and reset once capture is done.
+    import inspect
+
+    src = inspect.getsource(runner_module.ModelRunner.capture_cudagraph)
+    tail = src[src.index("_record_prefill_graphs") :]
+    assert 'after_warmup("CUDA-graph capture warmups")' in tail
