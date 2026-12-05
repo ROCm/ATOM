@@ -1626,7 +1626,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             fused_kv_block_size,
             q_out,
             index_q,
-            None if self.skip_index_topk else self._index_slot_mapping(slot_mapping),
+            None if self.skip_index_topk else self._index_slot_mapping(sparse_metadata),
             kv_cache_dtype=kv_cache_dtype,
             index_cache_dtype=fused_index_cache_dtype,
             k_scale=fused_k_scale,
@@ -1700,7 +1700,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             position,
             sparse_metadata.slot_mapping,
             # this rank's index slots (-1 skips): a split cache's own pages only
-            self._index_slot_mapping(sparse_metadata.slot_mapping),
+            self._index_slot_mapping(sparse_metadata),
             kv_pages,
             self.index_cache.view(-1, 128, 72),
             self.nvfp4_k_scale,
@@ -1716,11 +1716,17 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         q = q_out.view(-1, self.num_heads, self.head_dim)
         return q, k, v, k_cache, layer.v_cache, None, None
 
-    def _index_slot_mapping(self, slot_mapping: torch.Tensor) -> torch.Tensor:
+    def _index_slot_mapping(self, sparse_metadata) -> torch.Tensor:
         """Where each token's index key goes in this rank's index cache: the
-        KV slot itself with a whole cache, else `split_index_slots`."""
+        KV slot itself with a whole cache, else the split slots the decode
+        builder built once for the step (`index_slot_mapping`), or for a step
+        it did not build (a warmup prefill) `split_index_slots` here."""
+        slot_mapping = sparse_metadata.slot_mapping
         if self.index_cache_splits == 1:
             return slot_mapping
+        built = getattr(sparse_metadata, "index_slot_mapping", None)
+        if built is not None:
+            return built
         return split_index_slots(
             slot_mapping, self.index_cache_splits, self.indexer_cp_rank
         )

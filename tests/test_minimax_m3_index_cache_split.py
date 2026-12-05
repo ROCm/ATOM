@@ -25,12 +25,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from aiter_stub import stubbed_aiter
+from aiter_stub import atom_without_aiter, stubbed_aiter
 from conftest import MockConfig
 
 from atom.distributed import indexer_cp
-from atom.kv_transfer.disaggregation.types import KVTransferRegion
-from atom.model_engine.block_manager import BlockManager
+from atom.model_engine.block_manager import AdmissionProbe, BlockManager
 from atom.model_engine.block_pool import BlockPool
 from atom.model_engine.scheduler import Scheduler
 from atom.model_ops.minimax_m3.geometry import split_index_slots
@@ -171,17 +170,6 @@ class TestResidueClasses:
         retired = pool.retire_top()  # block 7, class 3, in use
         assert retired.retired == 7 and retired.moved_to == 3
 
-    def test_free_set_refuses_uncounted_mutations(self):
-        pool = BlockPool(8, residue_classes=P)
-        for mutate in (
-            lambda s: s.pop(),
-            lambda s: s.clear(),
-            lambda s: s.update({9}),
-            lambda s: s.difference_update({1}),
-        ):
-            with pytest.raises(NotImplementedError):
-                mutate(pool._free)
-
 
 # ───────────────────────────────────────────────────────────── manager ──
 
@@ -227,6 +215,24 @@ class TestManager:
         # 12 blocks free, but a request's first block is class 0: refuse it
         # rather than admit it and fail inside `allocate`
         assert bm.can_allocate(seq_factory([7, 7, 7])) < 0
+
+    def test_receive_lowering_checks_its_positions(self, monkeypatch, seq_factory):
+        # a P/D receive lowering its HBM hit (`lower_hit_to_receive`) asks each
+        # class for its share of the receive's positions, as `can_allocate` does
+        bm = _split_manager(monkeypatch, 32)
+        seq = seq_factory(list(range(1, 23)))
+        spans = []
+        monkeypatch.setattr(
+            bm,
+            "_has_page_units",
+            lambda count, protected=None, *, span=None: spans.append(span) or True,
+        )
+        probe = AdmissionProbe(
+            num_cached_blocks=4, block_hashes=[11, 12, 13, 14], num_new_blocks=2
+        )
+        assert bm.lower_hit_to_receive(probe, 1, seq)
+        assert spans == [bm._admission_span(seq)]
+        assert probe.num_cached_blocks == 1
 
     def test_append_needs_the_next_position_class(self, monkeypatch, seq_factory):
         bm = _split_manager(monkeypatch, 8)
@@ -288,14 +294,34 @@ def test_index_slot_mapping():
     assert split_index_slots(slots, P, 2).tolist() == [-1, -1, 1 * 128 + 7, -1]
 
 
-def test_split_region_addresses_only_its_rank():
-    region = KVTransferRegion(
-        base_addr=1000, total_bytes=8 * 10, unit_bytes=10, unit_split=(P, 2)
+def test_decode_metadata_builds_the_split_once(monkeypatch):
+    # the builder's persistent buffers get the step's split slots and
+    # `block_table // P`; every layer then reads them (`index_slot_mapping`)
+    with atom_without_aiter() as load:
+        sparse_attn = load("atom.model_ops.minimax_m3.sparse_attn")
+        _check_split_metadata(sparse_attn, monkeypatch)
+
+
+def _check_split_metadata(sparse_attn, monkeypatch):
+    monkeypatch.setattr(
+        sparse_attn, "build_n_valid_column_per_row", lambda *a, **k: None
     )
-    assert region.unit_addr(2) == 1000
-    assert region.unit_addr(6) == 1010
-    with pytest.raises(ValueError, match="not held by rank 2 of a 4-way split"):
-        region.unit_addr(3)
+    slot_out = torch.full((8,), 99, dtype=torch.int64)
+    table_out = torch.zeros(4, 4, dtype=torch.int32)
+    md = sparse_attn.make_sparse_decode_metadata(
+        seq_lens=torch.tensor([200, 100], dtype=torch.int32),
+        block_table=torch.tensor([[5, 9], [6, 0]], dtype=torch.int32),
+        slot_mapping=torch.tensor([5 * 128 + 3, 9 * 128, 6 * 128 + 7, -1]),
+        max_seq_len=200,
+        num_idx_heads=P,
+        index_block_table_out=table_out,
+        index_slot_mapping_out=slot_out,
+        index_cache_splits=P,
+        index_cache_rank=1,
+    )
+    assert md.index_slot_mapping.data_ptr() == slot_out.data_ptr()
+    assert md.index_slot_mapping.tolist() == [1 * 128 + 3, 2 * 128, -1, -1]
+    assert md.decode.index_block_table.tolist() == [[1, 2], [1, 0]]
 
 
 def test_producer_writes_each_block_to_its_rank_row():

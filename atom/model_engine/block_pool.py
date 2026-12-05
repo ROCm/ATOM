@@ -18,8 +18,7 @@ class _ResidueCountingSet(set):
 
     ``counts[r]`` is how many ids ``i`` with ``i % modulus == r`` are in the
     set, kept exact by `add` / `discard` / `remove`, the only mutations the
-    pool makes; every other mutating set method refuses rather than let a
-    count drift.
+    pool makes.
     """
 
     def __init__(self, ids: Iterable[int], modulus: int):
@@ -43,15 +42,6 @@ class _ResidueCountingSet(set):
         if block_id not in self:
             raise KeyError(block_id)
         self.discard(block_id)
-
-    def _uncounted(self, *args, **kwargs):
-        raise NotImplementedError(
-            "a residue-counting free set changes only through add / discard / remove"
-        )
-
-    pop = clear = update = difference_update = _uncounted
-    intersection_update = symmetric_difference_update = _uncounted
-    __ior__ = __isub__ = __iand__ = __ixor__ = _uncounted
 
 
 @dataclass(frozen=True)

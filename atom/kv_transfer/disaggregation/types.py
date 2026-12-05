@@ -279,13 +279,6 @@ class KVTransferRegion:
         return sizes
 
     def unit_addr(self, index: int) -> int:
-        if self.unit_split is not None:
-            splits, rank = self.unit_split
-            if index % splits != rank:
-                raise ValueError(
-                    f"unit {index} is not held by rank {rank} of a {splits}-way split"
-                )
-            return self.base_addr + (index // splits) * self.unit_bytes
         return self.base_addr + self.unit_offset(
             index, self.total_bytes, self.unit_bytes, self.reverse_indexed
         )

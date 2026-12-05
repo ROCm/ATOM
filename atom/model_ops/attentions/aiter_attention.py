@@ -330,6 +330,14 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             self.model_runner.forward_vars["sparse_attention_index_block_tables"] = (
                 torch.empty(self.max_bs, self.max_num_blocks_per_seq, **i32_kwargs)
             )
+            # this rank's index slots, as wide as the step's `slot_mapping`; not
+            # named `*slot_mapping`, which `cache_write_targets` takes for a
+            # CpuGpuBuffer (the builder derives it from the blanked slot mapping)
+            self.model_runner.forward_vars["sparse_attention_index_slots"] = (
+                torch.empty(
+                    self.max_num_batched_tokens, dtype=torch.int64, device=self.device
+                )
+            )
         self._index_scorers = (
             allocate_index_scorers(
                 self.model_runner.config,
@@ -411,6 +419,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                     self.max_bs,
                     self.max_num_blocks_per_seq,
                 )
+                shapes["sparse_attention_index_slots"] = (self.max_num_batched_tokens,)
         return shapes
 
     def set_aiter_persistent_worker_buffers(
@@ -749,16 +758,22 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             v_scale=module.v_scale,
         )
 
-    def _index_block_table_kwargs(self, prefix: str = "") -> dict:
+    def _split_index_kwargs(self, prefix: str = "") -> dict:
         """`make_sparse_decode_metadata`'s split-index-cache arguments: the
-        ``prefix`` ubatch's persistent buffer and the split count, or none."""
+        ``prefix`` ubatch's persistent buffers, the split count and this rank,
+        or none."""
         if self._index_cache_splits == 1:
             return {}
+        from atom.distributed.indexer_cp import get_indexer_cp_rank
+
+        var = self.model_runner.forward_vars
         return {
-            "index_block_table_out": self.model_runner.forward_vars[
+            "index_block_table_out": var[
                 f"{prefix}sparse_attention_index_block_tables"
             ],
+            "index_slot_mapping_out": var[f"{prefix}sparse_attention_index_slots"],
             "index_cache_splits": self._index_cache_splits,
+            "index_cache_rank": get_indexer_cp_rank(),
         }
 
     def _n_valid_column_per_row_buffer(self, prefix: str = "") -> torch.Tensor:
@@ -1045,7 +1060,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 max_query_len=1,
                 num_idx_heads=self._num_idx_heads,
                 n_valid_column_per_row_out=self._n_valid_column_per_row_buffer(),
-                **self._index_block_table_kwargs(),
+                **self._split_index_kwargs(),
                 index_scorer=self._index_scorers.get(""),
                 # a warmup's attention is skipped: nothing would consume the codes
                 qkv_chain=not skip_update,
@@ -1255,7 +1270,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 max_query_len=int(max_seqlen_q),
                 num_idx_heads=self._num_idx_heads,
                 n_valid_column_per_row_out=self._n_valid_column_per_row_buffer(),
-                **self._index_block_table_kwargs(),
+                **self._split_index_kwargs(),
                 # a split decode (cut before the builder runs, `_cut_ubatches`) runs only its
                 # micro-batches' metadata, each with the map of its own (`finish_ubatch`):
                 # the whole batch's would be a launch nobody reads
@@ -1303,7 +1318,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 n_valid_column_per_row_out=self._n_valid_column_per_row_buffer(
                     f"ub{ubatch_idx}_"
                 ),
-                **self._index_block_table_kwargs(f"ub{ubatch_idx}_"),
+                **self._split_index_kwargs(f"ub{ubatch_idx}_"),
                 # both ubatches' metadata are alive at once on one stream: a shared map
                 # would be overwritten by the second before the first one's layers ran
                 index_scorer=self._index_scorers.get(f"ub{ubatch_idx}_"),
@@ -1395,7 +1410,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 max_query_len=max_q_len,
                 num_idx_heads=self._num_idx_heads,
                 n_valid_column_per_row_out=self._n_valid_column_per_row_buffer(),
-                **self._index_block_table_kwargs(),
+                **self._split_index_kwargs(),
                 # a split bucket runs on its micro-batches' maps, as in `finish_decode`
                 index_scorer=(
                     None if decode_ubatch_slices else self._index_scorers.get("")

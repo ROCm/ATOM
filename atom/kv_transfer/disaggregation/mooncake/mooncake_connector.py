@@ -2557,17 +2557,14 @@ class MooncakeConnector(KVConnectorBase):
                     request_body["consumer_block_base_addrs_fp4"] = request_body.pop(
                         "consumer_block_base_addrs"
                     )
-            elif any(self._block_region_splits):
-                # A producer that predates split regions would write every
-                # block at `base + id * bpb`; publishing under a key only a
-                # current producer reads makes it fail the transfer instead.
-                request_body["consumer_base_addrs_split"] = self.kv_caches_base_addr
-                request_body["consumer_region_splits"] = [
-                    list(split) if split else None
-                    for split in self._block_region_splits
-                ]
             else:
                 request_body["consumer_base_addrs"] = self.kv_caches_base_addr
+                if any(self._block_region_splits):
+                    # Regions this rank holds only part of (`unit_split`).
+                    request_body["consumer_region_splits"] = [
+                        list(split) if split else None
+                        for split in self._block_region_splits
+                    ]
 
             write_request = msgpack.dumps(request_body)
 
@@ -3838,12 +3835,6 @@ class MooncakeConnector(KVConnectorBase):
         engine=None,
     ) -> bool:
         """Block-only RDMA transfer (MHA, MLA, and other block-indexed backends)."""
-        if "consumer_base_addrs" not in request_data:
-            # A consumer holding part of some regions (`consumer_region_splits`)
-            # publishes under its own key; see the consumer's request body.
-            request_data["consumer_base_addrs"] = request_data[
-                "consumer_base_addrs_split"
-            ]
         consumer_base_addrs = request_data["consumer_base_addrs"]
         consumer_splits = request_data.get("consumer_region_splits")
         deadline = request_data.get("_deadline")

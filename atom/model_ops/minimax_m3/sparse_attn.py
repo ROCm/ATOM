@@ -24,7 +24,7 @@ import triton.language as tl
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.attention import pa_fwd_asm_supports_arch
 
-from atom.model_ops.minimax_m3.geometry import SPARSE_BLOCK_SIZE
+from atom.model_ops.minimax_m3.geometry import SPARSE_BLOCK_SIZE, split_index_slots
 from atom.model_ops.minimax_m3.index_buffers import IndexScoreBuffers
 from atom.model_ops.minimax_m3.index_topk import (
     build_n_valid_column_per_row,
@@ -113,6 +113,11 @@ class MiniMaxM3SparseMetadata:
     index_scorer: IndexScoreBuffers | None = None
     """The FP4 (MXFP4 or NVFP4) index scorer's record for this step; None for any other
     index cache and on an empty batch (the scorer then refuses)."""
+    index_slot_mapping: torch.Tensor | None = None
+    """A split index cache's slots for `slot_mapping` (`split_index_slots`: this
+    rank's pages at row `p // splits`, -1 elsewhere), built once a decode step
+    into the builder's persistent buffer like `n_valid_column_per_row`; None on a
+    whole cache and on any step the decode builder did not build."""
     qkv_chain: bool = False
     """This step's chain-eligible sparse layers may run the QKV front chain
     (`minimax_m3/qkv_chain.py`): decided once per step here, True on a decode step
@@ -213,12 +218,16 @@ def make_sparse_decode_metadata(
     index_scorer: IndexScoreBuffers | None = None,
     qkv_chain: bool = True,
     index_block_table_out: torch.Tensor | None = None,
+    index_slot_mapping_out: torch.Tensor | None = None,
     index_cache_splits: int = 1,
+    index_cache_rank: int = 0,
 ) -> MiniMaxM3SparseMetadata:
-    """``index_block_table_out`` is the builder's persistent buffer for a split index
-    cache (``index_cache_splits`` > 1): ``block_table // index_cache_splits`` is written
-    into it here, every step outside the graph, as ``n_valid_column_per_row`` is, so a
-    captured scorer reads the step's rows at the pointer it baked in.
+    """``index_block_table_out`` and ``index_slot_mapping_out`` are the builder's
+    persistent buffers for a split index cache (``index_cache_splits`` > 1):
+    ``block_table // index_cache_splits`` and rank ``index_cache_rank``'s index slots
+    (``split_index_slots``) are written into them here, every step outside the graph,
+    as ``n_valid_column_per_row`` is, so a captured scorer and index writer read the
+    step's values at the pointers they baked in, and no layer recomputes them.
 
     ``index_scorer`` is the builder's FP4 (MXFP4 or NVFP4) index scorer record (None
     for any other index cache): the step's work map is built into its capacity buffer here, once, at
@@ -246,6 +255,14 @@ def make_sparse_decode_metadata(
             out=index_block_table,
         )
         decode.index_block_table = index_block_table
+        if index_slot_mapping_out is None:
+            raise ValueError("a split index cache needs index_slot_mapping_out")
+        index_slot_mapping = index_slot_mapping_out[: slot_mapping.numel()]
+        index_slot_mapping.copy_(
+            split_index_slots(slot_mapping, index_cache_splits, index_cache_rank)
+        )
+    else:
+        index_slot_mapping = None
     batch = seq_lens.shape[0]
     step_scorer = None
     if index_scorer is not None and batch > 0:
@@ -279,6 +296,7 @@ def make_sparse_decode_metadata(
             out=n_valid_column_per_row_out,
         ),
         index_scorer=step_scorer,
+        index_slot_mapping=index_slot_mapping,
         qkv_chain=qkv_chain,
     )
 
