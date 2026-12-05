@@ -4057,6 +4057,9 @@ class Config:
         # share one artifact, as they should.
         factors.append(bool(getattr(self.dcp_config, "indexer_dcp_only", False)))
         factors.append(self.enable_dp_attention)
+        # MiniMax-M3 TP MegaMoE: the paired layers' input norm is another op
+        # in the traced graph (`MiniMaxM3Model._wire_tp_small_moe`).
+        factors.append(("m3_tp_small_moe", envs.ATOM_M3_TP_SMALL_MOE))
         # Keep mixed attention dispatch/metadata artifacts separate from runs
         # that only admit homogeneous batches.
         factors.append(self.enable_mixed_prefill_decode)

@@ -410,6 +410,7 @@ def _small_moe(m3, world, monkeypatch, calls, tapped=False, pre_hooked=False):
         small_ok=lambda rows: 8 <= rows <= 128, forward_small=forward_small
     )
     monkeypatch.setattr(m3, "_mega_moe_tp", lambda: aiter)
+    monkeypatch.setattr(m3, "_tp_group_any", lambda flag: flag)  # the ranks agree
     moe = _moe(world.real_moe, SimpleNamespace(forward=forward))
     moe.experts = SimpleNamespace(
         w13_weight=1, w13_weight_scale=2, w2_weight=3, w2_weight_scale=4
@@ -551,7 +552,9 @@ def test_a_paired_layer_runs_its_input_norm_through_the_block_op(
     assert world.log == ["fused_allreduce_rmsnorm"]  # the post-attention norm
 
 
-@pytest.mark.parametrize("why", ["kept", "refused", "build failed", "switched off"])
+@pytest.mark.parametrize(
+    "why", ["kept", "refused", "build failed", "switched off", "another rank failed"]
+)
 def test_the_load_probe_keeps_the_chain_only_where_aiter_takes_it(
     m3, world, monkeypatch, why
 ):
@@ -574,7 +577,15 @@ def test_the_load_probe_keeps_the_chain_only_where_aiter_takes_it(
         m3._mega_moe_tp().forward_small = fail
     if why == "switched off":
         monkeypatch.setenv("ATOM_M3_TP_SMALL_MOE", "0")
+    asked = []
+    if why == "another rank failed":
+        # this rank's probe passes; a peer's did not: all ranks drop the chain
+        monkeypatch.setattr(
+            m3, "_tp_group_any", lambda flag: asked.append(flag) or True
+        )
     moe.post_load()
+    if why == "another rank failed":
+        assert asked == [False]
     if why == "kept":
         assert [c[1] for c in calls] == [m3.TP_SMALL_PROBE_ROWS]
         assert moe.tp_small_rows(64)
@@ -727,3 +738,20 @@ def test_a_block_pairs_with_a_bf16_or_mxfp8_input_norm_and_the_layer_asks_it(
     x = torch.ones(5, 8)
     layers[2].forward(None, x, torch.zeros_like(x))
     assert seen == ([] if input_norm == "per-token fp8" else [input_norm])
+
+
+def test_a_rank_without_chain_weights_still_votes_for_its_paired_block(
+    m3, world, monkeypatch
+):
+    """Every rank of a paired block joins the group verdict, also the one whose
+    aiter built no weights (it reports a failure); an unpaired block asks
+    nothing."""
+    moe = _small_moe(m3, world, monkeypatch, [])
+    asked = []
+    monkeypatch.setattr(m3, "_tp_group_any", lambda flag: asked.append(flag) or flag)
+    moe.tp_small = None
+    moe.post_load()
+    assert asked == [True] and moe.tp_small is None
+    moe.tp_small_layers = None
+    moe.post_load()
+    assert asked == [True]

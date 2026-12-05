@@ -70,3 +70,12 @@ def test_hash_ignores_settings_that_stay_out_of_the_graph():
 
 def test_hash_changes_with_mixed_prefill_decode():
     assert _hash(enable_mixed_prefill_decode=True) != _hash()
+
+
+def test_the_m3_tp_small_moe_switch_keys_the_compile_cache(monkeypatch):
+    # The switch changes the traced graph (the paired layers' input norm op):
+    # a restart with the other setting must not reuse the compiled artifact.
+    monkeypatch.setenv("ATOM_M3_TP_SMALL_MOE", "1")
+    on = _hash()
+    monkeypatch.setenv("ATOM_M3_TP_SMALL_MOE", "0")
+    assert _hash() != on

@@ -196,6 +196,16 @@ def _tp_mega_layer(config: PretrainedConfig, layer_id: int) -> bool:
 TP_SMALL_PROBE_ROWS = 8
 
 
+def _tp_group_any(flag: bool) -> bool:
+    """Whether any rank of the TP group passed a true ``flag`` (one collective
+    on its CPU group; every rank must call it)."""
+    from aiter.dist.parallel_state import get_tp_group
+
+    from atom.distributed.group_agreement import group_max
+
+    return bool(group_max(int(flag), get_tp_group().cpu_group))
+
+
 def _mega_moe_tp():
     """aiter's `MegaMoeTP` where it has the small-M entries that serve the
     decode-size steps (`MiniMaxM3MoE.tp_small_rows`); None on an aiter
@@ -571,17 +581,18 @@ class MiniMaxM3MoE(nn.Module):
         decode-size chain only where it is still wanted and aiter takes this
         block's weights (one eager step, outside any graph capture); else
         MegaMoE on every step."""
-        if self.tp_small is None:
-            return
         # (Decided afresh on every load: a weight-cache hit restores the
         # exporting process's buffers. And the pairing was made at
         # construction: an online quant recipe (ptpc FP8) can turn the next
         # layer's input norm into the quantizing one, which reads this block's
         # output as all-reduced.)
-        nxt = self.tp_small_layers[1] if self.tp_small_layers else None
+        paired = envs.ATOM_M3_TP_SMALL_MOE and self.tp_small_layers is not None
+        nxt = self.tp_small_layers[1] if paired else None
         why = None
-        if not envs.ATOM_M3_TP_SMALL_MOE or nxt is None:
+        if not paired:
             why = "switched off"
+        elif self.tp_small is None:
+            why = "no chain weights on this rank"
         elif not _tp_small_norm_ok(nxt):
             why = "the next layer's input norm quantizes per token"
         else:
@@ -598,7 +609,13 @@ class MiniMaxM3MoE(nn.Module):
                 RuntimeError,
             ) as error:  # refused operands, a kernel build
                 why = f"{type(error).__name__}: {error}"
-        if why is not None:
+        # One verdict for the TP group (every rank of a paired block asks, in
+        # the same order): a rank that dropped the chain alone would enter the
+        # MegaMoE collective while its peers run the chain and the next norm's
+        # all-reduce.
+        if paired and _tp_group_any(why is not None) and why is None:
+            why = "another TP rank does not serve them"
+        if why is not None and self.tp_small is not None:
             for name in self.tp_small:
                 delattr(self, f"tp_small_{name}")
             self.tp_small = None
