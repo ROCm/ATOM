@@ -631,6 +631,9 @@ def test_held_back_requests_do_not_report_prefill_demand_to_the_delayer():
     class _Delayer:
         max_queue_ms = 10.0
 
+        def protects_decode(self, n):
+            return False
+
         def should_allow_prefill(self, **kw):
             seen.append(kw)
             return PrefillDecision(allow=False, prefillable_ranks=0)
