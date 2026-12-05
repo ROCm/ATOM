@@ -548,9 +548,10 @@ def test_the_two_selectors_agree_where_the_dispatch_switches(monkeypatch):
 
     The dispatch claims only that aiter computes the same answer more cheaply,
     so agreement is the property. 262144 tokens is 2048 columns, the first
-    width `_aiter_selector_wins` takes with emission on
-    (`_AITER_MIN_WIDTH_WITH_EMIT`, in decode and prefill alike; prefill without
-    emission switches at `_AITER_MIN_PREFILL_WIDTH`, exercised below).
+    width `_aiter_selector_wins` takes with emission on in decode
+    (`_AITER_MIN_WIDTH_WITH_EMIT`). A gfx950 prefill switches by work instead
+    (selector rows * width per CU, or a row wider than W2048, with emission;
+    `_AITER_MIN_PREFILL_WIDTH` without, exercised below).
     """
     from atom.model_ops.minimax_m3 import index_topk as m2
     from atom.model_ops.minimax_m3.sparse_attn import make_sparse_decode_metadata
