@@ -191,12 +191,16 @@ def _tp_mega_layer(config: PretrainedConfig, layer_id: int) -> bool:
     )
 
 
-# The rows aiter's decode MoE chain serves (`MiniMaxM3MoE.tp_small_rows`):
-# 1-16 requests of a DSpark k=7 decode step (the mono path, where enabled,
-# takes the smallest of them itself); above it MegaMoE is the faster kernel.
-TP_SMALL_ROWS = (8, 128)
-# The row counts probed at load: the window's ends and a middle bucket.
-TP_SMALL_PROBE_ROWS = (8, 64, 128)
+# The row count probed at load for MegaMoeTP's decode-size chain (`post_load`).
+TP_SMALL_PROBE_ROWS = 8
+
+
+def _mega_moe_tp():
+    """aiter's `MegaMoeTP`, whose static small-M entries serve the decode-size
+    steps (`MiniMaxM3MoE.tp_small_rows`)."""
+    from aiter.ops.flydsl.mega_moe_tp import MegaMoeTP
+
+    return MegaMoeTP
 
 
 def _rope_theta(config: PretrainedConfig) -> float:
@@ -425,17 +429,14 @@ class MiniMaxM3MoE(nn.Module):
         self.tp_mega = _tp_mega_layer(config, layer_id)
         self.tp_mega_shared: dict[str, torch.Tensor] | None = None
         self.tp_mega_backend = None
-        # TP MegaMoE's decode-size steps on aiter's decode MoE chain instead
-        # (`tp_small_rows`): the chain's shared-expert weights and router
-        # tensors (`process_weights_after_loading`; None: MegaMoE on every
-        # step), and (this block's layer, the next one) -- a tuple, so neither
+        # TP MegaMoE's decode-size steps (`tp_small_rows`) run aiter's chain of
+        # ordinary launches (`MegaMoeTP.forward_small`), TP-partial: its
+        # operands (`MegaMoeTP.small_weights`; None: the kernel on every step)
+        # and (this block's layer, the next one) -- a tuple, so neither
         # registers as a submodule -- wired by the model where the next
-        # layer's input norm can all-reduce this block's TP-partial output.
+        # layer's input norm can all-reduce this block's output.
         self.tp_small: dict[str, torch.Tensor] | None = None
         self.tp_small_layers: tuple[nn.Module, nn.Module] | None = None
-        # (Row ids per row count, for the pad-row mask: built on the first such
-        # step, a capture warmup included -- the buffer outlives the graph.)
-        self._tp_small_row_ids: dict[int, torch.Tensor] = {}
         if self.tp_mega:
             if self.fuse_shared_experts or not getattr(config, "n_shared_experts", 0):
                 raise ValueError(
@@ -475,38 +476,27 @@ class MiniMaxM3MoE(nn.Module):
         self.tp_small = self._tp_small_weights(gate_up, down)
 
     def _tp_small_weights(self, gate_up, down) -> dict[str, torch.Tensor] | None:
-        """aiter's decode MoE chain (`moe_route_quant` + `fused_moe` with
-        ``shared_folded``) for this block's decode-size steps: the MXFP8 shared
-        expert in the chain's layout ((16, 16)-shuffled E4M3FN weights,
-        row-major E8M0 scales) and the router's fp32 weight and bias. None:
-        switched off, or this aiter has no chain."""
+        """`MegaMoeTP.small_weights` of this block: what its decode-size chain
+        keeps of the shared expert and the router. None: switched off, an
+        unpaired block, or an aiter / GPU without the chain."""
         bias = getattr(self, "e_score_correction_bias", None)
-        # (Unpaired -- the last layer's block, or before a quantizing input
-        # norm -- no step would use them: no buffers.)
+        build = getattr(_mega_moe_tp(), "small_weights", None)
         if (
             not envs.ATOM_M3_TP_SMALL_MOE
             or bias is None
+            or build is None
             or self.tp_small_layers is None
         ):
             return None
-        try:
-            from aiter.fused_moe import moe_route_quant  # noqa: F401
-            from aiter.ops.shuffle import shuffle_weight
-        except ImportError:
-            return None
-        fp8, e8m0 = torch.float8_e4m3fn, torch.float8_e8m0fnu
-        w1 = shuffle_weight(gate_up.weight.data.view(fp8), layout=(16, 16))
-        w2 = shuffle_weight(down.weight.data.view(fp8), layout=(16, 16))
-        w1.is_shuffled = w2.is_shuffled = True
-        small = {
-            "shared_w1": w1,
-            "shared_w2": w2,
-            "shared_w1_scale": gate_up.weight_scale.data.clone().view(e8m0),
-            "shared_w2_scale": down.weight_scale.data.clone().view(e8m0),
-            "router_weight": self.gate.weight.detach().float().contiguous(),
-            "router_bias": bias.detach().float().contiguous(),
-        }
-        for name, tensor in small.items():
+        small = build(
+            gate_up.weight.data,
+            gate_up.weight_scale.data,
+            down.weight.data,
+            down.weight_scale.data,
+            self.gate.weight.detach(),
+            bias.detach(),
+        )
+        for name, tensor in (small or {}).items():
             self.register_buffer(f"tp_small_{name}", tensor, persistent=False)
         return small
 
@@ -528,134 +518,74 @@ class MiniMaxM3MoE(nn.Module):
         )
 
     def tp_small_rows(self, rows: int) -> bool:
-        """Whether a ``rows``-row step runs aiter's decode MoE chain instead of
-        the MegaMoE kernel, its output then TP-partial: the chain's row window,
-        where the next layer's input norm all-reduces this block's output
-        (`tp_small_layers`), outside TBO (the two micro-batches would share
-        the chain's buffers) and not where a hook reads this block's output as
-        all-reduced (a DSpark tap on this layer, a pre-hook on the next). A pure function of the step,
-        so `tp_mega_forward` and `tp_mega_next_norm` agree without any state."""
-        if self.tp_small is None or self.tp_small_layers is None:
+        """Whether a ``rows``-row step runs `MegaMoeTP.forward_small` instead
+        of the MegaMoE kernel, its output then TP-partial: a row count aiter
+        serves that way (`MegaMoeTP.small_ok`), outside TBO (the two
+        micro-batches would share the chain's buffers) and not where a hook
+        reads this block's output as all-reduced (a DSpark tap on this layer,
+        a pre-hook on the next). A pure function of the step, so
+        `tp_mega_forward` and `tp_mega_next_norm` agree without any state."""
+        if self.tp_small is None:
             return False
-        if not TP_SMALL_ROWS[0] <= rows <= TP_SMALL_ROWS[1]:
-            return False
-        # (A hook on this layer's output, or a pre-hook on the next layer's
-        # input, reads the block's output as all-reduced -- as `sp_prefill`.)
         layer, nxt = self.tp_small_layers
         hooked = layer._forward_hooks or nxt._forward_pre_hooks
-        return not ubatching.tbo_active() and not hooked
+        return (
+            _mega_moe_tp().small_ok(rows) and not ubatching.tbo_active() and not hooked
+        )
 
     def _tp_small_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """The block's TP-partial output of a decode-size step: aiter's decode
-        chain, or the standard path (TP-partial as well, so the next layer's
-        norm is the same) for a row count the chain does not serve -- the
-        graph buckets' are probed at load (`post_load`)."""
+        """The block's TP-partial output of a decode-size step. A graph
+        bucket's pad rows are masked inside the launches (``num_valid_rows``)."""
         from atom.utils.forward_context import pass_scheduled_tokens_gpu
 
-        # A graph bucket's pad rows hold stale activations. The chain takes no
-        # row count: zero them, so they route like any other finite row.
-        rows = hidden_states.shape[0]
-        valid = pass_scheduled_tokens_gpu(rows)
-        if valid is not None:
-            row_ids = self._tp_small_row_ids.get(rows)
-            if row_ids is None:
-                row_ids = torch.arange(rows, device=hidden_states.device).view(rows, 1)
-                self._tp_small_row_ids[rows] = row_ids
-            hidden_states = torch.where(
-                row_ids < valid.view(1, 1),
-                hidden_states,
-                torch.zeros((), dtype=hidden_states.dtype, device=hidden_states.device),
-            )
-        try:
-            output = self._tp_small_chain(hidden_states)
-        except NotImplementedError:
-            output = None
-        return self._forward(hidden_states) if output is None else output
-
-    def _tp_small_chain(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
-        """aiter's decode MoE chain: router + top-k + activation quant
-        (`moe_route_quant`), then the routed experts with the MXFP8 shared
-        expert folded in (`fused_moe`, ``shared_folded``) -> the TP-partial
-        output; None (or NotImplementedError) where aiter serves no such
-        step."""
-        from aiter import ActivationType, QuantType
-        from aiter.fused_moe import fused_moe, moe_route_quant
-
-        small, experts = self.tp_small, self.experts
-        routed = moe_route_quant(
+        experts = self.experts
+        return _mega_moe_tp().forward_small(
             hidden_states,
-            small["router_weight"],
-            small["router_bias"],
+            experts.w13_weight,
+            experts.w13_weight_scale,
+            experts.w2_weight,
+            experts.w2_weight_scale,
+            self.tp_small,
             float(self.routed_scaling_factor),
-        )
-        if routed is None:
-            return None
-        (fp4, fp4_scale), shared_a1, topk_weights, topk_ids = routed
-        w13, w2 = experts.w13_weight, experts.w2_weight
-        return fused_moe(
-            fp4,
-            w13,
-            w2,
-            topk_weights,
-            topk_ids,
-            activation=ActivationType.Swiglu,
-            quant_type=QuantType.per_1x32,
-            w1_scale=experts.w13_weight_scale.view(w13.shape[0], w13.shape[1], -1),
-            w2_scale=experts.w2_weight_scale.view(w2.shape[0], w2.shape[1], -1),
-            a1_scale=fp4_scale,
-            shared_a1=shared_a1,
-            shared_folded=True,
-            swiglu_limit=experts.swiglu_limit,
-            shared_w1=small["shared_w1"],
-            shared_w2=small["shared_w2"],
-            shared_w1_scale=small["shared_w1_scale"],
-            shared_w2_scale=small["shared_w2_scale"],
+            num_valid_rows=pass_scheduled_tokens_gpu(hidden_states.shape[0]),
         )
 
     def post_load(self) -> None:
-        """Once every weight is final (`run_post_load_hooks`): run aiter's
-        decode chain once per graph-bucket row count of its window, outside
-        any graph capture -- its kernels and derived weights are built here --
-        and keep it only if aiter serves them all; else MegaMoE on every
-        step, as without the chain."""
+        """Once every weight is final (`run_post_load_hooks`): keep the
+        decode-size chain only where it is still wanted and aiter takes this
+        block's weights (one eager step, outside any graph capture); else
+        MegaMoE on every step."""
         if self.tp_small is None:
             return
-        if not envs.ATOM_M3_TP_SMALL_MOE or self.tp_small_layers is None:
-            # (decided afresh on every load: a weight-cache hit restores the
-            # exporting process's buffers, whatever this process's switch says)
-            self._drop_tp_small()
-            return
-        nxt = self.tp_small_layers[1]
-        if _fused_ar_rms_quant(nxt.self_attn.qkv_proj, nxt.input_ar_mxfp8):
-            # The pairing was made at construction; an online quant recipe
-            # (ptpc FP8) turns the next layer's qkv_proj into a per-token FP8
-            # consumer at load. Its input norm then takes the quantizing
-            # branch, which reads this block's output as all-reduced.
-            self._drop_tp_small()
-            return
-        weight = self.tp_small["router_weight"]
+        # (Decided afresh on every load: a weight-cache hit restores the
+        # exporting process's buffers. And the pairing was made at
+        # construction: an online quant recipe (ptpc FP8) can turn the next
+        # layer's input norm into the quantizing one, which reads this block's
+        # output as all-reduced.)
+        nxt = self.tp_small_layers[1] if self.tp_small_layers else None
         why = None
-        try:
-            for rows in TP_SMALL_PROBE_ROWS:
-                hidden = torch.zeros(
-                    (rows, weight.shape[1]), dtype=torch.bfloat16, device=weight.device
-                )
-                if self._tp_small_chain(hidden) is None:
-                    why = f"aiter's router chain serves no {rows}-row step"
-                    break
-        except NotImplementedError as error:
-            why = str(error)
+        if not envs.ATOM_M3_TP_SMALL_MOE or nxt is None:
+            why = "switched off"
+        elif _fused_ar_rms_quant(nxt.self_attn.qkv_proj, nxt.input_ar_mxfp8):
+            why = "the next layer's input norm quantizes"
+        else:
+            gate = self.gate.weight
+            hidden = torch.zeros(
+                (TP_SMALL_PROBE_ROWS, gate.shape[1]),
+                dtype=torch.bfloat16,
+                device=gate.device,
+            )
+            try:
+                self._tp_small_forward(hidden)
+            except ValueError as error:
+                why = str(error)
         if why is not None:
-            self._drop_tp_small()
-            logger.warning(
+            for name in self.tp_small:
+                delattr(self, f"tp_small_{name}")
+            self.tp_small = None
+            logger.info(
                 "%s: decode-size steps stay on MegaMoE (%s)", self.layer_name, why
             )
-
-    def _drop_tp_small(self) -> None:
-        """MegaMoE on every step from here on: the chain's buffers are freed."""
-        for name in self.tp_small or ():
-            delattr(self, f"tp_small_{name}")
-        self.tp_small = None
 
     def tp_mega_next_norm(
         self, hidden_states: torch.Tensor, residual: torch.Tensor
