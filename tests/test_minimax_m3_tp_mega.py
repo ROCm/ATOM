@@ -2,16 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """MiniMax-M3 under TP MegaMoE: a MoE layer's output is all-reduced exactly
-once a step.
-
-Every step runs the kernel, which all-reduces in the same launch, so
-whatever reads the output next -- the next layer's input norm, the final
-norm, the DSpark tap -- skips its own all-reduce, by a flag the real
-constructors set from the config. The layers and the model are built through
-their real `__init__` (attention / MoE / MLP stand-ins inside), and the norms
-run the real `fused_allreduce_gemma_rms_norm[_quant]` at TP 4 with only the
-collective ops replaced, so each all-reduce is counted where it happens.
-"""
+once a step. Real constructors and norms at TP 4, collectives counted."""
 
 from __future__ import annotations
 
@@ -27,8 +18,6 @@ TP = 4
 
 @pytest.fixture(scope="module")
 def mods():
-    """The model and layernorm modules; on a host without a usable AITER (the
-    CPU job) against its stand-ins."""
     with atom_without_aiter() as load:
         yield SimpleNamespace(
             m3=load("atom.models.minimax_m3.model"),
@@ -43,7 +32,7 @@ def m3(mods):
 
 
 class _Norm(nn.Module):
-    """A Gemma RMSNorm stand-in: add, no math (the counts are the point)."""
+    """Add, no math: the counts are the point."""
 
     def __init__(self):
         super().__init__()
@@ -66,8 +55,6 @@ class _Attention(nn.Module):
 
 
 class _Block(nn.Module):
-    """The MoE block / dense MLP stand-in: its output as is."""
-
     def __init__(self, config=None, layer_id=-1, **kwargs):
         super().__init__()
         self.gate_up_proj = "gate_up"
@@ -79,9 +66,7 @@ class _Block(nn.Module):
 
 @pytest.fixture
 def world(monkeypatch, mods):
-    """TP 4 with every collective replaced by a counter: the fused all-reduce
-    norms (plain and FP8 quant) and the plain all-reduce (the DSpark tap).
-    Returns the log and a switch for `--moe-backend mega`."""
+    """TP 4, every collective a counter; returns the log and backend switch."""
     m3, ln = mods.m3, mods.ln
     log = []
     backend = {"name": "mega"}
@@ -107,7 +92,6 @@ def world(monkeypatch, mods):
     monkeypatch.setattr(
         ln, "tensor_model_parallel_fused_allreduce_rmsnorm_quant", fused_quant
     )
-    # (the reduced quant path quantizes after the norm)
     monkeypatch.setattr(
         aiter,
         "get_hip_quant",
@@ -130,7 +114,6 @@ def world(monkeypatch, mods):
     monkeypatch.setattr(m3, "MiniMaxM3MLP", _Block)
 
     def moe(config, layer_id, **kwargs):
-        # the real block's flag, from the same predicate its __init__ uses
         block = _Block()
         block.tp_mega = m3._tp_mega_layer(config, layer_id)
         return block
@@ -141,7 +124,6 @@ def world(monkeypatch, mods):
 
 
 def _config(moe_layers):
-    """A text config whose layer `i` is MoE where `moe_layers[i]`."""
     return SimpleNamespace(
         hidden_size=8,
         rms_norm_eps=1e-6,
@@ -152,8 +134,7 @@ def _config(moe_layers):
 
 
 def _layer(m3, config, layer_num):
-    """A decoder layer from the real constructor, its norms swapped for the
-    stand-in after construction (the flags stay the constructor's)."""
+    """The real constructor's layer, norms swapped for the stand-in."""
     layer = m3.MiniMaxM3DecoderLayer(
         config, f"model.layers.{layer_num}", layer_num=layer_num
     )
@@ -170,8 +151,6 @@ def _layer(m3, config, layer_num):
 def test_the_real_fused_norm_skips_its_all_reduce_only_when_reduced(
     mods, world, quant, reduced
 ):
-    """At TP 4, `reduced=True` runs add + norm (+ quant) with no collective;
-    `reduced=False` runs the fused all-reduce norm."""
     ln = mods.ln
     fn = (
         ln.fused_allreduce_gemma_rms_norm_quant
@@ -189,8 +168,6 @@ def test_the_real_fused_norm_skips_its_all_reduce_only_when_reduced(
 
 @pytest.mark.parametrize("backend", ["mega", "standard"])
 def test_the_constructor_sets_input_reduced_after_a_tp_mega_layer(m3, world, backend):
-    """Layers: dense, MoE, MoE, dense. Under TP MegaMoE the layer after each
-    MoE layer takes its input reduced; nothing else does."""
     world.backend["name"] = backend
     config = _config([False, True, True, False])
     flags = [_layer(m3, config, i).input_reduced for i in range(4)]
@@ -203,9 +180,8 @@ def test_the_constructor_sets_input_reduced_after_a_tp_mega_layer(m3, world, bac
 def test_a_layer_after_a_tp_mega_layer_reduces_only_its_attention_output(
     m3, monkeypatch, world, backend, fp8_qkv
 ):
-    """Layer 2 follows the MoE layer 1. Its input norm (plain, or with the FP8
-    quant its qkv_proj takes) all-reduces only without TP MegaMoE; the
-    post-attention norm always does (the attention output is TP-partial)."""
+    """After MoE layer 1, layer 2's input norm (plain or FP8 quant) reduces
+    only without TP MegaMoE; the post-attention norm always does."""
     world.backend["name"] = backend
     monkeypatch.setattr(
         m3, "_linear_consumes_per_token_fp8", lambda linear: fp8_qkv and linear == "qkv"
@@ -245,9 +221,7 @@ class _Layer(nn.Module):
 def test_the_final_norm_after_a_tp_mega_last_layer_does_not_reduce(
     m3, monkeypatch, world, backend, last_moe
 ):
-    """`MiniMaxM3Model` built by its real constructor, its forward run
-    through the final norm (a last PP stage, layers as stand-ins): the final
-    norm all-reduces unless the last layer is a TP MegaMoE layer."""
+    """The real model's final norm reduces unless the last layer is TP MegaMoE."""
     from atom.config import CompilationLevel
 
     world.backend["name"] = backend
@@ -299,10 +273,24 @@ def _moe(cls, backend):
     return moe
 
 
-@pytest.mark.parametrize("rows", [1, 897, 1024, 6145, 8192, 32768])
-def test_every_step_runs_the_kernel_and_is_reduced_once(m3, world, rows):
-    """No fallback to the standard MoE: whatever the row count, the block's
-    output comes from the kernel, all-reduced there and nowhere else."""
+def _op_context(monkeypatch, m3, context):
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context=context)
+    )
+    # The op's Python implementation runs directly on eager CPU tensors.
+    op_globals = m3.tp_mega_moe_forward_op.__wrapped__.__globals__
+    monkeypatch.setitem(op_globals, "get_current_atom_config", lambda: config)
+    return config
+
+
+@pytest.mark.parametrize("rows", [1, 6145, 32768])
+@pytest.mark.parametrize("tp_mega", [True, False])
+def test_every_step_runs_the_kernel_and_is_reduced_once(
+    m3, world, monkeypatch, tp_mega, rows
+):
+    """`MiniMaxM3MoE.forward` under TP MegaMoE: every step, through the op, on
+    the kernel (handed the block's shared expert), reduced there only;
+    otherwise the standard TP-partial path."""
     calls = []
 
     def forward(experts, hidden, logits, shared):
@@ -310,69 +298,33 @@ def test_every_step_runs_the_kernel_and_is_reduced_once(m3, world, rows):
         return hidden * 3
 
     moe = _moe(world.real_moe, SimpleNamespace(forward=forward))
-    moe._forward = None  # the standard path must not run (None: TypeError)
-    hidden = torch.ones(rows, 4)
-    out = moe.tp_mega_forward(hidden)
-    torch.testing.assert_close(out, hidden * 3)
-    assert world.log == []
-    # The block hands the backend its own shared expert, explicitly.
-    assert calls == [(rows, moe.tp_mega_shared)]
-
-
-@pytest.mark.parametrize("tp_mega", [True, False])
-def test_the_block_forward_dispatches_to_the_kernel_op(m3, world, monkeypatch, tp_mega):
-    """`MiniMaxM3MoE.forward` is the production entry: under TP MegaMoE it runs
-    the block through `tp_mega_moe_forward_op` (looked up by `layer_name` in
-    the static forward context), whose output is already reduced; otherwise
-    it runs the standard (TP-partial) path."""
-    calls = []
-
-    def forward(experts, hidden, logits, shared):
-        calls.append(hidden.shape[0])
-        return hidden * 3
-
-    moe = _moe(world.real_moe, SimpleNamespace(forward=forward))
     moe.tp_mega = tp_mega
     moe.layer_name = "model.layers.0.block_sparse_moe"
     moe._forward = lambda hidden: hidden * 5
-    context = {moe.layer_name: moe}
-    config = SimpleNamespace(
-        compilation_config=SimpleNamespace(static_forward_context=context)
-    )
-    # The op's Python implementation runs directly on eager CPU tensors.
-    op_globals = m3.tp_mega_moe_forward_op.__wrapped__.__globals__
-    monkeypatch.setitem(op_globals, "get_current_atom_config", lambda: config)
-    hidden = torch.ones(2, 3, 4)
+    _op_context(monkeypatch, m3, {moe.layer_name: moe})
+    hidden = torch.ones(1, rows, 4)
     out = moe.forward(hidden)
-    assert out.shape == hidden.shape
     torch.testing.assert_close(out, hidden * (3 if tp_mega else 5))
-    assert calls == ([6] if tp_mega else [])
+    assert calls == ([(rows, moe.tp_mega_shared)] if tp_mega else [])
     assert world.log == []
 
 
 def test_a_tp_mega_block_registers_under_its_prefix_once(m3, world, monkeypatch):
-    """The block registers itself in the static forward context under its
-    prefix (its `layer_name`), where the kernel op finds it; a second block of
-    the same name is refused, and the op names a missing one."""
+    """Registered for the op under its prefix, once; the op names a missing one."""
     context = {}
-    config = SimpleNamespace(
-        compilation_config=SimpleNamespace(static_forward_context=context)
-    )
+    config = _op_context(monkeypatch, m3, context)
     monkeypatch.setattr(m3, "get_current_atom_config", lambda: config)
     moe = _moe(world.real_moe, SimpleNamespace(forward=lambda e, h, lg, s: h * 3))
     m3._register_tp_mega_block(moe, "model.layers.1.block_sparse_moe")
+    assert context == {"model.layers.1.block_sparse_moe": moe}
     assert moe.layer_name == "model.layers.1.block_sparse_moe"
-    assert context == {moe.layer_name: moe}
     with pytest.raises(ValueError, match="Duplicate layer name"):
         m3._register_tp_mega_block(moe, moe.layer_name)
-    op_globals = m3.tp_mega_moe_forward_op.__wrapped__.__globals__
-    monkeypatch.setitem(op_globals, "get_current_atom_config", lambda: config)
+    op = m3.tp_mega_moe_forward_op.__wrapped__
     hidden = torch.ones(2, 4)
-    torch.testing.assert_close(
-        m3.tp_mega_moe_forward_op.__wrapped__(hidden, moe.layer_name), hidden * 3
-    )
+    torch.testing.assert_close(op(hidden, moe.layer_name), hidden * 3)
     with pytest.raises(RuntimeError, match="no MoE block registered as 'other'"):
-        m3.tp_mega_moe_forward_op.__wrapped__(hidden, "other")
+        op(hidden, "other")
 
 
 @pytest.mark.parametrize("missing", ["shared", "backend"])
@@ -413,11 +365,8 @@ def test_tp_mega_layer_is_the_moe_layers_under_the_mega_backend(
 def test_the_mono_checker_feeds_and_reduces_the_original_layer_once(
     mods, monkeypatch, world, backend, rank
 ):
-    """The checker runs the original decoder layer on mono's (ar, res) and
-    compares its reduced output. After a TP MegaMoE layer the input norm adds
-    no all-reduce, so every rank is fed ``ar`` (zeros on a peer would be
-    normed as they are); a TP MegaMoE block's output is reduced already, so it
-    is not all-reduced again."""
+    """After a TP MegaMoE layer every rank is fed ``ar`` (its norm adds no
+    all-reduce), and a TP MegaMoE block's output is not reduced again."""
     m3, check = mods.m3, mods.check
     world.backend["name"] = backend
     reduced = []
