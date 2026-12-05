@@ -19,7 +19,7 @@ ATOM#3810 -> #4139).
 
 Blind spots, by construction (the artifact header repeats them): a name with more
 than one def in the old file or the merged tree (`forward`, `build`, ...); dunders; a
-def or class under a decorator outside _SAFE_DECOS (`@support_torch_compile`,
+def or class under a decorator outside SAFE_DECOS (`@support_torch_compile`,
 `@property`, `@dataclass`, functools wrappers); a narrowed method whose name is a
 builtin or tensor method (`reshape`); indirect calls (`partial`, callbacks). Rust is
 arity only.
@@ -34,6 +34,7 @@ import ast
 import collections
 import re
 
+from _call_names import COMMON_METHODS, PY_NOT_CALLS, SAFE_DECOS
 from _gitobj import (
     OID,
     NotRun,
@@ -51,142 +52,6 @@ from _rust_calls import RsSig, removed_hits, rs_bad_calls, rs_sigs
 from triage import parse
 
 Sig = collections.namedtuple("Sig", "name path line pos varargs kwonly varkw kind")
-_SAFE_DECOS = frozenset(
-    [
-        "staticmethod",
-        "classmethod",
-        "no_grad",
-        "inference_mode",
-        "lru_cache",
-        "cache",
-        "abstractmethod",
-        "override",
-        "final",
-        "disable",
-    ]
-)
-_PY_NOT_CALLS = frozenset(
-    [
-        "if",
-        "elif",
-        "while",
-        "for",
-        "return",
-        "not",
-        "and",
-        "or",
-        "in",
-        "is",
-        "print",
-        "len",
-        "isinstance",
-        "super",
-        "type",
-        "str",
-        "int",
-        "float",
-        "bool",
-        "dict",
-        "list",
-        "set",
-        "tuple",
-        "range",
-        "getattr",
-        "setattr",
-        "hasattr",
-        "enumerate",
-        "zip",
-        "min",
-        "max",
-        "sorted",
-    ]
-)
-# A narrowed METHOD is matched by name on any receiver, so a name every tensor, list
-# or dict also has would match every `.reshape(` in the tree. Those are not checked.
-TENSOR_METHODS = frozenset(
-    [
-        "reshape",
-        "view",
-        "permute",
-        "transpose",
-        "contiguous",
-        "to",
-        "cuda",
-        "cpu",
-        "item",
-        "tolist",
-        "size",
-        "numel",
-        "sum",
-        "mean",
-        "max",
-        "min",
-        "expand",
-        "repeat",
-        "copy_",
-        "fill_",
-        "zero_",
-        "add",
-        "mul",
-        "sub",
-        "div",
-        "clone",
-        "detach",
-        "float",
-        "half",
-        "bfloat16",
-        "int",
-        "long",
-        "bool",
-        "type",
-        "flatten",
-        "squeeze",
-        "unsqueeze",
-        "split",
-        "chunk",
-        "narrow",
-        "index_select",
-        "gather",
-        "scatter",
-        "masked_fill",
-        "argmax",
-        "topk",
-        "sort",
-        "stride",
-        "dim",
-        "forward",
-        "update",
-        "get",
-        "pop",
-        "append",
-        "extend",
-        "insert",
-        "keys",
-        "values",
-        "items",
-        "setdefault",
-        "format",
-        "encode",
-        "decode",
-        "join",
-        "strip",
-        "read",
-        "write",
-        "close",
-        "run",
-        "start",
-        "stop",
-        "reset",
-        "build",
-        "apply",
-        "register",
-        "load",
-        "save",
-    ]
-)
-COMMON_METHODS = TENSOR_METHODS | frozenset(
-    n for t in (list, dict, str, set, tuple, bytes) for n in dir(t)
-)
 BLIND_SPOTS = (
     "not checked by construction: names with more than one def (old file or merged "
     "tree), dunders, defs/classes under decorators other than "
@@ -237,9 +102,9 @@ def _deco_name(d):
 
 def _py_sig(fn, cls, path):
     """The signature a call to `fn` binds to (self/cls dropped), or None when a
-    decorator outside _SAFE_DECOS may change it."""
+    decorator outside SAFE_DECOS may change it."""
     decos = {_deco_name(d) for d in fn.decorator_list}
-    if decos - _SAFE_DECOS:
+    if decos - SAFE_DECOS:
         return None
     a = fn.args
     params = list(a.posonlyargs) + list(a.args)
@@ -524,7 +389,7 @@ def added_calls(diff_text):
         for x in f["add"]:
             code = x.split("#")[0] if path.endswith(".py") else x.split("//")[0]
             names |= set(re.findall(r"(?<![\w])([A-Za-z_]\w{3,})\s*\(", code))
-    return texts, names - _PY_NOT_CALLS
+    return texts, names - PY_NOT_CALLS
 
 
 def _raising_spans(tree):
