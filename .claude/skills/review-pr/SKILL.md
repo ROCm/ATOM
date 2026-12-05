@@ -51,9 +51,10 @@ whole, not its hunks.
 
 **Round** is on the Scope line `fetch.sh` prints. `_scope.py` counts it from the REST
 reviews (`reviews.jsonl`): one more than the heads (`commit_id`) this skill reviewed
-before, as the login it posts under, each review carrying its hidden block. A
-maintainer's review is not a round. The last round's open findings are in `prior.jsonl`,
-read from the newest such review's block.
+before, each review carrying its hidden block -- the bot's, and one a maintainer (OWNER,
+MEMBER or COLLABORATOR, not the PR's author) posted from this skill by hand. No other
+review is a round. The last round's open findings are in `prior.jsonl`, read from the
+newest such review's block.
 - Round 1, a round whose last reviewed head is gone, or one whose newest review lost its
   block (the Scope line says so; review it at Deep): review the whole diff, and name
   each bug's class (K8) so the author fixes every instance in one round.
@@ -61,11 +62,12 @@ read from the newest such review's block.
   rebase-safe) and re-check each finding in `prior.jsonl` at head. One still open is
   written with `"prior": "<its id>"`, which `_panel.py` checks against `prior.jsonl`;
   restated without it, the verifiers mark it `duplicate_of` that id and it is not
-  posted. A finding in a file the delta does not touch is refused unless it is
-  Important old code marked `"missed": true`, or a K2, K3 or K8 site whose `"via"`
-  names the delta file that makes it wrong (the PR text is always in scope). From
-  round 4 with an Important finding still open, the card asks the author to reconsider
-  the approach.
+  posted. From round 4 with an Important finding still open, the card asks the author
+  to reconsider the approach.
+- Every round: a finding is in a file of the PR (round 1) or of the delta (later), or
+  is refused -- unless it is Important old code marked `"missed": true` (round 2 on),
+  or a K2, K3 or K8 site whose `"via"` names the file of the PR or delta that makes it
+  wrong. The PR text is always in scope.
 
 ---
 
@@ -140,7 +142,8 @@ what will appear on the card.
 **Write one entry per backbone file this diff touches into `steps.json`'s
 `"core_files"`: `"<path>": {"tier": "TIER1"|"TIER2"|"TIER3", "status":
 "COVERED"|"GAP"|"N/A", "why": "<reason>"}`** — `union` requires one for every Tier 1/2
-file `rules.json` lists under `backbone`. Only backbone files (Tier 1, 2, or
+file in `rules.json`'s `tiers`, at that tier, and refuses one for a file the PR does not
+change. Only backbone files (Tier 1, 2, or
 Tier-3-by-Q4) get an entry; the `N/A` answers "do findings for THIS tier apply", not "is
 this file backbone". With none in the diff, `"core_files"` is `{}`. This step was prose
 only, so a review that skipped it was textually identical to one that performed it.
@@ -257,8 +260,9 @@ condition you looked at>"}`.
 
 `CLEAR` means you looked and it does not apply *to this diff*; it is a claim, and the
 reason is what makes it checkable ("ok", "fine" are not reasons). `union` takes the
-ledger only with exactly the derived rules (`rules.json`'s `rules`), and a `FIRE` only
-with a finding of that `class`; a rule whose finding you refuted is `CLEAR`, saying so.
+ledger only with exactly the derived rules (`rules.json`'s `rules`), a `FIRE` only with
+a finding of that `class` it accepted, and a finding only of a class ruled `FIRE`; a
+rule whose finding you refuted is `CLEAR`, saying so.
 
 **The rule bodies are not in this file.** `$WORK/rules_expanded.txt`, written by
 `triage.py expand`, holds the full text of exactly the rules this diff derives — read
@@ -349,8 +353,8 @@ readers at once, each given only `prompts/refuter.md` as `VOTER=reader-<k> rende
 refuter <its seat>` renders it. Each writes `ballot.jsonl` in its seat, one `{"id",
 "vote": "SURVIVED"|"KILLED", "why"}` a finding, adding `"sev"` when it ranks the
 severity otherwise and `"duplicate_of": "<id>"` when the finding repeats another one
-or an open finding in `prior.jsonl`. When every reader has exited, `_panel.py seal`
-records the seats launched and each ballot's digest. A majority of the sealed seats
+or an open finding in `prior.jsonl`. When every reader has exited, the gate is told
+the seats you made and reads each ballot once. A majority of those seats
 decides: posted at the severity most of them gave, killed, or folded into the posted
 finding it duplicates; short of a majority it is held back, never posted, so with no
 reader nothing is posted. Run as many readers as the run's verifiers (one by default).
@@ -364,8 +368,9 @@ reader nothing is posted. Run as many readers as the run's verifiers (one by def
 card.** `card.json` is `{"what": "<one sentence for a reviewer who has not read the
 diff>", "validation": {"tier": "deterministic"|"advisory", "text": "<the line after the
 colon>"}}`. `findings.jsonl` is one JSON object a finding (`_panel.py` lists the
-fields): `file` (a path at the head, or at the base tip for a K3 caller; or `PR title` /
-`PR body`), `line` (a line of that file, or null; null for PR text), `sev` (`red`,
+fields): `file` (a path, or `PR title` / `PR body`), `side` (`head`, or `base` for a K3
+caller only the base tip has: linked there, never inline), `line` (a line of that file
+in that tree, or null; null for PR text), `sev` (`red`,
 `warn`, `nit`, `pre-existing`), `class` (a `rules.txt` id), `problem` (what is wrong and
 its impact), `action`, `refutation` (Step 7.6), and Step 1a's `prior` / `missed` / `via`.
 Every text field is one line of at most 2000 characters. A refusal means a step did not
@@ -374,21 +379,26 @@ happen: go back to it rather than reporting.
 ```bash
 S=.claude/skills/review-pr
 python3 $S/_panel.py union "$WORK" "" "$WORK"   # ids, and steps.json checked
-D=$(python3 $S/_panel.py digest "$WORK/panel.json")
 # Step 7.7: a seat per reader, the readers vote and exit, then:
-python3 $S/_panel.py seal "$WORK" "$D" reader-1   # every seat you made
-python3 $S/_gates.py "$WORK"   # both green: $WORK/card.md is the review
+python3 $S/_gates.py "$WORK" reader-1   # every seat you made; green: card.md is the review
 gh api repos/ROCm/ATOM/pulls/<N>/reviews -f event=COMMENT -F body=@"$WORK/card.md" \
   -f commit_id="$(jq -r .headRefOid "$WORK/pr_meta.json")"   # the head it read
 ```
 
-`union` checks each value's type and place: the file and line exist, the class is
-derived, `steps.json` answers every question and check, assesses every backbone file and
-rules on exactly the derived rules. It records each file the gate reads by digest; the
-gate refuses to run when one changed after `union`, or a ballot after `seal`. Then
-`_gates.py`: `panel` decides each finding from the sealed ballots and writes
-`verdict.json` and `card.md`; `scope` writes the Scope line and passes only when GitHub's
-file list, git's diff from the merge base and the `pr.diff` you read agree at the head.
+`union` checks each value's type and place (the file and line exist in the tree `side`
+names, the file is in scope, the class is derived and ruled FIRE) and that `steps.json`
+answers every question and check, assesses each backbone file at its tier, and rules on
+exactly the derived rules. The gate reads every file it decides from once, decides each
+finding from the ballots of the seats named, and writes `verdict.json` and `card.md` with
+the Scope line `fetch.sh` recorded; green only when the seats voted and the scope is
+whole (GitHub's file list, git's diff and your `pr.diff` agree at the head).
+
+**Who is trusted.** By hand, this is your Claude Code session: you, your readers
+(Claude Code subagents) and your shell are trusted alike and nothing is sandboxed; the
+gate checks types, places and the vote, not intent. The bot (`run_one.sh`) runs every
+finder and reader in its own sandbox (`_sandbox.sh`): it writes only its own directory
+and holds no credential but a live review's read-only job token, and the gate reads
+only what the script and those directories hold.
 
 **Output rules (strictly enforced):**
 - Run Steps 1–7 internally. Do NOT narrate steps, do NOT show checklists, do NOT show which rules fired.
@@ -472,11 +482,13 @@ Examples of bad findings (too vague, missing action verb):
 
 ## When a review misses something
 
-Fix the source, not the instance: `REVIEW.md` when a failure shape is new, `rules.md` (with
-the real PR as evidence) when a place to look is missing, a gate when a step can be
-skipped. Add the miss to `evals/cases.yaml`; a skill change is kept only if it finds more
-of those cases without new findings on the clean ones (`evals/README.md`). Commit:
-`review-pr: add R[NAME] from ATOM#[NNN] — [one line]`.
+Fix the source, not the instance: `REVIEW.md` when a failure shape is new, `rules.md`
+when a place to look is missing, a gate when a step can be skipped. The miss itself
+becomes ONE of two things, never both: an eval case in `evals/cases.yaml`, held out --
+no shipped prose names its PR, commits or answer (`check_prompts.py` refuses its numbers
+and commits), and a skill change is kept only if it finds more of those cases without
+new findings on the clean ones (`evals/README.md`) -- or a `rules.md` example by PR,
+which retires it from the evals. Commit: `review-pr: add R[NAME] — [one line]`.
 
 **Nothing new goes in this file.** SKILL.md is budgeted at 505 lines and holds
 only the prose every review needs, with no code fence over 30 lines.

@@ -164,6 +164,11 @@ jobs:
       PR: ${{ github.event.issue.number }}          # issue number == PR number here
       COMMENTER: ${{ github.event.comment.user.login }}
       REVIEW_AUTO_VALIDATE: '0'   # kernel validation off by default (self-hosted + public repo)
+      # One login for every step of this job, from the repo variable: the review step
+      # counts the rounds by it (_scope.py) and the publish step posts and marks as it.
+      # Set here, it also overrides any ATOM_BOT_LOGIN in the runner's .env, which used
+      # to reach the review step alone. _publish.py refuses a token that is not its.
+      ATOM_BOT_LOGIN: ${{ vars.ATOM_BOT_LOGIN }}
     steps:
       - name: Checkout tooling (base/main, trusted)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -183,10 +188,6 @@ jobs:
       - name: Claim 👀 (as the bot)
         env:
           ATOM_BOT_TOKEN: ${{ secrets.ATOM_BOT_TOKEN }}
-          # Must name the token's owner. The login decides the dedup marker and the
-          # self-trigger guard, so a login that disagrees with the token makes the bot
-          # re-review heads it already reviewed and answer its own comments.
-          ATOM_BOT_LOGIN: ${{ vars.ATOM_BOT_LOGIN }}
         if: env.ATOM_BOT_TOKEN != ''
         run: |
           # The 👀 is cosmetic, so this step must never fail the job -- but it must not
@@ -223,6 +224,10 @@ jobs:
           # write. github.token is scoped by the permissions block above (read only) and
           # expires with the run.
           GH_TOKEN: ${{ github.token }}
+          # The one credential an agent's sandbox is given (run_one.sh, _sandbox.sh): the
+          # same read-only job token, for the CI runs and PR state K1 and K5 read. Every
+          # other variable of this step -- GH_TOKEN included -- stays outside the sandbox.
+          ATOM_AGENT_GH_TOKEN: ${{ github.token }}
         run: bash "${{ steps.rl.outputs.dir }}/run_one.sh" "$PR" "$GITHUB_REPOSITORY"
 
       # P0.5: ATOM_BOT_TOKEN is live, so _publish.py is invoked with --post and actually
@@ -233,16 +238,14 @@ jobs:
       # over untrusted PR content.
       - name: Render and post the review card (as the bot)
         if: success()
-        # The token mapping is what makes this step post AT ALL. Without it _publish.py
-        # falls back to ~/.git-credentials, which RUNNER-SETUP never provisions on the
-        # runner (gh is authenticated under GH_CONFIG_DIR), so every run would finish the
-        # whole review and then fail to publish -- the PR getting "review job ended as
-        # failure" instead of a card, every time. aiter's workflow this port descends from
-        # carries it here; the port dropped it, and nothing noticed until the bot read its
-        # own workflow. check_prompts.check_publish_has_bot_env now asserts it.
+        # The token mapping is what makes this step post AT ALL: without it (and with no
+        # ATOM_BOT_TOKEN_FILE in the runner's .env) _publish.py has no token, so every run
+        # would finish the whole review and then fail to publish. The login is the job's
+        # (env above), the same one the review step counted rounds by; _publish.py asks
+        # GitHub whose token this is and posts only as that login.
+        # check_prompts.check_publish_has_bot_env asserts both.
         env:
           ATOM_BOT_TOKEN: ${{ secrets.ATOM_BOT_TOKEN }}
-          ATOM_BOT_LOGIN: ${{ vars.ATOM_BOT_LOGIN }}
         run: python3 "${{ steps.rl.outputs.dir }}/_publish.py" "$PR" --post
 
       - name: Report a failed review to the owner (as the bot)
@@ -255,10 +258,6 @@ jobs:
         if: always()
         env:
           ATOM_BOT_TOKEN: ${{ secrets.ATOM_BOT_TOKEN }}
-          # Must name the token's owner. The login decides the dedup marker and the
-          # self-trigger guard, so a login that disagrees with the token makes the bot
-          # re-review heads it already reviewed and answer its own comments.
-          ATOM_BOT_LOGIN: ${{ vars.ATOM_BOT_LOGIN }}
         run: |
           # belt-and-suspenders: if the review step failed but left no status (a hard job-timeout
           # kill before run_one's trap ran), synthesize one so it still routes to an owner.

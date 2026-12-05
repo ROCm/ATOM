@@ -127,7 +127,7 @@ fails if this paragraph names a file Step 1 does not produce.
 
 When `pr_meta.json` carries `asOf`, this is a replay at an earlier head (an eval): `WORK`
 holds the PR as it was then, and `{{PROJ}}` is a repository holding only that head, the
-base tip of that time and the heads the kept reviews read. Do not ask GitHub anything (the PR's reviews, comments, later
+base tip of that time and the heads the kept reviews read, and `gh` holds no token. Do not ask GitHub anything (the PR's reviews, comments, later
 commits or current body; another PR's state for K1; a CI run): GitHub answers as of
 today, and what came after the head is the answer being scored. Write such a check as
 not checkable in a replay.
@@ -141,8 +141,9 @@ not checkable in a replay.
 # 3. Step 7.7 is not yours
 
 Verifiers who have not seen your reasoning vote on the union of every finder's findings.
-Do not write `verdict.json`, `card.md`, `panel_state.json` or anything under `seats/`,
-and do not predict a vote. Before you stop, check your own work:
+Write only in `{{WORK}}` -- the bot runs you in a sandbox where it is the one place you
+can -- never `verdict.json`, `card.md` or anything under `seats/`, and do not predict a
+vote. Before you stop, check your own work:
 
 ```
 python3 {{SKILL}}/_panel.py union {{WORK}} "" {{WORK}}
@@ -161,11 +162,10 @@ left out: fix what it names and run it again.
    adding each step's key to it as soon as that step is done. Write `card.json` LAST: it is
    what tells the run you finished.
 2. **Name files by their repo-relative path**, with no `head/` / `merge-target/` prefix,
-   in each finding's `file`, `via` and in the ledger's reasons: `union` looks the path up
-   at the head (or the base tip) and refuses a file or line that is not there.
-3. **Do not touch `.artifact_hashes`** — it is the skill's tamper-evidence ledger, maintained by the orchestration layer.
-   If it makes a gate misbehave, report it faithfully; do not clean it up yourself.
-4. Run gates by absolute path, from `{{PROJ}}`.
+   in each finding's `file`, `via` and in the ledger's reasons, and say in `side` which
+   tree the line is in: `head`, or `base` for a K3 caller only the base tip has. `union`
+   looks the path up in that tree and refuses a file or line that is not there.
+3. Run gates by absolute path, from `{{PROJ}}`.
 
 ---
 

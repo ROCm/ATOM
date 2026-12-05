@@ -6,9 +6,11 @@
 import json
 import pathlib
 import re
+import subprocess
 import sys
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 import _atom_triage
 
 TEST = re.compile(r"(^|/)tests?/").search
@@ -65,12 +67,44 @@ def test_deep_outranks_quick_and_skill_code_is_standard():
 
 def test_rules_json_carries_the_facts(tmp_path):
     out = tmp_path / "rules.json"
-    _atom_triage.write_facts(str(out), "1 files", "Quick -- x", ["K2", "K1"], ["b.py"])
+    tiers = {"b.py": "TIER3", "a.py": "TIER1"}
+    _atom_triage.write_facts(str(out), "1 files", "Quick -- x", ["K2", "K1"], tiers)
     assert json.loads(out.read_text()) == {
         "coverage": "1 files",
         "depth": "Quick -- x",
         "too_large": False,
         "rules": ["K1", "K2"],
-        "backbone": ["b.py"],
+        "tiers": {"a.py": "TIER1", "b.py": "TIER3"},
     }
+    _atom_triage.write_facts(str(out), None, None, ["K1"])
+    assert json.loads(out.read_text())["tiers"] is None, "files unknown, not none"
     _atom_triage.write_facts("", "x", "y", [])  # no path: nothing written
+
+
+def test_triage_gives_every_file_of_the_diff_its_tier(tmp_path):
+    """rules.json's tiers come from triage.py's own backbone table: Tier 1, Tier 2 (a
+    directory entry covers every file under it), Tier 3 for the rest."""
+    paths = ["atom/config.py", "atom/model_ops/attentions/x.py", "atom/models/foo.py"]
+    diff = "".join(
+        f"diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1 +1 @@\n-a\n+b\n"
+        for p in paths
+    )
+    (tmp_path / "pr.diff").write_text(diff, encoding="utf-8")
+    out = tmp_path / "rules.json"
+    subprocess.run(
+        [
+            sys.executable,
+            str(HERE / "triage.py"),
+            "rules",
+            str(tmp_path / "pr.diff"),
+            "t",
+            str(out),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    assert json.loads(out.read_text())["tiers"] == {
+        "atom/config.py": "TIER1",
+        "atom/model_ops/attentions/x.py": "TIER2",
+        "atom/models/foo.py": "TIER3",
+    }

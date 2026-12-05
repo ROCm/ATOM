@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""The scope gate on a real git repository: a PR that modifies, adds, removes,
-renames and changes a binary file, against GitHub file rows written by hand; and
-the round it is, and what the last round left open, from the reviews posted on it."""
+"""The Scope line fetch.sh records, on a real git repository: a PR that modifies,
+adds, removes, renames and changes a binary file, against GitHub file rows written by
+hand; and the round it is, and what the last round left open, from the reviews posted
+on it."""
 
 import json
 import os
@@ -33,16 +34,6 @@ GITHUB = [
     {"filename": "moved.txt", "status": "renamed", "additions": 1, "deletions": 0},
     {"filename": "logo.bin", "status": "modified", "additions": 0, "deletions": 0},
 ]
-VERDICT = {
-    "review": "Review: ✅ LGTM — 0 Important, 0 Nit, nothing to fix",
-    "what": "Does x.",
-    "coverage": "Coverage: all",
-    "scope": "Scope: full -- typed",
-    "validation": "Validation (advisory): N/A -- none",
-    "notes": ["Panel: 1 finder(s)"],
-    "findings": [],
-    "carry": None,
-}
 
 
 def run(root, *args):
@@ -93,25 +84,22 @@ def pr(tmp_path, monkeypatch):
     (work / "pr.diff").write_bytes(run(root, "diff", "-M", base, head))
     rows = "".join(json.dumps(r) + "\n" for r in GITHUB)
     (work / _scope.PR_FILES).write_text(rows, encoding="utf-8")
-    _panel.write_verdict(work, VERDICT)
     return root, work
 
 
-def gate(root, work):
-    return _scope.gate(work, root)
+def scope(root, work):
+    """(the Scope line, whether it is whole) as record writes them into scope.json."""
+    _scope.record(work, root)
+    kept = json.loads((work / _scope.RECORD).read_text(encoding="utf-8"))
+    return kept["line"], kept["whole"]
 
 
 def test_the_whole_diff_passes_and_the_script_writes_the_scope_line(pr):
     root, work = pr
-    _scope.record(work, root)
-    assert gate(root, work) == 0
-    card = (work / "card.md").read_text(encoding="utf-8").splitlines()
-    scope = [x for x in card if x.startswith("Scope:")]
-    assert len(scope) == 1, "the Scope line is the gate's, replaced, never kept"
-    assert json.loads((work / "verdict.json").read_text())["scope"] == scope[0]
-    assert scope[0].startswith("Scope: full -- PR #7 round 1, the whole diff; at head ")
-    assert scope[0].endswith(": 5 files +4 -2")
-    assert card.index(scope[0]) == card.index("Coverage: all") + 1
+    line, whole = scope(root, work)
+    assert whole is True
+    assert line.startswith("Scope: full -- PR #7 round 1, the whole diff; at head ")
+    assert line.endswith(": 5 files +4 -2")
 
 
 def test_a_diff_missing_a_file_is_partial(pr):
@@ -120,9 +108,8 @@ def test_a_diff_missing_a_file_is_partial(pr):
     cut = text.index("diff --git a/gone.py")
     rest = text.index("diff --git", cut + 1)
     (work / "pr.diff").write_text(text[:cut] + text[rest:], encoding="utf-8")
-    _scope.record(work, root)
-    assert gate(root, work) == 1
-    assert "Scope: partial -- PR #7" in (work / "card.md").read_text(encoding="utf-8")
+    line, whole = scope(root, work)
+    assert whole is False and line.startswith("Scope: partial -- PR #7")
 
 
 def test_github_disagreeing_on_a_count_is_partial(pr):
@@ -130,8 +117,7 @@ def test_github_disagreeing_on_a_count_is_partial(pr):
     rows = [dict(r, additions=9) if r["filename"] == "a.py" else r for r in GITHUB]
     text = "".join(json.dumps(r) + "\n" for r in rows)
     (work / _scope.PR_FILES).write_text(text, encoding="utf-8")
-    _scope.record(work, root)
-    assert gate(root, work) == 1
+    assert scope(root, work)[1] is False
 
 
 def test_a_path_in_the_scope_line_cannot_hide_the_card(pr):
@@ -139,28 +125,16 @@ def test_a_path_in_the_scope_line_cannot_hide_the_card(pr):
     rows = GITHUB + [dict(GITHUB[0], filename="<!-- x.py")]
     text = "".join(json.dumps(r) + "\n" for r in rows)
     (work / _scope.PR_FILES).write_text(text, encoding="utf-8")
-    _scope.record(work, root)
-    assert gate(root, work) == 1
-    card = (work / "card.md").read_text(encoding="utf-8")
-    assert "&lt;!-- x.py" in card and "<!--" not in card
+    line, whole = scope(root, work)
+    assert whole is False
+    assert "&lt;!-- x.py" in line and "<!--" not in line
 
 
 def test_github_missing_a_file_is_partial(pr):
     root, work = pr
     text = "".join(json.dumps(r) + "\n" for r in GITHUB[1:])
     (work / _scope.PR_FILES).write_text(text, encoding="utf-8")
-    _scope.record(work, root)
-    assert gate(root, work) == 1
-
-
-def test_a_diff_edited_after_fetch_fails(pr):
-    root, work = pr
-    _scope.record(work, root)
-    with (work / "pr.diff").open("a", encoding="utf-8") as fh:
-        fh.write("\n")
-    assert gate(root, work) == 1
-    card = (work / "card.md").read_text(encoding="utf-8")
-    assert "Scope: unverified -- PR #7: pr.diff changed" in card
+    assert scope(root, work)[1] is False
 
 
 def test_a_head_git_does_not_have_is_unverified(pr):
@@ -168,14 +142,8 @@ def test_a_head_git_does_not_have_is_unverified(pr):
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     meta["headRefOid"] = "f" * 40
     (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
-    _scope.record(work, root)
-    assert gate(root, work) == 1
-    assert "Scope: unverified" in (work / "card.md").read_text(encoding="utf-8")
-
-
-def test_no_record_from_fetch_fails(pr):
-    root, work = pr
-    assert gate(root, work) == 1
+    line, whole = scope(root, work)
+    assert whole is False and line.startswith("Scope: unverified")
 
 
 def test_numstat_reads_a_rename_entry():
@@ -240,10 +208,11 @@ def rebased(root, work):
 def test_a_later_head_is_a_delta_round_with_its_range_diff(pr):
     root, work = pr
     old, head = rebased(root, work)
-    _scope.record(work, root)
-    assert gate(root, work) == 0
-    card = (work / "card.md").read_text(encoding="utf-8")
-    assert f"Scope: delta -- PR #7 round 2, the delta {old[:12]}..{head[:12]}" in card
+    line, whole = scope(root, work)
+    assert whole is True
+    assert line.startswith(
+        f"Scope: delta -- PR #7 round 2, the delta {old[:12]}..{head[:12]}"
+    )
     assert (work / _scope.RANGE_DIFF).read_bytes()
     kept = json.loads((work / _scope.RECORD).read_text())
     assert kept["delta"] == ["a.py"], "only a.py changed between the two heads"
@@ -252,8 +221,8 @@ def test_a_later_head_is_a_delta_round_with_its_range_diff(pr):
 
 
 def test_only_this_skills_own_reviews_are_rounds(pr):
-    """Not the author, not a maintainer, not another login in _identity.KNOWN, not a
-    review without a block, not this head, and one head once."""
+    """Not the author, not an account with no association, not another login in
+    _identity.KNOWN, not a review without a block, not this head, and one head once."""
     root, work = pr
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     b, c, d = "b" * 40, "c" * 40, "d" * 40
@@ -268,6 +237,32 @@ def test_only_this_skills_own_reviews_are_rounds(pr):
     info = _scope.round_of(meta, rows, root)
     assert info["round"] == 2 and info["old_head"] == d
     assert _scope.prior_open(meta, rows) == [{"id": "r1.1.1"}]
+
+
+def maint(head, ids, user="maint", assoc="MEMBER", at="2026-12-01T00:00:00Z"):
+    """A review a maintainer posted by hand from SKILL.md: card.md, block and all."""
+    return dict(bot(head, ids, at=at), user=user, author_association=assoc)
+
+
+def test_a_maintainers_review_with_the_block_is_a_round(pr):
+    """The interactive path posts card.md as the maintainer: it counts when the block
+    is valid and the maintainer is not the PR's author."""
+    root, work = pr
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    b, c, d, e = "b" * 40, "c" * 40, "d" * 40, "e" * 40
+    rows = [
+        bot(b, ["r1.1.1"], at="2026-12-01T00:00:00Z"),
+        maint(c, ["r2.1.1"], at="2026-12-01T01:00:00Z"),
+        maint(d, ["r3.1.1"], user="dev", at="2026-12-01T02:00:00Z"),
+        maint(e, ["r3.1.2"], assoc="CONTRIBUTOR", at="2026-12-01T03:00:00Z"),
+        review(
+            e, "LGTM, ship it", user="maint", assoc="OWNER", at="2026-12-01T04:00:00Z"
+        ),
+    ]
+    info = _scope.round_of(meta, rows, root)
+    assert info["round"] == 3 and info["old_head"] == c
+    assert "reset" not in info, "a maintainer's ordinary review is no round at all"
+    assert _scope.prior_open(meta, rows) == [{"id": "r2.1.1"}]
 
 
 def test_the_login_the_bot_posts_as_is_the_one_trusted(pr, monkeypatch):
@@ -310,62 +305,48 @@ def test_a_newest_review_without_a_valid_block_resets_the_round(pr, body):
         bot("b" * 40, ["r1.1.1"]),
         review("c" * 40, body, at="2026-12-02T00:00:00Z"),
     )
-    _scope.record(work, root)
+    line, whole = scope(root, work)
     assert (work / "prior.jsonl").read_text() == ""
     assert json.loads((work / _scope.RECORD).read_text())["delta"] is None
-    assert gate(root, work) == 0
-    card = (work / "card.md").read_text(encoding="utf-8")
-    assert (
+    assert whole is True
+    assert line.startswith(
         "Scope: full -- PR #7 round 2, the whole diff (the last review by aiter-bot"
-        in card
     )
-    assert "carries no valid review-pr block" in card
+    assert "carries no valid review-pr block" in line
 
 
 def test_a_review_with_no_trusted_author_is_not_a_round(pr):
     root, work = pr
     post(work, review("e" * 40, "Scope: full -- typed by hand", user="x", assoc="NONE"))
-    _scope.record(work, root)
-    assert gate(root, work) == 0
-    assert "round 1, the whole diff" in (work / "card.md").read_text(encoding="utf-8")
+    line, whole = scope(root, work)
+    assert whole is True and "round 1, the whole diff" in line
 
 
 def test_a_last_reviewed_head_that_is_gone_makes_a_full_round(pr):
     root, work = pr
     post(work, bot("e" * 40, ["r1.1.1"]))
-    _scope.record(work, root)
-    assert gate(root, work) == 0
-    card = (work / "card.md").read_text(encoding="utf-8")
-    assert (
-        "Scope: full -- PR #7 round 2, the whole diff (last reviewed head eeee" in card
+    line, whole = scope(root, work)
+    assert whole is True
+    assert line.startswith(
+        "Scope: full -- PR #7 round 2, the whole diff (last reviewed head eeee"
     )
     assert not (work / _scope.RANGE_DIFF).exists()
-
-
-def test_no_verdict_to_write_into_is_red(pr):
-    root, work = pr
-    _scope.record(work, root)
-    (work / "verdict.json").unlink()
-    assert gate(root, work) == 1
 
 
 def test_a_historical_head_compares_git_with_the_diff_alone(pr):
     root, work = pr
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
-    meta["githubHeadRefOid"] = "d" * 40
+    meta["asOf"] = {"cutoff": "2026-11-01T00:00:00+00:00"}
     (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
     (work / _scope.PR_FILES).unlink()
-    _scope.record(work, root)
-    assert gate(root, work) == 0
-    card = (work / "card.md").read_text(encoding="utf-8")
-    assert (
-        "historical head" in card and "GitHub's file list is for dddddddddddd" in card
-    )
+    line, whole = scope(root, work)
+    assert whole is True
+    assert "historical head" in line
+    assert "GitHub's file list is for a later head" in line
 
 
 def test_no_github_file_list_is_unverified(pr):
     root, work = pr
     (work / _scope.PR_FILES).unlink()
-    _scope.record(work, root)
-    assert gate(root, work) == 1
-    assert "Scope: unverified" in (work / "card.md").read_text(encoding="utf-8")
+    line, whole = scope(root, work)
+    assert whole is False and line.startswith("Scope: unverified")

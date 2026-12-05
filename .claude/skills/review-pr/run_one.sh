@@ -48,7 +48,8 @@ rm -f "$STATUS"   # fresh run: never inherit a previous run's verdict
 # already is. An unclassified exit used to write STATUS and print nothing, so a run that died
 # inside the fetch pipeline ended the log mid-sentence after "fetch..." with no line saying so.
 _on_exit() { local ec=$?; if [ "$ec" -ne 0 ] && [ ! -f "$STATUS" ]; then printf "flow\trun_one exited unexpectedly (code %s) with no classified failure -- see the job log\n" "$ec" > "$STATUS"; echo "run_one exited unexpectedly (code $ec) with no classified failure -- the last line above is where it stopped" >&2; fi; _drop_worktrees; return 0; }
-_on_signal() { [ -f "$STATUS" ] || { printf "flow\trun_one was killed by a signal (likely the job or agent timeout) -- see the job log\n" > "$STATUS"; echo "run_one was killed by a signal (likely the job or agent timeout)" >&2; }; _drop_worktrees; exit 143; }
+# The agents' runners go too: each sandbox dies with its parent (--die-with-parent).
+_on_signal() { kill $(jobs -p) 2>/dev/null || true; [ -f "$STATUS" ] || { printf "flow\trun_one was killed by a signal (likely the job or agent timeout) -- see the job log\n" > "$STATUS"; echo "run_one was killed by a signal (likely the job or agent timeout)" >&2; }; _drop_worktrees; exit 143; }
 # Keeping WORK on failure is deliberate (see the success-path cleanup at the end) --
 # a human paged about a failure needs steps.json and card.md to see what the run
 # actually produced. But the two git worktrees under it are ~99.5% of its size AND
@@ -286,13 +287,15 @@ AGENT_ROOT="$PROJ"
 if [ -d "$W/repo/.git" ]; then AGENT_ROOT="$W/repo"; fi
 
 # The GLM backend can be slow or time out on a shared box. Give each agent ATOM_AGENT_TIMEOUT
-# (default 2400s / 40min). A *timeout* is never retried -- a slow generation is slow on retry too;
-# only a transient failure (dropped connection / 5xx) is retried, up to ATOM_REVIEW_RETRIES
-# (default 2) attempts, requiring a non-empty output file to count the attempt as success.
-run_agent() {  # <label> <prompt-file> <out-file> <cause-file> <cmd...>
+# (default 2400s / 40min), enforced inside its sandbox (_sandbox.sh). A *timeout* is never
+# retried -- a slow generation is slow on retry too; only a transient failure (dropped
+# connection / 5xx) is retried, up to ATOM_REVIEW_RETRIES (default 2) attempts, requiring a
+# non-empty output file to count the attempt as success.
+run_agent() {  # <label> <prompt-file> <out-file> <state prefix> <cmd...>
   # The agents of a phase run in background subshells, where a variable set here is lost:
-  # why a timeout happened goes to <cause-file> for the caller to read.
-  local label="$1" pf="$2" out="$3" cause="$4"; shift 4
+  # why a timeout happened goes to <state prefix>.cause for the caller to read, and attempt
+  # n's sandbox describes itself in <state prefix>.<n>.info (fd 3, bwrap --info-fd).
+  local label="$1" pf="$2" out="$3" st="$4"; shift 4
   local n=0 max="${ATOM_REVIEW_RETRIES:-2}" rc
   while :; do
     # Never start an attempt that cannot finish inside the run budget. The job cap would kill it
@@ -302,14 +305,14 @@ run_agent() {  # <label> <prompt-file> <out-file> <cause-file> <cmd...>
     if [ $(( $(date +%s) + ${ATOM_AGENT_TIMEOUT} )) -gt "$DEADLINE" ]; then
       # Out of budget is reported as a timeout so the caller does not retry it, but the two have
       # opposite fixes -- record which one happened so the page names the knob that helps.
-      printf 'budget\n' > "$cause"
+      printf 'budget\n' > "$st.cause"
       say "$label: not enough run budget left to start an attempt"; return 124
     fi
     n=$((n + 1)); rm -f "$out"
-    (cd "$AGENT_ROOT" && timeout "${ATOM_AGENT_TIMEOUT}" "$@" "$(cat "$pf")"); rc=$?
+    (cd "$AGENT_ROOT" && "$@" "$(cat "$pf")" 3>"$st.$n.info"); rc=$?
     [ "$rc" -eq 0 ] && [ -s "$out" ] && return 0
     if [ "$rc" -eq 124 ]; then
-      printf 'agent\n' > "$cause"
+      printf 'agent\n' > "$st.cause"
       say "$label hit the ${ATOM_AGENT_TIMEOUT}s timeout -- not retrying a timeout"; return 124
     fi
     if [ "$n" -ge "$max" ]; then say "$label failed after $max attempts (GLM error?)"; return 1; fi
@@ -331,15 +334,18 @@ agent_fail() {  # <label> <rc> <exit-code-for-a-backend-fault>
 
 # 2) the panel (SKILL.md Step 7.7; Anthropic's "How the Claude Code team does code review":
 # finders in parallel, then verifiers voting). Each finder follows all of SKILL.md, with a
-# primary lens when there are several, in its own copy of WORK, and writes card.json,
+# primary lens when there are several, in its own directory, and writes card.json,
 # steps.json and findings.jsonl; `_panel.py union` drops a finder whose files fail its
 # checks and keeps the rest. Each verifier gets its own seat (_panel.py seat: the union, the
 # diff, the PR, the rules and the two trees) and writes a ballot there. A finding is posted
 # on a majority of the seats; a verifier that does not finish abstains, so a finding short
-# of that majority is held back. The agents can write anywhere under $W, so what the gate
-# trusts is held here: panel.json's digest from the moment union wrote it, and the names of
-# the seats launched; `seal` records them with each ballot's digest once every verifier has
-# exited, and the gate refuses any file that changed since.
+# of that majority is held back.
+# Every agent runs in its own sandbox (_sandbox.sh): its directory is the one place it can
+# write, every input is read-only, and no credential is in reach. So $W itself, the seats
+# of the others, the union and the run's own facts (rules.json, scope.json, prior.jsonl,
+# pr_meta.json, written by fetch.sh before any agent ran) are the script's alone. After
+# each phase, no process of it may be left running before any output is read; then the
+# gate reads every file it needs once and decides from those bytes.
 # ATOM_REVIEW_FINDERS and ATOM_REVIEW_VERIFIERS set the counts. Both default to 1 -- one
 # finder and the refuter, the path before the panel -- until evals/ scores the panel
 # against it (evals/README.md). The GLM server batches concurrent requests
@@ -361,19 +367,48 @@ lens() {  # <k>: finder k's primary lens; one finder runs all of SKILL.md with n
 # Seat k: the refuter alone for one seat; with more, a second family and the worker's own
 # alternate (the second family first), so the panel mixes families whenever one exists.
 SECOND="${ATOM_REVIEW_REFUTER_AGENT:-}"
-if [ -z "$SECOND" ] && [ "$AGENT" = claude-glm ]; then SECOND="$SKILL/refuter-kimi"; fi
+if [ -z "$SECOND" ] && [ "$AGENT" = claude-glm ]; then
+  SECOND="$AGENT_ROOT/.claude/skills/review-pr/refuter-kimi"
+fi
 seat_agent() {  # <k>
   if [ "$NV" = 1 ]; then echo "$REFUTER_BIN"
   elif [ -n "$SECOND" ] && [ $(( $1 % 2 )) = 1 ]; then echo "$SECOND"
   else echo "$AGENT"; fi
 }
-cause_of() { cat "$1" 2>/dev/null || echo agent; }
-seed() {  # <dir>: a finder's own WORK -- the fetched files copied, the two trees linked
+# What each agent's sandbox reported, and why a timeout happened: the script's, in $W.
+SBX_DIR="$W/.sandbox"; mkdir -p "$SBX_DIR"
+cause_of() { cat "$SBX_DIR/$1.cause" 2>/dev/null || echo agent; }
+seed() {  # <dir>: a finder's own directory -- the fetched files copied, the two trees linked
   mkdir -p "$1"
   find "$W" -maxdepth 1 -type f -exec cp {} "$1/" \;
   for t in head merge-target; do
     if [ -d "$W/$t" ]; then ln -sfn "$W/$t" "$1/$t"; fi
   done
+}
+TREES=()
+for t in head merge-target; do if [ -d "$W/$t" ]; then TREES+=("$W/$t"); fi; done
+. "$SKILL/_sandbox.sh"
+sandbox_for() {  # <own dir>: SBX for an agent that writes only there
+  sandbox_argv "$1" "$W" "$AGENT_ROOT" "$ATOM_AGENT_TIMEOUT" ${TREES[@]+"${TREES[@]}"}
+}
+# Fail closed: no sandbox, no panel, nothing posted. Proven on a throwaway directory
+# before any agent starts, so a box that cannot build one says so as an environment fault
+# instead of retrying the agent as a backend error.
+sandbox_env || fail env 9 "the agent sandbox has no environment to start from; the panel did not run and nothing is posted"
+# GitHub, per phase: a live review's agents read CI runs and PR state (K1, K5) with the
+# token the workflow names for them, its own read-only job token, which expires with the
+# run (ATOM_AGENT_GH_TOKEN; unset by hand, so `gh` there has none). A replay's get none:
+# GitHub answers as of today, and today is the answer being scored.
+if [ -z "${ATOM_REVIEW_HEAD:-}" ] && [ -n "${ATOM_AGENT_GH_TOKEN:-}" ]; then
+  SBX_ENV+=(GH_TOKEN="$ATOM_AGENT_GH_TOKEN")
+fi
+mkdir -p "$SBX_DIR/probe"
+sandbox_for "$SBX_DIR/probe"
+_sbx_err=$("${SBX[@]}" true 2>&1 3>/dev/null) \
+  || fail env 9 "the agent sandbox (bubblewrap) could not be set up on this runner: ${_sbx_err:-bwrap failed}; the panel did not run and nothing is posted -- RUNNER-SETUP.md 'Agent sandbox'"
+reaped() {  # <phase>: no process of that phase's sandboxes is left, or the run stops here
+  sandbox_reaped "$SBX_DIR"/*.info \
+    || fail flow 9 "a sandbox of the $1 outlived it; nothing it wrote is read and nothing is posted"
 }
 phase() {  # <label> -- refuse a phase the budget cannot fit, as run_agent refuses an attempt
   if [ $(( $(date +%s) + ATOM_AGENT_TIMEOUT )) -gt "$DEADLINE" ]; then
@@ -386,26 +421,30 @@ say "finders ($NF)..."
 pids=(); dirs=()
 for k in $(seq 1 "$NF"); do
   d="$W/finder-$k"; seed "$d"; dirs+=("$d")
-  LENS="$(lens "$k")" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" worker "$d" > "$d/_pw.txt"
-  run_agent "finder-$k" "$d/_pw.txt" "$d/card.json" "$d/.cause" "${WORKER_CMD[@]}" &
+  LENS="$(lens "$k")" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" worker "$d" > "$SBX_DIR/finder-$k.prompt"
+  sandbox_for "$d"
+  run_agent "finder-$k" "$SBX_DIR/finder-$k.prompt" "$d/card.json" "$SBX_DIR/finder-$k" \
+    "${SBX[@]}" "${WORKER_CMD[@]}" &
   pids+=("$!")
 done
-done_dirs=(); frc=0; fcause=""
+# A finder that did not finish keeps its place (an empty argument), so a finding's id
+# carries the number of the finder that wrote it.
+done_dirs=(); took=0; frc=0; fcause=""
 for i in "${!pids[@]}"; do
   rc=0; wait "${pids[$i]}" || rc=$?
   if [ "$rc" -eq 0 ]; then
-    done_dirs+=("${dirs[$i]}")
+    done_dirs+=("${dirs[$i]}"); took=1
   else
-    frc=$rc; why="failed"
-    if [ "$rc" -eq 124 ]; then why="timed out"; fcause=$(cause_of "${dirs[$i]}/.cause"); fi
+    done_dirs+=(""); frc=$rc; why="failed"
+    if [ "$rc" -eq 124 ]; then why="timed out"; fcause=$(cause_of "finder-$((i + 1))"); fi
     PANEL_NOTE="${PANEL_NOTE:+$PANEL_NOTE; }finder-$((i + 1)) $why"
   fi
 done
+reaped finders
 AGENT_TIMEOUT_CAUSE="$fcause"
-[ "${#done_dirs[@]}" -gt 0 ] || agent_fail worker "$frc" 2
+[ "$took" = 1 ] || agent_fail worker "$frc" 2
 python3 "$SKILL/_panel.py" union "$W" "$PANEL_NOTE" "${done_dirs[@]}" \
   || fail flow 8 "union took no finder (the line above says why: a finder's card.json, steps.json or findings.jsonl, or the run's scope.json) -- see $W/panel.json and $W/finder-*/"
-PANEL_SHA=$(python3 "$SKILL/_panel.py" digest "$W/panel.json")
 
 VERIFIERS=(); SEAT_NAMES=(); seats=()
 if [ -s "$W/union.jsonl" ]; then
@@ -416,8 +455,10 @@ if [ -s "$W/union.jsonl" ]; then
     a="$(seat_agent "$k")"; VERIFIERS+=("$a"); name="v$k-$(basename "$a")"
     s=$(python3 "$SKILL/_panel.py" seat "$W" "$name") || fail flow 8 "could not make verifier seat $k"
     seats+=("$s"); SEAT_NAMES+=("$name")
-    VOTER="$name" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" refuter "$s" > "$s/_pv.txt"
-    run_agent "verifier $k" "$s/_pv.txt" "$s/ballot.jsonl" "$s/.cause" "$a" -p --dangerously-skip-permissions &
+    VOTER="$name" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" refuter "$s" > "$SBX_DIR/$name.prompt"
+    sandbox_for "$s"
+    run_agent "verifier $k" "$SBX_DIR/$name.prompt" "$s/ballot.jsonl" "$SBX_DIR/$name" \
+      "${SBX[@]}" "$a" -p --dangerously-skip-permissions &
     pids+=("$!")
   done
   faults=0; vrc=0; vcause=""
@@ -425,12 +466,12 @@ if [ -s "$W/union.jsonl" ]; then
     rc=0; wait "${pids[$i]}" || rc=$?
     # An unfinished ballot is an abstention, not a partial vote.
     if [ "$rc" -ne 0 ]; then rm -f "${seats[$i]}/ballot.jsonl"; fi
-    if [ "$rc" -eq 124 ]; then vcause=$(cause_of "${seats[$i]}/.cause"); fi
+    if [ "$rc" -eq 124 ]; then vcause=$(cause_of "${SEAT_NAMES[$i]}"); fi
     if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then faults=$((faults + 1)); vrc=$rc; fi
   done
+  reaped verifiers
   # No ballot at all: nothing can be posted. A fault among them is the backend's; only
-  # timeouts is the budget's. Some ballots: a timeout only holds findings back. Only the
-  # seats launched are looked at, never a listing of $W.
+  # timeouts is the budget's. Some ballots: a timeout only holds findings back.
   any=""
   for s in "${seats[@]}"; do if [ -f "$s/ballot.jsonl" ]; then any=1; fi; done
   if [ -z "$any" ]; then
@@ -438,12 +479,7 @@ if [ -s "$W/union.jsonl" ]; then
     AGENT_TIMEOUT_CAUSE="$vcause"; agent_fail verifier 124 3
   fi
 fi
-python3 "$SKILL/_panel.py" seal "$W" "$PANEL_SHA" ${SEAT_NAMES[@]+"${SEAT_NAMES[@]}"} \
-  || fail flow 8 "could not seal the panel's state"
 # <<< panel
-
-# A finding's file and line are checked against the head and the base tip when union
-# takes it (_panel.py), so no citation is read back out of the card's text.
 
 # Who ran each seat, decided in the shell where no agent reports on itself. The card's
 # Panel line (written by _panel.py) carries the same, with each verifier's name.
@@ -465,7 +501,8 @@ say "gates..."
 # unexpectedly with no classified failure" -- while the output right above it says exactly which
 # gate went red. Classify it instead, and name the gate, so the notice is actionable: a red gate
 # is a review that was withheld on purpose, and re-running the worker usually clears it.
-rc=0; python3 "$SKILL/_gates.py" "$W" "$PROJ" | tee "$W/gates.out" || rc=${PIPESTATUS[0]}
+# The gate is told the seats this script launched; it reads each of their ballots once.
+rc=0; python3 "$SKILL/_gates.py" "$W" ${SEAT_NAMES[@]+"${SEAT_NAMES[@]}"} | tee "$W/gates.out" || rc=${PIPESTATUS[0]}
 if [ "$rc" -ne 0 ]; then
   # `|| true` is not optional: a pipeline that finds nothing returns non-zero under pipefail,
   # and a command substitution that fails is a fatal assignment under errexit -- the same trap

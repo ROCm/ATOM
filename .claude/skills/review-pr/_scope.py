@@ -12,15 +12,18 @@ path, on (status, additions, deletions):
   pr_meta.json's baseRefOid and headRefOid to that head;
 - `git apply --numstat -z` of pr.diff, the text the reviewer read.
 
-At a head given explicitly (ATOM_REVIEW_HEAD, an eval case's historical head)
-GitHub's list is for the PR's current head, so only git and pr.diff are compared,
-and the line says so.
+At a head given explicitly (ATOM_REVIEW_HEAD, an eval case's historical head:
+pr_meta.json carries `asOf`) GitHub's list would be the PR's current head's, so fetch.sh
+does not fetch it; only git and pr.diff are compared, and the line says so.
 
-The round comes from the REST reviews fetch.sh saved (reviews.jsonl). Only the reviews
-this skill posted count: by the login _publish.py posts under (_identity.login(), from
-ATOM_BOT_LOGIN), on a head other than this one (GitHub's `commit_id`), carrying a valid
-hidden block (_panel.carried) for this PR at that head. A maintainer's review is not a
-round. The round is one more than the distinct heads such reviews read. From round 2
+The round comes from the REST reviews fetch.sh saved (reviews.jsonl). The reviews this
+skill posted count: by the login _publish.py posts under (_identity.login(), from
+ATOM_BOT_LOGIN), and by a maintainer who ran it by hand (SKILL.md posts card.md, block
+and all, as them): a review whose author_association is OWNER, MEMBER or COLLABORATOR,
+by someone other than the PR's author, counts only with a valid block. Each is on a
+head other than this one (GitHub's `commit_id`), its hidden block (_panel.carried) for
+this PR at that head. The round is one more than the distinct heads such reviews read.
+From round 2
 the reviewer reads `git range-diff <old merge base>..<old head> <merge base>..<head>`
 (range_diff.txt), which holds across a rebase, and a finding outside the files that
 delta touches must be marked `missed` (_panel.py). The open findings of the last round
@@ -29,13 +32,12 @@ that login carries no valid block, the round reviews the whole diff and carries 
 over, never an older review's list; when the last reviewed head is no longer
 fetchable, it reviews the whole diff. The Scope line says which.
 
-`record` runs in fetch.sh; `gate` runs in Step 8, checks pr.diff is still the bytes
-`record` saw, recomputes the lists and writes the Scope line into verdict.json and
-card.md. It passes on `full` and `delta`. It proves the reviewer was handed the
-whole diff at that head; it does not prove every hunk was read.
+`record` runs in fetch.sh, before any agent: it writes scope.json with the Scope line
+and whether it is whole (`full` or `delta`), which _panel.py's gate copies into the
+verdict and refuses to post without. It proves the reviewer was handed the whole diff
+at that head; it does not prove every hunk was read.
 """
 
-import hashlib
 import json
 import pathlib
 import sys
@@ -103,10 +105,13 @@ def name_status(raw):
     return out
 
 
+# Who may post a round by hand besides the bot (GitHub's author_association).
+MAINTAINERS = ("OWNER", "MEMBER", "COLLABORATOR")
+
+
 def historical(meta):
-    """The PR's current head when this review reads an earlier one, else ''."""
-    now = meta.get("githubHeadRefOid") or ""
-    return now if now and now != meta.get("headRefOid") else ""
+    """Whether this review reads the PR at an earlier head (_asof.py's `asOf`)."""
+    return bool(meta.get("asOf"))
 
 
 def read_meta(work):
@@ -186,15 +191,25 @@ def block(review, meta):
 
 
 def mine(meta, rows):
-    """[(review, block or None)], oldest first: the reviews this skill posted, as the
-    login _publish.py posts under (_identity.login()), on a head other than this one.
-    No other account counts, including the self-trigger list _identity.KNOWN."""
+    """[(review, block or None)], oldest first, on a head other than this one: every
+    review by the login _publish.py posts under (_identity.login()), and a maintainer's
+    that is not the author's and carries a valid block. No other account counts,
+    including the self-trigger list _identity.KNOWN."""
     me, head = _identity.login(), meta.get("headRefOid") or ""
+    author = (meta.get("author") or {}).get("login")
     out = []
     for review in rows:
         oid = review.get("commit_id")
-        if review.get("user") == me and isinstance(oid, str) and oid and oid != head:
-            out.append((review, block(review, meta)))
+        if not isinstance(oid, str) or not oid or oid == head:
+            continue
+        data = block(review, meta)
+        by_hand = (
+            data
+            and review.get("author_association") in MAINTAINERS
+            and review.get("user") != author
+        )
+        if review.get("user") == me or by_hand:
+            out.append((review, data))
     return out
 
 
@@ -288,12 +303,11 @@ def scope_line(meta, work, root, info):
         return f"Scope: unverified -- PR #{pr}: {exc}", False
     adds = sum(f[1] for f in files.values())
     dels = sum(f[2] for f in files.values())
-    now = historical(meta)
     at = f"head {head[:12]}"
-    if now:
+    if historical(meta):
         at = (
             f"historical head {head[:12]} (git and pr.diff compared; GitHub's file "
-            f"list is for {now[:12]})"
+            "list is for a later head)"
         )
     if bad:
         more = f" (+{len(bad) - 1} more)" if len(bad) > 1 else ""
@@ -305,10 +319,6 @@ def scope_line(meta, work, root, info):
         f"Scope: {kind} -- PR #{pr} {words}; at {at}, merge base {mbase[:12]}: {stat}"
     )
     return line, True
-
-
-def sha256(path):
-    return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
 
 
 def base_tip(work):
@@ -323,7 +333,7 @@ def base_tip(work):
 
 def record(work, root):
     """fetch.sh: the round, the last round's open findings (prior.jsonl), the delta's
-    files and range_diff.txt, and pr.diff's sha256 beside the line it gives now."""
+    files and range_diff.txt, and the Scope line with whether it is whole."""
     work = pathlib.Path(work)
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     rows = reviews(work)
@@ -336,10 +346,10 @@ def record(work, root):
             info["gone"] = True
             print(f"note: {exc}; this round reviews the whole diff", file=sys.stderr)
     _panel.write_jsonl(work / _panel.PRIOR, prior_open(meta, rows))
-    line, _ = scope_line(meta, work, root, info)
+    line, whole = scope_line(meta, work, root, info)
     data = {
-        "diff_sha256": sha256(work / "pr.diff"),
         "line": line,
+        "whole": whole,
         "round": info,
         "delta": delta,
         # Where _panel.py checks that a finding's file and line exist.
@@ -351,35 +361,10 @@ def record(work, root):
     return 0
 
 
-def gate(work, root):
-    """Step 8: 0 only when pr.diff is the recorded bytes and the scope is whole; the
-    Scope line goes into verdict.json, and card.md is rendered again from it."""
-    work = pathlib.Path(work)
-    try:
-        meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
-        kept = json.loads((work / RECORD).read_text(encoding="utf-8"))
-        digest, info = kept["diff_sha256"], kept["round"]
-    except (OSError, ValueError, KeyError) as exc:
-        print(f"SCOPE NOT SHOWN: fetch.sh left no {RECORD} ({exc})")
-        return 1
-    line, whole = scope_line(meta, work, root, info)
-    if sha256(work / "pr.diff") != digest:
-        whole = False
-        line = f"Scope: unverified -- PR #{meta.get('number')}: pr.diff changed"
-    try:
-        verdict = _panel.read_json(work / _panel.VERDICT)
-    except _panel.PanelError as exc:
-        print(f"{line}\nSCOPE NOT WRITTEN: no verdict to write it into ({exc})")
-        return 1
-    _panel.write_verdict(work, dict(verdict, scope=line))
-    print(line)
-    return 0 if whole else 1
-
-
 def main(argv):
-    """record <work> <root> | gate <work> <root>."""
-    if len(argv) == 3 and argv[0] in ("record", "gate"):
-        return (record if argv[0] == "record" else gate)(argv[1], argv[2])
+    """record <work> <root>."""
+    if len(argv) == 3 and argv[0] == "record":
+        return record(argv[1], argv[2])
     print(main.__doc__, file=sys.stderr)
     return 2
 

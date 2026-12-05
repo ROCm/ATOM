@@ -21,8 +21,9 @@ that was posted does not become un-posted because the account changed, so a mark
 any former identity still counts, or the first run after a switch re-reviews everything.
 
 KNOWN is a fail-safe for those two, never a trust list: an entry may be an account this
-bot never owned. The rounds of a review and the findings it carries over trust only
-login(), the account _publish.py posts as (_scope.py).
+bot never owned. The rounds of a review and the findings it carries over trust
+login(), the account _publish.py posts as, and a maintainer's review that carries the
+block (_scope.py) -- never KNOWN.
 """
 
 import os

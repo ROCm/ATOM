@@ -46,11 +46,17 @@ def commit(root, name, at):
     return run(root, "rev-parse", "HEAD")
 
 
+def raw_of(work):
+    """Where fetch.sh puts the API's raw records: beside WORK, never in it."""
+    return work.parent / "raw"
+
+
 @pytest.fixture
 def pr(tmp_path):
     root, work = tmp_path / "repo", tmp_path / "work"
     root.mkdir()
     work.mkdir()
+    raw_of(work).mkdir()
     run(root, "init", "-q", "-b", "main")
     commit(root, "base.py", T0)
     on_time = commit(root, "main1.py", T0 + DAY)  # main, before the head
@@ -92,7 +98,7 @@ def pr(tmp_path):
         {"node_id": "C2", "updated_at": after},
         {"node_id": "C3", "updated_at": after},
     ]
-    (work / _asof.ISSUE).write_text(
+    (raw_of(work) / _asof.ISSUE).write_text(
         "".join(json.dumps(r) + "\n" for r in issue), encoding="utf-8"
     )
     inline = [{"updated_at": before}, {"updated_at": after}, {"updated_at": None}]
@@ -101,7 +107,7 @@ def pr(tmp_path):
         {"created_at": iso(HEAD_AT - DAY), "rename": {"from": "wip", "to": "fix: x"}},
         {"created_at": after, "rename": {"from": "fix: x", "to": "fix: x (now)"}},
     ]
-    (work / _asof.RENAMES).write_text(
+    (raw_of(work) / _asof.RENAMES).write_text(
         "".join(json.dumps(r) + "\n" for r in renames), encoding="utf-8"
     )
     edits = {"totalCount": 3, "nodes": []}
@@ -112,7 +118,7 @@ def pr(tmp_path):
     ]
     pull = {"body": "body now, after review", "userContentEdits": edits}
     graph = {"data": {"repository": {"pullRequest": pull}}}
-    (work / _asof.EDITS).write_text(json.dumps(graph), encoding="utf-8")
+    (raw_of(work) / _asof.EDITS).write_text(json.dumps(graph), encoding="utf-8")
     issue = {
         "number": 5,
         "title": "crash on x (now)",
@@ -126,12 +132,12 @@ def pr(tmp_path):
             ],
         },
     }
-    (work / _asof.ISSUE_RAW).write_text(json.dumps(issue), encoding="utf-8")
+    (raw_of(work) / _asof.ISSUE_RAW).write_text(json.dumps(issue), encoding="utf-8")
     renamed = {
         "created_at": after,
         "rename": {"from": "crash on x", "to": "crash on x (now)"},
     }
-    (work / _asof.ISSUE_RENAMES).write_text(
+    (raw_of(work) / _asof.ISSUE_RENAMES).write_text(
         json.dumps(renamed) + "\n", encoding="utf-8"
     )
     return root, work, head, on_time, later
@@ -139,9 +145,18 @@ def pr(tmp_path):
 
 def test_nothing_dated_after_the_head_survives(pr):
     root, work, head, on_time, _ = pr
-    _asof.rewrite(work, head, root)
+    _asof.rewrite(work, raw_of(work), head, root)
     meta = json.loads((work / "pr_meta.json").read_text())
-    assert meta["headRefOid"] == head and meta["githubHeadRefOid"] == "f" * 40
+    assert meta["headRefOid"] == head and meta["asOf"]["base"] == on_time
+    assert "f" * 40 not in json.dumps(meta), "the PR's current head is not kept"
+    raw = {
+        _asof.RENAMES,
+        _asof.EDITS,
+        _asof.ISSUE,
+        _asof.ISSUE_RAW,
+        _asof.ISSUE_RENAMES,
+    }
+    assert not raw & {x.name for x in work.iterdir()}, "no raw record is in WORK"
     assert [r["id"] for r in meta["reviews"]] == ["R1"], "a later or edited review"
     assert [c["id"] for c in meta["comments"]] == ["C1"], "a comment edited later"
     assert meta["title"] == "fix: x" and meta["body"] == "body at the head"
@@ -163,13 +178,13 @@ def test_nothing_dated_after_the_head_survives(pr):
 
 def test_an_issue_opened_after_the_head_is_dropped(pr):
     root, work, head, _, _ = pr
-    raw = json.loads((work / _asof.ISSUE_RAW).read_text())
+    raw = json.loads((raw_of(work) / _asof.ISSUE_RAW).read_text())
     raw["createdAt"] = iso(HEAD_AT + 60)
-    (work / _asof.ISSUE_RAW).write_text(json.dumps(raw), encoding="utf-8")
-    line = _asof.rewrite(work, head, root)
+    (raw_of(work) / _asof.ISSUE_RAW).write_text(json.dumps(raw), encoding="utf-8")
+    line = _asof.rewrite(work, raw_of(work), head, root)
     assert not (work / _asof.LINKED).exists() and "opened after the head" in line
-    (work / _asof.ISSUE_RAW).write_text("{}", encoding="utf-8")
-    assert "linked issue none" in _asof.rewrite(work, head, root)
+    (raw_of(work) / _asof.ISSUE_RAW).write_text("{}", encoding="utf-8")
+    assert "linked issue none" in _asof.rewrite(work, raw_of(work), head, root)
 
 
 def test_a_record_dated_exactly_at_the_head_is_kept():
@@ -192,15 +207,15 @@ def test_the_base_tip_follows_the_first_parent(pr, tmp_path):
 
 def test_a_pinned_base_wins(pr):
     root, work, head, _, later = pr
-    _asof.rewrite(work, head, root, later)
+    _asof.rewrite(work, raw_of(work), head, root, later)
     meta = json.loads((work / "pr_meta.json").read_text())
     assert meta["baseRefOid"] == later
 
 
 def test_no_edit_history_withholds_the_body(pr):
     root, work, head, _, _ = pr
-    (work / _asof.EDITS).unlink()
-    line = _asof.rewrite(work, head, root)
+    (raw_of(work) / _asof.EDITS).unlink()
+    line = _asof.rewrite(work, raw_of(work), head, root)
     meta = json.loads((work / "pr_meta.json").read_text())
     assert meta["body"] == "" and "withheld" in line
 

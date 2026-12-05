@@ -12,7 +12,7 @@ chk() { if eval "$2" >/dev/null 2>&1; then echo "  ✅ $1"; ok=$((ok+1)); else e
 echo "=== atom-review-bot runner preflight (user=$(whoami)) ==="
 
 echo "[skill scripts present]"
-for s in fetch.sh triage.py _scope.py render.sh run_one.sh _lib.py _gates.py _collect.py _publish.py _notify.py _panel.py _atom_triage.py _asof.py; do
+for s in fetch.sh triage.py _scope.py render.sh run_one.sh _lib.py _gates.py _collect.py _publish.py _notify.py _panel.py _atom_triage.py _asof.py _sandbox.sh; do
   chk "$s present" "[ -f '$S/$s' ]" "missing $S/$s"
 done
 
@@ -74,6 +74,27 @@ else
     [ -n "$where" ] && echo "     -> ${where%%$'\t'*}"
   fi
 fi
+
+echo "[agent sandbox]"
+# run_one.sh refuses to start an agent outside its sandbox (_sandbox.sh), so a box that
+# cannot build one runs no review at all. Build one here, as run_one does, and start each
+# configured agent inside it: an agent installed or configured outside the system
+# directories needs ATOM_SANDBOX_RO (RUNNER-SETUP.md 'Agent sandbox').
+chk "bwrap available ($(bwrap --version 2>/dev/null || echo none))" "command -v bwrap" \
+    "install bubblewrap (>= 0.4): every finder and verifier runs in its own bwrap sandbox"
+_sbx_dir=$(mktemp -d)
+if . "$S/_sandbox.sh" && sandbox_env; then
+  sandbox_argv "$_sbx_dir" "$_sbx_dir" "$(git -C "$S" rev-parse --show-toplevel)" 60
+  chk "a sandbox opens (user, pid and mount namespaces)" '"${SBX[@]}" true 3>/dev/null' \
+      "bwrap cannot build it: a path in ATOM_SANDBOX_RO does not exist, or unprivileged user namespaces are off (kernel.unprivileged_userns_clone=1; AppArmor's apparmor_restrict_unprivileged_userns=0; a container needs a seccomp profile that permits them) -- run the SBX line of _sandbox.sh by hand to see bwrap's own message"
+  for _a in "${ATOM_REVIEW_AGENT:-claude-glm}" ${ATOM_REVIEW_REFUTER_AGENT:+"$ATOM_REVIEW_REFUTER_AGENT"}; do
+    chk "agent starts inside the sandbox ($_a --version)" '"${SBX[@]}" "$_a" --version 3>/dev/null' \
+        "$_a does not start in the sandbox: bind where it is installed and configured with ATOM_SANDBOX_RO"
+  done
+else
+  echo "  ❌ the sandbox has no environment to start from (HOME unset or /)"; bad=$((bad+1))
+fi
+rm -rf "$_sbx_dir"
 
 echo "[persistence]"
 # Match the runner registered for THIS repo. A box registered for several repos lists several

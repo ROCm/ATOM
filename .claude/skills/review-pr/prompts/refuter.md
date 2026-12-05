@@ -13,8 +13,8 @@ readers at once, each given only `prompts/refuter.md` as `VOTER=reader-<k> rende
 refuter <its seat>` renders it. Each writes `ballot.jsonl` in its seat, one `{"id",
 "vote": "SURVIVED"|"KILLED", "why"}` a finding, adding `"sev"` when it ranks the
 severity otherwise and `"duplicate_of": "<id>"` when the finding repeats another one
-or an open finding in `prior.jsonl`. When every reader has exited, `_panel.py seal`
-records the seats launched and each ballot's digest. A majority of the sealed seats
+or an open finding in `prior.jsonl`. When every reader has exited, the gate is told
+the seats you made and reads each ballot once. A majority of those seats
 decides: posted at the severity most of them gave, killed, or folded into the posted
 finding it duplicates; short of a majority it is held back, never posted, so with no
 reader nothing is posted. Run as many readers as the run's verifiers (one by default).
@@ -30,9 +30,10 @@ holds everything you read: `union.jsonl` (every finder's findings, each with its
 **Do NOT read** anything else under the run's directory -- the `finder-*/` directories, any
 `steps.json` or `card.json`, or another seat under `seats/`: those are the finders'
 reasoning or other votes, and reading them destroys your independence. Do not write
-anywhere but your own `ballot.jsonl`. When `pr_meta.json` carries `asOf` (a replay at an
-earlier head), do not ask GitHub anything either: it answers as of today, and what came
-later is the answer being scored.
+anywhere but your own `ballot.jsonl` (the bot runs you in a sandbox where your seat is
+the one place you can write). When `pr_meta.json` carries `asOf` (a replay at an earlier
+head), do not ask GitHub anything either: it answers as of today, and what came later is
+the answer being scored.
 
 ---
 
@@ -81,7 +82,6 @@ finding as usual and write in `why` what the fix gets wrong.
 - **Never run `git checkout` / `switch` / `reset` / `stash` in the project root `{{PROJ}}`** — it detaches the checkout's HEAD and can wipe working files (hit for real). To test `git apply` against a base, use the `merge-target/` worktree or a fresh git repo under `/tmp`; never touch the main tree's HEAD.
 - `merge-target/` and `head/` are **read-only**: do not write into them or create symlinks pointing at them;
   to build an experiment sandbox, make a new directory under `/tmp`.
-- **Do not touch `.artifact_hashes`** — it is the tamper-evidence ledger, maintained by the orchestration layer.
 - Write your ballot in one shot at the end, then confirm it with `wc -l`. A ballot left
   unfinished when you run out of time is discarded whole.
 

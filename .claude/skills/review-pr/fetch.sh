@@ -44,9 +44,11 @@ gh pr view "$PR" --repo "$REPO" \
   --json title,body,number,labels,files,author,reviews,comments,baseRefName,baseRefOid,headRefOid,state,mergedAt,mergeCommit \
   > "$WORK/pr_meta.json"
 
-# The reviews and inline comments as the REST API gives them: each review's author,
-# author_association, commit_id and body are what _scope.py counts rounds and reads the
-# last round's open findings from, and the inline comments are printed below.
+# The reviews and inline comments as the REST API gives them. _scope.py counts the rounds
+# from each review's author, author_association, commit_id and body: the bot's reviews,
+# and a maintainer's (OWNER, MEMBER or COLLABORATOR, not the PR's author) that carries the
+# review-pr block; the newest one's block holds the open findings. The inline comments
+# are printed further down.
 gh api --paginate "repos/$REPO/pulls/$PR/reviews" \
   --jq '.[] | {node_id, user: .user.login, author_association, commit_id, submitted_at, state, body}' \
   > "$WORK/reviews.jsonl"
@@ -57,10 +59,14 @@ gh api --paginate "repos/$REPO/pulls/$PR/comments" --jq '.[]' \
 # An explicit head (ATOM_REVIEW_HEAD=<full sha>): review the PR as it was at that commit,
 # e.g. an eval case's historical head, with nothing dated after it (_asof.py: reviews,
 # comments, title, body, state, and the base tip at that time unless ATOM_REVIEW_BASE pins
-# one). pr_meta.json names the head as headRefOid (GitHub's current head kept as
-# githubHeadRefOid), and pr.diff is git's diff from the merge base. GitHub's file list is
-# for the current head, so the Scope line compares git with pr.diff alone, and says so.
+# one). pr_meta.json names that head as headRefOid and carries `asOf`; GitHub's current
+# head is not kept. pr.diff is git's diff from the merge base. GitHub's file list is for
+# the current head, so it is not fetched, and the Scope line compares git with pr.diff
+# alone, and says so. The API's raw records -- renames, body edits, comment edit times,
+# the linked issue -- are dated after the head too: they go to a directory outside WORK
+# that _asof.py reads and this script removes, so no agent is handed them.
 if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
+  RAW=$(mktemp -d "${TMPDIR:-/tmp}/review-pr-raw-XXXXXX")
   for v in "$ATOM_REVIEW_HEAD" ${ATOM_REVIEW_BASE:+"$ATOM_REVIEW_BASE"}; do
     printf '%s\n' "$v" | grep -qE '^[0-9a-f]{40}$' || {
       echo "ATOM_REVIEW_HEAD / ATOM_REVIEW_BASE must be a full 40-hex commit sha, not '$v'" >&2
@@ -74,15 +80,15 @@ if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
       || { echo "cannot fetch $c from $REPO_URL" >&2; exit 1; }
   done
   gh api --paginate "repos/$REPO/issues/$PR/timeline" \
-    --jq '.[] | select(.event == "renamed") | {created_at, rename}' > "$WORK/renames.jsonl" \
+    --jq '.[] | select(.event == "renamed") | {created_at, rename}' > "$RAW/renames.jsonl" \
     || { echo "cannot read PR #$PR's timeline, so not its title at that head" >&2; exit 1; }
   gh api graphql -F owner="${REPO%/*}" -F name="${REPO#*/}" -F number="$PR" -f query='
     query($owner: String!, $name: String!, $number: Int!) {
       repository(owner: $owner, name: $name) { pullRequest(number: $number) {
         body userContentEdits(first: 100) { totalCount nodes { createdAt diff } } } } }' \
-    > "$WORK/body_edits.json" 2>/dev/null || rm -f "$WORK/body_edits.json"
+    > "$RAW/body_edits.json" 2>/dev/null || rm -f "$RAW/body_edits.json"
   gh api --paginate "repos/$REPO/issues/$PR/comments" --jq '.[] | {node_id, updated_at}' \
-    > "$WORK/issue_comments.jsonl" \
+    > "$RAW/issue_comments.jsonl" \
     || { echo "cannot read when PR #$PR's comments were last edited" >&2; exit 1; }
   # The linked issue as GitHub links it, with what _asof.py needs to take it as of the head.
   gh api graphql -F owner="${REPO%/*}" -F name="${REPO#*/}" -F number="$PR" -f query='
@@ -91,18 +97,19 @@ if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
         closingIssuesReferences(first: 1) { nodes { number title body createdAt
           userContentEdits(first: 100) { totalCount nodes { createdAt diff } } } } } } }' \
     --jq '.data.repository.pullRequest.closingIssuesReferences.nodes[0] // {}' \
-    > "$WORK/issue_raw.json" || { echo "cannot read PR #$PR's linked issue" >&2; exit 1; }
+    > "$RAW/issue_raw.json" || { echo "cannot read PR #$PR's linked issue" >&2; exit 1; }
   ISSUE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("number") or "")' \
-    "$WORK/issue_raw.json")
-  : > "$WORK/issue_renames.jsonl"
+    "$RAW/issue_raw.json")
+  : > "$RAW/issue_renames.jsonl"
   if [ -n "$ISSUE" ]; then
     gh api --paginate "repos/$REPO/issues/$ISSUE/timeline" \
       --jq '.[] | select(.event == "renamed") | {created_at, rename}' \
-      > "$WORK/issue_renames.jsonl" \
+      > "$RAW/issue_renames.jsonl" \
       || { echo "cannot read issue #$ISSUE's timeline, so not its title at that head" >&2; exit 1; }
   fi
-  python3 "$SKILLS_ROOT/review-pr/_asof.py" "$WORK" "$ATOM_REVIEW_HEAD" "$PROJECT_ROOT" \
-    ${ATOM_REVIEW_BASE:+"$ATOM_REVIEW_BASE"} || exit 1
+  python3 "$SKILLS_ROOT/review-pr/_asof.py" "$WORK" "$RAW" "$ATOM_REVIEW_HEAD" "$PROJECT_ROOT" \
+    ${ATOM_REVIEW_BASE:+"$ATOM_REVIEW_BASE"} || { rm -rf "$RAW"; exit 1; }
+  rm -rf "$RAW"
   AS_OF_BASE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["baseRefOid"])' \
     "$WORK/pr_meta.json")
   MB=$(git -C "$PROJECT_ROOT" merge-base "$AS_OF_BASE" "$ATOM_REVIEW_HEAD")
@@ -121,7 +128,9 @@ if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
   TMP_REF="refs/review-pr-replay/${WORK##*/}"
   git -C "$REAL_ROOT" update-ref "$TMP_REF/head" "$ATOM_REVIEW_HEAD"
   git -C "$REAL_ROOT" update-ref "$TMP_REF/base" "$AS_OF_BASE"
+  # No reflog: a fetch's entry names the repository it came from, the real checkout.
   git init -q "$R"
+  git -C "$R" config core.logAllRefUpdates false
   if ! git -C "$R" fetch -q --no-tags --no-write-fetch-head "$REAL_ROOT" \
        "$TMP_REF/head:refs/heads/replay-head" "$TMP_REF/base:refs/heads/replay-base"; then
     git -C "$REAL_ROOT" update-ref -d "$TMP_REF/head"; git -C "$REAL_ROOT" update-ref -d "$TMP_REF/base"
@@ -252,13 +261,17 @@ HEAD_SHA=$(python3 -c \
 # and pr.diff's sha256. _scope.py compares them with git at Step 8 and writes the card's
 # Scope line itself. A missing list or commit makes that line `unverified`, never `full`;
 # so does a list cut short -- a page that failed is no file list, not a shorter one.
-if gh api --paginate "repos/$REPO/pulls/$PR/files" \
+# >>> file-list (_replay_test.sh extracts and runs this block)
+if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
+  :  # a replay compares git with pr.diff alone: GitHub's list is the current head's
+elif gh api --paginate "repos/$REPO/pulls/$PR/files" \
      --jq '.[] | {filename,status,additions,deletions}' > "$WORK/pr_files.part"; then
   mv "$WORK/pr_files.part" "$WORK/pr_files.jsonl"
 else
   rm -f "$WORK/pr_files.part"
   echo "note: GitHub's file list was not fetched whole; the Scope line will say so" >&2
 fi
+# <<< file-list
 # Every commit the round needs: the PR's base, and each head a review on it read (the
 # last one this skill reviewed is the old end of this round's range-diff).
 python3 -c '
@@ -1274,7 +1287,7 @@ echo
 echo "WORK=$WORK"
 # Naming a file that was not written sends the reviewer looking for it. evidence.txt is
 # produced only when a guard or a signature actually changed, so it is listed as such.
-echo "artifacts: pr.diff pr_meta.json pr_files.jsonl reviews.jsonl review_comments.json \
+echo "artifacts: pr.diff pr_meta.json$([ -f "$WORK/pr_files.jsonl" ] && printf ' pr_files.jsonl') reviews.jsonl review_comments.json \
 scope.json prior.jsonl base_head.txt rules.txt rules.json rules_expanded.txt \
 test_quality.txt twins.txt ci_coverage.txt perf_claims.txt comment_only.txt \
 guards.txt siblings.txt flydsl_bounds.txt kernel_tests.txt applies.txt symbols.txt \
