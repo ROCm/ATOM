@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796406647000,
+  "lastUpdate": 1796465464898,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -6038,6 +6038,48 @@ window.BENCHMARK_DATA = {
             "value": 0.8961,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47373442257 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1759 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "56632993+whx-sjtu@users.noreply.github.com",
+            "name": "Hexiang Wang",
+            "username": "whx-sjtu"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "f7f383d14aec2b2e978b918b16dcf08a92c2ec7c",
+          "message": "fix(mesh): propagate vLLM Mooncake prefill failures (#3782)\n\n**GitHub stack:** #3782 → #3593 → #4090 → #4091 (bottom to top). Each PR\ntargets the branch of the PR below it, so its diff shows only its own\ncommits; merge from the bottom up. This PR is 1 of 4, the base of the\nstack.\n\nPart of the native vLLM PD integration. split from #3593 for focused\nreview.\n\nA failed prefill request currently leaves the paired decode waiting for\nKV or response bytes. Propagate prefill HTTP and connection failures\nwhile waiting for decode headers or a buffered body; for an open SSE\nresponse, emit an error and terminate the stream. A non-success prefill\nanswers with its own status and body (`prefill_error`, as\n`handle_prefill_error_response` does, which also records the worker\noutcome); a transport failure answers 502 `prefill_server_error`. A\nbody-read error after a 200 prefill only logs: P has finished\n(`max_tokens=1`) and its KV waits for D's pull. Successful parallel\ndispatch and detached prefill draining retain their existing behavior.\n\n`PrefillError` maps prefill transport errors and error statuses to\nresponses (also used by the ATOM relay, the chunked ATOM path and the\nexisting prefill error helpers; the early-handoff path and\n`prefill_read_error` still map other prefill failures), `PrefillTask`\nowns the spawned prefill with its failure and cancellation (`race`,\n`detach`, `finish`), and `comm::error::sse_error_event` builds the SSE\nerror frame.\n\n**Changed error texts** (from moving the mapping into `PrefillError`):\n- A prefill transport failure (502 `prefill_server_error`) no longer\nends its message with \"This will cause decode timeout.\": the decode is\nnow dropped instead of left waiting, so the sentence no longer holds.\n- A failed chunked ATOM prefill now answers with the prefill's own\nstatus and body (as the other prefill paths do) instead of the fixed\nmessage \"Chunked prefill failed\".\n- A chunked ATOM prefill transport error now answers 502\n`prefill_server_error` with \"Prefill server error: <error>\"\n(`PrefillError::transport`) instead of the bare transport error text.\n\nThis change contains only the router error path and its regression\ntests, which also observe that decode is dropped (the decode handler's\nfuture, or D's open body). MoRI READ routing remains in #3593 and is\nindependent of this PR.\n\n## Proposed squash commit message\n\n```\nfix(mesh): propagate vLLM Mooncake prefill failures\n\nA failed prefill request left the paired decode waiting for KV or response\nbytes. The router now propagates prefill HTTP and connection failures while\nit waits for decode headers or a buffered body, and for an open SSE response\nit emits an error event and ends the stream. Decode is dropped in every case.\n\nA non-success prefill answers with its own status and body (prefill_error);\na transport failure answers 502 prefill_server_error. A body-read error after\na 200 prefill only logs: P has finished (max_tokens=1) and its KV waits for\nD's pull. Successful parallel dispatch and detached prefill draining keep\ntheir behaviour.\n\nPrefillTask owns a spawned prefill leg with its failure and cancellation\n(race, detach, finish). PrefillError maps prefill transport errors and error\nstatuses to responses for the vLLM, ATOM relay and chunked ATOM paths and the\nexisting prefill error helpers; the early-handoff path and prefill_read_error\nstill map other prefill failures. comm::error::sse_error_event builds the SSE\nerror frame. On the chunked ATOM path, P's error body is read after D's\nrequest and reservation are released.\n\nChanged error texts: the 502 prefill_server_error message no longer ends with\n\"This will cause decode timeout.\"; a failed chunked ATOM prefill answers\nwith P's status and body instead of \"Chunked prefill failed\"; and a chunked\nATOM prefill transport error answers \"Prefill server error: <error>\" instead\nof the bare transport error text.\n```\n\n<details>\n<summary>Validation and scope</summary>\n\nRebased onto current main. CPU only (ROCm dev container, rustc 1.94.0):\n`cargo fmt --check` clean; `cargo test` (whole `atom/mesh` crate) 1849\npassed, 0 failed, 15 ignored; `cargo clippy --all-targets` has no\nfindings in lines this PR changes. Originally, with only the new tests\napplied, the regressions failed because decode remained pending.\n\nThe runtime fix is extracted from 69ed5e77, the combined router build\nused for the MI355X native-vLLM protocol tests and full TP4/TP4 and\nPP4/DEP4 C40 runs. Controlled P rejection propagated and subsequent\nrequests recovered. [Protocol and GPU\nevidence](https://github.com/ROCm/ATOM/blob/da021b2aafa0832fbfd2396ba6521b83f167969a/.github/benchmark/pr5090-router-ab/results/20261123-pool-functional.json).\nThe standalone PR head has CPU regression coverage; it has not been\nrebuilt and retested on GPU.\n\nThe underlying PP3 Mooncake synchronous-write timeout investigation is\ntracked separately in [LLM-Booster\n#673](https://github.com/wuhuikx/LLM-Booster/issues/673). This PR\nhandles a failing P HTTP request; it does not establish transport\nrecovery or full KV-memory reclamation.\n\n</details>\n\n---------\n\nSigned-off-by: whx-sjtu <xiaowang990929@gmail.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-05T17:26:23+08:00",
+          "tree_id": "793ec3b3cb0537d433fe2fd842e68605190db96c",
+          "url": "https://github.com/ROCm/ATOM/commit/f7f383d14aec2b2e978b918b16dcf08a92c2ec7c"
+        },
+        "date": 1796465463974,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9469,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47504269477 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612050750 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9447 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8984,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47504269477 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612050750 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1622 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8976,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47504269477 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612050750 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.16 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
