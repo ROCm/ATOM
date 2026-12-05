@@ -77,15 +77,16 @@ def mfma16s(a8, b8, acc4, sa, sb):
     """v_mfma_scale_f32_16x16x128_f8f6f4, e4m3 x e4m3, A's E8M0 ``sa`` and B's
     ``sb`` (low bytes): lane (i, g) holds A[i][16 g ..] and A[i][64 + 16 g ..]
     of the step and scales block g (K 32 g ..) of row i; D[4 g + r][i]."""
-    e4m3 = _ir.Attribute.parse("#rocdl<matrix_format fp8_e4m3>")
-    sel = _ir.IntegerAttr.get(_ir.IntegerType.get_signless(32), 0)
+    # FlyDSL's wrapper spells the matrix-format enum attribute for the bundled
+    # MLIR (``#rocdl.matrix_format<..>`` from 0.5.5, ``#rocdl<matrix_format ..>``
+    # before); operands: A, B, C, A format, B format (0 = fp8_e4m3), A opsel,
+    # A scale, B opsel, B scale.
     return Vec(
-        _rocdl_ods.mfma_scale_f32_16x16x128_f8f6f4(
+        _rocdl.mfma_scale_f32_16x16x128_f8f6f4(
             Vec.make_type(4, fx.Float32),
-            fx.as_ir_value(a8), fx.as_ir_value(b8), fx.as_ir_value(acc4),
-            e4m3, e4m3, sel, fx.as_ir_value(fx.Int32(sa)), sel, fx.as_ir_value(fx.Int32(sb)),
-        ).result
-    )  # fmt: skip
+            [a8, b8, acc4, 0, 0, 0, fx.Int32(sa), 0, fx.Int32(sb)],
+        )
+    )
 
 
 def dma(src, dst, size):
