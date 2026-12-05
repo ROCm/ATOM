@@ -764,6 +764,10 @@ class MiniMaxM3SparseAttention(nn.Module):
         if isinstance(attn_output, tuple):
             return self.o_proj(*attn_output)
         if self._attn_qout():
+            if getattr(self.o_proj, "_mxfp8_decode_scale", None) is not None:
+                # the MXFP8 decode GEMM reads the parked codes itself, and keeps the
+                # bf16 route (shuffled-code quant + GEMM) on steps without them
+                return self.o_proj(attn_output, qout_layer=self.attn.layer_name)
             from atom.model_ops.minimax_m3 import attn_qout
 
             x, x_scale = attn_qout.oproj_input(attn_output, self.attn.layer_name)

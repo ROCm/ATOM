@@ -86,6 +86,10 @@ def mxfp8_decode_linear(
     """bf16 ``x @ W^T`` of a preshuffled MXFP8 1x32 linear (``prepare``'d): aiter's decode linear at
     the row counts it serves, else ``native_quant_linear`` (bit for bit today's path).
     """
+    return _bf16_linear(x, weight, weight_scale, decode_scale)
+
+
+def _bf16_linear(x, weight, weight_scale, decode_scale):
     n, k = weight.shape
     lead = x.shape[:-1]
     x2 = x.reshape(-1, k)
@@ -100,6 +104,56 @@ def mxfp8_decode_linear(
             x2,
             weight,
             weight_scale,
+            weight_group_rows=1,
+            weight_preshuffled=True,
+            dtype=torch.bfloat16,
+        )
+    return y.view(*lead, n)
+
+
+def _qout_fake(x, weight, weight_scale, decode_scale, layer_name):
+    return _fake(x, weight, weight_scale, decode_scale)
+
+
+@torch_compile_guard(gen_fake=_qout_fake, mutates_args=[])
+def mxfp8_decode_linear_qout(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    decode_scale: torch.Tensor,
+    layer_name: str,
+) -> torch.Tensor:
+    """o_proj of a MiniMax-M3 layer whose attention may write its MXFP8 input itself
+    (ATOM_M3_ATTN_QOUT, ``attn_qout``). When the attention parked row-major codes for this
+    step, ``x`` (its bf16 output) was not written: the GEMM runs on the codes, through
+    aiter's decode GEMM at the rows it serves (no quantizer launch), else through
+    ``native_quant_linear`` with those codes. Otherwise ``x`` is the attention's bf16
+    output and this is ``mxfp8_decode_linear``. Decided per call, inside the op, so a
+    compiled graph serves every row count."""
+    from atom.model_ops.minimax_m3.attn_qout import take_parked
+
+    n, k = weight.shape
+    m = x.numel() // k
+    lead = x.shape[:-1] if x.shape[-1] == k else (m,)
+    parked = take_parked(layer_name, m)
+    if parked is None:
+        return _bf16_linear(x, weight, weight_scale, decode_scale)
+    codes, scales = parked
+    op = _op()
+    if (
+        op is not None
+        and hasattr(op, "mxfp8_decode_gemm_rowmajor")
+        and op.supported(m, n, k)
+    ):
+        y = op.mxfp8_decode_gemm_rowmajor(codes, scales, weight, decode_scale)
+    else:
+        from atom.model_ops.blockscale import native_quant_linear
+
+        y = native_quant_linear(
+            codes,
+            weight,
+            weight_scale,
+            x_scale=scales,
             weight_group_rows=1,
             weight_preshuffled=True,
             dtype=torch.bfloat16,

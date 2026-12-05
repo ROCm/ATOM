@@ -32,19 +32,30 @@ def _fake(attn_output: torch.Tensor, layer_name: str):
     )
 
 
+def take_parked(layer_name: str, m: int):
+    """The (codes, scales) the layer's attention parked for an ``m``-row o_proj input, or
+    None; clears the slot either way (a stale hand-off must never reach a later call).
+    """
+    layer = get_current_atom_config().compilation_config.static_forward_context.get(
+        layer_name
+    )
+    # (No registered layer: nothing can have parked codes.)
+    if layer is None:
+        return None
+    impl = layer.impl
+    res = impl.oproj_input_result
+    impl.oproj_input_result = None
+    if res is not None and res[2] == m:
+        return res[0], res[1]
+    return None
+
+
 @torch_compile_guard(gen_fake=_fake, mutates_args=[])
 def oproj_input(
     attn_output: torch.Tensor, layer_name: str
 ) -> tuple[torch.Tensor, torch.Tensor]:
     m, k = attn_output.shape[0], math.prod(attn_output.shape[1:])
-    layer = get_current_atom_config().compilation_config.static_forward_context.get(
-        layer_name
-    )
-    # (No registered layer: nothing can have parked codes; quantize here.)
-    if layer is not None:
-        impl = layer.impl
-        res = impl.oproj_input_result
-        impl.oproj_input_result = None
-        if res is not None and res[2] == m:
-            return res[0], res[1]
+    parked = take_parked(layer_name, m)
+    if parked is not None:
+        return parked
     return quantize_fp8(attn_output.reshape(m, k))

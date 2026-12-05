@@ -1724,7 +1724,21 @@ class LinearBase(nn.Module):
         x_scale: torch.Tensor | None = None,
         otype=dtypes.bf16,
         out: torch.Tensor | None = None,
+        qout_layer: str | None = None,
     ) -> torch.Tensor:
+        """``qout_layer``: the attention layer whose decode may have written this
+        linear's MXFP8 input itself (MiniMax-M3 ATTN_QOUT; ``mxfp8_decode_linear_qout``);
+        only a ``prepare``'d MXFP8 decode linear takes it."""
+        if qout_layer is not None and not (
+            x_scale is None
+            and otype == dtypes.bf16
+            and x.dtype == torch.bfloat16
+            and getattr(self, "_mxfp8_decode_scale", None) is not None
+        ):
+            # the attention may have written only codes: no other path may read x
+            raise RuntimeError(
+                f"{getattr(self, 'prefix', '')}: qout_layer needs the MXFP8 decode route"
+            )
         if self.params_dtype == NVFP4_DTYPE:
             raise RuntimeError(
                 f"{self.prefix}: NVFP4 checkpoint weights are loaded, but direct "
@@ -1752,11 +1766,20 @@ class LinearBase(nn.Module):
             and x.dtype == torch.bfloat16
             and getattr(self, "_mxfp8_decode_scale", None) is not None
         ):
-            from atom.model_ops.mxfp8_decode_linear import mxfp8_decode_linear
+            from atom.model_ops import mxfp8_decode_linear as decode
 
-            y = mxfp8_decode_linear(
-                x, self.weight, self.weight_scale, self._mxfp8_decode_scale
-            )
+            if qout_layer is None:
+                y = decode.mxfp8_decode_linear(
+                    x, self.weight, self.weight_scale, self._mxfp8_decode_scale
+                )
+            else:
+                y = decode.mxfp8_decode_linear_qout(
+                    x,
+                    self.weight,
+                    self.weight_scale,
+                    self._mxfp8_decode_scale,
+                    qout_layer,
+                )
         elif self.native_a8_group_rows is not None:
             from atom.model_ops.blockscale import native_quant_linear
 
