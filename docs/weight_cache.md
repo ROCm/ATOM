@@ -117,7 +117,9 @@ A server uses a daemon's weights when the cache key matches:
 - the model's HF config (with `--hf-overrides`);
 - the rank and parallel layout, and the quantization config;
 - the launch options and environment variables listed in
-  `atom/model_loader/weight_cache/key.py` (`_CONFIG_FIELDS`, `_ENV_VARS`).
+  `atom/model_loader/weight_cache/key.py` (`_CONFIG_FIELDS`, `_ENV_VARS`);
+- whether MiniMax-M3.1's TP1 prefill path runs (`ATOM_M3_TP1_PREFILL` as
+  resolved).
 
 What the key does not see:
 

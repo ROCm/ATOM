@@ -11,6 +11,10 @@ A layer runs:
 * its input norm as one kernel: the previous MoE layer's fold
   ``routed * 2 + shared``, the residual add, Gemma RMSNorm and the MXFP8 quant
   of the qkv input (``norm_mxfp8``);
+* its MXFP8 GEMMs, from 1024 rows on the gfx950 8-wave kernel with preshuffled
+  activation and weight scales where aiter's tuned row is that kernel
+  (``psc_layout``: the scale producer and the GEMM agree on it by shape), run
+  on M padded to 32 rows (``psc_rows``);
 * o_proj's activation quant as one kernel (``linear_bf16``);
 * a MoE layer's post-attention norm as one kernel: bf16 for the router and the
   routed experts, MXFP8 for the shared expert (``norm_moe_input``);
@@ -24,6 +28,7 @@ Every op is an opaque custom op: the model runs under torch.compile even with
 build (``tp1_triton``).
 """
 
+import functools
 import logging
 
 import torch
@@ -54,6 +59,8 @@ _E8M0 = torch.float8_e8m0fnu
 _BF16 = torch.bfloat16
 # The hidden size the fused norms are built and verified for (MiniMax-M3.1).
 _HIDDEN = 6144
+# Preshuffled scales from this M: below it the tuned rows are bmm / mxpsh kernels.
+_PSC_MIN_M = 1024
 
 
 def kernels_available() -> bool:
@@ -123,11 +130,77 @@ def _module(name: str) -> nn.Module:
 # ---------------------------------------------------------------------------
 
 
-def _empty_mxfp8(m: int, k: int, device) -> tuple[torch.Tensor, torch.Tensor]:
-    """e4m3 [m, k] and its e8m0 scale bytes [m, k/32]."""
+def scale_rows(m: int) -> int:
+    """Rows of an activation's e8m0 scales: padded to 256, as the w4 layout is."""
+    return (m + 255) // 256 * 256
+
+
+def want_w4_scales(*linears) -> None:
+    """Have these linears keep a copy of their weight scales in aiter's
+    ``shuffle_scale`` layout from load on (``weight_scale_w4``, N x K/32 bytes
+    each), which the 8-wave GEMM loads straight into VGPRs."""
+    for linear in linears:
+        linear.mxfp8_w4_scales = True
+
+
+@functools.lru_cache(maxsize=8192)
+def _psc_row(m: int, n: int, k: int) -> tuple[int, int] | None:
+    """(waves_per_eu, xcd_swizzle) of aiter's tuned row for this GEMM when it is
+    an unsplit 8-wave MXFP8 tile, else None."""
+    from aiter.ops import gemm_op_a8w8 as op
+    from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import parse_mxfp8_8wave_kernel_name
+
+    row = op.get_mxscale_bpreshuffle_config(m, n, k, "1x32")
+    cfg = None if row is None else parse_mxfp8_8wave_kernel_name(str(row["kernelName"]))
+    if cfg is None or cfg["n_split"] != 1:
+        return None
+    return cfg["waves_per_eu"], cfg["xcd_swizzle"]
+
+
+def psc_layout(m: int, n: int, k: int) -> bool:
+    """Whether an [m, k] activation for an n-row MXFP8 weight carries its scales
+    in aiter's ``shuffle_scale`` layout rather than row-major."""
     return (
-        torch.empty((m, k), dtype=_FP8, device=device),
-        torch.empty((m, k // 32), dtype=torch.uint8, device=device),
+        m >= _PSC_MIN_M
+        and n % 32 == 0
+        and k % 256 == 0
+        and _psc_row(m, n, k) is not None
+    )
+
+
+def psc_rows(m: int) -> int:
+    """Rows the 8-wave GEMM runs for an m-row activation: m padded to 32, so it
+    never sees a partial 32-row scale group (aiter without ROCm/aiter#9040
+    drops that group's scales). The rows past m are garbage the caller drops."""
+    return (m + 31) // 32 * 32
+
+
+def _empty_rows(m: int, k: int, dtype, device) -> torch.Tensor:
+    """[m, k] whose storage holds psc_rows(m) rows, for the 8-wave GEMM."""
+    return torch.empty((psc_rows(m), k), dtype=dtype, device=device)[:m]
+
+
+def _psc_rows_view(t: torch.Tensor) -> torch.Tensor:
+    """An [m, k] activation as psc_rows(m) rows: a view when its storage holds
+    them (`_empty_rows`), else a padded copy."""
+    m, k = t.shape
+    rows = psc_rows(m)
+    if rows == m:
+        return t
+    end = (t.storage_offset() + rows * k) * t.element_size()
+    if t.is_contiguous() and t.untyped_storage().nbytes() >= end:
+        return t.as_strided((rows, k), (k, 1))
+    padded = t.new_empty((rows, k))
+    padded[:m] = t
+    return padded
+
+
+def _empty_mxfp8(m: int, k: int, device) -> tuple[torch.Tensor, torch.Tensor]:
+    """e4m3 [m, k] (storage for psc_rows(m) rows) and its e8m0 scale bytes
+    [scale_rows(m), k/32]."""
+    return (
+        _empty_rows(m, k, _FP8, device),
+        torch.empty((scale_rows(m), k // 32), dtype=torch.uint8, device=device),
     )
 
 
@@ -136,32 +209,54 @@ def gemm_mxfp8(
     xs: torch.Tensor,
     weight: torch.Tensor,
     weight_scale: torch.Tensor,
+    weight_scale_w4: torch.Tensor,
 ) -> torch.Tensor:
-    """[m, k] e4m3 x the preshuffled MXFP8 weight -> bf16 [m, n]: the GEMM the
-    generic linear runs (`native_quant_linear`)."""
+    """[m, k] e4m3 x the preshuffled MXFP8 weight -> bf16 [m, n]; ``xs`` holds
+    the scales in the layout ``psc_layout`` names for the shape. The 8-wave
+    GEMM runs psc_rows(m) rows; the first m are returned."""
+    m, k = xq.shape
+    n = weight.shape[0]
+    if psc_layout(m, n, k):
+        from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import flydsl_mxfp8_8wave_gemm
+
+        waves_per_eu, xcd_swizzle = _psc_row(m, n, k)
+        return flydsl_mxfp8_8wave_gemm(
+            _psc_rows_view(xq),
+            weight,
+            xs.view(-1).view(_E8M0),
+            weight_scale_w4,
+            torch.empty((psc_rows(m), n), dtype=_BF16, device=xq.device),
+            waves_per_eu=waves_per_eu,
+            xcd_swizzle=xcd_swizzle,
+        )[:m]
     from aiter import gemm_a8w8_blockscale
 
     return gemm_a8w8_blockscale(
-        xq, weight, xs.view(_E8M0), weight_scale, dtype=_BF16, isBpreshuffled=True
+        xq, weight, xs[:m].view(_E8M0), weight_scale, dtype=_BF16, isBpreshuffled=True
     )
 
 
-def quant_mxfp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """`quantize_fp8` of a contiguous [m, k] bf16 activation, in one kernel."""
-    xq, xs = _empty_mxfp8(*x.shape, x.device)
-    if x.shape[0]:
-        _K.mx8_quant(x, xq, xs, False)
+def quant_mxfp8(x: torch.Tensor, n: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """`quantize_fp8` of a contiguous [m, k] bf16 activation for an n-row weight,
+    in one kernel."""
+    m, k = x.shape
+    xq, xs = _empty_mxfp8(m, k, x.device)
+    if m:
+        _K.mx8_quant(x, xq, xs, psc_layout(m, n, k))
     return xq, xs
 
 
 def _linear_bf16(
-    x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    weight_scale_w4: torch.Tensor,
 ) -> torch.Tensor:
-    xq, xs = quant_mxfp8(x.contiguous())
-    return gemm_mxfp8(xq, xs, weight, weight_scale)
+    xq, xs = quant_mxfp8(x.contiguous(), weight.shape[0])
+    return gemm_mxfp8(xq, xs, weight, weight_scale, weight_scale_w4)
 
 
-def _linear_bf16_fake(x, weight, weight_scale):
+def _linear_bf16_fake(x, weight, weight_scale, weight_scale_w4):
     return x.new_empty((x.shape[0], weight.shape[0]), dtype=_BF16)
 
 
@@ -170,11 +265,12 @@ def _linear_q(
     xs: torch.Tensor,
     weight: torch.Tensor,
     weight_scale: torch.Tensor,
+    weight_scale_w4: torch.Tensor,
 ) -> torch.Tensor:
-    return gemm_mxfp8(xq, xs, weight, weight_scale)
+    return gemm_mxfp8(xq, xs, weight, weight_scale, weight_scale_w4)
 
 
-def _linear_q_fake(xq, xs, weight, weight_scale):
+def _linear_q_fake(xq, xs, weight, weight_scale, weight_scale_w4):
     return xq.new_empty((xq.shape[0], weight.shape[0]), dtype=_BF16)
 
 
@@ -197,10 +293,11 @@ def _norm_mxfp8(
     residual: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
+    n_out: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Residual add + Gemma RMSNorm + MXFP8 quant -> (residual out, e4m3, e8m0).
-    With ``shared``, ``x`` is a MoE layer's routed sum and the added hidden state
-    is ``x * 2 + shared``."""
+    """Residual add + Gemma RMSNorm + MXFP8 quant for an n_out-row weight ->
+    (residual out, e4m3, e8m0). With ``shared``, ``x`` is a MoE layer's routed
+    sum and the added hidden state is ``x * 2 + shared``."""
     m, h = residual.shape
     res_out = torch.empty_like(residual)
     xq, xs = _empty_mxfp8(m, h, residual.device)
@@ -220,17 +317,17 @@ def _norm_mxfp8(
             eps,
             m,
             h,
-            False,
+            psc_layout(m, n_out, h),
         )
     return res_out, xq, xs
 
 
-def _norm_mxfp8_fake(x, shared, residual, weight, eps):
+def _norm_mxfp8_fake(x, shared, residual, weight, eps, n_out):
     m, h = residual.shape
     return (
         torch.empty_like(residual),
         residual.new_empty((m, h), dtype=_FP8),
-        residual.new_empty((m, h // 32), dtype=torch.uint8),
+        residual.new_empty((scale_rows(m), h // 32), dtype=torch.uint8),
     )
 
 
@@ -244,9 +341,11 @@ def _norm_moe_input(
     residual: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
+    n_out: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Residual add + Gemma RMSNorm -> (bf16 for the router and the routed
-    experts, residual out, MXFP8 e4m3 and e8m0 for the shared expert)."""
+    experts, residual out, MXFP8 e4m3 and e8m0 for the shared expert's n_out-row
+    gate_up)."""
     m, h = residual.shape
     normed = torch.empty_like(residual)
     res_out = torch.empty_like(residual)
@@ -267,18 +366,18 @@ def _norm_moe_input(
             eps,
             m,
             h,
-            False,
+            psc_layout(m, n_out, h),
         )
     return normed, res_out, q8, s8
 
 
-def _norm_moe_input_fake(x, residual, weight, eps):
+def _norm_moe_input_fake(x, residual, weight, eps, n_out):
     m, h = residual.shape
     return (
         torch.empty_like(residual),
         torch.empty_like(residual),
         residual.new_empty((m, h), dtype=_FP8),
-        residual.new_empty((m, h // 32), dtype=torch.uint8),
+        residual.new_empty((scale_rows(m), h // 32), dtype=torch.uint8),
     )
 
 
@@ -329,14 +428,19 @@ materialize = direct_register_custom_op(
 
 def mlp_forward(mlp, q8: torch.Tensor, s8: torch.Tensor) -> torch.Tensor:
     """MiniMaxM3MLP on an MXFP8 input: gate_up -> SwiGLU+MXFP8 -> down."""
+    from atom.model_ops.minimax_m3.tp1_swiglu import swiglu_oai_mxfp8_w4
     from atom.model_ops.swiglu_oai import swiglu_oai_split_mxfp8
 
     gu, dn = mlp.gate_up_proj, mlp.down_proj
-    gate_up = gemm_mxfp8(q8, s8, gu.weight, gu.weight_scale)
-    y, s = swiglu_oai_split_mxfp8(
-        gate_up, mlp.swiglu_alpha, mlp.swiglu_beta, mlp.swiglu_limit
+    gate_up = gemm_mxfp8(q8, s8, gu.weight, gu.weight_scale, gu.weight_scale_w4)
+    m, inter = gate_up.shape[0], gate_up.shape[1] // 2
+    swiglu = (
+        swiglu_oai_mxfp8_w4
+        if psc_layout(m, dn.weight.shape[0], inter)
+        else swiglu_oai_split_mxfp8
     )
-    return gemm_mxfp8(y, s, dn.weight, dn.weight_scale)
+    y, s = swiglu(gate_up, mlp.swiglu_alpha, mlp.swiglu_beta, mlp.swiglu_limit)
+    return gemm_mxfp8(y, s, dn.weight, dn.weight_scale, dn.weight_scale_w4)
 
 
 def _mlp(q8: torch.Tensor, s8: torch.Tensor, layer_name: str) -> torch.Tensor:
