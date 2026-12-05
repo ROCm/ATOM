@@ -381,6 +381,9 @@ class CoreManager:
         # position on a shared queue, where a late or unasked-for reply became
         # the next caller's answer.
         self._rpc_router = RpcResponseRouter()
+        # One `dp_sync` command at a time (`broadcast_utility_command_sync`): each DP
+        # engine holds one, and every engine must hold the same.
+        self._dp_sync_lock = Lock()
         self.structured_request_prepare = None
         # Held across every bucket plus FINISH/abort. RLock lets the sender's
         # outer session call the same synchronous command method per bucket.
@@ -2299,6 +2302,11 @@ class CoreManager:
         self, cmd: str, *, _dispatch_token=None, _ranks=None, **kwargs
     ):
         self._refuse_unowned_weight_sync_cmd(cmd, _dispatch_token)
+        if kwargs.get("dp_sync") and not {"request_id", "deadline"} <= kwargs.keys():
+            raise ValueError(
+                f"{cmd!r} with dp_sync goes through broadcast_utility_command_sync "
+                "(it names the command and bounds it, one at a time)"
+            )
         payload = {"cmd": cmd, **kwargs}
         # Serialize once and reuse for all ranks (optimization: avoid repeated pickle.dumps)
         serialized_payload = pickle.dumps((EngineCoreRequestType.UTILITY, payload))
@@ -2371,6 +2379,10 @@ class CoreManager:
         """Run *cmd* on every engine and return their replies in DP order.
 
         Raises if an engine reports an error or does not answer in time.
+
+        ``dp_sync=True``: every DP engine holds the command until all do and then runs
+        it in the same round of its loop, for a command that runs collectives across
+        the DP engines. Not for weight updates or KV changes.
         """
         owns_sync = getattr(self._weight_sync_context, "active", False)
         if cmd == FINISH_WEIGHT_SYNC_CMD:
@@ -2407,6 +2419,10 @@ class CoreManager:
             # takes it again rather than waiting on itself.
             with self._weight_sync_lock:
                 return self._sync_weight_update(cmd, timeout, owns_sync, kwargs)
+        if kwargs.get("dp_sync"):
+            # The next dp_sync command waits for this one to end or time out.
+            with self._dp_sync_lock:
+                return self._broadcast_and_wait(cmd, timeout, **kwargs)
         return self._broadcast_and_wait(cmd, timeout, **kwargs)
 
     def _refuse_what_an_engine_cannot_take(self, cmd: str, in_session: bool) -> None:
