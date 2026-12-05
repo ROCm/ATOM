@@ -98,6 +98,15 @@ def test_mega_moe_backend_needs_expert_parallelism_or_sp_or_tp(sp, ep, tp, error
         Config._init_moe_backend(config)
 
 
+def test_tp_mega_moe_refuses_dp_attention():
+    # DP attention turns TP into DP (layout_engines): no TP MegaMoE layers.
+    config = atom_config_double(
+        moe_backend="mega", tensor_parallel_size=4, enable_dp_attention=True
+    )
+    with pytest.raises(ValueError, match="DP attention"):
+        Config._init_moe_backend(config)
+
+
 def test_tp_mega_moe_takes_prefill_tbo():
     # A prefill TBO step's micro-batches take the runtime in turn, each launch
     # exclusive (`tbo_exclusive`).

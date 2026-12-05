@@ -174,6 +174,8 @@ class SPMegaMoE:
         self._copy_pending = self._uncopied = False
         self._runs = {}
         self.failed = False
+        # Between begin_warmup() and after_warmup(): steps neither raise nor count.
+        self.warming = False
 
     def _timed_out(self, bits):
         self.failed = True
@@ -213,8 +215,11 @@ class SPMegaMoE:
         over the SP group, and runs the collective reset(). ``rows`` is this
         rank's share of the step's padded tokens; a step that keeps the native
         MoE launches nothing. Capture warmups call the model directly and go
-        uncounted, which RESET_LAUNCHES' margin absorbs.
+        uncounted, which RESET_LAUNCHES' margin absorbs; so do SP-prefill steps
+        inside them, whose timeouts after_warmup() agrees on instead.
         """
+        if self.warming:
+            return
         self._raise_on_timeout()
         if not self.runs(rows):
             return
@@ -231,6 +236,9 @@ class SPMegaMoE:
             self.runtime.reset()
             self.launches = 0
 
+    def begin_warmup(self):
+        self.warming = True
+
     def after_warmup(self, stage="startup warmup forward"):
         """Collective, after the startup dummy forward and after graph capture
         (both outside `before_step`): a timeout there, e.g. one rank's first
@@ -238,7 +246,7 @@ class SPMegaMoE:
         # Settle launches and in-flight copies: a copy read after the reset
         # would raise on stale bits. reset() zeroes the bits itself.
         torch.cuda.synchronize()
-        self._copy_pending = self._uncopied = False
+        self._copy_pending = self._uncopied = self.warming = False
         bits = group_max(self.runtime.poll_errors(), self.group)
         if not bits:
             return
@@ -436,6 +444,11 @@ class TPMegaMoE(SPMegaMoE):
         x[rows:].zero_()
         out.copy_(ubatching.tbo_exclusive(self.runtime.forward, x, weights, ids)[:rows])
         return out
+
+    def begin_warmup(self):
+        super().begin_warmup()
+        if self.sp is not None:
+            self.sp.begin_warmup()
 
     def after_warmup(self, stage="startup warmup forward"):
         super().after_warmup(stage)

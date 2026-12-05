@@ -422,6 +422,21 @@ def test_a_clean_warmup_resets_nothing(monkeypatch):
     assert backend.launches == 5
 
 
+def test_capture_warmup_steps_defer_a_timeout_to_after_warmup(monkeypatch, host_copies):
+    # SP-prefill warmups of several token-graph buckets each run before_step;
+    # a timeout in the first must reach the agreement, not raise from the third.
+    backend, runtime = _warmed(monkeypatch, [4, 0])
+    backend._copy_pending = backend._uncopied = False
+    runtime.error_flag = lambda: torch.full((1,), 4, dtype=torch.int32)
+    backend.begin_warmup()
+    for _ in range(3):
+        backend.before_step(16)
+    assert backend.launches == 5  # uncounted
+    backend.after_warmup("CUDA-graph capture warmups")
+    runtime.reset.assert_called_once_with()
+    assert not backend.warming and not backend.failed
+
+
 def test_tp_steps_poll_the_sp_prefill_runtime_for_a_timeout(host_copies):
     # TP-only steps (decode, native-TBO prefill) never call the SP backend's
     # before_step, yet must fail after its timeout.
@@ -448,9 +463,14 @@ def test_tp_after_warmup_covers_the_sp_prefill_runtime(monkeypatch):
     monkeypatch.setattr(
         SPMegaMoE, "after_warmup", lambda self, stage: calls.append((self, stage))
     )
-    backend.sp = SimpleNamespace(after_warmup=lambda stage: calls.append(("sp", stage)))
+    backend.sp = SimpleNamespace(
+        after_warmup=lambda stage: calls.append(("sp", stage)),
+        begin_warmup=lambda: calls.append("sp begin"),
+    )
+    backend.begin_warmup()
+    assert backend.warming and calls == ["sp begin"]
     backend.after_warmup("capture")
-    assert calls == [(backend, "capture"), ("sp", "capture")]
+    assert calls[1:] == [(backend, "capture"), ("sp", "capture")]
 
 
 # -- pure TP (TPMegaMoE) --------------------------------------------------------

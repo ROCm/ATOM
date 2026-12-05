@@ -2817,11 +2817,14 @@ class Config:
                 self.tensor_parallel_size < 2
                 or self.pipeline_parallel_size > 1
                 or self.parallel_config.data_parallel_size > 1
+                # DP attention turns TP into DP later (layout_engines).
+                or self.enable_dp_attention
                 or self.prefill_context_parallel_size > 1
             ):
                 raise ValueError(
                     "moe_backend='mega' without expert parallelism or "
-                    "--sequence-parallel-size needs TP >= 2 without PP, DP or PCP"
+                    "--sequence-parallel-size needs TP >= 2 without PP, DP, "
+                    "DP attention or PCP"
                 )
             # Prefill TBO launches run exclusive (`tbo_exclusive`); decode
             # TBO's graph replays cannot.
