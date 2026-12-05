@@ -107,7 +107,12 @@ def test_tp_mega_moe_takes_prefill_tbo():
 
 
 @pytest.mark.parametrize(
-    "override", [{"enable_tbo_decode": True}, {"weight_sync_runner": True}]
+    "override",
+    [
+        {"enable_tbo_decode": True},
+        {"weight_sync_runner": True},
+        {"enable_rapidserve": True},
+    ],
 )
 def test_tp_mega_moe_refuses_decode_tbo_and_weight_sync_runners(override):
     # Decode TBO would split graph replays, which cannot be made exclusive;
@@ -118,7 +123,7 @@ def test_tp_mega_moe_refuses_decode_tbo_and_weight_sync_runners(override):
     if "enable_tbo_decode" in override:
         # Decode TBO is `--enable-tbo all`; there is no --enable-tbo-decode flag.
         assert "--enable-tbo all" in str(e.value)
-    # SP keeps its own refusal (`_init_sequence_parallel`), EP is unaffected.
+    # SP keeps its own refusals (`_init_sequence_parallel`), EP is unaffected.
     for other in ({"sequence_parallel_size": 4}, {"enable_expert_parallel": True}):
         Config._init_moe_backend(
             atom_config_double(moe_backend="mega", **other, **override)

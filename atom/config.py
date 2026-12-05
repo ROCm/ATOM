@@ -2836,6 +2836,13 @@ class Config:
                     "moe_backend='mega' on pure TP does not support a runner "
                     "that sleeps or syncs weights (AsyncLLMEngine)"
                 )
+            # RapidServe's decode runner imports its weights over IPC after the
+            # MegaMoE setup, which needs them processed.
+            if self.enable_rapidserve:
+                raise ValueError(
+                    "moe_backend='mega' on pure TP does not support "
+                    "--enable-rapidserve"
+                )
             return
         if self.moe_all2all_backend == "rccl":
             raise ValueError(
