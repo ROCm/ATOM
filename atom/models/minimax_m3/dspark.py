@@ -777,8 +777,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         # and kept: a captured graph holds its buffers.
         by_t = self.__dict__.setdefault("_mk_persistent_by_t", {})
         if (
-            envs.ATOM_DSPARK_MARKOV_PERSISTENT
-            and num_draft not in by_t
+            num_draft not in by_t
             # the LM head is the target's, bound after the draft is built
             and getattr(self, "lm_head", None) is not None
             and self._sharded_markov_sample()

@@ -5,8 +5,6 @@
 4 GPUs (TP4, MiniMax-M3.1's vocab shard): the ids of the whole-vocab greedy chain (`dspark_markov_argmax`
 per position), eagerly and replayed from a CUDA graph, over many launches (the
 epoch parity), with random and tie-heavy logits.
-
-``DSPARK_MARKOV_PERSISTENT_BENCH=1`` also prints the graph-replayed block time.
 """
 
 import os
@@ -66,7 +64,6 @@ def _worker(rank, world, store, result):
     v_local = V // world
     lo = rank * v_local
     bad = []
-    bench = os.environ.get("DSPARK_MARKOV_PERSISTENT_BENCH") == "1"
     states = {}
     for case, (bs, T) in enumerate(CASES):
         state = states.get(T)
@@ -107,29 +104,6 @@ def _worker(rank, world, store, result):
             if not torch.equal(out, ref):
                 bad.append(
                     f"graph bs={bs} T={T} rep={rep}: {(out != ref).sum().item()} ids differ"
-                )
-        if bench:
-            n = 200
-            bench_graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(bench_graph):
-                for _ in range(n):
-                    state.run(shard_buf, anchor_buf, w1, w2, out, lo)
-            torch.cuda.synchronize()
-            dist.barrier()
-            bench_graph.replay()
-            torch.cuda.synchronize()
-            dist.barrier()
-            t0, t1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(
-                enable_timing=True
-            )
-            t0.record()
-            bench_graph.replay()
-            t1.record()
-            torch.cuda.synchronize()
-            if rank == 0:
-                print(
-                    f"BENCH world={world} bs={bs} T={T}: {t0.elapsed_time(t1) * 1000 / n:.1f} us/block",
-                    flush=True,
                 )
         dist.barrier()
     # Exact ties across ranks and counter groups: W2 = 0 (no bias), every

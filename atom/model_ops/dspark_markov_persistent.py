@@ -207,18 +207,12 @@ def _markov_block_persistent_kernel(
                           1 + (dep == num_rows + 1).to(tl.int32),
                           sem="relaxed", scope="gpu")  # fmt: skip
         if k == 0:
-            if S == 1:
-                started = c
-            else:
-                # the epoch may advance only once EVERY workgroup has read it
-                started = tl.atomic_add(
-                    cnt_ptr + (2 * T * S) * _CL, 1, sem="relaxed", scope="gpu"
-                )
+            # the epoch may advance only once EVERY workgroup has read it
+            started = tl.atomic_add(
+                cnt_ptr + (2 * T * S) * _CL, 1, sem="relaxed", scope="gpu"
+            )
             if started == nt - 1:
-                if S > 1:
-                    tl.atomic_xchg(
-                        cnt_ptr + (2 * T * S) * _CL, 0, sem="relaxed", scope="gpu"
-                    )
+                tl.atomic_xchg(cnt_ptr + (2 * T * S) * _CL, 0, sem="relaxed", scope="gpu")
                 tl.atomic_add(ep_ptr, 1, sem="relaxed", scope="gpu")
         if c == ngrp - 1:
             got = tl.atomic_add(pubk + offs_row, tl.zeros([BLOCK_ROW], tl.int64), mask=row_mask,
@@ -226,11 +220,9 @@ def _markov_block_persistent_kernel(
             got = tl.where(got == _E, _NH, got)
             src = me * S + grp
             _push(s0_ptr, par, k, src, got, row_mask, T, W * S, R, MAXB, BLOCK_ROW)
-            if W > 1:
-                _push(s1_ptr, par, k, src, got, row_mask, T, W * S, R, MAXB, BLOCK_ROW)
-            if W > 2:
-                _push(s2_ptr, par, k, src, got, row_mask, T, W * S, R, MAXB, BLOCK_ROW)
-                _push(s3_ptr, par, k, src, got, row_mask, T, W * S, R, MAXB, BLOCK_ROW)
+            _push(s1_ptr, par, k, src, got, row_mask, T, W * S, R, MAXB, BLOCK_ROW)
+            _push(s2_ptr, par, k, src, got, row_mask, T, W * S, R, MAXB, BLOCK_ROW)
+            _push(s3_ptr, par, k, src, got, row_mask, T, W * S, R, MAXB, BLOCK_ROW)
     if tile == 0:
         last = _wait_prev(slot_ptr, par, T - 1, rep, offs_row, row_mask, T, W * S, R, MAXB,
                           BLOCK_ROW)  # fmt: skip
@@ -279,9 +271,7 @@ class MarkovPersistent:
             (2 * T * GROUPS + 1) * CNT_LINE, dtype=torch.int32, device=device
         )
         addrs = [int(a) for a in self._peer.addresses.tolist()]
-        self.peer_slots = [
-            _Ptr(a, torch.int64) for a in addrs + [addrs[rank]] * (4 - world)
-        ]
+        self.peer_slots = [_Ptr(a, torch.int64) for a in addrs]
         # the TP group's smallest CU count (`build`); this GPU's until agreed
         self.cus = torch.cuda.get_device_properties(device).multi_processor_count
         torch.cuda.synchronize(device)
@@ -323,11 +313,6 @@ class MarkovPersistent:
                 ),
             )
             return None
-        logger.info(
-            "persistent DSpark Markov block: T=%d, TP%d, slot buffers exchanged",
-            T,
-            world,
-        )
         return state
 
     def fits(self, base_logits: torch.Tensor, markov_w2: torch.Tensor) -> bool:
