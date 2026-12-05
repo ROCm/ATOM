@@ -304,6 +304,7 @@ class MiniMaxM3MLP(nn.Module):
         # LinearBase.__init__ fixes every down_proj attribute the gate reads.
         self.fuse_swiglu_mxfp8 = swiglu_oai_mxfp8_fusable(self.down_proj)
 
+    # `tp1_prefill.mlp_forward` mirrors this on TP1 layers: change both.
     def forward(
         self, x: torch.Tensor, x_scale: torch.Tensor | None = None
     ) -> torch.Tensor:
@@ -399,7 +400,8 @@ class MiniMaxM3MoE(nn.Module):
             )
 
     # `sp_prefill` mirrors this forward on the FlyDSL chain path (`_route`,
-    # `_moe_chain`: router, experts, shared expert, `combine`): change both.
+    # `_moe_chain`: router, experts, shared expert, `combine`), and
+    # `tp1_prefill.moe_ffn` on TP1 layers: change all three.
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         orig_shape = hidden_states.shape
         hidden_states = hidden_states.view(-1, orig_shape[-1])
@@ -936,7 +938,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         )
 
     # `sp_prefill.forward` mirrors this layer's norms, attention and FFN on SP
-    # steps (its tests compare against a hand-written TP loop): change both.
+    # steps (its tests compare against a hand-written TP loop), and
+    # `_forward_tp1` on TP1 layers (`tp1_prefill`): change all three.
     def forward(
         self,
         positions: torch.Tensor,
