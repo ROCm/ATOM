@@ -1,0 +1,72 @@
+    return self.forward_impl(
+           ^^^^^^^^^^^^^^^^^^
+  File "/app/ATOM/atom/model_ops/attention_mha.py", line 245, in forward_impl
+    o = attn_impl(q, k, v, k_cache, v_cache, k_scale, v_scale, fwd_ctx)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/app/ATOM/atom/utils/decorators.py", line 88, in _wrapped
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "/app/ATOM/atom/model_ops/attention_mha.py", line 685, in paged_attention_unified
+    return self.paged_attention_triton(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/app/ATOM/atom/utils/decorators.py", line 88, in _wrapped
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "/app/ATOM/atom/model_ops/attention_mha.py", line 757, in paged_attention_triton
+    run_pa_decode(
+  File "/app/ATOM/atom/model_ops/base_attention.py", line 810, in run_pa_decode
+    return _flydsl_pa_decode(
+           ^^^^^^^^^^^^^^^^^^
+  File "/app/aiter/aiter/ops/flydsl/pa_decode.py", line 1779, in pa_decode
+    _run_compiled(
+  File "/app/aiter/aiter/ops/flydsl/kernels/tensor_shim.py", line 372, in _run_compiled
+    cf = _compile_and_run(exe, *args)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/app/aiter/aiter/ops/flydsl/kernels/tensor_shim.py", line 333, in _compile_and_run
+    return flyc.compile(exe, *args)
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/venv/atom-venv-gfx1250/lib/python3.12/site-packages/flydsl/compiler/jit_function.py", line 1572, in __call__
+    return _compile_impl(func, *args, compile_only=compile_only, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/venv/atom-venv-gfx1250/lib/python3.12/site-packages/flydsl/compiler/jit_function.py", line 1542, in _compile_impl
+    return jf._compile_or_execute(args, kwargs, execute=not compile_only, return_compiled=True)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/venv/atom-venv-gfx1250/lib/python3.12/site-packages/flydsl/compiler/jit_function.py", line 1209, in _compile_or_execute
+    traced = self._trace(ctx, sig, bound, bound_self, execute=execute)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/venv/atom-venv-gfx1250/lib/python3.12/site-packages/flydsl/compiler/jit_function.py", line 1122, in _trace
+    self.func(**named_args)
+  File "/app/aiter/aiter/ops/flydsl/kernels/pa_decode_kernel.py", line 1775, in launch
+    ).launch(
+  File "/root/venv/atom-venv-gfx1250/lib/python3.12/site-packages/flydsl/compiler/kernel_function.py", line 372, in launch
+    kernel_name, kernel_args, gpu_func_op, smem_bytes = self._kernel_function._emit_kernel(
+                                                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/venv/atom-venv-gfx1250/lib/python3.12/site-packages/flydsl/compiler/kernel_function.py", line 602, in _emit_kernel
+    self._func(**dsl_args)
+  File "/app/aiter/aiter/ops/flydsl/kernels/pa_decode_kernel.py", line 1580, in pa_decode_tile_kernel
+    if active:
+  File "/root/venv/atom-venv-gfx1250/lib/python3.12/site-packages/flydsl/compiler/ast_rewriter.py", line 917, in scf_if_dispatch
+    result = ReplaceIfWithDispatch._call_branch(then_fn, result_names, result_values)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/venv/atom-venv-gfx1250/lib/python3.12/site-packages/flydsl/compiler/ast_rewriter.py", line 854, in _call_branch
+    return fn(result_names, *state_values)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/app/aiter/aiter/ops/flydsl/kernels/pa_decode_kernel.py", line 1638, in __then_376
+    Gfx1250WavePipeline(ctx).run()
+  File "/root/venv/atom-venv-gfx1250/lib/python3.12/site-packages/flydsl/compiler/jit_function.py", line 1151, in __call__
+    return self._compile_or_execute(args, kwargs, execute=True)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/venv/atom-venv-gfx1250/lib/python3.12/site-packages/flydsl/compiler/jit_function.py", line 1159, in _compile_or_execute
+    return self.func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/app/aiter/aiter/ops/flydsl/kernels/pa_decode/pipeline.py", line 2628, in run
+    next_state = self._page(
+             ^^^^^^^^^^^^^^^
+  File "/app/aiter/aiter/ops/flydsl/kernels/pa_decode/pipeline.py", line 2557, in _page
+    outs[m][d] = Gfx1250Gemm.mma(v_operand, p_operands[m], outs[m][d], 64)
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/app/aiter/aiter/ops/flydsl/kernels/pa_decode/op_gemm.py", line 223, in mma
+    modC=ir.Attribute.parse("#rocdl<wmma_c_modifier none>"),
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+flydsl._mlir._mlir_libs._mlir.ir.MLIRError: Unable to parse attribute:
+error: "#rocdl<wmma_c_modifier none>":1:23: expected '<'
