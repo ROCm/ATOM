@@ -173,6 +173,75 @@ def test_token_graph_replays_each_bucket_from_any_input_tensor(context):
     assert not {16, 48} & set(TokenGraph.captured_sizes())
 
 
+@torch.inference_mode()
+def test_v4_mixed_bucket_uses_each_steps_segments(context, monkeypatch):
+    from atom.config import CUDAGraphMode
+    from atom.models import deepseek_v4 as v4
+
+    # Record the production attention dispatch between two dense operations.
+    # Stand in for the kernels so the values expose which segment owned a row.
+    name = "test.mixed.attention"
+    attended = []
+
+    def attend(md, q, kv, qr, scale, x, positions):
+        attended.append((md.num_prefill_tokens, md.num_decode_tokens, x.size(0)))
+        assert positions.numel() == x.size(0)
+        values = x + positions[:, None]
+        values[md.num_prefill_tokens :] += 11
+        return values
+
+    layer = SimpleNamespace(
+        mixed_batching_enabled=True,
+        layer_name=name,
+        _attn_pre=lambda x, positions, **kw: (x, x, x, None),
+        _attn_mixed=attend,
+        _attn_post=lambda x, positions: x,
+    )
+    layer.forward_impl = lambda x, p: v4.DeepseekV4Attention._forward_impl_mixed(
+        layer, x, p
+    )
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.TR_HYBRID, static_forward_context={name: layer}
+        )
+    )
+    monkeypatch.setattr(v4, "get_current_atom_config", lambda: config)
+    monkeypatch.delenv("ATOM_V4_BYPASS_ATTN", raising=False)
+    context.context = SimpleNamespace(is_dummy_run=True, is_prefill=True)
+
+    def forward(x, positions):
+        return v4.DeepseekV4Attention.forward(layer, x + 1, positions) * 2
+
+    graph = TokenGraph()
+    bucket = 16
+    x = torch.zeros(bucket, 4, device="cuda")
+    p = torch.zeros(bucket, device="cuda", dtype=torch.int64)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        context.main_stream = stream
+        forward(x, p)
+        context.in_hipgraph = True
+        graph.record(forward, (x, p))
+        context.in_hipgraph = False
+    torch.cuda.current_stream().wait_stream(stream)
+    context.main_stream = torch.cuda.current_stream()
+    context.context.is_dummy_run = False
+    for n_p, n_d in [(12, 4), (1, 7), (8, 1)]:
+        context.attn_metadata = SimpleNamespace(
+            is_mixed=True, num_prefill_tokens=n_p, num_decode_tokens=n_d
+        )
+        x = torch.randn_like(x)
+        p = torch.arange(bucket, device="cuda") + n_p
+        got = graph.replay((x, p), {}).clone()
+        expected = torch.zeros_like(x)
+        end = n_p + n_d
+        expected[:end] = x[:end] + 1 + p[:end, None]
+        expected[n_p:end] += 11
+        torch.testing.assert_close(got, expected * 2)
+    assert attended == [(12, 4, 16), (1, 7, 8), (8, 1, 9)]
+
+
 def test_a_bucket_replays_from_its_inputs_written_in_place(context):
     """A caller that writes the recording's own inputs (`TokenGraph.inputs`)
     replays them as it would a fresh tensor, with no copy in."""

@@ -852,7 +852,7 @@ def num_tokens(self, value):
 `--enable-mixed-prefill-decode` packs a batch as `[prefill | decode]`.
 The feature requires chunked prefill and supports DSpark.
 Other attention families, chunked prefill off, M-RoPE, TBO (including decode
-TBO), PCP, DCP, EPLB, TR_HYBRID graph modes, speculative methods other than
+TBO), PCP, DCP, EPLB, speculative methods other than
 DSpark, and speculative decoding with pipeline parallelism are rejected at
 startup. RapidServe and P/D producer transports also reject the flag. For
 speculative decoding, any `kv_producer` role (including offload and nested
@@ -864,6 +864,14 @@ still apply. A lossless draft that would otherwise arm is also rejected with mix
 scheduling. Merely setting `ATOM_SPEC_LOSSLESS_SAMPLING` does not reject a model
 that keeps greedy drafting or has no drafter; its existing fallback remains.
 Expert parallelism alone does not enable EPLB.
+
+With mixed scheduling, `--cudagraph-mode TR_HYBRID` or
+`FULL_AND_TR_HYBRID` records prefill token buckets from `ATOM_TOKEN_GRAPH_SIZES`.
+Mixed steps that fit a bucket replay its dense and MoE regions. Attention runs
+eagerly on each replay using the current prefill and decode segments, compressor
+plans and cache slots. Padding fills the model's token bucket after the last decode
+token and is excluded from both attention segments. Steps above the largest
+available bucket run eagerly.
 
 ### Scheduling
 
