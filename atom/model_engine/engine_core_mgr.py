@@ -64,6 +64,7 @@ from atom.model_engine.engine_utility import (
     FIRE_AND_FORGET_UTILITY_CMDS,
     PAUSE_GENERATION_CMD,
     RECEIVE_WEIGHTS_RDMA_CMD,
+    RESUME_GENERATION_CMD,
     WEIGHT_UPDATE_UTILITY_CMDS,
     completes_weight_sync,
     kv_change,
@@ -381,6 +382,10 @@ class CoreManager:
         # position on a shared queue, where a late or unasked-for reply became
         # the next caller's answer.
         self._rpc_router = RpcResponseRouter()
+        self._draining = False  # inside `drained()`
+        # One `dp_sync` command at a time (`broadcast_utility_command_sync`): each DP
+        # engine holds one, and every engine must hold the same.
+        self._dp_sync_lock = Lock()
         self.structured_request_prepare = None
         # Held across every bucket plus FINISH/abort. RLock lets the sender's
         # outer session call the same synchronous command method per bucket.
@@ -597,6 +602,7 @@ class CoreManager:
     def __init__(self, config: Config):
         pp_size = config.pipeline_parallel_size
         self.pp_size = pp_size
+        self._pd = disaggregated_kv_role(config) is not None  # a P/D connector node
         pc = config.parallel_config
         multinode = pc.is_multinode_dp
         if multinode and pp_size > 1:
@@ -2299,6 +2305,11 @@ class CoreManager:
         self, cmd: str, *, _dispatch_token=None, _ranks=None, **kwargs
     ):
         self._refuse_unowned_weight_sync_cmd(cmd, _dispatch_token)
+        if kwargs.get("dp_sync") and not {"request_id", "deadline"} <= kwargs.keys():
+            raise ValueError(
+                f"{cmd!r} with dp_sync goes through broadcast_utility_command_sync "
+                "(it names the command and bounds it, one at a time)"
+            )
         payload = {"cmd": cmd, **kwargs}
         # Serialize once and reuse for all ranks (optimization: avoid repeated pickle.dumps)
         serialized_payload = pickle.dumps((EngineCoreRequestType.UTILITY, payload))
@@ -2371,6 +2382,10 @@ class CoreManager:
         """Run *cmd* on every engine and return their replies in DP order.
 
         Raises if an engine reports an error or does not answer in time.
+
+        ``dp_sync=True``: every DP engine holds the command until all do and then runs
+        it in the same round of its loop, for a command that runs collectives across
+        the DP engines. Not for weight updates or KV changes.
         """
         owns_sync = getattr(self._weight_sync_context, "active", False)
         if cmd == FINISH_WEIGHT_SYNC_CMD:
@@ -2407,7 +2422,55 @@ class CoreManager:
             # takes it again rather than waiting on itself.
             with self._weight_sync_lock:
                 return self._sync_weight_update(cmd, timeout, owns_sync, kwargs)
+        if kwargs.get("dp_sync"):
+            # The next dp_sync command waits for this one to end or time out.
+            with self._dp_sync_lock:
+                return self._broadcast_and_wait(cmd, timeout, **kwargs)
         return self._broadcast_and_wait(cmd, timeout, **kwargs)
+
+    @contextmanager
+    def drained(self, timeout: float = 300.0):
+        """Run the body with every engine drained: the running requests have finished and the
+        ones that arrive meanwhile wait (held, not rejected) until the scope ends, on exit or
+        exception. Raises ``RuntimeError`` and changes nothing when a drain is active, the
+        deployment is P/D or pipeline parallel (not supported), or an engine is held (paused,
+        weights offloaded, a weight sync); ``TimeoutError`` at *timeout* (admission reopened).
+        """
+        if self._draining:
+            raise RuntimeError(f"{self.label}: a drain is already active")
+        if isinstance(self, DisaggCoreManager) or self.pp_size > 1 or self._pd:
+            raise RuntimeError(f"{self.label}: a drain needs neither P/D nor PP")
+        self._draining = True
+        deadline = time.monotonic() + timeout
+        reopen = None  # the engines to resume at the end (None: all of them)
+        try:
+            while True:
+                # ``mode="drain"`` is idempotent: sending it again asks whether they have drained
+                replies = self.broadcast_utility_command_sync(
+                    PAUSE_GENERATION_CMD,
+                    max(deadline - time.monotonic(), 0.01),
+                    mode="drain",
+                )
+                refused = [r["refused"] for r in replies if "refused" in r]
+                if refused:
+                    # an engine that refused changed nothing and is sent nothing; the ones
+                    # that took the drain (a mixed case) only have admission to reopen
+                    reopen = [i for i, r in enumerate(replies) if "refused" not in r]
+                    raise RuntimeError(f"{self.label}: {refused[0]}")
+                if all(r["drained"] for r in replies):
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"{self.label}: the running requests did not finish"
+                    )
+                time.sleep(0.05)
+            yield
+        finally:
+            self._draining = False
+            if reopen is None or reopen:
+                self.broadcast_utility_command_sync(
+                    RESUME_GENERATION_CMD, _ranks=reopen
+                )
 
     def _refuse_what_an_engine_cannot_take(self, cmd: str, in_session: bool) -> None:
         """Refuse a reload some engine's runners cannot take, before any
@@ -2472,7 +2535,9 @@ class CoreManager:
             return [range(1), range(1, engine_count)]
         return [range(engine_count)]
 
-    def _broadcast_and_wait(self, cmd: str, timeout: float, **kwargs):
+    def _broadcast_and_wait(
+        self, cmd: str, timeout: float, _ranks: list[int] | None = None, **kwargs
+    ):
         """The round trip behind broadcast_utility_command_sync, unchecked.
 
         That method has already refused what its caller may not send, and for
@@ -2487,7 +2552,7 @@ class CoreManager:
         sent: list[int] = []
         unsent: list[int] = []
         with self._rpc_router.register(request_id) as replies:
-            phases = self._utility_phases(cmd, kwargs)
+            phases = self._utility_phases(cmd, kwargs) if _ranks is None else [_ranks]
             for index, ranks in enumerate(phases):
                 if sent and time.monotonic() >= deadline:
                     # The phase before answered, but past the deadline: the

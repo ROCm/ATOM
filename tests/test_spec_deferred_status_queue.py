@@ -444,6 +444,7 @@ def _deferred_processor(cu_seqlens_q: np.ndarray, new_curr: list[int]):
     forward_vars = {"cu_seqlens_q": SimpleNamespace(np=cu_seqlens_q, gpu=cu_seqlens_q)}
     processor.runner = SimpleNamespace(
         enforce_eager=True,
+        graphs_off=True,
         capture_sizes=[],
         forward_vars=forward_vars,
         h2d_groups={"input_ids": input_ids_group},

@@ -94,6 +94,7 @@ def test_engine_push_loops_use_shared_interval(monkeypatch, kind, configured, in
             False,
             shutdown,
             True,
+            False,
         ),
         _validate_dp_sync_interval=lambda interval: interval,
         runner_mgr=SimpleNamespace(call_func=lambda *args, **kwargs: None),
@@ -351,7 +352,8 @@ def test_deferred_free_counts_shared_blocks_once():
     assert ranks[0]["requests_deferred_free"] == 2
     assert ranks[0]["kv_blocks_deferred_free"] == 5
     engine = SimpleNamespace(
-        core_mgr=SimpleNamespace(latest_metrics=ranks, get_dp_router_statistics=dict)
+        _wedged_scope=None,
+        core_mgr=SimpleNamespace(latest_metrics=ranks, get_dp_router_statistics=dict),
     )
     stats = LLMEngine.get_metrics_statistics(engine)
     assert stats["requests_deferred_free"] == 3
@@ -382,7 +384,8 @@ def test_cache_tiers_preserve_admitted_reuse_through_snapshots():
     ranks[0]["offload"] = {"loaded_tokens": 99999}
     ranks[2] = {"enabled": False, "cache": ranks[0]["cache"]}
     engine = SimpleNamespace(
-        core_mgr=SimpleNamespace(latest_metrics=ranks, get_dp_router_statistics=dict)
+        _wedged_scope=None,
+        core_mgr=SimpleNamespace(latest_metrics=ranks, get_dp_router_statistics=dict),
     )
     exporter, _, _ = create_metrics_exporter()
     for _ in range(2):

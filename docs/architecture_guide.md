@@ -261,9 +261,21 @@ memory release/resume, its profiler, KV allocation, graph capture, dummy
 forwards -- has EngineCore state around it that a direct call would bypass.
 Pipeline-parallel and prefill/decode-disaggregated engines are also rejected
 because their engine processes are not one-to-one DP ranks.
-RPC targets must not perform cross-DP collectives: each EngineCore dequeues
-control work independently, so another DP engine may already be waiting in the
-busy loop's state all-reduce.
+RPC targets (`collective_rpc`) must not perform cross-DP collectives: each EngineCore dequeues
+control work independently, so another DP engine may already be waiting in the busy loop's state
+all-reduce. A command that has to (one that runs the model's collectives across the DP engines, such
+as a CUDA graph recapture) is a utility command sent with `dp_sync=True`
+(`CoreManager.broadcast_utility_command_sync(cmd, ..., dp_sync=True)`; not for weight updates or KV
+changes). `CoreManager` sends one `dp_sync` command at a time (the next waits on a lock until the
+previous one is answered or has timed out), so two callers' commands cannot reach two engines in
+opposite orders and each engine needs one slot. A DP engine holds the command in its slot, and the
+busy loop's DP vote carries it: the same all-reduce as the other flags carries
+``(lacks, id, -id, expired)``, the id derived from the command's `request_id` (the same on every
+engine). When no rank lacks the command and the largest id is the smallest, every rank holds it:
+all of them run it in that round, before the step, held or not (`_sync_dp_state` returns it with the other flags). The deadline
+is decided by the group (the maximum of `expired`, never a rank's clock alone), so a command that
+is past it before every engine had it fails on all of them and runs on none; a late copy of an
+expired command is dropped on arrival. An engine without a DP group just runs the command.
 
 Direct, SHM, IPC and RDMA (``AsyncLLMEngine.receive_weights_rdma``) weight
 updates are fenced sessions. The first bucket stops serving; CoreManager clears

@@ -23,6 +23,7 @@ from atom.model_engine.collective_rpc import (
     INIT_RDMA_WEIGHT_GROUP_CMD,
     RECEIVE_WEIGHTS_RDMA_CMD,
     RpcPayload,
+    RpcResult,
     checked_timeout,
 )
 from atom.model_engine.sequence import BlockTable, SequenceStatus
@@ -47,6 +48,16 @@ WEIGHT_UPDATE_UTILITY_CMDS = frozenset(
 # As vLLM's pause_generation(mode="keep") / resume_generation.
 PAUSE_GENERATION_CMD = "pause_generation"
 RESUME_GENERATION_CMD = "resume_generation"
+# Record the CUDA graphs again, in place, in one command.
+RECAPTURE_CMD = "recapture"
+# How long a rank may take to capture before the engine calls it stuck (a collective
+# whose peer failed never ends, nor a vote a stuck rank never reaches); the request's
+# ``capture_timeout`` overrides it.
+DEFAULT_CAPTURE_TIMEOUT_S = 120.0
+# What aiter's custom all-reduce raises when the ranks' captures registered unequal numbers
+# of graph buffers (a failed capture leaves its partial set; it is registered by position,
+# and nothing in process clears it): no later capture can succeed.
+_CA_GRAPH_BUFFER_MISMATCH = "ranks recorded different numbers of CUDA graph buffers"
 # A weight cache daemon's `stop`, `load` and `restore`, for the engine whose
 # runners map its weights (weight_cache.session.serve_notices).
 WEIGHTS_STOPPED_CMD = "weights_stopped"
@@ -213,6 +224,7 @@ class EngineUtilityHandler:
         "release_memory": "_handle_release_memory",
         "resume_memory": "_handle_resume_memory",
         "clear_kv_cache": "_handle_clear_kv_cache",
+        RECAPTURE_CMD: "_handle_recapture",
         "configure_hidden_states": "_handle_configure_hidden_states",
         "start_profile": "_handle_start_profile",
         "stop_profile": "_handle_stop_profile",
@@ -243,6 +255,13 @@ class EngineUtilityHandler:
         self.scheduler = scheduler
         # Set by process_queue to the engine whose queue it drains.
         self.engine = None
+        # What a recapture left this engine with, (status, why), None: its graphs are
+        # as captured. "failed": it serves eagerly, the next recapture tries again.
+        # "blocked": it serves eagerly and no capture can succeed in this process.
+        # "wedged": a capture never ended on a rank or a peer and its collectives are
+        # broken. The last two need a restart. The one place the state is held: /health,
+        # the metrics and `LLMEngine.recapture` read it.
+        self.graphs_fault: tuple[str, str] | None = None
         self._weight_sync_in_progress = False
         # Why the current sync can no longer complete. Its later updates and
         # its FINISH are refused while this is set.
@@ -294,6 +313,19 @@ class EngineUtilityHandler:
         while True:
             try:
                 cmd, args = utility_queue.get_nowait()
+                if (
+                    isinstance(args, dict)
+                    and args.get("dp_sync")
+                    and getattr(engine, "dp_group", None) is not None
+                ):
+                    # Held until every rank of the DP group holds it, then run by all in
+                    # the same round (`DPEngineCoreProc._sync_dp_state`). One at a time
+                    # (`CoreManager`), so a slot suffices: a command it still holds has
+                    # been given up by its caller. The id is the same on every engine.
+                    dp_id = int(args["request_id"][:15], 16) or 1
+                    if dp_id != engine._dp_expired_id:  # else a late copy: dropped
+                        engine._dp_slot = (dp_id, cmd, args)
+                    continue
                 change = kv_change(cmd, args)
                 refusal = self._sync_refusal(cmd, args) or self._prepare_engine(
                     engine, cmd, change, args
@@ -1006,6 +1038,103 @@ class EngineUtilityHandler:
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
 
+    def _handle_recapture(self, args: dict) -> dict:
+        """Record this engine's CUDA graphs again, in place, over the KV pool it holds.
+
+        `LLMEngine.recapture` sends it once the requests are drained, and under DP to
+        every engine in the same round of their busy loops (``dp_sync``): the model's
+        collectives run inside the capture. The pool is not released or moved; the capture
+        may zero it, so the prefix index is dropped.
+
+        Every rank runs `ModelRunner.recapture_graphs`: the ranks of all engines agree
+        (`group_agree` on the world's CPU group) whether the capture may start, at each step
+        that runs collectives, and whether every rank succeeded, so a rank that fails does
+        not strand its peers. This engine waits for its ranks under a watchdog
+        (``capture_timeout``): a rank that does not answer is stuck, most likely in a
+        collective whose peer failed, or in a vote that peer never reached.
+
+        ``status``: ``"ok"``; ``"failed"``, the graphs are gone on every rank of every
+        engine, which serve eagerly (``graphs_fault``), and the next recapture tries again;
+        ``"wedged"``, a rank or a peer never answered: the collectives are broken and only
+        a restart recovers it (``restart_required``). A rank that cannot capture, or an
+        engine that needs a restart already, refuses before anything is dropped.
+        """
+        capture_timeout = checked_timeout(
+            args.get("capture_timeout", DEFAULT_CAPTURE_TIMEOUT_S)
+        )
+        # What keeps this engine from capturing is told to its ranks, not answered here:
+        # every rank of every engine takes part in the vote that refuses, or its peers wait.
+        blocked = None
+        if self.graphs_fault is not None and self.graphs_fault[0] != "failed":
+            blocked = f"restart required: {self.graphs_fault[1]}"
+        else:
+            try:
+                # The capture may rewrite the pool: nothing may be left that reads it.
+                self.scheduler.release_held_kv()
+            except RuntimeError as exc:
+                blocked = str(exc)
+        payload = RpcPayload(
+            request_id=f"{RECAPTURE_CMD}-{uuid.uuid4().hex}", args=(blocked,)
+        )
+        try:
+            replies = self.runner_mgr.utility_rpc(
+                "recapture_graphs", payload, timeout=capture_timeout
+            )
+        except Exception as exc:  # noqa: BLE001 - reported in the result
+            replies = [
+                RpcResult(payload.request_id, 0, error=repr(exc), unanswered=True)
+            ]
+        # A rank that gave no answer is stuck, or gone: wedged, whatever it was doing. One
+        # that answered with an error failed.
+        values = [r.value for r in replies if r.ok]
+        statuses = (
+            {v["status"] for v in values}
+            | {"wedged" for r in replies if r.unanswered}
+            | {"failed" for r in replies if not r.ok and not r.unanswered}
+        )
+        status = next(s for s in ("wedged", "refused", "failed", "ok") if s in statuses)
+        error = (
+            "; ".join(
+                sorted({v["error"] for v in values if v["error"]})
+                + [r.error for r in replies if not r.ok]
+            )
+            or None
+        )
+        if status == "refused":
+            return self._refuse(RECAPTURE_CMD, args, error)
+        # The capture ran the model over the KV pool and an attention builder may have
+        # zeroed it (`reset_cache_after_capture`): what the prefix index says is cached
+        # is not there any more.
+        self._forget_cached_prefixes()
+        if status == "ok":
+            self.graphs_fault = None
+        elif (
+            status == "failed"
+            and error is not None
+            and _CA_GRAPH_BUFFER_MISMATCH in error
+            and not (values and all(v["ca_recoverable"] for v in values))
+        ):
+            self.graphs_fault = ("blocked", error)
+        else:
+            self.graphs_fault = (status, error)
+        logger.info(
+            f"{self.label}: recapture {status}" + (f": {error}" if error else "")
+        )
+        reply = {
+            "cmd": RECAPTURE_CMD,
+            "result": {
+                "status": status,
+                "graphs": values[0]["graphs"] if status == "ok" else "failed",
+                "capture_s": max((v["capture_s"] for v in values), default=0.0),
+                "error": error,
+                "restart_required": status == "wedged"
+                or (self.graphs_fault or ("",))[0] == "blocked",
+            },
+        }
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        self.push_metrics()  # /health and /metrics say so now, not at the next interval
+        return reply
+
     def _handle_clear_kv_cache(self, args: dict) -> dict:
         """Handle KV cache clear command."""
         reply = self._utility_on_every_rank(
@@ -1026,12 +1155,35 @@ class EngineUtilityHandler:
         What is running waits. A weight update in between preempts it (see
         ``EngineCore.prepare_kv_change``), and once resumed it recomputes its
         context on the new weights, keeping the tokens and logprobs it has.
+
+        ``mode="drain"`` (``CoreManager.drained``): the scheduler stops starting
+        requests (they wait, held, until ``resume_generation``), the running ones
+        finish, and the reply says whether this engine has drained. Idempotent: the
+        manager asks again by sending it again.
         """
         args = args if isinstance(args, dict) else {}
         try:
             mode = args.get("mode", "keep")
+            if mode == "drain":
+                engine = self.engine
+                if engine._is_engine_held():
+                    # not an error reply: the manager learns which engines took it; nothing changed
+                    reply = {
+                        "cmd": PAUSE_GENERATION_CMD,
+                        "refused": "cannot drain: the engine is held (paused, weights "
+                        "offloaded, a weight sync)",
+                    }
+                else:
+                    engine.scheduler.admission_closed = True
+                    reply = {
+                        "cmd": PAUSE_GENERATION_CMD,
+                        "drained": engine.scheduler.is_finished()
+                        and not engine.has_pending_kv_work(),
+                    }
+                self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+                return reply
             if mode != "keep":
-                raise ValueError(f"unsupported pause mode {mode!r}; only 'keep'")
+                raise ValueError(f"unsupported pause mode {mode!r}; 'keep' or 'drain'")
             self.engine.pause_generation(
                 deadline=time.monotonic()
                 + _remaining_timeout(args, _KV_QUIESCE_TIMEOUT_S)
@@ -1047,6 +1199,7 @@ class EngineUtilityHandler:
     def _handle_resume_generation(self, args: dict) -> dict:
         """Let scheduling go on after ``pause_generation``."""
         self.engine.resume_generation()
+        self.engine.scheduler.admission_closed = False  # a drain ends
         reply = {"cmd": RESUME_GENERATION_CMD}
         logger.info(f"{self.label}: generation resumed")
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
@@ -1331,6 +1484,7 @@ class EngineUtilityHandler:
                 "mtp": mtp,
                 "cache": cache,
                 "offload": offload,
+                "graphs_fault": self.graphs_fault[0] if self.graphs_fault else "",
             }
             if kv_pool is not None:
                 reusable = kv_pool.num_reusable_free

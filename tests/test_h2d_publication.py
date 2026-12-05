@@ -749,3 +749,29 @@ def test_other_device_rejects_before_publication(fast):
         owner.finish()
         owner.completion.synchronize()
         assert [buf.gpu.cpu().tolist() for buf in buffers] == [[41] * 8, [42] * 8]
+
+
+def test_an_abandoned_step_leaves_the_owner_usable_where_a_failed_one_does_not():
+    owner, a = setup()[:2]
+    owner.begin()
+    a.np[:4] = 7  # a capture's synthetic step is being staged ...
+
+    owner.abort()  # ... and fails: nothing was served from it
+
+    owner.begin()  # the next step (an eager forward, a later capture) starts at once
+    owner.finish()
+
+    owner.begin()
+    owner.fail()  # a real step half published: the owner must be rebuilt
+    with pytest.raises(PublicationError, match="cannot begin: owner is failed"):
+        owner.begin()
+
+
+def test_only_an_open_epoch_can_be_abandoned():
+    owner = setup()[0]
+    with pytest.raises(PublicationError, match="owner is idle"):
+        owner.abort()
+    owner.begin()
+    owner.finish()
+    with pytest.raises(PublicationError, match="owner is sealed"):
+        owner.abort()
