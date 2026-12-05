@@ -45,6 +45,12 @@ def oproj_input(
         impl = layer.impl
         res = impl.oproj_input_result
         impl.oproj_input_result = None
-        if res is not None and res[2] == m:
+        if res is not None:
+            if res[2] != m:
+                # the attention wrote only the codes: its bf16 output is unset
+                raise RuntimeError(
+                    f"{layer_name}: attention parked codes for {res[2]} rows, "
+                    f"o_proj has {m}"
+                )
             return res[0], res[1]
     return quantize_fp8(attn_output.reshape(m, k))

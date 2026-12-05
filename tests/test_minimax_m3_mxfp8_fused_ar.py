@@ -42,29 +42,22 @@ def _linear(**kw):
 
 
 @pytest.mark.parametrize(
-    "kw, gfx, served, want",
+    "kw, gfx, want",
     [
-        ({}, "gfx1250", False, True),  # 1x32 weight scales
-        ({"native_a8_group_rows": 32}, "gfx1250", False, True),  # 32x32 weight scales
-        ({}, "gfx950", False, False),
-        ({}, "gfx950", True, True),  # the pull AR + Gemma RMSNorm's MXFP8 (TP4)
-        ({"params_dtype": torch.float8_e4m3fnuz}, "gfx1250", False, False),
-        ({"params_dtype": torch.float8_e4m3fnuz}, "gfx950", True, False),
-        ({"params_dtype": torch.float4_e2m1fn_x2}, "gfx1250", False, False),
-        ({"native_a8_group_rows": None}, "gfx1250", False, False),
-        ({"native_a8_group_rows": None}, "gfx950", True, False),
-        ({"runs_bf16": True}, "gfx1250", False, False),
-        ({"runs_bf16": True}, "gfx950", True, False),
+        ({}, "gfx1250", True),  # 1x32 weight scales
+        ({"native_a8_group_rows": 32}, "gfx1250", True),  # 32x32 weight scales
+        ({}, "gfx950", False),
+        ({"params_dtype": torch.float8_e4m3fnuz}, "gfx1250", False),
+        ({"params_dtype": torch.float4_e2m1fn_x2}, "gfx1250", False),
+        ({"native_a8_group_rows": None}, "gfx1250", False),
+        ({"runs_bf16": True}, "gfx1250", False),
     ],
 )
-def test_the_fused_op_feeds_only_native_e4m3fn_group32_linears_where_served(
-    mods, monkeypatch, kw, gfx, served, want
+def test_the_fused_op_feeds_only_native_e4m3fn_group32_linears_on_gfx1250(
+    mods, monkeypatch, kw, gfx, want
 ):
-    """gfx1250, or gfx950 where the pull engine serves the MXFP8 output
-    (`fused_ar_mxfp8_served`); always a native E4M3FN group-32 linear."""
     ln = mods.layernorm
     monkeypatch.setattr(ln, "get_gfx_runtime", lambda: gfx)
-    monkeypatch.setattr(ln, "fused_ar_mxfp8_served", lambda: served)
     assert ln.fused_allreduce_gemma_rms_norm_mxfp8_supported(_linear(**kw)) is want
 
 
@@ -318,7 +311,9 @@ def test_each_gate_reads_its_own_linear(
 ):
     layer = _layer(model, [], is_moe=is_moe)
     monkeypatch.setattr(model, "_enable_tbo", lambda: False)
-    monkeypatch.setattr(model, "fused_ar_mxfp8_served", lambda: False)
+    monkeypatch.setattr(
+        model, "fused_allreduce_gemma_rms_norm_mxfp8_served", lambda linear: False
+    )
     supported = {id(layer.self_attn.qkv_proj): qkv_ok}
     if not is_moe:
         supported[id(layer.mlp.gate_up_proj)] = gate_up_ok
@@ -331,13 +326,16 @@ def test_each_gate_reads_its_own_linear(
 
 
 def test_gfx950_pull_ar_folds_qkv_only(model, monkeypatch):
-    """Where only the gfx950 pull AR serves the MXFP8 output, the dense layers'
-    gate/up norm stays bf16: the QKV fold is the one measured there."""
+    """Where only the gfx950 pull AR serves the MXFP8 output (TP4,
+    `fused_allreduce_gemma_rms_norm_mxfp8_served`), the QKV input norm folds and
+    the dense layers' gate/up norm stays bf16: the QKV fold is the one measured."""
     layer = _layer(model, [], is_moe=False)
     monkeypatch.setattr(model, "_enable_tbo", lambda: False)
-    monkeypatch.setattr(model, "fused_ar_mxfp8_served", lambda: True)
     monkeypatch.setattr(
-        model, "fused_allreduce_gemma_rms_norm_mxfp8_supported", lambda linear: True
+        model, "fused_allreduce_gemma_rms_norm_mxfp8_supported", lambda linear: False
+    )
+    monkeypatch.setattr(
+        model, "fused_allreduce_gemma_rms_norm_mxfp8_served", lambda linear: True
     )
     assert layer._fused_ar_mxfp8() == (True, False)
 
@@ -428,7 +426,9 @@ def test_the_constructor_stores_each_gate_in_its_own_flag(
         lambda linear: supported[id(linear)],
     )
     monkeypatch.setattr(model, "_enable_tbo", lambda: False)
-    monkeypatch.setattr(model, "fused_ar_mxfp8_served", lambda: False)
+    monkeypatch.setattr(
+        model, "fused_allreduce_gemma_rms_norm_mxfp8_served", lambda linear: False
+    )
     config = SimpleNamespace(
         hidden_size=8, rms_norm_eps=1e-6, dense_intermediate_size=8
     )
@@ -459,6 +459,9 @@ def test_tbo_keeps_both_norms_bf16(model, monkeypatch):
     monkeypatch.setattr(model, "_enable_tbo", lambda: True)
     monkeypatch.setattr(
         model, "fused_allreduce_gemma_rms_norm_mxfp8_supported", lambda linear: True
+    )
+    monkeypatch.setattr(
+        model, "fused_allreduce_gemma_rms_norm_mxfp8_served", lambda linear: True
     )
     # a tree with the TP MegaMoE layer pick: no MegaMoE layer here
     monkeypatch.setattr(

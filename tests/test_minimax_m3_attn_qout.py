@@ -128,8 +128,10 @@ def test_consumer_rejects_a_row_mismatch_and_clears_it(m, consumer):
     impl, calls = consumer
     out = torch.zeros(64, 16, 128, dtype=torch.bfloat16, device=DEV)
     impl.oproj_input_result = (*_pair(56, 1), 56)
-    assert _is(m.attn_qout.oproj_input(out, "L"), _pair(64, 2))
-    assert calls == [(64, 2048)] and impl.oproj_input_result is None
+    # the attention skipped its bf16 write: quantizing that output would be garbage
+    with pytest.raises(RuntimeError, match="56 rows"):
+        m.attn_qout.oproj_input(out, "L")
+    assert calls == [] and impl.oproj_input_result is None
 
 
 def test_consumer_quantizes_empty_steps_and_unregistered_layers(m, consumer):
@@ -163,7 +165,11 @@ def _qout_layer(
         kv_cache_dtype="nvfp4", indexer_cp_group=None, writes_oproj_input=False
     )
     layer = SimpleNamespace(
-        o_proj=SimpleNamespace(native_a8_group_rows=4, runs_bf16=runs_bf16),
+        o_proj=SimpleNamespace(
+            native_a8_group_rows=4,
+            runs_bf16=runs_bf16,
+            params_dtype=torch.float8_e4m3fn,
+        ),
         attn=SimpleNamespace(impl=impl, sp_columns=sp_columns),
     )
     return m3.MiniMaxM3SparseAttention._attn_qout(layer), impl

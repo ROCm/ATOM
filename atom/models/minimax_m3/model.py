@@ -35,9 +35,9 @@ from atom.model_ops.embed_head import ParallelLMHead, VocabParallelEmbedding
 from atom.model_ops.layernorm import (
     GemmaRMSNorm,
     fused_allreduce_gemma_rms_norm,
+    fused_allreduce_gemma_rms_norm_mxfp8_served,
     fused_allreduce_gemma_rms_norm_mxfp8_supported,
     fused_allreduce_gemma_rms_norm_quant,
-    fused_ar_mxfp8_served,
 )
 from atom.model_ops.linear import (
     MergedColumnParallelLinear,
@@ -180,8 +180,6 @@ def _linear_consumes_per_token_fp8(linear: nn.Module) -> bool:
 
 def _enable_tbo() -> bool:
     """Whether this engine runs two-batch overlap (fixed at construction)."""
-    from atom.config import get_current_atom_config
-
     return bool(getattr(get_current_atom_config(), "enable_tbo", False))
 
 
@@ -805,6 +803,8 @@ class MiniMaxM3SparseAttention(nn.Module):
             ok = self._qout_ok = bool(
                 envs.ATOM_M3_ATTN_QOUT
                 and getattr(self.o_proj, "native_a8_group_rows", None) is not None
+                # E4M3FN weights (not W4A8 FP4): the path the codes were validated on
+                and getattr(self.o_proj, "params_dtype", None) == torch.float8_e4m3fn
                 # A BF16-fallback o_proj asserts ``x_scale is None``.
                 and not getattr(self.o_proj, "runs_bf16", False)
                 # TR_HYBRID replays the captured o_proj while attention re-runs as
@@ -892,11 +892,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
         if _enable_tbo():
             return False, False
         return (
-            fused_allreduce_gemma_rms_norm_mxfp8_supported(self.self_attn.qkv_proj),
-            # the dense layers' gate/up fold: not where only the gfx950 pull AR
-            # serves it (the QKV fold is what was measured there)
+            # gfx950 TP4's pull AR serves the QKV fold only (the one measured)
+            fused_allreduce_gemma_rms_norm_mxfp8_supported(self.self_attn.qkv_proj)
+            or fused_allreduce_gemma_rms_norm_mxfp8_served(self.self_attn.qkv_proj),
             not self.is_moe_layer
-            and not fused_ar_mxfp8_served()
             and fused_allreduce_gemma_rms_norm_mxfp8_supported(self.mlp.gate_up_proj),
         )
 

@@ -4049,6 +4049,12 @@ class Config:
         # shared_experts() and how many experts it routes over (129 / top-5 vs
         # 128 / top-4), so it changes the compiled graph the same way.
         factors.append(bool(envs.ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4))
+        # MiniMax-M3's MXFP8 hand-offs change the graph too: the attention's
+        # o_proj input (ATOM_M3_ATTN_QOUT: an oproj_input op, x_scale into o_proj)
+        # and the AR + norm's for QKV (aiter's opt-in pull MXFP8 kernels: a
+        # three-output norm, x_scale into qkv).
+        factors.append(bool(envs.ATOM_M3_ATTN_QOUT))
+        factors.append(os.environ.get("AITER_FLY_AR_PULL_MXFP8", "").strip() == "1")
         # The sparse-attention indexer bakes max_model_len and max_num_seqs into
         # the graph as constants, so a cache built for a smaller max_model_len
         # faults on the first decode past the old width.
