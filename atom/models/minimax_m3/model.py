@@ -55,6 +55,7 @@ from atom.model_ops.minimax_m3.sparse_attn import (
 )
 from atom.model_ops.module_dispatch_ops import (
     tp_mega_moe_forward_op,
+    tp_mega_next_norm_mxfp8_op,
     tp_mega_next_norm_op,
 )
 from atom.model_ops.moe import FusedMoE
@@ -220,6 +221,9 @@ def _linear_consumes_per_token_fp8(linear: nn.Module) -> bool:
     )
 
 
+_MXFP8_QUANT = ("per_1x32", torch.float8_e4m3fn)
+
+
 def _fused_ar_rms_quant(linear: nn.Module, mxfp8: bool):
     """``fused_allreduce_gemma_rms_norm_quant``'s ``(quant_type, quant_dtype)``
     for ``linear``, or None for a bf16 input: per-token FP8 for a per-token FP8
@@ -227,8 +231,16 @@ def _fused_ar_rms_quant(linear: nn.Module, mxfp8: bool):
     if _linear_consumes_per_token_fp8(linear):
         return "per_token", None
     if mxfp8:
-        return "per_1x32", torch.float8_e4m3fn
+        return _MXFP8_QUANT
     return None
+
+
+def _tp_small_norm_ok(layer: nn.Module) -> bool:
+    """Whether ``layer``'s input norm can all-reduce a TP-partial MoE output
+    per step (`MiniMaxM3MoE.tp_small_rows`): the bf16 add + norm and the one
+    that also quantizes to MXFP8; not the per-token FP8 one."""
+    quant = _fused_ar_rms_quant(layer.self_attn.qkv_proj, layer.input_ar_mxfp8)
+    return quant is None or quant == _MXFP8_QUANT
 
 
 def _minimax_m3_cos_sin_cache(
@@ -570,8 +582,8 @@ class MiniMaxM3MoE(nn.Module):
         why = None
         if not envs.ATOM_M3_TP_SMALL_MOE or nxt is None:
             why = "switched off"
-        elif _fused_ar_rms_quant(nxt.self_attn.qkv_proj, nxt.input_ar_mxfp8):
-            why = "the next layer's input norm quantizes"
+        elif not _tp_small_norm_ok(nxt):
+            why = "the next layer's input norm quantizes per token"
         else:
             gate = self.gate.weight
             hidden = torch.zeros(
@@ -595,16 +607,21 @@ class MiniMaxM3MoE(nn.Module):
             )
 
     def tp_mega_next_norm(
-        self, hidden_states: torch.Tensor, residual: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self, hidden_states: torch.Tensor, residual: torch.Tensor, mxfp8: bool = False
+    ) -> tuple[torch.Tensor, ...]:
         """The next layer's input add + norm of this block's output (behind the
-        custom op `tp_mega_next_norm`): with the all-reduce fused in on a step
-        `tp_small_rows` left TP-partial, without it on a MegaMoE step."""
+        custom ops `tp_mega_next_norm` / `tp_mega_next_norm_mxfp8`): with the
+        all-reduce fused in on a step `tp_small_rows` left TP-partial, without
+        it on a MegaMoE step. ``mxfp8``: the norm that also quantizes to MXFP8
+        -> (codes, scales, residual)."""
+        norm = self.tp_small_layers[1].input_layernorm
+        reduced = not self.tp_small_rows(hidden_states.shape[0])
+        if mxfp8:
+            return fused_allreduce_gemma_rms_norm_quant(
+                hidden_states, residual, norm, *_MXFP8_QUANT, reduced=reduced
+            )
         return fused_allreduce_gemma_rms_norm(
-            hidden_states,
-            residual,
-            self.tp_small_layers[1].input_layernorm,
-            reduced=not self.tp_small_rows(hidden_states.shape[0]),
+            hidden_states, residual, norm, reduced=reduced
         )
 
     # `sp_prefill` mirrors `_forward` on the FlyDSL chain path (`_route`,
@@ -1104,6 +1121,12 @@ class MiniMaxM3DecoderLayer(nn.Module):
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
+        elif input_ar_quant == _MXFP8_QUANT and self.prev_tp_small_block is not None:
+            # After a TP MegaMoE block whose decode-size steps are TP-partial:
+            # the same add + norm + MXFP8, its all-reduce decided per step.
+            hidden_states, hidden_states_scale, residual = tp_mega_next_norm_mxfp8_op(
+                hidden_states, residual, self.prev_tp_small_block[0].layer_name
+            )
         elif input_ar_quant is not None:
             hidden_states, hidden_states_scale, residual = (
                 fused_allreduce_gemma_rms_norm_quant(
@@ -1270,7 +1293,7 @@ class MiniMaxM3Model(nn.Module):
                 return  # (nothing changes: no pair, every step on MegaMoE)
             if not nxt.input_reduced:
                 continue
-            if _fused_ar_rms_quant(nxt.self_attn.qkv_proj, nxt.input_ar_mxfp8):
+            if not _tp_small_norm_ok(nxt):
                 continue
             layer.block_sparse_moe.tp_small_layers = (layer, nxt)
             nxt.prev_tp_small_block = (layer.block_sparse_moe,)

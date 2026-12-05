@@ -660,3 +660,70 @@ def test_the_small_m_entries_are_feature_detected(m3, monkeypatch, aiter):
         module.MegaMoeTP = cls
     monkeypatch.setitem(sys.modules, "aiter.ops.flydsl.mega_moe_tp", module)
     assert m3._mega_moe_tp() is (cls if aiter == "with entries" else None)
+
+
+# -- ... before a layer whose input norm also quantizes to MXFP8 -----------------
+
+
+@pytest.mark.parametrize("rows, small", [(64, True), (256, False)])
+def test_the_mxfp8_input_norm_reduces_only_a_partial_step(
+    m3, world, monkeypatch, rows, small
+):
+    """The next layer's fused AR + norm + MXFP8 takes a TP-partial output as
+    the bf16 one does: all-reduce fused in after the small chain; norm, then
+    quant, after the kernel."""
+    monkeypatch.setattr(
+        m3,
+        "fused_allreduce_gemma_rms_norm_quant",
+        lambda hidden, residual, norm, quant_type, quant_dtype, *, reduced: (
+            world.log.append((quant_type, quant_dtype, reduced)),
+            "scales",
+            hidden + residual,
+        ),
+    )
+    moe = _small_moe(m3, world, monkeypatch, [])
+    hidden, residual = torch.ones(rows, 8), torch.ones(rows, 8)
+    _, scales, res = moe.tp_mega_next_norm(hidden, residual, mxfp8=True)
+    assert scales == "scales"
+    torch.testing.assert_close(res, hidden + residual)
+    assert world.log == [("per_1x32", torch.float8_e4m3fn, not small)]
+
+
+@pytest.mark.parametrize("input_norm", ["bf16", "mxfp8", "per-token fp8"])
+def test_a_block_pairs_with_a_bf16_or_mxfp8_input_norm_and_the_layer_asks_it(
+    m3, monkeypatch, world, input_norm
+):
+    """A TP MegaMoE block pairs with a next layer whose input norm is bf16 or
+    fused AR + norm + MXFP8 (that layer then asks the block per step through
+    the matching op), not with a per-token FP8 one (static, reduced)."""
+    world.backend["name"] = "mega"
+    monkeypatch.setattr(m3, "_mega_moe_tp", lambda: object())
+    monkeypatch.setattr(
+        m3,
+        "_linear_consumes_per_token_fp8",
+        lambda linear: input_norm == "per-token fp8" and linear == "qkv",
+    )
+    config = _config([False, True, True])
+    layers = [_layer(m3, config, i) for i in range(3)]
+    layers[2].input_ar_mxfp8 = input_norm == "mxfp8"
+    model = SimpleNamespace(layers=layers, start_layer=0, end_layer=3)
+    layers[1].block_sparse_moe.layer_name = "model.layers.1.moe"
+    m3.MiniMaxM3Model._wire_tp_small_moe(model)
+    assert (layers[2].prev_tp_small_block is not None) is (
+        input_norm != "per-token fp8"
+    )
+    seen = []
+
+    def op(kind):
+        def run(hidden, residual, layer_name):
+            seen.append(kind)
+            out = hidden + residual
+            return (out, out) if kind == "bf16" else (out, None, out)
+
+        return run
+
+    monkeypatch.setattr(m3, "tp_mega_next_norm_op", op("bf16"))
+    monkeypatch.setattr(m3, "tp_mega_next_norm_mxfp8_op", op("mxfp8"))
+    x = torch.ones(5, 8)
+    layers[2].forward(None, x, torch.zeros_like(x))
+    assert seen == ([] if input_norm == "per-token fp8" else [input_norm])
