@@ -616,7 +616,7 @@ def test_held_back_requests_do_not_report_prefill_demand_to_the_delayer():
     from atom.model_engine.prefill_delayer import PrefillDecision
 
     sched = Scheduler(MockConfig(num_kvcache_blocks=64))
-    held = _seq(16)
+    held = Sequence([1, 2, 3, 4, 5], 4, SamplingParams(max_tokens=40))
     sched.add(held)
     sched.admission_closed = True
 
@@ -645,7 +645,7 @@ def test_held_back_requests_do_not_report_prefill_demand_to_the_delayer():
 
     # A preempted request that has already generated tokens is NOT held back and must still
     # be reported as prefillable so it finishes during the drain.
-    preempted = _seq(16)
+    preempted = Sequence([6, 7, 8, 9, 10], 4, SamplingParams(max_tokens=40))
     preempted.append_token(99)
     sched.waiting.append(preempted)
     assert sched._is_admittable_prefill(preempted) is True
