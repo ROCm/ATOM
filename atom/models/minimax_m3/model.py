@@ -18,7 +18,7 @@ from aiter.rotary_embedding import get_rope
 from torch import nn
 from transformers import PretrainedConfig
 
-from atom.config import Config, QuantizationConfig
+from atom.config import Config, QuantizationConfig, get_current_atom_config
 from atom.distributed.indexer_cp import indexer_cp_enabled
 from atom.distributed.ulysses_sp import local_num_kv_heads
 from atom.model_ops import module_dispatch_ops as _module_dispatch_ops  # noqa: F401
@@ -763,6 +763,11 @@ class MiniMaxM3SparseAttention(nn.Module):
         attn_output = self.attend(positions, qkv)
         if isinstance(attn_output, tuple):
             return self.o_proj(*attn_output)
+        if self._attn_qout():
+            from atom.model_ops.minimax_m3 import attn_qout
+
+            x, x_scale = attn_qout.oproj_input(attn_output, self.attn.layer_name)
+            return self.o_proj(x, x_scale=x_scale)
         return self.o_proj(attn_output)
 
     def attend(self, positions: torch.Tensor, qkv: torch.Tensor):
@@ -777,6 +782,40 @@ class MiniMaxM3SparseAttention(nn.Module):
             dim=-1,
         )
         return self.attn(q, k, v, positions, qkv=qkv)
+
+    def _attn_qout(self) -> bool:
+        """ATOM_M3_ATTN_QOUT: the attention writes o_proj's MXFP8 input (needs a native MXFP8 o_proj that does
+        not run BF16, an NVFP4 KV cache, no indexer CP, no TR_HYBRID token graphs and no Ulysses SP); decided
+        once, at the first trace."""
+        ok = getattr(self, "_qout_ok", None)
+        if ok is None:
+            ok = self._qout_ok = bool(
+                envs.ATOM_M3_ATTN_QOUT
+                and getattr(self.o_proj, "native_a8_group_rows", None) is not None
+                # A BF16-fallback o_proj asserts ``x_scale is None``.
+                and not getattr(self.o_proj, "runs_bf16", False)
+                # TR_HYBRID replays the captured o_proj while attention re-runs as
+                # an eager region: the codes/scales handed over in Python would
+                # be stale at replay, so keep the ordinary BF16 hand-off there.
+                and not _uses_tr_hybrid_graph()
+                and self.attn.impl.kv_cache_dtype == "nvfp4"
+                and self.attn.impl.indexer_cp_group is None
+                # Ulysses SP: gather_heads consumes the BF16 output after the head
+                # exchange, which the parked codes/scales do not take part in.
+                and getattr(self.attn, "sp_columns", None) is None
+            )
+            if ok:
+                self.attn.impl.writes_oproj_input = True
+        return ok
+
+
+def _uses_tr_hybrid_graph() -> bool:
+    """True when the running config records TR_HYBRID token graphs (absent config or mode: False)."""
+    try:
+        mode = get_current_atom_config().compilation_config.cudagraph_mode
+    except (AssertionError, AttributeError):
+        return False
+    return bool(mode) and mode.uses_tr_hybrid()
 
 
 class MiniMaxM3DecoderLayer(nn.Module):

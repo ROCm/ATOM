@@ -770,6 +770,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # occupancy in the block scorer, winning above ~1M batch*context tokens and
     # losing below. Unset leaves the config field alone.
     "ATOM_M3_INDEXER_CP": lambda: os.getenv("ATOM_M3_INDEXER_CP"),
+    # MiniMax-M3 sparse decode: the NVFP4 attention writes o_proj's MXFP8 input (codes + E8M0
+    # scales) itself (aiter sparse_pa_nvfp4_decode quant_out=), so the activation-quantize
+    # launch between the attention and the o_proj GEMM disappears on 8-128 decode rows.
+    # Needs a native MXFP8 o_proj; 0 keeps attention + quantize.
+    "ATOM_M3_ATTN_QOUT": lambda: _flag_env("ATOM_M3_ATTN_QOUT", "0"),
     # MiniMax-M3 sequence-parallel prefill (atom/models/minimax_m3/sp_prefill.py),
     # in ATOM's own engine (not the vLLM / SGLang plugins) under pure TP only (no
     # PP / DP / PCP): from ATOM_M3_SP_MIN_TOKENS tokens (each TBO micro-batch from
