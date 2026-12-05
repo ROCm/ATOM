@@ -774,12 +774,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # occupancy in the block scorer, winning above ~1M batch*context tokens and
     # losing below. Unset leaves the config field alone.
     "ATOM_M3_INDEXER_CP": lambda: os.getenv("ATOM_M3_INDEXER_CP"),
-    # MiniMax-M3 DSpark draft: split the bf16 context projection `fc` by output
-    # columns across TP and all-gather the result, instead of every rank
-    # computing the whole replicated output. 0 keeps it replicated.
-    "ATOM_M3_DRAFT_FC_SHARDED": lambda: (
-        os.getenv("ATOM_M3_DRAFT_FC_SHARDED", "1") == "1"
-    ),
     # MiniMax-M3 sequence-parallel prefill (atom/models/minimax_m3/sp_prefill.py),
     # in ATOM's own engine (not the vLLM / SGLang plugins) under pure TP only (no
     # PP / DP / PCP): from ATOM_M3_SP_MIN_TOKENS tokens (each TBO micro-batch from
@@ -790,6 +784,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_M3_SP_MIN_TOKENS": lambda: int(os.getenv("ATOM_M3_SP_MIN_TOKENS", "4096")),
     "ATOM_M3_SP_MIN_UBATCH_TOKENS": lambda: int(
         os.getenv("ATOM_M3_SP_MIN_UBATCH_TOKENS", "8192")
+    ),
+    # MiniMax-M3 DSpark draft: split the bf16 context projection `fc` by output
+    # columns across TP and all-gather the result, instead of every rank
+    # computing the whole replicated output. 0 keeps it replicated.
+    "ATOM_M3_DRAFT_FC_SHARDED": lambda: (
+        os.getenv("ATOM_M3_DRAFT_FC_SHARDED", "1") == "1"
     ),
     # SP MoE layers: gather MXFP4 codes + routing and run aiter's FlyDSL MXFP4
     # prefill chain where it supports the layer (0: gather bf16 rows and call the

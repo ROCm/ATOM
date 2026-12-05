@@ -52,8 +52,6 @@ _ENV_VARS = (
     "ATOM_DISABLE_MORI_EP",
     "ATOM_FUSE_SHARED_EXPERT",
     "ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4",
-    # A column-sharded DSpark fc stores each rank's rows only.
-    "ATOM_M3_DRAFT_FC_SHARDED",
     "ATOM_MEGA_STAGE1_FUSED",
     "ATOM_MEGA_STAGE2_FUSED",
     "MEGA_DISPATCH_WIRE",
@@ -79,6 +77,8 @@ _ENV_VARS = (
     "ATOM_MHC_USE_BF16",
     "ATOM_MLA_ABSORB_BF16",
     "ATOM_USE_TRITON_MXFP4_BMM",
+    # Whether a MiniMax-M3 DSpark fc holds each rank's columns only.
+    "ATOM_M3_DRAFT_FC_SHARDED",
     # Whether each rank holds the whole vocabulary embedding.
     "ATOM_REPLICATE_VOCAB_EMBED",
     # Whether loading builds an unsharded copy of each attention's output

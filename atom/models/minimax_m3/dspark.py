@@ -77,12 +77,7 @@ from atom.model_ops.dspark_markov_argmax import (
 )
 from atom.model_ops.gemma_rmsnorm_mxfp8 import gemma_rmsnorm_mxfp8
 from atom.model_ops.layernorm import GemmaRMSNorm
-from atom.model_ops.linear import (
-    ColumnParallelLinear,
-    QKVParallelLinear,
-    ReplicatedLinear,
-    RowParallelLinear,
-)
+from atom.model_ops.linear import QKVParallelLinear, ReplicatedLinear, RowParallelLinear
 from atom.model_ops.minimax_m3.sparse_attn import (
     ASM_PAGE_SIZE,
     PAGES_PER_SPARSE_BLOCK,
@@ -620,7 +615,10 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             if envs.ATOM_M3_DRAFT_FC_SHARDED
             else 1
         )
-        fc_cls = ColumnParallelLinear if self._fc_tp > 1 else ReplicatedLinear
+        if self._fc_tp > 1:
+            from atom.model_ops.linear import ColumnParallelLinear as fc_cls
+        else:
+            fc_cls = ReplicatedLinear
         self.fc = fc_cls(
             self.hidden_size * len(config.dspark_target_layer_ids),
             self.hidden_size,
