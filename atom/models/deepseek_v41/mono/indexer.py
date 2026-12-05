@@ -8,11 +8,16 @@ unsupported decode widths continue through Indexer.project/score.
 """
 
 import logging
+import os
 import time
+from types import SimpleNamespace
 
 import torch
+import triton
+import triton.language as tl
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
+from atom.model_ops.deepseek_v41.candidate_table import bind_candidates
 from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
 from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN, Q_RANK
 from atom.mono.dsa_indexer.paged import build, kernel
@@ -27,6 +32,30 @@ from atom.mono.runtime.step_begin import FENCE_BYTES
 from atom.mono.runtime.widths import WidthBuilds, compile_shared
 
 logger = logging.getLogger("atom")
+
+# the visible bounds a padded step carries (one a selecting ratio)
+PAD_RATIOS = 3
+
+
+@triton.jit
+def _pad_rows_kernel(
+    batch, pos, v0, v1, v2, pbatch, ppos, pvis, live, n, vstride,
+    NV: tl.constexpr, BLOCK: tl.constexpr,
+):  # fmt: skip
+    """A step's ``live`` rows of token map, positions and visible bounds, then
+    pads to ``n``: batch id -1 (what a graph's padding carries), position 0,
+    bound 0 (nothing scored)."""
+    i = tl.arange(0, BLOCK)
+    m = i < n
+    keep = i < live
+    tl.store(pbatch + i, tl.load(batch + i, mask=keep, other=-1), mask=m)
+    tl.store(ppos + i, tl.load(pos + i, mask=keep, other=0), mask=m)
+    if NV > 0:
+        tl.store(pvis + i, tl.load(v0 + i, mask=keep, other=0), mask=m)
+    if NV > 1:
+        tl.store(pvis + vstride + i, tl.load(v1 + i, mask=keep, other=0), mask=m)
+    if NV > 2:
+        tl.store(pvis + 2 * vstride + i, tl.load(v2 + i, mask=keep, other=0), mask=m)
 
 
 class MonoIndexer:
@@ -48,6 +77,8 @@ class MonoIndexer:
         if not fp4:
             raise MonoUnsupported("standalone V4.1 indexer requires FP4")
         self._replicated = replicated
+        # coarse build widths (``build.width_bucket``); 0 builds every width
+        self.bucketed = os.environ.get("ATOM_V41_INDEXER_BUCKETS", "1") != "0"
         # the ranks the precompile's compiles are shared over
         self._group = share_group if share_group is not None else group
         self.workspace = workspace
@@ -117,7 +148,7 @@ class MonoIndexer:
         others spinning in the MoE's EP kernels -- and, with a group, is a
         collective a rank at another width never joins. Past here a width not
         built runs the native indexer instead (``prepare``)."""
-        widths = sorted({w for w in widths if 0 < w <= self.max_rows})
+        widths = sorted({self.width(w) for w in widths if 0 < w <= self.max_rows})
         if not widths:
             return
         start = time.monotonic()
@@ -232,6 +263,21 @@ class MonoIndexer:
         self.ring_rel = torch.empty(s, device=dev, dtype=torch.int32)
         self.kmeta = torch.empty(s, KMETA, device=dev, dtype=torch.int32)
         self.ix_meta = torch.empty(s, 4, device=dev, dtype=torch.int32)
+        # a padded step's per-row metadata (``begin_step``)
+        self.pad_ratios = sorted(
+            {
+                b.attn.indexer.spec.ratio
+                for b in self.model.layers
+                if b.attn.indexer is not None
+            }
+        )
+        if len(self.pad_ratios) > PAD_RATIOS:
+            self.bucketed = False
+        self.pbatch = torch.full((s,), -1, device=dev, dtype=torch.int32)
+        self.ppos = torch.zeros(s, device=dev, dtype=torch.int64)
+        self.pvis = torch.zeros(
+            max(len(self.pad_ratios), 1), s, device=dev, dtype=torch.int32
+        )
         self.walk_plans = {
             # (rows BLOCKS .. 3 BLOCKS: the rank-local FULL binary's plan)
             r: torch.zeros(3 * BLOCKS, 4, device=dev, dtype=torch.int32)
@@ -244,6 +290,10 @@ class MonoIndexer:
                 }
             )
         }
+
+    def width(self, rows):
+        """The build width a ``rows``-row step runs at."""
+        return build.width_bucket(rows) if self.bucketed else rows
 
     def _key(self, rows):
         world = tp.kernel_world(self.world, rows, self.bound_max)
@@ -265,6 +315,7 @@ class MonoIndexer:
         return build.full_build(self._key(rows), self.full_ratio)
 
     def prepare(self, rows):
+        rows = self.width(rows) if 0 < rows <= self.max_rows else rows
         if self._frozen:
             # no build past the precompile (``_precompile``)
             return (
@@ -295,7 +346,25 @@ class MonoIndexer:
         return self.widths[rows], self.scratch
 
     def begin_step(self, rows, cache, step):
-        self.rows = rows
+        self.rows = live = rows
+        self.span = rows = self.width(live)
+        self.padded = rows > live
+        self.bound_candidates = {}
+        meta_step = step
+        if self.padded:
+            vis = [step.visible[r] for r in self.pad_ratios]
+            vis += [self.pvis] * (PAD_RATIOS - len(vis))
+            _pad_rows_kernel[(1,)](
+                step.batch_ids, step.positions, *vis[:PAD_RATIOS],
+                self.pbatch, self.ppos, self.pvis, live, rows, self.pvis.stride(0),
+                NV=len(self.pad_ratios), BLOCK=triton.next_power_of_2(rows),
+            )  # fmt: skip
+            meta_step = SimpleNamespace(
+                batch_ids=self.pbatch[:rows],
+                slots=step.slots,
+                positions=self.ppos[:rows],
+                block_tables=step.block_tables,
+            )
         key = self._key(rows)
         world = key.world
         layout = build.scratch_layout(key)
@@ -322,7 +391,7 @@ class MonoIndexer:
                 or "ready" in name
             )
         write_step_meta(
-            step,
+            meta_step,
             cache.geometry,
             cache.geometry.window(0, cache.num_pages),
             self.ring_rel[:rows],
@@ -377,30 +446,58 @@ class MonoIndexer:
         if geometry.index_fp4 != self.fp4 or (self.fp4 and units.layout != self.layout):
             return False
         reindex = spec.candidate_source is not None
+        # the build's width: a padded step's rows past ``live`` are pads
+        live, rows = rows, self.span
         launcher, scratch = self._launch_context(spec, rows)
         world = self._key(rows).world
         shift = 0
+        positions = cache.rope_positions(step)
+        batch_ids = step.batch_ids
+        if self.padded:
+            if positions is not step.positions:
+                return False
+            positions, batch_ids = self.ppos[:rows], self.pbatch[:rows]
+            visible = self.pvis[self.pad_ratios.index(spec.ratio)][:rows]
+        else:
+            visible = step.visible[spec.ratio]
         if reindex:
             candidates = step.candidates[spec.candidate_source]
-            bound_candidates = cache.candidate_blocks(
-                step, spec.candidate_source, spec.ratio
-            )
+            if self.padded:
+                # the producer's padded rows are this runner's own
+                if candidates.data_ptr() != self.candidates.data_ptr():
+                    return False
+                candidates = self.candidates[:rows]
+                bound_candidates = self.bound_candidates.get(spec.candidate_source)
+                if bound_candidates is None:
+                    bound_candidates = self.bound_candidates[spec.candidate_source] = (
+                        bind_candidates(
+                            candidates,
+                            step.block_tables,
+                            batch_ids,
+                            geometry.index_blocks_per_page(spec.ratio),
+                            visible,
+                            rows_per_block=geometry.index_block_rows,
+                        )
+                    )
+            else:
+                bound_candidates = cache.candidate_blocks(
+                    step, spec.candidate_source, spec.ratio
+                )
             table, bound = bound_candidates.table, bound_candidates.context
         else:
             per_page = geometry.index_blocks_per_page(spec.ratio)
             if per_page & (per_page - 1):
                 return False
             shift = per_page.bit_length() - 1
-            table, bound = step.block_tables, step.visible[spec.ratio]
+            table, bound = step.block_tables, visible
             candidates = self.candidates[:rows]
-        positions = cache.rope_positions(step)
         inputs = (
             hidden,
             qr,
             qr_scale,
             table,
             bound,
-            step.batch_ids,
+            batch_ids,
             positions,
             units.values,
             units.scales,
@@ -416,7 +513,7 @@ class MonoIndexer:
             or bound.shape != (rows,)
             or bound.dtype != torch.int32
             or not bound.is_contiguous()
-            or step.batch_ids.shape != (rows,)
+            or batch_ids.shape != (rows,)
             or positions.shape != (rows,)
             or positions.dtype != torch.int64
             or not positions.is_contiguous()
@@ -447,7 +544,7 @@ class MonoIndexer:
                 "itab": p(table),
                 "itab_stride": table.stride(0),
                 "itab_len": table.shape[1],
-                "ibatch": p(step.batch_ids),
+                "ibatch": p(batch_ids),
                 "ishift": shift,
                 "ibound": p(bound),
                 "ilog": p(self.ilog),
@@ -476,11 +573,14 @@ class MonoIndexer:
                 "ix_meta": p(self.ix_meta),
                 "step_state": self.mailboxes._state.data_ptr() if world > 1 else 0,
                 "step_fence": int(world > 1 and spec.layer_id == min(self.weights)),
+                "irows": live,
             }
         )
         self._join_staging()
         _run_compiled(launcher, *args, torch.cuda.current_stream())
         indexer._publish(
-            selected, self.candidates[:rows] if spec.produces_candidates else None, step
+            selected[:live],
+            self.candidates[:live] if spec.produces_candidates else None,
+            step,
         )
         return True

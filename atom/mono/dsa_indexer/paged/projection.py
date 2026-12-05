@@ -187,6 +187,8 @@ def _hw_rows(c, hidden, t0, g, n, ks):
     hidden_size = c["hidden_size"]
     nn = min(WAVES, n - g)
     tok = t0 + g + fx.min(wave, nn - 1)
+    if "live_rows" in c:
+        tok = fx.min(tok, c["live_rows"] - 1)
     return [
         fx.Vector(
             bo.buffer_load(

@@ -14,6 +14,19 @@ from atom.mono.runtime.abi import KernelAbi
 # rows past one wave run the wide (64-row tile) paths; the step metadata's
 # walk plans hold under BLOCKS rows
 MAX_ROWS = 384
+# the ``irows`` of a launch whose every row is live (no row clamped)
+LIVE_ALL = 1 << 30
+# past the narrow widths, a step runs the build of the first of these at least
+# as wide (its rows past the step's padded): fewer widths to build
+WIDE_WIDTHS = (60, 72, 96, 120, 144, 192, 288, 384)
+NARROW_MAX = 48
+
+
+def width_bucket(rows: int) -> int:
+    """The build width a ``rows``-row step runs at."""
+    if rows <= NARROW_MAX:
+        return rows
+    return next((w for w in WIDE_WIDTHS if w >= rows), rows)
 
 
 @dataclass(frozen=True)
@@ -62,7 +75,7 @@ ABI = KernelAbi((
     "icand", "ilift", "iprod", "ibmax", "bstride", "icout", "irow",
     "kmeta", "table", "rows_per_page", "page_rows", "main_off", "scratch", "layer",
     "peers", "rank", "ix_meta",
-    "step_state", "step_fence",
+    "step_state", "step_fence", "irows",
 ))  # fmt: skip
 
 

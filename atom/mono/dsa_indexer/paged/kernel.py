@@ -439,7 +439,7 @@ def _tail_wait(c, key, flags):
 
 
 @traced
-def _load_latent(tid, qr, qr_scale, qxl, qxsl, t0, n, query_rank):
+def _load_latent(tid, qr, qr_scale, qxl, qxsl, t0, n, query_rank, live):
     """The latent rows' MXFP8 codes and E8M0 scales into LDS by 16-byte loads
     (a row is query_rank / 16 of them, its LDS row 16-byte aligned), every load
     of a thread out before its stores; the scale codes a word (4 of a row's) a
@@ -452,7 +452,8 @@ def _load_latent(tid, qr, qr_scale, qxl, qxsl, t0, n, query_rank):
     vs = [
         bo.buffer_load(
             rsrc(qr),
-            (t0 + fx.min(u, total - 1) // quads) * qx8_words + (fx.min(u, total - 1) % quads) * 4,
+            fx.min(t0 + fx.min(u, total - 1) // quads, live - 1) * qx8_words
+            + (fx.min(u, total - 1) % quads) * 4,
             vec_width=4,
             dtype=T.i32,
             cache_modifier=CM_DEV,
@@ -467,7 +468,8 @@ def _load_latent(tid, qr, qr_scale, qxl, qxsl, t0, n, query_rank):
         fx.Int32(
             bo.buffer_load(
                 rsrc(qr_scale),
-                (t0 + fx.min(u, stot - 1) // sw) * sw + fx.min(u, stot - 1) % sw,
+                fx.min(t0 + fx.min(u, stot - 1) // sw, live - 1) * sw
+                + fx.min(u, stot - 1) % sw,
                 vec_width=1,
                 dtype=T.i32,
                 cache_modifier=CM_DEV,
@@ -568,7 +570,7 @@ def build_indexer(key: IndexerBuild):
         irow: Int64, kmeta: Int64, table: Int64, rows_per_page: Int32,
         page_rows: Int32, main_off: Int32, scratch: Int64, layer: Int32,
         peers: Int64, rank: Int32, ix_meta: Int64,
-        step_state: Int64, step_fence: Int32,
+        step_state: Int64, step_fence: Int32, irows: Int32,
     ):  # fmt: skip
         tid, bid = fx.thread_idx.x, fx.block_idx.x
         alloc = fx.SharedAllocator()
@@ -590,6 +592,10 @@ def build_indexer(key: IndexerBuild):
         c = {
             "S": s, "tid": tid, "bid": bid, "lane": tid % 64, "wave": tid // 64,
             "bound_max": key.bound_max,
+            # the step's live rows: a wider build's rows past them are pads
+            # (the host's batch id -1, bound 0), their hidden and latent
+            # reads clamped to the last live row
+            "live_rows": fx.max(irows, 1),
             "hidden_size": key.hidden_size, "query_rank": query_rank,
             "red": pr.red.ptr, "qxl": pr.qxl.ptr, "qxsl": pr.qxsl.ptr,
             "put": mb.put, "put_bf": mb.put_bf, "put_words": mb.put_words,
@@ -668,7 +674,8 @@ def build_indexer(key: IndexerBuild):
                         c, (task % (ip.HEADS * parts)) // parts, task % parts, parts
                     )
                     _load_latent(
-                        tid, qr, qr_scale, pr.qxl.ptr, pr.qxsl.ptr, first, n, query_rank
+                        tid, qr, qr_scale, pr.qxl.ptr, pr.qxsl.ptr, first, n, query_rank,
+                        c["live_rows"],
                     )
                     project_group(
                         c,
@@ -729,7 +736,7 @@ def build_indexer(key: IndexerBuild):
         irow: Int64, kmeta: Int64, table: Int64, rows_per_page: Int32,
         page_rows: Int32, main_off: Int32, scratch: Int64, layer: Int32,
         peers: Int64, rank: Int32, ix_meta: Int64,
-        step_state: Int64, step_fence: Int32,
+        step_state: Int64, step_fence: Int32, irows: Int32,
         stream: fx.Stream = _CURRENT_STREAM,
     ):  # fmt: skip
         _ = keyed
@@ -777,6 +784,7 @@ def build_indexer(key: IndexerBuild):
             ix_meta,
             step_state,
             step_fence,
+            irows,
         ).launch(grid=(BLOCKS, 1, 1), block=(THREADS, 1, 1), stream=stream)
 
     ABI.check(indexer, launch)

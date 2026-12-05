@@ -54,6 +54,7 @@ from atom.models.deepseek_v41.mono.check import (
 )
 from atom.models.deepseek_v41.mono.compress_launch import MonoCompressor
 from atom.models.deepseek_v41.mono.config import MAX_MOE_ROWS, MAX_ROWS, indexer_enabled
+from atom.mono.dsa_indexer.paged.build import LIVE_ALL
 from atom.models.deepseek_v41.mono.draft_ctx_launch import MonoDraftContext
 from atom.models.deepseek_v41.mono.engram_launch import MonoEngram
 from atom.models.deepseek_v41.mono.head_launch import bind_lm_head
@@ -1841,6 +1842,8 @@ class V41MonoDecodeRunner:
                 "ix_meta": p(self.ix_meta),
                 "step_state": 0,
                 "step_fence": 0,
+                # every row of the build live: no clamp
+                "irows": LIVE_ALL,
             }
         )
         q6 = (
