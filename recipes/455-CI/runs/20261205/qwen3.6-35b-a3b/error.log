@@ -1,0 +1,45 @@
+# 2026-12-05 attempt 2 (recipe 4b8504b2: ATOM_PA_FLYDSL=1 added, ATOM_USE_UNIFIED_ATTN=1 still set)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/app/ATOM/atom/models/qwen3_next.py", line 469, in forward
+    attn_output = self.attn(q, k, v)
+                  ^^^^^^^^^^^^^^^^^^
+  File "/root/venv/rocm-venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1783, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/venv/rocm-venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1794, in _call_impl
+    return forward_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/app/ATOM/atom/model_ops/paged_attention.py", line 169, in forward
+    output = torch.ops.aiter.unified_attention_with_output_base(
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/venv/rocm-venv/lib/python3.12/site-packages/torch/_ops.py", line 1350, in __call__
+    return self._op(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/app/ATOM/atom/model_ops/base_attention.py", line 1110, in unified_attention_with_output_base
+    return _attention_region(q, q_scale, k, v, positions, layer_name, use_mla, qkv)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/app/ATOM/atom/utils/region_graph.py", line 292, in wrapper
+    return fn(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^
+  File "/app/ATOM/atom/model_ops/base_attention.py", line 1139, in _attention
+    return self.impl.forward(
+           ^^^^^^^^^^^^^^^^^^
+  File "/app/ATOM/atom/model_ops/attention_mha.py", line 1208, in forward
+    return self.forward_impl(
+           ^^^^^^^^^^^^^^^^^^
+  File "/app/ATOM/atom/model_ops/attention_mha.py", line 245, in forward_impl
+    o = attn_impl(q, k, v, k_cache, v_cache, k_scale, v_scale, fwd_ctx)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/app/ATOM/atom/utils/decorators.py", line 88, in _wrapped
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "/app/ATOM/atom/model_ops/attention_mha.py", line 688, in paged_attention_unified
+    self._reject_per_token_scales_on_unified(k_scale, v_scale, "decode")
+  File "/app/ATOM/atom/model_ops/attention_mha.py", line 208, in _reject_per_token_scales_on_unified
+    reject_per_token_scales_on_unified(self.layer_num, k_scale, v_scale, phase)
+  File "/app/ATOM/atom/model_ops/base_attention.py", line 591, in reject_per_token_scales_on_unified
+    raise NotImplementedError(
+NotImplementedError: layer 3 cannot decode its per-token FP8 KV cache on this GPU: FlyDSL paged decode did not take this call, unified_attention cannot carry per-token KV scales, and there is no gluon fallback
+
+# attempt 1 (recipe as written on 2026-12-04):
+NotImplementedError: layer 3 cannot decode its per-token FP8 KV cache on this GPU: set ATOM_PA_FLYDSL=1, unified_attention cannot carry per-token KV scales, and there is no gluon fallback
