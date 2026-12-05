@@ -294,6 +294,7 @@ def _layer(model, calls, *, is_moe, input_mxfp8=False, post_mxfp8=False):
     else:
         layer.mlp = _Call("mlp", calls, "ffn_out", gate_up_proj=SimpleNamespace())
     layer.input_ar_mxfp8, layer.post_attention_ar_mxfp8 = input_mxfp8, post_mxfp8
+    layer.tp1 = False
     layer.input_reduced = False  # no TP MegaMoE layer before it
     layer.prev_tp_small_block = None  # nor a TP MegaMoE small-M block
     return layer
