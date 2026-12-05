@@ -52,24 +52,137 @@ from triage import parse
 
 Sig = collections.namedtuple("Sig", "name path line pos varargs kwonly varkw kind")
 _SAFE_DECOS = frozenset(
-    "staticmethod classmethod no_grad inference_mode lru_cache cache "
-    "abstractmethod override final disable".split()
+    [
+        "staticmethod",
+        "classmethod",
+        "no_grad",
+        "inference_mode",
+        "lru_cache",
+        "cache",
+        "abstractmethod",
+        "override",
+        "final",
+        "disable",
+    ]
 )
 _PY_NOT_CALLS = frozenset(
-    "if elif while for return not and or in is print len isinstance "
-    "super type str int float bool dict list set tuple range "
-    "getattr setattr hasattr enumerate zip min max sorted".split()
+    [
+        "if",
+        "elif",
+        "while",
+        "for",
+        "return",
+        "not",
+        "and",
+        "or",
+        "in",
+        "is",
+        "print",
+        "len",
+        "isinstance",
+        "super",
+        "type",
+        "str",
+        "int",
+        "float",
+        "bool",
+        "dict",
+        "list",
+        "set",
+        "tuple",
+        "range",
+        "getattr",
+        "setattr",
+        "hasattr",
+        "enumerate",
+        "zip",
+        "min",
+        "max",
+        "sorted",
+    ]
 )
 # A narrowed METHOD is matched by name on any receiver, so a name every tensor, list
 # or dict also has would match every `.reshape(` in the tree. Those are not checked.
 TENSOR_METHODS = frozenset(
-    "reshape view permute transpose contiguous to cuda cpu item tolist size numel "
-    "sum mean max min expand repeat copy_ fill_ zero_ add mul sub div clone detach "
-    "float half bfloat16 int long bool type flatten squeeze unsqueeze split chunk "
-    "narrow index_select gather scatter masked_fill argmax topk sort stride dim "
-    "forward update get pop append extend insert keys values items setdefault "
-    "format encode decode join strip read write close run start stop reset build "
-    "apply register load save".split()
+    [
+        "reshape",
+        "view",
+        "permute",
+        "transpose",
+        "contiguous",
+        "to",
+        "cuda",
+        "cpu",
+        "item",
+        "tolist",
+        "size",
+        "numel",
+        "sum",
+        "mean",
+        "max",
+        "min",
+        "expand",
+        "repeat",
+        "copy_",
+        "fill_",
+        "zero_",
+        "add",
+        "mul",
+        "sub",
+        "div",
+        "clone",
+        "detach",
+        "float",
+        "half",
+        "bfloat16",
+        "int",
+        "long",
+        "bool",
+        "type",
+        "flatten",
+        "squeeze",
+        "unsqueeze",
+        "split",
+        "chunk",
+        "narrow",
+        "index_select",
+        "gather",
+        "scatter",
+        "masked_fill",
+        "argmax",
+        "topk",
+        "sort",
+        "stride",
+        "dim",
+        "forward",
+        "update",
+        "get",
+        "pop",
+        "append",
+        "extend",
+        "insert",
+        "keys",
+        "values",
+        "items",
+        "setdefault",
+        "format",
+        "encode",
+        "decode",
+        "join",
+        "strip",
+        "read",
+        "write",
+        "close",
+        "run",
+        "start",
+        "stop",
+        "reset",
+        "build",
+        "apply",
+        "register",
+        "load",
+        "save",
+    ]
 )
 COMMON_METHODS = TENSOR_METHODS | frozenset(
     n for t in (list, dict, str, set, tuple, bytes) for n in dir(t)
@@ -260,7 +373,7 @@ def _py_file_facts(tree):
 
 def module_of(path):
     m = path[:-3].replace("/", ".") if path.endswith(".py") else path
-    return m[: -len(".__init__")] if m.endswith(".__init__") else m
+    return m.removesuffix(".__init__")
 
 
 def _from_module(node, path):
@@ -538,8 +651,10 @@ def check_calls(scan, targets, added):
             rows.append(
                 (
                     "MAIN-CALLER",
-                    f"{path}:{line} {why} -- {sig} at {t['where']} ({t['by']}) "
-                    f"-- `{text[:80]}`",
+                    (
+                        f"{path}:{line} {why} -- {sig} at {t['where']} "
+                        f"({t['by']}) -- `{text[:80]}`"
+                    ),
                 )
             )
     return rows
@@ -574,9 +689,12 @@ def _removed_hits_py(src, path, gone, where, scan):
     # module, or reached as `module.name` -- a bare word of the same name is anything.
     hits = set(removed_imports(tree, path, gone, where))
     for n in ast.walk(tree):
-        if isinstance(n, ast.Attribute) and n.attr in gone:
-            if via_module(n, imports, module_of(where[n.attr].split(":")[0])):
-                hits.add((n.lineno, n.attr))
+        if (
+            isinstance(n, ast.Attribute)
+            and n.attr in gone
+            and via_module(n, imports, module_of(where[n.attr].split(":")[0]))
+        ):
+            hits.add((n.lineno, n.attr))
     return sorted(hits)
 
 
@@ -657,8 +775,11 @@ def main_callers(diff_text, root, base, head):
     nadd = sum(1 for t in targets.values() if t["scope"] == "added")
     header = [
         f"merged tree: main {base[:12]} + head {head[:12]} -> {tree[:12]}",
-        f"checked: {nall} signature(s) this PR narrows against every caller, {nadd} "
-        "name(s) its added lines call against the merged tree's definition",
+        (
+            f"checked: {nall} signature(s) this PR narrows against every caller, "
+            f"{nadd} name(s) its added lines call against the merged tree's "
+            "definition"
+        ),
     ]
     if skipped:
         header.append(
@@ -683,14 +804,16 @@ def render(header, rows, partial):
 
 
 def cli(mode, args):
-    """`maincallers <diff> <git-root> <base-sha> <head-sha>`. Never raises: a failure
-    is the artifact's `NOT RUN` line, and fetch.sh carries on to derive rules."""
+    """`maincallers <diff> <git-root> <base-sha> <head-sha>`. A failure it can name
+    (missing objects, an old git, an unreadable diff, a missing argument) is the
+    artifact's `NOT RUN` line; anything else exits non-zero, which fetch.sh's
+    forensic() also writes as `NOT RUN` before it carries on to derive rules."""
     try:
         diff_path, root, base, head = args[:4]
         with open(diff_path, errors="replace") as fh:
             diff_text = fh.read()
         text = render(*main_callers(diff_text, root, base, head))
-    except Exception as exc:  # any failure is NOT RUN, never a crash
+    except (NotRun, OSError, ValueError) as exc:
         text = not_run("callers on the merged tree", exc)
     print(text, end="")
     return 0

@@ -28,7 +28,7 @@ import pathlib
 import re
 import sys
 
-from _gitobj import OID, git, merge_base, not_run, require_commits
+from _gitobj import OID, NotRun, git, merge_base, not_run, require_commits
 
 PROVENANCE = re.compile(
     r"^Scope: (\w+) -- PR #(\d+) at head ([0-9a-f]{12}), merge base "
@@ -119,7 +119,7 @@ def scope_of(diff_text, root, base, head):
     try:
         require_commits(root, base=base, head=head)
         mb = merge_base(root, base, head)
-    except Exception:  # missing objects or no merge base: cannot be shown either way
+    except NotRun:  # missing objects or no merge base: cannot be shown either way
         return "unverified", "none"
     local = local_diff(root, mb, head)
     if local is None:
@@ -163,13 +163,17 @@ def _card_problems(card_text, line):
     ]
     if not got:
         return [
-            "MISSING-SCOPE: copy provenance.txt's `Scope:` line onto the card, "
-            "verbatim, under the Coverage line"
+            (
+                "MISSING-SCOPE: copy provenance.txt's `Scope:` line onto the card, "
+                "verbatim, under the Coverage line"
+            )
         ]
     if got[0] != line:
         return [
-            f"ALTERED-SCOPE: the card's `{got[0][:60]}` is not provenance.txt's line; "
-            "copy it verbatim"
+            (
+                f"ALTERED-SCOPE: the card's `{got[0][:60]}` is not provenance.txt's "
+                "line; copy it verbatim"
+            )
         ]
     return []
 
@@ -182,14 +186,18 @@ def _recompute(wd, raw, head, mb12, root):
     scope, mb = scope_of(raw.decode("utf-8", errors="replace"), root, base, head)
     if scope == "unverified":
         return [
-            f"SCOPE-NOT-RECOMPUTED: git at {root} cannot rebuild main {base[:12]} .. "
-            f"head {head[:12]} (objects missing or no merge base)"
+            (
+                f"SCOPE-NOT-RECOMPUTED: git at {root} cannot rebuild main "
+                f"{base[:12]} .. head {head[:12]} (objects missing or no merge base)"
+            )
         ]
     if scope != "full":
         return [
-            "PARTIAL-SCOPE: pr.diff is not the PR's merge-base..head diff at its head "
-            "(recomputed from git) -- a sub-range or another diff cannot pass as a "
-            "scan of the PR"
+            (
+                "PARTIAL-SCOPE: pr.diff is not the PR's merge-base..head diff at its "
+                "head (recomputed from git) -- a sub-range or another diff cannot pass "
+                "as a scan of the PR"
+            )
         ]
     if mb[:12] != mb12:
         return [f"PARTIAL-SCOPE: the merge base is {mb[:12]}, the card says {mb12}"]
@@ -204,8 +212,10 @@ def audit_scope(card_text, work_dir, root=None):
     lines = (_read(wd / "provenance.txt") or "").strip().splitlines()
     if not lines:
         return [
-            "NO-PROVENANCE: provenance.txt is missing -- only fetch.sh's full-diff "
-            "fetch writes it, so this card cannot claim a full scan"
+            (
+                "NO-PROVENANCE: provenance.txt is missing -- only fetch.sh's full-diff "
+                "fetch writes it, so this card cannot claim a full scan"
+            )
         ]
     m = PROVENANCE.match(lines[0])
     rec = RECORD.match(lines[1]) if len(lines) > 1 else None
@@ -257,15 +267,16 @@ def check_scope_line(card_text, work_dir=None):
 
 
 def cli(mode, args):
-    """`provenance <diff> <pr_meta.json> <git-root> <base-sha>` (never fails: a
-    failure is a `NOT RUN` line the scope gate then rejects), or
+    """`provenance <diff> <pr_meta.json> <git-root> <base-sha>` (a failure is a
+    `NOT RUN` line the scope gate then rejects: this one's for a failure it can
+    name, fetch.sh forensic()'s for any other, which exits non-zero), or
     `scope <card.md> <work-dir> [git-root]` (exit 1 on any problem)."""
     if mode == "provenance":
         try:
             diff_path, meta_path, root, base = args[:4]
             meta = json.loads(pathlib.Path(meta_path).read_text(encoding="utf-8"))
             text = provenance(pathlib.Path(diff_path).read_bytes(), meta, root, base)
-        except Exception as exc:  # any failure is NOT RUN, never a crash
+        except (NotRun, OSError, ValueError) as exc:
             text = not_run("provenance", exc)
         print(text, end="")
         return 0
