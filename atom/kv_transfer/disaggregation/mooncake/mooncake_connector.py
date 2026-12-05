@@ -2760,9 +2760,10 @@ class MooncakeConnector(KVConnectorBase):
         return not self._write_closed
 
     def _verify_producer(self, addr: str) -> None:
-        """Refuse a producer whose state slot is not the size of ours, or that
-        moves per-request state where this consumer moves none or the reverse
-        (`transfers_state`), once, on first contact.
+        """Refuse a producer whose state slot is not the size of ours, or whose
+        `transfers_state` differs from ours, once, on first contact. Only a
+        consumer with slot regions asks: a producer moving state to one without
+        them fails each transfer in `pair_units` instead.
 
         Both sizes are fixed at startup (DeepSeek-V4.1's follows the DSpark
         config), so a mismatch is a deployment error; caught here it fails
