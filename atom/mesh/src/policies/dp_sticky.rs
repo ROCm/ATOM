@@ -10,7 +10,8 @@
 //! a server error or got no response. A new session whose
 //! `X-Dynamo-Parent-Session-ID` names a session bound to a usable candidate
 //! goes to that parent's worker (`inherit`), so an agent's subagents reuse its
-//! prefix cache.
+//! prefix cache, while that worker is within the live-session bound described
+//! in [`super::session_affinity`].
 
 use std::sync::Arc;
 
@@ -29,7 +30,8 @@ impl SessionAffinityPolicy {
     /// `dp_sticky`: sessions keyed on `x-session-id`, placed by fewest live
     /// sessions, and a placement reported as `new`, `rebind` or `expired`. A new
     /// session whose parent session is bound to a usable candidate goes to the
-    /// parent's worker (`inherit`).
+    /// parent's worker (`inherit`) while that worker is within the live-session
+    /// bound (see the `session_affinity` module docs).
     pub(crate) fn dp_sticky() -> Self {
         Self::new(
             Arc::new(LeastSessionsPolicy),
@@ -812,18 +814,17 @@ mod tests {
             route_with(&policy, &ranks, &headers("parent")).await,
             (Some(0), "new")
         );
-        ranks[1].set_healthy(false);
-        for session in ["a", "b"] {
-            assert_eq!(
-                route_with(&policy, &ranks, &headers(session)).await,
-                (Some(0), "new")
-            );
-        }
-        ranks[1].set_healthy(true);
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("other")).await,
+            (Some(1), "new")
+        );
+        // The parent's rank is within the live-session bound (it holds none once
+        // the parent expires), so only the expiry check keeps the child from
+        // inheriting: it is placed as new, on the rank with the fewest sessions.
         expire(&policy, "parent");
         assert_eq!(
             route_with(&policy, &ranks, &child_headers("child", "parent")).await,
-            (Some(1), "new")
+            (Some(0), "new")
         );
     }
 
