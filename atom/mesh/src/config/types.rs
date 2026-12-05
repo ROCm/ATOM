@@ -691,14 +691,23 @@ impl RouterConfig {
     }
 
     /// Whether the HTTP PD router's and ext-proc's planners select decode first and
-    /// prefill on the decode's DP rank: the ATOM backend with idx2idx rank mapping. gRPC
-    /// PD does not map ranks.
+    /// prefill on the decode's DP rank: the ATOM backend with idx2idx rank mapping.
     pub fn prefill_on_decode_rank(&self) -> bool {
         matches!(self.backend, BackendType::Atom)
             && matches!(
                 self.atom_pd_rank_mapping_policy,
                 AtomPdRankMappingPolicy::Idx2Idx
             )
+    }
+
+    /// The same for the gRPC PD router: idx2idx rank mapping alone, as gRPC detects each
+    /// worker's runtime instead of reading `--backend`. `AtomPairs` then moves an ATOM
+    /// pair's prefill to that rank.
+    pub fn grpc_prefill_on_decode_rank(&self) -> bool {
+        matches!(
+            self.atom_pd_rank_mapping_policy,
+            AtomPdRankMappingPolicy::Idx2Idx
+        )
     }
 
     /// Whether the HTTP PD router dispatches an ATOM relay's decode leg
@@ -776,6 +785,11 @@ mod tests {
                         (BackendType::Atom, AtomPdRankMappingPolicy::Idx2Idx)
                     ),
                     "{backend:?} {mapping}"
+                );
+                assert_eq!(
+                    config.grpc_prefill_on_decode_rank(),
+                    mapping == AtomPdRankMappingPolicy::Idx2Idx,
+                    "gRPC {backend:?} {mapping}"
                 );
             }
         }

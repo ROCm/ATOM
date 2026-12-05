@@ -2387,6 +2387,9 @@ class Config:
     # atom.mono.polling is imported (_resolve_mono_poll_sleep_units); None:
     # as the runner inherits it.
     mono_poll_sleep_units: int | None = field(default=None, init=False)
+    # The weight cache daemon the launch's main process found or started for
+    # its ranks (weight_cache.session.open_session); None: they load from disk.
+    weight_cache_session: dict | None = field(default=None, init=False)
     kv_cache_dtype: str = "bf16"
     index_cache_dtype: str | None = None
     # FP4 physical layout, resolved before config is sent to scheduler/workers.
@@ -2469,6 +2472,9 @@ class Config:
     torch_dtype: torch.dtype = field(init=False)
     speculative_config: SpeculativeConfig | None = None
     kv_transfer_config: dict = field(default_factory=dict)
+    # Set by the engine before it starts its workers: where they ring its KV
+    # progress doorbell (`progress_doorbell.serve`); None where it serves none.
+    kv_progress_doorbell_addr: str | None = field(default=None, init=False)
     offload_min_load_tokens: int | None = field(default=None, init=False)
     # A frontend's own stable form of its speculative config, which the offload
     # PAGE namespace hashes in place of `speculative_config`: only the frontend

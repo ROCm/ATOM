@@ -17,7 +17,6 @@ step hook: the engine and the scheduler carry none of its state.
 
 import heapq
 import itertools
-import pickle
 import queue
 import sys
 import threading
@@ -28,6 +27,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import zmq
 from test_mooncake_store_offload import (  # noqa: F401 (fixtures)
     aiter_arch,
     cluster,
@@ -37,6 +37,7 @@ from test_scheduler_early_load import _free, _make
 
 from atom.kv_transfer import progress_doorbell
 from atom.kv_transfer.offload import load_wait
+from atom.kv_transfer.offload._offload_common import LoadExecutor, OffloadWorkerMixin
 from atom.model_engine.sequence import SequenceStatus
 
 WAITING_LOAD = SequenceStatus.WAITING_FOR_REMOTE_KVS
@@ -533,14 +534,24 @@ def test_no_fresh_answer_without_a_ring_or_before_the_first_forward(sim):
     assert not collect.called and cold.state.fresh == 0
 
 
-def test_load_wait_hook_follows_its_envs(monkeypatch):
-    engine = SimpleNamespace(
-        _wake_event=threading.Event(),
-        scheduler=SimpleNamespace(
-            kv_connector=SimpleNamespace(supports_early_load=True)
-        ),
+STORE = {"kv_connector": "mooncake_store", "kv_role": "offload"}
+DENSE = {"kv_connector": "lmcache_offload", "kv_role": "offload"}
+MULTI_STORE = {
+    "kv_connector": "multi",
+    "connectors": [{"kv_connector": "moriio", "kv_role": "kv_producer"}, STORE],
+}
+
+
+def _hook_config(kv_transfer_config, dp_size=4):
+    return SimpleNamespace(
+        kv_transfer_config=kv_transfer_config,
+        parallel_config=SimpleNamespace(data_parallel_size=dp_size),
     )
-    config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=4))
+
+
+def test_load_wait_hook_follows_its_envs(monkeypatch):
+    engine = SimpleNamespace(_wake_event=threading.Event())
+    config = _hook_config(STORE)
     monkeypatch.delenv("ATOM_OFFLOAD_LOAD_EVENT_WAIT", raising=False)
     monkeypatch.delenv("ATOM_OFFLOAD_LOAD_WAIT_HOLD", raising=False)
     hook = load_wait.load_wait_hook(engine, config)
@@ -554,43 +565,35 @@ def test_load_wait_hook_follows_its_envs(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "connector",
+    "kv_transfer_config, has_doorbell",
     [
-        SimpleNamespace(supports_early_load=False),  # dense / DSV4 offload, P/D only
-        None,  # no connector (or a disaggregated decode engine before its scheduler)
+        (STORE, True),
+        (MULTI_STORE, True),  # the store tier beside a P/D transport
+        (DENSE, False),  # dense / DSV4 offload cannot load early
+        ({"kv_connector": "moriio", "kv_role": "kv_producer"}, False),  # P/D only
+        ({}, False),  # no connector
     ],
-    ids=["dense", "none"],
+    ids=["store", "multi-store", "dense", "pd", "none"],
 )
-def test_no_hook_without_an_offload_tier_that_loads_early(monkeypatch, connector):
-    # `LoadExecutor` rings the doorbell on every offload tier: without the gate
-    # a dense tier's ring would make each step wait for a fresh answer.
+def test_one_decision_for_the_hook_the_channel_and_the_load_pool(
+    monkeypatch, kv_transfer_config, has_doorbell
+):
+    """The engine's hook, its channel and its workers' load pools all follow
+    `progress_doorbell.enabled`, read from the config before anything is built:
+    a doorbell nobody consumes is never served, connected or rung."""
     from atom.kv_transfer.engine_step_hooks import kv_transfer_step_hooks
 
     monkeypatch.delenv("ATOM_OFFLOAD_LOAD_EVENT_WAIT", raising=False)
     monkeypatch.delenv("ATOM_OFFLOAD_LOAD_WAIT_HOLD", raising=False)
-    engine = SimpleNamespace(
-        _wake_event=threading.Event(),
-        scheduler=SimpleNamespace(kv_connector=connector),
-    )
-    config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=4))
-    assert load_wait.load_wait_hook(engine, config) is None
-    assert kv_transfer_step_hooks(engine, config) == ()
-    # The doorbell stays uninstalled: a ring sets no engine event.
-    progress_doorbell.ring()
-    assert not engine._wake_event.is_set()
-
-
-def test_dense_offload_connector_gets_no_hook(monkeypatch, seq_factory):
-    # A real scheduler whose connector cannot load early: the factory leaves
-    # the engine without a step hook, so its steps are main's.
-    sched, _, _ = _make(monkeypatch, seq_factory)
-    sched.kv_connector.supports_early_load = False
-    monkeypatch.delenv("ATOM_OFFLOAD_LOAD_EVENT_WAIT", raising=False)
-    engine = SimpleNamespace(_wake_event=threading.Event(), scheduler=sched)
-    config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=1))
-    assert load_wait.load_wait_hook(engine, config) is None
-    sched.kv_connector.supports_early_load = True
-    assert load_wait.load_wait_hook(engine, config) is not None
+    engine = SimpleNamespace(_wake_event=threading.Event())
+    config = _hook_config(kv_transfer_config)
+    assert progress_doorbell.enabled(config) is has_doorbell
+    assert (load_wait.load_wait_hook(engine, config) is not None) is has_doorbell
+    if not has_doorbell:
+        assert kv_transfer_step_hooks(engine, config) == ()
+        # The doorbell stays uninstalled: a ring sets no engine event.
+        progress_doorbell.ring()
+        assert not engine._wake_event.is_set()
 
 
 def test_cold_engine_never_holds(engine_core, sim, monkeypatch, seq_factory):
@@ -1004,14 +1007,15 @@ def test_a_failed_send_does_not_silence_the_doorbell():
             raise OSError("queue closed")
 
     progress_doorbell.install(send)
+    seen = progress_doorbell.rings()
     progress_doorbell.ring()
+    assert progress_doorbell.rings() == seen  # a failed send is not a ring
     progress_doorbell.ring()
     assert len(calls) == 2
+    assert progress_doorbell.rings() == seen + 1
 
 
 def test_load_executor_rings_after_the_job_recorded_its_result():
-    from atom.kv_transfer.offload._offload_common import LoadExecutor
-
     record, seen = [], []
     progress_doorbell.install(lambda: seen.append(list(record)))
     pool = LoadExecutor(max_workers=1)
@@ -1020,52 +1024,185 @@ def test_load_executor_rings_after_the_job_recorded_its_result():
     assert seen == [["done"]]
 
 
-def test_manager_rings_the_engine_doorbell_and_keeps_the_marker_out_of_answers():
-    import zmq
-    from aiter_stub import stubbed_aiter
-
-    with stubbed_aiter():
-        from atom.kv_transfer.disaggregation import KVConnectorOutput
-        from atom.kv_transfer.progress_doorbell import KV_PROGRESS_DOORBELL
-        from atom.model_engine.async_proc import AsyncIOProcManager
-
-    mgr = AsyncIOProcManager.__new__(AsyncIOProcManager)
-    # In-process transport on the manager's own context: no port to race for.
-    addr = f"inproc://kv-output-{id(mgr)}"
-    mgr.label = "test"
-    mgr.zmq_ctx = zmq.Context()
-    mgr.still_running = True
-    mgr.kv_outputs_queues = [queue.Queue()]
-    mgr.kv_progress_event = threading.Event()
-    # The engine's doorbell, as `OffloadLoadWait` installs it.
-    rung = threading.Event()
-    progress_doorbell.install(rung.set, coalesce=False)
-    rings = progress_doorbell.rings()
-    thread = threading.Thread(
-        target=mgr.process_kv_output_sockets, args=(addr, 0), daemon=True
+def _doorbell_config(monkeypatch, *, event_wait=True, kv_transfer_config=STORE):
+    monkeypatch.setattr(
+        progress_doorbell.envs, "ATOM_OFFLOAD_LOAD_EVENT_WAIT", event_wait
     )
-    thread.start()
-    push = mgr.zmq_ctx.socket(zmq.PUSH)
-    push.connect(addr)
+    return SimpleNamespace(
+        kv_transfer_config=kv_transfer_config,
+        is_multinode_tp=False,
+        parallel_config=SimpleNamespace(data_parallel_master_ip="127.0.0.1"),
+        kv_progress_doorbell_addr=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "event_wait, kv_transfer_config", [(False, STORE), (True, DENSE), (True, {})]
+)
+def test_the_engine_serves_no_doorbell_where_nobody_consumes_its_rings(
+    monkeypatch, event_wait, kv_transfer_config
+):
+    config = _doorbell_config(
+        monkeypatch, event_wait=event_wait, kv_transfer_config=kv_transfer_config
+    )
+    assert progress_doorbell.serve(config) is None
+    assert config.kv_progress_doorbell_addr is None
+
+
+def test_a_message_on_the_served_channel_rings_the_engines_doorbell(monkeypatch):
+    """The engine binds the channel before its workers start and hands them
+    its address; each message rings its doorbell, as `OffloadLoadWait`
+    installs it, until the engine closes the channel."""
+    config = _doorbell_config(monkeypatch)
+    channel = progress_doorbell.serve(config)
+    assert config.kv_progress_doorbell_addr == channel.addr
+    rung = threading.Semaphore(0)
+    progress_doorbell.install(rung.release, coalesce=False)
+    seen = progress_doorbell.rings()
+    ctx = zmq.Context()
+    push = ctx.socket(zmq.PUSH)
+    push.connect(channel.addr)
     try:
-        push.send(pickle.dumps(KV_PROGRESS_DOORBELL))
-        assert rung.wait(5)
-        assert progress_doorbell.rings() == rings + 1
-        assert mgr.kv_progress_event.wait(5)
-        assert mgr.kv_outputs_queues[0].empty()  # never joins an aggregation
-        push.send(pickle.dumps(KVConnectorOutput()))
-        assert isinstance(mgr.kv_outputs_queues[0].get(timeout=5), KVConnectorOutput)
-        assert progress_doorbell.rings() == rings + 1  # an answer is not a ring
+        push.send(b"")
+        push.send(b"")
+        assert rung.acquire(timeout=5) and rung.acquire(timeout=5)
+        assert progress_doorbell.rings() == seen + 2
     finally:
-        mgr.still_running = False
         push.close(linger=0)
-        thread.join(timeout=3)
-        mgr.zmq_ctx.term()
+        ctx.term()
+        channel.close()
+    channel._listener.join(timeout=5)
+    assert not channel._listener.is_alive()
+
+
+class _HeldPush:
+    """A worker's push whose sends stay out until released, and that records
+    whether two were ever out at once; counts its constructions."""
+
+    made = 0
+
+    def __init__(self, addr):
+        type(self).made += 1
+        self.inside = threading.Lock()
+        self.entered = threading.Semaphore(0)
+        self.release = threading.Event()
+        self.overlapped = threading.Event()
+        _HeldPush.last = self
+
+    def send_bytes(self, data):
+        if not self.inside.acquire(blocking=False):
+            self.overlapped.set()
+            return
+        self.entered.release()
+        self.release.wait(timeout=5)
+        self.inside.release()
+
+
+def test_a_workers_sends_go_out_one_at_a_time(monkeypatch):
+    """A ring after `rearm` may start while the previous send is still out:
+    the worker's push takes them one at a time (a ZMQ socket is not
+    thread-safe), outside `ring`'s own lock."""
+    monkeypatch.setattr(progress_doorbell, "PushSender", _HeldPush)
+    assert progress_doorbell.connect("ipc://engine-doorbell")
+    push = _HeldPush.last
+    seen = progress_doorbell.rings()
+    first = threading.Thread(target=progress_doorbell.ring)
+    first.start()
+    assert push.entered.acquire(timeout=5)
+    progress_doorbell.rearm()
+    assert progress_doorbell.rings() == seen + 1  # the state lock is free meanwhile
+    second = threading.Thread(target=progress_doorbell.ring)
+    second.start()
+    second.join(timeout=0.2)
+    assert second.is_alive()  # waits for the first send, not alongside it
+    push.release.set()
+    first.join()
+    second.join()
+    assert not push.overlapped.is_set()
+    assert progress_doorbell.rings() == seen + 2
+
+
+def test_a_worker_connects_once(monkeypatch):
+    monkeypatch.setattr(_HeldPush, "made", 0)
+    monkeypatch.setattr(progress_doorbell, "PushSender", _HeldPush)
+    assert progress_doorbell.connect("ipc://engine-doorbell")
+    assert progress_doorbell.connect("ipc://engine-doorbell")
+    assert _HeldPush.made == 1
+    assert not progress_doorbell.connect(None)
+
+
+def test_a_workers_load_threads_ring_through_its_own_socket(tmp_path):
+    """A burst of rings from the load pool's threads coalesces into one push
+    until the worker answers (`rearm`)."""
+    addr = f"ipc://{tmp_path}/doorbell"
+    ctx = zmq.Context()
+    engine = ctx.socket(zmq.PULL)
+    engine.bind(addr)
+    engine.setsockopt(zmq.RCVTIMEO, 5000)
+    try:
+        progress_doorbell.connect(addr)
+        rings = [threading.Thread(target=progress_doorbell.ring) for _ in range(8)]
+        for t in rings:
+            t.start()
+        for t in rings:
+            t.join()
+        progress_doorbell.rearm()
+        progress_doorbell.ring()
+        assert [engine.recv(), engine.recv()] == [b"", b""]
+        assert not engine.poll(100)  # the burst before `rearm` sent one
+    finally:
+        engine.close(linger=0)
+        ctx.term()
+
+
+@pytest.mark.parametrize("addr", ["ipc://engine-doorbell", None])
+def test_an_offload_worker_rings_exactly_where_its_engine_serves_a_doorbell(
+    monkeypatch, addr
+):
+    """The worker follows the engine's decision, the address it was handed:
+    it reads neither the env nor the connector for it."""
+    monkeypatch.setattr(progress_doorbell, "PushSender", _HeldPush)
+    monkeypatch.setenv("ATOM_OFFLOAD_LOAD_EVENT_WAIT", "0")
+    worker = OffloadWorkerMixin.__new__(OffloadWorkerMixin)
+    worker._init_worker_common(
+        SimpleNamespace(kv_transfer_config=STORE, kv_progress_doorbell_addr=addr)
+    )
+    try:
+        assert progress_doorbell.installed() is (addr is not None)
+        assert isinstance(worker._load_executor, LoadExecutor) is (addr is not None)
+    finally:
+        worker._load_executor.shutdown()
+        worker._save_executor.shutdown()
+
+
+def test_engine_exit_stops_the_doorbell_channel(engine_core, monkeypatch):
+    """`exit` only signals the listener, which closes the channel itself."""
+    channel = progress_doorbell.serve(_doorbell_config(monkeypatch))
+    engine = engine_core.EngineCore.__new__(engine_core.EngineCore)
+    engine.label = "test"
+    engine.still_running = True
+    engine.kv_progress_doorbell = channel
+    engine.output_queue = queue.Queue()
+    engine.output_thread = SimpleNamespace(join=lambda timeout: None)
+    engine.exit()
+    channel._listener.join(timeout=5)
+    assert not channel._listener.is_alive()
+
+
+def test_engines_whose_step_runs_no_hooks_serve_no_doorbell(engine_core):
+    from atom.model_engine.pp_engine_core import PPEngineCoreProc
+
+    assert engine_core.EngineCore.runs_step_hooks
+    assert engine_core.DPEngineCoreProc.runs_step_hooks
+    for cls in (
+        engine_core.PrefillEngineCore,
+        engine_core.DecodeEngineCore,
+        PPEngineCoreProc,
+    ):
+        assert not cls.runs_step_hooks, cls.__name__
 
 
 def test_offload_worker_rearms_the_doorbell_in_get_finished():
-    from atom.kv_transfer.offload._offload_common import OffloadWorkerMixin
-
     sent = []
     progress_doorbell.install(lambda: sent.append(1))
     worker = OffloadWorkerMixin.__new__(OffloadWorkerMixin)
