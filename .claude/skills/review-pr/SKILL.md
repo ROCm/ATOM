@@ -360,7 +360,7 @@ and put `not independently refuted` on the review line. `rules.md` § Refutation
 
 ## Step 8 — Verdict
 
-**Before writing the card, run the seven gates below. A red gate means that step did not
+**Before writing the card, run the gates below. A red gate means that step did not
 happen; go back to it rather than reporting.**
 
 ```bash
@@ -378,12 +378,9 @@ happen; go back to it rather than reporting.**
   exit 1
 }
 .claude/skills/review-pr/triage.py ledger "$WORK/rules.txt" "$WORK/verdicts.txt" \
-  "$WORK/pr.diff" || {
-  echo "rule pass incomplete — the card must not be written yet" >&2
-  exit 1
-}
+  "$WORK/pr.diff" || { echo "rule pass incomplete — the card must not be written yet" >&2; exit 1; }
 
-# Then write the card to $WORK/card.md and run the last two gates against it.
+# Then write the card to $WORK/card.md and run the rest against it.
 .claude/skills/review-pr/triage.py card "$WORK/card.md" "$WORK/verdicts.txt" \
   "$WORK/ai_diagnostic.txt" "$WORK/answers.txt" "$WORK/pr.diff" "$WORK/late_findings.txt" || {
   echo "a finding in the card is not nailed down — fix or drop it before reporting" >&2
@@ -392,8 +389,9 @@ happen; go back to it rather than reporting.**
 .claude/skills/review-pr/triage.py refutations "$WORK/refutations.txt" "$WORK/pr.diff" \
   "$WORK/card.md" || { echo "a finding reached the card unattacked" >&2; exit 1; }
 .claude/skills/review-pr/triage.py independent "$WORK/independent.txt" "$WORK/card.md" \
-  || { echo "a finding was never put to a reader who had not seen the reasoning" >&2
-       exit 1; }
+  || { echo "a finding was never put to a reader who had not seen the reasoning" >&2; exit 1; }
+.claude/skills/review-pr/triage.py scope "$WORK/card.md" "$WORK" "$PROJECT_ROOT" \
+  || { echo "the card's Scope line is not this PR's full diff at its head" >&2; exit 1; }
 ```
 
 `answers` names a Step 2 or Step 7.5 question left unanswered or answered with a formula;
@@ -405,7 +403,8 @@ verdict, each verdict with no reason, and each `FIRE` citing no file this PR cha
 `card` checks that each finding on the card is nailed down and that nothing `FIRE` is
 quietly missing from it. `refutations` requires that you tried to kill each finding;
 `independent` requires that someone who had not seen your reasoning tried too, or that
-the card admits nobody did.
+the card admits nobody did. `scope` recomputes from git that `pr.diff` is the PR's whole
+merge-base..head diff at the fetched head and that the card's Scope line says so.
 
 Write the card to `$WORK/card.md` before running the gate — a missing file is a hard
 failure, because not writing it was the cheapest way past this check.
@@ -429,6 +428,7 @@ failure, because not writing it was the cheapest way past this check.
 
 Review: [✅ LGTM | ⚠️ NEEDS WORK | 🔴 BLOCK]
 Coverage: [rules.txt's `coverage:` line, verbatim — above the findings, because it says whether they are all of them]
+Scope: [provenance.txt's first line, verbatim — `full -- PR #N at head <sha>, merge base <sha>: <files> files +<a> -<d>`; the `scope` gate recomputes it from git]
 Validation (deterministic): [<verdict> — target, exact runtime, skipped-stage evidence | N/A — no runtime surface changed | NOT RUN — <reason>]
   ...or, with no $WORK/validation_report.json and you ran something yourself, this line instead:
 Validation (advisory): [<what, where> — one run, this box, unverified | N/A — ... | NOT RUN — ...]
@@ -493,9 +493,8 @@ Examples of bad findings (too vague, missing action verb):
 
 ## Adding New Rules
 
-When a human reviewer (valarLip or others) catches something real that this skill missed:
-1. Add to Step 5 with the real PR number as evidence
-2. Commit: `review-pr: add R[NAME] from ATOM#[NNN] — [one line]`
+When a human reviewer (valarLip or others) catches something real that this skill missed, add it to
+`rules.md` with the real PR number as evidence; commit `review-pr: add R[NAME] from ATOM#[NNN] — [one line]`.
 
 **Nothing new goes in this file.** SKILL.md is budgeted at 505 lines and holds
 only the prose every review needs, with no code fence over 30 lines.

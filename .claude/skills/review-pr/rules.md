@@ -27,10 +27,11 @@ mean the same thing in both. The catalog is the human-facing authority; this fil
 what `triage.py expand` injects. Where they differ, they differ on purpose, and the
 two divergences are recorded here so neither reads as drift:
 
-**This file carries 23 rules the catalog does not.** `A4 A5 B7 D10 D11 E4 F2 G2`
+**This file carries 24 rules the catalog does not.** `A4 A5 B7 D10 D11 E4 F2 G2`
 extend existing families; `H` (batch object invariants), `I` (stateful cache
-invariants), `J` (process environment invariants) and `T` (Triton kernel review) are
-new families; `N1-N6` are distilled
+invariants), `J` (process environment invariants), `S` (text outside the diff) and `T`
+(Triton kernel review) are new families; `STEP4` and `STEP6` are pseudo-rules (a step to
+perform, not a defect shape); `N1-N6` are distilled
 from `references/maintainer-lens.md` section 3 -- the maintainer's lens -- so a
 reviewer reading the lens and a bot applying `N1-N6` are applying the same standard.
 `HK1-HK7` are here too, as the Housekeeping table rather than numbered bodies.
@@ -63,6 +64,36 @@ change there reaches all four even when the PR says it is Kimi-only).
 The reason must name what THIS PR changed. "core file, large blast radius" is
 equally true of every PR ever opened against that file, and the corefiles
 gate rejects it as UNANCHORED.
+
+---
+
+### STEP6 — Step 6 method checks, on a diff that adds a condition to non-test code
+
+Method, not a defect shape: checks author self-scans skipped and review then asked for.
+The verdict names what you checked (`STEP6 CLEAR -- pinned: <test> for <clause>; writer
+of <field>: <file:line>`); a problem is its own finding, and STEP6 is FIRE only if that
+finding cites it.
+
+1. **Pinning.** For each new condition on a default path that picks a kernel or route or
+   refuses a configuration, and each argument a new call site forwards into one, name the
+   CPU-lane test that fails without it: not under `tests/plugin/`, not behind a
+   module-level `importorskip` of aiter/triton/flydsl, building the state through the
+   constructor or handshake that derives it. None: `⚠️ no CPU-lane test pins [site]`.
+   ATOM#3511 (merged `5102846e6`, its commit `706a1b2cb`) and ATOM#3721 (merged
+   `7d83ddf72`, its commit `87705d1a5`) landed such tests after review.
+2. **Production writer.** For each field, flag or attribute a new guard or `getattr`
+   default reads, name the production line that sets it. None, or a constant in every
+   build: the guard is dead or decided at load -- delete it or decide once at init.
+   ATOM#3907 (merged `e979abe35`, its commit `d159d98fa`): `getattr(self._send_transfer,
+   "posted", True)` had a default no path reached.
+3. **Severity.** A change the author must make is ⚠️ or 🔴, never "optional". Host cost,
+   from `references/maintainer-lens.md` §3.4 verbatim: a per-call host cost on a default
+   path (eager, prefill, a decode the graph does not replay, the feature flag off) is a
+   finding when its estimated per-step total -- per-call cost × calls per step, per-layer
+   work × layers -- is about 1 µs or more; ns-level work is not raised. Unmeasured, ask
+   for one same-node A/B rather than assert a cost. ATOM#3723 (merged `f715465ca`, its
+   commit `d5a30634b`): four `triton.cdiv`/`next_power_of_2` calls, ~2 µs each, every
+   draft step.
 
 ---
 
@@ -163,7 +194,40 @@ Exception: method override where base class forces the signature but subclass le
 FP self-check (rename / param-removed): before firing, confirm the old symbol is NOT preserved by a compatibility shim added in the same PR — a same-named wrapper, an alias, or a backward-compat re-export. A rename/removal behind such a shim is backward-compatible — do not fire. (cf. aiter#4227: `get_mla_metadata_v1` renamed but a same-named wrapper preserved the symbol → not a break.)
 Real examples (param-discard): `expert_mask` accepted but `# return None` commented out → TP expert-parallel callers silently routed wrong; `needs_independent_noise` dropped in `prefill_forward` — first token uses wrong sampling mode (ATOM#860).
 Real example (attr-missing): `getattr(self.args,'n_shared_experts',0)` silent zero fallback — shared expert slots silently dropped from mapping with no warning if attribute absent (ATOM#1548).
-→ `🔴/⚠️ [sub-type]: [what changed] — [downstream not updated] — [failure]`
+**Callers on the merged tree** (`main_callers.txt`; derived as `callers-on-main`, whatever
+else the diff touches). A PR's CI ran on a merge ref from its last run, main has moved
+since, and `git merge-tree` is clean because nothing conflicts textually. fetch.sh merges
+main's tip with the head (git >= 2.38) and checks that tree: every caller it resolves of a
+signature this PR narrows or a def it removes, tests and Rust included (`MAIN-CALLER`,
+`REMOVED-NAME`); every call the PR adds, against the signature main has now
+(`MAIN-CALLER`, "main's tip"); a `Cls.__new__` builder main added since this head, for a
+class whose `__init__` now sets a field some method always reads (`INIT-BYPASS`). Open
+each line before reporting it. The finding names the caller and the changed `file:line`
+the artifact line names: the card gate needs one file this PR changes.
+Not resolved, so not checked (the artifact header repeats it): a name with more than one
+def, dunders, defs and classes under decorators (`@support_torch_compile`, `@property`,
+`@dataclass`, functools wrappers), a narrowed method named like a builtin or tensor
+method (`reshape`), indirect calls (`partial`, callbacks); Rust by arity only. Derived as
+`callers-on-main-not-run` when the artifact is `NOT RUN` (an object missing, git < 2.38)
+or `PARTIAL` (a conflicted merge, a file that does not parse): check by hand the callers
+on main's tip of each signature the diff narrows, and say in the verdict which you read.
+Real example (ATOM#3718, merged `8b3865cbb`, its commit `238705d92` "supply flush
+synchronization in padding cases"): main's ATOM#3618 (`2610191c6`) made `flush_arrivals` and
+`flush_wait` required while the PR was open; the PR's new padding test called
+`replayssm_gated_delta_rule` without them.
+Real example (ATOM#3353, merged `4cc9fbe71`, fixed by ATOM#3921 `fe9b2f03a` "Fix main CI
+after #3353"): `InputOutputProcessor.__init__` gained `_greedy_ids_only`; tests main had
+added meanwhile (`tests/entrypoints/test_empty_prompt.py`,
+`tests/entrypoints/test_pd_prompt_token_ids.py`) built the processor with `__new__`, and
+main's CI went red after the merge.
+Real example (ATOM#3810, merged `7e8f50330`, fixed by ATOM#4139 `a809a8005` "Fix
+pre-checkin failure from #3810"): `SparseMHAPagedAttentionImpl.__init__` began setting
+`qkv_chain_codes`; main's `tests/test_minimax_m3_prefill_token_graph.py` built the impl
+with `object.__new__` and never set it.
+Trigger case, not merged (ATOM#4082 @ `154813cc9`): main's ATOM#3676 added
+`atom/mesh/src/core/steps/worker/local/tests.rs:394`, calling
+`create_worker_removal_workflow_data` with the three arguments the PR drops to two.
+→ `🔴/⚠️ [sub-type]: [what changed] — [downstream not updated] — [failure]` / `🔴 [caller]:[line] calls [f]([args]) but [changed file]:[line] makes it [new signature] — [TypeError/AttributeError] on main once merged; update the caller`
 
 **B6 — New dispatch value not handled by all paths, no warning** ⚠️/🔴
 When a PR introduces a new routing value to a multi-way dispatch — a new dtype, a new arch string, a new layout flag, a new `getattr` attribute key — every reachable dispatch branch must either (a) handle it explicitly, (b) fall through to a documented safe default, or (c) assert/warn before the wrong branch is reached. Silent fallback to an incorrect behavior is a bug.
@@ -545,6 +609,39 @@ Trigger: an added or changed line under `atom/`, outside `atom/process_env.py` a
 Real example (fix not merged yet — on branch `fix/env-writes-entrypoint-only`, no PR number or merged sha at the time of writing; replace this note with them when it lands): `atom/models/deepseek_v41/mono/hi_contract.py`'s `check()` did `os.environ.setdefault("ARCH", "gfx950")` and `os.environ.setdefault("FLYDSL_GPU_ARCH", "gfx950")` and never restored them (lines 52-53 on `origin/main` at `99c4d7da12`). In the unit suite, `test_deepseek_v41_mono_hi_contract` ran before `tests/test_minimax_m3_mono_build_key.py` and `tests/test_minimax_m3_mono_contract.py` in the same process; those two set only `ARCH`, so they passed serially only on the leaked `FLYDSL_GPU_ARCH`, and 34 of their cases failed once the suite ran under pytest-xdist in separate worker processes — found 2026-12-01 while splitting the Pre Checkin unit tests. A sweep of `origin/main` found 43 such writes under `atom/`; the 41 outside `atom/plugin/` are being moved to the two allowed forms on the same branch.
 How this instance meets the bar at the top of this file: the defect is in merged ATOM code and its failure was observed on ATOM's own test suite, not carried from aiter or sglang. The "merged fix" half is not met yet, which is why the line above says so, as A3 does for its unmerged commit.
 → `🔴 [file]:[line] writes [VAR] into the process environment and leaves it changed — wrap just the library call in process_env.scoped_env(...), or move it into this process's entrypoint setup; a child gets it through env= or its spawn arguments`
+
+---
+
+### S — Text Outside the Diff
+_"The diff is consistent with itself; the docs row two directories away is not."_
+
+**S1 — a comment, docstring or doc outside the diff that the diff makes false** 📝 (⚠️ when it states default behaviour, a supported or refused configuration, or a remedy a user would follow)
+Step 6 check 3 reads text the diff adds. S1 reads `stale_text.txt`, whose `STALE-TEXT:`
+lines (they alone derive S1) are lines outside the changed hunks that (a) name a def,
+constant, field or `--flag` the diff's removed line defines and no code at head still uses;
+(b) are the registry comment or docs row of an `ATOM_*` variable a changed code condition
+(not a docstring or string) in a model's file reads, while they scope it to other models
+-- a model named as an example (`e.g. X`, `(X)`, `such as X`) or as where something was
+measured scopes nothing; (c) state the default the diff changes; (d) repeat a precise term
+(identifier, path) the diff removed from the variable's own `envs.py` entry or docs row;
+or (e) are that variable's other definition half, still stating without exception what
+the diff qualifies, or a limit it lifts. `MENTION:` lines name what changed with nothing
+shown false -- on main 37 of 44 such fires were still true; read them only for 📝. A
+`atom/plugin/` comment naming a def ATOM removed elsewhere is a mention too: there it
+most plausibly names the host framework's own symbol (ATOM#3136). The finding cites the
+stale line AND the changed `file:line` the artifact names: the card gate rejects a
+finding anchored only in files this PR does not change. Derived as
+`text-outside-diff-not-run` when the artifact is `NOT RUN` or `PARTIAL`: grep the head
+tree yourself for each name the diff removes and each env var whose definition it edits.
+Real example (ATOM#3721, merged `7d83ddf72`): the PR made `ATOM_DSPARK_FUSED_MARKOV_SAMPLE=0`
+also switch off M3.1's sharded greedy block; the variable's row in
+`docs/environment_variables.md` (fixed by its commit `87705d1a5`) and its comment in
+`atom/utils/envs.py` (fixed by `ab7e0df4c`), both outside the diff, still named only V4.1.
+Real example (ATOM#3907, merged `e979abe35`, its commit `d159d98fa`): the PR skipped the
+failed-write hold when no producer stage wrote; the `ATOM_PD_FAILED_WRITE_HOLD_S` comment in
+`atom/utils/envs.py` and `Scheduler._abort_failed_remote_receive`'s docstring, outside the
+diff, still said every failed receive is held.
+→ `📝/⚠️ [stale file]:[line] (outside this diff) says "[quote]", but [changed file]:[line] now [new behaviour] — reword it to "[proposal]"`
 
 ---
 

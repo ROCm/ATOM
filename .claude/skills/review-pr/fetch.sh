@@ -939,22 +939,6 @@ Name the relevant one in the action clause of any finding whose impact was reaso
 about rather than observed. Do not run them here -- this review does not execute code.
 CONFIRM
 
-# Which rule families this diff actually triggers. Step 3 used to be a prose
-# checklist the model ticked itself; measured over 597 open aiter PRs that meant
-# reading all 44 rules every time. Derived structurally it is 12 at the median.
-PR_TITLE=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('title') or '')" \
-           "$WORK/pr_meta.json")
-"$SKILLS_ROOT/review-pr/triage.py" rules "$WORK/pr.diff" "$PR_TITLE" | tee "$WORK/rules.txt"
-
-# The full text of exactly those rules, and nothing else. The rule bodies are 383 lines in
-# rules.md and the median PR needs 103 of them; shipping all of them in the skill and telling
-# the reviewer to ignore 73% is not the same as not shipping them.
-"$SKILLS_ROOT/review-pr/triage.py" expand "$WORK/rules.txt" \
-  "$SKILLS_ROOT/review-pr/rules.md" > "$WORK/rules_expanded.txt" || {
-  echo "rule bodies could not be expanded; rules.md has drifted from the deriver" >&2
-  exit 1
-}
-
 # For the families that turn on cross-file context, fetch that context NOW rather
 # than reminding the reviewer to go and read it. A deleted guard is judged by how
 # the symbol is handled on head, not by the hunk that removed it.
@@ -977,16 +961,6 @@ while IFS= read -r f; do
   fi
 done < <(git -C "$PROJECT_ROOT" diff --name-only "$BASE_SHA...$HEAD_SHA" 2>/dev/null \
          || grep '^+++ b/' "$WORK/pr.diff" | sed 's|^+++ b/||')
-if grep -q "invariant-removed\|api-signature" "$WORK/rules.txt"; then
-  if [ -n "$HEAD_FILES" ]; then
-    "$SKILLS_ROOT/review-pr/triage.py" evidence "$WORK/pr.diff" $HEAD_FILES \
-      | tee "$WORK/evidence.txt"
-  else
-    echo "SKIPPED: no head images available; cross-file evidence not collected" \
-      | tee "$WORK/evidence.txt"
-  fi
-  HAVE_EVIDENCE=1
-fi
 
 # When a diff is almost entirely comments, the few lines that are not are the whole
 # review. Rare -- 2 of 600 open PRs -- but aiter#4062 is 7963 changed lines across 252
@@ -1136,6 +1110,70 @@ else
     | tee "$WORK/merge_target.txt"
 fi
 
+# Step 1's three forensics. None of them may end the review: this file runs
+# `set -euo pipefail` and `rules` is derived after them, so a crash here used to leave no
+# rules.txt at all. A step that fails writes `NOT RUN -- <cause>` as its artifact instead;
+# `rules` then derives its rule as not-run (the reviewer checks by hand) and the scope gate
+# refuses a card without a provenance line.
+forensic() {  # <artifact> <triage mode> <args...>
+  local out="$WORK/$1" mode="$2"; shift 2
+  if ! "$SKILLS_ROOT/review-pr/triage.py" "$mode" "$@" > "$out" 2> "$WORK/.$mode.err"; then
+    echo "NOT RUN -- triage.py $mode exited non-zero: $(tail -1 "$WORK/.$mode.err")" > "$out"
+  fi
+  [ -s "$out" ] || echo "NOT RUN -- triage.py $mode wrote nothing" > "$out"
+  cat "$out"
+}
+
+# What this review reads: the PR's whole merge-base..head diff, at the head pr_meta.json
+# recorded. The card copies provenance.txt's first line; the `scope` gate recomputes it
+# from git and passes only `Scope: full` at the fetched head. That shows the diff reviewed
+# is the PR's full diff -- not that every file of it was read.
+forensic provenance.txt provenance "$WORK/pr.diff" "$WORK/pr_meta.json" \
+  "$PROJECT_ROOT" "$BASE_SHA"
+
+# Callers on the tree that ships: main's tip with this head merged in (git >= 2.38). CI
+# ran on an older merge ref, so a caller main added since, or a signature main narrowed
+# since, is invisible to it (ATOM#4082, #3718, #3353 -> #3921). Derives B5 when it finds
+# one; without the objects or a new enough git it says NOT RUN, never CALLERS BIND.
+forensic main_callers.txt maincallers "$WORK/pr.diff" "$PROJECT_ROOT" \
+  "$BASE_SHA" "$HEAD_SHA"
+
+# Comments, docstrings and docs OUTSIDE the hunks that the diff makes false: a removed
+# name or flag, an env var's default, term, exception or limit the diff changes (ATOM#3721,
+# #3907). Step 6 check 3 reads only text the diff adds. STALE-TEXT lines derive S1;
+# MENTION lines (a changed variable named, nothing shown false) do not.
+forensic stale_text.txt staletext "$WORK/pr.diff" "$PROJECT_ROOT" "$BASE_SHA" "$HEAD_SHA"
+
+# Which rule families this diff actually triggers. Step 3 used to be a prose
+# checklist the model ticked itself; measured over 597 open aiter PRs that meant
+# reading all 44 rules every time. Derived structurally it is 12 at the median.
+# Derived LAST: callers-on-main and text-outside-diff are decided by the two artifacts
+# above, which need the head and merged trees, not the diff's lines.
+PR_TITLE=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('title') or '')" \
+           "$WORK/pr_meta.json")
+"$SKILLS_ROOT/review-pr/triage.py" rules "$WORK/pr.diff" "$PR_TITLE" "$WORK" \
+  | tee "$WORK/rules.txt"
+
+# The full text of exactly those rules, and nothing else. The rule bodies are 383 lines in
+# rules.md and the median PR needs 103 of them; shipping all of them in the skill and telling
+# the reviewer to ignore 73% is not the same as not shipping them.
+"$SKILLS_ROOT/review-pr/triage.py" expand "$WORK/rules.txt" \
+  "$SKILLS_ROOT/review-pr/rules.md" > "$WORK/rules_expanded.txt" || {
+  echo "rule bodies could not be expanded; rules.md has drifted from the deriver" >&2
+  exit 1
+}
+
+if grep -q "invariant-removed\|api-signature" "$WORK/rules.txt"; then
+  if [ -n "$HEAD_FILES" ]; then
+    "$SKILLS_ROOT/review-pr/triage.py" evidence "$WORK/pr.diff" $HEAD_FILES \
+      | tee "$WORK/evidence.txt"
+  else
+    echo "SKIPPED: no head images available; cross-file evidence not collected" \
+      | tee "$WORK/evidence.txt"
+  fi
+  HAVE_EVIDENCE=1
+fi
+
 echo
 echo "WORK=$WORK"
 # Naming a file that was not written sends the reviewer looking for it. evidence.txt is
@@ -1143,5 +1181,5 @@ echo "WORK=$WORK"
 echo "artifacts: pr.diff pr_meta.json base_head.txt rules.txt rules_expanded.txt \
 test_quality.txt twins.txt ci_coverage.txt perf_claims.txt comment_only.txt \
 guards.txt siblings.txt flydsl_bounds.txt kernel_tests.txt applies.txt symbols.txt \
-merge_target.txt validation_requirement.json \
+merge_target.txt provenance.txt main_callers.txt stale_text.txt validation_requirement.json \
 auto_validation_outcome.txt${HAVE_EVIDENCE:+ evidence.txt}"

@@ -23,7 +23,7 @@ missing or the checker could not run, nothing is anchored and the whole card sta
 summary. card.md itself is never trimmed: it is the archived record and the gates check its
 shape; the split is a presentation decision made at publish time.
 
-Rules (after run_one, given 7 green gates):
+Rules (after run_one, given all gates green):
   - Review line is 🔴 HIGH RISK  → POST too: the reviewer who triggered it must see the high-risk
     findings (still advisory, not a merge gate); a warning annotation also flags it in the checks UI
   - otherwise (✅ / ⚠️ / notes only) → POST: post card.md as a PR review
@@ -486,8 +486,10 @@ def build_review(pr, card, diff_text, flagged, sha):
     if what:
         parts.append(what)
     # Coverage sits above the findings: it says whether they are all of them. The gate
-    # reads card.md; this builds the body that is posted, so both have to carry it.
-    for pref in ("Review:", "Coverage:", "Validation"):
+    # reads card.md; this builds the body that is posted, so both have to carry it. Scope
+    # names the head and merge base the review read and its diff stat: a reader of the
+    # posted review checks it against the PR's current head.
+    for pref in ("Review:", "Coverage:", "Scope:", "Validation"):
         l = _line_starting(card, pref)
         if l:
             parts.append(l)

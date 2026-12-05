@@ -169,8 +169,15 @@ written on an ATOM PR or corrected in development.
   Name the aiter PR / commit either way.
 
 ### 3.4 Performance: no lost perf, cost is cost
-"I don't like loss any perf" (#265). Every one of these is a finding, without
-weighing whether it is "worth it":
+"I don't like loss any perf" (#265). Memory (doubled weights, buffers outside the
+KV budget, caches that grow) and D2H syncs are findings at any size. Host time on
+the step is held to one threshold (the maintainer, 2026-12-04; `rules.md` STEP6
+quotes it): a per-call host cost on a default path (eager, prefill, a decode the
+graph does not replay, the feature flag off) is a finding when its estimated
+per-step total -- per-call cost × calls per step, per-layer work × layers -- is
+about 1 µs or more; ns-level work is not raised. Unmeasured, ask for one same-node
+A/B rather than assert a cost. Past that threshold, none of these is weighed
+against whether it is "worth it":
 - D2H syncs: `.cpu()`, `.item()`, `.tolist()`, Python reads of GPU tensors in the
   step (#286, #1142 "be careful with every .item()").
 - Per-step allocation or construction: `torch.zeros` / `fill(-1)` / `np.array` /
@@ -184,7 +191,8 @@ weighing whether it is "worth it":
   per-rank copy of a large store (#2582: 10 GiB/GPU out of the KV budget), a
   buffer reserved outside the KV budget (#2464).
 - Host traffic: pass a scalar, not a per-request tensor, scheduler → runner → GPU
-  (#227); compute `time.time()` only when it is used (#169).
+  (#227); an unused `time.time()` (#169) is ns-level, raised only where the calls
+  per step reach the threshold above.
 - Many small torch ops on a hot path → one Triton kernel (#2549, #2775). Small
   kernels sit at a ~5–7 µs dispatch floor: count launches, not bytes.
 - Per-shape JIT or per-shape caches that grow in serving (#2710: a planner

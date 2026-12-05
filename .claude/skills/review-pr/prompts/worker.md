@@ -38,6 +38,7 @@ The Step 8 output rules are reproduced verbatim below, because the most-violated
 
 Review: [✅ LGTM | ⚠️ NEEDS WORK | 🔴 BLOCK]
 Coverage: [rules.txt's `coverage:` line, verbatim — above the findings, because it says whether they are all of them]
+Scope: [provenance.txt's first line, verbatim — `full -- PR #N at head <sha>, merge base <sha>: <files> files +<a> -<d>`; the `scope` gate recomputes it from git]
 Validation (deterministic): [<verdict> — target, exact runtime, skipped-stage evidence | N/A — no runtime surface changed | NOT RUN — <reason>]
   ...or, with no $WORK/validation_report.json and you ran something yourself, this line instead:
 Validation (advisory): [<what, where> — one run, this box, unverified | N/A — ... | NOT RUN — ...]
@@ -114,7 +115,8 @@ that meets the bar. Dropping a real finding to hit a number is the one trade thi
 `{{WORK}}` holds all of Step 1's output: `pr.diff`, `pr_meta.json`, `base_head.txt`, `rules.txt`,
 `rules_expanded.txt`, `applies.txt`, `merge_target.txt`, `guards.txt`, `siblings.txt`, `symbols.txt`,
 `twins.txt`, `test_quality.txt`, `kernel_tests.txt`, `ci_coverage.txt`, `perf_claims.txt`,
-`comment_only.txt`, `flydsl_bounds.txt`, `validation_requirement.json`,
+`comment_only.txt`, `flydsl_bounds.txt`, `provenance.txt`, `main_callers.txt`, `stale_text.txt`,
+`validation_requirement.json`,
 `auto_validation_outcome.txt`, and — only when a guard or an API signature actually changed —
 `evidence.txt`, plus `merge-target/` (the base-side worktree) and `head/` (the PR head file tree).
 Step 1 prints the list it actually wrote; that print is the authority, and `check_prompts.py`
