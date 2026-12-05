@@ -48,6 +48,7 @@ from atom.model_ops.linear import (
     RowParallelLinear,
     mxfp4_k_pad_align,
 )
+from atom.model_ops.minimax_m3 import tp1_prefill
 from atom.model_ops.minimax_m3.sparse_attn import (
     SPARSE_BLOCK_SIZE,
     QkvChainCodes,
@@ -58,7 +59,7 @@ from atom.model_ops.module_dispatch_ops import (
     tp_mega_next_norm_mxfp8_op,
     tp_mega_next_norm_op,
 )
-from atom.model_ops.moe import FusedMoE
+from atom.model_ops.moe import FusedMoE, Mxfp4MoEMethod
 from atom.model_ops.swiglu_oai import (
     swiglu_oai_mxfp8_fusable,
     swiglu_oai_mxfp8_supported,
@@ -392,6 +393,7 @@ class MiniMaxM3MLP(nn.Module):
         # LinearBase.__init__ fixes every down_proj attribute the gate reads.
         self.fuse_swiglu_mxfp8 = swiglu_oai_mxfp8_fusable(self.down_proj)
 
+    # `tp1_prefill.mlp_forward` mirrors this on TP1 layers: change both.
     def forward(
         self, x: torch.Tensor, x_scale: torch.Tensor | None = None
     ) -> torch.Tensor:
@@ -673,7 +675,8 @@ class MiniMaxM3MoE(nn.Module):
         )
 
     # `sp_prefill` mirrors `_forward` on the FlyDSL chain path (`_route`,
-    # `_moe_chain`: router, experts, shared expert, `combine`): change both.
+    # `_moe_chain`: router, experts, shared expert, `combine`), and
+    # `tp1_prefill.moe_ffn` on TP1 layers: change all three.
     def sp_mega_forward(
         self, hidden_states: torch.Tensor, real_rows: int
     ) -> torch.Tensor:
@@ -1063,6 +1066,7 @@ class MiniMaxM3SparseAttention(nn.Module):
         return self.o_proj(attn_output)
 
     def attend(self, positions: torch.Tensor, qkv: torch.Tensor):
+        """The attention on the packed qkv projection, before o_proj."""
         q, k, v, _, _ = qkv.split(
             [
                 self.q_size,
@@ -1124,6 +1128,12 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self.post_attention_layernorm = GemmaRMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
+        # Set by MiniMaxM3Model: this layer runs on tp1_prefill's fused ops, and a
+        # MoE layer with tp1_defer hands the next layer (routed, shared), unfolded.
+        self.tp1 = False
+        self.tp1_defer = False
+        self.tp1_ffn_name = ""
+
         # A TP MegaMoE layer before this one all-reduced its output already.
         self.input_reduced = _tp_mega_layer(config, layer_num - 1)
         # (The previous layer's TP MegaMoE block,) where that block may leave a
@@ -1132,6 +1142,93 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self.prev_tp_small_block: tuple[nn.Module] | None = None
         # Fixed at construction, so the arch probe stays out of the graph.
         self.input_ar_mxfp8, self.post_attention_ar_mxfp8 = self._fused_ar_mxfp8()
+
+    def enable_tp1(self, prefix: str) -> None:
+        """Run this layer on tp1_prefill's fused ops if its parts allow it: the
+        sparse attention, native MXFP8 1x32 linears and, in a MoE layer, MXFP4
+        routed experts (top-4) with an unfused MXFP8 shared expert scaled by 2.
+        Registers the FFN for the op that runs it."""
+        attn = self.self_attn
+        if not isinstance(attn, MiniMaxM3SparseAttention):
+            return
+        if self.is_moe_layer:
+            ffn = self.block_sparse_moe
+            if (
+                ffn.fuse_shared_experts
+                or ffn.shared_experts is None
+                or ffn.routed_scaling_factor != 2.0
+                or ffn.experts.top_k != 4
+                or not isinstance(ffn.experts.quant_method, Mxfp4MoEMethod)
+            ):
+                return
+            mlp = ffn.shared_experts
+        else:
+            ffn = mlp = self.mlp
+        linears = (attn.qkv_proj, attn.o_proj, mlp.gate_up_proj, mlp.down_proj)
+        if not all(tp1_prefill.linear_supported(linear) for linear in linears):
+            return
+        from atom.config import get_current_atom_config
+
+        context = get_current_atom_config().compilation_config.static_forward_context
+        self.tp1_ffn_name = f"{prefix}.tp1_ffn"
+        if self.tp1_ffn_name in context:
+            raise ValueError(f"Duplicate layer: {self.tp1_ffn_name}")
+        context[self.tp1_ffn_name] = ffn
+        self.tp1 = True
+
+    def _forward_tp1(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        residual: torch.Tensor | None,
+        capture_aux: bool,
+    ) -> tuple:
+        """`forward` on tp1_prefill's fused ops, same bits. ``hidden_states`` may
+        be the previous MoE layer's (routed, shared) pair; this layer returns its
+        own pair when ``tp1_defer``."""
+        attn = self.self_attn
+        qkv_proj, o_proj = attn.qkv_proj, attn.o_proj
+        norm = self.input_layernorm
+        if residual is None:
+            residual = hidden_states
+            qkv = tp1_prefill.linear_bf16(
+                norm(hidden_states), qkv_proj.weight, qkv_proj.weight_scale
+            )
+        else:
+            routed, shared = (
+                hidden_states
+                if isinstance(hidden_states, tuple)
+                else (hidden_states, None)
+            )
+            residual, xq, xs = tp1_prefill.norm_mxfp8(
+                routed, shared, residual, norm.weight, norm.variance_epsilon
+            )
+            qkv = tp1_prefill.linear_q(xq, xs, qkv_proj.weight, qkv_proj.weight_scale)
+        aux_hidden_state = residual.clone() if capture_aux else None
+        attn_out = tp1_prefill.linear_bf16(
+            attn.attend(positions, qkv).view(-1, attn.q_size),
+            o_proj.weight,
+            o_proj.weight_scale,
+        )
+        norm = self.post_attention_layernorm
+        if self.is_moe_layer:
+            moe = self.block_sparse_moe
+            normed, residual, q8, s8 = tp1_prefill.norm_moe_input(
+                attn_out, residual, norm.weight, norm.variance_epsilon
+            )
+            out = tp1_prefill.moe_ffn(
+                normed, q8, s8, moe.gate(normed), self.tp1_ffn_name
+            )
+            if not self.tp1_defer:
+                out = tp1_prefill.materialize(*out)
+        else:
+            residual, q8, s8 = tp1_prefill.norm_mxfp8(
+                attn_out, None, residual, norm.weight, norm.variance_epsilon
+            )
+            out = tp1_prefill.mlp(q8, s8, self.tp1_ffn_name)
+        if aux_hidden_state is not None:
+            return out, residual, aux_hidden_state
+        return out, residual
 
     def _fused_ar_mxfp8(self) -> tuple[bool, bool]:
         """Whether the input and the post-attention AR + RMSNorm emit MXFP8 for
@@ -1144,7 +1241,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         )
 
     # `sp_prefill.forward` mirrors this layer's norms, attention and FFN on SP
-    # steps (its tests compare against a hand-written TP loop): change both.
+    # steps (its tests compare against a hand-written TP loop), and
+    # `_forward_tp1` on TP1 layers (`tp1_prefill`): change all three.
     def forward(
         self,
         positions: torch.Tensor,
@@ -1155,6 +1253,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         tuple[torch.Tensor, torch.Tensor]
         | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
     ):
+        if self.tp1:
+            return self._forward_tp1(positions, hidden_states, residual, capture_aux)
         hidden_states_scale = None
         input_ar_quant = _fused_ar_rms_quant(
             self.self_attn.qkv_proj, self.input_ar_mxfp8
@@ -1244,6 +1344,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         if isinstance(output, sp_prefill.GatheredLayerOutput):
             return output[0]
         hidden_states, residual = output[0], output[1]
+        if isinstance(hidden_states, tuple):  # a tp1_prefill MoE layer's pair
+            hidden_states = tp1_prefill.materialize(*hidden_states)
         reduced = self.is_moe_layer and self.block_sparse_moe.tp_mega
         if get_tensor_model_parallel_world_size() > 1 and not reduced:
             hidden_states = tensor_model_parallel_all_reduce(hidden_states)
@@ -1296,6 +1398,8 @@ class MiniMaxM3Model(nn.Module):
             self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = PPMissingLayer()
+        if tp1_prefill.model_enabled(atom_config, config.hidden_size):
+            self._enable_tp1(f"{prefix}.layers")
 
         # aiter's chain row predicate, bound by `post_load` when a layer enabled the
         # QKV chain; None: no step asks the chain anything (`runs_eager`)
@@ -1309,6 +1413,16 @@ class MiniMaxM3Model(nn.Module):
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"], config.hidden_size
         )
+
+    def _enable_tp1(self, prefix: str) -> None:
+        """tp1_prefill's fused ops on this stage's layers that allow them. A MoE
+        layer leaves its fold to the next layer when that one runs them too; the
+        stage's last layer always hands on h."""
+        for idx in range(self.start_layer, self.end_layer):
+            self.layers[idx].enable_tp1(f"{prefix}.{idx}")
+        for idx in range(self.start_layer, self.end_layer - 1):
+            layer, nxt = self.layers[idx], self.layers[idx + 1]
+            layer.tp1_defer = layer.tp1 and layer.is_moe_layer and nxt.tp1
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)

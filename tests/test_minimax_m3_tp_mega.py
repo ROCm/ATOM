@@ -244,6 +244,7 @@ def test_the_final_norm_after_a_tp_mega_last_layer_does_not_reduce(
     config = _config([True, last_moe])
     atom_config = SimpleNamespace(
         hf_config=config,
+        tensor_parallel_size=TP,  # read by the TP1 prefill switch
         kv_cache_dtype="fp8",
         index_cache_dtype="fp8",
         quant_config=None,
