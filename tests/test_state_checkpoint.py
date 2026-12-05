@@ -5342,6 +5342,9 @@ class _OffloadConnector:
     def cancel_pending_load(self, seq):
         pass
 
+    def pd_receive_block_offset(self, seq, num_blocks, num_cached_blocks):
+        return None  # an offload tier receives no P/D KV
+
 
 def _state_only_park(stale):
     """A request admitted onto a state-only tier load at rung r, carrying the

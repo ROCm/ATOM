@@ -51,7 +51,7 @@ from atom.models.deepseek_v4_dspark import (
     DSparkMarkovHead,
     _DSparkInner,
 )
-from atom.models.dspark_draft import DSparkDraftModel, VocabShard
+from atom.models.dspark_draft import DSparkDraftModel, VocabShard, concat_row_shards
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.spec_decode.drafter import AuxCaptureSpec
 from atom.utils import envs
@@ -463,24 +463,22 @@ class DeepseekV41DSpark(DSparkDraftModel):
         forward = get_forward_context()
         if forward.context.is_dummy_run:
             return
+        # A window is addressed by the step the taps' layers ran, its
+        # positions included: the caller's positions and slots go unused.
+        del positions, slot_mapping
         metadata = forward.attn_metadata
-        cache, step = metadata.cache, metadata.step
-        plan = step.replay
-        if plan is not None:
-            # A replayed forward ran the decoder, whose rows these come from,
-            # on its tail alone: the draft's window takes the same rows.
-            if not plan.tail.requests:
-                return
-            rows, step = plan.tail_rows, plan.tail
-            taps, positions = [tap[rows] for tap in taps], positions[rows]
-        # The forward's own width, padding included, because that is what the
-        # target just ran and what these buffers therefore hold. A padding row
-        # belongs to a zero-length request in `cu_seqlens_q`, so it is
-        # projected and then written nowhere. The rows are cut here, as views,
-        # and `project_context` takes every row it is given.
-        tokens = step.running_tokens
-        taps = [tap[:tokens] for tap in taps]
-        positions = positions[:tokens][None]
+        cache, step = metadata.cache, metadata.step.decoder_step
+        # Its requests' rows, each request's last window among them: past
+        # them every row is padding, which no window write takes. Cut here,
+        # as views; `project_context` takes every row it is given.
+        rows = step.scheduled_tokens
+        if not rows:
+            return
+        short = [tuple(tap.shape) for tap in taps if tap.shape[0] < rows]
+        if short:
+            raise ValueError(f"DSpark taps {short} hold fewer than {rows} rows")
+        taps = [tap[:rows] for tap in taps]
+        positions = step.positions[:rows][None]
         layers = self.context_layers
         fused = self._context_kv_fusion()
         if fused is None:
@@ -588,40 +586,9 @@ class DeepseekV41DSpark(DSparkDraftModel):
         if any(getattr(a, "wkv_shard", None) is None for a in layers):
             self._context_kv_fused = None
             return None
-        shards = [a.wkv_shard for a in layers]
-        # One GEMM needs one layout. A (16, 16)-preshuffled weight permutes
-        # only within 16-row groups, so stages that share it concatenate into
-        # one in that layout.
-        layouts = {
-            (
-                s.native_a8_group_rows,
-                s.input_size,
-                s.output_size,
-                getattr(s.weight, "is_shuffled", False),
-            )
-            for s in shards
-        }
-        (group_rows, _, width, preshuffled), *others = layouts
-        # BF16 shards have no FP8 weights to fuse: per-stage path.
-        bf16 = any(s.runs_bf16 for s in shards)
-        if (
-            others
-            or group_rows is None
-            or bf16
-            or any(s.bias is not None for s in shards)
-        ):
-            fused = None
-        else:
-            weight = torch.cat([s.weight for s in shards])
-            # the concatenation is a new tensor in the stages' layout: it
-            # carries their layout flag, as every loaded weight does
-            weight.is_shuffled = preshuffled
-            fused = (
-                weight,
-                torch.cat([s.weight_scale for s in shards]),
-                group_rows,
-                width,
-            )
+        # One GEMM needs one layout (`concat_row_shards`); BF16 shards have no
+        # FP8 weights to fuse: per-stage path.
+        fused = concat_row_shards([a.wkv_shard for a in layers])
         self._context_kv_fused = fused
         return fused
 

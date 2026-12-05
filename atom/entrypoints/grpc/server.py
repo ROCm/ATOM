@@ -32,6 +32,7 @@ from atom.entrypoints.openai.api_compatibility import api_compatibility_for
 from atom.entrypoints.openai.frontend_workers import worker_seq_ids
 from atom.entrypoints.openai.protocol import (
     CompletionRequest,
+    ServerAborted,
     resolve_prompt_token_ids,
 )
 from atom.entrypoints.openai.reasoning import _REASONING_OPEN_MARKERS
@@ -236,6 +237,9 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
                 "kv_transfer_output_meta_info": chunk.get("kv_transfer_params"),
             }
             await self._write(context, request, _complete(output))
+        except ServerAborted:
+            finished = True  # the engine ended it: nothing to abort there
+            raise
         finally:
             api.cleanup_stream(seq_id, aborted=not finished)
             api.cleanup_request(request_id)

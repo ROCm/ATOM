@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Qwen MTP history recovery must equal execution of accepted tokens only."""
 
 import sys
@@ -7,8 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("triton")
+require_gpu_stack("triton")
 pytest.importorskip("aiter.ops.enum", exc_type=ImportError)
 
 from atom.model_ops.attentions import qwen4_exp_attn
@@ -310,6 +312,7 @@ def test_decode_mrope_storage_matches_padded_graph_stride(monkeypatch, k):
             np.concatenate([np.arange(end - width, end) for end in ends]), (3, 1)
         )
         batch = SimpleNamespace(
+            is_dummy_run=False,
             total_tokens_num_decode=tokens,
             total_seqs_num_decode=scheduled,
             num_scheduled_tokens=np.full(scheduled, width, dtype=np.int32),
@@ -439,7 +442,7 @@ def test_qwen_replay_uses_shared_record_dtype_and_preserves_state_dtype(monkeypa
 
     config = SimpleNamespace(
         torch_dtype=torch.bfloat16,
-        hf_config=SimpleNamespace(mamba_ssm_dtype="float32"),
+        hf_config=SimpleNamespace(mamba_ssm_dtype="float32", ple_layer_ids=[]),
     )
     qwen = object.__new__(Qwen4ExpMetadataBuilder)
     qwen.model_runner = SimpleNamespace(config=config)

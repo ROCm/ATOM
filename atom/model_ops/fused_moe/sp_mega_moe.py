@@ -16,6 +16,7 @@ import math
 import torch
 
 from atom.distributed.group_agreement import group_max
+from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
@@ -261,6 +262,20 @@ def _refuse(reason):
     return RuntimeError(f"--moe-backend mega with Ulysses SP: {reason}")
 
 
+def _warn_mega_quant_ignored():
+    """SP MegaMoE never reads ``ATOM_MEGA_MOE_QUANT``: only the non-SP MegaMoE
+    method builds its instances from it. Warn rather than refuse, so an SP
+    deployment that already sets it keeps starting."""
+    quant = envs.ATOM_MEGA_MOE_QUANT
+    if quant != "auto":
+        logger.warning(
+            "ATOM_MEGA_MOE_QUANT=%s is ignored under Ulysses SP (-sp > 1): "
+            "SP MegaMoE chooses its own activation format; the variable "
+            "applies to the non-SP --moe-backend mega path only.",
+            quant,
+        )
+
+
 def initialize_sp_mega_moe(model, config):
     """After weight processing, before warmup/capture.
 
@@ -271,6 +286,7 @@ def initialize_sp_mega_moe(model, config):
 
     if config.moe_backend != "mega" or config.sequence_parallel_size < 2:
         return
+    _warn_mega_quant_ignored()
     layers = _model_layers(model)
     if not layers:
         raise _refuse("the model has no MoE layers")

@@ -250,16 +250,10 @@ async fn fetch_grpc_metadata(
             let labels = do_fetch(&grpc_url, runtime).await?;
             Ok((labels, runtime.to_string()))
         }
-        None => {
-            // Try SGLang first, then vLLM as fallback
-            if let Ok(labels) = do_fetch(&grpc_url, "sglang").await {
-                return Ok((labels, "sglang".to_string()));
-            }
-            let labels = do_fetch(&grpc_url, "vllm")
-                .await
-                .map_err(|e| format!("gRPC metadata failed (tried SGLang and vLLM): {}", e))?;
-            Ok((labels, "vllm".to_string()))
-        }
+        None => GrpcClient::probe_runtimes(|r| do_fetch(&grpc_url, r))
+            .await
+            .map(|(labels, runtime)| (labels, runtime.to_string()))
+            .map_err(|e| format!("gRPC metadata failed ({e})")),
     }
 }
 
@@ -368,7 +362,10 @@ impl StepExecutor<LocalWorkerWorkflowData> for DiscoverMetadataStep {
                 Ok((labels, None))
             }
             ConnectionMode::Grpc { .. } => {
-                let runtime_type = config.runtime.as_deref();
+                let runtime_type = config
+                    .runtime
+                    .as_deref()
+                    .or(context.data.detected_runtime_type.as_deref());
                 fetch_grpc_metadata(&config.url, runtime_type)
                     .await
                     .map(|(labels, runtime)| (labels, Some(runtime)))

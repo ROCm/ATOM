@@ -1468,6 +1468,13 @@ class ExpertLoadMonitor:
             return
         self._cur_pass_count.zero_()
 
+    def reset(self) -> None:
+        """Forget the load seen so far (in place: graphs hold the addresses)."""
+        self._slot = self._filled = 0
+        if self._cur_pass_count is not None:
+            self._cur_pass_count.zero_()
+            self._expert_load_window.zero_()
+
     def pass_count_buffer(
         self, layer_id: int, num_physical: int
     ) -> torch.Tensor | None:
@@ -1704,6 +1711,7 @@ class EPLBManager:
         self._reusable_temp_buffers: list[torch.Tensor] | None = None
         self._expert_map_tails: dict[int, torch.Tensor] = {}
         self._commit_listeners: list[Callable[[int], None]] = []
+        self._move_listeners: list[tuple[Callable, Callable]] = []
         self._ep_group: Any | None = None
         # Dedicated process group for EPLB weight-migration P2P, isolated from the
         # EP group that the forward pass (MoE all-to-all etc.) runs on. NCCL/RCCL
@@ -1729,6 +1737,11 @@ class EPLBManager:
         # (each routes its own rows) and a DP group's TP peers, which hold the
         # same rows, agree. Resolved in bind_runtime_owner.
         self.replica_spread: tuple[int, int] = (1, 0)
+        # What the placement a checkpoint load leaves is made of
+        # (`_initial_metadata`).
+        self._initial_placement: dict = {}
+        # Where the experts of some layers already are (`set_start_placement`).
+        self._start_placement: dict = {}
 
     def bind_runtime_owner(self, owner: Any) -> None:
         """Scan the owner's model for EP MoE layers and build runtime metadata.
@@ -1790,14 +1803,15 @@ class EPLBManager:
                 )
         device = first_layer.w13_weight.device
         # Rows of leading dense layers stay zero-load and are never migrated.
-        self.live_metadata = ExpertLocationMetadata.from_trivial(
-            num_layers=max(layers) + 1,
-            num_logical_experts=num_logical,
-            num_physical_experts=num_physical,
-            ep_size=ep_size,
-            ep_rank=ep_rank,
-            device=device,
-        )
+        self._initial_placement = {
+            "num_layers": max(layers) + 1,
+            "num_logical_experts": num_logical,
+            "num_physical_experts": num_physical,
+            "ep_size": ep_size,
+            "ep_rank": ep_rank,
+            "device": device,
+        }
+        self.live_metadata = self._initial_metadata()
         self._moe_layers = layers
         self._expert_weights_of_layer = {
             layer_id: self._collect_expert_weight_tensors(layer)
@@ -1876,13 +1890,81 @@ class EPLBManager:
         self.monitor.initialize_for_metadata(self.live_metadata)
         # Initialize redundant physical slots the checkpoint loader left empty.
         # At init the weights are loaded, the EP group is up, and no forward has
-        # run yet -- an idle window for the one-time trivial copy.
+        # run yet -- an idle window for the trivial copy.
         # PyTorch requires all ranks to participate when batch_isend_irecv is
         # the first collective on an NCCL process group. Initialize the dedicated
         # migration group with an all-rank barrier because fill_redundant issues
         # asymmetric P2P operations involving only a subset of EP ranks.
         torch.distributed.barrier(group=self._migration_group)
-        self.fill_redundant()
+        # The layers whose experts are elsewhere already are taken as they are.
+        kept = self._adopt(self._start_placement) if self._start_placement else set()
+        self.fill_redundant([i for i in sorted(layers) if i not in kept])
+
+    def _adopt(self, placement: dict) -> set:
+        """Start from where the experts of these layers already are
+        ({layer id: physical -> logical}, the same on every rank). Returns the
+        layers. At init, before a commit listener exists."""
+        m = self.live_metadata
+        kept = set(placement) & set(self._moe_layers)
+        if not kept:
+            return kept
+        p2l = m.physical_to_logical_map.clone()
+        for layer_id in kept:
+            p2l[layer_id] = torch.tensor(placement[layer_id], dtype=p2l.dtype)
+        rows = [_rebuild_placement_from_p2l(row, m.num_logical_experts) for row in p2l]
+        phyrank, logcnt = (torch.stack(x) for x in list(zip(*rows))[1:])
+        if int(logcnt.min()) < 1:
+            raise RuntimeError(
+                "EPLB cannot start from the expert placement it was given: an "
+                "expert has no slot there"
+            )
+        there = ExpertLocationMetadata.from_rebalance_result(
+            physical_to_logical_map=p2l,
+            logical_to_physical_map=_build_logical_to_physical_map(
+                p2l, phyrank, logcnt
+            ),
+            logical_replica_count=logcnt,
+            ep_size=m.ep_size,
+            ep_rank=m.ep_rank,
+            max_num_replicas=m.max_num_replicas,
+        )
+        m.update(there, sorted(kept))
+        logger.info("EPLB starts from the placement given: %d layers", len(kept))
+        return kept
+
+    def _move(self, layer_ids: list[int], old_meta, new_meta, initial=False) -> None:
+        """Migrate and commit these layers' experts, a layer at a time, its
+        commit listeners after each; the move listeners before the first and
+        after the last (``initial``: see `add_move_listener`)."""
+        heard = self._move_listeners
+        if heard:
+            layers = {i: self._moe_layers[i] for i in layer_ids}
+            for before, _ in heard:
+                before(layers)
+        for layer_id in layer_ids:
+            migrate_and_commit_chunk(
+                layer_ids=[layer_id],
+                old_meta=old_meta,
+                new_meta=new_meta,
+                expert_weights_of_layer=self._expert_weights_of_layer,
+                temp_buffers=self._reusable_temp_buffers,
+                ep_group=self._migration_group,
+                nnodes=self._nnodes,
+                rank=self._ep_rank,
+                live_meta=self.live_metadata,
+                p2p_batch_chunk_size=self._p2p_batch_chunk_size,
+                cuda_stream=None,
+            )
+            self._committed(layer_id)
+        if heard:
+            p2l = self.live_metadata.physical_to_logical_map
+            rows = {i: p2l[i].tolist() for i in layer_ids}
+            for _, after in heard:
+                after(layers, rows, initial)
+
+    def _committed(self, layer_id: int) -> None:
+        for listener in self._commit_listeners:
+            listener(layer_id)
 
     def _collect_expert_weight_tensors(self, layer: Any) -> list[torch.Tensor]:
         assert self.live_metadata is not None
@@ -2048,13 +2130,17 @@ class EPLBManager:
             max_num_replicas=1,
         )
 
-    def fill_redundant(self) -> None:
-        """One-time init copy of each logical expert into its redundant physical
-        replica slots.
+    def fill_redundant(self, layer_ids: list[int] | None = None) -> None:
+        """Copy each logical expert into its redundant physical replica slots,
+        at init and again once a load has rewritten the experts (``layer_ids``:
+        of those layers, which are at the trivial placement; None: of every
+        one).
 
         The checkpoint loader only fills base slots (physical id < num_logical);
         the redundant slots declared by `from_trivial` are uninitialized after
-        load, so dispatch to them before the first rebalance would read garbage.
+        a load from disk, and hold the earlier placement's experts after one
+        written in place, so dispatch to them before the first rebalance would
+        read garbage.
         This makes the loaded weights match the trivial placement by reusing the
         migrate+commit path (old = base-only, new = live) -- a plain P2P copy from
         the base holders. No-op when there are no redundant experts.
@@ -2065,20 +2151,11 @@ class EPLBManager:
         m = self.live_metadata
         if m.num_physical_experts <= m.num_logical_experts:
             return  # no redundant slots to fill
-        layer_ids = sorted(self._moe_layers)
-        migrate_and_commit_chunk(
-            layer_ids=layer_ids,
-            old_meta=self._base_only_metadata(),
-            new_meta=m,
-            expert_weights_of_layer=self._expert_weights_of_layer,
-            temp_buffers=self._reusable_temp_buffers,
-            ep_group=self._migration_group,
-            nnodes=self._nnodes,
-            rank=self._ep_rank,
-            live_meta=m,
-            p2p_batch_chunk_size=self._p2p_batch_chunk_size,
-            cuda_stream=None,
-        )
+        if layer_ids is None:
+            layer_ids = sorted(self._moe_layers)
+        if not layer_ids:
+            return
+        self._move(layer_ids, self._base_only_metadata(), m, initial=True)
         # fill_redundant's migration is highly asymmetric: only base-holder ranks
         # send and only redundant-holder ranks receive (trivial placement clusters
         # redundant slots on the last ranks), so ranks with no migration work return
@@ -2093,6 +2170,52 @@ class EPLBManager:
             m.num_physical_experts - m.num_logical_experts,
             len(layer_ids),
         )
+
+    def _initial_metadata(self) -> ExpertLocationMetadata:
+        """The placement a checkpoint load leaves the experts in."""
+        return ExpertLocationMetadata.from_trivial(**self._initial_placement)
+
+    def _start_again(self) -> None:
+        """Forget the load seen so far and a rebalance under way."""
+        self.monitor.reset()
+        self._gen = self._entrypoint()
+        self._rebalance_count, self._rebalancing_stopped = 0, False
+
+    def reset_placement(self) -> None:
+        """The expert weights are where a checkpoint load leaves them again
+        (one was written into them in place): back to the initial
+        placement, without the load seen so far or a migration under way.
+        Collective on the EP group, as `fill_redundant` is."""
+        m = self.live_metadata
+        assert m is not None
+        m.update(self._initial_metadata(), list(range(m.num_layers)))
+        # A commit as any other (add_commit_listener): nothing is moved here.
+        for layer_id in sorted(self._moe_layers):
+            self._committed(layer_id)
+        self._start_again()
+        self.fill_redundant()
+        logger.info("EPLB placement reset to the initial one: the weights were loaded")
+
+    def restore_placement(self) -> list[str]:
+        """Undo what EPLB did to the expert weights since their load: every
+        expert moves back where the initial placement has it, by the migration
+        a rebalance uses (collective on the EP group; no forward runs). The
+        chunks a rebalance under way had left are dropped. Returns what was
+        undone."""
+        m = self.live_metadata
+        assert m is not None
+        initial = self._initial_metadata()
+        was, now = m.physical_to_logical_map, initial.physical_to_logical_map
+        moved = [i for i in sorted(self._moe_layers) if not torch.equal(was[i], now[i])]
+        if moved:
+            self._move(moved, m, initial)
+            # As after fill_redundant: no rank goes on while one still copies.
+            torch.distributed.barrier(group=self._migration_group)
+        self._start_again()
+        logger.info("EPLB moved the experts of %d layers back", len(moved))
+        if not moved:
+            return []
+        return [f"EPLB: the experts of {len(moved)} layers are back where loaded"]
 
     @property
     def rebalance_count(self) -> int:
@@ -2143,6 +2266,25 @@ class EPLBManager:
         stream the migration ran on, before any later forward reads it."""
         self._commit_listeners.append(listener)
 
+    def add_move_listener(
+        self,
+        before: Callable[[dict], None],
+        after: Callable[[dict, dict, bool], None],
+    ) -> None:
+        """``before(layers)`` ahead of the first byte a migration moves
+        (``layers``: {layer id: its module}), ``after(layers, rows, initial)``
+        once its last layer committed, its copies queued on the current
+        stream: ``rows`` is {layer id: physical -> logical}, ``initial``
+        whether they are where a load leaves them, replicas filled. Added
+        before the runtime is initialized, it hears the first fill too."""
+        self._move_listeners.append((before, after))
+
+    def set_start_placement(self, placement: dict) -> None:
+        """Where the experts of some layers already are ({layer id: physical
+        -> logical}, the same on every rank), not where a load leaves them:
+        said before the runtime is initialized, which takes them as they are."""
+        self._start_placement = placement
+
     def trigger_offline_rebalance(self, reason: str = "manual") -> None:
         if not self.enabled:
             return
@@ -2158,8 +2300,9 @@ class EPLBManager:
         # vllm-style warm start: the first LIVE rebalance fires after a quarter
         # of the interval (equivalent to vllm initializing its rearrangement
         # step counter to 3/4 of the interval), so balancing on real traffic
-        # kicks in early. Initial placement stays trivial (round-robin) until
-        # this first real-load rebalance
+        # kicks in early. The placement stays the one it started from (trivial
+        # round-robin, or the one `set_start_placement` gave) until this first
+        # real-load rebalance
         first_window = max(1, self.rebalance_interval // 4)
         for _ in range(first_window):
             yield
@@ -2223,7 +2366,8 @@ class EPLBManager:
         with the just-submitted (but not yet GPU-complete) forward pass on the
         default stream, overwriting expert weights mid-read → HSA hardware
         exception. Same-stream ordering makes migration naturally queue after
-        the last forward pass's kernels, no synchronize needed.
+        the last forward pass's kernels, no synchronize needed. A move listener
+        that needs a chunk written waits for the device itself.
         """
         self._rebalance_count += 1
         yield from self._execute_runtime_rebalance()
@@ -2291,27 +2435,11 @@ class EPLBManager:
             chunk = layer_ids[start : start + chunk_size]
             yield
             _tc = _time.perf_counter()
-            for layer_id in chunk:
-                # Reuse the pre-allocated single-layer temp buffers (allocated once
-                # at init) across every layer/rebalance — no serving-time alloc, no
-                # OOM spike. Each layer's migrate+commit finishes before the next
-                # reuses them. Same approach as vllm's shared weights_buffer.
-                temp_buffers = self._reusable_temp_buffers
-                migrate_and_commit_chunk(
-                    layer_ids=[layer_id],
-                    old_meta=self.live_metadata,
-                    new_meta=new_meta,
-                    expert_weights_of_layer=self._expert_weights_of_layer,
-                    temp_buffers=temp_buffers,
-                    ep_group=self._migration_group,
-                    nnodes=self._nnodes,
-                    rank=self._ep_rank,
-                    live_meta=self.live_metadata,
-                    p2p_batch_chunk_size=self._p2p_batch_chunk_size,
-                    cuda_stream=None,
-                )
-                for listener in self._commit_listeners:
-                    listener(layer_id)
+            # Reuses the pre-allocated single-layer temp buffers (allocated once
+            # at init) across every layer/rebalance — no serving-time alloc, no
+            # OOM spike. Each layer's migrate+commit finishes before the next
+            # reuses them. Same approach as vllm's shared weights_buffer.
+            self._move(chunk, self.live_metadata, new_meta)
             _chunk_ms = (_time.perf_counter() - _tc) * 1000.0
             logger.info(
                 "EPLB rebalance #%d ep_rank=%d chunk %d/%d layers=%s migrate=%.1fms",
@@ -2483,6 +2611,24 @@ def _get_configured_eplb_manager() -> EPLBManager | None:
     )
 
 
+def add_eplb_move_listener(
+    before: Callable[[dict], None], after: Callable[[dict, dict, bool], None]
+) -> None:
+    """``EPLBManager.add_move_listener`` on this process's manager, if EPLB
+    runs: before `initialize_eplb_runtime`, to hear its first fill."""
+    manager = _get_configured_eplb_manager()
+    if manager is not None:
+        manager.add_move_listener(before, after)
+
+
+def set_eplb_start_placement(placement: dict) -> None:
+    """``EPLBManager.set_start_placement`` on this process's manager, if EPLB
+    runs: before `initialize_eplb_runtime`."""
+    manager = _get_configured_eplb_manager()
+    if manager is not None:
+        manager.set_start_placement(placement)
+
+
 def initialize_eplb_runtime(owner: Any) -> EPLBManager | None:
     """Initialize manager-owned EPLB runtime state before warmup/capture.
 
@@ -2495,6 +2641,19 @@ def initialize_eplb_runtime(owner: Any) -> EPLBManager | None:
         return None
     manager.bind_runtime_owner(owner)
     return manager
+
+
+def reset_eplb_placement() -> None:
+    """`EPLBManager.reset_placement` of this process's manager, if EPLB runs."""
+    if _MANAGER is not None and _MANAGER.enabled:
+        _MANAGER.reset_placement()
+
+
+def restore_eplb_placement() -> list[str]:
+    """`EPLBManager.restore_placement` of this process's manager ([]: no EPLB)."""
+    if _MANAGER is not None and _MANAGER.enabled:
+        return _MANAGER.restore_placement()
+    return []
 
 
 def trigger_eplb_profile_rearrange() -> None:
