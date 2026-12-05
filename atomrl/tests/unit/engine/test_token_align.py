@@ -30,6 +30,7 @@ def _engine(
 ):
     """A bare engine carrying only what ``_token_align`` reads."""
     e = object.__new__(MegatronNativeEngine)
+    e._vocab_size = None  # set by initialize()
     e._tp, e._sp, e._cp = tp, sp, cp
     e._dsv4_align = dsv4_align
     e._spec = SimpleNamespace(sequence_alignment=(object() if has_spec_align else None))

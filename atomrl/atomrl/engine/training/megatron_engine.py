@@ -49,6 +49,8 @@ from atomrl.engine.training.bridges.gpt import (
 )
 from atomrl.engine.training.megatron_base_engine import (
     _response_mask_is_token_indexed,
+    check_main_params_match_model,
+    force_gloo_dp_zero_gather,
     moe_dispatcher_kwargs,
 )
 
@@ -3234,6 +3236,7 @@ class MegatronEngine(BaseEngine):
         """
         import megatron.core.dist_checkpointing as dc
 
+        force_gloo_dp_zero_gather(self.optimizer)
         state = self._dist_sharded_state_dict(is_loading=False)
         state["global_step"] = int(global_step)
         if self.lr_scheduler is not None:
@@ -3338,9 +3341,14 @@ class MegatronEngine(BaseEngine):
                 rank,
                 local_path,
             )
+        step = int(loaded.get("global_step", 0))
+        del loaded  # the loaded state is a full CPU copy of the checkpoint
+        check_main_params_match_model(
+            self.optimizer, rank, f"after loading {local_path}"
+        )
         if dist.is_initialized():
             dist.barrier()
-        return int(loaded.get("global_step", 0))
+        return step
 
 
 @EngineRegistry.register(model_type="language_model", backend="megatron")
