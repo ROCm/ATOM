@@ -13,18 +13,17 @@ from conftest import require_gpu_stack
 require_gpu_stack("aiter", reason="needs the AITER GPU kernel library")
 
 from atom.model_engine import model_runner as mr
-from atom.model_ops.fused_moe import mori_v2_prepare_finalize as mv2
+from atom.model_ops.fused_moe import mega_cco
 
 
 def test_a_failed_megamoe_close_still_releases_everything(monkeypatch):
     calls = []
 
-    def close_mega_transports():
-        calls.append("close_mega_transports")
+    def close_mega_operators():
+        calls.append("close_mega_operators")
         raise RuntimeError("close failed")
 
-    monkeypatch.setenv("ATOM_MORI_V2", "1")
-    monkeypatch.setattr(mv2, "close_mega_transports", close_mega_transports)
+    monkeypatch.setattr(mega_cco, "close_mega_operators", close_mega_operators)
     monkeypatch.setattr(mr, "get_kvconnector", lambda: None)
     monkeypatch.setattr(mr, "destroy_dist_env", lambda: calls.append("destroy"))
     monkeypatch.setattr(mr.torch.cuda, "empty_cache", lambda: calls.append("empty"))
@@ -40,6 +39,6 @@ def test_a_failed_megamoe_close_still_releases_everything(monkeypatch):
 
     with pytest.raises(RuntimeError, match="close failed"):
         mr.ModelRunner.exit(runner)
-    assert calls == ["sp_close", "close_mega_transports", "destroy", "empty"]
+    assert calls == ["sp_close", "close_mega_operators", "destroy", "empty"]
     assert runner.req_graph is None
     assert not hasattr(runner, "kv_cache") and not hasattr(runner, "model")

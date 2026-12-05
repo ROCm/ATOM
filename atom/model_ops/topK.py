@@ -7,7 +7,7 @@ import torch
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
-from atom.config import get_current_atom_config
+from atom.config import get_current_atom_config, is_internode_mega
 from atom.model_ops.fused_moe.expert_layout import SharedExpertMode
 from atom.model_ops.fused_moe.gathered_shared_ids import copy_shared_expert_ids_
 from atom.model_ops.triton_topk_softmax import triton_topk_softmax
@@ -34,6 +34,10 @@ def is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
     # Shared-expert fusion is incompatible with the flattened DP x TP MoE-EP
     # layout (set by the vLLM plugin under DP+EP); disable it there.
     if dp_size > 1 and config.moe_ep_flatten_tp_across_dp:
+        return False
+    # The internode kernel owns contiguous routed experts; shared experts
+    # retain their independent MLP and quantization.
+    if dp_size > 1 and is_internode_mega(config):
         return False
     # Only the selected MoRI transport needs this switch. EP runs on it
     # whenever it exchanges tokens across DP ranks, with or without DP
