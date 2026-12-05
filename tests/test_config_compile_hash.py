@@ -103,3 +103,43 @@ def test_hash_ignores_settings_that_stay_out_of_the_graph():
 
 def test_hash_changes_with_mixed_prefill_decode():
     assert _hash(enable_mixed_prefill_decode=True) != _hash()
+
+
+def test_hash_changes_with_the_m3_mxfp8_hand_offs(monkeypatch):
+    # The attention's o_proj input (TP4 where aiter's decode attention writes
+    # it) and the AR + norm's QKV input (aiter's pull MXFP8 kernels, off under
+    # TBO) change the traced graph.
+    from atom import config
+
+    monkeypatch.setattr(config, "_m3_pull_mxfp8", lambda: False)
+    monkeypatch.setattr(config, "_m3_attn_qout_kernel", lambda: False)
+    base = _hash()
+    tp8 = _hash(tensor_parallel_size=8)
+    monkeypatch.setattr(config, "_m3_attn_qout_kernel", lambda: True)
+    qout = _hash()
+    assert _hash(tensor_parallel_size=8) == tp8  # TP8: never taken
+    # the capability, not the flag: an aiter that gains (or loses) the pull
+    # MXFP8 kernels under the same AITER_FLY_AR_PULL_MXFP8 changes the key
+    monkeypatch.setattr(config, "_m3_pull_mxfp8", lambda: True)
+    pull = _hash()
+    assert len({base, qout, pull, _hash(enable_tbo=True)}) == 4
+
+
+def test_m3_attn_qout_factor_is_off_under_tr_hybrid(monkeypatch):
+    # TR_HYBRID token graphs keep the bf16 o_proj hand-off (_attn_qout), and the
+    # compilation config's own hash does not carry the cudagraph mode: the factor
+    # is the resolved decision, so FULL_DECODE_ONLY and FULL_AND_TR_HYBRID differ.
+    from atom import config
+    from atom.config import CUDAGraphMode
+
+    def cc(mode):
+        return SimpleNamespace(cudagraph_mode=mode, compute_hash=lambda: "cc")
+
+    monkeypatch.setattr(config, "_m3_pull_mxfp8", lambda: False)
+    monkeypatch.setattr(config, "_m3_attn_qout_kernel", lambda: True)
+    full = _hash(compilation_config=cc(CUDAGraphMode.FULL_DECODE_ONLY))
+    hybrid = _hash(compilation_config=cc(CUDAGraphMode.FULL_AND_TR_HYBRID))
+    assert full != hybrid
+    monkeypatch.setattr(config, "_m3_attn_qout_kernel", lambda: False)
+    # with the hand-off off either way, the mode alone does not split the key
+    assert _hash(compilation_config=cc(CUDAGraphMode.FULL_DECODE_ONLY)) == hybrid
