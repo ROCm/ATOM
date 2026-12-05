@@ -74,6 +74,7 @@ skipped after a failed prefill adds none.
 | `mesh_kv_events_dropped_predictions_total` | Counter, prompts | `model`, `pool` | `--kv-events`: a prompt routed to a worker is left out of the KV index's predictions, as the writer of its partition is behind. The first drop in a partition also logs a warning. |
 | `mesh_kv_storage_lookups_total` | Counter, lookups | `source` (a store of `/kv_storage/sources`), `result`: `hit`, `miss`, `skipped`, `timeout`, `error`, `breaker_open`, `overloaded`, `unreadable` | `--kv-storage-weight` above 0: a request asks a store its candidate workers read what it holds of the prompt (see [below](#store-lookups)). |
 | `mesh_kv_storage_lookup_duration_seconds` | Histogram, seconds | `source` | The same, for each lookup sent to the store's pools: from its first request to its last answer, or to `--kv-storage-deadline-ms`. |
+| `mesh_kv_storage_rule_checks_total` | Counter, chain starts | `source` (a store declared with `--kv-storage-source`), `result`: `agreed`, `disagreed` | `--kv-events`: the device of a worker that reads the store took in a prompt from its first token, computed or loaded, and the router hashed its first blocks by the store's key rule: to the hashes the engine's KV events carry, or not. Counted each time the batch is applied, a replayed one again. A worker whose latest chain disagreed is left out of the store's lookups (`rule_check` of `/kv_storage/sources`). |
 | `mesh_prefix_hash_policy_branch_total` | Counter, decisions | `branch` | `prefix_hash`, the same branches without `pool`. Deprecated by [#3141] for `mesh_route_branch_total{policy="prefix_hash"}`. |
 
 Histogram buckets:
@@ -298,8 +299,12 @@ lookup ended:
 - `overloaded`: not asked, as its requests would take the store's lookups past
   256 requests out to its pools.
 - `unreadable`: not asked, as the store failed ATOM's chain check. A declared
-  store has no such check: keys the router computes otherwise than the engines
-  show as `miss` on prompts the engines have stored.
+  store's rule is held to each reader's own block hashes instead
+  (`mesh_kv_storage_rule_checks_total`): a reader whose engine hashes otherwise
+  is left out of the lookup, which is not counted when no other reader is asked
+  for. A `key_prefix` the engines do not write under, or a `block_tokens` that
+  is no multiple of their stored block, still shows as `miss` on prompts they
+  have stored, and as `written.held` 0 in `/kv_storage/sources`.
 
 A lookup without an answer gives the workers that read the store no store hit.
 
