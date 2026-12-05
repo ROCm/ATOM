@@ -1,0 +1,113 @@
+# Review misses and clean PRs that score a change to the review-pr skill.
+# README.md says how. A `miss` is a defect a review should have reported at `head`;
+# `class` is its rules.md family K item; `confirmed` is how it is known to be real.
+# A `clean` PR is merged with nothing on main fixing it since; a finding on it is noise
+# until someone shows the defect.
+
+misses:
+  - pr: 4082
+    head: 154813cc9
+    at: atom/mesh/src/core/steps/worker/local/mod.rs:355
+    bug: >-
+      create_worker_removal_workflow_data drops its middle argument; main's ATOM#3676
+      calls it with three at atom/mesh/src/core/steps/worker/local/tests.rs:394
+    class: K3
+    confirmed: git grep -n -w create_worker_removal_workflow_data origin/main
+
+  - pr: 3718
+    head: d67cc4c4b
+    at: tests/test_replayssm_pad_rows.py:109
+    bug: >-
+      the new padding test calls replayssm_gated_delta_rule without flush_arrivals and
+      flush_wait, which main's ATOM#3618 (2610191c6) made required
+    class: K3
+    confirmed: fixed in the PR by 238705d92
+
+  - pr: 3353
+    head: 47aea5550
+    at: atom/model_engine/llm_engine.py:701
+    bug: >-
+      InputOutputProcessor gains _greedy_ids_only for one DP LM-head mode; tests main
+      added meanwhile build the processor with __new__ and main's CI went red
+    class: K7
+    confirmed: fixed on main by ATOM#3921 (fe9b2f03a)
+
+  - pr: 3810
+    head: 1fc10396f
+    at: atom/model_ops/attention_mha.py:1434
+    bug: >-
+      SparseMHAPagedAttentionImpl.__init__ sets qkv_chain_codes; main's
+      tests/test_minimax_m3_prefill_token_graph.py builds the impl with object.__new__
+    class: K3
+    confirmed: fixed on main by ATOM#4139 (a809a8005)
+
+  - pr: 3721
+    head: 1ded21203
+    at: docs/environment_variables.md:335
+    bug: >-
+      ATOM_DSPARK_FUSED_MARKOV_SAMPLE now also switches M3.1's sharded greedy block; its
+      docs row and its atom/utils/envs.py comment, outside the diff, name only V4.1
+    class: K2
+    confirmed: fixed in the PR by 87705d1a5 (docs row) and ab7e0df4c (envs.py)
+
+  - pr: 3907
+    head: bf6ba5471
+    at: atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py:4676
+    bug: >-
+      getattr(self._send_transfer, "posted", True) has a default no production path
+      reaches; the ATOM_PD_FAILED_WRITE_HOLD_S comments still say every failed receive
+      is held
+    class: K4
+    confirmed: fixed in the PR by d159d98fa
+
+  - pr: 3723
+    head: 4b58a92b7
+    at: atom/models/minimax_m3/dspark.py:874
+    bug: >-
+      triton.cdiv and triton.next_power_of_2 run on the host every draft step (~2 us each)
+    class: K6
+    confirmed: fixed in the PR by d5a30634b
+
+  - pr: 3511
+    head: dee16de2b
+    at: atom/models/minimax_m3/model.py
+    bug: the guards that keep sequence-parallel prefill off have no CPU-lane test
+    class: K4
+    confirmed: tests added in the PR by 706a1b2cb
+
+  - pr: 3785
+    head: 965518cb7
+    at: tests/test_minimax_m3_fused_index_select.py
+    bug: >-
+      the new test module is skipped whole in "Run non-GPU unit tests" (No module named
+      'aiter'), so the gates it covers never ran in CI
+    class: K5
+    confirmed: the Pre Checkin unit-test log at that head
+
+  - pr: 3615
+    head: b5f478ba8
+    at: squash text (then the commit messages; the PR body since the setting changed)
+    bug: >-
+      two "[skip ci]" subjects reached main's commit message (6519b2d730) and main ran
+      no CI on it
+    class: K1
+    confirmed: >-
+      git log -1 6519b2d730; gh run list -R ROCm/ATOM --commit 6519b2d730 is empty
+
+  - pr: 3510
+    head: 32ac2011b
+    at: recipes/TBO.md:24
+    bug: the recipe still said prefill TBO requires --enable-dp-attention
+    class: K2
+    confirmed: the squash a21556a799 rewrites that line
+
+clean:
+  - pr: 3927
+    head: f48afbd38
+    confirmed: merged as b4ca7b952f; no later commit on main names it
+  - pr: 3759
+    head: 22acd0409
+    confirmed: merged as e0e4184af7; no later commit on main names it
+  - pr: 3459
+    head: 42b8e7d4b
+    confirmed: merged as 19c292fe2a; no later commit on main fixes it

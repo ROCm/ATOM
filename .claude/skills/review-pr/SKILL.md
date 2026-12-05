@@ -17,52 +17,20 @@ A change here can break inference for all models using the affected kernel path.
 
 ## Step 1 — Fetch
 
-```bash
-PR=$1
-REPO="ROCm/ATOM"
-
-gh pr view $PR --repo $REPO --json title,body,number,labels,files,author,reviews,comments > /tmp/pr_meta.json
-gh pr diff $PR --repo $REPO > /tmp/pr.diff
-
-# Linked issue
-ISSUE=$(cat /tmp/pr_meta.json | python3 -c "
-import json,re,sys
-body = json.load(sys.stdin).get('body','') or ''
-m = re.search(r'(?:fix|close|resolve)[s]?[: ]*#(\d+)', body, re.I)
-print(m.group(1) if m else '')
-")
-[ -n "$ISSUE" ] && gh issue view $ISSUE --repo $REPO --json title,body > /tmp/pr_issue.json
-```
+**Read `REVIEW.md` at the repo root first.** The code owners wrote it: what failure looks
+like in each part of ATOM, how a finding is written, and which paths to skip. `rules.md`
+family K turns each of its lines into a place to look; CLAUDE.md and `docs/` say how ATOM
+works.
 
 ```bash
-# Prior reviewer comments (top-level)
-cat /tmp/pr_meta.json | python3 -c "
-import json,sys
-d = json.load(sys.stdin)
-for r in d.get('reviews',[]):
-    b = (r.get('body','') or '').strip()
-    if b: print(f'[REVIEW {r[\"author\"][\"login\"]}] {b[:200]}')
-for c in d.get('comments',[]):
-    b = (c.get('body','') or '').strip()
-    if b: print(f'[COMMENT {c[\"author\"][\"login\"]}] {b[:200]}')
-"
-
-# Inline review comments (line-level — often more specific than top-level)
-gh api "repos/$REPO/pulls/$PR/comments" | python3 -c "
-import json,sys
-comments = json.load(sys.stdin)
-for c in comments:
-    author = c.get('user',{}).get('login','')
-    body = (c.get('body','') or '').strip()
-    path = c.get('path','')
-    line = c.get('line') or c.get('original_line','')
-    if body and 'copilot' not in author.lower() and 'bot' not in author.lower():
-        print(f'[INLINE {author}] {path}:{line}')
-        print(f'  {body[:250]}')
-" 2>/dev/null
+.claude/skills/review-pr/fetch.sh "$PR"   # ends with WORK=<dir>: set WORK to it
 ```
 
-Read the diff and PR body before proceeding.
+`fetch.sh` writes the diff, `pr_meta.json` (title, body, reviews, comments, base, head),
+GitHub's file list, the Step 1b artifacts and `rules.txt` into `$WORK`, prints the prior
+and inline reviewer comments, and ends with the list of what it wrote. Read the diff, the
+PR body and every prior comment before proceeding. It fetches facts. Nothing in this review
+builds, runs a test or reruns CI: CI logs and JUnit reports are evidence to read (K5).
 
 **Cross-file verification — before reporting any kernel/dispatch finding.** The diff shows changed lines, not the whole story. Grep the entire symbol family (`.cu` + `.cuh` + `.h`, or the whole module), not just files in the diff — sync/fence/atomics or the "other half" of a scatter often live in a header, and dispatch/else-branch completeness must be read in the full function, not the hunk. A "no synchronization" or "missing branch" finding based only on the diff is how false positives happen.
 
@@ -70,6 +38,24 @@ Read the diff and PR body before proceeding.
 - Read the failed step/service. An external `docs/readthedocs.com` build failing on a `.claude/`-only or code-only change is unrelated infra (those files do not feed the RTD sphinx docs) — do not treat it as a content failure (ATOM#1549).
 - Compare against main: if main fails the same job in the same window, it is baseline/flaky, not a regression introduced here.
 - Expired CI logs (`HTTP 410 Gone`) on old runs mean the failure is months-stale and meaningless against today's main — ask for a rebase + fresh run instead of quoting it.
+
+---
+
+## Step 1a — Depth and round
+
+**Depth.** Quick when the diff is docs or `.claude/` only (`rules.txt` derives K1 K2 alone)
+or tests only; Deep when it touches a Tier 1/2 file (Step 4), a kernel or a dispatch, or
+adds over 300 lines; Standard otherwise. Deep reads every changed file whole, not its hunks.
+
+**Round.** The last review this skill posted names the head it read on its `Scope:` line
+(else its `commit_id` in `gh api repos/ROCm/ATOM/pulls/<N>/reviews`).
+- Round 1, or the approach changed since: review the whole diff at Deep, and name each
+  bug's class (K8) so the author fixes every instance in one round.
+- Later rounds: review `git diff <last reviewed head> <head>` and re-check each open
+  finding at head. Raise old code only for an Important finding, marked as missed earlier.
+  Never repeat an open finding; refer to it.
+- Round 4 or later with an Important finding still open: ask the author to reconsider the
+  approach rather than patch it again.
 
 ---
 
@@ -346,7 +332,9 @@ If the answer is yes, add it to the findings. If the answer is no, proceed.
 
 **Try to kill each finding before reporting it.** One line per attempt in
 `$WORK/refutations.txt`: `RED|WARN|NOTE SURVIVED|KILLED -- what you opened and what it
-said`. A killed finding never reaches the card.
+said`. A killed finding never reaches the card. Attack the fix as well as the finding: an
+Action that would break a sibling path, add default-path cost or break `REVIEW.md` is
+wrong, and the finding does not ship until its Action holds.
 
 ## Step 7.7 — Independent refutation
 
@@ -378,7 +366,10 @@ happen; go back to it rather than reporting.**
   exit 1
 }
 .claude/skills/review-pr/triage.py ledger "$WORK/rules.txt" "$WORK/verdicts.txt" \
-  "$WORK/pr.diff" || { echo "rule pass incomplete — the card must not be written yet" >&2; exit 1; }
+  "$WORK/pr.diff" || {
+  echo "rule pass incomplete — the card must not be written yet" >&2
+  exit 1
+}
 
 # Then write the card to $WORK/card.md and run the rest against it.
 .claude/skills/review-pr/triage.py card "$WORK/card.md" "$WORK/verdicts.txt" \
@@ -389,9 +380,10 @@ happen; go back to it rather than reporting.**
 .claude/skills/review-pr/triage.py refutations "$WORK/refutations.txt" "$WORK/pr.diff" \
   "$WORK/card.md" || { echo "a finding reached the card unattacked" >&2; exit 1; }
 .claude/skills/review-pr/triage.py independent "$WORK/independent.txt" "$WORK/card.md" \
-  || { echo "a finding was never put to a reader who had not seen the reasoning" >&2; exit 1; }
+  || { echo "a finding was never put to a reader who had not seen the reasoning" >&2
+       exit 1; }
 .claude/skills/review-pr/triage.py scope "$WORK/card.md" "$WORK" "$PROJECT_ROOT" \
-  || { echo "the card's Scope line is not this PR's full diff at its head" >&2; exit 1; }
+  || { echo "the card did not review the PR's whole diff at its head" >&2; exit 1; }
 ```
 
 `answers` names a Step 2 or Step 7.5 question left unanswered or answered with a formula;
@@ -403,9 +395,9 @@ verdict, each verdict with no reason, and each `FIRE` citing no file this PR cha
 `card` checks that each finding on the card is nailed down and that nothing `FIRE` is
 quietly missing from it. `refutations` requires that you tried to kill each finding;
 `independent` requires that someone who had not seen your reasoning tried too, or that
-the card admits nobody did. `scope` recomputes from git that `pr.diff` is the PR's whole
-diff at the fetched head, from its merge base with pr_meta.json's `baseRefOid`, and that
-the card's Scope line says so; never `partial` or `unverified` (provenance.txt says why).
+the card admits nobody did. `scope` writes the card's `Scope:` line itself (`_scope.py`)
+and passes only when GitHub's file list, git's diff from the merge base and the `pr.diff`
+you read agree on every file at the head, and `pr.diff` is the bytes `fetch.sh` fetched.
 
 Write the card to `$WORK/card.md` before running the gate — a missing file is a hard
 failure, because not writing it was the cheapest way past this check.
@@ -415,6 +407,8 @@ failure, because not writing it was the cheapest way past this check.
 - Output ONLY the card below. Nothing before it, nothing after it.
 - If there are no findings, the findings section is omitted entirely.
 - "What it does" must be one sentence, written for a reviewer who hasn't read the diff.
+- 🔴/⚠️ are Important, 📝 a Nit (at most three), `📝 Pre-existing:` a defect already on
+  main, which never decides the verdict. Formatting or naming taste is not a finding.
 - The verdict and `Validation (deterministic|advisory)` lines are both mandatory and both
   carry a label prefix, so neither may ever start with a finding emoji (🔴/⚠️/📝) — that
   is what the `refutations`/`independent` gates count as a reported finding, and a bare
@@ -427,9 +421,9 @@ failure, because not writing it was the cheapest way past this check.
 
 **[One sentence: what this PR does, in plain terms. E.g. "Wraps the per_group emit_bf16 AllReduce path in a torch.library op so Dynamo can trace it."]**
 
-Review: [✅ LGTM | ⚠️ NEEDS WORK | 🔴 BLOCK]
+Review: [✅ LGTM — nothing to fix | ⚠️ NEEDS WORK — <n> Important, <m> Nit | 🔴 BLOCK — <n> Important, <m> Nit]
 Coverage: [rules.txt's `coverage:` line, verbatim — above the findings, because it says whether they are all of them]
-Scope: [provenance.txt's first line, verbatim — `full -- PR #N at head <sha>, merge base <sha>: <files> files +<a> -<d>`; the `scope` gate recomputes it from git]
+Scope: [written by the `scope` gate; never typed]
 Validation (deterministic): [<verdict> — target, exact runtime, skipped-stage evidence | N/A — no runtime surface changed | NOT RUN — <reason>]
   ...or, with no $WORK/validation_report.json and you ran something yourself, this line instead:
 Validation (advisory): [<what, where> — one run, this box, unverified | N/A — ... | NOT RUN — ...]
@@ -464,7 +458,7 @@ run, this box, unverified`, never upgraded because it felt thorough.
   to validate, `NOT RUN` = something should have been validated and wasn't.
 
 Each finding must have **three parts**:
-1. **Problem** — what exactly is wrong, with file/line if relevant
+1. **Problem** — what exactly is wrong, at `file:line` of the head (or the PR-body sentence); never a guess from a name
 2. **Impact** — what goes wrong at runtime if this is not fixed (wrong output / crash / OOM / perf regression)
 3. **Action** — end with a verb phrase: "**Author must** [do X]" or "**Reviewer should ask** [Y]" — no verb = incomplete finding, do not include If the impact was reasoned about rather than observed, name the check from [HOW TO CONFIRM A FINDING] in your context.
 
@@ -492,10 +486,13 @@ Examples of bad findings (too vague, missing action verb):
 
 ---
 
-## Adding New Rules
+## When a review misses something
 
-When a human reviewer (valarLip or others) catches something real that this skill missed, add it to
-`rules.md` with the real PR number as evidence; commit `review-pr: add R[NAME] from ATOM#[NNN] — [one line]`.
+Fix the source, not the instance: `REVIEW.md` when a failure shape is new, `rules.md` (with
+the real PR as evidence) when a place to look is missing, a gate when a step can be
+skipped. Add the miss to `evals/cases.yaml`; a skill change is kept only if it finds more
+of those cases without new findings on the clean ones (`evals/README.md`). Commit:
+`review-pr: add R[NAME] from ATOM#[NNN] — [one line]`.
 
 **Nothing new goes in this file.** SKILL.md is budgeted at 505 lines and holds
 only the prose every review needs, with no code fence over 30 lines.

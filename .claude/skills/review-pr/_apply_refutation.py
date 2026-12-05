@@ -18,6 +18,8 @@ import sys
 
 FIND_PREFIX = ("\U0001F534", "⚠", "\U0001F4DD")  # 🔴 ⚠️ 📝
 VERDICT = re.compile(r"^\s*(SURVIVED|KILLED)\b")
+# The Review line's count (SKILL.md's card format: `— <n> Important, <m> Nit`).
+COUNT = re.compile(r"— \d+ Important, \d+ Nit")
 
 
 def main():
@@ -42,6 +44,13 @@ def main():
     if not drop:
         print("no KILLED findings; card unchanged"); return 0
     kept = [l for i, l in enumerate(lines) if i not in drop]
+    # The count is the card's first claim; it must count what survived, not what the
+    # worker wrote. A `📝 Pre-existing:` note is counted in neither.
+    found = [l.lstrip() for l in kept if l.lstrip().startswith(FIND_PREFIX)]
+    imp = sum(1 for l in found if l.startswith(FIND_PREFIX[:2]))
+    nit = sum(1 for l in found if l.startswith(FIND_PREFIX[2]) and "Pre-existing" not in l[:20])
+    kept = [COUNT.sub(f"— {imp} Important, {nit} Nit", l) if l.startswith("Review:") else l
+            for l in kept]
     card_p.write_text("".join(kept), encoding="utf-8")
     print(f"applied refutation: dropped {len(drop)} KILLED finding(s), kept {len(finding_lines) - len(drop)}")
     return 0

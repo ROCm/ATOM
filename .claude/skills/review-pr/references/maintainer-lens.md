@@ -171,8 +171,8 @@ written on an ATOM PR or corrected in development.
 ### 3.4 Performance: no lost perf, cost is cost
 "I don't like loss any perf" (#265). Memory (doubled weights, buffers outside the
 KV budget, caches that grow) and D2H syncs are findings at any size. Host time on
-the step is held to one threshold (the maintainer, 2026-12-04; `rules.md` STEP6
-quotes it): a per-call host cost on a default path (eager, prefill, a decode the
+the step is held to one threshold (the maintainer's rule; `rules.md` K6 points
+here): a per-call host cost on a default path (eager, prefill, a decode the
 graph does not replay, the feature flag off) is a finding when its estimated
 per-step total -- per-call cost × calls per step, per-layer work × layers -- is
 about 1 µs or more; ns-level work is not raised. Unmeasured, ask for one same-node

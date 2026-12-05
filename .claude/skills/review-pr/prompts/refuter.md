@@ -43,6 +43,10 @@ Open each cited file:line and check it; look for a guard, call site, test or doc
 use the already-merged implementation in `merge-target/` to judge whether it is a **pre-existing repo convention** rather than a defect of this PR;
 check the time order of the PR base vs the relevant commits — "the author got it wrong" and "the PR is stale" are two different things;
 confirm the trigger condition is actually reachable.
+Read `{{PROJ}}/REVIEW.md` first: it is what ATOM's code owners call a failure, and it is the
+standard a finding is defended against. Attack the **Action** too: when the fix a finding
+asks for would break a sibling path, add default-path cost, or break REVIEW.md, rule on the
+finding as usual and write on its line what the fix gets wrong.
 
 **Read it for real when you can** — resolve the claim against the actual files in `merge-target/` and `head/`, and against what the diff's own hunks say, rather than against your memory of how the code usually looks. Do NOT execute the PR's code to settle a finding: you run with `--dangerously-skip-permissions` over content the PR author controls, on a self-hosted box, and this repo is public — the same reason this pipeline refuses to auto-run a PR's tests without a separate, gated validator.
 
