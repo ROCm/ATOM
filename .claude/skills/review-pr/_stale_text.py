@@ -137,8 +137,8 @@ def _changed_side(fd, reader):
 
 
 def _defined_tokens(fd, reader, toks):
-    """"changed": the variable whose envs.py entry or docs row a line edits -- the
-    entry or row's OWN variable, not every name its prose mentions."""
+    """Kind "changed": the variable whose envs.py entry or docs row a line edits --
+    the entry or row's OWN variable, not every name its prose mentions."""
     for _, _, _, text, at in _changed_side(fd, reader):
         for m in ENV_DEFINED.finditer(text):
             t = m.group(1) or m.group(2)
@@ -147,7 +147,8 @@ def _defined_tokens(fd, reader, toks):
 
 
 def _gated_tokens(fd, reader, toks, attrs):
-    """"gated": an env var a changed condition reads, and the attributes it reads."""
+    """Kind "gated": an env var a changed condition reads, and the attributes it
+    reads."""
     for path, line, rev, text, at in _changed_side(fd, reader):
         code = code_part(reader, path, line, text, rev)
         if code is None or not CONDITION.search(code):
@@ -160,8 +161,8 @@ def _gated_tokens(fd, reader, toks, attrs):
 
 
 def _removed_def_names(fd, added_all, toks):
-    """"removed": a def, constant or field a removed line defines and no added line
-    keeps."""
+    """Kind "removed": a def, constant or field a removed line defines and no added
+    line keeps."""
     for ln in fd.of_kind("-"):
         for t in _removed_names(fd.path, ln.text):
             if not re.search(rf"(?<![\w-]){re.escape(t)}(?![\w-])", added_all):
@@ -177,9 +178,9 @@ def _anchor_of_old_line(fd, line):
 
 
 def _removed_flags(files, reader, toks):
-    """"removed": a `--flag` an add_argument call registers at the merge base and none
-    in the diff's Python files registers at the head (a flag that moved to another
-    file was added there, so it is still registered)."""
+    """Kind "removed": a `--flag` an add_argument call registers at the merge base
+    and none in the diff's Python files registers at the head (a flag that moved to
+    another file was added there, so it is still registered)."""
     sources = [
         fd for p, fd in files.items() if p.endswith(".py") and is_product_source(p)
     ]
