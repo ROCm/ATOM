@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Tensor parallelism across nodes.
 
@@ -214,7 +215,7 @@ def serve_remote_tp_ranks(engine_args) -> int:
             name=label,
             args=(
                 label,
-                [None, None],
+                None,  # the primary output channel is rank 0's, on the engine's node
                 info["handle"],
                 info["runner"],
                 rank,
