@@ -317,6 +317,7 @@ def test_each_gate_reads_its_own_linear(
     model, monkeypatch, is_moe, qkv_ok, gate_up_ok, want
 ):
     layer = _layer(model, [], is_moe=is_moe)
+    monkeypatch.setattr(model, "_enable_tbo", lambda: False)
     supported = {id(layer.self_attn.qkv_proj): qkv_ok}
     if not is_moe:
         supported[id(layer.mlp.gate_up_proj)] = gate_up_ok
@@ -408,6 +409,7 @@ def test_the_constructor_stores_each_gate_in_its_own_flag(
     monkeypatch.setattr(model, "GemmaRMSNorm", lambda *a, **kw: SimpleNamespace())
     monkeypatch.setattr(model, "_is_moe_layer", lambda config, layer_id: is_moe)
     monkeypatch.setattr(model, "_sparse_attention_layer_ids", lambda config: set())
+    monkeypatch.setattr(model, "_enable_tbo", lambda: False)
     monkeypatch.setattr(
         model,
         "fused_allreduce_gemma_rms_norm_mxfp8_supported",
@@ -422,3 +424,30 @@ def test_the_constructor_stores_each_gate_in_its_own_flag(
         qkv_ok,
         gate_up_ok and not is_moe,
     )
+
+
+def test_tbo_keeps_both_norms_bf16(model, monkeypatch):
+    """Under TBO a split step routes the TP all-reduce through its own op, which
+    has no MXFP8 output: neither norm emits MXFP8 there, served or not."""
+    linear = SimpleNamespace()
+
+    def attention(**kw):
+        return SimpleNamespace(qkv_proj=linear)
+
+    monkeypatch.setattr(model, "MiniMaxM3Attention", attention)
+    monkeypatch.setattr(model, "MiniMaxM3SparseAttention", attention)
+    monkeypatch.setattr(
+        model, "MiniMaxM3MLP", lambda **kw: SimpleNamespace(gate_up_proj=linear)
+    )
+    monkeypatch.setattr(model, "GemmaRMSNorm", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(model, "_is_moe_layer", lambda config, layer_id: False)
+    monkeypatch.setattr(model, "_sparse_attention_layer_ids", lambda config: set())
+    monkeypatch.setattr(model, "_enable_tbo", lambda: True)
+    monkeypatch.setattr(
+        model, "fused_allreduce_gemma_rms_norm_mxfp8_supported", lambda linear: True
+    )
+    config = SimpleNamespace(
+        hidden_size=8, rms_norm_eps=1e-6, dense_intermediate_size=8
+    )
+    layer = model.MiniMaxM3DecoderLayer(config, prefix="model.layers.0")
+    assert (layer.input_ar_mxfp8, layer.post_attention_ar_mxfp8) == (False, False)

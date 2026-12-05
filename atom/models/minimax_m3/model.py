@@ -177,6 +177,13 @@ def _linear_consumes_per_token_fp8(linear: nn.Module) -> bool:
     )
 
 
+def _enable_tbo() -> bool:
+    """Whether this engine runs two-batch overlap (fixed at construction)."""
+    from atom.config import get_current_atom_config
+
+    return bool(getattr(get_current_atom_config(), "enable_tbo", False))
+
+
 def _fused_ar_rms_quant(linear: nn.Module, mxfp8: bool):
     """``fused_allreduce_gemma_rms_norm_quant``'s ``(quant_type, quant_dtype)``
     for ``linear``, or None for a bf16 input: per-token FP8 for a per-token FP8
@@ -838,7 +845,12 @@ class MiniMaxM3DecoderLayer(nn.Module):
     def _fused_ar_mxfp8(self) -> tuple[bool, bool]:
         """Whether the input and the post-attention AR + RMSNorm emit MXFP8 for
         the linear each feeds: the QKV projection, and the dense MLP's gate/up.
-        An MoE layer's post-attention norm stays bf16."""
+        An MoE layer's post-attention norm stays bf16, and so do both under TBO:
+        a split step routes the TP all-reduce through its own op
+        (`tensor_model_parallel_fused_allreduce_rmsnorm_quant`), which serves
+        the per-token and per-group FP8 quants only."""
+        if _enable_tbo():
+            return False, False
         return (
             fused_allreduce_gemma_rms_norm_mxfp8_supported(self.self_attn.qkv_proj),
             not self.is_moe_layer
