@@ -79,6 +79,12 @@ from atom.model_ops.fused_moe.routed_rows import (
 )
 from atom.model_ops.fused_moe.shared_expert_dispatch import remap_topk_to_dispatch
 from atom.model_ops.fused_moe.shared_expert_staging import SharedExpertStaging
+from atom.model_ops.fused_moe_triton_fp8 import (
+    identity_expert_map,
+    triton_blockscale_fused_experts,
+    triton_blockscale_layout,
+    use_triton_blockscale_experts,
+)
 from atom.model_ops.topK import (
     init_aiter_topK_meta_data,
     is_rocm_aiter_fuse_routed_scaling_factor,
@@ -3332,6 +3338,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             or self.quant_type == QuantType.per_1x32
         )
         self.channel_quant = self.quant_type == QuantType.per_Token
+        self.use_triton_blockscale = False
         # False where the weights already hold target-dtype values (online requant).
         self.need_normalize_e4m3fn_to_e4m3fnuz = (
             fnuz_fixup and self.quant_dtype == torch.float8_e4m3fnuz
@@ -3579,6 +3586,16 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             )
             return
 
+        self.use_triton_blockscale = use_triton_blockscale_experts(
+            self.quant_type, layer.use_ep
+        )
+        if self.use_triton_blockscale:
+            # The Triton GEMM reads the checkpoint layout, so nothing is shuffled.
+            self.triton_expert_map = identity_expert_map(
+                layer.local_num_experts, layer.w13_weight.device
+            )
+            return
+
         shuffle_weights(layer.w13_weight, layer.w2_weight)
 
     def _process_channel_quant(self, layer: nn.Module) -> None:
@@ -3695,6 +3712,28 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             "gate_mode": gate_mode,
             "swiglu_limit": getattr(layer, "swiglu_limit", 0.0),
         }
+        if self.use_triton_blockscale and self.fused_experts is None:
+            assert x_scale is None and layer.expert_mask is None
+            w13, w13_scale = triton_blockscale_layout(
+                layer.w13_weight, layer.w13_weight_scale
+            )
+            w2, w2_scale = triton_blockscale_layout(
+                layer.w2_weight, layer.w2_weight_scale
+            )
+            return triton_blockscale_fused_experts(
+                x,
+                w13,
+                w13_scale,
+                w2,
+                w2_scale,
+                topk_weights,
+                topk_ids,
+                self.triton_expert_map,
+                activation=activation,
+                swiglu_limit=moe_extra_args["swiglu_limit"],
+                apply_router_weight_on_input=apply_router_weight_on_input,
+                scheduled_tokens_gpu=scheduled_tokens_gpu,
+            )
         if self.quant_type == QuantType.per_Tensor or self.fused_experts is None:
             return rocm_aiter_fused_moe_op(
                 x,
