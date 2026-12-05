@@ -167,9 +167,7 @@ def _is_moe_layer(config: PretrainedConfig, layer_id: int) -> bool:
 
 
 def _register_tp_mega_block(block: nn.Module, prefix: str) -> None:
-    """A TP MegaMoE block in the static forward context under its ``prefix``
-    (its ``layer_name``), where `tp_mega_moe_forward_op` finds it; as attention
-    layers register, one name a model."""
+    """Registers ``block`` for `tp_mega_moe_forward_op`, as attention layers do."""
     block.layer_name = prefix
     context = get_current_atom_config().compilation_config.static_forward_context
     if prefix in context:
@@ -178,10 +176,8 @@ def _register_tp_mega_block(block: nn.Module, prefix: str) -> None:
 
 
 def _tp_mega_layer(config: PretrainedConfig, layer_id: int) -> bool:
-    """Whether layer ``layer_id``'s MoE runs TP MegaMoE (``--moe-backend mega``
-    on pure TP). Its output is then all-reduced in the kernel on every step,
-    so whatever reads it next -- the next input norm, the final norm, the
-    DSpark tap -- skips its all-reduce."""
+    """Whether layer ``layer_id``'s MoE runs TP MegaMoE, whose output is
+    already all-reduced: whatever reads it next skips its all-reduce."""
     return (
         tp_mega_moe_selected(get_current_atom_config())
         and layer_id >= 0
@@ -411,14 +407,10 @@ class MiniMaxM3MoE(nn.Module):
         self.fuse_shared_experts = (
             getattr(self.experts, "num_fused_shared_experts", 0) > 0
         )
-        # TP MegaMoE: one AITER launch runs the routed experts, the MXFP8
-        # shared expert (kept MXFP8, AITER's `w1_shared`) and the all-reduce,
-        # on every step, so the output is all-reduced.
+        # TP MegaMoE: the shared expert in AITER's layout, and the backend
+        # `initialize_sp_mega_moe` attaches.
         self.tp_mega = _tp_mega_layer(config, layer_id)
-        # The MXFP8 shared expert in AITER's layout, owned here and handed to
-        # the backend explicitly (`process_weights_after_loading`).
         self.tp_mega_shared: dict[str, torch.Tensor] | None = None
-        # TP MegaMoE's backend (`TPMegaMoE`), attached by `initialize_sp_mega_moe`.
         self.tp_mega_backend = None
         if self.tp_mega:
             if self.fuse_shared_experts or not getattr(config, "n_shared_experts", 0):
@@ -439,12 +431,8 @@ class MiniMaxM3MoE(nn.Module):
             )
 
     def process_weights_after_loading(self) -> None:
-        """TP MegaMoE: the shared expert in the layout of AITER's kernel. The
-        loader processes a parent before its children, so the MLP's weights
-        are still the row-major MXFP8 checkpoint bytes here (the MLP then
-        shuffles its own copy, which TP MegaMoE does not read).
-        Derived once: `Config._init_moe_backend` refuses this backend under a
-        runner that sleeps or syncs weights."""
+        """TP MegaMoE's copy of the shared expert. The loader processes a
+        parent before its children, so the MLP still holds checkpoint bytes."""
         if not self.tp_mega:
             return
         from atom.model_ops.fused_moe.sp_mega_moe import tp_shared_expert_weights
@@ -456,9 +444,7 @@ class MiniMaxM3MoE(nn.Module):
             down.weight.data,
             down.weight_scale.data,
         )
-        # Non-persistent buffers of this block, so the weight manifest and IPC
-        # weight transfer (`named_buffers()`) see them; `tp_mega_shared` keeps
-        # the same tensors, keyed by AITER kwarg.
+        # Buffers, so `named_buffers()` (weight manifest, IPC transfer) sees them.
         for kwarg, tensor in shared.items():
             self.register_buffer(f"tp_mega_{kwarg}", tensor, persistent=False)
         self.tp_mega_shared = shared
@@ -471,10 +457,7 @@ class MiniMaxM3MoE(nn.Module):
             )
 
     def tp_mega_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """The block's all-reduced output, from the TP MegaMoE kernel on every
-        step (routed + shared expert + all-reduce). Behind the custom op
-        `tp_mega_moe_forward`, which runs it eagerly (or while recording a
-        graph bucket) with the real row count."""
+        """The block's all-reduced output; behind `tp_mega_moe_forward_op`."""
         self._check_tp_mega_ready()
         router_logits = self.gate(hidden_states)
         return self.tp_mega_backend.forward(
@@ -486,10 +469,8 @@ class MiniMaxM3MoE(nn.Module):
     def sp_mega_forward(
         self, hidden_states: torch.Tensor, real_rows: int
     ) -> torch.Tensor:
-        """SP prefill (`sp_prefill`) on SP-prefill MegaMoE: this rank's rows of
-        the step -> the block's output of them, reduced over the TP group (the
-        kernel's ag_rs mode, the shared expert inside it); rows from
-        ``real_rows`` on are the step's pad rows."""
+        """SP prefill: this rank's rows -> their reduced output; rows from
+        ``real_rows`` on are pad."""
         self._check_tp_mega_ready()
         router_logits = self.gate(hidden_states)
         return self.tp_mega_backend.sp.forward(
@@ -1032,8 +1013,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         ``hidden`` is TP-partial -- o_proj and the FFN skip their all-reduce,
         which the next layer's fused all-reduce RMSNorm performs -- so it is
         reduced here first. That costs one all-reduce per tapped layer per
-        target forward, only when a DSpark drafter taps this layer (not after
-        a TP MegaMoE layer, whose output is all-reduced already).
+        target forward, only when a DSpark drafter taps this layer (and not
+        for a TP MegaMoE layer).
         """
         if isinstance(output, sp_prefill.GatheredLayerOutput):
             return output[0]
@@ -1097,7 +1078,6 @@ class MiniMaxM3Model(nn.Module):
         # Eagle3 aux hidden-state capture layer ids. Empty unless an Eagle3 drafter
         # registers them via MiniMaxM3SparseForCausalLM.set_aux_hidden_state_layers.
         self.aux_hidden_state_layers: tuple[int, ...] = ()
-        # A last TP MegaMoE layer all-reduced its output already.
         self.norm_input_reduced = _tp_mega_layer(config, config.num_hidden_layers - 1)
 
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(

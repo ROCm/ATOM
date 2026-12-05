@@ -1158,8 +1158,8 @@ def fused_allreduce_gemma_rms_norm(
     norm: GemmaRMSNorm,
     reduced: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """MiniMax-M3 helper for delayed TP all-reduce followed by Gemma RMSNorm
-    (``reduced``: already all-reduced, so only add + norm)."""
+    """MiniMax-M3 helper for delayed TP all-reduce followed by Gemma RMSNorm.
+    ``reduced``: the input is already all-reduced (TP MegaMoE)."""
     if get_tensor_model_parallel_world_size() > 1 and not reduced:
         return tensor_model_parallel_fused_allreduce_rmsnorm(
             hidden_states.contiguous(),
@@ -1184,9 +1184,8 @@ def fused_allreduce_gemma_rms_norm_quant(
     residual). ``(quant_type, quant_dtype)`` as aiter's fused op takes them:
     ``"per_token"`` FP8 (the default, one scale a row), or ``"per_1x32"`` with
     ``torch.float8_e4m3fn``, MXFP8 (row-major group-32 E8M0 scales).
-    At TP 1, or when ``reduced`` (the input is already all-reduced: a TP
-    MegaMoE layer's output), the norm and then the same quant, in launches of
-    their own."""
+    At TP 1, or when ``reduced``, the norm and then the same quant, in launches
+    of their own."""
     mxfp8 = quant_type == "per_1x32" and quant_dtype == torch.float8_e4m3fn
     if not mxfp8 and (quant_type, quant_dtype) != ("per_token", None):
         raise ValueError(

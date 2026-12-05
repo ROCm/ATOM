@@ -11,12 +11,8 @@ the whole o_proj to its rows) and a reduce-scatter of the FFN output, each
 followed by an all-gather of the next layer's input; norms and quants run on the
 shard. Under TBO every phase is one micro-batch hand-off on the comm stream.
 
-With ``--moe-backend mega`` (TP MegaMoE) the MoE layers of an SP step run
-MegaMoE in its sequence-parallel mode (`SPPrefillMegaMoE`): this rank's rows in,
-reduced rows out, in place of the FFN input's all-gather, the TP-partial MoE and
-the reduce-scatter. On an SP step that is also a TBO step,
-``ATOM_M3_SP_MEGA_MOE_TBO`` picks MegaMoE (each launch exclusive) or the path
-above ("native", the default).
+With ``--moe-backend mega`` (TP MegaMoE) an SP step's MoE layers run
+`SPPrefillMegaMoE` on this rank's rows (TBO steps: ``ATOM_M3_SP_MEGA_MOE_TBO``).
 
 Port of vLLM #63491 (``vllm/models/minimax_m3/amd/sp_prefill.py``).
 """
@@ -328,18 +324,9 @@ def _set_up(model: nn.Module, state: SpState) -> None:
         x.is_moe_layer and _flydsl_moe_ok(x.block_sparse_moe) for x in layers
     )
     chains = [x.block_sparse_moe for x, c in zip(layers, state.chain) if c]
-    # TP MegaMoE (`--moe-backend mega`): its SP-prefill runtime takes the MoE
-    # layers of SP steps, up to the local rows it holds. (Every MoE layer is
-    # one, or none is: the backend serves all or refuses at startup.)
-    megas = [
-        x.block_sparse_moe
-        for x in layers
-        if x.is_moe_layer and x.block_sparse_moe.tp_mega
-    ]
-    # (Set up on the first SP-sized step, after `initialize_sp_mega_moe`; a
-    # layer without its backend keeps SP prefill's own path, TP-partial.)
-    backend = megas[0].tp_mega_backend if megas else None
-    state.mega = backend.sp if backend is not None else None
+    # TP MegaMoE's SP-prefill runtime takes every MoE layer, or none does.
+    megas = [x.block_sparse_moe for x in layers if _tp_mega(x)]
+    state.mega = getattr(megas[0].tp_mega_backend, "sp", None) if megas else None
     if state.mega is not None:
         state.max_tokens = state.mega.max_rows * _tp().world_size
     if chains:
@@ -499,15 +486,13 @@ def _post_attention_phase(
 ):
     """o_proj, post-attention norm and the FFN input (+ routing, where the MoE
     runs the ``chain``) on this rank's rows -> the gathered `FfnInput`, residual.
-    ``mega`` (the MoE runs SP-prefill MegaMoE): the input stays this rank's
-    rows, nothing is gathered."""
+    ``mega``: the input stays this rank's rows, ungathered."""
     if mega:
         norm = layer.post_attention_layernorm
 
         def run_local(coll):
             h = _o_proj_all_to_all(layer.self_attn, attn_output, sp, coll)
-            x, r = norm.forward_cuda(h, residual)
-            return x, r
+            return norm.forward_cuda(h, residual)
 
         x, residual = _run_phase(run_local)
         return FfnInput(local=x), residual
@@ -635,17 +620,16 @@ def _ffn(sp: SeqShard, layer, inp: FfnInput) -> torch.Tensor:
     if inp.fp4 is None:
         # A TP MegaMoE block's forward is all-reduced: its TP-partial one here.
         rows = inp.rows[:t]
-        return sp.pad(moe._forward(rows) if _tp_mega(moe) else moe(rows))
+        return sp.pad(moe._forward(rows) if moe.tp_mega else moe(rows))
     return _moe_chain(sp, moe, inp)
 
 
-def _tp_mega(moe) -> bool:
-    return moe.tp_mega
+def _tp_mega(layer) -> bool:
+    return layer.is_moe_layer and layer.block_sparse_moe.tp_mega
 
 
 def _mega_step(state: "SpState") -> bool:
-    """Whether this SP step runs its TP MegaMoE layers on SP-prefill MegaMoE:
-    always outside TBO; on a TBO step with ``ATOM_M3_SP_MEGA_MOE_TBO=exclusive``."""
+    """Whether this SP step runs SP-prefill MegaMoE (TBO steps: if exclusive)."""
     if state.mega is None:
         return False
     from atom.model_ops.fused_moe.sp_mega_moe import sp_mega_tbo_mode
@@ -660,7 +644,7 @@ def _ffn_out_phase(
     """Reduce-scatter of the FFN partial, then ``nxt``'s input norm + quant (the
     final norm after the last layer) on this rank's rows and the gather; with
     ``want_full`` the post-layer hidden state is gathered too. ``reduced``:
-    ``partial`` is this rank's rows already reduced (SP-prefill MegaMoE)."""
+    ``partial`` is this rank's rows, already reduced."""
     hidden = partial.shape[1]
     dev = partial.device
     full = (
@@ -725,7 +709,7 @@ def forward(model, positions: torch.Tensor, hidden_states: torch.Tensor, sp: Seq
         attn = layer.self_attn
         qkv = attn.qkv_proj(codes[:t], x_scale=scales[:t])
         attn_output = attn.attend(positions, qkv).reshape(t, -1)
-        mega = mega_step and layer.is_moe_layer and _tp_mega(layer.block_sparse_moe)
+        mega = mega_step and _tp_mega(layer)
         chain = state.chain[idx] and not mega
         inp, residual = _post_attention_phase(
             sp, layer, chain, attn_output, residual, mega

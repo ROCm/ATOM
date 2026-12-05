@@ -3843,8 +3843,7 @@ class FusedMoE(torch.nn.Module):
         self.moe_parallel_config = FusedMoEParallelConfig.make(
             tp_size, dp_size, atom_config
         )
-        # Attached by `initialize_sp_mega_moe` under --moe-backend mega with -sp
-        # or on pure TP.
+        # Attached by `initialize_sp_mega_moe` under -sp --moe-backend mega.
         self.sp_mega_moe = None
         self._comm_fused_moe = None
         if enable_comm_fused:
@@ -6024,9 +6023,6 @@ class FusedMoE(torch.nn.Module):
         assert self.quant_method is not None
 
         # Decided here, at run time: the row count is symbolic while compiling.
-        # (Ulysses SP only: on pure TP the MoE block calls TP MegaMoE itself and
-        # its FusedMoE has no backend; it gets here on SP prefill's own MoE
-        # path, a TP-partial forward of its experts.)
         if self.sp_mega_moe is not None and self.sp_mega_moe.runs(
             hidden_states.shape[0]
         ):
