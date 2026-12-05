@@ -66,10 +66,28 @@ Expected training metrics include:
 - `optimizer_step_applied=1` for a finite joint update;
 - the actor's `joint_local_version` and the rollout server's target, draft, and
   active versions advancing together (the first successful update activates
-  version 1).
+  version 1);
+- per-rollout speculative counters `rollout/spec_total_steps`,
+  `rollout/spec_total_draft_tokens`, and
+  `rollout/spec_total_accepted_tokens`;
+- `rollout/spec_acceptance_rate` (accepted draft tokens divided by proposed
+  draft tokens) and `rollout/spec_acceptance_length` (one target token plus
+  accepted draft tokens per verification forward);
+- exact acceptance-length histogram metrics
+  `rollout/spec_distribution_count/<accepted>` and normalized
+  `rollout/spec_distribution_percent/<accepted>`.
 
 All draft losses and both gradient norms must remain finite. The active rollout
 version must not advance after only the target load.
+
+Speculative metrics are deltas of cumulative counters summed across all eight
+ATOM replicas. They cover only the current rollout, not the full process
+lifetime. Rollout step 0 measures the initial policy and initial draft; step
+`k` measures the pair produced by the preceding `k` online updates/refits.
+Level-2 sleep and refit do not reset the counters. A counter decrease indicates
+a restarted/replaced server and fails the rollout metric calculation instead
+of reporting a negative delta. Policy-only runs report
+`rollout/spec_enabled=0` and omit acceptance counters.
 
 ## Memory tuning
 
@@ -125,7 +143,7 @@ Current limitations:
 - Online draft transfer does not support RDMA or safetensors; it uses IPC or
   shared memory selected by the `auto` transport.
 - Online draft checkpoint save/resume remains one-GPU-only.
-- No GPU performance, memory, acceptance, checkpoint-resume, or Linux IPC/SHM
+- No GPU performance, memory, checkpoint-resume, or Linux IPC/SHM
   claims are made yet.
 
 ## ROCm GPU handoff checklist

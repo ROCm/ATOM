@@ -266,6 +266,17 @@ class ATOMRayServer:
         self._insight_boundaries.clear()
         return snapshot
 
+    def _get_mtp_statistics_sync(self) -> dict[str, Any]:
+        """Return this replica's cumulative speculative-decoding counters."""
+        if self.engine is None:
+            return {"enabled": False}
+        return self.engine.get_mtp_statistics()
+
+    async def get_mtp_statistics(self) -> dict[str, Any]:
+        """Ray RPC for a non-resetting speculative-decoding snapshot."""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self._get_mtp_statistics_sync)
+
     def _ensure_joint_weight_state(self) -> None:
         if not hasattr(self, "draft_cotraining_enabled"):
             self.draft_cotraining_enabled = False
@@ -1657,6 +1668,70 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         import ray
 
         return ray.get([s.get_capabilities.remote() for s in self.servers])
+
+    def get_mtp_statistics(self) -> dict[str, Any]:
+        """Aggregate cumulative speculative counters across every replica."""
+        import ray
+
+        snapshots = ray.get(
+            [server.get_mtp_statistics.remote() for server in self.servers]
+        )
+        enabled_indices = [
+            replica
+            for replica, stats in enumerate(snapshots)
+            if stats.get("enabled", False)
+        ]
+        disabled_indices = [
+            replica
+            for replica, stats in enumerate(snapshots)
+            if not stats.get("enabled", False)
+        ]
+        if enabled_indices and disabled_indices:
+            raise RuntimeError(
+                "mixed speculative statistics enabled state across replicas: "
+                f"enabled={enabled_indices}, disabled={disabled_indices}"
+            )
+        if not enabled_indices:
+            return {"enabled": False}
+        enabled = snapshots
+
+        distribution: dict[int, int] = {}
+        for stats in enabled:
+            for accepted, count in stats.get("distribution", {}).items():
+                position = int(accepted)
+                distribution[position] = distribution.get(position, 0) + int(count)
+
+        distribution = dict(sorted(distribution.items()))
+        total_steps = sum(distribution.values())
+        total_draft_tokens = sum(
+            int(stats.get("total_draft_tokens", 0)) for stats in enabled
+        )
+        total_accepted_tokens = sum(
+            int(stats.get("total_accepted_tokens", 0)) for stats in enabled
+        )
+        return {
+            "enabled": True,
+            # Kept replica-ordered so a caller taking two snapshots can detect
+            # one restarted actor even when growth on the other replicas hides
+            # the regression in the aggregate totals.
+            "replica_statistics": snapshots,
+            "total_steps": total_steps,
+            "total_draft_tokens": total_draft_tokens,
+            "total_accepted_tokens": total_accepted_tokens,
+            "acceptance_rate": (
+                total_accepted_tokens / total_draft_tokens
+                if total_draft_tokens
+                else 0.0
+            ),
+            "average_tokens_per_forward": (
+                1 + total_accepted_tokens / total_steps if total_steps else 0.0
+            ),
+            "distribution": distribution,
+            "distribution_percent": {
+                position: count / total_steps if total_steps else 0.0
+                for position, count in distribution.items()
+            },
+        }
 
     # ── RDMA weight transfer ──────────────────────────────────────────────
     #

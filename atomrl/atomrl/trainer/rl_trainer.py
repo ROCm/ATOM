@@ -667,6 +667,10 @@ class RLTrainer:
         self._ray_vllm_engine: Any = None
         self._ray_rollout_mgr: Any = None
         self._last_weight_sync_metrics: dict[str, float] = {}
+        self._last_rollout_spec_metrics: dict[str, float]
+        self._last_rollout_spec_snapshot: dict[str, Any] | None
+        self._reset_rollout_spec_tracking()
+        self._last_sync_rollout_gen_time = 0.0
         self._is_distributed: bool = torch.distributed.is_initialized()
         self._rank: int = torch.distributed.get_rank() if self._is_distributed else 0
         self._world_size: int = (
@@ -1144,18 +1148,152 @@ class RLTrainer:
             len(stats),
         )
 
+    @staticmethod
+    def _rollout_spec_metrics(
+        before: dict[str, Any], after: dict[str, Any]
+    ) -> dict[str, float]:
+        """Convert two cumulative snapshots into exact rollout-local metrics."""
+        before_enabled = bool(before.get("enabled", False))
+        after_enabled = bool(after.get("enabled", False))
+        if not before_enabled and not after_enabled:
+            return {"rollout/spec_enabled": 0.0}
+        if before_enabled and not after_enabled:
+            raise RuntimeError(
+                "speculative counters regressed: statistics became disabled"
+            )
+
+        before_replicas = before.get("replica_statistics")
+        after_replicas = after.get("replica_statistics")
+        if before_replicas is not None or after_replicas is not None:
+            if (
+                before_replicas is None
+                or after_replicas is None
+                or len(before_replicas) != len(after_replicas)
+            ):
+                raise RuntimeError(
+                    "speculative counters regressed: replica set changed"
+                )
+            for replica, (replica_before, replica_after) in enumerate(
+                zip(before_replicas, after_replicas)
+            ):
+                try:
+                    RLTrainer._rollout_spec_metrics(replica_before, replica_after)
+                except RuntimeError as exc:
+                    raise RuntimeError(
+                        f"speculative replica {replica} counters regressed: {exc}"
+                    ) from exc
+
+        before_distribution = {
+            int(position): int(count)
+            for position, count in before.get("distribution", {}).items()
+        }
+        after_distribution = {
+            int(position): int(count)
+            for position, count in after.get("distribution", {}).items()
+        }
+        counter_names = ("total_draft_tokens", "total_accepted_tokens")
+        deltas: dict[str, int] = {}
+        for name in counter_names:
+            old = int(before.get(name, 0)) if before_enabled else 0
+            new = int(after.get(name, 0))
+            if new < old:
+                raise RuntimeError(
+                    f"speculative counter {name} regressed from {old} to {new}"
+                )
+            deltas[name] = new - old
+
+        distribution_delta: dict[int, int] = {}
+        for position in sorted(set(before_distribution) | set(after_distribution)):
+            old = before_distribution.get(position, 0) if before_enabled else 0
+            new = after_distribution.get(position, 0)
+            if new < old:
+                raise RuntimeError(
+                    "speculative distribution counter "
+                    f"{position} regressed from {old} to {new}"
+                )
+            distribution_delta[position] = new - old
+
+        total_steps = sum(distribution_delta.values())
+        draft_tokens = deltas["total_draft_tokens"]
+        accepted_tokens = deltas["total_accepted_tokens"]
+        metrics = {
+            "rollout/spec_enabled": 1.0,
+            "rollout/spec_total_steps": float(total_steps),
+            "rollout/spec_total_draft_tokens": float(draft_tokens),
+            "rollout/spec_total_accepted_tokens": float(accepted_tokens),
+            "rollout/spec_acceptance_rate": (
+                accepted_tokens / draft_tokens if draft_tokens else 0.0
+            ),
+            "rollout/spec_acceptance_length": (
+                1 + accepted_tokens / total_steps if total_steps else 0.0
+            ),
+        }
+        for position, count in distribution_delta.items():
+            metrics[f"rollout/spec_distribution_count/{position}"] = float(count)
+            metrics[f"rollout/spec_distribution_percent/{position}"] = (
+                count / total_steps if total_steps else 0.0
+            )
+        return metrics
+
+    def _reset_rollout_spec_tracking(self) -> None:
+        """Start a new rollout-server cumulative-counter lifetime."""
+        self._last_rollout_spec_metrics = {}
+        self._last_rollout_spec_snapshot = None
+
+    def _get_rollout_spec_statistics(self) -> dict[str, Any]:
+        manager = getattr(self, "_ray_rollout_mgr", None)
+        get_statistics = getattr(manager, "get_mtp_statistics", None)
+        if get_statistics is None:
+            return {"enabled": False}
+        return get_statistics()
+
     def _collect_sync_rollout_and_sleep(self, step: int, num_generations: int) -> tuple:
-        """Run the exclusive one-GPU rollout phase and release target residency."""
+        """Collect rollout *step* on the pair produced by updates ``< step``.
+
+        Thus step 0 measures the initial policy and initial draft, while step 1
+        measures the pair published by update 0. MTP counters are cumulative
+        across sleep/refit, so snapshots immediately around collection are
+        subtracted without resetting any server.
+        """
         if self.config.policy.draft.enabled:
             self._release_actor_cached_memory()
+        before = self._get_rollout_spec_statistics()
+        previous_after = getattr(self, "_last_rollout_spec_snapshot", None)
+        if previous_after is not None:
+            try:
+                self._rollout_spec_metrics(previous_after, before)
+            except RuntimeError as exc:
+                self._last_rollout_spec_metrics = {
+                    "rollout/spec_enabled": 0.0,
+                    "rollout/spec_valid": 0.0,
+                }
+                message = (
+                    f"speculative counters before rollout step {step} regressed: {exc}"
+                )
+                logger.error(message)
+                self._ray_vllm_engine.sleep()
+                raise RuntimeError(message) from exc
+        generation_start = time.time()
         rollout = self._collect_rollout_batch(step, num_generations)
+        self._last_sync_rollout_gen_time = time.time() - generation_start
+        after = self._get_rollout_spec_statistics()
         self._ray_vllm_engine.sleep()
+        try:
+            self._last_rollout_spec_metrics = self._rollout_spec_metrics(before, after)
+        except RuntimeError:
+            self._last_rollout_spec_metrics = {
+                "rollout/spec_enabled": 0.0,
+                "rollout/spec_valid": 0.0,
+            }
+            raise
+        self._last_rollout_spec_snapshot = after
         return rollout
 
     def _setup_ray_atom_rollout(
         self, model_name: str, vcfg: Any, atom_cfg: Any
     ) -> None:
         """Build colocated ATOM rollout replicas + client on the Ray controller path."""
+        self._reset_rollout_spec_tracking()
         from atomrl.engine.inference.atom_ray_server import ATOMReplicaManager
         from atomrl.engine.inference.vllm_http_engine import VLLMHttpEngine
 
@@ -2881,6 +3019,8 @@ class RLTrainer:
         return (best[0], str(best[1])) if best else None
 
     def _try_resume_ray_checkpoint(self) -> None:
+        # A resumed rollout pool starts a new cumulative-counter lifetime.
+        self._reset_rollout_spec_tracking()
         if self._actor_wg is None:
             return
         if not getattr(self.config.checkpointing, "resume", True):
@@ -6363,7 +6503,11 @@ class RLTrainer:
                 ground_truths_expanded = ground_truths * num_generations
                 rollout_ragged = {}
             if self._rollout_pipeline is None:
-                gen_time = time.time() - gen_t0
+                gen_time = (
+                    self._last_sync_rollout_gen_time
+                    if use_ray_rollout
+                    else time.time() - gen_t0
+                )
                 self._insight_span(insight_stages.STAGE_GEN, gen_t0, gen_time, step)
             else:
                 # The learner's starvation; generation itself overlaps training.
@@ -6651,6 +6795,8 @@ class RLTrainer:
                 metrics.update(_position_mismatch_metrics)
             if _r3_verify_metrics:
                 metrics.update(_r3_verify_metrics)
+            if use_ray_rollout and self._rollout_pipeline is None:
+                metrics.update(self._last_rollout_spec_metrics)
 
             total_tok = int(seq_mask.sum().item())
             prompt_tok = int(sum(prompt_lengths))
