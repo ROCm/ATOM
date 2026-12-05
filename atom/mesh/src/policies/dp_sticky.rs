@@ -25,6 +25,7 @@ pub(crate) const NO_SESSION: &str = "no_session";
 const DP_STICKY: SessionProfile = SessionProfile {
     name: "dp_sticky",
     result_as_branch: true,
+    moves_sessions: false,
 };
 
 impl SessionAffinityPolicy {
