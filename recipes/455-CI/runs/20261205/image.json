@@ -1,0 +1,18 @@
+{
+ "image": "rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261205",
+ "digest": "sha256:fe8e84f5c6919227a64b24c94e0bd0a685516e90546777fa1ad4f73543e4a36e",
+ "base_image": "rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261202",
+ "atom": {
+  "commit": "533f817edd3ea7961f8699335973f4376c666cd7",
+  "date": "2026-12-05",
+  "title": "perf(engine): workers send outputs from the main thread; KV progress doorbell gets its own channel (#4226)"
+ },
+ "aiter": {
+  "commit": "e161aeea81b4f975313f42529a1c73cab1f5c096",
+  "date": "2026-12-04",
+  "title": "[Config] [Tuning] Kimi-K3.1: bf16 GEMM rows for the folded DSA decode query (N=6912 K=1536) (#8687)"
+ },
+ "dependency_changes": [
+  "flydsl 0.5.3 -> 0.5.5 (aiter main pin)"
+ ]
+}
