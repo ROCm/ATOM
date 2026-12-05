@@ -6,7 +6,14 @@ MiniMax-M3.1 TP4 shapes: `TPMegaMoE` (routing, MXFP8 shared expert, in-kernel
 all-reduce, pad rows) against an fp32 reference and the standard path at 1 to
 8192 rows (small-M, LB from 6144, big-M at 8192); equal outputs on every rank,
 no watchdog bit; no memory kept per row count; CUDA-graph replay against eager,
-graphs of several row counts interleaved with eager steps.
+graphs of several row counts interleaved with eager steps. With aiter's small-M
+entries (`MegaMoeTP.small_weights` / `forward_small`, the decode-size chain a
+paired block runs): its TP-partial output, all-reduced as the next input norm
+does, against an fp32 reference at its precision (MXFP4 routed, MXFP8 shared
+activations) at 8 / 64 / 128 rows, NaN pad rows masked to
+zero, and graph replay against eager. The chain is A4W4 by design (MXFP4 input
+and hidden activations, MXFP8 for the shared expert's), so it is gated on a
+reference at that precision; its gap to the fp32 truth (~0.17) is printed only.
 """
 
 import os
@@ -17,6 +24,7 @@ from types import SimpleNamespace
 import pytest
 
 ROWS = (1, 3, 4, 13, 16, 64, 100, 256, 257, 512, 1024, 4096, 7168, 8192)
+SMALL_ROWS = (8, 64, 128)
 GRAPH_ROWS = (3, 16, 256, 512)
 HIDDEN, INTER_GLOBAL, ROUTED, TOP_K, LIMIT, SCALE = 6144, 3072, 128, 4, 7.0, 2.0
 # Relative L2: MegaMoE vs the standard path below 256 rows (both bf16
@@ -53,6 +61,7 @@ def test_tp_mega_moe_matches_the_standard_path_on_gfx950():
         cmd, check=False, env=env, capture_output=True, text=True, timeout=3600
     )
     assert done.returncode == 0, done.stdout[-4000:] + done.stderr[-4000:]
+    print(done.stdout[-4000:])  # the per-check lines, under pytest -s
 
 
 # -- worker (one process per GPU) ----------------------------------------------
@@ -126,6 +135,39 @@ def _fp4_round(x):
     return _dequant4(q, scale, rows, cols)[0]
 
 
+def _fp4_round_even(x):
+    """x through MXFP4 the way the small-M chain quantizes (aiter's
+    `_fp4_quant_dequant`): the Quark even E8M0 per 32, then round-to-nearest-
+    even onto the e2m1 grid, saturating at 6."""
+    import torch
+
+    g = x.float().reshape(*x.shape[:-1], -1, 32)
+    amax = g.abs().amax(-1, keepdim=True).contiguous()
+    e = ((amax.view(torch.int32) - 0xE00000) >> 23).clamp(min=1)
+    s = torch.ldexp(torch.ones_like(amax), e.long() - 127)
+    q = (g / s).abs().clamp(max=6.0).contiguous()
+    edges = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], device=x.device)
+    ties_up = torch.tensor([0, 1, 0, 1, 0, 1, 0], device=x.device, dtype=torch.bool)
+    idx = torch.searchsorted(edges, q)
+    at = idx.clamp(max=6)
+    idx = idx + ((idx < 7) & (q == edges[at]) & ties_up[at]).long()
+    grid = torch.tensor((0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0), device=x.device)
+    return (grid[idx] * torch.sign(g) * s).view(x.shape)
+
+
+def _fp8_round(x):
+    """x through MXFP8 (e4m3 per 32, as the small-M chain quantizes the shared
+    expert's activations)."""
+    import torch
+
+    rows, cols = x.shape
+    blk = x.float().view(rows, cols // 32, 32)
+    e = torch.ceil(torch.log2(blk.abs().amax(-1).clamp_min(1e-30) / 448.0))
+    s = torch.exp2(e.clamp(-127, 127))[..., None]
+    q = (blk / s).clamp(-448, 448).to(torch.float8_e4m3fn).float()
+    return (q * s).view(rows, cols)
+
+
 def _swiglu_oai(h, inter):
     import torch
 
@@ -133,12 +175,14 @@ def _swiglu_oai(h, inter):
     return g * torch.sigmoid(1.702 * g) * (u + 1.0)
 
 
-def _truth(w, inter, x, weights, ids, a4=False):
+def _truth(w, inter, x, weights, ids, a4=False, shared_rnd=None, routed_rnd=None):
     """fp32 partial sum of this rank's slice, routed + shared expert; ``a4``:
-    every GEMM's activations through MXFP4, as the a4w4 tiers run them."""
+    every GEMM's activations through MXFP4, as the a4w4 tiers run them;
+    ``shared_rnd``: the shared expert's activations through that instead."""
     import torch
 
-    rnd = _fp4_round if a4 else (lambda t: t.float())
+    rnd = routed_rnd or (_fp4_round if a4 else (lambda t: t.float()))
+    x_in = x
     x = rnd(x)
     out = torch.zeros(x.shape, dtype=torch.float32, device=x.device)
     for e in range(ROUTED):
@@ -156,7 +200,7 @@ def _truth(w, inter, x, weights, ids, a4=False):
         )[0]
         act = rnd(_swiglu_oai(x[tok] @ a.t(), inter))
         out.index_add_(0, tok, (act @ b.t()) * weights[tok, slot, None])
-    return out + _shared(w, inter, x, rnd)
+    return out + _shared(w, inter, x_in, shared_rnd or rnd)
 
 
 def _shared(w, inter, x, rnd=lambda t: t.float()):
@@ -428,6 +472,108 @@ def _worker():
         )
     if not graphs_ok:
         failures.append("graphs")
+
+    # The decode-size chain (`MiniMaxM3MoE._tp_small_forward`): router GEMM
+    # from the activations, TP-partial output the next input norm all-reduces.
+    if all(
+        hasattr(MegaMoeTP, n) for n in ("small_weights", "small_ok", "forward_small")
+    ):
+        gate = (
+            torch.randn((ROUTED, HIDDEN), dtype=torch.bfloat16, device=device)
+            * HIDDEN**-0.5
+        )
+        dist.broadcast(gate, src=0)
+        # A bias that picks the same 4 experts on every row: the selection
+        # cannot flip on rounding, so a gross error stands out; the top-k
+        # weights still follow each row's logits. (aiter's kernel tests cover
+        # the router's selection.)
+        pick = torch.zeros(ROUTED, device=device)
+        pick[torch.tensor([3, 40, 77, 120], device=device)] = 2.0
+        small = MegaMoeTP.small_weights(w.sh1, w.sh1s, w.sh2, w.sh2s, gate, pick)
+
+        def chain(x, valid=None):
+            return MegaMoeTP.forward_small(
+                x, layer.w13_weight, layer.w13_weight_scale, layer.w2_weight,
+                layer.w2_weight_scale, small, SCALE, num_valid_rows=valid,
+            )  # fmt: skip
+
+        for rows in SMALL_ROWS:
+            assert MegaMoeTP.small_ok(rows), rows
+            x = inputs(rows, torch.Generator(device=device).manual_seed(91 + rows))[0]
+            out = chain(x).float()
+            dist.all_reduce(out)
+            weights = torch.empty((rows, TOP_K), dtype=torch.float32, device=device)
+            ids = torch.empty((rows, TOP_K), dtype=torch.int32, device=device)
+            logits = (x.float() @ gate.float().t()).to(torch.bfloat16)
+            topk_gating(weights, ids, logits, pick, True, 1.0, score_func="sigmoid")
+            # The chain's precision (aiter's own logical reference): routed
+            # activations through MXFP4, the shared expert's through MXFP8.
+            truth = _truth(
+                w, inter, x, weights * SCALE, ids,
+                routed_rnd=_fp4_round_even, shared_rnd=_fp8_round,
+            )  # fmt: skip
+            dist.all_reduce(truth)
+            err = rel_l2(out, truth)
+            plain = _truth(w, inter, x, weights * SCALE, ids)  # (logged for scale)
+            dist.all_reduce(plain)
+            err_plain = rel_l2(out, plain)
+            # Pad rows past the step's real count: NaN in, exact zeros out, and
+            # the real rows unchanged.
+            valid = rows // 2
+            xp = x.clone()
+            xp[valid:] = float("nan")
+            n = torch.tensor([valid], dtype=torch.int32, device=device)
+            padded = chain(xp, n).float()
+            dist.all_reduce(padded)
+            pad_ok = bool((padded[valid:] == 0).all()) and bool(
+                torch.isfinite(padded[:valid]).all()
+            )
+            pad_err = rel_l2(padded[:valid], truth[:valid])
+            ok = err <= 0.02 and pad_ok and pad_err <= 0.02
+            if rank == 0:
+                print(
+                    f"small-M rows={rows:3d} chain-vs-truth={err:.4f} "
+                    f"chain-vs-fp32={err_plain:.4f} "
+                    f"pad rows zero={pad_ok} real-rows-vs-truth={pad_err:.4f} "
+                    f"bound=0.02 {'ok' if ok else 'FAIL'}",
+                    flush=True,
+                )
+            if not ok:
+                failures.append(f"small{rows}")
+
+        # Graph replay of the chain (with the pad mask) == eager.
+        rows = SMALL_ROWS[1]
+        gen = torch.Generator(device=device).manual_seed(13)
+        cases = [inputs(rows, gen)[0] for _ in range(2)]
+        static = cases[0].clone()
+        n = torch.tensor([rows - 3], dtype=torch.int32, device=device)
+        eager = [chain(c, n).clone() for c in cases]
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            chain(static, n)
+        torch.cuda.current_stream().wait_stream(s)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = chain(static, n)
+        replay = 0.0
+        for k in (1, 0, 1):
+            static.copy_(cases[k])
+            graph.replay()
+            replay = max(replay, rel_l2(captured, eager[k]))
+        torch.cuda.synchronize()
+        ok = replay <= GRAPH_REPLAY_BOUND
+        if rank == 0:
+            print(
+                f"small-M graph replay-vs-eager {replay:.2e} "
+                f"(bound {GRAPH_REPLAY_BOUND:.0e}) {'ok' if ok else 'FAIL'}",
+                flush=True,
+            )
+        if not ok:
+            failures.append("small-graph")
+    elif rank == 0:
+        print("small-M: aiter without MegaMoeTP's small-M entries, skipped", flush=True)
 
     fail = torch.tensor([len(failures)], device=device)
     dist.all_reduce(fail, op=dist.ReduceOp.MAX)
