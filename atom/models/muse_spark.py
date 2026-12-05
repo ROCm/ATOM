@@ -60,7 +60,12 @@ from atom.models.muse_spark_math import (
     post_expert_combine,
     residual_gate_coeffs,
 )
-from atom.models.muse_spark_slots import has_native_slots, muse_native_slots
+from atom.models.muse_spark_slots import (
+    has_native_slots,
+    has_native_slots_ep,
+    muse_native_slots,
+    muse_native_slots_ep,
+)
 from atom.models.utils import IntermediateTensors, make_layers, maybe_prefix
 from atom.plugin.prepare import is_plugin_mode
 from atom.utils import envs
@@ -525,12 +530,20 @@ class MuseSparkMoE(nn.Module):
             and method.is_guinterleave
             and has_native_slots()
         )
+        # Under EP the experts take the top-k ids and the unexpanded rows too:
+        # "mxfp4" (AITER's grouped a8w4 GEMM) or "bf16" (the grouped a16w16
+        # GEMMs); "" keeps the pre-expanded top-1 slots through FusedMoE.
+        self.ep_slots = self._ep_slots_kind(method)
+        if self.ep_slots == "bf16":
+            from atom.models.muse_spark_bf16 import muse_bf16_slots_ep
+
+            self._bf16_slots_ep = muse_bf16_slots_ep
         if self.experts.use_ep and prefix.rsplit(".", 2)[-2] in {"0", "1", "61"}:
             ex = self.experts
             owned = torch.where(ex.expert_map >= 0)[0].tolist()
             logging.getLogger("atom").info(
                 "Muse EP placement %s rank=%d/%d expert_tp=%d owned=%d ids=%d..%d "
-                "w13=%s w2=%s method=%s",
+                "w13=%s w2=%s method=%s ep_slots=%s",
                 prefix,
                 ex.ep_rank,
                 ex.ep_size,
@@ -541,6 +554,7 @@ class MuseSparkMoE(nn.Module):
                 tuple(ex.w13_weight.shape),
                 tuple(ex.w2_weight.shape),
                 type(ex.quant_method).__name__,
+                self.ep_slots or "expanded",
             )
         unsupported = _slot_moe_unsupported(self.experts, atom_config)
         if unsupported:
@@ -552,6 +566,46 @@ class MuseSparkMoE(nn.Module):
             quant_config=atom_config.quant_config,
             prefix=f"{prefix}.post_expert_proj",
         )
+
+    def _ep_slots_kind(self, method) -> str:
+        """Which EP expert call takes the top-k ids directly, or "" for none.
+
+        Plain EP only: experts whole on each rank (expert TP 1), no DP and no
+        all-to-all kernel, the FlyDSL / grouped GEMM paths rather than the
+        Triton MoE. ``ATOM_MUSE_EP_SLOTS=0`` keeps the expanded slots."""
+        ex = self.experts
+        if (
+            os.environ.get("ATOM_MUSE_EP_SLOTS", "1") == "0"
+            or get_gfx() != "gfx1250"
+            or self.top_k != 8
+            or not ex.use_ep
+            or ex.tp_size != 1
+            or ex.dp_size != 1
+            or ex.expert_map is None
+            or ex.has_bias
+            or getattr(method, "fused_experts", None) is not None
+        ):
+            return ""
+        from atom.models.muse_spark_bf16 import MuseSparkBF16MoEMethod
+
+        if isinstance(method, MuseSparkBF16MoEMethod):
+            return "bf16"
+        if (
+            isinstance(method, Mxfp4MoEMethod)
+            and ex.expert_mask is not None
+            and method.quant_type.value == QuantType.per_1x32.value
+            and not method.intermediate_pad
+            and not method.static_input_scales
+            and not method.fp8_activations
+            and method.is_guinterleave
+            and not getattr(method, "use_triton", False)
+            and not getattr(method, "use_triton_ep", False)
+            and not getattr(method, "use_triton_decode", False)
+            and not getattr(method, "use_flydsl_herd", False)
+            and has_native_slots_ep()
+        ):
+            return "mxfp4"
+        return ""
 
     def _route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if (
@@ -617,6 +671,22 @@ class MuseSparkMoE(nn.Module):
                 ex.w2_weight,
                 ex.w13_weight_scale,
                 ex.w2_weight_scale,
+            )
+        elif self.ep_slots == "mxfp4":
+            ex = self.experts
+            y = muse_native_slots_ep(
+                h,
+                ids.to(torch.int32),
+                ex.w13_weight,
+                ex.w2_weight,
+                ex.w13_weight_scale,
+                ex.w2_weight_scale,
+                ex.expert_mask,
+            )
+        elif self.ep_slots == "bf16":
+            ex = self.experts
+            y = self._bf16_slots_ep(
+                h, ids.to(torch.int32), ex.w13_weight, ex.w2_weight, ex.expert_map
             )
         else:
             slots = h.repeat_interleave(self.top_k, dim=0)

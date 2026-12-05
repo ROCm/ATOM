@@ -92,3 +92,112 @@ def _run(
 
 
 muse_native_slots = direct_register_custom_op("muse_native_slots", _run, [], _fake)
+
+
+def has_native_slots_ep() -> bool:
+    """Whether AITER's grouped a8w4 GEMM returns unweighted slots under EP."""
+    if not has_native_slots():
+        return False
+    from aiter.ops.flydsl import grouped_moe_gfx1250
+
+    return bool(getattr(grouped_moe_gfx1250, "GROUPED_RETURN_SLOTS_EP", False))
+
+
+def _valid_rows(rows: int) -> torch.Tensor | None:
+    """The pass's real row count on the device when ``rows`` are its rows."""
+    from atom.utils.forward_context import pass_scheduled_tokens_gpu
+
+    try:
+        return pass_scheduled_tokens_gpu(rows)
+    except AssertionError:  # no forward context (operator tests)
+        return None
+
+
+def _fake_ep(
+    x: torch.Tensor,
+    ids: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    s1: torch.Tensor,
+    s2: torch.Tensor,
+    expert_mask: torch.Tensor,
+) -> torch.Tensor:
+    return x.new_empty((ids.numel(), x.shape[1]))
+
+
+def _run_ep(
+    x: torch.Tensor,
+    ids: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    s1: torch.Tensor,
+    s2: torch.Tensor,
+    expert_mask: torch.Tensor,
+) -> torch.Tensor:
+    """EP variant of ``muse_native_slots``: ``ids`` are global, ``w1``/``w2``
+    hold this rank's experts, and a slot routed to another rank's expert comes
+    back as zeros, so the per-slot combine runs before the EP all-reduce.
+
+    Rows of tokens past the pass's real row count are skipped and left
+    unwritten; the forward discards those tokens."""
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import (
+        _slot_unit_weights,
+        grouped_gemm_gfx1250_a8w4,
+    )
+
+    if ids.numel() == 0:
+        return _fake_ep(x, ids, w1, w2, s1, s2, expert_mask)
+    tokens, topk = ids.shape
+    weights = _slot_unit_weights(tokens, topk, x.device)
+    out = grouped_gemm_gfx1250_a8w4(
+        x,
+        w1,
+        w2,
+        weights,
+        ids,
+        E=w1.shape[0],
+        model_dim=x.shape[1],
+        inter_dim=w1.shape[1] // 2,
+        dtype=x.dtype,
+        activation=ActivationType.Silu,
+        quant_type=QuantType.per_1x32,
+        q_dtype_a=dtypes.fp4x2,
+        q_dtype_w=dtypes.fp4x2,
+        isG1U1=True,
+        doweight_stage1=False,
+        w1_scale=s1,
+        w2_scale=s2,
+        expert_mask=expert_mask,
+        hidden_pad=0,
+        intermediate_pad=0,
+        bias1=None,
+        bias2=None,
+        num_local_tokens=_valid_rows(tokens),
+        return_slots=True,
+    )
+    if out is None:
+        # An AITER runtime configuration declined the grouped backend: run the
+        # pre-expanded top-1 slots through fused_moe, as FusedMoE would.
+        from aiter.fused_moe import fused_moe
+        from aiter.ops.flydsl.moe_common import GateMode
+
+        rows = ids.reshape(-1, 1)
+        return fused_moe(
+            x.repeat_interleave(topk, dim=0),
+            w1,
+            w2,
+            weights.reshape(-1, 1),
+            rows,
+            expert_mask=expert_mask,
+            activation=ActivationType.Silu,
+            quant_type=QuantType.per_1x32,
+            w1_scale=s1,
+            w2_scale=s2,
+            gate_mode=GateMode.INTERLEAVE.value,
+        )
+    return out
+
+
+muse_native_slots_ep = direct_register_custom_op(
+    "muse_native_slots_ep", _run_ep, [], _fake_ep
+)
