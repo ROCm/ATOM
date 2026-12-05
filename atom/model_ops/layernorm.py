@@ -14,6 +14,7 @@ from aiter import (
     rmsnorm2d_fwd_with_add,
 )
 from aiter.dist.parallel_state import get_tensor_model_parallel_world_size
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.fused_qk_rmsnorm_group_quant import (
     fused_qk_rmsnorm_group_quant,
@@ -1172,8 +1173,20 @@ def fused_allreduce_gemma_rms_norm_quant(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
     norm: GemmaRMSNorm,
+    quant_type: str = "per_token",
+    quant_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """MiniMax-M3 helper for AR + Gemma RMSNorm + per-token FP8 quant."""
+    """MiniMax-M3 helper for AR + Gemma RMSNorm + quant: (values, scales,
+    residual). ``(quant_type, quant_dtype)`` as aiter's fused op takes them:
+    ``"per_token"`` FP8 (the default, one scale a row), or ``"per_1x32"`` with
+    ``torch.float8_e4m3fn``, MXFP8 (row-major group-32 E8M0 scales).
+    At TP 1 the norm and then the same quant, in launches of their own."""
+    mxfp8 = quant_type == "per_1x32" and quant_dtype == torch.float8_e4m3fn
+    if not mxfp8 and (quant_type, quant_dtype) != ("per_token", None):
+        raise ValueError(
+            f"no fused AR + Gemma RMSNorm quant {quant_type} {quant_dtype}: "
+            "per_token FP8, or per_1x32 float8_e4m3fn (MXFP8)"
+        )
     if get_tensor_model_parallel_world_size() > 1:
         out_fp8, residual_out, scale_out = (
             tensor_model_parallel_fused_allreduce_rmsnorm_quant(
@@ -1181,21 +1194,44 @@ def fused_allreduce_gemma_rms_norm_quant(
                 residual,
                 norm.weight,
                 norm.variance_epsilon,
-                quant_type="per_token",
+                quant_type=quant_type,
                 gemma_norm=True,
+                quant_dtype=quant_dtype,
             )
         )
         return out_fp8, scale_out, residual_out
 
-    from aiter import get_hip_quant
-    from aiter.utility.dtypes import fp8
-
     normed, residual_out = norm(hidden_states, residual)
-    out_fp8, scale_out = get_hip_quant(QuantType.per_Token)(
-        normed,
-        quant_dtype=fp8,
-    )
+    if mxfp8:
+        from atom.model_ops.blockscale import quantize_fp8
+
+        out_fp8, scale_out = quantize_fp8(normed)
+    else:
+        from aiter import get_hip_quant
+        from aiter.utility.dtypes import fp8
+
+        out_fp8, scale_out = get_hip_quant(QuantType.per_Token)(
+            normed,
+            quant_dtype=fp8,
+        )
     return out_fp8, scale_out, residual_out
+
+
+def fused_allreduce_gemma_rms_norm_mxfp8_supported(linear: nn.Module) -> bool:
+    """Whether aiter's AR + Gemma RMSNorm + MXFP8 op can feed ``linear``: this
+    is the arch it was validated on (its E4M3 / E8M0 bytes
+    equal the separate norm and ``quantize_fp8``), and ``linear`` reads native
+    E4M3FN with row-major group-32 E8M0 scales.
+
+    Everything read here is fixed when the linear is built: ``LinearBase`` sets
+    ``native_a8_group_rows`` only for native ``per_1x32`` E4M3FN and W4A8 FP4
+    weights (never FNUZ), and the dtype check leaves out the FP4 ones."""
+    return (
+        get_gfx_runtime() == "gfx1250"
+        and linear.native_a8_group_rows is not None
+        and linear.params_dtype == torch.float8_e4m3fn
+        and not linear.runs_bf16
+    )
 
 
 # ---------------------------------------------------------------------------
