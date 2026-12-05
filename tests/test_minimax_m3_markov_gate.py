@@ -241,3 +241,22 @@ def test_the_persistent_block_is_built_only_at_tp4(world, T_):
         mp = load("atom.model_ops.dspark_markov_persistent")
     group = SimpleNamespace(world_size=world, rank_in_group=0, cpu_group=None)
     assert mp.MarkovPersistent.build(T_, group, "cpu") is None
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_the_persistent_block_has_an_off_switch(monkeypatch, m, flag):
+    """``ATOM_DSPARK_MARKOV_PERSISTENT=0`` builds nothing, so the block op is
+    called with ``persistent=None`` and keeps the per-position launches."""
+    built = object()
+    monkeypatch.setattr(
+        m.dspark, "envs", SimpleNamespace(ATOM_DSPARK_MARKOV_PERSISTENT=flag)
+    )
+    monkeypatch.setattr(m.dspark, "get_tp_group", lambda: object())
+    monkeypatch.setattr(
+        m.dspark.MarkovPersistent, "build", staticmethod(lambda *a: built)
+    )
+    model = _model(m)
+    model.max_num_seqs = 4
+    monkeypatch.setattr(model, "_sharded_markov_sample", lambda: True)
+    model._alloc_markov_block(T, "cpu")
+    assert model._mk_persistent is (built if flag else None)

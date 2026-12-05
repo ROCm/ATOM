@@ -951,6 +951,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSPARK_FUSED_MARKOV_SAMPLE": lambda: (
         os.getenv("ATOM_DSPARK_FUSED_MARKOV_SAMPLE", "1") == "1"
     ),
+    # MiniMax-M3.1's sharded greedy DSpark block (TP 4, up to 64 requests,
+    # up to 8 positions, Markov rank 256) in one persistent launch per rank
+    # (`dspark_markov_persistent`): the ranks push each position's packed
+    # (max, id) words into each other's slots over HIP IPC instead of a launch
+    # and an all-gather per position. The same ids. "0" keeps the per-position
+    # launches. Read when the block buffers are built (eagerly, before capture).
+    "ATOM_DSPARK_MARKOV_PERSISTENT": lambda: (
+        os.getenv("ATOM_DSPARK_MARKOV_PERSISTENT", "1") == "1"
+    ),
     # Lossless speculative sampling: the DSpark draft samples its block from q
     # and the verify accepts by the probability ratio (u * q < p). Off by
     # default; needs an aiter with ROCm/aiter#6954 under TP; where it arms,
