@@ -78,13 +78,15 @@ def test_hash_changes_with_the_m3_mxfp8_hand_offs(monkeypatch):
     # TBO) change the traced graph.
     from atom import config
 
-    monkeypatch.delenv("AITER_FLY_AR_PULL_MXFP8", raising=False)
+    monkeypatch.setattr(config, "_m3_pull_mxfp8", lambda: False)
     monkeypatch.setattr(config, "_m3_attn_qout_kernel", lambda: False)
     base = _hash()
     tp8 = _hash(tensor_parallel_size=8)
     monkeypatch.setattr(config, "_m3_attn_qout_kernel", lambda: True)
     qout = _hash()
     assert _hash(tensor_parallel_size=8) == tp8  # TP8: never taken
-    monkeypatch.setenv("AITER_FLY_AR_PULL_MXFP8", "1")
+    # the capability, not the flag: an aiter that gains (or loses) the pull
+    # MXFP8 kernels under the same AITER_FLY_AR_PULL_MXFP8 changes the key
+    monkeypatch.setattr(config, "_m3_pull_mxfp8", lambda: True)
     pull = _hash()
     assert len({base, qout, pull, _hash(enable_tbo=True)}) == 4

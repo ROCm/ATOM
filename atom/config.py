@@ -2301,6 +2301,17 @@ def _m3_attn_qout_kernel() -> bool:
     return kernel_served()
 
 
+def _m3_pull_mxfp8() -> bool:
+    """aiter's pull AR + Gemma RMSNorm writes the MXFP8 output here
+    (``layernorm._aiter_pull_mxfp8``: kernels present and opted in); False
+    without a usable aiter."""
+    try:
+        from atom.model_ops.layernorm import _aiter_pull_mxfp8
+    except ImportError:
+        return False
+    return _aiter_pull_mxfp8()
+
+
 @dataclass
 class Config:
     model: str
@@ -4066,7 +4077,7 @@ class Config:
         factors.append(
             getattr(self, "tensor_parallel_size", None) == 4 and _m3_attn_qout_kernel()
         )
-        factors.append(os.environ.get("AITER_FLY_AR_PULL_MXFP8", "").strip() == "1")
+        factors.append(_m3_pull_mxfp8())
         # TBO keeps that norm bf16 (MiniMaxM3DecoderLayer._fused_ar_mxfp8), so
         # it decides the same output contract.
         factors.append(bool(getattr(self, "enable_tbo", False)))
