@@ -119,11 +119,9 @@ def dspark_window_ring(config) -> DSparkWindowRing | None:
     """The ring this deployment runs, or None for any draft other than the
     released sliding-window one."""
     spec = getattr(config, "speculative_config", None)
-    if spec is None or spec.method != "dspark":
-        return None
-    hf = spec.draft_model_hf_config
+    hf = getattr(spec, "draft_model_hf_config", None)
     archs = tuple(getattr(hf, "architectures", None) or ())
-    if not any(a in RING_DRAFT_ARCHS for a in archs):
+    if not any(a in RING_DRAFT_ARCHS for a in archs) or spec.method != "dspark":
         return None
     from atom.config import kv_cache_torch_dtype
 
