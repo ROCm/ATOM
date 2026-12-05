@@ -51,6 +51,20 @@ def sleep_keeps_memory_resident(runner) -> bool:
     )
 
 
+def kv_pool_resident(runner) -> bool:
+    """Whether *runner* holds a KV pool: its own paged buffer (``runner.kv_cache``),
+    or one its attention builder owns (DeepSeek-V4.1 allocates its arena in
+    ``allocate_per_req_cache`` and ``runner.kv_cache`` is never set).
+
+    Where sleep and wake look for "is there a pool to release / to recapture
+    against", so a builder-owned pool is released and brought back like the runner's.
+    """
+    if getattr(runner, "kv_cache", None) is not None:
+        return True
+    builder = getattr(runner, "attn_metadata_builder", None)
+    return builder is not None and builder.holds_kv_pool()
+
+
 def release_cudagraphs(runner) -> None:
     """Drop every captured graph *runner* holds, and mark them for recapture.
 
@@ -154,7 +168,9 @@ class MemoryManagerMixin:
       - self.device (torch.device)
       - self.config (Config) — with num_kvcache_blocks and
         sleep_keeps_memory_resident
-      - self.kv_cache — KV cache tensor
+      - self.kv_cache — KV cache tensor (absent when the attention builder owns
+        the pool, as DeepSeek-V4.1's does: ``attn_metadata_builder.holds_kv_pool``,
+        ``clear_kv_pools``, ``release_kv_pools``)
       - self.enforce_eager (bool)
       - self.label (str)
       - self.tokenID_processor — tokenIDProcessor instance
@@ -180,10 +196,15 @@ class MemoryManagerMixin:
         return (m for m in self.model.modules() if hasattr(m, "resume_weight_memory"))
 
     def clear_kv_cache(self) -> bool:
-        kv = self.kv_cache
+        kv = getattr(self, "kv_cache", None)
         if kv is None:
             kv = getattr(self, "_kv_cache_backup", None)
         if kv is None:
+            # A pool the attention builder owns (a no-op where it holds none).
+            builder = getattr(self, "attn_metadata_builder", None)
+            if builder is not None:
+                builder.clear_kv_pools()
+                torch.cuda.synchronize()
             return True
         kv.zero_()
         torch.cuda.synchronize()
@@ -291,7 +312,7 @@ class MemoryManagerMixin:
             module.resume_weight_memory()
 
     def _release_kv_cache(self) -> None:
-        if not hasattr(self, "kv_cache") or self.kv_cache is None:
+        if not kv_pool_resident(self):
             return
         if sleep_keeps_memory_resident(self):
             logger.info(
@@ -335,8 +356,9 @@ class MemoryManagerMixin:
             if owner is not None:
                 owner.release_kv_pools()
 
-        del self.kv_cache
-        self.kv_cache = None
+        if getattr(self, "kv_cache", None) is not None:
+            del self.kv_cache
+            self.kv_cache = None
         for attr in (
             "mamba_k_cache",
             "mamba_v_cache",
@@ -357,10 +379,7 @@ class MemoryManagerMixin:
     def _resume_kv_cache(self) -> None:
         # The matching half of the release guard: the pool was never freed, so
         # there is nothing to re-allocate and rebind.
-        if (
-            sleep_keeps_memory_resident(self)
-            and getattr(self, "kv_cache", None) is not None
-        ):
+        if sleep_keeps_memory_resident(self) and kv_pool_resident(self):
             return
 
         if (
@@ -412,7 +431,7 @@ class MemoryManagerMixin:
             return
         # Only recapture if both weights and KV cache are on GPU
         has_weights_on_gpu = any(p.is_cuda for p in self.model.parameters())
-        has_kv_cache = self.kv_cache is not None
+        has_kv_cache = kv_pool_resident(self)
         if not has_weights_on_gpu or not has_kv_cache:
             return
         logger.info(f"{self.label}: Recapturing CUDA graphs after sleep/wake cycle")
