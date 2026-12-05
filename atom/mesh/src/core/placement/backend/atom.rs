@@ -159,6 +159,15 @@ impl AtomAdapter {
             .is_some_and(|d| d.accepts && d.tp_size % prefill_tp == 0)
     }
 
+    /// Whether `prefill_url` hands every request off with its Complete, in a relay: it
+    /// reports no chunked-transfer template and takes no early handoff, so nothing of a
+    /// pair's decode is needed before then.
+    pub fn hands_off_at_complete(&self, prefill_url: &str) -> bool {
+        let info = &self.prefill_info;
+        let takes_early = self.early_handoff_enabled && info.early_handoff.contains(prefill_url);
+        !(info.chunked_transfer.contains_key(prefill_url) || takes_early)
+    }
+
     /// Requests with media take the response relay: decode needs the prompt
     /// ids prefill expands from the media and the handoff's `cache_seed`,
     /// which chunked mode starts decode without. ATOM's multimodal prefill
@@ -492,5 +501,21 @@ mod tests {
             assert_eq!(prefill["chunked_transfer"], true, "{prefill}");
             assert_eq!(decode["chunked_transfer"], true, "{decode}");
         }
+    }
+
+    #[test]
+    fn only_a_prefill_that_always_relays_hands_off_at_its_complete() {
+        let mut info = AtomPrefillInfo::default();
+        let template = json!({"remote_host": "10.0.0.1"});
+        info.chunked_transfer.insert("p-chunked".into(), template);
+        info.early_handoff.insert("p-early".into());
+        let adapter = AtomAdapter::new(Arc::new(info)).with_early_handoff(true);
+        assert!(adapter.hands_off_at_complete("p-relay"));
+        assert!(!adapter.hands_off_at_complete("p-chunked"));
+        assert!(!adapter.hands_off_at_complete("p-early"));
+        // With early handoff switched off in the router, its offer is never taken.
+        let adapter = adapter.with_early_handoff(false);
+        assert!(adapter.hands_off_at_complete("p-early"));
+        assert!(!adapter.hands_off_at_complete("p-chunked"));
     }
 }

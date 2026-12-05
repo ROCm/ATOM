@@ -23,6 +23,7 @@ mod a_pipeline_construction {
             ctx.worker_registry.clone(),
             ctx.policy_registry.clone(),
             false,
+            false,
         );
         let _ = p;
     }

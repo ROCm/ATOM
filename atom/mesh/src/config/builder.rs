@@ -178,6 +178,12 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Selects an ATOM gRPC pair's decode worker when its prefill completes.
+    pub fn atom_pd_decode_at_handoff(mut self, enable: bool) -> Self {
+        self.config.atom_pd_decode_at_handoff = enable;
+        self
+    }
+
     pub fn host<S: Into<String>>(mut self, host: S) -> Self {
         self.config.host = host.into();
         self

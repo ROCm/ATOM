@@ -45,4 +45,15 @@ pub trait PdPlanner: Send + Sync {
     ) -> Result<(PlacementPlan, Option<RouteLease>), PlacementError> {
         Ok((self.plan(req).await?, None))
     }
+
+    /// The decode worker of a pair whose plan left it to the prefill's handoff
+    /// (`PlacementPlan::Pair::decode_at_handoff`): the decode policy's selection among
+    /// the decode workers available when it is called. A planner whose plans leave none
+    /// has none to select.
+    async fn plan_decode(
+        &self,
+        _req: &RequestDescriptor<'_>,
+    ) -> Result<Arc<dyn Worker>, PlacementError> {
+        Err(PlacementError::NoDecodeWorkers)
+    }
 }

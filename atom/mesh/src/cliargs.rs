@@ -364,6 +364,14 @@ pub struct CliArgs {
     #[arg(long, default_value_t = false, help_heading = "PD Disaggregation")]
     pub atom_pd_concurrent: bool,
 
+    /// ATOM-only, gRPC workers: select a request's decode worker when its prefill
+    /// completes, not when the request arrives, so --decode-policy weighs the requests
+    /// the decode workers hold then and a request counts on its decode worker from
+    /// then. A prefill that may need its decode before it completes (chunked transfer,
+    /// early handoff) keeps its decode selected first, as does idx2idx rank mapping
+    #[arg(long, default_value_t = false, help_heading = "PD Disaggregation")]
+    pub atom_pd_decode_at_handoff: bool,
+
     /// Timeout in seconds for worker startup and registration
     #[arg(long, default_value_t = 1800, help_heading = "PD Disaggregation")]
     pub worker_startup_timeout_secs: u64,
@@ -728,6 +736,7 @@ impl CliArgs {
             .backend(self.backend.into())
             .atom_pd_rank_mapping_policy(atom_pd_rank_mapping_policy)
             .atom_pd_concurrent(self.atom_pd_concurrent)
+            .atom_pd_decode_at_handoff(self.atom_pd_decode_at_handoff)
             .policy(policy)
             .connection_mode(connection_mode)
             .host(&self.host)
@@ -887,6 +896,19 @@ mod tests {
         // The flag has no effect off the ATOM backend.
         let config = parse(&["atomesh", "--backend", "sglang", "--atom-pd-concurrent"]);
         assert!(config.atom_pd_concurrent && !config.atom_pd_concurrent_dispatch());
+    }
+
+    #[test]
+    fn atom_pd_decode_at_handoff_flag_maps_to_router_config() {
+        let parse = |args: &[&str]| {
+            CliArgs::try_parse_from(args)
+                .unwrap()
+                .to_router_config(Vec::new())
+                .unwrap()
+        };
+        assert!(!parse(&["atomesh"]).atom_pd_decode_at_handoff);
+        assert!(!CliArgs::default().atom_pd_decode_at_handoff);
+        assert!(parse(&["atomesh", "--atom-pd-decode-at-handoff"]).atom_pd_decode_at_handoff);
     }
 
     #[test]
@@ -1196,6 +1218,7 @@ impl Default for CliArgs {
             encode_policy: None,
             atom_pd_rank_mapping_policy: "none".to_string(),
             atom_pd_concurrent: false,
+            atom_pd_decode_at_handoff: false,
             worker_startup_timeout_secs: 1800,
             worker_startup_check_interval: 30,
             log_dir: None,

@@ -15,6 +15,8 @@ use std::task::{Context, Poll};
 use async_trait::async_trait;
 use futures::Stream;
 
+use crate::core::placement::traits::PdPlanner;
+use crate::core::placement::types::{PlacementError, RequestDescriptor};
 use crate::core::placement::PlacementPlan;
 use crate::core::Worker;
 use crate::policies::RouteLease;
@@ -29,6 +31,25 @@ use crate::routers::token_handle::token_handle::{TokenHandle, TokenSource};
 use crate::tokenizer::traits::Tokenizer;
 
 pub use pd_stream_merge::merge_pd_streams;
+
+/// Selects the decode worker of a placement that left it to its prefill's handoff
+/// (`PlacementPlan::decode_at_handoff`).
+pub(crate) struct DecodeAtHandoff<'a> {
+    pub planner: &'a dyn PdPlanner,
+    /// The request as its prefill was planned for it, less its prompt tokens.
+    pub request: RequestDescriptor<'a>,
+}
+
+impl DecodeAtHandoff<'_> {
+    /// The decode policy's selection now, for the request with the prompt `tokens`.
+    pub(crate) async fn select(&self, tokens: &[u32]) -> Result<Arc<dyn Worker>, PlacementError> {
+        let request = RequestDescriptor {
+            tokens: (!tokens.is_empty()).then_some(tokens),
+            ..self.request.clone()
+        };
+        self.planner.plan_decode(&request).await
+    }
+}
 
 #[async_trait]
 pub(crate) trait Dispatcher: Send + Sync {
@@ -49,13 +70,16 @@ pub(crate) trait Dispatcher: Send + Sync {
     /// [`Self::dispatch`] of a placement whose load dispatch takes (`holds_load`), with
     /// `lease`: the request in the record of the policy that selected the placement's
     /// prefill worker (`PdPlanner::plan_tracked`). Dispatch tells it when the prefill
-    /// completes, and drops it when the request leaves that worker.
+    /// completes, and drops it when the request leaves that worker. With `handoff`,
+    /// `placement` left its decode worker to the handoff, where dispatch selects it and
+    /// takes its load.
     async fn dispatch_tracked(
         &self,
         placement: &PlacementPlan,
         payload: &mut GenerationPayload,
         tokenizer: &Arc<dyn Tokenizer>,
         _lease: Option<RouteLease>,
+        _handoff: Option<&DecodeAtHandoff<'_>>,
     ) -> Result<TokenHandle, EngineError> {
         self.dispatch(placement, payload, tokenizer).await
     }
@@ -82,8 +106,9 @@ impl Dispatcher for GrpcEngine {
         payload: &mut GenerationPayload,
         tokenizer: &Arc<dyn Tokenizer>,
         lease: Option<RouteLease>,
+        handoff: Option<&DecodeAtHandoff<'_>>,
     ) -> Result<TokenHandle, EngineError> {
-        GrpcEngine::dispatch_tracked(self, placement, payload, tokenizer, lease).await
+        GrpcEngine::dispatch_tracked(self, placement, payload, tokenizer, lease, handoff).await
     }
 }
 
@@ -131,19 +156,21 @@ impl GrpcEngine {
         payload: &mut GenerationPayload,
         tokenizer: &Arc<dyn Tokenizer>,
     ) -> Result<TokenHandle, EngineError> {
-        self.dispatch_tracked(placement, payload, tokenizer, None)
+        self.dispatch_tracked(placement, payload, tokenizer, None, None)
             .await
     }
 
     /// [`Self::dispatch`] with the prefill selection's `lease`, which an ATOM pair
-    /// follows on its prefill worker. Any other placement leaves it: the pipeline
-    /// hands one over only with the load (`Dispatcher::holds_load`).
+    /// follows on its prefill worker, and with `handoff`, which selects the decode
+    /// worker an ATOM pair's plan left to the handoff. Any other placement leaves
+    /// both: the pipeline hands them over only with the load (`Dispatcher::holds_load`).
     pub(crate) async fn dispatch_tracked(
         &self,
         placement: &PlacementPlan,
         payload: &mut GenerationPayload,
         tokenizer: &Arc<dyn Tokenizer>,
         lease: Option<RouteLease>,
+        handoff: Option<&DecodeAtHandoff<'_>>,
     ) -> Result<TokenHandle, EngineError> {
         let atom_pair = atom::pair::atom_pair(placement);
         if let (Some(pairs), Some([prefill, decode])) = (&self.atom_pairs, atom_pair) {
@@ -156,6 +183,7 @@ impl GrpcEngine {
                     tokenizer.as_ref(),
                     placement.prefill_tokens(),
                     lease,
+                    handoff,
                 )
                 .await;
         }

@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use tokio::sync::oneshot;
 use tracing::{error, warn};
 
+use super::super::DecodeAtHandoff;
 use super::request::generate_request;
 use super::stream::{http_error, AtomStream};
 use super::{AtomCalls, AtomClient};
@@ -28,6 +29,7 @@ use crate::core::placement::backend::atom::{
     AtomChunkedReceive, AtomPrefillInfo,
 };
 use crate::core::placement::backend::BackendAdapter;
+use crate::core::placement::types::PlacementError;
 use crate::core::placement::PlacementPlan;
 use crate::core::worker::RuntimeType;
 use crate::core::{Worker, WorkerLoadGuard, WorkerRegistry};
@@ -150,28 +152,48 @@ impl AtomPairs {
         *info = Arc::new(next);
     }
 
+    /// `prefill`'s adapter if it hands every request off with its Complete
+    /// (`AtomAdapter::hands_off_at_complete`), so its pair's decode can be selected
+    /// then; None if a request of its may need its decode before.
+    async fn relaying(
+        &self,
+        prefill: &Arc<dyn Worker>,
+    ) -> Result<Option<AtomAdapter>, EngineError> {
+        self.read_prefill(prefill).await?;
+        let adapter = AtomAdapter::new(self.info.read().unwrap().clone());
+        Ok(adapter
+            .hands_off_at_complete(prefill.url())
+            .then_some(adapter))
+    }
+
     /// One attempt on the planned pair (P by the rank mapping), each leg through `calls`. Both
     /// loads are taken first, as `ReservedPair` takes them, P's with the `prefill_tokens`
     /// the plan charges it: what a token-aware prefill policy (agentic, share_cache)
     /// weighs the next request against. P's ends when P completes, which `lease`, the
     /// request in the record of the policy that selected P, is told of.
+    ///
+    /// With `handoff`, the plan left its decode to the handoff and `planned` only stands
+    /// for it: `handoff` selects the decode, and its load is taken, when P completes
+    /// (`relay_selecting`), or first, as a planned one's, for a P that may need its
+    /// decode before then.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn dispatch(
         &self,
         calls: &AtomCalls,
         selected: &Arc<dyn Worker>,
-        decode: &Arc<dyn Worker>,
+        planned: &Arc<dyn Worker>,
         payload: &GenerationPayload,
         tokenizer: &dyn Tokenizer,
         prefill_tokens: usize,
         lease: Option<RouteLease>,
+        handoff: Option<&DecodeAtHandoff<'_>>,
     ) -> Result<TokenHandle, EngineError> {
         let started = Instant::now();
         let prefill = apply_atom_pd_rank_mapping_policy(
             self.mapping,
             &self.workers,
             selected.clone(),
-            decode,
+            planned,
         );
         // A prefill moved off the worker its policy selected never runs there: the
         // lease ends here, as for a prefill that did not finish.
@@ -179,24 +201,128 @@ impl AtomPairs {
         let prefill_load = WorkerLoadGuard::new(prefill.clone(), None)
             .with_prefill_tokens(prefill_tokens)
             .with_lease(lease);
-        let decode_load = WorkerLoadGuard::new(decode.clone(), None);
-        RequestPDSentEvent {
-            prefill_url: prefill.url(),
-            decode_url: decode.url(),
-        }
-        .emit();
-        let opened = self
-            .run(calls, &prefill, decode, payload, tokenizer, prefill_load)
-            .await
-            .inspect_err(|e| {
-                error!(prefill = prefill.url(), decode = decode.url(), error = %e, "ATOM P/D failed")
-            })?;
+        let (opened, decode_load) = match handoff {
+            None => {
+                self.run_selected(calls, &prefill, planned, payload, tokenizer, prefill_load)
+                    .await?
+            }
+            Some(handoff) => {
+                let relaying = self.relaying(&prefill).await;
+                match relaying.inspect_err(failed(&prefill, None))? {
+                    Some(adapter) => {
+                        self.relay_selecting(
+                            calls,
+                            &adapter,
+                            &prefill,
+                            planned,
+                            handoff,
+                            payload,
+                            tokenizer,
+                            prefill_load,
+                        )
+                        .await?
+                    }
+                    // P may need its decode before it completes: selected now, as a
+                    // planned one.
+                    None => {
+                        let decode = select_decode(handoff, payload)
+                            .await
+                            .inspect_err(failed(&prefill, None))?;
+                        self.run_selected(
+                            calls,
+                            &prefill,
+                            &decode,
+                            payload,
+                            tokenizer,
+                            prefill_load,
+                        )
+                        .await?
+                    }
+                }
+            }
+        };
         Ok(TokenHandle::new(DecodeStream {
             stream: opened.stream,
             prefill_end: opened.prefill_end,
             _load: decode_load,
             started,
         }))
+    }
+
+    /// `run` on a selected `decode`, whose load is taken first.
+    async fn run_selected(
+        &self,
+        calls: &AtomCalls,
+        prefill: &Arc<dyn Worker>,
+        decode: &Arc<dyn Worker>,
+        payload: &GenerationPayload,
+        tokenizer: &dyn Tokenizer,
+        prefill_load: WorkerLoadGuard,
+    ) -> Result<(Opened, WorkerLoadGuard), EngineError> {
+        let decode_load = take_decode(prefill, decode);
+        let opened = self
+            .run(calls, prefill, decode, payload, tokenizer, prefill_load)
+            .await
+            .inspect_err(failed(prefill, Some(decode)))?;
+        Ok((opened, decode_load))
+    }
+
+    /// A relay whose decode `handoff` selects when P completes: the decode policy weighs
+    /// what the decode workers hold then, and the request counts on its decode from
+    /// then, not while P prefills it. `planned` stands for the decode in P's request,
+    /// which reads nothing of it in a relay (`adapter` is `relaying`'s).
+    #[allow(clippy::too_many_arguments)]
+    async fn relay_selecting(
+        &self,
+        calls: &AtomCalls,
+        adapter: &AtomAdapter,
+        prefill: &Arc<dyn Worker>,
+        planned: &Arc<dyn Worker>,
+        handoff: &DecodeAtHandoff<'_>,
+        payload: &GenerationPayload,
+        tokenizer: &dyn Tokenizer,
+        prefill_load: WorkerLoadGuard,
+    ) -> Result<(Opened, WorkerLoadGuard), EngineError> {
+        let prefilled = async {
+            let ctx = adapter
+                .prepare_pair(prefill.as_ref(), planned.as_ref())
+                .map_err(internal)?;
+            let mut view = request_view(payload);
+            adapter
+                .inject_prefill_fields(&mut view, &ctx)
+                .map_err(internal)?;
+            let mut request = generate_request(payload, prefill.as_ref(), tokenizer)?;
+            take_view(&mut request, &view);
+            let client = atom_client(prefill)
+                .await
+                .ok_or_else(|| no_client(prefill))?;
+            let complete = run_prefill(calls, prefill, &client, request).await?;
+            // P has completed; neither the selection nor D's stream keeps P loaded.
+            prefill_load.complete();
+            let kv = handoff_kv(complete.kv_transfer_params_json)?;
+            Ok((kv, select_decode(handoff, payload).await?))
+        };
+        let (mut kv, decode) = prefilled.await.inspect_err(failed(prefill, None))?;
+        let decode_load = take_decode(prefill, &decode);
+        let opening = async {
+            let ctx = adapter
+                .prepare_pair(prefill.as_ref(), decode.as_ref())
+                .map_err(internal)?;
+            let mut view = request_view(payload);
+            adapter
+                .inject_decode_fields(&mut view, &ctx)
+                .map_err(internal)?;
+            adapter.enrich_decode_kv(&mut kv, &ctx).map_err(internal)?;
+            let mut request = generate_request(payload, decode.as_ref(), tokenizer)?;
+            take_view(&mut request, &view);
+            request.kv_transfer_params_json = Some(kv.to_string());
+            let client = atom_client(&decode)
+                .await
+                .ok_or_else(|| no_client(&decode))?;
+            open_decode(calls, &decode, &client, request).await
+        };
+        let stream = opening.await.inspect_err(failed(prefill, Some(&decode)))?;
+        Ok((Opened::after_prefill(stream), decode_load))
     }
 
     async fn run(
@@ -212,11 +338,7 @@ impl AtomPairs {
         let ctx = adapter
             .prepare_pair(prefill.as_ref(), decode.as_ref())
             .map_err(internal)?;
-        let view = json!({
-            "stream": payload.stream,
-            "max_tokens": payload.sampling.max_new_tokens,
-            "n": payload.sampling.n,
-        });
+        let view = request_view(payload);
         let (mut prefill_view, mut decode_view) = (view.clone(), view);
         adapter
             .inject_prefill_fields(&mut prefill_view, &ctx)
@@ -259,10 +381,7 @@ impl AtomPairs {
                     (complete.kv_transfer_params_json, None)
                 }
             };
-        let kv =
-            kv.ok_or_else(|| bad_gateway("Prefill response missing kv_transfer_params".into()))?;
-        let mut kv: Value = serde_json::from_str(&kv)
-            .map_err(|e| bad_gateway(format!("Prefill kv_transfer_params parse error: {e}")))?;
+        let mut kv = handoff_kv(kv)?;
         adapter.enrich_decode_kv(&mut kv, &ctx).map_err(internal)?;
         decode_request.kv_transfer_params_json = Some(kv.to_string());
         let Some(mut prefill_end) = prefill_end else {
@@ -328,6 +447,57 @@ async fn kv_transfer_info(worker: &Arc<dyn Worker>) -> Result<Value, EngineError
         .map_err(|e| bad_gateway(format!("GetServerInfo on {url} failed: {e}")))?;
     serde_json::from_str(&info.kv_transfer_info_json)
         .map_err(|e| bad_gateway(format!("Parse {url} GetServerInfo kv_transfer_info: {e}")))
+}
+
+/// Takes `decode`'s load for its pair with `prefill`: the request counts on it from now.
+fn take_decode(prefill: &Arc<dyn Worker>, decode: &Arc<dyn Worker>) -> WorkerLoadGuard {
+    let load = WorkerLoadGuard::new(decode.clone(), None);
+    RequestPDSentEvent {
+        prefill_url: prefill.url(),
+        decode_url: decode.url(),
+    }
+    .emit();
+    load
+}
+
+/// `handoff`'s selection for `payload`'s prompt. With no decode worker to select, the
+/// pair fails as a plan with none does: 503.
+async fn select_decode(
+    handoff: &DecodeAtHandoff<'_>,
+    payload: &GenerationPayload,
+) -> Result<Arc<dyn Worker>, EngineError> {
+    let selected = handoff.select(&payload.token_ids).await;
+    selected.map_err(|e: PlacementError| EngineError::Http {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        message: format!("No decode worker for the prefill's handoff: {e}"),
+    })
+}
+
+/// Logs a pair's failure, with its decode once one is selected.
+fn failed<'a>(
+    prefill: &'a Arc<dyn Worker>,
+    decode: Option<&'a Arc<dyn Worker>>,
+) -> impl Fn(&EngineError) + 'a {
+    move |e| {
+        let decode = decode.map_or("not selected", |decode| decode.url());
+        error!(prefill = prefill.url(), decode, error = %e, "ATOM P/D failed")
+    }
+}
+
+/// The request fields `AtomAdapter` reads and writes, as `payload` has them.
+fn request_view(payload: &GenerationPayload) -> Value {
+    json!({
+        "stream": payload.stream,
+        "max_tokens": payload.sampling.max_new_tokens,
+        "n": payload.sampling.n,
+    })
+}
+
+/// The kv_transfer_params a prefill handed off, which it must have.
+fn handoff_kv(kv: Option<String>) -> Result<Value, EngineError> {
+    let kv = kv.ok_or_else(|| bad_gateway("Prefill response missing kv_transfer_params".into()))?;
+    serde_json::from_str(&kv)
+        .map_err(|e| bad_gateway(format!("Prefill kv_transfer_params parse error: {e}")))
 }
 
 /// The fields `AtomAdapter` wrote into `view`, onto `request`.

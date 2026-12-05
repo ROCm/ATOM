@@ -290,6 +290,15 @@ workers, as is `/v1/responses`. Each request is one Generate call; with
 `--atom-grpc-session`, every request to an instance shares one Session stream instead,
 one message per engine step.
 
+With `--atom-pd-decode-at-handoff`, a relay pair's decode worker (its instance, and
+its DP rank under `--dp-aware`) is selected when its prefill completes rather than
+when the request arrives: `--decode-policy` weighs the requests the decode workers
+hold at that moment, and a request counts on its decode worker from then, not while
+it is still on its prefill worker. A prefill that reports a chunked transfer or offers
+an early handoff may need its decode before it completes, and
+`--atom-pd-rank-mapping-policy idx2idx` selects the decode first: those pairs keep
+the selection at arrival.
+
 ## Architecture
 
 ### Control plane

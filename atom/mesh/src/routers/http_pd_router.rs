@@ -624,6 +624,7 @@ impl PDRouter {
             prefill_policy,
             decode_policy,
             prefill_tokens,
+            ..
         } = plan
         else {
             return Err(error::internal_error(
@@ -2979,6 +2980,7 @@ mod tests {
                         prefill_policy: "round_robin",
                         decode_policy: "round_robin",
                         prefill_tokens: 0,
+                        decode_at_handoff: false,
                     },
                     None,
                 )
@@ -3643,6 +3645,7 @@ mod tests {
                     prefill_policy: "round_robin",
                     decode_policy: "round_robin",
                     prefill_tokens: 5,
+                    decode_at_handoff: false,
                 },
                 None,
             )
@@ -4318,6 +4321,7 @@ mod tests {
                     prefill_policy: "round_robin",
                     decode_policy: "round_robin",
                     prefill_tokens: 7,
+                    decode_at_handoff: false,
                 },
                 None,
             )
@@ -4405,6 +4409,7 @@ mod tests {
                         prefill_policy: "dp_sticky",
                         decode_policy: "round_robin",
                         prefill_tokens: 0,
+                        decode_at_handoff: false,
                     },
                     Some(&headers),
                 )
@@ -4524,6 +4529,7 @@ mod tests {
                         prefill_policy: "round_robin",
                         decode_policy: "dp_sticky",
                         prefill_tokens: 0,
+                        decode_at_handoff: false,
                     },
                     Some(&headers),
                 )

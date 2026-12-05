@@ -1184,6 +1184,91 @@ mod d_pd_planning {
         assert_eq!(decode_calls.lock().unwrap().len(), 1);
     }
 
+    /// A prefill and decodes d1 and d2 of model "m" over gRPC, planned with the decode
+    /// left to the handoff: the decodes, the planner and its decode policy, which
+    /// records what it is asked.
+    fn decode_at_handoff() -> ([Arc<dyn Worker>; 2], DefaultPlanner, Arc<RecordingPolicy>) {
+        let decodes = ["http://d1:8000", "http://d2:8000"].map(|url| make_decode_grpc(url, "m"));
+        let source = MockWorkerSource::new()
+            .add_worker(make_prefill_grpc("http://p:8000", "m", Some(8998)))
+            .add_worker(decodes[0].clone())
+            .add_worker(decodes[1].clone());
+        let asked = Arc::new(RecordingPolicy::round_robin());
+        let policies = MockPolicySource::new().with_decode(asked.clone());
+        let planner = make_planner(source, policies).with_decode_at_handoff(true);
+        (decodes, planner, asked)
+    }
+
+    fn grpc_descriptor(tokens: Option<&[u32]>) -> RequestDescriptor<'_> {
+        RequestDescriptor {
+            model_id: Some("m"),
+            protocol: Some(Protocol::Grpc),
+            tokens,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_decode_at_handoff_leaves_the_decode_policy_to_plan_decode() {
+        let (decodes, planner, asked) = decode_at_handoff();
+
+        // The plan names a decode of the pool, which its policy did not select.
+        let plan = planner.plan(&grpc_descriptor(None)).await.unwrap();
+        assert!(plan.decode_at_handoff());
+        let PlacementPlan::Pair { decode, .. } = &plan else {
+            panic!("expected Pair, got {plan:?}");
+        };
+        assert!(decodes.iter().any(|d| d.url() == decode.url()));
+        assert_eq!(asked.call_count(), 0);
+
+        // The handoff's selection is the policy's, on the request it is called with,
+        // among the decodes available then.
+        let tokens = [7, 8, 9];
+        let selected = planner.plan_decode(&grpc_descriptor(Some(&tokens))).await;
+        let selected = selected.unwrap();
+        assert!(decodes.iter().any(|d| d.url() == selected.url()));
+        decodes[1].set_healthy(false);
+        let selected = planner.plan_decode(&grpc_descriptor(Some(&tokens))).await;
+        assert_eq!(selected.unwrap().url(), "http://d1:8000");
+        let asked = asked.calls();
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[0].tokens.as_deref(), Some(&tokens[..]));
+        assert_eq!(
+            asked[0].candidate_urls,
+            ["http://d1:8000", "http://d2:8000"]
+        );
+        assert_eq!(asked[1].candidate_urls, ["http://d1:8000"]);
+    }
+
+    #[tokio::test]
+    async fn test_decode_at_handoff_with_no_decode_available_then_is_an_error() {
+        let (decodes, planner, asked) = decode_at_handoff();
+        for decode in &decodes {
+            decode.set_healthy(false);
+        }
+        let selected = planner.plan_decode(&grpc_descriptor(None)).await;
+        assert_eq!(selected.unwrap_err(), PlacementError::NoAvailableWorkers);
+        assert_eq!(asked.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_a_pair_planned_decode_first_is_not_left_to_the_handoff() {
+        let (_, planner, asked) = decode_at_handoff();
+        let planner = planner.with_prefill_on_decode_rank(true);
+        let plan = planner.plan(&grpc_descriptor(None)).await.unwrap();
+        assert!(!plan.decode_at_handoff());
+        assert_eq!(asked.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_a_planner_plans_the_decode_with_the_prefill_unless_told_otherwise() {
+        let (_, planner, asked) = decode_at_handoff();
+        let planner = planner.with_decode_at_handoff(false);
+        let plan = planner.plan(&grpc_descriptor(None)).await.unwrap();
+        assert!(!plan.decode_at_handoff());
+        assert_eq!(asked.call_count(), 1);
+    }
+
     #[tokio::test]
     async fn test_http_pd_uses_separated_policies() {
         let prefill_recorder = Arc::new(RecordingPolicy::wrap(Arc::new(RoundRobinPolicy::new())));

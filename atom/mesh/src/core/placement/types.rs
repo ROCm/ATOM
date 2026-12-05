@@ -44,6 +44,9 @@ pub enum PlacementPlan {
         decode_policy: &'static str,
         /// Prompt tokens charged to `prefill` until its prefill finishes.
         prefill_tokens: usize,
+        /// The decode policy has not run: `decode` is a worker of its pool that stands
+        /// for the one `PdPlanner::plan_decode` selects when the prefill hands off.
+        decode_at_handoff: bool,
     },
 }
 
@@ -55,6 +58,17 @@ impl PlacementPlan {
                 *prefill_tokens
             }
         }
+    }
+
+    /// Whether the plan leaves its decode worker to the prefill's handoff.
+    pub fn decode_at_handoff(&self) -> bool {
+        matches!(
+            self,
+            Self::Pair {
+                decode_at_handoff: true,
+                ..
+            }
+        )
     }
 }
 

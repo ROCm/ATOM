@@ -676,7 +676,7 @@ mod pairs {
     use super::*;
     use crate::config::types::{AtomPdRankMappingPolicy, RetryConfig, RouterConfig};
     use crate::core::{WorkerRegistry, WorkerType};
-    use crate::policies::{LoadBalancingPolicy, RoundRobinPolicy};
+    use crate::policies::{LoadBalancingPolicy, PowerOfTwoPolicy, RoundRobinPolicy};
     use crate::routers::grpc::engine::{atom::pair::AtomPairs, Dispatcher};
     use crate::routers::grpc::pd_router::GrpcPDRouter;
     use crate::routers::RouterTrait;
@@ -746,7 +746,27 @@ mod pairs {
 
     /// The gRPC P/D router over `workers`, picking P round robin.
     async fn router(workers: &[Arc<dyn Worker>]) -> GrpcPDRouter {
-        let context = test_mocks::app_context::app_context_with_router_config(Default::default());
+        router_with(RouterConfig::default(), None, workers).await
+    }
+
+    /// `router` that leaves each pair's decode to its handoff
+    /// (`--atom-pd-decode-at-handoff`), where power of two selects it: of two decodes,
+    /// the one that holds fewer requests then.
+    async fn handoff_router(workers: &[Arc<dyn Worker>]) -> GrpcPDRouter {
+        let config = RouterConfig {
+            atom_pd_decode_at_handoff: true,
+            ..Default::default()
+        };
+        router_with(config, Some(Arc::new(PowerOfTwoPolicy::new())), workers).await
+    }
+
+    /// `router` under `config`, picking D with `decode_policy` if one is given.
+    async fn router_with(
+        config: RouterConfig,
+        decode_policy: Option<Arc<dyn LoadBalancingPolicy>>,
+        workers: &[Arc<dyn Worker>],
+    ) -> GrpcPDRouter {
+        let context = test_mocks::app_context::app_context_with_router_config(config);
         let id = TokenizerRegistry::generate_id();
         let tokenizer = || async { Ok(test_mocks::tokenizer()) };
         let loaded = context.tokenizer_registry.load(&id, "m", "mock", tokenizer);
@@ -756,6 +776,9 @@ mod pairs {
         }
         let round_robin = Arc::new(RoundRobinPolicy::new());
         context.policy_registry.set_prefill_policy(round_robin);
+        if let Some(decode_policy) = decode_policy {
+            context.policy_registry.set_decode_policy(decode_policy);
+        }
         GrpcPDRouter::new(&context).await.unwrap()
     }
 
@@ -993,6 +1016,7 @@ mod pairs {
             prefill_policy: "agentic",
             decode_policy: "random",
             prefill_tokens: 4096,
+            decode_at_handoff: false,
         };
         let dispatching = tokio::spawn(async move {
             let handle = engine
@@ -1265,6 +1289,7 @@ mod pairs {
             prefill_policy: "random",
             decode_policy: "random",
             prefill_tokens: 0,
+            decode_at_handoff: false,
         };
         assert!(!engine.holds_load(&sglang));
         let dual = engine
@@ -1278,6 +1303,7 @@ mod pairs {
             prefill_policy: "random",
             decode_policy: "random",
             prefill_tokens: 0,
+            decode_at_handoff: false,
         };
         assert!(engine.holds_load(&plan));
         let run = tokio::spawn(async move {
@@ -1310,5 +1336,116 @@ mod pairs {
         let params = kv(&first(&d));
         let remote = ["remote_dp_rank", "remote_dp_size", "remote_tp_size"].map(|k| &params[k]);
         assert_eq!(remote, [&json!(1), &json!(2), &json!(4)]);
+    }
+
+    #[tokio::test]
+    async fn a_decode_left_to_the_handoff_is_selected_and_loaded_when_prefill_completes() {
+        // Whichever decode takes a request while P prefills, the pair goes to the other.
+        for busy in [0, 1] {
+            let (p, p_url) = instance(vec![vec![]], true, prefill_info(2, None)).await;
+            let (d0, d0_url) = instance(vec![vec![]], true, None).await;
+            let (d1, d1_url) = instance(vec![vec![]], true, None).await;
+            let pw = worker(&p_url, PREFILL);
+            let decodes = [(d0, d0_url), (d1, d1_url)]
+                .map(|(fake, url)| (fake, worker(&url, WorkerType::Decode)));
+            let workers = [pw.clone(), decodes[0].1.clone(), decodes[1].1.clone()];
+            let request = start(handoff_router(&workers).await, false);
+
+            // While P prefills, the request counts on no decode.
+            let prefill_call = calls(&p, 1).await.unwrap();
+            assert_eq!(workers.each_ref().map(|w| w.load()), [1, 0, 0]);
+            decodes[busy].1.increment_load();
+            let params = json!({"remote_host": "10.0.0.1"});
+            prefill_call.send(Ok(prefill_done(params))).await.unwrap();
+            drop(prefill_call);
+
+            // At P's Complete the decode that holds no request is selected, and holds
+            // this one from then.
+            let (idle_fake, idle) = &decodes[1 - busy];
+            let decode_call = calls(idle_fake, 1).await.unwrap();
+            assert_eq!((pw.load(), idle.load()), (0, 1));
+            decode_call.send(Ok(complete(&[21], "eos"))).await.unwrap();
+            drop(decode_call);
+            let response = finish(request).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(idle.load(), 0);
+            assert!(decodes[busy].0.requests.lock().unwrap().is_empty());
+
+            // Both legs are a relay's: P's request names no decode, and the decode is
+            // sent P's params enriched.
+            let prefill_params = json!({"do_remote_decode": true, "do_remote_prefill": false});
+            assert_eq!(kv(&first(&p)), prefill_params);
+            let enriched = json!({
+                "remote_host": "10.0.0.1", "remote_dp_size": 1, "remote_tp_size": 2,
+            });
+            assert_eq!(kv(&first(idle_fake)), enriched);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_decode_rank_selected_at_the_handoff_is_the_rank_its_request_carries() {
+        for (busy, idle) in [(0, 1), (1, 0)] {
+            let (p, p_url) = instance(vec![vec![]], true, prefill_info(2, None)).await;
+            let d_script = vec![vec![complete(&[21], "eos")]];
+            let (d, d_url) = instance(d_script, false, None).await;
+            let pw = worker(&p_url, PREFILL);
+            let decode = ranks(&d_url, WorkerType::Decode).await;
+            let workers = [pw, decode[0].clone(), decode[1].clone()];
+            let request = start(handoff_router(&workers).await, false);
+
+            let prefill_call = calls(&p, 1).await.unwrap();
+            decode[busy].increment_load();
+            prefill_call
+                .send(Ok(prefill_done(json!({}))))
+                .await
+                .unwrap();
+            drop(prefill_call);
+            assert_eq!(finish(request).await.status(), StatusCode::OK);
+            assert_eq!(first(&d).data_parallel_rank, Some(idle));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_handoff_with_no_decode_worker_available_fails_the_pair() {
+        let (p, p_url) = instance(vec![vec![]], true, prefill_info(2, None)).await;
+        let (d, d_url) = instance(Vec::new(), false, None).await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let request = start(handoff_router(&[pw.clone(), dw.clone()]).await, false);
+
+        let prefill_call = calls(&p, 1).await.unwrap();
+        dw.set_healthy(false);
+        prefill_call
+            .send(Ok(prefill_done(json!({}))))
+            .await
+            .unwrap();
+        drop(prefill_call);
+        // Each retry then plans a pair, and finds no decode for it either.
+        let response = finish(request).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(p.requests.lock().unwrap().len(), 1);
+        assert!(d.requests.lock().unwrap().is_empty());
+        assert_eq!((pw.load(), dw.load()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_prefill_that_may_need_its_decode_first_has_it_selected_before_it_starts() {
+        // One that offers an early handoff, and one that reports a chunked transfer.
+        for info in [early_prefill_info(), prefill_info(4, Some(template()))] {
+            let (p, p_url) = instance(vec![vec![]], true, info).await;
+            let (_, d_url) = instance(vec![vec![]], true, decode_info(true)).await;
+            let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+            let request = start(handoff_router(&[pw.clone(), dw.clone()]).await, false);
+
+            // As when it is planned with the prefill, the decode holds the request
+            // while P prefills.
+            let prefill_call = calls(&p, 1).await.unwrap();
+            assert_eq!((pw.load(), dw.load()), (1, 1));
+            // A status no retry follows, which would plan the pair again.
+            prefill_call.send(Ok(error("refused", 400))).await.unwrap();
+            drop(prefill_call);
+            assert_eq!(finish(request).await.status(), StatusCode::BAD_REQUEST);
+            assert_eq!((pw.load(), dw.load()), (0, 0));
+        }
     }
 }

@@ -6,7 +6,7 @@ use axum::response::Response;
 use http::HeaderMap;
 use tracing::error;
 
-use super::engine::{Dispatcher, GrpcEngine};
+use super::engine::{DecodeAtHandoff, Dispatcher, GrpcEngine};
 use crate::{
     app_context::AppContext,
     core::{
@@ -129,7 +129,8 @@ impl Pipeline {
     }
 
     /// Give a placed request the decoder `AtomOutput` reads with, if its producer's
-    /// output is ATOM's (D's for a pair); any other keeps the router's reading.
+    /// output is ATOM's (D's for a pair; for a decode left to the handoff, that of the
+    /// worker of its pool the plan names); any other keeps the router's reading.
     fn read_as_atom(&self, plan: &PlacementPlan, ctx: &mut ResponseContext) {
         let producer = match plan {
             PlacementPlan::Single { worker, .. } => worker,
@@ -173,21 +174,27 @@ impl Pipeline {
             policy_registry,
             metrics_labels::BACKEND_REGULAR,
             false,
+            false,
         )
     }
 
     /// With `prefill_on_decode_rank`, decode is planned first and its prefill on its DP
     /// rank (`DefaultPlanner::with_prefill_on_decode_rank`), as `AtomPairs` maps it.
+    /// With `decode_at_handoff`, a pair's decode is otherwise left to its prefill's
+    /// handoff (`DefaultPlanner::with_decode_at_handoff`), where a dispatcher that takes
+    /// the pair's loads selects it.
     pub fn new_pd(
         worker_registry: Arc<WorkerRegistry>,
         policy_registry: Arc<PolicyRegistry>,
         prefill_on_decode_rank: bool,
+        decode_at_handoff: bool,
     ) -> Self {
         Self::with_label(
             worker_registry,
             policy_registry,
             metrics_labels::BACKEND_PD,
             prefill_on_decode_rank,
+            decode_at_handoff,
         )
     }
 
@@ -204,12 +211,14 @@ impl Pipeline {
         policy_registry: Arc<PolicyRegistry>,
         backend_label: &'static str,
         prefill_on_decode_rank: bool,
+        decode_at_handoff: bool,
     ) -> Self {
         let planner = DefaultPlanner::new(
             Arc::new(WorkerRegistryAdapter::new(worker_registry)),
             Arc::new(PolicyRegistryAdapter::new(policy_registry)),
         )
-        .with_prefill_on_decode_rank(prefill_on_decode_rank);
+        .with_prefill_on_decode_rank(prefill_on_decode_rank)
+        .with_decode_at_handoff(decode_at_handoff);
         Self {
             planner: Arc::new(planner),
             engine: Arc::new(GrpcEngine::new()),
@@ -367,9 +376,14 @@ impl Pipeline {
         let (placement, lease) = self.plan_for(payload, ctx).await?;
         self.read_as_atom(&placement, ctx);
         let (guards, lease) = self.loads(&placement, lease, ctx.headers.as_ref());
+        // A decode left to the handoff: the dispatcher selects it there.
+        let handoff = placement.decode_at_handoff().then(|| DecodeAtHandoff {
+            planner: self.planner.as_ref(),
+            request: descriptor(None, ctx),
+        });
         let stream = self
             .engine
-            .dispatch_tracked(&placement, payload, &ctx.tokenizer, lease)
+            .dispatch_tracked(&placement, payload, &ctx.tokenizer, lease, handoff.as_ref())
             .await
             .map_err(Response::from)?;
         Ok((guards, stream))
@@ -404,19 +418,25 @@ impl Pipeline {
         } else {
             Some(payload.token_ids.as_slice())
         };
-        let descriptor = RequestDescriptor {
-            model_id: resp_ctx.model_id.as_deref(),
-            protocol: Some(Protocol::Grpc),
-            text: resp_ctx.original_text.as_deref(),
-            tokens,
-            headers: resp_ctx.headers.as_ref(),
-            stream: resp_ctx.original.is_streaming(),
-            // Image routing keys are HTTP chat only: this path routes on
-            // the text and tokens alone.
-            media_count: 0,
+        let descriptor = descriptor(tokens, resp_ctx);
+        let planned = async {
+            let (mut plan, lease) = self.planner.plan_tracked(&descriptor).await?;
+            // Only a dispatcher that takes the loads selects a decode at the handoff:
+            // for any other, a plan that left it to then has it selected now.
+            if !self.engine.holds_load(&plan) {
+                if let PlacementPlan::Pair {
+                    decode,
+                    decode_at_handoff: pending @ true,
+                    ..
+                } = &mut plan
+                {
+                    *decode = self.planner.plan_decode(&descriptor).await?;
+                    *pending = false;
+                }
+            }
+            Ok((plan, lease))
         };
-        self.planner
-            .plan_tracked(&descriptor)
+        planned
             .await
             .map_err(|e| placement_err_to_response_log(e, resp_ctx.model_id.as_deref()))
     }
@@ -443,6 +463,21 @@ impl Pipeline {
             error_type_from_status(resp.status()),
         );
         resp
+    }
+}
+
+/// What the planner routes a request of prompt `tokens` on.
+fn descriptor<'a>(tokens: Option<&'a [u32]>, ctx: &'a ResponseContext) -> RequestDescriptor<'a> {
+    RequestDescriptor {
+        model_id: ctx.model_id.as_deref(),
+        protocol: Some(Protocol::Grpc),
+        text: ctx.original_text.as_deref(),
+        tokens,
+        headers: ctx.headers.as_ref(),
+        stream: ctx.original.is_streaming(),
+        // Image routing keys are HTTP chat only: this path routes on
+        // the text and tokens alone.
+        media_count: 0,
     }
 }
 
@@ -655,6 +690,7 @@ mod atom_output_tests {
             prefill_policy: "random",
             decode_policy: "random",
             prefill_tokens: 0,
+            decode_at_handoff: false,
         };
         let mut ctx = generate_ctx(&tokenizer, STOPPED_AT_DOT);
         pipeline().read_as_atom(&pair, &mut ctx);
@@ -703,6 +739,7 @@ mod atom_output_tests {
             prefill_policy: "share_cache",
             decode_policy: "random",
             prefill_tokens: 0,
+            decode_at_handoff: false,
         };
         let told = Arc::new(Told::default());
         let lease = || Some(RouteLease::new(told.clone(), 7));
@@ -726,6 +763,47 @@ mod atom_output_tests {
         assert!(seen().is_empty());
         drop(left);
         assert_eq!(seen(), ["released"]);
+    }
+
+    #[tokio::test]
+    async fn a_decode_left_to_the_handoff_is_planned_at_once_unless_dispatch_takes_the_loads() {
+        use crate::core::placement::test_support::{
+            make_decode_grpc, make_prefill_grpc, MockPolicySource, MockWorkerSource,
+            RecordingPolicy,
+        };
+        // A planner that leaves the decode to the handoff, dispatched by `engine`: the
+        // pipeline, and what the decode policy saw.
+        let planned_for = |engine: Arc<dyn Dispatcher>| {
+            let source = MockWorkerSource::new()
+                .add_worker(make_prefill_grpc("grpc://p:1", "m", None))
+                .add_worker(make_decode_grpc("grpc://d:1", "m"));
+            let recorder = Arc::new(RecordingPolicy::round_robin());
+            let seen = recorder.calls.clone();
+            let policies = MockPolicySource::new().with_decode(recorder);
+            let planner = DefaultPlanner::new(Arc::new(source), Arc::new(policies))
+                .with_decode_at_handoff(true);
+            (
+                Pipeline::with_injected(Arc::new(planner), engine, "pd"),
+                seen,
+            )
+        };
+        let ctx = generate_ctx(&byte_level(), STOPPED_AT_DOT);
+        let body: GenerateRequest = serde_json::from_str(STOPPED_AT_DOT).unwrap();
+        let payload = prepare::build_generate_payload("gen-1".into(), &body, None, vec![7, 8, 9]);
+
+        // A dispatcher that takes the pair's loads is left the selection.
+        let (pipeline, seen) = planned_for(Arc::new(HoldsLoad));
+        let (plan, _) = pipeline.plan_for(&payload, &ctx).await.unwrap();
+        assert!(plan.decode_at_handoff());
+        assert!(seen.lock().unwrap().is_empty());
+
+        // Any other is given the decode its policy selects for the request.
+        let (pipeline, seen) = planned_for(Arc::new(MockDispatcher::new(vec![])));
+        let (plan, _) = pipeline.plan_for(&payload, &ctx).await.unwrap();
+        assert!(!plan.decode_at_handoff());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].tokens.as_deref(), Some(&[7, 8, 9][..]));
     }
 
     #[test]

@@ -57,6 +57,7 @@ impl GrpcPDRouter {
             worker_registry.clone(),
             ctx.policy_registry.clone(),
             mapping == AtomPdRankMappingPolicy::Idx2Idx,
+            ctx.router_config.atom_pd_decode_at_handoff,
         );
         let pipeline = {
             let pairs = AtomPairs::new(worker_registry.clone(), mapping);

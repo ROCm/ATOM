@@ -854,6 +854,7 @@ mod e_engine_dispatch {
             prefill_policy: "rr",
             decode_policy: "rr",
             prefill_tokens: 0,
+            decode_at_handoff: false,
         };
         match Dispatcher::dispatch(&e, &plan, &mut basic_payload(), &tokenizer()).await {
             Ok(_) => panic!("expected ConnectionAcquireFailed"),
@@ -895,6 +896,7 @@ mod e_engine_dispatch {
             prefill_policy: "rr",
             decode_policy: "rr",
             prefill_tokens: 0,
+            decode_at_handoff: false,
         };
         let _s = mock
             .dispatch(&plan, &mut basic_payload(), &tokenizer())

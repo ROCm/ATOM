@@ -79,6 +79,10 @@ pub struct RouterConfig {
     /// late (`--atom-pd-concurrent`; D needs `ATOM_PD_LATE_KV=1`).
     #[serde(default)]
     pub atom_pd_concurrent: bool,
+    /// gRPC PD: select an ATOM pair's decode worker when its prefill completes, not
+    /// with its prefill worker (`--atom-pd-decode-at-handoff`).
+    #[serde(default)]
+    pub atom_pd_decode_at_handoff: bool,
 
     pub policy: PolicyConfig,
     pub host: String,
@@ -664,6 +668,7 @@ impl Default for RouterConfig {
             atom_pd_rank_mapping_policy: AtomPdRankMappingPolicy::None,
             atom_grpc_session: false,
             atom_pd_concurrent: false,
+            atom_pd_decode_at_handoff: false,
             model_path: None,
             tokenizer_path: None,
             chat_template: None,

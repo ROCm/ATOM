@@ -75,6 +75,7 @@ pub struct DefaultPlanner {
     workers: Arc<dyn WorkerSource>,
     policies: Arc<dyn PolicySource>,
     prefill_on_decode_rank: bool,
+    decode_at_handoff: bool,
 }
 
 impl DefaultPlanner {
@@ -83,6 +84,7 @@ impl DefaultPlanner {
             workers,
             policies,
             prefill_on_decode_rank: false,
+            decode_at_handoff: false,
         }
     }
 
@@ -91,6 +93,15 @@ impl DefaultPlanner {
     /// request runs on.
     pub fn with_prefill_on_decode_rank(mut self, enabled: bool) -> Self {
         self.prefill_on_decode_rank = enabled;
+        self
+    }
+
+    /// Leave a pair's decode worker to its prefill's handoff: the decode policy runs in
+    /// `plan_decode`, which the router calls then, not with the prefill's, so it weighs
+    /// what the decode workers hold at the handoff. A pair planned decode first
+    /// (`with_prefill_on_decode_rank`) keeps selecting it with the prefill.
+    pub fn with_decode_at_handoff(mut self, enabled: bool) -> Self {
+        self.decode_at_handoff = enabled;
         self
     }
 
@@ -173,8 +184,15 @@ impl DefaultPlanner {
             hash_ring.clone(),
         )
         .await?;
+        let decode_at_handoff = self.decode_at_handoff && decode_first.is_none();
         let decode = match decode_first {
             Some(decode) => decode,
+            // The first of the pool stands for the decode the handoff selects.
+            None if decode_at_handoff => PlacedWorker {
+                worker: decode_candidates[0].clone(),
+                prefill_tokens: None,
+                lease: None,
+            },
             None => select_decode(hash_ring).await?,
         };
         debug!(
@@ -182,6 +200,7 @@ impl DefaultPlanner {
             model_id = req.model_id.unwrap_or(""),
             prefill_url = prefill.worker.url(),
             decode_url = decode.worker.url(),
+            decode_at_handoff,
             prefill_policy = prefill_policy.name(),
             decode_policy = decode_policy.name(),
             "prefill and decode workers selected"
@@ -198,6 +217,7 @@ impl DefaultPlanner {
             decode: decode.worker,
             prefill_policy: prefill_policy.name(),
             decode_policy: decode_policy.name(),
+            decode_at_handoff,
         };
         Ok((plan, prefill.lease))
     }
@@ -274,5 +294,29 @@ impl PdPlanner for DefaultPlanner {
         } else {
             Err(PlacementError::NoAvailableWorkers)
         }
+    }
+
+    async fn plan_decode(
+        &self,
+        req: &RequestDescriptor<'_>,
+    ) -> Result<Arc<dyn Worker>, PlacementError> {
+        let pool = self.workers.workers_filtered(
+            req.model_id,
+            Some(WorkerType::Decode),
+            self.connection_mode(req),
+        );
+        let policy = self.policies.decode_policy();
+        let candidates = health_filter(pool);
+        if candidates.is_empty() {
+            report_no_candidates(metrics_labels::WORKER_DECODE, policy.as_ref());
+            return Err(PlacementError::NoAvailableWorkers);
+        }
+        let hash_ring = self.hash_ring_for(req.model_id);
+        let decode = apply_policy(&candidates, policy.as_ref(), req, hash_ring).await?;
+        // As in a pair's plan, nothing follows the request on its decode worker.
+        if let Some(lease) = decode.lease {
+            lease.detach();
+        }
+        Ok(decode.worker)
     }
 }
