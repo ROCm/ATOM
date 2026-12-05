@@ -118,12 +118,26 @@ def draft_window_refusal(config: Any) -> str | None:
         return "needs a sliding-window DSpark draft (MiniMax-M3.1's)"
     if config.enable_rapidserve:
         return "RapidServe takes no copy checkpoint of per-request state"
-    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+    from atom.kv_transfer.disaggregation.factory import (
+        PD_TRANSFER_BACKENDS,
+        KVConnectorFactory,
+    )
     from atom.kv_transfer.disaggregation.staging_config import (
         minimax_landing_admitted,
     )
 
     if not KVConnectorFactory.topology_keeps_draft_window_state(config):
+        unmoved = [
+            name
+            for name, _ in KVConnectorFactory.leaf_connectors(config) or ()
+            if name in PD_TRANSFER_BACKENDS
+            and name not in KVConnectorFactory.draft_window_state_connectors()
+        ]
+        if unmoved:
+            return (
+                f"P/D over {unmoved[0]} does not move the ring; use the mooncake "
+                "connector on both sides"
+            )
         return (
             "an offload tier that cannot keep the window (LMCache) would load "
             "a hit without it; use the Mooncake Store or no offload tier"

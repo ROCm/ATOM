@@ -726,6 +726,25 @@ def test_an_offload_tier_with_no_window_state_is_refused(kv_transfer_config):
 
 @pytest.mark.parametrize(
     "kv_transfer_config",
+    [
+        {"kv_connector": "moriio", "kv_role": "kv_producer"},
+        {"kv_role": "kv_consumer"},
+        {
+            "kv_connector": "multi",
+            "connectors": [{"kv_connector": "moriio", "kv_role": "kv_producer"}, STORE],
+        },
+    ],
+    ids=["moriio", "default-backend", "multi-moriio-store"],
+)
+def test_a_pd_transport_that_does_not_move_the_ring_is_refused(kv_transfer_config):
+    """Only Mooncake moves the ring, as a slot region; MoRIIO, the default P/D
+    backend, would register the ring's views as block-indexed caches."""
+    refusal = dw.draft_window_refusal(_transferring(kv_transfer_config))
+    assert "P/D over moriio" in refusal
+
+
+@pytest.mark.parametrize(
+    "kv_transfer_config",
     [{}, STORE, PRODUCER, {"kv_connector": "multi", "connectors": [PRODUCER, STORE]}],
     ids=["none", "mooncake_store", "mooncake", "multi-mooncake-store"],
 )
