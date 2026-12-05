@@ -143,6 +143,7 @@ def kernels(mods, monkeypatch):
         return (x + residual) / 3, x + residual
 
     ln = mods.ln
+    monkeypatch.setattr(ln, "_gemma_rmsnorm_hip_supported", lambda: True)
     monkeypatch.setattr(ln, "fused_qk_rmsnorm_group_quant", group_quant)
     monkeypatch.setattr(ln, "fused_qk_rmsnorm_per_token_quant", token_quant)
     monkeypatch.setattr(ln, "rmsnorm2d_fwd_with_add_", add_rms_norm)
