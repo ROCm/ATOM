@@ -70,6 +70,21 @@ def test_refused_clears_parked_result(m, enabled, rows, q_rows):
 
 
 # --- the consumer: attn_qout.oproj_input ---------------------------------------------------------------------
+# Real tensors: with a usable AITER (a GPU host) ``oproj_input`` dispatches through its torch custom op, which
+# only carries tensors.
+DEV = "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def _pair(rows, fill):
+    """(codes, scales) of ``rows`` o_proj input rows (K 2048), every byte ``fill``."""
+    return (
+        torch.full((rows, 2048), fill, dtype=torch.uint8, device=DEV),
+        torch.full((rows, 64), fill, dtype=torch.uint8, device=DEV),
+    )
+
+
+def _is(got, want):
+    return all(torch.equal(g.view(torch.uint8), w) for g, w in zip(got, want))
 
 
 @pytest.fixture
@@ -85,7 +100,7 @@ def consumer(m, monkeypatch):
 
     def quantize(x):
         calls.append(tuple(x.shape))
-        return ("fallback-codes", "fallback-scales")
+        return _pair(x.shape[0], 2)
 
     monkeypatch.setattr(m.attn_qout, "quantize_fp8", quantize)
     return impl, calls
@@ -93,27 +108,27 @@ def consumer(m, monkeypatch):
 
 def test_consumer_takes_the_parked_codes_once(m, consumer):
     impl, calls = consumer
-    out = torch.zeros(56, 16, 128, dtype=torch.bfloat16)
-    impl.oproj_input_result = ("codes", "scales", 56)
-    assert m.attn_qout.oproj_input(out, "L") == ("codes", "scales")
+    out = torch.zeros(56, 16, 128, dtype=torch.bfloat16, device=DEV)
+    impl.oproj_input_result = (*_pair(56, 1), 56)
+    assert _is(m.attn_qout.oproj_input(out, "L"), _pair(56, 1))
     assert impl.oproj_input_result is None and calls == []
     # a second call (nothing parked any more) quantizes the bf16 output instead
-    assert m.attn_qout.oproj_input(out, "L") == ("fallback-codes", "fallback-scales")
+    assert _is(m.attn_qout.oproj_input(out, "L"), _pair(56, 2))
     assert calls == [(56, 2048)]
 
 
 def test_consumer_without_parked_result_quantizes(m, consumer):
     impl, calls = consumer
-    out = torch.zeros(4, 16, 128, dtype=torch.bfloat16)
-    assert m.attn_qout.oproj_input(out, "L") == ("fallback-codes", "fallback-scales")
+    out = torch.zeros(4, 16, 128, dtype=torch.bfloat16, device=DEV)
+    assert _is(m.attn_qout.oproj_input(out, "L"), _pair(4, 2))
     assert calls == [(4, 2048)] and impl.oproj_input_result is None
 
 
 def test_consumer_rejects_a_row_mismatch_and_clears_it(m, consumer):
     impl, calls = consumer
-    out = torch.zeros(64, 16, 128, dtype=torch.bfloat16)
-    impl.oproj_input_result = ("codes", "scales", 56)
-    assert m.attn_qout.oproj_input(out, "L") == ("fallback-codes", "fallback-scales")
+    out = torch.zeros(64, 16, 128, dtype=torch.bfloat16, device=DEV)
+    impl.oproj_input_result = (*_pair(56, 1), 56)
+    assert _is(m.attn_qout.oproj_input(out, "L"), _pair(64, 2))
     assert calls == [(64, 2048)] and impl.oproj_input_result is None
 
 
@@ -121,14 +136,11 @@ def test_consumer_quantizes_empty_steps_and_unregistered_layers(m, consumer):
     """Zero rows (a dummy run) and a layer name nothing registered quantize the
     bf16 output (no division by the row count, no KeyError)."""
     impl, calls = consumer
-    impl.oproj_input_result = ("codes", "scales", 56)
-    empty = torch.zeros(0, 16, 128, dtype=torch.bfloat16)
-    assert m.attn_qout.oproj_input(empty, "L") == ("fallback-codes", "fallback-scales")
-    out = torch.zeros(8, 16, 128, dtype=torch.bfloat16)
-    assert m.attn_qout.oproj_input(out, "other") == (
-        "fallback-codes",
-        "fallback-scales",
-    )
+    impl.oproj_input_result = (*_pair(56, 1), 56)
+    empty = torch.zeros(0, 16, 128, dtype=torch.bfloat16, device=DEV)
+    assert _is(m.attn_qout.oproj_input(empty, "L"), _pair(0, 2))
+    out = torch.zeros(8, 16, 128, dtype=torch.bfloat16, device=DEV)
+    assert _is(m.attn_qout.oproj_input(out, "other"), _pair(8, 2))
     assert calls == [(0, 2048), (8, 2048)]
     codes, scales = m.attn_qout._fake(empty, "L")
     assert codes.shape == (0, 2048) and scales.shape == (0, 64)
