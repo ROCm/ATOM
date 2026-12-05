@@ -154,8 +154,9 @@ python -m atom.entrypoints.openai_server \
   --kv-transfer-config '{"kv_connector":"lmcache_mp","kv_role":"offload"}'
 ```
 
-- Concurrency: `--max-num-seqs 42` at C48; one running request
-  (`--max-num-seqs 1`) at C1.
+- Concurrency: `--max-num-seqs 42` at C48; at C64 `--max-num-seqs 50` with
+  `--gpu-memory-utilization 0.93`; at C1 one running request
+  (`--max-num-seqs 1`) with `--num-speculative-tokens 7`.
 - KV offload: LMCache MP server with a 1600 GB L1 (`--chunk-size 1024`,
   `--supported-transfer-mode lmcache_driven`).
 
