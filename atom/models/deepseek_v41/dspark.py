@@ -45,6 +45,9 @@ from atom.model_ops.layernorm import RMSNorm, rmsnorm2d_fwd_
 from atom.model_ops.linear import ReplicatedLinear
 from atom.model_ops.moe import FusedMoE
 from atom.model_ops.peer_embedding import PeerEmbedding, shared_peer_embedding
+from atom.model_ops.topK import (
+    is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config,
+)
 from atom.models.deepseek_v4 import make_v4_quant_config
 from atom.models.deepseek_v4_dspark import (
     DSparkConfidenceHead,
@@ -177,6 +180,26 @@ class DraftAttention(Attention):
         return self._project_out(output, rope, step.positions)
 
 
+def draft_eplb_slots(moe_quant_config, prefix: str) -> bool:
+    """Whether the MoE of the draft layer at ``prefix`` is built under EPLB
+    (``enable_eplb``).
+
+    EPLB never places a draft layer (`_eplb_owns_layer`). Without a fused
+    shared expert it then takes no redundant slots: they would only widen its
+    expert layout (the draft's routed experts + R physical experts, 128 + R on
+    V4.1-Flash) off the layout MegaMoE's fused routes serve. A fused shared
+    expert (e.g. ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4) keeps EPLB's layout, where
+    it is a routed expert (`SharedExpertMode.EPLB_ROUTED`): built off EPLB it
+    would be a LOCAL_REPLICA, which MegaMoE's MoRI dispatch outside the compact
+    plan refuses (`refuse_unsupported_local_replica`). The same fusion gate as
+    the layer's FusedMoE decides."""
+    return is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
+        moe_quant_config,
+        shared_expert_prefix=f"{prefix}.ffn.shared_experts",
+        routed_expert_prefix=f"{prefix}.ffn.experts",
+    )
+
+
 class DraftBlock(Block):
     attention_cls = DraftAttention
 
@@ -196,6 +219,9 @@ class DraftBlock(Block):
             prefix=prefix,
             moe_quant_config=moe_quant_config,
             alt_stream=alt_stream,
+            # No redundant slots unless the shared expert is fused
+            # (`draft_eplb_slots`).
+            enable_eplb=draft_eplb_slots(moe_quant_config, prefix),
         )
         if stage == 0:
             self.main_proj = ReplicatedLinear(
@@ -463,24 +489,22 @@ class DeepseekV41DSpark(DSparkDraftModel):
         forward = get_forward_context()
         if forward.context.is_dummy_run:
             return
+        # A window is addressed by the step the taps' layers ran, its
+        # positions included: the caller's positions and slots go unused.
+        del positions, slot_mapping
         metadata = forward.attn_metadata
-        cache, step = metadata.cache, metadata.step
-        plan = step.replay
-        if plan is not None:
-            # A replayed forward ran the decoder, whose rows these come from,
-            # on its tail alone: the draft's window takes the same rows.
-            if not plan.tail.requests:
-                return
-            rows, step = plan.tail_rows, plan.tail
-            taps, positions = [tap[rows] for tap in taps], positions[rows]
-        # The forward's own width, padding included, because that is what the
-        # target just ran and what these buffers therefore hold. A padding row
-        # belongs to a zero-length request in `cu_seqlens_q`, so it is
-        # projected and then written nowhere. The rows are cut here, as views,
-        # and `project_context` takes every row it is given.
-        tokens = step.running_tokens
-        taps = [tap[:tokens] for tap in taps]
-        positions = positions[:tokens][None]
+        cache, step = metadata.cache, metadata.step.decoder_step
+        # Its requests' rows, each request's last window among them: past
+        # them every row is padding, which no window write takes. Cut here,
+        # as views; `project_context` takes every row it is given.
+        rows = step.scheduled_tokens
+        if not rows:
+            return
+        short = [tuple(tap.shape) for tap in taps if tap.shape[0] < rows]
+        if short:
+            raise ValueError(f"DSpark taps {short} hold fewer than {rows} rows")
+        taps = [tap[:rows] for tap in taps]
+        positions = step.positions[:rows][None]
         layers = self.context_layers
         fused = self._context_kv_fusion()
         if fused is None:

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Shared surface for the DSpark block drafters.
 
@@ -680,9 +681,10 @@ class DSparkDraftModel(nn.Module):
 
         Where those rows land -- a private rolling window, a paged pool -- is
         the layer's business, not this method's. A paged layer writes at
-        ``slot_mapping`` (see :meth:`DSparkProposer.compute_draft_kv` for which
-        slots); a window layer ignores it and reads ``cu_seqlens_q`` off the
-        live forward context.
+        ``slot_mapping`` and ``positions`` (see
+        :meth:`DSparkProposer.compute_draft_kv` for which slots); a window
+        draft (DeepSeek-V4.1's) ignores both and addresses the rows by the
+        live forward context's step, positions included.
 
         That makes the call site load-bearing: this must run while
         ``attn_metadata`` still describes the TARGET forward that produced

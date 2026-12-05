@@ -468,6 +468,55 @@ def test_startup_dummy_keeps_private_scratch_before_pool_allocation():
     assert builder.cache is None
     assert metadata.cache is not None
     assert metadata.step.scheduled_tokens == 6
+    # a fabricated prefill starts where the batch says: at 0
+    assert metadata.step.positions.tolist() == list(range(6))
+
+
+@pytest.mark.parametrize("prefix", [1, 30])
+def test_startup_dummy_verify_stands_on_its_batch_prefix(prefix):
+    """A warmup decode at the DSpark verify width (`warmup_model`'s DP decode
+    before KV sizing: a one-token prefix) gives each request a prefix; the
+    fabricated requests verify from it on private scratch instead of being
+    moved to 0, where a tentative step is refused, and no previous verdict
+    shifts it. Its scratch pages cover the prefix too, past a block."""
+    width, requests = 6, 2
+    geo = V41PoolGeometry(1, ((0, 2),), 32, 4, 512, 32, speculative_tokens=width - 1)
+    builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder.geometry, builder.device, builder.block_size = geo, "cpu", 32
+    builder.cache = None
+    builder.score_workspace = None
+    builder._prefill_window_staging = None
+    builder.decode_round = None
+    builder.model_runner = SimpleNamespace(
+        forward_vars=metadata_buffers(requests, requests * width, 2, "cpu", geo),
+        # a real step's verdict left behind: three drafts rejected
+        tokenID_processor=SimpleNamespace(
+            verify_ctx_lens=lambda heads: heads - 3, spec_status_owed=False
+        ),
+        spec_status_deferred=False,
+    )
+    batch = SimpleNamespace(
+        is_dummy_run=True,
+        is_final_chunk=None,
+        replaying={},
+        state_slots_committed=[],
+        req_ids=tuple(range(requests)),
+        num_scheduled_tokens=(width,) * requests,
+        context_lens=(width + prefix,) * requests,
+        num_spec_step=width - 1,
+        total_seqs_num=requests,
+        total_tokens_num=requests * width,
+    )
+    stage_query_layout(builder, (width,) * requests, requests, requests * width)
+    metadata, _ = builder.prepare_decode(
+        batch, requests, requests * width, max_seqlen_q=width
+    )
+    assert builder.cache is None and metadata.cache is not None
+    assert [span.position for span in metadata.step.requests] == [prefix] * requests
+    assert (
+        metadata.step.positions.tolist()
+        == list(range(prefix, prefix + width)) * requests
+    )
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])

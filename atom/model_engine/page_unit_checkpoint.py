@@ -53,6 +53,8 @@ class PagedStateCheckpointSpec:
     # decides both. `layout_id` is then the stages' joint id.
     pipeline_units: int = 0
     pipeline_op_bytes: int = 0
+    # The PP stages holding a part of each image; empty when every stage does.
+    pipeline_holders: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         # A PP stage holding none of a joint image has a 0-byte slot and image.
@@ -79,6 +81,8 @@ class PagedStateCheckpointSpec:
                 raise ValueError(f"{name} must be a non-negative integer")
         if bool(self.pipeline_units) != bool(self.pipeline_op_bytes):
             raise ValueError("pipeline_units and pipeline_op_bytes are agreed together")
+        if self.pipeline_holders and not self.pipeline_units:
+            raise ValueError("pipeline_holders are agreed with the pipeline units")
         if self.pipeline_units and self.pipeline_units < self._own_units:
             raise ValueError(
                 f"the stages agreed on {self.pipeline_units} units but this "
@@ -104,11 +108,15 @@ class PagedStateCheckpointSpec:
         return self.pipeline_op_bytes or self.image_bytes
 
     def for_pipeline(
-        self, layout_id: str, units: int, op_bytes: int
+        self, layout_id: str, units: int, op_bytes: int, holders: tuple[int, ...] = ()
     ) -> PagedStateCheckpointSpec:
         """This stage's spec under the geometry every stage agreed on."""
         return replace(
-            self, layout_id=layout_id, pipeline_units=units, pipeline_op_bytes=op_bytes
+            self,
+            layout_id=layout_id,
+            pipeline_units=units,
+            pipeline_op_bytes=op_bytes,
+            pipeline_holders=holders,
         )
 
     def to_wire(self) -> dict[str, int | str]:
@@ -123,6 +131,8 @@ class PagedStateCheckpointSpec:
         if self.pipeline_units:
             wire["pipeline_units"] = self.pipeline_units
             wire["pipeline_op_bytes"] = self.pipeline_op_bytes
+        if self.pipeline_holders:
+            wire["pipeline_holders"] = list(self.pipeline_holders)
         return wire
 
     @classmethod
@@ -131,11 +141,12 @@ class PagedStateCheckpointSpec:
             raise TypeError("paged state checkpoint spec must be a mapping")
         expected = {"page_unit_bytes", "slot_bytes", "image_bytes", "layout_id"}
         pipelined = expected | {"pipeline_units", "pipeline_op_bytes"}
-        if set(wire) not in (expected, pipelined):
+        held = pipelined | {"pipeline_holders"}
+        if set(wire) not in (expected, pipelined, held):
             raise ValueError(
                 "invalid paged state checkpoint spec fields: "
-                f"expected={sorted(expected)} or {sorted(pipelined)}, "
-                f"got={sorted(wire)}"
+                f"expected={sorted(expected)}, {sorted(pipelined)} or "
+                f"{sorted(held)}, got={sorted(wire)}"
             )
         return cls(
             page_unit_bytes=wire["page_unit_bytes"],  # type: ignore[arg-type]
@@ -144,6 +155,7 @@ class PagedStateCheckpointSpec:
             layout_id=wire["layout_id"],  # type: ignore[arg-type]
             pipeline_units=wire.get("pipeline_units", 0),  # type: ignore[arg-type]
             pipeline_op_bytes=wire.get("pipeline_op_bytes", 0),  # type: ignore[arg-type]
+            pipeline_holders=tuple(wire.get("pipeline_holders", ())),  # type: ignore[arg-type]
         )
 
 

@@ -69,6 +69,7 @@ from atom.model_ops.fused_moe.modular_kernel import (
 )
 from atom.model_ops.fused_moe.mori_prepare_finalize import (
     MoriPrepareAndFinalize,
+    refuse_unsupported_local_replica,
     use_mori_low_latency,
 )
 from atom.model_ops.fused_moe.routed_rows import (
@@ -2747,11 +2748,29 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         return shared_out
 
 
+_MEGA_MOE_QUANTS = ("a8w4", "a4w4")
+
+
 class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
     """MXFP4 MoE method backed by the fused FlyDSL MegaMoE pipeline."""
 
-    # Activation x weight format of the MegaMoEV2 instances.
-    mega_quant = "a8w4"
+    @staticmethod
+    def mega_quant() -> str:
+        """Activation x weight format of the MegaMoEV2 instances: a8w4 (MXFP8
+        activations) unless ``ATOM_MEGA_MOE_QUANT`` picks a8w4 or a4w4. The
+        MXFP4 expert weights and their layout are the same for both; only the
+        activations MegaMoE quantizes in its dispatch change. Each process reads
+        its own environment, so the variable must be set the same on every
+        rank/node: EP ranks built with different formats cannot exchange
+        tokens."""
+        quant = envs.ATOM_MEGA_MOE_QUANT
+        if quant == "auto":
+            return "a8w4"
+        if quant not in _MEGA_MOE_QUANTS:
+            raise ValueError(
+                f"ATOM_MEGA_MOE_QUANT must be auto, a8w4 or a4w4, got {quant!r}"
+            )
+        return quant
 
     def __init__(self, quant_config: LayerQuantConfig, moe: FusedMoEConfig):
         super().__init__(quant_config, moe)
@@ -2792,7 +2811,7 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
             inter_dim=inter_dim,
             experts=moe.num_experts,
             topk=moe.experts_per_token,
-            quant=cls.mega_quant,
+            quant=cls.mega_quant(),
             swiglu_limit=mega_swiglu_limit(layer),
         )
 
@@ -2844,7 +2863,7 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
             model_dim=self.hidden_size,
             inter_dim=self.intermediate_size,
             mtpr=self.moe.max_num_tokens,
-            quant=self.mega_quant,
+            quant=self.mega_quant(),
         )
         # MegaMoE quantizes the bf16 rows itself, inside its dispatch.
         self.routed_rows_wire = None
@@ -2874,8 +2893,9 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
 
 
 def _mxfp4_moe_method_cls() -> type[Mxfp4MoEMethod]:
-    # Under SP, `mega` runs SP MegaMoE over the native weights instead.
-    if get_current_atom_config().moe_backend == "mega" and not sp_is_enabled():
+    # Without EP, `mega` runs SP / TP MegaMoE over the native weights instead.
+    config = get_current_atom_config()
+    if config.moe_backend == "mega" and config.enable_expert_parallel:
         return MegaMxfp4MoEMethod
     return Mxfp4MoEMethod
 
@@ -3908,6 +3928,8 @@ class FusedMoE(torch.nn.Module):
             use_all2all=self.moe_parallel_config.use_all2all_kernels,
             eplb_enabled=eplb_enabled,
         )
+        if self.moe_parallel_config.use_mori_kernels:
+            refuse_unsupported_local_replica(self.expert_layout)
         # Dispatch space: the id bound the kernels see, not the routed width.
         self.global_num_experts = self.expert_layout.num_physical
         self.num_redundant_experts = self.expert_layout.num_redundant
@@ -4246,7 +4268,8 @@ class FusedMoE(torch.nn.Module):
         self._validate_moe_backend()
 
     def _validate_moe_backend(self) -> None:
-        if get_current_atom_config().moe_backend != "mega" or sp_is_enabled():
+        config = get_current_atom_config()
+        if config.moe_backend != "mega" or not config.enable_expert_parallel:
             return
         if not isinstance(self.quant_method, MegaMxfp4MoEMethod):
             raise TypeError(
@@ -4828,6 +4851,19 @@ class FusedMoE(torch.nn.Module):
     @property
     def use_ep(self):
         return self.moe_parallel_config.use_ep
+
+    @property
+    def gathers_dp_rows(self) -> bool:
+        """Whether a forward gathers every DP rank's routed rows to each rank
+        (all_gather + reduce_scatter: DP attention with no all-to-all kernel),
+        so that every rank places, records and runs the whole DP group's rows.
+        With an all-to-all kernel (MoRI, RCCL) each rank places and records
+        only its own rows before the dispatch."""
+        return (
+            self.dp_size > 1
+            and not self.moe_parallel_config.use_all2all_kernels
+            and get_current_atom_config().enable_dp_attention
+        )
 
     def _load_per_tensor_weight_scale(
         self,
@@ -5926,11 +5962,7 @@ class FusedMoE(torch.nn.Module):
         # condition -- pre-seeding them with None would make a state the code
         # cannot reach look representable.
         # Use all_gather/reduce_scatter when DP > 1 but not using mori all2all kernels
-        use_dp_gather_scatter = (
-            self.dp_size > 1
-            and not self.moe_parallel_config.use_all2all_kernels
-            and get_current_atom_config().enable_dp_attention
-        )
+        use_dp_gather_scatter = self.gathers_dp_rows
         # Routed on the rank that owns the rows, before any gather: each rank's
         # routing masks its own pad rows, and the gather then moves top-k
         # weights and ids rather than router logits. With no gather at all, a

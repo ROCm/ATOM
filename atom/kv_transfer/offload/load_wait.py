@@ -243,8 +243,8 @@ class OffloadLoadWait:
         self._engine = engine
         self.hold = hold
         self.state = LoadWaitState(dp_size)
-        # In this process a doorbell is rung by the KV output threads when a
-        # worker's marker arrives (`AsyncIOProcManager`) and by a Store lease
+        # In this process a doorbell is rung by the doorbell channel's listener
+        # when a worker rings (`progress_doorbell.serve`) and by a Store lease
         # renewal that finished or timed out (`AsyncStoreLookup.renew_async`).
         # Either sets the engine's KV progress event; the ring count tells a
         # ring from the event's other wakes (an answer's arrival, a request).
@@ -388,16 +388,12 @@ class OffloadLoadWait:
 
 
 def load_wait_hook(engine, config) -> OffloadLoadWait | None:
-    """The offload load wait for `engine`, or None when it is off
-    (`ATOM_OFFLOAD_LOAD_EVENT_WAIT=0`) or the engine's KV connector has no
-    offload tier that loads early (`supports_early_load` False: no connector,
-    a P/D-only connector, dense or DSV4 offload). `LoadExecutor` rings the
-    doorbell on every offload tier, so without this gate a non-early tier
-    would wait for a fresh answer after each of its loads for nothing."""
-    if not envs.ATOM_OFFLOAD_LOAD_EVENT_WAIT:
-        return None
-    connector = getattr(engine.scheduler, "kv_connector", None)
-    if connector is None or not connector.supports_early_load:
+    """The offload load wait for `engine`, or None where the deployment has no
+    KV progress doorbell (`progress_doorbell.enabled`: the wait is off,
+    `ATOM_OFFLOAD_LOAD_EVENT_WAIT=0`, or no offload tier loads early -- no
+    connector, a P/D-only connector, dense or DSV4 offload): the same decision
+    the engine's channel and its workers' load pools take."""
+    if not progress_doorbell.enabled(config):
         return None
     return OffloadLoadWait(
         engine,

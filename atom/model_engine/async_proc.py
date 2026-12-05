@@ -21,7 +21,6 @@ import queue
 import threading
 import time
 import weakref
-from contextlib import ExitStack
 from dataclasses import dataclass
 from threading import Thread
 from typing import ClassVar
@@ -31,9 +30,7 @@ import zmq.asyncio
 from aiter.dist.shm_broadcast import MessageQueue
 
 from atom.config import local_device_index, quick_reduce_int4
-from atom.kv_transfer import progress_doorbell
 from atom.kv_transfer.disaggregation import KVConnectorOutput, KVOutputAggregator
-from atom.kv_transfer.progress_doorbell import KV_PROGRESS_DOORBELL
 from atom.model_engine.block_table_codec import (
     FORWARD_RPC,
     BlockTableDeltaDecoder,
@@ -51,10 +48,9 @@ from atom.model_engine.collective_rpc import (
 from atom.process_env import setup_model_runner_process
 from atom.utils import (
     envs,
+    get_engine_inbound_addr,
     get_mp_context,
-    get_open_port,
     get_open_zmq_ipc_path,
-    get_tcp_uri,
     init_exit_handler,
     make_zmq_socket,
     resolve_obj_by_qualname,
@@ -64,6 +60,7 @@ from atom.utils import (
 )
 from atom.utils.gc_utils import maybe_attach_gc_debug_callback, tune_gc
 from atom.utils.numa_utils import numa_bind_to_node
+from atom.utils.zmq_push import PushSender
 
 logger = logging.getLogger("atom")
 
@@ -95,14 +92,24 @@ class AsyncIOProc:
     KV aggregation outputs are sent on a dedicated channel to avoid
     mixing with regular forward outputs.
 
+    Every output leaves from the main thread that computed it (`PushSender`),
+    never through a sender thread: a handoff to one waits for the GIL the main
+    thread holds, and rank 0's forward results were measured to arrive up to a
+    switch interval (`sys.getswitchinterval()`, 5 ms) late that way; a send
+    here has no handoff to wait for. One thread sends on each socket, so the
+    sends take no lock -- none a signal handler running on that thread could
+    be left waiting on.
+
     Args:
         label: Human-readable label for logging.
-        io_addrs: ``(input_addr, output_addr)`` ZMQ endpoints.
+        output_addr: ZMQ endpoint of the primary output channel (rank 0's
+            forward results), or ``None`` on every other rank. Calls arrive
+            over the shared-memory broadcast queue, not a socket.
         input_shm_handle: Shared memory handle for the broadcast queue.
         runner_qualname: Fully qualified class name of the runner to instantiate.
         rank: TP rank of this worker.
         kv_output_addr: Optional ZMQ endpoint for KV aggregation output.
-        rpc_output_addr: Optional ZMQ endpoint for generic collective-RPC
+        rpc_output_addr: ZMQ endpoint for generic collective-RPC
             replies. Every rank owns one, unlike the primary channel which
             only rank 0 has, so the caller can prove all ranks answered.
         is_remote: This rank runs on another node than the engine
@@ -115,14 +122,14 @@ class AsyncIOProc:
     def __init__(
         self,
         label: str,
-        io_addrs: tuple[str, str],
+        output_addr: str | None,
         input_shm_handle: int,
         runner_qualname: str,
         rank: int,
         kv_output_addr: str | None = None,
         all_ranks_barrier=None,
         *args,
-        rpc_output_addr: str | None = None,
+        rpc_output_addr: str,
         is_remote: bool = False,
         **kwargs,
     ):
@@ -159,18 +166,6 @@ class AsyncIOProc:
         numa_bind_to_node(local_device_index(args[0], rank), label)
         self.label = f"AsyncIOProc({label})"
         self.rank = rank
-        self.io_addrs = io_addrs
-        self.io_queues = queue.Queue(), queue.Queue()
-        self.io_threads: list[threading.Thread] = []
-
-        # KV aggregation output channel
-        self.kv_output_addr = kv_output_addr
-        self.kv_queue: queue.Queue | None = None
-
-        # Generic collective-RPC reply channel. Every rank has one, so a caller
-        # can tell "all ranks finished" from "rank 0 finished".
-        self.rpc_output_addr = rpc_output_addr
-        self.rpc_queue: queue.Queue | None = None
 
         self.rpc_broadcast_mq = MessageQueue.create_from_handle(input_shm_handle, rank)
         if is_remote:
@@ -182,43 +177,16 @@ class AsyncIOProc:
         atexit.register(self._cleanup_shared_memory)
         init_exit_handler(self)
 
-        # Start I/O threads for primary input/output
-        for addr, q, func in zip(
-            self.io_addrs,
-            self.io_queues,
-            [self.recv_input_from_socket, self.send_output_to_socket],
-        ):
-            if addr is None:
-                continue
-            t = threading.Thread(target=func, args=(addr, q), daemon=True)
-            t.start()
-            self.io_threads.append(t)
-
-        # Dedicated KV aggregation output thread
-        if self.kv_output_addr is not None:
-            self.kv_queue = queue.Queue()
-            t = threading.Thread(
-                target=self.send_output_to_socket,
-                args=(self.kv_output_addr, self.kv_queue),
-                daemon=True,
-            )
-            t.start()
-            self.io_threads.append(t)
-            # KV progress doorbell sender: whoever in this worker rings it
-            # (`progress_doorbell.ring`) is heard on this channel at once.
-            kv_queue = self.kv_queue
-            progress_doorbell.install(lambda: kv_queue.put_nowait(KV_PROGRESS_DOORBELL))
-
-        # Dedicated collective-RPC reply thread
-        if self.rpc_output_addr is not None:
-            self.rpc_queue = queue.Queue()
-            t = threading.Thread(
-                target=self.send_rpc_output_to_socket,
-                args=(self.rpc_output_addr, self.rpc_queue),
-                daemon=True,
-            )
-            t.start()
-            self.io_threads.append(t)
+        # Rank 0's forward results; every rank's KV completion answers; every
+        # rank's generic collective-RPC replies, so a caller can tell "all
+        # ranks finished" from "rank 0 finished".
+        self.primary_output = (
+            PushSender(output_addr) if output_addr is not None else None
+        )
+        self.kv_output = (
+            PushSender(kv_output_addr) if kv_output_addr is not None else None
+        )
+        self.rpc_output = PushSender(rpc_output_addr)
 
         self.all_ranks_barrier = all_ranks_barrier
         self._block_table_decoder = BlockTableDeltaDecoder()
@@ -245,8 +213,10 @@ class AsyncIOProc:
             el.exit()
         # Close shared memory reader handle to prevent resource_tracker leak
         self._cleanup_shared_memory()
-        for t in self.io_threads:
-            t.join(timeout=0.5)
+        # The senders stay open: the process ends right after, and `exit` may
+        # run in the SIGTERM handler on the main thread, in the middle of a
+        # send on one of them -- a close here would close a socket the
+        # interrupted frame is using. Nothing lingers on them (`PushSender`).
 
     def _cleanup_shared_memory(self):
         """Close shared memory handles owned by this process."""
@@ -261,57 +231,21 @@ class AsyncIOProc:
                     # silent pass hides genuine leaks from anyone debugging one.
                     logger.debug(f"{self.label}: shm close failed: {e}")
 
-    def recv_input_from_socket(self, addr: str, input_queue: queue.Queue):
-        with ExitStack() as stack, zmq.Context() as ctx:
-            socket = stack.enter_context(
-                make_zmq_socket(ctx, addr, zmq.DEALER, bind=False)
-            )
-            poller = zmq.Poller()
-            socket.send(b"")
-            poller.register(socket, zmq.POLLIN)
-            logger.debug(f"{self.label}: input socket connected")
-
-            while getattr(self, "still_running", True):
-                for socket, _ in poller.poll(timeout=1000):
-                    serialized_obj = socket.recv(copy=False)
-                    input_obj = pickle.loads(serialized_obj)
-                    input_queue.put_nowait(input_obj)
-
-    def send_output_to_socket(self, addr: str, output_queue: queue.Queue):
-        with ExitStack() as stack, zmq.Context() as ctx:
-            socket = stack.enter_context(
-                make_zmq_socket(ctx, addr, zmq.PUSH, linger=4000)
-            )
-            logger.debug(f"{self.label}: output socket connected")
-
-            while True:
-                result = output_queue.get()
-                serialized_obj = pickle.dumps(result)
-                socket.send(serialized_obj)
-
-    def send_rpc_output_to_socket(self, addr: str, output_queue: queue.Queue):
-        """Send request id separately, so a corrupt body stays attributable."""
-        with ExitStack() as stack, zmq.Context() as ctx:
-            socket = stack.enter_context(
-                make_zmq_socket(ctx, addr, zmq.PUSH, linger=4000)
-            )
-            logger.debug(f"{self.label}: RPC output socket connected")
-            while True:
-                result = output_queue.get()
-                socket.send_multipart(self._serialize_rpc_result(result))
-
     @staticmethod
     def _serialize_rpc_result(result: RpcResult) -> list[bytes]:
-        """Serialize once; turn an unpicklable value into a picklable failure."""
+        """Serialize once, request id apart so a corrupt body stays
+        attributable; an unpicklable value becomes a picklable failure on the
+        same channel."""
         try:
             body = pickle.dumps(result)
         except Exception as exc:  # noqa: BLE001 - report over the same channel
-            result = RpcResult(
-                result.request_id,
-                result.tp_rank,
-                error=f"unpicklable RPC result: {type(exc).__name__}: {exc}",
+            body = pickle.dumps(
+                RpcResult(
+                    result.request_id,
+                    result.tp_rank,
+                    error=f"unpicklable RPC result: {type(exc).__name__}: {exc}",
+                )
             )
-            body = pickle.dumps(result)
         return [result.request_id.encode("utf-8"), body]
 
     def busy_loop(self):
@@ -357,20 +291,15 @@ class AsyncIOProc:
                     # Generic replies go to this rank's own channel. Routing
                     # them to the primary would drop every rank but 0, which is
                     # the whole limitation the channel exists to remove.
-                    if self.rpc_queue is not None:
-                        self.rpc_queue.put_nowait(out)
-                    elif self.io_addrs[1] is not None:
-                        # No dedicated channel configured (older manager, or a
-                        # test): fall back rather than silently discard.
-                        self.io_queues[1].put_nowait(out)
+                    self.rpc_output.send_multipart(self._serialize_rpc_result(out))
                 elif out is not None:
                     if (
-                        self.io_addrs[1] is not None
+                        self.primary_output is not None
                         and func_name not in self._KV_FUNC_NAMES
                     ):
-                        self.io_queues[1].put_nowait(out)
-                    if self.kv_queue is not None and func_name in self._KV_FUNC_NAMES:
-                        self.kv_queue.put_nowait(out)
+                        self.primary_output.send(out)
+                    if self.kv_output is not None and func_name in self._KV_FUNC_NAMES:
+                        self.kv_output.send(out)
             if func_name == "exit":
                 break
         logger.debug(f"{self.label}: exit busy_loop...")
@@ -387,8 +316,8 @@ class AsyncIOProc:
 
         Never raises and never returns ``None``: a missing or malformed method
         name, a raising target and a return that is not plain data become an
-        ``RpcResult`` carrying ``error``; the RPC sender still converts an
-        unpicklable value before it writes the socket. Anything else would
+        ``RpcResult`` carrying ``error``; `_serialize_rpc_result` still
+        converts an unpicklable value before it writes the socket. Anything else would
         leave the caller blocked in an untimed queue get, which is how a typo
         in a method name currently costs five minutes and reports a timeout
         instead of the typo.
@@ -508,7 +437,7 @@ class AsyncIOProcManager:
         n_remote = proc_num - self.local_proc_num
         host = args[0].parallel_config.data_parallel_master_ip if n_remote else None
 
-        io_addrs = [get_open_zmq_ipc_path(), get_open_zmq_ipc_path()]
+        output_addr = get_open_zmq_ipc_path()
         self.procs: list[multiprocessing.Process] = []
         ctx = get_mp_context()
         self.runner_label = runner.split(".")[-1]
@@ -554,15 +483,13 @@ class AsyncIOProcManager:
 
         for i in range(self.local_proc_num):
             label = f"ModelRunner{i}/{proc_num}"
-            # Only rank 0 gets the primary output address
-            addrs = [None, io_addrs[1]] if i == 0 else [None, None]
-
             process = ctx.Process(
                 target=AsyncIOProc,
                 name=label,
                 args=(
                     label,
-                    addrs,
+                    # Only rank 0 gets the primary output address
+                    output_addr if i == 0 else None,
                     scheduler_output_handle,
                     runner,
                     i,
@@ -584,7 +511,7 @@ class AsyncIOProcManager:
         self.output_thread = threading.Thread(
             target=self.process_output_sockets,
             name=f"{self.label}_output_thread",
-            args=(io_addrs[1],),
+            args=(output_addr,),
             daemon=True,
         )
         self.output_thread.start()
@@ -637,9 +564,7 @@ class AsyncIOProcManager:
 
     def _reply_addr(self, rank: int, host: str | None) -> str:
         """Where `rank` sends its replies: IPC from this node, TCP from another."""
-        if rank < self.local_proc_num:
-            return get_open_zmq_ipc_path()
-        return get_tcp_uri(host, get_open_port())
+        return get_engine_inbound_addr(None if rank < self.local_proc_num else host)
 
     def exit(self):
         if not self.still_running:
@@ -711,13 +636,7 @@ class AsyncIOProcManager:
                     continue
                 obj = output_socket.recv(copy=False)
                 obj = pickle.loads(obj)
-                if isinstance(obj, str) and obj == KV_PROGRESS_DOORBELL:
-                    # Not an answer: it never joins an aggregation. Rings this
-                    # process's doorbell, which sets `kv_progress_event` where
-                    # one is installed (`progress_doorbell`).
-                    progress_doorbell.ring()
-                else:
-                    self.kv_outputs_queues[worker_id].put_nowait(obj)
+                self.kv_outputs_queues[worker_id].put_nowait(obj)
                 if self.kv_progress_event is not None:
                     self.kv_progress_event.set()
         finally:

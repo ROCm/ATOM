@@ -312,6 +312,7 @@ def test_decode_mrope_storage_matches_padded_graph_stride(monkeypatch, k):
             np.concatenate([np.arange(end - width, end) for end in ends]), (3, 1)
         )
         batch = SimpleNamespace(
+            is_dummy_run=False,
             total_tokens_num_decode=tokens,
             total_seqs_num_decode=scheduled,
             num_scheduled_tokens=np.full(scheduled, width, dtype=np.int32),
