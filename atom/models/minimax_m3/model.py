@@ -862,8 +862,6 @@ class MiniMaxM3DecoderLayer(nn.Module):
         linears = (attn.qkv_proj, attn.o_proj, mlp.gate_up_proj, mlp.down_proj)
         if not all(tp1_prefill.linear_supported(linear) for linear in linears):
             return
-        if not tp1_prefill.mlp_supported(mlp):
-            return
         from atom.config import get_current_atom_config
 
         context = get_current_atom_config().compilation_config.static_forward_context

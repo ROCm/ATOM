@@ -121,16 +121,6 @@ def test_linear_supported_takes_native_mxfp8_1x32_only(monkeypatch, attrs, ok):
     assert T.linear_supported(SimpleNamespace(**attrs)) is ok
 
 
-@pytest.mark.parametrize(
-    "inter, ok", [(3072, True), (12288, True), (3200, False), (256, False)]
-)
-def test_mlp_supported_needs_the_intermediate_swiglu_tiles(inter, ok):
-    mlp = SimpleNamespace(
-        gate_up_proj=SimpleNamespace(weight=torch.empty(2 * inter, 0))
-    )
-    assert T.mlp_supported(mlp) is ok
-
-
 def test_fake_impls_give_the_real_shapes():
     m, h = 300, 6144
     x = torch.empty(m, h, dtype=torch.bfloat16, device="meta")

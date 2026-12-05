@@ -112,11 +112,6 @@ def linear_supported(linear) -> bool:
     )
 
 
-def mlp_supported(mlp) -> bool:
-    """An MLP whose intermediate size tp1_swiglu's SwiGLU+MXFP8 tiles (I % 512)."""
-    return (mlp.gate_up_proj.weight.shape[0] // 2) % 512 == 0
-
-
 def _module(name: str) -> nn.Module:
     from atom.config import get_current_atom_config
 
@@ -334,11 +329,11 @@ materialize = direct_register_custom_op(
 
 def mlp_forward(mlp, q8: torch.Tensor, s8: torch.Tensor) -> torch.Tensor:
     """MiniMaxM3MLP on an MXFP8 input: gate_up -> SwiGLU+MXFP8 -> down."""
-    from atom.model_ops.minimax_m3.tp1_swiglu import swiglu_oai_mxfp8
+    from atom.model_ops.swiglu_oai import swiglu_oai_split_mxfp8
 
     gu, dn = mlp.gate_up_proj, mlp.down_proj
     gate_up = gemm_mxfp8(q8, s8, gu.weight, gu.weight_scale)
-    y, s = swiglu_oai_mxfp8(
+    y, s = swiglu_oai_split_mxfp8(
         gate_up, mlp.swiglu_alpha, mlp.swiglu_beta, mlp.swiglu_limit
     )
     return gemm_mxfp8(y, s, dn.weight, dn.weight_scale)
