@@ -220,6 +220,7 @@ def test_local_row_sum_matches_prefix_first_fp32_fold(
     before = [x.clone() for x in (prefix, routed, shared)]
     rows = SimpleNamespace(scatter=lambda x: x, gather=lambda x: x)
     block = SimpleNamespace(
+        front_proj=None,
         gate=lambda x: None,
         routed_expert_down_proj=lambda x: x,
         experts=lambda x, logits: routed,
