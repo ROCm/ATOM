@@ -461,6 +461,8 @@ def _small_moe(world, calls, tapped=False, pre_hooked=False):
     moe.tp_small = {"router_weight": torch.ones(1)}
     nxt = nn.Identity()
     nxt.input_layernorm = _Norm()
+    nxt.self_attn = SimpleNamespace(qkv_proj="bf16 qkv")
+    nxt.input_ar_mxfp8 = False
     if pre_hooked:
         nxt.register_forward_pre_hook(lambda *args: None)
     moe.tp_small_layers = (layer, nxt)
@@ -633,6 +635,35 @@ def test_the_chain_is_off_by_its_switch(m3, world, monkeypatch):
     moe._tp_small_chain = lambda hidden: hidden
     moe.post_load()
     assert moe.tp_small is None and not hasattr(moe, "tp_small_router_weight")
+
+
+def test_a_next_layer_that_quantizes_after_the_pairing_keeps_megamoe(
+    m3, monkeypatch, world
+):
+    """The model pairs at construction; an online quant recipe makes the next
+    layer's qkv_proj a per-token FP8 consumer at load. Its input norm then
+    takes the quantizing branch (which reads an all-reduced output), so
+    `post_load` drops the chain and every step stays on MegaMoE."""
+    world.backend["name"] = "mega"
+    config = _config([False, True, True])
+    layers = [_layer(m3, config, i) for i in range(3)]
+    model = SimpleNamespace(layers=layers, start_layer=0, end_layer=3)
+    m3.MiniMaxM3Model._wire_tp_small_moe(model)
+    assert layers[2].prev_tp_small_block is not None  # paired while bf16
+    moe = _small_moe(world, [])
+    moe.tp_small_layers = (layers[1], layers[2])
+    moe.tp_small = {"router_weight": torch.ones(2, 8)}
+    moe.register_buffer("tp_small_router_weight", moe.tp_small["router_weight"])
+    moe._tp_small_chain = lambda hidden: hidden
+    monkeypatch.setattr(
+        m3, "_linear_consumes_per_token_fp8", lambda linear: linear == "qkv"
+    )
+    moe.post_load()
+    assert moe.tp_small is None and not moe.tp_small_rows(64)
+    x = torch.ones(5, 8)
+    monkeypatch.setattr(m3, "tp_mega_next_norm_op", None)  # must not be reached
+    layers[2].forward(None, x, torch.zeros_like(x))
+    assert world.log == ["fused_allreduce_rmsnorm"]  # the post-attention norm only
 
 
 def test_an_unpaired_block_builds_no_chain_buffers(m3, world):

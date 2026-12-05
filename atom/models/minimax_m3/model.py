@@ -642,6 +642,14 @@ class MiniMaxM3MoE(nn.Module):
             # exporting process's buffers, whatever this process's switch says)
             self._drop_tp_small()
             return
+        nxt = self.tp_small_layers[1]
+        if _fused_ar_rms_quant(nxt.self_attn.qkv_proj, nxt.input_ar_mxfp8):
+            # The pairing was made at construction; an online quant recipe
+            # (ptpc FP8) turns the next layer's qkv_proj into a per-token FP8
+            # consumer at load. Its input norm then takes the quantizing
+            # branch, which reads this block's output as all-reduced.
+            self._drop_tp_small()
+            return
         weight = self.tp_small["router_weight"]
         why = None
         try:
