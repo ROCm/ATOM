@@ -2291,7 +2291,6 @@ def _resolve_mono_poll_sleep_units(kv_copies: bool) -> int | None:
     return None
 
 
-@dataclass
 def _m3_attn_qout_kernel() -> bool:
     """MiniMax-M3's attention -> o_proj MXFP8 hand-off kernel is available
     (``attn_qout.kernel_served``); False without a usable aiter."""
@@ -2302,6 +2301,7 @@ def _m3_attn_qout_kernel() -> bool:
     return kernel_served()
 
 
+@dataclass
 class Config:
     model: str
     trust_remote_code: bool = False

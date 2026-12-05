@@ -81,9 +81,10 @@ def test_hash_changes_with_the_m3_mxfp8_hand_offs(monkeypatch):
     monkeypatch.delenv("AITER_FLY_AR_PULL_MXFP8", raising=False)
     monkeypatch.setattr(config, "_m3_attn_qout_kernel", lambda: False)
     base = _hash()
+    tp8 = _hash(tensor_parallel_size=8)
     monkeypatch.setattr(config, "_m3_attn_qout_kernel", lambda: True)
     qout = _hash()
-    assert _hash(tensor_parallel_size=8) == base  # TP8: never taken
+    assert _hash(tensor_parallel_size=8) == tp8  # TP8: never taken
     monkeypatch.setenv("AITER_FLY_AR_PULL_MXFP8", "1")
     pull = _hash()
     assert len({base, qout, pull, _hash(enable_tbo=True)}) == 4
