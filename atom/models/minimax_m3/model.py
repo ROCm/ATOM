@@ -780,6 +780,13 @@ class MiniMaxM3SparseAttention(nn.Module):
 
 
 class MiniMaxM3DecoderLayer(nn.Module):
+    # DSpark taps on this layer's output (`install_output_tap`), and the
+    # (next,) / (previous,) layer of the stage (`MiniMaxM3Model._wire_output_taps`):
+    # the previous layer's taps read this layer's input norm.
+    output_taps: tuple = ()
+    next_layer: tuple | None = None
+    prev_layer: tuple | None = None
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -840,6 +847,24 @@ class MiniMaxM3DecoderLayer(nn.Module):
             and fused_allreduce_gemma_rms_norm_mxfp8_supported(self.mlp.gate_up_proj),
         )
 
+    def install_output_tap(self, hook) -> bool:
+        """`install_aux_taps`' opt-in: take a DSpark tap on this layer's output
+        from the next layer's input norm, whose residual output is this
+        layer's post-layer hidden state already all-reduced, instead of a
+        forward hook, which would all-reduce it once more. False (a forward
+        hook then) for the last layer of the stage."""
+        if self.next_layer is None:
+            return False
+        self.output_taps = (*self.output_taps, hook)
+        return True
+
+    def fire_output_taps(self, positions: torch.Tensor, full: torch.Tensor) -> None:
+        """Hand ``full``, this layer's all-reduced post-layer hidden state, to
+        its taps, as forward hooks receive a gathered output."""
+        out = sp_prefill.GatheredLayerOutput((full, None))
+        for hook in self.output_taps:
+            hook(self, (positions,), out)
+
     # `sp_prefill.forward` mirrors this layer's norms, attention and FFN on SP
     # steps (its tests compare against a hand-written TP loop): change both.
     def forward(
@@ -876,6 +901,12 @@ class MiniMaxM3DecoderLayer(nn.Module):
             hidden_states, residual = fused_allreduce_gemma_rms_norm(
                 hidden_states, residual, self.input_layernorm
             )
+
+        prev = self.prev_layer
+        if prev is not None and prev[0].output_taps:
+            # The previous layer's post-layer hidden state, all-reduced by
+            # this norm: its DSpark taps read it here (`install_output_tap`).
+            prev[0].fire_output_taps(positions, residual)
 
         # Eagle3 aux hidden state = the all-reduced residual stream entering this
         # layer (post input-norm). Captured here, not as `hidden_states + residual`
@@ -966,6 +997,7 @@ class MiniMaxM3Model(nn.Module):
             layer_num_offset=0,
         )
         sp_prefill.attach_sp(self, quant_config)
+        self._wire_output_taps()
 
         if get_pp_group().is_last_rank:
             self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -1000,6 +1032,14 @@ class MiniMaxM3Model(nn.Module):
             from atom.model_ops.minimax_m3 import qkv_chain
 
             self._qkv_chain_rows = qkv_chain.chain_supported
+
+    def _wire_output_taps(self) -> None:
+        """Pair each layer with the next one of this stage, whose input norm
+        feeds its output taps (`MiniMaxM3DecoderLayer.install_output_tap`)."""
+        layers = list(self.layers[self.start_layer : self.end_layer])
+        for i in range(len(layers) - 1):
+            layers[i].next_layer = (layers[i + 1],)
+            layers[i + 1].prev_layer = (layers[i],)
 
     def release_weight_memory(self) -> None:
         """Weight-discarding sleep: every layer drops its chain (see

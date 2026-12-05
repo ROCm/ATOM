@@ -630,6 +630,8 @@ def _fire_output_hooks(layer: nn.Module, positions, full: torch.Tensor) -> None:
     out = GatheredLayerOutput((full, None))
     for hook in list(layer._forward_hooks.values()):
         hook(layer, (positions,), out)
+    if getattr(layer, "output_taps", None):
+        layer.fire_output_taps(positions, full)
 
 
 def forward(model, positions: torch.Tensor, hidden_states: torch.Tensor, sp: SeqShard):
@@ -651,7 +653,7 @@ def forward(model, positions: torch.Tensor, hidden_states: torch.Tensor, sp: Seq
         inp, residual = _post_attention_phase(sp, layer, chain, attn_output, residual)
         partial = _ffn(sp, layer, inp)
         nxt = layers[idx + 1] if idx + 1 < len(layers) else None
-        tap = bool(layer._forward_hooks)
+        tap = bool(layer._forward_hooks or getattr(layer, "output_taps", None))
         eagle = nxt is not None and lid + 1 in aux_layers
         codes, scales, residual, full = _ffn_out_phase(
             sp, model, partial, residual, nxt, tap or eagle

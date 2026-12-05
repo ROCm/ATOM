@@ -237,6 +237,12 @@ def install_aux_taps(
                 hook(module, (), inputs)
 
             module.register_forward_pre_hook(pre_hook)
+        elif lid != -1 and getattr(module, "install_output_tap", lambda _h: False)(
+            hook
+        ):
+            # (opt-in: the layer calls ``hook`` with its output itself, e.g.
+            # where a later fused kernel produces it -- MiniMaxM3DecoderLayer)
+            pass
         else:
             module.register_forward_hook(hook)
 
