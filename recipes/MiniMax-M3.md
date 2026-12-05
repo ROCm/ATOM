@@ -330,7 +330,7 @@ which ships the routed experts as MXFP4.
 
 - **Pull all-reduce + Gemma RMSNorm (on by default here).** At `-tp 4` on gfx950, ATOM sets
   `AITER_FLY_AR_PULL=1` in each model runner, so AITER's FlyDSL pull all-reduce replaces the
-  decode all-reduce + residual add + Gemma RMSNorm. An explicit
+  decode all-reduce + residual add + Gemma RMSNorm (a debug log says so). An explicit
   `AITER_FLY_AR_PULL=0` turns it off.
 
 **Environment.** Measured on 4xMI355X in `rocm/atom-dev:minimax-m31-flash`
