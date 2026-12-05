@@ -13,31 +13,26 @@ severity** — that is the review-pr skill's job.
 import json
 import os
 import pathlib
-import re
 import subprocess
 import sys
 
-FINDING_RE = re.compile(r"^(?:🔴|⚠️|📝)\s")
-FIRE_RE = re.compile(r"^([A-Z0-9]+)\s+FIRE\s")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _panel
 
 # What a report is made of. A missing required file is a collection failure; a missing
 # optional file is just noted.
 REQUIRED = [
     "card.md",
-    "verdicts.txt",
-    "answers.txt",
-    "ai_diagnostic.txt",
-    "core_files.txt",
-    "refutations.txt",
-    "independent.txt",
+    # The verdict as data, written by _panel.py: _publish.py posts from it, never from
+    # card.md's text.
+    "verdict.json",
+    # What the finder wrote, as data: the card's two fields and Steps 2, 4, 5 and 6.
+    "card.json",
+    "steps.json",
     "rules.txt",
     "pr_meta.json",
 ]
-# citations.txt rides here rather than in REQUIRED: it is advisory, and a run whose
-# worker died before writing a card has no citations to check -- absence is not a defect.
 OPTIONAL = [
-    "late_findings.txt",
-    "citations.txt",
     # Why validation did not run, kept with the report rather than only in the scratch
     # dir: "validation was not applicable" and "validation was required and skipped" are
     # different facts about a PR, and a reader auditing the archive months later cannot
@@ -54,6 +49,19 @@ OPTIONAL = [
     # Which entrypoint ran each side, and whether the refutation was cross-family.
     # Optional because a run that died before the agents ran has nothing to record.
     "agents.txt",
+    # pr.diff's sha256 and the Scope line fetch.sh recorded, beside the card it was
+    # written into, so an archived card's Scope line can be checked against its run.
+    "scope.json",
+    # The panel's record: every finder's findings, which finders counted, every seat's
+    # vote on each and the digests the gate checked, so a posted, killed or held-back
+    # finding can be audited; and the last round's open findings it was checked against.
+    "union.jsonl",
+    "prior.jsonl",
+    "reviews.jsonl",
+    "rules.json",
+    "panel.json",
+    "panel_state.json",
+    "panel_tally.json",
 ]
 
 
@@ -76,24 +84,6 @@ def count_lines(p):
     return len([l for l in t.split("\n") if l.strip()]) if t else 0
 
 
-def fire_ids(work):
-    """Rule ids ruled FIRE in verdicts.txt and not marked 'not reported'."""
-    out = []
-    for l in read(os.path.join(work, "verdicts.txt")).split("\n"):
-        m = FIRE_RE.match(l)
-        if m and "-- not reported:" not in l:
-            out.append(m.group(1))
-    return out
-
-
-def card_findings(work):
-    return [
-        l
-        for l in read(os.path.join(work, "card.md")).split("\n")
-        if FINDING_RE.match(l)
-    ]
-
-
 def pr_meta(work):
     try:
         d = json.loads(read(os.path.join(work, "pr_meta.json")) or "{}")
@@ -105,65 +95,11 @@ def pr_meta(work):
 
 
 def run_gates(work, proj):
-    """Run the seven gates, return [(name, exit_code, first_line, full)]. Trust no agent's self-report."""
-    sk = os.path.join(proj, ".claude", "skills", "review-pr", "triage.py")
-    W = lambda f: os.path.join(work, f)
-    # A missing artifact should let the gate rule "this step was not done", not crash the script
-    for f in [
-        "answers.txt",
-        "ai_diagnostic.txt",
-        "core_files.txt",
-        "verdicts.txt",
-        "refutations.txt",
-        "independent.txt",
-        "late_findings.txt",
-    ]:
-        pathlib.Path(W(f)).touch(exist_ok=True)
-    pathlib.Path(W("card.md")).touch(exist_ok=True)
-    specs = [
-        ("answers", ["answers", W("answers.txt")]),
-        ("diagnostic", ["diagnostic", W("ai_diagnostic.txt")]),
-        ("corefiles", ["corefiles", W("core_files.txt"), W("pr.diff"), proj]),
-        ("ledger", ["ledger", W("rules.txt"), W("verdicts.txt"), W("pr.diff")]),
-        (
-            "card",
-            [
-                "card",
-                W("card.md"),
-                W("verdicts.txt"),
-                W("ai_diagnostic.txt"),
-                W("answers.txt"),
-                W("pr.diff"),
-                W("late_findings.txt"),
-            ],
-        ),
-        (
-            "refutations",
-            ["refutations", W("refutations.txt"), W("pr.diff"), W("card.md")],
-        ),
-        ("independent", ["independent", W("independent.txt"), W("card.md")]),
-    ]
-    env = dict(os.environ, PYTHONUTF8="1")
-    res = []
-    for name, args in specs:
-        p = subprocess.run(
-            [sys.executable, sk] + args,
-            cwd=proj,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        out = (p.stdout + p.stderr).strip().split("\n")
-        res.append(
-            (
-                name,
-                p.returncode,
-                out[0] if out and out[0] else "(no output)",
-                "\n".join(out[:10]),
-            )
-        )
-    return res
+    """Run the gates on the voted card, return [(name, exit_code, first_line, full)].
+    Trust no agent's self-report. Which gates is _panel.py's (linted): `panel` writes
+    verdict.json and card.md from the vote, `scope` the Scope line from git and GitHub.
+    Each finder's files were checked when `_panel.py union` took them."""
+    return _panel.run_specs(_panel.final_specs(work, proj), proj)
 
 
 def pr_state(pr, repo="ROCm/ATOM"):
@@ -175,10 +111,6 @@ def pr_state(pr, repo="ROCm/ATOM"):
     — but those issues are already on main, changing them from "fix before merge" to
     "follow-up fixes".
     """
-    import json
-    import os
-    import subprocess
-
     tok = ""
     try:
         with open(os.path.expanduser("~/.git-credentials"), encoding="utf-8") as fh:

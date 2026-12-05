@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Headless review of one PR: fetch -> GLM worker -> GLM refuter -> gates -> collect.
+# Headless review of one PR: fetch -> finders -> verifiers -> gates -> collect.
 # Lives in the review-pr skill dir and drives the rest of the skill (calls its fetch.sh and
 # triage.py). Pure GLM on the box (claude-glm), no claude-mix. Publishing is a separate step
 # (_publish.py); this script does not publish.
@@ -10,9 +10,9 @@
 #    auto-mode classifier blocks a headless sub-agent launched with
 #    --dangerously-skip-permissions as "Create Unsafe Agents". A runner is a plain shell.
 #
-# ⚠️ Cross-family strength: worker and refuter are both GLM (same family) here. The refuter's
-#    value comes from being a different family (Opus) catching the GLM worker's mistakes. Pure
-#    GLM is weaker adversarially; point REFUTER_CMD at Opus to restore the cross-family check.
+# ⚠️ Cross-family strength: one verifier seat (the default) is the refuter alone --
+#    ATOM_REVIEW_REFUTER_AGENT, else the worker's own GLM. With more seats they alternate
+#    between a second family and the worker's, so a panel is mixed whenever one exists.
 set -euo pipefail
 
 # Cheapest precondition first, and the only one that needs no environment: this runs
@@ -22,15 +22,15 @@ set -euo pipefail
 : "${ATOM_RUN_BUDGET:=7200}"      # 120 min, under the job's timeout-minutes of 150
 : "${ATOM_AGENT_TIMEOUT:=2400}"   # 40 min per agent attempt; one default, read everywhere below
 # The two knobs are coupled, and the coupling has no other enforcement. A review runs TWO
-# agents in series -- the worker and the independent refuter -- and the budget gate below
-# refuses to START one that cannot finish inside the deadline. So if a raised
-# ATOM_AGENT_TIMEOUT leaves less than one more agent's worth of budget, the refuter never
-# runs, the `independent` gate reds, and the review is withheld. Raising one knob alone is
+# phases in series -- the finders, then the verifiers, each phase's agents at once -- and
+# the budget gate below refuses to START a phase that cannot finish inside the deadline. So
+# if a raised ATOM_AGENT_TIMEOUT leaves less than one more phase's worth of budget, the
+# verifiers never run, every finding is held back, and the review says nothing. Raising one knob alone is
 # the obvious thing to do and it silently breaks the run an hour later, reported as a
 # timeout whose named fix (raise AGENT_TIMEOUT) makes it worse. Caught here instead, where
 # the numbers are, before any work is spent.
 if [ $(( ATOM_AGENT_TIMEOUT * 2 )) -gt "$ATOM_RUN_BUDGET" ]; then
-  echo "::error title=review-pr::ATOM_AGENT_TIMEOUT=${ATOM_AGENT_TIMEOUT}s x2 agents (worker + refuter) exceeds ATOM_RUN_BUDGET=${ATOM_RUN_BUDGET}s, so the refuter could not start and the review would be withheld after the worker had already run. Raise ATOM_RUN_BUDGET to at least $(( ATOM_AGENT_TIMEOUT * 2 ))s, or lower ATOM_AGENT_TIMEOUT." >&2
+  echo "::error title=review-pr::ATOM_AGENT_TIMEOUT=${ATOM_AGENT_TIMEOUT}s x2 phases (finders + verifiers) exceeds ATOM_RUN_BUDGET=${ATOM_RUN_BUDGET}s, so the verifiers could not start and the review would be withheld after the finders had already run. Raise ATOM_RUN_BUDGET to at least $(( ATOM_AGENT_TIMEOUT * 2 ))s, or lower ATOM_AGENT_TIMEOUT." >&2
   exit 2
 fi
 
@@ -50,7 +50,7 @@ rm -f "$STATUS"   # fresh run: never inherit a previous run's verdict
 _on_exit() { local ec=$?; if [ "$ec" -ne 0 ] && [ ! -f "$STATUS" ]; then printf "flow\trun_one exited unexpectedly (code %s) with no classified failure -- see the job log\n" "$ec" > "$STATUS"; echo "run_one exited unexpectedly (code $ec) with no classified failure -- the last line above is where it stopped" >&2; fi; _drop_worktrees; return 0; }
 _on_signal() { [ -f "$STATUS" ] || { printf "flow\trun_one was killed by a signal (likely the job or agent timeout) -- see the job log\n" > "$STATUS"; echo "run_one was killed by a signal (likely the job or agent timeout)" >&2; }; _drop_worktrees; exit 143; }
 # Keeping WORK on failure is deliberate (see the success-path cleanup at the end) --
-# a human paged about a failure needs verdicts.txt and card.md to see what the run
+# a human paged about a failure needs steps.json and card.md to see what the run
 # actually produced. But the two git worktrees under it are ~99.5% of its size AND
 # leave registrations in $PROJ that nothing prunes on a failure path: on a long-lived
 # self-hosted runner shared with aiter's bot, that grows without bound. Drop the
@@ -96,37 +96,20 @@ fi
 # on-box endpoint (ANTHROPIC_BASE_URL=http://localhost:<port>), so no tunnel/wrapper is needed.
 AGENT="${ATOM_REVIEW_AGENT:-claude-glm}"
 WORKER_CMD=("$AGENT" -p --dangerously-skip-permissions)
-# Cross-family (restores the refuter's value): point ATOM_REVIEW_REFUTER_AGENT at an
-# entrypoint of a DIFFERENT model family. It must be a single executable: this line
-# appends `-p --dangerously-skip-permissions` after it, so a value carrying its own
-# flags (`claude-glm --backend kimi`) is not runnable here. `refuter-kimi` in this
-# directory is that wrapper for the Kimi backend; an Opus entrypoint works directly.
-REFUTER_CMD=("${ATOM_REVIEW_REFUTER_AGENT:-$AGENT}" -p --dangerously-skip-permissions)
-# Default stays same-family, decided 2026-11-09 on the evidence available then, not on
-# preference. Cross-family was wired up and run end to end (refuter-kimi vs claude-glm,
-# ATOM#3034): the path works, the card says which it got, and Kimi's verdicts cite code
-# positions rather than restating the card -- so it is doing the work. What it did NOT
-# show is that cross-family judges BETTER: that run killed 0 of 6, and across all 64
-# recorded runs the same-family refuter has killed 6 of 254 (2.4%), so a single 0-kill
-# round is ordinary either way. One run cannot separate the two.
-#
-# Flip the default when the data can: tens of rounds on real PRs, comparing kill rate
-# and false-kill rate between the two. Until then the cheaper, already-proven path is
-# the default and ATOM_REVIEW_REFUTER_AGENT=./refuter-kimi is how to run the other.
-
-# Whether the refuter is a different model family from the worker, decided here in the
-# shell so no agent can report it. aiter's own note at the top of this file says the
-# refuter's value comes from being a different family catching the worker's mistakes,
-# and that pure GLM is weaker adversarially -- but a same-family refutation and a
-# cross-family one produce identical artifacts, so a reader cannot tell which they got.
-# Recorded as evidence, and said on the card, for the same reason the card admits when
-# no independent reader was available at all.
+# Cross-family (restores the verifiers' value): point ATOM_REVIEW_REFUTER_AGENT at an
+# entrypoint of a DIFFERENT model family. It must be a single executable: the panel
+# appends `-p --dangerously-skip-permissions` after it, so a value carrying its own flags
+# (`claude-glm --backend kimi`) is not runnable here. `refuter-kimi` in this directory is
+# that wrapper for the Kimi backend; an Opus entrypoint works directly.
+# One verifier seat (ATOM_REVIEW_VERIFIERS=1, the default) is REFUTER_BIN, which stays
+# same-family unless ATOM_REVIEW_REFUTER_AGENT is set -- decided 2026-11-09 on the
+# evidence then: cross-family ran end to end (refuter-kimi vs claude-glm, ATOM#3034) and
+# killed 0 of 6, and the same-family refuter killed 6 of 254 over 64 runs, so one run
+# could not separate them. With more seats the panel alternates a second family (that
+# variable, else refuter-kimi when the worker is claude-glm, whose Kimi backend it calls)
+# with the worker's own. agents.txt records which entrypoint sat in each seat, decided
+# here in the shell so no agent reports on itself.
 REFUTER_BIN="${ATOM_REVIEW_REFUTER_AGENT:-$AGENT}"
-if [ "$REFUTER_BIN" = "$AGENT" ]; then
-  SAME_FAMILY=1
-else
-  SAME_FAMILY=0
-fi
 say() { echo "[run_one #$PR] $*"; }
 # Classify a failed review and expose it so the notify step @-mentions the RIGHT owner:
 #   atom -> GLM/backend | flow -> this review pipeline | env -> runner box.
@@ -143,7 +126,7 @@ fail() {  # <class> <exit-code> <message...>
 
 # Fail fast if check_prompts.py refuses. Drift is two of its checks; the rest guard the
 # wiring around the review -- the fail classes, the run budget, OWNERS, the runner label,
-# _publish.py's permission closure, the citation gating. Reporting
+# _publish.py's permission closure, where it anchors. Reporting
 # every one of them as "prompts drifted" -- with the output that named the real one sent
 # to /dev/null -- sends the owner to regenerate files that were never the problem. It
 # happened: aiter#8255's review aborted on 2026-11-19 with that message against a tree
@@ -171,6 +154,7 @@ _cp_out="$(python3 "$SKILL/check_prompts.py" 2>&1)" || {
 # signal. claude-glm mode resolves its own endpoint, so there is nothing to probe here.
 if [ -n "${ANTHROPIC_BASE_URL:-}" ]; then
   say "GLM health probe..."
+  _probe_t0=$(date +%s)
   # ANTHROPIC_BASE_URL names where to reach the backend, not what shape it speaks: an on-box
   # GLM is usually OpenAI-compatible (/v1/chat/completions, tried first, below), but some boxes
   # put an Anthropic-style endpoint behind this same var (serves /v1/messages, its own headers)
@@ -212,6 +196,14 @@ if [ -n "${ANTHROPIC_BASE_URL:-}" ]; then
     fi
   else
     say "GLM ok"
+    # Backend-slow fallback: one token this slow means several concurrent finders would not
+    # finish inside the budget, so this run uses one finder, and the card says so.
+    _probe_s=$(( $(date +%s) - _probe_t0 ))
+    if [ "$_probe_s" -gt "${ATOM_SLOW_PROBE_S:-15}" ] && [ "${ATOM_REVIEW_FINDERS:-1}" != 1 ]; then
+      say "GLM took ${_probe_s}s for one token -- one finder this run"
+      ATOM_REVIEW_FINDERS=1
+      ATOM_REVIEW_FINDERS_WHY="backend slow: one token took ${_probe_s}s"
+    fi
   fi
 fi
 
@@ -285,13 +277,22 @@ if [ -d "$W/merge-target" ]; then
   fi
 fi
 say "WORK=$W"
+# Where the agents run. A replay (ATOM_REVIEW_HEAD) gets its own repository from fetch.sh,
+# $W/repo: only the objects of the replayed head, the base tip of that time and the heads
+# its kept reviews read, no remote, no FETCH_HEAD, this skill and REVIEW.md copied in. The agents run there
+# and are told it is the project root, so nothing in the checkout this runs from -- later
+# branches, today's main, the skill's eval cases -- is in their repository.
+AGENT_ROOT="$PROJ"
+if [ -d "$W/repo/.git" ]; then AGENT_ROOT="$W/repo"; fi
 
 # The GLM backend can be slow or time out on a shared box. Give each agent ATOM_AGENT_TIMEOUT
 # (default 2400s / 40min). A *timeout* is never retried -- a slow generation is slow on retry too;
 # only a transient failure (dropped connection / 5xx) is retried, up to ATOM_REVIEW_RETRIES
 # (default 2) attempts, requiring a non-empty output file to count the attempt as success.
-run_agent() {  # <label> <prompt-file> <out-file> <cmd...>
-  local label="$1" pf="$2" out="$3"; shift 3
+run_agent() {  # <label> <prompt-file> <out-file> <cause-file> <cmd...>
+  # The agents of a phase run in background subshells, where a variable set here is lost:
+  # why a timeout happened goes to <cause-file> for the caller to read.
+  local label="$1" pf="$2" out="$3" cause="$4"; shift 4
   local n=0 max="${ATOM_REVIEW_RETRIES:-2}" rc
   while :; do
     # Never start an attempt that cannot finish inside the run budget. The job cap would kill it
@@ -301,14 +302,14 @@ run_agent() {  # <label> <prompt-file> <out-file> <cmd...>
     if [ $(( $(date +%s) + ${ATOM_AGENT_TIMEOUT} )) -gt "$DEADLINE" ]; then
       # Out of budget is reported as a timeout so the caller does not retry it, but the two have
       # opposite fixes -- record which one happened so the page names the knob that helps.
-      AGENT_TIMEOUT_CAUSE=budget
+      printf 'budget\n' > "$cause"
       say "$label: not enough run budget left to start an attempt"; return 124
     fi
     n=$((n + 1)); rm -f "$out"
-    (cd "$PROJ" && timeout "${ATOM_AGENT_TIMEOUT}" "$@" "$(cat "$pf")"); rc=$?
+    (cd "$AGENT_ROOT" && timeout "${ATOM_AGENT_TIMEOUT}" "$@" "$(cat "$pf")"); rc=$?
     [ "$rc" -eq 0 ] && [ -s "$out" ] && return 0
     if [ "$rc" -eq 124 ]; then
-      AGENT_TIMEOUT_CAUSE=agent
+      printf 'agent\n' > "$cause"
       say "$label hit the ${ATOM_AGENT_TIMEOUT}s timeout -- not retrying a timeout"; return 124
     fi
     if [ "$n" -ge "$max" ]; then say "$label failed after $max attempts (GLM error?)"; return 1; fi
@@ -323,103 +324,140 @@ agent_fail() {  # <label> <rc> <exit-code-for-a-backend-fault>
     if [ "${AGENT_TIMEOUT_CAUSE:-}" = budget ]; then
       fail flow 6 "the $1 never started: ATOM_RUN_BUDGET=${ATOM_RUN_BUDGET}s for the whole run was already spent. Raising ATOM_AGENT_TIMEOUT makes this refusal fire sooner, not later -- raise the budget and the job's timeout-minutes together"
     fi
-    fail flow 6 "the $1 did not finish within ATOM_AGENT_TIMEOUT=${ATOM_AGENT_TIMEOUT}s; the backend answered normally -- raise it in the runner .env"
+    fail flow 6 "the $1 did not finish within ATOM_AGENT_TIMEOUT=${ATOM_AGENT_TIMEOUT}s, so the review is withheld (nothing unverified is posted); the backend answered normally -- raise it in the runner .env and re-comment to retry"
   fi
   fail glm "$3" "the GLM $1 failed -- the backend errored or returned nothing"
 }
 
-# 2) worker (headless GLM), with retry on a transient GLM failure
-say "worker (GLM)..."
-bash "$SKILL/render.sh" worker "$W" > "$W/_pw.txt"
-run_agent "worker" "$W/_pw.txt" "$W/card.md" "${WORKER_CMD[@]}" || agent_fail worker $? 2
+# 2) the panel (SKILL.md Step 7.7; Anthropic's "How the Claude Code team does code review":
+# finders in parallel, then verifiers voting). Each finder follows all of SKILL.md, with a
+# primary lens when there are several, in its own copy of WORK, and writes card.json,
+# steps.json and findings.jsonl; `_panel.py union` drops a finder whose files fail its
+# checks and keeps the rest. Each verifier gets its own seat (_panel.py seat: the union, the
+# diff, the PR, the rules and the two trees) and writes a ballot there. A finding is posted
+# on a majority of the seats; a verifier that does not finish abstains, so a finding short
+# of that majority is held back. The agents can write anywhere under $W, so what the gate
+# trusts is held here: panel.json's digest from the moment union wrote it, and the names of
+# the seats launched; `seal` records them with each ballot's digest once every verifier has
+# exited, and the gate refuses any file that changed since.
+# ATOM_REVIEW_FINDERS and ATOM_REVIEW_VERIFIERS set the counts. Both default to 1 -- one
+# finder and the refuter, the path before the panel -- until evals/ scores the panel
+# against it (evals/README.md). The GLM server batches concurrent requests
+# (RUNNER-SETUP.md), so a phase of several costs about the wall clock of one agent.
+# >>> panel (_panel_test.sh extracts and runs this block)
+LENSES=(
+  "text and evidence: K1, K2, K5"
+  "correctness, callers and bug class: K3, K8, K9 and families A-J"
+  "default path, shared state, config and tests: K4, K6, K7, K10 and N"
+)
+NF="${ATOM_REVIEW_FINDERS:-1}"; NV="${ATOM_REVIEW_VERIFIERS:-1}"
+for n in "$NF" "$NV"; do
+  case "$n" in ''|*[!0-9]*|0) fail flow 2 "ATOM_REVIEW_FINDERS / ATOM_REVIEW_VERIFIERS must be a positive count, not '$n'" ;; esac
+done
+PANEL_NOTE="${ATOM_REVIEW_FINDERS_WHY:-}"
+lens() {  # <k>: finder k's primary lens; one finder runs all of SKILL.md with none
+  if [ "$NF" = 1 ]; then echo "all of SKILL.md, no primary lens"; else echo "${LENSES[$(( ($1 - 1) % 3 ))]}"; fi
+}
+# Seat k: the refuter alone for one seat; with more, a second family and the worker's own
+# alternate (the second family first), so the panel mixes families whenever one exists.
+SECOND="${ATOM_REVIEW_REFUTER_AGENT:-}"
+if [ -z "$SECOND" ] && [ "$AGENT" = claude-glm ]; then SECOND="$SKILL/refuter-kimi"; fi
+seat_agent() {  # <k>
+  if [ "$NV" = 1 ]; then echo "$REFUTER_BIN"
+  elif [ -n "$SECOND" ] && [ $(( $1 % 2 )) = 1 ]; then echo "$SECOND"
+  else echo "$AGENT"; fi
+}
+cause_of() { cat "$1" 2>/dev/null || echo agent; }
+seed() {  # <dir>: a finder's own WORK -- the fetched files copied, the two trees linked
+  mkdir -p "$1"
+  find "$W" -maxdepth 1 -type f -exec cp {} "$1/" \;
+  for t in head merge-target; do
+    if [ -d "$W/$t" ]; then ln -sfn "$W/$t" "$1/$t"; fi
+  done
+}
+phase() {  # <label> -- refuse a phase the budget cannot fit, as run_agent refuses an attempt
+  if [ $(( $(date +%s) + ATOM_AGENT_TIMEOUT )) -gt "$DEADLINE" ]; then
+    AGENT_TIMEOUT_CAUSE=budget
+    agent_fail "$1" 124 2
+  fi
+}
+phase worker
+say "finders ($NF)..."
+pids=(); dirs=()
+for k in $(seq 1 "$NF"); do
+  d="$W/finder-$k"; seed "$d"; dirs+=("$d")
+  LENS="$(lens "$k")" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" worker "$d" > "$d/_pw.txt"
+  run_agent "finder-$k" "$d/_pw.txt" "$d/card.json" "$d/.cause" "${WORKER_CMD[@]}" &
+  pids+=("$!")
+done
+done_dirs=(); frc=0; fcause=""
+for i in "${!pids[@]}"; do
+  rc=0; wait "${pids[$i]}" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    done_dirs+=("${dirs[$i]}")
+  else
+    frc=$rc; why="failed"
+    if [ "$rc" -eq 124 ]; then why="timed out"; fcause=$(cause_of "${dirs[$i]}/.cause"); fi
+    PANEL_NOTE="${PANEL_NOTE:+$PANEL_NOTE; }finder-$((i + 1)) $why"
+  fi
+done
+AGENT_TIMEOUT_CAUSE="$fcause"
+[ "${#done_dirs[@]}" -gt 0 ] || agent_fail worker "$frc" 2
+python3 "$SKILL/_panel.py" union "$W" "$PANEL_NOTE" "${done_dirs[@]}" \
+  || fail flow 8 "union took no finder (the line above says why: a finder's card.json, steps.json or findings.jsonl, or the run's scope.json) -- see $W/panel.json and $W/finder-*/"
+PANEL_SHA=$(python3 "$SKILL/_panel.py" digest "$W/panel.json")
 
-# 3) refuter (headless GLM) -- Step 7.7; or the NONE line for a 0-finding card
-say "refuter..."
-if grep -qiE '(NO FINDINGS|✅)' "$W/card.md" && ! grep -qE '^(🔴|⚠️|📝)' "$W/card.md"; then
-  printf 'NONE AVAILABLE -- 0 findings on the card (NO FINDINGS); nothing for an independent reader to refute\n' > "$W/independent.txt"
-else
-  bash "$SKILL/render.sh" refuter "$W" "$W/card.md" > "$W/_prf.txt"
-  # errexit is on: a bare `run_agent ...; rc=$?` exits the script on the first non-zero return,
-  # so everything below -- the downgrade and the triage both -- would never run.
-  rc=0; run_agent "refuter" "$W/_prf.txt" "$W/independent.txt" "${REFUTER_CMD[@]}" || rc=$?
-  if [ "$rc" -eq 124 ]; then
-    # card.md is already written and the findings are real work; a refuter timeout must not throw
-    # it away. Degrade onto the gate's own "no independent reader" path, which only passes if the
-    # card admits it -- so the downgrade reaches the reader instead of hiding in the log.
-    say "refuter hit the ${ATOM_AGENT_TIMEOUT}s timeout -- publishing the card unrefuted"
-    printf 'NONE AVAILABLE -- the refuter did not finish within %ss on this box\n' "${ATOM_AGENT_TIMEOUT}" > "$W/independent.txt"
-    # Do NOT rewrite the verdict line. An earlier version anchored on `Review (advisory):`
-    # -- a Validation-line shape that never appears here -- so it silently did nothing on
-    # every card. Correcting the anchor to `Review:` then broke the opposite way: the
-    # substitution consumed the `Review:` prefix, and `_publish` pulls the verdict with
-    # `_line_starting(card, "Review:")`, so the posted review carried no verdict at all.
-    # The admission only has to BE on the card for the independent gate; it does not have
-    # to live inside the verdict line, and putting it there costs the verdict both ways.
-    #
-    # Appended, never prepended: severity() returns on the FIRST line starting with
-    # "Review", so a notice above the verdict makes a 🔴 BLOCK card report as 'ok'.
-    grep -q 'not independently refuted' "$W/card.md" \
-      || printf '\nReview (not independently refuted): the refuter did not finish within %ss\n' \
-           "${ATOM_AGENT_TIMEOUT}" >> "$W/card.md"
-  elif [ "$rc" -ne 0 ]; then
-    agent_fail refuter "$rc" 3
+VERIFIERS=(); SEAT_NAMES=(); seats=()
+if [ -s "$W/union.jsonl" ]; then
+  phase verifier
+  say "verifiers ($NV)..."
+  pids=()
+  for k in $(seq 1 "$NV"); do
+    a="$(seat_agent "$k")"; VERIFIERS+=("$a"); name="v$k-$(basename "$a")"
+    s=$(python3 "$SKILL/_panel.py" seat "$W" "$name") || fail flow 8 "could not make verifier seat $k"
+    seats+=("$s"); SEAT_NAMES+=("$name")
+    VOTER="$name" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" refuter "$s" > "$s/_pv.txt"
+    run_agent "verifier $k" "$s/_pv.txt" "$s/ballot.jsonl" "$s/.cause" "$a" -p --dangerously-skip-permissions &
+    pids+=("$!")
+  done
+  faults=0; vrc=0; vcause=""
+  for i in "${!pids[@]}"; do
+    rc=0; wait "${pids[$i]}" || rc=$?
+    # An unfinished ballot is an abstention, not a partial vote.
+    if [ "$rc" -ne 0 ]; then rm -f "${seats[$i]}/ballot.jsonl"; fi
+    if [ "$rc" -eq 124 ]; then vcause=$(cause_of "${seats[$i]}/.cause"); fi
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then faults=$((faults + 1)); vrc=$rc; fi
+  done
+  # No ballot at all: nothing can be posted. A fault among them is the backend's; only
+  # timeouts is the budget's. Some ballots: a timeout only holds findings back. Only the
+  # seats launched are looked at, never a listing of $W.
+  any=""
+  for s in "${seats[@]}"; do if [ -f "$s/ballot.jsonl" ]; then any=1; fi; done
+  if [ -z "$any" ]; then
+    if [ "$faults" -gt 0 ]; then agent_fail verifier "$vrc" 3; fi
+    AGENT_TIMEOUT_CAUSE="$vcause"; agent_fail verifier 124 3
   fi
 fi
+python3 "$SKILL/_panel.py" seal "$W" "$PANEL_SHA" ${SEAT_NAMES[@]+"${SEAT_NAMES[@]}"} \
+  || fail flow 8 "could not seal the panel's state"
+# <<< panel
 
-# 3b) apply the refuter's verdicts: drop KILLED findings from the card before the gates, or the
-# independent gate red-fails every review whose refuter did its job (kills a finding). No-op on a
-# 0-finding card (NONE AVAILABLE) or a count mismatch.
-python3 "$SKILL/_apply_refutation.py" "$W/card.md" "$W/independent.txt"
+# A finding's file and line are checked against the head and the base tip when union
+# takes it (_panel.py), so no citation is read back out of the card's text.
 
-# 3c) citation check. Measured on seven real ATOM reviews: the deterministic half (does
-# the cited file resolve in the diff, is the line within the file) never fired -- zero
-# findings in that batch cited a file or line that does not exist -- while the proximity
-# half caught a real defect, a finding citing envs.py:263 for a construct that lives at
-# :253. Proximity is a heuristic and it misfires: a finding legitimately quotes symbols
-# that live elsewhere (the remedy it proposes, a caller, a related flag), and two rounds
-# of tightening it traded one class of false alarm for another. It ran 1-for-2 on real
-# cards. So this is not a gate: it writes its verdict where the collector picks it up and
-# the job log shows it, and a human deciding whether to trust a card can see it. Making a
-# 50%-precision heuristic withhold reviews would cost more than the defect it catches.
-python3 "$SKILL/check_citations.py" "$W" 2>&1 | tee "$W/citations.txt" || true
-
-# Record who ran the independent refutation and what it did. Two separate things get
-# called "refutation" here and they are not equally strong: Step 7.6 is the worker
-# killing its own candidates -- same model, same context, useful filtering but not a
-# second opinion -- and Step 7.7 is a separate invocation reading the finished card.
-# Only the second is adversarial, and REFUTER_CMD falls back to the worker's own
-# entrypoint when ATOM_REVIEW_REFUTER_AGENT is unset, which is the default. aiter's own
-# note at the top of this file says the refuter's value comes from being a DIFFERENT
-# family; same-family and cross-family produce identical artifacts, so a reader cannot
-# tell which they got. Decided in the shell, where no agent reports on itself.
-IND_KILLED=$(grep -cE '^KILLED' "$W/independent.txt" 2>/dev/null || true)
-IND_SURVIVED=$(grep -cE '^SURVIVED' "$W/independent.txt" 2>/dev/null || true)
-IND_KILLED=${IND_KILLED:-0}; IND_SURVIVED=${IND_SURVIVED:-0}
-IND_JUDGED=$(( IND_KILLED + IND_SURVIVED ))
-{ printf 'worker:              %s\n' "$AGENT"
-  printf 'independent refuter: %s\n' "$REFUTER_BIN"
-  if [ "$SAME_FAMILY" = 1 ]; then
-    printf 'cross-family: NO -- same entrypoint as the worker, so the independent pass is\n'
-    printf '  same-family and weaker adversarially. Point ATOM_REVIEW_REFUTER_AGENT at a\n'
-    printf '  different model to restore it.\n'
-  else
+# Who ran each seat, decided in the shell where no agent reports on itself. The card's
+# Panel line (written by _panel.py) carries the same, with each verifier's name.
+{ printf 'finders:   %s x %s\n' "$AGENT" "$NF"
+  printf 'verifiers: %s\n' "${VERIFIERS[*]:-none (no finding to vote on)}"
+  if [ "${#VERIFIERS[@]}" -eq 0 ]; then
+    printf 'cross-family: n/a -- no verifier ran\n'
+  elif printf '%s\n' "${VERIFIERS[@]}" | grep -qvxF -- "$AGENT"; then
     printf 'cross-family: YES\n'
-  fi
-  printf 'independent verdicts: %s judged, %s killed, %s defended\n' \
-    "$IND_JUDGED" "$IND_KILLED" "$IND_SURVIVED"
-} > "$W/agents.txt"
-
-# Say it on the card. An artifact is only read by someone who already went looking, and
-# a stage that never kills anything looks exactly like a stage that is not there.
-if [ -f "$W/card.md" ] && ! grep -q 'Independent refutation:' "$W/card.md"; then
-  if [ "$SAME_FAMILY" = 1 ]; then
-    _fam="same-family (\`$(basename "$AGENT")\` reviewed its own output)"
   else
-    _fam="cross-family (\`$(basename "$REFUTER_BIN")\` vs \`$(basename "$AGENT")\`)"
+    printf 'cross-family: NO -- every verifier is the finders own entrypoint; point\n'
+    printf '  ATOM_REVIEW_REFUTER_AGENT at a different model to restore it.\n'
   fi
-  printf '\n_Independent refutation: %s judged, %s killed, %s defended — %s. Step 7.6 above\nis the worker filtering its own candidates, which is not a second opinion._\n' \
-    "$IND_JUDGED" "$IND_KILLED" "$IND_SURVIVED" "$_fam" >> "$W/card.md"
-fi
+} > "$W/agents.txt"
 
 # 4) gates + collect (call the python directly; no thin shell wrappers)
 say "gates..."

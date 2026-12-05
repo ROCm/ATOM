@@ -27,10 +27,11 @@ mean the same thing in both. The catalog is the human-facing authority; this fil
 what `triage.py expand` injects. Where they differ, they differ on purpose, and the
 two divergences are recorded here so neither reads as drift:
 
-**This file carries 23 rules the catalog does not.** `A4 A5 B7 D10 D11 E4 F2 G2`
+**This file carries 31 rules the catalog does not.** `A4 A5 B7 D10 D11 E4 F2 G2`
 extend existing families; `H` (batch object invariants), `I` (stateful cache
-invariants), `J` (process environment invariants) and `T` (Triton kernel review) are
-new families; `N1-N6` are distilled
+invariants), `J` (process environment invariants), `K` (the repo's `REVIEW.md`
+checklist) and `T` (Triton kernel review) are new families; `STEP4` is a pseudo-rule, a
+step to perform rather than a defect shape; `N1-N6` are distilled
 from `references/maintainer-lens.md` section 3 -- the maintainer's lens -- so a
 reviewer reading the lens and a bot applying `N1-N6` are applying the same standard.
 `HK1-HK7` are here too, as the Housekeeping table rather than numbered bodies.
@@ -48,11 +49,13 @@ decision that was made with a search behind it.
 
 ---
 
-### STEP4 — Full backbone assessment required
+### STEP — Steps a diff makes mandatory
+
+**STEP4 — Full backbone assessment required**
 
 Not a defect pattern: a pseudo-rule that says this diff touches a Tier 1
 backbone file, so Step 4's assessment is mandatory rather than optional, and
-`core_files.txt` must carry a line for every backbone file in the diff.
+`steps.json`'s `core_files` must carry an entry for every backbone file in the diff.
 
 ATOM's Tier 1 is not an import chain -- there is no `import atom` to break.
 It is "executes on every forward-pass request regardless of model"
@@ -63,6 +66,158 @@ change there reaches all four even when the PR says it is Kimi-only).
 The reason must name what THIS PR changed. "core file, large blast radius" is
 equally true of every PR ever opened against that file, and the corefiles
 gate rejects it as UNANCHORED.
+
+---
+
+### K — REVIEW.md checklist
+_"Each line of the repo's REVIEW.md, with the place to look and what a hit means."_
+
+These are the classes ATOM's reviews missed most, counted over the logged misses and
+the findings asked of authors (the PR that added this family says how they were counted).
+Text that lies, K1 and K2, is the #1 finding: the squash text and the docs, recipes and
+comments a change makes false. Each item is a look you take and then READ: a `git grep`,
+a CI log, a JUnit report. None of them is run as a test, and none is settled by a name.
+The verdict names what you looked at (`K3 CLEAR -- git grep -n -w create_x $(cat
+$WORK/base_head.txt): 2 callers, both updated in the diff`).
+
+**K1 — The squash text says something false, or tells history** ⚠️
+A squash merge writes the PR title and body to main (`gh api repos/ROCm/ATOM --jq
+.squash_merge_commit_message` is `PR_BODY`). Read `pr_meta.json`'s title and body clause by
+clause against the head: every claim (what changed, what is refused, what was measured,
+"every"/"all"/"no change") true at head; no status or review-history prose ("CI pending",
+"addressed review", "round 3", stale SHAs or commit counts); no `[skip ci]`; every PR it
+calls pending still pending (`gh pr view <N> --json state`; in a replay GitHub answers as
+of today, so that check is not made and the verdict says so).
+A failure lands on main as its permanent description. Real example (ATOM#3615, squashed
+before the setting changed as `6519b2d730`): two `[skip ci]` subjects reached main's
+commit message and main ran no CI on it.
+→ `⚠️ PR body: "[quote]" is [false at head because file:line / history] — reword to "[proposal]"`
+
+**K2 — Text outside the diff that the diff makes false** ⚠️ (📝 when it changes nothing a user does)
+For every name, default, flag, env var, refusal or supported configuration the diff
+changes or removes, run `git grep -n -w <name> <head>` over the whole tree -- `CLAUDE.md`,
+`.claude/**`, `docs/`, `recipes/`, `README.md`, `atom/utils/envs.py`, and the comments and
+docstrings of files the PR does not touch -- then READ every hit that is not code, and the
+comment around every code hit. A sentence that is now false is the finding; one that only
+mentions the name is not. A false default, refusal or remedy a user would follow is ⚠️.
+Real examples: ATOM#3721 widened `ATOM_DSPARK_FUSED_MARKOV_SAMPLE`; its row in
+`docs/environment_variables.md` (fixed by `87705d1a5`) and its comment in
+`atom/utils/envs.py` (`ab7e0df4c`), both outside the diff, still named one model. ATOM#3907's
+failed-write hold change left the `atom/utils/envs.py` and `scheduler.py` comments saying
+every failed receive is held (`d159d98fa`). ATOM#3510 lifted a TBO requirement that
+`recipes/TBO.md`, not in its first diff, still stated (the squash `a21556a799` fixes it).
+→ `⚠️ [stale file]:[line] (outside this diff) says "[quote]", but [changed file]:[line] now [behaviour] — reword it to "[proposal]"`
+
+**K3 — Callers on the base branch's current tip of what the PR changes** 🔴/⚠️
+The PR's CI ran on a merge with its base as the base was then; the base has moved, and `git
+merge-tree` is clean when nothing conflicts textually. For every def, method, field,
+signature or name the diff removes or changes, run `git grep -n -w <name> $(cat
+$WORK/base_head.txt)` (or grep `$WORK/merge-target/`, checked out there) -- the tip
+`fetch.sh` read from the API and fetched, not the merge base and never `origin/main`: a
+fork's `origin` is the fork, and a stacked PR's base is another branch. READ each call
+site, Rust and tests included (`object.__new__` / `Cls.__new__` builders skip a new
+`__init__` field). A caller the base gained since the PR branched, still on the old
+shape, is the finding.
+Real examples: main's ATOM#3618 (`2610191c6`) made `flush_arrivals`/`flush_wait` required
+while ATOM#3718 was open; its padding test called the old signature (`238705d92`).
+ATOM#3353's new `__init__` field broke tests main had added with `__new__` (fixed by
+ATOM#3921, `fe9b2f03a`); ATOM#3810 the same way (fixed by ATOM#4139, `a809a8005`).
+ATOM#4082 at `154813cc9` dropped an argument of `create_worker_removal_workflow_data` that
+main's ATOM#3676 calls with three at `atom/mesh/src/core/steps/worker/local/tests.rs:394`.
+→ `🔴 [caller]:[line] on the base tip calls [name]([old shape]) but [changed file]:[line] makes it [new shape] — [failure] once merged; update the caller`
+
+**K4 — A new guard, branch or wiring no CPU-lane test pins** ⚠️
+For each condition the diff adds on a default path (a dispatch, refusal or `getattr`
+default) and each argument a new call site forwards, name the test that FAILS without it:
+in `tests/` but not `tests/plugin/` (`.github/scripts/run_unit_tests.sh` ignores it), not
+behind a module-level `importorskip` of aiter/triton/flydsl, building its state through the
+real constructor or handshake rather than setting a private field. For each field a new
+guard reads, name the production line that writes it (`git grep -n '<field> =' <head>`);
+none, or a constant in every build, means the guard is dead or decided at load.
+Real examples: ATOM#3511 added its SP guards' tests only after review (`706a1b2cb`);
+ATOM#3907's `getattr(self._send_transfer, "posted", True)` had a default no production
+path reached (`d159d98fa`).
+→ `⚠️ [file]:[line] [guard] — no CPU-lane test fails without it; add one in [CPU-lane file] that goes through [real writer]`
+
+**K5 — The evidence is for this head and ran** ⚠️
+Read, do not run (and in a replay, not at all: GitHub answers as of today). For each
+test the PR adds or relies on, open the `Pre Checkin` run at head: `gh run list -R ROCm/ATOM --workflow pre-checks.yaml --commit <headRefOid>` with the
+full SHA from `pr_meta.json` (an abbreviated one matches nothing). List what that run
+uploaded, `gh api repos/ROCm/ATOM/actions/runs/<id>/artifacts --jq '.artifacts[].name'`,
+download the JUnit report among them (`gh run download <id> -R ROCm/ATOM -n <name>`;
+`unit-test-report` holds every shard's XML on current runs and the one report on older
+ones, which have no `unit-report-shard-N`), and confirm each new test case ran: present,
+not `<skipped>`. A new test file must also pass alone and in any
+order (no reliance on a module another test imported). For GPU numbers, accuracy runs
+and benchmarks, check the SHA they name is the head, or that `git diff <their-sha>
+<head>` does not touch the path they measure.
+Real example: ATOM#3785 at `965518cb7` -- its new
+`tests/test_minimax_m3_fused_index_select.py` was skipped whole in `Run non-GPU unit
+tests` (`No module named 'aiter'`), so the gates it was written for had never run in CI.
+→ `⚠️ [test] did not run in [job] at [head] ([skip reason]) — load it under the CPU-lane stub so it runs`
+
+**K6 — Host cost on the default path** ⚠️
+List the functions the diff changes that run every step or every layer with the feature
+off, and their call sites. Estimate the per-step total (per-call cost × calls per step,
+per-layer work × layers): `references/maintainer-lens.md` §3.4 sets the bar (about 1 µs
+per step) and the shapes that pass it -- per-call imports, `triton.cdiv` /
+`next_power_of_2` on the host, kwargs dicts built per layer, capability queries asked
+every step, an expensive gate term before a cheap one. Unmeasured, ask for one same-node
+A/B rather than assert a cost.
+Real example: ATOM#3723 ran four Triton host helpers every draft step (`d5a30634b`).
+→ `⚠️ [file]:[line] runs [work] every [step/layer] on the default path (~[x] µs/step) — decide it once at [init/bind]`
+
+**K7 — Shared code gains one mode's, one model's or one flag's state** ⚠️
+For each field or branch the diff adds to a shared class (engine, scheduler, runner,
+block manager, IO processor, common layer, connector base), ask who reads it: `git grep
+-n -w <field> <head>`. Read only by one opt-in mode, model or flag: it belongs in that
+feature's module behind a generic hook (registry, strategy, admission list). Same for a
+`getattr`/`hasattr` default only a test fake needs (`git grep -n <field> <head> --
+tests`). (aiter probed or its dispatch rule copied is K9.)
+Real example: ATOM#3353 added `_greedy_ids_only` to `InputOutputProcessor` and patched
+unrelated test fakes to carry it; main's CI went red, and ATOM#3921 (`fe9b2f03a`) moved
+the decision to admission.
+→ `⚠️ [file]:[line] adds [field/branch] to shared [class] for [mode] only — move it to [module] behind [hook]`
+
+**K8 — The bug is a class: every instance, every path that carries it** ⚠️
+For each finding and each fix the PR makes, name the shape and find every instance: the
+sibling functions and models (`git grep` by the operation, not only the name), every
+subclass of a receiver type the PR calls a new method on, every backend, arch or
+transport the new state or route reaches (P/D backends and offload tiers, MHA/MLA/GDN
+families, gfx942 and gfx950). A fix that covers one of N sites is not fixed.
+Real example: ATOM#3700 called a new method on the block pool; `UmbpBlockPool`, another
+subclass, did not have it (the squash `578438eb66` adds `tests/test_umbp_block_pool.py`).
+→ `⚠️ [shape] at [file]:[line] also at [site 2], [site 3] — fix every site`
+
+**K9 — A model op takes the wrong path, or ATOM decides for aiter** 🔴/⚠️
+For each gate the diff adds or changes in front of a kernel (arch, dtype, quant
+format, topology, shape bound, env switch), list the configurations that reach it and
+READ which kernel each one calls, on head and on the base tip: every arch and dtype the
+function serves (gfx942 and gfx950, bf16 / fp8 / mxfp4), every TP/EP/DP layout. A
+configuration sent to a kernel that does not serve it, or kept off one it should reach,
+is the finding. `hasattr` / `getattr` / `inspect` / `try: import` on aiter, and a copy
+of aiter's own dispatch rule, are findings too: ATOM calls aiter's entry and lets aiter
+choose (`git grep -n -E 'hasattr\(aiter|inspect\.(signature|getfullargspec)' <head>`).
+Real example: ATOM#3108 (`9113314b1`): ATOM's probe of aiter's `pa_decode` signature
+read a keyword's new default as "this aiter predates the API" and sent every FlyDSL
+paged decode to gluon, `ATOM_PA_FLYDSL=1` included.
+→ `🔴 [file]:[line] sends [configuration] to [kernel] but [kernel] serves only [range] — gate on [condition] / call aiter's [entry] instead of probing it`
+
+**K10 — A config value, env var or flag routes somewhere its name, doc or default does not say** ⚠️
+For each config field, CLI flag or `ATOM_*` variable the diff adds or changes, READ its
+definition (`atom/config.py`, `atom/utils/envs.py`, the argparse site), its row in
+`docs/environment_variables.md` or `docs/configuration_guide.md`, and every reader
+(`git grep -n -w <name> <head>`). The finding is a value that sends a user down a path
+its name or doc does not say, a default that differs between the definition and the
+doc, a reader that ignores the value on some path, or a value that changes behaviour
+but not the compile-cache key (`Config.compute_hash`), so a restart reuses an artifact
+built for another value.
+Real example: ATOM#3072 (`16f37e760`): `--max-num-batched-tokens` sized buffers the
+compiled graph checks, but `Config.compute_hash` left it out, so a restart that changed
+only that flag reused the old artifact and failed its first warm-up forward
+(`expected size 8192==16384`); ATOM#2566 and ATOM#2927 fixed the same class for the
+speculative width and the HF architecture.
+→ `⚠️ [file]:[line] [name]=[value] routes to [path], but its [doc/default/hash] says [other] — [make them agree]`
 
 ---
 
@@ -831,11 +986,14 @@ fabricated as ATOM's own):
    inputs that produce a wrong result, it is a question, and 📝 is where questions go.
 5. **Severity.** A 🔴 asserts a wrong result or a crash. Without a reachable triggering case
    it is ⚠️ at most.
+6. **The Action.** The fix the finding asks for is checked like the finding: traced into the
+   code that consumes it, under every value of the flags it touches. The most frequent
+   reviewer error in ATOM's logged misses is a requested fix or wording that was itself
+   wrong -- a remedy taken from a stale comment (ATOM#2616), an asked-for per-step flag the
+   author threaded as a kwarg through every layer, about 0.3 µs a layer on eager (ATOM#3810).
 
-Write one line per attempt to `$WORK/refutations.txt`:
-`RED|WARN|NOTE SURVIVED|KILLED -- what you opened and what it said`. Name a file, a symbol
-or a command. "I checked" is rejected by the gate, because a refutation nobody can repeat is
-not one.
+Write the attempt into each surviving finding's `refutation`: what you opened and what it
+said. Name a file, a symbol or a command: a refutation nobody can repeat is not one.
 
 **This is the weaker of the two tiers, and aiter's numbers say how much weaker.** Across 200
 PRs in four waves on the aiter sibling skill, Step 7.6 killed 260–280 candidates per 50 PRs
@@ -846,11 +1004,16 @@ instructing yourself more firmly is not a substitute for a reader who was never 
 ATOM has not measured this on its own review history yet; treat the numbers above as aiter's
 until ATOM has its own.
 
-That is why Step 7.7 is a step and not a suggestion. It needs no ability to spawn anything:
-hand over the card, the diff and the merge-target path with none of your reasoning attached,
-and record what comes back. When no such reader exists, say so on the card -- a review that
-had one and a review that did not are different objects, and a reader of the card cannot
-tell them apart unless it is written down.
+That is why Step 7.7 is a step and not a suggestion. Anthropic's code review runs several
+finders and has verifiers vote, so that one reader's blind spot or bad day does not decide
+a finding; here the counts are `ATOM_REVIEW_FINDERS` and `ATOM_REVIEW_VERIFIERS`, one each
+until `evals/` shows the panel finds more without more false alarms. A finding is posted
+on a majority of the verifier seats. A reader that does not finish abstains, and a finding
+short of a majority either way is held back, never posted: an unrefuted finding with an
+admission on the card read the same as a refuted one to everyone who skimmed it, and a
+reader of the card cannot weigh an admission it does not see. `_panel.py` decides each
+finding from the ballots and writes `verdict.json` and the card; the Panel line says who
+voted and what was held back.
 
 **A caveat that belongs next to that 28%:** it is the rate at which an adversary instructed
 to assume falsity judged a finding dead. That adversary has not itself been audited, so the

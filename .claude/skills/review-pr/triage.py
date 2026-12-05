@@ -11,6 +11,9 @@ structurally it is INCLUDED, never dropped.
 import ast, difflib, re, sys, pathlib, collections
 from collections import OrderedDict
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import _atom_triage  # ATOM-only and linted: file type, family K, depth, STEPn sections
+
 # ATOM's backbone table (spec S7.2 / the original SKILL.md's Step 4 table). Unlike
 # aiter, ATOM's Tier 1 is not "import chain" -- ATOM has no module whose breakage kills
 # `import atom` the way `aiter/jit/core.py` does. Tier 1 here means "runs on every
@@ -1254,6 +1257,11 @@ def process_env_writes(lines):
 
 def coverage_line(files):
     """One line for the card: whether a single pass can cover this diff."""
+    return "  coverage: " + coverage_text(files)
+
+
+def coverage_text(files):
+    """coverage_line's verdict, which rules.json carries as data."""
     # Both counts exclude tests, for the same reason and so they cannot disagree: a diff
     # of three source files and nine test files is three files of review surface, and
     # counting the nine would flag exactly the PRs that are best covered.
@@ -1261,14 +1269,14 @@ def coverage_line(files):
     nf = len(code)
     na = sum(len(f["add"]) for f in code.values())
     if nf <= BIG_FILES and na <= BIG_ADDED:
-        return f"  coverage: {nf} files / {na} added lines -- within one review pass"
+        return f"{nf} files / {na} added lines -- within one review pass"
     over = []
     if nf > BIG_FILES:
         over.append(f"{nf} files (p90 across 40 merged ATOM PRs is 11)")
     if na > BIG_ADDED:
         over.append(f"{na} non-test added lines (p90 across 40 merged ATOM PRs is 519)")
     return (
-        "  coverage: BEYOND ONE PASS -- " + "; ".join(over) + ". Findings below are a "
+        "BEYOND ONE PASS -- " + "; ".join(over) + ". Findings below are a "
         "sample, not a sweep: re-reviews of a diff this size return a similar count each "
         "time without converging. Recommend splitting along the seams the diff already "
         "has -- a reader cannot tell a complete review from a partial one by reading it."
@@ -1288,24 +1296,22 @@ def derive(files, title="", raw_diff=""):
     # diff that only edits the reviewer made the reviewer derive the dtype, GPU-buffer,
     # stream and Triton families for a diff with none of that surface in it: 21 rules on
     # ATOM#2762, none applicable. Noise a worker can mistake for a real finding, paid on
-    # every PR that touches the skill. Prose about a token is not a use of it.
+    # every PR that touches the skill. Prose about a token is not a use of it: REVIEW.md's
+    # "instead of calling aiter." derived aiter-dep for a diff that calls nothing.
     add = "\n".join(
         l
         for path, f in files.items()
-        if not path.startswith(".claude/")
+        if not path.startswith(".claude/") and not _atom_triage.is_prose(path)
         for l in f["add"]
     )
     t = []
     def hit(name, rules): t.append((name, rules))
 
-    # `.claude/` joins INFRA for the same reason `.github/` is here: it is the machinery
-    # that runs the review, not the runtime the rules are about. A skills-only diff has no
-    # kernel, dtype or stream surface for any family to be right about.
-    INFRA = (".github/", ".claude/", "docs/", "3rdparty/", ".gitignore", "requirements",
-             "README", "CONTRIBUTING", ".gitmodules", "setup.py", "pyproject.toml")
-    if paths and all(p.startswith(INFRA) or p.endswith((".md", ".txt", ".cfg", ".toml"))
-                     or "/docs/" in p for p in paths):
-        return [("infra-only", "NONE")]
+    # By file type, not directory (_atom_triage.py): a diff with no code in it -- docs,
+    # recipes, config, the skill's own prose -- has no surface for any code family, but
+    # docs can lie and every PR has squash text. A `.py` under `.claude/` is code.
+    if _atom_triage.text_only(paths):
+        return [("text-only", "K1 K2")]
 
     if any(_tier_hit(p, TIER1) for p in paths):
         hit("tier1-every-request", "STEP4 A2 D4")
@@ -1588,7 +1594,16 @@ def derive(files, title="", raw_diff=""):
 
     if not t:
         hit("generic-code", "A1 B1 D4")   # never empty: the ledger gate fails closed
+
+    # Family K (rules.md § K): REVIEW.md's checklist, after the generic fallback on
+    # purpose -- these add to a rule set, never stand in for one. Which file is code is
+    # _atom_triage.py's; whether each check applies is the reviewer's.
+    hit("review-text", "K1 K2")
+    hit("review-evidence", "K5 K8")
+    if _atom_triage.changes_product_code(paths, TEST_PATH.search):
+        hit("product-code", "K3 K4 K6 K7 K9 K10")
     return t
+
 
 # Rules deliberately absent from every derivation, with the reason. A rule not on this
 # list and not emitted by any family is unreachable: documented, and read by nobody, ever.
@@ -1609,7 +1624,8 @@ UNREACHABLE_BY_DESIGN = {rid: _P1_FAMILY_AXIS for rid in (
 )}
 
 ALL_RULES = ("A1 A2 A3 A4 A5 B1 B2 B5 B6 B7 C1 C2 D1 D4 D10 D11 E1 E2 E3 E4 F2 G1 G1b G2 H1 H2 "
-             "I1 J1 HK1 HK2 HK4 HK5 STEP4 T1 T3 T6 T8 N1 N2 N3 N4 N5 N6")
+             "I1 J1 HK1 HK2 HK4 HK5 STEP4 T1 T3 T6 T8 N1 N2 N3 N4 N5 N6 "
+             "K1 K2 K3 K4 K5 K6 K7 K8 K9 K10")
 
 GUARD_NOISE = frozenset("""not is None True False and or in if else self len int float
 str bool tuple list dict set all any isinstance type return raise sizeof static_assert
@@ -1959,9 +1975,9 @@ def expand_rules(rules_text, rules_md):
         if l.startswith("### "):
             heading = l
         head_at[i] = heading
-    # Housekeeping rules are documented as table rows, not `**HKn — **` blocks, and STEP4
-    # names Step 4 rather than a rule body. Treating either as a missing body reported 277
-    # of 600 PRs as drifted when nothing had drifted.
+    # Housekeeping rules are documented as table rows, not `**HKn — **` blocks. Treating
+    # them as a missing body reported 277 of 600 PRs as drifted when nothing had drifted.
+    # (STEP4 is an ordinary body, under rules.md's `### STEP` heading.)
     table_rows, table_head = {}, []
     # Both assignments of this flag are equivalent mutants today and that is contingent,
     # not safe: the flag is closed by the first `###` before any table row appears, and
@@ -2004,7 +2020,7 @@ def expand_rules(rules_text, rules_md):
         out += [table_rows[r] for r in hk]
         emitted += hk
 
-    unresolved = sorted(want - set(emitted) - {"STEP4"})
+    unresolved = sorted(want - set(emitted))
     return "\n".join(out).rstrip() + "\n", emitted, unresolved
 
 
@@ -3081,11 +3097,10 @@ VALIDATION_LINE = re.compile(r"^\s*Validation\s*\(deterministic\)\s*:\s*(.*)$",
 # the entitlement check: no separate head comparison belongs here, because a
 # non-head-matched report never reaches disk under this name in the first place.
 #
-# A model that ran something itself did real, often useful, work -- it is just evidence of
-# a different kind: unreproducible from the card, unverified against the PR head by
-# anything but the model's own say-so. `Validation (advisory)` is where that goes: not
-# penalized, just relabelled honestly, mirroring aiter SKILL.md's `Perf (deterministic)` /
-# `Perf (advisory)` split for the same kind of evidence gap.
+# ATOM's reviewer runs nothing. A run it READ -- a CI job at this head, or the numbers
+# the PR itself posts -- is evidence of a different kind: not a head-matched report, so
+# `Validation (advisory)` is where it goes, naming the run, mirroring aiter SKILL.md's
+# `Perf (deterministic)` / `Perf (advisory)` split for the same kind of evidence gap.
 ADVISORY_LINE = re.compile(r"^\s*Validation\s*\(advisory\)\s*:\s*(.*)$", re.IGNORECASE)
 VALIDATION_REASON = re.compile(r"(?:--|—|:)\s*\S")
 VALIDATION_REPORT_NAME = "validation_report.json"
@@ -3184,10 +3199,10 @@ def _check_validation_line(card_text, work_dir=None):
                 if not report.is_file():
                     return [("UNENTITLED-VALIDATION", body[:70],
                              f"`(deterministic)` claims a head-matched {VALIDATION_REPORT_NAME} "
-                             "that does not exist in $WORK -- a model running a test itself "
-                             "is not that report, however real the work was. Write "
-                             "`Validation (advisory): <what you ran> -- one run, this box, "
-                             "unverified by anything but the model's own say-so`, or, if "
+                             "that does not exist in $WORK -- a CI log or the PR's own "
+                             "numbers are not that report. Write "
+                             "`Validation (advisory): <the run you read> -- <where: CI job "
+                             "at this head, or the PR's posted numbers>`, or, if "
                              "nothing needed validating or nothing could run, the honest "
                              "`Validation (deterministic): N/A -- <reason>` / "
                              "`NOT RUN -- <reason>` forms")]
@@ -3197,8 +3212,9 @@ def _check_validation_line(card_text, work_dir=None):
             body = m.group(1).strip()
             if not body:
                 return [("EMPTY-VALIDATION", stripped[:70],
-                         "no content after the colon -- say what you ran, where, and that "
-                         "it is one unverified run, or use N/A / NOT RUN")]
+                         "no content after the colon -- name the run you read and where "
+                         "(CI at this head, or the PR's posted numbers), or use N/A / "
+                         "NOT RUN")]
             is_na_or_not_run = re.match(r"(N/A|NOT RUN)\b", body, re.IGNORECASE)
             if is_na_or_not_run and not VALIDATION_REASON.search(body):
                 return [("UNREASONED-VALIDATION", body[:70],
@@ -3209,8 +3225,8 @@ def _check_validation_line(card_text, work_dir=None):
              "every card needs a Validation line in every state -- silence on it reads "
              "as clearance. Write `Validation (deterministic): N/A -- <reason>` when "
              "nothing needed validating, `NOT RUN -- <reason>` when it did and could not "
-             "run or no report exists, or `Validation (advisory): <what you ran> -- one "
-             "run, this box, unverified` when the model ran something itself")]
+             "run or no report exists, or `Validation (advisory): <the run you read> -- "
+             "<where>` for a CI run at this head or the PR's own numbers")]
 
 
 def record_artifact_hash(path):
@@ -3432,8 +3448,10 @@ if __name__ == "__main__":
                         "twins", "citest", "perfclaims",
                         "structabi", "commentonly", "card", "corefiles",
                         "kerneltest", "siblings", "guards", "refutations",
-                        "independent"):
+                        "independent", "scope", "panel"):
         print("usage: triage.py rules <diff> [title]\n"
+              "       triage.py scope <work-dir> <git-root>\n"
+              "       triage.py panel <work-dir>\n"
               "       triage.py evidence <diff> <head-file>...\n"
               "       triage.py symbols <diff> <merge-target-root>\n"
               "       triage.py flydslbounds <diff> <head-root>\n"
@@ -3458,6 +3476,14 @@ if __name__ == "__main__":
               "       triage.py card <card.md> <verdicts> <diagnostic> <answers> <diff> [late_findings]", file=sys.stderr)
         raise SystemExit(2)
 
+    if mode == "scope":
+        # ATOM-only and linted, in _scope.py beside this file: the card's Scope line.
+        import _scope
+        raise SystemExit(_scope.main(["gate"] + sys.argv[2:4]))
+    if mode == "panel":
+        # ATOM-only and linted, in _panel.py: the vote, verdict.json and the card.
+        import _panel
+        raise SystemExit(_panel.main(["gate"] + sys.argv[2:3]))
     if mode == "independent":
         if len(sys.argv) > 3 and not pathlib.Path(sys.argv[3]).exists():
             print("CARD MISSING: %s. Write the card first; this gate checks it against "
@@ -3740,9 +3766,10 @@ if __name__ == "__main__":
         want = expected_rules(rules_text)
         if not want and re.search(r"^\s*\[[\w-]+\s*\]\s*NONE\s*$", rules_text, re.M):
             # The deriver ran and correctly concluded there is nothing to adjudicate:
-            # `[infra-only] NONE` for a diff confined to .github/, `[version-bump] NONE`
-            # for a submodule pointer. `NONE` is not an id, so `want` is empty and this
-            # gate used to read the right answer as proof the derivation never happened.
+            # a family whose rule list is `NONE` (none is emitted today; a diff with no
+            # code derives `[text-only] K1 K2`). `NONE` is not an id, so `want` is empty
+            # and this gate used to read the right answer as proof the derivation never
+            # happened.
             # Three .github-only PRs in a 50-PR run were unpassable without either editing
             # the skill or writing rule ids into rules.txt that the deriver never emitted.
             print("LEDGER N/A: the deriver produced no rules for this diff "
@@ -3806,6 +3833,9 @@ if __name__ == "__main__":
         raise SystemExit(0)
 
     title = sys.argv[3] if len(sys.argv) > 3 else ""
+    # rules <diff> [title] [rules.json]: the same facts as JSON for _panel.py, so no
+    # reader has to find them in the text below again.
+    facts = sys.argv[4] if len(sys.argv) > 4 else ""
     try:
         files = parse(diff)
         types = derive(files, title, diff)
@@ -3815,6 +3845,7 @@ if __name__ == "__main__":
         print(f"  DERIVATION FAILED ({type(exc).__name__}: {exc}) -- falling back to all rules",
               file=sys.stderr)
         print(f"    [derivation-failed     ] {ALL_RULES}")
+        _atom_triage.write_facts(facts, None, None, ALL_RULES.split())
         raise SystemExit(0)
     if not types:
         # GitHub refuses a diff over 20000 lines and returns a JSON error body instead.
@@ -3822,14 +3853,20 @@ if __name__ == "__main__":
         # case that needs narrowing. Say so, so the caller can re-run off the file list.
         if diff.lstrip().startswith("{") and "exceeded the maximum number of lines" in diff:
             print("    [diff-too-large        ] " + ALL_RULES)
+            _atom_triage.write_facts(facts, None, None, ALL_RULES.split(), too_large=True)
             print("  NOTE: GitHub would not serve this diff. Re-run with a path list from\n"
                   "        `gh api repos/OWNER/REPO/pulls/N/files --paginate --jq .[].filename`\n"
                   "        or against a local checkout to get a narrowed rule set.",
                   file=sys.stderr)
             raise SystemExit(0)
         print("    [underivable           ] " + ALL_RULES)
+        _atom_triage.write_facts(facts, None, None, ALL_RULES.split())
         raise SystemExit(0)
     rules = sorted({r for _, rs in types for r in rs.split()})
     print(f"  files={len(files)}  types={len(types)}  rules={len(rules)}/{len(ALL_RULES.split())}")
+    depth = _atom_triage.depth(files, types, TEST_PATH.search)
     print(coverage_line(files))
+    print(f"  depth: {depth}")
+    backbone = [p for p in files if _tier_hit(p, TIER)]
+    _atom_triage.write_facts(facts, coverage_text(files), depth, rules, backbone)
     for n, rs in types: print(f"    [{n:20s}] {rs}")

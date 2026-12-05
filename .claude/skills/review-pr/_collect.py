@@ -30,23 +30,6 @@ if missing:
 D = HERE / "reports" / f"PR-{pr}"
 D.mkdir(parents=True, exist_ok=True)
 
-# SKILL.md's `not independently refuted` is a conditional annotation (written only "when
-# there is no independent reader"). We split Step 7.7 to a separate agent, so when the worker
-# wrote the card it did not yet know whether a refuter would run and had to annotate "none".
-# If independent.txt exists, an independent refutation did happen and the suffix must come off,
-# or the card is lying. Mechanically restore the state SKILL.md specifies; no review judgement.
-_card = pathlib.Path(W) / "card.md"
-if _lib.nonempty(os.path.join(W, "independent.txt")):
-    _t = _card.read_text(encoding="utf-8")
-    if "not independently refuted" in _t:
-        _t2 = _t.replace(" — not independently refuted", "").replace(
-            " -- not independently refuted", ""
-        )
-        _card.write_text(_t2, encoding="utf-8")
-        print(
-            "  removed 'not independently refuted' from the card (independent.txt exists)"
-        )
-
 copied = 0
 for f in _lib.REQUIRED + _lib.OPTIONAL:
     src = os.path.join(W, f)
@@ -66,7 +49,7 @@ _proj = subprocess.run(
 ).stdout.strip() or os.path.dirname(os.path.dirname(os.path.dirname(str(HERE))))
 res = _lib.run_gates(W, _proj)
 npass = sum(1 for _, rc, _, _ in res if rc == 0)
-lines = [f"======== SEVEN GATES ({W}) ========"]
+lines = [f"======== {len(res)} GATES ({W}) ========"]
 for name, rc, first, full in res:
     lines.append(
         f"  {'✅' if rc == 0 else '❌'} {name:<12} "
@@ -79,7 +62,7 @@ for name, rc, first, full in res:
 lines.append(f"======== {npass} green / {len(res)-npass} red ========")
 (D / "GATES.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-print(f"  collected into {D}  ({copied} items, {npass}/7 green)")
+print(f"  collected into {D}  ({copied} items, {npass}/{len(res)} green)")
 
 # Refresh the aggregate report right after collect (a manual step gets forgotten, and a
 # forgotten one leaves the report inconsistent with reality). _report.py is a dev-only tool
@@ -87,9 +70,9 @@ print(f"  collected into {D}  ({copied} items, {npass}/7 green)")
 _rep = HERE / "_report.py"
 if _rep.is_file():
     subprocess.run([sys.executable, str(_rep)], check=False)
-if npass != 7:
+if npass != len(res):
     print(
-        f"  ⚠️ this report has {7-npass} gate(s) unpassed — the index marks it; do not treat it as a conclusion"
+        f"  ⚠️ this report has {len(res)-npass} gate(s) unpassed — the index marks it; do not treat it as a conclusion"
     )
 
 # collect is the last automatic step; the next step, git commit, is manual, and "a manual

@@ -1,7 +1,7 @@
 # Where this skill's judgement comes from
 
 `SKILL.md` is the **bot pipeline**: what each step fetches, what each gate requires, what
-the worker and the refuter are asked. It does not invent the standard it applies, and
+the finders and the verifiers are asked. It does not invent the standard it applies, and
 ROCm/ATOM PR #2762 supersedes neither document that holds it. Both arrived with #2871 and
 both are cited rather than replaced.
 

@@ -5,10 +5,9 @@
 #   1. Failure triage. Every agent failure used to collapse into `fail glm`, so a review that
 #      merely ran out of wall clock paged the model owner about a backend that was answering in
 #      under a second. A timeout must route to flow; only a real backend fault routes to glm.
-#   2. The refuter-timeout downgrade. The worker's card is finished work; a refuter timeout must
-#      publish it rather than discard it -- but only by admitting it on the card, which is what
-#      the independent gate enforces. If the card edit drifts, the downgrade would start hiding
-#      unrefuted findings behind a normal-looking review line.
+#   2. The panel. A finding is posted only on a majority of the verifier seats; a verifier
+#      that times out abstains, and a finding short of that majority is held back. No card
+#      ever carries a finding no independent reader defended.
 #   3. The watchdog's alarm and, just as importantly, its two silences -- see [watchdog] below.
 #
 # Usage: bash .claude/skills/review-pr/selftest.sh
@@ -46,12 +45,12 @@ real_timeout() {
   local out; out=$(mktemp)
   { echo 'set -uo pipefail'
     echo 'say() { :; }'
-    echo 'PROJ=/tmp'
+    echo 'PROJ=/tmp AGENT_ROOT=/tmp'
     echo 'DEADLINE=$(( $(date +%s) + 3600 ))'    # plenty of budget; the agent itself times out
     echo 'ATOM_AGENT_TIMEOUT=1'
     defaults
     sed -n '/^run_agent()/,/^}/p' "$S/run_one.sh"
-    printf 'run_agent probe /dev/null %s sh -c "sleep 5"; echo $?\n' "$out"
+    printf 'run_agent probe /dev/null %s /dev/null sh -c "sleep 5"; echo $?\n' "$out"
   } | bash
   rm -f "$out"
 }
@@ -64,12 +63,12 @@ echo "[run budget]"
 budget_guard() {
   { echo 'set -uo pipefail'
     echo 'say() { :; }'
-    echo 'PROJ=/tmp'
+    echo 'PROJ=/tmp AGENT_ROOT=/tmp'
     echo 'DEADLINE=0'                  # the whole budget is already spent
     echo 'ATOM_AGENT_TIMEOUT=2400'
     defaults
     sed -n '/^run_agent()/,/^}/p' "$S/run_one.sh"
-    echo 'run_agent probe /dev/null /dev/null true; echo $?'
+    echo 'run_agent probe /dev/null /dev/null /dev/null true; echo $?'
   } | bash
 }
 t "an attempt that cannot fit the budget reports a timeout" "$(budget_guard)" "124"
@@ -79,14 +78,15 @@ t "an attempt that cannot fit the budget reports a timeout" "$(budget_guard)" "1
 # refusal fire sooner -- the message must name the knob that actually helps.
 fail_message() {  # <DEADLINE> <ATOM_AGENT_TIMEOUT> <cmd...> -> the text the owner is paged with
   { echo 'set -uo pipefail'
-    echo 'say() { :; }'; echo 'PROJ=/tmp'
+    echo 'say() { :; }'; echo 'PROJ=/tmp AGENT_ROOT=/tmp'
     printf 'DEADLINE=%s\n' "$1"; printf 'ATOM_AGENT_TIMEOUT=%s\n' "$2"; shift 2
     defaults
     echo 'fail() { echo "$3"; exit 0; }'
     sed -n '/^run_agent()/,/^}/p' "$S/run_one.sh"
     sed -n '/^agent_fail()/,/^}/p' "$S/run_one.sh"
-    printf 'rc=0; run_agent probe /dev/null /tmp/_st_out %s || rc=$?\n' "$*"
-    echo 'agent_fail probe "$rc" 2'
+    # The cause comes back through its file, as from the panel's background agents.
+    printf 'c=$(mktemp); rc=0; run_agent probe /dev/null /tmp/_st_out "$c" %s || rc=$?\n' "$*"
+    echo 'AGENT_TIMEOUT_CAUSE=$(cat "$c"); rm -f "$c"; agent_fail probe "$rc" 2'
   } | bash
 }
 budget_msg=$(fail_message 0 2400 true)
@@ -106,7 +106,7 @@ gates_site() {  # <rc from _gates.py> -> what the call site reported
   local W; W=$(mktemp -d)
   # the fixture must not be the file the code tees to: tee truncates it on open, and the
   # stub's cat then races against that -- a test that passes or fails by timing is worse than none
-  printf '======== SEVEN GATES ========\n  \342\234\205 answers\n  \342\235\214 card         exit=1\n' > "$W/fixture.out"
+  printf '======== GATES ========\n  \342\234\205 answers\n  \342\235\214 card         exit=1\n' > "$W/fixture.out"
   { echo 'set -euo pipefail'
     echo 'say() { :; }'
     echo 'fail() { echo "$1 | $3"; exit 0; }'
@@ -140,53 +140,13 @@ gates_multi() {
 t "a gate red on several lines is named once" \
   "$(gates_multi | grep -oE 'by the [a-z,]+ gate' | head -1)" "by the card,ledger gate"
 
-echo "[refuter call site]"
-# The harnesses above run run_agent in isolation under `set -uo pipefail`. The shipping script
-# runs under `set -euo pipefail`, where a bare `cmd; rc=$?` exits before rc is ever read -- so
-# proving the function returns 124 says nothing about whether the caller survives to act on it.
-# Drive the call site itself, errexit on, exactly as run_one.sh has it.
-refuter_site() {  # <rc run_agent returns> [card's first line] -> what the call site actually did
-  local W; W=$(mktemp -d)
-  # `Review:` is the shape SKILL.md's card format specifies and the one real cards carry.
-  # These fixtures used `Review (advisory):`, a Validation-line shape, so the downgrade path
-  # was exercised against a card that cannot occur -- which is why a sed anchored on the
-  # wrong prefix passed here while doing nothing in production.
-  printf '%s\n\342\232\240 a finding\n' "${2:-Review: \342\232\240 NEEDS WORK}" > "$W/card.md"
-  { echo 'set -euo pipefail'
-    echo 'say() { :; }'
-    echo 'bash() { :; }'                       # stub out render.sh
-    echo 'agent_fail() { echo "agent_fail $1 $2"; exit 0; }'
-    printf 'run_agent() { return %s; }\n' "$1"
-    printf 'SKILL=%s\nW=%s\n' "$S" "$W"
-    echo 'REFUTER_CMD=(true)'
-    defaults
-    sed -n '/^  bash "\$SKILL\/render.sh" refuter/,/^  fi$/p' "$S/run_one.sh"
-    echo 'grep -q "not independently refuted" "$W/card.md" && echo downgraded || echo no-downgrade'
-  } | bash
-  rm -rf "$W"
-}
-t "a refuter timeout reaches the downgrade" "$(refuter_site 124)" "downgraded"
-# The card is model-generated and the downgrade is a sed anchored to one literal shape. If the
-# worker bolds or indents that line the sed matches nothing, exits 0, and the independent gate
-# then discards a card that was known-good -- the one case the downgrade exists to rescue.
-t "a card the sed cannot match is still downgraded" \
-  "$(refuter_site 124 '**Review:** \342\232\240 NEEDS WORK')" "downgraded"
-t "a refuter fault reaches the triage" "$(refuter_site 1)" "agent_fail refuter 1"
-
-echo "[refuter-timeout downgrade]"
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-printf 'NONE AVAILABLE -- the refuter did not finish within 2400s on this box\n' > "$tmp/independent.txt"
-
-# The downgrade applies exactly the sed run_one.sh uses.
-printf 'Review: \342\232\240 NEEDS WORK\n\342\232\240 a reported finding\n' > "$tmp/card.md"
-printf '\nReview (not independently refuted): the refuter did not finish within 2400s\n' >> "$tmp/card.md"
-rc=0; python3 "$S/triage.py" independent "$tmp/independent.txt" "$tmp/card.md" >/dev/null 2>&1 || rc=$?
-t "downgraded card passes the independent gate" "$rc" "0"
-
-# And the guard still bites: an unavailable refutation the card does not admit must stay red.
-printf 'Review (advisory): \342\232\240 NEEDS WORK\n\342\232\240 a reported finding\n' > "$tmp/card.md"
-rc=0; python3 "$S/triage.py" independent "$tmp/independent.txt" "$tmp/card.md" >/dev/null 2>&1 || rc=$?
-t "a silent downgrade is rejected" "$rc" "1"
+echo "[panel]"
+# The panel block is driven out of run_one.sh itself (markers), with the real run_agent and
+# _panel.py and stub agents: the knobs set the counts, a majority of seats posts, the
+# verifiers fold a duplicate, a timed-out verifier abstains, every verifier faulting or
+# timing out is classified, and a finder that times out or fails its gates is named.
+t "the panel posts on a majority of seats and never an unrefuted finding" \
+  "$(bash "$S/_panel_test.sh" "$S" 2>&1 | tail -1)" "ok"
 
 echo "[watchdog]"
 # The watchdog is the one guard that cannot be tested by running it: `issue_comment` workflows
@@ -364,17 +324,47 @@ _kern='diff --git a/atom/model_ops/moe.py b/atom/model_ops/moe.py
 @@ -1,2 +1,3 @@
 +    num_warps = 4
 '
-# A .py under .claude/, NOT a .md: a markdown path matches INFRA on its extension alone,
-# so testing with rules.md would pass with the .claude/ prefix rule removed.
-# A .py under .claude/, NOT a .md: a markdown path matches INFRA on its extension alone,
-# so a .md fixture would pass with the .claude/ prefix rule removed.
+# By file type, not directory: a .py under .claude/ is code and gets the code checks (its
+# prose still feeds no content family); a .md anywhere is text and gets K1 K2 alone.
 _skillcode='diff --git a/.claude/skills/review-pr/triage.py b/.claude/skills/review-pr/triage.py
 --- a/.claude/skills/review-pr/triage.py
 +++ b/.claude/skills/review-pr/triage.py
 @@ -1,2 +1,3 @@
 +# prose quoting tl.program_id and fp8_e8m0 and num_warps and cudaMemcpy
 '
-t "a skills-only diff derives no rules" "$(_fams2 "$_skillcode")" "infra-only"
+t "a skills-only code diff derives the code checks" "$(_rules_of "$_skillcode")" \
+  "A1 B1 D4 K1 K10 K2 K3 K4 K5 K6 K7 K8 K9"
+_prose='diff --git a/atom/README.md b/atom/README.md
+--- a/atom/README.md
++++ b/atom/README.md
+@@ -1,2 +1,3 @@
++instead of calling aiter. with fp8_e8m0 and num_warps
+'
+t "a prose-only diff derives only the text checks" "$(_rules_of "$_prose")" "K1 K2"
+t "prose in a mixed diff feeds no content family" \
+  "$(_rules_of "$_kern$_prose")" "$(_rules_of "$_kern")"
+_depth() {  # <diff> -> rules.txt's depth word
+  local d; d=$(mktemp)
+  printf '%s' "$1" > "$d"
+  python3 "$S/triage.py" rules "$d" | sed -n 's/^  depth: \([A-Za-z]*\).*/\1/p'
+  rm -f "$d"
+}
+t "skill code is not Quick" "$(_depth "$_skillcode")" "Standard"
+t "a prose-only diff is Quick" "$(_depth "$_prose")" "Quick"
+t "a Tier-2 file is Deep" "$(_depth "$_kern")" "Deep"
+
+# Everything derived reaches the reviewer. STEP4 was once a `### STEP4` section, which the
+# one rules.md reader never saw: derived on every Tier-1 diff, read by nobody. It is a
+# `**STEP4 — **` body now, read like every rule. The K family is REVIEW.md's checklist; a
+# K id derived and not expanded is a check never asked.
+t "a Tier-1 diff with a new condition expands STEP4 and all of K1-K10" \
+  "$(d=$(mktemp -d)
+     printf 'diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n@@ -1,2 +1,2 @@\n-    x = 1\n+    if y:\n' \
+       atom/model_engine/model_runner.py atom/model_engine/model_runner.py \
+       atom/model_engine/model_runner.py atom/model_engine/model_runner.py > "$d/pr.diff"
+     python3 "$S/triage.py" rules "$d/pr.diff" > "$d/rules.txt" 2>/dev/null
+     python3 "$S/triage.py" expand "$d/rules.txt" "$S/rules.md" 2>/dev/null \
+       | grep -c -E '^\*\*STEP4 — |^\*\*K([1-9]|10) — ')" "11"
 
 # J1 (process-env-write), the iron rule: product code under atom/ must not leave the process
 # environment changed. The first positive is the real instance, hi_contract.py's unrestored
@@ -1141,9 +1131,14 @@ t "rejected validation evidence degrades instead of aborting" \
 t "a dead fetch names the cause the runner can act on" \
   "$(bash "$S/_fetchfail_test.sh" "$S" 2>&1 | tail -1)" "ok"
 
-# check_citations.py's main() is executed here. The 34 pytest cases covered check(); main()
-# was called by nothing, so a NameError in it survived review and a green gate -- citations.txt
-# carried a traceback, and the publish step read that as "nothing flagged" and anchored freely.
+# A replay must not hand its agents the answer: the repository they work in holds only what
+# the replayed head and the base tip of that time reach -- no later main, no branch carrying
+# the fix, no tag, no FETCH_HEAD -- and the skill without its eval cases.
+t "a replay's agents get a repository of that time alone" \
+  "$(bash "$S/_replay_test.sh" "$S" 2>&1 | tail -1)" "ok"
+
+# check_citations.py (vendored; run_one no longer calls it -- a finding's file and line are
+# checked when union takes it) still runs end to end for whoever calls it by hand.
 t "the citation checker runs end to end" \
   "$(bash "$S/_citations_test.sh" "$S" 2>&1 | tail -1)" "ok"
 
@@ -1173,8 +1168,8 @@ t "check_prompts runs outside a git checkout" "$(_drift_outside_a_repo)" "0"
 
 # ATOM_AGENT_TIMEOUT and ATOM_RUN_BUDGET are coupled and nothing else enforces it. A review
 # runs two agents in series and the budget gate refuses to START one that cannot finish, so
-# raising the per-agent timeout alone leaves the refuter unable to start: the worker runs for
-# an hour, the independent gate reds, the review is withheld, and the failure is reported as a
+# raising the per-agent timeout alone leaves the verifiers unable to start: the finders run for
+# an hour, no ballot is cast, the review is withheld, and the failure is reported as a
 # timeout whose named fix makes it worse. Hit for real while re-reviewing ATOM#2762.
 _budget_pair() {  # <agent> <budget> -> rc of run_one's precondition
   ( ATOM_AGENT_TIMEOUT=$1 ATOM_RUN_BUDGET=$2 \
@@ -1223,8 +1218,8 @@ t "SAME_FAMILY is set when the refuter is left unconfigured" \
       [ "$REFUTER_BIN" = "$AGENT" ] && echo 1 || echo 0')" "1"
 echo "[publish]"
 # The publish path's guards are pytest cases (_publish_test.py): the --post closure, the
-# anchoring rule (span anchors and the permalinks for what cannot be anchored included), and
-# the degrade-to-summary fallback. Run them from here so they are not a
+# anchoring rule (each finding's own file and line, a permalink for what cannot be anchored),
+# and the degrade-to-summary fallback. Run them from here so they are not a
 # file nobody executes -- a test suite that only runs when someone remembers it is the same
 # kind of silence this script exists to break. pytest is not part of the runner's baseline,
 # so its absence is reported out loud rather than passed over: a check that did not run is
@@ -1233,7 +1228,7 @@ if python3 -c "import pytest" 2>/dev/null; then
   pt=$(cd "$S" && python3 -m pytest _publish_test.py -q 2>&1); pt_rc=$?
   n=$(printf '%s\n' "$pt" | grep -oE '[0-9]+ passed' | grep -oE '^[0-9]+' || echo 0)
   if [ "$pt_rc" -eq 0 ]; then
-    echo "  ✅ _publish_test.py: ${n:-0} passed (--post closure, anchoring + spans + permalinks, degrade-to-summary)"
+    echo "  ✅ _publish_test.py: ${n:-0} passed (--post closure, file/line anchors + permalinks, degrade-to-summary)"
     ok=$((ok + 1))
   else
     printf '%s\n' "$pt" | grep -E '^(FAILED|ERROR)' | sed 's/^/  ❌ /' || true
@@ -1242,7 +1237,7 @@ if python3 -c "import pytest" 2>/dev/null; then
   fi
 else
   echo "  ⏭️  _publish_test.py NOT RUN — no pytest on this box. The --post closure, the"
-  echo "      anchoring rule (spans, permalinks) and the degrade-to-summary fallback are"
+  echo "      anchoring rule (file/line, permalinks) and the degrade-to-summary fallback are"
   echo "      unverified here."
 fi
 

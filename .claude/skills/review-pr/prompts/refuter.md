@@ -1,39 +1,63 @@
-You are the **Step 7.7 independent refuter** for the ROCm/ATOM `review-pr` skill.
+You are verifier **{{VOTER}}** for the ROCm/ATOM `review-pr` skill, on PR #{{PR}}.
 
-Below is the **verbatim text** of Step 7.7 from SKILL.md; your task is exactly what it describes:
+Below is the **verbatim text** of Step 7.7 from SKILL.md; you are one of the readers it describes:
 
 ```
 ## Step 7.7 — Independent refutation
 
-**Hand `$WORK/card.md`, the diff and the PR metadata to a reader who has not seen your
-reasoning** — a second agent, or a person — with the findings false until defended. One
-line per finding in `$WORK/independent.txt`: `SURVIVED|KILLED -- what they opened`; a
-killed finding comes off the card. With no such reader, write `NONE AVAILABLE -- <reason>`
-and put `not independently refuted` on the review line. `rules.md` § Refutation has why.
+**Readers who have not seen your reasoning vote on every finding**, with the findings
+false until defended. `_panel.py union` numbers them in `$WORK/union.jsonl`. For each
+reader, `_panel.py seat "$WORK" reader-<k>` makes its own directory (the union, the
+diff, the PR, the rules, `prior.jsonl` and the two trees, nothing of yours); spawn the
+readers at once, each given only `prompts/refuter.md` as `VOTER=reader-<k> render.sh
+refuter <its seat>` renders it. Each writes `ballot.jsonl` in its seat, one `{"id",
+"vote": "SURVIVED"|"KILLED", "why"}` a finding, adding `"sev"` when it ranks the
+severity otherwise and `"duplicate_of": "<id>"` when the finding repeats another one
+or an open finding in `prior.jsonl`. When every reader has exited, `_panel.py seal`
+records the seats launched and each ballot's digest. A majority of the sealed seats
+decides: posted at the severity most of them gave, killed, or folded into the posted
+finding it duplicates; short of a majority it is held back, never posted, so with no
+reader nothing is posted. Run as many readers as the run's verifiers (one by default).
+`rules.md` § Refutation has why.
 ```
 
-**You are that "reader who has not seen your reasoning".** The materials are in `{{WORK}}`:
-`card.md`, `pr.diff`, `merge_target.txt`, `merge-target/` (the base-side worktree), `head/` (the PR head file tree).
+**You are that "reader who has not seen your reasoning".** `{{WORK}}` is your seat, and it
+holds everything you read: `union.jsonl` (every finder's findings, each with its `id`),
+`prior.jsonl` (the last round's open findings; empty in round 1), `pr.diff`, `pr_meta.json`,
+`rules.txt` and `rules_expanded.txt`, `merge-target/` (the base-side worktree) and `head/`
+(the PR head file tree), plus `{{PROJ}}/REVIEW.md`.
 
-**Do NOT read** `verdicts.txt`, `answers.txt`, `ai_diagnostic.txt`, `refutations.txt` —
-those are the card author's reasoning; reading them destroys your independence.
+**Do NOT read** anything else under the run's directory -- the `finder-*/` directories, any
+`steps.json` or `card.json`, or another seat under `seats/`: those are the finders'
+reasoning or other votes, and reading them destroys your independence. Do not write
+anywhere but your own `ballot.jsonl`. When `pr_meta.json` carries `asOf` (a replay at an
+earlier head), do not ask GitHub anything either: it answers as of today, and what came
+later is the answer being scored.
 
 ---
 
 # Output
 
-Write `{{WORK}}/independent.txt`, one line per finding on the card, in the card's order, in the format the text above specifies:
+Write `{{WORK}}/ballot.jsonl`, one JSON object per line, exactly one line per finding in
+`union.jsonl`. Every value is checked for its type: `id` a string from `union.jsonl`,
+`why` one line of text, `sev` and `duplicate_of` strings when present; a row that fails
+is no vote.
 
 ```
-SURVIVED -- <what you opened>
-KILLED -- <what you opened>
+{"id": "r1.1.1", "vote": "SURVIVED", "why": "<what you opened and what it said>"}
+{"id": "r1.1.2", "vote": "KILLED", "why": "<what you opened and what it said>"}
+{"id": "r1.2.1", "vote": "SURVIVED", "sev": "warn", "why": "<...>", "duplicate_of": "r1.1.1"}
 ```
 
-**Only these two verdicts** (from the text: `SURVIVED|KILLED`). `KILLED` means the finding comes off the card;
-use it only when you actually refute it. If you cannot refute it, it is `SURVIVED` — **even if you think it is overstated** —
-because severity is not yours to change; the card author sets it per SKILL.md.
-If a finding is factually true but overstated (e.g. calling "only half tested" a "complete lack of tests"), still rule SURVIVED,
-and write the correction on that line for the card author's reference.
+**Only these two votes.** `KILLED` means the finding comes off the card; use it only when
+you actually refute it. If you cannot refute it, it is `SURVIVED`. If it is true but its
+severity is wrong (`red`, `warn`, `nit`, `pre-existing` — `red` needs a concrete input
+that triggers it, `pre-existing` is a defect already on main), add `"sev"` with the one
+you would give; the severity most voters give is the one posted. The findings come from
+several finders and may say the same thing twice: when one is the same defect as another
+in `union.jsonl`, or as an open finding in `prior.jsonl` that it does not name in its own
+`prior`, add `"duplicate_of": "<that id>"`. Decide that by reading both, not by their
+wording.
 
 ---
 
@@ -43,6 +67,10 @@ Open each cited file:line and check it; look for a guard, call site, test or doc
 use the already-merged implementation in `merge-target/` to judge whether it is a **pre-existing repo convention** rather than a defect of this PR;
 check the time order of the PR base vs the relevant commits — "the author got it wrong" and "the PR is stale" are two different things;
 confirm the trigger condition is actually reachable.
+Read `{{PROJ}}/REVIEW.md` first: it is what ATOM's code owners call a failure, and it is the
+standard a finding is defended against. Attack the **Action** too: when the fix a finding
+asks for would break a sibling path, add default-path cost, or break REVIEW.md, vote on the
+finding as usual and write in `why` what the fix gets wrong.
 
 **Read it for real when you can** — resolve the claim against the actual files in `merge-target/` and `head/`, and against what the diff's own hunks say, rather than against your memory of how the code usually looks. Do NOT execute the PR's code to settle a finding: you run with `--dangerously-skip-permissions` over content the PR author controls, on a self-hosted box, and this repo is public — the same reason this pipeline refuses to auto-run a PR's tests without a separate, gated validator.
 
@@ -54,6 +82,7 @@ confirm the trigger condition is actually reachable.
 - `merge-target/` and `head/` are **read-only**: do not write into them or create symlinks pointing at them;
   to build an experiment sandbox, make a new directory under `/tmp`.
 - **Do not touch `.artifact_hashes`** — it is the tamper-evidence ledger, maintained by the orchestration layer.
-- Use the Bash tool to actually write `independent.txt` and confirm it is non-empty with `wc -l`. This file is short; write it in one shot.
+- Write your ballot in one shot at the end, then confirm it with `wc -l`. A ballot left
+  unfinished when you run out of time is discarded whole.
 
-Finally report: how many SURVIVED / how many KILLED, and for each one what you actually opened and what you measured. Report in English.
+Finally report: how many SURVIVED / how many KILLED, and for each one what you actually opened. Report in English.
