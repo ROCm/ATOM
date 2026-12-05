@@ -24,13 +24,16 @@ use std::{
 use async_trait::async_trait;
 use dashmap::DashMap;
 
-use super::{LoadBalancingPolicy, RouteDecision, SelectWorkerInfo};
+use super::{
+    dp_sticky::{prefill_load, prompt_tokens},
+    LoadBalancingPolicy, RouteDecision, SelectWorkerInfo,
+};
 use crate::{
     core::Worker,
     observability::metrics::{
         metrics_labels::{
-            AFFINITY_EXPIRED, AFFINITY_HIT, AFFINITY_INHERIT, AFFINITY_NEW, AFFINITY_REBIND,
-            WORKER_CHANGE_RANK_MAPPING,
+            AFFINITY_EXPIRED, AFFINITY_HIT, AFFINITY_INHERIT, AFFINITY_NEW, AFFINITY_REBALANCE,
+            AFFINITY_REBIND, WORKER_CHANGE_RANK_MAPPING,
         },
         MeshMetrics,
     },
@@ -67,6 +70,11 @@ struct StickyAssignment {
     /// Workers the session's requests failed on since its last hit. Placing
     /// it again leaves them out while another worker is healthy.
     avoid: Vec<WorkerIdentity>,
+    /// The session was placed on its parent session's worker.
+    inherited: bool,
+    /// Prompt tokens of the session's last request, when a prefill profile
+    /// sizes prompts.
+    prompt_tokens: Option<usize>,
 }
 
 /// What the table holds for a session when a request arrives.
@@ -144,13 +152,23 @@ impl SessionTable {
     /// Bind `key` to `worker` as `result`. A rebound session keeps where its
     /// last request was sent, so the next dispatch can tell whether the worker
     /// changed.
-    fn bind(&self, key: &str, worker: WorkerIdentity, now: Instant, result: &'static str) {
+    fn bind(
+        &self,
+        key: &str,
+        worker: WorkerIdentity,
+        now: Instant,
+        result: &'static str,
+        inherited: bool,
+        prompt_tokens: Option<usize>,
+    ) {
         let reassigned = (result != AFFINITY_NEW).then_some(result);
         if let Some(mut entry) = self.assignments.get_mut(key) {
             entry.worker = worker;
             entry.last_access = now;
             entry.reassigned = reassigned;
             entry.failed = false;
+            entry.inherited = inherited;
+            entry.prompt_tokens = prompt_tokens;
             return;
         }
         self.assignments.insert(
@@ -162,6 +180,8 @@ impl SessionTable {
                 reassigned,
                 failed: false,
                 avoid: Vec::new(),
+                inherited,
+                prompt_tokens,
             },
         );
     }
@@ -217,6 +237,34 @@ impl SessionTable {
             .collect()
     }
 
+    /// Prompt tokens to charge a hit of `key` whose prompt is `prompt`: what the
+    /// prompt grew by since the session's last request, or the whole prompt
+    /// when it did not grow (the prefix cache cannot hold it). Records `prompt`.
+    fn hit_charge(&self, key: &str, prompt: Option<usize>) -> Option<usize> {
+        let prompt = prompt?;
+        let mut entry = self.assignments.get_mut(key)?;
+        let charge = match entry.prompt_tokens {
+            Some(previous) if prompt >= previous => prompt - previous,
+            _ => prompt,
+        };
+        entry.prompt_tokens = Some(prompt);
+        Some(charge)
+    }
+
+    /// The workers `key` failed on since its last hit, before a hit clears them.
+    fn avoided(&self, key: &str) -> Vec<WorkerIdentity> {
+        self.assignments
+            .get(key)
+            .map(|entry| entry.avoid.clone())
+            .unwrap_or_default()
+    }
+
+    fn is_inherited(&self, key: &str) -> bool {
+        self.assignments
+            .get(key)
+            .is_some_and(|entry| entry.inherited)
+    }
+
     #[cfg(test)]
     fn set_last_access(&self, key: &str, when: Instant) {
         if let Some(mut entry) = self.assignments.get_mut(key) {
@@ -237,6 +285,19 @@ pub(crate) struct SessionProfile {
     /// to a usable candidate goes to that worker, reported as `inherit`, while
     /// the worker is within the live-session bound (see the module docs).
     pub inherit_parent: bool,
+    /// A PD prefill pool's charging and rebalancing; `None` elsewhere.
+    pub prefill: Option<PrefillProfile>,
+}
+
+/// How the table charges and moves sessions in a PD prefill pool: a placement
+/// charges the request's prompt, a hit only its growth since the session's
+/// last request, and with a rebalance factor a session that was not inherited
+/// moves when its worker's prefill load exceeds `least * factor + slack`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PrefillProfile {
+    pub request_token_equivalent: u64,
+    pub rebalance_factor: Option<f64>,
+    pub rebalance_slack: u64,
 }
 
 pub struct SessionAffinityPolicy {
@@ -306,10 +367,59 @@ impl SessionAffinityPolicy {
         (counts[index] as f64 <= fewest as f64 + slack).then_some(index)
     }
 
-    fn hit(index: usize) -> (Option<usize>, RouteDecision) {
-        (Some(index), RouteDecision::branch(AFFINITY_HIT))
+    /// A hit on `workers[index]`, charged the prompt's growth in a prefill pool.
+    fn hit(
+        &self,
+        key: &str,
+        index: usize,
+        prompt: Option<usize>,
+    ) -> (Option<usize>, RouteDecision) {
+        let mut decision = RouteDecision::branch(AFFINITY_HIT);
+        if self.profile.prefill.is_some() {
+            decision.prefill_tokens = self.table.hit_charge(key, prompt);
+        }
+        (Some(index), decision)
     }
 
+    /// Whether an established session bound to `workers[index]` moves: only
+    /// with a prefill rebalance factor, only a session that was not inherited,
+    /// and only when its worker's prefill load exceeds the least load among the
+    /// workers a move may pick (usable, and outside `avoid` unless every usable
+    /// worker is in it) times the factor, plus the slack.
+    fn should_rebalance(
+        &self,
+        key: &str,
+        workers: &[Arc<dyn Worker>],
+        index: usize,
+        avoid: &[WorkerIdentity],
+    ) -> bool {
+        let Some(prefill) = self.profile.prefill else {
+            return false;
+        };
+        let Some(factor) = prefill.rebalance_factor else {
+            return false;
+        };
+        if self.table.is_inherited(key) {
+            return false;
+        }
+        let load = |worker: &Arc<dyn Worker>| {
+            prefill_load(worker.as_ref(), prefill.request_token_equivalent)
+        };
+        let candidates: Vec<usize> =
+            excluding(workers, avoid).unwrap_or_else(|| (0..workers.len()).collect());
+        let Some(least) = candidates
+            .into_iter()
+            .map(|candidate| &workers[candidate])
+            .filter(|worker| worker.is_available())
+            .map(load)
+            .min()
+        else {
+            return false;
+        };
+        load(&workers[index]) as f64 > least as f64 * factor + prefill.rebalance_slack as f64
+    }
+
+    #[allow(clippy::too_many_arguments)]
     /// Places `key` with the inner policy, away from the workers in `avoid`
     /// while another one is healthy. Caller holds `assign_lock`.
     async fn place(
@@ -320,6 +430,8 @@ impl SessionAffinityPolicy {
         now: Instant,
         result: &'static str,
         avoid: &[WorkerIdentity],
+        prompt: Option<usize>,
+        bound: Option<usize>,
     ) -> (Option<usize>, RouteDecision) {
         let keep = excluding(workers, avoid);
         let others: Option<Vec<_>> = keep
@@ -336,14 +448,24 @@ impl SessionAffinityPolicy {
         let Some(selected) = selected else {
             return (None, decision);
         };
+        // A rebalance whose pick is the bound worker is no move: the session
+        // stays, charged as a hit.
+        if bound == Some(selected) {
+            return self.hit(key, selected, prompt);
+        }
         self.table.bind(
             key,
             WorkerIdentity::from_worker(&workers[selected]),
             now,
             result,
+            false,
+            prompt,
         );
         let decision = if self.profile.result_as_branch {
-            RouteDecision::branch(result)
+            RouteDecision {
+                prefill_tokens: decision.prefill_tokens,
+                ..RouteDecision::branch(result)
+            }
         } else {
             decision
         };
@@ -388,13 +510,40 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
             return self.inner.select_with_decision(workers, info).await;
         };
         let now = Instant::now();
+        let prompt = self.profile.prefill.and_then(|_| prompt_tokens(info));
+        // Read before a hit forgets them: a rebalance measures against, and moves
+        // away from, the workers the session failed on since its last hit.
+        let rebalances = self
+            .profile
+            .prefill
+            .is_some_and(|prefill| prefill.rebalance_factor.is_some());
+        let avoided = if rebalances {
+            self.table.avoided(key)
+        } else {
+            Vec::new()
+        };
         if let Lookup::Hit(index) = self.table.lookup(key, workers, now) {
-            return Self::hit(index);
+            if !self.should_rebalance(key, workers, index, &avoided) {
+                return self.hit(key, index, prompt);
+            }
         }
 
         let _assign_guard = self.assign_lock.lock().await;
         match self.table.lookup(key, workers, now) {
-            Lookup::Hit(index) => Self::hit(index),
+            Lookup::Hit(index) if self.should_rebalance(key, workers, index, &avoided) => {
+                self.place(
+                    key,
+                    workers,
+                    info,
+                    now,
+                    AFFINITY_REBALANCE,
+                    &avoided,
+                    prompt,
+                    Some(index),
+                )
+                .await
+            }
+            Lookup::Hit(index) => self.hit(key, index, prompt),
             Lookup::Miss { result, avoid } => {
                 if result == AFFINITY_NEW && self.profile.inherit_parent {
                     if let Some(index) = self.parent_index(info.headers, workers, now) {
@@ -403,11 +552,16 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
                             WorkerIdentity::from_worker(&workers[index]),
                             now,
                             AFFINITY_NEW,
+                            true,
+                            prompt,
                         );
-                        return (Some(index), RouteDecision::branch(AFFINITY_INHERIT));
+                        let mut decision = RouteDecision::branch(AFFINITY_INHERIT);
+                        decision.prefill_tokens = prompt;
+                        return (Some(index), decision);
                     }
                 }
-                self.place(key, workers, info, now, result, &avoid).await
+                self.place(key, workers, info, now, result, &avoid, prompt, None)
+                    .await
             }
         }
     }
@@ -591,6 +745,7 @@ mod tests {
                     name: "profiled",
                     result_as_branch: true,
                     inherit_parent,
+                    prefill: None,
                 },
             );
             let parent = request("parent", None);
@@ -623,6 +778,7 @@ mod tests {
                 name: "profiled",
                 result_as_branch: false,
                 inherit_parent: false,
+                prefill: None,
             },
         );
         let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://w:8000").build());
