@@ -552,6 +552,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Rows per rank of that small instance: 128, 256, 512 or 1024 (see docs).
     "ATOM_MEGA_DECODE_MTPR": lambda: _int_env("ATOM_MEGA_DECODE_MTPR", 128),
+    # Activation x weight format of the MegaMoE (--moe-backend mega) routed
+    # experts: auto (the method's own choice, a8w4), a8w4 (MXFP8 activations)
+    # or a4w4 (MXFP4 activations). The MXFP4 expert weights and their MegaMoE
+    # layout are the same for every value.
+    "ATOM_MEGA_MOE_QUANT": lambda: os.getenv("ATOM_MEGA_MOE_QUANT", "auto")
+    .strip()
+    .lower(),
     "ATOM_MLA_PAGE_SIZE": lambda: int(os.getenv("ATOM_MLA_PAGE_SIZE", "1")),
     # Match SGLang's gfx950 prefill fast path, with or without a cached prefix:
     # cast Q/K/V to FP8 and use AITER's head-dim-256 per-tensor FMHA kernel.
@@ -782,6 +789,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # prefill chain where it supports the layer (0: gather bf16 rows and call the
     # layer).
     "ATOM_M3_SP_FLYDSL_MOE": lambda: os.getenv("ATOM_M3_SP_FLYDSL_MOE", "1") == "1",
+    # TP MegaMoE + ATOM_M3_SP_PREFILL: an SP step that is also a TBO step runs
+    # SP prefill's own MoE path ("native") or MegaMoE, each launch exclusive.
+    "ATOM_M3_SP_MEGA_MOE_TBO": lambda: os.getenv("ATOM_M3_SP_MEGA_MOE_TBO", "native"),
     # Fused decode for measured model/deployment/step geometries. Unsupported
     # configurations and forwards keep the production path. 0 disables it.
     "ATOM_MONO_ENABLE": lambda: os.getenv("ATOM_MONO_ENABLE", "1") == "1",
@@ -950,6 +960,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the sampled block gathers them too rather than keep the LM head sharded.
     "ATOM_DSPARK_FUSED_MARKOV_SAMPLE": lambda: (
         os.getenv("ATOM_DSPARK_FUSED_MARKOV_SAMPLE", "1") == "1"
+    ),
+    # MiniMax-M3.1's sharded greedy DSpark block (TP 4, up to 64 requests,
+    # up to 8 positions, Markov rank 256) in one persistent launch per rank
+    # (`dspark_markov_persistent`): the ranks push each position's packed
+    # (max, id) words into each other's slots over HIP IPC instead of a launch
+    # and an all-gather per position. The same ids. "0" keeps the per-position
+    # launches. Read when the block buffers are built (eagerly, before capture).
+    "ATOM_DSPARK_MARKOV_PERSISTENT": lambda: (
+        os.getenv("ATOM_DSPARK_MARKOV_PERSISTENT", "1") == "1"
     ),
     # Lossless speculative sampling: the DSpark draft samples its block from q
     # and the verify accepts by the probability ratio (u * q < p). Off by
@@ -1326,6 +1345,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4": lambda: (
         os.getenv("ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4", "0") == "1"
     ),
+    # MiniMax-M3 `--moe-backend mega` on pure TP: the steps aiter serves that
+    # way (`MegaMoeTP.small_ok`, 8-128 rows) run `MegaMoeTP.forward_small`,
+    # TP-partial, all-reduced by the next layer's fused AR + RMSNorm, instead
+    # of the MegaMoE kernel. "0": MegaMoE on every step.
+    "ATOM_M3_TP_SMALL_MOE": lambda: os.getenv("ATOM_M3_TP_SMALL_MOE", "1") == "1",
     # Gate/Up interleave mode for MoE weight preshuffle and kernel gate_mode.
     # "0" (default) = SEPARATED layout; "1" = INTERLEAVE layout. Always
     # INTERLEAVE on gfx1250: aiter's gfx1250 fused_moe takes no other layout.
@@ -1340,6 +1364,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # keep that expert placement for the rest of the process. Rebalances the
     # balancedness gate skips do not count. 0 (default) = no limit.
     "ATOM_EPLB_MAX_REBALANCES": lambda: _int_env("ATOM_EPLB_MAX_REBALANCES", 0),
+    # Learn the EPLB placement from decode load too: on every real forward in
+    # which the DP group ran tokens, every rank commits its expert load (an
+    # idle rank a zero pass) and the schedule advances once. A P/D decode
+    # instance never prefills, so without this it never rebalances. Needs the
+    # DP group to be the EPLB migration group (DP attention + EP; refused at
+    # EPLB init otherwise) and an all-to-all MoE backend (MoRI or RCCL; the DP
+    # gather path is refused at start-up). Not supported under simulated DP
+    # (dp_logical_size above the real DP size), which takes the gather path
+    # whatever the backend when there is more than one real DP rank.
+    # 0 (default) = prefill-only statistics.
+    "ATOM_EPLB_DECODE_STATS": lambda: _flag_env("ATOM_EPLB_DECODE_STATS", "0"),
+    # With ATOM_EPLB_DECODE_STATS: hold the schedule until the DP group has run
+    # this many real scheduled tokens, then drop the load window and start.
+    # 0 (default) = start at once.
+    "ATOM_EPLB_DECODE_ARM_TOKENS": lambda: _int_env("ATOM_EPLB_DECODE_ARM_TOKENS", 0),
+    # The same start point in forwards that ran real tokens; with both set the
+    # first one reached starts the schedule. 0 (default) = off.
+    "ATOM_EPLB_DECODE_ARM_FORWARDS": lambda: _int_env(
+        "ATOM_EPLB_DECODE_ARM_FORWARDS", 0
+    ),
+    # With ATOM_EPLB_DECODE_STATS: a model that places only some MoE layers
+    # (DeepSeek-V4.1 with decoder bounded replay places the layers before the
+    # decoder) places every layer: on decode load every row runs every layer.
+    # Ignored without decode statistics. 0 (default) = the model's own choice.
+    "ATOM_EPLB_DECODER_LAYERS": lambda: _flag_env("ATOM_EPLB_DECODER_LAYERS", "0"),
     # --- Structured output ---
     # Hold tool calls to the declared schemas when the tool parser declares a
     # grammar for them (Kimi-K3) and the structured-output backend is available.

@@ -47,7 +47,7 @@ STATE_KEYS = (
     "protocol", "ib_devices", "_side_channel_port", "num_blocks", "block_len",
     "_per_block_bytes_list", "_block_region_roles", "_block_head_major_runs",
     "_block_unit_specs", "_block_region_consumer_indices", "_fp4_index_layout",
-    "_kv_staging_reserve", "_num_send_workers", "_cuda_device",
+    "_kv_staging_reserve", "_num_send_workers", "_cuda_device", "_transfers_state",
 )  # fmt: skip
 
 
@@ -255,6 +255,10 @@ def stage_class():
             self._send_process = start(self, views)
 
         def record_kv_cache_ready(self, req_ids: list) -> None:
+            # Warmup forwards run before register_kv_caches starts the process
+            # (the KV pool's provider creates this connector early): nothing to send.
+            if self._send_process is None:
+                return
             if req_ids:
                 # Its relay thread waits on it, then tells the send process.
                 event = torch.cuda.Event(blocking=True)

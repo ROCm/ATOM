@@ -332,6 +332,32 @@ class StoreStateCodec:
             self._client.unregister(self._lanes.data_ptr())
 
 
+class NullStateCodec:
+    """A PP stage holding none of the state (a draft window's other stages):
+    every image it is asked for is whole at no bytes, so the stages' joint
+    verdict is the stages' that hold some."""
+
+    _max_entries = None
+    entry_bytes = 0
+
+    def put(self, h: int, unit_ids, on_source_released=None, deadline=None) -> bool:
+        if on_source_released is not None:
+            on_source_released()
+        return True
+
+    def get(self, h: int, slot, deadline=None) -> bool:
+        return True
+
+    def touch(self, h: int) -> TouchResult:
+        return TouchResult.PRESENT
+
+    def touch_many(self, hashes) -> list[TouchResult]:
+        return [TouchResult.PRESENT] * len(hashes)
+
+    def close(self) -> None:
+        """Nothing to release."""
+
+
 class MooncakeStoreStateConnector(
     KimiK3OffloadConnector, MooncakeStoreOffloadConnector
 ):
@@ -437,6 +463,8 @@ class MooncakeStoreStateConnector(
         super()._emit_touch_verdicts(out)
 
     def _make_state_codec(self, backend, spec, entry_bytes, layout_id, rank, world):
+        if not entry_bytes:
+            return NullStateCodec()
         device = self._codec.device
         key_prefix, group_prefix = state_key_prefixes(
             self._namespace, rank, world, layout_id
@@ -508,15 +536,17 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         chunk = state_tier_chunk_tokens(self._config)
         if not chunk or chunk % hbs:
             return  # no joint load resumes from the tier
+        spec = coordinator.store.spec
         world = offcfg.lmcache_replica_world_size(self._config)
+        stages = int(getattr(self._config, "pipeline_parallel_size", 1) or 1)
+        ranks = world // stages
+        holders = [
+            stage * ranks + rank
+            for stage in (spec.pipeline_holders or range(stages))
+            for rank in range(ranks)
+        ]
         self._lookup_client.backend.image_probe = StoreImageProbe(
-            self._namespace,
-            world,
-            # Every stage holds a part: PP refuses a stage without state.
-            range(world),
-            coordinator.store.spec.layout_id,
-            hbs,
-            chunk,
+            self._namespace, world, holders, spec.layout_id, hbs, chunk
         )
 
     def get_num_new_matched_tokens(self, seq):
