@@ -886,7 +886,7 @@ def _queue_only_consumer():
     conn._has_slot_regions = False
     conn._slot_region_tp_segments = None
     conn._slot_region_tp_replicated = None
-    conn._state_transfer = None
+    conn._transfers_state = False
     conn.tp_size = 1
     conn._staging_slots = mc.SlotPool()
     return mc, conn
@@ -1060,23 +1060,18 @@ def test_nothing_is_posted_after_close_returns(monkeypatch):
     assert result == {"more": False}
 
 
-RING = "copy:dspark-window-v1:w4096r33"
-
-
-def test_consumer_refuses_a_producer_transferring_state_another_way(monkeypatch):
-    """A decode keeping per-request state one way facing a prefill keeping it
-    another (a draft's window as a ring on one side only): refused on first
-    contact, before any write request goes out."""
+def test_consumer_refuses_a_producer_moving_no_state(monkeypatch):
+    """A decode moving per-request state facing a prefill that moves none (a
+    draft's window kept as state on one side only): refused on first contact,
+    before any write request goes out."""
     mc, conn = _queue_only_consumer()
     conn.__dict__.update(
         _has_slot_regions=True,
         _slot_regions=[(0, 4096)],
-        _state_transfer=RING,
+        _transfers_state=True,
         _decoder=mc.msgspec.msgpack.Decoder(mc.MooncakeAgentMetadata),
     )
-    producer = mc.MooncakeAgentMetadata(
-        engine_id="p", rpc_port=1, state_transfer="none:None"
-    )
+    producer = mc.MooncakeAgentMetadata(engine_id="p", rpc_port=1)
     sock = MagicMock()
     sock.poll.return_value = 1
     sock.recv_multipart.return_value = [b"", mc.msgspec.msgpack.encode(producer)]
@@ -1088,7 +1083,32 @@ def test_consumer_refuses_a_producer_transferring_state_another_way(monkeypatch)
     conn._enqueue_write_requests([("tcp://p:1", [b"r0"])])
     assert not conn._post_queued_write_requests()
     assert sent == []
-    assert "transfers per-request state as none:None" in str(conn._write_request_error)
+    assert "moves no per-request state" in str(conn._write_request_error)
+
+
+def test_a_pair_agrees_on_moving_state_not_on_how_each_side_keeps_it():
+    """Checkpoint policy and TP shard are each side's own: a KDA prefill at TP1
+    with paged checkpoints and a TP4 decode without, or a V4.1 side replaying
+    against one copying, move the same live slots."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    from atom.model_engine.state_runtime import StateTransfer
+
+    def side(transfer):
+        return SimpleNamespace(
+            state_backend=SimpleNamespace(state_transfer=lambda: transfer)
+        )
+
+    moving = [
+        StateTransfer.copy("kda-paged-state-v1:tp=1"),
+        StateTransfer.fork(1),
+        StateTransfer.replay(),
+        StateTransfer.copy("dsv41-state"),
+    ]
+    assert all(mc.transfers_state(side(t)) for t in moving)
+    assert not mc.transfers_state(side(StateTransfer.none()))
+    assert not mc.transfers_state(SimpleNamespace(state_backend=None))
 
 
 def test_a_consumer_holding_no_state_asks_no_producer():
@@ -1100,7 +1120,7 @@ def test_a_consumer_holding_no_state_asks_no_producer():
 
 
 @pytest.mark.parametrize("slots", [True, False], ids=["with-slots", "without"])
-def test_a_producer_publishes_its_state_transfer(slots):
+def test_a_producer_publishes_whether_it_moves_state(slots):
     """Both metadata branches carry it: a stage holding a state slot publishes
     slot regions, a stage without one does not."""
     _mc, conn = _queue_only_consumer()
@@ -1113,10 +1133,10 @@ def test_a_producer_publishes_its_state_transfer(slots):
         _has_slot_regions=slots,
         _block_regions=[(0, 64)],
         _slot_regions=[(1024, 4096)],
-        _state_transfer=RING,
+        _transfers_state=True,
     )
     meta = conn._make_local_metadata(0)
-    assert meta.has_slot_regions == slots and meta.state_transfer == RING
+    assert meta.has_slot_regions == slots and meta.transfers_state
 
 
 def test_consumer_refuses_a_producer_with_other_slot_sizes(monkeypatch):

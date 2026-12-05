@@ -111,7 +111,7 @@ from atom.kv_transfer.disaggregation.types import (
     produced_no_handoff,
 )
 from atom.model_engine.sequence import Sequence, SequenceStatus
-from atom.model_engine.state_runtime import StateTransfer
+from atom.model_engine.state_runtime import NONE as NO_STATE_TRANSFER
 from atom.models.utils import get_pp_indices
 from atom.utils import envs, get_open_port, make_zmq_path, mooncake_hca, zmq_socket_ctx
 from atom.utils.network import get_ip
@@ -381,8 +381,8 @@ class MooncakeAgentMetadata(
     num_slots: int = 0
     # None from a producer that predates the field: read as an equal TP.
     tp_size: int | None = None
-    # How the builder holding per-request state transfers it ("kind:layout").
-    state_transfer: str | None = None
+    # Whether this side moves per-request state at all (`transfers_state`).
+    transfers_state: bool = False
 
 
 def producer_slot_bps(
@@ -406,6 +406,13 @@ def producer_slot_bps(
         bps * ratio if seg is not None and not rep else bps
         for bps, seg, rep in zip(consumer_bps, segments, replicated)
     ]
+
+
+def transfers_state(transfer_tensors) -> bool:
+    """Whether a side moves per-request state at all, what a P/D pair must agree
+    on; its kind and layout id are local (checkpoint policy, TP shard)."""
+    backend = transfer_tensors.state_backend
+    return backend is not None and backend.state_transfer().kind != NO_STATE_TRANSFER
 
 
 # ===================================================================
@@ -1810,13 +1817,7 @@ class MooncakeConnector(KVConnectorBase):
         tt: KVTransferTensors = transfer_tensors
 
         self._has_slot_regions = bool(tt.slot_regions or tt.staging_region is not None)
-        # None where no builder holds per-request state (`KVTransferTensors`).
-        transfer = (
-            StateTransfer.none()
-            if tt.state_backend is None
-            else tt.state_backend.state_transfer()
-        )
-        self._state_transfer = f"{transfer.kind}:{transfer.paged_layout_id}"
+        self._transfers_state = transfers_state(tt)
         if not self._has_slot_regions and any(
             c.per_request_state for c in kv_caches.values()
         ):
@@ -2136,7 +2137,7 @@ class MooncakeConnector(KVConnectorBase):
                 slot_bps=[bps for _, bps in self._slot_regions],
                 num_slots=num_slots,
                 tp_size=self.tp_size,
-                state_transfer=self._state_transfer,
+                transfers_state=self._transfers_state,
             )
         return MooncakeAgentMetadata(
             engine_id=self.engine_id,
@@ -2144,7 +2145,7 @@ class MooncakeConnector(KVConnectorBase):
             kv_caches_base_addr=self.kv_caches_base_addr,
             num_blocks=self.num_blocks,
             block_len=self.block_len,
-            state_transfer=self._state_transfer,
+            transfers_state=self._transfers_state,
         )
 
     def _build_landing(self) -> LandingReceiver | None:
@@ -2760,8 +2761,8 @@ class MooncakeConnector(KVConnectorBase):
 
     def _verify_producer(self, addr: str) -> None:
         """Refuse a producer whose state slot is not the size of ours, or that
-        transfers per-request state another way (`state_transfer`), once, on
-        first contact.
+        moves per-request state where this consumer moves none or the reverse
+        (`transfers_state`), once, on first contact.
 
         Both sizes are fixed at startup (DeepSeek-V4.1's follows the DSpark
         config), so a mismatch is a deployment error; caught here it fails
@@ -2787,10 +2788,11 @@ class MooncakeConnector(KVConnectorBase):
             meta = self._decoder.decode(sock.recv_multipart()[-1])
         finally:
             sock.close()
-        if meta.state_transfer != self._state_transfer:
+        if meta.transfers_state != self._transfers_state:
             raise RuntimeError(
-                f"Mooncake producer at {addr} transfers per-request state as "
-                f"{meta.state_transfer}, this consumer as {self._state_transfer}; "
+                f"Mooncake producer at {addr} moves "
+                f"{'' if meta.transfers_state else 'no '}per-request state, this "
+                f"consumer {'does' if self._transfers_state else 'does not'}; "
                 "prefill and decode must run the same model and spec config"
             )
         mine = [bps for _, bps in self._slot_regions]
