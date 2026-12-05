@@ -5,9 +5,9 @@
 #   1. Failure triage. Every agent failure used to collapse into `fail glm`, so a review that
 #      merely ran out of wall clock paged the model owner about a backend that was answering in
 #      under a second. A timeout must route to flow; only a real backend fault routes to glm.
-#   2. The panel. Findings are posted only on 2 of 3 verifier votes; a verifier that times
-#      out abstains, and a finding short of two votes is held back. No card ever carries a
-#      finding no independent reader defended, admitted or not.
+#   2. The panel. A finding is posted only on a majority of the verifier seats; a verifier
+#      that times out abstains, and a finding short of that majority is held back. No card
+#      ever carries a finding no independent reader defended.
 #   3. The watchdog's alarm and, just as importantly, its two silences -- see [watchdog] below.
 #
 # Usage: bash .claude/skills/review-pr/selftest.sh
@@ -50,7 +50,7 @@ real_timeout() {
     echo 'ATOM_AGENT_TIMEOUT=1'
     defaults
     sed -n '/^run_agent()/,/^}/p' "$S/run_one.sh"
-    printf 'run_agent probe /dev/null %s sh -c "sleep 5"; echo $?\n' "$out"
+    printf 'run_agent probe /dev/null %s /dev/null sh -c "sleep 5"; echo $?\n' "$out"
   } | bash
   rm -f "$out"
 }
@@ -68,7 +68,7 @@ budget_guard() {
     echo 'ATOM_AGENT_TIMEOUT=2400'
     defaults
     sed -n '/^run_agent()/,/^}/p' "$S/run_one.sh"
-    echo 'run_agent probe /dev/null /dev/null true; echo $?'
+    echo 'run_agent probe /dev/null /dev/null /dev/null true; echo $?'
   } | bash
 }
 t "an attempt that cannot fit the budget reports a timeout" "$(budget_guard)" "124"
@@ -84,8 +84,9 @@ fail_message() {  # <DEADLINE> <ATOM_AGENT_TIMEOUT> <cmd...> -> the text the own
     echo 'fail() { echo "$3"; exit 0; }'
     sed -n '/^run_agent()/,/^}/p' "$S/run_one.sh"
     sed -n '/^agent_fail()/,/^}/p' "$S/run_one.sh"
-    printf 'rc=0; run_agent probe /dev/null /tmp/_st_out %s || rc=$?\n' "$*"
-    echo 'agent_fail probe "$rc" 2'
+    # The cause comes back through its file, as from the panel's background agents.
+    printf 'c=$(mktemp); rc=0; run_agent probe /dev/null /tmp/_st_out "$c" %s || rc=$?\n' "$*"
+    echo 'AGENT_TIMEOUT_CAUSE=$(cat "$c"); rm -f "$c"; agent_fail probe "$rc" 2'
   } | bash
 }
 budget_msg=$(fail_message 0 2400 true)
@@ -105,7 +106,7 @@ gates_site() {  # <rc from _gates.py> -> what the call site reported
   local W; W=$(mktemp -d)
   # the fixture must not be the file the code tees to: tee truncates it on open, and the
   # stub's cat then races against that -- a test that passes or fails by timing is worse than none
-  printf '======== SEVEN GATES ========\n  \342\234\205 answers\n  \342\235\214 card         exit=1\n' > "$W/fixture.out"
+  printf '======== GATES ========\n  \342\234\205 answers\n  \342\235\214 card         exit=1\n' > "$W/fixture.out"
   { echo 'set -euo pipefail'
     echo 'say() { :; }'
     echo 'fail() { echo "$1 | $3"; exit 0; }'
@@ -141,23 +142,11 @@ t "a gate red on several lines is named once" \
 
 echo "[panel]"
 # The panel block is driven out of run_one.sh itself (markers), with the real run_agent and
-# _panel.py and stub agents: 2 of 3 SURVIVED posts, a timed-out verifier abstains and a
-# finding short of two votes is held back, a backend faulting on every verifier is
-# classified, and a slow backend runs one finder and the card says so.
-t "the panel posts on 2 of 3 and never posts an unrefuted finding" \
+# _panel.py and stub agents: the knobs set the counts, a majority of seats posts, the
+# verifiers fold a duplicate, a timed-out verifier abstains, every verifier faulting or
+# timing out is classified, and a finder that times out or fails its gates is named.
+t "the panel posts on a majority of seats and never an unrefuted finding" \
   "$(bash "$S/_panel_test.sh" "$S" 2>&1 | tail -1)" "ok"
-
-echo "[no unrefuted card]"
-# A finding no independent reader defended is held back, never posted with an admission:
-# NONE AVAILABLE passes only when nothing is posted.
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-printf 'NONE AVAILABLE -- the verifiers did not finish within 2400s on this box\n' > "$tmp/independent.txt"
-printf 'Review: \342\232\240 NEEDS WORK\n\342\232\240 a reported finding\nReview (not independently refuted): x\n' > "$tmp/card.md"
-rc=0; python3 "$S/triage.py" independent "$tmp/independent.txt" "$tmp/card.md" >/dev/null 2>&1 || rc=$?
-t "an unrefuted finding is rejected even when the card admits it" "$rc" "1"
-printf 'Review: \342\217\270 NOT VERIFIED \342\200\224 1 finding(s) held back, none posted\n' > "$tmp/card.md"
-rc=0; python3 "$S/triage.py" independent "$tmp/independent.txt" "$tmp/card.md" >/dev/null 2>&1 || rc=$?
-t "no reader and nothing posted passes" "$rc" "0"
 
 echo "[watchdog]"
 # The watchdog is the one guard that cannot be tested by running it: `issue_comment` workflows
@@ -344,7 +333,7 @@ _skillcode='diff --git a/.claude/skills/review-pr/triage.py b/.claude/skills/rev
 +# prose quoting tl.program_id and fp8_e8m0 and num_warps and cudaMemcpy
 '
 t "a skills-only code diff derives the code checks" "$(_rules_of "$_skillcode")" \
-  "A1 B1 D4 K1 K2 K3 K4 K5 K6 K7 K8"
+  "A1 B1 D4 K1 K10 K2 K3 K4 K5 K6 K7 K8 K9"
 _prose='diff --git a/atom/README.md b/atom/README.md
 --- a/atom/README.md
 +++ b/atom/README.md
@@ -355,24 +344,27 @@ t "a prose-only diff derives only the text checks" "$(_rules_of "$_prose")" "K1 
 t "prose in a mixed diff feeds no content family" \
   "$(_rules_of "$_kern$_prose")" "$(_rules_of "$_kern")"
 _depth() {  # <diff> -> rules.txt's depth word
-  printf '%s' "$1" > "$tmp/depth.diff"
-  python3 "$S/triage.py" rules "$tmp/depth.diff" | sed -n 's/^  depth: \([A-Za-z]*\).*/\1/p'
+  local d; d=$(mktemp)
+  printf '%s' "$1" > "$d"
+  python3 "$S/triage.py" rules "$d" | sed -n 's/^  depth: \([A-Za-z]*\).*/\1/p'
+  rm -f "$d"
 }
 t "skill code is not Quick" "$(_depth "$_skillcode")" "Standard"
 t "a prose-only diff is Quick" "$(_depth "$_prose")" "Quick"
 t "a Tier-2 file is Deep" "$(_depth "$_kern")" "Deep"
 
-# Everything derived reaches the reviewer. STEP4 is a `### STEPn` section, not a `**id — **`
-# body, and expand once skipped it: derived on every Tier-1 diff, read by nobody. The K
-# family is REVIEW.md's checklist; a K id derived and not expanded is a check never asked.
-t "a Tier-1 diff with a new condition expands STEP4 and all of K1-K8" \
+# Everything derived reaches the reviewer. STEP4 was once a `### STEP4` section, which the
+# one rules.md reader never saw: derived on every Tier-1 diff, read by nobody. It is a
+# `**STEP4 — **` body now, read like every rule. The K family is REVIEW.md's checklist; a
+# K id derived and not expanded is a check never asked.
+t "a Tier-1 diff with a new condition expands STEP4 and all of K1-K10" \
   "$(d=$(mktemp -d)
      printf 'diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n@@ -1,2 +1,2 @@\n-    x = 1\n+    if y:\n' \
        atom/model_engine/model_runner.py atom/model_engine/model_runner.py \
        atom/model_engine/model_runner.py atom/model_engine/model_runner.py > "$d/pr.diff"
      python3 "$S/triage.py" rules "$d/pr.diff" > "$d/rules.txt" 2>/dev/null
      python3 "$S/triage.py" expand "$d/rules.txt" "$S/rules.md" 2>/dev/null \
-       | grep -c -E '^### STEP4 — |^\*\*K[1-8] — ')" "9"
+       | grep -c -E '^\*\*STEP4 — |^\*\*K([1-9]|10) — ')" "11"
 
 # J1 (process-env-write), the iron rule: product code under atom/ must not leave the process
 # environment changed. The first positive is the real instance, hi_contract.py's unrestored
@@ -1171,8 +1163,8 @@ t "check_prompts runs outside a git checkout" "$(_drift_outside_a_repo)" "0"
 
 # ATOM_AGENT_TIMEOUT and ATOM_RUN_BUDGET are coupled and nothing else enforces it. A review
 # runs two agents in series and the budget gate refuses to START one that cannot finish, so
-# raising the per-agent timeout alone leaves the refuter unable to start: the worker runs for
-# an hour, the independent gate reds, the review is withheld, and the failure is reported as a
+# raising the per-agent timeout alone leaves the verifiers unable to start: the finders run for
+# an hour, no ballot is cast, the review is withheld, and the failure is reported as a
 # timeout whose named fix makes it worse. Hit for real while re-reviewing ATOM#2762.
 _budget_pair() {  # <agent> <budget> -> rc of run_one's precondition
   ( ATOM_AGENT_TIMEOUT=$1 ATOM_RUN_BUDGET=$2 \

@@ -32,7 +32,9 @@ REQUIRED = [
     "ai_diagnostic.txt",
     "core_files.txt",
     "refutations.txt",
-    "independent.txt",
+    # The verdict as data, written by _panel.py: _publish.py posts from it, never from
+    # card.md's text.
+    "verdict.json",
     "rules.txt",
     "pr_meta.json",
 ]
@@ -60,9 +62,13 @@ OPTIONAL = [
     # pr.diff's sha256 and the Scope line fetch.sh recorded, beside the card it was
     # written into, so an archived card's Scope line can be checked against its run.
     "scope.json",
-    # The panel's record: the finders' merged findings, which finders counted, and every
-    # verifier's vote on each, so a posted, killed or held-back finding can be audited.
+    # The panel's record: every finder's findings, which finders counted, and every
+    # seat's vote on each, so a posted, killed or held-back finding can be audited; and
+    # the last round's open findings it was checked against.
     "union.jsonl",
+    "prior.jsonl",
+    "reviews.jsonl",
+    "rules.json",
     "panel.json",
     "panel_tally.json",
     "card.json",
@@ -117,34 +123,11 @@ def pr_meta(work):
 
 
 def run_gates(work, proj):
-    """Run the gates, return [(name, exit_code, first_line, full)]. Trust no agent's self-report.
-
-    Which gates, on which files, is ATOM's panel (_panel.py, linted): each finder's work
-    gates against its own draft card, then `panel` (writes card.md from the voted findings),
-    `independent`, and `scope` last (writes the Scope line from git and GitHub)."""
-    sk = os.path.join(proj, ".claude", "skills", "review-pr", "triage.py")
-    specs = _panel.gate_specs(work, proj)
-    env = dict(os.environ, PYTHONUTF8="1")
-    res = []
-    for name, args in specs:
-        p = subprocess.run(
-            [sys.executable, sk] + args,
-            cwd=proj,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        out = (p.stdout + p.stderr).strip().split("\n")
-        res.append(
-            (
-                name,
-                p.returncode,
-                out[0] if out and out[0] else "(no output)",
-                "\n".join(out[:10]),
-            )
-        )
-    return res
+    """Run the gates on the voted card, return [(name, exit_code, first_line, full)].
+    Trust no agent's self-report. Which gates is _panel.py's (linted): `panel` writes
+    verdict.json and card.md from the vote, `scope` the Scope line from git and GitHub.
+    Each finder's work gates ran when `_panel.py union` took it."""
+    return _panel.run_specs(_panel.final_specs(work, proj), proj)
 
 
 def pr_state(pr, repo="ROCm/ATOM"):

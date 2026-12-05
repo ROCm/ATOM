@@ -49,7 +49,9 @@ decision that was made with a search behind it.
 
 ---
 
-### STEP4 — Full backbone assessment required
+### STEP — Steps a diff makes mandatory
+
+**STEP4 — Full backbone assessment required**
 
 Not a defect pattern: a pseudo-rule that says this diff touches a Tier 1
 backbone file, so Step 4's assessment is mandatory rather than optional, and
@@ -170,7 +172,7 @@ block manager, IO processor, common layer, connector base), ask who reads it: `g
 -n -w <field> <head>`. Read only by one opt-in mode, model or flag: it belongs in that
 feature's module behind a generic hook (registry, strategy, admission list). Same for a
 `getattr`/`hasattr` default only a test fake needs (`git grep -n <field> <head> --
-tests`), and for aiter probed or its dispatch rule copied instead of called.
+tests`). (aiter probed or its dispatch rule copied is K9.)
 Real example: ATOM#3353 added `_greedy_ids_only` to `InputOutputProcessor` and patched
 unrelated test fakes to carry it; main's CI went red, and ATOM#3921 (`fe9b2f03a`) moved
 the decision to admission.
@@ -185,6 +187,36 @@ families, gfx942 and gfx950). A fix that covers one of N sites is not fixed.
 Real example: ATOM#3700 called a new method on the block pool; `UmbpBlockPool`, another
 subclass, did not have it (the squash `578438eb66` adds `tests/test_umbp_block_pool.py`).
 → `⚠️ [shape] at [file]:[line] also at [site 2], [site 3] — fix every site`
+
+**K9 — A model op takes the wrong path, or ATOM decides for aiter** 🔴/⚠️
+For each gate the diff adds or changes in front of a kernel (arch, dtype, quant
+format, topology, shape bound, env switch), list the configurations that reach it and
+READ which kernel each one calls, on head and on the base tip: every arch and dtype the
+function serves (gfx942 and gfx950, bf16 / fp8 / mxfp4), every TP/EP/DP layout. A
+configuration sent to a kernel that does not serve it, or kept off one it should reach,
+is the finding. `hasattr` / `getattr` / `inspect` / `try: import` on aiter, and a copy
+of aiter's own dispatch rule, are findings too: ATOM calls aiter's entry and lets aiter
+choose (`git grep -n -E 'hasattr\(aiter|inspect\.(signature|getfullargspec)' <head>`).
+Real example: ATOM#3108 (`9113314b1`): ATOM's probe of aiter's `pa_decode` signature
+read a keyword's new default as "this aiter predates the API" and sent every FlyDSL
+paged decode to gluon, `ATOM_PA_FLYDSL=1` included.
+→ `🔴 [file]:[line] sends [configuration] to [kernel] but [kernel] serves only [range] — gate on [condition] / call aiter's [entry] instead of probing it`
+
+**K10 — A config value, env var or flag routes somewhere its name, doc or default does not say** ⚠️
+For each config field, CLI flag or `ATOM_*` variable the diff adds or changes, READ its
+definition (`atom/config.py`, `atom/utils/envs.py`, the argparse site), its row in
+`docs/environment_variables.md` or `docs/configuration_guide.md`, and every reader
+(`git grep -n -w <name> <head>`). The finding is a value that sends a user down a path
+its name or doc does not say, a default that differs between the definition and the
+doc, a reader that ignores the value on some path, or a value that changes behaviour
+but not the compile-cache key (`Config.compute_hash`), so a restart reuses an artifact
+built for another value.
+Real example: ATOM#3072 (`16f37e760`): `--max-num-batched-tokens` sized buffers the
+compiled graph checks, but `Config.compute_hash` left it out, so a restart that changed
+only that flag reused the old artifact and failed its first warm-up forward
+(`expected size 8192==16384`); ATOM#2566 and ATOM#2927 fixed the same class for the
+speculative width and the HF architecture.
+→ `⚠️ [file]:[line] [name]=[value] routes to [path], but its [doc/default/hash] says [other] — [make them agree]`
 
 ---
 
@@ -973,14 +1005,16 @@ instructing yourself more firmly is not a substitute for a reader who was never 
 ATOM has not measured this on its own review history yet; treat the numbers above as aiter's
 until ATOM has its own.
 
-That is why Step 7.7 is a step and not a suggestion, and why it is three readers voting
-rather than one: Anthropic's code review runs several finders and has verifiers vote, so
-that one reader's blind spot or bad day does not decide a finding. A finding is posted
-with two of three SURVIVED votes. A reader that does not finish abstains, and a finding
-short of two votes either way is held back, never posted: an unrefuted finding with an
+That is why Step 7.7 is a step and not a suggestion. Anthropic's code review runs several
+finders and has verifiers vote, so that one reader's blind spot or bad day does not decide
+a finding; here the counts are `ATOM_REVIEW_FINDERS` and `ATOM_REVIEW_VERIFIERS`, one each
+until `evals/` shows the panel finds more without more false alarms. A finding is posted
+on a majority of the verifier seats. A reader that does not finish abstains, and a finding
+short of a majority either way is held back, never posted: an unrefuted finding with an
 admission on the card read the same as a refuted one to everyone who skimmed it, and a
-reader of the card cannot weigh an admission it does not see. `_panel.py` tallies the
-votes and writes the card; the Panel line says who voted and what was held back.
+reader of the card cannot weigh an admission it does not see. `_panel.py` decides each
+finding from the ballots and writes `verdict.json` and the card; the Panel line says who
+voted and what was held back.
 
 **A caveat that belongs next to that 28%:** it is the rate at which an adversary instructed
 to assume falsity judged a finding dead. That adversary has not itself been audited, so the

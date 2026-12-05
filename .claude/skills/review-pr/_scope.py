@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""The card's Scope line: was the diff the reviewer read the PR's whole diff?
+"""The card's Scope line and the round: was the diff the reviewer read the PR's whole
+diff, and what did earlier rounds leave open?
 
 Three lists of the PR's files, each from a structured source, must agree, path by
 path, on (status, additions, deletions):
@@ -15,23 +16,21 @@ At a head given explicitly (ATOM_REVIEW_HEAD, an eval case's historical head)
 GitHub's list is for the PR's current head, so only git and pr.diff are compared,
 and the line says so.
 
-The line also carries the round. A review by this skill is one whose body holds a
-Scope line written here (`Scope: full -- PR #` or `Scope: delta -- PR #`): both
-the runner and the interactive flow post the card with it, and the model never
-types it. The bot login is not used: the interactive flow posts as a maintainer,
-and the bot's own login has changed (_identity.KNOWN). The head a review read is
-the commit GitHub recorded it against (`reviews[].commit.oid`; _publish.py posts
-with commit_id = the reviewed head). The round is one more than the distinct
-heads reviewed before this one. From round 2 the reviewer reads the delta since
-the last reviewed head as `git range-diff <old merge base>..<old head> <merge
-base>..<head>` (range_diff.txt), which also holds across a rebase; when the old
-head is no longer fetchable the round is a full one, and the line says why.
+The round comes from the REST reviews fetch.sh saved (reviews.jsonl): a review
+counts when its author is this bot under any login it has used (_identity), or a
+MEMBER, OWNER or COLLABORATOR other than the PR's author; its head is the
+`commit_id` GitHub recorded. The round is one more than the distinct heads such
+reviews read before this one. From round 2 the reviewer reads `git range-diff
+<old merge base>..<old head> <merge base>..<head>` (range_diff.txt), which holds
+across a rebase, and a finding outside the files that delta touches must be marked
+`missed` (_panel.py); when the old head is no longer fetchable the round is a full
+one, and the line says why. The open findings of the last round are the hidden
+block (_panel.carried) of the newest such review; they go to prior.jsonl.
 
-`record` runs in fetch.sh and keeps pr.diff's sha256 and the round; `gate` runs
-in Step 8, checks pr.diff is still those bytes, recomputes the lists and writes
-the Scope line into card.md itself. It passes on `full` and `delta`. It proves
-the reviewer was handed the whole diff at that head; it does not prove every hunk
-was read, which is what Coverage and the ledger speak to.
+`record` runs in fetch.sh; `gate` runs in Step 8, checks pr.diff is still the bytes
+`record` saw, recomputes the lists and writes the Scope line into verdict.json and
+card.md. It passes on `full` and `delta`. It proves the reviewer was handed the
+whole diff at that head; it does not prove every hunk was read.
 """
 
 import hashlib
@@ -41,11 +40,15 @@ import pathlib
 import subprocess
 import sys
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import _identity
+import _panel
+
 RECORD = "scope.json"
 PR_FILES = "pr_files.jsonl"
+REVIEWS = "reviews.jsonl"
 RANGE_DIFF = "range_diff.txt"
-# The prefixes only this module writes; a review body carrying one is this skill's.
-WRITTEN = ("Scope: full -- PR #", "Scope: delta -- PR #")
+MAINTAINERS = ("MEMBER", "OWNER", "COLLABORATOR")
 # pulls/N/files lists at most this many files; a PR that reaches it is unverified.
 GITHUB_FILE_CAP = 3000
 # git's status letter -> GitHub's statuses for the same change.
@@ -169,24 +172,35 @@ def facts(work, root):
     return head, mbase, ours, disagreements(ours, read, github)
 
 
-def prior_heads(meta):
-    """Distinct heads this skill reviewed and posted before, oldest first."""
-    heads = []
-    reviews = sorted(
-        meta.get("reviews") or [], key=lambda r: r.get("submittedAt") or ""
-    )
-    for review in reviews:
-        oid = (review.get("commit") or {}).get("oid") or ""
-        lines = (review.get("body") or "").splitlines()
-        if oid and oid not in heads and any(x.startswith(WRITTEN) for x in lines):
-            heads.append(oid)
-    return heads
+def reviews(work):
+    """The PR's reviews as fetch.sh saved them from the REST API, oldest first."""
+    try:
+        text = (pathlib.Path(work) / REVIEWS).read_text(encoding="utf-8")
+        rows = [json.loads(r) for r in text.splitlines() if r.strip()]
+    except (OSError, ValueError):
+        return []
+    rows = [r for r in rows if isinstance(r, dict)]
+    return sorted(rows, key=lambda r: r.get("submitted_at") or "")
 
 
-def round_of(meta, root):
+def trusted(review, author):
+    """A review that counts as a round: by this bot under any login it has used, or
+    by a maintainer (MEMBER, OWNER, COLLABORATOR) who is not the PR's author."""
+    who = review.get("user") or ""
+    if who in _identity.KNOWN + (_identity.login(),):
+        return True
+    return review.get("author_association") in MAINTAINERS and who != author
+
+
+def round_of(meta, rows, root):
     """{"round", "old_head", "old_base", "new_base"}; the bases only for a delta."""
     head, base = meta.get("headRefOid") or "", meta.get("baseRefOid") or ""
-    before = [h for h in prior_heads(meta) if h != head]
+    author = (meta.get("author") or {}).get("login") or ""
+    before = []
+    for review in rows:
+        oid = review.get("commit_id") or ""
+        if trusted(review, author) and oid and oid != head and oid not in before:
+            before.append(oid)
     info = {"round": len(before) + 1, "old_head": before[-1] if before else ""}
     if not before:
         return info
@@ -196,6 +210,31 @@ def round_of(meta, root):
     except ScopeError:
         info["gone"] = True
     return info
+
+
+def prior_open(meta, rows):
+    """The open findings the newest trusted review carried for this PR, else []."""
+    author = (meta.get("author") or {}).get("login") or ""
+    for review in reversed(rows):
+        data = _panel.carried(review.get("body")) if trusted(review, author) else None
+        if data and data.get("pr") == meta.get("number"):
+            found = data.get("open") if isinstance(data.get("open"), list) else []
+            return [f for f in found if isinstance(f, dict) and f.get("id")]
+    return []
+
+
+def names(root, *revs):
+    return set(fields(git(root, "diff", "--name-only", "-z", *revs)))
+
+
+def delta_files(root, info, head):
+    """The files this round's delta touches: changed between the last reviewed head
+    and this one, and in the PR at either head."""
+    moved = names(root, info["old_head"], head)
+    pr = names(root, info["new_base"], head) | names(
+        root, info["old_base"], info["old_head"]
+    )
+    return sorted(moved & pr)
 
 
 def range_diff(root, info, head):
@@ -254,37 +293,36 @@ def sha256(path):
 
 
 def record(work, root):
-    """fetch.sh: keep pr.diff's sha256 and the round beside the line it gives now,
-    and write range_diff.txt for a delta round."""
+    """fetch.sh: the round, the last round's open findings (prior.jsonl), the delta's
+    files and range_diff.txt, and pr.diff's sha256 beside the line it gives now."""
     work = pathlib.Path(work)
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
-    info = round_of(meta, root)
+    rows = reviews(work)
+    info, delta = round_of(meta, rows, root), None
     if info["round"] > 1 and not info.get("gone"):
         try:
             (work / RANGE_DIFF).write_bytes(range_diff(root, info, meta["headRefOid"]))
+            delta = delta_files(root, info, meta["headRefOid"])
         except ScopeError as exc:
             info["gone"] = True
             print(f"note: {exc}; this round reviews the whole diff", file=sys.stderr)
+    _panel.write_jsonl(work / _panel.PRIOR, prior_open(meta, rows))
     line, _ = scope_line(meta, work, root, info)
-    data = {"diff_sha256": sha256(work / "pr.diff"), "line": line, "round": info}
-    (work / RECORD).write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+    data = {
+        "diff_sha256": sha256(work / "pr.diff"),
+        "line": line,
+        "round": info,
+        "delta": delta,
+    }
+    _panel.write_json(work / RECORD, data)
     print(line)
     return 0
 
 
-def stamp(card, line):
-    """Put `line` under the card's Coverage (else Review) line, replacing any
-    Scope line already there."""
-    text = card.read_text(encoding="utf-8")
-    lines = [x for x in text.splitlines() if not x.startswith("Scope:")]
-    at = [i + 1 for i, x in enumerate(lines) if x.startswith(("Coverage:", "Review:"))]
-    lines.insert(at[-1] if at else len(lines), line)
-    card.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-
-def gate(card, work, root):
-    """Step 8: 0 only when pr.diff is the recorded bytes and the scope is full."""
-    work, card = pathlib.Path(work), pathlib.Path(card)
+def gate(work, root):
+    """Step 8: 0 only when pr.diff is the recorded bytes and the scope is whole; the
+    Scope line goes into verdict.json, and card.md is rendered again from it."""
+    work = pathlib.Path(work)
     try:
         meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
         kept = json.loads((work / RECORD).read_text(encoding="utf-8"))
@@ -292,22 +330,24 @@ def gate(card, work, root):
     except (OSError, ValueError, KeyError) as exc:
         print(f"SCOPE NOT SHOWN: fetch.sh left no {RECORD} ({exc})")
         return 1
-    line, full = scope_line(meta, work, root, info)
+    line, whole = scope_line(meta, work, root, info)
     if sha256(work / "pr.diff") != digest:
-        full = False
+        whole = False
         line = f"Scope: unverified -- PR #{meta.get('number')}: pr.diff changed"
-    if card.is_file():
-        stamp(card, line)
+    try:
+        verdict = _panel.read_json(work / _panel.VERDICT)
+    except _panel.PanelError as exc:
+        print(f"{line}\nSCOPE NOT WRITTEN: no verdict to write it into ({exc})")
+        return 1
+    _panel.write_verdict(work, dict(verdict, scope=line))
     print(line)
-    return 0 if full else 1
+    return 0 if whole else 1
 
 
 def main(argv):
-    """record <work> <root> | gate <card.md> <work> <root>."""
-    if len(argv) == 3 and argv[0] == "record":
-        return record(argv[1], argv[2])
-    if len(argv) == 4 and argv[0] == "gate":
-        return gate(argv[1], argv[2], argv[3])
+    """record <work> <root> | gate <work> <root>."""
+    if len(argv) == 3 and argv[0] in ("record", "gate"):
+        return (record if argv[0] == "record" else gate)(argv[1], argv[2])
     print(main.__doc__, file=sys.stderr)
     return 2
 

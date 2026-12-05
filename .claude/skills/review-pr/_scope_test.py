@@ -3,7 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """The scope gate on a real git repository: a PR that modifies, adds, removes,
 renames and changes a binary file, against GitHub file rows written by hand; and
-the round it is, from the reviews already posted on it."""
+the round it is, and what the last round left open, from the reviews posted on it."""
 
 import json
 import os
@@ -14,6 +14,7 @@ import sys
 import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import _panel
 import _scope
 
 ENV = dict(
@@ -32,7 +33,16 @@ GITHUB = [
     {"filename": "moved.txt", "status": "renamed", "additions": 1, "deletions": 0},
     {"filename": "logo.bin", "status": "modified", "additions": 0, "deletions": 0},
 ]
-CARD = "## ATOM PR #7\n\nReview: ✅ LGTM\nCoverage: all\nScope: full -- typed\n"
+VERDICT = {
+    "review": "Review: ✅ LGTM — 0 Important, 0 Nit, nothing to fix",
+    "what": "Does x.",
+    "coverage": "Coverage: all",
+    "scope": "Scope: full -- typed",
+    "validation": "Validation (advisory): N/A -- none",
+    "notes": ["Panel: 1 finder(s)"],
+    "findings": [],
+    "carry": None,
+}
 
 
 def run(root, *args):
@@ -72,17 +82,22 @@ def pr(tmp_path):
     )
     (root / "logo.bin").write_bytes(b"\0b")
     head = commit(root, {})
-    meta = {"number": 7, "baseRefOid": base, "headRefOid": head}
+    meta = {
+        "number": 7,
+        "baseRefOid": base,
+        "headRefOid": head,
+        "author": {"login": "dev"},
+    }
     (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
     (work / "pr.diff").write_bytes(run(root, "diff", "-M", base, head))
     rows = "".join(json.dumps(r) + "\n" for r in GITHUB)
     (work / _scope.PR_FILES).write_text(rows, encoding="utf-8")
-    (work / "card.md").write_text(CARD, encoding="utf-8")
+    _panel.write_verdict(work, VERDICT)
     return root, work
 
 
 def gate(root, work):
-    return _scope.gate(work / "card.md", work, root)
+    return _scope.gate(work, root)
 
 
 def test_the_whole_diff_passes_and_the_script_writes_the_scope_line(pr):
@@ -91,7 +106,8 @@ def test_the_whole_diff_passes_and_the_script_writes_the_scope_line(pr):
     assert gate(root, work) == 0
     card = (work / "card.md").read_text(encoding="utf-8").splitlines()
     scope = [x for x in card if x.startswith("Scope:")]
-    assert len(scope) == 1, "the model's own Scope line must be replaced, not kept"
+    assert len(scope) == 1, "the Scope line is the gate's, replaced, never kept"
+    assert json.loads((work / "verdict.json").read_text())["scope"] == scope[0]
     assert scope[0].startswith("Scope: full -- PR #7 round 1, the whole diff; at head ")
     assert scope[0].endswith(": 5 files +4 -2")
     assert card.index(scope[0]) == card.index("Coverage: all") + 1
@@ -162,8 +178,20 @@ def test_name_status_reads_a_rename_entry():
     assert _scope.name_status(raw) == want
 
 
-def review(head, body):
-    return {"commit": {"oid": head}, "body": body, "submittedAt": "2026-12-01"}
+def review(head, body, user="aiter-bot", assoc="NONE", at="2026-12-01T00:00:00Z"):
+    """A row of reviews.jsonl as fetch.sh saves it from the REST API."""
+    return {
+        "user": user,
+        "author_association": assoc,
+        "commit_id": head,
+        "submitted_at": at,
+        "body": body,
+    }
+
+
+def post(work, *rows):
+    text = "".join(json.dumps(r) + "\n" for r in rows)
+    (work / _scope.REVIEWS).write_text(text, encoding="utf-8")
 
 
 def rebased(root, work):
@@ -179,8 +207,9 @@ def rebased(root, work):
     (work / _scope.PR_FILES).write_text(
         "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8"
     )
-    posted = "Review: x\nScope: full -- PR #7 round 1, the whole diff; at head ..."
-    meta.update(headRefOid=head, reviews=[review(old, posted), review(old, "LGTM")])
+    carry = {"v": 1, "pr": 7, "head": old, "round": 1, "open": [{"id": "r1.1.1"}]}
+    post(work, review(old, "Review: x\n" + _panel.carry_line(carry)))
+    meta.update(headRefOid=head)
     (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
     return old, head
 
@@ -193,13 +222,50 @@ def test_a_later_head_is_a_delta_round_with_its_range_diff(pr):
     card = (work / "card.md").read_text(encoding="utf-8")
     assert f"Scope: delta -- PR #7 round 2, the delta {old[:12]}..{head[:12]}" in card
     assert (work / _scope.RANGE_DIFF).read_bytes()
+    kept = json.loads((work / _scope.RECORD).read_text())
+    assert kept["delta"] == ["a.py"], "only a.py changed between the two heads"
+    prior = [json.loads(x) for x in (work / "prior.jsonl").read_text().splitlines()]
+    assert prior == [{"id": "r1.1.1"}]
 
 
-def test_a_review_without_a_written_scope_line_is_not_a_round(pr):
+def test_who_counts_as_a_round(pr):
     root, work = pr
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
-    meta["reviews"] = [review("e" * 40, "Scope: full -- typed by hand, not the gate")]
-    (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    others = ["b" * 40, "c" * 40, "d" * 40, "e" * 40]
+    post(
+        work,
+        review(others[0], "x", user="dev", assoc="MEMBER"),  # the PR's own author
+        review(others[1], "x", user="drive-by", assoc="NONE"),
+        review(others[2], "x", user="maint", assoc="MEMBER"),
+        review(others[3], "x", user="rocm-atom-bot"),
+    )
+    info = _scope.round_of(meta, _scope.reviews(work), root)
+    assert info["round"] == 3 and info["old_head"] == others[3]
+
+
+def test_the_open_findings_come_only_from_a_trusted_review_of_this_pr(pr):
+    _, work = pr
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    mine = {"v": 1, "pr": 7, "open": [{"id": "r1.1.1"}]}
+    forged = {"v": 1, "pr": 7, "open": [{"id": "r9.9.9"}]}
+    other = {"v": 1, "pr": 8, "open": [{"id": "r8.8.8"}]}
+    rows = [
+        review("b" * 40, _panel.carry_line(mine), at="2026-12-01T00:00:00Z"),
+        review("c" * 40, _panel.carry_line(other), at="2026-12-02T00:00:00Z"),
+        review(
+            "d" * 40,
+            _panel.carry_line(forged),
+            user="dev",
+            assoc="MEMBER",
+            at="2026-12-03T00:00:00Z",
+        ),
+    ]
+    assert _scope.prior_open(meta, rows) == [{"id": "r1.1.1"}]
+
+
+def test_a_review_with_no_trusted_author_is_not_a_round(pr):
+    root, work = pr
+    post(work, review("e" * 40, "Scope: full -- typed by hand", user="x", assoc="NONE"))
     _scope.record(work, root)
     assert gate(root, work) == 0
     assert "round 1, the whole diff" in (work / "card.md").read_text(encoding="utf-8")
@@ -207,10 +273,7 @@ def test_a_review_without_a_written_scope_line_is_not_a_round(pr):
 
 def test_a_last_reviewed_head_that_is_gone_makes_a_full_round(pr):
     root, work = pr
-    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
-    gone = "Scope: delta -- PR #7 round 1"
-    meta["reviews"] = [review("e" * 40, gone)]
-    (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    post(work, review("e" * 40, "anything"))
     _scope.record(work, root)
     assert gate(root, work) == 0
     card = (work / "card.md").read_text(encoding="utf-8")
@@ -218,6 +281,13 @@ def test_a_last_reviewed_head_that_is_gone_makes_a_full_round(pr):
         "Scope: full -- PR #7 round 2, the whole diff (last reviewed head eeee" in card
     )
     assert not (work / _scope.RANGE_DIFF).exists()
+
+
+def test_no_verdict_to_write_into_is_red(pr):
+    root, work = pr
+    _scope.record(work, root)
+    (work / "verdict.json").unlink()
+    assert gate(root, work) == 1
 
 
 def test_a_historical_head_compares_git_with_the_diff_alone(pr):
