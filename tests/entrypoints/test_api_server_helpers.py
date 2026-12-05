@@ -1347,7 +1347,9 @@ def test_health_is_unavailable_once_the_weights_are_lost(monkeypatch):
     monkeypatch.setattr(
         api_server,
         "engine",
-        SimpleNamespace(core_mgr=SimpleNamespace(is_healthy=lambda: True)),
+        SimpleNamespace(
+            core_mgr=SimpleNamespace(is_healthy=lambda: True), graph_faults=list
+        ),
     )
     lost = []
     session = api_server.weight_session
