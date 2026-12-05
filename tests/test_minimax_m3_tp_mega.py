@@ -610,8 +610,10 @@ def test_the_load_probe_keeps_the_chain_only_where_aiter_takes_it(
 
 
 @pytest.mark.parametrize(
-    "why", ["built", "switched off", "unpaired", "old aiter", "other swiglu limit"]
-)
+    "why",
+    ["built", "switched off", "unpaired", "old aiter", "other swiglu limit",
+     "other top-k", "other expert count", "softmax scores"],
+)  # fmt: skip
 def test_the_chain_weights_come_from_aiter_only_where_a_step_would_use_them(
     m3, world, monkeypatch, why
 ):
@@ -634,6 +636,10 @@ def test_the_chain_weights_come_from_aiter_only_where_a_step_would_use_them(
     moe.gate = SimpleNamespace(weight=torch.ones(2, 4))
     # (the chain's kernels clamp SwiGLU at 7: an overridden limit keeps MegaMoE)
     moe.experts.swiglu_limit = 5.0 if why == "other swiglu limit" else 7.0
+    # (and its router is top-4 of 128 by sigmoid: an override keeps MegaMoE)
+    moe.experts.top_k = 2 if why == "other top-k" else 4
+    moe.experts.global_num_experts = 64 if why == "other expert count" else 128
+    moe.experts.scoring_func = "softmax" if why == "softmax scores" else "sigmoid"
     if why != "unpaired":
         moe.tp_small_layers = (nn.Identity(), nn.Identity())
     proj = lambda v: SimpleNamespace(

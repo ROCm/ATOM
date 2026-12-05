@@ -214,6 +214,8 @@ def _check_tp_mega_activation(config: PretrainedConfig) -> None:
 TP_SMALL_PROBE_ROWS = 8
 # The SwiGLU clamp that chain's kernels are built with (the checkpoint's).
 TP_SMALL_SWIGLU_LIMIT = 7.0
+# Its router's fixed shape: sigmoid scores, top-4 of 128 experts.
+TP_SMALL_TOP_K, TP_SMALL_EXPERTS = 4, 128
 
 
 def _tp_group_any(flag: bool) -> bool:
@@ -535,8 +537,12 @@ class MiniMaxM3MoE(nn.Module):
             or bias is None
             or aiter is None
             or self.tp_small_layers is None
-            # (an overridden clamp: only the MegaMoE kernel takes it)
+            # (an overridden clamp, top-k or expert count: only the MegaMoE
+            # kernel takes them)
             or self.experts.swiglu_limit != TP_SMALL_SWIGLU_LIMIT
+            or self.experts.top_k != TP_SMALL_TOP_K
+            or self.experts.global_num_experts != TP_SMALL_EXPERTS
+            or self.experts.scoring_func != "sigmoid"
         ):
             return None
         small = aiter.small_weights(
