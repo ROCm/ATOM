@@ -38,7 +38,30 @@ XC8 = 16 * XS8                 # (h8) LDS: the x rows' E8M0 codes [16][HID // 32
 LDS8 = XC8 + 16 * (HID // 32)
 HRB = (LDS8 + 255) // 256 * 256   # (hda8) the waves' weight rings past the x rows
 HSL = 2176                       # (hda8) a ring slot (BLK8 2112 rounded to 128)
-HNB = 8                          # (hda8) units in flight a wave (TW x 4 K steps)
+CTAS_H = 256                     # (hpart) the head's CTAs
+TW_H = 2                         # (hpart) the head's tiles a wave group (tail.py)
+
+
+def tpc_of(nt):
+    """(hpart) tiles a CTA owns: the least of 1, 2, 4, 8 covering nt tiles on CTAS_H CTAs (8 = TP4's 2020 tiles; fewer at a
+    wider TP, whose CTAs past nt / TPC would only re-read wrapped tiles). More than 8 a CTA is not a layout the waves cover."""
+    need = -(-nt // CTAS_H)
+    assert need <= 8, ("head: vocab shard wider than 8 tiles a CTA", nt)
+    for c in (1, 2, 4, 8):
+        if c >= need:
+            return c
+
+
+def nr_of(nsw):
+    """(hpart) ring depth in K steps: 4 (the TP4 head's) when it divides a wave's NSW K steps, else the next that does."""
+    for r in (4, 5, 2, 1):
+        if nsw % r == 0:
+            return r
+
+
+TPC_T = tpc_of(NT)                       # (hpart) the target head's tiles a CTA
+KP_T = 8 * TW_H // TPC_T                 # (hpart) its K parts a tile group (TP4: 2; TP8: 4)
+HNB = TW_H * nr_of(NS8 // KP_T)          # (hpart) units in flight a wave (TP4: 8, unchanged; TP8: 10)
 LDS8 = HRB + 8 * HNB * HSL       # (hda8) the head's LDS (launch smem >= this; the residual keep at 294912 untouched)
 X8OFF = 16 * HID * 2             # (x8pre) the MXFP8 x rows past 16 bf16 rows of the head input: [16][HID] FP8, then [16][HID // 32] E8M0
 
@@ -52,23 +75,28 @@ def _e8m0_of(amax):
 
 
 @ASTRewriter.transform
-def head_once_r8(x, wb, out, t, l, w, sm, b, D, TW, QR=16):
+def head_once_r8(x, wb, out, t, l, w, sm, b, D, TW, QR=16, TPC=8):
     """(h8) the MXFP8 head: x rows -> MXFP8 in LDS (every CTA, 16 rows), then per wave TW tiles x its K part (NS8 / TW
     K128 steps), A = the packed FP8 weights (D-deep ring, non-temporal), B = the x8 fragment from LDS (reused for the TW
     tiles), partials of the TW waves of a group reduced through LDS (as head_once_r)."""
-    NSW = NS8 // TW
+    assert TW == 1 or (TPC in (1, 2, 4, 8) and (8 * TW) % TPC == 0), TPC
+    assert TW != 1 or TPC == 8
+    KP = 8 * TW // TPC if TW != 1 else 1   # (hpart) K parts a tile group: the 8 waves are 8 / KP groups of KP waves; TPC = TW x 8 / KP tiles a CTA
+    NSW = NS8 // KP
+    NR = nr_of(NSW) if KP != TW else 4      # (hpart) ring depth in K steps (TP4 / KP == TW: 4, as before)
+    HNBL = TW * NR
     t = hx.opaque_v(t)
     l = hx.opaque_v(l)
     w = hx.opaque_v(w)
     b = hx.opaque_s(b)
-    kq = w % TW
-    grp = w // TW
-    tiles = [(b * 8 + grp * TW + i) % NT for i in range(TW)]
+    kq = w % KP
+    grp = w // KP
+    tiles = [(b * TPC + grp * TW + i) % NT for i in range(TW)]
     wt = [wb + i64(tiles[i]) * (NS8 * BLK8) + i64(kq * NSW) * BLK8 for i in range(TW)]
 
     # (hda8) the weight ring: unit (step s, tile i) in slot (s TW + i) % HNB; the first HNB // TW steps issued before x
-    assert HNB % TW == 0 and NSW >= HNB // TW
-    ring = sm + HRB + w * (HNB * HSL)
+    assert HNBL % TW == 0 and NSW >= HNBL // TW and HNBL <= HNB
+    ring = sm + HRB + w * (HNBL * HSL)
 
     def issA(slot, i, s):
         u = wt[i] + i64(s) * BLK8
@@ -88,15 +116,14 @@ def head_once_r8(x, wb, out, t, l, w, sm, b, D, TW, QR=16):
         g = isc.select(i64(16 * HID) + i64(kr * (HID // 32) + kc * 16), i64(jr * HID + jc * 16))
         ld = isc.select(XC8 + kr * (HID // 32) + kc * 16, jr * XS8 + jc * 16)
         hx.async_to_lds_b128(x + i64(X8OFF) + g, sm + ld)
-    for s_ in range_constexpr(HNB // TW):
+    for s_ in range_constexpr(HNBL // TW):
         for i in range_constexpr(TW):
             issA(ring + (s_ * TW + i) * HSL, i, s_)
-    rocdl.s_wait_asynccnt(HNB * 5)   # (x8pre) this lane's x8 copies landed (the ring's HNB units may still be in flight)
+    rocdl.s_wait_asynccnt(HNBL * 5)   # (x8pre) this lane's x8 copies landed (the ring's HNB units may still be in flight)
     hx.bar()   # (x8pre) every lane's copies: the CTA's MXFP8 x rows in LDS (xh_out quantized them; no per-CTA loop)
     acc = [fx.Vector.filled(8, 0.0, F32) for _ in range(TW)]
     xr = sm + (l % 16) * XS8 + (l // 16) * 16
     assert NSW % D == 0
-    NR = HNB // TW   # (hda8) ring depth in K steps
     nbad = I32(0)
     for s0 in range(0, NSW, NR):   # (runtime loop of NSW / NR, the ring's NR steps unrolled inside)
         for d in range_constexpr(NR):
@@ -105,7 +132,7 @@ def head_once_r8(x, wb, out, t, l, w, sm, b, D, TW, QR=16):
             bp = [hx.lload(xr + ks * 128 + c * 32, I32, 4) for c in range(4)]
             bv = fx.Vector.from_elements([bp[c][e] for c in range(4) for e in range(4)], I32)
             sb = hx.lload(sm + XC8 + (l % 16) * (HID // 32) + ks * 4, I32)
-            rocdl.s_wait_asynccnt((HNB - TW) * 5)   # (this step's TW units landed: the later HNB - TW still in flight)
+            rocdl.s_wait_asynccnt((HNBL - TW) * 5)   # (this step's TW units landed: the later HNBL - TW still in flight)
             a = []
             for i in range_constexpr(TW):
                 slot = ring + (d * TW + i) * HSL
@@ -126,15 +153,19 @@ def head_once_r8(x, wb, out, t, l, w, sm, b, D, TW, QR=16):
                 hx.gstore(out + (i64(l % 16) * VR + i64(tiles[0] * 16 + (l // 16) * 8 + e)) * 4, acc[0][e])
     else:
         hx.bar()
-        gbase = sm + grp * (TW * TW * 32 * 32)
+        gbase = sm + grp * (TW * KP * 32 * 32)
         for i in range_constexpr(TW):
-            hx.lstore(gbase + ((i * TW + kq) * 32 + l) * 32, acc[i])
+            hx.lstore(gbase + ((i * KP + kq) * 32 + l) * 32, acc[i])
         hx.bar()
-        tile = b * 8 + grp * TW + kq
-        if tile < NT:
-            sacc = hx.lload(gbase + ((kq * TW + 0) * 32 + l) * 32, F32, 8)
-            for q in range_constexpr(1, TW):
-                sacc = sacc + hx.lload(gbase + ((kq * TW + q) * 32 + l) * 32, F32, 8)
+        tile = b * TPC + grp * TW + kq
+        if fx.const_expr(KP > TW):   # (hpart) the group's first TW waves each finish one tile (sum of its KP K parts)
+            fin = (kq < TW) & (tile < NT)
+        else:
+            fin = tile < NT
+        if fin:
+            sacc = hx.lload(gbase + ((kq * KP + 0) * 32 + l) * 32, F32, 8)
+            for q in range_constexpr(1, KP):
+                sacc = sacc + hx.lload(gbase + ((kq * KP + q) * 32 + l) * 32, F32, 8)
             for e in range_constexpr(8):
                 hx.gstore(out + (i64(l % 16) * VR + i64(tile * 16 + (l // 16) * 8 + e)) * 4, sacc[e])
 

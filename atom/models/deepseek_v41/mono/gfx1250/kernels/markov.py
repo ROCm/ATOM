@@ -61,7 +61,7 @@ def gatomic_max64(addr, val):
 @ASTRewriter.transform
 def head_local(t):
     """The draft head -> Markov hand-over (tail.draft) without an all-CTA handoff: Markov CTA b reads only the base logits
-    head CTA b wrote (markov_once's tile b * 8 + w = the head's tiles 8b .. 8b + 7; its waves past the vocab read a clamped
+    head CTA b wrote (markov_once's tile b * TPC + w = the head's tiles TPC b .. TPC b + TPC - 1 (TPC 8: 8b .. 8b + 7); its waves past the vocab read a clamped
     tile they never use) -> a CTA-local release (every wave's s_wait_storecnt 0, barrier) / acquire (t0's acquire_se)."""
     hx.wait_storecnt0()
     hx.bar()
@@ -76,13 +76,19 @@ def roff(k, src, req):
 
 @ASTRewriter.transform
 def markov_once(base, anchors, w1, w2s, ids_out, emb_out, best, cnt, recv, rank, tag0, t, b, sm, sp=None, qlog=None, qids=None,
-                ids64=None):
+                ids64=None, TPC=8):
     t = hx.opaque_v(t)
     b = hx.opaque_s(b)
     w = t // 32
     l = t % 32
-    tile = fx.min(b * 8 + w, I32(NT - 1))
-    act = b * 8 + w < NT
+    # (dhm) TPC: the draft head's tiles a CTA (head.tpc_of; TP4: 8, as before): CTA b's waves 0 .. TPC - 1 take the head's tiles TPC b .. TPC b + TPC - 1
+    # (the ones it wrote), the others repeat the last (inactive)
+    if fx.const_expr(TPC == 8):
+        tile = fx.min(b * 8 + w, I32(NT - 1))
+        act = b * 8 + w < NT
+    else:
+        tile = fx.min(b * TPC + fx.min(w, I32(TPC - 1)), I32(NT - 1))
+        act = (w < TPC) & (b * TPC + w < NT)
     wrow = w2s + (i64(tile * 16 + l % 16) * RK + i64((l // 16) * 16)) * 2
     # zero LDS rows 8..15 of the B operand; x_{-1} = anchors
     hx.lstore(sm + (8 + t // 32) * ES + (t % 32) * 16, fx.Vector.filled(4, 0, I32))
