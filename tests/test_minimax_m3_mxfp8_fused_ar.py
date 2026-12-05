@@ -460,6 +460,10 @@ def test_tbo_keeps_both_norms_bf16(model, monkeypatch):
     monkeypatch.setattr(
         model, "fused_allreduce_gemma_rms_norm_mxfp8_supported", lambda linear: True
     )
+    # a tree with the TP MegaMoE layer pick: no MegaMoE layer here
+    monkeypatch.setattr(
+        model, "_tp_mega_layer", lambda config, layer_id: False, raising=False
+    )
     config = SimpleNamespace(
         hidden_size=8, rms_norm_eps=1e-6, dense_intermediate_size=8
     )
