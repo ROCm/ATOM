@@ -194,6 +194,8 @@ def _tp_mega_layer(config: PretrainedConfig, layer_id: int) -> bool:
 
 # The row count probed at load for MegaMoeTP's decode-size chain (`post_load`).
 TP_SMALL_PROBE_ROWS = 8
+# The SwiGLU clamp that chain's kernels are built with (the checkpoint's).
+TP_SMALL_SWIGLU_LIMIT = 7.0
 
 
 def _tp_group_any(flag: bool) -> bool:
@@ -512,6 +514,8 @@ class MiniMaxM3MoE(nn.Module):
             or bias is None
             or aiter is None
             or self.tp_small_layers is None
+            # (an overridden clamp: only the MegaMoE kernel takes it)
+            or self.experts.swiglu_limit != TP_SMALL_SWIGLU_LIMIT
         ):
             return None
         small = aiter.small_weights(
