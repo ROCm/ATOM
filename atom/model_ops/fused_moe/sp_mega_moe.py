@@ -21,6 +21,7 @@ import math
 import torch
 
 from atom.distributed.group_agreement import group_max
+from atom.utils import envs
 from atom.utils.tbo import ubatching
 
 logger = logging.getLogger("atom")
@@ -719,6 +720,22 @@ def _runs_sp_prefill(model):
     )
 
 
+def _warn_mega_quant_ignored(mode):
+    """SP and TP MegaMoE never read ``ATOM_MEGA_MOE_QUANT``: only the EP
+    MegaMoE method builds its instances from it. Warn rather than refuse, so a
+    deployment that already sets it keeps starting."""
+    quant = envs.ATOM_MEGA_MOE_QUANT
+    if quant != "auto":
+        where = "under Ulysses SP (-sp > 1)" if mode != "TP" else "by TP MegaMoE"
+        logger.warning(
+            "ATOM_MEGA_MOE_QUANT=%s is ignored %s: it chooses its own "
+            "activation format; the variable applies to the EP "
+            "--moe-backend mega path only.",
+            quant,
+            where,
+        )
+
+
 def initialize_sp_mega_moe(model, config):
     """After weight processing, before warmup/capture.
 
@@ -726,15 +743,16 @@ def initialize_sp_mega_moe(model, config):
     SP), or None when `--moe-backend` is not `mega` or neither mode applies. Raises on every rank when any layer or setting is outside what
     it serves.
     """
-    from aiter.dist.parallel_state import get_pcp_group, get_tp_group
-
     tp = tp_mega_moe_selected(config)
     if config.moe_backend != "mega" or not (tp or config.sequence_parallel_size > 1):
         return
     mode = "TP" if tp else "Ulysses SP"
+    _warn_mega_quant_ignored(mode)
     layers = _model_layers(model)
     if not layers:
         raise _refuse("the model has no MoE layers", mode)
+    from aiter.dist.parallel_state import get_pcp_group, get_tp_group
+
     group = get_tp_group() if tp else get_pcp_group()
     shared = tp_shared_experts(model) if tp else None
     plan = _plan(config, layers, shared)
