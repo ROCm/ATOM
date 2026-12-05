@@ -4206,6 +4206,19 @@ def quick_reduce_int4(config: Config) -> bool:
     )
 
 
+def fly_ar_pull_default(config: Config) -> bool:
+    """AITER's pull all-reduce + Gemma RMSNorm by default (``AITER_FLY_AR_PULL``):
+    MiniMax-M3 at TP 4 on gfx950, the one window AITER's fused policy has."""
+    if config.tensor_parallel_size != 4:
+        return False
+    if not _is_minimax_m3_config(config.hf_config):
+        return False
+    # The live GPU, not `get_gfx()`, which follows GPU_ARCHS (a build setting).
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return get_gfx_runtime() == "gfx950"
+
+
 _current_atom_config: Config | None = None
 
 
