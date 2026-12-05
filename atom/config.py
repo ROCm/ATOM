@@ -840,6 +840,76 @@ def flatten_dsa_config(hf_config) -> None:
     hf_config.dsa_layer_indices = tuple(sorted(i - 1 for i in dsa["dsa_layers"]))
 
 
+# The DSpark fields a speculators checkpoint keeps at its top level, carried
+# onto the flat config as they are.
+_SPECULATORS_DSPARK_FIELDS = (
+    "mask_token_id",
+    "markov_rank",
+    "markov_head_type",
+    "block_size",
+    "draft_vocab_size",
+    "target_hidden_size",
+    "sample_from_anchor",
+    "enable_confidence_head",
+    "confidence_head_with_markov",
+    "dtype",
+)
+
+
+def flatten_speculators_dspark_config(config_dict: dict) -> PretrainedConfig:
+    """A speculators DSpark draft config (``speculators_model_type: dspark``,
+    e.g. ``Inferact/Kimi-K3.1-Pro-DSpark``) as the flat config a standalone
+    draft reads.
+
+    The layer geometry sits under ``transformer_layer_config`` and the DSpark
+    fields at the top. ``aux_hidden_state_layer_ids`` count the embedding as
+    hidden state 0, so the target layer whose output is tapped is one less
+    (vLLM's ``update_dspark``). Not left to ``AutoConfig``: the checkpoint's
+    ``auto_map`` config class imports the ``speculators`` package.
+
+    Only the shape ATOM runs is accepted: every layer a causal sliding window
+    (``K3DSparkGQASWAModel``), drafting from the anchor, with the vanilla
+    Markov head. Causality is the checkpoint's: ``transformer_layer_config``'s
+    ``is_causal`` if set, else ``not sliding_window_non_causal``, as
+    speculators masks a sliding layer in training.
+    """
+    layer = dict(config_dict["transformer_layer_config"])
+    layer_types = layer.get("layer_types") or []
+    window = layer.get("sliding_window")
+    causal = layer.get("is_causal")
+    if causal is None:
+        causal = not config_dict.get("sliding_window_non_causal", False)
+    refusals = []
+    if len(layer_types) != layer.get("num_hidden_layers") or any(
+        t != "sliding_attention" for t in layer_types
+    ):
+        refusals.append(f"layer_types {layer_types} (needs every layer sliding)")
+    if not window or int(window) <= 0:
+        refusals.append(f"sliding_window {window!r}")
+    if not causal:
+        refusals.append("non-causal sliding layers")
+    if not config_dict.get("sample_from_anchor", False):
+        refusals.append("sample_from_anchor false (a bonus-token anchor)")
+    if config_dict.get("markov_head_type", "vanilla") != "vanilla":
+        refusals.append(f"markov_head_type {config_dict['markov_head_type']!r}")
+    if refusals:
+        raise ValueError(
+            "ATOM runs a speculators DSpark draft whose every layer is a causal "
+            "sliding window, drafting from the anchor with the vanilla Markov "
+            "head; this one has " + ", ".join(refusals)
+        )
+
+    flat = layer
+    for key in _SPECULATORS_DSPARK_FIELDS:
+        if config_dict.get(key) is not None:
+            flat[key] = config_dict[key]
+    flat["target_layer_ids"] = [
+        int(i) - 1 for i in config_dict["aux_hidden_state_layer_ids"]
+    ]
+    flat["architectures"] = ["K3DSparkGQASWAModel"]
+    return PretrainedConfig.from_dict(flat)
+
+
 def get_hf_config(model: str, trust_remote_code: bool = False) -> PretrainedConfig:
     """``model``'s config, its architecture the one ATOM's tables key
     (``ARCH_ALIASES``)."""
@@ -864,6 +934,8 @@ def _load_hf_config(model: str, trust_remote_code: bool) -> PretrainedConfig:
         from atom.models.deepseek_v41.config import normalize_hf_config
 
         return normalize_hf_config(config_dict)
+    if config_dict.get("speculators_model_type") == "dspark":
+        return flatten_speculators_dspark_config(config_dict)
 
     def _get_hf_token() -> str | None:
         token = os.getenv("HF_TOKEN")
@@ -1287,7 +1359,12 @@ def _resolve_sequential_drafter_max_spec(
 # listed; they ship inside the target checkpoint and are told by
 # `dspark_block_size`.
 _STANDALONE_DSPARK_ARCHS: frozenset[str] = frozenset(
-    {"K3DSparkModel", "DSparkMiniMaxDraftModel", "K3DSparkGQAModel"}
+    {
+        "K3DSparkModel",
+        "DSparkMiniMaxDraftModel",
+        "K3DSparkGQAModel",
+        "K3DSparkGQASWAModel",
+    }
 )
 # Where the standalone drafts name each field ATOM reads, in lookup order:
 # Kimi-K3's top-level names, then MiniMax-M3.1's `dspark_*` names and its DFlash

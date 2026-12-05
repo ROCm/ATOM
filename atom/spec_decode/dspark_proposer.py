@@ -1,5 +1,6 @@
 import logging
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -833,6 +834,10 @@ class DSparkProposer(Drafter):
             kw = {"pcp_num_tokens": min(n, num_rows)}
         if taps is None:
             return
+        if getattr(self.model, "window_ring", None) is not None:
+            with record_function(f"draft_kv_ring[bs={scheduled_bs} tok={num_rows}]"):
+                self._write_ring_context(taps, positions, num_rows)
+            return
         spec = self.model.kv_pool_spec
         ring_slots = self.runner.forward_vars.get("draft_ring_slots")
         if ring_slots is not None:
@@ -858,6 +863,43 @@ class DSparkProposer(Drafter):
                 slot_mapping = slot_mapping[:num_rows]
         with record_function(f"draft_kv[bs={scheduled_bs} tok={min(n, num_rows)}]"):
             self.model.write_context_kv(taps, positions, slot_mapping, **kw)
+
+    def _write_ring_context(self, taps, positions: torch.Tensor, num_rows: int) -> None:
+        """`compute_draft_kv` under the window ring (`dspark_window_ring`).
+
+        The target's builder staged the plan with the forward: midstep images'
+        rings are copied first, then only each request's last
+        ``R`` rows are projected and written into its live ring, plus each
+        midstep image's own window into the image's slot, and the written ring
+        slots are tagged with their positions.
+        """
+        runner = self.runner
+        builder = runner.attn_metadata_builder
+        plan = builder.take_dspark_ring_plan()
+        builder.copy_ring_slots_for_plan(plan)
+        ctx = runner.forward_vars["draft_ctx_slots"]
+        rows, extra = plan["rows"], plan["ckpt_toks"]
+        if rows is None and (extra is None or not len(extra)):
+            slots = ctx.gpu[:num_rows]
+        else:
+            idx = np.arange(num_rows, dtype=np.int64) if rows is None else rows
+            host_slots = ctx.np[idx]
+            if extra is not None and len(extra):
+                idx = np.concatenate([idx, extra])
+                host_slots = np.concatenate([host_slots, plan["ckpt_slots"]])
+            if not len(idx):
+                return
+            dev = positions.device
+            idx_d = torch.from_numpy(idx).pin_memory().to(dev, non_blocking=True)
+            slots = torch.from_numpy(host_slots).pin_memory().to(dev, non_blocking=True)
+            taps = [t.index_select(0, idx_d) for t in taps]
+            positions = positions.index_select(0, idx_d)
+        self.model.write_context_kv(taps, positions, slots)
+        store = runner.dspark_ring_tag_store
+        dump = store.shape[0] - 1
+        store.index_copy_(
+            0, torch.where(slots >= 0, slots, dump), positions.to(torch.int32)
+        )
 
     def _propose(
         self,
@@ -1143,6 +1185,26 @@ class DSparkProposer(Drafter):
 
         block_tables = self._block_tables(running_bs)
         slots = self._blk_slots[: running_bs * T].view(running_bs, T)  # stable
+        if getattr(self.model, "window_ring", None) is not None:
+            # The block reads and writes the requests' rings, not the table.
+            ctx_lens = self._blk_ctx_lens[:running_bs]
+            ctx_lens.copy_(anchor_positions + (1 + T))
+            self.model.prepare_ring_block(
+                self.runner.forward_vars["draft_ring_slots"].gpu[:running_bs],
+                anchor_positions,
+                block_positions,
+                slots,
+                scheduled_bs,
+                self.runner.dspark_ring_tag[0],
+                self.runner.dspark_ring_tag_store,
+            )
+            attn_metadata.slot_mapping = slots.view(-1)
+            attn_metadata.block_tables = block_tables
+            attn_metadata.cu_seqlens_q = self._blk_cu_seqlens_q[: running_bs + 1]
+            attn_metadata.context_lens = ctx_lens
+            attn_metadata.max_seqlen_q = T
+            attn_metadata.max_seqlen_k = max_seqlen_k
+            return
         # Each request's KV spans [0, anchor] (context) ++ the T block rows.
         ctx_lens = self._blk_ctx_lens[:running_bs]  # stable
         global_lens = anchor_positions + (1 + T)

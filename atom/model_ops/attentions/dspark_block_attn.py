@@ -37,6 +37,8 @@ import logging
 import torch
 from aiter.ops.triton.attention import unified_attention as ua
 
+from atom.spec_decode.dspark_window_ring import fill_ring_rows, window_table_cols
+
 logger = logging.getLogger("atom")
 
 
@@ -71,6 +73,17 @@ def gluon_takes_pool_dtype_q(
             use_qq_bias=False,
         )
     )
+
+
+def _check_pool(read, k_cache, v_cache) -> None:
+    built = (read.block_size, read.num_kv_heads, read.head_size)
+    for name, cache in (("K", k_cache), ("V", v_cache)):
+        if (tuple(cache.shape[1:]), cache.dtype) != (built, read.kv_dtype):
+            raise ValueError(
+                f"the DSpark block read was built for [entries, *{built}] in "
+                f"{read.kv_dtype}, but is bound to a {name} cache of "
+                f"{tuple(cache.shape)} in {cache.dtype}"
+            )
 
 
 def fold_block_queries(
@@ -151,14 +164,7 @@ class DSparkGQABlockAttention:
         """Refuse a pool other than the one this read was built for: the q cast
         was decided for its geometry and dtype, and the read takes both off the
         cache it is handed."""
-        built = (self.block_size, self.num_kv_heads, self.head_size)
-        for name, cache in (("K", k_cache), ("V", v_cache)):
-            if (tuple(cache.shape[1:]), cache.dtype) != (built, self.kv_dtype):
-                raise ValueError(
-                    f"the DSpark block read was built for [entries, *{built}] in "
-                    f"{self.kv_dtype}, but is bound to a {name} cache of "
-                    f"{tuple(cache.shape)} in {cache.dtype}"
-                )
+        _check_pool(self, k_cache, v_cache)
 
     def __call__(
         self,
@@ -202,3 +208,101 @@ class DSparkGQABlockAttention:
             v_descale=v_descale,
         )
         return unfold_block_output(of, q.new_empty(q.shape), hkv)
+
+
+class DSparkGQAWindowBlockAttention:
+    """aiter ``unified_attention`` on each block row as its own causal query
+    over a ``window``-key sliding window of the draft's window ring.
+
+    Built once per deployment like `DSparkGQABlockAttention`. `prepare_ring`,
+    run outside any recording, writes the rows' ring page tables and key
+    counts into buffers sized for ``max_bs`` requests of ``block_rows`` rows,
+    which every call only slices, so a replay reads that step's rows. A row's
+    table spans at most ``window_table_cols`` pages, so the key bound handed
+    to aiter is that span whatever the context length. q is never cast: the
+    draft attends in bf16 over a bf16 or fp8 ring.
+    """
+
+    def __init__(
+        self,
+        device,
+        max_bs: int,
+        num_kv_heads: int,
+        block_rows: int,
+        head_size: int,
+        page_tokens: int,
+        kv_dtype: torch.dtype,
+        softmax_scale: float,
+        window: int,
+    ):
+        self._ua = ua.unified_attention
+        self.window = window
+        self.num_kv_heads = num_kv_heads
+        self.head_size = head_size
+        self.block_size = page_tokens
+        self.kv_dtype = kv_dtype
+        self.softmax_scale = softmax_scale
+        cols = window_table_cols(window, page_tokens)
+        self.max_seqlen_k = cols * page_tokens
+        rows = max_bs * block_rows
+        self._cu_seqlens_q = torch.arange(rows + 1, dtype=torch.int32, device=device)
+        # Page 0 and one key until the first `prepare_ring`: a read before it
+        # stays inside the ring.
+        self._row_tables = torch.zeros(rows, cols, dtype=torch.int32, device=device)
+        self._row_lens = torch.ones(rows, dtype=torch.int32, device=device)
+
+    def check_cache(self, k_cache, v_cache) -> None:
+        """Refuse a ring other than the one this read was built for."""
+        _check_pool(self, k_cache, v_cache)
+
+    def prepare_ring(
+        self,
+        row_slots,  # [bs] each request's state slot, -1 for none
+        block_positions,  # [bs, T]
+        avail,  # [bs] first position each ring holds up to the anchor
+        scheduled_bs: int,
+        pages: int,  # ring pages per slot
+    ) -> None:
+        fill_ring_rows(
+            row_slots,
+            block_positions,
+            avail,
+            scheduled_bs,
+            self.window,
+            self.block_size,
+            pages,
+            self._row_tables,
+            self._row_lens,
+        )
+
+    def __call__(
+        self,
+        q,  # [bs * T, HQ, D] bf16, request-major
+        k_cache,  # [pages, E, HKV, D] the ring's K plane
+        v_cache,  # [pages, E, HKV, D] the ring's V plane
+        k_descale,  # [1] fp32, the ring's per-tensor scale
+        v_descale,  # [1] fp32
+    ) -> torch.Tensor:
+        """Returns the block's attention output, ``[bs * T, HQ, D]`` in q's dtype."""
+        rows = q.shape[0]
+        q = q.contiguous()
+        out = q.new_empty(q.shape)
+        self._ua(
+            q=q,
+            k=k_cache,
+            v=v_cache,
+            out=out,
+            cu_seqlens_q=self._cu_seqlens_q[: rows + 1],
+            max_seqlen_q=1,
+            seqused_k=self._row_lens[:rows],
+            max_seqlen_k=self.max_seqlen_k,
+            softmax_scale=self.softmax_scale,
+            causal=True,
+            window_size=(self.window - 1, 0),
+            block_table=self._row_tables[:rows],
+            softcap=0,
+            q_descale=None,
+            k_descale=k_descale,
+            v_descale=v_descale,
+        )
+        return out
