@@ -55,7 +55,7 @@ logger = logging.getLogger("atom")
 
 def _make_block_stored(
     hashes: list[int],
-    tokens: list[int],
+    tokens: list[int] | array.array,
     parent: int | None,
     block_size: int,
     medium: str = MEDIUM_GPU,
@@ -79,13 +79,8 @@ def _make_block_stored(
     matched by tokens. It borrows the shape of vLLM's `(mm_identifier, offset)`
     pair, but not its meaning (vLLM's offset is the media's position).
     """
-    # A list, not the `array("i")` the publish paths carry: the event is
-    # msgpack-encoded and msgspec has no encoding for an array. The publisher
-    # counts encode failures rather than raising, so an array here takes the
-    # event stream down without stopping anything.
-    assert isinstance(
-        tokens, list
-    ), f"BlockStored.token_ids must be a list, got {type(tokens).__name__}"
+    # `tokens` is a list or an `array("i")`: the publisher's encoder
+    # (`kv_events.event_encoder`) writes either as the same msgpack array.
     extra_keys = None
     if cache_seed != -1:
         extra_keys = [((format(cache_seed & (2**64 - 1), "016x"), 0),)] * len(hashes)
@@ -399,7 +394,7 @@ class BlockManager:
         from atom.model_engine.state_offload import (
             state_tier_capability,
             state_tier_chunk_tokens,
-            state_tier_cpu_entries,
+            state_tier_index_cap,
             state_tier_verified_for_s,
         )
 
@@ -579,11 +574,7 @@ class BlockManager:
                 # Not `slot_bytes`: under MTP a slot holds more than an image
                 # (DSpark3: 42.45 vs 29.51 MiB), and dividing by it would cap
                 # this index a third below the codec, hiding images it holds.
-                max_cpu_entries=(
-                    state_tier_cpu_entries(checkpoint_spec, config)
-                    if checkpoint_spec is not None
-                    else None
-                ),
+                max_cpu_entries=state_tier_index_cap(checkpoint_spec, config),
                 verified_for_s=state_tier_verified_for_s(config),
             )
             # Attached rather than passed at construction: the coordinator is
@@ -695,7 +686,17 @@ class BlockManager:
         self.total_evicted_blocks += 1
         self._note_index_change(h)
         if self._event_log is not None:
-            self._event_log.append(_make_block_removed([h]))
+            # Evictions in a row report as one event: a load evicts a block for
+            # each it brings in, a thousand at a time.
+            last = self._event_log[-1] if self._event_log else None
+            if (
+                type(last) is BlockRemoved
+                and last.medium == MEDIUM_GPU
+                and last.group_idx is None
+            ):
+                last.block_hashes.append(h)
+            else:
+                self._event_log.append(_make_block_removed([h]))
         self._state_checkpoint_cache.unindex(h)
 
     def _fresh_block(self) -> int:
@@ -1835,11 +1836,34 @@ class BlockManager:
             return False
         if lowered and self._gated_hit(seq, lowered, chain) != lowered:
             return False
-        # `probe.num_new_blocks` already counts a cached-free block of the hit
-        # as one to allocate: claiming it or taking a fresh one costs the same
-        # unit. Only a dropped block some request still holds is a new unit.
+        return self._lower_probe_hit(probe, lowered)
+
+    def lower_hit_to_receive(self, probe: AdmissionProbe, keep_blocks: int) -> bool:
+        """Lower `probe`'s hit to the `keep_blocks` a P/D receive keeps.
+
+        The receive writes every block past them, so `allocate` must give it
+        private ones there, not claim the hit's. Lowers `probe` in place and
+        returns True, or returns False, leaving it alone, when the lowered
+        demand does not fit beside the decode reserve (`_lower_probe_hit`).
+        True with nothing to lower otherwise.
+        """
+        if keep_blocks >= probe.num_cached_blocks or probe.num_new_blocks is None:
+            return True
+        return self._lower_probe_hit(probe, keep_blocks)
+
+    def _lower_probe_hit(self, probe: AdmissionProbe, lowered: int) -> bool:
+        """Lower `probe`'s hit to its first `lowered` blocks if the pool can
+        back the blocks past them beside the decode reserve.
+
+        `probe.num_new_blocks` already counts a cached-free block of the hit
+        as one to allocate: claiming it or taking a fresh one costs the same
+        unit. Only a dropped block some request still holds is a new unit.
+        Lowers `probe` in place and returns True, or returns False, leaving it
+        alone.
+        """
+        chain = probe.block_hashes
         in_use = 0
-        for i in range(lowered, hit_blocks):
+        for i in range(lowered, probe.num_cached_blocks):
             block_id = self.kv.lookup(chain[i])
             if block_id != -1 and self.kv.is_used(block_id):
                 in_use += 1
@@ -2675,7 +2699,6 @@ class BlockManager:
         record = self._event_log is not None
         store_run_parent: int | None = h if h != -1 else None
         store_run_hashes: list[int] = []
-        store_run_tokens: list[int] = []
         # Prompt blocks the seq's chain covers (`_prompt_hashes`) are named
         # from it; only the rest are hashed here.
         known = self._prompt_hash_chains.get(seq)
@@ -2688,12 +2711,14 @@ class BlockManager:
             self.kv.publish(seq.block_table[i], h, token_ids)
             if record:
                 store_run_hashes.append(h)
-                store_run_tokens.extend(token_ids)
         if record and store_run_hashes:
             self._event_log.append(
                 _make_block_stored(
                     store_run_hashes,
-                    store_run_tokens,
+                    # The run's blocks are consecutive in the seq: one slice
+                    # of its token array, which `event_encoder` writes (packed
+                    # from `_PACK_MIN_TOKENS` tokens on).
+                    seq.token_ids[start * hbs : end * hbs],
                     store_run_parent,
                     hbs,
                     token_offset=start * hbs,
@@ -3651,6 +3676,13 @@ class BlockManager:
             return 0
 
         indexed_tokens = 0
+        log = self._event_log
+        # The BlockStored the blocks indexed in a row join, as `hash_blocks`
+        # reports a forward's as one run: a load indexes a thousand blocks at
+        # a time, and an event for each, its tokens boxed into a list, more
+        # than doubled what the load costs the scheduler thread. A block
+        # already indexed reports nothing, and the next one starts a run.
+        run: BlockStored | None = None
         for i in range(start_block, end_block):
             token_ids = self._hash_block_tokens(seq, i)
             block_id = seq.block_table[i]
@@ -3686,22 +3718,27 @@ class BlockManager:
                 # is safe because `_unindex` only drops an entry that still
                 # points at the block being reused.
                 block.update(block_hash, token_ids)
+                run = None
             else:
                 self.kv.publish(block_id, block_hash, token_ids)
-                if self._event_log is not None:
-                    self._event_log.append(
-                        _make_block_stored(
+                if log is not None:
+                    if run is not None and log[-1] is run:
+                        run.block_hashes.append(block_hash)
+                        run.token_ids.extend(token_ids)
+                        if run.extra_keys is not None:
+                            run.extra_keys.append(run.extra_keys[0])
+                    else:
+                        run = _make_block_stored(
                             [block_hash],
-                            # The only BlockStored site fed straight from
-                            # `_hash_block_tokens`; the other two accumulate
-                            # into a list already. See `_make_block_stored`.
-                            list(token_ids),
+                            # A copy: the block keeps `token_ids` itself, and
+                            # the run grows its array in place.
+                            token_ids[:],
                             parent_hash if parent_hash != -1 else None,
                             hbs,
                             token_offset=i * hbs,
                             cache_seed=seq.cache_seed,
                         )
-                    )
+                        log.append(run)
 
             indexed_tokens += hbs
             parent_hash = block_hash
@@ -4064,7 +4101,7 @@ class BlockManager:
     def record_remote_store(
         self,
         block_hashes: list[int],
-        token_ids: list[int],
+        token_ids: list[int] | array.array,
         parent_block_hash: int | None = None,
         token_offset: int | None = None,
         cache_seed: int = -1,
