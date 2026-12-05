@@ -446,6 +446,14 @@ def get_open_zmq_ipc_path() -> str:
     return f"ipc://{base_rpc_path}/{uuid4()}"
 
 
+def get_engine_inbound_addr(remote_host: str | None) -> str:
+    """A fresh address the engine binds for its workers to send to: IPC when
+    they all run on its node, TCP on `remote_host` when some run on another."""
+    if remote_host is None:
+        return get_open_zmq_ipc_path()
+    return get_tcp_uri(remote_host, get_open_port())
+
+
 def get_engine_client_zmq_addr(local_only: bool, host: str, port: int = 0) -> str:
     """Assign a new ZMQ socket address.
 

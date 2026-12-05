@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """
 KV Connector Factory — registry-based instantiation.
@@ -578,6 +579,28 @@ class KVConnectorFactory:
             return cls._class_for(cls._classes_for[name][0], config)
         return getattr(mod, entry["worker_class"])
 
+    @classmethod
+    def _scheduler_class(cls, name: str, config: Any) -> type:
+        """The scheduler connector class backend *name* builds for *config*."""
+        if name in cls._classes_for:
+            return cls._class_for(cls._classes_for[name][1], config)
+        entry = cls._registry[name]
+        return getattr(
+            importlib.import_module(entry["scheduler_module"]), entry["scheduler_class"]
+        )
+
+    @classmethod
+    def loads_early(cls, config: Any) -> bool:
+        """Whether the configured offload tier loads ahead of `schedule()`: its
+        scheduler class's `supports_early_load`, read from the registry and
+        `config` alone (nothing is built), so the engine and its workers decide
+        it alike before either builds a connector."""
+        return any(
+            cls.is_offload_backend(name)
+            and cls._scheduler_class(name, sub).supports_early_load
+            for name, sub in cls.leaf_connectors(config) or ()
+        )
+
     @staticmethod
     def _class_for(target: str, config: Any) -> type:
         module, attr = target.split(":", 1)
@@ -605,15 +628,10 @@ class KVConnectorFactory:
             kv_cfg.get("kv_connector", _DEFAULT_BACKEND), path="kv_transfer_config"
         )
 
-        entry = cls._registry[backend_name]
-
         if role == "worker":
             klass = cls._worker_class(backend_name, config)
-        elif role == "scheduler" and backend_name in cls._classes_for:
-            klass = cls._class_for(cls._classes_for[backend_name][1], config)
         elif role == "scheduler":
-            mod = importlib.import_module(entry["scheduler_module"])
-            klass = getattr(mod, entry["scheduler_class"])
+            klass = cls._scheduler_class(backend_name, config)
         else:
             raise ValueError(f"Unknown role {role!r}, expected 'worker' or 'scheduler'")
 
