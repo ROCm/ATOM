@@ -486,6 +486,8 @@ def _config(role="offload", *, pp=1, tp=1, layers=4, extra=None, **fields):
             model="test-model",
             kv_cache_dtype="fp8",
             speculative_config=None,
+            # As `Config` holds it where no engine served a doorbell.
+            kv_progress_doorbell_addr=None,
         )
     )
     for name, value in fields.items():
@@ -772,8 +774,8 @@ def test_engine_compatibility_refuses_what_phase_one_does_not_move():
     cfg = parse_mooncake_store_config(_extra())
     check_engine_compatibility(cfg, _config())
     state_owning = _config()
-    state_owning.hf_config.model_type = "kimi_linear"
-    with pytest.raises(ValueError, match="M3 PAGE layout, and V4.1's replay PAGEs"):
+    state_owning.hf_config.model_type = "qwen3_next"
+    with pytest.raises(ValueError, match="this model resolves to 'qwen'"):
         check_engine_compatibility(cfg, state_owning)
     with pytest.raises(ValueError, match="decode context parallelism"):
         check_engine_compatibility(cfg, _config(decode_context_parallel_size=4))
@@ -2252,7 +2254,13 @@ def test_save_requests_carry_digests_not_tokens(cluster, make_worker):
     clock = scheduler_mod.monotonic_clock_id()
     assert clock is not None and first.dispatch_clock == clock
     worker, _ = make_worker()
-    assert worker._dispatch_time(first, time.monotonic()) == first.dispatched_at
+    received_at = time.monotonic()
+    assert (
+        worker._dispatch_time(
+            first.dispatched_at, first.dispatch_clock, received_at, "first"
+        )
+        == first.dispatched_at
+    )
     scheduler.save_finished(first.save_operation)
     seq.num_cached_tokens = 30
     [second] = scheduler.build_connector_meta().requests
@@ -5374,6 +5382,33 @@ def test_store_codec_version_changes_only_its_own_namespace(monkeypatch, layout)
     monkeypatch.setattr(*other, "other-codec-next-version")
     assert keys.store_namespace(config, CHUNK) == namespace
     monkeypatch.setattr(*own, "own-codec-next-version")
+    assert keys.store_namespace(config, CHUNK) != namespace
+
+
+@pytest.mark.parametrize("ring", [False, True], ids=["pages", "ring"])
+def test_m3_keeps_a_draft_window_in_its_own_store_namespace(monkeypatch, ring):
+    """Kept as state, the draft's window drops its PAGE regions from the bytes,
+    so a ring and a paged server never read each other's objects."""
+    from types import SimpleNamespace
+
+    from atom.kv_transfer.offload.hybrid.m3 import codec as m3_codec
+
+    config = _config()
+    config.hf_config.model_type = "minimax_m3_vl"
+    draft = SimpleNamespace(
+        architectures=["DSparkMiniMaxDraftModel"], sliding_window=4096
+    )
+    config.speculative_config = SimpleNamespace(
+        draft_model_hf_config=draft, num_speculative_tokens=7
+    )
+    config.kv_cache_block_size = 128
+    config.dspark = SimpleNamespace(draft_window_state=ring)
+    monkeypatch.setattr(offcfg, "build_page_namespace", lambda *args: "same-page")
+    namespace = keys.store_namespace(config, CHUNK)
+    assert mooncake_codec_id(config) == (
+        m3_codec.M3_STATE_CODEC_ID if ring else m3_codec.M3_CODEC_ID
+    )
+    config.dspark.draft_window_state = not ring
     assert keys.store_namespace(config, CHUNK) != namespace
 
 

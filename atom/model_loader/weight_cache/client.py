@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""A server's side (ATOM_PRELOAD): take the weights from the daemon on its
-GPUs, starting or restarting the daemon as needed."""
+# Copyright (c) 2026 ATOM Project Contributors
+"""A server rank's side under ATOM_PRELOAD: its model and drafter with their
+weights mapped from the daemon the launch's main process found or started
+(session). With none to use, the runner reads the checkpoint."""
 
 from __future__ import annotations
 
@@ -9,7 +11,6 @@ import contextlib
 import gc
 import os
 import re
-import signal
 import socket
 import sys
 import threading
@@ -19,7 +20,7 @@ from typing import Any, NamedTuple
 import torch
 from torch import nn
 
-from atom.distributed.group_agreement import group_agree, group_max, group_min
+from atom.distributed.group_agreement import group_agree
 from atom.model_loader.weight_cache.export import (
     _leftover_meta,
     _run_prepare_finalize,
@@ -34,34 +35,77 @@ from atom.model_loader.weight_cache.key import (
     structure,
 )
 from atom.model_loader.weight_cache.preload import (
+    _detail,
+    _fail,
     _hold_unused,
     _pid_running,
-    _spawn_daemon,
-    _started_by_launch,
-    launch_recorded,
+    await_freed,
+    session_holds,
     stop_daemon,
-    uncacheable,
-    unsupported,
 )
 from atom.model_loader.weight_cache.transport import (
+    PROTOCOL,
+    _answered,
+    _connect,
     _recv,
     _send,
     daemon_alive,
     daemon_state,
-    socket_path,
+    gpu_identity,
+    gpu_path,
 )
 from atom.model_loader.weight_cache.values import _TAG, _Miss, logger
 from atom.model_loader.weight_utils import params_on_meta
 from atom.utils import worker_process_name
 
-# What a rank finds (the launch acts on the most severe): no daemon, one it
-# can use, one it cannot.
-_NONE, _USABLE, _UNUSABLE = range(3)
 # [the drafter part] of the payload this process took its model from, for
 # load_drafter_from_cache, which runs after the model's.
 _draft: list | None = None
 # What that daemon's process holds on the GPU beside the weights it maps here.
 _load_extra = 0
+# The connection this process's model came over, open while it lives.
+_daemon: socket.socket | None = None
+
+
+class _Experts:
+    """For what moves the experts of a daemon's model in place (EPLB, whose
+    move listener `moving` and `moved` are): tells the daemon, which neither
+    waits nor answers, so that it knows what a launch that has gone left
+    whole and where."""
+
+    def __init__(self, sock: socket.socket, model: nn.Module, placement: dict):
+        self._sock = sock
+        self._places = {id(m): name for name, m in model.named_modules()}
+        # Where the launch before left the experts: {layer id: physical ->
+        # logical}. A layer not in it is as a load leaves it.
+        self.placement = {int(layer): row for layer, row in placement.items()}
+
+    def _tell(self, what: str, layers: dict, **more) -> None:
+        at = {i: self._places[id(m)] for i, m in layers.items()}
+        with contextlib.suppress(OSError):  # the daemon has gone: nobody to tell
+            _send(self._sock, {what: at, **more})
+
+    def moving(self, layers: dict) -> None:
+        """Before experts of these layers ({layer id: its module}) move."""
+        self._tell("moving", layers)
+
+    def moved(self, layers: dict, rows: dict, initial: bool = False) -> None:
+        """Once they are where ``rows`` says ({layer id: physical ->
+        logical}); ``initial``: where a load leaves them, replicas filled."""
+        torch.cuda.synchronize()  # written, before the daemon hears so
+        self._tell("moved", layers, rows=rows, initial=initial)
+
+
+def _follow_experts(sock: socket.socket, model: nn.Module, placement: dict) -> None:
+    """Have EPLB, if it runs, tell the daemon where it moves the experts of
+    ``model`` (as loaded: the daemon knows them by their place in it), and
+    start from where the launch before left them (``placement``)."""
+    # Not at import: this module also loads without aiter.
+    from atom.model_ops.eplb import add_eplb_move_listener, set_eplb_start_placement
+
+    experts = _Experts(sock, model, placement)
+    add_eplb_move_listener(experts.moving, experts.moved)
+    set_eplb_start_placement(experts.placement)
 
 
 def daemon_load_extra() -> int:
@@ -71,11 +115,11 @@ def daemon_load_extra() -> int:
     return _load_extra
 
 
-class _Rank(NamedTuple):
+class _Runner(NamedTuple):
     """One runner of the launch."""
 
     label: str
-    path: str  # its GPU's daemon socket
+    path: str  # its GPU's name (gpu_path)
     device: torch.device
     group: Any  # every runner of the launch: they decide together
 
@@ -94,12 +138,13 @@ def construct_drafter(config, device, runner):
     return model_setup.construct_drafter(config, device, runner)
 
 
-def _rank(config, device, rank: int) -> _Rank:
+def _runner(config, device, rank: int) -> _Runner:
     # init_model_env made the groups before anything loads.
     from aiter.dist.parallel_state import get_world_group
 
     group = get_world_group().cpu_group
-    return _Rank(worker_process_name(config, rank), socket_path(device), device, group)
+    path = gpu_path(gpu_identity(device))
+    return _Runner(worker_process_name(config, rank), path, device, group)
 
 
 class _Unfit(Exception):
@@ -115,15 +160,6 @@ def _agree(reasons: list[str], group) -> None:
     """Every rank goes on, or none does (raises _Unfit)."""
     if not group_agree(not reasons, group):
         raise _Unfit(reasons)
-
-
-def _detail(reasons: list[str]) -> str:
-    return "\n  ".join(reasons[:25]) or "another rank cannot (see its log)"
-
-
-def _is_running(started: dict) -> bool:
-    """The daemon this launch started (its main process) is still there."""
-    return _pid_running(started["pid"], started.get("created"))
 
 
 class _MetaBuild:
@@ -168,28 +204,24 @@ def _load_bar(log: str | None) -> str:
     return bars[-1].decode(errors="replace") if bars else ""
 
 
-def _wait_together(me: _Rank, started: dict | None) -> bool:
-    """Wait until every GPU's daemon serves or will not: all ranks together,
-    so none sits in a collective while another waits out a load. A daemon
-    that hangs is the user's to stop. Rank 0 shows the daemon's progress bar
-    as a disk load shows its own. Returns whether a daemon held this GPU
-    meanwhile."""
+def _wait_serving(me: _Runner, session: dict) -> bool:
+    """Wait until the session's daemon holds the weights of every GPU of the
+    launch, or will not (its main process is gone): each rank by itself, on
+    what every rank sees, so they go on together. A daemon that hangs is the
+    user's to stop. Rank 0 shows the daemon's progress bar as a disk load
+    shows its own. Returns whether a daemon held this GPU meanwhile."""
     t0 = last = time.monotonic()
     held, drawn = False, ""
     shows = not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     while True:
-        alive = daemon_alive(me.path)
-        held = held or alive
-        waiting = (alive and not os.path.exists(me.path)) or (
-            # The daemon this launch started has not taken the GPU yet.
-            started is not None
-            and not held
-            and _is_running(started)
+        held = held or daemon_alive(me.path)
+        serving = all(
+            daemon_alive(p) and (daemon_state(p) or {}).get("state") == "serving"
+            for p in session["paths"]
         )
-        if not group_max(int(waiting), me.group):
+        if serving or not _pid_running(session["pid"], session.get("created")):
             return held
-        log = (started or daemon_state(me.path) or {}).get("log") if shows else None
-        bar = _load_bar(log)
+        bar = _load_bar(session.get("log")) if shows else ""
         if bar != drawn:
             done = " 100%|" in bar
             sys.stderr.write(f"\r{_TAG} daemon: {bar}" + "\n" * done)
@@ -204,19 +236,33 @@ def _wait_together(me: _Rank, started: dict | None) -> bool:
         time.sleep(0.5)
 
 
-def _fetch(me: _Rank) -> tuple[socket.socket, dict]:
-    """Get the daemon's payload; the connection stays open (raises _Miss)."""
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+def _fetch(me: _Runner, launch: str) -> tuple[socket.socket, dict]:
+    """Get this GPU's payload from the daemon, as a rank of ``launch``; the
+    connection stays open (raises _Miss)."""
+    request = {
+        "cmd": "get",
+        "v": PROTOCOL,
+        "gpu": os.path.basename(me.path),
+        "launch": launch,
+        "who": f"pid {os.getpid()} {me.label}",
+    }
+
+    def ask():
+        sock = _connect(me.path)
+        try:
+            _send(sock, request)
+            sock.settimeout(600)  # the daemon checksums its storages first
+            payload = _recv(sock)
+            sock.settimeout(None)
+        except BaseException:
+            sock.close()
+            raise
+        return sock, payload
+
     try:
-        sock.settimeout(30)
-        sock.connect(me.path)
-        _send(sock, {"cmd": "get", "who": f"pid {os.getpid()} {me.label}"})
-        sock.settimeout(600)  # the daemon checksums its storages first
-        payload = _recv(sock)
-        sock.settimeout(None)
+        sock, payload = _answered(ask)
     except Exception as e:  # noqa: BLE001
-        sock.close()
-        raise _Miss(f"daemon at {me.path} unreachable: {e}") from None
+        raise _Miss(f"the daemon holding {me.path} is unreachable: {e}") from None
     if "error" in payload:
         sock.close()
         raise _Miss(payload["error"])
@@ -234,35 +280,31 @@ def _check_payload(payload: dict, key: dict) -> list[str]:
     return []
 
 
-def _probe(me: _Rank, started: dict | None, held: bool, key: dict):
-    """This rank's daemon, once _wait_together returned (``held``: one held
-    the GPU meanwhile): (connection, payload, why it cannot be used, status)."""
-    sock, payload, status = None, None, _USABLE
+def _probe(me: _Runner, session: dict, key: dict):
+    """This rank's weights from the session's daemon, once _wait_serving
+    returned: (connection, payload, why they cannot be used)."""
+    sock, payload = None, None
     try:
         if not daemon_alive(me.path):
-            if held:
-                # Its memory may still be in use: not a GPU without a daemon.
-                raise _Miss(
-                    "the daemon on this GPU exited before serving; see its log in "
-                    + os.path.dirname(me.path)
-                )
-            if started is None:
-                return None, None, [], _NONE
             raise _Miss(
-                f"the weight cache daemon (pid {started['pid']}) did not take this GPU; "
-                f"see {started['log']}"
+                f"the weight cache daemon (pid {session['pid']}) does not hold this "
+                f"GPU: it exited before serving, see {session.get('log') or 'its log'}"
             )
-        sock, payload = _fetch(me)
+        if not session_holds(session, me.path):
+            raise _Miss(
+                "another daemon holds this GPU than the one the launch found "
+                f"(pid {session['pid']})"
+            )
+        sock, payload = _fetch(me, session["launch"])
         reasons = _check_payload(payload, key)
     except _Miss as e:
         reasons = [str(e)]
     except Exception as e:  # noqa: BLE001 - every rank must reach the agreement
         reasons = [f"weight cache error: {e!r}"]
     if reasons:
-        status = max(status, _UNUSABLE)
         _close(sock)
         sock = None
-    return sock, payload, reasons, status
+    return sock, payload, reasons
 
 
 def _close(sock) -> None:
@@ -270,124 +312,43 @@ def _close(sock) -> None:
         sock.close()
 
 
-def _fail(label: str, reasons: list[str], pid=None) -> RuntimeError:
-    return RuntimeError(
-        f"{_TAG} {label}: ATOM_PRELOAD cannot use or replace the weight cache daemon"
-        f"{f' (pid {pid})' if pid else ''}: {_detail(reasons)}\nFix the cause above, or launch "
-        "without ATOM_PRELOAD once the daemon is gone (python -m "
-        "atom.model_loader.weight_cache stop; --force stops one that servers use)."
-    )
-
-
 def _stop_and_reclaim(path: str, device: torch.device, held: bool) -> None:
-    """Stop this GPU's daemon, then wait until its memory is free: the driver
-    releases an exited process's device memory asynchronously, so a load
-    that starts at once can still find the GPU full. ``held``: a daemon
-    held this GPU while this launch waited (it may have exited since)."""
+    """Stop this GPU's daemon, then wait until its memory is free
+    (`await_freed`). ``held``: a daemon held this GPU while this launch
+    waited (it may have exited since)."""
     size = (daemon_state(path) or {}).get("bytes") or 0 if daemon_alive(path) else 0
     on_gpu = device.type == "cuda"
-    free0 = torch.cuda.mem_get_info(device)[0] if on_gpu else 0
+
+    def used() -> int:
+        free, total = torch.cuda.mem_get_info(device)
+        return total - free
+
+    used0 = used() if on_gpu else None
     if (stop_daemon(path) is None and not held) or not on_gpu:
         return  # no daemon had this GPU: nothing to wait for
-    deadline = time.monotonic() + 120
-    last, steady_since, rose = free0, time.monotonic(), False
-    while time.monotonic() < deadline:
-        free = torch.cuda.mem_get_info(device)[0]
-        if size and free >= free0 + 0.9 * size:
-            return
-        if free != last:
-            rose = rose or free > free0
-            last, steady_since = free, time.monotonic()
-        elif not size and time.monotonic() - steady_since > (2 if rose else 10):
-            # Size unknown (it was loading): freed and settled, or nothing came free.
-            return
-        time.sleep(0.2)
-    logger.warning(
-        f"{_TAG} the stopped daemon's memory is still not free on {device} after 120s"
-    )
+    await_freed(used, used0, size, device)
 
 
-def _stop_together(me: _Rank, why, held: bool, pid=None, started=None) -> None:
-    """Stop the daemon on every rank's GPU, or on none: fail if servers use
-    any rank's. With ``started``, this launch's own, that one goes too,
-    whichever holds the GPUs (an aborted launch may have left one starting,
-    which then took them first). Returns once the memory is free."""
+def _stop_together(me: _Runner, why, held: bool, session: dict) -> None:
+    """Stop the daemon that holds each rank's GPU (the session's, or one in
+    its place), on every rank's or on none: fail if another launch's servers
+    use any rank's. Returns once the memory is free."""
+    pid = session["pid"]
     # Held from here: no server takes the weights between this check, the
     # ranks' agreement and the stop. Let go, the daemon serves again.
-    hold, err = _hold_unused(me.path)
+    hold, err = _hold_unused(me.path, session["launch"])
     try:
         if not group_agree(err is None, me.group):
             raise _fail(me.label, ([err] if err else []) + why, pid)
         err = None
         try:
             _stop_and_reclaim(me.path, me.device, held)
-            if started is not None and _is_running(started):
-                with contextlib.suppress(ProcessLookupError):  # another rank's did
-                    os.kill(started["pid"], signal.SIGTERM)  # it never took a GPU
         except Exception as e:  # noqa: BLE001 - every rank must reach the agreement
             err = f"could not stop the daemon: {e}"
         if not group_agree(err is None, me.group):
             raise _fail(me.label, [err] if err else [], pid)
     finally:
         _close(hold)
-
-
-def _replace_daemon(
-    me: _Rank, reasons, held, pid, started, present, key
-) -> dict | None:
-    """The launch cannot use what is on its GPUs (``reasons``; ``present``:
-    a daemon is on some): stop it and start a daemon of this launch's own.
-    Returns the daemon started; None: load from disk, as the one this launch
-    started cannot be used either, none can be started, or a daemon found
-    that loading ``key`` leaves state it cannot share."""
-    marked = uncacheable(key)  # written by that daemon
-    skip = group_max(int(marked is not None), me.group)  # on any rank
-    if started is not None:
-        _stop_together(me, reasons, held, started=started)
-        logger.warning(
-            f"{_TAG} {me.label}: the weight cache daemon this launch started cannot "
-            f"be used, so it was stopped and this server loads from disk (daemon "
-            f"log {started['log']}). If every launch of this configuration ends "
-            f"here, launch it without ATOM_PRELOAD:\n  {_detail(marked or reasons)}"
-        )
-        return None
-    if present:
-        logger.warning(
-            f"{_TAG} {me.label}: {'stopping' if skip else 'restarting'} the weight "
-            f"cache daemon{f' (pid {pid})' if pid else ''}, it cannot be used here:"
-            f"\n  {_detail(reasons)}"
-        )
-        why = ["it would need a restart, since it cannot be used here:"] + reasons
-        _stop_together(me, why, held, pid)
-    if skip:
-        logger.warning(
-            f"{_TAG} {me.label}: a daemon found that this load leaves state the "
-            "cache cannot share, so no daemon is started and this server loads from "
-            "disk (python -m atom.model_loader.weight_cache stop forgets this):"
-            f"\n  {_detail(marked or [])}"
-        )
-        return None
-    if not present:
-        logger.info(f"{_TAG} {me.label}: no weight cache daemon here; starting one")
-    err = None
-    try:
-        started = _spawn_daemon()
-    except _Miss as e:
-        err = str(e)
-    except Exception as e:  # noqa: BLE001 - every rank must reach the agreement
-        err = f"could not start a weight cache daemon: {e!r}"
-    if not group_agree(err is None, me.group):
-        # No daemon holds these GPUs now: none was there, or it was stopped.
-        logger.warning(
-            f"{_TAG} {me.label}: {err or 'another rank could not start the daemon'}; "
-            "loading from disk"
-        )
-        return None
-    logger.info(
-        f"{_TAG} {me.label}: started weight cache daemon pid {started['pid']} "
-        f"(log {started['log']}); waiting for it to load"
-    )
-    return started
 
 
 def _differs(part: dict, model: nn.Module) -> list[str]:
@@ -415,7 +376,7 @@ def _on_meta(modules) -> list[str]:
     return [f"{len(left)} tensors still on meta after mapping: {left[:8]}"]
 
 
-def _apply_process(me: _Rank, export: dict) -> int:
+def _apply_process(me: _Runner, export: dict) -> int:
     """Make the process changes the daemon's load made, on every rank."""
     error, mapped = None, 0
     try:
@@ -428,64 +389,41 @@ def _apply_process(me: _Rank, export: dict) -> int:
 
 
 def load_from_cache(config, model_class, device, *, rank: int) -> nn.Module | None:
-    """This rank's model with a daemon's weights; None: load from disk.
-
-    Starts a daemon when there is none; when the one there cannot be used,
-    stops it and starts a new one (once). If the daemon this launch started
-    cannot be used either, or none can be started, the server loads from
-    disk. Every rank of the launch takes the same decisions."""
-    global _draft, _load_extra
-    if not launch_recorded():
-        logger.warning(
-            f"{_TAG} {worker_process_name(config, rank)}: ATOM_PRELOAD needs the "
-            "launch its API server records (see that server's log if there is one); "
-            "loading from disk"
-        )
-        return None
-    # Before the first collective: every rank, on every node, leaves here.
-    why = unsupported(config)
-    if why:
-        logger.warning(
-            f"{_TAG} {worker_process_name(config, rank)}: the weight cache does "
-            f"not support {', '.join(why)}; loading from disk"
-        )
+    """This rank's model with the weights of the daemon the launch's main
+    process found or started; None: load from disk (no such daemon, or its
+    weights cannot be used here: it is stopped then). Every rank of the
+    launch takes the same decisions."""
+    global _draft, _load_extra, _daemon
+    session = config.weight_cache_session  # the launch's (session.open_session)
+    if session is None:
         return None
     t0 = time.perf_counter()
-    me = _rank(config, device, rank)
-    # The daemon ranks of this launch started before this call, if any.
-    started = _started_by_launch()
-    # Taken once, before this server builds anything (as the daemon's was).
+    me = _runner(config, device, rank)
+    # As the daemon's rank took its own: before this server builds anything.
     key = compute_key(config, rank)
-    while True:
-        held = _wait_together(me, started)
-        sock, payload, reasons, status = _probe(me, started, held, key)
-        lo, hi = group_min(status, me.group), group_max(status, me.group)
-        state = daemon_state(me.path) or {}
-        pid = state.get("daemon_pid") or state.get("pid")  # as `status` shows it
-        if lo == hi == _USABLE:
-            built = _MetaBuild(config, lambda: build_model(config, model_class, device))
-            try:
-                _agree(built.error or _differs(payload, built.obj), me.group)
-                t_map = time.perf_counter()
-                mapped, error = _map(built.obj, payload["export"], device)
-                _agree(error + _on_meta([built.obj]), me.group)
-                break
-            except _Unfit as e:
-                reasons = e.reasons
-                # Unmapped before the daemon stops, or its memory stays in use.
-                built.drop()
-        elif lo == _NONE < hi and not reasons:
-            reasons = [
-                (
-                    "a daemon serves only some of this launch's GPUs"
-                    if status != _NONE
-                    else "no daemon serves this GPU, but other GPUs of this launch have one"
-                )
-            ]
+    held = _wait_serving(me, session)
+    sock, payload, reasons = _probe(me, session, key)
+    built = None
+    try:
+        _agree(reasons, me.group)
+        built = _MetaBuild(config, lambda: build_model(config, model_class, device))
+        _agree(built.error or _differs(payload, built.obj), me.group)
+        t_map = time.perf_counter()
+        mapped, error = _map(built.obj, payload["export"], device)
+        _agree(error + _on_meta([built.obj]), me.group)
+    except _Unfit as e:
+        # Unmapped before the daemon stops, or its memory stays in use.
+        if built is not None:
+            built.drop()
         _close(sock)
-        started = _replace_daemon(me, reasons, held, pid, started, hi > _NONE, key)
-        if started is None:
-            return None
+        _stop_together(me, e.reasons, held, session)
+        logger.warning(
+            f"{_TAG} {me.label}: the weight cache daemon (pid {session['pid']}) cannot "
+            f"be used here, so it was stopped and this server loads from disk. If "
+            f"every launch of this configuration ends here, launch it without "
+            f"ATOM_PRELOAD:\n  {_detail(e.reasons)}"
+        )
+        return None
 
     model = built.obj
     try:
@@ -499,12 +437,18 @@ def load_from_cache(config, model_class, device, *, rank: int) -> nn.Module | No
     run_post_load_hooks(model)
     _draft = [payload["draft"]]
     _load_extra = payload["load_extra"]
+    # Before EPLB's runtime starts: the daemon hears its first fill too.
+    _follow_experts(sock, model, session.get("placement") or {})
     # Holds the connection open for this process's lifetime: the daemon
     # counts it as a server using its weights.
+    _daemon = sock
     threading.Thread(target=_watch_daemon, args=(sock, me), daemon=True).start()
+    waited = (
+        "waited for the daemon the launch started, " if session.get("started") else ""
+    )
     logger.info(
-        f"{_TAG} {me.label}: cache hit, mapped {mapped / (1 << 30):.2f} GiB from daemon pid {pid} "
-        f"in {time.perf_counter() - t0:.2f}s ({'started the daemon and waited for it, ' if started else ''}"
+        f"{_TAG} {me.label}: cache hit, mapped {mapped / (1 << 30):.2f} GiB from daemon "
+        f"pid {session['pid']} in {time.perf_counter() - t0:.2f}s ({waited}"
         f"fetch+checks {t_map - t0 - built.seconds:.2f}s, meta build {built.seconds:.2f}s, "
         f"map {time.perf_counter() - t_map:.2f}s, {n_moe} MoE prepare/finalize)"
     )
@@ -521,7 +465,7 @@ def load_drafter_from_cache(config, device, runner, target, *, rank: int):
         return None  # the model is not from a daemon (on any rank)
     (draft,) = taken
     t0 = time.perf_counter()
-    me = _rank(config, device, rank)
+    me = _runner(config, device, rank)
     built = None
     try:
         _agree([] if draft else ["the daemon holds no drafter"], me.group)
@@ -564,12 +508,13 @@ def load_drafter_from_cache(config, device, runner, target, *, rank: int):
     return drafter
 
 
-def _watch_daemon(sock: socket.socket, me: _Rank) -> None:
+def _watch_daemon(sock: socket.socket, me: _Runner) -> None:
     with contextlib.suppress(OSError):
         while sock.recv(1 << 12):
             pass
     # The mapping stays valid (the memory is freed when its last user exits),
-    # so this server keeps working; only the next restart loses the cache.
+    # so a server that serves goes on (one a load stopped stays stopped:
+    # session._listen); the next restart starts a new daemon.
     logger.warning(
         f"{_TAG} {me.label}: the weight cache daemon ({me.path}) exited; this server "
         "keeps its mapped weights, and its next restart starts a new daemon"
