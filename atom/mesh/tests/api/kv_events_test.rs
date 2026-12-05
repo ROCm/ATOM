@@ -37,9 +37,12 @@ use crate::common::{
 
 const SAMPLES: &str = include_str!("../fixtures/kv_events/samples.jsonl");
 const VLLM_SAMPLES: &str = include_str!("../fixtures/kv_events/vllm_samples.jsonl");
+const VLLM_DSV41_SAMPLES: &str = include_str!("../fixtures/kv_events/vllm_dsv41_samples.jsonl");
 
 fn sample(name: &str) -> Bytes {
-    let sample = (SAMPLES.lines().chain(VLLM_SAMPLES.lines()))
+    let sample = (SAMPLES.lines())
+        .chain(VLLM_SAMPLES.lines())
+        .chain(VLLM_DSV41_SAMPLES.lines())
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .find(|sample| sample["name"] == name)
         .unwrap();
@@ -71,8 +74,10 @@ async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (St
     (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
-/// `/kv_events/sources` once `done` holds for it. With a publisher, the startup clear is
-/// published meanwhile: a subscription misses what is published before it arrives.
+/// `/kv_events/sources` once `done` holds for it. With a publisher, a clear is published at
+/// seq 0 meanwhile, as an ATOM publisher's startup clear: a subscription misses what is
+/// published before it arrives. A vLLM publisher sends no such clear; of the mock vLLM
+/// workers here it only tells that the subscription has arrived.
 async fn sources_once(
     app: &Router,
     mut publisher: Option<&mut PubSocket>,
@@ -243,6 +248,63 @@ async fn a_vllm_worker_is_followed_at_its_kv_event_sources() {
     publish(&mut publisher, 1, payload.into()).await;
     let sources = sources_once(&app, None, |sources| sources[0]["last_seq"] == 1).await;
     assert_eq!(sources[0]["stored_blocks"], 26, "{sources}");
+    ctx.shutdown().await;
+    worker.stop().await;
+}
+
+/// Of a hybrid model on vLLM, as DeepSeek-V4.1 with its six KV cache groups, the worker's
+/// full-attention group is followed, the fifth: `/kv_events/sources` names it once a
+/// store has, and counts the other groups' events as dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hybrid_vllm_models_full_attention_group_is_followed() {
+    let mut publisher = PubSocket::new();
+    let bound = publisher.bind("tcp://127.0.0.1:0").await.unwrap();
+    let port = bound.to_string().rsplit_once(':').unwrap().1.to_string();
+    let mut worker = MockWorker::new(MockWorkerConfig {
+        port: 0,
+        worker_type: WorkerType::Regular,
+        health_status: HealthStatus::Healthy,
+        response_delay_ms: 0,
+        fail_rate: 0.0,
+    });
+    let url = worker.start().await.unwrap();
+    let source = json!({"enable_kv_cache_events": true, "publisher": "zmq",
+        "endpoint": format!("tcp://*:{port}"), "replay_endpoint": null, "buffer_steps": 10000,
+        "hwm": 100000, "max_queue_size": 100000, "topic": ""});
+    worker.set_kv_event_sources(json!({"0": source})).await;
+    worker
+        .set_metrics(
+            r#"vllm:cache_config_info{block_size="128",effective_attention_block_size="128",engine="0"} 1.0"#,
+        )
+        .await;
+    let mut config = TestRouterConfig::random(3996);
+    config.backend = BackendType::Vllm;
+    config.kv_events = true;
+    let ctx = AppTestContext::new_with_config(config, vec![]).await;
+    let app = ctx.create_app().await;
+
+    let (status, _) = call(&app, "POST", "/workers", Some(json!({"url": url}))).await;
+    assert!(status.is_success(), "{status}");
+    let joined = |sources: &Value| sources[0]["batches"].as_u64() > Some(0);
+    let sources = sources_once(&app, Some(&mut publisher), joined).await;
+    assert_eq!(sources[0]["block_size"], 128, "{sources}");
+    assert_eq!(sources[0]["kv_cache_group"], Value::Null, "{sources}");
+
+    // A prefill step and the session's next turn: three blocks of the full-attention
+    // group, and a store and two removals of a sliding-window group.
+    publish(&mut publisher, 1, sample("prefill_step_mla_attention")).await;
+    publish(&mut publisher, 2, sample("next_turn_mla_attention")).await;
+    let indexed = |sources: &Value| sources[0]["indexed_blocks"] == 3;
+    let sources = sources_once(&app, None, indexed).await;
+    let want = json!({"kv_cache_group": 4, "last_seq": 2, "stored_blocks": 3,
+        "removed_blocks": 0, "dropped_events": {"group": 3}, "trust": "exact"});
+    for (key, value) in want.as_object().unwrap() {
+        assert_eq!(&sources[0][key], value, "{key}");
+    }
+    // The group's own removal is followed.
+    publish(&mut publisher, 3, sample("eviction_mla_attention")).await;
+    let sources = sources_once(&app, None, |sources| sources[0]["indexed_blocks"] == 2).await;
+    assert_eq!(sources[0]["removed_blocks"], 1, "{sources}");
     ctx.shutdown().await;
     worker.stop().await;
 }
