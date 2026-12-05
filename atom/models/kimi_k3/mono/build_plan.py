@@ -120,6 +120,7 @@ class K3Plan:
                 replay_cap=self.replay_cap,
                 replay_window=self.replay_window,
                 **k1.gemv_staging(rows),
+                **k1.w_line_at(rows),
             )
             for c in self.k1_layers
         }

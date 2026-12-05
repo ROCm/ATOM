@@ -51,6 +51,7 @@ from atom.mono.device import gemv
 from atom.mono.device.lane_max import lane_max
 from atom.mono.device.ops import (
     CM_DEV,
+    CM_NT,
     bf_hi,
     bf_lo,
     butterflies,
@@ -283,6 +284,14 @@ class KdaPreBuild:
     # left its L2 / MALL latency exposed every unit
     x_ahead: int = field(default=1, metadata={"sym": "a"})
     kda0: int = field(default=0, metadata={"sym": "k0"})  # the first KDA task's CTA
+    # One token group: the GEMV's weight loads as whole 128 B lines. A slab a
+    # load (16 rows x 64 B) reads half of each line, and nontemporal, the
+    # line's other half comes from memory again a load later. ``w_cached``:
+    # no NT, the other half from L2; ``w_paired``: two slabs of 8 rows a load
+    # (``gemv.chunk_ops`` paired). The same operands into the same MFMAs
+    # either way. Which a width takes: ``w_line_at``
+    w_paired: bool = field(default=False, metadata={"sym": "wp"})
+    w_cached: bool = field(default=False, metadata={"sym": "wc"})
 
 
 ABI = KernelAbi(
@@ -608,19 +617,22 @@ def stage_mix(c, task):
 
 
 # ---------------------------------------------------------------- gemv CTAs
-def gemv_loads(c, rg, chunks, paired: bool = False):
+def gemv_loads(c, rg, chunks, paired: bool | None = None):
     """This wave's weight operands of rows 16 rg .. for its K chunks ``chunks``
     (indices into wave, wave + 8, ..), ``gemv.chunk_ops``' each. ``rg`` past
-    the last group loads the last group. ``paired`` (whole 128 B lines a load)
-    from ``gemv_groups`` only: the one-group path, at the VGPR edge, spills
-    with it."""
+    the last group loads the last group. ``paired`` (whole 128 B lines a load):
+    ``gemv_groups`` always, the one-group path at ``KdaPreBuild.w_paired``;
+    nontemporal unless ``w_cached``."""
     lane, wave = c["lane"], c["wave"]
+    if paired is None:
+        paired = c["w_paired"]
     # bounded: the last task's rows past ``FUSED`` are not in the weight,
     # and a buffer load past num_records returns zero
     r_w = rsrc(c["args"]["w_in"], FUSED * HIDDEN * 2)
     row0 = fx.min(rg, GEMV_TASKS - 1) * ROWS
+    cm = 0 if c["w_cached"] else CM_NT
     return [
-        gemv.chunk_ops(r_w, row0, HIDDEN, (wave + WAVES * i) * KCH, lane, paired)
+        gemv.chunk_ops(r_w, row0, HIDDEN, (wave + WAVES * i) * KCH, lane, paired, cm)
         for i in chunks
     ]
 
@@ -776,6 +788,17 @@ def gemv_staging(s: int) -> dict:
     ``x_ahead``): from three token groups on, a column group a unit with x
     four units ahead; else two groups a unit with x one ahead."""
     return {"gemv_unit": 1, "x_ahead": 4} if groups(s) >= 3 else {}
+
+
+def w_line_at(s: int) -> dict:
+    """An s-row step's whole-line weight loads (``KdaPreBuild.w_cached`` /
+    ``w_paired``): at one token group, a build that stages x in one slab
+    cached (its pairs would spill), one in more slabs paired -- each the
+    faster at 8 / 16 rows on one MI355X (68 layers: -2.9 / -0.5 us a layer).
+    Nothing past one group."""
+    if groups(s) > 1:
+        return {}
+    return {"w_cached": True} if len(slab_plan(s)) == 1 else {"w_paired": True}
 
 
 def xu_row(unit):
@@ -1647,6 +1670,7 @@ def build(key: KdaPreBuild):
     # (``gemv_groups``)
     xl_words = max(sg * xrow, 2 * TG * xu_row(key.gemv_unit) if G > 1 else 0) // 2
     assert xl_words * 4 + LDS_FIXED <= LDS_LIMIT, "x staging exceeds LDS"
+    assert G == 1 or not (key.w_paired or key.w_cached), "w_paired / w_cached: 1 group"
 
     @fx.struct
     class GemvLds:
@@ -1764,6 +1788,8 @@ def build(key: KdaPreBuild):
             "rwin": key.replay_window,
             "unit": key.gemv_unit,
             "x_ahead": key.x_ahead,
+            "w_paired": key.w_paired,
+            "w_cached": key.w_cached,
             "vloc": kl.vloc.ptr,
             "ol": kl.ol.ptr,
             "onl": kl.onl.ptr,
