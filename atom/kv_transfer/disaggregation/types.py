@@ -633,6 +633,9 @@ class ReqMeta:
     prefill_handoff: dict | None = None
     prefill_aborted: bool = False
     prompt_digest: str | None = None
+    # The producer instance the transfer params came from (MoRIIO fabric);
+    # None when the producer sent none.
+    producer_nonce: str | None = None
 
 
 @dataclass
@@ -733,6 +736,7 @@ class ConnectorMetadata:
             prefill_handoff=kv_transfer_params.get("prefill_handoff"),
             prefill_aborted=kv_transfer_params.get("prefill_aborted", False),
             prompt_digest=kv_transfer_params.get("prompt_digest"),
+            producer_nonce=kv_transfer_params.get("producer_nonce"),
         )
 
     def add_new_req_to_save(

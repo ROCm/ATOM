@@ -34,6 +34,14 @@ _DEFAULT_BACKEND = "moriio"
 PD_TRANSFER_BACKENDS = frozenset({"moriio", "mooncake"})
 
 
+def moriio_backend_is_fabric(kv_transfer_config: dict) -> bool:
+    """Whether a MoRIIO connector config selects ``moriio_backend`` ``fabric``:
+    the one spelling rule every caller shares (case and surrounding whitespace
+    ignored)."""
+    backend = str(kv_transfer_config.get("moriio_backend", "rdma"))
+    return backend.strip().lower() == "fabric"
+
+
 def resolve_pd_backend(kv_transfer_config: dict | None) -> str | None:
     """Name of the backend that will do P/D transfer, or ``None`` if none will.
 
@@ -84,6 +92,38 @@ def warn_unsized_state_transfer_slots(kv_transfer_config: dict | None, sized: in
             "the only connector, serving a KDA/GDN model, uses it",
             requested,
         )
+
+
+def moriio_fabric_config(kv_transfer_config: Any) -> dict | None:
+    """The config of a MoRIIO connector with ``moriio_backend`` ``fabric``:
+    the whole config, or ``multi``'s sub-connector; None if there is none.
+
+    Connector names resolve through the registry (`canonical_name`), as for
+    connector construction, so every caller agrees on what counts as MoRIIO.
+    """
+    if not isinstance(kv_transfer_config, dict) or not kv_transfer_config:
+        return None
+
+    def name(cfg: dict) -> str | None:
+        try:
+            return KVConnectorFactory.canonical_name(
+                cfg.get("kv_connector", _DEFAULT_BACKEND)
+            )
+        except ValueError:
+            return None
+
+    if name(kv_transfer_config) == "multi":
+        candidates = kv_transfer_config.get("connectors") or []
+    else:
+        candidates = [kv_transfer_config]
+    for cfg in candidates:
+        if (
+            isinstance(cfg, dict)
+            and name(cfg) == "moriio"
+            and moriio_backend_is_fabric(cfg)
+        ):
+            return cfg
+    return None
 
 
 class KVConnectorFactory:
