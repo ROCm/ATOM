@@ -607,3 +607,47 @@ def test_a_group_with_an_idle_engine_drains_when_the_busy_one_finishes():
 
     assert not busy.scheduler.admission_closed and not idle.scheduler.admission_closed
     assert mgr.sent[-1] == (RESUME_GENERATION_CMD, [0, 1])  # one group resume
+
+
+def test_held_back_requests_do_not_report_prefill_demand_to_the_delayer():
+    """During a drain, held-back arrivals must not report prefill demand to `prefill_delayer`
+    (under DP>1 that fired vacuous group prefill ticks and starved running decode peers); a
+    preempted request that has already produced tokens still counts as prefillable."""
+    from atom.model_engine.prefill_delayer import PrefillDecision
+
+    sched = Scheduler(MockConfig(num_kvcache_blocks=64))
+    held = _seq(16)
+    sched.add(held)
+    sched.admission_closed = True
+
+    assert sched._is_admittable_prefill(held) is False
+    assert list(sched._waiting_prefills()) == []
+    assert sched._can_admit_head_prefill() is False
+    assert sched._waiting_new_token_count() == 0
+    assert sched._oldest_waiting_prefill_age_ms() == 0.0
+
+    seen = []
+
+    class _Delayer:
+        max_queue_ms = 10.0
+
+        def should_allow_prefill(self, **kw):
+            seen.append(kw)
+            return PrefillDecision(allow=False, prefillable_ranks=0)
+
+    sched.prefill_delayer = _Delayer()
+    sched._schedule()
+    assert len(seen) == 1
+    assert seen[0]["prefillable"] is False
+    assert seen[0]["pending_tokens"] == 0
+    assert seen[0]["waiting_requests"] == 0
+    assert seen[0]["admittable_requests"] == 0
+
+    # A preempted request that has already generated tokens is NOT held back and must still
+    # be reported as prefillable so it finishes during the drain.
+    preempted = _seq(16)
+    preempted.append_token(99)
+    sched.waiting.append(preempted)
+    assert sched._is_admittable_prefill(preempted) is True
+    assert sched._can_admit_head_prefill() is True
+    assert sched._waiting_new_token_count() > 0
