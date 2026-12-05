@@ -39,7 +39,7 @@ from atom.models.deepseek_v41.mono.gfx1250.config import (
 )
 from atom.models.deepseek_v41.mono.gfx1250.inputs import StepInputs, sim_acc_words
 from atom.models.deepseek_v41.mono.gfx1250.tables import StepTables
-from atom.models.deepseek_v41.mono.gfx1250 import derived
+from atom.models.deepseek_v41.mono.gfx1250 import derived, xnack
 from atom.mono.plan.build_key import source_digest
 from atom.mono.runtime.compile import compile_only
 from atom.mono.runtime.consensus import MonoUnsupported
@@ -47,24 +47,6 @@ from atom.mono.runtime.peer_memory import SymmetricPeerBuffer
 from atom.utils.forward_context import RoundService, get_forward_context
 
 logger = logging.getLogger("atom")
-
-
-def _xnack_off_codegen() -> None:
-    """The step kernel is built with xnack-off code generation (no s_wait_xcnt after loads that overwrite their address
-    registers, no REPLAY_MODE setreg): FlyDSL's LLVM reads LLVM_GFX1250_ANY_XNACK_CODEGEN for gfx1250 code objects with
-    xnack "any" (the code object loads the same either way; the kernel's memory is HBM / pinned host / peer buffers,
-    all resident, so no retry fault is expected). Chosen by the process's actual xnack mode: the device's gcnArchName
-    (measured on ct3 / ct15, ci455 image: plain "gfx1250" and rocminfo "XNACK enabled: NO" with HSA_XNACK unset, 1 and
-    0); a device reporting xnack+ keeps the default code generation."""
-    import os
-
-    arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
-    if "xnack+" not in arch:
-        os.environ["LLVM_GFX1250_ANY_XNACK_CODEGEN"] = "0"
-        logger.info("V4.1 mono: xnack-off code generation (HSA_XNACK=%s, %s)", os.environ.get("HSA_XNACK"), arch)
-    else:
-        os.environ.pop("LLVM_GFX1250_ANY_XNACK_CODEGEN", None)
-        logger.info("V4.1 mono: default xnack code generation (HSA_XNACK=%s, %s)", os.environ.get("HSA_XNACK"), arch)
 
 
 # The TileRT-structured step (kernels/step.py: one row cluster a request, the mix partials' [8]-row layout) is the
@@ -117,7 +99,7 @@ def import_kernels() -> dict:
 
 class SingleStepRunner(StepInputs):
     def __init__(self, model, drafter, atom_config) -> None:
-        _xnack_off_codegen()
+        xnack.xnack_off_codegen()
         if get_tensor_model_parallel_world_size() != TP:
             raise MonoUnsupported(
                 f"TP {get_tensor_model_parallel_world_size()} (the step kernel is TP{TP})"
