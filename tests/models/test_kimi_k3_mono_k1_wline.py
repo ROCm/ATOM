@@ -31,7 +31,7 @@ def test_only_one_group_builds_take_them(rows):
 
 def test_more_than_one_group_refuses_them():
     key = k1.KdaPreBuild(tokens=24, qlen=8, nblocks=4, delta=True, state_len=10)
-    with pytest.raises(AssertionError):
+    with pytest.raises(AssertionError, match="1 group"):
         k1.build(replace(key, w_cached=True))
 
 

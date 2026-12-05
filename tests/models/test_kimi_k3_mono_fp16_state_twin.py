@@ -191,8 +191,9 @@ def test_an_fp16_pool_is_the_fp32_build_rounded(
 
 @pytest.mark.parametrize(
     ("requests", "qlen"),
-    [(1, 1), (4, 1), (1, 8), (2, 8)],
-    ids=["s1", "s4", "s8", "s16"],
+    # cached up to 10 rows (one x slab), paired from 11
+    [(1, 1), (4, 1), (1, 8), (2, 5), (11, 1), (2, 8)],
+    ids=["s1", "s4", "s8", "s10", "s11", "s16"],
 )
 def test_whole_line_weight_loads_change_no_bit(requests, qlen):
     """``kda.w_line_at`` (cached at one slab, paired past it) loads the same
