@@ -89,7 +89,7 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         gets slots of its own; at DCP 1 it writes through the target's."""
         drafter = getattr(model_runner, "drafter", None)
         spec = getattr(getattr(drafter, "model", None), "kv_pool_spec", None)
-        ring = spec is not None and _window_ring(self) is not None
+        ring = spec is not None and dspark_window_ring(model_runner.config) is not None
         if ring or (spec is not None and spec.needs_own_ctx_slots(model_runner.config)):
             model_runner.forward_vars["draft_ctx_slots"] = CpuGpuBuffer(
                 self.max_num_batched_tokens,
