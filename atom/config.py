@@ -4053,7 +4053,8 @@ class Config:
         # 128 / top-4), so it changes the compiled graph the same way.
         factors.append(bool(envs.ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4))
         # The MiniMax-M3.1 TP1 prefill path traces other ops; keyed as resolved, so
-        # an aiter that gains or loses its ops does not reuse the other graph.
+        # a Triton that gains or loses Gluon's AMD buffer ops (or a non-gfx950 GPU)
+        # does not reuse the other graph.
         from atom.model_ops.minimax_m3.tp1_prefill import path_enabled
 
         factors.append(path_enabled(self))

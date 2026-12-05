@@ -90,7 +90,7 @@ def test_model_runs_it_only_on_the_measured_deployment(
 @pytest.mark.parametrize(
     "k, need",
     [
-        (None, "Triton"),  # no Triton
+        (None, "a Triton with Gluon's AMD buffer ops"),  # no tp1_triton
         (SimpleNamespace(is_supported=lambda: False), "a gfx950 GPU"),
     ],
 )
@@ -118,6 +118,7 @@ def test_linear_supported_takes_native_mxfp8_1x32_only(monkeypatch, attrs, ok):
     """A native MXFP8 1x32 linear stored preshuffled (the GEMM's B layout)."""
     monkeypatch.setenv("ATOM_GROUP32_WEIGHT_PRESHUFFLE", attrs.pop("preshuffle", "1"))
     attrs.setdefault("bias", None)
+    attrs.setdefault("runs_bf16", False)
     assert T.linear_supported(SimpleNamespace(**attrs)) is ok
 
 
