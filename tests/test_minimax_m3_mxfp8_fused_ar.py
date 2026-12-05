@@ -42,22 +42,29 @@ def _linear(**kw):
 
 
 @pytest.mark.parametrize(
-    "kw, gfx, want",
+    "kw, gfx, served, want",
     [
-        ({}, "gfx1250", True),  # 1x32 weight scales
-        ({"native_a8_group_rows": 32}, "gfx1250", True),  # 32x32 weight scales
-        ({}, "gfx950", False),
-        ({"params_dtype": torch.float8_e4m3fnuz}, "gfx1250", False),
-        ({"params_dtype": torch.float4_e2m1fn_x2}, "gfx1250", False),
-        ({"native_a8_group_rows": None}, "gfx1250", False),
-        ({"runs_bf16": True}, "gfx1250", False),
+        ({}, "gfx1250", False, True),  # 1x32 weight scales
+        ({"native_a8_group_rows": 32}, "gfx1250", False, True),  # 32x32 weight scales
+        ({}, "gfx950", False, False),
+        ({}, "gfx950", True, True),  # the pull AR + Gemma RMSNorm's MXFP8 (TP4)
+        ({"params_dtype": torch.float8_e4m3fnuz}, "gfx1250", False, False),
+        ({"params_dtype": torch.float8_e4m3fnuz}, "gfx950", True, False),
+        ({"params_dtype": torch.float4_e2m1fn_x2}, "gfx1250", False, False),
+        ({"native_a8_group_rows": None}, "gfx1250", False, False),
+        ({"native_a8_group_rows": None}, "gfx950", True, False),
+        ({"runs_bf16": True}, "gfx1250", False, False),
+        ({"runs_bf16": True}, "gfx950", True, False),
     ],
 )
-def test_the_fused_op_feeds_only_native_e4m3fn_group32_linears_on_gfx1250(
-    mods, monkeypatch, kw, gfx, want
+def test_the_fused_op_feeds_only_native_e4m3fn_group32_linears_where_served(
+    mods, monkeypatch, kw, gfx, served, want
 ):
+    """gfx1250, or gfx950 where the pull engine serves the MXFP8 output
+    (`fused_ar_mxfp8_served`); always a native E4M3FN group-32 linear."""
     ln = mods.layernorm
     monkeypatch.setattr(ln, "get_gfx_runtime", lambda: gfx)
+    monkeypatch.setattr(ln, "fused_ar_mxfp8_served", lambda: served)
     assert ln.fused_allreduce_gemma_rms_norm_mxfp8_supported(_linear(**kw)) is want
 
 

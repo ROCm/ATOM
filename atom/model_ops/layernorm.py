@@ -1218,19 +1218,48 @@ def fused_allreduce_gemma_rms_norm_quant(
 
 
 def fused_allreduce_gemma_rms_norm_mxfp8_supported(linear: nn.Module) -> bool:
-    """Whether aiter's AR + Gemma RMSNorm + MXFP8 op can feed ``linear``: this
-    is the arch it was validated on (its E4M3 / E8M0 bytes
-    equal the separate norm and ``quantize_fp8``), and ``linear`` reads native
-    E4M3FN with row-major group-32 E8M0 scales.
+    """Whether aiter's AR + Gemma RMSNorm + MXFP8 op can feed ``linear``: on
+    gfx1250, the arch it was validated on (its E4M3 / E8M0 bytes equal the
+    separate norm and ``quantize_fp8``), or where `fused_ar_mxfp8_served` (gfx950
+    TP4: the pull AR + Gemma RMSNorm writes the same bytes in its own launch),
+    and ``linear`` reads native E4M3FN with row-major group-32 E8M0 scales.
 
     Everything read here is fixed when the linear is built: ``LinearBase`` sets
     ``native_a8_group_rows`` only for native ``per_1x32`` E4M3FN and W4A8 FP4
     weights (never FNUZ), and the dtype check leaves out the FP4 ones."""
     return (
-        get_gfx_runtime() == "gfx1250"
+        (get_gfx_runtime() == "gfx1250" or fused_ar_mxfp8_served())
         and linear.native_a8_group_rows is not None
         and linear.params_dtype == torch.float8_e4m3fn
         and not linear.runs_bf16
+    )
+
+
+@functools.cache
+def _aiter_pull_mxfp8() -> bool:
+    """Whether this aiter's pull AR + Gemma RMSNorm (gfx950 TP4, inside a
+    registered graph capture) has the MXFP8 output its group-32 MXFP8 fused op
+    routes to; elsewhere that op still runs, as the AR + RMSNorm and then the
+    quant."""
+    try:
+        from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
+    except ImportError:
+        return False
+    return hasattr(CustomAllreduce, "fly_pull_rmsnorm_mxfp8")
+
+
+def fused_ar_mxfp8_served() -> bool:
+    """Whether aiter's AR + Gemma RMSNorm + MXFP8 op serves a folded norm here:
+    gfx950 at TP4, where its pull AR + Gemma RMSNorm writes the MXFP8 output in
+    the same launch (`_aiter_pull_mxfp8`; inside a registered graph capture,
+    else the op is the AR + RMSNorm and then aiter's ``per_1x32_mx_quant_hip``,
+    the same E4M3 / row-major E8M0 bytes). The configuration it was measured
+    on; gfx1250's fused op is not served to these callers until it is. (Also in
+    the DSpark draft-decode change; whichever lands second keeps one copy.)"""
+    return (
+        get_gfx_runtime() == "gfx950"
+        and get_tensor_model_parallel_world_size() == 4
+        and _aiter_pull_mxfp8()
     )
 
 

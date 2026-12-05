@@ -733,13 +733,18 @@ class MiniMaxM3SparseAttention(nn.Module):
         whose sparse metadata allows the chain and whose rows aiter serves
         (`takes_chain`): only the activation's quant, the codes parked on this
         layer's attention impl, whose rope_cache runs the chain; the returned qkv
-        is then not computed (nothing reads it). In compiled code (traced once, it
-        serves every step: it holds no chain), with a pre-quantized input, or on
-        any other step: the qkv linear."""
-        if x_scale is None and not torch.compiler.is_compiling():
+        is then not computed (nothing reads it). A pre-quantized input (the fused
+        AR + RMSNorm's MXFP8: row-major E4M3 codes and 1x32 E8M0 scales, the
+        bytes `quant_activation` writes) is parked as it is. In compiled code
+        (traced once, it serves every step: it holds no chain), or on any other
+        step: the qkv linear."""
+        if not torch.compiler.is_compiling():
             m = hidden_states.shape[0]
             if self._takes_chain(m):
-                codes, scales = self._quant_activation(hidden_states)
+                if x_scale is None:
+                    codes, scales = self._quant_activation(hidden_states)
+                else:
+                    codes, scales = hidden_states, x_scale
                 self.attn.impl.park_qkv_chain_codes(
                     QkvChainCodes(
                         codes, scales, self.qkv_proj.weight, self.qkv_chain_scale

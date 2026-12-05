@@ -185,20 +185,42 @@ def test_qkv_front_off_a_chain_step_runs_the_linear(monkeypatch, m):
     assert seen == [x] and layer.attn.impl.parked == []
 
 
-@pytest.mark.parametrize("compiling, scaled", [(True, False), (False, True)])
-def test_qkv_front_while_compiling_or_prequantized_runs_the_linear_unasked(
-    monkeypatch, m, compiling, scaled
-):
-    """Compiled code (traced once, it serves every step) holds no chain, and a
-    pre-quantized input keeps its linear: neither even asks the step."""
+@pytest.mark.parametrize("scaled", [False, True])
+def test_qkv_front_while_compiling_runs_the_linear_unasked(monkeypatch, m, scaled):
+    """Compiled code (traced once, it serves every step) holds no chain: it does
+    not even ask the step, pre-quantized input or not."""
     layer = _layer(m)
     asked = []
     layer._takes_chain = lambda rows: asked.append(rows) or True
-    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: compiling)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     x, x_scale = torch.zeros(3, 8), (torch.ones(1) if scaled else None)
     assert torch.equal(layer.qkv_front(x, x_scale=x_scale), torch.ones(3, 16))
     assert layer.qkv_proj.calls == [(x, x_scale)] and asked == []
     assert layer.attn.impl.parked == []
+
+
+def test_qkv_front_parks_a_prequantized_input_as_it_is(monkeypatch, m):
+    """The fused AR + RMSNorm's MXFP8 (the bytes `quant_activation` writes) is
+    parked unchanged on a chain step: no second quant, no linear."""
+    layer = _layer(m)
+    layer._takes_chain = lambda rows: rows == 5
+    layer._quant_activation = lambda x: pytest.fail("quantized twice")
+    codes, scales = torch.zeros(5, 8), torch.zeros(5, 1)
+    out = layer.qkv_front(codes, x_scale=scales)
+    assert out.shape == (5, 16)
+    assert layer.qkv_proj.calls == []
+    (parked,) = layer.attn.impl.parked
+    assert parked.codes is codes and parked.scales is scales
+    assert parked.weight is layer.qkv_proj.weight
+    assert parked.weight_scale is layer.qkv_chain_scale
+
+
+def test_qkv_front_off_a_chain_step_hands_a_prequantized_input_to_the_linear(m):
+    layer = _layer(m)
+    layer._takes_chain = lambda rows: False
+    x, x_scale = torch.zeros(3, 8), torch.ones(3, 1)
+    assert torch.equal(layer.qkv_front(x, x_scale=x_scale), torch.ones(3, 16))
+    assert layer.qkv_proj.calls == [(x, x_scale)] and layer.attn.impl.parked == []
 
 
 @pytest.mark.parametrize("x_scale", [None, torch.ones(1)])
