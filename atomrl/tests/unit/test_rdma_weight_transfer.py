@@ -283,7 +283,7 @@ def _serve_buckets(monkeypatch, weights, version=7):
 def test_receive_stream_loads_fsdp2_fused_experts_through_the_router(monkeypatch):
     from atomrl.engine.inference.vllm_moe_weight_sync import FusedMoEWeightRouter
 
-    from tests.atomrl.test_moe_weight_sync import FakeModel, _fused_payload
+    from tests.integration.atomrl.test_moe_weight_sync import FakeModel, _fused_payload
 
     torch.manual_seed(0)
     model = FakeModel()
@@ -321,7 +321,7 @@ def test_receive_stream_loads_fsdp2_fused_experts_through_the_router(monkeypatch
 
 
 def test_receive_stream_without_a_router_rejects_dropped_fused_experts(monkeypatch):
-    from tests.atomrl.test_moe_weight_sync import FakeModel, _fused_payload
+    from tests.integration.atomrl.test_moe_weight_sync import FakeModel, _fused_payload
 
     model = FakeModel()
     _serve_buckets(monkeypatch, _fused_payload(model))
