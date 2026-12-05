@@ -173,10 +173,9 @@ def test_decode_dispatch(decode_layer):
 
 def test_decode_sleep(decode_layer):
     layer, _ = decode_layer
-    shape = layer._mxfp8_decode_scale.shape
     LinearBase.release_weight_memory(layer)
     assert layer._mxfp8_decode_scale is None
     assert bool((_run(layer, 64) == 3.0).all())  # released: native
-    LinearBase.resume_weight_memory(layer)
-    assert layer._mxfp8_decode_scale.shape == shape
-    assert bool((_run(layer, 64) == 7.0).all())
+    LinearBase.resume_weight_memory(layer)  # stays off until a load rebuilds it
+    assert layer._mxfp8_decode_scale is None
+    assert bool((_run(layer, 64) == 3.0).all())
