@@ -69,13 +69,15 @@ assert ES.LOOK_OFF >= ST.SOFF2 + 4096 and ES.LOOK_END == RECV_HALF   # (englook)
 RKOFF = LY.RKEEP        # LDS: the residual streams kept between the fronts
 LCB = LY.LAYER_BYTES             # (+ 128..255: the TP1 / TP2 column-group counters, gpub / gwait)  # bytes of handoff counters a layer (16: the indexer layers' extra phases use 4, 44.., 60)
 IDX_LEVELS = 3        # selection-tree capacity (the index capacity buffers.ILW); actual passes depend on the current bound
-MC_BYTES = (D.LAYERS + 4) * (4 * 8 * 256 * 4 + 8 * 8 * 4)   # mchist: [layers] ([4 rounds][8 rows][256] + [8 rows][8]) i32
+MC_SLOTS = D.LAYERS + 4          # mchist slots of TK.MC_LAYER: a layer each, the l20 block / ordered-count slots, select_mc's per-CTA tie counts
+MC_BYTES = MC_SLOTS * TK.MC_LAYER   # mchist: [slots] ([4 rounds][MC_ROWS][256] + [MC_ROWS][8 + 1]) i32 (sized by the row layout the kernels use, not by a literal row count)
 MA_OFF = MC_BYTES                 # then select_ma's histograms: topk.MA_SLOTS REINDEX slots of topk.MA_LAYER
 MF_OFF = MA_OFF + TK.MA_SLOTS * TK.MA_LAYER   # then select_mf's: topk.MF_SLOTS FULL slots of topk.MF_LAYER
 MC_ZERO = MF_OFF + TK.MF_SLOTS * TK.MF_LAYER   # (zeroed at the step's entry)
 MA_KB = MC_ZERO                   # select_ma's kept slots (the anchors) [MA_SLOTS] x topk.MA_KEEP
 MF_KB = MA_KB + TK.MA_SLOTS * TK.MA_KEEP   # select_mf's kept slots (anchors, the bin lists) [MF_SLOTS] x topk.MF_KEEP
-MC_BYTES = MF_KB + TK.MF_SLOTS * TK.MF_KEEP
+MAL_OFF = MF_KB + TK.MF_SLOTS * TK.MF_KEEP   # select_ma's transient bin lists (one area, topk.MA_LIST_BYTES)
+MC_BYTES = MAL_OFF + TK.MA_LIST_BYTES
 IPF_KB = 32           # instruction prefetch (KB) before the fronts / the MoE
 FPF_SPLIT = True      # (front prefetch layout; the step build does not prefetch the front weights)
 
@@ -226,6 +228,11 @@ def iprefetch(kb, kb0=0, nl=31):
 ENG_ENTRY = 512
 ENG_ROWS = (0, 13)
 L20_BLK_SLOT, L20_OC_SLOT = D.LAYERS + 1, D.LAYERS + 2   # (l20) mchist slots: the block selection's radix bins, the ordered counts
+MC_OC_SLOT = D.LAYERS + 3      # mchist slot select_mc's exact tie placement keeps its per-CTA counts in (layers run in order)
+assert max(L20_BLK_SLOT, L20_OC_SLOT, MC_OC_SLOT) < MC_SLOTS, "mchist: a slot past the allocation"
+assert 2 * TK.OC_BYTES <= TK.MC_LAYER and TK.MC_ROWS * 64 * 4 <= TK.MC_LAYER, "mchist: a slot's ordered / tie counts do not fit its layer"
+assert TK.MC_ROWS * 32 + TK.MC_ROWS * 4 <= TK.MC_CTR, "mchist: a layer's per-row counters (+ the group's tie count) past MC_CTR"
+assert MC_BYTES >= MC_SLOTS * TK.MC_LAYER and MC_ZERO <= MC_BYTES, "mchist: the layout is larger than its allocation"
 CODE_END_OFF = 131024   # cyc scratch: the target / draft launches' end PCs (hx.code_end)
 L0_MID_KB, L0_MID_ONE_IN = 96, 16   # layer 0's mid-layer L2 code prefetch (target_layer): E4 .. the layer's end (86.5 KB)
 CODE_PF_KB = 160   # the target entry's L2 code prefetch: the layer loop's hot code (layout checked: inside .text)
@@ -1010,7 +1017,8 @@ def layer_part(E, Ly, part):
                             mdone = TK.select_ma(cwith(cs_, ts=None), mh + i64(Ly) * TK.MC_LAYER,
                                                  mh + i64(Ly) * TK.MC_LAYER + i64(TK.MC_HIST), gsel,
                                                  mh + i64(MA_OFF) + i64((Ly >> 2) & 3) * TK.MA_LAYER,
-                                                 mh + i64(MA_KB) + i64((Ly >> 2) & 3) * TK.MA_KEEP)
+                                                 mh + i64(MA_KB) + i64((Ly >> 2) & 3) * TK.MA_KEEP,
+                                                 mh + i64(MAL_OFF))
                         else:
                             mdone = mfdone
                         if mdone == fx.Int32(0):
@@ -1018,10 +1026,12 @@ def layer_part(E, Ly, part):
                                          mh + i64(Ly) * TK.MC_LAYER + i64(TK.MC_HIST), isrx, gsel,
                                          anc=isrx.select(mh + i64(MA_KB + TK.MA_KANC) + i64((Ly >> 2) & 3) * TK.MA_KEEP,
                                                          mfk + i64(TK.MF_KANC)),
-                                         x0=isrx.select(fx.Int32(TK.MA_X0), fx.Int32(0)))
+                                         x0=isrx.select(fx.Int32(TK.MA_X0), fx.Int32(0)),
+                                         oc=mh + i64(MC_OC_SLOT) * TK.MC_LAYER)
                     else:
                         TK.select_mc(cwith(cs_, ts=None), mh + i64(Ly) * TK.MC_LAYER,
-                                     mh + i64(Ly) * TK.MC_LAYER + i64(TK.MC_HIST), isrx, gsel)
+                                     mh + i64(Ly) * TK.MC_LAYER + i64(TK.MC_HIST), isrx, gsel,
+                                     oc=mh + i64(MC_OC_SLOT) * TK.MC_LAYER)
                     # (no SELECT0 handoff: the picks are tagged data in irow, D polls its keys' words; selown)
 
     # ---- D (on cflag / kvflag) -> dflag;  D-idle CTAs: this layer's attention mix partials + Sinkhorn

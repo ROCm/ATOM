@@ -37,6 +37,7 @@ def i64(x):
 
 
 def order_key(bits):
+    bits = (bits == I32(INT_MIN)).select(I32(0), bits)   # (-0.0 == +0.0: one key, as aiter / torch compare)
     return (bits < 0).select(~bits, bits | I32(INT_MIN))
 
 
@@ -397,7 +398,7 @@ MC_G_SHORT = 8                    # CTAs a row otherwise
 MC_G_MIN_N = 4096                 # (CTAs G r .. G r + G - 1 take row r; the rest skip to the stage's handoff)
 MC_G_LONG_N = 16384               # FULL rows: past this many keys, every CTA in a row group (mc_g_long)
 MC_HIST = 4 * MC_ROWS * 256 * 4   # bytes a layer: [4 rounds][rows][256] i32
-MC_CTR = MC_ROWS * 8 * 4          # bytes a layer: [rows] (above, ties, round 0..3 group counts, -, -) i32
+MC_CTR = MC_ROWS * 8 * 4 + MC_ROWS * 4   # bytes a layer: [rows] (above, ties, round 0..3 group counts, select_mf / ma counts) i32, then [rows] select_mc's tie-count group counts
 MC_LAYER = MC_HIST + MC_CTR
 
 
@@ -439,7 +440,7 @@ def _radix_count(sm, t, rowp, i0, i1, pre, msk, shift):
 
 
 @ASTRewriter.transform
-def select_mc(c, hb, ctr, isrx, G, anc=None, x0=None):
+def select_mc(c, hb, ctr, isrx, G, anc=None, x0=None, oc=None):   # oc: the per-CTA tie counts' slot (required)
     """Every row's top KSEL of its n scores (FULL: n = bound, the ilog row; REINDEX: n = its compacted columns, lifted
     at the emit) -> isel / irow (the tree's final emit), by G CTAs a row (traced: MC_G or MC_G_SHORT): CTA g of row r takes keys
     [g CH, (g + 1) CH), CH = ceil(n / G); up to 4 radix rounds of 8 bits (done once the k-th key's bin is exactly the keys
@@ -511,19 +512,57 @@ def select_mc(c, hb, ctr, isrx, G, anc=None, x0=None):
                     hx.bar()
         st4 = hx.lload(sm + O_MC, I32, 4)
         q = fx.max(hx.gload(c["ibat"] + i64(r) * 4, I32), I32(0))
+        # (exact) the keys above the k-th: atomic order (a set); its ties: the lowest columns, deterministic
+        lane = t % 32
+        wv = t // 32
+        ob = sm + O_MCH
+        tcnt = I32(0)
         for i in range(i0 + t, i1, 256):
             pos = I32(-1)
             if n <= k:
                 pos = i
             else:
-                key = order_key(hx.gload(rowp + i64(i) * 4, I32)) & st4[1]   # (the resolved prefix: rounds may end early)
+                key = order_key(hx.gload(rowp + i64(i) * 4, I32)) & st4[1]
                 if ult(st4[0], key):
                     pos = hx.atomic_add(ctr + i64(r * 32), 1)
-                if key == st4[0]:
-                    tie = hx.atomic_add(ctr + i64(r * 32 + 4), 1)
-                    pos = (tie < st4[2]).select(k - st4[2] + tie, I32(-1))
+                tcnt = tcnt + (key == st4[0]).select(I32(1), I32(0))
             if pos >= 0:
                 _emit_any(c, mode, I32(0), I32(1) > I32(0), r, I32(0), q, k, I32(0), c["lvl"], c["lvl"], pos, I32(0), i)
+        if n > k:   # ties: each CTA's count -> slot[g]; the group's prefix by CTA index (no arrival order), then index order
+            need = st4[2]
+            ex = block_excl_scan(tcnt, lane, wv, ob)
+            if t == 255:
+                hx.lstore(ob + 128, ex + tcnt)
+            hx.bar()
+            tot = hx.lload(ob + 128, I32)
+            if t == 0:
+                hx.gstore(oc + i64(r * 64 + g) * 4, tot)
+                hx.wait_storecnt0()
+                hx.atomic_add(ctr + i64(MC_ROWS * 32 + r * 4), 1)
+                hx.wait_count(ctr + i64(MC_ROWS * 32 + r * 4), G, 8, acq=False)
+            hx.bar()
+            if t < 32:
+                pa = hx.gload(oc + i64(r * 64 + fx.min(lane, I32(G - 1))) * 4, I32, scope="agent")
+                pb = hx.gload(oc + i64(r * 64 + fx.min(lane + 32, I32(G - 1))) * 4, I32, scope="agent")
+                a0 = (lane < g).select(pa, I32(0)) + (lane + 32 < g).select(pb, I32(0))
+                for off in (1, 2, 4, 8, 16):
+                    a0 = a0 + a0.shuffle_xor(off, 32)
+                if lane == 0:
+                    hx.lstore(ob + 136, a0)
+            hx.bar()
+            rc = hx.lload(ob + 136, I32)
+            for base in range(i0, i1, 256):   # (uniform rc: the CTAs past `need` ties only pass the barriers)
+                i = base + t
+                f = (rc < need) & (i < i1) & ((order_key(hx.gload(rowp + i64(fx.min(i, i1 - 1)) * 4, I32)) & st4[1]) == st4[0])
+                fv = f.select(I32(1), I32(0))
+                ex = block_excl_scan(fv, lane, wv, ob)
+                if t == 255:
+                    hx.lstore(ob + 128, ex + fv)
+                hx.bar()
+                p = rc + ex
+                if f & (p < need):
+                    _emit_any(c, mode, I32(0), I32(1) > I32(0), r, I32(0), q, k, I32(0), c["lvl"], c["lvl"], k - need + p, I32(0), i)
+                rc = rc + hx.lload(ob + 128, I32)
         if g == 0:   # padding past min(n, k)
             for pp in range(fx.min(n, k) + t, k, 256):
                 _emit_any(c, mode, I32(0), I32(1) > I32(0), r, I32(0), q, k, I32(0), c["lvl"], c["lvl"], pp, I32(0), I32(-1))
@@ -677,8 +716,8 @@ def select_ord(c, hb, ctr, oc, r, g, G, n, k, vals, vstride, mode, q, ordered=Tr
 # round 0's digit is a fine linear bin of the score around the row's anchor -- bins 1..254 over [a - MA_S, a + MA_S),
 # 0 below, 255 above (a monotone digit), counted in one group round (histogram -> device atomics -> the group count).
 # The 512-th score's bin j: keys above it are the winners; of j's keys (~14, p99 ~48 at MA_S 2, all within 0.016 of
-# the 512-th score) the first `need` in device-atomic order fill the rest -- an approximate top-512 (~99% of the exact
-# set), no ranking pass; one device atomic a CTA gives both position bases. The group's CTA 0 writes the bin's centre
+# the 512-th score) the first `need` by (score desc, column asc) fill the rest -- the exact top-512 (the group's CTA 0 ranks
+# j's keys, as select_mf; > 256 keys in bin j: select_mc, exact too); one device atomic a CTA gives both position bases. The group's CTA 0 writes the bin's centre
 # as the next step's anchor. j = 0 / 255: select_mc as before (it writes the anchor then). The anchors are kept across
 # steps (step.MA_KB); the first step of a request falls back.
 MA_CTAS = 256
@@ -694,6 +733,7 @@ MA_LAYER = MC_ROWS * 256 * 4             # a REINDEX layer's MA slot (zeroed a s
 MA_SLOTS = 4                             # REINDEX layers (24 / 28 / 32 / 36): slot (Ly >> 2) & 3
 MA_KANC = 0                              # kept across steps (step.MA_KB, MA_KEEP bytes a REINDEX layer): the rows' anchors
 MA_KEEP = 64                             # [MC_ROWS] f32
+MA_LIST_BYTES = MC_ROWS * 256 * 8        # (step.MAL_OFF) select_ma's 512-th bin's (score, column) lists [MC_ROWS][256] int2: transient, shared by the REINDEX layers (they run in order)
 O_MAL = O_MCH + 1024                     # LDS: the waves' (winners, j-bin) counts [8] x 2, + 64 the CTA's bases, + 128 the
 # histogram's junk lanes
 O_HBO = O_MAL + 1024                     # (S2 hbase) [256] this CTA's offset in each bin
@@ -758,7 +798,7 @@ def select_ma_prep(c, G, kp):
 
 
 @ASTRewriter.transform
-def select_ma(c, hb, ctr, G, ma, kp):
+def select_ma(c, hb, ctr, G, ma, kp, mal):
     """A REINDEX layer's rows (module comment above), G CTAs a row as select_mc (n <= 16384: CH <= 512, 2 keys a thread
     in registers), the row groups from CTA MA_X0; select_ma_prep's values in LDS (before the scorer); ma: the layer's MA
     slot (histograms), kp: its kept slot (the anchors). Returns 1 when its picks are written, 0 when select_mc must run
@@ -829,8 +869,9 @@ def select_ma(c, hb, ctr, G, ma, kp):
         hx.bar()
         st4 = hx.lload(sm + O_MC, I32, 4)
         j = st4[0]
+        nb = st4[1]
         need = st4[2]
-        if (j >= 1) & (j <= 254):
+        if (j >= 1) & (j <= 254) & (nb <= I32(256)):   # (mfa) > 256 keys in bin j: select_mc
             done = I32(1)
             lf = hx.lload(sm + O_MAP + 16 + t * 16, I32, 4)
             wa = va & (ba > j)
@@ -866,10 +907,29 @@ def select_ma(c, hb, ctr, G, ma, kp):
                 _ma_put(c, r, wb0 + wpre + _ma_mbcnt(bw[0]), lf[0], lf[1])
             if wb:
                 _ma_put(c, r, wb0 + wpre + _popc(bw[0]) + _ma_mbcnt(bw[1]), lf[2], lf[3])
-            if ma_ & (m0 < need):
-                _ma_put(c, r, k - need + m0, lf[0], lf[1])
-            if mb_ & (m1 < need):
-                _ma_put(c, r, k - need + m1, lf[2], lf[3])
+            # (mfa) the j-bin keys (score, compacted column) -> the row's list (dense slots m0 / m1); the group's CTA 0 ranks them
+            # (score desc, column asc: rank_desc) and puts the first `need` at k - need + rank (the exact top-512)
+            lst = mal + i64(r * 256) * 8
+            if ma_:
+                hx.gstore(lst + i64(m0) * 8, fx.Vector.from_elements([xa, ia], I32))
+            if mb_:
+                hx.gstore(lst + i64(m1) * 8, fx.Vector.from_elements([xb, ib], I32))
+            hx.wait_storecnt0()
+            hx.bar()
+            if t == 0:
+                hx.atomic_add(ctr + i64((r * 8 + 7) * 4), 1)
+            if g == 0:
+                if t == 0:
+                    hx.wait_count(ctr + i64((r * 8 + 7) * 4), G, 8, acq=False)   # (the list: agent-scope loads)
+                hx.bar()
+                qm = fx.max(hx.gload(c["ibat"] + i64(r) * 4, I32), I32(0))
+                ea = lst + i64(fx.min(t, nb - 1)) * 8
+                ex = hx.gload(ea, I32, scope="agent")
+                ec = hx.gload(ea + 4, I32, scope="agent")
+                beats = rank_desc(sm, O_MFR, t, nb, order_key(ex), ec)
+                if (t < nb) & (beats < need):
+                    rl, pr_ = _ma_lift(c, r, qm, ec)
+                    _ma_put(c, r, k - need + beats, rl, pr_)
         hx.bar()   # (select_mc rewrites O_MC when this returns 0)
     return done
 
@@ -910,7 +970,7 @@ def select_mf(c, ctr, G, mf, kp):
     bin 0 / 255 take the keys below / above): one group count finds the 512-th's bin j; the keys above it take their
     positions (one device atomic a CTA for its winners | j-bin keys, then an LDS one a wave), the bin's keys (<= MF_CAP)
     go to the row's list (kp + MF_KLIST), counted (ctr[r][7]); the group's CTA 0 ranks them (score desc, column asc),
-    writes the first `need` and the 512-th (the next anchor). The same set as select_mc (ties: a legal choice). Returns
+    writes the first `need` and the 512-th (the next anchor). The exact top-512, ties to the lower column (as select_mc, which places its ties by CTA / column order). Returns
     1 when its picks are written, 0 (uniform in a group) when select_mc must run: j = 0 / 255 or > MF_CAP keys in bin j
     (TDUMPF 133K / 400K, layers 2 / 8 / 14: 0 of 12096 rows). mf: the layer's zeroed histograms [MC_ROWS][256]."""
     t, b, sm, TR = c["t"], c["b"], c["sm"], c["TR"]
@@ -985,8 +1045,7 @@ def select_mf(c, ctr, G, mf, kp):
             j = st4[0]
             nb = st4[1]
             need = st4[2]
-            apx = c["iprod"] == (I32(0) != I32(0))   # (mfapx) a FULL layer: bin j's keys approximate, no list / rank
-            if (j >= 1) & (j <= 254) & (apx | (nb <= I32(MF_CAP))):
+            if (j >= 1) & (j <= 254) & (nb <= I32(MF_CAP)):   # (> MF_CAP keys in bin j: select_mc, exact too)
                 done = I32(1)
                 # (S2 hbase) no base atomic: the positions from the histogram atomics' returns
                 q = fx.max(hx.gload(c["ibat"] + i64(r) * 4, I32), I32(0))
@@ -1008,21 +1067,18 @@ def select_mf(c, ctr, G, mf, kp):
                     pos = I32(0)
                     if isw | ism:   # (hbase26) this CTA's offset in the bin + its LDS rank there
                         pos = hx.lload(sm + O_HBO + bn * 4, I32) + hx.latomic_add_i32_rtn(sm + O_MCH + bn * 4, I32(1))
-                    mpos = pos
-                    ism_e = ism & apx & (mpos < need)   # (mfapx) the first `need` j-bin keys in atomic order
-                    if isw | ism_e:
+                    if isw:
                         _emit_any(c, I32(MODE_SEL), I32(0), I32(1) > I32(0), r, I32(0), q, k, I32(0), c["lvl"], c["lvl"],
-                                  isw.select(hx.lload(sm + O_HBA + bn * 4, I32) + pos, k - need + mpos), I32(0), i)
-                    if ism & (apx == (I32(0) != I32(0))):
-                        hx.gstore(lst + i64(mpos) * 8, fx.Vector.from_elements([x, i], I32))
+                                  hx.lload(sm + O_HBA + bn * 4, I32) + pos, I32(0), i)
+                    if ism:   # (mfx) bin j's keys -> the row's list (dense slots: the LDS ranks); ranked by the group's CTA 0 below
+                        hx.gstore(lst + i64(pos) * 8, fx.Vector.from_elements([x, i], I32))
                 hx.wait_storecnt0()
                 hx.bar()
-                if apx:
-                    if (g == 0) & (t == 0):   # (mfapx) the next anchor: bin j's centre (as select_ma)
-                        hx.gstore(kp + i64(MF_KANC) + i64(r) * 4, lo + (j.to(F32) - F32(0.5)) / inv)
-                if (t == 0) & (apx == (I32(0) != I32(0))):
+                if t == 0:
                     hx.atomic_add(ctr + i64((r * 8 + 7) * 4), 1)
-                if (g == 0) & (apx == (I32(0) != I32(0))):   # the group's CTA 0: the bin's keys, ranked
+                if (g == 0) & (t == 0):   # the next anchor: bin j's centre (as select_ma)
+                    hx.gstore(kp + i64(MF_KANC) + i64(r) * 4, lo + (j.to(F32) - F32(0.5)) / inv)
+                if g == 0:   # the group's CTA 0: the bin's keys, ranked
                     if t == 0:
                         hx.wait_count(ctr + i64((r * 8 + 7) * 4), G, 8, acq=False)   # (the list: agent-scope loads)
                     hx.bar()
@@ -1034,7 +1090,5 @@ def select_mf(c, ctr, G, mf, kp):
                         if beats < need:
                             _emit_any(c, I32(MODE_SEL), I32(0), I32(1) > I32(0), r, I32(0), q, k, I32(0), c["lvl"],
                                       c["lvl"], k - need + beats, I32(0), ec)
-                        if beats == need - 1:   # the 512-th: the row's next anchor
-                            hx.gstore(kp + i64(MF_KANC) + i64(r) * 4, ex.bitcast(F32))
         hx.bar()   # (select_mc rewrites O_MC when this returns 0)
     return done
