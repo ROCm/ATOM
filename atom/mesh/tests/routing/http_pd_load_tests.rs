@@ -983,11 +983,15 @@ async fn a_prefill_server_error_releases_only_the_prefill_binding() {
         p.wait_entered().await;
         p.respond(StatusCode::SERVICE_UNAVAILABLE.into_response());
         if matches!(kind, DispatchKind::Vllm) {
-            // vLLM's prefill is detached: the decode answers the client.
+            // vLLM sends decode beside prefill; P's failure ends D
+            // (`PrefillTask::race`), and the client gets P's 503.
             d.wait_entered().await;
-            d.respond(prefill_response());
+            let response = result(task).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            d.wait_handler_dropped().await;
+        } else {
+            drop(result(task).await);
         }
-        drop(result(task).await);
         wait_load(&p.worker, 0).await;
 
         let (selected, decision) = prefill_policy.select_with_decision(&prefill, &info).await;
