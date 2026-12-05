@@ -1026,12 +1026,35 @@ class EngineUtilityHandler:
         What is running waits. A weight update in between preempts it (see
         ``EngineCore.prepare_kv_change``), and once resumed it recomputes its
         context on the new weights, keeping the tokens and logprobs it has.
+
+        ``mode="drain"`` (``CoreManager.drained``): the scheduler stops starting
+        requests (they wait, held, until ``resume_generation``), the running ones
+        finish, and the reply says whether this engine has drained. Idempotent: the
+        manager asks again by sending it again.
         """
         args = args if isinstance(args, dict) else {}
         try:
             mode = args.get("mode", "keep")
+            if mode == "drain":
+                engine = self.engine
+                if engine._is_engine_held():
+                    # not an error reply: the manager learns which engines took it; nothing changed
+                    reply = {
+                        "cmd": PAUSE_GENERATION_CMD,
+                        "refused": "cannot drain: the engine is held (paused, weights "
+                        "offloaded, a weight sync)",
+                    }
+                else:
+                    engine.scheduler.admission_closed = True
+                    reply = {
+                        "cmd": PAUSE_GENERATION_CMD,
+                        "drained": engine.scheduler.is_finished()
+                        and not engine.has_pending_kv_work(),
+                    }
+                self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+                return reply
             if mode != "keep":
-                raise ValueError(f"unsupported pause mode {mode!r}; only 'keep'")
+                raise ValueError(f"unsupported pause mode {mode!r}; 'keep' or 'drain'")
             self.engine.pause_generation(
                 deadline=time.monotonic()
                 + _remaining_timeout(args, _KV_QUIESCE_TIMEOUT_S)
@@ -1047,6 +1070,7 @@ class EngineUtilityHandler:
     def _handle_resume_generation(self, args: dict) -> dict:
         """Let scheduling go on after ``pause_generation``."""
         self.engine.resume_generation()
+        self.engine.scheduler.admission_closed = False  # a drain ends
         reply = {"cmd": RESUME_GENERATION_CMD}
         logger.info(f"{self.label}: generation resumed")
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
