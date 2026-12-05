@@ -24,6 +24,10 @@ with atom_under_stubs() as load:
     v41_dspark = load("atom.models.deepseek_v41.dspark")
     mega = load("atom.model_ops.fused_moe.flydsl_mega_experts")
     moe = load("atom.model_ops.moe")
+    topk = load("atom.model_ops.topK")
+    quant_spec = load("atom.quant_spec")
+    expert_layout = load("atom.model_ops.fused_moe.expert_layout")
+    mori_pf = load("atom.model_ops.fused_moe.mori_prepare_finalize")
 
 ENVS = (
     "ATOM_EPLB_DECODE_STATS",
@@ -556,6 +560,45 @@ def test_wrapper_reads_no_dp_tokens_without_decode_stats(monkeypatch):
     assert len(fired) == 1
 
 
+@pytest.mark.parametrize("decode_stats", ["0", "1"])
+@pytest.mark.parametrize("published", [False, True])
+def test_a_failed_forward_commits_nothing_and_raises_its_own_error(
+    monkeypatch, decode_stats, published
+):
+    """A forward that raises neither commits load nor advances either
+    schedule, and its own exception reaches the caller: on the first forward
+    no DP sync is stashed yet (a missing sync must not mask the error), later
+    the last step's is (its tokens must not commit or advance)."""
+    monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", decode_stats)
+    monitor, manager, fired = _setup(interval=4, window=4)
+    advanced = []
+    manager._gen = iter(lambda: advanced.append(1), object())  # counts steps
+    monkeypatch.setattr(eplb, "_MANAGER", manager)
+    error = ValueError("forward failed")
+
+    @eplb.with_eplb_forward_monitor
+    def forward(runner, batch):
+        manager.monitor.record(
+            layer_id=0,
+            topk_physical=torch.tensor([[0], [1]], dtype=torch.int32),
+            num_physical=2,
+        )
+        raise error
+
+    runner = (
+        _runner(16, has_prefill=True)
+        if published
+        else SimpleNamespace(step_dp_sync=None)
+    )
+    for _ in range(3):
+        with pytest.raises(ValueError) as raised:
+            forward(runner, _batch(8, prefill=8))
+        assert raised.value is error
+    assert monitor._filled == 0 and monitor._slot == 0
+    assert advanced == [] and fired == []
+    assert manager._real_forwards == 0 and manager._group_tokens_seen == 0
+
+
 # ------------------------------------- the step's DP sync, from prepare_model
 
 
@@ -704,9 +747,47 @@ def test_decoder_layers_flag_places_every_layer(
     assert prop.fget(model) == end
 
 
-def test_dspark_draft_layers_get_no_eplb_slots(monkeypatch):
-    """EPLB never places a draft layer, so its MoE must not take redundant
-    slots (they would widen its layout off MegaMoE's fused routes)."""
+def _fusion_quant_config():
+    """V4.1's MXFP4 routed experts with an MXFP8 shared expert."""
+    mx = quant_spec.QuantType.per_1x32
+
+    def _spec(prefix, check_children=False):
+        dtype = "fp8" if "shared_experts" in prefix else "fp4x2"
+        return SimpleNamespace(
+            quant_type=mx, quant_dtype=quant_spec.d_dtypes.get(dtype), is_dynamic=False
+        )
+
+    return SimpleNamespace(get_layer_quant_config=_spec)
+
+
+@pytest.fixture
+def eplb_mori_dp(monkeypatch):
+    """A global EPLB on MoRI DP + EP (8 ranks): the config the fusion gate reads."""
+    # Distinct dtypes (the stand-in AITER's are one object).
+    monkeypatch.setattr(quant_spec, "d_dtypes", {"fp8": "fp8", "fp4x2": "fp4x2"})
+    monkeypatch.setattr(
+        topk,
+        "get_current_atom_config",
+        lambda: SimpleNamespace(
+            parallel_config=SimpleNamespace(data_parallel_size=8),
+            moe_ep_flatten_tp_across_dp=False,
+            moe_all2all_backend="mori",
+            enable_expert_parallel=True,
+            eplb_enable=True,
+            quant_config=None,
+        ),
+    )
+
+
+@pytest.mark.parametrize("fuse_mxfp8", ["0", "1"])
+def test_dspark_draft_layers_get_eplb_slots_only_with_a_fused_shared_expert(
+    monkeypatch, eplb_mori_dp, fuse_mxfp8
+):
+    """EPLB never places a draft layer, so its MoE takes no redundant slots
+    (they would widen its layout off MegaMoE's fused routes) -- unless its
+    shared expert is fused, as ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4 makes it:
+    then it keeps EPLB's layout, as before decode statistics."""
+    monkeypatch.setenv("ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4", fuse_mxfp8)
     seen = {}
 
     def _block_init(self, config, spec, prefix="", **kwargs):
@@ -715,8 +796,49 @@ def test_dspark_draft_layers_get_no_eplb_slots(monkeypatch):
 
     monkeypatch.setattr(v41_dspark.Block, "__init__", _block_init)
     config = SimpleNamespace(num_nextn_predict_layers=3)
-    v41_dspark.DraftBlock(config, SimpleNamespace(), 1, moe_quant_config=None)
-    assert seen["enable_eplb"] is False
+    v41_dspark.DraftBlock(
+        config,
+        SimpleNamespace(),
+        1,
+        prefix="mtp.1",
+        moe_quant_config=_fusion_quant_config(),
+    )
+    assert seen["enable_eplb"] is (fuse_mxfp8 == "1")
+
+
+@pytest.mark.parametrize("fuse_mxfp8", ["0", "1"])
+def test_dspark_draft_layout_passes_the_mori_v2_local_replica_check(
+    monkeypatch, eplb_mori_dp, fuse_mxfp8
+):
+    """Global EPLB, MegaMoE's MoRI dispatch outside the compact plan (no
+    LOCAL_REPLICA rows), the draft's shared expert fused or not: the draft
+    layer's layout is never the LOCAL_REPLICA that dispatch refuses. Built off
+    EPLB, a fused one would be."""
+    monkeypatch.setenv("ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4", fuse_mxfp8)
+    monkeypatch.setattr(mori_pf, "accepts_local_replica_shared_expert", lambda: False)
+    qc = _fusion_quant_config()
+    fused = topk.is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
+        qc, "mtp.1.ffn.shared_experts", "mtp.1.ffn.experts"
+    )
+    assert fused is (fuse_mxfp8 == "1")
+
+    def _layout(eplb_enabled):
+        return expert_layout.MoEExpertLayout.make(
+            num_routed=256,
+            num_fused_shared_experts=int(fused),
+            num_configured_redundant=8,
+            ep_size=8,
+            use_all2all=True,
+            eplb_enabled=eplb_enabled,
+        )
+
+    draft = _layout(v41_dspark.draft_eplb_slots(qc, "mtp.1"))
+    mori_pf.refuse_unsupported_local_replica(draft)
+    mode = expert_layout.SharedExpertMode
+    assert draft.mode is (mode.EPLB_ROUTED if fused else mode.NONE)
+    if fused:
+        with pytest.raises(NotImplementedError):
+            mori_pf.refuse_unsupported_local_replica(_layout(False))
 
 
 # --------------------------------------- MegaMoE decode capacity, EPLB layout

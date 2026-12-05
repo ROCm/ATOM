@@ -90,6 +90,10 @@ _ENV_VARS = (
     "ATOM_MORI_FP4_DISPATCH",
     "ATOM_MORI_V2",
     "ATOM_USE_TRITON_MOE_A4W4",
+    # Which layers EPLB places, so which take redundant expert slots: both
+    # place DeepSeek-V4.1's decoder layers too (`eplb_layer_end`).
+    "ATOM_EPLB_DECODER_LAYERS",
+    "ATOM_EPLB_DECODE_STATS",
 )
 
 _SMALL_FILE = 1 << 20

@@ -2868,47 +2868,50 @@ def with_eplb_forward_monitor(fn):
             return fn(self, batch, *args, **kwargs)
         monitor = manager.monitor
         monitor.on_forward_start()
-        try:
-            return fn(self, batch, *args, **kwargs)
-        finally:
-            is_dummy_run = getattr(batch, "is_dummy_run", False)
-            # Pure-prefill = has prefill tokens and no decode tokens (batches are
-            # not mixed today; the decode==0 check also future-proofs the TODO
-            # mixed batch). Local per-rank signal -- no DP sync needed, since only
-            # the (non-collective) window commit is gated; the step still advances.
-            is_pure_prefill = (
-                getattr(batch, "total_tokens_num_prefill", 0) > 0
-                and getattr(batch, "total_tokens_num_decode", 0) == 0
-            )
-            # The step's DP sync (`ModelRunner.prepare_model`), the same on
-            # every rank: its prefill OR gates the prefill schedule, its token
-            # row the decode-stats one.
-            sync = self.step_dp_sync
-            local_has_prefill = getattr(batch, "total_tokens_num_prefill", 0) > 0
-            dp_any_has_prefill = None if sync is None else sync.any_rank_has_prefill
-            # ATOM_EPLB_DECODE_STATS: the DP group's real scheduled tokens. A
-            # dummy forward (start-up warm-up, the chunk-size sweep) carries
-            # rows on every rank at once but no request: neither load nor a
-            # step. An idle DP rank's step is not a dummy forward (it schedules
-            # 0 tokens and reads the group's real ones), so every rank commits
-            # and advances on the same steps.
-            dp_group_tokens = None
-            if is_dummy_run:
-                dp_group_tokens = 0
-            elif manager.decode_stats and sync is not None:
-                dp_group_tokens = int(sync.scheduled_tokens_per_dp_rank.sum())
-            # Recording gate commits clean load on pure-prefill only (local op);
-            # with ATOM_EPLB_DECODE_STATS on every step the DP group ran tokens.
-            monitor.on_forward_end(is_dummy_run, is_pure_prefill, dp_group_tokens or 0)
-            # Step gate advances on prefill ACTIVITY (has-prefill), reduced to a
-            # group-uniform flag. Coincides with the pure-prefill commit above
-            # under the no-mixed-batch invariant (see on_forward_pass_end).
-            # With ATOM_EPLB_DECODE_STATS on the DP group's real tokens instead.
-            manager.on_forward_pass_end(
-                local_has_prefill,
-                dp_any_has_prefill,
-                dp_group_tokens=dp_group_tokens,
-            )
+        # A forward that raises commits no load and advances no schedule, and
+        # its exception propagates as raised: it may have failed before
+        # publishing the step's DP sync (`step_dp_sync` then missing or the
+        # last step's) or before every rank reached the step's collectives.
+        output = fn(self, batch, *args, **kwargs)
+        is_dummy_run = getattr(batch, "is_dummy_run", False)
+        # Pure-prefill = has prefill tokens and no decode tokens (batches are
+        # not mixed today; the decode==0 check also future-proofs the TODO
+        # mixed batch). Local per-rank signal -- no DP sync needed, since only
+        # the (non-collective) window commit is gated; the step still advances.
+        is_pure_prefill = (
+            getattr(batch, "total_tokens_num_prefill", 0) > 0
+            and getattr(batch, "total_tokens_num_decode", 0) == 0
+        )
+        # The step's DP sync (`ModelRunner.prepare_model`), the same on
+        # every rank: its prefill OR gates the prefill schedule, its token
+        # row the decode-stats one.
+        sync = self.step_dp_sync
+        local_has_prefill = getattr(batch, "total_tokens_num_prefill", 0) > 0
+        dp_any_has_prefill = None if sync is None else sync.any_rank_has_prefill
+        # ATOM_EPLB_DECODE_STATS: the DP group's real scheduled tokens. A
+        # dummy forward (start-up warm-up, the chunk-size sweep) carries
+        # rows on every rank at once but no request: neither load nor a
+        # step. An idle DP rank's step is not a dummy forward (it schedules
+        # 0 tokens and reads the group's real ones), so every rank commits
+        # and advances on the same steps.
+        dp_group_tokens = None
+        if is_dummy_run:
+            dp_group_tokens = 0
+        elif manager.decode_stats and sync is not None:
+            dp_group_tokens = int(sync.scheduled_tokens_per_dp_rank.sum())
+        # Recording gate commits clean load on pure-prefill only (local op);
+        # with ATOM_EPLB_DECODE_STATS on every step the DP group ran tokens.
+        monitor.on_forward_end(is_dummy_run, is_pure_prefill, dp_group_tokens or 0)
+        # Step gate advances on prefill ACTIVITY (has-prefill), reduced to a
+        # group-uniform flag. Coincides with the pure-prefill commit above
+        # under the no-mixed-batch invariant (see on_forward_pass_end).
+        # With ATOM_EPLB_DECODE_STATS on the DP group's real tokens instead.
+        manager.on_forward_pass_end(
+            local_has_prefill,
+            dp_any_has_prefill,
+            dp_group_tokens=dp_group_tokens,
+        )
+        return output
 
     return wrapper
 
