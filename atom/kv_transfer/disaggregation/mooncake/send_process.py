@@ -255,6 +255,10 @@ def stage_class():
             self._send_process = start(self, views)
 
         def record_kv_cache_ready(self, req_ids: list) -> None:
+            # Warmup forwards run before register_kv_caches starts the process
+            # (the KV pool's provider creates this connector early): nothing to send.
+            if self._send_process is None:
+                return
             if req_ids:
                 # Its relay thread waits on it, then tells the send process.
                 event = torch.cuda.Event(blocking=True)
