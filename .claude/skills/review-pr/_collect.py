@@ -1,24 +1,32 @@
-import os
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Copy a gated WORK dir's report into reports/PR-<pr>/: _collect.py <WORK_DIR> [PR].
+
+It copies what the gate wrote and runs nothing: the gate's own output (WORK/gates.out,
+which run_one.sh tees) becomes GATES.txt, so the verdict _publish.py posts is the one
+the gate decided, not a second run's.
+"""
+
 import pathlib
 import shutil
-import subprocess
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _lib
 
-HERE = pathlib.Path(os.path.dirname(os.path.abspath(__file__)))
+HERE = pathlib.Path(__file__).resolve().parent
 if len(sys.argv) < 2:
-    sys.exit("usage: collect.sh <WORK_DIR> [PR_number]")
-W = sys.argv[1]
+    sys.exit("usage: _collect.py <WORK_DIR> [PR_number]")
+W = pathlib.Path(sys.argv[1])
 num, _ = _lib.pr_meta(W)
 pr = sys.argv[2] if len(sys.argv) > 2 else (str(num) if num else None)
 if not pr:
     sys.exit(
-        f"cannot read PR number ({W}/pr_meta.json missing or corrupt); pass it explicitly: collect.sh {W} <PR_number>"
+        f"cannot read PR number ({W}/pr_meta.json missing or corrupt); pass it "
+        f"explicitly: _collect.py {W} <PR_number>"
     )
 
-missing = [f for f in _lib.REQUIRED if not _lib.nonempty(os.path.join(W, f))]
+missing = [f for f in _lib.REQUIRED if not _lib.nonempty(W / f)]
 if missing:
     # Validate before making the dir: a refused collect must not leave an empty dir, or it
     # gets picked up by the report index.
@@ -29,58 +37,24 @@ if missing:
 
 D = HERE / "reports" / f"PR-{pr}"
 D.mkdir(parents=True, exist_ok=True)
-
 copied = 0
 for f in _lib.REQUIRED + _lib.OPTIONAL:
-    src = os.path.join(W, f)
-    if _lib.nonempty(src):
-        shutil.copy2(src, D / f)
+    if _lib.nonempty(W / f):
+        shutil.copy2(W / f, D / f)
         copied += 1
     elif f in _lib.OPTIONAL:
         (D / f).unlink(missing_ok=True)
-
-
-# GATES.txt is this report's credibility receipt; keep it with the artifacts — write failures in too
-_proj = subprocess.run(
-    ["git", "-C", str(HERE), "rev-parse", "--show-toplevel"],
-    capture_output=True,
-    text=True,
-    check=False,
-).stdout.strip() or os.path.dirname(os.path.dirname(os.path.dirname(str(HERE))))
-res = _lib.run_gates(W, _proj)
-npass = sum(1 for _, rc, _, _ in res if rc == 0)
-lines = [f"======== {len(res)} GATES ({W}) ========"]
-for name, rc, first, full in res:
-    lines.append(
-        f"  {'✅' if rc == 0 else '❌'} {name:<12} "
-        + (
-            first
-            if rc == 0
-            else f"exit={rc}\n" + "\n".join("       " + l for l in full.split("\n"))
-        )
+# GATES.txt is this report's credibility receipt: the gate's own output, as it ran.
+if _lib.nonempty(W / "gates.out"):
+    shutil.copy2(W / "gates.out", D / "GATES.txt")
+else:
+    (D / "GATES.txt").write_text(
+        "no gate output was recorded for this report (WORK/gates.out is missing); "
+        "do not treat it as a conclusion\n",
+        encoding="utf-8",
     )
-lines.append(f"======== {npass} green / {len(res)-npass} red ========")
-(D / "GATES.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-print(f"  collected into {D}  ({copied} items, {npass}/{len(res)} green)")
-
-# Refresh the aggregate report right after collect (a manual step gets forgotten, and a
-# forgotten one leaves the report inconsistent with reality). _report.py is a dev-only tool
-# and may not ship; skip it silently when absent.
-_rep = HERE / "_report.py"
-if _rep.is_file():
-    subprocess.run([sys.executable, str(_rep)], check=False)
-if npass != len(res):
-    print(
-        f"  ⚠️ this report has {len(res)-npass} gate(s) unpassed — the index marks it; do not treat it as a conclusion"
-    )
-
-# collect is the last automatic step; the next step, git commit, is manual, and "a manual
-# step gets forgotten" is exactly why #4860 sat unstaged in the worktree. Remind explicitly
-# and point at the breakpoint detector.
+print(f"  collected into {D}  ({copied} items)")
+# reports/ is gitignored: a card is published to the PR, not committed to the repo.
 print(
-    # reports/ is gitignored: a card is published to the PR, not committed to the repo.
-    # The old instruction told the reader to run a command this skill's own .gitignore
-    # refuses, which is the same prompt-vs-reality drift check_prompt_artifacts exists for.
     f"  ↳ not published yet: python3 _publish.py {pr} --post (dry-run without --post)."
 )

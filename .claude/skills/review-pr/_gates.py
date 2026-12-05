@@ -1,31 +1,22 @@
-import os
-import subprocess
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Run the gate on a WORK dir and print it: _gates.py <WORK_DIR> [<seat name>...].
+
+The seats are the verifier seats that were launched (run_one.sh passes them; by hand,
+every seat `_panel.py seat` made). Exit 0 only when the gate is green.
+"""
+
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _lib
 
 if len(sys.argv) < 2:
-    sys.exit("usage: gates.sh <WORK_DIR> [PROJECT_ROOT]")
+    sys.exit("usage: _gates.py <WORK_DIR> [<seat name>...]")
 W = sys.argv[1]
-if len(sys.argv) > 2:
-    PROJ = sys.argv[2]
-else:
-    PROJ = subprocess.run(
-        [
-            "git",
-            "-C",
-            os.path.dirname(os.path.abspath(__file__)),
-            "rev-parse",
-            "--show-toplevel",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    ).stdout.strip()
 
 print(f"======== GATES ({W}) ========")
-res = _lib.run_gates(W, PROJ)
+res = _lib.run_gates(W, sys.argv[2:])
 npass = 0
 for name, rc, first, full in res:
     if rc == 0:
@@ -33,8 +24,8 @@ for name, rc, first, full in res:
         print(f"  ✅ {name:<12} {first}")
     else:
         print(f"  ❌ {name:<12} exit={rc}")
-        for l in full.split("\n"):
-            print(f"       {l}")
+        for line in full.split("\n"):
+            print(f"       {line}")
 nfail = len(res) - npass
 print(f"======== {npass} green / {nfail} red ========")
 sys.exit(0 if nfail == 0 else 1)

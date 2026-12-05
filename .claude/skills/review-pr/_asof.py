@@ -6,8 +6,10 @@
 An eval replays a review at a case's historical head. Everything GitHub returns is
 for today, so a replay that keeps it reads the reviews, comments and fixes that came
 later -- the answer key. The cutoff is the head commit's committer date (git, `%ct`);
-fetch.sh saves the API's own records and this module keeps only what is dated at or
-before it:
+fetch.sh saves the API's own records -- the ones that are only raw input to this
+module (renames, body edits, comment edit times, the linked issue) in a directory
+outside WORK that it deletes afterwards -- and this module keeps only what is dated at
+or before it:
 
 - reviews submitted at or before it and never edited (`submittedAt`, REST
   `submitted_at`; GitHub gives an edited review no edit time, so it is withheld);
@@ -25,6 +27,9 @@ before it:
 - the base tip: ATOM_REVIEW_BASE when the case pins one (a K3 case's `main:`), else
   the last first-parent commit of the PR's base at or before the cutoff
   (`git rev-list --first-parent --until`).
+
+pr_meta.json then names that head as headRefOid and records the cutoff in `asOf`;
+the PR's current head is not kept.
 
 Commits need no filter, but the repository holding them does: fetch.sh gives the
 agents a repository (`$WORK/repo`) with only the objects the head, that base tip and
@@ -110,15 +115,16 @@ def base_at(root, meta, limit, pinned):
     )
 
 
-def rewrite(work, head, root, pinned=""):
+def rewrite(work, raw, head, root, pinned=""):
     """Rewrite pr_meta.json, reviews.jsonl and review_comments.json in `work` as of
-    `head`; return the summary line fetch.sh prints."""
-    work = pathlib.Path(work)
+    `head`, from them and the raw records in `raw`; write pr_issue.json; return the
+    summary line fetch.sh prints."""
+    work, raw = pathlib.Path(work), pathlib.Path(raw)
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     limit = int(_scope.git(root, "show", "-s", "--format=%ct", head).decode().strip())
-    renames = read_jsonl(work / RENAMES)
+    renames = read_jsonl(raw / RENAMES)
     try:
-        edits = json.loads((work / EDITS).read_text(encoding="utf-8"))
+        edits = json.loads((raw / EDITS).read_text(encoding="utf-8"))
         node = edits["data"]["repository"]["pullRequest"]
     except (OSError, ValueError, KeyError, TypeError):
         node = None
@@ -126,13 +132,12 @@ def rewrite(work, head, root, pinned=""):
     reviews = kept(meta.get("reviews") or [], "submittedAt", limit)
     edited = {r.get("id") for r in reviews if r.get("includesCreatedEdit")}
     comments = {
-        c["node_id"] for c in kept(read_jsonl(work / ISSUE), "updated_at", limit)
+        c["node_id"] for c in kept(read_jsonl(raw / ISSUE), "updated_at", limit)
     }
     base = base_at(root, meta, limit, pinned)
     mbase = _scope.git(root, "merge-base", base, head).decode().strip()
     cutoff = datetime.datetime.fromtimestamp(limit, datetime.timezone.utc).isoformat()
     meta.update(
-        githubHeadRefOid=meta["headRefOid"],
         headRefOid=head,
         baseRefOid=base,
         title=title_at(meta.get("title"), renames, limit),
@@ -154,7 +159,7 @@ def rewrite(work, head, root, pinned=""):
     )
     inline = json.loads((work / INLINE).read_text(encoding="utf-8"))
     save(work / INLINE, kept(inline, "updated_at", limit))
-    issue = linked_at(work, limit)
+    issue = linked_at(work, raw, limit)
     return (
         f"as of {cutoff}: {len(meta['reviews'])} review(s), "
         f"{len(meta['comments'])} comment(s), {len(rows)} REST review(s) kept; "
@@ -162,15 +167,15 @@ def rewrite(work, head, root, pinned=""):
     )
 
 
-def linked_at(work, limit):
+def linked_at(work, raw, limit):
     """Write pr_issue.json as the linked issue was at `limit`, or drop it; say which."""
     (work / LINKED).unlink(missing_ok=True)
-    node = json.loads((work / ISSUE_RAW).read_text(encoding="utf-8"))
+    node = json.loads((raw / ISSUE_RAW).read_text(encoding="utf-8"))
     if not isinstance(node, dict) or not node.get("number"):
         return "none"
     if (when(node.get("createdAt")) or limit + 1) > limit:
         return f"#{node['number']} withheld: opened after the head"
-    title = title_at(node.get("title"), read_jsonl(work / ISSUE_RENAMES), limit)
+    title = title_at(node.get("title"), read_jsonl(raw / ISSUE_RENAMES), limit)
     body, how = body_at(node, limit)
     save(work / LINKED, {"number": node["number"], "title": title, "body": body or ""})
     return f"#{node['number']}, body {how}"
@@ -181,14 +186,14 @@ def save(path, data):
 
 
 def main(argv):
-    """<work> <head> <git-root> [pinned base]"""
-    if len(argv) not in (3, 4):
+    """<work> <raw records dir> <head> <git-root> [pinned base]"""
+    if len(argv) not in (4, 5):
         print(main.__doc__, file=sys.stderr)
         return 2
     try:
         print(rewrite(*argv))
     except (OSError, ValueError, KeyError, _scope.ScopeError) as exc:
-        print(f"cannot rebuild the PR as of {argv[1]}: {exc}", file=sys.stderr)
+        print(f"cannot rebuild the PR as of {argv[2]}: {exc}", file=sys.stderr)
         return 1
     return 0
 

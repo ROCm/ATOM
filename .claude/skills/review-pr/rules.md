@@ -88,9 +88,8 @@ clause against the head: every claim (what changed, what is refused, what was me
 "addressed review", "round 3", stale SHAs or commit counts); no `[skip ci]`; every PR it
 calls pending still pending (`gh pr view <N> --json state`; in a replay GitHub answers as
 of today, so that check is not made and the verdict says so).
-A failure lands on main as its permanent description. Real example (ATOM#3615, squashed
-before the setting changed as `6519b2d730`): two `[skip ci]` subjects reached main's
-commit message and main ran no CI on it.
+A failure lands on main as its permanent description. The shape: two `[skip ci]`
+subjects in a squashed body reach main's commit message, and main runs no CI on it.
 → `⚠️ PR body: "[quote]" is [false at head because file:line / history] — reword to "[proposal]"`
 
 **K2 — Text outside the diff that the diff makes false** ⚠️ (📝 when it changes nothing a user does)
@@ -100,12 +99,9 @@ changes or removes, run `git grep -n -w <name> <head>` over the whole tree -- `C
 docstrings of files the PR does not touch -- then READ every hit that is not code, and the
 comment around every code hit. A sentence that is now false is the finding; one that only
 mentions the name is not. A false default, refusal or remedy a user would follow is ⚠️.
-Real examples: ATOM#3721 widened `ATOM_DSPARK_FUSED_MARKOV_SAMPLE`; its row in
-`docs/environment_variables.md` (fixed by `87705d1a5`) and its comment in
-`atom/utils/envs.py` (`ab7e0df4c`), both outside the diff, still named one model. ATOM#3907's
-failed-write hold change left the `atom/utils/envs.py` and `scheduler.py` comments saying
-every failed receive is held (`d159d98fa`). ATOM#3510 lifted a TBO requirement that
-`recipes/TBO.md`, not in its first diff, still stated (the squash `a21556a799` fixes it).
+The shapes: a switch widened to more models while its documentation row and its
+definition's comment, both outside the diff, still name one; a changed failure rule while
+comments elsewhere still describe the old one; a lifted requirement a recipe still states.
 → `⚠️ [stale file]:[line] (outside this diff) says "[quote]", but [changed file]:[line] now [behaviour] — reword it to "[proposal]"`
 
 **K3 — Callers on the base branch's current tip of what the PR changes** 🔴/⚠️
@@ -118,12 +114,10 @@ fork's `origin` is the fork, and a stacked PR's base is another branch. READ eac
 site, Rust and tests included (`object.__new__` / `Cls.__new__` builders skip a new
 `__init__` field). A caller the base gained since the PR branched, still on the old
 shape, is the finding.
-Real examples: main's ATOM#3618 (`2610191c6`) made `flush_arrivals`/`flush_wait` required
-while ATOM#3718 was open; its padding test called the old signature (`238705d92`).
-ATOM#3353's new `__init__` field broke tests main had added with `__new__` (fixed by
-ATOM#3921, `fe9b2f03a`); ATOM#3810 the same way (fixed by ATOM#4139, `a809a8005`).
-ATOM#4082 at `154813cc9` dropped an argument of `create_worker_removal_workflow_data` that
-main's ATOM#3676 calls with three at `atom/mesh/src/core/steps/worker/local/tests.rs:394`.
+The shapes: main makes two arguments required while the PR is open, and the PR's new
+test calls the old signature; the PR's new `__init__` field breaks tests main added that
+build the object with `__new__`; the PR drops an argument a caller main gained still
+passes.
 → `🔴 [caller]:[line] on the base tip calls [name]([old shape]) but [changed file]:[line] makes it [new shape] — [failure] once merged; update the caller`
 
 **K4 — A new guard, branch or wiring no CPU-lane test pins** ⚠️
@@ -134,9 +128,8 @@ behind a module-level `importorskip` of aiter/triton/flydsl, building its state 
 real constructor or handshake rather than setting a private field. For each field a new
 guard reads, name the production line that writes it (`git grep -n '<field> =' <head>`);
 none, or a constant in every build, means the guard is dead or decided at load.
-Real examples: ATOM#3511 added its SP guards' tests only after review (`706a1b2cb`);
-ATOM#3907's `getattr(self._send_transfer, "posted", True)` had a default no production
-path reached (`d159d98fa`).
+The shapes: guards whose tests arrive only after review; a `getattr` default no
+production path reaches.
 → `⚠️ [file]:[line] [guard] — no CPU-lane test fails without it; add one in [CPU-lane file] that goes through [real writer]`
 
 **K5 — The evidence is for this head and ran** ⚠️
@@ -151,9 +144,8 @@ not `<skipped>`. A new test file must also pass alone and in any
 order (no reliance on a module another test imported). For GPU numbers, accuracy runs
 and benchmarks, check the SHA they name is the head, or that `git diff <their-sha>
 <head>` does not touch the path they measure.
-Real example: ATOM#3785 at `965518cb7` -- its new
-`tests/test_minimax_m3_fused_index_select.py` was skipped whole in `Run non-GPU unit
-tests` (`No module named 'aiter'`), so the gates it was written for had never run in CI.
+The shape: a new test file skipped whole in `Run non-GPU unit tests` (`No module named
+'aiter'`), so the gates it was written for never ran in CI.
 → `⚠️ [test] did not run in [job] at [head] ([skip reason]) — load it under the CPU-lane stub so it runs`
 
 **K6 — Host cost on the default path** ⚠️
@@ -164,7 +156,7 @@ per step) and the shapes that pass it -- per-call imports, `triton.cdiv` /
 `next_power_of_2` on the host, kwargs dicts built per layer, capability queries asked
 every step, an expensive gate term before a cheap one. Unmeasured, ask for one same-node
 A/B rather than assert a cost.
-Real example: ATOM#3723 ran four Triton host helpers every draft step (`d5a30634b`).
+The shape: Triton host helpers run every draft step.
 → `⚠️ [file]:[line] runs [work] every [step/layer] on the default path (~[x] µs/step) — decide it once at [init/bind]`
 
 **K7 — Shared code gains one mode's, one model's or one flag's state** ⚠️
@@ -174,9 +166,8 @@ block manager, IO processor, common layer, connector base), ask who reads it: `g
 feature's module behind a generic hook (registry, strategy, admission list). Same for a
 `getattr`/`hasattr` default only a test fake needs (`git grep -n <field> <head> --
 tests`). (aiter probed or its dispatch rule copied is K9.)
-Real example: ATOM#3353 added `_greedy_ids_only` to `InputOutputProcessor` and patched
-unrelated test fakes to carry it; main's CI went red, and ATOM#3921 (`fe9b2f03a`) moved
-the decision to admission.
+The shape: a shared class gains a field for one mode, and unrelated test fakes are
+patched to carry it.
 → `⚠️ [file]:[line] adds [field/branch] to shared [class] for [mode] only — move it to [module] behind [hook]`
 
 **K8 — The bug is a class: every instance, every path that carries it** ⚠️
@@ -990,7 +981,7 @@ fabricated as ATOM's own):
    code that consumes it, under every value of the flags it touches. The most frequent
    reviewer error in ATOM's logged misses is a requested fix or wording that was itself
    wrong -- a remedy taken from a stale comment (ATOM#2616), an asked-for per-step flag the
-   author threaded as a kwarg through every layer, about 0.3 µs a layer on eager (ATOM#3810).
+   author threaded as a kwarg through every layer, about 0.3 µs a layer on eager.
 
 Write the attempt into each surviving finding's `refutation`: what you opened and what it
 said. Name a file, a symbol or a command: a refutation nobody can repeat is not one.

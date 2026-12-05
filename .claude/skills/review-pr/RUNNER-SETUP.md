@@ -178,15 +178,14 @@ written to answer, and the answer is now "nothing".
    workflow's `secrets.ATOM_BOT_TOKEN` path still works and takes precedence if someone
    later prefers GitHub-managed secrets.
 
-3. **`ATOM_BOT_LOGIN=aiter-bot`** is in the same `.env`. `rocm-atom-bot` is suspended by
-   GitHub (its profile 404s to everyone else, its quota is the anonymous tier), so
-   aiter-bot is the publishing account until an appeal clears. Because the login is
-   configuration, switching back is one line in that file and no code change.
-
-   Verified on the box, through the shipping code rather than by reading the config:
-   `_publish` resolves the token, reports `BOT = aiter-bot`, and `TOK_IS_FALLBACK` is
-   `False` — i.e. it is using the configured file, not the `~/.git-credentials` fallback
-   that would otherwise post under whoever owns that file.
+3. **The login is the repo variable `ATOM_BOT_LOGIN`** (section 4), set to `aiter-bot`:
+   `rocm-atom-bot` is suspended by GitHub (its profile 404s to everyone else, its quota is
+   the anonymous tier), so aiter-bot is the publishing account until an appeal clears.
+   The workflow sets it once on the whole review job, so the review step (which counts
+   the rounds by it) and the publish step (which posts and marks as it) read the same
+   value, and it overrides any `ATOM_BOT_LOGIN` in the `.env`; one there serves a hand
+   run only, and must say the same. `_publish.py` asks GitHub whose token it holds and
+   refuses to post unless it is that login's.
 
 **Then:** anyone on `authorized.txt` (109 logins) writes `atom-bot review` on a line of
 its own in a PR comment. No `@` needed -- the trigger is text, not a mention, and it
@@ -351,10 +350,44 @@ see that skill's "How it gets invoked" section for the three cases it distinguis
 for the per-invocation override. Turning it on repo-wide is a separate decision about
 untrusted code, not a runner-setup step.
 
+## 2d. Agent sandbox (bubblewrap)
+
+Every finder and verifier runs in its own bubblewrap sandbox (`_sandbox.sh`), and
+`run_one.sh` builds one before any agent starts: a runner that cannot posts nothing and
+reports `env` ("the agent sandbox (bubblewrap) could not be set up"). The box needs:
+
+- `bwrap` (bubblewrap) 0.4 or later on `PATH`;
+- unprivileged user namespaces: `kernel.unprivileged_userns_clone=1` where that sysctl
+  exists, `kernel.apparmor_restrict_unprivileged_userns=0` on Ubuntu 24.04 and later,
+  and, in a container (srdc-24), a seccomp profile that permits `clone`/`unshare` of a
+  user namespace -- Docker's default does not;
+- the agent program and its configuration readable inside it. The sandbox sees the
+  system directories (`/usr /bin /sbin /lib* /etc`), the repository, the run's trees and
+  inputs, and `~/.config/claude-glm` (or `$XDG_CONFIG_HOME/claude-glm`); `$HOME` and
+  `/tmp` are empty and private. An agent installed or configured anywhere else needs
+  `ATOM_SANDBOX_RO` in the `.env`: the paths it must read, space-separated (setting it
+  replaces the claude-glm default, so list that too if it is needed).
+
+`preflight.sh`'s `[agent sandbox]` builds the same sandbox and starts each configured
+agent in it (`--version`). Verified on a development box (bubblewrap 0.4.0, Linux 5.10);
+**not yet on srdc-24 or box308** -- run preflight there before the first review.
+
+What an agent can reach, and cannot: it writes only its own directory (and its private
+`/tmp` and `$HOME`, gone when it ends); it reads no bot token, `~/.git-credentials`, gh
+login, runner `.env` or runner credential, and its environment holds only the model
+backend's variables, locale, proxy and `PATH` -- plus, in a live review, the run's
+read-only job token (`ATOM_AGENT_GH_TOKEN`) for the CI runs and PR state K1 and K5
+read; a replay's agents get none. Its time limit is enforced inside it, and nothing it
+started outlives it: `run_one.sh` checks each phase's sandboxes are gone before it
+reads a byte they wrote. It still shares the host's network -- the model backend is on
+it -- so it can reach GitHub anonymously and any service on the host's loopback, and
+it can read the model backend's own credentials, which it needs.
+
 ## 3. gh auth off the job environment
 
 `fetch.sh` calls `gh` to read the PR. Authenticate it under `GH_CONFIG_DIR` rather than exporting
-`GH_TOKEN`, so the headless review agent never inherits a token from its environment. Substitute
+`GH_TOKEN`. The agents' sandbox hides both anyway (section 2d); this keeps the token out of
+every other process of the job too. Substitute
 the runner's own `GH_CONFIG_DIR` from section 2 (`/mnt/md0/atom-runner/gh-config` on srdc-24,
 `/mnt/raid0/zufa/atom-runner/gh-config` on box308):
 
@@ -368,7 +401,8 @@ Expected output: `ROCm/ATOM` (or `zufayu/ATOM` while registered against the fork
 ## 4. Bot identity
 
 The account is **configuration**, not a constant: `ATOM_BOT_LOGIN` (a repo *variable*)
-names the owner of `ATOM_BOT_TOKEN`, and defaults to `aiter-bot`.
+names the owner of `ATOM_BOT_TOKEN`, and defaults to `aiter-bot`. The review job sets it
+once for every step; `check_prompts.py` refuses a step that sets its own.
 
 It was a hard-coded literal until `rocm-atom-bot` was suspended by GitHub seven days
 after it was created — `users/rocm-atom-bot` returns 404 to anyone else, while its own

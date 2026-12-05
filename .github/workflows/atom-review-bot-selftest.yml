@@ -31,7 +31,20 @@ jobs:
           persist-credentials: false
 
       - name: Install test deps
-        run: python3 -m pip install --quiet pytest jsonschema
+        run: python3 -m pip install --quiet pytest jsonschema pyyaml
+
+      # The panel's shell test runs the review agents' real sandbox (_sandbox.sh), as the
+      # runner does. ubuntu-latest has no bubblewrap and, from 24.04, AppArmor refuses an
+      # unprivileged user namespace; give the lane both, and prove one opens. A lane
+      # where it cannot fails the panel test instead of skipping it.
+      - name: Agent sandbox (bubblewrap)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --unshare-all --share-net --ro-bind / / --proc /proc --dev /dev true
 
       - name: check_prompts passes
         run: python3 .claude/skills/review-pr/check_prompts.py

@@ -17,12 +17,16 @@ by hand, before and after, and kept only if it helps.
    and the base branch's tip of that time; the linked issue as it was then. For a K3 case
    add `ATOM_REVIEW_BASE=<full sha of main:>`, the base tip the PR met, where the caller
    that breaks is. The Scope line says it is a historical head (GitHub's file list is for
-   the PR's current head, so git and `pr.diff` are compared alone). The agents work in a
+   the PR's current head, so it is not fetched, and git and `pr.diff` are compared alone);
+   the API's raw records dated after the head never reach WORK. The agents work in a
    repository `fetch.sh` builds (`$WORK/repo`) holding only the objects of that head, that
-   base tip and the heads of the reviews kept, with no remote and no FETCH_HEAD, and with
-   this skill (without `evals/`) and `REVIEW.md` copied in. GitHub itself answers as of
-   today, so the prompts tell the agents to make no GitHub lookup in a replay (K1's state
-   of another PR, K5's CI runs); nothing technically stops an agent that makes one.
+   base tip and the heads of the reviews kept, with no remote, no FETCH_HEAD and no
+   reflog, and with this skill (without `evals/` and `reports/`) and `REVIEW.md` copied
+   in; each agent's sandbox (`_sandbox.sh`) holds that repository and not the checkout the
+   run started from, and `gh` in it has no token. GitHub itself answers as of today, so
+   the prompts tell the agents to make no GitHub lookup in a replay (K1's state of
+   another PR, K5's CI runs); the sandbox shares the network, so nothing technically
+   stops an anonymous one.
 2. A miss is **found** when a finding on the card names the case's `at` file (and line,
    where the case gives one) and the defect `bug` describes, whatever its wording. A
    finding the verifiers killed or held back does not count.
@@ -49,6 +53,11 @@ the precision a change to the skill must not lower. Cite the PR comment or commi
 each row.
 
 ## Adding a case
+
+A case is held out: no shipped prose (`rules.md`, `SKILL.md`, `REVIEW.md`, `prompts/`,
+`references/`) names its PR, its `head` or `main` commit, or gives its answer --
+`check_prompts.py` refuses the numbers and commits. A miss written into `rules.md` as an
+example is retired from here; it cannot be both.
 
 Every miss a human or a later round finds goes in, with the head it was missed at, the
 `file:line` where the defect is, its `rules.md` family K class, how it was confirmed (the

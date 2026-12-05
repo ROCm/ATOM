@@ -202,33 +202,77 @@ def check_no_self_trigger():
     return 0
 
 
-def check_publish_has_bot_env():
-    """The publish step must carry the bot token, or it posts nothing and says so late.
+def _yaml():
+    """PyYAML, or None. The selftest lane installs it and runs every check below that
+    reads YAML; a runner without it skips them, on a tree that lane already checked."""
+    try:
+        import yaml
+    except ImportError:
+        return None
+    return yaml
 
-    _publish.py falls back to ~/.git-credentials when ATOM_BOT_TOKEN(_FILE) is unset, and
-    the runner has no such file -- gh is authenticated under GH_CONFIG_DIR and the .env is
-    machine facts only. So a publish step without the mapping finishes the entire review
-    and then fails at the last line, and the PR gets a "nothing was posted" notice instead
-    of a card. Every run. The port dropped the mapping aiter's workflow carries on this
-    exact step, five sibling steps kept theirs, and nothing compared them.
+
+def check_publish_has_bot_env():
+    """The publish step must carry the bot token, and the review job one login.
+
+    Without the token mapping the step finishes the entire review and then fails at the
+    last line, and the PR gets a "nothing was posted" notice instead of a card. The login
+    is read twice in the job -- the review step counts the rounds by it (_scope.py), the
+    publish step posts and marks as it -- so it is set once, on the job, from the repo
+    variable; a step that sets its own is a second source that can disagree, as the
+    runner's .env once did for the review step alone.
     """
+    y = _yaml()
     miss = _missing(WORKFLOW)
-    if miss:
-        print(f"\u23ed\ufe0f  check_publish_has_bot_env: skipped \u2014 not yet built: "
-              f"{[q.name for q in miss]}")
+    if miss or y is None:
+        why = "PyYAML is not installed" if y is None else f"not yet built: {miss}"
+        print(f"\u23ed\ufe0f  check_publish_has_bot_env: skipped \u2014 {why}")
         return 0
-    wf = WORKFLOW.read_text(encoding="utf-8")
-    m = re.search(r"\n(      - name: [^\n]*post the review card[^\n]*\n(?:.*?\n)*?)      - name: ", wf)
-    if not m:
-        print("\u274c no publish step found in the workflow to check")
+    job = y.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["review"]
+    steps = job.get("steps") or []
+    bad = []
+    if (job.get("env") or {}).get("ATOM_BOT_LOGIN") != "${{ vars.ATOM_BOT_LOGIN }}":
+        bad.append("the review job does not set ATOM_BOT_LOGIN from vars.ATOM_BOT_LOGIN")
+    own = [st.get("name") for st in steps if "ATOM_BOT_LOGIN" in (st.get("env") or {})]
+    if own:
+        bad.append(f"{own} set their own ATOM_BOT_LOGIN, a second source for the login")
+    publish = [st for st in steps if "_publish.py" in str(st.get("run", ""))]
+    if not publish or any("ATOM_BOT_TOKEN" not in (st.get("env") or {}) for st in publish):
+        bad.append("the publish step does not map ATOM_BOT_TOKEN -- it would run the "
+                   "whole review and then fail to post, every time")
+    if bad:
+        print("\u274c " + "; ".join(bad))
         return 1
-    step = m.group(1)
-    missing = [v for v in ("ATOM_BOT_TOKEN", "ATOM_BOT_LOGIN") if v not in step]
-    if missing:
-        print(f"\u274c the publish step does not map {missing} -- it would run the whole "
-              "review and then fail to post, every time")
+    print("\u2705 the publish step maps the bot token; the review job has one login")
+    return 0
+
+
+def check_evals_held_out():
+    """An eval case scores the skill only while the skill does not hold its answer. No
+    case's PR number (`#N`), head or main commit may appear in the prose the reviewer
+    reads: rules.md, SKILL.md, REVIEW.md, prompts/ and references/. A miss becomes either
+    an eval case or a rules.md example, never both (SKILL.md)."""
+    y = _yaml()
+    cases = HERE / "evals" / "cases.yaml"
+    if y is None or not cases.exists():
+        why = "PyYAML is not installed" if y is None else "no evals/cases.yaml"
+        print(f"\u23ed\ufe0f  check_evals_held_out: skipped \u2014 {why}")
+        return 0
+    rows = [c for group in y.safe_load(cases.read_text(encoding="utf-8")).values()
+            for c in (group or [])]
+    marks = {f"#{c['pr']}": re.compile(rf"#{c['pr']}\b") for c in rows}
+    marks.update({str(c[k]): re.compile(re.escape(str(c[k])))
+                  for c in rows for k in ("head", "main") if c.get(k)})
+    prose = [HERE / "rules.md", HERE / "SKILL.md", HERE.parents[2] / "REVIEW.md"]
+    prose += sorted((HERE / "prompts").glob("*.md")) + sorted((HERE / "references").glob("*"))
+    hits = [f"{f.name}:{n} names {mark}"
+            for f in prose if f.is_file()
+            for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1)
+            for mark, pat in marks.items() if pat.search(line)]
+    if hits:
+        print(f"\u274c eval cases are named in the reviewer's prose: {'; '.join(hits[:5])}")
         return 1
-    print("\u2705 the publish step maps the bot token and login")
+    print(f"\u2705 no eval case ({len(rows)}) is named in the reviewer's prose")
     return 0
 
 
@@ -344,9 +388,9 @@ def check_runner_label_matches():
 
 def check_publish_needs_post_flag():
     """_publish.py's only closure against posting with excess write access is its missing
-    `--post` flag: on the self-hosted box it falls back to ~/.git-credentials, a human PAT
-    with repo write access, and posts over plain curl -- so GITHUB_TOKEN permission scoping
-    does not stop it from posting at all. Today the workflow grants the review job only
+    `--post` flag: on the self-hosted box it posts with the bot's own token
+    (ATOM_BOT_TOKEN or ATOM_BOT_TOKEN_FILE) over plain curl -- so GITHUB_TOKEN permission
+    scoping does not stop it from posting at all. Today the workflow grants the review job only
     `contents: read`, so that fallback never has write access to use. If the workflow is ever
     changed to grant `issues: write` or `pull-requests: write` anywhere, GITHUB_TOKEN stops
     being irrelevant to _publish.py's reach, and the invocation MUST pass --post explicitly
@@ -399,10 +443,10 @@ def check_publish_review_is_advisory():
                   f"workflow's permissions mean")
             bad += 1
     posts = re.findall(r'_api\(\s*f?"([^"]+)"\s*,\s*method="POST"', src)
-    if posts != ["pulls/{pr}/reviews"]:
-        print(f"❌ _publish.py's POST call sites are {posts}; expected exactly one, "
-              f"pulls/{{pr}}/reviews -- the card is published as a review with inline "
-              f"comments, not as a top-level issue comment")
+    if posts != ["pulls/{pr}/reviews", "pulls/{pr}/reviews/{rid}/events"]:
+        print(f"❌ _publish.py's POST call sites are {posts}; expected a pending review "
+              f"opened (pulls/{{pr}}/reviews) and submitted (.../reviews/{{rid}}/events) "
+              f"-- the card is published as a review, not as a top-level issue comment")
         bad += 1
     if '"event": "COMMENT"' not in src:
         print("❌ _publish.py does not set event COMMENT on the review it builds")
@@ -414,40 +458,61 @@ def check_publish_review_is_advisory():
 
 
 def check_anchors_are_structured():
-    """A review is all-or-nothing: one comment GitHub will not take refuses the summary and
-    every other comment with it, and a comment on the wrong line lands in the author's
-    working view. So build a review over a synthetic diff and assert what comes out: a
-    comment only at a finding's own `file`/`line` inside a hunk, single-line, never moved
-    by a `path:line` in its text; a finding the diff does not reach linked at the commit
-    its line was checked at, its text kept; the PR text neither anchored nor linked."""
+    """GitHub decides where a finding lands, from its own file and line. Post a verdict
+    to a fake GitHub that takes a thread on one line only, and assert: a thread is
+    offered only for a line of the head, at the finding's own file and line whatever its
+    text names; a refused one is stated in the summary beside its permalink; a base-tip
+    finding is never offered and links the base tip; the PR text is neither."""
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("_publish", HERE / "_publish.py")
     pub = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(pub)
-    diff = "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -10,2 +10,3 @@\n ten\n+eleven\n twelve\n"
-    sha = "b" * 40
+    head, base = "b" * 40, "a" * 40
     findings = [
-        {"file": "x.py", "line": 11, "at": sha, "problem": "p", "text": "x.py:11 see y.py:3"},
-        {"file": "x.py", "line": 900, "at": sha, "problem": "p", "text": "x.py:900 is context"},
-        {"file": "PR body", "line": None, "at": None, "problem": "p", "text": "x.py:10 body"},
+        {"file": "x.py", "side": "head", "line": 11, "at": head, "problem": "p",
+         "text": "x.py:11 see y.py:3"},
+        {"file": "x.py", "side": "head", "line": 900, "at": head, "problem": "p",
+         "text": "x.py:900 is context"},
+        {"file": "z.py", "side": "base", "line": 4, "at": base, "problem": "p",
+         "text": "z.py:4 a caller main gained"},
+        {"file": "PR body", "side": "head", "line": None, "at": None, "problem": "p",
+         "text": "x.py:10 body"},
     ]
-    card = {"review": "Review: x", "what": "x", "validation": "Validation (advisory): x",
-            "findings": findings}
-    review = pub.build_review("1", card, diff, sha)
+    v = {"review": "Review: x", "what": "x", "validation": "Validation (advisory): x",
+         "head": head, "findings": findings}
+    offered, sent = [], {}
+
+    def api(path, method="GET", body=None):
+        if method == "POST" and path == "pulls/1/reviews":
+            return {"id": 1, "node_id": "R"}
+        if method == "POST":
+            sent.update(body)
+            return {"html_url": "u"}
+        return []
+
+    def graphql(query, variables):
+        offered.append((variables["path"], variables["line"]))
+        took = offered[-1] == ("x.py", 11)
+        return {"data": {"addPullRequestReviewThread": {"thread": {"id": "T"}} if took else None}}
+
+    pub._api, pub._graphql, pub.TOK = api, graphql, "t"
+    pub._user = lambda: {"login": pub.BOT}
+    ok, _ = pub.do_post("1", v)
+    body = sent.get("body", "")
     bad = []
-    if [(c["path"], c["line"]) for c in review["comments"]] != [("x.py", 11)]:
-        bad.append(f"comments at {[(c['path'], c['line']) for c in review['comments']]}")
-    if any("start_line" in c or c.get("side") != "RIGHT" for c in review["comments"]):
-        bad.append("a comment is not a single RIGHT-side line")
-    if f"/blob/{sha}/x.py#L900" not in review["body"] or "x.py:900 is context" not in review["body"]:
-        bad.append("an out-of-diff finding is not linked beside its own text")
-    if review["body"].count("/blob/") != 1:
-        bad.append("the PR text was linked")
+    if not ok or offered != [("x.py", 11), ("x.py", 900)]:
+        bad.append(f"threads offered at {offered}")
+    if f"/blob/{head}/x.py#L900" not in body or "x.py:900 is context" not in body:
+        bad.append("a refused finding is not stated beside its permalink")
+    if f"/blob/{base}/z.py#L4" not in body:
+        bad.append("a base-tip finding is not linked at the base tip")
+    if body.count("/blob/") != 2 or "- `x.py:11`" not in body:
+        bad.append("the PR text was linked, or the thread is not indexed")
     if bad:
-        print("\u274c _publish.py anchors from something other than file/line: %s" % "; ".join(bad))
+        print(f"\u274c _publish.py anchors from other than file/side/line: {'; '.join(bad)}")
         return 1
-    print("\u2705 anchors and links come from each finding's file and line alone")
+    print("\u2705 GitHub decides each thread, at the finding's own file and line")
     return 0
 
 
@@ -476,6 +541,7 @@ def main():
     bad += check_publish_needs_post_flag()
     bad += check_publish_review_is_advisory()
     bad += check_anchors_are_structured()
+    bad += check_evals_held_out()
     print(f"{'OK' if bad == 0 else 'REFUSED'}: {bad} check(s) failed")
     return bad
 

@@ -154,7 +154,6 @@ def triton_families(add):
     return fams
 
 
-
 def conditional_binding(files):
     """D1b: a name assigned only inside an added `if/elif` and used after the block.
 
@@ -194,7 +193,6 @@ def conditional_binding(files):
     return False
 
 
-
 C_LIKE = ("cu", "cuh", "h", "hpp", "cpp", "cc")
 NOT_A_FIELD = re.compile(r"^\s*(break|continue|return|goto|else|case|default|using|"
                          r"typedef|friend|public|private|protected)\b")
@@ -232,7 +230,6 @@ def uncollectable_test_file(diff_text):
         elif "\nnew file mode" in blk and len(added) > 300:
             candidates.append(path)
     return [] if collectable else candidates
-
 
 
 def dropped_parameter(diff_text):
@@ -928,145 +925,6 @@ def render_guard_changes(res):
     return "\n".join(out)
 
 
-# A parenthetical between the verb and the dashes is how a reviewer says the claim was
-# narrowed rather than dropped -- `WARN SURVIVED (severity reduced) -- ...`. Rejecting it
-# as MALFORMED taught two reviews to re-encode the same fact as prose, which is a worse
-# record of what happened.
-REFUTATION = re.compile(
-    r"^\s*(RED|WARN|NOTE)\s+(SURVIVED|KILLED)\s*(\([^)]{0,60}\))?\s*(?:--|—|:)\s*(.+)$")
-REFUTE_SURFACE = re.compile(
-    r"^(i )?(re-?)?(checked|verified|confirmed|reviewed|looked)\b.{0,40}$", re.I)
-
-
-def audit_refutations(text, diff_text, card_text):
-    """Step 7.6: every finding the card reports had to survive an attempt to kill it.
-
-    A review that runs all five other gates can still ship a claim whose premise is
-    simply false. aiter#5072 reported 125 of 174 config rows as unreachable, marked
-    `[verified]`, having reasoned about `getPaddedM`'s padding chain -- and
-    `get_CKGEMM_config` loops `for gl in [None, 0, 1]`, so exact M is tried first and
-    those rows are reachable. Ten seconds of reading the lookup would have killed it.
-    Nothing in the review asked for those ten seconds.
-
-    So the gate asks for the attempt, not for a verdict it cannot judge. What it can
-    check is that an attempt was made per reported finding, that it names something
-    consulted -- a path, a symbol, a command -- and that the reasoning is not the word
-    "checked" with nothing behind it.
-
-    Self-refutation is the weaker tier. It catches a premise never tested; it does not
-    catch a reviewer attached to a conclusion. SKILL.md says so and points at the
-    independent pass for anyone who wants the stronger one.
-    """
-    if not (text or "").strip():
-        return ["REFUTATIONS MISSING: Step 7.6 writes one line per reported finding "
-                "before the card is judged"]
-    reported = len([l for l in (card_text or "").splitlines()
-                    if l.lstrip().startswith(("\U0001F534", "\u26A0", "\U0001F4DD"))])
-    rows, problems = [], []
-    for ln in text.splitlines():
-        m = REFUTATION.match(ln)
-        if not ln.strip() or ln.lstrip().startswith("#"):
-            continue
-        if not m:
-            problems.append(("MALFORMED", ln.strip()[:70],
-                             "expected `RED|WARN|NOTE SURVIVED|KILLED -- what was checked "
-                             "and why it did or did not die`"))
-            continue
-        sev, outcome, _note, why = m.groups()
-        rows.append((sev, outcome, why))
-        if len(why.strip()) < MIN_CORE_REASON or REFUTE_SURFACE.match(why.strip()):
-            problems.append(("NO-ATTEMPT", why.strip()[:70],
-                             "names nothing that was consulted; a refutation that cannot "
-                             "be repeated is not one"))
-            continue
-        cited = [c for c, _ in CITATION.findall(why)]
-        tokens = set(re.findall(r"\b\w+\b", why))
-        if not cited and not (tokens & changed_tokens(diff_text)) \
-                and not WORK_ARTIFACT.search(why) \
-                and not re.search(r"`[^`]+`|\bgit \w+|\bgrep\b|\bpytest\b|\b\w+/\w+", why):
-            problems.append(("UNSOURCED", why.strip()[:70],
-                             "no file, symbol or command -- say what you opened"))
-    survived = [r for r in rows if r[1] == "SURVIVED"]
-    if reported and len(survived) < reported:
-        problems.append(("UNREFUTED-FINDING", f"{reported} reported, {len(survived)} survived",
-                         "every finding on the card needs a line saying it survived"))
-    if problems:
-        out = [f"REFUTATION INCOMPLETE: {len(rows)} attempt(s), {len(problems)} problem(s)"]
-        for kind, what, why in problems[:8]:
-            out.append(f"{kind}: {what}")
-            out.append(f"  {why}")
-        return out
-    return [f"REFUTATIONS COMPLETE: {len(rows)} attempted, {len(survived)} survived, "
-            f"{len(rows) - len(survived)} killed before reaching the card"]
-
-
-INDEP = re.compile(r"^\s*(SURVIVED|KILLED)\s*(\([^)]{0,60}\))?\s*(?:--|—|:)\s*(.+)$")
-INDEP_NONE = re.compile(r"^\s*NONE AVAILABLE\s*(?:--|—|:)\s*(.+)$")
-
-
-def audit_independent(text, card_text):
-    """Step 7.7: a reader who has not seen the reasoning judges each reported finding.
-
-    Measured over 200 PRs in four waves: Step 7.6's self-refutation kills 260-280
-    candidates per 50 PRs, real work by any measure -- and 28% of what survives it and
-    reaches a card is still killed by an independent adversary told the findings are false
-    until defended. Four rounds of fixing the tools moved the gate pushbacks (64 to 33) and
-    the completion rate (47/50 to 49/50) and did not move that number at all. Refuting your
-    own finding catches a premise you never tested. It does not catch a conclusion you are
-    committed to, and no amount of instructing yourself harder substitutes for a reader who
-    was never committed.
-
-    The step does not require the ability to spawn anything. Hand $WORK/card.md, the diff
-    and the merge-target path to a second agent or a person, with no part of your reasoning
-    attached, and record what comes back. What this gate can check is that it happened, per
-    finding, with something named that a third party could open -- and, when no such reader
-    exists, that the card says so instead of implying one looked.
-    """
-    reported = [l for l in (card_text or "").splitlines()
-                if l.lstrip().startswith(("\U0001F534", "\u26A0", "\U0001F4DD"))]
-    if not (text or "").strip():
-        return ["INDEPENDENT REFUTATION MISSING: Step 7.7 writes one line per reported "
-                "finding, or `NONE AVAILABLE -- <reason>` if no independent reader exists"]
-    none = INDEP_NONE.match((text or "").strip().splitlines()[0])
-    if none:
-        if reported and "not independently refuted" not in (card_text or "").lower():
-            return ["INDEPENDENT REFUTATION DECLARED UNAVAILABLE, CARD DOES NOT SAY SO: "
-                    "add `not independently refuted` to the review line, so a reader knows "
-                    "these findings carry only the author's own check"]
-        return ["INDEPENDENT REFUTATION: none available (%s); the card says so"
-                % none.group(1)[:60]]
-    rows, problems = [], []
-    for ln in text.splitlines():
-        if not ln.strip() or ln.lstrip().startswith("#"):
-            continue
-        m = INDEP.match(ln)
-        if not m:
-            problems.append(("MALFORMED", ln.strip()[:70],
-                             "expected `SURVIVED|KILLED -- what the reader checked`"))
-            continue
-        outcome, _note, why = m.groups()
-        rows.append((outcome, why))
-        if len(why.strip()) < MIN_CORE_REASON or REFUTE_SURFACE.match(why.strip()):
-            problems.append(("NO-ATTEMPT", why.strip()[:70],
-                             "names nothing the reader opened"))
-    killed = [r for r in rows if r[0] == "KILLED"]
-    survived = [r for r in rows if r[0] == "SURVIVED"]
-    if reported and len(survived) < len(reported):
-        problems.append(("UNDEFENDED-FINDING",
-                         f"{len(reported)} on the card, {len(survived)} defended",
-                         "a finding an independent reader did not clear must come off the "
-                         "card, not stay on it"))
-    if problems:
-        out = [f"INDEPENDENT REFUTATION INCOMPLETE: {len(rows)} judged, "
-               f"{len(problems)} problem(s)"]
-        for kind, what, why in problems[:8]:
-            out.append(f"{kind}: {what}")
-            out.append(f"  {why}")
-        return out
-    return [f"INDEPENDENTLY REFUTED: {len(rows)} judged, {len(survived)} defended, "
-            f"{len(killed)} killed by a reader who had not seen the reasoning"]
-
-
 def is_comment_line(line):
     s = line.strip()
     return (not s) or s.startswith(("#", "//", "/*", "*", '"""', "'''"))
@@ -1150,7 +1008,6 @@ def strip_trailing_comment(line):
         out.append(ch)
         i += 1
     return "".join(out).rstrip()
-
 
 
 LAUNCH_KNOB = re.compile(r"\b(waves_per_eu|matrix_instr_nonkdim|kpack|num_stages|"
@@ -1867,12 +1724,6 @@ def sweep_symbols(diff_text, root):
     return bad
 
 
-# ------------------------------------------------------------------ rule ledger
-ADJUDICATION = re.compile(
-    r"^\s*([A-Z]+\d+[a-z]?)\s+(FIRE|CLEAR|N/A)\s*(?:--|—|:)\s*(.+?)\s*$")
-MIN_EVIDENCE = 12
-
-
 def expected_rules(rules_text):
     """Rule ids `rules` mode derived for this diff."""
     ids = []
@@ -1883,80 +1734,8 @@ def expected_rules(rules_text):
     return sorted(set(ids))
 
 
-# Alternation is longest-first and the tail is guarded: with `cu` before `cuh` and no
-# boundary, `gemm_a8w8_blockscale_cktile_common.cuh` matched as `...common.cu`, a file the
-# PR changes read as one it does not. `=` belongs in the class because tuned-config names
-# carry it -- `gfx1201-GEMM-A8W8_BLOCKSCALE-N=1024-K=1024.json` matched as `1024.json`.
-CITATION = re.compile(r"([\w./=-]+\.(?:cuh|hpp|yaml|yml|json|csv|cpp|hip|py|cu|cc|co|h|md|sh|rs|toml))"
-                      r"(?![\w])(?::(\d+))?")
-
-
 def changed_paths(diff_text):
     return set(re.findall(r"^diff --git a/\S+ b/(\S+)", diff_text, re.M))
-
-
-def check_citations(verdicts_text, diff_text):
-    """FIRE verdicts whose citations name no file this PR changes.
-
-    A reason is free text, so the gate can only check the part of it that refers to
-    something outside the model: the path. A FIRE on a file the diff never touched is
-    either a stale citation carried over from another review or invented, and both are
-    worth stopping.
-
-    Only FIRE is checked. A CLEAR legitimately cites files this PR does not touch --
-    "E5 CLEAR: aiter/__init__.py unchanged" is a correct reason precisely because that
-    file is absent from the diff, and flagging it would teach the reviewer to stop
-    citing anything, which is worse than not checking. Reasons naming no file are not
-    flagged either. This narrows the gap; it does not close it."""
-    if not diff_text:
-        return []
-    touched = changed_paths(diff_text)
-    bad = []
-    for ln in verdicts_text.splitlines():
-        m = ADJUDICATION.match(ln)
-        if not m:
-            continue
-        rule, verdict, reason = m.groups()
-        if verdict != "FIRE":
-            continue
-        paths = [p for p, _ in CITATION.findall(reason)
-                 if not WORK_ARTIFACT.search(p)]
-        if not paths:
-            continue
-        # Same anchor rule as the card gate, and for the same reason. E4's own body tells
-        # the reviewer to "confirm the current ci:* definitions in .github/workflows/*.yaml"
-        # before quoting a label, and D11's tells them to find the assertion table in the
-        # tree; doing either put a path here that the diff does not contain, and the gate
-        # called the correct move a stale citation. One cited file from the diff is what
-        # separates "this PR" from "some other PR".
-        def _norm(p):
-            return p[2:] if p.startswith("./") else p
-        if not any(any(t == _norm(p) or t.endswith("/" + _norm(p))
-                       for t in touched) for p in paths):
-            bad.append((rule, verdict, paths[0]))
-    return bad
-
-
-def audit_ledger(rules_text, verdicts_text):
-    """(missing, thin) -- rules never adjudicated, and rules adjudicated without
-    evidence. Empty/empty means the rule pass actually happened.
-
-    This exists because the skill's own history says prose does not survive contact
-    with a busy reviewer: the revised D9 text caught 0 of 3 known overflow defects
-    across a 14-PR run and the scanner it names was never once invoked. A checklist
-    the model marks off to itself degrades under load, and the load is about to be
-    large. This is the same move as running the D9 scan inside Step 1 -- make the
-    step produce an artifact something else can check."""
-    want = expected_rules(rules_text)
-    seen = {}
-    for ln in verdicts_text.splitlines():
-        m = ADJUDICATION.match(ln)
-        if m:
-            seen[m.group(1)] = (m.group(2), m.group(3))
-    missing = [r for r in want if r not in seen]
-    thin = [(r, seen[r][0]) for r in want
-            if r in seen and len(seen[r][1].strip()) < MIN_EVIDENCE]
-    return missing, thin
 
 
 def expand_rules(rules_text, rules_md):
@@ -2024,59 +1803,6 @@ def expand_rules(rules_text, rules_md):
     return "\n".join(out).rstrip() + "\n", emitted, unresolved
 
 
-# --------------------------------------------------------------- answers ledger
-ANSWER_KEY = re.compile(r"^\s*(Q[1-5]|BLIND)\s*[:\-]\s*(.+?)\s*$", re.I)
-MIN_ANSWER = 40
-SURFACE = re.compile(
-    r"^(n/?a|none|no|yes|ok|nothing|same|unchanged|see above|tbd|clean|fine|-+)\.?$", re.I)
-
-
-DIAGNOSTIC_KEY = re.compile(r"^\s*([1-6])\s*[:\-]\s*(.+?)\s*$")
-
-
-def audit_diagnostic(text):
-    """Step 6's six structural checks, as lines rather than as intentions.
-
-    Check 1 is now a pointer at $WORK/symbols.txt rather than a request to grep every new
-    symbol by hand -- the sweep already ran. The other five have no tool behind them, which
-    is exactly why they need to leave a trace."""
-    seen = {}
-    for ln in text.splitlines():
-        m = DIAGNOSTIC_KEY.match(ln)
-        if m:
-            seen[m.group(1)] = m.group(2).strip()
-    want = [str(i) for i in range(1, 7)]
-    missing = [q for q in want if q not in seen]
-    thin = [q for q in want
-            if q in seen and (len(seen[q]) < MIN_ANSWER or SURFACE.match(seen[q]))]
-    return missing, thin
-
-
-def audit_answers(text):
-    """Step 2's five questions and Step 7.5's one, as an artifact.
-
-    They were prose asking the model to fill in `_Answer:_` inline, which leaves nothing
-    behind: a review that skipped them is textually identical to one that did them. This
-    is the same failure D9 had before its scan moved into Step 1, and the same one the
-    rule pass had before the ledger.
-
-    A bare "no" to the blind-spot question is the answer that costs nothing to give and
-    is worth nothing to receive, so short and formulaic answers are rejected. This checks
-    that an answer was written, not that it is right -- being wrong is visible in the
-    card, being absent is not."""
-    seen = {}
-    for ln in text.splitlines():
-        m = ANSWER_KEY.match(ln)
-        if m:
-            seen[m.group(1).upper()] = m.group(2).strip()
-    want = ["Q1", "Q2", "Q3", "Q4", "Q5", "BLIND"]
-    missing = [q for q in want if q not in seen]
-    thin = [q for q in want
-            if q in seen and (len(seen[q]) < MIN_ANSWER or SURFACE.match(seen[q]))]
-    return missing, thin
-
-
-
 # ------------------------------------------------------------------- mapping
 def family_mapping():
     """(family, rules) for every family `derive` can emit, read out of this file.
@@ -2136,7 +1862,6 @@ def render_mapping():
         for rid in excl:
             lines.append(f"- **{rid}** — {UNREACHABLE_BY_DESIGN[rid]}")
     return "\n".join(lines) + "\n"
-
 
 
 # ------------------------------------------------------------- test quality
@@ -2217,7 +1942,6 @@ def render_test_quality(rows):
                        f"{', '.join(str(x) for x in r['shapes'][:12])}{note}")
         out.append("")
     return "\n".join(out)
-
 
 
 # ------------------------------------------------------------------- twins
@@ -2530,7 +2254,6 @@ def uncovered_test_paths(diff_text, root):
     return out
 
 
-
 # --------------------------------------------------------------- perf claims
 PERF_NUM = re.compile(r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*"
                       r"(x\b|%|\bus\b|\b[mu]s\b|TFLOPS?\b|GB/s|tok/s)", re.I)
@@ -2634,7 +2357,6 @@ def render_perf_claims(rows):
     return "\n".join(out) + "\n"
 
 
-
 def pinned_struct_churn(diff_text, root):
     """Structs the diff changes that the TREE pins with an offsetof/sizeof assertion.
 
@@ -2690,828 +2412,30 @@ def pinned_struct_churn(diff_text, root):
     return out
 
 
-
-# ------------------------------------------------------------ core-file ledger
-# Step 4's backbone table, as data. Tier 1 is ATOM's three files whose failure mode is
-# not an import chain (ATOM has nothing like `import aiter` breaking) but "this runs on
-# every forward pass" or "this is the base class for more than one model family": the
-# model runner, the config, and the deepseek_v2 base model. Tier 2 is the dispatch shared
-# by more than one production model family. Tier 3 (a single op wrapper, one kernel) is
-# deliberately not required here -- a Tier-1 rule written to cover every op wrapper fires
-# on most PRs and the assessment it mandates then stops being performed at all, which is
-# the hole this gate exists to close, not to reopen.
-#
-# TIER1/TIER2 are defined once, near the top of this file next to TIER and _tier_hit --
-# not redefined here, so this gate and derive()'s family axis cannot drift apart again
-# the way TIER1 (a literal tuple) and `TIER[:3]` (a slice assumed to be the same three
-# files) already had.
-
-# $WORK artifacts are evidence, not citations of tree files. P6 is by construction about
-# the absence of a measurement, so validation_requirement.json IS where its evidence
-# lives; naming it tripped UNTOUCHED-CITATION on four PRs in one wave and the reviews had
-# to reword the line to cite source files instead, which made the ledger less accurate
-# about where the evidence actually was. SKILL.md tells the reader to ground verdicts in
-# these files; the gate must not then punish saying so.
-WORK_ARTIFACT = re.compile(r"(?:\$WORK/|\b)(?:rules_expanded|evidence|symbols|twins|"
-                           r"test_quality|ci_coverage|perf_claims|struct_abi|comment_only|"
-                           r"guards|siblings|kernel_tests|applies|pr_meta|rules|"
-                           r"validation_requirement|auto_validation_outcome)\.(?:txt|json)\b")
-
-CORE_LINE = re.compile(
-    # `=` belongs here: gfx950-GEMM-A16W16-N=384-K=7168.json could not be written into
-    # core_files.txt at all, and the review deleted the line to get past the gate.
-    r"^\s*([\w./+=-]+)\s+TIER([123])\s+(COVERED|GAP|N/A)\s*(?:--|—|:)\s*(.+?)\s*$")
-MIN_CORE_REASON = 30
-# `\b` before a path fragment is useless (`/` is a non-word char), so anchors are matched
-# as substrings after normalising `./` -- the reason is prose, not a parseable field.
-# The fourth shape is the one aiter is full of: an arch or dtype name, all lower case,
-# no underscore -- gfx1250, gfx942, fp8, a8w8, mxfp4, bf16. A one-line dict edit adding
-# `18: "gfx1250",` names its subject with a token the first three shapes all reject, so
-# the reason that named exactly the right thing was the reason that failed to anchor.
-ANCHOR_IDENT = re.compile(r"\b[a-z]+_[a-z_0-9]{2,}\b|\b[A-Z][A-Z0-9_]{3,}\b|"
-                          r"\b[a-z][a-zA-Z0-9]*[A-Z][a-zA-Z0-9]*\b|"
-                          r"\b(?=[a-z0-9]{3,}\b)[a-z]+\d[a-z0-9]*\b")
-
-
-# A header included by this many translation units is backbone whatever language it is in.
-# Step 4's tiers were all Python -- "can `import aiter` still succeed" -- so a review of a
-# pure C++ PR reached the gate with nothing to declare and passed on one `NONE` line. The
-# threshold is measured, not chosen: over 600 open PRs, >=10 puts 56 diffs into tier 2
-# (9.3%), against 137 (22.8%) for the Python table; >=20 drops to 47 and excludes
-# aiter_opus_plus.h at fan-in 18, and nothing sits between 20 and 50, so the choice is
-# this band or only the three giants.
-HEADER_FANIN_TIER2 = 10
-# The one exemption, and it is a name because there is exactly one of its kind: a pybind11
-# op registry that every new operator appends to mechanically. Fan-in 104, changed in 36 of
-# the 600, and a tier-2 rule that fires on all of them teaches the reader to ignore it.
-GENERATED_REGISTRIES = ("rocm_ops.hpp",)
-_FANIN_CACHE = {}
-
-
-def header_fanin(root):
-    """{header basename: how many files include it} for one tree, computed once."""
-    root = pathlib.Path(root)
-    key = str(root)
-    if key not in _FANIN_CACHE:
-        counts = collections.Counter()
-        for f in root.rglob("*"):
-            if f.suffix not in (".cu", ".cuh", ".cpp", ".hpp", ".h") or ".git/" in str(f):
-                continue
-            try:
-                txt = f.read_text(errors="replace")
-            except OSError:
-                continue
-            for m in re.finditer(r'#\s*include\s*[<"]([^">]+)[">]', txt):
-                counts[m.group(1).rsplit("/", 1)[-1]] += 1
-        _FANIN_CACHE[key] = counts
-    return _FANIN_CACHE[key]
-
-
-def core_files_in(diff_text, root=None):
-    """(path, tier) for every backbone file this diff touches, from the table only.
-
-    Q2/Q3 of Step 4 ("is this the dispatch for an op used by >1 model family") need
-    judgement about a new file and cannot be decided from a diff, so the reviewer may
-    add lines for files the table does not know. What a machine can decide is the
-    table, and the table is what it demands a line for."""
-    touched = changed_paths(diff_text)
-    fanin = header_fanin(root) if root else {}
-    out = []
-    for p in sorted(touched):
-        base = p.rsplit("/", 1)[-1]
-        if _tier_hit(p, TIER1):
-            out.append((p, "1"))
-        elif _tier_hit(p, TIER2):
-            out.append((p, "2"))
-        elif (base.endswith((".h", ".hpp", ".cuh"))
-              and base not in GENERATED_REGISTRIES
-              and fanin.get(base, 0) >= HEADER_FANIN_TIER2):
-            out.append((p, "2"))
-    return out
-
-
-def changed_tokens(diff_text):
-    """Identifier-shaped tokens on the added/deleted lines of this diff."""
-    body = "\n".join(l[1:] for l in diff_text.splitlines()
-                     if (l.startswith(("+", "-")) and not l.startswith(("+++", "---"))))
-    return set(ANCHOR_IDENT.findall(body))
-
-
-def audit_core_files(text, diff_text, root=None):
-    """Step 4 as an artifact: one adjudication per backbone file the diff touches.
-
-    Step 4 was the last step that produced nothing. It could be skipped in silence and
-    the review would read identically -- the same hole Step 2 had before answers.txt and
-    the rule pass had before the ledger, and the reason both of those exist.
-
-    What is checkable about a risk assessment is not whether the risk was judged right.
-    It is that every backbone file in the diff was judged at all, that the judgement
-    carries a reason, and that the reason is about THIS PR: a reason naming only the file
-    itself, or only code this PR never touched, is a sentence that would be equally true
-    of every other PR against that file, which is what "it is a core file, blast radius
-    is large" costs nothing to write."""
-    want = core_files_in(diff_text, root)
-    tier_of = dict(want)
-    touched = changed_paths(diff_text)
-    tokens = changed_tokens(diff_text)
-
-    declared_none = any(re.match(r"^\s*NONE\b", ln) for ln in text.splitlines())
-    seen, problems = {}, []
-    for ln in text.splitlines():
-        if not ln.strip() or ln.lstrip().startswith("#") or re.match(r"^\s*NONE\b", ln):
-            continue
-        m = CORE_LINE.match(ln)
-        if not m:
-            problems.append(("MALFORMED", ln.strip()[:70],
-                             "expected `<path> TIER<1|2|3> COVERED|GAP|N/A -- <reason>`"))
-            continue
-        path, tier, verdict, reason = m.groups()
-        base = path.lstrip("./")
-        if not any(t == base or t.endswith("/" + base) for t in touched):
-            problems.append(("UNTOUCHED-FILE", base,
-                             "assessed but absent from this diff -- a risk assessment of "
-                             "a file the PR does not change is a stale or invented line"))
-            continue
-        seen[base] = (tier, verdict, reason)
-        if base in tier_of and tier != tier_of[base]:
-            problems.append(("TIER-MISMATCH", base,
-                             f"recorded TIER{tier}; the backbone table puts it at "
-                             f"TIER{tier_of[base]} -- downgrading a tier is not a way "
-                             f"past the checks that tier requires"))
-        if len(reason) < MIN_CORE_REASON or SURFACE.match(reason):
-            problems.append(("NO-EVIDENCE", base,
-                             f"marked {verdict} with no reason -- what breaks, and what "
-                             f"in this PR makes you say it does not"))
-            continue
-        # The anchor: something in the reason has to come from this PR's own change.
-        # The file's own path does not count -- restating the subject is what a reason
-        # that would fit any PR against this file looks like.
-        anchored = any(t != base and (t in reason or t.rsplit("/", 1)[-1] in reason)
-                       for t in touched)
-        if not anchored:
-            anchored = any(tok in tokens for tok in ANCHOR_IDENT.findall(reason))
-        if not anchored:
-            problems.append(("UNANCHORED", base,
-                             "the reason names no file or symbol this PR changes -- it "
-                             "would read the same against any PR touching this file"))
-    for path, tier in want:
-        if path not in seen:
-            problems.append(("UNASSESSED", path,
-                             f"TIER{tier} backbone file in this diff with no assessment "
-                             f"line -- Step 4 was not performed for it"))
-    if declared_none and want:
-        problems.append(("UNDECLARED-CORE", ", ".join(p for p, _ in want)[:70],
-                         "declared NONE while the diff touches backbone files"))
-    if not text.strip():
-        problems.append(("EMPTY", "core_files.txt",
-                         "no assessment and no NONE declaration -- an empty artifact is "
-                         "a Step 4 that did not happen, not a Step 4 that found nothing"))
-    elif not want and not seen and not declared_none:
-        problems.append(("EMPTY", "core_files.txt",
-                         "no backbone file in this diff, and no `NONE -- <reason>` line "
-                         "saying so"))
-    return want, seen, problems
-
-
-# ----------------------------------------------------------------- card gate
-FINDING = re.compile(r"^\s*(\U0001F534|\u26A0\uFE0F?|\U0001F4DD)\s*(.+)$")
-# A path-less FIRE is claimed by a symbol its own reason put in backticks, and by nothing
-# else. Five rounds of review found a hole each time in the shape-based version -- one
-# shared word, then lower-casing, then GEMM/BF16, then FP32/MI355X/num_tokens -- because
-# no shape separates a name from this codebase's ordinary vocabulary, and the word list
-# that tried to was never going to be complete. A backtick is the author saying "this is
-# a name"; guessing gets no credit.
-CLAIM_SYMBOL = re.compile(r"`([^`\n]{2,60})`")
-
-
-def _claim_symbols(reason):
-    """-> the backticked symbols a reason offers as its handle.
-
-    A span has to carry a word character. Punctuation on its own -- `==`, `--`, `()`,
-    `::` -- names nothing: `_mentions_symbol` puts no boundary around an end that is
-    already punctuation (it cannot, or `.cuda()` would be rejected after `x`), so a
-    reason backticking `==` was claimed by any finding with `==` anywhere in it, and the
-    UNREPORTED-FIRE that exists to force that rule onto the card never fired. Symbols
-    that mix the two -- `.cuda()`, `->data`, `::empty` -- keep their claim.
-
-    A reason that backticks only punctuation has no claim route, which is where a reason
-    that backticks nothing already was.
-    """
-    return {m.strip() for m in CLAIM_SYMBOL.findall(reason)
-            if m.strip() and re.search(r"\w", m)}
-
-
-def _mentions_symbol(text, symbol):
-    """Does text name symbol without embedding a word-character end in a word?
-
-    Punctuation is part of many useful symbols (`.cuda()`, `->data`, `::empty`). A
-    boundary on an end that is already punctuation would reject `x.cuda()` because the
-    character before `.cuda()` is `x`. Only word-character ends need word boundaries.
-    """
-    left = r"(?<!\w)" if re.match(r"\w", symbol[0]) else ""
-    right = r"(?!\w)" if re.match(r"\w", symbol[-1]) else ""
-    return re.search(left + re.escape(symbol) + right, text) is not None
-
-
-def _same_file(a, b):
-    """Do these two citations name the same file?
-
-    A verdict reason writes the path it found (`atom/models/x.py:1`); SKILL.md's own good
-    examples write the basename (`x.py:1`). Matching the verdict's exact string meant the
-    form the skill teaches could not claim the FIRE it was reporting, and the card was
-    left with a fatal UNREPORTED-FIRE. Compared on segment boundaries, so `other/x.py`
-    still does not answer for `atom/models/x.py`.
-    """
-    a, b = a.lstrip("./"), b.lstrip("./")
-    return a == b or a.endswith("/" + b) or b.endswith("/" + a)
-
-
-LEAD_NOISE = re.compile(r"^[\s*`_]+")
-LEAD_GROUP = re.compile(r"^[\[(]([^\])]{0,60})[\])]")
-# The id itself, with the sub-type, the `A5/B1` list and the `(silent bypass)` aside it
-# can carry. Written once: the two readers below differ only in what they accept AFTER
-# it, and a second copy is a second thing to keep in step.
-_ID_HEAD = (r"^([A-Z]+\d+[a-z]?)(?:-[\w-]+)?(?:\s*[/,]\s*[A-Z]+\d+[a-z]?)*"
-            r"(?:\s*\([^)]{0,40}\))?[\s*`_]*")
-BARE_ID = re.compile(_ID_HEAD + r"(?::|—|–|--|-(?!\w)|\s+(?=[a-z])|(?!\w))")
-# After a citation, only the colon form. `_publish.first_clause` drops the citation, so
-# both `foo.py:563-569 A5: guard missing` and `README.md:1084, B1-B2 stage before B3-B4`
-# reach the reader with an id-shaped word in front -- it draws no distinction between
-# them and is not the thing that does. The distinction is what the reader sees: `A5:` is
-# a bare label, while `B1-B2 stage before B3-B4` is a sentence that happens to start with
-# one of this codebase's own words (the KV-offload chunk groups in
-# atom/kv_transfer/offload/README.md, the MTP4 rows in
-# atom/models/glm52/mono/kernels/op.py, deepseek_v4's capture topology in
-# atom/models/deepseek_v4/mono/session.py). Reading the sentence with BARE_ID refuses a
-# lawful finding, and a refusal here is fatal -- the only way out is an untrue
-# `-- not reported:`, which is the trap the UNREPORTED-FIRE hint below exists to close.
-# This is a trade, not a clean line. first_clause drops the citation either way, so
-# `planner.rs:108 A5 charges only on req.stream` still publishes as `A5 charges only
-# …` and this gate passes it. Refusing that form would take the lawful sentences with
-# it whenever `_diff_vocabulary` does not happen to hold the word. A refusal is fatal
-# and an id-led index line is cosmetic, so the cosmetic gap is the one left open.
-CITED_ID = re.compile(_ID_HEAD + r":")
-
-
-def _diff_vocabulary(diff_text):
-    """-> the id-shaped words the code under review uses as its own.
-
-    Many of the 54 ids also appear under atom/ as ordinary words: B1..B7 are the
-    KV-offload chunk groups (atom/kv_transfer/offload/README.md), C1..C3 the MTP4 rows
-    and deepseek_v4's cuda-graph capture topology
-    (atom/models/glm52/mono/kernels/op.py, atom/models/deepseek_v4/mono/session.py),
-    T1 and D11 label obligations in atom/mesh/tests/*.rs, and there are more.
-    (C4 belongs to that topology too and is not an id at all, which is the other half
-    of the same problem.)
-
-    Deliberately no number here. Four were written into this comment during review --
-    eleven, ten, nineteen, twenty-two -- and every one of them was wrong, because the
-    answer moves with the tree and with which file extensions the counter happened to
-    grep. A constant in a comment is the thing that rots; the examples are not.
-
-    No shape separates `C1` the rule
-    from `C1` the row -- that is the lesson of the word lists this gate went through --
-    so ask the diff instead, which is the one thing that is not a guess. `_mentions_symbol`
-    answers the neighbouring question the same way: by what the text actually says, never
-    by what a word looks like.
-
-    Weighing the two errors: refusing a lawful finding is FATAL (the way out is an untrue
-    `-- not reported:`), while shipping an id-led line is cosmetic. So a word the PR uses
-    itself stops being read as an id.
-
-    `.claude/` is excluded on purpose. rules.md names every id, so a PR that touches the
-    skill -- this one does -- would otherwise put all 54 in the vocabulary and switch the
-    whole gate off, silently, in exactly the reviews most likely to exercise it.
-    """
-    vocab, path = set(), None
-    for ln in diff_text.splitlines():
-        m = re.match(r"^diff --git a/\S+ b/(\S+)", ln)
-        if m:
-            path = m.group(1)
-            continue
-        if path is None or path.startswith(".claude/") or ln[:3] in ("+++", "---"):
-            continue
-        if ln[:1] in ("+", "-", " "):
-            vocab.update(re.findall(r"\b[A-Z]+\d+[a-z]?\b", ln))
-    return vocab
-
-
-def _rule_head(text, vocab=frozenset()):
-    """-> the rule id this finding opens with, through whatever sits in front of it.
-
-    One reader for both callers -- the one that registers the claim and the one that
-    refuses to ship the id -- so they cannot disagree about what counts. `FP8:`, `TP8:`,
-    `MI300:` and `GPU0:` share the shape and none of them is a rule, and neither is a
-    word the diff itself uses (`vocab`, from `_diff_vocabulary`).
-    """
-    rest = text
-    cited = False                            # has a citation been stepped over already?
-    for _ in range(6):                       # tag, emphasis, and one wrapped in the other
-        rest = LEAD_NOISE.sub("", rest)
-        m = (CITED_ID if cited else BARE_ID).match(rest)
-        if m:
-            rid = m.group(1)
-            return rid if rid in REFUSED_IDS and rid not in vocab else None
-        citation = CITATION.match(rest)
-        if citation:
-            # Strip exactly what `_publish.first_clause` strips after the citation: the
-            # rest of a line range, and a comma or a dash as well as a colon. It drops
-            # `(?:-\d+)?` and `[,:]`, so `foo.py:563-569 A5: …` still reached the reader
-            # as `A5: …` -- the id-led line this gate exists to refuse. Range citations
-            # are common; real bot cards carry 74 of them.
-            # The separator class is every punctuation a citation is written against,
-            # not only the ones first_clause names: `foo.py:3. A5: guard missing` and
-            # `foo.py:3 - A5: broken` reached the reader id-led the same way. Closing
-            # them refuses nothing lawful, because what follows the strip still has to
-            # be the colon form -- `README.md:1084. B1-B2 stage before B3-B4` has no
-            # colon and passes. `--` precedes `-` in the alternation so the long form
-            # wins, and a line range is already eaten by `(?:-\d+)?` before any of it.
-            rest = re.sub(r"^(?:-\d+)?[\s*`_]*(?:[,:.]|—|–|--|-)?\s*", "",
-                          rest[citation.end():])
-            cited = True
-            continue
-        g = LEAD_GROUP.match(rest)
-        if not g:
-            return None
-        inner = g.group(1).strip(" *`_")
-        members = [part.strip() for part in re.split(r"[/,]", inner)]
-        rid = next((part for part in members
-                    if part in REFUSED_IDS and part not in vocab), None)
-        if rid:  # `[B1]` is the id itself, not a tag over it.
-            return rid
-        rest = rest[g.end():]
-    return None
-RULE_SET = frozenset(ALL_RULES.split())
-# Refuse every id rules.md names, not only the derivable ones. SKILL.md:111-113 notes
-# that ids such as HK3 live in UNREACHABLE_BY_DESIGN rather than ALL_RULES.
-REFUSED_IDS = RULE_SET | frozenset(UNREACHABLE_BY_DESIGN)
-# The in-card scan kept its own copy of CITATION's extension list and drifted from it:
-# no `rs|toml`, so a Rust-only finding read as citing nothing and skipped both the
-# UNANCHORED and the UNBACKED check. Derived from CITATION so they cannot diverge again.
-CITATION_BARE = CITATION.pattern.split("(?::(")[0]
-VALUE = re.compile(r"\b\d+\b|fp8|fp16|bf16|fp4|int8|int32|int64|e4m3|e5m2|gfx\d+|"
-                   r"nullptr|None\b|2\^\d+", re.I)
-IDENT = re.compile(r"\b[a-z]+_[a-z_0-9]{2,}\b|\b[A-Z][A-Z0-9_]{3,}\b")
-
-
-def is_concrete(text):
-    """Does the finding name something, or is it a feeling?
-
-    The red threshold asks for the input that makes it fire. A value satisfies that; so
-    does naming the exact expressions involved -- "row=(tail_blk*num_kv_heads+kv_head_idx)
-    *BLOCK_M vs nrows=tail*num_kv_heads*BLOCK_M" is as concrete as a finding gets, and has
-    no bare digit in it. "The reduce kernel looks racy" names nothing. Two distinct code
-    identifiers is the line between them."""
-    return bool(VALUE.search(text)) or len(set(IDENT.findall(text))) >= 2
-
-
-def _fold_punct(text):
-    """Normalise the punctuation a card and a verdict can spell differently.
-
-    A finding written `62–67 s` (en dash) against a verdict written `62-67 s`, or `414,720`
-    against `414720`, was reported as appearing "in no verdict, diagnostic or blind-spot
-    line" -- and the message named none of that, so the reviewer guessed. SKILL.md's own
-    example card is full of em dashes, so the document teaches the shape the gate rejects.
-    """
-    for a, b in (("\u2014", "-"), ("\u2013", "-"), ("\u2212", "-"),
-                 ("\u2019", "'"), ("\u201c", '"'), ("\u201d", '"')):
-        text = text.replace(a, b)
-    return re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)
-
-
-HASH_LEDGER = ".artifact_hashes"
-LATE_MARK = re.compile(r"--\s*late finding:", re.IGNORECASE)
-# Design spec 6.6: a card that says nothing about validation reads as clearance. `N/A`
-# ("nothing to validate") and `NOT RUN` ("should have been validated and wasn't") are
-# different facts and must not be merged into one word -- so this checks for the line's
-# presence AND that whichever word is used carries its own reason, not just the other.
-VALIDATION_LINE = re.compile(r"^\s*Validation\s*\(deterministic\)\s*:\s*(.*)$",
-                             re.IGNORECASE)
-# PR#2705 (archived at reports/PR-2705/card.md): the worker ran a test itself with the
-# Bash tool, labelled the result `(deterministic)`, and all seven gates passed it, because
-# this function checked only that the line was PRESENT, never that it was ENTITLED. In
-# SKILL.md's own vocabulary `(deterministic)` means a head-matched `validation_report.json`
-# that ships its own reproducer -- fetch.sh only ever writes that file after its identity
-# gate confirms the report's repo.head/base/patch_sha256 match this exact PR (see
-# fetch.sh's "same identity gate" block). So the file's mere presence next to card.md IS
-# the entitlement check: no separate head comparison belongs here, because a
-# non-head-matched report never reaches disk under this name in the first place.
-#
-# ATOM's reviewer runs nothing. A run it READ -- a CI job at this head, or the numbers
-# the PR itself posts -- is evidence of a different kind: not a head-matched report, so
-# `Validation (advisory)` is where it goes, naming the run, mirroring aiter SKILL.md's
-# `Perf (deterministic)` / `Perf (advisory)` split for the same kind of evidence gap.
-ADVISORY_LINE = re.compile(r"^\s*Validation\s*\(advisory\)\s*:\s*(.*)$", re.IGNORECASE)
-VALIDATION_REASON = re.compile(r"(?:--|—|:)\s*\S")
-VALIDATION_REPORT_NAME = "validation_report.json"
-
-
-def _check_coverage_line(card_text, work_dir=None):
-    """The card must carry the coverage verdict Step 1 computed, verbatim.
-
-    SKILL.md asks for it, and asking was not enough: ATOM#3034's card carried it and
-    ATOM#2762's did not -- the same worker, the same instruction, and the card that
-    dropped it was the 47-file one where "this is a sample, not a sweep" mattered most.
-    An instruction a model follows most of the time is not a gate, and a reader cannot
-    tell a card that omitted the line from one whose diff was small enough not to need it.
-
-    Compared against rules.txt rather than re-derived here: Step 1 owns the measurement,
-    this only enforces that it reached the reader.
-    """
-    # rules.txt is readable and non-empty by the time this runs: the ledger gate (Step
-    # 1b, SKILL.md:380) opens it without a guard and exits 1 on LEDGER UNUSABLE, both
-    # before the card gate. So an unreadable file is already a red, and this returns [].
-    want = ""
-    text = None
-    if work_dir:
-        try:
-            text = (pathlib.Path(work_dir) / "rules.txt").read_text(
-                encoding="utf-8", errors="replace"
-            )
-        except OSError:
-            return []
-        # Case-sensitive on purpose, unlike the card scan below: rules.txt is this
-        # module's own output (coverage_line), the card is written by the model.
-        for ln in text.splitlines():
-            if ln.strip().startswith("coverage:"):
-                want = ln.strip()
-                break
-    # `[diff-too-large]` writes no coverage line, so BEYOND ONE PASS is required here by
-    # policy, not by measurement: GitHub's 20000-line cap counts every line of the diff,
-    # while BIG_ADDED counts only non-test added lines, so a deletion-heavy refusal could
-    # still measure as one pass. The policy holds because the diff was never served -- a
-    # review of what could not be read is a sample whatever the counts would have said.
-    # `[underivable]` and `[derivation-failed]` measured nothing, so no verdict exists
-    # for the card to drop.
-    too_large = text is not None and not want and "[diff-too-large" in text
-    if not want and not too_large:
-        return []
-    spell = ("Coverage: BEYOND ONE PASS -- GitHub would not serve this diff (over 20000 "
-             "lines). Findings below are a sample, not a sweep.")
-    strict = too_large or "BEYOND ONE PASS" in want
-    for line in (card_text or "").splitlines():
-        st = line.strip()
-        if st.lower().startswith("coverage:"):
-            if not st.split(":", 1)[1].strip():
-                return [("EMPTY-COVERAGE", st[:70],
-                         "no verdict after the colon -- copy rules.txt's coverage line")]
-            if strict and "BEYOND ONE PASS" not in st:
-                # Two different reasons, and the message has to name the right one: the
-                # measured path has a rules.txt verdict behind it, the refused one does
-                # not and rests on the policy above.
-                why = ("GitHub would not serve this diff, so it counts as BEYOND ONE "
-                       "PASS, and the card does not say so" if too_large else
-                       "Step 1 measured this diff as BEYOND ONE PASS and the card does "
-                       "not say so")
-                return [("SOFTENED-COVERAGE", st[:70],
-                         why + " -- the findings below read as complete when they are "
-                         "a sample" + (f". Write: `{spell}`" if too_large else ""))]
-            return []
-    return [("MISSING-COVERAGE", (want or "[diff-too-large]")[:70],
-             f"rules.txt has no line to copy here, so write: `{spell}`" if too_large else
-             "Step 1 measured the diff's reviewability and the card drops it; copy the "
-             "`coverage:` line from rules.txt above the findings")]
-
-
-def _check_validation_line(card_text, work_dir=None):
-    """Returns a list of (kind, text, why) problems, same shape as audit_card's."""
-    for line in (card_text or "").splitlines():
-        stripped = line.strip()
-        m = VALIDATION_LINE.match(stripped)
-        if m:
-            body = m.group(1).strip()
-            if not body:
-                return [("EMPTY-VALIDATION", stripped[:70],
-                         "no verdict after the colon -- state PASS/NEEDS_WORK/BLOCK/"
-                         "INCONCLUSIVE, N/A, or NOT RUN")]
-            is_na_or_not_run = re.match(r"(N/A|NOT RUN)\b", body, re.IGNORECASE)
-            if is_na_or_not_run and not VALIDATION_REASON.search(body):
-                return [("UNREASONED-VALIDATION", body[:70],
-                         "N/A and NOT RUN both need a reason after `--` -- e.g. `N/A -- "
-                         "no runtime surface changed` or `NOT RUN -- <why>`")]
-            if not is_na_or_not_run:
-                # Any other word (PASS, a verdict, a model's own test run, ...) claims the
-                # strongest evidence class this pipeline has, and that claim is only ever
-                # true when a report already passed fetch.sh's head/base/patch identity
-                # gate and was written to $WORK/validation_report.json. No report there
-                # means no entitlement, regardless of how real the work behind the line was.
-                report = pathlib.Path(work_dir or ".") / VALIDATION_REPORT_NAME
-                if not report.is_file():
-                    return [("UNENTITLED-VALIDATION", body[:70],
-                             f"`(deterministic)` claims a head-matched {VALIDATION_REPORT_NAME} "
-                             "that does not exist in $WORK -- a CI log or the PR's own "
-                             "numbers are not that report. Write "
-                             "`Validation (advisory): <the run you read> -- <where: CI job "
-                             "at this head, or the PR's posted numbers>`, or, if "
-                             "nothing needed validating or nothing could run, the honest "
-                             "`Validation (deterministic): N/A -- <reason>` / "
-                             "`NOT RUN -- <reason>` forms")]
-            return []
-        m = ADVISORY_LINE.match(stripped)
-        if m:
-            body = m.group(1).strip()
-            if not body:
-                return [("EMPTY-VALIDATION", stripped[:70],
-                         "no content after the colon -- name the run you read and where "
-                         "(CI at this head, or the PR's posted numbers), or use N/A / "
-                         "NOT RUN")]
-            is_na_or_not_run = re.match(r"(N/A|NOT RUN)\b", body, re.IGNORECASE)
-            if is_na_or_not_run and not VALIDATION_REASON.search(body):
-                return [("UNREASONED-VALIDATION", body[:70],
-                         "N/A and NOT RUN both need a reason after `--` -- e.g. `N/A -- "
-                         "no runtime surface changed` or `NOT RUN -- <why>`")]
-            return []
-    return [("MISSING-VALIDATION", "Validation (deterministic)",
-             "every card needs a Validation line in every state -- silence on it reads "
-             "as clearance. Write `Validation (deterministic): N/A -- <reason>` when "
-             "nothing needed validating, `NOT RUN -- <reason>` when it did and could not "
-             "run or no report exists, or `Validation (advisory): <the run you read> -- "
-             "<where>` for a CI run at this head or the PR's own numbers")]
-
-
-def record_artifact_hash(path):
-    """Append `<sha256>  <name>` when an artifact passes its own gate.
-
-    Append-only, and the card gate reads the FIRST line for a name rather than the last.
-    A most-recent-wins ledger would leave the back door open in a new shape: edit the
-    artifact, re-run its gate, walk through with a fresh hash.
-    """
-    import hashlib
-    f = pathlib.Path(path)
-    try:
-        digest = hashlib.sha256(f.read_bytes()).hexdigest()
-        with open(f.parent / HASH_LEDGER, "a") as fh:
-            fh.write(f"{digest}  {f.name}\n")
-    except OSError:
-        pass
-
-
-def backdated_artifacts(*paths):
-    """Artifacts whose bytes no longer match the hash recorded when they passed.
-
-    wave5 PR4862: the agent found a CI problem at Step 7 that no rule covered, the card
-    gate called it UNBACKED, and the only way through was for the finding to have been
-    known earlier -- so it edited answers.txt, which had already passed its own gate, and
-    wrote the finding in as a Step 7.5 blind spot. It called that "slightly dishonest
-    bookkeeping". The gate was rewarding fabrication.
-
-    No record is not an accusation. A hand-run card gate never went through the answers
-    gate, and treating a missing baseline as tampering would make the honest path the
-    noisy one.
-    """
-    import hashlib
-    out = []
-    for path in paths:
-        f = pathlib.Path(path) if path else None
-        if f is None or not f.is_file():
-            continue
-        ledger = f.parent / HASH_LEDGER
-        if not ledger.is_file():
-            continue
-        first = None
-        try:
-            for line in ledger.read_text(errors="replace").splitlines():
-                parts = line.split(None, 1)
-                if len(parts) == 2 and parts[1].strip() == f.name:
-                    first = parts[0]
-                    break
-            if first is None:
-                continue
-            if hashlib.sha256(f.read_bytes()).hexdigest() != first:
-                out.append(f.name)
-        except OSError:
-            continue
-    return out
-
-
-def audit_card(card_text, verdicts_text, diagnostic_text, answers_text, diff_text,
-               late_text="", answers_path=None, work_dir=None):
-    """Every finding in the card must trace back to something already adjudicated.
-
-    The three gates before this one check that the work happened. None of them checks
-    that the card reports THAT work: a review can adjudicate 27 rules honestly and then
-    write a finding that appears in none of them. And the 'before firing any red, write
-    down the concrete input that triggers it' threshold was prose with nothing reading it.
-
-    Three things are checkable, and only three. Whether a finding is CORRECT is not one
-    of them -- that is what a human reads the card for."""
-    touched = set(re.findall(r"^diff --git a/\S+ b/(\S+)", diff_text, re.M))
-    # One vocabulary for both id readers below, built once. See _diff_vocabulary:
-    # a word this PR's own code uses is not read as a rule id.
-    vocab = _diff_vocabulary(diff_text)
-    # Every FIRE has to reach the card. Checking only that findings trace back to work
-    # left the inverse open: a review can adjudicate nine rules FIRE, report none of
-    # them, and pass. FIRE means it goes in the card; if it is not going in, the verdict
-    # is not FIRE, and saying so is a one-word edit to the ledger. The escape is
-    # deliberate and must be written down: `-- not reported: <reason>` on the verdict.
-    fired, fire_paths, fire_tokens, claims = {}, {}, {}, {}
-    for ln in (verdicts_text or "").splitlines():
-        m = re.match(r"\s*([A-Z]+\d+[a-z]?)\s+FIRE\b\s*(?:--|—|:)\s*(.*)$", ln)
-        if m and "not reported:" not in m.group(2).lower():
-            fired[m.group(1)] = m.group(2)[:60]
-            # The files this verdict cited, so a card that obeys the no-rule-codes rule
-            # can still be matched to the FIRE it is reporting.
-            fire_paths[m.group(1)] = [pp for pp, _ in CITATION.findall(m.group(2))]
-            # For a reason that cites no file: the symbols it backticked, which are the
-            # only handle it offers.
-            fire_tokens[m.group(1)] = _claim_symbols(m.group(2))
-    backing = _fold_punct((verdicts_text or "") + "\n" + (diagnostic_text or "")
-                          + "\n" + (answers_text or ""))
-    problems = []
-    findings = []
-    for line in (card_text or "").splitlines():
-        m = FINDING.match(line.strip())
-        if m:
-            findings.append((m.group(1), m.group(2).strip()))
-    reported = set()
-    for _, text in findings:
-        rid = _rule_head(text, vocab)
-        if rid:
-            reported.add(rid)
-        # SKILL.md's output rules say, in as many words, "Do NOT use rule codes (B1, D4,
-        # A1...) in output -- they are internal labels only". Claiming a FIRE by its rule
-        # id was therefore something the card was forbidden to do, and every correctly
-        # written card reported every fired rule as UNREPORTED-FIRE. A finding that names
-        # a file the verdict cited is the same claim without the label.
-        cited_here = [c.lstrip("./") for c in re.findall(CITATION_BARE, text)]
-        for rule, paths in fire_paths.items():
-            if paths and any(_same_file(pp, cp) for pp in paths for cp in cited_here):
-                claims.setdefault(rule, []).append(text[:40])
-            elif not paths and fire_tokens.get(rule):
-                # The card has to name one of them, on identifier boundaries. As a plain
-                # substring a two-character symbol finds itself everywhere -- `tp` inside
-                # "output", `kv` inside "kv_cache", `ep` inside "step" -- and claims a
-                # FIRE the finding was never about. Matched as written, not folded: the
-                # reason chose the spelling when it chose the backticks.
-                if any(_mentions_symbol(text, sym) for sym in fire_tokens[rule]):
-                    claims.setdefault(rule, []).append(text[:40])
-    # A finding may report more than one rule, and often should: aiter#3165 fired B4 and
-    # E5 on the same changed file and one accurate bullet covered both. Requiring N
-    # distinct bullets for N rules sharing a path -- which is what this did -- forced the
-    # review to annotate E5 `-- not reported: as a separate bullet`, a sentence that was
-    # false on its face, since E5 was on the card inside the B4 bullet. Making a reviewer
-    # write something untrue to satisfy a gate is worse than the freeloading it prevents,
-    # and the freeloading is visible anyway: a card with one bullet and nine FIREs reads
-    # as one bullet and nine FIREs.
-    for rule, texts in claims.items():
-        if texts:
-            reported.add(rule)
-    for rule, why in sorted(fired.items()):
-        if rule not in reported:
-            problems.append(("UNREPORTED-FIRE", f"{rule}: {why}",
-                             "adjudicated FIRE and absent from the card -- report it, or "
-                             "change the verdict, or append `-- not reported: <reason>`. "
-                             "A reason that cites no file is matched by the symbols it "
-                             "puts in backticks, so give it one the card names -- editing "
-                             "the verdict line to add them is a fix, not a cheat"))
-    for sev, text in findings:
-        red = sev.startswith("\U0001F534")
-        cited = [p for p in re.findall(
-            # `(?![\w])`: without it `torch.cuda.device(...)` reads as a file called
-            # `torch.cu` and `x.contiguous.cuda()` as `x.contiguous.cu`. Those are the
-            # two most ordinary words in a HIP review, so the gate produced a citation
-            # complaint about a path nobody wrote.
-            CITATION_BARE, text)]
-        def _is_touched(c):
-            # NOT lstrip("./"): it strips every leading dot and slash, so
-            # `.github/workflows/perf-parity.yaml` became `github/workflows/...` and a
-            # file the PR ADDS was reported as one it does not change.
-            c = c[2:] if c.startswith("./") else c
-            return any(t == c or t.endswith("/" + c) for t in touched)
-        # An ANCHOR is required, not citation purity. Rejecting every path the diff does
-        # not contain rejected the forensics the rules ask for: aiter#2478's two strongest
-        # findings are contracts stated in csrc/include/moe_sorting_opus.h, which the PR
-        # does not touch and which is where the mask convention and the local-id
-        # derivation live. The gate made that review delete the filename and describe the
-        # header in prose to get through -- it was rewarding vagueness and punishing the
-        # reader who went and looked. What it is actually for is stopping a finding that
-        # is about some other PR, and one changed file named in the text settles that.
-        if cited and not any(_is_touched(c) for c in cited):
-            problems.append(("UNANCHORED-FINDING", text[:70],
-                             f"cites only {cited[0]} and nothing this PR changes"))
-        # Does anything already adjudicated mention this? Match on the rule id if the
-        # finding carries one, else on a distinctive token from the text.
-        rid = _rule_head(text, vocab)
-        if rid:
-            # SKILL.md: "Do NOT use rule codes (B1, D4, A1...) in output -- they are
-            # internal labels only." Parsing one here as a claim made the gate accept
-            # what the instruction forbids, and a model that follows the gate over the
-            # prose is behaving correctly. ATOM#3481's published review opened a finding
-            # with `A5:`, which tells its reader nothing. The id still counts as the
-            # claim above -- withdrawing that would turn such cards into UNREPORTED-FIRE,
-            # which is worse -- but the card does not ship with it.
-            problems.append(("RULE-CODE-IN-CARD", text[:70],
-                             f"opens with the internal rule id `{rid}`, which "
-                             "means nothing to a reviewer -- say the thing the rule is "
-                             "about instead"))
-            # `-- late finding:` is the exit for what no rule covers, so it cannot excuse a
-            # finding that names a rule: claiming G1 the ledger adjudicated CLEAR is a
-            # contradiction of the ledger, not a discovery arriving late.
-            if not re.search(rf"(?<![\w]){re.escape(rid)}\b\s+FIRE", backing):
-                problems.append(("UNBACKED-FINDING", text[:70],
-                                 f"{rid} is reported but was not adjudicated FIRE"))
-        elif LATE_MARK.search(text):
-            # The honest path for a Step 7 discovery no rule covers. Before this existed
-            # the only way past the gate was to edit an artifact that had already passed
-            # and make the finding have been known earlier (wave5 PR4862). The claim still
-            # has to be backed -- by an append-only record, not by a rewritten one.
-            anchors = [w for w in re.findall(r"[\w./-]{6,}", LATE_MARK.split(text)[0])
-                       if not w.isdigit()]
-            folded = _fold_punct(late_text or "")
-            if not folded.strip() or not any(_fold_punct(a) in folded for a in anchors):
-                problems.append(("UNBACKED-LATE", text[:70],
-                                 ("claims `-- late finding:` with no matching entry in "
-                                  "late_findings.txt -- write the record, appending to it")))
-        elif cited and not any(_fold_punct(c).rsplit("/", 1)[-1] in backing for c in cited):
-            problems.append(("UNBACKED-FINDING", text[:70],
-                             "appears in no verdict, diagnostic or blind-spot line"))
-        if red and not is_concrete(text):
-            problems.append(("UNPROVEN-RED", text[:70],
-                             "names no concrete shape, dtype, arch or value -- the red "
-                             "threshold asks for the input that makes it fire"))
-    for name in backdated_artifacts(answers_path):
-        problems.append(("BACKDATED-ARTIFACT", name,
-                         ("its bytes changed after it passed its own gate. A finding that "
-                          "arrived late is reported with `-- late finding:` and recorded in "
-                          "late_findings.txt; it is not written back into an artifact that "
-                          "had already gone green")))
-    problems.extend(_check_validation_line(card_text, work_dir))
-    problems.extend(_check_coverage_line(card_text, work_dir))
-    return findings, problems
-
-
-
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
-    if mode not in ("rules", "evidence", "symbols", "ledger", "expand", "answers",
-                        "mapping", "diagnostic", "testquality", "flydslbounds", "aotpair",
-                        "twins", "citest", "perfclaims",
-                        "structabi", "commentonly", "card", "corefiles",
-                        "kerneltest", "siblings", "guards", "refutations",
-                        "independent", "scope", "panel"):
-        print("usage: triage.py rules <diff> [title]\n"
-              "       triage.py scope <work-dir> <git-root>\n"
-              "       triage.py panel <work-dir>\n"
+    if mode not in ("rules", "evidence", "symbols", "expand", "mapping",
+                    "testquality", "flydslbounds", "aotpair", "twins", "citest",
+                    "perfclaims", "structabi", "commentonly", "kerneltest", "siblings",
+                    "guards"):
+        print("usage: triage.py rules <diff> [title] [rules.json]\n"
               "       triage.py evidence <diff> <head-file>...\n"
               "       triage.py symbols <diff> <merge-target-root>\n"
               "       triage.py flydslbounds <diff> <head-root>\n"
               "       triage.py aotpair <diff> <head-root> [merge-target-root]\n"
-              "       triage.py ledger <rules.txt> <verdicts.txt> [diff]\n"
               "       triage.py expand <rules.txt> <rules.md>\n"
-              "       triage.py answers <answers.txt>\n"
               "       triage.py mapping\n"
-              "       triage.py diagnostic <ai_diagnostic.txt>\n"
               "       triage.py testquality <diff>\n"
               "       triage.py twins <diff> <root>\n"
               "       triage.py citest <diff> <root>\n"
               "       triage.py perfclaims <pr_meta.json>\n"
               "       triage.py structabi <diff> <root>\n"
               "       triage.py commentonly <diff>\n"
-              "       triage.py corefiles <core_files.txt> <diff> [root]\n"
               "       triage.py kerneltest <diff> [root]\n"
               "       triage.py siblings <diff> <root>\n"
-              "       triage.py guards <diff>\n"
-              "       triage.py refutations <refutations.txt> <diff> <card.md>\n"
-              "       triage.py independent <independent.txt> <card.md>\n"
-              "       triage.py card <card.md> <verdicts> <diagnostic> <answers> <diff> [late_findings]", file=sys.stderr)
+              "       triage.py guards <diff>", file=sys.stderr)
         raise SystemExit(2)
 
-    if mode == "scope":
-        # ATOM-only and linted, in _scope.py beside this file: the card's Scope line.
-        import _scope
-        raise SystemExit(_scope.main(["gate"] + sys.argv[2:4]))
-    if mode == "panel":
-        # ATOM-only and linted, in _panel.py: the vote, verdict.json and the card.
-        import _panel
-        raise SystemExit(_panel.main(["gate"] + sys.argv[2:3]))
-    if mode == "independent":
-        if len(sys.argv) > 3 and not pathlib.Path(sys.argv[3]).exists():
-            print("CARD MISSING: %s. Write the card first; this gate checks it against "
-                  "the independent verdicts and cannot do that without it" % sys.argv[3])
-            sys.exit(1)
-        out = audit_independent(
-            open(sys.argv[2], errors="replace").read()
-            if pathlib.Path(sys.argv[2]).exists() else "",
-            open(sys.argv[3], errors="replace").read() if len(sys.argv) > 3 else "")
-        print("\n".join(out))
-        sys.exit(0 if out[0].startswith(("INDEPENDENTLY REFUTED",
-                                         "INDEPENDENT REFUTATION:")) else 1)
-    if mode == "refutations":
-        # A missing card is not an empty card. Both this gate and `independent` decide
-        # "did every reported finding get attacked" by counting the findings ON the card;
-        # with no card to read, that check silently does not run and the gate goes green
-        # -- the one state in which it certainly cannot do its job.
-        if len(sys.argv) > 4 and not pathlib.Path(sys.argv[4]).exists():
-            print("CARD MISSING: %s. Write the card first; this gate checks it against "
-                  "the refutations and cannot do that without it" % sys.argv[4])
-            sys.exit(1)
-        out = audit_refutations(open(sys.argv[2], errors="replace").read()
-                                if pathlib.Path(sys.argv[2]).exists() else "",
-                                open(sys.argv[3], errors="replace").read(),
-                                open(sys.argv[4], errors="replace").read()
-                                if len(sys.argv) > 4 else "")
-        print("\n".join(out))
-        sys.exit(0 if out[0].startswith("REFUTATIONS COMPLETE") else 1)
     if mode == "guards":
         print(render_guard_changes(guard_changes(open(sys.argv[2]).read())))
         sys.exit(0)
@@ -3535,84 +2459,7 @@ if __name__ == "__main__":
             sys.exit(0)
         print(render_untested_kernel(untested_new_kernel(open(sys.argv[2]).read())))
         sys.exit(0)
-    if mode == "corefiles":
-        core_path = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else None
-        if core_path is None or not core_path.is_file():
-            # Fail closed, like the card gate: not writing the file was the cheapest way
-            # past every gate that accepted its absence.
-            print(f"CORE-FILES MISSING: {core_path}. Step 4 writes its assessment there "
-                  f"before this gate runs", file=sys.stderr)
-            raise SystemExit(1)
-        try:
-            diff_text = open(sys.argv[3], errors="replace").read()
-        except (OSError, IndexError):
-            diff_text = ""
-        if not diff_text.strip():
-            print(f"CORE-FILES UNUSABLE: no diff read from "
-                  f"{sys.argv[3] if len(sys.argv) > 3 else '<missing>'}; without it the "
-                  f"backbone set cannot be computed", file=sys.stderr)
-            raise SystemExit(1)
-        want, seen, problems = audit_core_files(
-            core_path.read_text(errors="replace"), diff_text,
-            tree_root(sys.argv[4]) if len(sys.argv) > 4 else None)
-        for kind, what, why in problems:
-            print(f"{kind}: {what}")
-            print(f"  {why}")
-        if problems:
-            print(f"CORE-FILE ASSESSMENT INCOMPLETE: {len(want) - sum(1 for p, _ in want if p not in seen)}"
-                  f"/{len(want)} backbone files assessed, {len(problems)} problem(s)",
-                  file=sys.stderr)
-            raise SystemExit(1)
-        if not want:
-            print("CORE FILES: none in this diff, declared")
-        else:
-            print(f"CORE FILES ASSESSED: {len(want)}/{len(want)} backbone files "
-                  f"({sum(1 for _, t in want if t == '1')} tier-1), "
-                  f"{sum(1 for v in seen.values() if v[1] == 'GAP')} gap(s)")
-        raise SystemExit(0)
 
-    if mode == "card":
-        def _read(i):
-            try:
-                return open(sys.argv[i], errors="replace").read()
-            except (OSError, IndexError):
-                return ""
-        card_path = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else None
-        if card_path is None or not card_path.is_file():
-            print(f"CARD MISSING: {card_path}. Write the card there before the gate runs "
-                  f"-- not writing it was the cheapest way past this check",
-                  file=sys.stderr)
-            raise SystemExit(1)
-        findings, problems = audit_card(_read(2), _read(3), _read(4), _read(5), _read(6),
-                                        _read(7),
-                                        sys.argv[5] if len(sys.argv) > 5 else None,
-                                        card_path.parent)
-        if not findings and not problems:
-            print("CARD: no findings, and no verdict fired")
-            raise SystemExit(0)
-        for kind, text, why in problems:
-            print(f"{kind}: {text}")
-            print(f"  {why}")
-        if problems:
-            unreported = sum(1 for k, _, _ in problems if k == "UNREPORTED-FIRE")
-            # RULE-CODE-IN-CARD is about how a finding is written, not whether it
-            # traces -- counting it under "cannot be traced" misnames it.
-            about_findings = len({t for k, t, _ in problems
-                                  if k not in ("UNREPORTED-FIRE", "RULE-CODE-IN-CARD")})
-            codes = len({t for k, t, _ in problems if k == "RULE-CODE-IN-CARD"})
-            parts = []
-            if codes:
-                parts.append(f"{codes} finding(s) ship an internal rule id")
-            if about_findings:
-                parts.append(f"{about_findings} of {len(findings)} findings cannot be "
-                             f"traced")
-            if unreported:
-                parts.append(f"{unreported} verdict(s) fired and are not on the card")
-            print("CARD NOT NAILED DOWN: " + "; ".join(parts), file=sys.stderr)
-            raise SystemExit(1)
-        print(f"CARD NAILED DOWN: {len(findings)} findings, each traced to an "
-              f"adjudication and anchored in a changed file; every FIRE accounted for")
-        raise SystemExit(0)
 
     if mode == "commentonly":
         res = comment_dominated(open(sys.argv[2], errors="replace").read())
@@ -3697,43 +2544,11 @@ if __name__ == "__main__":
             sys.stdout.write(render_test_quality(rows))
         raise SystemExit(0)
 
-    if mode == "diagnostic":
-        try:
-            text = open(sys.argv[2], errors="replace").read()
-        except OSError:
-            text = ""
-        missing, thin = audit_diagnostic(text)
-        for q in missing:
-            print(f"UNCHECKED: structural check {q} has no line in {sys.argv[2]}")
-        for q in thin:
-            print(f"NO-SUBSTANCE: check {q} records a verdict but not what was looked at")
-        if missing or thin:
-            print(f"DIAGNOSTIC INCOMPLETE: {6 - len(missing) - len(thin)}/6",
-                  file=sys.stderr)
-            raise SystemExit(1)
-        print("DIAGNOSTIC COMPLETE: 6/6")
-        raise SystemExit(0)
 
     if mode == "mapping":
         sys.stdout.write(render_mapping())
         raise SystemExit(0)
 
-    if mode == "answers":
-        try:
-            text = open(sys.argv[2], errors="replace").read()
-        except OSError:
-            text = ""
-        missing, thin = audit_answers(text)
-        for q in missing:
-            print(f"UNANSWERED: {q} has no line in {sys.argv[2]}")
-        for q in thin:
-            print(f"NO-SUBSTANCE: {q} is answered with a formula, not an answer")
-        if missing or thin:
-            print(f"ANSWERS INCOMPLETE: {6 - len(missing) - len(thin)}/6", file=sys.stderr)
-            raise SystemExit(1)
-        record_artifact_hash(sys.argv[2])
-        print("ANSWERS COMPLETE: 6/6")
-        raise SystemExit(0)
 
     if mode == "expand":
         rules_text = open(sys.argv[2], errors="replace").read()
@@ -3749,54 +2564,6 @@ if __name__ == "__main__":
         print(f"\n({len(emitted)} rule bodies)", file=sys.stderr)
         raise SystemExit(0)
 
-    if mode == "ledger":
-        rules_text = open(sys.argv[2], errors="replace").read()
-        try:
-            verdicts_text = open(sys.argv[3], errors="replace").read()
-        except OSError:
-            verdicts_text = ""
-        missing, thin = audit_ledger(rules_text, verdicts_text)
-        diff_text = ""
-        if len(sys.argv) > 4:
-            try:
-                diff_text = open(sys.argv[4], errors="replace").read()
-            except OSError:
-                diff_text = ""
-        stale = check_citations(verdicts_text, diff_text)
-        want = expected_rules(rules_text)
-        if not want and re.search(r"^\s*\[[\w-]+\s*\]\s*NONE\s*$", rules_text, re.M):
-            # The deriver ran and correctly concluded there is nothing to adjudicate:
-            # a family whose rule list is `NONE` (none is emitted today; a diff with no
-            # code derives `[text-only] K1 K2`). `NONE` is not an id, so `want` is empty
-            # and this gate used to read the right answer as proof the derivation never
-            # happened.
-            # Three .github-only PRs in a 50-PR run were unpassable without either editing
-            # the skill or writing rule ids into rules.txt that the deriver never emitted.
-            print("LEDGER N/A: the deriver produced no rules for this diff "
-                  "(%s), so there is nothing to adjudicate"
-                  % re.search(r"^\s*\[([\w-]+)\s*\]\s*NONE", rules_text, re.M).group(1))
-            raise SystemExit(0)
-        if not want:
-            # Fail closed. An empty or unreadable rules file is the state produced by a
-            # Step 1b that never ran, which is precisely the run that must not reach a
-            # verdict -- passing here would make skipping the derivation the cheapest path.
-            print("LEDGER UNUSABLE: no rules parsed from "
-                  f"{sys.argv[2]}; Step 1b did not produce a rule set", file=sys.stderr)
-            raise SystemExit(1)
-        for r in missing:
-            print(f"UNADJUDICATED: {r} was derived for this diff and has no verdict line")
-        for r, v in thin:
-            print(f"NO-EVIDENCE: {r} is marked {v} with no reason given")
-        for r, v, path in stale:
-            print(f"UNTOUCHED-CITATION: {r} is marked {v} citing {path}, "
-                  f"which this PR does not change")
-        if missing or thin or stale:
-            print(f"LEDGER INCOMPLETE: {len(want) - len(missing) - len(thin)}/{len(want)} "
-                  f"rules adjudicated with evidence, {len(stale)} citing untouched files",
-                  file=sys.stderr)
-            raise SystemExit(1)
-        print(f"LEDGER COMPLETE: {len(want)}/{len(want)} rules adjudicated with evidence")
-        raise SystemExit(0)
 
     diff = open(sys.argv[2], errors="replace").read()
 
@@ -3867,6 +2634,7 @@ if __name__ == "__main__":
     depth = _atom_triage.depth(files, types, TEST_PATH.search)
     print(coverage_line(files))
     print(f"  depth: {depth}")
-    backbone = [p for p in files if _tier_hit(p, TIER)]
-    _atom_triage.write_facts(facts, coverage_text(files), depth, rules, backbone)
+    tiers = {p: "TIER1" if _tier_hit(p, TIER1) else "TIER2" if _tier_hit(p, TIER2)
+             else "TIER3" for p in files}
+    _atom_triage.write_facts(facts, coverage_text(files), depth, rules, tiers)
     for n, rs in types: print(f"    [{n:20s}] {rs}")

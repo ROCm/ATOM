@@ -7,55 +7,62 @@ A finder (one agent following SKILL.md, or the interactive reviewer) writes thre
 files. `card.json` is {"what": "...", "validation": {"tier": "deterministic" |
 "advisory", "text": "..."}}. `findings.jsonl` is one object a finding:
 
-    {"file": "atom/x.py", "line": 12, "sev": "warn", "class": "K3",
+    {"file": "atom/x.py", "side": "head", "line": 12, "sev": "warn", "class": "K3",
      "problem": "...", "action": "**Author must** ...",
      "refutation": "what was opened to kill it, and what it said",
      "prior": "r1.1.2", "missed": true, "via": "atom/y.py"}
 
-`steps.json` holds Steps 2, 4, 5 and 6 as data: {"answers": {"Q1".."Q5", "Q7.5"},
-"diagnostic": {"1".."6"}, "core_files": {path: {"tier", "status", "why"}}, "ledger":
-{rule id: {"verdict": FIRE|CLEAR|N/A, "why"}}}.
+`side` names the tree the line is in: the PR's head, or the base tip (a K3 caller the
+base gained, which no line of the diff shows). `steps.json` holds Steps 2, 4, 5 and 6
+as data: {"answers": {"Q1".."Q5", "Q7.5"}, "diagnostic": {"1".."6"}, "core_files":
+{path: {"tier", "status", "why"}}, "ledger": {rule id: {"verdict": FIRE|CLEAR|N/A,
+"why"}}}.
 
 Every value a model wrote is checked for its type here, at the one place each file is
 read: a text field is one line of at most MAX_FIELD characters, `line` an int (never a
-bool) within the file at the head or the base tip, `sev`, `class`, `tier`, `status` and
+bool) within the file at its side's tree, `sev`, `class`, `side`, `tier`, `status` and
 `verdict` one of a fixed set (`class` one of the rules derived for this PR, rules.json),
-`file` a path one of those two trees holds, or the PR text. Nothing here parses text: the
-files are read with json.loads, git answers which files exist, and the hidden block of a
-posted review is found by its fixed markers.
+`file` a path of that tree, or the PR text. A finding is in scope when its file is one
+of the PR's (round 1) or of the delta (later rounds), or, for a K2, K3 or K8 site, its
+`via` names one; a later round also takes old code marked `missed` and an open finding
+marked `prior`. A ledger FIRE needs a finding of that class this module accepted, and a
+finding needs its class ruled FIRE. Each `core_files` entry is a file of the PR, at the
+tier triage.py gave it (rules.json `tiers`). Nothing here parses text: the files are
+read with json.loads and git answers which files exist; the hidden block of a posted
+review is the text after its one fixed marker.
 
-`union` reads each finder: one whose card.json or steps.json is unreadable or
+What the agents wrote is read through read_bytes: never through a link, only a regular
+file, at most MAX_FILE bytes. The agents run sandboxed (run_one.sh, _sandbox.sh): each
+can write only its own directory, so the run's facts (scope.json, rules.json,
+pr_meta.json, prior.jsonl, written before any agent ran), union.jsonl and the seats of
+the others are this module's and the script's alone.
+
+`union` reads each finder once: one whose card.json or steps.json is unreadable or
 incomplete is dropped and the Panel line says so; a bad finding line is rejected alone.
-Each kept finding gets the id `r<round>.<finder>.<line>`; nothing is merged here. union
-records the sha256 of every file `gate` reads in panel.json. `seat` makes a verifier's
-own directory with only what a verifier reads. Each verifier writes `ballot.jsonl`, one
-{"id", "vote": SURVIVED|KILLED, "why", "sev"?, "duplicate_of"?} a finding. After the
-verifiers exit, `seal` records the seats that were launched and each ballot's sha256 in
-panel_state.json, with panel.json's digest as union left it (held by the caller, not
-re-read from disk). `gate` refuses to decide anything when a digest no longer matches:
-an agent with a shell can write any file under WORK, so the gate trusts no listing of
-WORK and no file changed after its writer finished.
+Each kept finding gets the id `r<round>.<finder>.<line>`, the finder's number being its
+place on the command line; nothing is merged here. `seat` makes a verifier's own
+directory with only what a verifier reads. Each verifier writes `ballot.jsonl`, one
+{"id", "vote": SURVIVED|KILLED, "why", "sev"?, "duplicate_of"?} a finding.
 
-`gate` decides each finding by a majority of the sealed seats: posted on that many
-SURVIVED, at the severity most of them gave; killed on that many KILLED; otherwise held
+`gate` is told which seats were launched, reads every file it decides from once, in one
+invocation, and decides from those bytes: a finding is posted on a majority of the seats
+SURVIVED, at the severity most of them gave; killed on a majority KILLED; otherwise held
 back. A finding a majority marks `duplicate_of` another folds into it only when that
 one is posted; the group takes the highest of its survivors' severities. One that
 restates an open finding of the last round without `prior` is a repeat and is not
-posted. It writes verdict.json (what _publish.py posts) and renders card.md from it,
-every model field with `<`, `>` and `&` written as entities.
+posted. It writes verdict.json (what _publish.py posts), with the Scope line scope.json
+recorded, and renders card.md from it, every model field escaped (esc).
 """
 
 import collections
-import hashlib
 import html
 import json
 import os
 import pathlib
-import shutil
+import stat
 import subprocess
 import sys
 
-HERE = pathlib.Path(__file__).resolve().parent
 SEVERITY = {"red": "🔴", "warn": "⚠️", "nit": "📝", "pre-existing": "📝 Pre-existing:"}
 # Least to most severe: a tie between severities goes to the lower one.
 RANK = ("pre-existing", "nit", "warn", "red")
@@ -63,14 +70,17 @@ IMPORTANT = ("red", "warn")
 # A finding's text fields, each required, and the optional ones.
 TEXT = ("file", "sev", "class", "problem", "action", "refutation")
 OPTIONAL_TEXT = ("prior", "via")
-FIELDS = TEXT + OPTIONAL_TEXT + ("line", "missed")
+SIDES = ("head", "base")
+FIELDS = (*TEXT, *OPTIONAL_TEXT, "side", "line", "missed")
 # One field longer than this is not a finding line; GitHub caps a whole review at 65536.
 MAX_FIELD = 2000
+# No file an agent writes and this module reads is larger than this.
+MAX_FILE = 4 << 20
 VOTES = ("SURVIVED", "KILLED")
 # A PR-text finding has no repo path and no line; it is in every round's scope.
 PR_TEXT = ("PR title", "PR body")
-# Classes whose site is outside the diff by definition (rules.md K2, K3, K8): in a
-# delta round such a site is taken when `via` names the delta file that makes it wrong.
+# Classes whose site is outside the diff by definition (rules.md K2, K3, K8): such a
+# site is taken when `via` names the file of this round that makes it wrong.
 OUTSIDE = ("K2", "K3", "K8")
 ANSWERS = ("Q1", "Q2", "Q3", "Q4", "Q5", "Q7.5")
 CHECKS = ("1", "2", "3", "4", "5", "6")
@@ -86,7 +96,6 @@ CARD = "card.json"
 STEPS = "steps.json"
 UNION = "union.jsonl"
 PANEL = "panel.json"
-STATE = "panel_state.json"
 TALLY = "panel_tally.json"
 VERDICT = "verdict.json"
 PRIOR = "prior.jsonl"
@@ -95,10 +104,8 @@ RULES = "rules.json"
 META = "pr_meta.json"
 SEATS = "seats"
 BALLOT = "ballot.jsonl"
-# Every file `gate` reads besides the ballots; union records each one's sha256.
-GATE_INPUTS = (UNION, CARD, PRIOR, SCOPE, RULES, META, "pr.diff")
 # The hidden block the next round reads with json.loads (_scope.py): an HTML comment
-# GitHub does not render, at the end of the posted review.
+# GitHub does not render, the last thing in the posted review.
 CARRY = "<!-- review-pr:"
 CARRY_END = " -->"
 # A verifier's seat: the findings, the diff, the PR, the rules and the two trees.
@@ -136,18 +143,35 @@ def git(root, *args, stdin=None):
     return proc.stdout
 
 
+def read_bytes(path):
+    """A file's bytes, opened without following a link, and only a regular file of at
+    most MAX_FILE bytes."""
+    name = pathlib.Path(path).name
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        raise PanelError(f"{name}: {exc.strerror}") from exc
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise PanelError(f"{name} is not a regular file")
+        data = fh.read(MAX_FILE + 1)
+    if len(data) > MAX_FILE:
+        raise PanelError(f"{name} is over {MAX_FILE} bytes")
+    return data
+
+
 def read_json(path):
     try:
-        return json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        return json.loads(read_bytes(path).decode("utf-8"))
+    except ValueError as exc:
         raise PanelError(f"{pathlib.Path(path).name}: {exc}") from exc
 
 
 def jsonl(path):
     """[(line number, object or None)] of a JSON-lines file; None for a bad line."""
     try:
-        text = pathlib.Path(path).read_text(encoding="utf-8")
-    except (OSError, ValueError) as exc:
+        text = read_bytes(path).decode("utf-8")
+    except ValueError as exc:
         raise PanelError(f"{pathlib.Path(path).name}: {exc}") from exc
     rows = []
     for n, line in enumerate(text.split("\n"), 1):
@@ -171,14 +195,6 @@ def write_json(path, data):
     pathlib.Path(path).write_text(text, encoding="utf-8")
 
 
-def digest(path):
-    """sha256 of a file, or None when there is none."""
-    try:
-        return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
-    except OSError:
-        return None
-
-
 def text(value):
     """A non-empty string of at most MAX_FIELD characters that no line splitter breaks:
     the card and the posted review are built line by line, so a newline in a field
@@ -196,33 +212,42 @@ def plain_name(name):
 
 
 def esc(value):
-    """A model's text for markdown: `<`, `>` and `&` written as entities, so no field
-    opens an HTML comment that hides what follows it on GitHub."""
-    return html.escape(value, quote=False)
+    """A model's text for markdown on GitHub: `<`, `>` and `&` as entities, so no field
+    opens an HTML comment that hides what follows it; a zero-width joiner after every
+    `@`, so no field mentions anyone; `![` written `&#33;[`, so no field shows an image
+    (a reference does not open markdown syntax)."""
+    out = html.escape(value, quote=False)
+    return out.replace("@", "@\u200d").replace("![", "&#33;[")
 
 
 class Round:
-    """What a finding is checked against: this round (scope.json, from _scope.py), the
-    last round's open findings (prior.jsonl), the rules and backbone files derived for
-    this PR (rules.json), and the head and base tip in the repository scope.json names.
-    """
+    """What a finding is checked against, each file read once: this round (scope.json,
+    from _scope.py: the round, the delta, the Scope line), the rules and each PR file's
+    tier derived for this PR (rules.json, triage.py), the PR (pr_meta.json), the last
+    round's open findings (prior.jsonl), and the head and base tip in the repository
+    scope.json names."""
 
     def __init__(self, work):
         work = pathlib.Path(work)
-        kept, facts, meta = (read_json(work / n) for n in (SCOPE, RULES, META))
+        self.kept, self.facts, self.meta = (
+            read_json(work / n) for n in (SCOPE, RULES, META)
+        )
         try:
-            self.number = kept["round"]["round"]
-            self.delta, self.root = kept["delta"], kept["root"]
-            self.trees = (meta["headRefOid"], kept["base_tip"])
-            self.rules, self.backbone = facts["rules"], facts["backbone"]
+            self.number = self.kept["round"]["round"]
+            self.delta, self.root = self.kept["delta"], self.kept["root"]
+            self.trees = {
+                "head": self.meta["headRefOid"],
+                "base": self.kept["base_tip"],
+            }
+            self.rules, self.tiers = self.facts["rules"], self.facts["tiers"]
         except (KeyError, TypeError) as exc:
             raise PanelError(f"{SCOPE}, {RULES} or {META} lacks {exc}") from exc
         if type(self.number) is not int or self.number < 1:
             raise PanelError(f"{SCOPE}: round {self.number!r} is not a round")
-        if not all(isinstance(t, str) and t for t in self.trees):
+        if not all(isinstance(t, str) and t for t in self.trees.values()):
             raise PanelError(f"{META} or {SCOPE} names no head or base tip")
         try:
-            for tree in self.trees:
+            for tree in self.trees.values():
                 git(self.root, "cat-file", "-e", f"{tree}^{{commit}}")
         except (GitError, OSError, TypeError) as exc:
             raise PanelError(
@@ -230,26 +255,53 @@ class Round:
             ) from exc
         if self.delta is not None and not all(map(text, self.delta)):
             raise PanelError(f"{SCOPE}: delta is not a list of paths")
-        if not isinstance(self.rules, list) or not isinstance(self.backbone, list):
-            raise PanelError(f"{RULES}: rules and backbone are not lists")
+        if not isinstance(self.rules, list):
+            raise PanelError(f"{RULES}: rules is not a list")
+        # None when triage.py could not read the diff's files (rules.json says why on
+        # the Coverage line); the file-scope and tier checks then cannot run.
+        if self.tiers is not None and not (
+            isinstance(self.tiers, dict)
+            and all(t in TIERS for t in self.tiers.values())
+        ):
+            raise PanelError(f"{RULES}: tiers is not a map of path to tier")
+        self.files = None if self.tiers is None else list(self.tiers)
+        self.backbone = [p for p, t in (self.tiers or {}).items() if t != "TIER3"]
         rows = [row for _, row in jsonl(work / PRIOR) if row]
         self.prior = {r["id"]: r for r in rows if text(r.get("id"))}
         self.seen = {}
 
-    def site(self, path):
-        """(commit, line count) of `path` at the head, else at the base tip (a K3
-        caller the base gained), or None where neither tree holds it as a file."""
-        if path not in self.seen:
-            self.seen[path] = None
-            for tree in self.trees:
-                try:
-                    blob = git(self.root, "cat-file", "blob", f"{tree}:{path}")
-                except GitError:
-                    continue
+    def site(self, path, side):
+        """The line count of `path` in `side`'s tree, or None where it is no file."""
+        key = (path, side)
+        if key not in self.seen:
+            try:
+                blob = git(self.root, "cat-file", "blob", f"{self.trees[side]}:{path}")
+            except GitError:
+                blob = None
+            if blob is None:
+                self.seen[key] = None
+            else:
                 ends = blob.endswith(b"\n") or not blob
-                self.seen[path] = (tree, blob.count(b"\n") + (not ends))
-                break
-        return self.seen[path]
+                self.seen[key] = blob.count(b"\n") + (not ends)
+        return self.seen[key]
+
+
+def out_of_scope(finding, rnd):
+    """Why a finding is outside this round's files, or []: the PR's files in round 1,
+    the delta's later (None when unknown: no check)."""
+    scope = rnd.delta if rnd.delta is not None else rnd.files
+    where = finding["file"]
+    if scope is None or where in scope or where in PR_TEXT:
+        return []
+    if finding.get("missed") or finding.get("prior"):
+        return []
+    span = "this round's delta" if rnd.delta is not None else "the PR's files"
+    if finding["class"] not in OUTSIDE:
+        old = "; old code is `missed`" if rnd.delta is not None else ""
+        return [f"{where} is outside {span}{old}"]
+    if finding.get("via") not in scope:
+        return [f"{where} is outside {span}; `via` names none of them"]
+    return []
 
 
 def problems(finding, rnd):
@@ -263,32 +315,36 @@ def problems(finding, rnd):
     if bad:
         return bad
     where, line, sev = finding["file"], finding.get("line"), finding["sev"]
+    side = finding.get("side")
     missed, prior = finding.get("missed", False), finding.get("prior")
     if sev not in SEVERITY:
         bad.append(f"sev {sev!r} is not one of {', '.join(SEVERITY)}")
     if finding["class"] not in rnd.rules:
         bad.append(f"class {finding['class']!r} is not a rule derived for this PR")
-    if line is not None and type(line) is not int:
+    if not isinstance(side, str) or side not in SIDES:
+        bad.append("side is not head or base")
+    elif line is not None and type(line) is not int:
         bad.append("line is not a number or null")
     elif where in PR_TEXT:
         bad += ["the PR text has no line"] if line is not None else []
-    elif rnd.site(where) is None:
-        bad.append(f"{where} is a file of neither the head nor the base tip")
-    elif line is not None and not 1 <= line <= rnd.site(where)[1]:
-        bad.append(f"line {line} is not a line of {where}")
+        bad += ["the PR text is the head's"] if side != "head" else []
+    elif rnd.site(where, side) is None:
+        bad.append(f"{where} is not a file at the {side}")
+    elif line is not None and not 1 <= line <= rnd.site(where, side):
+        bad.append(f"line {line} is not a line of {where} at the {side}")
     if type(missed) is not bool:
         bad.append("missed is not true or false")
     elif missed and (sev not in IMPORTANT or rnd.number < 2):
         bad.append("`missed` is old code, Important, from round 2")
     if prior is not None and prior not in rnd.prior:
         bad.append(f"prior {prior!r} is not an open finding of the last round")
-    outside = rnd.delta is not None and where not in rnd.delta + list(PR_TEXT)
-    if outside and not (missed or prior):
-        if finding["class"] not in OUTSIDE:
-            bad.append(f"{where} is outside this round's delta; old code is `missed`")
-        elif finding.get("via") not in rnd.delta:
-            bad.append(f"{where} is outside the delta; `via` names no delta file")
-    return bad
+    return bad or out_of_scope(finding, rnd)
+
+
+def ruled(ledger, cls):
+    """The ledger's verdict on `cls`, or None."""
+    entry = ledger.get(cls)
+    return entry.get("verdict") if isinstance(entry, dict) else None
 
 
 def card_problem(card, work):
@@ -327,9 +383,26 @@ def entries(steps, key, names, shape):
     return bad
 
 
+def core_problems(core, rnd):
+    """Each Step 4 entry must be a file of this PR, at the tier triage.py gave it."""
+    if rnd.tiers is None or not isinstance(core, dict):
+        return []
+    bad = []
+    for path, entry in core.items():
+        if path not in rnd.tiers:
+            bad.append(f"core_files has {path}, not a file of this PR")
+        elif isinstance(entry, dict) and entry.get("tier") != rnd.tiers[path]:
+            bad.append(
+                f"core_files[{path!r}] is {entry.get('tier')}, triage.py says "
+                f"{rnd.tiers[path]}"
+            )
+    return bad
+
+
 def step_problems(steps, classes, rnd):
     """What steps.json leaves undone: an answer, a check, a backbone file or a derived
-    rule without its entry, or a rule ruled FIRE with no finding of that class."""
+    rule without its entry, an entry for no file of the PR or at another tier, or a
+    rule ruled FIRE with no accepted finding of that class."""
     if not isinstance(steps, dict):
         return [f"{STEPS} is not an object"]
     bad = entries(steps, "answers", ANSWERS, None)
@@ -337,47 +410,50 @@ def step_problems(steps, classes, rnd):
     bad += entries(
         steps, "core_files", rnd.backbone, {"tier": TIERS, "status": STATUSES}
     )
+    bad += core_problems(steps.get("core_files"), rnd)
     bad += entries(steps, "ledger", rnd.rules, {"verdict": LEDGER})
     ledger = steps.get("ledger") if isinstance(steps.get("ledger"), dict) else {}
     bad += [
         f"ledger has {r}, not derived for this PR" for r in ledger if r not in rnd.rules
     ]
-    fired = [
-        r
-        for r, v in ledger.items()
-        if isinstance(v, dict) and v.get("verdict") == "FIRE"
-    ]
     bad += [
-        f"{r} is FIRE with no finding of that class" for r in fired if r not in classes
+        f"{r} is FIRE with no accepted finding of that class"
+        for r in ledger
+        if ruled(ledger, r) == "FIRE" and r not in classes
     ]
     return bad
 
 
 def read_finder(finder, work, rnd):
-    """(card, [(line number, finding)], [rejections]) of one finder; PanelError drops it."""
-    card = read_json(finder / CARD)
+    """(card, steps, [(line number, finding)], [rejections]) of one finder, each of its
+    files read once; PanelError drops it."""
+    card, steps = read_json(finder / CARD), read_json(finder / STEPS)
     why = card_problem(card, work)
     if why:
         raise PanelError(why)
-    kept, rejected, classes = [], [], set()
+    ledger = steps.get("ledger") if isinstance(steps, dict) else None
+    ledger = ledger if isinstance(ledger, dict) else {}
+    kept, rejected = [], []
     for n, row in jsonl(finder / FINDINGS):
         bad = ["not a JSON object"] if row is None else problems(row, rnd)
-        if row is not None and isinstance(row.get("class"), str):
-            classes.add(row["class"])
+        if not bad and ruled(ledger, row["class"]) != "FIRE":
+            bad = [f"class {row['class']} is not FIRE in the ledger"]
         if bad:
             rejected.append(f"{FINDINGS}:{n}: {'; '.join(bad)}")
         else:
             kept.append((n, {k: row[k] for k in FIELDS if k in row}))
-    bad = step_problems(read_json(finder / STEPS), classes, rnd)
+    bad = step_problems(steps, {f["class"] for _, f in kept}, rnd)
     if bad:
         raise PanelError(f"{STEPS}: {'; '.join(bad[:3])}" + (" ..." if bad[3:] else ""))
-    return card, kept, rejected
+    return card, steps, kept, rejected
 
 
 def finding_line(finding):
     """One card line, every model field escaped; the id goes last."""
     where, line = esc(finding["file"]), finding.get("line")
     anchor = f"`{where}:{line}`" if line else f"`{where}`"
+    if finding.get("side") == "base":
+        anchor += " (base tip)"
     out = f"{SEVERITY[finding['sev']]} {anchor} {esc(finding['problem'])}"
     out += f" {esc(finding['action'])}"
     if finding.get("prior"):
@@ -406,31 +482,26 @@ def review_line(posted, held):
     return code, f"Review: {line}"
 
 
-def coverage(work):
+def coverage(facts):
     """The Coverage line from rules.json, which triage.py writes, or None."""
-    try:
-        facts = read_json(pathlib.Path(work) / RULES)
-    except PanelError:
-        return None
     if facts.get("too_large"):
         return COVERAGE_TOO_LARGE
     return f"Coverage: {facts['coverage']}" if facts.get("coverage") else None
 
 
-def verdict_of(work, card, findings, held, notes, carry):
+def verdict_of(rnd, card, findings, held, notes, carry):
     """The verdict as data: everything the card and the posted review show."""
     code, review = review_line(findings, held)
-    meta = read_json(pathlib.Path(work) / META)
     v = card["validation"]
     return {
-        "pr": meta.get("number"),
-        "head": meta.get("headRefOid"),
+        "pr": rnd.meta.get("number"),
+        "head": rnd.meta.get("headRefOid"),
         "verdict": code,
         "severity": "high" if code == "block" else "ok",
         "review": review,
         "what": esc(card["what"]),
-        "coverage": coverage(work),
-        "scope": None,
+        "coverage": coverage(rnd.facts),
+        "scope": rnd.kept.get("line"),
         "validation": f"Validation ({v['tier']}): {esc(v['text'])}",
         "notes": list(notes),
         "findings": [dict(f, text=finding_line(f)) for f in findings],
@@ -446,13 +517,13 @@ def carry_line(data):
 
 
 def carried(body):
-    """The last hidden block in a review body, as data, or None."""
-    _, mark, rest = (body or "").rpartition(CARRY)
-    payload, end, _ = rest.partition(CARRY_END)
-    if not mark or not end:
+    """The hidden block a review body ends with, as data, or None: the text after its
+    last marker, which must close it, read with json.loads."""
+    _, mark, rest = (body or "").rstrip().rpartition(CARRY)
+    if not mark or not rest.endswith(CARRY_END):
         return None
     try:
-        data = json.loads(payload)
+        data = json.loads(rest[: -len(CARRY_END)])
     except ValueError:
         return None
     return data if isinstance(data, dict) else None
@@ -476,74 +547,58 @@ def write_verdict(work, v):
     (work / "card.md").write_text(render_card(v), encoding="utf-8")
 
 
-def run_specs(specs, proj):
-    """Run triage.py gates: [(name, exit code, first line, first ten lines)]."""
-    env = dict(os.environ, PYTHONUTF8="1")
-    res = []
-    for name, args in specs:
-        proc = subprocess.run(
-            [sys.executable, str(HERE / "triage.py"), *args],
-            cwd=proj,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        out = (proc.stdout + proc.stderr).strip().split("\n")
-        res.append(
-            (name, proc.returncode, out[0] or "(no output)", "\n".join(out[:10]))
-        )
-    return res
-
-
-def final_specs(work, proj):
-    """The gates on the voted card: the vote itself, then the Scope line."""
-    return [("panel", ["panel", str(work)]), ("scope", ["scope", str(work), str(proj)])]
-
-
 def take_finder(work, finder, k, rnd):
-    """(rows, rejections) of one finder; PanelError drops it."""
-    _, kept, rejected = read_finder(finder, work, rnd)
+    """(card, steps, rows, rejections) of finder k; PanelError drops it."""
+    card, steps, kept, rejected = read_finder(finder, work, rnd)
     rows = []
     for n, f in kept:
-        at = None if f["file"] in PR_TEXT else rnd.site(f["file"])[0]
+        at = None if f["file"] in PR_TEXT else rnd.trees[f["side"]]
         fid = f"r{rnd.number}.{k}.{n}"
         rows.append(
             dict(f, id=fid, finder=finder.name, missed=f.get("missed", False), at=at)
         )
-    return rows, rejected
+    return card, steps, rows, rejected
 
 
 def union(work, note, finders):
-    """Every usable finder's findings, with ids; union.jsonl and panel.json."""
+    """Every usable finder's findings, with ids; union.jsonl and panel.json, and the
+    first usable finder's card.json and steps.json as union read them. An empty
+    argument is a finder that did not finish: it keeps its number."""
     work = pathlib.Path(work)
     try:
         rnd = Round(work)
     except PanelError as exc:
         print(f"PANEL NOT RUN: {exc}")
         return 1
-    used, dropped, rejected, rows = [], {}, {}, []
-    for k, finder in enumerate(map(pathlib.Path, finders), 1):
+    used, dropped, rejected, rows, first = [], {}, {}, [], None
+    for k, name in enumerate(finders, 1):
+        if not name:
+            continue
+        finder = pathlib.Path(name)
         try:
-            found, bad = take_finder(work, finder, k, rnd)
+            card, steps, found, bad = take_finder(work, finder, k, rnd)
         except PanelError as exc:
             dropped[finder.name] = str(exc)
             continue
         used.append(str(finder))
+        first = first or (card, steps)
         rows += found
         if bad:
             rejected[finder.name] = bad
     write_jsonl(work / UNION, rows)
-    if used and pathlib.Path(used[0]).resolve() != work.resolve():
-        for name in (CARD, STEPS):
-            shutil.copyfile(pathlib.Path(used[0]) / name, work / name)
+    if first:
+        write_json(work / CARD, first[0])
+        write_json(work / STEPS, first[1])
+    if rnd.files is None:
+        note = "; ".join(
+            x for x in (note, "no PR file list, so no file-scope or tier check") if x
+        )
     panel = {
         "finders": used,
         "dropped": dropped,
         "rejected": rejected,
         "note": note,
         "round": rnd.number,
-        "inputs": {name: digest(work / name) for name in GATE_INPUTS},
     }
     write_json(work / PANEL, panel)
     for name, why in dropped.items():
@@ -563,61 +618,35 @@ def seat(work, name):
     d.mkdir(parents=True, exist_ok=False)
     for f in SEAT_FILES:
         if (work / f).is_file():
-            shutil.copyfile(work / f, d / f)
+            (d / f).write_bytes((work / f).read_bytes())
     for t in SEAT_TREES:
         if (work / t).is_dir():
             (d / t).symlink_to((work / t).resolve(), target_is_directory=True)
     return d
 
 
-def seal(work, panel_digest, names):
-    """After the verifiers exit: the seats launched and each ballot's sha256, beside the
-    digest panel.json had when union wrote it."""
-    work = pathlib.Path(work)
-    bad = [n for n in names if not plain_name(n)]
-    if bad or len(set(names)) != len(names):
-        raise PanelError(f"seat names {names!r} are not distinct plain names")
-    seats = {n: digest(work / SEATS / n / BALLOT) for n in names}
-    write_json(work / STATE, {"panel": panel_digest, "seats": seats})
-
-
-def verified(work):
-    """(panel.json, the sealed seat names) when every file gate reads is the one its
-    writer left; PanelError naming the first that is not."""
-    state = read_json(work / STATE)
-    try:
-        want, seats = state["panel"], dict(state["seats"])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise PanelError(f"{STATE} is malformed ({exc})") from exc
-    if digest(work / PANEL) != want:
-        raise PanelError(f"{PANEL} changed after union")
-    panel = read_json(work / PANEL)
-    for name, sha in panel["inputs"].items():
-        if digest(work / name) != sha:
-            raise PanelError(f"{name} changed after union")
-    for name, sha in seats.items():
-        if not plain_name(name) or digest(work / SEATS / name / BALLOT) != sha:
-            raise PanelError(f"{name}'s ballot changed after its verifier exited")
-    return panel, list(seats)
-
-
 def ballot(path, ids, prior):
     """({finding id: row}, [void lines]) of one seat; a finding the seat voted on twice
     is void for that seat, and a malformed row is no vote."""
-    if not path.is_file():
+    seat_name = path.parent.name
+    if not os.path.lexists(path):
         return {}, []
+    try:
+        lines = jsonl(path)
+    except PanelError as exc:
+        return {}, [f"{seat_name}: {exc}"]
     rows, void, count = {}, [], collections.Counter()
-    for n, row in jsonl(path):
+    for n, row in lines:
         why = ballot_problem(row, ids, prior)
         if why:
-            void.append(f"{path.parent.name}:{n}: {why}")
+            void.append(f"{seat_name}:{n}: {why}")
             continue
         count[row["id"]] += 1
         rows[row["id"]] = row
     for fid, times in count.items():
         if times > 1:
             del rows[fid]
-            void.append(f"{path.parent.name}: {fid} voted {times} times")
+            void.append(f"{seat_name}: {fid} voted {times} times")
     return rows, void
 
 
@@ -754,19 +783,26 @@ def panel_notes(panel, rows, voted, sat, quorum, capped, posted):
     return notes
 
 
-def gate(work):
-    """Step 8: decide every finding and write panel_tally.json, verdict.json, card.md."""
+def not_run(work, why):
+    for name in (VERDICT, "card.md"):
+        (work / name).unlink(missing_ok=True)
+    print(f"PANEL NOT RUN: {why}")
+    return 1
+
+
+def gate(work, sat):
+    """Step 8, in one pass over bytes read once: decide every finding from the ballots
+    of the seats `sat` (the ones launched), and write panel_tally.json, verdict.json
+    and card.md. Red when no seat voted on a finding, or the Scope line is not whole."""
     work = pathlib.Path(work)
+    if len(set(sat)) != len(sat) or not all(map(plain_name, sat)):
+        return not_run(work, f"seat names {sat!r} are not distinct plain names")
     try:
-        panel, sat = verified(work)
+        rnd = Round(work)
         found = [row for _, row in jsonl(work / UNION) if row]
-        card, rnd = read_json(work / CARD), Round(work)
-        meta = read_json(work / META)
+        card, panel = read_json(work / CARD), read_json(work / PANEL)
     except PanelError as exc:
-        for name in (VERDICT, "card.md"):
-            (work / name).unlink(missing_ok=True)
-        print(f"PANEL NOT RUN: {exc}")
-        return 1
+        return not_run(work, exc)
     ids = {f["id"] for f in found}
     votes, void = {}, []
     for name in sat:
@@ -781,46 +817,44 @@ def gate(work):
         for f, o, c in rows
     ]
     write_json(
-        work / TALLY, {"seats": sat, "quorum": quorum, "void": void, "decided": decided}
+        work / TALLY,
+        {"seats": list(sat), "quorum": quorum, "void": void, "decided": decided},
     )
     voted = [name for name in sat if votes.get(name)]
     notes = panel_notes(panel, rows, voted, sat, quorum, capped, posted)
-    keep = ("id", "file", "line", "sev", "class", "problem")
+    keep = ("id", "file", "side", "line", "sev", "class", "problem")
     carry = {
         "v": 1,
-        "pr": meta.get("number"),
-        "head": meta.get("headRefOid"),
+        "pr": rnd.meta.get("number"),
+        "head": rnd.meta.get("headRefOid"),
         "round": rnd.number,
         "open": [{k: f.get(k) for k in keep} for f in posted],
     }
-    v = verdict_of(work, card, posted, held, notes, carry)
+    v = verdict_of(rnd, card, posted, held, notes, carry)
     write_verdict(work, v)
     if found and not voted:
         # Nothing is posted either way; red says the vote never happened, so the run
         # reports it instead of publishing a card that verified nothing.
         print(f"PANEL NOT VOTED: {len(found)} finding(s) and no verifier ballot")
         return 1
+    if rnd.kept.get("whole") is not True:
+        print(f"SCOPE NOT WHOLE: {v['scope']}")
+        return 1
     print(f"PANEL: {v['review']}; {notes[0]}")
     return 0
 
 
 def main(argv):
-    """union <work> <note> <finder-dir>... | seat <work> <name> | digest <file>
-    | seal <work> <panel.json digest> [<seat name>...] | gate <work>."""
+    """union <work> <note> <finder-dir or ''>... | seat <work> <name>
+    | gate <work> [<seat name>...]."""
     try:
         if len(argv) >= 4 and argv[0] == "union":
             return union(argv[1], argv[2], argv[3:])
         if len(argv) == 3 and argv[0] == "seat":
             print(seat(argv[1], argv[2]))
             return 0
-        if len(argv) == 2 and argv[0] == "digest":
-            print(digest(argv[1]) or "-")
-            return 0
-        if len(argv) >= 3 and argv[0] == "seal":
-            seal(argv[1], argv[2], argv[3:])
-            return 0
-        if len(argv) == 2 and argv[0] == "gate":
-            return gate(argv[1])
+        if len(argv) >= 2 and argv[0] == "gate":
+            return gate(argv[1], argv[2:])
     except (PanelError, OSError) as exc:
         print(f"{argv[0]} failed: {exc}", file=sys.stderr)
         return 1

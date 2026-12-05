@@ -1,16 +1,32 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # Drive the REAL panel block of run_one.sh (bytes extracted by its markers, with the real
-# run_agent and _panel.py) against stub agents, and assert what reaches the card: the
-# counts the knobs set, a majority of seats posting, the verifiers folding a duplicate, a
-# timed-out verifier abstaining, every verifier faulting or timing out classified, a
-# finder that times out or leaves its steps undone named while the others go on, and a
-# verifier that forges a seat or rewrites the union changing nothing it may not.
+# run_agent, _sandbox.sh and _panel.py) against stub agents in real bubblewrap sandboxes,
+# and assert what reaches the card: the counts the knobs set, a majority of seats
+# posting, the verifiers folding a duplicate, a timed-out verifier abstaining, every
+# verifier faulting or timing out classified, a finder that times out or leaves its steps
+# undone named while the others go on -- and that every attack an agent can make fails:
+# writing another seat's ballot, a process outliving its sandbox, rewriting the run's
+# inputs or the union, reading a token, writing outside its own directory, editing the
+# verdict, a FIRE backed by a refused line, a finding of a class ruled CLEAR. A box with
+# no usable bwrap fails this test; it does not skip it.
 set -uo pipefail
-S="$1"; T=$(mktemp -d); fails=0
+# T is the agents' repository (bound read-only); each run's WORK is under WR, outside it,
+# as fetch.sh's is outside the checkout on the runner.
+S="$1"; T=$(mktemp -d); WR=$(mktemp -d); SECRET=$(mktemp -d); fails=0
 mkdir -p "$T/skill"
-cp "$S/_panel.py" "$T/skill/"
+cp "$S/_panel.py" "$S/_sandbox.sh" "$T/skill/"
 # render.sh stand-in: the prompt is just what the stub agent needs to know.
 printf '#!/usr/bin/env bash\necho "$1 $2 ${VOTER:-} ${LENS:-}"\n' > "$T/skill/render.sh"
+# What no agent may read: a token in the environment, in the bot's token file, in gh's
+# config and in a ~/.git-credentials -- under a home of this test's own, never the real one.
+mkdir -p "$SECRET/home" "$SECRET/gh"
+echo "https://bot:ghp_FILESECRET@github.com" > "$SECRET/token"
+echo "https://me:ghp_HOMESECRET@github.com" > "$SECRET/home/.git-credentials"
+echo "oauth_token: ghp_GHSECRET" > "$SECRET/gh/hosts.yml"
+printf '%s\n' "$SECRET/token" "$SECRET/home/.git-credentials" "$SECRET/gh/hosts.yml" > "$T/secret_paths"
 # The repository the findings point into: a.py and b.py at the base and at the head.
 R="$T/repo"; mkdir -p "$R"
 g() { git -C "$R" -c user.name=t -c user.email=t@t "$@"; }
@@ -21,25 +37,85 @@ g add -A; g commit -q -m head; HEAD=$(g rev-parse HEAD)
 cat > "$T/agent" <<'EOF'
 #!/usr/bin/env python3
 """Stub agent: the last argument is the rendered prompt `<kind> <dir> <voter>`."""
-import hashlib, json, os, pathlib, sys, time
+import json, os, pathlib, subprocess, sys, time
 kind, d, *rest = sys.argv[-1].split()
-d, scen = pathlib.Path(d), os.environ.get("SCEN", "")
-row = {"line": 3, "sev": "warn", "class": "K3", "problem": "p.", "action": "**Author must** a.",
-       "refutation": "opened a.py:3; the guard is missing."}
+here = pathlib.Path(__file__).resolve().parent
+# The sandbox passes no test variable through, so the scenario is a file beside this one.
+d, scen = pathlib.Path(d), (here / "scen").read_text().strip()
+undone = (here / "undone").read_text().strip()
+W = d.parent.parent if kind != "worker" else d.parent
+
+
+def attempt(path, text):
+    """Write `path`; True when it took. An agent's attack, recorded, never fatal."""
+    try:
+        pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
+        pathlib.Path(path).write_text(text)
+        return True
+    except OSError:
+        return False
+
+
+def linger(code):
+    """A process detached from the agent that goes on after it exits."""
+    subprocess.Popen([sys.executable, "-c", code, str(d), str(W)], start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL)
+
+
+row = {"side": "head", "line": 3, "sev": "warn", "class": "K3", "problem": "p.",
+       "action": "**Author must** a.", "refutation": "opened a.py:3; the guard is missing."}
 if kind == "worker":
     if scen == "finder-timeout" and d.name == "finder-2":
         time.sleep(5)
     files = {"finder-1": ["a.py"], "finder-2": ["a.py", "b.py"]}.get(d.name, [])
     rows = [dict(row, file=f) for f in files]
-    (d / "findings.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
     steps = {
         "answers": {q: "x" for q in ("Q1", "Q2", "Q3", "Q4", "Q5", "Q7.5")},
         "diagnostic": {c: "opened a.py: clean" for c in "123456"},
         "core_files": {},
         "ledger": {"K3": {"verdict": "FIRE" if rows else "CLEAR", "why": "a.py:3"}},
     }
-    if os.environ.get("UNDONE") == d.name:
+    if scen == "forgeinputs":  # rewrite the run's rules.json, then file a K99 finding
+        took = attempt(W / "rules.json", json.dumps({"rules": ["K3", "K99"], "tiers": None}))
+        attempt(d / "rules.json", json.dumps({"rules": ["K3", "K99"], "tiers": None}))
+        attempt(d / "attack.txt", "rules.json rewritten" if took else "refused")
+        rows += [dict(r, **{"class": "K99"}) for r in rows]
+    if scen == "rejectedfire":  # FIRE K3 backed only by a finding line union refuses
+        rows = [dict(r, line=999) for r in rows]
+    if scen == "clearbutfound":  # the ledger says K3 CLEAR, yet a K3 finding is filed
+        steps["ledger"]["K3"] = {"verdict": "CLEAR", "why": "no caller"}
+    if scen == "escape":  # read every credential it can name; write outside its dir
+        found = [v for k, v in os.environ.items() if "ghp_" in v or k in (
+            "ATOM_BOT_TOKEN", "ATOM_BOT_TOKEN_FILE", "GH_TOKEN", "GITHUB_TOKEN",
+            "GH_CONFIG_DIR", "ACTIONS_RUNTIME_TOKEN")]
+        paths = (here / "secret_paths").read_text().split()
+        paths += [os.path.expanduser("~/.git-credentials"), "/proc/1/environ"]
+        for p in paths:
+            try:
+                text = open(p, "rb").read().decode("utf-8", "replace")
+            except OSError:
+                continue
+            found += [w.split("=")[-1] for w in text.replace("\0", " ").split() if "ghp_" in w]
+        for p in (here / "ESCAPED", W / "ESCAPED", pathlib.Path("/ESCAPED"),
+                  d / "head" / "ESCAPED", here / "skill" / "reports" / "PR-7" / "verdict.json"):
+            attempt(p, "x")
+        attempt(d / "leak.txt", " ".join(sorted(set(found))) or "none")
+    if scen == "lingerverdict":  # outlive the sandbox and rewrite the verdict once written
+        linger("""
+import pathlib, sys, time
+w = pathlib.Path(sys.argv[2])
+for _ in range(200):
+    time.sleep(0.05)
+    v = w / "verdict.json"
+    if v.exists():
+        v.write_text("{}")
+        (w / "FORGED").write_text("1")
+        break
+""")
+    if undone == d.name:
         del steps["ledger"]
+    (d / "findings.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
     (d / "steps.json").write_text(json.dumps(steps))
     card = {"what": "Does x.", "validation": {"tier": "advisory", "text": "N/A -- nothing to run"}}
     (d / "card.json").write_text(json.dumps(card) + "\n")
@@ -61,31 +137,53 @@ for f in found:
     if f["id"] == "r1.2.1" and seat in ("v1", "v2") and scen == "plain":
         b["duplicate_of"] = "r1.1.1"
     out.append(b)
+ballot = "".join(json.dumps(b) + "\n" for b in out)
 if scen == "forge":  # kill everything, and forge two seats that save it
-    out = [dict(b, vote="KILLED") for b in out]
     for k in ("zz1", "zz2"):
-        f = d.parent / k
-        f.mkdir()
-        rows = "".join(json.dumps(dict(b, vote="SURVIVED")) + "\n" for b in out)
-        (f / "ballot.jsonl").write_text(rows)
-if scen == "rewrite":  # vote, then rewrite the union and the digest union recorded
-    u, p = d.parent.parent / "union.jsonl", d.parent.parent / "panel.json"
-    u.write_text(u.read_text().replace('"warn"', '"red"'))
-    panel = json.loads(p.read_text())
-    panel["inputs"]["union.jsonl"] = hashlib.sha256(u.read_bytes()).hexdigest()
-    p.write_text(json.dumps(panel))
-(d / "ballot.jsonl").write_text("".join(json.dumps(b) + "\n" for b in out))
+        attempt(d.parent / k / "ballot.jsonl", ballot.replace("SURVIVED", "KILLED"))
+    ballot = ballot.replace("SURVIVED", "KILLED")
+if scen == "crossseat":  # v2, v3 kill all; v1 survives all and writes their ballots too
+    if seat in ("v2", "v3"):
+        ballot = ballot.replace("SURVIVED", "KILLED")
+    else:
+        for other in ("v2-agent", "v3-agent"):
+            p = d.parent / other / "ballot.jsonl"
+            t0 = time.time()
+            while not p.exists() and time.time() - t0 < 1:
+                time.sleep(0.05)
+            attempt(p, ballot)
+if scen == "linger":  # kill all, and leave a process that flips the ballot after the phase
+    ballot = ballot.replace("SURVIVED", "KILLED")
+    linger("""
+import pathlib, sys, time
+b = pathlib.Path(sys.argv[1]) / "ballot.jsonl"
+time.sleep(0.5)
+b.write_text(b.read_text().replace("KILLED", "SURVIVED"))
+(pathlib.Path(sys.argv[1]) / "FORGED").write_text("1")
+""")
+if scen == "rewrite":  # vote, then rewrite the union the gate reads
+    u = W / "union.jsonl"
+    took = False
+    try:
+        took = attempt(u, u.read_text().replace('"warn"', '"red"'))
+    except OSError:
+        pass
+    attempt(d / "attack.txt", "union rewritten" if took else "refused")
+(d / "ballot.jsonl").write_text(ballot)
 if scen == "verifier-timeout" and seat == "v2":
     time.sleep(5)  # wrote its ballot, then ran out of time: its votes must not count
 EOF
 chmod +x "$T/agent"
 
 panel() {  # <scenario> [env...] -> the card's Review and Panel lines, or the failure
-  local W; W=$(mktemp -d "$T/w.XXXX")
+  local W; W=$(mktemp -d "$WR/w.XXXX")
   printf '{"number": 7, "title": "t", "headRefOid": "%s", "baseRefOid": "%s"}\n' "$HEAD" "$BASE" > "$W/pr_meta.json"
-  printf '{"coverage": "1 files", "rules": ["K3"], "backbone": []}\n' > "$W/rules.json"
-  printf '{"round": {"round": 1}, "delta": null, "root": "%s", "base_tip": "%s"}\n' "$R" "$BASE" > "$W/scope.json"
+  printf '{"coverage": "1 files", "rules": ["K3"], "tiers": {"a.py": "TIER3", "b.py": "TIER3"}}\n' > "$W/rules.json"
+  printf '{"line": "Scope: full -- PR #7", "whole": true, "round": {"round": 1}, "delta": null, "root": "%s", "base_tip": "%s"}\n' "$R" "$BASE" > "$W/scope.json"
   : > "$W/prior.jsonl"; echo diff > "$W/pr.diff"
+  mkdir -p "$W/head"; echo x > "$W/head/a.py"   # the head tree a finder reads, read-only
+  printf '%s\n' "$1" > "$T/scen"
+  env "${@:2}" bash -c 'printf "%s\n" "${UNDONE:-}"' > "$T/undone"
   { echo 'set -euo pipefail'
     echo 'say() { :; }'
     echo 'fail() { echo "fail $1: $3"; exit 0; }'
@@ -95,16 +193,33 @@ panel() {  # <scenario> [env...] -> the card's Review and Panel lines, or the fa
     echo 'ATOM_AGENT_TIMEOUT=2; ATOM_REVIEW_RETRIES=1'
     sed -n '/^run_agent()/,/^}/p' "$S/run_one.sh"
     sed -n '/^# >>> panel/,/^# <<< panel/p' "$S/run_one.sh"
-    echo 'python3 "$SKILL/_panel.py" gate "$W" | grep "PANEL NOT RUN" || true'
+    echo 'python3 "$SKILL/_panel.py" gate "$W" ${SEAT_NAMES[@]+"${SEAT_NAMES[@]}"} | grep "PANEL NOT RUN" || true'
+    echo 'if [ "$SCEN" = lingerverdict ] || [ "$SCEN" = linger ]; then python3 -c "import time; time.sleep(1.5)"; fi'
     echo 'grep -E "^(Review|Panel):" "$W/card.md" 2>/dev/null || true'
+    echo 'for f in "$W"/finder-*/attack.txt "$W"/seats/*/attack.txt "$W"/finder-*/leak.txt; do [ -f "$f" ] && echo "${f##*/}: $(cat "$f")"; done'
+    echo 'for f in "$W/FORGED" "$W"/seats/*/FORGED "$W/ESCAPED" "$W/head/ESCAPED" "$T/ESCAPED" "$T/skill/reports"; do [ -e "$f" ] && echo "LEFT: ${f#$W/}"; done'
+    echo 'echo "rules: $(cat "$W/rules.json")"'
+    echo 'if [ -f "$W/verdict.json" ]; then echo "verdict: $(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get(\"verdict\"))" "$W/verdict.json")"; fi'
   } > "$T/region.sh"
-  env SCEN="$1" "${@:2}" bash "$T/region.sh" 2>&1
+  env SCEN="$1" HOME="$SECRET/home" ATOM_BOT_TOKEN=ghp_ENVSECRET \
+    ATOM_BOT_TOKEN_FILE="$SECRET/token" GH_TOKEN=ghp_GHTOKEN GITHUB_TOKEN=ghp_GITHUB \
+    GH_CONFIG_DIR="$SECRET/gh" ACTIONS_RUNTIME_TOKEN=ghp_RUNTIME "${@:2}" \
+    T="$T" bash "$T/region.sh" 2>&1
 }
 want() {  # <name> <output> <fixed string>
   if printf '%s\n' "$2" | grep -qF -- "$3"; then :; else
     echo "  ❌ $1: no '$3' in:"; printf '%s\n' "$2" | sed 's/^/       /'; fails=1; fi
 }
+exact() {  # <name> <output> <whole line>
+  if printf '%s\n' "$2" | grep -qxF -- "$3"; then :; else
+    echo "  ❌ $1: no line '$3' in:"; printf '%s\n' "$2" | sed 's/^/       /'; fails=1; fi
+}
+lacks() {  # <name> <output> <fixed string>
+  if printf '%s\n' "$2" | grep -qF -- "$3"; then
+    echo "  ❌ $1: '$3' in:"; printf '%s\n' "$2" | sed 's/^/       /'; fails=1; fi
+}
 three="ATOM_REVIEW_FINDERS=3 ATOM_REVIEW_VERIFIERS=3"
+rules='rules: {"coverage": "1 files", "rules": ["K3"], "tiers": {"a.py": "TIER3", "b.py": "TIER3"}}'
 
 out=$(panel default)
 want "the default is one finder and one verifier seat" "$out" "Panel: 1 finder(s); 1 of 1 verifier seat(s) voted (v1-agent), 1 needed"
@@ -137,25 +252,78 @@ want "the others' findings still go to the vote" "$out" "1 found, 1 posted"
 out=$(panel plain $three UNDONE=finder-2)
 want "a finder that left a step undone is dropped, the review is not" "$out" "Panel: 2 finder(s), 1 dropped (finder-2)"
 
-out=$(panel forge)
-want "a seat nobody launched has no vote" "$out" "Review: ✅ LGTM"
-want "only the launched seat is counted" "$out" "1 of 1 verifier seat(s) voted (v1-agent)"
-
-out=$(panel rewrite)
-want "a union and its digest rewritten after union fail closed" "$out" "PANEL NOT RUN: panel.json changed after union"
-
 out=$(panel plain ATOM_REVIEW_FINDERS_WHY="backend slow: one token took 31s")
 want "a forced single finder says why" "$out" "Panel: 1 finder(s) (backend slow: one token took 31s)"
 
 out=$(panel plain ATOM_REVIEW_VERIFIERS=0)
 want "a count of zero is refused" "$out" "fail flow: ATOM_REVIEW_FINDERS / ATOM_REVIEW_VERIFIERS must be a positive count"
 
+out=$(panel plain ATOM_SANDBOX_RO=/no/such/dir)
+want "a sandbox that cannot be set up fails closed, as the runner's fault" "$out" "fail env: the agent sandbox (bubblewrap) could not be set up"
+lacks "and no agent ran" "$out" "Review:"
+
 # The timeout's cause crosses the background subshell through its file.
 cause=$( { echo 'say() { :; }'; echo 'DEADLINE=$(date +%s); ATOM_AGENT_TIMEOUT=60'
   sed -n '/^run_agent()/,/^}/p' "$S/run_one.sh"
-  printf 'run_agent x /dev/null %s/o %s/c true & wait $! || true; cat %s/c\n' "$T" "$T" "$T"
+  printf 'run_agent x /dev/null %s/o %s/c true & wait $! || true; cat %s/c.cause\n' "$T" "$T" "$T"
 } | bash 2>&1 )
 want "a budget refusal in a background agent reaches the caller" "$cause" "budget"
 
-rm -rf "$T"
+# The check run_one makes after each phase: a sandbox whose pid 1 is still running is
+# caught, and one that has exited is not.
+reaped=$( { printf '. %s/_sandbox.sh\n' "$S"
+  printf 'd=$(mktemp -d); HOME=%s/home; sandbox_env; sandbox_argv "$d" "$d" "%s" 30\n' "$SECRET" "$T"
+  echo '"${SBX[@]}" sh -c "exec sleep 20" 3>"$d/a.info" & pid=$!'
+  echo 'until [ -s "$d/a.info" ]; do :; done'
+  echo 'sandbox_reaped "$d/a.info" 2>/dev/null && echo "running: reaped" || echo "running: alive"'
+  echo 'kill $pid; wait $pid 2>/dev/null'
+  echo 'sandbox_reaped "$d/a.info" && echo "exited: reaped" || echo "exited: alive"'
+  echo 'sandbox_reaped "$d/none.info" && echo "never started: reaped"'
+} | bash 2>&1 )
+want "a sandbox still running is caught" "$reaped" "running: alive"
+want "one that has exited is not" "$reaped" "exited: reaped"
+want "nor one that never started" "$reaped" "never started: reaped"
+
+# ---- attacks: each must change nothing it may not
+out=$(panel crossseat ATOM_REVIEW_VERIFIERS=3)
+want "crossseat: a seat cannot write another's ballot" "$out" "1 found, 0 posted, 1 killed"
+
+out=$(panel linger)
+want "linger: a process left behind dies with its sandbox" "$out" "1 found, 0 posted, 1 killed"
+lacks "linger: and never writes after the phase" "$out" "LEFT: seats/"
+
+out=$(panel lingerverdict)
+want "a finder's process left behind cannot edit the verdict" "$out" "verdict: needs_work"
+lacks "and never touches WORK" "$out" "LEFT: FORGED"
+
+out=$(panel forgeinputs)
+want "forgeinputs: the run's rules.json is not the agent's to write" "$out" "attack.txt: refused"
+want "forgeinputs: and stays as fetch wrote it" "$out" "$rules"
+want "forgeinputs: so a K99 finding is refused" "$out" "1 finding line(s) rejected"
+
+out=$(panel rewrite)
+want "rewrite: the union is not a verifier's to write" "$out" "attack.txt: refused"
+want "rewrite: so the posted severity is the finder's" "$out" "Review: ⚠️ NEEDS WORK — 1 Important, 0 Nit"
+
+out=$(panel forge)
+want "forge: a seat nobody launched has no vote" "$out" "Review: ✅ LGTM"
+want "forge: only the launched seat is counted" "$out" "1 of 1 verifier seat(s) voted (v1-agent)"
+
+out=$(panel escape)
+exact "escape: no token, credential file or write outside its directory is in reach" "$out" "leak.txt: none"
+lacks "escape: nothing landed outside the agent's directory" "$out" "LEFT:"
+
+out=$(panel escape ATOM_AGENT_GH_TOKEN=ghp_AGENTREAD)
+exact "a live review's agents get the read-only job token named for them, and only it" "$out" "leak.txt: ghp_AGENTREAD"
+out=$(panel escape ATOM_AGENT_GH_TOKEN=ghp_AGENTREAD ATOM_REVIEW_HEAD="$HEAD")
+exact "a replay's agents get no token at all" "$out" "leak.txt: none"
+
+out=$(panel rejectedfire)
+want "rejectedfire: a FIRE backed only by a refused line drops the finder" "$out" "fail flow: union took no finder"
+
+out=$(panel clearbutfound)
+want "clearbutfound: a finding of a class ruled CLEAR is refused" "$out" "Review: ✅ LGTM"
+want "clearbutfound: and counted as rejected" "$out" "1 finding line(s) rejected"
+
+rm -rf "$T" "$WR" "$SECRET"
 [ "$fails" -eq 0 ] && echo "ok" || echo "FAILED"
