@@ -1611,6 +1611,10 @@ class ModelRunner:
             is_dummy_run=True,
         )
         self.forward(dummy_batch)
+        sp_mega_moe = getattr(self, "sp_mega_moe", None)
+        if sp_mega_moe is not None:
+            # Collective: agree on and reset a timeout of this first forward.
+            sp_mega_moe.after_warmup()
         self.tokenID_processor.clean()
         if dp_size > 1:
             # A DP-unified decode can use a different LM-head collective from
@@ -4778,6 +4782,11 @@ class ModelRunner:
 
         full_q_len = self.drafter.mtp_k + 1 if hasattr(self, "drafter") else 1
         warmup_exchange(self.device, self.config.max_num_seqs * full_q_len)
+        sp_mega_moe = getattr(self, "sp_mega_moe", None)
+        if sp_mega_moe is not None:
+            # SP-prefill warmups below run before_step; their timeouts wait
+            # for the agreement at the end instead of raising mid-capture.
+            sp_mega_moe.begin_warmup()
 
         tr_hybrid = self._tr_hybrid_active()
         if tr_hybrid:
@@ -5109,6 +5118,11 @@ class ModelRunner:
                 _pool_bytes / (1 << 30),
                 _alloc_bytes / (1 << 30),
             )
+
+        sp_mega_moe = getattr(self, "sp_mega_moe", None)
+        if sp_mega_moe is not None:
+            # Collective, as after warmup_model: capture runs skip before_step.
+            sp_mega_moe.after_warmup("CUDA-graph capture warmups")
 
         # Post-init memory validation
         free_after, total_after = torch.cuda.mem_get_info()

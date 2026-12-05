@@ -2291,6 +2291,17 @@ def _resolve_mono_poll_sleep_units(kv_copies: bool) -> int | None:
     return None
 
 
+def _aiter_has_tp_small_moe() -> bool:
+    """Whether the installed aiter's MegaMoeTP has the small-M entries: the one
+    check, for the compile hash and `minimax_m3.model._mega_moe_tp` alike."""
+    try:
+        from aiter.ops.flydsl.mega_moe_tp import MegaMoeTP
+    except ImportError:
+        return False
+    entries = ("small_weights", "small_ok", "forward_small")
+    return all(hasattr(MegaMoeTP, name) for name in entries)
+
+
 @dataclass
 class Config:
     model: str
@@ -2815,10 +2826,41 @@ class Config:
         if self.moe_backend != "mega" or self.sequence_parallel_size > 1:
             return
         if not self.enable_expert_parallel:
-            raise ValueError(
-                "moe_backend='mega' requires expert parallelism; pass "
-                "--enable-expert-parallel, or --sequence-parallel-size for SP MegaMoE."
-            )
+            # Pure TP runs the same kernel in its TP mode.
+            if (
+                self.tensor_parallel_size < 2
+                or self.pipeline_parallel_size > 1
+                or self.parallel_config.data_parallel_size > 1
+                # DP attention turns TP into DP later (layout_engines).
+                or self.enable_dp_attention
+                or self.prefill_context_parallel_size > 1
+            ):
+                raise ValueError(
+                    "moe_backend='mega' without expert parallelism or "
+                    "--sequence-parallel-size needs TP >= 2 without PP, DP, "
+                    "DP attention or PCP"
+                )
+            # Prefill TBO launches run exclusive (`tbo_exclusive`); decode
+            # TBO's graph replays cannot.
+            if self.enable_tbo_decode:
+                raise ValueError(
+                    "moe_backend='mega' on pure TP does not support decode TBO "
+                    "(--enable-tbo all)"
+                )
+            # The shuffled shared-expert copies are derived once, at load.
+            if self.weight_sync_runner:
+                raise ValueError(
+                    "moe_backend='mega' on pure TP does not support a runner "
+                    "that sleeps or syncs weights (AsyncLLMEngine)"
+                )
+            # RapidServe's decode runner imports its weights over IPC after the
+            # MegaMoE setup, which needs them processed.
+            if self.enable_rapidserve:
+                raise ValueError(
+                    "moe_backend='mega' on pure TP does not support "
+                    "--enable-rapidserve"
+                )
+            return
         if self.moe_all2all_backend == "rccl":
             raise ValueError(
                 "moe_backend='mega' owns its MoRI transport and cannot use the "
@@ -4029,6 +4071,22 @@ class Config:
         # share one artifact, as they should.
         factors.append(bool(getattr(self.dcp_config, "indexer_dcp_only", False)))
         factors.append(self.enable_dp_attention)
+        # The MoE backend: `mega` swaps the traced MoE op and moves the
+        # all-reduces into the next norms (TP MegaMoE), small-M or not.
+        factors.append(
+            ("moe_backend", getattr(self, "moe_backend", None) or "standard")
+        )
+        # MiniMax-M3 TP MegaMoE: the paired layers' input norm is another op
+        # in the traced graph (`MiniMaxM3Model._wire_tp_small_moe`), where the
+        # switch is on and the installed aiter has the small-M entries.
+        factors.append(
+            (
+                "m3_tp_small_moe",
+                envs.ATOM_M3_TP_SMALL_MOE
+                and getattr(self, "moe_backend", None) == "mega"
+                and _aiter_has_tp_small_moe(),
+            )
+        )
         # Keep mixed attention dispatch/metadata artifacts separate from runs
         # that only admit homogeneous batches.
         factors.append(self.enable_mixed_prefill_decode)

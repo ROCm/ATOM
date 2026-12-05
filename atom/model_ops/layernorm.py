@@ -1156,9 +1156,11 @@ def fused_allreduce_gemma_rms_norm(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
     norm: GemmaRMSNorm,
+    reduced: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """MiniMax-M3 helper for delayed TP all-reduce followed by Gemma RMSNorm."""
-    if get_tensor_model_parallel_world_size() > 1:
+    """MiniMax-M3 helper for delayed TP all-reduce followed by Gemma RMSNorm.
+    ``reduced``: the input is already all-reduced (TP MegaMoE)."""
+    if get_tensor_model_parallel_world_size() > 1 and not reduced:
         return tensor_model_parallel_fused_allreduce_rmsnorm(
             hidden_states.contiguous(),
             residual,
@@ -1175,19 +1177,22 @@ def fused_allreduce_gemma_rms_norm_quant(
     norm: GemmaRMSNorm,
     quant_type: str = "per_token",
     quant_dtype: torch.dtype | None = None,
+    *,
+    reduced: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """MiniMax-M3 helper for AR + Gemma RMSNorm + quant: (values, scales,
     residual). ``(quant_type, quant_dtype)`` as aiter's fused op takes them:
     ``"per_token"`` FP8 (the default, one scale a row), or ``"per_1x32"`` with
     ``torch.float8_e4m3fn``, MXFP8 (row-major group-32 E8M0 scales).
-    At TP 1 the norm and then the same quant, in launches of their own."""
+    At TP 1, or when ``reduced``, the norm and then the same quant, in launches
+    of their own."""
     mxfp8 = quant_type == "per_1x32" and quant_dtype == torch.float8_e4m3fn
     if not mxfp8 and (quant_type, quant_dtype) != ("per_token", None):
         raise ValueError(
             f"no fused AR + Gemma RMSNorm quant {quant_type} {quant_dtype}: "
             "per_token FP8, or per_1x32 float8_e4m3fn (MXFP8)"
         )
-    if get_tensor_model_parallel_world_size() > 1:
+    if get_tensor_model_parallel_world_size() > 1 and not reduced:
         out_fp8, residual_out, scale_out = (
             tensor_model_parallel_fused_allreduce_rmsnorm_quant(
                 hidden_states.contiguous(),
@@ -1201,12 +1206,16 @@ def fused_allreduce_gemma_rms_norm_quant(
         )
         return out_fp8, scale_out, residual_out
 
-    normed, residual_out = norm(hidden_states, residual)
     if mxfp8:
-        from atom.model_ops.blockscale import quantize_fp8
+        # add + norm + MXFP8 quant in one launch (the bytes of the norm, then
+        # ``quantize_fp8``)
+        from atom.model_ops.gemma_rmsnorm_mxfp8 import gemma_rmsnorm_mxfp8
 
-        out_fp8, scale_out = quantize_fp8(normed)
+        out_fp8, scale_out, residual_out = gemma_rmsnorm_mxfp8(
+            hidden_states.contiguous(), norm.weight, norm.variance_epsilon, residual
+        )
     else:
+        normed, residual_out = norm(hidden_states, residual)
         from aiter import get_hip_quant
         from aiter.utility.dtypes import fp8
 
