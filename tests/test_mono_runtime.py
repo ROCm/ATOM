@@ -5,22 +5,27 @@
 argument tables, compile-only builds, and the framework's dependency rules."""
 
 import ast
+import importlib
 import os
 import pathlib
 import tempfile
 
 import pytest
+import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from atom.distributed.group_agreement import group_agree, group_min_each
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.build_gate import elf_refusal
 from atom.mono.runtime.compile import (
     compile_only,
-    kernel_names,
+    kernel_name,
     kernel_resources,
     scratch_bytes,
 )
+from atom.mono.runtime.hip_ipc import HipRuntime
+from atom.mono.runtime.peer_memory import PeerBuffer
 
 # FlyDSL's compile-only switch, which compile_only() sets
 COMPILE_ONLY = "COMPILE_ONLY"
@@ -169,10 +174,12 @@ def test_the_framework_package_is_found():
 
 
 # --------------------------------------------------------------- shared runner parts
-from atom.mono.runtime import route
-from atom.mono.runtime import widths as widths_module
+from dataclasses import dataclass, field
+
+from atom.mono.runtime import kernels, route
+from atom.mono.runtime import step_kernels as step_kernels_module
 from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
-from atom.mono.runtime.widths import WidthBuilds
+from atom.mono.runtime.step_kernels import StepKernels, StepLaunchers
 
 
 def test_bind_agreed_reraises_this_ranks_refusal():
@@ -191,8 +198,6 @@ def test_bind_agreed_converts_other_failures_to_refusal():
     else -- an OOM, typically -- has to refuse the same way instead of dying
     alone with an exception LazyRunner does not catch."""
 
-    import torch
-
     def oom():
         raise torch.OutOfMemoryError("out of memory")
 
@@ -201,13 +206,23 @@ def test_bind_agreed_converts_other_failures_to_refusal():
 
 
 class _CompiledLauncher:
-    """A compiled launcher's complete MLIR module and synthetic metadata."""
+    """A compiled launcher's complete MLIR module and synthetic metadata:
+    ``value`` its private segment, ``vgpr_spill`` its VGPR spill count (None:
+    a code object without one)."""
 
-    def __init__(self, value: bytes, name: bytes = b"k_s6", object_format="bin"):
+    def __init__(
+        self,
+        value: bytes,
+        name: bytes = b"k_s6",
+        object_format="bin",
+        vgpr_spill: bytes | None = b"\x01",
+    ):
+        spill = b"" if vgpr_spill is None else b"\xb1.vgpr_spill_count" + vgpr_spill
         self.elf = (
             b"\x7fELF\x02\x01"
             + b"\x9b.private_segment_fixed_size"
             + value
+            + spill
             + b"\xa7.symbol"
             + bytes([0xA0 | len(name) + 3])
             + name
@@ -219,26 +234,53 @@ class _CompiledLauncher:
             f'#gpu.object<#rocdl.target<chip = "gfx950">, {prefix}"{escaped}">'
         )
         self.module_text = f"module {{ gpu.binary @m [{self.object_text}] }}"
-        self._mem_cache = {
-            "key": type("Artifact", (), {"_ir_text": self.module_text})()
-        }
+        self._last_compiled = (
+            "key",
+            type("Artifact", (), {"_ir_text": self.module_text})(),
+        )
 
     def __call__(self, *args):  # already compiled: the compile-only call is a no-op
         pass
 
 
+def _launcher_elfs(launcher) -> list[bytes]:
+    """A synthetic launcher's code objects, read as
+    ``code_objects.launcher_code_objects`` reads a compiled one: none (a
+    raise) without a compile."""
+    if getattr(launcher, "_last_compiled", None) is None:
+        raise RuntimeError(f"{launcher!r}: no compiled binary to read")
+    return [launcher.elf]
+
+
+class FakeCompiledCode:
+    """``code_objects.CompiledCode`` without FlyDSL: a key's launcher
+    (``kernels.launcher``) held to the gate on its synthetic code object
+    (``build_gate.elf_refusal``), its compile recorded in ``compiled`` (the
+    synthetic launchers are compiled already); ``fault``: what reading any
+    key's code raises instead."""
+
+    def __init__(self, fault: Exception | None = None) -> None:
+        self.compiled, self.fault = [], fault
+
+    def gate_refusal(self, key) -> str | None:
+        if self.fault is not None:
+            raise self.fault
+        launcher = kernels.launcher(key)
+        self.compiled.append((launcher, kernels.abi(key)))
+        return elf_refusal(_launcher_elfs(launcher))
+
+    def kernel_names(self, launcher) -> list[str]:
+        return [kernel_name(elf) for elf in _launcher_elfs(launcher)]
+
+
 @pytest.fixture
-def compiled_launcher(monkeypatch):
-    """Mock only extraction so metadata and width tests also run without FlyDSL."""
-    from atom.mono.runtime import compile as compile_module
+def compiled_launcher():
+    """A synthetic compiled launcher of ``value`` its private segment;
+    ``vgpr_spill``: its VGPR spill count; a private segment without VGPR
+    spills is LLVM's orphan spill slot."""
 
-    code_objects = {}
-    monkeypatch.setattr(compile_module, "_code_object", code_objects.__getitem__)
-
-    def make(value: bytes, name: bytes = b"k_s6"):
-        launcher = _CompiledLauncher(value, name)
-        code_objects[launcher.module_text] = launcher.elf
-        return launcher
+    def make(value: bytes, name: bytes = b"k_s6", vgpr_spill: bytes | None = b"\x01"):
+        return _CompiledLauncher(value, name, vgpr_spill=vgpr_spill)
 
     return make
 
@@ -254,36 +296,64 @@ def no_scratch(compiled_launcher):
     return compiled_launcher(b"\x00")
 
 
+def _code_objects_module():
+    """``runtime.code_objects``, which reads a compiled module through
+    FlyDSL's MLIR bindings: the current pre-checks unit-tests job does not
+    install FlyDSL, so a test of it skips in CI and runs where FlyDSL is."""
+    pytest.importorskip("flydsl")
+    return importlib.import_module("atom.mono.runtime.code_objects")
+
+
 @pytest.mark.parametrize(
     "value, size",
     [(b"\x00", 0), (b"\x24", 36), (b"\xcc\x90", 144), (b"\xcd\x14\x8c", 5260)],
 )
-@pytest.mark.parametrize("reader", ["metadata", "bin", "fatbin"])
 def test_scratch_bytes_reads_the_code_objects_private_segment(
-    request, reader, value, size
+    compiled_launcher, value, size
 ):
-    if reader == "metadata":
-        launcher = request.getfixturevalue("compiled_launcher")(value)
-    else:
-        # The current pre-checks unit-tests job does not install FlyDSL, so
-        # these Binary/Fatbin parameters skip in CI. They are exercised by
-        # manual runs in a FlyDSL-enabled environment, not a CI parser gate.
-        pytest.importorskip("flydsl")
-        launcher = _CompiledLauncher(value, object_format=reader)
-        from atom.mono.runtime.compile import _code_object
+    elf = compiled_launcher(value).elf
+    assert scratch_bytes(elf) == size
+    assert kernel_name(elf) == "k_s6"
 
-        assert _code_object(launcher.module_text) == launcher.elf
-    assert scratch_bytes(launcher) == size
-    assert kernel_names(launcher) == ["k_s6"]
+
+@pytest.mark.parametrize(
+    "value, size",
+    [(b"\x00", 0), (b"\x24", 36), (b"\xcc\x90", 144), (b"\xcd\x14\x8c", 5260)],
+)
+@pytest.mark.parametrize("object_format", ["bin", "fatbin"])
+def test_used_scratch_bytes_reads_the_compiled_modules_code_object(
+    object_format, value, size
+):
+    co = _code_objects_module()
+    launcher = _CompiledLauncher(value, object_format=object_format)
+    assert co.code_objects(launcher.module_text) == [launcher.elf]
+    assert co.used_scratch_bytes(launcher) == size
+    assert co.kernel_names(launcher) == ["k_s6"]
+
+
+@pytest.mark.parametrize(
+    "private, vgpr_spill, counted",
+    [
+        # a private segment with VGPRs spilled: scratch the code addresses
+        (b"\x24", b"\x05", 36),
+        # one without: LLVM's orphan SGPR spill slot, no instruction touches it
+        (b"\x24", b"\x00", 0),
+        (b"\x00", b"\x05", 0),
+        (b"\x00", b"\x00", 0),
+        # no spill count in the metadata: the segment counts as used
+        (b"\x24", None, 36),
+    ],
+)
+def test_scratch_counts_a_private_segment_only_with_vgprs_spilled(
+    compiled_launcher, private, vgpr_spill, counted
+):
+    launcher = compiled_launcher(private, vgpr_spill=vgpr_spill)
+    assert scratch_bytes(launcher.elf) == counted
 
 
 @pytest.mark.parametrize("object_format", ["bin", "fatbin"])
-def test_code_object_reads_first_binary_and_first_object(object_format):
-    # Like the real-parser parameters above, this runs manually with FlyDSL;
-    # the current pre-checks unit-tests job skips it rather than guarding it.
-    pytest.importorskip("flydsl")
-    from atom.mono.runtime.compile import _code_object
-
+def test_code_objects_reads_every_binary_and_every_object(object_format):
+    co = _code_objects_module()
     first = _CompiledLauncher(b"\x00", b"first", object_format)
     other_target = _CompiledLauncher(b"\x24", b"other_target", object_format)
     other_binary = _CompiledLauncher(b"\x34", b"other_binary", object_format)
@@ -293,7 +363,7 @@ def test_code_object_reads_first_binary_and_first_object(object_format):
         f" gpu.binary @b [{other_binary.object_text}]"
         " }"
     )
-    assert _code_object(text) == first.elf
+    assert co.code_objects(text) == [first.elf, other_target.elf, other_binary.elf]
 
 
 def _note(key: bytes, value: bytes) -> bytes:
@@ -324,199 +394,365 @@ def test_kernel_resources_reads_name_registers_scratch_lds_and_spills(symbol, na
     }  # fmt: skip
 
 
-def test_scratch_bytes_refuses_a_launcher_without_a_binary():
-    launcher = type("Uncompiled", (), {"_mem_cache": {}})()
+def test_used_scratch_bytes_refuses_a_launcher_without_a_binary():
+    co = _code_objects_module()
+    launcher = type("Uncompiled", (), {"_last_compiled": None})()
     with pytest.raises(RuntimeError, match="no compiled binary"):
-        scratch_bytes(launcher)
+        co.used_scratch_bytes(launcher)
 
 
-def test_a_width_is_built_and_compiled_once(no_scratch):
-    built, compiled = [], []
+def test_a_launchers_binary_is_its_last_compiles_alone(monkeypatch):
+    """A launcher holding two specializations: its code is the one the
+    compile just before compiled (FlyDSL's ``_last_compiled``), not every
+    artifact of its cache, so a check reads only what it checks."""
+    co = _code_objects_module()
+    texts = {"old": [b"\x7fELF old"], "new": [b"\x7fELF new"]}
+    monkeypatch.setattr(co, "code_objects", texts.__getitem__)
+    old, new = (type("Artifact", (), {"_ir_text": t})() for t in ("old", "new"))
+    launcher = type(
+        "Compiled",
+        (),
+        {"_mem_cache": {"a": old, "b": new}, "_last_compiled": ("b", new)},
+    )()
+    assert co.compiled_artifact(launcher) is new
+    assert co.launcher_code_objects(launcher) == [b"\x7fELF new"]
 
-    def build(rows):
-        built.append(rows)
-        return f"k{rows}"
 
-    def kernels(k):
-        compiled.append(k)
-        return [(no_scratch, _NoArgs)]
+@dataclass(frozen=True)
+class _TestKey:
+    """A test build key: its builder records ``name`` and returns
+    ``launcher``, or raises ``error``."""
 
-    widths = WidthBuilds(build, kernels, None, "test")
-    assert widths.prepare(6) and widths.prepare(6)
-    assert built == [6] and compiled == ["k6"] and widths[6] == "k6"
+    name: str
+    launcher: object = field(default=None, repr=False)
+    error: Exception | None = field(default=None, repr=False)
 
 
-def test_each_rank_compiles_its_own_share_of_a_width_first(monkeypatch):
+_BUILT = []
+
+
+@kernels.builds(_TestKey, _NoArgs)
+def _build_test_key(key: _TestKey):
+    _BUILT.append(key.name)
+    if key.error is not None:
+        raise key.error
+    return key.launcher
+
+
+@pytest.fixture(autouse=True)
+def _fresh_launchers():
+    """Every test builds its keys anew (``kernels.launcher`` holds a key's
+    launcher for the process)."""
+    kernels.launcher.cache_clear()
+    _BUILT.clear()
+
+
+def _step(*keys):
+    """A ``kernels(step)`` naming ``keys`` at every step."""
+    return lambda step: list(keys)
+
+
+def test_a_step_is_named_built_and_compiled_once(no_scratch):
+    named = []
+    key = _TestKey("k6", no_scratch)
+
+    def kernels_of(step):
+        named.append(step)
+        return [key, key]
+
+    steps = StepKernels(kernels_of, None, "test", FakeCompiledCode())
+    assert steps.prepare(6) and steps.prepare(6)
+    assert named == [6] and _BUILT == ["k6"]
+    assert dict(steps[6]) == {key: no_scratch}
+
+
+def test_a_step_takes_any_hashable_key(no_scratch):
+    steps = StepKernels(
+        _step(_TestKey("k", no_scratch)), None, "test", FakeCompiledCode()
+    )
+    assert steps.prepare((16, 4)) and (16, 4) in steps._held
+
+
+def test_a_step_names_its_keys_alike_whatever_order_they_come_in(no_scratch):
+    """Every rank takes the keys in one order (``repr``), so each rank's share
+    of the compiles is the same whatever order the model names them in."""
+    keys = [_TestKey(n, no_scratch) for n in ("c", "a", "b")]
+    forward = StepKernels(_step(*keys), None, "test", FakeCompiledCode())._keys(6)
+    backward = StepKernels(
+        _step(*reversed(keys)), None, "test", FakeCompiledCode()
+    )._keys(6)
+    assert forward == backward == sorted(keys, key=repr)
+
+
+def test_each_rank_compiles_its_own_share_of_a_step_first(monkeypatch):
     """Rank r of w compiles every w-th kernel from r first (the ranks side by
     side, not queued on one cache lock), then loads all of them."""
-    monkeypatch.setattr(widths_module.dist, "get_rank", lambda group: 1)
-    monkeypatch.setattr(widths_module.dist, "get_world_size", lambda group: 3)
-    widths = WidthBuilds(lambda key: key, lambda k: [], object(), "test")
-    assert widths._share(list(range(7))) == [1, 4]
-    assert WidthBuilds(lambda key: key, lambda k: [], None, "test")._share([0, 1]) == [
+    monkeypatch.setattr(step_kernels_module.dist, "get_rank", lambda group: 1)
+    monkeypatch.setattr(step_kernels_module.dist, "get_world_size", lambda group: 3)
+    steps = StepKernels(_step(), object(), "test", FakeCompiledCode())
+    assert steps._share(list(range(7))) == [1, 4]
+    assert StepKernels(_step(), None, "test", FakeCompiledCode())._share([0, 1]) == [
         0,
         1,
     ]
 
 
-def test_a_lean_rebuild_leaves_out_what_any_rank_spilled(monkeypatch):
-    """A rank whose own kernels did not spill still leaves out the ones at the
-    places another rank's spilled: every rank rebuilds into one structure."""
-
-    def all_gather_object(every, places, group):
-        every[:] = [places, {1}]  # the other rank spilled the second kernel
-
-    monkeypatch.setattr(widths_module.dist, "get_world_size", lambda group: 2)
-    monkeypatch.setattr(widths_module.dist, "all_gather_object", all_gather_object)
-    widths = WidthBuilds(lambda key: key, lambda k: [], object(), "test")
-    a, b, c = object(), object(), object()
-    assert widths._spilled_anywhere({a: 0, b: 0, c: 52}) == [b, c]
-
-
-def test_a_built_width_logs_its_kernels_names(caplog, compiled_launcher):
-    launchers = [compiled_launcher(b"\x00", n) for n in (b"post_s6", b"pre_s6")]
-    widths = WidthBuilds(
-        lambda key: key, lambda k: [(x, _NoArgs) for x in launchers], None, "test"
-    )
-    with caplog.at_level("INFO", logger="atom"):
-        assert widths.prepare(103)
-    assert "test kernels built: post_s6, pre_s6" in caplog.text
-
-
-def test_a_width_that_fails_to_build_is_not_kept(no_scratch):
-    def build(rows):
-        raise RuntimeError("trace error")
-
-    widths = WidthBuilds(build, lambda k: [(no_scratch, _NoArgs)], None, "test")
-    assert not widths.prepare(12)
+def test_a_step_launchers_hold_only_the_keys_it_named(no_scratch):
+    """A forward looking up a key its step did not name raises: no launcher
+    the gate never saw runs."""
+    named = _TestKey("named", no_scratch)
+    steps = StepKernels(_step(named), None, "test", FakeCompiledCode())
+    assert steps.prepare(6)
+    launchers = steps[6]
+    assert isinstance(launchers, StepLaunchers) and launchers[named] is no_scratch
     with pytest.raises(KeyError):
-        widths[12]
+        launchers[_TestKey("other", no_scratch)]
+    with pytest.raises(TypeError):
+        launchers[named] = no_scratch
 
 
-def test_a_refused_width_is_not_built_again(no_scratch):
-    tries = []
+def test_a_key_type_without_a_builder_is_an_error():
+    @dataclass(frozen=True)
+    class Unregistered:
+        rows: int
 
-    def build(rows):
-        tries.append(rows)
-        raise ValueError("LDS outgrows a CU's")
-
-    widths = WidthBuilds(build, lambda k: [(no_scratch, _NoArgs)], None, "test")
-    assert not widths.prepare(48) and not widths.prepare(48)
-    assert tries == [48]
-
-
-def test_a_kernel_with_scratch_refuses_its_width_with_a_warning(
-    caplog, compiled_launcher, no_scratch
-):
-    tries = []
-
-    def build(rows):
-        tries.append(rows)
-        return f"k{rows}"
-
-    widths = WidthBuilds(
-        build,
-        lambda k: [
-            (no_scratch, _NoArgs),
-            (compiled_launcher(b"\x34", b"post_s48"), _NoArgs),
-        ],
-        None,
-        "test",
-    )
-    with caplog.at_level("WARNING", logger="atom"):
-        assert not widths.prepare(48) and not widths.prepare(48)
-    assert tries == [48]
-    assert "post_s48 needs 52 B of scratch" in caplog.text
-    with pytest.raises(KeyError):
-        widths[48]
+    with pytest.raises(TypeError, match="no mono kernel builder registered"):
+        kernels.abi(Unregistered(6))
+    with pytest.raises(TypeError, match="no mono kernel builder registered"):
+        kernels.launcher(Unregistered(6))
+    with pytest.raises(ValueError, match="already has a builder"):
+        kernels.builds(_TestKey, _NoArgs)(_build_test_key)
 
 
-def test_a_spilled_kernel_is_rebuilt_lean_and_its_width_served(
-    caplog, compiled_launcher, no_scratch
-):
-    spill = compiled_launcher(b"\x18", b"pre_s56")
-    lean_calls = []
+def test_a_step_naming_an_unregistered_key_raises_on_every_rank():
+    """A key without a builder is a fault in the model's enumeration, not a
+    step to refuse: ``prepare`` raises instead of taking the original path."""
 
-    def lean(built, spilled):
-        lean_calls.append((built, spilled))
-        return "lean"
+    @dataclass(frozen=True)
+    class Unregistered:
+        rows: int
 
-    widths = WidthBuilds(
-        lambda key: "fat",
-        lambda k: [(no_scratch, _NoArgs)] + ([(spill, _NoArgs)] if k == "fat" else []),
-        None,
-        "test",
-        lean=lean,
-    )
-    with caplog.at_level("INFO", logger="atom"):
-        assert widths.prepare(56)
-    assert lean_calls == [("fat", [spill])] and widths[56] == "lean"
-    assert "pre_s56 need scratch, rebuilt lean" in caplog.text
+    steps = StepKernels(_step(Unregistered(6)), None, "test", FakeCompiledCode())
+    with pytest.raises(TypeError, match="no mono kernel builder registered"):
+        steps.prepare(6)
 
 
-def test_a_lean_rebuild_that_still_spills_refuses_its_width(caplog, compiled_launcher):
-    spill = compiled_launcher(b"\x18", b"pre_s56")
-    widths = WidthBuilds(
-        lambda key: "fat",
-        lambda k: [(spill, _NoArgs)],
-        None,
-        "test",
-        lean=lambda built, spilled: "lean",
-    )
-    with caplog.at_level("WARNING", logger="atom"):
-        assert not widths.prepare(56)
-    assert "pre_s56 needs 24 B of scratch" in caplog.text
+def test_an_enumeration_fault_raises_instead_of_refusing(monkeypatch):
+    """``kernels(step)`` raising anything but ``MonoUnsupported`` raises out of
+    ``prepare`` on the rank it raised on, and (the first vote's verdict 2) on
+    every other rank too."""
+
+    def broken(step):
+        raise ValueError("a plan bug")
+
+    with pytest.raises(ValueError, match="a plan bug"):
+        StepKernels(broken, None, "test", FakeCompiledCode()).prepare(6)
+    # another rank's enumeration faulted: this rank's own named fine
+    monkeypatch.setattr(step_kernels_module, "group_max", lambda verdict, group: 2)
+    steps = StepKernels(_step(_TestKey("k")), object(), "test", FakeCompiledCode())
+    monkeypatch.setattr(steps, "_share", lambda built: built)
+    with pytest.raises(RuntimeError, match="failed on another rank"):
+        steps.prepare(6)
 
 
-def test_a_spill_with_nothing_leaner_refuses_without_a_rebuild(
-    caplog, compiled_launcher
-):
-    """``lean`` None (a K2 or indexer spill: no K1 build to restage) refuses
-    the width on the first build, not after compiling the same one again."""
-    spill = compiled_launcher(b"\x18", b"post_s56")
-    builds = []
+def test_a_step_the_model_refuses_while_naming_it_is_refused(caplog):
+    """``kernels(step)`` raising ``MonoUnsupported`` (a build that cannot fit)
+    refuses the step with that reason as a warning, not a traceback."""
 
-    def build(key):
-        builds.append(key)
-        return "fat"
-
-    widths = WidthBuilds(
-        build, lambda k: [(spill, _NoArgs)], None, "test", lean=lambda b, s: None
-    )
-    with caplog.at_level("INFO", logger="atom"):
-        assert not widths.prepare(56)
-    assert builds == [56]
-    assert "rebuilt lean" not in caplog.text
-    assert "post_s56 needs 24 B of scratch" in caplog.text
-
-
-def test_a_build_that_refuses_is_logged_by_its_reason(caplog):
-    """``build`` raising ``MonoUnsupported`` (a width that cannot fit) refuses
-    the width with that reason as a warning, not a traceback."""
-
-    def build(key):
+    def refuses(step):
         raise MonoUnsupported("K1's KDA stage needs 200000 B of LDS")
 
-    widths = WidthBuilds(build, lambda k: [], None, "test")
+    steps = StepKernels(refuses, None, "test", FakeCompiledCode())
     with caplog.at_level("WARNING", logger="atom"):
-        assert not widths.prepare(64)
-    assert "width 64 refused: K1's KDA stage needs 200000 B of LDS" in caplog.text
+        assert not steps.prepare(64) and not steps.prepare(64)
+    assert "step 64 refused: K1's KDA stage needs 200000 B of LDS" in caplog.text
     assert "Traceback" not in caplog.text
 
 
-def test_an_unreadable_binary_refuses_its_width_instead_of_raising(
+def test_a_step_another_ranks_gate_refused_is_refused_here(monkeypatch, no_scratch):
+    """A rank whose gate passed its own kernels still refuses the step another
+    rank's gate refused (a build's ISA may differ between processes): every
+    rank takes the original path alike, nothing rebuilt."""
+    votes = []
+
+    def agree(ok, group):
+        votes.append(ok)
+        return False  # the other rank refused at the gate
+
+    monkeypatch.setattr(step_kernels_module, "group_agree", agree)
+    monkeypatch.setattr(step_kernels_module, "group_max", lambda verdict, g: verdict)
+    steps = StepKernels(
+        _step(_TestKey("k6", no_scratch)), object(), "test", FakeCompiledCode()
+    )
+    monkeypatch.setattr(steps, "_share", lambda built: built)
+    assert not steps.prepare(6) and not steps.prepare(6)
+    assert votes == [True] and _BUILT == ["k6"]
+
+
+def test_a_built_step_logs_its_kernels_names(caplog, compiled_launcher):
+    keys = [
+        _TestKey(n.decode(), compiled_launcher(b"\x00", n))
+        for n in (b"post_s6", b"pre_s6")
+    ]
+    steps = StepKernels(_step(*keys), None, "test", FakeCompiledCode())
+    with caplog.at_level("INFO", logger="atom"):
+        assert steps.prepare(103)
+    assert "test: step 103 kernels built: post_s6, pre_s6" in caplog.text
+
+
+def test_a_step_that_fails_to_build_is_not_kept(no_scratch):
+    steps = StepKernels(
+        _step(_TestKey("k", error=RuntimeError("trace error"))),
+        None,
+        "test",
+        FakeCompiledCode(),
+    )
+    assert not steps.prepare(12)
+    with pytest.raises(KeyError):
+        steps[12]
+
+
+def test_a_refused_step_is_not_built_again():
+    steps = StepKernels(
+        _step(_TestKey("k48", error=ValueError("LDS outgrows a CU's"))),
+        None,
+        "test",
+        FakeCompiledCode(),
+    )
+    assert not steps.prepare(48) and not steps.prepare(48)
+    assert _BUILT == ["k48"]
+
+
+def test_a_build_that_refuses_is_logged_by_its_reason(caplog):
+    """A builder raising ``MonoUnsupported`` refuses the step with that reason
+    as a warning, not a traceback."""
+    why = MonoUnsupported("512 indexer CTAs cannot all reside")
+    steps = StepKernels(
+        _step(_TestKey("ix", error=why)), None, "test", FakeCompiledCode()
+    )
+    with caplog.at_level("WARNING", logger="atom"):
+        assert not steps.prepare(64)
+    assert "step 64 refused: 512 indexer CTAs cannot all reside" in caplog.text
+    assert "Traceback" not in caplog.text
+
+
+def test_a_kernel_with_scratch_refuses_its_step_with_a_warning(
+    caplog, compiled_launcher, no_scratch
+):
+    keys = [
+        _TestKey("ok", no_scratch),
+        _TestKey("post_s48", compiled_launcher(b"\x34", b"post_s48")),
+    ]
+    steps = StepKernels(_step(*keys), None, "test", FakeCompiledCode())
+    with caplog.at_level("WARNING", logger="atom"):
+        assert not steps.prepare(48) and not steps.prepare(48)
+    assert sorted(_BUILT) == ["ok", "post_s48"]
+    assert "post_s48 needs 52 B of scratch" in caplog.text
+    with pytest.raises(KeyError):
+        steps[48]
+
+
+def test_a_private_segment_without_vgpr_spills_serves_its_step(
+    compiled_launcher, no_scratch
+):
+    orphan = compiled_launcher(b"\x24", b"post_s12", vgpr_spill=b"\x00")
+    steps = StepKernels(
+        _step(_TestKey("ok", no_scratch), _TestKey("orphan", orphan)),
+        None,
+        "test",
+        FakeCompiledCode(),
+    )
+    assert steps.prepare(12)
+    assert len(steps[12]) == 2
+
+
+def test_a_spilled_kernel_refuses_its_step_without_a_rebuild(
+    caplog, compiled_launcher, no_scratch
+):
+    """A spill refuses the step on its first build: it takes the original
+    path, nothing compiled again."""
+    spill = compiled_launcher(b"\x18", b"pre_s56")
+    steps = StepKernels(
+        _step(_TestKey("ok", no_scratch), _TestKey("pre_s56", spill)),
+        None,
+        "test",
+        FakeCompiledCode(),
+    )
+    with caplog.at_level("INFO", logger="atom"):
+        assert not steps.prepare(56) and not steps.prepare(56)
+    assert sorted(_BUILT) == ["ok", "pre_s56"]
+    assert "pre_s56 needs 24 B of scratch" in caplog.text
+    assert "kernels built" not in caplog.text
+
+
+def test_a_refused_launch_beside_the_layers_refuses_its_step(
+    caplog, compiled_launcher, no_scratch
+):
+    """A launch beside the layers the gate refuses: nothing is left out or
+    rebuilt, the step takes the original path."""
+    side = compiled_launcher(b"\x18", b"head_s6")
+    steps = StepKernels(
+        _step(_TestKey("layer", no_scratch), _TestKey("head", side)),
+        None,
+        "test",
+        FakeCompiledCode(),
+    )
+    with caplog.at_level("WARNING", logger="atom"):
+        assert not steps.prepare(6)
+    assert "head_s6 needs 24 B of scratch" in caplog.text
+
+
+def test_an_unreadable_binary_refuses_its_step_instead_of_raising(
     caplog, compiled_launcher
 ):
     """A launcher whose binary cannot be read (no compiled artifact) is a build
     failure every rank agrees on, not an exception out of ``prepare``."""
     unread = compiled_launcher(b"\x00")
-    unread._mem_cache = {}
-    widths = WidthBuilds(
-        lambda key: "built", lambda k: [(unread, _NoArgs)], None, "test"
+    unread._last_compiled = None
+    steps = StepKernels(
+        _step(_TestKey("unread", unread)), None, "test", FakeCompiledCode()
     )
     with caplog.at_level("ERROR", logger="atom"):
-        assert not widths.prepare(8)
-    assert "loading the width-8 kernels failed" in caplog.text
+        assert not steps.prepare(8)
+    assert "loading or checking step 8's kernels failed" in caplog.text
+
+
+def test_a_check_failing_on_one_rank_is_agreed_before_any_other_collective(
+    monkeypatch, no_scratch
+):
+    """A rank whose gate raised votes its build down right there, with every
+    other rank: none leaves ``prepare`` with its build while it does not."""
+    votes = []
+
+    def agree(ok, group):
+        votes.append(ok)
+        return ok
+
+    monkeypatch.setattr(step_kernels_module, "group_agree", agree)
+    unreadable = FakeCompiledCode(fault=RuntimeError("no gpu.binary object"))
+    steps = StepKernels(_step(_TestKey("k", no_scratch)), None, "test", unreadable)
+    assert not steps.prepare(6)
+    assert votes == [False]
+
+
+def test_a_step_without_a_kernel_refuses(caplog):
+    """No kernel to compile is no build to vouch for: an empty step must not
+    pass for one whose kernels all checked out."""
+    steps = StepKernels(_step(), None, "test", FakeCompiledCode())
+    with caplog.at_level("WARNING", logger="atom"):
+        assert not steps.prepare(8)
+    assert "the step has no kernel" in caplog.text
+
+
+def test_every_kernel_of_a_step_passes_the_gate(compiled_launcher):
+    keys = [
+        _TestKey(n.decode(), compiled_launcher(b"\x00", n))
+        for n in (b"post_s6", b"pre_s6")
+    ]
+    compiled_code = FakeCompiledCode()
+    steps = StepKernels(_step(*keys), None, "test", compiled_code)
+    assert steps.prepare(6)
+    assert compiled_code.compiled == [(key.launcher, _NoArgs) for key in keys]
 
 
 class _Runner:
@@ -757,3 +993,95 @@ def test_srcloc_unlocated_keeps_locations_when_debug_info_is_on(monkeypatch):
         assert [mod.capture_user_location for mod in srcloc._HOLDERS] == before
         assert os.environ[DEPTH_ENV] == str(srcloc.DEPTH)
     assert DEPTH_ENV not in os.environ
+
+
+class _FakeHip:
+    """The HIP calls ``allocate_uncached`` makes, recorded in order."""
+
+    def __init__(self):
+        self.calls = []
+        for name in (
+            "hipIpcGetMemHandle", "hipIpcOpenMemHandle", "hipIpcCloseMemHandle",
+            "hipGetErrorString", "hipPointerGetAttribute", "hipFree",
+        ):  # fmt: skip
+            setattr(self, name, self._call(name))
+        self.hipExtMallocWithFlags = self._call("hipExtMallocWithFlags", self._malloc)
+        self.hipMemset = self._call("hipMemset")
+        self.hipDeviceSynchronize = self._call("hipDeviceSynchronize")
+
+    @staticmethod
+    def _malloc(ref, size, flags):
+        ref._obj.value = 0x10000
+
+    def _call(self, name, effect=None):
+        def call(*args):
+            self.calls.append(name)
+            if effect is not None:
+                effect(*args)
+            return 0
+
+        return call
+
+
+def test_uncached_allocation_returns_once_its_zeros_landed():
+    """A peer writes into the buffer as soon as it holds the handle: the
+    device is synchronized after the fill, before the address is handed out."""
+    hip = _FakeHip()
+    assert HipRuntime(hip).allocate_uncached(100) == 0x10000
+    assert hip.calls == ["hipExtMallocWithFlags", "hipMemset", "hipDeviceSynchronize"]
+
+
+@pytest.mark.parametrize("fails_here", [True, False])
+def test_a_peer_buffer_allocation_failing_on_a_rank_is_agreed_before_the_exchange(
+    monkeypatch, fails_here
+):
+    """A rank whose allocation or handle export failed votes the buffer down
+    before any rank enters the handle exchange, which would otherwise wait
+    for it for ever: every rank refuses (``MonoUnsupported``)."""
+    pytest.importorskip("flydsl", reason="the step fence's size is step_begin's")
+    from atom.mono.runtime import peer_memory
+
+    votes = []
+
+    def alloc(nbytes):
+        if fails_here:
+            raise RuntimeError("hipExtMallocWithFlags: out of memory")
+        return 0x10000
+
+    class Heap:
+        def get_mem_handle_bytes(self, address):
+            return b"handle"
+
+        def gather_object_list_via_broadcast(self, group, handle):
+            raise AssertionError("the exchange entered after a failed allocation")
+
+    def agree(ok, group):
+        votes.append(ok)
+        return False  # this rank's or another's failure
+
+    monkeypatch.setattr(peer_memory, "alloc_uncached", alloc)
+    monkeypatch.setattr(peer_memory, "DeviceBytes", lambda at, n: torch.zeros(0))
+    monkeypatch.setattr(peer_memory, "ipc_heap", Heap)
+    monkeypatch.setattr(peer_memory, "group_agree", agree)
+    with pytest.raises(MonoUnsupported, match="allocation failed"):
+        PeerBuffer(64, object(), 0, 2, torch.device("cpu"))
+    assert votes == [not fails_here]
+
+
+def _peers_of(ranks: int) -> PeerBuffer:
+    peers = object.__new__(PeerBuffer)
+    peers.addresses = torch.zeros(ranks, dtype=torch.int64)
+    return peers
+
+
+def test_a_build_over_the_peer_groups_ranks_is_accepted():
+    _peers_of(8).check_ranks(8, "an 8-rank build")
+
+
+def test_a_build_over_more_ranks_than_the_peer_group_is_refused():
+    """An 8-rank build on a 1-rank group would read 7 peer bases past the
+    table."""
+    with pytest.raises(
+        ValueError, match="read 8 ranks' peer buffers, the peer group holds 1"
+    ):
+        _peers_of(1).check_ranks(8, "an 8-rank build")

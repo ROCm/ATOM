@@ -339,6 +339,16 @@ def _ended(servicer, request, until, act, ending=asyncio.CancelledError):
 
 
 @pytest.mark.parametrize("stream", [False, True])
+def test_a_request_the_server_ended_is_a_503_with_nothing_left_to_abort(serve, stream):
+    # A weight cache daemon's stop: the engine ended the request itself.
+    why = "other weights are loaded"
+    engine = FakeEngine([([5], None), ([], "server_abort: " + why)])
+    error = _generate(serve(engine), stream=stream)[-1].error
+    assert error.http_status == 503 and error.message.endswith(why)
+    assert engine.io_processor.requests == {} and engine.aborted == []
+
+
+@pytest.mark.parametrize("stream", [False, True])
 def test_abort_ends_the_call_and_every_sibling(serve, stream):
     engine = FakeEngine([([5], None)])  # the seqs run on after their first step
     servicer = serve(engine)
@@ -1044,6 +1054,21 @@ def test_a_session_grammar_failure_is_rejected_as_internal(serve):
     rejected = _envelope(session.outbox.get_nowait()).rejected.items
     assert [(r.seq_id, r.code) for r in rejected] == [(1, v1.RejectedRequest.INTERNAL)]
     assert session.outbox.empty() and engine.io_processor.requests == {}
+
+
+def test_a_session_request_the_server_ended_is_rejected_as_overloaded(serve):
+    # A weight cache daemon's stop: no Completions item a client reads as `stop`.
+    engine = FakeEngine()
+    session = serve(engine).sessions.open()
+    submission = _running(engine, session, _submit())
+    why = "other weights are loaded"
+    output = RequestOutput(submission.engine_id, [], True, "server_abort: " + why)
+    session.put((output, 0.0))
+    session.flush()
+    (rejected,) = _envelope(session.outbox.get_nowait()).rejected.items
+    assert (rejected.seq_id, rejected.code) == (1, v1.RejectedRequest.OVERLOADED)
+    assert rejected.reason.endswith(why) and session.outbox.empty()
+    assert engine.io_processor.requests == {} and engine.aborted == []
 
 
 def test_a_session_completion_counts_the_cached_tokens_the_engine_reports(serve):

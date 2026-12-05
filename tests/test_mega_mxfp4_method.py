@@ -1,16 +1,14 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 from types import SimpleNamespace
 
 import pytest
 import torch
-from import_guard import skip_if_dependency_missing
+from conftest import gpu_stack_import
 
-try:
-    # aiter/triton absent under bare non-GPU pytest
-    import atom.model_ops.moe as moe_mod
-except ImportError as exc:
-    skip_if_dependency_missing(exc, "requires full atom import env")
+moe_mod = gpu_stack_import("atom.model_ops.moe")
 
 
 def test_mega_method_is_mxfp4_specialization():
@@ -241,6 +239,7 @@ def test_mega_rejects_the_legacy_shared_expert_fusion(monkeypatch):
     monkeypatch.setattr(
         moe_mod, "get_current_atom_config", lambda: SimpleNamespace(moe_backend="mega")
     )
+    monkeypatch.setattr(moe_mod, "sp_is_enabled", lambda: False)
     layer = SimpleNamespace(
         quant_method=object.__new__(moe_mod.MegaMxfp4MoEMethod),
         expert_layout=SimpleNamespace(mode=moe_mod.SharedExpertMode.LEGACY_AITER),
@@ -471,6 +470,26 @@ def test_m31_mega_builds_a4w4_and_no_mori_kernel(monkeypatch):
 def test_mega_quant_follows_the_declared_activation_quant(
     monkeypatch, a_quant_dtype, quant
 ):
+    state = _mega_method(monkeypatch, _mega_layer(), a_quant_dtype)
+
+    assert state.method.fused_experts._quant == quant
+    assert moe_mod.MegaMxfp4MoEMethod.mega_quant(state.method.moe) == quant
+
+
+@pytest.mark.parametrize(
+    ("a_quant_dtype", "override", "quant"),
+    [
+        ("fp4", "a8w4", "a8w4"),
+        ("fp8_e4m3", "a4w4", "a4w4"),
+        ("fp4", "auto", "a4w4"),
+    ],
+)
+def test_an_explicit_mega_moe_quant_overrides_the_checkpoint(
+    monkeypatch, a_quant_dtype, override, quant
+):
+    """ATOM_MEGA_MOE_QUANT a8w4 / a4w4 wins over the declared activation quant;
+    auto keeps the checkpoint's answer (ROCm/ATOM#4177 with this PR)."""
+    monkeypatch.setenv("ATOM_MEGA_MOE_QUANT", override)
     state = _mega_method(monkeypatch, _mega_layer(), a_quant_dtype)
 
     assert state.method.fused_experts._quant == quant

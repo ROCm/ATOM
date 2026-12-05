@@ -1,16 +1,20 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """`tbo_on_comm`: by default a collective a TBO ubatch runs on the comm stream
 holds what it returns for the compute stream that reads it (why:
 test_tbo_mark_used_on_compute.py); the DP gather / scatter opt out, and the TP
 all-reduce, which reduces into compute-stream memory, has nothing to hold.
-CPU only: the TBO hooks and `record_stream` are monkeypatched."""
+CPU only: the TBO hooks and `record_stream` are monkeypatched. The compressor
+tests import `atom.models.deepseek_v4`, whose AITER kernels probe the GPU arch
+at import, so they skip where the GPU stack cannot run."""
 
 from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
+from conftest import gpu_stack_import
 
 torch = pytest.importorskip("torch")
 ub = pytest.importorskip("atom.utils.tbo.ubatching")
@@ -60,7 +64,7 @@ def test_every_tensor_returned_is_held_for_the_compute_stream(tbo):
 
 
 def test_both_compressor_projections_are_held(tbo, monkeypatch):
-    v4 = pytest.importorskip("atom.models.deepseek_v4")
+    v4 = gpu_stack_import("atom.models.deepseek_v4")
     monkeypatch.setattr(v4, "get_pcp_world_size", lambda: 8)
     gathered = []
 
@@ -154,7 +158,7 @@ def test_side_stream_compressors_hold_their_gathered_inputs(monkeypatch):
     """Under a graph the compressors run on side streams, while a PCP prefill
     gathers their inputs on the main stream, which may reuse that memory once
     `_launch_compressors` returns."""
-    v4 = pytest.importorskip("atom.models.deepseek_v4")
+    v4 = gpu_stack_import("atom.models.deepseek_v4")
     log = []
     monkeypatch.setattr(
         torch.Tensor, "record_stream", lambda t, s: log.append((id(t), s))
@@ -218,7 +222,7 @@ def test_comm_phase_primitives_are_private():
 def test_without_pcp_the_projection_runs_on_the_side_stream(monkeypatch):
     """The compressor GEMM is part of what the side streams overlap with the
     Q/KV projections."""
-    v4 = pytest.importorskip("atom.models.deepseek_v4")
+    v4 = gpu_stack_import("atom.models.deepseek_v4")
     log = []
 
     class _Stream:
