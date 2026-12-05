@@ -1957,9 +1957,9 @@ def minimax_m3_index_score_decode(
 @functools.cache
 def _split4_topk_op():
     """aiter's fused four-GPU scorer + top-16, or None (plugin mode, older aiter)."""
-    from atom.plugin.prepare import is_plugin_mode
-
     import inspect
+
+    from atom.plugin.prepare import is_plugin_mode
 
     if is_plugin_mode():
         return None

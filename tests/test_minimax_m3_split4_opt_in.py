@@ -5,10 +5,15 @@
 top-16: only natively and only on an aiter that takes the keywords."""
 
 import pytest
+from aiter_stub import atom_without_aiter
 
-pytest.importorskip("triton", reason="index_topk defines @triton.jit kernels")
 
-from atom.model_ops.minimax_m3 import index_topk as m
+@pytest.fixture(scope="module")
+def m():
+    """index_topk; on a host without a usable AITER (the CPU job) against its
+    stand-ins."""
+    with atom_without_aiter() as load:
+        yield load("atom.model_ops.minimax_m3.index_topk")
 
 
 def _aiter_9217(q, d, s, *a, split4=False, **kw):
@@ -24,7 +29,7 @@ def _old_aiter(q, d, s, *a, cp_world=1, cp_rank=0, **kw):
 
 
 @pytest.fixture
-def plugin(monkeypatch):
+def plugin(monkeypatch, m):
     from atom.plugin import prepare
 
     state = {"on": False}
@@ -47,7 +52,7 @@ def plugin(monkeypatch):
         (_aiter_9258, True, True, {}),
     ],
 )
-def test_split4_kwargs(plugin, fn, long_model, plugin_on, expected):
+def test_split4_kwargs(m, plugin, fn, long_model, plugin_on, expected):
     plugin["on"] = plugin_on
     assert m._split4_kwargs(fn, long_model) == expected
 
@@ -56,7 +61,7 @@ class _Scorer:
     nvfp4, max_block = True, 1536
 
 
-def test_fused_top16_hook(plugin, monkeypatch):
+def test_fused_top16_hook(m, plugin, monkeypatch):
     import torch
 
     seen = {}
