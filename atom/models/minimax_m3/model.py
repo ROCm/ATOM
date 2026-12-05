@@ -581,13 +581,16 @@ class MiniMaxM3MoE(nn.Module):
             )
             try:
                 self._tp_small_forward(hidden)
-            except ValueError as error:
-                why = str(error)
+            except (
+                ValueError,
+                RuntimeError,
+            ) as error:  # refused operands, a kernel build
+                why = f"{type(error).__name__}: {error}"
         if why is not None:
             for name in self.tp_small:
                 delattr(self, f"tp_small_{name}")
             self.tp_small = None
-            logger.info(
+            logger.warning(
                 "%s: decode-size steps stay on MegaMoE (%s)", self.layer_name, why
             )
 

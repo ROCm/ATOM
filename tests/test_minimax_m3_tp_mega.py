@@ -551,12 +551,12 @@ def test_a_paired_layer_runs_its_input_norm_through_the_block_op(
     assert world.log == ["fused_allreduce_rmsnorm"]  # the post-attention norm
 
 
-@pytest.mark.parametrize("why", ["kept", "refused", "switched off"])
+@pytest.mark.parametrize("why", ["kept", "refused", "build failed", "switched off"])
 def test_the_load_probe_keeps_the_chain_only_where_aiter_takes_it(
     m3, world, monkeypatch, why
 ):
-    """`post_load` runs one eager step; a ValueError from aiter (operands it
-    does not take) or the switch (a weight-cache hit restores another
+    """`post_load` runs one eager step; an error from aiter (operands it does
+    not take, a kernel that does not build) or the switch (a weight-cache hit restores another
     process's buffers) leaves the block on MegaMoE on every step."""
     calls = []
     moe = _small_moe(m3, world, monkeypatch, calls)
@@ -566,6 +566,12 @@ def test_the_load_probe_keeps_the_chain_only_where_aiter_takes_it(
             raise ValueError("w1 must be preshuffled")
 
         m3._mega_moe_tp().forward_small = refuse
+    if why == "build failed":
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("kernel compile failed")
+
+        m3._mega_moe_tp().forward_small = fail
     if why == "switched off":
         monkeypatch.setenv("ATOM_M3_TP_SMALL_MOE", "0")
     moe.post_load()
@@ -637,3 +643,20 @@ def test_a_next_layer_that_quantizes_after_the_pairing_keeps_megamoe(
     monkeypatch.setattr(m3, "tp_mega_next_norm_op", None)  # must not be reached
     layers[2].forward(None, x, torch.zeros_like(x))
     assert world.log == ["fused_allreduce_rmsnorm"]  # the post-attention norm only
+
+
+@pytest.mark.parametrize("aiter", ["with entries", "without entries", "no module"])
+def test_the_small_m_entries_are_feature_detected(m3, monkeypatch, aiter):
+    """`_mega_moe_tp` is aiter's MegaMoeTP only where it has all three small-M
+    entries; an older aiter (or none) gives None, which pairs nothing."""
+    import sys
+    from types import ModuleType
+
+    names = ("small_weights", "small_ok", "forward_small")
+    have = names if aiter == "with entries" else names[:2]
+    cls = type("MegaMoeTP", (), dict.fromkeys(have))
+    module = ModuleType("aiter.ops.flydsl.mega_moe_tp")
+    if aiter != "no module":
+        module.MegaMoeTP = cls
+    monkeypatch.setitem(sys.modules, "aiter.ops.flydsl.mega_moe_tp", module)
+    assert m3._mega_moe_tp() is (cls if aiter == "with entries" else None)
