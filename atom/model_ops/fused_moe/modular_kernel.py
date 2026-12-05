@@ -640,6 +640,20 @@ class FusedMoEModularKernel(torch.nn.Module):
                 topk_ids,
                 apply_router_weight_on_input,
             )
+        # Zero-copy combine (mori, ATOM_MORI_ZERO_COPY): write the expert output
+        # straight into the transport's registered combine buffer.
+        zero_copy_combine_input = getattr(
+            self.prepare_finalize, "zero_copy_combine_input", None
+        )
+        combine_input = (
+            None
+            if zero_copy_combine_input is None
+            else zero_copy_combine_input(
+                dispatch_a1.shape[0], topk_ids.shape[0], hidden_states.dtype
+            )
+        )
+        if combine_input is not None:
+            extra_kwargs["output"] = combine_input
         fused_out = fused_moe(
             dispatch_a1,
             w1,

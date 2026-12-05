@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -23,6 +24,8 @@ except ImportError:
     mori = None  # type: ignore
     MORI_AVAILABLE = False
 
+
+logger = logging.getLogger("atom")
 
 # Decode launch geometry switches above this many tokens on the rank; see
 # MoriPrepareAndFinalize._get_dispatch_config.
@@ -104,6 +107,9 @@ class MoriPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
         self.quant_dtype = quant_dtype
         self._use_split_send_recv = low_latency and not internode
         self._use_handle_launch = envs.ATOM_MORI_V1_LL and low_latency and internode
+        # (op, dtype) -> mori's registered combine buffer, the zero-copy target.
+        self._registered_combine_inputs: dict[tuple, torch.Tensor] = {}
+        self._zero_copy_logged = False
 
     @property
     def quant_type(self):
@@ -178,6 +184,58 @@ class MoriPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
         if num_tokens is not None and num_tokens <= _DECODE_SMALL_TOKENS:
             return min(128, mp), 8
         return min(256, mp), 16
+
+    # ---- Zero-copy combine (ATOM_MORI_ZERO_COPY) ----
+
+    def _call_mori_op(self):
+        """The handle this call's prepare / finalize run on (its TBO ubatch's own)."""
+        return (
+            self._current_tbo_mori_op() if self.supports_async() else self._mori_ops[0]
+        )
+
+    def _registered_combine_input(self, mori_op, dtype: torch.dtype) -> torch.Tensor:
+        key = (id(mori_op), dtype)
+        buf = self._registered_combine_inputs.get(key)
+        if buf is None:
+            buf = mori_op.get_registered_combine_input_buffer(dtype)
+            self._registered_combine_inputs[key] = buf
+        return buf
+
+    def zero_copy_combine_input(
+        self, num_rows: int, num_tokens: int, dtype: torch.dtype
+    ) -> torch.Tensor | None:
+        """Where the routed experts should write their `num_rows` output rows so
+        that combine skips copying them into mori's registered buffer, or None
+        when this call keeps the copy. `num_tokens` is this rank's token count.
+
+        AsyncLL is excluded (combine_send / combine_recv), and so is a blockwise
+        combine codec, which mori only runs from an external input buffer."""
+        if not envs.ATOM_MORI_ZERO_COPY or self._use_split_send_recv:
+            return None
+        if envs.ATOM_MORI_COMBINE_QUANT != "none":
+            return None
+        limit = envs.ATOM_MORI_ZERO_COPY_MAX_TOKENS
+        if limit > 0 and num_tokens > limit:
+            return None
+        return self._registered_combine_input(self._call_mori_op(), dtype)[:num_rows]
+
+    def _combine_input_kwargs(self, mori_op, fused_expert_output: torch.Tensor) -> dict:
+        """Extra combine() arguments: use_external_inp_buf=0 (zero-copy) only when
+        the expert output already is mori's registered buffer; otherwise none,
+        so combine copies it in as the op is configured to."""
+        if not envs.ATOM_MORI_ZERO_COPY:
+            return {}
+        buf = self._registered_combine_input(mori_op, fused_expert_output.dtype)
+        if fused_expert_output.data_ptr() != buf.data_ptr():
+            return {}
+        if not self._zero_copy_logged:
+            self._zero_copy_logged = True
+            logger.info(
+                "mori zero-copy combine: %d rows written in place, combine with "
+                "use_external_inp_buf=0",
+                fused_expert_output.shape[0],
+            )
+        return {"use_external_inp_buf": 0}
 
     def _launch_geometry(self, num_tokens: int) -> tuple[int, int]:
         """(block_num, warp_per_block) passed to a dispatch() / combine() call."""
@@ -255,13 +313,15 @@ class MoriPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
         num_token = topk_ids.shape[0]
 
         block_num, warp_per_block = self._launch_geometry(num_token)
+        mori_op = self._mori_ops[0]
 
-        result = self._mori_ops[0].combine(
+        result = mori_op.combine(
             fused_expert_output,
             None,
             topk_ids,
             block_num=block_num,
             warp_per_block=warp_per_block,
+            **self._combine_input_kwargs(mori_op, fused_expert_output),
         )[0]
         return result[:num_token]
 
@@ -439,6 +499,7 @@ class MoriPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
             topk_ids,
             block_num=block_num,
             warp_per_block=warp_per_block,
+            **self._combine_input_kwargs(mori_op, fused_expert_output),
         )[0]
 
         tbo_switch_to_compute_sync()

@@ -519,6 +519,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # nodes, and the IntraNode kernel within a node. Off keeps aiter's mapping,
     # which picks AsyncLL within a node.
     "ATOM_MORI_V1_LL": lambda: os.getenv("ATOM_MORI_V1_LL", "0") == "1",
+    # Zero-copy mori combine: the routed experts write their output straight into
+    # mori's registered combine buffer, and combine runs with
+    # use_external_inp_buf=0 instead of copying it there first. IntraNode and
+    # InterNodeV1 / InterNodeV1LL (the latter needs mori with zero-copy for
+    # those kernels); not AsyncLL, not with ATOM_MORI_COMBINE_QUANT.
+    "ATOM_MORI_ZERO_COPY": lambda: os.getenv("ATOM_MORI_ZERO_COPY", "0") == "1",
+    # With ATOM_MORI_ZERO_COPY, only calls with at most this many tokens on the
+    # rank go zero-copy (0: every call). On IntraNode zero-copy switches combine
+    # from push to pull, which wins at decode sizes and loses at large prefill.
+    "ATOM_MORI_ZERO_COPY_MAX_TOKENS": lambda: int(
+        os.getenv("ATOM_MORI_ZERO_COPY_MAX_TOKENS", "0")
+    ),
     # MegaMoE stage 2 (aiter stage2_fused), i.e. which combine aiter's
     # MegaMoEGfx1250 runs. 1: the grouped gemm2 epilogue P2P-writes its weighted
     # per-(token,k) results straight into the peers' combine staging, so combine
