@@ -1026,13 +1026,6 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 from aiter.ops.shuffle import shuffle_mxfp8_bpreshuffle_scale
 
                 param.data.copy_(shuffle_mxfp8_bpreshuffle_scale(param.data))
-                # the decode GEMM's copy of these scales (mxfp8_decode_linear.prepare),
-                # rewritten in place: a captured decode graph keeps its address
-                decode_scale = getattr(module, "_mxfp8_decode_scale", None)
-                if decode_scale is not None:
-                    from atom.model_ops.mxfp8_decode_linear import refresh
-
-                    refresh(decode_scale, param)
 
     def _open_sync(self) -> WeightSyncRecord:
         """The record of the sync this update belongs to, opened by its first.

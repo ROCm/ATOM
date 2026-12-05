@@ -171,15 +171,6 @@ def test_decode_dispatch(decode_layer):
     assert bool((_run(layer, 64, torch.float16) == 3.0).all())  # not bf16: native
 
 
-def test_decode_sync_refreshes_in_place(decode_layer):
-    layer, _ = decode_layer
-    ptr = layer._mxfp8_decode_scale.data_ptr()
-    layer.weight_scale.data.copy_(NEW.view(dtypes.fp8_e8m0))
-    WeightUpdaterMixin()._post_process_fp8_weight(layer, layer.weight_scale)
-    assert layer._mxfp8_decode_scale.data_ptr() == ptr
-    assert torch.equal(layer._mxfp8_decode_scale.view(u8), _want(NEW) + 1)
-
-
 def test_decode_sleep(decode_layer):
     layer, _ = decode_layer
     shape = layer._mxfp8_decode_scale.shape
@@ -188,6 +179,4 @@ def test_decode_sleep(decode_layer):
     assert bool((_run(layer, 64) == 3.0).all())  # released: native
     LinearBase.resume_weight_memory(layer)
     assert layer._mxfp8_decode_scale.shape == shape
-    layer.weight_scale.data.copy_(NEW.view(dtypes.fp8_e8m0))
-    WeightUpdaterMixin()._post_process_fp8_weight(layer, layer.weight_scale)
-    assert torch.equal(layer._mxfp8_decode_scale.view(u8), _want(NEW) + 1)
+    assert bool((_run(layer, 64) == 7.0).all())

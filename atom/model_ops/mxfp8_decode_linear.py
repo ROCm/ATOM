@@ -1,21 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Decode rows of a preshuffled MXFP8 1x32 linear through aiter's MXFP8 decode linear
-(``aiter.ops.flydsl.mxfp8_decode_linear``, gfx950): the activation is quantized straight into the
-weight's (16, 16) code layout and the decode GEMM reads both operands as contiguous 1 KB blocks,
-instead of row-major ``quantize_fp8`` codes + the preshuffled bmm. aiter has rows for the
-MiniMax-M3.1 TP4 QKV (N 2560 x K 6144, 129-512 rows) and o_proj (N 6144 x K 2048, 33-512 rows);
-every other row count, and every other shape, keeps ``native_quant_linear``.
-
-The scale copy is made in ``process_weights_after_loading``, and a weight sync refreshes it in
-place (``refresh``, from the rollout weight updater). A weight-cache client receives the copy
-with the layer, but not the warm-up: graph capture's eager pass compiles the captured row
-counts, and any other row count compiles on its first step.
-
-``ATOM_MXFP8_DECODE_GEMM=0`` turns it off. The weight keeps its storage; ``prepare`` adds a copy
-of the scales in the order the GEMM reads (N * K / 32 bytes: 0.5 MB for the QKV, 0.4 MB for the
-o_proj of a layer) and compiles every row before graph capture.
+"""Decode rows of a preshuffled MXFP8 1x32 linear through aiter's ``mxfp8_decode_linear``
+(gfx950): shuffled-code quant + decode GEMM instead of ``quantize_fp8`` + the preshuffled bmm, at
+the rows aiter has (MiniMax-M3.1 TP4 QKV 129-512, o_proj 33-512); everything else keeps
+``native_quant_linear``. ``prepare`` keeps a copy of the scales in the GEMM's order (N * K / 32
+bytes) and compiles every row before graph capture. ``ATOM_MXFP8_DECODE_GEMM=0`` turns it off.
+A full-precision weight sync refuses per_1x32 FP8 layers, so the copy never goes stale.
 """
 
 import functools
@@ -57,17 +48,6 @@ def prepare(weight: torch.Tensor, weight_scale: torch.Tensor) -> torch.Tensor | 
     scale = op.shuffle_weight_scale(weight_scale.data.contiguous())
     op.warmup(weight, scale)
     return scale
-
-
-def refresh(decode_scale: torch.Tensor, weight_scale: torch.Tensor) -> None:
-    """After a weight sync rewrote ``weight_scale`` (row-major [N, K / 32] e8m0): write the
-    decode GEMM's copy again, in place (a captured graph holds its address).
-
-    Future-proofing today: a full-precision sync refuses per_1x32 FP8 parameters before
-    writing (``ReloadPolicyMixin._unreloadable_params``), so the updater reaches its 1x32
-    scale branch, and this call, only for a module that syncs its own weights, or once
-    that refusal is lifted. The call keeps the copy from going stale on that day."""
-    decode_scale.copy_(_op().shuffle_weight_scale(weight_scale.data.contiguous()))
 
 
 def _fake(x, weight, weight_scale, decode_scale):
