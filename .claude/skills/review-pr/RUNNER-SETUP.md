@@ -100,9 +100,10 @@ either runner's name changes.
 The two runners also compete for something more consequential than CPU and disk: **the
 same GLM**. Both bots run `claude-glm`, which resolves one remote GLM over one tunnel,
 and neither side takes a lock — there is no `flock`, no cross-repo concurrency group,
-nothing. Each runner takes one job at a time; an ATOM job drives three streams at once
-(three finders, then three verifiers) and an aiter job one, so the ceiling is four
-concurrent streams against that GLM.
+nothing. Each runner takes one job at a time; an ATOM job drives one stream by default
+(one finder, then one verifier) and `ATOM_REVIEW_FINDERS` / `ATOM_REVIEW_VERIFIERS`
+streams at once when the panel is turned on, and an aiter job one, so the ceiling is one
+more than the larger of the two counts.
 
 Measured 2026-10-29 against `HJBOG-SRDC-8.amd.com:30000` (the GLM the box resolves to,
 an SGLang server reporting `/models/GLM-5.3`): three single 120-token completions took
@@ -319,9 +320,10 @@ aiter's `.env` verbatim without checking which branch it puts this box on.
 
 Also **not** set on either box, because they are policy, not machine fact, and already
 live in the repo: `ATOM_RUN_BUDGET`, `ATOM_AGENT_TIMEOUT`, `ATOM_REVIEW_RETRIES`,
-`ATOM_REVIEW_FINDERS` (3, or 1 to run one finder; the health probe sets 1 itself when one
-token takes over `ATOM_SLOW_PROBE_S`, default 15 s), `ATOM_REVIEW_VERIFIERS` (the three
-verifier entrypoints; default the refuter, the worker, the refuter), any `*_OWNER`. A value parked in `.env` outlives the reason it was added, and nothing
+`ATOM_REVIEW_FINDERS` and `ATOM_REVIEW_VERIFIERS` (counts, 1 each by default: one finder
+and the refuter, until `evals/` scores the panel; with more than one finder the health
+probe sets 1 again when one token takes over `ATOM_SLOW_PROBE_S`, default 15 s; with more
+than one seat the verifiers alternate a second family and the worker's), any `*_OWNER`. A value parked in `.env` outlives the reason it was added, and nothing
 reviews it — follow `run_one.sh`'s own defaults and failure-message hints instead of
 pre-guessing an override here.
 
@@ -441,8 +443,8 @@ cd /mnt/raid0/zufa/atom-bot-work && bash .claude/skills/review-pr/preflight.sh; 
 All green except one expected warning (no `ATOM_BOT_TOKEN` yet — see section 4) means
 `atom-bot review` can run end to end. `preflight.sh` also runs `selftest.sh`, which holds
 `run_one.sh` to its guards (timeout routes to `flow` rather than paging the model owner, an
-attempt that cannot fit the run budget is refused, a finding is posted only on 2 of 3
-verifier votes and a timed-out verifier abstains) — run it directly to see which guard broke if it's red:
+attempt that cannot fit the run budget is refused, a finding is posted only on a
+majority of the verifier seats and a timed-out verifier abstains) — run it directly to see which guard broke if it's red:
 
 ```bash
 bash .claude/skills/review-pr/selftest.sh
@@ -499,8 +501,9 @@ not to the standard the gate checks. The rejection names the specific thing miss
   instruction in `SKILL.md`, and one of the two needs fixing. Fix that, not the symptom.
 - **Never relax a gate to make it pass.** A gate exists to catch one specific way the
   model can cheat the review; loosening it to clear a red defeats the only thing it is for.
-- **`panel` red** means there were findings and no verifier ballot at all: every verifier
-  timed out. Nothing was posted; re-run, or set `ATOM_REVIEW_FINDERS=1` on a slow box.
+- **`panel` red** means there were findings and no verifier ballot at all. run_one reports
+  that itself (every verifier faulting is the backend's; every one timing out is the
+  budget's), so this gate is red only in a hand-run flow where no reader voted.
 - **`scope` red** is the one gate a re-run of the review does not clear: the card's `Scope:`
   line says why. `unverified` names a fact the box could not fetch (GitHub's file list, a
   commit git does not have); `partial` names the file where GitHub, git and `pr.diff`

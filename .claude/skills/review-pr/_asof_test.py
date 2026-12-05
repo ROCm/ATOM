@@ -1,0 +1,176 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""A PR rebuilt as of an earlier head: on a real git repository whose commits carry
+fixed dates, against API records written by hand."""
+
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
+import pytest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import _asof
+
+DAY = 86400
+T0 = 1_780_000_000  # the base's commit time
+HEAD_AT = T0 + 2 * DAY
+
+
+def iso(t):
+    return _asof.datetime.datetime.fromtimestamp(
+        t, _asof.datetime.timezone.utc
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def run(root, *args, at=None):
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t")
+    env.update(GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+    if at:
+        env.update(GIT_AUTHOR_DATE=f"@{at} +0000", GIT_COMMITTER_DATE=f"@{at} +0000")
+    cmd = ["git", "-C", str(root), *args]
+    return (
+        subprocess.run(cmd, env=env, capture_output=True, check=True)
+        .stdout.decode()
+        .strip()
+    )
+
+
+def commit(root, name, at):
+    (root / name).write_text(name, encoding="utf-8")
+    run(root, "add", "-A")
+    run(root, "commit", "-q", "-m", name, at=at)
+    return run(root, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def pr(tmp_path):
+    root, work = tmp_path / "repo", tmp_path / "work"
+    root.mkdir()
+    work.mkdir()
+    run(root, "init", "-q", "-b", "main")
+    commit(root, "base.py", T0)
+    on_time = commit(root, "main1.py", T0 + DAY)  # main, before the head
+    run(root, "checkout", "-q", "-b", "pr", on_time)
+    head = commit(root, "pr.py", HEAD_AT)
+    run(root, "checkout", "-q", "main")
+    later = commit(root, "main2.py", HEAD_AT + DAY)  # main, after the head
+    before, after = iso(HEAD_AT - 60), iso(HEAD_AT + 60)
+    meta = {
+        "number": 7,
+        "title": "fix: x (now)",
+        "body": "body now, after review",
+        "headRefOid": "f" * 40,
+        "baseRefOid": later,
+        "state": "MERGED",
+        "mergedAt": after,
+        "mergeCommit": {"oid": later},
+        "labels": [{"name": "fixed-after-review"}],
+        "reviews": [
+            {"id": "R1", "submittedAt": before},
+            {"id": "R2", "submittedAt": after},
+            {"id": "R3", "submittedAt": before, "includesCreatedEdit": True},
+        ],
+        # C1 written before the head and never edited; C2 written before it and
+        # edited after (a bot's triage comment updated in place); C3 written after.
+        "comments": [{"id": "C1"}, {"id": "C2"}, {"id": "C3"}],
+    }
+    (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    rows = [
+        {"node_id": "R1", "user": "bot", "commit_id": head, "submitted_at": before},
+        {"node_id": "R2", "user": "valarLip", "commit_id": head, "submitted_at": after},
+        {"node_id": "R3", "user": "edited", "commit_id": head, "submitted_at": before},
+    ]
+    (work / _asof.REVIEWS).write_text(
+        "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8"
+    )
+    issue = [
+        {"node_id": "C1", "updated_at": before},
+        {"node_id": "C2", "updated_at": after},
+        {"node_id": "C3", "updated_at": after},
+    ]
+    (work / _asof.ISSUE).write_text(
+        "".join(json.dumps(r) + "\n" for r in issue), encoding="utf-8"
+    )
+    inline = [{"updated_at": before}, {"updated_at": after}, {"updated_at": None}]
+    (work / _asof.INLINE).write_text(json.dumps(inline), encoding="utf-8")
+    renames = [
+        {"created_at": iso(HEAD_AT - DAY), "rename": {"from": "wip", "to": "fix: x"}},
+        {"created_at": after, "rename": {"from": "fix: x", "to": "fix: x (now)"}},
+    ]
+    (work / _asof.RENAMES).write_text(
+        "".join(json.dumps(r) + "\n" for r in renames), encoding="utf-8"
+    )
+    edits = {"totalCount": 3, "nodes": []}
+    edits["nodes"] = [
+        {"createdAt": after, "diff": "body now, after review"},
+        {"createdAt": iso(HEAD_AT - DAY), "diff": "body at the head"},
+        {"createdAt": iso(HEAD_AT - DAY), "diff": "body as first written"},
+    ]
+    pull = {"body": "body now, after review", "userContentEdits": edits}
+    graph = {"data": {"repository": {"pullRequest": pull}}}
+    (work / _asof.EDITS).write_text(json.dumps(graph), encoding="utf-8")
+    return root, work, head, on_time, later
+
+
+def test_nothing_dated_after_the_head_survives(pr):
+    root, work, head, on_time, _ = pr
+    _asof.rewrite(work, head, root)
+    meta = json.loads((work / "pr_meta.json").read_text())
+    assert meta["headRefOid"] == head and meta["githubHeadRefOid"] == "f" * 40
+    assert [r["id"] for r in meta["reviews"]] == ["R1"], "a later or edited review"
+    assert [c["id"] for c in meta["comments"]] == ["C1"], "a comment edited later"
+    assert meta["title"] == "fix: x" and meta["body"] == "body at the head"
+    assert meta["state"] == "OPEN" and meta["mergedAt"] is None
+    assert meta["mergeCommit"] is None and meta["labels"] == []
+    assert meta["baseRefOid"] == on_time, "the base tip as of the head, not today's"
+    assert meta["files"] == [{"path": "pr.py"}]
+    rows = (work / _asof.REVIEWS).read_text().splitlines()
+    assert [json.loads(r)["user"] for r in rows] == ["bot"]
+    inline = json.loads((work / _asof.INLINE).read_text())
+    assert len(inline) == 1, "a later-edited comment and an undated one are dropped"
+
+
+def test_a_pinned_base_wins(pr):
+    root, work, head, _, later = pr
+    _asof.rewrite(work, head, root, later)
+    meta = json.loads((work / "pr_meta.json").read_text())
+    assert meta["baseRefOid"] == later
+
+
+def test_no_edit_history_withholds_the_body(pr):
+    root, work, head, _, _ = pr
+    (work / _asof.EDITS).unlink()
+    line = _asof.rewrite(work, head, root)
+    meta = json.loads((work / "pr_meta.json").read_text())
+    assert meta["body"] == "" and "withheld" in line
+
+
+def test_the_body_before_any_edit_at_the_cutoff_is_the_first_text():
+    edits = {"totalCount": 2, "nodes": [{"createdAt": iso(T0 + 9), "diff": "b"}]}
+    edits["nodes"].append({"createdAt": iso(T0 + 9), "diff": "a"})
+    pull = {
+        "data": {
+            "repository": {"pullRequest": {"body": "b", "userContentEdits": edits}}
+        }
+    }
+    assert _asof.body_at(pull, T0) == ("a", "as first written")
+    never = {"body": "same", "userContentEdits": {"totalCount": 0, "nodes": []}}
+    assert (
+        _asof.body_at({"data": {"repository": {"pullRequest": never}}}, T0)[0] == "same"
+    )
+    many = {"body": "x", "userContentEdits": {"totalCount": 101, "nodes": []}}
+    assert _asof.body_at({"data": {"repository": {"pullRequest": many}}}, T0)[0] is None
+
+
+def test_the_title_at_the_cutoff_is_the_old_title_of_the_next_rename():
+    renames = [
+        {"created_at": iso(T0 + 5), "rename": {"from": "b", "to": "c"}},
+        {"created_at": iso(T0 + 2), "rename": {"from": "a", "to": "b"}},
+    ]
+    assert _asof.title_at("c", renames, T0) == "a"
+    assert _asof.title_at("c", renames, T0 + 3) == "b"
+    assert _asof.title_at("c", renames, T0 + 9) == "c"

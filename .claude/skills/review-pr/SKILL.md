@@ -49,17 +49,20 @@ the diff or it adds over 300 lines, which outranks Quick; Quick when no product 
 changes (text, config or tests only); Standard otherwise. Deep reads every changed file
 whole, not its hunks.
 
-**Round** is on the Scope line `fetch.sh` prints; `_scope.py` says how it is counted (a
-review whose body carries a gate-written Scope line is this skill's; the round is one
-more than the heads those reviews read, at `reviews[].commit.oid`).
+**Round** is on the Scope line `fetch.sh` prints. `_scope.py` counts it from the REST
+reviews (`reviews.jsonl`): one more than the heads (`commit_id`) reviewed before by this
+bot or by a maintainer who is not the PR's author. The last round's open findings are in
+`prior.jsonl`, read from the hidden block its review carries.
 - Round 1, or a round whose last reviewed head is gone: review the whole diff, and name
   each bug's class (K8) so the author fixes every instance in one round.
 - Later rounds: review `range_diff.txt` (`git range-diff` from the last reviewed head,
-  rebase-safe) and re-check each open finding of the last card at head. One still open
-  carries `"prior": "<its [id]>"` and is not restated; old code outside the delta is
-  raised only as an Important finding with `"missed": true` (`_panel.py` refuses either
-  rule broken). From round 4 with an Important finding still open, the card asks the
-  author to reconsider the approach.
+  rebase-safe) and re-check each finding in `prior.jsonl` at head. One still open is
+  written with `"prior": "<its id>"`, which `_panel.py` checks against `prior.jsonl`;
+  restated without it, the verifiers mark it `duplicate_of` that id and it is not
+  posted. A finding in a file the delta does not touch is refused unless it is
+  Important old code marked `"missed": true` (K2, K3 and K8 sites, and the PR text,
+  are outside the diff by definition). From round 4 with an Important finding still
+  open, the card asks the author to reconsider the approach.
 
 ---
 
@@ -342,14 +345,18 @@ finding: an Action that would break a sibling path, add default-path cost or bre
 
 ## Step 7.7 — Independent refutation
 
-**Three readers who have not seen your reasoning vote on every finding**, with the
-findings false until defended. `_panel.py union` numbers them in `$WORK/union.jsonl`;
-spawn three reader subagents at once, each given only `prompts/refuter.md` as
-`VOTER=reader-<k> render.sh refuter "$WORK"` renders it. Each writes
-`$WORK/votes/reader-<k>.jsonl`, one `{"id", "vote": "SURVIVED"|"KILLED", "why"}` a
-finding. A finding is posted only with 2 of 3 SURVIVED; a reader that does not finish
-abstains, and a finding short of two votes is held back, never posted, so with no
-reader nothing is posted. `rules.md` § Refutation has why.
+**Readers who have not seen your reasoning vote on every finding**, with the findings
+false until defended. `_panel.py union` numbers them in `$WORK/union.jsonl`. For each
+reader, `_panel.py seat "$WORK" reader-<k>` makes its own directory (the union, the
+diff, the PR, the rules, `prior.jsonl` and the two trees, nothing of yours); spawn the
+readers at once, each given only `prompts/refuter.md` as `VOTER=reader-<k> render.sh
+refuter <its seat>` renders it. Each writes `ballot.jsonl` in its seat, one `{"id",
+"vote": "SURVIVED"|"KILLED", "why"}` a finding, adding `"sev"` when it ranks the
+severity otherwise and `"duplicate_of": "<id>"` when the finding repeats another one
+or an open finding in `prior.jsonl`. A majority of the seats decides: posted at the
+severity most of them gave, killed, or folded into the finding it duplicates; short of
+a majority it is held back, never posted, so with no reader nothing is posted. Run as
+many readers as the run's verifiers (one by default). `rules.md` § Refutation has why.
 
 ---
 
@@ -358,31 +365,32 @@ reader nothing is posted. `rules.md` § Refutation has why.
 **You write `$WORK/card.json` and `$WORK/findings.jsonl`; scripts write the card.**
 `card.json` is `{"what": "<one sentence for a reviewer who has not read the diff>",
 "validation": "<the Validation line>"}`. `findings.jsonl` is one JSON object a finding
-(`_panel.py` lists the fields): `file`, `line` (null for a PR-body sentence), `sev`
-(`red`, `warn`, `nit`, `pre-existing`), `class` (the `rules.txt` id), `problem` (what is
-wrong and its impact), `action`, and Step 1a's `prior` / `missed`. A red gate means a
-step did not happen: go back to it rather than reporting.
+(`_panel.py` lists the fields): `file` (the path, or `PR title` / `PR body`), `line`
+(null for PR text), `sev` (`red`, `warn`, `nit`, `pre-existing`), `class` (the
+`rules.txt` id), `problem` (what is wrong and its impact), `action`, and Step 1a's
+`prior` / `missed`. Every text field is one line. A red gate means a step did not
+happen: go back to it rather than reporting.
 
 ```bash
 S=.claude/skills/review-pr
-python3 $S/_panel.py union "$WORK" "" "$WORK"  # ids, and draft.md for the work gates
-python3 $S/_gates.py "$WORK"   # the work gates green; panel is red until the vote
-# Step 7.7: the three readers vote into $WORK/votes/, then:
-python3 $S/_gates.py "$WORK"   # all green: $WORK/card.md is the review
+python3 $S/_panel.py union "$WORK" "" "$WORK"  # ids, draft.md, and your work gates
+# Step 7.7: a seat per reader, the readers vote, then:
+python3 $S/_gates.py "$WORK"   # both green: $WORK/card.md is the review
 gh api repos/ROCm/ATOM/pulls/<N>/reviews -f event=COMMENT -F body=@"$WORK/card.md" \
   -f commit_id="$(jq -r .headRefOid "$WORK/pr_meta.json")"   # the head it read
 ```
 
-`answers` names a Step 2 or Step 7.5 question left unanswered or answered with a formula;
-`diagnostic` does the same for Step 6's six structural checks. `corefiles` names every
-Tier 1/2 backbone file with no assessment line, and every reason that is formulaic or
-anchored in nothing this PR changes. `ledger` names each derived rule with no verdict,
-each verdict with no reason, and each `FIRE` citing no file this PR changes. `card` checks
-`draft.md` (your findings, rendered): each finding nailed down, nothing `FIRE` missing.
-`refutations` requires that you tried to kill each finding. `panel` tallies the votes and
-writes `card.md` and `independent.txt`; `independent` checks every posted finding was
-defended. `scope` writes the Scope line and passes only when GitHub's file list, git's
-diff from the merge base and the `pr.diff` you read agree on every file at the head.
+`union` runs your work gates on `draft.md` (your findings, rendered) and refuses you
+while one is red. `answers` names a Step 2 or Step 7.5 question left unanswered or
+answered with a formula; `diagnostic` does the same for Step 6's six structural checks.
+`corefiles` names every Tier 1/2 backbone file with no assessment line, and every reason
+that is formulaic or anchored in nothing this PR changes. `ledger` names each derived
+rule with no verdict, each verdict with no reason, and each `FIRE` citing no file this
+PR changes. `card` checks each finding is nailed down and nothing `FIRE` is missing.
+`refutations` requires that you tried to kill each finding. Then `_gates.py`: `panel`
+decides each finding from the ballots and writes `verdict.json` and `card.md`; `scope`
+writes the Scope line and passes only when GitHub's file list, git's diff from the merge
+base and the `pr.diff` you read agree on every file at the head.
 
 **Output rules (strictly enforced):**
 - Run Steps 1–7 internally. Do NOT narrate steps, do NOT show checklists, do NOT show which rules fired.
@@ -396,39 +404,35 @@ diff from the merge base and the `pr.diff` you read agree on every file at the h
 - `validation` is mandatory, starting `Validation (deterministic):` or `Validation
   (advisory):`. Never omit it: silence on it reads as clearance.
 
-The card as `_panel.py` renders it:
+The card as `_panel.py` renders it (`verdict.json` holds the same, as data):
 ```
-
-## ATOM PR #NNN — [title]
+Review: [✅ LGTM — 0 Important, 0 Nit, nothing to fix | ⚠️ NEEDS WORK — <n> Important, <m> Nit | 🔴 BLOCK — <n> Important, <m> Nit | ⏸ NOT VERIFIED — <k> finding(s) held back, none posted]
 
 **[what]**
 
-Review: [✅ LGTM — nothing to fix | ⚠️ NEEDS WORK — <n> Important, <m> Nit | 🔴 BLOCK — <n> Important, <m> Nit | ⏸ NOT VERIFIED — <k> finding(s) held back, none posted]
-Coverage: [rules.txt's `coverage:` line]
+Coverage: [rules.json's coverage verdict]
 Scope: [the scope gate's, with the round and the range it read]
 Validation (deterministic): [<verdict> — target, exact runtime, skipped-stage evidence | N/A — no runtime surface changed | NOT RUN — <reason>]
-  ...or, with no $WORK/validation_report.json and you ran something yourself, this line instead:
-Validation (advisory): [<what, where> — one run, this box, unverified | N/A — ... | NOT RUN — ...]
-Panel: [finders, verifiers, and how many findings were posted, killed and held back]
+  ...or, with no $WORK/validation_report.json and a run you READ (CI at this head, the PR's own numbers):
+Validation (advisory): [<the run> — <where: CI job and run id at this head, or the PR's posted numbers> | N/A — ... | NOT RUN — ...]
+Panel: [finders, verifier seats, and how many findings were posted, killed, held back]
 
-🔴 `file:line` [problem] [action] [r<round>.<n>]
+🔴 `file:line` [problem] [action] [r<round>.<finder>.<n>]
 ```
 
 **`(deterministic)` is a claim about where the evidence came from, not how careful you
 were — write it only when `$WORK/validation_report.json` exists.** Only `fetch.sh` writes
 that file, after its own identity gate confirms `repo.head`/`repo.base`/`patch_sha256`
 match this exact PR; the card gate checks for its presence the instant you write anything
-but `N/A`/`NOT RUN` there. **`validate-atom-pr` exists, but `REVIEW_AUTO_VALIDATE` is 0 by default, so that file is usually absent —
-do not run a test yourself and label the result `(deterministic)`.** Running one yourself
-is real evidence, just unreproducible from the card and unverified against the PR head by
-anything but your own say-so — report it as `Validation (advisory): <what, where> — one
-run, this box, unverified`, never upgraded because it felt thorough.
+but `N/A`/`NOT RUN` there. **`validate-atom-pr` exists, but `REVIEW_AUTO_VALIDATE` is 0 by default, so that file is usually absent.**
+You run nothing: no build, no test, no benchmark. A run you READ — a CI job at this head,
+or the numbers the PR posts — is `Validation (advisory): <the run> — <where>`, never
+`(deterministic)`.
 
 **Pick exactly one state per tier, never blend them:**
 - exact-head report in `$WORK/validation_report.json` → `(deterministic)`: verdict plus
-  target/runner/arch and skipped stages. No such report but you ran something yourself →
-  `(advisory)`: what and where, flagged as one unverified run — not a finding, not
-  clearance either.
+  target/runner/arch and skipped stages. No such report but a run you read →
+  `(advisory)`: which run and where — not a finding, not clearance either.
 - triage decided no runtime surface changed → `N/A — no runtime surface changed` (either
   tier); never `NOT RUN` here, there is no gap to report.
 - required but no target/report exists (the common case in P0), or one existed but the

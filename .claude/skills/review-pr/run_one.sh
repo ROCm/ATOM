@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Headless review of one PR: fetch -> three finders -> three verifiers -> gates -> collect.
+# Headless review of one PR: fetch -> finders -> verifiers -> gates -> collect.
 # Lives in the review-pr skill dir and drives the rest of the skill (calls its fetch.sh and
 # triage.py). Pure GLM on the box (claude-glm), no claude-mix. Publishing is a separate step
 # (_publish.py); this script does not publish.
@@ -10,9 +10,9 @@
 #    auto-mode classifier blocks a headless sub-agent launched with
 #    --dangerously-skip-permissions as "Create Unsafe Agents". A runner is a plain shell.
 #
-# ⚠️ Cross-family strength: finders and verifiers are all GLM (same family) unless
-#    ATOM_REVIEW_REFUTER_AGENT names another family, which then takes two of the three
-#    verifier seats. Pure GLM is weaker adversarially; refuter-kimi restores the mix.
+# ⚠️ Cross-family strength: one verifier seat (the default) is the refuter alone --
+#    ATOM_REVIEW_REFUTER_AGENT, else the worker's own GLM. With more seats they alternate
+#    between a second family and the worker's, so a panel is mixed whenever one exists.
 set -euo pipefail
 
 # Cheapest precondition first, and the only one that needs no environment: this runs
@@ -97,36 +97,19 @@ fi
 AGENT="${ATOM_REVIEW_AGENT:-claude-glm}"
 WORKER_CMD=("$AGENT" -p --dangerously-skip-permissions)
 # Cross-family (restores the verifiers' value): point ATOM_REVIEW_REFUTER_AGENT at an
-# entrypoint of a DIFFERENT model family; it takes two of the three verifier seats. It
-# must be a single executable: the panel appends `-p --dangerously-skip-permissions`
-# after it, so a value carrying its own flags (`claude-glm --backend kimi`) is not
-# runnable here. `refuter-kimi` in this directory is that wrapper for the Kimi backend;
-# an Opus entrypoint works directly. ATOM_REVIEW_VERIFIERS overrides all three seats.
-# Default stays same-family, decided 2026-11-09 on the evidence available then, not on
-# preference. Cross-family was wired up and run end to end (refuter-kimi vs claude-glm,
-# ATOM#3034): the path works, the card says which it got, and Kimi's verdicts cite code
-# positions rather than restating the card -- so it is doing the work. What it did NOT
-# show is that cross-family judges BETTER: that run killed 0 of 6, and across all 64
-# recorded runs the same-family refuter has killed 6 of 254 (2.4%), so a single 0-kill
-# round is ordinary either way. One run cannot separate the two.
-#
-# Flip the default when the data can: tens of rounds on real PRs, comparing kill rate
-# and false-kill rate between the two. Until then the cheaper, already-proven path is
-# the default and ATOM_REVIEW_REFUTER_AGENT=./refuter-kimi is how to run the other.
-
-# Whether the refuter is a different model family from the worker, decided here in the
-# shell so no agent can report it. aiter's own note at the top of this file says the
-# refuter's value comes from being a different family catching the worker's mistakes,
-# and that pure GLM is weaker adversarially -- but a same-family refutation and a
-# cross-family one produce identical artifacts, so a reader cannot tell which they got.
-# Recorded as evidence, and said on the card, for the same reason the card admits when
-# no independent reader was available at all.
+# entrypoint of a DIFFERENT model family. It must be a single executable: the panel
+# appends `-p --dangerously-skip-permissions` after it, so a value carrying its own flags
+# (`claude-glm --backend kimi`) is not runnable here. `refuter-kimi` in this directory is
+# that wrapper for the Kimi backend; an Opus entrypoint works directly.
+# One verifier seat (ATOM_REVIEW_VERIFIERS=1, the default) is REFUTER_BIN, which stays
+# same-family unless ATOM_REVIEW_REFUTER_AGENT is set -- decided 2026-11-09 on the
+# evidence then: cross-family ran end to end (refuter-kimi vs claude-glm, ATOM#3034) and
+# killed 0 of 6, and the same-family refuter killed 6 of 254 over 64 runs, so one run
+# could not separate them. With more seats the panel alternates a second family (that
+# variable, else refuter-kimi when the worker is claude-glm, whose Kimi backend it calls)
+# with the worker's own. agents.txt records which entrypoint sat in each seat, decided
+# here in the shell so no agent reports on itself.
 REFUTER_BIN="${ATOM_REVIEW_REFUTER_AGENT:-$AGENT}"
-if [ "$REFUTER_BIN" = "$AGENT" ]; then
-  SAME_FAMILY=1
-else
-  SAME_FAMILY=0
-fi
 say() { echo "[run_one #$PR] $*"; }
 # Classify a failed review and expose it so the notify step @-mentions the RIGHT owner:
 #   atom -> GLM/backend | flow -> this review pipeline | env -> runner box.
@@ -213,10 +196,10 @@ if [ -n "${ANTHROPIC_BASE_URL:-}" ]; then
     fi
   else
     say "GLM ok"
-    # Backend-slow fallback: one token this slow means three concurrent finders would not
+    # Backend-slow fallback: one token this slow means several concurrent finders would not
     # finish inside the budget, so this run uses one finder, and the card says so.
     _probe_s=$(( $(date +%s) - _probe_t0 ))
-    if [ "$_probe_s" -gt "${ATOM_SLOW_PROBE_S:-15}" ]; then
+    if [ "$_probe_s" -gt "${ATOM_SLOW_PROBE_S:-15}" ] && [ "${ATOM_REVIEW_FINDERS:-1}" != 1 ]; then
       say "GLM took ${_probe_s}s for one token -- one finder this run"
       ATOM_REVIEW_FINDERS=1
       ATOM_REVIEW_FINDERS_WHY="backend slow: one token took ${_probe_s}s"
@@ -299,8 +282,10 @@ say "WORK=$W"
 # (default 2400s / 40min). A *timeout* is never retried -- a slow generation is slow on retry too;
 # only a transient failure (dropped connection / 5xx) is retried, up to ATOM_REVIEW_RETRIES
 # (default 2) attempts, requiring a non-empty output file to count the attempt as success.
-run_agent() {  # <label> <prompt-file> <out-file> <cmd...>
-  local label="$1" pf="$2" out="$3"; shift 3
+run_agent() {  # <label> <prompt-file> <out-file> <cause-file> <cmd...>
+  # The agents of a phase run in background subshells, where a variable set here is lost:
+  # why a timeout happened goes to <cause-file> for the caller to read.
+  local label="$1" pf="$2" out="$3" cause="$4"; shift 4
   local n=0 max="${ATOM_REVIEW_RETRIES:-2}" rc
   while :; do
     # Never start an attempt that cannot finish inside the run budget. The job cap would kill it
@@ -310,14 +295,14 @@ run_agent() {  # <label> <prompt-file> <out-file> <cmd...>
     if [ $(( $(date +%s) + ${ATOM_AGENT_TIMEOUT} )) -gt "$DEADLINE" ]; then
       # Out of budget is reported as a timeout so the caller does not retry it, but the two have
       # opposite fixes -- record which one happened so the page names the knob that helps.
-      AGENT_TIMEOUT_CAUSE=budget
+      printf 'budget\n' > "$cause"
       say "$label: not enough run budget left to start an attempt"; return 124
     fi
     n=$((n + 1)); rm -f "$out"
     (cd "$PROJ" && timeout "${ATOM_AGENT_TIMEOUT}" "$@" "$(cat "$pf")"); rc=$?
     [ "$rc" -eq 0 ] && [ -s "$out" ] && return 0
     if [ "$rc" -eq 124 ]; then
-      AGENT_TIMEOUT_CAUSE=agent
+      printf 'agent\n' > "$cause"
       say "$label hit the ${ATOM_AGENT_TIMEOUT}s timeout -- not retrying a timeout"; return 124
     fi
     if [ "$n" -ge "$max" ]; then say "$label failed after $max attempts (GLM error?)"; return 1; fi
@@ -338,23 +323,40 @@ agent_fail() {  # <label> <rc> <exit-code-for-a-backend-fault>
 }
 
 # 2) the panel (SKILL.md Step 7.7; Anthropic's "How the Claude Code team does code review":
-# finders in parallel, then verifiers voting). Each finder follows all of SKILL.md with one
-# primary lens, in its own copy of WORK, and writes findings.jsonl; _panel.py merges them on
-# (file, line, class). Three verifiers then vote on each; a finding is posted with 2 of 3
-# SURVIVED, and a timeout is an abstention, so a finding short of 2 votes is held back --
-# never posted unrefuted. The GLM server batches concurrent requests (RUNNER-SETUP.md), so a
-# phase of three costs about the wall clock of one agent.
+# finders in parallel, then verifiers voting). Each finder follows all of SKILL.md, with a
+# primary lens when there are several, in its own copy of WORK, and writes findings.jsonl;
+# `_panel.py union` drops a finder whose files or work gates fail and keeps the rest. Each
+# verifier gets its own seat (_panel.py seat: the union, the diff, the PR, the rules and the
+# two trees) and writes a ballot there. A finding is posted on a majority of the seats; a
+# verifier that does not finish abstains, so a finding short of that majority is held back.
+# ATOM_REVIEW_FINDERS and ATOM_REVIEW_VERIFIERS set the counts. Both default to 1 -- one
+# finder and the refuter, the path before the panel -- until evals/ scores the panel
+# against it (evals/README.md). The GLM server batches concurrent requests
+# (RUNNER-SETUP.md), so a phase of several costs about the wall clock of one agent.
 # >>> panel (_panel_test.sh extracts and runs this block)
 LENSES=(
   "text and evidence: K1, K2, K5"
-  "correctness, callers and bug class: K3, K8 and families A-J"
-  "default path, shared state and tests: K4, K6, K7 and N"
+  "correctness, callers and bug class: K3, K8, K9 and families A-J"
+  "default path, shared state, config and tests: K4, K6, K7, K10 and N"
 )
-PANEL_NOTE=""
-if [ "${ATOM_REVIEW_FINDERS:-3}" = 1 ]; then
-  LENSES=("all of SKILL.md, no primary lens")
-  PANEL_NOTE="one finder -- ${ATOM_REVIEW_FINDERS_WHY:-ATOM_REVIEW_FINDERS=1}"
-fi
+NF="${ATOM_REVIEW_FINDERS:-1}"; NV="${ATOM_REVIEW_VERIFIERS:-1}"
+for n in "$NF" "$NV"; do
+  case "$n" in ''|*[!0-9]*|0) fail flow 2 "ATOM_REVIEW_FINDERS / ATOM_REVIEW_VERIFIERS must be a positive count, not '$n'" ;; esac
+done
+PANEL_NOTE="${ATOM_REVIEW_FINDERS_WHY:-}"
+lens() {  # <k>: finder k's primary lens; one finder runs all of SKILL.md with none
+  if [ "$NF" = 1 ]; then echo "all of SKILL.md, no primary lens"; else echo "${LENSES[$(( ($1 - 1) % 3 ))]}"; fi
+}
+# Seat k: the refuter alone for one seat; with more, a second family and the worker's own
+# alternate (the second family first), so the panel mixes families whenever one exists.
+SECOND="${ATOM_REVIEW_REFUTER_AGENT:-}"
+if [ -z "$SECOND" ] && [ "$AGENT" = claude-glm ]; then SECOND="$SKILL/refuter-kimi"; fi
+seat_agent() {  # <k>
+  if [ "$NV" = 1 ]; then echo "$REFUTER_BIN"
+  elif [ -n "$SECOND" ] && [ $(( $1 % 2 )) = 1 ]; then echo "$SECOND"
+  else echo "$AGENT"; fi
+}
+cause_of() { cat "$1" 2>/dev/null || echo agent; }
 seed() {  # <dir>: a finder's own WORK -- the fetched files copied, the two trees linked
   mkdir -p "$1"
   find "$W" -maxdepth 1 -type f -exec cp {} "$1/" \;
@@ -369,52 +371,57 @@ phase() {  # <label> -- refuse a phase the budget cannot fit, as run_agent refus
   fi
 }
 phase worker
-say "finders (${#LENSES[@]})..."
+say "finders ($NF)..."
 pids=(); dirs=()
-for i in "${!LENSES[@]}"; do
-  d="$W/finder-$((i + 1))"; seed "$d"; dirs+=("$d")
-  LENS="${LENSES[$i]}" bash "$SKILL/render.sh" worker "$d" > "$d/_pw.txt"
-  run_agent "finder-$((i + 1))" "$d/_pw.txt" "$d/card.json" "${WORKER_CMD[@]}" &
+for k in $(seq 1 "$NF"); do
+  d="$W/finder-$k"; seed "$d"; dirs+=("$d")
+  LENS="$(lens "$k")" bash "$SKILL/render.sh" worker "$d" > "$d/_pw.txt"
+  run_agent "finder-$k" "$d/_pw.txt" "$d/card.json" "$d/.cause" "${WORKER_CMD[@]}" &
   pids+=("$!")
 done
-done_dirs=(); frc=0
+done_dirs=(); frc=0; fcause=""
 for i in "${!pids[@]}"; do
   rc=0; wait "${pids[$i]}" || rc=$?
   if [ "$rc" -eq 0 ]; then
     done_dirs+=("${dirs[$i]}")
   else
     frc=$rc; why="failed"
-    if [ "$rc" -eq 124 ]; then why="timed out"; fi
+    if [ "$rc" -eq 124 ]; then why="timed out"; fcause=$(cause_of "${dirs[$i]}/.cause"); fi
     PANEL_NOTE="${PANEL_NOTE:+$PANEL_NOTE; }finder-$((i + 1)) $why"
   fi
 done
+AGENT_TIMEOUT_CAUSE="$fcause"
 [ "${#done_dirs[@]}" -gt 0 ] || agent_fail worker "$frc" 2
 python3 "$SKILL/_panel.py" union "$W" "$PANEL_NOTE" "${done_dirs[@]}" \
-  || fail flow 8 "no finder left a well-formed card.json and findings.jsonl -- see $W/finder-*/"
+  || fail flow 8 "no finder left a well-formed card.json and findings.jsonl with green work gates -- see $W/panel.json and $W/finder-*/"
 
-# Two seats go to the cross-family refuter when one is configured, one to the worker's own.
-read -r -a VERIFIERS <<< "${ATOM_REVIEW_VERIFIERS:-$REFUTER_BIN $AGENT $REFUTER_BIN}"
-mkdir -p "$W/votes"
+VERIFIERS=()
 if [ -s "$W/union.jsonl" ]; then
   phase verifier
-  say "verifiers (${#VERIFIERS[@]})..."
-  pids=(); names=()
-  for i in "${!VERIFIERS[@]}"; do
-    v="v$((i + 1))-$(basename "${VERIFIERS[$i]}")"; names+=("$v")
-    VOTER="$v" bash "$SKILL/render.sh" refuter "$W" > "$W/_pv$((i + 1)).txt"
-    run_agent "verifier $v" "$W/_pv$((i + 1)).txt" "$W/votes/$v.jsonl" \
-      "${VERIFIERS[$i]}" -p --dangerously-skip-permissions &
+  say "verifiers ($NV)..."
+  pids=(); seats=()
+  for k in $(seq 1 "$NV"); do
+    a="$(seat_agent "$k")"; VERIFIERS+=("$a")
+    s=$(python3 "$SKILL/_panel.py" seat "$W" "v$k-$(basename "$a")") || fail flow 8 "could not make verifier seat $k"
+    seats+=("$s")
+    VOTER="v$k-$(basename "$a")" bash "$SKILL/render.sh" refuter "$s" > "$s/_pv.txt"
+    run_agent "verifier $k" "$s/_pv.txt" "$s/ballot.jsonl" "$s/.cause" "$a" -p --dangerously-skip-permissions &
     pids+=("$!")
   done
-  faults=0; vrc=0
+  faults=0; vrc=0; vcause=""
   for i in "${!pids[@]}"; do
     rc=0; wait "${pids[$i]}" || rc=$?
     # An unfinished ballot is an abstention, not a partial vote.
-    if [ "$rc" -ne 0 ]; then rm -f "$W/votes/${names[$i]}.jsonl"; fi
+    if [ "$rc" -ne 0 ]; then rm -f "${seats[$i]}/ballot.jsonl"; fi
+    if [ "$rc" -eq 124 ]; then vcause=$(cause_of "${seats[$i]}/.cause"); fi
     if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then faults=$((faults + 1)); vrc=$rc; fi
   done
-  # Every verifier faulted: the backend, not the budget. Timeouts only hold findings back.
-  [ "$faults" -lt "${#pids[@]}" ] || agent_fail verifier "$vrc" 3
+  # No ballot at all: nothing can be posted. A fault among them is the backend's; only
+  # timeouts is the budget's. Some ballots: a timeout only holds findings back.
+  if ! ls "$W"/seats/*/ballot.jsonl >/dev/null 2>&1; then
+    if [ "$faults" -gt 0 ]; then agent_fail verifier "$vrc" 3; fi
+    AGENT_TIMEOUT_CAUSE="$vcause"; agent_fail verifier 124 3
+  fi
 fi
 # <<< panel
 
@@ -434,13 +441,15 @@ python3 "$SKILL/check_citations.py" "$W" 2>&1 | tee "$W/citations.txt" || true
 
 # Who ran each seat, decided in the shell where no agent reports on itself. The card's
 # Panel line (written by _panel.py) carries the same, with each verifier's name.
-{ printf 'finders:   %s x %s\n' "$AGENT" "${#LENSES[@]}"
-  printf 'verifiers: %s\n' "${VERIFIERS[*]}"
-  if [ "$SAME_FAMILY" = 1 ]; then
+{ printf 'finders:   %s x %s\n' "$AGENT" "$NF"
+  printf 'verifiers: %s\n' "${VERIFIERS[*]:-none (no finding to vote on)}"
+  if [ "${#VERIFIERS[@]}" -eq 0 ]; then
+    printf 'cross-family: n/a -- no verifier ran\n'
+  elif printf '%s\n' "${VERIFIERS[@]}" | grep -qvxF -- "$AGENT"; then
+    printf 'cross-family: YES\n'
+  else
     printf 'cross-family: NO -- every verifier is the finders own entrypoint; point\n'
     printf '  ATOM_REVIEW_REFUTER_AGENT at a different model to restore it.\n'
-  else
-    printf 'cross-family: YES\n'
   fi
 } > "$W/agents.txt"
 

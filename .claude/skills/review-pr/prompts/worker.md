@@ -35,39 +35,35 @@ The Step 8 output rules are reproduced verbatim below, because the most-violated
 - `validation` is mandatory, starting `Validation (deterministic):` or `Validation
   (advisory):`. Never omit it: silence on it reads as clearance.
 
-The card as `_panel.py` renders it:
+The card as `_panel.py` renders it (`verdict.json` holds the same, as data):
 ```
-
-## ATOM PR #NNN — [title]
+Review: [✅ LGTM — 0 Important, 0 Nit, nothing to fix | ⚠️ NEEDS WORK — <n> Important, <m> Nit | 🔴 BLOCK — <n> Important, <m> Nit | ⏸ NOT VERIFIED — <k> finding(s) held back, none posted]
 
 **[what]**
 
-Review: [✅ LGTM — nothing to fix | ⚠️ NEEDS WORK — <n> Important, <m> Nit | 🔴 BLOCK — <n> Important, <m> Nit | ⏸ NOT VERIFIED — <k> finding(s) held back, none posted]
-Coverage: [rules.txt's `coverage:` line]
+Coverage: [rules.json's coverage verdict]
 Scope: [the scope gate's, with the round and the range it read]
 Validation (deterministic): [<verdict> — target, exact runtime, skipped-stage evidence | N/A — no runtime surface changed | NOT RUN — <reason>]
-  ...or, with no $WORK/validation_report.json and you ran something yourself, this line instead:
-Validation (advisory): [<what, where> — one run, this box, unverified | N/A — ... | NOT RUN — ...]
-Panel: [finders, verifiers, and how many findings were posted, killed and held back]
+  ...or, with no $WORK/validation_report.json and a run you READ (CI at this head, the PR's own numbers):
+Validation (advisory): [<the run> — <where: CI job and run id at this head, or the PR's posted numbers> | N/A — ... | NOT RUN — ...]
+Panel: [finders, verifier seats, and how many findings were posted, killed, held back]
 
-🔴 `file:line` [problem] [action] [r<round>.<n>]
+🔴 `file:line` [problem] [action] [r<round>.<finder>.<n>]
 ```
 
 **`(deterministic)` is a claim about where the evidence came from, not how careful you
 were — write it only when `$WORK/validation_report.json` exists.** Only `fetch.sh` writes
 that file, after its own identity gate confirms `repo.head`/`repo.base`/`patch_sha256`
 match this exact PR; the card gate checks for its presence the instant you write anything
-but `N/A`/`NOT RUN` there. **`validate-atom-pr` exists, but `REVIEW_AUTO_VALIDATE` is 0 by default, so that file is usually absent —
-do not run a test yourself and label the result `(deterministic)`.** Running one yourself
-is real evidence, just unreproducible from the card and unverified against the PR head by
-anything but your own say-so — report it as `Validation (advisory): <what, where> — one
-run, this box, unverified`, never upgraded because it felt thorough.
+but `N/A`/`NOT RUN` there. **`validate-atom-pr` exists, but `REVIEW_AUTO_VALIDATE` is 0 by default, so that file is usually absent.**
+You run nothing: no build, no test, no benchmark. A run you READ — a CI job at this head,
+or the numbers the PR posts — is `Validation (advisory): <the run> — <where>`, never
+`(deterministic)`.
 
 **Pick exactly one state per tier, never blend them:**
 - exact-head report in `$WORK/validation_report.json` → `(deterministic)`: verdict plus
-  target/runner/arch and skipped stages. No such report but you ran something yourself →
-  `(advisory)`: what and where, flagged as one unverified run — not a finding, not
-  clearance either.
+  target/runner/arch and skipped stages. No such report but a run you read →
+  `(advisory)`: which run and where — not a finding, not clearance either.
 - triage decided no runtime surface changed → `N/A — no runtime surface changed` (either
   tier); never `NOT RUN` here, there is no gap to report.
 - required but no target/report exists (the common case in P0), or one existed but the
@@ -121,11 +117,16 @@ capped, at three. Dropping a real finding to hit a number is the one trade this 
 `rules_expanded.txt`, `applies.txt`, `merge_target.txt`, `guards.txt`, `siblings.txt`, `symbols.txt`,
 `twins.txt`, `test_quality.txt`, `kernel_tests.txt`, `ci_coverage.txt`, `perf_claims.txt`,
 `comment_only.txt`, `flydsl_bounds.txt`, `validation_requirement.json`, `scope.json`,
-`auto_validation_outcome.txt`, and — only when a guard or an API signature actually changed —
-`evidence.txt`, in a later round `range_diff.txt`, plus `merge-target/` (the base-side
-worktree) and `head/` (the PR head file tree).
+`auto_validation_outcome.txt`, `reviews.jsonl`, `review_comments.json`, `prior.jsonl` (the
+last round's open findings; empty in round 1), `rules.json`, and — only when a guard or an
+API signature actually changed — `evidence.txt`, in a later round `range_diff.txt`, plus
+`merge-target/` (the base-side worktree) and `head/` (the PR head file tree).
 Step 1 prints the list it actually wrote; that print is the authority, and `check_prompts.py`
 fails if this paragraph names a file Step 1 does not produce.
+
+When `pr_meta.json` carries `asOf`, this is a replay at an earlier head (an eval): `WORK`
+holds the PR as it was then. Do not ask GitHub about the PR itself (its reviews, comments,
+later commits or current body): what came after the head is the answer being scored.
 
 **Both worktrees are read-only**: do not write into them or create symlinks pointing at them. To build an experiment sandbox, make a new directory under `/tmp`.
 
@@ -135,17 +136,18 @@ fails if this paragraph names a file Step 1 does not produce.
 
 # 3. Step 7.7 is not yours
 
-Three verifiers who have not seen your reasoning vote on the union of every finder's
-findings. Do not write `independent.txt`, `card.md` or anything under `votes/`, and do not
-predict a vote. Before you stop, check your own work:
+Verifiers who have not seen your reasoning vote on the union of every finder's findings.
+Do not write `verdict.json`, `card.md` or anything under `seats/`, and do not predict a
+vote. Before you stop, check your own work:
 
 ```
 python3 {{SKILL}}/_panel.py union {{WORK}} "" {{WORK}}
-python3 {{SKILL}}/_gates.py {{WORK}}
 ```
 
-Every gate up to `refutations` must be green; `panel`, `independent` and `scope` stay red
-or empty until the vote -- that is the expected state.
+It must print `union: ... from 1 of 1 finder(s)`. A finder whose card.json is unreadable
+or whose work gates (`answers` through `refutations`, on your rendered `draft.md`) are
+red is dropped from the review, and a finding line it rejects is left out: fix what it
+names and run it again.
 
 ---
 

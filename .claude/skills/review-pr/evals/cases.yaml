@@ -2,9 +2,10 @@
 # README.md says how. A `miss` is a defect a review should have reported at `head`;
 # `class` is its rules.md family K item; `confirmed` is how it is known to be real.
 # A K3 case also pins `main:`, the main commit whose caller breaks; review it with that
-# commit as the base tip. A `clean` PR is merged with nothing on main fixing it since; a
-# finding on it is noise until someone shows the defect. Review every case at its `head`
-# with ATOM_REVIEW_HEAD=<the full sha of head> (README.md).
+# commit as the base tip (ATOM_REVIEW_BASE). A `clean` PR is merged, and the search API
+# finds no other PR naming it (no revert, no fix-up); a finding on it is noise until
+# someone shows the defect. Review every case at its `head` with ATOM_REVIEW_HEAD=<the
+# full sha of head> (README.md).
 
 misses:
   - pr: 4082
@@ -120,40 +121,61 @@ misses:
 clean:
   - pr: 3927
     head: f48afbd38
-    confirmed: merged as b4ca7b952f; no later commit on main names it
+    confirmed: >-
+      merged as b4ca7b952f; search/issues `repo:ROCm/ATOM is:pr "#3927"` on
+      2026-12-05 returns only #3927 itself (no revert, no fix-up PR names it)
   - pr: 3759
     head: 22acd0409
-    confirmed: merged as e0e4184af7; no later commit on main names it
+    confirmed: >-
+      merged as e0e4184af7; search/issues `repo:ROCm/ATOM is:pr "#3759"` on
+      2026-12-05 returns only #3759 itself (no revert, no fix-up PR names it)
   - pr: 3459
     head: 42b8e7d4b
-    confirmed: merged as 19c292fe2a; no later commit on main fixes it
-  # Eight more, merged 11-23..11-30 and checked 12-05 with
-  # `git log <merge>..origin/main -E --grep '#<N>([^0-9]|$)'` (no hit), across CI,
-  # engine, scheduler, KV cache, P/D transfer and a model op.
+    confirmed: >-
+      merged as 19c292fe2a; search/issues `repo:ROCm/ATOM is:pr "#3459"` on
+      2026-12-05 returns only #3459 itself (no revert, no fix-up PR names it)
+  # Eight more, merged 11-23..11-30, across CI, engine, scheduler, KV cache, P/D
+  # transfer and a model op.
   - pr: 3928
     head: a211cb2f5
-    confirmed: merged as af573f0a56 (ci, the SGLang accuracy image); no later commit names it
+    confirmed: >-
+      merged as af573f0a56; search/issues `repo:ROCm/ATOM is:pr "#3928"` on
+      2026-12-05 returns only #3928 itself (no revert, no fix-up PR names it)
   - pr: 3804
     head: 78be5d798
-    confirmed: merged as 3598884c3b (ci, plugin PR test selection); no later commit names it
+    confirmed: >-
+      merged as 3598884c3b; search/issues `repo:ROCm/ATOM is:pr "#3804"` on
+      2026-12-05 returns only #3804 itself (no revert, no fix-up PR names it)
   - pr: 3884
     head: bc88d912d
-    confirmed: merged as 7bcaa56785 (P/D, Mooncake NIC choice); no later commit names it
+    confirmed: >-
+      merged as 7bcaa56785; search/issues `repo:ROCm/ATOM is:pr "#3884"` on
+      2026-12-05 returns only #3884 itself (no revert, no fix-up PR names it)
   - pr: 3716
     head: 8fc271359
-    confirmed: merged as e1f5b97ddf (P/D decode block table); no later commit names it
+    confirmed: >-
+      merged as e1f5b97ddf; search/issues `repo:ROCm/ATOM is:pr "#3716"` on
+      2026-12-05 returns only #3716 itself (no revert, no fix-up PR names it)
   - pr: 3851
     head: 9bc872591
-    confirmed: merged as d4330b2527 (engine decode-step host time); no later commit names it
+    confirmed: >-
+      merged as d4330b2527; search/issues `repo:ROCm/ATOM is:pr "#3851"` on
+      2026-12-05 returns only #3851 itself (no revert, no fix-up PR names it)
   - pr: 3734
     head: 6421ee660
-    confirmed: merged as 73c49b0f38 (scheduler prefill signals); no later commit names it
+    confirmed: >-
+      merged as 73c49b0f38; search/issues `repo:ROCm/ATOM is:pr "#3734"` on
+      2026-12-05 returns only #3734 itself (no revert, no fix-up PR names it)
   - pr: 3733
     head: 3cb206968
-    confirmed: merged as dc6cd23bbc (KV cache binding refactor); no later commit names it
+    confirmed: >-
+      merged as dc6cd23bbc; search/issues `repo:ROCm/ATOM is:pr "#3733"` on
+      2026-12-05 returns only #3733 itself (no revert, no fix-up PR names it)
   - pr: 3686
     head: 62698992d
-    confirmed: merged as 6b191c0e27 (embed_head id mask, a model op); no later commit names it
+    confirmed: >-
+      merged as 6b191c0e27; search/issues `repo:ROCm/ATOM is:pr "#3686"` on
+      2026-12-05 returns only #3686 itself (no revert, no fix-up PR names it)
 
 # Author responses to each posted Important finding, one row per finding, appended after
 # each scored run (README.md, "Noise"): response is fixed | wrong | intentional |

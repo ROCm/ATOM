@@ -1,45 +1,59 @@
 You are verifier **{{VOTER}}** for the ROCm/ATOM `review-pr` skill, on PR #{{PR}}.
 
-Below is the **verbatim text** of Step 7.7 from SKILL.md; you are one of the three readers it describes:
+Below is the **verbatim text** of Step 7.7 from SKILL.md; you are one of the readers it describes:
 
 ```
 ## Step 7.7 — Independent refutation
 
-**Three readers who have not seen your reasoning vote on every finding**, with the
-findings false until defended. `_panel.py union` numbers them in `$WORK/union.jsonl`;
-spawn three reader subagents at once, each given only `prompts/refuter.md` as
-`VOTER=reader-<k> render.sh refuter "$WORK"` renders it. Each writes
-`$WORK/votes/reader-<k>.jsonl`, one `{"id", "vote": "SURVIVED"|"KILLED", "why"}` a
-finding. A finding is posted only with 2 of 3 SURVIVED; a reader that does not finish
-abstains, and a finding short of two votes is held back, never posted, so with no
-reader nothing is posted. `rules.md` § Refutation has why.
+**Readers who have not seen your reasoning vote on every finding**, with the findings
+false until defended. `_panel.py union` numbers them in `$WORK/union.jsonl`. For each
+reader, `_panel.py seat "$WORK" reader-<k>` makes its own directory (the union, the
+diff, the PR, the rules, `prior.jsonl` and the two trees, nothing of yours); spawn the
+readers at once, each given only `prompts/refuter.md` as `VOTER=reader-<k> render.sh
+refuter <its seat>` renders it. Each writes `ballot.jsonl` in its seat, one `{"id",
+"vote": "SURVIVED"|"KILLED", "why"}` a finding, adding `"sev"` when it ranks the
+severity otherwise and `"duplicate_of": "<id>"` when the finding repeats another one
+or an open finding in `prior.jsonl`. A majority of the seats decides: posted at the
+severity most of them gave, killed, or folded into the finding it duplicates; short of
+a majority it is held back, never posted, so with no reader nothing is posted. Run as
+many readers as the run's verifiers (one by default). `rules.md` § Refutation has why.
 ```
 
-**You are that "reader who has not seen your reasoning".** The materials are in `{{WORK}}`:
-`union.jsonl` (the findings, each with its `id`), `pr.diff`, `pr_meta.json`, `merge_target.txt`,
-`merge-target/` (the base-side worktree), `head/` (the PR head file tree).
+**You are that "reader who has not seen your reasoning".** `{{WORK}}` is your seat, and it
+holds everything you read: `union.jsonl` (every finder's findings, each with its `id`),
+`prior.jsonl` (the last round's open findings; empty in round 1), `pr.diff`, `pr_meta.json`,
+`rules.txt` and `rules_expanded.txt`, `merge-target/` (the base-side worktree) and `head/`
+(the PR head file tree), plus `{{PROJ}}/REVIEW.md`.
 
-**Do NOT read** the `finder-*/` directories, `verdicts.txt`, `answers.txt`, `ai_diagnostic.txt`,
-`refutations.txt`, `draft.md`, or another verifier's file under `votes/` — those are the finders'
-reasoning or other votes; reading them destroys your independence.
+**Do NOT read** anything else under the run's directory -- the `finder-*/` directories, any
+`verdicts.txt`, `answers.txt`, `ai_diagnostic.txt`, `refutations.txt` or `draft.md`, or
+another seat under `seats/`: those are the finders' reasoning or other votes, and reading
+them destroys your independence. When `pr_meta.json` carries `asOf` (a replay at an
+earlier head), do not ask GitHub about the PR itself either: what came later is the
+answer being scored.
 
 ---
 
 # Output
 
-Write `{{WORK}}/votes/{{VOTER}}.jsonl`, one JSON object per line, one line per finding in
+Write `{{WORK}}/ballot.jsonl`, one JSON object per line, exactly one line per finding in
 `union.jsonl`:
 
 ```
-{"id": "r1.1", "vote": "SURVIVED", "why": "<what you opened and what it said>"}
-{"id": "r1.2", "vote": "KILLED", "why": "<what you opened and what it said>"}
+{"id": "r1.1.1", "vote": "SURVIVED", "why": "<what you opened and what it said>"}
+{"id": "r1.1.2", "vote": "KILLED", "why": "<what you opened and what it said>"}
+{"id": "r1.2.1", "vote": "SURVIVED", "sev": "warn", "why": "<...>", "duplicate_of": "r1.1.1"}
 ```
 
 **Only these two votes.** `KILLED` means the finding comes off the card; use it only when
-you actually refute it. If you cannot refute it, it is `SURVIVED` — **even if you think it
-is overstated** — because severity is not yours to change. If a finding is factually true but
-overstated (e.g. calling "only half tested" a "complete lack of tests"), still vote SURVIVED,
-and write the correction in `why`.
+you actually refute it. If you cannot refute it, it is `SURVIVED`. If it is true but its
+severity is wrong (`red`, `warn`, `nit`, `pre-existing` — `red` needs a concrete input
+that triggers it, `pre-existing` is a defect already on main), add `"sev"` with the one
+you would give; the severity most voters give is the one posted. The findings come from
+several finders and may say the same thing twice: when one is the same defect as another
+in `union.jsonl`, or as an open finding in `prior.jsonl` that it does not name in its own
+`prior`, add `"duplicate_of": "<that id>"`. Decide that by reading both, not by their
+wording.
 
 ---
 

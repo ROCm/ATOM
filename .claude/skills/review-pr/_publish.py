@@ -20,13 +20,19 @@ reader works around; an inline comment on the wrong line lands in the author's w
 and is visibly wrong, and a reviewer who gets burned once stops reading the rest. Anchoring is
 a privilege a finding earns by having a citation that checks out -- when citations.txt is
 missing or the checker could not run, nothing is anchored and the whole card stays in the
-summary. card.md itself is never trimmed: it is the archived record and the gates check its
-shape; the split is a presentation decision made at publish time.
+summary. card.md itself is never trimmed: it is the archived record; the split is a
+presentation decision made at publish time.
+
+What is posted is built from verdict.json, which _panel.py computed from the vote: the
+verdict, its severity, the summary lines and each posted finding's line. Nothing here reads
+a verdict or a finding back out of card.md's text -- the model writes fields of that text,
+and a field is not allowed to decide which line is the verdict.
 
 Rules (after run_one, given all gates green):
-  - Review line is 🔴 HIGH RISK  → POST too: the reviewer who triggered it must see the high-risk
-    findings (still advisory, not a merge gate); a warning annotation also flags it in the checks UI
-  - otherwise (✅ / ⚠️ / notes only) → POST: post card.md as a PR review
+  - verdict.json's severity is high (🔴 BLOCK) → POST too: the reviewer who triggered it must
+    see the findings (still advisory, not a merge gate); a warning annotation flags it
+  - otherwise (✅ / ⚠️ / ⏸) → POST: post the verdict as a PR review
+  - no verdict.json                  → SKIP: the card was not written by _panel.py
   - already posted (same head SHA, by marker) → SKIP: do not repost
   - PR already merged/closed         → SKIP: a post-merge follow-up should not go as a PR review
 Publishing identity = the owner of ATOM_BOT_TOKEN(_FILE), named by ATOM_BOT_LOGIN. Dry-run by default; --post actually posts.
@@ -44,6 +50,7 @@ import subprocess
 import sys
 
 import _identity
+import _panel
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -132,14 +139,17 @@ def head_sha(pr):
         return ""
 
 
-def severity(card):
-    """Severity of the Review line: 'high' | 'ok' (anything not 🔴 is ok, i.e. postable)."""
-    for ln in card.splitlines():
-        if ln.startswith("Review"):
-            if "🔴" in ln or "HIGH RISK" in ln.upper():
-                return "high"
-            return "ok"
-    return "ok"
+def verdict(pr):
+    """reports/PR-<pr>/verdict.json as _panel.py wrote it, or None."""
+    try:
+        return _panel.read_json(REPORTS / f"PR-{pr}" / _panel.VERDICT)
+    except _panel.PanelError:
+        return None
+
+
+def severity(v):
+    """'high' | 'ok': the severity _panel.py computed, never read from the card's text."""
+    return "high" if v.get("severity") == "high" else "ok"
 
 
 # ---------------------------------------------------------------- anchoring
@@ -428,21 +438,6 @@ def first_clause(finding, cite=""):
     return s.strip()
 
 
-def _line_starting(card, prefix):
-    """The first card line beginning with `prefix`, indented or not, any case.
-
-    The gate (`triage._check_coverage_line`) matches on `strip().lower()`, and SKILL.md
-    asks the card to carry rules.txt's `  coverage: ...` line verbatim. Both ends accept
-    the same line.
-    """
-    want = prefix.lower()
-    for ln in card.split("\n"):
-        st = ln.strip()
-        if st.lower().startswith(want):
-            return st
-    return ""
-
-
 # The inline index exactly as build_review writes it, so the degraded retry can remove it.
 # If build_review's wording changes and this stops matching, the test below fails rather
 # than the index silently surviving into a review that has no anchors.
@@ -451,17 +446,15 @@ INDEX_BLOCK = re.compile(
 )
 
 
-def build_review(pr, card, diff_text, flagged, sha):
-    """-> the exact body of POST /pulls/{pr}/reviews.
+def build_review(pr, v, diff_text, flagged, sha):
+    """-> the exact body of POST /pulls/{pr}/reviews, from the verdict `v`.
 
     event is always COMMENT. This bot is advisory: APPROVE or REQUEST_CHANGES would make it a
     merge gate and would change what the workflow's permissions mean.
     """
     cmap = commentable(diff_text)
     comments, index, loose = [], [], []
-    for ln in card.split("\n"):
-        if not FINDING.match(ln):
-            continue
+    for ln in (f["text"] for f in v["findings"]):
         a = anchor_for(ln, cmap, flagged)
         if a:
             comments.append(comment_for(a[0], a[1], a[2], ln.strip()))
@@ -477,22 +470,14 @@ def build_review(pr, card, diff_text, flagged, sha):
             loose.append("\n\n".join([ln.strip()] + links))
 
 
-    parts = [p for p in (_line_starting(card, "## "),) if p]
-    # The card's one bold sentence saying what the PR does. SKILL.md requires it and says
-    # who it is for -- "a reviewer who has not opened the diff" -- and the posted review is
-    # exactly where that reader is. It was assembled out of every published review from the
-    # start: the summary opened on a verdict with no statement of what was being judged.
-    what = _line_starting(card, "**")
-    if what:
-        parts.append(what)
-    # Coverage sits above the findings: it says whether they are all of them. The gate
-    # reads card.md; this builds the body that is posted, so both have to carry it. Scope
-    # names the head the review read and its diff stat, which a reader checks against the
-    # PR's current head; the next round counts this review by it. Panel says who voted.
-    for pref in ("Review:", "Coverage:", "Scope:", "Validation", "Panel:"):
-        l = _line_starting(card, pref)
-        if l:
-            parts.append(l)
+    # The verdict with its count first (REVIEW.md), then the one bold sentence saying what
+    # the PR does -- SKILL.md writes it for "a reviewer who has not opened the diff", and
+    # the posted review is exactly where that reader is. Coverage says whether the findings
+    # are all of them; Scope names the head the review read and its diff stat; Panel says
+    # who voted. All of it is verdict.json's, the same data card.md was rendered from.
+    parts = [v["review"], f"**{v['what']}**"]
+    lines = [v.get("coverage"), v.get("scope"), v["validation"], *v.get("notes", [])]
+    parts += [l for l in lines if l]
     if loose:
         parts.append("\n\n".join(loose))
     if index:
@@ -511,10 +496,10 @@ def build_review(pr, card, diff_text, flagged, sha):
             "— each is stated in full above. A finding anchors when it cites a "
             "`path:line` inside this diff's hunks."
         )
-    ind = _line_starting(card, "_Independent refutation:")
-    if ind:
-        parts.append(ind)
     parts.append(f"<!-- {BOT} review pr={pr} head={sha} -->")
+    if v.get("carry"):
+        # The open findings, for the next round to read with json.loads (_scope.py).
+        parts.append(_panel.carry_line(v["carry"]))
     return {
         "event": "COMMENT",
         "commit_id": sha,
@@ -524,10 +509,9 @@ def build_review(pr, card, diff_text, flagged, sha):
 
 
 def review_payload(pr):
-    d = REPORTS / f"PR-{pr}"
     return build_review(
         pr,
-        (d / "card.md").read_text(encoding="utf-8").rstrip(),
+        verdict(pr),
         pr_diff(pr),
         flagged_citations(pr),
         head_sha(pr),
@@ -554,10 +538,11 @@ def already_posted(pr, sha):
 
 def decide(pr):
     """-> (action, reason). action in POST | HOLD | SKIP."""
-    d = REPORTS / f"PR-{pr}"
-    card = d / "card.md"
-    if not card.is_file():
-        return "SKIP", f"reports/PR-{pr}/card.md does not exist (run run_one first)"
+    if verdict(pr) is None:
+        return "SKIP", (
+            f"reports/PR-{pr}/verdict.json does not exist or is unreadable (run run_one "
+            "first; only _panel.py writes it)"
+        )
     pull = _api(f"pulls/{pr}")
     if isinstance(pull, dict) and (
         pull.get("merged_at") or pull.get("state") != "open"
@@ -670,12 +655,12 @@ def main(argv):
             ok, info = do_post(pr)
             print(f'  #{pr}: POST -> {"✅ "+info if ok else "❌ "+info}')
             (posted if ok else failed).append(pr)
-            if ok and severity((REPORTS / f"PR-{pr}" / "card.md").read_text(encoding="utf-8")) == "high":
+            if ok and severity(verdict(pr)) == "high":
                 # extra signal in the checks UI; the card itself is already posted as a comment
                 print(f"::warning title={BOT} HIGH RISK::PR #{pr} — review flags HIGH RISK (advisory, not a merge gate)")
         else:
             print(f"  #{pr}: {action} — {reason}")
-        if a.payload and (REPORTS / f"PR-{pr}" / "card.md").is_file():
+        if a.payload and verdict(pr) is not None:
             print(json.dumps(review_payload(pr), indent=2, ensure_ascii=False))
     if failed:
         print(f"  ❌ failed to post: {failed}")

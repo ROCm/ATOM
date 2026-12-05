@@ -44,41 +44,54 @@ gh pr view "$PR" --repo "$REPO" \
   --json title,body,number,labels,files,author,reviews,comments,baseRefName,baseRefOid,headRefOid,state,mergedAt,mergeCommit \
   > "$WORK/pr_meta.json"
 
+# The reviews and inline comments as the REST API gives them: each review's author,
+# author_association, commit_id and body are what _scope.py counts rounds and reads the
+# last round's open findings from, and the inline comments are printed below.
+gh api --paginate "repos/$REPO/pulls/$PR/reviews" \
+  --jq '.[] | {node_id, user: .user.login, author_association, commit_id, submitted_at, state, body}' \
+  > "$WORK/reviews.jsonl"
+gh api --paginate "repos/$REPO/pulls/$PR/comments" --jq '.[]' \
+  | python3 -c 'import json,sys; print(json.dumps([json.loads(l) for l in sys.stdin if l.strip()]))' \
+  > "$WORK/review_comments.json"
+
 # An explicit head (ATOM_REVIEW_HEAD=<full sha>): review the PR as it was at that commit,
-# e.g. an eval case's historical head. pr_meta.json then names it as headRefOid (GitHub's
-# current head kept as githubHeadRefOid, `files` the head's own), and pr.diff is git's diff
-# from the merge base. GitHub's file list is for the current head, so the Scope line
-# compares git with pr.diff alone, and says so.
+# e.g. an eval case's historical head, with nothing dated after it (_asof.py: reviews,
+# comments, title, body, state, and the base tip at that time unless ATOM_REVIEW_BASE pins
+# one). pr_meta.json names the head as headRefOid (GitHub's current head kept as
+# githubHeadRefOid), and pr.diff is git's diff from the merge base. GitHub's file list is
+# for the current head, so the Scope line compares git with pr.diff alone, and says so.
 if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
-  printf '%s\n' "$ATOM_REVIEW_HEAD" | grep -qE '^[0-9a-f]{40}$' || {
-    echo "ATOM_REVIEW_HEAD must be a full 40-hex commit sha, not '$ATOM_REVIEW_HEAD'" >&2
-    exit 1; }
+  for v in "$ATOM_REVIEW_HEAD" ${ATOM_REVIEW_BASE:+"$ATOM_REVIEW_BASE"}; do
+    printf '%s\n' "$v" | grep -qE '^[0-9a-f]{40}$' || {
+      echo "ATOM_REVIEW_HEAD / ATOM_REVIEW_BASE must be a full 40-hex commit sha, not '$v'" >&2
+      exit 1; }
+  done
   PR_BASE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["baseRefOid"])' \
     "$WORK/pr_meta.json")
-  for c in "$ATOM_REVIEW_HEAD" "$PR_BASE"; do
+  for c in "$ATOM_REVIEW_HEAD" "$PR_BASE" ${ATOM_REVIEW_BASE:+"$ATOM_REVIEW_BASE"}; do
     git -C "$PROJECT_ROOT" cat-file -e "${c}^{commit}" 2>/dev/null \
       || git -C "$PROJECT_ROOT" fetch -q "$REPO_URL" "$c" \
       || { echo "cannot fetch $c from $REPO_URL" >&2; exit 1; }
   done
-  MB=$(git -C "$PROJECT_ROOT" merge-base "$PR_BASE" "$ATOM_REVIEW_HEAD")
+  gh api --paginate "repos/$REPO/issues/$PR/timeline" \
+    --jq '.[] | select(.event == "renamed") | {created_at, rename}' > "$WORK/renames.jsonl" \
+    || { echo "cannot read PR #$PR's timeline, so not its title at that head" >&2; exit 1; }
+  gh api graphql -F owner="${REPO%/*}" -F name="${REPO#*/}" -F number="$PR" -f query='
+    query($owner: String!, $name: String!, $number: Int!) {
+      repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+        body userContentEdits(first: 100) { totalCount nodes { createdAt diff } } } } }' \
+    > "$WORK/body_edits.json" 2>/dev/null || rm -f "$WORK/body_edits.json"
+  gh api --paginate "repos/$REPO/issues/$PR/comments" --jq '.[] | {node_id, updated_at}' \
+    > "$WORK/issue_comments.jsonl" \
+    || { echo "cannot read when PR #$PR's comments were last edited" >&2; exit 1; }
+  python3 "$SKILLS_ROOT/review-pr/_asof.py" "$WORK" "$ATOM_REVIEW_HEAD" "$PROJECT_ROOT" \
+    ${ATOM_REVIEW_BASE:+"$ATOM_REVIEW_BASE"} || exit 1
+  AS_OF_BASE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["baseRefOid"])' \
+    "$WORK/pr_meta.json")
+  MB=$(git -C "$PROJECT_ROOT" merge-base "$AS_OF_BASE" "$ATOM_REVIEW_HEAD")
   git -C "$PROJECT_ROOT" diff --no-ext-diff --no-textconv -M "$MB" "$ATOM_REVIEW_HEAD" \
     > "$WORK/pr.diff"
   [ -s "$WORK/pr.diff" ] || { echo "no diff between $MB and $ATOM_REVIEW_HEAD" >&2; exit 1; }
-  python3 - "$WORK/pr_meta.json" "$ATOM_REVIEW_HEAD" "$PROJECT_ROOT" "$MB" <<'PY'
-import json
-import subprocess
-import sys
-
-path, head, root, base = sys.argv[1:5]
-names = subprocess.run(["git", "-C", root, "diff", "--name-only", "-z", base, head],
-                       capture_output=True, check=True).stdout.decode().split("\0")
-with open(path, encoding="utf-8") as fh:
-    meta = json.load(fh)
-meta.update(githubHeadRefOid=meta["headRefOid"], headRefOid=head,
-            files=[{"path": n} for n in names if n])
-with open(path, "w", encoding="utf-8") as fh:
-    json.dump(meta, fh)
-PY
 fi
 
 # Diff. Unchecked, this wrote an empty file and the run continued: `gh` reports a diff
@@ -113,7 +126,10 @@ BASE_REF_PATH=$(python3 -c \
 # killed the run on aiter#4045 with one line naming neither PR nor ref, after the diff had
 # fetched fine. Falls back to the recorded base OID: historical, so staleness cannot be
 # judged from it -- worth saying, and it beats no run.
-if ! gh api "repos/$REPO/branches/$BASE_REF_PATH" --jq .commit.sha \
+if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
+  # Today's tip would hand a replay callers that landed after its head (_asof.py).
+  printf '%s\n' "$AS_OF_BASE" > "$WORK/base_head.txt"
+elif ! gh api "repos/$REPO/branches/$BASE_REF_PATH" --jq .commit.sha \
      > "$WORK/base_head.txt" 2>/dev/null || [ ! -s "$WORK/base_head.txt" ]; then
   python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("baseRefOid") or "")' \
     "$WORK/pr_meta.json" > "$WORK/base_head.txt" 2>/dev/null || true
@@ -196,8 +212,9 @@ fi
 python3 -c '
 import json, sys
 meta = json.load(open(sys.argv[1]))
-oids = [meta.get("baseRefOid")] + [(r.get("commit") or {}).get("oid") for r in meta.get("reviews") or []]
-print("\n".join(sorted({o for o in oids if o})))' "$WORK/pr_meta.json" \
+rows = [json.loads(r) for r in open(sys.argv[2]) if r.strip()]
+oids = [meta.get("baseRefOid")] + [r.get("commit_id") for r in rows]
+print("\n".join(sorted({o for o in oids if o})))' "$WORK/pr_meta.json" "$WORK/reviews.jsonl" \
   | while IFS= read -r oid; do
       git -C "$PROJECT_ROOT" cat-file -e "${oid}^{commit}" 2>/dev/null \
         || git -C "$PROJECT_ROOT" fetch -q "$REPO_URL" "$oid" 2>/dev/null || true
@@ -963,9 +980,9 @@ if [ "${REVIEW_OMIT_INLINE_COMMENTS:-0}" = 1 ]; then
   echo "  PR was deliberately kept out of this context. This review is a blind-discovery"
   echo "  measurement, not a production review: it may repeat points already made."
 else
-gh api "repos/$REPO/pulls/$PR/comments" | python3 -c "
+python3 -c "
 import json,sys
-comments = json.load(sys.stdin)
+comments = json.load(open(sys.argv[1]))
 for c in comments:
     author = c.get('user',{}).get('login','')
     body = (c.get('body','') or '').strip()
@@ -974,7 +991,7 @@ for c in comments:
     if body and 'copilot' not in author.lower() and 'bot' not in author.lower():
         print(f'[INLINE {author}] {path}:{line}')
         print(f'  {body[:250]}')
-" 2>/dev/null
+" "$WORK/review_comments.json" 2>/dev/null
 fi
 
 # How a finding can be confirmed on this repo, so an action clause can name a check
@@ -1008,7 +1025,8 @@ CONFIRM
 # reading all 44 rules every time. Derived structurally it is 12 at the median.
 PR_TITLE=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('title') or '')" \
            "$WORK/pr_meta.json")
-"$SKILLS_ROOT/review-pr/triage.py" rules "$WORK/pr.diff" "$PR_TITLE" | tee "$WORK/rules.txt"
+"$SKILLS_ROOT/review-pr/triage.py" rules "$WORK/pr.diff" "$PR_TITLE" "$WORK/rules.json" \
+  | tee "$WORK/rules.txt"
 
 # The full text of exactly those rules, and nothing else. The rule bodies are 383 lines in
 # rules.md and the median PR needs 103 of them; shipping all of them in the skill and telling
@@ -1204,7 +1222,8 @@ echo
 echo "WORK=$WORK"
 # Naming a file that was not written sends the reviewer looking for it. evidence.txt is
 # produced only when a guard or a signature actually changed, so it is listed as such.
-echo "artifacts: pr.diff pr_meta.json pr_files.jsonl scope.json base_head.txt rules.txt rules_expanded.txt \
+echo "artifacts: pr.diff pr_meta.json pr_files.jsonl reviews.jsonl review_comments.json \
+scope.json prior.jsonl base_head.txt rules.txt rules.json rules_expanded.txt \
 test_quality.txt twins.txt ci_coverage.txt perf_claims.txt comment_only.txt \
 guards.txt siblings.txt flydsl_bounds.txt kernel_tests.txt applies.txt symbols.txt \
 merge_target.txt validation_requirement.json \

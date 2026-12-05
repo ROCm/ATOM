@@ -6,9 +6,11 @@ Placeholders: `{{PR}}` `{{TITLE}}` `{{WORK}}` `{{SKILL}}` `{{PROJ}}`, and `{{LEN
 Two of them, matching the one split SKILL.md requires (Step 7.7 goes to readers who have not
 seen the finders' reasoning):
 
-- `worker.md` — a finder, Step 1b → Step 8's files, one primary lens; three run at once
-- `refuter.md` — a Step 7.7 verifier, a fresh agent, writes `votes/<VOTER>.jsonl`; three
-  vote, and `_panel.py` posts a finding on two SURVIVED
+- `worker.md` — a finder, Step 1b → Step 8's files, with a primary lens when several run
+  at once (`ATOM_REVIEW_FINDERS`, one by default)
+- `refuter.md` — a Step 7.7 verifier, a fresh agent in its own seat, writes `ballot.jsonl`
+  there (`ATOM_REVIEW_VERIFIERS` seats, one by default); `_panel.py` posts a finding on a
+  majority of the seats
 
 ## One principle: quote the source, do not paraphrase
 
@@ -18,7 +20,7 @@ rather than restating them in my own words. **Paraphrase is where drift gets in.
 
 Hit three times:
 1. The main flow was once split into 3 agents by step, while SKILL.md says `Run Steps 1–7
-   internally`. The three finders now each run all of it; only their primary lens differs.
+   internally`. Each finder now runs all of it; only its primary lens differs.
 2. Step 7.7 was once changed to "one file per finding + UPHELD/WEAKENED/WITHDRAWN three-way",
    while the text asked only for one `SURVIVED|KILLED` per finding. The extra
    WEAKENED invented a "downgrade" action the skill does not have, and the card's mitigation

@@ -413,6 +413,12 @@ def check_publish_review_is_advisory():
     return bad
 
 
+def _verdict(findings):
+    """A verdict.json as _panel.py writes it, carrying these finding lines."""
+    return {"review": "Review: x", "what": "x", "validation": "Validation (advisory): x",
+            "findings": [{"text": f} for f in findings]}
+
+
 def check_range_anchor_shape():
     """A span anchor is a second way to fail an all-or-nothing call, and it is invisible in
     a diff that only edits a dict literal. GitHub spells a span as start_line..line with a
@@ -431,12 +437,11 @@ def check_range_anchor_shape():
         "@@ -10,2 +10,4 @@\n ten\n+eleven\n+twelve\n thirteen\n"
         "@@ -50,1 +50,2 @@\n fifty\n+fiftyone\n"
     )
-    card = (
-        "## card\n\n"
-        "\u26a0\ufe0f x.py:11-13 is a span inside one hunk.\n"
-        "\U0001f534 x.py:11-51 is a span across the gap between two hunks.\n"
-        "\U0001f4dd x.py:900-910 is a span the diff never reaches.\n"
-    )
+    card = _verdict([
+        "\u26a0\ufe0f x.py:11-13 is a span inside one hunk.",
+        "\U0001f534 x.py:11-51 is a span across the gap between two hunks.",
+        "\U0001f4dd x.py:900-910 is a span the diff never reaches.",
+    ])
     cs = pub.build_review("1", card, diff, set(), "a" * 40)["comments"]
     bad = []
     for c in cs:
@@ -473,7 +478,7 @@ def check_unanchorable_citations_are_linked():
     pub = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(pub)
     diff = "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -10,2 +10,3 @@\n ten\n+eleven\n twelve\n"
-    card = "## card\n\n\U0001f4dd x.py:900 is context this PR does not touch.\n"
+    card = _verdict(["\U0001f4dd x.py:900 is context this PR does not touch."])
     sha = "b" * 40
     want = f"/blob/{sha}/x.py#L900"
     bad = []
