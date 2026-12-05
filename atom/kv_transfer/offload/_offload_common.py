@@ -242,14 +242,12 @@ def build_offload_engine(
 
 class LoadExecutor(ThreadPoolExecutor):
     """The load pool: every job rings the KV progress doorbell when it ends
-    (where the deployment has one, `progress_doorbell.enabled`; a plain pool
-    otherwise).
+    (where the worker's engine serves one, `progress_doorbell.connect`; a plain
+    pool otherwise).
 
     A load job records its terminal result (`_done_load` / `_failed_load`)
     before it returns, so the ring follows the record; `get_finished` rearms
-    the doorbell before it drains them. `_init_worker_common` connects the
-    worker to the engine's channel (`progress_doorbell.connect`); where no
-    ATOM engine serves one the ring is a no-op.
+    the doorbell before it drains them.
     """
 
     def submit(self, fn, /, *args, **kwargs):
@@ -314,9 +312,10 @@ class OffloadWorkerMixin:
         self._save_executor = ThreadPoolExecutor(
             max_workers=n_save, thread_name_prefix=f"{thread_name_prefix}-save"
         )
-        if progress_doorbell.enabled(config):
+        # The engine decided whether rings are consumed (`progress_doorbell.serve`):
+        # its channel's address, or None.
+        if progress_doorbell.connect(config.kv_progress_doorbell_addr):
             load_pool = LoadExecutor
-            progress_doorbell.connect(config.kv_progress_doorbell_addr)
         else:
             load_pool = ThreadPoolExecutor
         self._load_executor = load_pool(

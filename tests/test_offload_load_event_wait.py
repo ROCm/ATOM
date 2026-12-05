@@ -37,6 +37,7 @@ from test_scheduler_early_load import _free, _make
 
 from atom.kv_transfer import progress_doorbell
 from atom.kv_transfer.offload import load_wait
+from atom.kv_transfer.offload._offload_common import LoadExecutor, OffloadWorkerMixin
 from atom.model_engine.sequence import SequenceStatus
 
 WAITING_LOAD = SequenceStatus.WAITING_FOR_REMOTE_KVS
@@ -1006,14 +1007,15 @@ def test_a_failed_send_does_not_silence_the_doorbell():
             raise OSError("queue closed")
 
     progress_doorbell.install(send)
+    seen = progress_doorbell.rings()
     progress_doorbell.ring()
+    assert progress_doorbell.rings() == seen  # a failed send is not a ring
     progress_doorbell.ring()
     assert len(calls) == 2
+    assert progress_doorbell.rings() == seen + 1
 
 
 def test_load_executor_rings_after_the_job_recorded_its_result():
-    from atom.kv_transfer.offload._offload_common import LoadExecutor
-
     record, seen = [], []
     progress_doorbell.install(lambda: seen.append(list(record)))
     pool = LoadExecutor(max_workers=1)
@@ -1069,34 +1071,64 @@ def test_a_message_on_the_served_channel_rings_the_engines_doorbell(monkeypatch)
         push.close(linger=0)
         ctx.term()
         channel.close()
+    channel._listener.join(timeout=5)
     assert not channel._listener.is_alive()
 
 
-def test_one_send_at_a_time_reaches_the_installed_sender():
-    """However many threads ring at once, `ring` hands the sender one send at
-    a time: a worker's sender is a ZMQ socket, which is not thread-safe."""
-    inside = threading.Lock()
-    overlapped = threading.Event()
-    entered = threading.Barrier(8)
+class _HeldPush:
+    """A worker's push whose sends stay out until released, and that records
+    whether two were ever out at once; counts its constructions."""
 
-    def send():
-        if not inside.acquire(blocking=False):
-            overlapped.set()
+    made = 0
+
+    def __init__(self, addr):
+        type(self).made += 1
+        self.inside = threading.Lock()
+        self.entered = threading.Semaphore(0)
+        self.release = threading.Event()
+        self.overlapped = threading.Event()
+        _HeldPush.last = self
+
+    def send_bytes(self, data):
+        if not self.inside.acquire(blocking=False):
+            self.overlapped.set()
             return
-        # Held open long enough for a concurrent ring to collide with it.
-        overlapped.wait(0.005)
-        inside.release()
+        self.entered.release()
+        self.release.wait(timeout=5)
+        self.inside.release()
 
-    progress_doorbell.install(send, coalesce=False)
-    rings = [
-        threading.Thread(target=lambda: (entered.wait(), progress_doorbell.ring()))
-        for _ in range(8)
-    ]
-    for t in rings:
-        t.start()
-    for t in rings:
-        t.join()
-    assert not overlapped.is_set()
+
+def test_a_workers_sends_go_out_one_at_a_time(monkeypatch):
+    """A ring after `rearm` may start while the previous send is still out:
+    the worker's push takes them one at a time (a ZMQ socket is not
+    thread-safe), outside `ring`'s own lock."""
+    monkeypatch.setattr(progress_doorbell, "PushSender", _HeldPush)
+    assert progress_doorbell.connect("ipc://engine-doorbell")
+    push = _HeldPush.last
+    seen = progress_doorbell.rings()
+    first = threading.Thread(target=progress_doorbell.ring)
+    first.start()
+    assert push.entered.acquire(timeout=5)
+    progress_doorbell.rearm()
+    assert progress_doorbell.rings() == seen + 1  # the state lock is free meanwhile
+    second = threading.Thread(target=progress_doorbell.ring)
+    second.start()
+    second.join(timeout=0.2)
+    assert second.is_alive()  # waits for the first send, not alongside it
+    push.release.set()
+    first.join()
+    second.join()
+    assert not push.overlapped.is_set()
+    assert progress_doorbell.rings() == seen + 2
+
+
+def test_a_worker_connects_once(monkeypatch):
+    monkeypatch.setattr(_HeldPush, "made", 0)
+    monkeypatch.setattr(progress_doorbell, "PushSender", _HeldPush)
+    assert progress_doorbell.connect("ipc://engine-doorbell")
+    assert progress_doorbell.connect("ipc://engine-doorbell")
+    assert _HeldPush.made == 1
+    assert not progress_doorbell.connect(None)
 
 
 def test_a_workers_load_threads_ring_through_its_own_socket(tmp_path):
@@ -1123,36 +1155,28 @@ def test_a_workers_load_threads_ring_through_its_own_socket(tmp_path):
         ctx.term()
 
 
-@pytest.mark.parametrize(
-    "kv_transfer_config, has_doorbell", [(STORE, True), (DENSE, False)]
-)
-def test_an_offload_worker_connects_where_the_deployment_has_a_doorbell(
-    monkeypatch, kv_transfer_config, has_doorbell
+@pytest.mark.parametrize("addr", ["ipc://engine-doorbell", None])
+def test_an_offload_worker_rings_exactly_where_its_engine_serves_a_doorbell(
+    monkeypatch, addr
 ):
-    from atom.kv_transfer.offload._offload_common import (
-        LoadExecutor,
-        OffloadWorkerMixin,
-    )
-
-    monkeypatch.delenv("ATOM_OFFLOAD_LOAD_EVENT_WAIT", raising=False)
-    connected = []
-    monkeypatch.setattr(progress_doorbell, "connect", connected.append)
+    """The worker follows the engine's decision, the address it was handed:
+    it reads neither the env nor the connector for it."""
+    monkeypatch.setattr(progress_doorbell, "PushSender", _HeldPush)
+    monkeypatch.setenv("ATOM_OFFLOAD_LOAD_EVENT_WAIT", "0")
     worker = OffloadWorkerMixin.__new__(OffloadWorkerMixin)
     worker._init_worker_common(
-        SimpleNamespace(
-            kv_transfer_config=kv_transfer_config,
-            kv_progress_doorbell_addr="ipc://engine-doorbell",
-        )
+        SimpleNamespace(kv_transfer_config=STORE, kv_progress_doorbell_addr=addr)
     )
     try:
-        assert connected == (["ipc://engine-doorbell"] if has_doorbell else [])
-        assert isinstance(worker._load_executor, LoadExecutor) is has_doorbell
+        assert progress_doorbell.installed() is (addr is not None)
+        assert isinstance(worker._load_executor, LoadExecutor) is (addr is not None)
     finally:
         worker._load_executor.shutdown()
         worker._save_executor.shutdown()
 
 
-def test_engine_exit_closes_the_doorbell_channel(engine_core, monkeypatch):
+def test_engine_exit_stops_the_doorbell_channel(engine_core, monkeypatch):
+    """`exit` only signals the listener, which closes the channel itself."""
     channel = progress_doorbell.serve(_doorbell_config(monkeypatch))
     engine = engine_core.EngineCore.__new__(engine_core.EngineCore)
     engine.label = "test"
@@ -1161,12 +1185,24 @@ def test_engine_exit_closes_the_doorbell_channel(engine_core, monkeypatch):
     engine.output_queue = queue.Queue()
     engine.output_thread = SimpleNamespace(join=lambda timeout: None)
     engine.exit()
+    channel._listener.join(timeout=5)
     assert not channel._listener.is_alive()
 
 
-def test_offload_worker_rearms_the_doorbell_in_get_finished():
-    from atom.kv_transfer.offload._offload_common import OffloadWorkerMixin
+def test_engines_whose_step_runs_no_hooks_serve_no_doorbell(engine_core):
+    from atom.model_engine.pp_engine_core import PPEngineCoreProc
 
+    assert engine_core.EngineCore.runs_step_hooks
+    assert engine_core.DPEngineCoreProc.runs_step_hooks
+    for cls in (
+        engine_core.PrefillEngineCore,
+        engine_core.DecodeEngineCore,
+        PPEngineCoreProc,
+    ):
+        assert not cls.runs_step_hooks, cls.__name__
+
+
+def test_offload_worker_rearms_the_doorbell_in_get_finished():
     sent = []
     progress_doorbell.install(lambda: sent.append(1))
     worker = OffloadWorkerMixin.__new__(OffloadWorkerMixin)

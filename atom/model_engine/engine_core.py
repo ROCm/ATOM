@@ -145,6 +145,10 @@ class EngineCore:
     # `schedule()`, `on_forward_done(seconds)` after a real forward or a DP
     # dummy forward (`atom.kv_transfer.engine_step_hooks`). None by default.
     step_hooks: tuple = ()
+    # Whether this engine's step runs `step_hooks`: an engine whose own step
+    # loop does not (the P/D and PP cores) gets none, nor the KV progress
+    # doorbell only a hook consumes.
+    runs_step_hooks = True
     # The KV progress doorbell's channel this engine serves its workers
     # (`progress_doorbell.serve`), closed by `exit`; None: it serves none.
     kv_progress_doorbell: progress_doorbell.DoorbellChannel | None = None
@@ -213,7 +217,8 @@ class EngineCore:
         init_exit_handler(self)
         self._init_data_parallel(config)
         # Before the workers start: they read its address from their config.
-        self.kv_progress_doorbell = progress_doorbell.serve(config)
+        if self.runs_step_hooks:
+            self.kv_progress_doorbell = progress_doorbell.serve(config)
 
         # Initialize model runner processes
         try:
@@ -328,7 +333,7 @@ class EngineCore:
 
         self.kv_transfer_enabled = bool(config.kv_transfer_config)
         self._next_idle_kv_drain = 0.0
-        if self.kv_transfer_enabled:
+        if self.kv_transfer_enabled and self.runs_step_hooks:
             self.step_hooks = kv_transfer_step_hooks(self, config)
             # Physical: one output per launched worker, else this waits forever.
             self.kv_aggregator = KVOutputAggregator(world_size=config.tp_world_size)
@@ -1552,6 +1557,9 @@ class PrefillEngineCore(EngineCore):
     - Does NOT sample tokens; completed sequences are discarded here.
     """
 
+    # Its own `_process_engine_step` runs no step hooks.
+    runs_step_hooks = False
+
     def __init__(self, config: Config, input_address: str, output_address: str):
 
         # Force eager mode — no CUDA graph capture on the prefill side.
@@ -1782,6 +1790,9 @@ class DecodeEngineCore(EngineCore):
     - Exports the kv_cache IPC handle to prefill at startup.
     - Runs normal CUDA-graph-accelerated decode.
     """
+
+    # Its own `_process_engine_step_inner` runs no step hooks.
+    runs_step_hooks = False
 
     def __init__(self, config: Config, input_address: str, output_address: str):
         self._disagg_d2p_addr = config.disagg_d2p_addr  # PUSH: send BlockAssignment
