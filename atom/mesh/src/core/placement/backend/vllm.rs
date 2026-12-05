@@ -99,6 +99,15 @@ impl BackendAdapter for VllmAdapter {
             obj.insert("max_completion_tokens".to_string(), json!(1));
         }
         obj.remove("stream_options");
+        // vLLM's connector hands a prefill's blocks to decode only when the prefill ends
+        // length-capped (`request_finished`): one that ends on a stop frees its blocks, and
+        // decode waits for a transfer that never starts. The scheduler tests the
+        // end-of-sequence token and the stop tokens before the length cap (`check_stop`),
+        // so the prefill's one token may be neither. Decode samples the first token again.
+        obj.insert("min_tokens".to_string(), json!(1));
+        obj.insert("ignore_eos".to_string(), Value::Bool(true));
+        obj.remove("stop");
+        obj.remove("stop_token_ids");
         Ok(())
     }
 

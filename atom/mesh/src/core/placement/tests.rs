@@ -1553,6 +1553,51 @@ mod e_adapter {
         assert!(!body.as_object().unwrap().contains_key("stream_options"));
     }
 
+    /// vLLM hands a prefill's blocks to decode only when the prefill ends length-capped:
+    /// its one token may not end it on the end-of-sequence token, a stop token or a stop
+    /// string, whatever the client asked for. Decode keeps the client's own.
+    #[test]
+    fn test_vllm_prefill_ends_length_capped() {
+        let (adapter, ctx) = vllm_pair_for("http://p:8000", 0);
+        let request = json!({
+            "prompt": "hi",
+            "max_tokens": 64,
+            "min_tokens": 8,
+            "ignore_eos": false,
+            "stop": ["\n"],
+            "stop_token_ids": [7],
+        });
+        let mut prefill = request.clone();
+        adapter.inject_prefill_fields(&mut prefill, &ctx).unwrap();
+        let obj = prefill.as_object().unwrap();
+        // A min_tokens above the one token would have the engine refuse the prefill.
+        assert_eq!(
+            (&obj["max_tokens"], &obj["min_tokens"]),
+            (&json!(1), &json!(1))
+        );
+        assert_eq!(obj["ignore_eos"], json!(true));
+        assert!(!obj.contains_key("stop") && !obj.contains_key("stop_token_ids"));
+        // A request that names none of them gets the same.
+        let mut bare = json!({"prompt": "hi"});
+        adapter.inject_prefill_fields(&mut bare, &ctx).unwrap();
+        assert_eq!(
+            (&bare["min_tokens"], &bare["ignore_eos"]),
+            (&json!(1), &json!(true))
+        );
+
+        let mut decode = request.clone();
+        adapter.inject_decode_fields(&mut decode, &ctx).unwrap();
+        for field in [
+            "max_tokens",
+            "min_tokens",
+            "ignore_eos",
+            "stop",
+            "stop_token_ids",
+        ] {
+            assert_eq!(decode[field], request[field], "{field}");
+        }
+    }
+
     #[test]
     fn test_vllm_prepare_pair_missing_bootstrap_addr() {
         let prefill = make_prefill_http("http://unknown:8000", "m", None);
