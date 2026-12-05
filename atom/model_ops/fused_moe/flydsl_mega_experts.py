@@ -720,8 +720,9 @@ def run_mega_moe(
         # The small-input route of the configured capacity serves these steps
         # with the kernel the decode capacity's own small-input route would.
         # It is built from the layout alone, so every rank decides the same.
-        # Checked before the layout clause: where it holds (MI355X at the
-        # default capacity) a redundant EPLB layout asks AITER nothing.
+        # Checked before the layout clause: where it is False
+        # (`small_m_mtpr >= ATOM_MEGA_DECODE_MTPR`, e.g. MI355X at the default
+        # capacity), a redundant EPLB layout asks AITER nothing.
         and mega.small_m_mtpr < _MEGA_DECODE_MTPR
         and world == 8
         and (
