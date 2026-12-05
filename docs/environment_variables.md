@@ -318,7 +318,7 @@ Applies with `--enable-eplb`; the schedule itself is set by `--eplb-config`
 |----------|------|---------|-------------|
 | **ATOM_ENABLE_ALLREDUCE_RMSNORM_FUSION** | bool | 1 (true) | If set to `1`, fuse allreduce with RMSNorm in tensor parallel mode. |
 | **ATOM_ENABLE_GLUON_FUSED_AR** | bool | 1 (true) | If set to `1`, ATOM sets `AITER_GLUON_FUSED_AR=1`, and aiter runs its Gluon all-reduce + residual add + RMSNorm for decode (fused calls up to 2 MiB) at TP4. aiter uses it on gfx1250 only. |
-| **AITER_FLY_AR_PULL** | bool | 1 (true) on MiniMax-M3 at TP 4 on gfx950, else unset | AITER's FlyDSL pull all-reduce + Gemma RMSNorm (it replaces the decode all-reduce, residual add and Gemma RMSNorm where AITER's fused policy has a `pull` window: xGMI TP4, hidden 6144). ATOM sets it to `1` in each model runner for a MiniMax-M3 model at `-tp 4` on a gfx950 GPU (the live GPU, not `GPU_ARCHS`), with one debug log; an explicit value, `0` included, is kept. AITER votes on it across ranks. |
+| **AITER_FLY_AR_PULL** | bool | 1 (true) on MiniMax-M3 at TP 4 on gfx950, else unset | AITER's FlyDSL pull all-reduce + Gemma RMSNorm (it replaces the decode all-reduce, residual add and Gemma RMSNorm where AITER's fused policy has a `pull` window: xGMI TP4, hidden 6144). ATOM sets it to `1` in each model runner for a MiniMax-M3 model at `-tp 4` on a gfx950 GPU (the live GPU, not `GPU_ARCHS`); an explicit value, `0` included, is kept. AITER votes on it across ranks. |
 
 ### DeepSeek-style
 
