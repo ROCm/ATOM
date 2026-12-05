@@ -229,13 +229,15 @@ def _tp_group_any(flag: bool) -> bool:
 def _mega_moe_tp():
     """aiter's `MegaMoeTP` where it has the small-M entries that serve the
     decode-size steps (`MiniMaxM3MoE.tp_small_rows`); None on an aiter
-    without them, where every step stays on the MegaMoE kernel."""
-    try:
-        from aiter.ops.flydsl.mega_moe_tp import MegaMoeTP
-    except ImportError:
+    without them, where every step stays on the MegaMoE kernel. The check is
+    `atom.config._aiter_has_tp_small_moe`, which also keys the compile cache."""
+    from atom.config import _aiter_has_tp_small_moe
+
+    if not _aiter_has_tp_small_moe():
         return None
-    entries = ("small_weights", "small_ok", "forward_small")
-    return MegaMoeTP if all(hasattr(MegaMoeTP, name) for name in entries) else None
+    from aiter.ops.flydsl.mega_moe_tp import MegaMoeTP
+
+    return MegaMoeTP
 
 
 def _rope_theta(config: PretrainedConfig) -> float:
