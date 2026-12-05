@@ -465,6 +465,10 @@ How ATOM runs it:
 - The draft's KV is a sibling pool with the target's page layout (5 layers, FP8 KV like the
   target). Each target forward writes the context K/V rows for the tokens it processed; the
   block attends that context plus its own K/V.
+- With `--dspark-config '{"draft_window_state": true}'` the draft keeps only its 4,096-row
+  window: one ring of 33 128-token entries per request, held as per-request state
+  (`atom/spec_decode/draft_window_state.py`), which frees the draft's 16.5% of every KV block
+  at TP4. See [DSpark](DSpark.md) for its cost and refusals.
 - The target layers' outputs are tapped with forward hooks (all-reduced across TP, plus the
   residual). Mono decode, which replaces those layers, writes the same taps from its own
   layer outputs, so it serves DSpark too (fixed blocks: not `confidence_schedule` or ragged).
