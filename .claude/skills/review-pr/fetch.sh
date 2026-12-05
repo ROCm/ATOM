@@ -84,6 +84,23 @@ if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
   gh api --paginate "repos/$REPO/issues/$PR/comments" --jq '.[] | {node_id, updated_at}' \
     > "$WORK/issue_comments.jsonl" \
     || { echo "cannot read when PR #$PR's comments were last edited" >&2; exit 1; }
+  # The linked issue as GitHub links it, with what _asof.py needs to take it as of the head.
+  gh api graphql -F owner="${REPO%/*}" -F name="${REPO#*/}" -F number="$PR" -f query='
+    query($owner: String!, $name: String!, $number: Int!) {
+      repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+        closingIssuesReferences(first: 1) { nodes { number title body createdAt
+          userContentEdits(first: 100) { totalCount nodes { createdAt diff } } } } } } }' \
+    --jq '.data.repository.pullRequest.closingIssuesReferences.nodes[0] // {}' \
+    > "$WORK/issue_raw.json" || { echo "cannot read PR #$PR's linked issue" >&2; exit 1; }
+  ISSUE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("number") or "")' \
+    "$WORK/issue_raw.json")
+  : > "$WORK/issue_renames.jsonl"
+  if [ -n "$ISSUE" ]; then
+    gh api --paginate "repos/$REPO/issues/$ISSUE/timeline" \
+      --jq '.[] | select(.event == "renamed") | {created_at, rename}' \
+      > "$WORK/issue_renames.jsonl" \
+      || { echo "cannot read issue #$ISSUE's timeline, so not its title at that head" >&2; exit 1; }
+  fi
   python3 "$SKILLS_ROOT/review-pr/_asof.py" "$WORK" "$ATOM_REVIEW_HEAD" "$PROJECT_ROOT" \
     ${ATOM_REVIEW_BASE:+"$ATOM_REVIEW_BASE"} || exit 1
   AS_OF_BASE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["baseRefOid"])' \
@@ -92,6 +109,35 @@ if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
   git -C "$PROJECT_ROOT" diff --no-ext-diff --no-textconv -M "$MB" "$ATOM_REVIEW_HEAD" \
     > "$WORK/pr.diff"
   [ -s "$WORK/pr.diff" ] || { echo "no diff between $MB and $ATOM_REVIEW_HEAD" >&2; exit 1; }
+  # From here on every git command, and every agent (run_one.sh), works in a repository
+  # holding only what the head and the base tip of that time reach (and, fetched below,
+  # the heads the kept reviews read): a fresh `git init`, fetched from two temporary refs,
+  # with no remote, no tags and no FETCH_HEAD. The checkout this runs from has today's
+  # main and every later branch; none of it is in there. The reviewer under test -- this
+  # skill without its eval cases, and REVIEW.md -- is copied in.
+  # >>> replay-repo (_replay_test.sh extracts and runs this block)
+  REAL_ROOT="$PROJECT_ROOT"
+  R="$WORK/repo"
+  TMP_REF="refs/review-pr-replay/${WORK##*/}"
+  git -C "$REAL_ROOT" update-ref "$TMP_REF/head" "$ATOM_REVIEW_HEAD"
+  git -C "$REAL_ROOT" update-ref "$TMP_REF/base" "$AS_OF_BASE"
+  git init -q "$R"
+  if ! git -C "$R" fetch -q --no-tags --no-write-fetch-head "$REAL_ROOT" \
+       "$TMP_REF/head:refs/heads/replay-head" "$TMP_REF/base:refs/heads/replay-base"; then
+    git -C "$REAL_ROOT" update-ref -d "$TMP_REF/head"; git -C "$REAL_ROOT" update-ref -d "$TMP_REF/base"
+    echo "cannot build the replay's repository in $R" >&2; exit 1
+  fi
+  git -C "$REAL_ROOT" update-ref -d "$TMP_REF/head"
+  git -C "$REAL_ROOT" update-ref -d "$TMP_REF/base"
+  git -C "$R" checkout -q --detach replay-base
+  mkdir -p "$R/.claude/skills"
+  rm -rf "$R/.claude/skills/review-pr"
+  tar -C "$SKILLS_ROOT" --exclude=review-pr/evals --exclude=review-pr/reports \
+    --exclude=__pycache__ -cf - review-pr | tar -C "$R/.claude/skills" -xf -
+  cp "$REAL_ROOT/REVIEW.md" "$R/REVIEW.md"
+  PROJECT_ROOT="$R"
+  # <<< replay-repo
+  echo "replay: agents work in $R (the objects of $ATOM_REVIEW_HEAD, $AS_OF_BASE and the heads of the reviews kept)"
 fi
 
 # Diff. Unchecked, this wrote an empty file and the run continued: `gh` reports a diff
@@ -141,14 +187,17 @@ elif ! gh api "repos/$REPO/branches/$BASE_REF_PATH" --jq .commit.sha \
   echo "  $(cat "$WORK/base_head.txt") -- historical, so staleness cannot be judged" >&2
 fi
 
-# Linked issue (extract from body "fix: #NNN" or "close #NNN")
-ISSUE=$(cat "$WORK/pr_meta.json" | python3 -c "
-import json,re,sys
-body = json.load(sys.stdin).get('body','') or ''
-m = re.search(r'(?:fix|close|resolve)[s]?[: ]*#(\d+)', body, re.I)
-print(m.group(1) if m else '')
-")
-[ -n "$ISSUE" ] && gh issue view "$ISSUE" --repo "$REPO" --json title,body > "$WORK/pr_issue.json"
+# Linked issue: the one GitHub itself links as closed by this PR (closingIssuesReferences),
+# not a pattern over the body. A replay took it as of its head above (_asof.py).
+if [ -z "${ATOM_REVIEW_HEAD:-}" ]; then
+  gh api graphql -F owner="${REPO%/*}" -F name="${REPO#*/}" -F number="$PR" -f query='
+    query($owner: String!, $name: String!, $number: Int!) {
+      repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+        closingIssuesReferences(first: 1) { nodes { number title body } } } } }' \
+    --jq '.data.repository.pullRequest.closingIssuesReferences.nodes[0] // empty' \
+    > "$WORK/pr_issue.json" 2>/dev/null || true
+  [ -s "$WORK/pr_issue.json" ] || rm -f "$WORK/pr_issue.json"
+fi
 
 # Prior reviewer comments (top-level)
 cat "$WORK/pr_meta.json" | python3 -c "
@@ -184,8 +233,11 @@ SCHEMA="$SKILLS_ROOT/validate-atom-pr/report_schema.json"
 # still runs, but reports the files as NOT SCANNED rather than silently reporting no findings.
 # (Needed regardless of the scan: the cross-file evidence collector further down materialises
 # $WORK/head from the same objects.)
-git fetch -q "$REPO_URL" "refs/pull/$PR/head" 2>/dev/null || \
-  echo "note: could not fetch the PR head; the index-width scan will report unscanned files" >&2
+# A replay's repository already holds its head, and must not gain today's.
+if [ -z "${ATOM_REVIEW_HEAD:-}" ]; then
+  git -C "$PROJECT_ROOT" fetch -q "$REPO_URL" "refs/pull/$PR/head" 2>/dev/null || \
+    echo "note: could not fetch the PR head; the index-width scan will report unscanned files" >&2
+fi
 
 # Both SHAs, from the API rather than from local refs, and defined ONCE here so every later
 # step names the same two commits. Step 1b referenced $BASE_SHA/$HEAD_SHA without either ever
@@ -217,7 +269,7 @@ oids = [meta.get("baseRefOid")] + [r.get("commit_id") for r in rows]
 print("\n".join(sorted({o for o in oids if o})))' "$WORK/pr_meta.json" "$WORK/reviews.jsonl" \
   | while IFS= read -r oid; do
       git -C "$PROJECT_ROOT" cat-file -e "${oid}^{commit}" 2>/dev/null \
-        || git -C "$PROJECT_ROOT" fetch -q "$REPO_URL" "$oid" 2>/dev/null || true
+        || git -C "$PROJECT_ROOT" fetch -q --no-write-fetch-head "$REPO_URL" "$oid" 2>/dev/null || true
     done
 python3 "$SKILLS_ROOT/review-pr/_scope.py" record "$WORK" "$PROJECT_ROOT"
 HAVE_RANGE_DIFF=""
@@ -567,7 +619,7 @@ if [ -z "$VALIDATION_REPORT" ] \
   # failing to materialise it leaves the review static-only rather than aborting it.
   set +e
   git -C "$PROJECT_ROOT" cat-file -e "${AUTO_BASE}^{commit}" 2>/dev/null \
-    || git -C "$PROJECT_ROOT" fetch -q "$REPO_URL" "$AUTO_BASE" 2>/dev/null
+    || git -C "$PROJECT_ROOT" fetch -q --no-write-fetch-head "$REPO_URL" "$AUTO_BASE" 2>/dev/null
   git -C "$PROJECT_ROOT" worktree add --detach "$AUTO_WT" "$AUTO_BASE" >/dev/null 2>&1
   AUTO_WT_RC=$?
   set -e
@@ -1151,7 +1203,7 @@ MERGE_SHA=$(python3 -c \
 DOWNSTREAM_OF_PR=""
 if [ -n "$MERGE_SHA" ]; then
   git -C "$PROJECT_ROOT" cat-file -e "${MERGE_SHA}^{commit}" 2>/dev/null \
-    || git -C "$PROJECT_ROOT" fetch -q "$REPO_URL" "$MERGE_SHA" 2>/dev/null || true
+    || git -C "$PROJECT_ROOT" fetch -q --no-write-fetch-head "$REPO_URL" "$MERGE_SHA" 2>/dev/null || true
   if git -C "$PROJECT_ROOT" merge-base --is-ancestor "$MERGE_SHA" "$BASE_SHA" 2>/dev/null; then
     DOWNSTREAM_OF_PR=1
   fi
@@ -1187,7 +1239,7 @@ rm -f "$WORK/.err"
 # PR's historical merge base -- the two differ by exactly the window in which this class of
 # breakage happens.
 git -C "$PROJECT_ROOT" cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null \
-  || git -C "$PROJECT_ROOT" fetch -q "$REPO_URL" "$BASE_SHA" 2>/dev/null || true
+  || git -C "$PROJECT_ROOT" fetch -q --no-write-fetch-head "$REPO_URL" "$BASE_SHA" 2>/dev/null || true
 # Day-old worktrees are finished reviews; drop them, or this accumulates 182M each. Scoped
 # to this box's scratch base (${TMPDIR:-/tmp}) so a user worktree merely named review-pr-*
 # elsewhere is never force-removed.

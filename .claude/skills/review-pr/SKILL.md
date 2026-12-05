@@ -50,28 +50,32 @@ changes (text, config or tests only); Standard otherwise. Deep reads every chang
 whole, not its hunks.
 
 **Round** is on the Scope line `fetch.sh` prints. `_scope.py` counts it from the REST
-reviews (`reviews.jsonl`): one more than the heads (`commit_id`) reviewed before by this
-bot or by a maintainer who is not the PR's author. The last round's open findings are in
-`prior.jsonl`, read from the hidden block its review carries.
-- Round 1, or a round whose last reviewed head is gone: review the whole diff, and name
+reviews (`reviews.jsonl`): one more than the heads (`commit_id`) this skill reviewed
+before, as the login it posts under, each review carrying its hidden block. A
+maintainer's review is not a round. The last round's open findings are in `prior.jsonl`,
+read from the newest such review's block.
+- Round 1, a round whose last reviewed head is gone, or one whose newest review lost its
+  block (the Scope line says so; review it at Deep): review the whole diff, and name
   each bug's class (K8) so the author fixes every instance in one round.
 - Later rounds: review `range_diff.txt` (`git range-diff` from the last reviewed head,
   rebase-safe) and re-check each finding in `prior.jsonl` at head. One still open is
   written with `"prior": "<its id>"`, which `_panel.py` checks against `prior.jsonl`;
   restated without it, the verifiers mark it `duplicate_of` that id and it is not
   posted. A finding in a file the delta does not touch is refused unless it is
-  Important old code marked `"missed": true` (K2, K3 and K8 sites, and the PR text,
-  are outside the diff by definition). From round 4 with an Important finding still
-  open, the card asks the author to reconsider the approach.
+  Important old code marked `"missed": true`, or a K2, K3 or K8 site whose `"via"`
+  names the delta file that makes it wrong (the PR text is always in scope). From
+  round 4 with an Important finding still open, the card asks the author to reconsider
+  the approach.
 
 ---
 
 ## Step 2 — Semantic Understanding (answer before rules)
 
-**Write the five answers into `$WORK/answers.txt`, one line each, `Q1:` … `Q5:`.**
-Step 8 will not let you write a card without them — an inline `_Answer:_` blank
-left nothing behind, so a review that skipped this step read as identical to
-one that did it.
+**Write the five answers into `$WORK/steps.json`'s `"answers"`, keys `"Q1"` … `"Q5"`,
+one line each.** `_panel.py union` will not take your findings without them — an
+inline `_Answer:_` blank left nothing behind, so a review that skipped this step read
+as identical to one that did it. (`steps.json` is one JSON object; Steps 4, 5, 6 and
+7.5 add their keys to it.)
 
 **Q1 — What specifically changed computationally?**
 Not "improves MLA" — which kernel path, what data flow, what formula?
@@ -133,19 +137,13 @@ what will appear on the card.
 
 ## Step 4 — Backbone File Risk Assessment
 
-**Write one line per backbone file this diff touches into `$WORK/core_files.txt`
-— Step 8 gates on it. Write a line for a backbone file only — never for a file this diff
-touches that Q1–Q4 below rules is not backbone.** Format: `<path> TIER1|TIER2|TIER3
-COVERED|GAP|N/A -- <reason>`; the `N/A` there answers "do findings for THIS tier apply",
-not "is this file backbone" — a non-backbone file does not get a line of its own in any
-form, `N/A` included. This step was prose only, so a review that skipped it was textually
-identical to one that performed it.
-- **This diff touches a backbone file** (Tier 1, 2, or Tier-3-by-Q4): write that file's
-  line(s) and stop — every other file the diff also touches (a test, a doc, a non-backbone
-  helper) gets no line, because it answered no to every one of Q1–Q4.
-- **No file in the diff is Tier 1/2/3-by-Q4** (e.g. the diff is only a new test file):
-  write exactly one `NONE -- <reason>` line naming what was touched instead — do not
-  describe each non-backbone file on its own line even to say it is not backbone.
+**Write one entry per backbone file this diff touches into `steps.json`'s
+`"core_files"`: `"<path>": {"tier": "TIER1"|"TIER2"|"TIER3", "status":
+"COVERED"|"GAP"|"N/A", "why": "<reason>"}`** — `union` requires one for every Tier 1/2
+file `rules.json` lists under `backbone`. Only backbone files (Tier 1, 2, or
+Tier-3-by-Q4) get an entry; the `N/A` answers "do findings for THIS tier apply", not "is
+this file backbone". With none in the diff, `"core_files"` is `{}`. This step was prose
+only, so a review that skipped it was textually identical to one that performed it.
 
 **What makes an ATOM file "backbone"?** Apply these questions to any file in the diff.
 
@@ -253,17 +251,14 @@ Six failure categories — work all six in order. Severity: 🔴 block / ⚠️ 
 
 ---
 
-**Adjudicate every rule in `$WORK/rules.txt`, one line each, into `$WORK/verdicts.txt`.**
-Format, one per rule id:
-
-```
-<RULE-ID> FIRE|CLEAR|N/A — <the reason: file:line or the condition; a FIRE citing no file backticks a symbol the card will name>
-```
+**Adjudicate every rule in `$WORK/rules.txt` into `steps.json`'s `"ledger"`, one entry
+per rule id:** `"<RULE-ID>": {"verdict": "FIRE"|"CLEAR"|"N/A", "why": "<file:line or the
+condition you looked at>"}`.
 
 `CLEAR` means you looked and it does not apply *to this diff*; it is a claim, and the
-reason is what makes it checkable. "ok", "n/a", "fine" are not reasons — Step 8's gate
-rejects them. Step 8 will not let you write a verdict card until every derived rule has
-a line with a reason.
+reason is what makes it checkable ("ok", "fine" are not reasons). `union` takes the
+ledger only with exactly the derived rules (`rules.json`'s `rules`), and a `FIRE` only
+with a finding of that `class`; a rule whose finding you refuted is `CLEAR`, saying so.
 
 **The rule bodies are not in this file.** `$WORK/rules_expanded.txt`, written by
 `triage.py expand`, holds the full text of exactly the rules this diff derives — read
@@ -303,9 +298,9 @@ that is already long enough that "read all of it" is a hope rather than a guaran
 6. **Magic constant without derivation.** A new tile size / threshold / epsilon / literal — is there a stated derivation or tuning basis, or does it merely look plausible?
    → `📝 constant [value] on [line] has no stated derivation — ask for the tuning/source basis`
 
-**Write one line per check into `$WORK/ai_diagnostic.txt`** — `1:` … `6:`, each naming
-what you looked at and what you found (`clean` alone is not an answer). Step 8 will not
-let you write a card without them.
+**Write one line per check into `steps.json`'s `"diagnostic"`, keys `"1"` … `"6"`**, each
+naming what you looked at and what you found (`clean` alone is not an answer). `union`
+will not take your findings without them.
 
 If 3+ table signs OR any structural check above fires: note "elevated AI code risk — recommend thorough review of dispatch logic and full test coverage." Regardless of the table count, when the diff changes code the structural checks are mandatory — a clean, well-written description is itself something AI produces easily.
 
@@ -331,17 +326,18 @@ Before writing the verdict, answer this one question in full:
 
 **"Is there any correctness risk, resource hazard, or behavioral edge case in this diff that none of Steps 1–7 above caught?"**
 
-If the answer is yes, add it to the findings. If the answer is no, proceed.
+If the answer is yes, add it to the findings. Write the answer, yes or no, as
+`steps.json`'s `"answers"` key `"Q7.5"`.
 
 ---
 
 ## Step 7.6 — Refutation
 
-**Try to kill each finding before reporting it.** One line per attempt in
-`$WORK/refutations.txt`: `RED|WARN|NOTE SURVIVED|KILLED -- what you opened and what it
-said`. A killed finding never reaches `findings.jsonl`. Attack the fix as well as the
-finding: an Action that would break a sibling path, add default-path cost or break
-`REVIEW.md` is wrong, and the finding does not ship until its Action holds.
+**Try to kill each finding before reporting it.** A killed finding never reaches
+`findings.jsonl`; a survivor carries the attempt in its `"refutation"` field: what you
+opened and what it said. Attack the fix as well as the finding: an Action that would
+break a sibling path, add default-path cost or break `REVIEW.md` is wrong, and the
+finding does not ship until its Action holds.
 
 ## Step 7.7 — Independent refutation
 
@@ -353,56 +349,59 @@ readers at once, each given only `prompts/refuter.md` as `VOTER=reader-<k> rende
 refuter <its seat>` renders it. Each writes `ballot.jsonl` in its seat, one `{"id",
 "vote": "SURVIVED"|"KILLED", "why"}` a finding, adding `"sev"` when it ranks the
 severity otherwise and `"duplicate_of": "<id>"` when the finding repeats another one
-or an open finding in `prior.jsonl`. A majority of the seats decides: posted at the
-severity most of them gave, killed, or folded into the finding it duplicates; short of
-a majority it is held back, never posted, so with no reader nothing is posted. Run as
-many readers as the run's verifiers (one by default). `rules.md` § Refutation has why.
+or an open finding in `prior.jsonl`. When every reader has exited, `_panel.py seal`
+records the seats launched and each ballot's digest. A majority of the sealed seats
+decides: posted at the severity most of them gave, killed, or folded into the posted
+finding it duplicates; short of a majority it is held back, never posted, so with no
+reader nothing is posted. Run as many readers as the run's verifiers (one by default).
+`rules.md` § Refutation has why.
 
 ---
 
 ## Step 8 — Verdict
 
-**You write `$WORK/card.json` and `$WORK/findings.jsonl`; scripts write the card.**
-`card.json` is `{"what": "<one sentence for a reviewer who has not read the diff>",
-"validation": "<the Validation line>"}`. `findings.jsonl` is one JSON object a finding
-(`_panel.py` lists the fields): `file` (the path, or `PR title` / `PR body`), `line`
-(null for PR text), `sev` (`red`, `warn`, `nit`, `pre-existing`), `class` (the
-`rules.txt` id), `problem` (what is wrong and its impact), `action`, and Step 1a's
-`prior` / `missed`. Every text field is one line. A red gate means a step did not
+**You write `$WORK/card.json`, `steps.json` and `findings.jsonl`; scripts write the
+card.** `card.json` is `{"what": "<one sentence for a reviewer who has not read the
+diff>", "validation": {"tier": "deterministic"|"advisory", "text": "<the line after the
+colon>"}}`. `findings.jsonl` is one JSON object a finding (`_panel.py` lists the
+fields): `file` (a path at the head, or at the base tip for a K3 caller; or `PR title` /
+`PR body`), `line` (a line of that file, or null; null for PR text), `sev` (`red`,
+`warn`, `nit`, `pre-existing`), `class` (a `rules.txt` id), `problem` (what is wrong and
+its impact), `action`, `refutation` (Step 7.6), and Step 1a's `prior` / `missed` / `via`.
+Every text field is one line of at most 2000 characters. A refusal means a step did not
 happen: go back to it rather than reporting.
 
 ```bash
 S=.claude/skills/review-pr
-python3 $S/_panel.py union "$WORK" "" "$WORK"  # ids, draft.md, and your work gates
-# Step 7.7: a seat per reader, the readers vote, then:
+python3 $S/_panel.py union "$WORK" "" "$WORK"   # ids, and steps.json checked
+D=$(python3 $S/_panel.py digest "$WORK/panel.json")
+# Step 7.7: a seat per reader, the readers vote and exit, then:
+python3 $S/_panel.py seal "$WORK" "$D" reader-1   # every seat you made
 python3 $S/_gates.py "$WORK"   # both green: $WORK/card.md is the review
 gh api repos/ROCm/ATOM/pulls/<N>/reviews -f event=COMMENT -F body=@"$WORK/card.md" \
   -f commit_id="$(jq -r .headRefOid "$WORK/pr_meta.json")"   # the head it read
 ```
 
-`union` runs your work gates on `draft.md` (your findings, rendered) and refuses you
-while one is red. `answers` names a Step 2 or Step 7.5 question left unanswered or
-answered with a formula; `diagnostic` does the same for Step 6's six structural checks.
-`corefiles` names every Tier 1/2 backbone file with no assessment line, and every reason
-that is formulaic or anchored in nothing this PR changes. `ledger` names each derived
-rule with no verdict, each verdict with no reason, and each `FIRE` citing no file this
-PR changes. `card` checks each finding is nailed down and nothing `FIRE` is missing.
-`refutations` requires that you tried to kill each finding. Then `_gates.py`: `panel`
-decides each finding from the ballots and writes `verdict.json` and `card.md`; `scope`
-writes the Scope line and passes only when GitHub's file list, git's diff from the merge
-base and the `pr.diff` you read agree on every file at the head.
+`union` checks each value's type and place: the file and line exist, the class is
+derived, `steps.json` answers every question and check, assesses every backbone file and
+rules on exactly the derived rules. It records each file the gate reads by digest; the
+gate refuses to run when one changed after `union`, or a ballot after `seal`. Then
+`_gates.py`: `panel` decides each finding from the sealed ballots and writes
+`verdict.json` and `card.md`; `scope` writes the Scope line and passes only when GitHub's
+file list, git's diff from the merge base and the `pr.diff` you read agree at the head.
 
 **Output rules (strictly enforced):**
 - Run Steps 1–7 internally. Do NOT narrate steps, do NOT show checklists, do NOT show which rules fired.
-- Write only `card.json` and `findings.jsonl`. `_panel.py` renders the card from them and
-  the vote; the `scope` gate adds the Scope line. Never type a Review, Coverage, Scope or
-  Panel line: the Review line's verdict and count are computed from what survived.
+- Write only `card.json`, `steps.json` and `findings.jsonl`. `_panel.py` renders the card
+  from them and the vote; the `scope` gate adds the Scope line. Never type a Review,
+  Coverage, Scope or Panel line: the Review line's verdict and count are computed from
+  what survived.
 - `what` is one sentence, written for a reviewer who hasn't read the diff.
 - `red`/`warn` (🔴/⚠️) are Important, `nit` (📝) a Nit (at most three are posted),
   `pre-existing` a defect already on main, which never decides the verdict. Formatting
   or naming taste is not a finding.
-- `validation` is mandatory, starting `Validation (deterministic):` or `Validation
-  (advisory):`. Never omit it: silence on it reads as clearance.
+- `validation` is mandatory: its `tier` (`deterministic` or `advisory`) and `text` render
+  as `Validation (<tier>): <text>`. Never omit it: silence on it reads as clearance.
 
 The card as `_panel.py` renders it (`verdict.json` holds the same, as data):
 ```
@@ -423,8 +422,8 @@ Panel: [finders, verifier seats, and how many findings were posted, killed, held
 **`(deterministic)` is a claim about where the evidence came from, not how careful you
 were — write it only when `$WORK/validation_report.json` exists.** Only `fetch.sh` writes
 that file, after its own identity gate confirms `repo.head`/`repo.base`/`patch_sha256`
-match this exact PR; the card gate checks for its presence the instant you write anything
-but `N/A`/`NOT RUN` there. **`validate-atom-pr` exists, but `REVIEW_AUTO_VALIDATE` is 0 by default, so that file is usually absent.**
+match this exact PR; `union` refuses the `deterministic` tier without it.
+**`validate-atom-pr` exists, but `REVIEW_AUTO_VALIDATE` is 0 by default, so that file is usually absent.**
 You run nothing: no build, no test, no benchmark. A run you READ — a CI job at this head,
 or the numbers the PR posts — is `Validation (advisory): <the run> — <where>`, never
 `(deterministic)`.

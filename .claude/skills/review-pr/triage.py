@@ -3845,7 +3845,7 @@ if __name__ == "__main__":
         print(f"  DERIVATION FAILED ({type(exc).__name__}: {exc}) -- falling back to all rules",
               file=sys.stderr)
         print(f"    [derivation-failed     ] {ALL_RULES}")
-        _atom_triage.write_facts(facts, coverage=None, depth=None)
+        _atom_triage.write_facts(facts, None, None, ALL_RULES.split())
         raise SystemExit(0)
     if not types:
         # GitHub refuses a diff over 20000 lines and returns a JSON error body instead.
@@ -3853,19 +3853,20 @@ if __name__ == "__main__":
         # case that needs narrowing. Say so, so the caller can re-run off the file list.
         if diff.lstrip().startswith("{") and "exceeded the maximum number of lines" in diff:
             print("    [diff-too-large        ] " + ALL_RULES)
-            _atom_triage.write_facts(facts, coverage=None, depth=None, too_large=True)
+            _atom_triage.write_facts(facts, None, None, ALL_RULES.split(), too_large=True)
             print("  NOTE: GitHub would not serve this diff. Re-run with a path list from\n"
                   "        `gh api repos/OWNER/REPO/pulls/N/files --paginate --jq .[].filename`\n"
                   "        or against a local checkout to get a narrowed rule set.",
                   file=sys.stderr)
             raise SystemExit(0)
         print("    [underivable           ] " + ALL_RULES)
-        _atom_triage.write_facts(facts, coverage=None, depth=None)
+        _atom_triage.write_facts(facts, None, None, ALL_RULES.split())
         raise SystemExit(0)
     rules = sorted({r for _, rs in types for r in rs.split()})
     print(f"  files={len(files)}  types={len(types)}  rules={len(rules)}/{len(ALL_RULES.split())}")
     depth = _atom_triage.depth(files, types, TEST_PATH.search)
     print(coverage_line(files))
     print(f"  depth: {depth}")
-    _atom_triage.write_facts(facts, coverage=coverage_text(files), depth=depth)
+    backbone = [p for p in files if _tier_hit(p, TIER)]
+    _atom_triage.write_facts(facts, coverage_text(files), depth, rules, backbone)
     for n, rs in types: print(f"    [{n:20s}] {rs}")

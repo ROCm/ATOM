@@ -20,11 +20,15 @@ before it:
   before it, else the oldest record (the text before the first edit). When the history
   is missing or longer than one page, the body is withheld, not guessed;
 - the state: open, not merged; labels, which carry no dates here, are dropped;
+- the linked issue (GitHub's `closingIssuesReferences`): dropped when it was opened
+  after the cutoff, else its title and body at the cutoff, found the same way;
 - the base tip: ATOM_REVIEW_BASE when the case pins one (a K3 case's `main:`), else
   the last first-parent commit of the PR's base at or before the cutoff
   (`git rev-list --first-parent --until`).
 
-Commits need no filter: git's history at the head is the head's.
+Commits need no filter, but the repository holding them does: fetch.sh gives the
+agents a repository (`$WORK/repo`) with only the objects the head, that base tip and
+the heads of the kept reviews reach.
 """
 
 import datetime
@@ -40,6 +44,9 @@ INLINE = "review_comments.json"
 ISSUE = "issue_comments.jsonl"
 RENAMES = "renames.jsonl"
 EDITS = "body_edits.json"
+ISSUE_RAW = "issue_raw.json"
+ISSUE_RENAMES = "issue_renames.jsonl"
+LINKED = "pr_issue.json"
 # userContentEdits is fetched as one page of this many.
 EDIT_PAGE = 100
 
@@ -64,16 +71,16 @@ def title_at(title, renames, limit):
     return later[0]["rename"]["from"] if later else title
 
 
-def body_at(edits, limit):
-    """(body, how) at `limit`; body None when the history cannot say."""
+def body_at(record, limit):
+    """(body, how) of a PR or issue (its GraphQL node) at `limit`; body None when the
+    history (`userContentEdits`) cannot say."""
     try:
-        pr = edits["data"]["repository"]["pullRequest"]
-        hist = pr["userContentEdits"]
+        hist = record["userContentEdits"]
         nodes, total = hist["nodes"], hist["totalCount"]
     except (KeyError, TypeError):
         return None, "withheld: the body's edit history was not fetched"
     if total == 0:
-        return pr["body"], "never edited"
+        return record["body"], "never edited"
     if total > EDIT_PAGE or len(nodes) != total:
         return None, f"withheld: {total} edits, more than one page"
     # Newest first, as the API lists them.
@@ -112,9 +119,10 @@ def rewrite(work, head, root, pinned=""):
     renames = read_jsonl(work / RENAMES)
     try:
         edits = json.loads((work / EDITS).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        edits = None
-    body, how = body_at(edits, limit)
+        node = edits["data"]["repository"]["pullRequest"]
+    except (OSError, ValueError, KeyError, TypeError):
+        node = None
+    body, how = body_at(node, limit)
     reviews = kept(meta.get("reviews") or [], "submittedAt", limit)
     edited = {r.get("id") for r in reviews if r.get("includesCreatedEdit")}
     comments = {
@@ -146,11 +154,26 @@ def rewrite(work, head, root, pinned=""):
     )
     inline = json.loads((work / INLINE).read_text(encoding="utf-8"))
     save(work / INLINE, kept(inline, "updated_at", limit))
+    issue = linked_at(work, limit)
     return (
         f"as of {cutoff}: {len(meta['reviews'])} review(s), "
         f"{len(meta['comments'])} comment(s), {len(rows)} REST review(s) kept; "
-        f"body {how}; base tip {base[:12]}"
+        f"body {how}; base tip {base[:12]}; linked issue {issue}"
     )
+
+
+def linked_at(work, limit):
+    """Write pr_issue.json as the linked issue was at `limit`, or drop it; say which."""
+    (work / LINKED).unlink(missing_ok=True)
+    node = json.loads((work / ISSUE_RAW).read_text(encoding="utf-8"))
+    if not isinstance(node, dict) or not node.get("number"):
+        return "none"
+    if (when(node.get("createdAt")) or limit + 1) > limit:
+        return f"#{node['number']} withheld: opened after the head"
+    title = title_at(node.get("title"), read_jsonl(work / ISSUE_RENAMES), limit)
+    body, how = body_at(node, limit)
+    save(work / LINKED, {"number": node["number"], "title": title, "body": body or ""})
+    return f"#{node['number']}, body {how}"
 
 
 def save(path, data):

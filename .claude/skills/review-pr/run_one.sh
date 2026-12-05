@@ -50,7 +50,7 @@ rm -f "$STATUS"   # fresh run: never inherit a previous run's verdict
 _on_exit() { local ec=$?; if [ "$ec" -ne 0 ] && [ ! -f "$STATUS" ]; then printf "flow\trun_one exited unexpectedly (code %s) with no classified failure -- see the job log\n" "$ec" > "$STATUS"; echo "run_one exited unexpectedly (code $ec) with no classified failure -- the last line above is where it stopped" >&2; fi; _drop_worktrees; return 0; }
 _on_signal() { [ -f "$STATUS" ] || { printf "flow\trun_one was killed by a signal (likely the job or agent timeout) -- see the job log\n" > "$STATUS"; echo "run_one was killed by a signal (likely the job or agent timeout)" >&2; }; _drop_worktrees; exit 143; }
 # Keeping WORK on failure is deliberate (see the success-path cleanup at the end) --
-# a human paged about a failure needs verdicts.txt and card.md to see what the run
+# a human paged about a failure needs steps.json and card.md to see what the run
 # actually produced. But the two git worktrees under it are ~99.5% of its size AND
 # leave registrations in $PROJ that nothing prunes on a failure path: on a long-lived
 # self-hosted runner shared with aiter's bot, that grows without bound. Drop the
@@ -126,7 +126,7 @@ fail() {  # <class> <exit-code> <message...>
 
 # Fail fast if check_prompts.py refuses. Drift is two of its checks; the rest guard the
 # wiring around the review -- the fail classes, the run budget, OWNERS, the runner label,
-# _publish.py's permission closure, the citation gating. Reporting
+# _publish.py's permission closure, where it anchors. Reporting
 # every one of them as "prompts drifted" -- with the output that named the real one sent
 # to /dev/null -- sends the owner to regenerate files that were never the problem. It
 # happened: aiter#8255's review aborted on 2026-11-19 with that message against a tree
@@ -277,6 +277,13 @@ if [ -d "$W/merge-target" ]; then
   fi
 fi
 say "WORK=$W"
+# Where the agents run. A replay (ATOM_REVIEW_HEAD) gets its own repository from fetch.sh,
+# $W/repo: only the objects of the replayed head, the base tip of that time and the heads
+# its kept reviews read, no remote, no FETCH_HEAD, this skill and REVIEW.md copied in. The agents run there
+# and are told it is the project root, so nothing in the checkout this runs from -- later
+# branches, today's main, the skill's eval cases -- is in their repository.
+AGENT_ROOT="$PROJ"
+if [ -d "$W/repo/.git" ]; then AGENT_ROOT="$W/repo"; fi
 
 # The GLM backend can be slow or time out on a shared box. Give each agent ATOM_AGENT_TIMEOUT
 # (default 2400s / 40min). A *timeout* is never retried -- a slow generation is slow on retry too;
@@ -299,7 +306,7 @@ run_agent() {  # <label> <prompt-file> <out-file> <cause-file> <cmd...>
       say "$label: not enough run budget left to start an attempt"; return 124
     fi
     n=$((n + 1)); rm -f "$out"
-    (cd "$PROJ" && timeout "${ATOM_AGENT_TIMEOUT}" "$@" "$(cat "$pf")"); rc=$?
+    (cd "$AGENT_ROOT" && timeout "${ATOM_AGENT_TIMEOUT}" "$@" "$(cat "$pf")"); rc=$?
     [ "$rc" -eq 0 ] && [ -s "$out" ] && return 0
     if [ "$rc" -eq 124 ]; then
       printf 'agent\n' > "$cause"
@@ -317,18 +324,22 @@ agent_fail() {  # <label> <rc> <exit-code-for-a-backend-fault>
     if [ "${AGENT_TIMEOUT_CAUSE:-}" = budget ]; then
       fail flow 6 "the $1 never started: ATOM_RUN_BUDGET=${ATOM_RUN_BUDGET}s for the whole run was already spent. Raising ATOM_AGENT_TIMEOUT makes this refusal fire sooner, not later -- raise the budget and the job's timeout-minutes together"
     fi
-    fail flow 6 "the $1 did not finish within ATOM_AGENT_TIMEOUT=${ATOM_AGENT_TIMEOUT}s; the backend answered normally -- raise it in the runner .env"
+    fail flow 6 "the $1 did not finish within ATOM_AGENT_TIMEOUT=${ATOM_AGENT_TIMEOUT}s, so the review is withheld (nothing unverified is posted); the backend answered normally -- raise it in the runner .env and re-comment to retry"
   fi
   fail glm "$3" "the GLM $1 failed -- the backend errored or returned nothing"
 }
 
 # 2) the panel (SKILL.md Step 7.7; Anthropic's "How the Claude Code team does code review":
 # finders in parallel, then verifiers voting). Each finder follows all of SKILL.md, with a
-# primary lens when there are several, in its own copy of WORK, and writes findings.jsonl;
-# `_panel.py union` drops a finder whose files or work gates fail and keeps the rest. Each
-# verifier gets its own seat (_panel.py seat: the union, the diff, the PR, the rules and the
-# two trees) and writes a ballot there. A finding is posted on a majority of the seats; a
-# verifier that does not finish abstains, so a finding short of that majority is held back.
+# primary lens when there are several, in its own copy of WORK, and writes card.json,
+# steps.json and findings.jsonl; `_panel.py union` drops a finder whose files fail its
+# checks and keeps the rest. Each verifier gets its own seat (_panel.py seat: the union, the
+# diff, the PR, the rules and the two trees) and writes a ballot there. A finding is posted
+# on a majority of the seats; a verifier that does not finish abstains, so a finding short
+# of that majority is held back. The agents can write anywhere under $W, so what the gate
+# trusts is held here: panel.json's digest from the moment union wrote it, and the names of
+# the seats launched; `seal` records them with each ballot's digest once every verifier has
+# exited, and the gate refuses any file that changed since.
 # ATOM_REVIEW_FINDERS and ATOM_REVIEW_VERIFIERS set the counts. Both default to 1 -- one
 # finder and the refuter, the path before the panel -- until evals/ scores the panel
 # against it (evals/README.md). The GLM server batches concurrent requests
@@ -375,7 +386,7 @@ say "finders ($NF)..."
 pids=(); dirs=()
 for k in $(seq 1 "$NF"); do
   d="$W/finder-$k"; seed "$d"; dirs+=("$d")
-  LENS="$(lens "$k")" bash "$SKILL/render.sh" worker "$d" > "$d/_pw.txt"
+  LENS="$(lens "$k")" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" worker "$d" > "$d/_pw.txt"
   run_agent "finder-$k" "$d/_pw.txt" "$d/card.json" "$d/.cause" "${WORKER_CMD[@]}" &
   pids+=("$!")
 done
@@ -393,18 +404,19 @@ done
 AGENT_TIMEOUT_CAUSE="$fcause"
 [ "${#done_dirs[@]}" -gt 0 ] || agent_fail worker "$frc" 2
 python3 "$SKILL/_panel.py" union "$W" "$PANEL_NOTE" "${done_dirs[@]}" \
-  || fail flow 8 "no finder left a well-formed card.json and findings.jsonl with green work gates -- see $W/panel.json and $W/finder-*/"
+  || fail flow 8 "union took no finder (the line above says why: a finder's card.json, steps.json or findings.jsonl, or the run's scope.json) -- see $W/panel.json and $W/finder-*/"
+PANEL_SHA=$(python3 "$SKILL/_panel.py" digest "$W/panel.json")
 
-VERIFIERS=()
+VERIFIERS=(); SEAT_NAMES=(); seats=()
 if [ -s "$W/union.jsonl" ]; then
   phase verifier
   say "verifiers ($NV)..."
-  pids=(); seats=()
+  pids=()
   for k in $(seq 1 "$NV"); do
-    a="$(seat_agent "$k")"; VERIFIERS+=("$a")
-    s=$(python3 "$SKILL/_panel.py" seat "$W" "v$k-$(basename "$a")") || fail flow 8 "could not make verifier seat $k"
-    seats+=("$s")
-    VOTER="v$k-$(basename "$a")" bash "$SKILL/render.sh" refuter "$s" > "$s/_pv.txt"
+    a="$(seat_agent "$k")"; VERIFIERS+=("$a"); name="v$k-$(basename "$a")"
+    s=$(python3 "$SKILL/_panel.py" seat "$W" "$name") || fail flow 8 "could not make verifier seat $k"
+    seats+=("$s"); SEAT_NAMES+=("$name")
+    VOTER="$name" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" refuter "$s" > "$s/_pv.txt"
     run_agent "verifier $k" "$s/_pv.txt" "$s/ballot.jsonl" "$s/.cause" "$a" -p --dangerously-skip-permissions &
     pids+=("$!")
   done
@@ -417,27 +429,21 @@ if [ -s "$W/union.jsonl" ]; then
     if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then faults=$((faults + 1)); vrc=$rc; fi
   done
   # No ballot at all: nothing can be posted. A fault among them is the backend's; only
-  # timeouts is the budget's. Some ballots: a timeout only holds findings back.
-  if ! ls "$W"/seats/*/ballot.jsonl >/dev/null 2>&1; then
+  # timeouts is the budget's. Some ballots: a timeout only holds findings back. Only the
+  # seats launched are looked at, never a listing of $W.
+  any=""
+  for s in "${seats[@]}"; do if [ -f "$s/ballot.jsonl" ]; then any=1; fi; done
+  if [ -z "$any" ]; then
     if [ "$faults" -gt 0 ]; then agent_fail verifier "$vrc" 3; fi
     AGENT_TIMEOUT_CAUSE="$vcause"; agent_fail verifier 124 3
   fi
 fi
+python3 "$SKILL/_panel.py" seal "$W" "$PANEL_SHA" ${SEAT_NAMES[@]+"${SEAT_NAMES[@]}"} \
+  || fail flow 8 "could not seal the panel's state"
 # <<< panel
 
-# 3) citation check. Measured on seven real ATOM reviews: the deterministic half (does
-# the cited file resolve in the diff, is the line within the file) never fired -- zero
-# findings in that batch cited a file or line that does not exist -- while the proximity
-# half caught a real defect, a finding citing envs.py:263 for a construct that lives at
-# :253. Proximity is a heuristic and it misfires: a finding legitimately quotes symbols
-# that live elsewhere (the remedy it proposes, a caller, a related flag), and two rounds
-# of tightening it traded one class of false alarm for another. It ran 1-for-2 on real
-# cards. So this is not a gate: it writes its verdict where the collector picks it up and
-# the job log shows it, and a human deciding whether to trust a card can see it. Making a
-# 50%-precision heuristic withhold reviews would cost more than the defect it catches.
-# The card is written by the panel gate, so it runs first.
-python3 "$SKILL/triage.py" panel "$W" >/dev/null || true
-python3 "$SKILL/check_citations.py" "$W" 2>&1 | tee "$W/citations.txt" || true
+# A finding's file and line are checked against the head and the base tip when union
+# takes it (_panel.py), so no citation is read back out of the card's text.
 
 # Who ran each seat, decided in the shell where no agent reports on itself. The card's
 # Panel line (written by _panel.py) carries the same, with each verifier's name.

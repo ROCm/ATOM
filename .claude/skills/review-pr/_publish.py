@@ -2,26 +2,17 @@
 
 The card goes up as a PR *review* (`event: "COMMENT"`, never APPROVE/REQUEST_CHANGES -- this
 bot is advisory and does not gate merges), with the findings that can be anchored attached to
-the lines they are about and the rest left in the review summary. A finding that cites a span
-(`path:1002-1012`) is anchored to the whole span, not to its first line: the reader otherwise
-sees a comment pinned to one line of a block the finding is about, which reads as a claim
-about that line. A citation the diff does not reach cannot be anchored at all, and instead
-earns a blob permalink pinned to the head SHA in the summary, so the reader sees the code
-without going to find it by hand. Measured on 14 real cards:
-a card's findings average 2081 characters in one top-level comment, a single finding averages
-662, and half of all findings cite a line that is inside the PR's diff. Those halves read far
-better next to the code than buried in a wall of prose.
+the lines they are about and the rest left in the review summary. Measured on 14 real cards:
+half of all findings cite a line that is inside the PR's diff, and those read far better
+next to the code than buried in a wall of prose.
 
-A finding is anchored only if BOTH hold:
-  - the cited line is in the diff (GitHub rejects anything else), and
-  - check_citations.py did not flag that citation (neither a hard failure nor a note).
-The second is the one that matters. A top-level card that cites a wrong line is a flaw the
-reader works around; an inline comment on the wrong line lands in the author's working view
-and is visibly wrong, and a reviewer who gets burned once stops reading the rest. Anchoring is
-a privilege a finding earns by having a citation that checks out -- when citations.txt is
-missing or the checker could not run, nothing is anchored and the whole card stays in the
-summary. card.md itself is never trimmed: it is the archived record; the split is a
-presentation decision made at publish time.
+A finding is anchored from verdict.json's `file` and `line`, which _panel.py checked
+against the head (or the base tip) when the finder wrote them, and only when that line is
+in the diff: GitHub rejects anything else. Nothing is read out of a finding's text, so a
+problem that mentions another `path:line` cannot move where it lands. A finding the diff
+does not reach earns a blob permalink pinned to the commit its line was checked at, so
+the reader sees the code without going to find it by hand. card.md itself is never
+trimmed: it is the archived record; the split is a presentation decision made here.
 
 What is posted is built from verdict.json, which _panel.py computed from the vote: the
 verdict, its severity, the summary lines and each posted finding's line. Nothing here reads
@@ -48,13 +39,12 @@ import pathlib
 import re
 import subprocess
 import sys
+import urllib.parse
 
 import _identity
 import _panel
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-import check_citations  # noqa: E402  -- the one authority on whether a citation resolves
 
 REPORTS = HERE / "reports"
 REPO = os.environ.get("GITHUB_REPOSITORY", "ROCm/ATOM")  # neither a secret nor machine-specific
@@ -154,23 +144,12 @@ def severity(v):
 
 # ---------------------------------------------------------------- anchoring
 
-FINDING = re.compile(r"^(🔴|⚠️|📝)\s")
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
-# A citation that names a span: `path:1002-1012`. Deliberately tight -- an ASCII hyphen with
-# no whitespace around it. The loose form (spaces allowed, or an en/em dash) misreads ordinary
-# prose: a real card writes "flash_kda.py:381 — 6 published tuning candidates", which a loose
-# pattern reads as the span 381..6 and would hand to GitHub as a backwards range, failing the
-# whole review including the summary. Counted over 221 real findings on this bot's own cards,
-# the tight form matched 25 spans with no false positive; the loose form added exactly that
-# one sentence and nothing true.
-CITE_SPAN = re.compile(r"\b([\w./-]+\.[A-Za-z]{1,6}):(\d+)-(\d+)\b")
-# Past this width a span is not a "section" any more -- it is a comment painted over most of
-# a hunk, which says less about where the problem is than the first line alone does.
-MAX_SPAN = 100
-
-# How much of a finding the summary index shows. Long enough to recognise the finding,
-# short enough that the index stays one line per entry -- which is the whole point of it.
+# How much of a finding's problem the summary index shows. Long enough to recognise the
+# finding, short enough that the index stays one line per entry.
 CLAUSE = 110
+# GitHub refuses a review body over 65536 characters, and with it the whole review.
+BODY_CAP = 60000
 
 
 def pr_diff(pr):
@@ -182,10 +161,11 @@ def pr_diff(pr):
 
 
 def commentable(diff_text):
-    """-> {path: {new_line, ...}} -- the RIGHT-side lines a review comment may attach to.
+    """-> {path: {new_line, ...}} -- the RIGHT-side lines a review comment may attach to,
+    from git's hunk headers: GitHub rejects a comment on any other line.
 
-    GitHub rejects a comment on a line outside the diff, so a finding about context code the
-    PR does not touch simply cannot be anchored. That is correct, not a failure.
+    A finding about context code the PR does not touch simply cannot be anchored. That
+    is correct, not a failure.
     """
     out, path, new = {}, None, 0
     # The final newline terminates the last line; it does not introduce an empty one. Keeping
@@ -215,307 +195,110 @@ def commentable(diff_text):
     return out
 
 
-def flagged_citations(pr):
-    """-> set of 'path:line' that check_citations.py would not vouch for, or None if unknown.
-
-    Reuses the checker's own verdicts (run_one writes them to citations.txt) rather than
-    re-deciding here. **Only the hard failures disqualify** -- a citation whose file is
-    absent or whose line is past the end of it resolves to nothing, and anchoring there
-    would either fail at the API or point at empty space. The proximity notes do not: they
-    say a symbol the finding quoted is not within five lines of the one it cites, which is
-    a quality hint, not evidence the line is wrong, and the checker's own docstring puts
-    that half at roughly 50% precision.
-
-    Counting both halves was measured doing real damage. On aiter#7303 the reviewer
-    produced five findings, every one of them cited, and published with zero inline
-    comments: four proximity notes vetoed four anchors, and the fifth was lost to the
-    merge-target bug fixed alongside this. A 50%-precision heuristic silently switching
-    off the feature it was meant to protect is a worse failure than the wrong anchor it
-    was guarding against -- the wrong anchor is visible and correctable, the absent one
-    looks exactly like a review that had nothing to say.
-
-    None means the checker never ran on this card -- and a citation nobody checked is not
-    a citation that checks out, so the caller still anchors nothing in that case.
-    """
-    f = REPORTS / f"PR-{pr}" / "citations.txt"
-    if not f.is_file():
-        return None
-    text = f.read_text(encoding="utf-8", errors="replace")
-    if "CITATIONS: no card.md" in text or "CITATIONS: no tree" in text:
-        return None
-    if not text.strip():
-        return None
-    # A traceback is not a verdict. The checker runs under `|| true` with its output
-    # tee'd here, so a crash leaves a Python traceback and nothing else -- which read
-    # as "no citation was flagged" and let every finding anchor with no checking at
-    # all. This module's own contract above is the opposite: if the checker could not
-    # run, nothing is anchored. No verdict line IS that case, however the file got
-    # that way. Measured on this bot's own PR, where citations.txt was such a crash.
-    if not any(ln.startswith("CITATIONS") for ln in text.split("\n")):
-        return None
-    out = set()
-    # Hard failures only. They are printed under the `CITATIONS BAD:` header, one per
-    # indented line; `CITATIONS NOTE:` lines are advisory and are left to the human
-    # reading the card.
-    in_bad = False
-    for ln in text.split("\n"):
-        if ln.startswith("CITATIONS BAD:"):
-            in_bad = True
-            continue
-        if ln.startswith("CITATIONS"):
-            in_bad = False
-            continue
-        if not (in_bad and ln.startswith("  ")):
-            continue
-        m = check_citations.CITATION.search(ln)
-        if m:
-            out.add(f"{m.group(1)}:{m.group(2)}")
-    return out
-
-
-def citations(finding):
-    """-> [(path, start, end)] in the order the finding writes them; end == start for a
-    plain `path:line`.
-
-    Spans are matched first and blanked out of the text before the single-line pattern runs
-    over what is left. Otherwise `path:1002-1012` is read twice -- once as the span and once
-    as the plain citation `path:1002` -- and the finding would carry both the block it is
-    about and a second claim about the block's first line.
-    """
-    out, rest = [], finding
-    for m in CITE_SPAN.finditer(finding):
-        a, b = int(m.group(2)), int(m.group(3))
-        # A span that runs backwards is not a span; it is prose that put a number after a
-        # hyphen. Keep its opening line as a plain citation rather than discard the finding's
-        # only pointer -- and never let it reach GitHub as a range.
-        out.append((m.start(), m.group(1), a, b if b > a else a))
-        rest = rest[: m.start()] + " " * (m.end() - m.start()) + rest[m.end() :]
-    for m in check_citations.CITATION.finditer(rest):
-        n = int(m.group(2))
-        out.append((m.start(), m.group(1), n, n))
-    return [(path, a, b) for _, path, a, b in sorted(out)]
-
-
-def resolve_path(path, cmap):
-    """-> the changed file a citation names, or None.
-
-    Cards cite a bare basename constantly. One that matches exactly one changed file is that
-    file; one that matches several is not resolvable, and picking between them is precisely
-    how a comment -- or a link -- lands on code the finding is not about.
-    """
-    if path in cmap:
-        return path
-    base = path.rsplit("/", 1)[-1]
-    same = [k for k in cmap if k.rsplit("/", 1)[-1] == base]
-    return same[0] if len(same) == 1 else None
-
-
-def _unflagged_cites(finding, flagged):
-    """-> the finding's citations, or None if it may not point at anything.
-
-    A finding carrying ANY citation the checker flagged is not anchored and not linked at
-    all, even if some other citation in the same sentence would resolve: the flag says this
-    finding's pointing is unreliable, and inline -- or behind a link the reader follows --
-    is exactly where unreliable pointing costs the most.
-    """
-    if flagged is None:
-        return None
-    cites = citations(finding)
-    if any(f"{p}:{a}" in flagged for p, a, _ in cites):
-        return None
-    return cites
-
-
-def anchor_for(finding, cmap, flagged):
-    """-> (path, start, end) the finding may be attached to, or None. end == start is a
-    single-line anchor; end > start is a span.
-    """
-    cites = _unflagged_cites(finding, flagged)
-    if cites is None:
-        return None
-    for path, a, b in cites:
-        hit = resolve_path(path, cmap)
-        if not hit:
-            continue
-        lines = cmap[hit]
-        if b > a:
-            # Every line of the span must be commentable, not just the two ends. GitHub takes
-            # a span only within one hunk, and `commentable` holds one contiguous run per
-            # hunk -- so "every line present" is exactly "inside one hunk". Checking the ends
-            # alone would accept a span that jumps the gap between two hunks, and that single
-            # malformed entry fails the entire review, summary and all other comments with it.
-            if b - a + 1 <= MAX_SPAN and all(n in lines for n in range(a, b + 1)):
-                return hit, a, b
-            # Only part of the span is inside the diff. Anchor the end that is, rather than
-            # drop a real finding because its citation is wider than what the PR touched.
-            if a in lines:
-                return hit, a, a
-            if b in lines:
-                return hit, b, b
-            continue
-        if a in lines:
-            return hit, a, a
+def anchor_for(finding, cmap):
+    """-> (path, line) the finding is attached to, or None: verdict.json's own `file`
+    and `line`, when that line is in the diff. Nothing is read out of the finding's text,
+    so a problem that mentions another `path:line` cannot move the comment."""
+    path, line = finding.get("file"), finding.get("line")
+    if type(line) is int and line in cmap.get(path, ()):
+        return path, line
     return None
 
 
-def cite_text(path, a, b):
-    """`path:12` or `path:12-18` -- how a human writes the anchor this bot computed."""
-    return f"{path}:{a}" if b == a else f"{path}:{a}-{b}"
+def permalink(finding):
+    """A blob URL pinned to the commit `_panel.py` found the line in (`at`), or None.
+    Pinned, not a branch: a branch link drifts off the code it was written about."""
+    at, line = finding.get("at"), finding.get("line")
+    if not at or type(line) is not int:
+        return None
+    return f"https://github.com/{REPO}/blob/{at}/{urllib.parse.quote(finding['file'])}#L{line}"
 
 
-def comment_for(path, a, b, body):
-    """-> one entry of the review's comments[].
-
-    GitHub spells a span as start_line..line with a side for each end. start_line must be
-    strictly below line, which is why a backwards or degenerate span never gets here: it was
-    already collapsed to a single line in citations().
-    """
-    c = {"path": path, "line": b, "side": "RIGHT", "body": body}
-    if b > a:
-        c["start_line"] = a
-        c["start_side"] = "RIGHT"
-    return c
-
-
-def anchor_label(c):
-    """`path:12-18` for a comments[] entry, span or not -- used when folding anchors back
-    into the summary, where the reader has only the text to go on."""
-    return cite_text(c["path"], c.get("start_line", c["line"]), c["line"])
-
-
-def permalink(path, a, b, sha):
-    """A blob URL pinned to the head SHA. Pinned, not a branch: the branch moves, and a link
-    that drifts off the code it was written about is the same defect as a wrong anchor,
-    arriving later."""
-    frag = f"#L{a}" if b == a else f"#L{a}-L{b}"
-    return f"https://github.com/{REPO}/blob/{sha}/{path}{frag}"
-
-
-def permalinks_for(finding, cmap, flagged, sha):
-    """-> the blob permalinks a finding that could NOT be anchored has earned.
-
-    GitHub will not take a comment on a line outside the diff, correctly, so such a finding
-    stays in the summary as bare text the reader has to go and look up. A permalink is what
-    can be offered instead -- GitHub expands one into the code it names.
-
-    Two gates, and both exist so this never links to the wrong code. The checker's verdict
-    applies exactly as it does to anchoring: a flagged finding gets no link. And the path has
-    to resolve to a file this PR actually touched -- a blob URL built from an unresolved
-    basename is a guess, and a guess that 404s is the better of its two outcomes.
-    """
-    cites = _unflagged_cites(finding, flagged)
-    if cites is None or not sha:
-        return []
-    out = []
-    for path, a, b in cites:
-        hit = resolve_path(path, cmap)
-        if not hit:
-            continue
-        u = permalink(hit, a, b, sha)
-        if u not in out:
-            out.append(u)
-    return out
-
-
-def first_clause(finding, cite=""):
-    """The finding's opening clause, for the summary index."""
-    s = FINDING.sub("", finding).strip()
-    # Drop a leading [verified] / [verified mechanism, inferred reachability] tag, and the
-    # citation the index line already carries -- both cost width and say nothing new there.
-    s = re.sub(r"^\[[^\]]{0,60}\]\s*", "", s)
-    if cite:
-        # `(?:-\d+)?` is not decoration. When a finding cites `path:563-569` but only 563 is
-        # inside the diff, the anchor -- and so `cite` -- is `path:563`, and stripping only
-        # that leaves the index line opening with a bare "-569". Found on a real card the
-        # first time this ran over one.
-        s = re.sub(r"^`?" + re.escape(cite) + r"(?:-\d+)?`?[,:]?\s*", "", s)
-    for sep in (" — ", " -- ", "; "):
-        if sep in s[:CLAUSE + 40]:
-            s = s.split(sep, 1)[0]
-            break
+def clause(finding):
+    """The finding's problem, cut to CLAUSE characters at a word, escaped."""
+    s = finding["problem"]
     if len(s) > CLAUSE:
         s = s[:CLAUSE].rsplit(" ", 1)[0] + "…"
-    return s.strip()
+    return _panel.esc(s)
 
 
-# The inline index exactly as build_review writes it, so the degraded retry can remove it.
-# If build_review's wording changes and this stops matching, the test below fails rather
-# than the index silently surviving into a review that has no anchors.
-INDEX_BLOCK = re.compile(
-    r"\n*\*\*\d+ finding\(s\) posted inline, on the lines they are about:\*\*\n(?:.*\n?)*?(?=\n\n|\Z)"
-)
-
-
-def build_review(pr, v, diff_text, flagged, sha):
+def build_review(pr, v, diff_text, sha, anchored=True):
     """-> the exact body of POST /pulls/{pr}/reviews, from the verdict `v`.
 
     event is always COMMENT. This bot is advisory: APPROVE or REQUEST_CHANGES would make it a
-    merge gate and would change what the workflow's permissions mean.
+    merge gate and would change what the workflow's permissions mean. With `anchored`
+    False (GitHub refused the anchored review) every finding goes in the summary.
     """
-    cmap = commentable(diff_text)
+    cmap = commentable(diff_text) if anchored else {}
     comments, index, loose = [], [], []
-    for ln in (f["text"] for f in v["findings"]):
-        a = anchor_for(ln, cmap, flagged)
+    for f in v["findings"]:
+        a = anchor_for(f, cmap)
         if a:
-            comments.append(comment_for(a[0], a[1], a[2], ln.strip()))
-            cite = cite_text(*a)
-            index.append(f"- `{cite}` — {first_clause(ln, cite)}")
+            comments.append({"path": a[0], "line": a[1], "side": "RIGHT", "body": f["text"]})
+            index.append(f"- `{_panel.esc(a[0])}:{a[1]}` — {clause(f)}")
         else:
-            links = permalinks_for(ln, cmap, flagged, sha)
-            # Each URL alone on its own line. GitHub expands a bare blob permalink into the
-            # code it points at only when nothing shares the line with it; inside the
-            # sentence it collapses to a shortened link, which tells the reader less than the
-            # `path:line` already sitting there. The finding's own text is left exactly as
-            # the card wrote it -- the link is in addition, never instead.
-            loose.append("\n\n".join([ln.strip()] + links))
-
-
+            # The URL alone on its own line: GitHub expands a bare blob permalink into the
+            # code it points at only when nothing shares the line with it.
+            loose.append("\n\n".join(x for x in (f["text"], permalink(f)) if x))
     # The verdict with its count first (REVIEW.md), then the one bold sentence saying what
-    # the PR does -- SKILL.md writes it for "a reviewer who has not opened the diff", and
-    # the posted review is exactly where that reader is. Coverage says whether the findings
-    # are all of them; Scope names the head the review read and its diff stat; Panel says
-    # who voted. All of it is verdict.json's, the same data card.md was rendered from.
-    parts = [v["review"], f"**{v['what']}**"]
+    # the PR does. Coverage says whether the findings are all of them; Scope names the
+    # head the review read and its diff stat; Panel says who voted. All of it is
+    # verdict.json's, the same data card.md was rendered from.
+    head = [v["review"], f"**{v['what']}**"]
     lines = [v.get("coverage"), v.get("scope"), v["validation"], *v.get("notes", [])]
-    parts += [l for l in lines if l]
-    if loose:
-        parts.append("\n\n".join(loose))
+    head += [x for x in lines if x]
+    if not anchored and v["findings"]:
+        head.append(
+            "_GitHub refused this review with its findings attached to their lines, "
+            "so every finding is below instead._"
+        )
+    tail = []
     if index:
-        # Not decoration. Without it a reader of the summary alone cannot tell whether three
-        # findings exist elsewhere or none do -- and an invisible finding reads exactly like a
-        # finding that was never made.
-        parts.append(
+        # Without it a reader of the summary alone cannot tell whether findings exist
+        # elsewhere or none do.
+        tail.append(
             f"**{len(index)} finding(s) posted inline, on the lines they are about:**\n"
             + "\n".join(index)
         )
-    elif loose:
-        # With findings but no anchors, say so: otherwise the review carries no inline
-        # comments and nothing telling the reader any were expected.
-        parts.append(
+    elif loose and anchored:
+        tail.append(
             f"**0 of {len(loose)} finding(s) could be anchored to a line in this diff** "
-            "— each is stated in full above. A finding anchors when it cites a "
-            "`path:line` inside this diff's hunks."
+            "— each is stated in full above. A finding anchors when its line is inside "
+            "this diff's hunks."
         )
-    parts.append(f"<!-- {BOT} review pr={pr} head={sha} -->")
+    tail.append(f"<!-- {BOT} review pr={pr} head={sha} -->")
     if v.get("carry"):
         # The open findings, for the next round to read with json.loads (_scope.py).
-        parts.append(_panel.carry_line(v["carry"]))
+        tail.append(_panel.carry_line(v["carry"]))
     return {
         "event": "COMMENT",
         "commit_id": sha,
-        "body": "\n\n".join(parts),
+        "body": capped(pr, head, loose, tail),
         "comments": comments,
     }
 
 
-def review_payload(pr):
-    return build_review(
-        pr,
-        verdict(pr),
-        pr_diff(pr),
-        flagged_citations(pr),
-        head_sha(pr),
-    )
+def capped(pr, head, loose, tail):
+    """The summary under BODY_CAP: findings that do not fit are cut from the end, and a
+    line says how many and where they are, so a long review is not refused whole."""
+    cut = 0
+    while True:
+        shown = loose[: len(loose) - cut]
+        note = (
+            [f"**{cut} more finding(s) are not shown:** this review would pass GitHub's "
+             f"65536-character limit; the card this run archived on the runner "
+             f"(reports/PR-{pr}/card.md) has every one."]
+            if cut
+            else []
+        )
+        body = "\n\n".join(head + (["\n\n".join(shown)] if shown else []) + note + tail)
+        if len(body) <= BODY_CAP or not shown:
+            return body
+        cut += 1
+
+
+def review_payload(pr, anchored=True):
+    return build_review(pr, verdict(pr), pr_diff(pr), head_sha(pr), anchored)
 
 
 def already_posted(pr, sha):
@@ -586,48 +369,24 @@ def do_post(pr):
     ok, why = post_identity_ok()
     if not ok:
         return False, why
-    payload = review_payload(pr)
-    assert payload["event"] == "COMMENT", "this bot never approves or requests changes"
     # A review is all-or-nothing: GitHub rejects the whole call -- summary included -- if
-    # any one comments[] entry names a line it will not accept. A span anchor is a second
-    # way to produce exactly that: start_line..line must sit inside one hunk, and a range
-    # built across a gap is refused like any bad line. The anchor set is computed
-    # from the diff's own hunks, but an off-by-one there would lose the entire review,
-    # which is strictly worse than the plain comment this replaced. So: try anchored, and
-    # if that is refused, send the same review with the anchors dropped. Same endpoint and
-    # the same single call site either way, so the drift check in check_prompts still holds.
-    for attempt in ("anchored", "summary-only"):
-        if attempt == "summary-only":
-            # Fold the anchors back into the body before dropping them. A review that
-            # silently sheds half its findings reads exactly like a review that only had
-            # the other half -- the failure this project keeps finding in its own parts.
-            payload = dict(payload)
-            # Drop the inline index first. It says "N finding(s) posted inline, on the lines
-            # they are about" -- true of the attempt GitHub just refused, false of the one
-            # being sent, where comments[] is empty. Left in, the degraded review claims N
-            # findings sit on lines that carry nothing and then prints the same N again
-            # below: the reader is told to look somewhere there is nothing, which is the
-            # inverse of the silence this fallback exists to prevent.
-            payload["body"] = INDEX_BLOCK.sub("", payload["body"]).rstrip()
-            payload["body"] = (
-                payload["body"]
-                + "\n\n_The findings below could not be attached to their lines — GitHub "
-                "refused the anchored review, so they are inlined here instead._\n\n"
-                + "\n\n".join(
-                    f"`{anchor_label(c)}` — {c['body']}" for c in payload["comments"]
-                )
-            )
-            payload["comments"] = []
+    # any one comments[] entry names a line it will not accept. The anchors come from the
+    # diff's own hunks, but an off-by-one there would lose the entire review, so: try
+    # anchored, and if that is refused, send the same review with every finding in the
+    # summary. Same endpoint and the same single call site either way.
+    for anchored in (True, False):
+        payload = review_payload(pr, anchored)
+        assert payload["event"] == "COMMENT", "this bot never approves or requests changes"
         r = _api(f"pulls/{pr}/reviews", method="POST", body=payload)
         if isinstance(r, dict) and r.get("html_url"):
             n = len(payload["comments"])
-            how = "" if attempt == "anchored" else "  [ANCHORS REFUSED -- folded into summary]"
+            how = "" if anchored else "  [ANCHORS REFUSED -- folded into summary]"
             return True, (
                 f'{r["html_url"]}  ({n} inline, '
                 f'{len(payload["body"])} chars in summary){how}'
             )
         if not payload["comments"]:
-            break  # the summary-only attempt failed too; nothing left to degrade to
+            break  # nothing was anchored; the summary itself was refused
     return False, str(r)[:200]
 
 

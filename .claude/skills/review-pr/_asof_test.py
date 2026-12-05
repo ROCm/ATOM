@@ -113,6 +113,27 @@ def pr(tmp_path):
     pull = {"body": "body now, after review", "userContentEdits": edits}
     graph = {"data": {"repository": {"pullRequest": pull}}}
     (work / _asof.EDITS).write_text(json.dumps(graph), encoding="utf-8")
+    issue = {
+        "number": 5,
+        "title": "crash on x (now)",
+        "body": "fixed by #7 -- see the patch",
+        "createdAt": iso(T0),
+        "userContentEdits": {
+            "totalCount": 2,
+            "nodes": [
+                {"createdAt": after, "diff": "fixed by #7 -- see the patch"},
+                {"createdAt": iso(T0), "diff": "crash report"},
+            ],
+        },
+    }
+    (work / _asof.ISSUE_RAW).write_text(json.dumps(issue), encoding="utf-8")
+    renamed = {
+        "created_at": after,
+        "rename": {"from": "crash on x", "to": "crash on x (now)"},
+    }
+    (work / _asof.ISSUE_RENAMES).write_text(
+        json.dumps(renamed) + "\n", encoding="utf-8"
+    )
     return root, work, head, on_time, later
 
 
@@ -132,6 +153,41 @@ def test_nothing_dated_after_the_head_survives(pr):
     assert [json.loads(r)["user"] for r in rows] == ["bot"]
     inline = json.loads((work / _asof.INLINE).read_text())
     assert len(inline) == 1, "a later-edited comment and an undated one are dropped"
+    linked = json.loads((work / _asof.LINKED).read_text())
+    assert linked == {
+        "number": 5,
+        "title": "crash on x",
+        "body": "crash report",
+    }, "the issue's title before its rename, and its body before its one edit"
+
+
+def test_an_issue_opened_after_the_head_is_dropped(pr):
+    root, work, head, _, _ = pr
+    raw = json.loads((work / _asof.ISSUE_RAW).read_text())
+    raw["createdAt"] = iso(HEAD_AT + 60)
+    (work / _asof.ISSUE_RAW).write_text(json.dumps(raw), encoding="utf-8")
+    line = _asof.rewrite(work, head, root)
+    assert not (work / _asof.LINKED).exists() and "opened after the head" in line
+    (work / _asof.ISSUE_RAW).write_text("{}", encoding="utf-8")
+    assert "linked issue none" in _asof.rewrite(work, head, root)
+
+
+def test_a_record_dated_exactly_at_the_head_is_kept():
+    rows = [{"t": iso(HEAD_AT)}, {"t": iso(HEAD_AT + 1)}]
+    assert _asof.kept(rows, "t", HEAD_AT) == rows[:1]
+
+
+def test_the_base_tip_follows_the_first_parent(pr, tmp_path):
+    """A side branch merged into main after the head, with a commit dated before it,
+    was not main's tip at the head."""
+    root, work, head, on_time, _ = pr
+    run(root, "checkout", "-q", "-b", "side", on_time)
+    commit(root, "side.py", HEAD_AT - 60)
+    run(root, "checkout", "-q", "main")
+    run(root, "merge", "-q", "--no-ff", "-m", "merge", "side", at=HEAD_AT + 2 * DAY)
+    meta = json.loads((work / "pr_meta.json").read_text())
+    meta["baseRefOid"] = run(root, "rev-parse", "HEAD")
+    assert _asof.base_at(root, dict(meta, headRefOid=head), HEAD_AT, "") == on_time
 
 
 def test_a_pinned_base_wins(pr):
@@ -152,18 +208,18 @@ def test_no_edit_history_withholds_the_body(pr):
 def test_the_body_before_any_edit_at_the_cutoff_is_the_first_text():
     edits = {"totalCount": 2, "nodes": [{"createdAt": iso(T0 + 9), "diff": "b"}]}
     edits["nodes"].append({"createdAt": iso(T0 + 9), "diff": "a"})
-    pull = {
-        "data": {
-            "repository": {"pullRequest": {"body": "b", "userContentEdits": edits}}
-        }
-    }
+    pull = {"body": "b", "userContentEdits": edits}
     assert _asof.body_at(pull, T0) == ("a", "as first written")
     never = {"body": "same", "userContentEdits": {"totalCount": 0, "nodes": []}}
-    assert (
-        _asof.body_at({"data": {"repository": {"pullRequest": never}}}, T0)[0] == "same"
-    )
+    assert _asof.body_at(never, T0)[0] == "same"
+    once = {"body": "now", "userContentEdits": {"totalCount": 1, "nodes": []}}
+    once["userContentEdits"]["nodes"] = [{"createdAt": iso(T0 + 9), "diff": "first"}]
+    assert _asof.body_at(once, T0) == (
+        "first",
+        "as first written",
+    ), "one edit is an edit"
     many = {"body": "x", "userContentEdits": {"totalCount": 101, "nodes": []}}
-    assert _asof.body_at({"data": {"repository": {"pullRequest": many}}}, T0)[0] is None
+    assert _asof.body_at(many, T0)[0] is None
 
 
 def test_the_title_at_the_cutoff_is_the_old_title_of_the_next_rename():

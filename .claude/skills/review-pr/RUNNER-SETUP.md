@@ -497,13 +497,17 @@ not to the standard the gate checks. The rejection names the specific thing miss
 - **First red**: re-run the review. Most reds are the model not following the output
   format that particular time, not a defect in the pipeline.
 - **The same gate red three times running**: that is not bad luck. Either the gate or
-  `SKILL.md`'s instruction to the worker is wrong -- the check lives in `triage.py`, the
-  instruction in `SKILL.md`, and one of the two needs fixing. Fix that, not the symptom.
+  `SKILL.md`'s instruction to the worker is wrong -- the check lives in `_panel.py` or
+  `_scope.py`, the instruction in `SKILL.md`, and one of the two needs fixing. Fix that, not the symptom.
 - **Never relax a gate to make it pass.** A gate exists to catch one specific way the
   model can cheat the review; loosening it to clear a red defeats the only thing it is for.
-- **`panel` red** means there were findings and no verifier ballot at all. run_one reports
-  that itself (every verifier faulting is the backend's; every one timing out is the
-  budget's), so this gate is red only in a hand-run flow where no reader voted.
+- **`panel` red** means there were findings and no verifier ballot at all -- run_one
+  reports that itself (every verifier faulting is the backend's; every one timing out is
+  the budget's), so that is red only in a hand-run flow where no reader voted -- or
+  `PANEL NOT RUN: <file> changed after union` / `<seat>'s ballot changed after its
+  verifier exited`: an agent wrote a file the gate reads after its writer finished. The
+  review is withheld and nothing is decided. Re-run it; if it repeats, the agent's
+  transcript says what it wrote.
 - **`scope` red** is the one gate a re-run of the review does not clear: the card's `Scope:`
   line says why. `unverified` names a fact the box could not fetch (GitHub's file list, a
   commit git does not have); `partial` names the file where GitHub, git and `pr.diff`
@@ -513,8 +517,7 @@ not to the standard the gate checks. The rejection names the specific thing miss
 
 It is not evidence the gates did their work -- it may be evidence they were never asked
 to. With zero findings the verifiers never run and the panel writes the `NONE AVAILABLE`
-line itself; a `refutations.txt` holding only a comment clears the
-refutations gate just the same. An empty card is therefore the cheapest path through the
+line itself; a `steps.json` whose ledger is all `CLEAR` passes `union` just the same. An empty card is therefore the cheapest path through the
 whole pipeline for a worker that did not look, and every gate can read green without a
 model ever having been asked to defend a finding.
 

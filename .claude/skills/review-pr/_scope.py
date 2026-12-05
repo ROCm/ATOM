@@ -16,16 +16,18 @@ At a head given explicitly (ATOM_REVIEW_HEAD, an eval case's historical head)
 GitHub's list is for the PR's current head, so only git and pr.diff are compared,
 and the line says so.
 
-The round comes from the REST reviews fetch.sh saved (reviews.jsonl): a review
-counts when its author is this bot under any login it has used (_identity), or a
-MEMBER, OWNER or COLLABORATOR other than the PR's author; its head is the
-`commit_id` GitHub recorded. The round is one more than the distinct heads such
-reviews read before this one. From round 2 the reviewer reads `git range-diff
-<old merge base>..<old head> <merge base>..<head>` (range_diff.txt), which holds
-across a rebase, and a finding outside the files that delta touches must be marked
-`missed` (_panel.py); when the old head is no longer fetchable the round is a full
-one, and the line says why. The open findings of the last round are the hidden
-block (_panel.carried) of the newest such review; they go to prior.jsonl.
+The round comes from the REST reviews fetch.sh saved (reviews.jsonl). Only the reviews
+this skill posted count: by the login _publish.py posts under (_identity.login(), from
+ATOM_BOT_LOGIN), on a head other than this one (GitHub's `commit_id`), carrying a valid
+hidden block (_panel.carried) for this PR at that head. A maintainer's review is not a
+round. The round is one more than the distinct heads such reviews read. From round 2
+the reviewer reads `git range-diff <old merge base>..<old head> <merge base>..<head>`
+(range_diff.txt), which holds across a rebase, and a finding outside the files that
+delta touches must be marked `missed` (_panel.py). The open findings of the last round
+are the newest such review's block; they go to prior.jsonl. When the newest review by
+that login carries no valid block, the round reviews the whole diff and carries nothing
+over, never an older review's list; when the last reviewed head is no longer
+fetchable, it reviews the whole diff. The Scope line says which.
 
 `record` runs in fetch.sh; `gate` runs in Step 8, checks pr.diff is still the bytes
 `record` saw, recomputes the lists and writes the Scope line into verdict.json and
@@ -35,9 +37,7 @@ whole diff at that head; it does not prove every hunk was read.
 
 import hashlib
 import json
-import os
 import pathlib
-import subprocess
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -48,7 +48,6 @@ RECORD = "scope.json"
 PR_FILES = "pr_files.jsonl"
 REVIEWS = "reviews.jsonl"
 RANGE_DIFF = "range_diff.txt"
-MAINTAINERS = ("MEMBER", "OWNER", "COLLABORATOR")
 # pulls/N/files lists at most this many files; a PR that reaches it is unverified.
 GITHUB_FILE_CAP = 3000
 # git's status letter -> GitHub's statuses for the same change.
@@ -67,21 +66,11 @@ class ScopeError(Exception):
 
 
 def git(root, *args, stdin=None):
-    """stdout of git in `root`, with no system or global config and no inherited
-    GIT_* variable, so the caller's environment cannot change what it prints."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, LC_ALL="C")
-    proc = subprocess.run(
-        ["git", "-C", str(root), *args],
-        input=stdin,
-        capture_output=True,
-        env=env,
-        check=False,
-    )
-    if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", "replace").strip().splitlines()
-        raise ScopeError(f"git {args[0]} failed: {err[0] if err else proc.returncode}")
-    return proc.stdout
+    """stdout of git in `root` (_panel.git: no system or global config, no GIT_*)."""
+    try:
+        return _panel.git(root, *args, stdin=stdin)
+    except _panel.GitError as exc:
+        raise ScopeError(str(exc)) from exc
 
 
 def fields(raw):
@@ -183,25 +172,50 @@ def reviews(work):
     return sorted(rows, key=lambda r: r.get("submitted_at") or "")
 
 
-def trusted(review, author):
-    """A review that counts as a round: by this bot under any login it has used, or
-    by a maintainer (MEMBER, OWNER, COLLABORATOR) who is not the PR's author."""
-    who = review.get("user") or ""
-    if who in _identity.KNOWN + (_identity.login(),):
-        return True
-    return review.get("author_association") in MAINTAINERS and who != author
+def block(review, meta):
+    """The hidden block of one review, when it is this skill's for this PR at the head
+    the review was posted on, with a round and a list of open findings; else None."""
+    data = _panel.carried(review.get("body"))
+    if not data or data.get("pr") != meta.get("number"):
+        return None
+    if data.get("head") != review.get("commit_id"):
+        return None
+    if type(data.get("round")) is not int or not isinstance(data.get("open"), list):
+        return None
+    return data
+
+
+def mine(meta, rows):
+    """[(review, block or None)], oldest first: the reviews this skill posted, as the
+    login _publish.py posts under (_identity.login()), on a head other than this one.
+    No other account counts, including the self-trigger list _identity.KNOWN."""
+    me, head = _identity.login(), meta.get("headRefOid") or ""
+    out = []
+    for review in rows:
+        oid = review.get("commit_id")
+        if review.get("user") == me and isinstance(oid, str) and oid and oid != head:
+            out.append((review, block(review, meta)))
+    return out
 
 
 def round_of(meta, rows, root):
-    """{"round", "old_head", "old_base", "new_base"}; the bases only for a delta."""
+    """{"round", "old_head", "old_base", "new_base"} (the bases only for a delta), with
+    "reset" when the newest of this skill's reviews carries no valid block: that round
+    is full and carries nothing over, whatever older reviews carried."""
     head, base = meta.get("headRefOid") or "", meta.get("baseRefOid") or ""
-    author = (meta.get("author") or {}).get("login") or ""
+    posted = mine(meta, rows)
     before = []
-    for review in rows:
-        oid = review.get("commit_id") or ""
-        if trusted(review, author) and oid and oid != head and oid not in before:
-            before.append(oid)
+    for review, data in posted:
+        if data and review["commit_id"] not in before:
+            before.append(review["commit_id"])
     info = {"round": len(before) + 1, "old_head": before[-1] if before else ""}
+    if posted and posted[-1][1] is None:
+        last = posted[-1][0]["commit_id"]
+        info["reset"] = (
+            f"the last review by {_identity.login()}, at {last[:12]}, carries no "
+            "valid review-pr block, so no open finding is carried over"
+        )
+        return info
     if not before:
         return info
     try:
@@ -213,14 +227,16 @@ def round_of(meta, rows, root):
 
 
 def prior_open(meta, rows):
-    """The open findings the newest trusted review carried for this PR, else []."""
-    author = (meta.get("author") or {}).get("login") or ""
-    for review in reversed(rows):
-        data = _panel.carried(review.get("body")) if trusted(review, author) else None
-        if data and data.get("pr") == meta.get("number"):
-            found = data.get("open") if isinstance(data.get("open"), list) else []
-            return [f for f in found if isinstance(f, dict) and f.get("id")]
-    return []
+    """The open findings the newest of this skill's reviews carried, each with an id;
+    [] when that review carries no valid block (never an older review's list)."""
+    posted = mine(meta, rows)
+    if not posted or posted[-1][1] is None:
+        return []
+    return [
+        f
+        for f in posted[-1][1]["open"]
+        if isinstance(f, dict) and _panel.text(f.get("id"))
+    ]
 
 
 def names(root, *revs):
@@ -247,6 +263,8 @@ def range_diff(root, info, head):
 def round_words(info, head):
     """("full"|"delta", the round's words for the Scope line)."""
     n, old = info["round"], info.get("old_head", "")
+    if info.get("reset"):
+        return "full", f"round {n}, the whole diff ({info['reset']})"
     if n == 1:
         return "full", "round 1, the whole diff"
     if info.get("gone"):
@@ -279,7 +297,8 @@ def scope_line(meta, work, root, info):
         )
     if bad:
         more = f" (+{len(bad) - 1} more)" if len(bad) > 1 else ""
-        return f"Scope: partial -- PR #{pr} at {at}: {bad[0]}{more}", False
+        # A path is the PR author's: escaped, so a name cannot open an HTML comment.
+        return f"Scope: partial -- PR #{pr} at {at}: {_panel.esc(bad[0])}{more}", False
     kind, words = round_words(info, head)
     stat = f"{len(files)} files +{adds} -{dels}"
     line = (
@@ -292,6 +311,16 @@ def sha256(path):
     return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
 
 
+def base_tip(work):
+    """The base tip fetch.sh pinned in base_head.txt (one sha), or ''."""
+    try:
+        return (
+            (pathlib.Path(work) / "base_head.txt").read_text(encoding="utf-8").strip()
+        )
+    except OSError:
+        return ""
+
+
 def record(work, root):
     """fetch.sh: the round, the last round's open findings (prior.jsonl), the delta's
     files and range_diff.txt, and pr.diff's sha256 beside the line it gives now."""
@@ -299,7 +328,7 @@ def record(work, root):
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     rows = reviews(work)
     info, delta = round_of(meta, rows, root), None
-    if info["round"] > 1 and not info.get("gone"):
+    if info["round"] > 1 and not info.get("gone") and not info.get("reset"):
         try:
             (work / RANGE_DIFF).write_bytes(range_diff(root, info, meta["headRefOid"]))
             delta = delta_files(root, info, meta["headRefOid"])
@@ -313,6 +342,9 @@ def record(work, root):
         "line": line,
         "round": info,
         "delta": delta,
+        # Where _panel.py checks that a finding's file and line exist.
+        "root": str(pathlib.Path(root).resolve()),
+        "base_tip": base_tip(work),
     }
     _panel.write_json(work / RECORD, data)
     print(line)

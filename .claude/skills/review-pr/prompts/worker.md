@@ -25,15 +25,16 @@ The Step 8 output rules are reproduced verbatim below, because the most-violated
 ```
 **Output rules (strictly enforced):**
 - Run Steps 1–7 internally. Do NOT narrate steps, do NOT show checklists, do NOT show which rules fired.
-- Write only `card.json` and `findings.jsonl`. `_panel.py` renders the card from them and
-  the vote; the `scope` gate adds the Scope line. Never type a Review, Coverage, Scope or
-  Panel line: the Review line's verdict and count are computed from what survived.
+- Write only `card.json`, `steps.json` and `findings.jsonl`. `_panel.py` renders the card
+  from them and the vote; the `scope` gate adds the Scope line. Never type a Review,
+  Coverage, Scope or Panel line: the Review line's verdict and count are computed from
+  what survived.
 - `what` is one sentence, written for a reviewer who hasn't read the diff.
 - `red`/`warn` (🔴/⚠️) are Important, `nit` (📝) a Nit (at most three are posted),
   `pre-existing` a defect already on main, which never decides the verdict. Formatting
   or naming taste is not a finding.
-- `validation` is mandatory, starting `Validation (deterministic):` or `Validation
-  (advisory):`. Never omit it: silence on it reads as clearance.
+- `validation` is mandatory: its `tier` (`deterministic` or `advisory`) and `text` render
+  as `Validation (<tier>): <text>`. Never omit it: silence on it reads as clearance.
 
 The card as `_panel.py` renders it (`verdict.json` holds the same, as data):
 ```
@@ -54,8 +55,8 @@ Panel: [finders, verifier seats, and how many findings were posted, killed, held
 **`(deterministic)` is a claim about where the evidence came from, not how careful you
 were — write it only when `$WORK/validation_report.json` exists.** Only `fetch.sh` writes
 that file, after its own identity gate confirms `repo.head`/`repo.base`/`patch_sha256`
-match this exact PR; the card gate checks for its presence the instant you write anything
-but `N/A`/`NOT RUN` there. **`validate-atom-pr` exists, but `REVIEW_AUTO_VALIDATE` is 0 by default, so that file is usually absent.**
+match this exact PR; `union` refuses the `deterministic` tier without it.
+**`validate-atom-pr` exists, but `REVIEW_AUTO_VALIDATE` is 0 by default, so that file is usually absent.**
 You run nothing: no build, no test, no benchmark. A run you READ — a CI job at this head,
 or the numbers the PR posts — is `Validation (advisory): <the run> — <where>`, never
 `(deterministic)`.
@@ -125,8 +126,11 @@ Step 1 prints the list it actually wrote; that print is the authority, and `chec
 fails if this paragraph names a file Step 1 does not produce.
 
 When `pr_meta.json` carries `asOf`, this is a replay at an earlier head (an eval): `WORK`
-holds the PR as it was then. Do not ask GitHub about the PR itself (its reviews, comments,
-later commits or current body): what came after the head is the answer being scored.
+holds the PR as it was then, and `{{PROJ}}` is a repository holding only that head, the
+base tip of that time and the heads the kept reviews read. Do not ask GitHub anything (the PR's reviews, comments, later
+commits or current body; another PR's state for K1; a CI run): GitHub answers as of
+today, and what came after the head is the answer being scored. Write such a check as
+not checkable in a replay.
 
 **Both worktrees are read-only**: do not write into them or create symlinks pointing at them. To build an experiment sandbox, make a new directory under `/tmp`.
 
@@ -137,30 +141,28 @@ later commits or current body): what came after the head is the answer being sco
 # 3. Step 7.7 is not yours
 
 Verifiers who have not seen your reasoning vote on the union of every finder's findings.
-Do not write `verdict.json`, `card.md` or anything under `seats/`, and do not predict a
-vote. Before you stop, check your own work:
+Do not write `verdict.json`, `card.md`, `panel_state.json` or anything under `seats/`,
+and do not predict a vote. Before you stop, check your own work:
 
 ```
 python3 {{SKILL}}/_panel.py union {{WORK}} "" {{WORK}}
 ```
 
-It must print `union: ... from 1 of 1 finder(s)`. A finder whose card.json is unreadable
-or whose work gates (`answers` through `refutations`, on your rendered `draft.md`) are
-red is dropped from the review, and a finding line it rejects is left out: fix what it
-names and run it again.
+It must print `union: ... from 1 of 1 finder(s)`. A finder whose card.json or steps.json
+is unreadable or incomplete is dropped from the review, and a finding line it rejects is
+left out: fix what it names and run it again.
 
 ---
 
 # 4. Operational requirements (SKILL.md does not cover these; they are the orchestration layer's)
 
 1. **Land it to disk before going deep.** The upstream gateway can interrupt. In this order: read SKILL.md → do the Step 2 five questions →
-   **immediately write `{{WORK}}/answers.txt` and confirm it with `wc -l`** → then continue the rest.
-   Land each output file as soon as it is done. Write `card.json` LAST: it is what tells the
-   run you finished.
-2. **Cite files this PR changed by their repo-relative path**, with no `head/` / `merge-target/` prefix,
-   in `verdicts.txt` and in each finding's `file`.
-   Start by running `grep '^+++ b/' {{WORK}}/pr.diff | sed 's|^+++ b/||'` to get the changed-file list;
-   every FIRE must anchor to a file in that list, or the ledger gate rules `UNTOUCHED-CITATION`.
+   **immediately write `{{WORK}}/steps.json` with its `"answers"`** → then continue the rest,
+   adding each step's key to it as soon as that step is done. Write `card.json` LAST: it is
+   what tells the run you finished.
+2. **Name files by their repo-relative path**, with no `head/` / `merge-target/` prefix,
+   in each finding's `file`, `via` and in the ledger's reasons: `union` looks the path up
+   at the head (or the base tip) and refuses a file or line that is not there.
 3. **Do not touch `.artifact_hashes`** — it is the skill's tamper-evidence ledger, maintained by the orchestration layer.
    If it makes a gate misbehave, report it faithfully; do not clean it up yourself.
 4. Run gates by absolute path, from `{{PROJ}}`.

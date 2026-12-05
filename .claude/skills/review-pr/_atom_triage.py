@@ -102,11 +102,19 @@ def depth(files, families, is_test):
     return f"Standard -- product code, {added} added lines"
 
 
-def write_facts(path, coverage, depth, too_large=False):
-    """rules.json: the Coverage verdict and the depth as data (_panel.py reads it)."""
+def write_facts(path, coverage, depth, rules, backbone=(), too_large=False):
+    """rules.json, the facts _panel.py checks a finder against: the Coverage verdict,
+    the depth, the rule ids derived for this diff (a finding's `class` and the ledger's
+    keys) and the backbone files it touches (each needs a Step 4 entry)."""
     if not path:
         return
-    data = {"coverage": coverage, "depth": depth, "too_large": too_large}
+    data = {
+        "coverage": coverage,
+        "depth": depth,
+        "too_large": too_large,
+        "rules": sorted(rules),
+        "backbone": sorted(backbone),
+    }
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=1)
         fh.write("\n")
