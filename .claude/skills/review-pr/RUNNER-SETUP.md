@@ -445,6 +445,13 @@ only by admitting it) — run it directly to see which guard broke if it's red:
 bash .claude/skills/review-pr/selftest.sh
 ```
 
+**git 2.38 or newer is required.** `fetch.sh` checks callers on the tree that ships --
+main's tip with the PR head merged in -- through `git merge-tree --write-tree`, which
+git 2.38 added. On an older git, `main_callers.txt` says `NOT RUN (git < 2.38)` on
+every review and B5 is handed to the reviewer by hand. There is no main-tip
+fallback: read without the merge, the PR's own rewritten callers looked broken on 3
+of 60 merged PRs. `preflight.sh` checks the version.
+
 ## 7. Reading what comes out, and what a red gate means
 
 ### Do not edit the skill while a run is using it
@@ -497,7 +504,7 @@ not to the standard the gate checks. The rejection names the specific thing miss
 - **Never relax a gate to make it pass.** A gate exists to catch one specific way the
   model can cheat the review; loosening it to clear a red defeats the only thing it is for.
 
-### Why `7 green / 0 findings` proves less than it looks
+### Why `all gates green / 0 findings` proves less than it looks
 
 It is not evidence the gates did their work -- it may be evidence they were never asked
 to. With zero findings, `run_one.sh` writes the `NONE AVAILABLE` refutation line itself
@@ -507,6 +514,6 @@ whole pipeline for a worker that did not look, and every gate can read green wit
 model ever having been asked to defend a finding.
 
 This is inherited from aiter, not a porting defect, and the fix is not to tighten the
-gates here. It is to read a `7 green / 0 findings` card the way you would read a human
+gates here. It is to read an all-green, zero-finding card the way you would read a human
 reviewer who approved without comment: plausible on a trivial PR, worth a second look on
 anything else.

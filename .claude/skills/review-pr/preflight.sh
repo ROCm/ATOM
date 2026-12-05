@@ -48,6 +48,11 @@ printf '%s\n' "$st" | grep '⚠' | sed 's/^[[:space:]]*/     /'
 echo "[runtime]"
 chk "python3 available" "command -v python3" "install python3"
 chk "git available" "command -v git" "install git"
+# >>> preflight-git-version (_forensics_degrade_test.sh extracts and runs this block verbatim)
+chk "git >= 2.38 (main_callers.txt builds the merged tree with merge-tree --write-tree)" \
+    "printf '2.38\n%s\n' \"\$(git --version | awk '{print \$3}')\" | sort -V -C" \
+    "upgrade git: below 2.38 every review's main_callers.txt is NOT RUN and B5 falls to the reviewer"
+# <<< preflight-git-version
 chk "curl available" "command -v curl" "install curl"
 chk "gh available" "command -v gh" "install GitHub CLI (gh) — fetch.sh Step 1 calls it"
 chk "gh knows baseRefOid (recent enough)" "gh pr view --help 2>&1 | grep -q baseRefOid" "gh too old: 'gh pr view --json ...,baseRefOid' fails and fetch.sh aborts at Step 1 (seen on gh 2.23.0). Install a current gh (>= 2.24)."

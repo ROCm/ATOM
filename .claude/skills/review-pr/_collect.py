@@ -66,7 +66,7 @@ _proj = subprocess.run(
 ).stdout.strip() or os.path.dirname(os.path.dirname(os.path.dirname(str(HERE))))
 res = _lib.run_gates(W, _proj)
 npass = sum(1 for _, rc, _, _ in res if rc == 0)
-lines = [f"======== SEVEN GATES ({W}) ========"]
+lines = [f"======== {len(res)} GATES ({W}) ========"]
 for name, rc, first, full in res:
     lines.append(
         f"  {'✅' if rc == 0 else '❌'} {name:<12} "
@@ -79,7 +79,7 @@ for name, rc, first, full in res:
 lines.append(f"======== {npass} green / {len(res)-npass} red ========")
 (D / "GATES.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-print(f"  collected into {D}  ({copied} items, {npass}/7 green)")
+print(f"  collected into {D}  ({copied} items, {npass}/{len(res)} green)")
 
 # Refresh the aggregate report right after collect (a manual step gets forgotten, and a
 # forgotten one leaves the report inconsistent with reality). _report.py is a dev-only tool
@@ -87,9 +87,9 @@ print(f"  collected into {D}  ({copied} items, {npass}/7 green)")
 _rep = HERE / "_report.py"
 if _rep.is_file():
     subprocess.run([sys.executable, str(_rep)], check=False)
-if npass != 7:
+if npass != len(res):
     print(
-        f"  ⚠️ this report has {7-npass} gate(s) unpassed — the index marks it; do not treat it as a conclusion"
+        f"  ⚠️ this report has {len(res)-npass} gate(s) unpassed — the index marks it; do not treat it as a conclusion"
     )
 
 # collect is the last automatic step; the next step, git commit, is manual, and "a manual

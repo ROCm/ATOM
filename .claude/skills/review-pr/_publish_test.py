@@ -424,6 +424,26 @@ def test_summary_carries_the_coverage_verdict(report, monkeypatch):
     assert "could be anchored" not in body
 
 
+SCOPE = (
+    "Scope: full -- PR #9999 at head dddddddddddd, merge base aaaaaaaaaaaa:"
+    " 2 files +3 -1"
+)
+
+
+def test_summary_carries_the_scope_line(report, monkeypatch):
+    """The Scope line reaches the posted review, above the findings.
+
+    It says which head and merge base the review read; the reader who checks it against
+    the PR's current head reads the posted review, not card.md.
+    """
+    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
+    card = CARD.replace("Validation (advisory)", SCOPE + "\nValidation (advisory)")
+    (report / "card.md").write_text(card, encoding="utf-8")
+    body = _publish.review_payload("9999")["body"]
+    assert SCOPE in body, "the scope line is gated but never published"
+    assert body.index("Coverage:") < body.index("Scope:") < body.index("Validation")
+
+
 def test_the_coverage_line_publishes_as_the_card_writes_it(report, monkeypatch):
     """The publisher must match the line the gate accepts, not a stricter form.
 
