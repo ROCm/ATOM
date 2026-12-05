@@ -119,3 +119,54 @@ else is rejected at startup, but online quantization of the other layers,
 PP, expert parallelism, DP attention, other speculative methods, plugins,
 TBO and KV transfer are untested. The vision wrapper is registered, but image
 inference has not been validated.
+
+## Agentic serving configuration (draft, InferenceX C48)
+
+> Draft. This is the configuration the K3.1 agentic serving numbers are taken
+> from. Switches marked *pending* are not on `main` yet: each one lands with
+> its own PR, and this section is updated as they merge.
+
+Precision follows the submission policy: BF16 linear layers, shared expert,
+MoE combine and collectives; MXFP4 routed-expert weights with FP4 activations
+(A4W4); FP8 KV cache; FP4 DSA index cache.
+
+```bash
+export AITER_LOG_LEVEL=WARNING
+export ATOM_MONO_ENABLE=1 ATOM_ENABLE_REPLAYSSM=1 ATOM_GDN_SSM_DTYPE=fp32
+export ATOM_MLA_ABSORB_BF16=1 ATOM_DCP_PREFILL_QREP=1
+export ATOM_USE_FLYDSL_FP8_PREFILL_ATTN=1 ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD=0
+export ATOM_STATE_CHECKPOINT_DEMAND=0 ATOM_PREFILL_DECODE_INTERVAL=12
+export ATOM_PREFILL_DELAYER_STALL_TICKS=3
+export AITER_FLYDSL_USE_HERD=1 AITER_FLYDSL_HERD_MIN_M=64
+export AITER_CUSTOM_AR_DISABLE_LAMPORT=1 AITER_REUSE_IDENTICAL_COMM_GROUPS=0
+export AITER_SITUV2_A4W4=1
+
+python -m atom.entrypoints.openai_server \
+  --model /data/Kimi-K3.1-Pro --trust-remote-code -tp 8 \
+  --decode-context-parallel-size 8 \
+  --kv_cache_dtype fp8 --index-cache-dtype fp4 --index-cache-layout mfma \
+  --block-size 64 --enable_prefix_caching \
+  --max-num-seqs 42 --max-num-batched-tokens 16384 \
+  --gpu-memory-utilization 0.92 --state-checkpoint-interval-tokens -1 \
+  --level 3 --cudagraph-mode FULL \
+  --method dspark --draft-model /data/Kimi-K3.1-Pro-DSpark \
+  --num-speculative-tokens 5 \
+  --kv-transfer-config '{"kv_connector":"lmcache_mp","kv_role":"offload"}'
+```
+
+- Concurrency: `--max-num-seqs 42` at C48; one running request
+  (`--max-num-seqs 1`) at C1.
+- KV offload: LMCache MP server with a 1600 GB L1 (`--chunk-size 1024`,
+  `--supported-transfer-mode lmcache_driven`).
+
+The released drafter itself (ring KV) needs no switch; it lands with ROCm/ATOM#4102.
+
+*Pending* (generic switches, off by default; this recipe turns them on once
+merged):
+
+| switch | purpose |
+|---|---|
+| `ATOM_PREFILL_DECODE_INTERVAL_BUSY=10`, `ATOM_PREFILL_DECODE_INTERVAL_BUSY_QUEUE=2`, `ATOM_SCHED_SHORTEST_FIRST_AGE_S=3`, `ATOM_SCHED_PARTIAL_RESERVE_TOKENS=12288` | TTFT scheduling under load |
+| `ATOM_SCHED_RETAIN_WAITING_PREFIX=1`, `ATOM_SCHED_ANCHOR_TIER_CHUNK=1`, `ATOM_SCHED_SAVE_PENDING_CKPT=1`, `ATOM_SCHED_DROP_SUPERSEDED_CKPT=1` | prefix-cache checkpoint retention |
+| `ATOM_DCP_FP4_PREFILL_PLANE=1`, `ATOM_TORCH_CAP_HEADROOM_GIB=6` | DCP prefill index plane memory |
+| `ATOM_LMCACHE_PRODUCER_READY=1` | ROCm producer-fence hang workaround until LMCache/LMCache#6977 lands |
