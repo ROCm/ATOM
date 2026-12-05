@@ -27,10 +27,12 @@ MAX_MOE_ROWS = 96
 # the DSpark draft's blocks a pass at most
 MAX_REQUESTS = 8
 # the fewest rows a TP size's whole-layer step runs the indexer apart (its own
-# launch) rather than in the layer kernels: TP8's narrow steps lose more to the
-# extra launch than the layer kernels save without the indexer (bs1 +8%, bs4
-# +3%, bs8 -1%); ``ATOM_V41_INDEXER_APART_MIN`` overrides it
-INDEXER_APART_MIN_ROWS = {8: 48}
+# launch) rather than in the layer kernels: a narrow step loses more to the
+# extra launch than the layer kernels save without the indexer. TP8 apart vs
+# main: bs1 +8%, bs4 +3%, bs8 -1%; TP4: bs1 +6%, bs4 +2%, bs8 +0.9% (every
+# whole-layer width fused: past MAX_ROWS). ``ATOM_V41_INDEXER_APART_MIN``
+# overrides it; DP attention runs it apart at every width
+INDEXER_APART_MIN_ROWS = {2: MAX_ROWS + 1, 4: MAX_ROWS + 1, 8: 48}
 # a token's keys at most: the window and the selection (128 + 512), every key's
 # value slice in a merge task's LDS at once (``kernels.attention``)
 ATTENTION_KEYS_MAX = 640
