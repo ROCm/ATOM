@@ -196,11 +196,15 @@ TP_SMALL_PROBE_ROWS = 8
 
 
 def _mega_moe_tp():
-    """aiter's `MegaMoeTP`, whose static small-M entries serve the decode-size
-    steps (`MiniMaxM3MoE.tp_small_rows`)."""
-    from aiter.ops.flydsl.mega_moe_tp import MegaMoeTP
-
-    return MegaMoeTP
+    """aiter's `MegaMoeTP` where it has the small-M entries that serve the
+    decode-size steps (`MiniMaxM3MoE.tp_small_rows`); None on an aiter
+    without them, where every step stays on the MegaMoE kernel."""
+    try:
+        from aiter.ops.flydsl.mega_moe_tp import MegaMoeTP
+    except ImportError:
+        return None
+    entries = ("small_weights", "small_ok", "forward_small")
+    return MegaMoeTP if all(hasattr(MegaMoeTP, name) for name in entries) else None
 
 
 def _rope_theta(config: PretrainedConfig) -> float:
@@ -480,15 +484,15 @@ class MiniMaxM3MoE(nn.Module):
         keeps of the shared expert and the router. None: switched off, an
         unpaired block, or an aiter / GPU without the chain."""
         bias = getattr(self, "e_score_correction_bias", None)
-        build = getattr(_mega_moe_tp(), "small_weights", None)
+        aiter = _mega_moe_tp()
         if (
             not envs.ATOM_M3_TP_SMALL_MOE
             or bias is None
-            or build is None
+            or aiter is None
             or self.tp_small_layers is None
         ):
             return None
-        small = build(
+        small = aiter.small_weights(
             gate_up.weight.data,
             gate_up.weight_scale.data,
             down.weight.data,
@@ -1259,6 +1263,8 @@ class MiniMaxM3Model(nn.Module):
         for layer, nxt in itertools.pairwise(layers):
             if not (layer.is_moe_layer and layer.block_sparse_moe.tp_mega):
                 continue
+            if not envs.ATOM_M3_TP_SMALL_MOE or _mega_moe_tp() is None:
+                return  # (nothing changes: no pair, every step on MegaMoE)
             if not nxt.input_reduced:
                 continue
             if _fused_ar_rms_quant(nxt.self_attn.qkv_proj, nxt.input_ar_mxfp8):

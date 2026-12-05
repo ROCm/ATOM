@@ -498,15 +498,19 @@ def test_the_next_input_norm_reduces_only_a_partial_step(
     assert world.log == (["fused_allreduce_rmsnorm"] if small else [])
 
 
+@pytest.mark.parametrize("has_entry", [True, False])
 @pytest.mark.parametrize("fp8_qkv", [False, True])
 @pytest.mark.parametrize("backend", ["mega", "standard"])
 def test_the_model_pairs_tp_mega_blocks_with_a_bf16_input_norm(
-    m3, monkeypatch, world, backend, fp8_qkv
+    m3, monkeypatch, world, backend, fp8_qkv, has_entry
 ):
     """Layers 1-3 are MoE. Under TP MegaMoE the blocks of 1 and 2 pair with
     layers 2 and 3 (whose input norm then asks the block per step); the last
-    block has no next layer, and a quantizing input norm takes no pair."""
+    block has no next layer, and a quantizing input norm takes no pair. On
+    an aiter without the small-M entries nothing is paired: the layers run
+    exactly as without this dispatch."""
     world.backend["name"] = backend
+    monkeypatch.setattr(m3, "_mega_moe_tp", lambda: object() if has_entry else None)
     monkeypatch.setattr(
         m3, "_linear_consumes_per_token_fp8", lambda linear: fp8_qkv and linear == "qkv"
     )
@@ -516,7 +520,7 @@ def test_the_model_pairs_tp_mega_blocks_with_a_bf16_input_norm(
         layer.block_sparse_moe = layer.block_sparse_moe if layer.is_moe_layer else None
     model = SimpleNamespace(layers=layers, start_layer=0, end_layer=4)
     m3.MiniMaxM3Model._wire_tp_small_moe(model)
-    paired = backend == "mega" and not fp8_qkv
+    paired = backend == "mega" and not fp8_qkv and has_entry
     for i, layer in enumerate(layers):
         prev = layers[i - 1] if i else None
         expect = paired and i in (2, 3)
@@ -587,11 +591,7 @@ def test_the_chain_weights_come_from_aiter_only_where_a_step_would_use_them(
         seen.append(tensors)
         return {"gate": torch.ones(1)}
 
-    aiter = (
-        SimpleNamespace()
-        if why == "old aiter"
-        else SimpleNamespace(small_weights=small_weights)
-    )
+    aiter = None if why == "old aiter" else SimpleNamespace(small_weights=small_weights)
     monkeypatch.setattr(m3, "_mega_moe_tp", lambda: aiter)
     if why == "switched off":
         monkeypatch.setenv("ATOM_M3_TP_SMALL_MOE", "0")
@@ -606,7 +606,7 @@ def test_the_chain_weights_come_from_aiter_only_where_a_step_would_use_them(
     small = moe._tp_small_weights(proj(1), proj(3))
     if why == "built":
         assert seen[0][:4] == (1, 2, 3, 4)
-        assert seen[0][4] is moe.gate.weight and small is not None
+        assert torch.equal(seen[0][4], moe.gate.weight) and small is not None
         assert moe.tp_small_gate is small["gate"]
     else:
         assert small is None and seen == []
@@ -623,6 +623,7 @@ def test_a_next_layer_that_quantizes_after_the_pairing_keeps_megamoe(
     config = _config([False, True, True])
     layers = [_layer(m3, config, i) for i in range(3)]
     model = SimpleNamespace(layers=layers, start_layer=0, end_layer=3)
+    monkeypatch.setattr(m3, "_mega_moe_tp", lambda: object())
     m3.MiniMaxM3Model._wire_tp_small_moe(model)
     assert layers[2].prev_tp_small_block is not None  # paired while bf16
     moe = _small_moe(m3, world, monkeypatch, [])
