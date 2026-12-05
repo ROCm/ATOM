@@ -47,7 +47,7 @@ STATE_KEYS = (
     "protocol", "ib_devices", "_side_channel_port", "num_blocks", "block_len",
     "_per_block_bytes_list", "_block_region_roles", "_block_head_major_runs",
     "_block_unit_specs", "_block_region_consumer_indices", "_fp4_index_layout",
-    "_kv_staging_reserve", "_num_send_workers", "_cuda_device",
+    "_kv_staging_reserve", "_num_send_workers", "_cuda_device", "_transfers_state",
 )  # fmt: skip
 
 

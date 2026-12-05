@@ -94,9 +94,10 @@ class _MockHFConfig:
     """Minimal hf_config stub. Default is non-V4 so Scheduler's V4 SWA-warmup
     detection stays inert; pass architectures=[...] to exercise the V4 path."""
 
-    def __init__(self, architectures=None, sliding_window=128):
+    def __init__(self, architectures=None, sliding_window=128, model_type="llama"):
         self.architectures = architectures or ["LlamaForCausalLM"]
         self.sliding_window = sliding_window
+        self.model_type = model_type
 
 
 class MockConfig:

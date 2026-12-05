@@ -161,6 +161,7 @@ def created_state(h, monkeypatch):
     for key in REGISTERED:
         setattr(stage, key, getattr(h.c, key))
     stage._side_channel_port = free_port()
+    stage._transfers_state = False
     specs = []
     monkeypatch.setattr(sp, "export_views", lambda views: (b"", []))
     monkeypatch.setattr(sp, "StageLink", specs.append)
