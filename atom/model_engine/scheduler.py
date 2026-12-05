@@ -1304,7 +1304,7 @@ class Scheduler:
         (`_consume_failed_remote_kv` may free and reallocate its blocks, or
         park it again).
         """
-        if seq.status in (
+        if self._held_back(seq) or seq.status in (
             SequenceStatus.ABORTED,
             SequenceStatus.WAITING_FOR_REMOTE_KVS,
         ):
@@ -1820,6 +1820,8 @@ class Scheduler:
         for seq in self.waiting:
             if examined >= 4:
                 break
+            if self._held_back(seq):
+                continue
             if self._unschedulable_reason(seq) is not None:
                 examined += 1
                 continue
@@ -2795,7 +2797,12 @@ class Scheduler:
                 if self.cost_balance and prefillable
                 else 0.0
             )
-            waiting_requests = len(self.waiting) + self._partial_prefill_count
+            admittable_waiting = (
+                sum(not self._held_back(seq) for seq in self.waiting)
+                if self.admission_closed
+                else len(self.waiting)
+            )
+            waiting_requests = admittable_waiting + self._partial_prefill_count
             free_slots = max(0, self.max_num_seqs - len(self.running))
             decision = self.prefill_delayer.should_allow_prefill(
                 prefillable=prefillable,
@@ -2824,7 +2831,7 @@ class Scheduler:
                 # prefill_admit_policy adaptive: what a FIRE could add to the
                 # decode batch -- partials plus waiting heads up to free slots
                 admittable_requests=self._partial_prefill_count
-                + min(len(self.waiting), free_slots),
+                + min(admittable_waiting, free_slots),
                 # the partials in waiting_requests: the backlog flag counts
                 # only the fresh requests beyond them
                 partial_requests=self._partial_prefill_count,
