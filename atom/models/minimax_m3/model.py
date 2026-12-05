@@ -426,6 +426,20 @@ class MiniMaxM3MoE(nn.Module):
         return routed_output
 
 
+def _enable_tbo() -> bool:
+    """Whether this engine runs two-batch overlap (fixed at construction)."""
+    return bool(getattr(get_current_atom_config(), "enable_tbo", False))
+
+
+def _uses_tr_hybrid_graph() -> bool:
+    """True when the running config records TR_HYBRID token graphs (absent config or mode: False)."""
+    try:
+        mode = get_current_atom_config().compilation_config.cudagraph_mode
+    except (AssertionError, AttributeError):
+        return False
+    return bool(mode) and mode.uses_tr_hybrid()
+
+
 class MiniMaxM3Attention(nn.Module):
     def __init__(
         self,
@@ -815,20 +829,6 @@ class MiniMaxM3SparseAttention(nn.Module):
             if ok:
                 self.attn.impl.writes_oproj_input = True
         return ok
-
-
-def _enable_tbo() -> bool:
-    """Whether this engine runs two-batch overlap (fixed at construction)."""
-    return bool(getattr(get_current_atom_config(), "enable_tbo", False))
-
-
-def _uses_tr_hybrid_graph() -> bool:
-    """True when the running config records TR_HYBRID token graphs (absent config or mode: False)."""
-    try:
-        mode = get_current_atom_config().compilation_config.cudagraph_mode
-    except (AssertionError, AttributeError):
-        return False
-    return bool(mode) and mode.uses_tr_hybrid()
 
 
 class MiniMaxM3DecoderLayer(nn.Module):
