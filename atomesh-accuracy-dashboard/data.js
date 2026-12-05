@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796465464898,
+  "lastUpdate": 1796483577595,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -6080,6 +6080,42 @@ window.BENCHMARK_DATA = {
             "value": 0.8976,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47504269477 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612050750 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.16 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "56632993+whx-sjtu@users.noreply.github.com",
+            "name": "Hexiang Wang",
+            "username": "whx-sjtu"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "a97819c8cbcc5bf61d014ce27add47f047f97c50",
+          "message": "feat(mesh): dp_sticky places a new session on its parent session's worker (#4088)\n\n**GitHub stack:** #4088 → #4089 (bottom to top). #4089 targets this PR's\nbranch, so each diff shows only its own commit; merge from the bottom\nup.\n\nReplaces #4071, which was opened from a fork: GitHub stacks need every\nbranch in this repository. The open review comments on #4071 carry over\nto this PR and will be answered here.\n\n## Motivation\n\nAgentic multi-turn clients (for example aiperf's agentic mode) give\nevery subagent conversation its own `X-Session-ID` and name the\nconversation that spawned it in `X-Dynamo-Parent-Session-ID`. A\nsubagent's first prompt shares a large prefix with its parent's (system\nprompt, tools, the conversation so far). `dp_sticky` placed every new\nsession on the worker with the fewest live sessions, so with N prefill\nranks a subagent missed its parent's prefix cache about (N - 1) / N of\nthe time and re-prefilled the shared prefix on another rank.\n\n## Summary\n\nPorted onto the session table from #3579: inheritance is a session-table\nfeature, opt-in per composition.\n\n- `SessionProfile` gains `inherit_parent`;\n`SessionAffinityPolicy::dp_sticky()` sets it, every other composition\nkeeps `false`.\n- When the table places a **new** session whose\n`x-dynamo-parent-session-id` names another session that is bound, not\nidle past the 120-minute timeout, has no failed request since it was\nplaced (#3578), and whose worker is a usable candidate, it binds the new\nsession to that worker and reports `inherit`\n(`mesh_route_branch_total{policy=\"dp_sticky\",branch=\"inherit\"}`). It is\nthen pinned like any other session; nested subagents chain through their\ndirect parent.\n- Otherwise the inner policy places it as before: no header, an empty,\nunknown, self-referencing, expired, failed or unavailable parent. The\nheader is ignored for an established, rebound or expired session. An\ninherited placement is not a worker change.\n- The header is the parent-session header the ATOM bridge already reads.\n`docs/metrics.md` documents the branch and adds it to the hit-rate\nqueries.\n\n- **Bound (review follow-up):** inheritance applies only while the\nparent's worker holds at most the fewest live sessions of any usable\ncandidate plus `max(1, 10% of their mean)`; above that the subagent is\nplaced as `new`, so an agent with many subagents does not pile its tree\non one rank.\n- `PARENT_SESSION_HEADER` and `extract_parent_session_id` now live once\nin `routers/comm/header_utils.rs`, used by the session table and the\nATOM bridge.\n- The client must send `X-Dynamo-Parent-Session-ID` (aiperf's agentic\nmode sends it with\n`AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID`); without it\n`inherit` never fires.\n\n## Measured effect\n\nIsolated A/B, DeepSeek-V4.1 agentic multi-turn PD on MI355X, 2 nodes: 4\nvLLM prefill rank servers (one DEP4 group) + DEP8 decode; AgentX\nworkload (InferenceX preset), concurrency 768, 900 s window; only parent\ninheritance differs. Output throughput 212.1K -> 215.2K tok/s/GPU\n(+1.5%), TTFT mean 17.8 -> 17.1 s, interactivity 236.0 -> 236.4\ntok/s/user. The gain is small and within run-to-run noise at this\nlength.\n\n## Relation to the session-affinity series\n\nBuilt on #3579 (session affinity 2/4, merged). #3206 / #3525 (3/4, 4/4)\nmake the table configurable and wrap other policies; `inherit_parent`\ncan then become a per-pool setting. The follow-up #4089 (load-aware\nprefill placement) will be ported once that series lands, as an inner\nprefill policy plus a table hook.\n\n## Test plan\n\n- [x] Rebased on current main (#3579 included). `cargo fmt --check`\nclean; `cargo clippy --locked --all-targets`: no findings in the changed\nfiles (rustc 1.94.0)\n- [x] `cargo test --locked` in `atom/mesh`: 1905 passed, 0 failed, 15\nignored; `--features ext-proc --test ext_proc_tests`: 38 passed\n- [x] 9 `dp_sticky` tests: parent's worker, nested chain, pinned like\nany other session, unknown / empty / self parent, established, expired\nand rebound sessions ignore the header, unusable parent worker, expired\nparent, failed parent, no worker-change count for an inherited dispatch\n- [x] `a_parent_worker_over_the_session_bound_is_not_inherited`: a\nparent's worker over the bound places the subagent as `new`; inheritance\nresumes once the other ranks catch up\n- [x] `session_affinity` test: inheritance follows\n`SessionProfile::inherit_parent` (off: the inner policy places the\nchild)\n\n## Proposed squash commit message\n\n```\nmesh: dp_sticky's session table places a new session on its parent session's worker\n\nAgentic multi-turn clients give every subagent conversation its own\nX-Session-ID and name the spawning conversation in\nX-Dynamo-Parent-Session-ID. dp_sticky placed each new session on the worker\nwith the fewest live sessions, so a subagent's first prompt, which shares a\nlarge prefix with its parent's, usually missed the parent's prefix cache.\n\nThe session table takes an opt-in SessionProfile::inherit_parent, on for\ndp_sticky. A new session whose parent header names a session that is bound,\nnot idle for too long, has no failed request since it was placed, and whose\nworker is a usable candidate goes to that worker and reports `inherit`, while\nthat worker holds at most the fewest live sessions of any usable candidate\nplus max(1, 10% of their mean). Above that bound, and for unknown, empty,\nexpired, failed or unavailable parents, the inner policy places the session\nas before. Established, rebound and expired sessions ignore the header. Other\ncompositions of the session table are unchanged.\n\nPARENT_SESSION_HEADER and extract_parent_session_id live in\nrouters/comm/header_utils.rs; the session table and the ATOM bridge use them.\nThe client must send X-Dynamo-Parent-Session-ID (aiperf's agentic mode sends\nit with AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID); without it\n`inherit` never fires.\n```\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nSigned-off-by: whx-sjtu <xiaowang990929@gmail.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-05T22:23:39+08:00",
+          "tree_id": "4945712e4cd882355cde6a718daef214c93f3f86",
+          "url": "https://github.com/ROCm/ATOM/commit/a97819c8cbcc5bf61d014ce27add47f047f97c50"
+        },
+        "date": 1796483576587,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8893,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47530287926 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612050750 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1569 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8946,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47530287926 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612050750 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.2403 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
