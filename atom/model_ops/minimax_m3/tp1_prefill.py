@@ -93,7 +93,7 @@ def model_enabled(atom_config, hidden_size: int) -> bool:
     if not _deployment(atom_config):
         return False
     if not kernels_available():
-        need = "Triton" if _K is None else "a gfx950 GPU"
+        need = "a Triton with Gluon's AMD buffer ops" if _K is None else "a gfx950 GPU"
         logger.info(f"MiniMax-M3 TP1 prefill path off: it needs {need}")
         return False
     return (
@@ -111,10 +111,10 @@ def linear_supported(linear) -> bool:
     """A native MXFP8 1x32 linear without bias, its weight stored preshuffled
     for aiter's group32 GEMM (gfx950: ATOM_GROUP32_WEIGHT_PRESHUFFLE)."""
     return (
-        getattr(linear, "native_a8_group_rows", None) == 1
-        and not getattr(linear, "runs_bf16", False)
-        and getattr(linear, "params_dtype", None) == _FP8
-        and getattr(linear, "bias", None) is None
+        linear.native_a8_group_rows == 1
+        and not linear.runs_bf16
+        and linear.params_dtype == _FP8
+        and linear.bias is None
         and bool(envs.ATOM_GROUP32_WEIGHT_PRESHUFFLE)
     )
 
