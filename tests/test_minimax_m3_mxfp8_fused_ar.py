@@ -187,8 +187,8 @@ def test_the_tp_wrapper_hands_quant_dtype_to_aiter(
 
 
 def test_tp1_mxfp8_norms_then_quantizes_to_mxfp8(mods, monkeypatch):
-    """At TP 1 there is no all-reduce: the norm, then ``quantize_fp8`` (MXFP8),
-    not the per-token quant."""
+    """At TP 1 (or on an all-reduced input) there is no all-reduce: add + norm +
+    MXFP8 quant in one ``gemma_rmsnorm_mxfp8`` launch, not the per-token quant."""
     ln = mods.layernorm
     monkeypatch.setattr(ln, "get_tensor_model_parallel_world_size", lambda: 1)
     fused = Mock()
@@ -197,22 +197,22 @@ def test_tp1_mxfp8_norms_then_quantizes_to_mxfp8(mods, monkeypatch):
     )
     values = torch.empty(ROWS, HIDDEN, dtype=torch.float8_e4m3fn)
     scales = torch.empty(ROWS, HIDDEN // 32)
-    quantize = Mock(return_value=(values, scales))
-    monkeypatch.setattr(mods.blockscale, "quantize_fp8", quantize)
-    normed = torch.randn(ROWS, HIDDEN)
     residual_out = torch.randn(ROWS, HIDDEN)
-    norm = Mock(return_value=(normed, residual_out))
+    one_launch = Mock(return_value=(values, scales, residual_out))
+    gemma_mxfp8 = types.ModuleType("atom.model_ops.gemma_rmsnorm_mxfp8")
+    gemma_mxfp8.gemma_rmsnorm_mxfp8 = one_launch
+    monkeypatch.setitem(sys.modules, gemma_mxfp8.__name__, gemma_mxfp8)
+    norm = Mock()
     norm.weight, norm.variance_epsilon = object(), 1e-6
     x = torch.randn(ROWS, HIDDEN)
     residual = torch.randn_like(x)
 
     out = ln.fused_allreduce_gemma_rms_norm_quant(x, residual, norm, *MXFP8)
 
-    norm.assert_called_once_with(x, residual)
-    quantize.assert_called_once_with(normed)
+    one_launch.assert_called_once_with(x, norm.weight, 1e-6, residual)
+    norm.assert_not_called()
     fused.assert_not_called()
     assert out[0] is values and out[1] is scales and out[2] is residual_out
-    assert out[1].shape == (ROWS, HIDDEN // 32)
 
 
 @pytest.mark.parametrize(

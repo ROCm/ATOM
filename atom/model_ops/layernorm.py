@@ -1206,12 +1206,16 @@ def fused_allreduce_gemma_rms_norm_quant(
         )
         return out_fp8, scale_out, residual_out
 
-    normed, residual_out = norm(hidden_states, residual)
     if mxfp8:
-        from atom.model_ops.blockscale import quantize_fp8
+        # add + norm + MXFP8 quant in one launch (the bytes of the norm, then
+        # ``quantize_fp8``)
+        from atom.model_ops.gemma_rmsnorm_mxfp8 import gemma_rmsnorm_mxfp8
 
-        out_fp8, scale_out = quantize_fp8(normed)
+        out_fp8, scale_out, residual_out = gemma_rmsnorm_mxfp8(
+            hidden_states.contiguous(), norm.weight, norm.variance_epsilon, residual
+        )
     else:
+        normed, residual_out = norm(hidden_states, residual)
         from aiter import get_hip_quant
         from aiter.utility.dtypes import fp8
 

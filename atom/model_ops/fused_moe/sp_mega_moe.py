@@ -428,6 +428,12 @@ class TPMegaMoE(SPMegaMoE):
                 f"below {self.bigm_rows} rows"
             )
         self.runtime.set_weights(**_weights(layer, shared))
+        if rows % self.tp == 0 and not self._big(rows) and not ubatching.tbo_active():
+            # A view of AITER's output buffer, valid until its next forward:
+            # the next layer's input norm reads it first (no copy out; TP
+            # MegaMoE runs without PP, `Config._init_moe_backend`).
+            weights, ids = self._routes(layer, router_logits)
+            return self.runtime.forward(hidden_states, weights, ids)[:rows]
         out = torch.empty_like(hidden_states)
         if rows % self.tp == 0 or self._big(rows):
             weights, ids = self._routes(layer, router_logits)
