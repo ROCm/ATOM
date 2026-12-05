@@ -660,6 +660,13 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         row = self.pool_rows[geometry][module]
 
         k_cache, v_cache = pool.kv_views(row)
+        if row == 0:
+            warmup = getattr(
+                getattr(module, "impl", None), "warmup_prefix_gather", None
+            )
+            if warmup is not None:
+                warmup(k_cache, v_cache, self.block_table_cols)
+                logger.info("Warmed cached-prefill KV gather on %s", k_cache.device)
         # A layout with scale planes hands them over; an FP4 (MXFP4 / NVFP4) pool has
         # none, its pages carry their own (the sparse impl takes the (data, scale)
         # views of them, mxfp4_pages.page_views).
