@@ -212,7 +212,9 @@ def _markov_block_persistent_kernel(
                 cnt_ptr + (2 * T * S) * _CL, 1, sem="relaxed", scope="gpu"
             )
             if started == nt - 1:
-                tl.atomic_xchg(cnt_ptr + (2 * T * S) * _CL, 0, sem="relaxed", scope="gpu")
+                tl.atomic_xchg(
+                    cnt_ptr + (2 * T * S) * _CL, 0, sem="relaxed", scope="gpu"
+                )
                 tl.atomic_add(ep_ptr, 1, sem="relaxed", scope="gpu")
         if c == ngrp - 1:
             got = tl.atomic_add(pubk + offs_row, tl.zeros([BLOCK_ROW], tl.int64), mask=row_mask,
