@@ -31,7 +31,10 @@ from _gitobj import (
 from triage import TEST_PATH
 
 ENV_NAME = re.compile(r"\bATOM_[A-Z0-9_]{3,}\b")
-CLI_FLAG = re.compile(r"(?<![\w-])--[a-z][a-z0-9]+(?:-[a-z0-9]+)+\b")
+# One segment or several, joined by `-` or `_`: 10 of the 81 flags in ATOM's
+# arg_utils.py are `--level` or `--kv_cache_dtype`. A flag counts only where a removed
+# line quotes it whole (`_removed_names`), so a bare word in prose is not one.
+CLI_FLAG = re.compile(r"(?<![\w-])--[a-z][a-z0-9]+(?:[-_][a-z0-9]+)*\b")
 PY_DEF_NAME = re.compile(
     r"^\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_]\w{3,})"
     r"|^([A-Z][A-Z0-9_]{3,})\s*[:=]|^\s*self\.([A-Za-z_]\w{3,})\s*[:=](?!=)"
@@ -78,6 +81,31 @@ class Reader:
         return self.spans[key]
 
 
+# Python 3.12 splits an f-string into FSTRING_START / _MIDDLE / _END with the
+# replacement fields tokenized as code in between (3.14's t-strings likewise); 3.11
+# gives one STRING token. Both read the whole literal as one string.
+STRING_OPENS = frozenset(["FSTRING_START", "TSTRING_START"])
+STRING_CLOSES = frozenset(["FSTRING_END", "TSTRING_END"])
+
+
+def _literals(toks, src):
+    """(type, text, start, end) for each comment and whole string literal."""
+    lines, opened = src.split("\n"), []
+    for tok in toks:
+        name = tokenize.tok_name.get(tok.type, "")
+        if name in STRING_OPENS:
+            opened.append(tok.start)
+        elif name in STRING_CLOSES and opened:
+            start = opened.pop()
+            if not opened:
+                (l0, c0), (l1, c1) = start, tok.end
+                body = "\n".join(lines[l0 - 1 : l1])
+                cut = len(body) - (len(lines[l1 - 1]) - c1)
+                yield tokenize.STRING, body[c0:cut], start, tok.end
+        elif not opened and tok.type in (tokenize.COMMENT, tokenize.STRING):
+            yield tok.type, tok.string, tok.start, tok.end
+
+
 def py_text_spans(src):
     """line -> [(col0, col1, is_text)] for comments and string literals. A string
     that is exactly one identifier (`os.getenv("ATOM_X")`, a dict key) is code."""
@@ -86,12 +114,9 @@ def py_text_spans(src):
         toks = list(tokenize.generate_tokens(io.StringIO(src).readline))
     except (tokenize.TokenError, IndentationError, SyntaxError):
         return None
-    for tok in toks:
-        if tok.type not in (tokenize.COMMENT, tokenize.STRING):
-            continue
-        ident = re.fullmatch(r"[rbuRBUfF]*(['\"]{1,3})[\w.-]*\1", tok.string)
-        is_text = tok.type == tokenize.COMMENT or not ident
-        (l0, c0), (l1, c1) = tok.start, tok.end
+    for kind, text, (l0, c0), (l1, c1) in _literals(toks, src):
+        ident = re.fullmatch(r"[rbuRBUfFtT]*(['\"]{1,3})[\w.-]*\1", text)
+        is_text = kind == tokenize.COMMENT or not ident
         for ln in range(l0, l1 + 1):
             start, end = c0 if ln == l0 else 0, c1 if ln == l1 else 10**6
             spans[ln].append((start, end, is_text))
@@ -192,10 +217,12 @@ def stale_tokens(diff_text, reader):
         # or a helper dropped from a test names nothing a user reads about.
         if not gate:
             continue
-        for ln, text in f["del"]:
+        # A deleted file has no head side (its removals sit at line 0): cite the line
+        # it had.
+        for (ln, text), (old_ln, _) in zip(f["del"], f["del_old"]):
             for t in _removed_names(path, text):
                 if not re.search(rf"(?<![\w-]){re.escape(t)}(?![\w-])", added_all):
-                    toks.setdefault(t, ("removed", path, ln))
+                    toks.setdefault(t, ("removed", path, ln or old_ln))
     _bound_attrs(reader, attrs, toks)
     return toks
 
@@ -349,18 +376,20 @@ def env_def_edits(diff_text):
     for path, f in diff_lines(diff_text).items():
         if path not in ENV_HOMES:
             continue
-        sides = (("old", sorted(f["del"]), 0), ("new", sorted(f["add"]), 1))
-        for side, rows, step in sides:
+        # Each side in diff order, numbered on its own side: a deleted run shares one
+        # head-side number, and sorting it by that number sorted it by text, which
+        # put `"ATOM_X": ...` (`"` < `#`) above its own comment block.
+        for side, rows in (("old", f["del_old"]), ("new", f["add"])):
             for i, (_, text) in enumerate(rows):
                 defined = {m.group(1) or m.group(2) for m in ENV_DEFINED.finditer(text)}
                 for tok in defined:
                     block, j = [text], i
                     # An entry's comment block: contiguous changed `#` lines right
-                    # above it (a deleted run shares one head-side number).
+                    # above it.
                     while (
                         path.endswith(".py")
                         and j > 0
-                        and rows[j - 1][0] == rows[j][0] - step
+                        and rows[j - 1][0] == rows[j][0] - 1
                         and rows[j - 1][1].strip().startswith("#")
                     ):
                         j -= 1

@@ -111,13 +111,15 @@ def diff_lines(diff_text):
     triage.parse() keeps the text only; these readers need line numbers on both
     sides. parse() is vendored, so it is not reshaped for them. Unlike parse(), a
     `--- x` / `+++ x` line inside a hunk is content (a removed `-- x` or an added
-    `++ x`), not a file header: headers come only before a file's first `@@`.
+    `++ x`), not a file header: headers come only before a file's first `@@`. A
+    deleted file's one hunk is `@@ -1,N +0,0 @@`: its new side starts at line 0,
+    so whether a line is inside a hunk is its own flag, not `newno == 0`.
     """
-    out, path, newno, oldno = {}, None, 0, 0
+    out, path, newno, oldno, in_hunk = {}, None, 0, 0, False
     for ln in diff_text.splitlines():
         m = re.match(r"^diff --git a/(\S+) b/(\S+)", ln)
         if m:
-            path, newno, oldno = m.group(2), 0, 0
+            path, newno, oldno, in_hunk = m.group(2), 0, 0, False
             out[path] = {"add": [], "del": [], "del_old": [], "hunks": []}
             continue
         if path is None:
@@ -128,8 +130,9 @@ def diff_lines(diff_text):
             newno = int(m.group(2)) if m else 1
             n = int(m.group(3)) if m and m.group(3) is not None else 1
             out[path]["hunks"].append((newno, newno + max(n, 1) - 1))
+            in_hunk = True
             continue
-        if newno == 0:
+        if not in_hunk:
             continue
         if ln.startswith("+"):
             out[path]["add"].append((newno, ln[1:]))
