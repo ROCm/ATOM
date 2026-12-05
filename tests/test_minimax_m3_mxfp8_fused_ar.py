@@ -422,13 +422,13 @@ def test_the_constructor_stores_each_gate_in_its_own_flag(
     monkeypatch.setattr(model, "GemmaRMSNorm", lambda *a, **kw: SimpleNamespace())
     monkeypatch.setattr(model, "_is_moe_layer", lambda config, layer_id: is_moe)
     monkeypatch.setattr(model, "_sparse_attention_layer_ids", lambda config: set())
-    monkeypatch.setattr(model, "_enable_tbo", lambda: False)
-    monkeypatch.setattr(model, "fused_ar_mxfp8_served", lambda: False)
     monkeypatch.setattr(
         model,
         "fused_allreduce_gemma_rms_norm_mxfp8_supported",
         lambda linear: supported[id(linear)],
     )
+    monkeypatch.setattr(model, "_enable_tbo", lambda: False)
+    monkeypatch.setattr(model, "fused_ar_mxfp8_served", lambda: False)
     config = SimpleNamespace(
         hidden_size=8, rms_norm_eps=1e-6, dense_intermediate_size=8
     )
