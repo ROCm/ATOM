@@ -53,7 +53,8 @@ def graph_widths(config) -> list[int]:
     """The row counts of the decode graphs: each captured batch size times a
     request's rows (its draft tokens and one); a capture list given in rows
     (a whole number of requests) is taken as is too."""
-    sizes = getattr(config.compilation_config, "cudagraph_capture_sizes", None) or []
+    compilation = getattr(config, "compilation_config", None)
+    sizes = getattr(compilation, "cudagraph_capture_sizes", None) or []
     spec = getattr(config, "speculative_config", None)
     per = 1 + (getattr(spec, "num_speculative_tokens", None) or 0)
     return sorted({int(s) * per for s in sizes} | {int(s) for s in sizes if s % per == 0})
