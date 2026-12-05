@@ -223,7 +223,7 @@ def dispatch_module(monkeypatch):
         (8, 0, False, True),
         (1, 2, False, True),
         (1, 4, False, True),
-        (1, 8, False, False),
+        (1, 8, False, True),
     ],
 )
 def test_indexer_default_and_explicit_override(
@@ -306,7 +306,7 @@ def test_workspace_is_shared_at_install_before_any_decode(
         ("0", 4, None, "0", False),
         ("1", 4, "unsupported geometry", "0", False),
         ("1", 4, None, "1", False),
-        ("1", 8, None, "0", False),
+        ("1", 8, None, "0", True),
     ],
 )
 def test_dp_native_install_is_local_and_explicit(

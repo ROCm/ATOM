@@ -374,7 +374,7 @@ def install_mono_decode(
         and standalone
         and hi_gate.mode() != "1"
         and config_refusal(atom_config) is not None
-        and config_refusal(atom_config, supported_dpa=(2, 4)) is None
+        and config_refusal(atom_config, supported_dpa=(2, 4, 8)) is None
     ):
         from atom.models.deepseek_v41.mono.indexer_dispatch import (
             MonoIndexerModel,

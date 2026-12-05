@@ -39,14 +39,15 @@ INDEXER_SHAPE = (ip.TOPK, ip.TOPK_BLOCKS, ip.BLOCK_ROWS, ip.HEADS, ip.DIM)
 
 
 def indexer_enabled(index_fp4, tp_size, *, dp_ranks=0):
-    """TP2/4 defaults on; TP8 and experimental DP2/4 require explicit opt-in."""
+    """TP2/4 defaults on; TP8 and DP attention over 2/4/8 ranks require explicit
+    opt-in."""
     return (
         index_fp4
         and envs.ATOM_DSV41_MONO_INDEXER
         and (tp_size != 8 or envs.is_set("ATOM_DSV41_MONO_INDEXER"))
         and (
             not dp_ranks
-            or dp_ranks in (2, 4)
+            or dp_ranks in (2, 4, 8)
             and envs.is_set("ATOM_DSV41_MONO_INDEXER")
         )
     )
