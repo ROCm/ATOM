@@ -80,7 +80,7 @@ def test_compiled_split_and_fused_bytes_equal_the_eager_split(
         lambda x: swiglu_oai.swiglu_oai_split(x, *ARGS), dynamic=True
     )(gate_up)
     assert torch.equal(compiled.view(torch.int16), split.view(torch.int16))
-    if swiglu_oai.get_gfx_runtime() in ("gfx1250", "gfx950"):
+    if swiglu_oai.get_gfx_runtime() in swiglu_oai._FUSED_ARCHS:
         fused = swiglu_oai.swiglu_oai_split_mxfp8(gate_up, *ARGS)
         for got, want in zip(fused, quantize_fp8(split)):
             assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
