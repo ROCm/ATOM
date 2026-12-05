@@ -485,6 +485,79 @@ async fn a_worker_registered_again_reads_only_the_store_it_reports_now() {
     worker.stop().await;
 }
 
+/// A store declared to the router (`--kv-storage-source`), as that of a vLLM engine's
+/// Mooncake Store connector, is read by the worker it names from the worker's registration
+/// to its removal, and stays for the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declared_store_is_read_by_the_vllm_worker_it_names() {
+    let admin_port = mooncake_admin(Arc::default(), Arc::default(), Duration::ZERO).await;
+    let admin = format!("http://127.0.0.1:{admin_port}");
+    let mut publisher = PubSocket::new();
+    let bound = publisher.bind("tcp://127.0.0.1:0").await.unwrap();
+    let port = bound.to_string().rsplit_once(':').unwrap().1.to_string();
+    let mut worker = MockWorker::new(MockWorkerConfig {
+        port: 0,
+        worker_type: WorkerType::Regular,
+        health_status: HealthStatus::Healthy,
+        response_delay_ms: 0,
+        fail_rate: 0.0,
+    });
+    let url = worker.start().await.unwrap();
+    let source = json!({"enable_kv_cache_events": true, "publisher": "zmq",
+        "endpoint": format!("tcp://*:{port}"), "replay_endpoint": null, "buffer_steps": 10000,
+        "hwm": 100000, "max_queue_size": 100000, "topic": ""});
+    worker.set_kv_event_sources(json!({"0": source})).await;
+    worker
+        .set_metrics(
+            r#"vllm:cache_config_info{block_size="128",effective_attention_block_size="128",engine="0"} 1.0"#,
+        )
+        .await;
+    let rule = json!({"key_prefix": "mock-model@tp_rank:0@pcp0@dcp0@pp_rank:0@group:4",
+        "seed": "0", "hash_block_tokens": 8, "block_tokens": 128});
+    let store = json!({"id": "p-store", "model": "mock-model",
+        "backend": {"mooncake_admin": [admin]}, "key_rule": {"vllm_block": rule},
+        "readers": ["http://127.0.0.1:*"]});
+    let mut config = TestRouterConfig::random(3997);
+    config.backend = BackendType::Vllm;
+    config.kv_events = true;
+    config.kv_storage_sources = vec![serde_json::from_value(store).unwrap()];
+    let ctx = AppTestContext::new_with_config(config, vec![]).await;
+    let app = ctx.create_app().await;
+
+    // Declared, the store is there before any worker reads it.
+    let unread = |stores: &Value| stores[0]["readers"] == json!([]);
+    let stores = storage_once(&app, unread).await;
+    assert_eq!(stores.as_array().map(Vec::len), Some(1));
+    let (status, added) = call(&app, "POST", "/workers", Some(json!({"url": url}))).await;
+    assert!(status.is_success(), "{status}");
+    let read = |stores: &Value| stores[0]["readers"] == json!([url]);
+    let stores = storage_once(&app, read).await;
+    let want = json!({"id": "p-store", "model_id": "mock-model",
+        "backend": {"mooncake_admin": [admin]}, "reader_patterns": ["http://127.0.0.1:*"],
+        "breaker_open": false,
+        "pools": [{"master": admin, "admin": admin, "tainted": false, "error": null}]});
+    for (key, value) in want.as_object().unwrap() {
+        assert_eq!(&stores[0][key], value, "{key}");
+    }
+    let shown = &stores[0]["key_rule"]["vllm_block"];
+    assert_eq!(
+        (
+            &shown["hash"],
+            &shown["hash_block_tokens"],
+            &shown["block_tokens"]
+        ),
+        (&json!("sha256"), &json!(8), &json!(128))
+    );
+
+    let id = added["worker_id"].as_str().unwrap();
+    let (status, _) = call(&app, "DELETE", &format!("/workers/{id}"), None).await;
+    assert!(status.is_success(), "{status}");
+    let stores = storage_once(&app, unread).await;
+    assert_eq!(stores[0]["id"], "p-store");
+    ctx.shutdown().await;
+    worker.stop().await;
+}
+
 /// The worker that served a request.
 async fn served_by(app: &Router, uri: &str, body: &Value) -> String {
     let request = Request::builder()

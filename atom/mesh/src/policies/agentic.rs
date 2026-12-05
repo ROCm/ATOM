@@ -1,5 +1,6 @@
 //! `agentic`: places each request on the worker (`url@rank`) with the lowest
-//! prefill cost, weighing the prefix the worker's GPU KV cache holds against the
+//! prefill cost, weighing the prefix the worker's GPU KV cache holds, and what its
+//! engine will load from the store it reads at `--kv-storage-weight`, against the
 //! prefill queued on it. [`AgenticCost`] scores snapshots and owns no state;
 //! [`AgenticPolicy`] feeds it live hits and load and reports the prefill charge.
 
@@ -46,9 +47,10 @@ impl Default for AgenticCost {
 pub struct Candidate {
     /// Index in the caller's worker list, preserved even after health filtering.
     pub worker_index: usize,
-    /// Leading prompt tokens the worker's GPU KV cache is estimated to hold.
-    /// `None` means unknown and receives no cache credit; `Some(0)` is a known
-    /// miss. Both stay eligible.
+    /// Leading prompt tokens the worker's GPU KV cache is estimated to hold, with
+    /// those its engine will load from the store it reads counted at
+    /// `--kv-storage-weight`. `None` means unknown and receives no cache credit;
+    /// `Some(0)` is a known miss. Both stay eligible.
     pub cached_tokens: Option<usize>,
     /// Tokens assigned to this worker whose prefill has not completed.
     pub inflight_prefill_tokens: usize,
@@ -56,7 +58,7 @@ pub struct Candidate {
     pub inflight_requests: usize,
 }
 
-/// A candidate's cost and the prefill charge to report on placement.
+/// The candidate selected: its cost, and the prompt tokens its credit does not cover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Selection {
     pub worker_index: usize,
@@ -138,10 +140,13 @@ enum Hits {
 
 /// The `agentic` routing policy.
 ///
-/// A request the KV event index can match takes its hits from the index. Others
-/// (without tokens, with media, or with no candidate's events indexed) take them
-/// from a text tree of the requests this policy placed, which only credits the
-/// healthy candidate holding the longest text match.
+/// A request the KV event index can match takes its hits from the index: what each
+/// worker's device cache holds, and, where a store counts (`--kv-storage-weight`), what
+/// its engine will load from the store it reads, counted at that weight. The worker
+/// selected is charged what it computes, the prompt less both. Others (without tokens,
+/// with media, or with no candidate's events indexed) take their hits from a text tree
+/// of the requests this policy placed, which only credits the healthy candidate holding
+/// the longest text match.
 #[derive(Debug)]
 pub struct AgenticPolicy {
     cost: AgenticCost,
@@ -256,18 +261,43 @@ impl LoadBalancingPolicy for AgenticPolicy {
         // The index cannot match media.
         let matchable = tokens.filter(|_| !info.carries_media);
         let provider = self.kv_events.get();
-        let index_hits = matchable
+        let device_hits = matchable
             .zip(provider)
             .map(|(tokens, provider)| provider.match_workers(tokens, workers))
             .filter(|hits| healthy.iter().any(|&idx| hits[idx].is_some()));
+        // Where a store counts, what each worker's engine will report cached once it has
+        // loaded what the store it reads holds past its device's: None where that store
+        // gave no answer. At a weight of 0, the default, no store is asked.
+        let store_weight = provider.map_or(0.0, |provider| provider.store_weight());
+        let reported = match (matchable.zip(provider), &device_hits) {
+            (Some((tokens, provider)), Some(device)) if store_weight > 0.0 => {
+                Some(provider.cached_tokens(tokens, workers, device).await)
+            }
+            _ => None,
+        };
+        // What a worker's engine will load from its store past the `device` tokens its
+        // device holds: nothing where no store counts, None where its store gave no answer.
+        let loads = |idx: usize, device: u32| match &reported {
+            Some(reported) => reported[idx].map(|cached| cached.saturating_sub(device)),
+            None => Some(0),
+        };
+        // A token the engine will load counts at the store's weight: what the workers are
+        // ranked by. The one selected is charged by what it will hold. A hit that counts
+        // for anything is credited one token at least, so that `miss` is of candidates
+        // that hold nothing the policy counts.
+        let credited = |idx: usize, device: u32| {
+            let stored = loads(idx, device).unwrap_or(0);
+            let credit = f64::from(device) + store_weight * f64::from(stored);
+            (credit.round() as usize).max(usize::from(credit > 0.0))
+        };
+        let index_hits: Option<Vec<Option<usize>>> = device_hits.as_ref().map(|hits| {
+            let credit =
+                |(idx, hit): (usize, &Option<u32>)| hit.map(|device| credited(idx, device));
+            hits.iter().enumerate().map(credit).collect()
+        });
         let tree = text.map(|_| self.tree(workers[healthy[0]].as_ref()));
         let (source, hits) = match (index_hits, text.zip(tree.as_deref())) {
-            (Some(hits), _) => (
-                Hits::Index,
-                hits.into_iter()
-                    .map(|hit| hit.map(|tokens| tokens as usize))
-                    .collect(),
-            ),
+            (Some(hits), _) => (Hits::Index, hits),
             (None, Some((text, tree))) => (
                 Hits::Text,
                 text_hits(tree, text, prompt_tokens, workers, &healthy),
@@ -302,13 +332,30 @@ impl LoadBalancingPolicy for AgenticPolicy {
             .max()
             .unwrap_or(0);
         let reused = prompt_tokens - selection.uncached_tokens;
+        // The selected worker computes what neither its device cache holds nor its engine
+        // loads from its store, and its queue is charged that alone: a load waits on a
+        // store while the GPU serves others. Its engine reports both cached. A store that
+        // did not answer is taken to hold nothing, and the decision then carries no
+        // estimate: what the engine loads from it is not known.
+        let held = (device_hits.as_ref()).and_then(|hits| hits[selection.worker_index]);
+        let loaded = held.map(|device| loads(selection.worker_index, device));
+        let cached = match (held, loaded) {
+            (Some(device), Some(loaded)) => {
+                (device as usize + loaded.unwrap_or(0) as usize).min(prompt_tokens)
+            }
+            _ => reused,
+        };
         let ratio =
             |tokens: usize| (prompt_tokens > 0).then(|| tokens as f64 / prompt_tokens as f64);
+        let answered = loaded.is_none_or(|loaded| loaded.is_some());
+        let estimate = ratio(cached).filter(|_| answered);
         let selected_known = hits[selection.worker_index].is_some();
         let (branch, estimated_hit_ratio) = match source {
-            Hits::Index if longest == 0 => ("miss", ratio(0).filter(|_| selected_known)),
-            Hits::Index if reused == longest => ("hit", ratio(reused)),
-            Hits::Index => ("relocate", ratio(reused).filter(|_| selected_known)),
+            Hits::Index if longest == 0 => ("miss", estimate.filter(|_| selected_known)),
+            // Another candidate is credited more: its queue outweighed the reuse, whatever
+            // the selected one loads.
+            Hits::Index if reused != longest => ("relocate", estimate.filter(|_| selected_known)),
+            Hits::Index => ("hit", estimate),
             Hits::Text if longest == 0 => ("text_miss", None),
             Hits::Text if reused == longest => ("text_hit", ratio(reused)),
             Hits::Text => ("text_relocate", None),
@@ -320,7 +367,7 @@ impl LoadBalancingPolicy for AgenticPolicy {
                 .then(|| ratio(longest))
                 .flatten(),
             estimated_hit_ratio,
-            prefill_tokens: Some(selection.uncached_tokens),
+            prefill_tokens: Some(prompt_tokens - cached),
         };
         (Some(selection.worker_index), decision)
     }
@@ -344,6 +391,8 @@ impl LoadBalancingPolicy for AgenticPolicy {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use rand::{rngs::StdRng, SeedableRng};
 
     use super::*;
@@ -462,13 +511,20 @@ mod tests {
     }
 
     /// The KV event index's hits by worker URL (unlisted workers are not indexed),
-    /// recording the prompts routed to each worker.
+    /// recording the prompts routed to each worker. With a `weight` above 0 it answers for
+    /// the stores too: `stored` is what the store a listed worker reads holds of the
+    /// prompt's start, None where that store gives no answer; a worker it does not list
+    /// reads none.
     #[derive(Debug, Default)]
     struct Index {
         hits: Vec<(&'static str, u32)>,
         routed: std::sync::Mutex<Vec<(usize, String)>>,
+        weight: f64,
+        stored: Vec<(&'static str, Option<u32>)>,
+        asked: AtomicUsize,
     }
 
+    #[async_trait]
     impl PrefixMatchProvider for Index {
         fn match_workers(&self, _tokens: &[u32], workers: &[Arc<dyn Worker>]) -> Vec<Option<u32>> {
             let hit = |w: &Arc<dyn Worker>| self.hits.iter().find(|(url, _)| *url == w.url());
@@ -482,11 +538,47 @@ mod tests {
             let routed = (tokens.len(), worker.url().to_string());
             self.routed.lock().unwrap().push(routed);
         }
+
+        async fn cached_tokens(
+            &self,
+            _tokens: &[u32],
+            workers: &[Arc<dyn Worker>],
+            device: &[Option<u32>],
+        ) -> Vec<Option<u32>> {
+            self.asked.fetch_add(1, Ordering::Relaxed);
+            let read = |w: &Arc<dyn Worker>| self.stored.iter().find(|(url, _)| *url == w.url());
+            let cached = |(worker, device): (&Arc<dyn Worker>, &Option<u32>)| {
+                let device = (*device)?;
+                match read(worker) {
+                    Some(&(_, held)) => held.map(|held| held.max(device)),
+                    None => Some(device),
+                }
+            };
+            workers.iter().zip(device).map(cached).collect()
+        }
+
+        fn store_weight(&self) -> f64 {
+            self.weight
+        }
     }
 
     fn index(hits: Vec<(&'static str, u32)>) -> Arc<Index> {
         Arc::new(Index {
             hits,
+            ..Index::default()
+        })
+    }
+
+    /// The index's hits with stores that count `weight` a token: `stored` as `Index` has it.
+    fn stored(
+        hits: Vec<(&'static str, u32)>,
+        weight: f64,
+        stored: Vec<(&'static str, Option<u32>)>,
+    ) -> Arc<Index> {
+        Arc::new(Index {
+            hits,
+            weight,
+            stored,
             ..Index::default()
         })
     }
@@ -564,6 +656,118 @@ mod tests {
         assert_eq!(decide(&policy, &workers, &info).await, none);
     }
 
+    /// What a worker's engine will load from the store it reads counts at the store's
+    /// weight, past what its device cache holds, and the worker selected is charged what
+    /// it computes: the prompt less what it holds and loads.
+    #[tokio::test]
+    async fn tokens_a_worker_loads_from_its_store_count_at_the_storage_weight() {
+        let workers = workers();
+        let tokens: Vec<u32> = (0..100).collect();
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        // The store both workers read holds the prompt's first 80 tokens; a's device cache
+        // holds 20 and b's 60.
+        let decided = |weight: f64, answers: bool| {
+            let (workers, info) = (&workers, &info);
+            async move {
+                let held = answers.then_some(80);
+                let index = stored(vec![(A, 20), (B, 60)], weight, vec![(A, held), (B, held)]);
+                let policy = agentic(512, Some(&index));
+                let outcome = decide(&policy, workers, info).await;
+                (outcome, index.asked.load(Ordering::Relaxed))
+            }
+        };
+        // At half a token each: 20 + 0.5 × 60 = 50 on a, 60 + 0.5 × 20 = 70 on b. b loads
+        // the 20 and computes 20, and its engine reports 80 cached. The stores are asked
+        // once.
+        let loads = (Some(1), "hit", Some(0.8), Some(20));
+        assert_eq!(decided(0.5, true).await, (loads, 1));
+        // At 1 a load is as good as a device hit: both are credited 80, and either is a
+        // `hit` charged 20.
+        let ((_, branch, estimate, charged), _) = decided(1.0, true).await;
+        assert_eq!((branch, estimate, charged), ("hit", Some(0.8), Some(20)));
+        // At 0, the default, no store is asked.
+        let on_device = (Some(1), "hit", Some(0.6), Some(40));
+        assert_eq!(decided(0.0, true).await, (on_device, 0));
+        // A store that gives no answer counts for nothing, and the decision has no
+        // estimate: b by what its device holds.
+        let unanswered = (Some(1), "hit", None, Some(40));
+        assert_eq!(decided(0.5, false).await, (unanswered, 1));
+    }
+
+    /// A worker selected because the queue of one that is credited more outweighs the
+    /// reuse is a `relocate`, whatever it loads from its store.
+    #[tokio::test]
+    async fn a_worker_selected_over_one_that_holds_more_is_a_relocation_whatever_it_loads() {
+        let workers = workers();
+        let tokens: Vec<u32> = (0..100).collect();
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        // The store holds the prompt's first 30 tokens. a holds 20 on its device and loads
+        // the 10 that follow: 25 at half a token each, 75 to pay. b holds 60 and loads
+        // nothing, with 50 queued: 90.
+        let held = vec![(A, Some(30)), (B, Some(30))];
+        let index = stored(vec![(A, 20), (B, 60)], 0.5, held);
+        let policy = agentic(512, Some(&index));
+        workers[1].charge_prefill_tokens(50);
+        let relocate = (Some(0), "relocate", Some(0.3), Some(70));
+        assert_eq!(decide(&policy, &workers, &info).await, relocate);
+        workers[1].release_prefill_tokens(50);
+        // Without the queue b is selected for what its device holds.
+        let on_device = (Some(1), "hit", Some(0.6), Some(40));
+        assert_eq!(decide(&policy, &workers, &info).await, on_device);
+    }
+
+    /// A worker the index does not know is credited nothing, whatever the store it reads
+    /// holds: selected, it is charged the whole prompt and the decision has no estimate.
+    #[tokio::test]
+    async fn a_worker_the_index_does_not_know_is_credited_nothing_of_its_store() {
+        let workers = workers();
+        let tokens: Vec<u32> = (0..100).collect();
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        // The store both read holds the prompt's first 80 tokens. a holds 20 on its device
+        // and loads 60: 50 at half a token each. The index has nothing of b.
+        let held = vec![(A, Some(80)), (B, Some(80))];
+        let index = stored(vec![(A, 20)], 0.5, held);
+        let policy = agentic(512, Some(&index));
+        let loads = (Some(0), "hit", Some(0.8), Some(20));
+        assert_eq!(decide(&policy, &workers, &info).await, loads);
+        // With 60 queued on a, b costs less: the whole prompt to compute.
+        workers[0].charge_prefill_tokens(60);
+        let unknown = (Some(1), "relocate", None, Some(100));
+        assert_eq!(decide(&policy, &workers, &info).await, unknown);
+        workers[0].release_prefill_tokens(60);
+    }
+
+    /// Tokens that count for less than half a token are still held: the worker that loads
+    /// them is not a `miss`, whose estimate is of nothing.
+    #[tokio::test]
+    async fn a_hit_that_counts_for_less_than_a_token_is_not_a_miss() {
+        let workers = workers();
+        let tokens: Vec<u32> = (0..100).collect();
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        // 16 tokens in the store a reads, at 0.02 each: 0.32 of a token. b reads none.
+        let index = stored(vec![(A, 0), (B, 0)], 0.02, vec![(A, Some(16))]);
+        let policy = agentic(512, Some(&index));
+        let loads = (Some(0), "hit", Some(0.16), Some(84));
+        assert_eq!(decide(&policy, &workers, &info).await, loads);
+        // With nothing held anywhere it is a miss, of which the estimate is 0.
+        let index = stored(vec![(A, 0), (B, 0)], 0.02, vec![]);
+        let policy = agentic(512, Some(&index));
+        let (_, branch, estimate, charged) = decide(&policy, &workers, &info).await;
+        assert_eq!((branch, estimate, charged), ("miss", Some(0.0), Some(100)));
+    }
+
     #[tokio::test]
     async fn requests_the_index_cannot_match_fall_back_to_the_text_tree() {
         let workers = workers();
@@ -592,8 +796,9 @@ mod tests {
         workers[1].set_healthy(true);
 
         // Media, and tokens without indexed events, use the tree too, with the tokens
-        // as the prompt; only the request without media predicts its blocks.
-        let index = index(vec![]);
+        // as the prompt; only the request without media predicts its blocks. No store is
+        // asked for them, at a weight above 0 either.
+        let index = stored(vec![], 0.5, vec![(A, Some(80)), (B, Some(80))]);
         let policy = agentic(512, Some(&index));
         let tokens: Vec<u32> = (0..10).collect();
         let media = SelectWorkerInfo {
@@ -627,5 +832,6 @@ mod tests {
             decide(&policy, &workers, &Default::default()).await,
             nothing
         );
+        assert_eq!(index.asked.load(Ordering::Relaxed), 0);
     }
 }
