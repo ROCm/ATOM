@@ -122,9 +122,6 @@ def draft_window_refusal(config: Any) -> str | None:
         PD_TRANSFER_BACKENDS,
         KVConnectorFactory,
     )
-    from atom.kv_transfer.disaggregation.staging_config import (
-        minimax_landing_admitted,
-    )
 
     if not KVConnectorFactory.topology_keeps_draft_window_state(config):
         unmoved = [
@@ -141,11 +138,6 @@ def draft_window_refusal(config: Any) -> str | None:
         return (
             "an offload tier that cannot keep the window (LMCache) would load "
             "a hit without it; use the Mooncake Store or no offload tier"
-        )
-    if minimax_landing_admitted(config):
-        return (
-            "ATOM_PD_MINIMAX_LANDING stages PAGE units only and does not move "
-            "the ring; unset it (and ATOM_PD_SEND_PROCESS)"
         )
     heads = config.speculative_config.draft_model_hf_config.num_key_value_heads
     transfers = any(

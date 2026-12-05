@@ -146,6 +146,11 @@ REGISTERED = (
     "_block_region_roles", "_block_head_major_runs", "_block_unit_specs",
     "_block_region_consumer_indices",
 )  # fmt: skip
+# Taken too where the harness stage has slot regions (a draft ring).
+SLOT_STATE = (
+    "_has_slot_regions", "_slot_region_consumer_indices", "_slot_region_tp_segments",
+    "_slot_region_tp_replicated",
+)  # fmt: skip
 
 
 def created_state(h, monkeypatch):
@@ -160,6 +165,9 @@ def created_state(h, monkeypatch):
     monkeypatch.setattr(mc.zmq, "Context", context)
     for key in REGISTERED:
         setattr(stage, key, getattr(h.c, key))
+    for key in SLOT_STATE:
+        if hasattr(h.c, key):
+            setattr(stage, key, getattr(h.c, key))
     stage._side_channel_port = free_port()
     stage._transfers_state = False
     specs = []
@@ -176,13 +184,16 @@ SERVED = (
 )  # fmt: skip
 
 
-def as_child(h, monkeypatch, ready=("xfer-a",), keep=16):
+def as_child(h, monkeypatch, ready=("xfer-a",), keep=16, slots=()):
     """The send process's connector, built by `create` from the harness stage's
     state; it becomes ``h.c``."""
     monkeypatch.setattr(mc, "KV_CACHE_READY_EXPIRED_MAX", keep)
     done = []
     c = sp._connector_class().create(
-        created_state(h, monkeypatch), dict(enumerate(h.src_views)), done.append
+        created_state(h, monkeypatch),
+        dict(enumerate(h.src_views)),
+        done.append,
+        slots,
     )
     c._done_ids = done
     c._ready.mark(ready)
@@ -197,7 +208,15 @@ def as_child(h, monkeypatch, ready=("xfer-a",), keep=16):
 
 
 def prepare(
-    h, monkeypatch, *, child, fault=None, ready=("xfer-a",), keep=16, deadline_s=60
+    h,
+    monkeypatch,
+    *,
+    child,
+    fault=None,
+    ready=("xfer-a",),
+    keep=16,
+    deadline_s=60,
+    slots=(),
 ):
     """A write request for ``_execute_transfer``, in process or in the send
     process's connector; ``go()`` runs it and returns what it did."""
@@ -208,7 +227,7 @@ def prepare(
     # Only a TP-TP stage keeps saved prefills; a PP stage writes from the request.
     saved = {"xfer-a": prefill} if len(h.partition) == 1 else {}
     if child:
-        c = as_child(h, monkeypatch, ready, keep)
+        c = as_child(h, monkeypatch, ready, keep, slots)
         c.cache_saved_prefills(saved)
     else:
         c = h.c
@@ -357,6 +376,65 @@ def test_a_transfer_without_a_head_cut_fails_closed_with_no_write(monkeypatch, c
     assert "is not from staging" in caplog.text
     assert not got["writes"] and not got["ready"]
     assert got["done"] == [write_done(LAST[0], False, [])]
+
+
+@pytest.mark.parametrize("child", [False, True])
+@pytest.mark.parametrize("rank", [0, 3])
+def test_the_last_stage_lands_its_pages_then_writes_its_ring_before_write_done(
+    child, rank, monkeypatch
+):
+    """A DSpark draft ring (a slot region) beside landed PAGEs: the PAGEs land,
+    the ring's decode-rank cut goes direct, and only then the write-done."""
+    h = Harness(LAST, rank)
+    ring = torch.arange(3 * 128).remainder(251).to(torch.uint8)  # 3 slots, TP1
+    dst_ring = torch.zeros(5 * 32, dtype=torch.uint8)  # 5 slots, TP4
+    # What registration and `_init_transfer_state` set, beside the harness's.
+    h.c._fp4_index_layout, h.c._gather_slot = False, None
+    h.c._block_regions, h.c._swa_block_regions = [], []
+    h.c._has_slot_regions = True
+    h.c._slot_regions = [(ring.data_ptr(), 128)]
+    h.c._slot_region_consumer_indices = [0]
+    h.c._slot_region_tp_segments = [(64, 64)]
+    h.c._slot_region_tp_replicated = [False]
+    h.req.update(
+        has_slot_regions=True,
+        src_slot_index=2,
+        dst_slot_index=4,
+        write_nonce=3,
+        consumer_block_base_addrs=h.req.pop("consumer_base_addrs"),
+        consumer_slot_base_addrs=[dst_ring.data_ptr()],
+        consumer_slot_bps=[32],
+    )
+    order, page_write = [], h.c.transfer_engine.batch_transfer_sync_write
+
+    def write(target, srcs, dsts, sizes):
+        if len(srcs) and ring.data_ptr() <= srcs[0] < ring.data_ptr() + ring.numel():
+            order.append("ring")
+            for src, dst, n in zip(srcs, dsts, sizes):
+                byte_view([dst_ring], dst, n).copy_(byte_view([ring], src, n))
+            return 0
+        return page_write(target, srcs, dsts, sizes)
+
+    h.c.transfer_engine = SimpleNamespace(batch_transfer_sync_write=write)
+    slots = [(ring.data_ptr(), ring.numel(), 128)]
+    go = prepare(h, monkeypatch, child=child, slots=slots if child else ())
+    inner = h.c._send_on_socket
+    h.c._send_on_socket = lambda addr, parts, repeat=1: (
+        order.append(parts[0]),
+        inner(addr, parts, repeat),
+    )
+    got = go()
+    landed = h.req["_landed_slots"]
+    assert landed and got["done"] == [write_done(LAST[0], True, landed)]
+    assert order == [mc.MSG_LANDING_READY] * len(landed) + ["ring", mc.MSG_WRITE_DONE]
+    assert not h.finished  # the decode settles on the write-done
+    h.recv.stage_done(21, LAST[0], 3, True, landed)
+    h.pump()
+    assert h.finished == [(21, False)]
+    h.check(SRC, DST)
+    want = ring[2 * 128 :].view(2, 4, 16)[:, rank].reshape(-1)
+    assert torch.equal(dst_ring[4 * 32 : 5 * 32], want)
+    assert not dst_ring[: 4 * 32].any()
 
 
 # ---- T2: KV readiness through the stage's READY ----
@@ -755,11 +833,15 @@ def test_a_pp_stage_keeps_no_saved_prefill(send_process, pp_rank):
         stage._send_process.saved.assert_not_called()
 
 
-@pytest.mark.parametrize("extra", [None, "slot", "window", "index", "host"])
+@pytest.mark.parametrize(
+    "extra", [None, "ring", "slot staging", "window", "index", "host"]
+)
 def test_registration_sends_staged_pages_only(extra, monkeypatch):
     stage = send_stage()
     started = []
-    monkeypatch.setattr(sp, "start", lambda c, views: started.append(views) or "link")
+    monkeypatch.setattr(
+        sp, "start", lambda c, views, *slots: started.append((views, slots)) or "link"
+    )
     view = SimpleNamespace(
         is_cuda=extra != "host", dtype=torch.uint8, is_contiguous=lambda: True
     )
@@ -768,13 +850,18 @@ def test_registration_sends_staged_pages_only(extra, monkeypatch):
         block_regions=["r0", "r1"],
         swa_block_regions=["w"] if extra == "window" else [],
         index_staging_region="i" if extra == "index" else None,
+        staging_region="s" if extra == "slot staging" else None,
+        slot_regions=["ring"] if extra == "ring" else [],
+        num_slots=3,
     )
-    stage._has_slot_regions = extra == "slot"
-    if extra is None:
+    stage._has_slot_regions = extra in ("ring", "slot staging")
+    if extra in (None, "ring"):
         stage._register_and_serve(tt)
-        assert stage._send_process == "link" and list(started[0]) == [0, 1]
+        views, slots = started[0]
+        assert stage._send_process == "link" and list(views) == [0, 1]
+        assert slots == (tt.slot_regions, 3)
     else:
-        with pytest.raises(RuntimeError, match="staged PAGE regions only"):
+        with pytest.raises(RuntimeError, match="staged PAGE regions and slot"):
             stage._register_and_serve(tt)
 
 
@@ -785,7 +872,7 @@ def test_registration_hands_the_pool_to_the_send_process_and_registers_nothing(
     stage.transfer_engine = MagicMock()  # where a NIC registration would land
     started = []
     monkeypatch.setattr(
-        sp, "start", lambda c, views: started.append((c, views)) or "link"
+        sp, "start", lambda c, views, *slots: started.append((c, views)) or "link"
     )
     view = SimpleNamespace(is_cuda=True, dtype=torch.uint8, is_contiguous=lambda: True)
     pages = (ctypes.c_ubyte * 48)()

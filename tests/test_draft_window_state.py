@@ -752,10 +752,12 @@ def test_the_store_or_no_offload_tier_keeps_the_window(kv_transfer_config):
     assert dw.draft_window_refusal(_transferring(kv_transfer_config)) is None
 
 
-def test_the_minimax_landing_is_refused(monkeypatch):
-    """The head-cut staging and landing move PAGE units only."""
+def test_the_minimax_landing_keeps_the_window(monkeypatch):
+    """The head-cut staging and landing move the PAGEs; the ring goes as slot
+    regions beside them, in or out of a send process."""
     monkeypatch.setenv("ATOM_PD_MINIMAX_LANDING", "1")
-    assert "ATOM_PD_MINIMAX_LANDING" in dw.draft_window_refusal(_transferring(PRODUCER))
+    monkeypatch.setenv("ATOM_PD_SEND_PROCESS", "1")
+    assert dw.draft_window_refusal(_transferring(PRODUCER)) is None
 
 
 @pytest.mark.parametrize(
