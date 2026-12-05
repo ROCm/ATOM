@@ -416,14 +416,17 @@ def test_the_forward_monitor_hands_the_pass_token_counts_on(monkeypatch):
     seen = []
     monitor = types.SimpleNamespace(
         on_forward_start=lambda: None,
-        on_forward_end=lambda dummy, pure_prefill, prefill, decode: seen.append(
-            (pure_prefill, prefill, decode)
+        on_forward_end=lambda dummy, pure_prefill, dp_tokens, prefill, decode: (
+            seen.append((pure_prefill, prefill, decode))
         ),
     )
     manager = types.SimpleNamespace(
         live_metadata=object(),
         monitor=monitor,
-        on_forward_pass_end=lambda has_prefill, dp_any: flags.append(has_prefill),
+        decode_stats=False,
+        on_forward_pass_end=lambda has_prefill, dp_any, dp_group_tokens=None: (
+            flags.append(has_prefill)
+        ),
     )
     flags = []
     monkeypatch.setattr(eplb, "_MANAGER", manager)
@@ -438,7 +441,7 @@ def test_the_forward_monitor_hands_the_pass_token_counts_on(monkeypatch):
             total_tokens_num_prefill=prefill,
             total_tokens_num_decode=decode,
         )
-        _forward(object(), batch)
+        _forward(types.SimpleNamespace(step_dp_sync=None), batch)
     assert seen == [(False, 0, 8), (True, 8, 0), (False, 8, 8)]
     # The step gate advances on any prefill tokens, mixed passes included.
     assert flags == [False, True, True]

@@ -557,7 +557,6 @@ def _use_decode_capacity(
     )
 
 
-
 def _max_tokens_hint(fc, *, pcp_merge: bool) -> int | None:
     """This step's max rows over the DP group, identical on every EP rank.
 
