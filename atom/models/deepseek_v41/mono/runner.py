@@ -19,6 +19,7 @@ the layer or the step); before an Engram layer the original Engram runs.
 
 import logging
 import math
+import os
 import struct
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -55,6 +56,7 @@ from atom.models.deepseek_v41.mono.check import (
 from atom.models.deepseek_v41.mono.compress_launch import MonoCompressor
 from atom.models.deepseek_v41.mono.config import MAX_MOE_ROWS, MAX_ROWS, indexer_enabled
 from atom.mono.dsa_indexer.paged.build import LIVE_ALL
+from atom.models.deepseek_v41.mono.config import INDEXER_APART_MIN_ROWS
 from atom.models.deepseek_v41.mono.draft_ctx_launch import MonoDraftContext
 from atom.models.deepseek_v41.mono.engram_launch import MonoEngram
 from atom.models.deepseek_v41.mono.head_launch import bind_lm_head
@@ -301,6 +303,13 @@ class V41MonoDecodeRunner:
         )
         if self.indexer_apart and indexer_workspace is None:
             raise MonoUnsupported("standalone indexer requires its installed workspace")
+        # the narrowest whole-layer step the indexer runs apart (``_apart``)
+        self.apart_min = int(
+            os.environ.get(
+                "ATOM_V41_INDEXER_APART_MIN",
+                INDEXER_APART_MIN_ROWS.get(config.tensor_parallel_size, 0),
+            )
+        )
         self.index_layout = (
             get_current_atom_config().index_cache_layout if index_fp4 else "fp8"
         )
@@ -653,6 +662,12 @@ class V41MonoDecodeRunner:
         draft's: its stages, ``DraftMonoRunner``)."""
         return list(zip(self.model.topology, self.model.layers))
 
+    def _apart(self, s: int) -> bool:
+        """Whether an s-row step runs the indexer apart (its own launch,
+        ``indexer_apart``): under DP attention every width, else from
+        ``apart_min`` rows (narrower steps score in the layer kernels)."""
+        return self.indexer_apart and (self.dp > 1 or s >= self.apart_min)
+
     def _layer_keys(self, s: int, numa: bool = True) -> list:
         """K1's build of every layer for an s-row step (``numa`` False: before
         the step's dual table, which these builds' layouts decide)."""
@@ -664,7 +679,7 @@ class V41MonoDecodeRunner:
                 fold=spec.layer_id != 0 and block.engram is None,
                 embed_in=spec.layer_id == 0,
                 feeds_index=spec.mode in _FEEDS_INDEX,
-                indexer_apart=self.indexer_apart and bool(self.index_bound_max),
+                indexer_apart=self._apart(s) and bool(self.index_bound_max),
                 index_fp4=self.index_fp4,
                 aux=spec.layer_id in self.aux.layer_ids,
                 tp=self.tp,
@@ -773,7 +788,7 @@ class V41MonoDecodeRunner:
         its scorer in the launch (a candidate producer's table follows it,
         ``_candidate_table``); ``feeds_index`` without an indexer is a
         compressor's alone."""
-        if self.indexer_apart and key.feeds_index:
+        if self._apart(s) and key.feeds_index:
             return False
         compresses = bool(spec.ratio) and block.attn.compressor is not None
         indexes = block.attn.indexer is not None
@@ -799,14 +814,14 @@ class V41MonoDecodeRunner:
             and not self._tok_par(s)
             and s < INDEX_LAYER_BELOW.get(self.tp, 0)
         )
-        if self.indexer_apart and fused_index:
+        if self._apart(s) and fused_index:
             return kl.layer_quarters(key, s)
         return key
 
     def _post_key(self, s: int, numa: bool = True) -> k2.LayerPostBuild:
         return k2.LayerPostBuild(
             tokens=s,
-            index_bound_max=0 if self.indexer_apart else self.index_bound_max,
+            index_bound_max=0 if self._apart(s) else self.index_bound_max,
             index_fp4=self.index_fp4,
             index_mfma=self.index_layout == FP4_MFMA,
             experts=self.experts,
@@ -833,7 +848,7 @@ class V41MonoDecodeRunner:
         post_key = self._post_key(s)
         indexer = (
             ki.build_indexer(self._indexer_key(s))
-            if self.indexer_apart and self.index_bound_max
+            if self._apart(s) and self.index_bound_max
             else None
         )
         indexer_local = (
@@ -1098,7 +1113,9 @@ class V41MonoDecodeRunner:
         self.walk_plans = (
             {
                 ratio: torch.zeros(
-                    (BLOCKS if self.indexer_apart else BLOCKS + s),
+                    # a fused width's shares past the tasks (every width apart:
+                    # the tasks alone)
+                    (BLOCKS if self._apart(1) else BLOCKS + s),
                     4,
                     device=dev,
                     dtype=torch.int32,
@@ -1191,7 +1208,7 @@ class V41MonoDecodeRunner:
             ranges.append((buf.data_ptr(), align(nbytes(s))))
         peer = (
             self.peers.bytes.nbytes
-            if self.indexer_apart
+            if self._apart(s)
             else max(
                 peer_bytes(s * self.dp, self.moe_dims), peer_bytes(s, Dims(self.tp))
             )
@@ -1248,7 +1265,7 @@ class V41MonoDecodeRunner:
         rows_staged = metadata.engram_embeddings
         if getattr(rows_staged, "stage", None) is not None:
             rows_staged.join()
-        if self.indexer_apart:
+        if self._apart(rows):
             index_key = self._indexer_key(rows)
             resets, split_resets = self._index_reset_buffers(index_key)
             write_indexer_meta(
