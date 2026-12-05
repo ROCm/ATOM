@@ -4032,8 +4032,6 @@ class Config:
         # Keep mixed attention dispatch/metadata artifacts separate from runs
         # that only admit homogeneous batches.
         factors.append(self.enable_mixed_prefill_decode)
-        # A column-sharded MiniMax-M3 DSpark fc adds an all-gather to the graph.
-        factors.append(bool(envs.ATOM_M3_DRAFT_FC_SHARDED))
         factors.append(self.index_cache_dtype)
         # DeepSeek-V4.1 decoder SWA bounded replay compiles the backbone as two
         # graphs (early + late layers) instead of one; both compile under the
