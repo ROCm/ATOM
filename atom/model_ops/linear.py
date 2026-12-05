@@ -1459,13 +1459,6 @@ class LinearBase(nn.Module):
                     self.weight_scale.data = shuffle_mxfp8_bpreshuffle_scale(
                         self.weight_scale.data
                     )
-                    if self.weight.dtype == torch.float8_e4m3fn and self.bias is None:
-                        from atom.model_ops.mxfp8_decode_linear import prepare
-
-                        # None unless aiter has decode rows for this shape (gfx950)
-                        self._mxfp8_decode_scale = prepare(
-                            self.weight, self.weight_scale
-                        )
             return
         if self.weight.numel() == 0:
             return
@@ -1698,17 +1691,6 @@ class LinearBase(nn.Module):
             envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE
         )
 
-    def release_weight_memory(self) -> None:
-        """Rollout sleep that discards the weights (``MemoryManagerMixin``): drop the
-        MXFP8 decode GEMM's scale copy (``mxfp8_decode_linear.prepare``), GPU memory
-        outside the parameters. The route stays off after the wake: the copy is
-        derived from the weights, so only a load (``process_weights_after_loading``)
-        builds it again."""
-        self._mxfp8_decode_scale = None
-
-    def resume_weight_memory(self) -> None:
-        """Nothing to restore: the parameters are placeholders until a load."""
-
     @mark_trace
     def forward(
         self,
@@ -1738,17 +1720,6 @@ class LinearBase(nn.Module):
         if self.runs_bf16:
             assert x_scale is None, "the BF16 fallback takes unquantized input"
             y = tgemm.mm(x, self.weight, self.bias, otype=otype)
-        elif (
-            x_scale is None
-            and otype == dtypes.bf16
-            and x.dtype == torch.bfloat16
-            and getattr(self, "_mxfp8_decode_scale", None) is not None
-        ):
-            from atom.model_ops.mxfp8_decode_linear import mxfp8_decode_linear
-
-            y = mxfp8_decode_linear(
-                x, self.weight, self.weight_scale, self._mxfp8_decode_scale
-            )
         elif self.native_a8_group_rows is not None:
             from atom.model_ops.blockscale import native_quant_linear
 
