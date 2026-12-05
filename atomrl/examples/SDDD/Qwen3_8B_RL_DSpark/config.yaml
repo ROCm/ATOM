@@ -1,19 +1,20 @@
 # Synchronous online DSpark co-training example.
-# Draft checkpoint/refit and synchronous level-2 sleep lifecycle are enabled.
-# This config has not been validated on GPU.
+# One TP1 ATOM replica is colocated with each of eight FSDP2 actor ranks.
+# Checkpoint save/resume is disabled because distributed online-draft
+# checkpointing is not supported yet. This config has not been validated on GPU.
 
 cluster:
   num_nodes: 1
-  gpus_per_node: 1
+  gpus_per_node: 8
 
 controller:
   ray:
     enabled: true
     actor:
-      num_workers: 1
+      num_workers: 8
       dispatch_mode: dp_compute_proto
-    # No dedicated rollout workers: training and rollout use the same GPU
-    # sequentially.
+    # No dedicated rollout workers: each actor and its ATOM replica use the
+    # same GPU sequentially.
     rollout:
       num_workers: 0
 
@@ -21,10 +22,12 @@ policy:
   model_name: Qwen/Qwen3-8B
   training_backend: fsdp2
   generation_backend: atom
-  max_total_sequence_length: 4096
-  max_response_length: 2048
-  train_global_batch_size: 8
+  max_total_sequence_length: 5120
+  max_response_length: 4096
+  train_global_batch_size: 64
+  gen_batch_size: 24
   train_micro_batch_size: 1
+  max_token_len_per_gpu: 5120
   learning_rate: 1.0e-6
   training:
     optimizer_dtype: bf16
@@ -36,7 +39,8 @@ policy:
     atom_cfg:
       transport: ray_http
       tensor_parallel_size: 1
-      max_model_len: 4096
+      data_parallel_size: 1
+      max_model_len: 5120
       kv_cache_dtype: bf16
       gpu_memory_utilization: 0.55
       enable_prefix_caching: false
@@ -47,9 +51,10 @@ policy:
     vllm_cfg:
       transport: ray_http
       ray_http_start_server: false
-      max_model_len: 4096
-      max_num_batched_tokens: 4096
-      max_num_seqs: 8
+      max_model_len: 5120
+      max_num_batched_tokens: 8192
+      max_num_seqs: 64
+      dtype: bfloat16
       enforce_eager: true
       enable_chunked_prefill: true
       calculate_log_probs: true
@@ -70,11 +75,29 @@ policy:
     share_policy_embed_and_head: true
 
 algorithm:
-  name: grpo
-  grpo:
-    num_generations: 4
+  name: dapo
+  adv_estimator: grpo
+  use_kl_in_reward: false
+  loss_agg_mode: token-mean
+  dapo:
+    num_generations: 8
     kl_coeff: 0.0
-    clip_ratio: 0.2
+    clip_ratio_low: 0.2
+    clip_ratio_high: 0.28
+    clip_ratio_c: 10.0
+    dynamic_sampling: true
+    token_level_pg: true
+    max_resp_len: 4096
+
+quantization:
+  rollout:
+    precision: bf16
+  training:
+    fp8: null
+
+weight_sync:
+  enabled: true
+  backend: auto
 
 reward:
   type: function
@@ -85,10 +108,10 @@ eval:
   enabled: false
 
 checkpointing:
-  checkpoint_dir: results/qwen3_8b_rl_dspark
-  save_steps: 50
-  save_total_limit: 2
-  resume: true
+  checkpoint_dir: ""
+  save_steps: 1000
+  save_total_limit: 0
+  resume: false
 
 logger:
   wandb_enabled: false

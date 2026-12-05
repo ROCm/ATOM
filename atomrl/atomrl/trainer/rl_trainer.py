@@ -1832,10 +1832,17 @@ class RLTrainer:
         separated = getattr(self, "_rollout_wg", None) is not None
         if separated:
             raise ValueError("online draft co-training requires a colocated rollout")
-        if (workers, replicas, tp, dp) != (1, 1, 1, 1):
+        manager_actor_wg = getattr(mgr, "actor_wg", self._actor_wg)
+        if (
+            workers < 1
+            or workers != replicas
+            or tp != 1
+            or dp != 1
+            or manager_actor_wg is not self._actor_wg
+        ):
             raise ValueError(
-                "online draft co-training first version requires one actor worker, "
-                "one rollout replica, TP=1, and DP=1; got "
+                "online draft co-training requires one actor per ATOM replica "
+                "from the same colocated worker group, with TP=1 and DP=1; got "
                 f"actors={workers}, replicas={replicas}, TP={tp}, DP={dp}"
             )
         if not sleeping or int(self.config.policy.generation.vllm_cfg.sleep_level) != 2:

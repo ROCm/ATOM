@@ -135,9 +135,11 @@ async def ensure_async_iterator(iterable):
     if hasattr(iterable, "__aiter__"):
         async for item in iterable:
             yield item
+            del item
     else:
         for item in iterable:
             yield item
+            del item
 
 
 def check_bucket_version(metadata: dict, expected_version: int | None) -> None:
@@ -340,6 +342,7 @@ class BucketedWeightSender:
                     self._direct_send_large_weight(name, weight)
                     st["ack_s"] += time.perf_counter() - t0
                     st["direct"] += 1
+                    del name, weight
                     continue
 
                 start = self._slot * self.bucket_size + offset
@@ -354,6 +357,7 @@ class BucketedWeightSender:
                     weight.view(-1).view(torch.uint8), non_blocking=True
                 )
                 offset += weight.nbytes
+                del name, weight
 
             _flush(bucket_meta, True)
         finally:

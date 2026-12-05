@@ -21,6 +21,7 @@ except ModuleNotFoundError:
 
 from atomrl.core.config import (
     AtomRLConfig,
+    ClusterConfig,
     ControllerConfig,
     PolicyConfig,
     PolicyDraftConfig,
@@ -361,6 +362,7 @@ def _online_draft_config(
     rollout_workers: int = 0,
     tp: int = 1,
     dp: int = 1,
+    nodes: int = 1,
     one_step: bool = False,
     fully_async: bool = False,
 ) -> AtomRLConfig:
@@ -379,21 +381,28 @@ def _online_draft_config(
         one_step_off_policy=one_step,
     )
     ray.fully_async.enabled = fully_async
-    return AtomRLConfig(controller=ControllerConfig(ray=ray), policy=policy)
+    return AtomRLConfig(
+        cluster=ClusterConfig(num_nodes=nodes, gpus_per_node=max(actors, 1)),
+        controller=ControllerConfig(ray=ray),
+        policy=policy,
+    )
 
 
-def test_online_draft_sleep_accepts_only_sync_single_gpu_level_two():
+def test_online_draft_sleep_accepts_sync_single_node_dp_level_two():
     cfg = _online_draft_config()
     assert cfg.policy.generation.vllm_cfg.enable_sleep_mode is True
     assert cfg.policy.generation.vllm_cfg.sleep_level == 2
+    dp8 = _online_draft_config(actors=8)
+    assert dp8.controller.ray.actor.num_workers == 8
 
     for kwargs in (
         {"level": 1},
         {"level": 3},
-        {"actors": 2},
+        {"actors": 0},
         {"rollout_workers": 1},
         {"tp": 2},
         {"dp": 2},
+        {"nodes": 2},
         {"one_step": True},
         {"fully_async": True},
     ):
@@ -424,7 +433,7 @@ def test_policy_only_config_does_not_restrict_sleep_level(level):
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"actors": 2},
+        {"actors": 0},
         {"rollout_workers": 1},
         {"tp": 2},
         {"dp": 2},

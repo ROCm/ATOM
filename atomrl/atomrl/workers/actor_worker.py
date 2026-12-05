@@ -1918,6 +1918,17 @@ class AtomActorWorker(BaseWorker):
         )
 
         job_id = ray.get_runtime_context().get_job_id()
+        generation_backend = str(
+            get_nested_config(
+                self.config,
+                "policy",
+                "generation_backend",
+                default="",
+            )
+            or ""
+        )
+        is_atom = generation_backend == "atom"
+        parallel_config_name = "atom_cfg" if is_atom else "vllm_cfg"
         rollout_tp = max(
             1,
             int(
@@ -1925,7 +1936,7 @@ class AtomActorWorker(BaseWorker):
                     self.config,
                     "policy",
                     "generation",
-                    "vllm_cfg",
+                    parallel_config_name,
                     "tensor_parallel_size",
                     default=1,
                 )
@@ -1956,18 +1967,6 @@ class AtomActorWorker(BaseWorker):
             # The training-peak cache is already back: the trainer calls
             # free_cached_memory on every actor before this send.
 
-        is_atom = (
-            str(
-                get_nested_config(
-                    self.config,
-                    "policy",
-                    "generation_backend",
-                    default="",
-                )
-                or ""
-            )
-            == "atom"
-        )
         # Expert stacks load as one copy per stack instead of vLLM's per-expert
         # loader; only vLLM's receiver understands the stacked names.
         stack_experts = (
@@ -2011,6 +2010,7 @@ class AtomActorWorker(BaseWorker):
                     full = full.to("cuda", non_blocking=True)
                 gather_s += time.perf_counter() - t0
                 yield name, full
+                del full, param, name
 
         # ATOM's ModelRunner opens the staging buffer once per update cycle and
         # holds that mapping until the last bucket, so the bucket must be able to

@@ -6,8 +6,10 @@ draft. The official checkpoint uses Qwen3 grouped-query attention (GQA), not
 multi-latent attention (MLA). The draft implementation therefore uses separate
 query and compact key/value heads with GQA.
 
-This recipe is a level-2, single-GPU synchronous flow. Each actor microbatch runs
-one policy forward. Hooks on that forward capture detached token embeddings, the
+This recipe is a level-2, single-node synchronous DAPO flow for eight MI350X
+GPUs. The actor uses FSDP2 data parallelism across all eight GPUs, with one TP1,
+DP1 ATOM replica colocated on each actor GPU. Each actor microbatch runs one
+policy forward. Hooks on that forward capture detached token embeddings, the
 mask-token embedding row, configured intermediate residual taps, and the final
 normalized hidden state. One DSpark draft forward consumes those features. The
 policy loss and weighted draft loss share one backward call, while independent
@@ -35,8 +37,9 @@ For each update, the connected sequence is:
 6. Wake the KV cache and allow the next generation. A failed draft load leaves
    the version inactive and KV asleep, so generation remains fenced.
 
-The first implementation supports only this synchronous, colocated topology:
-one actor, one ATOM replica, tensor parallel 1, and data parallel 1.
+The supported topology is one node with N colocated actor/ATOM pairs: actor
+data parallelism is N, while every ATOM replica remains tensor parallel 1 and
+per-replica data parallel 1. The checked-in benchmark uses N=8.
 
 ## Run
 
@@ -50,8 +53,9 @@ python3 -u -m atomrl.trainer.main \
 
 The config downloads `Qwen/Qwen3-8B` and
 `deepseek-ai/dspark_qwen3_8b_block7`, uses FSDP2 for policy training, ATOM for
-generation, GRPO for the policy objective, and level-2 rollout sleep. Review the
-dataset and checkpoint output paths before a production run.
+generation, DAPO for the policy objective, BF16 training and rollout, a 4K
+response limit, and level-2 rollout sleep. Checkpoint save and resume are
+disabled in this DP8 benchmark.
 
 ## What to monitor
 
@@ -86,7 +90,8 @@ change.
 
 ## Checkpoints
 
-An actor checkpoint contains the policy model and optimizer shards plus extra
+In the supported one-GPU compatibility mode, an actor checkpoint contains the
+policy model and optimizer shards plus extra
 state (global step, scheduler state, and CPU/GPU RNG state). Co-training adds a
 draft manifest and generation-specific draft model and optimizer payloads,
 optional optimizer parameter-state payloads, draft scheduler state, anchor RNG
@@ -97,7 +102,9 @@ The draft payload contains only draft-private parameters. The shared policy
 embedding and LM head are not duplicated into it. On resume, payload sizes,
 digests, model geometry, optimizer structure, and RNG state are validated before
 mutation. The target and draft are then refit to the rollout server before
-generation is permitted.
+generation is permitted. Online-draft save, validation, and load currently
+raise explicitly when the actor world size is greater than one. The DP8 example
+therefore leaves `checkpointing.checkpoint_dir` empty and resume disabled.
 
 ## Current validation and limitations
 
@@ -110,12 +117,14 @@ Current limitations:
 
 - Ray + ATOM + FSDP2 is the intended runtime, but has not yet been validated
   together on a ROCm GPU for this recipe.
-- Only one actor and one rollout replica with TP=1 and DP=1 are supported.
+- Only one node with N colocated actor/ATOM pairs is supported; each ATOM
+  replica must use TP=1 and per-replica DP=1.
 - Co-training is synchronous only; one-step off-policy and fully asynchronous
   modes are unsupported.
 - SFT is unsupported.
 - Online draft transfer does not support RDMA or safetensors; it uses IPC or
   shared memory selected by the `auto` transport.
+- Online draft checkpoint save/resume remains one-GPU-only.
 - No GPU performance, memory, acceptance, checkpoint-resume, or Linux IPC/SHM
   claims are made yet.
 

@@ -339,6 +339,78 @@ def test_uneven_microbatch_split_has_identical_draft_gradient_and_update():
     torch.testing.assert_close(split_updated, whole_updated)
 
 
+def test_dp_ranks_use_same_collective_order_with_dummy_microbatches(monkeypatch):
+    from atomrl.engine.training.packing import pack_sequences
+
+    class MetadataDraft(_Draft):
+        def prepare_loss_metadata(
+            self,
+            input_ids,
+            loss_mask,
+            decay_gamma,
+            *,
+            document_ids,
+            position_ids,
+        ):
+            del input_ids, decay_gamma, document_ids, position_ids
+            return {
+                "anchors": torch.zeros(1, 1, dtype=torch.long),
+                "block_keep_mask": torch.ones(1, 1, dtype=torch.bool),
+                "local_den": loss_mask.sum(),
+            }
+
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 8)
+
+    def run(attention_mask):
+        collectives = []
+
+        def all_reduce(value, op=None):
+            collectives.append(op)
+            if op == torch.distributed.ReduceOp.MAX:
+                value.fill_(3)
+            elif op == torch.distributed.ReduceOp.SUM:
+                value.fill_(15)
+
+        monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+        engine = FSDP2Engine.__new__(FSDP2Engine)
+        engine._device_or_cuda = lambda: torch.device("cpu")
+        batches = engine._prepare_micro_batches(
+            {
+                "input_ids": torch.arange(12).reshape(3, 4),
+                "attention_mask": attention_mask,
+                "response_mask": attention_mask,
+                "draft_loss_mask": attention_mask.float(),
+                "max_token_len_per_gpu": 4,
+            }
+        )
+        for batch in batches:
+            batch["_packed"] = pack_sequences(
+                batch["input_ids"], batch["attention_mask"]
+            )
+        trainer = _trainer(draft=MetadataDraft())
+        trainer.prepare_microbatch_loss_metadata(batches)
+        local_denominators = [
+            batch["_draft_loss_metadata"]["local_den"].item() for batch in batches
+        ]
+        return collectives, local_denominators, trainer._global_loss_denominator
+
+    dense = torch.ones(3, 4, dtype=torch.long)
+    sparse = torch.tensor([[0, 0, 0, 1]] * 3)
+    dense_ops, dense_denominators, dense_global = run(dense)
+    sparse_ops, sparse_denominators, sparse_global = run(sparse)
+
+    expected_ops = [
+        torch.distributed.ReduceOp.MAX,
+        torch.distributed.ReduceOp.SUM,
+    ]
+    assert dense_ops == sparse_ops == expected_ops
+    assert dense_denominators == [4, 4, 4]
+    assert sparse_denominators == [3, 0, 0]
+    assert dense_global.item() == sparse_global.item() == 15
+
+
 def test_dtensor_lm_head_gathers_once_per_train_batch_and_casts():
     class FakeDTensor:
         def __init__(self, tensor, events=None):

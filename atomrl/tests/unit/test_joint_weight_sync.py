@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import sys
+import weakref
 from types import ModuleType, SimpleNamespace
 from typing import ClassVar
 
@@ -25,6 +27,7 @@ except ModuleNotFoundError:
 from atomrl.core.config import WeightSyncConfig
 from atomrl.draft_trainer import DraftTrainer, PolicyWeightProvider
 from atomrl.engine.inference.atom_ray_server import ATOMRayServer
+from atomrl.engine.inference.bucketed_weight_transfer import ensure_async_iterator
 from atomrl.trainer.rl_trainer import RLTrainer
 from atomrl.workers.actor_worker import AtomActorWorker
 
@@ -175,17 +178,267 @@ def test_actor_sender_passes_lazy_draft_stream_without_materializing(monkeypatch
     ]
 
 
-def test_draft_export_rejects_multi_actor_and_dtensor():
-    trainer = _draft_trainer()
-    with pytest.raises(NotImplementedError, match="one actor GPU"):
-        list(trainer.iter_export_parameters(world_size=2))
+def test_atom_sender_uses_atom_tp1_endpoints_when_vllm_tp_is_larger(monkeypatch):
+    handles = []
+    tensor = torch.ones(1, dtype=torch.bfloat16)
 
-    class FakeDTensor(nn.Parameter):
-        pass
+    class Draft:
+        joint_local_version = 1
+        model = SimpleNamespace(named_parameters=lambda: iter([("a", tensor)]))
+
+        @staticmethod
+        def export_parameter_names(*, world_size):
+            assert world_size == 8
+            return ("a",)
+
+        @staticmethod
+        def iter_export_parameters(*, world_size):
+            assert world_size == 8
+            yield "a", tensor
+
+    class Sender:
+        stats: ClassVar[dict] = {}
+
+        def __init__(self, **kwargs):
+            handles.append(kwargs["zmq_handle"])
+
+        async def async_send_weights(self, stream):
+            list(stream)
+
+    fake_ray = ModuleType("ray")
+    fake_ray.get_runtime_context = lambda: SimpleNamespace(get_job_id=lambda: "job")
+    monkeypatch.setitem(sys.modules, "ray", fake_ray)
+    transfer = ModuleType("atomrl.engine.inference.bucketed_weight_transfer")
+    transfer.BucketedWeightSender = Sender
+    monkeypatch.setitem(
+        sys.modules,
+        "atomrl.engine.inference.bucketed_weight_transfer",
+        transfer,
+    )
+    original_to = torch.Tensor.to
+
+    def no_cuda_copy(value, *args, **kwargs):
+        if args and args[0] == "cuda":
+            return value
+        return original_to(value, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", no_cuda_copy)
+    for rank in range(8):
+        worker = object.__new__(AtomActorWorker)
+        worker.rank = rank
+        worker.world_size = 8
+        worker.config = {
+            "policy": {
+                "generation_backend": "atom",
+                "generation": {
+                    "atom_cfg": {"tensor_parallel_size": 1},
+                    "vllm_cfg": {"tensor_parallel_size": 4},
+                },
+            }
+        }
+        worker._engine = object()
+        worker._draft_trainer = Draft()
+        worker._peak_carry_alloc = 0.0
+        worker._peak_carry_reserved = 0.0
+
+        worker.update_draft_weights_ipc_send(version=2)
+
+    assert handles == [
+        f"ipc:///tmp/lumen-colocate-zmq-job-replica-{rank}-rank-0.sock"
+        for rank in range(8)
+    ]
+
+    class PolicyEngine:
+        @staticmethod
+        def get_per_tensor_param(*, stack_experts):
+            assert stack_experts is True
+            return iter([("a", tensor)]), None
+
+    worker = object.__new__(AtomActorWorker)
+    worker.rank = 7
+    worker.world_size = 8
+    worker.config = {
+        "policy": {
+            "generation_backend": "vllm",
+            "generation": {
+                "atom_cfg": {"tensor_parallel_size": 1},
+                "vllm_cfg": {"tensor_parallel_size": 4},
+            },
+        }
+    }
+    worker._engine = PolicyEngine()
+    worker._peak_carry_alloc = 0.0
+    worker._peak_carry_reserved = 0.0
+
+    worker.update_weights_ipc_send(version=2)
+
+    assert handles[-1] == ("ipc:///tmp/lumen-colocate-zmq-job-replica-1-rank-3.sock")
+
+
+def test_actor_sender_releases_previous_full_before_next_draft_gather(monkeypatch):
+    previous_full = None
+    events = []
+
+    class FakeDTensor:
+        dtype = torch.float32
+
+        def __init__(self, name):
+            self.name = name
+
+        def element_size(self):
+            return torch.float32.itemsize
+
+        def numel(self):
+            return 2
+
+        def to(self, *, dtype):
+            return FakeCastedDTensor(self.name, dtype)
+
+    class FakeCastedDTensor:
+        def __init__(self, name, dtype):
+            self.name = name
+            self.dtype = dtype
+
+        def full_tensor(self):
+            if self.name == "second":
+                gc.collect()
+                assert previous_full is not None
+                assert previous_full() is None
+            events.append(f"gather:{self.name}")
+            return torch.ones(2, dtype=self.dtype)
 
     trainer = _draft_trainer()
-    with pytest.raises(NotImplementedError, match="DTensor"):
-        list(trainer.iter_export_parameters(world_size=1, dtensor_type=nn.Parameter))
+    parameters = [
+        ("first", FakeDTensor("first")),
+        ("second", FakeDTensor("second")),
+    ]
+    trainer.model = SimpleNamespace(named_parameters=lambda: iter(parameters))
+
+    class Sender:
+        stats: ClassVar[dict] = {}
+
+        def __init__(self, **_kwargs):
+            pass
+
+        async def async_send_weights(self, stream):
+            nonlocal previous_full
+            iterator = ensure_async_iterator(stream)
+            first_name, first_full = await anext(iterator)
+            assert first_name == "first"
+            previous_full = weakref.ref(first_full)
+            del first_name, first_full
+            gc.collect()
+            await anext(iterator)
+
+    fake_ray = ModuleType("ray")
+    fake_ray.get_runtime_context = lambda: SimpleNamespace(get_job_id=lambda: "job")
+    monkeypatch.setitem(sys.modules, "ray", fake_ray)
+    transfer = ModuleType("atomrl.engine.inference.bucketed_weight_transfer")
+    transfer.BucketedWeightSender = Sender
+    monkeypatch.setitem(
+        sys.modules,
+        "atomrl.engine.inference.bucketed_weight_transfer",
+        transfer,
+    )
+    import torch.distributed.tensor as tensor_module
+
+    monkeypatch.setattr(tensor_module, "DTensor", FakeDTensor)
+    original_to = torch.Tensor.to
+
+    def no_cuda_copy(value, *args, **kwargs):
+        if args and args[0] == "cuda":
+            return value
+        return original_to(value, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", no_cuda_copy)
+    worker = object.__new__(AtomActorWorker)
+    worker.rank = 0
+    worker.world_size = 8
+    worker.config = {
+        "policy": {
+            "generation_backend": "atom",
+            "generation": {
+                "atom_cfg": {"tensor_parallel_size": 1},
+                "vllm_cfg": {"tensor_parallel_size": 4},
+            },
+        }
+    }
+    worker._engine = object()
+    worker._draft_trainer = trainer
+    worker._peak_carry_alloc = 0.0
+    worker._peak_carry_reserved = 0.0
+
+    worker.update_draft_weights_ipc_send(version=2)
+
+    assert events == ["gather:first", "gather:second"]
+
+
+def test_draft_export_gathers_each_dtensor_after_cast_in_canonical_order():
+    trainer = _draft_trainer()
+    events = []
+
+    class FakeDTensor:
+        def __init__(self, name):
+            self.name = name
+
+        def to(self, *, dtype):
+            events.append(("cast", self.name, dtype))
+            return FakeCastedDTensor(self.name, dtype)
+
+    class FakeCastedDTensor:
+        def __init__(self, name, dtype):
+            self.name = name
+            self.dtype = dtype
+
+        def full_tensor(self):
+            events.append(("gather", self.name, self.dtype))
+            return torch.arange(3, dtype=self.dtype)[::2]
+
+    parameters = [
+        ("norm.weight", FakeDTensor("norm.weight")),
+        ("q_proj.weight", FakeDTensor("q_proj.weight")),
+    ]
+    trainer.model = SimpleNamespace(named_parameters=lambda: iter(parameters))
+
+    stream = trainer.iter_export_parameters(world_size=8, dtensor_type=FakeDTensor)
+    first_name, first = next(stream)
+    assert first_name == "norm.weight"
+    assert events == [
+        ("cast", "norm.weight", torch.bfloat16),
+        ("gather", "norm.weight", torch.bfloat16),
+    ]
+    assert first.dtype is torch.bfloat16 and first.is_contiguous()
+    assert next(stream)[0] == "q_proj.weight"
+    assert events[-2:] == [
+        ("cast", "q_proj.weight", torch.bfloat16),
+        ("gather", "q_proj.weight", torch.bfloat16),
+    ]
+
+
+def test_draft_export_names_for_dp8_never_gather_and_plain_params_fail_clearly():
+    trainer = _draft_trainer()
+    assert trainer.export_parameter_names(world_size=8) == (
+        "norm.weight",
+        "q_proj.weight",
+        "gate_proj.weight",
+    )
+
+    with pytest.raises(TypeError, match="non-DTensor.*world_size=8"):
+        list(trainer.iter_export_parameters(world_size=8, dtensor_type=()))
+
+
+def test_draft_export_allows_explicitly_replicated_plain_parameter_under_dp():
+    trainer = _draft_trainer()
+    parameter = nn.Parameter(torch.ones(2))
+    parameter._draft_replicated = True
+    trainer.model = SimpleNamespace(
+        named_parameters=lambda: iter([("replicated.weight", parameter)])
+    )
+
+    exported = list(trainer.iter_export_parameters(world_size=8, dtensor_type=()))
+
+    assert exported[0][0] == "replicated.weight"
+    assert exported[0][1].dtype is torch.bfloat16
 
 
 class _Engine:
@@ -407,13 +660,13 @@ def _controller(
     class Actors:
         num_workers = 1
 
-        @staticmethod
-        def execute_all_async(method, **kwargs):
+        def execute_all_async(self, method, **kwargs):
             return [
                 _Ref(
                     method,
                     lambda: record(method, kwargs["version"]) or {"total_s": 0.0},
                 )
+                for _ in range(self.num_workers)
             ]
 
     topology = topology or {}
@@ -431,9 +684,10 @@ def _controller(
         ),
         weight_sync=WeightSyncConfig(backend="auto"),
     )
+    replicas = topology.get("replicas", 1)
     trainer._ray_rollout_mgr = SimpleNamespace(
-        servers=[server],
-        num_replicas=topology.get("replicas", 1),
+        servers=[server] * replicas,
+        num_replicas=replicas,
         tensor_parallel_size=topology.get("tp", 1),
         data_parallel_size=topology.get("dp", 1),
     )
@@ -484,6 +738,25 @@ def test_controller_sends_target_then_draft_and_commits_after_both(monkeypatch):
     ]
     assert trainer._rollout_weight_version == 1
     assert trainer._pending_rollout_weight_version is None
+
+
+def test_controller_drains_eight_target_pairs_then_eight_draft_pairs(monkeypatch):
+    monkeypatch.setitem(sys.modules, "ray", _Ray)
+    _Ray.prefer_name = None
+    _Ray.drained = []
+    _Ray.cancelled = []
+    trainer, events = _controller(topology={"actors": 8, "replicas": 8})
+
+    trainer._sync_weights_ipc()
+
+    names = [name for name, _ in events]
+    assert len(names) == 32
+    assert names[:16].count("update_weights_ipc_send") == 8
+    assert names[:16].count("target_recv") == 8
+    assert names[16:].count("update_draft_weights_ipc_send") == 8
+    assert names[16:].count("draft_recv") == 8
+    assert {version for _, version in events} == {1}
+    assert trainer._rollout_weight_version == 1
 
 
 @pytest.mark.parametrize(
@@ -816,8 +1089,8 @@ def test_joint_sync_rejects_non_sleep_rollout_before_refs(monkeypatch):
 @pytest.mark.parametrize(
     "topology",
     [
-        {"actors": 2},
-        {"replicas": 2},
+        {"actors": 8, "replicas": 7},
+        {"actors": 7, "replicas": 8},
         {"tp": 2},
         {"dp": 2},
     ],
@@ -826,7 +1099,7 @@ def test_joint_sync_rejects_unsupported_topology_before_refs(monkeypatch, topolo
     monkeypatch.setitem(sys.modules, "ray", _Ray)
     trainer, events = _controller(topology=topology)
 
-    with pytest.raises(ValueError, match="one actor"):
+    with pytest.raises(ValueError, match="one actor per ATOM replica"):
         trainer._sync_weights_ipc()
 
     assert events == []

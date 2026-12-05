@@ -857,29 +857,34 @@ class DraftTrainer:
         dtensor_type: type | tuple[type, ...] | None = None,
     ):
         """Yield draft-private checkpoint tensors in ATOM's accepted source format."""
-        if int(world_size) != 1:
-            raise NotImplementedError(
-                "online draft weight export supports one actor GPU only; "
-                f"got world_size={world_size}"
-            )
         if dtensor_type is None:
             from torch.distributed.tensor import DTensor
 
             dtensor_type = DTensor
         for name, parameter in self.model.named_parameters():
             if isinstance(parameter, dtensor_type):
-                raise NotImplementedError(
-                    "online draft weight export does not support DTensor or "
-                    "multi-actor gathering in the first version"
-                )
-            yield name, parameter.detach().to(dtype=torch.bfloat16).contiguous()
+                local_bf16 = parameter.to(dtype=torch.bfloat16)
+                full = local_bf16.full_tensor()
+                del local_bf16
+            else:
+                if int(world_size) > 1 and not bool(
+                    getattr(parameter, "_draft_replicated", False)
+                ):
+                    raise TypeError(
+                        "draft export found non-DTensor parameter "
+                        f"{name!r} under world_size={world_size}; FSDP parameters "
+                        "must be DTensors unless explicitly marked replicated"
+                    )
+                full = parameter.to(dtype=torch.bfloat16)
+            exported = full.detach().contiguous()
+            yield name, exported
+            del exported, full, parameter, name
 
     def export_parameter_names(self, *, world_size: int) -> tuple[str, ...]:
         """Return the source manifest without gathering or converting tensors."""
-        if int(world_size) != 1:
-            raise NotImplementedError(
-                "online draft weight export supports one actor GPU only; "
-                f"got world_size={world_size}"
+        if int(world_size) < 1:
+            raise ValueError(
+                f"draft export world_size must be positive, got {world_size}"
             )
         return tuple(name for name, _ in self.model.named_parameters())
 

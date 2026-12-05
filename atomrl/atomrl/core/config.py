@@ -1449,6 +1449,11 @@ class AtomRLConfig:
             )
         if self.policy.draft.enabled:
             ray = self.controller.ray
+            if int(self.cluster.num_nodes) != 1:
+                raise ValueError(
+                    "online draft co-training supports one node only; "
+                    f"got cluster.num_nodes={self.cluster.num_nodes}"
+                )
             if ray.one_step_off_policy or ray.fully_async.enabled:
                 raise ValueError(
                     "online draft co-training requires synchronous rollout/training; "
@@ -1456,16 +1461,18 @@ class AtomRLConfig:
                 )
             vllm_cfg = self.policy.generation.vllm_cfg
             atom_cfg = self.policy.generation.atom_cfg
+            actor_workers = int(ray.actor.num_workers)
             topology = (
-                int(ray.actor.num_workers),
+                actor_workers,
                 int(ray.rollout.num_workers),
                 int(atom_cfg.tensor_parallel_size),
                 int(atom_cfg.data_parallel_size),
             )
-            if topology != (1, 0, 1, 1):
+            if actor_workers < 1 or topology[1:] != (0, 1, 1):
                 raise ValueError(
-                    "online draft co-training requires one colocated actor/replica "
-                    "with actor.num_workers=1, rollout.num_workers=0, TP=1, "
+                    "online draft co-training requires one or more colocated "
+                    "actor/replicas with actor.num_workers>=1, "
+                    "rollout.num_workers=0, TP=1, "
                     f"and DP=1; got {topology}"
                 )
             if not vllm_cfg.enable_sleep_mode or int(vllm_cfg.sleep_level) != 2:
