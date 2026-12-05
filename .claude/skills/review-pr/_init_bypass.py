@@ -131,9 +131,12 @@ def field_readers(cls):
 def _enclosing_fn(tree, line):
     best = None
     for n in ast.walk(tree):
-        if isinstance(n, FUNCS) and n.lineno <= line <= (n.end_lineno or n.lineno):
-            if best is None or n.lineno > best.lineno:
-                best = n
+        if (
+            isinstance(n, FUNCS)
+            and n.lineno <= line <= (n.end_lineno or n.lineno)
+            and (best is None or n.lineno > best.lineno)
+        ):
+            best = n
     return best
 
 
@@ -151,9 +154,13 @@ def _base_init(parent, node):
 
 def _built_var(fn, line):
     for n in ast.walk(fn):
-        if isinstance(n, ast.Assign) and n.lineno == line and len(n.targets) == 1:
-            if isinstance(n.targets[0], ast.Name):
-                return n.targets[0].id
+        if (
+            isinstance(n, ast.Assign)
+            and n.lineno == line
+            and len(n.targets) == 1
+            and isinstance(n.targets[0], ast.Name)
+        ):
+            return n.targets[0].id
     return None
 
 

@@ -20,6 +20,7 @@ import re
 import tokenize
 
 from _gitobj import (
+    NotRun,
     blob,
     diff_lines,
     grep,
@@ -270,7 +271,7 @@ NOT_SCOPE = re.compile(
     r"\((?:[^()]|\([^()]*\))*\)"
     r"|\b(?:e\.g\.|such as|for example|for instance|like)\s[^.;:]*"
     r"|\b(?:measured|benchmarked|tested|validated|verified|seen)\s+(?:on|with)\s[^.;]*",
-    re.I,
+    re.IGNORECASE,
 )
 
 
@@ -377,18 +378,53 @@ CLAIM_TERM = re.compile(r"[A-Za-z_][\w\-]*(?:[./][\w\-]+)*")
 RESTRICTS = re.compile(
     r"\b(?:unless|except|only (?:when|if|with)|skip(?:s|ped)?|no longer|"
     r"ignor(?:e|es|ed)|refus(?:e|es|ed)|does not apply)\b",
-    re.I,
+    re.IGNORECASE,
 )
 # A limit a definition states, which a PR that lifts it deletes: "PAGE path only".
 LIMITS = re.compile(
     r"\b[\w-]+\s+only\b|\bonly\s+(?:on|in|for|with|when|if)\s+[\w-]+|"
     r"\bnot\s+supported\b|\bunsupported\b",
-    re.I,
+    re.IGNORECASE,
 )
 STOP_STEMS = frozenset(
-    "this that with when only every which from into than then their there have will "
-    "also does each such some other befor after long unless until while where what "
-    "them they both same once valu default".split()
+    [
+        "this",
+        "that",
+        "with",
+        "when",
+        "only",
+        "every",
+        "which",
+        "from",
+        "into",
+        "than",
+        "then",
+        "their",
+        "there",
+        "have",
+        "will",
+        "also",
+        "does",
+        "each",
+        "such",
+        "some",
+        "other",
+        "befor",
+        "after",
+        "long",
+        "unless",
+        "until",
+        "while",
+        "where",
+        "what",
+        "them",
+        "they",
+        "both",
+        "same",
+        "once",
+        "valu",
+        "default",
+    ]
 )
 
 
@@ -443,7 +479,7 @@ def stated_defaults(text):
         r"`?([\w.\-]+)`?\s+by\s+default|\bdefaults?\s*(?:is|to|=|:|of)?\s*"
         r"`?([\w.\-]+)|\bunset:\s*`?([\w.\-]+)|\b(opt-in)\b"
     )
-    for m in re.finditer(rx, text, re.I):
+    for m in re.finditer(rx, text, re.IGNORECASE):
         vals.add(norm_default(next(g for g in m.groups() if g)))
     return vals - {""}
 
@@ -579,9 +615,10 @@ def stale_text(diff_text, reader, cap_per_token=8, cap_total=40, cap_mentions=10
         kind, path, line = toks[t]
         if not found.get(t) or (kind == "removed" and t in code_use):
             continue
-        if kind == "gated":
-            if not doc_omits_family(reader, path, [h[:3] for h in found[t]]):
-                continue
+        if kind == "gated" and not doc_omits_family(
+            reader, path, [h[:3] for h in found[t]]
+        ):
+            continue
         hits_t = []
         for hp, hl, ht, own in dict.fromkeys(found[t]):
             why = stale_claim(t, kind, ht, own, edits.get(t))
@@ -670,8 +707,10 @@ def render(rows, unparsed=()):
 
 
 def cli(mode, args):
-    """`staletext <diff> <git-root> <base-sha> <head-sha>`. Never raises: a failure is
-    the artifact's `NOT RUN` line, and fetch.sh carries on to derive rules."""
+    """`staletext <diff> <git-root> <base-sha> <head-sha>`. A failure it can name
+    (missing objects, an unreadable diff, a missing argument) is the artifact's
+    `NOT RUN` line; anything else exits non-zero, which fetch.sh's forensic()
+    also writes as `NOT RUN` before it carries on to derive rules."""
     try:
         diff_path, root, base, head = args[:4]
         with open(diff_path, errors="replace") as fh:
@@ -679,7 +718,7 @@ def cli(mode, args):
         require_commits(root, base=base, head=head)
         reader = Reader(root, merge_base(root, base, head), head)
         text = render(stale_text(diff_text, reader), reader.unparsed)
-    except Exception as exc:  # any failure is NOT RUN, never a crash
+    except (NotRun, OSError, ValueError) as exc:
         text = not_run("text outside the diff", exc)
     print(text, end="")
     return 0
