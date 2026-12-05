@@ -37,14 +37,16 @@ _OPERATION_TOMBSTONE_LIMIT = 4096
 @dataclass
 class _PendingLoad:
     completion: LoadCompletionId
-    future: Any | None
+    # The backend's `api.TransferHandle`; None when nothing was sent.
+    handle: Any | None
     started_at: float = field(default_factory=lambda: time.monotonic())
 
 
 @dataclass
 class _PendingSave:
     completion: SaveCompletionId
-    future: Any | None
+    # The backend's `api.TransferHandle`; None when nothing was sent.
+    handle: Any | None
     start: int
     end: int
     started_at: float = field(default_factory=lambda: time.monotonic())
@@ -99,30 +101,38 @@ def _enforce_transfer_deadline(
 
 
 class _UnprovableSubmission:
-    """Stand-in future for a submission whose transport call raised.
+    """Stand-in handle for a submission whose transport call raised.
 
     The server may have taken the request before the connection failed, so
     this never becomes terminal on its own: the lease is kept and only the
     transfer deadline ends it.
     """
 
-    def query(self) -> bool:
+    def done(self) -> bool:
         return False
 
-    def result(self, timeout: float | None = None) -> bool:
-        del timeout
+    def ok(self) -> bool:
+        return False
+
+    def take_completed_ranges(self) -> list[tuple[int, int]]:
+        return []
+
+    def releasable(self) -> bool:
+        # Never terminal, so never releasable (`api.TransferHandle`); it owns
+        # nothing, and no poll ever hands it back.
         return False
 
 
-def _terminal_future_result(future: Any | None) -> tuple[bool, Any]:
-    """Return ``(terminal, result)`` without blocking on a device future."""
+def _terminal_handle_result(handle: Any | None) -> tuple[bool, Any]:
+    """Return ``(terminal, succeeded)`` of an `api.TransferHandle` without
+    blocking; ``(True, None)`` for None (nothing was sent)."""
 
-    if future is None:
+    if handle is None:
         return True, None
     try:
-        if not future.query():
+        if not handle.done():
             return False, None
-        return True, future.result(timeout=0)
+        return True, handle.ok()
     except Exception as exc:
         # A query/result exception is not proof that the remote GPU stream has
         # quiesced. Fail the engine immediately, retaining the pending lease:

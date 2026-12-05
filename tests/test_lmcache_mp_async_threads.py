@@ -26,13 +26,13 @@ from atom.kv_transfer.offload.metadata import (
     LMCacheReqMeta,
     SaveSpec,
 )
+from atom.kv_transfer.offload.mp import _lmcache_backend as lmc_backend
+from atom.kv_transfer.offload.mp import deployment, transfer_thread
 from atom.kv_transfer.offload.mp import lookup as mp_lookup
-from atom.kv_transfer.offload.mp import scheduler as mp_scheduler
-from atom.kv_transfer.offload.mp import transfer_thread
 from atom.kv_transfer.offload.mp import worker as mp_worker
 from atom.kv_transfer.offload.mp.lookup_driver import _LockedAdapter
 from atom.model_engine.sequence import SequenceStatus
-from tests.lmcache_mp_support import bare_mp_scheduler
+from tests.lmcache_mp_support import bare_mp_scheduler, lookup_backend, transfer_backend
 from tests.lmcache_mp_support import shipped_tokens as _shipped_tokens
 
 
@@ -48,7 +48,7 @@ def _wait_until(predicate, timeout=5.0):
 def _driven_client(adapter, window=4):
     lock = threading.RLock()
     client = mp_lookup._MPLookupClient(
-        _LockedAdapter(adapter, lock),
+        _LockedAdapter(lookup_backend(adapter), lock),
         config=_config(),
         timeout=5.0,
         poll_interval=0.01,
@@ -117,7 +117,9 @@ def test_offered_and_submitted_lookups_key_under_the_prompts_salt(monkeypatch, s
             return _SaltKey(request_id)
 
     _install_salt_adapters(monkeypatch, scheduler_base=AtomMPSchedulerAdapter)
-    adapter = mp_scheduler._make_scheduler_adapter(_config())
+    adapter = lmc_backend._make_scheduler_adapter(
+        deployment.scheduler_context(_config()), places_tp=False
+    )
     client = _driven_client(adapter)
     configs = {"request_configs": {"lmcache.tag.cache_salt": salt}} if salt else {}
     try:
@@ -218,7 +220,11 @@ def test_driver_releases_an_answer_left_unconsumed_and_asks_again(monkeypatch):
 def test_unconsumed_hold_follows_the_configured_read_ttl():
     adapter = _Adapter(_PerRequestClient(chunks=1))
     client = mp_lookup._MPLookupClient(
-        adapter, config=_config(), timeout=5.0, poll_interval=0.01, read_ttl_s=900.0
+        lookup_backend(adapter),
+        config=_config(),
+        timeout=5.0,
+        poll_interval=0.01,
+        read_ttl_s=900.0,
     )
     try:
         assert client._max_unconsumed_hold_s == pytest.approx(360.0)
@@ -227,7 +233,7 @@ def test_unconsumed_hold_follows_the_configured_read_ttl():
     for bad in (0.0, -1.0, float("inf")):
         with pytest.raises(ValueError, match="read_ttl_seconds"):
             mp_lookup._MPLookupClient(
-                adapter,
+                lookup_backend(adapter),
                 config=_config(),
                 timeout=5.0,
                 poll_interval=0.01,
@@ -237,7 +243,10 @@ def test_unconsumed_hold_follows_the_configured_read_ttl():
 
 def test_offer_is_a_noop_without_a_driver():
     client = mp_lookup._MPLookupClient(
-        _Adapter(_Client(1)), config=_config(), timeout=1.0, poll_interval=0.01
+        lookup_backend(_Adapter(_Client(1))),
+        config=_config(),
+        timeout=1.0,
+        poll_interval=0.01,
     )
     assert not client.driving
     assert not client.offer("req", lambda: list(range(8)))
@@ -247,7 +256,7 @@ def test_scheduler_offers_only_waiting_requests_to_the_driver():
     adapter = _Adapter(_PerRequestClient(chunks=1))
     client = _driven_client(adapter)
     sched = bare_mp_scheduler()
-    sched._mp_adapter = adapter
+    sched._lookup_backend = client._backend
     ChunkedOffloadSchedulerBase.__init__(
         sched, _config(), chunk_size=CHUNK, lookup_client=client
     )
@@ -420,12 +429,13 @@ def test_a_handed_back_future_is_dropped_once_nothing_else_holds_it():
         "mp-transfer-test", poll=lambda _thread: None
     )
     try:
-        lmcache = [object()]
+        # A terminal future: a handle is never releasable before that.
+        lmcache = [SimpleNamespace(query=lambda: True)]
         ident = id(lmcache[0])
-        thread.hand_back(lmcache[0])
+        thread.hand_back(lmc_backend._LMCacheHandle(lmcache[0]))
         assert thread.take_returned() == []
         lmcache.clear()
-        assert [id(future) for future in thread.take_returned()] == [ident]
+        assert [id(handle.future) for handle in thread.take_returned()] == [ident]
         assert thread.take_returned() == []
     finally:
         thread.close(5.0)
@@ -486,7 +496,7 @@ class _Fence:
 
 def _fenced_worker(adapter, *, threaded):
     worker = mp_worker.LMCacheMPConnector(_config())
-    worker._adapter = adapter
+    worker._backend = transfer_backend(adapter)
     worker.chunk_size = 8
     worker.block_size = 8
     worker.fences = []
@@ -580,7 +590,7 @@ def test_worker_stays_inline_when_the_adapter_would_record_its_own_event(monkeyp
     adapter = _WorkerAdapter()
     adapter._producer_events = object()  # pooled, without the capability flag
     worker = mp_worker.LMCacheMPConnector(_config())
-    worker._adapter = adapter
+    worker._backend = transfer_backend(adapter)
     worker._start_transfer_thread(0)
     assert worker._transfer is None and worker._fences is None
 
@@ -605,10 +615,10 @@ def test_threaded_save_failure_stops_the_engine_on_the_forward_thread():
 def _same_step_scheduler():
     adapter = _Adapter(_Client(0))
     client = mp_lookup._MPLookupClient(
-        adapter, config=_config(), timeout=1.0, poll_interval=0.01
+        lookup_backend(adapter), config=_config(), timeout=1.0, poll_interval=0.01
     )
     sched = bare_mp_scheduler()
-    sched._mp_adapter = adapter
+    sched._lookup_backend = client._backend
     ChunkedOffloadSchedulerBase.__init__(
         sched, _config(), chunk_size=CHUNK, lookup_client=client
     )

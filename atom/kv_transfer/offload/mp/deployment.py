@@ -1,24 +1,24 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""How this engine meets LMCache's standalone multiprocess server.
+"""How this engine meets its ``lmcache_mp`` backend.
 
-Configuration validation, TP/DP topology and rank collapse, the model
-namespace, and the adapters both connector halves open to the server.
+Configuration validation, TP/DP topology and replication factors, the model
+namespace, and the contexts both connector halves hand the backend
+(`mp.api`). Nothing here imports LMCache: the backend (`mp.loading`) does.
 """
 
 from __future__ import annotations
 
-import functools
 import hashlib
 import json
 import logging
-from dataclasses import dataclass, replace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 from atom.kv_transfer.offload import config as offcfg
+from atom.kv_transfer.offload.mp import api, loading
 from atom.model_engine.dp_routing.topology import shared_prefix_routing_enabled
-from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
@@ -29,23 +29,7 @@ def _extra_config(config: Any) -> dict[str, Any]:
     return dict(offcfg.connector_extras(getattr(config, "kv_transfer_config", None)))
 
 
-def _storage_kv_transfer_config(config: Any) -> dict[str, Any]:
-    """Remove MP transport-only options before LMCache storage parsing."""
-
-    kvc = dict(getattr(config, "kv_transfer_config", {}) or {})
-    extra = {
-        key: value
-        for key, value in offcfg.connector_extras(kvc).items()
-        if not (isinstance(key, str) and key.startswith("lmcache.mp."))
-    }
-    if "kv_connector_extra_config" in kvc:
-        kvc["kv_connector_extra_config"] = extra
-    else:
-        kvc = extra
-    return kvc
-
-
-def require_chunk_matches_server(adapter: Any, config: Any) -> None:
+def require_chunk_matches_server(server_chunk: int, config: Any) -> None:
     """Under `prefix_spread` or `share_cache`, the chunk the router predicts loads with
     (`offcfg.lmcache_chunk_tokens`) must be the one the MP server runs on.
 
@@ -57,8 +41,10 @@ def require_chunk_matches_server(adapter: Any, config: Any) -> None:
     """
     if not shared_prefix_routing_enabled(config):
         return
-    configured = offcfg.lmcache_chunk_tokens(_storage_kv_transfer_config(config))
-    server = int(adapter.lmcache_tokens_per_chunk)
+    configured = offcfg.lmcache_chunk_tokens(
+        getattr(config, "kv_transfer_config", None)
+    )
+    server = int(server_chunk)
     if configured != server:
         raise ValueError(
             f"--dp-load-balance {config.dp_load_balance} with LMCache MP needs the "
@@ -71,26 +57,6 @@ def _mp_session_id(config: Any, request_id: Any) -> str:
     """Scope one LMCache MP request session to its global DP replica."""
 
     return f"{offcfg.lmcache_engine_id(config)}:{request_id}"
-
-
-def _transfer_mode(config: Any) -> str:
-    extra = _extra_config(config)
-    configured_mode = extra.get("lmcache.mp.mp_transfer_mode")
-    if configured_mode is None:
-        configured_mode = envs.LMCACHE_MP_TRANSFER_MODE
-    transfer_mode = str(configured_mode).strip().lower()
-    if transfer_mode not in ("auto", "lmcache_driven", "engine_driven"):
-        raise ValueError(
-            "LMCache MP transfer mode must be 'auto', 'lmcache_driven', or "
-            f"'engine_driven', got {configured_mode!r}"
-        )
-    if transfer_mode == "engine_driven":
-        raise NotImplementedError(
-            "ATOM lmcache_mp requires LMCache's lmcache_driven transfer path "
-            "because engine_driven does not support multiple physical "
-            "cache groups"
-        )
-    return transfer_mode
 
 
 def _validate_mp_config(config: Any) -> tuple[int, int]:
@@ -174,7 +140,8 @@ def _validate_mp_config(config: Any) -> tuple[int, int]:
             f"(data_parallel_size={dp_size}, local={dp_size_local})"
         )
 
-    _transfer_mode(config)
+    # The backend rejects what it cannot serve (e.g. a transfer mode).
+    backend_static_caps(config)
     return tp_size, pp_size
 
 
@@ -291,51 +258,26 @@ def _published_tp_replication_factor(
     return factor
 
 
-def _server_urls(config: Any) -> list[str]:
-    extra = _extra_config(config)
-    configured = extra.get("lmcache.mp.server_urls")
-    if configured is not None:
-        if isinstance(configured, (list, tuple)):
-            urls = [str(value).strip() for value in configured if str(value).strip()]
-        else:
-            urls = [
-                value.strip() for value in str(configured).split(",") if value.strip()
-            ]
-    else:
-        host = str(extra.get("lmcache.mp.host", "tcp://localhost")).strip()
-        if not host:
-            raise ValueError("lmcache.mp.host must be non-empty")
-        port = offcfg._strict_integer(
-            "lmcache.mp.port",
-            extra.get("lmcache.mp.port", 5555),
-            minimum=1,
-        )
-        if not 1 <= port <= 65535:
-            raise ValueError("lmcache.mp.port must be in [1, 65535]")
-        urls = [f"{host}:{port}"]
-    urls = [url if "://" in url else f"tcp://{url}" for url in urls]
-    if len(urls) != 1:
-        raise NotImplementedError(
-            "lmcache_mp currently supports exactly one LMCache server"
-        )
-    return urls
-
-
 def _model_namespace(
-    config: Any, *, checkpoint_spec: Any = None, images: bool = True
+    config: Any,
+    *,
+    chunk_tokens: int,
+    checkpoint_spec: Any = None,
+    images: bool = True,
 ) -> str:
     """Build a model/layout namespace shared by scheduler and workers.
 
-    A native-state layout without images (`images=False`: PAGE KV alone, no
-    image group) gets a namespace of its own, so a scheduler and workers that
-    disagree about images find nothing rather than each other's objects.
+    ``chunk_tokens`` is the chunk the backend keys objects under; the backend
+    supplies it (`api.SchedulerContext.namespace`). A native-state layout
+    without images (`images=False`: PAGE KV alone, no image group) gets a
+    namespace of its own, so a scheduler and workers that disagree about
+    images find nothing rather than each other's objects.
     """
 
-    cfg = offcfg.build_lmcache_config(_storage_kv_transfer_config(config))
     world_size = offcfg.lmcache_replica_world_size(config)
     page_namespace = offcfg.build_page_namespace(
         config,
-        cfg,
+        SimpleNamespace(chunk_size=chunk_tokens),
         world_size,
     )
     namespace = f"{page_namespace}::lmcache-mp-v{_MP_LAYOUT_VERSION}"
@@ -360,118 +302,131 @@ def _model_namespace(
     return namespace
 
 
-def _parallel_strategy(config: Any, worker_id: int) -> Any:
-    from lmcache.integration.atom import AtomMPParallelConfig
+def backend(config: Any) -> loading.LoadedBackend:
+    """The backend `kv_connector_extra_config` selects (`mp.loading`)."""
+    return loading.load_backend(_extra_config(config))
 
+
+def config_view(config: Any) -> api.ConfigView:
+    """The frozen configuration a backend may read."""
+    kvc = getattr(config, "kv_transfer_config", None) or {}
+    return api.ConfigView(
+        kv_role=str(kvc.get("kv_role", "")),
+        block_size=_logical_block_size(config),
+        model_name=str(
+            getattr(config, "model_tag", None) or getattr(config, "model", "")
+        ),
+        kv_transfer_config=MappingProxyType(dict(kvc)),
+        state_replay_tokens=int(getattr(config, "state_replay_tokens", 0) or 0),
+    )
+
+
+def backend_static_caps(config: Any) -> api.StaticCaps:
+    """The selected backend's configuration-only capabilities; raises for
+    configuration it cannot serve."""
+    return backend(config).spec.static_caps(config_view(config))
+
+
+def parallel_view(config: Any, worker_id: int) -> api.ParallelView:
+    """This rank's uncollapsed place in the KV world."""
     tp_size, pp_size = _validate_mp_config(config)
     if worker_id < 0 or worker_id >= tp_size:
         raise ValueError(
             f"LMCache MP worker rank {worker_id} is outside [0, {tp_size})"
         )
-    replication_factor = _tp_replication_factor(config)
-    return AtomMPParallelConfig(
-        world_size=tp_size * pp_size // replication_factor,
-        worker_id=worker_id // replication_factor,
+    return api.ParallelView(
+        world_size=tp_size * pp_size,
+        worker_id=worker_id,
         tp_size=tp_size,
+        dcp_size=int(config.decode_context_parallel_size),
+        pp_size=pp_size,
     )
 
 
-def _make_scheduler_adapter(
-    config: Any, *, checkpoint_spec: Any = None, images: bool = True
-) -> Any:
-    import zmq
-    from lmcache.integration.atom import AtomMPSchedulerAdapter
-
-    num_kv_readers = _tp_replication_factor(config)
-
-    class _SaltedSchedulerAdapter(AtomMPSchedulerAdapter):
-        """Salt a session's keys with its prompt's media, and reserve one
-        LMCache read lock for every collapsed TP consumer."""
-
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            super().__init__(*args, **kwargs)
-            # session -> `tier_cache_salt`, for salted prompts only.
-            self.cache_salts: dict[str, str] = {}
-
-        def _create_key(self, *args: Any, **kwargs: Any) -> Any:
-            key = super()._create_key(*args, **kwargs)
-            key = replace(key, num_kv_readers=num_kv_readers)
-            salt = self.cache_salts.get(key.request_id)
-            return replace(key, cache_salt=salt) if salt else key
-
-        def salt_session(self, request_id: str, salt: str) -> None:
-            self.cache_salts[request_id] = salt
-
-        def end_session(self, request_id: str) -> None:
-            self.cache_salts.pop(request_id, None)
-            super().end_session(request_id)
-
-    extra = _extra_config(config)
-    return _SaltedSchedulerAdapter(
-        server_url=_server_urls(config)[0],
-        context=zmq.Context.instance(),
-        model_name=_model_namespace(
-            config, checkpoint_spec=checkpoint_spec, images=images
-        ),
-        block_size=_logical_block_size(config),
-        parallel_config=_parallel_strategy(config, 0),
-        mq_timeout=float(extra.get("lmcache.mp.mq_timeout", 300.0)),
+def native_state_spec(checkpoint_spec: Any, *, images: bool) -> api.NativeStateSpec:
+    """The protocol's view of a PAGE checkpoint spec."""
+    return api.NativeStateSpec(
+        layout_id=str(checkpoint_spec.layout_id),
+        page_unit_bytes=int(checkpoint_spec.page_unit_bytes),
+        image_bytes=int(checkpoint_spec.image_bytes),
+        slot_bytes=int(checkpoint_spec.slot_bytes),
+        units_per_checkpoint=int(checkpoint_spec.units_per_checkpoint),
+        images=images,
     )
 
 
-def _make_worker_adapter(
-    config: Any, rank: int, *, checkpoint_spec: Any = None, images: bool = True
-) -> Any:
-    import zmq
-    from lmcache.integration.atom import AtomMPWorkerAdapter
-
-    class _SaltedWorkerAdapter(AtomMPWorkerAdapter):
-        """Salt a transfer's keys with its prompt's media (`transfer_spec`)."""
-
-        def _create_key(self, request_id: str, spec: Any) -> Any:
-            key = super()._create_key(request_id, spec)
-            return replace(key, cache_salt=spec.cache_salt)
-
-    extra = _extra_config(config)
-    return _SaltedWorkerAdapter(
-        server_url=_server_urls(config)[0],
-        context=zmq.Context.instance(),
-        model_name=_model_namespace(
-            config, checkpoint_spec=checkpoint_spec, images=images
-        ),
-        block_size=_logical_block_size(config),
-        parallel_config=_parallel_strategy(config, rank),
-        mq_timeout=float(extra.get("lmcache.mp.mq_timeout", 300.0)),
-        heartbeat_interval=float(extra.get("lmcache.mp.heartbeat_interval", 10.0)),
-        transfer_mode=_transfer_mode(config),
-    )
-
-
-def transfer_spec(**fields: Any) -> Any:
-    """LMCache's `AtomMPTransferSpec` plus the prompt's media
-    (`LMCacheReqMeta.cache_salt`) for the key. Built on first use: LMCache is
-    imported only where a transfer is submitted."""
-    from lmcache.integration.atom import AtomMPTransferSpec
-
-    return _salted_transfer_spec(AtomMPTransferSpec)(**fields)
-
-
-@functools.cache
-def _salted_transfer_spec(base: type) -> type:
-    @dataclass
-    class TransferSpec(base):
-        cache_salt: str = ""
-
-    return TransferSpec
-
-
-def require_native_state_server(adapter: Any, config: Any) -> None:
-    """Validate native transfer geometry shared with the LMCache server."""
-    configured_chunk = int(
-        offcfg.build_lmcache_config(_storage_kv_transfer_config(config)).chunk_size
-    )
-    if configured_chunk != int(adapter.lmcache_tokens_per_chunk):
-        raise ValueError(
-            "Native-state LMCache configured chunk size must match the MP server: "
-            f"configured={configured_chunk}, server={adapter.lmcache_tokens_per_chunk}"
+def _namespace(config: Any, checkpoint_spec: Any, images: bool):
+    def namespace(chunk_tokens: int) -> str:
+        return _model_namespace(
+            config,
+            chunk_tokens=chunk_tokens,
+            checkpoint_spec=checkpoint_spec,
+            images=images,
         )
+
+    return namespace
+
+
+def _native_state(checkpoint_spec: Any, images: bool) -> api.NativeStateSpec | None:
+    if checkpoint_spec is None:
+        return None
+    return native_state_spec(checkpoint_spec, images=images)
+
+
+def scheduler_context(
+    config: Any, *, checkpoint_spec: Any = None, images: bool = True
+) -> api.SchedulerContext:
+    """What the scheduler side hands `BackendSpec.make_lookup`."""
+    return api.SchedulerContext(
+        config=config_view(config),
+        parallel=parallel_view(config, 0),
+        namespace=_namespace(config, checkpoint_spec, images),
+        tp_replicas=_tp_replication_factor(config),
+        native_state=_native_state(checkpoint_spec, images),
+    )
+
+
+def worker_context(
+    config: Any,
+    rank: int,
+    *,
+    tp_replicas: int,
+    checkpoint_spec: Any = None,
+    images: bool = True,
+) -> api.WorkerContext:
+    """What one worker rank hands `BackendSpec.make_transfer`. ``tp_replicas``
+    is the factor every group of the layout it registers next carries."""
+    return api.WorkerContext(
+        config=config_view(config),
+        parallel=parallel_view(config, rank),
+        namespace=_namespace(config, checkpoint_spec, images),
+        tp_replicas=tp_replicas,
+        native_state=_native_state(checkpoint_spec, images),
+    )
+
+
+def make_lookup_backend(
+    config: Any, *, checkpoint_spec: Any = None, images: bool = True
+) -> api.LookupBackend:
+    """Connect the scheduler side of the selected backend."""
+    ctx = scheduler_context(config, checkpoint_spec=checkpoint_spec, images=images)
+    return backend(config).spec.make_lookup(ctx)
+
+
+def make_transfer_backend(
+    config: Any,
+    rank: int,
+    *,
+    tp_replicas: int,
+    checkpoint_spec: Any = None,
+    images: bool = True,
+) -> api.TransferBackend:
+    """Connect one worker rank of the selected backend."""
+    ctx = worker_context(
+        config,
+        rank,
+        tp_replicas=tp_replicas,
+        checkpoint_spec=checkpoint_spec,
+        images=images,
+    )
+    return backend(config).spec.make_transfer(ctx)
