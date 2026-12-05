@@ -751,8 +751,14 @@ def _fusion_quant_config():
     """V4.1's MXFP4 routed experts with an MXFP8 shared expert."""
     mx = quant_spec.QuantType.per_1x32
 
+    dtypes = {"mtp.1.ffn.shared_experts": "fp8", "mtp.1.ffn.experts": "fp4x2"}
+
     def _spec(prefix, check_children=False):
-        dtype = "fp8" if "shared_experts" in prefix else "fp4x2"
+        # Only the draft layer's own prefixes: a gate that asks another one
+        # (e.g. without ``.ffn``) fails rather than reading a fallback spec.
+        if prefix not in dtypes:
+            raise KeyError(f"unexpected quant prefix {prefix!r}")
+        dtype = dtypes[prefix]
         return SimpleNamespace(
             quant_type=mx, quant_dtype=quant_spec.d_dtypes.get(dtype), is_dynamic=False
         )

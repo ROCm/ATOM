@@ -717,6 +717,12 @@ def run_mega_moe(
         # token rows. Some still report request counts for prefill.
         and not is_plugin_mode()
         and mtpr > _MEGA_DECODE_MTPR
+        # The small-input route of the configured capacity serves these steps
+        # with the kernel the decode capacity's own small-input route would.
+        # It is built from the layout alone, so every rank decides the same.
+        # Checked before the layout clause: where it holds (MI355X at the
+        # default capacity) a redundant EPLB layout asks AITER nothing.
+        and mega.small_m_mtpr < _MEGA_DECODE_MTPR
         and world == 8
         and (
             experts == world * 48
@@ -734,10 +740,6 @@ def run_mega_moe(
                 )
             )
         )
-        # The small-input route of the configured capacity serves these steps
-        # with the kernel the decode capacity's own small-input route would.
-        # It is built from the layout alone, so every rank decides the same.
-        and mega.small_m_mtpr < _MEGA_DECODE_MTPR
     )
     if use_decode_capacity:
         from atom.utils.tbo.ubatching import tbo_active

@@ -322,6 +322,53 @@ def test_eplb_redundant_layout_takes_the_decode_capacity_where_fused(
     assert asked == [392]  # asked once per layout
 
 
+def test_redundant_layout_asks_aiter_nothing_where_the_small_route_covers_it(
+    runtime, monkeypatch
+):
+    """MI355X at the default decode capacity: AITER's small-input route already
+    covers it (small_m_mtpr >= ATOM_MEGA_DECODE_MTPR), so an EPLB layout with
+    redundant slots keeps the configured capacity without the layout query."""
+    runtime.small_m_mtpr = 512
+    monkeypatch.setattr(mega, "_MEGA_DECODE_MTPR", 128)
+
+    def _no_query(**layout):
+        raise AssertionError("the redundant layout queried AITER")
+
+    mega._redundant_layout_fused.cache_clear()
+    monkeypatch.setattr(mega, "mega_builds_fused_route", _no_query)
+    layer = _layer(num_redundant_experts=8)
+    runtime.run(_context(32), experts=392, layer=layer)
+    mega._redundant_layout_fused.cache_clear()
+
+    assert _built(runtime) == [LARGE_CAPACITY]
+    assert _forwarded(runtime) == [LARGE_CAPACITY]
+
+
+def test_redundant_layout_takes_a_decode_capacity_above_the_small_route(
+    runtime, monkeypatch
+):
+    """The same small-input route under a decode capacity above it (AITER main
+    with ATOM_MEGA_DECODE_MTPR=1024): the layout is asked once and, fused,
+    the decode capacity serves it."""
+    runtime.small_m_mtpr = 512
+    monkeypatch.setattr(mega, "_MEGA_DECODE_MTPR", 1024)
+    asked = []
+    mega._redundant_layout_fused.cache_clear()
+    monkeypatch.setattr(
+        mega,
+        "mega_builds_fused_route",
+        lambda **layout: asked.append(layout["experts"]) or True,
+    )
+    layer = _layer(num_redundant_experts=8)
+    runtime.run(_context(32), experts=392, layer=layer)
+    runtime.run(_context(32), experts=392, layer=layer)
+    mega._redundant_layout_fused.cache_clear()
+
+    assert _built(runtime) == [LARGE_CAPACITY, 1024]
+    assert _forwarded(runtime) == [1024, 1024]
+    assert asked == [392]
+
+
 def test_native_layout_asks_aiter_nothing(runtime, monkeypatch):
     def _no_query(**layout):
         raise AssertionError("the native layout queried AITER")

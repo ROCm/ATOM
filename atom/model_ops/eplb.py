@@ -2873,20 +2873,19 @@ def with_eplb_forward_monitor(fn):
         # publishing the step's DP sync (`step_dp_sync` then missing or the
         # last step's) or before every rank reached the step's collectives.
         output = fn(self, batch, *args, **kwargs)
-        is_dummy_run = getattr(batch, "is_dummy_run", False)
+        is_dummy_run = batch.is_dummy_run
         # Pure-prefill = has prefill tokens and no decode tokens (batches are
         # not mixed today; the decode==0 check also future-proofs the TODO
         # mixed batch). Local per-rank signal -- no DP sync needed, since only
         # the (non-collective) window commit is gated; the step still advances.
         is_pure_prefill = (
-            getattr(batch, "total_tokens_num_prefill", 0) > 0
-            and getattr(batch, "total_tokens_num_decode", 0) == 0
+            batch.total_tokens_num_prefill > 0 and batch.total_tokens_num_decode == 0
         )
         # The step's DP sync (`ModelRunner.prepare_model`), the same on
         # every rank: its prefill OR gates the prefill schedule, its token
         # row the decode-stats one.
         sync = self.step_dp_sync
-        local_has_prefill = getattr(batch, "total_tokens_num_prefill", 0) > 0
+        local_has_prefill = batch.total_tokens_num_prefill > 0
         dp_any_has_prefill = None if sync is None else sync.any_rank_has_prefill
         # ATOM_EPLB_DECODE_STATS: the DP group's real scheduled tokens. A
         # dummy forward (start-up warm-up, the chunk-size sweep) carries
