@@ -15,9 +15,6 @@ use super::{
 };
 use crate::{core::Worker, kv_index::PrefixMatchProvider};
 
-/// Text bytes standing in for one token when a request's tokens are unknown.
-const TEXT_BYTES_PER_TOKEN: usize = 4;
-
 /// The agentic cost's weight:
 ///
 /// ```text
@@ -36,7 +33,7 @@ pub struct AgenticCost {
 impl Default for AgenticCost {
     fn default() -> Self {
         Self {
-            request_token_equivalent: 512,
+            request_token_equivalent: super::DEFAULT_REQUEST_TOKEN_EQUIVALENT,
         }
     }
 }
@@ -205,7 +202,7 @@ impl Default for AgenticPolicy {
 
 /// Tokens estimated for the first `bytes` bytes of a request's text.
 fn estimated_tokens(bytes: usize) -> usize {
-    bytes.div_ceil(TEXT_BYTES_PER_TOKEN)
+    bytes.div_ceil(super::TEXT_BYTES_PER_TOKEN)
 }
 
 /// Each worker's hit in `tree`: the healthy candidate holding the longest text match
