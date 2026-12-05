@@ -75,8 +75,8 @@ the findings asked of authors (the PR that added this family says how they were 
 Text that lies, K1 and K2, is the #1 finding: the squash text and the docs, recipes and
 comments a change makes false. Each item is a look you take and then READ: a `git grep`,
 a CI log, a JUnit report. None of them is run as a test, and none is settled by a name.
-The verdict names what you looked at (`K3 CLEAR -- git grep -n -w create_x origin/main:
-2 callers, both updated in the diff`).
+The verdict names what you looked at (`K3 CLEAR -- git grep -n -w create_x $(cat
+$WORK/base_head.txt): 2 callers, both updated in the diff`).
 
 **K1 — The squash text says something false, or tells history** ⚠️
 A squash merge writes the PR title and body to main (`gh api repos/ROCm/ATOM --jq
@@ -92,9 +92,10 @@ commit message and main ran no CI on it.
 
 **K2 — Text outside the diff that the diff makes false** ⚠️ (📝 when it changes nothing a user does)
 For every name, default, flag, env var, refusal or supported configuration the diff
-changes or removes, run `git grep -n -w <name> <head> -- docs recipes atom/utils/envs.py
-README.md` and read the docstrings and comments of every file the PR touches (whole files,
-not hunks), then READ each hit. A sentence that is now false is the finding; one that only
+changes or removes, run `git grep -n -w <name> <head>` over the whole tree -- `CLAUDE.md`,
+`.claude/**`, `docs/`, `recipes/`, `README.md`, `atom/utils/envs.py`, and the comments and
+docstrings of files the PR does not touch -- then READ every hit that is not code, and the
+comment around every code hit. A sentence that is now false is the finding; one that only
 mentions the name is not. A false default, refusal or remedy a user would follow is ⚠️.
 Real examples: ATOM#3721 widened `ATOM_DSPARK_FUSED_MARKOV_SAMPLE`; its row in
 `docs/environment_variables.md` (fixed by `87705d1a5`) and its comment in
@@ -104,20 +105,23 @@ every failed receive is held (`d159d98fa`). ATOM#3510 lifted a TBO requirement t
 `recipes/TBO.md`, not in its first diff, still stated (the squash `a21556a799` fixes it).
 → `⚠️ [stale file]:[line] (outside this diff) says "[quote]", but [changed file]:[line] now [behaviour] — reword it to "[proposal]"`
 
-**K3 — Callers on current main of what the PR changes** 🔴/⚠️
-The PR's CI ran on a merge with main as main was then; main has moved, and `git
+**K3 — Callers on the base branch's current tip of what the PR changes** 🔴/⚠️
+The PR's CI ran on a merge with its base as the base was then; the base has moved, and `git
 merge-tree` is clean when nothing conflicts textually. For every def, method, field,
-signature or name the diff removes or changes, `git fetch` main and run `git grep -n -w
-<name> origin/main` -- current main, not the merge base -- and READ each call site,
-Rust and tests included (`object.__new__` / `Cls.__new__` builders skip a new `__init__`
-field). A caller main added since the PR branched, still on the old shape, is the finding.
+signature or name the diff removes or changes, run `git grep -n -w <name> $(cat
+$WORK/base_head.txt)` (or grep `$WORK/merge-target/`, checked out there) -- the tip
+`fetch.sh` read from the API and fetched, not the merge base and never `origin/main`: a
+fork's `origin` is the fork, and a stacked PR's base is another branch. READ each call
+site, Rust and tests included (`object.__new__` / `Cls.__new__` builders skip a new
+`__init__` field). A caller the base gained since the PR branched, still on the old
+shape, is the finding.
 Real examples: main's ATOM#3618 (`2610191c6`) made `flush_arrivals`/`flush_wait` required
 while ATOM#3718 was open; its padding test called the old signature (`238705d92`).
 ATOM#3353's new `__init__` field broke tests main had added with `__new__` (fixed by
 ATOM#3921, `fe9b2f03a`); ATOM#3810 the same way (fixed by ATOM#4139, `a809a8005`).
 ATOM#4082 at `154813cc9` dropped an argument of `create_worker_removal_workflow_data` that
 main's ATOM#3676 calls with three at `atom/mesh/src/core/steps/worker/local/tests.rs:394`.
-→ `🔴 [caller]:[line] on main calls [name]([old shape]) but [changed file]:[line] makes it [new shape] — [failure] once merged; update the caller`
+→ `🔴 [caller]:[line] on the base tip calls [name]([old shape]) but [changed file]:[line] makes it [new shape] — [failure] once merged; update the caller`
 
 **K4 — A new guard, branch or wiring no CPU-lane test pins** ⚠️
 For each condition the diff adds on a default path (a dispatch, refusal or `getattr`
@@ -134,9 +138,13 @@ path reached (`d159d98fa`).
 
 **K5 — The evidence is for this head and ran** ⚠️
 Read, do not run. For each test the PR adds or relies on, open the `Pre Checkin` run at
-head (`gh run list -R ROCm/ATOM --commit <head> --workflow pre-checks.yaml`), download its
-JUnit (`gh run download <id> -R ROCm/ATOM -p 'unit-report-*'`) and confirm each new
-test case ran: present, not `<skipped>`. A new test file must also pass alone and in any
+head: `gh run list -R ROCm/ATOM --workflow pre-checks.yaml --commit <headRefOid>` with the
+full SHA from `pr_meta.json` (an abbreviated one matches nothing). List what that run
+uploaded, `gh api repos/ROCm/ATOM/actions/runs/<id>/artifacts --jq '.artifacts[].name'`,
+download the JUnit report among them (`gh run download <id> -R ROCm/ATOM -n <name>`;
+`unit-test-report` holds every shard's XML on current runs and the one report on older
+ones, which have no `unit-report-shard-N`), and confirm each new test case ran: present,
+not `<skipped>`. A new test file must also pass alone and in any
 order (no reliance on a module another test imported). For GPU numbers, accuracy runs
 and benchmarks, check the SHA they name is the head, or that `git diff <their-sha>
 <head>` does not touch the path they measure.
@@ -965,11 +973,14 @@ instructing yourself more firmly is not a substitute for a reader who was never 
 ATOM has not measured this on its own review history yet; treat the numbers above as aiter's
 until ATOM has its own.
 
-That is why Step 7.7 is a step and not a suggestion. It needs no ability to spawn anything:
-hand over the card, the diff and the merge-target path with none of your reasoning attached,
-and record what comes back. When no such reader exists, say so on the card -- a review that
-had one and a review that did not are different objects, and a reader of the card cannot
-tell them apart unless it is written down.
+That is why Step 7.7 is a step and not a suggestion, and why it is three readers voting
+rather than one: Anthropic's code review runs several finders and has verifiers vote, so
+that one reader's blind spot or bad day does not decide a finding. A finding is posted
+with two of three SURVIVED votes. A reader that does not finish abstains, and a finding
+short of two votes either way is held back, never posted: an unrefuted finding with an
+admission on the card read the same as a refuted one to everyone who skimmed it, and a
+reader of the card cannot weigh an admission it does not see. `_panel.py` tallies the
+votes and writes the card; the Panel line says who voted and what was held back.
 
 **A caveat that belongs next to that 28%:** it is the rate at which an adversary instructed
 to assume falsity judged a finding dead. That adversary has not itself been audited, so the

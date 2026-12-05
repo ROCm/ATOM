@@ -44,14 +44,52 @@ gh pr view "$PR" --repo "$REPO" \
   --json title,body,number,labels,files,author,reviews,comments,baseRefName,baseRefOid,headRefOid,state,mergedAt,mergeCommit \
   > "$WORK/pr_meta.json"
 
+# An explicit head (ATOM_REVIEW_HEAD=<full sha>): review the PR as it was at that commit,
+# e.g. an eval case's historical head. pr_meta.json then names it as headRefOid (GitHub's
+# current head kept as githubHeadRefOid, `files` the head's own), and pr.diff is git's diff
+# from the merge base. GitHub's file list is for the current head, so the Scope line
+# compares git with pr.diff alone, and says so.
+if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
+  printf '%s\n' "$ATOM_REVIEW_HEAD" | grep -qE '^[0-9a-f]{40}$' || {
+    echo "ATOM_REVIEW_HEAD must be a full 40-hex commit sha, not '$ATOM_REVIEW_HEAD'" >&2
+    exit 1; }
+  PR_BASE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["baseRefOid"])' \
+    "$WORK/pr_meta.json")
+  for c in "$ATOM_REVIEW_HEAD" "$PR_BASE"; do
+    git -C "$PROJECT_ROOT" cat-file -e "${c}^{commit}" 2>/dev/null \
+      || git -C "$PROJECT_ROOT" fetch -q "$REPO_URL" "$c" \
+      || { echo "cannot fetch $c from $REPO_URL" >&2; exit 1; }
+  done
+  MB=$(git -C "$PROJECT_ROOT" merge-base "$PR_BASE" "$ATOM_REVIEW_HEAD")
+  git -C "$PROJECT_ROOT" diff --no-ext-diff --no-textconv -M "$MB" "$ATOM_REVIEW_HEAD" \
+    > "$WORK/pr.diff"
+  [ -s "$WORK/pr.diff" ] || { echo "no diff between $MB and $ATOM_REVIEW_HEAD" >&2; exit 1; }
+  python3 - "$WORK/pr_meta.json" "$ATOM_REVIEW_HEAD" "$PROJECT_ROOT" "$MB" <<'PY'
+import json
+import subprocess
+import sys
+
+path, head, root, base = sys.argv[1:5]
+names = subprocess.run(["git", "-C", root, "diff", "--name-only", "-z", base, head],
+                       capture_output=True, check=True).stdout.decode().split("\0")
+with open(path, encoding="utf-8") as fh:
+    meta = json.load(fh)
+meta.update(githubHeadRefOid=meta["headRefOid"], headRefOid=head,
+            files=[{"path": n} for n in names if n])
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(meta, fh)
+PY
+fi
+
 # Diff. Unchecked, this wrote an empty file and the run continued: `gh` reports a diff
 # over GitHub's 20000-line cap as HTTP 406 "could not find pull request diff", which names
 # the wrong cause, and it says it on stderr where a batch run discards it. The review then
 # derives `underivable` and hands over all 52 rules against no diff at all -- every one of
 # them unanswerable, with the reason off screen. 1 of 240 open PRs scanned so far
 # (aiter#4961). Fail closed and say which of the two it was.
-if ! gh pr diff "$PR" --repo "$REPO" > "$WORK/pr.diff" 2>"$WORK/pr_diff_err.txt" \
-   || [ ! -s "$WORK/pr.diff" ]; then
+if [ -z "${ATOM_REVIEW_HEAD:-}" ] && {
+     ! gh pr diff "$PR" --repo "$REPO" > "$WORK/pr.diff" 2>"$WORK/pr_diff_err.txt" \
+     || [ ! -s "$WORK/pr.diff" ]; }; then
   if grep -q "too_large\|exceeded the maximum number of lines" "$WORK/pr_diff_err.txt"; then
     echo "PR #$PR's diff is over GitHub's 20000-line API cap, so no diff was fetched." >&2
     echo "This is not a missing PR. Review it from a local checkout of the head ref, or" >&2
@@ -144,16 +182,29 @@ HEAD_SHA=$(python3 -c \
 
 # The Scope line's facts: GitHub's own file list for the PR, the base it diffs against,
 # and pr.diff's sha256. _scope.py compares them with git at Step 8 and writes the card's
-# Scope line itself. A missing list or commit makes that line `unverified`, never `full`.
-gh api --paginate "repos/$REPO/pulls/$PR/files" \
-  --jq '.[] | {filename,status,additions,deletions}' > "$WORK/pr_files.jsonl" \
-  || echo "note: GitHub's file list was not fetched; the Scope line will say so" >&2
-PR_BASE_OID=$(python3 -c \
-  'import json,sys; print(json.load(open(sys.argv[1])).get("baseRefOid") or "")' \
-  "$WORK/pr_meta.json")
-git -C "$PROJECT_ROOT" cat-file -e "${PR_BASE_OID}^{commit}" 2>/dev/null \
-  || git -C "$PROJECT_ROOT" fetch -q "$REPO_URL" "$PR_BASE_OID" 2>/dev/null || true
+# Scope line itself. A missing list or commit makes that line `unverified`, never `full`;
+# so does a list cut short -- a page that failed is no file list, not a shorter one.
+if gh api --paginate "repos/$REPO/pulls/$PR/files" \
+     --jq '.[] | {filename,status,additions,deletions}' > "$WORK/pr_files.part"; then
+  mv "$WORK/pr_files.part" "$WORK/pr_files.jsonl"
+else
+  rm -f "$WORK/pr_files.part"
+  echo "note: GitHub's file list was not fetched whole; the Scope line will say so" >&2
+fi
+# Every commit the round needs: the PR's base, and each head a review on it read (the
+# last one this skill reviewed is the old end of this round's range-diff).
+python3 -c '
+import json, sys
+meta = json.load(open(sys.argv[1]))
+oids = [meta.get("baseRefOid")] + [(r.get("commit") or {}).get("oid") for r in meta.get("reviews") or []]
+print("\n".join(sorted({o for o in oids if o})))' "$WORK/pr_meta.json" \
+  | while IFS= read -r oid; do
+      git -C "$PROJECT_ROOT" cat-file -e "${oid}^{commit}" 2>/dev/null \
+        || git -C "$PROJECT_ROOT" fetch -q "$REPO_URL" "$oid" 2>/dev/null || true
+    done
 python3 "$SKILLS_ROOT/review-pr/_scope.py" record "$WORK" "$PROJECT_ROOT"
+HAVE_RANGE_DIFF=""
+if [ -s "$WORK/range_diff.txt" ]; then HAVE_RANGE_DIFF=1; fi
 
 if [ ! -x "$SCAN" ]; then
   # The scanner is genuinely missing (not just its P2 validate-atom-pr/ harness) -- this is
@@ -1157,4 +1208,4 @@ echo "artifacts: pr.diff pr_meta.json pr_files.jsonl scope.json base_head.txt ru
 test_quality.txt twins.txt ci_coverage.txt perf_claims.txt comment_only.txt \
 guards.txt siblings.txt flydsl_bounds.txt kernel_tests.txt applies.txt symbols.txt \
 merge_target.txt validation_requirement.json \
-auto_validation_outcome.txt${HAVE_EVIDENCE:+ evidence.txt}"
+auto_validation_outcome.txt${HAVE_EVIDENCE:+ evidence.txt}${HAVE_RANGE_DIFF:+ range_diff.txt}"

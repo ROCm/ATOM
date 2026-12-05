@@ -100,8 +100,9 @@ either runner's name changes.
 The two runners also compete for something more consequential than CPU and disk: **the
 same GLM**. Both bots run `claude-glm`, which resolves one remote GLM over one tunnel,
 and neither side takes a lock — there is no `flock`, no cross-repo concurrency group,
-nothing. Each runner takes one job at a time and each job drives one stream (worker and
-refuter run in sequence), so the ceiling is two concurrent streams against that GLM.
+nothing. Each runner takes one job at a time; an ATOM job drives three streams at once
+(three finders, then three verifiers) and an aiter job one, so the ceiling is four
+concurrent streams against that GLM.
 
 Measured 2026-10-29 against `HJBOG-SRDC-8.amd.com:30000` (the GLM the box resolves to,
 an SGLang server reporting `/models/GLM-5.3`): three single 120-token completions took
@@ -317,8 +318,10 @@ without the other is exactly the mismatch this section exists to prevent: do not
 aiter's `.env` verbatim without checking which branch it puts this box on.
 
 Also **not** set on either box, because they are policy, not machine fact, and already
-live in the repo: `ATOM_RUN_BUDGET`, `ATOM_AGENT_TIMEOUT`, `ATOM_REVIEW_RETRIES`, any
-`*_OWNER`. A value parked in `.env` outlives the reason it was added, and nothing
+live in the repo: `ATOM_RUN_BUDGET`, `ATOM_AGENT_TIMEOUT`, `ATOM_REVIEW_RETRIES`,
+`ATOM_REVIEW_FINDERS` (3, or 1 to run one finder; the health probe sets 1 itself when one
+token takes over `ATOM_SLOW_PROBE_S`, default 15 s), `ATOM_REVIEW_VERIFIERS` (the three
+verifier entrypoints; default the refuter, the worker, the refuter), any `*_OWNER`. A value parked in `.env` outlives the reason it was added, and nothing
 reviews it — follow `run_one.sh`'s own defaults and failure-message hints instead of
 pre-guessing an override here.
 
@@ -438,8 +441,8 @@ cd /mnt/raid0/zufa/atom-bot-work && bash .claude/skills/review-pr/preflight.sh; 
 All green except one expected warning (no `ATOM_BOT_TOKEN` yet — see section 4) means
 `atom-bot review` can run end to end. `preflight.sh` also runs `selftest.sh`, which holds
 `run_one.sh` to its guards (timeout routes to `flow` rather than paging the model owner, an
-attempt that cannot fit the run budget is refused, a refuter timeout still publishes the card
-only by admitting it) — run it directly to see which guard broke if it's red:
+attempt that cannot fit the run budget is refused, a finding is posted only on 2 of 3
+verifier votes and a timed-out verifier abstains) — run it directly to see which guard broke if it's red:
 
 ```bash
 bash .claude/skills/review-pr/selftest.sh
@@ -489,14 +492,16 @@ Three things to check by hand:
 A red gate means the review was **withheld on purpose** -- that step did not happen, or
 not to the standard the gate checks. The rejection names the specific thing missing.
 
-- **First red**: re-run the worker. Most reds are the model not following the output
+- **First red**: re-run the review. Most reds are the model not following the output
   format that particular time, not a defect in the pipeline.
 - **The same gate red three times running**: that is not bad luck. Either the gate or
   `SKILL.md`'s instruction to the worker is wrong -- the check lives in `triage.py`, the
   instruction in `SKILL.md`, and one of the two needs fixing. Fix that, not the symptom.
 - **Never relax a gate to make it pass.** A gate exists to catch one specific way the
   model can cheat the review; loosening it to clear a red defeats the only thing it is for.
-- **`scope` red** is the one gate a re-run of the worker does not clear: the card's `Scope:`
+- **`panel` red** means there were findings and no verifier ballot at all: every verifier
+  timed out. Nothing was posted; re-run, or set `ATOM_REVIEW_FINDERS=1` on a slow box.
+- **`scope` red** is the one gate a re-run of the review does not clear: the card's `Scope:`
   line says why. `unverified` names a fact the box could not fetch (GitHub's file list, a
   commit git does not have); `partial` names the file where GitHub, git and `pr.diff`
   disagree, most likely a push while fetch.sh ran. Fetch again.
@@ -504,8 +509,8 @@ not to the standard the gate checks. The rejection names the specific thing miss
 ### Why `all gates green / 0 findings` proves less than it looks
 
 It is not evidence the gates did their work -- it may be evidence they were never asked
-to. With zero findings, `run_one.sh` writes the `NONE AVAILABLE` refutation line itself
-and the refuter never runs; a `refutations.txt` holding only a comment clears the
+to. With zero findings the verifiers never run and the panel writes the `NONE AVAILABLE`
+line itself; a `refutations.txt` holding only a comment clears the
 refutations gate just the same. An empty card is therefore the cheapest path through the
 whole pipeline for a worker that did not look, and every gate can read green without a
 model ever having been asked to defend a finding.

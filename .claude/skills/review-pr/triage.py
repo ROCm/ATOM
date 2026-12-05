@@ -11,6 +11,9 @@ structurally it is INCLUDED, never dropped.
 import ast, difflib, re, sys, pathlib, collections
 from collections import OrderedDict
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import _atom_triage  # ATOM-only and linted: file type, family K, depth, STEPn sections
+
 # ATOM's backbone table (spec S7.2 / the original SKILL.md's Step 4 table). Unlike
 # aiter, ATOM's Tier 1 is not "import chain" -- ATOM has no module whose breakage kills
 # `import atom` the way `aiter/jit/core.py` does. Tier 1 here means "runs on every
@@ -1026,11 +1029,12 @@ def audit_independent(text, card_text):
                 "finding, or `NONE AVAILABLE -- <reason>` if no independent reader exists"]
     none = INDEP_NONE.match((text or "").strip().splitlines()[0])
     if none:
-        if reported and "not independently refuted" not in (card_text or "").lower():
-            return ["INDEPENDENT REFUTATION DECLARED UNAVAILABLE, CARD DOES NOT SAY SO: "
-                    "add `not independently refuted` to the review line, so a reader knows "
-                    "these findings carry only the author's own check"]
-        return ["INDEPENDENT REFUTATION: none available (%s); the card says so"
+        # A finding no independent reader ruled on is held back, never posted with an
+        # admission (ATOM: _panel.py posts only what QUORUM verifiers defended).
+        if reported:
+            return ["INDEPENDENT REFUTATION UNAVAILABLE WITH FINDINGS ON THE CARD: a "
+                    "finding no independent reader defended is held back, not posted"]
+        return ["INDEPENDENT REFUTATION: none needed (%s); no finding is posted"
                 % none.group(1)[:60]]
     rows, problems = [], []
     for ln in text.splitlines():
@@ -1288,25 +1292,22 @@ def derive(files, title="", raw_diff=""):
     # diff that only edits the reviewer made the reviewer derive the dtype, GPU-buffer,
     # stream and Triton families for a diff with none of that surface in it: 21 rules on
     # ATOM#2762, none applicable. Noise a worker can mistake for a real finding, paid on
-    # every PR that touches the skill. Prose about a token is not a use of it.
+    # every PR that touches the skill. Prose about a token is not a use of it: REVIEW.md's
+    # "instead of calling aiter." derived aiter-dep for a diff that calls nothing.
     add = "\n".join(
         l
         for path, f in files.items()
-        if not path.startswith(".claude/")
+        if not path.startswith(".claude/") and not _atom_triage.is_prose(path)
         for l in f["add"]
     )
     t = []
     def hit(name, rules): t.append((name, rules))
 
-    # `.claude/` joins INFRA for the same reason `.github/` is here: it is the machinery
-    # that runs the review, not the runtime the rules are about. A skills-only diff has no
-    # kernel, dtype or stream surface for any family to be right about.
-    INFRA = (".github/", ".claude/", "docs/", "3rdparty/", ".gitignore", "requirements",
-             "README", "CONTRIBUTING", ".gitmodules", "setup.py", "pyproject.toml")
-    if paths and all(p.startswith(INFRA) or p.endswith((".md", ".txt", ".cfg", ".toml"))
-                     or "/docs/" in p for p in paths):
-        # No code surface for any family -- but docs can lie, and every PR has squash text.
-        return [("infra-only", "K1 K2")]
+    # By file type, not directory (_atom_triage.py): a diff with no code in it -- docs,
+    # recipes, config, the skill's own prose -- has no surface for any code family, but
+    # docs can lie and every PR has squash text. A `.py` under `.claude/` is code.
+    if _atom_triage.text_only(paths):
+        return [("text-only", "K1 K2")]
 
     if any(_tier_hit(p, TIER1) for p in paths):
         hit("tier1-every-request", "STEP4 A2 D4")
@@ -1591,31 +1592,14 @@ def derive(files, title="", raw_diff=""):
         hit("generic-code", "A1 B1 D4")   # never empty: the ledger gate fails closed
 
     # Family K (rules.md § K): REVIEW.md's checklist, after the generic fallback on
-    # purpose -- these add to a rule set, never stand in for one. Every PR has squash text
-    # and can make text elsewhere false (K1 K2), and claims evidence and fixes a class (K5
-    # K8); the rest follow what the product code (not its tests) does.
+    # purpose -- these add to a rule set, never stand in for one. Which file is code is
+    # _atom_triage.py's; whether each check applies is the reviewer's.
     hit("review-text", "K1 K2")
     hit("review-evidence", "K5 K8")
-    code = [p for p in paths if p.endswith(K_CODE) and not TEST_PATH.search(p)]
-    if any(files[p]["del"] for p in code):
-        hit("changed-code", "K3")
-    if any(K_CONDITION.search(strip_trailing_comment(l))
-           for p in code for l in files[p]["add"] if not is_comment_line(l)):
-        hit("new-condition", "K4")
-    if any(p.startswith("atom/") for p in code):
-        hit("product-code", "K6")
-    if any(p.startswith(K_SHARED) for p in code):
-        hit("shared-code", "K7")
+    if _atom_triage.changes_product_code(paths, TEST_PATH.search):
+        hit("product-code", "K3 K4 K6 K7")
     return t
 
-
-# Family K's triggers. Code is what K3/K4/K6/K7 look at; a condition is what K4 asks a test
-# to pin; shared is where K7's one-mode state does not belong (REVIEW.md, "Shared engine").
-K_CODE = (".py", ".rs", ".c", ".cc", ".cpp", ".cu", ".h", ".hpp", ".hip")
-K_CONDITION = re.compile(r"^\s*(?:if|elif|while|assert)\b|\bif\b.+\belse\b|\bgetattr\(|"
-                         r"^\s*raise\b|^\s*return\b.*\b(?:and|or|not)\b")
-K_SHARED = ("atom/model_engine/", "atom/config.py", "atom/model_ops/", "atom/kv_transfer/",
-            "atom/spec_decode/", "atom/entrypoints/")
 
 # Rules deliberately absent from every derivation, with the reason. A rule not on this
 # list and not emitted by any family is unreachable: documented, and read by nobody, ever.
@@ -2012,20 +1996,9 @@ def expand_rules(rules_text, rules_md):
             if l.startswith("|"):
                 table_rows.setdefault(rid, l)
 
-    out, emitted, last_head = [], [], None
-    # Pseudo-rules (`### STEPn — ...`) are sections, not `**id — **` bodies, so the scan
-    # below never sees them: STEP4 was derived on every Tier-1 diff while its text -- "the
-    # reason must name what THIS PR changed" -- reached no reviewer. A section runs to the
-    # next `---` or heading.
-    for i, l in enumerate(lines):
-        m = re.match(r"### (STEP\d+) — ", l)
-        if not m or m.group(1) not in want:
-            continue
-        k = i + 1
-        while k < len(lines) and not lines[k].startswith(("### ", "## ", "---")):
-            k += 1
-        out.extend(lines[i:k])
-        emitted.append(m.group(1))
+    last_head = None
+    # Pseudo-rules are `### STEPn` sections, which the scan below never sees (_atom_triage.py).
+    out, emitted = _atom_triage.step_sections(lines, want)
     for (i, rid), (j, _) in zip(starts, starts[1:] + [(len(lines), "")]):
         if rid not in want:
             continue
@@ -3473,9 +3446,10 @@ if __name__ == "__main__":
                         "twins", "citest", "perfclaims",
                         "structabi", "commentonly", "card", "corefiles",
                         "kerneltest", "siblings", "guards", "refutations",
-                        "independent", "scope"):
+                        "independent", "scope", "panel"):
         print("usage: triage.py rules <diff> [title]\n"
               "       triage.py scope <card.md> <work-dir> <git-root>\n"
+              "       triage.py panel <work-dir>\n"
               "       triage.py evidence <diff> <head-file>...\n"
               "       triage.py symbols <diff> <merge-target-root>\n"
               "       triage.py flydslbounds <diff> <head-root>\n"
@@ -3502,9 +3476,12 @@ if __name__ == "__main__":
 
     if mode == "scope":
         # ATOM-only and linted, in _scope.py beside this file: the card's Scope line.
-        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
         import _scope
         raise SystemExit(_scope.main(["gate"] + sys.argv[2:5]))
+    if mode == "panel":
+        # ATOM-only and linted, in _panel.py: the votes, independent.txt and the card.
+        import _panel
+        raise SystemExit(_panel.main(["gate"] + sys.argv[2:3]))
     if mode == "independent":
         if len(sys.argv) > 3 and not pathlib.Path(sys.argv[3]).exists():
             print("CARD MISSING: %s. Write the card first; this gate checks it against "
@@ -3787,9 +3764,10 @@ if __name__ == "__main__":
         want = expected_rules(rules_text)
         if not want and re.search(r"^\s*\[[\w-]+\s*\]\s*NONE\s*$", rules_text, re.M):
             # The deriver ran and correctly concluded there is nothing to adjudicate:
-            # `[infra-only] NONE` for a diff confined to .github/, `[version-bump] NONE`
-            # for a submodule pointer. `NONE` is not an id, so `want` is empty and this
-            # gate used to read the right answer as proof the derivation never happened.
+            # a family whose rule list is `NONE` (none is emitted today; a diff with no
+            # code derives `[text-only] K1 K2`). `NONE` is not an id, so `want` is empty
+            # and this gate used to read the right answer as proof the derivation never
+            # happened.
             # Three .github-only PRs in a 50-PR run were unpassable without either editing
             # the skill or writing rule ids into rules.txt that the deriver never emitted.
             print("LEDGER N/A: the deriver produced no rules for this diff "
@@ -3879,4 +3857,5 @@ if __name__ == "__main__":
     rules = sorted({r for _, rs in types for r in rs.split()})
     print(f"  files={len(files)}  types={len(types)}  rules={len(rules)}/{len(ALL_RULES.split())}")
     print(coverage_line(files))
+    print(f"  depth: {_atom_triage.depth(files, types, TEST_PATH.search)}")
     for n, rs in types: print(f"    [{n:20s}] {rs}")

@@ -43,19 +43,23 @@ builds, runs a test or reruns CI: CI logs and JUnit reports are evidence to read
 
 ## Step 1a — Depth and round
 
-**Depth.** Quick when the diff is docs or `.claude/` only (`rules.txt` derives K1 K2 alone)
-or tests only; Deep when it touches a Tier 1/2 file (Step 4), a kernel or a dispatch, or
-adds over 300 lines; Standard otherwise. Deep reads every changed file whole, not its hunks.
+**Depth** is `rules.txt`'s `depth:` line, decided by file type (`_atom_triage.py`; a `.py` or
+`.sh` under `.claude/` is code): Deep when a Tier 1/2 file, a kernel or a dispatch is in
+the diff or it adds over 300 lines, which outranks Quick; Quick when no product code
+changes (text, config or tests only); Standard otherwise. Deep reads every changed file
+whole, not its hunks.
 
-**Round.** The last review this skill posted names the head it read on its `Scope:` line
-(else its `commit_id` in `gh api repos/ROCm/ATOM/pulls/<N>/reviews`).
-- Round 1, or the approach changed since: review the whole diff at Deep, and name each
-  bug's class (K8) so the author fixes every instance in one round.
-- Later rounds: review `git diff <last reviewed head> <head>` and re-check each open
-  finding at head. Raise old code only for an Important finding, marked as missed earlier.
-  Never repeat an open finding; refer to it.
-- Round 4 or later with an Important finding still open: ask the author to reconsider the
-  approach rather than patch it again.
+**Round** is on the Scope line `fetch.sh` prints; `_scope.py` says how it is counted (a
+review whose body carries a gate-written Scope line is this skill's; the round is one
+more than the heads those reviews read, at `reviews[].commit.oid`).
+- Round 1, or a round whose last reviewed head is gone: review the whole diff, and name
+  each bug's class (K8) so the author fixes every instance in one round.
+- Later rounds: review `range_diff.txt` (`git range-diff` from the last reviewed head,
+  rebase-safe) and re-check each open finding of the last card at head. One still open
+  carries `"prior": "<its [id]>"` and is not restated; old code outside the delta is
+  raised only as an Important finding with `"missed": true` (`_panel.py` refuses either
+  rule broken). From round 4 with an Important finding still open, the card asks the
+  author to reconsider the approach.
 
 ---
 
@@ -332,105 +336,82 @@ If the answer is yes, add it to the findings. If the answer is no, proceed.
 
 **Try to kill each finding before reporting it.** One line per attempt in
 `$WORK/refutations.txt`: `RED|WARN|NOTE SURVIVED|KILLED -- what you opened and what it
-said`. A killed finding never reaches the card. Attack the fix as well as the finding: an
-Action that would break a sibling path, add default-path cost or break `REVIEW.md` is
-wrong, and the finding does not ship until its Action holds.
+said`. A killed finding never reaches `findings.jsonl`. Attack the fix as well as the
+finding: an Action that would break a sibling path, add default-path cost or break
+`REVIEW.md` is wrong, and the finding does not ship until its Action holds.
 
 ## Step 7.7 — Independent refutation
 
-**Hand `$WORK/card.md`, the diff and the PR metadata to a reader who has not seen your
-reasoning** — a second agent, or a person — with the findings false until defended. One
-line per finding in `$WORK/independent.txt`: `SURVIVED|KILLED -- what they opened`; a
-killed finding comes off the card. With no such reader, write `NONE AVAILABLE -- <reason>`
-and put `not independently refuted` on the review line. `rules.md` § Refutation has why.
+**Three readers who have not seen your reasoning vote on every finding**, with the
+findings false until defended. `_panel.py union` numbers them in `$WORK/union.jsonl`;
+spawn three reader subagents at once, each given only `prompts/refuter.md` as
+`VOTER=reader-<k> render.sh refuter "$WORK"` renders it. Each writes
+`$WORK/votes/reader-<k>.jsonl`, one `{"id", "vote": "SURVIVED"|"KILLED", "why"}` a
+finding. A finding is posted only with 2 of 3 SURVIVED; a reader that does not finish
+abstains, and a finding short of two votes is held back, never posted, so with no
+reader nothing is posted. `rules.md` § Refutation has why.
 
 ---
 
 ## Step 8 — Verdict
 
-**Before writing the card, run the gates below. A red gate means that step did not
-happen; go back to it rather than reporting.**
+**You write `$WORK/card.json` and `$WORK/findings.jsonl`; scripts write the card.**
+`card.json` is `{"what": "<one sentence for a reviewer who has not read the diff>",
+"validation": "<the Validation line>"}`. `findings.jsonl` is one JSON object a finding
+(`_panel.py` lists the fields): `file`, `line` (null for a PR-body sentence), `sev`
+(`red`, `warn`, `nit`, `pre-existing`), `class` (the `rules.txt` id), `problem` (what is
+wrong and its impact), `action`, and Step 1a's `prior` / `missed`. A red gate means a
+step did not happen: go back to it rather than reporting.
 
 ```bash
-.claude/skills/review-pr/triage.py answers "$WORK/answers.txt" || {
-  echo "Step 2 / 7.5 not answered — the card must not be written yet" >&2
-  exit 1
-}
-.claude/skills/review-pr/triage.py diagnostic "$WORK/ai_diagnostic.txt" || {
-  echo "Step 6 structural checks not recorded — the card must not be written yet" >&2
-  exit 1
-}
-.claude/skills/review-pr/triage.py corefiles "$WORK/core_files.txt" "$WORK/pr.diff" \
-  "$PROJECT_ROOT" || {
-  echo "Step 4 not performed for every backbone file — the card must not be written yet" >&2
-  exit 1
-}
-.claude/skills/review-pr/triage.py ledger "$WORK/rules.txt" "$WORK/verdicts.txt" \
-  "$WORK/pr.diff" || {
-  echo "rule pass incomplete — the card must not be written yet" >&2
-  exit 1
-}
-
-# Then write the card to $WORK/card.md and run the rest against it.
-.claude/skills/review-pr/triage.py card "$WORK/card.md" "$WORK/verdicts.txt" \
-  "$WORK/ai_diagnostic.txt" "$WORK/answers.txt" "$WORK/pr.diff" "$WORK/late_findings.txt" || {
-  echo "a finding in the card is not nailed down — fix or drop it before reporting" >&2
-  exit 1
-}
-.claude/skills/review-pr/triage.py refutations "$WORK/refutations.txt" "$WORK/pr.diff" \
-  "$WORK/card.md" || { echo "a finding reached the card unattacked" >&2; exit 1; }
-.claude/skills/review-pr/triage.py independent "$WORK/independent.txt" "$WORK/card.md" \
-  || { echo "a finding was never put to a reader who had not seen the reasoning" >&2
-       exit 1; }
-.claude/skills/review-pr/triage.py scope "$WORK/card.md" "$WORK" "$PROJECT_ROOT" \
-  || { echo "the card did not review the PR's whole diff at its head" >&2; exit 1; }
+S=.claude/skills/review-pr
+python3 $S/_panel.py union "$WORK" "" "$WORK"  # ids, and draft.md for the work gates
+python3 $S/_gates.py "$WORK"   # the work gates green; panel is red until the vote
+# Step 7.7: the three readers vote into $WORK/votes/, then:
+python3 $S/_gates.py "$WORK"   # all green: $WORK/card.md is the review
+gh api repos/ROCm/ATOM/pulls/<N>/reviews -f event=COMMENT -F body=@"$WORK/card.md" \
+  -f commit_id="$(jq -r .headRefOid "$WORK/pr_meta.json")"   # the head it read
 ```
 
 `answers` names a Step 2 or Step 7.5 question left unanswered or answered with a formula;
 `diagnostic` does the same for Step 6's six structural checks. `corefiles` names every
 Tier 1/2 backbone file with no assessment line, and every reason that is formulaic or
-anchored in nothing this PR changes; it derives the backbone set from the diff, so a
-`NONE` declaration does not get past it. `ledger` names each derived rule with no
-verdict, each verdict with no reason, and each `FIRE` citing no file this PR changes.
-`card` checks that each finding on the card is nailed down and that nothing `FIRE` is
-quietly missing from it. `refutations` requires that you tried to kill each finding;
-`independent` requires that someone who had not seen your reasoning tried too, or that
-the card admits nobody did. `scope` writes the card's `Scope:` line itself (`_scope.py`)
-and passes only when GitHub's file list, git's diff from the merge base and the `pr.diff`
-you read agree on every file at the head, and `pr.diff` is the bytes `fetch.sh` fetched.
-
-Write the card to `$WORK/card.md` before running the gate — a missing file is a hard
-failure, because not writing it was the cheapest way past this check.
+anchored in nothing this PR changes. `ledger` names each derived rule with no verdict,
+each verdict with no reason, and each `FIRE` citing no file this PR changes. `card` checks
+`draft.md` (your findings, rendered): each finding nailed down, nothing `FIRE` missing.
+`refutations` requires that you tried to kill each finding. `panel` tallies the votes and
+writes `card.md` and `independent.txt`; `independent` checks every posted finding was
+defended. `scope` writes the Scope line and passes only when GitHub's file list, git's
+diff from the merge base and the `pr.diff` you read agree on every file at the head.
 
 **Output rules (strictly enforced):**
 - Run Steps 1–7 internally. Do NOT narrate steps, do NOT show checklists, do NOT show which rules fired.
-- Output ONLY the card below. Nothing before it, nothing after it.
-- If there are no findings, the findings section is omitted entirely.
-- "What it does" must be one sentence, written for a reviewer who hasn't read the diff.
-- 🔴/⚠️ are Important, 📝 a Nit (at most three), `📝 Pre-existing:` a defect already on
-  main, which never decides the verdict. Formatting or naming taste is not a finding.
-- The verdict and `Validation (deterministic|advisory)` lines are both mandatory and both
-  carry a label prefix, so neither may ever start with a finding emoji (🔴/⚠️/📝) — that
-  is what the `refutations`/`independent` gates count as a reported finding, and a bare
-  `⚠️ NEEDS WORK` verdict line gets counted as one, leaving one more "finding" than the
-  card actually has. Never omit the `Validation` line: silence on it reads as clearance.
+- Write only `card.json` and `findings.jsonl`. `_panel.py` renders the card from them and
+  the vote; the `scope` gate adds the Scope line. Never type a Review, Coverage, Scope or
+  Panel line: the Review line's verdict and count are computed from what survived.
+- `what` is one sentence, written for a reviewer who hasn't read the diff.
+- `red`/`warn` (🔴/⚠️) are Important, `nit` (📝) a Nit (at most three are posted),
+  `pre-existing` a defect already on main, which never decides the verdict. Formatting
+  or naming taste is not a finding.
+- `validation` is mandatory, starting `Validation (deterministic):` or `Validation
+  (advisory):`. Never omit it: silence on it reads as clearance.
 
+The card as `_panel.py` renders it:
 ```
 
 ## ATOM PR #NNN — [title]
 
-**[One sentence: what this PR does, in plain terms. E.g. "Wraps the per_group emit_bf16 AllReduce path in a torch.library op so Dynamo can trace it."]**
+**[what]**
 
-Review: [✅ LGTM — nothing to fix | ⚠️ NEEDS WORK — <n> Important, <m> Nit | 🔴 BLOCK — <n> Important, <m> Nit]
-Coverage: [rules.txt's `coverage:` line, verbatim — above the findings, because it says whether they are all of them]
-Scope: [written by the `scope` gate; never typed]
+Review: [✅ LGTM — nothing to fix | ⚠️ NEEDS WORK — <n> Important, <m> Nit | 🔴 BLOCK — <n> Important, <m> Nit | ⏸ NOT VERIFIED — <k> finding(s) held back, none posted]
+Coverage: [rules.txt's `coverage:` line]
+Scope: [the scope gate's, with the round and the range it read]
 Validation (deterministic): [<verdict> — target, exact runtime, skipped-stage evidence | N/A — no runtime surface changed | NOT RUN — <reason>]
   ...or, with no $WORK/validation_report.json and you ran something yourself, this line instead:
 Validation (advisory): [<what, where> — one run, this box, unverified | N/A — ... | NOT RUN — ...]
+Panel: [finders, verifiers, and how many findings were posted, killed and held back]
 
-🔴 [specific finding — what, where, why it matters]
-⚠️ [specific finding]
-📝 [note]
+🔴 `file:line` [problem] [action] [r<round>.<n>]
 ```
 
 **`(deterministic)` is a claim about where the evidence came from, not how careful you
@@ -457,8 +438,8 @@ run, this box, unverified`, never upgraded because it felt thorough.
 - `N/A` and `NOT RUN` are different facts, never merge them into one word: `N/A` = nothing
   to validate, `NOT RUN` = something should have been validated and wasn't.
 
-Each finding must have **three parts**:
-1. **Problem** — what exactly is wrong, at `file:line` of the head (or the PR-body sentence); never a guess from a name
+Each finding must have **three parts**, the first two in `problem`, the third in `action`:
+1. **Problem** — what exactly is wrong, at `file`/`line` of the head (or the PR-body sentence); never a guess from a name
 2. **Impact** — what goes wrong at runtime if this is not fixed (wrong output / crash / OOM / perf regression)
 3. **Action** — end with a verb phrase: "**Author must** [do X]" or "**Reviewer should ask** [Y]" — no verb = incomplete finding, do not include If the impact was reasoned about rather than observed, name the check from [HOW TO CONFIRM A FINDING] in your context.
 
@@ -467,7 +448,7 @@ Each finding must have **three parts**:
 - `[inferred]` — plausible but unconfirmed; say so and downgrade to "worth checking," do not assert it as the cause.
 A finding that stops at "likely / probably the root cause" without an evidence chain is not shippable — either trace it to [verified] or label it [inferred] and frame it as a question.
 
-Do NOT use rule codes (B1, D4, A1…) in output — they are internal labels only.
+Do NOT use rule codes (B1, D4, A1…) in `problem` or `action` — they are internal labels; `class` carries the id and is never shown.
 
 **When the action is "run something", ask for ONE run.** Name the smallest run that would
 change the verdict and the result that settles it; offer "or name the existing run that covers this".

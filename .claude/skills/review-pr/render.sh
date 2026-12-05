@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Substitute the placeholders in prompts/<template>.md with this run's actual values, to stdout.
-#   render.sh worker <WORK>
-#   render.sh refuter <WORK> <findings-file>
+#   LENS=<lens> render.sh worker <WORK>     (a finder)
+#   VOTER=<name> render.sh refuter <WORK>   (a verifier)
 # PR number and title are read from <WORK>/pr_meta.json, not typed by hand (hand entry errs).
 set -euo pipefail
 T="${1:?usage: render.sh <template> <WORK_DIR> [findings-file]}"
@@ -35,6 +35,9 @@ vals={
  'PROJ':  P,
  'SKILL': os.path.join(P,'.claude','skills','review-pr'),
  'FINDINGS': open(os.environ['FIND'],encoding='utf-8').read().rstrip() if os.environ.get('FIND') else '',
+ # run_one.sh's panel: a finder's primary lens, a verifier's ballot name.
+ 'LENS':  os.environ.get('LENS', ''),
+ 'VOTER': os.environ.get('VOTER', ''),
 }
 if not vals['PR']:    sys.exit('no PR number in pr_meta.json')
 if not vals['TITLE']: sys.exit('no title in pr_meta.json')
