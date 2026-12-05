@@ -1610,9 +1610,7 @@ class ModelRunner:
         self.forward(dummy_batch)
         sp_mega_moe = getattr(self, "sp_mega_moe", None)
         if sp_mega_moe is not None:
-            # Collective: a MegaMoE wait this first forward timed out on (one
-            # rank's JIT lagging) is agreed and reset here, not at the first
-            # request.
+            # Collective: agree on and reset a timeout of this first forward.
             sp_mega_moe.after_warmup()
         self.tokenID_processor.clean()
         if dp_size > 1:
@@ -5115,9 +5113,7 @@ class ModelRunner:
 
         sp_mega_moe = getattr(self, "sp_mega_moe", None)
         if sp_mega_moe is not None:
-            # Collective, as after warmup_model: capture's warmup runs call
-            # the model outside before_step, so a MegaMoE wait they timed out
-            # on is agreed and reset here, not at the first requests.
+            # Collective, as after warmup_model: capture runs skip before_step.
             sp_mega_moe.after_warmup("CUDA-graph capture warmups")
 
         # Post-init memory validation

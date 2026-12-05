@@ -552,6 +552,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Rows per rank of that small instance: 128, 256, 512 or 1024 (see docs).
     "ATOM_MEGA_DECODE_MTPR": lambda: _int_env("ATOM_MEGA_DECODE_MTPR", 128),
+    # Activation x weight format of the MegaMoE (--moe-backend mega) routed
+    # experts: auto (the method's own choice, a8w4), a8w4 (MXFP8 activations)
+    # or a4w4 (MXFP4 activations). The MXFP4 expert weights and their MegaMoE
+    # layout are the same for every value.
+    "ATOM_MEGA_MOE_QUANT": lambda: os.getenv("ATOM_MEGA_MOE_QUANT", "auto")
+    .strip()
+    .lower(),
     "ATOM_MLA_PAGE_SIZE": lambda: int(os.getenv("ATOM_MLA_PAGE_SIZE", "1")),
     # Match SGLang's gfx950 prefill fast path, with or without a cached prefix:
     # cast Q/K/V to FP8 and use AITER's head-dim-256 per-tensor FMHA kernel.
@@ -782,14 +789,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # prefill chain where it supports the layer (0: gather bf16 rows and call the
     # layer).
     "ATOM_M3_SP_FLYDSL_MOE": lambda: os.getenv("ATOM_M3_SP_FLYDSL_MOE", "1") == "1",
-    # --moe-backend mega on pure TP with ATOM_M3_SP_PREFILL: SP prefill steps run
-    # the MoE layers as MegaMoE in its sequence-parallel (ag_rs) mode, TP steps in
-    # its all-reduce (ar) mode. On SP steps that are also TBO (two-batch overlap)
-    # steps:
-    # "native" (default) keeps SP prefill's own MoE path (FlyDSL chain or the MoE
-    # layer, NCCL reduce-scatter), whose collectives overlap the other micro-batch;
-    # "exclusive" runs MegaMoE there too, with both TBO streams synced around each
-    # launch (the persistent kernel must not share the GPU).
+    # TP MegaMoE + ATOM_M3_SP_PREFILL: an SP step that is also a TBO step runs
+    # SP prefill's own MoE path ("native") or MegaMoE, each launch exclusive.
     "ATOM_M3_SP_MEGA_MOE_TBO": lambda: os.getenv("ATOM_M3_SP_MEGA_MOE_TBO", "native"),
     # Fused decode for measured model/deployment/step geometries. Unsupported
     # configurations and forwards keep the production path. 0 disables it.

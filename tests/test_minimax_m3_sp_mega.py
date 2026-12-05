@@ -1,12 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""MegaMoE on both MiniMax-M3 step kinds under pure TP, on the CPU, AITER
-stubbed (`tests/aiter_stub.py`): SP prefill steps run the MoE layers on
-SP-prefill MegaMoE (the kernel's ag_rs mode, this rank's rows in and reduced
-rows out), TP steps on TP MegaMoE (ar); on an SP step that is also a TBO step
-``ATOM_M3_SP_MEGA_MOE_TBO`` picks MegaMoE (exclusive) or SP prefill's own MoE
-path, and every MegaMoE launch under TBO runs alone (`tbo_exclusive`)."""
+"""MiniMax-M3 SP prefill steps on SP-prefill MegaMoE and TP steps on TP
+MegaMoE, on the CPU with AITER stubbed; every launch under TBO runs alone."""
 
 from types import SimpleNamespace as NS
 
@@ -60,16 +56,12 @@ def in_tbo(ubatching, monkeypatch):
     return enter
 
 
-def test_tbo_exclusive_runs_alone_between_both_streams(ubatching, in_tbo):
-    log = in_tbo()
+@pytest.mark.parametrize("tbo", [True, False])
+def test_tbo_exclusive_runs_alone_between_both_streams(ubatching, in_tbo, tbo):
+    log = in_tbo(active=tbo)
     assert ubatching.tbo_exclusive(lambda x: log.append("launch") or x, 7) == 7
-    assert log == ["compute waits comm", "launch", "comm waits compute"]
-
-
-def test_tbo_exclusive_outside_tbo_just_runs(ubatching, in_tbo):
-    log = in_tbo(active=False)
-    assert ubatching.tbo_exclusive(lambda: log.append("launch") or 3) == 3
-    assert log == ["launch"]
+    want = ["compute waits comm", "launch", "comm waits compute"]
+    assert log == (want if tbo else ["launch"])
 
 
 class _Runtime:
@@ -102,9 +94,8 @@ def _experts(top_k=2, num_experts=8, hidden=16):
 def test_sp_prefill_backend_routes_pad_rows_to_the_shared_expert_only(
     mega, in_tbo, monkeypatch
 ):
-    """This rank's rows in, the launch's rows out; the routing scratch keeps the
-    shared expert (the last one, weight 1) in its last column, and the step's
-    pad rows reach no routed expert. Under TBO the launch runs alone."""
+    """Pad rows reach the shared expert only (last column, weight 1); under
+    TBO the launch runs alone."""
     log = in_tbo()
 
     def routes(layer, logits, weights, ids, valid):
@@ -128,21 +119,17 @@ def test_sp_prefill_backend_routes_pad_rows_to_the_shared_expert_only(
     assert log == ["compute waits comm", "comm waits compute"]
     with pytest.raises(ValueError, match="local rows"):
         backend.forward(experts, torch.zeros(65, 16), torch.zeros(65, 8), shared, 65)
-
-
-def test_sp_prefill_backend_holds_whole_aligned_rows(mega):
-    backend = mega.SPPrefillMegaMoE(_Runtime(100), _experts(), 3, group=None)
-    assert backend.max_rows == 96
+    # Whole aligned rows.
+    assert mega.SPPrefillMegaMoE(_Runtime(100), experts, 3, None).max_rows == 96
 
 
 @pytest.mark.parametrize("failed", [None, "tp", "sp"])
 def test_tp_close_skips_both_collective_closes_after_a_timeout(mega, failed):
-    """close() is collective: after a timeout in either runtime neither runs
-    (peers may not have seen it); otherwise both do."""
+    """After a timeout in either runtime neither collective close runs."""
     closed = []
     tp = object.__new__(mega.TPMegaMoE)
     sp = object.__new__(mega.SPPrefillMegaMoE)
-    tp.coverage, tp.sp = {}, sp
+    tp.sp = sp
     tp.runtime = NS(cfg=NS(rank=1), close=lambda: closed.append("tp"))
     sp.runtime = NS(close=lambda: closed.append("sp"))
     tp.failed, sp.failed = failed == "tp", failed == "sp"
@@ -153,8 +140,6 @@ def test_tp_close_skips_both_collective_closes_after_a_timeout(mega, failed):
 @pytest.mark.parametrize("value", ["native", "exclusive", "bogus"])
 @pytest.mark.parametrize("tbo", [False, True])
 def test_mega_step_by_tbo_and_knob(sp, load, in_tbo, monkeypatch, value, tbo):
-    """Outside TBO an SP step always runs MegaMoE; on a TBO step only with
-    ATOM_M3_SP_MEGA_MOE_TBO=exclusive."""
     in_tbo(active=tbo)
     envs = load("atom.utils.envs")
     monkeypatch.setenv("ATOM_M3_SP_MEGA_MOE_TBO", value)
@@ -255,9 +240,7 @@ class _TPRuntime(_Runtime):
 
 @pytest.mark.parametrize("rows", [8, 6])  # a multiple of tp, and padded rows
 def test_tp_launch_runs_alone_under_tbo(mega, in_tbo, monkeypatch, rows):
-    """Every TP MegaMoE launch of a TBO step goes through `tbo_exclusive`, the
-    even-rows launch and the padded one alike: the persistent kernel must not
-    share the GPU with the other micro-batch's collectives."""
+    """Every TP MegaMoE launch of a TBO step, padded or not, runs alone."""
     log = in_tbo()
     from atom.utils import forward_context
 
@@ -272,18 +255,13 @@ def test_tp_launch_runs_alone_under_tbo(mega, in_tbo, monkeypatch, rows):
     x = torch.randn(rows, 16, dtype=torch.bfloat16)
     out = backend.forward(experts, x, torch.zeros(rows, 8), {})
     torch.testing.assert_close(out, 2 * x)
-    # The launch ran after the compute stream waited for comm, and comm then
-    # waited for it.
     assert launches == ["compute waits comm"]
     assert log == ["compute waits comm", "comm waits compute"]
 
 
 def test_sp_forward_runs_every_moe_layer_on_sp_prefill_mega(sp, monkeypatch):
-    """`sp_prefill.forward` on a model whose MoE blocks are TP MegaMoE: `_set_up`
-    takes the SP-prefill backend from a block's `tp_mega_backend.sp`; the step
-    counts its launches (`before_step(sp.rows)`), every MoE layer runs
-    `sp_mega_forward` on this rank's rows, and its output skips the
-    reduce-scatter (`reduced=True`)."""
+    """`_set_up` takes the SP-prefill backend from a block; the step counts its
+    launches, and every MoE layer runs it on this rank's rows, reduced."""
     calls = []
     sp_backend = NS(
         max_rows=64, before_step=lambda rows: calls.append(("before_step", rows))
@@ -340,18 +318,10 @@ def test_sp_forward_runs_every_moe_layer_on_sp_prefill_mega(sp, monkeypatch):
     )
 
     def post_attention(shard, layer, chain, attn_out, residual, mega):
-        local = torch.zeros(4, 8)
-        rows = None if mega else torch.zeros(16, 8)
-        codes = None if mega else torch.zeros(16, 8)
-        return (
-            sp.FfnInput(
-                local=local if mega else None,
-                rows=rows,
-                codes=codes,
-                scales=None if mega else torch.zeros(16, 1),
-            ),
-            residual,
-        )
+        if mega:
+            return sp.FfnInput(local=torch.zeros(4, 8)), residual
+        rows = torch.zeros(16, 8)
+        return sp.FfnInput(rows=rows, codes=rows, scales=torch.zeros(16, 1)), residual
 
     monkeypatch.setattr(sp, "_post_attention_phase", post_attention)
 

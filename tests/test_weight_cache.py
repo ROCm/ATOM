@@ -2923,6 +2923,7 @@ def test_stop_and_load_reach_the_servers_that_have_the_weights(daemons, monkeypa
     conn, reply = d.get()
     assert reply["key"] == "a"
     conn.close()
+    _wait_for(lambda: not d.server.cannot_stop(), 5)  # the daemon has seen it go
     # `load` is the daemon's to do; why it did not goes to whoever asked.
     refused = lambda model, only=None, said=None: [f"no room for {model}"]
     d.server.load = refused
@@ -4898,7 +4899,7 @@ def test_a_server_that_takes_no_other_weights_is_refused_before_any_is_written(
         )
     # Said at its start too, not only to whoever asks for a load later.
     assert f"will refuse a load of other weights: {tier}" in caplog.text
-    _wait_for(lambda: d.server.cannot_stop(rewrite=True), 5)
+    _wait_for(lambda: not d.server.cannot_stop(), 5)
     del told[:]
     # The checkpoint held, with every server serving it: nothing to tell.
     assert session.change_weights("load", "/c", {}) == [] and not told

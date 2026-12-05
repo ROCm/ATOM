@@ -244,17 +244,9 @@ direct_register_custom_op(
 )
 
 
-# ---------------------------------------------------------------------------
-# TP MegaMoE (`--moe-backend mega` on pure TP)
-# ---------------------------------------------------------------------------
-#
-# Every step, one launch runs the routed experts, the shared expert and the
-# all-reduce. The op keeps AITER's runtime (and its per-step host checks) out
-# of the compiled graph: the MoE block runs inside it, eagerly (or while a
-# graph bucket records), with the real row count.
-#
-# Caller contract (the module looked up by `layer_name`):
-#   `tp_mega_forward(hidden_states) -> Tensor` (all-reduced)
+# TP MegaMoE (`--moe-backend mega` on pure TP): keeps AITER's runtime and its
+# host checks out of the compiled graph. Caller contract (looked up by
+# `layer_name`): `tp_mega_forward(hidden_states) -> Tensor` (all-reduced).
 
 
 def tp_mega_moe_forward(hidden_states: torch.Tensor, layer_name: str) -> torch.Tensor:
