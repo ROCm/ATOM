@@ -373,7 +373,8 @@ def test_dspark_taps_fold_a_deferred_pair(model, monkeypatch):
     monkeypatch.setattr(T, "materialize", lambda r, s: r * 2 + s)
     monkeypatch.setattr(model, "get_tensor_model_parallel_world_size", lambda: 1)
     r, s, res = torch.ones(2, 4), torch.full((2, 4), 3.0), torch.full((2, 4), 10.0)
-    tap = model.MiniMaxM3DecoderLayer.aux_hidden_state(((r, s), res))
+    dense = SimpleNamespace(is_moe_layer=False)  # no TP MegaMoE block before it
+    tap = model.MiniMaxM3DecoderLayer.aux_hidden_state(dense, ((r, s), res))
     assert torch.equal(tap, torch.full((2, 4), 15.0))
 
 
