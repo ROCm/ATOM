@@ -17,7 +17,7 @@ DRAFT_KV_ROWS = "draft_kv"
 
 # The methods whose proposer calls `draft_kv_builder`; the others (MTP, ngram) run
 # the target's own layers or have no draft model.
-DRAFT_POOL_METHODS = ("eagle3", "dspark")
+DRAFT_POOL_METHODS = ("eagle3", "dspark", "dflash")
 
 
 def draft_owns_kv_pool(config) -> bool:
@@ -91,10 +91,15 @@ class DraftKvPoolSpec:
 
 
 def draft_kv_dtype(config) -> torch.dtype:
-    """The dtype a draft's own pool stores K and V in, the configured KV
-    cache dtype: the pool is built in it, and the draft's reader is built for
-    it."""
-    return kv_cache_torch_dtype(config.kv_cache_dtype)
+    """Resolved dtype shared by a draft's own pool allocator and reader."""
+    speculative_config = getattr(config, "speculative_config", None)
+    resolved = getattr(speculative_config, "draft_kv_dtype", None)
+    if resolved is None:
+        raise ValueError(
+            "draft KV reader requires speculative_config.draft_kv_dtype to be "
+            "resolved before model construction"
+        )
+    return kv_cache_torch_dtype(resolved)
 
 
 def draft_kv_builder(model_runner, draft_hf, model):

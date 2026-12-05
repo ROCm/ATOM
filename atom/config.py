@@ -32,6 +32,9 @@ from atom.model_ops.attentions.pool_layout.v4_pool_fields import (
     MQA_LOGITS_PRESHUFFLE_ROWS,
 )
 from atom.model_ops.indexer.layout import MFMA, PRESHUFFLE
+from atom.models.qwen38.dflash2_contract import (
+    validate_dflash2_admission as _validate_dflash2_admission,
+)
 from atom.mono import polling_env
 from atom.plugin import is_plugin_mode, is_vllm
 from atom.plugin.config import PluginConfig
@@ -778,7 +781,7 @@ _CONFIG_REGISTRY: dict[str, str] = {
 # model_types that exist only as speculative-draft checkpoints. transformers
 # has no config class for them, so AutoConfig.from_pretrained raises; load them
 # as a bare PretrainedConfig instead (see get_hf_config).
-_PLAIN_CONFIG_MODEL_TYPES: frozenset[str] = frozenset({"k3_dspark"})
+_PLAIN_CONFIG_MODEL_TYPES: frozenset[str] = frozenset({"k3_dspark", "dflash2"})
 
 # a checkpoint architecture that is another's model under a new name: loaded
 # as that one (``get_hf_config``), so every table keyed by architecture holds
@@ -1289,6 +1292,7 @@ def _resolve_sequential_drafter_max_spec(
 _STANDALONE_DSPARK_ARCHS: frozenset[str] = frozenset(
     {"K3DSparkModel", "DSparkMiniMaxDraftModel", "K3DSparkGQAModel"}
 )
+_DFLASH2_ARCH = "DFlash2DraftModel"
 # Where the standalone drafts name each field ATOM reads, in lookup order:
 # Kimi-K3's top-level names, then MiniMax-M3.1's `dspark_*` names and its DFlash
 # geometry under `dflash_config`. A dotted alias reads into that sub-config.
@@ -1305,6 +1309,29 @@ _STANDALONE_DSPARK_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
     ),
     "dspark_markov_rank": ("markov_rank", "dspark_markov_rank"),
 }
+
+
+def spec_uses_dflash(speculative_config: Any) -> bool:
+    """Read DFlash capability from current configs and legacy test doubles."""
+    if speculative_config is None:
+        return False
+    capability = getattr(speculative_config, "use_dflash", None)
+    if callable(capability):
+        return bool(capability())
+    return getattr(speculative_config, "method", None) == "dflash"
+
+
+def spec_uses_block_drafter(speculative_config: Any) -> bool:
+    """Read the block-drafter capability without requiring the newest config."""
+    if speculative_config is None:
+        return False
+    capability = getattr(speculative_config, "use_block_drafter", None)
+    if callable(capability):
+        return bool(capability())
+    use_dspark = getattr(speculative_config, "use_dspark", None)
+    return (callable(use_dspark) and bool(use_dspark())) or spec_uses_dflash(
+        speculative_config
+    )
 
 
 def _standalone_dspark_field(hf_config: PretrainedConfig, field: str):
@@ -1375,6 +1402,31 @@ def _normalize_draft_dspark_config(hf_config: PretrainedConfig) -> None:
         f"target_layers={hf_config.dspark_target_layer_ids}, "
         f"mask_token_id={hf_config.dspark_noise_token_id})"
     )
+
+
+def _normalize_dflash2_config(hf_config: PretrainedConfig) -> None:
+    """Publish only flavor-neutral block-drafter fields for native DFlash2."""
+    values = getattr(hf_config, "dflash_config", None)
+    if not isinstance(values, dict):
+        raise TypeError("DFlash2 draft config must contain a `dflash_config` dict.")
+    required = (
+        "block_size",
+        "target_layer_ids",
+        "mask_token_id",
+        "conv_kernel_size",
+        "conv_group_size",
+        "selector_rank",
+        "selector_top_k",
+    )
+    missing = [field for field in required if field not in values]
+    if missing:
+        raise ValueError(f"DFlash2 dflash_config is missing {missing[0]!r}.")
+    # Keep dflash_config byte-for-byte in meaning. These aliases are consumed by
+    # the shared block-drafter capture/staging code and do not mark it DSpark.
+    hf_config.dspark_target_layer_ids = [
+        int(value) for value in values["target_layer_ids"]
+    ]
+    hf_config.dflash_with_draft = True
 
 
 def _normalize_moe_config_fields(
@@ -1498,6 +1550,15 @@ class SpeculativeConfig:
             or bool(getattr(cfg, "dspark_with_draft", False))
         )
 
+    def use_dflash(self) -> bool:
+        cfg = self.draft_model_hf_config
+        architectures = tuple(getattr(cfg, "architectures", ()) or ())
+        return self.method == "dflash" or architectures == (_DFLASH2_ARCH,)
+
+    def use_block_drafter(self) -> bool:
+        """Whether the shared one-pass block proposer ABI serves this draft."""
+        return self.use_dspark() or self.use_dflash()
+
     def use_dspark_with_draft(self) -> bool:
         """True when DSpark was given a separate draft model (--draft-model).
 
@@ -1510,6 +1571,42 @@ class SpeculativeConfig:
         """
         cfg = self.draft_model_hf_config
         return bool(getattr(cfg, "dspark_with_draft", False))
+
+    def use_block_drafter_with_draft(self) -> bool:
+        cfg = self.draft_model_hf_config
+        return self.use_dspark_with_draft() or bool(
+            getattr(cfg, "dflash_with_draft", False)
+        )
+
+    @staticmethod
+    def validate_dflash_admission(
+        draft,
+        target,
+        num_speculative_tokens,
+        *,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+        enable_mixed_prefill_decode=False,
+        tensor_parallel_size=None,
+        enable_expert_parallel=None,
+        decode_context_parallel_size=None,
+        enable_tbo=False,
+        kv_transfer_config=None,
+    ) -> None:
+        """Validate native DFlash2 before weights, graphs, or caches are built."""
+        _validate_dflash2_admission(
+            draft,
+            target,
+            num_speculative_tokens,
+            pipeline_parallel_size=pipeline_parallel_size,
+            prefill_context_parallel_size=prefill_context_parallel_size,
+            enable_mixed_prefill_decode=enable_mixed_prefill_decode,
+            tensor_parallel_size=tensor_parallel_size,
+            enable_expert_parallel=enable_expert_parallel,
+            decode_context_parallel_size=decode_context_parallel_size,
+            enable_tbo=enable_tbo,
+            kv_transfer_config=kv_transfer_config,
+        )
 
     def _resolve_synthetic_acceptance(self) -> None:
         """Validate the forced-acceptance knobs and resolve to per-position rates.
@@ -1582,6 +1679,20 @@ class SpeculativeConfig:
             ):
                 self.draft_model_hf_config.quantization_config = root_qc
         self.hf_config_override(self.draft_model_hf_config, self.model)
+        architectures = tuple(
+            getattr(self.draft_model_hf_config, "architectures", ()) or ()
+        )
+        is_dflash2 = architectures == (_DFLASH2_ARCH,)
+        if is_dflash2 and self.method != "dflash":
+            raise ValueError(
+                f"draft architecture {_DFLASH2_ARCH} requires public method "
+                f"dflash, got method {self.method!r}."
+            )
+        if self.method == "dflash" and not is_dflash2:
+            raise ValueError(
+                "--method dflash requires draft architecture "
+                f"{_DFLASH2_ARCH}, got {architectures}."
+            )
 
         if self.method == "eagle3":
             # MLA drafts (kv_lora_rank set) route to Eagle3DeepseekMLAModel
@@ -1608,6 +1719,9 @@ class SpeculativeConfig:
     ) -> None:
         # Eagle3 architecture mapping (architecture-level, not model_type)
         arch = (getattr(hf_config, "architectures", None) or [""])[0]
+        if arch == _DFLASH2_ARCH:
+            _normalize_dflash2_config(hf_config)
+            return
         # The Kimi-K3 DSpark GQA draft (a SpecForge DFlash checkpoint).
         if arch == "DSparkDraftModel":
             hf_config.architectures = ["K3DSparkGQAModel"]
@@ -3187,10 +3301,24 @@ class Config:
         self._resolve_dcp_comm_backend()
 
         if self.speculative_config is not None:
+            if self.speculative_config.use_dflash():
+                self.speculative_config.validate_dflash_admission(
+                    self.speculative_config.draft_model_hf_config,
+                    self.hf_config,
+                    self.speculative_config.num_speculative_tokens,
+                    pipeline_parallel_size=self.pipeline_parallel_size,
+                    prefill_context_parallel_size=self.prefill_context_parallel_size,
+                    enable_mixed_prefill_decode=self.enable_mixed_prefill_decode,
+                    tensor_parallel_size=self.tensor_parallel_size,
+                    enable_expert_parallel=self.enable_expert_parallel,
+                    decode_context_parallel_size=self.decode_context_parallel_size,
+                    enable_tbo=self.enable_tbo or self.enable_tbo_decode,
+                    kv_transfer_config=self.kv_transfer_config,
+                )
             num_spec = self.speculative_config.num_speculative_tokens
-            is_dspark = getattr(self.speculative_config, "use_dspark", lambda: False)()
+            is_block = self.speculative_config.use_block_drafter()
             draft_cfg = self.speculative_config.draft_model_hf_config
-            if not is_dspark:
+            if not is_block:
                 # Sequential drafters (MTP / Eagle): one drafted token per
                 # backbone pass, and the drafter just repeats that pass, so the
                 # horizon is whatever the checkpoint declares -- else 8 for
@@ -3202,7 +3330,11 @@ class Config:
                 # (inline V4, standalone K3 / Qwen3 / ...) share this path with
                 # no per-model constants.
                 train_block = getattr(draft_cfg, "dspark_block_size", None)
-                if getattr(draft_cfg, "dspark_with_draft", False):
+                if self.speculative_config.use_dflash():
+                    max_spec = train_block = (
+                        int(draft_cfg.dflash_config["block_size"]) - 1
+                    )
+                elif self.speculative_config.use_block_drafter_with_draft():
                     # Standalone draft: attends a paged sibling KV holding the
                     # full context, so the hard ceiling is a block cap the
                     # checkpoint may set, else a generous default.
@@ -3732,6 +3864,11 @@ class Config:
         """
         if self.pipeline_parallel_size <= 1:
             return
+        if spec_uses_dflash(getattr(self, "speculative_config", None)):
+            raise ValueError(
+                "DFlash2 does not support pipeline parallelism: shared target "
+                "embedding/head and five target taps require PP=1."
+            )
         # UBatchWrapper.forward takes no intermediate_tensors.
         if self.enable_tbo:
             raise ValueError(

@@ -639,6 +639,10 @@ class DSparkDraftModel(nn.Module):
         """Mask padded writes for models whose draft pass mutates private KV."""
         return
 
+    def block_query_rows(self, num_draft: int) -> int:
+        """Query/KV rows each request submits for ``num_draft`` outputs."""
+        return num_draft
+
     @property
     def first_attention_layer_num(self) -> int:
         """``kv_cache_data`` key of this draft's first attention layer.

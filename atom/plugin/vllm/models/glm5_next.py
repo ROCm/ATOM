@@ -105,8 +105,22 @@ def _check_unsupported(vllm_config: VllmConfig) -> None:
         unsupported.append("DCP")
     speculative = vllm_config.speculative_config
     method = getattr(speculative, "method", None)
-    if speculative is not None and method != "mtp":
+    if speculative is not None and method not in ("mtp", "dflash"):
         unsupported.append(f"speculative decoding method {method!r}")
+    if method == "dflash":
+        if getattr(parallel, "tensor_parallel_size", 1) != 4:
+            unsupported.append("DFlash2 (validated only at TP4)")
+        if getattr(parallel, "pipeline_parallel_size", 1) != 1:
+            unsupported.append("DFlash2 PP")
+        if getattr(parallel, "enable_expert_parallel", False):
+            unsupported.append("DFlash2 expert parallel")
+        if getattr(parallel, "enable_dbo", False):
+            unsupported.append("DFlash2 TBO")
+        scheduler = getattr(vllm_config, "scheduler_config", None)
+        if getattr(scheduler, "enable_mixed_prefill_decode", False):
+            unsupported.append("DFlash2 mixed prefill/decode")
+        if getattr(vllm_config, "atom_glm5_mono_enabled", False):
+            unsupported.append("DFlash2 Mono")
     if unsupported:
         raise ValueError(
             "GLM-5.3-Flash on the vllm-atom backend does not yet support "

@@ -202,7 +202,8 @@ def _real_hf_config_override():
 
     conftest stubs ``atom.config`` to dodge heavy imports, so we exec the real
     source by file path under a throwaway module name and restore the stub.
-    Returns None (→ test skips) if the module can't be imported in this sandbox.
+    Import and execution failures are test failures: these contracts must not
+    silently disappear when the production config module regresses.
     """
     import importlib.util
     import os
@@ -215,12 +216,33 @@ def _real_hf_config_override():
     saved = sys.modules.get("atom.config")
     try:
         spec.loader.exec_module(mod)
-    except Exception:  # noqa: BLE001 - a partial checkout has no SpeculativeConfig
-        return None
     finally:
         if saved is not None:
             sys.modules["atom.config"] = saved
-    return getattr(mod, "SpeculativeConfig", None)
+    return mod.SpeculativeConfig
+
+
+def test_real_config_loader_propagates_unexpected_execution_errors(monkeypatch):
+    import importlib.util
+
+    class BrokenLoader:
+        @staticmethod
+        def exec_module(_module):
+            raise RuntimeError("injected config import failure")
+
+    monkeypatch.setattr(
+        importlib.util,
+        "spec_from_file_location",
+        lambda *_args, **_kwargs: types.SimpleNamespace(loader=BrokenLoader()),
+    )
+    monkeypatch.setattr(
+        importlib.util,
+        "module_from_spec",
+        lambda _spec: types.ModuleType("_broken_atom_config"),
+    )
+
+    with pytest.raises(RuntimeError, match="injected config import failure"):
+        _real_hf_config_override()
 
 
 def test_speculative_config_detects_dspark():
@@ -228,11 +250,7 @@ def test_speculative_config_detects_dspark():
     the serial-MTP n_predict=1 rewrite."""
     import types
 
-    import pytest
-
     SpeculativeConfig = _real_hf_config_override()
-    if SpeculativeConfig is None:
-        pytest.skip("atom.config not importable in this sandbox")
 
     hf = types.SimpleNamespace(
         model_type="deepseek_v4",
@@ -254,11 +272,7 @@ def test_speculative_config_detects_minimax_m31_standalone_dspark():
     must still route to the separate-draft flavor, not the inline V4 one."""
     import types
 
-    import pytest
-
     SpeculativeConfig = _real_hf_config_override()
-    if SpeculativeConfig is None:
-        pytest.skip("atom.config not importable in this sandbox")
 
     hf = types.SimpleNamespace(
         model_type="",
@@ -277,15 +291,255 @@ def test_speculative_config_detects_minimax_m31_standalone_dspark():
     assert hf.dspark_markov_rank == 256
 
 
+def test_speculative_config_preserves_native_dflash2_without_dspark_rewrite():
+    SpeculativeConfig = _real_hf_config_override()
+
+    dflash = {
+        "block_size": 8,
+        "target_layer_ids": [5, 19, 33, 47, 61],
+        "mask_token_id": 248070,
+        "conv_kernel_size": 2,
+        "conv_group_size": 16,
+        "selector_rank": 256,
+        "selector_top_k": 16,
+    }
+    hf = types.SimpleNamespace(
+        model_type="dflash2",
+        architectures=["DFlash2DraftModel"],
+        dflash_config=dflash.copy(),
+    )
+    SpeculativeConfig.hf_config_override(hf, model_path=None)
+    assert hf.architectures == ["DFlash2DraftModel"]
+    assert hf.dflash_config == dflash
+    assert hf.dflash_with_draft is True
+    assert hf.dspark_target_layer_ids == dflash["target_layer_ids"]
+    assert not getattr(hf, "dspark_with_draft", False)
+
+    spec = SpeculativeConfig.__new__(SpeculativeConfig)
+    spec.method = "dflash"
+    spec.draft_model_hf_config = hf
+    assert spec.use_dflash()
+    assert spec.use_block_drafter()
+    assert spec.use_block_drafter_with_draft()
+    assert not spec.use_dspark()
+
+
+@pytest.mark.parametrize(
+    ("method", "architecture"),
+    [
+        ("dspark", "DFlash2DraftModel"),
+        ("dflash", "K3DSparkGQAModel"),
+    ],
+)
+def test_dflash2_architecture_and_public_method_must_match(method, architecture):
+    SpeculativeConfig = _real_hf_config_override()
+    hf = types.SimpleNamespace(
+        model_type="dflash2",
+        architectures=[architecture],
+        dflash_config={
+            "block_size": 8,
+            "target_layer_ids": [5, 19, 33, 47, 61],
+            "mask_token_id": 248070,
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "selector_rank": 256,
+            "selector_top_k": 16,
+        },
+    )
+    with pytest.raises(ValueError, match="method dflash|DFlash2DraftModel"):
+        SpeculativeConfig(
+            method=method,
+            model="draft",
+            num_speculative_tokens=7,
+            draft_model_hf_config=hf,
+        )
+
+
+def test_dflash2_registry_factory_and_lossless_state_are_native(monkeypatch):
+    from atom.spec_decode import factory
+    from atom.spec_decode.drafter import support_draft_model_arch_dict
+    from atom.spec_decode.dspark_proposer import DSparkProposer
+
+    assert support_draft_model_arch_dict["DFlash2DraftModel"].endswith(
+        ".qwen38.dflash2.DFlash2Model"
+    )
+    spec = types.SimpleNamespace(
+        use_block_drafter=lambda: True,
+        use_dflash=lambda: True,
+    )
+    config = types.SimpleNamespace(speculative_config=spec)
+    proposer_cls = factory.drafter_class(config)
+    assert issubclass(proposer_cls, DSparkProposer)
+    assert proposer_cls is not DSparkProposer
+
+    calls = []
+    monkeypatch.setattr(
+        "atom.spec_decode.dspark_proposer.DSparkLossless.arm",
+        lambda proposer: calls.append(("dspark", proposer)) or "dspark-state",
+    )
+    monkeypatch.setattr(
+        "atom.spec_decode.dflash2_lossless.DFlash2Lossless.arm",
+        lambda proposer: calls.append(("dflash", proposer)) or "dflash-state",
+    )
+    dspark = object.__new__(DSparkProposer)
+    dflash = object.__new__(proposer_cls)
+    assert dspark._arm_lossless_draft() == "dspark-state"
+    assert dflash._arm_lossless_draft() == "dflash-state"
+    assert calls == [("dspark", dspark), ("dflash", dflash)]
+
+
+@pytest.mark.parametrize("top_k", [16, 32])
+def test_dflash2_lossless_owns_profile_topk_q_and_stages_request_streams(top_k):
+    from atom.spec_decode.dflash2_lossless import DFlash2Lossless
+
+    proposer = types.SimpleNamespace(
+        config=types.SimpleNamespace(max_num_seqs=2),
+        draft_tokens_per_seq=7,
+        model=types.SimpleNamespace(
+            candidate_selector=types.SimpleNamespace(top_k=top_k)
+        ),
+        device=torch.device("cpu"),
+        metadata_buffers={},
+    )
+    state = DFlash2Lossless(proposer)
+    assert state.q_store.ids.shape == (42, top_k)
+    assert state.q_store.probs.dtype == torch.float32
+    assert state.block_verify is False
+
+    temperatures = types.SimpleNamespace(gpu=torch.ones(2, dtype=torch.float32))
+    bound = []
+    state.bind_target(
+        {"temperatures": temperatures},
+        types.SimpleNamespace(bind_dflash2_sampling=bound.append),
+    )
+    assert bound == [state.binding]
+    assert state.binding.q_store is state.q_store
+
+    counts = {}
+    batch = types.SimpleNamespace(
+        req_ids=[11, 29],
+        temperatures=np.asarray([0.8, 0.0], dtype=np.float32),
+        is_final_chunk=None,
+    )
+    state.stage(
+        batch,
+        2,
+        types.SimpleNamespace(set_counts=counts.update),
+        drafts_verifiable=True,
+        verifies=False,
+    )
+    assert counts["dflash_request_seeds"] == 2
+    assert state.request_seeds.np[0] != state.request_seeds.np[1]
+    assert state.q_row_base.np[0] >= 0
+    assert state.q_row_base.np[1] == -1
+
+
+def test_dflash2_q_slots_follow_request_identity_across_batch_churn():
+    from atom.spec_decode.dflash2_lossless import DFlash2Lossless
+
+    proposer = types.SimpleNamespace(
+        config=types.SimpleNamespace(max_num_seqs=3),
+        draft_tokens_per_seq=7,
+        model=types.SimpleNamespace(candidate_selector=types.SimpleNamespace(top_k=16)),
+        device=torch.device("cpu"),
+        metadata_buffers={},
+    )
+    state = DFlash2Lossless(proposer)
+
+    class Group:
+        def set_counts(self, _counts):
+            pass
+
+    def stage(req_ids, *, verifies):
+        batch = types.SimpleNamespace(
+            req_ids=req_ids,
+            temperatures=np.full(len(req_ids), 0.8, dtype=np.float32),
+            is_final_chunk=None,
+        )
+        state.stage(
+            batch,
+            len(req_ids),
+            Group(),
+            drafts_verifiable=True,
+            verifies=verifies,
+        )
+        return state.q_row_base.np[: len(req_ids)].copy(), (
+            state.verify_q_row_base.np[: len(req_ids)].copy() if verifies else None
+        )
+
+    first, _ = stage([11, 29], verifies=False)
+    reordered, previous = stage([29, 11], verifies=True)
+    assert previous.tolist() == [int(first[1]), int(first[0])]
+    assert reordered.tolist() == previous.tolist()
+
+    churned, previous = stage([29, 41], verifies=True)
+    assert int(previous[0]) == int(first[1])
+    assert int(previous[1]) == -1
+    assert int(churned[0]) == int(first[1])
+    assert int(churned[1]) >= 0
+    assert int(churned[1]) not in {int(first[0]), int(first[1])}
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"pipeline_parallel_size": 2}, "pipeline parallel"),
+        ({"prefill_context_parallel_size": 2}, "PCP|prefill context"),
+        ({"enable_mixed_prefill_decode": True}, "mixed prefill"),
+    ],
+)
+def test_dflash2_parallel_runtime_restrictions_fail_fast(change, message):
+    SpeculativeConfig = _real_hf_config_override()
+    draft = types.SimpleNamespace(
+        architectures=["DFlash2DraftModel"],
+        model_type="qwen3",
+        hidden_size=5120,
+        vocab_size=248320,
+        num_hidden_layers=5,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        intermediate_size=17408,
+        num_target_layers=64,
+        layer_types=["sliding_attention"] * 5,
+        sliding_window=2048,
+        max_position_embeddings=262144,
+        rope_parameters={"rope_theta": 10000000, "rope_type": "default"},
+        attention_bias=False,
+        rms_norm_eps=1e-6,
+        hidden_act="silu",
+        dflash_config={
+            "block_size": 8,
+            "target_layer_ids": [5, 19, 33, 47, 61],
+            "mask_token_id": 248070,
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "selector_rank": 256,
+            "selector_top_k": 16,
+        },
+    )
+    target = types.SimpleNamespace(
+        architectures=["Qwen3_5ForConditionalGeneration"],
+        model_type="qwen3_5",
+        hidden_size=5120,
+        vocab_size=248320,
+        num_hidden_layers=64,
+    )
+    runtime = {
+        "pipeline_parallel_size": 1,
+        "prefill_context_parallel_size": 1,
+        "enable_mixed_prefill_decode": False,
+    }
+    runtime.update(change)
+    with pytest.raises(ValueError, match=message):
+        SpeculativeConfig.validate_dflash_admission(draft, target, 7, **runtime)
+
+
 def test_speculative_config_mtp_not_misrouted_to_dspark():
     """A plain V4 MTP config (no dspark_block_size) still routes to MTP."""
     import types
 
-    import pytest
-
     SpeculativeConfig = _real_hf_config_override()
-    if SpeculativeConfig is None:
-        pytest.skip("atom.config not importable in this sandbox")
 
     hf = types.SimpleNamespace(
         model_type="deepseek_v4",
@@ -1002,7 +1256,10 @@ def _proposer_with_graph_bs(
     p.mtp_k = mtp_k
     p.lossless = None  # lossless sampling off: the greedy draft
     p.model = types.SimpleNamespace(
-        vocab_size=1024, window_size=window, supports_block_graph=True
+        vocab_size=1024,
+        window_size=window,
+        supports_block_graph=True,
+        block_query_rows=lambda num_draft: num_draft,
     )
     p.runner = types.SimpleNamespace(
         capture_sizes=list(_GRAPH_BS),
@@ -1416,6 +1673,78 @@ def test_the_warm_marks_its_context_as_a_draft(monkeypatch):
     p.runner.rank = 0
     p.warmup_draft_graphs(lambda bs: (fc.attn_metadata, fc.context))
     assert seen["is_draft"] is True
+
+
+@pytest.mark.parametrize("num_draft", [1, 3, 7])
+@pytest.mark.parametrize("includes_anchor", [False, True])
+def test_real_warmup_and_runtime_publish_model_query_rows(
+    monkeypatch, num_draft, includes_anchor
+):
+    from atom.model_engine.model_runner import tokenIDProcessor
+    from atom.utils import CpuGpuBuffer
+
+    proposer = _proposer_with_graph_bs(monkeypatch, mtp_k=num_draft)
+    query_rows = num_draft + int(includes_anchor)
+    proposer.model.block_query_rows = lambda width: width + int(includes_anchor)
+
+    processor = object.__new__(tokenIDProcessor)
+    processor.runner = types.SimpleNamespace(h2d_groups=None)
+    processor.batch_info = CpuGpuBuffer(
+        3, dtype=torch.int32, device="cpu", pin_memory=False
+    )
+    processor.input_ids = types.SimpleNamespace(gpu=torch.zeros(8, dtype=torch.int32))
+    processor._stage_input_ids = lambda batch, max_q, group: (
+        processor.input_ids.gpu[: batch.total_tokens_num],
+        None,
+    )
+    processor.recv_spec_status = lambda: (
+        np.zeros(0, dtype=np.int32),
+        np.zeros(0, dtype=np.int32),
+    )
+    processor.bind_drafter_widths(proposer)
+    proposer.runner.forward_vars["batch_info"] = processor.batch_info
+
+    seen = {}
+    fc = _stub_forward_context(scheduled_bs=2, target_bs=2)
+
+    class _Inner:
+        @staticmethod
+        def __call__(ids, positions, width):
+            del positions, width
+            seen["model_rows"] = fc.context.running_tokens
+            seen["device_rows"] = int(fc.context.scheduled_tokens_gpu)
+            return ("normed", ids.shape[0])
+
+        @staticmethod
+        def head_and_sample(normed, batch, anchor_ids):
+            del normed, anchor_ids
+            return torch.zeros(batch, num_draft, dtype=torch.int32), None
+
+    _install_block_halves(proposer, _Inner())
+    monkeypatch.setenv("ATOM_DRAFT_CUDAGRAPH", "0")
+    monkeypatch.setattr(
+        "atom.spec_decode.dspark_proposer.get_forward_context", lambda: fc
+    )
+    proposer.runner.rank = 0
+    proposer.runner.capture_sizes = [2]
+
+    def build_context(*, bs):
+        batch = types.SimpleNamespace(
+            total_seqs_num=bs,
+            total_tokens_num=bs,
+            produces_output=lambda: False,
+        )
+        tokenIDProcessor.prepare_input_ids(processor, batch, query_rows, None)
+        processor.batch_info.copy_to_gpu(3)
+        return fc.attn_metadata, fc.context
+
+    proposer.warmup_draft_graphs(build_context)
+
+    assert processor.batch_info.np.tolist() == [2, 2, 2 * query_rows]
+    assert seen == {
+        "model_rows": 2 * query_rows,
+        "device_rows": 2 * query_rows,
+    }
 
 
 def test_the_pad_sentinel_lifts_off_a_row_that_becomes_real_again():
@@ -2483,6 +2812,7 @@ def _paged_proposer(
             window_size=None,
             block_attention_is_mla=True,
             kv_pool_spec=None,
+            block_query_rows=lambda num_draft: num_draft,
         )
     n_cols = max_model_len // block_size
     tables = CpuGpuBuffer(
@@ -2755,7 +3085,8 @@ def _persistent_probe(monkeypatch, *, page_size, dcp_world_size, dcp_persistent)
                     mla_attn=types.SimpleNamespace(impl=impl)
                 )
             )
-        ]
+        ],
+        block_query_rows=lambda num_draft: num_draft,
     )
     monkeypatch.setattr(envs, "ATOM_MLA_PAGE_SIZE", page_size, raising=False)
     monkeypatch.setattr(
@@ -3336,6 +3667,7 @@ def test_csr_buffers_are_allocated_only_for_mla_block_plans(module, cls_name, is
     p.model = types.SimpleNamespace(
         block_attention_is_mla=draft_cls.block_attention_is_mla,
         kv_pool_spec=draft_cls.kv_pool_spec,
+        block_query_rows=lambda num_draft: num_draft,
     )
     p._init_draft_block_buffers()
 

@@ -158,6 +158,15 @@ def test_other_deployments_are_refused(native, overrides, reason):
     assert not mono_config.refused_by_switch_only(config)
 
 
+def test_dflash2_is_refused_by_qwen38_mono_with_specific_reason(native):
+    config = _atom_config(
+        speculative_config=SimpleNamespace(method="dflash", num_speculative_tokens=7)
+    )
+    reason = mono_config.config_refusal(config)
+    assert "DFlash2" in reason
+    assert "production Qwen3.5" in reason
+
+
 def test_a_compute_partition_is_refused(native, monkeypatch):
     monkeypatch.setattr(deployment, "_cu_count", lambda: 128)
     assert "128 CUs" in mono_config.config_refusal(_atom_config())

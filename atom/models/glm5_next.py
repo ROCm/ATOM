@@ -49,7 +49,7 @@ in ``glm5_next_mtp.py``. Multimodal input remains outside this text-only path,
 which skips the checkpoint's vision tower. See ``recipes/GLM-5.3-Flash.md``.
 """
 
-from itertools import islice
+from itertools import pairwise
 from typing import Any, ClassVar
 
 import aiter
@@ -92,6 +92,9 @@ from atom.models.deepseek_v2 import Indexer
 from atom.models.kimi_k3 import (
     KimiKDAAttention,
     _text_config,
+)
+from atom.models.qwen38.dflash2_taps import (
+    glm53_flash_target_post_layer_hidden,
 )
 from atom.models.utils import (
     IntermediateTensors,
@@ -1097,9 +1100,31 @@ class Glm5NextModel(nn.Module):
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = PPMissingLayer()
+        # vLLM's speculative target interface uses one-based output-layer IDs.
+        # Native DFlash capture remains hook-based and zero-based.
+        self.aux_hidden_state_layers: tuple[int, ...] = ()
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        layers = tuple(int(layer) for layer in layers)
+        num_layers = len(self.layers)
+        if any(layer <= 0 or layer > num_layers for layer in layers):
+            raise ValueError(
+                f"GLM-5.3 auxiliary layers must be in [1, {num_layers}], got {layers}"
+            )
+        if any(left >= right for left, right in pairwise(layers)):
+            raise ValueError(
+                f"GLM-5.3 auxiliary layers must be strictly increasing, got {layers}"
+            )
+        self.aux_hidden_state_layers = layers
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        if self.aux_hidden_state_layers:
+            return self.aux_hidden_state_layers
+        num_layers = len(self.layers)
+        return (2, num_layers // 2, num_layers - 3)
 
     def make_empty_intermediate_tensors(
         self,
@@ -1126,7 +1151,7 @@ class Glm5NextModel(nn.Module):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **model_kwargs: dict[str, Any],
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         if get_pp_group().is_first_rank:
             hidden = (
                 inputs_embeds
@@ -1139,15 +1164,31 @@ class Glm5NextModel(nn.Module):
             assert intermediate_tensors is not None
             residual = intermediate_tensors["residual"]
 
-        for layer in islice(self.layers, self.start_layer, self.end_layer):
+        aux_hidden_states: list[torch.Tensor] = []
+        aux_layers = self.aux_hidden_state_layers
+        for idx in range(self.start_layer, self.end_layer):
+            layer = self.layers[idx]
             residual = layer(residual, positions)
+            if idx + 1 in aux_layers:
+                aux_hidden_states.append(
+                    glm53_flash_target_post_layer_hidden(residual, layer)
+                )
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors({"residual": residual})
 
         # GLM collapses the streams with an unweighted mean (DeepSeek-V4 uses a
         # learned reduction here; this one has no parameters).
-        return self.norm(residual.mean(dim=-2))
+        hidden_states = self.norm(residual.mean(dim=-2))
+        if aux_layers:
+            if len(aux_hidden_states) != len(aux_layers):
+                raise RuntimeError(
+                    "GLM-5.3 DFlash2 captured "
+                    f"{len(aux_hidden_states)} auxiliary states for "
+                    f"{len(aux_layers)} configured layers"
+                )
+            return hidden_states, aux_hidden_states
+        return hidden_states
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return FusedMoE.make_expert_params_mapping(
@@ -1209,6 +1250,12 @@ class Glm5NextForConditionalGeneration(nn.Module):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.model.set_aux_hidden_state_layers(layers)
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        return self.model.get_eagle3_aux_hidden_state_layers()
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -1216,7 +1263,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **model_kwargs: dict[str, Any],
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         return self.model(
             input_ids, positions, intermediate_tensors, inputs_embeds, **model_kwargs
         )

@@ -34,6 +34,7 @@ from atom.spec_decode.draft_kv import (
     DraftKvBuilder,
     DraftKvPoolSpec,
     draft_kv_builder,
+    draft_kv_dtype,
     draft_owns_kv_pool,
 )
 from atom.utils.selector import Family
@@ -427,6 +428,7 @@ def test_a_plugin_config_answers_no_without_reading_native_draft_fields(monkeypa
         ("fp8", "bf16"),  # the draft below its target
         ("bf16", "fp8"),  # ... and above it
         ("fp8", "fp8"),  # no mismatch: the same answer either way
+        ("fp4", "bf16"),  # target FP4 resolves its own-pool draft to BF16
     ],
 )
 def test_the_real_builder_builds_the_pool_at_the_drafts_dtype_not_the_targets(
@@ -468,6 +470,7 @@ def test_the_real_builder_builds_the_pool_at_the_drafts_dtype_not_the_targets(
     assert builder.kv_pool is not None  # builds the pool, through the backend
 
     assert seen == {"kv_dtype": d_dtypes[draft]}
+    assert draft_kv_dtype(runner.config) is d_dtypes[draft]
 
 
 @pytest.mark.parametrize(

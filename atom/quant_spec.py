@@ -833,7 +833,28 @@ class GenericParser(QuantConfigParser):
             ),
         )
 
-        return ParsedQuantConfig(global_spec=global_spec, exclude_layers=exclude)
+        layer_pattern_specs: list[tuple[str, LayerQuantConfig]] = []
+        moe_quant_algo = str(hf_quant_config.get("moe_quant_algo", "")).upper()
+        if moe_quant_algo == "NVFP4":
+            moe_quant_format = str(hf_quant_config.get("moe_quant_format", "")).lower()
+            if moe_quant_format != "nvfp4-pack-quantized":
+                raise ValueError(
+                    "Generic MXFP8/NVFP4 checkpoints require "
+                    "moe_quant_format='nvfp4-pack-quantized', got "
+                    f"{moe_quant_format!r}."
+                )
+            layer_pattern_specs.append(
+                (
+                    "*block_sparse_moe.experts",
+                    _build_modelopt_layer_spec("NVFP4", hf_quant_config),
+                )
+            )
+
+        return ParsedQuantConfig(
+            global_spec=global_spec,
+            layer_pattern_specs=layer_pattern_specs,
+            exclude_layers=exclude,
+        )
 
     def _infer_dtype(self, cfg: dict, config_str: str) -> Any:
         # Check explicit fields first

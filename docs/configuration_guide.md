@@ -285,17 +285,26 @@ Defined in `atom/config.py`. Controls data parallelism. Environment variables
 
 ## Speculative decoding configuration (`SpeculativeConfig`)
 
-Defined in `atom/config.py`. Currently only the Multi-Token Prediction (MTP)
-method with `num_speculative_tokens=1` is supported.
+Defined in `atom/config.py`. Native methods include MTP, EAGLE3, DSpark, and
+Qwen3.8 DFlash2.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `method` | `Optional[str]` | `""` | Speculative decoding method; currently only `"mtp"` is accepted |
+| `method` | `Optional[str]` | `""` | Speculative decoding method: `"mtp"`, `"eagle3"`, `"dspark"`, or `"dflash"` |
 | `model` | `Optional[str]` | `None` | Draft model name or path (typically the same as the target model for MTP) |
-| `num_speculative_tokens` | `Optional[int]` | `None` | Number of speculative tokens per iteration; **must be `1`** |
+| `num_speculative_tokens` | `Optional[int]` | `None` | Number of speculative tokens per iteration. Native DFlash2 accepts `1..dflash_config.block_size-1` |
 | `draft_model_hf_config` | `Optional[PretrainedConfig]` | `None` | HuggingFace config for the draft model; auto-loaded from `model` when `None` |
 | `kv_cache_dtype` | `Optional[str]` | `None` | KV dtype of the draft's pages as requested (`"bf16"` or `"fp8"`), set by `--spec-decode-kv-cache-dtype`; never rewritten, any other value is a `ValueError`. `Config` stores the dtype the draft will use in `draft_kv_dtype`. A draft with a KV pool of its own (one whose attention is MHA: MiniMax-M3.1's standalone DSpark, an MHA EAGLE3 draft) takes `"bf16"` or `"fp8"`; omitted, it has the target's dtype, except `"bf16"` under an `fp4` or `nvfp4` target (as in `draft_kv_dtype` below). A draft in the target's pool (MTP, an MLA draft) always has the target's dtype, and a different request is an error. DeepSeek-V4.1's DSpark draft is in the target's pool and refuses any request: its setting is `--dspark-config '{"draft_kv_dtype":"fp8"}'` (`DSparkConfig.draft_kv_dtype`, `auto` or `fp8`), which sets how the draft reads the target's windows, not the dtype of pages of its own, so the two are different settings. A draft dtype that differs from the target's is refused with `--kv-transfer-config` (KV offload included): that combination has not been verified. The exception is MiniMax-M3.1's DSpark draft beside an NVFP4 KV whose every transport, `multi` expanded, is the in-process LMCache offload (`lmcache_offload` or an alias of it), the Mooncake P/D connector (`mooncake`) or the Mooncake Store offload (`mooncake_store`); an EAGLE3 draft is still refused there. Its pages follow the target's as bytes of their own: the offload and Store namespaces hash the draft's dtype, so a store written with another draft dtype is never read back, and a Mooncake P/D producer refuses a consumer whose draft units differ when the two pair their units. |
 | `draft_kv_dtype` | `Optional[str]` | `None` | KV dtype of the draft's pages (not an `__init__` argument). `None` until `Config` settles it at startup. A draft with a KV pool of its own (an MHA draft: MiniMax-M3.1's standalone DSpark, an MHA EAGLE3 draft) gets what `kv_cache_dtype` asked for; if it asked for nothing, the target's dtype, except `"bf16"` under an `fp4` or `nvfp4` target, which has no FP4 draft layout. A draft in the target's pool (MTP, an MLA draft) has the target's dtype; under an M3 `kv_cache_dtype="fp4"` / `"nvfp4"` target that is the target's FP4 dtype (MTP) and is refused. Not a command-line setting (`kv_cache_dtype` is). |
+
+Native Qwen3.8 DFlash2 is launched with `--method dflash`, a mandatory
+standalone `--draft-model`, and a speculative width no larger than the
+checkpoint training block minus one (currently `1..7`). Its thin kernel
+adapters require AIter [#9110](https://github.com/ROCm/aiter/pull/9110) and
+[#9114](https://github.com/ROCm/aiter/pull/9114): unified-attention head
+`1c309f746` stacked on convolution head `e56f21936`. Initial support
+is text-only and PP1/PCP1; multimodal/MRoPE requests, mixed prefill/decode, and
+the Qwen3.8 Mono program are rejected before drafting.
 
 ### Table-driven MTP config
 
@@ -392,7 +401,7 @@ all flags via `add_cli_args()` and converts them into a `Config` via
 | `--torch-profiler-dir` | | `str` | `None` | Directory for torch profiler traces |
 
 | `--enable-dp-attention` | | flag | `False` | Enable DP attention |
-| `--method` | | `str` | `None` | Speculative method; choices: `mtp`, `eagle3`, `dspark` |
+| `--method` | | `str` | `None` | Speculative method; choices: `mtp`, `eagle3`, `dspark`, `dflash` |
 | `--num-speculative-tokens` | | `int` | `1` | Number of speculative tokens per iteration |
 | `--spec-decode-kv-cache-dtype` | | `str` | `None` | The draft's KV dtype, `SpeculativeConfig.kv_cache_dtype` (native ATOM has no `--spec-decode-config` JSON; this flag is its setting); choices: `bf16`, `fp8`. Needs `--method` and `--num-speculative-tokens` > 0. See the `SpeculativeConfig` table for what each value means per draft. Refused for a DeepSeek-V4.1 DSpark draft, whose setting is `--dspark-config '{"draft_kv_dtype":"fp8"}'` (a different setting) |
 | `--max-num-batched-tokens` | | `int` | `16384` | Maximum number of tokens to batch in the async engine |
