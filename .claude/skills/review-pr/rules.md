@@ -208,9 +208,9 @@ Not resolved, so not checked (the artifact header repeats it): a name with more 
 def, dunders, defs and classes under decorators (`@support_torch_compile`, `@property`,
 `@dataclass`, functools wrappers), a narrowed method named like a builtin or tensor
 method (`reshape`), indirect calls (`partial`, callbacks); Rust by arity only. Derived as
-`callers-on-main-not-run` when the artifact is `NOT RUN` (an object missing, git < 2.38)
-or `PARTIAL` (a conflicted merge, a file that does not parse; its finding rows still
-derive `callers-on-main` too): check by hand the callers
+`callers-on-main-not-run` when the artifact's `STATUS:` is `not-run` (an object missing,
+git < 2.38) or `partial` (a conflicted merge, a file that does not parse; its finding
+rows still derive `callers-on-main` too): check by hand the callers
 on main's tip of each signature the diff narrows, and say in the verdict which you read.
 Real example (ATOM#3718, merged `8b3865cbb`, its commit `238705d92` "supply flush
 synchronization in padding cases"): main's ATOM#3618 (`2610191c6`) made `flush_arrivals` and
@@ -632,8 +632,8 @@ shown false -- on main 37 of 44 such fires were still true; read them only for ð
 most plausibly names the host framework's own symbol (ATOM#3136). The finding cites the
 stale line AND the changed `file:line` the artifact names: the card gate rejects a
 finding anchored only in files this PR does not change. Derived as
-`text-outside-diff-not-run` when the artifact is `NOT RUN` or `PARTIAL` (beside
-`text-outside-diff` when it also has `STALE-TEXT:` rows): grep the head
+`text-outside-diff-not-run` when the artifact's `STATUS:` is `not-run` or `partial`
+(beside `text-outside-diff` when it also has `STALE-TEXT:` rows): grep the head
 tree yourself for each name the diff removes and each env var whose definition it edits.
 Real example (ATOM#3721, merged `7d83ddf72`): the PR made `ATOM_DSPARK_FUSED_MARKOV_SAMPLE=0`
 also switch off M3.1's sharded greedy block; the variable's row in

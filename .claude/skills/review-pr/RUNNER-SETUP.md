@@ -447,7 +447,7 @@ bash .claude/skills/review-pr/selftest.sh
 
 **git 2.38 or newer is required.** `fetch.sh` checks callers on the tree that ships --
 main's tip with the PR head merged in -- through `git merge-tree --write-tree`, which
-git 2.38 added. On an older git, `main_callers.txt` says `NOT RUN (git < 2.38)` on
+git 2.38 added. On an older git, `main_callers.txt` says `STATUS: not-run` (git < 2.38) on
 every review and B5 is handed to the reviewer by hand. There is no main-tip
 fallback: read without the merge, the PR's own rewritten callers looked broken on 3
 of 60 merged PRs. `preflight.sh` checks the version.

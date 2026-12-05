@@ -9,21 +9,20 @@ InputOutputProcessor with __new__, never set the new `_greedy_ids_only`, and mai
 went red after the merge. ATOM#3810 -> #4139: the prefill token-graph test's helper
 built SparseMHAPagedAttentionImpl with `object.__new__` and never set
 `qkv_chain_codes`. A row needs a method that always reads the field on a path the
-builder's object reaches; reads inside a branch are not counted. ATOM-only, linted.
+builder's object reaches; "always" is `_must_run.py`'s walk: a read on every path
+through the method, not one inside a branch some runs skip. ATOM-only, linted.
 """
 
 import ast
 import collections
 import re
 
-from _gitobj import blob, grep
-from triage import TEST_PATH, parse
+from _gitobj import blob, grep, is_product_path
+from _must_run import always_reads
+from triage import TEST_PATH
 
 ASSIGNS = (ast.Assign, ast.AnnAssign, ast.AugAssign)
 FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
-# `try` and, from 3.11, `try` with `except*`.
-TRIES = (ast.Try, getattr(ast, "TryStar", ast.Try))
-LAZY = (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 
 
 def _self_targets(node):
@@ -63,57 +62,6 @@ def init_fields(src, path, scan):
                         fields.update(_self_targets(n))
                 out[c.name] = (fields, _body_names(c), fn.lineno, readers)
     return out
-
-
-def _is_self_attr(e):
-    return isinstance(e, ast.Attribute) and getattr(e.value, "id", "") == "self"
-
-
-def always_reads(fn):
-    """(self fields read, self methods called) on EVERY run of `fn`: its
-    straight-line statements (with/try bodies and `finally` included), an `if`'s
-    test, a `match`'s subject, the first operand of `and`/`or`. A field read only
-    inside a branch -- an `if` body, one `case` -- raises only when that branch runs;
-    measured on main, "read anywhere" flagged a test on most PRs that add an
-    __init__ field, all green."""
-    reads, calls = set(), set()
-
-    def expr(e):
-        if isinstance(e, ast.BoolOp):
-            expr(e.values[0])
-            return
-        if isinstance(e, ast.IfExp):
-            expr(e.test)
-            return
-        if isinstance(e, LAZY):
-            return
-        if _is_self_attr(e) and isinstance(e.ctx, ast.Load):
-            reads.add(e.attr)
-        if isinstance(e, ast.Call) and _is_self_attr(e.func):
-            calls.add(e.func.attr)
-        for c in ast.iter_child_nodes(e):
-            expr(c)
-
-    def stmts(body):
-        for st in body:
-            if isinstance(st, (ast.If, ast.While)):
-                expr(st.test)
-            elif isinstance(st, (ast.For, ast.AsyncFor)):
-                expr(st.iter)
-            elif isinstance(st, (ast.With, ast.AsyncWith)):
-                for it in st.items:
-                    expr(it.context_expr)
-                stmts(st.body)
-            elif isinstance(st, TRIES):
-                stmts(st.body)
-                stmts(st.finalbody)
-            elif isinstance(st, ast.Match):
-                expr(st.subject)
-            elif not isinstance(st, FUNCS + (ast.ClassDef,)):
-                expr(st)
-
-    stmts(fn.body)
-    return reads, calls
 
 
 def field_readers(cls):
@@ -205,7 +153,7 @@ def builder_use(src, line, scan, path):
 
 def _new_builders(scan, cls):
     pat = rf"\b{cls}\.__new__\(|object\.__new__\(\s*(\w+\.)*{cls}\b"
-    out = grep(scan.root, "-n", "-E", "-e", pat, scan.tree, "--", "*.py")
+    out = grep(scan.root, scan.tree, "-n", "-E", "-e", pat, paths=("*.py",))
     for hit in out.splitlines():
         parts = hit.split(":", 3)
         if len(parts) == 4 and parts[2].isdigit():
@@ -256,14 +204,18 @@ def _bypass_rows(scan, head, where, cls, fresh, readers):
     return rows
 
 
-def init_bypass(diff_text, scan, mbase, head):
+def init_bypass(files, scan, mbase, head):
     """[(path, line, text)]: `Cls.__new__` builders in the merged tree that never
-    set a field this PR's `Cls.__init__` starts setting (no class default covers)."""
+    set a field this PR's `Cls.__init__` (in `_diff.parse_diff`'s `files`) starts
+    setting, where no class default covers it."""
     rows = []
-    for path in parse(diff_text):
+    for path, fd in files.items():
         if not path.endswith(".py") or TEST_PATH.search(path):
             continue
-        old_src, new_src = blob(scan.root, mbase, path), blob(scan.root, head, path)
+        if not is_product_path(path):
+            continue
+        old_src = blob(scan.root, mbase, fd.old_path)
+        new_src = blob(scan.root, head, path)
         if not old_src or not new_src:
             continue
         old, new = init_fields(old_src, path, scan), init_fields(new_src, path, scan)

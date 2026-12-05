@@ -24,17 +24,25 @@ def or class under a decorator outside SAFE_DECOS (`@support_torch_compile`,
 builtin or tensor method (`reshape`); indirect calls (`partial`, callbacks). Rust is
 arity only.
 
-`merged_tree` needs git >= 2.38. Without it, without the base or head object, or
-with no merge base, the artifact is `NOT RUN -- <cause>`; a conflicted merge or a
-file that does not parse makes it `PARTIAL -- <cause>`. Only a complete check prints
-`CALLERS BIND`. ATOM-only code, linted (pyproject.toml exempts triage.py only).
+Whether a call binds is `_binding.py`'s one check, in both directions. The "old"
+signature is the one at the PR's merge base -- with the commit GitHub diffs the PR
+against, not main's tip, which already contains a merged PR's head.
+
+`merged_tree` needs git >= 2.38. Without it, without an object, or with no merge
+base, the artifact's status is `not-run -- <cause>`; a conflicted merge or a file
+that does not parse makes it `partial -- <cause>`. Only a complete check with no
+finding prints `CALLERS BIND`. ATOM-only code, linted (pyproject.toml exempts
+triage.py only).
 """
 
 import ast
 import collections
 import re
 
-from _call_names import COMMON_METHODS, PY_NOT_CALLS, SAFE_DECOS
+from _binding import Sig, bind_problem, call_shape, py_sig, sig_text
+from _binding import narrows as py_narrows
+from _call_names import COMMON_METHODS, PY_NOT_CALLS
+from _diff import parse_diff
 from _gitobj import (
     OID,
     NotRun,
@@ -42,18 +50,15 @@ from _gitobj import (
     first_line,
     git,
     grep,
-    merge_base,
+    is_product_path,
     not_run,
+    pr_merge_base,
     require_commits,
     require_merge_tree,
 )
 from _init_bypass import init_bypass
 from _rust_calls import RsSig, removed_hits, rs_bad_calls, rs_sigs
-from triage import parse
 
-Sig = collections.namedtuple("Sig", "name path line pos varargs kwonly varkw kind")
-# The review tooling, not the product: neither a caller nor a definition B5 reads.
-NOT_PRODUCT = ".claude/"
 BLIND_SPOTS = (
     "not checked by construction: names with more than one def (old file or merged "
     "tree), dunders, defs/classes under decorators other than "
@@ -97,34 +102,6 @@ class Scan:
             return None
 
 
-def _deco_name(d):
-    d = d.func if isinstance(d, ast.Call) else d
-    return d.attr if isinstance(d, ast.Attribute) else getattr(d, "id", "?")
-
-
-def _py_sig(fn, cls, path):
-    """The signature a call to `fn` binds to (self/cls dropped), or None when a
-    decorator outside SAFE_DECOS may change it."""
-    decos = {_deco_name(d) for d in fn.decorator_list}
-    if decos - SAFE_DECOS:
-        return None
-    a = fn.args
-    params = list(a.posonlyargs) + list(a.args)
-    nd = len(a.defaults)
-    pos = tuple((x.arg, i >= len(params) - nd) for i, x in enumerate(params))
-    kw = tuple((x.arg, d is not None) for x, d in zip(a.kwonlyargs, a.kw_defaults))
-    if "staticmethod" in decos:
-        kind = "static"
-    elif "classmethod" in decos:
-        kind = "classm"
-    else:
-        kind = "method" if cls else "def"
-    if kind in ("method", "classm"):
-        pos = pos[1:]
-    varargs, varkw = a.vararg is not None, a.kwarg is not None
-    return Sig(fn.name, path, fn.lineno, pos, varargs, kw, varkw, kind)
-
-
 def py_sigs(src, path, scan):
     """{name: [Sig]}: module functions, class methods and classes (by __init__)."""
     tree = scan.parse_py(src, path)
@@ -137,7 +114,7 @@ def py_sigs(src, path, scan):
         if isinstance(node, ast.ClassDef):
             members = [(ch, node) for ch in node.body if isinstance(ch, funcs)]
         for fn, cls in members:
-            sig = _py_sig(fn, cls, path)
+            sig = py_sig(fn, cls, path)
             if sig is None:
                 continue
             out.setdefault(fn.name, []).append(sig)
@@ -147,69 +124,27 @@ def py_sigs(src, path, scan):
     return out
 
 
-def sig_text(s):
-    parts = [n + ("=…" if d else "") for n, d in s.pos]
-    if s.varargs:
-        parts.append("*args")
-    elif s.kwonly:
-        parts.append("*")
-    parts += [n + ("=…" if d else "") for n, d in s.kwonly]
-    if s.varkw:
-        parts.append("**kw")
-    return f"{s.name}({', '.join(parts)})"
-
-
-def _required(s):
-    return {n for n, d in s.pos + s.kwonly if not d}
-
-
-def _param_names(s):
-    return {n for n, _ in s.pos + s.kwonly}
-
-
 def narrows(old, new):
-    """True when a call valid against `old` can fail against `new`. Fewer positional
-    slots and no `*args` narrows even when every name survives: `f(a, b)` ->
-    `f(a, *, b)`, or `f(a, b=1)` -> `f(a, **kw)`, and `f(1, 2)` no longer binds."""
+    """True when a call valid against `old` can fail against `new`: Rust by arity,
+    Python by whether some call shape binds to one and not the other."""
     if isinstance(old, RsSig):
         return old.arity != new.arity
-    on = [n for n, _ in old.pos]
-    nn = [n for n, _ in new.pos]
-    return (
-        on[: len(nn)] != nn[: len(on)]
-        or (len(nn) < len(on) and not new.varargs)
-        or bool(_param_names(old) - _param_names(new) and not new.varkw)
-        or bool(_required(new) - _required(old))
-        or (old.varargs and not new.varargs)
-        or (old.varkw and not new.varkw)
-    )
+    return py_narrows(old, new)
 
 
-def _py_call_problem(call, sig, file_names, fwd_kw):
-    """Why `call` cannot bind to `sig`, or None. `**d` of a local dict may carry any
-    name the calling file mentions; `**kw` forwarded from the caller's own
-    signature, anything."""
-    star = any(isinstance(a, ast.Starred) for a in call.args)
-    dstar = [k.value for k in call.keywords if k.arg is None]
-    params = [n for n, _ in sig.pos]
-    if not star and len(call.args) > len(params) and not sig.varargs:
-        return f"passes {len(call.args)} positional argument(s); it takes {len(params)}"
-    given = set(params) if star else set(params[: len(call.args)])
-    names = set(params) | {n for n, _ in sig.kwonly}
-    for k in call.keywords:
-        if k.arg is None:
-            continue
-        if k.arg not in names and not sig.varkw:
-            return f"passes {k.arg}=, which it does not take"
-        given.add(k.arg)
-    if any(not isinstance(v, ast.Name) or v.id in fwd_kw for v in dstar):
-        return None
-    missing = [
-        n
-        for n, d in sig.pos + sig.kwonly
-        if not d and n not in given and not (dstar and n in file_names)
-    ]
-    return f"does not pass required {', '.join(missing)}" if missing else None
+def _py_call_problem(call, t, file_names, fwd_kw):
+    """Why `call` breaks against target `t`, or None: it cannot bind to the signature
+    it will meet, and -- for a signature this PR changed -- it did bind to the one
+    before. `**d` of a local dict may carry any name the calling file mentions;
+    `**kw` forwarded from the caller's own signature, anything."""
+    shape, spreads = call_shape(call)
+    forwarded = any(not isinstance(v, ast.Name) or v.id in fwd_kw for v in spreads)
+    names = None if forwarded else file_names
+    why = bind_problem(shape, t["sig"], names)
+    old = t.get("old")
+    if why and old is not None and bind_problem(shape, old, names) is not None:
+        return None  # it did not bind before this PR either: not this PR's break
+    return why
 
 
 def _py_file_facts(tree):
@@ -326,9 +261,9 @@ _TREE_DEFS = {}
 def tree_defs(root, tree):
     """name -> [paths], one entry per definition in `tree` (Python def/class, Rust
     fn). Two plain greps for every definition, not one alternation of the names
-    wanted: git's regex engine takes seconds over a 150-name alternation. NOT_PRODUCT
-    is left out, as check_calls leaves it out: this skill's own helpers are not
-    product code, and a same-named one made a product def look ambiguous."""
+    wanted: git's regex engine takes seconds over a 150-name alternation. grep()
+    never reads the review tooling, so its helpers cannot make a product def look
+    ambiguous."""
     if (root, tree) not in _TREE_DEFS:
         defs = collections.defaultdict(list)
         for pat, spec, rx in (
@@ -339,8 +274,7 @@ def tree_defs(root, tree):
             ),
             (r"\bfn\s+\w", "*.rs", r"\bfn\s+(\w+)"),
         ):
-            spec_args = (spec, f":(exclude){NOT_PRODUCT}")
-            out = grep(root, "-n", "-E", "-e", pat, tree, "--", *spec_args)
+            out = grep(root, tree, "-n", "-E", "-e", pat, paths=(spec,))
             for ln in out.splitlines():
                 parts = ln.split(":", 3)
                 if len(parts) == 4:
@@ -355,27 +289,35 @@ def files_naming(root, tree, names, pathspec=("*.py", "*.rs")):
     names, found = sorted(names), set()
     for i in range(0, len(names), 150):
         alt = "|".join(re.escape(n) for n in names[i : i + 150])
-        out = grep(root, "-l", "-w", "-E", "-e", alt, tree, "--", *pathspec)
+        out = grep(root, tree, "-l", "-w", "-E", "-e", alt, paths=pathspec)
         found |= {ln.split(":", 1)[1] for ln in out.splitlines() if ":" in ln}
     return sorted(found)
 
 
-def changed_signatures(diff_text, scan, mbase, head):
+def _code_files(files):
+    """The diff's product Python and Rust files (`_diff.parse_diff`'s)."""
+    return {
+        p: fd
+        for p, fd in files.items()
+        if p.endswith((".py", ".rs")) and is_product_path(p)
+    }
+
+
+def changed_signatures(files, scan, mbase, head):
     """[(name, old, new_or_None, path, line)] for defs this PR narrows or removes.
 
     Not triage.dropped_parameter(): that one reads only the diff's lines (it runs
     with no tree, for `api-signature`) and sees a parameter deleted from a
-    multi-line def. This compares whole signatures, parsed at the merge base and
-    the head, which is what a call has to bind against."""
+    multi-line def. This compares whole signatures, parsed at the merge base (under
+    the file's old path, for a rename) and the head, which is what a call has to bind
+    against."""
     out = []
-    for path in parse(diff_text):
-        if not path.endswith((".py", ".rs")):
+    for path, fd in _code_files(files).items():
+        old_src = blob(scan.root, mbase, fd.old_path)
+        if old_src is None or fd.status == "added":
             continue
-        old_src = blob(scan.root, mbase, path)
         new_src = blob(scan.root, head, path)
-        if old_src is None:
-            continue
-        olds = sigs_of(old_src, path, scan)
+        olds = sigs_of(old_src, fd.old_path, scan)
         news = sigs_of(new_src, path, scan) if new_src else {}
         for name, osigs in olds.items():
             if len(osigs) != 1 or name.startswith("__"):
@@ -388,14 +330,13 @@ def changed_signatures(diff_text, scan, mbase, head):
     return out
 
 
-def added_calls(diff_text):
+def added_calls(files):
     """(path -> {stripped added line}), {names called on added lines}."""
     texts, names = {}, set()
-    for path, f in parse(diff_text).items():
-        if not path.endswith((".py", ".rs")) or path.startswith(NOT_PRODUCT):
-            continue
-        texts[path] = {x.strip() for x in f["add"] if x.strip()}
-        for x in f["add"]:
+    for path, fd in _code_files(files).items():
+        added = [ln.text for ln in fd.of_kind("+")]
+        texts[path] = {x.strip() for x in added if x.strip()}
+        for x in added:
             code = x.split("#")[0] if path.endswith(".py") else x.split("//")[0]
             names |= set(re.findall(r"(?<![\w])([A-Za-z_]\w{3,})\s*\(", code))
     return texts, names - PY_NOT_CALLS
@@ -444,7 +385,7 @@ def py_bad_calls(src, path, targets, added, scan):
             continue
         if not _resolves(node, t, imports, path):
             continue
-        why = _py_call_problem(node, t["sig"], file_names, fwd)
+        why = _py_call_problem(node, t, file_names, fwd)
         if why:
             out.append((node.lineno, name, why))
     return out
@@ -455,7 +396,7 @@ def _targets(changed, called, ndefs):
     """name -> what to check: a narrowed signature against every caller ("all"),
     or a name the PR's added lines call against the merged tree's def ("added")."""
     targets, skipped = {}, []
-    for name, _, new, path, line in changed:
+    for name, old, new, path, line in changed:
         if new is None or ndefs[name] != 1:
             continue
         method = isinstance(new, Sig) and new.kind == "method"
@@ -464,6 +405,7 @@ def _targets(changed, called, ndefs):
             continue
         targets[name] = {
             "sig": new,
+            "old": old,
             "scope": "all",
             "kind": "rs" if path.endswith(".rs") else "py",
             "where": f"{path}:{line}",
@@ -507,8 +449,6 @@ def check_calls(scan, targets, added):
     files = set(files_naming(scan.root, scan.tree, every)) if every else set()
     files |= {p for p in added if blob(scan.root, scan.tree, p) is not None}
     for path in sorted(files):
-        if path.startswith(NOT_PRODUCT):
-            continue
         src = blob(scan.root, scan.tree, path) or ""
         if path.endswith(".rs"):
             bad = rs_bad_calls(src, targets, added, path)
@@ -580,8 +520,6 @@ def removed_refs(scan, changed, ndefs):
     where = {c[0]: f"{c[3]}:{c[4]}" for c in changed}
     out = []
     for path in files_naming(scan.root, scan.tree, gone) if gone else []:
-        if path.startswith(NOT_PRODUCT):
-            continue
         src = blob(scan.root, scan.tree, path) or ""
         if path.endswith(".py"):
             hits = _removed_hits_py(src, path, gone, where, scan)
@@ -609,7 +547,7 @@ def _changed_rows(changed):
 
 
 def _partial(conflicted, unparsed):
-    """Why the check is incomplete: it then prints PARTIAL, never CALLERS BIND."""
+    """Why the check is incomplete: its status is then partial, never complete."""
     out = []
     if conflicted:
         out.append(
@@ -625,14 +563,16 @@ def _partial(conflicted, unparsed):
     return out
 
 
-def main_callers(diff_text, root, base, head):
-    """(header lines, [(kind, text)], partial reasons). Raises NotRun."""
-    require_commits(root, base=base, head=head)
-    mbase = merge_base(root, base, head)
-    tree, conflicted = merged_tree(root, base, head)
-    scan = Scan(root, tree)
-    changed = changed_signatures(diff_text, scan, mbase, head)
-    added, called = added_calls(diff_text)
+def main_callers(diff_text, root, main_tip, head, pr_base):
+    """(header lines, [(kind, text)], partial reasons). Raises NotRun. The merged tree
+    is `main_tip` with `head` merged in; the signatures before the PR are at its merge
+    base with `pr_base`, the commit GitHub diffs it against."""
+    require_commits(root, main=main_tip, head=head)
+    mbase = pr_merge_base(root, pr_base, head)
+    tree, conflicted = merged_tree(root, main_tip, head)
+    scan, files = Scan(root, tree), parse_diff(diff_text)
+    changed = changed_signatures(files, scan, mbase, head)
+    added, called = added_calls(files)
     cand = {c[0] for c in changed} | called
     ndefs = collections.Counter()
     if cand:
@@ -643,12 +583,12 @@ def main_callers(diff_text, root, base, head):
     resolve_added_targets(scan, targets)
     rows += check_calls(scan, targets, added)
     rows += [("REMOVED-NAME", t) for t in removed_refs(scan, changed, ndefs)]
-    for p, n, t in init_bypass(diff_text, scan, mbase, head):
+    for p, n, t in init_bypass(files, scan, mbase, head):
         rows.append(("INIT-BYPASS", f"{p}:{n} {t}"))
     nall = sum(1 for t in targets.values() if t["scope"] == "all")
     nadd = sum(1 for t in targets.values() if t["scope"] == "added")
     header = [
-        f"merged tree: main {base[:12]} + head {head[:12]} -> {tree[:12]}",
+        f"merged tree: main {main_tip[:12]} + head {head[:12]} -> {tree[:12]}",
         (
             f"checked: {nall} signature(s) this PR narrows against every caller, "
             f"{nadd} name(s) its added lines call against the merged tree's "
@@ -665,11 +605,13 @@ def main_callers(diff_text, root, base, head):
 
 
 def render(header, rows, partial):
-    out = list(header)
-    out += [f"{kind}: {text}" for kind, text in rows]
     if partial:
-        out.append("PARTIAL -- " + "; ".join(partial))
-    elif not any(k != "CHANGED-SIGNATURE" for k, _ in rows):
+        status = "STATUS: partial -- " + "; ".join(partial)
+    else:
+        status = "STATUS: complete"
+    out = [status, *header]
+    out += [f"{kind}: {text}" for kind, text in rows]
+    if not partial and not any(k != "CHANGED-SIGNATURE" for k, _ in rows):
         out.append(
             "CALLERS BIND: every checked call in the merged tree binds to the "
             "signature it will meet after the merge"
@@ -678,15 +620,17 @@ def render(header, rows, partial):
 
 
 def cli(mode, args):
-    """`maincallers <diff> <git-root> <base-sha> <head-sha>`. A failure it can name
-    (missing objects, an old git, an unreadable diff, a missing argument) is the
-    artifact's `NOT RUN` line; anything else exits non-zero, which fetch.sh's
-    forensic() also writes as `NOT RUN` before it carries on to derive rules."""
+    """`maincallers <diff> <git-root> <main-tip> <head-sha> <pr-base-sha>`, the PR's
+    base being the commit GitHub diffs it against (pr_meta.json's baseRefOid). A
+    failure it can name (missing objects, an old git, an unreadable diff, a missing
+    argument) is the artifact's `not-run` status; anything else exits non-zero, which
+    fetch.sh's forensic() also writes as `not-run` before it carries on to derive
+    rules."""
     try:
-        diff_path, root, base, head = args[:4]
+        diff_path, root, main_tip, head, pr_base = args[:5]
         with open(diff_path, errors="replace") as fh:
             diff_text = fh.read()
-        text = render(*main_callers(diff_text, root, base, head))
+        text = render(*main_callers(diff_text, root, main_tip, head, pr_base))
     except (NotRun, OSError, ValueError) as exc:
         text = not_run("callers on the merged tree", exc)
     print(text, end="")

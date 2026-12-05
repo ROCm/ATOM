@@ -141,6 +141,14 @@ BASE_SHA=$(cat "$WORK/base_head.txt")
 HEAD_SHA=$(python3 -c \
   'import json,sys; print(json.load(open(sys.argv[1]))["headRefOid"])' \
   "$WORK/pr_meta.json")
+# The PR's base: the commit GitHub diffs it against (baseRefOid), defined once here too.
+# The PR's diff starts at its merge base with the head -- not at main's tip, which for a
+# PR merged by a merge commit already contains the head, so every file list and forensic
+# step built from main's tip came out empty.
+PR_BASE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("baseRefOid") or "")' \
+          "$WORK/pr_meta.json")
+[ -z "$PR_BASE" ] || git -C "$PROJECT_ROOT" cat-file -e "${PR_BASE}^{commit}" 2>/dev/null \
+  || git -C "$PROJECT_ROOT" fetch -q "$REPO_URL" "$PR_BASE" 2>/dev/null || true
 
 if [ ! -x "$SCAN" ]; then
   # The scanner is genuinely missing (not just its P2 validate-atom-pr/ harness) -- this is
@@ -959,7 +967,7 @@ while IFS= read -r f; do
   else
     echo "note: $f unavailable at head $HEAD_SHA; not in the evidence set" >&2
   fi
-done < <(git -C "$PROJECT_ROOT" diff --name-only "$BASE_SHA...$HEAD_SHA" 2>/dev/null \
+done < <(git -C "$PROJECT_ROOT" diff --name-only "$PR_BASE...$HEAD_SHA" 2>/dev/null \
          || grep '^+++ b/' "$WORK/pr.diff" | sed 's|^+++ b/||')
 
 # When a diff is almost entirely comments, the few lines that are not are the whole
@@ -1112,15 +1120,15 @@ fi
 
 # Step 1's three forensics. None of them may end the review: this file runs
 # `set -euo pipefail` and `rules` is derived after them, so a crash here used to leave no
-# rules.txt at all. A step that fails writes `NOT RUN -- <cause>` as its artifact instead;
-# `rules` then derives its rule as not-run (the reviewer checks by hand) and the scope gate
-# refuses a card without a provenance line.
+# rules.txt at all. A step that fails writes `STATUS: not-run -- <cause>` as its artifact
+# instead; `rules` then derives its rule as not-run (the reviewer checks by hand) and the
+# scope gate refuses a card without a provenance line.
 forensic() {  # <artifact> <triage mode> <args...>
   local out="$WORK/$1" mode="$2"; shift 2
   if ! "$SKILLS_ROOT/review-pr/triage.py" "$mode" "$@" > "$out" 2> "$WORK/.$mode.err"; then
-    echo "NOT RUN -- triage.py $mode exited non-zero: $(tail -1 "$WORK/.$mode.err")" > "$out"
+    echo "STATUS: not-run -- triage.py $mode exited non-zero: $(tail -1 "$WORK/.$mode.err")" > "$out"
   fi
-  [ -s "$out" ] || echo "NOT RUN -- triage.py $mode wrote nothing" > "$out"
+  [ -s "$out" ] || echo "STATUS: not-run -- triage.py $mode wrote nothing" > "$out"
   cat "$out"
 }
 
@@ -1128,21 +1136,20 @@ forensic() {  # <artifact> <triage mode> <args...>
 # recorded. The card copies provenance.txt's first line; the `scope` gate recomputes it
 # from git and passes only `Scope: full` at the fetched head. That shows the diff reviewed
 # is the PR's full diff -- not that every file of it was read.
-forensic provenance.txt provenance "$WORK/pr.diff" "$WORK/pr_meta.json" \
-  "$PROJECT_ROOT" "$BASE_SHA"
+forensic provenance.txt provenance "$WORK/pr.diff" "$WORK/pr_meta.json" "$PROJECT_ROOT"
 
 # Callers on the tree that ships: main's tip with this head merged in (git >= 2.38). CI
 # ran on an older merge ref, so a caller main added since, or a signature main narrowed
 # since, is invisible to it (ATOM#4082, #3718, #3353 -> #3921). Derives B5 when it finds
-# one; without the objects or a new enough git it says NOT RUN, never CALLERS BIND.
+# one; without the objects or a new enough git its status is not-run, never complete.
 forensic main_callers.txt maincallers "$WORK/pr.diff" "$PROJECT_ROOT" \
-  "$BASE_SHA" "$HEAD_SHA"
+  "$BASE_SHA" "$HEAD_SHA" "$PR_BASE"
 
 # Comments, docstrings and docs OUTSIDE the hunks that the diff makes false: a removed
 # name or flag, an env var's default, term, exception or limit the diff changes (ATOM#3721,
 # #3907). Step 6 check 3 reads only text the diff adds. STALE-TEXT lines derive S1;
 # MENTION lines (a changed variable named, nothing shown false) do not.
-forensic stale_text.txt staletext "$WORK/pr.diff" "$PROJECT_ROOT" "$BASE_SHA" "$HEAD_SHA"
+forensic stale_text.txt staletext "$WORK/pr.diff" "$PROJECT_ROOT" "$PR_BASE" "$HEAD_SHA"
 
 # Which rule families this diff actually triggers. Step 3 used to be a prose
 # checklist the model ticked itself; measured over 597 open aiter PRs that meant

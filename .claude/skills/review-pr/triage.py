@@ -9,7 +9,7 @@ the model reads ~12 instead of all of them.  Conservative: when a type cannot be
 structurally it is INCLUDED, never dropped.
 """
 import ast, difflib, re, sys, pathlib, collections
-from collections import OrderedDict
+from collections import OrderedDict, namedtuple
 
 # ATOM's backbone table (spec S7.2 / the original SKILL.md's Step 4 table). Unlike
 # aiter, ATOM's Tier 1 is not "import chain" -- ATOM has no module whose breakage kills
@@ -1591,23 +1591,22 @@ def derive(files, title="", raw_diff="", artifacts=None):
 
     # Families a tree decides, not the diff's lines (ATOM-only; the forensics live in
     # _merged_tree.py and _stale_text.py beside this file). fetch.sh writes their
-    # artifacts before `rules` and hands them over; derive() reads only verdict lines.
-    # A finding row derives the rule. An artifact with neither a row nor its complete
-    # verdict (`NOT RUN`, `PARTIAL`, missing) derives it as `-not-run`: the check did not
-    # happen, so the reviewer does it by hand rather than reading silence as clean.
+    # artifacts before `rules` and hands them over. Each artifact says two things, read
+    # apart: its status (did the whole check run?) and its finding rows. A finding row
+    # derives the rule; any status but `complete` (`partial`, `not-run`, no status
+    # line, an unreadable file) derives it as `-not-run` too, since the reviewer then does by
+    # hand what the check did not -- whatever rows it found.
     # After the generic fallback on purpose: these add to a rule set, never stand in.
     # No work dir (a hand run) asks nothing of the trees: neither is derived.
-    # A PARTIAL artifact with finding rows derives both: the rows, and the checks it
-    # left unrun -- a found row is not a sign the rest ran.
     callers = tree_verdict(artifacts, "main_callers.txt")
-    if callers in ("found", "found-partial"):
+    if callers and callers.found:
         hit("callers-on-main", "B5")
-    if callers in ("not-run", "found-partial"):
+    if callers and callers.status != "complete":
         hit("callers-on-main-not-run", "B5")
     text = tree_verdict(artifacts, "stale_text.txt")
-    if text in ("found", "found-partial"):
+    if text and text.found:
         hit("text-outside-diff", "S1")
-    if text in ("not-run", "found-partial"):
+    if text and text.status != "complete":
         hit("text-outside-diff-not-run", "S1")
     # STEP6: Step 6's method checks, on a diff that adds a condition to non-test code.
     if any(STEP6_CONDITION.search(strip_trailing_comment(l))
@@ -1619,27 +1618,29 @@ def derive(files, title="", raw_diff="", artifacts=None):
 
 
 # Step 1 artifacts `triage.py rules <diff> <title> <work-dir>` reads before deriving:
-# file -> (a finding row, the complete-and-clean verdict). B5 reached a review only
-# through `aiter-dep` before, so its own cases never derived it: ATOM#4082 (Rust),
-# #3718 (a new test calling a signature main had narrowed), #3353 -> #3921 and
-# #3810 -> #4139 (main's tests building the object with __new__).
-TREE_VERDICTS = {
-    "main_callers.txt": (r"^(MAIN-CALLER|REMOVED-NAME|INIT-BYPASS):", r"^CALLERS BIND:"),
-    "stale_text.txt": (r"^STALE-TEXT:", r"^NO OUT-OF-DIFF TEXT:"),
+# file -> its finding rows. B5 reached a review only through `aiter-dep` before, so its
+# own cases never derived it: ATOM#4082 (Rust), #3718 (a new test calling a signature
+# main had narrowed), #3353 -> #3921 and #3810 -> #4139 (main's tests building the
+# object with __new__).
+TREE_FINDINGS = {
+    "main_callers.txt": r"^(MAIN-CALLER|REMOVED-NAME|INIT-BYPASS):",
+    "stale_text.txt": r"^STALE-TEXT:",
 }
-DERIVE_ARTIFACTS = tuple(TREE_VERDICTS)
+DERIVE_ARTIFACTS = tuple(TREE_FINDINGS)
+# An artifact's first line: `STATUS: complete`, or `partial` / `not-run` with a reason.
+TREE_STATUS = re.compile(r"STATUS: (complete|partial|not-run)(?: -- .*)?")
+TreeVerdict = namedtuple("TreeVerdict", "status found")
 
 
 def tree_verdict(artifacts, name):
-    """"found" | "found-partial" (finding rows in a PARTIAL artifact) | "clean" |
-    "not-run" (NOT RUN, PARTIAL, unreadable) | None (not given)."""
+    """TreeVerdict(status, has finding rows) of a Step 1 artifact, or None when not
+    given. The status is its first line's; an artifact without one did not finish."""
     text = (artifacts or {}).get(name)
     if text is None:
         return None
-    found, clean = TREE_VERDICTS[name]
-    if re.search(found, text, re.M):
-        return "found-partial" if re.search(r"^PARTIAL -- ", text, re.M) else "found"
-    return "clean" if re.search(clean, text, re.M) else "not-run"
+    m = TREE_STATUS.fullmatch(text.split("\n", 1)[0].strip())
+    found = re.search(TREE_FINDINGS[name], text, re.M) is not None
+    return TreeVerdict(m.group(1) if m else "not-run", found)
 
 
 # A condition a dispatch, refusal or guard adds: what STEP6's checks are about.
@@ -3497,9 +3498,21 @@ def audit_card(card_text, verdicts_text, diagnostic_text, answers_text, diff_tex
     return findings, problems
 
 
-# Step 1's ATOM-only forensics: mode -> the module beside this file that runs it.
-FORENSICS = {"maincallers": "_merged_tree", "staletext": "_stale_text",
-             "provenance": "_provenance", "scope": "_provenance"}
+# Step 1's ATOM-only forensics, each run by a module beside this file.
+FORENSICS = ("maincallers", "staletext", "provenance", "scope")
+
+
+def forensic_module(mode):
+    """The module that runs `mode`, imported here by name (not by a string) so that
+    preflight's import scan (_required_modules.py) sees every one."""
+    if mode == "maincallers":
+        import _merged_tree as module
+    elif mode == "staletext":
+        import _stale_text as module
+    else:
+        import _provenance as module
+    return module
+
 
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
@@ -3510,9 +3523,9 @@ if __name__ == "__main__":
                         "kerneltest", "siblings", "guards", "refutations",
                         "independent", "maincallers", "staletext", "provenance", "scope"):
         print("usage: triage.py rules <diff> [title] [work-dir]\n"
-              "       triage.py maincallers <diff> <git-root> <base-sha> <head-sha>\n"
-              "       triage.py staletext <diff> <git-root> <base-sha> <head-sha>\n"
-              "       triage.py provenance <diff> <pr_meta.json> <git-root> <base-sha>\n"
+              "       triage.py maincallers <diff> <git-root> <main-tip> <head-sha> <pr-base-sha>\n"
+              "       triage.py staletext <diff> <git-root> <pr-base-sha> <head-sha>\n"
+              "       triage.py provenance <diff> <pr_meta.json> <git-root>\n"
               "       triage.py scope <card.md> <work-dir> [git-root]\n"
               "       triage.py evidence <diff> <head-file>...\n"
               "       triage.py symbols <diff> <merge-target-root>\n"
@@ -3543,8 +3556,7 @@ if __name__ == "__main__":
         # vendored one). They import parse/TEST_PATH from here: register this run as
         # `triage` so that is this module, not a second copy of it.
         sys.modules.setdefault("triage", sys.modules[__name__])
-        import importlib
-        raise SystemExit(importlib.import_module(FORENSICS[mode]).cli(mode, sys.argv[2:]))
+        raise SystemExit(forensic_module(mode).cli(mode, sys.argv[2:]))
     if mode == "independent":
         if len(sys.argv) > 3 and not pathlib.Path(sys.argv[3]).exists():
             print("CARD MISSING: %s. Write the card first; this gate checks it against "
@@ -3906,7 +3918,7 @@ if __name__ == "__main__":
             try:
                 artifacts[name] = (pathlib.Path(sys.argv[4]) / name).read_text(errors="replace")
             except OSError as exc:   # a work dir without it: the check did not run
-                artifacts[name] = f"NOT RUN -- {name} unreadable: {exc}"
+                artifacts[name] = f"STATUS: not-run -- {name} unreadable: {exc}"
     try:
         files = parse(diff)
         types = derive(files, title, diff, artifacts)

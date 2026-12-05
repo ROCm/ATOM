@@ -11,15 +11,15 @@ chk() { if eval "$2" >/dev/null 2>&1; then echo "  ✅ $1"; ok=$((ok+1)); else e
 
 echo "=== atom-review-bot runner preflight (user=$(whoami)) ==="
 
-# Every module triage.py, fetch.sh and the gates import: a module left off this list
-# can be missing with preflight green, and each card gate then dies on ImportError
-# (_forensics_test.py checks the list covers every _*.py module here).
-# and fails each card gate later with ImportError (_forensics_test.py checks it).
-for s in fetch.sh triage.py render.sh run_one.sh _lib.py _gates.py _collect.py _publish.py \
-         _notify.py _apply_refutation.py _identity.py _gitobj.py _merged_tree.py \
-         _init_bypass.py _rust_calls.py _stale_text.py _provenance.py _call_names.py; do
-  chk "$s present" "[ -f '$S/$s' ]" "missing $S/$s"
-done
+echo "[skill scripts present]"
+# Derived, not listed: every file the workflows run, every path those scripts run in
+# this dir, and every module those import, followed to the end (_required_modules.py).
+# A hand-kept list here once missed six modules the gates import, so a box could pass
+# preflight and then fail each card gate with ImportError.
+# >>> preflight-skill-files (_forensics_test.py runs this block verbatim)
+if _rm="$(python3 "$S/_required_modules.py" "$S" 2>&1)"; then echo "  ✅ $_rm"; ok=$((ok+1))
+else printf '%s\n' "${_rm:-_required_modules.py printed nothing}" | sed 's/^/  ❌ /'; bad=$((bad+1)); fi
+# <<< preflight-skill-files
 
 echo "[check_prompts]"
 # Drift is two of check_prompts' checks; naming them all "drift" sends the reader to
