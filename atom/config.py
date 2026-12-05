@@ -4068,6 +4068,11 @@ class Config:
         # share one artifact, as they should.
         factors.append(bool(getattr(self.dcp_config, "indexer_dcp_only", False)))
         factors.append(self.enable_dp_attention)
+        # The MoE backend: `mega` swaps the traced MoE op and moves the
+        # all-reduces into the next norms (TP MegaMoE), small-M or not.
+        factors.append(
+            ("moe_backend", getattr(self, "moe_backend", None) or "standard")
+        )
         # MiniMax-M3 TP MegaMoE: the paired layers' input norm is another op
         # in the traced graph (`MiniMaxM3Model._wire_tp_small_moe`), where the
         # switch is on and the installed aiter has the small-M entries.

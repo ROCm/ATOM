@@ -80,6 +80,18 @@ def test_the_m3_tp_small_moe_dispatch_keys_the_compile_cache(monkeypatch):
     assert _hash(moe_backend="standard") == _hash(moe_backend=None)
 
 
+def test_the_moe_backend_keys_the_compile_cache(monkeypatch):
+    # TP MegaMoE traces another MoE op and other norms' all-reduces, with the
+    # small-M dispatch off or unavailable too.
+    from atom import config
+
+    for has_entries, switch in ((True, "0"), (False, "1")):
+        monkeypatch.setattr(config, "_aiter_has_tp_small_moe", lambda h=has_entries: h)
+        monkeypatch.setenv("ATOM_M3_TP_SMALL_MOE", switch)
+        assert _hash(moe_backend="mega") != _hash(moe_backend="standard")
+    assert _hash(moe_backend="standard") == _hash(moe_backend=None)
+
+
 def test_hash_ignores_settings_that_stay_out_of_the_graph():
     # These size attention-metadata workspaces, KV pages or the KV pool, all
     # outside the traced graph; changing them must keep the cached artifact.
