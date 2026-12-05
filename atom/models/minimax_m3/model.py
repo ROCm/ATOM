@@ -192,6 +192,24 @@ def _tp_mega_layer(config: PretrainedConfig, layer_id: int) -> bool:
     )
 
 
+# AITER's MegaMoeTP applies SwiGLU-OAI with these fixed constants to the routed
+# and the shared expert alike (`aiter/ops/flydsl/kernels/act.py`).
+TP_MEGA_SWIGLU_ALPHA, TP_MEGA_SWIGLU_BETA = 1.702, 1.0
+
+
+def _check_tp_mega_activation(config: PretrainedConfig) -> None:
+    """Refuse TP MegaMoE for a SwiGLU alpha / beta its kernels do not apply:
+    the shared MLP would honour the override and MegaMoE would not."""
+    alpha = getattr(config, "swiglu_alpha", TP_MEGA_SWIGLU_ALPHA)
+    beta = getattr(config, "swiglu_beta", TP_MEGA_SWIGLU_BETA)
+    if (alpha, beta) != (TP_MEGA_SWIGLU_ALPHA, TP_MEGA_SWIGLU_BETA):
+        raise ValueError(
+            f"--moe-backend mega on pure TP applies SwiGLU alpha="
+            f"{TP_MEGA_SWIGLU_ALPHA}, beta={TP_MEGA_SWIGLU_BETA}; this config sets "
+            f"alpha={alpha}, beta={beta} (use --moe-backend standard)"
+        )
+
+
 # The row count probed at load for MegaMoeTP's decode-size chain (`post_load`).
 TP_SMALL_PROBE_ROWS = 8
 # The SwiGLU clamp that chain's kernels are built with (the checkpoint's).
@@ -471,6 +489,7 @@ class MiniMaxM3MoE(nn.Module):
                     "--moe-backend mega on pure TP needs MiniMax-M3's MXFP8 shared "
                     "expert kept apart (unset ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4)"
                 )
+            _check_tp_mega_activation(config)
             _register_tp_mega_block(self, prefix)
 
         self.shared_experts: MiniMaxM3MLP | None = None

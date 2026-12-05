@@ -364,6 +364,21 @@ def test_tp_mega_layer_is_the_moe_layers_under_the_mega_backend(
     assert not m3._tp_mega_layer(config, 0)
 
 
+@pytest.mark.parametrize(
+    "override, refused",
+    [({}, False), ({"swiglu_alpha": 1.702, "swiglu_beta": 1.0}, False),
+     ({"swiglu_beta": 0.0}, True), ({"swiglu_alpha": 1.5}, True)],
+)  # fmt: skip
+def test_tp_mega_refuses_a_swiglu_its_kernels_do_not_apply(m3, override, refused):
+    # The shared MLP honours swiglu_alpha / beta; AITER's MegaMoeTP does not.
+    config = SimpleNamespace(**override)
+    if refused:
+        with pytest.raises(ValueError, match="moe-backend standard"):
+            m3._check_tp_mega_activation(config)
+    else:
+        m3._check_tp_mega_activation(config)
+
+
 # -- the mono decode checker (ATOM_MONO_CHECK) ---------------------------------
 
 
