@@ -267,8 +267,7 @@ def _worker():
     runtime.prepare(range(1, min(small, runtime.max_local_tokens) + 1))
     backend = TPMegaMoE(runtime, layer, 1, cpu_group)
     # 7168 rows on the small-batch engine (LB), 8192 on big-M.
-    tiers = [backend.tier(rows) for rows in (7168, 8192)]
-    assert tiers == ["small-batch engine", "big-M"], (tiers, backend.bigm_rows)
+    assert not backend._big(7168) and backend._big(8192), backend.bigm_rows
     failures = []
 
     def logits_for(rows, gen):

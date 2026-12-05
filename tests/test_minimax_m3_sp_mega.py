@@ -142,7 +142,7 @@ def test_tp_close_skips_both_collective_closes_after_a_timeout(mega, failed):
     closed = []
     tp = object.__new__(mega.TPMegaMoE)
     sp = object.__new__(mega.SPPrefillMegaMoE)
-    tp.coverage, tp.sp = {}, sp
+    tp.sp = sp
     tp.runtime = NS(cfg=NS(rank=1), close=lambda: closed.append("tp"))
     sp.runtime = NS(close=lambda: closed.append("sp"))
     tp.failed, sp.failed = failed == "tp", failed == "sp"

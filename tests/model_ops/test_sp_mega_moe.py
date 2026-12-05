@@ -664,8 +664,7 @@ def test_uneven_steps_pad_into_one_persistent_buffer(monkeypatch):
 
 
 def test_tp_serves_every_row_count(monkeypatch):
-    """No fallback: every step runs MegaMoE; AITER picks its path (the
-    coverage log names it)."""
+    """No fallback: every step runs MegaMoE; AITER picks its path."""
     # 32768 rows a step (8192 local), big-M from 8192 rows (2048 local).
     backend = _tp_backend(_tp_runtime(max_local=8192, bigm_m=2048))
     capturing = [False]
@@ -674,12 +673,12 @@ def test_tp_serves_every_row_count(monkeypatch):
     capturing[0] = True
     assert all(backend.runs(rows) for rows in (1, 897, 1024, 6145, 8191, 8192))
     # `ar` splits ceil(rows / 4) a rank: big-M from 2048 local rows, 8189.
-    assert [backend.tier(r) for r in (1, 1024, 7168, 8188, 8189, 32768)] == [
-        "small-batch engine"
-    ] * 4 + ["big-M"] * 2
+    assert [backend._big(r) for r in (1, 1024, 7168, 8188, 8189, 32768)] == [
+        False
+    ] * 4 + [True] * 2
     # No big-M path (AITER without it for the shape, or a small step budget).
     small = _tp_backend(_tp_runtime(max_local=64))
-    assert small.bigm_rows == 0 and small.tier(256) == "small-batch engine"
+    assert small.bigm_rows == 0 and not small._big(256)
 
 
 def _tp_forward_backend(monkeypatch, capturing):
@@ -742,7 +741,7 @@ def test_a_captured_big_m_step_is_refused(monkeypatch, capturing):
     assert runtime.forward.call_count == (2 if capturing else 6)
 
 
-def test_tp_steps_count_one_launch_a_layer_and_their_coverage(monkeypatch, host_copies):
+def test_tp_steps_count_one_launch_a_layer(monkeypatch, host_copies):
     monkeypatch.setattr(fusion, "RESET_LAUNCHES", 8)
     runtime = _tp_runtime(
         max_local=4096, bigm_m=2048,
@@ -753,7 +752,6 @@ def test_tp_steps_count_one_launch_a_layer_and_their_coverage(monkeypatch, host_
     for rows in (1, 8192, 0):
         backend.before_step(rows)
     assert backend.launches == 6
-    assert backend.coverage == {"small-batch engine": [1, 1], "big-M": [1, 8192]}
     backend.before_step(65)
     runtime.reset.assert_called_once_with()
     assert backend.launches == 0

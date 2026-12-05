@@ -340,7 +340,6 @@ class TPMegaMoE(SPMegaMoE):
         super().__init__(runtime, layer, num_layers, group)
         # The SP prefill backend (`SPPrefillMegaMoE`), when SP prefill runs.
         self.sp: SPPrefillMegaMoE | None = None
-        self._tbo_seen = False
         tp = runtime.cfg.world_size
         self.max_rows = runtime.max_local_tokens * tp
         self.tp = tp
@@ -349,9 +348,6 @@ class TPMegaMoE(SPMegaMoE):
         # `ceil(rows / tp)` a rank, big-M from `bigm_m` local rows.
         bigm_rows = (runtime.bigm_m - 1) * tp + 1 if runtime.bigm_m else 0
         self.bigm_rows = bigm_rows if bigm_rows <= self.max_rows else 0
-        # Coverage: steps / rows per AITER path.
-        self.coverage: dict[str, list[int]] = {}
-        self._steps = 0
         # The routing with the shared expert appended (last expert, weight 1),
         # for every step, eager or graph-captured: one persistent pair of
         # max_rows rows, allocated here, before the KV pool is sized, and
@@ -383,18 +379,7 @@ class TPMegaMoE(SPMegaMoE):
         cannot occur: `initialize_sp_mega_moe` refuses a step budget past it.)"""
         return True
 
-    def tier(self, rows):
-        """AITER's path for a `rows`-row step, for the coverage log."""
-        return "big-M" if self._big(rows) else "small-batch engine"
-
     def before_step(self, rows):
-        if rows > 0:
-            entry = self.coverage.setdefault(self.tier(rows), [0, 0])
-            entry[0] += 1
-            entry[1] += rows
-            self._steps += 1
-            if self._steps % 5000 == 0 and self.runtime.cfg.rank == 0:
-                logger.info("%s coverage: %s", self.name, self.coverage_summary())
         # SP prefill's runtime too, every step: after a timed-out SP prefill
         # launch the engine may only run TP steps (decode, native-TBO prefill),
         # which never reach its own before_step. Polled without counting.
@@ -402,15 +387,6 @@ class TPMegaMoE(SPMegaMoE):
             self.sp._raise_on_timeout()
         # One launch a layer.
         super().before_step(1 if rows > 0 else 0)
-
-    def coverage_summary(self):
-        """Per tier: steps / rows (the host counts every step, replays
-        included; a mono decode step, which bypasses the MoE layers, counts
-        under the tier of its row count)."""
-        return "; ".join(
-            f"{tier} {steps} steps / {rows} rows"
-            for tier, (steps, rows) in sorted(self.coverage.items())
-        )
 
     def _routes(self, layer, router_logits, padded=None):
         """The routing as AITER takes it: the top-k routed experts, weights
@@ -483,10 +459,6 @@ class TPMegaMoE(SPMegaMoE):
                 f"ATOM_TOKEN_GRAPH_SIZES, x the speculative tokens per request) "
                 f"below {self.bigm_rows} rows"
             )
-        if not self._tbo_seen and ubatching.tbo_active():
-            self._tbo_seen = True
-            if self.runtime.cfg.rank == 0:
-                logger.info("%s: first TBO step (exclusive), %d rows", self.name, rows)
         self.runtime.set_weights(**_weights(layer, shared))
         out = torch.empty_like(hidden_states)
         if rows % self.tp == 0 or self._big(rows):
@@ -514,8 +486,6 @@ class TPMegaMoE(SPMegaMoE):
             self.sp.after_warmup(stage)
 
     def close(self):
-        if self.coverage and self.runtime.cfg.rank == 0:
-            logger.info("%s coverage: %s", self.name, self.coverage_summary())
         # After a timeout in either runtime, neither collective close runs:
         # peers may not have seen it, and the healthy one's barrier would
         # block this rank's exit too.
@@ -575,25 +545,9 @@ class SPPrefillMegaMoE(SPMegaMoE):
         self._route_scratch = TPMegaMoE._new_route_pair(
             layer, self.max_rows, layer.top_k, layer.w13_weight.device
         )
-        self._seen: set[bool] = set()
 
     def runs(self, rows):
         return True
-
-    def before_step(self, rows):
-        """Once per SP step (each TBO micro-batch's): the launch count, the
-        timeout check; rank 0 logs the first step outside and under TBO."""
-        tbo = ubatching.tbo_active()
-        if tbo not in self._seen:
-            self._seen.add(tbo)
-            if self.runtime.cfg.rank == 0:
-                logger.info(
-                    "%s: first %s step, %d local rows",
-                    self.name,
-                    "TBO (exclusive)" if tbo else "SP",
-                    rows,
-                )
-        super().before_step(rows)
 
     def forward(self, layer, hidden_states, router_logits, shared, real_rows):
         """This rank's ``hidden_states`` rows of an SP step through the MoE
