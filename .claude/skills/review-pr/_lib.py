@@ -17,6 +17,9 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _panel
+
 FINDING_RE = re.compile(r"^(?:🔴|⚠️|📝)\s")
 FIRE_RE = re.compile(r"^([A-Z0-9]+)\s+FIRE\s")
 
@@ -57,6 +60,12 @@ OPTIONAL = [
     # pr.diff's sha256 and the Scope line fetch.sh recorded, beside the card it was
     # written into, so an archived card's Scope line can be checked against its run.
     "scope.json",
+    # The panel's record: the finders' merged findings, which finders counted, and every
+    # verifier's vote on each, so a posted, killed or held-back finding can be audited.
+    "union.jsonl",
+    "panel.json",
+    "panel_tally.json",
+    "card.json",
 ]
 
 
@@ -110,45 +119,11 @@ def pr_meta(work):
 def run_gates(work, proj):
     """Run the gates, return [(name, exit_code, first_line, full)]. Trust no agent's self-report.
 
-    `scope` is the last: it writes the card's Scope line from git and GitHub (_scope.py)."""
+    Which gates, on which files, is ATOM's panel (_panel.py, linted): each finder's work
+    gates against its own draft card, then `panel` (writes card.md from the voted findings),
+    `independent`, and `scope` last (writes the Scope line from git and GitHub)."""
     sk = os.path.join(proj, ".claude", "skills", "review-pr", "triage.py")
-    W = lambda f: os.path.join(work, f)
-    # A missing artifact should let the gate rule "this step was not done", not crash the script
-    for f in [
-        "answers.txt",
-        "ai_diagnostic.txt",
-        "core_files.txt",
-        "verdicts.txt",
-        "refutations.txt",
-        "independent.txt",
-        "late_findings.txt",
-    ]:
-        pathlib.Path(W(f)).touch(exist_ok=True)
-    pathlib.Path(W("card.md")).touch(exist_ok=True)
-    specs = [
-        ("answers", ["answers", W("answers.txt")]),
-        ("diagnostic", ["diagnostic", W("ai_diagnostic.txt")]),
-        ("corefiles", ["corefiles", W("core_files.txt"), W("pr.diff"), proj]),
-        ("ledger", ["ledger", W("rules.txt"), W("verdicts.txt"), W("pr.diff")]),
-        (
-            "card",
-            [
-                "card",
-                W("card.md"),
-                W("verdicts.txt"),
-                W("ai_diagnostic.txt"),
-                W("answers.txt"),
-                W("pr.diff"),
-                W("late_findings.txt"),
-            ],
-        ),
-        (
-            "refutations",
-            ["refutations", W("refutations.txt"), W("pr.diff"), W("card.md")],
-        ),
-        ("independent", ["independent", W("independent.txt"), W("card.md")]),
-        ("scope", ["scope", W("card.md"), work, proj]),
-    ]
+    specs = _panel.gate_specs(work, proj)
     env = dict(os.environ, PYTHONUTF8="1")
     res = []
     for name, args in specs:

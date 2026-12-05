@@ -1,19 +1,23 @@
 # Scoring a change to review-pr
 
 `cases.yaml` holds review misses (a defect a review should have reported at a given
-head, with how it is known to be real) and clean PRs (merged, nothing on main fixing them
-since). This is data, not a CI job: a change to `REVIEW.md`, `rules.md`, `SKILL.md`, a
-prompt or a gate is scored by hand, before and after, and kept only if it helps.
+head, with how it is known to be real), clean PRs (merged, nothing on main fixing them
+since) and the authors' responses to posted findings. This is data, not a CI job: a
+change to `REVIEW.md`, `rules.md`, `SKILL.md`, a prompt or a gate is scored by hand,
+before and after, and kept only if it helps.
 
 ## How to score
 
 1. For each case, review the PR at `head` with the skill as it is on main and with the
-   change, and keep each card. `run_one.sh <PR>` reviews a PR's current head; a case at an
-   earlier head is reviewed in the interactive flow from a checkout of that head, giving
-   the reviewer `git diff $(git merge-base <base> <head>) <head>` as the diff.
+   change, and keep each card: `ATOM_REVIEW_HEAD=<full sha of head> run_one.sh <PR>`, or
+   the same variable before `fetch.sh` in the interactive flow. `fetch.sh` then diffs that
+   head against its merge base itself, and the Scope line says it is a historical head
+   (GitHub's file list is for the PR's current head, so git and `pr.diff` are compared
+   alone). For a K3 case, the caller that breaks is on `main:`; check the card's
+   finding against that commit, which is the base tip the PR met.
 2. A miss is **found** when a finding on the card names the case's `at` file (and line,
    where the case gives one) and the defect `bug` describes, whatever its wording. A
-   finding the refuter killed does not count.
+   finding the verifiers killed or held back does not count.
 3. On a clean PR, every Important finding is a **false alarm** until someone shows the
    defect at `head`; Nits are counted apart.
 4. Keep the change only if recall over `misses` rises and false alarms over `clean` do not.
@@ -21,9 +25,20 @@ prompt or a gate is scored by hand, before and after, and kept only if it helps.
 
 Model runs vary, so score each side at least twice and compare the totals.
 
+## Noise
+
+On live PRs, noise is what the author says, not what the reviewer thinks. For every
+Important finding the skill posts, record one `responses:` row once the author has
+answered or the PR has merged: `fixed` (a commit addresses it), `wrong` (the finding is
+false), `intentional` (true, and the author meant it), `didnt_matter` (true, and not worth
+a change). `wrong`, `intentional` and `didnt_matter` are noise; the share of `fixed` is
+the precision a change to the skill must not lower. Cite the PR comment or commit for
+each row.
+
 ## Adding a case
 
 Every miss a human or a later round finds goes in, with the head it was missed at, the
-`file:line` where the defect is, its `rules.md` family K class, and how it was confirmed
-(the fixing commit, a CI log, a `git grep` on main). Add a clean PR when one merges with
-no follow-up fix after a few weeks on main.
+`file:line` where the defect is, its `rules.md` family K class, how it was confirmed (the
+fixing commit, a CI log, a `git grep` on the base tip), and for K3 the `main:` commit
+whose caller breaks. Add a clean PR when one merges with no follow-up fix after a few
+weeks on main.

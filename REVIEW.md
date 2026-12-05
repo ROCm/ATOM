@@ -17,9 +17,9 @@ below into a command live in `.claude/skills/review-pr/rules.md` (family K).
   `try: import`) or copies aiter's dispatch rule instead of calling aiter.
 - **Anything that runs every step or layer**: it gets slower or larger on the default
   path. `.claude/skills/review-pr/references/maintainer-lens.md` §3.4 sets the bar.
-- **Docs, recipes, docstrings, comments, `atom/utils/envs.py` and
-  `docs/environment_variables.md`**: it lies. The text that goes false is usually outside
-  the diff.
+- **Docs, recipes, docstrings, comments, `CLAUDE.md`, `.claude/`, `atom/utils/envs.py`
+  and `docs/environment_variables.md`**: it lies. The text that goes false is usually
+  outside the diff, so grep the whole tree for each name the PR changes.
 - **Config, env vars and CLI flags**: it misroutes. A value sends users down a different
   path than its name, its docs row or its default say.
 - **The squash text**: it lies or tells history. A squash merge writes the PR title and
@@ -29,7 +29,8 @@ below into a command live in `.claude/skills/review-pr/rules.md` (family K).
   without, a test the CPU lane skips, a test that passes only after another one ran, or a
   test that sets private state instead of going through the production writer.
 - **Callers**: it breaks code that landed after the PR branched. A name or signature the
-  PR changes or removes is still used on current `origin/main`.
+  PR changes or removes is still used on the base branch's current tip (a stacked PR's
+  base is another branch; a fork's `origin` is the fork).
 
 ## How findings are written
 
@@ -52,6 +53,8 @@ below into a command live in `.claude/skills/review-pr/rules.md` (family K).
 - Generated: `atom/entrypoints/grpc/atom_grpc_pb2*.py`,
   `atom/model_engine/zmq_protocol/engine_v1_pb2.py` (protoc output) and lock files
   (`*.lock`). Review the `.proto` or manifest change instead.
+- Vendored: the upstream protos under `atom/mesh/proto/envoy/`, `udpa/`, `validate/`
+  and `xds/` (pinned by `atom/mesh/proto/manifest.json`). Review the manifest change.
 - Style only: the vendored FlyDSL trees `atom/models/glm52/mono/kernels/` and
   `tests/models/glm52/kernels/` are exempt from black and ruff in `pyproject.toml`.
   Review what they do, not how they are formatted.

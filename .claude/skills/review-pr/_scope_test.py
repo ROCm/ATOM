@@ -2,7 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """The scope gate on a real git repository: a PR that modifies, adds, removes,
-renames and changes a binary file, against GitHub file rows written by hand."""
+renames and changes a binary file, against GitHub file rows written by hand; and
+the round it is, from the reviews already posted on it."""
 
 import json
 import os
@@ -91,7 +92,7 @@ def test_the_whole_diff_passes_and_the_script_writes_the_scope_line(pr):
     card = (work / "card.md").read_text(encoding="utf-8").splitlines()
     scope = [x for x in card if x.startswith("Scope:")]
     assert len(scope) == 1, "the model's own Scope line must be replaced, not kept"
-    assert scope[0].startswith("Scope: full -- PR #7 at head ")
+    assert scope[0].startswith("Scope: full -- PR #7 round 1, the whole diff; at head ")
     assert scope[0].endswith(": 5 files +4 -2")
     assert card.index(scope[0]) == card.index("Coverage: all") + 1
 
@@ -159,3 +160,83 @@ def test_name_status_reads_a_rename_entry():
     raw = b"M\x00a.py\x00R087\x00old.txt\x00new.txt\x00D\x00gone.py\x00"
     want = {"a.py": "M", "new.txt": "R", "gone.py": "D"}
     assert _scope.name_status(raw) == want
+
+
+def review(head, body):
+    return {"commit": {"oid": head}, "body": body, "submittedAt": "2026-12-01"}
+
+
+def rebased(root, work):
+    """Post a round-1 review at the fixture's head, then amend it: a new head."""
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    old, base = meta["headRefOid"], meta["baseRefOid"]
+    head = commit(root, {"a.py": "x = 3\n"})
+    (work / "pr.diff").write_bytes(run(root, "diff", "-M", base, head))
+    rows = [
+        dict(r, additions=1, deletions=1) if r["filename"] == "a.py" else r
+        for r in GITHUB
+    ]
+    (work / _scope.PR_FILES).write_text(
+        "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8"
+    )
+    posted = "Review: x\nScope: full -- PR #7 round 1, the whole diff; at head ..."
+    meta.update(headRefOid=head, reviews=[review(old, posted), review(old, "LGTM")])
+    (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    return old, head
+
+
+def test_a_later_head_is_a_delta_round_with_its_range_diff(pr):
+    root, work = pr
+    old, head = rebased(root, work)
+    _scope.record(work, root)
+    assert gate(root, work) == 0
+    card = (work / "card.md").read_text(encoding="utf-8")
+    assert f"Scope: delta -- PR #7 round 2, the delta {old[:12]}..{head[:12]}" in card
+    assert (work / _scope.RANGE_DIFF).read_bytes()
+
+
+def test_a_review_without_a_written_scope_line_is_not_a_round(pr):
+    root, work = pr
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    meta["reviews"] = [review("e" * 40, "Scope: full -- typed by hand, not the gate")]
+    (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    _scope.record(work, root)
+    assert gate(root, work) == 0
+    assert "round 1, the whole diff" in (work / "card.md").read_text(encoding="utf-8")
+
+
+def test_a_last_reviewed_head_that_is_gone_makes_a_full_round(pr):
+    root, work = pr
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    gone = "Scope: delta -- PR #7 round 1"
+    meta["reviews"] = [review("e" * 40, gone)]
+    (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    _scope.record(work, root)
+    assert gate(root, work) == 0
+    card = (work / "card.md").read_text(encoding="utf-8")
+    assert (
+        "Scope: full -- PR #7 round 2, the whole diff (last reviewed head eeee" in card
+    )
+    assert not (work / _scope.RANGE_DIFF).exists()
+
+
+def test_a_historical_head_compares_git_with_the_diff_alone(pr):
+    root, work = pr
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    meta["githubHeadRefOid"] = "d" * 40
+    (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    (work / _scope.PR_FILES).unlink()
+    _scope.record(work, root)
+    assert gate(root, work) == 0
+    card = (work / "card.md").read_text(encoding="utf-8")
+    assert (
+        "historical head" in card and "GitHub's file list is for dddddddddddd" in card
+    )
+
+
+def test_no_github_file_list_is_unverified(pr):
+    root, work = pr
+    (work / _scope.PR_FILES).unlink()
+    _scope.record(work, root)
+    assert gate(root, work) == 1
+    assert "Scope: unverified" in (work / "card.md").read_text(encoding="utf-8")

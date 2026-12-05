@@ -5,10 +5,9 @@
 #   1. Failure triage. Every agent failure used to collapse into `fail glm`, so a review that
 #      merely ran out of wall clock paged the model owner about a backend that was answering in
 #      under a second. A timeout must route to flow; only a real backend fault routes to glm.
-#   2. The refuter-timeout downgrade. The worker's card is finished work; a refuter timeout must
-#      publish it rather than discard it -- but only by admitting it on the card, which is what
-#      the independent gate enforces. If the card edit drifts, the downgrade would start hiding
-#      unrefuted findings behind a normal-looking review line.
+#   2. The panel. Findings are posted only on 2 of 3 verifier votes; a verifier that times
+#      out abstains, and a finding short of two votes is held back. No card ever carries a
+#      finding no independent reader defended, admitted or not.
 #   3. The watchdog's alarm and, just as importantly, its two silences -- see [watchdog] below.
 #
 # Usage: bash .claude/skills/review-pr/selftest.sh
@@ -140,63 +139,25 @@ gates_multi() {
 t "a gate red on several lines is named once" \
   "$(gates_multi | grep -oE 'by the [a-z,]+ gate' | head -1)" "by the card,ledger gate"
 
-echo "[refuter call site]"
-# The harnesses above run run_agent in isolation under `set -uo pipefail`. The shipping script
-# runs under `set -euo pipefail`, where a bare `cmd; rc=$?` exits before rc is ever read -- so
-# proving the function returns 124 says nothing about whether the caller survives to act on it.
-# Drive the call site itself, errexit on, exactly as run_one.sh has it.
-refuter_site() {  # <rc run_agent returns> [card's first line] -> what the call site actually did
-  local W; W=$(mktemp -d)
-  # `Review:` is the shape SKILL.md's card format specifies and the one real cards carry.
-  # These fixtures used `Review (advisory):`, a Validation-line shape, so the downgrade path
-  # was exercised against a card that cannot occur -- which is why a sed anchored on the
-  # wrong prefix passed here while doing nothing in production.
-  printf '%s\n\342\232\240 a finding\n' "${2:-Review: \342\232\240 NEEDS WORK}" > "$W/card.md"
-  { echo 'set -euo pipefail'
-    echo 'say() { :; }'
-    echo 'bash() { :; }'                       # stub out render.sh
-    echo 'agent_fail() { echo "agent_fail $1 $2"; exit 0; }'
-    printf 'run_agent() { return %s; }\n' "$1"
-    printf 'SKILL=%s\nW=%s\n' "$S" "$W"
-    echo 'REFUTER_CMD=(true)'
-    defaults
-    sed -n '/^  bash "\$SKILL\/render.sh" refuter/,/^  fi$/p' "$S/run_one.sh"
-    echo 'grep -q "not independently refuted" "$W/card.md" && echo downgraded || echo no-downgrade'
-  } | bash
-  rm -rf "$W"
-}
-t "a refuter timeout reaches the downgrade" "$(refuter_site 124)" "downgraded"
-# The card is model-generated and the downgrade is a sed anchored to one literal shape. If the
-# worker bolds or indents that line the sed matches nothing, exits 0, and the independent gate
-# then discards a card that was known-good -- the one case the downgrade exists to rescue.
-t "a card the sed cannot match is still downgraded" \
-  "$(refuter_site 124 '**Review:** \342\232\240 NEEDS WORK')" "downgraded"
-t "a refuter fault reaches the triage" "$(refuter_site 1)" "agent_fail refuter 1"
+echo "[panel]"
+# The panel block is driven out of run_one.sh itself (markers), with the real run_agent and
+# _panel.py and stub agents: 2 of 3 SURVIVED posts, a timed-out verifier abstains and a
+# finding short of two votes is held back, a backend faulting on every verifier is
+# classified, and a slow backend runs one finder and the card says so.
+t "the panel posts on 2 of 3 and never posts an unrefuted finding" \
+  "$(bash "$S/_panel_test.sh" "$S" 2>&1 | tail -1)" "ok"
 
-echo "[refutation applied]"
-# The Review line's count is the card's first claim (REVIEW.md: the summary starts with a
-# count). The refuter removes findings after the worker wrote it, so the count follows.
-t "dropping a killed finding recounts the Review line" \
-  "$(d=$(mktemp -d)
-     printf 'Review: \342\232\240 NEEDS WORK \342\200\224 2 Important, 1 Nit\n\342\232\240 a\n\360\237\224\264 b\n\360\237\223\235 c\n' > "$d/card.md"
-     printf 'KILLED -- x\nSURVIVED -- y\nSURVIVED -- z\n' > "$d/independent.txt"
-     python3 "$S/_apply_refutation.py" "$d/card.md" "$d/independent.txt" >/dev/null
-     head -1 "$d/card.md")" "Review: ⚠ NEEDS WORK — 1 Important, 1 Nit"
-
-echo "[refuter-timeout downgrade]"
+echo "[no unrefuted card]"
+# A finding no independent reader defended is held back, never posted with an admission:
+# NONE AVAILABLE passes only when nothing is posted.
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-printf 'NONE AVAILABLE -- the refuter did not finish within 2400s on this box\n' > "$tmp/independent.txt"
-
-# The downgrade applies exactly the sed run_one.sh uses.
-printf 'Review: \342\232\240 NEEDS WORK\n\342\232\240 a reported finding\n' > "$tmp/card.md"
-printf '\nReview (not independently refuted): the refuter did not finish within 2400s\n' >> "$tmp/card.md"
+printf 'NONE AVAILABLE -- the verifiers did not finish within 2400s on this box\n' > "$tmp/independent.txt"
+printf 'Review: \342\232\240 NEEDS WORK\n\342\232\240 a reported finding\nReview (not independently refuted): x\n' > "$tmp/card.md"
 rc=0; python3 "$S/triage.py" independent "$tmp/independent.txt" "$tmp/card.md" >/dev/null 2>&1 || rc=$?
-t "downgraded card passes the independent gate" "$rc" "0"
-
-# And the guard still bites: an unavailable refutation the card does not admit must stay red.
-printf 'Review (advisory): \342\232\240 NEEDS WORK\n\342\232\240 a reported finding\n' > "$tmp/card.md"
+t "an unrefuted finding is rejected even when the card admits it" "$rc" "1"
+printf 'Review: \342\217\270 NOT VERIFIED \342\200\224 1 finding(s) held back, none posted\n' > "$tmp/card.md"
 rc=0; python3 "$S/triage.py" independent "$tmp/independent.txt" "$tmp/card.md" >/dev/null 2>&1 || rc=$?
-t "a silent downgrade is rejected" "$rc" "1"
+t "no reader and nothing posted passes" "$rc" "0"
 
 echo "[watchdog]"
 # The watchdog is the one guard that cannot be tested by running it: `issue_comment` workflows
@@ -374,17 +335,32 @@ _kern='diff --git a/atom/model_ops/moe.py b/atom/model_ops/moe.py
 @@ -1,2 +1,3 @@
 +    num_warps = 4
 '
-# A .py under .claude/, NOT a .md: a markdown path matches INFRA on its extension alone,
-# so testing with rules.md would pass with the .claude/ prefix rule removed.
-# A .py under .claude/, NOT a .md: a markdown path matches INFRA on its extension alone,
-# so a .md fixture would pass with the .claude/ prefix rule removed.
+# By file type, not directory: a .py under .claude/ is code and gets the code checks (its
+# prose still feeds no content family); a .md anywhere is text and gets K1 K2 alone.
 _skillcode='diff --git a/.claude/skills/review-pr/triage.py b/.claude/skills/review-pr/triage.py
 --- a/.claude/skills/review-pr/triage.py
 +++ b/.claude/skills/review-pr/triage.py
 @@ -1,2 +1,3 @@
 +# prose quoting tl.program_id and fp8_e8m0 and num_warps and cudaMemcpy
 '
-t "a skills-only diff derives only the text checks" "$(_rules_of "$_skillcode")" "K1 K2"
+t "a skills-only code diff derives the code checks" "$(_rules_of "$_skillcode")" \
+  "A1 B1 D4 K1 K2 K3 K4 K5 K6 K7 K8"
+_prose='diff --git a/atom/README.md b/atom/README.md
+--- a/atom/README.md
++++ b/atom/README.md
+@@ -1,2 +1,3 @@
++instead of calling aiter. with fp8_e8m0 and num_warps
+'
+t "a prose-only diff derives only the text checks" "$(_rules_of "$_prose")" "K1 K2"
+t "prose in a mixed diff feeds no content family" \
+  "$(_rules_of "$_kern$_prose")" "$(_rules_of "$_kern")"
+_depth() {  # <diff> -> rules.txt's depth word
+  printf '%s' "$1" > "$tmp/depth.diff"
+  python3 "$S/triage.py" rules "$tmp/depth.diff" | sed -n 's/^  depth: \([A-Za-z]*\).*/\1/p'
+}
+t "skill code is not Quick" "$(_depth "$_skillcode")" "Standard"
+t "a prose-only diff is Quick" "$(_depth "$_prose")" "Quick"
+t "a Tier-2 file is Deep" "$(_depth "$_kern")" "Deep"
 
 # Everything derived reaches the reviewer. STEP4 is a `### STEPn` section, not a `**id — **`
 # body, and expand once skipped it: derived on every Tier-1 diff, read by nobody. The K
