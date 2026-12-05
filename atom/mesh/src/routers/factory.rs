@@ -61,12 +61,8 @@ impl RouterFactory {
         let main = &ctx.router_config.policy;
         let mode = &ctx.router_config.mode;
         let policies = &ctx.policy_registry;
-        policies.set_prefill_policy(PolicyFactory::create_from_config(
-            mode.get_prefill_policy(main),
-        ));
-        policies.set_decode_policy(PolicyFactory::create_from_config(
-            mode.get_decode_policy(main),
-        ));
+        policies.set_prefill_policy(policies.create_prefill_policy(mode.get_prefill_policy(main)));
+        policies.set_decode_policy(policies.create_decode_policy(mode.get_decode_policy(main)));
         // Only the HTTP PD router sends to encode workers, those registered later
         // through the worker API included.
         if matches!(ctx.router_config.connection_mode, ConnectionMode::Http) {

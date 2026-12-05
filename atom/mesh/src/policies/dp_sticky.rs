@@ -15,24 +15,34 @@ use async_trait::async_trait;
 
 use super::{
     get_healthy_worker_indices,
-    session_affinity::{SessionAffinityPolicy, SessionProfile},
+    session_affinity::{SessionAffinityPolicy, SessionAffinityScope, SessionProfile},
     LoadBalancingPolicy, RouteDecision, SelectWorkerInfo, NO_HEALTHY_WORKERS,
 };
-use crate::core::Worker;
+use crate::{config::SessionAffinityConfig, core::Worker};
 
-const NO_SESSION: &str = "no_session";
+pub(crate) const NO_SESSION: &str = "no_session";
+
+const DP_STICKY: SessionProfile = SessionProfile {
+    name: "dp_sticky",
+    result_as_branch: true,
+};
 
 impl SessionAffinityPolicy {
-    /// `dp_sticky`: sessions keyed on `x-session-id`, placed by fewest live
-    /// sessions, and a placement reported as `new`, `rebind` or `expired`.
+    /// `dp_sticky` with the default settings.
     pub(crate) fn dp_sticky() -> Self {
-        Self::new(
-            Arc::new(LeastSessionsPolicy),
-            SessionProfile {
-                name: "dp_sticky",
-                result_as_branch: true,
-            },
+        Self::dp_sticky_scoped(
+            SessionAffinityConfig::default(),
+            SessionAffinityScope::Regular,
         )
+    }
+
+    /// `dp_sticky`: sessions placed by fewest live sessions, and a placement
+    /// reported as `new`, `rebind` or `expired`.
+    pub(crate) fn dp_sticky_scoped(
+        config: SessionAffinityConfig,
+        scope: SessionAffinityScope,
+    ) -> Self {
+        Self::new(config, Arc::new(LeastSessionsPolicy), scope, DP_STICKY)
     }
 }
 
@@ -79,6 +89,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        config::SessionAffinityConfig,
         core::{BasicWorkerBuilder, DPAwareWorkerBuilder, WorkerType},
         policies::SessionAffinityPolicy,
     };
@@ -114,7 +125,9 @@ mod tests {
     fn expire(policy: &SessionAffinityPolicy, session: &str) {
         policy.set_last_access(
             session,
-            Instant::now() - Duration::from_secs(120 * 60) - Duration::from_secs(1),
+            Instant::now()
+                - Duration::from_secs(SessionAffinityConfig::default().ttl_secs)
+                - Duration::from_secs(1),
         );
     }
 
