@@ -77,35 +77,30 @@ def close_internode_instances() -> None:
 
 
 def build_internode_weights(layer) -> None:
-    """Build internode layouts from raw MXFP4 weights, replacing ATOM's shuffle."""
-    from aiter.ops.shuffle import (
-        shuffle_scale_a16w4,
-        shuffle_weight,
-        shuffle_weight_a16w4,
-    )
-    from aiter.utility.fp4_utils import e8m0_shuffle
+    """Lay the raw MXFP4 weights out for the op, replacing ATOM's shuffle.
 
-    w13 = layer.w13_weight.data  # [E, 2*inter, hidden//2] fp4x2, gate rows then up rows
-    s13 = layer.w13_weight_scale.data  # [E, 2*inter, hidden//32] e8m0
-    w2 = layer.w2_weight.data  # [E, hidden, inter//2]
-    s2 = layer.w2_weight_scale.data  # [E, hidden, inter//32]
-    E = int(w13.shape[0])
+    w13 [E, 2*inter, hidden//2] (gate rows, then up rows) and w2
+    [E, hidden, inter//2] with their per-1x32 e8m0 scales.
+    """
+    from aiter.ops.flydsl.kernels.mega_moe_internode import MegaMoEInternode
+
+    E = int(layer.w13_weight.shape[0])
     if E != layer.local_num_experts:
         raise RuntimeError(
             f"internode MegaMoE: local weights {E} != local_num_experts "
             f"{layer.local_num_experts}"
         )
-    # Same calls as aiter's
-    # op_tests/multigpu_tests/test_megamoe_internode.py::prepare_weights:
-    # 3-D packed weights, 2-D (E*rows, K/32) scales.
-    layer._mi_w1 = shuffle_weight(w13, layout=(16, 16)).contiguous()
-    layer._mi_w1_scale = e8m0_shuffle(
-        s13.reshape(E * s13.shape[1], s13.shape[2])
-    ).contiguous()
-    layer._mi_w2 = shuffle_weight_a16w4(w2, 16, False).contiguous()
-    layer._mi_w2_scale = shuffle_scale_a16w4(
-        s2.reshape(E * s2.shape[1], s2.shape[2]), E, False
-    ).contiguous()
+    (
+        layer._mi_w1,
+        layer._mi_w1_scale,
+        layer._mi_w2,
+        layer._mi_w2_scale,
+    ) = MegaMoEInternode.prepare_weights(
+        layer.w13_weight.data,
+        layer.w13_weight_scale.data,
+        layer.w2_weight.data,
+        layer.w2_weight_scale.data,
+    )
 
 
 def _rank_world():

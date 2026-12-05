@@ -405,11 +405,37 @@ def test_teardown_attempts_every_capacity_in_reverse_order(internode):
 
 def test_the_operators_close_through_mega_cco(internode):
     mega_cco = importlib.import_module("atom.model_ops.fused_moe.mega_cco")
-    op = _instance(internode)["op"]
+    ops = [_instance(internode, capacity=c)["op"] for c in (2, 4)]
     assert mega_cco._CLOSERS == [internode.module.close_internode_instances]
     mega_cco.close_mega_operators()
-    op.close.assert_called_once_with()
+    for op in ops:
+        op.close.assert_called_once_with()
     assert not internode.module._INSTANCES and not internode.module._COMMUNICATORS
+
+
+def test_the_communicator_is_sized_for_every_capacity_of_the_layer(
+    internode, monkeypatch
+):
+    monkeypatch.setattr(internode.module, "_group_rows", lambda: 1)
+    backend = internode.module.MegaInternodeFusedExperts(
+        _weights(), model_dim=64, inter_dim=32, max_tokens=8
+    )
+    backend(
+        hidden_states=torch.zeros(1, 64, dtype=torch.bfloat16),
+        topk_weights=torch.ones(1, 2),
+        topk_ids=torch.zeros(1, 2, dtype=torch.int32),
+        global_num_experts=256,
+        moe_extra_args=SILU,
+    )
+    shape = {"model_dim": 64, "inter_dim": 32, "experts": 256, "topk": 2}
+    assert internode.communicators
+    assert all(
+        (capacities, asked) == ((8, 2, 4), shape)
+        for _, capacities, asked in internode.communicators
+    )
+    # Every capacity is built on that family's one communicator.
+    [family_comm] = internode.module._COMMUNICATORS.values()
+    assert [op.settings["communicator"] for op in internode.built] == [family_comm] * 3
 
 
 def test_a_family_sizes_one_communicator_for_all_its_capacities(internode, monkeypatch):
@@ -421,7 +447,8 @@ def test_a_family_sizes_one_communicator_for_all_its_capacities(internode, monke
     ep = SimpleNamespace(
         world_size=16,
         rank_in_group=0,
-        ranks=list(range(16)),
+        # The EP group's global ranks: its leader is not global rank 0.
+        ranks=list(range(16, 32)),
         device_communicator=SimpleNamespace(
             get_or_create_all2all_manager=lambda b: backends.append(b) or manager
         ),
@@ -447,7 +474,7 @@ def test_a_family_sizes_one_communicator_for_all_its_capacities(internode, monke
     # The target borrows the MoRI v2 manager's; the draft gets its own.
     assert (target, draft) == ("manager", "own")
     assert asked == [14 << 20]
-    assert own == [(16, 0, 0, 14 << 20)]
+    assert own == [(16, 0, 16, 14 << 20)]
     assert backends == ["mori_v2", "mori_v2"]
 
 
@@ -779,47 +806,41 @@ def _raw_weights(experts=2, local=2, inter=64, hidden=128):
 
 
 @pytest.fixture
-def layouts(monkeypatch):
-    """The aiter layout calls `build_internode_weights` makes, recorded."""
-    seen = {}
-    shuffle = importlib.import_module("aiter.ops.shuffle")
-    fp4 = importlib.import_module("aiter.utility.fp4_utils")
+def layouts(internode, monkeypatch):
+    """What `build_internode_weights` hands the op's `prepare_weights`, and
+    the distinct layouts it returns, recorded."""
+    calls, laid_out = [], []
+    kernel = importlib.import_module("aiter.ops.flydsl.kernels.mega_moe_internode")
 
-    def record(name):
-        def call(tensor, *args, **kwargs):
-            seen[name] = (tuple(tensor.shape), args, kwargs)
-            return tensor.clone()
+    def prepare(w1, w1_scale, w2, w2_scale):
+        calls.append((w1, w1_scale, w2, w2_scale))
+        laid_out[:] = [t.clone() for t in (w1, w1_scale, w2, w2_scale)]
+        return tuple(laid_out)
 
-        return call
-
-    monkeypatch.setattr(shuffle, "shuffle_weight", record("w1"), raising=False)
-    monkeypatch.setattr(shuffle, "shuffle_weight_a16w4", record("w2"), raising=False)
     monkeypatch.setattr(
-        shuffle, "shuffle_scale_a16w4", record("w2_scale"), raising=False
+        kernel.MegaMoEInternode, "prepare_weights", staticmethod(prepare), raising=False
     )
-    monkeypatch.setattr(fp4, "e8m0_shuffle", record("w1_scale"), raising=False)
-    return seen
+    return SimpleNamespace(calls=calls, laid_out=laid_out)
 
 
 def test_weights_take_the_ops_layouts(internode, layouts):
     layer = _raw_weights()
+    raw = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
+    pointers = [getattr(layer, name).data_ptr() for name in raw]
     internode.module.build_internode_weights(layer)
-    assert layouts == {
-        "w1": ((2, 128, 64), (), {"layout": (16, 16)}),
-        "w1_scale": ((256, 4), (), {}),
-        "w2": ((2, 128, 32), (16, False), {}),
-        "w2_scale": ((256, 2), (2, False), {}),
-    }
+    [args] = layouts.calls
+    assert [t.data_ptr() for t in args] == pointers
+    built = ("_mi_w1", "_mi_w1_scale", "_mi_w2", "_mi_w2_scale")
     assert all(
-        getattr(layer, name).is_contiguous()
-        for name in ("_mi_w1", "_mi_w1_scale", "_mi_w2", "_mi_w2_scale")
+        getattr(layer, name) is out
+        for name, out in zip(built, layouts.laid_out, strict=True)
     )
 
 
 def test_weights_must_be_this_ranks_experts(internode, layouts):
     with pytest.raises(RuntimeError, match="local weights 2 != local_num_experts 4"):
         internode.module.build_internode_weights(_raw_weights(local=4))
-    assert not layouts
+    assert not layouts.calls
 
 
 @pytest.mark.parametrize("bias", ["w13_bias", "w2_bias"])
@@ -829,7 +850,7 @@ def test_expert_biases_are_refused(internode, layouts, bias):
     setattr(layer, bias, torch.zeros(1))
     with pytest.raises(NotImplementedError, match="expert biases"):
         method._process_weight_layout_after_loading(layer)
-    assert not layouts
+    assert not layouts.calls
 
 
 def test_raw_weights_and_scales_are_released(internode, layouts):
