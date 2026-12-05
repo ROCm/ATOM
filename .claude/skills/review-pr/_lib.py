@@ -54,9 +54,9 @@ OPTIONAL = [
     # Which entrypoint ran each side, and whether the refutation was cross-family.
     # Optional because a run that died before the agents ran has nothing to record.
     "agents.txt",
-    # What the card reviewed (head, merge base, diff stat, scope), kept so the archived
-    # card's Scope line can be checked against the run that wrote it.
-    "provenance.txt",
+    # pr.diff's sha256 and the Scope line fetch.sh recorded, beside the card it was
+    # written into, so an archived card's Scope line can be checked against its run.
+    "scope.json",
 ]
 
 
@@ -110,8 +110,7 @@ def pr_meta(work):
 def run_gates(work, proj):
     """Run the gates, return [(name, exit_code, first_line, full)]. Trust no agent's self-report.
 
-    `scope` is the last: it recomputes from git that pr.diff is the PR's full
-    merge-base..head diff at the head fetch.sh recorded, and that the card says so."""
+    `scope` is the last: it writes the card's Scope line from git and GitHub (_scope.py)."""
     sk = os.path.join(proj, ".claude", "skills", "review-pr", "triage.py")
     W = lambda f: os.path.join(work, f)
     # A missing artifact should let the gate rule "this step was not done", not crash the script

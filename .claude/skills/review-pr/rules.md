@@ -27,11 +27,11 @@ mean the same thing in both. The catalog is the human-facing authority; this fil
 what `triage.py expand` injects. Where they differ, they differ on purpose, and the
 two divergences are recorded here so neither reads as drift:
 
-**This file carries 24 rules the catalog does not.** `A4 A5 B7 D10 D11 E4 F2 G2`
+**This file carries 31 rules the catalog does not.** `A4 A5 B7 D10 D11 E4 F2 G2`
 extend existing families; `H` (batch object invariants), `I` (stateful cache
-invariants), `J` (process environment invariants), `S` (text outside the diff) and `T`
-(Triton kernel review) are new families; `STEP4` and `STEP6` are pseudo-rules (a step to
-perform, not a defect shape); `N1-N6` are distilled
+invariants), `J` (process environment invariants), `K` (the repo's `REVIEW.md`
+checklist) and `T` (Triton kernel review) are new families; `STEP4` is a pseudo-rule, a
+step to perform rather than a defect shape; `N1-N6` are distilled
 from `references/maintainer-lens.md` section 3 -- the maintainer's lens -- so a
 reviewer reading the lens and a bot applying `N1-N6` are applying the same standard.
 `HK1-HK7` are here too, as the Housekeeping table rather than numbered bodies.
@@ -67,33 +67,116 @@ gate rejects it as UNANCHORED.
 
 ---
 
-### STEP6 — Step 6 method checks, on a diff that adds a condition to non-test code
+### K — REVIEW.md checklist
+_"Each line of the repo's REVIEW.md, with the place to look and what a hit means."_
 
-Method, not a defect shape: checks author self-scans skipped and review then asked for.
-The verdict names what you checked (`STEP6 CLEAR -- pinned: <test> for <clause>; writer
-of <field>: <file:line>`); a problem is its own finding, and STEP6 is FIRE only if that
-finding cites it.
+These are the classes ATOM's reviews missed most, counted over the logged misses and
+the findings asked of authors (the PR that added this family says how they were counted).
+Text that lies, K1 and K2, is the #1 finding: the squash text and the docs, recipes and
+comments a change makes false. Each item is a look you take and then READ: a `git grep`,
+a CI log, a JUnit report. None of them is run as a test, and none is settled by a name.
+The verdict names what you looked at (`K3 CLEAR -- git grep -n -w create_x origin/main:
+2 callers, both updated in the diff`).
 
-1. **Pinning.** For each new condition on a default path that picks a kernel or route or
-   refuses a configuration, and each argument a new call site forwards into one, name the
-   CPU-lane test that fails without it: not under `tests/plugin/`, not behind a
-   module-level `importorskip` of aiter/triton/flydsl, building the state through the
-   constructor or handshake that derives it. None: `⚠️ no CPU-lane test pins [site]`.
-   ATOM#3511 (merged `5102846e6`, its commit `706a1b2cb`) and ATOM#3721 (merged
-   `7d83ddf72`, its commit `87705d1a5`) landed such tests after review.
-2. **Production writer.** For each field, flag or attribute a new guard or `getattr`
-   default reads, name the production line that sets it. None, or a constant in every
-   build: the guard is dead or decided at load -- delete it or decide once at init.
-   ATOM#3907 (merged `e979abe35`, its commit `d159d98fa`): `getattr(self._send_transfer,
-   "posted", True)` had a default no path reached.
-3. **Severity.** A change the author must make is ⚠️ or 🔴, never "optional". Host cost,
-   from `references/maintainer-lens.md` §3.4 verbatim: a per-call host cost on a default
-   path (eager, prefill, a decode the graph does not replay, the feature flag off) is a
-   finding when its estimated per-step total -- per-call cost × calls per step, per-layer
-   work × layers -- is about 1 µs or more; ns-level work is not raised. Unmeasured, ask
-   for one same-node A/B rather than assert a cost. ATOM#3723 (merged `f715465ca`, its
-   commit `d5a30634b`): four `triton.cdiv`/`next_power_of_2` calls, ~2 µs each, every
-   draft step.
+**K1 — The squash text says something false, or tells history** ⚠️
+A squash merge writes the PR title and body to main (`gh api repos/ROCm/ATOM --jq
+.squash_merge_commit_message` is `PR_BODY`). Read `pr_meta.json`'s title and body clause by
+clause against the head: every claim (what changed, what is refused, what was measured,
+"every"/"all"/"no change") true at head; no status or review-history prose ("CI pending",
+"addressed review", "round 3", stale SHAs or commit counts); no `[skip ci]`; every PR it
+calls pending still pending (`gh pr view <N> --json state`).
+A failure lands on main as its permanent description. Real example (ATOM#3615, squashed
+before the setting changed as `6519b2d730`): two `[skip ci]` subjects reached main's
+commit message and main ran no CI on it.
+→ `⚠️ PR body: "[quote]" is [false at head because file:line / history] — reword to "[proposal]"`
+
+**K2 — Text outside the diff that the diff makes false** ⚠️ (📝 when it changes nothing a user does)
+For every name, default, flag, env var, refusal or supported configuration the diff
+changes or removes, run `git grep -n -w <name> <head> -- docs recipes atom/utils/envs.py
+README.md` and read the docstrings and comments of every file the PR touches (whole files,
+not hunks), then READ each hit. A sentence that is now false is the finding; one that only
+mentions the name is not. A false default, refusal or remedy a user would follow is ⚠️.
+Real examples: ATOM#3721 widened `ATOM_DSPARK_FUSED_MARKOV_SAMPLE`; its row in
+`docs/environment_variables.md` (fixed by `87705d1a5`) and its comment in
+`atom/utils/envs.py` (`ab7e0df4c`), both outside the diff, still named one model. ATOM#3907's
+failed-write hold change left the `atom/utils/envs.py` and `scheduler.py` comments saying
+every failed receive is held (`d159d98fa`). ATOM#3510 lifted a TBO requirement that
+`recipes/TBO.md`, not in its first diff, still stated (the squash `a21556a799` fixes it).
+→ `⚠️ [stale file]:[line] (outside this diff) says "[quote]", but [changed file]:[line] now [behaviour] — reword it to "[proposal]"`
+
+**K3 — Callers on current main of what the PR changes** 🔴/⚠️
+The PR's CI ran on a merge with main as main was then; main has moved, and `git
+merge-tree` is clean when nothing conflicts textually. For every def, method, field,
+signature or name the diff removes or changes, `git fetch` main and run `git grep -n -w
+<name> origin/main` -- current main, not the merge base -- and READ each call site,
+Rust and tests included (`object.__new__` / `Cls.__new__` builders skip a new `__init__`
+field). A caller main added since the PR branched, still on the old shape, is the finding.
+Real examples: main's ATOM#3618 (`2610191c6`) made `flush_arrivals`/`flush_wait` required
+while ATOM#3718 was open; its padding test called the old signature (`238705d92`).
+ATOM#3353's new `__init__` field broke tests main had added with `__new__` (fixed by
+ATOM#3921, `fe9b2f03a`); ATOM#3810 the same way (fixed by ATOM#4139, `a809a8005`).
+ATOM#4082 at `154813cc9` dropped an argument of `create_worker_removal_workflow_data` that
+main's ATOM#3676 calls with three at `atom/mesh/src/core/steps/worker/local/tests.rs:394`.
+→ `🔴 [caller]:[line] on main calls [name]([old shape]) but [changed file]:[line] makes it [new shape] — [failure] once merged; update the caller`
+
+**K4 — A new guard, branch or wiring no CPU-lane test pins** ⚠️
+For each condition the diff adds on a default path (a dispatch, refusal or `getattr`
+default) and each argument a new call site forwards, name the test that FAILS without it:
+in `tests/` but not `tests/plugin/` (`.github/scripts/run_unit_tests.sh` ignores it), not
+behind a module-level `importorskip` of aiter/triton/flydsl, building its state through the
+real constructor or handshake rather than setting a private field. For each field a new
+guard reads, name the production line that writes it (`git grep -n '<field> =' <head>`);
+none, or a constant in every build, means the guard is dead or decided at load.
+Real examples: ATOM#3511 added its SP guards' tests only after review (`706a1b2cb`);
+ATOM#3907's `getattr(self._send_transfer, "posted", True)` had a default no production
+path reached (`d159d98fa`).
+→ `⚠️ [file]:[line] [guard] — no CPU-lane test fails without it; add one in [CPU-lane file] that goes through [real writer]`
+
+**K5 — The evidence is for this head and ran** ⚠️
+Read, do not run. For each test the PR adds or relies on, open the `Pre Checkin` run at
+head (`gh run list -R ROCm/ATOM --commit <head> --workflow pre-checks.yaml`), download its
+JUnit (`gh run download <id> -R ROCm/ATOM -p 'unit-report-*'`) and confirm each new
+test case ran: present, not `<skipped>`. A new test file must also pass alone and in any
+order (no reliance on a module another test imported). For GPU numbers, accuracy runs
+and benchmarks, check the SHA they name is the head, or that `git diff <their-sha>
+<head>` does not touch the path they measure.
+Real example: ATOM#3785 at `965518cb7` -- its new
+`tests/test_minimax_m3_fused_index_select.py` was skipped whole in `Run non-GPU unit
+tests` (`No module named 'aiter'`), so the gates it was written for had never run in CI.
+→ `⚠️ [test] did not run in [job] at [head] ([skip reason]) — load it under the CPU-lane stub so it runs`
+
+**K6 — Host cost on the default path** ⚠️
+List the functions the diff changes that run every step or every layer with the feature
+off, and their call sites. Estimate the per-step total (per-call cost × calls per step,
+per-layer work × layers): `references/maintainer-lens.md` §3.4 sets the bar (about 1 µs
+per step) and the shapes that pass it -- per-call imports, `triton.cdiv` /
+`next_power_of_2` on the host, kwargs dicts built per layer, capability queries asked
+every step, an expensive gate term before a cheap one. Unmeasured, ask for one same-node
+A/B rather than assert a cost.
+Real example: ATOM#3723 ran four Triton host helpers every draft step (`d5a30634b`).
+→ `⚠️ [file]:[line] runs [work] every [step/layer] on the default path (~[x] µs/step) — decide it once at [init/bind]`
+
+**K7 — Shared code gains one mode's, one model's or one flag's state** ⚠️
+For each field or branch the diff adds to a shared class (engine, scheduler, runner,
+block manager, IO processor, common layer, connector base), ask who reads it: `git grep
+-n -w <field> <head>`. Read only by one opt-in mode, model or flag: it belongs in that
+feature's module behind a generic hook (registry, strategy, admission list). Same for a
+`getattr`/`hasattr` default only a test fake needs (`git grep -n <field> <head> --
+tests`), and for aiter probed or its dispatch rule copied instead of called.
+Real example: ATOM#3353 added `_greedy_ids_only` to `InputOutputProcessor` and patched
+unrelated test fakes to carry it; main's CI went red, and ATOM#3921 (`fe9b2f03a`) moved
+the decision to admission.
+→ `⚠️ [file]:[line] adds [field/branch] to shared [class] for [mode] only — move it to [module] behind [hook]`
+
+**K8 — The bug is a class: every instance, every path that carries it** ⚠️
+For each finding and each fix the PR makes, name the shape and find every instance: the
+sibling functions and models (`git grep` by the operation, not only the name), every
+subclass of a receiver type the PR calls a new method on, every backend, arch or
+transport the new state or route reaches (P/D backends and offload tiers, MHA/MLA/GDN
+families, gfx942 and gfx950). A fix that covers one of N sites is not fixed.
+Real example: ATOM#3700 called a new method on the block pool; `UmbpBlockPool`, another
+subclass, did not have it (the squash `578438eb66` adds `tests/test_umbp_block_pool.py`).
+→ `⚠️ [shape] at [file]:[line] also at [site 2], [site 3] — fix every site`
 
 ---
 
@@ -194,41 +277,7 @@ Exception: method override where base class forces the signature but subclass le
 FP self-check (rename / param-removed): before firing, confirm the old symbol is NOT preserved by a compatibility shim added in the same PR — a same-named wrapper, an alias, or a backward-compat re-export. A rename/removal behind such a shim is backward-compatible — do not fire. (cf. aiter#4227: `get_mla_metadata_v1` renamed but a same-named wrapper preserved the symbol → not a break.)
 Real examples (param-discard): `expert_mask` accepted but `# return None` commented out → TP expert-parallel callers silently routed wrong; `needs_independent_noise` dropped in `prefill_forward` — first token uses wrong sampling mode (ATOM#860).
 Real example (attr-missing): `getattr(self.args,'n_shared_experts',0)` silent zero fallback — shared expert slots silently dropped from mapping with no warning if attribute absent (ATOM#1548).
-**Callers on the merged tree** (`main_callers.txt`; derived as `callers-on-main`, whatever
-else the diff touches). A PR's CI ran on a merge ref from its last run, main has moved
-since, and `git merge-tree` is clean because nothing conflicts textually. fetch.sh merges
-main's tip with the head (git >= 2.38) and checks that tree: every caller it resolves of a
-signature this PR narrows or a def it removes, tests and Rust included (`MAIN-CALLER`,
-`REMOVED-NAME`); every call the PR adds, against the signature main has now
-(`MAIN-CALLER`, "main's tip"); a `Cls.__new__` builder main added since this head, for a
-class whose `__init__` now sets a field some method always reads (`INIT-BYPASS`). Open
-each line before reporting it. The finding names the caller and the changed `file:line`
-the artifact line names: the card gate needs one file this PR changes.
-Not resolved, so not checked (the artifact header repeats it): a name with more than one
-def, dunders, defs and classes under decorators (`@support_torch_compile`, `@property`,
-`@dataclass`, functools wrappers), a narrowed method named like a builtin or tensor
-method (`reshape`), indirect calls (`partial`, callbacks); Rust by arity only. Derived as
-`callers-on-main-not-run` when the artifact's `STATUS:` is `not-run` (an object missing,
-git < 2.38) or `partial` (a conflicted merge, a file that does not parse; its finding
-rows still derive `callers-on-main` too): check by hand the callers
-on main's tip of each signature the diff narrows, and say in the verdict which you read.
-Real example (ATOM#3718, merged `8b3865cbb`, its commit `238705d92` "supply flush
-synchronization in padding cases"): main's ATOM#3618 (`2610191c6`) made `flush_arrivals` and
-`flush_wait` required while the PR was open; the PR's new padding test called
-`replayssm_gated_delta_rule` without them.
-Real example (ATOM#3353, merged `4cc9fbe71`, fixed by ATOM#3921 `fe9b2f03a` "Fix main CI
-after #3353"): `InputOutputProcessor.__init__` gained `_greedy_ids_only`; tests main had
-added meanwhile (`tests/entrypoints/test_empty_prompt.py`,
-`tests/entrypoints/test_pd_prompt_token_ids.py`) built the processor with `__new__`, and
-main's CI went red after the merge.
-Real example (ATOM#3810, merged `7e8f50330`, fixed by ATOM#4139 `a809a8005` "Fix
-pre-checkin failure from #3810"): `SparseMHAPagedAttentionImpl.__init__` began setting
-`qkv_chain_codes`; main's `tests/test_minimax_m3_prefill_token_graph.py` built the impl
-with `object.__new__` and never set it.
-Trigger case, not merged (ATOM#4082 @ `154813cc9`): main's ATOM#3676 added
-`atom/mesh/src/core/steps/worker/local/tests.rs:394`, calling
-`create_worker_removal_workflow_data` with the three arguments the PR drops to two.
-→ `🔴/⚠️ [sub-type]: [what changed] — [downstream not updated] — [failure]` / `🔴 [caller]:[line] calls [f]([args]) but [changed file]:[line] makes it [new signature] — [TypeError/AttributeError] on main once merged; update the caller`
+→ `🔴/⚠️ [sub-type]: [what changed] — [downstream not updated] — [failure]`
 
 **B6 — New dispatch value not handled by all paths, no warning** ⚠️/🔴
 When a PR introduces a new routing value to a multi-way dispatch — a new dtype, a new arch string, a new layout flag, a new `getattr` attribute key — every reachable dispatch branch must either (a) handle it explicitly, (b) fall through to a documented safe default, or (c) assert/warn before the wrong branch is reached. Silent fallback to an incorrect behavior is a bug.
@@ -613,40 +662,6 @@ How this instance meets the bar at the top of this file: the defect is in merged
 
 ---
 
-### S — Text Outside the Diff
-_"The diff is consistent with itself; the docs row two directories away is not."_
-
-**S1 — a comment, docstring or doc outside the diff that the diff makes false** 📝 (⚠️ when it states default behaviour, a supported or refused configuration, or a remedy a user would follow)
-Step 6 check 3 reads text the diff adds. S1 reads `stale_text.txt`, whose `STALE-TEXT:`
-lines (they alone derive S1) are lines outside the changed hunks that (a) name a def,
-constant, field or `--flag` the diff's removed line defines and no code at head still uses;
-(b) are the registry comment or docs row of an `ATOM_*` variable a changed code condition
-(not a docstring or string) in a model's file reads, while they scope it to other models
--- a model named as an example (`e.g. X`, `(X)`, `such as X`) or as where something was
-measured scopes nothing; (c) state the default the diff changes; (d) repeat a precise term
-(identifier, path) the diff removed from the variable's own `envs.py` entry or docs row;
-or (e) are that variable's other definition half, still stating without exception what
-the diff qualifies, or a limit it lifts. `MENTION:` lines name what changed with nothing
-shown false -- on main 37 of 44 such fires were still true; read them only for 📝. A
-`atom/plugin/` comment naming a def ATOM removed elsewhere is a mention too: there it
-most plausibly names the host framework's own symbol (ATOM#3136). The finding cites the
-stale line AND the changed `file:line` the artifact names: the card gate rejects a
-finding anchored only in files this PR does not change. Derived as
-`text-outside-diff-not-run` when the artifact's `STATUS:` is `not-run` or `partial`
-(beside `text-outside-diff` when it also has `STALE-TEXT:` rows): grep the head
-tree yourself for each name the diff removes and each env var whose definition it edits.
-Real example (ATOM#3721, merged `7d83ddf72`): the PR made `ATOM_DSPARK_FUSED_MARKOV_SAMPLE=0`
-also switch off M3.1's sharded greedy block; the variable's row in
-`docs/environment_variables.md` (fixed by its commit `87705d1a5`) and its comment in
-`atom/utils/envs.py` (fixed by `ab7e0df4c`), both outside the diff, still named only V4.1.
-Real example (ATOM#3907, merged `e979abe35`, its commit `d159d98fa`): the PR skipped the
-failed-write hold when no producer stage wrote; the `ATOM_PD_FAILED_WRITE_HOLD_S` comment in
-`atom/utils/envs.py` and `Scheduler._abort_failed_remote_receive`'s docstring, outside the
-diff, still said every failed receive is held.
-→ `📝/⚠️ [stale file]:[line] (outside this diff) says "[quote]", but [changed file]:[line] now [new behaviour] — reword it to "[proposal]"`
-
----
-
 ### P — ATOM Directory Contract
 _"A file in the wrong directory does not corrupt output. It is still the single most
 frequent thing ATOM's lead reviewer actually comments on."_
@@ -930,6 +945,11 @@ fabricated as ATOM's own):
    inputs that produce a wrong result, it is a question, and 📝 is where questions go.
 5. **Severity.** A 🔴 asserts a wrong result or a crash. Without a reachable triggering case
    it is ⚠️ at most.
+6. **The Action.** The fix the finding asks for is checked like the finding: traced into the
+   code that consumes it, under every value of the flags it touches. The most frequent
+   reviewer error in ATOM's logged misses is a requested fix or wording that was itself
+   wrong -- a remedy taken from a stale comment (ATOM#2616), an asked-for per-step flag the
+   author threaded as a kwarg through every layer, about 0.3 µs a layer on eager (ATOM#3810).
 
 Write one line per attempt to `$WORK/refutations.txt`:
 `RED|WARN|NOTE SURVIVED|KILLED -- what you opened and what it said`. Name a file, a symbol

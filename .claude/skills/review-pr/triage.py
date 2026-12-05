@@ -9,7 +9,7 @@ the model reads ~12 instead of all of them.  Conservative: when a type cannot be
 structurally it is INCLUDED, never dropped.
 """
 import ast, difflib, re, sys, pathlib, collections
-from collections import OrderedDict, namedtuple
+from collections import OrderedDict
 
 # ATOM's backbone table (spec S7.2 / the original SKILL.md's Step 4 table). Unlike
 # aiter, ATOM's Tier 1 is not "import chain" -- ATOM has no module whose breakage kills
@@ -1275,7 +1275,7 @@ def coverage_line(files):
     )
 
 
-def derive(files, title="", raw_diff="", artifacts=None):
+def derive(files, title="", raw_diff=""):
     """P0 minimal deriver. The full ATOM family axis is P1 -- see the spec, S7.
 
     Deliberately small: a family that fires on everything teaches the reviewer
@@ -1305,7 +1305,8 @@ def derive(files, title="", raw_diff="", artifacts=None):
              "README", "CONTRIBUTING", ".gitmodules", "setup.py", "pyproject.toml")
     if paths and all(p.startswith(INFRA) or p.endswith((".md", ".txt", ".cfg", ".toml"))
                      or "/docs/" in p for p in paths):
-        return [("infra-only", "NONE")]
+        # No code surface for any family -- but docs can lie, and every PR has squash text.
+        return [("infra-only", "K1 K2")]
 
     if any(_tier_hit(p, TIER1) for p in paths):
         hit("tier1-every-request", "STEP4 A2 D4")
@@ -1589,64 +1590,32 @@ def derive(files, title="", raw_diff="", artifacts=None):
     if not t:
         hit("generic-code", "A1 B1 D4")   # never empty: the ledger gate fails closed
 
-    # Families a tree decides, not the diff's lines (ATOM-only; the forensics live in
-    # _merged_tree.py and _stale_text.py beside this file). fetch.sh writes their
-    # artifacts before `rules` and hands them over. Each artifact says two things, read
-    # apart: its status (did the whole check run?) and its finding rows. A finding row
-    # derives the rule; any status but `complete` (`partial`, `not-run`, no status
-    # line, an unreadable file) derives it as `-not-run` too, since the reviewer then does by
-    # hand what the check did not -- whatever rows it found.
-    # After the generic fallback on purpose: these add to a rule set, never stand in.
-    # No work dir (a hand run) asks nothing of the trees: neither is derived.
-    callers = tree_verdict(artifacts, "main_callers.txt")
-    if callers and callers.found:
-        hit("callers-on-main", "B5")
-    if callers and callers.status != "complete":
-        hit("callers-on-main-not-run", "B5")
-    text = tree_verdict(artifacts, "stale_text.txt")
-    if text and text.found:
-        hit("text-outside-diff", "S1")
-    if text and text.status != "complete":
-        hit("text-outside-diff-not-run", "S1")
-    # STEP6: Step 6's method checks, on a diff that adds a condition to non-test code.
-    if any(STEP6_CONDITION.search(strip_trailing_comment(l))
-           for path, f in files.items()
-           if not TEST_PATH.search(path) and path.endswith(STEP6_CODE)
-           for l in f["add"] if not is_comment_line(l)):
-        hit("review-method", "STEP6")
+    # Family K (rules.md § K): REVIEW.md's checklist, after the generic fallback on
+    # purpose -- these add to a rule set, never stand in for one. Every PR has squash text
+    # and can make text elsewhere false (K1 K2), and claims evidence and fixes a class (K5
+    # K8); the rest follow what the product code (not its tests) does.
+    hit("review-text", "K1 K2")
+    hit("review-evidence", "K5 K8")
+    code = [p for p in paths if p.endswith(K_CODE) and not TEST_PATH.search(p)]
+    if any(files[p]["del"] for p in code):
+        hit("changed-code", "K3")
+    if any(K_CONDITION.search(strip_trailing_comment(l))
+           for p in code for l in files[p]["add"] if not is_comment_line(l)):
+        hit("new-condition", "K4")
+    if any(p.startswith("atom/") for p in code):
+        hit("product-code", "K6")
+    if any(p.startswith(K_SHARED) for p in code):
+        hit("shared-code", "K7")
     return t
 
 
-# Step 1 artifacts `triage.py rules <diff> <title> <work-dir>` reads before deriving:
-# file -> its finding rows. B5 reached a review only through `aiter-dep` before, so its
-# own cases never derived it: ATOM#4082 (Rust), #3718 (a new test calling a signature
-# main had narrowed), #3353 -> #3921 and #3810 -> #4139 (main's tests building the
-# object with __new__).
-TREE_FINDINGS = {
-    "main_callers.txt": r"^(MAIN-CALLER|REMOVED-NAME|INIT-BYPASS):",
-    "stale_text.txt": r"^STALE-TEXT:",
-}
-DERIVE_ARTIFACTS = tuple(TREE_FINDINGS)
-# An artifact's first line: `STATUS: complete`, or `partial` / `not-run` with a reason.
-TREE_STATUS = re.compile(r"STATUS: (complete|partial|not-run)(?: -- .*)?")
-TreeVerdict = namedtuple("TreeVerdict", "status found")
-
-
-def tree_verdict(artifacts, name):
-    """TreeVerdict(status, has finding rows) of a Step 1 artifact, or None when not
-    given. The status is its first line's; an artifact without one did not finish."""
-    text = (artifacts or {}).get(name)
-    if text is None:
-        return None
-    m = TREE_STATUS.fullmatch(text.split("\n", 1)[0].strip())
-    found = re.search(TREE_FINDINGS[name], text, re.M) is not None
-    return TreeVerdict(m.group(1) if m else "not-run", found)
-
-
-# A condition a dispatch, refusal or guard adds: what STEP6's checks are about.
-STEP6_CODE = (".py", ".rs", ".c", ".cc", ".cpp", ".cu", ".h", ".hpp", ".hip")
-STEP6_CONDITION = re.compile(r"^\s*(?:if|elif|while|assert)\b|\bif\b.+\belse\b|\bgetattr\(|"
-                             r"^\s*raise\b|^\s*return\b.*\b(?:and|or|not)\b")
+# Family K's triggers. Code is what K3/K4/K6/K7 look at; a condition is what K4 asks a test
+# to pin; shared is where K7's one-mode state does not belong (REVIEW.md, "Shared engine").
+K_CODE = (".py", ".rs", ".c", ".cc", ".cpp", ".cu", ".h", ".hpp", ".hip")
+K_CONDITION = re.compile(r"^\s*(?:if|elif|while|assert)\b|\bif\b.+\belse\b|\bgetattr\(|"
+                         r"^\s*raise\b|^\s*return\b.*\b(?:and|or|not)\b")
+K_SHARED = ("atom/model_engine/", "atom/config.py", "atom/model_ops/", "atom/kv_transfer/",
+            "atom/spec_decode/", "atom/entrypoints/")
 
 # Rules deliberately absent from every derivation, with the reason. A rule not on this
 # list and not emitted by any family is unreachable: documented, and read by nobody, ever.
@@ -1667,7 +1636,8 @@ UNREACHABLE_BY_DESIGN = {rid: _P1_FAMILY_AXIS for rid in (
 )}
 
 ALL_RULES = ("A1 A2 A3 A4 A5 B1 B2 B5 B6 B7 C1 C2 D1 D4 D10 D11 E1 E2 E3 E4 F2 G1 G1b G2 H1 H2 "
-             "I1 J1 HK1 HK2 HK4 HK5 STEP4 STEP6 S1 T1 T3 T6 T8 N1 N2 N3 N4 N5 N6")
+             "I1 J1 HK1 HK2 HK4 HK5 STEP4 T1 T3 T6 T8 N1 N2 N3 N4 N5 N6 "
+             "K1 K2 K3 K4 K5 K6 K7 K8")
 
 GUARD_NOISE = frozenset("""not is None True False and or in if else self len int float
 str bool tuple list dict set all any isinstance type return raise sizeof static_assert
@@ -2017,9 +1987,9 @@ def expand_rules(rules_text, rules_md):
         if l.startswith("### "):
             heading = l
         head_at[i] = heading
-    # Housekeeping rules are documented as table rows, not `**HKn — **` blocks, and STEP4
-    # names Step 4 rather than a rule body. Treating either as a missing body reported 277
-    # of 600 PRs as drifted when nothing had drifted.
+    # Housekeeping rules are documented as table rows, not `**HKn — **` blocks, and STEPn
+    # pseudo-rules as sections (emitted below). Treating either as a missing body reported
+    # 277 of 600 PRs as drifted when nothing had drifted.
     table_rows, table_head = {}, []
     # Both assignments of this flag are equivalent mutants today and that is contingent,
     # not safe: the flag is closed by the first `###` before any table row appears, and
@@ -2044,7 +2014,7 @@ def expand_rules(rules_text, rules_md):
 
     out, emitted, last_head = [], [], None
     # Pseudo-rules (`### STEPn — ...`) are sections, not `**id — **` bodies, so the scan
-    # below never saw them: STEP4 was derived on every Tier-1 diff and its text -- "the
+    # below never sees them: STEP4 was derived on every Tier-1 diff while its text -- "the
     # reason must name what THIS PR changed" -- reached no reviewer. A section runs to the
     # next `---` or heading.
     for i, l in enumerate(lines):
@@ -3492,26 +3462,8 @@ def audit_card(card_text, verdicts_text, diagnostic_text, answers_text, diff_tex
                           "had already gone green")))
     problems.extend(_check_validation_line(card_text, work_dir))
     problems.extend(_check_coverage_line(card_text, work_dir))
-    # The Scope line (ATOM-only, linted, beside this file): _provenance.py.
-    from _provenance import check_scope_line
-    problems.extend(check_scope_line(card_text, work_dir))
     return findings, problems
 
-
-# Step 1's ATOM-only forensics, each run by a module beside this file.
-FORENSICS = ("maincallers", "staletext", "provenance", "scope")
-
-
-def forensic_module(mode):
-    """The module that runs `mode`, imported here by name (not by a string) so that
-    preflight's import scan (_required_modules.py) sees every one."""
-    if mode == "maincallers":
-        import _merged_tree as module
-    elif mode == "staletext":
-        import _stale_text as module
-    else:
-        import _provenance as module
-    return module
 
 
 if __name__ == "__main__":
@@ -3521,12 +3473,9 @@ if __name__ == "__main__":
                         "twins", "citest", "perfclaims",
                         "structabi", "commentonly", "card", "corefiles",
                         "kerneltest", "siblings", "guards", "refutations",
-                        "independent", "maincallers", "staletext", "provenance", "scope"):
-        print("usage: triage.py rules <diff> [title] [work-dir]\n"
-              "       triage.py maincallers <diff> <git-root> <main-tip> <head-sha> <pr-base-sha>\n"
-              "       triage.py staletext <diff> <git-root> <pr-base-sha> <head-sha>\n"
-              "       triage.py provenance <diff> <pr_meta.json> <git-root>\n"
-              "       triage.py scope <card.md> <work-dir> [git-root]\n"
+                        "independent", "scope"):
+        print("usage: triage.py rules <diff> [title]\n"
+              "       triage.py scope <card.md> <work-dir> <git-root>\n"
               "       triage.py evidence <diff> <head-file>...\n"
               "       triage.py symbols <diff> <merge-target-root>\n"
               "       triage.py flydslbounds <diff> <head-root>\n"
@@ -3551,12 +3500,11 @@ if __name__ == "__main__":
               "       triage.py card <card.md> <verdicts> <diagnostic> <answers> <diff> [late_findings]", file=sys.stderr)
         raise SystemExit(2)
 
-    if mode in FORENSICS:
-        # ATOM-only, in linted modules beside this file (pyproject.toml exempts only this
-        # vendored one). They import parse/TEST_PATH from here: register this run as
-        # `triage` so that is this module, not a second copy of it.
-        sys.modules.setdefault("triage", sys.modules[__name__])
-        raise SystemExit(forensic_module(mode).cli(mode, sys.argv[2:]))
+    if mode == "scope":
+        # ATOM-only and linted, in _scope.py beside this file: the card's Scope line.
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+        import _scope
+        raise SystemExit(_scope.main(["gate"] + sys.argv[2:5]))
     if mode == "independent":
         if len(sys.argv) > 3 and not pathlib.Path(sys.argv[3]).exists():
             print("CARD MISSING: %s. Write the card first; this gate checks it against "
@@ -3670,15 +3618,10 @@ if __name__ == "__main__":
             unreported = sum(1 for k, _, _ in problems if k == "UNREPORTED-FIRE")
             # RULE-CODE-IN-CARD is about how a finding is written, not whether it
             # traces -- counting it under "cannot be traced" misnames it.
-            from _provenance import SCOPE_KINDS as scope_kinds
             about_findings = len({t for k, t, _ in problems
-                                  if k not in ("UNREPORTED-FIRE", "RULE-CODE-IN-CARD")
-                                  and k not in scope_kinds})
+                                  if k not in ("UNREPORTED-FIRE", "RULE-CODE-IN-CARD")})
             codes = len({t for k, t, _ in problems if k == "RULE-CODE-IN-CARD"})
             parts = []
-            if any(k in scope_kinds for k, _, _ in problems):
-                parts.append("the card does not show it reviewed the PR's full diff at "
-                             "its head")
             if codes:
                 parts.append(f"{codes} finding(s) ship an internal rule id")
             if about_findings:
@@ -3910,18 +3853,9 @@ if __name__ == "__main__":
         raise SystemExit(0)
 
     title = sys.argv[3] if len(sys.argv) > 3 else ""
-    # Step 1's forensic artifacts, when fetch.sh ran them first: some families are decided
-    # by a tree, not by the diff's lines, and derive() reads their verdicts, not the trees.
-    artifacts = {}
-    if len(sys.argv) > 4:
-        for name in DERIVE_ARTIFACTS:
-            try:
-                artifacts[name] = (pathlib.Path(sys.argv[4]) / name).read_text(errors="replace")
-            except OSError as exc:   # a work dir without it: the check did not run
-                artifacts[name] = f"STATUS: not-run -- {name} unreadable: {exc}"
     try:
         files = parse(diff)
-        types = derive(files, title, diff, artifacts)
+        types = derive(files, title, diff)
     except Exception as exc:
         # Never take the review down, and never silently narrow it: a diff this cannot
         # parse falls back to the full rule set, which is the pre-derivation behaviour.

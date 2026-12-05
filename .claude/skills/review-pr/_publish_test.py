@@ -431,11 +431,7 @@ SCOPE = (
 
 
 def test_summary_carries_the_scope_line(report, monkeypatch):
-    """The Scope line reaches the posted review, above the findings.
-
-    It says which head and merge base the review read; the reader who checks it against
-    the PR's current head reads the posted review, not card.md.
-    """
+    """The Scope line the gate writes reaches the posted review, above the findings."""
     monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
     card = CARD.replace("Validation (advisory)", SCOPE + "\nValidation (advisory)")
     (report / "card.md").write_text(card, encoding="utf-8")

@@ -12,14 +12,9 @@ chk() { if eval "$2" >/dev/null 2>&1; then echo "  ✅ $1"; ok=$((ok+1)); else e
 echo "=== atom-review-bot runner preflight (user=$(whoami)) ==="
 
 echo "[skill scripts present]"
-# Derived, not listed: every file the workflows run, every path those scripts run in
-# this dir, and every module those import, followed to the end (_required_modules.py).
-# A hand-kept list here once missed six modules the gates import, so a box could pass
-# preflight and then fail each card gate with ImportError.
-# >>> preflight-skill-files (_forensics_test.py runs this block verbatim)
-if _rm="$(python3 "$S/_required_modules.py" "$S" 2>&1)"; then echo "  ✅ $_rm"; ok=$((ok+1))
-else printf '%s\n' "${_rm:-_required_modules.py printed nothing}" | sed 's/^/  ❌ /'; bad=$((bad+1)); fi
-# <<< preflight-skill-files
+for s in fetch.sh triage.py _scope.py render.sh run_one.sh _lib.py _gates.py _collect.py _publish.py _notify.py _apply_refutation.py; do
+  chk "$s present" "[ -f '$S/$s' ]" "missing $S/$s"
+done
 
 echo "[check_prompts]"
 # Drift is two of check_prompts' checks; naming them all "drift" sends the reader to
@@ -53,11 +48,6 @@ printf '%s\n' "$st" | grep '⚠' | sed 's/^[[:space:]]*/     /'
 echo "[runtime]"
 chk "python3 available" "command -v python3" "install python3"
 chk "git available" "command -v git" "install git"
-# >>> preflight-git-version (_forensics_degrade_test.sh extracts and runs this block verbatim)
-chk "git >= 2.38 (main_callers.txt builds the merged tree with merge-tree --write-tree)" \
-    "printf '2.38\n%s\n' \"\$(git --version | awk '{print \$3}')\" | sort -V -C" \
-    "upgrade git: below 2.38 every review's main_callers.txt is NOT RUN and B5 falls to the reviewer"
-# <<< preflight-git-version
 chk "curl available" "command -v curl" "install curl"
 chk "gh available" "command -v gh" "install GitHub CLI (gh) — fetch.sh Step 1 calls it"
 chk "gh knows baseRefOid (recent enough)" "gh pr view --help 2>&1 | grep -q baseRefOid" "gh too old: 'gh pr view --json ...,baseRefOid' fails and fetch.sh aborts at Step 1 (seen on gh 2.23.0). Install a current gh (>= 2.24)."

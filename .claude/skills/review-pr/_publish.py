@@ -487,8 +487,8 @@ def build_review(pr, card, diff_text, flagged, sha):
         parts.append(what)
     # Coverage sits above the findings: it says whether they are all of them. The gate
     # reads card.md; this builds the body that is posted, so both have to carry it. Scope
-    # names the head and merge base the review read and its diff stat: a reader of the
-    # posted review checks it against the PR's current head.
+    # names the head the review read and its diff stat, which a reader checks against the
+    # PR's current head.
     for pref in ("Review:", "Coverage:", "Scope:", "Validation"):
         l = _line_starting(card, pref)
         if l:

@@ -445,13 +445,6 @@ only by admitting it) — run it directly to see which guard broke if it's red:
 bash .claude/skills/review-pr/selftest.sh
 ```
 
-**git 2.38 or newer is required.** `fetch.sh` checks callers on the tree that ships --
-main's tip with the PR head merged in -- through `git merge-tree --write-tree`, which
-git 2.38 added. On an older git, `main_callers.txt` says `STATUS: not-run` (git < 2.38) on
-every review and B5 is handed to the reviewer by hand. There is no main-tip
-fallback: read without the merge, the PR's own rewritten callers looked broken on 3
-of 60 merged PRs. `preflight.sh` checks the version.
-
 ## 7. Reading what comes out, and what a red gate means
 
 ### Do not edit the skill while a run is using it
@@ -503,6 +496,10 @@ not to the standard the gate checks. The rejection names the specific thing miss
   instruction in `SKILL.md`, and one of the two needs fixing. Fix that, not the symptom.
 - **Never relax a gate to make it pass.** A gate exists to catch one specific way the
   model can cheat the review; loosening it to clear a red defeats the only thing it is for.
+- **`scope` red** is the one gate a re-run of the worker does not clear: the card's `Scope:`
+  line says why. `unverified` names a fact the box could not fetch (GitHub's file list, a
+  commit git does not have); `partial` names the file where GitHub, git and `pr.diff`
+  disagree, most likely a push while fetch.sh ran. Fetch again.
 
 ### Why `all gates green / 0 findings` proves less than it looks
 
