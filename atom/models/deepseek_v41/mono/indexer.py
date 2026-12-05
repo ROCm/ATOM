@@ -24,7 +24,7 @@ from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
 from atom.mono.runtime.lifecycle import owned_peer_buffer
 from atom.mono.runtime.mailboxes import StepMailboxes
 from atom.mono.runtime.step_begin import FENCE_BYTES
-from atom.mono.runtime.widths import WidthBuilds
+from atom.mono.runtime.widths import WidthBuilds, compile_shared
 
 logger = logging.getLogger("atom")
 
@@ -47,6 +47,7 @@ class MonoIndexer:
         if not fp4:
             raise MonoUnsupported("standalone V4.1 indexer requires FP4")
         self._replicated = replicated
+        self._group = group
         self.workspace = workspace
         self.model, self.fp4 = model, fp4
         self.layout = layout
@@ -118,9 +119,12 @@ class MonoIndexer:
         if not widths:
             return
         start = time.monotonic()
-        # with a group the ranks build alike and share the compiles out
-        # (``WidthBuilds._share``): each compiles its share, then loads the
-        # rest from FlyDSL's disk cache
+        # with a group the ranks build alike: each compiles its share of every
+        # width's kernels (``compile_shared``), then loads all of them from
+        # FlyDSL's disk cache
+        compile_shared(
+            (self.widths, self.local_widths, self.full_widths), widths, self._group
+        )
         ready = [w for w in widths if self._prepare(w)]
         self._frozen = True
         if not self._replicated:

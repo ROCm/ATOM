@@ -66,6 +66,13 @@ class MonoIndexerModel(nn.Module):
         super().__init__()
         self.model = wrapped
 
+        # the mono layers' widths run their own indexer: the outer hook never
+        # takes one (``uses_layer_mono``), so they need no standalone build
+        layer_width = getattr(wrapped, "layer_width", None)
+        precompile = [
+            w for w in graph_widths(config) if layer_width is None or not layer_width(w)
+        ]
+
         def create():
             from aiter.dist.parallel_state import get_tp_group
 
@@ -84,7 +91,7 @@ class MonoIndexerModel(nn.Module):
                 get_tp_group().cpu_group,
                 replicated=not dp,
                 workspace=workspace,
-                precompile=graph_widths(config),
+                precompile=precompile,
             )
 
         self._mono = LazyRunner(create, "V4.1 Mono indexer")

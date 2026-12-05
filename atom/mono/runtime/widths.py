@@ -152,3 +152,24 @@ class WidthBuilds:
 
     def __getitem__(self, width: int):
         return self._built[width]
+
+
+def compile_shared(builds, widths, group) -> None:
+    """Every ``(builds, width)`` kernel compiled into FlyDSL's disk cache once,
+    the ranks of ``group`` side by side, before any rank's ``prepare``: rank r
+    compiles every world-th of them, then all wait on the slowest. A width's
+    own kernels are too few to share out (``WidthBuilds._share``: one each);
+    across the widths each rank compiles about 1/world of them, and the
+    ``prepare`` after only loads. The order spreads the heaviest (the first
+    builds' widest) over the ranks. A kernel that fails here is left to its
+    width's ``prepare``, which builds it again and reports it."""
+    if group is None or dist.get_world_size(group) == 1:
+        return
+    rank, world = dist.get_rank(group), dist.get_world_size(group)
+    work = [(b, w) for b in builds if b is not None for w in sorted(widths, reverse=True)]
+    for b, w in work[rank::world]:
+        try:
+            compile_kernels(b._kernels(b._build(w)))
+        except Exception:  # noqa: BLE001 -- its prepare reports it
+            pass
+    group_agree(True, group)

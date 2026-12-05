@@ -177,6 +177,14 @@ class MonoDecodeModel(nn.Module):
     def uses_layer_mono(self, input_ids, inputs_embeds=None):
         return self.serves_step(input_ids.numel(), inputs_embeds is not None)
 
+    def layer_width(self, rows) -> bool:
+        """Whether a ``rows``-row decode step is the mono layers' (as
+        ``serves_step`` takes it, short of a width their build refuses)."""
+        max_rows = (
+            min(MAX_ROWS, MAX_MOE_ROWS // self._dp_ranks) if self._dp_ranks else MAX_ROWS
+        )
+        return 0 < rows <= max_rows and self.layer_rows_supported(rows)
+
     def layer_rows_supported(self, rows):
         # At TP2, large FP4 decode batches are faster with native layers.
         # The outer wrapper still runs their standalone Mono indexer.
