@@ -381,8 +381,9 @@ class MooncakeAgentMetadata(
     num_slots: int = 0
     # None from a producer that predates the field: read as an equal TP.
     tp_size: int | None = None
-    # Whether this side moves per-request state at all (`transfers_state`).
-    transfers_state: bool = False
+    # Whether this side moves per-request state at all (`transfers_state`);
+    # None from a producer that predates the field: not compared.
+    transfers_state: bool | None = None
 
 
 def producer_slot_bps(
@@ -1545,6 +1546,7 @@ class MooncakeConnector(KVConnectorBase):
 
         # --- region-based transfer state (populated in register_kv_caches) ---
         self._has_slot_regions: bool = False
+        self._transfers_state: bool = False
         # (base_addr, bytes_per_block) per region
         self._block_regions: list[tuple[int, int]] = []
         self._block_region_consumer_indices: list[int] | None = None
@@ -2789,7 +2791,10 @@ class MooncakeConnector(KVConnectorBase):
             meta = self._decoder.decode(sock.recv_multipart()[-1])
         finally:
             sock.close()
-        if meta.transfers_state != self._transfers_state:
+        if (
+            meta.transfers_state is not None
+            and meta.transfers_state != self._transfers_state
+        ):
             raise RuntimeError(
                 f"Mooncake producer at {addr} moves "
                 f"{'' if meta.transfers_state else 'no '}per-request state, this "

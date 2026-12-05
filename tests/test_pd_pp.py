@@ -1071,7 +1071,9 @@ def test_consumer_refuses_a_producer_moving_no_state(monkeypatch):
         _transfers_state=True,
         _decoder=mc.msgspec.msgpack.Decoder(mc.MooncakeAgentMetadata),
     )
-    producer = mc.MooncakeAgentMetadata(engine_id="p", rpc_port=1)
+    producer = mc.MooncakeAgentMetadata(
+        engine_id="p", rpc_port=1, transfers_state=False
+    )
     sock = MagicMock()
     sock.poll.return_value = 1
     sock.recv_multipart.return_value = [b"", mc.msgspec.msgpack.encode(producer)]
@@ -1084,6 +1086,25 @@ def test_consumer_refuses_a_producer_moving_no_state(monkeypatch):
     assert not conn._post_queued_write_requests()
     assert sent == []
     assert "moves no per-request state" in str(conn._write_request_error)
+
+    # A producer that predates the field says nothing either way: not compared.
+    _, legacy = _queue_only_consumer()
+    legacy.__dict__.update(
+        _has_slot_regions=True,
+        _slot_regions=[(0, 4096)],
+        _transfers_state=True,
+        _decoder=conn._decoder,
+        zmq_context=conn.zmq_context,
+        _send_on_socket=conn._send_on_socket,
+    )
+    sock.recv_multipart.return_value = [
+        b"",
+        mc.msgspec.msgpack.encode(mc.MooncakeAgentMetadata(engine_id="p", rpc_port=1)),
+    ]
+    assert mc.MooncakeAgentMetadata(engine_id="p", rpc_port=1).transfers_state is None
+    legacy._enqueue_write_requests([("tcp://p:1", [b"r1"])])
+    assert legacy._post_queued_write_requests()
+    assert sent == [[b"r1"]]
 
 
 def test_a_pair_agrees_on_moving_state_not_on_how_each_side_keeps_it():
