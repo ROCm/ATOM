@@ -1,4 +1,4 @@
-# DeepSeek R1: the drops vs 2026-11-28 are within run-to-run noise (455-CI 2026-12-05)
+# DeepSeek R1: the throughput drop vs 2026-11-28 comes from shorter outputs, not slower serving (455-CI 2026-12-05)
 
 ## Environment
 - Image: `rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261205` (digest `sha256:fe8e84f5c6919227a64b24c94e0bd0a685516e90546777fa1ad4f73543e4a36e`), ROCm 10.2
@@ -13,6 +13,22 @@
 ## Expected vs actual
 - The CI run reported c4 7.83 (−19.6%) and c64 85.83 (−6.3%) tok/s/GPU vs 2026-11-28 (9.74, 91.62).
 - Repeated on the same node, both images span overlapping ranges at c4 and c64, so neither drop is a confirmed regression. c64, three runs each: this image 85.83 / 89.55 / 86.38 (mean 87.3), the 11-28 image 91.62 / 98.74 / 88.80 (mean 93.1); the 11-28 image's own runs differ by 11%.
+
+## Why throughput moves so much
+R1's throughput follows the mean output length of the run; per-token latency does not change:
+
+| R1 c4 run | tok/s/GPU | mean OSL | TPOT p50, ms | TTFT mean, ms |
+|---|---:|---:|---:|---:|
+| 2026-12-05 CI | 7.83 | 143 | 94.2 | 515 |
+| 2026-12-05 rerun | 8.45 | 154 | 82.4 | 506 |
+| 2026-11-28 + aiter `e161aeea8` | 9.08 | 150 | 80.4 | 505 |
+| 2026-11-21 CI | 9.06 | 158 | 87.6 | 535 |
+| 2026-11-28 CI | 9.74 | 174 | 79.5 | 507 |
+| 2026-11-28 + aiter `e161aeea8`, rerun | 12.14 | 205 | 80.3 | 500 |
+| 2026-11-28 rerun | 11.85 | 206 | 84.6 | 474 |
+| 2026-12-05 rerun | 12.47 | 250 | 80.7 | 486 |
+
+c64 the same: mean OSL 194 / 203 / 214 / 223 / 232 gives 85.8 / 82.8 / 89.6 / 91.6 / 98.7 tok/s/GPU, with TPOT p50 158-166 ms. Each R1 sample has about 33K input tokens and 150-250 output tokens, so prefill dominates and output tok/s tracks how many tokens a run generates. The agentic trajectories depend on the model's earlier outputs, so the mean OSL differs from run to run. Only the 2026-12-05 CI run's c4 TPOT (94 ms) is high; two reruns of that image give 82 and 81 ms.
 
 ## What we checked
 All runs on e15-06 with the same server and bench commands. tok/s/GPU (E2E interactivity, tok/s/user; samples completed):
