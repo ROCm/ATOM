@@ -65,10 +65,7 @@ def _literals(tree):
     """(string or f-string node, [replacement-field expressions]) for each literal.
     An f-string's own parts are not literals of their own."""
     parts = {
-        id(v)
-        for n in ast.walk(tree)
-        if isinstance(n, ast.JoinedStr)
-        for v in n.values
+        id(v) for n in ast.walk(tree) if isinstance(n, ast.JoinedStr) for v in n.values
     }
     for n in ast.walk(tree):
         if id(n) in parts:
@@ -120,8 +117,8 @@ def py_text_spans(src):
 
 
 def kind_at(spans, line, col):
-    """"text" or "code" for the character at (line, col), the last row covering it
-    deciding."""
+    """The kind of the character at (line, col), "text" or "code"; the last row
+    covering it decides."""
     kind = "code"
     for c0, c1, is_text in spans.get(line, ()):
         if c0 <= col < c1:

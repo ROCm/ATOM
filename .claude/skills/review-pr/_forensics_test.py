@@ -76,7 +76,7 @@ class FakeReader:
     """A Reader with no tree: every Python line is code, nothing is bound."""
 
     root = head = mbase = None
-    unparsed = set()
+    unparsed = frozenset()
 
     def py_spans(self, path, rev=None):
         return {}
@@ -520,6 +520,8 @@ def test_preflight_requires_every_imported_module_and_names_a_missing_one(tmp_pa
     (bin_dir / "python3").symlink_to(sys.executable)
     env = {"PATH": f"{bin_dir}:/usr/bin:/bin"}
     cmd = ["bash", "-c", script]
-    out = subprocess.run(cmd, capture_output=True, text=True, env=env).stdout
+    out = subprocess.run(
+        cmd, capture_output=True, text=True, env=env, check=False
+    ).stdout
     assert "❌ missing _rust_calls.py (imported by _merged_tree.py)" in out
     assert out.rstrip().endswith("bad=1")

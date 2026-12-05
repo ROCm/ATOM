@@ -127,8 +127,7 @@ def _changed_side(fd, reader):
     removed one at the merge base under its old path (where its tokens are); anchor
     is the line a finding cites (`FileDiff.anchor`)."""
     added = [
-        (fd.path, ln.new, reader.head, ln.text, fd.anchor(ln))
-        for ln in fd.of_kind("+")
+        (fd.path, ln.new, reader.head, ln.text, fd.anchor(ln)) for ln in fd.of_kind("+")
     ]
     removed = [
         (fd.old_path, ln.old, reader.mbase, ln.text, fd.anchor(ln))
