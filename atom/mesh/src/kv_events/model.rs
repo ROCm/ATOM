@@ -28,6 +28,15 @@ pub enum KvEvent {
     Cleared,
 }
 
+/// Told the chains the ranks' devices start, as their batches are applied: a store whose
+/// key rule is checked against the engines' own block hashes.
+pub trait ChainWatch: Send + Sync {
+    /// `worker`'s device stored `blocks` from a prompt's first token on, each with its
+    /// tokens, in a batch its engine made at `ts`, in seconds of its clock. Called from
+    /// the rank's stream: it must not wait.
+    fn chain_started(&self, worker: &str, ts: f64, blocks: &[StoredBlock]);
+}
+
 /// Why an event was left out, as `/kv_events/sources` counts them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]

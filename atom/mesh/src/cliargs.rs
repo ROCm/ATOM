@@ -304,7 +304,8 @@ pub struct CliArgs {
     /// host>:<its metrics port>"]},"key_rule":{"vllm_block":{"key_prefix":"<model
     /// dir>@tp_rank:0@pcp0@dcp0@pp_rank:0@group:<the stored group's number>","hash":"sha256","seed":"<the
     /// engines' PYTHONHASHSEED, else leave out>","hash_block_tokens":<N>,"block_tokens":<N>}},"readers":["http://<prefill
-    /// host>:*"]}. /kv_storage/sources shows it and the workers that read it
+    /// host>:*"]}. /kv_storage/sources shows it, the workers that read it, and its rule
+    /// against the block hashes their engines publish (rule_check)
     #[arg(long = "kv-storage-source", value_parser = parse_storage_source, help_heading = "Routing Policy")]
     pub kv_storage_source: Vec<StorageSourceConfig>,
 
