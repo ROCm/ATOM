@@ -997,12 +997,12 @@ class MiniMaxM3Model(nn.Module):
             layer_num_offset=0,
         )
         sp_prefill.attach_sp(self, quant_config)
-        self._wire_output_taps()
 
         if get_pp_group().is_last_rank:
             self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = PPMissingLayer()
+        self._wire_output_taps()
 
         # aiter's chain row predicate, bound by `post_load` when a layer enabled the
         # QKV chain; None: no step asks the chain anything (`runs_eager`)
@@ -1033,14 +1033,6 @@ class MiniMaxM3Model(nn.Module):
 
             self._qkv_chain_rows = qkv_chain.chain_supported
 
-    def _wire_output_taps(self) -> None:
-        """Pair each layer with the next one of this stage, whose input norm
-        feeds its output taps (`MiniMaxM3DecoderLayer.install_output_tap`)."""
-        layers = list(self.layers[self.start_layer : self.end_layer])
-        for i in range(len(layers) - 1):
-            layers[i].next_layer = (layers[i + 1],)
-            layers[i + 1].prev_layer = (layers[i],)
-
     def release_weight_memory(self) -> None:
         """Weight-discarding sleep: every layer drops its chain (see
         `MiniMaxM3SparseAttention.release_weight_memory`), so no capture runs the
@@ -1059,6 +1051,14 @@ class MiniMaxM3Model(nn.Module):
         if chain_rows is None or not get_forward_context().in_hipgraph:
             return False
         return qkv_chain_step() and chain_rows(positions.shape[-1])
+
+    def _wire_output_taps(self) -> None:
+        """Pair each layer with the next one of this stage, whose input norm
+        feeds its output taps (`MiniMaxM3DecoderLayer.install_output_tap`)."""
+        layers = list(self.layers[self.start_layer : self.end_layer])
+        for i in range(len(layers) - 1):
+            layers[i].next_layer = (layers[i + 1],)
+            layers[i + 1].prev_layer = (layers[i],)
 
     # `sp_prefill.forward` mirrors this loop (aux taps, final norm) on SP
     # steps: change both.
