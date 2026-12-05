@@ -77,10 +77,10 @@ def mfma16s(a8, b8, acc4, sa, sb):
     """v_mfma_scale_f32_16x16x128_f8f6f4, e4m3 x e4m3, A's E8M0 ``sa`` and B's
     ``sb`` (low bytes): lane (i, g) holds A[i][16 g ..] and A[i][64 + 16 g ..]
     of the step and scales block g (K 32 g ..) of row i; D[4 g + r][i]."""
-    # FlyDSL's wrapper spells the matrix-format enum attribute for the bundled
-    # MLIR (``#rocdl.matrix_format<..>`` from 0.5.5, ``#rocdl<matrix_format ..>``
-    # before); operands: A, B, C, A format, B format (0 = fp8_e4m3), A opsel,
-    # A scale, B opsel, B scale.
+    # FlyDSL's wrapper builds the matrix-format attribute in the spelling its
+    # bundled MLIR expects (``#rocdl.matrix_format<..>`` from 0.5.5,
+    # ``#rocdl<matrix_format ..>`` before). Operands: A, B, C, A format,
+    # B format (0 = fp8_e4m3), A opsel, A scale, B opsel, B scale.
     return Vec(
         _rocdl.mfma_scale_f32_16x16x128_f8f6f4(
             Vec.make_type(4, fx.Float32),
