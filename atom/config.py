@@ -2377,6 +2377,13 @@ class Config:
     # such a hit is not taken. Set by the model, not a flag: DeepSeek-V4's
     # window receptive field under ATOM_DSV4_STATE_REPLAY (`deepseek_v4_replay`).
     state_replay_tokens: int = 0
+    # Trailing positions the per-request state holds, when that is all it
+    # holds: a forward starting at least this far before a prompt's end writes
+    # the whole state, so a resume there needs no checkpoint behind it
+    # (`BlockManager._joint_kv_boundary`). 0 = the state is the request's
+    # history and must be restored. Set by the model, not a flag: the ring of a
+    # DSpark draft window kept as per-request state (`draft_window.py`).
+    state_rebuild_tokens: int = 0
     # DeepSeek-V4.1 encoder SWA bounded replay: a prefix hit keeps no state
     # checkpoint and rebuilds it by recomputing the window rows below the hit
     # (`--encoder-swa-bounded-replay`). On by default;
@@ -3572,6 +3579,11 @@ class Config:
             )
 
             self.state_replay_tokens = state_replay_tokens(self)
+
+        from atom.spec_decode.draft_window import draft_window
+
+        ring = draft_window(self)
+        self.state_rebuild_tokens = 0 if ring is None else ring.ring_tokens
 
         self._validate_mixed_prefill_decode()
 

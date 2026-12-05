@@ -236,6 +236,11 @@ class OffloadJointRecord:
     boundary_tokens: int = 0
     # Content hash of that boundary's last block, for the state leg.
     boundary_hash: int = -1
+    # The state leg is the forward itself: the boundary is at least
+    # `Config.state_rebuild_tokens` before the prompt's end, so the request
+    # resumes there on a fresh state slot and its prefill writes the whole
+    # state. No checkpoint is restored or loaded for it.
+    state_rebuilt: bool = False
     # How far the KV leg transfers, in tokens: the LMCache chunk that *covers*
     # the boundary above, which is at or past it. The request still only claims
     # the boundary -- see `_claim_after_load`.
@@ -266,6 +271,7 @@ class OffloadJointRecord:
         """
         self.boundary_tokens = 0
         self.boundary_hash = -1
+        self.state_rebuilt = False
         self.kv_tokens = 0
         self.claim_tokens = 0
         self.hbm_hit_tokens = 0

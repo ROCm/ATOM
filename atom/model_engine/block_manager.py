@@ -123,6 +123,8 @@ class JointBoundaryDecision:
     the other fields are unset. `state_from_hbm` tells the commit which tier the
     STATE leg came from (HBM image vs. an image-sized H2D), decided here because
     it is a read of the same cache state the boundary was computed against.
+    `state_rebuilt` means there is no image at all: the forward from the
+    boundary writes the whole state (`Config.state_rebuild_tokens`).
     """
 
     boundary_tokens: int = 0
@@ -130,6 +132,7 @@ class JointBoundaryDecision:
     kv_tokens: int = 0
     claim_tokens: int = 0
     state_from_hbm: bool = False
+    state_rebuilt: bool = False
     skip_reason: str | None = None
 
 
@@ -259,6 +262,7 @@ class BlockManager:
         self.reserved_decode_blocks = 0
         self.min_final_prefill_rows = getattr(config, "min_final_prefill_rows", 0)
         self.state_replay_tokens = getattr(config, "state_replay_tokens", 0)
+        self.state_rebuild_tokens = getattr(config, "state_rebuild_tokens", 0)
         self.enable_prefix_caching = config.enable_prefix_caching
         # Each seq's prompt-block hash chain, as `(cache_seed, chain)`
         # (`_prompt_hashes`). Content hashes only: pool hits and resource fit
@@ -514,6 +518,10 @@ class BlockManager:
         # (`kimi_k3.state_tier`, `_JointPark`, `_state_tier`). The exported funnel
         # key and the log label keep the short `state_tier` string.
         self.state_tier_boundaries = 0
+        # Joint boundaries with no image behind them: the forward rebuilds the
+        # state (`JointBoundaryDecision.state_rebuilt`). Counted in
+        # `joint_boundaries`, in neither of the two above.
+        self.state_rebuilt_boundaries = 0
         # Admissions whose gated boundary neither tier could produce by the time
         # `allocate` ran. Non-zero is expected under pressure (the CPU index is
         # optimistic, and an HBM checkpoint can be unindexed inside the same
@@ -1132,6 +1140,12 @@ class BlockManager:
         # `_resumable_from` accepts, so a decrement-and-rescan walk would spend
         # a fixpoint pass per rung to reach the same answer.
         candidate = self._gated_hit(seq, cap, chain)
+        # A state that holds only trailing positions needs no rung, when the
+        # forward from the boundary writes all of them.
+        rebuilt = self._rebuild_boundary(seq, cap, len(block_hashes))
+        state_rebuilt = rebuilt > candidate
+        if state_rebuilt:
+            candidate = rebuilt
         if candidate <= hbm_boundary:
             return self._no_joint("no_rung_above_hbm")
         tokens = candidate * hbs
@@ -1183,8 +1197,29 @@ class BlockManager:
             boundary_hash=h,
             kv_tokens=kv_tokens,
             claim_tokens=claim_tokens,
-            state_from_hbm=self.paged_state_checkpoints.contains(h),
+            state_from_hbm=(
+                not state_rebuilt and self.paged_state_checkpoints.contains(h)
+            ),
+            state_rebuilt=state_rebuilt,
         )
+
+    def _rebuild_boundary(self, seq: Sequence, cap: int, resident: int) -> int:
+        """The furthest boundary, in hash blocks and at most `cap`, that a
+        prefill can resume at on a fresh state slot, or 0 when there is none.
+
+        On the joint chunk grid, `state_rebuild_tokens` or more before the
+        sequence's end, so the forward writes every position the state holds;
+        and past the `resident` blocks the HBM hit still holds, so every block
+        that forward writes is this request's own rather than a shared one.
+        """
+        if not self.state_rebuild_tokens:
+            return 0
+        hbs, chunk = self.hash_block_size, self._joint_chunk_tokens
+        tokens = min(cap * hbs, len(seq) - self.state_rebuild_tokens)
+        tokens -= tokens % chunk
+        if tokens <= resident * hbs or tokens % hbs:
+            return 0
+        return tokens // hbs
 
     @staticmethod
     def _no_joint(reason: str) -> JointBoundaryDecision:
@@ -1215,10 +1250,13 @@ class BlockManager:
             return
         seq.offload_joint.boundary_tokens = decision.boundary_tokens
         seq.offload_joint.boundary_hash = decision.boundary_hash
+        seq.offload_joint.state_rebuilt = decision.state_rebuilt
         seq.offload_joint.kv_tokens = decision.kv_tokens
         seq.offload_joint.claim_tokens = decision.claim_tokens
         self.joint_boundaries += 1
-        if decision.state_from_hbm:
+        if decision.state_rebuilt:
+            self.state_rebuilt_boundaries += 1
+        elif decision.state_from_hbm:
             self.state_hbm_boundaries += 1
         else:
             self.state_tier_boundaries += 1
@@ -1771,13 +1809,14 @@ class BlockManager:
 
         The joint boundary when there is one (above the HBM hit by
         construction), else the HBM hit's last block. A replay rebuilds the
-        state instead of restoring it, so it resumes from none, and a P/D
-        receive takes it from its producer.
+        state instead of restoring it, so it resumes from none, as does a
+        boundary whose forward writes the whole state; and a P/D receive takes
+        it from its producer.
         """
         if self.receives_state_whole(seq):
             return -1
         if joint_hash != -1:
-            return joint_hash
+            return -1 if seq.offload_joint.state_rebuilt else joint_hash
         return -1 if self.tier_resume_replays(seq) else hit_hash
 
     def lower_hit_to_chunk(
@@ -2052,6 +2091,7 @@ class BlockManager:
                 if int(seq.offload_joint.boundary_tokens or 0) > claimed_tokens:
                     seq.offload_joint.boundary_tokens = 0
                     seq.offload_joint.boundary_hash = -1
+                    seq.offload_joint.state_rebuilt = False
                     seq.offload_joint.kv_tokens = 0
                 seq.offload_joint.claim_tokens = min(
                     int(seq.offload_joint.claim_tokens or 0),
@@ -2164,6 +2204,7 @@ class BlockManager:
             # partial reset, not a full `reset_joint`.
             seq.offload_joint.boundary_tokens = 0
             seq.offload_joint.boundary_hash = -1
+            seq.offload_joint.state_rebuilt = False
             seq.offload_joint.hbm_hit_tokens = 0
         return True
 
@@ -2202,13 +2243,15 @@ class BlockManager:
     def _state_leg_secured(self, seq: Sequence) -> bool:
         """Whether something will really put state behind this seq's boundary.
 
-        Exactly three ways that can be true, and they are the three exits
+        Three of the ways that can be true are the three exits
         `_attach_state_slots` takes when it returns True with a boundary
         claimed: a PAGE restore was queued, a fork source was adopted or read,
         or a CPU load was requested. A cold start is not one of them -- it
         returns True as well, which is correct with no boundary and wrong with
-        one.
+        one -- except under a boundary whose own forward writes the state.
         """
+        if seq.offload_joint.state_rebuilt:
+            return True  # the prefill from the boundary writes all of it
         if seq.offload_joint.load_hash != -1:
             return True  # a CPU load is in flight for it
         if getattr(seq, "state_fork_src", -1) != -1:
@@ -3451,6 +3494,7 @@ class BlockManager:
             "joint_boundaries": self.joint_boundaries,
             "state_hbm": self.state_hbm_boundaries,
             "state_tier": self.state_tier_boundaries,
+            "state_rebuilt": self.state_rebuilt_boundaries,
             "state_gate_lost_boundary": self.state_gate_lost_boundary,
             "orphan_load_slots_reclaimed": self._orphan_load_slots_reclaimed,
         } | self.state_checkpoint_fates()

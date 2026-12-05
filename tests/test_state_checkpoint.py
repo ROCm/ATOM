@@ -3738,6 +3738,126 @@ class TestPromptEndAnchorTemplateMargin:
         assert (anchor, bm.state_tier_boundaries) == (self.CHUNK, 1), bm.joint_skips
         assert nxt.offload_joint.boundary_tokens == anchor
 
+    # ── A state that holds only trailing positions (`state_rebuild_tokens`) ──
+
+    RING = 2 * BLOCK
+
+    def _evicted_turn(self, bm, t1, *tier_images):
+        """Run `t1`, take its KV out of HBM past block 1 and its anchor out of
+        HBM. The tier holds `tier_images` (block counts) and the Store holds
+        `t1`'s whole chunks of KV. Returns the tier index and t1's chain."""
+        seq = Sequence(t1, self.BLOCK, has_per_req_cache=True)
+        bm.allocate(seq, bm.can_allocate(seq))
+        anchor = seq.checkpoint_end_pos
+        bm.hash_blocks(seq, anchor)
+        seq.num_cached_tokens = anchor
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+        chain = bm._chain_to(seq, [], len(t1) // self.BLOCK)
+        victim = seq.block_table[1]
+        bm.deallocate(seq)
+        TestPagedCopyCheckpoint._break_the_kv_chain_at(bm, victim)
+        bm.paged_state_checkpoints.unindex(chain[anchor // self.BLOCK - 1])
+        index = TestPagedAllocateAimsTheStateLegAtTheJointBoundary._TierIndex(
+            *(chain[b - 1] for b in tier_images)
+        )
+        bm.state_offload = index
+        bm.paged_state_checkpoints.attach_offload(index)
+        return index, chain
+
+    def _rebuild_bm(self, ring):
+        bm = self._grid_bm()
+        self._monkeypatch.setattr(bm, "state_rebuild_tokens", ring)
+        return bm
+
+    def _next_turn(self, t1, fresh, store_tokens=None):
+        nxt = Sequence(t1 + self._fresh(fresh), self.BLOCK, has_per_req_cache=True)
+        if store_tokens is None:
+            store_tokens = (len(t1) // self.CHUNK) * self.CHUNK
+        nxt.offload_joint.kv_prefix_tokens = store_tokens
+        return nxt
+
+    def test_with_no_image_the_store_kv_resumes_on_a_rebuilt_state(self):
+        """No checkpoint of t1 survives anywhere, yet the Store holds its KV:
+        the next turn loads it and resumes at its end on a fresh state slot,
+        since its prefill writes the last `RING` positions the state holds."""
+        bm = self._rebuild_bm(self.RING)
+        t1 = self._prompt([], 7 * self.BLOCK + 5)
+        index, _ = self._evicted_turn(bm, t1)
+        nxt = self._next_turn(t1, 80)
+        hit = bm.can_allocate(nxt)
+        joint = nxt.offload_joint
+        assert (joint.boundary_tokens, joint.kv_tokens) == (self.CHUNK, self.CHUNK)
+        assert joint.state_rebuilt, bm.joint_skips
+        assert (bm.state_rebuilt_boundaries, bm.state_tier_boundaries) == (1, 0)
+        lost = bm.state_gate_lost_boundary
+        assert bm.allocate(nxt, hit)
+        assert index.requested == [], "a rebuilt state loads no image"
+        assert nxt.offload_joint.boundary_tokens == self.CHUNK, "the boundary stands"
+        assert bm.state_gate_lost_boundary == lost
+
+    def test_without_rebuild_the_store_kv_is_not_used(self):
+        """What the rebuild recovers: with the state as history, no image
+        means no boundary above the HBM hit."""
+        bm = self._rebuild_bm(0)
+        t1 = self._prompt([], 7 * self.BLOCK + 5)
+        self._evicted_turn(bm, t1)
+        nxt = self._next_turn(t1, 80)
+        bm.can_allocate(nxt)
+        assert nxt.offload_joint.boundary_tokens == 0
+        assert bm.joint_skips.get("no_rung_above_hbm") == 1, bm.joint_skips
+
+    def test_a_short_suffix_resumes_early_enough_to_rewrite_the_state(self):
+        """The forward from the boundary must cover every position the state
+        holds: a turn adding fewer than that past the Store's reach resumes on
+        the chunk that leaves room for them."""
+        bm = self._rebuild_bm(self.RING)
+        t1 = self._prompt([], 8 * self.BLOCK + 5)
+        self._evicted_turn(bm, t1)
+        nxt = self._next_turn(t1, 3)
+        assert len(nxt) - 2 * self.CHUNK < self.RING, "precondition"
+        bm.can_allocate(nxt)
+        joint = nxt.offload_joint
+        assert (joint.boundary_tokens, joint.state_rebuilt) == (self.CHUNK, True)
+        assert len(nxt) - joint.boundary_tokens >= self.RING
+
+    def test_a_state_wider_than_the_store_reach_gets_no_boundary(self):
+        """No chunk past the HBM hit leaves room for the whole state."""
+        bm = self._rebuild_bm(7 * self.BLOCK)
+        t1 = self._prompt([], 8 * self.BLOCK + 5)
+        self._evicted_turn(bm, t1)
+        nxt = self._next_turn(t1, 3)
+        bm.can_allocate(nxt)
+        assert nxt.offload_joint.boundary_tokens == 0
+        assert bm.joint_skips.get("no_rung_above_hbm") == 1, bm.joint_skips
+
+    def test_an_image_at_the_same_boundary_is_still_restored(self):
+        """No change where an image is as good: the rebuild only takes a
+        boundary past the furthest rung."""
+        bm = self._rebuild_bm(self.RING)
+        t1 = self._prompt([], 7 * self.BLOCK + 5)
+        index, chain = self._evicted_turn(bm, t1, self.CHUNK // self.BLOCK)
+        nxt = self._next_turn(t1, 80)
+        hit = bm.can_allocate(nxt)
+        assert nxt.offload_joint.boundary_tokens == self.CHUNK
+        assert not nxt.offload_joint.state_rebuilt
+        assert (bm.state_rebuilt_boundaries, bm.state_tier_boundaries) == (0, 1)
+        assert bm.allocate(nxt, hit)
+        assert index.requested == [(nxt.id, chain[self.CHUNK // self.BLOCK - 1])]
+
+    def test_store_kv_past_the_furthest_image_is_rebuilt_to(self):
+        """The Store reaches a chunk past the only image: the boundary is the
+        Store's reach, not the image, and no image is loaded."""
+        bm = self._rebuild_bm(self.RING)
+        t1 = self._prompt([], 9 * self.BLOCK + 5)
+        index, _ = self._evicted_turn(bm, t1, self.CHUNK // self.BLOCK)
+        nxt = self._next_turn(t1, 80, store_tokens=2 * self.CHUNK)
+        hit = bm.can_allocate(nxt)
+        joint = nxt.offload_joint
+        assert (joint.boundary_tokens, joint.state_rebuilt) == (2 * self.CHUNK, True)
+        assert bm.allocate(nxt, hit)
+        assert index.requested == []
+
     def test_a_fork_just_above_a_grid_rung_loses_its_demand(self):
         """What the drop gives up. Prompts share a 6-block prefix and fork
         after it; the first one's anchor floors to 4 blocks, inside the shared
