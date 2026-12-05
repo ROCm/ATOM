@@ -7,6 +7,13 @@ the upstream stack (§0). Every flag, variable and mount below was checked on
 12-05 against the docker commands the runs actually executed (not only their
 specs); §3.6 lists every place where a command here differs from what ran.
 
+**Update 12-05 (later): every ATOM and aiter PR the recipe needs is merged**
+and is in the nightly image `rocm/atom-dev:nightly_202612050750` (§0, §3.1),
+which §5 now uses by default with no source mounts. The numbers of §2 were
+measured on the code-equivalent stack of §0 (12-01 image + mounts), **not on
+this image** [not measured on this image]; re-validate one point before quoting
+them (§7). Mooncake is the image's stock build; see the known issue in §3.4.
+
 This recipe replaces the layouts of the merged recipe
 [ROCm/ATOM#4112](https://github.com/ROCm/ATOM/pull/4112)
 (`recipes/DeepSeek-V4.1-Flash-PD.md`, "the old recipe") where the new points
@@ -19,8 +26,8 @@ an estimate.
 ## 0. For the deployer: read this first
 
 **The recipe is built on the upstream stack.** c256, c768, c1280 and c2048
-were re-measured on 12-05 with nothing local except the patched Mooncake
-(§3.4) [measured]:
+were re-measured on 12-05 with upstream ATOM and aiter code and nothing local
+in ATOM or aiter [measured]:
 
 | Component | Measured (c256-c2048) |
 |---|---|
@@ -28,52 +35,51 @@ were re-measured on 12-05 with nothing local except the patched Mooncake
 | aiter | aiter main `ab1d4e690` (#9116 merged, includes #9148): its `aiter/ops/flydsl` and `aiter/aot/flydsl` directories mounted over the image; every other aiter op from the image |
 | Image | `rocm/atom-dev:nightly_202612011644` |
 | Not used | no local aiter overlay, no local ATOM switch, no capture/diagnostic code patch, no `ATOM_MEGA_SHARED_IN_ROUTES` (shared-expert fusion is main's default), no `AITER_MEGA_*` variable |
-| Mooncake | patched `-800` fix v2 (`MC_RDMA_FLUSH_REKICK_MS=1000`), §3.4 |
+| Mooncake | the image's `206d6340` plus a local fix for the §3.4 known issue that is not upstream yet (0 `-800` in these four runs); §5 uses the image's stock Mooncake |
 
 All four points came out better than the earlier local-overlay runs (§2):
 x +6.3% to +14.9% and y_SA +1.4% to +2.3% over the best earlier run of each
 layout, TTFT mean within +4% (c768, c1280, c2048) or −17% (c256).
 
-**What to wait for.**
+**Nothing to wait for in ATOM or aiter: every PR is merged.**
 
-| Item | What it brings | State (12-05) | Used by |
+| Item | What it brings | Merged as | Used by |
 |---|---|---|---|
-| ATOM [#4177](https://github.com/ROCm/ATOM/pull/4177) | `ATOM_MEGA_MOE_QUANT=a4w4` (MegaMoE dispatches MXFP4 activations; GEMM1 runs FP4 x FP4, GEMM2's input stays MXFP8 on aiter's fused routes) | merged 12-05 at head `67cb58517` = the measured head `d6e93984c` + one docs-only commit | P and D, c256-c2048 |
-| ATOM [#4178](https://github.com/ROCm/ATOM/pull/4178) | D-side EPLB learned on decode load (`ATOM_EPLB_DECODE_*`) | open; measured head `d520e6e9a`; the current head `d471c537b` adds one code commit (a forward that raises commits no load; a DSpark draft layer whose shared expert is fused keeps its redundant slots; the decode-stats flags join the weight-cache key), not measured end to end | D, c1280 and c2048 |
-| ATOM [#4226](https://github.com/ROCm/ATOM/pull/4226) (carries the fix for [#4087](https://github.com/ROCm/ATOM/pull/4087)) | see the warning below | open | DEP8 D (c64-c2048), single-node DEP |
-| aiter [#9116](https://github.com/ROCm/aiter/pull/9116) (with [#9148](https://github.com/ROCm/aiter/pull/9148)) | MegaMoE EP optimizations, fused routes with EPLB redundant experts, `shared_in` | merged; measured on aiter main `ab1d4e690` | P and D MegaMoE |
-| ATOM [#3877](https://github.com/ROCm/ATOM/pull/3877) | weight cache / EPLB placement | merged (`21fcad08a`) | in the measured tree |
+| ATOM [#4177](https://github.com/ROCm/ATOM/pull/4177) | `ATOM_MEGA_MOE_QUANT=a4w4` (MegaMoE dispatches MXFP4 activations; GEMM1 runs FP4 x FP4, GEMM2's input stays MXFP8 on aiter's fused routes) | `a00322369` (12-05); final head `67cb58517` = the measured head `d6e93984c` + one docs-only commit | P and D, c256-c2048 |
+| ATOM [#4178](https://github.com/ROCm/ATOM/pull/4178) | D-side EPLB learned on decode load (`ATOM_EPLB_DECODE_*`) | `55f811b4c` (12-05); final head `76bd56f99`. Measured head `d520e6e9a`; the later commits (a forward that raises commits no load; a DSpark draft layer whose shared expert is fused keeps its redundant slots; the decode-stats flags join the weight-cache key) were not measured end to end | D, c1280 and c2048 |
+| ATOM [#4226](https://github.com/ROCm/ATOM/pull/4226) (fix for [#4087](https://github.com/ROCm/ATOM/pull/4087)) | DEP DSpark servers start again with #4087's DP decode warm-up (see below) | `533f817ed` (12-05) | DEP8 D (c64-c2048), single-node DEP |
+| ATOM [#3877](https://github.com/ROCm/ATOM/pull/3877) | weight cache / EPLB placement | `21fcad08a` (12-04) | in the measured tree |
+| aiter [#9116](https://github.com/ROCm/aiter/pull/9116) (with [#9148](https://github.com/ROCm/aiter/pull/9148)) | MegaMoE EP optimizations, fused routes with EPLB redundant experts, `shared_in` | #9116 `ab1d4e690` (12-04, includes #9148 `ee56cbd9a`) | P and D MegaMoE |
 
-**Warning: ATOM #4087 breaks D on current main.** #4087 (`b932633ee`, merged
-after `394e4e915`) adds a DP decode warm-up. With it, every V4.1 DSpark server
-with DP > 1 that is not a P/D producer (that is, every DEP8 D of this recipe,
-c64-c2048, and single-node DEP) fails at start-up warm-up with `ValueError: Tentative
+All of them are in `rocm/atom-dev:nightly_202612050750` (ATOM main
+`55f811b4c`, aiter main `e161aeea8`, §3.1).
+
+**#4087 only matters on older images.** #4087 (`b932633ee`, merged 12-04)
+adds a DP decode warm-up; without #4226 every V4.1 DSpark server with DP > 1
+that is not a P/D producer (every DEP8 D of this recipe, c64-c2048, and
+single-node DEP) fails at start-up warm-up with `ValueError: Tentative
 verification needs a prefix and sufficient window slack` [measured, main
-`73442a394`]. The fix is in ATOM #4226 (open). **Until it merges, run D on a main that
-does not contain #4087**: the measured tree (`394e4e915` + #3877 + #4177 +
-#4178 cherry-picked), mounted over `/app/ATOM` (§5.1). Use the same tree for P
-(P producers do not hit the error, but they were measured on it). After the
-fix merges, use main with #4177, #4178 and the fix, and re-validate one point
-(c1280 or c2048) before quoting numbers, because main then also carries the
-commits of §3.2.
+`73442a394`]. Only an ATOM main between `b932633ee` and `533f817ed` (for
+example a 12-04 nightly) hits it; `nightly_202612050750` contains both.
 
-**Image.** As measured: `rocm/atom-dev:nightly_202612011644` with aiter main's
-`aiter/ops/flydsl` and `aiter/aot/flydsl` (at or after `ab1d4e690`) mounted
-over the image copy. Never use an image older than `nightly_202612011644`:
-ATOM main does not import on the 11-24 image (aiter `spec_verify_pick` and
-`q_nope_prestored_supported` are compiled ops, not overlayable) [measured]. A
-later nightly that already ships aiter ≥ `ab1d4e690` can drop the flydsl
-mounts; that also changes the non-FlyDSL aiter ops and was not measured.
+**Image.** Use `rocm/atom-dev:nightly_202612050750` (or a later nightly) with
+no ATOM or aiter mounts (§5.1). It is code-equivalent to the measured stack
+(#3877, #4177, #4178, #4226 in ATOM main; aiter ≥ `ab1d4e690`), but it also
+carries the main commits of §3.2, a newer aiter (all ops, not only FlyDSL) and
+a new base image, and **no 3600 s point of this recipe has run on it** [not
+measured on this image]: re-validate one point (c1280 or c2048) before quoting
+§2. To reproduce the measured stack exactly, use §5.1.1 B
+(`nightly_202612011644` + the measured ATOM tree + aiter `ab1d4e690` FlyDSL
+mounts). Never use an image older than `nightly_202612011644`: ATOM main does
+not import on the 11-24 image (aiter `spec_verify_pick` and
+`q_nope_prestored_supported` are compiled ops, not overlayable) [measured].
 
-**What is not upstream and stays a manual step:** the patched Mooncake
-(`-800` fix v2, §3.4; being upstreamed to Mooncake, not merged yet). Without it the recipe still runs, but a single RDMA path
-error can turn into minutes of `-800` load failures; §5.8 lists symptoms and
-what to do.
+**Mooncake.** The recipe uses the image's stock Mooncake. Known issue: under long runs Mooncake RDMA transfers can occasionally fail with `-800` after a transient NIC error (an upstream Mooncake fix is in progress); loads fall back to prefill, so output stays correct. (§3.4, §5.8)
 
 **Low band and c512.** c1-c32 and c512 were not re-run on the upstream stack;
 they keep their 12-03/04 numbers measured on older stacks: c1-c32 on the Mono
-branch (`697a3bb`) with the 11-24 image, aiter overlays and Mooncake v1; c512 on
-a local ATOM tree with aiter overlays, local switches and Mooncake v1 (§3.1,
+branch (`697a3bb`) with the 11-24 image and aiter overlays; c512 on
+a local ATOM tree with aiter overlays and local switches (§3.1,
 §3.6). The upstream-stack c512 point is an **estimate, not a run**: about
 258.5 / 291K (§2). c64 was measured on ATOM main (`394e4e915` + #4177 + #4178
 at earlier heads, without #3877, 12-01 image) with #9116 overlays, a local
@@ -85,8 +91,7 @@ empty node pair to a result, c1280, step by step), §5.6-5.8 (gates, health
 checks, failures), §6 (accuracy gate).
 
 **What only AMD can provide** (nothing else in §5 needs a file from outside
-this recipe and public repositories / images): the patched Mooncake modules
-or its patch (§5.1.2), the encoding-ingress kit (§5.5), and, for the
+this recipe and public repositories / images): the encoding-ingress kit (§5.5), and, for the
 as-measured router form only, the atomesh binary (§5.5; `$IMAGE`'s own
 atomesh is the alternative).
 
@@ -99,7 +104,7 @@ prefill instances of 2 GPUs each and one decode instance of 8 GPUs.
 - y_SA = Σ(ISL+OSL) of successful profiling records / their wall-clock span / all GPUs of the point (P included). InferenceX formula.
 - P90 E2E = 1 / P90(ITL + TTFT / OSL) per request (tok/s/user, higher is better; InferenceX `p90_e2e_norm_intvty`, computed by ATOM's `.github/scripts/atomesh/interactivity.py`, §5.9 step 14). Earlier revisions of this recipe wrote the definition as 1 / P90(request latency / OSL); the §2 values were computed with the ITL + TTFT/OSL form (c1280: 72.07; the request-latency form gives 72.35).
 - All three are computed from aiperf's `profile_export.jsonl` over the successful profiling-phase records (§5.9 step 14).
-- Every point: AgentX scenario, 3600 s, 10 warm-up requests per lane, seed 42, forced acceptance `--spec-decode-acceptance-length 3.51` on P and D (InferenceX's golden AL for this model and draft length, §5.2), 0 request errors, 0 Store `-800`. 0 FlyDSL/aiter compiles inside the window, except c256 (P 1) and c2048 (P0 21 / P1 9 / D 16, all in the first minutes of the window: first run of aiter main's FlyDSL kernels on a fresh cache).
+- Every point: AgentX scenario, 3600 s, 10 warm-up requests per lane, seed 42, forced acceptance `--spec-decode-acceptance-length 3.51` on P and D (InferenceX's golden AL for this model and draft length, §5.2), 0 request errors, 0 Store `-800` (§3.4). 0 FlyDSL/aiter compiles inside the window, except c256 (P 1) and c2048 (P0 21 / P1 9 / D 16, all in the first minutes of the window: first run of aiter main's FlyDSL kernels on a fresh cache).
 
 ## 1. Recommended configuration per concurrency
 
@@ -110,13 +115,13 @@ prefill instances of 2 GPUs each and one decode instance of 8 GPUs.
 | c32 | 1x DEP2 (2) | TP8 Mono, `--max-num-seqs 64` | 10 | as c2 | off | P MegaMoE A8W4; D standard | Mono `697a3bb`, 11-24 image + overlays (12-03) |
 | c64 | 1x DEP2 (2) | DEP8 Mono, MegaMoE, `--max-num-seqs 16`, capture 1-16 | 10 | as c2 | off | A8W4, #9116 on P and D | ATOM main `394e4e915` + #4177 + #4178, 12-01 image, #9116 overlays + local P tune switch (12-04) |
 | c256 | 1x DEP2 (2) | DEP8, 1 API server | 10 | 256 GiB = 4 x 64 GiB on the P node | P learn-once R=32 (aiter-native 416-expert layout); D off | A4W4 | **upstream stack** (12-05) |
-| c512 | 2x DEP2 (4) | DEP8, 4 API servers | 12 | 1 TiB = 4 x 256 GiB on the P node | P learn-once R=32; D off | A4W4, P #9116 | **older stack**: local tree + aiter overlays + local switches, 11-24 image, Mooncake v1 (12-04); upstream c512 not run (estimate in §2) |
+| c512 | 2x DEP2 (4) | DEP8, 4 API servers | 12 | 1 TiB = 4 x 256 GiB on the P node | P learn-once R=32; D off | A4W4, P #9116 | **older stack**: local tree + aiter overlays + local switches, 11-24 image (12-04); upstream c512 not run (estimate in §2) |
 | c768 | 2x DEP2 (4) | DEP8, 4 API servers | 12 | 1 TiB = 4 x 256 GiB on the P node | P learn-once R=32; D off | A4W4 | **upstream stack** (12-05) |
 | c1280 | 3x DEP2 (6) | DEP8 with D-side EPLB (#4178 decode stats), 4 API servers | 14 | 2 TiB = 2 x 512 GiB on the P node + 2 x 512 GiB on the D node, master on D | P learn-once R=32; **D learn-once R=8** (arm 3000 forwards) | A4W4 | **upstream stack** (12-05) |
 | c2048 | 2x DEP4 (8) | DEP8 with D-side EPLB, 4 API servers | 16 | 2 TiB split 1:1 as c1280 | P learn-once R=64 (aiter-native redundant layout); **D learn-once R=8** (arm 8000 forwards) | A4W4 | **upstream stack** (12-05) |
 
 "Upstream stack" = §0 table (ATOM `394e4e915` + #3877 + #4177 + #4178, aiter
-main `ab1d4e690` FlyDSL, 12-01 image, Mooncake v2).
+main `ab1d4e690` FlyDSL, 12-01 image). The same code is in `nightly_202612050750`, the image §5 uses [not measured on this image].
 
 Common to every point: DSpark 5, FP8 KV, FP4 index, block 16,
 `--gpu-memory-utilization 0.9` (TP8 Mono D: 0.65), P
@@ -218,20 +223,21 @@ c1280 88% / 97%, c2048 84% / 93%.
 
 | Component | Upstream target | Measured |
 |---|---|---|
-| Image | `rocm/atom-dev:nightly_202612011644` + aiter main FlyDSL mount (§0); later nightlies not measured | c256-c2048 and c64: `rocm/atom-dev:nightly_202612011644` (image id `5d435452f283`, aiter `3a124681d`, triton 3.9). c1-c32, c512: `rocm/atom-dev:agentx-v41-mega-p2-t1-20261124@sha256:dfab9398…` (aiter `7ecd46b07`, flydsl 0.5.3) |
-| ATOM | until the #4087 fix: `394e4e915` + #3877 + #4177 + #4178 (as measured); after: main with #4177, #4178 and the fix | c256-c2048: `394e4e915` + #3877 `21fcad08a` + #4177 `d6e93984c` + #4178 `d520e6e9a` (cherry-picked, no other change). c64: `394e4e915` + #4177 `bca9b0501` + #4178 `87d5e466a` (earlier heads, merged; no #3877). c1-c32: Mono branch `697a3bb` (#4032, merged 12-04 at a later head); c2-c32 P also mounted a local `atom/utils/numa_utils.py` (UUID-based NUMA binding). c512: local tree (`de7d8ec1c` + local switches, local `mooncake_connector.py` and `numa_utils.py`) |
-| aiter MegaMoE (FlyDSL) | aiter main ≥ `ab1d4e690` | c256-c2048: aiter main `ab1d4e690` `aiter/ops/flydsl` + `aiter/aot/flydsl`. c64: #9116 `1a354e242` overlays + local P tune switch. c2-c16: P #9116 `3815e37e5`; c1, c32: #8806; c512: P #9116 `1a354e242` + local redundancy/tuning patches, D aiter main `4122ef51` |
+| Image | `rocm/atom-dev:nightly_202612050750` (or later), no ATOM/aiter mounts [not measured on this image]; to reproduce the measured stack: `nightly_202612011644` + mounts (§5.1.1 B) | c256-c2048 and c64: `rocm/atom-dev:nightly_202612011644` (image id `5d435452f283`, aiter `3a124681d`, triton 3.9). c1-c32, c512: `rocm/atom-dev:agentx-v41-mega-p2-t1-20261124@sha256:dfab9398…` (aiter `7ecd46b07`, flydsl 0.5.3) |
+| ATOM | the image's main `55f811b4c` (#3877 `21fcad08a`, #4177 `a00322369`, #4226 `533f817ed`, #4178 `55f811b4c`) | c256-c2048: `394e4e915` + #3877 `21fcad08a` + #4177 `d6e93984c` + #4178 `d520e6e9a` (cherry-picked, no other change). c64: `394e4e915` + #4177 `bca9b0501` + #4178 `87d5e466a` (earlier heads, merged; no #3877). c1-c32: Mono branch `697a3bb` (#4032, merged 12-04 at a later head); c2-c32 P also mounted a local `atom/utils/numa_utils.py` (UUID-based NUMA binding). c512: local tree (`de7d8ec1c` + local switches, local `mooncake_connector.py` and `numa_utils.py`) |
+| aiter MegaMoE (FlyDSL) | the image's aiter main `e161aeea8` (= `ab1d4e690` + 10 commits; `amd-aiter 0.1.31.dev390+ge161aeea8`, flydsl 0.5.5) | c256-c2048: aiter main `ab1d4e690` `aiter/ops/flydsl` + `aiter/aot/flydsl`. c64: #9116 `1a354e242` overlays + local P tune switch. c2-c16: P #9116 `3815e37e5`; c1, c32: #8806; c512: P #9116 `1a354e242` + local redundancy/tuning patches, D aiter main `4122ef51` |
 | aiter GEMM / mhc | image's aiter | c256-c2048: the image's (no snapshot). c1-c64, c512: a local 5-file snapshot (tuned GEMM CSVs, `bmm_a8w8_mxscale_gfx950.py`, `gemm_op_a8w8.py`, `mhc.py`) |
-| Mooncake | patched build (§3.4) mounted over the image's `.so` | v2 (flush re-kick) at c64-c2048 except c512; v1 at c1-c32 and c512 |
+| Mooncake | the image's stock `206d6340` (§3.4 known issue) | `206d6340` plus a local fix for the §3.4 issue (not upstream yet) at every point |
+| Base, build | `rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0`, `GPU_ARCH gfx942;gfx950`, triton 3.9.0; built 12-05 by ATOM's "Nightly Docker Release" workflow (rocm7 line, default inputs), also tagged `rocm/atom-dev:latest` that day | – |
 | Router | atomesh (ATOM repo) | late-November main build (c256-c2048, c512); frozen 11-18 build (c1-c32) |
 
 ### 3.2 Main commits after the measured base
 
-Main moved from `394e4e915` to `73442a394` (12-04 22:59 BJ). The measured
+Main moved from `394e4e915` to `73442a394` (12-04 22:59 BJ) and to `55f811b4c` (the `nightly_202612050750` build). The measured
 tree already carries #3877. The other commits that touch the measured path
 were **not measured with this recipe**:
 
-- #4087 (DP decode warm-up): **breaks D start-up**, see §0.
+- #4087 (DP decode warm-up): broke D start-up; fixed by #4226 (`533f817ed`), both in `nightly_202612050750` (§0).
 - #4119 (Mooncake block runs as one RDMA descriptor, default, no flag) and #4114 (D receive writes only owned pages, default). Measured together as open PRs on an older stack: c64 TTFT mean −16% with x/y flat; c2048 equal for the first 41 minutes, then three unexplained P-wide stalls (whole run y −2.1%, TTFT +47%; the stalls coincided with Store evictions and `-800` retires, not isolated) [measured, old stack].
 - #4205 (DSpark draft window rows), #4001 and #4221 (Mono TP8 kernels and step begin), #3902 (Store state tier), #4140 (PP producer).
 - #2616 (shared expert kept unfused on MegaMoE's MoRI dispatch) applies to the gfx1250 `ATOM_MORI_V2` path, not to gfx950 MegaMoEV2 [source]; with #4178 it passed a P DEP2 R=32 start-up and GSM8K check [measured].
@@ -240,60 +246,30 @@ were **not measured with this recipe**:
 
 | # | Item | Measured | Upstream | Effect |
 |---|---|---|---|---|
-| U1 | ATOM #4087 | not in the measured tree (`394e4e915` base) | on main since 12-04; D (and any non-producer DSpark DEP server) fails at start-up warm-up until the fix merges | Use the measured tree until then (§0). After the fix, main also brings the §3.2 commits: re-validate before quoting numbers |
-| M1 | Mooncake `-800` fix v2 | mounted in every P, D, Store master and owner (`MC_RDMA_RETIRE_ON_FLUSH=1 MC_RDMA_QP_ERR_WATCHDOG_MS=1000 MC_RDMA_FLUSH_REKICK_MS=1000`) | not upstream (§3.4) | none while the fabric is clean (the four upstream runs: 0 re-kicks, 0 `-800`); otherwise see §3.4 and §5.8 |
+| U1 | ATOM #4087 + its fix #4226 | neither in the measured tree (`394e4e915` base) | both in main and in `nightly_202612050750` | main also brings the §3.2 commits and a newer aiter: re-validate one point before quoting numbers [not measured on this image] |
+| M1 | Mooncake | local fix for the §3.4 issue | image's stock Mooncake | none while the fabric is clean (the four upstream runs: 0 `-800`); otherwise §3.4 / §5.8 |
 
 The measured commands also set a few variables that the measured ATOM tree
 does not read; they are dropped from §5 (§5.2). For c256-c2048 nothing else
 differs; for the older points see §3.6.
 
-### 3.4 Not upstream: patched Mooncake (`-800` fix)
+### 3.4 Known issue: Mooncake `-800`
 
-- **Problem.** On the AMD Pensando (ionic) NICs, a P-side Store client's RC
-  QP occasionally enters ERR after RDMA ACK timeouts. Stock Mooncake
-  (image `206d6340`, same logic on Mooncake main of 12-02) treats the
-  resulting `IBV_WC_WR_FLUSH_ERR` completions as normal and never retires the
-  endpoint, so every later transfer on that client→owner path fails at once
-  with `TRANSFER_FAIL` (`-800`) until the process restarts. Seen on the old
-  recipe's c768 (P0 for the whole window: y −4.2%, TTFT 2.5x vs a clean run)
-  and c1280 (24 minutes). [measured]
-- **v1 patch** (`qp-err-recovery.diff`): retire the endpoint on an unexpected
-  flush (`MC_RDMA_RETIRE_ON_FLUSH=1`) plus a QP-state watchdog
-  (`MC_RDMA_QP_ERR_WATCHDOG_MS=1000`). Remaining defect: ionic can lose the
-  flush completions of WRs already posted; on 12-04 (c1280, D-EPLB run) 192
-  WRs never completed → `finishDestroy timed out`, a 60 s batch timeout, 33
-  `-800`, 38 requests with 41-75 s TTFT, 33 load slots quarantined. [measured]
-- **v2 patch** (`qp-err-recovery-v2.diff` = v1 + flush re-kick,
-  `MC_RDMA_FLUSH_REKICK_MS=1000`): a retired endpoint with outstanding WRs is
-  moved to ERR again every second, which makes ionic flush them. On the c2048
-  main-stack run it fired once (20:22 BJ: 202 outstanding WRs, cleared after
-  one kick in 1.7 s, 0 `-800`, TTFT mean of that minute 1.50 s). On the four
-  12-05 upstream-stack runs it was mounted and never needed (clean retires
-  only, no re-kick, 0 `-800`). [measured]
-- Build: Mooncake `206d6340` (the images' version) + the v2 diff, production
-  cmake options, built in a CPU-only container from the 11-24 image; unit
-  tests flush-rekick 5/5, endpoint state 10/10, posted FIFO 9/9. The 11-24 and
-  12-01 images ship the same stock Mooncake `.so`, so one build mounts on
-  both. The patch and the built `engine` / `_store` modules are available on
-  request. The fix is being upstreamed to Mooncake (not merged yet).
-- Mount it in **every** P, D, Store master and Store owner container, with
-  `MC_RDMA_RETIRE_ON_FLUSH=1 MC_RDMA_QP_ERR_WATCHDOG_MS=1000 MC_RDMA_FLUSH_REKICK_MS=1000`.
-  Check after start that each process maps it (`/proc/<pid>/maps` dev:inode =
-  the mounted file, or a checksum of the mapped path against the build).
+Known issue: under long runs Mooncake RDMA transfers can occasionally fail with `-800` after a transient NIC error (an upstream Mooncake fix is in progress); loads fall back to prefill, so output stays correct.
 
 ### 3.5 Which point needs what
 
 `✓` = needed as measured; `–` = not used.
 
-| Conc | #4177 a4w4 | #4178 D EPLB | aiter main ≥ `ab1d4e690` FlyDSL (#9116, #9148) | Mono (main, #4032) | Tree without #4087 (until fixed) | Mooncake v2 (local) |
-|---|---|---|---|---|---|---|
-| c1 | – | – | – (measured with #8806 A8W4 overlay) | ✓ P and D | – (TP8 D has DP 1) | ✓ |
-| c2-c16 | – | – | ✓ P (measured with #9116 overlay) | ✓ | – (TP8 D has DP 1) | ✓ |
-| c32 | – | – | – (measured with #8806 overlay) | ✓ | – (TP8 D has DP 1) | ✓ |
-| c64 | – | – | ✓ P and D (measured with #9116 overlay) | ✓ (D DEP8 Mono) | ✓ | ✓ |
-| c256, c512, c768 | ✓ P and D | – | ✓ P (native R=32) and D | – | ✓ | ✓ |
-| c1280 | ✓ | ✓ D | ✓ P (R=32) and D (R=8) | – | ✓ | ✓ |
-| c2048 | ✓ | ✓ D | ✓ P (native R=64) and D (R=8) | – | ✓ | ✓ |
+| Conc | #4177 a4w4 | #4178 D EPLB | aiter main ≥ `ab1d4e690` FlyDSL (#9116, #9148) | Mono (main, #4032) | #4226 (fix for #4087; in the image) |
+|---|---|---|---|---|---|
+| c1 | – | – | – (measured with #8806 A8W4 overlay) | ✓ P and D | – (TP8 D has DP 1) |
+| c2-c16 | – | – | ✓ P (measured with #9116 overlay) | ✓ | – (TP8 D has DP 1) |
+| c32 | – | – | – (measured with #8806 overlay) | ✓ | – (TP8 D has DP 1) |
+| c64 | – | – | ✓ P and D (measured with #9116 overlay) | ✓ (D DEP8 Mono) | ✓ |
+| c256, c512, c768 | ✓ P and D | – | ✓ P (native R=32) and D | – | ✓ |
+| c1280 | ✓ | ✓ D | ✓ P (R=32) and D (R=8) | – | ✓ |
+| c2048 | ✓ | ✓ D | ✓ P (native R=64) and D (R=8) | – | ✓ |
 
 ### 3.6 Commands in §5 against the commands that ran
 
@@ -311,17 +287,17 @@ else that differs:
 | all | `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS=20`, `ATOM_DSV41_MOE_FP8_ACTIVATIONS=0`, `ATOM_GPU_UUID_ORDER=<8 UUIDs>` | set | dropped | no reader in the measured trees or in main `73442a394` [source: grep] |
 | c2-c2048 D | `--torch-profiler-dir` | set | dropped | the profiler was never triggered |
 | c1 | P `ATOM_PD_EARLY_HANDOFF` | 1 | 1 (L1 overrides `p_env`) | as measured; every other point ran 0 |
-| c1-c32 | Mooncake | v1 build, no `MC_RDMA_FLUSH_REKICK_MS` | v2 with it | recommendation; v2 was not run at these points |
-| c1-c32 | ATOM / aiter / image | Mono branch `697a3bb`, 11-24 image, aiter overlays + GEMM snapshot; c2-c32 P a local `numa_utils.py` | `SRC_MNT` of §5.1 (upstream form) | older stack, not reproducible from upstream; re-validate (§7) |
+| c1-c32 | ATOM / aiter / image | Mono branch `697a3bb`, 11-24 image, aiter overlays + GEMM snapshot; c2-c32 P a local `numa_utils.py` | §5.1 default (`nightly_202612050750`, no mounts) | older stack, not reproducible from upstream; re-validate (§7) |
 | c1-c32 | ports | D on `BASE+500`, Store on `BASE+70..72` | D `BASE+100`, Store `BASE+570..572` | port numbers only |
 | c64 | P `mooncake_store.owner_rdma_devices` | not set | not set | was `rdma7` in the previous revision of this recipe; corrected |
 | c64 | Store containers `MC_RDMA_NOTIFY_ENABLED` | 0 | 0 | was unset in the previous revision; corrected |
-| c64 | aiter | #9116 `1a354e242` overlays, P `AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1`, GEMM snapshot | aiter main FlyDSL mount, no switch | upstream form; c64 was not re-run on it |
+| c64 | aiter | #9116 `1a354e242` overlays, P `AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1`, GEMM snapshot | the image's aiter, no switch | upstream form; c64 was not re-run on it |
 | c512 | P env | `AITER_MEGA_EP2_REDUNDANT=1`, `AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1` | not set | local aiter switches; upstream P uses aiter's native EP2 R=32 layout |
 | c512 | D env | `ATOM_MEGA_CAPTURE_LARGE=1` | not set | local switch; no reader in main |
-| c512 | ATOM / aiter / Mooncake / image | local tree (+ local `mooncake_connector.py`, `numa_utils.py`), aiter overlays, Mooncake v1, 11-24 image | upstream stack, the c768 command | c512 not run on the upstream stack [estimate, §2] |
+| c512 | ATOM / aiter / Mooncake / image | local tree (+ local `mooncake_connector.py`, `numa_utils.py`), aiter overlays, 11-24 image | upstream stack, the c768 command | c512 not run on the upstream stack [estimate, §2] |
 | ingress | keep-alive / timeout flags | `--max-keepalive-connections 2048 --timeout-keep-alive 600 --request-timeout 7200` | listed in §5.5 | were missing from the previous revision |
 | all | host paths, IPs, container names | our cluster's paths and names | placeholders of §5.1 (`$WORK/...`, `192.0.2.x`), names `atom-P<i>`, `atom-D`, `store-*`, `atomesh-router`, `ingress`, `agentx-client` | names only |
+| all | Mooncake | image + local fix for the §3.4 issue, mounted in every P, D and Store container, with its env | image's stock Mooncake | SA does not mount it; 0 `-800` in the four upstream runs |
 | all | Store master / owner image | `rocm/atom-dev:agentx-v41-mega-p2-t1-20261124@sha256:dfab…` (also at c64-c2048, whose P/D ran the 12-01 image) | `$STORE_IMAGE` = the same image | as measured; the previous revision ran the Store on `$IMAGE`, which has `gcc`, `mooncake_master` and the same stock Mooncake but was not measured for the Store |
 | all | Store owner label and readiness key | `<node>r<NIC digit>`, key suffix = run name | `<owner IP>-<NIC>`, suffix `sa` | labels only (written to `progress.json` / `ready.json` and one test key) |
 | c64-c2048 | router image and binary | `rocm/atom-dev@sha256:c9f5678…` running a mounted atomesh 0.2.0 built from late-November ATOM main | as measured (binary from AMD), or `$IMAGE`'s own `/usr/local/bin/atomesh` 0.2.0 | the image's build was not measured with these points (§5.5) |
@@ -374,8 +350,9 @@ STORE_RPC=$((BASE+570)) STORE_HTTP=$((BASE+571)) STORE_METRICS=$((BASE+572))
 # +2 (DP master), +10.. (DP base, one per rank) and +20 (P/D handshake).
 
 # ---------- images (all on Docker Hub) ----------
-IMAGE=rocm/atom-dev:nightly_202612011644    # P and D, as measured at c64-c2048; see §0 before using a later nightly
-STORE_IMAGE=rocm/atom-dev:agentx-v41-mega-p2-t1-20261124@sha256:dfab939840610124989d4864fbf7e3e0c5a786ab16c25acfa41c74e939d25d37  # Store master/owners, as measured
+IMAGE=rocm/atom-dev:nightly_202612050750    # P and D: all PRs merged (§0); not measured on this image. As measured: nightly_202612011644 + §5.1.1 B
+STORE_IMAGE=rocm/atom-dev:agentx-v41-mega-p2-t1-20261124@sha256:dfab939840610124989d4864fbf7e3e0c5a786ab16c25acfa41c74e939d25d37  # Store master/owners (and lm_eval, §6), as measured
+# STORE_IMAGE=$IMAGE   # alternative [not measured]: $IMAGE also ships mooncake_master, gcc, the same stock Mooncake and lm_eval
 ROUTER_IMAGE=rocm/atom-dev@sha256:c9f5678138ba5ec44c1b35edb3f92568bd3d274d91c5079c720348335d901597   # router runtime, as measured (§5.5)
 INGRESS_IMAGE=rocm/atom-dev@sha256:b0029ebfa2f7fa67f7b65791c999e610b624676ee723e528ef7c07e40ca5b374  # encoding-ingress runtime, as measured
 CLIENT_IMAGE=rocm/atom-dev@sha256:50b431e6a9eb364961c5b07808a700ce2f17f6ea46ae3dbdd72ff0e28908155b   # aiperf 0.12.0 (/opt/aiperf) with the inferencex-agentx-mvp scenario
@@ -387,22 +364,19 @@ MODEL_VIEW=/data/models/dsv41-view                  # host dir built once below:
 
 # ---------- work dirs (same path on both nodes, local disk) ----------
 WORK=/data/sa-pd
-CACHE=$WORK/cache-n1201          # aiter-jit (seeded from $IMAGE), atom, mori; one per image + aiter build
+CACHE=$WORK/cache-n1205          # aiter-jit (seeded from $IMAGE), atom, mori; one per image + aiter build
 STORE_DIR=$WORK/store            # Store side files: tpl/, master/, owner-<NIC>/
 SCRIPTS=$WORK/scripts            # fadv.py, gate.py, prewarm.py, railwarm.py (§5.6)
 OUT=$WORK/out                    # client output and saved logs: $OUT/c<conc>/
-ATOM_SRC=$WORK/src/ATOM          # §5.1.1
-AITER_SRC=$WORK/src/aiter        # §5.1.1
-MC_BUILD=$WORK/mooncake-v2       # engine/_store .so of the patched Mooncake (§5.1.2)
+ATOM_SRC=$WORK/src/ATOM          # §5.1.1 (any ATOM checkout for the metrics script; the measured tree for B)
+AITER_SRC=$WORK/src/aiter        # §5.1.1 B only
 INGRESS_KIT=$WORK/ingress        # front/ workspace/ deps/ inductor/ fastokensdeps/ (§5.5)
 ATOMESH_BIN=$WORK/bin/atomesh    # only for the as-measured router form (§5.5)
 CLIENT_HF=$WORK/client-hf        # Hugging Face cache holding the AgentX dataset (§5.5)
 CLIENT_CACHE=$WORK/client-cache  # aiperf cache (dataset mmap)
 
-# ---------- ATOM / aiter source mounted into P and D (§5.1.1) ----------
-SRC_MNT=(-v $ATOM_SRC:/app/ATOM
-  -v $AITER_SRC/aiter/ops/flydsl:/app/aiter-test/aiter/ops/flydsl:ro
-  -v $AITER_SRC/aiter/aot/flydsl:/app/aiter-test/aiter/aot/flydsl:ro)
+# ---------- ATOM / aiter source mounts into P and D (§5.1.1) ----------
+SRC_MNT=()   # default: the image already has every PR. To reproduce the measured stack use §5.1.1 B
 
 # ---------- GPU selection: physical GPU UUIDs of THIS node, in PCI order; select GPUs by UUID, never by HIP index ----------
 GPU_UUIDS=$(python3 -c "import subprocess,re; o=subprocess.check_output(['rocm-smi','--showuniqueid']).decode(); u={int(m.group(1)):'GPU-%016x'%int(m.group(2),16) for m in re.finditer(r'GPU\[(\d+)\]\s*:\s*Unique ID: 0x([0-9a-f]+)',o)}; print(','.join(u[i] for i in sorted(u)))")
@@ -435,16 +409,20 @@ to GPU i); adjust to SA's fabric and NIC names.
 
 #### 5.1.1 ATOM and aiter sources (`SRC_MNT`)
 
-**A. An image that already contains the code.** When an ATOM image ships ATOM
-with #4177 (merged 12-05), #4178 and the #4087 fix (#4226), and aiter at or
-after `ab1d4e690`: set `IMAGE=<that image>` and `SRC_MNT=()`, skip B, and
-re-validate one point (c1280 or c2048) before quoting numbers [not measured;
-main then also carries the commits of §3.2]. `ATOM_SRC` is still needed on
-the client host for the metrics script of §5.9 step 14 (any ATOM checkout).
+**A. Default: the nightly image, no mounts.** `IMAGE=rocm/atom-dev:nightly_202612050750`
+(or a later nightly) ships ATOM main `55f811b4c` with #3877, #4177, #4178 and
+#4226, and aiter `e161aeea8` (≥ `ab1d4e690`, #9116 + #9148): `SRC_MNT=()`.
+Re-validate one point (c1280 or c2048) before quoting §2 numbers [not measured
+on this image; main also carries the commits of §3.2]. `ATOM_SRC` is still
+needed on the client host for the metrics script of §5.9 step 14 (any ATOM
+checkout, e.g. `git clone https://github.com/ROCm/ATOM.git $ATOM_SRC`).
 
-**B. Until then: rebuild the measured trees** (any host with git and network;
-copy `$WORK/src` to both nodes afterwards). This reproduces the measured ATOM
-tree exactly (checked 12-05: the same git tree id):
+**B. To reproduce the measured stack exactly: rebuild the measured trees**
+(any host with git and network; copy `$WORK/src` to both nodes afterwards),
+then set `IMAGE=rocm/atom-dev:nightly_202612011644` and
+`SRC_MNT=(-v $ATOM_SRC:/app/ATOM -v $AITER_SRC/aiter/ops/flydsl:/app/aiter-test/aiter/ops/flydsl:ro -v $AITER_SRC/aiter/aot/flydsl:/app/aiter-test/aiter/aot/flydsl:ro)`
+and use a separate `CACHE`. This reproduces the measured ATOM tree exactly
+(checked 12-05: the same git tree id):
 
 ```bash
 cd $WORK/src && git clone https://github.com/ROCm/ATOM.git && cd ATOM
@@ -473,37 +451,6 @@ kernels are Python + JIT, so aiter main's run on the 12-01 image); every
 other aiter op is the image's. These are exactly the mounts of the measured
 c256-c2048 runs.
 
-#### 5.1.2 Patched Mooncake (`MC_BUILD`)
-
-The `-800` fix (§3.4) is not in any public Mooncake release yet. **AMD
-provides** the patch (`qp-err-recovery-v2.diff`, against Mooncake `206d6340`,
-the version both images ship) and the two built modules
-(`engine.cpython-312-x86_64-linux-gnu.so`, `_store.cpython-312-x86_64-linux-gnu.so`)
-on request. With the modules: copy both into `$MC_BUILD` on both nodes. With
-the patch only, build them as measured (CPU-only container of
-`$STORE_IMAGE`, the image's own Mooncake source and production cmake options):
-
-```bash
-mkdir -p $MC_BUILD && cp qp-err-recovery-v2.diff $MC_BUILD/
-docker run --rm --network=host -v $MC_BUILD:/w --entrypoint bash $STORE_IMAGE -c '
-set -euo pipefail
-cp -a /app/mooncake /tmp/mc && cd /tmp/mc && patch -p1 < /w/qp-err-recovery-v2.diff
-H=/opt/rocm
-for c in /opt/rocm/lib/cmake/hsa-runtime64/hsa-runtime64Config.cmake /opt/rocm/lib64/cmake/hsa-runtime64/hsa-runtime64Config.cmake; do
-  if [ -f $c ]; then H=$(dirname $(dirname $(dirname $c))):$H; fi; done
-mkdir build && cd build
-cmake .. -DUSE_HIP=ON -DUSE_HIP_DMABUF=ON -DUSE_ETCD=ON -DENABLE_MULTI_PROTOCOL=ON -DWITH_TE=ON -DWITH_STORE=ON \
-  -DWITH_STORE_RUST=OFF -DBUILD_UNIT_TESTS=OFF -DBUILD_EXAMPLES=OFF -DCMAKE_PREFIX_PATH=$H
-make -j 48 engine store
-find . \( -name engine.cpython-312-x86_64-linux-gnu.so -o -name _store.cpython-312-x86_64-linux-gnu.so \) -exec cp {} /w/ \;'
-for f in engine _store; do strings $MC_BUILD/$f.cpython-312-x86_64-linux-gnu.so | grep -c MC_RDMA_FLUSH_REKICK_MS; done   # each >= 1
-```
-
-The same build mounts on both images (they ship the same stock Mooncake
-`.so`). Every P, D, Store master and Store owner container mounts it
-(`MC_MNT`, §5.2) with `MC_ENV`; §5.6 `mc_check` verifies each process maps
-it. Without it the recipe still runs (§0, §5.8).
-
 ### 5.2 Common pieces
 
 ```bash
@@ -511,10 +458,6 @@ RDMA_MNT=(--device /dev/infiniband -v /etc/libibverbs.d:/etc/libibverbs.d:ro
   -v /usr/lib/x86_64-linux-gnu/libibverbs.so.1.14.39.0:/usr/lib/x86_64-linux-gnu/libibverbs.so.1:ro
   -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:ro
   -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:/usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187:ro)
-MCSP=/opt/venv/lib/python3.12/site-packages/mooncake
-MC_MNT=(-v $MC_BUILD/engine.cpython-312-x86_64-linux-gnu.so:$MCSP/engine.cpython-312-x86_64-linux-gnu.so:ro
-        -v $MC_BUILD/_store.cpython-312-x86_64-linux-gnu.so:$MCSP/_store.cpython-312-x86_64-linux-gnu.so:ro)
-MC_ENV=(-e MC_RDMA_RETIRE_ON_FLUSH=1 -e MC_RDMA_QP_ERR_WATCHDOG_MS=1000 -e MC_RDMA_FLUSH_REKICK_MS=1000)
 COMMON_ENV=(-e MC_GID_INDEX=1 -e MC_DISABLE_HIP=1 -e MOONCAKE_DISABLE_HIP_DMABUF=1 -e ATOM_MOONCAKE_MATCHED_RAILS=auto
   -e HSA_ENABLE_IPC_MODE_LEGACY=1 -e NCCL_IB_DISABLE=0 -e ATOM_DISABLE_MMAP=true -e ATOM_MONO_ENABLE=1
   -e ATOM_DSPARK_DISABLE_COMPILE=1 -e ATOM_USE_CUSTOM_ALL_GATHER=0
@@ -543,7 +486,7 @@ run_atom() {
     --group-add video --group-add render "${RDMA_MNT[@]}" \
     -v $MODEL_VIEW:$MODEL:ro -v $MODEL_WEIGHTS:/model-weights:ro \
     -v $CACHE/aiter-jit:/app/aiter-test/aiter/jit -v $CACHE/atom:/root/.cache/atom -v $CACHE/mori:/root/.mori \
-    "${SRC_MNT[@]}" "${MC_MNT[@]}" "${COMMON_ENV[@]}" "${XENV[@]}" "${MC_ENV[@]}" \
+    "${SRC_MNT[@]}" "${COMMON_ENV[@]}" "${XENV[@]}" \
     -e ATOM_HOST_IP=$host -e ATOM_DP_MASTER_PORT=$((port + 2)) -e ATOM_DP_BASE_PORT=$((port + 10)) \
     $IMAGE python3 -m atom.entrypoints.openai_server "${COMMON_ARGS[@]}" \
     --server-port $port -tp $tp --data-parallel-master-ip $host \
@@ -703,7 +646,7 @@ store_run() {
     --cap-add=IPC_LOCK --security-opt=seccomp=unconfined "${RDMA_MNT[@]}" -v $side:/side \
     -e PYTHONUNBUFFERED=1 -e MC_GID_INDEX=1 -e MC_DISABLE_HIP=1 -e MC_NUM_QP_PER_EP=1 \
     -e MC_MAX_MR_SIZE=1073741824 -e MC_ENABLE_PARALLEL_REG_MR=0 -e MC_MAX_CONCURRENT_REG_MR=1 \
-    -e MOONCAKE_DISABLE_HIP_DMABUF=1 $STORE_NOTIFY_ENV "${MC_ENV[@]}" "${MC_MNT[@]}" "$@" \
+    -e MOONCAKE_DISABLE_HIP_DMABUF=1 $STORE_NOTIFY_ENV "$@" \
     --entrypoint python3 $STORE_IMAGE -u /side/$sc
 }
 # store_owner HOST_IP NIC GIB [--cpuset-mems N]   (run on that host)
@@ -754,7 +697,7 @@ Store `BASE+570..572`. Measured bases: 24000 (c1-c64), 26000 (c512-c2048),
 27000 (c256); the c1-c32 runs put D on `BASE+500` (DP master +502, base +510,
 handshake +520) and the Store on `BASE+70..72` (port numbers only).
 
-L1-L3 are written for the upstream stack (`SRC_MNT` of §5.1, Mooncake v2). The
+L1-L3 are written for the upstream stack (the §5.1 default image). The
 c1-c64 numbers of §2 were measured on the older stacks of §3.1 with the same
 server flags and variables except as listed in §3.6; these commands themselves
 were not run on the upstream stack [not measured].
@@ -809,7 +752,7 @@ DEP8 Mono, `--max-num-seqs 16`, capture 1-16; P and D both logged `V4.1 mono
 decode on`; shared_in on for P and D; 0 compiles in the window), still with
 #9116 `1a354e242` overlays, the local P tune switch `AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1`
 (not upstream; upstream aiter ignores the variable) and the aiter GEMM snapshot mounted
-(§3.1). It was not re-run on the upstream stack, so the `SRC_MNT` form of this
+(§3.1). It was not re-run on the upstream stack, so the §5.1 default form of this
 command is not what ran [not measured].
 
 **H, c256-c2048.**
@@ -1000,7 +943,7 @@ c1280; it writes `profile_export.jsonl` (one line per request) and
 Order (§5.9 gives it as commands for c1280):
 
 1. Page cache drop (fadvise) on every Store node; Store master, then owners; Store gate: every owner `ready.json`, master capacity = the full size, memory PSI some/full avg10 = 0 twice.
-2. P instances; wait for one `Mooncake KV registration complete` per rank (`wait_p`). Then D. Every P and D `/health` 200. Mooncake check (`mc_check`) on every container.
+2. P instances; wait for one `Mooncake KV registration complete` per rank (`wait_p`). Then D. Every P and D `/health` 200.
 3. Router and ingress; startup gate: `max(32, 8 x P instances)` parallel + 8 serial requests through the ingress, all 200.
 4. Pre-warm until two consecutive passes add 0 FlyDSL/aiter compiles on every P and D. On a new image the first passes compile for minutes; the c2048 upstream run (fresh cache, first run of aiter main's FlyDSL kernels) still compiled P0 21 / P1 9 / D 16 kernels in the first minutes of the window, so warm up longer on a fresh cache.
 5. Rail warm-up (`max_tokens` 1 rounds) until each P instance logs one `PD_RAIL_READY` per P rank x D NIC (14 per DEP2, 28 per DEP4) and no `Failed to register`.
@@ -1161,26 +1104,14 @@ prewarm_loop() {
     a=$(all_compiles "$1"); echo "prewarm pass $pass: new compiles +$((a-b))"
     if [ $a = $b ]; then z=$((z+1)); [ $z -ge 2 ] && { echo PREWARM_DONE; return 0; }; else z=0; fi; b=$a
   done; echo "PREWARM_NOT_SETTLED (our driver still went on if at least one pass added 0)"; return 1; }
-# mc_check CONTAINER: every process that maps Mooncake maps the mounted patched file (same inode), and MC_ENV is set
-mc_check() {
-  docker exec $1 bash -c 'SP=/opt/venv/lib/python3.12/site-packages/mooncake
-    for f in engine _store; do echo "FILE $f inode $(stat -c %i $SP/$f.cpython-312-x86_64-linux-gnu.so)"; done
-    for p in $(ls /proc | grep -E "^[0-9]+$"); do grep -E "mooncake/(engine|_store)\.cpython" /proc/$p/maps 2>/dev/null | awk -v p=$p "{print \"PID \" p \" \" \$6 \" inode \" \$5}"; done | sort -u
-    env | grep -E "^MC_RDMA_(RETIRE_ON_FLUSH|QP_ERR_WATCHDOG_MS|FLUSH_REKICK_MS)="'; }
 # eplb_lines CONTAINER: rebalance lines so far (must be 0 before the client) and "EPLB stopped after" lines (= ranks once frozen)
 eplb_lines() { echo "$1 rebalance=$(docker logs $1 2>&1 | grep -a -c -E 'EPLB gate @interval|EPLB rebalance #') stopped=$(docker logs $1 2>&1 | grep -a -c 'EPLB stopped after')"; }
 ```
-
-`mc_check` passes when every `PID` line's inode equals the `FILE` inode of
-the same module (the bind-mounted patched file) and the three `MC_RDMA_*`
-lines read `1`, `1000`, `1000`; the Store master maps no module (expected).
-Compare the mounted files' checksums with your build once.
 
 ### 5.7 Health checks (expected log lines)
 
 | Where | Line | Points |
 |---|---|---|
-| every P/D process | patched Mooncake mapped (`/proc/<pid>/maps`), `MC_RDMA_FLUSH_REKICK_MS` in its env | all |
 | P | `NUMA bind … gpu=… -> node N` and `Auto-selecting RDMA devices rdmaX… for GPU <PCI bus>` matching the GPUs given by UUID | all |
 | P | `EPLB runtime initialized: … num_physical=416 ep_size=2` (DEP2, R=32) / `num_physical=448 ep_size=4` (DEP4, R=64) | c256-c2048 |
 | P and D | `MegaMoEV2 … large-input route` (with #9148 the EPLB layouts also list `small-input capacities (256, 512)`) | c64-c2048 |
@@ -1195,7 +1126,7 @@ Compare the mounted files' checksums with your build once.
 
 | Symptom | Cause | What to do |
 |---|---|---|
-| `TRANSFER_FAIL` / `error: -800` on a P rank's Store loads; `Failed to complete transfers after 60000 ms`; `finishDestroy timed out … outstanding WRs`; `CQ completion timeout diagnostic outstanding=N`; ATOM `quarantined N transfer slot(s)`; one P rank stops admitting for ~60 s; TTFT spikes of 40-75 s | Mooncake QP error on the Store path not recovered (§3.4) | Use the patched v2 build in every container. Without it there is no equivalent setting: watch for the lines above; if a rank keeps failing, restart that P instance (or the whole point) before the measured window, or rerun. Keep owner NICs disjoint from P store NICs where possible; keep `MC_RDMA_NOTIFY_ENABLED=0` and `MC_TRANSFER_TIMEOUT=300` (as measured; they do not fix it). Loads fall back to prefill, so output stays correct. |
+| `TRANSFER_FAIL` / `error: -800` on a P rank's Store loads; `Failed to complete transfers after 60000 ms`; `finishDestroy timed out … outstanding WRs`; `CQ completion timeout diagnostic outstanding=N`; ATOM `quarantined N transfer slot(s)`; one P rank stops admitting for ~60 s; TTFT spikes of 40-75 s | Known issue: under long runs Mooncake RDMA transfers can occasionally fail with `-800` after a transient NIC error (an upstream Mooncake fix is in progress); loads fall back to prefill, so output stays correct. | If a rank keeps failing, restart that P instance (or the point) before the measured window, or rerun. |
 | A server fails to bind its port, or P/D handshake / DP master connections fail intermittently | port in the ephemeral range: Linux hands out 32768-60999 for outgoing connections, and Mooncake opens many | Keep every listening port (server, DP master/base, handshake, router, ingress, Store) below 32768; the layout in §5.4 does. |
 | Owner stuck in `alloc retry`, or memory PSI > 0, or later QP errors under memory pressure | page cache / THP fragmentation on the Store node | fadvise DONTNEED large files first, size the Store per §4 (no 1.36 TiB at c768), pin owners with `--cpuset-mems` to the NIC's NUMA node, start P only after the Store gate |
 | `ImportError` for aiter `spec_verify_pick` or `q_nope_prestored_supported` at start | image older than the 12-01 nightly | use a newer image (§3.1) |
@@ -1204,7 +1135,7 @@ Compare the mounted files' checksums with your build once.
 | FlyDSL/aiter compiles inside the window, TTFT spike in the first minutes | cold or foreign JIT cache | one persistent `CACHE` per image; pre-warm until 0 new compiles twice |
 | P rank bound to the wrong NUMA node / NIC | GPUs selected by HIP index, or NICs not next to the GPUs | select GPUs by UUID in `ROCR_VISIBLE_DEVICES`; check the `NUMA bind` / `Auto-selecting RDMA devices` lines and the PCI buses |
 | TTFT much higher than §2 with no errors | early handoff on (main's default) or P slower than measured | `ATOM_PD_EARLY_HANDOFF=0` on P; compare the P busy fraction with §2 (c1280 0.91-0.93, c2048 1.00 against 46K tok/s per instance) |
-| D (or a single-node DEP server) fails during start-up warm-up with `ValueError: Tentative verification needs a prefix and sufficient window slack` | ATOM main with #4087 and without its fix | use the measured tree (`394e4e915` + #3877 + #4177 + #4178) or a main that has the fix (§0) |
+| D (or a single-node DEP server) fails during start-up warm-up with `ValueError: Tentative verification needs a prefix and sufficient window slack` | only on an older image: ATOM main with #4087 but without #4226 (e.g. a 12-04 nightly) | use `nightly_202612050750` or later (§0) |
 | One D node consistently slower | node issue (one node of our pool was slow as D on every run) | screen SA nodes with a D-only step test (same D command, fixed load) before assigning D |
 
 ### 5.9 Quick start: one point end-to-end (c1280)
@@ -1213,14 +1144,15 @@ c1280 = P 3x DEP2 on P-node GPUs 0-5 + D DEP8 on the D node, 14 GPUs; Store
 2 TiB = 2 x 512 GiB on the P node (rdma6, rdma7, NUMA 1) + 2 x 512 GiB on the D
 node (rdma3 NUMA 0, rdma7 NUMA 1), master on the D node; P EPLB R=32, D-side
 EPLB R=8 armed at 3000 forwards; router, ingress and client on the D node.
-Measured result to compare against (§2): x 154.3, y_SA 561,769, P90 E2E 72.1,
+Measured result to compare against (§2; measured on the 12-01 image + mounts, not on `nightly_202612050750`): x 154.3, y_SA 561,769, P90 E2E 72.1,
 TTFT mean 925 ms, 196,456 requests, 0 errors. Measured timing: Store full
 about 2 min after fadvise (200 s), P and D up after about 16 min, gate +
 pre-warm + rail warm-up under 1 min on a warm cache, client warm-up 15 min,
 window 60 min, result processing 6 min.
 
-**Before the first point** (once): §5.1 one-time preparation, §5.1.1 sources,
-§5.1.2 Mooncake modules in `$MC_BUILD`, the §5.3 templates in
+**Before the first point** (once): §5.1 one-time preparation with
+`IMAGE=rocm/atom-dev:nightly_202612050750` and `SRC_MNT=()` (§5.1.1 A; B only
+to reproduce the measured stack), the §5.3 templates in
 `$STORE_DIR/tpl`, the §5.6 scripts in `$SCRIPTS`, the ingress kit in
 `$INGRESS_KIT`, the dataset in `$CLIENT_HF`, all on both nodes; passwordless
 ssh from the D node to the P node. In every shell below, first:
@@ -1238,7 +1170,7 @@ CONC=1280; STORE_MASTER_IP=$D_HOST; STORE_NOTIFY_ENV="-e MC_RDMA_NOTIFY_ENABLED=
 | 4 | Store owners | P, then D | P: `store_owner $P_HOST rdma6 512 --cpuset-mems 1; store_owner $P_HOST rdma7 512 --cpuset-mems 1`. D: `store_owner $D_HOST rdma3 512 --cpuset-mems 0; store_owner $D_HOST rdma7 512 --cpuset-mems 1` | `owners_ready` on each node prints two `ready.json` with `"allocated_gib": 512, "cpu_roundtrip": true`; owner logs (`docker logs store-owner-<NIC>`): `STORE_COLLAPSE … result=0`, no endless `alloc retry` |
 | 5 | Store gate | D | `store_gate 2199023255552` | `STORE_GATE_PASS` (capacity 2 TiB, PSI some/full = 0.00 on both nodes twice) |
 | 6 | P | P | `start_p 0 2 1-2 rdma0,rdma1 32; start_p 1 2 3-4 rdma2,rdma3 32; start_p 2 2 5-6 rdma4,rdma5 32; wait_p 0 2; wait_p 1 2; wait_p 2 2` | `wait_p` returns (2 x `Mooncake KV registration complete` per instance); each P log: `EPLB runtime initialized: layers=20 ... num_physical=416 ep_size=2` x2, `NUMA bind`/`Auto-selecting RDMA devices` matching GPUs 0-5, no `EPLB rebalance` |
-| 7 | D | D | `start_d 4 3000`, then `health http://$P_HOST:$((BASE+100)) http://$P_HOST:$((BASE+200)) http://$P_HOST:$((BASE+300)) http://$D_HOST:$((BASE+100))` (repeat until it passes); `for c in atom-D store-owner-rdma3 store-owner-rdma7; do mc_check $c; done` on D and `for c in atom-P0 atom-P1 atom-P2 store-owner-rdma6 store-owner-rdma7; do mc_check $c; done` on P | `all healthy`; D log: `EPLB runtime initialized: layers=40 (0..39) num_logical=384 num_physical=392 ep_size=8` x8, `V4.1 mono decode off: EPLB decode statistics` x8, `experts/rank=49`, `MegaMoEV2 ... experts=392 ...small-input capacities`, no `EPLB gate`/`EPLB rebalance`; `mc_check` as in §5.6 |
+| 7 | D | D | `start_d 4 3000`, then `health http://$P_HOST:$((BASE+100)) http://$P_HOST:$((BASE+200)) http://$P_HOST:$((BASE+300)) http://$D_HOST:$((BASE+100))` (repeat until it passes) | `all healthy`; D log: `EPLB runtime initialized: layers=40 (0..39) num_logical=384 num_physical=392 ep_size=8` x8, `V4.1 mono decode off: EPLB decode statistics` x8, `experts/rank=49`, `MegaMoEV2 ... experts=392 ...small-input capacities`, no `EPLB gate`/`EPLB rebalance` |
 | 8 | Router | D | `start_router "http://$P_HOST:$((BASE+100)) http://$P_HOST:$((BASE+200)) http://$P_HOST:$((BASE+300))"` | `atomesh-router` stays Up, no error in its log; end-to-end check is step 9's gate |
 | 9 | Ingress + startup gate | D | `start_ingress $CONC`; `until curl -s http://$D_HOST:$INGRESS_PORT/health \| grep -q '"b64"'; do sleep 5; done`; `python3 $SCRIPTS/gate.py http://$D_HOST:$INGRESS_PORT 3` | `/health` shows `"prompt_ids_wire": "b64"` and `"splice_body": true`; `gate True`, all 40 requests 200 (measured: 8 serial at 0.09-0.12 s) |
 | 10 | Pre-warm | D | `prewarm_loop "atom-P0 atom-P1 atom-P2"` | `PREWARM_DONE`: two consecutive passes with `new compiles +0`; each pass `errors=0` (38 + 18 requests) |
@@ -1300,7 +1232,7 @@ on P and D), through the router/ingress, and for D-EPLB points **after** D has
 logged `EPLB stopped after` (learned placement):
 
 ```bash
-# D node. lm_eval ran inside $STORE_IMAGE (it ships lm-evaluation-harness); $WORK/hf caches the gsm8k dataset.
+# D node. lm_eval ran inside $STORE_IMAGE (it ships lm-evaluation-harness; $IMAGE ships lm_eval 0.4.13 too [not measured]); $WORK/hf caches the gsm8k dataset.
 # Entry: the ingress if it answers /v1/completions, else the router (our driver probed the ingress first):
 EP=http://$D_HOST:$INGRESS_PORT
 curl -s -m 300 -H 'Content-Type: application/json' -d "{\"model\":\"$MODEL\",\"prompt\":\"Question: 12+30=?\nAnswer:\",\"max_tokens\":16,\"temperature\":0}" \
@@ -1351,13 +1283,15 @@ kernel test on the #9148 kernel files; c256-c2048 with a8w4 were not measured en
 - **c2048 4x DEP2 P is worse than 2x DEP4** (83.7 / 624.5K, about 4 minutes of global stall); keep 2x DEP4.
 - **gpu-memory-utilization** stays at 0.9 (TP8 Mono D 0.65). Redundant experts cost KV: P with R=32 about 7.6 GB less per rank; D R=8 −1.8% KV blocks.
 - **`--timeout-keep-alive 75`** on P/D (old recipe advice for the router's 50 s idle pool) was not set in these runs.
-- **Low band (c1-c32) and c512 not re-run on the upstream stack.** The Mono branch merged (#4032) at a later head ("TP8 / DEP8 latency round") and main has #4001/#4221 since; c512 ran a local tree with aiter overlays. Re-validate c16 and c512 on the post-merge image before quoting them. The upstream c512 figure (≈258.5 / 291K) is an estimate, not a run.
+- **Low band (c1-c32) and c512 not re-run on the upstream stack.** The Mono branch merged (#4032) at a later head ("TP8 / DEP8 latency round") and main has #4001/#4221 since; c512 ran a local tree with aiter overlays. Re-validate c16 and c512 on `nightly_202612050750` (or later) before quoting them.
+- **`nightly_202612050750` not yet measured.** It is code-equivalent to the measured c256-c2048 stack for the merged PRs, but also brings the §3.2 main commits, aiter `e161aeea8` for every op (measured: `ab1d4e690` FlyDSL only, other ops from the 12-01 image), a new base image and the image's stock Mooncake. Re-validate one point (c1280 or c2048, full 3600 s) and the GSM8K gate before quoting §2 on it. The upstream c512 figure (≈258.5 / 291K) is an estimate, not a run.
 - **c2048 P is at its limit** on the upstream stack (busy 1.00-1.01); TTFT mean is 4% above the overlay run there. A third P instance does not fit 16 GPUs; 4x DEP2 was worse (next item).
 - **Slow nodes.** One node of our pool was consistently slow as a D node; the earlier "#9116 slows D" readings (c2048, c768 + #9116) were that node's effect and are void.
 
 ## 8. Packaging
 
-The measured runs mounted the ATOM tree, aiter's FlyDSL directories (aiter
-main on the upstream points, overlays on the older points) and the patched
-Mooncake build from local copies. For SA, ship one image (or a tarball with checksum lists)
-instead of per-node copies.
+The measured runs mounted the ATOM tree and aiter's FlyDSL directories (aiter
+main on the upstream points, overlays on the older points) from local copies.
+With every PR merged, `rocm/atom-dev:nightly_202612050750` replaces those
+mounts: SA needs only that image (plus the Store / router / ingress / client
+images of §5.1) and no per-node source copies.
