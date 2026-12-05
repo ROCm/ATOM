@@ -14,16 +14,18 @@ by hand, before and after, and kept only if it helps.
    the PR as it was at that head (`_asof.py`): only the reviews and comments written,
    and not edited since, at or before the head's commit time; the title and body of that
    time (the body is withheld when GitHub's edit history cannot say); open and unmerged;
-   and the base branch's tip of that time; the linked issue as it was then. For a K3 case
-   add `ATOM_REVIEW_BASE=<full sha of main:>`, the base tip the PR met, where the caller
-   that breaks is. The Scope line says it is a historical head (GitHub's file list is for
+   the base branch's tip of that time (`git rev-list -1 --first-parent --before=<the
+   head's commit time>` on the branch's tip), refused when it already holds the PR's own
+   merge commit; the linked issue as it was then. A K3 case's breaking caller is in that
+   base. The Scope line says it is a historical head (GitHub's file list is for
    the PR's current head, so it is not fetched, and git and `pr.diff` are compared alone);
    the API's raw records dated after the head never reach WORK. The agents work in a
    repository `fetch.sh` builds (`$WORK/repo`) holding only the objects of that head, that
    base tip and the heads of the reviews kept, with no remote, no FETCH_HEAD and no
-   reflog, and with this skill (without `evals/` and `reports/`) and `REVIEW.md` copied
-   in; each agent's sandbox (`_sandbox.sh`) holds that repository and not the checkout the
-   run started from, and `gh` in it has no token. GitHub itself answers as of today, so
+   reflog, and with this skill as it ships (`_asof.shipped`: without `evals/`, its tests
+   and `reports/`) and `REVIEW.md` copied in; each agent's sandbox (`_sandbox.sh`) holds
+   that repository and not the checkout the run started from, and `gh` in it has no
+   token. GitHub itself answers as of today, so
    the prompts tell the agents to make no GitHub lookup in a replay (K1's state of
    another PR, K5's CI runs); the sandbox shares the network, so nothing technically
    stops an anonymous one.
@@ -54,14 +56,15 @@ each row.
 
 ## Adding a case
 
-A case is held out: no shipped prose (`rules.md`, `SKILL.md`, `REVIEW.md`, `prompts/`,
-`references/`) names its PR, its `head` or `main` commit, or gives its answer --
-`check_prompts.py` refuses the numbers and commits. A miss written into `rules.md` as an
-example is retired from here; it cannot be both.
+A case is held out: nothing the replay hands the agents -- every file of the skill as it
+ships, and `REVIEW.md` -- names its PR (`#N`, `PR N`, `pull/N`, a URL), a commit its
+fields name (head, base or fix, by 7 or more hex digits) or a `file:line` it cites;
+`check_prompts.py` refuses each. The skill's tests are not shipped, so a test may cite a
+case. A miss written into `rules.md` as an example is not a case here; it cannot be both.
 
 Every miss a human or a later round finds goes in, with the head it was missed at, the
-`file:line` where the defect is, its `rules.md` family K class, how it was confirmed (the
-fixing commit, a CI log, a `git grep` on the base tip), and for K3 the `main:` commit
-whose caller breaks. Add a clean PR a few weeks after it merges, when
+`file:line` where the defect is, its `rules.md` family K class, and how it was confirmed
+(the fixing commit, a CI log, a `git grep` on the base tip of that time; for K3, that the
+breaking caller is in it). Add a clean PR a few weeks after it merges, when
 `gh api -X GET search/issues -f q='repo:ROCm/ATOM is:pr "#<N>"'` returns no PR but itself
 (no revert, no fix-up names it); record the date of that search.

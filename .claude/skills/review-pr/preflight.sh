@@ -12,7 +12,7 @@ chk() { if eval "$2" >/dev/null 2>&1; then echo "  ✅ $1"; ok=$((ok+1)); else e
 echo "=== atom-review-bot runner preflight (user=$(whoami)) ==="
 
 echo "[skill scripts present]"
-for s in fetch.sh triage.py _scope.py render.sh run_one.sh _lib.py _gates.py _collect.py _publish.py _notify.py _panel.py _atom_triage.py _asof.py _sandbox.sh; do
+for s in fetch.sh triage.py _scope.py render.sh run_one.sh _collect.py _publish.py _notify.py _panel.py _atom_triage.py _asof.py _sandbox.sh; do
   chk "$s present" "[ -f '$S/$s' ]" "missing $S/$s"
 done
 
@@ -84,12 +84,12 @@ chk "bwrap available ($(bwrap --version 2>/dev/null || echo none))" "command -v 
     "install bubblewrap (>= 0.4): every finder and verifier runs in its own bwrap sandbox"
 _sbx_dir=$(mktemp -d)
 if . "$S/_sandbox.sh" && sandbox_env; then
-  sandbox_argv "$_sbx_dir" "$_sbx_dir" "$(git -C "$S" rev-parse --show-toplevel)" 60
+  sandbox_argv "$_sbx_dir" "$(git -C "$S" rev-parse --show-toplevel)" 60
   chk "a sandbox opens (user, pid and mount namespaces)" '"${SBX[@]}" true 3>/dev/null' \
-      "bwrap cannot build it: a path in ATOM_SANDBOX_RO does not exist, or unprivileged user namespaces are off (kernel.unprivileged_userns_clone=1; AppArmor's apparmor_restrict_unprivileged_userns=0; a container needs a seccomp profile that permits them) -- run the SBX line of _sandbox.sh by hand to see bwrap's own message"
+      "bwrap or prlimit cannot build it: a path in ATOM_SANDBOX_RO does not exist, or unprivileged user namespaces are off (kernel.unprivileged_userns_clone=1; AppArmor's apparmor_restrict_unprivileged_userns=0; a container needs a seccomp profile that permits them) -- run the SBX line of _sandbox.sh by hand to see bwrap's own message"
   for _a in "${ATOM_REVIEW_AGENT:-claude-glm}" ${ATOM_REVIEW_REFUTER_AGENT:+"$ATOM_REVIEW_REFUTER_AGENT"}; do
     chk "agent starts inside the sandbox ($_a --version)" '"${SBX[@]}" "$_a" --version 3>/dev/null' \
-        "$_a does not start in the sandbox: bind where it is installed and configured with ATOM_SANDBOX_RO"
+        "$_a does not start in the sandbox: bind where it is installed and configured with ATOM_SANDBOX_RO, or raise ATOM_SANDBOX_AS / ATOM_SANDBOX_NPROC"
   done
 else
   echo "  ❌ the sandbox has no environment to start from (HOME unset or /)"; bad=$((bad+1))
@@ -113,11 +113,10 @@ chk "runner is a systemd service (survives reboot and crash)" \
     "a hand-started runner dies on the next reboot; the job then sits in 'queued' with no failure and no notification -- install it (sudo ./svc.sh install <user>) and add the Restart=always drop-in (RUNNER-SETUP.md section 5)"
 
 echo "[publish identity]"
-tok=""
-[ -n "${ATOM_BOT_TOKEN:-}" ] && tok="$ATOM_BOT_TOKEN"
-[ -z "$tok" ] && [ -n "${ATOM_BOT_TOKEN_FILE:-}" ] && tok="$(grep -oE '(ghp_|github_pat_)[A-Za-z0-9_]+' "${ATOM_BOT_TOKEN_FILE}" 2>/dev/null | tail -1)"
-if [ -n "$tok" ]; then
-  who="$(curl -s -m 12 -H "Authorization: token $tok" https://api.github.com/user 2>/dev/null | python3 -c 'import sys,json;print(json.load(sys.stdin).get("login",""))' 2>/dev/null)"
+# _publish.py's own token and its own question to GitHub: the token is read from the
+# credential store as _publish.py reads it, and never put on a command line.
+if [ -n "${ATOM_BOT_TOKEN:-}${ATOM_BOT_TOKEN_FILE:-}" ]; then
+  who="$(cd "$S" && python3 -c 'import _publish; print(((_publish._user() or {}).get("login") or "") if _publish.TOK else "")' 2>/dev/null)"
   chk "bot token valid (identity=${who:-?})" "[ -n '$who' ]" "ATOM_BOT_TOKEN(_FILE) invalid"
   # PYTHONPATH, because RUNNER-SETUP section 6 documents running this from the repo root,
   # where the import fails and `want` silently degrades to the default -- firing the

@@ -88,8 +88,9 @@ clause against the head: every claim (what changed, what is refused, what was me
 "addressed review", "round 3", stale SHAs or commit counts); no `[skip ci]`; every PR it
 calls pending still pending (`gh pr view <N> --json state`; in a replay GitHub answers as
 of today, so that check is not made and the verdict says so).
-A failure lands on main as its permanent description. The shape: two `[skip ci]`
-subjects in a squashed body reach main's commit message, and main runs no CI on it.
+A failure lands on main as its permanent description.
+Real example: ATOM#3615 squashed a commit list with two `[skip ci]` subjects into main's
+commit message, and main ran no CI on that commit.
 → `⚠️ PR body: "[quote]" is [false at head because file:line / history] — reword to "[proposal]"`
 
 **K2 — Text outside the diff that the diff makes false** ⚠️ (📝 when it changes nothing a user does)
@@ -99,9 +100,6 @@ changes or removes, run `git grep -n -w <name> <head>` over the whole tree -- `C
 docstrings of files the PR does not touch -- then READ every hit that is not code, and the
 comment around every code hit. A sentence that is now false is the finding; one that only
 mentions the name is not. A false default, refusal or remedy a user would follow is ⚠️.
-The shapes: a switch widened to more models while its documentation row and its
-definition's comment, both outside the diff, still name one; a changed failure rule while
-comments elsewhere still describe the old one; a lifted requirement a recipe still states.
 → `⚠️ [stale file]:[line] (outside this diff) says "[quote]", but [changed file]:[line] now [behaviour] — reword it to "[proposal]"`
 
 **K3 — Callers on the base branch's current tip of what the PR changes** 🔴/⚠️
@@ -111,13 +109,8 @@ signature or name the diff removes or changes, run `git grep -n -w <name> $(cat
 $WORK/base_head.txt)` (or grep `$WORK/merge-target/`, checked out there) -- the tip
 `fetch.sh` read from the API and fetched, not the merge base and never `origin/main`: a
 fork's `origin` is the fork, and a stacked PR's base is another branch. READ each call
-site, Rust and tests included (`object.__new__` / `Cls.__new__` builders skip a new
-`__init__` field). A caller the base gained since the PR branched, still on the old
-shape, is the finding.
-The shapes: main makes two arguments required while the PR is open, and the PR's new
-test calls the old signature; the PR's new `__init__` field breaks tests main added that
-build the object with `__new__`; the PR drops an argument a caller main gained still
-passes.
+site, Rust and tests included, and every place that builds the object. A caller the base
+gained since the PR branched, still on the old shape, is the finding.
 → `🔴 [caller]:[line] on the base tip calls [name]([old shape]) but [changed file]:[line] makes it [new shape] — [failure] once merged; update the caller`
 
 **K4 — A new guard, branch or wiring no CPU-lane test pins** ⚠️
@@ -128,8 +121,6 @@ behind a module-level `importorskip` of aiter/triton/flydsl, building its state 
 real constructor or handshake rather than setting a private field. For each field a new
 guard reads, name the production line that writes it (`git grep -n '<field> =' <head>`);
 none, or a constant in every build, means the guard is dead or decided at load.
-The shapes: guards whose tests arrive only after review; a `getattr` default no
-production path reaches.
 → `⚠️ [file]:[line] [guard] — no CPU-lane test fails without it; add one in [CPU-lane file] that goes through [real writer]`
 
 **K5 — The evidence is for this head and ran** ⚠️
@@ -144,8 +135,6 @@ not `<skipped>`. A new test file must also pass alone and in any
 order (no reliance on a module another test imported). For GPU numbers, accuracy runs
 and benchmarks, check the SHA they name is the head, or that `git diff <their-sha>
 <head>` does not touch the path they measure.
-The shape: a new test file skipped whole in `Run non-GPU unit tests` (`No module named
-'aiter'`), so the gates it was written for never ran in CI.
 → `⚠️ [test] did not run in [job] at [head] ([skip reason]) — load it under the CPU-lane stub so it runs`
 
 **K6 — Host cost on the default path** ⚠️
@@ -156,7 +145,8 @@ per step) and the shapes that pass it -- per-call imports, `triton.cdiv` /
 `next_power_of_2` on the host, kwargs dicts built per layer, capability queries asked
 every step, an expensive gate term before a cheap one. Unmeasured, ask for one same-node
 A/B rather than assert a cost.
-The shape: Triton host helpers run every draft step.
+Real example: ATOM#3723 ran `triton.cdiv` and `triton.next_power_of_2` on the host every
+draft step, about 7 µs a step, found only in a later round.
 → `⚠️ [file]:[line] runs [work] every [step/layer] on the default path (~[x] µs/step) — decide it once at [init/bind]`
 
 **K7 — Shared code gains one mode's, one model's or one flag's state** ⚠️
@@ -166,8 +156,6 @@ block manager, IO processor, common layer, connector base), ask who reads it: `g
 feature's module behind a generic hook (registry, strategy, admission list). Same for a
 `getattr`/`hasattr` default only a test fake needs (`git grep -n <field> <head> --
 tests`). (aiter probed or its dispatch rule copied is K9.)
-The shape: a shared class gains a field for one mode, and unrelated test fakes are
-patched to carry it.
 → `⚠️ [file]:[line] adds [field/branch] to shared [class] for [mode] only — move it to [module] behind [hook]`
 
 **K8 — The bug is a class: every instance, every path that carries it** ⚠️

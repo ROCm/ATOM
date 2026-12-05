@@ -144,8 +144,8 @@ def pr(tmp_path):
 
 
 def test_nothing_dated_after_the_head_survives(pr):
-    root, work, head, on_time, _ = pr
-    _asof.rewrite(work, raw_of(work), head, root)
+    root, work, head, on_time, later = pr
+    _asof.rewrite(work, raw_of(work), head, root, later)
     meta = json.loads((work / "pr_meta.json").read_text())
     assert meta["headRefOid"] == head and meta["asOf"]["base"] == on_time
     assert "f" * 40 not in json.dumps(meta), "the PR's current head is not kept"
@@ -177,14 +177,14 @@ def test_nothing_dated_after_the_head_survives(pr):
 
 
 def test_an_issue_opened_after_the_head_is_dropped(pr):
-    root, work, head, _, _ = pr
+    root, work, head, _, later = pr
     raw = json.loads((raw_of(work) / _asof.ISSUE_RAW).read_text())
     raw["createdAt"] = iso(HEAD_AT + 60)
     (raw_of(work) / _asof.ISSUE_RAW).write_text(json.dumps(raw), encoding="utf-8")
-    line = _asof.rewrite(work, raw_of(work), head, root)
+    line = _asof.rewrite(work, raw_of(work), head, root, later)
     assert not (work / _asof.LINKED).exists() and "opened after the head" in line
     (raw_of(work) / _asof.ISSUE_RAW).write_text("{}", encoding="utf-8")
-    assert "linked issue none" in _asof.rewrite(work, raw_of(work), head, root)
+    assert "linked issue none" in _asof.rewrite(work, raw_of(work), head, root, later)
 
 
 def test_a_record_dated_exactly_at_the_head_is_kept():
@@ -195,27 +195,79 @@ def test_a_record_dated_exactly_at_the_head_is_kept():
 def test_the_base_tip_follows_the_first_parent(pr, tmp_path):
     """A side branch merged into main after the head, with a commit dated before it,
     was not main's tip at the head."""
-    root, work, head, on_time, _ = pr
+    root, _, _, on_time, _ = pr
     run(root, "checkout", "-q", "-b", "side", on_time)
     commit(root, "side.py", HEAD_AT - 60)
     run(root, "checkout", "-q", "main")
     run(root, "merge", "-q", "--no-ff", "-m", "merge", "side", at=HEAD_AT + 2 * DAY)
-    meta = json.loads((work / "pr_meta.json").read_text())
-    meta["baseRefOid"] = run(root, "rev-parse", "HEAD")
-    assert _asof.base_at(root, dict(meta, headRefOid=head), HEAD_AT, "") == on_time
+    tip = run(root, "rev-parse", "HEAD")
+    assert _asof.base_at(root, tip, HEAD_AT, None) == on_time
 
 
-def test_a_pinned_base_wins(pr):
-    root, work, head, _, later = pr
-    _asof.rewrite(work, raw_of(work), head, root, later)
+def test_a_base_that_already_holds_the_merge_commit_is_refused(pr):
+    """The PR's own merge commit, dated at or before the head (a squash of an older
+    head, a clock skew), in the base of that time: the replay would read its answer."""
+    root, work, head, on_time, later = pr
+    with pytest.raises(_asof._scope.ScopeError, match="already holds the PR's merge"):
+        _asof.base_at(root, later, HEAD_AT, on_time)
     meta = json.loads((work / "pr_meta.json").read_text())
-    assert meta["baseRefOid"] == later
+    meta["mergeCommit"] = {"oid": on_time}
+    (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    assert (
+        _asof.main(["rewrite", str(work), str(raw_of(work)), head, str(root), later])
+        == 1
+    )
+
+
+def test_a_merge_commit_git_cannot_place_is_refused(pr):
+    root, _, _, _, later = pr
+    with pytest.raises(_asof._scope.ScopeError):
+        _asof.base_at(root, later, HEAD_AT, "e" * 40)
+
+
+def test_no_commit_of_the_branch_before_the_head_is_refused(pr):
+    root, _, _, _, later = pr
+    with pytest.raises(_asof._scope.ScopeError, match="dated before the head"):
+        _asof.base_at(root, later, T0 - DAY, None)
+
+
+def test_a_replay_ships_the_skill_without_its_cases_tests_and_reports(tmp_path):
+    skill, dest = tmp_path / "review-pr", tmp_path / "out"
+    for rel in (
+        "SKILL.md",
+        "rules.md",
+        "prompts/worker.md",
+        "_panel.py",
+        "run_one.sh",
+        "evals/cases.yaml",
+        "evals/README.md",
+        "reports/PR-1/card.md",
+        "_panel_test.py",
+        "_panel_test.sh",
+        "selftest.sh",
+        "testdata/x.diff",
+        "__pycache__/_panel.cpython-311.pyc",
+        "scripts/__pycache__/a.pyc",
+    ):
+        (skill / rel).parent.mkdir(parents=True, exist_ok=True)
+        (skill / rel).write_text(rel, encoding="utf-8")
+    (skill / "run_one.sh").chmod(0o755)
+    _asof.ship(skill, dest)
+    got = sorted(str(p.relative_to(dest)) for p in dest.rglob("*") if p.is_file())
+    assert got == [
+        "SKILL.md",
+        "_panel.py",
+        "prompts/worker.md",
+        "rules.md",
+        "run_one.sh",
+    ]
+    assert os.access(dest / "run_one.sh", os.X_OK), "modes are kept"
 
 
 def test_no_edit_history_withholds_the_body(pr):
-    root, work, head, _, _ = pr
+    root, work, head, _, later = pr
     (raw_of(work) / _asof.EDITS).unlink()
-    line = _asof.rewrite(work, raw_of(work), head, root)
+    line = _asof.rewrite(work, raw_of(work), head, root, later)
     meta = json.loads((work / "pr_meta.json").read_text())
     assert meta["body"] == "" and "withheld" in line
 

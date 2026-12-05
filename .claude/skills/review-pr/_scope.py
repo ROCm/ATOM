@@ -16,14 +16,13 @@ At a head given explicitly (ATOM_REVIEW_HEAD, an eval case's historical head:
 pr_meta.json carries `asOf`) GitHub's list would be the PR's current head's, so fetch.sh
 does not fetch it; only git and pr.diff are compared, and the line says so.
 
-The round comes from the REST reviews fetch.sh saved (reviews.jsonl). The reviews this
-skill posted count: by the login _publish.py posts under (_identity.login(), from
-ATOM_BOT_LOGIN), and by a maintainer who ran it by hand (SKILL.md posts card.md, block
-and all, as them): a review whose author_association is OWNER, MEMBER or COLLABORATOR,
-by someone other than the PR's author, counts only with a valid block. Each is on a
-head other than this one (GitHub's `commit_id`), its hidden block (_panel.carried) for
-this PR at that head. The round is one more than the distinct heads such reviews read.
-From round 2
+The round comes from the REST reviews fetch.sh saved (reviews.jsonl), and only from
+the reviews of the login _publish.py posts under (_identity.is_bot: ATOM_BOT_LOGIN,
+compared as GitHub compares logins). No other account's review counts, a maintainer's
+or one KNOWN lists included: a block anyone else writes is text, and the round and
+the findings it carries are the bot's alone. A review counts on a head other than this
+one (GitHub's `commit_id`), with its hidden block (_panel.carried) for this PR at that
+head. The round is one more than the distinct heads such reviews read. From round 2
 the reviewer reads `git range-diff <old merge base>..<old head> <merge base>..<head>`
 (range_diff.txt), which holds across a rebase, and a finding outside the files that
 delta touches must be marked `missed` (_panel.py). The open findings of the last round
@@ -103,10 +102,6 @@ def name_status(raw):
         out[f[i + 2] if two else f[i + 1]] = f[i][0]
         i += 3 if two else 2
     return out
-
-
-# Who may post a round by hand besides the bot (GitHub's author_association).
-MAINTAINERS = ("OWNER", "MEMBER", "COLLABORATOR")
 
 
 def historical(meta):
@@ -192,24 +187,15 @@ def block(review, meta):
 
 def mine(meta, rows):
     """[(review, block or None)], oldest first, on a head other than this one: every
-    review by the login _publish.py posts under (_identity.login()), and a maintainer's
-    that is not the author's and carries a valid block. No other account counts,
-    including the self-trigger list _identity.KNOWN."""
-    me, head = _identity.login(), meta.get("headRefOid") or ""
-    author = (meta.get("author") or {}).get("login")
+    review by the login _publish.py posts under (_identity.is_bot), and no other."""
+    head = meta.get("headRefOid") or ""
     out = []
     for review in rows:
         oid = review.get("commit_id")
         if not isinstance(oid, str) or not oid or oid == head:
             continue
-        data = block(review, meta)
-        by_hand = (
-            data
-            and review.get("author_association") in MAINTAINERS
-            and review.get("user") != author
-        )
-        if review.get("user") == me or by_hand:
-            out.append((review, data))
+        if _identity.is_bot(review.get("user")):
+            out.append((review, block(review, meta)))
     return out
 
 

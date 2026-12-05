@@ -10,10 +10,14 @@ where each finding lands:
 1. open a pending review on the head the verdict was decided at (REST, no event);
 2. for each finding on a line of the head, add one thread at its `file` and `line`
    (GraphQL addPullRequestReviewThread). GitHub takes a thread on a line of the diff
-   and refuses any other; a refused finding goes in the summary instead, with a
-   permalink to its line. A finding at the base tip (a K3 caller the base gained) and
-   the PR text are never threads: the summary carries them, the former linked at the
-   base tip;
+   and refuses any other (an error on the mutation itself); a refused finding goes in
+   the summary instead, with a permalink to its line. An answer that is neither -- no
+   answer, or none GitHub would give -- is not taken for a refusal: the review's own
+   threads are read back, and the finding is inline exactly when one of them is it, so
+   nothing is posted twice. A finding at the base tip (a K3 caller the base gained)
+   and the PR text are never threads: the summary carries them, the former linked at
+   the base tip. Findings still open from an earlier round are listed in the summary,
+   apart from the new ones;
 3. submit it with the summary (REST, event COMMENT). Anything that fails after step 1
    deletes the pending review, so nothing half-posted stays behind.
 
@@ -28,13 +32,17 @@ had exited, sandboxed, before the gate ran, and none of them could write the rep
 (run_one.sh, _sandbox.sh).
 
 Rules:
-  - no verdict.json                   -> SKIP: _panel.py's gate did not run
-  - PR merged or closed               -> SKIP: a follow-up is not a PR review
-  - already posted (same head, marker) -> SKIP: do not repost
-  - otherwise                         -> POST, 🔴 BLOCK too (with a warning annotation)
-The token is ATOM_BOT_TOKEN, else the one in ATOM_BOT_TOKEN_FILE; it must belong to
-ATOM_BOT_LOGIN's account (_identity), checked with GitHub before anything is posted.
-Dry run by default; --post posts.
+  - no verdict.json        -> SKIP: _panel.py's gate did not run
+  - PR merged or closed    -> SKIP: a follow-up is not a PR review
+  - already posted         -> SKIP: a review by the bot's login at this head (GitHub's
+                              author and commit_id), or an issue comment the bot wrote
+                              that carries its marker for this head; every page read
+  - otherwise              -> POST, 🔴 BLOCK too (with a warning annotation)
+Nobody else's text decides "already posted": a marker anyone can type is not one.
+The token is ATOM_BOT_TOKEN, else the github.com password in the git credential store
+ATOM_BOT_TOKEN_FILE names; it must belong to ATOM_BOT_LOGIN's account (_identity),
+checked with GitHub before anything is posted, and it reaches curl on stdin, never on
+its command line. Dry run by default; --post posts.
 
 The review summary ends with the marker, then the hidden block:
   <!-- <bot-login> review pr=<pr> head=<sha> -->
@@ -44,7 +52,6 @@ import argparse
 import json
 import os
 import pathlib
-import re
 import subprocess
 import sys
 import urllib.parse
@@ -61,6 +68,8 @@ BOT = _identity.login()
 CLAUSE = 110
 # GitHub refuses a review body over 65536 characters, and with it the whole review.
 BODY_CAP = 60000
+# GitHub's largest page; a list is read page by page until one comes back short.
+PAGE = 100
 # One thread on one line of the head; GitHub refuses it when that line is not in the
 # diff, and says so in `errors`.
 THREAD = """
@@ -70,35 +79,41 @@ mutation($review: ID!, $path: String!, $line: Int!, $body: String!) {
     thread { id }
   }
 }"""
+# The threads a review holds, read back when GitHub's answer to adding one was lost.
+THREADS = """
+query($review: ID!) {
+  node(id: $review) {
+    ... on PullRequestReview { comments(first: 100) { nodes { path line body } } }
+  }
+}"""
+# Where GitHub puts its refusal of the mutation: an error on that field.
+REFUSED = ["addPullRequestReviewThread"]
 
 
 def _token():
-    """ATOM_BOT_TOKEN, else the last GitHub token in ATOM_BOT_TOKEN_FILE, else ''."""
+    """ATOM_BOT_TOKEN, else the github.com token of the credential store
+    ATOM_BOT_TOKEN_FILE names (_identity.credential), else ''."""
     tok = os.environ.get("ATOM_BOT_TOKEN", "").strip()
     path = os.environ.get("ATOM_BOT_TOKEN_FILE")
     if tok or not path:
         return tok
-    try:
-        found = re.findall(
-            r"(?:ghp_|github_pat_)\w+", pathlib.Path(path).read_text(encoding="utf-8")
-        )
-    except OSError:
-        return ""
-    return found[-1] if found else ""
+    return _identity.credential(path)
 
 
 TOK = _token()
 
 
 def _curl(url, method, body, accept="application/vnd.github+json"):
+    """GitHub's answer, parsed, or None. The token is a header curl reads from stdin
+    (`-H @-`), so no process listing shows it."""
     cmd = ["curl", "-s", "-m", "25", "-X", method, "-H", f"Accept: {accept}"]
-    if TOK:
-        cmd += ["-H", f"Authorization: token {TOK}"]
+    cmd += ["-H", "@-"]
     if body is not None:
         cmd += ["-H", "Content-Type: application/json", "-d", json.dumps(body)]
+    auth = f"Authorization: token {TOK}\n" if TOK else ""
     try:
         out = subprocess.run(
-            [*cmd, url], capture_output=True, text=True, check=False
+            [*cmd, url], input=auth, capture_output=True, text=True, check=False
         ).stdout
         return json.loads(out or "null")
     except (ValueError, OSError):
@@ -108,6 +123,20 @@ def _curl(url, method, body, accept="application/vnd.github+json"):
 def _api(path, method="GET", body=None):
     """GitHub's REST answer for this repository's `path`, parsed, or None."""
     return _curl(f"https://api.github.com/repos/{REPO}/{path}", method, body)
+
+
+def _pages(path):
+    """Every row of a list endpoint, page by page; None when a page is not a list,
+    since a list cut short is not a shorter list."""
+    rows, page = [], 1
+    while True:
+        got = _api(f"{path}?per_page={PAGE}&page={page}")
+        if not isinstance(got, list):
+            return None
+        rows += got
+        if len(got) < PAGE:
+            return rows
+        page += 1
 
 
 def _user():
@@ -164,7 +193,8 @@ def clause(finding):
 
 def build_body(pr, v, inline, loose):
     """The review summary: the verdict and its lines, an index of the findings on
-    threads, every other finding in full with its permalink, the marker, the block."""
+    threads, every other finding in full with its permalink, the findings still open
+    from an earlier round, the marker, the block."""
     head = [v["review"], f"**{v['what']}**"]
     lines = [v.get("coverage"), v.get("scope"), v["validation"], *v.get("notes", [])]
     head += [x for x in lines if x]
@@ -185,7 +215,9 @@ def build_body(pr, v, inline, loose):
     # The URL alone on its own line: GitHub expands a bare blob permalink into the code
     # it points at only when nothing shares the line with it.
     shown = ["\n\n".join(x for x in (f["text"], permalink(f)) if x) for f in loose]
-    tail.append(f"<!-- {BOT} review pr={pr} head={v['head']} -->")
+    if v.get("still_open"):
+        tail.append("\n".join([_panel.STILL_OPEN, *v["still_open"]]))
+    tail.append(f"<!-- {marker(pr, v['head'])} -->")
     if v.get("carry"):
         # Last, so the next round finds it after its one marker (_panel.carried).
         tail.append(_panel.carry_line(v["carry"]))
@@ -228,18 +260,31 @@ def plan(pr, v):
     }
 
 
-def reviews(pr):
-    out = _api(f"pulls/{pr}/reviews?per_page=100")
-    return out if isinstance(out, list) else []
+def marker(pr, sha):
+    """What the bot writes in a review it posts, and once wrote in an issue comment."""
+    return f"{BOT} review pr={pr} head={sha}"
+
+
+def by_bot(row):
+    return isinstance(row, dict) and _identity.is_bot(
+        (row.get("user") or {}).get("login")
+    )
 
 
 def already_posted(pr, sha):
-    """Whether this bot already posted for this head, by marker, in a review or (as it
-    once did) an issue comment, under any login it has spoken as (_identity)."""
-    marks = _identity.markers(pr, sha)
-    comments = _api(f"issues/{pr}/comments?per_page=100")
-    rows = reviews(pr) + (comments if isinstance(comments, list) else [])
-    return any(m in (c.get("body") or "") for c in rows for m in marks)
+    """Whether the bot already posted for this head: a submitted review it wrote on this
+    commit (GitHub's author and commit_id), or an issue comment it wrote with its marker
+    for this head (as it once posted). Every page of both is read; one that cannot be
+    read counts as posted, so an unreadable list never posts a review twice."""
+    reviews, comments = _pages(f"pulls/{pr}/reviews"), _pages(f"issues/{pr}/comments")
+    if reviews is None or comments is None:
+        return True
+    if any(
+        by_bot(r) and r.get("commit_id") == sha and r.get("state") != "PENDING"
+        for r in reviews
+    ):
+        return True
+    return any(by_bot(c) and marker(pr, sha) in (c.get("body") or "") for c in comments)
 
 
 def decide(pr):
@@ -257,7 +302,7 @@ def decide(pr):
         state = "merged" if pull.get("merged_at") else pull.get("state")
         return "SKIP", f"PR already {state} (a follow-up is not a PR review)"
     if already_posted(pr, v["head"]):
-        return "SKIP", f"same head {v['head'][:9]} already posted (marker hit)"
+        return "SKIP", f"head {v['head'][:9]} already posted by {BOT}, or unreadable"
     return "POST", "postable"
 
 
@@ -268,7 +313,7 @@ def identity_ok():
     if not TOK:
         return False, "no token: set ATOM_BOT_TOKEN or ATOM_BOT_TOKEN_FILE"
     who = (_user() or {}).get("login") or ""
-    if who.lower() == BOT.lower():
+    if _identity.is_bot(who):
         return True, ""
     return False, (
         f"the token belongs to {who or '<unknown>'}, but ATOM_BOT_LOGIN says {BOT}; "
@@ -278,7 +323,9 @@ def identity_ok():
 
 
 def add_thread(review_node, finding):
-    """True when GitHub took the finding as a thread on its line."""
+    """True when the finding is a thread of the review on its line: GitHub took it, or
+    -- its answer lost -- the review's threads, read back, hold it. A refusal (GitHub's
+    error on the mutation) is False."""
     r = _graphql(
         THREAD,
         {
@@ -288,16 +335,34 @@ def add_thread(review_node, finding):
             "body": finding["text"],
         },
     )
-    data = (r or {}).get("data") if isinstance(r, dict) else None
-    made = (data or {}).get("addPullRequestReviewThread") or {}
-    return bool((made.get("thread") or {}).get("id"))
+    made = ((r or {}).get("data") or {}) if isinstance(r, dict) else {}
+    if ((made.get("addPullRequestReviewThread") or {}).get("thread") or {}).get("id"):
+        return True
+    errors = r.get("errors") if isinstance(r, dict) else None
+    if isinstance(errors, list) and any(
+        isinstance(e, dict) and e.get("path") == REFUSED for e in errors
+    ):
+        return False
+    return holds(review_node, finding)
+
+
+def holds(review_node, finding):
+    """Whether the review's threads, read back, include this finding at its line."""
+    r = _graphql(THREADS, {"review": review_node})
+    node = ((r or {}).get("data") or {}).get("node") if isinstance(r, dict) else None
+    nodes = ((node or {}).get("comments") or {}).get("nodes") or []
+    want = (finding["file"], finding["line"], finding["text"])
+    return any(
+        isinstance(c, dict) and (c.get("path"), c.get("line"), c.get("body")) == want
+        for c in nodes
+    )
 
 
 def drop_pending(pr):
-    """Delete this account's pending review on the PR, if one was left behind: GitHub
-    allows one, and a run killed mid-post would otherwise block every later one."""
-    for r in reviews(pr):
-        if r.get("state") == "PENDING" and isinstance(r.get("id"), int):
+    """Delete the bot's pending review on the PR, if one was left behind: GitHub allows
+    one, and a run killed mid-post would otherwise block every later one."""
+    for r in _pages(f"pulls/{pr}/reviews") or []:
+        if by_bot(r) and r.get("state") == "PENDING" and isinstance(r.get("id"), int):
             _api(f"pulls/{pr}/reviews/{r['id']}", method="DELETE")
 
 

@@ -17,28 +17,31 @@ or before it:
   `updated_at`: a comment written earlier and edited later carries the later text);
 - the title: GitHub's issue timeline records every rename with its old and new title,
   so the title at the cutoff is the old title of the first rename after it;
-- the body: GraphQL `userContentEdits` holds each edit's full text (`diff`; on #4082
-  the newest equals the current body). The body at the cutoff is the newest edit at or
-  before it, else the oldest record (the text before the first edit). When the history
-  is missing or longer than one page, the body is withheld, not guessed;
+- the body: GraphQL `userContentEdits` holds each edit's full text (`diff`; the newest
+  equals the current body). The body at the cutoff is the newest edit at or before it,
+  else the oldest record (the text before the first edit). When the history is missing
+  or longer than one page, the body is withheld, not guessed;
 - the state: open, not merged; labels, which carry no dates here, are dropped;
 - the linked issue (GitHub's `closingIssuesReferences`): dropped when it was opened
   after the cutoff, else its title and body at the cutoff, found the same way;
-- the base tip: ATOM_REVIEW_BASE when the case pins one (a K3 case's `main:`), else
-  the last first-parent commit of the PR's base at or before the cutoff
-  (`git rev-list --first-parent --until`).
+- the base tip: the last first-parent commit of the base branch's tip today dated at
+  or before the cutoff (`git rev-list -1 --first-parent --before`), and never one that
+  holds the PR's own merge commit (`mergeCommit`): a replay of a PR whose answer is
+  already merged into its base is refused, not scored.
 
 pr_meta.json then names that head as headRefOid and records the cutoff in `asOf`;
 the PR's current head is not kept.
 
 Commits need no filter, but the repository holding them does: fetch.sh gives the
 agents a repository (`$WORK/repo`) with only the objects the head, that base tip and
-the heads of the kept reviews reach.
+the heads of the kept reviews reach, and the skill as it ships (shipped(): without its
+eval cases, its tests and its reports).
 """
 
 import datetime
 import json
 import pathlib
+import shutil
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -101,24 +104,32 @@ def read_jsonl(path):
     return [json.loads(line) for line in text.splitlines() if line.strip()]
 
 
-def base_at(root, meta, limit, pinned):
-    """The base tip at the cutoff, or the pinned one."""
-    if pinned:
-        return pinned
-    tip = meta["baseRefOid"]
-    out = _scope.git(
-        root, "rev-list", "-1", "--first-parent", f"--until=@{limit}", tip
-    ).decode()
-    return (
-        out.strip()
-        or _scope.git(root, "merge-base", tip, meta["headRefOid"]).decode().strip()
+def base_at(root, tip, limit, merged):
+    """The base tip at the cutoff: the last first-parent commit of `tip` dated at or
+    before it. ScopeError when there is none, or when it holds `merged`, the PR's own
+    merge commit (an unreadable ancestry is refused too)."""
+    base = _scope.git(
+        root, "rev-list", "-1", "--first-parent", f"--before=@{limit}", tip
     )
+    base = base.decode().strip()
+    if not base:
+        raise _scope.ScopeError(f"no commit of {tip[:12]} is dated before the head")
+    if (
+        merged
+        and _scope.git(root, "merge-base", merged, base).decode().strip() == merged
+    ):
+        raise _scope.ScopeError(
+            f"the base tip of that time, {base[:12]}, already holds the PR's merge "
+            f"commit {merged[:12]}: the replay would read its own answer"
+        )
+    return base
 
 
-def rewrite(work, raw, head, root, pinned=""):
+def rewrite(work, raw, head, root, tip):
     """Rewrite pr_meta.json, reviews.jsonl and review_comments.json in `work` as of
-    `head`, from them and the raw records in `raw`; write pr_issue.json; return the
-    summary line fetch.sh prints."""
+    `head`, from them and the raw records in `raw`, with the base tip of that time on
+    the base branch's `tip`; write pr_issue.json; return the summary line fetch.sh
+    prints."""
     work, raw = pathlib.Path(work), pathlib.Path(raw)
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     limit = int(_scope.git(root, "show", "-s", "--format=%ct", head).decode().strip())
@@ -134,7 +145,7 @@ def rewrite(work, raw, head, root, pinned=""):
     comments = {
         c["node_id"] for c in kept(read_jsonl(raw / ISSUE), "updated_at", limit)
     }
-    base = base_at(root, meta, limit, pinned)
+    base = base_at(root, tip, limit, (meta.get("mergeCommit") or {}).get("oid"))
     mbase = _scope.git(root, "merge-base", base, head).decode().strip()
     cutoff = datetime.datetime.fromtimestamp(limit, datetime.timezone.utc).isoformat()
     meta.update(
@@ -185,15 +196,47 @@ def save(path, data):
     pathlib.Path(path).write_text(json.dumps(data), encoding="utf-8")
 
 
+# What a replay does not copy of the skill: its eval cases and archived reports, and its
+# tests, which may name an eval case (check_prompts.py scans the rest).
+NOT_SHIPPED_DIRS = ("evals", "reports", "testdata", "__pycache__")
+
+
+def shipped(skill):
+    """The skill's files a replay copies, relative to `skill`, sorted."""
+    skill = pathlib.Path(skill)
+    out = []
+    for path in sorted(skill.rglob("*")):
+        rel = path.relative_to(skill)
+        if not path.is_file() or rel.parts[0] in NOT_SHIPPED_DIRS:
+            continue
+        if "__pycache__" in rel.parts or path.stem.endswith("_test"):
+            continue
+        if path.name == "selftest.sh":
+            continue
+        out.append(rel)
+    return out
+
+
+def ship(skill, dest):
+    """Copy shipped(skill) into `dest`, modes kept."""
+    for rel in shipped(skill):
+        (pathlib.Path(dest) / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(pathlib.Path(skill) / rel, pathlib.Path(dest) / rel)
+
+
 def main(argv):
-    """<work> <raw records dir> <head> <git-root> [pinned base]"""
-    if len(argv) not in (4, 5):
+    """rewrite <work> <raw records dir> <head> <git-root> <base branch tip>
+    | ship <skill dir> <destination>"""
+    if len(argv) == 3 and argv[0] == "ship":
+        ship(argv[1], argv[2])
+        return 0
+    if len(argv) != 6 or argv[0] != "rewrite":
         print(main.__doc__, file=sys.stderr)
         return 2
     try:
-        print(rewrite(*argv))
+        print(rewrite(*argv[1:]))
     except (OSError, ValueError, KeyError, _scope.ScopeError) as exc:
-        print(f"cannot rebuild the PR as of {argv[2]}: {exc}", file=sys.stderr)
+        print(f"cannot rebuild the PR as of {argv[3]}: {exc}", file=sys.stderr)
         return 1
     return 0
 

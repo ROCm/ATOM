@@ -247,32 +247,91 @@ def check_publish_has_bot_env():
     return 0
 
 
-def check_evals_held_out():
-    """An eval case scores the skill only while the skill does not hold its answer. No
-    case's PR number (`#N`), head or main commit may appear in the prose the reviewer
-    reads: rules.md, SKILL.md, REVIEW.md, prompts/ and references/. A miss becomes either
-    an eval case or a rules.md example, never both (SKILL.md)."""
+# A commit named by 7 to 40 hex digits, and a file:line, wherever a case's text names one.
+HEX = re.compile(r"\b[0-9a-f]{7,40}\b")
+SITE = re.compile(r"[\w./-]+\.\w+:\d+")
+SHA_MIN = 7
+
+
+def eval_cases(data):
+    """(cases, problems) of cases.yaml as loaded: its `misses` and `clean` rows, each
+    with a PR number. `responses` are authors' answers on live PRs, not cases."""
+    rows, bad = [], []
+    data = data if isinstance(data, dict) else {}
+    for group in ("misses", "clean"):
+        for n, case in enumerate(data.get(group) or [], 1):
+            if isinstance(case, dict) and type(case.get("pr")) is int:
+                rows.append(case)
+            else:
+                bad.append(f"{group}[{n}] has no PR number")
+    return rows, bad
+
+
+def case_marks(case):
+    """(the PR number's every form, the commits, the file:line sites) a case names:
+    #N, PR N, pull/N and issues/N, as in URLs; every 7+ hex commit in any of its fields
+    (head, base, the fix); every file:line, and its file's base name with the line."""
+    number = re.compile(
+        rf"(?:#|\bPRs?\W{{0,2}}|\bpulls?/|\bissues/){case['pr']}(?!\d)", re.I
+    )
+    text = " ".join(str(v) for v in case.values())
+    shas = set(HEX.findall(text))
+    sites = set()
+    for site in SITE.findall(text):
+        sites |= {site, site.rsplit("/", 1)[-1]}
+    return number, shas, sites
+
+
+def leaks(line, number, shas, sites):
+    """What of one case a line of shipped text names."""
+    found = ["its PR number"] if number.search(line) else []
+    for token in HEX.findall(line):
+        found += [
+            sha
+            for sha in shas
+            if min(len(token), len(sha)) >= SHA_MIN
+            and (sha.startswith(token) or token.startswith(sha))
+        ]
+    found += [site for site in sites if site in line]
+    return found
+
+
+def check_evals_held_out(skill=HERE, review=HERE.parents[2] / "REVIEW.md"):
+    """An eval case scores the skill only while the skill does not hold its answer.
+    Nothing the replay hands its agents -- every file of the skill as it ships
+    (_asof.shipped: not evals/, not its tests, not its reports) and REVIEW.md -- may
+    name a case: its PR number in any form, any commit it names (head, base or fix) by
+    7 or more hex digits, or a file:line it cites. A miss is either an eval case or a
+    rules.md example, never both."""
     y = _yaml()
-    cases = HERE / "evals" / "cases.yaml"
+    cases = skill / "evals" / "cases.yaml"
     if y is None or not cases.exists():
         why = "PyYAML is not installed" if y is None else "no evals/cases.yaml"
         print(f"\u23ed\ufe0f  check_evals_held_out: skipped \u2014 {why}")
         return 0
-    rows = [c for group in y.safe_load(cases.read_text(encoding="utf-8")).values()
-            for c in (group or [])]
-    marks = {f"#{c['pr']}": re.compile(rf"#{c['pr']}\b") for c in rows}
-    marks.update({str(c[k]): re.compile(re.escape(str(c[k])))
-                  for c in rows for k in ("head", "main") if c.get(k)})
-    prose = [HERE / "rules.md", HERE / "SKILL.md", HERE.parents[2] / "REVIEW.md"]
-    prose += sorted((HERE / "prompts").glob("*.md")) + sorted((HERE / "references").glob("*"))
-    hits = [f"{f.name}:{n} names {mark}"
-            for f in prose if f.is_file()
-            for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1)
-            for mark, pat in marks.items() if pat.search(line)]
-    if hits:
-        print(f"\u274c eval cases are named in the reviewer's prose: {'; '.join(hits[:5])}")
+    import _asof
+
+    rows, bad = eval_cases(y.safe_load(cases.read_text(encoding="utf-8")))
+    if bad:
+        print(f"\u274c evals/cases.yaml: {'; '.join(bad)}")
         return 1
-    print(f"\u2705 no eval case ({len(rows)}) is named in the reviewer's prose")
+    marks = [(c["pr"], case_marks(c)) for c in rows]
+    files = [skill / rel for rel in _asof.shipped(skill)]
+    files += [review] if review.is_file() else []
+    hits = []
+    for path in files:
+        text = path.read_bytes().decode("utf-8", "replace")
+        for n, line in enumerate(text.splitlines(), 1):
+            for pr, (number, shas, sites) in marks:
+                hits += [
+                    f"{path.name}:{n} names {what} of case {pr}"
+                    for what in leaks(line, number, shas, sites)
+                ]
+    if hits:
+        print(f"\u274c eval cases are named in what the reviewer reads: {'; '.join(hits[:5])}")
+        return 1
+    print(f"\u2705 no eval case ({len(rows)}) is named in what the reviewer reads "
+          f"({len(files)} files)")
     return 0
 
 
@@ -492,9 +551,13 @@ def check_anchors_are_structured():
         return []
 
     def graphql(query, variables):
+        if "path" not in variables:  # the review's threads, read back: none
+            return {"data": {"node": {"comments": {"nodes": []}}}}
         offered.append((variables["path"], variables["line"]))
-        took = offered[-1] == ("x.py", 11)
-        return {"data": {"addPullRequestReviewThread": {"thread": {"id": "T"}} if took else None}}
+        if offered[-1] == ("x.py", 11):
+            return {"data": {"addPullRequestReviewThread": {"thread": {"id": "T"}}}}
+        return {"data": {"addPullRequestReviewThread": None},
+                "errors": [{"path": ["addPullRequestReviewThread"], "message": "line"}]}
 
     pub._api, pub._graphql, pub.TOK = api, graphql, "t"
     pub._user = lambda: {"login": pub.BOT}

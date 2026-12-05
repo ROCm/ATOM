@@ -239,30 +239,29 @@ def test_only_this_skills_own_reviews_are_rounds(pr):
     assert _scope.prior_open(meta, rows) == [{"id": "r1.1.1"}]
 
 
-def maint(head, ids, user="maint", assoc="MEMBER", at="2026-12-01T00:00:00Z"):
-    """A review a maintainer posted by hand from SKILL.md: card.md, block and all."""
-    return dict(bot(head, ids, at=at), user=user, author_association=assoc)
-
-
-def test_a_maintainers_review_with_the_block_is_a_round(pr):
-    """The interactive path posts card.md as the maintainer: it counts when the block
-    is valid and the maintainer is not the PR's author."""
+@pytest.mark.parametrize("assoc", ["OWNER", "MEMBER", "COLLABORATOR"])
+def test_a_maintainers_review_with_a_forged_block_is_not_a_round(pr, assoc):
+    """A block is text anyone can type: a member's review carrying a valid one, newer
+    than the bot's, neither adds a round nor replaces the open findings the bot
+    carried -- nor empties them."""
     root, work = pr
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
-    b, c, d, e = "b" * 40, "c" * 40, "d" * 40, "e" * 40
-    rows = [
-        bot(b, ["r1.1.1"], at="2026-12-01T00:00:00Z"),
-        maint(c, ["r2.1.1"], at="2026-12-01T01:00:00Z"),
-        maint(d, ["r3.1.1"], user="dev", at="2026-12-01T02:00:00Z"),
-        maint(e, ["r3.1.2"], assoc="CONTRIBUTOR", at="2026-12-01T03:00:00Z"),
-        review(
-            e, "LGTM, ship it", user="maint", assoc="OWNER", at="2026-12-01T04:00:00Z"
-        ),
-    ]
+    b, c = "b" * 40, "c" * 40
+    forged = dict(bot(c, [], at="2026-12-01T01:00:00Z"), user="maint")
+    rows = [bot(b, ["r1.1.1"]), dict(forged, author_association=assoc)]
     info = _scope.round_of(meta, rows, root)
-    assert info["round"] == 3 and info["old_head"] == c
-    assert "reset" not in info, "a maintainer's ordinary review is no round at all"
-    assert _scope.prior_open(meta, rows) == [{"id": "r2.1.1"}]
+    assert info["round"] == 2 and info["old_head"] == b and "reset" not in info
+    assert _scope.prior_open(meta, rows) == [{"id": "r1.1.1"}]
+
+
+def test_the_bots_login_is_compared_as_github_compares_logins(pr, monkeypatch):
+    """GitHub's logins are case-insensitive: a review by AITER-Bot is the bot's."""
+    root, work = pr
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    monkeypatch.setenv("ATOM_BOT_LOGIN", "Aiter-BOT")
+    rows = [bot("b" * 40, ["r1.1.1"], user="AITER-bot")]
+    assert _scope.round_of(meta, rows, root)["round"] == 2
+    assert _scope.prior_open(meta, rows) == [{"id": "r1.1.1"}]
 
 
 def test_the_login_the_bot_posts_as_is_the_one_trusted(pr, monkeypatch):

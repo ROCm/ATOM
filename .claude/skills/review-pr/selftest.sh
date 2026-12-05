@@ -25,7 +25,7 @@ defaults() {  # emit run_one.sh's own default assignments, so a harness cannot d
 sandboxed() {  # emit the lines that put the agent's sandbox argv in SBX, as run_one does: the
   # agent's time limit is enforced inside it, so a timeout is only real through it
   printf '. %s/_sandbox.sh; sandbox_env; d=$(mktemp -d)\n' "$S"
-  echo 'sandbox_argv "$d" "$d" "$AGENT_ROOT" "$ATOM_AGENT_TIMEOUT"'
+  echo 'sandbox_argv "$d" "$AGENT_ROOT" "$ATOM_AGENT_TIMEOUT"'
 }
 
 echo "[failure triage]"
@@ -56,7 +56,7 @@ real_timeout() {
     defaults
     sandboxed
     sed -n '/^run_agent()/,/^}/p' "$S/run_one.sh"
-    printf 'run_agent probe /dev/null %s "$d/st" "${SBX[@]}" sh -c "sleep 5"; echo $?\n' "$out"
+    printf 'run_agent probe /dev/null %s "$d/cause" "$d/st" "${SBX[@]}" sh -c "sleep 5"; echo $?\n' "$out"
   } | bash
   rm -f "$out"
 }
@@ -66,7 +66,10 @@ echo "[run budget]"
 # AGENT_TIMEOUT x RETRIES x (worker+refuter) can exceed the workflow's timeout-minutes, and a run
 # killed at the job cap dies with no classified status at all. run_agent must refuse to start an
 # attempt that cannot fit, and must report it as the timeout it is.
+# The cause has a file of its own, named by the caller: never derived from another path,
+# which may be /dev/null (where `<path>.cause` cannot be created).
 budget_guard() {
+  local d; d=$(mktemp -d)
   { echo 'set -uo pipefail'
     echo 'say() { :; }'
     echo 'PROJ=/tmp AGENT_ROOT=/tmp'
@@ -74,10 +77,13 @@ budget_guard() {
     echo 'ATOM_AGENT_TIMEOUT=2400'
     defaults
     sed -n '/^run_agent()/,/^}/p' "$S/run_one.sh"
-    echo 'run_agent probe /dev/null /dev/null /dev/null true; echo $?'
-  } | bash
+    printf 'run_agent probe /dev/null /dev/null %s/cause %s/st true; echo "$? $(cat %s/cause)"\n' \
+      "$d" "$d" "$d"
+  } | bash 2>&1
+  rm -rf "$d"
 }
-t "an attempt that cannot fit the budget reports a timeout" "$(budget_guard)" "124"
+t "an attempt that cannot fit the budget reports a timeout, its cause in its file" \
+  "$(budget_guard)" "124 budget"
 
 # Out-of-budget and ran-out-of-clock both return 124 so neither gets retried, but they have
 # opposite fixes. Telling someone to raise ATOM_AGENT_TIMEOUT for a budget refusal makes the
@@ -92,8 +98,8 @@ fail_message() {  # <DEADLINE> <ATOM_AGENT_TIMEOUT> <cmd...> -> the text the own
     sed -n '/^run_agent()/,/^}/p' "$S/run_one.sh"
     sed -n '/^agent_fail()/,/^}/p' "$S/run_one.sh"
     # The cause comes back through its file, as from the panel's background agents.
-    printf 'rc=0; run_agent probe /dev/null "$d/out" "$d/st" "${SBX[@]}" %s || rc=$?\n' "$*"
-    echo 'AGENT_TIMEOUT_CAUSE=$(cat "$d/st.cause"); agent_fail probe "$rc" 2'
+    printf 'rc=0; run_agent probe /dev/null "$d/out" "$d/cause" "$d/st" "${SBX[@]}" %s || rc=$?\n' "$*"
+    echo 'AGENT_TIMEOUT_CAUSE=$(cat "$d/cause"); agent_fail probe "$rc" 2'
   } | bash
 }
 budget_msg=$(fail_message 0 2400 true)
@@ -105,47 +111,27 @@ t "a budget refusal does not blame the agent timeout" \
 t "a real timeout still names the agent timeout" \
   "$(printf '%s' "$clock_msg" | grep -c ATOM_AGENT_TIMEOUT)" "1"
 
-echo "[gates call site]"
-# Same bug as the refuter had: `python3 _gates.py ...` bare under `set -euo pipefail` exits the
-# script on a red gate, so the EXIT trap reports "exited unexpectedly with no classified
-# failure" -- while the log says plainly which gate went red. A reader gets the useless half.
-gates_site() {  # <rc from _gates.py> -> what the call site reported
+echo "[gate call site]"
+# `python3 _panel.py gate ...` bare under `set -euo pipefail` exits the script on a red
+# gate, so the EXIT trap reports "exited unexpectedly with no classified failure" --
+# while the gate said plainly why. The call site classifies it and quotes that line.
+gate_site() {  # <rc of the gate> -> what the call site reported
   local W; W=$(mktemp -d)
-  # the fixture must not be the file the code tees to: tee truncates it on open, and the
-  # stub's cat then races against that -- a test that passes or fails by timing is worse than none
-  printf '======== GATES ========\n  \342\234\205 answers\n  \342\235\214 card         exit=1\n' > "$W/fixture.out"
   { echo 'set -euo pipefail'
     echo 'say() { :; }'
     echo 'fail() { echo "$1 | $3"; exit 0; }'
     printf 'W=%s\nSKILL=%s\nPROJ=/tmp\n' "$W" "$S"
-    printf 'python3() { cat "%s/fixture.out"; return %s; }\n' "$W" "$1"
-    sed -n '/^# 4) gates + collect/,/^python3 "\$SKILL\/_collect.py"/p' "$S/run_one.sh"
+    printf 'python3() { echo "PANEL NOT VOTED: 2 finding(s) and no verifier ballot"; return %s; }\n' "$1"
+    sed -n '/^# 4) the gate, then collect/,/^python3 "\$SKILL\/_collect.py"/p' "$S/run_one.sh"
     echo 'echo "REACHED-END"'
   } | bash
   rm -rf "$W"
 }
 t "a red gate is reported as a classified failure" \
-  "$(gates_site 1 | grep ' | ' | cut -d'|' -f1 | tr -d ' ')" "flow"
-t "the report names which gate went red" \
-  "$(gates_site 1 | grep ' | ' | grep -c card)" "1"
-t "green gates fall through to collect" "$(gates_site 0 | tail -1)" "REACHED-END"
-
-# A gate that prints more than one line carrying `exit=` must not be named twice: a reader
-# shown "card,card,ledger" learns less than one shown "card,ledger".
-gates_multi() {
-  local W; W=$(mktemp -d)
-  printf '   \342\235\214 card    exit=1\n   \342\235\214 card    exit=1\n   \342\235\214 ledger  exit=1\n' > "$W/fixture.out"
-  { echo 'set -euo pipefail'
-    echo 'say() { :; }'
-    echo 'fail() { echo "$3"; exit 0; }'
-    printf 'W=%s\nSKILL=%s\nPROJ=/tmp\n' "$W" "$S"
-    printf 'python3() { cat "%s/fixture.out"; return 1; }\n' "$W"
-    sed -n '/^# 4) gates + collect/,/^python3 "\$SKILL\/_collect.py"/p' "$S/run_one.sh"
-  } | bash | grep ' gate'
-  rm -rf "$W"
-}
-t "a gate red on several lines is named once" \
-  "$(gates_multi | grep -oE 'by the [a-z,]+ gate' | head -1)" "by the card,ledger gate"
+  "$(gate_site 1 | grep ' | ' | cut -d'|' -f1 | tr -d ' ')" "flow"
+t "the report quotes the gate's own reason" \
+  "$(gate_site 1 | grep ' | ' | grep -c 'PANEL NOT VOTED: 2 finding')" "1"
+t "a green gate falls through to collect" "$(gate_site 0 | tail -1)" "REACHED-END"
 
 echo "[panel]"
 # The panel block is driven out of run_one.sh itself (markers), with the real run_agent,
@@ -154,8 +140,10 @@ echo "[panel]"
 # abstains, every verifier faulting or timing out is classified, a finder that times out
 # or fails its gates is named, and no agent can forge a vote, an input or the verdict,
 # read a credential, or outlive its sandbox.
+_panel_out=$(bash "$S/_panel_test.sh" "$S" 2>&1)
 t "the panel posts on a majority of seats, and no agent can reach what decides it" \
-  "$(bash "$S/_panel_test.sh" "$S" 2>&1 | tail -1)" "ok"
+  "$(printf '%s\n' "$_panel_out" | tail -1)" "ok"
+printf '%s\n' "$_panel_out" | grep -A14 '❌' | sed 's/^/    /' || true
 
 echo "[watchdog]"
 # The watchdog is the one guard that cannot be tested by running it: `issue_comment` workflows
@@ -564,13 +552,15 @@ p = pathlib.Path(sys.argv[1], "prompts/worker.md")
 p.write_text(p.read_text().replace("**Output rules (strictly enforced):**", "**Output rules:**", 1))
 ' | grep -c DRIFTED)" "1"
 # An eval case scores the skill only while the skill does not hold its answer: prose that
-# names a case's PR is refused before any review runs.
+# names a case's PR is refused before any review runs (check_prompts_test.py has every
+# form; this is the run's own gate on the real cases).
 t "a rules.md that names an eval case's PR is refused" \
   "$(_flow_msg '
-import pathlib,sys
+import pathlib,sys,yaml
 p = pathlib.Path(sys.argv[1], "rules.md")
-p.write_text(p.read_text() + "\nReal example: ATOM#4082.\n")
-' | grep -c 'eval cases are named in the reviewer')" "1"
+pr = yaml.safe_load(pathlib.Path(sys.argv[1], "evals/cases.yaml").read_text())["misses"][0]["pr"]
+p.write_text(p.read_text() + f"\nReal example: ATOM#{pr}.\n")
+' | grep -c 'eval cases are named in what the reviewer')" "1"
 t "and a refusal that is not drift is not called drift" \
   "$(_flow_msg '
 import pathlib,sys
@@ -587,15 +577,6 @@ p.write_text(p.read_text().replace("def check_fail_classes():",
 t "skill prose does not pollute a real-code diff" \
   "$(_rules_of "$_kern$(cat "$S/testdata/skill_prose.diff")")" \
   "$(_rules_of "$_kern")"
-
-# Rejected validation evidence must degrade the review, not delete it. The regression this
-# pins is one that actually happened on the first live auto-validation run: the consumer ran
-# under errexit, so one missing optional import aborted fetch.sh and produced no card at all
-# -- indistinguishable, to the human waiting on it, from the bot being down. _degrade_test.sh
-# extracts the real consumer region out of fetch.sh by line markers (not a replica of it) and
-# drives it with a report for the wrong head, which must be refused AND survived.
-t "rejected validation evidence degrades instead of aborting" \
-  "$(bash "$S/_degrade_test.sh" "$S" 2>&1 | tail -1)" "ok"
 
 # A fetch that dies must say why, in the log, in terms the runner can act on. The live run
 # this pins: a spent GitHub API quota ended the log mid-sentence after "fetch..." -- errexit
