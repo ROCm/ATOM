@@ -855,12 +855,21 @@ class GemmaRMSNorm(nn.Module):
         self.fused_allreduce = (
             fused_allreduce and get_tensor_model_parallel_world_size() > 1
         )
-        if mxfp8_out and (not self.mxfp8_quant or self.fused_allreduce or write_bf16):
+        if mxfp8_out and (not self.mxfp8_quant or write_bf16):
             raise ValueError(
                 "GemmaRMSNorm(mxfp8_out=True) needs a per_1x32 FP8 quant config "
-                "and writes neither a bf16 copy nor folds a TP all-reduce"
+                "and writes no bf16 copy"
             )
-        if self.fused_allreduce and self.use_fused_quant:
+        # A folded all-reduce with an MXFP8 output takes aiter's AR + Gemma
+        # RMSNorm + MXFP8 op (`fused_allreduce_gemma_rms_norm_quant`); a caller
+        # checks `fused_allreduce_gemma_rms_norm_mxfp8_served` first.
+        if self.fused_allreduce and self.mxfp8_quant and not fused_ar_mxfp8_served():
+            raise ValueError(
+                "GemmaRMSNorm(fused_allreduce=True, mxfp8_out=True) needs aiter's "
+                "AR + Gemma RMSNorm + MXFP8 op on this arch and TP size "
+                "(fused_ar_mxfp8_served)"
+            )
+        if self.fused_allreduce and self.use_fused_quant and not self.mxfp8_quant:
             granularity = "per-token" if self.per_token_quant else "per-group"
             supported = (
                 fused_ar_gemma_per_token_supported()
@@ -949,6 +958,11 @@ class GemmaRMSNorm(nn.Module):
         # Same return contracts as _forward_fused_fp8 / forward_cuda. The kernel
         # reads the raw weight and applies (1 + w) itself (gemma_norm), so an
         # in-place weight update (rollout sync) is seen on the next call.
+        if self.mxfp8_quant:
+            out_fp8, out_scale, res_out = fused_allreduce_gemma_rms_norm_quant(
+                x, residual, self, "per_1x32", torch.float8_e4m3fn
+            )
+            return out_fp8, out_scale, None, res_out
         if self.use_fused_quant:
             # group_size stays at aiter's default 128 for per-token: its fast
             # one-kernel branch is keyed on `quant_type == "per_token" and
@@ -1228,6 +1242,47 @@ def fused_allreduce_gemma_rms_norm_mxfp8_supported(linear: nn.Module) -> bool:
     weights (never FNUZ), and the dtype check leaves out the FP4 ones."""
     return (
         get_gfx_runtime() == "gfx1250"
+        and linear.native_a8_group_rows is not None
+        and linear.params_dtype == torch.float8_e4m3fn
+        and not linear.runs_bf16
+    )
+
+
+@functools.cache
+def _aiter_pull_mxfp8() -> bool:
+    """Whether this aiter's pull AR + Gemma RMSNorm (gfx950 TP4, inside a
+    registered graph capture) has the MXFP8 output its group-32 MXFP8 fused op
+    routes to; elsewhere that op still runs, as the AR + RMSNorm and then the
+    quant."""
+    try:
+        from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
+    except ImportError:
+        return False
+    return hasattr(CustomAllreduce, "fly_pull_rmsnorm_mxfp8")
+
+
+def fused_ar_mxfp8_served() -> bool:
+    """Whether aiter's AR + Gemma RMSNorm + MXFP8 op serves a folded norm here:
+    gfx950 at TP4, where its pull AR + Gemma RMSNorm writes the MXFP8 output in
+    the same launch (`_aiter_pull_mxfp8`; inside a registered graph capture,
+    else the op is the AR + RMSNorm and then aiter's ``per_1x32_mx_quant_hip``,
+    the same E4M3 / row-major E8M0 bytes). The configuration it was measured
+    on; gfx1250's fused op is not served to these callers until it is."""
+    return (
+        get_gfx_runtime() == "gfx950"
+        and get_tensor_model_parallel_world_size() == 4
+        and _aiter_pull_mxfp8()
+    )
+
+
+def fused_allreduce_gemma_rms_norm_mxfp8_served(linear: nn.Module) -> bool:
+    """`fused_ar_mxfp8_served` for ``linear``: it reads native E4M3FN with
+    row-major group-32 E8M0 scales (`fused_allreduce_gemma_rms_norm_mxfp8_supported`'s
+    linear checks). For a caller whose linear has no other MXFP8 input path
+    that this would displace (the DSpark draft's layers; MiniMax-M3.1's target
+    QKV keeps its own chain on gfx950)."""
+    return (
+        fused_ar_mxfp8_served()
         and linear.native_a8_group_rows is not None
         and linear.params_dtype == torch.float8_e4m3fn
         and not linear.runs_bf16

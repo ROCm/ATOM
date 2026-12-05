@@ -77,7 +77,10 @@ from atom.model_ops.dspark_markov_argmax import (
 )
 from atom.model_ops.dspark_markov_persistent import MarkovPersistent
 from atom.model_ops.gemma_rmsnorm_mxfp8 import gemma_rmsnorm_mxfp8
-from atom.model_ops.layernorm import GemmaRMSNorm
+from atom.model_ops.layernorm import (
+    GemmaRMSNorm,
+    fused_allreduce_gemma_rms_norm_mxfp8_served,
+)
 from atom.model_ops.linear import QKVParallelLinear, ReplicatedLinear, RowParallelLinear
 from atom.model_ops.minimax_m3.sparse_attn import (
     ASM_PAGE_SIZE,
@@ -517,6 +520,20 @@ class M3DSparkAttention(nn.Module):
         return out.view(rows, -1)
 
 
+def agree_draft_fold(layers) -> bool:
+    """Whether the draft's layers fold their TP all-reduces into their norms
+    (`M3DSparkDecoderLayer.fused_ar`), and so its final norm folds the last
+    one. Only all of them or none: a layer's input norm folds the previous
+    layer's down_proj sum. Where they disagree (layers quantized differently),
+    every folding layer is unfolded back to the linears' own all-reduces."""
+    fold = bool(layers) and all(layer.fused_ar for layer in layers)
+    if not fold:
+        for layer in layers:
+            if layer.fused_ar:
+                layer.unfold_all_reduce()
+    return fold
+
+
 class M3DSparkDecoderLayer(DSparkGQADecoderLayer):
     """One draft layer: pre-norm attention + pre-norm dense SwiGLU-OAI MLP."""
 
@@ -527,6 +544,8 @@ class M3DSparkDecoderLayer(DSparkGQADecoderLayer):
         quant_config: QuantizationConfig,
         layer_num: int,
         prefix: str = "",
+        *,
+        first: bool,
     ) -> None:
         super().__init__()
         self.self_attn = M3DSparkAttention(
@@ -548,18 +567,48 @@ class M3DSparkDecoderLayer(DSparkGQADecoderLayer):
         # feeds (qkv_proj, gate_up_proj) instead of bf16 + a quantize pass.
         attn_in = mxfp8_input_config(self.self_attn.qkv_proj)
         mlp_in = mxfp8_input_config(self.mlp.gate_up_proj)
+        # Under TP, where aiter's AR + Gemma RMSNorm + MXFP8 serves both linears,
+        # o_proj and down_proj leave their sums partial and the next norm folds
+        # the all-reduce in (the first layer's input norm has none to fold: its
+        # input is the replicated block embedding; the last layer's down_proj is
+        # folded into the draft's final norm, `MiniMaxM3DSpark`).
+        self.fused_ar = (
+            get_tensor_model_parallel_world_size() > 1
+            # a TBO split step routes the TP all-reduce through its own op
+            and not getattr(atom_config, "enable_tbo", False)
+            and attn_in is not None
+            and mlp_in is not None
+            and fused_allreduce_gemma_rms_norm_mxfp8_served(self.self_attn.qkv_proj)
+            and fused_allreduce_gemma_rms_norm_mxfp8_served(self.mlp.gate_up_proj)
+        )
+        if self.fused_ar:
+            # From here on `self_attn` and `mlp` return TP-partial sums: only
+            # this layer's norms (and the draft's final norm) reduce them.
+            self.self_attn.o_proj.reduce_results = False
+            self.mlp.down_proj.reduce_results = False
         self.input_layernorm = GemmaRMSNorm(
             config.hidden_size,
             eps=config.rms_norm_eps,
             quant_config=attn_in,
             mxfp8_out=attn_in is not None,
+            fused_allreduce=self.fused_ar and not first,
         )
         self.post_attention_layernorm = GemmaRMSNorm(
             config.hidden_size,
             eps=config.rms_norm_eps,
             quant_config=mlp_in,
             mxfp8_out=mlp_in is not None,
+            fused_allreduce=self.fused_ar,
         )
+
+    def unfold_all_reduce(self) -> None:
+        """Back to the linears' own TP all-reduces and plain MXFP8 norms (see
+        `agree_draft_fold`)."""
+        self.fused_ar = False
+        self.self_attn.o_proj.reduce_results = True
+        self.mlp.down_proj.reduce_results = True
+        self.input_layernorm.fused_allreduce = False
+        self.post_attention_layernorm.fused_allreduce = False
 
 
 class MiniMaxM3DSpark(DSparkDraftModel):
@@ -624,11 +673,18 @@ class MiniMaxM3DSpark(DSparkDraftModel):
                     quant_config,
                     layer_offset + i,
                     prefix=f"layers.{i}",
+                    first=i == 0,
                 )
                 for i in range(config.num_hidden_layers)
             ]
         )
-        self.final_norm = GemmaRMSNorm(self.hidden_size, eps=config.rms_norm_eps)
+        # The last layer's down_proj sum arrives partial where the layers fold
+        # their all-reduces into the norms (`M3DSparkDecoderLayer.fused_ar`).
+        self.final_norm = GemmaRMSNorm(
+            self.hidden_size,
+            eps=config.rms_norm_eps,
+            fused_allreduce=agree_draft_fold(self.layers),
+        )
         # KV heads a rank holds: 4 at TP1, 2 at TP2, one at TP >= the KV head count.
         self.kv_heads_per_rank = self.layers[0].self_attn.num_kv_heads
         self.init_block_fields(config)
