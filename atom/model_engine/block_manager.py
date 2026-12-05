@@ -292,9 +292,7 @@ class BlockManager:
         self._event_log: list[KVCacheEvent] | None = (
             [] if self._events_enabled else None
         )
-        # The compressed KV blocks. Same class the sliding window uses for its
-        # own index space — hash eviction has to happen at the same moment in
-        # both or a prefix hit could be honoured by one pool and not the other.
+        # The paged KV blocks: one pool, indexed by prefix hash.
         self.kv: KVBlockPool = make_block_pool(
             config,
             num_blocks,
@@ -1007,19 +1005,13 @@ class BlockManager:
     ) -> int:
         """Rightmost boundary every Pool.STATE class can resume from.
 
-        Each class answers "the rightmost boundary <= X that I accept", and no
-        class is monotone in another's answer, so they cannot be applied in
-        series: the largest SWA-complete boundary need not carry a state
-        checkpoint, and walking back to one that does can land on a boundary
-        whose trailing SWA window is gone. `allocate` then calls
-        `swa.claim_cached` for a hash the SWA pool never promised — which is
-        exactly the guarantee that method's docstring asks the caller for.
-
-        So run to a fixpoint: keep passing the candidate around the classes
-        until a full round changes nothing. Every answer is <= its input, so
-        each round either terminates or strictly decreases; 0 is absorbing.
-        Classes that do not apply are the identity, so a build with one class
-        settles on the first round.
+        Each class answers "the rightmost boundary <= X that I accept", and one
+        class need not be monotone in another's answer, so they cannot be
+        applied in series. Run to a fixpoint instead: keep passing the candidate
+        around the classes until a full round changes nothing. Every answer is
+        <= its input, so each round either terminates or strictly decreases; 0
+        is absorbing. `state_caches` holds the state checkpoint cache alone
+        today, so this settles on the first round.
 
         `assume_checkpointed` passes straight through to every class, giving the
         joint counterfactual: not "the answer minus one class's gate" but "the
@@ -1333,7 +1325,7 @@ class BlockManager:
             return 0
         # Step 1: compressed prefix (CSA/HCA/indexer share the block hash and
         # read the WHOLE history, so this stays a full front-to-back chained
-        # match). Record each block's hash for the SWA scan below.
+        # match). Record each block's hash for the state gate below.
         walk = walk_of(seq)
         if block_hashes is None:
             block_hashes = walk.hashes  # read, never extended, below
@@ -1805,8 +1797,7 @@ class BlockManager:
           - the hit can be lowered at all: no joint boundary, and a request
             state that is rebuilt by replay (or none);
           - every cache class still accepts the lowered boundary -- the same
-            SWA-window and state gates `can_allocate` applied to the original,
-            so a lowered hit never claims a block whose window is gone;
+            state gate `can_allocate` applied to the original;
           - the pool can give the extra fresh blocks.
         Otherwise leaves `probe` untouched and returns False.
         """
@@ -3509,8 +3500,7 @@ class BlockManager:
         against. Unset means the prompt's remainder, the prefill answer; decode
         passes 1 or 0. Everything else follows from that one number — a class
         needing a long hand-over (V4's ring, 131) simply never qualifies
-        mid-generation, one that hands nothing over (a retaining SWA pool, 0)
-        always does, one that cannot keep a checkpoint at all (`inf`) never
+        mid-generation, one that cannot keep a checkpoint at all (`inf`) never
         does, and a request stopping on this step passes 0 and keeps nothing
         that nothing will ever resume from. A decode boundary (`snapshot_step`
         >= 0) is kept only by a class whose `decode_keep` is not `KEEP_NONE`.

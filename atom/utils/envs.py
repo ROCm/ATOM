@@ -267,6 +267,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # so the router keeps P's load guard for the whole prefill. Default 1; 0 =
     # never offer (legacy relay for every pair).
     "ATOM_PD_EARLY_HANDOFF": lambda: _flag_env("ATOM_PD_EARLY_HANDOFF", "1"),
+    # P/D decode side, DeepSeek-V4.1 (`deepseek_v41_text`) only. MoRIIO fabric
+    # reads (`moriio_backend` fabric, read mode): a receive keeps the PAGE
+    # prefix this decode rank's prefix cache matched by hash (`allocate`
+    # claims it, pinned by refcount) and reads only the pages past it, plus
+    # the whole STATE slot (window rings, compressor rings, cursor). Such a
+    # request takes no checkpoint restore (`supplies_state`).
+    # Default 0 = every page is read, as before.
+    "ATOM_PD_DELTA_STATEFUL_RECEIVE": lambda: _flag_env(
+        "ATOM_PD_DELTA_STATEFUL_RECEIVE", "0"
+    ),
     # MoRIIO P/D, decode side: "read" (the decode pulls) or "write" (the
     # prefill pushes). Unset = kv_transfer_config's moriio_mode, else read.
     "ATOM_MORIIO_MODE": lambda: os.getenv("ATOM_MORIIO_MODE", ""),
@@ -279,8 +289,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MORIIO_WRITE_TIMEOUT_S": lambda: float(
         os.getenv("ATOM_MORIIO_WRITE_TIMEOUT_S", "600")
     ),
-    # MoRIIO P/D: log the layers a receive left unchanged (debugging).
+    # MoRIIO P/D: log the layers a receive left unchanged (debugging). With
+    # moriio_backend fabric: compare a digest of every PAGE region's blocks
+    # between the producer's source and the consumer's destination.
     "ATOM_MORIIO_VERIFY": lambda: _flag_env("ATOM_MORIIO_VERIFY", "0"),
+    # MoRIIO P/D with moriio_backend fabric: one INFO line per request transfer
+    # with its size and timings.
+    "ATOM_MORIIO_TRANSFER_STATS": lambda: _flag_env("ATOM_MORIIO_TRANSFER_STATS"),
     # Protect reused KV prefixes from one-off prefill scans. Opt-in.
     "ATOM_PREFIX_CACHE_POLICY": lambda: os.getenv("ATOM_PREFIX_CACHE_POLICY", "lru"),
     "ATOM_PREFIX_CACHE_PROTECTED_RATIO": lambda: float(
