@@ -10,26 +10,26 @@ its first line verbatim; the `scope` gate passes a card only when it can show:
 
   the diff reviewed (pr.diff) has the same content, file by file and hunk by hunk, as
   `git diff <merge-base> <head>` at the head pr_meta.json recorded, where the merge
-  base is that of base_head.txt's main tip and that head.
+  base is that of the head and pr_meta.json's baseRefOid -- the base commit GitHub
+  diffs the PR against, recorded once at fetch. Not main's tip: for a PR merged by a
+  merge commit, main's tip already contains the head and the two meet at the head.
 
 The gate recomputes this from git; it does not trust the word `full` in provenance.txt.
 It does NOT prove that every file was read (the Coverage line and the rule ledger
 speak to that), and every input it reads sits in the agent-writable WORK: it stops a
 sub-range scan, or a hand-edited scope word, from passing as a scan of the PR, not a
-forger who rewrites pr_meta.json and base_head.txt together. A card from before this
+forger who rewrites pr_meta.json and pr.diff together. A card from before this
 gate (no provenance.txt, no Scope line) fails it: re-run fetch.sh and review again;
 there is no grandfathering, because "no provenance" is also what a sub-range looks
 like.
 
 The scope word is one of three. `full`: the recomputed diff matches. `partial`: it
-does not (a sub-range, another diff). `unverified`: git could not recompute it --
-an object missing, no merge base, or a head main already contains (a PR merged by a
-merge commit) with neither pr_meta.json's mergeCommit nor its baseRefOid showing
-where main stood before the merge; provenance.txt's third line, `unverified:
-<reason>`, says which. The gate never passes `unverified` (UNVERIFIED-SCOPE, or
-SCOPE-NOT-RECOMPUTED when the gate's own recomputation hits it): "could not check"
-is not "checked", and the fix is to fetch what the reason names and re-run
-fetch.sh, not to accept the card. ATOM-only code, linted.
+does not (a sub-range, another diff). `unverified`: git could not recompute it -- no
+baseRefOid, an object missing, no merge base; provenance.txt's third line,
+`unverified: <reason>`, says which. The gate never passes `unverified`
+(UNVERIFIED-SCOPE, or SCOPE-NOT-RECOMPUTED when the gate's own recomputation hits it):
+"could not check" is not "checked", and the fix is to fetch what the reason names and
+re-run fetch.sh, not to accept the card. ATOM-only code, linted.
 """
 
 import hashlib
@@ -38,7 +38,8 @@ import pathlib
 import re
 import sys
 
-from _gitobj import OID, NotRun, git, merge_base, not_run, require_commits
+from _diff import parse_diff
+from _gitobj import OID, NotRun, git, not_run, pr_merge_base
 
 PROVENANCE = re.compile(
     r"^Scope: (\w+) -- PR #(\d+) at head ([0-9a-f]{12}), merge base "
@@ -61,43 +62,25 @@ SCOPE_KINDS = (
 
 
 def diff_stats(diff_text):
-    """(files, added, deleted), counted inside hunks only."""
-    files = add = dele = 0
-    in_hunk = False
-    for ln in diff_text.splitlines():
-        if ln.startswith("diff --git "):
-            files += 1
-            in_hunk = False
-        elif ln.startswith("@@"):
-            in_hunk = True
-        elif in_hunk and ln.startswith("+"):
-            add += 1
-        elif in_hunk and ln.startswith("-"):
-            dele += 1
-    return files, add, dele
+    """(files, added, deleted), the added and removed lines counted inside hunks."""
+    files = parse_diff(diff_text).values()
+    lines = [ln.kind for fd in files for ln in fd.lines]
+    return len(files), lines.count("+"), lines.count("-")
 
 
 def normalized(diff_text):
-    """The diff's content, file by file in path order: the `a/ b/` pair, each hunk's
-    ranges and body. Index, mode and similarity lines and hunk-header context are
-    dropped: GitHub and local git abbreviate and label them differently."""
-    files, cur = {}, None
-    for ln in diff_text.splitlines():
-        m = re.match(r"^diff --git a/(\S+) b/(\S+)", ln)
-        if m:
-            cur = [f"{m.group(1)} -> {m.group(2)}"]
-            files[m.group(2)] = cur
-            continue
-        if cur is None:
-            continue
-        h = re.match(r"^(@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)", ln)
-        if h:
-            cur.append(h.group(1))
-        elif len(cur) > 1 and ln[:1] in ("+", "-", " ", "\\"):
-            cur.append(ln)
-        elif ln.startswith("Binary files "):
-            cur.append("binary")
-    return "\n".join("\n".join(files[p]) for p in sorted(files))
+    """The diff's content, file by file in path order: the old and new paths, each
+    hunk's ranges and lines, and whether it is binary. Index, mode and similarity
+    lines and hunk-header context are left out: GitHub and local git abbreviate and
+    label them differently."""
+    files, out = parse_diff(diff_text), []
+    for path in sorted(files):
+        fd = files[path]
+        out.append(f"{fd.old_path} -> {fd.path}" + (" binary" if fd.binary else ""))
+        for h in fd.hunks:
+            out.append(f"@@ -{h.old_start},{h.old_len} +{h.new_start},{h.new_len} @@")
+            out += [ln.text if ln.kind == "\\" else ln.kind + ln.text for ln in h.lines]
+    return "\n".join(out)
 
 
 def digest(text):
@@ -105,77 +88,19 @@ def digest(text):
 
 
 def local_diff(root, mb, head):
-    """`git diff <mb> <head>` as GitHub renders a PR: renames detected, no external
-    drivers or text conversion, the default (myers) algorithm, three lines of
-    context and hunks never joined across unchanged lines. Every option a runner's
-    git config could set (`diff.context`, `diff.interHunkContext`) is pinned: a
-    different context is a different diff, and every PR would read as partial."""
-    rc, out, _ = git(
-        root,
-        "-c",
-        "diff.noprefix=false",
-        "diff",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--diff-algorithm=myers",
-        "-U3",
-        "--inter-hunk-context=0",
-        "-M",
-        mb,
-        head,
-    )
+    """`git diff <mb> <head>` as GitHub renders a PR: no external drivers or text
+    conversion; git() supplies the rest (three lines of context, renames, myers)."""
+    rc, out, _ = git(root, "diff", "--no-ext-diff", "--no-textconv", mb, head)
     return out if rc == 0 else None
 
 
-def _is_ancestor(root, a, b):
-    return git(root, "merge-base", "--is-ancestor", a, b)[0] == 0
-
-
-def _merged_base_point(root, head, meta):
-    """Where main stood when a merged PR merged, for a head main already contains.
-
-    A PR merged by a merge commit has its head in main's history, so the merge base
-    of main's tip and the head is the head itself and the diff is empty. GitHub's
-    diff is against main as the PR left it: the merge commit's first parent, else
-    the recorded baseRefOid. Raises NotRun naming why neither serves."""
-    meta = meta or {}
-    merge = ((meta.get("mergeCommit") or {}).get("oid") or "").strip()
-    recorded = (meta.get("baseRefOid") or "").strip()
-    candidates = (
-        ("mergeCommit", merge, f"{merge}^1"),
-        ("baseRefOid", recorded, recorded),
-    )
-    tried = []
-    for role, sha, point in candidates:
-        if not sha:
-            tried.append(f"no {role} in pr_meta.json")
-            continue
-        try:
-            require_commits(root, **{role: sha})
-        except NotRun as exc:
-            tried.append(str(exc))
-            continue
-        if not _is_ancestor(root, head, point):
-            return point
-        tried.append(f"{role} {sha[:12]} already contains the head")
-    raise NotRun(
-        f"head {head[:12]} is already in main's history and nothing shows where main "
-        f"stood before it merged ({'; '.join(tried)})"
-    )
-
-
-def scope_of(diff_text, root, base, head, meta=None):
+def scope_of(diff_text, root, pr_base, head):
     """(scope, merge base or "none", why): `full` when the diff's content is the PR's
-    merge-base..head diff at `head`, `partial` when it differs, `unverified` (why
-    says what stopped it) when git cannot say. For a head main already contains (a
-    PR merged by a merge commit, re-reviewed), the base is where main stood before
-    it merged (`_merged_base_point`)."""
+    diff at `head` -- from its merge base with `pr_base`, the commit GitHub diffs the
+    PR against -- `partial` when it differs, `unverified` (why says what stopped it)
+    when git cannot say."""
     try:
-        require_commits(root, base=base, head=head)
-        if _is_ancestor(root, head, base):
-            base = _merged_base_point(root, head, meta)
-        mb = merge_base(root, base, head)
+        mb = pr_merge_base(root, pr_base, head)
     except NotRun as exc:  # missing objects or no base: cannot be shown either way
         return "unverified", "none", str(exc)
     local = local_diff(root, mb, head)
@@ -185,12 +110,17 @@ def scope_of(diff_text, root, base, head, meta=None):
     return ("full" if same else "partial"), mb, ""
 
 
-def provenance(diff_bytes, meta, root, base):
+def pr_base_of(meta):
+    """The base commit GitHub diffs the PR against, as pr_meta.json recorded it."""
+    return ((meta or {}).get("baseRefOid") or "").strip()
+
+
+def provenance(diff_bytes, meta, root):
     """provenance.txt: the card's `Scope:` line, the record the gate checks, and,
     for `unverified`, the reason git could not say."""
     text = diff_bytes.decode("utf-8", errors="replace")
     head = (meta.get("headRefOid") or "").strip()
-    scope, mb, why = scope_of(text, root, base, head, meta)
+    scope, mb, why = scope_of(text, root, pr_base_of(meta), head)
     nf, na, nd = diff_stats(text)
     return (
         f"Scope: {scope} -- PR #{meta.get('number')} at head {head[:12]}, merge base "
@@ -239,16 +169,16 @@ def _card_problems(card_text, line):
 
 def _recompute(wd, raw, head, mb12, root):
     """The gate's own check, from git: pr.diff is the full diff at the fetched head."""
-    base = (_read(wd / "base_head.txt") or "").strip()
-    if not OID.fullmatch(base) or not OID.fullmatch(head):
-        return ["SCOPE-NOT-RECOMPUTED: base_head.txt or the fetched head is not a sha"]
+    meta = _meta(wd)
+    if not OID.fullmatch(head):
+        return ["SCOPE-NOT-RECOMPUTED: the fetched head is not a sha"]
     text = raw.decode("utf-8", errors="replace")
-    scope, mb, why = scope_of(text, root, base, head, _meta(wd))
+    scope, mb, why = scope_of(text, root, pr_base_of(meta), head)
     if scope == "unverified":
         return [
             (
-                f"SCOPE-NOT-RECOMPUTED: git at {root} cannot rebuild main "
-                f"{base[:12]} .. head {head[:12]} ({why})"
+                f"SCOPE-NOT-RECOMPUTED: git at {root} cannot rebuild the PR's "
+                f"diff at head {head[:12]} ({why})"
             )
         ]
     if scope != "full":
@@ -334,15 +264,15 @@ def check_scope_line(card_text, work_dir=None):
 
 
 def cli(mode, args):
-    """`provenance <diff> <pr_meta.json> <git-root> <base-sha>` (a failure is a
-    `NOT RUN` line the scope gate then rejects: this one's for a failure it can
+    """`provenance <diff> <pr_meta.json> <git-root>` (a failure is a
+    `STATUS: not-run` line the scope gate then rejects: this one's for a failure it can
     name, fetch.sh forensic()'s for any other, which exits non-zero), or
     `scope <card.md> <work-dir> [git-root]` (exit 1 on any problem)."""
     if mode == "provenance":
         try:
-            diff_path, meta_path, root, base = args[:4]
+            diff_path, meta_path, root = args[:3]
             meta = json.loads(pathlib.Path(meta_path).read_text(encoding="utf-8"))
-            text = provenance(pathlib.Path(diff_path).read_bytes(), meta, root, base)
+            text = provenance(pathlib.Path(diff_path).read_bytes(), meta, root)
         except (NotRun, OSError, ValueError) as exc:
             text = not_run("provenance", exc)
         print(text, end="")

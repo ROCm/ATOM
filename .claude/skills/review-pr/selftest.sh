@@ -1158,7 +1158,7 @@ read -r _A _B _C1 _C _D < <(bash "$S/testdata/merged_tree_fixture.sh" "$_fx/repo
 git -C "$_fx/repo" diff "$_A" "$_C" > "$_fx/pr.diff"
 git -C "$_fx/repo" diff "$_A" "$_D" > "$_fx/d.diff"
 git -C "$_fx/repo" diff "$_C1" "$_C" > "$_fx/sub.diff"
-_mc=$(python3 "$S/triage.py" maincallers "$_fx/pr.diff" "$_fx/repo" "$_B" "$_C")
+_mc=$(python3 "$S/triage.py" maincallers "$_fx/pr.diff" "$_fx/repo" "$_B" "$_C" "$_B")
 t "a caller main added with the arity the PR drops is found (ATOM#4082's shape)" \
   "$(grep -c '^MAIN-CALLER: mesh/tests.rs:2 passes 3 argument(s); it takes 2' <<<"$_mc")" "1"
 t "a call the PR adds without the argument main made required is found (ATOM#3718's shape)" \
@@ -1180,7 +1180,7 @@ t "a narrowed method named like a tensor method is not matched against every .re
   "$(grep -c '^MAIN-CALLER:.*reshape' <<<"$_mc") $(grep -c '^not checked (a builtin or tensor method name.*reshape' <<<"$_mc")" "0 1"
 t "the artifact names its blind spots" "$(grep -c '^not checked by construction:' <<<"$_mc")" "1"
 t "a PR that only adds an optional parameter binds everywhere" \
-  "$(python3 "$S/triage.py" maincallers "$_fx/d.diff" "$_fx/repo" "$_B" "$_D" \
+  "$(python3 "$S/triage.py" maincallers "$_fx/d.diff" "$_fx/repo" "$_B" "$_D" "$_B" \
      | grep -c '^CALLERS BIND')" "1"
 t "a Rust closure's |a, b| is one argument, and block comments and raw strings are blanked" \
   "$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import _rust_calls as r
@@ -1221,28 +1221,28 @@ t "a variable the PR introduces has no earlier meaning to go stale" \
 t "a flag the PR removes only from prose (another tool's flag) is not reported" \
   "$(grep -c -- '--no-graph-mode' <<<"$_st")" "0"
 t "mentions alone derive nothing" \
-  "$(mkdir -p "$_fx/mwork"; { grep '^MENTION:' <<<"$_st"; echo 'NO OUT-OF-DIFF TEXT: x'; } > "$_fx/mwork/stale_text.txt"
-     echo 'CALLERS BIND: x' > "$_fx/mwork/main_callers.txt"
+  "$(mkdir -p "$_fx/mwork"; { echo 'STATUS: complete'; grep '^MENTION:' <<<"$_st"; } > "$_fx/mwork/stale_text.txt"
+     printf 'STATUS: complete\nCALLERS BIND: x\n' > "$_fx/mwork/main_callers.txt"
      python3 "$S/triage.py" rules "$_fx/pr.diff" "" "$_fx/mwork" | grep -c 'text-outside-diff')" "0"
 t "a diff changing no env var and removing nothing reports no out-of-diff text" \
   "$(python3 "$S/triage.py" staletext "$_fx/d.diff" "$_fx/repo" "$_B" "$_D" | grep -c '^NO OUT-OF-DIFF TEXT')" "1"
 # What the M3 held-out run found false, as unit cases: a docstring's "or" is prose, not a
 # condition (ATOM#2610), and a model named as an example scopes nothing (ATOM#3091).
 t "a docstring line is not a condition; an example names no scope; a model named in passing is covered" \
-  "$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import _stale_text as s
+  "$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import _stale_text as s, _env_claims as e
 class R:
     def py_spans(self, path, rev=None):
         return s.py_text_spans("def f():\n    \"\"\"Pick A\n    or B when ATOM_X is set.\"\"\"\n")
 print(bool(s.CONDITION.search(s.code_part(R(), "atom/x.py", 3, "    or B when ATOM_X is set.\"\"\"", None))),
-      bool(s.re.search(s.MODEL_ALIASES["gpt_oss"], s.NOT_SCOPE.sub(" ", "swiglu models (gpt-oss) only"))),
-      bool(s.re.search(s.MODEL_ALIASES["kimi"], s.NOT_SCOPE.sub(" ", "replays it, e.g. kimi-k3 at mtp_k=2."))),
-      bool(s.re.search(s.MODEL_ALIASES["kimi"], s.NOT_SCOPE.sub(" ", "covers kimi-k3 (r=256)"))))
+      bool(s.re.search(e.MODEL_ALIASES["gpt_oss"], e.NOT_SCOPE.sub(" ", "swiglu models (gpt-oss) only"))),
+      bool(s.re.search(e.MODEL_ALIASES["kimi"], e.NOT_SCOPE.sub(" ", "replays it, e.g. kimi-k3 at mtp_k=2."))),
+      bool(s.re.search(e.MODEL_ALIASES["kimi"], e.NOT_SCOPE.sub(" ", "covers kimi-k3 (r=256)"))))
 class D:
     def text(self, path, rev=None):
         return "| **ATOM_X** | 1 | Kimi-K3 only (~189 GiB for V4.1-Flash). |"
 h = [("docs/environment_variables.md", 1, "")]
-print(s.doc_omits_family(D(), "atom/models/deepseek_v41/x.py", h),
-      s.doc_omits_family(D(), "atom/models/minimax_m3/x.py", h))' "$S" | tr '\n' ' ')" \
+print(e.doc_omits_family(D(), "atom/models/deepseek_v41/x.py", h),
+      e.doc_omits_family(D(), "atom/models/minimax_m3/x.py", h))' "$S" | tr '\n' ' ')" \
   "False False False True False True "
 mkdir -p "$_fx/work"
 printf '%s\n' "$_mc" > "$_fx/work/main_callers.txt"
@@ -1257,8 +1257,8 @@ t "a diff adding no condition to non-test code does not derive STEP6" \
 t "without the artifacts neither tree family derives" \
   "$(python3 "$S/triage.py" rules "$_fx/pr.diff" | grep -c 'callers-on-main\|text-outside-diff')" "0"
 t "a clean artifact derives neither" \
-  "$(printf 'CALLERS BIND: x\n' > "$_fx/work/main_callers.txt"
-     printf 'NO OUT-OF-DIFF TEXT: x\n' > "$_fx/work/stale_text.txt"
+  "$(printf 'STATUS: complete\nCALLERS BIND: x\n' > "$_fx/work/main_callers.txt"
+     printf 'STATUS: complete\nNO OUT-OF-DIFF TEXT: x\n' > "$_fx/work/stale_text.txt"
      python3 "$S/triage.py" rules "$_fx/pr.diff" "" "$_fx/work" | grep -c 'callers-on-main\|text-outside-diff')" "0"
 python3 "$S/triage.py" rules "$_fx/pr.diff" "" "$_fx/work" > "$_fx/rules.txt" 2>/dev/null
 printf '    [callers-on-main     ] B5\n    [text-outside-diff   ] S1\n' >> "$_fx/rules.txt"
@@ -1276,18 +1276,19 @@ t "STEP6 quotes maintainer-lens §3.4's host-cost rule word for word" \
 
 # Scope: what the card reviewed. fetch.sh writes provenance.txt; the card copies its first
 # line; the `scope` gate passes only `Scope: full` at the head pr_meta.json recorded, and,
-# given the repo, recomputes from git that pr.diff is the PR's merge-base..head diff.
-printf '{"number": 7, "headRefOid": "%s"}' "$_C" > "$_fx/meta.json"
-_pv=$(python3 "$S/triage.py" provenance "$_fx/pr.diff" "$_fx/meta.json" "$_fx/repo" "$_B")
+# given the repo, recomputes from git that pr.diff is the PR's diff from its merge base
+# with the recorded baseRefOid.
+printf '{"number": 7, "headRefOid": "%s", "baseRefOid": "%s"}' "$_C" "$_B" > "$_fx/meta.json"
+_pv=$(python3 "$S/triage.py" provenance "$_fx/pr.diff" "$_fx/meta.json" "$_fx/repo")
 _pl=$(head -1 <<<"$_pv")
 t "the PR's merge-base..head diff is scope full, and the line reads as prose" \
   "$_pl" "Scope: full -- PR #7 at head ${_C:0:12}, merge base ${_A:0:12}: 10 files +27 -17"
 t "a sub-range of the PR (a delta scan) is scope partial" \
-  "$(python3 "$S/triage.py" provenance "$_fx/sub.diff" "$_fx/meta.json" "$_fx/repo" "$_B" \
+  "$(python3 "$S/triage.py" provenance "$_fx/sub.diff" "$_fx/meta.json" "$_fx/repo" \
      | head -1 | sed 's/ --.*//')" "Scope: partial"
 _scope_w() {  # <dir> <card scope line or -> [provenance text] -> builds a fetch.sh-shaped WORK
   mkdir -p "$1"; cp "$_fx/pr.diff" "$1/pr.diff"; cp "$_fx/meta.json" "$1/pr_meta.json"
-  printf '%s\n' "${3:-$_pv}" > "$1/provenance.txt"; printf '%s\n' "$_B" > "$1/base_head.txt"
+  printf '%s\n' "${3:-$_pv}" > "$1/provenance.txt"
   { printf '## ATOM PR #7 — t\n\n**what**\n\nReview: ✅ LGTM\nCoverage: 1 files\n'
     [ "$2" = - ] || printf '%s\n' "$2"
     printf 'Validation (deterministic): N/A -- no runtime surface changed\n'; } > "$1/card.md"
@@ -1302,11 +1303,11 @@ _scope_w "$_fx/s2" -
 t "a card without the Scope line fails it" "$(_scope "$_fx/s2")" "MISSING-SCOPE"
 _scope_w "$_fx/s3" "${_pl% *} -0"
 t "a card whose Scope line was edited fails it" "$(_scope "$_fx/s3")" "ALTERED-SCOPE"
-_scope_w "$_fx/s4" "$_pl"; printf '{"number": 7, "headRefOid": "%s"}' "$_B" > "$_fx/s4/pr_meta.json"
+_scope_w "$_fx/s4" "$_pl"; printf '{"number": 7, "headRefOid": "%s", "baseRefOid": "%s"}' "$_B" "$_B" > "$_fx/s4/pr_meta.json"
 t "a card for a head other than the one fetched fails it" "$(_scope "$_fx/s4")" "HEAD-MISMATCH"
 _scope_w "$_fx/s5" "$_pl"; cp "$_fx/sub.diff" "$_fx/s5/pr.diff"
 t "a pr.diff swapped for a sub-range after the fetch fails it" "$(_scope "$_fx/s5")" "DIFF-CHANGED"
-_ppv=$(python3 "$S/triage.py" provenance "$_fx/sub.diff" "$_fx/meta.json" "$_fx/repo" "$_B")
+_ppv=$(python3 "$S/triage.py" provenance "$_fx/sub.diff" "$_fx/meta.json" "$_fx/repo")
 _scope_w "$_fx/s6" "$(head -1 <<<"$_ppv")" "$_ppv"; cp "$_fx/sub.diff" "$_fx/s6/pr.diff"
 t "a partial-scope card fails it even when copied verbatim" "$(_scope "$_fx/s6")" "PARTIAL-SCOPE"
 # The word `full` is not trusted: a sub-range whose provenance and card were both edited
@@ -1333,12 +1334,12 @@ for w in sys.argv[3:]:
 # written BEFORE `rules` derives, so the tree families can fire at all.
 _fw="$_fx/fetchwork"; mkdir -p "$_fw"
 cp "$_fx/pr.diff" "$_fw/pr.diff"
-printf '{"number": 7, "headRefOid": "%s", "title": "t"}' "$_C" > "$_fw/pr_meta.json"
+printf '{"number": 7, "headRefOid": "%s", "baseRefOid": "%s", "title": "t"}' "$_C" "$_B" > "$_fw/pr_meta.json"
 _from=$(grep -n "^# Step 1's three forensics" "$S/fetch.sh" | cut -d: -f1)
 _to=$(grep -n 'auto_validation_outcome.txt${HAVE_EVIDENCE:+ evidence.txt}"$' "$S/fetch.sh" | cut -d: -f1)
 { echo 'set -euo pipefail'
-  printf 'WORK=%q; PROJECT_ROOT=%q; SKILLS_ROOT=%q; BASE_SHA=%q; HEAD_SHA=%q; HEAD_FILES=\n' \
-    "$_fw" "$_fx/repo" "$(dirname "$S")" "$_B" "$_C"
+  printf 'WORK=%q; PROJECT_ROOT=%q; SKILLS_ROOT=%q; BASE_SHA=%q; HEAD_SHA=%q; PR_BASE=%q; HEAD_FILES=\n' \
+    "$_fw" "$_fx/repo" "$(dirname "$S")" "$_B" "$_C" "$_B"
   sed -n "${_from},${_to}p" "$S/fetch.sh"; } > "$_fx/region.sh"
 _fo=$(bash "$_fx/region.sh" 2>&1)
 t "fetch.sh writes provenance, callers and stale text, then derives from them" \
@@ -1350,7 +1351,7 @@ t "fetch.sh lists the three new artifacts it wrote" \
   "$(grep '^artifacts:' <<<"$_fo" | grep -o 'provenance.txt main_callers.txt stale_text.txt')" \
   "provenance.txt main_callers.txt stale_text.txt"
 rm -rf "$_fx"
-t "a forensic step that cannot run says NOT RUN or PARTIAL, and never ends the review" \
+t "a forensic step that cannot run says not-run or partial, and never ends the review" \
   "$(bash "$S/_forensics_degrade_test.sh" "$S" 2>&1 | tail -1)" "ok"
 
 # check_prompts must work outside a git checkout. It asked git for the repo root, and

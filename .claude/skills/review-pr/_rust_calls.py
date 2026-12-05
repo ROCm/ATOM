@@ -3,52 +3,77 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Rust signatures and call sites for B5 (`_merged_tree.py`), by arity only.
 
-No Rust parser: comments and literals are blanked, offsets kept, and a call's
-arguments are its top-level commas. Types, generics and trait dispatch are not
-resolved, so a method call is checked only for a narrowed method whose name is
-unique in the tree. ATOM-only code, linted.
+No Rust parser, but one lexer and one bracket walker every parser here shares.
+`rs_code` blanks comments (nested block comments too), strings (raw, byte) and char
+literals (`'\\''`, `'\\u{1F600}'`), keeping lifetimes and every offset. `_walk` tracks
+brackets: `(`, `[`, `{` always, and `<` where it opens generic arguments -- in a type
+(a signature, inside other generics, after `as`) or after `::` (a turbofish) -- never
+where it compares. An argument list is its top-level commas; a closure's `|a, b|`
+at an argument's start is one item. Types, generics and trait dispatch are not
+resolved, so a method call is checked only for a narrowed method whose name is unique
+in the tree. ATOM-only code, linted.
 """
 
 import collections
 import re
 
 RsSig = collections.namedtuple("RsSig", "arity takes_self line")
-RS_FN = re.compile(r"\bfn\s+(\w+)\s*(?:<[^({;]*>)?\s*\(")
+FN_NAME = re.compile(r"\bfn\s+(\w+)")
 SELF_PARAM = re.compile(r"&?\s*(?:'\w+\s+)?(?:mut\s+)?self\b")
-RAW_STRING = re.compile(r'r(#*)"')
+RAW_STRING = re.compile(r'(?:b|c)?r(#*)"')
+CLOSERS = {")": "(", "]": "[", "}": "{"}
 
 
-def balanced(text, i):
-    """Text inside the bracket opening at text[i], or None if it never closes."""
-    depth = 0
-    for j in range(i, len(text)):
-        c = text[j]
+def _opens_generic(code, i, in_type):
+    """Whether the `<` at code[i] opens generic arguments rather than compares."""
+    if in_type:
+        return True
+    before = code[max(0, i - 80) : i].rstrip()
+    return before.endswith("::") or re.search(r"\bas\s+[\w:]+$", before) is not None
+
+
+def _arrow(code, i):
+    """Whether the `>` at code[i] ends `->` or `=>`."""
+    return i > 0 and code[i - 1] in "-="
+
+
+def _walk(code, start, types=False):
+    """(index, bracket depth after it) for each character from `start`; `types`: the
+    text is a type (a signature), where every `<` opens generics."""
+    stack = []
+    for i in range(start, len(code)):
+        c = code[i]
         if c in "([{":
-            depth += 1
-        elif c in ")]}":
-            depth -= 1
-            if depth == 0:
-                return text[i + 1 : j]
+            stack.append(c)
+        elif c in CLOSERS:
+            while stack and stack[-1] == "<":
+                stack.pop()  # a `<` left open was a comparison after all
+            if stack:
+                stack.pop()
+        elif c == "<" and _opens_generic(code, i, types or "<" in stack):
+            stack.append("<")
+        elif c == ">" and stack and stack[-1] == "<" and not _arrow(code, i):
+            stack.pop()
+        yield i, len(stack)
+
+
+def balanced(code, i, types=False):
+    """(text inside the bracket opening at code[i], index of its closer), or None if
+    it never closes."""
+    for j, depth in _walk(code, i, types):
+        if depth == 0:
+            return code[i + 1 : j], j
     return None
 
 
-def split_top(s, angle=False):
-    """Top-level comma-separated items. A closure's `|a, b|` parameter list, opened
-    at an argument's start, is one item, not two; so is a turbofish's `::<K, V>`
-    (`x.collect::<HashMap<K, V>>()`), whose `<` cannot be a comparison."""
-    s = s.replace("->", "  ").replace("=>", "  ")
-    out, depth, cur, pipe, fish = [], 0, "", False, 0
-    opens, closes = ("([{<", ")]}>") if angle else ("([{", ")]}")
+def split_top(s, types=False):
+    """Top-level comma-separated items of an argument or parameter list."""
+    out, cur, pipe = [], "", False
+    depths = dict(_walk(s, 0, types))
     for i, c in enumerate(s):
-        if c == "|" and not angle and (pipe or cur.strip() in ("", "move")):
+        if c == "|" and not types and (pipe or cur.strip() in ("", "move")):
             pipe = not pipe
-        if not angle and c == "<" and (fish or s[max(i - 2, 0) : i] == "::"):
-            fish += 1
-        elif not angle and c == ">" and fish:
-            fish -= 1
-        depth += c in opens
-        depth -= c in closes
-        if c == "," and depth == 0 and not pipe and not fish:
+        if c == "," and depths[i] == 0 and not pipe:
             out.append(cur)
             cur = ""
         else:
@@ -71,53 +96,99 @@ def _raw_string_end(src, i):
     return m.end(), (len(src) if j < 0 else j + len(close))
 
 
-def rs_code(src):
-    """Rust source with comments and string/char contents blanked, offsets kept.
-
-    Strings too: `"http://d"` read as a comment cut the call it sat in, and a `,` or
-    `)` inside a literal is not an argument boundary. Raw strings (`r#"…"#`) and
-    block comments (`/* … */`) included."""
-    out, i, n = [], 0, len(src)
-    while i < n:
-        c = src[i]
-        raw = _raw_string_end(src, i) if c == "r" else None
-        if raw:
-            opened, j = raw
-            out.append(src[i:opened] + _blank(src[opened:j]))
-            i = j
-        elif src.startswith("//", i):
-            j = src.find("\n", i)
-            j = n if j < 0 else j
-            out.append(" " * (j - i))
-            i = j
-        elif src.startswith("/*", i):
-            j = src.find("*/", i + 2)
-            j = n if j < 0 else j + 2
-            out.append(_blank(src[i:j]))
-            i = j
-        elif c == '"':
-            j = i + 1
-            while j < n and src[j] != '"':
-                j += 2 if src[j] == "\\" else 1
-            out.append('"' + _blank(src[i + 1 : min(j, n)]) + ('"' if j < n else ""))
-            i = j + 1
-        elif c == "'" and i + 2 < n and src[i + 2] == "'":  # a char literal, e.g. '"'
-            out.append("' '")
-            i += 3
+def _block_comment_end(src, i):
+    """End of the block comment opening at src[i]; Rust's nest."""
+    depth, j = 0, i
+    while j < len(src):
+        if src.startswith("/*", j):
+            depth, j = depth + 1, j + 2
+        elif src.startswith("*/", j):
+            depth, j = depth - 1, j + 2
+            if depth == 0:
+                return j
         else:
-            out.append(c)
+            j += 1
+    return len(src)
+
+
+def _char_end(src, i):
+    """End of a char literal at src[i] (`'x'`, `'\\n'`, `'\\u{..}'`), or None for a
+    lifetime or label (`'a`)."""
+    if src.startswith("\\", i + 1):
+        j = src.find("'", i + 3)
+        return j + 1 if 0 < j <= i + 12 else None
+    return i + 3 if src[i + 2 : i + 3] == "'" else None
+
+
+def _string_end(src, i):
+    j = i + 1
+    while j < len(src) and src[j] != '"':
+        j += 2 if src[j] == "\\" else 1
+    return min(j + 1, len(src))
+
+
+def _literal_at(src, i):
+    """(end, kept opening) of a comment or literal starting at src[i], or None."""
+    raw = _raw_string_end(src, i) if src[i] in "bcr" else None
+    if raw:
+        return raw[1], raw[0] - i
+    if src.startswith("//", i):
+        j = src.find("\n", i)
+        return (len(src) if j < 0 else j), 0
+    if src.startswith("/*", i):
+        return _block_comment_end(src, i), 0
+    if src[i] == '"':
+        return _string_end(src, i), 1
+    if src[i] == "'":
+        end = _char_end(src, i)
+        return (end, 1) if end else None
+    return None
+
+
+def rs_code(src):
+    """Rust source with comments and string/char contents blanked, offsets kept: a
+    `,` or `)` inside a literal is not an argument boundary, and `"http://d"` read
+    as a comment cut the call it sat in."""
+    out, i = [], 0
+    while i < len(src):
+        lit = _literal_at(src, i)
+        if lit is None:
+            out.append(src[i])
             i += 1
+            continue
+        end, keep = lit
+        body = _blank(src[i + keep : end])
+        if src[i] in "\"'" and end - i > 1 and src[end - 1] == src[i]:
+            body = body[:-1] + src[i]
+        out.append(src[i : i + keep] + body)
+        i = end
     return "".join(out)
+
+
+def _params_open(code, i, types=False):
+    """Index of the `(` after a name ending at code[i], skipping whitespace and one
+    generic argument list (`<T: Fn(u8)>`, a turbofish `::<A, B>`), or None."""
+    j = len(code) - len(code[i:].lstrip())
+    if code.startswith("::<", j):
+        j += 2
+    if code.startswith("<", j) and (types or code[j - 2 : j] == "::"):
+        closed = balanced(code, j, types=True)
+        if closed is None:
+            return None
+        j = closed[1] + 1
+        j = len(code) - len(code[j:].lstrip())
+    return j if code.startswith("(", j) else None
 
 
 def rs_sigs(src):
     """{name: [RsSig]} -- arity includes self."""
     code, out = rs_code(src), {}
-    for m in RS_FN.finditer(code):
-        inner = balanced(code, m.end() - 1)
+    for m in FN_NAME.finditer(code):
+        start = _params_open(code, m.end(), types=True)
+        inner = balanced(code, start, types=True) if start is not None else None
         if inner is None:
             continue
-        ps = split_top(inner, angle=True)
+        ps = split_top(inner[0], types=True)
         has_self = bool(ps) and SELF_PARAM.match(ps[0]) is not None
         line = code.count("\n", 0, m.start()) + 1
         out.setdefault(m.group(1), []).append(RsSig(len(ps), has_self, line))
@@ -141,18 +212,18 @@ def _after_fn(code, start):
 
 
 def _call_sites(code, name, home):
-    """(match, is_method, path segments) for each call of `name` that can be the
-    def's: `axum::serve(...)` is not this crate's `serve`, so a path qualifies only
-    as crate/super/self or the def's own module (`local::f`, `utils::f`)."""
+    """(start, index of its `(`, is_method, path segments) for each call of `name`
+    that can be the def's: `axum::serve(...)` is not this crate's `serve`, so a path
+    qualifies only as crate/super/self or the def's own module (`local::f`)."""
     n = re.escape(name)
-    pat = rf"(?:(?<![\w:.])((?:\w+::)*)|(\.)\s*){n}\s*(?:::<[^(]*>)?\s*\("
-    for m in re.finditer(pat, code):
-        if _after_fn(code, m.start()):
+    for m in re.finditer(rf"(?:(?<![\w:.])((?:\w+::)*)|(\.)\s*){n}\b", code):
+        paren = _params_open(code, m.end())
+        if paren is None or _after_fn(code, m.start()):
             continue
         segs = [x for x in (m.group(1) or "").split("::") if x]
         if segs and segs[-1] not in ("crate", "super", "self", home):
             continue
-        yield m, m.group(2) == ".", segs
+        yield m.start(), paren, m.group(2) == ".", segs
 
 
 def rs_bad_calls(src, targets, added, path):
@@ -163,20 +234,20 @@ def rs_bad_calls(src, targets, added, path):
         if t["kind"] != "rs" or _shadowed(code, name):
             continue
         sig, home = t["sig"], _home(t["where"].rsplit(":", 1)[0])
-        for m, method, segs in _call_sites(code, name, home):
+        for start, paren, method, segs in _call_sites(code, name, home):
             if method and t["scope"] != "all":
                 continue  # a receiver's type is not resolved; only a narrowed method
             # `.f(` cannot be a free fn, and a bare `f(` cannot be a method taking self.
             if method != sig.takes_self and not segs:
                 continue
-            inner = balanced(code, m.end() - 1)
+            inner = balanced(code, paren)
             if inner is None:
                 continue
-            line = code.count("\n", 0, m.start()) + 1
+            line = code.count("\n", 0, start) + 1
             text = src_lines[line - 1].strip()
             if t["scope"] == "added" and text not in added.get(path, ()):
                 continue
-            n = len(split_top(inner))
+            n = len(split_top(inner[0]))
             want = sig.arity - (1 if method and sig.takes_self else 0)
             if n != want:
                 out.append((line, name, f"passes {n} argument(s); it takes {want}"))

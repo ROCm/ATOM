@@ -404,8 +404,8 @@ verdict, each verdict with no reason, and each `FIRE` citing no file this PR cha
 quietly missing from it. `refutations` requires that you tried to kill each finding;
 `independent` requires that someone who had not seen your reasoning tried too, or that
 the card admits nobody did. `scope` recomputes from git that `pr.diff` is the PR's whole
-merge-base..head diff at the fetched head and that the card's Scope line says so; never
-`partial` or `unverified` (git could not recompute it: provenance.txt's `unverified:` says why).
+diff at the fetched head, from its merge base with pr_meta.json's `baseRefOid`, and that
+the card's Scope line says so; never `partial` or `unverified` (provenance.txt says why).
 
 Write the card to `$WORK/card.md` before running the gate — a missing file is a hard
 failure, because not writing it was the cheapest way past this check.
