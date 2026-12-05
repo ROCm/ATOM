@@ -37,6 +37,7 @@ from atom.model_ops.layernorm import (
     fused_allreduce_gemma_rms_norm,
     fused_allreduce_gemma_rms_norm_mxfp8_supported,
     fused_allreduce_gemma_rms_norm_quant,
+    fused_ar_mxfp8_served,
 )
 from atom.model_ops.linear import (
     MergedColumnParallelLinear,
@@ -892,7 +893,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
             return False, False
         return (
             fused_allreduce_gemma_rms_norm_mxfp8_supported(self.self_attn.qkv_proj),
+            # the dense layers' gate/up fold: not where only the gfx950 pull AR
+            # serves it (the QKV fold is what was measured there)
             not self.is_moe_layer
+            and not fused_ar_mxfp8_served()
             and fused_allreduce_gemma_rms_norm_mxfp8_supported(self.mlp.gate_up_proj),
         )
 

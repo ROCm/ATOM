@@ -318,6 +318,7 @@ def test_each_gate_reads_its_own_linear(
 ):
     layer = _layer(model, [], is_moe=is_moe)
     monkeypatch.setattr(model, "_enable_tbo", lambda: False)
+    monkeypatch.setattr(model, "fused_ar_mxfp8_served", lambda: False)
     supported = {id(layer.self_attn.qkv_proj): qkv_ok}
     if not is_moe:
         supported[id(layer.mlp.gate_up_proj)] = gate_up_ok
@@ -327,6 +328,18 @@ def test_each_gate_reads_its_own_linear(
         lambda linear: supported[id(linear)],
     )
     assert layer._fused_ar_mxfp8() == want
+
+
+def test_gfx950_pull_ar_folds_qkv_only(model, monkeypatch):
+    """Where only the gfx950 pull AR serves the MXFP8 output, the dense layers'
+    gate/up norm stays bf16: the QKV fold is the one measured there."""
+    layer = _layer(model, [], is_moe=False)
+    monkeypatch.setattr(model, "_enable_tbo", lambda: False)
+    monkeypatch.setattr(model, "fused_ar_mxfp8_served", lambda: True)
+    monkeypatch.setattr(
+        model, "fused_allreduce_gemma_rms_norm_mxfp8_supported", lambda linear: True
+    )
+    assert layer._fused_ar_mxfp8() == (True, False)
 
 
 @pytest.mark.parametrize(
@@ -410,6 +423,7 @@ def test_the_constructor_stores_each_gate_in_its_own_flag(
     monkeypatch.setattr(model, "_is_moe_layer", lambda config, layer_id: is_moe)
     monkeypatch.setattr(model, "_sparse_attention_layer_ids", lambda config: set())
     monkeypatch.setattr(model, "_enable_tbo", lambda: False)
+    monkeypatch.setattr(model, "fused_ar_mxfp8_served", lambda: False)
     monkeypatch.setattr(
         model,
         "fused_allreduce_gemma_rms_norm_mxfp8_supported",

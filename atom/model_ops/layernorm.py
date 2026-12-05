@@ -1258,12 +1258,25 @@ def fused_ar_mxfp8_served() -> bool:
     the same launch (`_aiter_pull_mxfp8`; inside a registered graph capture,
     else the op is the AR + RMSNorm and then aiter's ``per_1x32_mx_quant_hip``,
     the same E4M3 / row-major E8M0 bytes). The configuration it was measured
-    on; gfx1250's fused op is not served to these callers until it is. (Also in
-    the DSpark draft-decode change; whichever lands second keeps one copy.)"""
+    on; gfx1250's fused op is not served to these callers until it is."""
     return (
         get_gfx_runtime() == "gfx950"
         and get_tensor_model_parallel_world_size() == 4
         and _aiter_pull_mxfp8()
+    )
+
+
+def fused_allreduce_gemma_rms_norm_mxfp8_served(linear: nn.Module) -> bool:
+    """`fused_ar_mxfp8_served` for ``linear``: it reads native E4M3FN with
+    row-major group-32 E8M0 scales (`fused_allreduce_gemma_rms_norm_mxfp8_supported`'s
+    linear checks). For a caller whose linear has no other MXFP8 input path
+    that this would displace (the DSpark draft's layers; MiniMax-M3.1's target
+    QKV keeps its own chain on gfx950)."""
+    return (
+        fused_ar_mxfp8_served()
+        and linear.native_a8_group_rows is not None
+        and linear.params_dtype == torch.float8_e4m3fn
+        and not linear.runs_bf16
     )
 
 
