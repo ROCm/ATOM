@@ -134,8 +134,16 @@ class KVConnectorFactory:
     _reads_page_images: ClassVar[dict[str, bool]] = {}
     _min_load_tokens: ClassVar[dict[str, int | None]] = {}
     # Whether a backend's tier is one store every DP rank reads (an LMCache MP
-    # server, Mooncake Store), not one per rank. Absent means per rank.
+    # server, Mooncake Store, a node's UMBP standalone server), not one per
+    # rank. Absent means per rank.
     _shared_tier: ClassVar[dict[str, bool]] = {}
+    # Whether a shared tier is shared only by the DP ranks of one node (a
+    # node's UMBP standalone server), so a DP group over several nodes cannot
+    # count on another rank's puts. Absent means no.
+    _node_scoped_tier: ClassVar[dict[str, bool]] = {}
+    # Whether an offload tier may run beside a P/D transport in a `multi`
+    # (`allows_pd_beside`). Absent means yes.
+    _allows_pd_beside: ClassVar[dict[str, bool]] = {}
     # A backend's transfer granularity, read off its connector config alone:
     # "module:function" taking the leaf's `kv_transfer_config`. Absent means 1.
     _chunk_tokens: ClassVar[dict[str, str]] = {}
@@ -163,6 +171,8 @@ class KVConnectorFactory:
         reads_page_images: bool = False,
         min_load_tokens: int | None = None,
         shared_tier: bool = False,
+        node_scoped_tier: bool = False,
+        allows_pd_beside: bool = True,
         chunk_tokens: str | None = None,
         lowers_hbm_hit_to_chunk: bool = False,
         moves_nvfp4_pages: bool = False,
@@ -191,6 +201,12 @@ class KVConnectorFactory:
                 depends on the model. The default is True.
             shared_tier: The offload tier is shared by all DP ranks
                 (`offload_tier`).
+            node_scoped_tier: The shared tier reaches only the DP ranks of one
+                node, so `offload_tier` refuses shared-prefix routing when DP
+                spans nodes.
+            allows_pd_beside: The offload tier may run beside a P/D transport
+                in a ``multi`` (`allows_pd_beside`); False refuses that
+                topology in `validate_multi_config`.
             chunk_tokens: ``"module:function"`` returning the tier's transfer
                 granularity in tokens from the leaf's ``kv_transfer_config``
                 (`offload_tier`).
@@ -239,6 +255,8 @@ class KVConnectorFactory:
         cls._reads_page_images[name] = bool(reads_page_images)
         cls._min_load_tokens[name] = min_load_tokens
         cls._shared_tier[name] = bool(shared_tier)
+        cls._node_scoped_tier[name] = bool(node_scoped_tier)
+        cls._allows_pd_beside[name] = bool(allows_pd_beside)
         cls._lowers_hbm_hit_to_chunk[name] = bool(lowers_hbm_hit_to_chunk)
         cls._moves_nvfp4_pages[name] = bool(moves_nvfp4_pages)
         cls._moves_own_dtype_draft[name] = bool(moves_own_dtype_draft)
@@ -302,6 +320,13 @@ class KVConnectorFactory:
         checkpoint images."""
 
         return cls._reads_page_images.get(name, False)
+
+    @classmethod
+    def allows_pd_beside(cls, name: str) -> bool:
+        """Whether the registered offload backend ``name`` (canonical) may run
+        beside a P/D transport in a ``multi``."""
+
+        return cls._allows_pd_beside.get(name, True)
 
     @classmethod
     def shared_offload_connectors(cls) -> frozenset[str]:
@@ -369,6 +394,17 @@ class KVConnectorFactory:
                                 "Mooncake Store pool; mooncake_store.pools addresses "
                                 "distinct master/metadata pairs"
                             )
+                if (
+                    cls._node_scoped_tier.get(name, False)
+                    and config.parallel_config.is_multinode_dp
+                ):
+                    # Each node's ranks reach only that node's tier: a prefix
+                    # held on another node would be credited and miss.
+                    raise ValueError(
+                        f"Shared-prefix DP routing with {name} is single-node "
+                        "only: each node's DP ranks reach only that node's "
+                        "tier"
+                    )
                 tier = True
                 loading.add(name)
                 shared |= cls._shared_tier.get(name, False)
@@ -472,10 +508,10 @@ class KVConnectorFactory:
         new backend declares it where it is written rather than by editing a
         table here, and the default refuses. A backend whose answer depends on
         the model registers a predicate of the config instead of a bool.
-        `lmcache_offload` and `mooncake_store` do: only the dense codec ignores
-        the regions, and the PAGE layouts (hybrid, m3, kimi_k3, V4.1) source
-        their bytes from them. `multi` is whatever it wraps: each entry of
-        `connectors` is a full transfer config, and
+        `lmcache_offload`, `mooncake_store` and `umbp_store` do: only the dense
+        codec ignores the regions, and the PAGE layouts (hybrid, m3, kimi_k3,
+        V4.1) source their bytes from them. `multi` is whatever it wraps: each
+        entry of `connectors` is a full transfer config, and
         `MultiConnector.register_kv_caches` forwards the same tensors to every
         sub, so one region reader settles it.
         """
