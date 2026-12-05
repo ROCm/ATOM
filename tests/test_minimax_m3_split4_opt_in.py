@@ -115,3 +115,25 @@ def test_fused_top16_hook(m, plugin, monkeypatch):
     m._split4_topk_op.cache_clear()
     ops.minimax_m3_index_split4_topk = staticmethod(lambda *a: True)
     assert not m.minimax_m3_index_split4_topk_decode(*args, _Scorer(), q, 1, 2)
+
+
+class _Uninspectable:
+    """A callable whose signature cannot be read (``inspect`` raises)."""
+
+    __signature__ = property(lambda self: (_ for _ in ()).throw(ValueError()))
+
+    def __call__(self, *a, **kw):
+        raise AssertionError("must not be called")
+
+
+@pytest.mark.parametrize("entry", [_Uninspectable(), lambda idx_q, k_data: True])
+def test_fused_top16_declines_an_unusable_entry(m, plugin, monkeypatch, caplog, entry):
+    ops = type("Ops", (), {"minimax_m3_index_split4_topk": staticmethod(entry)})
+    monkeypatch.setattr(m, "flydsl_ops", lambda: ops)
+    with caplog.at_level("WARNING", logger="atom"):
+        assert m._split4_topk_op() is None
+    assert "fused top-16 off" in caplog.text
+
+
+def test_split4_kwargs_declines_an_uninspectable_scorer(m, plugin):
+    assert m._split4_kwargs(_Uninspectable(), True) == {}

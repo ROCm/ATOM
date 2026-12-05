@@ -1978,17 +1978,28 @@ _SPLIT4_TOPK_KWARGS = frozenset(
 def _split4_topk_op():
     """aiter's fused four-GPU scorer + top-16, or None (plugin mode, older aiter)."""
     import inspect
+    import logging
 
     from atom.plugin.prepare import is_plugin_mode
 
     if is_plugin_mode():
         return None
     op = getattr(flydsl_ops(), "minimax_m3_index_split4_topk", None)
-    try:
-        params = inspect.signature(op).parameters if op else {}
-    except (TypeError, ValueError):
+    if op is None:
         return None
-    return op if _SPLIT4_TOPK_KWARGS <= set(params) else None
+    try:
+        missing = _SPLIT4_TOPK_KWARGS - set(inspect.signature(op).parameters)
+    except (TypeError, ValueError):
+        missing = _SPLIT4_TOPK_KWARGS
+    if missing:
+        # aiter has the entry but not the arguments ATOM passes: the B=8/16
+        # gain is off, so say so once (the scorer path stays correct)
+        logging.getLogger("atom").warning(
+            "aiter's minimax_m3_index_split4_topk lacks %s; fused top-16 off",
+            sorted(missing),
+        )
+        return None
+    return op
 
 
 def minimax_m3_index_split4_topk_decode(
