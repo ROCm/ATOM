@@ -20,12 +20,13 @@
 //! prefill has not finished ([`Worker::prefill_tokens`]) plus
 //! `request_token_equivalent` per request it is prefilling ([`Worker::load`]).
 //! Sessions differ hugely in size, so the count of sessions a worker holds says
-//! little about the prefill queued on it. The table charges a placement its
-//! prompt (its tokens, or its text at [`TEXT_BYTES_PER_TOKEN`] bytes a token)
-//! and a hit only what its prompt grew by since the session's previous
-//! request, which the worker's prefix cache does not hold. The HTTP PD router
-//! charges these tokens and releases them when the prefill leg ends; with
-//! other transports a worker's prefill load counts only its in-flight requests.
+//! little about the prefill queued on it. The table charges a placement (`new`,
+//! `inherit`, `rebind`, `expired` or `rebalance`) its whole prompt (its tokens,
+//! or its text at [`TEXT_BYTES_PER_TOKEN`] bytes a token), and a hit only what
+//! its prompt grew by since the session's previous request, which the worker's
+//! prefix cache does not hold; a hit whose prompt shrank is charged whole. The
+//! PD routers charge these tokens to the prefill worker and release them when
+//! the prefill leg ends.
 //! With a rebalance factor, an established prefill session that was not
 //! inherited moves at its next request to the least-loaded worker when its
 //! worker's prefill load exceeds `least load * factor + slack`; the move costs
@@ -609,6 +610,11 @@ mod tests {
             place(&policy, &ranks, &session, &"x".repeat(4800)).await,
             (Some(0), "hit", Some(200))
         );
+        // The same prompt again adds nothing the prefix cache lacks.
+        assert_eq!(
+            place(&policy, &ranks, &session, &"x".repeat(4800)).await,
+            (Some(0), "hit", Some(0))
+        );
         // A prompt that shrank (compacted context) is charged whole.
         assert_eq!(
             place(&policy, &ranks, &session, &"x".repeat(400)).await,
@@ -646,11 +652,16 @@ mod tests {
             Some(0)
         );
         let _r0 = prefilling(&ranks[0], 1 << 20);
+        // The child's whole prompt is charged to its parent's worker.
         assert_eq!(
-            place(&policy, &ranks, &child_headers("child", "parent"), "")
-                .await
-                .0,
-            Some(0)
+            place(
+                &policy,
+                &ranks,
+                &child_headers("child", "parent"),
+                &"x".repeat(400)
+            )
+            .await,
+            (Some(0), "inherit", Some(100))
         );
         assert_eq!(
             route_with(&policy, &ranks, &child_headers("other", "missing")).await,
@@ -736,7 +747,7 @@ mod tests {
 
     #[tokio::test]
     async fn rebalancing_measures_against_the_workers_it_may_move_to() {
-        let policy = rebalancing(1.0, 0);
+        let policy = rebalancing(2.0, 0);
         let ranks = prefill_ranks(3);
         assert_eq!(place(&policy, &ranks, &headers("x"), "").await.0, Some(0));
         let s = headers("s");
@@ -748,9 +759,9 @@ mod tests {
             (Some(2), "rebind", None)
         );
 
-        // Rank 1 is idle but avoided; rank 2 is the least loaded of the others,
-        // so s stays: a hit, not a rebalance onto its own worker.
-        let _r0 = prefilling(&ranks[0], 8192);
+        // Rank 1 is idle but avoided. Measured against ranks 0 and 2 only, rank
+        // 2's load (4608) is under twice rank 0's (2 * 2560), so s stays.
+        let _r0 = prefilling(&ranks[0], 2048);
         let _r2 = prefilling(&ranks[2], 4096);
         assert_eq!(place(&policy, &ranks, &s, "").await, (Some(2), "hit", None));
 

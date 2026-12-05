@@ -14,6 +14,11 @@
 //! worker holds more live sessions than the fewest any usable candidate holds
 //! plus a slack of `max(1, 10% of the mean)`; then the inner policy places it
 //! as `new`.
+//!
+//! With a [`SessionProfile::prefill`] rebalance factor, an established session
+//! that was not inherited is also placed again (`rebalance`) when its worker's
+//! prefill load exceeds the least load among the workers it may move to times
+//! the factor, plus the slack.
 
 use std::{
     collections::HashMap,
@@ -238,8 +243,9 @@ impl SessionTable {
     }
 
     /// Prompt tokens to charge a hit of `key` whose prompt is `prompt`: what the
-    /// prompt grew by since the session's last request, or the whole prompt
-    /// when it did not grow (the prefix cache cannot hold it). Records `prompt`.
+    /// prompt grew by since the session's last request (0 when it is the same
+    /// length), or the whole prompt when it shrank (the prefix cache may not
+    /// hold it), or when the session has no recorded prompt. Records `prompt`.
     fn hit_charge(&self, key: &str, prompt: Option<usize>) -> Option<usize> {
         let prompt = prompt?;
         let mut entry = self.assignments.get_mut(key)?;
@@ -498,8 +504,9 @@ fn available_index(workers: &[Arc<dyn Worker>], identity: &WorkerIdentity) -> Op
 impl LoadBalancingPolicy for SessionAffinityPolicy {
     /// A hit reports `hit`. An inherited new session reports `inherit`. Any
     /// other placement reports the inner policy's decision, or the session
-    /// result (`new`, `rebind`, `expired`) when the profile asks for it, as
-    /// `dp_sticky`'s does. A request without a session key is the inner
+    /// result (`new`, `rebind`, `expired`, `rebalance`) when the profile asks
+    /// for it, as `dp_sticky`'s does. A rebalance whose pick is the bound
+    /// worker reports `hit`. A request without a session key is the inner
     /// policy's alone.
     async fn select_with_decision(
         &self,
