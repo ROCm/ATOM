@@ -1,0 +1,3 @@
+shapes: old 0 OK, new 0 OK, both 0
+old: 46 shapes passed the check but have no latency (N/A)
+new: 46 shapes passed the check but have no latency (N/A)

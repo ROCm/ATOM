@@ -697,7 +697,7 @@ python3 -u -m atom.entrypoints.openai_server --model /models/Qwen3.6-35B-A3B-MXF
 
 ### gsm8k
 
-按指南 §3.3，`MODEL_PATH=/models/Qwen3.6-35B-A3B-MXFP4`，`PORT=8000`。
+按指南 §3.3，`MODEL_PATH=/models/Qwen3.6-35B-A3B-MXFP4`，`PORT=8000`，`--model_args` 里加 `max_gen_toks=2048`。Qwen3.6 先输出一个空的 `<think></think>` 再写推理，默认 256 个 token 会截掉一部分答案：2026-12-05 同一个 TP1 server 上，256 时 flexible 0.6270、strict 0.5967，2048 时 0.8620、0.9469。
 
 ### bench
 
