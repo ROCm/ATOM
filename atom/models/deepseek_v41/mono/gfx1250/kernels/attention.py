@@ -40,6 +40,8 @@ NSB = KQB // 128   # its K128 steps (TP4: 4)
 THREADS, CTAS = D.THREADS, D.CTAS
 REQ, ROWS, KEYS, CL, POOL, KP = D.MAX_REQ, D.ROWS_PER_REQ, 640, D.CL, 2048, 64
 KC = KEYS // CL
+QKB = 4   # (qkb) the QK loop's LDS operand loads issued together a batch (HD // 32 = 16 steps)
+assert (HD // 32) % QKB == 0
 # the product's KV geometry (attention.py _keys / _key_row): a row's keys = its selected rows, then its window ring rows;
 # per-token kv_len mask, absolute pool rows, the ring-row KV write
 KG_TOPK = 512    # sel row stride (index_plan TOPK)
@@ -1046,11 +1048,17 @@ def stage_D(c):
                 mi = tile // 3
                 ni = tile % 3
                 acc = fx.Vector.filled(8, 0.0, F32)
-                for ks in range(HD // 32):
-                    d0 = ks * 32 + (l // 16) * 16
-                    av = hx.lload(sm + o["q"] + ((mi * HPAD + l % 16) * HP + d0) * 2, BF16, 16)
-                    bv = hx.lload(sm + o["k"] + ((mi * 48 + ni * 16 + l % 16) * HP + d0) * 2, BF16, 16)
-                    acc = hx.wmma_bf16(av, bv, acc)
+                # (qkb) QKB steps' q / key operands loaded together, then their WMMAs: the unbatched loop was compiled
+                # with an s_wait_dscnt 0 before every WMMA (a serial LDS round trip a step) wherever the register
+                # allocation allowed no earlier issue; the same WMMAs in the same order, the same accumulator
+                for kg in range_constexpr(HD // 32 // QKB):
+                    avs, bvs = [], []
+                    for kj in range_constexpr(QKB):
+                        d0 = (kg * QKB + kj) * 32 + (l // 16) * 16
+                        avs.append(hx.lload(sm + o["q"] + ((mi * HPAD + l % 16) * HP + d0) * 2, BF16, 16))
+                        bvs.append(hx.lload(sm + o["k"] + ((mi * 48 + ni * 16 + l % 16) * HP + d0) * 2, BF16, 16))
+                    for kj in range_constexpr(QKB):
+                        acc = hx.wmma_bf16(avs[kj], bvs[kj], acc)
                 for i in range_constexpr(8):
                     hx.lstore(sm + o["s"] + ((mi * HPAD + (l // 16) * 8 + i) * 48 + ni * 16 + l % 16) * 4, acc[i] * c["scale"])
         hx.bar()
@@ -1103,7 +1111,14 @@ def stage_D(c):
                 p0 = hx.lload(sm + o["p"] + ((rr * HPAD + l % 16) * KP + ks * 32 + 8 * hh) * 2, BF16, 8)
                 p1 = hx.lload(sm + o["p"] + ((rr * HPAD + l % 16) * KP + ks * 32 + 16 + 8 * hh) * 2, BF16, 8)
                 av.append(fx.Vector.from_elements([p0[e] for e in range(8)] + [p1[e] for e in range(8)], BF16))
-            for n in range(hx.opaque_s(I32(4))):
+            vl = {}   # (qkb) every ds_load_tr16 of the 4 N tiles before their WMMAs (the loads were one round trip a tile)
+            for n in range_constexpr(4):
+                nd_ = w * 4 + n
+                for ks in range_constexpr(2):
+                    for blk in range_constexpr(2):
+                        if fx.const_expr(ks * 32 + blk * 16 < 48):
+                            vl[(n, ks, blk)] = hx.ds_load_tr16(sm + o["k"] + ((rr * 48 + ks * 32 + blk * 16 + 8 * hh + l % 8) * HP + nd_ * 16 + 8 * ((l // 8) % 2)) * 2)
+            for n in range_constexpr(4):
                 nd = w * 4 + n
                 acc = fx.Vector.filled(8, 0.0, F32)
                 for ks in range_constexpr(2):
@@ -1115,7 +1130,7 @@ def stage_D(c):
                             # across requests in the draft's 3-row clusters)
                             parts += [BF16(0.0)] * 8
                         else:
-                            v8 = hx.ds_load_tr16(sm + o["k"] + ((rr * 48 + ks * 32 + blk * 16 + 8 * hh + l % 8) * HP + nd * 16 + 8 * ((l // 8) % 2)) * 2)
+                            v8 = vl[(n, ks, blk)]
                             parts += [v8[e] for e in range(8)]
                     acc = hx.wmma_bf16(av[ks], fx.Vector.from_elements(parts, BF16), acc)
                 if fx.const_expr(WMERGE(QV)):   # [qv / 4][dim][qv % 4]: the merge's wave reads its 4 qv x 32 dims contiguous
