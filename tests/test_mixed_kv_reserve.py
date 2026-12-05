@@ -544,6 +544,7 @@ def test_mixed_profile_is_not_charged_to_graph_pools(
         checkpoint_image_bytes=lambda: 256,
         checkpoint_page_unit_bytes=lambda: gib,
         sub_pool_specs=runner._sub_pool_specs,
+        keeps_request_state=lambda: False,
     )
 
     def profile(runner):

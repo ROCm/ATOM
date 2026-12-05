@@ -823,6 +823,10 @@ class MLAAttention(nn.Module):
     _decode_widths_logged: ClassVar[set[tuple[int, int, int]]] = set()
     # Decode q writer (`mla_fused.q_out_writer`), chosen at init; None: default.
     _decode_q_writer = None
+    # The MLA KV format's per-layer binding when it is not the FP8 pool's
+    # (`Nvfp4MlaLayer` under `--kv-cache-dtype nvfp4`), set by the metadata
+    # builder's `build_kv_cache_tensor`; None keeps the FP8 path.
+    kv_format = None
 
     def __init__(
         self,
@@ -1996,7 +2000,8 @@ class MLAAttention(nn.Module):
         # keeps them all and uses W_K_qrep, so the caller skips the AllGather Q;
         # group=False (prefill / non-QREP) takes only this rank's heads.
         # k_up_proj=False returns q_nope un-absorbed, (B, N, P), for a caller
-        # that absorbs it into q_out itself.
+        # that absorbs it into q_out itself, or fuses the K-up (NVFP4,
+        # `Nvfp4MlaLayer.decode`).
         if self.qrep_enabled and not group:
             # Row-view weight: computes only this rank's heads, so the redundant
             # group-wide GEMM never happens (the old code projected all group
@@ -3540,8 +3545,10 @@ class MLAAttention(nn.Module):
         """Whether this forward runs `forward_prefill_split`: a prefill
         token-graph recording, or the capture's warmup forward before it
         (`prefill_token_graph_capture`, which a KDA layer's split reads too)."""
+        # NVFP4 publishes the prefill latent on the eager path only.
         return (
-            self.split_prefill_recording
+            self.kv_format is None
+            and self.split_prefill_recording
             and prefill_token_graph_capture()
             and self.prefill_split_supported()
         )
@@ -3690,7 +3697,14 @@ class MLAAttention(nn.Module):
 
         if context.is_prefill and not use_prefill_mla:
             prefill_q = self._prefill_q(q, q_scale, k_rope, positions)
-            if kv_cache.numel() > 0:
+            if self.kv_format is not None:
+                # k_rope is post-RoPE from here. The FP4 pages are the only
+                # cache and get this latent; prefill attention runs on the
+                # forward's own K/V below, so nothing reads an FP8 copy.
+                self.kv_format.publish_prefill(
+                    self, k_nope, k_rope, positions, attn_metadata
+                )
+            elif kv_cache.numel() > 0:
                 self._write_kv(kv_cache, k_nope, k_rope, attn_metadata.slot_mapping)
 
             if attn_metadata.has_cached:
@@ -3725,6 +3739,12 @@ class MLAAttention(nn.Module):
                 and self.dcp_prefill_qrep
                 and attn_metadata.dcp_sparse_prefill_kv is None,
             )
+            if self.kv_format is not None:
+                # The FP4 pages are the only cache: the NVFP4 decode takes
+                # the query from here.
+                return self.kv_format.decode(
+                    self, q, q_scale, k_nope, k_rope, positions, attn_metadata, use_qrep
+                )
             q_out_prestored = None
             absorb_into_q_out = (
                 use_qrep

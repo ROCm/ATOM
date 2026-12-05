@@ -764,9 +764,9 @@ def test_a_finished_structured_request_releases_its_grammar(seq_factory, fields)
 
     seq = seq_factory([1, 2, 3, 4], sampling_params=SamplingParams(**fields))
     calls = []
-    core = NS(runner_mgr=NS(call_func=lambda *args: calls.append(args)))
     with atom_without_aiter() as load:
-        load("atom.model_engine.engine_core").EngineCore._release_request_resources(
-            core, [seq]
-        )
-    assert ("release_constraints", [seq.id]) in calls
+        engine_core = load("atom.model_engine.engine_core").EngineCore
+        core = engine_core.__new__(engine_core)
+        core.runner_mgr = NS(call_func=lambda *args: calls.append(args))
+        core._release_request_resources([seq])
+    assert calls == [("release_requests", [seq.id], [], [])]
