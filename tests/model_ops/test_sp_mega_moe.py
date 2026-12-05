@@ -17,7 +17,7 @@ from atom.model_ops.fused_moe.sp_mega_moe import SPMegaMoE, TPMegaMoE, local_tok
 
 
 class _Layer(SimpleNamespace):
-    # Keyed by identity, as the FusedMoE modules are (`tp_shared_experts`).
+    # Keyed by identity, as the FusedMoE modules are (the TP shared-expert map).
     __hash__ = object.__hash__
     __eq__ = object.__eq__
 

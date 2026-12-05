@@ -199,7 +199,7 @@ def _worker():
         TP_CONFIG,
         TPMegaMoE,
         _weights,
-        tp_local_token_tile,
+        local_token_tile,
         tp_shared_expert_weights,
     )
 
@@ -253,7 +253,7 @@ def _worker():
             inter_dim=inter,
             experts=ROUTED + 1,
             topk=TOP_K + 1,
-            max_local_tokens=tp_local_token_tile(max(ROWS), tp),
+            max_local_tokens=local_token_tile(max(ROWS), tp),
             activation=ActivationType.Swiglu,
             swiglu_limit=LIMIT,
             fit_max_local=True,
