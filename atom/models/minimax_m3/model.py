@@ -927,7 +927,6 @@ class MiniMaxM3DecoderLayer(nn.Module):
             return out, residual, aux_hidden_state
         return out, residual
 
-
     def _fused_ar_mxfp8(self) -> tuple[bool, bool]:
         """Whether the input and the post-attention AR + RMSNorm emit MXFP8 for
         the linear each feeds: the QKV projection, and the dense MLP's gate/up.
