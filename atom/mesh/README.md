@@ -250,9 +250,24 @@ enqueues nothing.
 For native vLLM MoRI-IO READ, select `--backend vllm --vllm-kv-connector moriio-read`
 with `--pd-disaggregation --prefill http://P:8000 --decode http://D:8000`.
 Configure both workers with `MoRIIOConnector`, `read_mode: true`, empty `proxy_ip`,
-and distinct routable handshake/notify listeners. This mode uses static URLs,
-equal TP and DP=1; it does not query Mooncake bootstrap or implement ZMQ discovery.
-The default vLLM connector remains Mooncake.
+and distinct routable handshake/notify listeners. This mode uses static URLs;
+it does not query Mooncake bootstrap or implement ZMQ discovery. The default
+vLLM connector remains Mooncake.
+
+Prefill may run a DP pool (for example DEP4) behind one API server: vLLM's
+internal load balancer picks the rank and the producer reports it
+(`remote_dp_rank`, `remote_dp_size`, `remote_dp_size_local`), which the router
+relays. The pool must sit on one node: vLLM's READ consumer handshakes every
+prefill rank at `remote_host` with global-rank ports, so metadata with
+`remote_dp_size_local` below `remote_dp_size` (a pool spanning nodes, or
+per-rank external-LB servers) fails with `invalid_moriio_metadata`.
+`remote_dp_size_local` 0 is vLLM's unset value and means `remote_dp_size`
+(one node), so it is accepted. P and D TP
+sizes may differ when one is a multiple of the other (P DEP4 -> D TP8,
+P TP4 -> D DEP4); decode may use any DP pool, including one spanning nodes.
+`--vllm-moriio-peers` is optional for READ; when given, it must describe every
+worker and is used only to check these rules at startup and against each
+producer's metadata.
 
 READ runs prefill non-streaming for one token, then validates and relays its
 `kv_transfer_params` to decode along with the original generation request. The
@@ -274,8 +289,10 @@ Real RDMA, KV layout, offload and speculative decoding require GPU validation.
 
 For native vLLM **MoRI-IO WRITE**, use `--vllm-kv-connector moriio-write` and
 provide `--vllm-moriio-peers` as a JSON array covering every configured HTTP
-worker. Each entry supplies its exact advertised MoRI host, base handshake and
-notify ports, TP size and node-local DP size:
+worker. Each entry describes one node of a worker's DP pool: its advertised
+MoRI host, base handshake and notify ports, TP size and DP size. A pool that
+spans nodes has one entry per node with `dp_size` (global), `dp_size_local`
+and `dp_start_rank`; see the example and rules below.
 
 ```sh
 atomesh launch --backend vllm --pd-disaggregation \
@@ -284,10 +301,39 @@ atomesh launch --backend vllm --pd-disaggregation \
   --vllm-moriio-peers '[{"url":"http://p:8000","host":"p","handshake_port":6300,"notify_port":6400,"tp_size":1,"dp_size":1},{"url":"http://d:8000","host":"d","handshake_port":6308,"notify_port":6408,"tp_size":1,"dp_size":4}]'
 ```
 
-Both workers must use `read_mode: false` and an empty `proxy_ip`. Each HTTP
-worker must own a single-node DP pool; prefill DP must be 1 and P/D TP sizes must
-match. Decode uses its native internal DP load balancing; leave `--dp-aware`
-disabled. Use allocator-provided ports, including space for every PP/TP/DP
+Decode DEP8 over two 4-GPU nodes and prefill DEP4:
+
+```sh
+  --vllm-moriio-peers '[
+    {"url":"http://p:8000","host":"10.0.0.1","handshake_port":26000,"notify_port":27000,"tp_size":1,"dp_size":4},
+    {"url":"http://d:8000","host":"10.0.0.2","handshake_port":26004,"notify_port":27004,"tp_size":1,"dp_size":8,"dp_size_local":4,"dp_start_rank":0},
+    {"url":"http://d:8000","host":"10.0.0.3","handshake_port":26004,"notify_port":27004,"tp_size":1,"dp_size":8,"dp_size_local":4,"dp_start_rank":4}]'
+```
+
+Optional fields default to the single-node form: `dp_size_local` = `dp_size`,
+`dp_start_rank` = 0, `pp_size` = 1 (`pp_size` only sizes the port range).
+For a worker described by one entry without `dp_size_local`/`dp_start_rank`
+(the original single-node form) the router sends no `remote_hosts`, so a
+`remote_hosts`/`remote_dp_size_local` pair in the peer's vLLM
+`kv_connector_extra_config` still applies. A pool that spans nodes must be
+described by one entry per node (or by that serve config); a single entry for
+it would address every rank on its one host.
+vLLM addresses rank `r` of a pool at `hosts[r / dp_size_local]`, port
+`base + (r % dp_size_local) * tp_size + tp_rank`, with one base port pair for
+all nodes. Every node entry of a worker must therefore declare the same ports,
+`tp_size`, `dp_size`, `dp_size_local` and `pp_size`, distinct hosts, and rank
+blocks that cover `0..dp_size` exactly once. Per-rank HTTP servers (vLLM
+external DP load balancing) are rejected: vLLM's connector addresses peers by
+global DP rank.
+
+Both workers must use `read_mode: false` and an empty `proxy_ip`. P and D TP
+sizes may differ when one is a multiple of the other. With prefill DP>1 the
+router picks the prefill rank round-robin, sends the prefill leg
+`X-data-parallel-rank: <global rank>` (so the prefill URL must be an API server
+fronting the whole pool), and names that rank in decode's `remote_dp_rank`.
+Decode keeps its native internal DP load balancing and gets
+`is_request_leader: true`, so a decode rank on any node notifies the producer.
+Leave `--dp-aware` disabled. Use allocator-provided ports, including space for every PP/TP/DP
 rank, and a worker version supporting PP producers (vLLM #64693) when using PP.
 
 WRITE starts both HTTP legs concurrently with explicit peer metadata and a

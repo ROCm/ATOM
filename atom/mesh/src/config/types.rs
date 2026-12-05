@@ -34,8 +34,14 @@ impl VllmKvConnector {
     }
 }
 
-/// Exact native MoRI endpoints for one HTTP worker with a node-local DP pool.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Exact native MoRI endpoints of one node of an HTTP worker's DP pool.
+///
+/// The legacy form (no `dp_size_local`/`dp_start_rank`) describes a worker whose
+/// whole DP pool runs on one node. A pool that spans nodes has one entry per
+/// node, all with the same `url`, `dp_size` (global), `dp_size_local`, ports and
+/// TP/PP sizes; `dp_start_rank` is the first global DP rank on that node.
+/// See `config::moriio_peers` for the rules vLLM's connector imposes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VllmMoriioPeer {
     pub url: String,
@@ -43,7 +49,17 @@ pub struct VllmMoriioPeer {
     pub handshake_port: u16,
     pub notify_port: u16,
     pub tp_size: usize,
+    /// Global DP size of the worker's pool (vLLM `--data-parallel-size`).
     pub dp_size: usize,
+    /// DP ranks on this node (vLLM `data_parallel_size_local`); default `dp_size`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dp_size_local: Option<usize>,
+    /// First global DP rank on this node; default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dp_start_rank: Option<usize>,
+    /// Pipeline stages per rank; only sizes the port range. Default 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pp_size: Option<usize>,
 }
 
 impl std::str::FromStr for VllmKvConnector {

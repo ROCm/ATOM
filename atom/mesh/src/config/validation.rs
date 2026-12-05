@@ -17,6 +17,7 @@ mod moriio_tests {
             notify_port: port + 100,
             tp_size: 1,
             dp_size: dp,
+            ..Default::default()
         };
         let valid = RouterConfig {
             backend: BackendType::Vllm,
@@ -38,19 +39,37 @@ mod moriio_tests {
         let mut missing = valid.clone();
         missing.vllm_moriio_peers.pop();
         assert!(ConfigValidator::validate_compatibility(&missing).is_err());
+        // RT3: prefill DP>1 and divisible P/D TP sizes are valid.
+        for peer_change in ["prefill-dp", "tp-fan-out", "tp-fan-in"] {
+            let mut ok = valid.clone();
+            match peer_change {
+                "prefill-dp" => ok.vllm_moriio_peers[0].dp_size = 4,
+                "tp-fan-out" => ok.vllm_moriio_peers[1].tp_size = 8,
+                _ => ok.vllm_moriio_peers[0].tp_size = 4,
+            }
+            assert!(
+                ConfigValidator::validate_compatibility(&ok).is_ok(),
+                "{peer_change}"
+            );
+        }
         for peer_change in [
             "zero-port",
             "unknown-url",
-            "prefill-dp",
-            "tp-mismatch",
+            "tp-indivisible",
             "port-overflow",
+            "duplicate-url",
         ] {
             let mut bad = valid.clone();
             match peer_change {
                 "zero-port" => bad.vllm_moriio_peers[1].notify_port = 0,
                 "unknown-url" => bad.vllm_moriio_peers[1].url = "http://other:8000".into(),
-                "prefill-dp" => bad.vllm_moriio_peers[0].dp_size = 2,
-                "tp-mismatch" => bad.vllm_moriio_peers[1].tp_size = 2,
+                "tp-indivisible" => {
+                    bad.vllm_moriio_peers[0].tp_size = 2;
+                    bad.vllm_moriio_peers[1].tp_size = 3;
+                }
+                "duplicate-url" => {
+                    bad.vllm_moriio_peers[1].url = "http://p:8000".into();
+                }
                 _ => bad.vllm_moriio_peers[1].notify_port = u16::MAX,
             }
             assert!(
@@ -61,6 +80,129 @@ mod moriio_tests {
         assert_eq!(
             "moriio-write".parse::<VllmKvConnector>().unwrap(),
             VllmKvConnector::MoriioWrite
+        );
+    }
+
+    fn spanning_config(connector: VllmKvConnector, peers: Vec<VllmMoriioPeer>) -> RouterConfig {
+        RouterConfig {
+            backend: BackendType::Vllm,
+            vllm_kv_connector: connector,
+            vllm_moriio_peers: peers,
+            mode: RoutingMode::PrefillDecode {
+                prefill_urls: vec![("http://p:8000".into(), None)],
+                decode_urls: vec!["http://d:8000".into()],
+                prefill_policy: None,
+                decode_policy: None,
+                encode: Default::default(),
+            },
+            ..Default::default()
+        }
+    }
+
+    fn node(
+        url: &str,
+        host: &str,
+        tp: usize,
+        dp: usize,
+        local: usize,
+        start: usize,
+    ) -> VllmMoriioPeer {
+        VllmMoriioPeer {
+            url: url.into(),
+            host: host.into(),
+            handshake_port: 26000,
+            notify_port: 27000,
+            tp_size: tp,
+            dp_size: dp,
+            dp_size_local: Some(local),
+            dp_start_rank: Some(start),
+            pp_size: None,
+        }
+    }
+
+    #[test]
+    fn moriio_write_accepts_prefill_dep4_and_decode_dep8_over_two_nodes() {
+        let config = spanning_config(
+            VllmKvConnector::MoriioWrite,
+            vec![
+                node("http://p:8000", "n1", 1, 4, 4, 0),
+                node("http://d:8000", "n2", 1, 8, 4, 0),
+                node("http://d:8000", "n3", 1, 8, 4, 4),
+            ],
+        );
+        assert!(ConfigValidator::validate_compatibility(&config).is_ok());
+        // Decode node 3 with its own base port (srtctl #678 today) is rejected.
+        let mut bad = config.clone();
+        bad.vllm_moriio_peers[2].handshake_port = 26008;
+        let error = ConfigValidator::validate_compatibility(&bad).unwrap_err();
+        assert!(error.to_string().contains("same tp_size"), "{error}");
+        // A missing node leaves ranks 4..8 undescribed.
+        let mut bad = config;
+        bad.vllm_moriio_peers.pop();
+        assert!(ConfigValidator::validate_compatibility(&bad).is_err());
+    }
+
+    #[test]
+    fn moriio_read_peers_are_optional_but_checked_when_given() {
+        let read = |peers| spanning_config(VllmKvConnector::MoriioRead, peers);
+        assert!(ConfigValidator::validate_compatibility(&read(vec![])).is_ok());
+        // P DEP4 (TP1) -> D TP8 and P TP4 -> D DEP4 are both valid READ shapes.
+        for (p, d) in [
+            (
+                node("http://p:8000", "n1", 1, 4, 4, 0),
+                node("http://d:8000", "n2", 8, 1, 1, 0),
+            ),
+            (
+                node("http://p:8000", "n1", 4, 1, 1, 0),
+                node("http://d:8000", "n2", 1, 4, 4, 0),
+            ),
+        ] {
+            assert!(ConfigValidator::validate_compatibility(&read(vec![p, d])).is_ok());
+        }
+        // Partial metadata, a spanning READ prefill pool and indivisible TP fail.
+        let partial = read(vec![node("http://p:8000", "n1", 1, 1, 1, 0)]);
+        assert!(ConfigValidator::validate_compatibility(&partial).is_err());
+        let spanning = read(vec![
+            node("http://p:8000", "n1", 1, 8, 4, 0),
+            node("http://p:8000", "n2", 1, 8, 4, 4),
+            node("http://d:8000", "n3", 1, 1, 1, 0),
+        ]);
+        let error = ConfigValidator::validate_compatibility(&spanning).unwrap_err();
+        assert!(error.to_string().contains("spans nodes"), "{error}");
+        let indivisible = read(vec![
+            node("http://p:8000", "n1", 3, 1, 1, 0),
+            node("http://d:8000", "n2", 4, 1, 1, 0),
+        ]);
+        let error = ConfigValidator::validate_compatibility(&indivisible).unwrap_err();
+        assert!(
+            error.to_string().contains("multiple of the other"),
+            "{error}"
+        );
+        // Mooncake still rejects MoRI peers.
+        let mut mooncake = read(vec![]);
+        mooncake.vllm_kv_connector = VllmKvConnector::Mooncake;
+        mooncake.vllm_moriio_peers = vec![node("http://p:8000", "n1", 1, 1, 1, 0)];
+        assert!(ConfigValidator::validate_compatibility(&mooncake).is_err());
+    }
+
+    #[test]
+    fn moriio_rejects_per_rank_external_lb_servers() {
+        // Two per-rank prefill servers, each claiming one rank of a DP2 pool.
+        let mut config = spanning_config(
+            VllmKvConnector::MoriioWrite,
+            vec![
+                node("http://p:8000", "n1", 1, 2, 1, 0),
+                node("http://p2:8000", "n1", 1, 2, 1, 1),
+                node("http://d:8000", "n2", 1, 1, 1, 0),
+            ],
+        );
+        if let RoutingMode::PrefillDecode { prefill_urls, .. } = &mut config.mode {
+            prefill_urls.push(("http://p2:8000".into(), None));
+        }
+        let error = ConfigValidator::validate_compatibility(&config).unwrap_err();
+        assert!(
+            error.to_string().contains("external DP load balancing"),
+            "{error}"
         );
     }
 
@@ -500,11 +642,12 @@ impl ConfigValidator {
     }
 
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
-        if config.vllm_kv_connector == VllmKvConnector::MoriioWrite {
-            Self::validate_moriio_write_peers(config)?;
+        if config.vllm_kv_connector.is_moriio() {
+            Self::validate_moriio_peers(config)?;
         } else if !config.vllm_moriio_peers.is_empty() {
             return Err(ConfigError::IncompatibleConfig {
-                reason: "Static MoRI peer metadata is only valid with moriio-write".into(),
+                reason: "Static MoRI peer metadata is only valid with moriio-read or moriio-write"
+                    .into(),
             });
         }
         if config.vllm_kv_connector.is_moriio() {
@@ -573,75 +716,73 @@ impl ConfigValidator {
         Ok(())
     }
 
-    fn validate_moriio_write_peers(config: &RouterConfig) -> ConfigResult<()> {
-        let bad = |reason: &str| ConfigError::IncompatibleConfig {
-            reason: reason.into(),
-        };
+    /// `--vllm-moriio-peers`: required for WRITE, optional for READ (where it only
+    /// checks the topology). Rules follow vLLM's MoRIIOConnector; see
+    /// `config::moriio_peers`.
+    fn validate_moriio_peers(config: &RouterConfig) -> ConfigResult<()> {
+        let bad = |reason: String| ConfigError::IncompatibleConfig { reason };
+        let write = config.vllm_kv_connector == VllmKvConnector::MoriioWrite;
+        if !write && config.vllm_moriio_peers.is_empty() {
+            return Ok(());
+        }
         let RoutingMode::PrefillDecode {
             prefill_urls,
             decode_urls,
             ..
         } = &config.mode
         else {
-            return Err(bad("MoRIIO WRITE requires P/D worker URLs"));
+            return Err(bad("MoRI-IO peer metadata requires P/D worker URLs".into()));
         };
-        let expected: std::collections::HashSet<&str> = prefill_urls
-            .iter()
-            .map(|(url, _)| url.trim_end_matches('/'))
-            .chain(decode_urls.iter().map(|url| url.trim_end_matches('/')))
-            .collect();
-        if expected.len() != prefill_urls.len() + decode_urls.len() {
-            return Err(bad("MoRIIO WRITE requires distinct worker URLs"));
-        }
-        let mut seen = std::collections::HashSet::new();
-        let mut tp_size = None;
-        for peer in &config.vllm_moriio_peers {
-            let url = peer.url.trim_end_matches('/');
-            if !expected.contains(url) || !seen.insert(url) {
-                return Err(bad(
-                    "MoRIIO WRITE peer metadata must name each selected worker exactly once",
-                ));
-            }
-            if peer.host.is_empty()
-                || peer.host.contains('/')
-                || peer.host.chars().any(char::is_whitespace)
-                || peer.handshake_port == 0
-                || peer.notify_port == 0
-                || peer.tp_size == 0
-                || peer.dp_size == 0
-            {
-                return Err(bad(
-                    "MoRIIO WRITE peer host, ports and TP/DP sizes must be valid and nonzero",
-                ));
-            }
-            let span = peer
-                .tp_size
-                .checked_mul(peer.dp_size)
-                .filter(|span| *span <= usize::from(u16::MAX))
-                .ok_or_else(|| bad("MoRIIO WRITE peer rank port range is too large"))?;
-            if usize::from(peer.handshake_port) + span - 1 > usize::from(u16::MAX)
-                || usize::from(peer.notify_port) + span - 1 > usize::from(u16::MAX)
-            {
-                return Err(bad("MoRIIO WRITE peer rank ports exceed 65535"));
-            }
-            if tp_size.is_some_and(|size| size != peer.tp_size) {
-                return Err(bad("MoRIIO WRITE currently requires matching P/D TP sizes"));
-            }
-            tp_size = Some(peer.tp_size);
-            if prefill_urls
-                .iter()
-                .any(|(p, _)| p.trim_end_matches('/') == url)
-                && peer.dp_size != 1
-            {
-                return Err(bad(
-                    "MoRIIO WRITE requires prefill DP=1; decode may use a native local DP pool",
-                ));
-            }
-        }
-        if seen != expected {
+        let key = moriio_peers::peer_url_key;
+        let prefill: std::collections::HashSet<&str> =
+            prefill_urls.iter().map(|(url, _)| key(url)).collect();
+        let decode: std::collections::HashSet<&str> =
+            decode_urls.iter().map(|url| key(url)).collect();
+        if prefill.len() + decode.len() != prefill_urls.len() + decode_urls.len()
+            || !prefill.is_disjoint(&decode)
+        {
             return Err(bad(
-                "MoRIIO WRITE requires static peer metadata for every P/D worker",
+                "MoRI-IO peer metadata requires distinct worker URLs".into()
             ));
+        }
+        let pools = moriio_peers::group_moriio_peers(&config.vllm_moriio_peers).map_err(bad)?;
+        if let Some(url) = pools
+            .keys()
+            .find(|url| !prefill.contains(url.as_str()) && !decode.contains(url.as_str()))
+        {
+            return Err(bad(format!(
+                "MoRI-IO peer metadata names {url}, which is not a configured P/D worker"
+            )));
+        }
+        if let Some(url) = prefill
+            .iter()
+            .chain(&decode)
+            .find(|url| !pools.contains_key(**url))
+        {
+            return Err(bad(format!(
+                "MoRI-IO peer metadata must describe every P/D worker; {url} is missing"
+            )));
+        }
+        for p in &prefill {
+            let p = &pools[*p];
+            if !write && p.multi_node() {
+                return Err(bad(format!(
+                    "MoRI-IO READ cannot use prefill {} whose DP pool spans nodes: vLLM's READ \
+                     consumer handshakes and releases every prefill rank at one remote_host with \
+                     global-rank ports. Use moriio-write or a single-node prefill pool",
+                    p.url
+                )));
+            }
+            for d in &decode {
+                let d = &pools[*d];
+                if !moriio_peers::moriio_tp_compatible(p.tp_size, d.tp_size) {
+                    return Err(bad(format!(
+                        "MoRI-IO cannot pair prefill TP {} ({}) with decode TP {} ({}): vLLM \
+                         needs one TP size to be a multiple of the other",
+                        p.tp_size, p.url, d.tp_size, d.url
+                    )));
+                }
+            }
         }
         Ok(())
     }
