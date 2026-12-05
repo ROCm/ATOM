@@ -145,12 +145,16 @@ def zload(base, c0, CH, V, t, k, invT):
 
 
 @ASTRewriter.transform
-def poll_unit(addr, tag, site=3):
+def poll_unit(addr, tag, site=3, words=4):
+    """Polls the 16-byte unit [w0, w1, w2, tag] a peer stores at addr until its tag is `tag`, then returns its first
+    `words` words (2 or 4). Every load is at device scope (scope:SCOPE_DEV): at SCOPE_CU the poll may read a stale
+    cache line and miss a peer GPU's store. An atomic load takes no vector, so the words come as 8-byte loads."""
     t0 = hx.clock()
-    while (hx.gload(addr + i64(12), I32, nt=True) != tag) & (hx.clock() - t0 < fx.Int64(hx.POLL_TICKS)):
+    while (hx.gload(addr + i64(12), I32, scope="agent") != tag) & (hx.clock() - t0 < fx.Int64(hx.POLL_TICKS)):
         hx.s_sleep(0)
     hx.note_timeout(t0, site)
-    return hx.gload(addr, I32, 4, nt=True)
+    got = [hx.gload(addr + i64(8 * h), fx.Int64, scope="agent") for h in range_constexpr(words // 2)]
+    return fx.Vector.from_elements(got, fx.Int64).bitcast(I32)
 
 
 @ASTRewriter.transform
@@ -165,7 +169,7 @@ def xchg_scalar(recv, rank, p, row, c, t, sm, w0, w1, tag):
         hx.lstore(sm + HB + t * 8, w0)
         hx.lstore(sm + HB + t * 8 + 4, w1)
     if (t < 4) & (t != rank):
-        got = poll_unit(recv[rank] + roff(p, t, row, 0), tag)
+        got = poll_unit(recv[rank] + roff(p, t, row, 0), tag, words=2)
         hx.lstore(sm + HB + t * 8, got[0])
         hx.lstore(sm + HB + t * 8 + 4, got[1])
     gpu.barrier()
