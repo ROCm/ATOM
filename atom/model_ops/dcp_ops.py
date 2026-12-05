@@ -1684,7 +1684,6 @@ def dcp_decode_candidate_exchange_fused(
 
 @triton.jit
 def _count_owned_dcp_prefill_kernel(
-    dsa_kv_indptr,  # int32 [num_tokens + 1] -- GLOBAL per-token candidate counts
     batch_id_per_q_token,  # int32 [num_tokens]
     topk_indices,  # int32 [num_tokens, NUM_TOPK_TOKENS] -- positions in the request
     out_counts,  # int32 [num_tokens]
@@ -1693,7 +1692,7 @@ def _count_owned_dcp_prefill_kernel(
     DCP_WORLD: tl.constexpr,
     INTERLEAVE: tl.constexpr,  # cp_kv_cache_interleave_size S (1 = round-robin)
     NUM_TOPK_TOKENS: tl.constexpr,
-    BLOCK_N: tl.constexpr,
+    ROW_BLOCK: tl.constexpr,  # next power of two >= NUM_TOPK_TOKENS
     ti_stride0: tl.int64,
     ti_stride1: tl.constexpr,
 ):
@@ -1704,6 +1703,11 @@ def _count_owned_dcp_prefill_kernel(
     the row unit is a query token rather than a request (prefill has many query
     tokens per request), and the round-robin owner is derived from each
     candidate's position in its request, which `topk_indices` holds.
+
+    Each program loads its token's whole top-k row as one tile. Walking a
+    2048-wide row as 16 dependent 128-wide loads left a 16K-token prefill
+    waiting on load latency for most of the pass (339 us on MI355X; the
+    compaction below took 176 us the same way).
     """
     token_id = tl.program_id(0)
     # `-1` marks a CUDAGraph pad token (see token_layout/batch_ids.py): its row
@@ -1711,28 +1715,21 @@ def _count_owned_dcp_prefill_kernel(
     # counts this pass writes stop describing what that pass writes.
     req_id = tl.load(batch_id_per_q_token + token_id)
     valid_req = req_id >= 0
-
-    count = 0
-    for tile_start in range(0, NUM_TOPK_TOKENS, BLOCK_N):
-        col_id = tile_start + tl.arange(0, BLOCK_N)
-        col_valid = col_id < NUM_TOPK_TOKENS
-        indice = tl.load(
-            topk_indices + token_id * ti_stride0 + col_id * ti_stride1,
-            mask=col_valid,
-            other=-1,
-        )
-        owned = (
-            col_valid & valid_req & _dcp_owns(indice, DCP_RANK, DCP_WORLD, INTERLEAVE)
-        )
-        count += tl.sum(owned.to(tl.int32))
-
+    col_id = tl.arange(0, ROW_BLOCK)
+    col_valid = col_id < NUM_TOPK_TOKENS
+    indice = tl.load(
+        topk_indices + token_id * ti_stride0 + col_id * ti_stride1,
+        mask=col_valid,
+        other=-1,
+    )
+    owned = col_valid & valid_req & _dcp_owns(indice, DCP_RANK, DCP_WORLD, INTERLEAVE)
+    count = tl.sum(owned.to(tl.int32))
     tl.store(out_counts + token_id, count)
     tl.store(out_metadata_counts + token_id, tl.maximum(count, 1))
 
 
 @triton.jit
 def _compact_filter_dcp_prefill_kernel(
-    dsa_kv_indptr,  # int32 [num_tokens + 1] -- GLOBAL per-token candidate counts
     out_kv_indptr,  # int32 [num_tokens + 1] -- COMPACTED offsets (cumsum of pass 1)
     batch_id_per_q_token,  # int32 [num_tokens]
     topk_indices,  # int32 [num_tokens, NUM_TOPK_TOKENS] -- positions in the request
@@ -1743,7 +1740,7 @@ def _compact_filter_dcp_prefill_kernel(
     INTERLEAVE: tl.constexpr,  # cp_kv_cache_interleave_size S (1 = round-robin)
     PAGE_SIZE: tl.constexpr,  # runner (physical) block size
     NUM_TOPK_TOKENS: tl.constexpr,
-    BLOCK_N: tl.constexpr,
+    ROW_BLOCK: tl.constexpr,  # next power of two >= NUM_TOPK_TOKENS
     ti_stride0: tl.int64,
     ti_stride1: tl.constexpr,
     bt_stride0: tl.int64,
@@ -1751,7 +1748,8 @@ def _compact_filter_dcp_prefill_kernel(
 ):
     """Pass 2 for sparse PREFILL: keep only this rank's owned candidates, map
     them through the interleave-S (virtual-block) layout (`_owned_dcp_slots`),
-    and pack them to the front of the token's region.
+    and pack them to the front of the token's region. One tile a row, as in
+    pass 1.
 
     Same rationale as the decode twin: no `-1` holes (they break aiter's lse
     path) and compaction is order-preserving so the fp accumulation order is
@@ -1762,35 +1760,31 @@ def _compact_filter_dcp_prefill_kernel(
     req_id = tl.load(batch_id_per_q_token + token_id)
     valid_req = req_id >= 0
     out_kv_start = tl.load(out_kv_indptr + token_id)
-
-    written = 0
-    for tile_start in range(0, NUM_TOPK_TOKENS, BLOCK_N):
-        col_id = tile_start + tl.arange(0, BLOCK_N)
-        # Full-width scan; `indice >= 0` is the only validity guard. Must stay in
-        # lockstep with pass 1 -- if the two disagree on which candidates are
-        # valid, `out_kv_indptr` (built from pass 1's counts) and the writes here
-        # go out of sync and rows overwrite each other.
-        col_valid = col_id < NUM_TOPK_TOKENS
-        indice = tl.load(
-            topk_indices + token_id * ti_stride0 + col_id * ti_stride1,
-            mask=col_valid,
-            other=-1,
-        )
-        idx_valid, slot = _owned_dcp_slots(
-            indice,
-            col_valid & valid_req,
-            block_table + req_id * bt_stride0,
-            bt_stride1,
-            DCP_RANK,
-            DCP_WORLD,
-            INTERLEAVE,
-            PAGE_SIZE,
-        )
-
-        owned_i32 = idx_valid.to(tl.int32)
-        dst = written + tl.cumsum(owned_i32, axis=0) - owned_i32
-        tl.store(out_kv_indices + out_kv_start + dst, slot, mask=idx_valid)
-        written += tl.sum(owned_i32)
+    # Full-width row; `indice >= 0` is the only validity guard. Must stay in
+    # lockstep with pass 1 -- if the two disagree on which candidates are
+    # valid, `out_kv_indptr` (built from pass 1's counts) and the writes here
+    # go out of sync and rows overwrite each other.
+    col_id = tl.arange(0, ROW_BLOCK)
+    col_valid = col_id < NUM_TOPK_TOKENS
+    indice = tl.load(
+        topk_indices + token_id * ti_stride0 + col_id * ti_stride1,
+        mask=col_valid,
+        other=-1,
+    )
+    idx_valid, slot = _owned_dcp_slots(
+        indice,
+        col_valid & valid_req,
+        block_table + req_id * bt_stride0,
+        bt_stride1,
+        DCP_RANK,
+        DCP_WORLD,
+        INTERLEAVE,
+        PAGE_SIZE,
+    )
+    owned_i32 = idx_valid.to(tl.int32)
+    dst = tl.cumsum(owned_i32, axis=0) - owned_i32
+    tl.store(out_kv_indices + out_kv_start + dst, slot, mask=idx_valid)
+    written = tl.sum(owned_i32)
 
     # Persistent MLA's fast metadata builder does not handle zero-length rows:
     # one empty row can leave that row and several following short rows without
@@ -1814,6 +1808,11 @@ def _scan_dcp_metadata_counts_kernel(Indptr, rows, BLOCK: tl.constexpr):
     tl.store(Indptr, 0)
 
 
+# One block covers a whole --max-num-batched-tokens 16384 step; past it the
+# scan carries across blocks. A fixed width keeps it to one compiled variant.
+_DCP_SCAN_BLOCK = 16384
+
+
 def triton_filter_and_convert_dcp_index_prefill(
     dsa_kv_indptr: torch.Tensor,  # int32 [num_tokens + 1] GLOBAL counts
     batch_id_per_q_token: torch.Tensor,  # int32 [num_tokens]
@@ -1825,7 +1824,6 @@ def triton_filter_and_convert_dcp_index_prefill(
     out_kv_indptr: torch.Tensor,  # int32 [num_tokens + 1] COMPACTED, written here
     owned_counts: torch.Tensor,  # int32 [>= num_tokens] scratch for pass 1
     NUM_TOPK_TOKENS: int = 2048,
-    BLOCK_N: int = 128,
     out: torch.Tensor | None = None,
     cp_kv_cache_interleave_size: int = 1,
 ):
@@ -1840,15 +1838,11 @@ def triton_filter_and_convert_dcp_index_prefill(
     """
     assert topk_indices.dtype == torch.int32
     assert topk_indices.shape[1] == NUM_TOPK_TOKENS
-    assert (
-        NUM_TOPK_TOKENS % BLOCK_N == 0
-    ), f"NUM_TOPK_TOKENS ({NUM_TOPK_TOKENS}) must be divisible by BLOCK_N ({BLOCK_N})"
     assert 0 <= dcp_rank < dcp_world_size
     assert out is not None, "sparse_kv_indices_buffer (out) is required"
 
     num_tokens = dsa_kv_indptr.shape[0] - 1
 
-    dsa_kv_indptr_c = dsa_kv_indptr.contiguous()
     batch_id_per_q_token_c = batch_id_per_q_token.contiguous()
     topk_indices_c = topk_indices.contiguous()
     block_table_c = block_table.contiguous()
@@ -1859,8 +1853,8 @@ def triton_filter_and_convert_dcp_index_prefill(
 
     counts = owned_counts[:num_tokens]
     metadata_counts = out_kv_indptr[1 : num_tokens + 1]
+    row_block = triton.next_power_of_2(NUM_TOPK_TOKENS)
     _count_owned_dcp_prefill_kernel[grid](
-        dsa_kv_indptr_c,
         batch_id_per_q_token_c,
         topk_indices_c,
         counts,
@@ -1869,7 +1863,7 @@ def triton_filter_and_convert_dcp_index_prefill(
         dcp_world_size,
         cp_kv_cache_interleave_size,
         NUM_TOPK_TOKENS,
-        BLOCK_N,
+        row_block,
         ti_stride0,
         ti_stride1,
     )
@@ -1877,11 +1871,10 @@ def triton_filter_and_convert_dcp_index_prefill(
     # The count kernel already wrote max(count, 1) into the destination tail,
     # so the scan runs in place and needs no allocation.
     _scan_dcp_metadata_counts_kernel[(1,)](
-        out_kv_indptr, num_tokens, BLOCK=2048, num_warps=8
+        out_kv_indptr, num_tokens, BLOCK=_DCP_SCAN_BLOCK, num_warps=16
     )
 
     _compact_filter_dcp_prefill_kernel[grid](
-        dsa_kv_indptr_c,
         out_kv_indptr,
         batch_id_per_q_token_c,
         topk_indices_c,
@@ -1892,7 +1885,7 @@ def triton_filter_and_convert_dcp_index_prefill(
         cp_kv_cache_interleave_size,
         block_size,
         NUM_TOPK_TOKENS,
-        BLOCK_N,
+        row_block,
         ti_stride0,
         ti_stride1,
         bt_stride0,
