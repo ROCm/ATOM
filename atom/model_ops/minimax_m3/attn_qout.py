@@ -34,10 +34,15 @@ ROWS = (8, 128)
 @functools.cache
 def kernel_served() -> bool:
     """gfx950, and this aiter's NVFP4 sparse decode attention writes the MXFP8
-    output (``quant_out``): the arch the hand-off was validated on."""
+    output (``quant_out``): the arch the hand-off was validated on. False on a
+    host without a GPU (``get_gfx_runtime`` raises there; ``Config.compute_hash``
+    asks on any host)."""
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    if get_gfx_runtime() != "gfx950":
+    try:
+        if get_gfx_runtime() != "gfx950":
+            return False
+    except RuntimeError:
         return False
     try:
         from aiter.ops.flydsl import sparse_pa_nvfp4_decode

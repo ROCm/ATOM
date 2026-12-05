@@ -229,3 +229,20 @@ def test_attn_qout_refused_under_ulysses_sp(m, monkeypatch):
     """The head exchange (gather_heads) only carries the BF16 output, so the codes cannot follow it."""
     ok, impl = _qout_layer(m, monkeypatch, sp_columns=object())
     assert not ok and not impl.writes_oproj_input
+
+
+def test_kernel_served_is_false_without_a_gpu(m, monkeypatch):
+    """``Config.compute_hash`` asks ``kernel_served`` on any TP4 host; aiter's
+    ``get_gfx_runtime`` raises where no GPU is visible, which means not served."""
+    import sys
+
+    def no_gpu():
+        raise RuntimeError("no GPU")
+
+    chip_info = SimpleNamespace(get_gfx_runtime=no_gpu)
+    monkeypatch.setitem(sys.modules, "aiter.jit.utils.chip_info", chip_info)
+    m.attn_qout.kernel_served.cache_clear()
+    try:
+        assert m.attn_qout.kernel_served() is False
+    finally:
+        m.attn_qout.kernel_served.cache_clear()
