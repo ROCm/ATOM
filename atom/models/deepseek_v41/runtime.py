@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """ModelRunner interface over the V4.1 multimodal backbone."""
 
 import logging
@@ -9,6 +11,7 @@ from torch import nn
 
 from atom.model_ops.deepseek_v41.mhc import SinglePassHCState
 from atom.model_ops.engram.device.staging import EngramStagedRows
+from atom.utils import envs
 from atom.utils.backends import set_model_tag
 from atom.utils.decorators import support_torch_compile
 from atom.utils.forward_context import get_forward_context
@@ -16,6 +19,7 @@ from atom.utils.region_graph import eager_region, token_graph
 
 from .bounded_replay import (
     carry_selections,
+    check_replay_taps,
     decoder_replay_unsupported,
     decoder_runs,
     decoder_stages,
@@ -274,7 +278,6 @@ class DeepseekV41RuntimeModel(DeepseekV41MultimodalModel):
                 layer,
                 self._rope(i),
             )
-        self.late_aux_layers, self.aux_buffers = (), None
         if replay_requested:
             if reason is None:
                 self._build_replay_stages(config)
@@ -334,25 +337,22 @@ class DeepseekV41RuntimeModel(DeepseekV41MultimodalModel):
     @property
     def eplb_layer_end(self) -> int | None:
         """EPLB balances on prefill load, and under replay only the layers
-        before the decoder run a prefill's every row: it places those."""
+        before the decoder run a prefill's every row: it places those.
+
+        ATOM_EPLB_DECODER_LAYERS=1 with ATOM_EPLB_DECODE_STATS=1 places every
+        layer: a decode-only (P/D decode) server balances on decode load,
+        where every row runs every layer. Without decode statistics the
+        decoder layers would be placed on prefill load, of which they see only
+        the tails (and a rank finishing no prompt, padding), so the flag
+        alone changes nothing."""
+        if envs.ATOM_EPLB_DECODER_LAYERS and envs.ATOM_EPLB_DECODE_STATS:
+            return None
         return self.decoder_start if self.replay else None
 
-    def set_aux_hidden_state_rows(self, layer_ids, buffers):
-        """DSpark's aux capture buffers, one per id in ``layer_ids`` -- the
-        tensors its hooks write. A replay's decoder layers capture the tail's
-        rows only, which ``_replayed`` moves to their forward rows; it runs the
-        decoder's KV source outside its module, so no capture may hook it."""
-        if not self.replay:
-            return
-        if self.decoder_start in layer_ids:
-            raise ValueError(
-                f"decoder bounded replay cannot capture layer {self.decoder_start}"
-            )
-        start = self.late.first
-        self.late_aux_layers = tuple(
-            k for k, layer in enumerate(layer_ids) if layer >= start
-        )
-        self.aux_buffers = buffers
+    def check_aux_taps(self, layer_ids):
+        """The drafter's tap check (`Drafter.arm_aux_capture`):
+        `check_replay_taps`."""
+        check_replay_taps(self, layer_ids)
 
     def _rope(self, i):
         return self.global_rope if self.topology[i].ratio else self.window_rope
@@ -406,7 +406,9 @@ class DeepseekV41RuntimeModel(DeepseekV41MultimodalModel):
         (`decoder_runs`): attention sees no request and writes no cache, so
         the rows only feed the collectives. EPLB places no decoder layer
         (`eplb_layer_end`), so their routing reaches no expert-load
-        statistics."""
+        statistics; with ATOM_EPLB_DECODER_LAYERS it does, but only under
+        ATOM_EPLB_DECODE_STATS, for a decode-only server that runs no replay
+        prefill."""
         forward = get_forward_context()
         metadata = forward.attn_metadata
         step, cache = metadata.step, metadata.cache
@@ -421,20 +423,9 @@ class DeepseekV41RuntimeModel(DeepseekV41MultimodalModel):
             carry_selections(step, plan, self.decoder_specs)
             last = self.decoder.run(forward, plan, normed, seam)
             if plan.tail.requests:
-                self._move_aux_rows(plan.tail_rows[: plan.filled])
                 full[plan.last_rows] = last[: plan.last_rows.numel()]
         self.end_forward(full, None)
         return full
-
-    def _move_aux_rows(self, rows):
-        """Decoder-layer aux captures wrote the tail's rows at the buffer's head;
-        move each to its forward ``rows``. The other rows hold stale values:
-        the draft's context write puts them in ring slots whose positions lie
-        below its window, which no draft block reads."""
-        n = rows.numel()
-        for k in self.late_aux_layers:
-            buffer = self.aux_buffers[k]
-            buffer[rows] = buffer[:n].clone()
 
     def compute_logits(self, hidden):
         return self.head.get_logits(self.norm(hidden))

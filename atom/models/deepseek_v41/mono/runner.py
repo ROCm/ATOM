@@ -19,6 +19,7 @@ the layer or the step); before an Engram layer the original Engram runs.
 
 import logging
 import struct
+import threading
 from dataclasses import replace
 
 import torch
@@ -63,6 +64,7 @@ from atom.models.deepseek_v41.mono.kernels import col_gather as cg
 from atom.models.deepseek_v41.mono.kernels import debug as kernel_debug
 from atom.models.deepseek_v41.mono.kernels import layer as kl
 from atom.models.deepseek_v41.mono.kernels import layer_post as k2
+from atom.models.deepseek_v41.mono.kernels import layer_run as lr
 from atom.models.deepseek_v41.mono.kernels import moe as k2b
 from atom.models.deepseek_v41.mono.kernels.dims import Dims, kvrow_bytes
 from atom.models.deepseek_v41.mono.kernels.index_query import (
@@ -127,6 +129,35 @@ def optional_launcher(launchers: StepLaunchers, key):
     return None if key is None else launchers[key]
 
 
+def _filled_apart(vals, device: int):
+    """(run kernel) ``vals`` (int64) in a new device tensor, copied and waited
+    for on a thread and stream of its own: callable inside a graph capture
+    (thread_local) without adding to it. -> (host, device) tensors."""
+    out = {}
+
+    def work():
+        try:
+            torch.cuda.set_device(device)
+            stream = torch.cuda.Stream()
+            with torch.cuda.stream(stream):
+                host = torch.tensor(vals, dtype=torch.int64).pin_memory()
+                dev = torch.empty(
+                    len(vals), dtype=torch.int64, device=torch.device("cuda", device)
+                )
+                dev.copy_(host, non_blocking=True)
+            stream.synchronize()
+            out["got"] = (host, dev)
+        except BaseException as e:  # noqa: BLE001 -- re-raised on the caller's thread
+            out["err"] = e
+
+    th = threading.Thread(target=work, name="v41-run-table")
+    th.start()
+    th.join()
+    if "err" in out:
+        raise out["err"]
+    return out["got"]
+
+
 def _draft_of(drafter):
     """The draft model under a proposer (None: no drafter), unwrapped from the
     mono draft's routing wrapper (``MonoDraftModel.model``)."""
@@ -161,6 +192,9 @@ class V41MonoDecodeRunner:
     # a sharded step's Engram gate in one launch (``engram_launch``); None:
     # the column gather and the original
     engram = None
+    # the Engram layers a host layer's launch projected this step
+    # (``_engram_host_args``; a forward's own set)
+    _engram_hosted = frozenset()
     # the draft's context KV write after the step in one launch
     # (``draft_ctx_launch``); None: the draft's ``write_context_kv``
     draft_ctx = None
@@ -597,6 +631,21 @@ class V41MonoDecodeRunner:
         # rank's vocab shard), layer 0's input
         self.embedded = plain(s, h, dtype=bf)
         self.gates_attn, self.gates_ffn = gates(k1_out), gates(ffn)
+        # (run kernel) the run's own hand-off of a layer's FFN seam residual
+        # and gates to the next layer's attention seam, read on other XCDs in
+        # the launch: uncached (the run's last layer writes the cached
+        # ``res_ffn`` / ``gates_ffn``)
+        runs = any(
+            self.plan.run_build(b) is not None
+            for w in range(1, s + 1)
+            for b in self.plan.fused_builds(w, False).values()
+        )
+        self.res_pair = hand_off((1, s, hc, h), bf, dev, True) if runs else None
+        self.gates_pair = (
+            gates(lambda *shape, dtype: hand_off(shape, dtype, dev, True))
+            if runs
+            else None
+        )
         # the layer kernel's window rows of this step (``kernels.layer``), laid
         # out as the pool's planes
         self.kvrow = (
@@ -674,6 +723,9 @@ class V41MonoDecodeRunner:
         self._allocate_scratch(dev)
         # each width's step clear (``_step_clear``), once the peer buffer exists
         self._clears = {}
+        # (run kernel) each width's runs (``_runs``) and the runs' argument
+        # tables by content (``_run_table``)
+        self._run_spans, self._run_tabs = {}, {}
 
     def _step_clear(self, s: int):
         """``StepMailboxes.begin_step``'s (extents, epoch) for an s-row step.
@@ -756,6 +808,9 @@ class V41MonoDecodeRunner:
         rows_staged = metadata.engram_embeddings
         if getattr(rows_staged, "stage", None) is not None:
             rows_staged.join()
+        # the Engram layers whose projection a host layer's launch ran this
+        # step (``_engram_host_args``)
+        self._engram_hosted = set()
         write_step_meta(
             step,
             cache.geometry,
@@ -776,10 +831,19 @@ class V41MonoDecodeRunner:
         # parallel, only its own rows of every column (gathered at the end)
         shards = self.plan.shard(rows)
         sharded = False
-        for spec, block, shape, weights, key, k2_key in zip(
-            model.topology, model.layers, self.plan.layers, self.layers,
-            self.plan.layer_keys(rows), self.plan.stage_post_keys(rows),
-        ):  # fmt: skip
+        items = list(
+            zip(
+                model.topology, model.layers, self.plan.layers, self.layers,
+                self.plan.layer_keys(rows), self.plan.stage_post_keys(rows),
+            )
+        )  # fmt: skip
+        # (run kernel) a run's first layer -> its run's length
+        runs = self._runs(rows, items)
+        skip_to = 0
+        for i, (spec, block, shape, weights, key, k2_key) in enumerate(items):
+            if i < skip_to:
+                # an iteration of an earlier layer's run
+                continue
             rope = model.global_rope if spec.ratio else model.window_rope
             fuses = self.plan.fuses(rows, shape, key)
             if block.engram is not None:
@@ -788,6 +852,12 @@ class V41MonoDecodeRunner:
                 )
             # this layer leaves its columns only, as every one past it
             sharded = shards
+            if i in runs:
+                self._layer_run(launchers, items[i : i + runs[i]], state, cache, step)
+                pre, post, comb = self.gates_ffn
+                state = SinglePassHCState(self.res_ffn, pre, self.ffn_out, post, comb)
+                skip_to = i + runs[i]
+                continue
             if fuses and self._layer(
                 launchers, spec, block, weights, key, k2_key,
                 shape.compress_ratio, state, cache, step, rope,
@@ -863,16 +933,38 @@ class V41MonoDecodeRunner:
             launcher, rows, spec, cache, step, rope, self.normed
         )
 
+    def _engram_host_args(self, layer_id, build) -> dict:
+        """Host layer kernel ``build``'s compressor-slot arguments for the
+        Engram projection layer ``layer_id`` hosts this step (layer 0 the
+        first Engram layer's, an Engram layer the next one's:
+        ``StepPlan.engram_hosts``), that layer then in ``_engram_hosted``
+        (its launch the gate alone); {} where it hosts none."""
+        if self.engram is None or kl.engram_host_build(build) is None:
+            return {}
+        ids = sorted(self.engram.blocks)
+        target = {h: t for h, t in zip((0, *ids), ids) if h < t}.get(layer_id)
+        if target is None:
+            return {}
+        metadata = get_forward_context().attn_metadata
+        got = self.engram.host_args(target, metadata, build.pre.tokens)
+        if got is None:
+            return {}
+        self._engram_hosted.add(target)
+        return got
+
     def _engram(self, launchers, rows, spec, block, state, metadata, sharded):
         """An Engram layer's gated residual (settled, owing nothing): one launch
         (``engram_launch``) of the step's build where it serves
-        (``StepPlan.engram_key``), on this rank's own rows of a token-parallel
-        step; else the original on every column (gathered first where
-        sharded)."""
-        launcher = optional_launcher(launchers, self.plan.engram_key(rows))
+        (``StepPlan.engram_key``; the gate alone, ``engram_gate_key``, where a
+        host layer projected it, ``_engram_host_args``), on this rank's own
+        rows of a token-parallel step; else the original on every column
+        (gathered first where sharded)."""
+        hosted = spec.layer_id in self._engram_hosted
+        key = (self.plan.engram_gate_key if hosted else self.plan.engram_key)(rows)
+        launcher = optional_launcher(launchers, key)
         if launcher is not None and self.engram.launch(
             launcher, spec.layer_id, state, metadata,
-            self.peers.kernel_args(), t0=self._own_rows(rows)[0],
+            self.peers.kernel_args(), t0=self._own_rows(rows)[0], hosted=hosted,
         ):  # fmt: skip
             return SinglePassHCState(self.engram.gated(rows), state.pre_mix)
         if sharded:
@@ -986,14 +1078,140 @@ class V41MonoDecodeRunner:
         False (and nothing run) where this step is one the compressor is not
         built for (``MonoCompressor.layer_args``): the caller runs them
         apart."""
+        got = self._layer_args(
+            spec, block, weights, key, k2_key, ratio, state, cache, step, rope
+        )
+        if got is None:
+            return False
+        build, args = got
+        _run_compiled(
+            launchers[build],
+            *kl.ABI.pack(args),
+            torch.cuda.current_stream(),
+        )
+        if k2_key.experts_mega:
+            self._mega_ffn(block, k2_key)
+        return True
+
+    def _runs(self, rows: int, items) -> dict:
+        """(run kernel) A run's first layer -> its length: consecutive layers
+        of one layer kernel build the run kernel takes
+        (``StepPlan.run_build``; an Engram layer's build does not fold, so it
+        is never one). A run of one too: every such layer runs the run kernel,
+        one code object."""
+        got = self._run_spans.get(rows)
+        if got is not None:
+            return got
+        plan = self.plan
+
+        def build_of(item):
+            _, _, shape, _, key, k2_key = item
+            if not plan.fuses(rows, shape, key):
+                return None
+            build = plan.layer_build(rows, key, ratio=shape.compress_ratio, post=k2_key)
+            return build if plan.run_build(build) is not None else None
+
+        builds = [build_of(item) for item in items]
+        out, i = {}, 0
+        while i < len(items):
+            if builds[i] is None:
+                i += 1
+                continue
+            j = i + 1
+            while j < len(items) and builds[j] == builds[i]:
+                j += 1
+            out[i] = j - i
+            i = j
+        self._run_spans[rows] = out
+        logger.info(
+            "V4.1 mono: %d-row steps run layers %s as run kernel launches",
+            rows,
+            [
+                (items[i][0].layer_id, items[i + n - 1][0].layer_id)
+                for i, n in out.items()
+            ],
+        )
+        return out
+
+    def _layer_run(self, launchers, run, state, cache, step) -> None:
+        """(run kernel) A run of layers (consecutive, one build) in one launch
+        (``kernels.layer_run``): each layer's arguments a row of the run's
+        table, its state the previous one's outputs -- inside the run the
+        uncached ``res_pair`` / ``gates_pair``, the last layer's ``res_ffn`` /
+        ``gates_ffn`` (``_layer_args``' own)."""
+        model = self.model
+        p = torch.Tensor.data_ptr
+        pre, post, comb = self.gates_pair
+        rows_args, st = [], state
+        for k, (spec, block, shape, weights, key, k2_key) in enumerate(run):
+            rope = model.global_rope if spec.ratio else model.window_rope
+            build, args = self._layer_args(
+                spec, block, weights, key, k2_key, shape.compress_ratio, st, cache,
+                step, rope,
+            )  # fmt: skip
+            if k < len(run) - 1:
+                args.update(
+                    res_out=p(self.res_pair), pre_out=p(pre), post_out=p(post),
+                    comb_out=p(comb),
+                )  # fmt: skip
+                st = SinglePassHCState(self.res_pair, pre, self.ffn_out, post, comb)
+            rows_args.append(args)
+        tail = self._tail_args()
+        _run_compiled(
+            launchers[self.plan.run_build(build)],
+            *lr.ABI.pack(
+                {"ltab": p(self._run_table(rows_args)), "nlay": len(run)}
+                | {name: tail[name] for name in lr.ABI.names[2:]}
+            ),
+            torch.cuda.current_stream(),
+        )
+
+    def _run_table(self, rows_args) -> torch.Tensor:
+        """(run kernel) The run's argument table on the device
+        (``layer_run``: ``RUN_ARGS`` int64 a layer, ``layer.ABI`` order), one
+        a distinct content, never rewritten. Outside a capture: an async copy
+        in the stream from its own pinned host copy. Inside one (a table the
+        warmup forward did not have: the capture's step buffers): filled at
+        once by a helper thread on a stream of its own -- the capture is
+        thread_local, so the graph holds no copy node and the table holds the
+        capture's values before any replay."""
+        vals = tuple(int(a[name]) for a in rows_args for name in lr.RUN_ARG_NAMES)
+        tabs = self._run_tabs
+        capturing = torch.cuda.is_current_stream_capturing()
+        got = tabs.get(vals)
+        if got is None:
+            if capturing:
+                got = [*_filled_apart(vals, torch.cuda.current_device()), True]
+            else:
+                host = torch.tensor(vals, dtype=torch.int64).pin_memory()
+                dev = torch.empty_like(
+                    host, device=torch.device("cuda", torch.cuda.current_device())
+                )
+                dev.copy_(host, non_blocking=True)
+                got = [host, dev, False]
+            tabs[vals] = got
+        # a table a graph holds is kept for good
+        got[2] = got[2] or capturing
+        if len(tabs) > 4096 and not capturing:
+            # eager steps with new buffers each: drop the tables no graph holds
+            for k in [k for k, v in tabs.items() if not v[2] and v is not got]:
+                del tabs[k]
+        return got[1]
+
+    def _layer_args(
+        self, spec, block, weights, key, k2_key, ratio, state, cache, step, rope,
+    ):  # fmt: skip
+        """``_layer``'s launch -> (its build, its arguments by name), None
+        where this step is one the compressor is not built for."""
         layer_id = spec.layer_id
         build = self.plan.layer_build(key.tokens, key, ratio=ratio, post=k2_key)
-        launcher = launchers[build]
         cargs = {name: 0 for name in kl.COMPRESS_ARGS}
         if ratio:
             cargs = self.compressor.layer_args(key.tokens, spec, cache, step, rope)
             if cargs is None:
-                return False
+                return None
+        elif build.engram_host:
+            cargs.update(self._engram_host_args(layer_id, build))
         own, residual, gates = self._front_args(
             layer_id, key, weights, state, cache, step, rope
         )
@@ -1010,14 +1228,7 @@ class V41MonoDecodeRunner:
         args["layer"] = layer_id
         args["queue_words"] = self._queue_words(layer_id)
         args["tl"] = self._timeline_ptr("layer", layer_id)
-        _run_compiled(
-            launcher,
-            *kl.ABI.pack(args),
-            torch.cuda.current_stream(),
-        )
-        if k2_key.experts_mega:
-            self._mega_ffn(block, k2_key)
-        return True
+        return build, args
 
     def _front_args(self, layer_id, key, weights, state, cache, step, rope):
         """K1's own arguments (its ABI up to the shared tail) -> (them, the

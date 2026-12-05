@@ -486,6 +486,8 @@ def _config(role="offload", *, pp=1, tp=1, layers=4, extra=None, **fields):
             model="test-model",
             kv_cache_dtype="fp8",
             speculative_config=None,
+            # As `Config` holds it where no engine served a doorbell.
+            kv_progress_doorbell_addr=None,
         )
     )
     for name, value in fields.items():
