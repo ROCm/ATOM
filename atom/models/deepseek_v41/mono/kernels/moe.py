@@ -143,6 +143,7 @@ from atom.mono.device.ops import (
     launcher,
     ld_f32,
     lds_bytes,
+    pin_s,
     pin_v,
     popcount,
     readlane,
@@ -1496,6 +1497,126 @@ def load_x8_rows(
     gpu.barrier()
 
 
+@traced
+def await_x8_rows(c, token_of, live, rows=TILE):
+    """``load_x8_rows``' wait alone: the first ``live`` lanes on their
+    token's X8RDY, then a barrier."""
+    tid = c["tid"]
+    if tid < rows:
+        c["poll"]([(c["x8rdy"], token_of(fx.min(tid, live - 1)), 1)])
+    gpu.barrier()
+
+
+# a masked lane's load at word STALE_WORD of a STALE_RECORDS-byte record: out
+# of range, so no memory access and zeros (``x8_row_loads``)
+STALE_RECORDS = 1 << 30
+STALE_WORD = (1 << 29) - 4
+assert STALE_WORD * 4 >= STALE_RECORDS
+
+
+def x8_row_loads(c, planes, token_of, live):
+    """``load_x8_rows``' loads alone, past its wait (``await_x8_rows``), of
+    rows j < ``live`` (a Python int, <= TILE) of each plane (scratch region,
+    words a row, LDS rows): every one issued, nothing waiting on them ->
+    their values (``x8_row_stores``). Unpredicated, so all issue before a
+    store waits (``load_x8_rows`` loads and stores in one branch a quad): a
+    lane past the rows is masked out of range (``STALE_WORD``: zeros, no
+    memory access)."""
+    assert isinstance(live, int) and 0 < live <= TILE
+    tid = c["tid"]
+    held = []
+    for mb, width, _ in planes:
+        quads = width // 4
+        res = rsrc(c[mb].value, STALE_RECORDS)
+        for i in range_constexpr(-(-live * quads // THREADS)):
+            q = tid + THREADS * i
+            at = token_of(q // quads) * width + q % quads * 4
+            if const_expr((i + 1) * THREADS > live * quads):
+                at = (q < live * quads).select(at, fx.Int32(STALE_WORD))
+            held.append(
+                fx.Vector(
+                    bo.buffer_load(
+                        res, at, vec_width=4, dtype=T.i32, cache_modifier=CM_DEV
+                    )
+                )
+            )
+    return held
+
+
+def x8_row_stores(c, held, planes, live):
+    """``x8_row_loads``' values into LDS rows j < ``live`` of each plane
+    (``load_x8_rows``' layout); no barrier."""
+    tid = c["tid"]
+    k = 0
+    for _, width, dst in planes:
+        quads = width // 4
+        for i in range_constexpr(-(-live * quads // THREADS)):
+            q = tid + THREADS * i
+            at = dst + (q // quads * lds_row(width) + q % quads * 4)
+            if const_expr((i + 1) * THREADS > live * quads):
+                put_lds_live(at, held[k], q < live * quads)
+            else:
+                fx.ptr_store(held[k], at)
+            k += 1
+    assert k == len(held)
+
+
+# x8 words a wave's LDS DMA instruction moves: 16 B a lane
+X8_DMA_WORDS = 64 * 4
+
+
+def x8_row_dma(c, words_mb, xl, live):
+    """Scratch ``words_mb``'s MXFP8 words of rows j < ``live`` (a Python int,
+    tokens 0 ..) straight into LDS rows j of ``xl`` (``load_x8_rows``'
+    layout) by LDS DMA: no VGPRs, counted by vmcnt, so a caller waits
+    (``s_waitcnt vmcnt``, a barrier) before reading them. An instruction a
+    wave moves a row's ``X8_DMA_WORDS`` (contiguous in LDS: a row's pad
+    follows its last), chunk ch -- row ch // per_row, words X8_DMA_WORDS
+    (ch % per_row) .. -- on wave ch % WAVES; a wave past the last chunk
+    moves it again (the same bytes to the same place). Past its wait
+    (``await_x8_rows``); the wave an SGPR (``run_moe``'s ug context)."""
+    assert isinstance(live, int) and 0 < live <= TILE
+    per_row = X8_WORDS // X8_DMA_WORDS
+    assert per_row * X8_DMA_WORDS == X8_WORDS
+    n = live * per_row
+    wave, lane = c["wave"], c["lane"]
+    res = rsrc(c[words_mb].value)
+    for i in range_constexpr(-(-n // WAVES)):
+        ch = wave + WAVES * i
+        if const_expr((i + 1) * WAVES > n):
+            ch = fx.min(ch, n - 1)
+        row, j = ch // per_row, ch % per_row
+        rocdl.raw_ptr_buffer_load_lds(
+            res,
+            fx.to_llvm_ptr(xl + (row * lds_row(X8_WORDS) + j * X8_DMA_WORDS)),
+            16,
+            lane * 16,
+            (row * X8_WORDS + j * X8_DMA_WORDS) * 4,
+            0,
+            CM_DEV,
+        )
+
+
+def stage_x8_rows(c, live):
+    """One token tile's x rows j < ``live`` (tokens 0 ..) into the ug stage's
+    LDS rows (``c["xl"]`` / ``c["xsl"]``), past their wait
+    (``await_x8_rows``): every load issued at once -- the codes' into VGPRs,
+    the words' by LDS DMA -- the codes stored, then every load waited for and
+    a barrier. ``load_x8_rows`` loads and stores in one branch a quad: a load
+    waits for the one before it. Their address math from opaque copies of
+    the thread and wave ids (``pin_v`` / ``pin_s``), so LLVM computes it here: hoisted out
+    of the ug loop, the DMA's M0 / soffset SGPRs stayed live through the
+    kernel and pushed a TP 8 layer_post build into scratch."""
+    tid = pin_v(c["tid"])
+    c = {**c, "tid": tid, "lane": tid & 63, "wave": pin_s(c["wave"])}
+    codes = (("x8s", HIDDEN // 32, c["xsl"]),)
+    held = x8_row_loads(c, codes, lambda j: j, live)
+    x8_row_dma(c, "x8", c["xl"], live)
+    x8_row_stores(c, held, codes, live)
+    rocdl.s_waitcnt(vmcnt=0)
+    gpu.barrier()
+
+
 def gather_x8r(c, first, count):
     """The X8 rows and codes of the slot's picks first .. first + min(count, 16)
     into LDS rows 0 .. (only those rows: an ug pass reads a pick's row, the
@@ -2740,6 +2861,8 @@ def reduce_pair(c, task, idx):
     s, tp = c["S"], c["d"].ranks
     a = c["args"]
     hooks = c["collapse"]
+    # (run kernel) every iteration of a run: the columns to PND too (``layer_run``)
+    pnd = c.get("pnd")
     if idx < s * RED_COLS // 2:
         t = idx // (RED_COLS // 2)
         col = task * RED_COLS + 2 * (idx % (RED_COLS // 2))
@@ -2754,6 +2877,11 @@ def reduce_pair(c, task, idx):
         bo.buffer_store(word, rsrc(a["out"]), (t * HIDDEN + col) // 2)
         if const_expr(hooks is not None):
             hooks["push"](idx, t, col, word, got)
+        if const_expr(pnd is not None):
+            # this rank's columns, a tagged bf16 pair a (row, column pair):
+            # put_bf's index is the pair's element (= its first word)
+            per = RED_TASKS // tp * RED_COLS
+            c["put_bf"](pnd, t * per + (col - c["rank"] * per), [acc0, acc1])
 
 
 def moe_smem(s, rs):
@@ -3054,8 +3182,10 @@ def moe_tail(c, key, bid, tls, tl0):
         for task in range(first_task(bid, c["rs"].ug0), ug_tasks, BLOCKS):
             if loaded == 0:
                 # X8 (ready long before the routing) first: after the routing
-                # lands only its own poll remains
-                load_x8_rows(c, "x8", "x8s", c["x8rl"], c["x8rsl"], lambda j: j, s)
+                # lands only its own poll remains. Its rows' loads all at once
+                # (``stage_x8_rows``; the wave an SGPR for their LDS DMA)
+                await_x8_rows(c, lambda j: j, s)
+                stage_x8_rows(cu, s)
                 load_route(c, c["tab"])
             loaded = fx.Int32(1)
             stage_ug(cu, task)
@@ -3103,6 +3233,11 @@ def moe_reduce(c, key, bid, tls, tl0):
     """The reduce stage, stamped at ``tl0`` + 7."""
     timeline, tid = key.timeline, c["tid"]
     enter_stage("k2b.reduce")
+    # (run kernel, RQW) a caller's side work on the reduce CTAs' idle wave
+    # (``layer_run``)
+    reduce_side = c.get("reduce_side")
+    if const_expr(reduce_side is not None):
+        reduce_side()
     # token parallel: this rank's tokens' sums only (``out`` from its first
     # token's row, or from row 0: ``out_local``)
     if const_expr(c["tok_par"]):

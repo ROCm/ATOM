@@ -1864,6 +1864,36 @@ def _check_uniform_decode(
     return total_q
 
 
+# aiter's four-GPU index scorer (split4) is opt-in: it is a collective and its
+# fixed cost only pays on long contexts, which aiter cannot see under a graph.
+# On a model of SPLIT4_LONG_TOKENS or more, split4 starts at 16 requests and its
+# fused scorer + top-16 at 8 (MI355X TP4, 142K: B=16 -0.97 ms/step, ROCm/ATOM#4189).
+SPLIT4_LONG_TOKENS = 128 * 1024
+SPLIT4_LONG_MIN_REQS = 16
+SPLIT4_TOPK_LONG_MIN_REQS = 8
+
+
+@functools.cache
+def _split4_kwargs(score_decode, long_model: bool = False) -> dict:
+    """The split4 keywords ``score_decode`` takes (none in plugin mode or on an
+    aiter without them)."""
+    import inspect
+
+    from atom.plugin.prepare import is_plugin_mode
+
+    if is_plugin_mode():
+        return {}
+    try:
+        params = inspect.signature(score_decode).parameters
+    except (TypeError, ValueError):
+        return {}
+    if "split4" not in params:
+        return {}
+    if long_model and "split4_min_reqs" in params:
+        return {"split4": True, "split4_min_reqs": SPLIT4_LONG_MIN_REQS}
+    return {"split4": True}
+
+
 def minimax_m3_index_score_decode(
     idx_q: torch.Tensor,  # [total_q, num_idx_heads, head_dim]
     index_kv_cache: torch.Tensor,
@@ -1898,6 +1928,8 @@ def minimax_m3_index_score_decode(
         num_kv_heads * total_q, score_max_block
     ).view(num_kv_heads, total_q, score_max_block)
     k_data, k_scale = views(index_kv_cache)
+    long_model = score_max_block * SPARSE_BLOCK_SIZE >= SPLIT4_LONG_TOKENS
+    opt_in = _split4_kwargs(score_decode, long_model) if index_scorer.nvfp4 else {}
     return score_decode(
         idx_q,
         k_data,
@@ -1910,6 +1942,103 @@ def minimax_m3_index_score_decode(
         score_max_block,
         work_map=index_scorer.work_map,
         out=score_out,
+        **opt_in,
+    )
+
+
+# aiter's minimax_m3_index_split4_topk (ROCm/aiter#9258), called by keyword only
+_SPLIT4_TOPK_KWARGS = frozenset(
+    [
+        "idx_q",
+        "k_data",
+        "k_scale",
+        "block_table",
+        "seq_lens",
+        "S",
+        "H",
+        "sm_scale",
+        "max_block",
+        "topk_idx",
+        "init_blocks",
+        "local_blocks",
+        "min_reqs",
+    ]
+)
+
+
+@functools.cache
+def _split4_topk_op():
+    """aiter's fused four-GPU scorer + top-16, or None (plugin mode, older aiter)."""
+    import inspect
+    import logging
+
+    from atom.plugin.prepare import is_plugin_mode
+
+    if is_plugin_mode():
+        return None
+    op = getattr(flydsl_ops(), "minimax_m3_index_split4_topk", None)
+    if op is None:
+        return None
+    try:
+        missing = _SPLIT4_TOPK_KWARGS - set(inspect.signature(op).parameters)
+    except (TypeError, ValueError):
+        missing = _SPLIT4_TOPK_KWARGS
+    if missing:
+        # aiter has the entry but not the arguments ATOM passes: the B=8/16
+        # gain is off, so say so once (the scorer path stays correct)
+        logging.getLogger("atom").warning(
+            "aiter's minimax_m3_index_split4_topk lacks %s; fused top-16 off",
+            sorted(missing),
+        )
+        return None
+    return op
+
+
+def minimax_m3_index_split4_topk_decode(
+    idx_q,
+    index_kv_cache,
+    block_table,
+    seq_lens,
+    max_seq_len,
+    num_kv_heads,
+    sm_scale,
+    max_query_len,
+    index_scorer,
+    topk_idx,  # [1, >= total_q, 16] int32, written when taken
+    init_blocks: int,
+    local_blocks: int,
+) -> bool:
+    """Writes the step's top-16 ids (those ``sparse_pa_nvfp4_decode(index_score=)``
+    would select) with aiter's fused four-GPU scorer + selector and returns True,
+    or returns False and the caller scores as usual. A TP collective when taken."""
+    max_block = getattr(index_scorer, "max_block", None)
+    op = _split4_topk_op()
+    if (
+        op is None
+        or num_kv_heads != 1
+        or not getattr(index_scorer, "nvfp4", False)
+        or not isinstance(max_block, int)
+    ):
+        return False
+    _check_uniform_decode(idx_q, num_kv_heads, max_query_len)
+    k_data, k_scale = nvfp4_page_views(index_kv_cache)
+    long_model = max_block * SPARSE_BLOCK_SIZE >= SPLIT4_LONG_TOKENS
+    return bool(
+        op(
+            idx_q=idx_q,
+            k_data=k_data,
+            k_scale=k_scale,
+            block_table=block_table,
+            seq_lens=seq_lens,
+            S=max_query_len,
+            H=num_kv_heads,
+            sm_scale=sm_scale,
+            max_block=max_block,
+            topk_idx=topk_idx,
+            init_blocks=init_blocks,
+            local_blocks=local_blocks,
+            min_reqs=SPLIT4_TOPK_LONG_MIN_REQS if long_model else None,
+        )
     )
 
 
