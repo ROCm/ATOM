@@ -394,10 +394,26 @@ class PageUnitCheckpointStore:
         """
         return next(self._evictable(protected), -1)
 
+    def _class_shortfall(self, class_need: list[int]) -> list[int]:
+        """Per residue class, the free blocks `class_need` lacks now."""
+        pool = self.pool
+        return [
+            max(0, need - pool.num_free_in_class(residue))
+            for residue, need in enumerate(class_need)
+        ]
+
     def has_available_units(
-        self, count: int, protected_hash: int | None = None
+        self,
+        count: int,
+        protected_hash: int | None = None,
+        class_need: list[int] | None = None,
     ) -> bool:
         """Whether `count` units could be had, evicting if it came to that.
+
+        `class_need`: a split index cache's free blocks per residue class
+        (`BlockManager._class_need`). An eviction frees a checkpoint's units in
+        their own classes, so each class's shortfall is counted down by the
+        units of that class.
 
         Asked once per waiting sequence in `can_allocate` and once per running
         one in the decode append room check, so it is per-sequence per-pass and the walk has to
@@ -411,17 +427,42 @@ class PageUnitCheckpointStore:
         Which checkpoints those are does not change the answer, only how soon
         the loop reaches it, so a future `_next_victim` cannot move this gate.
         """
-        if count <= self.pool.num_free:
+        short = [] if class_need is None else self._class_shortfall(class_need)
+        if count <= self.pool.num_free and not any(short):
             return True
         protected = self.lookup(protected_hash) if protected_hash is not None else -1
         shortfall = count - self.pool.num_free
+        modulus = len(short)
         for checkpoint_id in self._evictable(protected):
-            shortfall -= len(self.records[checkpoint_id].unit_ids)
-            if shortfall <= 0:
+            unit_ids = self.records[checkpoint_id].unit_ids
+            shortfall -= len(unit_ids)
+            for unit_id in unit_ids if modulus else ():
+                short[unit_id % modulus] -= 1
+            if shortfall <= 0 and all(s <= 0 for s in short):
                 return True
         return False
 
-    def ensure_free_units(self, count: int) -> bool:
+    def ensure_free_units(
+        self, count: int, class_need: list[int] | None = None
+    ) -> bool:
+        """`_ensure_free_total`, then, for a split index cache's `class_need`
+        (see `has_available_units`), checkpoints spent least recently used
+        first until every residue class holds its need. Refused before
+        anything is spent when the eligible set cannot reach both."""
+        if class_need is not None and not self.has_available_units(
+            count, class_need=class_need
+        ):
+            return False
+        if not self._ensure_free_total(count):
+            return False
+        while class_need is not None and any(self._class_shortfall(class_need)):
+            victim = self._next_victim()
+            if victim < 0:
+                return False
+            self._evict(victim)
+        return True
+
+    def _ensure_free_total(self, count: int) -> bool:
         """Raise the free list to `count`, spending checkpoints where they are colder.
 
         Vacant units are taken first -- a caller asking for what is already
@@ -1454,12 +1495,17 @@ class PagedStateCheckpointCoordinator:
             self._scratch.release(slot)
 
     def has_available_units(
-        self, count: int, protected_hash: int | None = None
+        self,
+        count: int,
+        protected_hash: int | None = None,
+        class_need: list[int] | None = None,
     ) -> bool:
-        return self.store.has_available_units(count, protected_hash)
+        return self.store.has_available_units(count, protected_hash, class_need)
 
-    def ensure_free_units(self, count: int) -> bool:
-        return self.store.ensure_free_units(count)
+    def ensure_free_units(
+        self, count: int, class_need: list[int] | None = None
+    ) -> bool:
+        return self.store.ensure_free_units(count, class_need)
 
     def reserve_transfer_units(self, owner: Hashable) -> tuple[int, ...] | None:
         """Reserve one raw checkpoint image for an admitted external load.

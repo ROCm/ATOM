@@ -537,7 +537,13 @@ class BlockPool(KVBlockPool):
             return None
         unit_ids: list[int] = []
         for piece_index in range(count):
-            block_id = self.pop()
+            # Raw units hold no position, so under residue classes they come
+            # from the fullest class, keeping every class's share of the pool.
+            block_id = self.pop(
+                max(range(self.residue_classes), key=self.num_free_in_class)
+                if self.residue_classes > 1
+                else None
+            )
             self.allocate(block_id)
             self._raw_unit_owner[block_id] = (owner, piece_index)
             unit_ids.append(block_id)

@@ -31,6 +31,10 @@ from conftest import MockConfig
 from atom.distributed import indexer_cp
 from atom.model_engine.block_manager import AdmissionProbe, BlockManager
 from atom.model_engine.block_pool import BlockPool
+from atom.model_engine.page_unit_checkpoint import (
+    PagedStateCheckpointSpec,
+    PageUnitCheckpointStore,
+)
 from atom.model_engine.scheduler import Scheduler
 from atom.model_ops.minimax_m3.geometry import split_index_slots
 
@@ -169,6 +173,67 @@ class TestResidueClasses:
         pool.free(0)
         retired = pool.retire_top()  # block 7, class 3, in use
         assert retired.retired == 7 and retired.moved_to == 3
+
+
+# ───────────────────────────────────────────────────── PAGE checkpoints ──
+
+
+def _checkpoint_store(num_units=8, units_per_image=2):
+    pool = BlockPool(num_units, residue_classes=P)
+    store = PageUnitCheckpointStore(
+        pool,
+        PagedStateCheckpointSpec(
+            page_unit_bytes=10,
+            slot_bytes=10 * units_per_image,
+            layout_id="split-test",
+            image_bytes=10 * units_per_image,
+        ),
+    )
+    return pool, store
+
+
+def test_checkpoint_units_keep_the_classes_even():
+    # an image's units hold no position: each comes from the fullest class
+    pool, store = _checkpoint_store(units_per_image=4)
+    assert store.begin_store(1, src_slot=0) is not None
+    assert _counts(pool) == [1, 1, 1, 1]
+
+
+def test_checkpoint_eviction_counts_each_class():
+    pool, store = _checkpoint_store()
+    assert store.begin_store(1, src_slot=0) is not None  # units of classes 0, 1
+    store.complete_inflight()
+    for residue in (0, 1):  # use up the rest of classes 0 and 1
+        pool.allocate(pool.pop(residue))
+    assert _counts(pool) == [0, 0, 2, 2]
+    # evicting the image frees one unit of class 0, none of a second
+    assert store.has_available_units(1, class_need=[1, 0, 0, 0])
+    assert not store.has_available_units(2, class_need=[2, 0, 0, 0])
+    assert not store.ensure_free_units(2, class_need=[2, 0, 0, 0])
+    assert store.lookup(1) >= 0  # refused before anything was spent
+    assert store.ensure_free_units(1, class_need=[1, 0, 0, 0])
+    assert store.lookup(1) < 0 and _counts(pool) == [1, 1, 2, 2]
+
+
+def test_split_index_is_no_part_of_a_checkpoint_unit():
+    # a split index field holds this rank's pages at `p // P`, so an image keeps
+    # to the other fields (and the draft window skips the split regions)
+    with atom_without_aiter() as load:
+        aa = load("atom.model_ops.attentions.aiter_attention")
+        field = load("atom.model_ops.attentions.pool_layout.entry_arena").EntryField
+        builder = aa.AiterAttentionMetadataBuilder.__new__(
+            aa.AiterAttentionMetadataBuilder
+        )
+        pool = SimpleNamespace(
+            field_groups=[
+                [field("k", 2, (8,), torch.uint8), field("v", 2, (8,), torch.uint8)],
+                [],
+                [field("index", 2 + P - 1, (4 // P,), torch.uint8)],
+            ]
+        )
+        builder._declare_kv_pools = lambda: {"g": pool}
+        builder._index_cache_splits = P
+        assert builder.checkpoint_page_unit_bytes() == 2 * 8 * 2
 
 
 # ───────────────────────────────────────────────────────────── manager ──

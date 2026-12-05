@@ -463,8 +463,22 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
 
     def checkpoint_page_unit_bytes(self) -> int:
         """Bytes one block publishes, its fields without their alignment: the
-        unit a draft's per-request state stores its checkpoints in."""
-        return layer_major_page_unit_bytes(self._declare_kv_pools().values())
+        unit a draft's per-request state stores its checkpoints in.
+
+        A split index field (`index_cache_splits`) holds this rank's pages
+        only, at row `p // splits`, so no unit owns index bytes of its own:
+        images keep to the other fields, and the draft window skips the split
+        regions (`DraftWindowState._target_regions`)."""
+        pools = self._declare_kv_pools().values()
+        if self._index_cache_splits == 1:
+            return layer_major_page_unit_bytes(pools)
+        return sum(
+            field.bytes_per_entry
+            for pool in pools
+            for group in pool.field_groups
+            for field in group
+            if field.name != "index"
+        )
 
     def _module_kinds(self, module) -> tuple:
         """A KV row keyed by the module's own geometry, and an indexer row.

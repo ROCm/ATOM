@@ -437,13 +437,6 @@ class BlockManager:
                 self.state_tier_capability.reason,
             )
         self.paged_state_checkpoints: PagedStateCheckpointCoordinator | None = None
-        if checkpoint_spec is not None and self.index_cache_splits > 1:
-            # Its units come out of the KV pool through the coordinator, whose
-            # room checks and evictions do not know the pool's residue classes.
-            raise NotImplementedError(
-                "PAGE state checkpoints with a split index cache "
-                "(ATOM_M3_INDEX_CACHE_SPLIT)"
-            )
         if checkpoint_spec is not None:
             enabled = self.enable_prefix_caching and self.num_state_slots > 0
             self.paged_state_checkpoints = PagedStateCheckpointCoordinator(
@@ -842,22 +835,25 @@ class BlockManager:
     ) -> bool:
         """Whether `count` PAGE units can be had. `span` is the half-open range
         of table positions they are for (`_classes_have_room`)."""
+        need = self._class_need(count, span)
         if self.paged_state_checkpoints is None:
-            return self.kv.has_free(count) and self._classes_have_room(count, span)
+            return self.kv.has_free(count) and self._classes_have_room(need)
+        # PAGE checkpoints: evicting one frees its units in their own classes
         return self.paged_state_checkpoints.has_available_units(
-            count, protected_hash=protected_checkpoint_hash
+            count, protected_hash=protected_checkpoint_hash, class_need=need
         )
 
     def _ensure_page_units(
         self, count: int, *, span: tuple[int, int] | None = None
     ) -> bool:
+        need = self._class_need(count, span)
         if self.paged_state_checkpoints is None:
-            return self.kv.has_free(count) and self._classes_have_room(count, span)
-        return self.paged_state_checkpoints.ensure_free_units(count)
+            return self.kv.has_free(count) and self._classes_have_room(need)
+        return self.paged_state_checkpoints.ensure_free_units(count, class_need=need)
 
-    def _classes_have_room(self, count: int, span: tuple[int, int] | None) -> bool:
-        """Whether every residue class of a split index cache can give `count`
-        blocks for table positions `span` their share; True without a split.
+    def _class_need(self, count: int, span: tuple[int, int] | None) -> list[int] | None:
+        """Free blocks each residue class of a split index cache must give
+        `count` blocks for table positions `span`; None without a split.
 
         A block at position `b` comes from class `b % P` (`_fresh_block`), and a
         prefix hit claims a cached block that is already of its position's
@@ -868,21 +864,25 @@ class BlockManager:
         """
         splits = self.index_cache_splits
         if splits == 1 or count <= 0:
-            return True
-        for residue in range(splits):
-            if span is None:
-                need = count
-            else:
-                lo, hi = span
-                # positions q in [lo, hi) with q % splits == residue
-                need = min(
-                    count,
-                    max(0, (hi - residue + splits - 1) // splits)
-                    - max(0, (lo - residue + splits - 1) // splits),
-                )
-            if self.kv.num_free_in_class(residue) < need:
-                return False
-        return True
+            return None
+        if span is None:
+            return [count] * splits
+        lo, hi = span
+        # positions q in [lo, hi) with q % splits == residue
+        return [
+            min(
+                count,
+                max(0, (hi - residue + splits - 1) // splits)
+                - max(0, (lo - residue + splits - 1) // splits),
+            )
+            for residue in range(splits)
+        ]
+
+    def _classes_have_room(self, need: list[int] | None) -> bool:
+        """Whether every residue class holds its `_class_need` free now."""
+        return need is None or all(
+            self.kv.num_free_in_class(residue) >= n for residue, n in enumerate(need)
+        )
 
     def _admission_span(self, seq: Sequence) -> tuple[int, int]:
         """The table positions an admission of `seq` may draw blocks for: its

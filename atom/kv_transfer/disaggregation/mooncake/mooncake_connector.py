@@ -1901,12 +1901,9 @@ class MooncakeConnector(KVConnectorBase):
         # `(splits, rank)` of a region this rank holds only part of
         # (`KVTransferRegion.unit_split`), None for a whole one.
         self._block_region_splits = [r.unit_split for r in tt.block_regions]
-        if any(self._block_region_splits) and (
-            self._slot_regions or tt.swa_block_regions
-        ):
+        if any(self._block_region_splits) and tt.swa_block_regions:
             raise NotImplementedError(
-                "split block regions travel only on the block-only path; "
-                "this backend also publishes slot / SWA regions"
+                "split block regions do not travel beside SWA ring regions"
             )
         self._block_head_major_runs = tuple(page.head_major_runs for page in tt.pages)
         self._unit_layout = _pack_unit_layout(tt.pages)
@@ -2533,6 +2530,11 @@ class MooncakeConnector(KVConnectorBase):
                         ],
                         "consumer_block_bpb": [bpb for _, bpb in self._block_regions],
                         "consumer_region_roles": self._block_region_roles,
+                        # Regions this rank holds only part of (`unit_split`).
+                        "consumer_region_splits": [
+                            list(split) if split else None
+                            for split in self._block_region_splits
+                        ],
                         # SWA ring, keyed by state slot. The whole region
                         # travels, not just its base: a reverse-indexed one
                         # needs its extent to place slot 0.
@@ -4672,7 +4674,31 @@ class MooncakeConnector(KVConnectorBase):
         block_runs: dict = {}
         # Whole PAGEs, unless they were cut by head above.
         regions = self._block_regions if plan.cuts is None else ()
+        consumer_splits = request_data.get("consumer_region_splits")
+        split_regions = {
+            region_idx: tuple(consumer_splits[block_cmap[region_idx]])
+            for region_idx in range(len(regions))
+            if consumer_splits and consumer_splits[block_cmap[region_idx]]
+        }
+        if split_regions:
+            if sharded_runs is not None or self.dcp_size > 1:
+                raise RuntimeError("split consumer regions are not supported with DCP")
+            if not self._write_split_regions(
+                batch,
+                split_regions,
+                plan,
+                consumer_block_addrs,
+                block_cmap,
+                src_block_ids,
+                dst_block_ids,
+            ):
+                logger.error(
+                    "[PRODUCER] split block transfer failed for req %s", req_id
+                )
+                return False
         for region_idx, (src_base, bpb) in enumerate(regions):
+            if region_idx in split_regions:
+                continue
             cidx = block_cmap[region_idx]
             dst_base = consumer_block_addrs[cidx]
             if sharded_runs is None:

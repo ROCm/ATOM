@@ -260,7 +260,13 @@ class DraftWindowStateBuilder(DraftKvBuilder):
                     "the draft window's checkpoints are stored in the target's "
                     "PAGE units, but the target publishes no PAGE regions"
                 )
-            self._target_regions_cache = [page.region for page in tensors.pages]
+            # A split region (`KVTransferRegion.unit_split`: MiniMax-M3's index
+            # cache under ATOM_M3_INDEX_CACHE_SPLIT) holds this rank's pages at
+            # `p // splits`, not every unit at `p`: no image goes there, as
+            # `checkpoint_page_unit_bytes` leaves it out of the unit.
+            self._target_regions_cache = [
+                page.region for page in tensors.pages if page.region.unit_split is None
+            ]
         return self._target_regions_cache
 
     def _target_units(self) -> tuple[tuple[np.ndarray, np.ndarray], int]:
