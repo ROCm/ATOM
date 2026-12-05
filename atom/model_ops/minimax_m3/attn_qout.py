@@ -45,7 +45,8 @@ def oproj_input(
         impl = layer.impl
         res = impl.oproj_input_result
         impl.oproj_input_result = None
-        if res is not None:
+        # (an empty step -- a dummy run -- has nothing the codes could feed)
+        if res is not None and m:
             if res[2] != m:
                 # the attention wrote only the codes: its bf16 output is unset
                 raise RuntimeError(
