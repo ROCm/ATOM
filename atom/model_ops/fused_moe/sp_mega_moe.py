@@ -18,6 +18,7 @@ import math
 import torch
 
 from atom.distributed.group_agreement import group_max
+from atom.utils import envs
 from atom.utils.tbo import ubatching
 
 logger = logging.getLogger("atom")
@@ -549,14 +550,28 @@ def _refuse(reason, mode="Ulysses SP"):
 
 def sp_mega_tbo_mode():
     """``ATOM_M3_SP_MEGA_MOE_TBO``: an SP prefill TBO step's MoE path."""
-    from atom.utils import envs
-
     mode = envs.ATOM_M3_SP_MEGA_MOE_TBO
     if mode not in ("native", "exclusive"):
         raise ValueError(
             f"ATOM_M3_SP_MEGA_MOE_TBO={mode!r}: expected 'native' or 'exclusive'"
         )
     return mode
+
+
+def _warn_mega_quant_ignored(mode):
+    """SP and TP MegaMoE never read ``ATOM_MEGA_MOE_QUANT``: only the EP
+    MegaMoE method builds its instances from it. Warn rather than refuse, so a
+    deployment that already sets it keeps starting."""
+    quant = envs.ATOM_MEGA_MOE_QUANT
+    if quant != "auto":
+        where = "under Ulysses SP (-sp > 1)" if mode != "TP" else "by TP MegaMoE"
+        logger.warning(
+            "ATOM_MEGA_MOE_QUANT=%s is ignored %s: it chooses its own "
+            "activation format; the variable applies to the EP "
+            "--moe-backend mega path only.",
+            quant,
+            where,
+        )
 
 
 def initialize_sp_mega_moe(model, config):
@@ -566,15 +581,16 @@ def initialize_sp_mega_moe(model, config):
     None when neither applies. Raises on every rank when any layer or setting
     is outside what it serves.
     """
-    from aiter.dist.parallel_state import get_pcp_group, get_tp_group
-
     tp = tp_mega_moe_selected(config)
     if config.moe_backend != "mega" or not (tp or config.sequence_parallel_size > 1):
         return
     mode = "TP" if tp else "Ulysses SP"
+    _warn_mega_quant_ignored(mode)
     layers = _model_layers(model)
     if not layers:
         raise _refuse("the model has no MoE layers", mode)
+    from aiter.dist.parallel_state import get_pcp_group, get_tp_group
+
     group = get_tp_group() if tp else get_pcp_group()
     # TP: each layer's MXFP8 shared expert, from the MoE block owning both.
     blocks = [

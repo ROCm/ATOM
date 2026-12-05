@@ -552,6 +552,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Rows per rank of that small instance: 128, 256, 512 or 1024 (see docs).
     "ATOM_MEGA_DECODE_MTPR": lambda: _int_env("ATOM_MEGA_DECODE_MTPR", 128),
+    # Activation x weight format of the MegaMoE (--moe-backend mega) routed
+    # experts: auto (the method's own choice, a8w4), a8w4 (MXFP8 activations)
+    # or a4w4 (MXFP4 activations). The MXFP4 expert weights and their MegaMoE
+    # layout are the same for every value.
+    "ATOM_MEGA_MOE_QUANT": lambda: os.getenv("ATOM_MEGA_MOE_QUANT", "auto")
+    .strip()
+    .lower(),
     "ATOM_MLA_PAGE_SIZE": lambda: int(os.getenv("ATOM_MLA_PAGE_SIZE", "1")),
     # Match SGLang's gfx950 prefill fast path, with or without a cached prefix:
     # cast Q/K/V to FP8 and use AITER's head-dim-256 per-tensor FMHA kernel.

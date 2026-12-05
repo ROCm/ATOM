@@ -472,9 +472,10 @@ def build_mega_weights(layer) -> None:
     shuffle_weight in process_weights_after_loading (uses raw layout)."""
     from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
 
-    # a8w4 MegaMoEV2 uses the g1u1 gate-up INTERLEAVE layout for w1/w1_scale
-    # (gate_up=True); w2 has no gate/up split (gate_up=False). This matches the
-    # aiter reference op_tests/multigpu_tests/test_mega_moe_v2.py weight prep.
+    # MegaMoEV2 (a8w4 and a4w4 alike) uses the g1u1 gate-up INTERLEAVE layout
+    # for w1/w1_scale (gate_up=True); w2 has no gate/up split (gate_up=False).
+    # This matches the aiter reference
+    # op_tests/multigpu_tests/test_mega_moe_v2.py weight prep.
     w13 = layer.w13_weight.data  # [E, 2*inter, hidden//2] fp4-packed uint8
     E = int(w13.shape[0])
     expected_local = layer.local_num_experts
