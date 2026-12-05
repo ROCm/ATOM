@@ -160,12 +160,12 @@ to a worker (URL and DP rank) in router memory:
   broken by load. A worker's prefill load is the prompt tokens charged to it
   whose prefill has not finished (`mesh_worker_prefill_tokens`) plus
   `--agentic-request-token-equivalent` (512) per request it is prefilling
-  (`mesh_worker_requests_active`). `dp_sticky` charges a prefill its prompt
-  tokens, or its routing text at 4 bytes a token, and a session's later request
-  only what its prompt grew by since the session's previous request. Only the
-  HTTP PD router charges these tokens, and releases them when the prefill leg
-  ends; with other transports a worker's prefill load counts only its
-  in-flight requests;
+  (`mesh_worker_requests_active`). `dp_sticky` charges a placement (`new`,
+  `inherit`, `rebind`, `expired`, `rebalance`) or a request without a session
+  its whole prompt, in tokens or its routing text at 4 bytes a token, and a
+  `hit` only what its prompt grew by since the session's previous request (a
+  prompt that shrank is charged whole). The PD routers charge these tokens to
+  the prefill worker and release them when the prefill leg ends;
 - `inherit`: first request of a session whose `x-dynamo-parent-session-id`
   header names another session that is pinned, not idle for too long, has no
   failed request since it was placed, and whose worker is a usable candidate:

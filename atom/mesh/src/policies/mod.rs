@@ -33,7 +33,6 @@ pub use round_robin::RoundRobinPolicy;
 pub use session_affinity::SessionAffinityPolicy;
 pub use tree::PrefixMatchResult;
 
-/// Branch for selections that found no healthy candidate.
 /// Tokens one in-flight request counts as in a worker's load, for the policies
 /// that weigh load in tokens (`agentic`, `dp_sticky` prefill). Equal to the
 /// engine's default `ATOM_DP_LB_REQ_EQUIV`.
@@ -41,6 +40,7 @@ pub const DEFAULT_REQUEST_TOKEN_EQUIVALENT: u64 = 512;
 /// Text bytes standing in for one token when a request's tokens are unknown.
 pub(crate) const TEXT_BYTES_PER_TOKEN: usize = 4;
 
+/// Branch for selections that found no healthy candidate.
 pub const NO_HEALTHY_WORKERS: &str = "no_healthy_workers";
 
 /// What a policy decided for one selection.
