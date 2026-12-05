@@ -77,10 +77,11 @@ class MonoIndexerModel(nn.Module):
                 config.max_model_len,
                 config.index_cache_dtype == "fp4",
                 config.index_cache_layout,
-                # under DP attention a rank's indexer is its own (world 1):
-                # nothing to agree on, and its widths are its own rows, which
-                # the other ranks' do not match
-                None if dp else get_tp_group().cpu_group,
+                # the group: the creation's agreement and the precompile's
+                # shared compiles (every rank creates it at one step); under
+                # DP attention a rank's indexer is its own (world 1) and
+                # agrees nothing after the precompile
+                get_tp_group().cpu_group,
                 replicated=not dp,
                 workspace=workspace,
                 precompile=graph_widths(config),

@@ -46,6 +46,7 @@ class MonoIndexer:
     ):
         if not fp4:
             raise MonoUnsupported("standalone V4.1 indexer requires FP4")
+        self._replicated = replicated
         self.workspace = workspace
         self.model, self.fp4 = model, fp4
         self.layout = layout
@@ -117,8 +118,16 @@ class MonoIndexer:
         if not widths:
             return
         start = time.monotonic()
+        # with a group the ranks build alike and share the compiles out
+        # (``WidthBuilds._share``): each compiles its share, then loads the
+        # rest from FlyDSL's disk cache
         ready = [w for w in widths if self._prepare(w)]
         self._frozen = True
+        if not self._replicated:
+            # a DP attention rank's widths are its own: nothing agreed later
+            for builds in (self.widths, self.local_widths, self.full_widths):
+                if builds is not None:
+                    builds.go_local()
         logger.info(
             "V4.1 Mono indexer: %d of %d widths precompiled in %.0f s (%s)",
             len(ready), len(widths), time.monotonic() - start,

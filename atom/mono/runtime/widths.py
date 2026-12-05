@@ -41,6 +41,11 @@ class WidthBuilds:
         """Whether ``width`` is built already: no build, no collective."""
         return width in self._built
 
+    def go_local(self) -> None:
+        """No collective from here on: a later ``prepare`` builds for this rank
+        alone (its widths its own, as a DP attention rank's)."""
+        self._group = None
+
     def prepare(self, width: int) -> bool:
         """Whether every rank holds the ``width`` build.
 
