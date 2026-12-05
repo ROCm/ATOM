@@ -767,8 +767,21 @@ def _fusion_quant_config():
 
 
 @pytest.fixture
-def eplb_mori_dp(monkeypatch):
-    """A global EPLB on MoRI DP + EP (8 ranks): the config the fusion gate reads."""
+def aiter_stand_ins():
+    """The stand-in AITER these tests' modules were loaded against, for the
+    `quant_spec.QuantType` they resolve at call time (the fake quant config
+    and the fusion gate both read it). It is lazy and put back after the
+    module-level load, so without this its first read imports AITER: run
+    alone, or on another xdist worker, the test failed with no `aiter`, and
+    passed only behind a test that had installed the stand-ins first."""
+    with atom_under_stubs():
+        yield
+
+
+@pytest.fixture
+def eplb_mori_dp(monkeypatch, aiter_stand_ins):
+    """A global EPLB on MoRI DP + EP (8 ranks): the config the fusion gate
+    reads, under the stand-in AITER."""
     # Distinct dtypes (the stand-in AITER's are one object).
     monkeypatch.setattr(quant_spec, "d_dtypes", {"fp8": "fp8", "fp4x2": "fp4x2"})
     monkeypatch.setattr(
