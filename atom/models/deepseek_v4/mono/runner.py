@@ -261,10 +261,7 @@ class V4MonoDecodeRunner:
     @staticmethod
     def _compile(launch):
         """Compile before allocating peers; all ranks vote before any launch."""
-        n = sum(
-            name != "stream"
-            for name in inspect.signature(launch._original_func).parameters
-        )
+        n = sum(name != "stream" for name in inspect.signature(launch.func).parameters)
         with compile_only():
             launch(*([0] * n))
         return launcher_resources(launch)
