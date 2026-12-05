@@ -1,29 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""TP MegaMoE on gfx950 (4 GPUs), against the standard MoE path.
-
-The test relaunches itself under ``torchrun --nproc_per_node=4`` and checks, on
-synthetic weights of MiniMax-M3.1's TP4 shape (hidden 6144, 3072 / 4
-intermediate, 128 MXFP4 routed experts top-4, routed scale 2, one MXFP8 shared
-expert, SwiGLU-OAI limit 7):
-
-* ``TPMegaMoE._routes``: sigmoid top-4 + bias + renorm, scaled by the routed
-  scale, the shared expert appended as AITER's last expert at weight 1;
-* ``TPMegaMoE.forward`` (routed + MXFP8 shared expert + in-kernel all-reduce,
-  the pad rows of a step that is not a multiple of tp) against an fp32 torch
-  reference and against the standard path (``aiter.fused_moe`` * routed scale
-  + the shared expert, all-reduced), at decode and prefill row counts of the
-  small-M and LB tiers (7168 rows: the LB tier past 6144) and of the big-M
-  path (8192 rows: bf16 `ar` comm with the MXFP8 shared expert);
-* identical outputs on every rank, no watchdog bit;
-* no memory kept per row count across eager steps of 32 new row counts;
-* CUDA-graph replay on new inputs against the eager run (within rounding: the
-  kernel is not bitwise reproducible, eager reruns included), with the graphs
-  of every captured row count and eager steps of other row counts
-  interleaved (they all route into one scratch).
-
-Needs >= 4 gfx950 GPUs.
+"""TP MegaMoE on gfx950 (4 GPUs, relaunched under torchrun) on synthetic
+MiniMax-M3.1 TP4 shapes: `TPMegaMoE` (routing, MXFP8 shared expert, in-kernel
+all-reduce, pad rows) against an fp32 reference and the standard path at 1 to
+8192 rows (small-M, LB from 6144, big-M at 8192); equal outputs on every rank,
+no watchdog bit; no memory kept per row count; CUDA-graph replay against eager,
+graphs of several row counts interleaved with eager steps.
 """
 
 import os
@@ -36,10 +19,9 @@ import pytest
 ROWS = (1, 3, 4, 13, 16, 64, 100, 256, 257, 512, 1024, 4096, 7168, 8192)
 GRAPH_ROWS = (3, 16, 256, 512)
 HIDDEN, INTER_GLOBAL, ROUTED, TOP_K, LIMIT, SCALE = 6144, 3072, 128, 4, 7.0, 2.0
-# MegaMoE vs the standard path below 256 rows, relative L2 (both bf16
-# activations, each ~0.003 from the fp32 truth).
+# Relative L2: MegaMoE vs the standard path below 256 rows (both bf16
+# activations, ~0.003 from the fp32 truth); replay vs eager (rounding only).
 MEGA_VS_STD_BF16 = 0.01
-# Replay vs eager, relative L2: rounding only (see the graph check).
 GRAPH_REPLAY_BOUND = 1e-3
 
 
@@ -103,8 +85,7 @@ def _quant_experts(experts, rows, cols, magnitude, seed, device):
 
 
 def _quant_mxfp8(rows, cols, magnitude, seed, device):
-    """A row-major MXFP8 weight as the checkpoint holds it: e4m3 [rows, cols]
-    and an e8m0 scale per 32 [rows, cols / 32]."""
+    """A row-major MXFP8 weight (e4m3) and its e8m0 scale per 32."""
     import torch
 
     gen = torch.Generator(device=device).manual_seed(seed)
@@ -153,10 +134,8 @@ def _swiglu_oai(h, inter):
 
 
 def _truth(w, inter, x, weights, ids, a4=False):
-    """fp32 partial sum of this rank's slice: the routed experts at the routed
-    weights (scaled) + the shared expert at weight 1. ``a4``: the activations
-    of both GEMMs through MXFP4, as the kernels' a4w4 tiers run them (the
-    shared expert's too: its weights stay MXFP8)."""
+    """fp32 partial sum of this rank's slice, routed + shared expert; ``a4``:
+    every GEMM's activations through MXFP4, as the a4w4 tiers run them."""
     import torch
 
     rnd = _fp4_round if a4 else (lambda t: t.float())
@@ -243,8 +222,7 @@ def _worker():
         w2_weight_scale=fp4_utils.e8m0_shuffle(w.w2s),
     )
     shared = tp_shared_expert_weights(w.sh1, w.sh1s, w.sh2, w.sh2s)
-    # As initialize_sp_mega_moe builds it: 8192 rows a step (2048 local), the
-    # big-M path from AITER's tuned threshold.
+    # As initialize_sp_mega_moe builds it.
     runtime = MegaMoeTP(
         MegaMoeTPConfig(
             rank=rank,
@@ -266,20 +244,27 @@ def _worker():
     small = runtime.bigm_m - 1 if runtime.bigm_m else runtime.max_local_tokens
     runtime.prepare(range(1, min(small, runtime.max_local_tokens) + 1))
     backend = TPMegaMoE(runtime, layer, 1, cpu_group)
-    # 7168 rows on the small-batch engine (LB), 8192 on big-M.
     assert not backend._big(7168) and backend._big(8192), backend.bigm_rows
     failures = []
 
-    def logits_for(rows, gen):
-        logits = torch.randn(
-            (rows, ROUTED), dtype=torch.bfloat16, device=device, generator=gen
-        )
-        dist.broadcast(logits, src=0)
-        return logits
+    def inputs(rows, gen):
+        """Rank 0's random activations and router logits."""
+        out = []
+        for cols in (HIDDEN, ROUTED):
+            t = torch.randn(
+                (rows, cols), dtype=torch.bfloat16, device=device, generator=gen
+            )
+            dist.broadcast(t, src=0)
+            out.append(t)
+        return out
+
+    def watchdog():
+        flags = torch.tensor([backend.runtime.poll_errors()], device=device)
+        dist.all_reduce(flags, op=dist.ReduceOp.MAX)
+        return int(flags[0])
 
     def standard(x, logits):
-        """The standard path: routing unscaled, fused_moe * routed scale + the
-        shared expert (here its fp32 reference), all-reduced."""
+        """fused_moe * routed scale + the shared expert (fp32), all-reduced."""
         rows = x.shape[0]
         weights = torch.empty((rows, TOP_K), dtype=torch.float32, device=device)
         ids = torch.empty((rows, TOP_K), dtype=torch.int32, device=device)
@@ -306,12 +291,7 @@ def _worker():
         return out, weights, ids
 
     for rows in ROWS:
-        gen = torch.Generator(device=device).manual_seed(77 + rows)
-        x = torch.randn(
-            (rows, HIDDEN), dtype=torch.bfloat16, device=device, generator=gen
-        )
-        dist.broadcast(x, src=0)
-        logits = logits_for(rows, gen)
+        x, logits = inputs(rows, torch.Generator(device=device).manual_seed(77 + rows))
         backend.runtime.clear_errors()
         out = backend.forward(layer, x, logits, shared)
         torch.cuda.synchronize()
@@ -324,37 +304,29 @@ def _worker():
             and torch.allclose(mw[:, :TOP_K], weights * SCALE)
             and bool((mw[:, TOP_K] == 1.0).all())
         )
-        # bf16 activations below 256 global tokens (as fused_moe's decode):
-        # against the fp32 truth; from 256 the kernel quantizes every
-        # activation to MXFP4, the shared expert's included (the standard path
-        # quantizes the routed experts' only): against that truth.
+        # From 256 rows the kernel quantizes every activation to MXFP4, the
+        # shared expert's too (the standard path the routed experts' only).
         a4 = rows >= 256
         truth = _truth(w, inter, x, weights * SCALE, ids, a4=a4)
         dist.all_reduce(truth)
         err_mega = rel_l2(out, truth)
         err_std = rel_l2(ref, truth)
         bound = 0.10 if a4 else 0.02
-        # MegaMoE against the standard path: below 256 rows both run bf16
-        # activations and sit ~0.003 from the fp32 truth (measured), so they
-        # must agree within MEGA_VS_STD_BF16. From 256 rows the kernel
-        # quantizes the shared expert's activations to MXFP4 and the standard
-        # path does not: they differ by that quantization, which is the
-        # standard path's distance to the a4 truth (0.19 measured), so the
-        # bound is that distance plus the mega bound -- a gross error (wrong
-        # routing, a dropped or doubled shared expert or all-reduce) is O(1).
+        # From 256 rows the two differ by the shared expert's MXFP4 rounding,
+        # the standard path's distance to the a4 truth (0.19 measured); a
+        # gross error (routing, shared expert, all-reduce) is O(1).
         err_vs_std = rel_l2(out, ref)
         bound_vs_std = err_std + bound if a4 else MEGA_VS_STD_BF16
         gathered = [torch.empty_like(out) for _ in range(tp)]
         dist.all_gather(gathered, out)
         same = all(torch.equal(gathered[0], g) for g in gathered)
-        flags = torch.tensor([backend.runtime.poll_errors()], device=device)
-        dist.all_reduce(flags, op=dist.ReduceOp.MAX)
+        bits = watchdog()
         ok = (
             err_mega <= bound
             and err_vs_std <= bound_vs_std
             and routes_ok
             and same
-            and not int(flags[0])
+            and not bits
             and out.shape == x.shape
         )
         if rank == 0:
@@ -363,42 +335,29 @@ def _worker():
                 f"mega-vs-truth={err_mega:.4f} standard-vs-truth={err_std:.4f} "
                 f"bound={bound:.4f} mega-vs-standard={err_vs_std:.4f} "
                 f"bound={bound_vs_std:.4f} "
-                f"routes={routes_ok} ranks-equal={same} watchdog={int(flags[0])} "
+                f"routes={routes_ok} ranks-equal={same} watchdog={bits} "
                 f"{'ok' if ok else 'FAIL'}",
                 flush=True,
             )
         if not ok:
             failures.append(rows)
 
-    # Eager steps of 32 new row counts, most not a multiple of tp, keep no
-    # memory per row count (AITER's own padding would keep ~38 MB a count).
+    # Eager steps of 32 new row counts keep no memory per row count (AITER's
+    # own padding would keep ~38 MB a count).
     gen = torch.Generator(device=device).manual_seed(3)
     sweep = range(3073, 3105)
 
     def settle():
-        # AITER's small-batch engine keeps the last launch's arguments, its
-        # input among them, until a forward with other ones (a multiple-of-tp
-        # step hands it the caller's tensor; another is padded into the
-        # backend's persistent buffer). So the two measurements are each taken
-        # right after the same 4-row step, and hold the same 4-row input:
-        # what is left is what the sweep kept, not the last step's input.
-        x4 = torch.randn((4, HIDDEN), dtype=torch.bfloat16, device=device)
-        dist.broadcast(x4, src=0)
-        backend.forward(layer, x4, logits_for(4, gen), shared)
+        # AITER keeps the last launch's input: measure both ends after the
+        # same 4-row step.
+        backend.forward(layer, *inputs(4, gen), shared)
         torch.cuda.synchronize()
 
-    # (the correctness loop's last tensors -- 8192 rows of input, output and
-    # references -- out of the baseline, as the sweep's own are out of the end)
     del x, logits, out, ref, truth, gathered
     settle()
     mem0 = torch.cuda.memory_allocated()
     for rows in sweep:
-        x = torch.randn(
-            (rows, HIDDEN), dtype=torch.bfloat16, device=device, generator=gen
-        )
-        dist.broadcast(x, src=0)
-        backend.forward(layer, x, logits_for(rows, gen), shared)
-    del x
+        backend.forward(layer, *inputs(rows, gen), shared)
     settle()
     grown = torch.cuda.memory_allocated() - mem0
     if rank == 0:
@@ -410,20 +369,12 @@ def _worker():
     if grown >= 8 * 2**20:
         failures.append("memory")
 
-    # Graph replay on new inputs == eager (the launch args are baked at
-    # capture). Every graph routes into the same scratch, as an eager step of
-    # any row count does: capture them all, then replay them interleaved,
-    # with eager steps of other row counts in between.
+    # Graph replay on new inputs == eager. Every graph and eager step routes
+    # into one scratch: replay them interleaved with eager steps.
     graphs = {}
     for rows in GRAPH_ROWS:
         gen = torch.Generator(device=device).manual_seed(5 + rows)
-        cases = []
-        for _ in range(3):
-            x = torch.randn(
-                (rows, HIDDEN), dtype=torch.bfloat16, device=device, generator=gen
-            )
-            dist.broadcast(x, src=0)
-            cases.append((x, logits_for(rows, gen)))
+        cases = [inputs(rows, gen) for _ in range(3)]
         static = [t.clone() for t in cases[0]]
         eager = []
         for case in cases:
@@ -442,10 +393,8 @@ def _worker():
         with torch.cuda.graph(graph):
             captured = backend.forward(layer, *static, shared)
         graphs[rows] = (graph, static, captured, cases, eager)
-    # Neither path is bitwise reproducible from 16 rows (an eager rerun
-    # differs from the first eager run by a bf16 ulp in places), so replay is
-    # held to eager within rounding: the error of an eager rerun, measured
-    # here, sets the scale; a replay on the wrong routing rows would be O(1).
+    # Not bitwise reproducible from 16 rows, eager reruns included: the
+    # rerun error is logged for scale; wrong routing rows would be O(1).
     rerun_err = 0.0
     for rows in GRAPH_ROWS:
         graph, static, captured, cases, eager = graphs[rows]
@@ -464,23 +413,17 @@ def _worker():
             err = rel_l2(captured, eager[k])
             replay_err[rows] = max(replay_err.get(rows, 0.0), err)
             # An eager step of another row count writes the same scratch.
-            other = 3 * rows + 1
-            x = torch.randn(
-                (other, HIDDEN), dtype=torch.bfloat16, device=device, generator=gen
-            )
-            dist.broadcast(x, src=0)
-            backend.forward(layer, x, logits_for(other, gen), shared)
+            backend.forward(layer, *inputs(3 * rows + 1, gen), shared)
     torch.cuda.synchronize()
     bound = GRAPH_REPLAY_BOUND
-    flags = torch.tensor([backend.runtime.poll_errors()], device=device)
-    dist.all_reduce(flags, op=dist.ReduceOp.MAX)
-    graphs_ok = not int(flags[0]) and max(replay_err.values()) <= bound
+    bits = watchdog()
+    graphs_ok = not bits and max(replay_err.values()) <= bound
     if rank == 0:
         worst = ", ".join(f"{r}: {e:.2e}" for r, e in sorted(replay_err.items()))
         print(
             f"graphs interleaved with eager steps: replay-vs-eager {worst} "
             f"(eager rerun {rerun_err:.2e}, bound {bound:.0e}) "
-            f"watchdog={int(flags[0])} {'ok' if graphs_ok else 'FAIL'}",
+            f"watchdog={bits} {'ok' if graphs_ok else 'FAIL'}",
             flush=True,
         )
     if not graphs_ok:
