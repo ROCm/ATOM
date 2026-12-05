@@ -178,11 +178,6 @@ def _linear_consumes_per_token_fp8(linear: nn.Module) -> bool:
     )
 
 
-def _enable_tbo() -> bool:
-    """Whether this engine runs two-batch overlap (fixed at construction)."""
-    return bool(getattr(get_current_atom_config(), "enable_tbo", False))
-
-
 def _fused_ar_rms_quant(linear: nn.Module, mxfp8: bool):
     """``fused_allreduce_gemma_rms_norm_quant``'s ``(quant_type, quant_dtype)``
     for ``linear``, or None for a bf16 input: per-token FP8 for a per-token FP8
@@ -820,6 +815,11 @@ class MiniMaxM3SparseAttention(nn.Module):
             if ok:
                 self.attn.impl.writes_oproj_input = True
         return ok
+
+
+def _enable_tbo() -> bool:
+    """Whether this engine runs two-batch overlap (fixed at construction)."""
+    return bool(getattr(get_current_atom_config(), "enable_tbo", False))
 
 
 def _uses_tr_hybrid_graph() -> bool:
