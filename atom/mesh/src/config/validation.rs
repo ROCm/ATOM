@@ -1,5 +1,5 @@
 use super::*;
-use crate::core::ConnectionMode;
+use crate::core::{ConnectionMode, WorkerType};
 
 /// Configuration validator
 pub(crate) struct ConfigValidator;
@@ -391,6 +391,33 @@ impl ConfigValidator {
     }
 
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
+        if !config.dp_aware_pools.is_empty() {
+            if !config.dp_aware {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "--dp-aware-pools names the pools --dp-aware addresses by rank: \
+                             set --dp-aware"
+                        .to_string(),
+                });
+            }
+            if let Some(error) =
+                (config.dp_aware_pools.iter()).find_map(|pool| pool.parse::<WorkerType>().err())
+            {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: format!("--dp-aware-pools: {error}"),
+                });
+            }
+            let pd_ranks = config.addresses_dp_ranks(&WorkerType::Decode)
+                && config.addresses_dp_ranks(&WorkerType::Prefill {
+                    bootstrap_port: None,
+                });
+            if config.prefill_on_decode_rank() && !pd_ranks {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "--atom-pd-rank-mapping-policy idx2idx maps a prefill rank to a \
+                             decode rank: --dp-aware-pools must name prefill and decode"
+                        .to_string(),
+                });
+            }
+        }
         {
             if let PolicyConfig::PowerOfTwo { .. } = &config.policy {
                 let worker_count = config.mode.worker_count();
@@ -760,6 +787,37 @@ mod tests {
 
         let result = ConfigValidator::validate(&config);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_validate_dp_aware_pools() {
+        let validate = |dp_aware, pools: &[&str], mapping| {
+            let config = RouterConfig {
+                dp_aware,
+                dp_aware_pools: pools.iter().map(|pool| pool.to_string()).collect(),
+                backend: BackendType::Atom,
+                atom_pd_rank_mapping_policy: mapping,
+                ..Default::default()
+            };
+            ConfigValidator::validate_compatibility(&config).map_err(|error| error.to_string())
+        };
+        let (none, idx2idx) = (
+            AtomPdRankMappingPolicy::None,
+            AtomPdRankMappingPolicy::Idx2Idx,
+        );
+        assert!(validate(false, &[], idx2idx).is_ok());
+        assert!(validate(true, &[], idx2idx).is_ok());
+        assert!(validate(true, &["prefill"], none).is_ok());
+        assert!(validate(true, &["decode", "prefill"], idx2idx).is_ok());
+        // A config that does not come through the CLI is held to the same.
+        let error = validate(false, &["prefill"], none).unwrap_err();
+        assert!(error.contains("set --dp-aware"), "{error}");
+        let error = validate(true, &["ranks"], none).unwrap_err();
+        assert!(error.contains("unknown worker type 'ranks'"), "{error}");
+        for pools in [&["prefill"][..], &["decode", "encode"]] {
+            let error = validate(true, pools, idx2idx).unwrap_err();
+            assert!(error.contains("must name prefill and decode"), "{error}");
+        }
     }
 
     #[test]

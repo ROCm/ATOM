@@ -376,6 +376,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn dp_aware_pools(mut self, pools: Vec<String>) -> Self {
+        self.config.dp_aware_pools = pools;
+        self
+    }
+
     pub fn kv_events(mut self, enable: bool) -> Self {
         self.config.kv_events = enable;
         self
