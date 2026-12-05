@@ -1774,11 +1774,13 @@ class BlockManager:
         decision: JointBoundaryDecision,
     ) -> int:
         """The `_state_resume_hash` `allocate` would restore from, when HBM
-        does not hold it; -1 for no state, an HBM-held one, or a replay."""
+        does not hold it; -1 for no state, an HBM-held one, a rebuilt one, or a
+        replay. Asked before `decision` is committed, so its own
+        `state_rebuilt` is the one that counts, not the seq's."""
         if not seq.has_per_req_cache:
             return -1
         joint = decision.skip_reason is None
-        if joint and decision.state_from_hbm:
+        if joint and (decision.state_from_hbm or decision.state_rebuilt):
             return -1
         hit_hash = (
             block_hashes[num_cached_blocks - 1]

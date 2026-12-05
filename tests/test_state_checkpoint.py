@@ -3796,6 +3796,30 @@ class TestPromptEndAnchorTemplateMargin:
         assert nxt.offload_joint.boundary_tokens == self.CHUNK, "the boundary stands"
         assert bm.state_gate_lost_boundary == lost
 
+    def test_the_dp_snapshot_counts_rebuilt_boundaries(self):
+        """`/debug/cache_stats` sums each rank's funnel: a rebuilt boundary is
+        in `joint_boundaries` and `state_rebuilt`, and in neither other leg."""
+        from aiter_stub import stubbed_aiter
+
+        with stubbed_aiter():
+            from atom.model_engine.llm_engine import LLMEngine
+
+        bm = self._rebuild_bm(self.RING)
+        t1 = self._prompt([], 7 * self.BLOCK + 5)
+        self._evicted_turn(bm, t1)
+        bm.can_allocate(self._next_turn(t1, 80))
+        rank = {"enabled": True, **bm.checkpoint_funnel()}
+        engine = LLMEngine.__new__(LLMEngine)
+        engine.io_processor = SimpleNamespace(token_prefix_chains=None)
+        engine.core_mgr = SimpleNamespace(
+            broadcast_utility_command_sync=lambda *a, **k: [{"result": rank}] * 2
+        )
+        stats = engine.get_cache_statistics()
+        assert stats["state_rebuilt"] == 2
+        assert stats["joint_boundaries"] == (
+            stats["state_hbm"] + stats["state_tier"] + stats["state_rebuilt"]
+        )
+
     def test_without_rebuild_the_store_kv_is_not_used(self):
         """What the rebuild recovers: with the state as history, no image
         means no boundary above the HBM hit."""
@@ -5155,13 +5179,14 @@ class TestAdmissionHold:
     """`record_allocation(defer_unverified=True)` holds an admission that
     would load an unconfirmed image, and commits nothing while it does."""
 
-    def _joint(self, bm, monkeypatch, *, h=77, from_hbm=False):
+    def _joint(self, bm, monkeypatch, *, h=77, from_hbm=False, rebuilt=False):
         decision = JointBoundaryDecision(
             boundary_tokens=16,
             boundary_hash=h,
             kv_tokens=16,
             claim_tokens=16,
             state_from_hbm=from_hbm,
+            state_rebuilt=rebuilt,
         )
         commits = []
         monkeypatch.setattr(bm, "_joint_kv_boundary", lambda *a: decision)
@@ -5223,6 +5248,18 @@ class TestAdmissionHold:
         assert bm.record_allocation(
             _seq(), AdmissionProbe(2, [1, 2]), defer_unverified=True
         )
+
+    def test_a_rebuilt_state_is_never_held(self, offload_clock, monkeypatch):
+        """Its prefill writes the state, so no image is restored, and the seq's
+        `state_rebuilt` is not set until the decision is committed."""
+        bm = _paged_bm()
+        commits = self._joint(bm, monkeypatch, rebuilt=True)
+        bm.state_offload.note_stored(77)
+        offload_clock[0] += STALE
+        assert bm.record_allocation(
+            _seq(), AdmissionProbe(2, [1, 2]), defer_unverified=True
+        )
+        assert len(commits) == 1 and bm.state_offload.loads_deferred_for_verify == 0
 
     def test_the_fit_probe_path_never_holds(self, offload_clock, monkeypatch):
         bm = _paged_bm()
