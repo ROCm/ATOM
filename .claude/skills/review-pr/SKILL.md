@@ -50,20 +50,22 @@ changes (text, config or tests only); Standard otherwise. Deep reads every chang
 whole, not its hunks.
 
 **Round** is on the Scope line `fetch.sh` prints. `_scope.py` counts it from the REST
-reviews (`reviews.jsonl`): one more than the heads (`commit_id`) this skill reviewed
-before, each review carrying its hidden block -- the bot's, and one a maintainer (OWNER,
-MEMBER or COLLABORATOR, not the PR's author) posted from this skill by hand. No other
-review is a round. The last round's open findings are in `prior.jsonl`, read from the
-newest such review's block.
+reviews (`reviews.jsonl`) of the bot's login alone: one more than the heads (`commit_id`)
+it reviewed before, each review carrying its hidden block. No other review is a round,
+a card a maintainer posts by hand included. The last round's open findings are in
+`prior.jsonl`, read from the bot's newest review's block.
 - Round 1, a round whose last reviewed head is gone, or one whose newest review lost its
   block (the Scope line says so; review it at Deep): review the whole diff, and name
   each bug's class (K8) so the author fixes every instance in one round.
 - Later rounds: review `range_diff.txt` (`git range-diff` from the last reviewed head,
-  rebase-safe) and re-check each finding in `prior.jsonl` at head. One still open is
-  written with `"prior": "<its id>"`, which `_panel.py` checks against `prior.jsonl`;
-  restated without it, the verifiers mark it `duplicate_of` that id and it is not
-  posted. From round 4 with an Important finding still open, the card asks the author
-  to reconsider the approach.
+  rebase-safe) and re-check each finding in `prior.jsonl` at head. `steps.json`'s
+  `"priors"` gives every one of its ids a disposition -- `{"disposition": "fixed" |
+  "still_open" | "withdrawn", "why"}`, `why` the evidence it is fixed or the reason it is
+  withdrawn -- or `union` refuses it. One still open is carried: the card lists it apart
+  and the next round gets it again; never refile it as a new finding (the verifiers mark
+  a restatement `duplicate_of` its id, and it is carried, not posted twice). From round 4
+  with an Important finding still open, the card asks the author to reconsider the
+  approach.
 - Every round: a finding is in a file of the PR (round 1) or of the delta (later), or
   is refused -- unless it is Important old code marked `"missed": true` (round 2 on),
   or a K2, K3 or K8 site whose `"via"` names the file of the PR or delta that makes it
@@ -76,8 +78,8 @@ newest such review's block.
 **Write the five answers into `$WORK/steps.json`'s `"answers"`, keys `"Q1"` … `"Q5"`,
 one line each.** `_panel.py union` will not take your findings without them — an
 inline `_Answer:_` blank left nothing behind, so a review that skipped this step read
-as identical to one that did it. (`steps.json` is one JSON object; Steps 4, 5, 6 and
-7.5 add their keys to it.)
+as identical to one that did it. (`steps.json` is one JSON object; Steps 1a, 4, 5, 6
+and 7.5 add their keys to it.)
 
 **Q1 — What specifically changed computationally?**
 Not "improves MLA" — which kernel path, what data flow, what formula?
@@ -366,13 +368,13 @@ reader nothing is posted. Run as many readers as the run's verifiers (one by def
 
 **You write `$WORK/card.json`, `steps.json` and `findings.jsonl`; scripts write the
 card.** `card.json` is `{"what": "<one sentence for a reviewer who has not read the
-diff>", "validation": {"tier": "deterministic"|"advisory", "text": "<the line after the
-colon>"}}`. `findings.jsonl` is one JSON object a finding (`_panel.py` lists the
-fields): `file` (a path, or `PR title` / `PR body`), `side` (`head`, or `base` for a K3
-caller only the base tip has: linked there, never inline), `line` (a line of that file
+diff>", "validation": "<the line after the colon>"}`. `findings.jsonl` is one JSON
+object a finding (`_panel.py` lists the fields): `file` (a path, or `PR title` / `PR
+body`), `side` (`head`, or `base` for a K3 caller only the base tip has: linked there,
+never inline; no other class is on the base), `line` (a line of that file
 in that tree, or null; null for PR text), `sev` (`red`,
 `warn`, `nit`, `pre-existing`), `class` (a `rules.txt` id), `problem` (what is wrong and
-its impact), `action`, `refutation` (Step 7.6), and Step 1a's `prior` / `missed` / `via`.
+its impact), `action`, `refutation` (Step 7.6), and Step 1a's `missed` / `via`.
 Every text field is one line of at most 2000 characters. A refusal means a step did not
 happen: go back to it rather than reporting.
 
@@ -380,15 +382,16 @@ happen: go back to it rather than reporting.
 S=.claude/skills/review-pr
 python3 $S/_panel.py union "$WORK" "" "$WORK"   # ids, and steps.json checked
 # Step 7.7: a seat per reader, the readers vote and exit, then:
-python3 $S/_gates.py "$WORK" reader-1   # every seat you made; green: card.md is the review
+python3 $S/_panel.py gate "$WORK" reader-1   # every seat you made; green: card.md is it
 gh api repos/ROCm/ATOM/pulls/<N>/reviews -f event=COMMENT -F body=@"$WORK/card.md" \
   -f commit_id="$(jq -r .headRefOid "$WORK/pr_meta.json")"   # the head it read
 ```
 
 `union` checks each value's type and place (the file and line exist in the tree `side`
 names, the file is in scope, the class is derived and ruled FIRE) and that `steps.json`
-answers every question and check, assesses each backbone file at its tier, and rules on
-exactly the derived rules. The gate reads every file it decides from once, decides each
+disposes of every prior open finding, answers every question and check, assesses each
+backbone file at its tier, and rules on exactly the derived rules. The gate reads every
+file it decides from once, decides each
 finding from the ballots of the seats named, and writes `verdict.json` and `card.md` with
 the Scope line `fetch.sh` recorded; green only when the seats voted and the scope is
 whole (GitHub's file list, git's diff and your `pr.diff` agree at the head).
@@ -410,44 +413,35 @@ only what the script and those directories hold.
 - `red`/`warn` (🔴/⚠️) are Important, `nit` (📝) a Nit (at most three are posted),
   `pre-existing` a defect already on main, which never decides the verdict. Formatting
   or naming taste is not a finding.
-- `validation` is mandatory: its `tier` (`deterministic` or `advisory`) and `text` render
-  as `Validation (<tier>): <text>`. Never omit it: silence on it reads as clearance.
+- `validation` is mandatory, one line; it renders as `Validation: <validation>`. Never
+  omit it: silence on it reads as clearance.
 
 The card as `_panel.py` renders it (`verdict.json` holds the same, as data):
 ```
-Review: [✅ LGTM — 0 Important, 0 Nit, nothing to fix | ⚠️ NEEDS WORK — <n> Important, <m> Nit | 🔴 BLOCK — <n> Important, <m> Nit | ⏸ NOT VERIFIED — <k> finding(s) held back, none posted]
+Review: [✅ LGTM — 0 Important, 0 Nit, nothing to fix | ⚠️ NEEDS WORK — <n> Important, <m> Nit | 🔴 BLOCK — <n> Important, <m> Nit | ⏸ NOT VERIFIED — <k> finding(s) held back, none posted][; <j> still open from an earlier round]
 
 **[what]**
 
 Coverage: [rules.json's coverage verdict]
 Scope: [the scope gate's, with the round and the range it read]
-Validation (deterministic): [<verdict> — target, exact runtime, skipped-stage evidence | N/A — no runtime surface changed | NOT RUN — <reason>]
-  ...or, with no $WORK/validation_report.json and a run you READ (CI at this head, the PR's own numbers):
-Validation (advisory): [<the run> — <where: CI job and run id at this head, or the PR's posted numbers> | N/A — ... | NOT RUN — ...]
+Validation: [<the run you read> — <where: CI job and run id at this head, or the PR's posted numbers> | N/A — no runtime surface changed | NOT RUN — <reason>]
 Panel: [finders, verifier seats, and how many findings were posted, killed, held back]
 
 🔴 `file:line` [problem] [action] [r<round>.<finder>.<n>]
+
+**Still open from an earlier round:**
+⚠️ `file:line` [problem, as that round posted it] [r<round>.<finder>.<n>]
 ```
 
-**`(deterministic)` is a claim about where the evidence came from, not how careful you
-were — write it only when `$WORK/validation_report.json` exists.** Only `fetch.sh` writes
-that file, after its own identity gate confirms `repo.head`/`repo.base`/`patch_sha256`
-match this exact PR; `union` refuses the `deterministic` tier without it.
-**`validate-atom-pr` exists, but `REVIEW_AUTO_VALIDATE` is 0 by default, so that file is usually absent.**
-You run nothing: no build, no test, no benchmark. A run you READ — a CI job at this head,
-or the numbers the PR posts — is `Validation (advisory): <the run> — <where>`, never
-`(deterministic)`.
-
-**Pick exactly one state per tier, never blend them:**
-- exact-head report in `$WORK/validation_report.json` → `(deterministic)`: verdict plus
-  target/runner/arch and skipped stages. No such report but a run you read →
-  `(advisory)`: which run and where — not a finding, not clearance either.
-- triage decided no runtime surface changed → `N/A — no runtime surface changed` (either
-  tier); never `NOT RUN` here, there is no gap to report.
-- required but no target/report exists (the common case in P0), or one existed but the
-  run itself couldn't happen (no idle GPU, validator missing, disabled) → `NOT RUN —
-  <reason>`, e.g. `NOT RUN — ships no test target` or `NOT RUN — no validator yet`; an
-  environment gap, not a PR defect.
+**You run nothing: no build, no test, no benchmark.** The evidence is a run someone else
+made that you READ — a CI job at this head (K5), or the numbers the PR posts. Pick
+exactly one state, never blend them:
+- a run you read → `<the run> — <where>`: not a finding, not clearance either.
+- triage decided no runtime surface changed → `N/A — no runtime surface changed`; never
+  `NOT RUN` here, there is no gap to report.
+- required but no run at this head exists → `NOT RUN — <reason>`, e.g. `NOT RUN — ships
+  no test target`: a gap in the evidence, which an action may ask the author to fill
+  with ONE run.
 - `N/A` and `NOT RUN` are different facts, never merge them into one word: `N/A` = nothing
   to validate, `NOT RUN` = something should have been validated and wasn't.
 
@@ -485,8 +479,8 @@ Examples of bad findings (too vague, missing action verb):
 Fix the source, not the instance: `REVIEW.md` when a failure shape is new, `rules.md`
 when a place to look is missing, a gate when a step can be skipped. The miss itself
 becomes ONE of two things, never both: an eval case in `evals/cases.yaml`, held out --
-no shipped prose names its PR, commits or answer (`check_prompts.py` refuses its numbers
-and commits), and a skill change is kept only if it finds more of those cases without
+nothing the skill ships names its PR, a commit or a `file:line` of it (`check_prompts.py`
+refuses each), and a skill change is kept only if it finds more of those cases without
 new findings on the clean ones (`evals/README.md`) -- or a `rules.md` example by PR,
 which retires it from the evals. Commit: `review-pr: add R[NAME] — [one line]`.
 

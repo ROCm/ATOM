@@ -26,22 +26,12 @@ spare GPU-review capacity *in principle* — except that in practice its GPUs ar
 taken (see below). The label `atom-bot` is deliberately machine-neutral so it survives
 the move from one to the other without a rename.
 
-### The GPU constraint this creates (live, not hypothetical, on box308)
+### No GPU is the review's
 
-On srdc-24 the model is reached over the network, so all eight GPUs stay free and
-`validate-atom-pr` (arriving in P2) has somewhere to run. On box308 the model is served
-*locally* by a GLM-5.3 that already holds all eight GPUs — so when `validate-atom-pr`
-arrives in P2, there is **no GPU on this box for it to use**. This is not a future
-problem to flag later; it is true today, as soon as review moves to box308.
-
-This is exactly the situation the design spec's **section 5.3** anticipates, and it
-lists the candidate resolutions: shrink the GLM's TP to free some GPUs, accept
-`NOT RUN — no idle GPU` on box308 (the gate supports this status), or run validation on
-a different box (srdc-24) while review runs on box308. **This document does not pick
-one** — that is P2's decision to make, once validate exists to make it about. What keeps
-all three options open is that `validate_pr.sh` is independently invocable and must
-stay that way: nothing in this setup may assume review and validate run on the same
-box.
+The review runs nothing on the box: no build, no test, no benchmark. Its Validation line
+names a run it READ (CI at the head, the PR's own numbers), or the gap. So a box whose
+GPUs a local GLM holds (box308) reviews exactly as one whose GPUs are free (srdc-24).
+`validate-atom-pr` is a separate tool a person runs on purpose; nothing here starts it.
 
 ### Why `/mnt/md0` on srdc-24, and `/mnt/raid0/zufa/` on box308
 
@@ -136,8 +126,7 @@ a server built to batch. If the capacity question ever does bite, the symptom is
 timing out when the box is busy rather than when it is quiet, and the fix is a latency
 check in the health gate that widens the budget on a slow backend — not a lock.
 
-CPU and disk contention exists too, and gets worse once P2's validation step needs a GPU
-(see the constraint above).
+CPU and disk contention exists too; the review itself needs no GPU (see above).
 
 ---
 
@@ -338,17 +327,11 @@ Distinct from the `.env` above: these are repo-level, read by the free `gate` an
 
 Neither is required for a first run.
 
-## 2c. Kernel validation stays off, and says so
+## 2c. The review runs no PR code
 
-`atom-review-bot.yml` sets `REVIEW_AUTO_VALIDATE: '0'`, matching aiter's workflow line
-for line, including the reason: validating a PR means running its code on this box, and
-ROCm/ATOM is public. Do not flip it as part of bringing the runner up.
-
-The validator itself (`.claude/skills/validate-atom-pr/`) is installed and callable, and
-a review whose PR *wanted* validation says so on the card rather than staying quiet --
-see that skill's "How it gets invoked" section for the three cases it distinguishes and
-for the per-invocation override. Turning it on repo-wide is a separate decision about
-untrusted code, not a runner-setup step.
+Nothing in the review builds, tests or benchmarks the PR: validating a PR means running
+its code, and ROCm/ATOM is public. The card's Validation line says which run it read, or
+that none exists (`NOT RUN — <reason>`), and an action may ask the author for one.
 
 ## 2d. Agent sandbox (bubblewrap)
 
@@ -361,15 +344,21 @@ reports `env` ("the agent sandbox (bubblewrap) could not be set up"). The box ne
   exists, `kernel.apparmor_restrict_unprivileged_userns=0` on Ubuntu 24.04 and later,
   and, in a container (srdc-24), a seccomp profile that permits `clone`/`unshare` of a
   user namespace -- Docker's default does not;
+- `prlimit` (util-linux) on `PATH`: each sandbox runs under limits on the processes of
+  the runner's user (`ATOM_SANDBOX_NPROC`, default 4096), its address space
+  (`ATOM_SANDBOX_AS`, default 128 GiB: a JavaScript runtime reserves far more than it
+  uses) and the size of one file it writes (`ATOM_SANDBOX_FSIZE`, default 2 GiB); raise
+  one in the `.env` if the agent cannot start under it;
 - the agent program and its configuration readable inside it. The sandbox sees the
   system directories (`/usr /bin /sbin /lib* /etc`), the repository, the run's trees and
-  inputs, and `~/.config/claude-glm` (or `$XDG_CONFIG_HOME/claude-glm`); `$HOME` and
-  `/tmp` are empty and private. An agent installed or configured anywhere else needs
+  `~/.config/claude-glm` (or `$XDG_CONFIG_HOME/claude-glm`); `$HOME` and `/tmp` are
+  empty and private. An agent installed or configured anywhere else needs
   `ATOM_SANDBOX_RO` in the `.env`: the paths it must read, space-separated (setting it
   replaces the claude-glm default, so list that too if it is needed).
 
 `preflight.sh`'s `[agent sandbox]` builds the same sandbox and starts each configured
-agent in it (`--version`). Verified on a development box (bubblewrap 0.4.0, Linux 5.10);
+agent in it (`--version`); `run_one.sh` does the same before any agent runs, and a
+runner where one cannot start reports `env`. Verified on a development box (bubblewrap 0.4.0, Linux 5.10);
 **not yet on srdc-24 or box308** -- run preflight there before the first review.
 
 What an agent can reach, and cannot: it writes only its own directory (and its private
@@ -379,7 +368,9 @@ backend's variables, locale, proxy and `PATH` -- plus, in a live review, the run
 read-only job token (`ATOM_AGENT_GH_TOKEN`) for the CI runs and PR state K1 and K5
 read; a replay's agents get none. Its time limit is enforced inside it, and nothing it
 started outlives it: `run_one.sh` checks each phase's sandboxes are gone before it
-reads a byte they wrote. It still shares the host's network -- the model backend is on
+reads a byte they wrote, and a check that cannot tell counts as one still running.
+What an agent prints goes to a file under the run's `.sandbox/`, never to the job log,
+where a line could be a workflow command. It still shares the host's network -- the model backend is on
 it -- so it can reach GitHub anonymously and any service on the host's loopback, and
 it can read the model backend's own credentials, which it needs.
 
@@ -516,12 +507,10 @@ Three things to check by hand:
    phrase ("Author must fix X" / "Reviewer should ask Y"). A finding missing any of the
    three, or ending without a verb, is a gap in the worker's output, not something to
    wave through.
-3. **The validation line states its tier honestly.** `Validation (deterministic)` is
-   entitled only by a head-matched `validation_report.json` from `validate-atom-pr`,
-   which runs only when `REVIEW_AUTO_VALIDATE=1` (off by default, see section 2c).
-   Otherwise the line must read `N/A — no runtime surface changed`, or `NOT RUN —
-   <reason>`, which is an evidence gap rather than a defect in the PR. A pass/fail that
-   no validator produced means something upstream regressed.
+3. **The Validation line names a run someone made.** A CI job at this head or the
+   PR's own numbers, with where; otherwise `N/A — no runtime surface changed`, or
+   `NOT RUN — <reason>`, which is an evidence gap rather than a defect in the PR. The
+   review runs nothing, so a result it claims to have produced itself is a regression.
 
 ### A red gate
 

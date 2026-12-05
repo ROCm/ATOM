@@ -56,9 +56,9 @@ severity is wrong (`red`, `warn`, `nit`, `pre-existing` — `red` needs a concre
 that triggers it, `pre-existing` is a defect already on main), add `"sev"` with the one
 you would give; the severity most voters give is the one posted. The findings come from
 several finders and may say the same thing twice: when one is the same defect as another
-in `union.jsonl`, or as an open finding in `prior.jsonl` that it does not name in its own
-`prior`, add `"duplicate_of": "<that id>"`. Decide that by reading both, not by their
-wording.
+in `union.jsonl`, or as an open finding in `prior.jsonl`, add `"duplicate_of": "<that
+id>"`: a survivor that restates an open finding keeps that finding open, and is not
+posted twice. Decide that by reading both, not by their wording.
 
 ---
 

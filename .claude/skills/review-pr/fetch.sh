@@ -4,7 +4,7 @@
 # 299 lines that are actually instructions -- and where it made the entry file grow 487 ->
 # 632 -> 1372 lines while the instruction content barely moved.
 #
-# usage: fetch.sh <PR|owner/repo#N> [owner/repo] [validation-report]
+# usage: fetch.sh <PR|owner/repo#N> [owner/repo]
 # Everything it prints is meant to be read. It ends by printing the scratch dir; every later
 # step of the skill names artifacts inside it.
 
@@ -24,12 +24,10 @@ PR=$1  # PR number from skill argument
 # Second argument, or a PR given as owner/repo#N, selects the repository. FlyDSL kernels
 # are reviewed from their own repo, so this must not be hard-coded to aiter.
 REPO="${2:-ROCm/ATOM}"
-VALIDATION_REPORT="${3:-}"
 case "$1" in
   */*#*)
     REPO="${1%#*}"
     PR="${1##*#}"
-    VALIDATION_REPORT="${2:-}"
     ;;
 esac
 
@@ -45,38 +43,47 @@ gh pr view "$PR" --repo "$REPO" \
   > "$WORK/pr_meta.json"
 
 # The reviews and inline comments as the REST API gives them. _scope.py counts the rounds
-# from each review's author, author_association, commit_id and body: the bot's reviews,
-# and a maintainer's (OWNER, MEMBER or COLLABORATOR, not the PR's author) that carries the
-# review-pr block; the newest one's block holds the open findings. The inline comments
-# are printed further down.
+# from the bot's own reviews alone (author, commit_id and body); the newest one's block
+# holds the open findings. The inline comments are printed further down.
 gh api --paginate "repos/$REPO/pulls/$PR/reviews" \
-  --jq '.[] | {node_id, user: .user.login, author_association, commit_id, submitted_at, state, body}' \
+  --jq '.[] | {node_id, user: .user.login, commit_id, submitted_at, state, body}' \
   > "$WORK/reviews.jsonl"
 gh api --paginate "repos/$REPO/pulls/$PR/comments" --jq '.[]' \
   | python3 -c 'import json,sys; print(json.dumps([json.loads(l) for l in sys.stdin if l.strip()]))' \
   > "$WORK/review_comments.json"
 
+# The base branch, by name, for the API path of its tip (a replay's, below, and today's).
+BASE_REF=$(python3 -c \
+  'import json,sys; print(json.load(open(sys.argv[1]))["baseRefName"])' \
+  "$WORK/pr_meta.json")
+BASE_REF_PATH=$(python3 -c \
+  'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' \
+  "$BASE_REF")
+
 # An explicit head (ATOM_REVIEW_HEAD=<full sha>): review the PR as it was at that commit,
 # e.g. an eval case's historical head, with nothing dated after it (_asof.py: reviews,
-# comments, title, body, state, and the base tip at that time unless ATOM_REVIEW_BASE pins
-# one). pr_meta.json names that head as headRefOid and carries `asOf`; GitHub's current
-# head is not kept. pr.diff is git's diff from the merge base. GitHub's file list is for
-# the current head, so it is not fetched, and the Scope line compares git with pr.diff
-# alone, and says so. The API's raw records -- renames, body edits, comment edit times,
-# the linked issue -- are dated after the head too: they go to a directory outside WORK
-# that _asof.py reads and this script removes, so no agent is handed them.
+# comments, title, body, state, and the base tip of that time -- the last first-parent
+# commit of the base branch's tip dated at or before the head's commit time, which must
+# not contain the PR's own merge commit). pr_meta.json names that head as headRefOid and
+# carries `asOf`; GitHub's current head is not kept. pr.diff is git's diff from the merge
+# base. GitHub's file list is for the current head, so it is not fetched, and the Scope
+# line compares git with pr.diff alone, and says so. The API's raw records -- renames,
+# body edits, comment edit times, the linked issue -- are dated after the head too: they
+# go to a directory outside WORK that _asof.py reads and this script removes, so no agent
+# is handed them.
 if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
   RAW=$(mktemp -d "${TMPDIR:-/tmp}/review-pr-raw-XXXXXX")
-  for v in "$ATOM_REVIEW_HEAD" ${ATOM_REVIEW_BASE:+"$ATOM_REVIEW_BASE"}; do
-    printf '%s\n' "$v" | grep -qE '^[0-9a-f]{40}$' || {
-      echo "ATOM_REVIEW_HEAD / ATOM_REVIEW_BASE must be a full 40-hex commit sha, not '$v'" >&2
-      exit 1; }
-  done
-  PR_BASE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["baseRefOid"])' \
+  printf '%s\n' "$ATOM_REVIEW_HEAD" | grep -qE '^[0-9a-f]{40}$' || {
+    echo "ATOM_REVIEW_HEAD must be a full 40-hex commit sha, not '$ATOM_REVIEW_HEAD'" >&2
+    exit 1; }
+  BASE_TIP=$(gh api "repos/$REPO/branches/$BASE_REF_PATH" --jq .commit.sha) \
+    || { echo "cannot read the tip of PR #$PR's base branch '$BASE_REF'" >&2; exit 1; }
+  MERGED=$(python3 -c \
+    'import json,sys; print((json.load(open(sys.argv[1])).get("mergeCommit") or {}).get("oid") or "")' \
     "$WORK/pr_meta.json")
-  for c in "$ATOM_REVIEW_HEAD" "$PR_BASE" ${ATOM_REVIEW_BASE:+"$ATOM_REVIEW_BASE"}; do
+  for c in "$ATOM_REVIEW_HEAD" "$BASE_TIP" ${MERGED:+"$MERGED"}; do
     git -C "$PROJECT_ROOT" cat-file -e "${c}^{commit}" 2>/dev/null \
-      || git -C "$PROJECT_ROOT" fetch -q "$REPO_URL" "$c" \
+      || git -C "$PROJECT_ROOT" fetch -q --no-write-fetch-head "$REPO_URL" "$c" \
       || { echo "cannot fetch $c from $REPO_URL" >&2; exit 1; }
   done
   gh api --paginate "repos/$REPO/issues/$PR/timeline" \
@@ -107,8 +114,8 @@ if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
       > "$RAW/issue_renames.jsonl" \
       || { echo "cannot read issue #$ISSUE's timeline, so not its title at that head" >&2; exit 1; }
   fi
-  python3 "$SKILLS_ROOT/review-pr/_asof.py" "$WORK" "$RAW" "$ATOM_REVIEW_HEAD" "$PROJECT_ROOT" \
-    ${ATOM_REVIEW_BASE:+"$ATOM_REVIEW_BASE"} || { rm -rf "$RAW"; exit 1; }
+  python3 "$SKILLS_ROOT/review-pr/_asof.py" rewrite "$WORK" "$RAW" "$ATOM_REVIEW_HEAD" \
+    "$PROJECT_ROOT" "$BASE_TIP" || { rm -rf "$RAW"; exit 1; }
   rm -rf "$RAW"
   AS_OF_BASE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["baseRefOid"])' \
     "$WORK/pr_meta.json")
@@ -121,7 +128,8 @@ if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
   # the heads the kept reviews read): a fresh `git init`, fetched from two temporary refs,
   # with no remote, no tags and no FETCH_HEAD. The checkout this runs from has today's
   # main and every later branch; none of it is in there. The reviewer under test -- this
-  # skill without its eval cases, and REVIEW.md -- is copied in.
+  # skill as it ships, without its eval cases, tests and reports (_asof.shipped), and
+  # REVIEW.md -- is copied in.
   # >>> replay-repo (_replay_test.sh extracts and runs this block)
   REAL_ROOT="$PROJECT_ROOT"
   R="$WORK/repo"
@@ -139,10 +147,9 @@ if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
   git -C "$REAL_ROOT" update-ref -d "$TMP_REF/head"
   git -C "$REAL_ROOT" update-ref -d "$TMP_REF/base"
   git -C "$R" checkout -q --detach replay-base
-  mkdir -p "$R/.claude/skills"
   rm -rf "$R/.claude/skills/review-pr"
-  tar -C "$SKILLS_ROOT" --exclude=review-pr/evals --exclude=review-pr/reports \
-    --exclude=__pycache__ -cf - review-pr | tar -C "$R/.claude/skills" -xf -
+  python3 "$SKILLS_ROOT/review-pr/_asof.py" ship "$SKILLS_ROOT/review-pr" \
+    "$R/.claude/skills/review-pr"
   cp "$REAL_ROOT/REVIEW.md" "$R/REVIEW.md"
   PROJECT_ROOT="$R"
   # <<< replay-repo
@@ -171,12 +178,6 @@ fi
 
 # Current base branch tip. PR metadata's base OID can remain the historical merge base after
 # main advances, so it is not sufficient for stale merge-simulation detection.
-BASE_REF=$(python3 -c \
-  'import json,sys; print(json.load(open(sys.argv[1]))["baseRefName"])' \
-  "$WORK/pr_meta.json")
-BASE_REF_PATH=$(python3 -c \
-  'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' \
-  "$BASE_REF")
 # A merged PR's base is often a deleted branch and the tip lookup 404s. Unguarded, `set -e`
 # killed the run on aiter#4045 with one line naming neither PR nor ref, after the diff had
 # fetched fine. Falls back to the recorded base OID: historical, so staleness cannot be
@@ -226,16 +227,11 @@ for c in d.get('comments',[]):
 # caught 0 of 3 known overflow defects and no run invoked the scanner at all. Put the candidate
 # list in context before the rule pass instead of relying on the reviewer to remember it.
 #
-# The scanner lives under review-pr/, not validate-atom-pr/ (which this PR adds, but whose
-# production_scale.md is still the gap REVIEW_AUTO_VALIDATE guards further down). It feeds
-# Step 1 review evidence
-# directly; it is not a validation-pipeline executor, so it does not wait on that directory.
-# SCALE/SCHEMA are genuinely P2 (validate-atom-pr/'s own artifacts) and stay gated: their
-# absence reads as an environment gap on the card, never a finding against the PR and never
-# a reason the whole review fails before rules.txt is even derived.
+# The scanner lives under review-pr/: it feeds Step 1 review evidence directly. SCALE is
+# validate-atom-pr/'s own artifact; its absence is a note, never a finding against the PR
+# and never a reason the whole review fails before rules.txt is even derived.
 SCAN="$SKILLS_ROOT/review-pr/scan_index_width.py"
 SCALE="$SKILLS_ROOT/validate-atom-pr/production_scale.md"
-SCHEMA="$SKILLS_ROOT/validate-atom-pr/report_schema.json"
 # The scan is an AST pass, so it needs each changed file's post image. The diff names the
 # post-image blob of every hunk, and fetching the PR head puts those blobs in the local object
 # store, where `git cat-file` reaches them without a second worktree. Without this the scan
@@ -289,9 +285,7 @@ HAVE_RANGE_DIFF=""
 if [ -s "$WORK/range_diff.txt" ]; then HAVE_RANGE_DIFF=1; fi
 
 if [ ! -x "$SCAN" ]; then
-  # The scanner is genuinely missing (not just its P2 validate-atom-pr/ harness) -- this is
-  # the degradation path, kept for that case only, not used as a parking spot for "P2 isn't
-  # here yet".
+  # The scanner is genuinely missing -- the degradation path, kept for that case only.
   echo "NOT RUN -- index-width scan: scanner is missing or not executable: $SCAN" \
     | tee "$WORK/index_width_scan.txt" >&2
 else
@@ -300,16 +294,12 @@ else
     exit 1
   fi
   # The candidates above cannot be judged without deployment scale, and the scale facts are
-  # useless 400 lines away from them -- print both together when they exist. SCALE/SCHEMA
-  # are validate-atom-pr/'s own P2 artifacts, so their absence is a note, not a hard failure:
-  # the reviewer names the triggering scale from PR/commit context instead.
+  # useless 400 lines away from them -- print both together when they exist; without them
+  # the reviewer names the triggering scale from PR/commit context.
   if [ -r "$SCALE" ]; then
     cat "$SCALE"
   else
-    echo "note: production-scale evidence (validate-atom-pr/production_scale.md) does not exist yet (P2) -- name the triggering scale from PR/commit context instead" >&2
-  fi
-  if [ ! -r "$SCHEMA" ]; then
-    echo "note: validation report schema (validate-atom-pr/report_schema.json) does not exist yet (P2)" >&2
+    echo "note: no production-scale evidence (validate-atom-pr/production_scale.md) -- name the triggering scale from PR/commit context instead" >&2
   fi
 fi
 
@@ -450,11 +440,10 @@ else:
 # reviewer with a perf-shaped PR in front of it shipped a card with no numbers at all and a
 # finding that stopped at "reviewer should ask" (aiter#4538).
 #
-# The measurement itself belongs to the validator's `perf` stage, which times base and head
-# back to back on one locked GPU and gates on the result. What is computed HERE is only the
-# fallback: which command a human would run if that stage could not. Keep the detection below
-# in step with perf_detect() in validate-atom-pr/validate_pr.sh -- if the two disagree, this
-# step prints a recipe for a harness the validator declined to use, or vice versa.
+# The measurement is never this review's: it reads the numbers CI or the PR posts. What is
+# computed HERE is the one run the card asks for when none exists -- the command, base and
+# head back to back on one GPU. Keep the detection below in step with perf_detect() in
+# validate-atom-pr/validate_pr.sh, which runs that command when someone asks it to.
 #
 # `perf_claimed` only separates two reports ("the PR's own claim is unverified" vs "no claim
 # was made, but a kernel moved"). It does NOT gate the requirement: a refactor that claims
@@ -553,462 +542,23 @@ print(f"  target: {target} — {basis}" if target else f"  no auto target: {bloc
 print(f"perf triage: {verdict}" + (" (PR claims perf)" if perf_claimed else " (no perf claim)"))
 if perf_cmd:
     print(f"  harness: {perf_reason}")
-    print("  the validator's perf stage runs this on both sides automatically; the form below")
-    print("  is the manual fallback for when stages.perf comes back absent or skip. Run BOTH")
-    print("  sides on this box, same GPU, back to back -- head alone only reproduces the PR's")
-    print("  own comparison and cannot show a regression:")
-    print("    git worktree add --detach $WORK/perf_base $(cat $WORK/base_head.txt)")
-    print(f"    (cd $WORK/perf_base && {perf_cmd})                              # base")
-    print(f"    (cd $WORK/perf_base && git apply $WORK/pr.diff && {perf_cmd})   # head")
+    print("  this review runs nothing. With no posted numbers for both sides, ask the author")
+    print(f"  for ONE same-node A/B of `{perf_cmd}`, base and head back to back on one GPU --")
+    print("  head alone only reproduces the PR's own comparison and cannot show a regression.")
 else:
     print(f"  no perf run possible: {perf_reason}")
 PY
 
-# Validation is opt-in in the sense that matters: a report is never adopted because it happens
-# to be lying in the working directory. A stale report from another PR is worse than none, so
-# every report -- supplied by the caller or produced by the auto-run below -- goes through the
-# same identity gate, and reports that do not name this exact head are rejected.
-#
-# Auto-running the validator is not the same act as trusting a found file. The run below binds
-# its own report to this head, writes it inside this invocation's scratch dir, and then faces
-# the unmodified gate. Set REVIEW_AUTO_VALIDATE=0 to skip it.
-#
-# Each way the auto-run can give up records why, because "required but not run" is only useful
-# to a reader if it names the reason. Triage's own blocker covers the cases where no run was
-# ever attempted; this file covers the ones where it was.
-# Whether the PR's AUTHOR is on the trigger allowlist, decided here rather than by a
-# global switch alone. REVIEW_AUTO_VALIDATE was off for everything on the grounds that
-# validating a PR runs its code on a self-hosted box and this repo is public. That is
-# true of 4% of PRs: measured over 60 merged ones, 58 authors were already on
-# authorized.txt, and ATOM's own pre-checks.yaml runs every PR's code on `pull_request`
-# anyway -- so for those 58 the validator executes nothing CI did not already execute.
-# The 4% this does exclude are exactly the case the blanket switch was written for.
-AUTHOR_TRUSTED=0
-_pr_author=$(python3 -c \
-  'import json,sys; print((json.load(open(sys.argv[1])).get("author") or {}).get("login",""))' \
-  "$WORK/pr_meta.json" 2>/dev/null || true)
-_allow="$SKILLS_ROOT/review-pr/authorized.txt"
-if [ -n "$_pr_author" ] && [ -r "$_allow" ] \
-   && grep -qix -- "$_pr_author" "$_allow" 2>/dev/null; then
-  AUTHOR_TRUSTED=1
-fi
-
-if [ "${REVIEW_AUTO_VALIDATE:-0}" != 1 ]; then
-  echo "auto-validation is disabled (REVIEW_AUTO_VALIDATE=0)" \
-    >"$WORK/auto_validation_outcome.txt"
-elif [ "$AUTHOR_TRUSTED" != 1 ]; then
-  # Loud about WHICH half refused: "not validated, outside contribution" and "not
-  # validated, switch off" are different facts about a PR, and a line that cannot tell
-  # them apart teaches the reader to skip it.
-  printf 'auto-validation skipped: PR author %s is not on authorized.txt, so this is an outside contribution and its code is not run on this box\n' \
-    "${_pr_author:-<unknown>}" >"$WORK/auto_validation_outcome.txt"
-fi
-if [ -z "$VALIDATION_REPORT" ] \
-  && [ "${REVIEW_AUTO_VALIDATE:-0}" = 1 ] \
-    && [ "$AUTHOR_TRUSTED" = 1 ] \
-  && python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); sys.exit(0 if r["required"] and r["target"] else 1)' \
-    "$WORK/validation_requirement.json"; then
-  AUTO_TARGET=$(python3 -c \
-    'import json,sys; print(json.load(open(sys.argv[1]))["target"])' \
-    "$WORK/validation_requirement.json")
-  # The validator is invoked directly, with the base and head this step already holds. A
-  # PR-number front end that re-fetched the diff and re-resolved the base tip would reopen the
-  # window the gate below closes: main can advance between the two `gh api` calls, and the report
-  # would then name a base this same review rejects as stale. Calling it in place also keeps the
-  # dependency inside .claude/skills, alongside the scanner and the schema above.
-  VALIDATOR="$SKILLS_ROOT/validate-atom-pr/validate_pr.sh"
-  if [ ! -x "$VALIDATOR" ]; then
-    echo "required validator is missing or not executable: $VALIDATOR" >&2
-    exit 1
-  fi
-  # repo.base in the report is `git rev-parse HEAD` inside the worktree handed over, so that
-  # worktree has to sit on the base recorded above for the two to agree.
-  AUTO_BASE=$(cat "$WORK/base_head.txt")
-  AUTO_HEAD=$(python3 -c \
-    'import json,sys; print(json.load(open(sys.argv[1]))["headRefOid"])' \
-    "$WORK/pr_meta.json")
-  AUTO_WT="$WORK/base_repo"
-  # A PR reviewed from another repository resolves a base this checkout has never seen, so
-  # failing to materialise it leaves the review static-only rather than aborting it.
-  set +e
-  git -C "$PROJECT_ROOT" cat-file -e "${AUTO_BASE}^{commit}" 2>/dev/null \
-    || git -C "$PROJECT_ROOT" fetch -q --no-write-fetch-head "$REPO_URL" "$AUTO_BASE" 2>/dev/null
-  git -C "$PROJECT_ROOT" worktree add --detach "$AUTO_WT" "$AUTO_BASE" >/dev/null 2>&1
-  AUTO_WT_RC=$?
-  set -e
-  if [ "$AUTO_WT_RC" -ne 0 ]; then
-    echo "base $AUTO_BASE cannot be checked out in $PROJECT_ROOT, which is expected for a PR" \
-      "reviewed from another repository" >"$WORK/auto_validation_outcome.txt"
-    echo "auto-validation skipped: $(cat "$WORK/auto_validation_outcome.txt")" >&2
-  else
-    # Removal is on a trap because a run interrupted mid-validation would otherwise leave the
-    # worktree registered. The validator reverts its candidate patch on every exit path, so
-    # this disposes of the review's own scratch checkout and is not a dirty-tree repair.
-    remove_auto_worktree() {
-      git -C "$PROJECT_ROOT" worktree remove --force "$AUTO_WT" >/dev/null 2>&1 || true
-      git -C "$PROJECT_ROOT" worktree prune
-    }
-    trap remove_auto_worktree EXIT
-    # Route and shape knowledge cannot be derived from a diff, so without these the receipt
-    # and grid stages skip and the run tops out at INCONCLUSIVE by construction. That is a
-    # limit of what a diff tells you, not a defect in the PR -- Step 8 must say so.
-    # When a grid is supplied and no channel carries it, the report's
-    # test_selection.grid_channel_reason names each channel tried, what was found in the
-    # target, and which channels the target does offer -- so a wrong guess costs one run
-    # rather than a reading of the target's source.
-    AUTO_ARGS=()
-    [ -n "${REVIEW_EXPECTED_ROUTE:-}" ] && AUTO_ARGS+=(--expected-route "$REVIEW_EXPECTED_ROUTE")
-    [ -n "${REVIEW_SHAPE_VARS:-}" ] && AUTO_ARGS+=(--shape-vars "$REVIEW_SHAPE_VARS")
-    [ -n "${REVIEW_SHAPE_ENV:-}" ] && AUTO_ARGS+=(--shape-env "$REVIEW_SHAPE_ENV")
-    [ -n "${REVIEW_SHAPE_ARG:-}" ] && AUTO_ARGS+=(--shape-arg "$REVIEW_SHAPE_ARG")
-    # The pytest-parametrization channel reaches targets neither of the other two can: none of
-    # the seven files in op_tests/flydsl_tests/ reads a shape env var or parses a shape flag,
-    # and all of them declare shapes as literals in @pytest.mark.parametrize. Without this the
-    # channel exists but no auto-validated review can use it.
-    [ -n "${REVIEW_SHAPE_ARGNAMES:-}" ] \
-      && AUTO_ARGS+=(--shape-argnames "$REVIEW_SHAPE_ARGNAMES")
-    [ -n "${REVIEW_GRID:-}" ] && AUTO_ARGS+=(--grid "$REVIEW_GRID")
-    echo "auto-validation: running $AUTO_TARGET for PR #$PR (minutes, needs an idle GPU)"
-    # BLOCK, NEEDS_WORK and INCONCLUSIVE all still write a report worth consuming, so the
-    # exit code must not abort the review; only a missing file means there is nothing to read.
-    set +e
-    "$VALIDATOR" --repo "$AUTO_WT" --patch "$WORK/pr.diff" --head-sha "$AUTO_HEAD" \
-      --target "$AUTO_TARGET" --label "review-pr-auto" \
-      --out "$WORK/auto_validation_report.json" "${AUTO_ARGS[@]}"
-    AUTO_RC=$?
-    set -e
-    if [ -r "$WORK/auto_validation_report.json" ]; then
-      VALIDATION_REPORT="$WORK/auto_validation_report.json"
-      echo "auto-validation exited $AUTO_RC; consuming its report through the standard gate"
-    else
-      echo "the validator exited $AUTO_RC without writing a report" \
-        >"$WORK/auto_validation_outcome.txt"
-      echo "auto-validation exited $AUTO_RC and wrote no report; the review stays static-only" >&2
-    fi
-  fi
-fi
-
-if [ -n "$VALIDATION_REPORT" ]; then
-  # Every integrity check below is fail-closed: evidence that does not match this PR is
-  # never consumed. But rejecting evidence must not delete the review that would have
-  # carried it -- a stale report, or a missing optional dependency, used to abort the run
-  # and produce no card at all, which reads to a human exactly like the bot being down.
-  # So: capture the rejection, record why in the outcome file, and fall through to the
-  # no-evidence branch. The card then says validation did not run, and names the reason.
-  set +e
-  python3 - "$WORK/pr_meta.json" "$WORK/base_head.txt" "$WORK/pr.diff" "$SCHEMA" \
-    "$VALIDATION_REPORT" "$WORK/validation_report.json" <<'PY' 2>"$WORK/validation_rejected.txt"
-import hashlib
-import json
-import pathlib
-import sys
-
-meta_path, base_path, diff_path, schema_path, report_path, out_path = map(
-    pathlib.Path, sys.argv[1:]
-)
-meta = json.loads(meta_path.read_text())
-report = json.loads(report_path.read_text())
-try:
-    import jsonschema
-except ImportError as error:
-    raise SystemExit(f"jsonschema is required to consume validation evidence: {error}")
-jsonschema.validate(report, json.loads(schema_path.read_text()))
-expected_head = meta["headRefOid"]
-actual_head = report.get("repo", {}).get("head")
-if actual_head != expected_head:
-    raise SystemExit(
-        "validation report is stale or for another checkout: "
-        f"expected head {expected_head}, got {actual_head}"
-    )
-expected_base = base_path.read_text().strip()
-actual_base = report.get("repo", {}).get("base")
-if actual_base != expected_base:
-    raise SystemExit(
-        "validation report used a stale merge base: "
-        f"expected {expected_base}, got {actual_base}"
-    )
-expected_patch = hashlib.sha256(diff_path.read_bytes()).hexdigest()
-actual_patch = report.get("repo", {}).get("patch_sha256")
-if actual_patch != expected_patch:
-    raise SystemExit(
-        "validation report patch does not match the current PR diff: "
-        f"expected {expected_patch}, got {actual_patch}"
-    )
-required_stages = {
-    "merge_sim",
-    "gpu_claim",
-    "runtime_compat",
-    "test_policy",
-    "baseline_control",
-    "correctness_repo_tests",
-    "correctness_s1_grid",
-    "execution_receipt",
-    "index_width_scan",
-}
-missing = required_stages - report.get("stages", {}).keys()
-if missing:
-    raise SystemExit(f"validation report omits required stages: {sorted(missing)}")
-for name in required_stages:
-    stage = report["stages"][name]
-    if not isinstance(stage, dict) or stage.get("status") not in {
-        "pass",
-        "fail",
-        "skip",
-        "info",
-    }:
-        raise SystemExit(f"validation stage {name} is malformed: {stage!r}")
-if report.get("verdict") not in {"PASS", "NEEDS_WORK", "BLOCK", "INCONCLUSIVE"}:
-    raise SystemExit(f"validation report has an invalid verdict: {report.get('verdict')!r}")
-findings = report.get("findings")
-if not isinstance(findings, list):
-    raise SystemExit("validation report findings must be a list")
-for finding in findings:
-    if (
-        not isinstance(finding, dict)
-        or finding.get("severity") not in {"blocker", "should-fix", "note"}
-        or not finding.get("stage")
-        or not finding.get("detail")
-    ):
-        raise SystemExit(f"validation report has a malformed finding: {finding!r}")
-selection = report.get("test_selection", {})
-if not selection.get("target"):
-    raise SystemExit("validation report does not name the test target it selected")
-if not selection.get("expected_route"):
-    raise SystemExit("validation report does not name the expected kernel route")
-if not selection.get("shape_vars"):
-    raise SystemExit("validation report does not name the route-call shape variables")
-if selection.get("runner") not in {"pytest", "script", "none", "unresolved"}:
-    raise SystemExit("validation report has no supported target runner")
-if not selection.get("runner_reason"):
-    raise SystemExit("validation report does not explain its runner selection")
-identity = report.get("runtime_identity")
-if (
-    not isinstance(identity, dict)
-    or not identity.get("module_path")
-    or not identity.get("python_executable")
-    or not isinstance(identity.get("native_artifacts"), list)
-):
-    raise SystemExit("validation report has no runtime build identity")
-coverage = report.get("arch_coverage", {})
-coverage_basis = report.get("arch_coverage_basis", {})
-if any(arch not in coverage_basis for arch, level in coverage.items() if level == "runtime"):
-    raise SystemExit("runtime architecture coverage has no evidence basis")
-gpu_arch = report["stages"]["gpu_claim"].get("arch")
-if coverage and coverage != {gpu_arch: "runtime"}:
-    raise SystemExit("runtime architecture coverage does not match the claimed GPU")
-if set(coverage_basis) != set(coverage):
-    raise SystemExit("architecture coverage and evidence-basis keys differ")
-if coverage:
-    basis = coverage_basis[gpu_arch]
-    if selection["runner"] == "pytest":
-        grid_stats = report["stages"]["correctness_s1_grid"].get("stats", {})
-        basis_stage = (
-            report["stages"]["correctness_s1_grid"]
-            if grid_stats.get("executed", 0) > 0
-            else report["stages"]["correctness_repo_tests"]
-        )
-        expected_basis = (
-            f"pytest-junit-executed:{basis_stage.get('stats', {}).get('executed', 0)}"
-        )
-        if basis != expected_basis:
-            raise SystemExit("pytest architecture coverage basis is inconsistent")
-    elif selection["runner"] == "script" and not basis.startswith("script-"):
-        raise SystemExit("script architecture coverage basis is inconsistent")
-for stage_name in ("correctness_repo_tests", "correctness_s1_grid"):
-    stage = report["stages"][stage_name]
-    stats = stage.get("stats")
-    if stats is not None:
-        stat_keys = ("tests", "failures", "errors", "skipped", "executed")
-        if any(type(stats.get(key)) is not int for key in stat_keys):
-            raise SystemExit(f"{stage_name} has malformed execution counters")
-        # errors are collection and fixture failures: the test body never ran, so they are
-        # not executed tests. The two sides of this equality disagreed only when errors > 0 --
-        # which is exactly the shape of a report carrying a real runtime blocker, so a report
-        # that had correctly found one was rejected here and could not be used.
-        if stats["executed"] != stats["tests"] - stats["skipped"] - stats["errors"]:
-            raise SystemExit(f"{stage_name} has inconsistent execution counters")
-    elif stage["status"] == "pass":
-        raise SystemExit(f"{stage_name} passed without execution counters")
-    if stage["status"] == "pass" and (
-        stage.get("exit") != 0
-        or stats.get("executed", 0) < 1
-        or stats.get("failures", 0) != 0
-        or stats.get("errors", 0) != 0
-    ):
-        raise SystemExit(f"{stage_name} has a hollow or contradictory pass")
-receipt = report["stages"]["execution_receipt"]
-# Only a grid that was actually DELIVERED imposes required shapes. A grid the caller supplied
-# for a target with no channel to receive it was still being turned into a requirement here,
-# so the receipt's honest empty list read as a contradiction and the report was rejected --
-# discarding exactly the runs that carried the accurate "no channel" diagnostic.
-required_shapes = (
-    [shape.strip() for shape in selection.get("grid", "").split(";") if shape.strip()]
-    if selection.get("grid_channel")
-    else []
-)
-if receipt.get("status") == "pass" and (
-    receipt.get("producer") != "validate-atom-pr.validation_probe"
-    or receipt.get("route") != selection["expected_route"]
-    or selection["expected_route"] not in receipt.get("kernel_symbols", [])
-    or sorted(set(receipt.get("required_shapes", []))) != sorted(set(required_shapes))
-    or (
-        selection.get("grid_channel") != "pytest"
-        and not set(required_shapes).issubset(set(receipt.get("executed_shapes", [])))
-    )
-):
-    raise SystemExit("execution receipt contradicts the selected route/grid")
-severities = {
-    finding.get("severity")
-    for finding in findings
-}
-# validate-atom-pr note (this file is otherwise vendored/ported unchanged from
-# validate-kernel-pr; this one block is the exception -- see validate-atom-pr/SKILL.md and
-# the commit that introduced it): the original "complete" check below required every one of
-# these 9 stages' status to be exactly "pass" (or "info" for index_width_scan). A minimal,
-# in-scope validator can legitimately and permanently skip a stage that names work outside
-# its own declared scope -- e.g. validate-atom-pr never performs an independent shape grid
-# or a runtime route/kernel-symbol receipt, and leaves index_width_scan to this script's own
-# scan_index_width.py -- so long as it says so with a stated reason rather than omitting the
-# key. A stage is therefore "done" here if it actually passed/reported info, OR if it was
-# explicitly skipped with a non-empty reason recorded in its own report. This does not relax
-# anything about stages a validator DID attempt: a stage that ran and failed is still "fail",
-# not "done", and still blocks completeness exactly as before.
-# Two tiers, because "skipped with a reason" is honest for work a validator never claimed
-# to do and dishonest for the work that IS its evidence. A stage naming something outside
-# the validator's declared scope -- an independent shape grid, a runtime kernel-symbol
-# receipt, an index-width scan this script runs itself -- may say so and still count.
-# baseline_control and correctness_repo_tests may not: without the base run, "head fails"
-# and "was already failing" are the same report, which is the one thing this component
-# exists to tell apart. A stage that ran and failed is "fail" either way, as before.
-SCOPE_DECLARABLE = frozenset(
-    {"correctness_s1_grid", "execution_receipt", "index_width_scan"}
-)
-
-
-def _stage_done(stage: dict, name: str = "") -> bool:
-    status = stage.get("status")
-    if status in ("pass", "info"):
-        return True
-    if status == "skip" and bool(stage.get("note")) and name in SCOPE_DECLARABLE:
-        return True
-    return False
-
-
-complete = (
-    selection["runner"] in {"pytest", "script"}
-    and bool(coverage)
-    and bool(coverage_basis)
-    and _stage_done(report["stages"]["merge_sim"], "merge_sim")
-    and _stage_done(report["stages"]["gpu_claim"], "gpu_claim")
-    and _stage_done(report["stages"]["runtime_compat"], "runtime_compat")
-    and _stage_done(report["stages"]["test_policy"], "test_policy")
-    and _stage_done(report["stages"]["baseline_control"], "baseline_control")
-    and _stage_done(report["stages"]["correctness_repo_tests"], "correctness_repo_tests")
-    and _stage_done(report["stages"]["correctness_s1_grid"], "correctness_s1_grid")
-    and _stage_done(report["stages"]["execution_receipt"], "execution_receipt")
-    and _stage_done(report["stages"]["index_width_scan"], "index_width_scan")
-)
-expected_verdict = (
-    "BLOCK"
-    if "blocker" in severities
-    else "NEEDS_WORK"
-    if "should-fix" in severities
-    else "PASS"
-    if complete
-    else "INCONCLUSIVE"
-)
-if report["verdict"] != expected_verdict:
-    raise SystemExit(
-        "validation verdict contradicts its stages/findings: "
-        f"expected {expected_verdict}, got {report['verdict']}"
-    )
-expected_exit = 0 if expected_verdict == "PASS" else (
-    2 if expected_verdict == "INCONCLUSIVE" else 1
-)
-if report.get("process_exit_code") != expected_exit:
-    raise SystemExit(
-        "validation report exit-code contract is inconsistent: "
-        f"expected {expected_exit}, got {report.get('process_exit_code')}"
-    )
-# perf is optional -- a report without it is valid, and older reports have none. But a perf
-# stage that ASSERTS an outcome has to carry the number it was drawn from, or the card would
-# print "NO REGRESSION" backed by nothing and a reader could not tell the difference.
-perf = report["stages"].get("perf")
-if perf is not None:
-    if perf["status"] in {"pass", "fail"}:
-        if not isinstance(perf.get("median_ratio"), (int, float)):
-            raise SystemExit("perf stage claims a result without a median_ratio")
-        if not isinstance(perf.get("matched_rows"), int) or perf["matched_rows"] < 1:
-            raise SystemExit("perf stage claims a result with no matched rows")
-        if not perf.get("baseline"):
-            raise SystemExit("perf stage claims a result without naming its baseline")
-        # The status has to agree with the number it is standing on. Without this a report
-        # can carry median_ratio 0.80 against threshold 0.95 and still say `pass`, and the
-        # card would print "NO REGRESSION" over the top of a measured 20% regression --
-        # every other check here passes, because each field is individually well-formed.
-        threshold = perf.get("threshold")
-        if isinstance(threshold, (int, float)):
-            regressed = perf["median_ratio"] < threshold
-            if regressed != (perf["status"] == "fail"):
-                raise SystemExit(
-                    "perf stage status contradicts its own numbers: "
-                    f"median_ratio {perf['median_ratio']} vs threshold {threshold} "
-                    f"but status is {perf['status']}"
-                )
-    if perf["status"] == "fail" and not any(
-        item.get("stage") == "perf" and item.get("severity") == "should-fix"
-        for item in findings
-    ):
-        raise SystemExit("perf stage failed but no should-fix finding was recorded")
-    if perf["status"] == "skip" and "median_ratio" in perf:
-        raise SystemExit("perf stage was skipped but still reports a median_ratio")
-out_path.write_text(json.dumps(report, indent=2) + "\n")
-print(
-    f"validation report accepted for head {expected_head}; "
-    f"target={selection['target']}; "
-    f"grid={selection.get('grid') or 'not configured'}"
-)
-# Printed separately and unconditionally, because Step 8 must state a perf line either way:
-# a silent absence here is what produced a card with no numbers on aiter#4538.
-if perf is None:
-    print("perf stage: absent — the card's perf line is advisory (see P6)")
-elif perf["status"] in {"pass", "fail"}:
-    print(
-        f"perf stage: {perf['status']} — median_ratio {perf['median_ratio']} on "
-        f"{perf.get('worst_column')} over {perf['matched_rows']} row(s), "
-        f"threshold {perf.get('threshold')}"
-    )
-else:
-    print(f"perf stage: skip — {perf.get('note', 'no reason recorded')}")
-PY
-  _CONSUME_RC=$?
-  set -e
-  if [ "$_CONSUME_RC" -ne 0 ]; then
-    # `|| true`: this file runs `set -euo pipefail`, so a rejection that wrote nothing
-    # makes grep exit 1 and kills the handler that exists to keep the review alive.
-    _why=$(grep -v "^$" "$WORK/validation_rejected.txt" 2>/dev/null | tail -1 || true)
-    cat "$WORK/validation_rejected.txt" >&2 2>/dev/null || true
-    rm -f "$WORK/validation_report.json"
-    printf "validation evidence was produced but rejected before use: %s\n" \
-      "${_why:-the consumer failed without a message}" \
-      >"$WORK/auto_validation_outcome.txt"
-    echo "validation evidence rejected; the review continues static-only" >&2
-    VALIDATION_REPORT=""
-  fi
-fi
-
-if [ -z "$VALIDATION_REPORT" ]; then
-  # Distinguish the reasons there is no report. "Not applicable" and "required but missing"
-  # are different facts about the PR, and collapsing them into one sentence is what made the
-  # old verdict line uninformative. Triage's blocker explains the runs never attempted; the
-  # outcome file explains the ones that were, and one of the two is always present.
-  python3 - "$WORK/validation_requirement.json" "$WORK/auto_validation_outcome.txt" <<'PY'
+# What validation this PR needs, as the card's Validation line reads it. This review runs
+# none: no build, no test, no benchmark. A run the reviewer READS -- a CI job at this head,
+# the numbers the PR posts -- is the evidence, and a required run nobody made is a gap in
+# it, which the card names.
+python3 - "$WORK/validation_requirement.json" <<'PY'
 import json
 import pathlib
 import sys
 
 req = json.loads(pathlib.Path(sys.argv[1]).read_text())
-outcome = pathlib.Path(sys.argv[2])
 if not req["required"]:
     print(
         "validation not applicable: no runtime surface changed "
@@ -1016,20 +566,16 @@ if not req["required"]:
         "not deficient"
     )
 else:
-    reason = req["blocking_reason"]
-    if not reason and outcome.is_file():
-        reason = outcome.read_text().strip()
+    reason = req["blocking_reason"] or "this review runs nothing"
     print(
-        "validation REQUIRED but not run: "
-        f"{reason or 'reason unrecorded, which is itself a defect in this step'}. "
-        "Report it as a gap in the evidence. A missing test target is a finding about the "
-        "PR only if the changed path is EXECUTED at run time: this triage counts anything "
-          "under atom/ as runtime surface (RUNTIME_PREFIXES above), and a tuned-config "
-          "table, a tuner input CSV or a codegen manifest is read and looked up, never "
-          "executed. Establish which."
+        f"validation REQUIRED: {reason}. Read the CI runs at this head (K5) and the PR's "
+        "own numbers; name what ran, or report the gap. A missing test target is a "
+        "finding about the PR only if the changed path is EXECUTED at run time: this "
+        "triage counts anything under atom/ as runtime surface (RUNTIME_PREFIXES above), "
+        "and a tuned-config table, a tuner input CSV or a codegen manifest is read and "
+        "looked up, never executed. Establish which."
     )
 PY
-fi
 
 # Inline review comments (line-level code comments — often more specific than top-level).
 #
@@ -1061,9 +607,9 @@ fi
 
 # How a finding can be confirmed on this repo, so an action clause can name a check
 # instead of ending at "worth checking". Every finding this reviewer produces is read
-# out of the diff -- REVIEW_AUTO_VALIDATE is off by default, so nothing is built or run
-# -- which makes "how would I check this?" the reviewer's first question and one the
-# card cannot currently answer. ATOM ships four skills that answer it; this names them
+# out of the diff and the runs others made -- nothing is built or run here -- which makes
+# "how would I check this?" the reviewer's first question and one the card cannot
+# currently answer. ATOM ships four skills that answer it; this names them
 # with the traps each one documents, because those traps are what makes the difference
 # between a check that measures and a check that silently reports nothing.
 cat <<'CONFIRM'
@@ -1291,5 +837,5 @@ echo "artifacts: pr.diff pr_meta.json$([ -f "$WORK/pr_files.jsonl" ] && printf '
 scope.json prior.jsonl base_head.txt rules.txt rules.json rules_expanded.txt \
 test_quality.txt twins.txt ci_coverage.txt perf_claims.txt comment_only.txt \
 guards.txt siblings.txt flydsl_bounds.txt kernel_tests.txt applies.txt symbols.txt \
-merge_target.txt validation_requirement.json \
-auto_validation_outcome.txt${HAVE_EVIDENCE:+ evidence.txt}${HAVE_RANGE_DIFF:+ range_diff.txt}"
+merge_target.txt validation_requirement.json\
+${HAVE_EVIDENCE:+ evidence.txt}${HAVE_RANGE_DIFF:+ range_diff.txt}"

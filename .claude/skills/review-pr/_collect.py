@@ -4,57 +4,113 @@
 """Copy a gated WORK dir's report into reports/PR-<pr>/: _collect.py <WORK_DIR> [PR].
 
 It copies what the gate wrote and runs nothing: the gate's own output (WORK/gates.out,
-which run_one.sh tees) becomes GATES.txt, so the verdict _publish.py posts is the one
+which run_one.sh writes) becomes GATES.txt, so the verdict _publish.py posts is the one
 the gate decided, not a second run's.
 """
 
+import json
 import pathlib
 import shutil
 import sys
 
-import _lib
-
 HERE = pathlib.Path(__file__).resolve().parent
-if len(sys.argv) < 2:
-    sys.exit("usage: _collect.py <WORK_DIR> [PR_number]")
-W = pathlib.Path(sys.argv[1])
-num, _ = _lib.pr_meta(W)
-pr = sys.argv[2] if len(sys.argv) > 2 else (str(num) if num else None)
-if not pr:
-    sys.exit(
-        f"cannot read PR number ({W}/pr_meta.json missing or corrupt); pass it "
-        f"explicitly: _collect.py {W} <PR_number>"
-    )
 
-missing = [f for f in _lib.REQUIRED if not _lib.nonempty(W / f)]
-if missing:
-    # Validate before making the dir: a refused collect must not leave an empty dir, or it
-    # gets picked up by the report index.
-    sys.exit(
-        f"refusing to collect: {W} is missing required artifacts {', '.join(missing)}.\n"
-        f"{W} is an incomplete WORK dir (fetch likely failed) -- re-run the review."
-    )
+# What a report is made of. A missing required file is a collection failure; a missing
+# optional file is just noted.
+REQUIRED = [
+    "card.md",
+    # The verdict as data, written by _panel.py's gate: _publish.py posts from it, never
+    # from card.md's text.
+    "verdict.json",
+    # What the finder wrote, as data: the card's two fields and Steps 1a, 2, 4, 5 and 6.
+    "card.json",
+    "steps.json",
+    "rules.txt",
+    "pr_meta.json",
+]
+OPTIONAL = [
+    # The diff the review read.
+    "pr.diff",
+    # Which entrypoint ran each side, and whether the refutation was cross-family.
+    # Optional because a run that died before the agents ran has nothing to record.
+    "agents.txt",
+    # The Scope line fetch.sh recorded and the round it read, beside the card.
+    "scope.json",
+    # The panel's record: every finder's findings, which finders counted, every seat's
+    # vote on each, so a posted, killed or held-back finding can be audited; and the
+    # last round's open findings it was checked against.
+    "union.jsonl",
+    "prior.jsonl",
+    "reviews.jsonl",
+    "rules.json",
+    "panel.json",
+    "panel_tally.json",
+]
 
-D = HERE / "reports" / f"PR-{pr}"
-D.mkdir(parents=True, exist_ok=True)
-copied = 0
-for f in _lib.REQUIRED + _lib.OPTIONAL:
-    if _lib.nonempty(W / f):
-        shutil.copy2(W / f, D / f)
-        copied += 1
-    elif f in _lib.OPTIONAL:
-        (D / f).unlink(missing_ok=True)
-# GATES.txt is this report's credibility receipt: the gate's own output, as it ran.
-if _lib.nonempty(W / "gates.out"):
-    shutil.copy2(W / "gates.out", D / "GATES.txt")
-else:
-    (D / "GATES.txt").write_text(
-        "no gate output was recorded for this report (WORK/gates.out is missing); "
-        "do not treat it as a conclusion\n",
-        encoding="utf-8",
+
+def nonempty(p):
+    try:
+        return pathlib.Path(p).stat().st_size > 0
+    except OSError:
+        return False
+
+
+def pr_number(work):
+    """The PR number in WORK/pr_meta.json, or None."""
+    try:
+        d = json.loads(
+            (pathlib.Path(work) / "pr_meta.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return None
+    return d.get("number") if isinstance(d, dict) else None
+
+
+def main(argv):
+    if not argv:
+        sys.exit("usage: _collect.py <WORK_DIR> [PR_number]")
+    work = pathlib.Path(argv[0])
+    num = pr_number(work)
+    pr = argv[1] if len(argv) > 1 else (str(num) if num else None)
+    if not pr:
+        sys.exit(
+            f"cannot read PR number ({work}/pr_meta.json missing or corrupt); pass it "
+            f"explicitly: _collect.py {work} <PR_number>"
+        )
+    missing = [f for f in REQUIRED if not nonempty(work / f)]
+    if missing:
+        # Validate before making the dir: a refused collect must not leave an empty dir,
+        # or it gets picked up by the report index.
+        sys.exit(
+            f"refusing to collect: {work} is missing required artifacts "
+            f"{', '.join(missing)}.\n{work} is an incomplete WORK dir (fetch likely "
+            "failed) -- re-run the review."
+        )
+    out = HERE / "reports" / f"PR-{pr}"
+    out.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    for f in REQUIRED + OPTIONAL:
+        if nonempty(work / f):
+            shutil.copy2(work / f, out / f)
+            copied += 1
+        elif f in OPTIONAL:
+            (out / f).unlink(missing_ok=True)
+    # GATES.txt is this report's credibility receipt: the gate's own output, as it ran.
+    if nonempty(work / "gates.out"):
+        shutil.copy2(work / "gates.out", out / "GATES.txt")
+    else:
+        (out / "GATES.txt").write_text(
+            "no gate output was recorded for this report (WORK/gates.out is missing); "
+            "do not treat it as a conclusion\n",
+            encoding="utf-8",
+        )
+    print(f"  collected into {out}  ({copied} items)")
+    # reports/ is gitignored: a card is published to the PR, not committed to the repo.
+    print(
+        f"  ↳ not published yet: python3 _publish.py {pr} --post (dry-run without --post)."
     )
-print(f"  collected into {D}  ({copied} items)")
-# reports/ is gitignored: a card is published to the PR, not committed to the repo.
-print(
-    f"  ↳ not published yet: python3 _publish.py {pr} --post (dry-run without --post)."
-)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

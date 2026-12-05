@@ -73,23 +73,21 @@ trap _on_signal TERM INT
 # that starts counting after them can still overrun the job cap.
 # Both defaults are set at the top of this file, before the budget precondition that
 # needs them. Declaring them twice would mean changing one and silently keeping the other.
-# Wider than aiter's 100/120: validate-atom-pr (P2) stands up two model-serving instances inside
-# the same run, and that extra wall clock has to fit inside the budget alongside the review itself.
 DEADLINE=$(( $(date +%s) + ATOM_RUN_BUDGET ))
 
 # GLM-5.3 is not in Claude's model catalog; disable the unknown-model window enforcement.
 # The container runs as root; declare the docker sandbox so headless tools work.
 export CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1 CLAUDE_GLM_QUIET=1 IS_SANDBOX=1 PYTHONUTF8=1
-# Kernel validation off unless a GPU of the matching arch is present; report the gap honestly.
-export REVIEW_AUTO_VALIDATE="${REVIEW_AUTO_VALIDATE:-0}"
 
 # gh's own login may be broken (GraphQL 401 observed) while ~/.git-credentials is fine. If so,
 # hold the token in a PLAIN var and hand it only to fetch.sh's env below -- never `export` it, or
 # the headless review agent (--dangerously-skip-permissions on untrusted PR content) inherits a
 # GitHub token from its environment. RUNNER-SETUP.md's GH_CONFIG_DIR path avoids needing this.
+# The file is read as what it is, a git credential store: each line a URL, the token its
+# password (_identity.credential).
 GH_FALLBACK_TOK=""
 if ! gh api repos/"$REPO" --jq .full_name >/dev/null 2>&1; then
-  GH_FALLBACK_TOK=$(sed -n 's#https://\([^:]*\):\([^@]*\)@github.com#\2#p' ~/.git-credentials | head -1)
+  GH_FALLBACK_TOK=$(python3 "$SKILL/_identity.py" credential ~/.git-credentials || true)
 fi
 
 # The box's Claude entrypoint. Default is claude-glm (resolves a remote GLM over a tunnel);
@@ -291,12 +289,15 @@ if [ -d "$W/repo/.git" ]; then AGENT_ROOT="$W/repo"; fi
 # retried -- a slow generation is slow on retry too; only a transient failure (dropped
 # connection / 5xx) is retried, up to ATOM_REVIEW_RETRIES (default 2) attempts, requiring a
 # non-empty output file to count the attempt as success.
-run_agent() {  # <label> <prompt-file> <out-file> <state prefix> <cmd...>
+run_agent() {  # <label> <prompt-file> <out-file> <cause file> <state dir> <cmd...>
   # The agents of a phase run in background subshells, where a variable set here is lost:
-  # why a timeout happened goes to <state prefix>.cause for the caller to read, and attempt
-  # n's sandbox describes itself in <state prefix>.<n>.info (fd 3, bwrap --info-fd).
-  local label="$1" pf="$2" out="$3" st="$4"; shift 4
+  # why a timeout happened goes to <cause file> for the caller to read. In <state dir>,
+  # attempt n's sandbox describes itself in <n>.info (fd 3, bwrap --info-fd), and what the
+  # agent printed goes to <n>.log: never to the job log, where a line an agent prints
+  # could be a workflow command (::error, ::add-mask, ...).
+  local label="$1" pf="$2" out="$3" cause="$4" st="$5"; shift 5
   local n=0 max="${ATOM_REVIEW_RETRIES:-2}" rc
+  mkdir -p "$st"
   while :; do
     # Never start an attempt that cannot finish inside the run budget. The job cap would kill it
     # mid-flight, and a run killed there dies with no classified status at all -- worse than the
@@ -305,14 +306,14 @@ run_agent() {  # <label> <prompt-file> <out-file> <state prefix> <cmd...>
     if [ $(( $(date +%s) + ${ATOM_AGENT_TIMEOUT} )) -gt "$DEADLINE" ]; then
       # Out of budget is reported as a timeout so the caller does not retry it, but the two have
       # opposite fixes -- record which one happened so the page names the knob that helps.
-      printf 'budget\n' > "$st.cause"
+      printf 'budget\n' > "$cause"
       say "$label: not enough run budget left to start an attempt"; return 124
     fi
     n=$((n + 1)); rm -f "$out"
-    (cd "$AGENT_ROOT" && "$@" "$(cat "$pf")" 3>"$st.$n.info"); rc=$?
+    (cd "$AGENT_ROOT" && "$@" "$(cat "$pf")" 3>"$st/$n.info" >"$st/$n.log" 2>&1); rc=$?
     [ "$rc" -eq 0 ] && [ -s "$out" ] && return 0
     if [ "$rc" -eq 124 ]; then
-      printf 'agent\n' > "$st.cause"
+      printf 'agent\n' > "$cause"
       say "$label hit the ${ATOM_AGENT_TIMEOUT}s timeout -- not retrying a timeout"; return 124
     fi
     if [ "$n" -ge "$max" ]; then say "$label failed after $max attempts (GLM error?)"; return 1; fi
@@ -341,9 +342,10 @@ agent_fail() {  # <label> <rc> <exit-code-for-a-backend-fault>
 # on a majority of the seats; a verifier that does not finish abstains, so a finding short
 # of that majority is held back.
 # Every agent runs in its own sandbox (_sandbox.sh): its directory is the one place it can
-# write, every input is read-only, and no credential is in reach. So $W itself, the seats
-# of the others, the union and the run's own facts (rules.json, scope.json, prior.jsonl,
-# pr_meta.json, written by fetch.sh before any agent ran) are the script's alone. After
+# write, and no credential is in reach. So $W itself, the seats of the others, the union
+# and the run's own facts (rules.json, scope.json, prior.jsonl, pr_meta.json, written by
+# fetch.sh before any agent ran) are the script's alone; the copies in an agent's
+# directory are its own to read, and nothing reads them back. After
 # each phase, no process of it may be left running before any output is read; then the
 # gate reads every file it needs once and decides from those bytes.
 # ATOM_REVIEW_FINDERS and ATOM_REVIEW_VERIFIERS set the counts. Both default to 1 -- one
@@ -375,7 +377,8 @@ seat_agent() {  # <k>
   elif [ -n "$SECOND" ] && [ $(( $1 % 2 )) = 1 ]; then echo "$SECOND"
   else echo "$AGENT"; fi
 }
-# What each agent's sandbox reported, and why a timeout happened: the script's, in $W.
+# What each agent's sandbox reported and printed (SBX_DIR/<agent>/) and why a timeout
+# happened (SBX_DIR/<agent>.cause): the script's, in $W.
 SBX_DIR="$W/.sandbox"; mkdir -p "$SBX_DIR"
 cause_of() { cat "$SBX_DIR/$1.cause" 2>/dev/null || echo agent; }
 seed() {  # <dir>: a finder's own directory -- the fetched files copied, the two trees linked
@@ -389,7 +392,7 @@ TREES=()
 for t in head merge-target; do if [ -d "$W/$t" ]; then TREES+=("$W/$t"); fi; done
 . "$SKILL/_sandbox.sh"
 sandbox_for() {  # <own dir>: SBX for an agent that writes only there
-  sandbox_argv "$1" "$W" "$AGENT_ROOT" "$ATOM_AGENT_TIMEOUT" ${TREES[@]+"${TREES[@]}"}
+  sandbox_argv "$1" "$AGENT_ROOT" "$ATOM_AGENT_TIMEOUT" ${TREES[@]+"${TREES[@]}"}
 }
 # Fail closed: no sandbox, no panel, nothing posted. Proven on a throwaway directory
 # before any agent starts, so a box that cannot build one says so as an environment fault
@@ -406,9 +409,17 @@ mkdir -p "$SBX_DIR/probe"
 sandbox_for "$SBX_DIR/probe"
 _sbx_err=$("${SBX[@]}" true 2>&1 3>/dev/null) \
   || fail env 9 "the agent sandbox (bubblewrap) could not be set up on this runner: ${_sbx_err:-bwrap failed}; the panel did not run and nothing is posted -- RUNNER-SETUP.md 'Agent sandbox'"
+# Each agent this run can launch must start inside it too, as preflight.sh checks: one
+# that cannot is the runner's setup (where it is installed, its limits), not the backend.
+_agents=("$AGENT" "$REFUTER_BIN")
+if [ "$NV" != 1 ] && [ -n "$SECOND" ]; then _agents+=("$SECOND"); fi
+for _a in "${_agents[@]}"; do
+  "${SBX[@]}" "$_a" --version >/dev/null 2>&1 3>/dev/null \
+    || fail env 9 "the agent $_a does not start inside its sandbox on this runner; the panel did not run and nothing is posted -- RUNNER-SETUP.md 'Agent sandbox' (ATOM_SANDBOX_RO, the ATOM_SANDBOX_* limits)"
+done
 reaped() {  # <phase>: no process of that phase's sandboxes is left, or the run stops here
-  sandbox_reaped "$SBX_DIR"/*.info \
-    || fail flow 9 "a sandbox of the $1 outlived it; nothing it wrote is read and nothing is posted"
+  sandbox_reaped "$SBX_DIR"/*/*.info \
+    || fail flow 9 "a sandbox of the $1 outlived it, or could not be checked; nothing it wrote is read and nothing is posted"
 }
 phase() {  # <label> -- refuse a phase the budget cannot fit, as run_agent refuses an attempt
   if [ $(( $(date +%s) + ATOM_AGENT_TIMEOUT )) -gt "$DEADLINE" ]; then
@@ -423,7 +434,8 @@ for k in $(seq 1 "$NF"); do
   d="$W/finder-$k"; seed "$d"; dirs+=("$d")
   LENS="$(lens "$k")" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" worker "$d" > "$SBX_DIR/finder-$k.prompt"
   sandbox_for "$d"
-  run_agent "finder-$k" "$SBX_DIR/finder-$k.prompt" "$d/card.json" "$SBX_DIR/finder-$k" \
+  run_agent "finder-$k" "$SBX_DIR/finder-$k.prompt" "$d/card.json" \
+    "$SBX_DIR/finder-$k.cause" "$SBX_DIR/finder-$k" \
     "${SBX[@]}" "${WORKER_CMD[@]}" &
   pids+=("$!")
 done
@@ -457,7 +469,8 @@ if [ -s "$W/union.jsonl" ]; then
     seats+=("$s"); SEAT_NAMES+=("$name")
     VOTER="$name" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" refuter "$s" > "$SBX_DIR/$name.prompt"
     sandbox_for "$s"
-    run_agent "verifier $k" "$SBX_DIR/$name.prompt" "$s/ballot.jsonl" "$SBX_DIR/$name" \
+    run_agent "verifier $k" "$SBX_DIR/$name.prompt" "$s/ballot.jsonl" \
+      "$SBX_DIR/$name.cause" "$SBX_DIR/$name" \
       "${SBX[@]}" "$a" -p --dangerously-skip-permissions &
     pids+=("$!")
   done
@@ -495,22 +508,14 @@ fi
   fi
 } > "$W/agents.txt"
 
-# 4) gates + collect (call the python directly; no thin shell wrappers)
-say "gates..."
-# errexit is on: a bare call exits here on a red gate, and the EXIT trap then reports "exited
-# unexpectedly with no classified failure" -- while the output right above it says exactly which
-# gate went red. Classify it instead, and name the gate, so the notice is actionable: a red gate
-# is a review that was withheld on purpose, and re-running the worker usually clears it.
-# The gate is told the seats this script launched; it reads each of their ballots once.
-rc=0; python3 "$SKILL/_gates.py" "$W" ${SEAT_NAMES[@]+"${SEAT_NAMES[@]}"} | tee "$W/gates.out" || rc=${PIPESTATUS[0]}
+# 4) the gate, then collect. It reads every file it decides from once and says why in one
+# line; red is a review withheld on purpose, classified here, or the EXIT trap would call
+# it unexpected. It is told the seats this script launched.
+say "gate..."
+rc=0; python3 "$SKILL/_panel.py" gate "$W" ${SEAT_NAMES[@]+"${SEAT_NAMES[@]}"} > "$W/gates.out" 2>&1 || rc=$?
+sed 's/^/  /' "$W/gates.out"
 if [ "$rc" -ne 0 ]; then
-  # `|| true` is not optional: a pipeline that finds nothing returns non-zero under pipefail,
-  # and a command substitution that fails is a fatal assignment under errexit -- the same trap
-  # this block exists to fix. The red lines are the ones carrying `exit=`.
-  # `!seen[$2]++` because a gate can red on more than one line, and "card,card,ledger" tells a
-  # reader less than "card,ledger" does.
-  red=$(awk '/exit=/ && !seen[$2]++ {print $2}' "$W/gates.out" 2>/dev/null | paste -sd, - || true)
-  fail flow 7 "the review was withheld by the ${red:-?} gate -- the card did not meet the bar, which is usually cleared by running it again; re-comment to retry"
+  fail flow 7 "the review was withheld by the gate ($(tail -1 "$W/gates.out")); re-comment to retry"
 fi
 say "collect..."
 python3 "$SKILL/_collect.py" "$W"

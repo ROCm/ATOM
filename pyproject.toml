@@ -91,8 +91,8 @@ atom_sglang = "atom.plugin.sglang.register:register_plugin"
 # they happen to sit in: ATOM's own additions stay linted -- _panel.py,
 # _scope.py, their tests and the shell-region tests -- and so does _notify.py,
 # whose owner map was rewritten for ATOM against a different set of failure
-# classes rather than carried over with renames, and so do _publish.py, _lib.py,
-# _gates.py and _collect.py, rewritten for ATOM's panel and sandbox. Drop this
+# classes rather than carried over with renames, and so do _publish.py and
+# _collect.py, rewritten for ATOM's panel and sandbox. Drop this
 # exemption once review-pr re-vendors against a newer aiter commit and the delta
 # is re-audited, or once a file here is deliberately rewritten past recognition.
 ".claude/skills/review-pr/triage.py" = ["ALL"]

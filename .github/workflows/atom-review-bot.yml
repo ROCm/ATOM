@@ -163,7 +163,6 @@ jobs:
     env:
       PR: ${{ github.event.issue.number }}          # issue number == PR number here
       COMMENTER: ${{ github.event.comment.user.login }}
-      REVIEW_AUTO_VALIDATE: '0'   # kernel validation off by default (self-hosted + public repo)
       # One login for every step of this job, from the repo variable: the review step
       # counts the rounds by it (_scope.py) and the publish step posts and marks as it.
       # Set here, it also overrides any ATOM_BOT_LOGIN in the runner's .env, which used

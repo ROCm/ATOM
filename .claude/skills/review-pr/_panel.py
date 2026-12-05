@@ -4,32 +4,36 @@
 """The panel: finders' findings, verifiers' ballots, and the verdict they make.
 
 A finder (one agent following SKILL.md, or the interactive reviewer) writes three JSON
-files. `card.json` is {"what": "...", "validation": {"tier": "deterministic" |
-"advisory", "text": "..."}}. `findings.jsonl` is one object a finding:
+files. `card.json` is {"what": "...", "validation": "..."}: the Validation line, which
+names a run someone else made (CI at this head, the PR's numbers) or why there is none;
+nothing here runs one. `findings.jsonl` is one object a finding:
 
     {"file": "atom/x.py", "side": "head", "line": 12, "sev": "warn", "class": "K3",
      "problem": "...", "action": "**Author must** ...",
      "refutation": "what was opened to kill it, and what it said",
-     "prior": "r1.1.2", "missed": true, "via": "atom/y.py"}
+     "missed": true, "via": "atom/y.py"}
 
-`side` names the tree the line is in: the PR's head, or the base tip (a K3 caller the
-base gained, which no line of the diff shows). `steps.json` holds Steps 2, 4, 5 and 6
-as data: {"answers": {"Q1".."Q5", "Q7.5"}, "diagnostic": {"1".."6"}, "core_files":
-{path: {"tier", "status", "why"}}, "ledger": {rule id: {"verdict": FIRE|CLEAR|N/A,
-"why"}}}.
+`side` names the tree the line is in: the PR's head, or -- for a K3 caller the base
+gained, which no line of the diff shows, and for nothing else -- the base tip.
+`steps.json` holds Steps 1a, 2, 4, 5 and 6 as data: {"priors": {open id: {"disposition":
+fixed|still_open|withdrawn, "why"}}, "answers": {"Q1".."Q5", "Q7.5"}, "diagnostic":
+{"1".."6"}, "core_files": {path: {"tier", "status", "why"}}, "ledger": {rule id:
+{"verdict": FIRE|CLEAR|N/A, "why"}}}. `priors` holds exactly the ids of prior.jsonl, the
+last round's open findings: `why` is the evidence a fixed one is fixed, the reason one
+is withdrawn, or what still holds.
 
 Every value a model wrote is checked for its type here, at the one place each file is
 read: a text field is one line of at most MAX_FIELD characters, `line` an int (never a
-bool) within the file at its side's tree, `sev`, `class`, `side`, `tier`, `status` and
-`verdict` one of a fixed set (`class` one of the rules derived for this PR, rules.json),
-`file` a path of that tree, or the PR text. A finding is in scope when its file is one
-of the PR's (round 1) or of the delta (later rounds), or, for a K2, K3 or K8 site, its
-`via` names one; a later round also takes old code marked `missed` and an open finding
-marked `prior`. A ledger FIRE needs a finding of that class this module accepted, and a
-finding needs its class ruled FIRE. Each `core_files` entry is a file of the PR, at the
-tier triage.py gave it (rules.json `tiers`). Nothing here parses text: the files are
-read with json.loads and git answers which files exist; the hidden block of a posted
-review is the text after its one fixed marker.
+bool) within the file at its side's tree, `sev`, `class`, `side`, `tier`, `status`,
+`verdict` and `disposition` one of a fixed set (`class` one of the rules derived for
+this PR, rules.json), `file` a path of that tree, or the PR text. A finding is in scope
+when its file is one of the PR's (round 1) or of the delta (later rounds), or, for a K2,
+K3 or K8 site, its `via` names one; a later round also takes old code marked `missed`.
+A ledger FIRE needs a finding of that class this module accepted, and a finding needs
+its class ruled FIRE. Each `core_files` entry is a file of the PR, at the tier triage.py
+gave it (rules.json `tiers`). Nothing here parses text: the files are read with
+json.loads and git answers which files exist; the hidden block of a posted review is
+the text after its one fixed marker.
 
 What the agents wrote is read through read_bytes: never through a link, only a regular
 file, at most MAX_FILE bytes. The agents run sandboxed (run_one.sh, _sandbox.sh): each
@@ -48,10 +52,13 @@ directory with only what a verifier reads. Each verifier writes `ballot.jsonl`, 
 invocation, and decides from those bytes: a finding is posted on a majority of the seats
 SURVIVED, at the severity most of them gave; killed on a majority KILLED; otherwise held
 back. A finding a majority marks `duplicate_of` another folds into it only when that
-one is posted; the group takes the highest of its survivors' severities. One that
-restates an open finding of the last round without `prior` is a repeat and is not
-posted. It writes verdict.json (what _publish.py posts), with the Scope line scope.json
-recorded, and renders card.md from it, every model field escaped (esc).
+one is posted; the group takes the highest of its survivors' severities. One that would
+be posted but restates an open finding of the last round is a repeat: that finding is
+carried, not posted again. Carried too is every prior finding a usable finder ruled
+`still_open`; the card lists them apart from the new findings, and the hidden block
+holds them for the next round. It writes verdict.json (what _publish.py posts), with
+the Scope line scope.json recorded, and renders card.md from it, every model field
+escaped (esc).
 """
 
 import collections
@@ -69,7 +76,7 @@ RANK = ("pre-existing", "nit", "warn", "red")
 IMPORTANT = ("red", "warn")
 # A finding's text fields, each required, and the optional ones.
 TEXT = ("file", "sev", "class", "problem", "action", "refutation")
-OPTIONAL_TEXT = ("prior", "via")
+OPTIONAL_TEXT = ("via",)
 SIDES = ("head", "base")
 FIELDS = (*TEXT, *OPTIONAL_TEXT, "side", "line", "missed")
 # One field longer than this is not a finding line; GitHub caps a whole review at 65536.
@@ -82,12 +89,14 @@ PR_TEXT = ("PR title", "PR body")
 # Classes whose site is outside the diff by definition (rules.md K2, K3, K8): such a
 # site is taken when `via` names the file of this round that makes it wrong.
 OUTSIDE = ("K2", "K3", "K8")
+# The one class whose site may be on the base tip: a caller the base gained (rules.md K3).
+BASE_SIDE = "K3"
 ANSWERS = ("Q1", "Q2", "Q3", "Q4", "Q5", "Q7.5")
 CHECKS = ("1", "2", "3", "4", "5", "6")
 TIERS = ("TIER1", "TIER2", "TIER3")
 STATUSES = ("COVERED", "GAP", "N/A")
 LEDGER = ("FIRE", "CLEAR", "N/A")
-VALIDATION = ("deterministic", "advisory")
+DISPOSITIONS = ("fixed", "still_open", "withdrawn")
 MAX_NITS = 3
 # From this round an Important finding still open asks for another approach.
 ROUND_CAP = 4
@@ -151,9 +160,10 @@ def read_bytes(path):
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as exc:
         raise PanelError(f"{name}: {exc.strerror}") from exc
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise PanelError(f"{name} is not a regular file")
     with os.fdopen(fd, "rb") as fh:
-        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-            raise PanelError(f"{name} is not a regular file")
         data = fh.read(MAX_FILE + 1)
     if len(data) > MAX_FILE:
         raise PanelError(f"{name} is over {MAX_FILE} bytes")
@@ -293,7 +303,7 @@ def out_of_scope(finding, rnd):
     where = finding["file"]
     if scope is None or where in scope or where in PR_TEXT:
         return []
-    if finding.get("missed") or finding.get("prior"):
+    if finding.get("missed"):
         return []
     span = "this round's delta" if rnd.delta is not None else "the PR's files"
     if finding["class"] not in OUTSIDE:
@@ -315,14 +325,15 @@ def problems(finding, rnd):
     if bad:
         return bad
     where, line, sev = finding["file"], finding.get("line"), finding["sev"]
-    side = finding.get("side")
-    missed, prior = finding.get("missed", False), finding.get("prior")
+    side, missed = finding.get("side"), finding.get("missed", False)
     if sev not in SEVERITY:
         bad.append(f"sev {sev!r} is not one of {', '.join(SEVERITY)}")
     if finding["class"] not in rnd.rules:
         bad.append(f"class {finding['class']!r} is not a rule derived for this PR")
     if not isinstance(side, str) or side not in SIDES:
         bad.append("side is not head or base")
+    elif side == "base" and finding["class"] != BASE_SIDE:
+        bad.append(f"only a {BASE_SIDE} caller is on the base tip")
     elif line is not None and type(line) is not int:
         bad.append("line is not a number or null")
     elif where in PR_TEXT:
@@ -336,8 +347,6 @@ def problems(finding, rnd):
         bad.append("missed is not true or false")
     elif missed and (sev not in IMPORTANT or rnd.number < 2):
         bad.append("`missed` is old code, Important, from round 2")
-    if prior is not None and prior not in rnd.prior:
-        bad.append(f"prior {prior!r} is not an open finding of the last round")
     return bad or out_of_scope(finding, rnd)
 
 
@@ -347,19 +356,12 @@ def ruled(ledger, cls):
     return entry.get("verdict") if isinstance(entry, dict) else None
 
 
-def card_problem(card, work):
+def card_problem(card):
     """Why card.json is unusable, or ''."""
     if not isinstance(card, dict) or not text(card.get("what")):
         return f"{CARD} needs `what`, one line"
-    v = card.get("validation")
-    if (
-        not isinstance(v, dict)
-        or v.get("tier") not in VALIDATION
-        or not text(v.get("text"))
-    ):
-        return f"{CARD} needs `validation` with a `tier` of {VALIDATION} and a `text`"
-    if v["tier"] == "deterministic" and not (work / "validation_report.json").is_file():
-        return "`deterministic` validation needs a validation_report.json in WORK"
+    if not text(card.get("validation")):
+        return f"{CARD} needs `validation`, one line"
     return ""
 
 
@@ -390,7 +392,7 @@ def core_problems(core, rnd):
     bad = []
     for path, entry in core.items():
         if path not in rnd.tiers:
-            bad.append(f"core_files has {path}, not a file of this PR")
+            bad.append(f"core_files has {path!r}, not a file of this PR")
         elif isinstance(entry, dict) and entry.get("tier") != rnd.tiers[path]:
             bad.append(
                 f"core_files[{path!r}] is {entry.get('tier')}, triage.py says "
@@ -400,12 +402,20 @@ def core_problems(core, rnd):
 
 
 def step_problems(steps, classes, rnd):
-    """What steps.json leaves undone: an answer, a check, a backbone file or a derived
-    rule without its entry, an entry for no file of the PR or at another tier, or a
-    rule ruled FIRE with no accepted finding of that class."""
+    """What steps.json leaves undone: a prior open finding without its disposition, an
+    answer, a check, a backbone file or a derived rule without its entry, an entry for
+    nothing asked (no file of the PR, at another tier, no prior id, a rule not derived),
+    or a rule ruled FIRE with no accepted finding of that class."""
     if not isinstance(steps, dict):
         return [f"{STEPS} is not an object"]
-    bad = entries(steps, "answers", ANSWERS, None)
+    bad = entries(steps, "priors", list(rnd.prior), {"disposition": DISPOSITIONS})
+    priors = steps.get("priors") if isinstance(steps.get("priors"), dict) else {}
+    bad += [
+        f"priors has {n!r}, not an open finding of the last round"
+        for n in priors
+        if n not in rnd.prior
+    ]
+    bad += entries(steps, "answers", ANSWERS, None)
     bad += entries(steps, "diagnostic", CHECKS, None)
     bad += entries(
         steps, "core_files", rnd.backbone, {"tier": TIERS, "status": STATUSES}
@@ -414,10 +424,12 @@ def step_problems(steps, classes, rnd):
     bad += entries(steps, "ledger", rnd.rules, {"verdict": LEDGER})
     ledger = steps.get("ledger") if isinstance(steps.get("ledger"), dict) else {}
     bad += [
-        f"ledger has {r}, not derived for this PR" for r in ledger if r not in rnd.rules
+        f"ledger has {r!r}, not derived for this PR"
+        for r in ledger
+        if r not in rnd.rules
     ]
     bad += [
-        f"{r} is FIRE with no accepted finding of that class"
+        f"{r!r} is FIRE with no accepted finding of that class"
         for r in ledger
         if ruled(ledger, r) == "FIRE" and r not in classes
     ]
@@ -428,7 +440,7 @@ def read_finder(finder, work, rnd):
     """(card, steps, [(line number, finding)], [rejections]) of one finder, each of its
     files read once; PanelError drops it."""
     card, steps = read_json(finder / CARD), read_json(finder / STEPS)
-    why = card_problem(card, work)
+    why = card_problem(card)
     if why:
         raise PanelError(why)
     ledger = steps.get("ledger") if isinstance(steps, dict) else None
@@ -456,28 +468,29 @@ def finding_line(finding):
         anchor += " (base tip)"
     out = f"{SEVERITY[finding['sev']]} {anchor} {esc(finding['problem'])}"
     out += f" {esc(finding['action'])}"
-    if finding.get("prior"):
-        out += f" (still open from [{esc(finding['prior'])}])"
     if finding.get("missed"):
         out += " (old code, missed in an earlier round)"
     return out + f" [{finding['id']}]"
 
 
-def review_line(posted, held):
-    """(verdict code, the card's Review line) from what is posted and held back."""
+def review_line(posted, held, still):
+    """(verdict code, the card's Review line) from what is posted, held back and still
+    open from an earlier round."""
     imp = sum(1 for f in posted if f["sev"] in IMPORTANT)
     nit = sum(1 for f in posted if f["sev"] == "nit")
     count = f"{imp} Important, {nit} Nit"
-    if any(f["sev"] == "red" for f in posted):
+    if still:
+        count += f"; {len(still)} still open from an earlier round"
+    if any(f.get("sev") == "red" for f in posted + still):
         code, line = "block", f"🔴 BLOCK — {count}"
-    elif imp or nit:
+    elif imp or nit or still:
         code, line = "needs_work", f"⚠️ NEEDS WORK — {count}"
     elif held:
         code = "not_verified"
         line = f"⏸ NOT VERIFIED — {len(held)} finding(s) held back, none posted"
     else:
         code, line = "lgtm", "✅ LGTM — 0 Important, 0 Nit, nothing to fix"
-    if held and (imp or nit):
+    if held and (imp or nit or still):
         line += f"; {len(held)} more held back"
     return code, f"Review: {line}"
 
@@ -489,10 +502,9 @@ def coverage(facts):
     return f"Coverage: {facts['coverage']}" if facts.get("coverage") else None
 
 
-def verdict_of(rnd, card, findings, held, notes, carry):
+def verdict_of(rnd, card, findings, held, still, notes, carry):
     """The verdict as data: everything the card and the posted review show."""
-    code, review = review_line(findings, held)
-    v = card["validation"]
+    code, review = review_line(findings, held, still)
     return {
         "pr": rnd.meta.get("number"),
         "head": rnd.meta.get("headRefOid"),
@@ -502,9 +514,10 @@ def verdict_of(rnd, card, findings, held, notes, carry):
         "what": esc(card["what"]),
         "coverage": coverage(rnd.facts),
         "scope": rnd.kept.get("line"),
-        "validation": f"Validation ({v['tier']}): {esc(v['text'])}",
+        "validation": f"Validation: {esc(card['validation'])}",
         "notes": list(notes),
         "findings": [dict(f, text=finding_line(f)) for f in findings],
+        "still_open": [still_line(f) for f in still],
         "carry": carry,
     }
 
@@ -529,6 +542,19 @@ def carried(body):
     return data if isinstance(data, dict) else None
 
 
+def still_line(prior):
+    """One card line for a finding of an earlier round still open: its own words, as
+    that round's hidden block carried them, escaped."""
+    where = esc(str(prior.get("file")))
+    line = prior.get("line")
+    anchor = f"`{where}:{line}`" if type(line) is int else f"`{where}`"
+    sev = SEVERITY.get(prior.get("sev"), SEVERITY["warn"])
+    return f"{sev} {anchor} {esc(str(prior.get('problem')))} [{esc(str(prior['id']))}]"
+
+
+STILL_OPEN = "**Still open from an earlier round:**"
+
+
 def render_card(v):
     """card.md, from the verdict; its first line is the Review line with the count."""
     lines = [v["review"], "", f"**{v['what']}**", ""]
@@ -536,6 +562,8 @@ def render_card(v):
     lines += v["notes"]
     if v["findings"]:
         lines += [""] + [f["text"] for f in v["findings"]]
+    if v.get("still_open"):
+        lines += ["", STILL_OPEN] + v["still_open"]
     if v.get("carry"):
         lines += ["", carry_line(v["carry"])]
     return "\n".join(lines) + "\n"
@@ -570,7 +598,7 @@ def union(work, note, finders):
     except PanelError as exc:
         print(f"PANEL NOT RUN: {exc}")
         return 1
-    used, dropped, rejected, rows, first = [], {}, {}, [], None
+    used, dropped, rejected, rows, first, still = [], {}, {}, [], None, set()
     for k, name in enumerate(finders, 1):
         if not name:
             continue
@@ -583,6 +611,11 @@ def union(work, note, finders):
         used.append(str(finder))
         first = first or (card, steps)
         rows += found
+        still |= {
+            fid
+            for fid, entry in steps["priors"].items()
+            if entry["disposition"] == "still_open"
+        }
         if bad:
             rejected[finder.name] = bad
     write_jsonl(work / UNION, rows)
@@ -599,6 +632,8 @@ def union(work, note, finders):
         "rejected": rejected,
         "note": note,
         "round": rnd.number,
+        # A prior any usable finder ruled still open: one saying so is enough to carry it.
+        "still_open": sorted(still),
     }
     write_json(work / PANEL, panel)
     for name, why in dropped.items():
@@ -704,7 +739,8 @@ def own_outcome(f, cast, quorum):
 def decide(found, votes, quorum, prior):
     """([(finding, outcome, cast)], duplicate marks): outcome posted | killed | held |
     duplicate | repeat | dropped. A duplicate folds only into a posted finding, which
-    then takes the highest severity among the group's survivors."""
+    then takes the highest severity among the group's survivors; one that would be
+    posted and stands for an open prior finding is a repeat of it."""
     cast = {
         f["id"]: [v[f["id"]] for v in votes.values() if f["id"] in v] for f in found
     }
@@ -712,7 +748,7 @@ def decide(found, votes, quorum, prior):
     dups = {}
     for f in found:
         target = majority([b.get("duplicate_of") for b in cast[f["id"]]], quorum)
-        if target and target != f.get("prior"):
+        if target:
             dups[f["id"]] = target
     stands = {f["id"]: canonical(f["id"], dups) for f in found}
     group = collections.defaultdict(list)
@@ -732,7 +768,7 @@ def decide(found, votes, quorum, prior):
     for f in found:
         outcome, sev = final[f["id"]]
         top = stands[f["id"]]
-        if top in prior:
+        if top in prior and outcome == "posted":
             outcome = "repeat"
         elif top != f["id"] and final.get(top, ("",))[0] == "posted":
             outcome = "duplicate"
@@ -750,7 +786,7 @@ def cap_nits(posted):
     return kept, max(0, nits - MAX_NITS)
 
 
-def panel_notes(panel, rows, voted, sat, quorum, capped, posted):
+def panel_notes(panel, rows, voted, sat, quorum, capped, still):
     """The card's Panel line, and the round-cap line when it applies."""
     said = collections.Counter(out for _, out, _ in rows)
     line = f"Panel: {len(panel['finders'])} finder(s)"
@@ -767,20 +803,27 @@ def panel_notes(panel, rows, voted, sat, quorum, capped, posted):
     )
     for outcome, words in (
         ("duplicate", "folded into another"),
-        ("repeat", "restated an open finding without `prior`"),
+        ("repeat", "restated a finding still open"),
         ("dropped", "old code below Important"),
     ):
         line += f", {said[outcome]} {words}" if said[outcome] else ""
     line += f", {capped} Nit(s) over the cap of {MAX_NITS} not shown" if capped else ""
     notes = [line]
-    still = [f for f in posted if f.get("prior") and f["sev"] in IMPORTANT]
-    if panel["round"] >= ROUND_CAP and still:
+    if panel["round"] >= ROUND_CAP and any(f.get("sev") in IMPORTANT for f in still):
         notes.append(
             f"Round {panel['round']}: an Important finding is still open after "
             f"{panel['round'] - 1} rounds -- reconsider the approach rather than "
             "patch it again."
         )
     return notes
+
+
+def carried_priors(rnd, panel, dups, rows):
+    """The last round's open findings still open: ruled `still_open` by a usable finder
+    (panel.json, from union), or restated by a finding posted as their repeat."""
+    ids = set(panel.get("still_open") or [])
+    ids |= {canonical(f["id"], dups) for f, out, _ in rows if out == "repeat"}
+    return [rnd.prior[i] for i in sorted(ids) if i in rnd.prior]
 
 
 def not_run(work, why):
@@ -821,16 +864,17 @@ def gate(work, sat):
         {"seats": list(sat), "quorum": quorum, "void": void, "decided": decided},
     )
     voted = [name for name in sat if votes.get(name)]
-    notes = panel_notes(panel, rows, voted, sat, quorum, capped, posted)
+    still = carried_priors(rnd, panel, dups, rows)
+    notes = panel_notes(panel, rows, voted, sat, quorum, capped, still)
     keep = ("id", "file", "side", "line", "sev", "class", "problem")
     carry = {
         "v": 1,
         "pr": rnd.meta.get("number"),
         "head": rnd.meta.get("headRefOid"),
         "round": rnd.number,
-        "open": [{k: f.get(k) for k in keep} for f in posted],
+        "open": [{k: f.get(k) for k in keep} for f in posted + still],
     }
-    v = verdict_of(rnd, card, posted, held, notes, carry)
+    v = verdict_of(rnd, card, posted, held, still, notes, carry)
     write_verdict(work, v)
     if found and not voted:
         # Nothing is posted either way; red says the vote never happened, so the run

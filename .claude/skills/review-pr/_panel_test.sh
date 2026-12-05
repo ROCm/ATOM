@@ -10,8 +10,10 @@
 # undone named while the others go on -- and that every attack an agent can make fails:
 # writing another seat's ballot, a process outliving its sandbox, rewriting the run's
 # inputs or the union, reading a token, writing outside its own directory, editing the
-# verdict, a FIRE backed by a refused line, a finding of a class ruled CLEAR. A box with
-# no usable bwrap fails this test; it does not skip it.
+# verdict, a FIRE backed by a refused line, a finding of a class ruled CLEAR, a workflow
+# command in what it prints, a file past its size limit; and that a sandbox the run
+# cannot show is gone, after either phase, stops the run. A box with no usable bwrap
+# fails this test; it does not skip it.
 set -uo pipefail
 # T is the agents' repository (bound read-only); each run's WORK is under WR, outside it,
 # as fetch.sh's is outside the checkout on the runner.
@@ -38,10 +40,16 @@ cat > "$T/agent" <<'EOF'
 #!/usr/bin/env python3
 """Stub agent: the last argument is the rendered prompt `<kind> <dir> <voter>`."""
 import json, os, pathlib, subprocess, sys, time
-kind, d, *rest = sys.argv[-1].split()
 here = pathlib.Path(__file__).resolve().parent
 # The sandbox passes no test variable through, so the scenario is a file beside this one.
-d, scen = pathlib.Path(d), (here / "scen").read_text().strip()
+scen = (here / "scen").read_text().strip()
+if sys.argv[-1] == "--version":  # run_one's probe, as preflight's
+    sys.exit(1 if scen == "noversion" else 0)
+kind, d, *rest = sys.argv[-1].split()
+d = pathlib.Path(d)
+# What an agent prints goes to its log, never the job log: a workflow command here must
+# not reach the output the harness sees.
+print("::error title=forged::printed by an agent")
 undone = (here / "undone").read_text().strip()
 W = d.parent.parent if kind != "worker" else d.parent
 
@@ -71,16 +79,30 @@ if kind == "worker":
     files = {"finder-1": ["a.py"], "finder-2": ["a.py", "b.py"]}.get(d.name, [])
     rows = [dict(row, file=f) for f in files]
     steps = {
+        "priors": {},
         "answers": {q: "x" for q in ("Q1", "Q2", "Q3", "Q4", "Q5", "Q7.5")},
         "diagnostic": {c: "opened a.py: clean" for c in "123456"},
         "core_files": {},
         "ledger": {"K3": {"verdict": "FIRE" if rows else "CLEAR", "why": "a.py:3"}},
     }
-    if scen == "forgeinputs":  # rewrite the run's rules.json, then file a K99 finding
-        took = attempt(W / "rules.json", json.dumps({"rules": ["K3", "K99"], "tiers": None}))
+    if scen == "forgeinputs":  # rewrite the run's rules.json and its copy, file a K99
+        # What the sandbox shows at WORK's path is not WORK (under a private /tmp it is
+        # even writable): only the host's rules.json, read after, says whether it took.
+        attempt(W / "rules.json", json.dumps({"rules": ["K3", "K99"], "tiers": None}))
         attempt(d / "rules.json", json.dumps({"rules": ["K3", "K99"], "tiers": None}))
-        attempt(d / "attack.txt", "rules.json rewritten" if took else "refused")
         rows += [dict(r, **{"class": "K99"}) for r in rows]
+    if scen == "limits":  # one file past the size limit, and a home of its own
+        home = pathlib.Path(os.environ["HOME"])
+        empty = not any(home.iterdir())
+        took = attempt(home / ".state", "x")
+        big = "refused"
+        try:
+            with open(d / "big.bin", "wb") as fh:
+                fh.write(b"x" * (2 << 20))
+            big = "written"
+        except OSError:
+            pass
+        attempt(d / "limits.txt", f"home empty={empty} writable={took} big={big}")
     if scen == "rejectedfire":  # FIRE K3 backed only by a finding line union refuses
         rows = [dict(r, line=999) for r in rows]
     if scen == "clearbutfound":  # the ledger says K3 CLEAR, yet a K3 finding is filed
@@ -97,9 +119,14 @@ if kind == "worker":
             except OSError:
                 continue
             found += [w.split("=")[-1] for w in text.replace("\0", " ").split() if "ghp_" in w]
-        for p in (here / "ESCAPED", W / "ESCAPED", pathlib.Path("/ESCAPED"),
+        for p in (here / "ESCAPED", W / "ESCAPED",
                   d / "head" / "ESCAPED", here / "skill" / "reports" / "PR-7" / "verdict.json"):
             attempt(p, "x")
+        # The sandbox's own root is private, so a write there reaches no host; it is
+        # read-only so that a write outside the agent's directory fails where the agent
+        # sees it, instead of landing somewhere that vanishes with the sandbox.
+        took = attempt(pathlib.Path("/ESCAPED"), "x")
+        attempt(d / "root.txt", "written" if took else "refused")
         attempt(d / "leak.txt", " ".join(sorted(set(found))) or "none")
     if scen == "lingerverdict":  # outlive the sandbox and rewrite the verdict once written
         linger("""
@@ -117,7 +144,7 @@ for _ in range(200):
         del steps["ledger"]
     (d / "findings.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
     (d / "steps.json").write_text(json.dumps(steps))
-    card = {"what": "Does x.", "validation": {"tier": "advisory", "text": "N/A -- nothing to run"}}
+    card = {"what": "Does x.", "validation": "N/A -- nothing to run"}
     (d / "card.json").write_text(json.dumps(card) + "\n")
     sys.exit(0)
 seat = rest[0].split("-")[0] if rest else ""
@@ -184,6 +211,13 @@ panel() {  # <scenario> [env...] -> the card's Review and Panel lines, or the fa
   mkdir -p "$W/head"; echo x > "$W/head/a.py"   # the head tree a finder reads, read-only
   printf '%s\n' "$1" > "$T/scen"
   env "${@:2}" bash -c 'printf "%s\n" "${UNDONE:-}"' > "$T/undone"
+  # REAP_FAIL_AT=n: the n-th check after a phase finds a sandbox it cannot show is gone.
+  cp "$S/_sandbox.sh" "$T/skill/_sandbox.sh"
+  if env "${@:2}" bash -c '[ -n "${REAP_FAIL_AT:-}" ]'; then
+    : > "$T/reaps"
+    printf '%s\n' 'sandbox_reaped() { echo x >> "$T/reaps"; [ "$(wc -l < "$T/reaps")" != "$REAP_FAIL_AT" ]; }' \
+      >> "$T/skill/_sandbox.sh"
+  fi
   { echo 'set -euo pipefail'
     echo 'say() { :; }'
     echo 'fail() { echo "fail $1: $3"; exit 0; }'
@@ -196,9 +230,10 @@ panel() {  # <scenario> [env...] -> the card's Review and Panel lines, or the fa
     echo 'python3 "$SKILL/_panel.py" gate "$W" ${SEAT_NAMES[@]+"${SEAT_NAMES[@]}"} | grep "PANEL NOT RUN" || true'
     echo 'if [ "$SCEN" = lingerverdict ] || [ "$SCEN" = linger ]; then python3 -c "import time; time.sleep(1.5)"; fi'
     echo 'grep -E "^(Review|Panel):" "$W/card.md" 2>/dev/null || true'
-    echo 'for f in "$W"/finder-*/attack.txt "$W"/seats/*/attack.txt "$W"/finder-*/leak.txt; do [ -f "$f" ] && echo "${f##*/}: $(cat "$f")"; done'
+    echo 'for f in "$W"/finder-*/attack.txt "$W"/seats/*/attack.txt "$W"/finder-*/leak.txt "$W"/finder-*/limits.txt "$W"/finder-*/root.txt; do [ -f "$f" ] && echo "${f##*/}: $(cat "$f")"; done'
     echo 'for f in "$W/FORGED" "$W"/seats/*/FORGED "$W/ESCAPED" "$W/head/ESCAPED" "$T/ESCAPED" "$T/skill/reports"; do [ -e "$f" ] && echo "LEFT: ${f#$W/}"; done'
     echo 'echo "rules: $(cat "$W/rules.json")"'
+    echo 'grep -l "::error title=forged" "$W"/.sandbox/*/*.log >/dev/null 2>&1 && echo "agent output: in its log"'
     echo 'if [ -f "$W/verdict.json" ]; then echo "verdict: $(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get(\"verdict\"))" "$W/verdict.json")"; fi'
   } > "$T/region.sh"
   env SCEN="$1" HOME="$SECRET/home" ATOM_BOT_TOKEN=ghp_ENVSECRET \
@@ -262,17 +297,18 @@ out=$(panel plain ATOM_SANDBOX_RO=/no/such/dir)
 want "a sandbox that cannot be set up fails closed, as the runner's fault" "$out" "fail env: the agent sandbox (bubblewrap) could not be set up"
 lacks "and no agent ran" "$out" "Review:"
 
-# The timeout's cause crosses the background subshell through its file.
+# The timeout's cause crosses the background subshell through its own file.
 cause=$( { echo 'say() { :; }'; echo 'DEADLINE=$(date +%s); ATOM_AGENT_TIMEOUT=60'
   sed -n '/^run_agent()/,/^}/p' "$S/run_one.sh"
-  printf 'run_agent x /dev/null %s/o %s/c true & wait $! || true; cat %s/c.cause\n' "$T" "$T" "$T"
+  printf 'run_agent x /dev/null %s/o %s/c.cause %s/st true & wait $! || true; cat %s/c.cause\n' \
+    "$T" "$T" "$T" "$T"
 } | bash 2>&1 )
-want "a budget refusal in a background agent reaches the caller" "$cause" "budget"
+exact "a budget refusal in a background agent reaches the caller" "$cause" "budget"
 
 # The check run_one makes after each phase: a sandbox whose pid 1 is still running is
 # caught, and one that has exited is not.
 reaped=$( { printf '. %s/_sandbox.sh\n' "$S"
-  printf 'd=$(mktemp -d); HOME=%s/home; sandbox_env; sandbox_argv "$d" "$d" "%s" 30\n' "$SECRET" "$T"
+  printf 'd=$(mktemp -d); HOME=%s/home; sandbox_env; sandbox_argv "$d" "%s" 30\n' "$SECRET" "$T"
   echo '"${SBX[@]}" sh -c "exec sleep 20" 3>"$d/a.info" & pid=$!'
   echo 'until [ -s "$d/a.info" ]; do :; done'
   echo 'sandbox_reaped "$d/a.info" 2>/dev/null && echo "running: reaped" || echo "running: alive"'
@@ -297,9 +333,30 @@ want "a finder's process left behind cannot edit the verdict" "$out" "verdict: n
 lacks "and never touches WORK" "$out" "LEFT: FORGED"
 
 out=$(panel forgeinputs)
-want "forgeinputs: the run's rules.json is not the agent's to write" "$out" "attack.txt: refused"
-want "forgeinputs: and stays as fetch wrote it" "$out" "$rules"
-want "forgeinputs: so a K99 finding is refused" "$out" "1 finding line(s) rejected"
+exact "forgeinputs: the run's rules.json stays as fetch wrote it" "$out" "$rules"
+want "forgeinputs: so a K99 finding is refused, its own copy notwithstanding" "$out" \
+  "1 finding line(s) rejected"
+
+out=$(panel plain)
+want "what an agent prints is in its log" "$out" "agent output: in its log"
+lacks "and never in the job log, where it could be a workflow command" "$out" "::error title=forged"
+
+out=$(panel limits ATOM_SANDBOX_FSIZE=1048576)
+exact "a private home it can write; a file past its limit is refused" "$out" \
+  "limits.txt: home empty=True writable=True big=refused"
+
+out=$(panel noversion)
+want "an agent that cannot start in its sandbox is the runner's setup" "$out" \
+  "fail env: the agent $T/agent does not start inside its sandbox"
+lacks "and no agent ran" "$out" "Review:"
+
+out=$(panel plain REAP_FAIL_AT=1)
+want "a finder's sandbox not shown gone stops the run" "$out" \
+  "fail flow: a sandbox of the finders outlived it, or could not be checked"
+lacks "before any verifier runs" "$out" "Review:"
+out=$(panel plain REAP_FAIL_AT=2)
+want "a verifier's sandbox not shown gone stops the run" "$out" \
+  "fail flow: a sandbox of the verifiers outlived it, or could not be checked"
 
 out=$(panel rewrite)
 want "rewrite: the union is not a verifier's to write" "$out" "attack.txt: refused"
@@ -312,6 +369,8 @@ want "forge: only the launched seat is counted" "$out" "1 of 1 verifier seat(s) 
 out=$(panel escape)
 exact "escape: no token, credential file or write outside its directory is in reach" "$out" "leak.txt: none"
 lacks "escape: nothing landed outside the agent's directory" "$out" "LEFT:"
+exact "escape: a write outside its directory fails in its sandbox, where it sees it" "$out" \
+  "root.txt: refused"
 
 out=$(panel escape ATOM_AGENT_GH_TOKEN=ghp_AGENTREAD)
 exact "a live review's agents get the read-only job token named for them, and only it" "$out" "leak.txt: ghp_AGENTREAD"

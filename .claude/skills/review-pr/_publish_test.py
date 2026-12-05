@@ -12,7 +12,9 @@
   3. Nothing is left half-posted: a refusal after the pending review opens deletes it,
      and the step exits non-zero.
   4. Identity: the token must be ATOM_BOT_LOGIN's account, per GitHub, before anything
-     is opened.
+     is opened, and it reaches curl on stdin, never on its command line.
+  5. "Already posted" is decided from GitHub's structured fields of the bot's own
+     reviews and comments, every page of them; nobody else's text decides it.
 
 What is posted comes from verdict.json, which _panel.py writes; card.md is the archive.
 Nothing here touches the network: _api and _graphql are the fake's in every test.
@@ -20,6 +22,7 @@ Nothing here touches the network: _api and _graphql are the fake's in every test
 
 import json
 import pathlib
+import subprocess
 import sys
 
 import pytest
@@ -56,7 +59,7 @@ def verdict(findings, review="Review: ⚠️ NEEDS WORK — 1 Important, 0 Nit",
         "what": "One-sentence summary of what the PR does.",
         "coverage": "Coverage: 2 files / 66 added lines -- within one review pass",
         "scope": None,
-        "validation": "Validation (advisory): nothing ran here.",
+        "validation": "Validation: NOT RUN -- ships no test target",
         "notes": ["Panel: 1 finder(s); 1 of 1 verifier seat(s) voted (v1), 1 needed"],
         "findings": [row(*f, i) for i, f in enumerate(findings, 1)],
         "carry": None,
@@ -75,27 +78,46 @@ VERDICT = verdict(FINDINGS)
 
 class FakeGitHub:
     """GitHub's side: which (path, line) take a thread -- the diff's, as only GitHub
-    knows them -- who the token belongs to, and what it answers each call."""
+    knows them -- who the token belongs to, and what it answers each call. Lists come
+    a page at a time; a thread is added to the review whose GraphQL node id is given,
+    and to no other; only a pending review can be deleted."""
 
     def __init__(self, lines=(("atom/model_ops/moe.py", 23),), login="aiter-bot"):
         self.lines, self.login = set(lines), login
-        self.calls, self.reviews, self.pull = [], [], {"state": "open"}
+        self.calls, self.reviews, self.comments = [], [], []
+        self.pull = {"state": "open"}
         self.open_answer = {"id": 5, "node_id": "PRR_5"}
         self.submit_answer = {"html_url": "https://github.com/x/pull/9999#review-5"}
+        self.added, self.lost, self.unreadable, self.flaky = [], set(), set(), set()
+
+    def page(self, rows, path):
+        base, query = path.split("?")
+        args = dict(kv.split("=") for kv in query.split("&"))
+        if base in self.unreadable:
+            return {"message": "Server Error"}
+        n, size = int(args["page"]), int(args["per_page"])
+        return list(rows[(n - 1) * size : n * size])
 
     def api(self, path, method="GET", body=None):
         self.calls.append((method, path, body))
         if path == "pulls/9999":
             return self.pull
-        if path.startswith("pulls/9999/reviews?"):
-            return list(self.reviews)
-        if path.startswith("issues/9999/comments"):
-            return []
+        if method == "GET" and path.startswith("pulls/9999/reviews?"):
+            return self.page(self.reviews, path)
+        if method == "GET" and path.startswith("issues/9999/comments?"):
+            return self.page(self.comments, path)
         if (method, path) == ("POST", "pulls/9999/reviews"):
             return self.open_answer
         if (method, path) == ("POST", "pulls/9999/reviews/5/events"):
             return self.submit_answer
         if method == "DELETE":
+            rid = int(path.rsplit("/", 1)[1])
+            known = {r.get("id"): r for r in self.reviews}
+            if (
+                rid != self.open_answer.get("id")
+                and known.get(rid, {}).get("state") != "PENDING"
+            ):
+                return {"message": "Can not delete a non-pending pull request review"}
             return None
         raise AssertionError(f"unexpected call {method} {path}")
 
@@ -105,13 +127,40 @@ class FakeGitHub:
         return {"login": self.login}
 
     def graphql(self, query, variables):
+        if "path" not in variables:  # the review's threads, read back
+            self.calls.append(("READBACK", variables["review"], variables))
+            nodes = [a for a in self.added if variables["review"] == a["review"]]
+            return {"data": {"node": {"comments": {"nodes": nodes}}}}
         self.calls.append(("GRAPHQL", variables["path"], variables))
-        if (variables["path"], variables["line"]) in self.lines:
+        if variables["review"] != self.open_answer["node_id"]:
+            return {"data": None, "errors": [{"type": "NOT_FOUND", "path": ["node"]}]}
+        where = (variables["path"], variables["line"])
+        if where in self.lines:
+            self.added.append(
+                {
+                    "review": variables["review"],
+                    "path": where[0],
+                    "line": where[1],
+                    "body": variables["body"],
+                }
+            )
+            if where in self.lost:
+                return None  # added, and the answer lost on the way back
+            if where in self.flaky:  # added, and an error that names no field
+                return {"errors": [{"type": "RATE_LIMITED", "message": "slow down"}]}
             made = {"thread": {"id": "PRRT_1"}}
             return {"data": {"addPullRequestReviewThread": made}}
+        if where in self.lost:
+            return None  # not added, and no answer either
         return {
             "data": {"addPullRequestReviewThread": None},
-            "errors": [{"message": "Line could not be resolved"}],
+            "errors": [
+                {
+                    "type": "UNPROCESSABLE",
+                    "path": ["addPullRequestReviewThread"],
+                    "message": "Line could not be resolved",
+                }
+            ],
         }
 
     def writes(self):
@@ -182,6 +231,54 @@ def test_post_opens_a_pending_review_adds_threads_and_submits_a_comment(report, 
     assert gh.submitted()["event"] == "COMMENT"
     kinds = [c[0] for c in gh.writes()]
     assert kinds == ["POST", "GRAPHQL", "GRAPHQL", "POST"]
+    assert [c[2]["review"] for c in gh.calls if c[0] == "GRAPHQL"] == [
+        "PRR_5"
+    ] * 2, "a thread goes on the review GitHub opened, by its GraphQL node id"
+
+
+def test_a_thread_offered_by_the_rest_id_lands_nowhere(report, gh):
+    """GitHub's GraphQL takes the review's node id, never its REST id: with the REST
+    id the fake, as GitHub, adds no thread, and the finding goes in the summary."""
+    gh.open_answer = {"id": 5, "node_id": "PRR_5"}
+    real = _publish.add_thread
+    _publish.add_thread = lambda node, f: real(5, f)
+    try:
+        _, body = post(gh)
+    finally:
+        _publish.add_thread = real
+    assert gh.added == [] and "finding(s) posted inline" not in body
+
+
+def test_a_lost_answer_is_read_back_so_nothing_posts_twice(report, gh):
+    """GitHub added the thread and the answer was lost: the review's threads are read
+    back, the finding is inline, and it is not stated again in the summary."""
+    gh.lost = {("atom/model_ops/moe.py", 23)}
+    _, body = post(gh)
+    assert len(gh.added) == 1 and "1 finding(s) posted inline" in body
+    assert body.count("_FLYDSL_USE_HERD") == 1
+    assert [c[0] for c in gh.calls if c[0] == "READBACK"] == ["READBACK"]
+
+
+def test_an_error_that_is_not_a_refusal_is_read_back_too(report, gh):
+    """Only GitHub's error on the mutation's own field refuses the line; any other
+    error is no answer about it, and the thread it may have added is read back."""
+    gh.flaky = {("atom/model_ops/moe.py", 23)}
+    _, body = post(gh)
+    assert len(gh.added) == 1 and "1 finding(s) posted inline" in body
+    assert body.count("_FLYDSL_USE_HERD") == 1
+
+
+def test_a_lost_answer_for_a_thread_never_added_goes_in_the_summary(report, gh):
+    gh.lines, gh.lost = set(), {("atom/model_ops/moe.py", 23)}
+    _, body = post(gh)
+    assert gh.added == [] and "imports `_FLYDSL_USE_HERD`" in body
+
+
+def test_a_refusal_is_not_read_back(report, gh):
+    """GitHub's error on the mutation is its answer: no read-back for a refused line."""
+    gh.lines = set()
+    post(gh)
+    assert not [c for c in gh.calls if c[0] == "READBACK"]
 
 
 def test_no_source_line_can_make_it_approve_or_request_changes():
@@ -205,7 +302,7 @@ def test_github_decides_which_findings_are_threads(report, gh):
 
 def test_a_line_whose_text_starts_like_a_diff_header_is_any_other_line(report, gh):
     """No diff is parsed here, so an added line reading `++ x` is not misread: GitHub
-    says whether line 2 of doc.md is in the diff (hostile4/hunk_probe.py)."""
+    says whether line 2 of doc.md is in the diff."""
     gh.lines = {("doc.md", 2)}
     write_report(report, verdict([("doc.md", 2, "warn", "the ++ counter is wrong.")]))
     _, body = post(gh)
@@ -294,12 +391,33 @@ def test_a_review_github_will_not_open_posts_nothing(report, gh, capsys):
     assert "GitHub opened no review" in capsys.readouterr().out
 
 
+def bot_review(rid, state, head=HEAD, login="aiter-bot", body=""):
+    return {
+        "id": rid,
+        "state": state,
+        "commit_id": head,
+        "user": {"login": login},
+        "body": body,
+    }
+
+
 def test_a_pending_review_left_behind_is_deleted_first(report, gh):
-    gh.reviews = [{"id": 3, "state": "PENDING", "body": ""}]
+    gh.reviews = [bot_review(3, "PENDING")]
     post(gh)
     writes = [c[:2] for c in gh.writes()]
     assert writes[0] == ("DELETE", "pulls/9999/reviews/3")
     assert writes[1] == ("POST", "pulls/9999/reviews")
+
+
+def test_only_the_bots_pending_review_is_deleted(report, gh):
+    """A submitted review is never deleted (GitHub refuses it too), and nobody else's
+    review is the bot's to delete; the pending one is found on any page."""
+    old = "e" * 40
+    gh.reviews = [bot_review(i, "COMMENTED", head=old) for i in range(10, 160)]
+    gh.reviews += [bot_review(7, "PENDING", login="someone"), bot_review(3, "PENDING")]
+    post(gh)
+    deleted = [c[1] for c in gh.calls if c[0] == "DELETE"]
+    assert deleted == ["pulls/9999/reviews/3"]
 
 
 # ------------------------------------------------------------ identity
@@ -333,14 +451,35 @@ def test_no_token_posts_nothing(report, gh, monkeypatch, capsys):
     assert "no token" in capsys.readouterr().out
 
 
-def test_the_token_file_is_read_when_no_token_is_set(tmp_path, monkeypatch):
+def test_the_token_file_is_read_as_a_credential_store(tmp_path, monkeypatch):
+    """Each line a URL, the token the github.com password: not the first thing that
+    looks like a token, and not another host's."""
     f = tmp_path / "creds"
-    f.write_text("https://aiter-bot:ghp_abc123@github.com\n", encoding="utf-8")
+    f.write_text(
+        "# ghp_comment_not_a_token\n"
+        "https://bot:ghp_abc123@github.com\n"
+        "https://bot:ghp_elsewhere@gitlab.example.com\n",
+        encoding="utf-8",
+    )
     monkeypatch.delenv("ATOM_BOT_TOKEN", raising=False)
     monkeypatch.setenv("ATOM_BOT_TOKEN_FILE", str(f))
     assert _publish._token() == "ghp_abc123"
     monkeypatch.setenv("ATOM_BOT_TOKEN", "ghp_env")
     assert _publish._token() == "ghp_env"
+
+
+def test_the_token_reaches_curl_on_stdin_not_its_command_line(monkeypatch):
+    seen = {}
+
+    def run(cmd, **kw):
+        seen.update(cmd=cmd, input=kw.get("input"))
+        return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(_publish, "TOK", "ghp_SECRET")
+    monkeypatch.setattr(_publish.subprocess, "run", run)
+    _publish._curl("https://api.github.com/user", "GET", None)
+    assert not any("ghp_SECRET" in a for a in seen["cmd"])
+    assert "@-" in seen["cmd"] and seen["input"] == "Authorization: token ghp_SECRET\n"
 
 
 # ------------------------------------------------------------ what is posted
@@ -394,8 +533,47 @@ def test_card_md_is_not_rewritten(report, gh):
     assert (report / "card.md").read_text(encoding="utf-8") == before
 
 
-def test_a_marker_in_a_review_or_comment_under_any_former_login_counts(report, gh):
-    old = _identity.KNOWN[1]
-    assert old != _publish.BOT
-    gh.reviews = [{"body": f"x <!-- {old} review pr=9999 head={HEAD} -->"}]
+# ------------------------------------------------------------ already posted
+
+
+def test_the_bots_review_at_this_head_is_already_posted_on_any_page(report, gh):
+    gh.reviews = [bot_review(i, "COMMENTED", head="e" * 40) for i in range(150)]
+    gh.reviews.append(bot_review(999, "COMMENTED"))
     assert _publish.decide("9999")[0] == "SKIP"
+    gh.reviews[-1] = bot_review(999, "PENDING")
+    assert _publish.decide("9999")[0] == "POST", "a pending review was never posted"
+
+
+def test_the_bots_comment_with_its_marker_is_already_posted(report, gh):
+    """The bot once posted its card as an issue comment: its own marker there counts."""
+    mark = f"<!-- aiter-bot review pr=9999 head={HEAD} -->"
+    gh.comments = [{"user": {"login": "someone"}, "body": "hi"}] * 120
+    gh.comments.append({"user": {"login": "aiter-bot"}, "body": f"card {mark}"})
+    assert _publish.decide("9999")[0] == "SKIP"
+
+
+@pytest.mark.parametrize("where", ["review", "comment"])
+def test_a_marker_anyone_else_types_is_not_posted(report, gh, where):
+    """The forged-marker attack: a stranger's review or comment that carries the bot's
+    marker for this head, or a former bot login's, does not stop the review."""
+    for who in ("stranger", _identity.KNOWN[1]):
+        body = f"<!-- aiter-bot review pr=9999 head={HEAD} -->"
+        if where == "review":
+            gh.reviews = [bot_review(1, "COMMENTED", login=who, body=body)]
+        else:
+            gh.comments = [{"user": {"login": who}, "body": body}]
+        assert _publish.decide("9999")[0] == "POST"
+
+
+def test_a_list_that_cannot_be_read_counts_as_posted(report, gh):
+    """Fail closed: a page that does not come back never posts a second review."""
+    gh.unreadable = {"issues/9999/comments"}
+    assert _publish.decide("9999")[0] == "SKIP"
+
+
+def test_the_summary_lists_what_is_still_open_apart(report, gh):
+    still = ["⚠️ `a.py:3` a.py drops the guard. [r1.1.1]"]
+    write_report(report, verdict(FINDINGS, still_open=still))
+    _, body = post(gh)
+    assert body.index(_panel.STILL_OPEN) < body.index("[r1.1.1]")
+    assert body.index("[r1.1.1]") < body.index("<!-- aiter-bot review")

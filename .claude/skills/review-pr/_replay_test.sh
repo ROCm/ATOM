@@ -4,9 +4,9 @@
 # Copyright (c) 2026 ATOM Project Contributors
 # Run fetch.sh's REAL replay-repo block (bytes extracted by its markers) on a checkout that
 # has a later main, a later branch, tags (one on the replayed base, which a fetch would
-# follow), a FETCH_HEAD, eval cases and archived reports, and assert the repository the
-# agents get holds only what the replayed head and the base tip of that time reach, and
-# nothing in it names the checkout it came from.
+# follow), a FETCH_HEAD, eval cases, tests and archived reports, and assert the repository
+# the agents get holds only what the replayed head and the base tip of that time reach,
+# the skill as it ships, and nothing that names the checkout it came from.
 set -uo pipefail
 S="$1"; T=$(mktemp -d); fails=0
 g() { git -C "$1" -c user.name=t -c user.email=t@t "${@:2}"; }
@@ -22,7 +22,9 @@ ANSWER=$(g "$P" rev-parse HEAD)
 g "$P" checkout -q main; g "$P" tag v9 "$LATER"; g "$P" tag v1 "$BASE"
 printf '%s\t\tbranch main\n' "$LATER" > "$P/.git/FETCH_HEAD"
 mkdir -p "$P/.claude/skills/review-pr/evals"
-cp "$S/SKILL.md" "$P/.claude/skills/review-pr/"; echo key > "$P/.claude/skills/review-pr/evals/cases.yaml"
+cp "$S/SKILL.md" "$S/_asof.py" "$S/_scope.py" "$S/_panel.py" "$S/_identity.py" "$S/_panel_test.py" \
+  "$P/.claude/skills/review-pr/"
+echo key > "$P/.claude/skills/review-pr/evals/cases.yaml"
 mkdir -p "$P/.claude/skills/review-pr/reports/PR-1"; echo verdict > "$P/.claude/skills/review-pr/reports/PR-1/card.md"
 WORK="$T/review-pr-abc123"; mkdir -p "$WORK"
 { echo 'set -euo pipefail'
@@ -53,6 +55,8 @@ check "the temporary refs are gone from the checkout" \
   "$(g "$P" for-each-ref refs/review-pr-replay | wc -l)" "0"
 check "the skill is copied in" "$([ -f "$R/.claude/skills/review-pr/SKILL.md" ] && echo yes)" "yes"
 check "its eval cases are not" "$([ -e "$R/.claude/skills/review-pr/evals" ] && echo yes || echo no)" "no"
+check "nor its tests, which may name a case" \
+  "$([ -e "$R/.claude/skills/review-pr/_panel_test.py" ] && echo yes || echo no)" "no"
 check "nor its archived reports" "$([ -e "$R/.claude/skills/review-pr/reports" ] && echo yes || echo no)" "no"
 check "nothing in its .git names the checkout (no reflog, no remote, no FETCH_HEAD)" \
   "$(grep -rlF "$P" "$R/.git" | wc -l | tr -d ' ')" "0"

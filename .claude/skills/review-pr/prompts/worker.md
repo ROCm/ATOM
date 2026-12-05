@@ -33,44 +33,35 @@ The Step 8 output rules are reproduced verbatim below, because the most-violated
 - `red`/`warn` (🔴/⚠️) are Important, `nit` (📝) a Nit (at most three are posted),
   `pre-existing` a defect already on main, which never decides the verdict. Formatting
   or naming taste is not a finding.
-- `validation` is mandatory: its `tier` (`deterministic` or `advisory`) and `text` render
-  as `Validation (<tier>): <text>`. Never omit it: silence on it reads as clearance.
+- `validation` is mandatory, one line; it renders as `Validation: <validation>`. Never
+  omit it: silence on it reads as clearance.
 
 The card as `_panel.py` renders it (`verdict.json` holds the same, as data):
 ```
-Review: [✅ LGTM — 0 Important, 0 Nit, nothing to fix | ⚠️ NEEDS WORK — <n> Important, <m> Nit | 🔴 BLOCK — <n> Important, <m> Nit | ⏸ NOT VERIFIED — <k> finding(s) held back, none posted]
+Review: [✅ LGTM — 0 Important, 0 Nit, nothing to fix | ⚠️ NEEDS WORK — <n> Important, <m> Nit | 🔴 BLOCK — <n> Important, <m> Nit | ⏸ NOT VERIFIED — <k> finding(s) held back, none posted][; <j> still open from an earlier round]
 
 **[what]**
 
 Coverage: [rules.json's coverage verdict]
 Scope: [the scope gate's, with the round and the range it read]
-Validation (deterministic): [<verdict> — target, exact runtime, skipped-stage evidence | N/A — no runtime surface changed | NOT RUN — <reason>]
-  ...or, with no $WORK/validation_report.json and a run you READ (CI at this head, the PR's own numbers):
-Validation (advisory): [<the run> — <where: CI job and run id at this head, or the PR's posted numbers> | N/A — ... | NOT RUN — ...]
+Validation: [<the run you read> — <where: CI job and run id at this head, or the PR's posted numbers> | N/A — no runtime surface changed | NOT RUN — <reason>]
 Panel: [finders, verifier seats, and how many findings were posted, killed, held back]
 
 🔴 `file:line` [problem] [action] [r<round>.<finder>.<n>]
+
+**Still open from an earlier round:**
+⚠️ `file:line` [problem, as that round posted it] [r<round>.<finder>.<n>]
 ```
 
-**`(deterministic)` is a claim about where the evidence came from, not how careful you
-were — write it only when `$WORK/validation_report.json` exists.** Only `fetch.sh` writes
-that file, after its own identity gate confirms `repo.head`/`repo.base`/`patch_sha256`
-match this exact PR; `union` refuses the `deterministic` tier without it.
-**`validate-atom-pr` exists, but `REVIEW_AUTO_VALIDATE` is 0 by default, so that file is usually absent.**
-You run nothing: no build, no test, no benchmark. A run you READ — a CI job at this head,
-or the numbers the PR posts — is `Validation (advisory): <the run> — <where>`, never
-`(deterministic)`.
-
-**Pick exactly one state per tier, never blend them:**
-- exact-head report in `$WORK/validation_report.json` → `(deterministic)`: verdict plus
-  target/runner/arch and skipped stages. No such report but a run you read →
-  `(advisory)`: which run and where — not a finding, not clearance either.
-- triage decided no runtime surface changed → `N/A — no runtime surface changed` (either
-  tier); never `NOT RUN` here, there is no gap to report.
-- required but no target/report exists (the common case in P0), or one existed but the
-  run itself couldn't happen (no idle GPU, validator missing, disabled) → `NOT RUN —
-  <reason>`, e.g. `NOT RUN — ships no test target` or `NOT RUN — no validator yet`; an
-  environment gap, not a PR defect.
+**You run nothing: no build, no test, no benchmark.** The evidence is a run someone else
+made that you READ — a CI job at this head (K5), or the numbers the PR posts. Pick
+exactly one state, never blend them:
+- a run you read → `<the run> — <where>`: not a finding, not clearance either.
+- triage decided no runtime surface changed → `N/A — no runtime surface changed`; never
+  `NOT RUN` here, there is no gap to report.
+- required but no run at this head exists → `NOT RUN — <reason>`, e.g. `NOT RUN — ships
+  no test target`: a gap in the evidence, which an action may ask the author to fill
+  with ONE run.
 - `N/A` and `NOT RUN` are different facts, never merge them into one word: `N/A` = nothing
   to validate, `NOT RUN` = something should have been validated and wasn't.
 
@@ -118,8 +109,8 @@ capped, at three. Dropping a real finding to hit a number is the one trade this 
 `rules_expanded.txt`, `applies.txt`, `merge_target.txt`, `guards.txt`, `siblings.txt`, `symbols.txt`,
 `twins.txt`, `test_quality.txt`, `kernel_tests.txt`, `ci_coverage.txt`, `perf_claims.txt`,
 `comment_only.txt`, `flydsl_bounds.txt`, `validation_requirement.json`, `scope.json`,
-`auto_validation_outcome.txt`, `reviews.jsonl`, `review_comments.json`, `prior.jsonl` (the
-last round's open findings; empty in round 1), `rules.json`, and — only when a guard or an
+`reviews.jsonl`, `review_comments.json`, `prior.jsonl` (the last round's open findings,
+each of which your steps' `"priors"` disposes of; empty in round 1), `rules.json`, and — only when a guard or an
 API signature actually changed — `evidence.txt`, in a later round `range_diff.txt`, plus
 `merge-target/` (the base-side worktree) and `head/` (the PR head file tree).
 Step 1 prints the list it actually wrote; that print is the authority, and `check_prompts.py`

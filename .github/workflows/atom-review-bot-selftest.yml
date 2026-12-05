@@ -10,11 +10,14 @@ on:
       - '.claude/skills/review-pr/**'
       - '.claude/skills/validate-atom-pr/**'
       - '.github/workflows/atom-review-bot*.yml'
+      - 'REVIEW.md'
   push:
     branches: [main]
     paths:
       - '.claude/skills/review-pr/**'
       - '.claude/skills/validate-atom-pr/**'
+      - '.github/workflows/atom-review-bot*.yml'
+      - 'REVIEW.md'
 
 permissions:
   contents: read
