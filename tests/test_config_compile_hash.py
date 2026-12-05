@@ -123,3 +123,23 @@ def test_hash_changes_with_the_m3_mxfp8_hand_offs(monkeypatch):
     monkeypatch.setattr(config, "_m3_pull_mxfp8", lambda: True)
     pull = _hash()
     assert len({base, qout, pull, _hash(enable_tbo=True)}) == 4
+
+
+def test_m3_attn_qout_factor_is_off_under_tr_hybrid(monkeypatch):
+    # TR_HYBRID token graphs keep the bf16 o_proj hand-off (_attn_qout), and the
+    # compilation config's own hash does not carry the cudagraph mode: the factor
+    # is the resolved decision, so FULL_DECODE_ONLY and FULL_AND_TR_HYBRID differ.
+    from atom import config
+    from atom.config import CUDAGraphMode
+
+    def cc(mode):
+        return SimpleNamespace(cudagraph_mode=mode, compute_hash=lambda: "cc")
+
+    monkeypatch.setattr(config, "_m3_pull_mxfp8", lambda: False)
+    monkeypatch.setattr(config, "_m3_attn_qout_kernel", lambda: True)
+    full = _hash(compilation_config=cc(CUDAGraphMode.FULL_DECODE_ONLY))
+    hybrid = _hash(compilation_config=cc(CUDAGraphMode.FULL_AND_TR_HYBRID))
+    assert full != hybrid
+    monkeypatch.setattr(config, "_m3_attn_qout_kernel", lambda: False)
+    # with the hand-off off either way, the mode alone does not split the key
+    assert _hash(compilation_config=cc(CUDAGraphMode.FULL_DECODE_ONLY)) == hybrid

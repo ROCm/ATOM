@@ -4151,8 +4151,17 @@ class Config:
         # o_proj input (TP4 where aiter's decode attention writes it: an
         # oproj_input op, x_scale into o_proj) and the AR + norm's for QKV
         # (aiter's opt-in pull MXFP8 kernels: a three-output norm, x_scale into qkv).
+        # Resolved as MiniMaxM3SparseAttention._attn_qout decides it from the config:
+        # TP4, the kernel, and no TR_HYBRID token graphs (which keep the bf16
+        # hand-off; CompilationConfig's hash does not carry the cudagraph mode).
+        # KV dtype, SP and indexer CP are factors of their own.
+        mode = getattr(
+            getattr(self, "compilation_config", None), "cudagraph_mode", None
+        )
         factors.append(
-            getattr(self, "tensor_parallel_size", None) == 4 and _m3_attn_qout_kernel()
+            getattr(self, "tensor_parallel_size", None) == 4
+            and not (bool(mode) and mode.uses_tr_hybrid())
+            and _m3_attn_qout_kernel()
         )
         factors.append(_m3_pull_mxfp8())
         # TBO keeps that norm bf16 (MiniMaxM3DecoderLayer._fused_ar_mxfp8), so
