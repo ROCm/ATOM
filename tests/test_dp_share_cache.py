@@ -118,6 +118,8 @@ def _bare_mgr(n=2):
     mgr.local_engine_count = n
     mgr._rank_tokens = [0] * n
     mgr._seq_load = {}
+    mgr._rank_ctx = [0] * n
+    mgr._seq_ctx = {}
     mgr._lb_lock = Lock()
     mgr._backlog = BacklogLedger(n)
     return mgr
