@@ -93,6 +93,9 @@ def swiglu_oai_mxfp8_w4(gate_up: torch.Tensor, alpha, beta, limit):
             float(beta),
             0.0 if limit is None else float(limit),
             has_limit=limit is not None,
-            num_warps=4,
+            # 8 over 4 on gfx950 (32x256 fp32 gate and up a program): faster at
+            # I 3072 for every M 1024-16384 (0.5-6%), at I 12288 except M 4096
+            # (+3.5%) and 16384 (+0.8%); I 3072 runs in 57 of M3.1's 60 layers.
+            num_warps=8,
         )
     return y, s
