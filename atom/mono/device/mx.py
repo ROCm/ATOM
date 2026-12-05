@@ -20,6 +20,7 @@ from flydsl.expr.typing import T, as_ir_value
 
 from atom.model_ops.blockscale_kernels.quantization import AMAX_FLOOR_VALUE
 from atom.mono.device.ops import CM_NT
+from atom.mono.plan.tiles import atom_mxfp4_scale_index as scale_index  # noqa: F401
 
 AMAX_FLOOR = AMAX_FLOOR_VALUE
 # (bits(amax) + ROUND_BIAS) & EXP_MASK rounds amax to a power of two
@@ -79,14 +80,6 @@ def rcp_pow2(code):
     """1 / ``pow2(code)``, exact (code in [1, 253]): x times it is x / scale
     bit for bit, a multiply where the division is a dozen instructions."""
     return ((254 - code) << 23).bitcast(fx.Float32)
-
-
-def scale_index(row, col, cols):
-    """Byte of e8m0 scale (row, col) in aiter's ``shuffle_scale`` layout:
-    ``view(rows/32, 2, 16, cols/8, 2, 4).permute(0, 3, 5, 2, 4, 1)``."""
-    r32, a, b = row // 32, (row // 16) % 2, row % 16
-    c8, d, e = col // 8, (col // 4) % 2, col % 4
-    return ((((r32 * (cols // 8) + c8) * 4 + e) * 16 + b) * 2 + d) * 2 + a
 
 
 # 128-k steps of an FP4 tile (1 KB apart) within a load's 4 KB immediate offset
