@@ -4151,6 +4151,12 @@ class Config:
         # between runs would otherwise show up only as a cold compile, with no
         # error; logged at debug so two runs can be diffed.
         logger.debug("Compile cache HF architecture factor: %s", architecture_factor)
+        # Loaded extensions and the factors they supply (`atom.extensions`); nothing
+        # is appended without either, so a run without extensions keeps its key.
+        from atom import extensions
+
+        if (extension_key := extensions.compile_cache_key()) is not None:
+            factors.append(("extensions", extension_key))
 
         hash_str = hashlib.md5(
             str(factors).encode(), usedforsecurity=False
