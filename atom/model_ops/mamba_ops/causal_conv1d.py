@@ -616,6 +616,7 @@ def causal_conv1d_fn(
     block_size_to_align=0,
     metadata=None,
     validate_data=False,
+    token_tiles: bool = False,
 ):
     """support varlen + continuous batching when x is 2D tensor
 
@@ -673,6 +674,13 @@ def causal_conv1d_fn(
         The number of tokens already completed for each sequence
     block_size_to_align: int
         The block size to align the cached states to
+    token_tiles: bool
+        Run a prefix-cache-free prefill on aiter's token x channel tile conv
+        (``causal_conv1d_split_qkv_triton_tile_fn``; width 4 on its
+        sliding-window kernel), which reads and writes each sequence's state
+        at ``cache_indices``: the caller guarantees ``cache_indices_in`` holds
+        the same lines (no state fork). Kimi-K3's KDA opts in; other callers
+        keep the row kernel below.
 
     Returns (query, key, value): the conv output split along dim, shaped
     (cu_seq_len, k_dim_size), (cu_seq_len, k_dim_size) and
@@ -680,6 +688,27 @@ def causal_conv1d_fn(
     """
     if isinstance(activation, bool) and activation:
         activation = "silu"
+
+    if token_tiles and block_idx_last_scheduled_token is None:
+        from aiter.ops.triton.gated_delta_net.causal_conv1d_prefill import (
+            causal_conv1d_split_qkv_triton_tile_fn,
+        )
+
+        return causal_conv1d_split_qkv_triton_tile_fn(
+            x,
+            weight,
+            bias,
+            conv_states,
+            query_start_loc,
+            k_dim_size,
+            v_dim_size,
+            cache_indices=cache_indices,
+            has_initial_state=has_initial_state,
+            activation=activation,
+            pad_slot_id=pad_slot_id,
+            # aiter memoizes its 2D path's chunk schedule here, once a step
+            metadata=metadata,
+        )
 
     # Store original dtype to cast back at the end
     original_x_dtype = x.dtype
