@@ -2264,6 +2264,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             or self.fp8_activations
             or layer.apply_router_weight_on_input
         ):
+            # shortcut: a copy of the sum, 4-14 us (0.5-1.7% of the MoE) at
+            # 256-2048 rows on gfx950; `apply` writing into ``reduced`` needs an
+            # output buffer through it and aiter's fused_moe: do that if it grows.
             reduced.copy_(
                 self.apply(
                     layer,
