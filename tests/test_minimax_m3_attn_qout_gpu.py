@@ -26,10 +26,20 @@ import torch
 
 aiter = pytest.importorskip("aiter")
 
+
+def _kernel_served() -> bool:
+    """gfx950 with an aiter whose NVFP4 sparse decode takes ``quant_out`` (``attn_qout.kernel_served``)."""
+    if not torch.cuda.is_available():
+        return False
+    from atom.model_ops.minimax_m3 import attn_qout
+
+    return attn_qout.kernel_served()
+
+
+# An older aiter without ``quant_out`` keeps the bf16 hand-off in production; skip, not fail.
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or "gfx950" not in getattr(torch.cuda.get_device_properties(0), "gcnArchName", ""),
-    reason="needs gfx950",
+    not _kernel_served(),
+    reason="needs gfx950 and an aiter whose sparse_pa_nvfp4_decode takes quant_out",
 )
 
 LAYER = "model.layers.0.self_attn.attn"
