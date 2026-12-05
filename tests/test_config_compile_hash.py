@@ -59,13 +59,25 @@ def test_hash_changes_with_kv_cache_dtype():
     assert _hash(kv_cache_dtype="bf16") != _hash()
 
 
-def test_the_m3_tp_small_moe_switch_keys_the_compile_cache(monkeypatch):
-    # The switch changes the traced graph (the paired layers' input norm op):
-    # a restart with the other setting must not reuse the compiled artifact.
+def test_the_m3_tp_small_moe_dispatch_keys_the_compile_cache(monkeypatch):
+    # The dispatch changes the traced graph (the paired layers' input norm op)
+    # where it resolves: the switch on, `--moe-backend mega`, and an aiter with
+    # the small-M entries. A restart with another setting, or after an aiter
+    # upgrade, must not reuse the compiled artifact.
+    from atom import config
+
+    has = {"entries": True}
+    monkeypatch.setattr(config, "_aiter_has_tp_small_moe", lambda: has["entries"])
     monkeypatch.setenv("ATOM_M3_TP_SMALL_MOE", "1")
-    on = _hash()
+    on = _hash(moe_backend="mega")
+    has["entries"] = False
+    old_aiter = _hash(moe_backend="mega")
+    assert old_aiter != on
+    has["entries"] = True
     monkeypatch.setenv("ATOM_M3_TP_SMALL_MOE", "0")
-    assert _hash() != on
+    assert _hash(moe_backend="mega") == old_aiter
+    # Another backend never pairs: the switch does not move its hash.
+    assert _hash(moe_backend="standard") == _hash(moe_backend=None)
 
 
 def test_hash_ignores_settings_that_stay_out_of_the_graph():
