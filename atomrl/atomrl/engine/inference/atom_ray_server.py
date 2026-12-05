@@ -120,6 +120,7 @@ class ATOMRayServer:
 
         kwargs = dict(self.engine_kwargs)
         kwargs.setdefault("model", self.model_name)
+        self._normalize_speculative_config(kwargs)
         kwargs.setdefault("master_addr", self._get_node_ip())
         kwargs.setdefault("port", self._get_free_port())
         self._pin_cudagraph_mode(kwargs)
@@ -133,6 +134,43 @@ class ATOMRayServer:
             kwargs.get("online_quant_config"),
         )
         return True
+
+    @staticmethod
+    def _normalize_speculative_config(
+        kwargs: dict[str, Any],
+        *,
+        speculative_config_cls=None,
+    ) -> None:
+        """Translate CLI-style draft kwargs into ATOM's Config field.
+
+        ``AsyncLLMEngine`` accepts only fields declared on :class:`atom.config.Config`;
+        unlike the CLI parser, it does not translate ``method``/``draft_model``/
+        ``num_speculative_tokens`` itself.
+        """
+        method = kwargs.pop("method", None)
+        draft_model = kwargs.pop("draft_model", None)
+        num_speculative_tokens = kwargs.pop("num_speculative_tokens", None)
+        if not method:
+            if draft_model is not None or num_speculative_tokens is not None:
+                raise ValueError(
+                    "draft_model/num_speculative_tokens require a speculative method"
+                )
+            return
+        if "speculative_config" in kwargs:
+            raise ValueError(
+                "set either speculative_config or method/draft_model, not both"
+            )
+        if num_speculative_tokens is None or int(num_speculative_tokens) <= 0:
+            raise ValueError("num_speculative_tokens must be positive")
+        if speculative_config_cls is None:
+            from atom.config import SpeculativeConfig
+
+            speculative_config_cls = SpeculativeConfig
+        kwargs["speculative_config"] = speculative_config_cls(
+            method=str(method),
+            model=str(draft_model or kwargs["model"]),
+            num_speculative_tokens=int(num_speculative_tokens),
+        )
 
     @staticmethod
     def _is_no_eager(kwargs: dict[str, Any]) -> bool:

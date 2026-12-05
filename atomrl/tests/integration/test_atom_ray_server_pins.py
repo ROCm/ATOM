@@ -17,6 +17,7 @@ once ATOM's own default (release) was measured to work: see
 from __future__ import annotations
 
 import inspect
+from dataclasses import dataclass
 from pathlib import Path
 
 from atomrl.engine.inference.atom_ray_server import ATOMRayServer
@@ -32,6 +33,32 @@ def _server() -> ATOMRayServer:
 # not installed where these tests run. An already-resolved mode skips that, and
 # the sleep key is what is under test either way.
 _RESOLVED_MODE = object()
+
+
+def test_legacy_draft_kwargs_become_atom_speculative_config() -> None:
+    @dataclass
+    class FakeSpeculativeConfig:
+        method: str
+        model: str
+        num_speculative_tokens: int
+
+    kwargs = {
+        "method": "dspark",
+        "draft_model": "/models/dspark_qwen3_8b_block7",
+        "num_speculative_tokens": 7,
+    }
+
+    ATOMRayServer._normalize_speculative_config(
+        kwargs, speculative_config_cls=FakeSpeculativeConfig
+    )
+
+    assert kwargs == {
+        "speculative_config": FakeSpeculativeConfig(
+            method="dspark",
+            model="/models/dspark_qwen3_8b_block7",
+            num_speculative_tokens=7,
+        )
+    }
 
 
 def test_no_sleep_pin_is_supplied() -> None:
