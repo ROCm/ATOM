@@ -1232,16 +1232,17 @@ def fused_allreduce_gemma_rms_norm_quant(
 
 
 def fused_allreduce_gemma_rms_norm_mxfp8_supported(linear: nn.Module) -> bool:
-    """Whether aiter's AR + Gemma RMSNorm + MXFP8 op can feed ``linear``: this
-    is the arch it was validated on (its E4M3 / E8M0 bytes
-    equal the separate norm and ``quantize_fp8``), and ``linear`` reads native
-    E4M3FN with row-major group-32 E8M0 scales.
+    """Whether aiter's AR + Gemma RMSNorm + MXFP8 op can feed ``linear``: on
+    gfx1250, the arch it was validated on (its E4M3 / E8M0 bytes equal the
+    separate norm and ``quantize_fp8``), or where `fused_ar_mxfp8_served` (gfx950
+    TP4: the pull AR + Gemma RMSNorm writes the same bytes in its own launch),
+    and ``linear`` reads native E4M3FN with row-major group-32 E8M0 scales.
 
     Everything read here is fixed when the linear is built: ``LinearBase`` sets
     ``native_a8_group_rows`` only for native ``per_1x32`` E4M3FN and W4A8 FP4
     weights (never FNUZ), and the dtype check leaves out the FP4 ones."""
     return (
-        get_gfx_runtime() == "gfx1250"
+        (get_gfx_runtime() == "gfx1250" or fused_ar_mxfp8_served())
         and linear.native_a8_group_rows is not None
         and linear.params_dtype == torch.float8_e4m3fn
         and not linear.runs_bf16
@@ -1278,9 +1279,8 @@ def fused_ar_mxfp8_served() -> bool:
 def fused_allreduce_gemma_rms_norm_mxfp8_served(linear: nn.Module) -> bool:
     """`fused_ar_mxfp8_served` for ``linear``: it reads native E4M3FN with
     row-major group-32 E8M0 scales (`fused_allreduce_gemma_rms_norm_mxfp8_supported`'s
-    linear checks). For a caller whose linear has no other MXFP8 input path
-    that this would displace (the DSpark draft's layers; MiniMax-M3.1's target
-    QKV keeps its own chain on gfx950)."""
+    linear checks), for callers served on gfx950 TP4 only (the DSpark draft's
+    layers)."""
     return (
         fused_ar_mxfp8_served()
         and linear.native_a8_group_rows is not None
