@@ -371,6 +371,9 @@ class RLTrainer:
             "optimizer_offload": fsdp_cfg_dict.get("optimizer_offload", False),
             "grad_offload": fsdp_cfg_dict.get("grad_offload", False),
             "reshard_after_forward": fsdp_cfg_dict.get("reshard_after_forward", True),
+            "load_hf_shards_from_cpu": fsdp_cfg_dict.get(
+                "load_hf_shards_from_cpu", False
+            ),
             "model_dtype": master_dtype_str,
             "mixed_precision": {
                 "param_dtype": compute_dtype_str,
@@ -1860,7 +1863,16 @@ class RLTrainer:
 
         model_sd = payload.get("model_state_dict")
         if model_sd and self._actor_model is not None:
-            if self._is_distributed:
+            if getattr(self._engine, "uses_fsdp2_cpu_offload_policy", False):
+                from atomrl.engine.training.hf_shard_loader import (
+                    restore_offloaded_model_weights,
+                )
+
+                restore_offloaded_model_weights(self._actor_model, model_sd)
+                logger.info(
+                    "[rank %d] Restored CPU-offloaded FSDP2 model state.", self._rank
+                )
+            elif self._is_distributed:
                 try:
                     from torch.distributed.checkpoint.state_dict import (
                         StateDictOptions,
@@ -2339,6 +2351,11 @@ class RLTrainer:
         sd = self._actor_model.state_dict()
         cpu_state: dict[str, torch.Tensor] = {}
         for name, param in sd.items():
+            if (
+                isinstance(param, DTensor)
+                and param.device.type != param.device_mesh.device_type
+            ):
+                param = param.to(self._device, non_blocking=True)
             full = param.full_tensor() if isinstance(param, DTensor) else param
             full = full.detach()
             # Master weights are FP32; the rollout engine (vLLM) runs bf16, so
@@ -4359,6 +4376,9 @@ class RLTrainer:
                 )
 
             _do_engine_step = self._engine is not None
+            _cpu_shard_grads = getattr(
+                self._engine, "uses_fsdp2_cpu_offload_policy", False
+            )
 
             # PPO multi-epoch loop (verl/trainer/ppo/ray_trainer.py L1262-1271)
             for _epoch in range(_ppo_epochs):
@@ -4458,6 +4478,15 @@ class RLTrainer:
                     for p in self._actor_model.parameters():
                         if p.grad is not None:
                             _total_cnt += 1
+                            if _cpu_shard_grads:
+                                # The NaN check must stay local for offloaded gradients:
+                                # DTensor.any() would reduce CPU data on the GPU mesh.
+                                local_grad = p.grad.to_local()
+                                nan_mask = local_grad.isnan()
+                                if nan_mask.any():
+                                    _nan_cnt += 1
+                                    local_grad.masked_fill_(nan_mask, 0)
+                                continue
                             if p.grad.isnan().any():
                                 _nan_cnt += 1
                                 p.grad = torch.where(

@@ -33,11 +33,6 @@ import torch
 from torch import nn
 
 
-def _get_device_id() -> int:
-    local_rank = int(__import__("os").environ.get("LOCAL_RANK", 0))
-    return local_rank
-
-
 # Adapted from verl (https://github.com/verl-project/verl)
 # Original: verl/utils/fsdp_utils.py::offload_fsdp2_model_to_cpu
 @torch.no_grad()
@@ -53,8 +48,7 @@ def offload_fsdp_model_to_cpu(model: nn.Module, empty_cache: bool = True) -> Non
 @torch.no_grad()
 def load_fsdp_model_to_gpu(model: nn.Module) -> None:
     """Move an FSDP2-wrapped model back to GPU."""
-    device = _get_device_id()
-    model.to(device)
+    model.to(torch.device("cuda", torch.cuda.current_device()))
 
 
 # Adapted from verl (https://github.com/verl-project/verl)
@@ -119,6 +113,7 @@ def fsdp2_clip_grad_norm_(
         parameters = list(parameters)
     grads = [p.grad for p in parameters if p.grad is not None]
     total_norm = _get_total_norm(grads, norm_type, error_if_nonfinite, foreach)
-    total_norm = total_norm.to(_get_device_id(), non_blocking=True)
+    device = torch.device("cuda", torch.cuda.current_device())
+    total_norm = total_norm.to(device, non_blocking=True)
     _clip_grads_with_norm_(parameters, max_norm, total_norm, foreach)
     return total_norm

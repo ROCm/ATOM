@@ -440,8 +440,7 @@ def _apply_fsdp2_sharding(
     """
     import torch.distributed as dist
 
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    local_device = torch.device(f"cuda:{local_rank}")
+    local_device = torch.device("cuda")
 
     if not dist.is_initialized():
         # No process group: no sharding, but the model still has to live on the
@@ -451,9 +450,12 @@ def _apply_fsdp2_sharding(
 
     rank = dist.get_rank()
 
-    model.to(local_device)
-
     strategy = fsdp_config.get("strategy", "full_shard").lower()
+    # Meta parameters are materialized as local shards after fully_shard.
+    if strategy == "replicate" or not any(
+        param.is_meta for param in model.parameters()
+    ):
+        model.to(local_device)
 
     if strategy == "replicate":
         from torch.distributed._composable.replicate import replicate
@@ -600,6 +602,27 @@ class FSDP2Backend:
     ) -> nn.Module:
         """Apply Lumen FP8/norm optimizations before FSDP2 wrapping."""
         return _apply_lumen_fp8(model, quant_config or {})
+
+    @staticmethod
+    def apply_fsdp2_from_cpu(
+        model: nn.Module, fsdp_config: dict[str, Any]
+    ) -> nn.Module:
+        """Shard an initialized CPU model without moving full parameters to the GPU."""
+        from atomrl.engine.training.hf_shard_loader import (
+            load_cpu_parameter_shards,
+            move_cpu_parameters_to_meta,
+        )
+
+        sources = move_cpu_parameters_to_meta(model)
+        model = FSDP2Backend.apply_fsdp2(model, fsdp_config)
+        device = (
+            torch.device("cpu")
+            if fsdp_config.get("param_offload", False)
+            else torch.device("cuda", torch.cuda.current_device())
+        )
+        load_cpu_parameter_shards(model, sources, device)
+        logger.info("Loaded FSDP2 parameter shards from initialized CPU weights.")
+        return model
 
     @staticmethod
     def apply_fsdp2(model: nn.Module, fsdp_config: dict[str, Any] | None) -> nn.Module:
