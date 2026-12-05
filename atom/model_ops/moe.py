@@ -2255,13 +2255,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         writes each route's bf16 row, for the caller to sum in moe_reduction's
         order: True. Otherwise the summed output fills the first M*H elements:
         False. ``x_fp4`` / ``x_fp4_scale``: ``x`` in aiter's per-1x32 MXFP4."""
-        from aiter.fused_moe import (
-            _flydsl_v2_stage2_wrapper,
-            _mxfp4_a4w4_stage2_fw,
-            fused_moe_prepare_stage2,
-            fused_moe_run_stage2,
-        )
-
         m, h = x.shape
         reduced = routes.view(-1)[: m * h].view(m, h)
         if (
@@ -2285,6 +2278,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 )
             )
             return False
+        # Only here: the fallback above runs on any aiter.
+        from aiter.fused_moe import (
+            _flydsl_v2_stage2_wrapper,
+            _mxfp4_a4w4_stage2_fw,
+            fused_moe_prepare_stage2,
+            fused_moe_run_stage2,
+        )
+
         prequant = x_fp4 is not None
         inputs = fused_moe_prepare_stage2(
             x_fp4 if prequant else x,
@@ -5861,15 +5862,18 @@ class FusedMoE(torch.nn.Module):
         routes: torch.Tensor,
         allow_routes: bool,
     ) -> bool:
-        """`forward_impl`'s routing (TP1, no DP / EP / PCP), then
+        """`forward_impl`'s routing (`_route`; TP1, no DP / EP / PCP), then
         `Mxfp4MoEMethod.apply_tp1_routes`, which says what lands in ``routes``.
         Called inside the opaque `tp1_prefill.moe_ffn` op."""
-        topk_weights, topk_ids = self.quant_method.select_experts(
-            self, hidden_states, self._routing_logits(hidden_states, router_logits)
+        # `forward_impl`'s `_route` (no gather here, so it may place), so a
+        # change to routing reaches this path too.
+        topk_weights, topk_ids, placed = self._route(
+            hidden_states, self._routing_logits(hidden_states, router_logits), True
         )
-        topk_weights, topk_ids = self.quant_method.place_experts(
-            self, topk_weights, topk_ids
-        )
+        if not placed:
+            topk_weights, topk_ids = self.quant_method.place_experts(
+                self, topk_weights, topk_ids
+            )
         return self.quant_method.apply_tp1_routes(
             self,
             hidden_states,

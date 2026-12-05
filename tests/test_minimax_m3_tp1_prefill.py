@@ -822,7 +822,8 @@ def test_moe_route_rows_fold_to_the_generic_moe_output(dev, moe_layer, m, monkey
     lay = moe_layer.layer
     for seed in (0, 1):
         x, shared = _acts(m, 6144, seed, dev, 0.25), _acts(m, 6144, seed + 9, dev)
-        weights, ids = _routing(m, seed, two_hot=get_padded_M(m) < 4096)
+        two_hot = get_padded_M(m) < 4096
+        weights, ids = _routing(m, seed, two_hot=two_hot)
         want = fused_moe(
             x,
             lay.w13_weight,
@@ -840,6 +841,12 @@ def test_moe_route_rows_fold_to_the_generic_moe_output(dev, moe_layer, m, monkey
         )
         for prequant in (False, True):
             used, routes = _routes(moe_layer, x, weights, ids, prequant)
+            # Four-hot routing compares bytes only on the reduce GEMM2's route
+            # rows; its atomic-sum fallback adds them in any order.
+            assert used or two_hot, (
+                f"no route rows at m={m}: aiter has no MiniMax-M3.1 reduce row for "
+                "this bucket (ROCm/aiter#9060)"
+            )
             T._ROUTE_MODE[get_padded_M(m)] = used
             assert _bytes_equal(T.materialize(routes, shared), want * 2 + shared)
             if used:
