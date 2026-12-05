@@ -1,7 +1,7 @@
 //! With `--kv-events`, the KV event stream of each worker rank is followed from its
 //! registration to its removal, at the endpoint the worker reports for the rank at
 //! `/kv_event_sources` (ROCm/ATOM#3275; vLLM serves it too), and the rank reads meanwhile the store it
-//! reports offloading to.
+//! reports offloading to, and every store declared to the router that names it.
 
 use async_trait::async_trait;
 use tracing::warn;
@@ -90,10 +90,11 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
                 Some((&rank, source)) => {
                     let pool = worker.worker_type().as_metric_label();
                     monitor.attach(worker.url(), worker.model_id(), pool, rank, source.clone());
-                    if let (Some(storage), Some(offload)) =
-                        (&app_context.kv_storage, &source.offload)
-                    {
-                        storage.add(worker.url(), worker.model_id(), offload);
+                    if let Some(storage) = &app_context.kv_storage {
+                        if let Some(offload) = &source.offload {
+                            storage.add(worker.url(), worker.model_id(), offload);
+                        }
+                        storage.join(worker.url(), worker.model_id());
                     }
                 }
                 None => warn!(

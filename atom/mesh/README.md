@@ -295,7 +295,7 @@ Supported tool parsers: `json`, `python`, `xml`.
 | `POST` | `/flush_cache` | Flush cache across HTTP workers |
 | `GET` | `/get_loads` | Sample current worker loads |
 | `GET` | `/kv_events/sources` | With `--kv-events`: each followed worker rank's KV event stream and what it carried. A worker not followed, as with the engine's KV events off (`ATOM_KV_EVENTS_ENABLE`) or sources that cannot be read, has no row, as if not registered; the log says why |
-| `GET` | `/kv_storage/sources` | With `--kv-events`: each Mooncake Store the workers report offloading to, its readers, and each pool master's answer, asked meanwhile at `--mooncake-admin-port`: tainted or not. Also whether the store's lookup breaker is open (`breaker_open`) and how long its last lookup took (`last_lookup_us`): `false` and `null` until a lookup, as at `--kv-storage-weight` 0 |
+| `GET` | `/kv_storage/sources` | With `--kv-events`: each Mooncake Store the workers report offloading to and each store declared with `--kv-storage-source`, its readers, and each pool master's answer, asked meanwhile at `--mooncake-admin-port` or at the declared admin URL: tainted or not. Also whether the store's lookup breaker is open (`breaker_open`) and how long its last lookup took (`last_lookup_us`): `false` and `null` until a lookup, as at `--kv-storage-weight` 0 |
 
 ## Load balancing
 
@@ -306,7 +306,7 @@ Supported tool parsers: `json`, `python`, `xml`.
 | `cache_aware` | Prefix-tree matching for cache reuse, with configurable balance thresholds; with `--kv-events`, a request the router can tokenize goes by the blocks each worker's device cache holds, and with `--kv-storage-weight` by what its engine will load from the Mooncake Store it reads, at that weight per token, once one holds more of it than `cache_threshold`. Requests with media, imbalanced load and workers without indexed events stay on the tree |
 | `power_of_two` | Chooses the lighter of two randomly sampled workers, by the load the monitor samples from each worker: `num_tokens` from `/get_load` for SGLang, `/metrics` requests for ATOM, and `/metrics` requests with the KV cache usage as a tie-break for vLLM, per `url@rank`. A worker whose read fails falls back, with its pair, to the router's in-flight request counts |
 | `prefix_hash` | Consistent prefix hashing |
-| `agentic` | Prefill and regular pools. Lowest prefill cost: queued prefill tokens, plus the prompt tokens the worker's GPU cache does not hold (from `--kv-events`, or a text tree for requests the index cannot match), plus `--agentic-request-token-equivalent` (512) per in-flight request. See [agentic routing](docs/agentic_cost.md) |
+| `agentic` | Prefill and regular pools. Lowest prefill cost: queued prefill tokens, plus the prompt tokens the worker's GPU cache does not hold (from `--kv-events`, or a text tree for requests the index cannot match), plus `--agentic-request-token-equivalent` (512) per in-flight request. With `--kv-storage-weight`, a token its engine will load from the Mooncake Store it reads counts as held at that weight (0 by default). See [agentic routing](docs/agentic_cost.md) |
 
 In PD mode, use `--prefill-policy`, `--decode-policy` and `--encode-policy` for per-mode overrides.
 
@@ -337,6 +337,52 @@ blocks of the size the server reports. `/kv_events/sources` shows it as
 Until a store has named it, `kv_cache_group` is null and group 0 is followed, as of a
 server that names no kinds. A rank that starts over, after a restart, a lost connection
 or lost batches, names it anew.
+
+A store the engines share is not followed by events: the router asks the store what it
+holds of a prompt, by the keys its writer gives them. ATOM reports its Mooncake Store
+at `/kv_event_sources`. A vLLM engine does not report the store of its Mooncake Store
+connector, so the router is told of it with `--kv-storage-source`, once per store:
+
+```bash
+atomesh launch --backend vllm --kv-events --kv-storage-weight 0.9 --kv-storage-source \
+  '{"id": "p-store", "model": "<served model name>",
+    "backend": {"mooncake_admin": ["http://<master host>:<master --metrics_port>"]},
+    "key_rule": {"vllm_block": {"key_prefix": "<model dir>@tp_rank:0@pcp0@dcp0@pp_rank:0@group:<n>",
+                                "hash": "sha256", "seed": "<PYTHONHASHSEED>",
+                                "hash_block_tokens": <h>, "block_tokens": <b>}},
+    "readers": ["http://<prefill host>:*"]}' ...
+```
+
+The key rule is the engines': `key_prefix` is a key of the connector up to its last `@`
+(`[<cache_prefix>@]<model dir>@tp_rank:0@pcp0@dcp0@pp_rank:0@group:<n>`, `<model dir>`
+the last component of the model's path and `<n>` the stored group's number among those
+the connector stores), `hash` is `--prefix-caching-hash-algo` (`sha256`, vLLM's default,
+or `sha256_cbor`), `seed` the engines' `PYTHONHASHSEED` (leave it out where they set
+none), `block_tokens` the stored group's block size and `hash_block_tokens` the engine's
+hash block size: the same, unless the engine sets a `prefix_match_unit`. DeepSeek-V4.1
+with vLLM's defaults caches the prefix of one group, the fifth of its six: blocks and
+hash blocks of 128 tokens, and `group:0` in its keys. `lookahead_tokens`, 0 by default,
+is vLLM's `num_hash_lookahead_tokens`. `readers` lists the workers that read the store,
+by URL, `*` standing for any run of characters; only prefill and regular workers of the
+model are asked for. A text prompt's keys follow from its tokens; the engines must hash
+alike, so every one sets the same `PYTHONHASHSEED` or none. The connector's own events,
+of `medium` `cpu`, do not reach an engine's stream where it runs beside another
+connector, as the prefill engines of a P/D deployment have it; where they do, they stay
+dropped as `tier`.
+
+A declared store answers for engines whose KV neither ranks nor Store shards split and
+that cache the prefix of one group, as DeepSeek-V4.1 at TP1: such an engine writes one
+object a block, under one prefix. An engine with a Store TP, a TP-sharded model or
+several prefix-cacheable groups loads a block only when every one of its prefixes holds
+it, and a rule names one: the router would count blocks that engine does not load.
+Nothing checks a declared rule against the engines: a wrong `seed`, `hash` or
+`hash_block_tokens` shows as `miss` on every prompt. A request with a `cache_salt` is
+hashed by the engine with more than its tokens, and is asked by its tokens' keys, which
+the engine does not hold for it. A worker that reads several stores, the one it reports
+and those declared that name it, is counted the most any of them gives it. An engine may
+also let a short hit go: DeepSeek-V4.1's recomputes a hit, its device's and the store's
+together, that is no longer than the 128 tokens its sliding-window groups replay, and
+reports none of it cached, while the router counts that one block.
 
 `prefix_hash` routes on exact request tokens. Messages and Responses have no
 registered token-routing template, so under `prefix_hash` they return

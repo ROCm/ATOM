@@ -7,6 +7,7 @@ use crate::{
         RoutingMode, TokenizerCacheConfig,
     },
     core::ConnectionMode,
+    kv_storage::StorageSourceConfig,
     observability::metrics::PrometheusConfig,
     server::{ServerConfig, ServerTlsConfig},
 };
@@ -99,6 +100,13 @@ pub fn filter_decode_args_from(raw_args: &[String]) -> Vec<String> {
     }
 
     filtered_args
+}
+
+/// A `--kv-storage-source`: the store's JSON, checked.
+fn parse_storage_source(value: &str) -> Result<StorageSourceConfig, String> {
+    let source: StorageSourceConfig = serde_json::from_str(value).map_err(|e| e.to_string())?;
+    source.check()?;
+    Ok(source)
 }
 
 fn parse_fraction(value: &str) -> Result<f64, String> {
@@ -279,7 +287,8 @@ pub struct CliArgs {
     pub kv_events: bool,
 
     /// With --kv-events, the admin port (--metrics_port) of each master of the Mooncake
-    /// Store a worker offloads to; /kv_storage/sources shows every store and its pools
+    /// Store a worker reports offloading to; /kv_storage/sources shows every store and its
+    /// pools. A store declared with --kv-storage-source names its admin services itself
     #[arg(long, default_value_t = 9003, help_heading = "Routing Policy")]
     pub mooncake_admin_port: u16,
 
@@ -289,9 +298,20 @@ pub struct CliArgs {
     #[arg(long, default_value_t = 3, help_heading = "Routing Policy")]
     pub kv_storage_deadline_ms: u64,
 
+    /// With --kv-events, a store the workers read but do not report, as JSON; repeat it
+    /// for each store. For the store of vLLM's Mooncake Store connector:
+    /// {"id":"p-store","model":"<served model>","backend":{"mooncake_admin":["http://<master
+    /// host>:<its metrics port>"]},"key_rule":{"vllm_block":{"key_prefix":"<model
+    /// dir>@tp_rank:0@pcp0@dcp0@pp_rank:0@group:<the stored group's number>","hash":"sha256","seed":"<the
+    /// engines' PYTHONHASHSEED, else leave out>","hash_block_tokens":<N>,"block_tokens":<N>}},"readers":["http://<prefill
+    /// host>:*"]}. /kv_storage/sources shows it and the workers that read it
+    #[arg(long = "kv-storage-source", value_parser = parse_storage_source, help_heading = "Routing Policy")]
+    pub kv_storage_source: Vec<StorageSourceConfig>,
+
     /// With --kv-events, what a token a worker's engine will load from the Mooncake Store
-    /// it reads counts for in cache_aware's match rate (0 to 1), against one its device
-    /// cache holds. Above 0, a request waits for the stores that could add to it; 0 asks none
+    /// it reads counts for in cache_aware's match rate and in agentic's cost (0 to 1),
+    /// against one its device cache holds. Above 0, a request waits for the stores that
+    /// could add to it; 0 asks none
     #[arg(long, default_value_t = 0.0, value_parser = parse_fraction, help_heading = "Routing Policy")]
     pub kv_storage_weight: f64,
 
@@ -754,6 +774,7 @@ impl CliArgs {
             .kv_events(self.kv_events)
             .mooncake_admin_port(self.mooncake_admin_port)
             .kv_storage_deadline_ms(self.kv_storage_deadline_ms)
+            .kv_storage_sources(self.kv_storage_source.clone())
             .kv_storage_weight(self.kv_storage_weight)
             .retries(!self.disable_retries)
             .circuit_breaker(!self.disable_circuit_breaker)
@@ -904,6 +925,41 @@ mod tests {
         let config = args.to_router_config(Vec::new()).unwrap();
         assert_eq!(config.kv_storage_weight, 0.5);
         assert_eq!(config.kv_storage_deadline_ms, 7);
+    }
+
+    #[test]
+    fn cli_kv_storage_sources_map_to_router_config() {
+        let source = |id: &str| {
+            format!(
+                r#"{{"id":"{id}","model":"m","backend":{{"mooncake_admin":["http://10.0.0.9:20472"]}},"key_rule":{{"vllm_block":{{"key_prefix":"m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:4","seed":"0","hash_block_tokens":8,"block_tokens":128}}}},"readers":["http://10.0.0.5:*"]}}"#
+            )
+        };
+        let (first, second) = (source("p-store"), source("q-store"));
+        let flags = ["atomesh", "--kv-events", "--kv-storage-source", &first];
+        let args =
+            CliArgs::try_parse_from(flags.into_iter().chain(["--kv-storage-source", &second]));
+        let config = args.unwrap().to_router_config(Vec::new()).unwrap();
+        let ids: Vec<&str> = (config.kv_storage_sources.iter())
+            .map(|source| source.id.as_str())
+            .collect();
+        assert_eq!(ids, ["p-store", "q-store"]);
+        // One the router could not read is refused on the command line.
+        for bad in [
+            "{}".to_string(),
+            first.replace(r#""hash_block_tokens":8"#, r#""hash_block_tokens":5"#),
+            first.replace(r#"["http://10.0.0.5:*"]"#, "[]"),
+        ] {
+            let args = CliArgs::try_parse_from(["atomesh", "--kv-storage-source", &bad]);
+            assert!(args.is_err(), "{bad}");
+        }
+        // Declared stores are read with --kv-events, each under its own id.
+        let no_events = CliArgs::try_parse_from(["atomesh", "--kv-storage-source", &first]);
+        let twice = flags.into_iter().chain(["--kv-storage-source", &first]);
+        for refused in [no_events, CliArgs::try_parse_from(twice)] {
+            let error = refused.unwrap().to_router_config(Vec::new()).unwrap_err();
+            assert!(error.to_string().contains("kv_storage_sources"), "{error}");
+        }
+        assert!(CliArgs::default().kv_storage_source.is_empty());
     }
 
     #[test]
@@ -1101,6 +1157,7 @@ impl Default for CliArgs {
             kv_events: false,
             mooncake_admin_port: 9003,
             kv_storage_deadline_ms: 3,
+            kv_storage_source: Vec::new(),
             kv_storage_weight: 0.0,
             pd_disaggregation: false,
             decode: Vec::new(),
