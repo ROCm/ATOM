@@ -1899,6 +1899,8 @@ async fn dp_sticky_places_new_sessions_by_in_flight_vllm_prefill() {
     c_prefill
         .send(StatusCode::SERVICE_UNAVAILABLE.into_response())
         .unwrap();
+    // The failed prefill ends c's request with P's status and drops its decode.
+    assert_eq!(result(c).await.status(), StatusCode::SERVICE_UNAVAILABLE);
     wait_load(&p0.worker, 0).await;
     assert_eq!(p0.worker.prefill_tokens(), 0);
     let (rank, d_task) = place("d").await;
@@ -1924,7 +1926,7 @@ async fn dp_sticky_places_new_sessions_by_in_flight_vllm_prefill() {
             let _ = reply.send(axum::Json(json!({"choices": []})).into_response());
         }
     });
-    for task in [a, b, c, e] {
+    for task in [a, b, e] {
         assert_eq!(result(task).await.status(), StatusCode::OK);
     }
     wait_load(&p0.worker, 0).await;
