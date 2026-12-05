@@ -1,0 +1,80 @@
+{
+  "code": {
+    "paper_and_fixed_prompts32_commit": "9fb054a94183c003ebf82c10a6e0af300a394a1b",
+    "release_commit": "889925c5d3485405bbe1562922f81e9c5a14a78d",
+    "relevant_branch_commits": [
+      "b90d0cb2290db3db1031208a020766136654e799",
+      "e9f62ec89c948a76b4a00b50a5c996e9a0ca9655",
+      "889925c5d3485405bbe1562922f81e9c5a14a78d",
+      "9fb054a94183c003ebf82c10a6e0af300a394a1b"
+    ]
+  },
+  "environment": {
+    "container_image": "rocm/atom-dev:vllm-latest",
+    "hardware": "8x AMD Instinct MI350X",
+    "host": "ctr-smc-mi350x-rack65-6.amd.com"
+  },
+  "runs": {
+    "fixed_prompts32": {
+      "config_sha256": "3c39399703de836308992a71e33a24a757196c7211071bb527dac54f7cd1f6da",
+      "log_bytes": 1015312,
+      "log_sha256": "2630a22335dbe9d7582241977b0b816ecffd54a75d0f93a43cdef429ce5e6c2e",
+      "remote_config_path": "/home/amd/dapo-dspark-paper-bench/configs/dspark_fixed32.yaml",
+      "remote_log_path": "/home/amd/dapo-dspark-paper-bench/logs/dspark_fixed32.log",
+      "wandb": {
+        "label": "fixed-prompts32",
+        "legacy_run_name": "paper20k-dspark-fixed32",
+        "run_id": "2bzs30oh",
+        "url": "https://forge.coreweave.com/wandb/danyzhan-amd/ATOMRL/runs/2bzs30oh"
+      }
+    },
+    "paper_ar": {
+      "config_sha256": "43b57ca13f8143de4727d745cb2eac8ed0059a19df12175a9717adf355974219",
+      "log_bytes": 1208032,
+      "log_sha256": "ddd0351e9a810b4c3d35c123289d58fe7efe38a2a02decaf081543248a524c1d",
+      "remote_config_path": "/home/amd/dapo-dspark-paper-bench/configs/ar_aligned.yaml",
+      "remote_log_path": "/home/amd/dapo-dspark-paper-bench/logs/ar_aligned.log",
+      "wandb": {
+        "run_id": "xjlsi90s",
+        "url": "https://forge.coreweave.com/wandb/danyzhan-amd/ATOMRL/runs/xjlsi90s"
+      }
+    },
+    "paper_ds": {
+      "config_sha256": "0169959b9bd4513f017a8bf70fc6de20d758234df35898fdcd8b8aea12295f07",
+      "log_bytes": 1322288,
+      "log_sha256": "358945386d8e5fe3486f05b8bd5f1a933c87ca9132882d4dae2cfebad9d04d2b",
+      "remote_config_path": "/home/amd/dapo-dspark-paper-bench/configs/dspark_aligned.yaml",
+      "remote_log_path": "/home/amd/dapo-dspark-paper-bench/logs/dspark_aligned.log",
+      "wandb": {
+        "run_id": "it9ofu81",
+        "url": "https://forge.coreweave.com/wandb/danyzhan-amd/ATOMRL/runs/it9ofu81"
+      }
+    },
+    "release_ar": {
+      "config_sha256": "93bde0ed598cc5644673e9a98a7c6b3cdc50fb27c3849fde24508f216d62495b",
+      "log_bytes": 272658,
+      "log_sha256": "95ccacceb58811936a497407e83479c7b747e4639b6f7f32a0945202a103535e",
+      "remote_config_path": "/home/amd/dapo-dspark-bench/configs/ar_steady.yaml",
+      "remote_log_path": "/home/amd/dapo-dspark-bench/logs/ar_steady.log",
+      "wandb": {
+        "run_id": "jh8z1wbl",
+        "url": "https://forge.coreweave.com/wandb/danyzhan-amd/ATOMRL/runs/jh8z1wbl"
+      }
+    },
+    "release_ds": {
+      "config_sha256": "7dbd571a4fc2158fd8f262032418ed30fb1d6d29bf7cb7dbf7a53778967b9399",
+      "log_bytes": 386629,
+      "log_sha256": "d12454f042929fcb7e7eb82b1699fd8307a66b151734cef8c9d056e26899b737",
+      "remote_config_path": "/home/amd/dapo-dspark-bench/configs/dspark_steady.yaml",
+      "remote_log_path": "/home/amd/dapo-dspark-bench/logs/dspark_steady.log",
+      "wandb": {
+        "run_id": "tc3ktqsf",
+        "url": "https://forge.coreweave.com/wandb/danyzhan-amd/ATOMRL/runs/tc3ktqsf"
+      }
+    }
+  },
+  "summary_generation": {
+    "paper": "python scripts/summarize.py --ar-log /paper/logs/ar_aligned.log --dspark-log /paper/logs/dspark_aligned.log --expected-steps 10 --validation-steps 5,10 --output-json /paper/results/aligned_summary.json --output-md /paper/results/aligned_summary.md",
+    "release": "python scripts/summarize.py --ar-log /release/logs/ar_steady.log --dspark-log /release/logs/dspark_steady.log --expected-steps 6 --output-json /release/results/summary.json --output-md /release/results/summary.md"
+  }
+}

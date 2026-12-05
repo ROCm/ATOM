@@ -19,6 +19,13 @@ checkpoints/
 docs/build/
 _site/
 results/
+!examples/
+!examples/rl-draft-cotraining/
+!examples/rl-draft-cotraining/results/
+!examples/rl-draft-cotraining/results/verified_summary.md
+!examples/rl-draft-cotraining/results/verified_summary.json
+!examples/rl-draft-cotraining/results/provenance.json
+examples/rl-draft-cotraining/results/runs/
 benchmark_results/
 online_quant_info_*.json
 

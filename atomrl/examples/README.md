@@ -302,5 +302,6 @@ verdict rules are described in [harness/README.md](harness/README.md).
 | [7. Disaggregated two-node RDMA](docs/07-disaggregated-rdma.md) | example 8 deployed by hand |
 | [8. Release image](docs/08-release.md) | the image, the DAPO table, references and criteria |
 
-Further reading: [asynchronous training](../atomrl-docs/docs/source/advance/async_training.md),
+Further reading: [RL draft co-training](rl-draft-cotraining/README.md),
+[asynchronous training](../atomrl-docs/docs/source/advance/async_training.md),
 [rollout correction](../docs/rollout_corr.md), [plugin integration](../docs/plugin-integration.md).

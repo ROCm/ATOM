@@ -1,0 +1,11 @@
+logs/*
+!logs/README.md
+results/runs/
+checkpoints/
+models/
+data/
+data_cached/
+wandb/
+.wandb/
+*.ckpt
+*.pt
