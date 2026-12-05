@@ -45,7 +45,7 @@ real_timeout() {
   local out; out=$(mktemp)
   { echo 'set -uo pipefail'
     echo 'say() { :; }'
-    echo 'PROJ=/tmp'
+    echo 'PROJ=/tmp AGENT_ROOT=/tmp'
     echo 'DEADLINE=$(( $(date +%s) + 3600 ))'    # plenty of budget; the agent itself times out
     echo 'ATOM_AGENT_TIMEOUT=1'
     defaults
@@ -63,7 +63,7 @@ echo "[run budget]"
 budget_guard() {
   { echo 'set -uo pipefail'
     echo 'say() { :; }'
-    echo 'PROJ=/tmp'
+    echo 'PROJ=/tmp AGENT_ROOT=/tmp'
     echo 'DEADLINE=0'                  # the whole budget is already spent
     echo 'ATOM_AGENT_TIMEOUT=2400'
     defaults
@@ -78,7 +78,7 @@ t "an attempt that cannot fit the budget reports a timeout" "$(budget_guard)" "1
 # refusal fire sooner -- the message must name the knob that actually helps.
 fail_message() {  # <DEADLINE> <ATOM_AGENT_TIMEOUT> <cmd...> -> the text the owner is paged with
   { echo 'set -uo pipefail'
-    echo 'say() { :; }'; echo 'PROJ=/tmp'
+    echo 'say() { :; }'; echo 'PROJ=/tmp AGENT_ROOT=/tmp'
     printf 'DEADLINE=%s\n' "$1"; printf 'ATOM_AGENT_TIMEOUT=%s\n' "$2"; shift 2
     defaults
     echo 'fail() { echo "$3"; exit 0; }'
@@ -1131,9 +1131,14 @@ t "rejected validation evidence degrades instead of aborting" \
 t "a dead fetch names the cause the runner can act on" \
   "$(bash "$S/_fetchfail_test.sh" "$S" 2>&1 | tail -1)" "ok"
 
-# check_citations.py's main() is executed here. The 34 pytest cases covered check(); main()
-# was called by nothing, so a NameError in it survived review and a green gate -- citations.txt
-# carried a traceback, and the publish step read that as "nothing flagged" and anchored freely.
+# A replay must not hand its agents the answer: the repository they work in holds only what
+# the replayed head and the base tip of that time reach -- no later main, no branch carrying
+# the fix, no tag, no FETCH_HEAD -- and the skill without its eval cases.
+t "a replay's agents get a repository of that time alone" \
+  "$(bash "$S/_replay_test.sh" "$S" 2>&1 | tail -1)" "ok"
+
+# check_citations.py (vendored; run_one no longer calls it -- a finding's file and line are
+# checked when union takes it) still runs end to end for whoever calls it by hand.
 t "the citation checker runs end to end" \
   "$(bash "$S/_citations_test.sh" "$S" 2>&1 | tail -1)" "ok"
 
@@ -1213,8 +1218,8 @@ t "SAME_FAMILY is set when the refuter is left unconfigured" \
       [ "$REFUTER_BIN" = "$AGENT" ] && echo 1 || echo 0')" "1"
 echo "[publish]"
 # The publish path's guards are pytest cases (_publish_test.py): the --post closure, the
-# anchoring rule (span anchors and the permalinks for what cannot be anchored included), and
-# the degrade-to-summary fallback. Run them from here so they are not a
+# anchoring rule (each finding's own file and line, a permalink for what cannot be anchored),
+# and the degrade-to-summary fallback. Run them from here so they are not a
 # file nobody executes -- a test suite that only runs when someone remembers it is the same
 # kind of silence this script exists to break. pytest is not part of the runner's baseline,
 # so its absence is reported out loud rather than passed over: a check that did not run is
@@ -1223,7 +1228,7 @@ if python3 -c "import pytest" 2>/dev/null; then
   pt=$(cd "$S" && python3 -m pytest _publish_test.py -q 2>&1); pt_rc=$?
   n=$(printf '%s\n' "$pt" | grep -oE '[0-9]+ passed' | grep -oE '^[0-9]+' || echo 0)
   if [ "$pt_rc" -eq 0 ]; then
-    echo "  ✅ _publish_test.py: ${n:-0} passed (--post closure, anchoring + spans + permalinks, degrade-to-summary)"
+    echo "  ✅ _publish_test.py: ${n:-0} passed (--post closure, file/line anchors + permalinks, degrade-to-summary)"
     ok=$((ok + 1))
   else
     printf '%s\n' "$pt" | grep -E '^(FAILED|ERROR)' | sed 's/^/  ❌ /' || true
@@ -1232,7 +1237,7 @@ if python3 -c "import pytest" 2>/dev/null; then
   fi
 else
   echo "  ⏭️  _publish_test.py NOT RUN — no pytest on this box. The --post closure, the"
-  echo "      anchoring rule (spans, permalinks) and the degrade-to-summary fallback are"
+  echo "      anchoring rule (file/line, permalinks) and the degrade-to-summary fallback are"
   echo "      unverified here."
 fi
 

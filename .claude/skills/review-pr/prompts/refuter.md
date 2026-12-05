@@ -13,10 +13,12 @@ readers at once, each given only `prompts/refuter.md` as `VOTER=reader-<k> rende
 refuter <its seat>` renders it. Each writes `ballot.jsonl` in its seat, one `{"id",
 "vote": "SURVIVED"|"KILLED", "why"}` a finding, adding `"sev"` when it ranks the
 severity otherwise and `"duplicate_of": "<id>"` when the finding repeats another one
-or an open finding in `prior.jsonl`. A majority of the seats decides: posted at the
-severity most of them gave, killed, or folded into the finding it duplicates; short of
-a majority it is held back, never posted, so with no reader nothing is posted. Run as
-many readers as the run's verifiers (one by default). `rules.md` § Refutation has why.
+or an open finding in `prior.jsonl`. When every reader has exited, `_panel.py seal`
+records the seats launched and each ballot's digest. A majority of the sealed seats
+decides: posted at the severity most of them gave, killed, or folded into the posted
+finding it duplicates; short of a majority it is held back, never posted, so with no
+reader nothing is posted. Run as many readers as the run's verifiers (one by default).
+`rules.md` § Refutation has why.
 ```
 
 **You are that "reader who has not seen your reasoning".** `{{WORK}}` is your seat, and it
@@ -26,18 +28,20 @@ holds everything you read: `union.jsonl` (every finder's findings, each with its
 (the PR head file tree), plus `{{PROJ}}/REVIEW.md`.
 
 **Do NOT read** anything else under the run's directory -- the `finder-*/` directories, any
-`verdicts.txt`, `answers.txt`, `ai_diagnostic.txt`, `refutations.txt` or `draft.md`, or
-another seat under `seats/`: those are the finders' reasoning or other votes, and reading
-them destroys your independence. When `pr_meta.json` carries `asOf` (a replay at an
-earlier head), do not ask GitHub about the PR itself either: what came later is the
-answer being scored.
+`steps.json` or `card.json`, or another seat under `seats/`: those are the finders'
+reasoning or other votes, and reading them destroys your independence. Do not write
+anywhere but your own `ballot.jsonl`. When `pr_meta.json` carries `asOf` (a replay at an
+earlier head), do not ask GitHub anything either: it answers as of today, and what came
+later is the answer being scored.
 
 ---
 
 # Output
 
 Write `{{WORK}}/ballot.jsonl`, one JSON object per line, exactly one line per finding in
-`union.jsonl`:
+`union.jsonl`. Every value is checked for its type: `id` a string from `union.jsonl`,
+`why` one line of text, `sev` and `duplicate_of` strings when present; a row that fails
+is no vote.
 
 ```
 {"id": "r1.1.1", "vote": "SURVIVED", "why": "<what you opened and what it said>"}

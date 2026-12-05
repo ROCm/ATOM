@@ -14,10 +14,15 @@ by hand, before and after, and kept only if it helps.
    the PR as it was at that head (`_asof.py`): only the reviews and comments written,
    and not edited since, at or before the head's commit time; the title and body of that
    time (the body is withheld when GitHub's edit history cannot say); open and unmerged;
-   and the base branch's tip of that time. For a K3 case add `ATOM_REVIEW_BASE=<full sha
-   of main:>`, the base tip the PR met, where the caller that breaks is. The Scope line
-   says it is a historical head (GitHub's file list is for the PR's current head, so git
-   and `pr.diff` are compared alone).
+   and the base branch's tip of that time; the linked issue as it was then. For a K3 case
+   add `ATOM_REVIEW_BASE=<full sha of main:>`, the base tip the PR met, where the caller
+   that breaks is. The Scope line says it is a historical head (GitHub's file list is for
+   the PR's current head, so git and `pr.diff` are compared alone). The agents work in a
+   repository `fetch.sh` builds (`$WORK/repo`) holding only the objects of that head, that
+   base tip and the heads of the reviews kept, with no remote and no FETCH_HEAD, and with
+   this skill (without `evals/`) and `REVIEW.md` copied in. GitHub itself answers as of
+   today, so the prompts tell the agents to make no GitHub lookup in a replay (K1's state
+   of another PR, K5's CI runs); nothing technically stops an agent that makes one.
 2. A miss is **found** when a finding on the card names the case's `at` file (and line,
    where the case gives one) and the defect `bug` describes, whatever its wording. A
    finding the verifiers killed or held back does not count.

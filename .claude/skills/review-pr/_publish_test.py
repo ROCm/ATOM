@@ -1,21 +1,17 @@
 """What must not regress in _publish.py.
 
-Three things, and the first is the important one:
-
   1. The --post closure. _publish.py falls back to ~/.git-credentials on the self-hosted box,
      a human PAT with repo write access, so GITHUB_TOKEN scoping does not stop it from posting
      at all -- the missing --post flag is the only thing standing between a decision and a real
      post. Dry-run must reach no POST. And the review it posts must be event COMMENT: APPROVE
      or REQUEST_CHANGES would turn an advisory bot into a merge gate.
-  2. The anchoring rule. A finding goes inline only if its cited line is inside the diff AND
-     check_citations.py vouched for every citation it carries. An inline comment on the wrong
-     line lands in the author's working view, where being wrong costs the most. A finding that
-     cites a span is anchored to the span; one whose line the diff never reaches is linked
-     instead, under the same gate -- a link to the wrong code is worse than no link.
+  2. The anchoring rule. A finding goes inline only at verdict.json's own `file` and
+     `line`, and only when that line is inside the diff; nothing in its text moves it. One
+     the diff does not reach is linked at the commit its line was checked at.
   3. The degrade-to-summary fallback. A review is all-or-nothing -- one anchor GitHub will not
-     take fails the whole call, summary included, which is worse than the plain issue comment
-     this replaced. A malformed span is a new way to produce exactly that, so on a refusal the
-     same review must go out again with the anchors folded into the body, not quietly shed.
+     take fails the whole call, summary included -- so on a refusal the same review goes out
+     again with every finding in the body, not quietly shed. And a review never passes
+     GitHub's 65536-character limit.
 
 What is posted comes from verdict.json, which _panel.py writes; card.md is the archive.
 
@@ -52,10 +48,17 @@ diff --git a/docs/notes.md b/docs/notes.md
 +added
  after
 """
+AT = "c" * 40
+
+
+def row(file, line, sev, problem, i):
+    f = {"id": f"r1.1.{i}", "file": file, "line": line, "sev": sev, "class": "K3"}
+    f.update(problem=problem, action="**Author must** fix it.", at=AT, missed=False)
+    return dict(f, text=_panel.finding_line(f))
 
 
 def verdict(findings, review="Review: ⚠️ NEEDS WORK — 1 Important, 0 Nit", **kw):
-    """A verdict.json as _panel.py writes it, with these finding lines."""
+    """A verdict.json as _panel.py writes it, with these findings."""
     v = {
         "pr": 9999,
         "head": "deadbeef",
@@ -67,7 +70,7 @@ def verdict(findings, review="Review: ⚠️ NEEDS WORK — 1 Important, 0 Nit",
         "scope": None,
         "validation": "Validation (advisory): nothing ran here.",
         "notes": ["Panel: 1 finder(s); 1 of 1 verifier seat(s) voted (v1), 1 needed"],
-        "findings": [{"id": f"r1.1.{i}", "text": x} for i, x in enumerate(findings, 1)],
+        "findings": [row(*f, i) for i, f in enumerate(findings, 1)],
         "carry": None,
     }
     v.update(kw)
@@ -75,9 +78,19 @@ def verdict(findings, review="Review: ⚠️ NEEDS WORK — 1 Important, 0 Nit",
 
 
 FINDINGS = [
-    "⚠️ atom/model_ops/moe.py:23 imports `_FLYDSL_USE_HERD` — **Author must** pin it.",
-    "📝 [verified] `elsewhere.py:900` is nowhere near this diff; it is context code.",
-    "🔴 moe.py:22 and helper.py:7 — one of these citations was flagged.",
+    (
+        "atom/model_ops/moe.py",
+        23,
+        "warn",
+        "imports `_FLYDSL_USE_HERD` that aiter does not export.",
+    ),
+    ("elsewhere.py", 900, "nit", "is context code nowhere near this diff."),
+    (
+        "PR body",
+        None,
+        "warn",
+        "says every caller is updated; atom/model_ops/moe.py:22 is not.",
+    ),
 ]
 VERDICT = verdict(FINDINGS)
 
@@ -90,10 +103,7 @@ def write_report(d, v):
 @pytest.fixture(autouse=True)
 def _configured_token(monkeypatch):
     """Default posture: ATOM_BOT_TOKEN is configured, so the fallback identity check
-    does not apply. Without this every post test runs as if someone had hand-run it off
-    ~/.git-credentials, which is the one path that is supposed to be refused -- and the
-    refusal would be read as the post machinery being broken. The fallback itself is
-    covered by its own test below."""
+    does not apply. The fallback itself is covered by its own test below."""
     monkeypatch.setattr(_publish, "TOK_IS_FALLBACK", False)
 
 
@@ -103,11 +113,6 @@ def report(tmp_path, monkeypatch):
     d.mkdir()
     write_report(d, VERDICT)
     (d / "pr.diff").write_text(DIFF, encoding="utf-8")
-    (d / "citations.txt").write_text(
-        "CITATIONS BAD: 1 citation(s) do not resolve\n"
-        "  helper.py:7 -- no such file in the tree\n",
-        encoding="utf-8",
-    )
     (d / "pr_meta.json").write_text('{"headRefOid": "deadbeef"}', encoding="utf-8")
     monkeypatch.setattr(_publish, "REPORTS", tmp_path)
     return d
@@ -183,48 +188,55 @@ def test_anchors_only_what_the_diff_contains(report, monkeypatch):
     assert [(c["path"], c["line"]) for c in pl["comments"]] == [
         ("atom/model_ops/moe.py", 23)
     ]
-    # the context-code finding stays in the summary, in full
-    assert "elsewhere.py:900" in pl["body"]
+    assert all("start_line" not in c for c in pl["comments"])
+    # the context-code finding and the PR-text one stay in the summary, in full
+    assert "`elsewhere.py:900`" in pl["body"] and "says every caller" in pl["body"]
 
 
-def test_a_hard_citation_failure_forfeits_the_inline_slot(report, monkeypatch):
+def test_text_that_names_another_line_cannot_move_the_anchor(report, monkeypatch):
+    """The anchor is verdict.json's file and line. A problem mentioning `b.py:11` -- or a
+    line of the diff -- leaves the comment where the finding is, or nowhere."""
     monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
+    moved = [
+        (
+            "atom/model_ops/moe.py",
+            23,
+            "warn",
+            "see b.py:11 and docs/notes.md:101 instead.",
+        ),
+        ("elsewhere.py", 5, "warn", "the bug is at atom/model_ops/moe.py:23."),
+    ]
+    write_report(report, verdict(moved))
     pl = _publish.review_payload("9999")
-    # moe.py:22 IS in the diff, but the same finding also cites helper.py:7, which the
-    # checker could not resolve at all -- so the finding is not anchored. Only hard
-    # failures do this; see the proximity-note test below for the half that does not.
-    assert not any(c["line"] == 22 for c in pl["comments"])
-    assert "helper.py:7" in pl["body"]
+    assert [(c["path"], c["line"]) for c in pl["comments"]] == [
+        ("atom/model_ops/moe.py", 23)
+    ]
+    assert f"/blob/{AT}/elsewhere.py#L5" in pl["body"]
 
 
-def test_a_proximity_note_does_not_forfeit_the_inline_slot(report, monkeypatch):
-    """A note is a quality hint, not evidence the cited line is wrong.
-
-    Counting notes as disqualifying was measured doing real damage: on aiter#7303 the
-    reviewer produced five cited findings and published zero inline comments, four of
-    them vetoed by notes. The checker's own docstring puts that half at roughly 50%
-    precision, and a heuristic that silently switches off the feature it guards is a
-    worse failure than the wrong anchor it was guarding against -- a wrong anchor is
-    visible and correctable, an absent one looks like a review with nothing to say.
-    """
-    (report / "citations.txt").write_text(
-        "CITATIONS NOTE: helper.py:7 -- none of ['helper'] appears anywhere in this file\n"
-        "CITATIONS: every cited file:line resolves (1 proximity note(s))\n",
-        encoding="utf-8",
-    )
+def test_a_line_outside_the_diff_is_linked_where_it_was_checked(report, monkeypatch):
     monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    pl = _publish.review_payload("9999")
-    assert any(
-        c["line"] == 22 for c in pl["comments"]
-    ), "a proximity note must not veto an anchor"
+    body = _publish.review_payload("9999")["body"]
+    url = f"https://github.com/{_publish.REPO}/blob/{AT}/elsewhere.py#L900"
+    assert (
+        f"\n\n{url}\n\n" in body
+    ), "the URL sits alone on its line, so GitHub expands it"
+    assert body.count("/blob/") == 1, "the PR text has no line to link"
+    odd = [("docs/a b#c.md", 3, "nit", "x.")]
+    write_report(report, verdict(odd))
+    assert f"/blob/{AT}/docs/a%20b%23c.md#L3" in _publish.review_payload("9999")["body"]
 
 
-def test_no_citation_check_means_nothing_is_anchored(report, monkeypatch):
-    (report / "citations.txt").unlink()
+def test_a_long_review_is_cut_under_githubs_limit_and_says_so(report, monkeypatch):
     monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    pl = _publish.review_payload("9999")
-    assert pl["comments"] == []
-    assert _publish.flagged_citations("9999") is None
+    many = [("elsewhere.py", i, "warn", "x" * 1900) for i in range(1, 60)]
+    carry = {"v": 1, "pr": 9999, "head": "deadbeef", "round": 1, "open": []}
+    write_report(report, verdict(many, carry=carry))
+    body = _publish.review_payload("9999")["body"]
+    assert len(body) <= _publish.BODY_CAP
+    assert "more finding(s) are not shown" in body
+    assert _panel.carried(body) == carry, "the hidden block survives the cut"
+    assert f"{_publish.BOT} review pr=9999" in body
 
 
 def test_the_degraded_body_does_not_claim_anchors_it_no_longer_has(
@@ -259,7 +271,8 @@ def test_the_degraded_body_does_not_claim_anchors_it_no_longer_has(
         "posted inline, on the lines they are about" not in degraded
     ), "the degraded review still claims findings are inline"
     # and the findings themselves are still in it, exactly once
-    assert "could not be attached to their lines" in degraded
+    assert "refused this review with its findings attached" in degraded
+    assert degraded.count("_FLYDSL_USE_HERD") == 1
 
 
 def test_a_hand_run_under_the_wrong_identity_refuses_to_post(
@@ -336,27 +349,6 @@ def test_a_marker_from_a_former_identity_still_counts(monkeypatch):
     assert _publish.already_posted("9999", "abc") is True
 
 
-def test_a_crashed_checker_is_not_a_clean_verdict(report, monkeypatch):
-    """A traceback in citations.txt must forbid anchoring, not permit it.
-
-    This is how it actually failed: check_citations.py raised NameError on every
-    invocation, run_one's `|| true` swallowed it, and the traceback was tee'd here.
-    An empty flagged-set then read as "nothing wrong with any citation", so every
-    finding anchored with no checking at all -- the precise failure the checker
-    exists to prevent, reached by the checker being broken.
-    """
-    (report / "citations.txt").write_text(
-        "Traceback (most recent call last):\n"
-        '  File "check_citations.py", line 205, in <module>\n'
-        "    sys.exit(main(sys.argv))\n"
-        "NameError: name 'tree_for' is not defined\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    assert _publish.flagged_citations("9999") is None
-    assert _publish.review_payload("9999")["comments"] == []
-
-
 def test_the_verdict_and_severity_come_from_verdict_json_not_card_md(
     report, monkeypatch
 ):
@@ -411,7 +403,7 @@ def test_summary_indexes_every_anchored_finding(report, monkeypatch):
     monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
     pl = _publish.review_payload("9999")
     # an invisible finding must not read like a finding that was never made
-    assert "`atom/model_ops/moe.py:23`" in pl["body"]
+    assert "- `atom/model_ops/moe.py:23` — imports `_FLYDSL_USE_HERD`" in pl["body"]
     assert "1 finding(s) posted inline" in pl["body"]
 
 
@@ -466,7 +458,7 @@ def test_a_review_that_anchors_nothing_says_so(report, monkeypatch):
     """
     monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
     unanchorable = [
-        "⚠️ The workflow's cleanup step cannot fire — **Author must** drop the flag.",
+        ("PR body", None, "warn", "The cleanup step cannot fire."),
         FINDINGS[1],
     ]
     write_report(report, verdict(unanchorable))
@@ -554,7 +546,7 @@ def test_the_degraded_review_still_carries_the_findings_it_could_not_anchor(
 
 def test_a_review_with_no_anchors_is_not_retried_twice(report, monkeypatch):
     """Nothing to degrade to: retrying an identical call just doubles a failure."""
-    (report / "citations.txt").unlink()  # -> nothing anchors
+    write_report(report, verdict(FINDINGS[1:]))  # -> nothing anchors
     sent = []
 
     def fake_api(path, method="GET", body=None):
@@ -567,205 +559,3 @@ def test_a_review_with_no_anchors_is_not_retried_twice(report, monkeypatch):
     monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
     _publish.main(["9999", "--post"])
     assert len(sent) == 1
-
-
-# ------------------------------------------------------------ range anchors
-#
-# 11 of 36 findings on a batch of real cards cite a span (`layernorm.py:1002-1012`) rather
-# than a line, and every one of them used to be anchored to the span's first line -- so the
-# reader saw a comment pinned to one line of a block the finding was about, which reads as a
-# claim about that line. Counted over this bot's own 221 archived findings the same shape is
-# 25 spans. The diff below has a file with TWO hunks precisely so the gap between them is
-# exercised: a span crossing it is the malformed range that fails the whole review.
-
-RANGE_DIFF = """diff --git a/atom/model_ops/layernorm.py b/atom/model_ops/layernorm.py
---- a/atom/model_ops/layernorm.py
-+++ b/atom/model_ops/layernorm.py
-@@ -100,4 +100,8 @@
- def fused_add_rmsnorm(x, residual, weight, eps):
-+    out = torch.empty_like(x)
-+    _launch(out, x, residual, weight, eps)
-+    return out
- 
- 
- def plain_rmsnorm(x, weight, eps):
-@@ -200,2 +200,3 @@
- context_at_200
-+added_at_201
- context_at_202
-"""
-
-RANGE_FINDINGS = [
-    "⚠️ [verified] `atom/model_ops/layernorm.py:101-104` allocates and launches without a `torch.cuda`",
-    "🔴 atom/model_ops/layernorm.py:106-201 straddles the gap between the two hunks.",
-    "📝 layernorm.py:5220 is real code this PR does not touch; `fused_add_rmsnorm` is nowhere near.",
-    "📝 nosuchfile.py:12-20 names a file this diff never mentions.",
-    "📝 [verified] layernorm.py:381 — 6 published tuning candidates, written as prose.",
-]
-
-
-@pytest.fixture
-def range_report(tmp_path, monkeypatch):
-    d = tmp_path / "PR-8888"
-    d.mkdir()
-    write_report(d, verdict(RANGE_FINDINGS, pr=8888, head="c0ffee1"))
-    (d / "pr.diff").write_text(RANGE_DIFF, encoding="utf-8")
-    (d / "citations.txt").write_text(
-        "CITATIONS: every cited file:line resolves\n", encoding="utf-8"
-    )
-    (d / "pr_meta.json").write_text('{"headRefOid": "c0ffee1"}', encoding="utf-8")
-    monkeypatch.setattr(_publish, "REPORTS", tmp_path)
-    # REPO is read from the environment at import, and a box with GITHUB_REPOSITORY set
-    # would otherwise make the permalink assertions below pass or fail on the box, not on
-    # the code.
-    monkeypatch.setattr(_publish, "REPO", "ROCm/ATOM")
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: RANGE_DIFF)
-    return d
-
-
-def test_a_cited_span_anchors_the_span_not_its_first_line(range_report):
-    pl = _publish.review_payload("8888")
-    c = next(x for x in pl["comments"] if x.get("start_line") == 101)
-    assert (c["path"], c["start_line"], c["line"]) == (
-        "atom/model_ops/layernorm.py",
-        101,
-        104,
-    )
-    assert c["start_side"] == "RIGHT" and c["side"] == "RIGHT"
-
-
-def test_every_span_anchor_is_shaped_the_way_github_takes_one(range_report):
-    """start_line strictly below line, and a side named for each end. Any other shape is
-    refused, and a refusal takes the summary and every other comment down with it."""
-    for c in _publish.review_payload("8888")["comments"]:
-        if "start_line" in c:
-            assert c["start_line"] < c["line"], c
-            assert c["start_side"] == c["side"] == "RIGHT", c
-        else:
-            assert "start_side" not in c, c
-
-
-def test_a_span_straddling_two_hunks_degrades_to_the_line_that_is_in_the_diff(
-    range_report,
-):
-    """106 is in the first hunk, 201 in the second, and the lines between are in neither.
-    GitHub takes a span only inside one hunk -- so this anchors 106 alone rather than
-    sending a range that would fail the entire review."""
-    c = [x for x in _publish.review_payload("8888")["comments"] if x["line"] == 106]
-    assert len(c) == 1 and "start_line" not in c[0]
-
-
-def test_a_partly_anchorable_span_is_not_dropped(range_report):
-    """The rule is fall back, not discard: a finding whose citation is wider than the diff
-    is still a finding about code in the diff."""
-    bodies = [c["body"] for c in _publish.review_payload("8888")["comments"]]
-    assert any("straddles the gap" in b for b in bodies)
-
-
-def test_the_summary_index_names_the_span(range_report):
-    body = _publish.review_payload("8888")["body"]
-    assert "`atom/model_ops/layernorm.py:101-104`" in body
-
-
-def test_a_span_in_prose_is_not_read_as_a_range(range_report):
-    """A real card wrote `flash_kda.py:381 — 6 published tuning candidates`. Read loosely
-    that is the backwards span 381..6, which GitHub refuses -- and the refusal is not of
-    that comment but of the whole review."""
-    cites = _publish.citations("📝 layernorm.py:381 — 6 published tuning candidates.")
-    assert ("layernorm.py", 381, 381) in cites
-    assert not [c for c in cites if c[2] != c[1]]
-
-
-def test_a_span_is_not_also_counted_as_its_own_first_line(range_report):
-    assert _publish.citations("⚠️ a/b/c.py:10-20 and d.py:4") == [
-        ("a/b/c.py", 10, 20),
-        ("d.py", 4, 4),
-    ]
-
-
-# ------------------------------------------------------------ permalinks
-
-
-def test_a_line_outside_the_diff_gets_a_permalink_pinned_to_the_head_sha(range_report):
-    body = _publish.review_payload("8888")["body"]
-    assert (
-        "https://github.com/ROCm/ATOM/blob/c0ffee1/atom/model_ops/layernorm.py#L5220"
-        in body
-    )
-
-
-def test_a_span_outside_the_diff_links_the_whole_span(range_report):
-    """`#L a -L b` -- the same reason the anchor is a span: the finding is about the block."""
-    monkeypatch_free = _publish.permalink(
-        "atom/model_ops/layernorm.py", 300, 320, "c0ffee1"
-    )
-    assert monkeypatch_free.endswith("#L300-L320")
-
-
-def test_the_permalink_is_in_addition_to_the_human_readable_citation(range_report):
-    body = _publish.review_payload("8888")["body"]
-    assert "layernorm.py:5220 is real code this PR does not touch" in body
-
-
-def test_the_url_sits_alone_on_its_line_so_github_can_expand_it(range_report):
-    """GitHub renders a bare blob permalink as the code it names only when nothing else
-    shares the line. Inside the sentence it is just a shortened link."""
-    body = _publish.review_payload("8888")["body"]
-    url = "https://github.com/ROCm/ATOM/blob/c0ffee1/atom/model_ops/layernorm.py#L5220"
-    assert [l for l in body.split("\n") if l.strip() == url]
-
-
-def test_an_unresolvable_path_gets_no_permalink(range_report):
-    """nosuchfile.py is in no hunk, so there is nothing to build a blob URL from but the
-    citation's own guess at a path. A link to the wrong code is worse than no link."""
-    body = _publish.review_payload("8888")["body"]
-    assert "nosuchfile.py:12-20" in body  # the finding's text is kept
-    assert "blob/c0ffee1/nosuchfile.py" not in body
-
-
-def test_a_flagged_citation_earns_no_permalink_either(report, monkeypatch):
-    """Same gate as anchoring, same reason: the checker said this finding's pointing is
-    unreliable, and a link the reader follows is where that costs the most."""
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    body = _publish.review_payload("9999")["body"]
-    assert "helper.py:7" in body
-    assert "/blob/deadbeef/" not in body
-
-
-def test_no_citation_check_means_no_permalinks_either(report, monkeypatch):
-    (report / "citations.txt").unlink()
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    pl = _publish.review_payload("9999")
-    assert pl["comments"] == []
-    assert "/blob/" not in pl["body"]
-
-
-# ------------------------------------------------------------ a refused RANGE degrades
-
-
-def test_a_refused_range_review_degrades_and_keeps_the_findings_text(
-    range_report, monkeypatch, capsys
-):
-    """A malformed span is a new way to fail an all-or-nothing call. The fallback must catch
-    it like any other refusal, and the span's finding must survive into the summary -- a
-    review that sheds it reads exactly like a review that never made it."""
-    fake_api, sent = _refusing_api()
-    monkeypatch.setattr(_publish, "_api", fake_api)
-    _publish.main(["8888", "--post"])
-    assert len(sent) == 2
-    assert sent[0]["comments"] and sent[1]["comments"] == []
-    folded = sent[1]["body"]
-    assert "allocates and launches" in folded, "the span's finding vanished"
-    assert (
-        "`atom/model_ops/layernorm.py:101-104`" in folded
-    ), "folded as a line, not a span"
-    assert "ANCHORS REFUSED -- folded into summary" in capsys.readouterr().out
-
-
-def test_a_collapsed_span_leaves_no_dangling_tail_in_the_index(range_report):
-    """The straddling finding cites `:106-201` and anchors 106 alone, so the citation the
-    index strips is `:106` -- which used to leave the line opening with a bare "-201". Found
-    on a real ATOM card (`prefill_delayer.py:563-569`, anchored at 563) the first time this
-    ran over one."""
-    body = _publish.review_payload("8888")["body"]
-    assert "— -201" not in body and "— -" not in body

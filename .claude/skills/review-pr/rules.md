@@ -55,7 +55,7 @@ decision that was made with a search behind it.
 
 Not a defect pattern: a pseudo-rule that says this diff touches a Tier 1
 backbone file, so Step 4's assessment is mandatory rather than optional, and
-`core_files.txt` must carry a line for every backbone file in the diff.
+`steps.json`'s `core_files` must carry an entry for every backbone file in the diff.
 
 ATOM's Tier 1 is not an import chain -- there is no `import atom` to break.
 It is "executes on every forward-pass request regardless of model"
@@ -86,7 +86,8 @@ A squash merge writes the PR title and body to main (`gh api repos/ROCm/ATOM --j
 clause against the head: every claim (what changed, what is refused, what was measured,
 "every"/"all"/"no change") true at head; no status or review-history prose ("CI pending",
 "addressed review", "round 3", stale SHAs or commit counts); no `[skip ci]`; every PR it
-calls pending still pending (`gh pr view <N> --json state`).
+calls pending still pending (`gh pr view <N> --json state`; in a replay GitHub answers as
+of today, so that check is not made and the verdict says so).
 A failure lands on main as its permanent description. Real example (ATOM#3615, squashed
 before the setting changed as `6519b2d730`): two `[skip ci]` subjects reached main's
 commit message and main ran no CI on it.
@@ -139,8 +140,8 @@ path reached (`d159d98fa`).
 → `⚠️ [file]:[line] [guard] — no CPU-lane test fails without it; add one in [CPU-lane file] that goes through [real writer]`
 
 **K5 — The evidence is for this head and ran** ⚠️
-Read, do not run. For each test the PR adds or relies on, open the `Pre Checkin` run at
-head: `gh run list -R ROCm/ATOM --workflow pre-checks.yaml --commit <headRefOid>` with the
+Read, do not run (and in a replay, not at all: GitHub answers as of today). For each
+test the PR adds or relies on, open the `Pre Checkin` run at head: `gh run list -R ROCm/ATOM --workflow pre-checks.yaml --commit <headRefOid>` with the
 full SHA from `pr_meta.json` (an abbreviated one matches nothing). List what that run
 uploaded, `gh api repos/ROCm/ATOM/actions/runs/<id>/artifacts --jq '.artifacts[].name'`,
 download the JUnit report among them (`gh run download <id> -R ROCm/ATOM -n <name>`;
@@ -991,10 +992,8 @@ fabricated as ATOM's own):
    wrong -- a remedy taken from a stale comment (ATOM#2616), an asked-for per-step flag the
    author threaded as a kwarg through every layer, about 0.3 µs a layer on eager (ATOM#3810).
 
-Write one line per attempt to `$WORK/refutations.txt`:
-`RED|WARN|NOTE SURVIVED|KILLED -- what you opened and what it said`. Name a file, a symbol
-or a command. "I checked" is rejected by the gate, because a refutation nobody can repeat is
-not one.
+Write the attempt into each surviving finding's `refutation`: what you opened and what it
+said. Name a file, a symbol or a command: a refutation nobody can repeat is not one.
 
 **This is the weaker of the two tiers, and aiter's numbers say how much weaker.** Across 200
 PRs in four waves on the aiter sibling skill, Step 7.6 killed 260–280 candidates per 50 PRs

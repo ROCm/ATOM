@@ -65,10 +65,12 @@ def test_deep_outranks_quick_and_skill_code_is_standard():
 
 def test_rules_json_carries_the_facts(tmp_path):
     out = tmp_path / "rules.json"
-    _atom_triage.write_facts(str(out), coverage="1 files", depth="Quick -- x")
+    _atom_triage.write_facts(str(out), "1 files", "Quick -- x", ["K2", "K1"], ["b.py"])
     assert json.loads(out.read_text()) == {
         "coverage": "1 files",
         "depth": "Quick -- x",
         "too_large": False,
+        "rules": ["K1", "K2"],
+        "backbone": ["b.py"],
     }
-    _atom_triage.write_facts("", coverage="x", depth="y")  # no path: nothing written
+    _atom_triage.write_facts("", "x", "y", [])  # no path: nothing written
