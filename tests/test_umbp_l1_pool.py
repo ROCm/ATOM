@@ -674,6 +674,65 @@ class TestThroughBlockManager:
             assert rank1.kv.is_used(block_id)
             assert rank1.kv.block(block_id).hash != -1
 
+    def test_a_copied_prefix_is_told_to_the_event_stream(
+        self, l1, monkeypatch, seq_factory
+    ):
+        """A rank reports the blocks it copied in as stored, like those it
+        computed: a consumer of its events (the Atomesh router) then knows it
+        holds them, and can place the blocks it computes after them."""
+        from types import SimpleNamespace
+
+        from atom.distributed.kv_events import BlockStored
+
+        cfg = MockConfig(
+            num_kvcache_blocks=32,
+            kv_cache_block_size=4,
+            enable_prefix_caching=True,
+            kv_events_config=SimpleNamespace(enable=True),
+        )
+        made = iter(range(8))
+
+        def make(config, num_blocks, *, on_evict=None, on_remap=None, **_):
+            return make_pool(
+                l1, f"ev{next(made)}", num_blocks, on_evict=on_evict, on_remap=on_remap
+            )
+
+        monkeypatch.setattr(bm_module, "make_block_pool", make)
+        rank0, rank1 = BlockManager(cfg), BlockManager(cfg)
+        tokens = list(range(20))
+        first = seq_factory(tokens)
+        rank0.allocate(first, 0)
+        rank0.hash_blocks(first, len(tokens))
+        settle(rank0.kv)
+        computed = [
+            h
+            for event in rank0._event_log
+            if isinstance(event, BlockStored)
+            for h in event.block_hashes
+        ]
+        assert len(computed) == 5
+
+        second = seq_factory(tokens + [100, 101])
+        assert rank1._event_log == []
+        if rank1.kv.async_fetch:
+            assert rank1.shared_prefix_pending(second)
+            deadline = time.monotonic() + 10
+            while rank1.kv.fetch_pending(second.id):
+                assert time.monotonic() < deadline, "background fetch never landed"
+                time.sleep(0.001)
+                rank1.poll_shared_fetches()
+        assert rank1.can_allocate(second) == 5
+        (event,) = rank1._event_log
+        assert isinstance(event, BlockStored)
+        # The five blocks in one event, from the start of the prompt, under the
+        # hashes rank 0 stored them by.
+        assert event.block_hashes == computed
+        assert (event.parent_block_hash, event.token_offset) == (None, 0)
+        assert (event.block_size, event.medium) == (4, "GPU")
+        # Nothing is left to report for a copy that has landed.
+        rank1.poll_shared_fetches()
+        assert len(rank1._event_log) == 1
+
     def test_the_pool_is_asked_once_per_sequence(self, ranks, seq_factory):
         _, rank1 = ranks
         calls = []
@@ -778,3 +837,39 @@ class TestBackgroundFetch:
         self.wait(b, "s")
         assert b.lookup(1) == -1 and b.lookup(2) == -1
         assert b.num_used == 0 and b.num_indexed == 0
+
+
+def test_a_copy_split_by_a_block_computed_meanwhile_is_reported_as_two_runs():
+    """A copy that starts past a local hit and is interrupted by a block this
+    rank computed while it ran is two `BlockStored`: each with the chain hash
+    before it as parent and its own token offset, or the router would drop the
+    second run as of an unknown parent, or place it at the wrong depth."""
+    from types import SimpleNamespace
+
+    from atom.model_engine.block_manager import chained_block_hashes
+    from atom.model_engine.sequence import Sequence
+    from atom.sampling_params import SamplingParams
+
+    cfg = MockConfig(
+        num_kvcache_blocks=32,
+        kv_cache_block_size=4,
+        enable_prefix_caching=True,
+        kv_events_config=SimpleNamespace(enable=True),
+    )
+    bm = BlockManager(cfg)
+    seq = Sequence(list(range(100, 130)), 4, sampling_params=SamplingParams())
+    chain = chained_block_hashes(
+        seq.token_ids, bm.hash_block_size, 0, 6, seq.cache_seed
+    )
+    # Block 0 was a local hit. Of the copy's blocks 1 to 5 the copy indexed
+    # 1, 2, 4 and 5: block 3 was computed here before it landed.
+    bm._record_fetched(seq, 1, chain, [0, 1, 3, 4])
+    events = bm.take_events()
+    assert [(e.block_hashes, e.parent_block_hash, e.token_offset) for e in events] == [
+        (chain[1:3], chain[0], 4),
+        (chain[4:6], chain[3], 16),
+    ]
+    assert [list(e.token_ids) for e in events] == [
+        list(seq.token_ids[4:12]),
+        list(seq.token_ids[16:24]),
+    ]
