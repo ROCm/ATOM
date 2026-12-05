@@ -37,6 +37,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use super::{
+    agentic::{AgenticCost, Candidate},
     get_healthy_worker_indices,
     session_affinity::{PrefillProfile, SessionAffinityPolicy, SessionProfile},
     LoadBalancingPolicy, RouteDecision, SelectWorkerInfo, DEFAULT_REQUEST_TOKEN_EQUIVALENT,
@@ -73,10 +74,13 @@ impl Default for DpStickyConfig {
 }
 
 /// Prompt tokens charged to `worker` whose prefill has not finished, plus
-/// `request_token_equivalent` per request it is prefilling.
-pub(crate) fn prefill_load(worker: &dyn Worker, request_token_equivalent: u64) -> u64 {
-    (worker.prefill_tokens() as u64)
-        .saturating_add(request_token_equivalent.saturating_mul(worker.load() as u64))
+/// `request_token_equivalent` per request it is prefilling: `agentic`'s
+/// in-flight cost term ([`AgenticCost::inflight_load`]).
+pub(crate) fn prefill_load(worker: &dyn Worker, request_token_equivalent: u64) -> u128 {
+    AgenticCost {
+        request_token_equivalent,
+    }
+    .inflight_load(&Candidate::of(0, worker, None))
 }
 
 /// A request's prompt tokens: its tokens, or its routing text's estimate.
@@ -561,6 +565,22 @@ mod tests {
         assert_eq!(
             place(&policy, &ranks, &headers("session-1"), "").await,
             (Some(1), "new", None)
+        );
+    }
+
+    #[test]
+    fn prefill_load_is_agentics_in_flight_cost() {
+        let ranks = prefill_ranks(1);
+        let _a = prefilling(&ranks[0], 3000);
+        let _b = prefilling(&ranks[0], 0);
+        let cost = AgenticCost {
+            request_token_equivalent: 512,
+        };
+        let candidate = Candidate::of(0, ranks[0].as_ref(), None);
+        assert_eq!(prefill_load(ranks[0].as_ref(), 512), 3000 + 2 * 512);
+        assert_eq!(
+            prefill_load(ranks[0].as_ref(), 512),
+            cost.score(0, &candidate).cost
         );
     }
 
