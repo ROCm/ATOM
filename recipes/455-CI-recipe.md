@@ -674,7 +674,7 @@ export MORI_AMD_SMI_PATH=/opt/rocm/lib/libamd_smi.so.27 MORI_GPU_ARCHS=gfx1250 F
 export HIP_FORCE_DEV_KERNARG=1 HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0 HSA_ENABLE_SDMA=1 HSA_USE_SVM=1 HSA_XNACK=1
 export TRITON_CACHE_AUTOTUNING=1 ATOM_GC_THRESHOLD=20000,50,50 AITER_CUSTOM_AR_MAX_SIZE=0
 export ATOM_DISABLE_MORI_EP=1
-export ATOM_USE_UNIFIED_ATTN=1 ATOM_GDN_STATE_MIDSTEP=1 ATOM_PA_FLYDSL=1
+export ATOM_GDN_STATE_MIDSTEP=1 ATOM_PA_FLYDSL=1
 export ATOM_DP_SESSION_AFFINITY=1 ATOM_DP_LM_HEAD_MODE=default ATOM_DP_DRAFT_ARGMAX=0
 export ATOM_DP_PREFILL_BALANCE_SLACK=0.02 ATOM_DP_PREFILL_BALANCE_TOKEN_WEIGHT=53000
 export ATOM_PREFILL_DECODE_INTERVAL=8 ATOM_PREFILL_DELAYER_STALL_TICKS=1 ATOM_TOKENIZE_CACHE_MB=0
@@ -691,7 +691,9 @@ python3 -u -m atom.entrypoints.openai_server --model /models/Qwen3.6-35B-A3B-MXF
 
 `--enable-dp-attention` 把 `-tp 4` 改成 4 个 DP rank，`--max-num-seqs` 是每个 rank 的上限：c64 平均每个 rank 16 个。
 
-`ATOM_PA_FLYDSL=1` 是 2026-12-05 第一次在 main 上跑时加的：main 上 FP8 KV cache 带逐 token 的缩放，unified attention 不支持，decode 要走 FlyDSL paged attention。不加时 server 启动就退出：`NotImplementedError: layer 3 cannot decode its per-token FP8 KV cache on this GPU: set ATOM_PA_FLYDSL=1, unified_attention cannot carry per-token KV scales, and there is no gluon fallback`。
+2026-12-05 第一次在 main 上跑时改了两处：加 `ATOM_PA_FLYDSL=1`，去掉镜像脚本里的 `ATOM_USE_UNIFIED_ATTN=1`。main 上 FP8 KV cache 带逐 token 的缩放，unified attention 不支持，gfx1250 上 decode 只能走 FlyDSL paged attention；而 `ATOM_USE_UNIFIED_ATTN=1` 会让 decode 留在 unified attention 上（`attention_mha.py` 的 `_flydsl_may_take_decode`）。两处不改，server 启动时都会退出：`NotImplementedError: layer 3 cannot decode its per-token FP8 KV cache on this GPU: set ATOM_PA_FLYDSL=1` / `FlyDSL paged decode did not take this call`, `unified_attention cannot carry per-token KV scales, and there is no gluon fallback`。
+
+**2026-12-05 的 main 上还跑不起来**：FlyDSL 0.5.5（ROCm/aiter#8460）改了 ROCDL 属性的写法，FlyDSL paged attention 的 FP8 decode kernel 编译失败（`MLIRError: Unable to parse attribute: "#rocdl<wmma_c_modifier none>"`，MiniMax-M3 也是这个原因）。修复是 [ROCm/aiter#9220](https://github.com/ROCm/aiter/pull/9220)（未合入）。
 
 ### gsm8k
 
