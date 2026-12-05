@@ -32,7 +32,7 @@ import safetensors.torch
 import torch
 from torch import nn
 
-from atom.model_loader import weight_iterator
+from atom.model_loader import loading_core, weight_iterator
 from atom.model_loader.expert_staging import ExpertStagingPool, _cpu_zeroable
 from atom.model_loader.loading_core import load_weights_into_model
 from atom.model_loader.weight_iterator import (
@@ -749,6 +749,80 @@ class DrafterSkipsUnwantedTensorsTest(unittest.TestCase):
         # And the drafter still got everything it needed.
         for moe in model.moes():
             self.assertTrue(bool(moe.w13_weight.abs().sum() > 0))
+
+
+class PinnedStagingReleaseTest(unittest.TestCase):
+    """The pinned staging cache is handed back once, after the whole load.
+
+    `_load` runs once per group, so a release inside it would hand the cache
+    back after every group and pin the next group's staging again.
+    """
+
+    NUM_LAYERS = 3
+    NUM_ROUTED = 8
+
+    def _load(self, groups_of):
+        shards = per_expert_shards(self.NUM_LAYERS, self.NUM_ROUTED)
+        model = build_model(FakeMoEModel, self.NUM_LAYERS, self.NUM_ROUTED)
+        events: list = []
+
+        def groups():
+            for layer in range(self.NUM_LAYERS):
+                prefix = f"model.layers.{layer}."
+                yield (
+                    lambda name, prefix=prefix: name.startswith(prefix),
+                    lambda layer=layer: events.append(("loaded", layer)),
+                )
+
+        os.environ["ATOM_LOADER_NUM_THREADS"] = "16"
+        try:
+            with unittest.mock.patch(
+                "atom.model_loader.loading_core._release_pinned_staging",
+                side_effect=lambda: events.append("release"),
+            ):
+                load_weights_into_model(
+                    model=model,
+                    model_name_or_path="<synthetic>",
+                    hf_config=HFConfig(self.NUM_LAYERS, self.NUM_ROUTED),
+                    default_weight_loader=default_weight_loader,
+                    fuse_shared_expert=lambda *_args, **_kw: True,
+                    is_rank0=lambda: True,
+                    weights_iterator=shards_to_iterator(shards),
+                    groups=groups() if groups_of else None,
+                )
+        finally:
+            os.environ.pop("ATOM_LOADER_NUM_THREADS", None)
+        for moe in model.moes():
+            self.assertTrue(bool(moe.w13_weight.abs().sum() > 0))
+        return events
+
+    def test_a_load_in_groups_releases_once_after_the_last_group(self):
+        events = self._load(groups_of=True)
+        self.assertEqual(events.count("release"), 1)
+        self.assertEqual(
+            events,
+            [("loaded", layer) for layer in range(self.NUM_LAYERS)] + ["release"],
+        )
+
+    def test_a_load_in_one_pass_releases_once(self):
+        self.assertEqual(self._load(groups_of=False), ["release"])
+
+    def test_the_release_waits_for_the_device_then_empties_the_cache(self):
+        calls: list[str] = []
+        with (
+            unittest.mock.patch.object(torch.cuda, "is_available", return_value=True),
+            unittest.mock.patch.object(
+                torch.cuda, "synchronize", side_effect=lambda: calls.append("sync")
+            ),
+            unittest.mock.patch.object(
+                torch._C,
+                "_host_emptyCache",
+                side_effect=lambda: calls.append("empty"),
+                create=True,
+            ),
+        ):
+            loading_core._release_pinned_staging()
+        self.assertEqual(calls, ["sync", "empty"])
 
 
 class RealSafetensorsIteratorTest(unittest.TestCase):

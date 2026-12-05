@@ -109,6 +109,20 @@ def _one_omp_thread() -> None:
     set_num_threads(1)
 
 
+def _release_pinned_staging() -> None:
+    """Hand the cached pinned staging buffers back to the OS.
+
+    `ExpertStagingPool` stages the batched MoE load in pinned host memory,
+    which torch's caching host allocator keeps once the pool drops it, for the
+    life of the process. Pinned host memory is a KFD userptr range the kernel
+    may still migrate or reclaim, and each such event evicts all of this
+    process's GPU queues. Called once the whole load is written.
+    """
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+        torch._C._host_emptyCache()
+
+
 def load_weights_into_model(
     model: nn.Module,
     model_name_or_path: str,
@@ -385,6 +399,9 @@ def load_weights_into_model(
             for takes, loaded in groups:
                 _load(lambda n, takes=takes: _wanted(n) and takes(rewritten[n]))
                 loaded()
+        # Only now, after the last group: `_load` runs once per group, and a
+        # release there would just pin the next group's staging again.
+        _release_pinned_staging()
         loaded_weights_record = dispatcher.loaded_weights_record
         dropped_ckpt_keys = dispatcher.dropped_ckpt_keys
         dtype_mismatches = dispatcher.dtype_mismatches
