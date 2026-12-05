@@ -39,13 +39,23 @@ def _context(rows, **overrides):
     return SimpleNamespace(**values)
 
 
-def _layer(value=0, layer_id=0, *, pcp_merge=False, num_redundant_experts=0):
+def _layer(
+    value=0,
+    layer_id=0,
+    *,
+    pcp_merge=False,
+    num_redundant_experts=0,
+    global_num_experts=384,
+    top_k=6,
+):
     return SimpleNamespace(
         layer_id=layer_id,
         prefix=f"model.layers.{layer_id}.ffn.experts",
         moe_parallel_config=SimpleNamespace(pcp_merge=pcp_merge),
         _shared_in_expert=None,
         num_redundant_experts=num_redundant_experts,
+        global_num_experts=global_num_experts,
+        top_k=top_k,
         **{
             name: torch.full((48, 4), value, dtype=torch.uint8)
             for name in ("_mega_w1", "_mega_w1_scale", "_mega_w2", "_mega_w2_scale")
@@ -136,6 +146,12 @@ def runtime(monkeypatch):
             state.events.append(("forward", self.rank, self.capacity))
             state.events.append(("hint", self.rank, max_tokens))
             return torch.full_like(x, self.capacity)
+
+        def m_tile(self, max_tokens, run_tokens=None):
+            state.events.append(
+                ("m_tile", self.rank, (self.capacity, max_tokens, run_tokens))
+            )
+            return max_tokens
 
     def stub_module(name, **attrs):
         module = ModuleType(name)
@@ -836,3 +852,80 @@ def test_an_attached_shared_expert_goes_into_the_routed_call(runtime, monkeypatc
     runtime.run(_context(32), layer=layer)
     kwargs = runtime.shared_in[-1].kwargs
     assert kwargs["x_fp8"] is pair[0] and kwargs["x_scale"] is pair[1]
+
+
+def test_decode_m_tile_reads_the_instance_a_forward_built(runtime):
+    # world=8, experts=192 do not match the decode-capacity switch's layout
+    # (8 ranks, 48 experts/rank): the configured capacity alone answers, at
+    # this rank's own (max_tokens, run_tokens) rows. Before any forward the
+    # query answers None and builds nothing.
+    layer = _layer(global_num_experts=192)
+    backend = mega.MegaFusedExperts(
+        layer, model_dim=8, inter_dim=8, mtpr=LARGE_CAPACITY
+    )
+
+    assert backend.decode_m_tile(64) is None
+    assert runtime.events == []
+
+    runtime.run(_context(64), experts=192, layer=layer)
+    built = _built(runtime)
+    assert backend.decode_m_tile(64) == 64
+    assert _built(runtime) == built == [LARGE_CAPACITY]
+    assert _events(runtime, "m_tile") == [(LARGE_CAPACITY, 64, 64)]
+
+
+def test_decode_m_tile_returns_none_for_non_positive_rows(runtime):
+    backend = mega.MegaFusedExperts(
+        _layer(), model_dim=8, inter_dim=8, mtpr=LARGE_CAPACITY
+    )
+
+    assert backend.decode_m_tile(0) is None
+    assert backend.decode_m_tile(-5) is None
+    assert runtime.events == []
+
+
+def test_decode_m_tile_follows_the_decode_capacity_switch(runtime):
+    # world=8, experts=384 (the fixture's default layer): the decode-capacity
+    # switch applies, and rows at or below _MEGA_DECODE_MTPR (128) read the
+    # decode instance instead of the configured one.
+    backend = mega.MegaFusedExperts(
+        runtime.layer, model_dim=8, inter_dim=8, mtpr=LARGE_CAPACITY
+    )
+    runtime.run(_context(64))
+    built = _built(runtime)
+    assert 128 in built and LARGE_CAPACITY in built
+
+    assert backend.decode_m_tile(64) == 64
+    assert _events(runtime, "m_tile") == [(128, 64, 64)]
+    # Above the decode bucket: the configured capacity answers instead.
+    assert backend.decode_m_tile(200) == 200
+    assert _events(runtime, "m_tile")[-1] == (LARGE_CAPACITY, 200, 200)
+    assert _built(runtime) == built
+
+
+def test_decode_m_tile_keys_the_cache_like_the_forward(runtime):
+    # The instance a forward built for this layer's geometry answers; a layer
+    # whose experts, top_k or quant differ finds none and gets None, never a
+    # new instance.
+    layer = _layer(global_num_experts=192, top_k=6)
+    runtime.run(_context(64), experts=192, layer=layer)
+    built = _built(runtime)
+
+    same = mega.MegaFusedExperts(layer, model_dim=8, inter_dim=8, mtpr=LARGE_CAPACITY)
+    assert same.decode_m_tile(64) == 64
+    for other in (
+        mega.MegaFusedExperts(
+            _layer(global_num_experts=192, top_k=4),
+            model_dim=8,
+            inter_dim=8,
+            mtpr=LARGE_CAPACITY,
+        ),
+        mega.MegaFusedExperts(
+            _layer(global_num_experts=96), model_dim=8, inter_dim=8, mtpr=LARGE_CAPACITY
+        ),
+        mega.MegaFusedExperts(
+            layer, model_dim=8, inter_dim=8, mtpr=LARGE_CAPACITY, quant="a4w4"
+        ),
+    ):
+        assert other.decode_m_tile(64) is None
+    assert _built(runtime) == built

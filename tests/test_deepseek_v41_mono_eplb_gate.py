@@ -132,13 +132,6 @@ def test_runtime_rebalance_tells_listeners_each_committed_layer(monkeypatch, epl
         physical_to_logical_map=None,
     )
     manager._ep_group = object()
-    manager._moe_layers = {0: SimpleNamespace(), 1: SimpleNamespace()}
-    monkeypatch.setattr(monitor, "dump_global_logical_load", lambda: torch.ones(2, 4))
-    monkeypatch.setattr(eplb, "rebalance_experts", lambda *a, **k: (None, None, None))
-    monkeypatch.setattr(
-        eplb.ExpertLocationMetadata, "from_rebalance_result", lambda **k: None
-    )
-    monkeypatch.setattr(manager, "_log_rebalance_metrics", lambda **k: None)
     events = []
     monkeypatch.setattr(
         eplb,
@@ -149,7 +142,7 @@ def test_runtime_rebalance_tells_listeners_each_committed_layer(monkeypatch, epl
     eplb.add_eplb_commit_listener(lambda layer_id: events.append(("heard", layer_id)))
     eplb.add_eplb_commit_listener(lambda layer_id: events.append(("also", layer_id)))
 
-    for _ in manager._execute_runtime_rebalance():
+    for _ in manager._migrate(object(), [0, 1], rearrange_ms=0.0):
         pass
     assert events == [
         ("commit", 0),
