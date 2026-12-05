@@ -534,6 +534,7 @@ def test_mixed_profile_is_not_charged_to_graph_pools(
         [state_pool(STATE_SLOT_CLASS, 512, entries_per_req=1)] if paged_state else []
     )
     runner.attn_metadata_builder = SimpleNamespace(
+        state_owner=None,
         state_transfer_slots=lambda: 0,
         state_transfer=lambda: (
             StateTransfer.copy("test-layout")

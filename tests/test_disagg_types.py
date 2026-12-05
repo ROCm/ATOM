@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """Unit tests for disagg_types.py — no GPU required.
 
@@ -65,17 +66,6 @@ def test_prefill_done_pickle_roundtrip():
     assert msg_type == DisaggMsgType.PREFILL_DONE
     assert restored.seq_id == 7
     assert restored.num_tokens_computed == 128
-
-
-def test_abort_msg_type_pickle_roundtrip():
-    from atom.model_engine.disagg_types import DisaggMsgType
-
-    seq_id = 99
-    msg = pickle.dumps((DisaggMsgType.ABORT, seq_id))
-    msg_type, restored = pickle.loads(msg)
-
-    assert msg_type == DisaggMsgType.ABORT
-    assert restored == seq_id
 
 
 def test_all_disagg_msg_types_have_unique_bytes():

@@ -52,6 +52,8 @@ _ENV_VARS = (
     "ATOM_DISABLE_MORI_EP",
     "ATOM_FUSE_SHARED_EXPERT",
     "ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4",
+    # Whether a TP MegaMoE block builds the decode chain's shared-expert copy.
+    "ATOM_M3_TP_SMALL_MOE",
     "ATOM_MEGA_STAGE1_FUSED",
     "ATOM_MEGA_STAGE2_FUSED",
     "MEGA_DISPATCH_WIRE",
@@ -90,6 +92,10 @@ _ENV_VARS = (
     "ATOM_MORI_FP4_DISPATCH",
     "ATOM_MORI_V2",
     "ATOM_USE_TRITON_MOE_A4W4",
+    # Which layers EPLB places, so which take redundant expert slots: both
+    # place DeepSeek-V4.1's decoder layers too (`eplb_layer_end`).
+    "ATOM_EPLB_DECODER_LAYERS",
+    "ATOM_EPLB_DECODE_STATS",
 )
 
 _SMALL_FILE = 1 << 20

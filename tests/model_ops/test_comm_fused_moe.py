@@ -1525,8 +1525,10 @@ def test_online_quant_method_class_follows_the_online_switch(
     monkeypatch.setattr(
         moe_ops,
         "get_current_atom_config",
+        # `mega` selects the MegaMoE method under EP (TP / SP keep Mxfp4).
         lambda: SimpleNamespace(
             moe_backend=backend.removesuffix("-two-node"),
+            enable_expert_parallel=True,
             sequence_parallel_size=1,
             parallel_config=SimpleNamespace(
                 data_parallel_size=16,
@@ -1534,7 +1536,6 @@ def test_online_quant_method_class_follows_the_online_switch(
             ),
         ),
     )
-    monkeypatch.setattr(moe_ops, "sp_is_enabled", lambda: False)
 
     cls = moe_ops.FusedMoE._online_quant_method_cls(experts)
     assert (cls and cls.__name__) == expected

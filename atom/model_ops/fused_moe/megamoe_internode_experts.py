@@ -4,9 +4,9 @@
 """aiter MegaMoEInternode (two-node EP16 fused MoE) as ATOM's routed-experts step.
 
 ``moe_backend="mega"`` on two-node EP16 replaces dispatch + GEMM1 + activation + GEMM2 +
-combine of an MXFP4 MoE layer with aiter's ``MegaMoEInternode`` (A8W4: the op
-quantizes the bf16 rows to MXFP8 itself, the activations DSv4.1's reference
-runs).
+combine of an MXFP4 MoE layer with aiter's ``MegaMoEInternode``, which quantizes
+the bf16 rows itself in the format ``MegaMxfp4MoEMethod.mega_quant`` picks (A8W4 by
+default, the activations DSv4.1's reference runs).
 
 Capacities. EP ranks agree on the largest configured token budget at startup.
 The prefill capacity rounds that budget up to a power of two, between 32 and
@@ -110,7 +110,7 @@ def _rank_world():
     return int(group.rank_in_group), int(group.world_size)
 
 
-def _communicator(family, capacities, *, model_dim, inter_dim, experts, topk):
+def _communicator(family, capacities, *, model_dim, inter_dim, experts, topk, quant):
     """The cco communicator all ``capacities`` of one operator family allocate
     on, sized for all of them before the first is built, as the gfx1250
     MegaMoE sizes its own. Collective over the EP group."""
@@ -129,7 +129,7 @@ def _communicator(family, capacities, *, model_dim, inter_dim, experts, topk):
             inter_dim=inter_dim,
             experts=experts,
             topk=topk,
-            quant="a8w4",
+            quant=quant,
             max_tok_per_rank=mtpr,
         )
         for mtpr in capacities
@@ -152,6 +152,7 @@ def _get_instance(
     inter_dim,
     experts,
     topk,
+    quant,
     layer,
     activation,
     swiglu_limit,
@@ -169,6 +170,7 @@ def _get_instance(
         inter_dim,
         experts,
         topk,
+        quant,
         activation,
         swiglu_limit,
         situ_beta,
@@ -190,6 +192,7 @@ def _get_instance(
             inter_dim=inter_dim,
             experts=experts,
             topk=topk,
+            quant=quant,
         )
         with torch.inference_mode(False), torch.no_grad():
             op = MegaMoEInternode(
@@ -199,7 +202,7 @@ def _get_instance(
                 inter_dim=inter_dim,
                 experts=experts,
                 topk=topk,
-                quant="a8w4",
+                quant=quant,
                 w1=layer._mi_w1,
                 w1_scale=layer._mi_w1_scale,
                 w2=layer._mi_w2,
@@ -301,8 +304,11 @@ def _log_capacity(group_rows: int, capacity: int) -> None:
 class MegaInternodeFusedExperts:
     """Whole-pipeline ``fused_experts`` backend (see MegaFusedExperts)."""
 
-    def __init__(self, layer, *, model_dim: int, inter_dim: int, max_tokens: int):
+    def __init__(
+        self, layer, *, model_dim: int, inter_dim: int, max_tokens: int, quant: str
+    ):
         self._layer = layer
+        self._quant = quant
         self._model_dim = model_dim
         self._inter_dim = inter_dim
         max_tokens = _group_max_tokens(max_tokens)
@@ -365,6 +371,7 @@ class MegaInternodeFusedExperts:
                 "inter_dim": self._inter_dim,
                 "experts": global_num_experts,
                 "topk": topk,
+                "quant": self._quant,
                 "layer": layer,
                 "activation": act,
                 "swiglu_limit": limit,

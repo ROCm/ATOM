@@ -81,6 +81,8 @@ def internode(atom_modules, monkeypatch):
 
 # What the inherited `apply` passes for a SwiGLU layer.
 SILU = {"swiglu_limit": 10.0}
+# Not the operator's default, so a dropped quant argument shows.
+QUANT = "a4w4"
 
 
 def _weights(**overrides):
@@ -111,6 +113,7 @@ def _instance(state, capacity=2, **overrides):
         "inter_dim": 32,
         "experts": 256,
         "topk": 2,
+        "quant": QUANT,
         "layer": _weights(),
         "activation": "silu",
         "swiglu_limit": 10.0,
@@ -145,7 +148,7 @@ def test_token_budget_limits_actual_operator_allocations(
 ):
     _production_capacities(internode, monkeypatch)
     backend = internode.module.MegaInternodeFusedExperts(
-        _weights(), model_dim=64, inter_dim=32, max_tokens=budget
+        _weights(), model_dim=64, inter_dim=32, max_tokens=budget, quant=QUANT
     )
     monkeypatch.setattr(internode.module, "_group_rows", lambda: budget)
     x = torch.ones(1, 64, dtype=torch.bfloat16)
@@ -196,7 +199,11 @@ def test_different_rank_budgets_produce_one_preallocation_sequence(
     for local_budget in (128, 129):
         with torch.inference_mode():
             backend = internode.module.MegaInternodeFusedExperts(
-                _weights(), model_dim=64, inter_dim=32, max_tokens=local_budget
+                _weights(),
+                model_dim=64,
+                inter_dim=32,
+                max_tokens=local_budget,
+                quant=QUANT,
             )
             assert torch.is_inference_mode_enabled()
         assert backend._prefill_mtpr == 256
@@ -219,7 +226,7 @@ def test_invalid_rank_budget_is_rejected_before_operator_allocation(
     calls = _ep_budgets(internode, monkeypatch, [128] * 15 + [invalid])
     with pytest.raises(ValueError, match="token budgets must be positive"):
         internode.module.MegaInternodeFusedExperts(
-            _weights(), model_dim=64, inter_dim=32, max_tokens=128
+            _weights(), model_dim=64, inter_dim=32, max_tokens=128, quant=QUANT
         )
     assert calls == [128] and not internode.built
 
@@ -228,7 +235,7 @@ def test_budgeted_capacities_are_ready_for_padded_and_idle_graph_steps(
     internode, monkeypatch
 ):
     backend = internode.module.MegaInternodeFusedExperts(
-        _weights(), model_dim=64, inter_dim=32, max_tokens=4
+        _weights(), model_dim=64, inter_dim=32, max_tokens=4, quant=QUANT
     )
 
     def run(rows, valid):
@@ -256,7 +263,7 @@ def test_budgeted_capacities_are_ready_for_padded_and_idle_graph_steps(
 
 def test_cold_graph_step_cannot_allocate_a_budgeted_operator(internode, monkeypatch):
     backend = internode.module.MegaInternodeFusedExperts(
-        _weights(), model_dim=64, inter_dim=32, max_tokens=4
+        _weights(), model_dim=64, inter_dim=32, max_tokens=4, quant=QUANT
     )
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     with pytest.raises(RuntimeError, match="was not built before graph capture"):
@@ -272,8 +279,7 @@ def test_cold_graph_step_cannot_allocate_a_budgeted_operator(internode, monkeypa
 
 def test_initialization_is_cached_and_closed(internode):
     first = _instance(internode)
-    # A8W4: the MXFP8 activations DSv4.1's reference runs, on the same weights.
-    assert first["op"].quant == "a8w4"
+    assert first["op"].quant == QUANT
     assert _instance(internode) is first
     assert len(internode.built) == 1
     first["op"].close.assert_not_called()
@@ -329,7 +335,7 @@ def test_mixed_dp_phase_uses_group_chunks_even_on_an_idle_rank(
         lambda: SimpleNamespace(context=context, dp_metadata=metadata),
     )
     backend = internode.module.MegaInternodeFusedExperts(
-        _weights(), model_dim=64, inter_dim=32, max_tokens=group_rows
+        _weights(), model_dim=64, inter_dim=32, max_tokens=group_rows, quant=QUANT
     )
     x = torch.arange(local_rows * 64).reshape(local_rows, 64).to(torch.bfloat16)
     result = backend(
@@ -418,7 +424,7 @@ def test_the_communicator_is_sized_for_every_capacity_of_the_layer(
 ):
     monkeypatch.setattr(internode.module, "_group_rows", lambda: 1)
     backend = internode.module.MegaInternodeFusedExperts(
-        _weights(), model_dim=64, inter_dim=32, max_tokens=8
+        _weights(), model_dim=64, inter_dim=32, max_tokens=8, quant=QUANT
     )
     backend(
         hidden_states=torch.zeros(1, 64, dtype=torch.bfloat16),
@@ -427,7 +433,13 @@ def test_the_communicator_is_sized_for_every_capacity_of_the_layer(
         global_num_experts=256,
         moe_extra_args=SILU,
     )
-    shape = {"model_dim": 64, "inter_dim": 32, "experts": 256, "topk": 2}
+    shape = {
+        "model_dim": 64,
+        "inter_dim": 32,
+        "experts": 256,
+        "topk": 2,
+        "quant": QUANT,
+    }
     assert internode.communicators
     assert all(
         (capacities, asked) == ((8, 2, 4), shape)
@@ -436,11 +448,12 @@ def test_the_communicator_is_sized_for_every_capacity_of_the_layer(
     # Every capacity is built on that family's one communicator.
     [family_comm] = internode.module._COMMUNICATORS.values()
     assert [op.settings["communicator"] for op in internode.built] == [family_comm] * 3
+    assert [op.quant for op in internode.built] == [QUANT] * 3
 
 
 def test_a_family_sizes_one_communicator_for_all_its_capacities(internode, monkeypatch):
     mega_cco = importlib.import_module("atom.model_ops.fused_moe.mega_cco")
-    asked, backends, own = [], [], []
+    asked, backends, own, sized = [], [], [], []
     manager = SimpleNamespace(
         get_or_create_cco_communicator=lambda vmm: asked.append(vmm) or "manager"
     )
@@ -459,13 +472,22 @@ def test_a_family_sizes_one_communicator_for_all_its_capacities(internode, monke
     monkeypatch.setattr(
         kernel.MegaMoEInternode,
         "required_vmm_bytes",
-        classmethod(lambda cls, **shape: shape["max_tok_per_rank"] << 20),
+        classmethod(
+            lambda cls, **shape: sized.append(shape["quant"])
+            or shape["max_tok_per_rank"] << 20
+        ),
         raising=False,
     )
     monkeypatch.setattr(mega_cco, "_init_cco_comm", lambda *a: own.append(a) or "own")
     monkeypatch.setattr(mega_cco, "_BORROWED_COMMUNICATOR", None)
     monkeypatch.setattr(mega_cco, "_OWN_COMMUNICATORS", [])
-    shape = {"model_dim": 64, "inter_dim": 32, "experts": 256, "topk": 2}
+    shape = {
+        "model_dim": 64,
+        "inter_dim": 32,
+        "experts": 256,
+        "topk": 2,
+        "quant": QUANT,
+    }
     target = internode.real_communicator("target", (8, 2, 4), **shape)
     assert internode.real_communicator("target", (8, 2, 4), **shape) == target
     draft = internode.real_communicator(
@@ -476,6 +498,7 @@ def test_a_family_sizes_one_communicator_for_all_its_capacities(internode, monke
     assert asked == [14 << 20]
     assert own == [(16, 0, 16, 14 << 20)]
     assert backends == ["mori_v2", "mori_v2"]
+    assert sized == [QUANT] * 6
 
 
 @pytest.mark.parametrize(
@@ -502,7 +525,7 @@ def test_inherited_apply_passes_model_activation_parameters(
 ):
     layer = _weights()
     backend = internode.module.MegaInternodeFusedExperts(
-        layer, model_dim=64, inter_dim=32, max_tokens=8
+        layer, model_dim=64, inter_dim=32, max_tokens=8, quant=QUANT
     )
     method = object.__new__(internode.moe.MegaInternodeMxfp4MoEMethod)
     method.fused_experts = backend
@@ -543,7 +566,7 @@ def test_inherited_apply_passes_model_activation_parameters(
 )
 def test_situ_defaults_and_explicit_parameters(internode, monkeypatch, extra, expected):
     backend = internode.module.MegaInternodeFusedExperts(
-        _weights(), model_dim=64, inter_dim=32, max_tokens=8
+        _weights(), model_dim=64, inter_dim=32, max_tokens=8, quant=QUANT
     )
     monkeypatch.setattr(internode.module, "_group_rows", lambda: 1)
     backend(
@@ -662,28 +685,27 @@ def test_internode_mega_refuses_unsupported_topology_and_overlap(overrides, reas
 
 
 @pytest.mark.parametrize(
-    "backend,sp,dp,local,method_name",
+    "backend,ep,dp,local,method_name",
     [
-        ("standard", 1, 16, 8, "Mxfp4MoEMethod"),
-        ("mega", 1, 8, 8, "MegaMxfp4MoEMethod"),
-        ("mega", 1, 16, 8, "MegaInternodeMxfp4MoEMethod"),
-        ("mega", 2, 1, 1, "Mxfp4MoEMethod"),
+        ("standard", True, 16, 8, "Mxfp4MoEMethod"),
+        ("mega", True, 8, 8, "MegaMxfp4MoEMethod"),
+        ("mega", True, 16, 8, "MegaInternodeMxfp4MoEMethod"),
+        ("mega", False, 1, 1, "Mxfp4MoEMethod"),
     ],
 )
 def test_method_factory_preserves_single_node_and_sp_mega(
-    atom_modules, monkeypatch, backend, sp, dp, local, method_name
+    atom_modules, monkeypatch, backend, ep, dp, local, method_name
 ):
     moe = atom_modules.moe
     config = _config(
         moe_backend=backend,
-        sequence_parallel_size=sp,
+        enable_expert_parallel=ep,
         parallel_config=_dp(dp, local),
     )
     methods = {}
     for name in ("Mxfp4MoEMethod", "MegaMxfp4MoEMethod", "MegaInternodeMxfp4MoEMethod"):
         methods[name] = object()
         monkeypatch.setattr(moe, name, lambda *args, result=methods[name]: result)
-    monkeypatch.setattr(moe, "sp_is_enabled", lambda: sp > 1)
     with use_custom_atom_config(config):
         assert moe._make_mxfp4_moe_method(None, None) is methods[method_name]
 
@@ -788,7 +810,7 @@ def test_the_token_budget_is_agreed_once_for_every_layer(internode, monkeypatch)
     calls = _ep_budgets(internode, monkeypatch, [128] * 16)
     for _ in range(3):
         internode.module.MegaInternodeFusedExperts(
-            _weights(), model_dim=64, inter_dim=32, max_tokens=128
+            _weights(), model_dim=64, inter_dim=32, max_tokens=128, quant=QUANT
         )
     assert calls == [128]
 
@@ -873,7 +895,6 @@ def test_raw_weights_and_scales_are_released(internode, layouts):
 )
 def test_internode_backend_check(atom_modules, monkeypatch, method_name, shared, error):
     moe = atom_modules.moe
-    monkeypatch.setattr(moe, "sp_is_enabled", lambda: False)
     layer = SimpleNamespace(
         quant_method=object.__new__(getattr(moe, method_name)),
         num_fused_shared_experts=shared,
@@ -889,11 +910,11 @@ def test_internode_backend_check(atom_modules, monkeypatch, method_name, shared,
 def test_closing_agrees_on_the_budget_again(internode, monkeypatch):
     calls = _ep_budgets(internode, monkeypatch, [128] * 16)
     internode.module.MegaInternodeFusedExperts(
-        _weights(), model_dim=64, inter_dim=32, max_tokens=128
+        _weights(), model_dim=64, inter_dim=32, max_tokens=128, quant=QUANT
     )
     internode.module.close_internode_instances()
     internode.module.MegaInternodeFusedExperts(
-        _weights(), model_dim=64, inter_dim=32, max_tokens=128
+        _weights(), model_dim=64, inter_dim=32, max_tokens=128, quant=QUANT
     )
     assert calls == [128, 128]
 
@@ -927,7 +948,7 @@ def test_quantized_rows_and_input_side_router_weights_are_refused(
     internode, monkeypatch, overrides, error
 ):
     backend = internode.module.MegaInternodeFusedExperts(
-        _weights(), model_dim=64, inter_dim=32, max_tokens=8
+        _weights(), model_dim=64, inter_dim=32, max_tokens=8, quant=QUANT
     )
     monkeypatch.setattr(internode.module, "_group_rows", lambda: 1)
     with pytest.raises(error):
@@ -937,7 +958,7 @@ def test_quantized_rows_and_input_side_router_weights_are_refused(
 
 def test_local_rows_past_the_group_rows_are_refused(internode, monkeypatch):
     backend = internode.module.MegaInternodeFusedExperts(
-        _weights(), model_dim=64, inter_dim=32, max_tokens=8
+        _weights(), model_dim=64, inter_dim=32, max_tokens=8, quant=QUANT
     )
     monkeypatch.setattr(internode.module, "_group_rows", lambda: 2)
     with pytest.raises(RuntimeError, match="local rows 3 > group rows 2"):
@@ -947,7 +968,7 @@ def test_local_rows_past_the_group_rows_are_refused(internode, monkeypatch):
 
 def test_a_layer_selects_its_operators_once(internode, monkeypatch):
     backend = internode.module.MegaInternodeFusedExperts(
-        _weights(), model_dim=64, inter_dim=32, max_tokens=8
+        _weights(), model_dim=64, inter_dim=32, max_tokens=8, quant=QUANT
     )
     monkeypatch.setattr(internode.module, "_group_rows", lambda: 1)
     _call(backend)
@@ -969,8 +990,9 @@ def test_the_method_builds_its_backend_for_the_scheduler_budget(internode, monke
     method.moe = SimpleNamespace(max_num_tokens=96)
     method.hidden_size, method.intermediate_size = 64, 32
     monkeypatch.setattr(method, "get_fused_moe_quant_config", lambda layer: None)
+    monkeypatch.setenv("ATOM_MEGA_MOE_QUANT", QUANT)
     method.init_prepare_finalize(_weights())
-    assert seen == {"model_dim": 64, "inter_dim": 32, "max_tokens": 96}
+    assert seen == {"model_dim": 64, "inter_dim": 32, "max_tokens": 96, "quant": QUANT}
 
 
 def test_eplb_moves_the_internode_weights_in_op_order(internode):
