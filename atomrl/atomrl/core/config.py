@@ -455,6 +455,7 @@ class PolicyDraftConfig:
     target_layer_ids: list[int] = field(default_factory=lambda: [1, 9, 17, 25, 33])
     loss_weight: float = 1.0
     learning_rate: float = 1e-4
+    weight_decay: float = 0.01
     num_anchors: int = 32
     ce_loss_alpha: float = 0.1
     l1_loss_alpha: float = 0.9
@@ -487,6 +488,12 @@ class PolicyDraftConfig:
             value = getattr(self, field_name)
             if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"policy.draft.{field_name} must be positive")
+        if (
+            isinstance(self.weight_decay, bool)
+            or not math.isfinite(self.weight_decay)
+            or self.weight_decay < 0
+        ):
+            raise ValueError("policy.draft.weight_decay cannot be negative")
         if (
             isinstance(self.num_anchors, bool)
             or not isinstance(self.num_anchors, int)

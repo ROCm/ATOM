@@ -97,6 +97,7 @@ def test_policy_draft_defaults() -> None:
     assert draft.speculator_type == "dspark"
     assert draft.loss_weight == 1.0
     assert draft.learning_rate == 1.0e-4
+    assert draft.weight_decay == 0.01
     assert draft.num_anchors == 32
     assert draft.ce_loss_alpha == 0.1
     assert draft.l1_loss_alpha == 0.9
@@ -229,6 +230,7 @@ def test_policy_draft_rejects_unsupported_speculator_type() -> None:
     [
         ("loss_weight", 0.0),
         ("learning_rate", 0.0),
+        ("weight_decay", -0.1),
         ("num_anchors", 0),
         ("ce_loss_alpha", -0.1),
         ("l1_loss_alpha", -0.1),
@@ -252,6 +254,7 @@ def test_policy_draft_rejects_invalid_numeric_values(
     [
         "loss_weight",
         "learning_rate",
+        "weight_decay",
         "loss_decay_gamma",
         "ce_loss_alpha",
         "l1_loss_alpha",

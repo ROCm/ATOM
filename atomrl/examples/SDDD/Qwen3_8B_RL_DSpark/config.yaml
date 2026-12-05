@@ -67,6 +67,7 @@ policy:
     target_layer_ids: [1, 9, 17, 25, 33]
     loss_weight: 1.0
     learning_rate: 1.0e-4
+    weight_decay: 0.01
     num_anchors: 32
     ce_loss_alpha: 0.1
     l1_loss_alpha: 0.9

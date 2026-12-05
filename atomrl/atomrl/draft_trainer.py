@@ -1191,13 +1191,22 @@ def build_qwen3_dspark_trainer(
             optimizer_policy or draft_config,
             total_steps=total_steps,
             learning_rate=float(draft_config.learning_rate),
+            weight_decay=float(_config_value(draft_config, "weight_decay", 0.01)),
         )
     except TypeError as exc:
-        if "learning_rate" not in str(exc):
+        if "weight_decay" in str(exc):
+            optimizer, scheduler = optimizer_builder(
+                model,
+                optimizer_policy or draft_config,
+                total_steps=total_steps,
+                learning_rate=float(draft_config.learning_rate),
+            )
+        elif "learning_rate" not in str(exc):
             raise
-        optimizer, scheduler = optimizer_builder(
-            model, optimizer_policy or draft_config, total_steps=total_steps
-        )
+        else:
+            optimizer, scheduler = optimizer_builder(
+                model, optimizer_policy or draft_config, total_steps=total_steps
+            )
     return DraftTrainer(
         model,
         optimizer,

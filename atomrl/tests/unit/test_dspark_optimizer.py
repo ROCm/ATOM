@@ -129,16 +129,22 @@ def test_missing_muon_preflight_leaves_default_adamw_unchanged(
     }
 
 
-def test_learning_rate_override_does_not_mutate_policy():
+def test_draft_optimizer_overrides_do_not_mutate_policy():
     model = _draft()
     policy = _policy(optimizer="adamw", warmup_ratio=0, lr_decay_style="constant")
 
     optimizer, _ = build_dspark_optimizer(
-        model, policy, total_steps=10, learning_rate=0.123
+        model,
+        policy,
+        total_steps=10,
+        learning_rate=0.123,
+        weight_decay=0.456,
     )
 
     assert optimizer.get_learning_rate() == pytest.approx(0.123)
+    assert optimizer.param_groups[0]["weight_decay"] == pytest.approx(0.456)
     assert policy.learning_rate == pytest.approx(0.015)
+    assert policy.weight_decay == pytest.approx(0.01)
 
 
 @requires_muon

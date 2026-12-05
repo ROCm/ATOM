@@ -80,10 +80,19 @@ class _MuonAdamW(Optimizer):
         return loss
 
 
-class _LearningRateOverride:
-    def __init__(self, policy: Any, learning_rate: float) -> None:
+class _DraftOptimizerOverride:
+    def __init__(
+        self,
+        policy: Any,
+        *,
+        learning_rate: float | None,
+        weight_decay: float | None,
+    ) -> None:
         self._policy = policy
-        self.learning_rate = learning_rate
+        if learning_rate is not None:
+            self.learning_rate = float(learning_rate)
+        if weight_decay is not None:
+            self.weight_decay = float(weight_decay)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._policy, name)
@@ -95,6 +104,7 @@ def build_dspark_optimizer(
     *,
     total_steps: int,
     learning_rate: float | None = None,
+    weight_decay: float | None = None,
 ) -> tuple[FP32MasterWeightOptimizer, LRScheduler]:
     """Return AtomRL's FP32 master optimizer and its attached scheduler.
 
@@ -106,8 +116,12 @@ def build_dspark_optimizer(
         build_training_scheduler,
     )
 
-    if learning_rate is not None:
-        policy = _LearningRateOverride(policy, float(learning_rate))
+    if learning_rate is not None or weight_decay is not None:
+        policy = _DraftOptimizerOverride(
+            policy,
+            learning_rate=learning_rate,
+            weight_decay=weight_decay,
+        )
     name = getattr(policy, "optimizer", "adamw")
     if name == "adamw":
         optimizer = FP32MasterWeightOptimizer(
