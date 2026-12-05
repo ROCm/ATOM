@@ -114,6 +114,14 @@ def _dspark_q_histogram(
         tl.load(temperatures_ptr + row) <= greedy_temperature
     ):
         return
+    # The tile's scores do not depend on the row max: issued first.
+    offs_v = tile * BLOCK_V + tl.arange(0, BLOCK_V)
+    v_mask = offs_v < vocab_size
+    s = tl.load(
+        s_ptr + row.to(tl.int64) * stride_s_row + offs_v,
+        mask=v_mask,
+        other=float("-inf"),
+    )
     if REDUCE_ROW_MAX:
         _, row_max = max_of_tiles(
             part_max_ptr, row, part_stride, num_parts, BLOCK_PARTS
@@ -122,13 +130,6 @@ def _dspark_q_histogram(
             tl.store(row_max_ptr + row, row_max)
     else:
         row_max = tl.load(row_max_ptr + row)
-    offs_v = tile * BLOCK_V + tl.arange(0, BLOCK_V)
-    v_mask = offs_v < vocab_size
-    s = tl.load(
-        s_ptr + row.to(tl.int64) * stride_s_row + offs_v,
-        mask=v_mask,
-        other=float("-inf"),
-    )
     level = _q_level(s, row_max, v_mask, NUM_BINS, LEVELS_PER_NAT, MAX_GAP)
     counts = tl.histogram(level, NUM_BINS)
     tl.store(
@@ -161,7 +162,8 @@ def _row_cut(
     lowest one whose cumulative count reaches n; its ids are taken lowest id
     first, so each tile's share of them (its quota) is what the tiles before
     it leave over, and each tile's first output slot is the running total of
-    the tiles before it. Exactly n ids are then stored.
+    the tiles before it. Exactly n ids are then stored. Also each tile's count
+    at the boundary level.
     """
     offs_tile = tl.arange(0, BLOCK_TILE)
     tile_mask = offs_tile < num_tiles
@@ -209,7 +211,7 @@ def _row_cut(
     tile_quota = tl.minimum(tile_edge, tl.maximum(quota - edge_before, 0))
     tile_n = tile_below + tile_quota
     tile_off = tl.cumsum(tile_n, axis=0) - tile_n
-    return n, cut, tile_quota, tile_off
+    return n, cut, tile_quota, tile_off, tile_edge
 
 
 @triton.jit
@@ -238,7 +240,7 @@ def _dspark_q_cut(
         tl.load(temperatures_ptr + row) <= greedy_temperature
     ):
         return
-    n, cut, tile_quota, tile_off = _row_cut(
+    n, cut, tile_quota, tile_off, _ = _row_cut(
         hist_ptr,
         row,
         top_k_ptr,
@@ -310,8 +312,18 @@ def _dspark_q_compact(
     if (q_base < 0) | (tl.load(temperatures_ptr + row) <= greedy_temperature):
         return
     my_tile = tile_base + tile
+    # The tile's scores do not depend on the cut: their load is issued first,
+    # so its latency hides behind the cut's.
+    offs_v = tile * BLOCK_V + tl.arange(0, BLOCK_V)
+    v_mask = offs_v < vocab_size
+    s = tl.load(
+        s_ptr + row.to(tl.int64) * stride_s_row + offs_v,
+        mask=v_mask,
+        other=float("-inf"),
+    )
+    row_max = tl.load(row_max_ptr + row)
     if MAKE_CUT:
-        n, cut, tile_quota, tile_off = _row_cut(
+        n, cut, tile_quota, tile_off, tile_edge = _row_cut(
             hist_ptr,
             row,
             top_k_ptr,
@@ -335,23 +347,46 @@ def _dspark_q_compact(
                     mask=offs_tile < num_tiles,
                 )
         quota = tl.sum(tl.where(offs_tile == my_tile, tile_quota, 0), axis=0)
+        edge_count = tl.sum(tl.where(offs_tile == my_tile, tile_edge, 0), axis=0)
         first = tl.sum(tl.where(offs_tile == my_tile, tile_off, 0), axis=0)
+        # The next tile's first slot (n past the last tile).
+        after = tl.sum(tl.where(offs_tile == my_tile + 1, tile_off, 0), axis=0)
+        after = tl.where(my_tile + 1 < num_tiles, after, n)
     else:
         cut = tl.load(row_cut_ptr + row)
         quota = tl.load(tile_quota_ptr + row * num_tiles + my_tile)
         first = tl.load(tile_off_ptr + row * num_tiles + my_tile)
-    offs_v = tile * BLOCK_V + tl.arange(0, BLOCK_V)
-    v_mask = offs_v < vocab_size
-    s = tl.load(
-        s_ptr + row.to(tl.int64) * stride_s_row + offs_v,
-        mask=v_mask,
-        other=float("-inf"),
-    )
-    row_max = tl.load(row_max_ptr + row)
+        nxt = tl.minimum(my_tile + 1, num_tiles - 1)
+        after = tl.where(
+            my_tile + 1 < num_tiles,
+            tl.load(tile_off_ptr + row * num_tiles + nxt),
+            tl.load(row_n_ptr + row),
+        )
+        edge_count = tl.load(
+            hist_ptr
+            + (row * hist_row_stride + my_tile * hist_tile_stride) * NUM_BINS
+            + cut
+        )
+    # The cut gave this tile no slot (its ids below the boundary level and its
+    # quota of the boundary level both number zero), so it takes nothing:
+    # every store below is masked off. Most tiles of a peaked row are such.
+    if after == first:
+        return
     level = _q_level(s, row_max, v_mask, NUM_BINS, LEVELS_PER_NAT, MAX_GAP)
     edge = level == cut
-    take = (level < cut) | (edge & (tl.cumsum(edge.to(tl.int32), axis=0) <= quota))
-    slot = first + (tl.cumsum(take.to(tl.int32), axis=0) - 1)
+    # A quota of none or all of the tile's boundary-level ids (every tile but
+    # the one the cut splits a level in, and all of them when the top-p cut
+    # ends on a whole level) needs no running count to take them; nor does a
+    # tile that takes one id to place it. Each shortcut takes and places what
+    # the running counts would.
+    if (quota == 0) | (quota == edge_count):
+        take = (level < cut) | (edge & (quota > 0))
+    else:
+        take = (level < cut) | (edge & (tl.cumsum(edge.to(tl.int32), axis=0) <= quota))
+    if after - first == 1:
+        slot = tl.full((BLOCK_V,), 0, tl.int32) + first
+    else:
+        slot = first + (tl.cumsum(take.to(tl.int32), axis=0) - 1)
     if DEST_BY_ROW:
         dest = row.to(tl.int64) * store_width + slot
     else:
@@ -413,6 +448,7 @@ def _dspark_q_finalize(
     WORLD: tl.constexpr,
     BLOCK_PARTS: tl.constexpr,
     BLOCK: tl.constexpr,
+    ONE_CHUNK: tl.constexpr = False,
 ):
     """One row: normalize the stored weights into q, draw x from them, record
     x's slot.
@@ -430,6 +466,10 @@ def _dspark_q_finalize(
     ``[world, 2, B, K]`` staging pair, each slot from the rank that owns it, and
     written to the store as they are normalized; the sum and the race see the
     same values, in the same slot order, as the whole-vocab op's.
+
+    ``ONE_CHUNK`` (a store no wider than ``BLOCK``, so n is): the one chunk's
+    entries are read once for both the sum and the race, rather than once per
+    loop; the same chunk, so the same sum, keys and pick.
     """
     row = tl.program_id(0)
     q_base = tl.load(q_row_base_ptr + row)
@@ -439,87 +479,134 @@ def _dspark_q_finalize(
     base = (tl.where(has_q, q_base, 0) + position).to(tl.int64) * store_width
     offs = tl.arange(0, BLOCK)
 
-    # One fixed-order sum, so every rank normalizes by the same number.
-    total = 0.0
-    for start in range(0, n, BLOCK):
-        slots = start + offs
-        mask = slots < n
-        if FROM_STAGING:
-            src = _staged_slots(
-                tile_off_ptr,
-                row,
-                slots,
-                num_rows,
-                num_tiles,
-                rank_tiles,
-                store_width,
-                WORLD,
-                BLOCK,
-            )
-            bits = tl.load(
-                staged_ptr + src + num_rows * store_width, mask=mask, other=0
-            )
-            weights = bits.to(tl.float32, bitcast=True)
-        else:
-            weights = tl.load(q_probs_ptr + base + slots, mask=mask, other=0.0)
-        total += tl.sum(weights, axis=0)
-    inv_total = 1.0 / total
-
-    # Philox, keyed on a device scalar every rank fills with the same SPMD step
-    # counter, counter = the vocab id's flat index: a given (step, position,
-    # row, id) draws one uniform, the same one on every rank.
-    seed = tl.load(seed_ptr)
-    noise_base = noise_offset + row.to(tl.int64) * vocab_size
-    best = 0.0
-    best_id = 2147483647
-    best_slot = 0
-    for start in range(0, n, BLOCK):
-        slots = start + offs
-        mask = slots < n
-        if FROM_STAGING:
-            src = _staged_slots(
-                tile_off_ptr,
-                row,
-                slots,
-                num_rows,
-                num_tiles,
-                rank_tiles,
-                store_width,
-                WORLD,
-                BLOCK,
-            )
-            ids = tl.load(staged_ptr + src, mask=mask, other=0)
-            bits = tl.load(
-                staged_ptr + src + num_rows * store_width, mask=mask, other=0
-            )
-            probs = bits.to(tl.float32, bitcast=True) * inv_total
-            tl.store(q_ids_ptr + base + slots, ids, mask=mask)
-        else:
-            probs = (
-                tl.load(q_probs_ptr + base + slots, mask=mask, other=0.0) * inv_total
-            )
-            ids = tl.load(q_ids_ptr + base + slots, mask=mask, other=0)
-        tl.store(q_probs_ptr + base + slots, probs, mask=mask)
-        # The verify's race and tie rule (`softmax_tiles`). Stored ids ascend
-        # with slot (compaction order), so a later chunk wins only on a
-        # strictly larger key, as the lowest-id tie rule requires.
-        key = race_key(probs, seed, noise_base, ids, mask)
-        chunk_best, chunk_id = argmax_lowest_id(key, ids, mask, 2147483647)
-        chunk_slot = tl.min(
-            tl.where(mask & (ids == chunk_id), slots, 2147483647), axis=0
-        )
-        better = (chunk_best > best) | ((chunk_best == best) & (chunk_id < best_id))
-        best = tl.where(better, chunk_best, best)
-        best_id = tl.where(better, chunk_id, best_id)
-        best_slot = tl.where(better, chunk_slot, best_slot)
-
-    drawn = best > 0.0
+    # Independent of the draw: issued before it.
     if ARGMAX_FROM_PARTS:
         _, row_argmax = argmax_of_tiles(
             part_val_ptr, part_idx_ptr, row, part_stride, num_parts, BLOCK_PARTS
         )
     else:
         row_argmax = tl.load(row_argmax_ptr + row)
+    if ONE_CHUNK:
+        seed = tl.load(seed_ptr)
+        noise_base = noise_offset + row.to(tl.int64) * vocab_size
+        best = tl.full((), 0.0, tl.float32)
+        best_id = tl.full((), 2147483647, tl.int32)
+        best_slot = tl.full((), 0, tl.int32)
+        if n > 0:
+            slots = offs
+            mask = slots < n
+            if FROM_STAGING:
+                src = _staged_slots(
+                    tile_off_ptr,
+                    row,
+                    slots,
+                    num_rows,
+                    num_tiles,
+                    rank_tiles,
+                    store_width,
+                    WORLD,
+                    BLOCK,
+                )
+                ids = tl.load(staged_ptr + src, mask=mask, other=0)
+                bits = tl.load(
+                    staged_ptr + src + num_rows * store_width, mask=mask, other=0
+                )
+                weights = bits.to(tl.float32, bitcast=True)
+                tl.store(q_ids_ptr + base + slots, ids, mask=mask)
+            else:
+                weights = tl.load(q_probs_ptr + base + slots, mask=mask, other=0.0)
+                ids = tl.load(q_ids_ptr + base + slots, mask=mask, other=0)
+            total = 0.0
+            total += tl.sum(weights, axis=0)
+            inv_total = 1.0 / total
+            probs = weights * inv_total
+            tl.store(q_probs_ptr + base + slots, probs, mask=mask)
+            key = race_key(probs, seed, noise_base, ids, mask)
+            chunk_best, chunk_id = argmax_lowest_id(key, ids, mask, 2147483647)
+            chunk_slot = tl.min(
+                tl.where(mask & (ids == chunk_id), slots, 2147483647), axis=0
+            )
+            better = (chunk_best > best) | ((chunk_best == best) & (chunk_id < best_id))
+            best = tl.where(better, chunk_best, best)
+            best_id = tl.where(better, chunk_id, best_id)
+            best_slot = tl.where(better, chunk_slot, best_slot)
+    else:
+        # One fixed-order sum, so every rank normalizes by the same number.
+        total = 0.0
+        for start in range(0, n, BLOCK):
+            slots = start + offs
+            mask = slots < n
+            if FROM_STAGING:
+                src = _staged_slots(
+                    tile_off_ptr,
+                    row,
+                    slots,
+                    num_rows,
+                    num_tiles,
+                    rank_tiles,
+                    store_width,
+                    WORLD,
+                    BLOCK,
+                )
+                bits = tl.load(
+                    staged_ptr + src + num_rows * store_width, mask=mask, other=0
+                )
+                weights = bits.to(tl.float32, bitcast=True)
+            else:
+                weights = tl.load(q_probs_ptr + base + slots, mask=mask, other=0.0)
+            total += tl.sum(weights, axis=0)
+        inv_total = 1.0 / total
+
+        # Philox, keyed on a device scalar every rank fills with the same SPMD step
+        # counter, counter = the vocab id's flat index: a given (step, position,
+        # row, id) draws one uniform, the same one on every rank.
+        seed = tl.load(seed_ptr)
+        noise_base = noise_offset + row.to(tl.int64) * vocab_size
+        best = 0.0
+        best_id = 2147483647
+        best_slot = 0
+        for start in range(0, n, BLOCK):
+            slots = start + offs
+            mask = slots < n
+            if FROM_STAGING:
+                src = _staged_slots(
+                    tile_off_ptr,
+                    row,
+                    slots,
+                    num_rows,
+                    num_tiles,
+                    rank_tiles,
+                    store_width,
+                    WORLD,
+                    BLOCK,
+                )
+                ids = tl.load(staged_ptr + src, mask=mask, other=0)
+                bits = tl.load(
+                    staged_ptr + src + num_rows * store_width, mask=mask, other=0
+                )
+                probs = bits.to(tl.float32, bitcast=True) * inv_total
+                tl.store(q_ids_ptr + base + slots, ids, mask=mask)
+            else:
+                probs = (
+                    tl.load(q_probs_ptr + base + slots, mask=mask, other=0.0)
+                    * inv_total
+                )
+                ids = tl.load(q_ids_ptr + base + slots, mask=mask, other=0)
+            tl.store(q_probs_ptr + base + slots, probs, mask=mask)
+            # The verify's race and tie rule (`softmax_tiles`). Stored ids ascend
+            # with slot (compaction order), so a later chunk wins only on a
+            # strictly larger key, as the lowest-id tie rule requires.
+            key = race_key(probs, seed, noise_base, ids, mask)
+            chunk_best, chunk_id = argmax_lowest_id(key, ids, mask, 2147483647)
+            chunk_slot = tl.min(
+                tl.where(mask & (ids == chunk_id), slots, 2147483647), axis=0
+            )
+            better = (chunk_best > best) | ((chunk_best == best) & (chunk_id < best_id))
+            best = tl.where(better, chunk_best, best)
+            best_id = tl.where(better, chunk_id, best_id)
+            best_slot = tl.where(better, chunk_slot, best_slot)
+
+    drawn = best > 0.0
     x = tl.where(drawn, best_id, row_argmax)
     tl.store(q_ids_ptr + base, x, mask=has_q & ~drawn)
     tl.store(q_probs_ptr + base, 1.0, mask=has_q & ~drawn)
@@ -655,7 +742,9 @@ def select_and_draw_q(
         BLOCK_V=_Q_BLOCK_V,
         **_LEVELS,
         REDUCE_ROW_MAX=fold,
-        num_warps=4,
+        # Integer counts, so the warps do not change the tables; 8 cut the
+        # histogram's time on gfx1250.
+        num_warps=8,
     )
     if not fold:
         _dspark_q_cut[(num_rows,)](
@@ -739,6 +828,7 @@ def select_and_draw_q(
         WORLD=1,
         BLOCK_PARTS=block_parts,
         BLOCK=_Q_FINAL_BLOCK,
+        ONE_CHUNK=store_width <= _Q_FINAL_BLOCK,
         num_warps=4,
     )
 
@@ -864,7 +954,9 @@ def select_and_draw_q_tp(
         BLOCK_V=_Q_BLOCK_V,
         **_LEVELS,
         REDUCE_ROW_MAX=fold,
-        num_warps=4,
+        # Integer counts, so the warps do not change the tables; 8 cut the
+        # histogram's time on gfx1250.
+        num_warps=8,
     )
     tables = _gather_words(hist, tp_group, use_custom)
     if not fold:
@@ -949,5 +1041,6 @@ def select_and_draw_q_tp(
         WORLD=world,
         BLOCK_PARTS=block_parts,
         BLOCK=_Q_FINAL_BLOCK,
+        ONE_CHUNK=store_width <= _Q_FINAL_BLOCK,
         num_warps=4,
     )
