@@ -30,20 +30,6 @@ from typing import Any
 logger = logging.getLogger("atom")
 
 
-_DEPRECATED_WARNED: set[str] = set()
-
-
-def _renamed_env(name: str, old: str, default: str) -> str:
-    """``name``'s value, or that of ``old``, its deprecated name, when only it
-    is set (warned once)."""
-    if name not in os.environ and old in os.environ:
-        if old not in _DEPRECATED_WARNED:
-            _DEPRECATED_WARNED.add(old)
-            logger.warning("%s is deprecated; use %s", old, name)
-        return os.environ[old]
-    return os.getenv(name, default)
-
-
 def _positive_float_env(name: str, default: str) -> float:
     raw_value = os.getenv(name, default)
     try:
@@ -805,9 +791,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_M3_SP_FLYDSL_MOE": lambda: os.getenv("ATOM_M3_SP_FLYDSL_MOE", "1") == "1",
     # TP MegaMoE + ATOM_M3_SP_PREFILL: an SP step that is also a TBO step runs
     # SP prefill's own MoE path ("native") or MegaMoE, each launch exclusive.
-    "ATOM_SP_MEGA_MOE_TBO": lambda: _renamed_env(
-        "ATOM_SP_MEGA_MOE_TBO", "ATOM_M3_SP_MEGA_MOE_TBO", "native"
-    ),
+    "ATOM_SP_MEGA_MOE_TBO": lambda: os.getenv("ATOM_SP_MEGA_MOE_TBO", "native"),
     # Fused decode for measured model/deployment/step geometries. Unsupported
     # configurations and forwards keep the production path. 0 disables it.
     "ATOM_MONO_ENABLE": lambda: os.getenv("ATOM_MONO_ENABLE", "1") == "1",
@@ -1368,10 +1352,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # way (`MegaMoeTP.small_ok`, 8-128 rows) run `MegaMoeTP.forward_small`,
     # TP-partial, all-reduced by the next layer's fused AR + RMSNorm, instead
     # of the MegaMoE kernel. "0": MegaMoE on every step.
-    "ATOM_TP_MEGA_SMALL_MOE": lambda: _renamed_env(
-        "ATOM_TP_MEGA_SMALL_MOE", "ATOM_M3_TP_SMALL_MOE", "1"
-    )
-    == "1",
+    "ATOM_TP_MEGA_SMALL_MOE": lambda: os.getenv("ATOM_TP_MEGA_SMALL_MOE", "1") == "1",
     # Gate/Up interleave mode for MoE weight preshuffle and kernel gate_mode.
     # "0" (default) = SEPARATED layout; "1" = INTERLEAVE layout. Always
     # INTERLEAVE on gfx1250: aiter's gfx1250 fused_moe takes no other layout.
