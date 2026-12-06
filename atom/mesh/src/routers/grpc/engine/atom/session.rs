@@ -20,12 +20,12 @@ use serde_json::Value as Json;
 use tokio::runtime;
 use tokio::sync::{mpsc, oneshot};
 use tonic::{Status, Streaming};
-use tracing::warn;
+use tracing::{info, warn};
 
 use super::AtomClient;
 use crate::atom_engine::grpc::{
     generate_response::Response, Frames, GenerateComplete, GenerateError, GenerateResponse,
-    GenerateStreamChunk,
+    GenerateStreamChunk, GetServerInfoResponse,
 };
 use crate::atom_engine::hash_chain;
 use crate::atom_engine::wire::{
@@ -374,22 +374,41 @@ async fn start(
     let first = inbound.message().await.map_err(EngineError::Transport)?;
     match first.map(|message| Inbound::decode(message.frames).map(|m| m.body)) {
         Some(Ok(Body::Ready(_))) => {
-            let info = server_info(&client).await;
+            let info = server_info(url, &client).await;
+            let packs_ints = info.get("packed_int_lists") == Some(&Json::Bool(true));
+            let hash_block_size = hash_block_size(&info);
             // Before the Session is handed out, so before any Submit is encoded.
-            routes.lock().packs_ints = info.get("packed_int_lists") == Some(&Json::Bool(true));
-            Ok((client, inbound, hash_block_size(&info)))
+            routes.lock().packs_ints = packs_ints;
+            // What this Session sends the instance, for whoever reads a run's logs.
+            info!(url = %url, hash_block_size, packs_ints, "ATOM Session opened");
+            Ok((client, inbound, hash_block_size))
         }
         Some(Err(e)) => Err(refused(&e)),
         _ => Err(refused("the call did not start with Ready")),
     }
 }
 
-/// The instance's GetServerInfo server_info_json; null when it cannot be asked or read.
-async fn server_info(client: &AtomClient) -> Json {
-    let Ok(info) = client.get_server_info().await else {
-        return Json::Null;
-    };
-    serde_json::from_str(&info.server_info_json).unwrap_or(Json::Null)
+/// The instance's GetServerInfo server_info_json; null when it cannot be asked or read,
+/// which is warned of: the Session then sends neither hash chains nor packed block ids,
+/// and the instance does that work for every request.
+async fn server_info(url: &str, client: &AtomClient) -> Json {
+    read_server_info(client.get_server_info().await).unwrap_or_else(|error| {
+        warn!(
+            url = %url,
+            %error,
+            "ATOM GetServerInfo gave no server info: this Session sends no prompt hash \
+             chains and no packed block ids"
+        );
+        Json::Null
+    })
+}
+
+/// GetServerInfo's `answer` as its server_info_json; why not, for a failed call or
+/// one whose server_info_json is not JSON.
+fn read_server_info(answer: Result<GetServerInfoResponse, Status>) -> Result<Json, String> {
+    let info = answer.map_err(|status| status.to_string())?;
+    serde_json::from_str(&info.server_info_json)
+        .map_err(|e| format!("its server_info_json is not JSON: {e}"))
 }
 
 /// The instance's `prefix_hash_block_size`, from its server info: the block size it

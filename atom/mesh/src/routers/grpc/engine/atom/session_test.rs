@@ -928,6 +928,24 @@ async fn no_hash_chain_goes_to_an_instance_that_names_no_block_size() {
     }
 }
 
+/// What `server_info` warns of: without it the Session sends neither hash chains nor
+/// packed block ids.
+#[test]
+fn server_info_that_cannot_be_asked_or_read_says_why() {
+    let answered = |json: &str| {
+        Ok(GetServerInfoResponse {
+            server_info_json: json.to_string(),
+            ..Default::default()
+        })
+    };
+    let read = read_server_info(answered(r#"{"packed_int_lists": true}"#));
+    assert_eq!(read, Ok(serde_json::json!({"packed_int_lists": true})));
+    let unread = read_server_info(answered("not json")).unwrap_err();
+    assert!(unread.contains("not JSON"), "{unread}");
+    let failed = read_server_info(Err(Status::unavailable("gone"))).unwrap_err();
+    assert!(failed.contains("gone"), "{failed}");
+}
+
 #[test]
 fn hash_chains_ride_in_the_frame_after_their_prompt() {
     let submit = |id: u64, prompt: Vec<u32>, block: u32| {

@@ -353,6 +353,8 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             if session.failed is None:
                 reader.cancel()
             session.close()
+            counts = ", ".join(f"{k} {n}" for k, n in self.sessions.counts.items())
+            logger.info("[grpc] Session ended; all Sessions so far: %s", counts)
 
     async def _read(self, session, request_iterator) -> None:
         """Submits and aborts what the client sends, until its side ends. Each submission
@@ -446,6 +448,7 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             session.abandon(submission, preprocessing)
             return
         submission.seq = seq
+        session.preprocessed(submission, seq)
         api._validate_sequence_context_length(seq, params)
         try:
             await api._submit_engine_requests([seq])
@@ -514,6 +517,8 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             "prefix_hash_block_size": _router_hash_block_size(self.api.engine),
             # Whether a Session's client may send Value.int_list_value.
             "packed_int_lists": envs.ATOM_GRPC_PACKED_INT_LISTS,
+            # What the Sessions did with both so far (`session.COUNTS`).
+            "session_counts": dict(self.sessions.counts),
         }
         return pb.GetServerInfoResponse(
             protocol_version=pb.PROTOCOL_VERSION_CURRENT,

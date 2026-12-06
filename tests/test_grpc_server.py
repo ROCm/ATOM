@@ -346,6 +346,7 @@ def test_server_info_offers_the_hash_block_size_a_router_hashes_by(
         "dp_size": 8,
         "prefix_hash_block_size": offered,
         "packed_int_lists": True,
+        "session_counts": dict.fromkeys(grpc_session.COUNTS, 0),
     }
 
 
@@ -360,6 +361,7 @@ def test_server_info_offers_no_hash_block_size_without_a_prefix_cache(
     assert json.loads(info.server_info_json) == {
         "prefix_hash_block_size": 0,
         "packed_int_lists": True,
+        "session_counts": dict.fromkeys(grpc_session.COUNTS, 0),
     }
 
 
@@ -1077,9 +1079,108 @@ def test_a_hash_chain_is_dropped_when_the_prompt_is_not_the_one_sent(serve):
     assert _preprocessed_prompt(serve, request) == [1, 2, 3]
 
 
-def _completed_kv(serve, sent, returned):
+def _shipping(engine, size=2):
+    """`engine`, its preprocess shipping each seq's chain by `size` as LLMEngine's does:
+    the PrefixEncoding's block hashes where they fit, else ones hashed there."""
+    make = engine.io_processor.preprocess
+
+    def preprocess(prompt, *args, **kwargs):
+        seq = make(prompt, *args, **kwargs)
+        sent = prompt if isinstance(prompt, grpc_server.PrefixEncoding) else None
+        seq.token_ids = array.array("i", sent.token_ids if sent else prompt)
+        seq.num_prompt_tokens, seq.cache_seed = len(seq.token_ids), -1
+        hashes = None if sent is None else sent.block_hashes
+        prefix_hash.ship_prompt_hash_chain(seq, size, block_hashes=hashes)
+        return seq
+
+    engine.io_processor.preprocess = preprocess
+    return engine
+
+
+def _counted(serve, *requests, size=2) -> dict:
+    """The servicer's Session counts once it has run `requests`, the engine shipping
+    chains by `size`."""
+    servicer = serve(_shipping(FakeEngine([([5], "eos")]), size))
+    session = servicer.sessions.open()
+
+    async def submitted():
+        for seq_id, request in enumerate(requests):
+            await _submitting(servicer, session, replace(request, seq_id=seq_id), 0.0)
+        for _ in range(5):  # the step's delivery, run on this loop
+            await asyncio.sleep(0)
+
+    asyncio.run(submitted())
+    return {name: n for name, n in servicer.sessions.counts.items() if n}
+
+
+def test_the_session_counts_the_chains_it_ships_and_those_hashed_here(serve):
+    ids = [7, 8, 9, 10, 11]
+    fits = _chained(ids)
+    assert _counted(serve, fits, fits, _submit()) == {
+        "requests": 3,
+        "prompt_chains_shipped": 2,
+    }
+    # Not of its prompt, hashed by another block size than the engine ships by, or
+    # sent for ids the request does not run: each is hashed here, and counted so.
+    other_ids = _chained(ids, fingerprint=1)
+    other_size = _chained(ids, size=1)
+    kv = {"do_remote_prefill": True, "prompt_token_ids": [1, 2, 3]}
+    replaced = replace(_chained(ids), prompt_token_ids=None, kv_transfer_params=kv)
+    assert _counted(serve, other_ids, other_size, replaced, fits) == {
+        "requests": 4,
+        "prompt_chains_shipped": 1,
+        "prompt_chains_hashed_here": 3,
+    }
+
+
+def test_a_chain_is_shipped_only_as_the_one_its_client_sent():
+    sent = _chained([7, 8, 9, 10, 11]).prompt_hash_chain
+    hashes = sent.block_hashes
+
+    def shipped(**changed):
+        chain = {
+            "hash_block_size": hashes.block_size,
+            "cache_seed": hashes.seed,
+            "num_prompt_tokens": hashes.num_tokens,
+            "fingerprint": sent.fingerprint,
+            "hashes": hashes.as_array(),
+        }
+        chain = prefix_hash.ShippedChain(**{**chain, **changed})
+        return grpc_session._ships(sent, SimpleNamespace(prompt_hash_chain=chain))
+
+    assert shipped()
+    assert not shipped(hash_block_size=4)
+    assert not shipped(cache_seed=3)
+    assert not shipped(num_prompt_tokens=6)
+    assert not shipped(fingerprint=1)
+    # A frontend that ships no chain, and a seq made without one.
+    assert not grpc_session._ships(sent, SimpleNamespace(prompt_hash_chain=None))
+    assert not grpc_session._ships(sent, SimpleNamespace())
+
+
+def test_server_info_carries_the_session_counts(serve, monkeypatch):
+    monkeypatch.setattr(api_server, "kv_transfer_info_body", dict)
+    monkeypatch.setattr(api_server, "server_info_body", dict)
+    engine = _shipping(FakeEngine([([5], "eos")]))
+    engine.core_mgr.kv_event_sources = {}
+    servicer = serve(engine)
+    session = servicer.sessions.open()
+
+    async def served():
+        await _submitting(servicer, session, _chained([7, 8, 9, 10, 11]), 0.0)
+        for _ in range(5):  # the step's delivery, run on this loop
+            await asyncio.sleep(0)
+        return await servicer.GetServerInfo(pb.GetServerInfoRequest(), None)
+
+    counts = json.loads(asyncio.run(served()).server_info_json)["session_counts"]
+    assert set(counts) == set(grpc_session.COUNTS)
+    assert (counts["requests"], counts["prompt_chains_shipped"]) == (1, 1)
+
+
+def _completed_kv(serve, sent, returned, counts=None):
     """The kv_transfer_params_output in the Completions item of a Session request sent
-    with kv_transfer_params `sent`, whose engine finishes it with `returned`."""
+    with kv_transfer_params `sent`, whose engine finishes it with `returned`; `counts`
+    takes the servicer's Session counts that are not 0."""
     engine = FakeEngine()
 
     def add_request(seqs):
@@ -1098,6 +1199,8 @@ def _completed_kv(serve, sent, returned):
             await asyncio.sleep(0)
 
     asyncio.run(submitted())
+    if counts is not None:
+        counts.update((k, n) for k, n in servicer.sessions.counts.items() if n)
     messages = []
     while not session.outbox.empty():
         messages.append(_envelope(session.outbox.get_nowait()))
@@ -1123,6 +1226,19 @@ def test_a_decode_requests_own_block_table_stays_at_its_instance(serve, monkeypa
     assert _completed_kv(serve, dict(sent), None) is None
     monkeypatch.setenv("ATOM_GRPC_DECODE_KV_OUTPUT", "1")
     assert _completed_kv(serve, dict(sent), dict(BLOCK_TABLE)) == BLOCK_TABLE
+
+
+def test_the_session_counts_the_kv_outputs_it_returns_and_those_it_withholds(serve):
+    prefill, decode = {"do_remote_decode": True}, {"do_remote_prefill": True}
+    counts = {}
+    _completed_kv(serve, prefill, dict(BLOCK_TABLE), counts)
+    assert counts == {"requests": 1, "kv_outputs": 1}
+    counts = {}
+    _completed_kv(serve, decode, dict(BLOCK_TABLE), counts)
+    assert counts == {"requests": 1, "decode_kv_outputs_withheld": 1}
+    counts = {}
+    _completed_kv(serve, decode, None, counts)  # it returned none to withhold
+    assert counts == {"requests": 1}
 
 
 def test_session_token_times_are_taken_as_the_engine_delivers_them(serve, monkeypatch):
@@ -2153,9 +2269,15 @@ def test_a_session_serves_a_submit_batch_over_the_wire(serve, monkeypatch):
 HANDOFF = {"do_remote_decode": True, "remote_block_ids": [3, 4, 5]}
 
 
-def _over_the_wire(serve, monkeypatch, engine, batch, metadata=()) -> list[list]:
+def _over_the_wire(
+    serve, monkeypatch, engine, batch, metadata=(), counts=None
+) -> list[list]:
     """`batch` sent on a Session call with `metadata`: the call's messages, read
-    until its first Completions."""
+    until its first Completions. `counts` takes GetServerInfo's `session_counts`,
+    asked once the call has ended."""
+    monkeypatch.setattr(api_server, "kv_transfer_info_body", dict)
+    monkeypatch.setattr(api_server, "server_info_body", dict)
+    engine.core_mgr.kv_event_sources = {}
     stop, channel = _listen(serve, monkeypatch, engine)
     read = threading.Event()
 
@@ -2171,6 +2293,9 @@ def _over_the_wire(serve, monkeypatch, engine, batch, metadata=()) -> list[list]
             messages.append(list(next(answers).frames))
         read.set()
         assert list(answers) == []
+        if counts is not None:
+            info = stub.GetServerInfo(pb.GetServerInfoRequest(), timeout=10)
+            counts.update(json.loads(info.server_info_json)["session_counts"])
     finally:
         channel.close()
         stop()
@@ -2197,14 +2322,15 @@ def test_a_session_packs_block_ids_for_a_client_that_reads_them(
         engine.flush()
 
     engine.core_mgr.add_request = add_request
-    batch = _submit_batch((3, "a", [1, 2]))
-    message = _over_the_wire(serve, monkeypatch, engine, batch, metadata)[-1]
+    batch, counts = _submit_batch((3, "a", [1, 2])), {}
+    message = _over_the_wire(serve, monkeypatch, engine, batch, metadata, counts)[-1]
     (done,) = _envelope(message).completions.items
     entries = done.kv_transfer_params_output.map_value.entries
     sent = {e.key.string_value: e.value for e in entries}
     kind = "int_list_value" if packed else "list_value"
     assert sent["remote_block_ids"].WhichOneof("kind") == kind
     assert frames._get_value(done.kv_transfer_params_output, message) == HANDOFF
+    assert (counts["kv_outputs"], counts["kv_outputs_packed"]) == (1, int(packed))
 
 
 def test_a_session_reads_packed_block_ids_into_kv_transfer_params(serve, monkeypatch):
@@ -2215,10 +2341,12 @@ def test_a_session_reads_packed_block_ids_into_kv_transfer_params(serve, monkeyp
     kv.key.string_value = "remote_block_ids"
     kv.value.int_list_value.CopyFrom(v1.BufferRef(frame=2, nbytes=16))
     batch = [envelope.SerializeToString(), batch[1], struct.pack("<2q", 7, 1 << 40)]
-    _over_the_wire(serve, monkeypatch, engine, batch)
+    counts = {}
+    _over_the_wire(serve, monkeypatch, engine, batch, counts=counts)
     ((_, _, kwargs),) = engine.preprocessed
     assert kwargs["kv_transfer_params"] == {"remote_block_ids": [7, 1 << 40]}
     assert engine.io_processor.requests == {} and engine.aborted == []
+    assert (counts["requests"], counts["kv_params_packed"]) == (1, 1)
 
 
 def test_a_decode_request_with_packed_block_ids_returns_no_block_table(

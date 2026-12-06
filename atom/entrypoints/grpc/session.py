@@ -34,6 +34,18 @@ ADMISSIONS = 64
 WAIT_LIMIT = OUTBOX
 BUSY = "the Session has too many submissions waiting for admission"
 ABORTED = "aborted"  # the engine's finish reason for an aborted request
+# What a server's Sessions did with the parts of the wire a client may leave out, since
+# it started: GetServerInfo's `session_counts`, logged as each Session ends. A run
+# whose router hashes and packs has every chain shipped and none hashed here.
+COUNTS = (
+    "requests",  # preprocessed
+    "prompt_chains_shipped",  # of them: shipped the block hashes its client sent
+    "prompt_chains_hashed_here",  # of them: sent hashes that did not fit, hashed here
+    "kv_params_packed",  # of them: their kv_transfer_params came with packed block ids
+    "kv_outputs",  # Completions items that returned kv_transfer_params
+    "kv_outputs_packed",  # of them: to a client that reads packed block ids
+    "decode_kv_outputs_withheld",  # decode block tables kept here (`_returned_kv`)
+)
 STRUCTURED_ERROR = "structured_output_error"  # a grammar failure's finish reason
 STRUCTURED_FAILED = "Structured decoding failed for this request"  # HTTP chat's 500
 
@@ -74,6 +86,7 @@ class Sessions:
         # Kept across a window's Sessions: an engine id returns only after 2^24 newer
         # requests, by when CoreManager has long forgotten it, as for HTTP's ids.
         self.engine_ids = [worker_seq_ids(window) for window in range(WINDOWS)]
+        self.counts = dict.fromkeys(COUNTS, 0)
 
     def open(self) -> "Session | None":
         """A Session in the next free window; None while every window is held."""
@@ -156,6 +169,16 @@ class Session:
         submission.state = State.RUNNING
         if not aborting and (submission.aborted or not self.open):
             self.api.cleanup_stream(submission.engine_id, aborted=True)
+
+    def preprocessed(self, submission: Submission, seq) -> None:
+        """Counts `submission`, whose `seq` its preprocess made."""
+        counts, request = self.sessions.counts, submission.request
+        counts["requests"] += 1
+        sent = request.prompt_hash_chain
+        if sent is not None:
+            shipped = "shipped" if _ships(sent, seq) else "hashed_here"
+            counts[f"prompt_chains_{shipped}"] += 1
+        counts["kv_params_packed"] += request.packed_kv
 
     def refuse(self, submission: Submission, rejection: frames.Rejection) -> None:
         """Ends `submission`, which the engine does not have, answered by `rejection`;
@@ -258,7 +281,9 @@ class Session:
                     streamed = _streamed(output)
                 entries.append((submission.client_id, streamed))
             if output.finished:
-                done.append((submission, _completion(submission, output, delivered)))
+                completion = _completion(submission, output, delivered)
+                self._count_kv_output(output, completion)
+                done.append((submission, completion))
         if self.open and entries:
             self.send(frames.encode_stream(entries))
         ends = [(c, _rejection(c)) for _, c in done]
@@ -276,6 +301,14 @@ class Session:
             self._end(submission)  # its seq_id is the client's again
             self.api.cleanup_stream(submission.engine_id)
 
+    def _count_kv_output(self, output: RequestOutput, completion) -> None:
+        counts = self.sessions.counts
+        if completion.kv_transfer_params_output is not None:
+            counts["kv_outputs"] += 1
+            counts["kv_outputs_packed"] += self.packs_ints
+        elif output.kv_transfer_params_output is not None:
+            counts["decode_kv_outputs_withheld"] += 1
+
     def _end(self, submission: Submission) -> None:
         if submission.state is State.ENDED:
             return
@@ -288,6 +321,19 @@ class Session:
         if not self.open and not self.by_engine and self.window is not None:
             self.sessions.free.append(self.window)
             self.window = None
+
+
+def _ships(sent: frames.PromptChain, seq) -> bool:
+    """Whether `seq` ships the block hashes its client `sent` rather than ones hashed
+    here, by what the server (the fingerprint) and `ship_prompt_hash_chain` (block
+    size, seed and length) hold them to."""
+    shipped, hashes = getattr(seq, "prompt_hash_chain", None), sent.block_hashes
+    return (
+        shipped is not None
+        and shipped.fingerprint == sent.fingerprint
+        and (shipped.hash_block_size, shipped.cache_seed, shipped.num_prompt_tokens)
+        == (hashes.block_size, hashes.seed, hashes.num_tokens)
+    )
 
 
 def _rejection(completion: frames.Completion) -> frames.Rejection | None:

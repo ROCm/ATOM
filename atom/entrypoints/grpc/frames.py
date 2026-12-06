@@ -92,6 +92,7 @@ class SubmitRequest:
     structured: dict = field(default_factory=unstructured)
     stop_token_sequences: list[list[int]] = field(default_factory=list)
     kv_transfer_params: dict | None = None
+    packed_kv: bool = False  # its kv_transfer_params came with a packed int list
     prompt_hash_chain: PromptChain | None = None
     request_id: str | None = None
     data_parallel_rank: int | None = None
@@ -277,10 +278,18 @@ def _request(spec: pb.RequestSpec, frames) -> SubmitRequest:
         # An empty one would match at once; the HTTP path drops it as well.
         stop_token_sequences=[list(s.ids) for s in spec.stop_token_sequences if s.ids],
         kv_transfer_params=kv,
+        packed_kv=_packed_kv(spec),
         prompt_hash_chain=_prompt_chain(spec, frames, len(prompt)),
         request_id=_optional(spec, "external_request_id"),
         **{name: _optional(spec, name) for name in _ROUTING},
     )
+
+
+def _packed_kv(spec: pb.RequestSpec) -> bool:
+    """Whether `spec`'s kv_transfer_params carry a packed int list among their own
+    entries, where the KV connectors put their block ids (_PACKED_KEYS)."""
+    entries = spec.kv_transfer_params.map_value.entries
+    return any(e.value.WhichOneof("kind") == "int_list_value" for e in entries)
 
 
 def _prompt_chain(spec: pb.RequestSpec, frames, num_tokens: int) -> PromptChain | None:
