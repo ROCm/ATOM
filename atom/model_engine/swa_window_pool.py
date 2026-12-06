@@ -17,7 +17,8 @@ The two are tied together by an indirection the runner applies on the device:
     block_tables_swa  = swa_map[block_tables]
 
 A block owns a SWA page while it is inside the window of a request that may still run.  Every other `swa_map` entry is stale on purpose:
-it still names a page of the pool, and the attention kernels never read a page outside the window of their query.
+it still names a page of the pool, and the attention kernels never read a page outside the window of their query
+(`tests/test_swa_window_pool_kernel_equiv.py` runs the real layer with garbage in every stale entry and foreign data in recycled pages).
 
 This module owns only the bookkeeping, it imports no torch.  Contract with `BlockManager`:
 
@@ -472,7 +473,7 @@ class SwaWindowManager:
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------
-# helpers shared by the runner (sizing, binding) and the scheduler (BlockManager, Scheduler): both must reach the same answer
+# configuration helpers shared by the runner (sizing, binding) and the scheduler (BlockManager): both must reach the same answer
 # ---------------------------------------------------------------------------------------------------------------------------------
 
 #: name of the STATE sizing class (`pool_layout.sub_pool_spec`) that backs the SWA pool; its entry = one scheduler block of SWA layers
@@ -491,3 +492,76 @@ def pack_assign(pairs):
 
     arr = np.asarray(pairs, dtype=np.int32)
     return arr[:, 0].copy(), arr[:, 1].copy()
+
+
+#: tails (finished requests' last windows) the pool keeps for prefix hits, besides what live requests pin
+RETAINED_TAILS = 64
+
+#: blocks a retained group holds beyond one window (the generated part of the request)
+RETAINED_SLACK = 16
+
+#: smallest pool `SwaWindowManager` accepts
+MIN_SWA_PAGES = 8
+
+
+def swa_pool_refusal(config) -> str | None:
+    """Why this *engine configuration* cannot use the window-only layout, or None.
+
+    Only what `Config` says; what the model's layers say (their window, their attention class) is the attention builder's to add
+    (`AiterAttentionMetadataBuilder._swa_pool_refusal`).  Each reason is a combination the layout has not been taught, and the
+    layout is switched off for it rather than refused: the single pool is what every one of them already runs.
+    """
+    if not getattr(config, "swa_window_kv_pool", True):
+        return "disabled by --no-swa-window-kv-pool"
+    if getattr(config, "kv_cache_dtype", None) not in ("fp8", "bf16"):
+        return f"--kv-cache-dtype {getattr(config, 'kv_cache_dtype', None)} (fp8 and bf16 only)"
+    if getattr(config, "kv_transfer_config", None):
+        return "a KV connector (offload / P-D) is configured: its page codec does not know the window pool"
+    if getattr(config, "enable_rapidserve", False):
+        return "RapidServe prefill/decode disaggregation"
+    if getattr(config, "enable_mixed_prefill_decode", False):
+        return "mixed prefill/decode batches"
+    if getattr(config, "pipeline_parallel_size", 1) != 1:
+        return "pipeline parallelism"
+    if getattr(config, "decode_context_parallel_size", 1) != 1:
+        return "decode context parallelism"
+    if (
+        getattr(config, "prefill_context_parallel_size", 1) != 1
+        or getattr(config, "sequence_parallel_size", 1) != 1
+    ):
+        return "prefill context / sequence parallelism"
+    if getattr(config, "enable_tbo", False) or getattr(
+        config, "enable_tbo_decode", False
+    ):
+        return "two-batch overlap"
+    spec = getattr(config, "speculative_config", None)
+    if (
+        spec is not None
+        and (getattr(spec, "num_speculative_tokens", 0) or 0) >= DECODE_SLACK_TOKENS
+    ):
+        return f"{spec.num_speculative_tokens} speculative tokens (a decode row's window slack is {DECODE_SLACK_TOKENS})"
+    return None
+
+
+def swa_pool_plan(
+    max_num_seqs: int,
+    max_num_batched_tokens: int,
+    window: int,
+    block_size: int,
+    *,
+    keep_extra: int = 2,
+):
+    """(entries_per_req, extra_entries) of the SWA STATE class, in scheduler blocks.
+
+    A running request pins its window (+ the step's rows + lookahead + the margin that keeps the final tail alive); the prefill batches pin
+    at most two chunks' worth of extra blocks (slid-out pages are released at the request's next step); on top of that the pool keeps
+    RETAINED_TAILS tails of finished requests so prefix hits can resume.
+    """
+    back = -(-(window - 1) // block_size)
+    # a decoding request pins its window and, until it finishes, the window behind its prompt's end (`prepare_step(prompt_blocks=)`)
+    per_req = 2 * back + keep_extra + 3
+    chunk_blocks = -(-max_num_batched_tokens // block_size)
+    # two chunks: a request's pages of its last step are only handed back by its next `prepare_step`, so the previous prefill batch overlaps;
+    # a retained group is a window plus the blocks the request generated (the output-end window overlaps the prompt-end one)
+    extra = 2 * chunk_blocks + 4 * per_req + RETAINED_TAILS * (back + RETAINED_SLACK)
+    return per_req, extra
