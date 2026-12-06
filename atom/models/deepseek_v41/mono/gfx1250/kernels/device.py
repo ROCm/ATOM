@@ -694,7 +694,14 @@ def wait_lds_tag(off, tag):
 # step, so 8 KB = offsets 0 and 4096 after the wait. Every site's farthest prefetched byte must stay inside the loaded code image
 # (PT_LOAD vaddr + memsz, 4 KB rounded; a window past it raised GCVM faults at 16 / 24 KB): any change that
 # adds wait sites near the tail or widens this must be re-checked for every rank, target and draft.
-IPF_WINDOW_KB = 8
+IPF_WINDOW_KB = 8   # wait_count's window
+# (ipw20) wait_flags' window, per kernel part (KB; the kernel body sets IPF_FLAGS_KB at trace time, as it does NB16). Loopback, TS+novopd
+# head with the 8 KB window as the base, ab2 palindrome, 4 shifted code layouts: 20 / 24 KB for the target launch (draft 16 KB) is another
+# -18 +- 3 us a step; 28 KB gives ~3 of it back and 32 KB more (the lines past the next wait's own prefetch are fetched twice). The
+# draft launch's code image is small: its farthest wait_flags site + window must stay inside the loaded image, so it stops at 16 KB.
+IPF_FLAGS_KB_TARGET = 20
+IPF_FLAGS_KB_DRAFT = 16
+IPF_FLAGS_KB = IPF_FLAGS_KB_TARGET
 
 
 @_ASTR.transform
@@ -812,7 +819,7 @@ def wait_flags(base, n, tag, w, l, site, backoff=False):
     """(v3) Wave 0 waits for the n LL flags base + 8 i (lane l: flags l, l + 32, ..), every lane's peeks issued together
     and re-polled together (one round trip a poll, not one a flag); the caller's barrier follows. backoff: the owners'
     fan-in sites (a cold back-off past BACKOFF_ROUNDS rounds)."""
-    for _q_off in range_constexpr(0, IPF_WINDOW_KB * 1024, 4096):   # (Q ipw2) the code after this wait -> I$
+    for _q_off in range_constexpr(0, IPF_FLAGS_KB * 1024, 4096):   # (Q ipw2) the code after this wait -> I$
         llvm.inline_asm(None, [], f"s_prefetch_inst_pc_rel {_q_off}, null, 31", "", has_side_effects=True)
     if w == 0:
         K = (n + 31) // 32

@@ -289,6 +289,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
         # (16-wave CTA) waves 0..7 run the step as the 8-wave CTA did; the helpers 8..15 join only the layers' routed
         # down (target_layer). Every CTA barrier traced here is the main waves' named barrier (hx.bar, hx.NB16).
         hx.NB16 = True
+        hx.IPF_FLAGS_KB = hx.IPF_FLAGS_KB_DRAFT if part == "draft" else hx.IPF_FLAGS_KB_TARGET   # (ipw20) this launch's wait_flags window
         wv = hx.nb_enter(HWOFF)
         recv = [recv0, recv1, recv2, recv3] + [atab(fp, f"recv{o}")() for o in range(4, D.TP)]   # (past 4 ranks: from the table, not kernel arguments)
         recv, tep = tp_epoch_begin(recv, fp, rank, (lo == fx.Int32(0)) if split else None)
@@ -298,6 +299,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
         for si in range_constexpr(len(SEGS)):   # layer segments, each its own loop and body (kind 1: target, 4: draft)
             seg_lo, seg_hi, seg_kind = SEGS[si]
             DRS = (seg_kind & 4) != 0
+            hx.IPF_FLAGS_KB = hx.IPF_FLAGS_KB_DRAFT if DRS else hx.IPF_FLAGS_KB_TARGET   # (ipw20) the draft segment of a single launch takes the draft window
             if fx.const_expr(DRS):   # (mdr) MODE[24] = 1 at the draft segment's entry only; the target never sets it
                 llvm.call_intrinsic(None, "llvm.amdgcn.s.setreg", [_m24c(1537), _m24c(1)], [], [])   # (m24)
             FIRST_LY = -1
