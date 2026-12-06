@@ -46,9 +46,12 @@ from spec_lossless_reference import (
 )
 
 from atom.model_ops.sampler import SAMPLER_EPS
+from atom.model_ops.spec_sampling import ratio_target_p
 from atom.model_ops.spec_sampling.ratio_target_p import (
     _RATIO_BLOCK_V,
     _ratio_stats_kernel,
+    _ratio_target_p,
+    target_p_scratch,
 )
 from atom.model_ops.spec_sampling.ratio_verify import (
     _RATIO_ACCEPT_KEY,
@@ -67,6 +70,11 @@ from atom.model_ops.spec_sampling.sampling_filter_descent import (
     _ratio_filter_floor_kernel,
     _ratio_filter_pass_kernel,
 )
+from atom.model_ops.spec_sampling.sampling_filter_shortlist import (
+    _ratio_shortlist_floor_kernel,
+    _ratio_shortlist_kernel,
+)
+from atom.model_ops.spec_sampling.sampling_scratch import carve, scratch_buffer
 from atom.model_ops.spec_sampling.softmax_tiles import softmax_combine_kernel
 from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
 
@@ -75,6 +83,8 @@ from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
     "kernel",
     [
         _ratio_stats_kernel,
+        _ratio_shortlist_kernel,
+        _ratio_shortlist_floor_kernel,
         _ratio_filter_pass_kernel,
         _ratio_filter_floor_kernel,
         _ratio_filter_cut_kernel,
@@ -276,6 +286,8 @@ def test_the_startup_warmup_compiles_every_variant_a_serving_verify_launches(
         _ratio_stats_kernel,
         softmax_combine_kernel,
         _ratio_filter_count_kernel,
+        _ratio_shortlist_kernel,
+        _ratio_shortlist_floor_kernel,
         _ratio_filter_pass_kernel,
         _ratio_filter_floor_kernel,
         _ratio_filter_cut_kernel,
@@ -904,6 +916,139 @@ def test_filters_that_keep_everything_leave_the_verify_bit_for_bit():
     ):
         got = verify(**args, q=q, step=3, top_ks=ks, top_ps=ps)
         assert torch.equal(got[0], ref[0]) and torch.equal(got[1], ref[1]), (ks, ps)
+
+
+def _peaked_logits(rows, vocab, top, mids, bulk, seed):
+    """Rows shaped like a served target's: a bulk far below a few hundred
+    plausible ids and one clear max."""
+    g = torch.Generator(device=DEV).manual_seed(seed)
+    x = torch.randn(rows, vocab, device=DEV, generator=g) * bulk
+    idx = torch.randint(0, vocab, (rows, mids), device=DEV, generator=g)
+    mid = torch.rand(rows, mids, device=DEV, generator=g) * (top - 8) + 6
+    x.scatter_(1, idx, mid)
+    x[torch.arange(rows, device=DEV), idx[:, 0]] = top
+    return x
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_the_shortlist_finds_the_descents_floor(dtype, monkeypatch):
+    """`sampling_filter_shortlist` against the radix descent alone: the same
+    floor on every row and 1/Z to fp32 rounding where it resolved the row,
+    the descent's exact bits where it did not (flat rows, whose floor lies
+    among the ids a full tile drops; NaN and masked rows; rows without a
+    top-p)."""
+    vocab = 129280
+    rows_per_req = 4
+    peaked = _peaked_logits(48, vocab, 22.0, 300, 2.5, 211)
+    flat = torch.randn(8, vocab, device=DEV)
+    odd = _peaked_logits(8, vocab, 12.0, 40, 2.5, 223)
+    odd[0, :64] = 10.0  # a tie group at the top
+    odd[1, 100:200] = 11.0
+    odd[2, 5] = float("nan")
+    odd[3, : vocab // 2] = float("-inf")
+    odd[4] = float("-inf")
+    logits = torch.cat((peaked, flat, odd)).to(dtype)
+    rows = logits.shape[0]
+    batch_n = rows // rows_per_req
+    cu = torch.arange(
+        rows_per_req, rows + 1, rows_per_req, device=DEV, dtype=torch.int32
+    )
+    temps = torch.tensor([1.0, 0.7, 1.3, 1.0], device=DEV).repeat(batch_n // 4)
+    top_ps = torch.tensor([0.95, 0.8, 0.5, 1.0], device=DEV).repeat(batch_n // 4)
+    top_ks = torch.tensor([-1, -1, 1000, 50], device=DEV, dtype=torch.int32)
+    top_ks = top_ks.repeat(batch_n // 4)
+
+    def run(ks, ps, shortlist):
+        spec = target_p_scratch(rows, vocab)
+        work = carve(scratch_buffer(spec, DEV), spec)
+        if not shortlist:
+            plain = ratio_target_p.filter_floor
+            monkeypatch.setattr(
+                ratio_target_p, "filter_floor", lambda *a: plain(*a[:8])
+            )
+        try:
+            _ratio_target_p(logits, cu, temps, ks, ps, work)
+        finally:
+            monkeypatch.undo()
+        return work
+
+    for ks, ps in ((None, 0.95), (top_ks, top_ps)):
+        new, old = run(ks, ps, True), run(ks, ps, False)
+        resolved = new.filter.shortlist.resolved.bool()
+        # Peaked rows resolve (at T = 1.3 the bulk is within reach and the
+        # tiles drop ids, but the floor stays above them); flat rows, whose
+        # floor is deep in the tail, and the NaN and all--inf rows never do.
+        assert resolved[:48].sum() >= 16
+        assert not resolved[48:56].any()
+        assert not resolved[58] and not resolved[60]
+        assert torch.equal(new.row_floor.nan_to_num(), old.row_floor.nan_to_num())
+        z_new, z_old = new.row_inv_z, old.row_inv_z
+        torch.testing.assert_close(z_new[resolved], z_old[resolved], rtol=1e-6, atol=0)
+        assert torch.equal(
+            z_new[~resolved].view(torch.int32), z_old[~resolved].view(torch.int32)
+        )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_a_tile_past_the_cap_resolves_only_above_what_it_dropped(dtype, monkeypatch):
+    """Rows whose shortlist overflows a tile's cap: tie groups wider than the
+    cap at and just below the floor, thousands of mid ids, Zipf tails. Where
+    the shortlist resolves such a row its floor is the descent's and 1/Z
+    agrees to fp32 rounding; elsewhere the row keeps the descent's bits."""
+    vocab = 129280
+    g = torch.Generator().manual_seed(4099)
+    rows = []
+    for r in range(24):
+        x = torch.randn(vocab, generator=g) * 2.5
+        kind = r % 4
+        if kind == 0:  # a tie group past the cap right under the max
+            x[4096 * (r % 31) : 4096 * (r % 31) + 300] = 14.0
+            x[7] = 15.0
+        elif kind == 1:  # thousands of mid ids, a clear head
+            idx = torch.randint(0, vocab, (6000,), generator=g)
+            x[idx] = 6 + 6 * torch.rand(6000, generator=g)
+            x[idx[0]] = 22.0
+        elif kind == 2:  # a tie group in every tile, the floor among them
+            for t in range(0, vocab - 4096, 4096):
+                x[t : t + 200] = 9.0
+            x[5] = 12.0
+        else:  # a Zipf tail
+            perm = torch.randperm(vocab, generator=g)
+            ranks = torch.arange(1, vocab + 1).float()
+            x[perm] = 10 - (1.2 + 0.1 * r) * torch.log(ranks)
+        rows.append(x)
+    logits = torch.stack(rows).to(DEV).to(dtype)
+    n = logits.shape[0]
+    cu = torch.arange(4, n + 1, 4, device=DEV, dtype=torch.int32)
+    batch_n = n // 4
+    temps = torch.tensor([1.0, 0.8, 1.2], device=DEV).repeat(batch_n)[:batch_n]
+    for ps in (0.95, 0.5, 0.99):
+
+        def run(shortlist, ps=ps):
+            spec = target_p_scratch(n, vocab)
+            work = carve(scratch_buffer(spec, DEV), spec)
+            if not shortlist:
+                plain = ratio_target_p.filter_floor
+                monkeypatch.setattr(
+                    ratio_target_p, "filter_floor", lambda *a: plain(*a[:8])
+                )
+            try:
+                _ratio_target_p(logits, cu, temps, None, ps, work)
+            finally:
+                monkeypatch.undo()
+            return work
+
+        new, old = run(True), run(False)
+        resolved = new.filter.shortlist.resolved.bool()
+        dropped = (new.filter.shortlist.dropped != 0).any(dim=1)
+        # Some rows resolve although a tile dropped ids.
+        assert (resolved & dropped).any(), ps
+        assert torch.equal(new.row_floor.nan_to_num(), old.row_floor.nan_to_num())
+        z_new, z_old = new.row_inv_z, old.row_inv_z
+        torch.testing.assert_close(z_new[resolved], z_old[resolved], rtol=1e-6, atol=0)
+        assert torch.equal(
+            z_new[~resolved].view(torch.int32), z_old[~resolved].view(torch.int32)
+        )
 
 
 def test_the_block_rule_accepts_no_fewer_drafts_than_the_token_rule():
