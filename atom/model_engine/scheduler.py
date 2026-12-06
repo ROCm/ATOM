@@ -56,7 +56,7 @@ from atom.model_engine.engine_stats import EngineStats
 from atom.model_engine.mixed_budget import decode_seats, prefill_floor
 from atom.model_engine.multimodal_runtime import prefill_media_payload
 from atom.model_engine.prefill_delayer import PrefillDecision, PrefillProbe
-from atom.model_engine.request import RequestOutput
+from atom.model_engine.request import SERVER_ABORT_REASON, RequestOutput
 from atom.model_engine.sequence import (
     Replay,
     Sequence,
@@ -3160,6 +3160,14 @@ class Scheduler:
             if not remote_ready_for_decode:
                 refusal = self._local_prefill_refusal(seq)
                 if refusal is not None:
+                    # A server abort is not logged where the request is
+                    # returned (`EngineCoreMgr`), so it is logged here.
+                    logger.warning(
+                        "seq %s (%d output tokens) ended: %s",
+                        seq.id,
+                        seq.num_completion_tokens,
+                        refusal,
+                    )
                     self._finish_rejected_waiting(seq, reason=refusal)
                     continue
 
@@ -3960,6 +3968,11 @@ class Scheduler:
         would prefill here -- preempted, its transfer failed, or never routed
         through a producer -- is finished with this reason instead of taking
         the engine down at its forward.
+
+        A server abort (`SERVER_ABORT_REASON`): a preempted request has already
+        streamed part of its output, and ending it as an ordinary finish would
+        hand the client a completion cut short with no error. The client is
+        answered 503 (an error frame on a stream) and can retry it whole.
         """
         bm = getattr(self, "block_manager", None)
         if getattr(bm, "index_cache_splits", 1) == 1:
@@ -3967,10 +3980,10 @@ class Scheduler:
         if (seq.kv_transfer_params or {}).get("do_remote_prefill"):
             return None
         return (
-            "unschedulable: a local prefill on a rank holding 1/"
+            f"{SERVER_ABORT_REASON}this decode rank holds 1/"
             f"{bm.index_cache_splits} of the index cache "
-            "(ATOM_M3_INDEX_CACHE_SPLIT); a preempted request or a failed KV "
-            "transfer is not recomputed here"
+            "(ATOM_M3_INDEX_CACHE_SPLIT) and cannot prefill: a preempted "
+            "request or a failed KV transfer is not recomputed here; retry it"
         )
 
     def _resolve_waiting_remote_kv(

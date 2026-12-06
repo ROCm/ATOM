@@ -29,12 +29,14 @@ from aiter_stub import atom_without_aiter, stubbed_aiter
 from conftest import MockConfig
 
 from atom.distributed import indexer_cp
+from atom.entrypoints.openai.protocol import ServerAborted, raise_for_server_abort
 from atom.model_engine.block_manager import AdmissionProbe, BlockManager
 from atom.model_engine.block_pool import BlockPool
 from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointSpec,
     PageUnitCheckpointStore,
 )
+from atom.model_engine.request import server_abort
 from atom.model_engine.scheduler import Scheduler
 from atom.model_ops.minimax_m3.geometry import split_index_slots
 
@@ -347,6 +349,15 @@ def test_split_decode_admits_only_remote_prefills():
     # admission), or a request sent straight to the decode
     assert "ATOM_M3_INDEX_CACHE_SPLIT" in _refusal(P, {"do_remote_prefill": False})
     assert "ATOM_M3_INDEX_CACHE_SPLIT" in _refusal(P, None)
+
+
+def test_a_refused_request_is_a_server_abort():
+    # a preempted request already streamed part of its output: the client is
+    # answered an error it can retry, not a completion cut short
+    reason = _refusal(P, None)
+    assert server_abort(reason) is not None
+    with pytest.raises(ServerAborted, match="ATOM_M3_INDEX_CACHE_SPLIT"):
+        raise_for_server_abort(reason)
 
 
 # ────────────────────────────────────────────────────────── addressing ──
