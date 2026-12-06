@@ -122,27 +122,40 @@ def dspark_block_attention(
 # ---------------------------------------------------------------------------
 
 
-def _ckpt_index_path(model_path: str) -> str:
-    """Locate the shard index of a checkpoint named by directory or hub repo.
+def _ckpt_weight_map(model_path: str) -> dict[str, str]:
+    """Tensor name -> shard file of a checkpoint named by directory or hub repo.
 
     ``--model`` accepts either, and the hub form is not hypothetical: CI passes
-    the bare repo id on any runner without a local model mirror mounted. Only
-    the index is wanted here, so fetch that one file, never the shards.
+    the bare repo id on any runner without a local model mirror mounted. A
+    directory is read by `safetensors_weight_map`: its shard index, else its
+    shard headers. For a hub id only the index is wanted, so fetch that one
+    file, never the shards; when that fails, a local snapshot holding the
+    shards but not the index is read from its shard headers.
     """
+    import json
     import os
 
+    from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
+
+    from atom.model_loader.weight_utils import local_model_dir, safetensors_weight_map
+
     if os.path.isdir(model_path):
-        return os.path.join(model_path, "model.safetensors.index.json")
+        return safetensors_weight_map(model_path)
     from huggingface_hub import hf_hub_download
 
-    return hf_hub_download(model_path, "model.safetensors.index.json")
+    try:
+        with open(hf_hub_download(model_path, SAFE_WEIGHTS_INDEX_NAME)) as f:
+            return json.load(f)["weight_map"]
+    except Exception:  # noqa: BLE001 -- no index: count from the shards instead
+        return safetensors_weight_map(local_model_dir(model_path))
 
 
 def _count_dspark_stages(model_path, default: int = 0) -> int:
     """Count distinct ``mtp.{i}.*`` stages in the checkpoint.
 
     The tensor names come from the shard index (local, or fetched for a hub
-    id); a local snapshot without the index is read from its shard headers.
+    id); a local snapshot without the index is read from its shard headers
+    (`_ckpt_weight_map`).
     DSpark stores its backbone as ``mtp.0 .. mtp.{N-1}`` in the V4 checkpoint
     (N=3 for V4-Pro-DSpark). We must build exactly N stages or the last stage's
     Markov/confidence-head weights get dropped at load. The HF config's
@@ -150,26 +163,14 @@ def _count_dspark_stages(model_path, default: int = 0) -> int:
     and neither is ``dspark_target_layer_ids``, whose length counts the target
     hidden states stage 0 concatenates, not the stages downstream of it.
     """
-    import json
     import re
 
     if not model_path:
         return default
     try:
-        with open(_ckpt_index_path(model_path)) as f:
-            weight_map = json.load(f)["weight_map"]
-    except Exception:  # noqa: BLE001 -- no index: count from the shards instead
-        # A local snapshot may hold every shard but not the index; their
-        # headers name the same tensors.
-        from atom.model_loader.weight_utils import (
-            local_model_dir,
-            safetensors_weight_map,
-        )
-
-        try:
-            weight_map = safetensors_weight_map(local_model_dir(model_path))
-        except Exception:  # noqa: BLE001 -- a probe: unreadable means "no"
-            return default
+        weight_map = _ckpt_weight_map(model_path)
+    except Exception:  # noqa: BLE001 -- a probe: unreadable means "no"
+        return default
     stages = set()
     for name in weight_map:
         m = re.match(r"^mtp\.(\d+)\.", name)

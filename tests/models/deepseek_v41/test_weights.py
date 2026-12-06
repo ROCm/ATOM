@@ -306,6 +306,70 @@ def test_shard_header_map_refuses_duplicates_and_empty_directories(tmp_path):
         safetensors_weight_map(tmp_path)
 
 
+def _raw_shard(path, header_len, header_bytes=b""):
+    path.write_bytes(header_len.to_bytes(8, "little") + header_bytes)
+    return path
+
+
+def test_safetensors_header_refuses_unreadable_shards(tmp_path):
+    """An empty shard, a header length of 0 or past the limit, a truncated
+    header and a non-object header are `ValueError`s naming the file, not a
+    bare `struct.error`; `weight_iterator._read_header`, built on the same
+    reader, still answers None for each so its caller falls back."""
+    from atom.model_loader.weight_iterator import _read_header
+
+    limit = weight_utils._MAX_SAFETENSORS_HEADER_BYTES
+    (tmp_path / "empty.safetensors").write_bytes(b"")
+    cases = {
+        "empty.safetensors": "too short",
+        _raw_shard(tmp_path / "zero.safetensors", 0).name: "outside",
+        _raw_shard(tmp_path / "huge.safetensors", limit + 1).name: "outside",
+        _raw_shard(tmp_path / "cut.safetensors", 64, b'{"a": ').name: "truncated",
+        _raw_shard(tmp_path / "list.safetensors", 2, b"[]").name: "not a JSON object",
+    }
+    for name, message in cases.items():
+        with pytest.raises(ValueError, match=message) as raised:
+            weight_utils.safetensors_header(tmp_path / name)
+        assert name in str(raised.value)
+        assert _read_header(str(tmp_path / name)) is None, name
+    save_file({"a.weight": torch.zeros(1)}, tmp_path / "ok.safetensors")
+    header, offset = _read_header(str(tmp_path / "ok.safetensors"))
+    assert set(header) == {"a.weight"}
+    assert offset == 8 + weight_utils.safetensors_header(tmp_path / "ok.safetensors")[0]
+    # Without an index, the map reads every shard: an empty one is refused.
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    save_file({"a.weight": torch.zeros(1)}, checkpoint / "a.safetensors")
+    (checkpoint / "b.safetensors").write_bytes(b"")
+    with pytest.raises(ValueError, match="b.safetensors: 0 bytes, too short"):
+        safetensors_weight_map(checkpoint)
+
+
+def test_shard_index_takes_precedence_over_stray_shards(tmp_path, monkeypatch):
+    """With an index, a `*.safetensors` file it does not name is not a shard:
+    `weight_map` is the index and reads no header, and `headers` holds the
+    indexed shards only."""
+    _checkpoint(tmp_path, {f"w{i}.weight": torch.zeros(2) for i in range(2)})
+    save_file({"stray.weight": torch.zeros(1)}, tmp_path / "stray.safetensors")
+    reads = []
+    real = weight_utils.safetensors_header
+
+    def counted(path):
+        reads.append(os.path.basename(path))
+        return real(path)
+
+    monkeypatch.setattr(weight_utils, "safetensors_header", counted)
+    shards = weight_utils.SafetensorsShards(tmp_path)
+    assert shards.weight_map == {
+        "w0.weight": "shard0.safetensors",
+        "w1.weight": "shard1.safetensors",
+    }
+    assert reads == []
+    assert shards.shards == ("shard0.safetensors", "shard1.safetensors")
+    assert set(shards.headers) == {"shard0.safetensors", "shard1.safetensors"}
+    assert sorted(reads) == ["shard0.safetensors", "shard1.safetensors"]
+
+
 def test_dspark_stage_count_without_shard_index(tmp_path):
     """The V4 DSpark draft's stage probe. Plain torch at import (see
     `test_dspark.py`), so the CPU job runs it."""

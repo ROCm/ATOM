@@ -8,11 +8,9 @@ from itertools import pairwise
 from pathlib import Path
 
 import torch
+from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
-from atom.model_loader.weight_utils import (
-    SAFETENSORS_INDEX_NAME,
-    safetensors_weight_map,
-)
+from atom.model_loader.weight_utils import safetensors_weight_map
 
 
 def _model_file_digests(model: Path) -> dict[str, str]:
@@ -25,9 +23,11 @@ def _model_file_digests(model: Path) -> dict[str, str]:
     digests = {
         "config.json": hashlib.sha256((model / "config.json").read_bytes()).hexdigest()
     }
-    index = model / SAFETENSORS_INDEX_NAME
+    index = model / SAFE_WEIGHTS_INDEX_NAME
     if index.is_file():
-        digests[SAFETENSORS_INDEX_NAME] = hashlib.sha256(index.read_bytes()).hexdigest()
+        digests[SAFE_WEIGHTS_INDEX_NAME] = hashlib.sha256(
+            index.read_bytes()
+        ).hexdigest()
     else:
         layout = json.dumps(safetensors_weight_map(model), sort_keys=True)
         digests["safetensors_weight_map"] = hashlib.sha256(layout.encode()).hexdigest()

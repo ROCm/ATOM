@@ -10,7 +10,6 @@ import hashlib
 import json
 import logging
 import os
-import struct
 import tempfile
 import time
 from pathlib import Path
@@ -22,6 +21,7 @@ import torch
 from huggingface_hub import HfFileSystem, snapshot_download
 from torch import nn
 from tqdm.auto import tqdm
+from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 logger = logging.getLogger(__name__)
 
@@ -96,24 +96,59 @@ def local_model_dir(model: str) -> str:
         return model
 
 
-SAFETENSORS_INDEX_NAME = "model.safetensors.index.json"
+# Longest safetensors header accepted (the safetensors library's own limit). A
+# length past it is a corrupt or non-safetensors file, not a header to read.
+_MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
 
 
 def safetensors_header(path: str | Path) -> tuple[int, dict[str, Any]]:
     """`(header length, header)` of the safetensors file `path`: the 8-byte
-    little-endian length and the JSON it prefixes, without reading a tensor.
-    The header is as stored, ``__metadata__`` entry included."""
+    little-endian length and the JSON object it prefixes, without reading a
+    tensor. The header is as stored, ``__metadata__`` entry included.
+
+    Raises `ValueError` when the file cannot hold a header: shorter than the
+    length field (an empty shard), a length of 0 or above
+    `_MAX_SAFETENSORS_HEADER_BYTES`, fewer header bytes than the length says (a
+    truncated shard), or a header that is not a JSON object. `OSError` from
+    opening or reading the file passes through.
+    """
     with open(path, "rb") as f:
-        (header_size,) = struct.unpack("<Q", f.read(8))
-        return header_size, json.loads(f.read(header_size))
+        raw_len = f.read(8)
+        if len(raw_len) != 8:
+            raise ValueError(
+                f"{path}: {len(raw_len)} bytes, too short for a safetensors header"
+            )
+        header_len = int.from_bytes(raw_len, "little")
+        if not 0 < header_len <= _MAX_SAFETENSORS_HEADER_BYTES:
+            raise ValueError(
+                f"{path}: safetensors header length {header_len} is outside "
+                f"1..{_MAX_SAFETENSORS_HEADER_BYTES}"
+            )
+        raw_header = f.read(header_len)
+    if len(raw_header) != header_len:
+        raise ValueError(
+            f"{path}: truncated safetensors header ({len(raw_header)} of "
+            f"{header_len} bytes)"
+        )
+    header = json.loads(raw_header)  # JSONDecodeError is a ValueError
+    if not isinstance(header, dict):
+        # A malformed file, refused like the cases above, not a caller type error.
+        raise ValueError(  # noqa: TRY004
+            f"{path}: safetensors header is not a JSON object"
+        )
+    return header_len, header
 
 
 class SafetensorsShards:
     """The safetensors shards of the local checkpoint in `directory`, and which
     tensor each one holds.
 
-    The one place that decides between the shard index and the shards
-    themselves. `index` is the ``weight_map`` of `model.safetensors.index.json`,
+    The readers built on this class (`safetensors_weight_map`,
+    `unquantized_layer_keys` and the V4.1 `CheckpointReader`) take their choice
+    between the shard index and the shards themselves from it; the generic
+    loader decides that separately (`filter_duplicate_safetensors_files`,
+    `loading_core.verify_shard_files_present`). `index` is the ``weight_map`` of
+    `model.safetensors.index.json`,
     or None when the checkpoint has none (a hub cache populated by a download
     that skipped it). The shards are the ones the index names, else every
     ``*.safetensors`` file of the directory. Each shard header is read at most
@@ -122,7 +157,7 @@ class SafetensorsShards:
 
     def __init__(self, directory: str | Path):
         self.directory = Path(directory)
-        index = self.directory / SAFETENSORS_INDEX_NAME
+        index = self.directory / SAFE_WEIGHTS_INDEX_NAME
         self.index: dict[str, str] | None = (
             json.loads(index.read_text())["weight_map"] if index.is_file() else None
         )
@@ -164,7 +199,7 @@ class SafetensorsShards:
                 weight_map[name] = shard
         if not weight_map:
             raise FileNotFoundError(
-                f"{self.directory} has neither {SAFETENSORS_INDEX_NAME} nor a "
+                f"{self.directory} has neither {SAFE_WEIGHTS_INDEX_NAME} nor a "
                 "*.safetensors shard"
             )
         return weight_map
