@@ -37,17 +37,20 @@
 #     a process can use and the tmpfs bounds every file it can write, so there is no
 #     per-process limit besides; _bounds_test.sh shows each bound enforced;
 #   - its own user, pid, ipc, uts and mount namespaces (cgroup where the kernel has one
-#     to give), a session of its own (--new-session: no terminal of the runner's to
-#     inject into), --die-with-parent, and the agent's time limit enforced inside it:
+#     to give), no capability in them (--cap-drop ALL, whatever bwrap's version keeps
+#     by default for uid 0), a session of its own (--new-session: no terminal of the
+#     runner's to inject into), --die-with-parent, and the agent's time limit enforced
+#     inside it:
 #     when the agent ends, its timeout ends, the sandbox's pid 1 exits and the kernel
 #     kills and reaps every process left in the namespace before bwrap returns, so none
 #     outlives its phase; and none had the host's copy of its directory in reach
 #     (_panel_test.sh's linger cases);
-#   - the network: a live review's agents share the host's (they read CI runs and PR
-#     state on GitHub, K1 K5); a replay's (SBX_MODEL) have a network namespace of their
-#     own, a loopback and nothing else, whose one way out is a relay to the model
-#     endpoint ANTHROPIC_BASE_URL names (_sandbox_net.py): GitHub, the host's loopback
-#     and the rest of the network are out of reach (_net_test.sh).
+#   - the network: a live review's agents share the host's and its resolver (they read
+#     CI runs and PR state on GitHub, K1 K5); a replay's (SBX_MODEL) have a network
+#     namespace of their own (_sandbox_run.py), a loopback and nothing else, whose one
+#     way out is a relay to the model endpoint ANTHROPIC_BASE_URL names
+#     (_sandbox_net.py): GitHub, the host's loopback and the rest of the network are out
+#     of reach (_net_test.sh).
 # What it does not cover: a live review's agents can reach GitHub (anonymously, or with
 # that job token) and any service listening on the host's loopback; every agent can
 # read the backend's own credentials (the variables and files above), which it needs.
@@ -75,17 +78,17 @@ sandbox_env() {
 
 # The argv that runs a command in an agent's sandbox: SBX. Append the command to it.
 # SBX_MODEL, when set ("<host> <port>", sandbox_model), is a sandbox with no network of
-# its own: a namespace holding a loopback alone, its one way out a relay to that model
-# endpoint (_sandbox_net.py), and no proxy variable (nothing but the relay to reach).
-# Unset, the sandbox shares the host's network.
+# its own: _sandbox_run.py gives it a namespace holding a loopback alone, its one way out
+# a relay to that model endpoint (_sandbox_net.py), and no proxy variable (nothing but
+# the relay to reach). Unset, the sandbox shares the host's network. bwrap shares the
+# namespace _sandbox_run.py runs it in either way (--share-net).
 sandbox_argv() {  # <own dir> <agent root> <seconds> [<read-only tree>...]
   local own="$1" root="$2" secs="$3" p e
   local mem="${ATOM_SANDBOX_MEMORY:-8589934592}" tasks="${ATOM_SANDBOX_TASKS:-1024}"
-  local mhost=- mport=- net=--share-net envs=("${SBX_ENV[@]}")
+  local mhost=- mport=- envs=("${SBX_ENV[@]}")
   shift 3
   if [ -n "${SBX_MODEL:-}" ]; then
     read -r mhost mport <<< "$SBX_MODEL"
-    net=--unshare-net
     envs=()
     for e in "${SBX_ENV[@]}"; do
       case "${e%%=*}" in http_proxy|https_proxy|no_proxy|HTTP_PROXY|HTTPS_PROXY|NO_PROXY) ;; *) envs+=("$e") ;; esac
@@ -99,14 +102,11 @@ sandbox_argv() {  # <own dir> <agent root> <seconds> [<read-only tree>...]
        unshare --user --map-root-user --mount --propagation private --
        python3 -I "$_SBX_HERE/_sandbox_run.py" "$mem" "$tasks"
        "${ATOM_SANDBOX_FS:-2147483648}" "$own" "$mhost" "$mport" --
-       bwrap --unshare-all "$net" --die-with-parent --new-session)
+       bwrap --unshare-all --share-net --die-with-parent --new-session --cap-drop ALL)
   for p in /usr /bin /sbin /lib /lib32 /lib64 /etc; do SBX+=(--ro-bind-try "$p" "$p"); done
   if [ "$mhost" != - ]; then
-    # _sandbox_run.py writes these into the agent's filesystem before bwrap runs. The
-    # bridge listens on the endpoint's own port, which may be under 1024 (https): the
-    # one capability it needs, in a network namespace that holds nothing else.
-    SBX+=(--ro-bind "$own.fs/net" "$SBX_NET" --ro-bind "$own.fs/net/hosts" /etc/hosts
-          --cap-add CAP_NET_BIND_SERVICE)
+    # _sandbox_run.py writes these into the agent's filesystem before bwrap runs.
+    SBX+=(--ro-bind "$own.fs/net" "$SBX_NET" --ro-bind "$own.fs/net/hosts" /etc/hosts)
   else
     # The host's network, and its resolver: /etc/resolv.conf may be a link to a file
     # outside /etc (systemd-resolved's stub under /run), which nothing else here binds.

@@ -10,6 +10,7 @@ outliving it, a replay's network the model alone -- is _bounds_test.sh's,
 _panel_test.sh's and _net_test.sh's, on a cgroup v2 runner."""
 
 import errno
+import json
 import pathlib
 import signal
 import socket
@@ -359,3 +360,27 @@ def test_an_endpoint_off_the_loopback_is_refused_before_bwrap(
     argv = ["1024", "64", "1024", "/nonexistent", "10.1.2.3", "8000", "--", "true"]
     assert _sandbox_run.main(argv) == 125
     assert "NetError" in capsys.readouterr().err and ran == []
+
+
+def test_own_network_is_a_loopback_alone_with_every_port_open():
+    """Step 5's namespace, in a user namespace of its own as the sandbox's
+    (`unshare -Ur`): the loopback is its one interface and up, and a port under 1024
+    opens to a bind in it with no capability (ip_unprivileged_port_start 0)."""
+    code = (
+        "import json, socket, sys; sys.path.insert(0, sys.argv[1]); import _sandbox_run; "
+        "_sandbox_run.own_network(); s = socket.create_server(('127.0.0.1', 443)); "
+        "socket.create_connection(('127.0.0.1', 443), timeout=5).close(); "
+        "print(json.dumps({'ifs': [n for _, n in socket.if_nameindex()], "
+        "'start': open(_sandbox_run.UNPRIVILEGED_PORTS).read().strip()}))"
+    )
+    argv = [
+        "unshare",
+        "--user",
+        "--map-root-user",
+        sys.executable,
+        "-c",
+        code,
+        str(HERE),
+    ]
+    got = subprocess.run(argv, capture_output=True, text=True, check=True).stdout
+    assert json.loads(got) == {"ifs": ["lo"], "start": "0"}

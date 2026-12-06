@@ -109,6 +109,13 @@ run session $((512 * MiB)) 256 $((64 * MiB)) '
 import json, os
 print(json.dumps({"sid": os.getsid(0)}))'
 
+# No capability, whatever bwrap keeps by default for uid 0 (--cap-drop ALL): the
+# effective set the kernel reports for the agent (proc(5), CapEff) is empty.
+run caps $((512 * MiB)) 256 $((64 * MiB)) '
+import json
+eff = [line.split()[1] for line in open("/proc/self/status") if line.startswith("CapEff:")]
+print(json.dumps({"cap_eff": int(eff[0], 16)}))'
+
 python3 - "$T" "$MiB" <<'PY'
 import errno, json, pathlib, sys
 
@@ -164,6 +171,9 @@ check("linger: no process of the sandbox outlives it, or writes to the host's di
 rc, rows = facts("session")
 check("session: the agent runs in a session of its own, its leader inside the sandbox",
       rc == 0 and len(rows) == 1 and rows[0]["sid"] > 0, "session")
+
+rc, rows = facts("caps")
+check("caps: the agent holds no capability", rc == 0 and rows == [{"cap_eff": 0}], "caps")
 sys.exit(fails)
 PY
 rc=$?
