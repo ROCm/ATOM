@@ -1496,7 +1496,7 @@ Trigger: `grid = lambda` or `tl.program_id` on an added line.
         "category": "Housekeeping",
         "title": "Undocumented new env var",
         "trigger": '`os.environ.get("ATOM_...` or `os.environ.get("AITER_...` on a `+` line',
-        "flag": "`📝 new env var [NAME] — register in atom/envs.py AND document in README`",
+        "flag": "`📝 new env var [NAME] — register in atom/utils/envs.py AND document in README`",
     },
     {
         "id": "HK6",

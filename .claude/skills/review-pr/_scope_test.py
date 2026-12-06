@@ -84,6 +84,7 @@ def pr(tmp_path, monkeypatch):
     (work / "pr.diff").write_bytes(run(root, "diff", "-M", base, head))
     rows = "".join(json.dumps(r) + "\n" for r in GITHUB)
     (work / _scope.PR_FILES).write_text(rows, encoding="utf-8")
+    (work / _scope.REVIEWS).write_text("", encoding="utf-8")  # no review yet
     return root, work
 
 
@@ -172,11 +173,14 @@ def test_scope_json_carries_gits_file_list(pr):
     scope(root, work)
     kept = json.loads((work / _scope.RECORD).read_text(encoding="utf-8"))
     assert kept["files"] == {
-        "a.py": {"status": "M", "additions": 1, "deletions": 1},
-        "gone.py": {"status": "D", "additions": 0, "deletions": 1},
-        "logo.bin": {"status": "M", "additions": 0, "deletions": 0},
-        "moved.txt": {"status": "R", "additions": 1, "deletions": 0},
-        "new.py": {"status": "A", "additions": 2, "deletions": 0},
+        p: dict(zip(("status", "additions", "deletions", "binary", "review-depth"), v))
+        for p, v in {
+            "a.py": ("M", 1, 1, False, "unspecified"),
+            "gone.py": ("D", 0, 1, False, "unspecified"),
+            "logo.bin": ("M", 0, 0, True, "unspecified"),
+            "moved.txt": ("R", 1, 0, False, "unspecified"),
+            "new.py": ("A", 2, 0, False, "unspecified"),
+        }.items()
     }
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     assert kept["head"] == meta["headRefOid"] and kept["merge_base"]
@@ -257,7 +261,7 @@ def test_a_head_git_does_not_have_is_unverified(pr):
 
 def test_numstat_reads_a_rename_entry():
     raw = b"1\t2\ta.py\x003\t0\t\x00old.txt\x00new.txt\x00-\t-\tlogo.bin\x00"
-    want = {"a.py": (1, 2), "new.txt": (3, 0), "logo.bin": (0, 0)}
+    want = {"a.py": (1, 2, False), "new.txt": (3, 0, False), "logo.bin": (0, 0, True)}
     assert _scope.numstat(raw) == want
 
 
@@ -587,3 +591,104 @@ def test_no_github_file_list_is_unverified(pr):
     (work / _scope.PR_FILES).unlink()
     line, whole = scope(root, work)
     assert whole is False and line.startswith("Scope: unverified")
+
+
+def test_the_review_depth_attribute_is_the_merge_bases(tmp_path):
+    """scope.json carries each file's review-depth from the .gitattributes of the merge
+    base: the repository's declaration, which the PR's own .gitattributes does not
+    change (it marks x.cpp data at its head; x.cpp stays unspecified)."""
+    root, work = tmp_path / "repo", tmp_path / "work"
+    root.mkdir()
+    work.mkdir()
+    run(root, "init", "-q")
+    attrs = "*.csv review-depth=data\n"
+    base = commit(root, {".gitattributes": attrs, "t.csv": "a\n", "x.cpp": "a\n"})
+    head = commit(
+        root,
+        {
+            ".gitattributes": attrs + "*.cpp review-depth=data\n",
+            "t.csv": "b\n",
+            "x.cpp": "b\n",
+        },
+    )
+    meta = {
+        "number": 7,
+        "baseRefOid": base,
+        "headRefOid": head,
+        "asOf": {"cutoff": "2026-12-01T00:00:00+00:00", "later_head": False},
+    }
+    (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    (work / "pr.diff").write_bytes(run(root, "diff", "-M", base, head))
+    (work / _scope.REVIEWS).write_text("", encoding="utf-8")
+    assert scope(root, work)[1] is True
+    files = json.loads((work / _scope.RECORD).read_text())["files"]
+    got = {p: f[_scope.REVIEW_DEPTH] for p, f in files.items()}
+    want = {".gitattributes": "unspecified", "t.csv": "data", "x.cpp": "unspecified"}
+    assert got == want
+
+
+@pytest.mark.parametrize(
+    "text",
+    [None, '{"user": "aiter-bot"}\n{not json\n', '{"user": "aiter-bot"}\n[1]\n'],
+    ids=["missing", "malformed", "not-a-review"],
+)
+def test_a_review_list_that_cannot_be_read_stops_the_run(pr, text):
+    """A missing reviews.jsonl, or one with a line that is no review, is no list of
+    reviews: ScopeError, never [] (which reads as a PR nobody reviewed: round 1, never
+    already reviewed). record writes no scope.json and exits 3."""
+    root, work = pr
+    if text is None:
+        (work / _scope.REVIEWS).unlink()
+    else:
+        (work / _scope.REVIEWS).write_text(text, encoding="utf-8")
+    with pytest.raises(_scope.ScopeError):
+        _scope.reviews(work)
+    assert _scope.record(work, root) == 3
+    assert not (work / _scope.RECORD).exists()
+
+
+GRAPHQL = pathlib.Path(__file__).resolve().parent / "testdata" / "reviews_graphql.json"
+
+
+def test_rows_from_graphql_maps_every_page():
+    """A recorded two-page `gh api graphql --paginate` output (hasNextPage true, then
+    false): a review edited by maint, one edited with no editor GitHub names (editor
+    null, lastEditedAt set), and one by a deleted account (author null)."""
+    rows = _scope.rows_from_graphql(GRAPHQL.read_bytes())
+    assert [r["node_id"] for r in rows] == ["PRR_kwDOA1", "PRR_kwDOA2", "PRR_kwDOA3"]
+    assert rows[0] == {
+        "node_id": "PRR_kwDOA1",
+        "user": "aiter-bot",
+        "commit_id": "1" * 40,
+        "submitted_at": "2026-12-01T00:00:00Z",
+        "state": "COMMENTED",
+        "body": "Review: one finding",
+        "last_edited_at": "2026-12-02T00:00:00Z",
+        "editor": "maint",
+    }
+    assert (rows[1]["editor"], rows[1]["last_edited_at"]) == (
+        None,
+        "2026-12-03T00:00:00Z",
+    )
+    assert not _scope.unedited(rows[0]) and not _scope.unedited(rows[1])
+    assert rows[2]["user"] is None and _scope.unedited(rows[2])
+    assert rows[2]["commit_id"] == "3" * 40 and rows[2]["state"] == "APPROVED"
+
+
+def test_rows_from_graphql_refuses_a_cut_or_foreign_output():
+    """Pages that stop with a next page, a page that is not the reviews connection, or
+    a text that is no JSON: ScopeError, never a shorter list."""
+    first = GRAPHQL.read_text().split("\n}\n", 1)[0] + "\n}\n"
+    for bad in (first, '{"data": {"repository": null}}', "{not json", ""):
+        with pytest.raises(_scope.ScopeError):
+            _scope.rows_from_graphql(bad)
+
+
+def test_fetch_saves_reviews_jsonl_from_the_raw_pages(tmp_path):
+    """`_scope.py reviews <work>` (fetch.sh): reviews.jsonl from the saved pages; no
+    pages, exit 3."""
+    (tmp_path / _scope.REVIEWS_RAW).write_bytes(GRAPHQL.read_bytes())
+    assert _scope.main(["reviews", str(tmp_path)]) == 0
+    assert _scope.reviews(tmp_path) == _scope.rows_from_graphql(GRAPHQL.read_bytes())
+    (tmp_path / _scope.REVIEWS_RAW).unlink()
+    assert _scope.main(["reviews", str(tmp_path)]) == 3

@@ -45,12 +45,13 @@ builds, runs a test or reruns CI: CI logs and JUnit reports are evidence to read
 
 ## Step 1a — Depth and round
 
-**Depth** is `rules.txt`'s `depth:` line, decided by file type (`_atom_triage.py`; a `.py` or
-`.sh` under `.claude/` is code): Deep when a Tier 1/2, FlyDSL or kernel-path file, or a
-product file `ast` finds importing triton (or cannot parse), is in the diff or it adds
-over 300 lines, which outranks Quick; Quick when no product code
-changes (text, config or tests only); Standard otherwise. Deep reads every changed file
-whole, not its hunks.
+**Depth** is `rules.txt`'s `depth:` line (`_atom_triage.py depth`; a `.py` or `.sh` under
+`.claude/` is code). Deep when the diff holds a product file that is Tier 1/2, FlyDSL or
+under a kernel path, one `ast` finds importing triton (or cannot parse), or one that is not
+Python (C++, HIP, Rust, a shell script) unless git reads it as binary or the repo's
+`.gitattributes` declares it `review-depth=data`; or when it adds over 300 lines. Quick
+only when no product file changes (prose, tests, build/CI only); Standard otherwise. Deep
+reads every changed file whole, not its hunks.
 
 **Round** is on the Scope line in `scope.json`. `_scope.py` counts it from the GraphQL
 reviews (`reviews.jsonl`) of the bot's login alone: one more than the `round` in the

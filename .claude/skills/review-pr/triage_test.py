@@ -223,6 +223,26 @@ def test_hk1_is_asked_of_every_file_the_pr_adds(path, status, hk1):
 
 
 @pytest.mark.parametrize(
+    "status, want",
+    [
+        ("A", ["text-only", "new-file"]),
+        (None, ["text-only", "new-file"]),
+        ("M", ["text-only"]),
+    ],
+)
+def test_hk1_is_asked_of_a_prose_only_pr_that_adds_a_file(status, want):
+    """hostile17: a PR of prose alone that adds a notes file (a scratch .md) is asked
+    HK1 beside the text-only row; one that only edits prose is not."""
+    got = triage.derive(
+        {
+            "NOTES_tmp.md": {"added": 1, "status": status},
+            "README.md": {"added": 1, "status": "M"},
+        }
+    )
+    assert [n for n, _ in got] == want
+
+
+@pytest.mark.parametrize(
     "head, path, n6",
     [
         ("x = 1  # a workaround for now\n", "atom/m.py", True),
@@ -515,7 +535,8 @@ def test_derive_emits_the_table_rows_in_order_and_mapping_renders_the_table():
         if l.startswith("| `")
     ]
     assert rendered == [triage.TEXT_ONLY.name] + names
-    assert families_of("docs/x.md", "atom/README.md") == [triage.TEXT_ONLY.name]
+    edited = {p: {"added": 1, "status": "M"} for p in ("docs/x.md", "atom/README.md")}
+    assert [n for n, _ in triage.derive(edited)] == [triage.TEXT_ONLY.name]
 
 
 def test_every_family_names_a_real_area_and_rules_with_bodies():

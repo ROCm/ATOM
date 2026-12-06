@@ -240,6 +240,48 @@ def test_depth_is_the_paths_and_imports(tmp_path, path, text, want):
     assert facts["depth"] == want, facts["depth_why"]
 
 
+# The repository's own declaration of its data files (`review-depth=data`), as main
+# carries it once this lands: the test reads the file, it lists nothing itself.
+GITATTRIBUTES = (HERE.parents[2] / ".gitattributes").read_text(encoding="utf-8")
+DATA_DEPTH = [
+    # Declared data in .gitattributes: a one-line change is no code to read deep.
+    ("LICENSE", "b\n", "Standard"),
+    (".gitignore", "b\n", "Standard"),
+    ("atom/configs/tuned_fmoe.csv", "b\n", "Standard"),
+    ("atom/configs/x.json", "b\n", "Standard"),
+    ("docs/logo.png", "b\n", "Standard"),
+    # git reads it as binary (numstat's `-`), declared or not.
+    ("atom/mesh/fixtures/frame.dat", "\0b\n", "Standard"),
+    # Neither: code `ast` cannot read, so unknown, so Deep.
+    ("atom/mesh/src/lib.rs", "b\n", "Deep"),
+    ("csrc/kernel.cpp", "b\n", "Deep"),
+    ("atom/tool.sh", "b\n", "Deep"),
+]
+
+
+@pytest.mark.parametrize("path, text, want", DATA_DEPTH)
+def test_depth_reads_data_by_gits_word(tmp_path, path, text, want):
+    """hostile17: a one-line change to LICENSE, a .gitignore, a png or a csv read Deep
+    because it is not Python. Through fetch.sh's triage step on a repository whose
+    merge base carries ATOM's .gitattributes: a file the repository declares
+    `review-depth=data`, or one git reads as binary, is not Deep; any other file that
+    is not Python still is."""
+    base = {".gitattributes": GITATTRIBUTES, path: "a\n"}
+    work = scoped_pr.scoped_trees(tmp_path, base, dict(base, **{path: text}))
+    facts = json.loads((work / "rules.json").read_text(encoding="utf-8"))
+    assert facts["depth"] == want, facts["depth_why"]
+
+
+def test_a_change_git_says_nothing_of_is_code():
+    """No binary flag, no attribute recorded (a scope.json without them): code, so a
+    file that is not Python is Deep -- unknown is never shallower."""
+    assert _atom_triage.depth(files("LICENSE", 1), {})[0] == "Deep"
+    data = {"LICENSE": {"added": 1, "binary": False, "review_depth": "data"}}
+    assert _atom_triage.depth(data, {})[0] == "Standard"
+    other = {"LICENSE": {"added": 1, "binary": False, "review_depth": "unspecified"}}
+    assert _atom_triage.depth(other, {})[0] == "Deep"
+
+
 def test_depth_reads_no_family():
     """depth's input is the files and their content facts; a family it once read (the
     atom-wide dispatch-change) decides nothing."""
@@ -385,7 +427,8 @@ def test_the_counts_are_gits_numstat_a_rename_included(tmp_path):
     kept = {"files": files, "root": str(root), "merge_base": base, "head": head}
     (tmp_path / "scope.json").write_text(json.dumps(kept), encoding="utf-8")
     got = triage.scoped_files(tmp_path / "scope.json")
-    assert got == {"atom/new.py": {"added": 1, "status": "R"}}
+    want = {"added": 1, "status": "R", "binary": None, "review_depth": None}
+    assert got == {"atom/new.py": want}
     assert triage.coverage_text(got).startswith("1 files / 1 added lines")
 
 

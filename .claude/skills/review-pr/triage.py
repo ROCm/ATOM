@@ -31,13 +31,18 @@ import _rules_data  # the rules, one record per id: rules.md is rendered from it
 def scoped_files(scope_path):
     """`rules`' input: the PR's files as _scope.py recorded them (scope.json `files`,
     git's own list, read from `-z` output), each with its added-line count (git's
-    numstat) and status letter (`--name-status`); None when git could not name them. A name with a space, or one git
-    quotes, is as it is."""
+    numstat), status letter (`--name-status`), whether git reads it as binary (numstat's
+    `-`) and its `review-depth` attribute (_scope.depth_attrs), each None when not
+    recorded (code, to depth); None when git could not name them. A name with a space,
+    or one git quotes, is as it is."""
     kept = json.loads(pathlib.Path(scope_path).read_text(encoding="utf-8"))
     if kept.get("files") is None:
         return None
-    return OrderedDict((path, {"added": change["additions"], "status": change["status"]})
-                       for path, change in kept["files"].items())
+    return OrderedDict(
+        (path, {"added": change["additions"], "status": change["status"],
+                "binary": change.get("binary"),
+                "review_depth": change.get(_scope.REVIEW_DEPTH)})
+        for path, change in kept["files"].items())
 
 
 def head_source(scope_path):
@@ -143,9 +148,14 @@ def is_new(change):
 
 
 # A diff with no code in it -- docs, the skill's own prose -- has no surface for any code
-# family, but docs can lie and every PR has squash text: this row alone, when every path
-# is prose (_atom_triage.text_only).
+# family, but docs can lie and every PR has squash text: this row, when every path is
+# prose (_atom_triage.text_only), and NEW_FILE's when it adds one (derive).
 TEXT_ONLY = Family("text-only", "K1 K2", types=frozenset(("prose",)))
+# A temporary file is named however its author likes, a notes .md included: no name list
+# holds them all. Asked of every file the PR adds (any status but git's M, T and D, the
+# three that name a path already in the tree; no status known counts as added), prose
+# alone or not.
+NEW_FILE = Family("new-file", "HK1", types=EVERY, new_only=True)
 
 # Every family derive can emit, in the order it emits them; MAPPING.md is rendered from
 # this table and nothing else. Where a family's defect cannot be told from a path, the
@@ -175,10 +185,7 @@ FAMILIES = (
     Family("stream-sync", "G1", "atom", PRODUCT),
     Family("blocking-queue", "G1b", "atom", PRODUCT),
     Family("scheduledbatch-mutation", "H1", "atom", PRODUCT),
-    # A temporary file is named however its author likes: no name list holds them all.
-    # Asked of every file the PR adds (any status but git's M, T and D, the three that
-    # name a path already in the tree; no status known counts as added).
-    Family("new-file", "HK1", types=EVERY, new_only=True),
+    NEW_FILE,
     Family("incomplete-code", "HK4"),
     # Three or more top-level directories.
     Family("scattered-diff", "HK2", types=EVERY, at_least=3, per_top=True),
@@ -297,12 +304,14 @@ def content_facts(files, source):
 
 
 def derive(files, title="", facts=None):
-    """[(family, rules)] for the PR's files: TEXT_ONLY's row for a diff of prose alone,
-    else every FAMILIES row the paths' kinds and content facts (content_facts; None:
-    none read, so every product Python file is unparsed) derive, in table order."""
-    if _atom_triage.text_only(list(files)):
-        return [(TEXT_ONLY.name, TEXT_ONLY.rules)]
+    """[(family, rules)] for the PR's files: for a diff of prose alone TEXT_ONLY's row
+    and NEW_FILE's where it adds a file, else every FAMILIES row the paths' kinds and
+    content facts (content_facts; None: none read, so every product Python file is
+    unparsed) derive, in table order."""
     kinds = {p: _atom_triage.kind(p) for p in files}
+    if _atom_triage.text_only(list(files)):
+        rows = [TEXT_ONLY] + ([NEW_FILE] if fires(NEW_FILE, files, kinds, {}) else [])
+        return [(f.name, f.rules) for f in rows]
     facts = content_facts(files, None) if facts is None else facts
     return [(f.name, f.rules) for f in FAMILIES if fires(f, files, kinds, facts)]
 
