@@ -690,12 +690,19 @@ def wait_lds_tag(off, tag):
         rn = rn + 1
 
 
+# (ipw8) the instruction-prefetch window of the poll helpers (wait_count / wait_flags): s_prefetch_inst_pc_rel prefetches 4 KB a
+# step, so 8 KB = offsets 0 and 4096 after the wait. Every site's farthest prefetched byte must stay inside the loaded code image
+# (PT_LOAD vaddr + memsz, 4 KB rounded; a window past it raised GCVM faults at 16 / 24 KB): any change that
+# adds wait sites near the tail or widens this must be re-checked for every rank, target and draft.
+IPF_WINDOW_KB = 8
+
+
 @_ASTR.transform
 def wait_count(addr, n, site, acq=True):
     """Spin until the agent-scope int32 counter at addr reaches n (bounded: POLL_TICKS, a timeout counted at site), then
     acquire (acquire_se) for the CTA.
     addr: an address, or a function giving it (evaluated in the loop, as the polls were written before this helper)."""
-    for _q_off in range_constexpr(0, 4 * 1024, 4096):   # (Q ipw2) the code after this wait -> I$
+    for _q_off in range_constexpr(0, IPF_WINDOW_KB * 1024, 4096):   # (Q ipw2) the code after this wait -> I$
         llvm.inline_asm(None, [], f"s_prefetch_inst_pc_rel {_q_off}, null, 31", "", has_side_effects=True)
     t0 = fx.Int64(0)
     while (gload(addr() if callable(addr) else addr, fx.Int32, scope="agent") < n) & (t0 < fx.Int64(POLL_ITERS)):
@@ -805,7 +812,7 @@ def wait_flags(base, n, tag, w, l, site, backoff=False):
     """(v3) Wave 0 waits for the n LL flags base + 8 i (lane l: flags l, l + 32, ..), every lane's peeks issued together
     and re-polled together (one round trip a poll, not one a flag); the caller's barrier follows. backoff: the owners'
     fan-in sites (a cold back-off past BACKOFF_ROUNDS rounds)."""
-    for _q_off in range_constexpr(0, 4 * 1024, 4096):   # (Q ipw2) the code after this wait -> I$
+    for _q_off in range_constexpr(0, IPF_WINDOW_KB * 1024, 4096):   # (Q ipw2) the code after this wait -> I$
         llvm.inline_asm(None, [], f"s_prefetch_inst_pc_rel {_q_off}, null, 31", "", has_side_effects=True)
     if w == 0:
         K = (n + 31) // 32
