@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: MIT
+import hashlib
 import importlib.util
+import json
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -8,6 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from safetensors.torch import save_file
 
 from atom.spec_decode.calibration import calibration_identity, validate_calibration
 
@@ -50,8 +53,8 @@ def test_incompatible_or_invalid_profile_is_rejected(field, value):
         validate_calibration(data, identity, width=5, max_batch=4)
 
 
-def identity_of(tmp_path, monkeypatch, **kw):
-    for name in ("config.json", "model.safetensors.index.json"):
+def identity_of(tmp_path, monkeypatch, *, index=True, **kw):
+    for name in ("config.json", "model.safetensors.index.json")[: 1 + index]:
         (tmp_path / name).write_text("{}")
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda device: "gpu")
     config = SimpleNamespace(
@@ -80,6 +83,36 @@ def test_mxfp4_kv_does_not_share_an_fp8_identity(tmp_path, monkeypatch):
     data = {**profile(), "identity": fp8}
     with pytest.raises(ValueError):
         validate_calibration(data, kv_mx, width=5, max_batch=4)
+
+
+def test_identity_without_shard_index_hashes_the_shard_header_map(
+    tmp_path, monkeypatch
+):
+    """A snapshot with its shards but no `model.safetensors.index.json` still
+    has an identity: the map its shard headers build, under its own key. One
+    with the index keeps hashing the index bytes, as profiles were measured."""
+    for shard, name in (("s1", "a.weight"), ("s2", "b.weight")):
+        save_file(
+            {name: torch.zeros(1)},
+            tmp_path / f"{shard}.safetensors",
+            metadata={"format": "pt"},
+        )
+    empty = hashlib.sha256(b"{}").hexdigest()
+    indexed = identity_of(tmp_path, monkeypatch)
+    assert indexed["model_files"] == dict.fromkeys(
+        ("config.json", "model.safetensors.index.json"), empty
+    )
+
+    (tmp_path / "model.safetensors.index.json").unlink()
+    shards_only = identity_of(tmp_path, monkeypatch, index=False)
+    weight_map = {"a.weight": "s1.safetensors", "b.weight": "s2.safetensors"}
+    assert shards_only["model_files"] == {
+        "config.json": empty,
+        "safetensors_weight_map": hashlib.sha256(
+            json.dumps(weight_map, sort_keys=True).encode()
+        ).hexdigest(),
+    }
+    assert {**shards_only, "model_files": indexed["model_files"]} == indexed
 
 
 @pytest.fixture

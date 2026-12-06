@@ -99,40 +99,81 @@ def local_model_dir(model: str) -> str:
 SAFETENSORS_INDEX_NAME = "model.safetensors.index.json"
 
 
-def safetensors_weight_map(model_dir: str | Path) -> dict[str, str]:
-    """Tensor name -> shard file name of the local checkpoint in `model_dir`.
+def safetensors_header(path: str | Path) -> tuple[int, dict[str, Any]]:
+    """`(header length, header)` of the safetensors file `path`: the 8-byte
+    little-endian length and the JSON it prefixes, without reading a tensor.
+    The header is as stored, ``__metadata__`` entry included."""
+    with open(path, "rb") as f:
+        (header_size,) = struct.unpack("<Q", f.read(8))
+        return header_size, json.loads(f.read(header_size))
 
-    Read from `model.safetensors.index.json` when it is there, so a checkpoint
-    that ships one gets exactly its ``weight_map``. A snapshot may hold every
-    shard without the index (a hub cache populated by a download that skipped
-    it): then build the same map from the shards' own headers, without loading
-    a tensor. A name stored in two shards is refused rather than resolved to
-    either, and a directory with neither an index nor a shard raises
-    `FileNotFoundError`, as the missing index did before.
+
+class SafetensorsShards:
+    """The safetensors shards of the local checkpoint in `directory`, and which
+    tensor each one holds.
+
+    The one place that decides between the shard index and the shards
+    themselves. `index` is the ``weight_map`` of `model.safetensors.index.json`,
+    or None when the checkpoint has none (a hub cache populated by a download
+    that skipped it). The shards are the ones the index names, else every
+    ``*.safetensors`` file of the directory. Each shard header is read at most
+    once, and only when asked for: with an index, `weight_map` reads none.
     """
-    model_dir = Path(model_dir)
-    index = model_dir / SAFETENSORS_INDEX_NAME
-    if index.is_file():
-        return json.loads(index.read_text())["weight_map"]
-    weight_map: dict[str, str] = {}
-    for shard in sorted(p.name for p in model_dir.glob("*.safetensors")):
-        with open(model_dir / shard, "rb") as f:
-            (header_size,) = struct.unpack("<Q", f.read(8))
-            header = json.loads(f.read(header_size))
-        for name in header:
-            if name == "__metadata__":
-                continue
-            if name in weight_map:
-                raise ValueError(
-                    f"{name} is stored in both {weight_map[name]} and {shard}"
-                )
-            weight_map[name] = shard
-    if not weight_map:
-        raise FileNotFoundError(
-            f"{model_dir} has neither {SAFETENSORS_INDEX_NAME} nor a "
-            "*.safetensors shard"
+
+    def __init__(self, directory: str | Path):
+        self.directory = Path(directory)
+        index = self.directory / SAFETENSORS_INDEX_NAME
+        self.index: dict[str, str] | None = (
+            json.loads(index.read_text())["weight_map"] if index.is_file() else None
         )
-    return weight_map
+
+    @functools.cached_property
+    def shards(self) -> tuple[str, ...]:
+        if self.index is not None:
+            return tuple(sorted(set(self.index.values())))
+        return tuple(sorted(p.name for p in self.directory.glob("*.safetensors")))
+
+    @functools.cached_property
+    def headers(self) -> dict[str, dict[str, Any]]:
+        """Shard file name -> its tensors' header entries. A shard's
+        ``__metadata__`` (``{"format": "pt"}`` in a torch-saved shard) names
+        no tensor and is left out."""
+        headers = {}
+        for shard in self.shards:
+            _, header = safetensors_header(self.directory / shard)
+            header.pop("__metadata__", None)
+            headers[shard] = header
+        return headers
+
+    @functools.cached_property
+    def weight_map(self) -> dict[str, str]:
+        """Tensor name -> shard file name: exactly the index's ``weight_map``
+        when there is one, else the same map built from the shard headers. A
+        name stored in two shards is refused rather than resolved to either,
+        and a directory with neither an index nor a shard raises
+        `FileNotFoundError`, as the missing index did before."""
+        if self.index is not None:
+            return self.index
+        weight_map: dict[str, str] = {}
+        for shard, header in self.headers.items():
+            for name in header:
+                if name in weight_map:
+                    raise ValueError(
+                        f"{name} is stored in both {weight_map[name]} and {shard}"
+                    )
+                weight_map[name] = shard
+        if not weight_map:
+            raise FileNotFoundError(
+                f"{self.directory} has neither {SAFETENSORS_INDEX_NAME} nor a "
+                "*.safetensors shard"
+            )
+        return weight_map
+
+
+def safetensors_weight_map(model_dir: str | Path) -> dict[str, str]:
+    """Tensor name -> shard file name of the local checkpoint in `model_dir`
+    (`SafetensorsShards.weight_map`)."""
+    return SafetensorsShards(model_dir).weight_map
 
 
 # safetensors dtype tags of unquantized storage.
@@ -155,17 +196,8 @@ def unquantized_layer_keys(model: str) -> frozenset[str]:
     model_dir = local_model_dir(model)
     if not model_dir or not os.path.isdir(model_dir):
         return frozenset()
-    index = os.path.join(model_dir, "model.safetensors.index.json")
-    if os.path.exists(index):
-        with open(index) as f:
-            shards = sorted(set(json.load(f)["weight_map"].values()))
-    else:
-        shards = sorted(n for n in os.listdir(model_dir) if n.endswith(".safetensors"))
     plain, quantized = set(), set()
-    for shard in shards:
-        with open(os.path.join(model_dir, shard), "rb") as f:
-            (header_size,) = struct.unpack("<Q", f.read(8))
-            header = json.loads(f.read(header_size))
+    for header in SafetensorsShards(model_dir).headers.values():
         for name, info in header.items():
             stem, _, leaf = name.rpartition(".")
             if not leaf.startswith("weight"):

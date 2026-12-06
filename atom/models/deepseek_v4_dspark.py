@@ -139,8 +139,10 @@ def _ckpt_index_path(model_path: str) -> str:
 
 
 def _count_dspark_stages(model_path, default: int = 0) -> int:
-    """Count distinct ``mtp.{i}.*`` stages in the checkpoint index.
+    """Count distinct ``mtp.{i}.*`` stages in the checkpoint.
 
+    The tensor names come from the shard index (local, or fetched for a hub
+    id); a local snapshot without the index is read from its shard headers.
     DSpark stores its backbone as ``mtp.0 .. mtp.{N-1}`` in the V4 checkpoint
     (N=3 for V4-Pro-DSpark). We must build exactly N stages or the last stage's
     Markov/confidence-head weights get dropped at load. The HF config's
@@ -990,9 +992,10 @@ class DeepseekV4DSpark(DSparkDraftModel):
         if self.num_stages <= 0:
             raise ValueError(
                 "Could not determine DSpark stage count from the checkpoint at "
-                f"{getattr(config, 'model', None)!r} (no readable "
-                "model.safetensors.index.json holding mtp.{i}.* weights); "
-                "set dspark_num_layers in the config."
+                f"{getattr(config, 'model', None)!r} (neither a readable "
+                "model.safetensors.index.json nor readable *.safetensors shard "
+                "headers name mtp.{i}.* weights); set dspark_num_layers in the "
+                "config."
             )
 
         self.model = _DSparkInner(

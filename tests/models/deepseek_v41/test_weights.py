@@ -13,6 +13,7 @@ from conftest import require_gpu_stack
 from safetensors.torch import save_file
 
 from atom.config import get_hf_config
+from atom.model_loader import weight_utils
 from atom.model_loader.weight_utils import safetensors_weight_map
 from atom.models.deepseek_v41.weights import (
     CheckpointReader,
@@ -128,7 +129,8 @@ def _checkpoint(tmp_path, tensors):
     weight_map = {}
     for i, (name, tensor) in enumerate(tensors.items()):
         shard = f"shard{i}.safetensors"
-        save_file({name: tensor}, tmp_path / shard)
+        # The `__metadata__` entry torch-saved shards carry.
+        save_file({name: tensor}, tmp_path / shard, metadata={"format": "pt"})
         weight_map[name] = shard
     (tmp_path / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": weight_map})
@@ -233,6 +235,64 @@ def test_checkpoint_without_shard_index_maps_from_shard_headers(tmp_path):
         )
 
 
+@pytest.mark.parametrize("indexed", [True, False])
+def test_checkpoint_reader_reads_each_shard_header_once(tmp_path, monkeypatch, indexed):
+    """With or without the index, the map and the shape/dtype check share one
+    read of each shard header."""
+    weights = {f"w{i}.weight": torch.zeros(2, dtype=torch.bfloat16) for i in range(3)}
+    _checkpoint(tmp_path, weights)
+    if not indexed:
+        (tmp_path / "model.safetensors.index.json").unlink()
+    reads = []
+    real = weight_utils.safetensors_header
+
+    def counted(path):
+        reads.append(os.path.basename(path))
+        return real(path)
+
+    monkeypatch.setattr(weight_utils, "safetensors_header", counted)
+    specs = {name: WeightSpec(name, (2,), "BF16") for name in weights}
+    with CheckpointReader(tmp_path, specs) as reader:
+        assert set(reader.weight_map) == set(weights)
+    assert sorted(reads) == [f"shard{i}.safetensors" for i in range(3)]
+
+
+def test_shard_header_map_skips_metadata(tmp_path):
+    """`save_file(..., metadata=...)` -- every torch-saved shard -- adds a
+    `__metadata__` header entry. It names no tensor, so neither the map nor
+    the headers carry it, and the reader does not see an unexpected tensor."""
+    save_file(
+        {"a.weight": torch.zeros(1)},
+        tmp_path / "x.safetensors",
+        metadata={"format": "pt"},
+    )
+    _, raw = weight_utils.safetensors_header(tmp_path / "x.safetensors")
+    assert raw["__metadata__"] == {"format": "pt"}
+    shards = weight_utils.SafetensorsShards(tmp_path)
+    assert shards.index is None
+    assert shards.weight_map == {"a.weight": "x.safetensors"}
+    assert set(shards.headers["x.safetensors"]) == {"a.weight"}
+    with CheckpointReader(tmp_path, {"a.weight": WeightSpec("a.weight", (1,), "F32")}):
+        pass
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_unquantized_layer_keys_from_the_shared_shard_headers(tmp_path, indexed):
+    """`unquantized_layer_keys` reads the same shards, index or not."""
+    _checkpoint(
+        tmp_path,
+        {
+            "model.layers.0.attn.wq.weight": torch.zeros(2, dtype=torch.bfloat16),
+            "model.layers.1.attn.wq.weight": torch.zeros(2).to(torch.float8_e4m3fn),
+            "model.layers.1.attn.wq.scale": torch.ones(1).to(torch.float8_e8m0fnu),
+        },
+    )
+    if not indexed:
+        (tmp_path / "model.safetensors.index.json").unlink()
+    weight_utils.unquantized_layer_keys.cache_clear()
+    assert weight_utils.unquantized_layer_keys(str(tmp_path)) == {"layers.0.attn.wq"}
+
+
 def test_shard_header_map_refuses_duplicates_and_empty_directories(tmp_path):
     with pytest.raises(FileNotFoundError, match="model.safetensors.index.json"):
         safetensors_weight_map(tmp_path)
@@ -243,14 +303,46 @@ def test_shard_header_map_refuses_duplicates_and_empty_directories(tmp_path):
 
 
 def test_dspark_stage_count_without_shard_index(tmp_path):
-    pytest.importorskip("aiter")
+    """The V4 DSpark draft's stage probe. Plain torch at import (see
+    `test_dspark.py`), so the CPU job runs it."""
     from atom.models.deepseek_v4_dspark import _count_dspark_stages
 
     save_file(
         {f"mtp.{i}.attn.wo.weight": torch.zeros(1) for i in (0, 1, 2)},
         tmp_path / "model-00001-of-00001.safetensors",
+        metadata={"format": "pt"},
     )
     assert _count_dspark_stages(str(tmp_path), default=0) == 3
+    assert _count_dspark_stages(str(tmp_path / "absent"), default=5) == 5
+
+
+@pytest.mark.parametrize(
+    "stored, bf16",
+    [
+        ({"weight": torch.zeros(2, 2, dtype=torch.bfloat16)}, True),
+        (
+            {
+                "weight": torch.zeros(2, 2).to(torch.float8_e4m3fn),
+                "scale": torch.ones(1, 1).to(torch.float8_e8m0fnu),
+            },
+            False,
+        ),
+    ],
+)
+def test_v4_wo_a_probe_without_shard_index(tmp_path, stored, bf16):
+    """V4's (target and DSpark draft) wo_a probe picks BF16 vs FP8+scale
+    parameters. Without the index it reads the shard headers: answering
+    "not BF16" for a BF16 `wo_a` would build FP8+scale params over it."""
+    from aiter_stub import atom_without_aiter
+
+    save_file(
+        {f"layers.0.attn.wo_a.{leaf}": t for leaf, t in stored.items()},
+        tmp_path / "model-00001-of-00001.safetensors",
+        metadata={"format": "pt"},
+    )
+    with atom_without_aiter() as import_module:
+        deepseek_v4 = import_module("atom.models.deepseek_v4")
+        assert deepseek_v4._wo_a_is_bf16_on_disk(str(tmp_path)) is bf16
 
 
 def _mapping_perms(tensor):
