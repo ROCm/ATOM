@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
+from atom.model_engine.per_request_state import STATE_MODEL_TYPES, state_rebuild
 from atom.model_ops.attentions.mha_kv_pool import MhaKvPool
 from atom.model_ops.attentions.pool_layout.paged_state_copy import plan_segmented_copy
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import Pool
@@ -653,7 +654,9 @@ def test_checkpoint_addresses_are_each_units_regions_by_address(
     assert (descriptor.numpy() == want).all()
 
 
-def _config(arch="DSparkMiniMaxDraftModel", window=4096, *, on=True):
+def _config(
+    arch="DSparkMiniMaxDraftModel", window=4096, *, on=True, model_type="minimax_m3"
+):
     """An M3.1 TP1 config with a DSpark draft; ``on``: `draft_window_state`."""
     draft = SimpleNamespace(
         architectures=[arch], sliding_window=window, num_key_value_heads=4
@@ -667,13 +670,70 @@ def _config(arch="DSparkMiniMaxDraftModel", window=4096, *, on=True):
         enable_rapidserve=False,
         kv_transfer_config={},
         decode_context_parallel_size=1,
-        hf_config=SimpleNamespace(architectures=["MiniMaxM3ForCausalLM"]),
+        hf_config=SimpleNamespace(
+            architectures=["MiniMaxM3ForCausalLM"], model_type=model_type
+        ),
     )
 
 
 def test_the_m31_draft_keeps_its_window_as_state_when_asked():
     assert dw.draft_window(_config()) == M31
     assert dw.draft_window_refusal(_config()) is None
+
+
+def test_a_prefill_rebuilds_the_state_by_writing_the_ring():
+    assert state_rebuild(_config()).tokens == M31.ring_tokens
+    assert state_rebuild(_config(on=False)) is None
+
+
+def test_a_resume_reads_back_the_window_of_a_rebuilt_state():
+    """A checkpoint is on a block boundary, on the window's read page grid."""
+    assert M31.block_size % M31.read_page == 0 and M31.window % M31.read_page == 0
+    assert state_rebuild(_config()).read_tokens == M31.window < M31.ring_tokens
+
+
+@pytest.mark.parametrize("boundary_blocks", [1, 7, 40])
+def test_the_draft_reads_from_a_rebuilt_checkpoint_only_rows_the_rebuild_wrote(
+    boundary_blocks,
+):
+    """The draft's own window read (`_window_rows`), from a resume on a block
+    boundary of a state rebuilt at b: from b + `read_tokens` on (the checkpoint
+    floor) it reads no row before b; one block lower it would."""
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        dspark = load("atom.models.minimax_m3.dspark")
+    block, read = M31.block_size, state_rebuild(_config()).read_tokens
+    b = boundary_blocks * block
+    rows = M31.lookahead + 2  # a resumed forward's first rows, from its resume point
+
+    def first_row_read(pos: int) -> int:
+        pages = (pos + rows) // 16 + 2
+        tables = torch.empty(rows, pages, dtype=torch.int32)
+        dspark._window_rows(
+            torch.arange(2 * pages, dtype=torch.int32),
+            torch.tensor([pos + rows], dtype=torch.int32),
+            torch.arange(pos, pos + rows),
+            torch.zeros(rows, dtype=torch.int64),
+            M31.window,
+            rows,
+            torch.empty(rows, dtype=torch.int64),
+            tables,
+            torch.empty(rows, dtype=torch.int32),
+        )
+        return int(tables[:, 0].min()) * 16
+
+    for pos in range(b + read, b + read + M31.ring_tokens, block):
+        assert first_row_read(pos) >= b, pos
+    assert first_row_read(b + read - block) < b
+
+
+@pytest.mark.parametrize("model_type", sorted(STATE_MODEL_TYPES))
+def test_a_target_holding_its_own_state_rebuilds_none(model_type):
+    """A fresh slot holds none of the target's history."""
+    config = _config(model_type=model_type)
+    assert dw.draft_window(config) == M31
+    assert state_rebuild(config) is None
 
 
 def test_the_draft_keeps_its_pages_by_default():
@@ -752,10 +812,12 @@ def test_the_store_or_no_offload_tier_keeps_the_window(kv_transfer_config):
     assert dw.draft_window_refusal(_transferring(kv_transfer_config)) is None
 
 
-def test_the_minimax_landing_is_refused(monkeypatch):
-    """The head-cut staging and landing move PAGE units only."""
+def test_the_minimax_landing_keeps_the_window(monkeypatch):
+    """The head-cut staging and landing move the PAGEs; the ring goes as slot
+    regions beside them, in or out of a send process."""
     monkeypatch.setenv("ATOM_PD_MINIMAX_LANDING", "1")
-    assert "ATOM_PD_MINIMAX_LANDING" in dw.draft_window_refusal(_transferring(PRODUCER))
+    monkeypatch.setenv("ATOM_PD_SEND_PROCESS", "1")
+    assert dw.draft_window_refusal(_transferring(PRODUCER)) is None
 
 
 @pytest.mark.parametrize(
