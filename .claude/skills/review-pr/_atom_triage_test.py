@@ -71,13 +71,70 @@ def test_one_classifier_decides_every_reader(path, want, tmp_path):
     """kind() is the one answer, and depth (rules.json) and the validation triage
     (validation_requirement.json) give it: product code is Standard and runtime;
     build is runtime but Quick; prose and tests are neither."""
-    assert _atom_triage.kind(path) == want
+    assert _atom_triage.kind(path).type == want
     assert _atom_triage.depth(files(path, 1), [])[0] == (
         "Standard" if want == "product" else "Quick"
     )
     facts, _ = _atom_triage.validation({path: {"status": "M"}}, tmp_path)
     assert facts["families"] == [want]
     assert facts["required"] is (want in ("build", "product"))
+
+
+# Every path classification triage.py's families read is kind()'s areas.
+AREAS = [
+    ("atom/config.py", {"atom", "tier1", "python", "kernel-source"}),
+    (
+        "atom/model_ops/attentions/x.py",
+        {
+            "atom",
+            "tier2",
+            "model-construction",
+            "common-path",
+            "engine",
+            "triton",
+            "python",
+            "kernel-source",
+        },
+    ),
+    (".claude/skills/review-pr/triage.py", {"skill-source", "python", "kernel-source"}),
+    (".claude/skills/review-pr/run_one.sh", {"skill-source", "temp-script"}),
+    ("atom/plugin/vllm/x.cu", {"atom", "plugin", "triton", "kernel-source"}),
+    ("atom/kv_transfer/offload/x.txt", {"atom", "kv-transfer"}),
+    ("atom/connectors/mooncake_x.txt", {"atom", "kv-transfer"}),
+    (
+        "atom/models/glm52/mono/k.py",
+        {
+            "atom",
+            "models",
+            "model-construction",
+            "engine",
+            "flydsl",
+            "model-code",
+            "python",
+            "kernel-source",
+        },
+    ),
+    ("atom/process_env.py", {"atom", "process-env-module", "python", "kernel-source"}),
+    ("atom/utils/envs.py", {"atom", "env-registry", "python", "kernel-source"}),
+    ("atom/configs/k.py", {"atom", "configs", "python", "kernel-source"}),
+    ("runperf_x", {"temp-script"}),
+    ("docs/a.md", set()),
+]
+
+
+@pytest.mark.parametrize("path, want", AREAS)
+def test_one_classifier_names_every_area(path, want):
+    """kind()'s areas: the directories and names triage.py's families are keyed on."""
+    assert _atom_triage.kind(path).areas == frozenset(want)
+
+
+def test_the_skills_own_source_is_code_and_not_content_scanned(tmp_path):
+    """The skill's source is code (kind's type), and it quotes the tokens the content
+    families look for, so its added lines are not scanned: one answer, kind()'s."""
+    assert _atom_triage.kind(".claude/skills/x/m.py").type == "product"
+    _, facts = scoped(tmp_path, [".claude/skills/x/m.py"], line="x = cast(y, fp8)\n")
+    assert "fp8-quant" not in facts["families"]
+    assert "product-code" in facts["families"]
 
 
 def test_a_diff_of_prose_alone_is_text_only():
@@ -208,19 +265,19 @@ def test_a_finding_on_an_oddly_named_file_is_in_the_prs_scope(tmp_path):
 
 
 def test_content_families_read_an_oddly_named_files_lines_from_git(tmp_path):
-    """A file's added lines are git's, path by path: a process-environment write in a
-    file named with a space still derives J1."""
-    _, facts = scoped(tmp_path, ODD[:1], line='os.environ["X"] = "1"\n')
-    assert "J1" in facts["rules"]
+    """A file's added lines are read from git's blobs, path by path: an fp8 cast in a
+    file named with a space still derives C1."""
+    _, facts = scoped(tmp_path, ODD[:1], line="x = cast(y, fp8)\n")
+    assert "C1" in facts["rules"]
 
 
-def test_a_files_lines_are_exactly_its_hunks_lines(tmp_path):
-    """changed_lines: the added and deleted lines of the path alone, no header line."""
+def test_a_files_added_lines_are_its_head_blobs_lines_the_base_lacks(tmp_path):
+    """new_lines: the lines of the path's head blob its base blob does not hold as
+    often, read from git's blobs of that path alone."""
     work = scoped_pr.scoped(tmp_path, {ODD[0]: "x = 1\ny = 2\n", "atom/b.py": "z\n"})
     kept = json.loads((work / "scope.json").read_text(encoding="utf-8"))
     root, base, head = kept["root"], kept["merge_base"], kept["head"]
-    got = triage.changed_lines(root, base, head, ODD[0])
-    assert got == (["x = 1", "y = 2"], ["a"])
+    assert triage.new_lines(root, base, head, ODD[0]) == ["x = 1", "y = 2"]
 
 
 def test_the_counts_are_gits_numstat_a_rename_included(tmp_path):

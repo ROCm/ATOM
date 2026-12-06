@@ -31,9 +31,9 @@ disagreement between this file and the deriver is caught.
 | `scheduledbatch-mutation`             | H1 |
 | `batch-consumer-purity`               | H2 |
 | `production-kernel-belongs-in-aiter`  | E4 |
-| `parallel-linear-missing-prefix`      | B7 |
+| `model-construction-code`             | B7 |
 | `stateful-prefix-cache`               | I1 |
-| `process-env-write`                   | J1 |
+| `atom-process-code`                   | J1 |
 | `atom-env-var-outside-registry`       | N1 |
 | `new-env-var-defaults-off`            | N2 |
 | `model-specific-logic-in-common-path` | N3 |

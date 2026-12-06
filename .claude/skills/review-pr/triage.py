@@ -9,139 +9,33 @@ the model reads ~12 instead of all of them.  Conservative: when a type cannot be
 structurally it is INCLUDED, never dropped.
 
 Its input is git's, never pr.diff: the PR's files and their status are scope.json's
-(_scope.py, git's `-z` lists), each file's added and deleted lines git's diff of that path
-alone, its comments and imports `tokenize` and `ast` over the blobs git holds at the
-merge base, the head and the merged tree (applies.json). pr.diff is the text the agents
-read; nothing here opens it.
+(_scope.py, git's `-z` lists); each file's added lines the lines of its head blob that its
+base blob does not hold as often, its comments and imports `tokenize` and `ast` over the
+blobs git holds at the merge base, the head and the merged tree (applies.json). No diff
+text is read: pr.diff is the text the agents read, and nothing here opens it. Every path
+is classified by `_atom_triage.kind`, the one classifier: its type and its areas.
 """
 import ast, collections, io, json, re, sys, pathlib, tokenize
 from collections import OrderedDict
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _atom_triage  # ATOM-only and linted: file type, family K, depth, STEPn sections
-import _panel  # git with no inherited config
 import _scope  # the PR's files and their blobs, from git
-
-# ATOM's backbone table (spec S7.2 / the original SKILL.md's Step 4 table). Unlike
-# aiter, ATOM's Tier 1 is not "import chain" -- ATOM has no module whose breakage kills
-# `import atom` the way `aiter/jit/core.py` does. Tier 1 here means "runs on every
-# forward pass" or "base class shared by more than one model family"; see TIER1 below,
-# which names the three files that meet that bar.
-#
-# Entries ending in "/" are DIRECTORY prefixes, not files -- `atom/models/deepseek_v4.py`
-# became the package `atom/models/deepseek_v4/` on origin/main sometime after this table
-# was written, and `p in TIER`'s exact-equality match can never match a path inside a
-# package, so that entry was a backbone file the corefiles gate would never demand an
-# assessment for (measured: `git log --since=2026-04-27 --name-only ... origin/main --
-# atom/` shows zero commits can touch the literal path `atom/models/deepseek_v4.py` on
-# today's tree). `_tier_hit` below matches a directory entry by prefix; exact-file entries
-# are unaffected. The four directories added here are the hottest paths that same
-# six-month `git log` turned up with NOTHING in TIER: atom/model_ops/attentions (396
-# commits, only the single file aiter_mla.py was covered), atom/model_ops/v4_kernels
-# (138), atom/models/deepseek_v41 (165), and atom/models/deepseek_v4 (115, the package
-# that replaced the dead file). atom/plugin/sglang (328) and atom/plugin/vllm (323) were
-# also hot but are deliberately NOT here -- see the plugin-bridge comment in derive().
-TIER1 = ("atom/model_engine/model_runner.py", "atom/config.py",
-         "atom/models/deepseek_v2.py")
-# Tier 2: ops shared across more than one model family, where a correctness bug silently
-# produces wrong results for every user of that op (SKILL.md Q3). attentions/ and
-# v4_kernels/ are clean fits: both are imported by deepseek_v4, deepseek_v41 and (for
-# attentions/) qwen4_exp -- distinct production model families sharing one dispatch.
-# deepseek_v4/ and deepseek_v41/ are a softer fit -- each is one model's own
-# implementation, not an op several families share -- but deepseek_v4.py was already
-# carried here before it became a package (see table above), on the same reasoning this
-# keeps: a bug in a single model's backbone file is still silent-wrong-answer for every
-# user of THAT model, and these two are among the highest-churn files in the whole tree
-# (115 and 165 commits respectively, more than every current Tier 2 entry except moe.py).
-# Classifying them Tier 3 ("model-specific") would be literally defensible by SKILL.md's
-# Q1-Q3 but would mean the corefiles gate never requires an assessment for either --
-# which is exactly the coverage hole this fix exists to close. Calibrating this line
-# more precisely is P1's job (see spec S7).
-TIER2 = ("atom/model_ops/moe.py", "atom/model_engine/scheduler.py",
-         "atom/model_ops/attention_mla.py", "atom/model_ops/attentions/",
-         "atom/model_ops/linear.py", "atom/model_ops/attention_mha.py",
-         "atom/model_ops/layernorm.py",
-         "atom/models/deepseek_v4/", "atom/models/deepseek_v41/",
-         "atom/model_ops/v4_kernels/")
-TIER = TIER1 + TIER2
-
-
-def _tier_hit(p, entries):
-    """True when path `p` is one of `entries` -- an exact file, or under a directory
-    entry (one ending in "/"). Exact-file entries still require exact equality, so a
-    file that merely starts with another file's name as a prefix does not false-hit."""
-    return any(p == e or (e.endswith("/") and p.startswith(e)) for e in entries)
-
 
 def scoped_files(scope_path):
     """`rules`' input: the PR's files as _scope.py recorded them (scope.json `files`,
-    git's own list, read from `-z` output), each with its added and deleted lines from
-    git's diff of that path alone, its added-line count git's, and the comments new in
-    it (a Python file's, by tokenize over its blobs); None when git could not name
-    them. A name with a space, or one git quotes, is as it is."""
+    git's own list, read from `-z` output), each with its added lines (new_lines, from
+    git's blobs of that path), its added-line count git's numstat, its Kind, and the
+    comments new in it (a Python file's, by tokenize over its blobs); None when git
+    could not name them. A name with a space, or one git quotes, is as it is."""
     kept = json.loads(pathlib.Path(scope_path).read_text(encoding="utf-8"))
     if kept.get("files") is None:
         return None
     out = OrderedDict()
     for path, change in kept["files"].items():
-        add, dele = changed_lines(kept["root"], kept["merge_base"], kept["head"], path)
-        out[path] = {"add": add, "del": dele, "new": change["status"] == "A",
-                     "added": change["additions"],
-                     "comments": new_comments(kept["root"], kept["merge_base"], kept["head"], path)}
-    return out
-
-
-def changed_lines(root, base, head, path):
-    """(added, deleted) lines of one file between two commits: git's diff of that path
-    alone (a literal pathspec, no context), the lines after its first hunk header. A
-    renamed file's diff alone is its whole content added."""
-    raw = _panel.git(root, "diff", "-U0", "--no-ext-diff", "--no-textconv", "--no-color",
-                     base, head, "--", f":(literal){path}")
-    add, dele, body = [], [], False
-    for line in raw.decode("utf-8", "replace").split("\n"):
-        if line.startswith("@@"):
-            body = True
-        elif body and line.startswith("+"):
-            add.append(line[1:])
-        elif body and line.startswith("-"):
-            dele.append(line[1:])
-    return add, dele
-
-
-def _calls(src, name):
-    """Argument text of each `name(...)` call, paren-balanced.
-
-    A regex with `[^)]*` stops at the first close paren, so `tl.load(p, mask=(a<b),
-    other=0.0)` reads as having no `other=` -- 20 of the 195 Triton PRs in the corpus
-    contain exactly that shape."""
-    out, i, key = [], 0, name + "("
-    while True:
-        j = src.find(key, i)
-        if j < 0:
-            return out
-        k, depth = j + len(key), 1
-        while k < len(src) and depth:
-            if src[k] == "(":
-                depth += 1
-            elif src[k] == ")":
-                depth -= 1
-            k += 1
-        out.append(src[j + len(key):k - 1])
-        i = k
-
-
-def ctor_missing_kwarg(src, classnames, kwarg):
-    """Names of `classnames` constructor calls in `src` whose paren-balanced argument
-    text does not mention `kwarg`.
-
-    Reuses `_calls`'s paren-balancing (a plain `[^)]*` regex stops at the first close
-    paren, which a multi-line constructor call with nested parens -- e.g. a
-    `quant_config=quant_config` kwarg right before the real close -- breaks silently)."""
-    out = []
-    for name in classnames:
-        for args in _calls(src, name):
-            if not re.search(r"\b" + kwarg + r"\s*=", args):
-                out.append(name)
+        rev = (kept["root"], kept["merge_base"], kept["head"], path)
+        out[path] = {"add": new_lines(*rev), "new": change["status"] == "A",
+                     "added": change["additions"], "comments": new_comments(*rev)}
     return out
 
 
@@ -158,10 +52,9 @@ def triton_families(add):
     B2 already names something else entirely ("decode/prefill phase classified by size
     proxy"), so porting aiter's B2 here would collide. T1 alone carries the citation."""
     fams = []
-    loads, stores = _calls(add, "tl.load"), _calls(add, "tl.store")
-    unmasked = [c for c in loads + stores if "mask=" not in c]
-    no_other = [c for c in loads if "mask=" in c and "other=" not in c]
-    if unmasked or no_other:
+    # T1 asks about every masked load and store the diff adds; whether a call's mask and
+    # `other=` are right is the reviewer's to read, not a text scan's.
+    if re.search(r"\btl\.(?:load|store)\(", add):
         fams.append(("triton-mask-bounds", "T1"))
     # T4 (AMD launch knobs hardcoded ACROSS archs -- waves_per_eu/matrix_instr_nonkdim/kpack)
     # is deliberately excluded from this family: zero hits for those three names in the
@@ -179,32 +72,6 @@ def triton_families(add):
     if re.search(r"grid\s*=\s*lambda|tl\.program_id", add):
         fams.append(("triton-grid-map", "T6"))
     return fams
-
-
-def is_comment_line(line):
-    s = line.strip()
-    return (not s) or s.startswith(("#", "//", "/*", "*", '"""', "'''"))
-
-
-def strip_trailing_comment(line):
-    out, quote = [], None
-    i = 0
-    while i < len(line):
-        ch = line[i]
-        if quote:
-            if ch == "\\":
-                out.append(line[i:i + 2])
-                i += 2
-                continue
-            if ch == quote:
-                quote = None
-        elif ch in "\"'":
-            quote = ch
-        elif ch == "#" or line[i:i + 2] == "//":
-            break
-        out.append(ch)
-        i += 1
-    return "".join(out).rstrip()
 
 
 LAUNCH_KNOB = re.compile(r"\b(waves_per_eu|matrix_instr_nonkdim|kpack|num_stages|"
@@ -242,9 +109,8 @@ def hardcoded_launch_knob(files):
     instance of the defect T8 is scoped to -- so `num_stages=` is stripped out wherever
     it occurs inside a `tl.range(...)` call before the keyword search runs."""
     for path, f in files.items():
-        if not path.endswith(".py"):
-            continue
-        if "/configs/" in path or _atom_triage.is_test(path):
+        kind = _atom_triage.kind(path)
+        if "python" not in kind.areas or "configs" in kind.areas or kind.type == "test":
             continue
         for line in f["add"]:
             if line.strip().startswith("#"):
@@ -286,28 +152,6 @@ def hardcoded_launch_knob(files):
 BIG_FILES, BIG_ADDED = 11, 500
 
 
-PROCESS_ENV_MODULE = "atom/process_env.py"
-# Out of J1's scope: plugin code runs inside a host engine's process (vLLM, SGLang), whose
-# environment ATOM does not own; tests/test_process_env_rule.py does not scan it either.
-PLUGIN_PREFIX = "atom/plugin/"
-# Every way of writing os.environ (or the C environment under it) by its `os.` spelling;
-# a write through an alias is left to the tree's own CPU test, tests/test_process_env_rule.py.
-# The subscript cannot span a `]` past one nested level, so `cache[os.environ["K"]] = v` and
-# `f(os.environ["A"], x[0]=1)` read os.environ rather than write it; any augmented operator.
-PROCESS_ENV_WRITE = re.compile(
-    r"\bos\.environ\s*\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*\]\s*[+\-*/%|&^]?=(?!=)"
-    r"|\bos\.environ\s*\|="
-    r"|\bos\.environ\.(?:setdefault|update|pop|popitem|clear)\("
-    r"|\bdel\s+os\.environ\b"
-    r"|\bos\.(?:putenv|unsetenv)\(")
-
-
-def process_env_writes(lines):
-    """The lines that write the process environment, comments excluded."""
-    return [l for l in lines
-            if not is_comment_line(l) and PROCESS_ENV_WRITE.search(strip_trailing_comment(l))]
-
-
 def coverage_line(files):
     """One line for the card: whether a single pass can cover this diff."""
     return "  coverage: " + coverage_text(files)
@@ -318,7 +162,7 @@ def coverage_text(files):
     # Both counts exclude tests, for the same reason and so they cannot disagree: a diff
     # of three source files and nine test files is three files of review surface, and
     # counting the nine would flag exactly the PRs that are best covered.
-    code = {path: f for path, f in files.items() if not _atom_triage.is_test(path)}
+    code = {path: f for path, f in files.items() if _atom_triage.kind(path).type != "test"}
     nf = len(code)
     na = sum(f["added"] for f in code.values())
     if nf <= BIG_FILES and na <= BIG_ADDED:
@@ -341,9 +185,15 @@ def derive(files, title=""):
 
     Deliberately small: a family that fires on everything teaches the reviewer
     that the list is noise, which is worse than a list that is short. Each
-    family here is one a path or an added line can decide on its own.
+    family here is one a path or an added line can decide on its own. Every path is
+    classified by _atom_triage.kind: a family keyed on a path names one of its areas.
     """
     paths = list(files)
+    kinds = {p: _atom_triage.kind(p) for p in paths}
+
+    def area(name):
+        return any(name in k.areas for k in kinds.values())
+
     # The content scan must not read this skill's own source. rules.md and SKILL.md quote
     # the trigger tokens they describe -- `num_warps`, `fp8_e8m0`, `tl.program_id` -- so a
     # diff that only edits the reviewer made the reviewer derive the dtype, GPU-buffer,
@@ -351,33 +201,31 @@ def derive(files, title=""):
     # ATOM#2762, none applicable. Noise a worker can mistake for a real finding, paid on
     # every PR that touches the skill. Prose about a token is not a use of it: REVIEW.md's
     # "instead of calling aiter." derived aiter-dep for a diff that calls nothing.
-    add = "\n".join(
-        l
-        for path, f in files.items()
-        if not path.startswith(".claude/") and not _atom_triage.is_prose(path)
-        for l in f["add"]
-    )
+    scanned = [p for p, k in kinds.items()
+               if k.type != "prose" and "skill-source" not in k.areas]
+    add = "\n".join(l for p in scanned for l in files[p]["add"])
     t = []
     def hit(name, rules): t.append((name, rules))
 
     # By file type, not directory (_atom_triage.py): a diff with no code in it -- docs,
     # recipes, config, the skill's own prose -- has no surface for any code family, but
-    # docs can lie and every PR has squash text. A `.py` under `.claude/` is code.
+    # docs can lie and every PR has squash text. A `.py` under `.claude/` is code (its
+    # type), whose lines the content scan above does not read (its skill-source area).
     if _atom_triage.text_only(paths):
         return [("text-only", "K1 K2")]
 
-    if any(_tier_hit(p, TIER1) for p in paths):
+    if area("tier1"):
         hit("tier1-every-request", "STEP4 A2 D4")
-    elif any(_tier_hit(p, TIER) for p in paths):
+    elif area("tier2"):
         hit("tier2-shared-op", "A1 A2 B6")
-    # atom/plugin/sglang and atom/plugin/vllm are NOT in TIER even though the same
+    # atom/plugin/sglang and atom/plugin/vllm are in no tier area even though the same
     # six-month git log shows them hotter than every Tier 2 entry (328 and 323 commits).
     # SKILL.md's own Q4 classifies a plugin bridge file as Tier 3 ("HIGH VISIBILITY --
     # only plugin users are affected"), not Tier 1/2, and this family already exists and
-    # fires on exactly these paths. Adding them to TIER would make a plugin PR derive
+    # fires on exactly these paths. Adding them to a tier would make a plugin PR derive
     # both tier2-shared-op and plugin-bridge for the same reason, which is double-firing,
     # not double coverage -- plugin-bridge already carries E2/E3, the rules that cover it.
-    if any(p.startswith("atom/plugin/") for p in paths):
+    if area("plugin"):
         hit("plugin-bridge", "E2 E3")
     if re.search(r"from aiter import|import aiter\b|aiter\.", add):
         hit("aiter-dep", "E1 B5")
@@ -391,7 +239,7 @@ def derive(files, title=""):
         hit("ep-tp-shapes", "A3 B2")
     if re.search(r'os\.environ\.get\(\s*["\']ATOM_', add):
         hit("env-var-registry", "HK5")
-    if any(p.endswith(".sh") or re.search(r"(^|/)(runperf|test_local_)", p) for p in paths):
+    if area("temp-script"):
         hit("temp-script", "HK1")
     if re.search(r"#\s*(TODO|FIXME)|raise NotImplementedError", add, re.M):
         hit("incomplete-code", "HK4")
@@ -412,8 +260,7 @@ def derive(files, title=""):
     # to also match a sentinel comparison or a tracking-dict mutation -- the path
     # itself routed nowhere. A PR anywhere under these two directories should be
     # asked about all three regardless of what its diff lines look like.
-    if any("atom/kv_transfer/offload" in p or "atom/kv_transfer/disaggregation" in p
-           or "mooncake" in p for p in paths):
+    if area("kv-transfer"):
         hit("kv-transfer", "A4 D10 F2")
 
     # mesh-routing -- pure path trigger. atom/mesh/src (288 commits since 2026-04-27)
@@ -422,7 +269,7 @@ def derive(files, title=""):
     # (a load-tracking guard, a sticky DP-affinity rank) applied on the
     # non-streaming branch but silently skipped on the streaming branch of the
     # same dispatch function.
-    if any(p.startswith("atom/mesh/src/") for p in paths):
+    if area("mesh"):
         hit("mesh-routing", "A5")
 
     # openai-entrypoint -- pure path trigger. atom/entrypoints/openai (170 commits
@@ -433,7 +280,7 @@ def derive(files, title=""):
     # standalone router) and B6 (ATOM#2041 -- a rejected request is routed through
     # the ADD dispatch branch, which never touches _seq_id_to_callback, so the
     # online client's callback is never invoked and the SSE stream hangs forever).
-    if any(p.startswith("atom/entrypoints/openai/") for p in paths):
+    if area("openai-entrypoint"):
         hit("openai-entrypoint", "A1 B6")
 
     # flydsl-unbounded-descriptor -- pure path trigger. atom/mono/ (plus the model-specific
@@ -443,11 +290,10 @@ def derive(files, title=""):
     # a ragged/row-addressed candidate row). Deliberately narrow: `atom/mono/` paths were
     # ~1.4% of commits over the trailing six months (16/1181), so this family should land
     # on roughly that share of a PR sample -- nowhere near the distribution's 35% ceiling.
-    if any(p.startswith("atom/mono/") or re.match(r"atom/models/[^/]+/mono/", p)
-           for p in paths):
+    if area("flydsl"):
         hit("flydsl-unbounded-descriptor", "D11")
     if (re.search(r"\.item\(\)|\.tolist\(\)", add) or re.search(r'\.to\(\s*["\']cpu["\']\s*\)', add)) \
-            and any(p.endswith("model_runner.py") or ("/models/" in p and p.endswith(".py")) for p in paths):
+            and area("model-code"):
         hit("cpu-gpu-sync", "G2")
     # G1/G1b previously had no derive() trigger at all -- confirmed on ATOM#1369 (fires
     # neither). G1 now carries two citations pointing in opposite directions (#1369,
@@ -464,7 +310,7 @@ def derive(files, title=""):
             or re.search(r"\b(batch|prev_batch)\.\w+\s*\[[^\]]*\]\s*=", add) \
             or re.search(r"\b(batch|prev_batch)\.\w+\s*(\+=|-=)", add):
         hit("scheduledbatch-mutation", "H1")
-    if any(p.endswith("model_runner.py") for p in paths) and re.search(r"\bbatch\.\w+\s*=(?!=)", add):
+    if area("model-runner") and re.search(r"\bbatch\.\w+\s*=(?!=)", add):
         hit("batch-consumer-purity", "H2")
 
     # E4 -- "a production kernel/dispatch belongs in aiter, not ATOM", from the
@@ -480,30 +326,27 @@ def derive(files, title=""):
     # does not also claim this family.
     new_kernel_files = [
         p for p, f in files.items()
-        if f["new"] and p.endswith((".py", ".cu", ".cuh", ".hip"))
+        if f["new"] and "kernel-source" in kinds[p].areas
         and re.search(r"@triton\.jit|__global__\s+\w", "\n".join(f["add"]))
         and not re.search(r"from aiter import|import aiter\b|aiter\.", "\n".join(f["add"]))
     ]
     new_dispatch_envvar = any(
-        ("atom/model_ops/" in p or "atom/models/" in p)
+        "model-construction" in kinds[p].areas
         and re.search(r'os\.environ\.get\(\s*["\']ATOM_', "\n".join(f["add"]))
         for p, f in files.items()
     )
     if new_kernel_files or new_dispatch_envvar:
         hit("production-kernel-belongs-in-aiter", "E4")
 
-    # parallel-linear-missing-prefix -- B7, anchored on ATOM#755 (954a66f8c): a
-    # ColumnParallelLinear built with no prefix= queries get_layer_quant_config("") and
-    # silently falls through to the global quant spec instead of the checkpoint's own
-    # exclude-layer config. Scoped to atom/models/ and atom/model_ops/ (model-construction
-    # code) so this does not fire on the LinearBase/ColumnParallelLinear class definitions
-    # themselves, which legitimately have no caller-side prefix= to omit.
-    PARALLEL_LINEAR_CLASSES = ("ColumnParallelLinear", "RowParallelLinear",
-                               "ReplicatedLinear", "MergedColumnParallelLinear",
-                               "QKVParallelLinear")
-    if any(p.startswith(("atom/models/", "atom/model_ops/")) for p in paths) \
-            and ctor_missing_kwarg(add, PARALLEL_LINEAR_CLASSES, "prefix"):
-        hit("parallel-linear-missing-prefix", "B7")
+    # model-construction-code -- B7, anchored on ATOM#755 (954a66f8c): a ColumnParallelLinear
+    # built with no prefix= queries get_layer_quant_config("") and silently falls through
+    # to the global quant spec instead of the checkpoint's own exclude-layer config. Keyed
+    # on the path alone (product code under atom/models/ or atom/model_ops/): no reading
+    # of a diff's text can tell which constructor call lacks the kwarg -- a call spans
+    # hunks, and another call's `prefix=` reads as its own -- so the reviewer is asked
+    # about every parallel-linear constructor there, by rules.md's B7 body.
+    if any(k.type == "product" and "model-construction" in k.areas for k in kinds.values()):
+        hit("model-construction-code", "B7")
 
     # stateful-prefix-cache -- I1, pure path trigger. Anchored on issue #1417 / fix PR
     # #1423 (081045f6a) / follow-up PR #1573: DeepSeek-V4's SWA ring lived outside the
@@ -514,27 +357,21 @@ def derive(files, title=""):
     # backends, and the plugin bridges both #1423 and its #1573 follow-up had to touch) --
     # a PR touching any of them is exactly the set this rule needs asked about, regardless
     # of what its added lines look like.
-    STATEFUL_CACHE_PATHS = (
-        "atom/model_engine/state_cache.py", "atom/model_engine/state_pool.py",
-        "atom/model_engine/state_runtime.py", "atom/model_engine/page_unit_checkpoint.py",
-        "atom/model_engine/block_manager.py", "atom/model_ops/attentions/gdn_attn.py",
-        "atom/model_ops/attentions/deepseek_v4_attn.py",
-        "atom/plugin/sglang/deepseek_v4_bridge.py", "atom/plugin/vllm/deepseek_v4_bridge.py",
-    )
-    if any(p in STATEFUL_CACHE_PATHS for p in paths):
+    if area("stateful-cache"):
         hit("stateful-prefix-cache", "I1")
 
-    # process-env-write -- J1, the iron rule (user, 2026-12-01): product code under atom/
+    # atom-process-code -- J1, the iron rule (user, 2026-12-01): product code under atom/
     # must not leave the process environment changed. Anchored on hi_contract.py's check(),
     # whose unrestored os.environ.setdefault("FLYDSL_GPU_ARCH", ...) leaked into the M3 mono
     # tests that ran after it in one process; 34 failed once pytest-xdist split them apart.
-    # atom/process_env.py is exempt: scoped_env(), the entrypoint setups and the one named
-    # exception, the forms the rule allows, are the only writes that belong there. atom/plugin/ is out of
-    # scope: it runs inside a host engine's process, which ATOM does not own.
-    if any(process_env_writes(f["add"]) for p, f in files.items()
-           if p.startswith("atom/") and p != PROCESS_ENV_MODULE
-           and not p.startswith(PLUGIN_PREFIX)):
-        hit("process-env-write", "J1")
+    # Keyed on the path alone: a line-by-line text scan read a write inside a string as a
+    # write and missed one after `//`; the tree's CPU test, tests/test_process_env_rule.py,
+    # is what enforces the rule, and the reviewer reads rules.md's J1 body against every
+    # such file. atom/process_env.py is exempt (home of the allowed forms); atom/plugin/ is
+    # out of scope: it runs inside a host engine's process, which ATOM does not own.
+    if any(k.type == "product" and "atom" in k.areas and "plugin" not in k.areas
+           and "process-env-module" not in k.areas for k in kinds.values()):
+        hit("atom-process-code", "J1")
 
     # P1-P5 -- ATOM's own directory contract (rules.md section P), not a correctness defect
     # family: a misplaced file doesn't compute a wrong answer, it violates how ATOM is meant
@@ -555,13 +392,11 @@ def derive(files, title=""):
     # scripts, where reading the environment directly is correct. Hence the path gate.
     # Well-known external variables are let through by name: MASTER_ADDR and friends are
     # torch/CI contracts, not ATOM knobs, and registering them would be wrong.
-    ENGINE = ("atom/model_ops/", "atom/model_engine/", "atom/models/",
-              "atom/spec_decode/", "atom/mono/")
     EXTERNAL = (r"MASTER|GITHUB|CUDA|HIP|ROCM|NCCL|RCCL|OMP|PYTORCH|PYTHON|TORCH|HF_|"
                 r"HUGGING|TRANSFORMERS|VLLM|SGLANG|AITER|TRITON|LD_|PATH|HOME|USER|"
                 r"TMPDIR|RANK|WORLD|LOCAL_|NVTE")
     for p_, f_ in files.items():
-        if not p_.startswith(ENGINE) or p_ == "atom/utils/envs.py":
+        if "engine" not in kinds[p_].areas:
             continue
         names = re.findall(r'os\.(?:getenv|environ\.get)\(\s*["\']([A-Z][A-Z0-9_]{2,})'
                            r'|os\.environ\[\s*["\']([A-Z][A-Z0-9_]{2,})',
@@ -574,7 +409,7 @@ def derive(files, title=""):
     # N2 -- a new ATOM_* env var in envs.py itself defaults falsy. Anchored on ATOM#741
     # ("Enable prefix caching by default", CLOSED): the PR's own motivation was that an
     # off-by-default flag had shipped a feature nobody ran.
-    if any(p == "atom/utils/envs.py"
+    if any("env-registry" in kinds[p].areas
            and re.search(r'"ATOM_\w+"\s*:.*(?:,\s*"0"\)|,\s*False\)|,\s*None\)|,\s*""\))',
                          "\n".join(f["add"]))
            for p, f in files.items()):
@@ -588,8 +423,7 @@ def derive(files, title=""):
     MODEL_FAMILY_TOKENS = ("deepseek", "eagle3", "glm4", "glm5", "glm52", "gpt_oss", "kimi",
                            "llama", "mimo", "minimax", "mistral3", "mixtral", "qwen3", "qwen4",
                            "dspark")
-    COMMON_PATH_DIRS = ("atom/model_ops/", "atom/model_engine/", "atom/spec_decode/")
-    if any(p.startswith(COMMON_PATH_DIRS) for p in paths) \
+    if area("common-path") \
             and re.search(r"\b(?:" + "|".join(MODEL_FAMILY_TOKENS) + r")", add, re.I):
         # No trailing \b: model-family tokens routinely continue straight into a version
         # suffix or class-name tail with no word break (DeepseekV4MTPModel, Qwen3MoeModel),
@@ -603,7 +437,7 @@ def derive(files, title=""):
     # (valarLip: "we have to do this for every new model?"). Pure file-count trigger --
     # rules.md's own body says to fall back to count alone when the "same shape" judgment
     # can't be made mechanically, which is the case here.
-    if len([p for p in paths if p.startswith("atom/models/")]) >= 3:
+    if sum("models" in k.areas for k in kinds.values()) >= 3:
         hit("repeated-per-model-change", "N4")
 
     # N5 -- a vLLM/SGLang symbol introduced outside atom/plugin/. Anchored on ATOM#1910
@@ -613,8 +447,7 @@ def derive(files, title=""):
     # "anywhere outside atom/plugin/"): atom/config.py and the entrypoints already do
     # legitimate framework detection as part of the dispatch layer itself, the same
     # exemption C3 carves out for a centralized arch-detection function.
-    PLUGIN_SYMBOL_SCOPE = ("atom/models/", "atom/model_ops/")
-    if any(p.startswith(PLUGIN_SYMBOL_SCOPE)
+    if any("model-construction" in kinds[p].areas
            and re.search(r"\b(?:vllm|sglang)\b", "\n".join(f["add"]), re.I)
            for p, f in files.items()):
         hit("plugin-symbol-outside-plugin-dir", "N5")
@@ -626,8 +459,8 @@ def derive(files, title=""):
     # a description saying "works for now" is not the author marking a known shortcut.
     # A comment is a token tokenize reads in a Python file, new at head (new_comments):
     # never a line of prose, and never this skill's own source, as for `add` above.
-    if any(WORKAROUND.search(c) for path, f in files.items()
-           if not path.startswith(".claude/") for c in f["comments"]):
+    if any(WORKAROUND.search(c) for p, f in files.items()
+           if "skill-source" not in kinds[p].areas for c in f["comments"]):
         hit("self-described-workaround", "N6")
 
     # Triton family (T1 T3 T6 T8), ported from aiter's own review-pr skill. Gated so it
@@ -635,11 +468,7 @@ def derive(files, title=""):
     # touches one of the directories that hold ATOM's Triton kernels today. v4_kernels and
     # fla_ops are where T1/T3/T8's citations live (paged_decode.py); the rest of the list is
     # scope, not evidence -- a PR under one of them gets the same family checks run on it.
-    TRITON_DIRS = ("atom/model_ops/fla_ops/", "atom/model_ops/v4_kernels/",
-                   "atom/model_ops/attentions/", "atom/model_ops/deepseek_v41/",
-                   "atom/model_ops/qwen4_exp/", "atom/model_ops/minimax_m3/",
-                   "atom/model_ops/kimi_k3/", "atom/plugin/vllm/")
-    if re.search(r"@triton\.jit", add) or any(p.startswith(TRITON_DIRS) for p in paths):
+    if re.search(r"@triton\.jit", add) or area("triton"):
         for fam in triton_families(add):
             hit(*fam)
         if hardcoded_launch_knob(files):
@@ -747,8 +576,31 @@ def expand_rules(rule_ids, rules_md):
 
 
 # ------------------------------------------------------------------- mapping
-def family_mapping():
-    """(family, rules) for every family `derive` can emit, read out of this file.
+def _hits(func):
+    """(family, rules) of each `hit("family", "rules")` and `fams.append(("family",
+    "rules"))` call in the function node `func`, in source order."""
+    out = []
+    for node in ast.walk(func):
+        if not isinstance(node, ast.Call):
+            continue
+        args = node.args
+        if isinstance(node.func, ast.Name) and node.func.id == "hit":
+            pair = args
+        elif (isinstance(node.func, ast.Attribute) and node.func.attr == "append"
+              and isinstance(node.func.value, ast.Name) and node.func.value.id == "fams"
+              and len(args) == 1 and isinstance(args[0], ast.Tuple)):
+            pair = args[0].elts
+        else:
+            continue
+        if len(pair) == 2 and all(isinstance(a, ast.Constant) and isinstance(a.value, str)
+                                  for a in pair):
+            out.append((node.lineno, node.col_offset, pair[0].value, pair[1].value))
+    return [(fam, rules) for _, _, fam, rules in sorted(out)]
+
+
+def family_mapping(src=None):
+    """(family, rules) for every family `derive` can emit, read out of this file's
+    source (or `src`) with `ast`.
 
     Step 3 carried this table by hand and it drifted: it claimed D9 was derived (D9 is
     scanner-backed and deliberately is not) and omitted 21 rules that are, including all
@@ -756,30 +608,23 @@ def family_mapping():
     being maintained by hand either -- it is generated now, and tests/ fails if the
     committed copy and this function disagree.
 
-    Scoped to `derive`'s own source, not the whole file -- a whole-file scan would list
-    every vendored-but-unreachable helper's families as derivable when they are not. The
-    Triton family is the one exception that needs a second step: `derive` now actually
-    calls `triton_families` and `hardcoded_launch_knob`, so when its body calls one of
-    them by name, that helper's own body is pulled in too -- not the whole file, which
-    would still wrongly resurrect any other vendored-but-unreachable helper that happens
-    to share the `hit`/`fams.append` shape."""
-    src = pathlib.Path(__file__).read_text()
-    m = re.search(r"\ndef derive\(.*?\n(?=\ndef |\n[A-Z_]+\s*=)", src, re.S)
-    body = m.group(0) if m else src
-    extra_bodies = []
-    for helper in ("triton_families", "hardcoded_launch_knob"):
-        if re.search(rf"\b{helper}\(", body):
-            hm = re.search(rf"\ndef {helper}\(.*?\n(?=\ndef |\n[A-Z_]+\s*=)", src, re.S)
-            if hm:
-                extra_bodies.append(hm.group(0))
-    body = body + "\n".join(extra_bodies)
+    The families are the `hit` calls in `derive`, then those in each module function
+    `derive` calls by name (triton_families' `fams.append`): a comment, a string, or a
+    function `derive` never calls emits nothing and is not listed."""
+    tree = ast.parse(pathlib.Path(__file__).read_text() if src is None else src)
+    funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    derive_node = funcs["derive"]
+    called = []
+    for node in ast.walk(derive_node):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in funcs and node.func.id not in called):
+            called.append(node.func.id)
     out, seen = [], set()
-    for mm in re.finditer(r'(?:hit|fams\.append)\(\(?"([\w-]+)",\s*"([^"]+)"\)?\)', body):
-        fam, rules = mm.group(1), mm.group(2)
-        if fam in seen:
-            continue
-        seen.add(fam)
-        out.append((fam, rules))
+    for func in [derive_node] + [funcs[name] for name in called]:
+        for fam, rules in _hits(func):
+            if fam not in seen:
+                seen.add(fam)
+                out.append((fam, rules))
     return out
 
 
@@ -826,19 +671,37 @@ def comments(data):
     return out
 
 
+def not_held(head_items, base_items):
+    """The items of `head_items` that `base_items` does not hold as often, in order."""
+    old = collections.Counter(base_items)
+    out = []
+    for item in head_items:
+        if old[item]:
+            old[item] -= 1
+        else:
+            out.append(item)
+    return out
+
+
 def new_comments(root, base, head, path):
     """The comments of the Python file `path` at `head` that it does not hold as often at
     `base`; none for a file that is not Python."""
-    if not path.endswith(".py"):
+    if "python" not in _atom_triage.kind(path).areas:
         return []
-    old = collections.Counter(comments(_scope.blob(root, base, path)))
-    out = []
-    for c in comments(_scope.blob(root, head, path)):
-        if old[c]:
-            old[c] -= 1
-        else:
-            out.append(c)
-    return out
+    return not_held(comments(_scope.blob(root, head, path)),
+                    comments(_scope.blob(root, base, path)))
+
+
+def lines(data):
+    """The lines of file bytes `data` (None for no file: none)."""
+    return [] if data is None else data.decode("utf-8", "replace").splitlines()
+
+
+def new_lines(root, base, head, path):
+    """The added lines of `path`: those of its blob at `head` its blob at `base` does not
+    hold as often (a renamed file's every line; a line moved within it, none)."""
+    return not_held(lines(_scope.blob(root, head, path)),
+                    lines(_scope.blob(root, base, path)))
 
 
 # ---------------------------------------------------------------- symbol sweep
@@ -992,7 +855,7 @@ def sweep(scope, merged_tree):
     merged = Tree(root, merged_tree)
     bad, checked, read, skipped, other = [], 0, 0, [], 0
     for path, change in scope["files"].items():
-        if change["status"] == "D" or not path.endswith(".py"):
+        if change["status"] == "D" or "python" not in _atom_triage.kind(path).areas:
             continue
         tree = _parsed(head.source(path))
         if tree is None:
@@ -1059,8 +922,9 @@ def rules_mode(title, facts, scope_path):
     depth = _atom_triage.depth(files, types)
     print(coverage_line(files))
     print(f"  depth: {depth[0]} -- {depth[1]}")
-    tiers = {p: "TIER1" if _tier_hit(p, TIER1) else "TIER2" if _tier_hit(p, TIER2)
-             else "TIER3" for p in files}
+    areas = {p: _atom_triage.kind(p).areas for p in files}
+    tiers = {p: "TIER1" if "tier1" in a else "TIER2" if "tier2" in a else "TIER3"
+             for p, a in areas.items()}
     _atom_triage.write_facts(facts, coverage_text(files), depth, rules,
                              [n for n, _ in types], tiers)
     for n, rs in types:

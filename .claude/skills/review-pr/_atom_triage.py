@@ -5,9 +5,10 @@
 validation triage fetch.sh runs (`python3 _atom_triage.py validation ...`): whether the PR
 needs runtime evidence, and the one test target a validator would run.
 
-One classifier, `kind(path)`: prose, test, build or product. Every reader of a PR's
-paths in this skill's triage asks it -- triage.py's families, depth and K family, and
-the validation triage (runtime = build or product).
+One classifier, `kind(path)`: its type (prose, test, build or product) and its areas
+(AREAS: the directories and names a family is keyed on). Every reader of a PR's paths
+in this skill's triage asks it -- triage.py's families, tiers, depth and K family, and
+the validation triage (runtime = build or product); nothing else classifies a path.
 
 - prose is an allowlist: `.md` and `.rst` anywhere, and a `.txt` in a docs directory,
   never a requirements file. Every other path is code, wherever it lives: a `.py` or
@@ -21,6 +22,10 @@ the validation triage (runtime = build or product).
   MANIFEST.in, requirements files) and everything under `.github/`. A name matches
   exactly (BUILD_NAMES) or by an fnmatch pattern (BUILD_PATTERNS), never by prefix.
 - product: the rest.
+- areas: every AREAS entry one of whose fnmatch patterns the path matches (`*` crosses
+  `/`). `skill-source` (`.claude/`) is this skill's own kind of code: its type is decided
+  as for any path (a `.py` there is product code), and triage.py's content families do
+  not read its lines, because the skill quotes the very tokens they look for.
 
 K1 K2 go to every PR, K5 K8 to every PR that changes code, and K3 K4 K6 K7 K9 K10 to
 every PR that changes product code; the reviewer decides whether each one applies.
@@ -34,6 +39,7 @@ import json
 import pathlib
 import re
 import sys
+from typing import NamedTuple
 
 # Prose, the allowlist: documentation anywhere, and plain text in a docs directory.
 PROSE_TYPES = (".md", ".rst")
@@ -70,6 +76,111 @@ DEEP_PREFIX = "triton-"
 DEEP_ADDED = 300
 
 
+# ATOM's backbone table (spec S7.2). Tier 1: runs on every forward pass, or a base
+# class shared by more than one model family. Tier 2: an op shared across model families,
+# where a correctness bug silently gives every user of it a wrong answer, plus the two
+# highest-churn model packages (deepseek_v4/, deepseek_v41/: 115 and 165 commits in six
+# months), kept here so the corefiles gate asks for an assessment of them. A directory
+# entry covers every file under it (`deepseek_v4.py` became the package `deepseek_v4/`).
+# atom/plugin/{sglang,vllm} are hot too but Tier 3 by SKILL.md's Q4: the plugin area
+# routes them to E2/E3. Calibrating this line more precisely is P1's job (spec S7).
+TIER1 = (
+    "atom/model_engine/model_runner.py",
+    "atom/config.py",
+    "atom/models/deepseek_v2.py",
+)
+TIER2 = (
+    "atom/model_ops/moe.py",
+    "atom/model_engine/scheduler.py",
+    "atom/model_ops/attention_mla.py",
+    "atom/model_ops/attentions/*",
+    "atom/model_ops/linear.py",
+    "atom/model_ops/attention_mha.py",
+    "atom/model_ops/layernorm.py",
+    "atom/models/deepseek_v4/*",
+    "atom/models/deepseek_v41/*",
+    "atom/model_ops/v4_kernels/*",
+)
+# The areas triage.py's families are keyed on, each an fnmatch pattern list; why each
+# family reads its area is said where triage.py's derive() emits it.
+AREAS = (
+    ("atom", ("atom/*",)),
+    ("tier1", TIER1),
+    ("tier2", TIER2),
+    ("plugin", ("atom/plugin/*",)),
+    (
+        "kv-transfer",
+        (
+            "*atom/kv_transfer/offload*",
+            "*atom/kv_transfer/disaggregation*",
+            "*mooncake*",
+        ),
+    ),
+    ("mesh", ("atom/mesh/src/*",)),
+    ("openai-entrypoint", ("atom/entrypoints/openai/*",)),
+    ("flydsl", ("atom/mono/*", "atom/models/*/mono/*")),
+    ("model-code", ("*model_runner.py", "*/models/*.py")),
+    ("model-runner", ("*model_runner.py",)),
+    ("models", ("atom/models/*",)),
+    ("model-construction", ("atom/models/*", "atom/model_ops/*")),
+    (
+        "stateful-cache",
+        (
+            "atom/model_engine/state_cache.py",
+            "atom/model_engine/state_pool.py",
+            "atom/model_engine/state_runtime.py",
+            "atom/model_engine/page_unit_checkpoint.py",
+            "atom/model_engine/block_manager.py",
+            "atom/model_ops/attentions/gdn_attn.py",
+            "atom/model_ops/attentions/deepseek_v4_attn.py",
+            "atom/plugin/sglang/deepseek_v4_bridge.py",
+            "atom/plugin/vllm/deepseek_v4_bridge.py",
+        ),
+    ),
+    (
+        "engine",
+        (
+            "atom/model_ops/*",
+            "atom/model_engine/*",
+            "atom/models/*",
+            "atom/spec_decode/*",
+            "atom/mono/*",
+        ),
+    ),
+    ("env-registry", ("atom/utils/envs.py",)),
+    ("common-path", ("atom/model_ops/*", "atom/model_engine/*", "atom/spec_decode/*")),
+    (
+        "triton",
+        (
+            "atom/model_ops/fla_ops/*",
+            "atom/model_ops/v4_kernels/*",
+            "atom/model_ops/attentions/*",
+            "atom/model_ops/deepseek_v41/*",
+            "atom/model_ops/qwen4_exp/*",
+            "atom/model_ops/minimax_m3/*",
+            "atom/model_ops/kimi_k3/*",
+            "atom/plugin/vllm/*",
+        ),
+    ),
+    ("process-env-module", ("atom/process_env.py",)),
+    ("configs", ("*/configs/*",)),
+    (
+        "temp-script",
+        ("*.sh", "runperf*", "*/runperf*", "test_local_*", "*/test_local_*"),
+    ),
+    ("python", ("*.py",)),
+    ("kernel-source", ("*.py", "*.cu", "*.cuh", "*.hip")),
+    ("skill-source", (".claude/*",)),
+)
+
+
+class Kind(NamedTuple):
+    """A path's type ('prose', 'test', 'build' or 'product') and its AREAS names."""
+
+    type: str
+    areas: frozenset
+
+
 def _named(path, names, patterns):
     name = pathlib.PurePosixPath(path).name
     return name in names or any(fnmatch.fnmatchcase(name, p) for p in patterns)
@@ -94,7 +205,7 @@ def is_build(path):
     return path.startswith(CI_DIR) or _named(path, BUILD_NAMES, BUILD_PATTERNS)
 
 
-def kind(path):
+def _type(path):
     """'prose', 'test', 'build' or 'product' (see above), in that order of precedence."""
     if is_prose(path):
         return "prose"
@@ -105,13 +216,23 @@ def kind(path):
     return "product"
 
 
+def kind(path):
+    """The path's Kind: its type and the AREAS it is in."""
+    areas = frozenset(
+        name
+        for name, patterns in AREAS
+        if any(fnmatch.fnmatchcase(path, p) for p in patterns)
+    )
+    return Kind(_type(path), areas)
+
+
 def text_only(paths):
     """True for a non-empty diff with no code file in it."""
-    return bool(paths) and all(kind(p) == "prose" for p in paths)
+    return bool(paths) and all(kind(p).type == "prose" for p in paths)
 
 
 def changes_product_code(paths):
-    return any(kind(p) == "product" for p in paths)
+    return any(kind(p).type == "product" for p in paths)
 
 
 def depth(files, families):
@@ -247,8 +368,8 @@ def validation(files, project_root):
     scope.json's (git's list), None when git could not name them: then the requirement
     is decided as for runtime code."""
     paths = sorted(files or ())
-    kinds = sorted({kind(p) for p in paths})
-    runtime_paths = [p for p in paths if kind(p) in RUNTIME]
+    kinds = sorted({kind(p).type for p in paths})
+    runtime_paths = [p for p in paths if kind(p).type in RUNTIME]
     required = bool(runtime_paths) or files is None
     added = {p for p, c in (files or {}).items() if c["status"] == "A"}
     target, basis, blocker = pick_target(required, paths, added, project_root)
