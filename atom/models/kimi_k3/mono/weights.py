@@ -500,8 +500,8 @@ def _ptpc_fp8(module, name: str, rows: int, cols: int):
 
 
 def _mla_impl_checks(sa, name: str):
-    """The plain DCP-1 decode path the post and prep stages reproduce, returning
-    the MLA impl."""
+    """The plain DCP-1 decode path the post and prep stages reproduce (and
+    ``mla_decode`` runs), returning the MLA impl."""
     impl = sa.attn.impl
     _need(impl.dcp_world_size == 1, f"{name}: decode context parallel")
     for flag in (
@@ -511,6 +511,7 @@ def _mla_impl_checks(sa, name: str):
         "qrep_enabled",
         "pbm_enabled",
         "use_triton_mla",
+        "_decode_q_writer",
     ):
         _need(not getattr(impl, flag), f"{name}: MLA {flag}")
     _need(

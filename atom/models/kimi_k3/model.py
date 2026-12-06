@@ -23,7 +23,11 @@ from torch import nn
 
 from atom.config import Config, QuantizationConfig, get_current_atom_config
 from atom.distributed.tp_rows import TpRowShard
-from atom.model_ops.attention_mla import MLAModules, qrep_tp_override
+from atom.model_ops.attention_mla import (
+    MLAModules,
+    _mla_output_width,
+    qrep_tp_override,
+)
 from atom.model_ops.attention_residual import AttnRes
 from atom.model_ops.base_attention import Attention
 from atom.model_ops.embed_head import ParallelLMHead, VocabParallelEmbedding
@@ -63,6 +67,7 @@ from atom.models.deepseek_v2 import (
     Indexer,
     indexer_projection_fusable,
 )
+from atom.models.kimi_k3.mono import mla_decode
 from atom.models.kimi_k3.mono.plan import kda_metadata as step_kda_metadata
 from atom.models.utils import (
     IntermediateTensors,
@@ -1052,9 +1057,20 @@ class KimiFullAttention(nn.Module):
         hidden_states, hidden_states_scale, q, q_scale, kv, k_rope = self._mla_inputs(
             positions, hidden_states
         )
-        o = self.attn.impl.forward_impl(
-            q, kv, k_rope, positions=positions, q_scale=q_scale, latent_out=True
+        fc = get_forward_context()
+        if fc.context.is_dummy_run:
+            return (
+                self._dummy_attn_out(q.shape[0], q.device, latent=True),
+                hidden_states,
+                hidden_states_scale,
+            )
+        impl = self.attn.impl
+        kv_cache = fc.kv_cache_data[f"layer_{impl.layer_num}"].k_cache
+        meta = fc.attn_metadata
+        q_out = mla_decode.write_q_out(
+            impl, q, q_scale, kv, k_rope, positions, kv_cache, meta
         )
+        o = mla_decode.latent_decode(impl, q_out, kv_cache, meta)
         return o, hidden_states, hidden_states_scale
 
     def forward_prepped(
@@ -1069,12 +1085,36 @@ class KimiFullAttention(nn.Module):
         layer's K2 launch stopped: the MLA decode's ``q_out`` and this step's
         KV-cache rows written. ``x`` / ``x_scale``: the seam's per-token FP8
         activation, g_proj's input."""
-        attn_out = self.attn.impl.forward_decode_prebuilt(q_out, latent_out=latent_out)
+        fc = get_forward_context()
+        impl = self.attn.impl
+        if fc.context.is_dummy_run:
+            attn_out = self._dummy_attn_out(q_out.shape[0], q_out.device, latent_out)
+        else:
+            kv_cache = fc.kv_cache_data[f"layer_{impl.layer_num}"].k_cache
+            meta = fc.attn_metadata
+            if latent_out:
+                attn_out = mla_decode.latent_decode(impl, q_out, kv_cache, meta)
+            else:
+                attn_out = impl._forward_decode(
+                    q_out, kv_cache, meta, q_prepadded=impl._fused_q_head_pad
+                )
         if latent_out:
             return attn_out
         attn_out, attn_scale = self._gate(attn_out, x, x_scale)
         assert attn_scale is None, "o_proj is quantized; K2 reads it as bf16"
         return attn_out
+
+    def _dummy_attn_out(self, rows: int, device, latent: bool) -> torch.Tensor:
+        """What the attention returns on a dummy run (``forward_impl``'s
+        uninitialized output): the latent ``[rows, heads, kv_lora_rank]``, or
+        v-up's output."""
+        cfg = get_current_atom_config()
+        impl = self.attn.impl
+        if latent:
+            shape = (rows, impl.num_heads, impl.kv_lora_rank)
+        else:
+            shape = (rows, _mla_output_width(impl, cfg.hf_config.hidden_size))
+        return torch.empty(shape, dtype=cfg.torch_dtype, device=device)
 
 
 def _kda_attention_with_output_fake(
