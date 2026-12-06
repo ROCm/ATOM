@@ -14,8 +14,9 @@ both are cited rather than replaced.
   rule ids by descent, with two deliberate divergences recorded at the top of `rules.md`:
   23 rules this skill carries that the catalog does not, and the `P1`-`P5` performance
   family, removed here on evidence and re-addable only one at a time with an ATOM citation.
-- **`../scripts/affected_tests.py`** — which tests a diff reaches. Used by validation
-  triage to find a target when the PR ships no test of its own.
+- **`../scripts/affected_tests.py`** — which tests import a diff's modules, for a
+  reviewer who runs it by hand (`maintainer-lens.md`). Validation triage does not: it
+  names a target only from a test the PR touches, and none when it touches none.
 
 This lives here rather than in `SKILL.md` because `SKILL.md` is injected into every review
 prompt and is held to a 505-line budget; provenance a reviewer reads once does not need to

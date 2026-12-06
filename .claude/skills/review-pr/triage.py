@@ -149,10 +149,11 @@ FAMILIES = (
     # change to code under atom/ (it decides no depth).
     Family("atom-code", "B1 B2 B6 A3 D10 F2", "atom"),
     # Whom a file calls, and what it reaches, is in its imports and attribute chains,
-    # which `ast` reads from its head blob (content_facts).
-    Family("aiter-dep", "E1 B5", "atom", fact="aiter"),
+    # which `ast` reads from its head blob (content_facts). An aiter call or a CUDA graph
+    # is the same defect in any product file, under atom/ or not (atomrl/ too).
+    Family("aiter-dep", "E1 B5", None, PRODUCT, fact="aiter"),
     Family("fp8-quant", "C1 C2", "atom", fact="fp8"),
-    Family("cudagraph-capture", "D1 D4", "atom", fact="cudagraph"),
+    Family("cudagraph-capture", "D1 D4", None, PRODUCT, fact="cudagraph"),
     Family("env-var-registry", "HK5", "atom", fact="env"),
     Family("stream-sync", "G1", "atom", fact="stream"),
     Family("blocking-queue", "G1b", "atom", fact="queue"),
@@ -199,12 +200,13 @@ FAMILIES = (
     # whether a product change stops at the symptom is asked of every one; a comment
     # saying so was only the case the author admitted.
     Family("workaround-not-root-fix", "N6", types=PRODUCT),
-    # Triton (T1 T3 T6 T8), ported from aiter's own review-pr skill, for a file under
-    # atom/ that imports triton; T8 exempts tests, where a launch knob is pinned on purpose.
-    Family("triton-mask-bounds", "T1", "atom", fact="triton"),
-    Family("triton-launch-cfg", "T3", "atom", fact="triton"),
-    Family("triton-grid-map", "T6", "atom", fact="triton"),
-    Family("triton-launch-knob-hardcoded", "T8", "atom", PRODUCT, fact="triton"),
+    # Triton (T1 T3 T6 T8), ported from aiter's own review-pr skill, for a product file
+    # that imports triton, wherever it lives (atomrl/ too); a test is none -- it pins a
+    # launch knob on purpose.
+    Family("triton-mask-bounds", "T1", None, PRODUCT, fact="triton"),
+    Family("triton-launch-cfg", "T3", None, PRODUCT, fact="triton"),
+    Family("triton-grid-map", "T6", None, PRODUCT, fact="triton"),
+    Family("triton-launch-knob-hardcoded", "T8", None, PRODUCT, fact="triton"),
     Family("generic-code", "A1 B1 D4"),
     # Family K (rules.md § K): REVIEW.md's checklist. Which file is code is
     # _atom_triage.py's; whether each check applies is the reviewer's.
@@ -231,89 +233,170 @@ def fires(family, kinds, facts):
 
 
 # ------------------------------------------------------------------ content facts
-# What a family needs a file's content for, read by `ast` from the head blob: the modules
-# it imports (an Import's names, an ImportFrom's module and module.name, a relative one
-# resolved by module_of) and the torch attributes it reaches (`torch.cuda.graph(...)`).
-# A module's dotted parts decide a fact; no line of text is matched.
-def _dotted(node):
-    """`a.b.c` for an Attribute chain over a Name, else None."""
+# What a family needs a file's content for, read by `ast` from the head blob: the
+# qualified names it reaches. A qualified name is an imported module or name (an
+# Import's, an ImportFrom's module and module.name, a relative one resolved by
+# module_of), or an attribute chain over a name only imports bind, read through that
+# binding (`import torch.cuda as tc` makes `tc.graph` `torch.cuda.graph`). A fact holds
+# when a qualified name IS one of its FACT_NAMES or is under one (`torch.cuda.graph`,
+# `torch.cuda.CUDAGraph.replay`): nothing is decided from a part of a name, and a name
+# nobody listed carries no fact. What `ast` cannot bind -- importlib.import_module,
+# __import__, a star import, a name also bound by an assignment, a parameter or a def --
+# is no fact either: undecidable here, it is not guessed.
+FACT_NAMES = (
+    ("triton", ("triton",)),
+    ("kernel", ("triton",)),
+    ("aiter", ("aiter",)),
+    (
+        "fp8",
+        (
+            "torch.float8_e4m3fn",
+            "torch.float8_e4m3fnuz",
+            "torch.float8_e5m2",
+            "torch.float8_e5m2fnuz",
+            "torch.float8_e8m0fnu",
+            "aiter.dtypes.fp8",
+        ),
+    ),
+    (
+        "cudagraph",
+        (
+            "torch.cuda.CUDAGraph",
+            "torch.cuda.graph",
+            "torch.cuda.graphs",
+            "torch.cuda.graph_pool_handle",
+            "torch.cuda.is_current_stream_capturing",
+            "torch.cuda.make_graphed_callables",
+        ),
+    ),
+    (
+        "stream",
+        (
+            "torch.cuda.Stream",
+            "torch.cuda.ExternalStream",
+            "torch.cuda.StreamContext",
+            "torch.cuda.Event",
+            "torch.cuda.current_stream",
+            "torch.cuda.default_stream",
+            "torch.cuda.stream",
+            "torch.cuda.set_stream",
+            "torch.cuda.synchronize",
+        ),
+    ),
+    # A blocking get (G1b) is a queue's: the modules that hand one out.
+    ("queue", ("queue", "multiprocessing", "threading", "zmq", "asyncio")),
+    # What reads or writes the process environment, and ATOM's registry of it.
+    (
+        "env",
+        (
+            "os.environ",
+            "os.environb",
+            "os.getenv",
+            "os.putenv",
+            "os.unsetenv",
+            "atom.utils.envs",
+        ),
+    ),
+    ("batch", ("atom.model_engine.scheduler.ScheduledBatch",)),
+)
+
+
+def _facts_of_name(qualified):
+    """The facts one qualified name carries: each fact one of whose FACT_NAMES it is or
+    is under."""
+    return {
+        fact
+        for fact, names in FACT_NAMES
+        if any(qualified == n or qualified.startswith(n + ".") for n in names)
+    }
+
+
+def _import_bindings(path, node):
+    """[(bound name, qualified name)] of one Import or ImportFrom in the file at `path`;
+    a star import binds nothing `ast` can name."""
+    if isinstance(node, ast.Import):
+        return [
+            (a.asname, a.name) if a.asname else (a.name.split(".")[0], a.name.split(".")[0])
+            for a in node.names
+        ]
+    mod = module_of(path, node)
+    if mod is None:
+        return []
+    return [(a.asname or a.name, f"{mod}.{a.name}") for a in node.names if a.name != "*"]
+
+
+def _other_bindings(tree):
+    """The names `tree` binds anywhere other than by an import: an assignment, for, with
+    or walrus target or a del (a Name stored or deleted), a parameter, a def, class,
+    except, match or type-parameter name, a match mapping's rest, a global or nonlocal."""
+    out = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            out.add(node.id)
+        elif isinstance(node, ast.arg):
+            out.add(node.arg)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            out.update(node.names)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            out.add(node.rest)
+        elif isinstance(getattr(node, "name", None), str) and not isinstance(node, ast.alias):
+            out.add(node.name)
+    return out
+
+
+def bound_names(path, tree):
+    """{name: qualified name} for each name of `tree` (the file at `path`) that imports
+    alone bind, all to one qualified name: every use of it is that import's."""
+    seen = collections.defaultdict(set)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for name, qualified in _import_bindings(path, node):
+                seen[name].add(qualified)
+    other = _other_bindings(tree)
+    return {n: next(iter(q)) for n, q in seen.items() if len(q) == 1 and n not in other}
+
+
+def _chain(node, bound):
+    """The qualified name of an Attribute chain over a Name `bound` binds, else None."""
     parts = []
     while isinstance(node, ast.Attribute):
         parts.append(node.attr)
         node = node.value
-    if not isinstance(node, ast.Name):
+    if not isinstance(node, ast.Name) or node.id not in bound:
         return None
-    return ".".join([node.id] + parts[::-1])
-
-
-def _graphish(part):
-    return "graph" in part.lower() or "captur" in part.lower()
-
-
-def _facts_of_name(dotted):
-    """The facts one imported module or reached attribute (dotted) carries."""
-    parts = dotted.split(".")
-    out = set()
-    if parts[0] == "triton":
-        out |= {"triton", "kernel"}
-    if parts[0] == "aiter":
-        out.add("aiter")
-    if parts[0] in ("aiter", "atom", "torch") and any(
-            w in p.lower() for p in parts[1:] for w in ("quant", "fp8", "float8", "dtypes")):
-        out.add("fp8")
-    cuda = parts[:2] == ["torch", "cuda"]
-    framework = parts[0] in ("atom", "vllm", "sglang")
-    if (cuda or framework) and any(map(_graphish, parts[1:])):
-        out.add("cudagraph")
-    if (cuda or framework) and any(
-            w in p.lower() for p in parts[1:] for w in ("stream", "event", "synchronize")):
-        out.add("stream")
-    if parts[0] in QUEUE_MODULES:
-        out.add("queue")
-    if (parts[0] == "os" and parts[1:2] and parts[1] in ENV_NAMES) or (
-            parts[0] == "atom" and "envs" in parts):
-        out.add("env")
-    if parts[0] == "atom" and parts[-1] == "ScheduledBatch":
-        out.add("batch")
-    return out
-
-
-# A blocking get (G1b) is a queue's: the modules that hand one out.
-QUEUE_MODULES = ("queue", "multiprocessing", "threading", "zmq", "asyncio")
-# What reads or writes the process environment from `os`.
-ENV_NAMES = ("environ", "getenv", "putenv", "unsetenv", "environb")
+    return ".".join([bound[node.id]] + parts[::-1])
 
 
 def imported_facts(path, tree):
-    """The facts of every module the module `tree` (the file at `path`) imports, and of
-    every `torch.` attribute chain it reaches."""
-    out = set()
+    """The facts of every qualified name the module `tree` (the file at `path`) imports
+    or reaches through an attribute chain over an imported name."""
+    bound = bound_names(path, tree)
+    names = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            names = [a.name for a in node.names]
+            names += [a.name for a in node.names]
         elif isinstance(node, ast.ImportFrom):
-            mod = module_of(path, node) or ""
-            names = [mod] + [f"{mod}.{a.name}" for a in node.names]
+            names.append(module_of(path, node))
+            names += [q for _n, q in _import_bindings(path, node)]
         elif isinstance(node, ast.Attribute):
-            names = [d for d in (_dotted(node),) if d and d.split(".")[0] in ("torch", "os")]
-        else:
-            continue
-        for name in names:
-            out |= _facts_of_name(name)
+            names.append(_chain(node, bound))
+    out = set()
+    for name in filter(None, names):
+        out |= _facts_of_name(name)
     return out
 
 
 def content_facts(files, source):
     """{path: frozenset of facts, or None when its head blob did not parse} for the PR's
-    files under atom/: `kernel` for a kernel path; for a Python file, what
-    imported_facts reads from its head blob (`source(path)`: bytes, or None for no
-    regular file there, which holds nothing). With no `source` -- no tree to read -- every
-    Python file under atom/ is None: a family that needs content is included, never
-    dropped, and the file counts toward depth."""
+    product files and its files under atom/: `kernel` for a kernel path; for a Python
+    file, what imported_facts reads from its head blob (`source(path)`: bytes, or None
+    for no regular file there, which holds nothing). With no `source` -- no tree to read
+    -- every such Python file is None: a family that needs content is included, never
+    dropped, and a product one counts toward depth."""
     out = {}
     for path in files:
         k = _atom_triage.kind(path)
-        if "atom" not in k.areas:
+        if "atom" not in k.areas and k.type != "product":
             continue
         got = {"kernel"} if "kernel" in k.areas else set()
         if "python" in k.areas:

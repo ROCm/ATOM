@@ -13,9 +13,9 @@ on a copy that differs, which is how a disagreement with the deriver is caught.
 | `tier2-shared-op`                     | A1 A2 B6 | area `tier2`, build/product/test |
 | `plugin-bridge`                       | E2 E3 | area `plugin`, build/product/test |
 | `atom-code`                           | B1 B2 B6 A3 D10 F2 | area `atom`, build/product/test |
-| `aiter-dep`                           | E1 B5 | area `atom`, build/product/test, head blob holds `aiter` |
+| `aiter-dep`                           | E1 B5 | any path, product, head blob holds `aiter` |
 | `fp8-quant`                           | C1 C2 | area `atom`, build/product/test, head blob holds `fp8` |
-| `cudagraph-capture`                   | D1 D4 | area `atom`, build/product/test, head blob holds `cudagraph` |
+| `cudagraph-capture`                   | D1 D4 | any path, product, head blob holds `cudagraph` |
 | `env-var-registry`                    | HK5 | area `atom`, build/product/test, head blob holds `env` |
 | `stream-sync`                         | G1 | area `atom`, build/product/test, head blob holds `stream` |
 | `blocking-queue`                      | G1b | area `atom`, build/product/test, head blob holds `queue` |
@@ -39,10 +39,10 @@ on a copy that differs, which is how a disagreement with the deriver is caught.
 | `repeated-per-model-change`           | N4 | area `models`, build/product/test, 3+ paths |
 | `plugin-symbol-outside-plugin-dir`    | N5 | area `model-construction`, build/product/test |
 | `workaround-not-root-fix`             | N6 | any path, product |
-| `triton-mask-bounds`                  | T1 | area `atom`, build/product/test, head blob holds `triton` |
-| `triton-launch-cfg`                   | T3 | area `atom`, build/product/test, head blob holds `triton` |
-| `triton-grid-map`                     | T6 | area `atom`, build/product/test, head blob holds `triton` |
-| `triton-launch-knob-hardcoded`        | T8 | area `atom`, product, head blob holds `triton` |
+| `triton-mask-bounds`                  | T1 | any path, product, head blob holds `triton` |
+| `triton-launch-cfg`                   | T3 | any path, product, head blob holds `triton` |
+| `triton-grid-map`                     | T6 | any path, product, head blob holds `triton` |
+| `triton-launch-knob-hardcoded`        | T8 | any path, product, head blob holds `triton` |
 | `generic-code`                        | A1 B1 D4 | any path, build/product/test |
 | `review-text`                         | K1 K2 | any path, build/product/prose/test |
 | `review-evidence`                     | K5 K8 | any path, build/product/prose/test |
