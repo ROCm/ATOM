@@ -7,7 +7,6 @@ where it runs and the ops' fake shapes on any host; the MoE layer's hand-off
 where the model imports; on a gfx950 GPU with the ops (ATOM's Triton / Gluon
 build), each op against the generic path it replaces, byte for byte."""
 
-import functools
 import logging
 import sys
 from types import SimpleNamespace
@@ -180,126 +179,102 @@ def test_the_route_mode_is_read_per_bucket(padded_m, monkeypatch):
     assert not T._routed_input(routed, 100, 2)[0]  # a bucket nothing recorded
 
 
-_REDUCE_G2 = "flydsl_moe2_layout_afp4_wfp4_bf16_t128x256x256_reduce_persist_sbm128"
+@pytest.mark.parametrize("m, ran_routes", [(3001, True), (3001, False), (1000, True)])
+def test_the_moe_route_mode_reaches_the_next_norm(padded_m, monkeypatch, m, ran_routes):
+    """moe_ffn records what forward_route_rows did for its bucket; the next
+    layer's input norm and `materialize` read it: the four route rows [M, 4, H]
+    with the RED4 flags, else their sum [M, H] with the fold flags."""
+    h, seen = 64, []
+    monkeypatch.setattr(
+        T,
+        "_K",
+        SimpleNamespace(
+            NORM_INPUT_MX8="input",
+            NORM_FOLD_MX8="fold",
+            NORM_RED4_FOLD_MX8="red4",
+            NORM_FOLD_H="fold_h",
+            NORM_RED4_FOLD_H="red4_h",
+            norm_mx=lambda flags, x, *a: seen.append((flags, tuple(x.shape))),
+        ),
+    )
+    monkeypatch.setattr(T, "_ROUTE_MODE", {})
+    monkeypatch.setattr(T, "psc_layout", lambda m, n, k: False)
+    shared_out = torch.zeros(m, h, dtype=torch.bfloat16)
+    monkeypatch.setattr(T, "mlp_forward", lambda mlp, q8, s8: shared_out)
+
+    def forward_route_rows(x, logits, x_fp4, x_fp4_scale, routes, allow_routes):
+        assert routes.shape == (m, 4, h)
+        assert allow_routes is (x_fp4 is not None) is T.route_bucket(m)
+        return ran_routes and allow_routes
+
+    experts = SimpleNamespace(forward_route_rows=forward_route_rows)
+    moe = SimpleNamespace(shared_experts=None, experts=experts)
+    monkeypatch.setattr(T, "_module", lambda name: moe)
+    x = torch.zeros(m, h, dtype=torch.bfloat16)
+    q4 = torch.zeros(m, h // 2, dtype=torch.uint8)
+    s4 = torch.zeros(m, h // 32, dtype=torch.uint8)
+    routed, shared = T._moe_ffn(x, None, None, q4, s4, None, "moe")
+    T._norm_mxfp8(routed, shared, x, x[0], 1e-6, 9856)
+    T._materialize(routed, shared)
+    if ran_routes and T.route_bucket(m):
+        assert seen == [("red4", (m, 4, h)), ("red4_h", (m, 4, h))]
+    else:
+        assert seen == [("fold", (m, h)), ("fold_h", (m, h))]
 
 
 @pytest.fixture
-def mxmoe_stage2(monkeypatch):
-    """atom.model_ops.moe with aiter's MXMOE stage-2 internals stubbed: the v2
-    GEMM2 wrapper records its calls."""
+def stage2_api(monkeypatch):
+    """atom.model_ops.moe with aiter's public two-stage MoE API stubbed: the
+    stage 2 records how it ran; ``api.per_slot`` is what aiter offers."""
     moe = gpu_stack_import("atom.model_ops.moe")
     fused_moe = sys.modules["aiter.fused_moe"]
-    calls = []
+    api = SimpleNamespace(moe=moe, per_slot=True, runs=[])
+    for name, fn in {
+        "fused_moe_prepare_stage2": lambda *a, **kw: "inputs",
+        "supports_stage2_overrides": lambda inputs: api.per_slot,
+        "fused_moe_run_stage2": lambda inputs, **kw: api.runs.append((inputs, kw)),
+    }.items():
+        monkeypatch.setattr(fused_moe, name, fn)
+    return api
 
-    def stage2_fw(*args, **kwargs):
-        raise AssertionError("the summed stage 2 is the caller's")
 
-    monkeypatch.setattr(fused_moe, "_mxfp4_a4w4_stage2_fw", stage2_fw, raising=False)
-    monkeypatch.setattr(
-        fused_moe,
-        "_flydsl_v2_stage2_wrapper",
-        lambda **kw: calls.append(kw),
-        raising=False,
+@pytest.mark.parametrize("per_slot", [True, False])
+def test_route_rows_run_aiters_per_slot_stage2_where_it_offers_it(stage2_api, per_slot):
+    api = stage2_api
+    api.per_slot = per_slot
+    m, h = 3, 5
+    layer = SimpleNamespace(
+        w13_weight=None,
+        w2_weight=None,
+        w13_weight_scale=None,
+        w2_weight_scale=None,
+        w13_input_scale=None,
+        w2_input_scale=None,
+        w13_bias=None,
+        w2_bias=None,
+        expert_mask=None,
+        activation=None,
+        apply_router_weight_on_input=False,
     )
-    moe._route_rows_off.cache_clear()
-    yield SimpleNamespace(moe=moe, fused_moe=fused_moe, calls=calls, fw=stage2_fw)
-    moe._route_rows_off.cache_clear()
-
-
-def _stage2_inputs(
-    stage2,
-    kernel=_REDUCE_G2,
-    *,
-    n_args=7,
-    a2_scale="a2s",
-    inter_real=None,
-    drop=(),
-    **extra,
-):
-    """aiter's MoeStage2Inputs for an MXMOE stage 2 (``stage2`` with
-    kernelName2): w1 [8 experts, 2 * inter 3, .], w2 [8, model_dim 5, .]."""
-    w1 = torch.zeros(8, 6, 4, dtype=torch.uint8)
-    w2 = torch.zeros(8, 5, 2, dtype=torch.uint8)
-    if inter_real is not None:
-        w2.inter_real = inter_real
-    kw = {"w2_scale": "w2s", "sorted_weights": "sw", "block_m": 128, **extra}
-    return SimpleNamespace(
-        a2="a2",
-        a2_scale=a2_scale,
-        _stage2=functools.partial(stage2, kernelName2=kernel),
-        _args=(w1, w2, "ids", "expert ids", "valid ids", "moe out", 4)[:n_args],
-        _kwargs={k: v for k, v in kw.items() if k not in drop},
+    method = SimpleNamespace(
+        quant_type=None,
+        is_guinterleave=False,
+        fused_experts=None,
+        use_triton=False,
+        fp8_activations=False,
     )
-
-
-def test_route_rows_run_the_reduce_gemm2_per_slot(mxmoe_stage2):
-    """With the aux sort's reverse_sorted, which the MXMOE front-end always has."""
-    s = mxmoe_stage2
-    routes = torch.empty(3, 4, 5)
-    inputs = _stage2_inputs(s.fw, inter_real=3, reverse_sorted="r")
-    assert s.moe._mxmoe_route_rows(inputs, routes)
-    (call,) = s.calls
-    assert call["per_slot_out"] is routes and call["kernelName"] == _REDUCE_G2
-    assert (call["model_dim"], call["inter_dim"], call["num_experts"]) == (5, 3, 8)
-    assert (call["a2_scale"], call["sorted_weights"], call["block_m"]) == (
-        "a2s",
-        "sw",
-        128,
+    x, routes = torch.zeros(m, h), torch.empty(m, 4, h)
+    used = api.moe.Mxfp4MoEMethod.apply_route_rows(
+        method, layer, x, None, None, None, None, None, routes, True
     )
-
-
-@pytest.mark.parametrize(
-    "other_fw, kernel",
-    [
-        (True, _REDUCE_G2),  # not the MXMOE front-end
-        (False, _REDUCE_G2.replace("_reduce_persist", "_atomic")),
-        (False, "flydsl_mxmoe_g2_a4w4_128x256x256"),  # its native GEMM2
-    ],
-)
-def test_other_gemm2s_leave_the_sum_to_the_caller(
-    mxmoe_stage2, caplog, other_fw, kernel
-):
-    s = mxmoe_stage2
-    fw = (lambda *a, **k: None) if other_fw else s.fw
-    with caplog.at_level(logging.WARNING, logger="atom"):
-        assert not s.moe._mxmoe_route_rows(_stage2_inputs(fw, kernel), None)
-    assert not s.calls and not caplog.text
-
-
-@pytest.mark.parametrize(
-    "change, reason",
-    [
-        ({"n_args": 6}, "aiter's stage-2 inputs changed"),
-        ({"drop": ("block_m",)}, "aiter's stage-2 inputs changed"),
-        ({"a2_scale": None}, "a stage-1 output without MXFP4 scales"),
-        ({"bias2": "b"}, "a GEMM2 bias"),
-        ({"expert_mask": "m"}, "an expert mask"),
-        ({"inter_real": 2}, "a padded inter_dim"),
-    ],
-)
-def test_route_rows_fall_back_where_aiter_would_refuse(
-    mxmoe_stage2, caplog, change, reason
-):
-    """The checks of aiter's per-slot stage 2 (`_captured_stage2_supports_overrides`,
-    but for the aux sort) and of its own call of this GEMM2: the caller runs the
-    summed stage 2."""
-    s = mxmoe_stage2
-    inputs = _stage2_inputs(s.fw, **change)
-    with caplog.at_level(logging.WARNING, logger="atom"):
-        assert not s.moe._mxmoe_route_rows(inputs, None)
-        assert not s.moe._mxmoe_route_rows(inputs, None)
-    assert not s.calls
-    assert caplog.text.count(f"MoE route rows off ({reason})") == 1
-
-
-def test_route_rows_fall_back_on_an_aiter_without_the_internals(
-    mxmoe_stage2, monkeypatch, caplog
-):
-    s = mxmoe_stage2
-    monkeypatch.delattr(s.fused_moe, "_flydsl_v2_stage2_wrapper")
-    with caplog.at_level(logging.WARNING, logger="atom"):
-        assert not s.moe._mxmoe_route_rows(_stage2_inputs(s.fw), None)
-    assert "MoE route rows off (aiter has no MXMOE stage-2 internals)" in caplog.text
+    assert used is per_slot
+    ((inputs, kw),) = api.runs
+    assert inputs == "inputs"
+    if per_slot:
+        assert kw == {"out": routes, "per_slot": True}
+    else:
+        assert kw.keys() == {"out"} and kw["out"].shape == (m, h)
+        assert kw["out"].data_ptr() == routes.data_ptr()
 
 
 def _w4_index(rows: int, k: int) -> torch.Tensor:
