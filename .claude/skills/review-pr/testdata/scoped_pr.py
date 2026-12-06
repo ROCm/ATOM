@@ -100,7 +100,9 @@ def scoped_trees(top, base_tree, head_tree, title="t"):
     meta = {"number": 7, "title": title, "baseRefOid": base, "headRefOid": head}
     meta["asOf"] = {"cutoff": "2026-12-01T00:00:00+00:00", "later_head": False}
     (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
-    (work / "pr.diff").write_bytes(git(root, "diff", "--binary", "-M", base, head))
+    # As fetch.sh writes it: attributes from the merge base's tree (base, here).
+    diff = git(root, f"--attr-source={base}", "diff", "--binary", "-M", base, head)
+    (work / "pr.diff").write_bytes(diff)
     (work / "base_head.txt").write_text(base + "\n", encoding="utf-8")
     (work / _scope.REVIEWS).write_text("", encoding="utf-8")  # no review yet
     _scope.record(work, root)

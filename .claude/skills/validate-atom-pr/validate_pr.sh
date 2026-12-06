@@ -24,6 +24,11 @@ LABEL=""
 OUT=""
 
 while [ $# -gt 0 ]; do
+  # A flag with no value after it is a CLI error (exit 2), not set -u's unbound $2.
+  case "$1" in
+    --repo|--patch|--head-sha|--target|--label|--out)
+      [ $# -ge 2 ] || { echo "validate_pr.sh: $1 needs a value" >&2; exit 2; } ;;
+  esac
   case "$1" in
     --repo) REPO=$2; shift 2 ;;
     --patch) PATCH=$2; shift 2 ;;

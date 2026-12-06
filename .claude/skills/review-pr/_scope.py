@@ -225,7 +225,11 @@ def facts(work, root):
         raise ScopeError("pr_meta.json carries no headRefOid or baseRefOid")
     mbase = git(root, "merge-base", base, head).decode().strip()
     opts = ("--no-ext-diff", "--no-textconv", "--diff-algorithm=myers", "-M", "-z")
-    counts = numstat(git(root, "diff", "--numstat", *opts, mbase, head))
+    # Attributes from the merge base's tree, never the checkout's: a PR's own
+    # .gitattributes (`*.cpp -diff`) in a worktree at its head would make its code
+    # binary (hostile18).
+    at_base = f"--attr-source={mbase}"
+    counts = numstat(git(root, at_base, "diff", "--numstat", *opts, mbase, head))
     status = name_status(git(root, "diff", "--name-status", *opts, mbase, head))
     diff = (work / "pr.diff").read_bytes()
     read = numstat(git(root, "apply", "--numstat", "-z", "-", stdin=diff))
@@ -277,19 +281,17 @@ def _login(actor):
 
 
 def rows_from_graphql(raw):
-    """reviews.jsonl's rows from `gh api graphql --paginate`'s output (bytes or text:
-    each page's response, one JSON document after another). Every page must hold the
-    PR's reviews connection, and the last must say there is no next page; else
-    ScopeError. A review's author and editor are their logins (None for none), its
-    commit its oid; lastEditedAt and editor are kept as GraphQL says them (`unedited`).
+    """reviews.jsonl's rows from `gh api graphql --paginate --slurp`'s output (bytes or
+    text: one JSON array of every page's response). Every page must hold the PR's
+    reviews connection, and the last must say there is no next page; else ScopeError.
+    A review's author and editor are their logins (None for none), its commit its oid;
+    lastEditedAt and editor are kept as GraphQL says them (`unedited`).
     """
-    text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-    decoder, pages, at = json.JSONDecoder(), [], 0
     try:
-        while text[at:].strip():
-            at = len(text) - len(text[at:].lstrip())
-            page, at = decoder.raw_decode(text, at)
-            pages.append(page["data"]["repository"]["pullRequest"]["reviews"])
+        slurped = json.loads(raw)
+        if not isinstance(slurped, list):
+            raise ScopeError(f"{REVIEWS_RAW}: not gh's --slurp array of pages")
+        pages = [p["data"]["repository"]["pullRequest"]["reviews"] for p in slurped]
         if not pages or pages[-1]["pageInfo"]["hasNextPage"] is not False:
             raise ScopeError(f"{REVIEWS_RAW}: the pages end before the last one")
         return [
@@ -580,8 +582,43 @@ def head_images(work, dest):
     return 0
 
 
+def inline_lines(comments):
+    """comments.txt's lines for the PR's inline comments (the REST API's rows): each one
+    with a body, but a bot's. A bot is GitHub's `user.type` Bot, or the login this run
+    posts under (_identity.is_bot, compared as GitHub compares logins): the bot's token
+    is a user account's, so its own inline comments are type User."""
+    out = []
+    for c in comments:
+        user = c.get("user") or {}
+        body = (c.get("body") or "").strip()
+        if not body or user.get("type") == "Bot" or _identity.is_bot(user.get("login")):
+            continue
+        line = c.get("line") or c.get("original_line") or ""
+        out.append(f"[INLINE {user.get('login', '')}] {c.get('path', '')}:{line}")
+        out.append(f"  {body[:250]}")
+    return out
+
+
+def print_inline(work):
+    """fetch.sh: inline_lines of review_comments.json, printed."""
+    path = pathlib.Path(work) / "review_comments.json"
+    try:
+        comments = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ScopeError(f"review_comments.json unreadable: {exc}") from exc
+    for line in inline_lines(comments):
+        print(line)
+    return 0
+
+
 def main(argv):
-    """reviews <work> | record <work> <root> | head-images <work> <dest>."""
+    """reviews <work> | record <work> <root> | head-images <work> <dest> | inline <work>."""
+    if len(argv) == 2 and argv[0] == "inline":
+        try:
+            return print_inline(argv[1])
+        except ScopeError as exc:
+            print(f"inline comments: {exc}", file=sys.stderr)
+            return 3
     if len(argv) == 2 and argv[0] == "reviews":
         try:
             return save_reviews(argv[1])
