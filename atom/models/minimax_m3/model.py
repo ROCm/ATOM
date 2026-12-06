@@ -1682,8 +1682,8 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
         **_: object,
     ) -> torch.Tensor | IntermediateTensors:
         # Outside the compiled MiniMaxM3Model on purpose: a supported decode step of
-        # up to MAX_TOKENS tokens runs the mono kernels, everything else the
-        # original model.
+        # up to min(MAX_TOKENS, ATOM_MONO_MAX_ROWS) tokens runs the mono kernels,
+        # everything else the original model.
         if self._mono.supports(
             input_ids, positions, intermediate_tensors, inputs_embeds
         ):
