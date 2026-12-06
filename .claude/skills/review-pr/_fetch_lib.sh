@@ -107,14 +107,14 @@ head_images() {  # reads WORK SKILLS_ROOT
 
 # triage.py's artifacts, from git's facts alone -- scope.json, applies.json and the blobs
 # of the PR's commits: rules.txt and rules.json (the families and rules derived for the
-# PR's files), rules_expanded.txt (those rules' bodies from rules.md) and symbols.txt
+# PR's files), rules_expanded.txt (those rules' bodies from _rules_data.py) and symbols.txt
 # (the PR's new imports, resolved in the merged tree). pr.diff is no input of any of
 # them (triage_test.py: unreadable, or garbage, every artifact is the same).
 triage_artifacts() {  # reads WORK SKILLS_ROOT PR_TITLE; after applies_check
   local t="$SKILLS_ROOT/review-pr/triage.py"
   "$t" rules "$PR_TITLE" "$WORK/rules.json" "$WORK/scope.json" | tee "$WORK/rules.txt"
-  if ! "$t" expand "$WORK/rules.json" "$SKILLS_ROOT/review-pr/rules.md" > "$WORK/rules_expanded.txt"; then
-    echo "rule bodies could not be expanded; rules.md has drifted from the deriver" >&2
+  if ! "$t" expand "$WORK/rules.json" > "$WORK/rules_expanded.txt"; then
+    echo "rule bodies could not be expanded; _rules_data.py has drifted from the deriver" >&2
     return 1
   fi
   "$t" symbols "$WORK/scope.json" "$WORK/applies.json" | tee "$WORK/symbols.txt"

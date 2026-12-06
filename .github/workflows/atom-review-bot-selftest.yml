@@ -68,10 +68,8 @@ jobs:
       - name: check_prompts passes
         run: python3 .claude/skills/review-pr/check_prompts.py
 
-      - name: MAPPING.md matches the deriver
-        run: |
-          python3 .claude/skills/review-pr/triage.py mapping > /tmp/mapping.md
-          diff /tmp/mapping.md .claude/skills/review-pr/MAPPING.md
+      - name: rules.md and MAPPING.md are their renders
+        run: python3 .claude/skills/review-pr/triage.py rendered
 
       - name: Lint the skill for real errors
         run: |

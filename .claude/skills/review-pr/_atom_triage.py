@@ -30,8 +30,10 @@ test target); nothing else classifies a path.
 K1 K2 go to every PR, K5 K8 to every PR that changes code, and K3 K4 K6 K7 K9 K10 to
 every PR that changes product code; the reviewer decides whether each one applies.
 triage.py's FAMILIES table says which rules each family carries and which kinds of path
-derive it (MAPPING.md is rendered from that table); this module says what kind each path
-is, decides rules.txt's `depth:` line, and writes the same facts as rules.json.
+-- and, for the few whose defect is in a file's imports, which `ast` facts -- derive it
+(MAPPING.md is rendered from that table); this module says what kind each path is,
+decides rules.txt's `depth:` line from the areas and facts alone (DEEP_AREAS,
+DEEP_FACTS), never from which families fired, and writes the same facts as rules.json.
 """
 
 import fnmatch
@@ -60,19 +62,15 @@ BUILD_NAMES = frozenset(
 )
 BUILD_PATTERNS = (*REQUIREMENTS, "Dockerfile.*", "*.dockerfile", "*.cmake", "*.patch")
 CI_DIR = ".github/"
-# Families that put a kernel, a dispatch or a Tier 1/2 file in the diff -- or, decided
-# by path alone, may: every code change under atom/ derives dispatch-change, so it is Deep.
-DEEP_FAMILIES = frozenset(
-    (
-        "tier1-every-request",
-        "tier2-shared-op",
-        "dispatch-change",
-        "cudagraph-capture",
-        "flydsl-unbounded-descriptor",
-        "production-kernel-belongs-in-aiter",
-    )
-)
-DEEP_PREFIX = "triton-"
+# Depth is not the checklist. Which rules a reviewer is shown is FAMILIES' (triage.py);
+# how deep the review reads is decided only by what a path or a real tool carries: a
+# product file in one of DEEP_AREAS, or one whose head blob `ast` finds importing one of
+# DEEP_FACTS (triage.content_facts; a product Python file that does not parse counts as
+# importing all of them), or a diff over DEEP_ADDED lines. A family keyed on `atom` alone
+# says nothing about depth: deriving it for every change under atom/ once made every one
+# of them Deep (hostile13: a 9-line P/D fix read like a kernel rewrite).
+DEEP_AREAS = ("tier1", "tier2", "flydsl", "kernel")
+DEEP_FACTS = ("triton", "aiter", "cudagraph")
 # Over this many added lines a review reads every changed file whole.
 DEEP_ADDED = 300
 
@@ -150,10 +148,19 @@ AREAS = (
     ),
     ("env-registry", ("atom/utils/envs.py",)),
     ("common-path", ("atom/model_ops/*", "atom/model_engine/*", "atom/spec_decode/*")),
-    # Any Python file under atom/ may hold a Triton kernel: on main (2026-12) 180 of them
-    # do, spread over atom/{model_ops,models,plugin,kv_transfer,distributed,spec_decode,
-    # quantization,utils}/ -- no directory list decides it, so none is kept.
-    ("triton", ("atom/*.py",)),
+    # A kernel by where it lives: a kernels directory, or a compiled kernel source. A
+    # Triton kernel can live in any Python file under atom/ (on main, 2026-12, 180 do, in
+    # no directory list): that one is found by its import (triage.content_facts).
+    (
+        "kernel",
+        (
+            "atom/*/kernels/*",
+            "atom/*_kernels/*",
+            "atom/*.cu",
+            "atom/*.cuh",
+            "atom/*.hip",
+        ),
+    ),
     ("process-env-module", ("atom/process_env.py",)),
     (
         "temp-script",
@@ -231,16 +238,38 @@ def changes_product_code(paths):
     return any(kind(p).type == "product" for p in paths)
 
 
-def depth(files, families):
+def deep_reasons(files, facts):
+    """{reason: [path]}: each DEEP_AREAS area a product file is in, and each DEEP_FACTS
+    fact `facts` ({path: frozenset, or None when its blob did not parse}) holds for one.
+    """
+    out = {}
+    for path in sorted(files):
+        k = kind(path)
+        if k.type != "product":
+            continue
+        got = facts.get(path, frozenset())
+        reasons = [a for a in DEEP_AREAS if a in k.areas]
+        if got is None:
+            reasons.append("unparsed Python")
+        else:
+            reasons += [f"imports {f}" for f in DEEP_FACTS if f in got]
+        for r in reasons:
+            out.setdefault(r, []).append(path)
+    return out
+
+
+def depth(files, facts):
     """(Quick | Standard | Deep, why), for rules.txt's `depth:` line and rules.json.
 
     Deep wins over Quick: a docs-only or tests-only diff over DEEP_ADDED lines is
     read whole like any other."""
     added = sum(f["added"] for f in files.values())
-    names = {name for name, _ in families}
-    deep = sorted(n for n in names if n in DEEP_FAMILIES or n.startswith(DEEP_PREFIX))
+    deep = deep_reasons(files, facts)
     if deep:
-        return "Deep", ", ".join(deep)
+        return "Deep", "; ".join(
+            f"{r}: {ps[0]}" + (f" (+{len(ps) - 1})" if len(ps) > 1 else "")
+            for r, ps in sorted(deep.items())
+        )
     if added > DEEP_ADDED:
         return "Deep", f"{added} added lines (over {DEEP_ADDED})"
     if not changes_product_code(files):

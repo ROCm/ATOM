@@ -19,13 +19,14 @@ both ways (it read a write inside a docstring, missed `getenv` imported from `os
 knob split over lines, a line moved into `forward`); which of those a diff holds is the
 reviewer's to read in the rule bodies the families expand to.
 """
-import ast, collections, json, re, sys, pathlib  # re: rules.md's own anchors, expand_rules
+import ast, collections, difflib, json, sys, pathlib
 from collections import OrderedDict
 from typing import NamedTuple, Optional
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _atom_triage  # ATOM-only and linted: file type, areas, depth, STEPn sections
 import _scope  # the PR's files and their blobs, from git
+import _rules_data  # the rules, one record per id: rules.md is rendered from it
 
 def scoped_files(scope_path):
     """`rules`' input: the PR's files as _scope.py recorded them (scope.json `files`,
@@ -37,6 +38,15 @@ def scoped_files(scope_path):
         return None
     return OrderedDict((path, {"added": change["additions"]})
                        for path, change in kept["files"].items())
+
+
+def head_source(scope_path):
+    """content_facts' `source`: a path's blob at the PR's head (_scope.blob, git's), or
+    None when scope.json names no head to read."""
+    kept = json.loads(pathlib.Path(scope_path).read_text(encoding="utf-8"))
+    if not kept.get("root") or not kept.get("head"):
+        return None
+    return lambda path: _scope.blob(kept["root"], kept["head"], path)
 
 
 # Measured over 40 merged ATOM PRs (2026-11), counting only NON-TEST added lines: median
@@ -104,9 +114,10 @@ EVERY = frozenset(("prose", "product", "test", "build"))
 
 class Family(NamedTuple):
     """One rule family: its rules, and the paths that derive it, by `_atom_triage.kind`
-    alone. It is derived when at least `at_least` of the PR's paths -- or of their
-    top-level directories, with `per_top` -- have a type in `types`, are in area `area`
-    (None: any path) and in none of the areas `unless`."""
+    and, with `fact`, by content_facts. It is derived when at least `at_least` of the
+    PR's paths -- or of their top-level directories, with `per_top` -- have a type in
+    `types`, are in area `area` (None: any path), in none of the areas `unless`, and,
+    with `fact`, hold it (or their head blob did not parse)."""
 
     name: str
     rules: str
@@ -115,6 +126,7 @@ class Family(NamedTuple):
     unless: frozenset = frozenset()
     at_least: int = 1
     per_top: bool = False
+    fact: Optional[str] = None
 
 
 # A diff with no code in it -- docs, the skill's own prose -- has no surface for any code
@@ -132,22 +144,23 @@ FAMILIES = (
     # atom/plugin/{sglang,vllm} are hot but Tier 3 by SKILL.md's Q4: this family's E2/E3
     # are the rules that cover them.
     Family("plugin-bridge", "E2 E3", "plugin"),
-    # What a diff calls, branches on, casts, captures, shards, reads from the environment,
-    # compares against a sentinel, keeps in a tracking set, hands between streams or
-    # mutates on a batch is in its text, which triage does not read: every one of these is
-    # asked of every change to code under atom/.
-    Family("aiter-dep", "E1 B5", "atom"),
-    Family("dispatch-change", "B1 B2 B6", "atom"),
-    Family("fp8-quant", "C1 C2", "atom"),
-    Family("cudagraph-capture", "D1 D4", "atom"),
-    Family("ep-tp-shapes", "A3 B2", "atom"),
-    Family("env-var-registry", "HK5", "atom"),
+    # What a diff branches on, shards, compares against a sentinel or keeps in a tracking
+    # set is in its text, which triage does not read: one checklist row, asked of every
+    # change to code under atom/ (it decides no depth).
+    Family("atom-code", "B1 B2 B6 A3 D10 F2", "atom"),
+    # Whom a file calls, and what it reaches, is in its imports and attribute chains,
+    # which `ast` reads from its head blob (content_facts).
+    Family("aiter-dep", "E1 B5", "atom", fact="aiter"),
+    Family("fp8-quant", "C1 C2", "atom", fact="fp8"),
+    Family("cudagraph-capture", "D1 D4", "atom", fact="cudagraph"),
+    Family("env-var-registry", "HK5", "atom", fact="env"),
+    Family("stream-sync", "G1", "atom", fact="stream"),
+    Family("blocking-queue", "G1b", "atom", fact="queue"),
+    Family("scheduledbatch-mutation", "H1", "atom", fact="batch"),
     Family("temp-script", "HK1", "temp-script"),
     Family("incomplete-code", "HK4"),
     # Three or more top-level directories.
     Family("scattered-diff", "HK2", types=EVERY, at_least=3, per_top=True),
-    Family("sentinel-value", "D10", "atom"),
-    Family("unbounded-tracking-set", "F2", "atom"),
     # A4/D10/F2's citations are in atom/kv_transfer/{offload,disaggregation}
     # (ATOM#2305, #2146, #2000 and the #2315 revert).
     Family("kv-transfer", "A4 D10 F2", "kv-transfer"),
@@ -158,12 +171,10 @@ FAMILIES = (
     # D11: PR#2683 (e1e8cb034), ATOM's FlyDSL kernel surface.
     Family("flydsl-unbounded-descriptor", "D11", "flydsl"),
     Family("cpu-gpu-sync", "G2", "model-code"),
-    Family("stream-lifetime", "G1 G1b", "atom"),
-    Family("scheduledbatch-mutation", "H1", "atom"),
     Family("batch-consumer-purity", "H2", "model-runner"),
-    # E4 (ATOM#2465, #1104, #2510, #1593): a kernel or a kernel-switching env var landed
-    # in ATOM's product code instead of aiter.
-    Family("production-kernel-belongs-in-aiter", "E4", "atom", PRODUCT),
+    # E4 (ATOM#2465, #1104, #2510, #1593): a kernel landed in ATOM's product code instead
+    # of aiter -- a file in a kernel path or one importing triton (the `kernel` fact).
+    Family("production-kernel-belongs-in-aiter", "E4", "atom", PRODUCT, fact="kernel"),
     # B7 (ATOM#755): a parallel-linear constructor with no prefix= -- a call spans hunks,
     # so the reviewer is asked about every one in model construction code.
     Family("model-construction-code", "B7", "model-construction", PRODUCT),
@@ -188,12 +199,12 @@ FAMILIES = (
     # whether a product change stops at the symptom is asked of every one; a comment
     # saying so was only the case the author admitted.
     Family("workaround-not-root-fix", "N6", types=PRODUCT),
-    # Triton (T1 T3 T6 T8), ported from aiter's own review-pr skill; T8 exempts tests,
-    # where a pinned launch knob is pinned on purpose.
-    Family("triton-mask-bounds", "T1", "triton"),
-    Family("triton-launch-cfg", "T3", "triton"),
-    Family("triton-grid-map", "T6", "triton"),
-    Family("triton-launch-knob-hardcoded", "T8", "triton", PRODUCT),
+    # Triton (T1 T3 T6 T8), ported from aiter's own review-pr skill, for a file under
+    # atom/ that imports triton; T8 exempts tests, where a launch knob is pinned on purpose.
+    Family("triton-mask-bounds", "T1", "atom", fact="triton"),
+    Family("triton-launch-cfg", "T3", "atom", fact="triton"),
+    Family("triton-grid-map", "T6", "atom", fact="triton"),
+    Family("triton-launch-knob-hardcoded", "T8", "atom", PRODUCT, fact="triton"),
     Family("generic-code", "A1 B1 D4"),
     # Family K (rules.md § K): REVIEW.md's checklist. Which file is code is
     # _atom_triage.py's; whether each check applies is the reviewer's.
@@ -203,28 +214,134 @@ FAMILIES = (
 )
 
 
-def fires(family, kinds):
-    """Whether `family` is derived for the paths `kinds` ({path: Kind})."""
+def _holds(fact, got):
+    """Whether a path's content facts `got` (None: its blob did not parse) hold `fact`."""
+    return fact is None or got is None or fact in got
+
+
+def fires(family, kinds, facts):
+    """Whether `family` is derived for the paths `kinds` ({path: Kind}) whose content
+    facts are `facts` (content_facts)."""
     counted = {k.top if family.per_top else path for path, k in kinds.items()
                if k.type in family.types
                and (family.area is None or family.area in k.areas)
-               and not family.unless & k.areas}
+               and not family.unless & k.areas
+               and _holds(family.fact, facts.get(path, frozenset()))}
     return len(counted) >= family.at_least
 
 
-def derive(files, title=""):
+# ------------------------------------------------------------------ content facts
+# What a family needs a file's content for, read by `ast` from the head blob: the modules
+# it imports (an Import's names, an ImportFrom's module and module.name, a relative one
+# resolved by module_of) and the torch attributes it reaches (`torch.cuda.graph(...)`).
+# A module's dotted parts decide a fact; no line of text is matched.
+def _dotted(node):
+    """`a.b.c` for an Attribute chain over a Name, else None."""
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    return ".".join([node.id] + parts[::-1])
+
+
+def _graphish(part):
+    return "graph" in part.lower() or "captur" in part.lower()
+
+
+def _facts_of_name(dotted):
+    """The facts one imported module or reached attribute (dotted) carries."""
+    parts = dotted.split(".")
+    out = set()
+    if parts[0] == "triton":
+        out |= {"triton", "kernel"}
+    if parts[0] == "aiter":
+        out.add("aiter")
+    if parts[0] in ("aiter", "atom", "torch") and any(
+            w in p.lower() for p in parts[1:] for w in ("quant", "fp8", "float8", "dtypes")):
+        out.add("fp8")
+    cuda = parts[:2] == ["torch", "cuda"]
+    framework = parts[0] in ("atom", "vllm", "sglang")
+    if (cuda or framework) and any(map(_graphish, parts[1:])):
+        out.add("cudagraph")
+    if (cuda or framework) and any(
+            w in p.lower() for p in parts[1:] for w in ("stream", "event", "synchronize")):
+        out.add("stream")
+    if parts[0] in QUEUE_MODULES:
+        out.add("queue")
+    if (parts[0] == "os" and parts[1:2] and parts[1] in ENV_NAMES) or (
+            parts[0] == "atom" and "envs" in parts):
+        out.add("env")
+    if parts[0] == "atom" and parts[-1] == "ScheduledBatch":
+        out.add("batch")
+    return out
+
+
+# A blocking get (G1b) is a queue's: the modules that hand one out.
+QUEUE_MODULES = ("queue", "multiprocessing", "threading", "zmq", "asyncio")
+# What reads or writes the process environment from `os`.
+ENV_NAMES = ("environ", "getenv", "putenv", "unsetenv", "environb")
+
+
+def imported_facts(path, tree):
+    """The facts of every module the module `tree` (the file at `path`) imports, and of
+    every `torch.` attribute chain it reaches."""
+    out = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            mod = module_of(path, node) or ""
+            names = [mod] + [f"{mod}.{a.name}" for a in node.names]
+        elif isinstance(node, ast.Attribute):
+            names = [d for d in (_dotted(node),) if d and d.split(".")[0] in ("torch", "os")]
+        else:
+            continue
+        for name in names:
+            out |= _facts_of_name(name)
+    return out
+
+
+def content_facts(files, source):
+    """{path: frozenset of facts, or None when its head blob did not parse} for the PR's
+    files under atom/: `kernel` for a kernel path; for a Python file, what
+    imported_facts reads from its head blob (`source(path)`: bytes, or None for no
+    regular file there, which holds nothing). With no `source` -- no tree to read -- every
+    Python file under atom/ is None: a family that needs content is included, never
+    dropped, and the file counts toward depth."""
+    out = {}
+    for path in files:
+        k = _atom_triage.kind(path)
+        if "atom" not in k.areas:
+            continue
+        got = {"kernel"} if "kernel" in k.areas else set()
+        if "python" in k.areas:
+            data = source(path) if source else None
+            tree = _parsed(data)
+            if tree is None and (data is not None or source is None):
+                out[path] = None
+                continue
+            got |= imported_facts(path, tree) if tree is not None else set()
+        out[path] = frozenset(got)
+    return out
+
+
+def derive(files, title="", facts=None):
     """[(family, rules)] for the PR's files: TEXT_ONLY's row for a diff of prose alone,
-    else every FAMILIES row the paths' kinds derive, in table order."""
+    else every FAMILIES row the paths' kinds and content facts (content_facts; None:
+    none read, so every Python file under atom/ is unparsed) derive, in table order."""
     if _atom_triage.text_only(list(files)):
         return [(TEXT_ONLY.name, TEXT_ONLY.rules)]
     kinds = {p: _atom_triage.kind(p) for p in files}
-    return [(f.name, f.rules) for f in FAMILIES if fires(f, kinds)]
+    facts = content_facts(files, None) if facts is None else facts
+    return [(f.name, f.rules) for f in FAMILIES if fires(f, kinds, facts)]
 
 
 # Rules deliberately absent from every derivation, with the reason. A rule not on this
 # list and not emitted by any family is unreachable: documented, and read by nobody, ever.
 # The failure is invisible from inside a review -- the ledger only ever sees rules that
-# were derived -- so `triage.py mapping` is what surfaces it.
+# were derived -- so MAPPING.md (`triage.py render`) is what surfaces it.
 #
 # These 12 ids are rules.md bodies no FAMILIES row carries: the P0 minimal deriver emits
 # only ALL_RULES's ids, and these are the rest. Carried over verbatim from
@@ -245,69 +362,52 @@ ALL_RULES = " ".join(dict.fromkeys(
     r for f in (TEXT_ONLY,) + FAMILIES for r in f.rules.split()))
 
 
-def expand_rules(rule_ids, rules_md):
-    """Full text of exactly the derived rules, each under its category heading.
+def rule_text(rule):
+    """One rule as rules.md shows it: a housekeeping table row, else its bold heading
+    line and its body."""
+    if "trigger" in rule:
+        return f"| {rule['id']} {rule['title']} | {rule['trigger']} | {rule['flag']} |\n"
+    return f"**{rule['id']} — {rule['title']}\n{rule['body']}"
 
-    The derivation cut which rules the reviewer is TOLD to check from 44 to a median
-    of 12, but every rule's text still shipped in SKILL.md and loaded on every review:
-    383 lines of rule bodies against a median need of 103. Telling a reader to ignore
-    73% of what is in front of them is not the same as not putting it there."""
+
+def render_rules():
+    """rules.md, rendered from _rules_data: the preamble, then each category's heading,
+    its intro, its rules in table order and its outro."""
+    out = [_rules_data.PREAMBLE]
+    for cat in _rules_data.CATEGORIES:
+        out.append(f"{cat['heading']}\n{cat['intro']}")
+        out += [rule_text(r) for r in _rules_data.RULES if r["category"] == cat["key"]]
+        out.append(cat["outro"])
+    return "".join(out)
+
+
+def expand_rules(rule_ids):
+    """(text, emitted, unresolved): exactly the derived rules, looked up by id in
+    _rules_data, each under its category heading; housekeeping rows under their table's.
+
+    The derivation cuts which rules the reviewer is TOLD to check: over the 20 merged
+    ATOM PRs of hostile13 (2026-12), a median of 34.5 of the 53 derivable ids, and every
+    rule's text still shipped in SKILL.md once and loaded on every review. Telling a
+    reader to ignore what is in front of them is not the same as not putting it there."""
     want = set(rule_ids)
-    lines = rules_md.split("\n")
-    starts = [(i, m.group(1)) for i, l in enumerate(lines)
-              if (m := re.match(r"\*\*([A-Z]+\d+[a-z]?) — ", l))]
-    heading, head_at = None, {}
-    for i, l in enumerate(lines):
-        if l.startswith("### "):
-            heading = l
-        head_at[i] = heading
-    # Housekeeping rules are documented as table rows, not `**HKn — **` blocks. Treating
-    # them as a missing body reported 277 of 600 PRs as drifted when nothing had drifted.
-    # (STEP4 is an ordinary body, under rules.md's `### STEP` heading.)
-    table_rows, table_head = {}, []
-    # Both assignments of this flag are equivalent mutants today and that is contingent,
-    # not safe: the flag is closed by the first `###` before any table row appears, and
-    # nothing after Housekeeping carries a table, so flipping either changes no output.
-    # Move a table into the span this scan walks and the equivalence ends -- rows from
-    # another section would be emitted as housekeeping rules. No test can distinguish the
-    # two today; writing one that passes regardless would only have flattered the score.
-    in_hk = False
-    for i, l in enumerate(lines):
-        if l.startswith("### Housekeeping"):
-            in_hk = True
+    cats = {c["key"]: c for c in _rules_data.CATEGORIES}
+    out, emitted, last = [], [], None
+    rows = [r for r in _rules_data.RULES if r["id"] in want and "trigger" in r]
+    for rule in _rules_data.RULES:
+        if rule["id"] not in want or "trigger" in rule:
             continue
-        if in_hk and l.startswith("### "):
-            in_hk = False
-        if not in_hk:
-            continue
-        if l.startswith("|") and len(table_head) < 2:
-            table_head.append(l)
-        for rid in re.findall(r"\b(HK\d+[a-z]?)\b", l):
-            if l.startswith("|"):
-                table_rows.setdefault(rid, l)
-
-    out, emitted, last_head = [], [], None
-    for (i, rid), (j, _) in zip(starts, starts[1:] + [(len(lines), "")]):
-        if rid not in want:
-            continue
-        k = i
-        while k < j and not lines[k].startswith(("### ", "## ")):
-            k += 1
-        if head_at[i] and head_at[i] != last_head:
-            last_head = head_at[i]
-            out.append(head_at[i])
-            out.append("")
-        out.extend(lines[i:k])
-        emitted.append(rid)
-
-    hk = [r for r in sorted(want) if r in table_rows]
-    if hk:
-        out += ["", "### Housekeeping (quick scan)", ""] + table_head
-        out += [table_rows[r] for r in hk]
-        emitted += hk
-
+        if rule["category"] != last:
+            last = rule["category"]
+            out.append(f"{cats[last]['heading']}\n\n")
+        out.append(rule_text(rule))
+        emitted.append(rule["id"])
+    if rows:
+        head = cats[rows[0]["category"]]
+        out.append(f"\n{head['heading']}\n{head['intro']}")
+        out += [rule_text(r) for r in rows]
+        emitted += [r["id"] for r in rows]
     unresolved = sorted(want - set(emitted))
-    return "\n".join(out).rstrip() + "\n", emitted, unresolved
+    return "".join(out).rstrip() + "\n", emitted, unresolved
 
 
 # ------------------------------------------------------------------- mapping
@@ -319,6 +419,8 @@ def condition(family):
     out = f"{where}, {'/'.join(sorted(family.types))}"
     if family.unless:
         out += ", not " + "/".join(f"`{a}`" for a in sorted(family.unless))
+    if family.fact:
+        out += f", head blob holds `{family.fact}`"
     if family.at_least > 1:
         out += f", {family.at_least}+ {'top-level directories' if family.per_top else 'paths'}"
     return out
@@ -335,9 +437,9 @@ def render_mapping():
     width = max(len(f.name) for f in rows)
     lines = ["# Family -> rule mapping",
              "",
-             "Generated by `triage.py mapping`. Do not edit — regenerate with",
-             "`python3 triage.py mapping > MAPPING.md` and diff, which is how a",
-             "disagreement between this file and the deriver is caught.",
+             "Generated by `triage.py render`. Do not edit — regenerate with",
+             "`python3 triage.py render`; `triage.py rendered` (the selftest lane) fails",
+             "on a copy that differs, which is how a disagreement with the deriver is caught.",
              "",
              f"{len(rows)} families, {len(ALL_RULES.split())} distinct rule ids.",
              "",
@@ -543,8 +645,9 @@ def render_symbols(scope, applies):
 
 USAGE = """usage: triage.py rules <title> <rules.json> <scope.json>
        triage.py symbols <scope.json> <applies.json>
-       triage.py expand <rules.json> <rules.md>
-       triage.py mapping"""
+       triage.py expand <rules.json>
+       triage.py render [<dir>]
+       triage.py rendered [<dir>]"""
 
 
 def rules_mode(title, facts, scope_path):
@@ -553,7 +656,8 @@ def rules_mode(title, facts, scope_path):
     (_scope.py), each read from git path by path."""
     try:
         files = scoped_files(scope_path)
-        types = derive(files, title) if files else []
+        content = content_facts(files or {}, head_source(scope_path))
+        types = derive(files, title, content) if files else []
     except Exception as exc:
         # Never take the review down, and never silently narrow it: files this cannot
         # read fall back to the full rule set, which is the pre-derivation behaviour.
@@ -568,7 +672,7 @@ def rules_mode(title, facts, scope_path):
         return 0
     rules = sorted({r for _, rs in types for r in rs.split()})
     print(f"  files={len(files)}  types={len(types)}  rules={len(rules)}/{len(ALL_RULES.split())}")
-    depth = _atom_triage.depth(files, types)
+    depth = _atom_triage.depth(files, content)
     print(coverage_line(files))
     print(f"  depth: {depth[0]} -- {depth[1]}")
     areas = {p: _atom_triage.kind(p).areas for p in files}
@@ -581,29 +685,51 @@ def rules_mode(title, facts, scope_path):
     return 0
 
 
-def expand_mode(facts, rules_md):
-    """The bodies of rules.json's rules; exit 1 naming any rules.md lacks."""
+def expand_mode(facts):
+    """The bodies of rules.json's rules; exit 1 naming any _rules_data lacks."""
     rule_ids = json.loads(pathlib.Path(facts).read_text(encoding="utf-8"))["rules"]
-    text, emitted, missing = expand_rules(rule_ids, pathlib.Path(rules_md).read_text())
+    text, emitted, missing = expand_rules(rule_ids)
     sys.stdout.write(text)
     if missing:
-        # A derived rule with no body is a rules.md that drifted from the deriver.
+        # A derived rule with no body is a rule table that drifted from the deriver.
         # Say so loudly: silently emitting 11 of 12 reads exactly like emitting 12.
         print(f"\nMISSING-RULE-TEXT: {' '.join(missing)} derived but not found in "
-              f"{rules_md}", file=sys.stderr)
+              "_rules_data.py", file=sys.stderr)
         return 1
     print(f"\n({len(emitted)} rule bodies)", file=sys.stderr)
     return 0
 
 
+# The files rendered from data, each with its renderer: never edited by hand.
+RENDERED = (("rules.md", render_rules), ("MAPPING.md", render_mapping))
+HERE = pathlib.Path(__file__).resolve().parent
+
+
+def render_mode(where, check):
+    """Write each RENDERED file into `where`, or with `check` compare it there and exit
+    1 naming every one that differs from its render (difflib's unified diff)."""
+    bad = 0
+    for name, render in RENDERED:
+        path, want = pathlib.Path(where) / name, render()
+        if not check:
+            path.write_text(want, encoding="utf-8")
+            continue
+        have = path.read_text(encoding="utf-8") if path.is_file() else ""
+        if have != want:
+            bad += 1
+            sys.stdout.writelines(difflib.unified_diff(
+                have.splitlines(True), want.splitlines(True), str(path), f"{name} (rendered)"))
+            print(f"NOT-RENDERED: {path} differs from `triage.py render`")
+    return 1 if bad else 0
+
+
 def main(argv):
-    if argv == ["mapping"]:
-        sys.stdout.write(render_mapping())
-        return 0
+    if argv[:1] in (["render"], ["rendered"]) and len(argv) <= 2:
+        return render_mode(argv[1] if len(argv) == 2 else HERE, argv[0] == "rendered")
     if len(argv) == 4 and argv[0] == "rules":
         return rules_mode(*argv[1:])
-    if len(argv) == 3 and argv[0] == "expand":
-        return expand_mode(*argv[1:])
+    if len(argv) == 2 and argv[0] == "expand":
+        return expand_mode(argv[1])
     if len(argv) == 3 and argv[0] == "symbols":
         scope, applies = (json.loads(pathlib.Path(a).read_text(encoding="utf-8"))
                           for a in argv[1:])
