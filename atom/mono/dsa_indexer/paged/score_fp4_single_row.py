@@ -61,16 +61,22 @@ def load_keys_raw(c, page, nt):
             if c["index_mfma"]:
                 physical_row = (page % 8) * 8 + fx.Int64(row)
                 vaddr.append(
-                    a["plane"] + (page // 8) * 4096 + fx.Int64(kg * 1024) + physical_row * 16
+                    a["plane"]
+                    + (page // 8) * 4096
+                    + fx.Int64(kg * 1024)
+                    + physical_row * 16
                 )
                 saddr.append(
-                    a["pscale"] + (page // 8) * 256 + fx.Int64((kg % 2) * 128)
+                    a["pscale"]
+                    + (page // 8) * 256
+                    + fx.Int64((kg % 2) * 128)
                     + (physical_row % 32) * 4
                 )
                 byte = fx.Int32(kg // 2 * 2) + fx.Int32(physical_row // 32)
             else:
                 vaddr.append(
-                    a["plane"] + page * 512
+                    a["plane"]
+                    + page * 512
                     + fx.Int64(kg * 32 + (row // 4) * 16 + (row % 4) * 128)
                 )
                 sb = a["pscale"] + page * 32 + fx.Int64(kg * 8 + row)
@@ -142,7 +148,8 @@ def score_step(c, lead, rows, outs, kv, kvs, st, after_mfmas):
                     relu2 = x + fx.Float32(fmath.absf(x))
                     w = weights[part][mi * 4 + e]
                     total = (
-                        relu2 * w if total is None
+                        relu2 * w
+                        if total is None
                         else fx.Float32(fmath.fma(relu2, w, total))
                     )
             partials.append(total)

@@ -88,15 +88,22 @@ def _run_splits_wide(c, kind, base=0):
     for w in range_constexpr(SPLIT_SEG_LG + 1):
         need = fx.Int32(0)
         for tile in range_constexpr(tiles):
-            need = need + uniform(wave_sum(actives[tile].select(
-                fx.max(ip.cdiv(counts[tile], CHUNK << w), 1), fx.Int32(0))))
+            need = need + uniform(
+                wave_sum(
+                    actives[tile].select(
+                        fx.max(ip.cdiv(counts[tile], CHUNK << w), 1), fx.Int32(0)
+                    )
+                )
+            )
         fits = need <= BLOCKS
         segment = (fits & ~found).select(fx.Int32(CHUNK << w), segment)
         found = found | fits
     carry = fx.Int32(0)
     starts, ends = [], []
     for tile in range_constexpr(tiles):
-        slots = actives[tile].select(fx.max(ip.cdiv(counts[tile], segment), 1), fx.Int32(0))
+        slots = actives[tile].select(
+            fx.max(ip.cdiv(counts[tile], segment), 1), fx.Int32(0)
+        )
         end = wave_incl_scan(slots, lane) + carry
         starts.append(end - slots)
         ends.append(end)

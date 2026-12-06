@@ -665,9 +665,7 @@ def _st_out(c, v, name, i):
     at one offset from every rank's base."""
     a = c["args"]
     world = (
-        c["output_world"]
-        if "output_world" in c
-        else c["d"].tp if c["tok_par"] else 1
+        c["output_world"] if "output_world" in c else c["d"].tp if c["tok_par"] else 1
     )
     if const_expr(world > 1):
         off = a[name] - c["sym"]
@@ -681,9 +679,7 @@ def _publish_all(c, region, t):
     """Token t's flag in ``region`` after this CTA's outputs: this rank's
     scratch, or in a token-parallel launch every rank's peer region."""
     world = (
-        c["output_world"]
-        if "output_world" in c
-        else c["d"].tp if c["tok_par"] else 1
+        c["output_world"] if "output_world" in c else c["d"].tp if c["tok_par"] else 1
     )
     if const_expr(world > 1):
         flags = [
@@ -798,25 +794,33 @@ def stage_ilist_pair(c, t1, raw1, t2, raw2, max_chunks):
     a = c["args"]
     k = ip.TOPK
     segment = isp.segment_for(c.get("select_seg", ip.SEG), "sel")
-    full_pt = segment // THREADS
     ts = (t1, t2)
     bounds = [ip.kind_bound("sel", raw1), ip.kind_bound("sel", raw2)]
     ns = [ip.list_inputs(b, 0, 0, k, seg=segment) for b in bounds]
     flag_groups = -(-segment // (ip.CHUNK * THREADS))
     for x in range_constexpr(2):
-        _wait_chunks(c, ts[x], max_chunks, fx.Int32(0),
-                     ip.seg_chunks(bounds[x], 0, seg=segment), flag_groups)
+        _wait_chunks(
+            c,
+            ts[x],
+            max_chunks,
+            fx.Int32(0),
+            ip.seg_chunks(bounds[x], 0, seg=segment),
+            flag_groups,
+        )
     src, stride = a["ilog"], a["lstride"]
 
     def loader(t):
         def load(q, i):
             v = fx.Vector(ld_dev(src, t * stride + i, 4))
             return [fx.Int32(v[e]) for e in range(4)]
+
         return load
 
     keys = c["sel_lds"]["keys"]
-    ldss = ({"hist": c["sel_lds"]["hist"], "buf": c["sel_lds"]["buf"]},
-            {"hist": keys, "buf": keys + 4096})
+    ldss = (
+        {"hist": c["sel_lds"]["hist"], "buf": c["sel_lds"]["buf"]},
+        {"hist": keys, "buf": keys + 4096},
+    )
     hists = (ldss[0]["hist"], ldss[1]["hist"])
     stores = (_hist_store(hists[0], k), _hist_store(hists[1], k))
     loads = (loader(t1), loader(t2))

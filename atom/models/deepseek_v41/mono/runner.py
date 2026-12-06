@@ -54,11 +54,12 @@ from atom.models.deepseek_v41.mono.check import (
     decode_keys,
 )
 from atom.models.deepseek_v41.mono.compress_launch import MonoCompressor
-from atom.models.deepseek_v41.mono.config import MAX_MOE_ROWS, MAX_ROWS, indexer_enabled
-from atom.mono.dsa_indexer.paged.build import LIVE_ALL
 from atom.models.deepseek_v41.mono.config import (
     INDEXER_APART_MIN_ROWS,
     INDEXER_FUSED_DP_ROWS,
+    MAX_MOE_ROWS,
+    MAX_ROWS,
+    indexer_enabled,
 )
 from atom.models.deepseek_v41.mono.draft_ctx_launch import MonoDraftContext
 from atom.models.deepseek_v41.mono.engram_launch import MonoEngram
@@ -81,7 +82,11 @@ from atom.models.deepseek_v41.mono.kernels.dims import (
     kvrow_bytes,
 )
 from atom.models.deepseek_v41.mono.kernels.moe_shape import EXPERTS, TOPK
-from atom.models.deepseek_v41.mono.kernels.peer_layout import peer_bytes, peer_offsets, plain_layout
+from atom.models.deepseek_v41.mono.kernels.peer_layout import (
+    peer_bytes,
+    peer_offsets,
+    plain_layout,
+)
 from atom.models.deepseek_v41.mono.kernels.token_par import own_rows
 from atom.models.deepseek_v41.mono.numa_plan import numa_table
 from atom.models.deepseek_v41.mono.step_meta import KMETA, write_step_meta
@@ -89,6 +94,7 @@ from atom.models.deepseek_v41.mono.weights import bind_model
 from atom.mono.dsa_indexer.paged import build as ib
 from atom.mono.dsa_indexer.paged import kernel as ki
 from atom.mono.dsa_indexer.paged import tp_plan as itp
+from atom.mono.dsa_indexer.paged.build import LIVE_ALL
 from atom.mono.dsa_indexer.paged.fused import plan as ip
 from atom.mono.dsa_indexer.paged.fused.query import QS_BYTES, QS_M_TILES
 from atom.mono.dsa_indexer.paged.metadata import write_step_meta as write_indexer_meta
@@ -664,8 +670,13 @@ class V41MonoDecodeRunner:
         layers = {k: f for k, f in built.layers.items() if f not in rest}
         if len(built.layers) - len(layers) != len(rest):
             return None
-        return replace(built, layers=layers, layer_post=post, post_key=key,
-                       indexer_q6_reindex=None if q6_spilled else q6)
+        return replace(
+            built,
+            layers=layers,
+            layer_post=post,
+            post_key=key,
+            indexer_q6_reindex=None if q6_spilled else q6,
+        )
 
     def _layer_blocks(self) -> list:
         """(spec, block) of every layer this runner runs, in order (the
@@ -1005,8 +1016,12 @@ class V41MonoDecodeRunner:
         kernels = [(launcher, k1.ABI) for launcher in build.launchers.values()]
         kernels += [
             (launcher, ib.ABI)
-            for launcher in (build.indexer, build.indexer_local, build.indexer_full,
-                             build.indexer_q6_reindex)
+            for launcher in (
+                build.indexer,
+                build.indexer_local,
+                build.indexer_full,
+                build.indexer_q6_reindex,
+            )
             if launcher is not None
         ]
         kernels += [(launcher, kl.ABI) for launcher in build.layers.values()]
@@ -1886,23 +1901,34 @@ class V41MonoDecodeRunner:
             }
         )
         q6 = (
-            local and not spec.produces_candidates and step.max_q_len == 6
+            local
+            and not spec.produces_candidates
+            and step.max_q_len == 6
             and self.build.indexer_q6_reindex is not None
             and self._q6_reindex_width(self.build.post_key.tokens)
         )
         launcher = (
-            self.build.indexer_q6_reindex if q6
-            else self.build.indexer_local if local
-            else self.build.indexer_full if full else self.build.indexer
+            self.build.indexer_q6_reindex
+            if q6
+            else (
+                self.build.indexer_local
+                if local
+                else self.build.indexer_full if full else self.build.indexer
+            )
         )
         _run_compiled(launcher, *args, torch.cuda.current_stream())
 
     def _q6_reindex_width(self, rows):
         """Only ordinary TP4 token-parallel target widths; host also checks qlen6."""
         return (
-            self.indexer_apart and self.index_fp4 and self.index_layout == FP4_MFMA
-            and self.dp == 1 and self.tp == 4 and self.ep == self.moe_tp == 1
-            and rows in (24, 48) and self._tok_par(rows)
+            self.indexer_apart
+            and self.index_fp4
+            and self.index_layout == FP4_MFMA
+            and self.dp == 1
+            and self.tp == 4
+            and self.ep == self.moe_tp == 1
+            and rows in (24, 48)
+            and self._tok_par(rows)
             and not (self.split_k2 or self.check or self.debug)
         )
 

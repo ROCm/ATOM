@@ -12,11 +12,10 @@ order (the ties: the lowest indices) -- the tree's final list exactly.
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 
 from atom.mono.device.ops import (
-    ld_i32,
     ld_dev,
+    ld_i32,
     read_lane_i32,
     traced,
     wave_incl_scan,
@@ -32,7 +31,7 @@ from atom.mono.dsa_indexer.paged.score import (
 )
 from atom.mono.dsa_indexer.paged.topk import order_key
 from atom.mono.dsa_indexer.paged.topk_fast import lds_topk_fast
-from atom.mono.plan.execution import BLOCKS, THREADS, WAVES  # noqa: F401
+from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 
 QUAD = 4
 
@@ -70,7 +69,13 @@ def _radix(c, kind, n, row_at, passes, prefix, mask, need, done):
             for i0 in range(tid * QUAD, n, THREADS * QUAD * UNROLL):
                 # every quad's load out before the first is used
                 vs = [
-                    fx.Vector(ld_dev(src, row_at + (fx.min(i0 + u * THREADS * QUAD, n - 1) & ~3), QUAD))
+                    fx.Vector(
+                        ld_dev(
+                            src,
+                            row_at + (fx.min(i0 + u * THREADS * QUAD, n - 1) & ~3),
+                            QUAD,
+                        )
+                    )
                     for u in range(UNROLL)
                 ]
                 for u in range_constexpr(UNROLL):
@@ -79,7 +84,8 @@ def _radix(c, kind, n, row_at, passes, prefix, mask, need, done):
                         kv = order_key(fx.Int32(vs[u][e]))
                         if (i + e < n) & ((kv & mask) == prefix):
                             fx.llvm.atomic_add(
-                                hist + ((kv >> shift) & bin_mask), Int32(1),
+                                hist + ((kv >> shift) & bin_mask),
+                                Int32(1),
                                 syncscope="workgroup",
                             )
             gpu.barrier()
@@ -130,7 +136,9 @@ def _trip_loads(c, kind, n, row_at, j):
     wblk = sub * GU
     w0 = j * (wblk * WAVES) + wave * wblk
     return [
-        fx.Vector(ld_dev(src, row_at + (fx.min(w0 + u * sub + lane * QUAD, n - 1) & ~3), QUAD))
+        fx.Vector(
+            ld_dev(src, row_at + (fx.min(w0 + u * sub + lane * QUAD, n - 1) & ~3), QUAD)
+        )
         for u in range(GU)
     ]
 
@@ -156,9 +164,16 @@ def _gather_cand(c, kind, n, row_at, b1, first=None):
     init = [Int32(0)] + list(first)
     for j, st in range(0, fx.Int64(trips), 1, init=init):
         before = st[0]
-        vs = ([fx.Vector(st[1 + u]) for u in range(GU)] if const_expr(GATHER_PF)
-              else _trip_loads(c, kind, n, row_at, fx.Int32(j)))
-        nxt = _trip_loads(c, kind, n, row_at, fx.Int32(j) + 1) if const_expr(GATHER_PF) else []
+        vs = (
+            [fx.Vector(st[1 + u]) for u in range(GU)]
+            if const_expr(GATHER_PF)
+            else _trip_loads(c, kind, n, row_at, fx.Int32(j))
+        )
+        nxt = (
+            _trip_loads(c, kind, n, row_at, fx.Int32(j) + 1)
+            if const_expr(GATHER_PF)
+            else []
+        )
         w0 = fx.Int32(j) * tile + wave * wblk
         sels, excls, runs = [], [], []
         run = Int32(0)
@@ -229,7 +244,9 @@ def _sample_digit(c, kind, n, row_at, k):
     for q0 in range(tid, total_q, THREADS * SAMPLE_UNROLL):
         qs = [q0 + u * THREADS for u in range(SAMPLE_UNROLL)]
         ii = [(q // quads) * SAMPLE_PERIOD + (q % quads) * QUAD for q in qs]
-        vs = [fx.Vector(ld_dev(src, row_at + (fx.min(i, n - 1) & ~3), QUAD)) for i in ii]
+        vs = [
+            fx.Vector(ld_dev(src, row_at + (fx.min(i, n - 1) & ~3), QUAD)) for i in ii
+        ]
         for u in range_constexpr(SAMPLE_UNROLL):
             for e in range_constexpr(QUAD):
                 if (qs[u] < total_q) & (ii[u] + e < n):
@@ -240,7 +257,9 @@ def _sample_digit(c, kind, n, row_at, k):
     gpu.barrier()
     need = Int32(int(SAMPLE_MARGIN * k * SAMPLE_RUN / SAMPLE_PERIOD))
     per_bin = bins // THREADS
-    counts = [fx.ptr_load(hist + (bins - 1 - (per_bin * tid + q))) for q in range(per_bin)]
+    counts = [
+        fx.ptr_load(hist + (bins - 1 - (per_bin * tid + q))) for q in range(per_bin)
+    ]
     mine = counts[0]
     for q in range_constexpr(1, per_bin):
         mine = mine + counts[q]
@@ -286,18 +305,42 @@ def _lds_select(c, kind, m):
         small = m <= 4 * THREADS
         if small:
             lds_topk_fast(
-                m, k, load, emit, c["sel_lds"], tid, 4,
-                emit_key=True, store_index=_hist_store(hist, k), final_flag=True,
+                m,
+                k,
+                load,
+                emit,
+                c["sel_lds"],
+                tid,
+                4,
+                emit_key=True,
+                store_index=_hist_store(hist, k),
+                final_flag=True,
             )
         if ~small:
             lds_topk_fast(
-                m, k, load, emit, c["sel_lds"], tid, CAP // THREADS,
-                emit_key=True, store_index=_hist_store(hist, k), final_flag=True,
+                m,
+                k,
+                load,
+                emit,
+                c["sel_lds"],
+                tid,
+                CAP // THREADS,
+                emit_key=True,
+                store_index=_hist_store(hist, k),
+                final_flag=True,
             )
     else:
         lds_topk_fast(
-            m, k, load, emit, c["sel_lds"], tid, CAP // THREADS,
-            emit_key=True, store_index=_hist_store(hist, k), final_flag=True,
+            m,
+            k,
+            load,
+            emit,
+            c["sel_lds"],
+            tid,
+            CAP // THREADS,
+            emit_key=True,
+            store_index=_hist_store(hist, k),
+            final_flag=True,
         )
     for r in range_constexpr(-(-k // THREADS)):
         pos = tid + r * THREADS
@@ -315,7 +358,7 @@ def _gather(c, kind, n, row_at, prefix, need):
     """The winners' indices, ascending, into the final slots: a key above
     ``prefix``, or equal to it among the first ``need`` such. One coalesced
     pass a tile, its (gt, eq) counts scanned and carried."""
-    tid, lane, wave = c["tid"], c["lane"], c["wave"]
+    lane, wave = c["lane"], c["wave"]
     buf = c["sel_lds"]["buf"]
     out = c["sel_lds"]["keys"] + 2 * CAP
     src = _src(c, kind)[0]
@@ -331,7 +374,11 @@ def _gather(c, kind, n, row_at, prefix, need):
         g_before, q_before = st[0], st[1]
         w0 = fx.Int32(j) * tile + wave * wblk
         vs = [
-            fx.Vector(ld_dev(src, row_at + (fx.min(w0 + u * sub + lane * QUAD, n - 1) & ~3), QUAD))
+            fx.Vector(
+                ld_dev(
+                    src, row_at + (fx.min(w0 + u * sub + lane * QUAD, n - 1) & ~3), QUAD
+                )
+            )
             for u in range(UNROLL)
         ]
         gts, eqs, excls, g_runs, q_runs = [], [], [], [], []
@@ -379,10 +426,13 @@ def _gather(c, kind, n, row_at, prefix, need):
             for e in range_constexpr(QUAD):
                 wins = gts[u][e] | (eqs[u][e] & (qb < need))
                 if wins:
-                    fx.ptr_store(w0 + u * sub + lane * QUAD + e, out + (gb + fx.min(qb, need)))
+                    fx.ptr_store(
+                        w0 + u * sub + lane * QUAD + e, out + (gb + fx.min(qb, need))
+                    )
                 gb = gb + gts[u][e].select(1, 0)
                 qb = qb + eqs[u][e].select(1, 0)
-        placed = yield [g_before + g_tile, q_before + q_tile]
+        # (a loop-carried yield: FlyDSL's rewriter keys the loop state on it)
+        placed = yield [g_before + g_tile, q_before + q_tile]  # noqa: F841
     gpu.barrier()
 
 
@@ -412,13 +462,17 @@ def stage_sel_in_blocks(c, t, raw):
             bs = [tid + r * THREADS for r in range(r0, min(per, r0 + SIB_BURST))]
             cols = [fx.ptr_load(blocks + fx.min(b, m - 1)) * ip.BLOCK_ROWS for b in bs]
             los = [fx.Vector(ld_dev(a["ilog"], row_at + col, QUAD)) for col in cols]
-            his = [fx.Vector(ld_dev(a["ilog"], row_at + col + QUAD, QUAD)) for col in cols]
+            his = [
+                fx.Vector(ld_dev(a["ilog"], row_at + col + QUAD, QUAD)) for col in cols
+            ]
             for r in range_constexpr(len(bs)):
                 b = bs[r]
                 if b < m:
                     for e in range_constexpr(QUAD):
                         fx.ptr_store(fx.Int32(los[r][e]), keys + b * ip.BLOCK_ROWS + e)
-                        fx.ptr_store(fx.Int32(his[r][e]), keys + b * ip.BLOCK_ROWS + QUAD + e)
+                        fx.ptr_store(
+                            fx.Int32(his[r][e]), keys + b * ip.BLOCK_ROWS + QUAD + e
+                        )
         gpu.barrier()
 
         def load(q, i):
@@ -432,9 +486,16 @@ def stage_sel_in_blocks(c, t, raw):
 
         # the last kept block is the row's newest: its columns past the bound last
         lds_topk_fast(
-            m * ip.BLOCK_ROWS - (nb * ip.BLOCK_ROWS - raw), k, load, emit, c["sel_lds"], tid,
+            m * ip.BLOCK_ROWS - (nb * ip.BLOCK_ROWS - raw),
+            k,
+            load,
+            emit,
+            c["sel_lds"],
+            tid,
             ip.TOPK_BLOCKS * ip.BLOCK_ROWS // THREADS,
-            emit_key=True, store_index=_hist_store(hist, k), final_flag=True,
+            emit_key=True,
+            store_index=_hist_store(hist, k),
+            final_flag=True,
         )
     for r in range_constexpr(-(-k // THREADS)):
         pos = tid + r * THREADS
@@ -479,7 +540,15 @@ def stage_row_stream(c, t, raw, max_chunks, kind="sel"):
             _lds_select(c, kind, got)
         if ~fast:
             prefix, mask, need, done, cnt = _radix(
-                c, kind, n, row_at, (0,), Int32(0), Int32(0), Int32(k), fx.Boolean(False)
+                c,
+                kind,
+                n,
+                row_at,
+                (0,),
+                Int32(0),
+                Int32(0),
+                Int32(k),
+                fx.Boolean(False),
             )
             # every key in or above the k-th's top-digit bin: few enough for LDS?
             if (k - need) + cnt <= CAP:
@@ -537,8 +606,9 @@ def _half_top(c, n, row_at):
 @traced
 def _split_ok_body(c, t, raw, h, max_chunks):
     """Row t, half h (0: first, merges; 1: second, compacts and flags)."""
-    from flydsl.expr import rocdl
     from aiter.ops.flydsl.kernels import buffer_ops as bo
+    from flydsl.expr import rocdl
+
     from atom.mono.device.ops import rsrc
 
     tid = c["tid"]
@@ -560,7 +630,9 @@ def _split_ok_body(c, t, raw, h, max_chunks):
     if h == 1:
         if tid < k:
             bo.buffer_store(v, rsrc(a["ilog"]), row0 + s0 + tid, cache_modifier=16)
-            bo.buffer_store(s0 + rel, rsrc(a["ilog"]), row0 + s0 + k + tid, cache_modifier=16)
+            bo.buffer_store(
+                s0 + rel, rsrc(a["ilog"]), row0 + s0 + k + tid, cache_modifier=16
+            )
         rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
         if tid == 0:
@@ -629,7 +701,9 @@ def _part_body(c, t, raw, p, parts, max_chunks):
     if p != 0:
         if tid < k:
             bo.buffer_store(v, rsrc(a["ilog"]), row0 + s0 + tid, cache_modifier=16)
-            bo.buffer_store(s0 + rel, rsrc(a["ilog"]), row0 + s0 + k + tid, cache_modifier=16)
+            bo.buffer_store(
+                s0 + rel, rsrc(a["ilog"]), row0 + s0 + k + tid, cache_modifier=16
+            )
         rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
         if tid == 0:
@@ -705,7 +779,7 @@ def stage_row_multi(c, s, bid, max_chunks):
     extra = BLOCKS % s if base < cap else 0
     big = base + 1
     edge = extra * big
-    if const_expr(extra > 0):
+    if const_expr(extra > 0):  # noqa: SIM102 -- a build constant around a device test
         if bid < edge:
             _row_part(c, s, bid // big, bid % big, big, max_chunks)
     rest = bid - edge
@@ -768,7 +842,9 @@ def _blk_part_body(c, t, raw, p, parts, max_chunks):
         for r in range_constexpr(per):
             i = tid + r * THREADS
             bo.buffer_store(vs[r], rsrc(a["ibmax"]), row0 + s0 + i, cache_modifier=16)
-            bo.buffer_store(s0 + rels[r], rsrc(a["ibmax"]), row0 + s0 + k + i, cache_modifier=16)
+            bo.buffer_store(
+                s0 + rels[r], rsrc(a["ibmax"]), row0 + s0 + k + i, cache_modifier=16
+            )
         rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
         if tid == 0:
@@ -827,7 +903,7 @@ def stage_prod_multi(c, s, bid, max_chunks):
     extra = BLOCKS % s if base < cap else 0
     big = base + 1
     edge = extra * big
-    if const_expr(extra > 0):
+    if const_expr(extra > 0):  # noqa: SIM102 -- a build constant around a device test
         if bid < edge:
             _prod_part(c, s, bid // big, bid % big, big, max_chunks)
     rest = bid - edge

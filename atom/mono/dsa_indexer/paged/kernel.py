@@ -49,17 +49,16 @@ from atom.mono.dsa_indexer.paged.projection import (
     token_tiles,
 )
 from atom.mono.dsa_indexer.paged.rowstream import (
-    stage_row_split,
-    stage_row_multi,
     stage_prod_multi,
+    stage_row_multi,
     stage_row_parts,
     stage_row_stream,
     stage_sel_in_blocks,
 )
 from atom.mono.dsa_indexer.paged.score import (
+    PAIR_MAX,
     stage_ilist,
     stage_ilist_pair,
-    PAIR_MAX,
 )
 from atom.mono.dsa_indexer.paged.score_fp4 import run_scores4
 from atom.mono.dsa_indexer.paged.sources import SOURCES
@@ -128,7 +127,8 @@ def _tree_local(c, s, bid, kind, bound_max, base=0, first=0, rows=None):
             raw1 = ld_i32(c["args"]["ibound"], t1)
             raw2 = ld_i32(c["args"]["ibound"], t2)
             pair = (
-                (slots == 1) & (task0 + BLOCKS < rows)
+                (slots == 1)
+                & (task0 + BLOCKS < rows)
                 & (fx.max(raw1, raw2) <= PAIR_MAX)
             )
             if pair:
@@ -209,7 +209,9 @@ def _tree_tp_wide(c, s, bid, kind, bound_max, base=0):
             for tile in range_constexpr(tiles):
                 hit = (task >= starts[tile]) & (task < ends[tile]) & elig[tile]
                 row = fx.max(row, uniform(wave_max(hit.select(rs[tile], fx.Int32(-1)))))
-                at = fx.max(at, uniform(wave_max(hit.select(starts[tile], fx.Int32(-1)))))
+                at = fx.max(
+                    at, uniform(wave_max(hit.select(starts[tile], fx.Int32(-1))))
+                )
             stage_ilist(
                 c,
                 row,
@@ -274,18 +276,23 @@ def _raw_max(c, s):
 @traced
 def _run_fp4_local(c, s, bid, bound_max):
     run_scores4(c, 0, s, bid, ip.chunks(bound_max))
-    stream_rows = FULL_STREAM_ROWS if c.get("full_only", False) else PRODUCER_STREAM_ROWS
+    stream_rows = (
+        FULL_STREAM_ROWS if c.get("full_only", False) else PRODUCER_STREAM_ROWS
+    )
     narrow_full = c.get("full_only", False) and FULL_SPLIT_ROWS <= s < FULL_STREAM_ROWS
     if const_expr(narrow_full):
         stream_rows = FULL_SPLIT_ROWS
     stream = (
-        s >= stream_rows and bound_max > 18432
+        s >= stream_rows
+        and bound_max > 18432
         and c["select_seg"] >= 2 * 8192 + ip.TOPK_BLOCKS
     )
     if const_expr(stream):
         # decided out here: a traced call inside a dynamic branch would carry
         # the stage dict's methods as branch state -- flat dynamic ifs below
-        long_rows = _raw_max(c, s) > (full_split_min(s) if narrow_full else ROW_STREAM_MIN)
+        long_rows = _raw_max(c, s) > (
+            full_split_min(s) if narrow_full else ROW_STREAM_MIN
+        )
         if const_expr(c.get("full_only", False)):
             if const_expr(2 * s <= BLOCKS):
                 if long_rows:
@@ -481,7 +488,8 @@ def _load_latent(tid, qr, qr_scale, qxl, qxsl, t0, n, query_rank, live):
         u = us[r]
         if u < total:
             fx.ptr_store(
-                fx.Vector(vs[r]), qxl + (u // quads) * lds_row(qx8_words) + (u % quads) * 4
+                fx.Vector(vs[r]),
+                qxl + (u // quads) * lds_row(qx8_words) + (u % quads) * 4,
             )
     for r in range_constexpr(sper):
         u = sus[r]
@@ -674,7 +682,14 @@ def build_indexer(key: IndexerBuild):
                         c, (task % (ip.HEADS * parts)) // parts, task % parts, parts
                     )
                     _load_latent(
-                        tid, qr, qr_scale, pr.qxl.ptr, pr.qxsl.ptr, first, n, query_rank,
+                        tid,
+                        qr,
+                        qr_scale,
+                        pr.qxl.ptr,
+                        pr.qxsl.ptr,
+                        first,
+                        n,
+                        query_rank,
                         c["live_rows"],
                     )
                     project_group(

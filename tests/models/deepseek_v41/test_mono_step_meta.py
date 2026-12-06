@@ -170,7 +170,8 @@ def test_tp_rank_work_and_short_to_long_graph_switch(world, rank, parallel):
         np.testing.assert_array_equal(actual_meta[:, 0], [0] * 6 + [1] * 2 + [-1, -1])
         np.testing.assert_array_equal(actual_meta[:8, 1], [0] * 6 + [6] * 2)
         np.testing.assert_array_equal(actual_meta[:8, 2], [5] * 6 + [7] * 2)
-        expected_flags = 2 | (65536 if max(first, second) + 1 <= 8192 else 0)
+        short = max(first, second) + 1 <= tp.WIDE_SHORT_CTX
+        expected_flags = 2 | (65536 if short else 0)
         assert np.all(actual_meta[:, 3] == expected_flags)
         assert torch.equal(
             peer, torch.full_like(peer, 71 if expected_flags & 65536 else 0)

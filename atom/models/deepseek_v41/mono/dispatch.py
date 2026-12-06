@@ -181,7 +181,9 @@ class MonoDecodeModel(nn.Module):
         """Whether a ``rows``-row decode step is the mono layers' (as
         ``serves_step`` takes it, short of a width their build refuses)."""
         max_rows = (
-            min(MAX_ROWS, MAX_MOE_ROWS // self._dp_ranks) if self._dp_ranks else MAX_ROWS
+            min(MAX_ROWS, MAX_MOE_ROWS // self._dp_ranks)
+            if self._dp_ranks
+            else MAX_ROWS
         )
         return 0 < rows <= max_rows and self.layer_rows_supported(rows)
 

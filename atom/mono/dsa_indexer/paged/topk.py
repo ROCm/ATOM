@@ -185,8 +185,17 @@ def lds_topk(
         from atom.mono.dsa_indexer.paged.topk_fast import lds_topk_fast
 
         return lds_topk_fast(
-            n, k, load, emit, lds, tid, per_thread, after_keys, emit_key,
-            store_index=store_index, need_bits=need_bits,
+            n,
+            k,
+            load,
+            emit,
+            lds,
+            tid,
+            per_thread,
+            after_keys,
+            emit_key,
+            store_index=store_index,
+            need_bits=need_bits,
             final_flag=final_flag,
         )
     assert store_index is None, "the sparse emit needs the fast selection"

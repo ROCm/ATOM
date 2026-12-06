@@ -4,7 +4,8 @@
 
 Allocate at model installation, before warmup and KV sizing, so both PyTorch
 and uncached allocations are included in the measured non-KV footprint.
-The layer runner uses the first 48 rows; the native hook can use all 64.
+The layer runner uses the first 48 rows; the native hook can use all
+``build.MAX_ROWS`` (384).
 """
 
 import torch

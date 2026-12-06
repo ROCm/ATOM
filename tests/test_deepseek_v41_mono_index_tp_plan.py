@@ -42,7 +42,8 @@ class IndexTPPlanTests(unittest.TestCase):
 
     def test_low_batch_splits_keys_with_full_coverage(self):
         for world in (2, 4, 8):
-            for bound in (8193, 10240, 18432, 81920, 163840, 1048576):
+            # past the short bound (``short_ctx``: 32K keys)
+            for bound in (tp.WIDE_SHORT_CTX + 1, 40960, 81920, 163840, 1048576):
                 with self.subTest(world=world, bound=bound):
                     self.assert_coverage([bound], [7], world)
                     self.assertEqual(
@@ -53,7 +54,11 @@ class IndexTPPlanTests(unittest.TestCase):
         for world in (1, 2, 4, 8):
             for qlen in (1, 6):
                 for requests in (1, 8):
-                    bounds = [8192 + t for _ in range(requests) for t in range(qlen)]
+                    bounds = [
+                        tp.WIDE_SHORT_CTX - 8 + t
+                        for _ in range(requests)
+                        for t in range(qlen)
+                    ]
                     batches = [i for i in range(requests) for _ in range(qlen)]
                     self.assert_coverage(bounds, batches, world)
                     self.assertTrue(
@@ -86,10 +91,29 @@ class IndexTPPlanTests(unittest.TestCase):
             self.assertTrue(all(w.kind == tp.OWNED for w in work[1:]))
 
     def test_small_split_tail_needs_scores_when_global_topk_does(self):
-        ranks = [tp.reference_work([8193], [0], 8, r)[0] for r in range(8)]
+        # a request split over 8 ranks (its rows past the short bound); its
+        # earlier row's causal bound leaves the last rank 100 keys, while that
+        # row still needs a global TopK
+        last = 3 * tp.WIDE_SHORT_CTX + 1
+        chunks = -(-last // 128)
+        span = -(-chunks // 8) * 128
+        bounds = [7 * span + 100, last]
+        ranks = [tp.reference_work(bounds, [0, 0], 8, r)[0] for r in range(8)]
         self.assertTrue(any(0 < w.count <= 512 for w in ranks))
         self.assertTrue(all(w.scored for w in ranks if w.count))
         self.assertFalse(tp.needs_scores(512, 128))
+
+    def test_wide_steps_cover_every_row(self):
+        # 256..384 rows (MAX_ROWS): qlen-6 requests of mixed contexts
+        for rows in (288, 384):
+            bounds = [
+                (163840 if r % 3 else 9000) + t
+                for r in range(rows // 6)
+                for t in range(6)
+            ]
+            batches = [r for r in range(rows // 6) for _ in range(6)]
+            for world in (2, 4, 8):
+                self.assert_coverage(bounds, batches, world)
 
     def test_partial_query_groups_padding_and_mixed_contexts(self):
         bounds = [8193 + i for i in range(6)] + [512, 513] + [0, 0, 0]

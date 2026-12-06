@@ -11,8 +11,8 @@ import triton
 import triton.language as tl
 
 from atom.mono.dsa_indexer.paged import plan as ip
-from atom.mono.dsa_indexer.selection_plan import SHORT_VERIFY_CTX, SPLIT_MIN
 from atom.mono.dsa_indexer.paged.tp_plan import WIDE_SHORT_CTX
+from atom.mono.dsa_indexer.selection_plan import SHORT_VERIFY_CTX, SPLIT_MIN
 from atom.mono.plan.execution import BLOCKS
 
 # a token's window key metadata words: first window position, window count,
@@ -276,7 +276,9 @@ def _walk_plan_one(
         f3 = tl.full((), 0, tl.int32)
         total = tl.sum(need, 0)
         w = tl.maximum((total + CTAS - 1) // CTAS, 1)
-        widest = tl.max(tl.where(counts > 0, (need + counts - 1) // tl.maximum(counts, 1), 0), 0)
+        widest = tl.max(
+            tl.where(counts > 0, (need + counts - 1) // tl.maximum(counts, 1), 0), 0
+        )
         smallest = tl.min(tl.where(need > 0, need, 1 << 30), 0)
         if (smallest >= w) & (widest > w + FLAT_GAIN):
             pfx = tl.cumsum(need, 0) - need

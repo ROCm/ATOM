@@ -24,7 +24,11 @@ def row_work(c, row):
     raw = ld_i32(c["args"]["ibound"], row)
     request_bound = ld_i32(c["args"]["ibound"], fx.max(last, 0))
     mode = tp.work_kind(
-        request_bound, c["ix_total"], c["ix_requests"], c["world"], c["ix_local"],
+        request_bound,
+        c["ix_total"],
+        c["ix_requests"],
+        c["world"],
+        c["ix_local"],
         tp.short_ctx(c["S"]),
     )
     mode = (request >= 0).select(mode, fx.Int32(tp.LOCAL))

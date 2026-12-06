@@ -44,12 +44,15 @@ def short_ctx(rows):
     return WIDE_SHORT_CTX
 
 
-def work_kind(request_bound, total, requests, world, local_step, short=SHORT_VERIFY_CTX):
+def work_kind(
+    request_bound, total, requests, world, local_step, short=SHORT_VERIFY_CTX
+):
     """The same request-level decision on every rank, including idle ranks."""
     split = sel(
         requests < world,
-        split_request_keys(request_bound, total, world, low_requests=True,
-                           short_ctx=short),
+        split_request_keys(
+            request_bound, total, world, low_requests=True, short_ctx=short
+        ),
         split_request_keys(request_bound, total, world, low_requests=False),
     )
     return sel(local_step | (world == 1), LOCAL, sel(split, SPLIT, OWNED))
@@ -119,7 +122,9 @@ def reference_work(bounds, batch_ids, world, rank, *, force_local=False):
     """
     if world not in (1, 2, 4, 8) or not 0 <= rank < world:
         raise ValueError("unsupported TP group")
-    if len(bounds) != len(batch_ids) or not 0 < len(bounds) <= 255:
+    from atom.mono.dsa_indexer.paged.build import MAX_ROWS
+
+    if len(bounds) != len(batch_ids) or not 0 < len(bounds) <= MAX_ROWS:
         raise ValueError("unsupported query rows")
     requests, row_request, previous = [], [], None
     seen = set()
@@ -140,14 +145,16 @@ def reference_work(bounds, batch_ids, world, rank, *, force_local=False):
         row_request.append(request)
         previous = batch
     total = sum(last for _, last in requests)
-    local = force_local or all(first <= short_ctx(len(bounds)) for first, _ in requests)
+    # the device's bound (``tp_work.row_work``: ``short_ctx`` of the step's rows)
+    short = short_ctx(len(bounds))
+    local = force_local or all(first <= short for first, _ in requests)
     work = []
     for bound, request in zip(bounds, row_request):
         if request < 0:
             work.append(RowWork(LOCAL, -1, 0, 0, False))
             continue
         last = requests[request][1]
-        kind = work_kind(last, total, len(requests), world, local)
+        kind = work_kind(last, total, len(requests), world, local, short)
         first, count = key_window(bound, last, request, world, rank, kind)
         work.append(
             RowWork(kind, request % world, first, count, needs_scores(bound, count))

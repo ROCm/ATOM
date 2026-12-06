@@ -57,7 +57,9 @@ def graph_widths(config) -> list[int]:
     sizes = getattr(compilation, "cudagraph_capture_sizes", None) or []
     spec = getattr(config, "speculative_config", None)
     per = 1 + (getattr(spec, "num_speculative_tokens", None) or 0)
-    return sorted({int(s) * per for s in sizes} | {int(s) for s in sizes if s % per == 0})
+    return sorted(
+        {int(s) * per for s in sizes} | {int(s) for s in sizes if s % per == 0}
+    )
 
 
 class MonoIndexerModel(nn.Module):

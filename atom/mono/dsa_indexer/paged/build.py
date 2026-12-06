@@ -51,13 +51,23 @@ class IndexerBuild:
         if self.q6_row_world not in (1, 4):
             raise ValueError("q6 REINDEX row ownership requires local or TP4")
         if self.q6_row_world > 1:
-            if not (self.fp4 and self.mfma and self.world == 1 and not self.full_only
-                    and self.tokens in (24, 48) and self.tokens % self.q6_row_world == 0):
+            if not (
+                self.fp4
+                and self.mfma
+                and self.world == 1
+                and not self.full_only
+                and self.tokens in (24, 48)
+                and self.tokens % self.q6_row_world == 0
+            ):
                 raise ValueError("q6 row ownership requires local FP4/MFMA S24/S48")
             if self.q6_output_ready <= 0 or self.q6_output_ready % 8:
-                raise ValueError("q6 outputs require an existing tagged peer readiness offset")
+                raise ValueError(
+                    "q6 outputs require an existing tagged peer readiness offset"
+                )
         elif self.q6_output_ready != 0:
-            raise ValueError("default indexer keys retain the original readiness domain")
+            raise ValueError(
+                "default indexer keys retain the original readiness domain"
+            )
         if self.hidden_size <= 0 or self.hidden_size % 8:
             raise ValueError(
                 "paged indexer hidden size must be a positive multiple of 8"

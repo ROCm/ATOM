@@ -36,7 +36,8 @@ def _x_tile(s):
     if s <= 64:
         return TILE
     # at most 96 rows a tile (LDS): four tiles to 384 rows
-    return min(TILE * (-(-(-(-s // 4)) // TILE)), 96)
+    quarter = -(-s // 4)
+    return min(TILE * -(-quarter // TILE), 96)
 
 
 def token_tiles(s):
@@ -212,11 +213,15 @@ def _head_weight_pf(c, hidden, t0, n, h, ks, wv, cur=None):
         cur = _hw_rows(c, hidden, t0, 0, n, ks)
     for gi in range_constexpr(len(groups)):
         g = groups[gi]
-        nxt = _hw_rows(c, hidden, t0, groups[gi + 1], n, ks) if gi + 1 < len(groups) else None
-        nn = min(WAVES, n - g)
-        weight = bf16_round(head_weight_sum(cur, wv, ks, hidden_size, lane)) * fx.Float32(
-            IDX_WEIGHTS_SCALE
+        nxt = (
+            _hw_rows(c, hidden, t0, groups[gi + 1], n, ks)
+            if gi + 1 < len(groups)
+            else None
         )
+        nn = min(WAVES, n - g)
+        weight = bf16_round(
+            head_weight_sum(cur, wv, ks, hidden_size, lane)
+        ) * fx.Float32(IDX_WEIGHTS_SCALE)
         if (lane == 0) & (wave < nn):
             bo.buffer_store(weight, rsrc(a["iw_out"]), (t0 + g + wave) * ip.HEADS + h)
         cur = nxt
@@ -252,7 +257,7 @@ def _hw_args(c, n, parts, t0, group):
 
 @traced
 def project_group(c, hidden, t0, n, h, group, parts, with_weight=True, ops=None):
-    a, tid, lane, wave = c["args"], c["tid"], c["lane"], c["wave"]
+    tid, wave = c["tid"], c["wave"]
     query_rank = c["query_rank"]
     k_steps = -(-query_rank // 128)
     width = ip.DIM // parts
@@ -267,9 +272,23 @@ def project_group(c, hidden, t0, n, h, group, parts, with_weight=True, ops=None)
         pre = _hw_pre(c, hidden, hw0, hwn, h)
     for sub0 in range_constexpr(0, n, 16):
         nn = min(16, n - sub0)
-        _project_sub(c, t0 if sub0 == 0 else t0 + sub0, sub0, nn, h, group, parts, steps, ops,
-                     k_steps, width, pairs, query_rank, sub0 + 16 >= n)
-    if const_expr(with_weight):  # noqa: SIM102
+        _project_sub(
+            c,
+            t0 if sub0 == 0 else t0 + sub0,
+            sub0,
+            nn,
+            h,
+            group,
+            parts,
+            steps,
+            ops,
+            k_steps,
+            width,
+            pairs,
+            query_rank,
+            sub0 + 16 >= n,
+        )
+    if const_expr(with_weight):
         if const_expr(n > 16 and n % parts == 0):
             head_weight(c, hidden, t0 + group * (n // parts), n // parts, h, pre=pre)
         else:
@@ -281,8 +300,9 @@ def project_group(c, hidden, t0, n, h, group, parts, with_weight=True, ops=None)
 
 
 @traced
-def _project_sub(c, t0, row0, n, h, group, parts, steps, ops, k_steps, width, pairs,
-                 query_rank, last):
+def _project_sub(
+    c, t0, row0, n, h, group, parts, steps, ops, k_steps, width, pairs, query_rank, last
+):
     """One 16-row sub-tile (x rows row0 .. in LDS, tokens t0 ..) of a head part:
     the MFMA chain on the loaded weights, the parts' reduction, rope, FP4."""
     a, tid, lane, wave = c["args"], c["tid"], c["lane"], c["wave"]

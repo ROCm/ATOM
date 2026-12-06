@@ -167,7 +167,9 @@ class MonoIndexer:
                     builds.go_local()
         logger.info(
             "V4.1 Mono indexer: %d of %d widths precompiled in %.0f s (%s)",
-            len(ready), len(widths), time.monotonic() - start,
+            len(ready),
+            len(widths),
+            time.monotonic() - start,
             ",".join(map(str, ready)),
         )
 

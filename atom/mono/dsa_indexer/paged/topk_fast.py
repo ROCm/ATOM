@@ -29,8 +29,21 @@ def key_offset(i):
 
 
 @traced
-def _sparse_emit(kv, base, n, prefix, need, per_thread, lane, wave, buf, store_index,
-                 keys=None, need_bits=False, final_flag=True):
+def _sparse_emit(
+    kv,
+    base,
+    n,
+    prefix,
+    need,
+    per_thread,
+    lane,
+    wave,
+    buf,
+    store_index,
+    keys=None,
+    need_bits=False,
+    final_flag=True,
+):
     """The winners' index-ordered positions, as the dense emit places them, from
     per-thread masks: a thread's winners take consecutive positions from its
     exclusive scan, so only its set bits are visited (about one a thread for
@@ -80,18 +93,32 @@ def _sparse_emit(kv, base, n, prefix, need, per_thread, lane, wave, buf, store_i
         if wins:
             bits = (
                 key_bits(fx.ptr_load(keys + key_offset(base + d)))
-                if need_bits else Int32(0)
+                if need_bits
+                else Int32(0)
             )
             store_index(at, base + d, bits, final_flag)
-        nxt = [(word == w).select(masks[w] & (masks[w] - 1), masks[w]) for w in range(words)]
+        nxt = [
+            (word == w).select(masks[w] & (masks[w] - 1), masks[w])
+            for w in range(words)
+        ]
         res = yield nxt + [wins.select(at + 1, at), (has & tie).select(seen + 1, seen)]
     _ = res
 
 
 @traced
 def lds_topk_fast(
-    n, k, load, emit, lds, tid, per_thread, after_keys=None, emit_key=False,
-    store_index=None, need_bits=False, final_flag=True,
+    n,
+    k,
+    load,
+    emit,
+    lds,
+    tid,
+    per_thread,
+    after_keys=None,
+    emit_key=False,
+    store_index=None,
+    need_bits=False,
+    final_flag=True,
 ):
     lane, wave = tid % 64, tid // 64
     keys, hist, buf = lds["keys"], lds["hist"], lds["buf"]
@@ -191,9 +218,24 @@ def lds_topk_fast(
                 else:
                     emit(i, d, i, extra)
     else:
-        _emit_winners(kv, base, n, prefix, need, per_thread, lane, wave, buf,
-                      store_index, emit, extra, emit_key,
-                      keys, keep_keys, final_flag)
+        _emit_winners(
+            kv,
+            base,
+            n,
+            prefix,
+            need,
+            per_thread,
+            lane,
+            wave,
+            buf,
+            store_index,
+            emit,
+            extra,
+            emit_key,
+            keys,
+            keep_keys,
+            final_flag,
+        )
     n_out = fx.min(n, k)
     for r in range_constexpr((k + THREADS - 1) // THREADS):
         pos = tid + THREADS * r
@@ -203,12 +245,40 @@ def lds_topk_fast(
 
 
 @traced
-def _emit_winners(kv, base, n, prefix, need, per_thread, lane, wave, buf,
-                  store_index, emit, extra, emit_key,
-                  keys=None, need_bits=False, final_flag=True):
+def _emit_winners(
+    kv,
+    base,
+    n,
+    prefix,
+    need,
+    per_thread,
+    lane,
+    wave,
+    buf,
+    store_index,
+    emit,
+    extra,
+    emit_key,
+    keys=None,
+    need_bits=False,
+    final_flag=True,
+):
     if const_expr(store_index is not None):
-        _sparse_emit(kv, base, n, prefix, need, per_thread, lane, wave, buf, store_index,
-                     keys, need_bits, final_flag)
+        _sparse_emit(
+            kv,
+            base,
+            n,
+            prefix,
+            need,
+            per_thread,
+            lane,
+            wave,
+            buf,
+            store_index,
+            keys,
+            need_bits,
+            final_flag,
+        )
     else:
         above_count, ties = Int32(0), Int32(0)
         for d in range_constexpr(per_thread):
@@ -294,7 +364,11 @@ def lds_topk_fast_pair(ns, k, loads, ldss, tid, per_thread, store_indexes):
                         run = end_run.select(0, run)
                 else:
                     for d in range_constexpr(per_thread):
-                        if acts[x] & (base + d < n) & ((kv[d] & masks[x]) == prefixes[x]):
+                        if (
+                            acts[x]
+                            & (base + d < n)
+                            & ((kv[d] & masks[x]) == prefixes[x])
+                        ):
                             fx.llvm.atomic_add(
                                 hist + ((kv[d] >> shift) & bin_mask),
                                 Int32(1),
@@ -306,7 +380,9 @@ def lds_topk_fast_pair(ns, k, loads, ldss, tid, per_thread, store_indexes):
             for x in range_constexpr(2):
                 counts = [
                     (per_bin * tid + q < bins).select(
-                        fx.ptr_load(hists[x] + fx.max(bins - 1 - (per_bin * tid + q), 0)),
+                        fx.ptr_load(
+                            hists[x] + fx.max(bins - 1 - (per_bin * tid + q), 0)
+                        ),
                         Int32(0),
                     )
                     for q in range(per_bin)
@@ -335,19 +411,23 @@ def lds_topk_fast_pair(ns, k, loads, ldss, tid, per_thread, store_indexes):
                     above = above + counts[q]
             gpu.barrier()
             mask_here = bin_mask << shift
-            mword = Int32(mask_here - (1 << 32) if mask_here >= (1 << 31) else mask_here)
+            mword = Int32(
+                mask_here - (1 << 32) if mask_here >= (1 << 31) else mask_here
+            )
             new = []
             for x in range_constexpr(2):
                 buf = bufs[x]
                 nd = fx.ptr_load(buf + WAVES)
                 pf = prefixes[x] | (fx.ptr_load(buf + WAVES + 1) << shift)
                 cnt = fx.ptr_load(buf + WAVES + 2)
-                new.append((
-                    acts[x].select(pf, prefixes[x]),
-                    acts[x].select(masks[x] | mword, masks[x]),
-                    acts[x].select(nd, needs[x]),
-                    acts[x].select(cnt == nd, ~acts[x]),
-                ))
+                new.append(
+                    (
+                        acts[x].select(pf, prefixes[x]),
+                        acts[x].select(masks[x] | mword, masks[x]),
+                        acts[x].select(nd, needs[x]),
+                        acts[x].select(cnt == nd, ~acts[x]),
+                    )
+                )
             prefix0 = new[0][0]
             mask0 = new[0][1]
             need0 = new[0][2]
@@ -358,8 +438,18 @@ def lds_topk_fast_pair(ns, k, loads, ldss, tid, per_thread, store_indexes):
             done1 = done1 | new[1][3]
     prefixes, needs = [prefix0, prefix1], [need0, need1]
     for x in range_constexpr(2):
-        _sparse_emit(kvs[x], base, nn[x], prefixes[x], needs[x], per_thread, lane, wave,
-                     bufs[x], store_indexes[x])
+        _sparse_emit(
+            kvs[x],
+            base,
+            nn[x],
+            prefixes[x],
+            needs[x],
+            per_thread,
+            lane,
+            wave,
+            bufs[x],
+            store_indexes[x],
+        )
     for x in range_constexpr(2):
         n_out = fx.min(nn[x], k)
         for r in range_constexpr((k + THREADS - 1) // THREADS):

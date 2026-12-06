@@ -166,7 +166,9 @@ def compile_shared(builds, widths, group) -> None:
     if group is None or dist.get_world_size(group) == 1:
         return
     rank, world = dist.get_rank(group), dist.get_world_size(group)
-    work = [(b, w) for b in builds if b is not None for w in sorted(widths, reverse=True)]
+    work = [
+        (b, w) for b in builds if b is not None for w in sorted(widths, reverse=True)
+    ]
     for b, w in work[rank::world]:
         try:
             compile_kernels(b._kernels(b._build(w)))

@@ -243,26 +243,40 @@ def _rows(c, rows):
     for p in range_constexpr(-(-rows // 2)):
         rr = fx.min(2 * p + l // 8, rows - 1)
         wv = fx.Float32(
-            fx.Int32(fx.ptr_load(lds + (rr * ROW_WORDS + Q_WORDS + QS_WORDS + head))).bitcast(fx.Float32)
+            fx.Int32(
+                fx.ptr_load(lds + (rr * ROW_WORDS + Q_WORDS + QS_WORDS + head))
+            ).bitcast(fx.Float32)
         )
         regs.append(wv * fx.Float32(0.5))
     return [(b, q, qs, (regs[r // 2], (r % 2) * 8)) for r, (b, q, qs) in enumerate(out)]
 
 
 def _dpp_mul(w, t, slot):
-    return fx.Float32(llvm.inline_asm(
-        T.f32, [fx.Float32(w).ir_value(), fx.Float32(t).ir_value()],
-        f"v_mul_f32_dpp $0, $1, $2 row_newbcast:{slot} row_mask:0xf bank_mask:0xf",
-        "=v,v,v", has_side_effects=False,
-    ))
+    return fx.Float32(
+        llvm.inline_asm(
+            T.f32,
+            [fx.Float32(w).ir_value(), fx.Float32(t).ir_value()],
+            f"v_mul_f32_dpp $0, $1, $2 row_newbcast:{slot} row_mask:0xf bank_mask:0xf",
+            "=v,v,v",
+            has_side_effects=False,
+        )
+    )
 
 
 def _dpp_fmac(w, t, acc, slot):
-    return fx.Float32(llvm.inline_asm(
-        T.f32, [fx.Float32(w).ir_value(), fx.Float32(t).ir_value(), fx.Float32(acc).ir_value()],
-        f"v_fmac_f32_dpp $0, $1, $2 row_newbcast:{slot} row_mask:0xf bank_mask:0xf",
-        "=v,v,v,0", has_side_effects=False,
-    ))
+    return fx.Float32(
+        llvm.inline_asm(
+            T.f32,
+            [
+                fx.Float32(w).ir_value(),
+                fx.Float32(t).ir_value(),
+                fx.Float32(acc).ir_value(),
+            ],
+            f"v_fmac_f32_dpp $0, $1, $2 row_newbcast:{slot} row_mask:0xf bank_mask:0xf",
+            "=v,v,v,0",
+            has_side_effects=False,
+        )
+    )
 
 
 def _term(c, row, x, mi, e, total):
@@ -464,7 +478,9 @@ def _keys_kc3(c, pv, nt):
         group = page // 8
         row = (page % 8) * 8 + fx.Int64(i % 8)
         for kt in range_constexpr(2):
-            kb.append(a["plane"] + group * 4096 + fx.Int64((kt * 2 + g) * 1024) + row * 16)
+            kb.append(
+                a["plane"] + group * 4096 + fx.Int64((kt * 2 + g) * 1024) + row * 16
+            )
         sb.append(a["pscale"] + group * 256 + fx.Int64(g * 128) + (row % 32) * 4)
         halves = halves | (fx.Int32(row // 32) << j)
     words = [fx.Int32(global_load(x)) for x in sb]
@@ -505,7 +521,9 @@ def _rows32(c, rows):
         w1 = fx.Int32(fx.ptr_load(row + (Q_WORDS + (2 + g) * 16 + i % 16)))
         qs = ((w0 >> sh) & 255) | (((w1 >> sh) & 255) << 8)
         wv = fx.Float32(
-            fx.Int32(fx.ptr_load(row + (Q_WORDS + QS_WORDS + w_head))).bitcast(fx.Float32)
+            fx.Int32(fx.ptr_load(row + (Q_WORDS + QS_WORDS + w_head))).bitcast(
+                fx.Float32
+            )
         )
         out.append((bound, q, qs, wv * fx.Float32(0.5)))
     return out
@@ -733,7 +751,9 @@ def _walk(c, lead, trow, count, step_of, init, rows_n):
     ``rows_n`` rows, off the keys ``init`` holds in flight: a one-row walk
     (``_walk_l1``) or a multi-row one (``_walk_lean1_lazy``)."""
     a = _stage_args(c)
-    rows = _rows32(c, rows_n) if const_expr(_m32(c) and not _l1(c)) else _rows(c, rows_n)
+    rows = (
+        _rows32(c, rows_n) if const_expr(_m32(c) and not _l1(c)) else _rows(c, rows_n)
+    )
     # a row's window: its bound, so columns past it are dropped
     outs = [
         rsrc(
@@ -1001,9 +1021,7 @@ def _scores_reindex_wide(c, one_row, t0, n, bid, max_chunks):
         k = ip.score_chunks(ld_i32(a["ibound"], t0 + row))
         ch1 = fx.min(hi - at, k)
         if ch1 > lo - at:
-            stage_iscore4(
-                one_row, t0 + row, fx.Int32(1), lo - at, ch1, max_chunks, 1
-            )
+            stage_iscore4(one_row, t0 + row, fx.Int32(1), lo - at, ch1, max_chunks, 1)
         lo = at + ch1
         at = at + k
         row = row + 1
@@ -1020,12 +1038,18 @@ def _scores_tp(c, one_row, bid, max_chunks):
 @traced
 def _scores_full(c, one_row, bid, max_chunks):
     a = _stage_args(c)
-    if const_expr(c.get("build_world", 1) == 1 and c.get("full_only", False) and c["S"] > BLOCKS):
+    if const_expr(
+        c.get("build_world", 1) == 1 and c.get("full_only", False) and c["S"] > BLOCKS
+    ):
         # the rank-local FULL binary's two descriptors a CTA (plan rows
         # BLOCKS + bid and 2 BLOCKS + bid)
         for q in range(1, 3, 1):
-            _score_task(c, one_row, _sload4(a["iplan"] + fx.Int64(bid + q * BLOCKS) * 16),
-                        max_chunks)
+            _score_task(
+                c,
+                one_row,
+                _sload4(a["iplan"] + fx.Int64(bid + q * BLOCKS) * 16),
+                max_chunks,
+            )
     else:
         _score_task(c, one_row, _sload4(a["iplan"] + fx.Int64(bid) * 16), max_chunks)
 
