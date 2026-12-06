@@ -752,7 +752,10 @@ def test_a_run_stopped_at_a_head_already_reviewed_is_skipped(
     report, gh, tmp_path, monkeypatch
 ):
     """run_one.sh's reviewed_stop records the head (_collect.py reviewed), which takes
-    the place of the verdict an earlier run left: SKIP, exit 0, nothing posted."""
+    the place of the verdict an earlier run left at an older head, which would post:
+    SKIP, exit 0, nothing posted."""
+    write_report(report, verdict(FINDINGS, head="e" * 40))
+    assert _publish.decide("9999")[0] == "POST"
     work = tmp_path / "work"
     work.mkdir()
     meta = {"number": 9999, "headRefOid": HEAD}

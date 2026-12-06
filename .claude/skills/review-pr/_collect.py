@@ -10,8 +10,8 @@ the gate decided, not a second run's.
 `_collect.py reviewed <WORK_DIR>` is the other way a run ends well: its head was already
 reviewed (run_one.sh reviewed_stop), no agent ran and no verdict was made. It writes
 REVIEWED, naming that head, in reports/PR-<pr>/, so _publish.py tells this run from one
-that ended with no verdict (a FAIL). Each removes the other's file: a report says how
-its last run ended.
+that ended with no verdict (a FAIL). It removes an earlier run's verdict.json, which
+_publish.py would otherwise post: a verdict, where there is one, is what decides.
 """
 
 import json
@@ -117,7 +117,6 @@ def main(argv):
         )
     out = REPORTS / f"PR-{pr}"
     out.mkdir(parents=True, exist_ok=True)
-    (out / REVIEWED).unlink(missing_ok=True)
     copied = 0
     for f in REQUIRED + OPTIONAL:
         if nonempty(work / f):
