@@ -78,6 +78,26 @@ print(json.dumps(facts))' "$BASE_SHA" "$HEAD_SHA" "$rc" "${MERGE_SHA:-}" "$merge
   rm -f "$WORK/merge_tree.out"
 }
 
+# The PR's files as they are at its head, under $WORK/head, for the agents to read: git
+# writes them from the head tree (a private index read from HEAD_SHA, then checkout-index
+# of scope.json's paths present at head), so a tree is never rebuilt path by path, and
+# one where a directory became a file (or the reverse) is written as git holds it. A
+# symbolic link is written as a file holding its target (core.symlinks=false): no reader
+# on the host follows it. git failing on any path fails the fetch; no list from git
+# leaves $WORK/head empty, and says so.
+head_images() {  # reads WORK PROJECT_ROOT SKILLS_ROOT HEAD_SHA
+  mkdir -p "$WORK/head"
+  if ! python3 "$SKILLS_ROOT/review-pr/_scope.py" head-paths "$WORK" > "$WORK/head.paths"; then
+    echo "note: git could not name the PR's files; no head images for the agents" >&2
+    rm -f "$WORK/head.paths"
+    return 0
+  fi
+  GIT_INDEX_FILE="$WORK/head.index" git -C "$PROJECT_ROOT" read-tree "$HEAD_SHA"
+  GIT_INDEX_FILE="$WORK/head.index" git -C "$PROJECT_ROOT" -c core.symlinks=false \
+    checkout-index -z --stdin --prefix="$WORK/head/" < "$WORK/head.paths"
+  rm -f "$WORK/head.index" "$WORK/head.paths"
+}
+
 # GitHub's file list for the PR into pr_files.jsonl, whole or not at all; none at a
 # historical head, where GitHub's list is the current head's.
 pr_file_list() {

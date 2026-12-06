@@ -103,5 +103,37 @@ check "a commit git cannot read is no answer, not stale" \
   "$(applies_of "$QCLEAN" eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee)" "None False"
 check "a PR already merged into the merge target applies, and says it is merged" \
   "$(applies_of "$QAFTER" "$QPR" "$QM")" "True True"
+
+# The head images the agents read ($WORK/head, head_images) are git's checkout of the head
+# tree: on a PR where a directory became a file (x/y -> x), a file is renamed, one deleted,
+# one named with a space or a non-ASCII byte and a symbolic link to /etc/passwd added, the
+# head holds exactly the files at head, the link as a file holding its target, and the
+# fetch goes on.
+H="$T/hostile"
+HW=$(python3 "$S/testdata/scoped_pr.py" "$H" --hostile)
+HHEAD=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["headRefOid"])' "$HW/pr_meta.json")
+{ echo 'set -euo pipefail'
+  printf 'WORK=%s\nPROJECT_ROOT=%s\nSKILLS_ROOT=%s\nHEAD_SHA=%s\n' "$HW" "$H/repo" "$(dirname "$S")" "$HHEAD"
+  printf '. %q\nhead_images\necho "rc=0"\n' "$S/_fetch_lib.sh"
+} > "$T/images.sh"
+check "head_images goes on past a directory that became a file" "$(bash "$T/images.sh" 2>&1)" "rc=0"
+check "the head holds exactly the PR's files at head" \
+  "$(python3 -c '
+import json, os, sys
+r = sys.argv[1]
+print(json.dumps(sorted(os.path.relpath(os.path.join(d, f), r) for d, _, fs in os.walk(r) for f in fs), ensure_ascii=False))' "$HW/head")" \
+  '["atom/café.py", "atom/fast path.py", "link.py", "r2.py", "x"]'
+check "a link is a file holding its target, never followed" \
+  "$([ -L "$HW/head/link.py" ] && echo link || cat "$HW/head/link.py")" "/etc/passwd"
+check "the file where a directory was is the head's" "$(cat "$HW/head/x")" "a file where a directory was"
+# And a path git cannot check out at head (here a deleted file the list calls modified)
+# fails head_images, and so the fetch: no head with a file silently missing.
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["files"]["old.py"] = {"status": "M", "additions": 0, "deletions": 0}
+json.dump(d, open(sys.argv[1], "w"))' "$HW/scope.json"
+check "a path git cannot check out at head fails head_images" \
+  "$(bash "$T/images.sh" >/dev/null 2>&1 && echo went-on || echo failed)" "failed"
 rm -rf "$T"
 [ "$fails" -eq 0 ] && echo "ok" || { echo "FAILED"; exit 1; }
