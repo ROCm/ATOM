@@ -949,6 +949,55 @@ def test_a_restatement_of_an_undecided_prior_is_a_repeat(work):
     assert [f["id"] for f in v["carry"]["open"]] == ["r1.1.1"]
 
 
+def test_a_red_restatement_of_an_undecided_prior_carries_it_at_red(work):
+    """An open finding the seats leave undecided stands as open (STANDING): a red new
+    finding folded into it raises it to red, and it blocks, as an open one would."""
+    scope(work, 2, prior=PRIOR[:1])
+    step = steps({"K3"}, priors={"r1.1.1": "still_open"})
+    _panel.union(
+        work,
+        "",
+        [finder(work, "finder-1", [finding("a.py", 1, "red", "K3")], step=step)],
+    )
+    dup = {"duplicate_of": "r1.1.1"}
+    three(
+        work,
+        {
+            "v1": [("r2.1.1", "SURVIVED", dup), ("r1.1.1", "SURVIVED")],
+            "v2": [("r2.1.1", "SURVIVED", dup), ("r1.1.1", "KILLED")],
+            "v3": [("r2.1.1", "SURVIVED")],
+        },
+    )
+    v = verdict(work)
+    assert "1 undecided (kept open)" in panel_line(work)
+    assert v["verdict"] == "block" and v["findings"] == []
+    assert [(f["id"], f["sev"]) for f in v["carry"]["open"]] == [("r1.1.1", "red")]
+
+
+def test_a_commit_is_named_by_its_full_object_name_or_refused(work):
+    """commit_of asks git (rev-parse --verify) and requires its answer to be the name
+    given: an abbreviation, a ref, a tree, a non-string are refused."""
+    root, head = REPO[work][0], git(REPO[work][0], "rev-parse", "HEAD")
+    assert _panel.commit_of(root, head) == head
+    tree = git(root, "rev-parse", "HEAD^{tree}")
+    for bad in (head[:12], "HEAD", "main", tree, None, "", f"{head}\n"):
+        with pytest.raises(_panel.PanelError):
+            _panel.commit_of(root, bad)
+
+
+@pytest.mark.parametrize(
+    "name, key", [("pr_meta.json", "headRefOid"), ("scope.json", "base_tip")]
+)
+def test_an_abbreviated_head_or_base_tip_is_no_round(work, name, key):
+    scope(work, 1)
+    _panel.Round(work)
+    data = json.loads((work / name).read_text())
+    data[key] = data[key][:12]
+    (work / name).write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(_panel.PanelError):
+        _panel.Round(work)
+
+
 def test_an_open_finding_id_a_new_finding_also_holds_is_refused(work):
     """Ids are unique by construction (a round is the carried one's plus one); a union
     where a carried id is also a new one decides nothing, rather than one of them."""

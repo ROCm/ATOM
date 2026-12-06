@@ -137,6 +137,9 @@ BODY_CAP = 60000
 NOTE_RESERVE = 2000
 # What the vote makes of an open finding of the last round, by its own outcome.
 PRIOR_OUTCOME = {"posted": "open", "killed": "closed", "held": "undecided"}
+# The outcomes an open finding of the last round stays open under: carried, folded
+# into, and repeated, alike.
+STANDING = tuple(v for k, v in PRIOR_OUTCOME.items() if k != "killed")
 BALLOT = "ballot.jsonl"
 # The hidden block the next round reads with json.loads (_scope.py): an HTML comment
 # GitHub does not render, the last thing in the posted review.
@@ -289,6 +292,21 @@ def distinct(rows, where):
         raise PanelError(f"{where}: id(s) {twice} name more than one finding")
 
 
+def commit_of(root, oid):
+    """`oid` when it is the full object name of a commit in `root`, as git rev-parse
+    --verify answers for it; PanelError otherwise -- an abbreviation, a ref name, a
+    tree, anything git does not resolve to that very name."""
+    try:
+        got = git(
+            root, "rev-parse", "--verify", "--end-of-options", f"{oid}^{{commit}}"
+        )
+    except (GitError, OSError) as exc:
+        raise PanelError(f"{oid!r} is not a commit in {root}: {exc}") from exc
+    if got.decode().strip() != oid:
+        raise PanelError(f"{oid!r} is not the full name of a commit in {root}")
+    return oid
+
+
 class Round:
     """What a finding is checked against, each file read once: this round (scope.json,
     from _scope.py: the round, the delta, the Scope line), the rules and each PR file's
@@ -313,15 +331,8 @@ class Round:
             raise PanelError(f"{SCOPE}, {RULES} or {META} lacks {exc}") from exc
         if type(self.number) is not int or self.number < 1:
             raise PanelError(f"{SCOPE}: round {self.number!r} is not a round")
-        if not all(isinstance(t, str) and t for t in self.trees.values()):
-            raise PanelError(f"{META} or {SCOPE} names no head or base tip")
-        try:
-            for tree in self.trees.values():
-                git(self.root, "cat-file", "-e", f"{tree}^{{commit}}")
-        except (GitError, OSError, TypeError) as exc:
-            raise PanelError(
-                f"the head or base tip is not in {self.root}: {exc}"
-            ) from exc
+        for tree in self.trees.values():
+            commit_of(self.root, tree)
         if self.delta is not None and not all(map(text, self.delta)):
             raise PanelError(f"{SCOPE}: delta is not a list of paths")
         if not isinstance(self.rules, list):
@@ -884,7 +895,7 @@ def decide(found, votes, quorum):
         outcome, sev = own[f["id"]]
         if f.get("prior"):
             outcome, sev = PRIOR_OUTCOME[outcome], f["sev"]
-        if stands[f["id"]] == f["id"] and outcome in ("posted", "open", "undecided"):
+        if stands[f["id"]] == f["id"] and outcome in ("posted", *STANDING):
             sev = max([sev, *group[f["id"]]], key=RANK.index)
         if outcome == "posted" and f["missed"] and sev not in IMPORTANT:
             outcome = "dropped"
@@ -893,7 +904,7 @@ def decide(found, votes, quorum):
     for f in found:
         outcome, sev = final[f["id"]]
         top = final.get(stands[f["id"]], ("",))[0]
-        if outcome == "posted" and top in ("open", "undecided"):
+        if outcome == "posted" and top in STANDING:
             outcome = "repeat"
         elif stands[f["id"]] != f["id"] and top == "posted":
             outcome = "duplicate"
@@ -956,7 +967,7 @@ def priors_after(rnd, rows):
     voted it KILLED."""
     still, closed = [], []
     for f, out, cast in sorted(rows, key=lambda r: r[0]["id"]):
-        if out in ("open", "undecided"):
+        if out in STANDING:
             still.append(dict(rnd.prior[f["id"]], sev=f["sev"]))
         elif out == "closed":
             why = next(b["why"] for b in cast if b["vote"] == "KILLED")
