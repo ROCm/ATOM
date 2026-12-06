@@ -477,8 +477,7 @@ class K3MonoDecodeRunner(MlaFolds):
                 core = self._k1(launchers, step, plan, prefix, delta, blocks, metadata)
             # K2 updates ``prefix`` in place: on a block-write layer it restarts
             # it at the all-reduced o_proj output, which K1 has already banked
-            k2_args = (launchers, step, plan, core, prefix, blocks)
-            ffn = self._k2(*k2_args) if post is None else self._k2(*k2_args, post)
+            ffn = self._k2(launchers, step, plan, core, prefix, blocks, post)
             out = (prefix, ffn, None)
             # ``keep`` holds what the launch was handed pointers to until now
             del keep

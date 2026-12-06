@@ -1011,16 +1011,22 @@ class KimiFullAttention(nn.Module):
             positions, hidden_states
         )
         attn_out = self.attn(q, kv, k_rope, positions, q_scale=q_scale)
-        gate = self.g_proj(hidden_states, hidden_states_scale)
+        return self._gate(attn_out, hidden_states, hidden_states_scale)
+
+    def _gate(
+        self, attn_out: torch.Tensor, x: torch.Tensor, x_scale: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """sigmoid(g_proj(``x``)) * ``attn_out`` and its activation scale when
+        ``o_proj`` runs fp8 (else None)."""
+        gate = self.g_proj(x, x_scale)
         # BF16 output gating uses the shared fused sigmoid/mul. When o_proj
         # runs FP8, the same helper also folds in its activation quantization.
-        attn_out, attn_scale = fused_sigmoid_mul_maybe_quant(
+        return fused_sigmoid_mul_maybe_quant(
             attn_out,
             gate,
             quant=self.fuse_sigmoid_mul_quant,
             quant_type_value=self.o_proj_quant_type_value,
         )
-        return attn_out, attn_scale
 
     def forward(
         self, positions: torch.Tensor, hidden_states: torch.Tensor
@@ -1066,13 +1072,7 @@ class KimiFullAttention(nn.Module):
         attn_out = self.attn.impl.forward_decode_prebuilt(q_out, latent_out=latent_out)
         if latent_out:
             return attn_out
-        gate = self.g_proj(x, x_scale)
-        attn_out, attn_scale = fused_sigmoid_mul_maybe_quant(
-            attn_out,
-            gate,
-            quant=self.fuse_sigmoid_mul_quant,
-            quant_type_value=self.o_proj_quant_type_value,
-        )
+        attn_out, attn_scale = self._gate(attn_out, x, x_scale)
         assert attn_scale is None, "o_proj is quantized; K2 reads it as bf16"
         return attn_out
 
