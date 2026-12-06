@@ -501,6 +501,12 @@ def test_a_family_sizes_one_communicator_for_all_its_capacities(internode, monke
     assert sized == [QUANT] * 6
 
 
+def test_activation_formats_build_separate_instances(internode):
+    a8w4 = _instance(internode, quant="a8w4")
+    assert _instance(internode, quant=QUANT) is not a8w4
+    assert [op.quant for op in internode.built] == ["a8w4", QUANT]
+
+
 @pytest.mark.parametrize(
     "field,value", [("situ_beta", 5.0), ("situ_linear_beta", 26.0)]
 )
@@ -889,8 +895,8 @@ def test_raw_weights_and_scales_are_released(internode, layouts):
     [
         ("MegaInternodeMxfp4MoEMethod", 0, None),
         ("MegaInternodeMxfp4MoEMethod", 1, "separate shared experts"),
-        ("MegaMxfp4MoEMethod", 0, "only MXFP4 routed experts"),
-        ("Mxfp4MoEMethod", 0, "only MXFP4 routed experts"),
+        ("MegaMxfp4MoEMethod", 0, "internode MegaMoE supports only MXFP4"),
+        ("Mxfp4MoEMethod", 0, "internode MegaMoE supports only MXFP4"),
     ],
 )
 def test_internode_backend_check(atom_modules, monkeypatch, method_name, shared, error):
