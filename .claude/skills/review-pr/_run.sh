@@ -9,9 +9,8 @@
 # A run has an id, the name of a directory made for it with mktemp (REVIEW_PR_RUN_DIR when
 # the caller made it, run_one.sh's WORK), and its units:
 #   review-pr-<id>.scope       the run itself, its holder: this script again, started by
-#                              this one through systemd-run. The
-#                              run is live while this unit is active (run_live), and
-#                              nothing else says so.
+#                              this one through systemd-run. The run is live while this
+#                              unit is active (run_live), and nothing else says so.
 #   review-pr-<id>.slice       everything the run does, in:
 #     review-pr-<id>-body.scope     the command and everything it starts, its background
 #                                   jobs included; it dies with the holder

@@ -179,12 +179,14 @@ gate_site() {  # <rc of the gate> -> "<class or none> <reached collect: yes|no>"
   printf '%s %s\n' "$(cat "$W/class" 2>/dev/null || echo none)" \
     "$([ -e "$W/collected" ] && echo yes || echo no)"
   # The gate's output quotes the PR's paths and the finders' text: in the log, it sits
-  # between ::stop-commands:: and the random token that resumes them.
+  # between ::stop-commands:: and the random token that resumes them, which log_untrusted
+  # puts on a line of its own after an empty one.
   python3 - "$W/log" "$GATE_SAYS" <<'PY'
 import re, sys
 lines = open(sys.argv[1]).read().splitlines()
-ok = (len(lines) == 3 and re.fullmatch(r"::stop-commands::[0-9a-f]{32}", lines[0])
-      and lines[1] == sys.argv[2] and lines[2] == "::" + lines[0].rsplit("::", 1)[1] + "::")
+ok = (len(lines) == 4 and re.fullmatch(r"::stop-commands::[0-9a-f]{32}", lines[0])
+      and lines[1] == sys.argv[2] and lines[2] == ""
+      and lines[3] == "::" + lines[0].rsplit("::", 1)[1] + "::")
 if not ok:
     print("the log is not the gate's output, commands stopped:", lines)
 PY
