@@ -197,6 +197,8 @@ def test_product_code_excludes_tests_and_build():
 def test_deep_outranks_quick():
     big_docs = files("docs/a.md", 301)
     assert _atom_triage.depth(big_docs, {}) == ("Deep", "301 added lines (over 300)")
+    # Over 300, not at it.
+    assert _atom_triage.depth(files("docs/a.md", 300), {})[0] == "Quick"
 
 
 # Depth is the areas' and the imports', never which checklist rows fired (hostile13:
@@ -378,6 +380,13 @@ def test_no_file_list_from_git_requires_validation():
             "touches no test target",
         ),
         ({"atom/utils/foo.py": "M"}, None, "touches no test target"),
+        # A test the PR deletes is not at its head: no target, nor a rival to one.
+        ({"atom/x.py": "M", "tests/test_a.py": "D"}, None, "touches no test target"),
+        (
+            {"atom/x.py": "M", "tests/test_a.py": "D", "tests/test_b.py": "M"},
+            "tests/test_b.py",
+            None,
+        ),
         (
             {"docs/a.md": "M", "tests/test_a.py": "M"},
             None,

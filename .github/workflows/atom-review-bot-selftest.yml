@@ -11,6 +11,8 @@ on:
       - '.claude/skills/validate-atom-pr/**'
       - '.github/workflows/atom-review-bot*.yml'
       - 'REVIEW.md'
+      # The review depth reads review-depth=data from it (_atom_triage.py is_data).
+      - '.gitattributes'
   push:
     branches: [main]
     paths:
@@ -18,6 +20,8 @@ on:
       - '.claude/skills/validate-atom-pr/**'
       - '.github/workflows/atom-review-bot*.yml'
       - 'REVIEW.md'
+      # The review depth reads review-depth=data from it (_atom_triage.py is_data).
+      - '.gitattributes'
 
 permissions:
   contents: read

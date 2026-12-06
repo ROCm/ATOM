@@ -293,6 +293,7 @@ def families_of(*paths):
         ("docs/notes.md", "C", True),
         ("atom/renamed.py", "R", True),
         ("atom/x.py", None, True),  # no status known: asked
+        ("atom/u.py", "X", True),  # a letter not among M, T and D: asked
         ("runperf_x.sh", "M", False),
         ("atom/foo.sh", "T", False),
         ("test_local_x.py", "D", False),

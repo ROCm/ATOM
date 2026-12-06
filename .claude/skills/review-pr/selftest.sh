@@ -684,37 +684,28 @@ else
   echo "      decision is unverified here."
 fi
 
+echo "[untrusted text in the log]"
+# log_untrusted (_run_lib.sh): what a file holds sits between ::stop-commands:: and the
+# token that resumes workflow commands, and that token is a line of its own even when the
+# file does not end in a newline (else it is no command, and commands stay stopped).
+u=$(mktemp); printf '::error::no final newline' > "$u"
+logged=$({ lib; printf 'log_untrusted %q\n' "$u"; } | bash)
+t "log_untrusted: after a file with no final newline, the resume token is a line of its own" \
+  "$(printf '%s\n' "$logged" | python3 -c '
+import re, sys
+lines = sys.stdin.read().splitlines()
+tok = re.fullmatch(r"::stop-commands::([0-9a-f]{32})", lines[0])
+print(bool(tok) and lines[-1] == f"::{tok.group(1)}::" and "::error::no final newline" in lines)')" True
+rm -f "$u"
+
 echo "[license headers]"
-# Every file this branch adds that can carry a comment -- Python, shell, YAML, and a script
-# without an extension (a shebang) -- begins with the three-line header CLAUDE.md names,
-# after its shebang. Markdown carries none in this repository. The added files are git's
-# own list (-z), against the merge base with main (SELFTEST_BASE, by default origin/main).
-# Red when git cannot name that base or that list, or the list is empty: a check over no
-# file proves nothing (a shallow clone has no merge base, and the list was then empty).
+# Every file this branch adds that can carry a comment has the header CLAUDE.md names
+# (_headers.py), against the merge base with main (SELFTEST_BASE, by default origin/main):
+# red when git cannot name that base or that list (a shallow clone has no merge base);
+# a branch that adds none, a push to main among them, passes.
 headers_rc=0
-headers=$(base=$(git -C "$S" merge-base HEAD "${SELFTEST_BASE:-origin/main}") \
-  && git -C "$S" diff -z --name-only --diff-filter=A "$base" HEAD \
-  | python3 -c '
-import pathlib, sys
-HEADER = [
-    "# SPDX-License-Identifier: MIT",
-    "# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.",
-    "# Copyright (c) 2026 ATOM Project Contributors",
-]
-COMMENTED = {".py", ".sh", ".yaml", ".yml"}
-top = pathlib.Path(sys.argv[1])
-names = [n for n in sys.stdin.buffer.read().decode().split("\0") if n]
-for name in names:
-    path = top / name
-    head = path.read_bytes()[:4096].decode(errors="replace").splitlines()
-    shebang = bool(head) and head[0].startswith("#!")
-    if path.suffix not in COMMENTED and not (path.suffix == "" and shebang):
-        continue
-    if head[int(shebang):int(shebang) + 3] != HEADER:
-        print(f"{name}: no MIT header")
-print(f"{len(names)} added")
-sys.exit(0 if names else "git named no file this branch adds")
-' "$(git -C "$S" rev-parse --show-toplevel)" 2>&1) || headers_rc=$?
+headers=$(python3 "$S/_headers.py" "$(git -C "$S" rev-parse --show-toplevel)" \
+  "${SELFTEST_BASE:-origin/main}" 2>&1) || headers_rc=$?
 printf '%s\n' "$headers" | sed 's/^/  /'
 t "every file this branch adds that can carry a comment has the MIT header" \
   "exit $headers_rc, $(printf '%s\n' "$headers" | grep -c 'no MIT header\|Traceback') without" \

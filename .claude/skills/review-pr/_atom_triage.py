@@ -400,7 +400,9 @@ def validation(files):
     runtime_paths = [p for p in paths if types[p] & set(RUNTIME)]
     required = bool(runtime_paths) or files is None
     added = {p for p, c in (files or {}).items() if c["status"] == "A"}
-    target, basis, blocker = pick_target(required, paths, added)
+    # A target is a test at the PR's head: one it deletes is no target, nor a rival.
+    at_head = [p for p in paths if files[p]["status"] != "D"]
+    target, basis, blocker = pick_target(required, at_head, added)
     facts = {
         "required": required,
         "families": kinds,
@@ -408,7 +410,7 @@ def validation(files):
         "runtime_path_count": len(runtime_paths),
         "target": target,
         "target_basis": basis,
-        "candidates": sorted(p for p in paths if is_candidate_target(p)),
+        "candidates": [p for p in at_head if is_candidate_target(p)],
         "blocking_reason": blocker,
     }
     verdict = "REQUIRED" if required else "NOT REQUIRED"
