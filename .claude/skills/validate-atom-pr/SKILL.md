@@ -53,8 +53,9 @@ Any stage before both runs complete (no GPU claimable, `import atom` doesn't res
 head were never both actually run: that is `INCONCLUSIVE`, a fifth state, not a sixth cell
 of the table.
 
-Exit code: `0` PASS, `2` INCONCLUSIVE, `1` otherwise (BLOCK/NEEDS_WORK) — this always holds,
-and a report is always written on every path, including BLOCK.
+Exit code: `0` PASS, `2` INCONCLUSIVE, `1` otherwise (BLOCK/NEEDS_WORK). Once its
+arguments are accepted, every path writes the report at `--out`, BLOCK included; a CLI
+error (below) exits `2` before anything runs and writes none.
 
 ## How it gets invoked, and why it does not run itself
 
@@ -74,8 +75,11 @@ validate_pr.sh --repo <worktree> --patch <diff> --head-sha <sha> --target <pytes
                 --label <str> --out <report.json>
 ```
 
-Any other argument is a CLI error (exit 2). `test_selection`'s route and shape fields
-always say `not-derived`: this validator does no route or shape-grid instrumentation.
+Any other argument, a missing one, a flag with no value after it, a `--repo` that is not
+a git checkout or an unreadable `--patch` is a CLI error (exit 2, no report;
+`tests/test_cli.py`). This validator does no route or shape-grid instrumentation:
+`test_selection`'s `expected_route` and `shape_vars` say `not-derived: ...`, and its
+`shape_env`, `shape_arg` and `grid` are empty strings.
 
 ## Files
 

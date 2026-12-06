@@ -44,9 +44,19 @@ chk "git available" "command -v git" "install git"
 chk "git merges two commits without a worktree (merge-tree --write-tree, git 2.38+)" \
     "git -C '$S' merge-tree --write-tree HEAD HEAD" \
     "fetch.sh decides whether a PR still merges into its base with git merge-tree --write-tree: install git 2.38 or later"
+# Run, not read from --help: the two commands _scope.py runs, on this checkout's HEAD.
+chk "git reads attributes from a commit (check-attr --source)" \
+    "git -C '$S' check-attr --source=HEAD review-depth -- x" \
+    "_scope.py reads review-depth at the merge base with git check-attr --source: install a git that has it (RUNNER-SETUP.md)"
+chk "git diffs with a commit's attributes (--attr-source)" \
+    "git -C '$S' --attr-source=HEAD diff --numstat HEAD HEAD" \
+    "_scope.py and fetch.sh read numstat with the merge base's attributes (git --attr-source): install a git that has it (RUNNER-SETUP.md)"
 chk "curl available" "command -v curl" "install curl"
 chk "gh available" "command -v gh" "install GitHub CLI (gh) — fetch.sh Step 1 calls it"
 chk "gh knows baseRefOid (recent enough)" "gh pr view --help 2>&1 | grep -q baseRefOid" "gh too old: 'gh pr view --json ...,baseRefOid' fails and fetch.sh aborts at Step 1 (seen on gh 2.23.0). Install a current gh (>= 2.24)."
+chk "gh pages into one JSON array (api --paginate --slurp)" \
+    "gh api --paginate --slurp rate_limit" \
+    "fetch.sh reads the PR's reviews with gh api graphql --paginate --slurp: install a gh that has --slurp (RUNNER-SETUP.md)"
 
 echo "[headless agent + model endpoint]"
 if [ -n "${ATOM_REVIEW_AGENT:-}" ]; then

@@ -54,10 +54,11 @@ gh pr view "$PR" --repo "$REPO" \
 # submitted and by whom (lastEditedAt, editor; the REST API says neither). _scope.py
 # counts the rounds from the bot's own reviews alone (author, commit and body); the
 # newest one's block holds the open findings, and an edited body holds none. The pages are
-# saved as GitHub sent them; _scope.py maps them to reviews.jsonl (rows_from_graphql), and
-# a page that is not the reviews connection, or a last page with a next one, stops the run.
+# saved as GitHub sent them, one JSON array of pages (--slurp); _scope.py maps them to
+# reviews.jsonl (rows_from_graphql), and a page that is not the reviews connection, or a
+# last page with a next one, stops the run.
 # The inline comments, from the REST API, are printed further down.
-gh api graphql --paginate -F owner="${REPO%/*}" -F name="${REPO#*/}" -F number="$PR" -f query='
+gh api graphql --paginate --slurp -F owner="${REPO%/*}" -F name="${REPO#*/}" -F number="$PR" -f query='
   query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
     repository(owner: $owner, name: $name) { pullRequest(number: $number) {
       reviews(first: 100, after: $endCursor) {
@@ -138,8 +139,9 @@ if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
   AS_OF_BASE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["baseRefOid"])' \
     "$WORK/pr_meta.json")
   MB=$(git -C "$PROJECT_ROOT" merge-base "$AS_OF_BASE" "$ATOM_REVIEW_HEAD")
-  # --binary: a binary file's change is in the diff, as git applies it.
-  git -C "$PROJECT_ROOT" diff --no-ext-diff --no-textconv --binary -M "$MB" \
+  # --binary: a binary file's change is in the diff, as git applies it. Attributes from
+  # the merge base's tree, as _scope.facts reads them, never the checkout's.
+  git -C "$PROJECT_ROOT" --attr-source="$MB" diff --no-ext-diff --no-textconv --binary -M "$MB" \
     "$ATOM_REVIEW_HEAD" > "$WORK/pr.diff"
   [ -s "$WORK/pr.diff" ] || { echo "no diff between $MB and $ATOM_REVIEW_HEAD" >&2; exit 1; }
   # From here on every git command, and every agent (run_one.sh), works in a repository
@@ -299,20 +301,8 @@ if [ "${REVIEW_OMIT_INLINE_COMMENTS:-0}" = 1 ]; then
     echo "  measurement, not a production review: it may repeat points already made."
   } >> "$WORK/comments.txt"
 else
-python3 -c "
-import json,sys
-comments = json.load(open(sys.argv[1]))
-for c in comments:
-    user = c.get('user') or {}
-    author = user.get('login','')
-    body = (c.get('body','') or '').strip()
-    path = c.get('path','')
-    line = c.get('line') or c.get('original_line','')
-    # A bot account by GitHub's own field (user.type), never by what its login spells.
-    if body and user.get('type') != 'Bot':
-        print(f'[INLINE {author}] {path}:{line}')
-        print(f'  {body[:250]}')
-" "$WORK/review_comments.json" >> "$WORK/comments.txt" 2>/dev/null
+  # A bot's are left out: GitHub's user.type Bot, or this run's own login (_scope.inline_lines).
+  python3 "$SKILLS_ROOT/review-pr/_scope.py" inline "$WORK" >> "$WORK/comments.txt"
 fi
 
 # How a finding can be confirmed on this repo, so an action clause can name a check

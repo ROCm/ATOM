@@ -68,9 +68,9 @@ CI_DIR = ".github/"
 # DEEP_FACTS, top-level packages (triage.content_facts; a product Python file that does
 # not parse counts as importing all of them), a product file that is not Python (C++,
 # HIP, assembly, a shader, a shell script: `ast` reads none of them, so what it holds is
-# unknown, and unknown is Deep) unless git says it holds no code (is_data: git reads it
-# as binary, or the repository's .gitattributes declares it `review-depth=data`), or a
-# diff over DEEP_ADDED lines. A family
+# unknown, and unknown is Deep) unless the repository's .gitattributes declares it
+# `review-depth=data` at the merge base (is_data; git reading it as binary is no such
+# word, and such a change is named "binary, unread"), or a diff over DEEP_ADDED lines. A family
 # keyed on `atom` alone says nothing about depth: deriving it for every change under
 # atom/ once made every one of them Deep (hostile13: a 9-line P/D fix read like a kernel
 # rewrite). aiter is no depth fact for the same reason: most product files import it.
@@ -234,13 +234,12 @@ def changes_product_code(paths):
 
 
 def is_data(change):
-    """Whether a change (triage.scoped_files' value) is to a file that holds no code, by
-    git's word alone: git reads it as binary (numstat's `-`), or the repository's
-    .gitattributes sets REVIEW_DEPTH_DATA on it (`review-depth=data`, read at the merge
-    base by _scope.depth_attrs). A change git said neither of is code."""
-    return (
-        change.get("binary") is True or change.get("review_depth") == REVIEW_DEPTH_DATA
-    )
+    """Whether a change (triage.scoped_files' value) is to a file that holds no code: the
+    repository's .gitattributes sets REVIEW_DEPTH_DATA on it (`review-depth=data`, read
+    at the merge base by _scope.depth_attrs), nothing else. Git reading it as binary is
+    no such word: one NUL byte makes a C++ change binary (hostile18), so an undeclared
+    binary change is unread code, Deep (deep_reasons)."""
+    return change.get("review_depth") == REVIEW_DEPTH_DATA
 
 
 def deep_reasons(files, facts):
@@ -256,13 +255,15 @@ def deep_reasons(files, facts):
             continue
         got = facts.get(path, frozenset())
         reasons = [a for a in DEEP_AREAS if a in k.areas]
-        if "python" not in k.areas:
-            if not is_data(files[path]):
-                reasons.append("not Python")
-        elif got is None:
-            reasons.append("unparsed Python")
-        else:
-            reasons += [f"imports {f}" for f in DEEP_FACTS if f in got]
+        if "python" in k.areas:
+            if got is None:
+                reasons.append("unparsed Python")
+            else:
+                reasons += [f"imports {f}" for f in DEEP_FACTS if f in got]
+        elif not is_data(files[path]):
+            # A binary change has no line in the diff the reviewer reads: named so.
+            binary = files[path].get("binary") is True
+            reasons.append("binary, unread" if binary else "not Python")
         for r in reasons:
             out.setdefault(r, []).append(path)
     return out

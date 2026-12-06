@@ -651,35 +651,79 @@ GRAPHQL = pathlib.Path(__file__).resolve().parent / "testdata" / "reviews_graphq
 
 
 def test_rows_from_graphql_maps_every_page():
-    """A recorded two-page `gh api graphql --paginate` output (hasNextPage true, then
-    false): a review edited by maint, one edited with no editor GitHub names (editor
-    null, lastEditedAt set), and one by a deleted account (author null)."""
+    """gh's own output, recorded read-only: `gh api graphql --paginate --slurp` of
+    ROCm/ATOM#4241's reviews at `first: 1`, three pages (hasNextPage true, true, false)
+    in one compact JSON array, exactly as gh printed it."""
     rows = _scope.rows_from_graphql(GRAPHQL.read_bytes())
-    assert [r["node_id"] for r in rows] == ["PRR_kwDOA1", "PRR_kwDOA2", "PRR_kwDOA3"]
-    assert rows[0] == {
-        "node_id": "PRR_kwDOA1",
-        "user": "aiter-bot",
-        "commit_id": "1" * 40,
-        "submitted_at": "2026-12-01T00:00:00Z",
+    assert [r["user"] for r in rows] == [
+        "copilot-pull-request-reviewer",
+        "valar-cop",
+        "valarLip",
+    ]
+    assert rows[1] == {
+        "node_id": "PRR_kwDOQQ5Hkc8AAAABcaNh2Q",
+        "user": "valar-cop",
+        "commit_id": "d541092dd76433555bc5862d7c4f7b5f50c5fb95",
+        "submitted_at": "2026-12-05T07:53:22Z",
         "state": "COMMENTED",
-        "body": "Review: one finding",
-        "last_edited_at": "2026-12-02T00:00:00Z",
-        "editor": "maint",
+        "body": "LGTM\n\nci green.",
+        "last_edited_at": None,
+        "editor": None,
     }
-    assert (rows[1]["editor"], rows[1]["last_edited_at"]) == (
-        None,
-        "2026-12-03T00:00:00Z",
+    assert rows[2]["state"] == "APPROVED" and all(map(_scope.unedited, rows))
+
+
+def page(nodes, more):
+    """One page of the reviews connection, as GraphQL sends it."""
+    reviews = {"pageInfo": {"hasNextPage": more, "endCursor": "c"}, "nodes": nodes}
+    return {"data": {"repository": {"pullRequest": {"reviews": reviews}}}}
+
+
+def node(n, author, edited_at=None, editor=None):
+    return {
+        "id": f"PRR_{n}",
+        "author": author and {"login": author},
+        "commit": {"oid": str(n) * 40},
+        "submittedAt": f"2026-12-0{n}T00:00:00Z",
+        "state": "COMMENTED",
+        "body": "b",
+        "lastEditedAt": edited_at,
+        "editor": editor and {"login": editor},
+    }
+
+
+def test_rows_from_graphql_keeps_edits_and_deleted_authors():
+    """A review edited by maint, one edited with no editor GitHub names (editor null,
+    lastEditedAt set), and one by a deleted account (author null)."""
+    raw = json.dumps(
+        [
+            page([node(1, "aiter-bot", "2026-12-02T00:00:00Z", "maint")], True),
+            page([node(2, "aiter-bot", "2026-12-03T00:00:00Z"), node(3, None)], False),
+        ]
     )
+    rows = _scope.rows_from_graphql(raw)
+    assert (rows[0]["editor"], rows[1]["editor"]) == ("maint", None)
     assert not _scope.unedited(rows[0]) and not _scope.unedited(rows[1])
     assert rows[2]["user"] is None and _scope.unedited(rows[2])
-    assert rows[2]["commit_id"] == "3" * 40 and rows[2]["state"] == "APPROVED"
 
 
 def test_rows_from_graphql_refuses_a_cut_or_foreign_output():
-    """Pages that stop with a next page, a page that is not the reviews connection, or
+    """Pages that stop with a next page, pages not in gh's --slurp array (one page
+    alone, or pages one after another), a page that is not the reviews connection, or
     a text that is no JSON: ScopeError, never a shorter list."""
-    first = GRAPHQL.read_text().split("\n}\n", 1)[0] + "\n}\n"
-    for bad in (first, '{"data": {"repository": null}}', "{not json", ""):
+    pages = json.loads(GRAPHQL.read_text())
+    cut = json.dumps(pages[:2], separators=(",", ":"))
+    unslurped = "".join(json.dumps(p, separators=(",", ":")) for p in pages)
+    last = json.dumps(pages[-1])
+    for bad in (
+        cut,
+        unslurped,
+        last,
+        '[{"data": {"repository": null}}]',
+        "[]",
+        "{x",
+        "",
+    ):
         with pytest.raises(_scope.ScopeError):
             _scope.rows_from_graphql(bad)
 
@@ -692,3 +736,22 @@ def test_fetch_saves_reviews_jsonl_from_the_raw_pages(tmp_path):
     assert _scope.reviews(tmp_path) == _scope.rows_from_graphql(GRAPHQL.read_bytes())
     (tmp_path / _scope.REVIEWS_RAW).unlink()
     assert _scope.main(["reviews", str(tmp_path)]) == 3
+
+
+def test_inline_comments_leave_out_the_runs_own_and_githubs_bots(tmp_path, monkeypatch):
+    """hostile18: the bot's token is a user account's, so its own inline comments are
+    `type: User` and were fed back to the reviewer as a human's. Left out: the run's
+    own login (any case, as GitHub compares logins) and GitHub's Bot accounts; a
+    human's is kept."""
+    monkeypatch.setenv("ATOM_BOT_LOGIN", "atom-bot")
+    rows = [
+        {"user": {"login": "Atom-Bot", "type": "User"}, "body": "mine", "path": "a.py"},
+        {"user": {"login": "copilot", "type": "Bot"}, "body": "bot", "path": "a.py"},
+        {"user": {"login": "maint", "type": "User"}, "body": "fix", "path": "b.py"},
+    ]
+    rows[2]["line"] = 7
+    (tmp_path / "review_comments.json").write_text(json.dumps(rows), encoding="utf-8")
+    assert _scope.inline_lines(rows) == ["[INLINE maint] b.py:7", "  fix"]
+    assert _scope.main(["inline", str(tmp_path)]) == 0
+    (tmp_path / "review_comments.json").write_text("{x", encoding="utf-8")
+    assert _scope.main(["inline", str(tmp_path)]) == 3

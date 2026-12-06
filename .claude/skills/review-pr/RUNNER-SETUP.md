@@ -318,13 +318,13 @@ pre-guessing an override here.
 
 ## 2b. Two repo *variables* (Settings -> Secrets and variables -> Actions -> Variables)
 
-Distinct from the `.env` above: these are repo-level, read by the free `gate` and
-`watchdog` jobs that run on `ubuntu-latest` and never see the box's `.env`.
+Distinct from the `.env` above: these are repo-level, read by the free `gate` job that
+runs on `ubuntu-latest` and never sees the box's `.env`.
 
 | name | unset behaviour |
 |---|---|
 | `ATOM_REVIEW_AUTHORIZED` | falls back to `authorized.txt` on the default branch -- the intended steady state. Set it only to change the allowlist without a commit. |
-| `ATOM_MAX_WAIT_HOURS` | the watchdog uses its built-in default. |
+| `ATOM_MAX_WAIT_HOURS` | the gate's queue check (`queue_gate.py`, as `MAX_WAIT_HOURS`) refuses a request whose wait would exceed its built-in 8 hours. |
 
 Neither is required for a first run.
 
@@ -354,7 +354,8 @@ same checks):
 | linger, so that manager runs with no login session (the runner is a service) | `loginctl show-user "$(id -un)" -p Linger` prints `Linger=yes` (or `/var/lib/systemd/linger/<user>` exists) | `sudo loginctl enable-linger <user>` |
 | `bwrap` (bubblewrap) 0.4 or later (`--json-status-fd`, which `_sandbox_run.py` reads the agent's start and exit from), `unshare` (util-linux), `systemd-run` on `PATH` | `bwrap --version; unshare --version; systemd-run --version` | install them |
 | the runner's `python3` is a version `pyproject.toml`'s `requires-python` admits (3.10 or later). Nothing checks this: `_sandbox_run.py` itself refuses one older than 3.9 (the run reports `env`), and a product file whose syntax an older `ast` cannot parse is triaged as unparsed, which includes every family and reads it Deep, never fewer | `python3 --version` | install that Python first on the runner's `PATH` |
-| git 2.38 or later (`fetch.sh` asks `git merge-tree --write-tree` whether the PR still merges into its base) | `git merge-tree --write-tree HEAD HEAD` in the checkout succeeds | install a newer git |
+| git 2.41 or later: `fetch.sh` asks `git merge-tree --write-tree` (2.38) whether the PR still merges into its base, `_scope.py` reads `review-depth` with `git check-attr --source` (2.40) and numstat with the merge base's attributes, `git --attr-source` (2.41) | `preflight.sh` runs all three in the checkout: `git merge-tree --write-tree HEAD HEAD`, `git check-attr --source=HEAD review-depth -- x`, `git --attr-source=HEAD diff --numstat HEAD HEAD` | install a newer git |
+| a `gh` whose `api` has `--slurp` (`fetch.sh` reads the PR's reviews with `gh api graphql --paginate --slurp`, one JSON array of pages) | `preflight.sh` runs `gh api --paginate --slurp rate_limit` | install a current gh |
 | unprivileged user namespaces | `unshare -Urm true` succeeds | `kernel.unprivileged_userns_clone=1` where that sysctl exists; `kernel.apparmor_restrict_unprivileged_userns=0` on Ubuntu 24.04 and later; in a container, a seccomp profile that permits `clone`/`unshare` of a user namespace (Docker's default does not) |
 
 A Docker container (srdc-24) meets the cgroup rows only on a cgroup v2 host and with a
@@ -387,7 +388,9 @@ A review is a run (`_run.sh`; `<run>` the name of the run's WORK directory, from
 
 The run started once its work runs: the work's tether (`_sandbox_run.py tether`) writes
 `.review-pr-run-started` just before it execs the work; a run whose holder or body scope
-did not start ends `env`, exit 9. The units, not the process tree, own the lifetime. A
+did not start ends `env`, exit 9 -- unless `_run.sh` was sent TERM: a run told to stop
+exits 143 wherever the TERM found it, before its work started included, with no `env`
+message. The units, not the process tree, own the lifetime. A
 SIGKILL of:
 - the step's `run_one.sh` ends nothing of the run: the holder runs it to its end, which
   stops the slice;

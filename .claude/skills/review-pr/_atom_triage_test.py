@@ -250,8 +250,9 @@ DATA_DEPTH = [
     ("atom/configs/tuned_fmoe.csv", "b\n", "Standard"),
     ("atom/configs/x.json", "b\n", "Standard"),
     ("docs/logo.png", "b\n", "Standard"),
-    # git reads it as binary (numstat's `-`), declared or not.
-    ("atom/mesh/fixtures/frame.dat", "\0b\n", "Standard"),
+    # git reads it as binary (numstat's `-`) but nothing declares it data: unread, Deep.
+    ("atom/mesh/fixtures/frame.dat", "\0b\n", "Deep"),
+    ("csrc/kernel.cpp", "// \0\nint f();\n", "Deep"),
     # Neither: code `ast` cannot read, so unknown, so Deep.
     ("atom/mesh/src/lib.rs", "b\n", "Deep"),
     ("csrc/kernel.cpp", "b\n", "Deep"),
@@ -264,12 +265,39 @@ def test_depth_reads_data_by_gits_word(tmp_path, path, text, want):
     """hostile17: a one-line change to LICENSE, a .gitignore, a png or a csv read Deep
     because it is not Python. Through fetch.sh's triage step on a repository whose
     merge base carries ATOM's .gitattributes: a file the repository declares
-    `review-depth=data`, or one git reads as binary, is not Deep; any other file that
-    is not Python still is."""
+    `review-depth=data` is not Deep; any other file that is not Python still is, one
+    git reads as binary (a NUL byte in it) included."""
     base = {".gitattributes": GITATTRIBUTES, path: "a\n"}
     work = scoped_pr.scoped_trees(tmp_path, base, dict(base, **{path: text}))
     facts = json.loads((work / "rules.json").read_text(encoding="utf-8"))
     assert facts["depth"] == want, facts["depth_why"]
+
+
+def test_an_undeclared_binary_change_is_deep_and_named_unread(tmp_path):
+    """hostile18: one NUL byte made a C++ change binary to git, and binary was data, so
+    a kernel change read Standard. Only `review-depth=data` at the merge base is data:
+    the binary change stays Deep, its why naming it binary and unread."""
+    base = {".gitattributes": GITATTRIBUTES, "csrc/k.cpp": "int f();\n"}
+    head = dict(base, **{"csrc/k.cpp": "// \0\nint f();\n"})
+    work = scoped_pr.scoped_trees(tmp_path, base, head)
+    facts = json.loads((work / "rules.json").read_text(encoding="utf-8"))
+    assert facts["depth"] == "Deep"
+    assert "binary, unread: csrc/k.cpp" in facts["depth_why"]
+    assert "binary, unread: csrc/k.cpp" in (work / "rules.txt").read_text()
+
+
+def test_the_prs_own_attributes_make_nothing_binary(tmp_path):
+    """hostile18: the PR's head .gitattributes (`*.cpp -diff`), checked out in the
+    worktree a local self-scan runs in, made git read its C++ change as binary. numstat
+    reads attributes from the merge base alone (`--attr-source`): the change is text,
+    not Python, Deep."""
+    base = {".gitattributes": GITATTRIBUTES, "csrc/k.cpp": "int f();\n"}
+    head = {".gitattributes": "*.cpp -diff\n", "csrc/k.cpp": "int g();\n"}
+    work = scoped_pr.scoped_trees(tmp_path, base, head)
+    scope = json.loads((work / "scope.json").read_text(encoding="utf-8"))
+    assert scope["files"]["csrc/k.cpp"]["binary"] is False
+    facts = json.loads((work / "rules.json").read_text(encoding="utf-8"))
+    assert facts["depth"] == "Deep" and "not Python" in facts["depth_why"]
 
 
 def test_a_change_git_says_nothing_of_is_code():

@@ -48,8 +48,8 @@ builds, runs a test or reruns CI: CI logs and JUnit reports are evidence to read
 **Depth** is `rules.txt`'s `depth:` line (`_atom_triage.py depth`; a `.py` or `.sh` under
 `.claude/` is code). Deep when the diff holds a product file that is Tier 1/2, FlyDSL or
 under a kernel path, one `ast` finds importing triton (or cannot parse), or one that is not
-Python (C++, HIP, Rust, a shell script) unless git reads it as binary or the repo's
-`.gitattributes` declares it `review-depth=data`; or when it adds over 300 lines. Quick
+Python (C++, HIP, Rust, a shell script; a binary one named `binary, unread`) unless the
+base's `.gitattributes` declares it `review-depth=data`; or when it adds over 300 lines. Quick
 only when no product file changes (prose, tests, build/CI only); Standard otherwise. Deep
 reads every changed file whole, not its hunks.
 
