@@ -72,13 +72,10 @@ that before each run.
 ```
 validate_pr.sh --repo <worktree> --patch <diff> --head-sha <sha> --target <pytest target> \
                 --label <str> --out <report.json>
-                [--expected-route ...] [--shape-vars ...] [--shape-env ...] \
-                [--shape-arg ...] [--shape-argnames ...] [--grid ...]
 ```
 
-The passthrough flags are accepted (never a hard CLI error), but this validator does no
-route/grid instrumentation with them — if given, they are threaded into `test_selection` as caller-asserted hints, not
-claims this validator verified itself.
+Any other argument is a CLI error (exit 2). `test_selection`'s route and shape fields
+always say `not-derived`: this validator does no route or shape-grid instrumentation.
 
 ## Files
 

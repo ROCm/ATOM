@@ -201,8 +201,8 @@ def test_build_report_always_fills_the_nine_required_stages():
 
 
 def test_report_identity_fields_come_from_real_inputs():
-    """repo.base/repo.head/repo.patch_sha256 are exactly the fields fetch.sh's identity
-    gate cross-checks against the PR it is reviewing -- this test pins that build_report
+    """repo.base/repo.head/repo.patch_sha256 are the fields the person who ran the CLI
+    checks against the PR they are reading -- this test pins that build_report
     passes them through verbatim rather than re-deriving or dropping them."""
     identity = _identity()
     identity["repo"]["base"] = "1" * 40
