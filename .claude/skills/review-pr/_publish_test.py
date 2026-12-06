@@ -228,6 +228,15 @@ def gh(monkeypatch):
     return fake
 
 
+@pytest.fixture(autouse=True)
+def _no_workflow_workspace(monkeypatch):
+    """Every case runs as by hand, whatever job runs it. In a workflow GITHUB_WORKSPACE is
+    the checkout, and report_failure writes its status file there: selftest.sh's git-status
+    check found one left by a case that posts nothing. A case that wants it sets its own.
+    """
+    monkeypatch.delenv("GITHUB_WORKSPACE", raising=False)
+
+
 def post(gh_fake):
     rc = _publish.main(["9999", "--post"])
     return rc, gh_fake.submitted()["body"] if rc == 0 else None
