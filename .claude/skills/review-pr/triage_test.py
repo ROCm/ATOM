@@ -728,3 +728,39 @@ def test_a_file_nested_deeper_than_the_parser_is_deep_and_not_checked(tmp_path):
     tree = scoped_pr.git(scope["root"], "rev-parse", scope["head"] + "^{tree}")
     symbols = triage.render_symbols(scope, {"merged_tree": tree.decode().strip()})
     assert "  not checked: atom/model_ops/deep_gen.py: no regular file" in symbols
+
+
+def test_a_module_in_a_submodule_is_not_checked_never_unresolved(tmp_path):
+    """hostile20 N2: a gitlink (`commit` in the tree) holds another repository's tree.
+    An import of a module in it, or of it, is not checked; a gitlink among the PR's
+    files is `a submodule`; none is UNRESOLVED-IMPORT."""
+    root = tmp_path / "repo"
+    scoped_pr.git(tmp_path, "init", "-q", str(root))
+    base = scoped_pr.commit(root, {"atom/a.py": "a = 1\n"}, "base")
+    head_text = "import atom.sub.x\nfrom atom import sub\nfrom atom.sub.y import z\n"
+    scoped_pr.write_tree(root, {"atom/a.py": head_text})
+    scoped_pr.git(root, "add", "-A")
+    for link in ("atom/sub", "atom/sub2.py"):
+        scoped_pr.git(
+            root, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},{link}"
+        )
+    scoped_pr.git(root, "commit", "-q", "-m", "head")
+    head = scoped_pr.git(root, "rev-parse", "HEAD").decode().strip()
+    tree = scoped_pr.git(root, "rev-parse", "HEAD^{tree}").decode().strip()
+    change = {"status": "A", "additions": 1, "deletions": 0}
+    scope = {
+        "root": str(root),
+        "head": head,
+        "merge_base": base,
+        "files": {
+            "atom/a.py": dict(change, status="M"),
+            "atom/sub": change,
+            "atom/sub2.py": change,
+        },
+    }
+    symbols = triage.render_symbols(scope, {"merged_tree": tree})
+    assert "UNRESOLVED-IMPORT" not in symbols
+    assert "`import atom.sub.x`: in the submodule atom/sub" in symbols
+    assert "`from atom import sub`: in the submodule atom/sub" in symbols
+    assert "`from atom.sub.y import z`: in the submodule atom/sub" in symbols
+    assert "  not checked: atom/sub2.py: a submodule" in symbols

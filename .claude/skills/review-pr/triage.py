@@ -601,6 +601,18 @@ class Tree:
                 return cand
         return "" if self.kind(rel) == "tree" else None
 
+    def submodule(self, name):
+        """The submodule (a gitlink, `commit` in the tree) that holds module `name` or
+        one of its packages, or None: what it holds is another repository's tree, which
+        this one does not show."""
+        parts = name.split(".")
+        for i in range(1, len(parts) + 1):
+            rel = "/".join(parts[:i])
+            for cand in (rel, f"{rel}.py"):
+                if self.kind(cand) == "commit":
+                    return cand
+        return None
+
     def first_party(self, name):
         """Whether `name`'s top-level package or module is in this tree."""
         top = name.split(".")[0]
@@ -630,22 +642,30 @@ def bindings(tree):
 
 def check_import(path, node, merged):
     """(state, [why it does not resolve]) of one import the PR adds: state `checked`, or
-    `other` (not first-party), or `not checked: <why>`."""
+    `other` (not first-party), or `not checked: <why>`. A module in a submodule is not
+    checked (Tree.submodule), never unresolved."""
     if isinstance(node, ast.Import):
         mods = [a.name for a in node.names if merged.first_party(a.name)]
         if not mods:
             return "other", []
-        return "checked", [
+        absent = [m for m in mods if merged.module(m) is None]
+        subs = [s for s in map(merged.submodule, absent) if s]
+        whys = [
             f"module '{m}' is not in the merged tree"
-            for m in mods
-            if merged.module(m) is None
+            for m in absent
+            if not merged.submodule(m)
         ]
+        if subs:
+            return f"not checked: in the submodule {', '.join(subs)}", whys
+        return "checked", whys
     mod = module_of(path, node)
     if mod is None:
         return "not checked: its dots climb out of the tree", []
     if not merged.first_party(mod):
         return "other", []
     where = merged.module(mod)
+    if where is None and merged.submodule(mod):
+        return f"not checked: in the submodule {merged.submodule(mod)}", []
     if where is None:
         return "checked", [f"module '{mod}' is not in the merged tree"]
     names = [a.name for a in node.names]
@@ -660,6 +680,9 @@ def check_import(path, node, merged):
     missing = [
         n for n in names if n not in defined and merged.module(f"{mod}.{n}") is None
     ]
+    subs = [s for s in (merged.submodule(f"{mod}.{n}") for n in missing) if s]
+    if subs:
+        return f"not checked: in the submodule {', '.join(subs)}", []
     return "checked", [
         f"'{n}' is bound neither in {where or mod.replace('.', '/') + '/'} "
         "nor as its submodule"
@@ -676,6 +699,9 @@ def sweep(scope, merged_tree):
     bad, checked, read, skipped, other = [], 0, 0, [], 0
     for path, change in scope["files"].items():
         if change["status"] == "D" or "python" not in _atom_triage.kind(path).areas:
+            continue
+        if head.kind(path) == "commit":
+            skipped.append((path, "a submodule"))
             continue
         tree = _parsed(head.source(path))
         if tree is None:
