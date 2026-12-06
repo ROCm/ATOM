@@ -13,6 +13,7 @@ from conftest import require_gpu_stack
 from safetensors.torch import save_file
 
 from atom.config import get_hf_config
+from atom.model_loader.weight_utils import safetensors_weight_map
 from atom.models.deepseek_v41.weights import (
     CheckpointReader,
     WeightSpec,
@@ -181,6 +182,75 @@ def test_split_shard_reads_native_bytes_unconverted(tmp_path):
     corrupted = {**specs, "absent.weight": WeightSpec("absent.weight", (1,), "BF16")}
     with pytest.raises(ValueError, match="Checkpoint schema mismatch"):
         CheckpointReader(tmp_path, corrupted)
+
+
+def test_checkpoint_without_shard_index_maps_from_shard_headers(tmp_path):
+    """A snapshot with every shard but no `model.safetensors.index.json` (a hub
+    cache that skipped it) reads the same tensors as one that ships it."""
+    prefix = "layers.1.engram.embed"
+    values = (
+        torch.arange(256, dtype=torch.float32).reshape(4, 64).to(torch.float8_e4m3fn)
+    )
+    scales = torch.ones(4, 2).to(torch.float8_e8m0fnu)
+    weights = {
+        prefix + ".weight": values,
+        prefix + ".scale": scales,
+        "linear.weight": torch.randn(64, 64).to(torch.float8_e4m3fn),
+    }
+    _checkpoint(tmp_path, weights)
+    index = tmp_path / "model.safetensors.index.json"
+    indexed = safetensors_weight_map(tmp_path)
+    assert indexed == json.loads(index.read_text())["weight_map"]
+    index.unlink()
+    assert safetensors_weight_map(tmp_path) == indexed
+
+    specs = {
+        prefix
+        + ".weight": WeightSpec(
+            prefix + ".weight", (4, 64), "F8_E4M3", scope="engram_table"
+        ),
+        prefix
+        + ".scale": WeightSpec(
+            prefix + ".scale", (4, 2), "F8_E8M0", scope="engram_table"
+        ),
+        "linear.weight": WeightSpec("linear.weight", (64, 64), "F8_E4M3"),
+    }
+    config = SimpleNamespace(
+        engram_layer_ids=[1], engram_num_embeddings=[4], engram_head_dim=64
+    )
+    with CheckpointReader(tmp_path, specs) as reader:
+        assert reader.weight_map == indexed
+        table = reader.engram_tables(config)[1]
+        assert torch.equal(
+            table.gather(np.array([[2]], dtype=np.int64))[0], values.float()[[2]]
+        )
+        (entry,) = (
+            e for e in build_weight_manifest(specs) if e.source.name == "linear.weight"
+        )
+        assert torch.equal(
+            reader.read(entry).view(torch.uint8),
+            weights["linear.weight"].view(torch.uint8),
+        )
+
+
+def test_shard_header_map_refuses_duplicates_and_empty_directories(tmp_path):
+    with pytest.raises(FileNotFoundError, match="model.safetensors.index.json"):
+        safetensors_weight_map(tmp_path)
+    save_file({"a.weight": torch.zeros(1)}, tmp_path / "x.safetensors")
+    save_file({"a.weight": torch.zeros(1)}, tmp_path / "y.safetensors")
+    with pytest.raises(ValueError, match="stored in both"):
+        safetensors_weight_map(tmp_path)
+
+
+def test_dspark_stage_count_without_shard_index(tmp_path):
+    pytest.importorskip("aiter")
+    from atom.models.deepseek_v4_dspark import _count_dspark_stages
+
+    save_file(
+        {f"mtp.{i}.attn.wo.weight": torch.zeros(1) for i in (0, 1, 2)},
+        tmp_path / "model-00001-of-00001.safetensors",
+    )
+    assert _count_dspark_stages(str(tmp_path), default=0) == 3
 
 
 def _mapping_perms(tensor):

@@ -96,6 +96,45 @@ def local_model_dir(model: str) -> str:
         return model
 
 
+SAFETENSORS_INDEX_NAME = "model.safetensors.index.json"
+
+
+def safetensors_weight_map(model_dir: str | Path) -> dict[str, str]:
+    """Tensor name -> shard file name of the local checkpoint in `model_dir`.
+
+    Read from `model.safetensors.index.json` when it is there, so a checkpoint
+    that ships one gets exactly its ``weight_map``. A snapshot may hold every
+    shard without the index (a hub cache populated by a download that skipped
+    it): then build the same map from the shards' own headers, without loading
+    a tensor. A name stored in two shards is refused rather than resolved to
+    either, and a directory with neither an index nor a shard raises
+    `FileNotFoundError`, as the missing index did before.
+    """
+    model_dir = Path(model_dir)
+    index = model_dir / SAFETENSORS_INDEX_NAME
+    if index.is_file():
+        return json.loads(index.read_text())["weight_map"]
+    weight_map: dict[str, str] = {}
+    for shard in sorted(p.name for p in model_dir.glob("*.safetensors")):
+        with open(model_dir / shard, "rb") as f:
+            (header_size,) = struct.unpack("<Q", f.read(8))
+            header = json.loads(f.read(header_size))
+        for name in header:
+            if name == "__metadata__":
+                continue
+            if name in weight_map:
+                raise ValueError(
+                    f"{name} is stored in both {weight_map[name]} and {shard}"
+                )
+            weight_map[name] = shard
+    if not weight_map:
+        raise FileNotFoundError(
+            f"{model_dir} has neither {SAFETENSORS_INDEX_NAME} nor a "
+            "*.safetensors shard"
+        )
+    return weight_map
+
+
 # safetensors dtype tags of unquantized storage.
 _PLAIN_FLOAT_TAGS = frozenset({"F32", "BF16", "F16"})
 

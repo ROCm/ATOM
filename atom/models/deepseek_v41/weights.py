@@ -16,6 +16,7 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
+from atom.model_loader.weight_utils import safetensors_weight_map
 from atom.model_ops.engram.tables import HostEmbeddingTable
 
 from .config import AttentionMode, build_attention_topology
@@ -394,10 +395,9 @@ class CheckpointReader:
                 f"{directory!r} is not a checkpoint directory; resolve a hub id "
                 f"with local_model_dir() before reading a checkpoint from it"
             )
-        index = json.loads(
-            (self.directory / "model.safetensors.index.json").read_text()
-        )
-        self.weight_map = index["weight_map"]
+        # The shard index when the checkpoint has one; a snapshot without it
+        # (shards only) is mapped from the shard headers instead.
+        self.weight_map = safetensors_weight_map(self.directory)
         self._stack = ExitStack()
         self._handles = {}
         missing = schema.keys() - self.weight_map.keys()

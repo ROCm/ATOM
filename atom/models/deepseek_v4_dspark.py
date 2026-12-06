@@ -156,8 +156,18 @@ def _count_dspark_stages(model_path, default: int = 0) -> int:
     try:
         with open(_ckpt_index_path(model_path)) as f:
             weight_map = json.load(f)["weight_map"]
-    except Exception:  # noqa: BLE001 -- a probe: any unreadable index means "no"
-        return default
+    except Exception:  # noqa: BLE001 -- no index: count from the shards instead
+        # A local snapshot may hold every shard but not the index; their
+        # headers name the same tensors.
+        from atom.model_loader.weight_utils import (
+            local_model_dir,
+            safetensors_weight_map,
+        )
+
+        try:
+            weight_map = safetensors_weight_map(local_model_dir(model_path))
+        except Exception:  # noqa: BLE001 -- a probe: unreadable means "no"
+            return default
     stages = set()
     for name in weight_map:
         m = re.match(r"^mtp\.(\d+)\.", name)
