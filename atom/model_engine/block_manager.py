@@ -49,9 +49,10 @@ from atom.model_engine.state_runtime import (
     snapped_checkpoint_interval,
 )
 from atom.model_engine.swa_window_pool import (
-    SWA_POOL_CLASS,
     SwaWindowManager,
+    connector_window_geometry,
     pack_assign,
+    swa_pool_pages,
 )
 from atom.utils import envs
 
@@ -315,12 +316,17 @@ class BlockManager:
         # None when the engine runs one pool; the runner sized it, so the
         # entry count is what says it is on.
         self.swa: SwaWindowManager | None = None
-        swa_pages = int(
-            (getattr(config, "pool_entries", None) or {}).get(SWA_POOL_CLASS, 0)
-        )
+        swa_pages = swa_pool_pages(config)
         swa_window = int(getattr(config, "swa_window_tokens", 0) or 0)
         if swa_pages and swa_window:
-            self.swa = SwaWindowManager(swa_pages, swa_window, block_size)
+            tail_slack, hold_slots = connector_window_geometry(config, block_size)
+            self.swa = SwaWindowManager(
+                swa_pages,
+                swa_window,
+                block_size,
+                tail_slack=tail_slack,
+                hold_slots=hold_slots,
+            )
             logger.info(
                 "SWA window pool: %d pages, a %d-token window is %d blocks "
                 "behind a boundary",

@@ -20,6 +20,7 @@ from typing import Any, NamedTuple
 from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload.mooncake_store.layouts import require_mooncake_layout
 from atom.kv_transfer.offload.mooncake_store.nic import parse_device_list
+from atom.model_engine.swa_window_pool import swa_pool_refusal
 
 KEY_PREFIX = "mooncake_store."
 _MIB = 1 << 20
@@ -192,15 +193,57 @@ def store_state_tier(config: Any) -> bool:
     return tier_keeps_state("mooncake_store", layout, config)
 
 
+def window_pool_refusal(config: Any) -> str | None:
+    """Why the Store offload cannot move the SWA window pool of an engine with
+    this transfer config, None when it can.
+
+    The pool's pages are not addressed by scheduler block id, so only a codec
+    that knows the pool can move them: the dense one of this Store's
+    (`mooncake_store.swa_window`). Another connector, another role or another
+    layout keeps the single pool.
+    """
+    kvc = getattr(config, "kv_transfer_config", None) or {}
+    name, role = kvc.get("kv_connector"), kvc.get("kv_role", "offload")
+    if name != "mooncake_store" or role != "offload":
+        return (
+            f"KV connector {name!r} (role {role!r}) does not move the window pool "
+            "(only the mooncake_store offload does)"
+        )
+    layout = offcfg.select_offload_layout(config)
+    if layout != "dense":
+        return f"the Mooncake Store offload moves the window pool of the dense layout, not {layout!r}"
+    return None
+
+
+def window_pool_possible(config: Any) -> bool:
+    """Whether this engine may run the SWA window pool beside the Store, by what
+    its config says; the attention builder settles it for the model's layers
+    once it has seen them.
+
+    The worker's connector is built at the first forward, before the pools are
+    sized, so the class cannot wait for the pool: the window classes behave as
+    the plain ones until the registered KV tensors, or the scheduler's block
+    manager, say a pool is there.
+    """
+    return swa_pool_refusal(config) is None
+
+
 def store_worker_class(config: Any) -> type:
     """The Store's worker connector class for `config`: the state tier's for a
-    layout whose state the Store keeps."""
+    layout whose state the Store keeps, the window pool's where the pool may be
+    on (`window_pool_possible`)."""
     if store_state_tier(config):
         from atom.kv_transfer.offload.mooncake_store.state_tier import (
             MooncakeStoreStateConnector,
         )
 
         return MooncakeStoreStateConnector
+    if window_pool_possible(config):
+        from atom.kv_transfer.offload.mooncake_store.swa_window import (
+            MooncakeStoreWindowConnector,
+        )
+
+        return MooncakeStoreWindowConnector
     from atom.kv_transfer.offload.mooncake_store.worker import (
         MooncakeStoreOffloadConnector,
     )
@@ -216,6 +259,12 @@ def store_scheduler_class(config: Any) -> type:
         )
 
         return MooncakeStoreStateScheduler
+    if window_pool_possible(config):
+        from atom.kv_transfer.offload.mooncake_store.swa_window import (
+            MooncakeStoreWindowScheduler,
+        )
+
+        return MooncakeStoreWindowScheduler
     from atom.kv_transfer.offload.mooncake_store.scheduler import (
         MooncakeStoreOffloadScheduler,
     )

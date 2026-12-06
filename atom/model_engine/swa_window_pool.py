@@ -596,6 +596,10 @@ class SwaWindowManager:
 #: name of the STATE sizing class (`pool_layout.sub_pool_spec`) that backs the SWA pool; its entry = one scheduler block of SWA layers
 SWA_POOL_CLASS = "swa_window"
 
+#: windows a KV connector's saves may have pinned at once (`SwaWindowManager.hold_slots`); the pool is sized for them
+HOLD_SLOTS = 32
+
+
 def swa_pool_pages(config) -> int:
     """Pages of the SWA window pool this engine runs with, 0 without one.
 
@@ -603,6 +607,20 @@ def swa_pool_pages(config) -> int:
     read it, and the pool is on exactly where it says so.
     """
     return int((getattr(config, "pool_entries", None) or {}).get(SWA_POOL_CLASS, 0))
+
+
+def connector_window_geometry(config, block_size: int) -> tuple[int, int]:
+    """`(tail_slack, hold_slots)` of the pool's manager and plan: what a KV connector that moves the window needs, `(0, 0)` without one.
+
+    The connector saves the window at a prompt's end rounded down to its chunk, which lies up to `chunk_blocks - 1` blocks below the
+    last full block.
+    """
+    kvc = getattr(config, "kv_transfer_config", None)
+    if not kvc:
+        return 0, 0
+    from atom.kv_transfer.offload.mooncake_store.config import store_chunk_tokens
+
+    return max(0, store_chunk_tokens(kvc) // block_size - 1), HOLD_SLOTS
 
 
 #: tokens past a decode row's context its step may touch (placeholders of a deferred step, speculative drafts); the scheduler widens the
@@ -642,7 +660,11 @@ def swa_pool_refusal(config) -> str | None:
     if getattr(config, "kv_cache_dtype", None) not in ("fp8", "bf16"):
         return f"--kv-cache-dtype {getattr(config, 'kv_cache_dtype', None)} (fp8 and bf16 only)"
     if getattr(config, "kv_transfer_config", None):
-        return "a KV connector (offload / P-D) is configured: its page codec does not know the window pool"
+        from atom.kv_transfer.offload.mooncake_store.config import window_pool_refusal
+
+        reason = window_pool_refusal(config)
+        if reason:
+            return reason
     if getattr(config, "enable_rapidserve", False):
         return "RapidServe prefill/decode disaggregation"
     if getattr(config, "enable_mixed_prefill_decode", False):
