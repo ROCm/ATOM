@@ -488,6 +488,8 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             return
         submission.seq = seq
         session.preprocessed(submission, seq, chain)
+        # The id its router follows it by in the routing events (kv_events).
+        seq.routed_request_id = request.request_id
         api._validate_sequence_context_length(seq, params)
         if early_params is not None:
             # The handoff is answered when P's scheduler schedules the prefill, as

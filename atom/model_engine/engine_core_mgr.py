@@ -196,7 +196,9 @@ def kv_event_sources(config) -> dict[str, dict[str, Any]]:
     per-rank offset (a wildcard host stays a wildcard), the topic, the tokens
     per hashed block, the replay endpoint, offset alike, when replay is on, the
     Mooncake Store the ranks offload to, if any, and the shared UMBP pool their
-    blocks live in, if any. Empty with events off or the null publisher."""
+    blocks live in, if any. A stream that carries anything but block events
+    alone names its kinds under `events` (`blocks`, `backlog`, `reuse`). Empty
+    with events off or the null publisher."""
     events = config.kv_events_config
     if not events.enable or events.publisher == "null":
         return {}
@@ -208,6 +210,7 @@ def kv_event_sources(config) -> dict[str, dict[str, Any]]:
     )
     offload = offload_report(config)
     kv_pool = kv_pool_report(config)
+    kinds = events.kinds() if hasattr(events, "kinds") else ["blocks"]
     sources = {}
     for rank, _ in iter_dp_rank_assignments(config):
         source = {
@@ -221,6 +224,8 @@ def kv_event_sources(config) -> dict[str, dict[str, Any]]:
             source["offload"] = offload
         if kv_pool is not None:
             source["kv_pool"] = kv_pool
+        if kinds != ["blocks"]:
+            source["events"] = kinds
         sources[str(rank)] = source
     return sources
 
