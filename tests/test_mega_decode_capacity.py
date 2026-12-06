@@ -876,12 +876,13 @@ def test_decode_m_tile_reads_the_instance_a_forward_built(runtime):
 
 def test_decode_m_tile_returns_none_for_non_positive_rows(runtime):
     backend = mega.MegaFusedExperts(
-        _layer(), model_dim=8, inter_dim=8, mtpr=LARGE_CAPACITY
+        runtime.layer, model_dim=8, inter_dim=8, mtpr=LARGE_CAPACITY
     )
-
+    # Built instances exist, so only the row guard can answer None.
+    runtime.run(_context(64))
     assert backend.decode_m_tile(0) is None
     assert backend.decode_m_tile(-5) is None
-    assert runtime.events == []
+    assert _events(runtime, "m_tile") == []
 
 
 def test_decode_m_tile_follows_the_decode_capacity_switch(runtime):

@@ -398,12 +398,14 @@ class SwapPolicy(PlacementPolicy):
     def _decode_tile_rows(self, layer: Any, dp_size: int) -> int | None:
         """The decode M-tile `swap_terms` models, from ``layer``'s MoE
         method's own `decode_m_tile` query at the current decode operating
-        point (`self.decode_rows`, the group's decode rows a step). None
-        (no decode sample yet, or the backend has no tile model) drops the
-        tile term. Every MoE layer of a model shares one method/operator
-        geometry (flydsl_mega_experts.py, mori_v2_prepare_finalize.py: one
-        MegaMoE instance serves them all), so the first placed layer
-        answers for all of them.
+        point (`self.decode_rows`, the group's decode rows a step). It asks
+        at the window's mean decode rows a rank, not a step's padded DP
+        maximum, which `run_mega_moe` launches with; the two give different
+        tiles only near a tile boundary. None (no decode sample yet, or the
+        backend has no tile model) drops the tile term. Every MoE layer of a
+        model shares one method/operator geometry (flydsl_mega_experts.py,
+        mori_v2_prepare_finalize.py: one MegaMoE instance serves them all),
+        so the first placed layer answers for all of them.
         """
         if self.decode_rows <= 0:
             return None
@@ -447,13 +449,15 @@ class SwapPolicy(PlacementPolicy):
         moved = sorted(i for i, n in swaps.items() if n)
         logger.info(
             "EPLB swap plan: %d swaps over %d layers (max %d a layer) on %d "
-            "prefill picks, %d decode samples, %.0f decode rows a step",
+            "prefill picks, %d decode samples, %.0f decode rows a step, "
+            "decode tile %s",
             sum(swaps.values()),
             len(moved),
             max(swaps.values(), default=0),
             picks,
             samples,
             self.decode_rows,
+            tile_rows,
         )
         return PlacementPlan(
             physical_to_logical=p2l,

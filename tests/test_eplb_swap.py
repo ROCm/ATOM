@@ -1185,3 +1185,51 @@ def test_one_pure_decode_pass_in_eight_is_sampled():
         _pass(monitor, [[1, 1, 1, 1]], decode=5)
     assert (policy.window_samples, policy.window_rows) == (2, 8)
     assert policy.phys_decode.tolist() == [[2, 2, 2, 2]]
+
+
+def test_a_placement_reset_restarts_the_policy_statistics(monkeypatch):
+    """`_start_again` (a weight-cache reset or restore) drops the policy's
+    counts and plan state with the monitor's, and its observer stays armed."""
+    monkeypatch.setattr(
+        eplb, "get_tp_group", lambda: types.SimpleNamespace(world_size=1)
+    )
+    live = eplb.ExpertLocationMetadata.from_trivial(
+        num_layers=1,
+        num_logical_experts=8,
+        num_physical_experts=8,
+        ep_size=2,
+        ep_rank=0,
+        device=torch.device("cpu"),
+    )
+    monitor = eplb.ExpertLoadMonitor(enabled=True, window_size=2)
+    monitor.initialize(num_layers=1, num_physical=8, device=torch.device("cpu"))
+    mgr = eplb.EPLBManager(
+        enabled=True,
+        monitor=monitor,
+        rebalance_interval=2,
+        rebalance_min_balancedness=2.0,
+        rebalance_balancedness_agg="min",
+        placement_policy="swap",
+    )
+    mgr.live_metadata = live
+    policy = mgr.policy
+    policy.start(monitor, live)
+    for _ in range(eplb_swap.DECODE_SAMPLE_EVERY):
+        _pass(monitor, [[2] * 8], decode=6)
+    _pass(monitor, [[5] * 8], prefill=10)
+    policy._fold()
+    policy.planned_prefill_picks, policy.decode_rows = 40, 12.0
+    assert policy.prefill.any() and policy.decode.any() and policy.window_samples
+
+    mgr._start_again()
+    assert not policy.prefill.any() and not policy.decode.any()
+    assert not policy.phys_prefill.any() and not policy.phys_decode.any()
+    assert (
+        policy.planned_prefill_picks,
+        policy.decode_rows,
+        policy.window_rows,
+        policy.window_samples,
+        policy.decode_passes,
+    ) == (0, 0.0, 0, 0, 0)
+    _pass(monitor, [[1] * 8], prefill=4)
+    assert int(policy.phys_prefill.sum()) == 8
