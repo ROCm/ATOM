@@ -211,8 +211,10 @@ def compute_key(config, rank: int) -> dict:
         "options": {k: _setting(config, k) for k in _CONFIG_FIELDS},
         "env": {k: os.environ.get(k) for k in _ENV_VARS},
         # The path keeps a preshuffled copy of its linears' weight scales
-        # (tp1_prefill.want_w4_scales); resolved as the compile cache keys it.
-        "m3_tp1_prefill": tp1_prefill.path_enabled(config),
+        # (tp1_prefill.want_w4_scales). Its switch, not path_enabled: that asks
+        # the GPU, which the main process computing this must leave alone
+        # (preload.py); a daemon and its servers share the node's GPU and Triton.
+        "m3_tp1_prefill": tp1_prefill.deployment(config),
     }
 
 

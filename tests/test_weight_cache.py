@@ -466,9 +466,22 @@ def test_the_m3_tp1_prefill_switch_is_in_the_key(tmp_path, monkeypatch):
 
     keys = []
     for on in (False, True):
-        monkeypatch.setattr(tp1_prefill, "path_enabled", lambda config, on=on: on)
+        monkeypatch.setattr(tp1_prefill, "deployment", lambda config, on=on: on)
         keys.append(_key(tmp_path, monkeypatch))
     assert key._diff_key(*keys) == ["m3_tp1_prefill: daemon=False client=True"]
+
+
+def test_the_m3_tp1_prefill_switch_reads_no_gpu(tmp_path, monkeypatch):
+    # A launch's main process takes the key; the GPU runtime would hold memory
+    # on its first GPU for good (preload.py).
+    from atom.model_ops.minimax_m3 import tp1_prefill
+
+    def asks_the_gpu():
+        raise AssertionError("the key asked whether the GPU runs the path")
+
+    monkeypatch.setattr(tp1_prefill, "deployment", lambda config: True)
+    monkeypatch.setattr(tp1_prefill, "kernels_available", asks_the_gpu)
+    assert _key(tmp_path, monkeypatch)["m3_tp1_prefill"] is True
 
 
 # --------------------------------------------------------------------------
