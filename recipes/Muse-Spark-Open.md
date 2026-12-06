@@ -44,6 +44,7 @@ python -m atom.entrypoints.openai_server \
 Tips on server configuration:
 - Pass `--max-model-len`: the config advertises a 1M-token context.
 - Only the bf16 KV cache is validated so far.
+- The 46 sliding-window layers keep only their 2048-token window in a second, small page pool, so the same HBM holds about 3.4x the tokens of the other 16 layers' pool (TP4, bf16 KV, `--gpu-memory-utilization 0.85`: 97,502 to 329,739 blocks of 16 tokens per rank). It is on by default and switches itself off, with a log line saying why, for a KV connector, two-batch overlap, PP/DCP/PCP and a few other combinations; `--no-swa-window-kv-pool` keeps one pool for all layers. Prefix-cache hits need the window of the hit's boundary to be resident.
 - For speculative decoding on four gfx1250 GPUs, use the standalone `RadixArk/Muse-Spark-Open-DFlash2` checkpoint. The draft uses BF16 KV and proposes seven tokens per forward. [TEP4 launch recipe](DSpark.md#muse-spark-open-with-dflash2-on-gfx1250)
 - There is no Muse reasoning parser, so chat completions return the reasoning text in `content`.
 - The tokenizer does not add `<|begin_of_text|>` to raw completion prompts (the same as other serving stacks with this tokenizer).

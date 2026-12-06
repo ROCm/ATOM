@@ -132,6 +132,10 @@ class PagedAttentionImpl(nn.Module):
     # runner's block -> window-page map. Every write below takes its slots from
     # `_slot_mapping` and every read its pages from `_block_tables`.
     swa_pool = False
+    # A subclass that writes its KV through `_slot_mapping` and reads it through
+    # `_block_tables` (so it follows its pages to the window pool) sets this;
+    # the stock class is always accepted.
+    follows_swa_window_pool = False
 
     def _slot_mapping(self, attn_metadata):
         if not self.swa_pool:

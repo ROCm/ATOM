@@ -13,6 +13,10 @@ from atom.model_ops.base_attention import cp_mha_gather_cache
 
 
 class MuseSparkPagedAttention(PagedAttentionImpl):
+    # The cache write below takes its slots from `_slot_mapping`, and every read
+    # is the base class's, from `_block_tables`.
+    follows_swa_window_pool = True
+
     def __init__(
         self,
         *args,
@@ -112,7 +116,7 @@ class MuseSparkPagedAttention(PagedAttentionImpl):
             position,
             key.view(shape),
             value.view(shape),
-            fwd_ctx.attn_metadata.slot_mapping,
+            self._slot_mapping(fwd_ctx.attn_metadata),
             self.num_heads,
             self.num_kv_heads,
             self.head_dim,
