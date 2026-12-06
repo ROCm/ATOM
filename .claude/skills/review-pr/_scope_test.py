@@ -225,20 +225,18 @@ def test_scope_json_says_a_head_is_already_reviewed_only_when_the_newest_is_on_i
     assert json.loads((work / _scope.RECORD).read_text())["reviewed"] is False
 
 
-def test_head_paths_are_scope_jsons_files_at_head_nul_separated(pr, capfdbinary):
-    """Every file but the one the PR deletes; the moved one by its new name."""
+def test_head_images_are_scope_jsons_files_at_head(pr, tmp_path):
+    """Every file but the one the PR deletes, the moved one by its new name, each the
+    blob git holds."""
     root, work = pr
     scope(root, work)
-    capfdbinary.readouterr()
-    assert _scope.main(["head-paths", str(work)]) == 0
-    out = capfdbinary.readouterr().out
-    assert out.split(b"\0") == [
-        b"a.py",
-        b"logo.bin",
-        b"moved.txt",
-        b"new.py",
-        b"",
-    ]
+    dest = tmp_path / "head"
+    assert _scope.main(["head-images", str(work), str(dest)]) == 0
+    got = sorted(str(p.relative_to(dest)) for p in dest.rglob("*") if p.is_file())
+    assert got == ["a.py", "logo.bin", "moved.txt", "new.py"]
+    kept = json.loads((work / _scope.RECORD).read_text())
+    for name in got:
+        assert (dest / name).read_bytes() == _scope.blob(root, kept["head"], name)
 
 
 def test_github_missing_a_file_is_partial(pr):

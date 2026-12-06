@@ -282,9 +282,8 @@ fi
 
 # Whether this PR needs runtime evidence at all, and what could carry it: validation.txt and
 # validation_requirement.json, from scope.json's files by _atom_triage.kind, the one classifier.
-python3 "$SKILLS_ROOT/review-pr/_atom_triage.py" validation "$WORK/pr_meta.json" \
-  "$WORK/scope.json" "$WORK/validation_requirement.json" "$PROJECT_ROOT" "$HEAD_SHA" \
-  | tee "$WORK/validation.txt"
+python3 "$SKILLS_ROOT/review-pr/_atom_triage.py" validation "$WORK/scope.json" \
+  "$WORK/validation_requirement.json" "$PROJECT_ROOT" | tee "$WORK/validation.txt"
 
 # Inline review comments (line-level code comments — often more specific than top-level).
 #

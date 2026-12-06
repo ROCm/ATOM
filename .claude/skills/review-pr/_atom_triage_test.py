@@ -75,7 +75,7 @@ def test_one_classifier_decides_every_reader(path, want, tmp_path):
     assert _atom_triage.depth(files(path, 1), [])[0] == (
         "Standard" if want == "product" else "Quick"
     )
-    facts, _ = _atom_triage.validation({}, {path: {"status": "M"}}, tmp_path, "HEAD")
+    facts, _ = _atom_triage.validation({path: {"status": "M"}}, tmp_path)
     assert facts["families"] == [want]
     assert facts["required"] is (want in ("build", "product"))
 
@@ -104,7 +104,7 @@ def test_deep_outranks_quick():
 
 
 def test_no_file_list_from_git_requires_validation(tmp_path):
-    facts, lines = _atom_triage.validation({}, None, tmp_path, "HEAD")
+    facts, lines = _atom_triage.validation(None, tmp_path)
     assert facts["required"] is True and facts["families"] == []
     assert lines[0] == "validation triage: REQUIRED ()"
 
@@ -142,23 +142,9 @@ def test_the_validation_target_is_the_one_test_the_pr_touches(
     a benchmark; without one, the reason, the run's tree holding no test that imports it.
     """
     files = {p: {"status": s} for p, s in changed.items()}
-    facts, _ = _atom_triage.validation({}, files, tmp_path, "HEAD")
+    facts, _ = _atom_triage.validation(files, tmp_path)
     assert facts["target"] == target
     assert (blocker or "") in (facts["blocking_reason"] or "")
-
-
-def test_the_perf_harness_is_read_at_the_prs_head(tmp_path):
-    """The one A/B the card asks for, from the target as the head holds it."""
-    work = scoped_pr.scoped(
-        tmp_path, {"atom/x.py": "x = 2\n", "tests/test_a.py": "@perftest\n"}
-    )
-    kept = json.loads((work / "scope.json").read_text(encoding="utf-8"))
-    meta = {"title": "faster decode"}
-    facts, lines = _atom_triage.validation(
-        meta, kept["files"], kept["root"], kept["head"]
-    )
-    assert facts["perf_command"] == "python3 tests/test_a.py" and facts["perf_claimed"]
-    assert "perf triage: REQUIRED (PR claims perf)" in lines
 
 
 def test_rules_json_carries_the_facts(tmp_path):

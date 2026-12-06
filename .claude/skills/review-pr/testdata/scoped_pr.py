@@ -38,7 +38,8 @@ LINK = "->"
 RENAMED = "".join(f"line_{i} = {i}  # of a file the PR moves\n" for i in range(20))
 # Every name and change a path-by-path reader of the PR's files has got wrong: a space,
 # a non-ASCII byte, a directory that becomes a file (x/y -> x), a rename, a deleted
-# file and a symbolic link to a file outside the tree.
+# file, a symbolic link to a file outside the tree, and a .gitattributes of the PR's
+# that would rewrite x on checkout (ident expands its $Id$).
 HOSTILE_BASE = {
     "x/y": "a\n",
     "old.py": "gone at head\n",
@@ -47,7 +48,8 @@ HOSTILE_BASE = {
     "atom/café.py": "a = 1\n",
 }
 HOSTILE_HEAD = {
-    "x": "a file where a directory was\n",
+    "x": "a file where a directory was $Id$\n",
+    ".gitattributes": "x ident\n",
     "r2.py": RENAMED,
     "atom/fast path.py": "import atom.does_not_exist  # workaround for now\n",
     "atom/café.py": "a = 2\n",

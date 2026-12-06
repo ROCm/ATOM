@@ -2,7 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """ATOM's additions to triage.py (vendored, lint-exempt), which calls them, and the
-validation triage fetch.sh runs (`python3 _atom_triage.py validation ...`).
+validation triage fetch.sh runs (`python3 _atom_triage.py validation ...`): whether the PR
+needs runtime evidence, and the one test target a validator would run.
 
 One classifier, `kind(path)`: prose, test, build or product. Every reader of a PR's
 paths in this skill's triage asks it -- triage.py's families, depth and K family, and
@@ -32,7 +33,6 @@ import fnmatch
 import json
 import pathlib
 import re
-import subprocess
 import sys
 
 # Prose, the allowlist: documentation anywhere, and plain text in a docs directory.
@@ -162,22 +162,6 @@ def write_facts(path, coverage, depth, rules, families, tiers=None):
 # rewrite. This review runs none: a run the reviewer READS -- a CI job at this head, the
 # numbers the PR posts -- is the evidence, and a required run nobody made is a gap in it.
 RUNTIME = ("build", "product")
-# The PR's own words for a performance change: only which of two reports to give.
-PERF_WORDS = (
-    "perf",
-    "optimiz",
-    "optimis",
-    "faster",
-    "speedup",
-    "speed-up",
-    "latency",
-    "throughput",
-    "tflops",
-    "fuse",
-    "regression",
-    "us/",
-    "µs",
-)
 
 
 def is_candidate_target(path):
@@ -258,28 +242,7 @@ def pick_target(required, paths, added, project_root):
     )
 
 
-def perf_command(project_root, head_sha, path):
-    """(command, why) for the target's benchmark entry point at the PR's head, or (None,
-    why). Keep in step with perf_detect() in validate-atom-pr/validate_pr.sh."""
-    shown = subprocess.run(
-        ["git", "-C", str(project_root), "show", f"{head_sha}:{path}"],
-        capture_output=True,
-        check=False,
-    )
-    text = shown.stdout.decode("utf-8", "replace") if shown.returncode == 0 else ""
-    if not text:
-        return None, "the target's contents could not be read"
-    if "--scenario" in text and "bench" in text:
-        return f"python3 {path} --scenario bench", "target exposes --scenario bench"
-    if "perftest" in text or "@benchmark" in text:
-        return f"python3 {path}", "target uses the perftest/@benchmark harness"
-    return None, (
-        "target exposes no benchmark entry point "
-        "(no --scenario bench, no perftest/@benchmark harness)"
-    )
-
-
-def validation(meta, files, project_root, head_sha):
+def validation(files, project_root):
     """(validation_requirement.json's facts, validation.txt's lines). `files` is
     scope.json's (git's list), None when git could not name them: then the requirement
     is decided as for runtime code."""
@@ -289,17 +252,6 @@ def validation(meta, files, project_root, head_sha):
     required = bool(runtime_paths) or files is None
     added = {p for p, c in (files or {}).items() if c["status"] == "A"}
     target, basis, blocker = pick_target(required, paths, added, project_root)
-    blurb = f"{meta.get('title', '')}\n{meta.get('body', '') or ''}".lower()
-    perf_claimed = any(w in blurb for w in PERF_WORDS)
-    perf_cmd = None
-    if target:
-        perf_cmd, perf_reason = perf_command(project_root, head_sha, target)
-    elif required:
-        perf_reason = (
-            f"no perf target for the same reason there is no test target: {blocker}"
-        )
-    else:
-        perf_reason = "no runtime surface changed"
     facts = {
         "required": required,
         "families": kinds,
@@ -309,10 +261,6 @@ def validation(meta, files, project_root, head_sha):
         "target_basis": basis,
         "candidates": sorted(p for p in paths if is_candidate_target(p)),
         "blocking_reason": blocker,
-        "perf_required": required,
-        "perf_claimed": perf_claimed,
-        "perf_command": perf_cmd,
-        "perf_basis": perf_reason,
     }
     verdict = "REQUIRED" if required else "NOT REQUIRED"
     lines = [f"validation triage: {verdict} ({', '.join(kinds)})"]
@@ -323,19 +271,6 @@ def validation(meta, files, project_root, head_sha):
     lines.append(
         f"  target: {target} — {basis}" if target else f"  no auto target: {blocker}"
     )
-    lines.append(
-        f"perf triage: {verdict}"
-        + (" (PR claims perf)" if perf_claimed else " (no perf claim)")
-    )
-    if perf_cmd:
-        lines += [
-            f"  harness: {perf_reason}",
-            "  this review runs nothing. With no posted numbers for both sides, ask the author",
-            f"  for ONE same-node A/B of `{perf_cmd}`, base and head back to back on one GPU --",
-            "  head alone only reproduces the PR's own comparison and cannot show a regression.",
-        ]
-    else:
-        lines.append(f"  no perf run possible: {perf_reason}")
     if not required:
         lines.append(
             "validation not applicable: no runtime surface changed "
@@ -354,16 +289,15 @@ def validation(meta, files, project_root, head_sha):
 
 
 def main(argv):
-    """validation <pr_meta.json> <scope.json> <out json> <project root> <head sha>."""
-    if len(argv) != 6 or argv[0] != "validation":
+    """validation <scope.json> <out json> <project root>."""
+    if len(argv) != 4 or argv[0] != "validation":
         print(main.__doc__, file=sys.stderr)
         return 2
-    meta_path, scope_path, out_path, root, head = argv[1:]
-    meta = json.loads(pathlib.Path(meta_path).read_text(encoding="utf-8"))
+    scope_path, out_path, root = argv[1:]
     files = json.loads(pathlib.Path(scope_path).read_text(encoding="utf-8")).get(
         "files"
     )
-    facts, lines = validation(meta, files, root, head)
+    facts, lines = validation(files, root)
     pathlib.Path(out_path).write_text(
         json.dumps(facts, indent=2) + "\n", encoding="utf-8"
     )

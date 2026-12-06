@@ -49,29 +49,35 @@ applies_check() {  # reads WORK PROJECT_ROOT BASE_SHA HEAD_SHA MERGE_SHA
   fi
   # git also exits 1 when it cannot read a commit, so both are shown to be commits first;
   # one that is not is no answer (2).
-  if git -C "$PROJECT_ROOT" cat-file -e "${BASE_SHA}^{commit}" 2>"$WORK/merge_tree.out" \
-     && git -C "$PROJECT_ROOT" cat-file -e "${HEAD_SHA}^{commit}" 2>"$WORK/merge_tree.out"; then
+  : > "$WORK/merge_tree.out"
+  if git -C "$PROJECT_ROOT" cat-file -e "${BASE_SHA}^{commit}" 2>"$WORK/merge_tree.err" \
+     && git -C "$PROJECT_ROOT" cat-file -e "${HEAD_SHA}^{commit}" 2>"$WORK/merge_tree.err"; then
     git -C "$PROJECT_ROOT" merge-tree --write-tree --name-only --no-messages -z \
-      "$BASE_SHA" "$HEAD_SHA" > "$WORK/merge_tree.out" 2>&1 || rc=$?
+      "$BASE_SHA" "$HEAD_SHA" > "$WORK/merge_tree.out" 2>"$WORK/merge_tree.err" || rc=$?
   else
     rc=2
   fi
   python3 -c '
-import json, sys
-base, head, rc, merge, merged, out = sys.argv[1:7]
-tree = open(out, "rb").read().split(b"\0")[0].decode() if rc == "0" else None
+import json, subprocess, sys
+base, head, rc, merge, merged, out, root = sys.argv[1:8]
+tree = None
+if rc == "0":
+    first = open(out, "rb").read().split(b"\0")[0].decode()
+    kind = subprocess.run(["git", "-C", root, "cat-file", "-t", "--end-of-options", first],
+                          capture_output=True, text=True, check=False).stdout.strip()
+    tree = first if kind == "tree" else None
 facts = {"base": base, "head": head, "applies": {"0": True, "1": False}.get(rc),
          "git_rc": int(rc), "merge_commit": merge or None, "merged_into_base": merged == "1",
          "merged_tree": tree}
 print(json.dumps(facts))' "$BASE_SHA" "$HEAD_SHA" "$rc" "${MERGE_SHA:-}" "$merged" \
-    "$WORK/merge_tree.out" > "$WORK/applies.json"
+    "$WORK/merge_tree.out" "$PROJECT_ROOT" > "$WORK/applies.json"
   case "$rc" in
     0) echo "APPLIES: the PR's head $HEAD_SHA merges cleanly into merge target $BASE_SHA (git merge-tree)" ;;
     1) echo "STALE: the PR's head $HEAD_SHA conflicts with merge target $BASE_SHA (git merge-tree) -- the PR needs a rebase,"
        echo "  and any CI result on it describes a tree that has moved. git merge-tree --name-only (the merged tree, then each conflicted path):"
-       tr '\0' '\n' < "$WORK/merge_tree.out" ;;
+       tr '\0' '\n' < "$WORK/merge_tree.out"; cat "$WORK/merge_tree.err" ;;
     *) echo "UNKNOWN: git could not merge $HEAD_SHA into $BASE_SHA (exit $rc); whether the PR needs a rebase is not known:"
-       tr '\0' '\n' < "$WORK/merge_tree.out" ;;
+       tr '\0' '\n' < "$WORK/merge_tree.out"; cat "$WORK/merge_tree.err" ;;
   esac
   if [ "$merged" = 1 ]; then
     echo "  This PR is already merged, via $MERGE_SHA, and $BASE_SHA is downstream of that merge"
@@ -79,27 +85,24 @@ print(json.dumps(facts))' "$BASE_SHA" "$HEAD_SHA" "$rc" "${MERGE_SHA:-}" "$merge
     echo "  not use it to judge what this PR changed. The pre-PR state is the merge commit's"
     echo "  first parent: git -C $PROJECT_ROOT show ${MERGE_SHA}^:<path>"
   fi
-  rm -f "$WORK/merge_tree.out"
+  rm -f "$WORK/merge_tree.out" "$WORK/merge_tree.err"
 }
 
-# The PR's files as they are at its head, under $WORK/head, for the agents to read: git
-# writes them from the head tree (a private index read from HEAD_SHA, then checkout-index
-# of scope.json's paths present at head), so a tree is never rebuilt path by path, and
-# one where a directory became a file (or the reverse) is written as git holds it. A
-# symbolic link is written as a file holding its target (core.symlinks=false): no reader
-# on the host follows it. git failing on any path fails the fetch; no list from git
+# The PR's files as they are at its head, under $WORK/head, for the agents to read: each
+# the blob git holds (_scope.py head-images), written whole, so a tree is never rebuilt
+# path by path from a list that also holds what the head deleted, nothing the PR's
+# .gitattributes or the runner's config says converts it, and a symbolic link is a file
+# holding its target. A path with no blob at head fails the fetch; no list from git
 # leaves $WORK/head empty, and says so.
-head_images() {  # reads WORK PROJECT_ROOT SKILLS_ROOT HEAD_SHA
+head_images() {  # reads WORK SKILLS_ROOT
   mkdir -p "$WORK/head"
-  if ! python3 "$SKILLS_ROOT/review-pr/_scope.py" head-paths "$WORK" > "$WORK/head.paths"; then
-    echo "note: git could not name the PR's files; no head images for the agents" >&2
-    rm -f "$WORK/head.paths"
-    return 0
-  fi
-  GIT_INDEX_FILE="$WORK/head.index" git -C "$PROJECT_ROOT" read-tree "$HEAD_SHA"
-  GIT_INDEX_FILE="$WORK/head.index" git -C "$PROJECT_ROOT" -c core.symlinks=false \
-    checkout-index -z --stdin --prefix="$WORK/head/" < "$WORK/head.paths"
-  rm -f "$WORK/head.index" "$WORK/head.paths"
+  local rc=0
+  python3 "$SKILLS_ROOT/review-pr/_scope.py" head-images "$WORK" "$WORK/head" || rc=$?
+  case "$rc" in
+    0) ;;
+    1) echo "note: git could not name the PR's files; no head images for the agents" >&2 ;;
+    *) echo "head images could not be written (exit $rc)" >&2; return 1 ;;
+  esac
 }
 
 # triage.py's artifacts, from git's facts alone -- scope.json, applies.json and the blobs

@@ -523,7 +523,10 @@ def main(argv):
             else:
                 print(f"  #{pr}: {action} — {reason}")
             if a.payload and v is not None:
-                print(json.dumps(plan(pr, v), indent=2, ensure_ascii=False))
+                try:
+                    print(json.dumps(plan(pr, v), indent=2, ensure_ascii=False))
+                except TooLong as exc:
+                    print(f"  #{pr}: no payload: {exc}")
     for pr in high:
         print(
             f"::warning title={BOT} HIGH RISK::PR #{pr} — review flags HIGH "

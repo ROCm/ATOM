@@ -244,7 +244,7 @@ def hardcoded_launch_knob(files):
     for path, f in files.items():
         if not path.endswith(".py"):
             continue
-        if "/configs/" in path or path.startswith(("op_tests/", "tests/")):
+        if "/configs/" in path or _atom_triage.is_test(path):
             continue
         for line in f["add"]:
             if line.strip().startswith("#"):
@@ -889,13 +889,14 @@ def new_imports(head_tree, base_tree):
 
 def module_of(path, node):
     """The absolute module an ImportFrom in the file at `path` names (a relative one
-    from the file's own package, its directory), or None when its dots climb out of
-    the tree."""
+    from the file's own package, its directory), or None when its dots climb past the
+    top-level package (Python's "attempted relative import beyond top-level package":
+    more dots than the package has parts)."""
     if not node.level:
         return node.module
     parts = list(pathlib.PurePosixPath(path).parent.parts)
     up = node.level - 1
-    if up > len(parts):
+    if up >= len(parts):
         return None
     base = parts[: len(parts) - up]
     return ".".join(base + ([node.module] if node.module else [])) or None
