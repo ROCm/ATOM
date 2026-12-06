@@ -285,12 +285,16 @@ def test_unquantized_layer_keys_from_the_shared_shard_headers(tmp_path, indexed)
             "model.layers.0.attn.wq.weight": torch.zeros(2, dtype=torch.bfloat16),
             "model.layers.1.attn.wq.weight": torch.zeros(2).to(torch.float8_e4m3fn),
             "model.layers.1.attn.wq.scale": torch.ones(1).to(torch.float8_e8m0fnu),
+            "mtp.0.layers.2.ffn.w1.weight": torch.zeros(2, dtype=torch.float16),
         },
     )
     if not indexed:
         (tmp_path / "model.safetensors.index.json").unlink()
     weight_utils.unquantized_layer_keys.cache_clear()
-    assert weight_utils.unquantized_layer_keys(str(tmp_path)) == {"layers.0.attn.wq"}
+    assert weight_utils.unquantized_layer_keys(str(tmp_path)) == {
+        "layers.0.attn.wq",
+        "layers.2.ffn.w1",
+    }
 
 
 def test_shard_header_map_refuses_duplicates_and_empty_directories(tmp_path):
