@@ -26,6 +26,14 @@ def mods():
         )
 
 
+@pytest.fixture(autouse=True)
+def _bf16_stub_linears(mods, monkeypatch):
+    # the stub linears below are strings: no folded norm writes MXFP8 for them
+    monkeypatch.setattr(
+        mods.m3, "fused_allreduce_gemma_rms_norm_mxfp8_supported", lambda linear: False
+    )
+
+
 @pytest.fixture
 def m3(mods):
     return mods.m3
