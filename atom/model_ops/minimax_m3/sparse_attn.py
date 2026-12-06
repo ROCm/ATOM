@@ -208,7 +208,7 @@ def make_sparse_decode_metadata(
     max_query_len: int = 1,
     n_valid_column_per_row_out: torch.Tensor | None = None,
     index_scorer: IndexScoreBuffers | None = None,
-    qkv_chain: bool = True,
+    attention_skipped: bool = False,
 ) -> MiniMaxM3SparseMetadata:
     """``index_scorer`` is the builder's FP4 (MXFP4 or NVFP4) index scorer record (None
     for any other index cache): the step's work map is built into its capacity buffer here, once, at
@@ -217,9 +217,9 @@ def make_sparse_decode_metadata(
     (``num_idx_heads``, this rank's, times the world). ``seq_lens`` and
     ``block_table`` must be the requests whose rows the scorer, selector and attention
     run (pad requests: length 0): the map and ``n_valid_column_per_row`` both follow
-    that batch. ``qkv_chain`` is the step's QKV chain decision
-    (`MiniMaxM3SparseMetadata.qkv_chain`); a warmup pass, whose attention is skipped,
-    passes False.
+    that batch. ``attention_skipped``: the step's attention does not run (a warmup
+    pass), so nothing would consume the QKV chain's codes and its
+    `MiniMaxM3SparseMetadata.qkv_chain` decision is False.
     """
     decode = MiniMaxM3SparseDecodeMetadata(
         seq_lens=seq_lens, block_table=block_table, max_query_len=max_query_len
@@ -257,7 +257,7 @@ def make_sparse_decode_metadata(
             out=n_valid_column_per_row_out,
         ),
         index_scorer=step_scorer,
-        qkv_chain=qkv_chain,
+        qkv_chain=not attention_skipped,
     )
 
 

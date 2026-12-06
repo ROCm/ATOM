@@ -122,7 +122,9 @@ def test_the_step_flag_defaults_off_and_decode_metadata_carries_it(monkeypatch, 
         "num_idx_heads": 1,
     }
     assert sa.make_sparse_decode_metadata(**kw).qkv_chain is True
-    assert sa.make_sparse_decode_metadata(**kw, qkv_chain=False).qkv_chain is False
+    assert (
+        sa.make_sparse_decode_metadata(**kw, attention_skipped=True).qkv_chain is False
+    )
 
 
 class _Linear:
