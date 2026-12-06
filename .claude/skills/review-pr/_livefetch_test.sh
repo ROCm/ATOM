@@ -8,6 +8,7 @@
 #   - pr.diff is git's diff from the merge base to the head (merge_base_diff), so a PR
 #     over GitHub's 20000-line diff cap is fetched whole and the run goes on; gh is
 #     never asked for a diff;
+#   - the head is the metadata's, fetched by its sha when the PR's ref has moved off it;
 #   - a gh metadata call that fails ends the fetch with gh's own words, and run_one.sh's
 #     fetch_work classifies it as the runner's (env), that output in the log.
 # Exit 0 when every case holds.
@@ -19,7 +20,11 @@ echo base > "$O/a.txt"; g "$O" add -A; g "$O" commit -q -m base; BASE=$(g "$O" r
 g "$O" checkout -q -b pr
 LINES=20500
 seq 1 "$LINES" > "$O/big.txt"; g "$O" add -A; g "$O" commit -q -m big; HEAD=$(g "$O" rev-parse HEAD)
-g "$O" update-ref refs/pull/1/head "$HEAD"; g "$O" checkout -q main
+# The PR was force-pushed after its metadata was read: its ref names a commit that does
+# not hold the metadata's head, which is fetched by its sha (as GitHub serves one).
+g "$O" checkout -q -b pushed "$BASE"; echo later > "$O/c.txt"; g "$O" add -A; g "$O" commit -q -m later
+g "$O" update-ref refs/pull/1/head "$(g "$O" rev-parse HEAD)"; g "$O" checkout -q main
+g "$O" branch -q -D pr pushed; g "$O" config uploadpack.allowAnySHA1InWant true
 P="$T/repo"; git clone -q "$O" "$P"; mkdir -p "$P/.claude/skills"
 ln -s "$S" "$P/.claude/skills/review-pr"
 mkdir -p "$T/bin" "$T/tmp"

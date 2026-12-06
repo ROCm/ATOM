@@ -660,19 +660,25 @@ def test_the_token_file_is_read_by_git_as_a_credential_store(tmp_path, monkeypat
     assert _publish._token() == ("ghp_env", "")
 
 
-@pytest.mark.parametrize("held", [None, "https://bot:ghp_x@gitlab.example.com\n"])
+@pytest.mark.parametrize(
+    "held, reason",
+    [
+        (None, "no git credential store at"),
+        ("https://bot:ghp_x@gitlab.example.com\n", "git found no https://github.com"),
+    ],
+)
 def test_a_store_git_gives_no_token_from_is_a_clear_refusal(
-    tmp_path, monkeypatch, capsys, report, gh, held
+    tmp_path, monkeypatch, capsys, report, gh, held, reason
 ):
     """A missing store, or one with no github.com entry: no token, the reason naming
-    the store, and nothing posted."""
+    the store and which of the two it is, and nothing posted."""
     f = tmp_path / "creds"
     if held is not None:
         f.write_text(held, encoding="utf-8")
     monkeypatch.delenv("ATOM_BOT_TOKEN", raising=False)
     monkeypatch.setenv("ATOM_BOT_TOKEN_FILE", str(f))
     tok, why = _publish._token()
-    assert tok == "" and str(f) in why
+    assert tok == "" and str(f) in why and reason in why
     with pytest.raises(_identity.CredentialError, match=str(f)):
         _identity.credential(f)
     monkeypatch.setattr(_publish, "TOK", tok)
