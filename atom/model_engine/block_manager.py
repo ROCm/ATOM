@@ -1866,6 +1866,15 @@ class BlockManager:
             return False
         if lowered and self._gated_hit(seq, lowered, chain) != lowered:
             return False
+        if lowered and self.swa is not None:
+            # `can_allocate` gated the unlowered hit; the lowered boundary needs
+            # its own trailing window of SWA pages, or the load that resumes
+            # there would read a window that is gone.
+            ids = [-1] * lowered
+            for i in range(max(0, lowered - self.swa.back_blocks), lowered):
+                ids[i] = self.kv.lookup(chain[i])
+            if self.swa.gate(ids, lowered) != lowered:
+                return False
         return self._lower_probe_hit(probe, lowered)
 
     def lower_hit_to_receive(self, probe: AdmissionProbe, keep_blocks: int) -> bool:

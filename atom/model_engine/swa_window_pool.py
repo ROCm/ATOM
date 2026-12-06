@@ -29,6 +29,8 @@ This module owns only the bookkeeping, it imports no torch.  Contract with `Bloc
     finish(seq_id, ids, n_pub)   request finished / preempted: keep the tail window of its published blocks as a reclaimable group
     invalidate(block_id)         the block id is about to hold new content: its page (if any) is stale
     reset_retained()             clear_cache(): forget every unpinned page
+    hold_window(token, ids, k)   pin the window behind block k for a KV connector's save, whoever owns the blocks, until release_hold
+    reserve_for_load(seq_id, ids, k)   pages for the window behind block k that a KV connector's load is about to fill
 
 A page is in exactly one of: free; pinned (ref > 0: inside the window of a live request); retained (ref == 0, in a tail group:
 reclaimable, LRU by group); cold (ref == 0, no group: the window a request left behind as it slid on, still the valid KV of its block, so
@@ -57,6 +59,8 @@ class SwaWindowManager:
         *,
         keep_extra_blocks: int = 2,
         lookahead_tokens: int = 16,
+        tail_slack: int = 0,
+        hold_slots: int = 0,
     ):
         if num_pages < 8:
             raise ValueError(f"SWA pool of {num_pages} pages cannot hold a window")
@@ -69,6 +73,10 @@ class SwaWindowManager:
         self.back_blocks = -(-(window - 1) // block_size)
         self.keep_extra = keep_extra_blocks
         self.lookahead = lookahead_tokens
+        # A KV connector saves the window behind the prompt's end rounded down to its chunk, up to `tail_slack` blocks below the last full
+        # block; the pool keeps that much more behind a prompt's end, and lets `hold_slots` saved windows be pinned at once. Both 0 without one.
+        self.tail_slack = tail_slack
+        self.hold_slots = hold_slots
         self._free: deque[int] = deque(range(1, num_pages))
         self._page_of: dict[int, int] = {}
         self._block_of = [-1] * num_pages
@@ -84,6 +92,8 @@ class SwaWindowManager:
             {}
         )  # seq id -> retained groups whose pages the request pinned through a hit (superseded when it finishes)
         self._next_group = 1
+        # window pinned for a connector's save in flight: token -> (monotonic time, pages)
+        self._holds: OrderedDict[object, tuple[float, list[int]]] = OrderedDict()
         # seq id -> (blocks below this index are behind every window the request can still read, the request's prompt blocks): what the
         # batches before the current one left (`_dead_below`), and what the current batch's rows say (`_dead_next`, committed by `begin_batch`)
         self._dead_below: dict[int, tuple[int, int]] = {}
@@ -106,6 +116,11 @@ class SwaWindowManager:
         self.cold_evicted = 0
         self.peak_pinned = 0
         self._pinned = 0
+        self.holds_taken = 0
+        self.holds_expired = 0
+        self.hold_misses = 0
+        self.hold_cap_misses = 0
+        self.load_pages_reserved = 0
 
     # ------------------------------------------------------------------ counts
     @property
@@ -143,18 +158,30 @@ class SwaWindowManager:
             "groups_superseded": self.groups_superseded,
             "pages_evicted": self.pages_evicted,
             "cold_evicted": self.cold_evicted,
+            "holds": len(self._holds),
+            "holds_taken": self.holds_taken,
+            "holds_expired": self.holds_expired,
+            "hold_misses": self.hold_misses,
+            "hold_cap_misses": self.hold_cap_misses,
+            "load_pages": self.load_pages_reserved,
         }
 
     def summary(self) -> str:
         """One line for the periodic engine log: where the pool's pages are, and what the hit gate did to the prefix cache's hits."""
         s = self.stats()
+        offload = (
+            f"; {s['holds']} windows held for saves ({s['holds_taken']} taken, "
+            f"{s['hold_misses']} missed), {s['load_pages']} pages reserved for loads"
+            if self.hold_slots
+            else ""
+        )
         return (
             f"SWA window pool: {s['pinned']}/{s['pages']} pages pinned, "
             f"{s['retained']} in {s['retained_groups']} tails, {s['cold']} cold, {s['free']} free; "
             f"prefix hits kept {s['hit_blocks_out']} of {s['hit_blocks_in']} blocks "
             f"({s['gate_cut']} cut, {s['gate_zero']} lost whole); "
             f"evicted {s['cold_evicted']} cold pages, {s['groups_evicted']} tails "
-            f"({s['groups_superseded']} superseded)"
+            f"({s['groups_superseded']} superseded)" + offload
         )
 
     # ------------------------------------------------------------------ pages
@@ -174,6 +201,12 @@ class SwaWindowManager:
             self._group[page] = 0
         self._free.append(page)
 
+    def _prompt_floor(self, prompt_blocks: int) -> int:
+        """Lowest block of the window behind a prompt's end that a decoding request keeps; blocks below it may be let go."""
+        if not prompt_blocks:
+            return 0
+        return prompt_blocks - self.back_blocks - max(self.keep_extra, self.tail_slack)
+
     def _release_dead(self) -> None:
         """Unpin what live requests still hold behind every window they can read again.
 
@@ -186,11 +219,7 @@ class SwaWindowManager:
             held = self._held.get(seq_id)
             if not held or below <= 0:
                 continue
-            plo = (
-                prompt_blocks - self.back_blocks - self.keep_extra
-                if prompt_blocks
-                else 0
-            )
+            plo = self._prompt_floor(prompt_blocks)
             for i in [i for i in held if i < below and not (plo <= i < prompt_blocks)]:
                 self._unpin(held.pop(i))
 
@@ -324,6 +353,16 @@ class SwaWindowManager:
                 held[i] = p
             if self._group[p]:
                 adopted.add(self._group[p])
+        # Best effort: the `tail_slack` blocks below the window. A connector saves the window of the chunk boundary just below this request's
+        # prompt end, which can reach that far below the claimed hit's; a request that does not hold them leaves them to `finish`, which frees
+        # the older group, and a conversation's turns lose their slack one after another.
+        for i in range(max(0, lo - self.tail_slack), lo):
+            p = self._page_of.get(ids[i])
+            if p is not None and self._bound(p) and i not in held:
+                self._pin(p)
+                held[i] = p
+                if self._group[p]:
+                    adopted.add(self._group[p])
         return True
 
     # ------------------------------------------------------------------ per step
@@ -367,11 +406,7 @@ class SwaWindowManager:
         # them is ahead of this one on the stream)
         floor = lo - self.keep_extra
         if floor > 0:
-            plo = (
-                prompt_blocks - self.back_blocks - self.keep_extra
-                if prompt_blocks
-                else 0
-            )
+            plo = self._prompt_floor(prompt_blocks)
             for i in [i for i in held if i < floor and not (plo <= i < prompt_blocks)]:
                 self._unpin(held.pop(i))
         for i in range(lo, hi + 1):
@@ -401,7 +436,8 @@ class SwaWindowManager:
         nb = self.back_blocks
         keep_lo = n_pub - nb if n_pub > nb else 0
         pb = min(prompt_blocks, n_pub)
-        plo = pb - nb if pb > nb else 0
+        slack = self.tail_slack
+        plo = pb - nb - slack if pb > nb + slack else 0
         g = 0
         for i, p in sorted(held.items()):
             if (keep_lo <= i < n_pub or (pb and plo <= i < pb)) and self._block_of[
@@ -455,7 +491,8 @@ class SwaWindowManager:
         if p is None:
             return
         if self._ref[p] > 0:
-            # cannot happen: a block is only reallocated when nobody holds it.  Keep the page (it still belongs to a live window) but forget the binding.
+            # A block is only reallocated when no request holds it, but a connector's hold (`hold_window`) outlives its request: the page stays
+            # pinned for the save that is reading it and loses its binding, so it is freed when the hold is released.
             del self._page_of[block_id]
             self._block_of[p] = -1
             return
@@ -467,6 +504,86 @@ class SwaWindowManager:
                 self._free_page(p)
         for p in list(self._cold):
             self._free_page(p)
+
+    # ------------------------------------------------------------------ KV connector (host tier)
+    def hold_window(self, token, ids, k: int, now: float) -> list[int] | None:
+        """Pin the window of blocks [k - back_blocks, k) of `ids` until `release_hold(token)`: the pages a connector's save will read.
+
+        Returns the pages in window order, or None when one of the window's blocks has no page (the window cannot be saved) or `hold_slots`
+        windows are held already. The hold belongs to no request: it outlives the request's `finish`, so the save can run after the request
+        has left; `expire_holds` is the guard against a save that never reports.
+        """
+        if len(self._holds) >= self.hold_slots:
+            self.hold_misses += 1
+            self.hold_cap_misses += 1
+            return None
+        if token in self._holds:
+            return None
+        nb = self.back_blocks
+        lo = k - nb if k > nb else 0
+        pages = []
+        for i in range(lo, k):
+            p = self._page_of.get(ids[i])
+            if p is None or not self._bound(p):
+                self.hold_misses += 1
+                return None
+            pages.append(p)
+        for p in pages:
+            self._pin(p)
+        self._holds[token] = (now, pages)
+        self.holds_taken += 1
+        return pages
+
+    def held_window(self, token) -> list[int] | None:
+        """The pages `hold_window(token, ...)` pinned, in window order; None if there is no such hold (released, or expired)."""
+        rec = self._holds.get(token)
+        return None if rec is None else list(rec[1])
+
+    def release_hold(self, token) -> bool:
+        """Let go of the window `hold_window(token, ...)` pinned; False if there is none (released, or expired)."""
+        rec = self._holds.pop(token, None)
+        if rec is None:
+            return False
+        for p in rec[1]:
+            self._unpin(p)
+        return True
+
+    def expire_holds(self, now: float, ttl: float) -> int:
+        """Release the holds older than `ttl` seconds; returns how many."""
+        n = 0
+        while self._holds:
+            token, (taken, _pages) = next(iter(self._holds.items()))
+            if now - taken < ttl:
+                break
+            self.release_hold(token)
+            self.holds_expired += 1
+            n += 1
+        return n
+
+    def reserve_for_load(self, seq_id: int, ids, k: int) -> list[int]:
+        """Pages for the window of blocks [k - back_blocks, k) that a connector's load is about to fill: bound to the blocks, pinned for `seq_id`.
+
+        Returns the pages in window order. A block the request already holds a page for (the hit it claimed) is left alone and its entry is
+        `NULL_PAGE`: the page may be in another request's window too, so the loader writes that block's part into the scratch page instead.
+        Raises `SwaPoolExhausted` if the pool cannot give the rest; the pages taken until then stay the request's.
+        """
+        nb = self.back_blocks
+        lo = k - nb if k > nb else 0
+        held = self._held.setdefault(seq_id, {})
+        out = []
+        for i in range(lo, k):
+            if i in held:
+                out.append(self.NULL_PAGE)
+                continue
+            block = ids[i]
+            p = self._take_page()
+            self._page_of[block] = p
+            self._block_of[p] = block
+            self._pin(p)
+            held[i] = p
+            out.append(p)
+            self.load_pages_reserved += 1
+        return out
 
     def held_pages(self, seq_id: int) -> dict[int, int]:
         return self._held.get(seq_id, {})
@@ -550,18 +667,27 @@ def swa_pool_plan(
     block_size: int,
     *,
     keep_extra: int = 2,
+    tail_slack: int = 0,
+    hold_slots: int = 0,
 ):
     """(entries_per_req, extra_entries) of the SWA STATE class, in scheduler blocks.
 
     A running request pins its window (+ the step's rows + lookahead + the margin that keeps the final tail alive); the prefill batches pin
     at most two chunks' worth of extra blocks (slid-out pages are released at the request's next step); on top of that the pool keeps
-    RETAINED_TAILS tails of finished requests so prefix hits can resume.
+    RETAINED_TAILS tails of finished requests so prefix hits can resume. With a KV connector that saves windows (`tail_slack`,
+    `hold_slots` of `SwaWindowManager`) the window behind a prompt's end is `tail_slack` blocks longer, and `hold_slots` windows more
+    may be pinned for saves in flight.
     """
     back = -(-(window - 1) // block_size)
     # a decoding request pins its window and, until it finishes, the window behind its prompt's end (`prepare_step(prompt_blocks=)`)
-    per_req = 2 * back + keep_extra + 3
+    per_req = 2 * back + max(keep_extra, tail_slack) + 3
     chunk_blocks = -(-max_num_batched_tokens // block_size)
     # two chunks: a request's pages of its last step are only handed back by its next `prepare_step`, so the previous prefill batch overlaps;
     # a retained group is a window plus the blocks the request generated (the output-end window overlaps the prompt-end one)
-    extra = 2 * chunk_blocks + 4 * per_req + RETAINED_TAILS * (back + RETAINED_SLACK)
+    extra = (
+        2 * chunk_blocks
+        + 4 * per_req
+        + RETAINED_TAILS * (back + RETAINED_SLACK + tail_slack)
+        + hold_slots * back
+    )
     return per_req, extra
