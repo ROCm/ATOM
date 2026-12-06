@@ -10,7 +10,8 @@
 # far larger than it cannot be filled past it, with no swap); and a process the agent
 # double-forks does not outlive the sandbox to touch the host's copy of its directory; and
 # one that stops every process it can see (SIGSTOP) is still killed at its time limit,
-# which no process in the sandbox holds.
+# which no process in the sandbox holds; and with the controller itself stopped
+# (_sandbox_run.py, whose timer that stops), the scope's RuntimeMaxSec ends it all.
 #
 # Each agent reports what it did as JSON lines on stdout, which reach the file below even
 # when the agent is killed; the checks read them with json.loads and the sandbox's outcome
@@ -138,6 +139,39 @@ time.sleep(8)
 print(json.dumps({'agent': 'outlived its limit'}))" 2
 ls -A "$T/stopped.own" > "$T/stopped.at_return"
 
+# The controller stopped: something SIGSTOPs _sandbox_run.py itself, whose timer is then
+# no timer. The scope's RuntimeMaxSec (2s limit + 1s grace) still ends the whole sandbox,
+# by systemd, with nothing of it left: no process, no unit.
+mkdir -p "$T/controller.own"
+ATOM_SANDBOX_GRACE=1 sandbox_argv "$T/controller.own" "$T" 2
+t0=$(date +%s)
+"${SBX[@]}" python3 -I -u -c "
+import json, pathlib, time
+print(json.dumps({'started': True}))
+time.sleep(20)
+pathlib.Path('$T/controller.own/late').write_text('x')
+print(json.dumps({'agent': 'outlived its scope'}))" > "$T/controller.jsonl" 2> "$T/controller.err" &
+ctl=$!   # systemd-run, env and unshare exec: this is _sandbox_run.py
+python3 - "$SBX_STATUS" <<'PY'
+import json, sys, time
+deadline = time.monotonic() + 30
+while time.monotonic() < deadline:
+    try:
+        if json.load(open(sys.argv[1]))["phase"] == "running":
+            break
+    except (OSError, ValueError):
+        pass
+    time.sleep(0.1)
+PY
+kill -STOP "$ctl"
+# Bounded: were the scope never ended, this kills it at 30s, and `took` says so.
+{ python3 -c 'import time; time.sleep(30)'; kill -KILL "$ctl" 2>/dev/null; } &
+wait "$ctl"
+echo $(( $(date +%s) - t0 )) > "$T/controller.took"
+sandbox_outcome "$SBX_STATUS" > "$T/controller.rc"
+{ pgrep -u "$(id -u)" -af -- "$T/controller.own" || true; } > "$T/controller.left"
+{ sandbox_units "$SBX_UNIT" || echo "(the user manager did not list it)"; } >> "$T/controller.left"
+
 python3 - "$T" "$MiB" <<'PY'
 import errno, json, pathlib, sys
 
@@ -202,6 +236,13 @@ took = int((T / "stopped.took").read_text())
 check("stopped limit: an agent that stops every process it sees is killed at its limit",
       rc == "timeout" and rows == [{"stopped": True}] and took <= 6
       and (T / "stopped.at_return").read_text() == "", "stopped")
+
+rc, rows = facts("controller")
+took = int((T / "controller.took").read_text())
+check("stopped controller: the scope's RuntimeMaxSec ends the sandbox, nothing of it left",
+      rc == "killed" and rows == [{"started": True}] and took <= 10
+      and (T / "controller.left").read_text() == ""
+      and not (T / "controller.own" / "late").exists(), "controller")
 sys.exit(fails)
 PY
 rc=$?

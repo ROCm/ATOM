@@ -45,6 +45,16 @@
 #     every process left in the namespace before bwrap returns, so none outlives its
 #     phase; and none had the host's copy of its directory in reach (_panel_test.sh's
 #     linger cases, _bounds_test.sh's stopped-limit case);
+#   - a lifetime its scope owns, not the process tree: the scope is a unit of its own
+#     name, SBX_UNIT (review-pr-<run>-<label>.scope: <run> the pid of the shell whose
+#     run it is, SBX_RUN, <label> its directory's name), with RuntimeMaxSec its time
+#     limit plus ATOM_SANDBOX_GRACE (default 120s) and KillSignal SIGKILL, so systemd
+#     ends it even with _sandbox_run.py stopped; a run kills its scopes whole when it
+#     ends however it ends (sandbox_end_run, run_one.sh's traps), a run that was itself
+#     SIGKILLed has its scopes ended by the next run's start or preflight.sh
+#     (sandbox_sweep), and an attempt's scope is ended before the next attempt takes
+#     its name (sandbox_end). The parent chain -- _sandbox_run.py dies with the shell
+#     that launched it, bwrap with it -- is the first line only (_sandbox_run.py step 0);
 #   - the network: a live review's agents share the host's and its resolver (they read
 #     CI runs and PR state on GitHub, K1 K5); a replay's (SBX_MODEL) have a network
 #     namespace of their own (_sandbox_run.py), a loopback and nothing else, whose one
@@ -87,9 +97,12 @@ sandbox_env() {
 # alone, its one way out a relay to that model endpoint (_sandbox_net.py), and no proxy
 # variable (nothing but the relay to reach). Unset, the sandbox shares the host's
 # network. bwrap shares the namespace _sandbox_run.py runs it in either way (--share-net).
+# SBX is run by the shell that built it: _sandbox_run.py goes no further unless that
+# shell ($BASHPID here) is its parent (run_agent's subshell execs it, so it is).
 sandbox_argv() {  # <own dir> <agent root> <seconds> [<read-only tree>...]
   local own="$1" root="$2" secs="$3" p e
   local mem="${ATOM_SANDBOX_MEMORY:-8589934592}" tasks="${ATOM_SANDBOX_TASKS:-1024}"
+  local grace="${ATOM_SANDBOX_GRACE:-120}"
   local mhost=- mport=- envs=("${SBX_ENV[@]}")
   shift 3
   if [ -n "${SBX_MODEL:-}" ]; then
@@ -103,11 +116,13 @@ sandbox_argv() {  # <own dir> <agent root> <seconds> [<read-only tree>...]
   # _sandbox_run.py included, whose record then says the agent was killed; the default
   # for a scope, stop, would TERM it and look like any failure.
   SBX_STATUS="$own.status/outcome.json"; mkdir -p "$own.status"
-  SBX=(systemd-run --user --scope --quiet --collect
-       -p MemoryMax="$mem" -p MemorySwapMax=0 -p TasksMax="$tasks" -p OOMPolicy=kill --
+  SBX_UNIT="$(sandbox_prefix)$(systemd-escape -- "${own##*/}").scope"
+  SBX=(systemd-run --user --scope --quiet --collect --unit="$SBX_UNIT"
+       -p MemoryMax="$mem" -p MemorySwapMax=0 -p TasksMax="$tasks" -p OOMPolicy=kill
+       -p RuntimeMaxSec=$((secs + grace)) -p KillSignal=SIGKILL --
        env -i "${envs[@]}"
        unshare --user --map-root-user --mount --propagation private --
-       python3 -I "$_SBX_HERE/_sandbox_run.py" "$SBX_STATUS" "$secs" "$mem" "$tasks"
+       python3 -I "$_SBX_HERE/_sandbox_run.py" "$BASHPID" "$SBX_STATUS" "$secs" "$mem" "$tasks"
        "${ATOM_SANDBOX_FS:-2147483648}" "$own" "$mhost" "$mport" --
        bwrap --unshare-all --share-net --die-with-parent --new-session --cap-drop ALL)
   for p in /usr /bin /sbin /lib /lib32 /lib64 /etc; do SBX+=(--ro-bind-try "$p" "$p"); done
@@ -133,6 +148,48 @@ sandbox_argv() {  # <own dir> <agent root> <seconds> [<read-only tree>...]
   SBX+=(--remount-ro / --chdir "$root" --)
 }
 
+# The start of the name of every scope of this run: review-pr-<run>-, <run> SBX_RUN, by
+# default the pid of the shell whose run it is ($$, the same in its subshells).
+sandbox_prefix() {
+  printf 'review-pr-%s-' "${SBX_RUN:-$$}"
+}
+
+# End the scopes <unit pattern> names, whole: every process in them SIGKILLed by its
+# cgroup, then the units stopped. A unit already gone is the usual case, not an error.
+sandbox_end() {  # <unit pattern>
+  systemctl --user kill --signal=SIGKILL -- "$1" 2>/dev/null || true
+  systemctl --user stop -- "$1" 2>/dev/null || true
+}
+
+# End every scope of this run (run_one.sh's EXIT and signal traps).
+sandbox_end_run() {
+  sandbox_end "$(sandbox_prefix)*"
+}
+
+# The loaded units <pattern> names, one a line, as the user manager lists them (D-Bus
+# ListUnitsByPatterns, its JSON read with json.loads).
+sandbox_units() {  # <pattern>
+  busctl --user --json=short call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+      org.freedesktop.systemd1.Manager ListUnitsByPatterns asas 0 1 "$1" \
+    | python3 -I -c 'import json, sys; print("".join(u[0] + "\n" for u in json.load(sys.stdin)["data"][0]), end="")'
+}
+
+# End the scopes of every run that is gone: a run_one SIGKILLed (the job's hard cap)
+# runs no trap, and its agents' scopes would live on to their RuntimeMaxSec. A run is
+# gone when no process has its pid (sandbox_prefix); a live run's scopes are its own.
+sandbox_sweep() {
+  local units u run
+  units=$(sandbox_units 'review-pr-*.scope') || {
+    echo "sandbox: the user manager did not list its review-pr scopes; none swept (each still ends at its RuntimeMaxSec)" >&2
+    return 0
+  }
+  while IFS= read -r u; do
+    [ -n "$u" ] || continue
+    run="${u#review-pr-}"; run="${run%%-*}"
+    [ -d "/proc/$run" ] || sandbox_end "$u"
+  done <<< "$units"
+}
+
 # The class of what the sandbox whose record is <status file> says happened:
 # agent:<code>, timeout, setup or killed (_sandbox_run.py classify).
 sandbox_outcome() {  # <status file>
@@ -140,9 +197,11 @@ sandbox_outcome() {  # <status file>
 }
 
 # Run a command in SBX; true when the agent ran in it and exited 0, by its outcome record.
+# Its scope is ended after, so the next use of SBX can take the unit's name.
 sandbox_ok() {  # <command...>
   rm -f "$SBX_STATUS"
   "${SBX[@]}" "$@" || true
+  sandbox_end "$SBX_UNIT"
   [ "$(sandbox_outcome "$SBX_STATUS")" = agent:0 ]
 }
 

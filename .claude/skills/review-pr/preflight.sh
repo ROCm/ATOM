@@ -86,6 +86,9 @@ chk "a systemd user manager answers (253 or later)" \
 chk "linger is on for $(id -un) (/var/lib/systemd/linger/$(id -un))" \
     "[ -e '/var/lib/systemd/linger/$(id -un)' ]" \
     "sudo loginctl enable-linger $(id -un): the runner runs outside any login session, and only linger keeps its user manager up"
+# A run SIGKILLed (the job's hard cap) ran no trap: its agents' scopes end here, as at
+# the start of the next run (sandbox_sweep).
+sandbox_sweep
 _sbx_dir=$(mktemp -d)
 if sandbox_env; then
   sandbox_argv "$_sbx_dir" "$(git -C "$S" rev-parse --show-toplevel)" 60

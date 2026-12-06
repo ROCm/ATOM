@@ -15,6 +15,38 @@
 
 . "$(dirname "${BASH_SOURCE[0]}")/_sandbox.sh"
 
+# GUARANTEE a responsible person is always identified: any non-zero exit OR a signal kill (the
+# agent/job timeout kills with SIGTERM, which skips a plain EXIT trap) that did NOT classify
+# itself still leaves a status (STATUS) so _notify.py routes it -- to the bot owner (flow) for
+# triage -- instead of dying silently. run_traps sets both traps, for run_one.sh and for
+# _panel_test.sh's runs that are killed mid-panel.
+# "see the job log" is the one thing this must not say silently: the log is where the reader
+# already is. An unclassified exit used to write STATUS and print nothing, so a run that died
+# inside the fetch pipeline ended the log mid-sentence after "fetch..." with no line saying so.
+# Either way the run's agents end with it: their scopes are killed whole, by cgroup
+# (sandbox_end_run), not by walking a process tree a kill can leave a piece of; and the
+# background jobs that ran them are killed after. A run SIGKILLed runs neither trap: the
+# next run's start ends its scopes (sandbox_sweep), and each ends at its RuntimeMaxSec.
+_on_exit() { local ec=$?; sandbox_end_run; if [ "$ec" -ne 0 ] && [ ! -f "$STATUS" ]; then printf "flow\trun_one exited unexpectedly (code %s) with no classified failure -- see the job log\n" "$ec" > "$STATUS"; echo "run_one exited unexpectedly (code $ec) with no classified failure -- the last line above is where it stopped" >&2; fi; _drop_worktrees; return 0; }
+_on_signal() { sandbox_end_run; kill $(jobs -p) 2>/dev/null || true; [ -f "$STATUS" ] || { printf "flow\trun_one was killed by a signal (likely the job or agent timeout) -- see the job log\n" > "$STATUS"; echo "run_one was killed by a signal (likely the job or agent timeout)" >&2; }; _drop_worktrees; exit 143; }
+# Keeping WORK on failure is deliberate (see the success-path cleanup at the end of
+# run_one.sh) -- a human paged about a failure needs steps.json and card.md to see what
+# the run actually produced. But the two git worktrees under it are ~99.5% of its size
+# AND leave registrations in $PROJ that nothing prunes on a failure path: on a long-lived
+# self-hosted runner shared with aiter's bot, that grows without bound. Drop the
+# checkouts (reproducible), keep the ~200K of text artifacts (not reproducible).
+_drop_worktrees() {
+  [ -n "${W:-}" ] || return 0
+  for wt in "$W/merge-target" "$W/head"; do
+    [ -d "$wt" ] && git -C "$PROJ" worktree remove --force "$wt" 2>/dev/null || true
+  done
+  git -C "$PROJ" worktree prune 2>/dev/null || true
+}
+run_traps() {
+  trap _on_exit EXIT
+  trap _on_signal TERM INT
+}
+
 # Fail fast if check_prompts.py refuses. Drift is two of its checks; the rest guard the
 # wiring around the review -- the run budget, OWNERS, the runner label, the workflow's
 # grants. Its whole output goes to the log, where it names the check that refused (it
@@ -220,7 +252,11 @@ run_agent() {  # <label> <prompt-file> <out-file> <cause file> <state dir> <stat
       say "$label: not enough run budget left to start an attempt"; return 1
     fi
     n=$((n + 1)); rm -f "$out" "$status"
-    (cd "$AGENT_ROOT" && "$@" "$(cat "$pf")" >"$st/$n.log" 2>&1) || true
+    # exec: the sandbox's runner is this shell's own child, and dies with it
+    # (_sandbox_run.py step 0); no subshell is left between them to outlive a kill.
+    (cd "$AGENT_ROOT" && exec "$@" "$(cat "$pf")" >"$st/$n.log" 2>&1) || true
+    # Whatever of the attempt's scope is left is ended before the next takes its name.
+    if [ -n "${SBX_UNIT:-}" ]; then sandbox_end "$SBX_UNIT"; fi
     class=$(sandbox_outcome "$status")
     if [ "$class" = agent:0 ] && [ -s "$out" ]; then return 0; fi
     case "$class" in
@@ -346,8 +382,9 @@ run_panel() {
   fi
   mkdir -p "$SBX_DIR/probe"
   sandbox_for "$SBX_DIR/probe"
-  _sbx_err=$(sandbox_ok true 2>&1) \
-    || fail env 9 "the agent sandbox (bubblewrap) could not be set up on this runner: ${_sbx_err:-bwrap failed}; the panel did not run and nothing is posted -- RUNNER-SETUP.md 'Agent sandbox'"
+  # In this shell, which built SBX (sandbox_argv), not a command substitution's.
+  sandbox_ok true 2> "$SBX_DIR/probe.err" \
+    || { _sbx_err=$(cat "$SBX_DIR/probe.err"); fail env 9 "the agent sandbox (bubblewrap) could not be set up on this runner: ${_sbx_err:-bwrap failed}; the panel did not run and nothing is posted -- RUNNER-SETUP.md 'Agent sandbox'"; }
   # Each agent this run can launch must start inside it too, as preflight.sh checks: one
   # that cannot is the runner's setup (where it is installed, its limits), not the backend.
   _agents=("$AGENT" "$REFUTER_BIN")
@@ -362,10 +399,11 @@ run_panel() {
   for k in $(seq 1 "$NF"); do
     d="$W/finder-$k"; seed "$d"; dirs+=("$d")
     LENS="$(lens "$k")" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" worker "$d" > "$SBX_DIR/finder-$k.prompt"
-    sandbox_for "$d"
-    run_agent "finder-$k" "$SBX_DIR/finder-$k.prompt" "$d/card.json" \
-      "$SBX_DIR/finder-$k.cause" "$SBX_DIR/finder-$k" "$SBX_STATUS" \
-      "${SBX[@]}" "${WORKER_CMD[@]}" &
+    # The sandbox is built in the background job that runs it (sandbox_argv).
+    { sandbox_for "$d"
+      run_agent "finder-$k" "$SBX_DIR/finder-$k.prompt" "$d/card.json" \
+        "$SBX_DIR/finder-$k.cause" "$SBX_DIR/finder-$k" "$SBX_STATUS" \
+        "${SBX[@]}" "${WORKER_CMD[@]}"; } &
     pids+=("$!")
   done
   # A finder that did not finish keeps its place (an empty argument), so a finding's id
@@ -403,10 +441,10 @@ run_panel() {
       s=$(python3 "$SKILL/_panel.py" seat "$W" "$name") || fail flow 8 "could not make verifier seat $k"
       seats+=("$s"); SEAT_NAMES+=("$name")
       VOTER="$name" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" refuter "$s" > "$SBX_DIR/$name.prompt"
-      sandbox_for "$s"
-      run_agent "verifier $k" "$SBX_DIR/$name.prompt" "$s/ballot.jsonl" \
-        "$SBX_DIR/$name.cause" "$SBX_DIR/$name" "$SBX_STATUS" \
-        "${SBX[@]}" "$a" -p --dangerously-skip-permissions &
+      { sandbox_for "$s"
+        run_agent "verifier $k" "$SBX_DIR/$name.prompt" "$s/ballot.jsonl" \
+          "$SBX_DIR/$name.cause" "$SBX_DIR/$name" "$SBX_STATUS" \
+          "${SBX[@]}" "$a" -p --dangerously-skip-permissions; } &
       pids+=("$!")
     done
     fault=""; timed=""

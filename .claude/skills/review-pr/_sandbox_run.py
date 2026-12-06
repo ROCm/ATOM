@@ -3,20 +3,30 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """The part of an agent's sandbox between its cgroup and bwrap (_sandbox.sh).
 
-    python3 -I _sandbox_run.py <status file> <seconds> <memory> <tasks> <fs bytes> \
-        <own dir> <model host> <model port> -- <bwrap argv...>
+    python3 -I _sandbox_run.py <parent pid> <status file> <seconds> <memory> <tasks> \
+        <fs bytes> <own dir> <model host> <model port> -- <bwrap argv...>
     python3 -I _sandbox_run.py outcome <status file>
 
 (`-` `-` for no model endpoint). It runs in the agent's own systemd scope (memory.max <memory> bytes, pids.max <tasks>)
 and in a user and mount namespace of its own (unshare -Urm), and:
 
+0. first of all, dies with its parent (PR_SET_PDEATHSIG, SIGKILL), and goes no further
+   when its parent is not <parent pid>, the shell that launched it: that one died before
+   the setting was made, so nothing would end this process with it. bwrap dies with this
+   process in turn (--die-with-parent), and the sandbox's pid 1 with bwrap. That chain is
+   the first line only: what owns the sandbox's lifetime is its scope, a unit of its own
+   name (_sandbox.sh SBX_UNIT), which the run kills whole when it ends, however it ends,
+   and which systemd itself stops past its RuntimeMaxSec, with this process stopped or
+   gone;
 1. refuses to go on unless the kernel says this process is in a cgroup v2 cgroup of its
    own whose memory.max and pids.max are at most what was asked, memory.swap.max 0
    (no swap past memory.max) and memory.oom.group 1 (an OOM kill takes all of it, this
    process included): on cgroup v1, or where the user's systemd was not delegated those
    controllers, systemd-run starts the scope and enforces nothing, so a sandbox there
    would be unbounded;
-2. dies with its parent (PR_SET_PDEATHSIG), as bwrap does with it (--die-with-parent);
+2. on SIGINT or SIGTERM (a Ctrl-C reaches the whole process group; the run, or systemd,
+   stopping it), kills the sandbox and records the outcome `stopped`: the run was
+   stopped, which is not a sandbox that failed;
 3. mounts one tmpfs of <fs bytes> at <own dir>.fs, private to its mount namespace, with
    the sandbox's /tmp, its $HOME and its own directory in it: everything an agent can
    write is in that one bounded filesystem, its pages charged to the scope's memory;
@@ -43,7 +53,7 @@ step: {"phase": "setup"}; {"phase": "running", "child_pid": N} once bwrap report
 agent started; {"phase": "done", "outcome": OUTCOME, "exit_code": N or null, "reason":
 "..."}, OUTCOME one of exited (the agent's own exit code), timed_out, setup_failed (the
 agent never started), sandbox_failed (this process failed while the agent ran; the agent
-is killed first) and copy_back_failed. `outcome` reads it and prints the class the
+is killed first), stopped (by a signal, step 2) and copy_back_failed. `outcome` reads it and prints the class the
 run acts on (classify). Its exit code is the agent's when it exited, else 1; run_agent
 and sandbox_ok (_run_lib.sh, _sandbox.sh) decide from the record, and selftest.sh drives
 run_agent with records whose exit codes say otherwise. It runs under the runner's `python3`
@@ -77,8 +87,8 @@ FAILED = 1
 # The oldest Python this runs on (str.removeprefix).
 PYTHON = (3, 9)
 USAGE = (
-    "usage: _sandbox_run.py <status file> <seconds> <memory> <tasks> <fs bytes> "
-    "<own dir> <model host|-> <model port|-> -- <bwrap argv...>\n"
+    "usage: _sandbox_run.py <parent pid> <status file> <seconds> <memory> <tasks> "
+    "<fs bytes> <own dir> <model host|-> <model port|-> -- <bwrap argv...>\n"
     "       _sandbox_run.py outcome <status file>"
 )
 # What each bound is called where it is set.
@@ -106,6 +116,14 @@ class SandboxError(Exception):
     """The sandbox cannot be bounded or set up; the message says why."""
 
 
+class Stopped(Exception):
+    """A signal stopped this process (step 2); the message names it."""
+
+
+def stop(signum, _frame):
+    raise Stopped(signal.Signals(signum).name)
+
+
 def write_status(path, record):
     """`record` as the whole of the outcome record at `path`: a reader sees the old one
     or this one, never part of either."""
@@ -117,11 +135,11 @@ def write_status(path, record):
 
 def classify(path):
     """The class of what the outcome record at `path` says happened: `agent:<code>`
-    (the agent exited with that code), `timeout`, `killed` (the agent started and this
-    process was killed before it could say how it ended: the cgroup's OOM kill, or the
-    run killing it) or `setup` (anything else: no record, an unreadable one, the agent
-    never started, this process failed while it ran, or its directory not copied
-    back)."""
+    (the agent exited with that code), `timeout`, `killed` (the run stopped it: a
+    signal this process recorded, or a kill before it could say how the agent ended --
+    the cgroup's OOM kill, the run killing its scope) or `setup` (anything else: no
+    record, an unreadable one, the agent never started, this process failed while it
+    ran, or its directory not copied back)."""
     try:
         with open(path, encoding="utf-8") as fh:
             record = json.load(fh)
@@ -138,6 +156,8 @@ def classify(path):
         return f"agent:{code}"
     if record.get("outcome") == "timed_out":
         return "timeout"
+    if record.get("outcome") == "stopped":
+        return "killed"
     return "setup"
 
 
@@ -348,7 +368,7 @@ def launch(bwrap, secs, sandbox, started):
 
 
 def sandbox_up(bounds, own, host, port, bwrap, sandbox, status):
-    """Steps 1-6; the agent's outcome. What it set up is in `sandbox` for main to undo."""
+    """Steps 1 and 3-6; the agent's outcome. What it set up is in `sandbox` for main to undo."""
     secs, memory, tasks, size = (count(v, n) for v, n in zip(bounds, BOUNDS))
     why = unbounded(memory, tasks)
     if why:
@@ -357,7 +377,6 @@ def sandbox_up(bounds, own, host, port, bwrap, sandbox, status):
             "v2 and a systemd user manager with the memory and pids controllers "
             "delegated (RUNNER-SETUP.md 'Agent sandbox')"
         )
-    die_with_parent()
     sandbox["fs"] = mount_fs(own, size)
     if host != "-":
         sandbox["listeners"] = model_net(
@@ -382,6 +401,12 @@ def main(argv):
     if len(argv) == 2 and argv[0] == "outcome":
         print(classify(argv[1]))
         return 0
+    # Step 0, before anything else: from here on, its parent's death is its own.
+    try:
+        die_with_parent()
+    except SandboxError as exc:
+        print(f"sandbox: {exc}", file=sys.stderr)
+        return FAILED
     if sys.version_info < PYTHON:
         print(
             f"sandbox: Python {sys.version.split()[0]} runs this; it needs "
@@ -389,10 +414,11 @@ def main(argv):
             file=sys.stderr,
         )
         return FAILED
-    if len(argv) < 10 or argv[8] != "--":
+    if len(argv) < 11 or argv[9] != "--":
         print(USAGE, file=sys.stderr)
         return FAILED
-    status, own, host, port, bwrap = argv[0], argv[5], argv[6], argv[7], argv[9:]
+    parent, status, own, host, port = argv[0], argv[1], argv[6], argv[7], argv[8]
+    bwrap = argv[10:]
     write_status(status, {"phase": "setup"})
     # Until the agent's outcome is known, what ends main is the sandbox's own failure: a
     # refusal it states, or an exception, whose traceback follows in the log. Before the
@@ -404,14 +430,27 @@ def main(argv):
         "reason": "an exception; its traceback follows",
     }
     sandbox, finished, undone = {}, False, False
+    handlers = {
+        sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)
+    }
     try:
-        how = sandbox_up(argv[1:5], own, host, port, bwrap, sandbox, status)
+        if os.getppid() != count(parent, "its parent's pid"):
+            raise SandboxError(
+                f"its parent {parent} ended before it could die with it (its parent is "
+                f"now {os.getppid()}): no agent starts that nothing would end"
+            )
+        how = sandbox_up(argv[2:6], own, host, port, bwrap, sandbox, status)
         done.update(zip(("outcome", "exit_code", "reason"), how))
         finished = True
     except (SandboxError, _sandbox_net.NetError) as exc:
         done["reason"] = f"{type(exc).__name__}: {exc}"
+    except Stopped as exc:
+        done.update(outcome="stopped", reason=f"stopped by {exc}")
     finally:
-        if not finished and sandbox.get("started"):
+        # A second signal does not cut the undo short.
+        for sig in handlers:
+            signal.signal(sig, signal.SIG_IGN)
+        if not finished and sandbox.get("started") and done["outcome"] != "stopped":
             done["outcome"] = "sandbox_failed"
         try:
             undo(sandbox, own)
@@ -426,6 +465,8 @@ def main(argv):
             write_status(status, done)
             if done["outcome"] != "exited":
                 print(f"sandbox: {done['outcome']}: {done['reason']}", file=sys.stderr)
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
     return done["exit_code"] if done["outcome"] == "exited" else FAILED
 
 

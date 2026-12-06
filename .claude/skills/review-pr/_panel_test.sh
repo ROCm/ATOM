@@ -7,7 +7,8 @@
 # and assert what reaches the card: the counts the knobs set, a majority of seats
 # posting, the verifiers folding a duplicate, a timed-out verifier abstaining, every
 # verifier faulting or timing out classified, a finder that times out or leaves its steps
-# undone named while the others go on -- and that every attack an agent can make fails:
+# undone named while the others go on, a run TERMed or SIGKILLed mid-panel leaving no
+# process of its sandboxes and no scope -- and that every attack an agent can make fails:
 # writing another seat's ballot, a double-forked process outliving its sandbox to write
 # after the phase, rewriting the run's inputs or the union, reading a token, writing
 # outside its own directory, editing the verdict, a FIRE backed by a refused line, a
@@ -90,6 +91,9 @@ row = {"side": "head", "line": 3, "sev": "warn", "class": "K3", "problem": "p.",
 if kind == "worker":
     if scen == "finder-timeout" and d.name == "finder-2":
         time.sleep(5)
+    if scen == "hang":  # still running when the run is killed; a child of its own beside it
+        subprocess.Popen(["sleep", "60"])
+        time.sleep(60)
     files = {"finder-1": ["a.py"], "finder-2": ["a.py", "b.py"]}.get(d.name, [])
     rows = [dict(row, file=f) for f in files]
     steps = {
@@ -312,6 +316,58 @@ cause=$( { echo 'DEADLINE=$(date +%s); ATOM_AGENT_TIMEOUT=60'
     "$T" "$T" "$T" "$T" "$T"
 } | bash 2>&1 )
 exact "a budget refusal in a background agent reaches the caller" "$cause" "budget"
+
+# ---- a run killed mid-panel: its agents' sandboxes end with it, owned by their scopes.
+# TERM (the job's timeout) runs run_one's own traps (run_traps), which end the run's
+# scopes; SIGKILL runs none, and the next run's start (sandbox_sweep) ends what it left.
+# Either way no process of the run's sandboxes and no scope of the run is left.
+. "$S/_sandbox.sh"
+killed_run() {  # <signal> -> "running: yes|no", "status: <class>", then each process
+  # still holding the run's WORK and each scope of the run still loaded
+  local W rp; W=$(mktemp -d "$WR/k.XXXX")
+  printf '{"number": 7, "title": "t", "headRefOid": "%s", "baseRefOid": "%s"}\n' "$HEAD" "$BASE" > "$W/pr_meta.json"
+  printf '{"coverage": "1 files", "rules": ["K3"], "tiers": {"a.py": "TIER3"}}\n' > "$W/rules.json"
+  printf '{"line": "Scope: full -- PR #7", "whole": true, "round": {"round": 1}, "delta": null, "root": "%s", "base_tip": "%s", "files": {"a.py": {"status": "M", "additions": 1, "deletions": 0}}}\n' "$R" "$BASE" > "$W/scope.json"
+  : > "$W/prior.jsonl"; echo diff > "$W/pr.diff"
+  printf 'hang\n' > "$T/scen"; : > "$T/undone"
+  { echo 'set -euo pipefail'
+    printf '. %q\n' "$S/_run_lib.sh"
+    echo 'say() { :; }'
+    echo 'fail() { echo "fail $1: $3"; exit 0; }'
+    printf 'W=%s\nSKILL=%s\nPROJ=%s\nAGENT_ROOT=%s\nAGENT=%s\nREFUTER_BIN=%s\nSTATUS=%s\n' \
+      "$W" "$T/skill" "$T" "$T" "$T/agent" "$T/agent" "$W/status"
+    echo 'WORKER_CMD=("$AGENT"); DEADLINE=$(( $(date +%s) + 3600 ))'
+    echo 'ATOM_AGENT_TIMEOUT=120; ATOM_REVIEW_RETRIES=1'
+    echo 'run_traps'
+    echo 'run_panel'
+  } > "$T/killed.sh"
+  env HOME="$SECRET/home" bash "$T/killed.sh" > "$W/run.out" 2>&1 & rp=$!
+  python3 - "$W/finder-1.status/outcome.json" <<'PY'
+import json, sys, time
+deadline, phase = time.monotonic() + 30, None
+while time.monotonic() < deadline and phase != "running":
+    try:
+        phase = json.load(open(sys.argv[1]))["phase"]
+    except (OSError, ValueError):
+        pass
+    time.sleep(0.1)
+print("running:", "yes" if phase == "running" else "no")
+PY
+  kill "-$1" "$rp"; wait "$rp"
+  if [ "$1" = KILL ]; then sandbox_sweep; fi
+  echo "status: $(cut -f1 "$W/status" 2>/dev/null)"
+  pgrep -u "$(id -u)" -af -- "$W/" | sed 's/^/process: /'
+  { sandbox_units "review-pr-$rp-*" || echo "(the user manager did not list them)"; } | sed 's/^/unit: /'
+}
+for sig in TERM KILL; do
+  out=$(killed_run "$sig")
+  exact "killed run ($sig): an agent was running when it was killed" "$out" "running: yes"
+  lacks "killed run ($sig): no process of its sandboxes is left" "$out" "process: "
+  lacks "killed run ($sig): no scope of the run is left" "$out" "unit: "
+  if [ "$sig" = TERM ]; then
+    exact "killed run (TERM): its own trap classified it" "$out" "status: flow"
+  fi
+done
 
 # ---- attacks: each must change nothing it may not
 out=$(panel crossseat ATOM_REVIEW_VERIFIERS=3)
