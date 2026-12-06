@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The build gate (``StepKernels``: no kernel addressing scratch) on the K2
 builds a TP8 Kimi-K3 server makes with the MLA folds on (``ATOM_MONO_MLA_POST``
 and ``ATOM_MONO_MLA_PREP``, the default).

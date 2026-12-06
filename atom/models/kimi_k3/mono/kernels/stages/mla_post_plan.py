@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The MLA post stage's geometry in plain integers (``stages.mla_post`` is the
 kernel): which core columns, weight rows and x slabs each task takes, and where
 the tasks sit; and the MLA layer's shapes both folds' stages and binders

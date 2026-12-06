@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """K2's MLA post stage (``ATOM_MONO_MLA_POST``).
 
 An MLA layer's v-up BMM, g_proj, sigmoid and mul run as the first stage of its

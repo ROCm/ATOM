@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """K2 MLA prep (``ATOM_MONO_MLA_PREP``): an MLA layer M's prep -- its attention
 seam (P0), fused_qkv_a_proj and the q_a / kv_a RMSNorms (P1 / P2), q_b, the
 absorb, rope and the FP8 KV-cache write (P3 .. P5) -- as stages at the tail of

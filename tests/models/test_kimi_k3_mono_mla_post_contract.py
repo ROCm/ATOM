@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """K2's MLA post build (``ATOM_MONO_MLA_POST``), traced compile-only: no GPU,
 but FlyDSL and ``ARCH`` (``compile.trace``).
 

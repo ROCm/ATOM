@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """K2 MLA prep's stages past fused_qkv_a_proj (``mla_prep`` has P0 / P1 and
 the stages' constants, arguments and mailbox regions): the q_a / kv_a RMSNorms
 and q quant (P2), q_b (P3), the absorb into q_out (P4) and the FP8 KV-cache

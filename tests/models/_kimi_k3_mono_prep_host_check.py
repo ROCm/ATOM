@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """MLA prep / post host check, CPU only, run by
 ``test_kimi_k3_mono_mla_prep_host.py`` in a subprocess (it patches
 ``torch.empty`` and friends to trace the step's pool allocations).

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """K2's MLA post stage (``ATOM_MONO_MLA_POST``) on one GPU, against the
 production tail.
 

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """K2's MLA fold builds: ``layer.build`` for a key with ``mla_post`` /
 ``mla_prep``. The same kernel body (``layer._body``), with the post stage's
 arguments past K2's (``layer.ABI_POST``), then the prep stages'

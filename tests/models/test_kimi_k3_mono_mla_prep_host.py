@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The MLA fold host check (``_kimi_k3_mono_prep_host_check.py``), run in a
 subprocess because it patches ``torch.empty`` & co: the real runner over 93
 layers with CPU stand-in kernels, the folds off against ``ATOM_MONO_MLA_POST``

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The host side of K3 mono's MLA folds, mixed into ``K3MonoDecodeRunner``.
 
 Two folds move an MLA layer's glue into K2 launches the runner already makes
