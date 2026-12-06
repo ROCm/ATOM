@@ -118,7 +118,12 @@ def tp_epoch_begin(recv, fp, rank, zero=None):
     pushes (issued after these stores drained at the first handoff; in the draft launch, which has no entry handoff since
     dfront, at the last layer's LAYER_END handoff before the draft head / Markov pushes), and every step-e word for this
     rank lands before this rank leaves step e (it polls them all)."""
-    ep = hx.gload(fptr(fp, "tpep"), fx.Int32)
+    # (nsg) a device-scope relaxed load, not a plain one: LLVM scalarizes a plain uniform global load (s_load, the only one in the
+    # step), and that single scalar load decides which of two whole-body compile states (register allocation / hazard nops) the step
+    # comes out as: with it the slower one (target 40195 instr, vgpr_spill 0), without it the faster (40152, spill 5; 43% of the
+    # instructions differ), -30..-47 us a step in the loopback ab2 (loopback KT0, 6 arms of two kinds of code). The word is
+    # written only by tp_epoch_end (CTA 0, after the last handoff), so the scalar and the atomic load read the same value
+    ep = hx.gload(fptr(fp, "tpep"), fx.Int32, scope="agent")
     half = i64(ep & 1) * RECV_HALF
     other = recv[rank] + i64((ep + 1) & 1) * RECV_HALF
     t = hx.opaque_v(fx.thread_idx.x)
