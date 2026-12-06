@@ -637,3 +637,80 @@ def test_rules_md_is_the_rule_records_rendered():
     assert text.startswith("### K — ") and "\n### J — " in text
     assert "| Check | Trigger | Flag |\n|---|---|---|\n| HK2 " in text
     assert set(ids) - set(triage.UNREACHABLE_BY_DESIGN) == set(triage.ALL_RULES.split())
+
+
+GOOD_CHANGE = {
+    "status": "M",
+    "additions": 1,
+    "deletions": 0,
+    "binary": False,
+    "review-depth": "unspecified",
+}
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        None,  # no scope.json
+        "",  # mode 000
+        b"\xff\xfe not utf-8",
+        b"{not json",
+        b"[]",
+        json.dumps({"root": "/r", "head": "h"}).encode(),  # no files
+        json.dumps({"files": {}, "head": "h"}).encode(),  # no root
+        json.dumps({"files": [], "root": "/r", "head": "h"}).encode(),
+        json.dumps({"files": {"a.py": 3}, "root": "/r", "head": "h"}).encode(),
+        json.dumps(
+            {"files": {"a.py": dict(GOOD_CHANGE, additions="1")}, "root": "/r"}
+        ).encode(),
+        json.dumps(
+            {
+                "files": {"a.py": {k: v for k, v in GOOD_CHANGE.items() if k != "binary"}},
+                "root": "/r",
+                "head": "h",
+            }
+        ).encode(),
+    ],
+    ids=[
+        "missing",
+        "unreadable",
+        "not-utf8",
+        "not-json",
+        "not-an-object",
+        "no-files",
+        "no-root",
+        "files-a-list",
+        "a-file-no-record",
+        "additions-a-string",
+        "no-binary",
+    ],
+)
+def test_a_scope_json_this_cannot_read_falls_back_to_every_rule(tmp_path, data):
+    """hostile20 I3: a scope.json that is missing, unreadable, no UTF-8 JSON or not of
+    the shape _scope.record writes (read_scope) is the full rule set, exit 0."""
+    scope = tmp_path / "scope.json"
+    if data is not None:
+        scope.write_bytes(data or b"{}")
+    if data == "":
+        scope.chmod(0o000)
+    facts = tmp_path / "rules.json"
+    argv = [sys.executable, str(HERE / "triage.py"), "rules", "t", str(facts), str(scope)]
+    got = subprocess.run(argv, capture_output=True, text=True, check=False)
+    assert got.returncode == 0, got.stderr
+    assert "DERIVATION FAILED" in got.stderr
+    kept = json.loads(facts.read_text(encoding="utf-8"))
+    assert kept["rules"] == sorted(triage.ALL_RULES.split())
+
+
+@pytest.mark.parametrize("bug", [KeyError, TypeError, AttributeError, ValueError])
+def test_a_bug_in_the_deriver_fails_the_run(tmp_path, monkeypatch, bug):
+    """hostile20 I3: an exception the code raises on a scope.json it read whole is its
+    own bug: the run fails, never a quiet fall back to every rule."""
+    work = scoped_pr.scoped(tmp_path / "pr", {"atom/m.py": "x = 2\n"})
+
+    def broken(*_args):
+        raise bug("a bug")
+
+    monkeypatch.setattr(triage, "derive", broken)
+    with pytest.raises(bug):
+        triage.main(["rules", "t", str(work / "x.json"), str(work / "scope.json")])

@@ -36,15 +36,45 @@ import _rules_data  # the rules, one record per id: rules.md is rendered from it
 import _scope  # the PR's files and their blobs, from git
 
 
+# scope.json's fields triage.py reads, each with the types _scope.record writes it as.
+SCOPE_FIELDS = {"files": (dict, type(None)), "root": (str,), "head": (str, type(None))}
+# A file's fields in scope.json `files`, each with its types.
+CHANGE_FIELDS = {
+    "additions": (int,),
+    "status": (str,),
+    "binary": (bool,),
+    _scope.REVIEW_DEPTH: (str,),
+}
+
+
+def read_scope(scope_path):
+    """scope.json as _scope.record writes it, or ScopeError naming the field that is
+    missing or not of its type (SCOPE_FIELDS, CHANGE_FIELDS): no reader below meets a
+    KeyError or a TypeError from a record it was handed, so one it raises is its own
+    bug. OSError and a file that is no UTF-8 JSON propagate as they are."""
+    kept = json.loads(pathlib.Path(scope_path).read_text(encoding="utf-8"))
+    if not isinstance(kept, dict):
+        raise _scope.ScopeError("scope.json is no JSON object")
+    for field, types in SCOPE_FIELDS.items():
+        if not isinstance(kept.get(field, ()), types):
+            raise _scope.ScopeError(f"scope.json `{field}` is missing or no {types}")
+    for path, change in (kept["files"] or {}).items():
+        if not isinstance(change, dict) or not all(
+            isinstance(change.get(f, ()), t) for f, t in CHANGE_FIELDS.items()
+        ):
+            raise _scope.ScopeError(f"scope.json `files` {path!r} is no file record")
+    return kept
+
+
 def scoped_files(scope_path):
     """`rules`' input: the PR's files as _scope.py recorded them (scope.json `files`,
     git's own list, read from `-z` output), each with its added-line count (git's
     numstat), status letter (`--raw`), whether git reads it as binary (numstat's
-    `-`) and its `review-depth` attribute (_scope.depth_attrs), each None when not
-    recorded (code, to depth); None when git could not name them. A name with a space,
+    `-`) and its `review-depth` attribute (_scope.depth_attrs), as read_scope checked
+    them; None when git could not name them. A name with a space,
     or one git quotes, is as it is."""
-    kept = json.loads(pathlib.Path(scope_path).read_text(encoding="utf-8"))
-    if kept.get("files") is None:
+    kept = read_scope(scope_path)
+    if kept["files"] is None:
         return None
     return OrderedDict(
         (
@@ -52,8 +82,8 @@ def scoped_files(scope_path):
             {
                 "added": change["additions"],
                 "status": change["status"],
-                "binary": change.get("binary"),
-                "review_depth": change.get(_scope.REVIEW_DEPTH),
+                "binary": change["binary"],
+                "review_depth": change[_scope.REVIEW_DEPTH],
             },
         )
         for path, change in kept["files"].items()
@@ -63,8 +93,8 @@ def scoped_files(scope_path):
 def head_source(scope_path):
     """content_facts' `source`: a path's blob at the PR's head (_scope.blob, git's), or
     None when scope.json names no head to read."""
-    kept = json.loads(pathlib.Path(scope_path).read_text(encoding="utf-8"))
-    if not kept.get("root") or not kept.get("head"):
+    kept = read_scope(scope_path)
+    if not kept["root"] or not kept["head"]:
         return None
     return lambda path: _scope.blob(kept["root"], kept["head"], path)
 
@@ -706,15 +736,14 @@ def rules_mode(title, facts, scope_path):
         types = derive(files, title, content) if files else []
     except (
         OSError,
-        ValueError,
-        KeyError,
-        TypeError,
-        AttributeError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
         _scope.ScopeError,
     ) as exc:
-        # Never take the review down, and never silently narrow it: a scope.json or a
-        # blob this cannot read (a file, its JSON, a field git did not give, git itself)
-        # falls back to the full rule set, which is the pre-derivation behaviour.
+        # Never take the review down for its input, and never silently narrow it: a
+        # scope.json or a blob this cannot read (a file, its JSON, a field read_scope
+        # refused, git itself) falls back to the full rule set, the pre-derivation
+        # behaviour. Anything else is this code's bug, and fails the run.
         print(
             f"  DERIVATION FAILED ({type(exc).__name__}: {exc}) -- falling back to all rules",
             file=sys.stderr,
