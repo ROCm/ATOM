@@ -449,6 +449,11 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
     # (dalu) no s_delay_alu: each costs ~1 ns (~2 cycles) on a one-wave serial chain (block F fixture, dn_row K loop:
     # -13.3 ns / iteration; outputs bit-identical), and the step's critical chain is mostly one-wave serial work
     launch.compile_hints["llvm_options"] = {**launch.compile_hints.get("llvm_options", {}), "amdgpu-enable-delay-alu": False}
+    # (novopd) no VOPD pairing (v_dual_*): the step comes out ~16-20 us a step faster (loopback KT0 multi-arm ab2, 6 runs on 2 hosts,
+    # B-A -20.3 +- 1.5 raw / ~-16.5 net of the package-position bias; additive on the old compile state too). Pinned per launch like the
+    # two options above (FlyDSL sets the cl::opt for this compile only and restores it), so it neither leaks into other kernels nor
+    # depends on what an earlier component left set
+    launch.compile_hints["llvm_options"] = {**launch.compile_hints["llvm_options"], "amdgpu-enable-vopd": False}
     return launch, dict(L, TPG=TPG)
 
 
