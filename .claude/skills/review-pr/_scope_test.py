@@ -664,25 +664,31 @@ def test_a_renames_status_and_counts_are_read_at_one_attribute_source(tmp_path):
     assert bad == []
 
 
-def test_every_diff_facts_reads_names_the_merge_base_as_attribute_source(
+# git's commands whose answer .gitattributes can change (diff drivers, binary, renames,
+# merge drivers, the attributes themselves).
+ATTRIBUTE_SENSITIVE = {"diff", "range-diff", "apply", "check-attr", "merge-tree"}
+
+
+def test_every_attribute_sensitive_git_call_of_a_round_reads_the_merge_base(
     pr, monkeypatch
 ):
-    """facts' git calls that read attributes (the diff and pr.diff's numstat) go through
-    git_at, whose first argument is the merge base."""
+    """Every git call record makes on a delta round (the range-diff, the delta's names,
+    the diff, pr.diff's numstat, review-depth), seen at _scope.git, the one way to git:
+    each that .gitattributes can change names the merge base as --attr-source (git_at).
+    """
     root, work = pr
-    seen = []
-    real = _scope.git_at
+    rebased(root, work)
+    calls, real = [], _scope.git
     monkeypatch.setattr(
-        _scope,
-        "git_at",
-        lambda r, src, *a, **k: seen.append((src, a[0])) or real(r, src, *a, **k),
+        _scope, "git", lambda r, *a, **k: calls.append(a) or real(r, *a, **k)
     )
-    _scope.facts(work, root)
+    assert scope(root, work)[1] is True
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
-    mbase = (
-        run(root, "merge-base", meta["baseRefOid"], meta["headRefOid"]).decode().strip()
-    )
-    assert seen == [(mbase, "diff"), (mbase, "apply")]
+    mbase = run(root, "merge-base", meta["baseRefOid"], meta["headRefOid"])
+    source = f"--attr-source={mbase.decode().strip()}"
+    sensitive = [a for a in calls if ATTRIBUTE_SENSITIVE & set(a)]
+    assert {a[1] for a in sensitive} == ATTRIBUTE_SENSITIVE - {"merge-tree"}
+    assert all(a[0] == source for a in sensitive), sensitive
 
 
 @pytest.mark.parametrize(
