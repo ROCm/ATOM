@@ -373,6 +373,14 @@ bound cannot be filled past it, and a double-forked process does not outlive the
 sandbox, and an agent that stops every process it can see is still killed at its time
 limit. Raise a bound if the agent cannot start under it.
 
+Each sandbox's scope is a unit of its own name, `review-pr-<run>-<agent>.scope` (`<run>`
+the pid of `run_one.sh`), with `RuntimeMaxSec` its time limit plus `ATOM_SANDBOX_GRACE`
+(default 120s): the scope, not the process tree, owns the sandbox's lifetime. A run
+ends its scopes whole however it ends (its EXIT, TERM and INT traps); a run SIGKILLed
+runs no trap, and the next run, or `preflight.sh`, ends the scopes of every run no
+longer alive; anything else ends at `RuntimeMaxSec`, by systemd, even with the sandbox's
+own runner stopped. `systemctl --user list-units 'review-pr-*'` shows what is live.
+
 What happened to each agent is its sandbox's outcome record (`_sandbox_run.py`, beside
 the agent's directory, out of its reach), never an exit code: the agent's own exit code,
 a timeout, a sandbox that did not start it or copy its directory back (`env`, not

@@ -15,6 +15,7 @@ _panel_test.sh's and _net_test.sh's, on a cgroup v2 runner."""
 import contextlib
 import errno
 import json
+import os
 import pathlib
 import signal
 import socket
@@ -52,6 +53,7 @@ def args(
     status,
     cmd,
     *,
+    parent=None,
     secs="60",
     bounds=("1024", "64", "1024"),
     host="-",
@@ -59,6 +61,7 @@ def args(
     bwrap=BWRAP,
 ):
     return [
+        str(os.getppid()) if parent is None else parent,
         str(status),
         secs,
         *bounds,
@@ -121,11 +124,12 @@ BEFORE_THE_AGENT = {
         ("unbounded", lambda m, t: "not in a cgroup v2 scope"),
         None,
     ),
-    "prctl raises": (
-        {},
-        ("die_with_parent", raises(RuntimeError("can't start new thread"))),
-        RuntimeError,
+    "its parent is not the shell that launched it (that one is gone)": (
+        {"parent": "1"},
+        None,
+        None,
     ),
+    "its parent's pid is not a number": ({"parent": "x"}, None, None),
     "the mount raises": ({}, ("mount_fs", raises(KeyError("fs"))), KeyError),
     "the relay raises": (
         {"host": "localhost", "port": "8000"},
@@ -237,6 +241,10 @@ def test_a_python_older_than_it_needs_is_setup(stubbed, monkeypatch, capsys):
         (
             '{"phase": "done", "outcome": "setup_failed", "exit_code": null, "reason": ""}',
             "setup",
+        ),
+        (
+            '{"phase": "done", "outcome": "stopped", "exit_code": null, "reason": ""}',
+            "killed",
         ),
         (
             '{"phase": "done", "outcome": "copy_back_failed", "exit_code": null, "reason": ""}',
@@ -353,7 +361,7 @@ def test_its_steps_run_in_order_and_the_record_follows_them(stubbed, monkeypatch
     )
     status = stubbed / "status.json"
     assert _sandbox_run.main(args(status, ("sh", "-c", "exit 7"))) == 7
-    assert order == ["setup", "pdeath", "fs", "running", "back", "done"]
+    assert order == ["pdeath", "setup", "fs", "running", "back", "done"]
 
 
 def test_a_setup_failure_copies_nothing_back(stubbed, monkeypatch):
@@ -379,6 +387,95 @@ def test_emptying_follows_no_link(tmp_path):
     _sandbox_run.empty(str(own))
     assert list(own.iterdir()) == []
     assert (outside / "keep").read_text(encoding="utf-8") == "x"
+
+
+def test_a_parent_death_signal_it_cannot_set_starts_nothing(
+    stubbed, monkeypatch, capsys
+):
+    """Step 0 comes before any record: a prctl that fails leaves none, which is setup."""
+    monkeypatch.setattr(
+        _sandbox_run,
+        "die_with_parent",
+        raises(_sandbox_run.SandboxError("prctl: Operation not permitted")),
+    )
+    marker, status = stubbed / "agent-ran", stubbed / "status.json"
+    assert _sandbox_run.main(args(status, ("touch", str(marker)))) == 1
+    assert "prctl" in capsys.readouterr().err
+    assert (status.exists(), marker.exists()) == (False, False)
+    assert _sandbox_run.classify(status) == "setup"
+
+
+# _sandbox_run.py in a process of its own, with the steps this box cannot take stubbed
+# as `stubbed` does; its parent's pid is its last argument, put first.
+DRIVER = (
+    "import sys; sys.path.insert(0, sys.argv[1]); import _sandbox_run as s; "
+    "s.unbounded = lambda m, t: ''; s.mount_fs = lambda own, size: sys.argv[2]; "
+    "s.copy_back = lambda fs, own: None; a = sys.argv[3:]; "
+    "sys.exit(s.main([a[-1], *a[:-1]]))"
+)
+
+
+def driven(tmp_path, cmd, parent):
+    """The driver's argv: `cmd` the agent, `parent` (None: added by the caller) last."""
+    rest = args(tmp_path / "status.json", cmd, parent="")[1:]
+    tail = [] if parent is None else [parent]
+    return [sys.executable, "-c", DRIVER, str(HERE), str(tmp_path), *rest, *tail]
+
+
+@contextlib.contextmanager
+def own_group(argv):
+    """`argv` in a session and process group of its own, every process of which is
+    SIGKILLed when the test ends, however it ends: no sandbox this test starts outlives
+    it."""
+    proc = subprocess.Popen(argv, start_new_session=True)
+    try:
+        yield proc
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+
+
+def phase_within(status, phases, secs):
+    """The record's phase once it is one of `phases`, or the last seen at `secs`."""
+    deadline, phase = time.monotonic() + secs, None
+    while time.monotonic() < deadline:
+        with contextlib.suppress(OSError, ValueError):
+            phase = record(status)["phase"]
+        if phase in phases:
+            break
+        time.sleep(0.05)
+    return phase
+
+
+def test_a_parent_gone_before_it_could_die_with_it_starts_no_agent(tmp_path):
+    """The race: the shell that launches it exits at once. Whether it is gone before
+    the parent-death signal is set (its parent is then not the one named: refused) or
+    after (the signal kills it), no agent runs, unwatched, on a parent nobody has."""
+    marker = tmp_path / "agent-ran"
+    argv = driven(tmp_path, ("sh", "-c", f"sleep 1; touch {marker}"), None)
+    status = tmp_path / "status.json"
+    with own_group(["sh", "-c", '"$0" "$@" "$$" & exit 0', *argv]):
+        phase_within(status, ("done",), 5)
+        time.sleep(1.5)  # the agent's touch was due 1 second after it started
+    assert not marker.exists()
+    assert _sandbox_run.classify(status) == "setup"
+
+
+def test_a_ctrl_c_to_its_process_group_is_a_kill_not_a_setup_failure(tmp_path):
+    """SIGINT reaches every process of the group (a Ctrl-C), bwrap and this one alike:
+    the run was stopped (`killed`, flow), which is no sandbox failure (`setup`, env), and
+    the agent is ended with it."""
+    marker, status = tmp_path / "agent-ran", tmp_path / "status.json"
+    argv = driven(tmp_path, ("sh", "-c", f"sleep 1; touch {marker}"), str(os.getpid()))
+    with own_group(argv) as proc:
+        assert phase_within(status, ("running",), 10) == "running"
+        os.killpg(proc.pid, signal.SIGINT)
+        proc.wait(timeout=10)
+        time.sleep(1.5)
+    assert record(status)["outcome"] == "stopped"
+    assert _sandbox_run.classify(status) == "killed"
+    assert not marker.exists()
 
 
 def test_die_with_parent_sets_sigkill_as_the_parent_death_signal():

@@ -39,31 +39,11 @@ SKILL="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # .claude/skills/review-
 PROJ="$(git -C "$SKILL" rev-parse --show-toplevel)"     # repo root
 STATUS="${GITHUB_WORKSPACE:-$PROJ}/.atom-review-status"
 rm -f "$STATUS"   # fresh run: never inherit a previous run's verdict
-# GUARANTEE a responsible person is always identified: any non-zero exit OR a signal kill (the
-# agent/job timeout kills with SIGTERM, which skips a plain EXIT trap) that did NOT classify
-# itself still leaves a status so _notify.py routes it -- to the bot owner (flow) for triage --
-# instead of dying silently. Trap both the exit and the terminating signals.
-# "see the job log" is the one thing this must not say silently: the log is where the reader
-# already is. An unclassified exit used to write STATUS and print nothing, so a run that died
-# inside the fetch pipeline ended the log mid-sentence after "fetch..." with no line saying so.
-_on_exit() { local ec=$?; if [ "$ec" -ne 0 ] && [ ! -f "$STATUS" ]; then printf "flow\trun_one exited unexpectedly (code %s) with no classified failure -- see the job log\n" "$ec" > "$STATUS"; echo "run_one exited unexpectedly (code $ec) with no classified failure -- the last line above is where it stopped" >&2; fi; _drop_worktrees; return 0; }
-# The agents' runners go too: each sandbox dies with its parent (--die-with-parent).
-_on_signal() { kill $(jobs -p) 2>/dev/null || true; [ -f "$STATUS" ] || { printf "flow\trun_one was killed by a signal (likely the job or agent timeout) -- see the job log\n" > "$STATUS"; echo "run_one was killed by a signal (likely the job or agent timeout)" >&2; }; _drop_worktrees; exit 143; }
-# Keeping WORK on failure is deliberate (see the success-path cleanup at the end) --
-# a human paged about a failure needs steps.json and card.md to see what the run
-# actually produced. But the two git worktrees under it are ~99.5% of its size AND
-# leave registrations in $PROJ that nothing prunes on a failure path: on a long-lived
-# self-hosted runner shared with aiter's bot, that grows without bound. Drop the
-# checkouts (reproducible), keep the ~200K of text artifacts (not reproducible).
-_drop_worktrees() {
-  [ -n "${W:-}" ] || return 0
-  for wt in "$W/merge-target" "$W/head"; do
-    [ -d "$wt" ] && git -C "$PROJ" worktree remove --force "$wt" 2>/dev/null || true
-  done
-  git -C "$PROJ" worktree prune 2>/dev/null || true
-}
-trap _on_exit EXIT
-trap _on_signal TERM INT
+# A status for every unclassified end, and this run's agents' scopes ended with it,
+# however it ends (_run_lib.sh run_traps).
+run_traps
+# A run SIGKILLed before this one ran no trap: its agents' scopes end here.
+sandbox_sweep
 
 # The workflow's timeout-minutes is the real ceiling: AGENT_TIMEOUT x RETRIES x (worker+refuter)
 # can exceed it, and a run killed at the job cap dies mid-agent with no classified status. Cap the

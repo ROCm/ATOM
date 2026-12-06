@@ -73,6 +73,8 @@ t "a sandbox that never started the agent is not retried" "$(attempts "$(_done s
 t "no record at all (systemd-run, unshare or python3 failed first) is setup" "$(attempts '' 0)" "1 1 setup"
 t "a record left running (the scope's OOM kill) is a kill, not retried" \
   "$(attempts '{"phase": "running", "child_pid": 9}' 137)" "1 1 killed"
+t "a sandbox stopped by a signal (a Ctrl-C to its group) is a kill, never setup (env)" \
+  "$(attempts "$(_done stopped null)" 1)" "1 1 killed"
 
 # The lines above prove run_agent reads the record. Whether a real sandbox WRITES a
 # timeout into it is shown by driving one through run_agent and the agent's real sandbox.
@@ -180,8 +182,24 @@ echo "[panel]"
 # or fails its gates is named, and no agent can forge a vote, an input or the verdict,
 # read a credential, or outlive its sandbox. It fails, never skips, where no bounded
 # sandbox opens.
+# A suite that starts real sandboxes runs in a process group of its own, and every process
+# left in it is killed when it returns, or when this script ends however it ends: on a box
+# with no scope to end a sandbox by (or a suite killed mid-case), no sandbox it started
+# outlives it.
+_GROUPS=$(mktemp)
+_kill_groups() { local g; while read -r g; do kill -KILL -- "-$g" 2>/dev/null; done < "$_GROUPS"; }
+trap '_kill_groups; rm -f "$_GROUPS"' EXIT
+trap 'exit 130' INT TERM
+grouped() {  # <command...>, in a session and process group of its own
+  local pg rc=0
+  setsid "$@" & pg=$!
+  echo "$pg" >> "$_GROUPS"
+  wait "$pg" || rc=$?
+  kill -KILL -- "-$pg" 2>/dev/null
+  return "$rc"
+}
 suite() {  # <name> <command...>: green on exit 0; its whole output shown when red
-  local out rc=0; out=$("${@:2}" 2>&1) || rc=$?
+  local out rc=0; out=$(grouped "${@:2}" 2>&1) || rc=$?
   t "$1" "$rc" "0"
   [ "$rc" -eq 0 ] || printf '%s\n' "$out"
 }
@@ -190,7 +208,7 @@ suite "the panel posts on a majority of seats, and no agent can reach what decid
 
 shown() {  # <name> <command...>: as suite, with the suite's own check lines shown held
   # or not -- the evidence of what ran, in the log of every run
-  local out rc=0; out=$("${@:2}" 2>&1) || rc=$?
+  local out rc=0; out=$(grouped "${@:2}" 2>&1) || rc=$?
   printf '%s\n' "$out"
   t "$1" "$rc" "0"
 }
