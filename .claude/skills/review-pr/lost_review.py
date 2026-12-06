@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Say so when a review ended without saying anything.
 
 Everything that reports a failed review runs inside the review job: run_one.sh writes the status
@@ -26,10 +25,12 @@ always falls back to the hardcoded owner below.
 """
 
 import os
-import _identity
 import sys
 
-from watchdog import GitHub      # sibling; sys.path[0] is this script's directory
+import _identity
+
+# A sibling: sys.path[0] is this script's directory.
+from watchdog import GitHub, GitHubError
 
 
 def body(result, owner, run_url):
@@ -37,15 +38,19 @@ def body(result, owner, run_url):
     # a review that ran fine and then failed to publish its card, and for a notice that could not
     # be posted -- naming one of them as the cause would send the reader to the wrong place.
     return (
-        "\u26a0\ufe0f **" + _identity.login() + "** \u2014 the review job ended as `%s` and nothing was posted "
+        "\u26a0\ufe0f **"
+        + _identity.login()
+        + "** \u2014 the review job ended as `{}` and nothing was posted "
         "for this PR: no review card, and no failure report either.\n\n"
         "Everything that reports a failure runs inside that job, so a job that stops existing, "
         "or one whose posting step is what failed, cannot report itself. The run log says which "
         "\u2014 a runner that lost contact mid-review and a card that could not be published "
         "both end up here. Nothing is wrong with this PR, and nothing on it was changed.\n\n"
-        "@%s \u2014 the run below has the cause.%s\n\n"
-        "<sub>Re-comment `atom-bot review` to try again.</sub>"
-        % (result, owner, ("\n\nRun: " + run_url) if run_url else ""))
+        "@{} \u2014 the run below has the cause.{}\n\n"
+        "<sub>Re-comment `atom-bot review` to try again.</sub>".format(
+            result, owner, ("\n\nRun: " + run_url) if run_url else ""
+        )
+    )
 
 
 def run(api, env):
@@ -55,16 +60,29 @@ def run(api, env):
         print("::notice::the review job already reported; staying quiet")
         return 0
     if result in ("", "success", "skipped"):
-        print("::notice::review result %r needs no report" % result)
+        print(f"::notice::review result {result!r} needs no report")
         return 0
 
     owner = (env.get("OWNER_OVERRIDE") or "").strip() or "zufayu"
-    status = api.comment(env["GITHUB_REPOSITORY"], env["PR"],
-                         body(result, owner, (env.get("RUN_URL") or "").strip()))
-    if not 200 <= status < 300:
-        print("::warning::could not post the lost-review notice: %s%s" % (
-            status, " -- %s" % api.last_error_detail if api.last_error_detail else ""))
-    print("::error::the review job ended as %s with nothing reported" % result)
+    # A notice that cannot be posted is said, and the run still fails: the error line is
+    # never lost with the notice (watchdog.py does the same).
+    try:
+        status = api.comment(
+            env["GITHUB_REPOSITORY"],
+            env["PR"],
+            body(result, owner, (env.get("RUN_URL") or "").strip()),
+        )
+    except GitHubError as e:
+        print(f"::warning::could not post the lost-review notice: {e}")
+    else:
+        if not 200 <= status < 300:
+            print(
+                "::warning::could not post the lost-review notice: {}{}".format(
+                    status,
+                    (f" -- {api.last_error_detail}" if api.last_error_detail else ""),
+                )
+            )
+    print(f"::error::the review job ended as {result} with nothing reported")
     return 1
 
 

@@ -44,7 +44,7 @@ class GitHubError(Exception):
     The one error the client raises, for every way a call can fail outside this code: the
     network (any OSError, urllib's URLError among them), the HTTP exchange itself
     (http.client.HTTPException: a truncated body, a garbled status line), an error status
-    on a read, a body that is not JSON, and a reply whose shape is not the one the caller
+    on a read, a body that is not JSON or nests deeper than json parses, and a reply whose shape is not the one the caller
     reads (see _records). A caller that degrades on GitHub's failures catches exactly this;
     a KeyError, TypeError or AttributeError out of the caller's own code is not GitHub's
     and is not this.
@@ -80,7 +80,12 @@ def _is_id(value):
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-JOB_FIELDS = {"name": _is_str, "status": _is_str}
+def _is_str_list(value):
+    return isinstance(value, list) and all(isinstance(v, str) for v in value)
+
+
+# Every field a caller reads of an entry: box_busy reads a job's runner labels.
+JOB_FIELDS = {"name": _is_str, "status": _is_str, "labels": _is_str_list}
 RUN_FIELDS = {"id": _is_id}
 
 
@@ -131,8 +136,9 @@ class GitHub:
             except (OSError, http.client.HTTPException):
                 self.last_error_detail = ""
             return e.code, None
-        # ValueError: json's JSONDecodeError and a body that is not UTF-8.
-        except (OSError, http.client.HTTPException, ValueError) as e:
+        # ValueError: json's JSONDecodeError and a body that is not UTF-8; RecursionError:
+        # a body nested deeper than json's parser goes.
+        except (OSError, http.client.HTTPException, ValueError, RecursionError) as e:
             raise GitHubError(f"{method} {path}: {type(e).__name__}: {e}") from e
 
     def _get(self, path):
@@ -199,7 +205,7 @@ def box_busy(api, repo, own_run_id):
         if run["id"] == own_run_id:
             continue
         if any(
-            j["status"] == "in_progress" and RUNNER_LABEL in (j.get("labels") or [])
+            j["status"] == "in_progress" and RUNNER_LABEL in j["labels"]
             for j in api.jobs(repo, run["id"])
         ):
             return True
@@ -283,20 +289,31 @@ def run(api, env, sleep=time.sleep, clock=time.monotonic):
     # Still queued, with no review running anywhere: nothing is listening for this label.
     owner = (env.get("OWNER_OVERRIDE") or "").strip() or "zufayu"
     shown = int(mins) if float(mins).is_integer() else mins
-    status = api.comment(repo, env["PR"], stuck_body(shown, owner))
-    if not 200 <= status < 300:
-        warning(
-            "could not post the stuck-review notice: {}{}".format(
-                status,
-                f" -- {api.last_error_detail}" if api.last_error_detail else "",
+    # The notice is the page; the failed job is the alarm. A notice that cannot be posted
+    # is said, and the job still fails: the error line is never lost with the notice.
+    try:
+        status = api.comment(repo, env["PR"], stuck_body(shown, owner))
+    except GitHubError as e:
+        warning(f"could not post the stuck-review notice: {e}")
+    else:
+        if not 200 <= status < 300:
+            warning(
+                "could not post the stuck-review notice: {}{}".format(
+                    status,
+                    f" -- {api.last_error_detail}" if api.last_error_detail else "",
+                )
             )
-        )
     return failed(f"no runner claimed this review in {shown} min")
 
 
 def main():
     api = GitHub(os.environ["GH_TOKEN"], os.environ.get("ATOM_BOT_TOKEN", ""))
-    return run(api, os.environ)
+    # A watchdog that cannot read GitHub watches nothing: it says so and fails, paging
+    # nobody about a box it could not see.
+    try:
+        return run(api, os.environ)
+    except GitHubError as e:
+        return failed(f"could not read this review's state from GitHub: {e}")
 
 
 if __name__ == "__main__":

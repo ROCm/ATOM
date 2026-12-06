@@ -9,6 +9,7 @@ Usage: python3 .claude/skills/review-pr/queue_gate_test.py
 
 import contextlib
 import datetime
+import http.client
 import http.server
 import importlib.util
 import io
@@ -32,7 +33,18 @@ NOW = datetime.datetime(2026, 10, 9, 12, 0, 0, tzinfo=datetime.timezone.utc)
 # it lets it out), a planted bug's KeyError outside its own case, the fake's AssertionError
 # on a request it does not serve, and a TypeError or AttributeError from a mutant that
 # breaks a call or a name.
-CASE_ERRORS = (KeyError, AssertionError, TypeError, AttributeError)
+CASE_ERRORS = (
+    KeyError,
+    AssertionError,
+    TypeError,
+    AttributeError,
+    # What GitHub._request translates into GitHubError: a mutant that stops translating
+    # one lets it out, and that is a red check, not the end of the run.
+    OSError,
+    http.client.HTTPException,
+    ValueError,
+    RecursionError,
+)
 
 
 def load(src):
@@ -83,7 +95,11 @@ def raw_server(reply, post_reply=b""):
 
     cls = ResettingServer if reply is None else http.server.HTTPServer
     srv = cls(("127.0.0.1", 0), Handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    # shutdown() waits out one poll: serve_forever's default 0.5 s, met once a case, is
+    # most of this suite's time once every mutant reruns every raw case.
+    threading.Thread(
+        target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    ).start()
     return srv
 
 
@@ -93,6 +109,20 @@ def http_reply(body):
         + b"Content-Length: %d\r\n\r\n" % len(body)
         + body
     )
+
+
+# A run and a job of the shape the client reads (watchdog's RUN_FIELDS, JOB_FIELDS).
+GOOD_RUN = {"id": 200, "created_at": stamp(60)}
+GOOD_JOB = {
+    "name": "review",
+    "status": "in_progress",
+    "labels": ["self-hosted", "atom-bot"],
+}
+
+
+def shaped(runs, jobs):
+    """A 200 reply carrying both lists the gate reads, as given."""
+    return http_reply(json.dumps({"workflow_runs": runs, "jobs": jobs}).encode())
 
 
 # Every way the transport can fail, each as the bytes that produce it.
@@ -110,13 +140,38 @@ TRANSPORT_FAILURES = [
     # No status line at all: http.client.BadStatusLine.
     ("BadStatusLine", b"garbage\r\n\r\n"),
     ("JSONDecodeError", http_reply(b"<html>not json</html>")),
-    # Both lists the gate reads present, their entries not the shape it reads.
+    # json's parser gives up on a body nested this deep: RecursionError.
     (
-        "a reply of another shape",
-        http_reply(
-            b'{"workflow_runs": [{"id": "x"}], "jobs": [{"name": "review", "status": 7}]}'
-        ),
+        "a body nested deeper than json parses",
+        http_reply(b"[" * 100000 + b"]" * 100000),
     ),
+    # The rest are replies of another shape, one check each: every other field as the
+    # gate reads it (GOOD_RUN, GOOD_JOB), so each case reaches the one check it names.
+    *[
+        (why, shaped(runs, jobs))
+        for why, runs, jobs in (
+            (
+                "a jobs entry whose status is no string",
+                [GOOD_RUN],
+                [{**GOOD_JOB, "status": 7}],
+            ),
+            (
+                "a jobs entry whose labels are no list",
+                [GOOD_RUN],
+                [{**GOOD_JOB, "labels": 7}],
+            ),
+            (
+                "a jobs entry whose labels are a string",
+                [GOOD_RUN],
+                [{**GOOD_JOB, "labels": "atom-bot"}],
+            ),
+            ("a jobs entry that is no object", [GOOD_RUN], [7]),
+            ("a workflow_runs that is no list", GOOD_RUN, [GOOD_JOB]),
+            ("a workflow_runs entry that is no object", [200], [GOOD_JOB]),
+            ("a run id that is a string", [{**GOOD_RUN, "id": "200"}], [GOOD_JOB]),
+            ("a run id that is a bool", [{**GOOD_RUN, "id": True}], [GOOD_JOB]),
+        )
+    ],
 ]
 
 # Ten reviews running: too deep, so the gate refuses and posts the notice.
@@ -126,7 +181,7 @@ TEN_RUNNING = http_reply(
             "workflow_runs": [
                 {"id": 200 + i, "created_at": stamp(60)} for i in range(10)
             ],
-            "jobs": [{"name": "review", "status": "in_progress"}],
+            "jobs": [GOOD_JOB],
         }
     ).encode()
 )
@@ -232,8 +287,8 @@ def drive(mod, scn):
     return rec
 
 
-REVIEW_RUNNING = [{"name": "review", "status": "in_progress"}]
-REVIEW_QUEUED = [{"name": "review", "status": "queued"}]
+REVIEW_RUNNING = [GOOD_JOB]
+REVIEW_QUEUED = [{**GOOD_JOB, "status": "queued"}]
 
 
 def busy(n_running, n_waiting, waited=5):

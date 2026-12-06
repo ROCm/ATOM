@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""ATOM's additions to triage.py (vendored, lint-exempt), which calls them, and the
+"""ATOM's additions to triage.py, which calls them, and the
 validation triage fetch.sh runs (`python3 _atom_triage.py validation ...`): whether the PR
 needs runtime evidence, and the one test target a validator would run.
 
