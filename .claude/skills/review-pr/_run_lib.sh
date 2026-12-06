@@ -28,7 +28,10 @@
 # (this TERM trap is how), and a run SIGKILLed has its slice stopped by the next run's
 # start (sandbox_sweep).
 _on_exit() { local ec=$?; if [ "$ec" -ne 0 ] && [ ! -f "$STATUS" ]; then printf "flow\trun_one exited unexpectedly (code %s) with no classified failure -- see the job log\n" "$ec" > "$STATUS"; echo "run_one exited unexpectedly (code $ec) with no classified failure -- the last line above is where it stopped" >&2; fi; _drop_worktrees; return 0; }
-_on_signal() { [ -f "$STATUS" ] || { printf "flow\trun_one was killed by a signal (likely the job or agent timeout) -- see the job log\n" > "$STATUS"; echo "run_one was killed by a signal (likely the job or agent timeout)" >&2; }; _drop_worktrees; exit 143; }
+# run_one.sh outside its run holds the run's _run.sh as its child (RUN_PID), which a
+# background child's ignored INT would never reach: a signal is passed on as TERM, and
+# the run waited for, its status its own.
+_on_signal() { if [ -n "${RUN_PID:-}" ]; then kill -TERM "$RUN_PID" 2>/dev/null || true; while kill -0 "$RUN_PID" 2>/dev/null; do wait "$RUN_PID" || true; done; fi; [ -f "$STATUS" ] || { printf "flow\trun_one was killed by a signal (likely the job or agent timeout) -- see the job log\n" > "$STATUS"; echo "run_one was killed by a signal (likely the job or agent timeout)" >&2; }; _drop_worktrees; exit 143; }
 # Keeping WORK on failure is deliberate (see the success-path cleanup at the end of
 # run_one.sh) -- a human paged about a failure needs steps.json and card.md to see what
 # the run actually produced. But the two git worktrees under it are ~99.5% of its size
@@ -56,30 +59,6 @@ run_traps() {
 prompt_gate() {
   python3 "$SKILL/check_prompts.py" >&2 \
     || fail flow 4 "check_prompts.py refused; which check, and why, is its output just above (exit $?)"
-}
-
-# preflight.sh's python line: whether python3 satisfies <pyproject.toml>'s
-# requires-python, read with tomllib (3.11+: a python3 without it is too old already) and
-# compared by packaging's PEP 440 specifiers, not by hand. Silent and 0 when it does;
-# else why not, on stderr, and 1.
-python_meets_requires() {  # <pyproject.toml>
-  python3 -c '
-import sys
-try:
-    import tomllib
-except ImportError:
-    sys.exit("python3 has no tomllib, so it is older than 3.11")
-import platform
-try:
-    from packaging.specifiers import SpecifierSet
-except ImportError:
-    sys.exit("python3 has no packaging module to read requires-python with")
-with open(sys.argv[1], "rb") as fh:
-    req = tomllib.load(fh)["project"]["requires-python"]
-have = platform.python_version()
-if have not in SpecifierSet(req):
-    sys.exit(f"python3 is {have}; pyproject.toml requires-python is {req}")
-' "$1"
 }
 
 # preflight.sh's check_prompts line: green, or red with all it said. Counts in ok / bad.
