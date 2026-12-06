@@ -52,6 +52,7 @@ from atom.model_ops.linear import (
 from atom.model_ops.moe import FusedMoE, Mxfp4MoEMethod, UnquantizedFusedMoEMethod
 from atom.model_ops.topK import rocm_aiter_grouped_topk
 from atom.model_ops.utils import atom_parameter
+from atom.models import muse_route_ops
 from atom.models.muse_spark_math import (
     muse_logits,
     muse_rms,
@@ -66,11 +67,22 @@ from atom.utils import envs
 from atom.utils.decorators import support_torch_compile
 from atom.utils.forward_context import get_forward_context
 
+logger = logging.getLogger("atom")
+
 
 def _slot_routing(hidden_states, gating_output, topk, renormalize):
     """FusedMoE routing for pre-expanded slots: the ``[rows, 1]`` "logits" are
     the expert ids themselves, each slot taken with weight 1."""
     del hidden_states, topk, renormalize
+    rows = gating_output.shape[0]
+    if (
+        gating_output.dtype == torch.int32
+        and rows <= muse_route_ops.MAX_ROWS * muse_route_ops.TOP_K
+    ):
+        # The ids already are int32 (muse_fused_route) and the weights are a view
+        # of one persistent all-ones buffer: neither ``to(int32)`` nor
+        # ``ones_like`` launches a kernel.
+        return muse_route_ops.slot_ones(rows, gating_output.device), gating_output
     ids = gating_output.to(torch.int32)
     return torch.ones_like(gating_output, dtype=torch.float32), ids
 
@@ -369,6 +381,8 @@ class MuseSparkAttention(nn.Module):
 
 
 class MuseSparkMoE(nn.Module):
+    _fused_route_logged = False
+
     def __init__(self, atom_config: Config, prefix: str):
         super().__init__()
         config = atom_config.hf_config
@@ -382,6 +396,19 @@ class MuseSparkMoE(nn.Module):
         )
         self.multiplier = config.output_multiplier
         self.route_scale = config.routed_scaling_factor
+        # gfx950, 256 experts, top-8: one FlyDSL kernel in place of muse_route.
+        self.use_fused_route = (
+            not self.use_aiter_routing
+            and muse_route_ops.route_supported(config)
+            and torch.cuda.is_available()
+        )
+        if self.use_fused_route:
+            muse_route_ops.warm_up(torch.device("cuda", torch.cuda.current_device()))
+            if not MuseSparkMoE._fused_route_logged:
+                MuseSparkMoE._fused_route_logged = True
+                logger.info(
+                    "Muse fused MoE routing enabled (one FlyDSL kernel per layer)"
+                )
         self.expert_dim = config.moe_hidden_size
         self.post_norm_eps = config.post_norm_eps
 
@@ -479,6 +506,10 @@ class MuseSparkMoE(nn.Module):
                 e_score_correction_bias=self.gate.e_score_correction_bias,
                 routed_scaling_factor=self.route_scale,
             )
+        if self.use_fused_route:
+            return muse_route_ops.muse_fused_route(
+                logits, self.gate.e_score_correction_bias
+            )
         return muse_route(
             logits,
             self.gate.e_score_correction_bias,
@@ -503,7 +534,14 @@ class MuseSparkMoE(nn.Module):
             )
         else:
             slots = h.repeat_interleave(self.top_k, dim=0)
-            y = self.experts(slots, ids.reshape(-1, 1).float())
+            y = self.experts(
+                slots,
+                (
+                    ids.reshape(-1, 1)
+                    if self.use_fused_route
+                    else ids.reshape(-1, 1).float()
+                ),
+            )
         # A TP-sharded expert returns a partial sum: complete it before the
         # per-slot norm. Under EP each slot is complete on its owning rank and
         # zero elsewhere, so the sum is reduced after the combine instead.
