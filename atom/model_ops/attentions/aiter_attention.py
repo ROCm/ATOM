@@ -16,6 +16,7 @@ from atom.model_engine.scheduler import ScheduledBatch
 from atom.model_engine.swa_window_pool import (
     MIN_SWA_PAGES,
     SWA_POOL_CLASS,
+    connector_window_geometry,
     swa_pool_plan,
     swa_pool_refusal,
 )
@@ -493,9 +494,10 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         right when every sliding layer reads the same window through the stock
         `PagedAttentionImpl` and nothing else reads or moves their pages: a
         layer with its own impl, a sliding layer in a draft, or a KV connector
-        has no way to follow the pages to the window pool, so the engine keeps
-        one pool for them. The answer is logged only for a model that has
-        sliding layers.
+        other than the Mooncake Store offload (`window_pool_refusal`) has no way
+        to follow the pages to the window pool, so the engine keeps one pool
+        for them. The answer is logged only for a model that has sliding
+        layers.
         """
         if self._swa_decision is None:
             window, layers, reason = self._plan_swa_pool()
@@ -504,9 +506,14 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 if reason is None:
                     logger.info(
                         "SWA window pool on: %d sliding-window layers keep a "
-                        "%d-token window",
+                        "%d-token window%s",
                         layers,
                         window,
+                        (
+                            ", together with the Mooncake Store offload"
+                            if self.model_runner.config.kv_transfer_config
+                            else ""
+                        ),
                     )
                 else:
                     logger.info("SWA window pool off: %s", reason)
@@ -582,11 +589,15 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         ]
         if window_pools:
             config = self.model_runner.config
+            block_size = self.model_runner.block_size
+            tail_slack, hold_slots = connector_window_geometry(config, block_size)
             per_req, extra = swa_pool_plan(
                 config.max_num_seqs,
                 config.max_num_batched_tokens,
                 self.swa_window_tokens(),
-                self.model_runner.block_size,
+                block_size,
+                tail_slack=tail_slack,
+                hold_slots=hold_slots,
             )
             specs.append(
                 state_pool(
@@ -1014,8 +1025,9 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         pages = []
         for geometry, pool in self.kv_pools.items():
             if getattr(pool.layout, "swa_pool", False):
-                # Not addressable by scheduler block id; the window pool is off
-                # whenever a connector is configured.
+                # Not addressable by scheduler block id: the Mooncake Store
+                # offload moves the window pool through a codec of its own
+                # (`window_pool` of the layers' `KVCacheTensor`).
                 continue
             # Each unit names its layer, so a PP stage's match the unsplit
             # model's; M3's sparse layers view their cache in page-16 SHUFFLE.

@@ -21,9 +21,14 @@ from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload.capabilities import replays_state
 from atom.kv_transfer.offload.dense.kv_byte_codec import DenseKVByteCodec
 from atom.kv_transfer.offload.page_codec import pure_page_codec
+from atom.model_engine.swa_window_pool import swa_pool_pages
 
 # Bumped when the dense codec's per-chunk byte layout changes.
 DENSE_CODEC_ID = "dense-opaque-block-v1"
+# With the SWA window pool a chunk holds the full-attention layers' bytes only;
+# the sliding layers' window is stored as objects of its own
+# (`mooncake_store.swa_window`).
+DENSE_WINDOW_CODEC_ID = "dense-swa-window-v1"
 # V4.1 stores PAGE regions only; request state is rebuilt by replay, so its
 # objects must not share a namespace with dense or M3 bytes.
 REPLAY_PAGE_CODEC_ID = "v41-replay-page-v1"
@@ -42,8 +47,8 @@ class StoreLayout:
     build: CodecBuilder
 
 
-def _dense_codec_id(_config: Any) -> str:
-    return DENSE_CODEC_ID
+def _dense_codec_id(config: Any) -> str:
+    return DENSE_WINDOW_CODEC_ID if swa_pool_pages(config) else DENSE_CODEC_ID
 
 
 def _m3_codec_id(config: Any) -> str:
@@ -154,6 +159,7 @@ class StoreLayouts:
 
 __all__ = [
     "DENSE_CODEC_ID",
+    "DENSE_WINDOW_CODEC_ID",
     "KIMI_K3_CODEC_ID",
     "REPLAY_PAGE_CODEC_ID",
     "STORE_LAYOUTS",
