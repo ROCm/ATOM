@@ -615,7 +615,22 @@ the pools' `masters`, and the key rule's `namespace`, `chunk_tokens` and `world`
 with `min_load_tokens`, the threshold the engine resolved (`OFFLOAD_MIN_LOAD_TOKENS`
 when set, else the Store's own 512), and `chain_check`, the hex
 digest of the first chunk of tokens `0..chunk_tokens`, by which a router checks
-that it computes the same keys.
+that it computes the same keys. A server whose ranks keep their blocks in a
+shared UMBP L1 pool (`umbp_pool`) also reports `kv_pool`, the same for every
+rank: `backend`, the UMBP server's `address`, the share `group` as the pools
+derive it when the setting is empty, `share_ratio` and `fetch`. Ranks on one
+node that report one `address` and `group` are a share group: a rank with
+`fetch` on copies the prefix it misses from the other pools of its group, so a
+router counts for it what its group holds. A rank with `fetch` off copies
+nothing in, but its pool still publishes its blocks, and a router counts them
+for the other ranks of its group. A rank with a `share_ratio` below 1 keeps
+some blocks private, and its events do not say which: a router counts none of
+its blocks for its group.
+The report carries no identity of the UMBP server itself, so a router takes one
+server a node and `address`: engines on one node that reach different servers
+at the same `address` (separate containers on the host network, each with its
+own server at the same socket path) must set different `group`s, or the router
+reads them as one share group.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
