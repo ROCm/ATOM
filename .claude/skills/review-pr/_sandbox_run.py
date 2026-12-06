@@ -42,7 +42,8 @@ What happened is in <status file> (not in the sandbox's reach), replaced whole a
 step: {"phase": "setup"}; {"phase": "running", "child_pid": N} once bwrap reports the
 agent started; {"phase": "done", "outcome": OUTCOME, "exit_code": N or null, "reason":
 "..."}, OUTCOME one of exited (the agent's own exit code), timed_out, setup_failed (the
-agent never started) and copy_back_failed. `outcome` reads it and prints the class the
+agent never started), sandbox_failed (this process failed while the agent ran; the agent
+is killed first) and copy_back_failed. `outcome` reads it and prints the class the
 run acts on (classify). Its exit code is the agent's when it exited, else 1; run_agent
 and sandbox_ok (_run_lib.sh, _sandbox.sh) decide from the record, and selftest.sh drives
 run_agent with records whose exit codes say otherwise. It runs under the runner's `python3`
@@ -117,9 +118,10 @@ def write_status(path, record):
 def classify(path):
     """The class of what the outcome record at `path` says happened: `agent:<code>`
     (the agent exited with that code), `timeout`, `killed` (the agent started and this
-    process was killed before it could say how it ended: the cgroup's OOM kill) or
-    `setup` (anything else: no record, an unreadable one, the agent never started, or
-    its directory not copied back)."""
+    process was killed before it could say how it ended: the cgroup's OOM kill, or the
+    run killing it) or `setup` (anything else: no record, an unreadable one, the agent
+    never started, this process failed while it ran, or its directory not copied
+    back)."""
     try:
         with open(path, encoding="utf-8") as fh:
             record = json.load(fh)
@@ -410,7 +412,7 @@ def main(argv):
         done["reason"] = f"{type(exc).__name__}: {exc}"
     finally:
         if not finished and sandbox.get("started"):
-            done["outcome"] = "copy_back_failed"
+            done["outcome"] = "sandbox_failed"
         try:
             undo(sandbox, own)
             undone = True

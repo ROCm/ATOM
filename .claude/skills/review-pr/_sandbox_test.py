@@ -242,6 +242,10 @@ def test_a_python_older_than_it_needs_is_setup(stubbed, monkeypatch, capsys):
             '{"phase": "done", "outcome": "copy_back_failed", "exit_code": null, "reason": ""}',
             "setup",
         ),
+        (
+            '{"phase": "done", "outcome": "sandbox_failed", "exit_code": null, "reason": ""}',
+            "setup",
+        ),
     ],
 )
 def test_the_class_is_the_records(text, want, tmp_path):
@@ -306,7 +310,7 @@ def test_a_failure_of_its_own_while_the_agent_runs_ends_the_agent(stubbed, monke
     assert time.monotonic() - t0 < 2
     time.sleep(3)  # the agent's next step was due 2 seconds in
     assert not late.exists()
-    assert record(status)["outcome"] == "copy_back_failed"
+    assert record(status)["outcome"] == "sandbox_failed"
     assert _sandbox_run.classify(status) == "setup"
 
 

@@ -38,7 +38,7 @@ The PR's files are git's: `--numstat -z` and `--name-status -z` name every path 
 git stores it, a space or a non-ASCII byte included. scope.json carries that list
 (`files`: path -> status, additions, deletions), and it is the run's one list of the
 PR's files: triage.py gives each of them its tier and reads its lines and blobs from
-git (entry, blob), fetch.sh's head_images checks them out (head-paths), and _panel.py
+git (entry, blob), fetch.sh's head_images writes their head blobs (head-images), and _panel.py
 takes a finding's file scope from it. facts() reads pr.diff through `git apply --numstat
 -z`, to compare it with git's lists; triage.py never opens it (triage_test.py).
 
@@ -440,28 +440,40 @@ def record(work, root):
     return 0
 
 
-def head_paths(work):
-    """scope.json's files that are in the PR's head tree -- every status but git's `D`
-    (a rename by its destination, as scope.json keys it) -- each NUL-terminated on
-    stdout, for `git checkout-index -z --stdin`; exit 1 when git could not name them."""
+def head_images(work, dest):
+    """Write each of scope.json's files at the PR's head (every status but git's `D`, a
+    rename by its destination) under `dest`, as the blob git holds: no attribute, filter
+    or config of the PR's or the runner's converts it, and a symbolic link is a file
+    holding its target. A path the head tree holds no blob at fails (ScopeError); a
+    submodule is passed over. Exit 1 when git could not name the files."""
     kept = json.loads((pathlib.Path(work) / RECORD).read_text(encoding="utf-8"))
     if kept.get("files") is None:
         return 1
-    data = b"".join(
-        p.encode("utf-8", "surrogateescape") + b"\0"
-        for p, change in kept["files"].items()
-        if change["status"] != "D"
-    )
-    sys.stdout.buffer.write(data)
+    root, head = kept["root"], kept["head"]
+    for path, change in kept["files"].items():
+        if change["status"] == "D":
+            continue
+        found = entry(root, head, path)
+        if found is None or found[1] not in ("blob", "commit"):
+            raise ScopeError(f"{path!r} is in no blob at head {head}")
+        if found[1] == "commit":
+            continue
+        out = pathlib.Path(dest) / path
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(git(root, "cat-file", "blob", found[2]))
     return 0
 
 
 def main(argv):
-    """record <work> <root> | head-paths <work>."""
+    """record <work> <root> | head-images <work> <dest>."""
     if len(argv) == 3 and argv[0] == "record":
         return record(argv[1], argv[2])
-    if len(argv) == 2 and argv[0] == "head-paths":
-        return head_paths(argv[1])
+    if len(argv) == 3 and argv[0] == "head-images":
+        try:
+            return head_images(argv[1], argv[2])
+        except ScopeError as exc:
+            print(f"head images: {exc}", file=sys.stderr)
+            return 3
     print(main.__doc__, file=sys.stderr)
     return 2
 

@@ -110,6 +110,7 @@ def test_the_hostile_pr_is_read_whole(hostile, tmp_path):
         "atom/fast path.py",
         "atom/café.py",
         "link.py",
+        ".gitattributes",
     }
     assert "N6" in facts["rules"] and "self-described-workaround" in facts["families"]
     symbols = out["symbols.txt"].decode()
@@ -129,17 +130,17 @@ def test_the_hostile_pr_is_read_whole(hostile, tmp_path):
 def scope_of(tmp_path, base, head):
     work = scoped_pr.scoped_trees(tmp_path, base, head)
     scope = json.loads((work / "scope.json").read_text(encoding="utf-8"))
-    merged = (
-        scoped_pr.git(
-            scope["root"],
-            "merge-tree",
-            "--write-tree",
-            scope["merge_base"],
-            scope["head"],
-        )
-        .decode()
-        .split()[0]
+    out = scoped_pr.git(
+        scope["root"],
+        "merge-tree",
+        "--write-tree",
+        "-z",
+        scope["merge_base"],
+        scope["head"],
     )
+    merged = out.split(b"\0")[
+        0
+    ].decode()  # the first -z field, as applies_check reads it
     return work, scope, merged
 
 
@@ -168,6 +169,7 @@ PKG = {
         ("from .a import f", 1, []),
         ("from .cond import Y", 1, []),
         ("from ...x import f", 0, ["its dots climb out of the tree"]),
+        ("from ..atom.a import f", 0, ["its dots climb out of the tree"]),
         ("import atom.gone", 1, ["module 'atom.gone' is not in the merged tree"]),
         ("from atom.ns import m", 1, []),
         (
@@ -272,3 +274,19 @@ def test_expand_reads_the_rules_rules_json_names(tmp_path):
     facts.write_text(json.dumps({"rules": ["ZZ9"]}), encoding="utf-8")
     got = subprocess.run(argv, capture_output=True, text=True, check=False)
     assert got.returncode == 1 and "MISSING-RULE-TEXT: ZZ9" in got.stderr
+
+
+@pytest.mark.parametrize(
+    "path, fires",
+    [
+        ("atom/model_ops/k.py", True),
+        ("tests/test_k.py", False),
+        ("atom/ops/tests/test_k.py", False),
+        ("atom/ops/test_k.py", False),
+        ("atom/configs/k.py", False),
+    ],
+)
+def test_a_launch_knob_in_a_test_is_no_hardcoded_knob(path, fires):
+    """T8's test exemption is _atom_triage's test kind, wherever the test lives."""
+    files = {path: {"add": ["    num_warps = 4"]}}
+    assert triage.hardcoded_launch_knob(files) is fires

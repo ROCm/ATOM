@@ -98,7 +98,7 @@ if sandbox_env; then
 else
   echo "  ❌ the sandbox has no environment to start from (HOME unset or /)"; bad=$((bad+1))
 fi
-rm -rf "$_sbx_dir" "$_sbx_dir.status.json"
+rm -rf "$_sbx_dir" "$_sbx_dir.status"
 
 echo "[persistence]"
 # Match the runner registered for THIS repo. A box registered for several repos lists several

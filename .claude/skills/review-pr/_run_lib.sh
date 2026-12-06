@@ -198,8 +198,9 @@ fetch_failed() {  # <fetch.sh's exit code>
 # happened to an attempt is its sandbox's outcome record (<status file>, _sandbox_run.py
 # `outcome`), never its exit code, which the agent and every layer between can set:
 # `agent:<code>` the agent exited with that code; `timeout`; `setup` (the sandbox did not
-# start the agent, or did not copy its directory back: the runner's); `killed` (past the
-# sandbox's memory or task bound). Only an agent's own failure is retried, up to
+# start the agent, failed while it ran, or did not copy its directory back: the runner's);
+# `killed` (_sandbox_run.py itself ended while the agent ran: the scope's OOM kill past
+# ATOM_SANDBOX_MEMORY, or the run being killed). Only an agent's own failure is retried, up to
 # ATOM_REVIEW_RETRIES (default 2) attempts -- a slow generation is slow again, and a
 # sandbox the same on a retry -- and an attempt succeeds when the agent exited 0 and left
 # a non-empty output file.
@@ -237,8 +238,8 @@ run_agent() {  # <label> <prompt-file> <out-file> <cause file> <state dir> <stat
 
 # Triage an agent failure by its class (run_agent's cause). A timeout is this pipeline's own
 # budget, not a backend fault, so it routes to flow -- a review that needs longer must never
-# page the model owner. Nor does a sandbox that failed (the runner's: env) or an agent killed
-# at its bounds (the agent's own resources: flow).
+# page the model owner. Nor does a sandbox that failed (the runner's: env) or one killed
+# while its agent ran (the agent's memory, or the run itself: flow).
 agent_fail() {  # <label> <class> <exit-code-for-a-backend-fault>
   case "$2" in
     budget)
@@ -246,9 +247,9 @@ agent_fail() {  # <label> <class> <exit-code-for-a-backend-fault>
     timeout)
       fail flow 6 "the $1 did not finish within ATOM_AGENT_TIMEOUT=${ATOM_AGENT_TIMEOUT}s, so the review is withheld (nothing unverified is posted); the backend answered normally -- raise it in the runner .env and re-comment to retry" ;;
     setup)
-      fail env 9 "the $1's sandbox did not start it or its directory was not copied back (the reason is in its log under .sandbox/); not a backend fault, not retried, and nothing is posted -- RUNNER-SETUP.md 'Agent sandbox'" ;;
+      fail env 9 "the $1's sandbox did not start it, failed while it ran, or did not copy its directory back (the reason is in its log under .sandbox/); not a backend fault, not retried, and nothing is posted -- RUNNER-SETUP.md 'Agent sandbox'" ;;
     killed)
-      fail flow 6 "the $1 was killed past its sandbox's ATOM_SANDBOX_MEMORY or ATOM_SANDBOX_TASKS bound; not a backend fault, not retried, and nothing is posted" ;;
+      fail flow 6 "the $1's sandbox was killed while it ran: past its ATOM_SANDBOX_MEMORY bound (an OOM kill takes the whole scope), or the run itself was stopped; not a backend fault, not retried, and nothing is posted" ;;
   esac
   fail glm "$3" "the GLM $1 failed -- the backend errored or returned nothing"
 }

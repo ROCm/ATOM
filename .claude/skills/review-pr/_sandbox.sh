@@ -80,7 +80,8 @@ sandbox_env() {
 }
 
 # The argv that runs a command in an agent's sandbox: SBX, and its outcome record,
-# SBX_STATUS (<own dir>.status.json, beside the directory, never in the sandbox). Append
+# SBX_STATUS (<own dir>.status/outcome.json: a directory beside it, so no copy of the
+# run's top-level files takes it, never in the sandbox). Append
 # the command to SBX. SBX_MODEL, when set ("<host> <port>", sandbox_model), is a sandbox
 # with no network of its own: _sandbox_run.py gives it a namespace holding a loopback
 # alone, its one way out a relay to that model endpoint (_sandbox_net.py), and no proxy
@@ -101,7 +102,7 @@ sandbox_argv() {  # <own dir> <agent root> <seconds> [<read-only tree>...]
   # OOMPolicy=kill: an OOM kill in the scope kills all of it (memory.oom.group),
   # _sandbox_run.py included, whose record then says the agent was killed; the default
   # for a scope, stop, would TERM it and look like any failure.
-  SBX_STATUS="$own.status.json"
+  SBX_STATUS="$own.status/outcome.json"; mkdir -p "$own.status"
   SBX=(systemd-run --user --scope --quiet --collect
        -p MemoryMax="$mem" -p MemorySwapMax=0 -p TasksMax="$tasks" -p OOMPolicy=kill --
        env -i "${envs[@]}"

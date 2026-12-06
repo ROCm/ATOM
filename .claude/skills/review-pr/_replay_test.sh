@@ -103,12 +103,35 @@ check "a commit git cannot read is no answer, not stale" \
   "$(applies_of "$QCLEAN" eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee)" "None False"
 check "a PR already merged into the merge target applies, and says it is merged" \
   "$(applies_of "$QAFTER" "$QPR" "$QM")" "True True"
+merged_tree_of() {  # <base> <head> -> the type git gives applies.json's merged_tree, or None
+  local w; w=$(mktemp -d "$T/mt.XXXX")
+  { printf 'WORK=%s\nPROJECT_ROOT=%s\nBASE_SHA=%s\nHEAD_SHA=%s\nMERGE_SHA=\n' "$w" "$Q" "$1" "$2"
+    printf '. %q\napplies_check >/dev/null\n' "$S/_fetch_lib.sh"
+  } | bash
+  python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["merged_tree"])' "$w/applies.json" \
+    | { read -r t; [ "$t" = None ] && echo None || git -C "$Q" cat-file -t "$t"; }
+}
+check "a clean merge records git's merged tree" "$(merged_tree_of "$QCLEAN" "$QPR")" "tree"
+check "a conflict records none" "$(merged_tree_of "$QCONF" "$QPR")" "None"
+stubbed_tree_of() {  # <git stand-in for merge-tree, as a shell function body> -> merged_tree's type
+  local w; w=$(mktemp -d "$T/ms.XXXX")
+  { printf 'WORK=%s\nPROJECT_ROOT=%s\nBASE_SHA=%s\nHEAD_SHA=%s\nMERGE_SHA=\n' "$w" "$Q" "$QCLEAN" "$QPR"
+    printf 'git() { case " $* " in *" merge-tree "*) %s ;; *) command git "$@" ;; esac; }\n' "$1"
+    printf '. %q\napplies_check >/dev/null\n' "$S/_fetch_lib.sh"
+  } | bash
+  python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["merged_tree"])' "$w/applies.json" \
+    | { read -r t; [ "$t" = None ] && echo None || git -C "$Q" cat-file -t "$t"; }
+}
+check "a warning git writes on stderr is not taken for the merged tree" \
+  "$(stubbed_tree_of 'echo "warning: x" >&2; command git "$@"')" "tree"
+check "a first field that is not a tree is no merged tree" \
+  "$(stubbed_tree_of 'printf "not-a-tree\0"')" "None"
 
-# The head images the agents read ($WORK/head, head_images) are git's checkout of the head
-# tree: on a PR where a directory became a file (x/y -> x), a file is renamed, one deleted,
+# The head images the agents read ($WORK/head, head_images) are the head's blobs, as git
+# holds them: on a PR where a directory became a file (x/y -> x), a file is renamed, one deleted,
 # one named with a space or a non-ASCII byte and a symbolic link to /etc/passwd added, the
 # head holds exactly the files at head, the link as a file holding its target, and the
-# fetch goes on.
+# fetch goes on; a .gitattributes of the PR's rewrites nothing.
 H="$T/hostile"
 HW=$(python3 "$S/testdata/scoped_pr.py" "$H" --hostile)
 HHEAD=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["headRefOid"])' "$HW/pr_meta.json")
@@ -122,10 +145,11 @@ check "the head holds exactly the PR's files at head" \
 import json, os, sys
 r = sys.argv[1]
 print(json.dumps(sorted(os.path.relpath(os.path.join(d, f), r) for d, _, fs in os.walk(r) for f in fs), ensure_ascii=False))' "$HW/head")" \
-  '["atom/café.py", "atom/fast path.py", "link.py", "r2.py", "x"]'
+  '[".gitattributes", "atom/café.py", "atom/fast path.py", "link.py", "r2.py", "x"]'
 check "a link is a file holding its target, never followed" \
   "$([ -L "$HW/head/link.py" ] && echo link || cat "$HW/head/link.py")" "/etc/passwd"
-check "the file where a directory was is the head's" "$(cat "$HW/head/x")" "a file where a directory was"
+check "the file where a directory was is the head's blob, no attribute applied" "$(cat "$HW/head/x")" \
+  'a file where a directory was $Id$'
 # And a path git cannot check out at head (here a deleted file the list calls modified)
 # fails head_images, and so the fetch: no head with a file silently missing.
 python3 -c '

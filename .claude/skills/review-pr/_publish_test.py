@@ -474,6 +474,12 @@ def test_a_body_that_cannot_fit_is_refused_not_posted_over_the_cap():
         _publish.capped("9999", ["Review: x"], ["y" * 10], ["- z"], end)
 
 
+def test_an_over_long_payload_is_said_not_raised(report, gh, capsys):
+    write_report(report, verdict(FINDINGS, notes=["n" * (_panel.BODY_CAP + 1)]))
+    assert _publish.main(["9999", "--payload"]) == 0
+    assert "no payload: the review body is" in capsys.readouterr().out
+
+
 def test_an_over_long_review_deletes_its_pending_review(report, gh, capsys):
     v = verdict(FINDINGS, notes=["n" * (_panel.BODY_CAP + 1)])
     write_report(report, v)
