@@ -2380,11 +2380,14 @@ class Config:
     # Trailing positions the per-request state holds, when that is all it
     # holds: a forward starting at least this far before a prompt's end has
     # written the whole state by that end, so a resume there needs no checkpoint
-    # behind it (`BlockManager._joint_kv_boundary`); none is kept before it has
-    # (`Sequence.state_rebuilt_until`). 0 = the state is the request's
+    # behind it (`BlockManager._joint_kv_boundary`). 0 = the state is the request's
     # history and must be restored. Set by the model, not a flag: the ring of a
     # DSpark draft window kept as per-request state (`draft_window.py`).
     state_rebuild_tokens: int = 0
+    # Of that state, the rows a resume reads back from a checkpoint: no checkpoint
+    # of a rebuilt state is kept before its forward wrote that many past the
+    # boundary (`Sequence.state_rebuilt_until`). 0 with `state_rebuild_tokens` 0.
+    state_read_tokens: int = 0
     # DeepSeek-V4.1 encoder SWA bounded replay: a prefix hit keeps no state
     # checkpoint and rebuilds it by recomputing the window rows below the hit
     # (`--encoder-swa-bounded-replay`). On by default;
@@ -3581,9 +3584,13 @@ class Config:
 
             self.state_replay_tokens = state_replay_tokens(self)
 
-        from atom.spec_decode.draft_window import state_rebuild_tokens
+        from atom.spec_decode.draft_window import (
+            state_read_tokens,
+            state_rebuild_tokens,
+        )
 
         self.state_rebuild_tokens = state_rebuild_tokens(self)
+        self.state_read_tokens = state_read_tokens(self)
 
         self._validate_mixed_prefill_decode()
 

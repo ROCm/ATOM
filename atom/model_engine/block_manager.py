@@ -124,8 +124,9 @@ class JointBoundaryDecision:
     STATE leg came from (HBM image vs. an image-sized H2D), decided here because
     it is a read of the same cache state the boundary was computed against.
     `state_rebuilt` means there is no image at all: the forward from the
-    boundary has written the whole state `Config.state_rebuild_tokens`
-    positions on (`Sequence.state_rebuilt_until`), by the prompt's end.
+    boundary has written the whole state by the prompt's end, and what a resume
+    reads of it `Config.state_read_tokens` past the boundary
+    (`Sequence.state_rebuilt_until`).
     """
 
     boundary_tokens: int = 0
@@ -264,6 +265,7 @@ class BlockManager:
         self.min_final_prefill_rows = getattr(config, "min_final_prefill_rows", 0)
         self.state_replay_tokens = getattr(config, "state_replay_tokens", 0)
         self.state_rebuild_tokens = getattr(config, "state_rebuild_tokens", 0)
+        self.state_read_tokens = getattr(config, "state_read_tokens", 0)
         self.enable_prefix_caching = config.enable_prefix_caching
         # Each seq's prompt-block hash chain, as `(cache_seed, chain)`
         # (`_prompt_hashes`). Content hashes only: pool hits and resource fit
@@ -1254,8 +1256,8 @@ class BlockManager:
         seq.offload_joint.boundary_hash = decision.boundary_hash
         seq.offload_joint.state_rebuilt = decision.state_rebuilt
         if decision.state_rebuilt:
-            seq.state_rebuilt_until = (
-                decision.boundary_tokens + self.state_rebuild_tokens
+            seq.state_rebuilt_until = decision.boundary_tokens + (
+                self.state_read_tokens or self.state_rebuild_tokens
             )
         seq.offload_joint.kv_tokens = decision.kv_tokens
         seq.offload_joint.claim_tokens = decision.claim_tokens
@@ -3570,8 +3572,8 @@ class BlockManager:
         that nothing will ever resume from. A decode boundary (`snapshot_step`
         >= 0) is kept only by a class whose `decode_keep` is not `KEEP_NONE`.
 
-        Nothing below `seq.state_rebuilt_until`: the prefill from a rebuilt
-        boundary has not yet written the whole state there.
+        Nothing below `seq.state_rebuilt_until`: there a resume would read rows
+        the prefill from a rebuilt boundary has not written.
 
         The position must be exact. A checkpoint holds state as of the forward's
         last token, so a forward that overshoots a rung is ahead of the hash it

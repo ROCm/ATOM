@@ -125,6 +125,16 @@ def state_rebuild_tokens(config: Any) -> int:
     return window.ring_tokens
 
 
+def state_read_tokens(config: Any) -> int:
+    """Rows a resume reads back from a checkpoint of that rebuilt state
+    (`Config.state_read_tokens`), or 0 with `state_rebuild_tokens` 0: the
+    draft's window. A checkpoint sits on a block boundary, which is on the
+    `read_page` grid, so the read starts exactly `window` rows back."""
+    if not state_rebuild_tokens(config):
+        return 0
+    return draft_window(config).window
+
+
 def draft_window_refusal(config: Any) -> str | None:
     """Why `config` cannot keep its draft's window as per-request state, or None."""
     if windowed_draft(config) is None:
@@ -169,6 +179,7 @@ __all__ = [
     "DraftWindow",
     "draft_window",
     "draft_window_refusal",
+    "state_read_tokens",
     "state_rebuild_tokens",
     "windowed_draft",
 ]

@@ -686,12 +686,20 @@ def test_a_prefill_rebuilds_the_state_by_writing_the_ring():
     assert dw.state_rebuild_tokens(_config(on=False)) == 0
 
 
+def test_a_resume_reads_back_the_window_of_a_rebuilt_state():
+    """A checkpoint is on a block boundary, on the window's read page grid."""
+    assert M31.block_size % M31.read_page == 0 and M31.window % M31.read_page == 0
+    assert dw.state_read_tokens(_config()) == M31.window < M31.ring_tokens
+    assert dw.state_read_tokens(_config(on=False)) == 0
+
+
 @pytest.mark.parametrize("model_type", sorted(STATE_MODEL_TYPES))
 def test_a_target_holding_its_own_state_rebuilds_none(model_type):
     """A fresh slot holds none of the target's history."""
     config = _config(model_type=model_type)
     assert dw.draft_window(config) == M31
     assert dw.state_rebuild_tokens(config) == 0
+    assert dw.state_read_tokens(config) == 0
 
 
 def test_the_draft_keeps_its_pages_by_default():

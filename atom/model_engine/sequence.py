@@ -457,10 +457,11 @@ class Sequence:
         # forwards in flight the slot has moved on by then.
         self.scheduled_checkpoint_pos = 0
         # A rebuilt boundary (`OffloadJointRecord.state_rebuilt`) plus
-        # `Config.state_rebuild_tokens`: where the prefill from it has written
-        # the whole state. Below it the fresh slot still holds its previous
-        # occupant's rows, so no checkpoint is cut or kept there. Outlives the
-        # joint record, which the load's completion clears. 0 = no rebuild.
+        # `Config.state_read_tokens`: from here a resume reads only rows the
+        # prefill from that boundary wrote. Below it a resume would read the
+        # fresh slot's previous occupant's rows, so no checkpoint is cut or kept
+        # there. Outlives the joint record, which the load's completion clears.
+        # 0 = no rebuild.
         self.state_rebuilt_until = 0
         self.prefix_cache_hit_tokens = 0
         # True iff this seq is mid-prefill (chunked prefill produced KV for
