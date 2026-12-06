@@ -5,10 +5,11 @@
 validation triage fetch.sh runs (`python3 _atom_triage.py validation ...`): whether the PR
 needs runtime evidence, and the one test target a validator would run.
 
-One classifier, `kind(path)`: its type (prose, test, build or product) and its areas
-(AREAS: the directories and names a family is keyed on). Every reader of a PR's paths
-in this skill's triage asks it -- triage.py's families, tiers, depth and K family, and
-the validation triage (runtime = build or product); nothing else classifies a path.
+One classifier, `kind(path)`: its type (prose, test, build or product), its areas
+(AREAS: the directories and names a family is keyed on) and its top-level directory.
+Every reader of a PR's paths in this skill's triage asks it -- triage.py's families,
+tiers, depth and K family, and the validation triage (runtime = build or product, and its
+test target); nothing else classifies a path.
 
 - prose is an allowlist: `.md` and `.rst` anywhere, and a `.txt` in a docs directory,
   never a requirements file. Every other path is code, wherever it lives: a `.py` or
@@ -23,15 +24,14 @@ the validation triage (runtime = build or product); nothing else classifies a pa
   exactly (BUILD_NAMES) or by an fnmatch pattern (BUILD_PATTERNS), never by prefix.
 - product: the rest.
 - areas: every AREAS entry one of whose fnmatch patterns the path matches (`*` crosses
-  `/`). `skill-source` (`.claude/`) is this skill's own kind of code: its type is decided
-  as for any path (a `.py` there is product code), and triage.py's content families do
-  not read its lines, because the skill quotes the very tokens they look for.
+  `/`), and every NAME_AREAS entry one of whose patterns the path's file name matches.
+- top: the path's first component (`atom` for `atom/x.py`; a top-level file's own name).
 
 K1 K2 go to every PR, K5 K8 to every PR that changes code, and K3 K4 K6 K7 K9 K10 to
 every PR that changes product code; the reviewer decides whether each one applies.
-triage.py emits the families (its `hit` lines are what MAPPING.md is generated from)
-and asks this module only whether each condition holds, for rules.txt's `depth:` line,
-and to write the same facts as rules.json.
+triage.py's FAMILIES table says which rules each family carries and which kinds of path
+derive it (MAPPING.md is rendered from that table); this module says what kind each path
+is, decides rules.txt's `depth:` line, and writes the same facts as rules.json.
 """
 
 import fnmatch
@@ -60,7 +60,8 @@ BUILD_NAMES = frozenset(
 )
 BUILD_PATTERNS = (*REQUIREMENTS, "Dockerfile.*", "*.dockerfile", "*.cmake", "*.patch")
 CI_DIR = ".github/"
-# Families that put a kernel, a dispatch or a Tier 1/2 file in the diff.
+# Families that put a kernel, a dispatch or a Tier 1/2 file in the diff -- or, decided
+# by path alone, may: every code change under atom/ derives dispatch-change, so it is Deep.
 DEEP_FAMILIES = frozenset(
     (
         "tier1-every-request",
@@ -149,36 +150,31 @@ AREAS = (
     ),
     ("env-registry", ("atom/utils/envs.py",)),
     ("common-path", ("atom/model_ops/*", "atom/model_engine/*", "atom/spec_decode/*")),
-    (
-        "triton",
-        (
-            "atom/model_ops/fla_ops/*",
-            "atom/model_ops/v4_kernels/*",
-            "atom/model_ops/attentions/*",
-            "atom/model_ops/deepseek_v41/*",
-            "atom/model_ops/qwen4_exp/*",
-            "atom/model_ops/minimax_m3/*",
-            "atom/model_ops/kimi_k3/*",
-            "atom/plugin/vllm/*",
-        ),
-    ),
+    # Any Python file under atom/ may hold a Triton kernel: on main (2026-12) 180 of them
+    # do, spread over atom/{model_ops,models,plugin,kv_transfer,distributed,spec_decode,
+    # quantization,utils}/ -- no directory list decides it, so none is kept.
+    ("triton", ("atom/*.py",)),
     ("process-env-module", ("atom/process_env.py",)),
-    ("configs", ("*/configs/*",)),
     (
         "temp-script",
         ("*.sh", "runperf*", "*/runperf*", "test_local_*", "*/test_local_*"),
     ),
     ("python", ("*.py",)),
-    ("kernel-source", ("*.py", "*.cu", "*.cuh", "*.hip")),
-    ("skill-source", (".claude/*",)),
+    # The validation target's tree (ATOM's tests live under tests/), and benchmarks in it.
+    ("tests-tree", ("tests/*",)),
+    ("benchmarks", ("benchmarks/*", "*/benchmarks/*")),
 )
+# Areas decided by the file name alone (fnmatch over the last component).
+NAME_AREAS = (("test-module", ("test_*.py",)),)
 
 
 class Kind(NamedTuple):
-    """A path's type ('prose', 'test', 'build' or 'product') and its AREAS names."""
+    """A path's type ('prose', 'test', 'build' or 'product'), its AREAS and NAME_AREAS
+    names, and its top-level directory."""
 
     type: str
     areas: frozenset
+    top: str
 
 
 def _named(path, names, patterns):
@@ -187,8 +183,7 @@ def _named(path, names, patterns):
 
 
 def is_prose(path):
-    """On the allowlist above. Prose quotes the tokens it is about; triage.py's
-    content scan skips it."""
+    """On the allowlist above."""
     p = pathlib.PurePosixPath(path)
     if _named(path, (), REQUIREMENTS):
         return False
@@ -217,13 +212,14 @@ def _type(path):
 
 
 def kind(path):
-    """The path's Kind: its type and the AREAS it is in."""
+    """The path's Kind: its type, the areas it is in, and its top-level directory."""
+    parts = pathlib.PurePosixPath(path).parts
     areas = frozenset(
         name
         for name, patterns in AREAS
         if any(fnmatch.fnmatchcase(path, p) for p in patterns)
-    )
-    return Kind(_type(path), areas)
+    ) | frozenset(name for name, patterns in NAME_AREAS if _named(path, (), patterns))
+    return Kind(_type(path), areas, parts[0])
 
 
 def text_only(paths):
@@ -286,14 +282,9 @@ RUNTIME = ("build", "product")
 
 
 def is_candidate_target(path):
-    """A test file under tests/ (ATOM's tree is flat there), benchmarks excluded."""
-    name = pathlib.PurePosixPath(path).name
-    return (
-        path.startswith("tests/")
-        and "/benchmarks/" not in f"/{path}"
-        and name.startswith("test_")
-        and name.endswith(".py")
-    )
+    """A test module (`test_*.py`) under tests/, benchmarks excluded: kind()'s areas."""
+    areas = kind(path).areas
+    return {"tests-tree", "test-module"} <= areas and "benchmarks" not in areas
 
 
 def reached_tests(project_root, paths):

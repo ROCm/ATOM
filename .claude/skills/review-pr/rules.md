@@ -549,10 +549,10 @@ source of truth"); ATOM#2510 (new `ATOM_MHC_GLUON_POST_PRE` env-var — closed,
 fix should be in aiter side"). ATOM#987 is the same boundary one layer up (a CI
 job, not a kernel): closed as "wrong repo... the intent is a downstream CI check
 in ROCm/aiter."
-Scoped to **new files only**: ATOM has 116 existing Triton kernel files, and a
-trigger on every edit to any of them would fire on nearly every Triton PR in the
-repo for no reason connected to this defect — editing an existing, already-ATOM-
-resident kernel is not the thing these closures are about. The trigger is a
+Derived for every product-code change under `atom/` (by path: whether a file holds a
+kernel is in its text), but the finding is about **new** files only: ATOM has 116
+existing Triton kernel files, and editing an existing, already-ATOM-resident kernel is
+not the thing these closures are about. The trigger is a
 **new** file (not a new function in an existing file) that is both self-contained
 (no call into `aiter.<fn>`/`from aiter import`) and implements a kernel primitive,
 OR a new `ATOM_*` env-var that switches between ATOM-side kernel variants for a
@@ -584,18 +584,12 @@ Real example (ATOM#1881, `atom/plugin/sglang/attention_backend/attention_gdn.py`
 ### G — Multi-Stream Synchronization
 _"Written on stream A, consumed on stream B — no sync between them."_
 
-**derive() trigger (both G1 and G1b).** Previously neither had one: confirmed by re-running
-`fetch.sh` on ATOM#1369, which derived `rules=5/25` with G1 absent even though it is the
-PR's own citation. The `stream-lifetime` family now fires on added lines that create or
-hand off a stream, or make a cross-stream lifetime promise explicit — `cuda.Stream(`,
-`.record_stream(`, `.wait_stream(`, `.set_stream(`, or `.to(..., non_blocking=True)` — and
-surfaces both rule bodies together, since a diff in this territory is exactly where the
-reviewer needs to check G1's sync-ordering question and G1b's record_stream-vs-wait_stream
-criterion side by side. Demonstrated firing on ATOM#2654 (`f08cd7f70`, the D2H citation
-below): `rules=7/27`, `[stream-lifetime] G1 G1b`. Still does not fire on #1369 itself (that
-PR's own diff does not touch any of the five regex shapes above; its hazard is a bare
-tensor handoff with no stream API call in the diff at all) — reported honestly rather than
-re-tuned to force a match on the PR that motivated the rule.
+**Derived (both G1 and G1b)** for every code change under `atom/`: the `stream-lifetime`
+family is keyed on the path, not on the diff's text. A scan of added lines for stream API
+calls missed G1's own citation, ATOM#1369, whose hazard is a bare tensor handoff with no
+stream call in the diff at all. What to look for is below: a stream created or handed off
+(`cuda.Stream(`, `.record_stream(`, `.wait_stream(`, `.set_stream(`, `.to(...,
+non_blocking=True)`), or a tensor produced on one stream and consumed on another.
 
 **G1 — Missing HIP/CUDA stream synchronization** 🔴
 HIP/CUDA streams execute concurrently by default. A tensor produced on stream A and consumed by a kernel on stream B without an explicit sync between them causes the consumer to read garbage — no crash, no error, silent wrong output.
@@ -628,20 +622,19 @@ _"`ScheduledBatch` is a snapshot, not a scratchpad."_
 `atom/model_engine/scheduler.py` docstrings `ScheduledBatch` as an "Immutable snapshot of sequences selected for a single forward pass," and `model_runner.py` holds `self.prev_batch: ScheduledBatch | None` across steps so a later step can inspect what an earlier one actually ran. An in-place mutation after capture (`.append()`/`.extend()`/`+=`/`-=`/`.add_()`/`.fill_()`/slice-assignment on a `batch.*` or `prev_batch.*` field) corrupts what `prev_batch` thinks it holds instead of producing a fresh value — the same failure mode sglang's own `ScheduledBatch` equivalent hit before it adopted an out-of-place-mutation rule.
 Trigger: a diff calls `.append(`, `.extend(`, `.add_(`, `.fill_(`, or slice/index-assigns a field of a `batch` or `prev_batch` object, or does `batch.<field> +=`/`-=`, instead of rebinding to a new value.
 Source: sglang `.claude/rules/schedule-batch-out-of-place-mutation.md`, adapted to ATOM's `ScheduledBatch`. Borrowed, not ATOM-native — no ATOM PR citation yet.
-**Trigger never demonstrated firing on a real PR.** This is a stronger statement than "no
-ATOM PR citation yet" above (which is about evidence for the defect, not about whether the
-wiring fires): across two increments, nobody has produced a real ATOM diff, open or closed,
-merged or not, that trips this trigger — only the regex has been checked against synthetic
-cases. Re-searched for this increment: `gh search prs`/`gh search issues` for
+**Defect shape never found in a real PR.** This is a stronger statement than "no
+ATOM PR citation yet" above: across two increments, nobody has produced a real ATOM diff,
+open or closed, merged or not, with this shape (H1 is derived for every code change under
+`atom/`, by path, so its appearing in a `rules=` line says nothing about the diff).
+Re-searched: `gh search prs`/`gh search issues` for
 "ScheduledBatch mutate"/"prev_batch mutated"/"immutable snapshot" (no relevant hits), and
 grepped the full tree for `batch.<field>.append(`/`.extend(`/`.add_(`/`.fill_(`/`prev_batch.
 <field> +=`/`-=` outside tests (one hit, `atom/plugin/register.py:1084`'s
 `forward_batch.positions.add_(1)` — a different object, SGLang's own `ForwardBatch`, not
-ATOM's `ScheduledBatch`, and not matched by this trigger's `batch`/`prev_batch` name scope
-anyway). Left wired (body + trigger + `ALL_RULES`) rather than dropped or parked in
-`UNREACHABLE_BY_DESIGN` — the trigger is reachable by design, just unexercised by any real
-diff found so far — but do not read H1 appearing in a `rules=` line as proof the mechanism
-has ever actually caught anything.
+ATOM's `ScheduledBatch`, and outside this trigger's `batch`/`prev_batch` name scope
+anyway). Kept derived rather than parked in `UNREACHABLE_BY_DESIGN` — the defect is
+possible by design, just not yet seen — but do not read H1 appearing in a `rules=` line
+as proof the rule has ever actually caught anything.
 → `🔴 [field] mutated in place on [batch/prev_batch] — rebind to a new value instead of mutating the captured snapshot`
 
 **H2 — Batch-consuming entry points must treat ScheduledBatch as read-only** ⚠️
@@ -823,11 +816,12 @@ The reviewer's standing objection to a special case is not that special cases ar
 that the PR stops at the symptom. A comment that calls its own code a workaround, a hack, or
 temporary is the author telling you where the real defect is — and the review's job is to ask
 why it is not fixed there instead.
-Trigger: an added **code comment** matching `workaround` / `work around` / `temporar*` /
-`for now` / `hack` / `WAR`. Comments only, not code and not the PR body: an author writing
-`# workaround for X` has stated the claim explicitly, while prose in a description is loose
-("works for now") and would roughly double the rate for no extra signal. Measured over 40
-merged PRs: 5% carry it in a comment, 7% in the title or body.
+Derived for every product-code change: whether a change stops at the symptom is the
+reviewer's question for any of them, and a comment saying so is only the case the author
+admitted. Look for: an added comment calling the code a `workaround` / `work around` /
+`temporar*` / `for now` / `hack` / `WAR` (measured over 40 merged PRs: 5% carry one), and
+an unlabelled special case -- a branch on one model, shape or caller that patches where a
+value goes wrong instead of where it is made.
 Real example (ATOM#741, "[feat][breaking] Enable prefix caching by default", **CLOSED**).
 valarLip, verbatim: "i would like to fix it instead of workaround for special cases..". The PR
 was closed over exactly this, which is the strongest form the objection takes — not a change
@@ -893,9 +887,11 @@ Triton kernel call site, bypassing `_kernel_config()`'s own heuristic entirely f
 one launch. A literal at a call site is invisible to whatever tuning process the config
 system represents — it will not be swept, and a later retune of the heuristic silently
 stops applying to this one call.
-Trigger: `hardcoded_launch_knob()` — a `waves_per_eu=`/`matrix_instr_nonkdim=`/`kpack=`/
-`num_stages=`/`num_warps=`/`num_ctas=` literal (not sourced from `config`/`cfg`/`tune`/
-`kwargs`/an uppercase constant) on an added line outside `configs/`, `op_tests/`, `tests/`.
+Trigger: a `waves_per_eu=`/`matrix_instr_nonkdim=`/`kpack=`/`num_stages=`/`num_warps=`/
+`num_ctas=` literal (not sourced from `config`/`cfg`/`tune`/`kwargs`/an uppercase constant),
+a typed default (`num_warps: int = 4`) and a keyword split over lines included, in product
+code: a literal in a JSON/CSV config is the config system working, a test pins a knob on
+purpose, and `tl.range(..., num_stages=N)` is loop pipelining depth, not a launch knob.
 → `⚠️ [knob]=[value] hardcoded at [location] instead of read from config — move it to the tuned config, or justify why this call site is exempt`
 
 **T6 — Grid / `program_id` axis disagreement** ⚠️

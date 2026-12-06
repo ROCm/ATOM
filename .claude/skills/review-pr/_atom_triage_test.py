@@ -20,7 +20,7 @@ import triage
 
 
 def files(path, added):
-    return {path: {"add": ["x"] * added, "added": added}}
+    return {path: {"added": added}}
 
 
 # One classifier, every reader: (path, its kind). The names a prefix rule got wrong
@@ -82,7 +82,7 @@ def test_one_classifier_decides_every_reader(path, want, tmp_path):
 
 # Every path classification triage.py's families read is kind()'s areas.
 AREAS = [
-    ("atom/config.py", {"atom", "tier1", "python", "kernel-source"}),
+    ("atom/config.py", {"atom", "tier1", "python", "triton"}),
     (
         "atom/model_ops/attentions/x.py",
         {
@@ -93,12 +93,11 @@ AREAS = [
             "engine",
             "triton",
             "python",
-            "kernel-source",
         },
     ),
-    (".claude/skills/review-pr/triage.py", {"skill-source", "python", "kernel-source"}),
-    (".claude/skills/review-pr/run_one.sh", {"skill-source", "temp-script"}),
-    ("atom/plugin/vllm/x.cu", {"atom", "plugin", "triton", "kernel-source"}),
+    (".claude/skills/review-pr/triage.py", {"python"}),
+    (".claude/skills/review-pr/run_one.sh", {"temp-script"}),
+    ("atom/plugin/vllm/x.cu", {"atom", "plugin"}),
     ("atom/kv_transfer/offload/x.txt", {"atom", "kv-transfer"}),
     ("atom/connectors/mooncake_x.txt", {"atom", "kv-transfer"}),
     (
@@ -111,14 +110,19 @@ AREAS = [
             "flydsl",
             "model-code",
             "python",
-            "kernel-source",
+            "triton",
         },
     ),
-    ("atom/process_env.py", {"atom", "process-env-module", "python", "kernel-source"}),
-    ("atom/utils/envs.py", {"atom", "env-registry", "python", "kernel-source"}),
-    ("atom/configs/k.py", {"atom", "configs", "python", "kernel-source"}),
+    ("atom/process_env.py", {"atom", "process-env-module", "python", "triton"}),
+    ("atom/utils/envs.py", {"atom", "env-registry", "python", "triton"}),
     ("runperf_x", {"temp-script"}),
     ("docs/a.md", set()),
+    ("tests/test_a.py", {"tests-tree", "test-module", "python"}),
+    ("tests/test_a/b.py", {"tests-tree", "python"}),
+    (
+        "tests/benchmarks/test_a.py",
+        {"tests-tree", "test-module", "benchmarks", "python"},
+    ),
 ]
 
 
@@ -128,9 +132,36 @@ def test_one_classifier_names_every_area(path, want):
     assert _atom_triage.kind(path).areas == frozenset(want)
 
 
-def test_the_skills_own_source_is_code_and_not_content_scanned(tmp_path):
-    """The skill's source is code (kind's type), and it quotes the tokens the content
-    families look for, so its added lines are not scanned: one answer, kind()'s."""
+@pytest.mark.parametrize(
+    "path, top",
+    [("atom/x.py", "atom"), ("setup.py", "setup.py"), ("a b/c/d.py", "a b")],
+)
+def test_one_classifier_names_the_top_level_directory(path, top):
+    """kind()'s `top`, what scattered-diff counts: the first path component."""
+    assert _atom_triage.kind(path).top == top
+
+
+@pytest.mark.parametrize(
+    "path, want",
+    [
+        ("tests/test_a.py", True),
+        ("tests/sub/test_a.py", True),
+        ("tests/test_a/b.py", False),
+        ("tests/benchmarks/test_a.py", False),
+        ("tests/a/benchmarks/test_a.py", False),
+        ("tests/test_a.txt", False),
+        ("atom/tests/test_a.py", False),
+        ("test_a.py", False),
+    ],
+)
+def test_a_candidate_target_is_kinds_answer(path, want):
+    """The validation target is a test module under tests/, no benchmark: kind()'s areas."""
+    assert _atom_triage.is_candidate_target(path) is want
+
+
+def test_the_skills_own_source_is_code_and_derives_by_its_path(tmp_path):
+    """The skill's source is code (kind's type); no atom/ family reads it, whatever its
+    lines quote: one answer, kind()'s."""
     assert _atom_triage.kind(".claude/skills/x/m.py").type == "product"
     _, facts = scoped(tmp_path, [".claude/skills/x/m.py"], line="x = cast(y, fp8)\n")
     assert "fp8-quant" not in facts["families"]
@@ -264,25 +295,16 @@ def test_a_finding_on_an_oddly_named_file_is_in_the_prs_scope(tmp_path):
     assert _panel.out_of_scope({"file": "atom/other.py", "class": "K4"}, rnd)
 
 
-def test_content_families_read_an_oddly_named_files_lines_from_git(tmp_path):
-    """A file's added lines are read from git's blobs, path by path: an fp8 cast in a
-    file named with a space still derives C1."""
-    _, facts = scoped(tmp_path, ODD[:1], line="x = cast(y, fp8)\n")
-    assert "C1" in facts["rules"]
-
-
-def test_a_files_added_lines_are_its_head_blobs_lines_the_base_lacks(tmp_path):
-    """new_lines: the lines of the path's head blob its base blob does not hold as
-    often, read from git's blobs of that path alone."""
-    work = scoped_pr.scoped(tmp_path, {ODD[0]: "x = 1\ny = 2\n", "atom/b.py": "z\n"})
-    kept = json.loads((work / "scope.json").read_text(encoding="utf-8"))
-    root, base, head = kept["root"], kept["merge_base"], kept["head"]
-    assert triage.new_lines(root, base, head, ODD[0]) == ["x = 1", "y = 2"]
+def test_an_oddly_named_files_families_are_its_paths(tmp_path):
+    """git's own name for a file with a space decides its families: under
+    atom/model_engine/ it derives C1 and N1."""
+    _, facts = scoped(tmp_path, ODD[:1], line="x = 1\n")
+    assert "C1" in facts["rules"] and "N1" in facts["rules"]
 
 
 def test_the_counts_are_gits_numstat_a_rename_included(tmp_path):
-    """A renamed file's lines read alone are its whole content; its added-line count,
-    the Coverage line's and the depth's, is git's numstat: the one line it changed."""
+    """A renamed file's added-line count, the Coverage line's and the depth's, is git's
+    numstat: the one line it changed, not its whole content."""
     root, git = tmp_path / "repo", scoped_pr.git
     git(tmp_path, "init", "-q", str(root))
     (root / "atom").mkdir()
@@ -299,7 +321,7 @@ def test_the_counts_are_gits_numstat_a_rename_included(tmp_path):
     kept = {"files": files, "root": str(root), "merge_base": base, "head": head}
     (tmp_path / "scope.json").write_text(json.dumps(kept), encoding="utf-8")
     got = triage.scoped_files(tmp_path / "scope.json")
-    assert len(got["atom/new.py"]["add"]) == 41 and got["atom/new.py"]["added"] == 1
+    assert got == {"atom/new.py": {"added": 1}}
     assert triage.coverage_text(got).startswith("1 files / 1 added lines")
 
 
