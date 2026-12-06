@@ -81,6 +81,9 @@ import stat
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _identity
+
 SEVERITY = {"red": "🔴", "warn": "⚠️", "nit": "📝", "pre-existing": "📝 Pre-existing:"}
 # Least to most severe: a tie between severities goes to the lower one.
 RANK = ("pre-existing", "nit", "warn", "red")
@@ -126,13 +129,12 @@ SEATS = "seats"
 # The fields of a finding the hidden block carries to the next round.
 CARRIED = ("id", "file", "side", "line", "sev", "class", "problem")
 # A carried finding's problem, and the card line of one still open or closed, is cut to
-# this many characters: the open findings ride in every later review's body, which
-# GitHub caps (_publish.py BODY_CAP), and only new findings can be cut from it there.
+# this many characters: the open findings ride in every later review's body.
 CARRY_PROBLEM = 300
-# What the still-open and closed lists and the hidden block may take of a review body
-# together; over it the gate is red and nothing is posted (a review that cannot carry
-# its own open findings is not one).
-CARRY_BUDGET = 30000
+# GitHub refuses a review body over 65536 characters, and with it the whole review.
+BODY_CAP = 60000
+# What of BODY_CAP the lines saying what was cut may take (_publish.capped).
+NOTE_RESERVE = 2000
 # What the vote makes of an open finding of the last round, by its own outcome.
 PRIOR_OUTCOME = {"posted": "open", "killed": "closed", "held": "undecided"}
 BALLOT = "ballot.jsonl"
@@ -592,6 +594,34 @@ def verdict_of(rnd, card, findings, held, priors, notes, carry):
     }
 
 
+def marker(pr, head):
+    """The line the bot writes in a review it posts, for a reader; nothing reads it."""
+    return f"{_identity.login()} review pr={pr} head={head}"
+
+
+def head_lines(v):
+    """The top of a review body: the Review line, what the PR does, Coverage, Scope,
+    Validation and the notes. Never cut."""
+    lines = [v.get("coverage"), v.get("scope"), v["validation"], *v.get("notes", [])]
+    return [v["review"], f"**{v['what']}**", *(x for x in lines if x)]
+
+
+def uncuttable(v):
+    """The end of a review body no cut may drop: the findings still open from an earlier
+    round, those closed this round, the marker and the hidden block the next round reads.
+    The gate budgets it with head_lines; _publish.build_body ends every body with it."""
+    parts = []
+    if v.get("still_open"):
+        parts.append("\n".join([STILL_OPEN, *v["still_open"]]))
+    if v.get("closed"):
+        parts.append("\n".join([CLOSED, *v["closed"]]))
+    parts.append(f"<!-- {marker(v['pr'], v['head'])} -->")
+    if v.get("carry"):
+        # Last, so the next round finds it after its one marker (carried).
+        parts.append(carry_line(v["carry"]))
+    return "\n\n".join(parts)
+
+
 def carry_line(data):
     """The hidden block. json.dumps emits `<` and `>` only inside strings, where they
     are written \\u003c and \\u003e, so neither marker can occur in its JSON."""
@@ -990,11 +1020,12 @@ def gate(work, sat):
     }
     v = verdict_of(rnd, card, posted, held, (still, closed), notes, carry)
     write_verdict(work, v)
-    carrying = len(carry_line(carry)) + sum(map(len, v["still_open"] + v["closed"]))
-    if carrying > CARRY_BUDGET:
+    fixed = len("\n\n".join([*head_lines(v), uncuttable(v)]))
+    if fixed > BODY_CAP - NOTE_RESERVE:
         print(
-            f"OPEN FINDINGS OVER BUDGET: the still-open and closed lists and the hidden "
-            f"block take {carrying} characters, over {CARRY_BUDGET} of a review body"
+            f"REVIEW BODY OVER BUDGET: what no cut may drop (the head lines, the still-open "
+            f"and closed lists, the marker and the hidden block) takes {fixed} characters, "
+            f"over {BODY_CAP - NOTE_RESERVE} of a review body"
         )
         return 1
     if found and not voted:
