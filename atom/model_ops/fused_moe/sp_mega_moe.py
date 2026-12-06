@@ -568,11 +568,11 @@ def _refuse(reason, mode="Ulysses SP"):
 
 
 def sp_mega_tbo_mode():
-    """``ATOM_M3_SP_MEGA_MOE_TBO``: an SP prefill TBO step's MoE path."""
-    mode = envs.ATOM_M3_SP_MEGA_MOE_TBO
+    """``ATOM_SP_MEGA_MOE_TBO``: an SP prefill TBO step's MoE path."""
+    mode = envs.ATOM_SP_MEGA_MOE_TBO
     if mode not in ("native", "exclusive"):
         raise ValueError(
-            f"ATOM_M3_SP_MEGA_MOE_TBO={mode!r}: expected 'native' or 'exclusive'"
+            f"ATOM_SP_MEGA_MOE_TBO={mode!r}: expected 'native' or 'exclusive'"
         )
     return mode
 

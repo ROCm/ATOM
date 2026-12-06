@@ -2318,7 +2318,7 @@ def _resolve_mono_poll_sleep_units(kv_copies: bool) -> int | None:
 
 def _aiter_has_tp_small_moe() -> bool:
     """Whether the installed aiter's MegaMoeTP has the small-M entries: the one
-    check, for the compile hash and `minimax_m3.model._mega_moe_tp` alike."""
+    check, for the compile hash and a model's small-M dispatch alike."""
     try:
         from aiter.ops.flydsl.mega_moe_tp import MegaMoeTP
     except ImportError:
@@ -4059,8 +4059,8 @@ class Config:
         # switch is on and the installed aiter has the small-M entries.
         factors.append(
             (
-                "m3_tp_small_moe",
-                envs.ATOM_M3_TP_SMALL_MOE
+                "tp_mega_small_moe",
+                envs.ATOM_TP_MEGA_SMALL_MOE
                 and getattr(self, "moe_backend", None) == "mega"
                 and _aiter_has_tp_small_moe(),
             )

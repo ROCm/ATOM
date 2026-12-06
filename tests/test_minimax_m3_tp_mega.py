@@ -592,7 +592,7 @@ def test_the_load_probe_keeps_the_chain_only_where_aiter_takes_it(
 
         m3._mega_moe_tp().forward_small = fail
     if why == "switched off":
-        monkeypatch.setenv("ATOM_M3_TP_SMALL_MOE", "0")
+        monkeypatch.setenv("ATOM_TP_MEGA_SMALL_MOE", "0")
     asked = []
     if why == "another rank failed":
         # this rank's probe passes; a peer's did not: all ranks drop the chain
@@ -631,7 +631,7 @@ def test_the_chain_weights_come_from_aiter_only_where_a_step_would_use_them(
     aiter = None if why == "old aiter" else SimpleNamespace(small_weights=small_weights)
     monkeypatch.setattr(m3, "_mega_moe_tp", lambda: aiter)
     if why == "switched off":
-        monkeypatch.setenv("ATOM_M3_TP_SMALL_MOE", "0")
+        monkeypatch.setenv("ATOM_TP_MEGA_SMALL_MOE", "0")
     moe = _moe(world.real_moe, None)
     moe.e_score_correction_bias = torch.zeros(2)
     moe.gate = SimpleNamespace(weight=torch.ones(2, 4))

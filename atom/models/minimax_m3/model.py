@@ -535,7 +535,7 @@ class MiniMaxM3MoE(nn.Module):
         bias = getattr(self, "e_score_correction_bias", None)
         aiter = _mega_moe_tp()
         if (
-            not envs.ATOM_M3_TP_SMALL_MOE
+            not envs.ATOM_TP_MEGA_SMALL_MOE
             or bias is None
             or aiter is None
             or self.tp_small_layers is None
@@ -619,7 +619,7 @@ class MiniMaxM3MoE(nn.Module):
         # construction: an online quant recipe (ptpc FP8) can turn the next
         # layer's input norm into the quantizing one, which reads this block's
         # output as all-reduced.)
-        paired = envs.ATOM_M3_TP_SMALL_MOE and self.tp_small_layers is not None
+        paired = envs.ATOM_TP_MEGA_SMALL_MOE and self.tp_small_layers is not None
         nxt = self.tp_small_layers[1] if paired else None
         why = None
         if not paired:
@@ -1519,7 +1519,7 @@ class MiniMaxM3Model(nn.Module):
         for layer, nxt in itertools.pairwise(layers):
             if not (layer.is_moe_layer and layer.block_sparse_moe.tp_mega):
                 continue
-            if not envs.ATOM_M3_TP_SMALL_MOE or _mega_moe_tp() is None:
+            if not envs.ATOM_TP_MEGA_SMALL_MOE or _mega_moe_tp() is None:
                 return  # (nothing changes: no pair, every step on MegaMoE)
             if not nxt.input_reduced:
                 continue

@@ -68,13 +68,13 @@ def test_the_m3_tp_small_moe_dispatch_keys_the_compile_cache(monkeypatch):
 
     has = {"entries": True}
     monkeypatch.setattr(config, "_aiter_has_tp_small_moe", lambda: has["entries"])
-    monkeypatch.setenv("ATOM_M3_TP_SMALL_MOE", "1")
+    monkeypatch.setenv("ATOM_TP_MEGA_SMALL_MOE", "1")
     on = _hash(moe_backend="mega")
     has["entries"] = False
     old_aiter = _hash(moe_backend="mega")
     assert old_aiter != on
     has["entries"] = True
-    monkeypatch.setenv("ATOM_M3_TP_SMALL_MOE", "0")
+    monkeypatch.setenv("ATOM_TP_MEGA_SMALL_MOE", "0")
     assert _hash(moe_backend="mega") == old_aiter
     # Another backend never pairs: the switch does not move its hash.
     assert _hash(moe_backend="standard") == _hash(moe_backend=None)
@@ -87,7 +87,7 @@ def test_the_moe_backend_keys_the_compile_cache(monkeypatch):
 
     for has_entries, switch in ((True, "0"), (False, "1")):
         monkeypatch.setattr(config, "_aiter_has_tp_small_moe", lambda h=has_entries: h)
-        monkeypatch.setenv("ATOM_M3_TP_SMALL_MOE", switch)
+        monkeypatch.setenv("ATOM_TP_MEGA_SMALL_MOE", switch)
         assert _hash(moe_backend="mega") != _hash(moe_backend="standard")
     assert _hash(moe_backend="standard") == _hash(moe_backend=None)
 
