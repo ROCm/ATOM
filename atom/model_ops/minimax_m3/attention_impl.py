@@ -12,12 +12,12 @@ from aiter.ops.triton.gluon.pa_decode_gluon import pa_decode_gluon_supports_arch
 from torch import nn
 
 from atom.config import FP4_CACHE_DTYPES
+from atom.model_ops.attention_mha import PagedAttentionImpl
+from atom.model_ops.attention_mla import MLAModules
 from atom.model_ops.minimax_m3.geometry import SPARSE_BLOCK_SIZE
 from atom.utils.decorators import mark_trace
 from atom.utils.forward_context import ForwardContext
 from atom.utils.tbo.ubatching import tbo_current_ubatch_id
-from atom.model_ops.attention_mha import PagedAttentionImpl
-from atom.model_ops.attention_mla import MLAModules
 
 if TYPE_CHECKING:
     from atom.model_ops.minimax_m3.sparse_attn import QkvChainCodes

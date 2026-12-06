@@ -23,10 +23,6 @@ from atom.config import Config, QuantizationConfig, get_current_atom_config
 from atom.distributed.indexer_cp import indexer_cp_enabled
 from atom.distributed.ulysses_sp import local_num_kv_heads
 from atom.model_ops import module_dispatch_ops as _module_dispatch_ops  # noqa: F401
-from atom.model_ops.minimax_m3.attention_impl import (
-    MiniMaxM3DenseAttentionImpl,
-    SparseMHAPagedAttentionImpl,
-)
 from atom.model_ops.base_attention import (
     Attention,
     _flydsl_arch_supported,
@@ -49,6 +45,10 @@ from atom.model_ops.linear import (
     mxfp4_k_pad_align,
 )
 from atom.model_ops.minimax_m3 import tp1_prefill
+from atom.model_ops.minimax_m3.attention_impl import (
+    MiniMaxM3DenseAttentionImpl,
+    SparseMHAPagedAttentionImpl,
+)
 from atom.model_ops.minimax_m3.sparse_attn import (
     SPARSE_BLOCK_SIZE,
     QkvChainCodes,

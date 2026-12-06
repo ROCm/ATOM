@@ -129,8 +129,7 @@ def test_impl_handoff_then_an_ineligible_step_falls_back(monkeypatch):
     """``_qout_buffers`` parks the buffers the attention writes; ``oproj_input`` hands
     them over once and clears them. A following 4-row step (outside 8..128) parks
     nothing, and ``oproj_input`` quantizes that step's own bf16 output."""
-    from atom.model_ops.minimax_m3 import attention_impl
-    from atom.model_ops.minimax_m3 import attn_qout
+    from atom.model_ops.minimax_m3 import attention_impl, attn_qout
 
     impl = SimpleNamespace(writes_oproj_input=True, oproj_input_result=None)
     layer = SimpleNamespace(impl=impl)
