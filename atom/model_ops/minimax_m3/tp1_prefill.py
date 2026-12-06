@@ -59,7 +59,8 @@ _E8M0 = torch.float8_e8m0fnu
 _BF16 = torch.bfloat16
 # The hidden size the fused norms are built and verified for (MiniMax-M3.1).
 _HIDDEN = 6144
-# Preshuffled scales from this M: below it the tuned rows are bmm / mxpsh kernels.
+# Preshuffled scales from this M. Below it the tuned rows are bmm / mxpsh kernels
+# but dense gate_up's 8-wave row at M=512, which keeps row-major scales.
 _PSC_MIN_M = 1024
 
 
@@ -67,8 +68,9 @@ def kernels_available() -> bool:
     return _K is not None and bool(_K.is_supported())
 
 
-def _deployment(atom_config) -> bool:
-    """The switch is on for a TP1 P/D prefill producer."""
+def deployment(atom_config) -> bool:
+    """The switch is on for a TP1 P/D prefill producer. Reads no GPU (the
+    weight cache key, which a launch's main process takes)."""
     from atom.kv_transfer.disaggregation.pd_producer import pd_producer_configured
 
     return (
@@ -79,8 +81,8 @@ def _deployment(atom_config) -> bool:
 
 
 def path_enabled(atom_config) -> bool:
-    """`_deployment` with the ops (a compile cache key factor)."""
-    return _deployment(atom_config) and kernels_available()
+    """`deployment` with the ops (a compile cache key factor)."""
+    return deployment(atom_config) and kernels_available()
 
 
 def model_enabled(atom_config, hidden_size: int) -> bool:
@@ -90,7 +92,7 @@ def model_enabled(atom_config, hidden_size: int) -> bool:
     from atom.distributed.indexer_cp import indexer_cp_enabled
     from atom.plugin.prepare import is_plugin_mode
 
-    if not _deployment(atom_config):
+    if not deployment(atom_config):
         return False
     if not kernels_available():
         need = "a Triton with Gluon's AMD buffer ops" if _K is None else "a gfx950 GPU"
