@@ -98,7 +98,7 @@ def local_model_dir(model: str) -> str:
 
 # Longest safetensors header accepted (the safetensors library's own limit). A
 # length past it is a corrupt or non-safetensors file, not a header to read.
-_MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
+_MAX_SAFETENSORS_HEADER_BYTES = 100_000_000
 
 
 def safetensors_header(path: str | Path) -> tuple[int, dict[str, Any]]:
@@ -131,12 +131,10 @@ def safetensors_header(path: str | Path) -> tuple[int, dict[str, Any]]:
             f"{header_len} bytes)"
         )
     header = json.loads(raw_header)  # JSONDecodeError is a ValueError
-    if not isinstance(header, dict):
-        # A malformed file, refused like the cases above, not a caller type error.
-        raise ValueError(  # noqa: TRY004
-            f"{path}: safetensors header is not a JSON object"
-        )
-    return header_len, header
+    if isinstance(header, dict):
+        return header_len, header
+    # A malformed file, refused like the cases above, not a caller type error.
+    raise ValueError(f"{path}: safetensors header is not a JSON object")
 
 
 class SafetensorsShards:

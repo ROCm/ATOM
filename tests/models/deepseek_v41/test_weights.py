@@ -384,6 +384,95 @@ def test_dspark_stage_count_without_shard_index(tmp_path):
     assert _count_dspark_stages(str(tmp_path / "absent"), default=5) == 5
 
 
+def _dspark_hub_index(directory, stages):
+    """A hub download of the index alone: `stages` DSpark stages, no shard."""
+    directory.mkdir()
+    index = directory / "model.safetensors.index.json"
+    weight_map = {f"mtp.{i}.attn.wo.weight": "model.safetensors" for i in stages}
+    index.write_text(json.dumps({"weight_map": weight_map}))
+    return index
+
+
+def _hub_failure(kind, tmp_path):
+    """`hf_hub_download` failing the way huggingface_hub 2.4.0 does, or
+    returning an index that is not a usable `weight_map`."""
+    from huggingface_hub.errors import HFValidationError, LocalEntryNotFoundError
+
+    raised = {
+        "offline": LocalEntryNotFoundError("offline: no cached index"),
+        "invalid_id": HFValidationError("invalid repo id"),
+    }
+    if kind in raised:
+
+        def download(repo_id, filename):
+            raise raised[kind]
+
+        return download
+    content = {"bad_json": "{", "no_weight_map": "{}", "not_object": "[]"}[kind]
+    (tmp_path / "hub").mkdir()
+    index = tmp_path / "hub" / "model.safetensors.index.json"
+    index.write_text(content)
+    return lambda repo_id, filename: str(index)
+
+
+@pytest.mark.parametrize(
+    "kind", ["offline", "invalid_id", "bad_json", "no_weight_map", "not_object"]
+)
+def test_dspark_stage_count_hub_id_falls_back_to_snapshot_shards(
+    tmp_path, monkeypatch, kind
+):
+    """A hub id whose index cannot be had (offline, an invalid id, or an
+    index that is not JSON, has no ``weight_map`` or is not an object) is
+    counted from the shard headers of its local snapshot, which has no index."""
+    import huggingface_hub
+
+    from atom.models.deepseek_v4_dspark import _count_dspark_stages
+
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    save_file(
+        {f"mtp.{i}.attn.wo.weight": torch.zeros(1) for i in (0, 1, 2)},
+        snapshot / "model-00001-of-00001.safetensors",
+        metadata={"format": "pt"},
+    )
+    monkeypatch.setattr(
+        huggingface_hub, "hf_hub_download", _hub_failure(kind, tmp_path)
+    )
+    resolved = []
+
+    def snapshot_download(repo_id, **kwargs):
+        resolved.append(repo_id)
+        return str(snapshot)
+
+    monkeypatch.setattr(weight_utils, "snapshot_download", snapshot_download)
+    assert _count_dspark_stages("org/dspark", default=0) == 3
+    assert resolved == ["org/dspark"]
+
+
+def test_dspark_stage_count_hub_id_reads_the_downloaded_index(tmp_path, monkeypatch):
+    """A hub id is counted from its index, the one file downloaded; no shard
+    header is read and the local snapshot is not consulted."""
+    import huggingface_hub
+
+    from atom.models.deepseek_v4_dspark import _count_dspark_stages
+
+    index = _dspark_hub_index(tmp_path / "hub", (0, 1))
+    downloads = []
+
+    def hf_hub_download(repo_id, filename):
+        downloads.append((repo_id, filename))
+        return str(index)
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("the index alone answers")
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", hf_hub_download)
+    monkeypatch.setattr(weight_utils, "snapshot_download", unexpected)
+    monkeypatch.setattr(weight_utils, "safetensors_header", unexpected)
+    assert _count_dspark_stages("org/dspark", default=0) == 2
+    assert downloads == [("org/dspark", "model.safetensors.index.json")]
+
+
 @pytest.mark.parametrize(
     "stored, bf16",
     [

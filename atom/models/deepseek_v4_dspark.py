@@ -132,7 +132,6 @@ def _ckpt_weight_map(model_path: str) -> dict[str, str]:
     file, never the shards; when that fails, a local snapshot holding the
     shards but not the index is read from its shard headers.
     """
-    import json
     import os
 
     from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
@@ -144,9 +143,13 @@ def _ckpt_weight_map(model_path: str) -> dict[str, str]:
     from huggingface_hub import hf_hub_download
 
     try:
-        with open(hf_hub_download(model_path, SAFE_WEIGHTS_INDEX_NAME)) as f:
-            return json.load(f)["weight_map"]
-    except Exception:  # noqa: BLE001 -- no index: count from the shards instead
+        index = hf_hub_download(model_path, SAFE_WEIGHTS_INDEX_NAME)
+        return safetensors_weight_map(os.path.dirname(index))
+    # An invalid repo id (`HFValidationError`, a ValueError); offline, an
+    # unreachable endpoint, a missing repo or entry (`OSError`s); an index that
+    # is not JSON, has no ``weight_map`` or is not an object.
+    except (OSError, ValueError, KeyError, TypeError):
+        # No index: count from the shards of a local snapshot instead.
         return safetensors_weight_map(local_model_dir(model_path))
 
 
