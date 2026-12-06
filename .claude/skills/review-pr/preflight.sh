@@ -89,16 +89,16 @@ chk "linger is on for $(id -un) (/var/lib/systemd/linger/$(id -un))" \
 _sbx_dir=$(mktemp -d)
 if sandbox_env; then
   sandbox_argv "$_sbx_dir" "$(git -C "$S" rev-parse --show-toplevel)" 60
-  chk "a bounded sandbox opens (its cgroup scope, with memory and pids delegated; user, pid and mount namespaces)" '"${SBX[@]}" true' \
+  chk "a bounded sandbox opens (its cgroup scope, with memory and pids delegated; user, pid and mount namespaces)" 'sandbox_ok true' \
       "run the SBX line of _sandbox.sh by hand to see why: the cgroup line above, the user manager not delegated memory and pids (systemd 249 or later delegates both to user@.service by default; an older one, or a drop-in without Delegate=memory pids, does not), a systemd older than 253 (no OOMPolicy for a scope: memory.oom.group stays 0), systemd-run, unshare (unprivileged user namespaces: kernel.unprivileged_userns_clone=1; AppArmor's apparmor_restrict_unprivileged_userns=0; a container needs a seccomp profile that permits them), or bwrap (a path in ATOM_SANDBOX_RO that does not exist)"
   for _a in "${ATOM_REVIEW_AGENT:-claude-glm}" ${ATOM_REVIEW_REFUTER_AGENT:+"$ATOM_REVIEW_REFUTER_AGENT"}; do
-    chk "agent starts inside the sandbox ($_a --version)" '"${SBX[@]}" "$_a" --version' \
+    chk "agent starts inside the sandbox ($_a --version)" 'sandbox_ok "$_a" --version' \
         "$_a does not start in the sandbox: bind where it is installed and configured with ATOM_SANDBOX_RO, or raise ATOM_SANDBOX_MEMORY / ATOM_SANDBOX_TASKS"
   done
 else
   echo "  ❌ the sandbox has no environment to start from (HOME unset or /)"; bad=$((bad+1))
 fi
-rm -rf "$_sbx_dir"
+rm -rf "$_sbx_dir" "$_sbx_dir.status.json"
 
 echo "[persistence]"
 # Match the runner registered for THIS repo. A box registered for several repos lists several

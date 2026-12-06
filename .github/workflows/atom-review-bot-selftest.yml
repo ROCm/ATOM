@@ -60,7 +60,7 @@ jobs:
           sandbox_env
           own=$(mktemp -d)
           sandbox_argv "$own" "$PWD" 60
-          "${SBX[@]}" true
+          sandbox_ok true || { echo "outcome: $(sandbox_outcome "$SBX_STATUS")"; exit 1; }
 
       - name: check_prompts passes
         run: python3 .claude/skills/review-pr/check_prompts.py

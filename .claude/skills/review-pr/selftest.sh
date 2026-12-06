@@ -24,7 +24,7 @@ lib() {  # emit the line that sources run_one.sh's parts (_run_lib.sh): its defa
   printf '. %q\n' "$S/_run_lib.sh"
 }
 sandboxed() {  # emit the lines that put the agent's sandbox argv in SBX, as run_one does: the
-  # agent's time limit is enforced inside it, so a timeout is only real through it
+  # agent's time limit is enforced by it, so a timeout is only real through it
   echo 'sandbox_env; d=$(mktemp -d)'
   echo 'sandbox_argv "$d" "$AGENT_ROOT" "$ATOM_AGENT_TIMEOUT"'
 }
@@ -32,39 +32,50 @@ sandboxed() {  # emit the lines that put the agent's sandbox argv in SBX, as run
 echo "[failure triage]"
 # Run run_one.sh's own agent_fail with fail() stubbed, so the test reads the shipping code
 # rather than a copy of it.
-route() {  # <rc> -> the failure class agent_fail picked
+route() {  # <class> -> the failure class agent_fail picked
   { echo 'set -euo pipefail'
     lib
     echo 'fail() { echo "$1"; exit 0; }'
     echo 'agent_fail worker "$1" 2'
   } | bash -s -- "$1"
 }
-t "a timeout routes to flow" "$(route 124)" "flow"
-t "a backend fault routes to glm" "$(route 1)" "glm"
-t "a sandbox that failed (125) is the runner's, never the backend's" "$(route 125)" "env"
-t "an agent killed at its bounds (137) is the pipeline's, never the backend's" "$(route 137)" "flow"
+t "a timeout routes to flow" "$(route timeout)" "flow"
+t "an attempt the budget cannot fit routes to flow" "$(route budget)" "flow"
+t "a backend fault routes to glm" "$(route agent)" "glm"
+t "a sandbox that failed is the runner's, never the backend's" "$(route setup)" "env"
+t "an agent killed at its bounds is the pipeline's, never the backend's" "$(route killed)" "flow"
 
-# None of those is retried: one attempt, whatever ATOM_REVIEW_RETRIES allows. A command
-# that exits with the code stands in for the sandbox; the attempts are its log files.
-attempts() {  # <exit code> -> "<run_agent's rc> <attempts made>"
+# What an attempt's sandbox said happened is its outcome record (_sandbox_run.py), never
+# its exit code. A stand-in for the sandbox writes each record shape (or none) and exits
+# with a code that would mislead a reader of codes; the attempts are its log files.
+attempts() {  # <record JSON, or '' for none> <exit code> [out] -> "<rc> <attempts> <cause>";
+  # with `out`, the stand-in also leaves the attempt's output file
   local d; d=$(mktemp -d)
   { echo 'set -uo pipefail'
-    echo 'say() { :; }'
+    echo 'say() { :; }; sleep() { :; }'
     echo 'PROJ=/tmp AGENT_ROOT=/tmp ATOM_REVIEW_RETRIES=3 DEADLINE=$(( $(date +%s) + 3600 ))'
     lib
-    printf 'rc=0; run_agent probe /dev/null %s/out %s/cause %s/st sh -c "exit %s" || rc=$?\n' \
-      "$d" "$d" "$d" "$1"
-    printf 'n=0; for f in %s/st/*.log; do n=$((n + 1)); done; echo "$rc $n"\n' "$d"
+    printf 'rc=0; run_agent probe /dev/null %s/out %s/cause %s/st %s/status sh -c %q %q %q %q %q || rc=$?\n' \
+      "$d" "$d" "$d" "$d" '[ -z "$0" ] || printf "%s" "$0" > "$1"; [ -z "$3" ] || echo x > "$3"; exit "$2"' \
+      "$1" "$d/status" "$2" "${3:+$d/out}"
+    printf 'n=0; for f in %s/st/*.log; do n=$((n + 1)); done; echo "$rc $n $(cat %s/cause 2>/dev/null)"\n' "$d" "$d"
   } | bash
   rm -rf "$d"
 }
-t "a sandbox failure is not retried" "$(attempts 125)" "125 1"
-t "a SIGKILL is not retried" "$(attempts 137)" "137 1"
+_done() { printf '{"phase": "done", "outcome": "%s", "exit_code": %s, "reason": ""}' "$1" "$2"; }
+t "an agent exiting 125 is the agent's own failure, retried" "$(attempts "$(_done exited 125)" 125)" "1 3 agent"
+t "an agent exiting 124 is no timeout" "$(attempts "$(_done exited 124)" 124)" "1 3 agent"
+t "an agent that exits 0 and leaves its output succeeds at once" "$(attempts "$(_done exited 0)" 3 out)" "0 1 "
+t "output from an agent that failed is no success" "$(attempts "$(_done exited 3)" 0 out)" "1 3 agent"
+t "nor from one whose sandbox says it was killed" "$(attempts '{"phase": "running", "child_pid": 9}' 0 out)" "1 1 killed"
+t "a timed-out agent is not retried" "$(attempts "$(_done timed_out null)" 0)" "1 1 timeout"
+t "a sandbox that never started the agent is not retried" "$(attempts "$(_done setup_failed null)" 0)" "1 1 setup"
+t "no record at all (systemd-run, unshare or python3 failed first) is setup" "$(attempts '' 0)" "1 1 setup"
+t "a record left running (the scope's OOM kill) is a kill, not retried" \
+  "$(attempts '{"phase": "running", "child_pid": 9}' 137)" "1 1 killed"
 
-# The line above only proves agent_fail routes a 124 correctly. It says nothing about whether
-# run_agent still PRODUCES a 124 on a timeout -- and if that regresses to a plain 1, every
-# timeout silently becomes a backend fault again while these checks stay green. Drive a real
-# timeout through run_agent and the agent's real sandbox instead of trusting its return path.
+# The lines above prove run_agent reads the record. Whether a real sandbox WRITES a
+# timeout into it is shown by driving one through run_agent and the agent's real sandbox.
 real_timeout() {
   local out; out=$(mktemp)
   { echo 'set -uo pipefail'
@@ -74,16 +85,16 @@ real_timeout() {
     echo 'ATOM_AGENT_TIMEOUT=1'
     lib
     sandboxed
-    printf 'run_agent probe /dev/null %s "$d/cause" "$d/st" "${SBX[@]}" sh -c "sleep 5"; echo $?\n' "$out"
+    printf 'run_agent probe /dev/null %s "$d/cause" "$d/st" "$SBX_STATUS" "${SBX[@]}" sh -c "sleep 5"; echo "$? $(cat "$d/cause")"\n' "$out"
   } | bash
   rm -f "$out"
 }
-t "run_agent itself reports 124 on a real timeout" "$(real_timeout)" "124"
+t "run_agent itself reports a timeout on a real one" "$(real_timeout)" "1 timeout"
 
 echo "[run budget]"
 # AGENT_TIMEOUT x RETRIES x (worker+refuter) can exceed the workflow's timeout-minutes, and a run
 # killed at the job cap dies with no classified status at all. run_agent must refuse to start an
-# attempt that cannot fit, and must report it as the timeout it is.
+# attempt that cannot fit, and must report it as the budget's.
 # The cause has a file of its own, named by the caller: never derived from another path,
 # which may be /dev/null (where `<path>.cause` cannot be created).
 budget_guard() {
@@ -94,17 +105,17 @@ budget_guard() {
     echo 'DEADLINE=0'                  # the whole budget is already spent
     echo 'ATOM_AGENT_TIMEOUT=2400'
     lib
-    printf 'run_agent probe /dev/null /dev/null %s/cause %s/st true; echo "$? $(cat %s/cause)"\n' \
-      "$d" "$d" "$d"
+    printf 'run_agent probe /dev/null /dev/null %s/cause %s/st %s/status true; echo "$? $(cat %s/cause)"\n' \
+      "$d" "$d" "$d" "$d"
   } | bash 2>&1
   rm -rf "$d"
 }
-t "an attempt that cannot fit the budget reports a timeout, its cause in its file" \
-  "$(budget_guard)" "124 budget"
+t "an attempt that cannot fit the budget is refused, its cause in its file" \
+  "$(budget_guard)" "1 budget"
 
-# Out-of-budget and ran-out-of-clock both return 124 so neither gets retried, but they have
-# opposite fixes. Telling someone to raise ATOM_AGENT_TIMEOUT for a budget refusal makes the
-# refusal fire sooner -- the message must name the knob that actually helps.
+# Out-of-budget and ran-out-of-clock have opposite fixes. Telling someone to raise
+# ATOM_AGENT_TIMEOUT for a budget refusal makes the refusal fire sooner -- the message must
+# name the knob that actually helps.
 fail_message() {  # <DEADLINE> <ATOM_AGENT_TIMEOUT> <cmd...> -> the text the owner is paged with
   { echo 'set -uo pipefail'
     echo 'say() { :; }'; echo 'PROJ=/tmp AGENT_ROOT=/tmp'
@@ -113,8 +124,8 @@ fail_message() {  # <DEADLINE> <ATOM_AGENT_TIMEOUT> <cmd...> -> the text the own
     echo 'fail() { echo "$3"; exit 0; }'
     sandboxed
     # The cause comes back through its file, as from the panel's background agents.
-    printf 'rc=0; run_agent probe /dev/null "$d/out" "$d/cause" "$d/st" "${SBX[@]}" %s || rc=$?\n' "$*"
-    echo 'AGENT_TIMEOUT_CAUSE=$(cat "$d/cause"); agent_fail probe "$rc" 2'
+    printf 'run_agent probe /dev/null "$d/out" "$d/cause" "$d/st" "$SBX_STATUS" "${SBX[@]}" %s || true\n' "$*"
+    echo 'agent_fail probe "$(cat "$d/cause")" 2'
   } | bash
 }
 budget_msg=$(fail_message 0 2400 true)

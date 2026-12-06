@@ -229,7 +229,7 @@ panel() {  # <scenario> [env...] -> the card's Review and Panel lines, or the fa
     printf '. %q\n' "$S/_run_lib.sh"
     echo 'say() { :; }'
     echo 'fail() { echo "fail $1: $3"; exit 0; }'
-    echo 'agent_fail() { echo "agent_fail $1 $2 cause=${AGENT_TIMEOUT_CAUSE:-}"; exit 0; }'
+    echo 'agent_fail() { echo "agent_fail $1 $2"; exit 0; }'
     printf 'W=%s\nSKILL=%s\nPROJ=%s\nAGENT_ROOT=%s\nAGENT=%s\nREFUTER_BIN=%s\n' "$W" "$T/skill" "$T" "$T" "$T/agent" "$T/agent"
     echo 'WORKER_CMD=("$AGENT"); DEADLINE=$(( $(date +%s) + 3600 ))'
     echo 'ATOM_AGENT_TIMEOUT=2; ATOM_REVIEW_RETRIES=1'
@@ -280,13 +280,13 @@ want "a timed-out verifier abstains" "$out" "2 of 3 verifier seat(s) voted (v1-a
 want "a finding short of a majority is held, the other posted" "$out" "3 found, 1 posted, 0 killed, 2 held back"
 
 out=$(panel v-fault $three)
-want "every verifier faulting is a backend failure" "$out" "agent_fail verifier 1 "
+exact "every verifier faulting is a backend failure" "$out" "agent_fail verifier agent"
 
 out=$(panel v-timeout $three)
-want "every verifier timing out is a timeout, not a fault" "$out" "agent_fail verifier 124 cause=agent"
+exact "every verifier timing out is a timeout, not a fault" "$out" "agent_fail verifier timeout"
 
 out=$(panel mixed $three)
-want "two faults and a timeout, no ballot: the fault is named" "$out" "agent_fail verifier 1 "
+exact "two faults and a timeout, no ballot: the fault is named" "$out" "agent_fail verifier agent"
 
 out=$(panel finder-timeout $three)
 want "a timed-out finder is named on the card" "$out" "finder-2 timed out"
@@ -308,8 +308,8 @@ lacks "and no agent ran" "$out" "Review:"
 # The timeout's cause crosses the background subshell through its own file.
 cause=$( { echo 'DEADLINE=$(date +%s); ATOM_AGENT_TIMEOUT=60'
   printf '. %q\n' "$S/_run_lib.sh"; echo 'say() { :; }'
-  printf 'run_agent x /dev/null %s/o %s/c.cause %s/st true & wait $! || true; cat %s/c.cause\n' \
-    "$T" "$T" "$T" "$T"
+  printf 'run_agent x /dev/null %s/o %s/c.cause %s/st %s/c.status true & wait $! || true; cat %s/c.cause\n' \
+    "$T" "$T" "$T" "$T" "$T"
 } | bash 2>&1 )
 exact "a budget refusal in a background agent reaches the caller" "$cause" "budget"
 

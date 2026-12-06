@@ -4,17 +4,17 @@
 """The one way out of a sandbox with no network: the model backend's endpoint.
 
 A replay's agents (_sandbox.sh, SBX_MODEL) run in a network namespace of their own,
-which holds a loopback and nothing else: no route to GitHub, to the host's loopback
-or to anything on the network. The model backend is reached through two relays that
-copy bytes and read none of them:
+_sandbox_run.py's, which holds a loopback and nothing else. _sandbox_run.py relays it,
+copying bytes and reading none of them, from its own process, outside the sandbox:
 
-- outside, in _sandbox_run.py (the host's network): `forward` listens on a unix socket
-  in the agent's private filesystem and connects each connection it takes to the
-  model endpoint, host and port, and to nothing else;
-- inside, as the sandbox's first process (`bridge`): it listens on the endpoint's port
-  at the loopback addresses the endpoint's host name resolves to in the sandbox (its
-  /etc/hosts, `hosts`, names it the loopback), connects each connection to that unix
-  socket, and runs the agent; its exit code is the agent's.
+- `Dialer`, started before its main thread leaves the host's network, makes every
+  connection to the model endpoint, host and port, from a thread on the host's network
+  (a socket belongs to the namespace of the thread that made it), and to nothing else;
+- `listen`, on the main thread once it is in the new namespace, binds the endpoint's
+  port at the loopback addresses the endpoint's host name resolves to in the sandbox
+  (its /etc/hosts, `hosts`, names it the loopback); `relay` hands each connection taken
+  there to the Dialer. A process inside the sandbox reaches those listeners and nothing
+  past them.
 
 So ANTHROPIC_BASE_URL is unchanged inside, and TLS, when the endpoint speaks it, runs
 end to end between the agent and the endpoint, the endpoint's own name and
@@ -22,23 +22,17 @@ certificate. An endpoint given as an IP address other than a loopback one has no
 to point at the loopback, and is refused.
 
     python3 -I _sandbox_net.py endpoint <url>     -> "<host> <port>", or exit 1
-    python3 -I _sandbox_net.py bridge <socket> <host> <port> -- <command...>
-
-The bridge's exit code is the command's; a bridge that cannot listen is 125, the
-sandbox's own failure (_sandbox_run.py), never one the run reads as the agent's.
 """
 
 import ipaddress
-import os
+import queue
 import socket
-import subprocess
 import sys
 import threading
 import urllib.parse
 
 DEFAULT_PORT = {"http": 80, "https": 443}
 CHUNK = 1 << 16
-SETUP_FAILED = 125
 # The loopback addresses a host name points at in the sandbox (hosts()).
 LOOPBACK = ("127.0.0.1", "::1")
 
@@ -60,8 +54,8 @@ def endpoint(url):
 
 
 def listen_at(host):
-    """The addresses the bridge listens at for `host`: a loopback address as it is, a
-    name at every LOOPBACK address (hosts() points the name there)."""
+    """The addresses the sandbox's listeners take for `host`: a loopback address as it
+    is, a name at every LOOPBACK address (hosts() points the name there)."""
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
@@ -114,43 +108,65 @@ def splice(a, b):
     threading.Thread(target=close, daemon=True).start()
 
 
-def relay(listener, connect):
-    """Accept on `listener` for ever, each connection spliced to a new `connect()`; a
-    connection that cannot be made closes the one taken."""
+class Dialer:
+    """Connections to host:port, each made by a thread on the network this Dialer was
+    made on: its own thread starts every connecting thread, and a thread is on the
+    network of the thread that started it."""
+
+    def __init__(self, host, port):
+        self._address = (host, port)
+        self._taken = queue.Queue()
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def put(self, taken):
+        """Splice the connection `taken` to a new one to the endpoint."""
+        self._taken.put(taken)
+
+    def _serve(self):
+        while True:
+            taken = self._taken.get()
+            threading.Thread(target=self._connect, args=(taken,), daemon=True).start()
+
+    def _connect(self, taken):
+        try:
+            other = socket.create_connection(self._address)
+        except OSError:
+            taken.close()
+            return
+        splice(taken, other)
+
+
+def relay(listener, hand):
+    """Accept on `listener` until it is stopped, each connection handed to `hand`."""
     while True:
         try:
             taken, _ = listener.accept()
         except OSError:
             return
+        hand(taken)
+
+
+def listen(addrs, port):
+    """A listening socket at each of `addrs` on `port`, on the network of the calling
+    thread; an IPv6 address a kernel without IPv6 there cannot take is passed over, so
+    the list may be empty (the caller refuses that)."""
+    listeners = []
+    for addr in addrs:
+        family = socket.AF_INET6 if ":" in addr else socket.AF_INET
+        listener = socket.socket(family, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
-            other = connect()
+            listener.bind((addr, port))
         except OSError:
-            taken.close()
-            continue
-        splice(taken, other)
-
-
-def forward(directory, name, host, port):
-    """Outside: a unix socket `name` in `directory` whose every connection goes to
-    host:port. Returns the listening socket (stop() it); the relay runs in a thread.
-    Bound by its name from within the directory: a socket's path is at most 107 bytes,
-    and the agent's directory on a runner may be deeper than that."""
-    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    here = os.open(".", os.O_RDONLY)
-    try:
-        os.chdir(directory)
-        listener.bind(name)
-        os.chmod(name, 0o600)
-    finally:
-        os.fchdir(here)
-        os.close(here)
-    listener.listen(64)
-    threading.Thread(
-        target=relay,
-        args=(listener, lambda: socket.create_connection((host, port))),
-        daemon=True,
-    ).start()
-    return listener
+            listener.close()
+            if family == socket.AF_INET6:
+                continue
+            for taken in listeners:
+                taken.close()
+            raise
+        listener.listen(64)
+        listeners.append(listener)
+    return listeners
 
 
 def stop(listener):
@@ -162,47 +178,7 @@ def stop(listener):
     listener.close()
 
 
-def unix(path):
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.connect(path)
-    return sock
-
-
-def bridge(path, host, port, command):
-    """Inside: listen on host:port at the loopback, relay to the unix socket `path`,
-    run `command`; its exit code, or 125 when it cannot listen."""
-    try:
-        listen(path, host, port)
-    except (NetError, OSError) as exc:
-        print(f"sandbox network: {exc}", file=sys.stderr)
-        return SETUP_FAILED
-    return subprocess.run(command, check=False).returncode
-
-
-def listen(path, host, port):
-    """The bridge's listeners, each relayed to the unix socket `path` in a thread."""
-    for addr in listen_at(host):
-        family = socket.AF_INET6 if ":" in addr else socket.AF_INET
-        listener = socket.socket(family, socket.SOCK_STREAM)
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            listener.bind((addr, port))
-        except OSError:
-            if family == socket.AF_INET6:
-                continue  # a kernel without IPv6 in the namespace: no ::1 to serve
-            raise
-        listener.listen(64)
-        threading.Thread(
-            target=relay, args=(listener, lambda: unix(path)), daemon=True
-        ).start()
-
-
 def main(argv):
-    if len(argv) >= 6 and argv[0] == "bridge" and argv[4] == "--":
-        if not argv[3].isdigit():
-            print(f"sandbox network: port {argv[3]!r}", file=sys.stderr)
-            return SETUP_FAILED
-        return bridge(argv[1], argv[2], int(argv[3]), argv[5:])
     if len(argv) == 2 and argv[0] == "endpoint":
         try:
             host, port = endpoint(argv[1])

@@ -3,48 +3,62 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """The part of an agent's sandbox between its cgroup and bwrap (_sandbox.sh).
 
-    python3 -I _sandbox_run.py <memory> <tasks> <fs bytes> <own dir> <model host> \
-        <model port> -- <bwrap argv...>
+    python3 -I _sandbox_run.py <status file> <seconds> <memory> <tasks> <fs bytes> \
+        <own dir> <model host> <model port> -- <bwrap argv...>
+    python3 -I _sandbox_run.py outcome <status file>
 
 (`-` `-` for no model endpoint). It runs in the agent's own systemd scope (memory.max <memory> bytes, pids.max <tasks>)
 and in a user and mount namespace of its own (unshare -Urm), and:
 
 1. refuses to go on unless the kernel says this process is in a cgroup v2 cgroup of its
    own whose memory.max and pids.max are at most what was asked, memory.swap.max 0
-   (no swap past memory.max) and memory.oom.group 1 (an OOM kill takes all of it, so
-   the sandbox exits 137): on cgroup v1, or where
-   the user's systemd was not delegated those controllers, systemd-run starts the scope
-   and enforces nothing, so a sandbox there would be unbounded;
+   (no swap past memory.max) and memory.oom.group 1 (an OOM kill takes all of it, this
+   process included): on cgroup v1, or where the user's systemd was not delegated those
+   controllers, systemd-run starts the scope and enforces nothing, so a sandbox there
+   would be unbounded;
 2. dies with its parent (PR_SET_PDEATHSIG), as bwrap does with it (--die-with-parent);
 3. mounts one tmpfs of <fs bytes> at <own dir>.fs, private to its mount namespace, with
    the sandbox's /tmp, its $HOME and its own directory in it: everything an agent can
    write is in that one bounded filesystem, its pages charged to the scope's memory;
-4. copies <own dir> in, binds the copy over <own dir>, runs bwrap, and after bwrap has
+4. with a model endpoint (a sandbox with no network of its own, _sandbox.sh SBX_MODEL),
+   writes the sandbox's /etc/hosts into <own dir>.fs/net, moves its main thread into a
+   network namespace of its own holding a loopback alone, which bwrap shares
+   (--share-net), binds the endpoint's port there, and relays what connects to it to
+   that endpoint and nowhere else (_sandbox_net.py); with no listener bound it stops;
+5. copies <own dir> in, binds the copy over <own dir>, runs bwrap, and after bwrap has
    exited copies what the agent left there back into <own dir>, emptied first. The copy
    is `cp -a` from a tree no process writes any more into an empty directory, so a link
    the agent made is copied as a link and nothing is written through one. No process
    of the sandbox outlives bwrap: they are all in its pid namespace, and the kernel
    kills every one of them, and reaps them, before the namespace's pid 1 is gone; and
    none of them ever had the host's <own dir> in reach, only the copy;
-5. with a model endpoint (a sandbox with no network of its own, _sandbox.sh SBX_MODEL),
-   writes into <own dir>.fs/net the sandbox's /etc/hosts and the bridge it starts in
-   (_sandbox_net.py), and relays the unix socket it listens on there to that endpoint
-   and nowhere else, for as long as bwrap runs.
+6. enforces the agent's time limit, <seconds>, from here, outside the sandbox's pid
+   namespace: past it, the namespace's pid 1 (bwrap's --json-status-fd `child-pid`) is
+   SIGKILLed from this namespace, where nothing in the sandbox can stop or signal it.
 
-Its exit code is bwrap's; anything that fails before bwrap runs (a Python older than
-3.9 and a wrong command line included), or the copy back, is 125, with the reason on
-stderr. It runs under the runner's `python3` (RUNNER-SETUP.md 'Agent sandbox').
+What happened is in <status file> (not in the sandbox's reach), replaced whole at each
+step: {"phase": "setup"}; {"phase": "running", "child_pid": N} once bwrap reports the
+agent started; {"phase": "done", "outcome": OUTCOME, "exit_code": N or null, "reason":
+"..."}, OUTCOME one of exited (the agent's own exit code), timed_out, setup_failed (the
+agent never started) and copy_back_failed. `outcome` reads it and prints the class the
+run acts on (classify). Its exit code is the agent's when it exited, else 1; nothing
+reads that code to learn what happened. It runs under the runner's `python3`
+(RUNNER-SETUP.md 'Agent sandbox').
 """
 
 import ctypes
 import fcntl
+import json
 import os
+import select
 import shutil
 import signal
 import socket
 import struct
 import subprocess
 import sys
+import threading
+import time
 
 # `python3 -I` puts no script directory on the path; the relay is this one's sibling.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -54,26 +68,33 @@ import _sandbox_net
 PR_SET_PDEATHSIG = 1
 # Files the agent's filesystem holds at most, whatever their size.
 INODES = 1 << 16
-SETUP_FAILED = 125
-# The oldest Python this runs on (str.removeprefix); an older one is refused with 125.
+# Its exit code when the agent did not exit on its own (the outcome record says why).
+FAILED = 1
+# The oldest Python this runs on (str.removeprefix).
 PYTHON = (3, 9)
 USAGE = (
-    "usage: _sandbox_run.py <memory> <tasks> <fs bytes> <own dir> <model host|-> "
-    "<model port|-> -- <bwrap argv...>"
+    "usage: _sandbox_run.py <status file> <seconds> <memory> <tasks> <fs bytes> "
+    "<own dir> <model host|-> <model port|-> -- <bwrap argv...>\n"
+    "       _sandbox_run.py outcome <status file>"
 )
-# Where in the agent's filesystem the model relay lives: the socket, the bridge, hosts.
-NET, SOCKET, BRIDGE, HOSTS = "net", "model.sock", "bridge.py", "hosts"
+# What each bound is called where it is set.
+BOUNDS = (
+    "ATOM_AGENT_TIMEOUT",
+    "ATOM_SANDBOX_MEMORY",
+    "ATOM_SANDBOX_TASKS",
+    "ATOM_SANDBOX_FS",
+)
+# Where in the agent's filesystem the sandbox's /etc/hosts is written.
+NET, HOSTS = "net", "hosts"
 # unshare(2), netdevice(7): a new network namespace; an interface's flags, as struct
 # ifreq holds them (its name, then the flags in its union); the up flag.
 CLONE_NEWNET = 0x40000000
 SIOCGIFFLAGS, SIOCSIFFLAGS, IFF_UP = 0x8913, 0x8914, 0x1
 IFREQ = "16sH22s"
-# Below this port a bind needs a capability; per network namespace (ip-sysctl).
-UNPRIVILEGED_PORTS = "/proc/sys/net/ipv4/ip_unprivileged_port_start"
 # Its cgroup's own files that bound it, swap included (systemd-run -p MemorySwapMax=0).
 LIMITS = ("memory.max", "memory.swap.max", "pids.max")
-# 1 when an OOM kill in the cgroup kills all of it (systemd-run -p OOMPolicy=kill): the
-# run then sees the sandbox killed (137), never a clean stop that reads as any failure.
+# 1 when an OOM kill in the cgroup kills all of it (systemd-run -p OOMPolicy=kill): this
+# process goes with it, and its record is left at `running` (classify: killed).
 OOM_GROUP = "memory.oom.group"
 
 
@@ -81,17 +102,38 @@ class SandboxError(Exception):
     """The sandbox cannot be bounded or set up; the message says why."""
 
 
-# What setting it up can raise -- its own refusals, the relay's, the system's, and a
-# runtime short of what this code calls -- each a setup failure (125), not a traceback.
-SETUP_ERRORS = (
-    SandboxError,
-    _sandbox_net.NetError,
-    OSError,
-    ValueError,
-    TypeError,
-    AttributeError,
-    LookupError,
-)
+def write_status(path, record):
+    """`record` as the whole of the outcome record at `path`: a reader sees the old one
+    or this one, never part of either."""
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(record, fh)
+    os.replace(tmp, path)
+
+
+def classify(path):
+    """The class of what the outcome record at `path` says happened: `agent:<code>`
+    (the agent exited with that code), `timeout`, `killed` (the agent started and this
+    process was killed before it could say how it ended: the cgroup's OOM kill) or
+    `setup` (anything else: no record, an unreadable one, the agent never started, or
+    its directory not copied back)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            record = json.load(fh)
+    except (OSError, ValueError):
+        return "setup"
+    if not isinstance(record, dict):
+        return "setup"
+    if record.get("phase") == "running":
+        return "killed"
+    if record.get("phase") != "done":
+        return "setup"
+    code = record.get("exit_code")
+    if record.get("outcome") == "exited" and type(code) is int:
+        return f"agent:{code}"
+    if record.get("outcome") == "timed_out":
+        return "timeout"
+    return "setup"
 
 
 def read_text(path):
@@ -170,25 +212,35 @@ def mount_fs(own, size):
 
 
 def model_net(fs, host, port):
-    """Step 5: <fs>/net with the sandbox's /etc/hosts and the bridge, and the relay of
-    its socket to host:port; the relay's listening socket (closed before the copy back,
-    whose unmount it would hold)."""
-    _sandbox_net.listen_at(host)  # an endpoint the bridge cannot serve: refused now
+    """Step 4: <fs>/net/hosts, this thread's own network namespace, and the endpoint's
+    listeners in it, each relayed to host:port; the listeners (stop them)."""
+    addrs = _sandbox_net.listen_at(host)  # an endpoint no name can serve: refused now
     net = os.path.join(fs, NET)
     os.mkdir(net, 0o755)
     with open(os.path.join(net, HOSTS), "w", encoding="utf-8") as fh:
         fh.write(_sandbox_net.hosts(host))
-    shutil.copyfile(_sandbox_net.__file__, os.path.join(net, BRIDGE))
-    return _sandbox_net.forward(net, SOCKET, host, port)
+    dialer = _sandbox_net.Dialer(host, port)  # its thread stays on the host's network
+    own_network()
+    listeners = _sandbox_net.listen(addrs, port)
+    if not listeners:
+        raise SandboxError(
+            f"no listener for the model endpoint at {', '.join(addrs)} port {port}: "
+            "the sandbox would have no way to it"
+        )
+    for listener in listeners:
+        threading.Thread(
+            target=_sandbox_net.relay, args=(listener, dialer.put), daemon=True
+        ).start()
+    return listeners
 
 
 def own_network():
-    """Step 5's namespace: a network namespace of this thread's own, which bwrap, and
-    so the sandbox, shares (--share-net). A namespace is a thread's: the relay's thread,
-    started before, stays on the host's network and is the one way out. Its loopback is
-    brought up, and its every port opened to bind (ip_unprivileged_port_start 0, a
-    setting of this namespace alone), so the bridge listens on the endpoint's own port,
-    443 included, with no capability: bwrap keeps none in the sandbox."""
+    """Step 4's namespace: a network namespace of this thread's own, which bwrap, and
+    so the sandbox, shares (--share-net). A namespace is a thread's: a thread started
+    before, the Dialer's, stays on the host's network and is the one way out. Its
+    loopback is brought up. This process is root in the user namespace that owns the
+    new one, so it binds any port there, 443 included; bwrap keeps no capability in
+    the sandbox."""
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.unshare(CLONE_NEWNET) != 0:
         raise SandboxError(f"unshare(CLONE_NEWNET): {os.strerror(ctypes.get_errno())}")
@@ -196,8 +248,6 @@ def own_network():
         got = fcntl.ioctl(sock, SIOCGIFFLAGS, struct.pack(IFREQ, b"lo", 0, b""))
         flags = struct.unpack(IFREQ, got)[1]
         fcntl.ioctl(sock, SIOCSIFFLAGS, struct.pack(IFREQ, b"lo", flags | IFF_UP, b""))
-    with open(UNPRIVILEGED_PORTS, "w", encoding="utf-8") as fh:
-        fh.write("0")
 
 
 def copy_back(fs, own):
@@ -216,58 +266,162 @@ def count(value, name):
     except ValueError:
         n = 0
     if n < 1:
-        raise SandboxError(
-            f"{name} is {value!r}, not a positive number of bytes or tasks"
-        )
+        raise SandboxError(f"{name} is {value!r}, not a positive number")
     return n
 
 
+def first_record(status, deadline):
+    """bwrap's first --json-status-fd record (a JSON line), or None when bwrap ends its
+    output or the deadline passes first."""
+    left = deadline - time.monotonic()
+    if left <= 0 or not select.select([status], [], [], left)[0]:
+        return None
+    line = status.readline()
+    return json.loads(line) if line else None
+
+
+def end(proc, child):
+    """Kill the sandbox: its pid 1 when bwrap named it (the kernel then kills the rest,
+    and bwrap returns once the namespace is empty), else bwrap itself."""
+    try:
+        if child is None:
+            proc.kill()
+        else:
+            os.kill(child, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
+
+
+def launch(bwrap, secs, sandbox, started):
+    """Run bwrap for at most `secs` seconds; (outcome, exit code, reason). `started(pid)`
+    is called once bwrap says the agent's namespace started, and sandbox["started"] set.
+    """
+    deadline = time.monotonic() + secs
+    r, w = os.pipe()
+    try:
+        proc = subprocess.Popen(
+            [bwrap[0], "--json-status-fd", str(w), *bwrap[1:]], pass_fds=(w,)
+        )
+    finally:
+        os.close(w)
+    child = None
+    with os.fdopen(r, encoding="utf-8") as status:
+        try:
+            first = first_record(status, deadline)
+            if first is None or "child-pid" not in first:
+                end(proc, None)
+                return (
+                    "setup_failed",
+                    None,
+                    f"bwrap exited {proc.returncode} before the agent started",
+                )
+            child = first["child-pid"]
+            sandbox["started"] = True
+            started(child)
+            try:
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                end(proc, child)
+                return "timed_out", None, f"still running after its {secs}s limit"
+            codes = [
+                rec["exit-code"]
+                for rec in map(json.loads, status)
+                if "exit-code" in rec
+            ]
+        except BaseException:
+            if proc.returncode is None:
+                end(proc, child)
+            raise
+    if not codes:
+        return (
+            "setup_failed",
+            None,
+            f"bwrap exited {proc.returncode} before the agent ran",
+        )
+    return "exited", codes[0], ""
+
+
+def sandbox_up(bounds, own, host, port, bwrap, sandbox, status):
+    """Steps 1-6; the agent's outcome. What it set up is in `sandbox` for main to undo."""
+    secs, memory, tasks, size = (count(v, n) for v, n in zip(bounds, BOUNDS))
+    why = unbounded(memory, tasks)
+    if why:
+        raise SandboxError(
+            f"the agent's cgroup does not bound it ({why}); the runner needs cgroup "
+            "v2 and a systemd user manager with the memory and pids controllers "
+            "delegated (RUNNER-SETUP.md 'Agent sandbox')"
+        )
+    die_with_parent()
+    sandbox["fs"] = mount_fs(own, size)
+    if host != "-":
+        sandbox["listeners"] = model_net(
+            sandbox["fs"], host, count(port, "the model endpoint's port")
+        )
+
+    def running(child):
+        write_status(status, {"phase": "running", "child_pid": child})
+
+    return launch(bwrap, secs, sandbox, running)
+
+
+def undo(sandbox, own):
+    """Stop the relay; copy back what the agent left, when it started."""
+    for listener in sandbox.get("listeners", ()):
+        _sandbox_net.stop(listener)
+    if sandbox.get("started"):
+        copy_back(sandbox["fs"], own)
+
+
 def main(argv):
+    if len(argv) == 2 and argv[0] == "outcome":
+        print(classify(argv[1]))
+        return 0
     if sys.version_info < PYTHON:
         print(
             f"sandbox: Python {sys.version.split()[0]} runs this; it needs "
             f"{'.'.join(map(str, PYTHON))} or later (RUNNER-SETUP.md 'Agent sandbox')",
             file=sys.stderr,
         )
-        return SETUP_FAILED
-    if len(argv) < 8 or argv[6] != "--":
+        return FAILED
+    if len(argv) < 10 or argv[8] != "--":
         print(USAGE, file=sys.stderr)
-        return SETUP_FAILED
-    own, host, port, bwrap = argv[3], argv[4], argv[5], argv[7:]
-    relay = None
+        return FAILED
+    status, own, host, port, bwrap = argv[0], argv[5], argv[6], argv[7], argv[9:]
+    write_status(status, {"phase": "setup"})
+    # Until the agent's outcome is known, what ends main is the sandbox's own failure: a
+    # refusal it states, or an exception, whose traceback follows in the log. Before the
+    # agent started it is the setup's; after, a failure of this process's own.
+    done = {
+        "phase": "done",
+        "outcome": "setup_failed",
+        "exit_code": None,
+        "reason": "an exception; its traceback follows",
+    }
+    sandbox, finished, undone = {}, False, False
     try:
-        memory = count(argv[0], "ATOM_SANDBOX_MEMORY")
-        tasks = count(argv[1], "ATOM_SANDBOX_TASKS")
-        size = count(argv[2], "ATOM_SANDBOX_FS")
-        why = unbounded(memory, tasks)
-        if why:
-            raise SandboxError(
-                f"the agent's cgroup does not bound it ({why}); the runner needs cgroup "
-                "v2 and a systemd user manager with the memory and pids controllers "
-                "delegated (RUNNER-SETUP.md 'Agent sandbox')"
-            )
-        die_with_parent()
-        fs = mount_fs(own, size)
-        if host != "-":
-            relay = model_net(fs, host, count(port, "the model endpoint's port"))
-            own_network()
-    except SETUP_ERRORS as exc:
-        # What fails before bwrap runs is the sandbox's own setup, the runner's: 125,
-        # never a code the run reads as the agent's or the backend's.
-        print(f"sandbox: {type(exc).__name__}: {exc}", file=sys.stderr)
-        return SETUP_FAILED
-    rc = subprocess.run(bwrap, check=False).returncode
-    try:
-        if relay is not None:
-            _sandbox_net.stop(relay)
-        copy_back(fs, own)
-    except (SandboxError, OSError) as exc:
-        print(
-            f"sandbox: the agent's directory was not copied back: {exc}",
-            file=sys.stderr,
-        )
-        return SETUP_FAILED
-    return rc
+        how = sandbox_up(argv[1:5], own, host, port, bwrap, sandbox, status)
+        done.update(zip(("outcome", "exit_code", "reason"), how))
+        finished = True
+    except (SandboxError, _sandbox_net.NetError) as exc:
+        done["reason"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        if not finished and sandbox.get("started"):
+            done["outcome"] = "copy_back_failed"
+        try:
+            undo(sandbox, own)
+            undone = True
+        finally:
+            if not undone:
+                done.update(
+                    outcome="copy_back_failed",
+                    exit_code=None,
+                    reason="the agent's directory was not copied back; the traceback follows",
+                )
+            write_status(status, done)
+            if done["outcome"] != "exited":
+                print(f"sandbox: {done['outcome']}: {done['reason']}", file=sys.stderr)
+    return done["exit_code"] if done["outcome"] == "exited" else FAILED
 
 
 if __name__ == "__main__":
