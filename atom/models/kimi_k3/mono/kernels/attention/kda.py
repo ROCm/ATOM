@@ -774,8 +774,18 @@ def attnres(c, task, sg, on, tls):
 def gemv_staging(s: int) -> dict:
     """``gemv_groups``' staging for an s-row step (``KdaPreBuild.gemv_unit`` /
     ``x_ahead``): from three token groups on, a column group a unit with x
-    four units ahead; else two groups a unit with x one ahead."""
+    four units ahead; else two groups a unit with x one ahead; a width that
+    spills at those, its ``LEAN_STAGING``."""
+    if s in LEAN_STAGING:
+        return dict(LEAN_STAGING[s])
     return {"gemv_unit": 1, "x_ahead": 4} if groups(s) >= 3 else {}
+
+
+# K4 (5-row) widths whose staging above spills (gfx950 AOT, both state pools,
+# with and without ReplaySSM), which the build gate then refuses: a column
+# group a unit, x fewer units ahead -- the same sums, served on mono.
+# shortcut: swept at K4 widths only; other spilling widths take the original path
+LEAN_STAGING = {25: {"gemv_unit": 1}, 45: {"gemv_unit": 1, "x_ahead": 3}}
 
 
 def xu_row(unit):
