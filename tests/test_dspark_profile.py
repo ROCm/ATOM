@@ -115,6 +115,27 @@ def test_identity_without_shard_index_hashes_the_shard_header_map(
     assert {**shards_only, "model_files": indexed["model_files"]} == indexed
 
 
+@pytest.mark.parametrize("index", [True, False])
+def test_identity_of_a_hub_id_is_its_snapshots(tmp_path, monkeypatch, index):
+    """`--model org/name` hashes the snapshot the id resolves to, with or
+    without its shard index, exactly as `--model <that snapshot>` does."""
+    from atom.model_loader import weight_utils
+
+    save_file({"a.weight": torch.zeros(1)}, tmp_path / "s1.safetensors")
+    local = identity_of(tmp_path, monkeypatch, index=index)
+
+    def snapshot_download(model, **kwargs):
+        assert kwargs == {"local_files_only": True, "allow_patterns": []}
+        if model == "org/name":
+            return str(tmp_path)
+        raise OSError(model)
+
+    monkeypatch.setattr(weight_utils, "snapshot_download", snapshot_download)
+    assert identity_of(tmp_path, monkeypatch, index=index, model="org/name") == local
+    expected = "model.safetensors.index.json" if index else "safetensors_weight_map"
+    assert expected in local["model_files"]
+
+
 @pytest.fixture
 def a8w4_runtime(monkeypatch):
     """Import the real boundary, stubbing only the external AITER capability API."""

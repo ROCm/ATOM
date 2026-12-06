@@ -136,7 +136,7 @@ def _ckpt_weight_map(model_path: str) -> dict[str, str]:
 
     from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
-    from atom.model_loader.weight_utils import local_model_dir, safetensors_weight_map
+    from atom.model_loader.weight_utils import safetensors_weight_map
 
     if os.path.isdir(model_path):
         return safetensors_weight_map(model_path)
@@ -149,8 +149,9 @@ def _ckpt_weight_map(model_path: str) -> dict[str, str]:
     # unreachable endpoint, a missing repo or entry (`OSError`s); an index that
     # is not JSON, has no ``weight_map`` or is not an object.
     except (OSError, ValueError, KeyError, TypeError):
-        # No index: count from the shards of a local snapshot instead.
-        return safetensors_weight_map(local_model_dir(model_path))
+        # No index: count from the shards of a local snapshot instead
+        # (`safetensors_weight_map` resolves the id itself).
+        return safetensors_weight_map(model_path)
 
 
 def _count_dspark_stages(model_path, default: int = 0) -> int:

@@ -182,9 +182,10 @@ class SafetensorsShards:
     def weight_map(self) -> dict[str, str]:
         """Tensor name -> shard file name: exactly the index's ``weight_map``
         when there is one, else the same map built from the shard headers. A
-        name stored in two shards is refused rather than resolved to either,
-        and a directory with neither an index nor a shard raises
-        `FileNotFoundError`, as the missing index did before."""
+        name stored in two shards is refused rather than resolved to either.
+        A directory with neither an index nor a shard raises
+        `FileNotFoundError`, as the missing index did before; shards that hold
+        no tensor (only ``__metadata__``) raise `ValueError`, which says so."""
         if self.index is not None:
             return self.index
         weight_map: dict[str, str] = {}
@@ -195,18 +196,31 @@ class SafetensorsShards:
                         f"{name} is stored in both {weight_map[name]} and {shard}"
                     )
                 weight_map[name] = shard
-        if not weight_map:
+        if not self.headers:
             raise FileNotFoundError(
                 f"{self.directory} has neither {SAFE_WEIGHTS_INDEX_NAME} nor a "
                 "*.safetensors shard"
             )
+        if not weight_map:
+            raise ValueError(
+                f"{self.directory} has no {SAFE_WEIGHTS_INDEX_NAME}, and its "
+                f"{len(self.headers)} *.safetensors shard(s) hold no tensors "
+                "(only __metadata__)"
+            )
         return weight_map
 
 
-def safetensors_weight_map(model_dir: str | Path) -> dict[str, str]:
-    """Tensor name -> shard file name of the local checkpoint in `model_dir`
-    (`SafetensorsShards.weight_map`)."""
-    return SafetensorsShards(model_dir).weight_map
+def safetensors_weight_map(model: str | Path) -> dict[str, str]:
+    """Tensor name -> shard file name of the checkpoint `model`, named by
+    local directory or by hub id (resolved by `local_model_dir`, never
+    downloaded): `SafetensorsShards.weight_map`, its shard index, else the map
+    its shard headers build.
+
+    This is the one entry point for "which shard holds tensor X": a reader
+    that opens the index itself has to remember both the hub-id resolve and
+    the index-less snapshot, and the copies that did not are what this
+    replaced."""
+    return SafetensorsShards(local_model_dir(str(model))).weight_map
 
 
 # safetensors dtype tags of unquantized storage.

@@ -10,7 +10,7 @@ from pathlib import Path
 import torch
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
-from atom.model_loader.weight_utils import safetensors_weight_map
+from atom.model_loader.weight_utils import local_model_dir, safetensors_weight_map
 
 
 def _model_file_digests(model: Path) -> dict[str, str]:
@@ -38,7 +38,8 @@ def calibration_identity(config, device):
     spec = config.speculative_config
     draft_dtype = spec.draft_kv_dtype if spec is not None else config.kv_cache_dtype
     identity = {
-        "model_files": _model_file_digests(Path(config.model)),
+        # `--model` may be a hub id: hash the snapshot it resolves to.
+        "model_files": _model_file_digests(Path(local_model_dir(config.model))),
         "model_type": config.hf_config.model_type,
         "tensor_parallel_size": config.tensor_parallel_size,
         "kv_cache_dtype": config.kv_cache_dtype,

@@ -1,8 +1,6 @@
 import functools
 import importlib
-import json
 import logging
-import os
 from collections.abc import Iterable
 
 import torch
@@ -33,6 +31,9 @@ from vllm.sequence import IntermediateTensors
 
 import atom  # noqa: F401
 from atom.model_ops.embed_head import empty_token_ids
+from atom.models.deepseek_v4_expert_dtype import (
+    maybe_set_v4_expert_dtype as _maybe_set_v4_expert_dtype,
+)
 from atom.plugin.config import (
     _generate_atom_config_from_vllm_config,
     generate_atom_config_for_plugin_mode,
@@ -97,69 +98,6 @@ _DEEPSEEK_V4_MTP_ARCHES: set[str] = _DEEPSEEK_V4_ARCHES - {_DEEPSEEK_V4_ARCH}
 # method is refused by `_refuse_unsupported_v41_speculation`.
 _DEEPSEEK_V41_ARCH = "DeepseekV41ForCausalLM"
 _DEEPSEEK_V41_ARCHES: set[str] = {_DEEPSEEK_V41_ARCH}
-
-
-def _probe_v4_routed_expert_dtype(model_path) -> str | None:
-    """Return ``"fp4"`` / ``"fp8"`` / ``None`` for a DeepSeek-V4 checkpoint's
-    routed-expert weights, read from the actual on-disk tensor dtype.
-
-    V4 stores routed experts (``ffn.experts.*.w{1,2,3}``) as either FP4 e2m1
-    (packed two-per-byte into (u)int8 + per_1x32 UE8M0 scale) or FP8 e4m3
-    (per-block 128x128). The checkpoint's global ``quantization_config`` only
-    describes the FP8 *projection* scheme, so the routed-expert dtype can only
-    be known by reading the weight tensor itself.
-    """
-    if not model_path or not os.path.isdir(model_path):
-        return None
-    idx_path = os.path.join(model_path, "model.safetensors.index.json")
-    if not os.path.isfile(idx_path):
-        return None
-    try:
-        with open(idx_path) as f:
-            wmap = json.load(f).get("weight_map", {})
-        probe = next(
-            (k for k in wmap if ".ffn.experts." in k and k.endswith(".w1.weight")),
-            None,
-        )
-        if probe is None:
-            return None
-        from safetensors import safe_open
-
-        with safe_open(os.path.join(model_path, wmap[probe]), framework="pt") as h:
-            dt = str(h.get_slice(probe).get_dtype()).upper()
-    except Exception:
-        return None
-    if dt in ("I8", "U8", "UINT8", "INT8"):
-        return "fp4"  # FP4 e2m1 packed two values per byte
-    if dt in ("F8_E4M3", "F8_E4M3FN", "F8_E4M3FNUZ"):
-        return "fp8"
-    return None
-
-
-def _maybe_set_v4_expert_dtype(atom_config, vllm_config) -> None:
-    """Pin DeepSeek-V4 ``hf_config.expert_dtype`` from the on-disk routed-expert
-    dtype so ``make_v4_quant_config`` selects the correct (FP4 vs FP8) spec.
-
-    Checkpoints like DeepSeek-V4-Flash ship FP4 routed experts + FP8
-    projections, but their global ``quantization_config`` only declares the FP8
-    scheme. The model's parser-based auto-detection therefore mis-classifies the
-    routed experts as FP8-block and dequantizes the FP4 expert weights wrongly,
-    producing garbage output. ``expert_dtype`` is the model's documented
-    override hook; we set it from the real on-disk dtype.
-    """
-    hf_config = getattr(atom_config, "hf_config", None)
-    if hf_config is None or getattr(hf_config, "expert_dtype", None):
-        return  # explicit config / prior setting wins
-    model_path = getattr(getattr(vllm_config, "model_config", None), "model", None)
-    dtype = _probe_v4_routed_expert_dtype(model_path)
-    if dtype:
-        hf_config.expert_dtype = dtype
-        logger.info(
-            "DeepSeek-V4: pinned expert_dtype=%s from on-disk routed-expert "
-            "weights (%s)",
-            dtype,
-            model_path,
-        )
 
 
 _ATOM_MODEL_CLASSES: dict[str, str] = {
