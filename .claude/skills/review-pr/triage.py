@@ -283,7 +283,6 @@ def hardcoded_launch_knob(files):
 # Earlier this was 3500 lines / 20 files, anchored on "larger than anything ever merged".
 # That fires on 0 of 40 PRs: a warning that never warns, which is the failure this whole
 # line exists to prevent one level up.
-TEST_PATH = re.compile(r"(^|/)(tests?|op_tests)/|(^|/)test_|_test\.(py|cpp|cu)$")
 BIG_FILES, BIG_ADDED = 11, 500
 
 
@@ -319,7 +318,7 @@ def coverage_text(files):
     # Both counts exclude tests, for the same reason and so they cannot disagree: a diff
     # of three source files and nine test files is three files of review surface, and
     # counting the nine would flag exactly the PRs that are best covered.
-    code = {path: f for path, f in files.items() if not TEST_PATH.search(path)}
+    code = {path: f for path, f in files.items() if not _atom_triage.is_test(path)}
     nf = len(code)
     na = sum(f["added"] for f in code.values())
     if nf <= BIG_FILES and na <= BIG_ADDED:
@@ -654,7 +653,7 @@ def derive(files, title=""):
     # _atom_triage.py's; whether each check applies is the reviewer's.
     hit("review-text", "K1 K2")
     hit("review-evidence", "K5 K8")
-    if _atom_triage.changes_product_code(paths, TEST_PATH.search):
+    if _atom_triage.changes_product_code(paths):
         hit("product-code", "K3 K4 K6 K7 K9 K10")
     return t
 
@@ -1056,7 +1055,7 @@ def rules_mode(title, facts, scope_path):
         return 0
     rules = sorted({r for _, rs in types for r in rs.split()})
     print(f"  files={len(files)}  types={len(types)}  rules={len(rules)}/{len(ALL_RULES.split())}")
-    depth = _atom_triage.depth(files, types, TEST_PATH.search)
+    depth = _atom_triage.depth(files, types)
     print(coverage_line(files))
     print(f"  depth: {depth[0]} -- {depth[1]}")
     tiers = {p: "TIER1" if _tier_hit(p, TIER1) else "TIER2" if _tier_hit(p, TIER2)

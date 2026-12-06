@@ -19,87 +19,146 @@ import scoped_pr
 import triage
 
 
-def TEST(path):
-    """A test path, as triage.py's TEST_PATH says: under a test(s)/ directory."""
-    return any(p in ("test", "tests") for p in pathlib.PurePosixPath(path).parts[:-1])
-
-
 def files(path, added):
     return {path: {"add": ["x"] * added, "added": added}}
 
 
-def test_code_is_decided_by_file_type_not_directory():
-    assert _atom_triage.is_code(".claude/skills/review-pr/run_one.sh")
-    assert _atom_triage.is_code(".github/scripts/run.py")
-    assert not _atom_triage.is_code("atom/README.md")
+# One classifier, every reader: (path, its kind). The names a prefix rule got wrong
+# (requirements_gate.py, Dockerfile_utils.py, a docs note named requirements_*) and the
+# paths validation triage used to call static (.claude/, .toml) included.
+KINDS = [
+    ("docs/a.md", "prose"),
+    ("atom/README.md", "prose"),
+    ("atom/README.rst", "prose"),
+    ("docs/notes.txt", "prose"),
+    ("docs/requirements_notes.txt", "prose"),
+    (".claude/skills/review-pr/SKILL.md", "prose"),
+    ("tests/README.md", "prose"),
+    ("requirements.txt", "build"),
+    ("requirements-dev.txt", "build"),
+    ("docs/requirements.txt", "build"),
+    ("requirements.in", "build"),
+    ("docker/Dockerfile", "build"),
+    ("docker/Dockerfile.rocm", "build"),
+    ("docker/rocm.dockerfile", "build"),
+    ("csrc/CMakeLists.txt", "build"),
+    ("cmake/hip.cmake", "build"),
+    ("3rdparty/fix.patch", "build"),
+    ("pyproject.toml", "build"),
+    ("setup.cfg", "build"),
+    ("MANIFEST.in", "build"),
+    (".github/workflows/pre-checks.yaml", "build"),
+    (".github/CODEOWNERS", "build"),
+    ("tests/test_x.py", "test"),
+    ("atom/foo_test.py", "test"),
+    ("op_tests/x.py", "test"),
+    ("atom/requirements_gate.py", "product"),
+    ("atom/Dockerfile_utils.py", "product"),
+    (".claude/skills/review-pr/run_one.sh", "product"),
+    ("ruff.toml", "product"),
+    ("atom/configs/tuned_fmoe.csv", "product"),
+    ("atom/configs/model.json", "product"),
+    ("recipes/serve.yaml", "product"),
+    ("scripts/launch", "product"),
+    ("notes.txt", "product"),
+    ("LICENSE", "product"),
+    ("atom/x.py", "product"),
+]
+
+
+@pytest.mark.parametrize("path, want", KINDS)
+def test_one_classifier_decides_every_reader(path, want, tmp_path):
+    """kind() is the one answer, and depth (rules.json) and the validation triage
+    (validation_requirement.json) give it: product code is Standard and runtime;
+    build is runtime but Quick; prose and tests are neither."""
+    assert _atom_triage.kind(path) == want
+    assert _atom_triage.depth(files(path, 1), [])[0] == (
+        "Standard" if want == "product" else "Quick"
+    )
+    facts, _ = _atom_triage.validation({}, {path: {"status": "M"}}, tmp_path, "HEAD")
+    assert facts["families"] == [want]
+    assert facts["required"] is (want in ("build", "product"))
+
+
+def test_a_diff_of_prose_alone_is_text_only():
     assert _atom_triage.text_only(["docs/a.md", "atom/README.rst", "docs/notes.txt"])
     assert not _atom_triage.text_only([".claude/skills/review-pr/_panel.py"])
+    assert not _atom_triage.text_only(["docs/a.md", "notes.txt"])
+    assert not _atom_triage.text_only(["docs/a.md", "Dockerfile"])
     assert not _atom_triage.text_only([])
 
 
-@pytest.mark.parametrize(
-    "path",
-    [
-        "pyproject.toml",
-        "requirements.txt",
-        "docs/requirements.txt",
-        "atom/configs/tuned_fmoe.csv",
-        "scripts/launch",
-        "atom/configs/model.json",
-        "recipes/serve.yaml",
-        "notes.txt",
-        "LICENSE",
-    ],
-)
-def test_a_type_not_on_the_prose_allowlist_is_code(path):
-    """Prose is an allowlist; everything else is code, so a type nobody listed gets
-    the code checks instead of failing open to K1 K2 alone."""
-    assert _atom_triage.is_code(path)
-    assert not _atom_triage.is_prose(path)
-    assert not _atom_triage.text_only(["docs/a.md", path])
+def test_product_code_excludes_tests_and_build():
+    assert not _atom_triage.changes_product_code(["tests/test_x.py", "Dockerfile"])
+    assert _atom_triage.changes_product_code(["tests/test_x.py", "atom/x.py"])
 
 
-def test_build_and_ci_files_are_code_but_not_product_code():
-    for path in (
-        "docker/Dockerfile",
-        "docker/Dockerfile.rocm",
-        "csrc/CMakeLists.txt",
-        "cmake/hip.cmake",
-        "3rdparty/fix.patch",
-        ".github/workflows/pre-checks.yaml",
-        ".github/actions/setup/action.yml",
-        ".github/CODEOWNERS",
-        "pyproject.toml",
-        "requirements-dev.txt",
-    ):
-        assert _atom_triage.is_code(path), path
-        assert not _atom_triage.changes_product_code([path], TEST), path
-    for path in ("recipes/serve.yaml", "atom/configs/tuned_fmoe.csv", "scripts/launch"):
-        assert _atom_triage.changes_product_code([path], TEST), path
-
-
-def test_product_code_excludes_tests():
-    assert not _atom_triage.changes_product_code(["tests/test_x.py"], TEST)
-    assert _atom_triage.changes_product_code(["tests/test_x.py", "atom/x.py"], TEST)
-
-
-def test_deep_outranks_quick_and_skill_code_is_standard():
+def test_deep_outranks_quick():
     big_docs = files("docs/a.md", 301)
-    assert _atom_triage.depth(big_docs, [], TEST) == (
-        "Deep",
-        "301 added lines (over 300)",
-    )
-    assert _atom_triage.depth(files("docs/a.md", 3), [], TEST)[0] == "Quick"
-    skill = files(".claude/skills/review-pr/x.py", 3)
-    assert _atom_triage.depth(skill, [], TEST)[0] == "Standard"
-    ci = files(".github/workflows/x.yaml", 3)
-    assert _atom_triage.depth(ci, [], TEST)[0] == "Quick"
-    assert _atom_triage.depth(files("tests/test_x.py", 3), [], TEST)[0] == "Quick"
+    assert _atom_triage.depth(big_docs, []) == ("Deep", "301 added lines (over 300)")
     code = files("atom/x.py", 1)
     tier = [("tier1-every-request", "STEP4")]
-    assert _atom_triage.depth(code, tier, TEST) == ("Deep", "tier1-every-request")
+    assert _atom_triage.depth(code, tier) == ("Deep", "tier1-every-request")
     triton = [("triton-mask-bounds", "T1")]
-    assert _atom_triage.depth(code, triton, TEST)[0] == "Deep"
+    assert _atom_triage.depth(code, triton)[0] == "Deep"
+
+
+def test_no_file_list_from_git_requires_validation(tmp_path):
+    facts, lines = _atom_triage.validation({}, None, tmp_path, "HEAD")
+    assert facts["required"] is True and facts["families"] == []
+    assert lines[0] == "validation triage: REQUIRED ()"
+
+
+@pytest.mark.parametrize(
+    "changed, target, blocker",
+    [
+        ({"atom/x.py": "M", "tests/test_a.py": "M"}, "tests/test_a.py", None),
+        (
+            {"atom/x.py": "M", "tests/test_a.py": "M", "tests/test_b.py": "A"},
+            "tests/test_b.py",
+            None,
+        ),
+        (
+            {"atom/x.py": "M", "tests/test_a.py": "A", "tests/test_b.py": "A"},
+            None,
+            "2 candidate targets",
+        ),
+        (
+            {"atom/x.py": "M", "tests/benchmarks/test_a.py": "A"},
+            None,
+            "no existing test imports",
+        ),
+        (
+            {"docs/a.md": "M", "tests/test_a.py": "M"},
+            None,
+            "no runtime surface changed",
+        ),
+    ],
+)
+def test_the_validation_target_is_the_one_test_the_pr_touches(
+    tmp_path, changed, target, blocker
+):
+    """A target only from a test the PR touches (or adds, when it touches several), never
+    a benchmark; without one, the reason, the run's tree holding no test that imports it.
+    """
+    files = {p: {"status": s} for p, s in changed.items()}
+    facts, _ = _atom_triage.validation({}, files, tmp_path, "HEAD")
+    assert facts["target"] == target
+    assert (blocker or "") in (facts["blocking_reason"] or "")
+
+
+def test_the_perf_harness_is_read_at_the_prs_head(tmp_path):
+    """The one A/B the card asks for, from the target as the head holds it."""
+    work = scoped_pr.scoped(
+        tmp_path, {"atom/x.py": "x = 2\n", "tests/test_a.py": "@perftest\n"}
+    )
+    kept = json.loads((work / "scope.json").read_text(encoding="utf-8"))
+    meta = {"title": "faster decode"}
+    facts, lines = _atom_triage.validation(
+        meta, kept["files"], kept["root"], kept["head"]
+    )
+    assert facts["perf_command"] == "python3 tests/test_a.py" and facts["perf_claimed"]
+    assert "perf triage: REQUIRED (PR claims perf)" in lines
 
 
 def test_rules_json_carries_the_facts(tmp_path):
