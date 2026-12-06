@@ -59,22 +59,28 @@ For Speculative Decoding Draft Distillation, AtomRL splits GPUs between teacher 
 The on-disk layout mirrors the separation of concerns above:
 
 ```
-AtomRL/
-├── atomrl/                        # Main Python package
+ATOM/atomrl/
+├── atomrl/                         # Main Python package
 │   ├── core/                       #   Config, DataProto, registry, types
 │   ├── controller/                 #   Ray cluster, worker groups, dispatch
 │   ├── workers/                    #   Actor, critic, ref, reward, rollout, hybrid
 │   ├── engine/
-│   │   ├── inference/              #   ATOM engine wrapper, generation, weight loader
-│   │   └── training/               #   FSDP2/Megatron backends, weight sync
-│   ├── algorithms/                 #   GRPO, DAPO, PPO, loss functions
+│   │   ├── inference/              #   ATOM / vLLM servers, IPC and RDMA weight transfer
+│   │   └── training/               #   FSDP2 / Megatron engines, HF-Megatron bridges
+│   ├── algorithms/                 #   GRPO, DAPO, PPO, loss functions, rollout correction
 │   ├── quantization/               #   FP8 rollout, KV-cache, training, correction
 │   ├── moe/                        #   R3 recorder/replayer/manager, expert parallel
-│   ├── trainer/                    #   RLTrainer main loop, callbacks
+│   ├── rewards/                    #   Rule-based math reward
+│   ├── transfer/                   #   SDDD hidden-state transfer (Mooncake / MORI)
+│   ├── plugin/                     #   verl and vime integrations
+│   ├── lumen/                      #   Lumen training engine (atomrl.lumen)
+│   ├── trainer/                    #   RLTrainer main loop, sync / one-step-off / fully async
 │   └── utils/                      #   Logging, checkpoint, metrics, distributed
 │
-├── configs/                        # Reference YAML configs + production recipes
-├── examples/                       # Launch scripts (run_grpo.py, run_dapo.py, etc.)
+├── configs/                        # Reference YAML configs + recipes
+├── examples/                       # DAPO, GRPO, FlowGRPO, SDDD, plugin examples; run.sh harness
+├── release/                        # Release image build and validation
+├── lumen/                          # Lumen examples and docs
 ├── scripts/                        # SLURM launchers
 ├── tests/                          # Unit / integration / e2e tests
 └── docker/                         # Dockerfile.dev, Dockerfile.release, Dockerfile.lumen*

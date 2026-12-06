@@ -1,4 +1,4 @@
-# FP8 training example
+# FP8 Training
 
 This example mirrors `configs/grpo_dense_fp8.yaml`: FP8 W8A8 rollout in ATOM, hybrid FP8 training in Lumen, and token-level TIS correction so FP8 rollouts remain usable as a behavior policy.
 

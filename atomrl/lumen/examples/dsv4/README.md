@@ -170,7 +170,7 @@ it no longer participates in Hyper-Connection.
 
 DSV4 changes to Megatron split into **SOURCE (on-disk)** and **runtime (import/build time)** layers.
 
-- **Full patch catalog (recommended):** [Megatron Patch Registry](../../lumen-docs/docs/source/advance/patch_registry.md)
+- **Full patch catalog (recommended):** the Megatron patch registry in [`atomrl/lumen/patches/`](../../../atomrl/lumen/patches/)
 - **Quick reference:** [PATCHES.md](./PATCHES.md)
 
 Common commands:

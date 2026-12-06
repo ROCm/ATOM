@@ -7,7 +7,6 @@ on:
     paths:
       - ".github/workflows/deploy-atomrl-docs.yml"
       - "atomrl/atomrl-docs/**"
-      - "atomrl/lumen/lumen-docs/**"
   workflow_dispatch:
 
 jobs:
@@ -30,27 +29,62 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: |
-            atomrl/atomrl-docs/docs/requirements.txt
-            atomrl/lumen/lumen-docs/docs/requirements.txt
+          cache-dependency-path: atomrl/atomrl-docs/docs/requirements.txt
 
       - name: Install documentation dependencies
-        run: |
-          python -m pip install \
-            -r atomrl/atomrl-docs/docs/requirements.txt \
-            -r atomrl/lumen/lumen-docs/docs/requirements.txt
+        run: python -m pip install -r atomrl/atomrl-docs/docs/requirements.txt
 
       - name: Build AtomRL documentation
         run: |
           sphinx-build -W --keep-going -b html \
             atomrl/atomrl-docs/docs/source /tmp/atomrl-docs
           test -f /tmp/atomrl-docs/index.html
+          test -f /tmp/atomrl-docs/examples/sft/index.html
 
-      - name: Build Lumen documentation
+      - name: Generate redirects from the old Lumen site
         run: |
-          sphinx-build -W --keep-going -b html \
-            atomrl/lumen/lumen-docs/docs/source /tmp/lumen-docs
-          test -f /tmp/lumen-docs/index.html
+          python - <<'PY'
+          from pathlib import Path
+
+          built = Path("/tmp/atomrl-docs")
+          out = Path("/tmp/lumen-redirects")
+          old_pages = [
+              "index", "roadmap", "architecture", "search", "genindex",
+              "about/backends", "about/features", "about/model_support", "about/performance",
+              "advance/distributed", "advance/feature_catalog", "advance/fp8_training",
+              "advance/lora", "advance/mxfp4_training", "advance/patch_registry",
+              "api/modules", "api/ops", "api/quantize",
+              "containers/docker", "development/documentation", "development/testing",
+              "environment/multi_node", "environment/single_node",
+              "quickstart/install", "quickstart/quick_start",
+              "examples/dsv4", "examples/llama2_sft", "examples/llama31_pretrain",
+              "examples/qwen3", "examples/runbook", "examples/veomni",
+          ]
+          same = {"roadmap", "search", "genindex", "containers/docker",
+                  "development/documentation", "development/testing"}
+          pages = {}
+          for page in old_pages:
+              if page.startswith("examples/"):
+                  target = "examples/sft/" + page.split("/", 1)[1]
+              elif page in same:
+                  target = page
+              else:
+                  target = "index"
+              assert (built / f"{target}.html").is_file(), target
+              pages[f"{page}.html"] = f"{target}.html"
+          for rel, target in pages.items():
+              up = "../" * (rel.count("/") + 1)
+              url = f"{up}atomrl/{target}"
+              dst = out / rel
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              dst.write_text(
+                  f'<!DOCTYPE html><html><head><meta charset="utf-8">'
+                  f'<meta http-equiv="refresh" content="0; url={url}">'
+                  f'<link rel="canonical" href="{url}"><title>Moved</title></head>'
+                  f'<body>Lumen documentation moved to <a href="{url}">{url}</a>.</body></html>\n'
+              )
+          print(f"wrote {len(pages)} redirects")
+          PY
 
       - name: Publish documentation
         run: |
@@ -64,14 +98,14 @@ jobs:
           rm -rf atomrl lumen
           mkdir -p atomrl lumen
           cp -a /tmp/atomrl-docs/. atomrl/
-          cp -a /tmp/lumen-docs/. lumen/
+          cp -a /tmp/lumen-redirects/. lumen/
           touch .nojekyll
 
-          git add atomrl lumen .nojekyll
+          git add -A atomrl lumen .nojekyll
           if git diff --cached --quiet; then
             echo "Documentation is already up to date."
           else
-            git commit -m "docs: deploy AtomRL and Lumen documentation"
+            git commit -m "docs: deploy AtomRL documentation"
             git push origin HEAD:gh-pages
           fi
 
