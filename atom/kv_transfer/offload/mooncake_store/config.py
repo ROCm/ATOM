@@ -188,7 +188,8 @@ def store_state_tier(config: Any) -> bool:
     per-request state (`state_offload.STATE_TIER_LAYOUTS`)."""
     from atom.model_engine.state_offload import tier_keeps_state
 
-    return tier_keeps_state("mooncake_store", offcfg.select_offload_layout(config))
+    layout = offcfg.select_offload_layout(config)
+    return tier_keeps_state("mooncake_store", layout, config)
 
 
 def store_worker_class(config: Any) -> type:

@@ -712,6 +712,14 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             metas=[c.build_connector_meta() for c in self._connectors]
         )
 
+    def build_load_meta(self) -> MultiConnectorMetadata:
+        """The offload tier's queued loads alone (its `build_load_meta`); the
+        other subs build with the step's own metadata."""
+        tier = self._prefetch_tier()
+        return MultiConnectorMetadata(
+            metas=[c.build_load_meta() if c is tier else None for c in self._connectors]
+        )
+
     def update_state_after_alloc(self, seq: Any) -> None:
         for c in self._connectors:
             c.update_state_after_alloc(seq)

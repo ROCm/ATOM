@@ -161,6 +161,7 @@ def created_state(h, monkeypatch):
     for key in REGISTERED:
         setattr(stage, key, getattr(h.c, key))
     stage._side_channel_port = free_port()
+    stage._transfers_state = False
     specs = []
     monkeypatch.setattr(sp, "export_views", lambda views: (b"", []))
     monkeypatch.setattr(sp, "StageLink", specs.append)
@@ -876,3 +877,11 @@ def test_a_created_send_process_sends_and_releases_over_its_listener(monkeypatch
     assert not c._ready.wait("xfer-a", 0)
     assert meta.engine_id == f"{state['local_ip']}:17002"
     assert meta.kv_caches_base_addr == [v.data_ptr() for v in h.src_views]
+
+
+def test_stage_before_registration_has_nothing_to_send():
+    """Warmup forwards reach the connector before register_kv_caches starts the
+    send process (the KV pool's provider creates it early): a no-op, not an error."""
+    stage = send_stage()
+    assert stage._send_process is None
+    stage.record_kv_cache_ready(["warmup-0"])
