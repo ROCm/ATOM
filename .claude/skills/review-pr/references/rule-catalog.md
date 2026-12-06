@@ -260,7 +260,7 @@ a correct benchmark).
 
 | Check | Trigger |
 |---|---|
-| HK1 temp script | `runperf-*.sh`, `test_local_*.py`, throwaway benches in the diff |
+| HK1 temp script | asked of every file the PR adds: a local run, a throwaway bench or probe, scratch output |
 | HK2 unrelated files | files with no link to the PR's purpose |
 | HK3 bug fix without a regression test | no test or repro |
 | HK4 TODO / stub in a new path | `# TODO`, `raise NotImplementedError`, lone `pass` in a new branch |

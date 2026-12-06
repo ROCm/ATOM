@@ -66,7 +66,9 @@ CI_DIR = ".github/"
 # how deep the review reads is decided only by what a path or a real tool carries: a
 # product file in one of DEEP_AREAS, or one whose head blob `ast` finds importing one of
 # DEEP_FACTS, top-level packages (triage.content_facts; a product Python file that does
-# not parse counts as importing all of them), or a diff over DEEP_ADDED lines. A family
+# not parse counts as importing all of them), a product file that is not Python (C++,
+# HIP, assembly, a shader, a shell script: `ast` reads none of them, so what it holds is
+# unknown, and unknown is Deep), or a diff over DEEP_ADDED lines. A family
 # keyed on `atom` alone says nothing about depth: deriving it for every change under
 # atom/ once made every one of them Deep (hostile13: a 9-line P/D fix read like a kernel
 # rewrite). aiter is no depth fact for the same reason: most product files import it.
@@ -149,24 +151,12 @@ AREAS = (
     ),
     ("env-registry", ("atom/utils/envs.py",)),
     ("common-path", ("atom/model_ops/*", "atom/model_engine/*", "atom/spec_decode/*")),
-    # A kernel by where it lives: a kernels directory, or a compiled kernel source. A
-    # Triton kernel can live in any Python file under atom/ (on main, 2026-12, 180 do, in
-    # no directory list): depth finds that one by its import (triage.content_facts).
-    (
-        "kernel",
-        (
-            "atom/*/kernels/*",
-            "atom/*_kernels/*",
-            "atom/*.cu",
-            "atom/*.cuh",
-            "atom/*.hip",
-        ),
-    ),
+    # A kernel by where it lives: a kernels directory. A Triton kernel can live in any
+    # Python file under atom/ (on main, 2026-12, 180 do, in no directory list): depth
+    # finds that one by its import (triage.content_facts), and a compiled kernel source
+    # by not being Python (deep_reasons).
+    ("kernel", ("atom/*/kernels/*", "atom/*_kernels/*")),
     ("process-env-module", ("atom/process_env.py",)),
-    (
-        "temp-script",
-        ("*.sh", "runperf*", "*/runperf*", "test_local_*", "*/test_local_*"),
-    ),
     ("python", ("*.py",)),
     # The validation target's tree (ATOM's tests live under tests/), and benchmarks in it.
     ("tests-tree", ("tests/*",)),
@@ -240,9 +230,9 @@ def changes_product_code(paths):
 
 
 def deep_reasons(files, facts):
-    """{reason: [path]}: each DEEP_AREAS area a product file is in, and each DEEP_FACTS
+    """{reason: [path]}: each DEEP_AREAS area a product file is in, each DEEP_FACTS
     package it imports (`facts`: {path: frozenset of imported top-level packages, or None
-    when its blob did not parse}).
+    when its blob did not parse}), and whether it is not Python at all.
     """
     out = {}
     for path in sorted(files):
@@ -251,7 +241,9 @@ def deep_reasons(files, facts):
             continue
         got = facts.get(path, frozenset())
         reasons = [a for a in DEEP_AREAS if a in k.areas]
-        if got is None:
+        if "python" not in k.areas:
+            reasons.append("not Python")
+        elif got is None:
             reasons.append("unparsed Python")
         else:
             reasons += [f"imports {f}" for f in DEEP_FACTS if f in got]
