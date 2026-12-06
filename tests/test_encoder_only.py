@@ -8,7 +8,9 @@ a stub tower and the real embedding pool over a fake Mooncake engine."""
 import asyncio
 import base64
 import ctypes
+import gzip
 import io
+import json
 import sys
 from types import SimpleNamespace
 from typing import ClassVar
@@ -314,7 +316,6 @@ def test_weights_load_without_the_language_model(tmp_path, monkeypatch):
         ("POST", "/v1/responses"),
         ("GET", "/server_info"),
         ("GET", "/kv_transfer_info"),
-        ("POST", "/start_profile"),
     ],
 )
 def test_engine_routes_are_refused(server, method, path):
@@ -325,6 +326,39 @@ def test_engine_routes_are_refused(server, method, path):
 
     assert response.status_code == 400
     assert "encoder-only" in response.json()["error"]["message"]
+
+
+def test_profiling_traces_the_encoder_thread(server, tmp_path):
+    encoder = server.make()
+    encoder.config.torch_profiler_dir = str(tmp_path)
+    encoder.config.model = "/models/Some-VL/"
+
+    assert _request("POST", "/start_profile").status_code == 200
+    assert _two_image_chat().status_code == 200
+    stopped = _request("POST", "/stop_profile")
+
+    assert stopped.status_code == 200
+    trace_dir = str(tmp_path / "encoder")
+    assert stopped.json()["traces"][0]["trace_dir"] == trace_dir
+    (trace,) = (tmp_path / "encoder").glob("Some-VL_ts_*.pt.trace.json.gz")
+    with gzip.open(trace, "rt") as f:
+        events = json.load(f)["traceEvents"]
+    names = {e.get("name") for e in events}
+    assert "encode[imgs=2 rows=6]" in names
+    assert "mm_vision_tower" in names
+    # The trace is written once: a second stop finds nothing to write.
+    assert _request("POST", "/stop_profile").status_code == 200
+    assert len(list((tmp_path / "encoder").iterdir())) == 1
+
+
+def test_profiling_without_a_profiler_dir_answers_500(server):
+    encoder = server.make()
+    encoder.config.torch_profiler_dir = None
+
+    response = _request("POST", "/start_profile")
+
+    assert response.status_code == 500
+    assert "--torch-profiler-dir" in response.json()["detail"]
 
 
 def test_weights_load_without_minimax_language_model(tmp_path, monkeypatch):
