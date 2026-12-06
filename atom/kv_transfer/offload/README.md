@@ -125,7 +125,7 @@ Four rules carry the module:
 | `kv_store/client.py` | The store client protocol every KV-store backend implements (register/unregister/exists/put/get/close/stats), and `CallRefused`. |
 | `kv_store/keys.py` | Layout namespace (with each backend's own prefix), the prompt's 16-byte chunk hash chain, and object key spelling. |
 | `kv_store/layouts.py` | The layouts a KV store moves (dense, M3 PAGE, V4.1 replay PAGE, Kimi-K3's dense KV beside its state images) and the codec for each; a backend names the subset it moves. |
-| `kv_store/pool.py` | `TransferSlotPool`: the registered save/load slots in HBM, with quarantine. |
+| `kv_store/pool.py` | `TransferSlotPool`: the registered save/load slots (HBM; pinned host memory for the TCP subclass), with quarantine. |
 | `kv_store/save_pipeline.py` | Opt-in save pipeline (`ATOM_STORE_SAVE_BATCH_CHUNKS`, default 0): one sender thread per worker makes a save's lookups and puts, so the save thread packs the next batch while the previous one is put. |
 | `kv_store/scheduler.py`, `kv_store/worker.py` | The scheduler (digest-carrying requests, paced save retries, lookup helpers) and worker (windowed put/get through the pool, completion protocol) every KV-store backend extends. |
 | `mooncake_store/config.py` | The `mooncake_store.*` settings (per-NIC Store pools included), the startup refusals (layouts other than dense, M3 PAGE, V4.1 PAGE and Kimi-K3, DCP > 1, odd chunks), and the worker and scheduler classes for a layout (`store_worker_class`, `store_scheduler_class`). |
@@ -812,6 +812,12 @@ this worker config.
 - **Leases and timeouts.** A read lease lasts 10 s (`--default_kv_lease_ttl`);
   a get that completes later returns `LEASE_EXPIRED` and fails its load. Every
   transfer batch waits at most 60 s, hard-coded in Mooncake.
+- **Pinned host pool (`protocol=tcp`).** Socket I/O needs host addresses, so a
+  TCP worker's pool is registered, page-locked host memory
+  (`PinnedTCPTransferSlotPool`), each region bounded to 8 windows of 64 MiB,
+  and every pack and unpack goes through the block GPU connector's staging
+  buffer and a fenced copy. Nothing of the pool is held back from the KV
+  budget. RDMA workers keep the HBM pool below.
 - **HBM.** The pool (1.25 GiB per worker by default, plus 2 MiB to align it)
   is allocated after the KV cache, and so are the staging buffers scattered
   windows go through: one per save and load thread, each at most
