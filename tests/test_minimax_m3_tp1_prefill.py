@@ -33,6 +33,7 @@ _PRODUCER = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
 def _deployment(**over):
     cfg = {
         "tensor_parallel_size": 1,
+        "hf_config": SimpleNamespace(architectures=["MiniMaxM3SparseForCausalLM"]),
         "kv_transfer_config": _PRODUCER,
         "dp": 1,
         "enable_dp_attention": False,
@@ -53,6 +54,7 @@ def _deployment(**over):
         ({"kv_transfer_config": {}}, False),  # a server that decodes
         ({"kv_transfer_config": dict(_PRODUCER, kv_role="kv_consumer")}, False),
         ({"kv_transfer_config": {"kv_connector": "lmcache_offload"}}, False),  # offload
+        ({"hf_config": SimpleNamespace(architectures=["LlamaForCausalLM"])}, False),
     ],
 )
 def test_path_needs_the_switch_a_tp1_producer_and_the_ops(ops, monkeypatch, over, want):
@@ -608,6 +610,37 @@ def test_a_moe_layer_hands_on_its_pair_or_folds_it(model, monkeypatch, defer):
     else:
         assert torch.equal(out, torch.full((3, 8), 13.0))
     assert torch.equal(residual, torch.full((3, 8), 3.0))
+    # each norm writes its scales in the layout of the GEMM it feeds (its N)
+    args_of = dict(seen)
+    assert args_of["norm_mxfp8"][5] == 12  # qkv_proj
+    assert args_of["norm_moe_input"][4] == 16  # the shared expert's gate_up
+
+
+def test_a_dense_layer_quantizes_for_its_qkv_then_its_gate_up(model, monkeypatch):
+    seen = []
+    _fake_ops(monkeypatch, seen)
+    layer = _moe_layer(False)
+    layer.is_moe_layer = False
+    layer.mlp = SimpleNamespace(
+        gate_up_proj=SimpleNamespace(weight=SimpleNamespace(shape=(24, 8)))
+    )
+    out, residual = model.MiniMaxM3DecoderLayer._forward_tp1(
+        layer, None, torch.zeros(3, 8), torch.zeros(3, 8), False
+    )
+    assert [n for n, _ in seen] == [
+        "norm_mxfp8",
+        "linear_q",
+        "linear_bf16",
+        "norm_mxfp8",
+        "mlp",
+    ]
+    norms = [args for name, args in seen if name == "norm_mxfp8"]
+    # the input norm feeds qkv_proj (N 12), the post norm the dense gate_up (N 24)
+    assert [args[5] for args in norms] == [12, 24]
+    assert norms[1][1] is None  # no shared expert's output to add
+    # residual 0 -> 1 -> 2 through the two norms; the MLP gets q8 1, gives 1 + 5
+    assert torch.equal(residual, torch.full((3, 8), 2.0))
+    assert torch.equal(out, torch.full((3, 8), 6.0))
 
 
 def test_dspark_taps_fold_a_deferred_pair(model, monkeypatch):

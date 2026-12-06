@@ -471,6 +471,24 @@ def test_the_m3_tp1_prefill_switch_is_in_the_key(tmp_path, monkeypatch):
     assert key._diff_key(*keys) == ["m3_tp1_prefill: daemon=False client=True"]
 
 
+def test_only_a_minimax_m3_producer_keys_the_tp1_prefill_path(tmp_path, monkeypatch):
+    # Another model loads the same at TP1 in any P/D role: one key, one daemon.
+    monkeypatch.setenv("ATOM_M3_TP1_PREFILL", "1")
+    producer = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
+
+    def role_keys(arch):
+        hf = SimpleNamespace(to_dict=lambda: {"hidden_size": 8}, architectures=[arch])
+        return [
+            _key(tmp_path, monkeypatch, hf_config=hf, kv_transfer_config=kv)
+            for kv in ({}, producer)
+        ]
+
+    assert key._diff_key(*role_keys("LlamaForCausalLM")) == []
+    assert key._diff_key(*role_keys("MiniMaxM3SparseForCausalLM")) == [
+        "m3_tp1_prefill: daemon=False client=True"
+    ]
+
+
 def test_the_m3_tp1_prefill_switch_reads_no_gpu(tmp_path, monkeypatch):
     # A launch's main process takes the key; the GPU runtime would hold memory
     # on its first GPU for good (preload.py).
