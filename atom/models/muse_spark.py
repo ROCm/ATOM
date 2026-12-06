@@ -61,10 +61,12 @@ from atom.models.muse_spark_math import (
     residual_gate_coeffs,
 )
 from atom.models.muse_spark_slots import (
+    has_native_slot_rows_ep,
     has_native_slots,
     has_native_slots_ep,
     muse_native_slots,
     muse_native_slots_ep,
+    muse_native_slots_ep_combine,
 )
 from atom.models.utils import IntermediateTensors, make_layers, maybe_prefix
 from atom.plugin.prepare import is_plugin_mode
@@ -534,6 +536,13 @@ class MuseSparkMoE(nn.Module):
         # "mxfp4" (AITER's grouped a8w4 GEMM) or "bf16" (the grouped a16w16
         # GEMMs); "" keeps the pre-expanded top-1 slots through FusedMoE.
         self.ep_slots = self._ep_slots_kind(method)
+        # MXFP4 EP slots straight into the FlyDSL combine, without the gather.
+        if (
+            self.ep_slots == "mxfp4"
+            and self.use_muse_flydsl
+            and has_native_slot_rows_ep()
+        ):
+            self.ep_slots = "mxfp4-rows"
         if self.ep_slots == "bf16":
             from atom.models.muse_spark_bf16 import muse_bf16_slots_ep
 
@@ -662,6 +671,21 @@ class MuseSparkMoE(nn.Module):
             )
         else:
             h = self.pre_expert_norm(h).to(x.dtype)
+        if self.ep_slots == "mxfp4-rows" and h.dtype == torch.bfloat16:
+            ex = self.experts
+            out = muse_native_slots_ep_combine(
+                h,
+                ids.to(torch.int32),
+                scores.float().contiguous(),
+                ex.w13_weight,
+                ex.w2_weight,
+                ex.w13_weight_scale,
+                ex.w2_weight_scale,
+                ex.expert_mask,
+                self.post_expert_norm.effective_weight,
+                self.post_norm_eps,
+            )
+            return self.post_expert_proj(tensor_model_parallel_all_reduce(out))
         if self.use_native_slots:
             ex = self.experts
             y = muse_native_slots(
@@ -672,7 +696,7 @@ class MuseSparkMoE(nn.Module):
                 ex.w13_weight_scale,
                 ex.w2_weight_scale,
             )
-        elif self.ep_slots == "mxfp4":
+        elif self.ep_slots.startswith("mxfp4"):
             ex = self.experts
             y = muse_native_slots_ep(
                 h,
