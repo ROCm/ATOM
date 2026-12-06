@@ -186,7 +186,7 @@ def test_an_added_import_is_resolved_against_the_merged_tree(
     """One import a new file adds, against a tree that has the rest: a name, a module, a
     submodule, a relative import, a name bound under a top-level try, a namespace
     package; what is not first-party, and what is not decidable, is said."""
-    work, scope, merged = scope_of(tmp_path, PKG, {**PKG, "atom/new.py": line + "\n"})
+    _, scope, merged = scope_of(tmp_path, PKG, {**PKG, "atom/new.py": line + "\n"})
     got = triage.render_symbols(scope, {"merged_tree": merged})
     assert f"checked {checked} first-party import(s)" in got
     for w in want:
@@ -240,16 +240,16 @@ def test_a_pr_that_does_not_merge_is_not_checked(tmp_path):
 )
 def test_n6_is_a_new_comment_in_python(tmp_path, base, head, n6, path, scanned):
     """A comment tokenize reads, new at head, outside this skill's own source."""
-    _, scope, _ = scope_of(tmp_path, {path: base}, {path: head})
-    facts = json.loads((tmp_path / "work" / "rules.json").read_text(encoding="utf-8"))
+    work = scoped_pr.scoped_trees(tmp_path, {path: base}, {path: head})
+    facts = json.loads((work / "rules.json").read_text(encoding="utf-8"))
     assert ("N6" in facts["rules"]) is (n6 and scanned)
 
 
 def test_n6_reads_no_prose(tmp_path):
     """A doc or the skill's own prose saying "workaround" is no comment in code."""
     files = {"docs/x.md": "# a workaround for now\n", "atom/m.py": "x = 2\n"}
-    _, scope, _ = scope_of(tmp_path, {p: "a\n" for p in files}, files)
-    facts = json.loads((tmp_path / "work" / "rules.json").read_text(encoding="utf-8"))
+    work = scoped_pr.scoped_trees(tmp_path, {p: "a\n" for p in files}, files)
+    facts = json.loads((work / "rules.json").read_text(encoding="utf-8"))
     assert "N6" not in facts["rules"]
 
 
