@@ -97,9 +97,12 @@ def _constant(path, name):
     """The value of `name = <constant>` at the top level of a Python file, or None."""
     tree = ast.parse(path.read_text(encoding="utf-8"))
     for node in tree.body:
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
-            if any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
-                return node.value.value
+        if (
+            isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Constant)
+            and any(isinstance(t, ast.Name) and t.id == name for t in node.targets)
+        ):
+            return node.value.value
     return None
 
 
@@ -110,9 +113,7 @@ def _owner_fallback(path):
         if not (isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or)):
             continue
         first, last = node.values[0], node.values[-1]
-        named = {
-            c.value for c in ast.walk(first) if isinstance(c, ast.Constant)
-        }
+        named = {c.value for c in ast.walk(first) if isinstance(c, ast.Constant)}
         if "OWNER_OVERRIDE" in named and isinstance(last, ast.Constant):
             return last.value
     return None
@@ -120,6 +121,7 @@ def _owner_fallback(path):
 
 def _notify_mod():
     import importlib.util
+
     spec = importlib.util.spec_from_file_location("_notify", HERE / "_notify.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -130,8 +132,17 @@ def _run_budget():
     """ATOM_RUN_BUDGET's default, as _run_lib.sh sets it when sourced with none set."""
     env = {k: v for k, v in os.environ.items() if k != "ATOM_RUN_BUDGET"}
     out = subprocess.run(
-        ["bash", "-c", '. "$1" && printf %s "$ATOM_RUN_BUDGET"', "-", str(HERE / "_run_lib.sh")],
-        env=env, capture_output=True, text=True, check=False,
+        [
+            "bash",
+            "-c",
+            '. "$1" && printf %s "$ATOM_RUN_BUDGET"',
+            "-",
+            str(HERE / "_run_lib.sh"),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     return int(out.stdout) if out.returncode == 0 and out.stdout.isdigit() else None
 
@@ -162,11 +173,16 @@ def check_owner_fallbacks():
     runner is down, or that a review vanished."""
     owners = _notify_mod().OWNERS
     bad = 0
-    for filename, cls in (("watchdog.py", "env"), ("lost_review.py", "flow"),
-                          ("queue_gate.py", "env")):
+    for filename, cls in (
+        ("watchdog.py", "env"),
+        ("lost_review.py", "flow"),
+        ("queue_gate.py", "env"),
+    ):
         got, default = _owner_fallback(HERE / filename), owners[cls][0]
         if got != default:
-            print(f"❌ {filename} pages {got!r}, but OWNERS' {cls} class is {default!r}")
+            print(
+                f"❌ {filename} pages {got!r}, but OWNERS' {cls} class is {default!r}"
+            )
             bad += 1
             continue
         print(f"✅ {filename} matches OWNERS' {cls} class: {default}")
@@ -185,16 +201,23 @@ def check_notified_handoff(wf):
     for step in report.get("steps") or []:
         report_env.update(step.get("env") or {})
     links = [
-        ("the review job has a step to write it",
-         any(s.get("id") == "notify" for s in review.get("steps") or [])),
-        ("the review job exports it",
-         (review.get("outputs") or {}).get("notified") == "${{ steps.notify.outputs.notified }}"),
-        ("the report job reads it",
-         report_env.get("NOTIFIED") == "${{ needs.review.outputs.notified }}"),
+        (
+            "the review job has a step to write it",
+            any(s.get("id") == "notify" for s in review.get("steps") or []),
+        ),
+        (
+            "the review job exports it",
+            (review.get("outputs") or {}).get("notified")
+            == "${{ steps.notify.outputs.notified }}",
+        ),
+        (
+            "the report job reads it",
+            report_env.get("NOTIFIED") == "${{ needs.review.outputs.notified }}",
+        ),
     ]
     broken = [name for name, found in links if not found]
     if broken:
-        print("❌ the notified handoff is broken at: %s" % "; ".join(broken))
+        print("❌ the notified handoff is broken at: {}".format("; ".join(broken)))
         return 1
     print("✅ notified handoff intact: _notify.py -> step -> job output -> report")
     return 0
@@ -213,13 +236,17 @@ def check_runner_label_matches(wf):
     hold is that the two agree.
     """
     runs_on = wf["jobs"][REVIEW_JOB].get("runs-on")
-    if not (isinstance(runs_on, list) and len(runs_on) == 2 and runs_on[0] == "self-hosted"):
+    if not (
+        isinstance(runs_on, list) and len(runs_on) == 2 and runs_on[0] == "self-hosted"
+    ):
         print(f"❌ the review job runs on {runs_on!r}, not [self-hosted, <label>]")
         return 1
     label, watched = runs_on[1], _constant(HERE / "watchdog.py", "RUNNER_LABEL")
     if watched != label:
-        print(f"❌ watchdog.py's RUNNER_LABEL {watched!r} is not the review job's "
-              f"label {label!r}; box_busy would watch the wrong box and page about a healthy one")
+        print(
+            f"❌ watchdog.py's RUNNER_LABEL {watched!r} is not the review job's "
+            f"label {label!r}; box_busy would watch the wrong box and page about a healthy one"
+        )
         return 1
     print(f"✅ watchdog.py watches the label the review job runs on: '{label}'")
     return 0
@@ -241,11 +268,15 @@ def check_no_write_grants(wf):
         if perms.get(key) == "write"
     ]
     if granted or any(p == "write-all" for _, p in scopes):
-        print(f"❌ atom-review-bot.yml grants write: {granted or 'write-all'} -- "
-              "_publish.py's missing --post is no longer its only closure")
+        print(
+            f"❌ atom-review-bot.yml grants write: {granted or 'write-all'} -- "
+            "_publish.py's missing --post is no longer its only closure"
+        )
         return 1
-    print("✅ atom-review-bot.yml grants no issues/pull-requests write anywhere; "
-          "_publish.py's missing --post is its only closure, as documented")
+    print(
+        "✅ atom-review-bot.yml grants no issues/pull-requests write anywhere; "
+        "_publish.py's missing --post is its only closure, as documented"
+    )
     return 0
 
 
@@ -259,9 +290,13 @@ def main():
             print(f"❌ {prompt}: SKILL.md anchors not found — {start!r} .. {end!r}")
             bad += 1
         elif block in prompt_text:
-            print(f"✅ {prompt}: quoted block matches SKILL.md verbatim ({len(block)} chars)")
+            print(
+                f"✅ {prompt}: quoted block matches SKILL.md verbatim ({len(block)} chars)"
+            )
         else:
-            print(f"❌ {prompt}: quoted block DRIFTED from SKILL.md — re-copy the section verbatim")
+            print(
+                f"❌ {prompt}: quoted block DRIFTED from SKILL.md — re-copy the section verbatim"
+            )
             bad += 1
     bad += check_owner_fallbacks()
     wf, why = _workflow()

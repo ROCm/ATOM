@@ -100,15 +100,15 @@ atom_sglang = "atom.plugin.sglang.register:register_plugin"
 # _collect.py, rewritten for ATOM's panel and sandbox, and triage.py, rewritten
 # to derive ATOM's rules from git's facts, and queue_gate.py, its test and
 # scan_index_width.py, which no longer match upstream (scan_index_width.py reads
-# scope.json and git's blobs, not diff text) and are linted and formatted like
-# any other file. Drop this
+# scope.json and git's blobs, not diff text), and watchdog.py, whose GitHub
+# client now raises one documented GitHubError for every failure outside the
+# code, and check_prompts.py, rewritten for ATOM's prompts: all linted and
+# formatted like any other file. Drop this
 # exemption once review-pr re-vendors against a newer aiter commit and the delta
 # is re-audited, or once a file here is deliberately rewritten past recognition.
-".claude/skills/review-pr/watchdog.py" = ["ALL"]
 ".claude/skills/review-pr/watchdog_test.py" = ["ALL"]
 ".claude/skills/review-pr/lost_review.py" = ["ALL"]
 ".claude/skills/review-pr/lost_review_test.py" = ["ALL"]
-".claude/skills/review-pr/check_prompts.py" = ["ALL"]
 # protoc's modules, committed exactly as atom/utils/generate_protos.py
 # writes them: no lint fix may rewrite them.
 "atom/entrypoints/grpc/atom_grpc_pb2.py" = ["ALL"]
@@ -136,8 +136,9 @@ atom_sglang = "atom.plugin.sglang.register:register_plugin"
 # not cover review-pr/tests/ (written for ATOM on this branch), _notify.py
 # (its owner-resolution was substantially rewritten for ATOM, not just
 # renamed, so it is linted normally), triage.py (rewritten for ATOM's rules,
-# formatted and linted normally), or queue_gate.py, queue_gate_test.py and
-# scan_index_width.py (no longer upstream's, formatted and linted normally).
+# formatted and linted normally), or queue_gate.py, queue_gate_test.py,
+# scan_index_width.py, watchdog.py and check_prompts.py (no longer upstream's,
+# formatted and linted normally).
 # Drop this once review-pr re-vendors
 # against a newer aiter commit and the delta is re-audited.
 #
@@ -149,11 +150,9 @@ force-exclude = '''
   | tests/models/glm52/kernels
 )/
 | \.claude/skills/review-pr/(
-    watchdog
-  | watchdog_test
+    watchdog_test
   | lost_review
   | lost_review_test
-  | check_prompts
 )\.py$
 | atom/entrypoints/grpc/atom_grpc_pb2(_grpc)?\.py$
 | atom/model_engine/zmq_protocol/engine_v1_pb2\.py$
