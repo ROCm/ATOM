@@ -8,6 +8,9 @@ selected.
 """
 
 support_model_arch_dict = {
+    "MuseSparkForConditionalGeneration": (
+        "atom.models.muse_spark.MuseSparkForConditionalGeneration"
+    ),
     "Qwen3ForCausalLM": "atom.models.qwen3.Qwen3ForCausalLM",
     "Qwen3MoeForCausalLM": "atom.models.qwen3_moe.Qwen3MoeForCausalLM",
     "LlamaForCausalLM": "atom.models.llama.LlamaForCausalLM",
