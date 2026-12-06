@@ -40,17 +40,20 @@
 #     to give), no capability in them (--cap-drop ALL, whatever bwrap's version keeps
 #     by default for uid 0), a session of its own (--new-session: no terminal of the
 #     runner's to inject into), --die-with-parent, and the agent's time limit enforced
-#     inside it:
-#     when the agent ends, its timeout ends, the sandbox's pid 1 exits and the kernel
-#     kills and reaps every process left in the namespace before bwrap returns, so none
-#     outlives its phase; and none had the host's copy of its directory in reach
-#     (_panel_test.sh's linger cases);
+#     outside it (_sandbox_run.py, which SIGKILLs the namespace's pid 1 past it): when the
+#     agent ends or is killed, the sandbox's pid 1 is gone and the kernel kills and reaps
+#     every process left in the namespace before bwrap returns, so none outlives its
+#     phase; and none had the host's copy of its directory in reach (_panel_test.sh's
+#     linger cases, _bounds_test.sh's stopped-limit case);
 #   - the network: a live review's agents share the host's and its resolver (they read
 #     CI runs and PR state on GitHub, K1 K5); a replay's (SBX_MODEL) have a network
 #     namespace of their own (_sandbox_run.py), a loopback and nothing else, whose one
-#     way out is a relay to the model endpoint ANTHROPIC_BASE_URL names
+#     way out is _sandbox_run.py's relay to the model endpoint ANTHROPIC_BASE_URL names
 #     (_sandbox_net.py): GitHub, the host's loopback and the rest of the network are out
 #     of reach (_net_test.sh).
+#   - what happened to it in an outcome record, SBX_STATUS, outside its reach: whether the
+#     agent ran, and its exit code, timed out, or was killed (_sandbox_run.py, read with
+#     sandbox_outcome); its exit code says none of it.
 # What it does not cover: a live review's agents can reach GitHub (anonymously, or with
 # that job token) and any service listening on the host's loopback; every agent can
 # read the backend's own credentials (the variables and files above), which it needs.
@@ -76,12 +79,13 @@ sandbox_env() {
   done
 }
 
-# The argv that runs a command in an agent's sandbox: SBX. Append the command to it.
-# SBX_MODEL, when set ("<host> <port>", sandbox_model), is a sandbox with no network of
-# its own: _sandbox_run.py gives it a namespace holding a loopback alone, its one way out
-# a relay to that model endpoint (_sandbox_net.py), and no proxy variable (nothing but
-# the relay to reach). Unset, the sandbox shares the host's network. bwrap shares the
-# namespace _sandbox_run.py runs it in either way (--share-net).
+# The argv that runs a command in an agent's sandbox: SBX, and its outcome record,
+# SBX_STATUS (<own dir>.status.json, beside the directory, never in the sandbox). Append
+# the command to SBX. SBX_MODEL, when set ("<host> <port>", sandbox_model), is a sandbox
+# with no network of its own: _sandbox_run.py gives it a namespace holding a loopback
+# alone, its one way out a relay to that model endpoint (_sandbox_net.py), and no proxy
+# variable (nothing but the relay to reach). Unset, the sandbox shares the host's
+# network. bwrap shares the namespace _sandbox_run.py runs it in either way (--share-net).
 sandbox_argv() {  # <own dir> <agent root> <seconds> [<read-only tree>...]
   local own="$1" root="$2" secs="$3" p e
   local mem="${ATOM_SANDBOX_MEMORY:-8589934592}" tasks="${ATOM_SANDBOX_TASKS:-1024}"
@@ -94,19 +98,21 @@ sandbox_argv() {  # <own dir> <agent root> <seconds> [<read-only tree>...]
       case "${e%%=*}" in http_proxy|https_proxy|no_proxy|HTTP_PROXY|HTTPS_PROXY|NO_PROXY) ;; *) envs+=("$e") ;; esac
     done
   fi
-  # OOMPolicy=kill: an OOM kill in the scope kills all of it (memory.oom.group), so the run
-  # sees 137; the default for a scope, stop, would TERM it and look like any failure.
+  # OOMPolicy=kill: an OOM kill in the scope kills all of it (memory.oom.group),
+  # _sandbox_run.py included, whose record then says the agent was killed; the default
+  # for a scope, stop, would TERM it and look like any failure.
+  SBX_STATUS="$own.status.json"
   SBX=(systemd-run --user --scope --quiet --collect
        -p MemoryMax="$mem" -p MemorySwapMax=0 -p TasksMax="$tasks" -p OOMPolicy=kill --
        env -i "${envs[@]}"
        unshare --user --map-root-user --mount --propagation private --
-       python3 -I "$_SBX_HERE/_sandbox_run.py" "$mem" "$tasks"
+       python3 -I "$_SBX_HERE/_sandbox_run.py" "$SBX_STATUS" "$secs" "$mem" "$tasks"
        "${ATOM_SANDBOX_FS:-2147483648}" "$own" "$mhost" "$mport" --
        bwrap --unshare-all --share-net --die-with-parent --new-session --cap-drop ALL)
   for p in /usr /bin /sbin /lib /lib32 /lib64 /etc; do SBX+=(--ro-bind-try "$p" "$p"); done
   if [ "$mhost" != - ]; then
-    # _sandbox_run.py writes these into the agent's filesystem before bwrap runs.
-    SBX+=(--ro-bind "$own.fs/net" "$SBX_NET" --ro-bind "$own.fs/net/hosts" /etc/hosts)
+    # _sandbox_run.py writes it into the agent's filesystem before bwrap runs.
+    SBX+=(--ro-bind "$own.fs/net/hosts" /etc/hosts)
   else
     # The host's network, and its resolver: /etc/resolv.conf may be a link to a file
     # outside /etc (systemd-resolved's stub under /run), which nothing else here binds.
@@ -124,10 +130,19 @@ sandbox_argv() {  # <own dir> <agent root> <seconds> [<read-only tree>...]
   for p in "$@"; do SBX+=(--ro-bind "$p" "$p"); done
   SBX+=(--bind "$own" "$own")
   SBX+=(--remount-ro / --chdir "$root" --)
-  if [ "$mhost" != - ]; then
-    SBX+=(python3 -I "$SBX_NET/bridge.py" bridge "$SBX_NET/model.sock" "$mhost" "$mport" --)
-  fi
-  SBX+=(timeout --kill-after=30 "$secs")
+}
+
+# The class of what the sandbox whose record is <status file> says happened:
+# agent:<code>, timeout, setup or killed (_sandbox_run.py classify).
+sandbox_outcome() {  # <status file>
+  python3 -I "$_SBX_HERE/_sandbox_run.py" outcome "$1"
+}
+
+# Run a command in SBX; true when the agent ran in it and exited 0, by its outcome record.
+sandbox_ok() {  # <command...>
+  rm -f "$SBX_STATUS"
+  "${SBX[@]}" "$@" || true
+  [ "$(sandbox_outcome "$SBX_STATUS")" = agent:0 ]
 }
 
 # SBX_MODEL for a sandbox whose one way out is the model endpoint ANTHROPIC_BASE_URL
@@ -137,4 +152,3 @@ sandbox_argv() {  # <own dir> <agent root> <seconds> [<read-only tree>...]
 sandbox_model() {
   SBX_MODEL=$(python3 -I "$_SBX_HERE/_sandbox_net.py" endpoint "${ANTHROPIC_BASE_URL:-}")
 }
-SBX_NET=/run/review-pr-net

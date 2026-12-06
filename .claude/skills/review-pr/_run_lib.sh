@@ -194,61 +194,61 @@ fetch_failed() {  # <fetch.sh's exit code>
 }
 
 # The GLM backend can be slow or time out on a shared box. Give each agent ATOM_AGENT_TIMEOUT
-# (default 2400s / 40min), enforced inside its sandbox (_sandbox.sh). None of these is
-# retried, each the same on a retry: a *timeout* (124, a slow generation is slow again),
-# the sandbox failing to set up or copy back (125, _sandbox_run.py: the runner's), and a
-# SIGKILL (137: past the sandbox's memory or task bound, or alive past its timeout's
-# TERM). Only a transient failure (dropped connection / 5xx) is retried, up to
-# ATOM_REVIEW_RETRIES (default 2) attempts, requiring a non-empty output file to count the
-# attempt as success.
-run_agent() {  # <label> <prompt-file> <out-file> <cause file> <state dir> <cmd...>
+# (default 2400s / 40min), enforced by _sandbox_run.py outside the agent's sandbox. What
+# happened to an attempt is its sandbox's outcome record (<status file>, _sandbox_run.py
+# `outcome`), never its exit code, which the agent and every layer between can set:
+# `agent:<code>` the agent exited with that code; `timeout`; `setup` (the sandbox did not
+# start the agent, or did not copy its directory back: the runner's); `killed` (past the
+# sandbox's memory or task bound). Only an agent's own failure is retried, up to
+# ATOM_REVIEW_RETRIES (default 2) attempts -- a slow generation is slow again, and a
+# sandbox the same on a retry -- and an attempt succeeds when the agent exited 0 and left
+# a non-empty output file.
+run_agent() {  # <label> <prompt-file> <out-file> <cause file> <state dir> <status file> <cmd...>
   # The agents of a phase run in background subshells, where a variable set here is lost:
-  # why a timeout happened goes to <cause file> for the caller to read. In <state dir>,
-  # what attempt n's sandbox and agent printed goes to <n>.log: never to the job log,
-  # where a line an agent prints could be a workflow command (::error, ::add-mask, ...).
-  local label="$1" pf="$2" out="$3" cause="$4" st="$5"; shift 5
-  local n=0 max="${ATOM_REVIEW_RETRIES:-2}" rc
+  # the class of a failure goes to <cause file> for the caller to read (cause_of). In
+  # <state dir>, what attempt n's sandbox and agent printed goes to <n>.log: never to the
+  # job log, where a line an agent prints could be a workflow command (::error, ...).
+  local label="$1" pf="$2" out="$3" cause="$4" st="$5" status="$6"; shift 6
+  local n=0 max="${ATOM_REVIEW_RETRIES:-2}" class
   mkdir -p "$st"
   while :; do
     # Never start an attempt that cannot finish inside the run budget. The job cap would kill it
-    # mid-flight, and a run killed there dies with no classified status at all -- worse than the
-    # timeout it would have reported. Out of budget is a timeout, so say 124 and let the caller
-    # treat it like one.
+    # mid-flight, and a run killed there dies with no classified status at all.
     if [ $(( $(date +%s) + ${ATOM_AGENT_TIMEOUT} )) -gt "$DEADLINE" ]; then
-      # Out of budget is reported as a timeout so the caller does not retry it, but the two have
-      # opposite fixes -- record which one happened so the page names the knob that helps.
       printf 'budget\n' > "$cause"
-      say "$label: not enough run budget left to start an attempt"; return 124
+      say "$label: not enough run budget left to start an attempt"; return 1
     fi
-    n=$((n + 1)); rm -f "$out"
-    (cd "$AGENT_ROOT" && "$@" "$(cat "$pf")" >"$st/$n.log" 2>&1); rc=$?
-    [ "$rc" -eq 0 ] && [ -s "$out" ] && return 0
-    case "$rc" in
-      124) printf 'agent\n' > "$cause"
-           say "$label hit the ${ATOM_AGENT_TIMEOUT}s timeout -- not retrying a timeout"; return 124 ;;
-      125) say "$label: its sandbox failed to set up or copy back ($st/$n.log) -- not retrying"; return 125 ;;
-      137) say "$label was killed (SIGKILL) -- not retrying"; return 137 ;;
+    n=$((n + 1)); rm -f "$out" "$status"
+    (cd "$AGENT_ROOT" && "$@" "$(cat "$pf")" >"$st/$n.log" 2>&1) || true
+    class=$(sandbox_outcome "$status")
+    if [ "$class" = agent:0 ] && [ -s "$out" ]; then return 0; fi
+    case "$class" in
+      agent:*) ;;
+      *) printf '%s\n' "$class" > "$cause"
+         say "$label: $class ($st/$n.log) -- not retried"; return 1 ;;
     esac
-    if [ "$n" -ge "$max" ]; then say "$label failed after $max attempts (GLM error?)"; return 1; fi
-    say "$label attempt $n failed (rc=$rc, transient?); retrying in $((n * 10))s"; sleep $((n * 10))
+    if [ "$n" -ge "$max" ]; then
+      printf 'agent\n' > "$cause"
+      say "$label failed after $max attempts (GLM error?)"; return 1
+    fi
+    say "$label attempt $n failed ($class, transient?); retrying in $((n * 10))s"; sleep $((n * 10))
   done
 }
 
-# Triage an agent failure. A timeout is this pipeline's own budget, not a backend fault, so it
-# routes to flow -- a review that needs longer must never page the model owner. Nor does a
-# sandbox that failed (the runner's: env) or an agent killed at its bounds (the agent's
-# own resources: flow).
-agent_fail() {  # <label> <rc> <exit-code-for-a-backend-fault>
+# Triage an agent failure by its class (run_agent's cause). A timeout is this pipeline's own
+# budget, not a backend fault, so it routes to flow -- a review that needs longer must never
+# page the model owner. Nor does a sandbox that failed (the runner's: env) or an agent killed
+# at its bounds (the agent's own resources: flow).
+agent_fail() {  # <label> <class> <exit-code-for-a-backend-fault>
   case "$2" in
-    124)
-      if [ "${AGENT_TIMEOUT_CAUSE:-}" = budget ]; then
-        fail flow 6 "the $1 never started: ATOM_RUN_BUDGET=${ATOM_RUN_BUDGET}s for the whole run was already spent. Raising ATOM_AGENT_TIMEOUT makes this refusal fire sooner, not later -- raise the budget and the job's timeout-minutes together"
-      fi
+    budget)
+      fail flow 6 "the $1 never started: ATOM_RUN_BUDGET=${ATOM_RUN_BUDGET}s for the whole run was already spent. Raising ATOM_AGENT_TIMEOUT makes this refusal fire sooner, not later -- raise the budget and the job's timeout-minutes together" ;;
+    timeout)
       fail flow 6 "the $1 did not finish within ATOM_AGENT_TIMEOUT=${ATOM_AGENT_TIMEOUT}s, so the review is withheld (nothing unverified is posted); the backend answered normally -- raise it in the runner .env and re-comment to retry" ;;
-    125)
-      fail env 9 "the $1's sandbox could not be set up or its directory not copied back (the reason is in its log under .sandbox/); not a backend fault, not retried, and nothing is posted -- RUNNER-SETUP.md 'Agent sandbox'" ;;
-    137)
-      fail flow 6 "the $1 was killed (SIGKILL): past its sandbox's ATOM_SANDBOX_MEMORY or ATOM_SANDBOX_TASKS bound, or still running after its timeout's TERM; not a backend fault, not retried, and nothing is posted" ;;
+    setup)
+      fail env 9 "the $1's sandbox did not start it or its directory was not copied back (the reason is in its log under .sandbox/); not a backend fault, not retried, and nothing is posted -- RUNNER-SETUP.md 'Agent sandbox'" ;;
+    killed)
+      fail flow 6 "the $1 was killed past its sandbox's ATOM_SANDBOX_MEMORY or ATOM_SANDBOX_TASKS bound; not a backend fault, not retried, and nothing is posted" ;;
   esac
   fail glm "$3" "the GLM $1 failed -- the backend errored or returned nothing"
 }
@@ -299,8 +299,7 @@ sandbox_for() {  # <own dir>: SBX for an agent that writes only there
 
 phase() {  # <label> -- refuse a phase the budget cannot fit, as run_agent refuses an attempt
   if [ $(( $(date +%s) + ATOM_AGENT_TIMEOUT )) -gt "$DEADLINE" ]; then
-    AGENT_TIMEOUT_CAUSE=budget
-    agent_fail "$1" 124 2
+    agent_fail "$1" budget 2
   fi
 }
 
@@ -346,14 +345,14 @@ run_panel() {
   fi
   mkdir -p "$SBX_DIR/probe"
   sandbox_for "$SBX_DIR/probe"
-  _sbx_err=$("${SBX[@]}" true 2>&1) \
+  _sbx_err=$(sandbox_ok true 2>&1) \
     || fail env 9 "the agent sandbox (bubblewrap) could not be set up on this runner: ${_sbx_err:-bwrap failed}; the panel did not run and nothing is posted -- RUNNER-SETUP.md 'Agent sandbox'"
   # Each agent this run can launch must start inside it too, as preflight.sh checks: one
   # that cannot is the runner's setup (where it is installed, its limits), not the backend.
   _agents=("$AGENT" "$REFUTER_BIN")
   if [ "$NV" != 1 ] && [ -n "$SECOND" ]; then _agents+=("$SECOND"); fi
   for _a in "${_agents[@]}"; do
-    "${SBX[@]}" "$_a" --version >/dev/null 2>&1 \
+    sandbox_ok "$_a" --version >/dev/null 2>&1 \
       || fail env 9 "the agent $_a does not start inside its sandbox on this runner; the panel did not run and nothing is posted -- RUNNER-SETUP.md 'Agent sandbox' (ATOM_SANDBOX_RO, the ATOM_SANDBOX_* limits)"
   done
   phase worker
@@ -364,30 +363,29 @@ run_panel() {
     LENS="$(lens "$k")" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" worker "$d" > "$SBX_DIR/finder-$k.prompt"
     sandbox_for "$d"
     run_agent "finder-$k" "$SBX_DIR/finder-$k.prompt" "$d/card.json" \
-      "$SBX_DIR/finder-$k.cause" "$SBX_DIR/finder-$k" \
+      "$SBX_DIR/finder-$k.cause" "$SBX_DIR/finder-$k" "$SBX_STATUS" \
       "${SBX[@]}" "${WORKER_CMD[@]}" &
     pids+=("$!")
   done
   # A finder that did not finish keeps its place (an empty argument), so a finding's id
   # carries the number of the finder that wrote it.
-  done_dirs=(); took=0; frc=0; fcause=""
+  done_dirs=(); took=0; fclass=""
   for i in "${!pids[@]}"; do
     rc=0; wait "${pids[$i]}" || rc=$?
     if [ "$rc" -eq 0 ]; then
       done_dirs+=("${dirs[$i]}"); took=1
     else
-      done_dirs+=(""); frc=$rc
-      case "$rc" in
-        124) why="timed out"; fcause=$(cause_of "finder-$((i + 1))") ;;
-        125) why="had no sandbox" ;;
-        137) why="was killed" ;;
+      done_dirs+=(""); fclass=$(cause_of "finder-$((i + 1))")
+      case "$fclass" in
+        timeout|budget) why="timed out" ;;
+        setup) why="had no sandbox" ;;
+        killed) why="was killed" ;;
         *) why="failed" ;;
       esac
       PANEL_NOTE="${PANEL_NOTE:+$PANEL_NOTE; }finder-$((i + 1)) $why"
     fi
   done
-  AGENT_TIMEOUT_CAUSE="$fcause"
-  [ "$took" = 1 ] || agent_fail worker "$frc" 2
+  [ "$took" = 1 ] || agent_fail worker "$fclass" 2
   # What union says quotes what the finders wrote: to the log through log_untrusted.
   rc=0; python3 "$SKILL/_panel.py" union "$W" "$PANEL_NOTE" "${done_dirs[@]}" > "$W/union.out" 2>&1 || rc=$?
   log_untrusted "$W/union.out"
@@ -406,26 +404,24 @@ run_panel() {
       VOTER="$name" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" refuter "$s" > "$SBX_DIR/$name.prompt"
       sandbox_for "$s"
       run_agent "verifier $k" "$SBX_DIR/$name.prompt" "$s/ballot.jsonl" \
-        "$SBX_DIR/$name.cause" "$SBX_DIR/$name" \
+        "$SBX_DIR/$name.cause" "$SBX_DIR/$name" "$SBX_STATUS" \
         "${SBX[@]}" "$a" -p --dangerously-skip-permissions &
       pids+=("$!")
     done
-    faults=0; vrc=0; vcause=""
+    fault=""; timed=""
     for i in "${!pids[@]}"; do
       rc=0; wait "${pids[$i]}" || rc=$?
+      [ "$rc" -eq 0 ] && continue
       # An unfinished ballot is an abstention, not a partial vote.
-      if [ "$rc" -ne 0 ]; then rm -f "${seats[$i]}/ballot.jsonl"; fi
-      if [ "$rc" -eq 124 ]; then vcause=$(cause_of "${SEAT_NAMES[$i]}"); fi
-      if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then faults=$((faults + 1)); vrc=$rc; fi
+      rm -f "${seats[$i]}/ballot.jsonl"
+      vclass=$(cause_of "${SEAT_NAMES[$i]}")
+      case "$vclass" in timeout|budget) timed="$vclass" ;; *) fault="$vclass" ;; esac
     done
-    # No ballot at all: nothing can be posted. A fault among them is the backend's; only
+    # No ballot at all: nothing can be posted. A fault among them is named; only
     # timeouts is the budget's. Some ballots: a timeout only holds findings back.
     any=""
     for s in "${seats[@]}"; do if [ -f "$s/ballot.jsonl" ]; then any=1; fi; done
-    if [ -z "$any" ]; then
-      if [ "$faults" -gt 0 ]; then agent_fail verifier "$vrc" 3; fi
-      AGENT_TIMEOUT_CAUSE="$vcause"; agent_fail verifier 124 3
-    fi
+    if [ -z "$any" ]; then agent_fail verifier "${fault:-$timed}" 3; fi
   fi
 }
 

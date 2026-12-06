@@ -341,7 +341,7 @@ builds one before any agent starts: a runner that cannot posts nothing and repor
 Each sandbox is bounded as a whole -- memory, the files it writes included, and tasks --
 by a cgroup v2 scope of its own, and `_sandbox_run.py` reads its `memory.max`,
 `memory.swap.max` (0), `pids.max` and `memory.oom.group` (1: an OOM kill takes the whole
-sandbox, which then exits 137) back from the kernel before the agent starts: where
+sandbox, `_sandbox_run.py` included, whose outcome record then says `killed`) back from the kernel before the agent starts: where
 they do not hold it refuses, so **a runner without every item below reviews nothing**. Check each by hand (`preflight.sh`'s `[agent sandbox]` runs the
 same checks):
 
@@ -352,7 +352,7 @@ same checks):
 | that manager delegated the memory and pids controllers | `cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers` lists `memory` and `pids`; `preflight.sh` shows it by opening a bounded sandbox, whose `_sandbox_run.py` reads the limits back | systemd 249+ delegates both by default; otherwise a `user@.service` drop-in with `Delegate=memory pids` |
 | linger, so that manager runs with no login session (the runner is a service) | `loginctl show-user "$(id -un)" -p Linger` prints `Linger=yes` (or `/var/lib/systemd/linger/<user>` exists) | `sudo loginctl enable-linger <user>` |
 | `bwrap` (bubblewrap) 0.4 or later, `unshare` (util-linux), `systemd-run` on `PATH` | `bwrap --version; unshare --version; systemd-run --version` | install them |
-| Python 3.9 or later as the runner's `python3` (`_sandbox_run.py`, between the scope and bwrap; an older one is refused with exit 125, `env`) | `python3 --version` | install a newer Python first on the runner's `PATH` |
+| Python 3.9 or later as the runner's `python3` (`_sandbox_run.py`, between the scope and bwrap; an older one is refused, and the run reports `env`) | `python3 --version` | install a newer Python first on the runner's `PATH` |
 | git 2.38 or later (`fetch.sh` asks `git merge-tree --write-tree` whether the PR still merges into its base) | `git merge-tree --write-tree HEAD HEAD` in the checkout succeeds | install a newer git |
 | unprivileged user namespaces | `unshare -Urm true` succeeds | `kernel.unprivileged_userns_clone=1` where that sysctl exists; `kernel.apparmor_restrict_unprivileged_userns=0` on Ubuntu 24.04 and later; in a container, a seccomp profile that permits `clone`/`unshare` of a user namespace (Docker's default does not) |
 
@@ -370,7 +370,14 @@ write. `selftest.sh`'s `[sandbox bounds]` (`_bounds_test.sh`) shows each enforce
 real sandbox: past the memory bound the agent is OOM-killed, past the task bound a fork
 gets `EAGAIN`, past the tmpfs a write gets `ENOSPC`, a tmpfs larger than the memory
 bound cannot be filled past it, and a double-forked process does not outlive the
-sandbox. Raise a bound if the agent cannot start under it.
+sandbox, and an agent that stops every process it can see is still killed at its time
+limit. Raise a bound if the agent cannot start under it.
+
+What happened to each agent is its sandbox's outcome record (`_sandbox_run.py`, beside
+the agent's directory, out of its reach), never an exit code: the agent's own exit code,
+a timeout, a sandbox that did not start it or copy its directory back (`env`, not
+retried), or a kill at its bounds. An agent's own failure, whatever code it exits with,
+is retried.
 
 The agent program and its configuration must be readable inside it. The sandbox sees
 the system directories (`/usr /bin /sbin /lib* /etc`), the repository, the run's trees
@@ -389,8 +396,9 @@ bytes, and with everything it starts it stays inside its scope's memory and task
 login, runner `.env` or runner credential, and its environment holds only the model
 backend's variables, locale, proxy and `PATH` -- plus, in a live review, the run's
 read-only job token (`ATOM_AGENT_GH_TOKEN`) for the CI runs and PR state K1 and K5
-read; a replay's agents get none. Its time limit is enforced inside it, and nothing it
-started outlives it: every process is in the sandbox's pid namespace, which the kernel
+read; a replay's agents get none. Its time limit is enforced from outside it, by
+`_sandbox_run.py` (past it, the sandbox's pid 1 is killed from a namespace no process in
+the sandbox can reach), and nothing it started outlives it: every process is in the sandbox's pid namespace, which the kernel
 empties, killing and reaping each one, before the sandbox returns; and none of them
 had the host's copy of its directory in reach, only the tmpfs copied back after.
 What an agent prints goes to a file under the run's `.sandbox/`, never to the job log,
@@ -398,9 +406,10 @@ where a line could be a workflow command. A live review's agent shares the host'
 network and resolver -- it reads CI runs and PR state on GitHub (K1, K5) -- so it can
 reach GitHub anonymously or with that job token and any service on the host's loopback. A replay's
 agent (`ATOM_REVIEW_HEAD`, the eval cases) has a network namespace of its own whose one
-way out is a relay to the model endpoint `ANTHROPIC_BASE_URL` names (`_sandbox_net.py`:
-its host name points at the sandbox's loopback, where the relay listens; TLS runs end
-to end): no GitHub, no other host service, no proxy. A replay therefore needs
+way out is `_sandbox_run.py`'s relay to the model endpoint `ANTHROPIC_BASE_URL` names
+(`_sandbox_net.py`: its host name points at the sandbox's loopback, where the relay
+listens; TLS runs end to end; no listener bound is `env`): `_net_test.sh` shows GitHub,
+another host service and a proxy out of reach. A replay therefore needs
 `ANTHROPIC_BASE_URL` set to the endpoint the agent uses (a host name, or a loopback
 address); a runner in tunnel mode (claude-glm resolves its own endpoint) refuses
 replays as `env`, and so does one whose agent can reach its endpoint only through a

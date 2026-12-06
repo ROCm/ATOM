@@ -8,11 +8,13 @@
 # past ATOM_SANDBOX_TASKS is refused a task (EAGAIN); one that fills its tmpfs past
 # ATOM_SANDBOX_FS gets ENOSPC; the tmpfs's pages count against the memory bound (a tmpfs
 # far larger than it cannot be filled past it, with no swap); and a process the agent
-# double-forks does not outlive the sandbox to touch the host's copy of its directory.
+# double-forks does not outlive the sandbox to touch the host's copy of its directory; and
+# one that stops every process it can see (SIGSTOP) is still killed at its time limit,
+# which no process in the sandbox holds.
 #
 # Each agent reports what it did as JSON lines on stdout, which reach the file below even
-# when the agent is killed; the checks read them with json.loads and the sandbox's exit
-# code. On a runner that cannot open a bounded sandbox (no cgroup v2, no delegated user
+# when the agent is killed; the checks read them with json.loads and the sandbox's outcome
+# record (_sandbox_run.py, sandbox_outcome). On a runner that cannot open a bounded sandbox (no cgroup v2, no delegated user
 # manager) every case fails: the sandbox refuses, as it must, and this test does not skip.
 # Usage: bash _bounds_test.sh <skill dir>; exit 0 when every case holds.
 set -uo pipefail
@@ -21,14 +23,17 @@ S="$1"; T=$(mktemp -d)
 sandbox_env || { echo "  ❌ no sandbox environment"; exit 1; }
 MiB=$((1 << 20))
 
-run() {  # <case> <memory> <tasks> <fs> <python code>: rc to T/<case>.rc, lines to T/<case>.jsonl
+run() {  # <case> <memory> <tasks> <fs> <python code> [<seconds>]: the outcome to
+  # T/<case>.rc, lines to T/<case>.jsonl, the seconds it took to T/<case>.took
   # Through a pipe: it closes only when every process holding it has exited, so a line a
   # process prints after the sandbox has returned still lands, and shows it survived.
-  local own="$T/$1.own"; mkdir -p "$own"
+  local own="$T/$1.own" t0; mkdir -p "$own"
   ATOM_SANDBOX_MEMORY="$2" ATOM_SANDBOX_TASKS="$3" ATOM_SANDBOX_FS="$4" \
-    sandbox_argv "$own" "$T" 60
+    sandbox_argv "$own" "$T" "${6:-60}"
+  t0=$(date +%s)
   "${SBX[@]}" python3 -I -u -c "$5" 2> "$T/$1.err" | cat > "$T/$1.jsonl"
-  echo "${PIPESTATUS[0]}" > "$T/$1.rc"
+  echo $(( $(date +%s) - t0 )) > "$T/$1.took"
+  sandbox_outcome "$SBX_STATUS" > "$T/$1.rc"
 }
 
 # Memory: anonymous memory past MemoryMax, with no swap, is OOM-killed by the kernel.
@@ -116,6 +121,23 @@ import json
 eff = [line.split()[1] for line in open("/proc/self/status") if line.startswith("CapEff:")]
 print(json.dumps({"cap_eff": int(eff[0], 16)}))'
 
+# The time limit holds against an agent that stops every process it can see: it is no
+# process in the sandbox. Stopped, nothing inside can end it; it is killed at 2 seconds.
+run stopped $((512 * MiB)) 256 $((64 * MiB)) "
+import json, os, pathlib, signal, time
+own = pathlib.Path('$T/stopped.own')
+for pid in os.listdir('/proc'):
+    if pid.isdigit() and int(pid) != os.getpid():
+        try:
+            os.kill(int(pid), signal.SIGSTOP)
+        except OSError:
+            pass
+print(json.dumps({'stopped': True}))
+time.sleep(8)
+(own / 'late').write_text('x')
+print(json.dumps({'agent': 'outlived its limit'}))" 2
+ls -A "$T/stopped.own" > "$T/stopped.at_return"
+
 python3 - "$T" "$MiB" <<'PY'
 import errno, json, pathlib, sys
 
@@ -124,7 +146,7 @@ fails = 0
 
 
 def facts(case):
-    rc = int((T / f"{case}.rc").read_text())
+    rc = (T / f"{case}.rc").read_text().strip()
     rows = [json.loads(x) for x in (T / f"{case}.jsonl").read_text().splitlines() if x]
     return rc, rows
 
@@ -137,43 +159,49 @@ def check(name, ok, case):
     fails = 1
     rc, rows = facts(case)
     err = (T / f"{case}.err").read_text()[-600:]
-    print(f"  ❌ {name}: exit {rc}, reported {rows[-3:]}, stderr: {err!r}")
+    print(f"  ❌ {name}: outcome {rc}, reported {rows[-3:]}, stderr: {err!r}")
 
 
 rc, rows = facts("memory")
 held = max((r.get("held_mib", 0) for r in rows), default=0)
 # It ran (it held 16 MiB), was killed, and never held more than the bound.
-check("memory: an agent past ATOM_SANDBOX_MEMORY is OOM-killed (SIGKILL) at it",
-      rc == 137 and 16 <= held <= 128 and {"done": True} not in rows, "memory")
+check("memory: an agent past ATOM_SANDBOX_MEMORY is OOM-killed at it",
+      rc == "killed" and 16 <= held <= 128 and {"done": True} not in rows, "memory")
 
 rc, rows = facts("tasks")
 check("tasks: a fork past ATOM_SANDBOX_TASKS is refused with EAGAIN",
-      rc == 0 and rows and rows[-1]["errno"] == errno.EAGAIN and rows[-1]["forked"] < 64,
+      rc == "agent:0" and rows and rows[-1]["errno"] == errno.EAGAIN and rows[-1]["forked"] < 64,
       "tasks")
 
 rc, rows = facts("fs")
 # 64 MiB of tmpfs: the MiB that fails is the 65th at the latest.
 check("fs: a write past ATOM_SANDBOX_FS gets ENOSPC",
-      rc == 0 and rows and rows[-1]["errno"] == errno.ENOSPC and rows[-1]["failed_at_mib"] <= 65,
+      rc == "agent:0" and rows and rows[-1]["errno"] == errno.ENOSPC and rows[-1]["failed_at_mib"] <= 65,
       "fs")
 
 rc, rows = facts("tmpfs")
 filled = max((r.get("tmpfs_mib", 0) for r in rows), default=0)
 check("tmpfs: its pages count against ATOM_SANDBOX_MEMORY (the writer is killed near it)",
-      rc != 0 and 16 <= filled <= 128 and {"done": True} not in rows, "tmpfs")
+      rc == "killed" and 16 <= filled <= 128 and {"done": True} not in rows, "tmpfs")
 
 rc, rows = facts("linger")
 at_return = (T / "linger.at_return").read_text()
 check("linger: no process of the sandbox outlives it, or writes to the host's directory after",
-      rc == 0 and rows == [{"agent": "exited"}] and (T / "linger.later").read_text() == at_return,
+      rc == "agent:0" and rows == [{"agent": "exited"}] and (T / "linger.later").read_text() == at_return,
       "linger")
 
 rc, rows = facts("session")
 check("session: the agent runs in a session of its own, its leader inside the sandbox",
-      rc == 0 and len(rows) == 1 and rows[0]["sid"] > 0, "session")
+      rc == "agent:0" and len(rows) == 1 and rows[0]["sid"] > 0, "session")
 
 rc, rows = facts("caps")
-check("caps: the agent holds no capability", rc == 0 and rows == [{"cap_eff": 0}], "caps")
+check("caps: the agent holds no capability", rc == "agent:0" and rows == [{"cap_eff": 0}], "caps")
+
+rc, rows = facts("stopped")
+took = int((T / "stopped.took").read_text())
+check("stopped limit: an agent that stops every process it sees is killed at its limit",
+      rc == "timeout" and rows == [{"stopped": True}] and took <= 6
+      and (T / "stopped.at_return").read_text() == "", "stopped")
 sys.exit(fails)
 PY
 rc=$?

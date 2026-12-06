@@ -1,22 +1,27 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""_sandbox_run, the part of an agent's sandbox between its cgroup and bwrap: its verdict
-on the cgroup it runs in (bounded only on cgroup v2, with the limits it was asked
-for), its arguments, that it dies with its parent, and that the copy back leaves the
-host directory exactly what the agent left; and _sandbox_net, the relays of a replay's
-sandbox to the model endpoint. The real sandbox -- every bound enforced, no process
+"""_sandbox_run, the part of an agent's sandbox between its cgroup and bwrap: its outcome
+record (every failure before the agent runs is `setup`, the agent's own exit code is the
+agent's whatever it is, a record left at `running` is `killed`), the time limit it
+enforces from outside the sandbox, its verdict on the cgroup it runs in (bounded only
+on cgroup v2, with the limits it was asked for), that it dies with its parent, the copy
+back, and the model endpoint's relay it runs for a replay's sandbox (_sandbox_net). Real
+bwrap where a case needs one; the cgroup, the mount and the copy back stubbed, which
+this box (cgroup v1) cannot give. The real sandbox -- every bound enforced, no process
 outliving it, a replay's network the model alone -- is _bounds_test.sh's,
 _panel_test.sh's and _net_test.sh's, on a cgroup v2 runner."""
 
+import contextlib
 import errno
 import json
 import pathlib
 import signal
 import socket
+import struct
 import subprocess
 import sys
-import threading
+import time
 
 import pytest
 
@@ -27,67 +32,334 @@ import _sandbox_run
 
 # prctl(2)
 PR_GET_PDEATHSIG = 2
-
-
-@pytest.mark.parametrize(
-    "argv, name",
-    [
-        (["8x", "64", "1024"], "ATOM_SANDBOX_MEMORY"),
-        (["1024", "", "1024"], "ATOM_SANDBOX_TASKS"),
-        (["1024", "64", "0"], "ATOM_SANDBOX_FS"),
-        (["1024", "-1", "1024"], "ATOM_SANDBOX_TASKS"),
-    ],
+# The least bwrap that runs a command as _sandbox.sh's does: namespaces of its own (its
+# own pid namespace and /proc: the command sees no process outside it), the host's tree.
+BWRAP = (
+    "bwrap",
+    "--unshare-all",
+    "--share-net",
+    "--die-with-parent",
+    "--new-session",
+    "--dev-bind",
+    "/",
+    "/",
+    "--proc",
+    "/proc",
 )
-def test_a_bound_that_is_not_a_positive_number_is_a_setup_failure(argv, name, capsys):
-    """125 and the bound it names, before anything else: never a traceback."""
-    assert _sandbox_run.main([*argv, "/nonexistent", "-", "-", "--", "true"]) == 125
-    assert name in capsys.readouterr().err
 
 
-def test_a_python_older_than_it_needs_is_a_setup_failure(monkeypatch, capsys):
-    """str.removeprefix is 3.9's: an older python3 on the runner is refused with 125
-    and says so, before anything runs."""
-    newer = sys.version_info[0] + 1
-    monkeypatch.setattr(_sandbox_run, "PYTHON", (newer, 0))
-    asked = []
-    monkeypatch.setattr(_sandbox_run, "unbounded", lambda m, t: asked.append(m) or "")
-    argv = ["1024", "64", "1024", "/nonexistent", "-", "-", "--", "true"]
-    assert _sandbox_run.main(argv) == 125
-    assert f"it needs {newer}.0 or later" in capsys.readouterr().err
-    assert asked == [], "nothing else ran"
+def args(
+    status,
+    cmd,
+    *,
+    secs="60",
+    bounds=("1024", "64", "1024"),
+    host="-",
+    port="-",
+    bwrap=BWRAP,
+):
+    return [
+        str(status),
+        secs,
+        *bounds,
+        "/nonexistent",
+        host,
+        port,
+        "--",
+        *bwrap,
+        "--",
+        *cmd,
+    ]
+
+
+@pytest.fixture
+def stubbed(monkeypatch, tmp_path):
+    """main with the steps this box cannot take stubbed -- the cgroup's verdict, the
+    tmpfs, the copy back -- and everything else, bwrap included, real."""
+    monkeypatch.setattr(_sandbox_run, "unbounded", lambda m, t: "")
+    monkeypatch.setattr(_sandbox_run, "die_with_parent", lambda: None)
+    monkeypatch.setattr(_sandbox_run, "mount_fs", lambda own, size: str(tmp_path))
+    monkeypatch.setattr(_sandbox_run, "copy_back", lambda fs, own: None)
+    return tmp_path
+
+
+def record(path):
+    return json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+
+
+def raises(exc):
+    def step(*_):
+        raise exc
+
+    return step
+
+
+def no_ipv6_bind(monkeypatch):
+    real = socket.socket.bind
+
+    def bind(sock, address):
+        if sock.family == socket.AF_INET6:
+            raise OSError(errno.EADDRNOTAVAIL, "no IPv6 here")
+        return real(sock, address)
+
+    monkeypatch.setattr(socket.socket, "bind", bind)
+    monkeypatch.setattr(_sandbox_run, "own_network", lambda: None)
+
+
+# Every way the sandbox can fail before its agent starts, each with what it changes in
+# the stubbed run: (args' keywords, the attribute set and to what, or a callable that
+# patches, the exception main lets out: None for a refusal it states). The agent's
+# command would leave a marker; none does.
+BEFORE_THE_AGENT = {
+    "the time limit is not a positive number": ({"secs": "0"}, None, None),
+    "memory is not a number": ({"bounds": ("8x", "64", "1024")}, None, None),
+    "tasks are empty": ({"bounds": ("1024", "", "1024")}, None, None),
+    "tasks are negative": ({"bounds": ("1024", "-1", "1024")}, None, None),
+    "the filesystem is 0 bytes": ({"bounds": ("1024", "64", "0")}, None, None),
+    "the cgroup does not bound it": (
+        {},
+        ("unbounded", lambda m, t: "not in a cgroup v2 scope"),
+        None,
+    ),
+    "prctl raises": (
+        {},
+        ("die_with_parent", raises(RuntimeError("can't start new thread"))),
+        RuntimeError,
+    ),
+    "the mount raises": ({}, ("mount_fs", raises(KeyError("fs"))), KeyError),
+    "the relay raises": (
+        {"host": "localhost", "port": "8000"},
+        ("model_net", raises(struct.error("ifreq"))),
+        struct.error,
+    ),
+    "the endpoint's port is not a number": (
+        {"host": "localhost", "port": "http"},
+        None,
+        None,
+    ),
+    "an endpoint off the loopback": ({"host": "10.1.2.3", "port": "8000"}, None, None),
+    "no listener can be bound": ({"host": "::1", "port": "8000"}, no_ipv6_bind, None),
+    "no bwrap": ({"bwrap": ("/nonexistent/bwrap",)}, None, FileNotFoundError),
+    "bwrap's own setup fails": (
+        {"bwrap": (*BWRAP, "--ro-bind", "/nonexistent", "/x")},
+        None,
+        None,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(BEFORE_THE_AGENT))
+def test_every_failure_before_the_agent_runs_is_setup(
+    case, stubbed, monkeypatch, capsys
+):
+    """Each a `setup` record, whatever it is -- a refusal it states, or any exception,
+    whose traceback the log then holds -- and never a code the agent could also exit
+    with: nothing is read from an exit code."""
+    keywords, patch, raised = BEFORE_THE_AGENT[case]
+    if callable(patch):
+        patch(monkeypatch)
+    elif patch:
+        monkeypatch.setattr(_sandbox_run, *patch)
+    marker, status = stubbed / "agent-ran", stubbed / "status.json"
+    rc = []
+    with pytest.raises(raised) if raised else contextlib.nullcontext():
+        rc.append(_sandbox_run.main(args(status, ("touch", str(marker)), **keywords)))
+    assert rc == ([] if raised else [1])
+    assert (_sandbox_run.classify(status), marker.exists()) == ("setup", False)
+    assert (
+        record(status)["outcome"] == "setup_failed"
+        and "sandbox: setup_failed" in capsys.readouterr().err
+    )
 
 
 @pytest.mark.parametrize(
     "argv",
     [
-        ["1024", "64"],
-        # The command line before the model endpoint was one: no host, no port.
-        ["1024", "64", "1024", "/nonexistent", "--", "bwrap", "true"],
+        ["status.json", "60", "1024", "64"],
+        # The command line before the time limit was one: no seconds.
+        [
+            "status.json",
+            "1024",
+            "64",
+            "1024",
+            "/nonexistent",
+            "-",
+            "-",
+            "--",
+            "bwrap",
+            "true",
+        ],
     ],
 )
-def test_a_wrong_command_line_is_a_setup_failure(argv, monkeypatch, capsys):
-    asked = []
-    monkeypatch.setattr(_sandbox_run, "unbounded", lambda m, t: asked.append(m) or "")
-    assert _sandbox_run.main(argv) == 125
-    assert "usage" in capsys.readouterr().err and asked == []
-
-
-def test_any_failure_before_bwrap_is_a_setup_failure(monkeypatch, capsys):
-    """Not only the failures it expects: whatever raises before bwrap runs is 125."""
-    monkeypatch.setattr(_sandbox_run, "unbounded", lambda m, t: "")
-    monkeypatch.setattr(_sandbox_run, "die_with_parent", lambda: None)
-
-    def broken(own, size):
-        raise AttributeError("'str' object has no attribute 'removeprefix'")
-
-    monkeypatch.setattr(_sandbox_run, "mount_fs", broken)
+def test_a_wrong_command_line_leaves_no_record_which_is_setup(
+    argv, stubbed, monkeypatch, capsys
+):
+    monkeypatch.chdir(stubbed)
+    assert _sandbox_run.main(argv) == 1
+    assert "usage" in capsys.readouterr().err
     assert (
-        _sandbox_run.main(
-            ["1024", "64", "1024", "/nonexistent", "-", "-", "--", "true"]
-        )
-        == 125
+        not (stubbed / "status.json").exists()
+        and _sandbox_run.classify("status.json") == "setup"
     )
-    assert "AttributeError" in capsys.readouterr().err
+
+
+def test_a_python_older_than_it_needs_is_setup(stubbed, monkeypatch, capsys):
+    """str.removeprefix is 3.9's: an older python3 on the runner is refused and says so,
+    before anything runs; the run sees no record, which is setup."""
+    newer = sys.version_info[0] + 1
+    monkeypatch.setattr(_sandbox_run, "PYTHON", (newer, 0))
+    status = stubbed / "status.json"
+    assert _sandbox_run.main(args(status, ("true",))) == 1
+    assert f"it needs {newer}.0 or later" in capsys.readouterr().err
+    assert _sandbox_run.classify(status) == "setup"
+
+
+@pytest.mark.parametrize(
+    "text, want",
+    [
+        (None, "setup"),  # no record: systemd-run, env, unshare or python3 failed first
+        ("", "setup"),
+        ("[]", "setup"),
+        ('{"phase": "setup"}', "setup"),
+        ('{"phase": "running", "child_pid": 7}', "killed"),
+        (
+            '{"phase": "done", "outcome": "exited", "exit_code": 3, "reason": ""}',
+            "agent:3",
+        ),
+        (
+            '{"phase": "done", "outcome": "exited", "exit_code": "3", "reason": ""}',
+            "setup",
+        ),
+        (
+            '{"phase": "done", "outcome": "timed_out", "exit_code": null, "reason": ""}',
+            "timeout",
+        ),
+        (
+            '{"phase": "done", "outcome": "setup_failed", "exit_code": null, "reason": ""}',
+            "setup",
+        ),
+        (
+            '{"phase": "done", "outcome": "copy_back_failed", "exit_code": null, "reason": ""}',
+            "setup",
+        ),
+    ],
+)
+def test_the_class_is_the_records(text, want, tmp_path):
+    status = tmp_path / "status.json"
+    if text is not None:
+        status.write_text(text, encoding="utf-8")
+    assert _sandbox_run.classify(status) == want
+    got = subprocess.run(
+        [sys.executable, "-I", str(HERE / "_sandbox_run.py"), "outcome", str(status)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert got == want + "\n"
+
+
+@pytest.mark.parametrize("code", [0, 1, 124, 125, 137])
+def test_an_agents_exit_code_is_the_agents_whatever_it_is(code, stubbed):
+    """124, 125 and 137 included: an agent cannot pass itself off as a timeout, a sandbox
+    that failed or a kill by exiting with their old codes."""
+    status = stubbed / "status.json"
+    rc = _sandbox_run.main(args(status, ("sh", "-c", f"exit {code}")))
+    assert (rc, _sandbox_run.classify(status)) == (code, f"agent:{code}")
+
+
+def test_the_limit_holds_against_an_agent_that_stops_every_process_it_sees(stubbed):
+    """The agent SIGSTOPs every process in its namespace and sleeps past its limit. The
+    limit is _sandbox_run's, outside the namespace: the agent is killed at it, and no
+    process of the sandbox is left when main returns (bwrap returns once its pid
+    namespace is empty): the agent's next step, due 2 seconds after the limit, never
+    comes."""
+    status, late = stubbed / "status.json", stubbed / "late"
+    stop = (
+        "for p in /proc/[0-9]*; do n=${p#/proc/}; [ $n != $$ ] && kill -STOP $n; done; "
+        f"sleep 3; touch {late}"
+    )
+    t0 = time.monotonic()
+    rc = _sandbox_run.main(args(status, ("sh", "-c", stop), secs="1"))
+    took = time.monotonic() - t0
+    assert (rc, _sandbox_run.classify(status)) == (1, "timeout")
+    assert took < 2.5, f"killed {took:.1f}s after a 1s limit"
+    time.sleep(3)
+    assert not late.exists()
+
+
+def test_a_failure_of_its_own_while_the_agent_runs_ends_the_agent(stubbed, monkeypatch):
+    """Whatever raises after bwrap started (here: the `running` record cannot be
+    written) kills the sandbox before main returns: the agent never runs on unwatched.
+    """
+    real = _sandbox_run.write_status
+
+    def write(path, rec):
+        if rec.get("phase") == "running":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real(path, rec)
+
+    monkeypatch.setattr(_sandbox_run, "write_status", write)
+    status, late = stubbed / "status.json", stubbed / "late"
+    t0 = time.monotonic()
+    with pytest.raises(OSError):
+        _sandbox_run.main(args(status, ("sh", "-c", f"sleep 2; touch {late}")))
+    assert time.monotonic() - t0 < 2
+    time.sleep(3)  # the agent's next step was due 2 seconds in
+    assert not late.exists()
+    assert record(status)["outcome"] == "copy_back_failed"
+    assert _sandbox_run.classify(status) == "setup"
+
+
+def test_a_bwrap_that_never_starts_the_agent_is_setup_at_the_limit(stubbed):
+    """bwrap hangs before it reports the agent's namespace: the limit still holds, and
+    what failed is the setup (no agent ran), not a timeout of the agent's."""
+    hang = stubbed / "bwrap"
+    hang.write_text("#!/bin/sh\nexec sleep 30\n", encoding="utf-8")
+    hang.chmod(0o755)
+    status = stubbed / "status.json"
+    t0 = time.monotonic()
+    rc = _sandbox_run.main(args(status, ("true",), secs="1", bwrap=(str(hang),)))
+    assert (rc, _sandbox_run.classify(status)) == (1, "setup")
+    assert time.monotonic() - t0 < 5
+
+
+def test_a_copy_back_that_fails_is_setup(stubbed, monkeypatch):
+    monkeypatch.setattr(
+        _sandbox_run, "copy_back", raises(_sandbox_run.SandboxError("umount: busy"))
+    )
+    status = stubbed / "status.json"
+    with pytest.raises(_sandbox_run.SandboxError):
+        _sandbox_run.main(args(status, ("true",)))
+    assert record(status)["outcome"] == "copy_back_failed"
+    assert _sandbox_run.classify(status) == "setup"
+
+
+def test_its_steps_run_in_order_and_the_record_follows_them(stubbed, monkeypatch):
+    order = []
+    monkeypatch.setattr(_sandbox_run, "die_with_parent", lambda: order.append("pdeath"))
+    monkeypatch.setattr(
+        _sandbox_run, "mount_fs", lambda own, size: order.append("fs") or "fs"
+    )
+    monkeypatch.setattr(_sandbox_run, "copy_back", lambda fs, own: order.append("back"))
+    real = _sandbox_run.write_status
+    monkeypatch.setattr(
+        _sandbox_run,
+        "write_status",
+        lambda p, rec: order.append(rec["phase"]) or real(p, rec),
+    )
+    status = stubbed / "status.json"
+    assert _sandbox_run.main(args(status, ("sh", "-c", "exit 7"))) == 7
+    assert order == ["setup", "pdeath", "fs", "running", "back", "done"]
+
+
+def test_a_setup_failure_copies_nothing_back(stubbed, monkeypatch):
+    """The host's directory is untouched when the agent never started."""
+    back = []
+    monkeypatch.setattr(_sandbox_run, "copy_back", lambda fs, own: back.append(fs))
+    status = stubbed / "status.json"
+    with pytest.raises(FileNotFoundError):
+        _sandbox_run.main(args(status, ("true",), bwrap=("/nonexistent/bwrap",)))
+    assert back == [] and _sandbox_run.classify(status) == "setup"
 
 
 def test_emptying_follows_no_link(tmp_path):
@@ -103,30 +375,6 @@ def test_emptying_follows_no_link(tmp_path):
     _sandbox_run.empty(str(own))
     assert list(own.iterdir()) == []
     assert (outside / "keep").read_text(encoding="utf-8") == "x"
-
-
-def test_it_asks_to_die_with_its_parent_before_bwrap_runs(monkeypatch, tmp_path):
-    order = []
-    monkeypatch.setattr(_sandbox_run, "unbounded", lambda m, t: "")
-    monkeypatch.setattr(_sandbox_run, "die_with_parent", lambda: order.append("pdeath"))
-    monkeypatch.setattr(_sandbox_run, "mount_fs", lambda own, size: order.append("fs"))
-    monkeypatch.setattr(_sandbox_run, "copy_back", lambda fs, own: order.append("back"))
-
-    class Done:
-        returncode = 7
-
-    def run(argv, check):
-        order.append("bwrap")
-        return Done()
-
-    monkeypatch.setattr(_sandbox_run.subprocess, "run", run)
-    assert (
-        _sandbox_run.main(
-            ["1024", "64", "1024", str(tmp_path), "-", "-", "--", "bwrap"]
-        )
-        == 7
-    )
-    assert order == ["pdeath", "fs", "bwrap", "back"]
 
 
 def test_die_with_parent_sets_sigkill_as_the_parent_death_signal():
@@ -268,119 +516,89 @@ def test_an_address_off_the_loopback_cannot_be_pointed_at_it():
     assert hosts == "127.0.0.1 localhost gw.example.com\n::1 localhost gw.example.com\n"
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def echo_server():
-    """A TCP server on the host's loopback that answers each line with "model:" + it."""
-    srv = socket.create_server(("127.0.0.1", 0))
-
-    def serve():
-        while True:
-            conn, _ = srv.accept()
-            with conn:
-                conn.sendall(b"model:" + conn.recv(100))
-
-    threading.Thread(target=serve, daemon=True).start()
-    return srv.getsockname()[1]
-
-
-def test_the_two_relays_carry_a_connection_to_the_endpoint_and_back(
-    tmp_path, monkeypatch
-):
-    """bridge's listener at the loopback -> the unix socket -> forward -> the endpoint,
-    and the answer back, bytes as they are; the socket bound by its name, so a deep
-    directory (over a socket path's 107 bytes) is no limit. The bridge reaches it by a
-    short path, as it does in the sandbox (/run/review-pr-net)."""
-    deep = tmp_path / ("d" * 60) / ("e" * 60)
-    deep.mkdir(parents=True)
-    relay = _sandbox_net.forward(str(deep), "model.sock", "127.0.0.1", echo_server())
-    (tmp_path / "net").symlink_to(deep, target_is_directory=True)
-    monkeypatch.chdir(tmp_path)  # a short path to it, wherever tmp_path is
-    port = free_port()
-    _sandbox_net.listen("net/model.sock", "127.0.0.1", port)
-    with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
-        c.sendall(b"ping")
-        assert c.recv(100) == b"model:ping"
-    _sandbox_net.stop(relay)
-
-
-def test_a_bridge_that_cannot_listen_is_a_setup_failure(tmp_path, capsys):
-    with socket.create_server(("127.0.0.1", 0)) as taken:
-        port = taken.getsockname()[1]
-        argv = ["bridge", str(tmp_path / "s"), "127.0.0.1", str(port), "--", "true"]
-        assert _sandbox_net.main(argv) == 125
-    assert "sandbox network" in capsys.readouterr().err
-
-
-def test_the_bridges_exit_code_is_the_commands(tmp_path):
-    port = free_port()
-    argv = [
-        "bridge",
-        str(tmp_path / "s"),
-        "127.0.0.1",
-        str(port),
-        "--",
-        "sh",
-        "-c",
-        "exit 7",
-    ]
-    assert _sandbox_net.main(argv) == 7
-
-
-def test_model_net_writes_the_sandboxs_hosts_and_bridge_and_relays(
-    tmp_path, monkeypatch
-):
-    """Step 5 of _sandbox_run: what the sandbox binds (net/hosts over /etc/hosts, the
-    bridge it starts in) and the relay's socket, in the agent's filesystem."""
-    relay = _sandbox_run.model_net(str(tmp_path), "localhost", echo_server())
-    net = tmp_path / _sandbox_run.NET
-    assert (net / _sandbox_run.HOSTS).read_text() == _sandbox_net.hosts("localhost")
-    bridge = (net / _sandbox_run.BRIDGE).read_bytes()
-    assert bridge == pathlib.Path(_sandbox_net.__file__).read_bytes()
-    with socket.socket(socket.AF_UNIX) as s:
-        monkeypatch.chdir(net)  # by its name: tmp_path may be deeper than 107 bytes
-        s.connect(_sandbox_run.SOCKET)
-        s.sendall(b"x")
-        assert s.recv(100) == b"model:x"
-    _sandbox_net.stop(relay)
-
-
-def test_an_endpoint_off_the_loopback_is_refused_before_bwrap(
-    monkeypatch, capsys, tmp_path
-):
-    monkeypatch.setattr(_sandbox_run, "unbounded", lambda m, t: "")
-    monkeypatch.setattr(_sandbox_run, "die_with_parent", lambda: None)
-    monkeypatch.setattr(_sandbox_run, "mount_fs", lambda own, size: str(tmp_path))
-    ran = []
-    monkeypatch.setattr(_sandbox_run.subprocess, "run", lambda *a, **k: ran.append(a))
-    argv = ["1024", "64", "1024", "/nonexistent", "10.1.2.3", "8000", "--", "true"]
-    assert _sandbox_run.main(argv) == 125
-    assert "NetError" in capsys.readouterr().err and ran == []
-
-
-def test_own_network_is_a_loopback_alone_with_every_port_open():
-    """Step 5's namespace, in a user namespace of its own as the sandbox's
-    (`unshare -Ur`): the loopback is its one interface and up, and a port under 1024
-    opens to a bind in it with no capability (ip_unprivileged_port_start 0)."""
-    code = (
-        "import json, socket, sys; sys.path.insert(0, sys.argv[1]); import _sandbox_run; "
-        "_sandbox_run.own_network(); s = socket.create_server(('127.0.0.1', 443)); "
-        "socket.create_connection(('127.0.0.1', 443), timeout=5).close(); "
-        "print(json.dumps({'ifs': [n for _, n in socket.if_nameindex()], "
-        "'start': open(_sandbox_run.UNPRIVILEGED_PORTS).read().strip()}))"
-    )
-    argv = [
+def in_own_user_namespace(code, *argv):
+    """`code` run by a python of its own in a user namespace of its own (`unshare -Ur`,
+    as _sandbox_run.py runs), so a network namespace it makes is no capability of the
+    host's; its stdout as JSON."""
+    run = [
         "unshare",
         "--user",
         "--map-root-user",
         sys.executable,
+        "-I",
         "-c",
         code,
         str(HERE),
+        *argv,
     ]
-    got = subprocess.run(argv, capture_output=True, text=True, check=True).stdout
-    assert json.loads(got) == {"ifs": ["lo"], "start": "0"}
+    return json.loads(
+        subprocess.run(
+            run, capture_output=True, text=True, check=True, timeout=60
+        ).stdout
+    )
+
+
+RELAY = r"""
+import json, os, socket, sys, threading
+sys.path.insert(0, sys.argv[1])
+import _sandbox_run
+def server(answer):
+    srv = socket.create_server(("127.0.0.1", 0))
+    def serve():
+        while True:
+            conn, _ = srv.accept()
+            with conn:
+                conn.sendall(answer + conn.recv(100))
+    threading.Thread(target=serve, daemon=True).start()
+    return srv.getsockname()[1]
+model, other = server(b"model:"), server(b"other:")
+listeners = _sandbox_run.model_net(sys.argv[2], "localhost", model)
+def ask(port):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+            c.sendall(b"ping")
+            return c.recv(100).decode()
+    except OSError as exc:
+        return type(exc).__name__
+low = _sandbox_run._sandbox_net.listen(("127.0.0.1",), 443)
+print(json.dumps({
+    "model": ask(model),
+    "other": ask(other),
+    "ifs": [n for _, n in socket.if_nameindex()],
+    "hosts": open(os.path.join(sys.argv[2], "net", "hosts")).read(),
+    "listening": sorted(s.getsockname()[0] for s in listeners),
+    "low": low[0].getsockname()[1],
+}))
+"""
+
+
+def test_the_model_relay_reaches_the_endpoint_and_nothing_else(tmp_path):
+    """From the main thread once in its own network namespace -- where bwrap runs the
+    sandbox -- the endpoint's port answers as the endpoint (relayed by a thread still on
+    the host's network); another service on the host's loopback does not exist there.
+    The namespace's one interface is the loopback; a port under 1024 binds with no
+    sysctl and no capability of the host's; the hosts file points the name there."""
+    got = in_own_user_namespace(RELAY, str(tmp_path))
+    assert got["model"] == "model:ping"
+    assert got["other"] == "ConnectionRefusedError"
+    assert got["ifs"] == ["lo"] and got["low"] == 443
+    assert got["hosts"] == _sandbox_net.hosts("localhost")
+    assert "127.0.0.1" in got["listening"]
+
+
+def test_no_ipv6_still_serves_ipv4_and_no_ipv4_is_an_error(monkeypatch):
+    real = socket.socket.bind
+
+    def bind(sock, address):
+        if sock.family == socket.AF_INET6:
+            raise OSError(errno.EADDRNOTAVAIL, "no IPv6 here")
+        return real(sock, address)
+
+    monkeypatch.setattr(socket.socket, "bind", bind)
+    listeners = _sandbox_net.listen(_sandbox_net.LOOPBACK, 0)
+    assert [s.family for s in listeners] == [socket.AF_INET]
+    for s in listeners:
+        s.close()
+    assert _sandbox_net.listen(("::1",), 0) == []
+    with socket.create_server(("127.0.0.1", 0)) as taken, pytest.raises(OSError):
+        _sandbox_net.listen(("127.0.0.1",), taken.getsockname()[1])
