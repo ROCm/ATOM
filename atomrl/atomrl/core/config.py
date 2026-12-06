@@ -46,6 +46,14 @@ class FSDPEngineConfig:
     # Opt-in stub body for tests and offline development: when set, the engine
     # builds _TinyLM with this arch instead of loading ``local_path``.
     tiny_lm: dict | None = None
+    # Enable via policy.training.fsdp_cfg for a multi-rank synchronous FSDP2 actor.
+    # Each rank loads the full Hugging Face model on CPU and fills only its local
+    # parameter shards. Supports ordinary contiguous floating-point parameters.
+    # Shards are filled on GPU by default and on CPU when param_offload is enabled.
+    # In distributed FSDP2, param_offload enables CPUOffloadPolicy independently
+    # of this setting. Critic, async actor, and OPD student use their existing
+    # initialization paths.
+    load_hf_shards_from_cpu: bool = False
 
 
 @dataclass
