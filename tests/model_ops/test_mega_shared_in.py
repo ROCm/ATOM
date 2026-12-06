@@ -176,6 +176,7 @@ _REFUSED = {
     "dual stream": {"attach": {"use_dual_stream": True}},
     "no shared expert": {"no_expert": True},
     "standard method": {"standard_method": True},
+    "internode method": {"internode_method": True},
     "comm-fused": {"layer": {"_comm_fused_moe": object()}},
     "reduce_results": {"layer": {"reduce_results": True}},
     "pcp merge": {
@@ -197,6 +198,10 @@ def test_other_layers_keep_their_shared_expert(modules, env, case):
     overrides = dict(case.get("layer", {}))
     if case.get("standard_method"):
         overrides["quant_method"] = object.__new__(modules.moe.Mxfp4MoEMethod)
+    if case.get("internode_method"):
+        overrides["quant_method"] = object.__new__(
+            modules.moe.MegaInternodeMxfp4MoEMethod
+        )
     layer = _layer(modules, **overrides)
     env.sp = case.get("sp", False)
     expert = None if case.get("no_expert") else _Expert(modules)

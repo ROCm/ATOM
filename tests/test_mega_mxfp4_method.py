@@ -31,7 +31,14 @@ def test_mega_method_is_mxfp4_specialization():
 def test_mxfp4_method_selection(monkeypatch, backend_name, ep):
     standard_method = object()
     mega_method = object()
-    config = SimpleNamespace(moe_backend=backend_name, enable_expert_parallel=ep)
+    config = SimpleNamespace(
+        moe_backend=backend_name,
+        enable_expert_parallel=ep,
+        sequence_parallel_size=1,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=8, data_parallel_size_local=8
+        ),
+    )
     monkeypatch.setattr(moe_mod, "get_current_atom_config", lambda: config)
     monkeypatch.setattr(moe_mod, "Mxfp4MoEMethod", lambda *_args: standard_method)
     monkeypatch.setattr(moe_mod, "MegaMxfp4MoEMethod", lambda *_args: mega_method)
@@ -248,11 +255,15 @@ def test_mega_eplb_views_include_shared_expert():
 
 
 def test_mega_rejects_the_legacy_shared_expert_fusion(monkeypatch):
-    monkeypatch.setattr(
-        moe_mod,
-        "get_current_atom_config",
-        lambda: SimpleNamespace(moe_backend="mega", enable_expert_parallel=True),
+    config = SimpleNamespace(
+        moe_backend="mega",
+        enable_expert_parallel=True,
+        sequence_parallel_size=1,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=8, data_parallel_size_local=8
+        ),
     )
+    monkeypatch.setattr(moe_mod, "get_current_atom_config", lambda: config)
     monkeypatch.setattr(moe_mod, "sp_is_enabled", lambda: False)
     layer = SimpleNamespace(
         quant_method=object.__new__(moe_mod.MegaMxfp4MoEMethod),

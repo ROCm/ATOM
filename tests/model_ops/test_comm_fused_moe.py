@@ -1475,6 +1475,27 @@ def test_experts_quantizing_online_into_mega_answer_by_the_mega_method(
     assert queried == [_V4_PRO_LAYOUT]
 
 
+@pytest.mark.parametrize("fused", [False, True])
+def test_experts_quantizing_online_into_internode_mega_keep_one_stream(
+    monkeypatch, atom_modules, fused
+):
+    """Internode MegaMoE answers by its own method, whatever the single-node
+    fused-route query would say."""
+    moe_ops = atom_modules.moe
+    queried = _stub_fused_route_query(monkeypatch, fused)
+    experts = SimpleNamespace(
+        quant_method=object.__new__(moe_ops.Nvfp4MoEMethod),
+        swiglu_limit=10.0,
+        moe_config=_V4_PRO_MOE,
+        hidden_size=7168,
+        intermediate_size_per_partition=3072,
+        _online_quant_method_cls=lambda: moe_ops.MegaInternodeMxfp4MoEMethod,
+    )
+
+    assert moe_ops.FusedMoE.allows_concurrent_shared_stream.fget(experts) is False
+    assert queried == []
+
+
 @pytest.mark.parametrize(
     ("online", "target_dtype", "skip", "backend", "expected"),
     [
@@ -1483,6 +1504,7 @@ def test_experts_quantizing_online_into_mega_answer_by_the_mega_method(
         (True, "fp4x2", True, "mega", None),
         (True, "fp4x2", False, "aiter", "Mxfp4MoEMethod"),
         (True, "fp4x2", False, "mega", "MegaMxfp4MoEMethod"),
+        (True, "fp4x2", False, "mega-two-node", "MegaInternodeMxfp4MoEMethod"),
     ],
 )
 def test_online_quant_method_class_follows_the_online_switch(
@@ -1504,7 +1526,16 @@ def test_online_quant_method_class_follows_the_online_switch(
         moe_ops,
         "get_current_atom_config",
         # `mega` selects the MegaMoE method under EP (TP / SP keep Mxfp4).
-        lambda: SimpleNamespace(moe_backend=backend, enable_expert_parallel=True),
+        lambda: SimpleNamespace(
+            moe_backend=backend.removesuffix("-two-node"),
+            enable_expert_parallel=True,
+            sequence_parallel_size=1,
+            fake_eplb=False,
+            parallel_config=SimpleNamespace(
+                data_parallel_size=16,
+                data_parallel_size_local=8 if backend.endswith("-two-node") else 16,
+            ),
+        ),
     )
 
     cls = moe_ops.FusedMoE._online_quant_method_cls(experts)

@@ -29,6 +29,8 @@ from atom.config import (
     Config,
     QuantizationConfig,
     get_current_atom_config,
+    is_internode_mega,
+    validate_internode_mega_topology,
 )
 from atom.distributed.comm_utils import gather_rows
 from atom.distributed.pcp_utils import (
@@ -2754,6 +2756,10 @@ _MEGA_MOE_QUANTS = ("a8w4", "a4w4")
 class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
     """MXFP4 MoE method backed by the fused FlyDSL MegaMoE pipeline."""
 
+    # Its routed call can add a layer's shared expert (`run_mega_moe`'s
+    # shared_in, `attach_mega_shared_expert`).
+    routed_call_adds_shared_expert = True
+
     @staticmethod
     def mega_quant() -> str:
         """Activation x weight format of the MegaMoEV2 instances: a8w4 (MXFP8
@@ -2822,13 +2828,19 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         register_mega_layer(layer)
         super().create_weights(layer, *args, **kwargs)
 
-    def _process_weight_layout_after_loading(self, layer) -> None:
+    # The prepared weights (`_build_weights`), expert-major for EPLB.
+    _weight_names = ("_mega_w1", "_mega_w1_scale", "_mega_w2", "_mega_w2_scale")
+
+    def _build_weights(self, layer) -> None:
         from atom.model_ops.fused_moe.flydsl_mega_experts import build_mega_weights
 
         build_mega_weights(layer)
 
-        # Mega reads only _mega_* weights. Release the raw AITER weight copies
-        # and skip the standard shuffle so both layouts are not retained.
+    def _process_weight_layout_after_loading(self, layer) -> None:
+        self._build_weights(layer)
+
+        # Mega reads only its prepared weights. Release the raw AITER weight
+        # copies and skip the standard shuffle so both layouts are not retained.
         layer.w13_weight.data = torch.empty(
             0, dtype=layer.w13_weight.dtype, device=layer.w13_weight.device
         )
@@ -2872,12 +2884,7 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         """Return expert-major views owned by EPLB."""
         views: list[torch.Tensor] = []
         local_num_experts = layer.local_num_experts
-        for name in (
-            "_mega_w1",
-            "_mega_w1_scale",
-            "_mega_w2",
-            "_mega_w2_scale",
-        ):
+        for name in self._weight_names:
             tensor = getattr(layer, name, None)
             if not isinstance(tensor, torch.Tensor):
                 raise TypeError(f"MegaMoE weight {name!r} was not prepared")
@@ -2892,10 +2899,84 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         return views
 
 
+class MegaInternodeMxfp4MoEMethod(MegaMxfp4MoEMethod):
+    """MXFP4 routed experts backed by the two-node EP16 MegaMoEInternode."""
+
+    def __init__(self, quant_config: LayerQuantConfig, moe: FusedMoEConfig):
+        parallel = moe.moe_parallel_config
+        validate_internode_mega_topology(
+            use_ep=parallel.use_ep,
+            tp_size=parallel.tp_size,
+            dp_size=parallel.dp_size,
+            ep_size=parallel.ep_size,
+            local_ep_size=parallel.local_ep_size,
+            dp_logical_ratio=parallel.dp_logical_ratio,
+        )
+        # The inherited routing/layout/forward paths use this selector to keep
+        # rows local. Refuse the DP-gather fallback before allocating weights.
+        if not parallel.use_mori_kernels:
+            raise ValueError(
+                "internode MegaMoE requires the MoRI all-to-all path: use "
+                "moe_all2all_backend='auto' or 'mori', install MoRI, and unset "
+                "ATOM_DISABLE_MORI_EP"
+            )
+        super().__init__(quant_config, moe)
+        self.use_triton_ep = False
+
+    _weight_names = ("_mi_w1", "_mi_w1_scale", "_mi_w2", "_mi_w2_scale")
+    # MegaMoEInternode takes no shared expert; the layer runs its own.
+    routed_call_adds_shared_expert = False
+
+    @classmethod
+    def shared_stream_allowed(
+        cls, moe: FusedMoEConfig, layer: torch.nn.Module, *, model_dim, inter_dim
+    ) -> bool:
+        """MegaMoEInternode's persistent kernels keep every CTA resident and
+        spin on peer ranks, so shared experts stay on the main stream."""
+        return False
+
+    def routed_expert_copies(self, layer: torch.nn.Module) -> dict[str, torch.Tensor]:
+        raise NotImplementedError(
+            "internode MegaMoE keeps no routed-expert copies for mono decode"
+        )
+
+    def _build_weights(self, layer) -> None:
+        from atom.model_ops.fused_moe.megamoe_internode_experts import (
+            build_internode_weights,
+        )
+
+        if layer.w13_bias is not None or layer.w2_bias is not None:
+            raise NotImplementedError(
+                "internode MegaMoE does not support expert biases"
+            )
+        build_internode_weights(layer)
+        # The raw scales are rebuilt into the op's layouts as well.
+        for name in ("w13_weight_scale", "w2_weight_scale"):
+            tensor = getattr(layer, name)
+            tensor.data = torch.empty(0, dtype=tensor.dtype, device=tensor.device)
+
+    def init_prepare_finalize(self, layer: torch.nn.Module):
+        from atom.model_ops.fused_moe.megamoe_internode_experts import (
+            MegaInternodeFusedExperts,
+        )
+
+        self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+        self.fused_experts = MegaInternodeFusedExperts(
+            layer,
+            model_dim=self.hidden_size,
+            inter_dim=self.intermediate_size,
+            max_tokens=self.moe.max_num_tokens,
+            quant=self.mega_quant(),
+        )
+        self.routed_rows_wire = None
+
+
 def _mxfp4_moe_method_cls() -> type[Mxfp4MoEMethod]:
     # Without EP, `mega` runs SP / TP MegaMoE over the native weights instead.
     config = get_current_atom_config()
     if config.moe_backend == "mega" and config.enable_expert_parallel:
+        if is_internode_mega(config):
+            return MegaInternodeMxfp4MoEMethod
         return MegaMxfp4MoEMethod
     return Mxfp4MoEMethod
 
@@ -4208,8 +4289,9 @@ class FusedMoE(torch.nn.Module):
         A model asks after it set the experts' ``swiglu_limit``, which decides
         whether MegaMoE fuses them. Experts that quantize online into the Mega
         method answer by it, not by the source method they hold until then."""
-        if self._online_quant_method_cls() is MegaMxfp4MoEMethod:
-            return MegaMxfp4MoEMethod.shared_stream_allowed(
+        cls = self._online_quant_method_cls()
+        if cls is not None and issubclass(cls, MegaMxfp4MoEMethod):
+            return cls.shared_stream_allowed(
                 self.moe_config,
                 self,
                 model_dim=self.hidden_size,
@@ -4270,6 +4352,12 @@ class FusedMoE(torch.nn.Module):
     def _validate_moe_backend(self) -> None:
         config = get_current_atom_config()
         if config.moe_backend != "mega" or not config.enable_expert_parallel:
+            return
+        if is_internode_mega(config):
+            if not isinstance(self.quant_method, MegaInternodeMxfp4MoEMethod):
+                raise TypeError("internode MegaMoE supports only MXFP4 routed experts")
+            if self.num_fused_shared_experts:
+                raise ValueError("internode MegaMoE requires separate shared experts")
             return
         if not isinstance(self.quant_method, MegaMxfp4MoEMethod):
             raise TypeError(
