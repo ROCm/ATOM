@@ -52,6 +52,7 @@ from atom.models.kimi_k3.mono.kernels.layer_stages import (
     stage_routes,
 )
 from atom.models.kimi_k3.mono.kernels.stages import mla_post as mp
+from atom.models.kimi_k3.mono.kernels.stages import mla_post_plan
 from atom.models.kimi_k3.mono.kernels.stages import mla_prep as pr
 from atom.models.kimi_k3.mono.kernels.stages import mla_prep_qkv as pq
 from atom.models.kimi_k3.mono.kernels.stages import moe as k2b
@@ -193,7 +194,7 @@ def scratch_layout(key: K2Build) -> dict:
         lay[name] = ((end + 15) // 16 * 16 + o, n)
     if key.mla_post:
         end = max(o + n for o, n in lay.values())
-        lay.update(pair_layout(mp.scratch_pairs().items(), start=end))
+        lay.update(pair_layout(mla_post_plan.scratch_pairs().items(), start=end))
     if key.mla_prep:
         end = max(o + n for o, n in lay.values())
         pairs = pr.scratch_pairs(s, key.prep_nblocks + 1)
@@ -520,17 +521,19 @@ def build(key: K2Build):
         assert 1 <= key.prep_nblocks < ns, (key.prep_nblocks, ns)
         assert pr.red_fits(s, key.prep_nblocks + 1)
     if key.mla_post or key.mla_prep:
-        assert s <= mp.MAX_ROWS, f"MLA post: {s} rows past {mp.MAX_ROWS}"
+        assert (
+            s <= mla_post_plan.MAX_ROWS
+        ), f"MLA post: {s} rows past {mla_post_plan.MAX_ROWS}"
         # the post stage stages x in whatever LDS is left past the fixed parts
         budget = (LDS_LIMIT - lds_bytes(Smem) - lds_bytes(RouteLds) - 256) // 16 * 16
-        post_slabs = tuple(mp.slabs(s, budget))
+        post_slabs = tuple(mla_post_plan.slabs(s, budget))
         if key.mla_prep:
             # P3 stages all of q8 (K 1536) at once
-            assert mp.lds_words(s, budget) * 4 >= s * (pr.QB_K + mp.XPAD)
+            assert mla_post_plan.lds_words(s, budget) * 4 >= s * (pr.QB_K + mp.XPAD)
 
         @fx.struct
         class PostLds:
-            xq: fx.Array[fx.Int32, mp.lds_words(s, budget), 16]
+            xq: fx.Array[fx.Int32, mla_post_plan.lds_words(s, budget), 16]
 
         @fx.union
         class StageLds:

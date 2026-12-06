@@ -49,28 +49,20 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import T
 
-from atom.models.kimi_k3.mono.kernels.stages.mla_post_plan import (  # noqa: F401
+from atom.models.kimi_k3.mono.kernels.stages.mla_post_plan import (
     CTA_RANGES,
     FP8_MAX,
-    G_GROUPS,
     GROUP_COLS,
-    HEADS,
     HIDDEN,
     INV_FP8_MAX,
     KCH,
     LORA,
-    MAX_ROWS,
     PROJ,
     PT,
     ROWS,
     V_CH,
     VH,
     XPAD,
-    lds_words,
-    scratch_pairs,
-    slabs,
-    task_cta,
-    task_rows,
     w8_dword,
 )
 from atom.mono.device import gemv

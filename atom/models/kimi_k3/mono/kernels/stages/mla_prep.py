@@ -92,12 +92,11 @@ from atom.models.kimi_k3.mono.kernels.attention.kda import (
     sum_polled,
 )
 from atom.models.kimi_k3.mono.kernels.stages import mla_post as mp
-from atom.models.kimi_k3.mono.kernels.stages.mla_post_plan import (  # noqa: F401
+from atom.models.kimi_k3.mono.kernels.stages.mla_post_plan import (
     FP8_MAX,
     HEADS,
     INV_FP8_MAX,
     QH,
-    QK_NOPE,
     QKV_A,
     QL,
     ROPE,

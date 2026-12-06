@@ -53,6 +53,7 @@ from atom.models.kimi_k3.mono.kernels.attention.kda import COLS, HIDDEN, NA
 from atom.models.kimi_k3.mono.kernels.stages import mla_post_plan as pl
 from atom.models.kimi_k3.mono.kernels.stages import mla_prep as pr
 from atom.models.kimi_k3.mono.kernels.stages import mla_prep_qkv as pq
+from atom.models.kimi_k3.mono.kernels.stages.mla_post_plan import QK_NOPE
 from atom.mono.device.ops import kernel_symbol, load_ptr64
 from atom.mono.device.sync import Mailbox, preg, sreg
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
@@ -245,7 +246,7 @@ def _inputs(s: int, seed: int = 0) -> dict:
         "w_qb_s": (randn(pr.QB).abs() * 0.01 + 1e-3).float(),
         # P4 / P5
         "qb": bf(s, pr.QB),
-        "w_k": (randn(pr.HEADS, pr.KVL, pr.QK_NOPE) * 0.5).to(FP8),
+        "w_k": (randn(pr.HEADS, pr.KVL, QK_NOPE) * 0.5).to(FP8),
         "w_k_s": torch.full((1,), 0.75, device="cuda"),
         "k_sc": torch.full((1,), 0.05, device="cuda"),
         "q_sc": torch.full((1,), 0.05, device="cuda"),
@@ -446,13 +447,13 @@ def _rope_ref(d, neox, kvc):
     s = d["qb"].size(0)
     qb = d["qb"].view(s, pr.HEADS, pr.QH)
     ql = _aiter_triton_fp8_bmm(
-        qb[..., : pr.QK_NOPE].transpose(0, 1), d["w_k"], d["w_k_s"],
+        qb[..., : QK_NOPE].transpose(0, 1), d["w_k"], d["w_k_s"],
         group_size=128, transpose_bm=True,
     )  # fmt: skip
     q_ref = torch.zeros_like(d["qout"])
     # the kernel dereferences the two scales' pointers on the device
     fused_qk_rope_concat_and_cache_mla(
-        ql, qb[..., pr.QK_NOPE :], d["kvn"], d["qkv"][:, pr.QL + pr.KVL :], kvc,
+        ql, qb[..., QK_NOPE :], d["kvn"], d["qkv"][:, pr.QL + pr.KVL :], kvc,
         q_ref[:, : pr.HEADS], d["slots"], d["k_sc"], d["q_sc"],
         d["pos"], d["cosc"], d["sinc"], is_neox=neox, is_nope_first=True,
         compute_all_q_rope=False,
@@ -470,7 +471,7 @@ def _absorb_exact(d):
     unrounded value in q_out units, sum |a w| in q_out units)."""
     s = d["qb"].size(0)
     f32 = torch.float32
-    a = d["qb"].view(s, pr.HEADS, pr.QH)[..., : pr.QK_NOPE].float()
+    a = d["qb"].view(s, pr.HEADS, pr.QH)[..., :QK_NOPE].float()
     m = a.abs().amax(-1, keepdim=True).clamp_min(1e-10)
     asc = m * torch.tensor(1.0 / pr.FP8_MAX, dtype=f32, device=a.device)
     a8 = (a * (torch.ones_like(asc) / asc)).clamp(-pr.FP8_MAX, pr.FP8_MAX).to(FP8)
