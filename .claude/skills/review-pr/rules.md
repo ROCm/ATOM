@@ -1,5 +1,8 @@
 # ATOM review rules
 
+Rendered from `_rules_data.py` by `triage.py render`. Do not edit — edit the record there
+and render; `triage.py rendered` (the selftest lane) fails on a copy that differs.
+
 Rule bodies, injected into a review by `triage.py expand` according to the
 families triage derived for the diff. They are NOT in SKILL.md: the median PR
 needs a fraction of them, and shipping all of them into every review costs

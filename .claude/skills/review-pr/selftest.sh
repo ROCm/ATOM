@@ -375,7 +375,7 @@ S, work, want = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), set(sys.ar
 sys.path.insert(0, str(S))
 import triage
 rules = json.loads((work / "rules.json").read_text())["rules"]
-_, emitted, missing = triage.expand_rules(rules, (S / "rules.md").read_text())
+_, emitted, missing = triage.expand_rules(rules)
 lacks = sorted(want - set(emitted))
 print("ok" if not lacks and not missing else f"no body for {lacks}, missing {missing}")
 PYEOF
@@ -385,9 +385,13 @@ t "skill code is not Quick" \
 t "a prose-only diff is Quick" \
   "$(_depth atom/README.md $'instead of calling aiter. with fp8_e8m0 and num_warps\n')" "Quick"
 t "a Tier-2 file is Deep" "$(_depth atom/model_ops/moe.py $'    num_warps = 4\n')" "Deep"
-# (Deep: code under atom/ may hold a dispatch, which no path decides.)
 t "a type not on the prose allowlist is code, not Quick" \
-  "$(_depth atom/configs/tuned_fmoe.csv $'token,expert\n')" "Deep"
+  "$(_depth atom/configs/tuned_fmoe.csv $'token,expert\n')" "Standard"
+# Depth is the paths' and the imports', not the checklist (hostile13: every change under
+# atom/ was Deep): a P/D fix is Standard, a file importing triton Deep.
+t "a small P/D fix is Standard" \
+  "$(_depth atom/kv_transfer/disaggregation/chunked_prefill.py $'import time\nx = 1\n')" "Standard"
+t "a file importing triton is Deep" "$(_depth atom/kv_transfer/k.py $'import triton\n')" "Deep"
 
 # Everything derived reaches the reviewer. STEP4 was once a `### STEP4` section, which the
 # one rules.md reader never saw: derived on every Tier-1 diff, read by nobody. It is a

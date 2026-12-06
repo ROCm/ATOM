@@ -72,7 +72,7 @@ def test_one_classifier_decides_every_reader(path, want, tmp_path):
     (validation_requirement.json) give it: product code is Standard and runtime;
     build is runtime but Quick; prose and tests are neither."""
     assert _atom_triage.kind(path).type == want
-    assert _atom_triage.depth(files(path, 1), [])[0] == (
+    assert _atom_triage.depth(files(path, 1), {})[0] == (
         "Standard" if want == "product" else "Quick"
     )
     facts, _ = _atom_triage.validation({path: {"status": "M"}}, tmp_path)
@@ -82,7 +82,7 @@ def test_one_classifier_decides_every_reader(path, want, tmp_path):
 
 # Every path classification triage.py's families read is kind()'s areas.
 AREAS = [
-    ("atom/config.py", {"atom", "tier1", "python", "triton"}),
+    ("atom/config.py", {"atom", "tier1", "python"}),
     (
         "atom/model_ops/attentions/x.py",
         {
@@ -91,13 +91,12 @@ AREAS = [
             "model-construction",
             "common-path",
             "engine",
-            "triton",
             "python",
         },
     ),
     (".claude/skills/review-pr/triage.py", {"python"}),
     (".claude/skills/review-pr/run_one.sh", {"temp-script"}),
-    ("atom/plugin/vllm/x.cu", {"atom", "plugin"}),
+    ("atom/plugin/vllm/x.cu", {"atom", "plugin", "kernel"}),
     ("atom/kv_transfer/offload/x.txt", {"atom", "kv-transfer"}),
     ("atom/connectors/mooncake_x.txt", {"atom", "kv-transfer"}),
     (
@@ -110,11 +109,23 @@ AREAS = [
             "flydsl",
             "model-code",
             "python",
-            "triton",
         },
     ),
-    ("atom/process_env.py", {"atom", "process-env-module", "python", "triton"}),
-    ("atom/utils/envs.py", {"atom", "env-registry", "python", "triton"}),
+    ("atom/process_env.py", {"atom", "process-env-module", "python"}),
+    ("atom/utils/envs.py", {"atom", "env-registry", "python"}),
+    (
+        "atom/model_ops/v4_kernels/k.py",
+        {
+            "atom",
+            "kernel",
+            "tier2",
+            "model-construction",
+            "common-path",
+            "engine",
+            "python",
+        },
+    ),
+    ("atom/csrc/k.cu", {"atom", "kernel"}),
     ("runperf_x", {"temp-script"}),
     ("docs/a.md", set()),
     ("tests/test_a.py", {"tests-tree", "test-module", "python"}),
@@ -183,12 +194,61 @@ def test_product_code_excludes_tests_and_build():
 
 def test_deep_outranks_quick():
     big_docs = files("docs/a.md", 301)
-    assert _atom_triage.depth(big_docs, []) == ("Deep", "301 added lines (over 300)")
-    code = files("atom/x.py", 1)
-    tier = [("tier1-every-request", "STEP4")]
-    assert _atom_triage.depth(code, tier) == ("Deep", "tier1-every-request")
-    triton = [("triton-mask-bounds", "T1")]
-    assert _atom_triage.depth(code, triton)[0] == "Deep"
+    assert _atom_triage.depth(big_docs, {}) == ("Deep", "301 added lines (over 300)")
+
+
+# Depth is the areas' and the imports', never which checklist rows fired (hostile13:
+# every change under atom/ derived dispatch-change, so a 9-line P/D fix read as Deep).
+DEPTH = [
+    # A small P/D fix like ATOM#4146 / #4152: the atom-code row, read at Standard.
+    (
+        "atom/kv_transfer/disaggregation/chunked_prefill.py",
+        "import time\nx = 1\n",
+        "Standard",
+    ),
+    (
+        "atom/kv_transfer/disaggregation/chunked_prefill.py",
+        "import queue\n",
+        "Standard",
+    ),
+    # A Triton kernel anywhere under atom/, found by its import.
+    (
+        "atom/model_ops/triton_mrope.py",
+        "import triton\nimport triton.language as tl\n",
+        "Deep",
+    ),
+    ("atom/kv_transfer/k.py", "from triton import language as tl\n", "Deep"),
+    # aiter, and a torch.cuda graph API reached by attribute.
+    ("atom/model_ops/x.py", "from aiter import dtypes\n", "Deep"),
+    ("atom/utils/x.py", "import torch\ng = torch.cuda.CUDAGraph()\n", "Deep"),
+    # Tier 1 and a kernel path, whatever the file holds.
+    ("atom/config.py", "x = 1\n", "Deep"),
+    ("atom/model_ops/v4_kernels/k.py", "x = 1\n", "Deep"),
+    # A product file that does not parse counts as importing every DEEP_FACTS module.
+    ("atom/utils/x.py", "def (:\n", "Deep"),
+    # A test importing triton is not a kernel: tests decide no depth.
+    ("tests/test_k.py", "import triton\n", "Quick"),
+]
+
+
+@pytest.mark.parametrize("path, text, want", DEPTH)
+def test_depth_is_the_paths_and_imports(tmp_path, path, text, want):
+    """Through fetch.sh's triage step (scoped_pr): rules.json's depth."""
+    _, facts = scoped(tmp_path, [path], line=text)
+    assert facts["depth"] == want, facts["depth_why"]
+
+
+def test_depth_reads_no_family():
+    """depth's input is the files and their content facts; a family it once read (the
+    atom-wide dispatch-change) decides nothing."""
+    small = files("atom/kv_transfer/x.py", 9)
+    assert (
+        _atom_triage.depth(small, {"atom/kv_transfer/x.py": frozenset()})[0]
+        == "Standard"
+    )
+    got = _atom_triage.depth(small, {"atom/kv_transfer/x.py": frozenset({"triton"})})
+    assert got == ("Deep", "imports triton: atom/kv_transfer/x.py")
+    assert _atom_triage.depth(small, {"atom/kv_transfer/x.py": None})[0] == "Deep"
 
 
 def test_no_file_list_from_git_requires_validation(tmp_path):
@@ -297,8 +357,8 @@ def test_a_finding_on_an_oddly_named_file_is_in_the_prs_scope(tmp_path):
 
 def test_an_oddly_named_files_families_are_its_paths(tmp_path):
     """git's own name for a file with a space decides its families: under
-    atom/model_engine/ it derives C1 and N1."""
-    _, facts = scoped(tmp_path, ODD[:1], line="x = 1\n")
+    atom/model_engine/ importing aiter it derives C1 and N1."""
+    _, facts = scoped(tmp_path, ODD[:1], line="from aiter import dtypes\n")
     assert "C1" in facts["rules"] and "N1" in facts["rules"]
 
 

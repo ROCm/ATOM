@@ -222,7 +222,6 @@ def test_expand_reads_the_rules_rules_json_names(tmp_path):
         str(HERE / "triage.py"),
         "expand",
         str(facts),
-        str(HERE / "rules.md"),
     ]
     got = subprocess.run(argv, capture_output=True, text=True, check=True)
     assert (
@@ -236,27 +235,75 @@ def test_expand_reads_the_rules_rules_json_names(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "path, t1, t8",
+    "path, text, t1, t8",
     [
-        ("atom/model_ops/v4_kernels/k.py", True, True),
+        ("atom/model_ops/v4_kernels/k.py", "import triton\n", True, True),
         # A kernel outside the directories a list once named (hostile12: T8 missed it).
-        ("atom/model_ops/triton_mrope.py", True, True),
-        ("atom/kv_transfer/disaggregation/gather_kernels.py", True, True),
-        ("atom/configs/k.py", True, True),
-        ("atom/ops/test_k.py", True, False),
-        ("atom/ops/tests/k.py", True, False),
-        ("atom/model_ops/k.cu", False, False),
-        ("scripts/k.py", False, False),
-        ("tests/test_k.py", False, False),
+        (
+            "atom/model_ops/triton_mrope.py",
+            "import triton.language as tl\n",
+            True,
+            True,
+        ),
+        (
+            "atom/kv_transfer/disaggregation/g.py",
+            "from triton import jit\n",
+            True,
+            True,
+        ),
+        ("atom/ops/test_k.py", "import triton\n", True, False),
+        # A file that imports no triton is no Triton kernel, wherever it lives.
+        ("atom/kv_transfer/disaggregation/g.py", "import time\n", False, False),
+        ("atom/model_ops/k.py", "tl = 'import triton'\n", False, False),
+        # A blob that does not parse may hold one: included, never dropped.
+        ("atom/model_ops/k.py", "def (:\n", True, True),
+        ("scripts/k.py", "import triton\n", False, False),
+        ("tests/test_k.py", "import triton\n", False, False),
     ],
 )
-def test_the_triton_families_are_every_python_file_under_atom(path, t1, t8):
-    """T1 T3 T6 for any Python file under atom/ (180 on main hold a Triton kernel, in no
-    directory list); T8 for the product ones -- a test pins a knob on purpose."""
-    got = families_of(path)
+def test_the_triton_families_are_the_files_under_atom_importing_triton(
+    tmp_path, path, text, t1, t8
+):
+    """T1 T3 T6 for a file under atom/ whose head blob `ast` finds importing triton (a
+    string saying so is no import); T8 for the product ones -- a test pins a knob on
+    purpose."""
+    got = facts_of(tmp_path, {path: "a = 1\n"}, {path: text})["families"]
     assert ("triton-mask-bounds" in got) is t1
     assert ("triton-launch-cfg" in got) is t1 and ("triton-grid-map" in got) is t1
     assert ("triton-launch-knob-hardcoded" in got) is t8
+
+
+@pytest.mark.parametrize(
+    "text, want",
+    [
+        ("import aiter\n", {"aiter"}),
+        ("from aiter import dtypes\n", {"aiter", "fp8"}),
+        ("import torch\nx = torch.float8_e4m3fnuz\n", {"fp8"}),
+        ("from torch.cuda import graph\n", {"cudagraph"}),
+        ("import torch\ntorch.cuda.synchronize()\n", {"stream"}),
+        ("from atom.utils.region_graph import token_graph\n", {"cudagraph"}),
+        ("import os\nv = os.environ.get('X')\n", {"env"}),
+        ("from os import getenv\n", {"env"}),
+        ("import queue\n", {"queue"}),
+        ("from atom.model_engine.scheduler import ScheduledBatch\n", {"batch"}),
+        ("from .region_graph import eager_region\n", {"cudagraph"}),
+        ('s = "import triton; torch.cuda.graph"\n', set()),
+    ],
+)
+def test_content_facts_are_what_ast_reads(text, want):
+    """A fact is an import or a torch/os attribute chain `ast` finds, never a string."""
+    got = triage.content_facts({"atom/utils/m.py": {}}, lambda p: text.encode())
+    assert got == {"atom/utils/m.py": frozenset(want)}
+
+
+def test_content_facts_of_no_regular_file_and_of_no_tree():
+    """No regular file at head holds nothing; with no tree, a Python file is unparsed."""
+    files = {"atom/m.py": {}, "atom/k/kernels/x.cu": {}, "docs/x.md": {}}
+    assert triage.content_facts(files, lambda p: None) == {
+        "atom/m.py": frozenset(),
+        "atom/k/kernels/x.cu": frozenset({"kernel"}),
+    }
+    assert triage.content_facts(files, None)["atom/m.py"] is None
 
 
 def facts_of(tmp_path, base, head):
@@ -318,15 +365,17 @@ def test_j1_is_derived_from_the_path_alone(tmp_path, path, line, j1):
     ],
 )
 def test_no_files_text_decides_a_family(tmp_path, base, head):
-    """The families are the path's: what a file's lines say -- a token moved, absent, in a
-    docstring, or reached through another name -- derives nothing more or less
-    (hostile12: a moved `.item()` lost G2, a renamed file's old text derived aiter-dep).
-    """
+    """The families are the path's and its imports': what a file's lines say -- a token
+    moved, absent, in a docstring, or reached through another name -- derives nothing
+    more or less (hostile12: a moved `.item()` lost G2, a renamed file's old text derived
+    aiter-dep)."""
     paths = ("atom/model_engine/model_runner.py", "atom/model_engine/scheduler.py")
     got = facts_of(tmp_path, {p: base for p in paths}, {p: head for p in paths})
-    want = {"fp8-quant", "cpu-gpu-sync", "atom-env-var-outside-registry", "aiter-dep"}
+    want = {"atom-code", "cpu-gpu-sync", "atom-env-var-outside-registry"}
     assert want <= set(got["families"])
-    assert got["families"] == families_of(*paths)
+    no_imports = {p: frozenset() for p in paths}
+    files = {p: {"added": 1} for p in paths}
+    assert got["families"] == [n for n, _ in triage.derive(files, "", no_imports)]
 
 
 def test_derive_emits_the_table_rows_in_order_and_mapping_renders_the_table():
@@ -369,8 +418,7 @@ def test_every_family_names_a_real_area_and_rules_with_bodies():
     for f in (triage.TEXT_ONLY,) + triage.FAMILIES:
         assert f.area is None or f.area in areas, f
         assert f.unless <= areas, f
-    rules_md = (HERE / "rules.md").read_text(encoding="utf-8")
-    _, _, missing = triage.expand_rules(triage.ALL_RULES.split(), rules_md)
+    _, _, missing = triage.expand_rules(triage.ALL_RULES.split())
     assert missing == []
 
 
@@ -404,3 +452,40 @@ def test_both_tiers_are_asked_when_both_are_in_the_diff():
     got = families_of("atom/config.py", "atom/model_ops/moe.py")
     assert "tier1-every-request" in got and "tier2-shared-op" in got
     assert "tier2-shared-op" not in families_of("atom/config.py")
+
+
+def test_rendered_files_are_their_renders_and_an_edit_is_red(tmp_path):
+    """rules.md and MAPPING.md are rendered from data (`triage.py render`); `triage.py
+    rendered` passes on the committed copies, and fails naming any copy edited by hand.
+    """
+    cmd = [sys.executable, str(HERE / "triage.py"), "rendered"]
+    subprocess.run(cmd, capture_output=True, check=True)
+    for name in ("rules.md", "MAPPING.md"):
+        for other in ("rules.md", "MAPPING.md"):
+            (tmp_path / other).write_bytes((HERE / other).read_bytes())
+        subprocess.run(cmd + [str(tmp_path)], capture_output=True, check=True)
+        edited = tmp_path / name
+        edited.write_text(
+            edited.read_text(encoding="utf-8").replace("K1", "K1x", 1), encoding="utf-8"
+        )
+        got = subprocess.run(
+            cmd + [str(tmp_path)], capture_output=True, text=True, check=False
+        )
+        assert got.returncode == 1 and f"NOT-RENDERED: {edited}" in got.stdout
+
+
+def test_rules_md_is_the_rule_records_rendered():
+    """Every id has one record; each derivable id's expansion is that record's text,
+    under its category's heading; rules.md holds every record's text."""
+    ids = [r["id"] for r in triage._rules_data.RULES]
+    assert len(ids) == len(set(ids))
+    keys = {c["key"] for c in triage._rules_data.CATEGORIES}
+    assert {r["category"] for r in triage._rules_data.RULES} <= keys
+    rules_md = (HERE / "rules.md").read_text(encoding="utf-8")
+    for rule in triage._rules_data.RULES:
+        assert triage.rule_text(rule) in rules_md
+    text, emitted, missing = triage.expand_rules(["J1", "HK2", "K1"])
+    assert emitted == ["K1", "J1", "HK2"] and missing == []
+    assert text.startswith("### K — ") and "\n### J — " in text
+    assert "| Check | Trigger | Flag |\n|---|---|---|\n| HK2 " in text
+    assert set(ids) - set(triage.UNREACHABLE_BY_DESIGN) == set(triage.ALL_RULES.split())

@@ -46,8 +46,9 @@ builds, runs a test or reruns CI: CI logs and JUnit reports are evidence to read
 ## Step 1a — Depth and round
 
 **Depth** is `rules.txt`'s `depth:` line, decided by file type (`_atom_triage.py`; a `.py` or
-`.sh` under `.claude/` is code): Deep when a Tier 1/2 file, a kernel or a dispatch is in
-the diff or it adds over 300 lines, which outranks Quick; Quick when no product code
+`.sh` under `.claude/` is code): Deep when a Tier 1/2, FlyDSL or kernel-path file, or one
+`ast` finds importing triton, aiter or a torch.cuda graph API, is in the diff or it adds
+over 300 lines, which outranks Quick; Quick when no product code
 changes (text, config or tests only); Standard otherwise. Deep reads every changed file
 whole, not its hunks.
 
