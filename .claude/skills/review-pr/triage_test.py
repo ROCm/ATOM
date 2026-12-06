@@ -665,7 +665,9 @@ GOOD_CHANGE = {
         ).encode(),
         json.dumps(
             {
-                "files": {"a.py": {k: v for k, v in GOOD_CHANGE.items() if k != "binary"}},
+                "files": {
+                    "a.py": {k: v for k, v in GOOD_CHANGE.items() if k != "binary"}
+                },
                 "root": "/r",
                 "head": "h",
             }
@@ -694,7 +696,14 @@ def test_a_scope_json_this_cannot_read_falls_back_to_every_rule(tmp_path, data):
     if data == "":
         scope.chmod(0o000)
     facts = tmp_path / "rules.json"
-    argv = [sys.executable, str(HERE / "triage.py"), "rules", "t", str(facts), str(scope)]
+    argv = [
+        sys.executable,
+        str(HERE / "triage.py"),
+        "rules",
+        "t",
+        str(facts),
+        str(scope),
+    ]
     got = subprocess.run(argv, capture_output=True, text=True, check=False)
     assert got.returncode == 0, got.stderr
     assert "DERIVATION FAILED" in got.stderr

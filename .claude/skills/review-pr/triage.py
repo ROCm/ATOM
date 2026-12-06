@@ -30,11 +30,10 @@ from collections import OrderedDict
 from typing import NamedTuple
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import _panel  # the PR's paths on stdout as git's bytes (git_stdio)
 import _atom_triage  # ATOM-only and linted: file type, areas, depth, STEPn sections
+import _panel  # the PR's paths on stdout as git's bytes (git_stdio)
 import _rules_data  # the rules, one record per id: rules.md is rendered from it
 import _scope  # the PR's files and their blobs, from git
-
 
 # scope.json's fields triage.py reads, each with the types _scope.record writes it as.
 SCOPE_FIELDS = {"files": (dict, type(None)), "root": (str,), "head": (str, type(None))}

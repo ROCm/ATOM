@@ -451,11 +451,12 @@ def test_the_counts_are_gits_numstat_a_rename_included(tmp_path):
         fh.write("end\n")
     git(root, "commit", "-qam", "head")
     head = git(root, "rev-parse", "HEAD").decode().strip()
-    files = {"atom/new.py": {"status": "R", "additions": 1, "deletions": 0}}
+    change = {"status": "R", "additions": 1, "deletions": 0, "binary": False}
+    files = {"atom/new.py": dict(change, **{"review-depth": "unspecified"})}
     kept = {"files": files, "root": str(root), "merge_base": base, "head": head}
     (tmp_path / "scope.json").write_text(json.dumps(kept), encoding="utf-8")
     got = triage.scoped_files(tmp_path / "scope.json")
-    want = {"added": 1, "status": "R", "binary": None, "review_depth": None}
+    want = {"added": 1, "status": "R", "binary": False, "review_depth": "unspecified"}
     assert got == {"atom/new.py": want}
     assert triage.coverage_text(got).startswith("1 files / 1 added lines")
 
