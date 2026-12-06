@@ -7,6 +7,7 @@ where it runs and the ops' fake shapes on any host; the MoE layer's hand-off
 where the model imports; on a gfx950 GPU with the ops (ATOM's Triton / Gluon
 build), each op against the generic path it replaces, byte for byte."""
 
+import functools
 import logging
 import sys
 from types import SimpleNamespace
@@ -177,6 +178,128 @@ def test_the_route_mode_is_read_per_bucket(padded_m, monkeypatch):
     assert not summed and x.shape == (3000, 2)
     assert x.data_ptr() == routed.data_ptr()
     assert not T._routed_input(routed, 100, 2)[0]  # a bucket nothing recorded
+
+
+_REDUCE_G2 = "flydsl_moe2_layout_afp4_wfp4_bf16_t128x256x256_reduce_persist_sbm128"
+
+
+@pytest.fixture
+def mxmoe_stage2(monkeypatch):
+    """atom.model_ops.moe with aiter's MXMOE stage-2 internals stubbed: the v2
+    GEMM2 wrapper records its calls."""
+    moe = gpu_stack_import("atom.model_ops.moe")
+    fused_moe = sys.modules["aiter.fused_moe"]
+    calls = []
+
+    def stage2_fw(*args, **kwargs):
+        raise AssertionError("the summed stage 2 is the caller's")
+
+    monkeypatch.setattr(fused_moe, "_mxfp4_a4w4_stage2_fw", stage2_fw, raising=False)
+    monkeypatch.setattr(
+        fused_moe,
+        "_flydsl_v2_stage2_wrapper",
+        lambda **kw: calls.append(kw),
+        raising=False,
+    )
+    moe._route_rows_off.cache_clear()
+    yield SimpleNamespace(moe=moe, fused_moe=fused_moe, calls=calls, fw=stage2_fw)
+    moe._route_rows_off.cache_clear()
+
+
+def _stage2_inputs(
+    stage2,
+    kernel=_REDUCE_G2,
+    *,
+    n_args=7,
+    a2_scale="a2s",
+    inter_real=None,
+    drop=(),
+    **extra,
+):
+    """aiter's MoeStage2Inputs for an MXMOE stage 2 (``stage2`` with
+    kernelName2): w1 [8 experts, 2 * inter 3, .], w2 [8, model_dim 5, .]."""
+    w1 = torch.zeros(8, 6, 4, dtype=torch.uint8)
+    w2 = torch.zeros(8, 5, 2, dtype=torch.uint8)
+    if inter_real is not None:
+        w2.inter_real = inter_real
+    kw = {"w2_scale": "w2s", "sorted_weights": "sw", "block_m": 128, **extra}
+    return SimpleNamespace(
+        a2="a2",
+        a2_scale=a2_scale,
+        _stage2=functools.partial(stage2, kernelName2=kernel),
+        _args=(w1, w2, "ids", "expert ids", "valid ids", "moe out", 4)[:n_args],
+        _kwargs={k: v for k, v in kw.items() if k not in drop},
+    )
+
+
+def test_route_rows_run_the_reduce_gemm2_per_slot(mxmoe_stage2):
+    """With the aux sort's reverse_sorted, which the MXMOE front-end always has."""
+    s = mxmoe_stage2
+    routes = torch.empty(3, 4, 5)
+    inputs = _stage2_inputs(s.fw, inter_real=3, reverse_sorted="r")
+    assert s.moe._mxmoe_route_rows(inputs, routes)
+    (call,) = s.calls
+    assert call["per_slot_out"] is routes and call["kernelName"] == _REDUCE_G2
+    assert (call["model_dim"], call["inter_dim"], call["num_experts"]) == (5, 3, 8)
+    assert (call["a2_scale"], call["sorted_weights"], call["block_m"]) == (
+        "a2s",
+        "sw",
+        128,
+    )
+
+
+@pytest.mark.parametrize(
+    "other_fw, kernel",
+    [
+        (True, _REDUCE_G2),  # not the MXMOE front-end
+        (False, _REDUCE_G2.replace("_reduce_persist", "_atomic")),
+        (False, "flydsl_mxmoe_g2_a4w4_128x256x256"),  # its native GEMM2
+    ],
+)
+def test_other_gemm2s_leave_the_sum_to_the_caller(
+    mxmoe_stage2, caplog, other_fw, kernel
+):
+    s = mxmoe_stage2
+    fw = (lambda *a, **k: None) if other_fw else s.fw
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        assert not s.moe._mxmoe_route_rows(_stage2_inputs(fw, kernel), None)
+    assert not s.calls and not caplog.text
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        ({"n_args": 6}, "aiter's stage-2 inputs changed"),
+        ({"drop": ("block_m",)}, "aiter's stage-2 inputs changed"),
+        ({"a2_scale": None}, "a stage-1 output without MXFP4 scales"),
+        ({"bias2": "b"}, "a GEMM2 bias"),
+        ({"expert_mask": "m"}, "an expert mask"),
+        ({"inter_real": 2}, "a padded inter_dim"),
+    ],
+)
+def test_route_rows_fall_back_where_aiter_would_refuse(
+    mxmoe_stage2, caplog, change, reason
+):
+    """The checks of aiter's per-slot stage 2 (`_captured_stage2_supports_overrides`,
+    but for the aux sort) and of its own call of this GEMM2: the caller runs the
+    summed stage 2."""
+    s = mxmoe_stage2
+    inputs = _stage2_inputs(s.fw, **change)
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        assert not s.moe._mxmoe_route_rows(inputs, None)
+        assert not s.moe._mxmoe_route_rows(inputs, None)
+    assert not s.calls
+    assert caplog.text.count(f"MoE route rows off ({reason})") == 1
+
+
+def test_route_rows_fall_back_on_an_aiter_without_the_internals(
+    mxmoe_stage2, monkeypatch, caplog
+):
+    s = mxmoe_stage2
+    monkeypatch.delattr(s.fused_moe, "_flydsl_v2_stage2_wrapper")
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        assert not s.moe._mxmoe_route_rows(_stage2_inputs(s.fw), None)
+    assert "MoE route rows off (aiter has no MXMOE stage-2 internals)" in caplog.text
 
 
 def _w4_index(rows: int, k: int) -> torch.Tensor:
@@ -804,7 +927,7 @@ def _routes(moe_layer, x, weights, ids, prequant):
         s4 = s4.view(torch.float8_e8m0fnu)
     routes = torch.full((m, 4, h), float("nan"), dtype=torch.bfloat16, device="cuda")
     ntok = torch.tensor([m], dtype=torch.int32, device="cuda")
-    used = Mxfp4MoEMethod.apply_tp1_routes(
+    used = Mxfp4MoEMethod.apply_route_rows(
         moe_layer.method, moe_layer.layer, x, q4, s4, weights, ids, ntok, routes, True
     )
     return used, routes

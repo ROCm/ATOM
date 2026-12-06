@@ -1547,6 +1547,82 @@ def _herd_routing(layer: torch.nn.Module) -> bool:
     return layer.scoring_func == "sqrtsoftplus"
 
 
+# aiter's FlyDSL v2 GEMM2 behind its MXMOE front-end, MXFP4 x MXFP4 -> bf16.
+_MXMOE_V2_GEMM2 = "flydsl_moe2_layout_afp4_wfp4_bf16_"
+
+
+@cache
+def _route_rows_off(reason: str) -> None:
+    logger.warning("MoE route rows off (%s): the summed output runs instead", reason)
+
+
+def _mxmoe_route_rows(inputs, routes: torch.Tensor) -> bool:
+    """Where ``inputs`` (aiter's ``fused_moe_prepare_stage2``) end in its MXMOE
+    pipeline with the v2 "reduce" GEMM2, run that GEMM2 into ``routes``
+    [M, top_k, H], one weighted bf16 row per route: True. Else run nothing:
+    False. aiter's ``fused_moe_run_stage2(per_slot=True)`` does not take this
+    stage 2, so this reads aiter's internals. Internals that changed, or inputs
+    that its per-slot path or its own call of this GEMM2
+    (``_mxfp4_a4w4_stage2_fw``) would refuse, also give False, logged once."""
+    try:
+        from aiter.fused_moe import _flydsl_v2_stage2_wrapper, _mxfp4_a4w4_stage2_fw
+    except ImportError:
+        _route_rows_off("aiter has no MXMOE stage-2 internals")
+        return False
+    stage2 = inputs._stage2
+    kernel = str(getattr(stage2, "keywords", {}).get("kernelName2", ""))
+    if not (
+        getattr(stage2, "func", stage2) is _mxfp4_a4w4_stage2_fw
+        and kernel.startswith(_MXMOE_V2_GEMM2)
+        and "_reduce" in kernel
+    ):
+        return False
+    kw = inputs._kwargs
+    if len(inputs._args) != 7 or any(
+        k not in kw for k in ("w2_scale", "sorted_weights", "block_m")
+    ):
+        _route_rows_off("aiter's stage-2 inputs changed")
+        return False
+    w1, w2, sorted_ids, sorted_expert_ids, num_valid_ids, _, topk = inputs._args
+    inter_dim = w1.shape[1] // 2
+    # Not reverse_sorted, which aiter's per-slot path refuses: this front-end
+    # always sorts with it, and only the scatter epilogue reads it.
+    if inputs.a2_scale is None:
+        off = "a stage-1 output without MXFP4 scales"
+    elif kw.get("bias2") is not None:
+        off = "a GEMM2 bias"
+    elif kw.get("expert_mask") is not None:
+        off = "an expert mask"
+    elif getattr(w2, "inter_real", None) not in (None, inter_dim):
+        off = "a padded inter_dim"
+    else:
+        off = None
+    if off is not None:
+        _route_rows_off(off)
+        return False
+    _flydsl_v2_stage2_wrapper(
+        inter_states=inputs.a2,
+        w1=None,
+        w2=w2.view(torch.uint8),
+        sorted_token_ids=sorted_ids,
+        sorted_expert_ids=sorted_expert_ids,
+        num_valid_ids=num_valid_ids,
+        out=None,
+        topk=topk,
+        kernelName=kernel,
+        model_dim=w2.shape[1],
+        inter_dim=inter_dim,
+        num_experts=w2.shape[0],
+        w2_scale=kw["w2_scale"],
+        a2_scale=inputs.a2_scale,
+        sorted_weights=kw["sorted_weights"],
+        block_m=kw["block_m"],
+        use_valid_token_count=kw.get("use_valid_token_count", False),
+        per_slot_out=routes,
+    )
+    return True
+
+
 class Mxfp4MoEMethod(FusedMoEMethodBase):
     def __init__(self, quant_config: LayerQuantConfig, moe: FusedMoEConfig):
         super().__init__(moe)
@@ -2237,7 +2313,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         topk_physical = eplb_map_and_record_fused(layer, topk_ids, gathered)
         return layer.to_dispatch_space(topk_weights, topk_physical)
 
-    def apply_tp1_routes(
+    def apply_route_rows(
         self,
         layer: torch.nn.Module,
         x: torch.Tensor,
@@ -2249,12 +2325,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         routes: torch.Tensor,
         allow_routes: bool,
     ) -> bool:
-        """MiniMax-M3.1's TP1 prefill path (`tp1_prefill.moe_ffn`): the routed
-        experts of ``x`` into ``routes`` [M, top_k, H]. Where ``allow_routes`` and
-        aiter runs its MXMOE pipeline with the v2 "reduce" GEMM2, that GEMM2
-        writes each route's bf16 row, for the caller to sum in moe_reduction's
-        order: True. Otherwise the summed output fills the first M*H elements:
-        False. ``x_fp4`` / ``x_fp4_scale``: ``x`` in aiter's per-1x32 MXFP4."""
+        """The routed experts of ``x`` into ``routes`` [M, top_k, H], for a
+        caller that sums the routes itself. Where ``allow_routes`` and aiter runs
+        its MXMOE pipeline with the v2 "reduce" GEMM2, that GEMM2 writes each
+        route's weighted bf16 row, to be summed in aiter's moe_reduction order:
+        True. Otherwise the summed output fills the first M*H elements: False.
+        ``x_fp4`` / ``x_fp4_scale``: ``x`` in aiter's per-1x32 MXFP4."""
         m, h = x.shape
         reduced = routes.view(-1)[: m * h].view(m, h)
         if (
@@ -2282,12 +2358,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             )
             return False
         # Only here: the fallback above runs on any aiter.
-        from aiter.fused_moe import (
-            _flydsl_v2_stage2_wrapper,
-            _mxfp4_a4w4_stage2_fw,
-            fused_moe_prepare_stage2,
-            fused_moe_run_stage2,
-        )
+        from aiter.fused_moe import fused_moe_prepare_stage2, fused_moe_run_stage2
 
         prequant = x_fp4 is not None
         inputs = fused_moe_prepare_stage2(
@@ -2314,38 +2385,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 else GateMode.SEPARATED.value
             ),
         )
-        stage2 = inputs._stage2
-        kernel = str(getattr(stage2, "keywords", {}).get("kernelName2", ""))
-        if not (
-            getattr(stage2, "func", stage2) is _mxfp4_a4w4_stage2_fw
-            and kernel.startswith("flydsl_moe2_layout_afp4_wfp4_bf16_")
-            and "_reduce" in kernel
-        ):
-            fused_moe_run_stage2(inputs, out=reduced)
-            return False
-        _, w2, sorted_ids, sorted_expert_ids, num_valid_ids, _, topk = inputs._args
-        kw = inputs._kwargs
-        _flydsl_v2_stage2_wrapper(
-            inter_states=inputs.a2,
-            w1=None,
-            w2=w2.view(torch.uint8),
-            sorted_token_ids=sorted_ids,
-            sorted_expert_ids=sorted_expert_ids,
-            num_valid_ids=num_valid_ids,
-            out=None,
-            topk=topk,
-            kernelName=kernel,
-            model_dim=w2.shape[1],
-            inter_dim=layer.w13_weight.shape[1] // 2,
-            num_experts=w2.shape[0],
-            w2_scale=kw["w2_scale"],
-            a2_scale=inputs.a2_scale,
-            sorted_weights=kw["sorted_weights"],
-            block_m=kw["block_m"],
-            use_valid_token_count=kw.get("use_valid_token_count", False),
-            per_slot_out=routes,
-        )
-        return True
+        if _mxmoe_route_rows(inputs, routes):
+            return True
+        fused_moe_run_stage2(inputs, out=reduced)
+        return False
 
     @mark_trace
     def apply(
@@ -5871,7 +5914,7 @@ class FusedMoE(torch.nn.Module):
             self.reduce_results or parallel.pcp_merge or parallel.dp_logical_ratio > 1
         )
 
-    def forward_tp1_routes(
+    def forward_route_rows(
         self,
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
@@ -5880,9 +5923,21 @@ class FusedMoE(torch.nn.Module):
         routes: torch.Tensor,
         allow_routes: bool,
     ) -> bool:
-        """`forward_impl`'s routing (`_route`; TP1, no DP / EP / PCP), then
-        `Mxfp4MoEMethod.apply_tp1_routes`, which says what lands in ``routes``.
-        Called inside the opaque `tp1_prefill.moe_ffn` op."""
+        """`forward_impl`'s routing (`_route`), then
+        `Mxfp4MoEMethod.apply_route_rows`, which says what lands in ``routes``.
+        For MXFP4 experts that are the rank's whole MoE: no TP, DP, EP or PCP,
+        so nothing to gather, combine or reduce."""
+        parallel = self.moe_parallel_config
+        if (
+            self.tp_size > 1
+            or self.dp_size > 1
+            or self.use_ep
+            or parallel.pcp_merge
+            or parallel.dp_logical_ratio > 1
+        ):
+            raise NotImplementedError(
+                "forward_route_rows runs one rank's whole MoE: no TP, DP, EP or PCP"
+            )
         # `forward_impl`'s `_route` (no gather here, so it may place), so a
         # change to routing reaches this path too.
         topk_weights, topk_ids, placed = self._route(
@@ -5892,7 +5947,7 @@ class FusedMoE(torch.nn.Module):
             topk_weights, topk_ids = self.quant_method.place_experts(
                 self, topk_weights, topk_ids
             )
-        return self.quant_method.apply_tp1_routes(
+        return self.quant_method.apply_route_rows(
             self,
             hidden_states,
             x_fp4,

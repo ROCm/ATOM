@@ -518,7 +518,7 @@ def _moe_ffn(
     routes = torch.empty((m, _TOPK, h), dtype=_BF16, device=x.device)
     shared = mlp_forward(moe.shared_experts, q8, s8)
     fp4 = route_bucket(m)
-    _ROUTE_MODE[get_padded_M(m)] = moe.experts.forward_tp1_routes(
+    _ROUTE_MODE[get_padded_M(m)] = moe.experts.forward_route_rows(
         x,
         router_logits,
         q4.view(torch.float4_e2m1fn_x2) if fp4 else None,
