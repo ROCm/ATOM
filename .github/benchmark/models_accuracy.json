@@ -378,6 +378,19 @@
     "_baseline_note": "FP4 M3 + EAGLE3 draft (tp8), lossless vs greedy target."
   },
   {
+    "model_name": "MiniMax-M3.1-Flash NVFP4 KV TP4",
+    "model_path": "amd/MiniMax-M3.1-Flash-Quark-MXFP4",
+    "extraArgs": "-tp 4 --trust-remote-code --kv_cache_dtype nvfp4 --index-cache-dtype nvfp4 --block-size 128 --gpu-memory-utilization 0.8 --max-model-len 32768 --max-num-seqs 64 --max-num-batched-tokens 32768 --no-enable_prefix_caching",
+    "client_command": "lm_eval --model local-chat-completions --apply_chat_template --fewshot_as_multiturn --model_args model=${MODEL_PATH},base_url=http://localhost:8000/v1/chat/completions,num_concurrent=32,max_retries=3,max_gen_toks=16384,tokenized_requests=False,trust_remote_code=True --tasks gsm8k --num_fewshot 5 --output_path ${OUTPUT_PATH}",
+    "env_vars": "AITER_QUICK_REDUCE_QUANTIZATION=INT4\nATOM_FORCE_ATTN_TRITON=1\nAITER_QUICK_REDUCE_CAST_BF16_TO_FP16=0",
+    "runner": "linux-atom-do-mi350x-8",
+    "test_level": "pr",
+    "accuracy_threshold": 0.93,
+    "accuracy_baseline": 0.9515,
+    "accuracy_baseline_model": "amd/MiniMax-M3.1-Flash-Quark-MXFP4",
+    "_baseline_note": "M3.1-Flash TP4 with NVFP4 KV and index caches: the only matrix entry that reaches the QKV front chain (#3810, TP4 + NVFP4) and the fused index top-16 select (#3785). GSM8K 5-shot chat as the M3 entries; baseline measured on MI355X TP4 with these caches (0.9515 flexible, run with DSpark k7)."
+  },
+  {
     "model_name": "MiMo-V2-Flash",
     "model_path": "XiaomiMiMo/MiMo-V2-Flash",
     "extraArgs": "--kv_cache_dtype fp8 -tp 4 --trust-remote-code --gpu-memory-utilization 0.8",
