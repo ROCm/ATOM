@@ -991,7 +991,7 @@ Order (§5.9 gives it as commands for c1280):
 2. P instances; wait for one `Mooncake KV registration complete` per rank (`wait_p`). Then D. Every P and D `/health` 200.
 3. Router (atomesh over gRPC); startup gate: `max(32, 8 x P instances)` parallel + 8 serial requests through atomesh, all 200.
 4. Pre-warm until two consecutive passes add 0 FlyDSL/aiter compiles on every P and D. On a new image the first passes compile for minutes; the c2048 upstream run (fresh cache, first run of aiter main's FlyDSL kernels) still compiled P0 21 / P1 9 / D 16 kernels in the first minutes of the window, so warm up longer on a fresh cache.
-5. Rail warm-up (`max_tokens` 1 rounds) until each P instance logs one `PD_RAIL_READY` per P rank x D NIC (14 per DEP2, 28 per DEP4) and no `Failed to register`.
+5. Rail gate (`railwarm.py`): each P instance must have one `PD_RAIL_READY` per P rank x non-primary NIC (14 per DEP2, 28 per DEP4) in the log of its current container start, no rail init/registration failure, and one round of 64 `max_tokens` 1 probes all 200. On `55f811b4c` the rails are registered at P startup (`initialize_rails()`, before `Mooncake KV registration complete`), so these lines already exist when the gate starts and it passes in the first round.
 6. D-side EPLB points: before the client, D must have **no** `EPLB gate @interval` / `EPLB rebalance #` line. The client's warm-up then arms D, D rebalances once and logs `EPLB stopped after` on all eight ranks. This must happen **before** the profiling window (measured upstream: c1280 froze 4.4 min, c2048 4.7 min before the window).
 7. P EPLB: one rebalance per P instance during the client warm-up, then frozen (`ATOM_EPLB_MAX_REBALANCES=1`); also no rebalance line before the client.
 8. Client, full 3600 s. Watch P/D/Store logs for `-800` / `TRANSFER_FAIL` / `finishDestroy timed out` (expected 0).
@@ -1070,20 +1070,28 @@ print('round2 continuations: n=%d errors=%d max_s=%.1f'%(len(res2),sum(1 for r i
 sys.exit(1 if any(r[2] for r in res+res2) else 0)
 EOF
 cat > $SCRIPTS/railwarm.py <<'EOF'
-# railwarm.py FRONT_URL P_GPUS P_CONTAINER... (run on the P node, once, on freshly started P containers).
-# Every 20 s, 64 parallel requests with max_tokens 1 (~60 sentences, fresh prefix) through atomesh, until every
-# P rank has used every D NIC once. Pass = in the same round all 64 requests returned 200 AND, counting only
-# log lines written since this gate started, for each NIC rdmaN the PD_RAIL_READY lines summed over the P
-# containers == (P ranks on this node) - (P ranks on GPU N) (a rank's own rail is never logged), and no
-# "previously failed" / "Failed to register" line in the whole log. Fails at once on any non-200 probe (D,
-# atomesh or P down), on a register failure, or if PD_RAIL_READY lines already exist when it starts (they
-# are logged once per rank and NIC, so old lines cannot be re-earned: restart the P instances and re-run).
-# Timeout 1800 s. P_GPUS: the physical GPU indices of all P ranks of this node, e.g. 0,1,2,3,4,5.
-# Exit 0 = RAIL_GATE_PASS.
+# railwarm.py FRONT_URL P_GPUS P_CONTAINER... (run on the P node after wait_p, before the client).
+# Counts rail readiness of the CURRENT start of each P container only (docker logs --since its State.StartedAt),
+# so lines of an earlier start of a container with the same name never count. Readiness = PD_RAIL_READY lines
+# (one per P rank and non-primary rail; a rank's own rail is never logged). On the 55f811b4c stack every rank
+# registers all its rails at startup (RailEnginePool.initialize_rails(): PD_RAIL_READY per rail, then
+# PD_RAILS_INITIALIZED ... failed=none, all before "Mooncake KV registration complete"), so a healthy P already
+# has them when this gate starts; on a stack that registers rails lazily they appear during the probes. The
+# gate records that start-of-gate baseline, prints it and the lines added since, and judges the total for the
+# current start. Every 20 s it sends 64 parallel requests (max_tokens 1, ~60 sentences, fresh prefix) through
+# atomesh. Pass = in the same round all 64 returned 200 AND for each NIC rdmaN the PD_RAIL_READY lines summed
+# over the P containers == (P ranks on this node) - (P ranks on GPU N) AND no rail failure line
+# (PD_RAIL_INIT_FAILED, PD_RAILS_INITIALIZED with failed != none, "previously failed", "Failed to register")
+# in the current start. Fails at once on any non-200 probe (D, atomesh or P down), on a failure line, or on
+# more PD_RAIL_READY lines than expected. Re-runs: each line is logged once per container start and never
+# again, so a re-run on the same P containers reads the same startup lines and passes again only if 64/64
+# return 200; a restarted P is judged on its new start alone. Timeout 1800 s. P_GPUS: the physical GPU
+# indices of all P ranks of this node, e.g. 0,1,2,3,4,5. Exit 0 = RAIL_GATE_PASS.
 import json, sys, time, uuid, subprocess, concurrent.futures, urllib.request
 F, gpus, conts = sys.argv[1], [int(g) for g in sys.argv[2].split(',')], sys.argv[3:]
 M = '/models/deepseek-ai/DeepSeek-V4.1-Flash-1017'; S = 'rail warm probe sentence. '; MX = 1800; ndev = 8
 expect = {'rdma%d' % d: len(gpus) - gpus.count(d) for d in range(ndev)}
+PAT = 'PD_RAIL_READY|PD_RAIL_INIT_FAILED|PD_RAILS_INITIALIZED|previously failed|Failed to register'
 def call(i):
     body = {'model': M, 'messages': [{'role': 'user', 'content': 'railwarm %d %s ' % (i, uuid.uuid4().hex) + S * 60}], 'max_tokens': 1, 'ignore_eos': True, 'temperature': 1, 'stream': False}
     t = time.time()
@@ -1091,34 +1099,46 @@ def call(i):
         req = urllib.request.Request(F + '/v1/chat/completions', data=json.dumps(body).encode(), headers={'Content-Type': 'application/json', 'X-Request-ID': 'rw-%d-%s' % (i, uuid.uuid4().hex[:6])})
         with urllib.request.urlopen(req, timeout=900) as q: return q.status, time.time() - t
     except Exception as e: return repr(e)[:80], time.time() - t
+def started(n):
+    q = subprocess.run(['docker', 'inspect', '-f', '{{.State.Running}} {{.State.StartedAt}}', n], capture_output=True, text=True)
+    v = q.stdout.split()
+    if q.returncode or len(v) != 2 or v[0] != 'true': print('RAIL_GATE_FAIL P container not running:', n, q.stderr.strip()[:200]); sys.exit(1)
+    return v[1]
+since = {n: started(n) for n in conts}
 def counts():
-    c = {'rdma%d' % d: 0 for d in range(ndev)}; bad = 0; perp = []
+    c = {'rdma%d' % d: 0 for d in range(ndev)}; bad = []; perp = []
     for n in conts:
-        q = subprocess.run(['bash', '-c', "set -o pipefail; docker logs %s 2>&1 | { grep -a -E 'PD_RAIL_READY|previously failed|Failed to register' || true; }" % n], capture_output=True, text=True)
+        if started(n) != since[n]: print('RAIL_GATE_FAIL', n, 'restarted during the gate'); sys.exit(1)
+        q = subprocess.run(['bash', '-c', "set -o pipefail; docker logs --since %s %s 2>&1 | { grep -a -E '%s' || true; }" % (since[n], n, PAT)], capture_output=True, text=True)
         if q.returncode: print('RAIL_GATE_FAIL cannot read the log of', n, q.stderr.strip()[:200]); sys.exit(1)
-        txt = q.stdout; k = 0
-        for l in txt.splitlines():
+        k = 0
+        for l in q.stdout.splitlines():
             if 'PD_RAIL_READY' in l:
                 k += 1
                 for tok in l.split():
                     if tok.startswith('device='): c[tok[7:]] = c.get(tok[7:], 0) + 1
-            else: bad += 1
+            elif 'PD_RAILS_INITIALIZED' in l:
+                if 'failed=none' not in l: bad.append(l.strip()[-160:])
+            else: bad.append(l.strip()[-160:])
         perp.append(k)
     return c, bad, perp
-c0, bad0, perp0 = counts()   # baseline before the first probe: only lines added by this gate count
-if sum(perp0): print('RAIL_GATE_FAIL %d PD_RAIL_READY lines already logged before this gate %s: restart the P instances and re-run' % (sum(perp0), perp0)); sys.exit(1)
+c0, bad0, perp0 = counts()   # start-of-gate baseline (startup registration on 55f811b4c), current container start only
+print('at gate start: rails %s perP %s' % ([c0['rdma%d' % d] for d in range(ndev)], perp0), flush=True)
+if bad0: print('RAIL_GATE_FAIL rail init / register failure at startup:', bad0[:3]); sys.exit(1)
 t0 = time.time(); k = 0; rnd = 0
 while True:
     rnd += 1
     with concurrent.futures.ThreadPoolExecutor(64) as p: r = list(p.map(call, range(k, k + 64)))
     k += 64; c, bad, perp = counts(); n200 = sum(1 for a in r if a[0] == 200)
-    new = {x: c.get(x, 0) - c0.get(x, 0) for x in expect}
-    ok = n200 == 64 and all(new[x] == expect[x] for x in expect) and bad == 0
-    print('%s round %d ok=%d/64 new rails %s expect %s perP %s bad %d' % (time.strftime('%H:%M:%S', time.gmtime()), rnd, n200,
-          [new['rdma%d' % d] for d in range(ndev)], [expect['rdma%d' % d] for d in range(ndev)], perp, bad), flush=True)
+    tot = [c.get('rdma%d' % d, 0) for d in range(ndev)]; exp = [expect['rdma%d' % d] for d in range(ndev)]
+    new = [tot[d] - c0.get('rdma%d' % d, 0) for d in range(ndev)]
+    ok = n200 == 64 and tot == exp and not bad and sum(c.values()) == sum(tot)
+    print('%s round %d ok=%d/64 rails %s (new in gate %s) expect %s perP %s bad %d' % (time.strftime('%H:%M:%S', time.gmtime()), rnd, n200,
+          tot, new, exp, perp, len(bad)), flush=True)
     if ok: print('RAIL_GATE_PASS %ds perP %s' % (time.time() - t0, perp)); sys.exit(0)
     if n200 < 64: print('RAIL_GATE_FAIL %d/64 probes failed, e.g.' % (64 - n200), [a[0] for a in r if a[0] != 200][:3]); sys.exit(1)
-    if bad: print('RAIL_GATE_FAIL previously failed / register failure:', bad); sys.exit(1)
+    if bad: print('RAIL_GATE_FAIL rail init / register failure:', bad[:3]); sys.exit(1)
+    if any(tot[d] > exp[d] for d in range(ndev)) or sum(c.values()) != sum(tot): print('RAIL_GATE_FAIL more or unexpected PD_RAIL_READY lines than expected', dict(c)); sys.exit(1)
     if time.time() - t0 > MX: print('RAIL_GATE_FAIL timeout'); sys.exit(1)
     time.sleep(20)
 EOF
@@ -1241,7 +1261,7 @@ CONC=1280; STORE_MASTER_IP=$D_HOST; STORE_NOTIFY_ENV="-e MC_RDMA_NOTIFY_ENABLED=
 | 8 | Router | D | `start_router "grpc://$P_HOST:$((BASE+150)) grpc://$P_HOST:$((BASE+250)) grpc://$P_HOST:$((BASE+350))"`; `until curl -s http://$D_HOST:$ROUTER_PORT/workers \| grep -q decode; do sleep 5; done` | `/workers` lists 3 prefill and 1 decode worker, each `"connection_mode":"gRPC"`, `"runtime_type":"atom"`, `"is_healthy":true` |
 | 9 | Startup gate | D | `python3 $SCRIPTS/gate.py http://$D_HOST:$ROUTER_PORT 3` | `gate True`, all 40 requests 200 (measured at c256 over gRPC: 8 serial at 0.07 s) |
 | 10 | Pre-warm | D | `prewarm_loop "atom-P0 atom-P1 atom-P2"` | `PREWARM_DONE`: two consecutive passes with `new compiles +0`; each pass `errors=0` (38 + 18 requests) |
-| 11 | Rail warm-up | P | `python3 $SCRIPTS/railwarm.py http://$D_HOST:$ROUTER_PORT 0,1,2,3,4,5 atom-P0 atom-P1 atom-P2` | `RAIL_GATE_PASS`, `perP [14, 14, 14]`, rails `[5, 5, 5, 5, 5, 5, 6, 6]`, `bad 0` (measured: first round) |
+| 11 | Rail warm-up | P | `python3 $SCRIPTS/railwarm.py http://$D_HOST:$ROUTER_PORT 0,1,2,3,4,5 atom-P0 atom-P1 atom-P2` | `at gate start` already `perP [14, 14, 14]` (startup registration), then `RAIL_GATE_PASS`, rails `[5, 5, 5, 5, 5, 5, 6, 6]`, `bad 0` (measured: first round) |
 | 12 | EPLB pre-check | P and D | P: `for c in atom-P0 atom-P1 atom-P2; do eplb_lines $c; done`; D: `eplb_lines atom-D` | every line `rebalance=0 stopped=0` (synthetic warm-up traffic must not have triggered a rebalance) |
 | 13 | Client | D | `start_client $CONC 3600`; follow with `docker logs -f agentx-client`. During its warm-up re-run step 12 until P shows `stopped=2` per instance and D `stopped=8`; then compare `docker logs -t atom-D 2>&1 \| grep -a 'EPLB stopped after' \| tail -n 1` with `docker logs -t agentx-client 2>&1 \| grep -a -m1 'Phase profiling'` | P frozen about 4 min and D about 11 min after client start (D: `EPLB armed by real decode load` → one `EPLB rebalance #1` → `EPLB stopped after 1 rebalances` x8), **before** `Phase profiling (profiling) started` (measured margin 4.8 min); then `docker wait agentx-client` prints `0` (about 80 min after start) |
 | 14 | Collect results | D | see below | 0 errors, 0 `-800`, 0 compiles inside the window; x, y_SA, P90 E2E, TTFT close to the measured values above |
