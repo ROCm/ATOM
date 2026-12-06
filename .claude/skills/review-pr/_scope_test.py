@@ -225,15 +225,15 @@ def test_scope_json_says_a_head_is_already_reviewed_only_when_the_newest_is_on_i
     assert json.loads((work / _scope.RECORD).read_text())["reviewed"] is False
 
 
-def test_paths_prints_scope_jsons_files_nul_separated(pr, capfdbinary):
+def test_head_paths_are_scope_jsons_files_at_head_nul_separated(pr, capfdbinary):
+    """Every file but the one the PR deletes; the moved one by its new name."""
     root, work = pr
     scope(root, work)
     capfdbinary.readouterr()
-    assert _scope.main(["paths", str(work)]) == 0
+    assert _scope.main(["head-paths", str(work)]) == 0
     out = capfdbinary.readouterr().out
     assert out.split(b"\0") == [
         b"a.py",
-        b"gone.py",
         b"logo.bin",
         b"moved.txt",
         b"new.py",

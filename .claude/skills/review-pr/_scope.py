@@ -68,6 +68,8 @@ RECORD = "scope.json"
 PR_FILES = "pr_files.jsonl"
 REVIEWS = "reviews.jsonl"
 RANGE_DIFF = "range_diff.txt"
+# A symbolic link's mode in a git tree.
+SYMLINK = "120000"
 # pulls/N/files lists at most this many files; a PR that reaches it is unverified.
 GITHUB_FILE_CAP = 3000
 # git's status letter -> GitHub's statuses for the same change.
@@ -121,6 +123,26 @@ def name_status(raw):
         out[f[i + 2] if two else f[i + 1]] = f[i][0]
         i += 3 if two else 2
     return out
+
+
+def entry(root, rev, path):
+    """(mode, type, oid) of `path` in the tree of `rev` (git ls-tree, the path literal),
+    or None when the tree holds nothing there."""
+    rows = fields(git(root, "ls-tree", "-z", rev, "--", f":(literal){path}"))
+    if len(rows) != 1:
+        return None
+    meta, _name = rows[0].split("\t", 1)
+    mode, kind, oid = meta.split(" ")
+    return mode, kind, oid
+
+
+def blob(root, rev, path):
+    """The bytes of the regular file `path` at `rev`, or None when there is none there (a
+    directory, a symbolic link and a submodule are none)."""
+    found = entry(root, rev, path)
+    if found is None or found[1] != "blob" or found[0] == SYMLINK:
+        return None
+    return git(root, "cat-file", "blob", found[2])
 
 
 def historical(meta):
@@ -416,23 +438,28 @@ def record(work, root):
     return 0
 
 
-def paths(work):
-    """scope.json's files, each path NUL-terminated on stdout, for a shell loop to read
-    with `read -d ''`; exit 1 when git could not name them."""
+def head_paths(work):
+    """scope.json's files that are in the PR's head tree -- every status but git's `D`
+    (a rename by its destination, as scope.json keys it) -- each NUL-terminated on
+    stdout, for `git checkout-index -z --stdin`; exit 1 when git could not name them."""
     kept = json.loads((pathlib.Path(work) / RECORD).read_text(encoding="utf-8"))
     if kept.get("files") is None:
         return 1
-    data = b"".join(p.encode("utf-8", "surrogateescape") + b"\0" for p in kept["files"])
+    data = b"".join(
+        p.encode("utf-8", "surrogateescape") + b"\0"
+        for p, change in kept["files"].items()
+        if change["status"] != "D"
+    )
     sys.stdout.buffer.write(data)
     return 0
 
 
 def main(argv):
-    """record <work> <root> | paths <work>."""
+    """record <work> <root> | head-paths <work>."""
     if len(argv) == 3 and argv[0] == "record":
         return record(argv[1], argv[2])
-    if len(argv) == 2 and argv[0] == "paths":
-        return paths(argv[1])
+    if len(argv) == 2 and argv[0] == "head-paths":
+        return head_paths(argv[1])
     print(main.__doc__, file=sys.stderr)
     return 2
 

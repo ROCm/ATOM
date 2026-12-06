@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""A PR as fetch.sh leaves it for triage.py, for the tests: a git repository whose head
-changes each given file from "a" to the given text, its WORK with pr_meta.json (a
-replay's: git and pr.diff compared, no GitHub list), pr.diff and base_head.txt,
-_scope.record's scope.json, and triage.py's rules.txt and rules.json for it.
+"""A PR as fetch.sh leaves it for triage.py, for the tests: a git repository whose base
+and head commits hold the given trees, its WORK with pr_meta.json (a replay's: git and
+pr.diff compared, no GitHub list), pr.diff and base_head.txt, _scope.record's
+scope.json, and triage.py's rules.txt and rules.json for it.
 
     python3 scoped_pr.py <dir> <path> <head text> [<path> <head text>...]
+    python3 scoped_pr.py <dir> --hostile
 
-prints WORK (<dir>/work); <dir> must be empty or absent.
+The first changes each path from "a" to its head text; the second is HOSTILE_BASE to
+HOSTILE_HEAD. Prints WORK (<dir>/work); <dir> must be empty or absent.
 """
 
 import contextlib
@@ -16,6 +18,7 @@ import io
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 
@@ -30,6 +33,26 @@ GIT = dict(
     GIT_COMMITTER_NAME="t",
     GIT_COMMITTER_EMAIL="t@t",
 )
+# A symbolic link in a tree: LINK + its target.
+LINK = "->"
+RENAMED = "".join(f"line {i} of a file the PR moves\n" for i in range(20))
+# Every name and change a path-by-path reader of the PR's files has got wrong: a space,
+# a non-ASCII byte, a directory that becomes a file (x/y -> x), a rename, a deleted
+# file and a symbolic link to a file outside the tree.
+HOSTILE_BASE = {
+    "x/y": "a\n",
+    "old.py": "gone at head\n",
+    "r1.py": RENAMED,
+    "atom/fast path.py": "a = 1\n",
+    "atom/café.py": "a = 1\n",
+}
+HOSTILE_HEAD = {
+    "x": "a file where a directory was\n",
+    "r2.py": RENAMED,
+    "atom/fast path.py": "import atom.does_not_exist  # workaround for now\n",
+    "atom/café.py": "a = 2\n",
+    "link.py": LINK + "/etc/passwd",
+}
 
 
 def git(root, *args):
@@ -38,26 +61,44 @@ def git(root, *args):
     ).stdout
 
 
-def scoped(top, files, title="t"):
-    """WORK for a PR changing each of `files` (path -> head text) from "a\\n"."""
+def write_tree(root, tree):
+    """Make the working tree of `root` hold exactly `tree` (path -> text, or LINK +
+    target), .git aside."""
+    for entry in root.iterdir():
+        if entry.name == ".git":
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+    for path, text in tree.items():
+        dst = root / path
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if text.startswith(LINK):
+            dst.symlink_to(text[len(LINK) :])
+        else:
+            dst.write_text(text, encoding="utf-8")
+
+
+def commit(root, tree, message):
+    write_tree(root, tree)
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "--allow-empty", "-m", message)
+    return git(root, "rev-parse", "HEAD").decode().strip()
+
+
+def scoped_trees(top, base_tree, head_tree, title="t"):
+    """WORK for a PR whose merge base holds `base_tree` and whose head `head_tree`."""
     top = pathlib.Path(top)
     root, work = top / "repo", top / "work"
     work.mkdir(parents=True)
     git(top, "init", "-q", str(root))
-    for path in files:
-        (root / path).parent.mkdir(parents=True, exist_ok=True)
-        (root / path).write_text("a\n", encoding="utf-8")
-    git(root, "add", "-A")
-    git(root, "commit", "-q", "-m", "base")
-    base = git(root, "rev-parse", "HEAD").decode().strip()
-    for path, text in files.items():
-        (root / path).write_text(text, encoding="utf-8")
-    git(root, "commit", "-qam", "head")
-    head = git(root, "rev-parse", "HEAD").decode().strip()
+    base = commit(root, base_tree, "base")
+    head = commit(root, head_tree, "head")
     meta = {"number": 7, "title": title, "baseRefOid": base, "headRefOid": head}
     meta["asOf"] = {"cutoff": "2026-12-01T00:00:00+00:00", "later_head": False}
     (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
-    (work / "pr.diff").write_bytes(git(root, "diff", "-M", base, head))
+    (work / "pr.diff").write_bytes(git(root, "diff", "--binary", "-M", base, head))
     (work / "base_head.txt").write_text(base + "\n", encoding="utf-8")
     _scope.record(work, root)
     rules = subprocess.run(
@@ -77,11 +118,20 @@ def scoped(top, files, title="t"):
     return work
 
 
+def scoped(top, files, title="t"):
+    """WORK for a PR changing each of `files` (path -> head text) from "a\\n"."""
+    return scoped_trees(top, {p: "a\n" for p in files}, files, title)
+
+
 if __name__ == "__main__":
     args = sys.argv[2:]
-    if len(sys.argv) < 4 or len(args) % 2:
+    hostile = args == ["--hostile"]
+    if len(sys.argv) < 3 or (not hostile and (not args or len(args) % 2)):
         sys.exit(__doc__)
     # _scope.record prints the Scope line; this prints WORK alone.
     with contextlib.redirect_stdout(io.StringIO()):
-        work = scoped(sys.argv[1], dict(zip(args[::2], args[1::2])))
+        if hostile:
+            work = scoped_trees(sys.argv[1], HOSTILE_BASE, HOSTILE_HEAD)
+        else:
+            work = scoped(sys.argv[1], dict(zip(args[::2], args[1::2])))
     print(work)
