@@ -2,15 +2,20 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """The on-disk routed-expert dtype of a DeepSeek-V4 checkpoint.
 
-Moved out of `atom.plugin.vllm.model_wrapper`, which calls
-`maybe_set_v4_expert_dtype`, so it has no vLLM or AITER import and the CPU unit
-job tests it against index-less and hub-id checkpoints.
+No serving-framework or AITER import, so the CPU unit job tests it against
+index-less and hub-id checkpoints; the plugin that pins ``expert_dtype`` from
+it passes in the model path its framework was given.
 """
 
 import logging
 import os
 
 logger = logging.getLogger("atom")
+
+# safetensors dtype tags of the two routed-expert storage formats (the same
+# sets the plugin's probe accepted before it moved here).
+_FP4_PACKED_TAGS = frozenset({"I8", "U8", "UINT8", "INT8"})  # e2m1, 2 per byte
+_FP8_E4M3_TAGS = frozenset({"F8_E4M3", "F8_E4M3FN", "F8_E4M3FNUZ"})
 
 
 def probe_v4_routed_expert_dtype(model_path) -> str | None:
@@ -23,11 +28,16 @@ def probe_v4_routed_expert_dtype(model_path) -> str | None:
     describes the FP8 *projection* scheme, so the routed-expert dtype can only
     be known by reading the weight tensor itself.
 
-    `model_path` is a directory or a hub id; the tensor is found through
-    `safetensors_weight_map` (the shard index, else the shard headers).
-    ``None`` when the checkpoint cannot be read or has no routed expert.
+    `model_path` is a directory or a hub id; the tensor's shard comes from
+    `safetensors_weight_map` (the shard index, else the shard headers) and its
+    dtype from that shard's header. ``None`` when the checkpoint cannot be read
+    or has no routed expert.
     """
-    from atom.model_loader.weight_utils import local_model_dir, safetensors_weight_map
+    from atom.model_loader.weight_utils import (
+        local_model_dir,
+        safetensors_header,
+        safetensors_weight_map,
+    )
 
     if not model_path:
         return None
@@ -42,20 +52,20 @@ def probe_v4_routed_expert_dtype(model_path) -> str | None:
         )
         if probe is None:
             return None
-        from safetensors import safe_open
-
-        with safe_open(os.path.join(model_dir, wmap[probe]), framework="pt") as h:
-            dt = str(h.get_slice(probe).get_dtype()).upper()
-    except Exception:  # noqa: BLE001 -- a probe: unreadable means "unknown"
+        _, header = safetensors_header(os.path.join(model_dir, wmap[probe]))
+        tag = str(header[probe]["dtype"]).upper()
+    # No checkpoint or an unreadable file (`OSError`); a corrupt index or shard
+    # header (`ValueError`); an index or header without the expected entries.
+    except (OSError, ValueError, KeyError, TypeError):
         return None
-    if dt in ("I8", "U8", "UINT8", "INT8"):
-        return "fp4"  # FP4 e2m1 packed two values per byte
-    if dt in ("F8_E4M3", "F8_E4M3FN", "F8_E4M3FNUZ"):
+    if tag in _FP4_PACKED_TAGS:
+        return "fp4"
+    if tag in _FP8_E4M3_TAGS:
         return "fp8"
     return None
 
 
-def maybe_set_v4_expert_dtype(atom_config, vllm_config) -> None:
+def pin_v4_expert_dtype(hf_config, model_path) -> None:
     """Pin DeepSeek-V4 ``hf_config.expert_dtype`` from the on-disk routed-expert
     dtype so ``make_v4_quant_config`` selects the correct (FP4 vs FP8) spec.
 
@@ -64,12 +74,11 @@ def maybe_set_v4_expert_dtype(atom_config, vllm_config) -> None:
     scheme. The model's parser-based auto-detection therefore mis-classifies the
     routed experts as FP8-block and dequantizes the FP4 expert weights wrongly,
     producing garbage output. ``expert_dtype`` is the model's documented
-    override hook; we set it from the real on-disk dtype.
+    override hook; we set it from the real on-disk dtype. An ``expert_dtype``
+    already set (explicit config or a prior pin) wins.
     """
-    hf_config = getattr(atom_config, "hf_config", None)
     if hf_config is None or getattr(hf_config, "expert_dtype", None):
-        return  # explicit config / prior setting wins
-    model_path = getattr(getattr(vllm_config, "model_config", None), "model", None)
+        return
     dtype = probe_v4_routed_expert_dtype(model_path)
     if dtype:
         hf_config.expert_dtype = dtype

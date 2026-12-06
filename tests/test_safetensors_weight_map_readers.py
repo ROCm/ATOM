@@ -115,7 +115,7 @@ def test_the_index_is_read_when_there_is_one(tmp_path):
 )
 def test_v4_routed_expert_dtype(checkpoint, dtype, expected):
     from atom.models.deepseek_v4_expert_dtype import (
-        maybe_set_v4_expert_dtype,
+        pin_v4_expert_dtype,
         probe_v4_routed_expert_dtype,
     )
 
@@ -128,11 +128,11 @@ def test_v4_routed_expert_dtype(checkpoint, dtype, expected):
     assert probe_v4_routed_expert_dtype(model) == expected
 
     hf_config = SimpleNamespace(expert_dtype=None)
-    maybe_set_v4_expert_dtype(
-        SimpleNamespace(hf_config=hf_config),
-        SimpleNamespace(model_config=SimpleNamespace(model=model)),
-    )
+    pin_v4_expert_dtype(hf_config, model)
     assert hf_config.expert_dtype == expected
+    pinned = SimpleNamespace(expert_dtype="explicit")
+    pin_v4_expert_dtype(pinned, model)
+    assert pinned.expert_dtype == "explicit"
 
 
 def test_v4_routed_expert_dtype_unknown_without_a_checkpoint(hub):

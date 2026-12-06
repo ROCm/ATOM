@@ -31,9 +31,7 @@ from vllm.sequence import IntermediateTensors
 
 import atom  # noqa: F401
 from atom.model_ops.embed_head import empty_token_ids
-from atom.models.deepseek_v4_expert_dtype import (
-    maybe_set_v4_expert_dtype as _maybe_set_v4_expert_dtype,
-)
+from atom.models.deepseek_v4_expert_dtype import pin_v4_expert_dtype
 from atom.plugin.config import (
     _generate_atom_config_from_vllm_config,
     generate_atom_config_for_plugin_mode,
@@ -98,6 +96,13 @@ _DEEPSEEK_V4_MTP_ARCHES: set[str] = _DEEPSEEK_V4_ARCHES - {_DEEPSEEK_V4_ARCH}
 # method is refused by `_refuse_unsupported_v41_speculation`.
 _DEEPSEEK_V41_ARCH = "DeepseekV41ForCausalLM"
 _DEEPSEEK_V41_ARCHES: set[str] = {_DEEPSEEK_V41_ARCH}
+
+
+def _maybe_set_v4_expert_dtype(atom_config, vllm_config) -> None:
+    """Pin DeepSeek-V4 ``hf_config.expert_dtype`` from the routed-expert dtype
+    on disk of the checkpoint vLLM was given (`pin_v4_expert_dtype`)."""
+    model_path = getattr(getattr(vllm_config, "model_config", None), "model", None)
+    pin_v4_expert_dtype(getattr(atom_config, "hf_config", None), model_path)
 
 
 _ATOM_MODEL_CLASSES: dict[str, str] = {
