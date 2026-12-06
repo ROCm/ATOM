@@ -226,7 +226,7 @@ docker pull "$NEW_IMAGE"
 
 - 结果是 FAIL 也照常测，但要把两台的驱动模式和电压 offset 写进 Findings。两场之间电压或驱动模式变了，性能就不能直接比。
 - 如果是开机或驱动加载时间相差太远（FAIL 的前两项），先告诉 user，再测 Kimi-K3。K3 recipe（`455-k3-recipe.md` 的 Host preparation）记录过：开机批次不同的 tray，遇到跨 tray 流量时会一起宕机。
-- 阈值现在是占位值：开机相差 30 min、加载相差 5 min，可以用 `BOOT_SPREAD_S`、`LOAD_SPREAD_S` 改。
+- 阈值：开机相差 30 min（还是占位值），驱动加载相差 60 min（12-02 e15-06+07 相差 31 min 跑得正常，12-04 e15-07+09 相差 1,011 min 两台都挂了），可以用 `BOOT_SPREAD_S`、`LOAD_SPREAD_S` 改。电压不一致只提示（NOTE），不判 FAIL；perf setup 报告写 SKIPPED 或者没有报告，都算原生电压。
 
 ### 2.6 调优表检查
 
