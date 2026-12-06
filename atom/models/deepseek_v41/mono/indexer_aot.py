@@ -11,12 +11,12 @@ holds only after that trace: minutes of the server's start.
 So the kernels go through aiter's FlyDSL AOT cache (``FlyDSLAotCache``): an
 entry is built once (trace, compile, ``export_to_c``) and a process loads its
 object without tracing. A rank's ``Preloader`` starts when the model is
-installed, before the warmup and the graph capture: a child process builds
+installed, before the warmup and the graph capture: child processes build
 the entries (``COMPILE_ONLY``, CPU placeholders: no GPU, and no GIL shared
-with the warmup) and holds each to the build gate, its verdict kept next to
-the entry; the rank's thread then loads the objects. Every rank's child walks
-the keys from its own offset, so the ranks build disjoint shares first (an
-entry under construction is waited for on its file lock). No collective:
+with the warmup) and hold each to the build gate, its verdict kept next to
+the entry; the rank's thread then loads the objects. Every child walks the
+keys from its own offset, so the node's builders take disjoint shares first
+(an entry under construction is waited for on its file lock). No collective:
 under DP attention the ranks reach the indexer's creation at different steps.
 
 A key the preloader does not hold (another plan, a failed build, no verdict)
@@ -283,6 +283,13 @@ def _build_main(path: str) -> int:
     return 1 if failed else 0
 
 
+def _builders() -> int:
+    """The build processes a rank starts: the host's CPUs shared over its
+    GPUs' ranks (a trace holds a CPU), at most 4."""
+    per_rank = (os.cpu_count() or 1) // (8 * max(torch.cuda.device_count(), 1))
+    return max(1, min(4, per_rank))
+
+
 def _load(handle, args) -> bool:
     """``handle``'s entry loaded into this process without a launch; False
     where there is none to load (the key is left to ``StepKernels``)."""
@@ -315,24 +322,34 @@ class Preloader:
         dist = torch.distributed
         on = dist.is_available() and dist.is_initialized()
         rank, ranks = (dist.get_rank(), dist.get_world_size()) if on else (0, 1)
-        # each rank from its own offset: the ranks build disjoint shares first
-        shift = rank * len(self.keys) // ranks
-        order = self.keys[shift:] + self.keys[:shift]
+        # every build process from its own offset: the node's builders take
+        # disjoint shares first, then find (or wait on) the others' entries
+        n = _builders()
+        total = ranks * n
+        orders = []
+        for b in range(rank * n, (rank + 1) * n):
+            shift = b * len(self.keys) // total
+            orders.append(self.keys[shift:] + self.keys[:shift])
         self._started = time.monotonic()
         threading.Thread(
-            target=self._work, args=(order,), name="v41-indexer-aot", daemon=True
+            target=self._work, args=(orders,), name="v41-indexer-aot", daemon=True
         ).start()
         return self
 
-    def _work(self, order) -> None:
+    def _work(self, orders) -> None:
+        order = orders[0]
         try:
             torch.cuda.set_device(self.device)
-            try:
-                code = _spawn_build(order, self.device).wait()
+            children = []
+            for keys in orders:
+                try:
+                    children.append(_spawn_build(keys, self.device))
+                except Exception:
+                    logger.exception("%s: no AOT build process", self.what)
+            for child in children:
+                code = child.wait()
                 if code:
                     logger.warning("%s: AOT build process exited %d", self.what, code)
-            except Exception:
-                logger.exception("%s: no AOT build process", self.what)
             args = (*build.ABI.zeros(), torch.cuda.current_stream(self.device))
             for key in order:
                 try:
