@@ -1021,9 +1021,9 @@ class ModelRunner:
         self.model = get_model(config, self.device, self._build_and_load_model)
         # After weight processing, before warmup and capture. Here rather than in
         # the loader so a runner that builds its model differently still sets it.
-        from atom.model_ops.fused_moe.sp_mega_moe import initialize_sp_mega_moe
+        from atom.model_engine.runner_hooks import RunnerHooks
 
-        self.sp_mega_moe = initialize_sp_mega_moe(self.model, config)
+        self.runner_hooks = RunnerHooks(self.model, config)
 
         # Optional debug instrumentation; no-op when env vars unset.
         # See atom/utils/debug_helper/.
@@ -1353,12 +1353,13 @@ class ModelRunner:
             if end is not None:
                 end.close()
         # MegaMoE's arenas live on the EP all2all manager's cco communicator,
-        # and SP MegaMoE's runtime on the SP group; destroy_dist_env() destroys
-        # both. A close error propagates once the rest of the teardown has run.
+        # and a backend's runtime (`runner_hooks`) on a process group;
+        # destroy_dist_env() destroys both. A close error propagates once the
+        # rest of the teardown has run.
         try:
-            sp_mega_moe = getattr(self, "sp_mega_moe", None)
-            if sp_mega_moe is not None:
-                sp_mega_moe.close()
+            runner_hooks = getattr(self, "runner_hooks", None)
+            if runner_hooks is not None:
+                runner_hooks.close()
             if envs.ATOM_MORI_V2:
                 from atom.model_ops.fused_moe.mori_v2_prepare_finalize import (
                     close_mega_transports,
@@ -1607,10 +1608,10 @@ class ModelRunner:
             is_dummy_run=True,
         )
         self.forward(dummy_batch)
-        sp_mega_moe = getattr(self, "sp_mega_moe", None)
-        if sp_mega_moe is not None:
+        runner_hooks = getattr(self, "runner_hooks", None)
+        if runner_hooks is not None:
             # Collective: agree on and reset a timeout of this first forward.
-            sp_mega_moe.after_warmup()
+            runner_hooks.after_warmup()
         self.tokenID_processor.clean()
         if dp_size > 1:
             # A DP-unified decode can use a different LM-head collective from
@@ -3592,8 +3593,7 @@ class ModelRunner:
                 input_ids, positions, _pcp_bal_groups, _pcp_size, forward_context
             )
 
-        if self.sp_mega_moe is not None:
-            self.sp_mega_moe.before_step(sp_local_len(forward_mode.running_tokens))
+        self.runner_hooks.before_step(forward_mode.running_tokens)
 
         if not forward_mode.use_cudagraph:
             # prefill, or a decode no request graph serves (enforce_eager / DP
@@ -4840,11 +4840,11 @@ class ModelRunner:
 
         full_q_len = self.drafter.mtp_k + 1 if hasattr(self, "drafter") else 1
         warmup_exchange(self.device, self.config.max_num_seqs * full_q_len)
-        sp_mega_moe = getattr(self, "sp_mega_moe", None)
-        if sp_mega_moe is not None:
-            # SP-prefill warmups below run before_step; their timeouts wait
-            # for the agreement at the end instead of raising mid-capture.
-            sp_mega_moe.begin_warmup()
+        runner_hooks = getattr(self, "runner_hooks", None)
+        if runner_hooks is not None:
+            # Warmups below run before_step; their timeouts wait for the
+            # agreement at the end instead of raising mid-capture.
+            runner_hooks.begin_warmup()
 
         tr_hybrid = self._tr_hybrid_active()
         if tr_hybrid:
@@ -5177,10 +5177,10 @@ class ModelRunner:
                 _alloc_bytes / (1 << 30),
             )
 
-        sp_mega_moe = getattr(self, "sp_mega_moe", None)
-        if sp_mega_moe is not None:
+        runner_hooks = getattr(self, "runner_hooks", None)
+        if runner_hooks is not None:
             # Collective, as after warmup_model: capture runs skip before_step.
-            sp_mega_moe.after_warmup("CUDA-graph capture warmups")
+            runner_hooks.after_warmup("CUDA-graph capture warmups")
 
         # Post-init memory validation
         free_after, total_after = torch.cuda.mem_get_info()

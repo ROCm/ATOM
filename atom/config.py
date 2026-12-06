@@ -2847,58 +2847,10 @@ class Config:
                 "moe_backend must be one of {'standard', 'mega'}, "
                 f"got {self.moe_backend!r}"
             )
-        # Under Ulysses SP, `mega` selects SP MegaMoE (sp_mega_moe.py) instead.
-        if self.moe_backend != "mega" or self.sequence_parallel_size > 1:
-            return
-        if not self.enable_expert_parallel:
-            # Pure TP runs the same kernel in its TP mode.
-            if (
-                self.tensor_parallel_size < 2
-                or self.pipeline_parallel_size > 1
-                or self.parallel_config.data_parallel_size > 1
-                # DP attention turns TP into DP later (layout_engines).
-                or self.enable_dp_attention
-                or self.prefill_context_parallel_size > 1
-            ):
-                raise ValueError(
-                    "moe_backend='mega' without expert parallelism or "
-                    "--sequence-parallel-size needs TP >= 2 without PP, DP, "
-                    "DP attention or PCP"
-                )
-            # Prefill TBO launches run exclusive (`tbo_exclusive`); decode
-            # TBO's graph replays cannot.
-            if self.enable_tbo_decode:
-                raise ValueError(
-                    "moe_backend='mega' on pure TP does not support decode TBO "
-                    "(--enable-tbo all)"
-                )
-            # The shuffled shared-expert copies are derived once, at load.
-            if self.weight_sync_runner:
-                raise ValueError(
-                    "moe_backend='mega' on pure TP does not support a runner "
-                    "that sleeps or syncs weights (AsyncLLMEngine)"
-                )
-            # RapidServe's decode runner imports its weights over IPC after the
-            # MegaMoE setup, which needs them processed.
-            if self.enable_rapidserve:
-                raise ValueError(
-                    "moe_backend='mega' on pure TP does not support "
-                    "--enable-rapidserve"
-                )
-            return
-        if self.moe_all2all_backend == "rccl":
-            raise ValueError(
-                "moe_backend='mega' owns its MoRI transport and cannot use the "
-                "experimental RCCL prepare/finalize backend"
-            )
-        # MegaMoE returns each rank the full routed sum of its own rows. Under TP
-        # attention every rank holds the same rows, and the MoE's TP all-reduce
-        # would add that sum once per rank.
-        if self.tensor_parallel_size > 1 and not self.enable_dp_attention:
-            raise ValueError(
-                "moe_backend='mega' needs distinct rows on each expert-parallel "
-                "rank; pass --enable-dp-attention with -tp > 1"
-            )
+        # The backend's own refusals of settings it cannot serve.
+        from atom.model_engine.runner_hooks import validate_config
+
+        validate_config(self)
 
     def _resolve_dcp_comm_backend(self) -> None:
         """``dcp.comm_backend="auto"``: the mailbox combine where it has been

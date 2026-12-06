@@ -719,3 +719,90 @@ def initialize_sp_mega_moe(model, config):
         runtime.max_local_tokens,
     )
     return backend
+
+
+def validate_config(config) -> None:
+    """``--moe-backend mega``: refuse the settings neither MegaMoE mode serves
+    (`runner_hooks.validate_config`, while the config is built)."""
+    # Under Ulysses SP, `mega` selects SP MegaMoE (this module) instead.
+    if config.sequence_parallel_size > 1:
+        return
+    if not config.enable_expert_parallel:
+        # Pure TP runs the same kernel in its TP mode.
+        if (
+            config.tensor_parallel_size < 2
+            or config.pipeline_parallel_size > 1
+            or config.parallel_config.data_parallel_size > 1
+            # DP attention turns TP into DP later (layout_engines).
+            or config.enable_dp_attention
+            or config.prefill_context_parallel_size > 1
+        ):
+            raise ValueError(
+                "moe_backend='mega' without expert parallelism or "
+                "--sequence-parallel-size needs TP >= 2 without PP, DP, "
+                "DP attention or PCP"
+            )
+        # Prefill TBO launches run exclusive (`tbo_exclusive`); decode
+        # TBO's graph replays cannot.
+        if config.enable_tbo_decode:
+            raise ValueError(
+                "moe_backend='mega' on pure TP does not support decode TBO "
+                "(--enable-tbo all)"
+            )
+        # The shuffled shared-expert copies are derived once, at load.
+        if config.weight_sync_runner:
+            raise ValueError(
+                "moe_backend='mega' on pure TP does not support a runner "
+                "that sleeps or syncs weights (AsyncLLMEngine)"
+            )
+        # RapidServe's decode runner imports its weights over IPC after the
+        # MegaMoE setup, which needs them processed.
+        if config.enable_rapidserve:
+            raise ValueError(
+                "moe_backend='mega' on pure TP does not support " "--enable-rapidserve"
+            )
+        return
+    if config.moe_all2all_backend == "rccl":
+        raise ValueError(
+            "moe_backend='mega' owns its MoRI transport and cannot use the "
+            "experimental RCCL prepare/finalize backend"
+        )
+    # MegaMoE returns each rank the full routed sum of its own rows. Under TP
+    # attention every rank holds the same rows, and the MoE's TP all-reduce
+    # would add that sum once per rank.
+    if config.tensor_parallel_size > 1 and not config.enable_dp_attention:
+        raise ValueError(
+            "moe_backend='mega' needs distinct rows on each expert-parallel "
+            "rank; pass --enable-dp-attention with -tp > 1"
+        )
+
+
+class _RunnerHook:
+    """`runner_hooks.RunnerHooks`' view of the shared backend."""
+
+    def __init__(self, backend):
+        self.backend = backend
+
+    def before_step(self, running_tokens):
+        from atom.distributed.ulysses_sp import sp_local_len
+
+        self.backend.before_step(sp_local_len(running_tokens))
+
+    def begin_warmup(self):
+        self.backend.begin_warmup()
+
+    def after_warmup(self, stage=None):
+        if stage is None:
+            self.backend.after_warmup()
+        else:
+            self.backend.after_warmup(stage)
+
+    def close(self):
+        self.backend.close()
+
+
+def runner_hook(model, config):
+    """`runner_hooks.RunnerHooks`: the shared backend of a loaded model
+    (`initialize_sp_mega_moe`), or None."""
+    backend = initialize_sp_mega_moe(model, config)
+    return None if backend is None else _RunnerHook(backend)
