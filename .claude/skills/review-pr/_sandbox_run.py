@@ -37,9 +37,12 @@ stderr. It runs under the runner's `python3` (RUNNER-SETUP.md 'Agent sandbox').
 """
 
 import ctypes
+import fcntl
 import os
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 
@@ -60,6 +63,13 @@ USAGE = (
 )
 # Where in the agent's filesystem the model relay lives: the socket, the bridge, hosts.
 NET, SOCKET, BRIDGE, HOSTS = "net", "model.sock", "bridge.py", "hosts"
+# unshare(2), netdevice(7): a new network namespace; an interface's flags, as struct
+# ifreq holds them (its name, then the flags in its union); the up flag.
+CLONE_NEWNET = 0x40000000
+SIOCGIFFLAGS, SIOCSIFFLAGS, IFF_UP = 0x8913, 0x8914, 0x1
+IFREQ = "16sH22s"
+# Below this port a bind needs a capability; per network namespace (ip-sysctl).
+UNPRIVILEGED_PORTS = "/proc/sys/net/ipv4/ip_unprivileged_port_start"
 # Its cgroup's own files that bound it, swap included (systemd-run -p MemorySwapMax=0).
 LIMITS = ("memory.max", "memory.swap.max", "pids.max")
 # 1 when an OOM kill in the cgroup kills all of it (systemd-run -p OOMPolicy=kill): the
@@ -172,6 +182,24 @@ def model_net(fs, host, port):
     return _sandbox_net.forward(net, SOCKET, host, port)
 
 
+def own_network():
+    """Step 5's namespace: a network namespace of this thread's own, which bwrap, and
+    so the sandbox, shares (--share-net). A namespace is a thread's: the relay's thread,
+    started before, stays on the host's network and is the one way out. Its loopback is
+    brought up, and its every port opened to bind (ip_unprivileged_port_start 0, a
+    setting of this namespace alone), so the bridge listens on the endpoint's own port,
+    443 included, with no capability: bwrap keeps none in the sandbox."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.unshare(CLONE_NEWNET) != 0:
+        raise SandboxError(f"unshare(CLONE_NEWNET): {os.strerror(ctypes.get_errno())}")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        got = fcntl.ioctl(sock, SIOCGIFFLAGS, struct.pack(IFREQ, b"lo", 0, b""))
+        flags = struct.unpack(IFREQ, got)[1]
+        fcntl.ioctl(sock, SIOCSIFFLAGS, struct.pack(IFREQ, b"lo", flags | IFF_UP, b""))
+    with open(UNPRIVILEGED_PORTS, "w", encoding="utf-8") as fh:
+        fh.write("0")
+
+
 def copy_back(fs, own):
     """What the agent left in its directory, into the host's, once bwrap has exited."""
     run("umount", own)
@@ -222,6 +250,7 @@ def main(argv):
         fs = mount_fs(own, size)
         if host != "-":
             relay = model_net(fs, host, count(port, "the model endpoint's port"))
+            own_network()
     except SETUP_ERRORS as exc:
         # What fails before bwrap runs is the sandbox's own setup, the runner's: 125,
         # never a code the run reads as the agent's or the backend's.
