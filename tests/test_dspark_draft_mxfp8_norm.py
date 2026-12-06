@@ -32,6 +32,7 @@ def m():
             linear=load("atom.model_ops.linear"),
             blockscale=load("atom.model_ops.blockscale"),
             m3_mlp=load("atom.models.minimax_m3.model"),
+            swiglu=load("atom.model_ops.swiglu_oai"),
             m3=load("atom.models.minimax_m3.dspark"),
         )
 
@@ -179,7 +180,7 @@ def _m3_layer(m, monkeypatch, native_mxfp8, tp=1, first=True):
     size and the rope (which build no linear or norm) are stood in."""
     group = SimpleNamespace(world_size=tp, rank_in_group=0)
     monkeypatch.setattr(m.linear, "get_tp_group", lambda: group)
-    for mod in (m.m3, m.m3_mlp, m.layernorm):
+    for mod in (m.m3, m.m3_mlp, m.layernorm, m.swiglu):
         monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: tp)
     monkeypatch.setattr(m.m3, "get_rope", lambda *a, **k: torch.nn.Identity())
     qc = None
