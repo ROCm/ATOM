@@ -820,11 +820,28 @@ def test_a_bug_in_the_deriver_fails_the_run(tmp_path, monkeypatch, bug):
         triage.main(["rules", "t", str(work / "x.json"), str(work / "scope.json")])
 
 
-def test_a_file_nested_deeper_than_the_parser_is_deep_and_not_checked(tmp_path):
-    """hostile20 N1: a head blob ast.parse cannot nest (RecursionError) did not parse:
-    the PR is Deep for it, and its imports are not checked, never a crash."""
-    deep = "import atom.x\nx = " + "1+" * 10000 + "1\n"
-    work = scoped_pr.scoped(tmp_path / "pr", {"atom/model_ops/deep_gen.py": deep})
+@pytest.mark.parametrize("limit", [RecursionError, MemoryError])
+def test_a_blob_past_the_parsers_limits_did_not_parse(monkeypatch, limit):
+    """hostile20 N1, hostile25 I1: ast.parse giving up on a blob (RecursionError,
+    MemoryError: how deep a CPython nests is its own, 3.14 parses what 3.11 refuses) is
+    a blob that did not parse: _parsed is None, and content_facts None for it."""
+
+    def gives_up(*_args, **_kwargs):
+        raise limit("too deep")
+
+    monkeypatch.setattr(triage.ast, "parse", gives_up)
+    assert triage._parsed(b"x = 1\n") is None
+    facts = triage.content_facts(
+        {"atom/model_ops/deep_gen.py": GOOD_CHANGE}, lambda _path: b"x = 1\n"
+    )
+    assert facts == {"atom/model_ops/deep_gen.py": None}
+
+
+def test_a_file_that_does_not_parse_is_deep_and_not_checked(tmp_path):
+    """hostile20 N1: a head blob that does not parse, on every Python: the PR is Deep
+    for it, and its imports are not checked, never a crash."""
+    broken = "import atom.x\ndef (:\n"
+    work = scoped_pr.scoped(tmp_path / "pr", {"atom/model_ops/deep_gen.py": broken})
     facts = json.loads((work / "rules.json").read_text(encoding="utf-8"))
     assert facts["depth"] == "Deep"
     assert "atom/model_ops/deep_gen.py" in facts["depth_why"]

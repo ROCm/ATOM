@@ -12,7 +12,12 @@ import pathlib
 import subprocess
 import sys
 
+import pytest
+
 HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import scan_index_width
+
 ENV = dict(
     os.environ,
     GIT_AUTHOR_NAME="t",
@@ -202,8 +207,6 @@ def test_a_deleted_file_and_a_file_that_is_no_python_are_not_scanned(tmp_path):
 
 def test_a_file_that_does_not_parse_is_not_scanned_and_the_scan_goes_on(tmp_path):
     head = {
-        # deeper than the parser nests: RecursionError
-        b"deep.py": b"x = " + b"1+" * 10000 + b"1\n",
         # no UTF-8 and no coding line: SyntaxError
         b"bytes.py": b"a = 2\ns = '\xff'\n",
         # a NUL in git's first 8000 bytes: git reads it as binary
@@ -217,15 +220,46 @@ def test_a_file_that_does_not_parse_is_not_scanned_and_the_scan_goes_on(tmp_path
     files = json.loads(scope_json.read_text(encoding="ascii"))["files"]
     assert files["binary.py"]["binary"] and not files["late_nul.py"]["binary"]
     reasons = unscanned(payload)
-    assert sorted(reasons) == ["binary.py", "bytes.py", "deep.py", "late_nul.py"]
-    assert "does not parse: RecursionError" in reasons["deep.py"]
+    assert sorted(reasons) == ["binary.py", "bytes.py", "late_nul.py"]
     assert "does not parse: SyntaxError" in reasons["bytes.py"]
     for name in ("binary.py", "late_nul.py"):
         assert "does not parse" in reasons[name]
     assert found(payload) == [("plain.py", KERNEL_LINE)]
     text = scan(scope_json)
     assert text.returncode == 0, text.stderr
-    assert b"NOT SCANNED -- these files were not checked: 4 ==" in text.stdout
+    assert b"NOT SCANNED -- these files were not checked: 3 ==" in text.stdout
+
+
+@pytest.mark.parametrize("limit", [RecursionError, MemoryError])
+def test_a_file_past_the_parsers_limits_does_not_parse(monkeypatch, limit):
+    """hostile25 I1: ast.parse giving up on a file (how deep a CPython nests is its
+    own) is a file that does not parse, by the exception's name."""
+
+    def gives_up(*_args, **_kwargs):
+        raise limit("too deep")
+
+    monkeypatch.setattr(scan_index_width.ast, "parse", gives_up)
+    hits, params, why = scan_index_width.scan_file("k.py", KERNEL, set())
+    assert (hits, params) == (None, None)
+    assert why == f"k.py does not parse: {limit.__name__}: too deep"
+
+
+@pytest.mark.parametrize("limit", [RecursionError, MemoryError])
+def test_a_tree_the_scan_cannot_walk_is_not_scanned_and_says_so(monkeypatch, limit):
+    """hostile25 I1: a file that parses but whose tree the scan's recursive visitor
+    cannot walk is not scanned, said as the scan's limit -- never as a file that does
+    not parse."""
+
+    def gives_up(*_args, **_kwargs):
+        raise limit("too deep")
+
+    monkeypatch.setattr(scan_index_width.KernelScopeScanner, "visit", gives_up)
+    hits, params, why = scan_index_width.scan_file("k.py", KERNEL, set())
+    assert (hits, params) == (None, None)
+    assert (
+        why
+        == f"k.py parses, but the scan could not walk it: {limit.__name__}: too deep"
+    )
 
 
 def test_a_symbolic_link_at_the_head_is_not_scanned(tmp_path):

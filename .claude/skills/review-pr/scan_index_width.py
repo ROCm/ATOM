@@ -401,15 +401,20 @@ class KernelScopeScanner(ast.NodeVisitor):
 
 def scan_file(path, data, added_lines):
     """(hits, untyped parameters, None), or (None, None, why not scanned) for a post
-    image (`data`, bytes) that does not parse: no Python, bytes its encoding (PEP 263,
+    image (`data`, bytes) that does not parse -- no Python, bytes its encoding (PEP 263,
     ast.parse's own detection) does not decode, a null byte, or a nesting deeper than
-    the parser or the scan reaches (RecursionError, MemoryError)."""
+    this Python's parser reaches (RecursionError, MemoryError) -- or whose tree the
+    scan's recursive visitor cannot walk (RecursionError, MemoryError)."""
     try:
         tree = ast.parse(data)
-        scanner = KernelScopeScanner(path, added_lines)
-        scanner.visit(tree)
     except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
         return None, None, f"{path} does not parse: {type(exc).__name__}: {exc}"
+    scanner = KernelScopeScanner(path, added_lines)
+    try:
+        scanner.visit(tree)
+    except (RecursionError, MemoryError) as exc:
+        why = f"{path} parses, but the scan could not walk it: {type(exc).__name__}"
+        return None, None, f"{why}: {exc}"
     return scanner.hits, scanner.untyped_params, None
 
 
