@@ -47,6 +47,8 @@ logger = logging.getLogger("atom")
 # the kernel kinds a width needs: the producer and selecting build, the local
 # REINDEX build, the FULL build (the last two where the workspace holds them)
 KINDS = ("indexer", "reindex", "full")
+# the kinds slowest to build first (TP8: ~45 s, ~16 s, ~11 s a kernel)
+BUILD_ORDER = ("indexer", "full", "reindex")
 # how long a child waits for another's gate verdict of an entry it found
 _VERDICT_WAIT_S = 120.0
 
@@ -239,9 +241,12 @@ def _write_verdict(path: Path, verdict) -> None:
 
 def _build_one(key, device, args) -> None:
     """``key``'s entry built (or found) and its verdict kept: by the child
-    that built the entry, else waited for, else read here."""
+    that compiled the entry, else waited for, else read here."""
     from atom.mono.dsa_indexer.paged import kernel
 
+    path = _verdict_path(key)
+    if path.exists():  # another builder's, entry and verdict
+        return
     made = []
 
     def make():
@@ -249,15 +254,16 @@ def _build_one(key, device, args) -> None:
         return made[-1]
 
     _cache().launch((dataclasses.astuple(key), device), make, *args)
-    path = _verdict_path(key)
-    if not made:
-        deadline = time.monotonic() + _VERDICT_WAIT_S
-        while not path.exists() and time.monotonic() < deadline:
-            time.sleep(0.5)
-        if path.exists():
-            return
-        made.append(kernel.build_indexer(key))
-    _write_verdict(path, _gate(made[-1]))
+    # compiled here: the gate reads this compile's code objects; else the
+    # entry was another builder's, whose verdict follows it
+    if made and getattr(made[-1], "_last_compiled", None) is not None:
+        _write_verdict(path, _gate(made[-1]))
+        return
+    deadline = time.monotonic() + _VERDICT_WAIT_S
+    while not path.exists() and time.monotonic() < deadline:
+        time.sleep(0.5)
+    if not path.exists():
+        _write_verdict(path, _gate(made[-1] if made else kernel.build_indexer(key)))
 
 
 def _build_main(path: str) -> int:
@@ -307,7 +313,10 @@ class Preloader:
         self.widths = sorted(
             {plan.width(w) for w in widths if 0 < w <= build.MAX_ROWS}, reverse=True
         )
-        self.keys = [plan.kind_key(k, w) for w in self.widths for k in plan.kinds()]
+        # the slowest builds first (the producer and selecting one ~3x the
+        # others): the builders' first keys are the ones the wait is on
+        kinds = sorted(plan.kinds(), key=BUILD_ORDER.index)
+        self.keys = [plan.kind_key(k, w) for k in kinds for w in self.widths]
         self.device = torch.cuda.current_device()
         self.handles = {key: launcher_for(key, self.device) for key in self.keys}
         # key -> (gate refusal or None, kernel names), loaded keys only
