@@ -1,4 +1,4 @@
-# DeepSeek-V4.1-Flash P/D on MI355X (ATOM): smaller-P ladder for InferenceX (SA) deployment
+﻿# DeepSeek-V4.1-Flash P/D on MI355X (ATOM): smaller-P ladder for InferenceX (SA) deployment
 
 Status as of 2026-12-05 (Beijing). Every number is a 3600 s point
 measured on MI355X between 2026-12-03 and 2026-12-05 (AgentX trace,
@@ -1324,19 +1324,27 @@ put the Store master and all owners on the P node (`STORE_MASTER_IP=$P_HOST`
 in both nodes' shells; `store_gate` unchanged); c256 has no D-side EPLB (`start_d 1 0`,
 D must show `stopped=0` and no `EPLB runtime initialized`).
 
-### 5.10 When #4253 / #4254 land
+### 5.10 With #4253 / #4254 (nightly from main `2823a5a` or later)
 
-Two switches to add once a nightly carries both PRs. **Neither has been run
-on the P/D layouts of this recipe** [not measured on P/D]; the commands of
-§5.1-5.9 do not use them.
+Both PRs are merged (12-06). Two switches turn them on. **Neither has been
+run on the P/D layouts of this recipe** [not measured on P/D]; the commands
+of §5.1-5.9 do not use them.
 
-| PR | State (12-06) | Switch | Where |
+| PR | State | Switch | Where |
 |---|---|---|---|
-| ATOM [#4253](https://github.com/ROCm/ATOM/pull/4253): atomesh reaches ATOM over the gRPC Session (one stream per instance, one message per engine step) | open | `--atom-grpc-session` | atomesh |
-| ATOM [#4254](https://github.com/ROCm/ATOM/pull/4254): a P's Store loads start while a forward runs | merged 12-06; not in `nightly_202612050750` | `ATOM_OFFLOAD_MIDFORWARD_LOAD=1` | P only |
+| ATOM [#4253](https://github.com/ROCm/ATOM/pull/4253): atomesh reaches ATOM over the gRPC Session (one stream per instance, one message per engine step) | merged 12-06 (`2823a5a`) | `--atom-grpc-session` | atomesh |
+| ATOM [#4254](https://github.com/ROCm/ATOM/pull/4254): a P's Store loads start while a forward runs | merged 12-06 (`752fc23`) | `ATOM_OFFLOAD_MIDFORWARD_LOAD=1` | P only |
 
-1. Set `IMAGE` and `ROUTER_IMAGE` to the first nightly that contains both
-   (`STORE_IMAGE` follows `$IMAGE`), with a fresh `CACHE`.
+The first nightly with both is being built from main `2823a5a` by
+[Nightly Docker Release run 47656357975](https://github.com/ROCm/ATOM/actions/runs/47656357975)
+(the scheduled run of the same day builds the same commit). Its tag
+`rocm/atom-dev:nightly_<YYYYMMDDHHMM>` is printed by the run's
+"Push Docker image" step (rocm7 job) and is listed on Docker Hub
+(`rocm/atom-dev`, newest `nightly_*` pushed after 2026-12-06 13:40 UTC).
+`nightly_202612050750` does not contain either PR.
+
+1. Set `IMAGE` and `ROUTER_IMAGE` to that nightly (or a later one;
+   `STORE_IMAGE` follows `$IMAGE`), with a fresh `CACHE`.
 2. atomesh: add `--atom-grpc-session` to `start_router` (§5.5), e.g. after
    `--backend atom`. Without it atomesh sends one Generate call per request,
    as today.
@@ -1440,3 +1448,4 @@ With every PR merged, `rocm/atom-dev:nightly_202612050750` replaces those
 mounts: SA needs only that image (P, D, atomesh, Store and lm_eval all run
 from it, §5.1; `CLIENT_IMAGE` only to reproduce our measurement) and no
 per-node source copies.
+
