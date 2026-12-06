@@ -272,6 +272,21 @@ pub struct CliArgs {
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     pub dp_aware: bool,
 
+    /// With --dp-aware, the pools whose DP ranks the router addresses (comma-separated:
+    /// regular, prefill, decode, encode; default every pool). An engine of a pool left out
+    /// stays one worker and places requests on its own ranks (its --dp-load-balance):
+    /// with --kv-events, such an engine of several ranks has none of them followed (one worker
+    /// follows one rank; an engine of a single rank still is). idx2idx rank mapping needs
+    /// the prefill and the decode pool. On the vLLM backend, a prefill engine of several
+    /// ranks left out pairs as it does without --dp-aware: decode is given rank 0's engine id
+    #[arg(
+        long,
+        value_delimiter = ',',
+        requires = "dp_aware",
+        help_heading = "Routing Policy"
+    )]
+    pub dp_aware_pools: Vec<String>,
+
     /// Follow the KV cache events each worker reports at /kv_event_sources (ATOM),
     /// replaying missed batches from engines that keep them
     /// (ATOM_KV_EVENTS_REPLAY_ENDPOINT); /kv_events/sources shows every subscription
@@ -751,6 +766,7 @@ impl CliArgs {
             .maybe_reasoning_parser(self.reasoning_parser.as_ref())
             .maybe_tool_call_parser(self.tool_call_parser.as_ref())
             .dp_aware(self.dp_aware)
+            .dp_aware_pools(self.dp_aware_pools.clone())
             .kv_events(self.kv_events)
             .mooncake_admin_port(self.mooncake_admin_port)
             .kv_storage_deadline_ms(self.kv_storage_deadline_ms)
@@ -815,6 +831,49 @@ mod tests {
         for rate in ["-1", "2", "NaN"] {
             assert!(parse(rate).is_err(), "{rate} was accepted");
         }
+    }
+
+    #[test]
+    fn dp_aware_pools_name_pools_and_need_dp_aware() {
+        let parse = |args: &[&str]| {
+            CliArgs::try_parse_from(args).map(|args| args.to_router_config(Vec::new()))
+        };
+        let pools = |args: &[&str]| parse(args).unwrap().unwrap().dp_aware_pools;
+        assert!(parse(&["atomesh", "--dp-aware-pools", "prefill"]).is_err());
+        // An unknown pool name is the validator's to reject (one list of names).
+        assert!(
+            parse(&["atomesh", "--dp-aware", "--dp-aware-pools", "ranks"])
+                .unwrap()
+                .is_err()
+        );
+        assert!(pools(&["atomesh", "--dp-aware"]).is_empty());
+        assert!(CliArgs::default().dp_aware_pools.is_empty());
+        assert_eq!(
+            pools(&[
+                "atomesh",
+                "--dp-aware",
+                "--dp-aware-pools",
+                "prefill,encode"
+            ]),
+            ["prefill", "encode"]
+        );
+        // idx2idx maps a prefill rank to a decode rank: it needs both pools addressed.
+        let idx2idx = |pools: &str| {
+            let args = [
+                "atomesh",
+                "--backend",
+                "atom",
+                "--dp-aware",
+                "--atom-pd-rank-mapping-policy",
+                "idx2idx",
+                "--dp-aware-pools",
+                pools,
+            ];
+            parse(&args).unwrap()
+        };
+        assert!(idx2idx("prefill").is_err());
+        assert!(idx2idx("decode,encode").is_err());
+        assert!(idx2idx("prefill,decode").is_ok());
     }
 
     #[test]
@@ -1098,6 +1157,7 @@ impl Default for CliArgs {
             prefix_hash_load_factor: 1.25,
             agentic_request_token_equivalent: 512,
             dp_aware: false,
+            dp_aware_pools: Vec::new(),
             kv_events: false,
             mooncake_admin_port: 9003,
             kv_storage_deadline_ms: 3,
