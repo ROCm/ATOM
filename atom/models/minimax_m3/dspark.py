@@ -79,7 +79,7 @@ from atom.model_ops.dspark_markov_persistent import MarkovPersistent
 from atom.model_ops.gemma_rmsnorm_mxfp8 import gemma_rmsnorm_mxfp8
 from atom.model_ops.layernorm import (
     GemmaRMSNorm,
-    fused_allreduce_gemma_rms_norm_mxfp8_served,
+    fused_allreduce_gemma_rms_norm_mxfp8_supported,
 )
 from atom.model_ops.linear import QKVParallelLinear, ReplicatedLinear, RowParallelLinear
 from atom.model_ops.minimax_m3.sparse_attn import (
@@ -578,8 +578,8 @@ class M3DSparkDecoderLayer(DSparkGQADecoderLayer):
             and not getattr(atom_config, "enable_tbo", False)
             and attn_in is not None
             and mlp_in is not None
-            and fused_allreduce_gemma_rms_norm_mxfp8_served(self.self_attn.qkv_proj)
-            and fused_allreduce_gemma_rms_norm_mxfp8_served(self.mlp.gate_up_proj)
+            and fused_allreduce_gemma_rms_norm_mxfp8_supported(self.self_attn.qkv_proj)
+            and fused_allreduce_gemma_rms_norm_mxfp8_supported(self.mlp.gate_up_proj)
         )
         if self.fused_ar:
             # From here on `self_attn` and `mlp` return TP-partial sums: only

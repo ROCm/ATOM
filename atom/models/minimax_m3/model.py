@@ -37,7 +37,6 @@ from atom.model_ops.fused_moe.sp_mega_moe import tp_mega_moe_selected
 from atom.model_ops.layernorm import (
     GemmaRMSNorm,
     fused_allreduce_gemma_rms_norm,
-    fused_allreduce_gemma_rms_norm_mxfp8_served,
     fused_allreduce_gemma_rms_norm_mxfp8_supported,
     fused_allreduce_gemma_rms_norm_quant,
 )
@@ -1304,8 +1303,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         if _enable_tbo():
             return False, False
         return (
-            fused_allreduce_gemma_rms_norm_mxfp8_supported(self.self_attn.qkv_proj)
-            or fused_allreduce_gemma_rms_norm_mxfp8_served(self.self_attn.qkv_proj),
+            fused_allreduce_gemma_rms_norm_mxfp8_supported(self.self_attn.qkv_proj),
             not self.is_moe_layer
             and fused_allreduce_gemma_rms_norm_mxfp8_supported(self.mlp.gate_up_proj),
         )

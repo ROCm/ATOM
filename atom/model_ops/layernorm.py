@@ -14,7 +14,6 @@ from aiter import (
     rmsnorm2d_fwd_with_add,
 )
 from aiter.dist.parallel_state import get_tensor_model_parallel_world_size
-from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.fused_qk_rmsnorm_group_quant import (
     fused_qk_rmsnorm_group_quant,
@@ -1235,27 +1234,14 @@ def fused_allreduce_gemma_rms_norm_quant(
 
 
 def fused_allreduce_gemma_rms_norm_mxfp8_supported(linear: nn.Module) -> bool:
-    """Whether aiter's AR + Gemma RMSNorm + MXFP8 op can feed ``linear``: this
-    is the arch it was validated on (its E4M3 / E8M0 bytes
-    equal the separate norm and ``quantize_fp8``), and ``linear`` reads native
-    E4M3FN with row-major group-32 E8M0 scales.
+    """Whether a folded AR + Gemma RMSNorm can write ``linear``'s input as
+    MXFP8: ``linear`` reads native E4M3FN with row-major group-32 E8M0 scales.
+    aiter's fused op picks how (one launch where it has one, else the AR +
+    RMSNorm and then the quant: the same bytes).
 
     Everything read here is fixed when the linear is built: ``LinearBase`` sets
     ``native_a8_group_rows`` only for native ``per_1x32`` E4M3FN and W4A8 FP4
     weights (never FNUZ), and the dtype check leaves out the FP4 ones."""
-    return (
-        get_gfx_runtime() == "gfx1250"
-        and linear.native_a8_group_rows is not None
-        and linear.params_dtype == torch.float8_e4m3fn
-        and not linear.runs_bf16
-    )
-
-
-def fused_allreduce_gemma_rms_norm_mxfp8_served(linear: nn.Module) -> bool:
-    """Whether a folded AR + Gemma RMSNorm can write ``linear``'s input as
-    MXFP8: ``linear`` reads native E4M3FN with row-major group-32 E8M0 scales.
-    aiter's fused op picks how (one launch where it has one, else the AR +
-    RMSNorm and then the quant: the same bytes)."""
     return (
         linear.native_a8_group_rows is not None
         and linear.params_dtype == torch.float8_e4m3fn
