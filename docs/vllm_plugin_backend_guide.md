@@ -339,3 +339,14 @@ vllm serve <model> ... \
 ```
 
 See the [online quantization guide](online_quantization_guide.md#plugin-mode-vllm-serve) for the full schema.
+
+For **unquantized float (BF16/FP16) checkpoints** without an explicit
+`online_quant_config` in `--additional-config`, the plugin also bridges vLLM's
+standard `--quantization fp8`, `--quantization fp8_per_channel`, and
+`--quantization fp8_per_tensor` flags to ATOM's `ptpc_fp8` online quantizer
+(`fp8` and `fp8_per_tensor` map to `ptpc_fp8` because ATOM's online quantizer
+uses per-token activation / per-channel weight scaling rather than per-tensor
+FP8). Pre-quantized checkpoints keep their native quantization config, and an
+explicit `online_quant_config` (or `null`) in `--additional-config` always
+takes precedence. Use `--additional-config` for `per_block_fp8`, `mxfp4`, or
+custom per-layer recipes.
