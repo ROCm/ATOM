@@ -282,22 +282,22 @@ def _walk_plan_one(
         smallest = tl.min(tl.where(need > 0, need, 1 << 30), 0)
         if (smallest >= w) & (widest > w + FLAT_GAIN):
             pfx = tl.cumsum(need, 0) - need
-            lo = task * w
-            hi = tl.minimum(lo + w, total)
-            h1 = (need > 0) & (pfx <= lo) & (pfx + need > lo)
-            h2 = (need > 0) & (pfx > lo) & (pfx < hi)
+            w_lo = task * w
+            w_hi = tl.minimum(w_lo + w, total)
+            h1 = (need > 0) & (pfx <= w_lo) & (pfx + need > w_lo)
+            h2 = (need > 0) & (pfx > w_lo) & (pfx < w_hi)
             p1 = tl.sum(tl.where(h1, pfx, 0), 0)
             n1 = tl.sum(tl.where(h1, need, 0), 0)
             p2 = tl.sum(tl.where(h2, pfx, 0), 0)
-            live1 = (tl.sum(h1.to(tl.int32), 0) > 0) & (lo < total)
+            live1 = (tl.sum(h1.to(tl.int32), 0) > 0) & (w_lo < total)
             e0 = tl.where(live1, tl.sum(tl.where(h1, t, 0), 0), 0)
             e1 = tl.where(live1, tl.sum(tl.where(h1, end - t, 0), 0), 0)
-            e2 = tl.where(live1, lo - p1, 0)
-            e3 = tl.where(live1, tl.minimum(hi, p1 + n1) - p1, 0)
+            e2 = tl.where(live1, w_lo - p1, 0)
+            e3 = tl.where(live1, tl.minimum(w_hi, p1 + n1) - p1, 0)
             live2 = (tl.sum(h2.to(tl.int32), 0) > 0) & live1
             f0 = tl.where(live2, tl.sum(tl.where(h2, t, 0), 0), 0)
             f1 = tl.where(live2, tl.sum(tl.where(h2, end - t, 0), 0), 0)
-            f3 = tl.where(live2, hi - p2, 0)
+            f3 = tl.where(live2, w_hi - p2, 0)
         row1 = plan + (CTAS + task) * 4
         tl.store(row1, e0)
         tl.store(row1 + 1, e1)
