@@ -22,6 +22,7 @@ import time
 from typing import Any
 
 from atom.kv_transfer.disaggregation.types import LoadOperationId, SaveOperationId
+from atom.kv_transfer.offload import save_pin_budget as spb
 from atom.kv_transfer.offload._offload_common import max_pending_saves
 from atom.kv_transfer.offload.chunked_scheduler import ChunkedOffloadSchedulerBase
 from atom.kv_transfer.offload.kv_store.keys import (
@@ -218,7 +219,9 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
             "max_pending_saves" in extra or envs.OFFLOAD_MAX_PENDING_SAVES is not None
         )
         self._max_pending_saves = (
-            max_pending_saves(kvc, envs.OFFLOAD_COPY_WORKERS) if asked else None
+            max_pending_saves(kvc, envs.OFFLOAD_COPY_WORKERS)
+            if asked
+            else spb.MAX_PENDING_SAVES
         )
         logger.info(
             "%s scheduler: namespace=%s world=%d chunk=%d %s "

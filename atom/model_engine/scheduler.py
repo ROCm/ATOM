@@ -39,6 +39,7 @@ from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_pro
 from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
 from atom.metrics.scheduler import SchedulerMetrics
+from atom.model_engine import kv_occupancy_diag as _kv_occ_diag
 from atom.model_engine.block_manager import (
     AdmissionProbe,
     BlockManager,
@@ -1036,6 +1037,10 @@ class Scheduler:
         self.total_generation_tokens = 0
         self.total_finished_requests = 0
         self.total_preemptions = 0
+        # Diagnostics: decode steps that found no page and no preemptable
+        # victim (`blocked_by_pinned_save`), and the reason of the last one.
+        self.decode_blocked_steps = 0
+        self._decode_block_reason = ""
         self.profile_active = False
         # Cache the env flag once (env vars are fixed at process start) so the
         # per-iteration compute_detailed_aggregates never pays an os.getenv.
@@ -2665,6 +2670,12 @@ class Scheduler:
         # blocks reaches the pool's backend once, whichever return was taken.
         self.block_manager.kv.flush()
         self._record_throughput(num_prompt_tokens=_prompt_tokens_of(result))
+        if not getattr(self, "_kv_occ_diag_off", False):
+            try:
+                _kv_occ_diag.on_schedule(self, result)
+            except Exception:  # diagnostics must never break scheduling
+                self._kv_occ_diag_off = True
+                logger.exception("[KV-OCC] diagnostics disabled after an error")
         return result
 
     def _schedule(self) -> tuple[ScheduledBatch, dict[int, Sequence]] | None:
@@ -3513,6 +3524,8 @@ class Scheduler:
                     break
                 self.running.appendleft(seq)
                 blocked_by_pinned_save = True
+                self.decode_blocked_steps += 1
+                self._decode_block_reason = "decode_pages_pinned_by_save"
                 break
             if blocked_by_pinned_save:
                 break
