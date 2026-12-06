@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -14,8 +14,10 @@ use reqwest::Client;
 use crate::{
     config::RouterConfig,
     core::{
-        prepare_pool::PrepareHandle, steps::WorkflowEngines, JobQueue, LoadMonitor, WorkerRegistry,
-        WorkerService,
+        model_rendering::{ModelRendering, ModelRenderings},
+        prepare_pool::PrepareHandle,
+        steps::WorkflowEngines,
+        JobQueue, LoadMonitor, WorkerRegistry, WorkerService,
     },
     kv_events::KvEventMonitor,
     kv_storage::StorageSources,
@@ -25,7 +27,10 @@ use crate::{
     reasoning_parser::ParserFactory as ReasoningParserFactory,
     routers::{
         atom_bridge::AtomBridgeRuntime,
-        prepare::{chat_controls::ChatControls, fast_tokenizer::TokenizeLimits},
+        prepare::{
+            chat_render::ChatControls, fast_tokenizer::TokenizeLimits,
+            thread_tokenizer::release_copies,
+        },
         router_manager::RouterManager,
     },
     tokenizer::registry::TokenizerRegistry,
@@ -52,14 +57,11 @@ pub struct AppContext {
     pub rate_limiter: Option<Arc<TokenBucket>>,
     pub admission: Arc<crate::core::admission::AdmissionController>,
     pub tokenizer_registry: Arc<TokenizerRegistry>,
-    /// Registry ids of the tokenizers whose chats llm-tokenizer renders without
-    /// their Jinja template, found as each registers. HTTP routing does not
-    /// tokenize those chats.
-    pub chats_without_template: Arc<RwLock<HashSet<String>>>,
-    /// The reasoning controls ATOM renders a tokenizer's chats under, by
-    /// registry id, for the checkpoints that have their own; HTTP routing
-    /// takes the effort of those chats as ATOM does.
+    /// The encoder ATOM renders a tokenizer's chats with, by registry id, for
+    /// the checkpoints that have their own (`chat_render`).
     pub(crate) chat_controls: Arc<RwLock<HashMap<String, ChatControls>>>,
+    /// Each model's chat rendering, which registration admits and removal forgets.
+    pub(crate) model_renderings: Arc<ModelRenderings>,
     /// `router_config`'s tokenization byte limits.
     pub(crate) tokenize_limits: TokenizeLimits,
     pub reasoning_parser_factory: Option<ReasoningParserFactory>,
@@ -117,6 +119,43 @@ pub struct AppContextBuilder {
 impl AppContext {
     pub fn builder() -> AppContextBuilder {
         AppContextBuilder::new()
+    }
+
+    /// The encoder controls of the tokenizer registered as `model` (a name or
+    /// an id), if its checkpoint has them.
+    pub(crate) fn chat_controls_of(&self, model: &str) -> Option<ChatControls> {
+        let entry = self
+            .tokenizer_registry
+            .get_by_name(model)
+            .or_else(|| self.tokenizer_registry.get_by_id(model))?;
+        self.chat_controls.read().get(&entry.id).copied()
+    }
+
+    /// The router's own tokenizer, named and loaded as its startup job loads it
+    /// (`server.rs`): its name and source.
+    pub(crate) fn own_tokenizer(&self) -> Option<(&str, &str)> {
+        let config = &self.router_config;
+        let source = config
+            .tokenizer_path
+            .as_deref()
+            .or(config.model_path.as_deref())?;
+        let bridge = self.atom_bridge_runtime.as_ref();
+        let name = bridge.map_or(source, |b| b.served_model_name.as_str());
+        Some((name, source))
+    }
+
+    /// How `model`'s chats render, if its first worker advertised it.
+    pub(crate) fn model_rendering(&self, model: &str) -> Option<Arc<ModelRendering>> {
+        self.model_renderings.get(model)
+    }
+
+    /// Drops the tokenizer registered as `model`, with its thread copies and controls.
+    pub(crate) fn release_tokenizer(&self, model: &str) {
+        if let Some(entry) = self.tokenizer_registry.get_by_name(model) {
+            self.tokenizer_registry.remove_by_id(&entry.id);
+            release_copies(&entry.id);
+            self.chat_controls.write().remove(&entry.id);
+        }
     }
 
     /// Build a context with the caller-owned preparation pool.
@@ -287,25 +326,32 @@ impl AppContextBuilder {
         let policy_registry = self
             .policy_registry
             .ok_or(AppContextBuildError("policy_registry"))?;
+        let client = self.client.ok_or(AppContextBuildError("client"))?;
+        let kv_storage = (router_config.kv_events).then(|| {
+            let deadline = Duration::from_millis(router_config.kv_storage_deadline_ms);
+            let port = router_config.mooncake_admin_port;
+            Arc::new(StorageSources::new(port, deadline, client.clone()))
+        });
         if let Some(monitor) = &kv_event_monitor {
+            if let Some(storage) = &kv_storage {
+                monitor.read_stores(storage.clone(), router_config.kv_storage_weight);
+            }
             policy_registry.set_kv_events(monitor.clone());
         }
-        let kv_storage = (router_config.kv_events)
-            .then(|| Arc::new(StorageSources::new(router_config.mooncake_admin_port)));
         let tokenize_limits = TokenizeLimits::new(&router_config);
         Ok(AppContext {
             prepare_pool: self
                 .prepare_pool
                 .ok_or(AppContextBuildError("prepare_pool"))?,
             admission,
-            client: self.client.ok_or(AppContextBuildError("client"))?,
+            client,
             router_config,
             rate_limiter: self.rate_limiter,
             tokenizer_registry: self
                 .tokenizer_registry
                 .ok_or(AppContextBuildError("tokenizer_registry"))?,
-            chats_without_template: Default::default(),
             chat_controls: Default::default(),
+            model_renderings: Default::default(),
             tokenize_limits,
             reasoning_parser_factory: self.reasoning_parser_factory,
             tool_parser_factory: self.tool_parser_factory,

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 import logging
 from abc import abstractmethod
@@ -59,6 +60,8 @@ from atom.model_ops.fused_moe.expert_layout import (
     expert_shard_dim,
     expert_shard_view,
     physical_expert_id,
+    zero_pad_tail,
+    zero_unpacked_expert_padding,
 )
 from atom.model_ops.fused_moe.modular_kernel import (
     FusedMoEModularKernel,
@@ -66,6 +69,7 @@ from atom.model_ops.fused_moe.modular_kernel import (
 )
 from atom.model_ops.fused_moe.mori_prepare_finalize import (
     MoriPrepareAndFinalize,
+    refuse_unsupported_local_replica,
     use_mori_low_latency,
 )
 from atom.model_ops.fused_moe.routed_rows import (
@@ -88,6 +92,7 @@ from atom.model_ops.utils import (
     _has_module,
     atom_parameter,
     normalize_e4m3fn_to_e4m3fnuz,
+    padded_partition_size,
     per_tensor_dequantize,
     shuffle_weights,
 )
@@ -102,6 +107,7 @@ from atom.quant_spec import (
     should_stream_online_quant,
     validate_nvfp4_global_scales,
     validate_nvfp4_online_target,
+    will_online_requant,
 )
 from atom.quantization.quark.utils import (
     dequant_moe_weight_online,
@@ -552,6 +558,11 @@ class FusedMoEMethodBase(QuantizeMethodBase):
             else None
         )
 
+    def allows_concurrent_shared_stream(self, layer: torch.nn.Module) -> bool:
+        """Whether the model may run its shared experts on a side stream next to
+        this method's routed experts on ``layer``. Asked once, at model init."""
+        return True
+
     @abstractmethod
     def create_weights(
         self,
@@ -820,6 +831,8 @@ class FusedMoEMethodBase(QuantizeMethodBase):
 class UnquantizedFusedMoEMethod(FusedMoEMethodBase):
     """MoE method without quantization."""
 
+    pad_align = 1
+
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -833,9 +846,32 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase):
         stream_online_quant = getattr(layer, "_stream_online_quant", False)
         weight_device = "meta" if stream_online_quant else None
 
+        # BF16 sources awaiting online conversion keep the logical width,
+        # independently of streaming. The online per-token FP8 target keeps
+        # that width; other target formats own their alignment. BF16 runtime
+        # layers excluded from conversion (including MTP) still honor pad_align.
+        pad_align = self.pad_align
+        if will_online_requant(
+            layer.quant_config, layer.prefix, QuantType.No, params_dtype
+        ):
+            pad_align = 1
+
+        logical_intermediate = intermediate_size_per_partition
+        intermediate_size_per_partition = padded_partition_size(
+            logical_intermediate, pad_align
+        )
+        # Keep layer.intermediate_size_per_partition logical for checkpoint
+        # sharding. AITER computes the physical width, including these zeros;
+        # its hidden_pad/intermediate_pad arguments must remain zero.
+        allocate = (
+            torch.zeros
+            if intermediate_size_per_partition != logical_intermediate
+            else torch.empty
+        )
+
         # Fused gate_up_proj (column parallel)
         w13_weight = atom_parameter(
-            torch.empty(
+            allocate(
                 num_experts,
                 2 * intermediate_size_per_partition,
                 hidden_size,
@@ -848,7 +884,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase):
 
         # down_proj (row parallel)
         w2_weight = atom_parameter(
-            torch.empty(
+            allocate(
                 num_experts,
                 hidden_size,
                 intermediate_size_per_partition,
@@ -867,6 +903,12 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase):
 
         layer.w13_weight = atom_parameter(self._maybe_pad_weight(layer.w13_weight.data))
         layer.w2_weight = atom_parameter(self._maybe_pad_weight(layer.w2_weight.data))
+        # Dummy initialization bypasses the loaders and fills the padding too.
+        zero_unpacked_expert_padding(
+            layer.w13_weight.data,
+            layer.w2_weight.data,
+            layer.intermediate_size_per_partition,
+        )
         # reshaping weights is required for aiter moe kernel.
         shuffle_weights(layer.w13_weight, layer.w2_weight)
 
@@ -2063,6 +2105,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         layer.w13_weight_scale = atom_parameter(shuffled_w13_scale)
         layer.w2_weight_scale = atom_parameter(shuffled_w2_scale)
 
+    def routed_expert_copies(self, layer: torch.nn.Module) -> dict[str, torch.Tensor]:
+        """The routed experts' weights and scales the method reads from outside
+        the layer's parameters, by parameter name: none, it reads them."""
+        return {}
+
     def _triton_views_of_flydsl_weights(self, layer) -> tuple:
         """Zero-copy Triton/gluon views of the FlyDSL-shuffled MXFP4 weights.
 
@@ -2363,21 +2410,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         )
         a1_scale = getattr(layer, "w13_input_scale", None)
         a2_scale = getattr(layer, "w2_input_scale", None)
-        moe_extra_args = {
-            "gate_mode": (
-                GateMode.INTERLEAVE.value
-                if self.is_guinterleave
-                else GateMode.SEPARATED.value
-            ),
-            "swiglu_limit": getattr(layer, "swiglu_limit", 0.0),
-        }
-        if self.fp8_activations:
-            moe_extra_args["quant_dtype_a"] = dtypes.fp8
-        if activation == ActivationType.Situv2:
-            moe_extra_args["beta"] = getattr(layer, "activation_situ_beta", None)
-            moe_extra_args["linear_beta"] = getattr(
-                layer, "activation_situ_linear_beta", None
-            )
+        moe_extra_args = self.fused_moe_extra_args(layer, activation)
         if herd_topk:
             moe_extra_args["herd_topk"] = herd_topk
             # Both _herd_routing routings fold the routed scale in.
@@ -2590,6 +2623,27 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             **shared_kwargs,
         )
 
+    def fused_moe_extra_args(
+        self, layer: torch.nn.Module, activation: ActivationType
+    ) -> dict:
+        """aiter ``fused_moe``'s method-specific arguments for this layer's
+        experts (``moe_extra_args``): the gate / up row layout, the SwiGLU
+        clamp, the activations' quant dtype, a Situv2 activation's betas."""
+        args = {
+            "gate_mode": (
+                GateMode.INTERLEAVE.value
+                if self.is_guinterleave
+                else GateMode.SEPARATED.value
+            ),
+            "swiglu_limit": getattr(layer, "swiglu_limit", 0.0),
+        }
+        if self.fp8_activations:
+            args["quant_dtype_a"] = dtypes.fp8
+        if activation == ActivationType.Situv2:
+            args["beta"] = getattr(layer, "activation_situ_beta", None)
+            args["linear_beta"] = getattr(layer, "activation_situ_linear_beta", None)
+        return args
+
     def _flydsl_herd_step(
         self, layer: torch.nn.Module, router_logits: torch.Tensor
     ) -> bool:
@@ -2694,8 +2748,29 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         return shared_out
 
 
+_MEGA_MOE_QUANTS = ("a8w4", "a4w4")
+
+
 class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
     """MXFP4 MoE method backed by the fused FlyDSL MegaMoE pipeline."""
+
+    @staticmethod
+    def mega_quant() -> str:
+        """Activation x weight format of the MegaMoEV2 instances: a8w4 (MXFP8
+        activations) unless ``ATOM_MEGA_MOE_QUANT`` picks a8w4 or a4w4. The
+        MXFP4 expert weights and their layout are the same for both; only the
+        activations MegaMoE quantizes in its dispatch change. Each process reads
+        its own environment, so the variable must be set the same on every
+        rank/node: EP ranks built with different formats cannot exchange
+        tokens."""
+        quant = envs.ATOM_MEGA_MOE_QUANT
+        if quant == "auto":
+            return "a8w4"
+        if quant not in _MEGA_MOE_QUANTS:
+            raise ValueError(
+                f"ATOM_MEGA_MOE_QUANT must be auto, a8w4 or a4w4, got {quant!r}"
+            )
+        return quant
 
     def __init__(self, quant_config: LayerQuantConfig, moe: FusedMoEConfig):
         super().__init__(quant_config, moe)
@@ -2703,6 +2778,49 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         # Standard Triton weight/forward paths must not preempt it.
         self.use_triton = False
         self.use_triton_decode = False
+
+    def allows_concurrent_shared_stream(self, layer: torch.nn.Module) -> bool:
+        return self.shared_stream_allowed(
+            self.moe,
+            layer,
+            model_dim=self.hidden_size,
+            inter_dim=self.intermediate_size,
+        )
+
+    @classmethod
+    def shared_stream_allowed(
+        cls, moe: FusedMoEConfig, layer: torch.nn.Module, *, model_dim, inter_dim
+    ) -> bool:
+        """``allows_concurrent_shared_stream`` of the Mega method on ``layer``,
+        also for experts that switch to it when they quantize online.
+
+        MegaMoEV2's fused small- and large-input kernels keep every CTA
+        resident and wait on the peer ranks; a shared-expert kernel holding
+        CUs on one rank next to them deadlocks the group (EP4 V4.1-Flash hung
+        in decode-graph warm-up and serving). Its staged route does not wait
+        so, and a layout AITER does not fuse takes only that one. The layout
+        is the one ``MegaFusedExperts`` builds its instances for."""
+        from atom.model_ops.fused_moe.flydsl_mega_experts import (
+            mega_builds_fused_route,
+            mega_swiglu_limit,
+        )
+
+        return not mega_builds_fused_route(
+            world_size=moe.ep_size,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            experts=moe.num_experts,
+            topk=moe.experts_per_token,
+            quant=cls.mega_quant(),
+            swiglu_limit=mega_swiglu_limit(layer),
+        )
+
+    def create_weights(self, layer: torch.nn.Module, *args, **kwargs):
+        from atom.model_ops.fused_moe.flydsl_mega_experts import register_mega_layer
+
+        # The large-input route gives each layer id its own protocol slot.
+        register_mega_layer(layer)
+        super().create_weights(layer, *args, **kwargs)
 
     def _process_weight_layout_after_loading(self, layer) -> None:
         from atom.model_ops.fused_moe.flydsl_mega_experts import build_mega_weights
@@ -2719,6 +2837,18 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         )
         logger.info("Prepared MegaMoE weights for fused MoE layer")
 
+    def routed_expert_copies(self, layer: torch.nn.Module) -> dict[str, torch.Tensor]:
+        """Mega's own copies (``build_mega_weights``): the parameters are
+        released. On gfx950 these are the bytes the FlyDSL path's shuffle
+        writes too (aiter's ``shuffle_weight`` / ``shuffle_scale``, gate / up
+        interleaved, 16x16 tiles); on gfx1250 they are not."""
+        return {
+            "w13_weight": layer._mega_w1,
+            "w13_weight_scale": layer._mega_w1_scale,
+            "w2_weight": layer._mega_w2,
+            "w2_weight_scale": layer._mega_w2_scale,
+        }
+
     def init_prepare_finalize(self, layer: torch.nn.Module):
         # Mega includes dispatch, both GEMMs, and combine, so it must not
         # allocate the standard MORI prepare/finalize modular kernel. Instead it
@@ -2733,7 +2863,7 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
             model_dim=self.hidden_size,
             inter_dim=self.intermediate_size,
             mtpr=self.moe.max_num_tokens,
-            quant="a8w4",
+            quant=self.mega_quant(),
         )
         # MegaMoE quantizes the bf16 rows itself, inside its dispatch.
         self.routed_rows_wire = None
@@ -2762,17 +2892,24 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         return views
 
 
+def _mxfp4_moe_method_cls() -> type[Mxfp4MoEMethod]:
+    # Without EP, `mega` runs SP / TP MegaMoE over the native weights instead.
+    config = get_current_atom_config()
+    if config.moe_backend == "mega" and config.enable_expert_parallel:
+        return MegaMxfp4MoEMethod
+    return Mxfp4MoEMethod
+
+
 def _make_mxfp4_moe_method(
     quant_config: LayerQuantConfig, moe: FusedMoEConfig
 ) -> Mxfp4MoEMethod:
-    # Under SP, `mega` runs SP MegaMoE over the native weights instead.
-    if get_current_atom_config().moe_backend == "mega" and not sp_is_enabled():
-        return MegaMxfp4MoEMethod(quant_config, moe)
-    return Mxfp4MoEMethod(quant_config, moe)
+    return _mxfp4_moe_method_cls()(quant_config, moe)
 
 
 # Refer to CompressedTensorsW8A8Fp8MoEMethod in vllm
 class CompressedTensorsFp8MoEMethod(FusedMoEMethodBase):
+    pad_align = 1
+
     def __init__(self, quant_config: LayerQuantConfig, moe: FusedMoEConfig):
         super().__init__(moe)
         self.quant_config = quant_config
@@ -2835,6 +2972,12 @@ class CompressedTensorsFp8MoEMethod(FusedMoEMethodBase):
                 )
 
         # WEIGHTS
+        logical_intermediate = intermediate_size_per_partition
+        if self.per_channel:
+            intermediate_size_per_partition = padded_partition_size(
+                logical_intermediate, self.pad_align
+            )
+
         w13_weight = atom_parameter(
             torch.empty(
                 num_experts,
@@ -2857,6 +3000,13 @@ class CompressedTensorsFp8MoEMethod(FusedMoEMethodBase):
         layer.register_parameter("w2_weight", w2_weight)
         set_weight_attrs(w2_weight, extra_weight_attrs)
 
+        if intermediate_size_per_partition != logical_intermediate:
+            # Byte initialization also works for FP8 storage. Loaders copy
+            # logical TP slices into each physical gate/up half and W2's K
+            # prefix, leaving the padding zero.
+            w13_weight.data.view(torch.uint8).zero_()
+            w2_weight.data.view(torch.uint8).zero_()
+
         # WEIGHT_SCALES - different shapes based on quantization strategy
         if self.per_channel:
             # Per-channel quantization: shape [E, N, 1]
@@ -2870,6 +3020,14 @@ class CompressedTensorsFp8MoEMethod(FusedMoEMethodBase):
                 )
             )
             layer.register_parameter("w13_weight_scale", w13_weight_scale)
+
+            if intermediate_size_per_partition != logical_intermediate:
+                w13_weight_scale.data[
+                    :, logical_intermediate:intermediate_size_per_partition
+                ].zero_()
+                w13_weight_scale.data[
+                    :, intermediate_size_per_partition + logical_intermediate :
+                ].zero_()
 
             w2_weight_scale = atom_parameter(
                 torch.ones(
@@ -2958,6 +3116,13 @@ class CompressedTensorsFp8MoEMethod(FusedMoEMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Post-process weights after loading from checkpoint."""
+        if self.per_channel:
+            zero_unpacked_expert_padding(
+                layer.w13_weight.data,
+                layer.w2_weight.data,
+                layer.intermediate_size_per_partition,
+                layer.w13_weight_scale.data,
+            )
         # Get references to weights and scales
         w13 = layer.w13_weight
         w2 = layer.w2_weight
@@ -3038,10 +3203,7 @@ class CompressedTensorsFp8MoEMethod(FusedMoEMethodBase):
             torch.float8_e4m3fnuz,
             torch.float8_e4m3fn,
         ]:
-            from aiter.ops.shuffle import shuffle_weight
-
-            w13.data = shuffle_weight(w13.data)
-            w2.data = shuffle_weight(w2.data)
+            shuffle_weights(w13, w2)
 
         # Call parent class for any additional processing
         super().process_weights_after_loading(layer)
@@ -3624,6 +3786,16 @@ class FusedMoE(torch.nn.Module):
 
     # Set in __init__ for a shared expert staged into its fused slot.
     shared_expert_staging: SharedExpertStaging | None = None
+    # Set by a model that routes and places a step in one launch (V4.1's
+    # `FusedRoute`): logits -> placed `(weights, ids)`, or None for a step it
+    # does not take. Used where no gather comes between routing and placement.
+    fused_route: (
+        Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor] | None] | None
+    ) = None
+    # A shared expert the routed call also computes, its output then routed +
+    # shared (MegaMoE's shared_in, `attach_mega_shared_expert`); the model's
+    # forward then neither runs it nor adds a shared output.
+    _shared_in_expert: torch.nn.Module | None = None
 
     def __init__(
         self,
@@ -3655,6 +3827,7 @@ class FusedMoE(torch.nn.Module):
         pad_align: int | None = None,
         enable_comm_fused: bool = False,
         mxfp4_fp8_activations: bool = False,
+        enable_eplb: bool = True,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -3739,7 +3912,9 @@ class FusedMoE(torch.nn.Module):
             and fuses_mxfp8_shared_into_mxfp4(shared_spec, layer_quant_config)
         )
 
-        eplb_enabled = self.use_ep and getattr(atom_config, "eplb_enable", False)
+        eplb_enabled = (
+            enable_eplb and self.use_ep and getattr(atom_config, "eplb_enable", False)
+        )
         num_redundant_experts = (
             int(getattr(atom_config.eplb_config, "num_redundant_experts", 0))
             if eplb_enabled
@@ -3753,6 +3928,8 @@ class FusedMoE(torch.nn.Module):
             use_all2all=self.moe_parallel_config.use_all2all_kernels,
             eplb_enabled=eplb_enabled,
         )
+        if self.moe_parallel_config.use_mori_kernels:
+            refuse_unsupported_local_replica(self.expert_layout)
         # Dispatch space: the id bound the kernels see, not the routed width.
         self.global_num_experts = self.expert_layout.num_physical
         self.num_redundant_experts = self.expert_layout.num_redundant
@@ -4025,6 +4202,36 @@ class FusedMoE(torch.nn.Module):
         return self.expert_layout.num_fused_shared_experts
 
     @property
+    def allows_concurrent_shared_stream(self) -> bool:
+        """Whether shared experts may run on a side stream next to these experts.
+
+        A model asks after it set the experts' ``swiglu_limit``, which decides
+        whether MegaMoE fuses them. Experts that quantize online into the Mega
+        method answer by it, not by the source method they hold until then."""
+        if self._online_quant_method_cls() is MegaMxfp4MoEMethod:
+            return MegaMxfp4MoEMethod.shared_stream_allowed(
+                self.moe_config,
+                self,
+                model_dim=self.hidden_size,
+                inter_dim=self.intermediate_size_per_partition,
+            )
+        return self.quant_method.allows_concurrent_shared_stream(self)
+
+    def _online_quant_method_cls(self) -> type | None:
+        """The MXFP4 method class ``_online_quant`` switches these experts to;
+        None when it keeps the method they hold."""
+        if not self.online_quant:
+            return None
+        online_quant_config = self.quant_config.get_layer_quant_config(
+            self.layer_name, use_online_quant=True
+        )
+        if online_quant_config.quant_dtype != dtypes.fp4x2 or should_skip_online_quant(
+            self.layer_quant_config.quant_type, self.params_dtype, online_quant_config
+        ):
+            return None
+        return _mxfp4_moe_method_cls()
+
+    @property
     def shared_expert_weight(self) -> float:
         if is_rocm_aiter_fuse_routed_scaling_factor():
             return 1.0
@@ -4061,7 +4268,8 @@ class FusedMoE(torch.nn.Module):
         self._validate_moe_backend()
 
     def _validate_moe_backend(self) -> None:
-        if get_current_atom_config().moe_backend != "mega" or sp_is_enabled():
+        config = get_current_atom_config()
+        if config.moe_backend != "mega" or not config.enable_expert_parallel:
             return
         if not isinstance(self.quant_method, MegaMxfp4MoEMethod):
             raise TypeError(
@@ -4644,6 +4852,19 @@ class FusedMoE(torch.nn.Module):
     def use_ep(self):
         return self.moe_parallel_config.use_ep
 
+    @property
+    def gathers_dp_rows(self) -> bool:
+        """Whether a forward gathers every DP rank's routed rows to each rank
+        (all_gather + reduce_scatter: DP attention with no all-to-all kernel),
+        so that every rank places, records and runs the whole DP group's rows.
+        With an all-to-all kernel (MoRI, RCCL) each rank places and records
+        only its own rows before the dispatch."""
+        return (
+            self.dp_size > 1
+            and not self.moe_parallel_config.use_all2all_kernels
+            and get_current_atom_config().enable_dp_attention
+        )
+
     def _load_per_tensor_weight_scale(
         self,
         shard_id: str,
@@ -4821,6 +5042,7 @@ class FusedMoE(torch.nn.Module):
             expert_data = expert_shard_view(expert_data, shard_id, shard_dim)
             load_size = loaded_weight.shape[shard_dim]
             if load_size != expert_shard_size:
+                zero_pad_tail(expert_data, shard_dim, load_size)
                 expert_data = expert_data.narrow(shard_dim, 0, load_size)
             self._copy_quant_storage(expert_data, loaded_weight)
             return
@@ -4838,8 +5060,10 @@ class FusedMoE(torch.nn.Module):
         # weight of w13, w3 (up_proj) into the second.
         expert_data = expert_shard_view(expert_data, shard_id, shard_dim)
         # When expert_data is padded beyond the actual weight size, narrow to
-        # the loaded weight size so the copy shape matches.
+        # the loaded weight size so the copy shape matches. Restore the tail
+        # on every write: resume/sync can replace the initially zeroed storage.
         if load_shard_size != expert_shard_size:
+            zero_pad_tail(expert_data, shard_dim, load_shard_size)
             expert_data = expert_data.narrow(shard_dim, 0, load_shard_size)
         self._copy_quant_storage(expert_data, loaded_weight)
 
@@ -4856,6 +5080,7 @@ class FusedMoE(torch.nn.Module):
             shard_size = expert_data.shape[shard_dim]
             load_size = loaded_weight.shape[shard_dim]
             if load_size != shard_size:
+                zero_pad_tail(expert_data, shard_dim, load_size)
                 expert_data = expert_data.narrow(shard_dim, 0, load_size)
             self._copy_quant_storage(expert_data, loaded_weight)
             return
@@ -4869,6 +5094,7 @@ class FusedMoE(torch.nn.Module):
             shard_dim, load_shard_size * tp_rank, load_shard_size
         )
         if load_shard_size != shard_size:
+            zero_pad_tail(expert_data, shard_dim, load_shard_size)
             expert_data = expert_data.narrow(shard_dim, 0, load_shard_size)
         # w2, down_proj: Load into only logical weight of w2.
         self._copy_quant_storage(expert_data, loaded_weight)
@@ -5525,6 +5751,16 @@ class FusedMoE(torch.nn.Module):
             self.layer_name,
         )
 
+    def combine_output_is_reduced(self) -> bool:
+        """Whether the routed combine's output is reduced further (an
+        all-reduce of the results, the PCP merge, or the DP-logical split),
+        which would count a shared-expert output added into it more than
+        once."""
+        parallel = self.moe_parallel_config
+        return bool(
+            self.reduce_results or parallel.pcp_merge or parallel.dp_logical_ratio > 1
+        )
+
     def combine_accepts_shared(self, rows: int) -> bool:
         """Whether this layer's routed combine adds a shared-expert output
         (`forward_maybe_comm_fused`'s ``shared_ready``) on a `rows`-row step:
@@ -5537,8 +5773,7 @@ class FusedMoE(torch.nn.Module):
             return False
         if self.sp_mega_moe is not None and self.sp_mega_moe.runs(rows):
             return False
-        parallel = self.moe_parallel_config
-        if self.reduce_results or parallel.pcp_merge or parallel.dp_logical_ratio > 1:
+        if self.combine_output_is_reduced():
             return False
         if not isinstance(self.quant_method, Mxfp4MoEMethod):
             return False
@@ -5603,6 +5838,25 @@ class FusedMoE(torch.nn.Module):
             False,
         )
 
+    def _route(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        may_place: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        """`(topk_weights, topk_ids, placed)`: the logical routes
+        (`select_experts`), or, where `may_place` (no gather moves the rows
+        before the experts) and the layer's `fused_route` takes the step, the
+        placed ones in its one launch."""
+        if may_place and self.fused_route is not None:
+            routes = self.fused_route(router_logits)
+            if routes is not None:
+                return *routes, True
+        topk_weights, topk_ids = self.quant_method.select_experts(
+            self, hidden_states, router_logits
+        )
+        return topk_weights, topk_ids, False
+
     def _run_experts(
         self,
         hidden_states: torch.Tensor,
@@ -5612,10 +5866,12 @@ class FusedMoE(torch.nn.Module):
         gathered: bool = False,
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
+        placed: bool = False,
     ) -> torch.Tensor:
         """The experts on the routed rows (`x_scale`: they are in the method's
         `routed_rows_wire` already), still on logical experts: placed on the
-        physical ones (`place_experts`) after every gather. `gathered`: a DP
+        physical ones (`place_experts`) after every gather (`placed`: they
+        are already, by `fused_route`, and nothing gathers them). `gathered`: a DP
         gather made them the group's. Where ATOM_PCP_MOE_MERGE or SP folds the
         PCP group into the expert sharding, every PCP rank runs them over the
         same rows: a split pass (every SP pass) gathers its rows rank-major
@@ -5650,9 +5906,12 @@ class FusedMoE(torch.nn.Module):
             hidden_states, topk_weights, topk_ids, *scale = tbo_on_comm(gather)
             x_scale = scale[0] if scale else None
         gathered = gathered or split
-        topk_weights, topk_ids = self.quant_method.place_experts(
-            self, topk_weights, topk_ids, gathered
-        )
+        if placed:
+            assert not gathered, "placed routes cannot be gathered"
+        else:
+            topk_weights, topk_ids = self.quant_method.place_experts(
+                self, topk_weights, topk_ids, gathered
+            )
         # Only Mxfp4MoEMethod takes a shared output (combine_accepts_shared).
         shared_kwargs = (
             {}
@@ -5703,16 +5962,15 @@ class FusedMoE(torch.nn.Module):
         # condition -- pre-seeding them with None would make a state the code
         # cannot reach look representable.
         # Use all_gather/reduce_scatter when DP > 1 but not using mori all2all kernels
-        use_dp_gather_scatter = (
-            self.dp_size > 1
-            and not self.moe_parallel_config.use_all2all_kernels
-            and get_current_atom_config().enable_dp_attention
-        )
+        use_dp_gather_scatter = self.gathers_dp_rows
         # Routed on the rank that owns the rows, before any gather: each rank's
         # routing masks its own pad rows, and the gather then moves top-k
-        # weights and ids rather than router logits.
-        topk_weights, topk_ids = self.quant_method.select_experts(
-            self, hidden_states, router_logits
+        # weights and ids rather than router logits. With no gather at all, a
+        # `fused_route` places them here too.
+        topk_weights, topk_ids, placed = self._route(
+            hidden_states,
+            router_logits,
+            not use_dp_gather_scatter and not self.moe_parallel_config.pcp_merge,
         )
         x_scale = None
         if use_dp_gather_scatter:
@@ -5753,6 +6011,7 @@ class FusedMoE(torch.nn.Module):
             use_dp_gather_scatter,
             shared_add=shared_add,
             shared_ready=shared_ready,
+            placed=placed,
         )
 
         # Use reduce_scatter when DP > 1 but not using mori all2all kernels
@@ -5807,10 +6066,12 @@ class FusedMoE(torch.nn.Module):
         # Simulated DP with no peers to gather from: the absent ranks' token
         # shards are stood in for locally, same as after the gather in
         # forward_impl_graph. Dropped again below.
-        topk_weights, topk_ids = self.quant_method.select_experts(
-            self, hidden_states, router_logits
-        )
         dp_repeat = self.moe_parallel_config.dp_logical_ratio
+        topk_weights, topk_ids, placed = self._route(
+            hidden_states,
+            router_logits,
+            dp_repeat == 1 and not self.moe_parallel_config.pcp_merge,
+        )
         local_rows = hidden_states.shape[0]
         if dp_repeat > 1:
             hidden_states, topk_weights, topk_ids = (
@@ -5827,6 +6088,7 @@ class FusedMoE(torch.nn.Module):
             gathered=dp_repeat > 1,
             shared_add=shared_add,
             shared_ready=shared_ready,
+            placed=placed,
         )
 
         if dp_repeat > 1:
