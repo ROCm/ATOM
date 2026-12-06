@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "validation_report",
-  "description": "Machine-readable output of validate-atom-pr. review-pr/fetch.sh consumes this as the evidence base for the (deterministic) validation line. Ported from ROCm/aiter's validate-kernel-pr report_schema.json (commit c1c482e00), trimmed to match validate-atom-pr's deliberately smaller scope: base-vs-head pytest comparison only, no performance scraping, no independent shape grid. Fields that describe coverage stay required precisely so a report cannot overclaim by omission -- where this validator does not perform a stage, the report must say so (status 'skip' plus a reason), never omit the key.",
+  "description": "Machine-readable output of validate-atom-pr, written for the person who ran validate_pr.sh (its only caller; no tool or workflow reads it). Ported from ROCm/aiter's validate-kernel-pr report_schema.json (commit c1c482e00), trimmed to match validate-atom-pr's deliberately smaller scope: base-vs-head pytest comparison only, no performance scraping, no independent shape grid. Fields that describe coverage stay required precisely so a report cannot overclaim by omission -- where this validator does not perform a stage, the report must say so (status 'skip' plus a reason), never omit the key.",
   "type": "object",
   "required": [
     "label",
@@ -109,7 +109,7 @@
         "head": {
           "type": ["string", "null"],
           "pattern": "^[0-9a-fA-F]{40}$",
-          "description": "The --head-sha supplied by the caller, echoed verbatim. validate-atom-pr does not independently re-derive this from content; it is a caller-supplied identity label that fetch.sh's own gate cross-checks against the PR metadata it already holds."
+          "description": "The --head-sha supplied by the caller, echoed verbatim. validate-atom-pr does not independently re-derive this from content; it is an identity label the person running the CLI supplies, and checks against the PR they are reading."
         },
         "kind": {
           "type": "string",
@@ -132,7 +132,7 @@
         "python_version": { "type": "string" },
         "native_artifacts": {
           "type": "array",
-          "description": "Always empty for validate-atom-pr (see description above); the key is kept, not omitted, so a report never silently drops a field fetch.sh's gate still checks the type of.",
+          "description": "Always empty for validate-atom-pr (see description above); the key is kept, not omitted, so the report says outright that no native artifact was attested.",
           "items": {}
         }
       }
@@ -165,7 +165,7 @@
         },
         "expected_route": {
           "type": "string",
-          "description": "Relaxed from aiter: validate-atom-pr performs no route/kernel-symbol instrumentation (see the execution_receipt stage), so this is never a real dispatch route -- it is always the fixed string 'not-derived: route detection is out of scope for validate-atom-pr', kept non-empty only so fetch.sh's existing required-field check (ported from a richer validator) still sees a stated value rather than a silently missing one."
+          "description": "Relaxed from aiter: validate-atom-pr performs no route/kernel-symbol instrumentation (see the execution_receipt stage), so this is never a real dispatch route -- it is always the fixed string 'not-derived: route detection is out of scope for validate-atom-pr', kept non-empty so the report states that no route was derived rather than leaving the reader to infer it from a missing value."
         },
         "shape_vars": {
           "type": "string",

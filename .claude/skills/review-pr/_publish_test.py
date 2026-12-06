@@ -1,762 +1,814 @@
-"""What must not regress in _publish.py.
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""What must not regress in _publish.py, against a fake GitHub.
 
-Three things, and the first is the important one:
+  1. The --post closure: dry-run reaches no write, and the review is event COMMENT.
+  2. GitHub decides each anchor. A finding on a line of the head becomes one thread at
+     verdict.json's own `file` and `line`; GitHub takes it or refuses it, and a refused
+     one goes in the summary with its permalink. Nothing here reads a diff: the fake
+     takes exactly the lines it was told are in the diff, whatever their text. A finding
+     at the base tip and the PR text are never threads.
+  3. Nothing is left half-posted: a refusal after the pending review opens deletes it,
+     and the step exits non-zero; a submit whose answer is not a submitted review is
+     read back by its id first, and only a review still pending is deleted.
+  4. Identity: the token must be ATOM_BOT_LOGIN's account, per GitHub, before anything
+     is opened, and it reaches curl on stdin, never on its command line.
+  5. "Already reviewed" is decided from GitHub's structured fields of the bot's own
+     reviews, every page of them, by the rule fetch.sh decided it with before any
+     agent ran (_scope.reviewed: the newest is on this head); no text decides it. A
+     head the PR returns to is posted. What cannot be read -- the PR's
+     state, a page of its reviews, a review's threads twice -- posts nothing, exits
+     non-zero and leaves the status _notify.py reports.
 
-  1. The --post closure. _publish.py falls back to ~/.git-credentials on the self-hosted box,
-     a human PAT with repo write access, so GITHUB_TOKEN scoping does not stop it from posting
-     at all -- the missing --post flag is the only thing standing between a decision and a real
-     post. Dry-run must reach no POST. And the review it posts must be event COMMENT: APPROVE
-     or REQUEST_CHANGES would turn an advisory bot into a merge gate.
-  2. The anchoring rule. A finding goes inline only if its cited line is inside the diff AND
-     check_citations.py vouched for every citation it carries. An inline comment on the wrong
-     line lands in the author's working view, where being wrong costs the most. A finding that
-     cites a span is anchored to the span; one whose line the diff never reaches is linked
-     instead, under the same gate -- a link to the wrong code is worse than no link.
-  3. The degrade-to-summary fallback. A review is all-or-nothing -- one anchor GitHub will not
-     take fails the whole call, summary included, which is worse than the plain issue comment
-     this replaced. A malformed span is a new way to produce exactly that, so on a refusal the
-     same review must go out again with the anchors folded into the body, not quietly shed.
-
-Nothing here touches the network: _api is replaced in every test that could reach it.
+What is posted comes from verdict.json, which _panel.py writes; card.md is the archive.
+Nothing here touches the network: _api and _graphql are the fake's in every test.
 """
 
+import datetime
+import json
 import pathlib
+import subprocess
 import sys
+import urllib.parse
 
 import pytest
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import _identity
+import _panel
 import _publish
+import _scope
 
-DIFF = """diff --git a/atom/model_ops/moe.py b/atom/model_ops/moe.py
---- a/atom/model_ops/moe.py
-+++ b/atom/model_ops/moe.py
-@@ -20,6 +20,7 @@
-     moe_shuffle_scale,
- )
-+from aiter.ops.topk import _FLYDSL_USE_HERD
- from torch import nn
--gone = 1
- trailing = 2
-diff --git a/docs/notes.md b/docs/notes.md
---- a/docs/notes.md
-+++ b/docs/notes.md
-@@ -100,2 +100,3 @@
- context
-+added
- after
-"""
-
-CARD = """## ATOM PR #9999 — a card
-
-**One-sentence summary that the review body does not need.**
-
-Review: ⚠️ NEEDS WORK
-Coverage: 2 files / 66 added lines -- within one review pass
-Validation (advisory): nothing ran here.
-
-⚠️ atom/model_ops/moe.py:23 imports `_FLYDSL_USE_HERD` — **Author must** pin it.
-
-📝 [verified] `elsewhere.py:900` is nowhere near this diff; it is context code.
-
-🔴 moe.py:22 and helper.py:7 — one of these citations was flagged.
-
-_Independent refutation: 3 judged, 0 killed, 3 defended — cross-family._
-"""
+AT = "c" * 40
+BASE = "b" * 40
+HEAD = "d" * 40
 
 
-@pytest.fixture(autouse=True)
-def _configured_token(monkeypatch):
-    """Default posture: ATOM_BOT_TOKEN is configured, so the fallback identity check
-    does not apply. Without this every post test runs as if someone had hand-run it off
-    ~/.git-credentials, which is the one path that is supposed to be refused -- and the
-    refusal would be read as the post machinery being broken. The fallback itself is
-    covered by its own test below."""
-    monkeypatch.setattr(_publish, "TOK_IS_FALLBACK", False)
+def row(file, line, sev, problem, i, side="head"):
+    f = {"id": f"r1.1.{i}", "file": file, "side": side, "line": line, "sev": sev}
+    f.update(problem=problem, action="**Author must** fix it.", missed=False)
+    f.update({"class": "K3", "at": None if file in _panel.PR_TEXT else AT})
+    if side == "base":
+        f["at"] = BASE
+    return dict(f, text=_panel.finding_line(f))
+
+
+def verdict(findings, review="Review: ⚠️ NEEDS WORK — 1 Important, 0 Nit", **kw):
+    """A verdict.json as _panel.py writes it, with these findings."""
+    v = {
+        "pr": 9999,
+        "head": HEAD,
+        "verdict": "needs_work",
+        "severity": "ok",
+        "review": review,
+        "what": "One-sentence summary of what the PR does.",
+        "coverage": "Coverage: 2 files / 66 added lines -- within one review pass",
+        "scope": None,
+        "validation": "Validation: NOT RUN -- ships no test target",
+        "notes": ["Panel: 1 finder(s); 1 of 1 verifier seat(s) voted (v1), 1 needed"],
+        "findings": [row(*f, i) for i, f in enumerate(findings, 1)],
+        "carry": None,
+    }
+    v.update(kw)
+    return v
+
+
+FINDINGS = [
+    ("atom/model_ops/moe.py", 23, "warn", "imports `_FLYDSL_USE_HERD`, not exported."),
+    ("elsewhere.py", 900, "nit", "is context code nowhere near this diff."),
+    ("PR body", None, "warn", "says every caller is updated; moe.py:22 is not."),
+]
+VERDICT = verdict(FINDINGS)
+
+
+class FakeGitHub:
+    """GitHub's side: which (path, line) take a thread -- the diff's, as only GitHub
+    knows them -- who the token belongs to, and what it answers each call. Lists come
+    a page at a time; a thread is added to the review whose GraphQL node id is given,
+    and to no other; only a pending review can be deleted."""
+
+    def __init__(self, lines=(("atom/model_ops/moe.py", 23),), login="aiter-bot"):
+        self.lines, self.login = set(lines), login
+        self.calls, self.reviews, self.comments = [], [], []
+        self.pull = {"state": "open"}
+        self.open_answer = {"id": 5, "node_id": "PRR_5"}
+        self.submit_answer = {
+            "html_url": "https://github.com/x/pull/9999#review-5",
+            "state": "COMMENTED",
+        }
+        # GET of review 5 after a submit answer that is not a submitted review: the
+        # answers in order, then the last one again.
+        self.review_back = [{"message": "Not Found"}]
+        self.added, self.lost, self.unreadable, self.flaky = [], set(), set(), set()
+        # Read-backs that do not come back, the first n of them.
+        self.readback_fails = 0
+
+    def page(self, rows, path):
+        url = urllib.parse.urlsplit(path)
+        args = dict(urllib.parse.parse_qsl(url.query))
+        if url.path in self.unreadable:
+            return {"message": "Server Error"}
+        n, size = int(args["page"]), int(args["per_page"])
+        return list(rows[(n - 1) * size : n * size])
+
+    def api(self, path, method="GET", body=None):
+        self.calls.append((method, path, body))
+        if path == "pulls/9999":
+            return self.pull
+        if method == "GET" and path.startswith("pulls/9999/reviews?"):
+            return self.page(self.reviews, path)
+        if method == "GET" and path.startswith("issues/9999/comments?"):
+            return self.page(self.comments, path)
+        if (method, path) == ("POST", "pulls/9999/reviews"):
+            return self.open_answer
+        if (method, path) == ("POST", "pulls/9999/reviews/5/events"):
+            return self.submit_answer
+        if (method, path) == ("GET", "pulls/9999/reviews/5"):
+            answer = self.review_back[0]
+            self.review_back = self.review_back[1:] or self.review_back
+            return answer
+        if method == "DELETE":
+            rid = int(pathlib.PurePosixPath(path).name)
+            known = {r.get("id"): r for r in self.reviews}
+            if (
+                rid != self.open_answer.get("id")
+                and known.get(rid, {}).get("state") != "PENDING"
+            ):
+                return {"message": "Can not delete a non-pending pull request review"}
+            return None
+        raise AssertionError(f"unexpected call {method} {path}")
+
+    def user(self):
+        """GET /user: whose token this is."""
+        self.calls.append(("GET", "/user", None))
+        return {"login": self.login}
+
+    def graphql(self, query, variables):
+        if "path" not in variables:  # the review's threads, read back, 100 a page
+            self.calls.append(("READBACK", variables["review"], variables))
+            if self.readback_fails:
+                self.readback_fails -= 1
+                return None
+            nodes = [a for a in self.added if variables["review"] == a["review"]]
+            start = int(variables["after"] or 0)
+            more = start + 100 < len(nodes)
+            info = {
+                "hasNextPage": more,
+                "endCursor": str(start + 100) if more else None,
+            }
+            page = {"nodes": nodes[start : start + 100], "pageInfo": info}
+            return {"data": {"node": {"comments": page}}}
+        self.calls.append(("GRAPHQL", variables["path"], variables))
+        if variables["review"] != self.open_answer["node_id"]:
+            return {"data": None, "errors": [{"type": "NOT_FOUND", "path": ["node"]}]}
+        where = (variables["path"], variables["line"])
+        if where in self.lines:
+            self.added.append(
+                {
+                    "review": variables["review"],
+                    "path": where[0],
+                    "line": where[1],
+                    "body": variables["body"],
+                }
+            )
+            if where in self.lost:
+                return None  # added, and the answer lost on the way back
+            if where in self.flaky:  # added, and an error that names no field
+                return {"errors": [{"type": "RATE_LIMITED", "message": "slow down"}]}
+            made = {"thread": {"id": "PRRT_1"}}
+            return {"data": {"addPullRequestReviewThread": made}}
+        if where in self.lost:
+            return None  # not added, and no answer either
+        return {
+            "data": {"addPullRequestReviewThread": None},
+            "errors": [
+                {
+                    "type": "UNPROCESSABLE",
+                    "path": ["addPullRequestReviewThread"],
+                    "message": "Line could not be resolved",
+                }
+            ],
+        }
+
+    def writes(self):
+        return [c for c in self.calls if c[0] in ("POST", "DELETE", "GRAPHQL")]
+
+    def submitted(self):
+        return next(c[2] for c in self.calls if c[1] == "pulls/9999/reviews/5/events")
+
+    def threads(self):
+        return [(c[2]["path"], c[2]["line"]) for c in self.calls if c[0] == "GRAPHQL"]
+
+
+def write_report(d, v):
+    (d / "verdict.json").write_text(json.dumps(v), encoding="utf-8")
+    (d / "card.md").write_text(_panel.render_card(v), encoding="utf-8")
 
 
 @pytest.fixture
 def report(tmp_path, monkeypatch):
     d = tmp_path / "PR-9999"
     d.mkdir()
-    (d / "card.md").write_text(CARD, encoding="utf-8")
-    (d / "pr.diff").write_text(DIFF, encoding="utf-8")
-    (d / "citations.txt").write_text(
-        "CITATIONS BAD: 1 citation(s) do not resolve\n"
-        "  helper.py:7 -- no such file in the tree\n",
-        encoding="utf-8",
-    )
-    (d / "pr_meta.json").write_text('{"headRefOid": "deadbeef"}', encoding="utf-8")
+    write_report(d, VERDICT)
     monkeypatch.setattr(_publish, "REPORTS", tmp_path)
+    monkeypatch.setattr(_publish, "TOK", "ghp_test")
+    monkeypatch.setattr(_publish, "BOT", "aiter-bot")
     return d
+
+
+@pytest.fixture
+def gh(monkeypatch):
+    fake = FakeGitHub()
+    monkeypatch.setattr(_publish, "_api", fake.api)
+    monkeypatch.setattr(_publish, "_graphql", fake.graphql)
+    monkeypatch.setattr(_publish, "_user", fake.user)
+    return fake
+
+
+def post(gh_fake):
+    rc = _publish.main(["9999", "--post"])
+    return rc, gh_fake.submitted()["body"] if rc == 0 else None
 
 
 # ------------------------------------------------------------ the --post closure
 
 
-def test_dry_run_reaches_no_post(report, monkeypatch, capsys):
-    calls = []
-
-    def fake_api(path, method="GET", body=None):
-        calls.append((method, path))
-        return [] if method == "GET" else {"html_url": "http://x"}
-
-    monkeypatch.setattr(_publish, "_api", fake_api)
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    _publish.main(["9999"])
-    assert not [c for c in calls if c[0] == "POST"], calls
-    assert "DRY-RUN" in capsys.readouterr().out
+def test_dry_run_reaches_no_write(report, gh, capsys):
+    assert _publish.main(["9999"]) == 0
+    assert gh.writes() == []
+    assert "POST — postable" in capsys.readouterr().out
 
 
-def test_payload_flag_alone_still_posts_nothing(report, monkeypatch, capsys):
-    calls = []
-    monkeypatch.setattr(
-        _publish,
-        "_api",
-        lambda path, method="GET", body=None: calls.append((method, path)) or [],
-    )
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
+def test_payload_flag_alone_still_posts_nothing(report, gh, capsys):
     _publish.main(["9999", "--payload"])
-    assert not [c for c in calls if c[0] == "POST"], calls
-    # and it printed something a human can read as the literal request body
-    assert '"event": "COMMENT"' in capsys.readouterr().out
-
-
-def test_post_goes_to_the_reviews_endpoint_as_a_comment(report, monkeypatch):
-    sent = {}
-
-    def fake_api(path, method="GET", body=None):
-        if method == "POST":
-            sent["path"], sent["body"] = path, body
-            return {"html_url": "http://x"}
-        return []
-
-    monkeypatch.setattr(_publish, "_api", fake_api)
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    _publish.main(["9999", "--post"])
-    assert sent["path"] == "pulls/9999/reviews"
-    assert sent["body"]["event"] == "COMMENT"
-    assert sent["body"]["commit_id"] == "deadbeef"
-    assert all(c["side"] == "RIGHT" for c in sent["body"]["comments"])
-
-
-def test_no_source_line_can_make_it_approve_or_request_changes():
-    src = (HERE / "_publish.py").read_text(encoding="utf-8")
-    for verdict in ("APPROVE", "REQUEST_CHANGES"):
-        assert f'"{verdict}"' not in src and f"'{verdict}'" not in src
-
-
-# ------------------------------------------------------------ anchoring
-
-
-def test_commentable_counts_right_side_lines_only():
-    c = _publish.commentable(DIFF)
-    assert c["atom/model_ops/moe.py"] == {20, 21, 22, 23, 24}
-    assert c["docs/notes.md"] == {100, 101, 102}
-
-
-def test_anchors_only_what_the_diff_contains(report, monkeypatch):
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    pl = _publish.review_payload("9999")
-    assert [(c["path"], c["line"]) for c in pl["comments"]] == [
-        ("atom/model_ops/moe.py", 23)
+    assert gh.writes() == []
+    plan = _publish.plan("9999", VERDICT)
+    shown = json.dumps(plan, indent=2, ensure_ascii=False) + "\n"
+    out = capsys.readouterr().out
+    assert shown in out, "--payload prints the plan"
+    # ...where no line of it is a workflow command: between ::stop-commands:: and the
+    # token that resumes them.
+    lines = out.splitlines()
+    token = lines[1].removeprefix("::stop-commands::")
+    assert len(token) == 32 and lines[-1] == f"::{token}::"
+    assert out.index(lines[1]) < out.index(shown) < out.rindex(lines[-1])
+    assert plan["event"] == "COMMENT" and plan["commit_id"] == HEAD
+    assert [(t["path"], t["line"]) for t in plan["threads"]] == [
+        ("atom/model_ops/moe.py", 23),
+        ("elsewhere.py", 900),
     ]
-    # the context-code finding stays in the summary, in full
-    assert "elsewhere.py:900" in pl["body"]
 
 
-def test_a_hard_citation_failure_forfeits_the_inline_slot(report, monkeypatch):
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    pl = _publish.review_payload("9999")
-    # moe.py:22 IS in the diff, but the same finding also cites helper.py:7, which the
-    # checker could not resolve at all -- so the finding is not anchored. Only hard
-    # failures do this; see the proximity-note test below for the half that does not.
-    assert not any(c["line"] == 22 for c in pl["comments"])
-    assert "helper.py:7" in pl["body"]
+def test_post_opens_a_pending_review_adds_threads_and_submits_a_comment(report, gh):
+    rc, _ = post(gh)
+    assert rc == 0
+    opened = next(c for c in gh.calls if c[:2] == ("POST", "pulls/9999/reviews"))
+    assert opened[2] == {"commit_id": HEAD}, "pending: no event, at the voted head"
+    assert gh.submitted()["event"] == "COMMENT"
+    kinds = [c[0] for c in gh.writes()]
+    assert kinds == ["POST", "GRAPHQL", "GRAPHQL", "POST"]
+    assert [c[2]["review"] for c in gh.calls if c[0] == "GRAPHQL"] == [
+        "PRR_5"
+    ] * 2, "a thread goes on the review GitHub opened, by its GraphQL node id"
 
 
-def test_a_proximity_note_does_not_forfeit_the_inline_slot(report, monkeypatch):
-    """A note is a quality hint, not evidence the cited line is wrong.
+def test_a_thread_offered_by_the_rest_id_lands_nowhere(report, gh):
+    """GitHub's GraphQL takes the review's node id, never its REST id: with the REST
+    id the fake, as GitHub, adds no thread, and the finding goes in the summary."""
+    gh.open_answer = {"id": 5, "node_id": "PRR_5"}
+    real = _publish.add_thread
+    _publish.add_thread = lambda node, f: real(5, f)
+    try:
+        _, body = post(gh)
+    finally:
+        _publish.add_thread = real
+    assert gh.added == [] and "finding(s) posted inline" not in body
 
-    Counting notes as disqualifying was measured doing real damage: on aiter#7303 the
-    reviewer produced five cited findings and published zero inline comments, four of
-    them vetoed by notes. The checker's own docstring puts that half at roughly 50%
-    precision, and a heuristic that silently switches off the feature it guards is a
-    worse failure than the wrong anchor it was guarding against -- a wrong anchor is
-    visible and correctable, an absent one looks like a review with nothing to say.
-    """
-    (report / "citations.txt").write_text(
-        "CITATIONS NOTE: helper.py:7 -- none of ['helper'] appears anywhere in this file\n"
-        "CITATIONS: every cited file:line resolves (1 proximity note(s))\n",
-        encoding="utf-8",
+
+def test_a_lost_answer_is_read_back_so_nothing_posts_twice(report, gh):
+    """GitHub added the thread and the answer was lost: the review's threads are read
+    back, the finding is inline, and it is not stated again in the summary."""
+    gh.lost = {("atom/model_ops/moe.py", 23)}
+    _, body = post(gh)
+    assert len(gh.added) == 1 and "1 finding(s) posted inline" in body
+    assert body.count("_FLYDSL_USE_HERD") == 1
+    assert [c[0] for c in gh.calls if c[0] == "READBACK"] == ["READBACK"]
+
+
+def test_an_error_that_is_not_a_refusal_is_read_back_too(report, gh):
+    """Only GitHub's error on the mutation's own field refuses the line; any other
+    error is no answer about it, and the thread it may have added is read back."""
+    gh.flaky = {("atom/model_ops/moe.py", 23)}
+    _, body = post(gh)
+    assert len(gh.added) == 1 and "1 finding(s) posted inline" in body
+    assert body.count("_FLYDSL_USE_HERD") == 1
+
+
+def test_the_read_back_reads_every_page_of_the_reviews_threads(report, gh):
+    """The thread whose answer was lost is the review's 151st: it is found on the
+    second page, so it is inline and not in the summary too."""
+    other = {"review": "PRR_5", "path": "x.py", "line": 1, "body": "other"}
+    gh.added = [dict(other, line=i) for i in range(1, 151)]
+    gh.lost = {("atom/model_ops/moe.py", 23)}
+    _, body = post(gh)
+    assert "1 finding(s) posted inline" in body
+    assert body.count("_FLYDSL_USE_HERD") == 1
+    assert [c[2]["after"] for c in gh.calls if c[0] == "READBACK"] == [None, "100"]
+
+
+def test_a_read_back_that_does_not_come_back_is_asked_again(report, gh):
+    gh.lost, gh.readback_fails = {("atom/model_ops/moe.py", 23)}, 1
+    _, body = post(gh)
+    assert "1 finding(s) posted inline" in body
+    assert body.count("_FLYDSL_USE_HERD") == 1
+
+
+def test_a_thread_nobody_can_place_submits_nothing(report, gh, capsys):
+    """Its answer lost and both read-backs too: whether it is inline is unknown, so
+    neither the summary nor the review goes up -- nothing posted twice, or half."""
+    gh.lost, gh.readback_fails = {("atom/model_ops/moe.py", 23)}, 2
+    assert _publish.main(["9999", "--post"]) == 1
+    assert not [c for c in gh.calls if c[1] == "pulls/9999/reviews/5/events"]
+    assert ("DELETE", "pulls/9999/reviews/5", None) in gh.calls
+    assert "nothing was submitted" in capsys.readouterr().out
+
+
+def test_a_lost_answer_for_a_thread_never_added_goes_in_the_summary(report, gh):
+    gh.lines, gh.lost = set(), {("atom/model_ops/moe.py", 23)}
+    _, body = post(gh)
+    assert gh.added == [] and "imports `_FLYDSL_USE_HERD`" in body
+
+
+def test_a_refusal_is_not_read_back(report, gh):
+    """GitHub's error on the mutation is its answer: no read-back for a refused line."""
+    gh.lines = set()
+    post(gh)
+    assert not [c for c in gh.calls if c[0] == "READBACK"]
+
+
+# ------------------------------------------------------------ GitHub decides
+
+
+def test_github_decides_which_findings_are_threads(report, gh):
+    """moe.py:23 is a line of the diff and becomes a thread; elsewhere.py:900 is not,
+    GitHub refuses it, and it is stated in the summary with its permalink."""
+    _, body = post(gh)
+    assert gh.threads() == [("atom/model_ops/moe.py", 23), ("elsewhere.py", 900)]
+    assert "- `atom/model_ops/moe.py:23` — imports `_FLYDSL_USE_HERD`" in body
+    assert "1 finding(s) posted inline" in body
+    assert "is context code nowhere near this diff." in body
+    assert f"/blob/{AT}/elsewhere.py#L900" in body
+
+
+def test_a_line_whose_text_starts_like_a_diff_header_is_any_other_line(report, gh):
+    """No diff is parsed here, so an added line reading `++ x` is not misread: GitHub
+    says whether line 2 of doc.md is in the diff."""
+    gh.lines = {("doc.md", 2)}
+    write_report(report, verdict([("doc.md", 2, "warn", "the ++ counter is wrong.")]))
+    _, body = post(gh)
+    assert gh.threads() == [("doc.md", 2)]
+    assert "1 finding(s) posted inline" in body
+
+
+def test_the_thread_is_at_the_findings_own_file_and_line(report, gh):
+    text = "moe.py:23 is fine, the bug is at docs/notes.md:101"
+    write_report(report, verdict([("atom/model_ops/moe.py", 23, "warn", text)]))
+    post(gh)
+    sent = next(c[2] for c in gh.calls if c[0] == "GRAPHQL")
+    assert (sent["path"], sent["line"]) == ("atom/model_ops/moe.py", 23)
+    assert sent["body"] == _publish.verdict("9999")["findings"][0]["text"]
+
+
+def test_a_base_side_finding_is_never_a_thread_and_links_the_base_tip(report, gh):
+    """A K3 caller the base gained is no line of the PR's head: it is not offered to
+    GitHub at the head's line of the same number, and its link is at the base tip."""
+    base_row = row(
+        "atom/model_ops/moe.py", 23, "warn", "a caller main gained.", 1, "base"
     )
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    pl = _publish.review_payload("9999")
-    assert any(
-        c["line"] == 22 for c in pl["comments"]
-    ), "a proximity note must not veto an anchor"
+    write_report(report, dict(VERDICT, findings=[base_row]))
+    _, body = post(gh)
+    assert gh.threads() == []
+    assert f"/blob/{BASE}/atom/model_ops/moe.py#L23" in body
+    assert f"/blob/{AT}/" not in body
+    assert "(base tip)" in body
 
 
-def test_no_citation_check_means_nothing_is_anchored(report, monkeypatch):
-    (report / "citations.txt").unlink()
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    pl = _publish.review_payload("9999")
-    assert pl["comments"] == []
-    assert _publish.flagged_citations("9999") is None
+def test_the_pr_text_is_neither_a_thread_nor_linked(report, gh):
+    write_report(report, verdict([FINDINGS[2]]))
+    _, body = post(gh)
+    assert gh.threads() == [] and "/blob/" not in body
+    assert "says every caller is updated" in body
 
 
-def test_the_degraded_body_does_not_claim_anchors_it_no_longer_has(
-    report, monkeypatch, capsys
-):
-    """The summary-only retry must drop the inline index, not just append to it.
-
-    build_review writes "N finding(s) posted inline, on the lines they are about".
-    That is true of the attempt GitHub refused and false of the one being sent, where
-    comments[] is empty. Left in place, the degraded review tells the reader that N
-    findings sit on lines that carry nothing, and then lists the same N again below --
-    the inverse of the silence this fallback exists to prevent. The older test for this
-    path asserts only that a retry happened, so it passes on the stale index alone.
-    """
-    sent = []
-
-    def _api(path, method="GET", body=None):
-        if method == "POST" and path.endswith("/reviews"):
-            sent.append(body)
-            if body.get("comments"):
-                return {"message": "line must be part of the diff"}
-            return {"html_url": "https://example/r/1"}
-        return {"state": "open", "merged_at": None, "head": {"sha": "f" * 40}}
-
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    monkeypatch.setattr(_publish, "_api", _api)
-    _publish.main(["9999", "--post"])
-    assert len(sent) == 2 and sent[1]["comments"] == []
-    anchored, degraded = sent[0]["body"], sent[1]["body"]
-    assert "posted inline, on the lines they are about" in anchored
-    assert (
-        "posted inline, on the lines they are about" not in degraded
-    ), "the degraded review still claims findings are inline"
-    # and the findings themselves are still in it, exactly once
-    assert "could not be attached to their lines" in degraded
-
-
-def test_a_hand_run_under_the_wrong_identity_refuses_to_post(
-    report, monkeypatch, capsys
-):
-    """Posting off ~/.git-credentials as someone other than ATOM_BOT_LOGIN is refused.
-
-    preflight.sh checks identity only when ATOM_BOT_TOKEN(_FILE) is set, so this path
-    has no other guard. The damage is not just a wrong author: the review carries a
-    dedup marker naming ATOM_BOT_LOGIN's account, so the bot later SKIPs a head that
-    account never posted for -- a review that is silently never published.
-    """
-    monkeypatch.setattr(_publish, "TOK_IS_FALLBACK", True)
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    posted = []
-
-    def _api(path, method="GET", body=None):
-        if path == "user":
-            return {"login": "someone-else"}
-        if method == "POST":
-            posted.append(body)
-        return {"state": "open", "merged_at": None, "head": {"sha": "f" * 40}}
-
-    monkeypatch.setattr(_publish, "_api", _api)
-    rc = _publish.main(["9999", "--post"])
-    assert posted == [], "a mismatched identity must not post at all"
-    assert rc == 1
-    out = capsys.readouterr().out
-    assert "someone-else" in out and _publish.BOT in out
-
-
-def test_a_refused_post_exits_non_zero(report, monkeypatch, capsys):
-    """A refusal the caller cannot see is a refusal that happens every run.
-
-    The likeliest refusal is a token that may post issue comments but not create
-    reviews: `Issues: write` without `Pull requests: write`. That fails both the
-    anchored and the summary-only attempt, so the degrade path cannot save it --
-    and if main() still returns 0, the step stays green while every card is lost.
-    """
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-
-    # Only the review POST is refused. Stubbing every call would make the gate skip on
-    # PR metadata instead, and a test that never reaches the code it names proves nothing.
-    def _refuse_reviews(path, method="GET", body=None):
-        if method == "POST" and path.endswith("/reviews"):
-            return {"message": "Resource not accessible by personal access token"}
-        return {"state": "open", "merged_at": None, "head": {"sha": "f" * 40}}
-
-    monkeypatch.setattr(_publish, "_api", _refuse_reviews)
-    rc = _publish.main(["9999", "--post"])
-    assert rc == 1
-    out = capsys.readouterr().out
-    assert "failed to post" in out
-    assert "not accessible" in out  # the API's own words reach the operator
-
-
-def test_a_marker_from_a_former_identity_still_counts(monkeypatch):
-    """A review that was posted does not become un-posted because the account changed.
-
-    The bot's account was suspended by GitHub seven days after it was created, so the
-    identity had to move. Dedup keys on a marker carrying the login: if only the current
-    one counts, the first run after a switch re-reviews every open PR and posts a second
-    card under the new name.
-    """
-    import _identity
-
-    old = _identity.KNOWN[1]  # an identity this bot used to speak as
-    assert old != _publish.BOT
-    monkeypatch.setattr(
-        _publish,
-        "_api",
-        lambda *a, **k: [{"body": f"<!-- {old} review pr=9999 head=abc -->"}],
-    )
-    assert _publish.already_posted("9999", "abc") is True
-
-
-def test_a_crashed_checker_is_not_a_clean_verdict(report, monkeypatch):
-    """A traceback in citations.txt must forbid anchoring, not permit it.
-
-    This is how it actually failed: check_citations.py raised NameError on every
-    invocation, run_one's `|| true` swallowed it, and the traceback was tee'd here.
-    An empty flagged-set then read as "nothing wrong with any citation", so every
-    finding anchored with no checking at all -- the precise failure the checker
-    exists to prevent, reached by the checker being broken.
-    """
-    (report / "citations.txt").write_text(
-        "Traceback (most recent call last):\n"
-        '  File "check_citations.py", line 205, in <module>\n'
-        "    sys.exit(main(sys.argv))\n"
-        "NameError: name 'tree_for' is not defined\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    assert _publish.flagged_citations("9999") is None
-    assert _publish.review_payload("9999")["comments"] == []
-
-
-def test_a_degraded_card_still_carries_its_verdict_line():
-    """The downgrade must not consume the `Review:` prefix.
-
-    `_publish` pulls the verdict with `_line_starting(card, "Review:")`. An earlier
-    downgrade rewrote that prefix into `Review (not independently refuted):`, so the
-    posted review carried no verdict line at all — severity() still worked (it matches
-    "Review" without the colon), so nothing internal noticed; only the reader lost
-    something. Found by @valar-cop in review.
-    """
-    card = "## T\n\nReview: 🔴 BLOCK\n\n🔴 bad\n"
-    degraded = (
-        card + "\nReview (not independently refuted): the refuter did not finish\n"
-    )
-    assert _publish._line_starting(degraded, "Review:") == "Review: 🔴 BLOCK"
-    assert (
-        "not independently refuted" in degraded
-    )  # the gate's admission is still there
-
-
-def test_a_degraded_card_keeps_its_red_severity():
-    """The refuter-timeout notice must not become the line severity() reads.
-
-    severity() takes the FIRST line starting with "Review", so a notice prepended above
-    the verdict makes a 🔴 BLOCK card report as 'ok' -- the high-severity path skipped on
-    exactly the runs that already degraded. Found by @valar-cop in review.
-    """
-    red = "## T\n\nReview: 🔴 BLOCK\n\n🔴 something bad\n"
-    note = "Review (not independently refuted): the refuter did not finish\n"
-    assert _publish.severity(red) == "high"
-    assert (
-        _publish.severity(red + "\n" + note) == "high"
-    ), "appended notice ate the verdict"
-    assert (
-        _publish.severity(note + red) == "ok"
-    ), "a prepended notice is what this guards"
-
-
-def test_the_summary_says_what_the_pr_does(report, monkeypatch):
-    """The card's bold one-sentence summary must reach the posted review.
-
-    SKILL.md requires that sentence and names its audience -- "a reviewer who has not
-    opened the diff" -- and the posted review is where that reader is. build_review
-    collected the title, the verdict lines, the findings and the index, and dropped it,
-    so every published review opened on a verdict with no statement of what was judged.
-    """
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    body = _publish.review_payload("9999")["body"]
-    what = next(l for l in CARD.split("\n") if l.startswith("**"))
-    assert what in body, "the posted review does not say what the PR does"
-
-
-def test_summary_indexes_every_anchored_finding(report, monkeypatch):
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    pl = _publish.review_payload("9999")
-    # an invisible finding must not read like a finding that was never made
-    assert "`atom/model_ops/moe.py:23`" in pl["body"]
-    assert "1 finding(s) posted inline" in pl["body"]
-
-
-def test_summary_carries_the_verdict_and_validation_lines(report, monkeypatch):
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    body = _publish.review_payload("9999")["body"]
-    assert "Review: ⚠️ NEEDS WORK" in body
-    assert "Validation (advisory): nothing ran here." in body
-    assert f"{_publish.BOT} review pr=9999 head=deadbeef" in body
-
-
-def test_summary_carries_the_coverage_verdict(report, monkeypatch):
-    """The coverage line must reach the posted review, not just card.md.
-
-    The gate reads card.md; build_review assembles what is posted. A verdict gated in
-    one copy and dropped from the other is a gate that reports success either way.
-    """
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    body = _publish.review_payload("9999")["body"]
-    assert (
-        "Coverage: 2 files / 66 added lines" in body
-    ), "the coverage verdict is computed and gated but never published"
-    # Above the findings: a reader who stops at the index must already know whether it
-    # is the whole diff or a sample of it.
-    assert body.index("Coverage:") < body.index("finding(s) posted inline")
-    # Some findings anchor here and some do not. The 0-of-N line belongs only to the
-    # all-or-nothing case: without this, `elif loose:` degrading to `if loose:` emits
-    # both blocks at once and every test stays green.
-    assert "could be anchored" not in body
-
-
-def test_the_coverage_line_publishes_as_the_card_writes_it(report, monkeypatch):
-    """The publisher must match the line the gate accepts, not a stricter form.
-
-    The gate matches on `strip().lower()`, and SKILL.md asks the card to carry
-    rules.txt's `  coverage: ...` line verbatim. The publisher must accept the same.
-    """
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    for written in (
-        "  coverage: 2 files / 66 added lines -- within one review pass",
-        "coverage: 2 files / 66 added lines -- within one review pass",
-        "   Coverage: 2 files / 66 added lines -- within one review pass",
-    ):
-        card = CARD.replace(
-            "Coverage: 2 files / 66 added lines -- within one review pass", written
-        )
-        (report / "card.md").write_text(card, encoding="utf-8")
-        body = _publish.review_payload("9999")["body"]
-        assert "2 files / 66 added lines" in body, f"dropped: {written!r}"
-
-
-def test_a_review_that_anchors_nothing_says_so(report, monkeypatch):
-    """0 of N anchored must be stated, not inferred from an absent block.
-
-    The summary names the anchored count only when there is one, so a review whose
-    findings all failed to anchor carried no inline comments and no notice of it.
-    """
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    unanchorable = CARD.replace(
-        "⚠️ atom/model_ops/moe.py:23 imports `_FLYDSL_USE_HERD` — **Author must** pin it.",
-        "⚠️ The workflow's cleanup step cannot fire — **Author must** drop the flag.",
-    ).replace("🔴 moe.py:22 and helper.py:7 — one of these citations was flagged.", "")
-    (report / "card.md").write_text(unanchorable, encoding="utf-8")
-    body = _publish.review_payload("9999")["body"]
+def test_a_review_that_anchors_nothing_says_so(report, gh):
+    gh.lines = set()
+    _, body = post(gh)
     assert "finding(s) posted inline" not in body
-    assert "0 of 2 finding(s) could be anchored" in body, (
-        "a review with findings and no anchors must say so -- silence reads as a "
-        "review that simply had nothing to attach"
+    assert "0 of 3 finding(s) are on a line of this diff" in body
+    assert body.count("_FLYDSL_USE_HERD") == 1, "each finding stated once"
+
+
+def test_a_long_review_is_cut_under_githubs_limit_and_says_so(report, gh):
+    many = [("elsewhere.py", i, "warn", "x" * 1900) for i in range(1, 60)]
+    carry = {"v": 1, "pr": 9999, "head": HEAD, "round": 1, "open": []}
+    write_report(report, verdict(many, carry=carry))
+    _, body = post(gh)
+    assert len(body) <= _panel.BODY_CAP
+    assert "more finding(s) are not shown" in body
+    assert _panel.carried(body) == carry, "the hidden block survives the cut"
+    assert f"{_publish.BOT} review pr=9999 head={HEAD}" in body
+
+
+def test_a_hundred_and_twenty_threads_with_the_longest_escaped_problems_fit(report, gh):
+    """Every finding a thread, each problem the longest the index shows and all of it
+    escaped five-fold (`&` is `&amp;`), the hidden block carrying them all: the index is
+    cut, after any full finding, and says so; the block and the marker are never cut."""
+    many = [("atom/x.py", i, "warn", "&" * 2000) for i in range(1, 121)]
+    v = verdict(many)
+    v["carry"] = {
+        "v": 1,
+        "pr": 9999,
+        "head": HEAD,
+        "round": 1,
+        "open": [_panel.carried_fields(f) for f in v["findings"]],
+    }
+    body = _publish.plan("9999", v)["body"]
+    assert len(body) <= _panel.BODY_CAP
+    assert "120 finding(s) posted inline" in body and "more, each on its thread" in body
+    assert _panel.carried(body) == v["carry"]
+    assert f"<!-- aiter-bot review pr=9999 head={HEAD} -->" in body
+
+
+def test_what_the_gate_lets_through_always_fits(report, gh):
+    """The gate passes a verdict whose head lines and uncuttable end take up to BODY_CAP
+    - NOTE_RESERVE; at exactly that, with many full findings and threads to cut, the
+    body still fits and says what it cut."""
+    many = [("atom/x.py", i, "warn", "& " * 900) for i in range(1, 41)]
+    many += [("elsewhere.py", i, "warn", "x" * 1900) for i in range(1, 41)]
+    v = verdict(many, still_open=["⚠️ `a.py:3` still. [r1.1.1]"])
+    fixed = len("\n\n".join([*_panel.head_lines(v), _panel.uncuttable(v)]))
+    v["notes"].append("n" * (_panel.BODY_CAP - _panel.NOTE_RESERVE - fixed - 2))
+    assert len("\n\n".join([*_panel.head_lines(v), _panel.uncuttable(v)])) == (
+        _panel.BODY_CAP - _panel.NOTE_RESERVE
+    )
+    inline = [f for f in v["findings"] if f["file"] == "atom/x.py"]
+    loose = [f for f in v["findings"] if f["file"] != "atom/x.py"]
+    body = _publish.build_body("9999", v, inline, loose)
+    assert len(body) <= _panel.BODY_CAP
+    assert (
+        "40 more finding(s) are not shown" in body
+        and "more, each on its thread" in body
     )
 
 
-def test_card_md_is_not_rewritten(report, monkeypatch):
+def test_a_body_that_cannot_fit_is_refused_not_posted_over_the_cap():
+    """capped never returns a body over BODY_CAP: with nothing left to cut it raises,
+    and do_post posts nothing."""
+    end = "x" * (_panel.BODY_CAP + 1)
+    with pytest.raises(_publish.TooLong):
+        _publish.capped("9999", ["Review: x"], [], [], end)
+    with pytest.raises(_publish.TooLong):
+        _publish.capped("9999", ["Review: x"], ["y" * 10], ["- z"], end)
+
+
+def test_an_over_long_payload_is_said_not_raised(report, gh, capsys):
+    write_report(report, verdict(FINDINGS, notes=["n" * (_panel.BODY_CAP + 1)]))
+    assert _publish.main(["9999", "--payload"]) == 0
+    assert "no payload: the review body is" in capsys.readouterr().out
+
+
+def test_an_over_long_review_deletes_its_pending_review(report, gh, capsys):
+    v = verdict(FINDINGS, notes=["n" * (_panel.BODY_CAP + 1)])
+    write_report(report, v)
+    assert _publish.main(["9999", "--post"]) == 1
+    assert not [c for c in gh.calls if c[1] == "pulls/9999/reviews/5/events"]
+    assert ("DELETE", "pulls/9999/reviews/5", None) in gh.calls
+    assert "over 60000: nothing was posted" in capsys.readouterr().out
+
+
+def test_full_findings_are_cut_before_the_index(report, gh):
+    """What has no thread is cut first, from the end; the index of the threads stays
+    whole while cutting full findings is enough."""
+    gh.lines = {("atom/x.py", i) for i in range(1, 4)}
+    many = [("atom/x.py", i, "warn", "a thread.") for i in range(1, 4)]
+    many += [("elsewhere.py", i, "warn", "x" * 1900) for i in range(1, 60)]
+    write_report(report, verdict(many))
+    _, body = post(gh)
+    assert len(body) <= _panel.BODY_CAP and "more finding(s) are not shown" in body
+    assert "3 finding(s) posted inline" in body and "each on its thread" not in body
+
+
+def test_a_path_is_quoted_in_its_permalink(report, gh):
+    write_report(report, verdict([("docs/a b#c.md", 3, "nit", "x.")]))
+    _, body = post(gh)
+    assert f"/blob/{AT}/docs/a%20b%23c.md#L3" in body
+
+
+def test_a_mention_in_a_finding_pings_nobody_in_the_index(report, gh):
+    write_report(report, verdict([("atom/model_ops/moe.py", 23, "warn", "ask @lead.")]))
+    _, body = post(gh)
+    assert "@lead" not in body and "@\u200dlead" in body
+
+
+# ------------------------------------------------------------ nothing half-posted
+
+
+def test_a_refused_submit_deletes_the_pending_review_and_exits_non_zero(
+    report, gh, capsys
+):
+    gh.submit_answer = {"message": "Resource not accessible by personal access token"}
+    gh.review_back = [{"id": 5, "state": "PENDING", "html_url": "u"}]
+    assert _publish.main(["9999", "--post"]) == 1
+    assert ("GET", "pulls/9999/reviews/5", None) in gh.calls, "read back first"
+    assert ("DELETE", "pulls/9999/reviews/5", None) in gh.calls
+    out = capsys.readouterr().out
+    assert "failed to post" in out and "not accessible" in out
+
+
+def test_a_submit_whose_answer_was_lost_but_landed_is_kept_and_posted(report, gh):
+    """GitHub submitted the review and the answer was lost: read back by its id, it is
+    submitted, so it is never deleted and the run says it posted."""
+    url = "https://github.com/x/pull/9999#review-5"
+    gh.submit_answer = None
+    gh.review_back = [None, {"id": 5, "state": "COMMENTED", "html_url": url}]
+    assert _publish.main(["9999", "--post"]) == 0
+    assert not [c for c in gh.calls if c[0] == "DELETE"]
+    assert [c[1] for c in gh.calls if c[0] == "GET"].count("pulls/9999/reviews/5") == 2
+
+
+def test_a_submit_answered_with_the_review_still_pending_is_not_posted(report, gh):
+    """A link is not a submitted review: the answer says PENDING, the read-back agrees,
+    and the review is deleted and the step fails."""
+    pending = {"id": 5, "state": "PENDING", "html_url": "https://github.com/x#review-5"}
+    gh.submit_answer = dict(pending)
+    gh.review_back = [dict(pending)]
+    assert _publish.main(["9999", "--post"]) == 1
+    assert ("DELETE", "pulls/9999/reviews/5", None) in gh.calls
+
+
+def test_a_submit_nobody_can_read_back_is_left_and_fails(report, gh, capsys):
+    """Neither the answer nor two read-backs: whether it went up is unknown, so it is
+    not deleted (a pending one is dropped by the next run) and the step fails."""
+    gh.submit_answer = None
+    assert _publish.main(["9999", "--post"]) == 1
+    assert not [c for c in gh.calls if c[0] == "DELETE"]
+    assert "whether it was submitted is unknown" in capsys.readouterr().out
+
+
+def test_a_review_github_will_not_open_posts_nothing(report, gh, capsys):
+    gh.open_answer = {"message": "Validation Failed"}
+    assert _publish.main(["9999", "--post"]) == 1
+    assert [c[0] for c in gh.writes()] == ["POST"]
+    assert "GitHub opened no review" in capsys.readouterr().out
+
+
+def bot_review(rid, state, head=HEAD, login="aiter-bot", body=""):
+    """A review as the REST API lists it: a submitted one has its time (a later id, a
+    later time), a pending one none."""
+    at = datetime.datetime(2026, 12, 1, tzinfo=datetime.timezone.utc)
+    at += datetime.timedelta(minutes=rid)
+    return {
+        "id": rid,
+        "state": state,
+        "commit_id": head,
+        "user": {"login": login},
+        "body": body,
+        "submitted_at": (
+            None if state == "PENDING" else at.strftime("%Y-%m-%dT%H:%M:%SZ")
+        ),
+    }
+
+
+def test_a_pending_review_left_behind_is_deleted_first(report, gh):
+    gh.reviews = [bot_review(3, "PENDING")]
+    post(gh)
+    writes = [c[:2] for c in gh.writes()]
+    assert writes[0] == ("DELETE", "pulls/9999/reviews/3")
+    assert writes[1] == ("POST", "pulls/9999/reviews")
+
+
+def test_only_the_bots_pending_review_is_deleted(report, gh):
+    """A submitted review is never deleted (GitHub refuses it too), and nobody else's
+    review is the bot's to delete; the pending one is found on any page."""
+    old = "e" * 40
+    gh.reviews = [bot_review(i, "COMMENTED", head=old) for i in range(10, 160)]
+    gh.reviews += [bot_review(7, "PENDING", login="someone"), bot_review(3, "PENDING")]
+    post(gh)
+    deleted = [c[1] for c in gh.calls if c[0] == "DELETE"]
+    assert deleted == ["pulls/9999/reviews/3"]
+
+
+# ------------------------------------------------------------ identity
+
+
+def test_a_token_of_another_account_posts_nothing(report, gh, capsys):
+    """A review under another account writes a marker the bot never earned, and the
+    bot then skips that head for good."""
+    gh.login = "someone-else"
+    assert _publish.main(["9999", "--post"]) == 1
+    assert gh.writes() == []
+    out = capsys.readouterr().out
+    assert "someone-else" in out and "aiter-bot" in out
+
+
+def test_the_identity_is_asked_of_githubs_user_endpoint(monkeypatch):
+    """/user is GitHub's, not the repository's: repos/<repo>/user is a 404, which read
+    as "no login" would refuse every post."""
+    urls = []
+    monkeypatch.setattr(
+        _publish, "_curl", lambda url, method, body: urls.append(url) or {"login": "x"}
+    )
+    assert _publish._user() == {"login": "x"}
+    assert urls == ["https://api.github.com/user"]
+
+
+def test_no_token_posts_nothing(report, gh, monkeypatch, capsys):
+    monkeypatch.setattr(_publish, "TOK", "")
+    assert _publish.main(["9999", "--post"]) == 1
+    assert gh.writes() == []
+    assert "no token" in capsys.readouterr().out
+
+
+def test_the_token_file_is_read_as_a_credential_store(tmp_path, monkeypatch):
+    """Each line a URL, the token the github.com password: not the first thing that
+    looks like a token, and not another host's."""
+    f = tmp_path / "creds"
+    f.write_text(
+        "# ghp_comment_not_a_token\n"
+        "https://bot:ghp_abc123@github.com\n"
+        "https://bot:ghp_elsewhere@gitlab.example.com\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("ATOM_BOT_TOKEN", raising=False)
+    monkeypatch.setenv("ATOM_BOT_TOKEN_FILE", str(f))
+    assert _publish._token() == "ghp_abc123"
+    monkeypatch.setenv("ATOM_BOT_TOKEN", "ghp_env")
+    assert _publish._token() == "ghp_env"
+
+
+def test_the_token_reaches_curl_on_stdin_not_its_command_line(monkeypatch):
+    seen = {}
+
+    def run(cmd, **kw):
+        seen.update(cmd=cmd, input=kw.get("input"))
+        return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(_publish, "TOK", "ghp_SECRET")
+    monkeypatch.setattr(_publish.subprocess, "run", run)
+    _publish._curl("https://api.github.com/user", "GET", None)
+    assert not any("ghp_SECRET" in a for a in seen["cmd"])
+    assert "@-" in seen["cmd"] and seen["input"] == "Authorization: token ghp_SECRET\n"
+
+
+def test_a_body_reaches_curl_in_a_file_not_its_command_line(monkeypatch):
+    """A review's body is the PR author's words and the whole card: on curl's command
+    line any process listing shows it, and a long one passes the kernel's argv cap."""
+    seen = {}
+
+    def run(cmd, **kw):
+        data = cmd[cmd.index("--data-binary") + 1]
+        seen.update(cmd=cmd, sent=pathlib.Path(data[1:]).read_text(encoding="utf-8"))
+        return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(_publish.subprocess, "run", run)
+    body = {"event": "COMMENT", "body": "Review: x " + "y" * 300000}
+    _publish._curl(
+        "https://api.github.com/repos/o/r/pulls/1/reviews/5/events", "POST", body
+    )
+    assert not any("Review: x" in a for a in seen["cmd"])
+    assert json.loads(seen["sent"]) == body
+
+
+# ------------------------------------------------------------ what is posted
+
+
+def test_the_verdict_and_severity_come_from_verdict_json_not_card_md(
+    report, gh, capsys
+):
+    red = verdict(FINDINGS, review="Review: 🔴 BLOCK — 1 Important, 0 Nit")
+    red.update(verdict="block", severity="high")
+    write_report(report, red)
+    forged = "Review: ✅ LGTM — nothing to fix\n" + _panel.render_card(red)
+    (report / "card.md").write_text(forged, encoding="utf-8")
+    _, body = post(gh)
+    assert body.split("\n")[0] == "Review: 🔴 BLOCK — 1 Important, 0 Nit"
+    assert "LGTM" not in body
+    assert "HIGH RISK" in capsys.readouterr().out
+
+
+def test_no_verdict_json_is_not_posted(report, gh):
+    (report / "verdict.json").unlink()
+    action, why = _publish.decide("9999")
+    assert action == "SKIP" and "verdict.json" in why
+
+
+def test_a_merged_pr_is_not_posted(report, gh):
+    gh.pull = {"state": "closed", "merged_at": "2026-12-01T00:00:00Z"}
+    assert _publish.decide("9999") == (
+        "SKIP",
+        "PR already merged (a follow-up is not a PR review)",
+    )
+
+
+def test_a_closed_pr_is_not_posted(report, gh):
+    gh.pull = {"state": "closed", "merged_at": None}
+    assert _publish.decide("9999") == (
+        "SKIP",
+        "PR already closed (a follow-up is not a PR review)",
+    )
+    assert _publish.main(["9999", "--post"]) == 0 and gh.writes() == []
+
+
+def test_the_summary_carries_every_line_and_ends_with_the_block(report, gh):
+    scope = "Scope: full -- PR #9999 at head dddddddddddd: 2 files +3 -1"
+    carry = {"v": 1, "pr": 9999, "head": HEAD, "round": 1, "open": []}
+    write_report(report, verdict(FINDINGS, scope=scope, carry=carry))
+    _, body = post(gh)
+    assert body.startswith("Review: ⚠️ NEEDS WORK")
+    assert f"**{VERDICT['what']}**" in body
+    assert body.index("Coverage:") < body.index("Scope:") < body.index("Validation")
+    assert body.index("Validation") < body.index("finding(s) posted inline")
+    assert f"<!-- aiter-bot review pr=9999 head={HEAD} -->" in body
+    assert body.rstrip().endswith(_panel.carry_line(carry))
+    assert _panel.carried(body) == carry
+
+
+def test_card_md_is_not_rewritten(report, gh):
     before = (report / "card.md").read_text(encoding="utf-8")
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    _publish.review_payload("9999")
+    post(gh)
     assert (report / "card.md").read_text(encoding="utf-8") == before
 
 
-def test_dedup_marker_is_looked_for_in_reviews_too(report, monkeypatch):
-    seen = []
-
-    def fake_api(path, method="GET", body=None):
-        seen.append(path)
-        if path.startswith("pulls/9999/reviews"):
-            return [{"body": "x <!-- rocm-atom-bot review pr=9999 head=abc -->"}]
-        return []
-
-    monkeypatch.setattr(_publish, "_api", fake_api)
-    assert _publish.already_posted("9999", "abc") is True
-    assert any(p.startswith("pulls/9999/reviews") for p in seen)
+# ------------------------------------------------------------ already posted
 
 
-# ------------------------------------------------------------ degrade to summary
+def test_the_bots_newest_review_at_this_head_is_found_on_any_page(report, gh):
+    gh.reviews = [bot_review(i, "COMMENTED", head="e" * 40) for i in range(150)]
+    gh.reviews.append(bot_review(999, "COMMENTED"))
+    assert _publish.decide("9999")[0] == "SKIP"
+    gh.reviews[-1] = bot_review(999, "PENDING")
+    assert _publish.decide("9999")[0] == "POST", "a pending review was never posted"
 
 
-def _refusing_api(reject_anchored=True):
-    """A fake API that refuses any review carrying comments[], as GitHub does when one
-    anchor names a line it will not accept."""
-    sent = []
-
-    def fake_api(path, method="GET", body=None):
-        if method != "POST":
-            return []
-        sent.append(body)
-        if reject_anchored and body.get("comments"):
-            return {
-                "message": "pull_request_review_thread.line must be part of the diff"
-            }
-        return {"html_url": "http://x/review"}
-
-    return fake_api, sent
-
-
-def test_a_refused_anchor_retries_the_same_review_without_anchors(
-    report, monkeypatch, capsys
-):
-    fake_api, sent = _refusing_api()
-    monkeypatch.setattr(_publish, "_api", fake_api)
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    _publish.main(["9999", "--post"])
-    assert len(sent) == 2, "the refusal must be retried, not given up on"
-    assert sent[0]["comments"] and sent[1]["comments"] == []
-    out = capsys.readouterr().out
-    assert "ANCHORS REFUSED -- folded into summary" in out
-    assert "✅" in out
-
-
-def test_the_degraded_review_still_carries_the_findings_it_could_not_anchor(
-    report, monkeypatch
-):
-    """The whole point: a review that silently sheds half its findings reads exactly like a
-    review that only had the other half."""
-    fake_api, sent = _refusing_api()
-    monkeypatch.setattr(_publish, "_api", fake_api)
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    _publish.main(["9999", "--post"])
-    folded = sent[1]["body"]
-    assert (
-        "_FLYDSL_USE_HERD" in folded
-    ), "the anchored finding vanished from the summary"
-    assert "atom/model_ops/moe.py:23" in folded
-    # and the findings that were never anchored are still there too
-    assert "elsewhere.py:900" in folded
-
-
-def test_a_review_with_no_anchors_is_not_retried_twice(report, monkeypatch):
-    """Nothing to degrade to: retrying an identical call just doubles a failure."""
-    (report / "citations.txt").unlink()  # -> nothing anchors
-    sent = []
-
-    def fake_api(path, method="GET", body=None):
-        if method != "POST":
-            return []
-        sent.append(body)
-        return {"message": "some other failure"}
-
-    monkeypatch.setattr(_publish, "_api", fake_api)
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    _publish.main(["9999", "--post"])
-    assert len(sent) == 1
-
-
-# ------------------------------------------------------------ range anchors
-#
-# 11 of 36 findings on a batch of real cards cite a span (`layernorm.py:1002-1012`) rather
-# than a line, and every one of them used to be anchored to the span's first line -- so the
-# reader saw a comment pinned to one line of a block the finding was about, which reads as a
-# claim about that line. Counted over this bot's own 221 archived findings the same shape is
-# 25 spans. The diff below has a file with TWO hunks precisely so the gap between them is
-# exercised: a span crossing it is the malformed range that fails the whole review.
-
-RANGE_DIFF = """diff --git a/atom/model_ops/layernorm.py b/atom/model_ops/layernorm.py
---- a/atom/model_ops/layernorm.py
-+++ b/atom/model_ops/layernorm.py
-@@ -100,4 +100,8 @@
- def fused_add_rmsnorm(x, residual, weight, eps):
-+    out = torch.empty_like(x)
-+    _launch(out, x, residual, weight, eps)
-+    return out
- 
- 
- def plain_rmsnorm(x, weight, eps):
-@@ -200,2 +200,3 @@
- context_at_200
-+added_at_201
- context_at_202
-"""
-
-RANGE_CARD = """## ATOM PR #8888 — spans
-
-Review: ⚠️ NEEDS WORK
-
-⚠️ [verified] `atom/model_ops/layernorm.py:101-104` allocates and launches without a `torch.cuda`
-🔴 atom/model_ops/layernorm.py:106-201 straddles the gap between the two hunks.
-📝 layernorm.py:5220 is real code this PR does not touch; `fused_add_rmsnorm` is nowhere near.
-📝 nosuchfile.py:12-20 names a file this diff never mentions.
-📝 [verified] layernorm.py:381 — 6 published tuning candidates, written as prose.
-
-_Independent refutation: 4 judged, 0 killed, 4 defended — cross-family._
-"""
-
-
-@pytest.fixture
-def range_report(tmp_path, monkeypatch):
-    d = tmp_path / "PR-8888"
-    d.mkdir()
-    (d / "card.md").write_text(RANGE_CARD, encoding="utf-8")
-    (d / "pr.diff").write_text(RANGE_DIFF, encoding="utf-8")
-    (d / "citations.txt").write_text(
-        "CITATIONS: every cited file:line resolves\n", encoding="utf-8"
-    )
-    (d / "pr_meta.json").write_text('{"headRefOid": "c0ffee1"}', encoding="utf-8")
-    monkeypatch.setattr(_publish, "REPORTS", tmp_path)
-    # REPO is read from the environment at import, and a box with GITHUB_REPOSITORY set
-    # would otherwise make the permalink assertions below pass or fail on the box, not on
-    # the code.
-    monkeypatch.setattr(_publish, "REPO", "ROCm/ATOM")
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: RANGE_DIFF)
-    return d
-
-
-def test_a_cited_span_anchors_the_span_not_its_first_line(range_report):
-    pl = _publish.review_payload("8888")
-    c = next(x for x in pl["comments"] if x.get("start_line") == 101)
-    assert (c["path"], c["start_line"], c["line"]) == (
-        "atom/model_ops/layernorm.py",
-        101,
-        104,
-    )
-    assert c["start_side"] == "RIGHT" and c["side"] == "RIGHT"
-
-
-def test_every_span_anchor_is_shaped_the_way_github_takes_one(range_report):
-    """start_line strictly below line, and a side named for each end. Any other shape is
-    refused, and a refusal takes the summary and every other comment down with it."""
-    for c in _publish.review_payload("8888")["comments"]:
-        if "start_line" in c:
-            assert c["start_line"] < c["line"], c
-            assert c["start_side"] == c["side"] == "RIGHT", c
-        else:
-            assert "start_side" not in c, c
-
-
-def test_a_span_straddling_two_hunks_degrades_to_the_line_that_is_in_the_diff(
-    range_report,
-):
-    """106 is in the first hunk, 201 in the second, and the lines between are in neither.
-    GitHub takes a span only inside one hunk -- so this anchors 106 alone rather than
-    sending a range that would fail the entire review."""
-    c = [x for x in _publish.review_payload("8888")["comments"] if x["line"] == 106]
-    assert len(c) == 1 and "start_line" not in c[0]
-
-
-def test_a_partly_anchorable_span_is_not_dropped(range_report):
-    """The rule is fall back, not discard: a finding whose citation is wider than the diff
-    is still a finding about code in the diff."""
-    bodies = [c["body"] for c in _publish.review_payload("8888")["comments"]]
-    assert any("straddles the gap" in b for b in bodies)
-
-
-def test_the_summary_index_names_the_span(range_report):
-    body = _publish.review_payload("8888")["body"]
-    assert "`atom/model_ops/layernorm.py:101-104`" in body
-
-
-def test_a_span_in_prose_is_not_read_as_a_range(range_report):
-    """A real card wrote `flash_kda.py:381 — 6 published tuning candidates`. Read loosely
-    that is the backwards span 381..6, which GitHub refuses -- and the refusal is not of
-    that comment but of the whole review."""
-    cites = _publish.citations("📝 layernorm.py:381 — 6 published tuning candidates.")
-    assert ("layernorm.py", 381, 381) in cites
-    assert not [c for c in cites if c[2] != c[1]]
-
-
-def test_a_span_is_not_also_counted_as_its_own_first_line(range_report):
-    assert _publish.citations("⚠️ a/b/c.py:10-20 and d.py:4") == [
-        ("a/b/c.py", 10, 20),
-        ("d.py", 4, 4),
+def test_a_head_the_pr_returns_to_is_posted(report, gh, tmp_path):
+    """H1 reviewed (round 1), H2 reviewed (round 2), the PR back at H1: the bot's newest
+    review is H2's, so H1 is not already reviewed -- by the rule fetch.sh decided it
+    with before any agent ran (scope.json `reviewed`, False), and by publish's, asked
+    of GitHub's rows: the round-3 review runs and is posted, never run and dropped."""
+    gh.reviews = [
+        bot_review(1, "COMMENTED", head=HEAD),
+        bot_review(2, "COMMENTED", head="e" * 40),
     ]
+    assert _publish.decide("9999") == ("POST", "postable")
+    as_saved = [dict(r, user=r["user"]["login"]) for r in gh.reviews]  # reviews.jsonl
+    assert _scope.reviewed(HEAD, as_saved) is False
+    # Round 3 posted at H1: asked again at H1, it is already reviewed, by both rules.
+    gh.reviews.append(bot_review(3, "COMMENTED", head=HEAD))
+    assert _publish.decide("9999")[0] == "SKIP"
+    as_saved = [dict(r, user=r["user"]["login"]) for r in gh.reviews]
+    assert _scope.reviewed(HEAD, as_saved) is True
 
 
-# ------------------------------------------------------------ permalinks
+@pytest.mark.parametrize("who", ["aiter-bot", "stranger", _identity.KNOWN[1]])
+def test_no_text_decides_already_reviewed(report, gh, who):
+    """A marker is text: in a stranger's review, a former bot login's, or an issue
+    comment by anyone -- the bot's own included -- it does not stop the review. Only
+    the bot's submitted review at this head does, and comments are not read at all."""
+    body = f"<!-- aiter-bot review pr=9999 head={HEAD} -->"
+    gh.comments = [{"user": {"login": who}, "body": body}]
+    if who != "aiter-bot":
+        gh.reviews = [bot_review(1, "COMMENTED", login=who, body=body)]
+    assert _publish.decide("9999")[0] == "POST"
+    assert not [c for c in gh.calls if c[1].startswith("issues/")]
 
 
-def test_a_line_outside_the_diff_gets_a_permalink_pinned_to_the_head_sha(range_report):
-    body = _publish.review_payload("8888")["body"]
-    assert (
-        "https://github.com/ROCm/ATOM/blob/c0ffee1/atom/model_ops/layernorm.py#L5220"
-        in body
-    )
-
-
-def test_a_span_outside_the_diff_links_the_whole_span(range_report):
-    """`#L a -L b` -- the same reason the anchor is a span: the finding is about the block."""
-    monkeypatch_free = _publish.permalink(
-        "atom/model_ops/layernorm.py", 300, 320, "c0ffee1"
-    )
-    assert monkeypatch_free.endswith("#L300-L320")
-
-
-def test_the_permalink_is_in_addition_to_the_human_readable_citation(range_report):
-    body = _publish.review_payload("8888")["body"]
-    assert "layernorm.py:5220 is real code this PR does not touch" in body
-
-
-def test_the_url_sits_alone_on_its_line_so_github_can_expand_it(range_report):
-    """GitHub renders a bare blob permalink as the code it names only when nothing else
-    shares the line. Inside the sentence it is just a shortened link."""
-    body = _publish.review_payload("8888")["body"]
-    url = "https://github.com/ROCm/ATOM/blob/c0ffee1/atom/model_ops/layernorm.py#L5220"
-    assert [l for l in body.split("\n") if l.strip() == url]
-
-
-def test_an_unresolvable_path_gets_no_permalink(range_report):
-    """nosuchfile.py is in no hunk, so there is nothing to build a blob URL from but the
-    citation's own guess at a path. A link to the wrong code is worse than no link."""
-    body = _publish.review_payload("8888")["body"]
-    assert "nosuchfile.py:12-20" in body  # the finding's text is kept
-    assert "blob/c0ffee1/nosuchfile.py" not in body
-
-
-def test_a_flagged_citation_earns_no_permalink_either(report, monkeypatch):
-    """Same gate as anchoring, same reason: the checker said this finding's pointing is
-    unreliable, and a link the reader follows is where that costs the most."""
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    body = _publish.review_payload("9999")["body"]
-    assert "helper.py:7" in body
-    assert "/blob/deadbeef/" not in body
-
-
-def test_no_citation_check_means_no_permalinks_either(report, monkeypatch):
-    (report / "citations.txt").unlink()
-    monkeypatch.setattr(_publish, "_api_raw", lambda *a, **k: DIFF)
-    pl = _publish.review_payload("9999")
-    assert pl["comments"] == []
-    assert "/blob/" not in pl["body"]
-
-
-# ------------------------------------------------------------ a refused RANGE degrades
-
-
-def test_a_refused_range_review_degrades_and_keeps_the_findings_text(
-    range_report, monkeypatch, capsys
+@pytest.mark.parametrize("broken", ["reviews", "pull"])
+def test_what_cannot_be_read_posts_nothing_and_is_reported(
+    report, gh, broken, tmp_path, monkeypatch, capsys
 ):
-    """A malformed span is a new way to fail an all-or-nothing call. The fallback must catch
-    it like any other refusal, and the span's finding must survive into the summary -- a
-    review that sheds it reads exactly like a review that never made it."""
-    fake_api, sent = _refusing_api()
-    monkeypatch.setattr(_publish, "_api", fake_api)
-    _publish.main(["8888", "--post"])
-    assert len(sent) == 2
-    assert sent[0]["comments"] and sent[1]["comments"] == []
-    folded = sent[1]["body"]
-    assert "allocates and launches" in folded, "the span's finding vanished"
-    assert (
-        "`atom/model_ops/layernorm.py:101-104`" in folded
-    ), "folded as a line, not a span"
-    assert "ANCHORS REFUSED -- folded into summary" in capsys.readouterr().out
+    """A page of the reviews, or the PR's state, that does not come back: nobody can
+    say whether this head was posted or the PR is open, so nothing is posted, the step
+    fails, and the status file tells _notify.py why."""
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    if broken == "reviews":
+        gh.unreadable = {"pulls/9999/reviews"}
+    else:
+        gh.pull = {"message": "Server Error"}
+    assert _publish.main(["9999", "--post"]) == 1
+    assert gh.writes() == []
+    status = (tmp_path / ".atom-review-status").read_text(encoding="utf-8")
+    assert status.startswith("flow\t_publish.py posted nothing: #9999: ")
+    assert "posted nothing" in status and "❌" in capsys.readouterr().out
 
 
-def test_a_collapsed_span_leaves_no_dangling_tail_in_the_index(range_report):
-    """The straddling finding cites `:106-201` and anchors 106 alone, so the citation the
-    index strips is `:106` -- which used to leave the line opening with a bare "-201". Found
-    on a real ATOM card (`prefill_delayer.py:563-569`, anchored at 563) the first time this
-    ran over one."""
-    body = _publish.review_payload("8888")["body"]
-    assert "— -201" not in body and "— -" not in body
+def test_the_summary_lists_what_is_still_open_and_closed_apart(report, gh):
+    still = ["⚠️ `a.py:3` a.py drops the guard. [r0.9.1]"]
+    closed = ["⚠️ `b.py:4` b.py leaks. [r0.9.2] — fixed at head"]
+    write_report(report, verdict(FINDINGS, still_open=still, closed=closed))
+    _, body = post(gh)
+    assert body.index(_panel.STILL_OPEN) < body.index("[r0.9.1]")
+    assert body.index("[r0.9.1]") < body.index(_panel.CLOSED) < body.index("[r0.9.2]")
+    assert body.index("[r0.9.2]") < body.index("<!-- aiter-bot review")

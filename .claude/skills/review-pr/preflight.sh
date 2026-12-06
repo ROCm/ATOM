@@ -6,51 +6,57 @@
 # Run it as the same user the runner runs as (claude-glm config is per-user).
 set -uo pipefail
 S="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # the review-pr skill dir
+# The sandbox it opens below is in a run's slice, as a review's are: so this runs as a
+# run (_run.sh) wherever one starts (a scope of the user manager). Where none does, the sandbox lines are
+# red, as they must be, and say why.
+if [ -z "${REVIEW_PR_RUN:-}" ] && systemd-run --user --scope --quiet --collect -- true >/dev/null 2>&1; then
+  exec bash "$S/_run.sh" bash "$S/preflight.sh" "$@"
+fi
 ok=0; bad=0
+. "$S/_run_lib.sh"   # preflight_prompts, and the sandbox _sandbox.sh builds
 chk() { if eval "$2" >/dev/null 2>&1; then echo "  ✅ $1"; ok=$((ok+1)); else echo "  ❌ $1 — $3"; bad=$((bad+1)); fi; }
 
 echo "=== atom-review-bot runner preflight (user=$(whoami)) ==="
 
 echo "[skill scripts present]"
-for s in fetch.sh triage.py render.sh run_one.sh _lib.py _gates.py _collect.py _publish.py _notify.py _apply_refutation.py; do
+for s in fetch.sh _fetch_lib.sh triage.py _scope.py render.sh run_one.sh _run.sh _run_lib.sh _collect.py _publish.py _notify.py _panel.py _atom_triage.py _asof.py _sandbox.sh _sandbox_run.py _sandbox_net.py; do
   chk "$s present" "[ -f '$S/$s' ]" "missing $S/$s"
 done
 
 echo "[check_prompts]"
 # Drift is two of check_prompts' checks; naming them all "drift" sends the reader to
 # regenerate files that were never the problem. Print what it said.
-# >>> preflight-prompt-gate (selftest extracts and runs this block verbatim)
-if _cp="$(python3 "$S/check_prompts.py" 2>&1)"; then echo "  ✅ check_prompts.py passes (prompts verbatim, guards wired)"; ok=$((ok+1));
-else
-  # Same fallback as run_one.sh's prompt-gate. A refusal with no output at all, or with
-  # only blank lines (`raise SystemExit(7)`), used to print "refused:" and then nothing --
-  # the empty reason this change exists to remove, one file over.
-  _why="$(printf '%s\n' "$_cp" | grep -m3 '^❌' || true)"
-  [ -n "$_why" ] || _why="$(printf '%s\n' "$_cp" | grep -v '^$' | tail -3 || true)"
-  echo "  ❌ check_prompts.py refused:"
-  printf '%s\n' "${_why:-no output; run it by hand}" | sed 's/^/     /'
-  bad=$((bad+1))
-fi
-# <<< preflight-prompt-gate
+preflight_prompts "$S"
 
 echo "[tooling guards]"
+# Its sandbox suites run real bounded sandboxes: a runner that cannot open one is red here.
 st=$(bash "$S/selftest.sh" 2>&1); st_rc=$?
 if [ "$st_rc" -eq 0 ]; then
-  echo "  ✅ guards hold -- $(printf '%s\n' "$st" | tail -1 | tr -d '=' | sed 's/^ *//')"; ok=$((ok+1))
+  echo "  ✅ guards hold (selftest.sh, the sandbox's bounds included)"; ok=$((ok+1))
 else
-  echo "  ❌ selftest.sh failed — run it directly to see which guard broke"; bad=$((bad+1))
+  # A check that did not run is not a check that passed: all selftest said, as it said it.
+  echo "  ❌ selftest.sh failed (exit $st_rc); what it said:"; printf '%s\n' "$st"; bad=$((bad+1))
 fi
-# A check that did not run is not a check that passed. selftest says out loud when it has to
-# skip one; suppressing its output here would turn that back into the silent green this whole
-# exercise exists to remove.
-printf '%s\n' "$st" | grep '⚠' | sed 's/^[[:space:]]*/     /'
 
 echo "[runtime]"
 chk "python3 available" "command -v python3" "install python3"
 chk "git available" "command -v git" "install git"
+chk "git merges two commits without a worktree (merge-tree --write-tree, git 2.38+)" \
+    "git -C '$S' merge-tree --write-tree HEAD HEAD" \
+    "fetch.sh decides whether a PR still merges into its base with git merge-tree --write-tree: install git 2.38 or later"
+# Run, not read from --help: the two commands _scope.py runs, on this checkout's HEAD.
+chk "git reads attributes from a commit (check-attr --source)" \
+    "git -C '$S' check-attr --source=HEAD review-depth -- x" \
+    "_scope.py reads review-depth at the merge base with git check-attr --source: install a git that has it (RUNNER-SETUP.md)"
+chk "git diffs with a commit's attributes (--attr-source)" \
+    "git -C '$S' --attr-source=HEAD diff --numstat HEAD HEAD" \
+    "_scope.py and fetch.sh read numstat with the merge base's attributes (git --attr-source): install a git that has it (RUNNER-SETUP.md)"
 chk "curl available" "command -v curl" "install curl"
 chk "gh available" "command -v gh" "install GitHub CLI (gh) — fetch.sh Step 1 calls it"
 chk "gh knows baseRefOid (recent enough)" "gh pr view --help 2>&1 | grep -q baseRefOid" "gh too old: 'gh pr view --json ...,baseRefOid' fails and fetch.sh aborts at Step 1 (seen on gh 2.23.0). Install a current gh (>= 2.24)."
+chk "gh pages into one JSON array (api --paginate --slurp)" \
+    "gh api --paginate --slurp rate_limit" \
+    "fetch.sh reads the PR's reviews with gh api graphql --paginate --slurp: install a gh that has --slurp (RUNNER-SETUP.md)"
 
 echo "[headless agent + model endpoint]"
 if [ -n "${ATOM_REVIEW_AGENT:-}" ]; then
@@ -75,28 +81,72 @@ else
   fi
 fi
 
+echo "[agent sandbox]"
+# run_one.sh refuses to start an agent outside its sandbox (_sandbox.sh), and refuses a
+# sandbox its cgroup does not bound (_sandbox_run.py), so a box that fails any line here
+# runs no review at all (RUNNER-SETUP.md 'Agent sandbox'). After bwrap, three lines are
+# what the bound needs, each checked the way RUNNER-SETUP.md says to check it by hand;
+# then one is built, as run_one does -- which is where memory and pids delegated to the
+# user manager is shown, by _sandbox_run.py reading its own scope's limits back -- and
+# each configured agent started inside it: an agent installed or configured outside the
+# system directories needs ATOM_SANDBOX_RO. selftest.sh above showed each bound enforced.
+_uid=$(id -u)
+chk "bwrap available ($(bwrap --version 2>/dev/null || echo none))" "command -v bwrap" \
+    "install bubblewrap (>= 0.4): every finder and verifier runs in its own bwrap sandbox"
+chk "cgroup v2 unified hierarchy (stat -fc %T /sys/fs/cgroup: $(stat -fc %T /sys/fs/cgroup 2>/dev/null))" \
+    '[ "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs ]' \
+    "this box mounts cgroup v1, where no unprivileged sandbox can be bounded: boot the host with systemd.unified_cgroup_hierarchy=1"
+chk "a systemd user manager answers (253 or later)" \
+    "systemctl --user show-environment" \
+    "no user manager for $(id -un): enable linger (below), and give the runner XDG_RUNTIME_DIR=/run/user/$_uid in its .env"
+chk "linger is on for $(id -un) (/var/lib/systemd/linger/$(id -un))" \
+    "[ -e '/var/lib/systemd/linger/$(id -un)' ]" \
+    "sudo loginctl enable-linger $(id -un): the runner runs outside any login session, and only linger keeps its user manager up"
+# A run SIGKILLed (the job's hard cap) ended nothing: its slice is stopped here, as at
+# the start of the next run (sandbox_sweep).
+sandbox_sweep
+_sbx_dir=$(mktemp -d)
+if sandbox_env; then
+  sandbox_argv "$_sbx_dir" "$(git -C "$S" rev-parse --show-toplevel)" 60
+  chk "a bounded sandbox opens (its cgroup scope, with memory and pids delegated; user, pid and mount namespaces)" 'sandbox_ok true' \
+      "run the SBX line of _sandbox.sh by hand to see why: the cgroup line above, the user manager not delegated memory and pids (systemd 249 or later delegates both to user@.service by default; an older one, or a drop-in without Delegate=memory pids, does not), a systemd older than 253 (no OOMPolicy for a scope: memory.oom.group stays 0), systemd-run, unshare (unprivileged user namespaces: kernel.unprivileged_userns_clone=1; AppArmor's apparmor_restrict_unprivileged_userns=0; a container needs a seccomp profile that permits them), or bwrap (a path in ATOM_SANDBOX_RO that does not exist)"
+  for _a in "${ATOM_REVIEW_AGENT:-claude-glm}" ${ATOM_REVIEW_REFUTER_AGENT:+"$ATOM_REVIEW_REFUTER_AGENT"}; do
+    chk "agent starts inside the sandbox ($_a --version)" 'sandbox_ok "$_a" --version' \
+        "$_a does not start in the sandbox: bind where it is installed and configured with ATOM_SANDBOX_RO, or raise ATOM_SANDBOX_MEMORY / ATOM_SANDBOX_TASKS"
+  done
+else
+  echo "  ❌ the sandbox has no environment to start from (HOME unset or /)"; bad=$((bad+1))
+fi
+rm -rf "$_sbx_dir" "$_sbx_dir.status"
+
 echo "[persistence]"
 # Match the runner registered for THIS repo. A box registered for several repos lists several
 # units, and checking whichever sorts first can report green for someone else's runner -- or red
 # for a correctly installed one. Fall back to the user scope, where svc.sh puts it without sudo.
-# `show -p Restart` is parsed rather than `--value`, which needs systemd >= 230.
+# Each value is systemctl's own (`show --property ... --value`), never a column cut from
+# a listing: the Id of each loaded unit the pattern names, then the first one's Restart.
+runner_unit() {  # [--user]: the Id of the first loaded unit actions.runner.*ATOM* names
+  local u
+  while IFS= read -r u; do
+    if [ -n "$u" ]; then echo "$u"; return; fi
+  done < <(systemctl "$@" show --property=Id --value 'actions.runner.*ATOM*' 2>/dev/null)
+}
 scope=""
-svc=$(systemctl list-unit-files 'actions.runner.*ATOM*' --no-legend 2>/dev/null | awk '{print $1; exit}')
+svc=$(runner_unit)
 if [ -z "$svc" ]; then
-  svc=$(systemctl --user list-unit-files 'actions.runner.*ATOM*' --no-legend 2>/dev/null | awk '{print $1; exit}')
+  svc=$(runner_unit --user)
   [ -n "$svc" ] && scope="--user"
 fi
 [ -n "$svc" ] && echo "     unit: $svc${scope:+ (user scope)}"
 chk "runner is a systemd service (survives reboot and crash)" \
-    "[ -n \"$svc\" ] && systemctl $scope is-enabled \"$svc\" >/dev/null 2>&1 && [ \"\$(systemctl $scope show -p Restart \"$svc\" 2>/dev/null | cut -d= -f2)\" = always ]" \
+    "[ -n \"$svc\" ] && systemctl $scope is-enabled \"$svc\" >/dev/null 2>&1 && [ \"\$(systemctl $scope show --property=Restart --value \"$svc\" 2>/dev/null)\" = always ]" \
     "a hand-started runner dies on the next reboot; the job then sits in 'queued' with no failure and no notification -- install it (sudo ./svc.sh install <user>) and add the Restart=always drop-in (RUNNER-SETUP.md section 5)"
 
 echo "[publish identity]"
-tok=""
-[ -n "${ATOM_BOT_TOKEN:-}" ] && tok="$ATOM_BOT_TOKEN"
-[ -z "$tok" ] && [ -n "${ATOM_BOT_TOKEN_FILE:-}" ] && tok="$(grep -oE '(ghp_|github_pat_)[A-Za-z0-9_]+' "${ATOM_BOT_TOKEN_FILE}" 2>/dev/null | tail -1)"
-if [ -n "$tok" ]; then
-  who="$(curl -s -m 12 -H "Authorization: token $tok" https://api.github.com/user 2>/dev/null | python3 -c 'import sys,json;print(json.load(sys.stdin).get("login",""))' 2>/dev/null)"
+# _publish.py's own token and its own question to GitHub: the token is read from the
+# credential store as _publish.py reads it, and never put on a command line.
+if [ -n "${ATOM_BOT_TOKEN:-}${ATOM_BOT_TOKEN_FILE:-}" ]; then
+  who="$(cd "$S" && python3 -c 'import _publish; print(((_publish._user() or {}).get("login") or "") if _publish.TOK else "")' 2>/dev/null)"
   chk "bot token valid (identity=${who:-?})" "[ -n '$who' ]" "ATOM_BOT_TOKEN(_FILE) invalid"
   # PYTHONPATH, because RUNNER-SETUP section 6 documents running this from the repo root,
   # where the import fails and `want` silently degrades to the default -- firing the

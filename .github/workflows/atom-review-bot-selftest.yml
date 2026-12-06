@@ -10,11 +10,14 @@ on:
       - '.claude/skills/review-pr/**'
       - '.claude/skills/validate-atom-pr/**'
       - '.github/workflows/atom-review-bot*.yml'
+      - 'REVIEW.md'
   push:
     branches: [main]
     paths:
       - '.claude/skills/review-pr/**'
       - '.claude/skills/validate-atom-pr/**'
+      - '.github/workflows/atom-review-bot*.yml'
+      - 'REVIEW.md'
 
 permissions:
   contents: read
@@ -26,20 +29,47 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          # No fetch-depth: this lane reads no history. It was 0 for check_prompts.py,
-          # which used to resolve the repo root via git and no longer calls git at all.
+          # The whole history: selftest.sh's license-header check reads the files this
+          # branch adds, against its merge base with main (git diff --diff-filter=A).
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install test deps
-        run: python3 -m pip install --quiet pytest jsonschema
+        run: python3 -m pip install --quiet pytest jsonschema pyyaml
+
+      # The panel's shell test and the bounds test run the review agents' real sandbox
+      # (_sandbox.sh), as the runner does, and so need what a runner needs (RUNNER-SETUP.md
+      # 'Agent sandbox'): bubblewrap, unprivileged user namespaces (from 24.04 AppArmor
+      # refuses them), and a systemd user manager on cgroup v2 with memory and pids
+      # delegated, kept up by linger, for each sandbox's bounded scope. Then prove a bounded
+      # one opens: a lane where it cannot fails those tests instead of skipping them.
+      - name: Agent sandbox (bubblewrap, a bounded cgroup scope)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends bubblewrap dbus-user-session
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          stat -fc %T /sys/fs/cgroup
+          systemctl --version | head -1
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          cat "/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers"
+          # A sandbox opens only in a run's slice (_run.sh), as a review's do.
+          bash .claude/skills/review-pr/_run.sh bash -c '
+            . .claude/skills/review-pr/_sandbox.sh
+            sandbox_env
+            own=$(mktemp -d)
+            sandbox_argv "$own" "$PWD" 60
+            sandbox_ok true || { echo "outcome: $(sandbox_outcome "$SBX_STATUS")"; exit 1; }'
 
       - name: check_prompts passes
         run: python3 .claude/skills/review-pr/check_prompts.py
 
-      - name: MAPPING.md matches the deriver
-        run: |
-          python3 .claude/skills/review-pr/triage.py mapping > /tmp/mapping.md
-          diff /tmp/mapping.md .claude/skills/review-pr/MAPPING.md
+      - name: rules.md and MAPPING.md are their renders
+        run: python3 .claude/skills/review-pr/triage.py rendered
 
       - name: Lint the skill for real errors
         run: |

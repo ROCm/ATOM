@@ -1,12 +1,16 @@
 # Prompt templates
 
-Placeholders: `{{PR}}` `{{TITLE}}` `{{WORK}}` `{{SKILL}}` `{{PROJ}}`
+Placeholders: `{{PR}}` `{{TITLE}}` `{{WORK}}` `{{SKILL}}` `{{PROJ}}`, and `{{LENS}}` /
+`{{VOTER}}` that `run_one.sh` sets for each finder and verifier.
 
-Two of them, matching the one split SKILL.md requires (Step 7.7 goes to a reader who has not
-seen your reasoning):
+Two of them, matching the one split SKILL.md requires (Step 7.7 goes to readers who have not
+seen the finders' reasoning):
 
-- `worker.md` — the main agent, Step 1b → Step 8
-- `refuter.md` — Step 7.7, a fresh agent, writes `independent.txt`
+- `worker.md` — a finder, Step 1b → Step 8's files, with a primary lens when several run
+  at once (`ATOM_REVIEW_FINDERS`, one by default)
+- `refuter.md` — a Step 7.7 verifier, a fresh agent in its own seat, writes `ballot.jsonl`
+  there (`ATOM_REVIEW_VERIFIERS` seats, one by default); `_panel.py` posts a finding on a
+  majority of the seats
 
 ## One principle: quote the source, do not paraphrase
 
@@ -15,9 +19,10 @@ Output rules and the good/bad finding examples; refuter pastes the full Step 7.7
 rather than restating them in my own words. **Paraphrase is where drift gets in.**
 
 Hit three times:
-1. The main flow was once split into 3 agents, while SKILL.md says `Run Steps 1–7 internally`.
+1. The main flow was once split into 3 agents by step, while SKILL.md says `Run Steps 1–7
+   internally`. Each finder now runs all of it; only its primary lens differs.
 2. Step 7.7 was once changed to "one file per finding + UPHELD/WEAKENED/WITHDRAWN three-way",
-   while the text asks only for `independent.txt`, one line each `SURVIVED|KILLED`. The extra
+   while the text asked only for one `SURVIVED|KILLED` per finding. The extra
    WEAKENED invented a "downgrade" action the skill does not have, and the card's mitigation
    phrasing came from it.
 3. On finding length, I wrote "glance at the examples' magnitude" — a soft phrase. Findings

@@ -71,15 +71,24 @@ def drive(mod, scn):
 
     with tempfile.NamedTemporaryFile("w+", suffix=".out", delete=False) as fh:
         out_path = fh.name
-    env = {"AUTHORIZED": "true", "PR": "42", "GITHUB_REPOSITORY": REPO,
+    env = {"AUTHORIZED": "true", "COMMENTER": "dev", "PR": "42", "GITHUB_REPOSITORY": REPO,
            "GITHUB_RUN_ID": str(OWN_RUN), "OWNER_OVERRIDE": "", "GITHUB_OUTPUT": out_path}
     env.update(scn.get("env", {}))
 
     buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        rec["ok"], rec["verdict"] = mod.run(
-            Fake("gh-token", "bot-token"), env, now=NOW,
-            sleep=lambda s: rec.__setitem__("slept", rec["slept"] + s))
+    # The login the bot speaks as now is the job's ATOM_BOT_LOGIN (_identity.login).
+    saved = os.environ.get("ATOM_BOT_LOGIN")
+    os.environ["ATOM_BOT_LOGIN"] = scn.get("bot_login", "aiter-bot")
+    try:
+        with contextlib.redirect_stdout(buf):
+            rec["ok"], rec["verdict"] = mod.run(
+                Fake("gh-token", "bot-token"), env, now=NOW,
+                sleep=lambda s: rec.__setitem__("slept", rec["slept"] + s))
+    finally:
+        if saved is None:
+            os.environ.pop("ATOM_BOT_LOGIN", None)
+        else:
+            os.environ["ATOM_BOT_LOGIN"] = saved
     for line in buf.getvalue().splitlines():
         if line.startswith("::notice::"):
             rec["notices"].append(line[10:])
@@ -188,6 +197,31 @@ CASES = [
          (r["gets"] == 0, "called the API for a request it had already refused"),
      ]),
 
+    # The bot's own cards hold the trigger phrase: a comment by any login it has spoken as
+    # (KNOWN, compared as GitHub compares logins) never starts a review, authorized or not.
+    *[("refuses a comment by %s, a login the bot has spoken as" % who,
+       dict(busy(1, 2), env={"COMMENTER": who}),
+       lambda r: [
+           (r["ok"] is False, "let the bot's own comment start a review"),
+           ("ok=false" in r["output_file"], "told the workflow to proceed"),
+           (not r["posts"], "answered its own comment"),
+           (r["gets"] == 0, "called the API for a request it had already refused"),
+       ]) for who in ("aiter-bot", "ROCm-Atom-Bot", "atom-bot")],
+
+    ("refuses a comment by the login the bot speaks as now, KNOWN or not",
+     dict(busy(0, 0), env={"COMMENTER": "New-Bot"}, bot_login="new-bot"),
+     lambda r: [
+         (r["ok"] is False, "let the bot's own comment start a review"),
+         (not r["posts"], "answered its own comment"),
+     ]),
+
+    ("refuses a request that names no commenter",
+     dict(busy(0, 0), env={"COMMENTER": ""}),
+     lambda r: [
+         (r["ok"] is False, "took a comment nobody wrote for someone else's"),
+         (r["gets"] == 0, "called the API for a request it had already refused"),
+     ]),
+
     ("pages the override owner when the repo sets one",
      dict(busy(0, 3, waited=45), env={"OWNER_OVERRIDE": "  gyohuangxin  "}),
      lambda r: [
@@ -255,6 +289,15 @@ MUTANTS = [
     ("skipping its own run",
      'if run["id"] == own_run_id:', "if False:",
      "does not count its own run"),
+    ("refusing the bot's own comments",
+     "if not who or _identity.is_self(who):", "if not who:",
+     "refuses a comment by ROCm-Atom-Bot, a login the bot has spoken as"),
+    ("refusing the login the bot speaks as now",
+     "if not who or _identity.is_self(who):", "if not who:",
+     "refuses a comment by the login the bot speaks as now, KNOWN or not"),
+    ("refusing a request with no commenter",
+     "if not who or _identity.is_self(who):", "if _identity.is_self(who):",
+     "refuses a request that names no commenter"),
     ("the authorization short-circuit",
      'if (env.get("AUTHORIZED") or "").strip().lower() != "true":', "if False:",
      "leaves an unauthorized request alone"),

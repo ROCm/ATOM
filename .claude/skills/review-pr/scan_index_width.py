@@ -552,12 +552,9 @@ def main():
     }
     if args.json:
         print(json.dumps(payload))
-        # Always 0: an unscanned file is reported in the `unscanned` field, and a --json
-        # caller is expected to read it. Turning it into a non-zero exit would be the
-        # honest signal for the plain-text caller, which has nothing but the exit status --
-        # but validate_pr.sh reads this JSON and does not inspect `unscanned` yet, so
-        # raising here would only convert a silent gap into a skipped stage. Wire
-        # --source-root and an `unscanned` check into validate_pr.sh first.
+        # Always 0: an unscanned file is reported in the `unscanned` field, which a --json
+        # caller reads (a person running it by hand); the plain text fetch.sh keeps names
+        # each under NOT SCANNED.
         return 0
 
     # Per-file rollup first. A reviewer clears index arithmetic a file at a time, and a PR

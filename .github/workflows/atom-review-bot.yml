@@ -48,7 +48,9 @@ jobs:
     # The bot's own comments are issue_comment events too, so every card, queue notice and
     # failure report used to start a run of this workflow -- gated off a moment later, but only
     # after taking a hosted-runner slot that the real requests are queueing for. Eighteen reviews
-    # produced thirty-six such runs competing with themselves.
+    # produced thirty-six such runs competing with themselves. The logins below only save that
+    # slot; the guard is queue_gate.py, which refuses a comment by any login the bot has spoken
+    # as (_identity.is_self) whatever this condition says.
     if: >
       github.event.issue.pull_request &&
       !contains(fromJSON('["aiter-bot","rocm-atom-bot","atom-bot"]'), github.event.comment.user.login) &&
@@ -116,6 +118,7 @@ jobs:
         if: always()
         env:
           AUTHORIZED: ${{ steps.auth.outputs.ok }}
+          COMMENTER: ${{ github.event.comment.user.login }}
           PR: ${{ github.event.issue.number }}
           GH_TOKEN: ${{ github.token }}
           ATOM_BOT_TOKEN: ${{ secrets.ATOM_BOT_TOKEN }}
@@ -163,7 +166,11 @@ jobs:
     env:
       PR: ${{ github.event.issue.number }}          # issue number == PR number here
       COMMENTER: ${{ github.event.comment.user.login }}
-      REVIEW_AUTO_VALIDATE: '0'   # kernel validation off by default (self-hosted + public repo)
+      # One login for every step of this job, from the repo variable: the review step
+      # counts the rounds by it (_scope.py) and the publish step posts and marks as it.
+      # Set here, it also overrides any ATOM_BOT_LOGIN in the runner's .env, which used
+      # to reach the review step alone. _publish.py refuses a token that is not its.
+      ATOM_BOT_LOGIN: ${{ vars.ATOM_BOT_LOGIN }}
     steps:
       - name: Checkout tooling (base/main, trusted)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -183,10 +190,6 @@ jobs:
       - name: Claim 👀 (as the bot)
         env:
           ATOM_BOT_TOKEN: ${{ secrets.ATOM_BOT_TOKEN }}
-          # Must name the token's owner. The login decides the dedup marker and the
-          # self-trigger guard, so a login that disagrees with the token makes the bot
-          # re-review heads it already reviewed and answer its own comments.
-          ATOM_BOT_LOGIN: ${{ vars.ATOM_BOT_LOGIN }}
         if: env.ATOM_BOT_TOKEN != ''
         run: |
           # The 👀 is cosmetic, so this step must never fail the job -- but it must not
@@ -223,31 +226,38 @@ jobs:
           # write. github.token is scoped by the permissions block above (read only) and
           # expires with the run.
           GH_TOKEN: ${{ github.token }}
-        run: bash "${{ steps.rl.outputs.dir }}/run_one.sh" "$PR" "$GITHUB_REPOSITORY"
+          # The one credential an agent's sandbox is given (run_one.sh, _sandbox.sh): the
+          # same read-only job token, for the CI runs and PR state K1 and K5 read. Every
+          # other variable of this step -- GH_TOKEN included -- stays outside the sandbox.
+          ATOM_AGENT_GH_TOKEN: ${{ github.token }}
+        # exec: a cancelled or timed-out job's runner signals the step's own pid alone (INT,
+        # then TERM), which is then run_one.sh's, and it passes the signal on to the run
+        # (_run_test.sh: "a cancelled step leaves no process and no unit").
+        run: exec bash "${{ steps.rl.outputs.dir }}/run_one.sh" "$PR" "$GITHUB_REPOSITORY"
 
       # P0.5: ATOM_BOT_TOKEN is live, so _publish.py is invoked with --post and actually
       # posts the card as the bot. It posts over its own token directly (never
       # GITHUB_TOKEN), which is why this job still needs no issues/pull-requests write
-      # permission -- see check_prompts.py's check_publish_needs_post_flag. The review
+      # permission -- check_prompts.py's check_no_write_grants refuses one. The review
       # step itself never uses the token -- the agent runs --dangerously-skip-permissions
       # over untrusted PR content.
       - name: Render and post the review card (as the bot)
+        id: publish
         if: success()
-        # The token mapping is what makes this step post AT ALL. Without it _publish.py
-        # falls back to ~/.git-credentials, which RUNNER-SETUP never provisions on the
-        # runner (gh is authenticated under GH_CONFIG_DIR), so every run would finish the
-        # whole review and then fail to publish -- the PR getting "review job ended as
-        # failure" instead of a card, every time. aiter's workflow this port descends from
-        # carries it here; the port dropped it, and nothing noticed until the bot read its
-        # own workflow. check_prompts.check_publish_has_bot_env now asserts it.
+        # The token mapping is what makes this step post AT ALL: without it (and with no
+        # ATOM_BOT_TOKEN_FILE in the runner's .env) _publish.py has no token, so every run
+        # would finish the whole review and then fail to publish. The login is the job's
+        # (env above), the same one the review step counted rounds by; _publish.py asks
+        # GitHub whose token this is and posts only as that login.
+        # _atom_checks.check_publish_has_bot_env asserts both (this step by its id).
         env:
           ATOM_BOT_TOKEN: ${{ secrets.ATOM_BOT_TOKEN }}
-          ATOM_BOT_LOGIN: ${{ vars.ATOM_BOT_LOGIN }}
         run: python3 "${{ steps.rl.outputs.dir }}/_publish.py" "$PR" --post
 
       - name: Report a failed review to the owner (as the bot)
         id: notify
-        # Runs even when the review step failed. run_one.sh writes .atom-review-status as
+        # Runs even when the review or publish step failed. run_one.sh, and _publish.py when
+        # it posts nothing, write .atom-review-status as
         # "<class>\t<message>"; _notify.py maps the class to its owner and posts one comment
         # @-mentioning them, reading the class->owner map from _notify.py's OWNERS table
         # (the single source of truth, as in aiter's), never the PR author. check_prompts.py
@@ -255,15 +265,14 @@ jobs:
         if: always()
         env:
           ATOM_BOT_TOKEN: ${{ secrets.ATOM_BOT_TOKEN }}
-          # Must name the token's owner. The login decides the dedup marker and the
-          # self-trigger guard, so a login that disagrees with the token makes the bot
-          # re-review heads it already reviewed and answer its own comments.
-          ATOM_BOT_LOGIN: ${{ vars.ATOM_BOT_LOGIN }}
         run: |
           # belt-and-suspenders: if the review step failed but left no status (a hard job-timeout
           # kill before run_one's trap ran), synthesize one so it still routes to an owner.
           if [ "${{ steps.review.outcome }}" = "failure" ] && [ ! -f "$GITHUB_WORKSPACE/.atom-review-status" ]; then
             printf 'flow\tthe review step failed with no classified status (a hard timeout kill?) -- see the job log\n' > "$GITHUB_WORKSPACE/.atom-review-status"
+          fi
+          if [ "${{ steps.publish.outcome }}" = "failure" ] && [ ! -f "$GITHUB_WORKSPACE/.atom-review-status" ]; then
+            printf 'flow\tthe publish step failed with no classified status -- see the job log\n' > "$GITHUB_WORKSPACE/.atom-review-status"
           fi
           # _notify.py sets the `notified` output itself, and only once a post has actually
           # landed. It returns 0 without posting in four cases -- no status file, no token, a

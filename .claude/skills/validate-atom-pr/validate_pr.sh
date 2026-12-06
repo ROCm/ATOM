@@ -1,20 +1,17 @@
 #!/usr/bin/env bash
 # validate-atom-pr: base-vs-head pytest comparison, the whole of its scope. No performance
-# scraping, no independent shape grid -- those are review-pr/fetch.sh's own territory (the perf
-# fallback recipe it prints) or explicitly out of scope (see report_schema.json's descriptions
-# on correctness_s1_grid / execution_receipt). What it does: apply --patch onto the --repo
-# checkout's current HEAD (the "base"), run --target before and after, and say which of the
-# four base/head outcomes happened. See SKILL.md for the verdict table.
+# scraping, no independent shape grid, no route instrumentation (see report_schema.json's
+# descriptions on correctness_s1_grid / execution_receipt). What it does: apply --patch onto
+# the --repo checkout's current HEAD (the "base"), run --target before and after, and say
+# which of the four base/head outcomes happened. See SKILL.md for the verdict table.
 #
 # usage: validate_pr.sh --repo <worktree> --patch <diff> --head-sha <sha> --target <pytest
 #                        target> --label <str> --out <report.json>
-# fetch.sh is the only caller this needs to match; see .claude/skills/review-pr/fetch.sh around
-# lines 400-460 for exactly how it invokes this and consumes the report.
+# Its only caller is a person running this CLI on purpose; no tool or workflow invokes it.
 #
 # Contract this validator keeps no matter what goes wrong: BLOCK/NEEDS_WORK/INCONCLUSIVE all
-# still write a report worth consuming by fetch.sh's gate -- only a missing file at --out means
-# there was nothing to read. Exit code: 0 PASS, 2 INCONCLUSIVE, 1 otherwise (BLOCK/NEEDS_WORK),
-# matching fetch.sh's own expected_exit contract exactly.
+# still write a report the person can read -- only a missing file at --out means there was
+# nothing to read. Exit code: 0 PASS, 2 INCONCLUSIVE, 1 otherwise (BLOCK/NEEDS_WORK).
 
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -25,19 +22,13 @@ HEAD_SHA=""
 TARGET=""
 LABEL=""
 OUT=""
-# Passthrough args fetch.sh's auto-validation path can add (REVIEW_EXPECTED_ROUTE etc.) when
-# set in its environment. validate-atom-pr does no route/grid instrumentation, so these are
-# accepted (never a hard CLI error if the caller passes them) and, if given, are threaded
-# straight into test_selection -- recorded as a caller-asserted hint, not a claim this
-# validator itself verified. Without them, test_selection honestly says "not-derived".
-EXPECTED_ROUTE=""
-SHAPE_VARS=""
-SHAPE_ENV=""
-SHAPE_ARG=""
-SHAPE_ARGNAMES=""
-GRID=""
 
 while [ $# -gt 0 ]; do
+  # A flag with no value after it is a CLI error (exit 2), not set -u's unbound $2.
+  case "$1" in
+    --repo|--patch|--head-sha|--target|--label|--out)
+      [ $# -ge 2 ] || { echo "validate_pr.sh: $1 needs a value" >&2; exit 2; } ;;
+  esac
   case "$1" in
     --repo) REPO=$2; shift 2 ;;
     --patch) PATCH=$2; shift 2 ;;
@@ -45,12 +36,6 @@ while [ $# -gt 0 ]; do
     --target) TARGET=$2; shift 2 ;;
     --label) LABEL=$2; shift 2 ;;
     --out) OUT=$2; shift 2 ;;
-    --expected-route) EXPECTED_ROUTE=$2; shift 2 ;;
-    --shape-vars) SHAPE_VARS=$2; shift 2 ;;
-    --shape-env) SHAPE_ENV=$2; shift 2 ;;
-    --shape-arg) SHAPE_ARG=$2; shift 2 ;;
-    --shape-argnames) SHAPE_ARGNAMES=$2; shift 2 ;;
-    --grid) GRID=$2; shift 2 ;;
     *) echo "validate_pr.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -179,21 +164,9 @@ json.dump({
 TEST_SELECTION_JSON=$(python3 -c "
 import json, sys
 d = {'target': sys.argv[1], 'runner': 'pytest', 'runner_reason':
-     'validate-atom-pr always invokes --target as a pytest node/file, per its --target contract with review-pr/fetch.sh'}
-if sys.argv[2]:
-    d['expected_route'] = sys.argv[2]
-if sys.argv[3]:
-    d['shape_vars'] = sys.argv[3]
-if sys.argv[4]:
-    d['shape_env'] = sys.argv[4]
-if sys.argv[5]:
-    d['shape_arg'] = sys.argv[5]
-if sys.argv[6]:
-    d['shape_argnames'] = sys.argv[6]
-if sys.argv[7]:
-    d['grid'] = sys.argv[7]
+     'validate-atom-pr always invokes --target as a pytest node/file'}
 json.dump(d, sys.stdout)
-" "$TARGET" "$EXPECTED_ROUTE" "$SHAPE_VARS" "$SHAPE_ENV" "$SHAPE_ARG" "$SHAPE_ARGNAMES" "$GRID")
+" "$TARGET")
 
 # ---------------------------------------------------------------------------------------
 # gpu_claim -- claim a device and record which one, honestly. rocm-smi's product-name lookup
@@ -362,8 +335,8 @@ print(1 if ok else 0)
 # baseline_control -- run the target at base, BEFORE the candidate patch is applied. This is
 # the control: without it, "head fails" and "was already failing" are indistinguishable.
 #
-# A target --target names can be new in this PR (fetch.sh's own triage picks exactly this
-# case: the one test file the PR *adds*). When the target file does not exist at base, there
+# A target --target names can be new in this PR (the person may well pick the one test file
+# the PR *adds*). When the target file does not exist at base, there
 # is no baseline to run -- baseline_control is marked 'skip' with a reason, not a fabricated
 # pass or a hollow fail, and BASE_MISSING carries that fact into the verdict table so a
 # failing new test reads as this PR's own regression (BLOCK), never as "pre-existing"
@@ -389,7 +362,7 @@ fi
 # ---------------------------------------------------------------------------------------
 # merge_sim -- apply the candidate patch onto base. The patch is always reverted before this
 # script exits (trap below), whether the run that follows succeeds or not, so the worktree
-# fetch.sh handed over comes back out at the same base it went in on.
+# the person passed as --repo comes back out at the same base it went in on.
 # ---------------------------------------------------------------------------------------
 PATCH_APPLIED=0
 revert_patch() {

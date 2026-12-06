@@ -26,22 +26,12 @@ spare GPU-review capacity *in principle* — except that in practice its GPUs ar
 taken (see below). The label `atom-bot` is deliberately machine-neutral so it survives
 the move from one to the other without a rename.
 
-### The GPU constraint this creates (live, not hypothetical, on box308)
+### No GPU is the review's
 
-On srdc-24 the model is reached over the network, so all eight GPUs stay free and
-`validate-atom-pr` (arriving in P2) has somewhere to run. On box308 the model is served
-*locally* by a GLM-5.3 that already holds all eight GPUs — so when `validate-atom-pr`
-arrives in P2, there is **no GPU on this box for it to use**. This is not a future
-problem to flag later; it is true today, as soon as review moves to box308.
-
-This is exactly the situation the design spec's **section 5.3** anticipates, and it
-lists the candidate resolutions: shrink the GLM's TP to free some GPUs, accept
-`NOT RUN — no idle GPU` on box308 (the gate supports this status), or run validation on
-a different box (srdc-24) while review runs on box308. **This document does not pick
-one** — that is P2's decision to make, once validate exists to make it about. What keeps
-all three options open is that `validate_pr.sh` is independently invocable and must
-stay that way: nothing in this setup may assume review and validate run on the same
-box.
+The review runs nothing on the box: no build, no test, no benchmark. Its Validation line
+names a run it READ (CI at the head, the PR's own numbers), or the gap. So a box whose
+GPUs a local GLM holds (box308) reviews exactly as one whose GPUs are free (srdc-24).
+`validate-atom-pr` is a separate tool a person runs on purpose; nothing here starts it.
 
 ### Why `/mnt/md0` on srdc-24, and `/mnt/raid0/zufa/` on box308
 
@@ -87,11 +77,12 @@ differs (`ROCm-aiter` vs `ROCm-ATOM`), so there is no name collision regardless 
 `<name>` is chosen; pick something in aiter's style, e.g. `srdc-8-atom-review`, so the
 two units read as a matched pair in `systemctl list-unit-files`.
 
-`preflight.sh`'s persistence check greps `systemctl list-unit-files` for
-`actions.runner.*ATOM*` (falling back to `--user` scope). That pattern matches
+`preflight.sh`'s persistence check asks systemd for the Id of the first loaded unit the
+glob `actions.runner.*ATOM*` names (`systemctl show --property=Id --value`, falling back
+to `--user` scope), then that unit's `Restart`. That glob matches
 `actions.runner.ROCm-ATOM.srdc-8-atom-review.service` (contains `ATOM`) and does
 **not** match aiter's unit `actions.runner.ROCm-aiter.srdc-8-aiter-review.service`
-(contains `aiter`, not `ATOM`, and `glob`/regex matching here is case-sensitive) —
+(contains `aiter`, not `ATOM`, and systemd's glob matching is case-sensitive) —
 confirmed by inspection of both unit strings against the pattern; a check that reported
 green by finding the neighbor's runner instead of its own would be exactly the kind of
 false pass this project keeps finding, so this is worth re-checking by eye any time
@@ -100,8 +91,10 @@ either runner's name changes.
 The two runners also compete for something more consequential than CPU and disk: **the
 same GLM**. Both bots run `claude-glm`, which resolves one remote GLM over one tunnel,
 and neither side takes a lock — there is no `flock`, no cross-repo concurrency group,
-nothing. Each runner takes one job at a time and each job drives one stream (worker and
-refuter run in sequence), so the ceiling is two concurrent streams against that GLM.
+nothing. Each runner takes one job at a time; an ATOM job drives one stream by default
+(one finder, then one verifier) and `ATOM_REVIEW_FINDERS` / `ATOM_REVIEW_VERIFIERS`
+streams at once when the panel is turned on, and an aiter job one, so the ceiling is one
+more than the larger of the two counts.
 
 Measured 2026-10-29 against `HJBOG-SRDC-8.amd.com:30000` (the GLM the box resolves to,
 an SGLang server reporting `/models/GLM-5.3`): three single 120-token completions took
@@ -134,8 +127,7 @@ a server built to batch. If the capacity question ever does bite, the symptom is
 timing out when the box is busy rather than when it is quiet, and the fix is a latency
 check in the health gate that widens the budget on a slow backend — not a lock.
 
-CPU and disk contention exists too, and gets worse once P2's validation step needs a GPU
-(see the constraint above).
+CPU and disk contention exists too; the review itself needs no GPU (see above).
 
 ---
 
@@ -176,15 +168,14 @@ written to answer, and the answer is now "nothing".
    workflow's `secrets.ATOM_BOT_TOKEN` path still works and takes precedence if someone
    later prefers GitHub-managed secrets.
 
-3. **`ATOM_BOT_LOGIN=aiter-bot`** is in the same `.env`. `rocm-atom-bot` is suspended by
-   GitHub (its profile 404s to everyone else, its quota is the anonymous tier), so
-   aiter-bot is the publishing account until an appeal clears. Because the login is
-   configuration, switching back is one line in that file and no code change.
-
-   Verified on the box, through the shipping code rather than by reading the config:
-   `_publish` resolves the token, reports `BOT = aiter-bot`, and `TOK_IS_FALLBACK` is
-   `False` — i.e. it is using the configured file, not the `~/.git-credentials` fallback
-   that would otherwise post under whoever owns that file.
+3. **The login is the repo variable `ATOM_BOT_LOGIN`** (section 4), set to `aiter-bot`:
+   `rocm-atom-bot` is suspended by GitHub (its profile 404s to everyone else, its quota is
+   the anonymous tier), so aiter-bot is the publishing account until an appeal clears.
+   The workflow sets it once on the whole review job, so the review step (which counts
+   the rounds by it) and the publish step (which posts and marks as it) read the same
+   value, and it overrides any `ATOM_BOT_LOGIN` in the `.env`; one there serves a hand
+   run only, and must say the same. `_publish.py` asks GitHub whose token it holds and
+   refuses to post unless it is that login's.
 
 **Then:** anyone on `authorized.txt` (109 logins) writes `atom-bot review` on a line of
 its own in a PR comment. No `@` needed -- the trigger is text, not a mention, and it
@@ -317,39 +308,149 @@ without the other is exactly the mismatch this section exists to prevent: do not
 aiter's `.env` verbatim without checking which branch it puts this box on.
 
 Also **not** set on either box, because they are policy, not machine fact, and already
-live in the repo: `ATOM_RUN_BUDGET`, `ATOM_AGENT_TIMEOUT`, `ATOM_REVIEW_RETRIES`, any
-`*_OWNER`. A value parked in `.env` outlives the reason it was added, and nothing
+live in the repo: `ATOM_RUN_BUDGET`, `ATOM_AGENT_TIMEOUT`, `ATOM_REVIEW_RETRIES`,
+`ATOM_REVIEW_FINDERS` and `ATOM_REVIEW_VERIFIERS` (counts, 1 each by default: one finder
+and the refuter, until `evals/` scores the panel; with more than one finder the health
+probe sets 1 again when one token takes over `ATOM_SLOW_PROBE_S`, default 15 s; with more
+than one seat the verifiers alternate a second family and the worker's), any `*_OWNER`. A value parked in `.env` outlives the reason it was added, and nothing
 reviews it — follow `run_one.sh`'s own defaults and failure-message hints instead of
 pre-guessing an override here.
 
 ## 2b. Two repo *variables* (Settings -> Secrets and variables -> Actions -> Variables)
 
-Distinct from the `.env` above: these are repo-level, read by the free `gate` and
-`watchdog` jobs that run on `ubuntu-latest` and never see the box's `.env`.
+Distinct from the `.env` above: these are repo-level, read by the free `gate` job that
+runs on `ubuntu-latest` and never sees the box's `.env`.
 
 | name | unset behaviour |
 |---|---|
 | `ATOM_REVIEW_AUTHORIZED` | falls back to `authorized.txt` on the default branch -- the intended steady state. Set it only to change the allowlist without a commit. |
-| `ATOM_MAX_WAIT_HOURS` | the watchdog uses its built-in default. |
+| `ATOM_MAX_WAIT_HOURS` | the gate's queue check (`queue_gate.py`, as `MAX_WAIT_HOURS`) refuses a request whose wait would exceed its built-in 8 hours. |
 
 Neither is required for a first run.
 
-## 2c. Kernel validation stays off, and says so
+## 2c. The review runs no PR code
 
-`atom-review-bot.yml` sets `REVIEW_AUTO_VALIDATE: '0'`, matching aiter's workflow line
-for line, including the reason: validating a PR means running its code on this box, and
-ROCm/ATOM is public. Do not flip it as part of bringing the runner up.
+Nothing in the review builds, tests or benchmarks the PR: validating a PR means running
+its code, and ROCm/ATOM is public. The card's Validation line says which run it read, or
+that none exists (`NOT RUN — <reason>`), and an action may ask the author for one.
 
-The validator itself (`.claude/skills/validate-atom-pr/`) is installed and callable, and
-a review whose PR *wanted* validation says so on the card rather than staying quiet --
-see that skill's "How it gets invoked" section for the three cases it distinguishes and
-for the per-invocation override. Turning it on repo-wide is a separate decision about
-untrusted code, not a runner-setup step.
+## 2d. Agent sandbox (bubblewrap, a bounded cgroup scope)
+
+Every finder and verifier runs in its own sandbox (`_sandbox.sh`), and `run_one.sh`
+builds one before any agent starts: a runner that cannot posts nothing and reports `env`
+("the agent sandbox (bubblewrap) could not be set up on this runner: <the reason>").
+Each sandbox is bounded as a whole -- memory, the files it writes included, and tasks --
+by a cgroup v2 scope of its own, and `_sandbox_run.py` reads its `memory.max`,
+`memory.swap.max` (0), `pids.max` and `memory.oom.group` (1: an OOM kill takes the whole
+sandbox, `_sandbox_run.py` included, whose outcome record then says `killed`) back from the kernel before the agent starts: where
+they do not hold it refuses, so **a runner without every item below reviews nothing**. Check each by hand (`preflight.sh`'s `[agent sandbox]` runs the
+same checks):
+
+| needs | check | fix |
+|---|---|---|
+| cgroup v2, the unified hierarchy alone | `stat -fc %T /sys/fs/cgroup` prints `cgroup2fs` | boot the host with `systemd.unified_cgroup_hierarchy=1`; a v1 or hybrid host cannot be fixed from inside a container |
+| systemd 253 or later (a scope's `OOMPolicy=kill`: an OOM kill takes the whole sandbox), as the user manager of the runner's user | `systemctl --version` (first line); `systemd-run --user --scope --collect -- true` succeeds (what `run_one.sh` probes: where it fails, the run reports `env`) | a newer distribution, with a user D-Bus (`dbus-user-session` on Debian and Ubuntu); the runner's `.env` needs `XDG_RUNTIME_DIR=/run/user/<uid>` so `systemd-run --user` finds the manager |
+| that manager delegated the memory and pids controllers | `cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers` lists `memory` and `pids`; `preflight.sh` shows it by opening a bounded sandbox, whose `_sandbox_run.py` reads the limits back | systemd 249+ delegates both by default; otherwise a `user@.service` drop-in with `Delegate=memory pids` |
+| linger, so that manager runs with no login session (the runner is a service) | `loginctl show-user "$(id -un)" -p Linger` prints `Linger=yes` (or `/var/lib/systemd/linger/<user>` exists) | `sudo loginctl enable-linger <user>` |
+| `bwrap` (bubblewrap) 0.4 or later (`--json-status-fd`, which `_sandbox_run.py` reads the agent's start and exit from), `unshare` (util-linux), `systemd-run` on `PATH` | `bwrap --version; unshare --version; systemd-run --version` | install them |
+| the runner's `python3` is a version `pyproject.toml`'s `requires-python` admits (3.10 or later). Nothing checks this: `_sandbox_run.py` itself refuses one older than 3.9 (the run reports `env`), and a product file whose syntax an older `ast` cannot parse is triaged as unparsed, which includes every family and reads it Deep, never fewer | `python3 --version` | install that Python first on the runner's `PATH` |
+| git 2.41 or later: `fetch.sh` asks `git merge-tree --write-tree` (2.38) whether the PR still merges into its base, `_scope.py` reads `review-depth` with `git check-attr --source` (2.40) and numstat with the merge base's attributes, `git --attr-source` (2.41) | `preflight.sh` runs all three in the checkout: `git merge-tree --write-tree HEAD HEAD`, `git check-attr --source=HEAD review-depth -- x`, `git --attr-source=HEAD diff --numstat HEAD HEAD` | install a newer git |
+| a `gh` whose `api` has `--slurp` (`fetch.sh` reads the PR's reviews with `gh api graphql --paginate --slurp`, one JSON array of pages) | `preflight.sh` runs `gh api --paginate --slurp rate_limit` | install a current gh |
+| unprivileged user namespaces | `unshare -Urm true` succeeds | `kernel.unprivileged_userns_clone=1` where that sysctl exists; `kernel.apparmor_restrict_unprivileged_userns=0` on Ubuntu 24.04 and later; in a container, a seccomp profile that permits `clone`/`unshare` of a user namespace (Docker's default does not) |
+
+A Docker container (srdc-24) meets the cgroup rows only on a cgroup v2 host and with a
+systemd user manager running inside it, which a plain `docker run` does not have; a box
+that does not meet them fails `preflight.sh` and every review, by design.
+
+The limits, each a `.env` variable: memory of the whole sandbox, the agent's tmpfs
+included (`ATOM_SANDBOX_MEMORY`, default 8 GiB); its tasks (`ATOM_SANDBOX_TASKS`,
+default 1024); the one tmpfs that holds everything it can write -- its `/tmp`, its
+`$HOME` and its own directory, copied in before and back after (`ATOM_SANDBOX_FS`,
+default 2 GiB). There is no per-process limit besides: the memory bound covers every
+process of the sandbox, the tmpfs's pages included, and the tmpfs every file it can
+write. `selftest.sh`'s `[sandbox bounds]` (`_bounds_test.sh`) shows each enforced in a
+real sandbox: past the memory bound the agent is OOM-killed, past the task bound a fork
+gets `EAGAIN`, past the tmpfs a write gets `ENOSPC`, a tmpfs larger than the memory
+bound cannot be filled past it, and a double-forked process does not outlive the
+sandbox, and an agent that stops every process it can see is still killed at its time
+limit. Raise a bound if the agent cannot start under it.
+
+A review is a run (`_run.sh`; `<run>` the name of the run's WORK directory, from
+`mktemp`). Its processes and units:
+- the workflow step's `run_one.sh`, outside any unit of the run: it starts `_run.sh`,
+  passes it a TERM or INT as TERM, and classifies how the run ended;
+- `review-pr-<run>.scope`, the run's holder (`_run.sh` again): the run is live while
+  this unit is active. It stops the slice whole when the work ends or it is sent TERM;
+- the slice `review-pr-<run>.slice`, everything the run does: the work (`run_one.sh` in
+  its run) and its background jobs in `review-pr-<run>-body.scope`, each sandbox in
+  `review-pr-<run>-<agent>.scope`, with `RuntimeMaxSec` its time limit plus
+  `ATOM_SANDBOX_GRACE` (default 120s).
+
+The run started once its work runs: the work's tether (`_sandbox_run.py tether`) writes
+`.review-pr-run-started` just before it execs the work; a run whose holder or body scope
+did not start ends `env`, exit 9 -- unless `_run.sh` was sent TERM: a run told to stop
+exits 143 wherever the TERM found it, before its work started included, with no `env`
+message. The units, not the process tree, own the lifetime. A
+SIGKILL of:
+- the step's `run_one.sh` ends nothing of the run: the holder runs it to its end, which
+  stops the slice;
+- the holder: its unit is gone, so its jobs start no further attempt (`run_live`), the
+  work dies with it (the tether's `PR_SET_PDEATHSIG`), and what else is in the slice is
+  stopped by the next run's start or `preflight.sh` (`sandbox_sweep`, every slice whose
+  holder's unit is gone); the step's `run_one.sh` classifies it `flow`;
+- the work (in the body scope): the holder sees it end and stops the slice whole;
+- a sandbox's agent: its sandbox records the kill, and the run carries on.
+A sandbox ends at `RuntimeMaxSec`, by systemd, even with its own runner stopped. `systemctl --user
+list-units 'review-pr-*'` shows what is live.
+
+What happened to each agent is its sandbox's outcome record (`_sandbox_run.py`, beside
+the agent's directory, out of its reach), never an exit code: the agent's own exit code,
+a timeout, a sandbox that did not start it or copy its directory back (`env`, not
+retried), or a kill at its bounds. An agent's own failure, whatever code it exits with,
+is retried.
+
+The agent program and its configuration must be readable inside it. The sandbox sees
+the system directories (`/usr /bin /sbin /lib* /etc`), the repository, the run's trees
+and `~/.config/claude-glm` (or `$XDG_CONFIG_HOME/claude-glm`); `$HOME` and `/tmp` are
+empty and private. An agent installed or configured anywhere else needs
+`ATOM_SANDBOX_RO` in the `.env`: the paths it must read, space-separated (setting it
+replaces the claude-glm default, so list that too if it is needed).
+
+`preflight.sh`'s `[agent sandbox]` builds the same sandbox and starts each configured
+agent in it (`--version`); `run_one.sh` does the same before any agent runs, and a
+runner where one cannot start reports `env`.
+
+What an agent can reach, and cannot: it writes only its own directory (and its private
+`/tmp` and `$HOME`, gone when it ends), all three in one tmpfs of `ATOM_SANDBOX_FS`
+bytes, and with everything it starts it stays inside its scope's memory and task limits; it reads no bot token, `~/.git-credentials`, gh
+login, runner `.env` or runner credential, and its environment holds only the model
+backend's variables, locale, proxy and `PATH` -- plus, in a live review, the run's
+read-only job token (`ATOM_AGENT_GH_TOKEN`) for the CI runs and PR state K1 and K5
+read; a replay's agents get none. Its time limit is enforced from outside it, by
+`_sandbox_run.py` (past it, the sandbox's pid 1 is killed from a namespace no process in
+the sandbox can reach), and nothing it started outlives it: every process is in the sandbox's pid namespace, which the kernel
+empties, killing and reaping each one, before the sandbox returns; and none of them
+had the host's copy of its directory in reach, only the tmpfs copied back after.
+What an agent prints goes to a file under the run's `.sandbox/`, never to the job log,
+where a line could be a workflow command. A live review's agent shares the host's
+network and resolver -- it reads CI runs and PR state on GitHub (K1, K5) -- so it can
+reach GitHub anonymously or with that job token and any service on the host's loopback. A replay's
+agent (`ATOM_REVIEW_HEAD`, the eval cases) has a network namespace of its own whose one
+way out is `_sandbox_run.py`'s relay to the model endpoint `ANTHROPIC_BASE_URL` names
+(`_sandbox_net.py`: its host name points at the sandbox's loopback, where the relay
+listens; TLS runs end to end; no listener bound is `env`): `_net_test.sh` shows GitHub,
+another host service and a proxy out of reach. A replay therefore needs
+`ANTHROPIC_BASE_URL` set to the endpoint the agent uses (a host name, or a loopback
+address); a runner in tunnel mode (claude-glm resolves its own endpoint) refuses
+replays as `env`, and so does one whose agent can reach its endpoint only through a
+proxy. `selftest.sh`'s `[replay network]` (`_net_test.sh`) shows it in a real sandbox.
+Every agent can read the model backend's own credentials, which it needs.
 
 ## 3. gh auth off the job environment
 
 `fetch.sh` calls `gh` to read the PR. Authenticate it under `GH_CONFIG_DIR` rather than exporting
-`GH_TOKEN`, so the headless review agent never inherits a token from its environment. Substitute
+`GH_TOKEN`. The agents' sandbox hides both anyway (section 2d); this keeps the token out of
+every other process of the job too. Substitute
 the runner's own `GH_CONFIG_DIR` from section 2 (`/mnt/md0/atom-runner/gh-config` on srdc-24,
 `/mnt/raid0/zufa/atom-runner/gh-config` on box308):
 
@@ -363,7 +464,8 @@ Expected output: `ROCm/ATOM` (or `zufayu/ATOM` while registered against the fork
 ## 4. Bot identity
 
 The account is **configuration**, not a constant: `ATOM_BOT_LOGIN` (a repo *variable*)
-names the owner of `ATOM_BOT_TOKEN`, and defaults to `aiter-bot`.
+names the owner of `ATOM_BOT_TOKEN`, and defaults to `aiter-bot`. The review job sets it
+once for every step; `check_prompts.py` refuses a step that sets its own.
 
 It was a hard-coded literal until `rocm-atom-bot` was suspended by GitHub seven days
 after it was created — `users/rocm-atom-bot` returns 404 to anyone else, while its own
@@ -376,12 +478,14 @@ fail quietly when it is wrong:
 
 - the self-trigger guard. The bot's own cards arrive as `issue_comment` events and a
   card's body contains the trigger phrase, so a guard naming the wrong account means
-  every card starts a run that posts a card. The workflow therefore excludes *every*
-  login in `_identity.KNOWN` as well as `vars.ATOM_BOT_LOGIN`, and `check_prompts.py`
-  asserts that each one appears — adding an identity to `KNOWN` without adding it to the
-  workflow turns `check_prompts.py` red.
-- the dedup marker, `<!-- <login> review pr=<n> head=<sha> -->`. A marker left by any
-  former identity still counts, or the first run after a switch re-reviews every open PR.
+  every card starts a run that posts a card. The gate step (`queue_gate.py`) therefore
+  refuses a comment by *every* login in `_identity.KNOWN` and by `ATOM_BOT_LOGIN`
+  (`_identity.is_self`; `queue_gate_test.py` runs it); the gate job's `if:` names them
+  too, only to save a hosted runner.
+- which reviews are the bot's: the rounds a review counts and whether a head is already
+  reviewed (`_scope.py`, `_publish.py`) read the reviews of `ATOM_BOT_LOGIN` alone. After
+  a switch, the new login has no review on any PR yet, so the next request on each PR is
+  a round 1 and posts.
 
 Appeal a suspension rather than minting a new account: `rocm-atom-bot` was 7 days old
 when it was suspended, and a fresh account doing automated review is the same profile.
@@ -438,8 +542,8 @@ cd /mnt/raid0/zufa/atom-bot-work && bash .claude/skills/review-pr/preflight.sh; 
 All green except one expected warning (no `ATOM_BOT_TOKEN` yet — see section 4) means
 `atom-bot review` can run end to end. `preflight.sh` also runs `selftest.sh`, which holds
 `run_one.sh` to its guards (timeout routes to `flow` rather than paging the model owner, an
-attempt that cannot fit the run budget is refused, a refuter timeout still publishes the card
-only by admitting it) — run it directly to see which guard broke if it's red:
+attempt that cannot fit the run budget is refused, a finding is posted only on a
+majority of the verifier seats and a timed-out verifier abstains) — run it directly to see which guard broke if it's red:
 
 ```bash
 bash .claude/skills/review-pr/selftest.sh
@@ -477,36 +581,44 @@ Three things to check by hand:
    phrase ("Author must fix X" / "Reviewer should ask Y"). A finding missing any of the
    three, or ending without a verb, is a gap in the worker's output, not something to
    wave through.
-3. **The validation line states its tier honestly.** `Validation (deterministic)` is
-   entitled only by a head-matched `validation_report.json` from `validate-atom-pr`,
-   which runs only when `REVIEW_AUTO_VALIDATE=1` (off by default, see section 2c).
-   Otherwise the line must read `N/A — no runtime surface changed`, or `NOT RUN —
-   <reason>`, which is an evidence gap rather than a defect in the PR. A pass/fail that
-   no validator produced means something upstream regressed.
+3. **The Validation line names a run someone made.** A CI job at this head or the
+   PR's own numbers, with where; otherwise `N/A — no runtime surface changed`, or
+   `NOT RUN — <reason>`, which is an evidence gap rather than a defect in the PR. The
+   review runs nothing, so a result it claims to have produced itself is a regression.
 
 ### A red gate
 
 A red gate means the review was **withheld on purpose** -- that step did not happen, or
 not to the standard the gate checks. The rejection names the specific thing missing.
 
-- **First red**: re-run the worker. Most reds are the model not following the output
+- **First red**: re-run the review. Most reds are the model not following the output
   format that particular time, not a defect in the pipeline.
 - **The same gate red three times running**: that is not bad luck. Either the gate or
-  `SKILL.md`'s instruction to the worker is wrong -- the check lives in `triage.py`, the
-  instruction in `SKILL.md`, and one of the two needs fixing. Fix that, not the symptom.
+  `SKILL.md`'s instruction to the worker is wrong -- the check lives in `_panel.py` or
+  `_scope.py`, the instruction in `SKILL.md`, and one of the two needs fixing. Fix that, not the symptom.
 - **Never relax a gate to make it pass.** A gate exists to catch one specific way the
   model can cheat the review; loosening it to clear a red defeats the only thing it is for.
+- **`panel` red** means there were findings and no verifier ballot at all -- run_one
+  reports that itself (every verifier faulting is the backend's; every one timing out is
+  the budget's), so that is red only in a hand-run flow where no reader voted -- or
+  `PANEL NOT RUN: <file> changed after union` / `<seat>'s ballot changed after its
+  verifier exited`: an agent wrote a file the gate reads after its writer finished. The
+  review is withheld and nothing is decided. Re-run it; if it repeats, the agent's
+  transcript says what it wrote.
+- **`scope` red** is the one gate a re-run of the review does not clear: the card's `Scope:`
+  line says why. `unverified` names a fact the box could not fetch (GitHub's file list, a
+  commit git does not have); `partial` names the file where GitHub, git and `pr.diff`
+  disagree, most likely a push while fetch.sh ran. Fetch again.
 
-### Why `7 green / 0 findings` proves less than it looks
+### Why `all gates green / 0 findings` proves less than it looks
 
 It is not evidence the gates did their work -- it may be evidence they were never asked
-to. With zero findings, `run_one.sh` writes the `NONE AVAILABLE` refutation line itself
-and the refuter never runs; a `refutations.txt` holding only a comment clears the
-refutations gate just the same. An empty card is therefore the cheapest path through the
+to. With zero findings the verifiers never run and the panel writes the `NONE AVAILABLE`
+line itself; a `steps.json` whose ledger is all `CLEAR` passes `union` just the same. An empty card is therefore the cheapest path through the
 whole pipeline for a worker that did not look, and every gate can read green without a
 model ever having been asked to defend a finding.
 
 This is inherited from aiter, not a porting defect, and the fix is not to tighten the
-gates here. It is to read a `7 green / 0 findings` card the way you would read a human
+gates here. It is to read an all-green, zero-finding card the way you would read a human
 reviewer who approved without comment: plausible on a trivial PR, worth a second look on
 anything else.

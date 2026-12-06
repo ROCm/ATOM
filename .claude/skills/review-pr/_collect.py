@@ -1,103 +1,116 @@
-import os
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Copy a gated WORK dir's report into reports/PR-<pr>/: _collect.py <WORK_DIR> [PR].
+
+It copies what the gate wrote and runs nothing: the gate's own output (WORK/gates.out,
+which run_one.sh writes) becomes GATES.txt, so the verdict _publish.py posts is the one
+the gate decided, not a second run's.
+"""
+
+import json
 import pathlib
 import shutil
-import subprocess
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import _lib
+HERE = pathlib.Path(__file__).resolve().parent
 
-HERE = pathlib.Path(os.path.dirname(os.path.abspath(__file__)))
-if len(sys.argv) < 2:
-    sys.exit("usage: collect.sh <WORK_DIR> [PR_number]")
-W = sys.argv[1]
-num, _ = _lib.pr_meta(W)
-pr = sys.argv[2] if len(sys.argv) > 2 else (str(num) if num else None)
-if not pr:
-    sys.exit(
-        f"cannot read PR number ({W}/pr_meta.json missing or corrupt); pass it explicitly: collect.sh {W} <PR_number>"
-    )
+# What a report is made of. A missing required file is a collection failure; a missing
+# optional file is just noted.
+REQUIRED = [
+    "card.md",
+    # The verdict as data, written by _panel.py's gate: _publish.py posts from it, never
+    # from card.md's text.
+    "verdict.json",
+    # What the finder wrote, as data: the card's two fields and Steps 1a, 2, 4, 5 and 6.
+    "card.json",
+    "steps.json",
+    "rules.txt",
+    "pr_meta.json",
+]
+OPTIONAL = [
+    # The diff the review read.
+    "pr.diff",
+    # Which entrypoint ran each side, and whether the refutation was cross-family.
+    # Optional because a run that died before the agents ran has nothing to record.
+    "agents.txt",
+    # The Scope line fetch.sh recorded and the round it read, beside the card.
+    "scope.json",
+    # The panel's record: every finder's findings, which finders counted, every seat's
+    # vote on each, so a posted, killed or held-back finding can be audited; and the
+    # last round's open findings it was checked against.
+    "union.jsonl",
+    "prior.jsonl",
+    "reviews.jsonl",
+    "rules.json",
+    "panel.json",
+    "panel_tally.json",
+]
 
-missing = [f for f in _lib.REQUIRED if not _lib.nonempty(os.path.join(W, f))]
-if missing:
-    # Validate before making the dir: a refused collect must not leave an empty dir, or it
-    # gets picked up by the report index.
-    sys.exit(
-        f"refusing to collect: {W} is missing required artifacts {', '.join(missing)}.\n"
-        f"{W} is an incomplete WORK dir (fetch likely failed) -- re-run the review."
-    )
 
-D = HERE / "reports" / f"PR-{pr}"
-D.mkdir(parents=True, exist_ok=True)
+def nonempty(p):
+    try:
+        return pathlib.Path(p).stat().st_size > 0
+    except OSError:
+        return False
 
-# SKILL.md's `not independently refuted` is a conditional annotation (written only "when
-# there is no independent reader"). We split Step 7.7 to a separate agent, so when the worker
-# wrote the card it did not yet know whether a refuter would run and had to annotate "none".
-# If independent.txt exists, an independent refutation did happen and the suffix must come off,
-# or the card is lying. Mechanically restore the state SKILL.md specifies; no review judgement.
-_card = pathlib.Path(W) / "card.md"
-if _lib.nonempty(os.path.join(W, "independent.txt")):
-    _t = _card.read_text(encoding="utf-8")
-    if "not independently refuted" in _t:
-        _t2 = _t.replace(" — not independently refuted", "").replace(
-            " -- not independently refuted", ""
+
+def pr_number(work):
+    """The PR number in WORK/pr_meta.json, or None."""
+    try:
+        d = json.loads(
+            (pathlib.Path(work) / "pr_meta.json").read_text(encoding="utf-8")
         )
-        _card.write_text(_t2, encoding="utf-8")
-        print(
-            "  removed 'not independently refuted' from the card (independent.txt exists)"
+    except (OSError, ValueError):
+        return None
+    return d.get("number") if isinstance(d, dict) else None
+
+
+def main(argv):
+    if not argv:
+        sys.exit("usage: _collect.py <WORK_DIR> [PR_number]")
+    work = pathlib.Path(argv[0])
+    num = pr_number(work)
+    pr = argv[1] if len(argv) > 1 else (str(num) if num else None)
+    if not pr:
+        sys.exit(
+            f"cannot read PR number ({work}/pr_meta.json missing or corrupt); pass it "
+            f"explicitly: _collect.py {work} <PR_number>"
         )
-
-copied = 0
-for f in _lib.REQUIRED + _lib.OPTIONAL:
-    src = os.path.join(W, f)
-    if _lib.nonempty(src):
-        shutil.copy2(src, D / f)
-        copied += 1
-    elif f in _lib.OPTIONAL:
-        (D / f).unlink(missing_ok=True)
-
-
-# GATES.txt is this report's credibility receipt; keep it with the artifacts — write failures in too
-_proj = subprocess.run(
-    ["git", "-C", str(HERE), "rev-parse", "--show-toplevel"],
-    capture_output=True,
-    text=True,
-    check=False,
-).stdout.strip() or os.path.dirname(os.path.dirname(os.path.dirname(str(HERE))))
-res = _lib.run_gates(W, _proj)
-npass = sum(1 for _, rc, _, _ in res if rc == 0)
-lines = [f"======== SEVEN GATES ({W}) ========"]
-for name, rc, first, full in res:
-    lines.append(
-        f"  {'✅' if rc == 0 else '❌'} {name:<12} "
-        + (
-            first
-            if rc == 0
-            else f"exit={rc}\n" + "\n".join("       " + l for l in full.split("\n"))
+    missing = [f for f in REQUIRED if not nonempty(work / f)]
+    if missing:
+        # Validate before making the dir: a refused collect must not leave an empty dir,
+        # or it gets picked up by the report index.
+        sys.exit(
+            f"refusing to collect: {work} is missing required artifacts "
+            f"{', '.join(missing)}.\n{work} is an incomplete WORK dir (fetch likely "
+            "failed) -- re-run the review."
         )
-    )
-lines.append(f"======== {npass} green / {len(res)-npass} red ========")
-(D / "GATES.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-print(f"  collected into {D}  ({copied} items, {npass}/7 green)")
-
-# Refresh the aggregate report right after collect (a manual step gets forgotten, and a
-# forgotten one leaves the report inconsistent with reality). _report.py is a dev-only tool
-# and may not ship; skip it silently when absent.
-_rep = HERE / "_report.py"
-if _rep.is_file():
-    subprocess.run([sys.executable, str(_rep)], check=False)
-if npass != 7:
-    print(
-        f"  ⚠️ this report has {7-npass} gate(s) unpassed — the index marks it; do not treat it as a conclusion"
-    )
-
-# collect is the last automatic step; the next step, git commit, is manual, and "a manual
-# step gets forgotten" is exactly why #4860 sat unstaged in the worktree. Remind explicitly
-# and point at the breakpoint detector.
-print(
+    out = HERE / "reports" / f"PR-{pr}"
+    out.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    for f in REQUIRED + OPTIONAL:
+        if nonempty(work / f):
+            shutil.copy2(work / f, out / f)
+            copied += 1
+        elif f in OPTIONAL:
+            (out / f).unlink(missing_ok=True)
+    # GATES.txt is this report's credibility receipt: the gate's own output, as it ran.
+    if nonempty(work / "gates.out"):
+        shutil.copy2(work / "gates.out", out / "GATES.txt")
+    else:
+        (out / "GATES.txt").write_text(
+            "no gate output was recorded for this report (WORK/gates.out is missing); "
+            "do not treat it as a conclusion\n",
+            encoding="utf-8",
+        )
+    print(f"  collected into {out}  ({copied} items)")
     # reports/ is gitignored: a card is published to the PR, not committed to the repo.
-    # The old instruction told the reader to run a command this skill's own .gitignore
-    # refuses, which is the same prompt-vs-reality drift check_prompt_artifacts exists for.
-    f"  ↳ not published yet: python3 _publish.py {pr} --post (dry-run without --post)."
-)
+    print(
+        f"  ↳ not published yet: python3 _publish.py {pr} --post (dry-run without --post)."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

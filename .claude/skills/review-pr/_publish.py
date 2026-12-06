@@ -1,37 +1,60 @@
-"""Publish gate (phase-2): post a collected report to the PR, as the bot (see _identity), under the rules.
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Publish (phase 2): post a collected verdict to the PR as one review, as the bot.
 
-The card goes up as a PR *review* (`event: "COMMENT"`, never APPROVE/REQUEST_CHANGES -- this
-bot is advisory and does not gate merges), with the findings that can be anchored attached to
-the lines they are about and the rest left in the review summary. A finding that cites a span
-(`path:1002-1012`) is anchored to the whole span, not to its first line: the reader otherwise
-sees a comment pinned to one line of a block the finding is about, which reads as a claim
-about that line. A citation the diff does not reach cannot be anchored at all, and instead
-earns a blob permalink pinned to the head SHA in the summary, so the reader sees the code
-without going to find it by hand. Measured on 14 real cards:
-a card's findings average 2081 characters in one top-level comment, a single finding averages
-662, and half of all findings cite a line that is inside the PR's diff. Those halves read far
-better next to the code than buried in a wall of prose.
+The review's event is COMMENT, never APPROVE or REQUEST_CHANGES: this bot is advisory
+and does not gate merges. It is posted the way a person posts one, so GitHub decides
+where each finding lands:
 
-A finding is anchored only if BOTH hold:
-  - the cited line is in the diff (GitHub rejects anything else), and
-  - check_citations.py did not flag that citation (neither a hard failure nor a note).
-The second is the one that matters. A top-level card that cites a wrong line is a flaw the
-reader works around; an inline comment on the wrong line lands in the author's working view
-and is visibly wrong, and a reviewer who gets burned once stops reading the rest. Anchoring is
-a privilege a finding earns by having a citation that checks out -- when citations.txt is
-missing or the checker could not run, nothing is anchored and the whole card stays in the
-summary. card.md itself is never trimmed: it is the archived record and the gates check its
-shape; the split is a presentation decision made at publish time.
+1. open a pending review on the head the verdict was decided at (REST, no event);
+2. for each finding on a line of the head, add one thread at its `file` and `line`
+   (GraphQL addPullRequestReviewThread). GitHub takes a thread on a line of the diff
+   and refuses any other (an error on the mutation itself); a refused finding goes in
+   the summary instead, with a permalink to its line. An answer that is neither -- no
+   answer, or none GitHub would give -- is not taken for a refusal: the review's own
+   threads are read back, every page, and the finding is inline exactly when one of them
+   is it. A read-back that does not come back is asked once more; when that one does
+   not either, nothing is submitted (step 3), so no finding is both a thread and in the
+   summary. A finding at the base tip (a K3 caller the base gained)
+   and the PR text are never threads: the summary carries them, the former linked at
+   the base tip. Findings still open from an earlier round are listed in the summary,
+   apart from the new ones;
+3. submit it with the summary (REST, event COMMENT). Anything that fails after step 1
+   deletes the pending review, so nothing half-posted stays behind.
 
-Rules (after run_one, given 7 green gates):
-  - Review line is 🔴 HIGH RISK  → POST too: the reviewer who triggered it must see the high-risk
-    findings (still advisory, not a merge gate); a warning annotation also flags it in the checks UI
-  - otherwise (✅ / ⚠️ / notes only) → POST: post card.md as a PR review
-  - already posted (same head SHA, by marker) → SKIP: do not repost
-  - PR already merged/closed         → SKIP: a post-merge follow-up should not go as a PR review
-Publishing identity = the owner of ATOM_BOT_TOKEN(_FILE), named by ATOM_BOT_LOGIN. Dry-run by default; --post actually posts.
+Nothing here parses a diff or reads a finding's text: a finding's place is verdict.json's
+`file`, `side` and `line`, which _panel.py checked against that side's tree, and the
+answer to "is that line in the diff" is GitHub's.
 
-A marker line is embedded at the end of the review summary for followup/dedup:
+What is posted is verdict.json alone, as _panel.py's gate wrote it and _collect.py
+copied it into reports/PR-<pr>/: the verdict, its severity, the summary lines, each
+posted finding, the head and the hidden block the next round reads. The review agents
+had exited, sandboxed, before the gate ran, and none of them could write the reports
+(run_one.sh, _sandbox.sh).
+
+Rules:
+  - no verdict.json        -> SKIP: _panel.py's gate did not run
+  - PR state unreadable    -> FAIL: GitHub did not say whether it is open
+  - PR merged or closed    -> SKIP: a follow-up is not a PR review
+  - reviews unreadable     -> FAIL: a page of the PR's reviews did not come back, so
+                              nobody can say whether this head was posted
+  - already reviewed       -> SKIP: the bot's newest submitted review is on this head
+                              (_scope.reviewed, the rule fetch.sh decided it by before
+                              any agent ran; GitHub's author, submitted_at and
+                              commit_id), every page read. A head the PR returns to
+                              after another was reviewed is not: its new round posts
+  - otherwise              -> POST, 🔴 BLOCK too (with a warning annotation)
+Nobody's text decides "already reviewed", the bot's own included: only those fields do. A
+FAIL, and a post that fails, exit non-zero and leave the workflow's status file
+(.atom-review-status, class `flow`) for _notify.py, which tells the owner.
+The token is ATOM_BOT_TOKEN, else the github.com password in the git credential store
+ATOM_BOT_TOKEN_FILE names; it must belong to ATOM_BOT_LOGIN's account (_identity),
+checked with GitHub before anything is posted, and it reaches curl on stdin, never on
+its command line; a request's body reaches curl in a file, never on its command line
+either. Dry run by default; --post posts.
+
+The review summary ends with the marker, then the hidden block:
   <!-- <bot-login> review pr=<pr> head=<sha> -->
 """
 
@@ -39,609 +62,429 @@ import argparse
 import json
 import os
 import pathlib
-import re
 import subprocess
 import sys
+import tempfile
+import urllib.parse
 
 import _identity
+import _panel
+import _scope
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-import check_citations  # noqa: E402  -- the one authority on whether a citation resolves
-
 REPORTS = HERE / "reports"
-REPO = os.environ.get("GITHUB_REPOSITORY", "ROCm/ATOM")  # neither a secret nor machine-specific
-BOT = _identity.login()  # see _identity: the account is configuration, not a constant
+REPO = os.environ.get("GITHUB_REPOSITORY", "ROCm/ATOM")
+BOT = _identity.login()
+# How much of a finding's problem the summary index shows: enough to recognise it, one
+# line per entry.
+CLAUSE = 110
+# GitHub's largest page; a list is read page by page until one comes back short.
+PAGE = 100
+# One thread on one line of the head; GitHub refuses it when that line is not in the
+# diff, and says so in `errors`.
+THREAD = """
+mutation($review: ID!, $path: String!, $line: Int!, $body: String!) {
+  addPullRequestReviewThread(input: {pullRequestReviewId: $review, path: $path,
+      line: $line, side: RIGHT, subjectType: LINE, body: $body}) {
+    thread { id }
+  }
+}"""
+# The threads a review holds, a page at a time, read back when GitHub's answer to adding
+# one was lost.
+THREADS = """
+query($review: ID!, $after: String) {
+  node(id: $review) {
+    ... on PullRequestReview {
+      comments(first: 100, after: $after) {
+        nodes { path line body }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}"""
+# Where GitHub puts its refusal of the mutation: an error on that field.
+REFUSED = ["addPullRequestReviewThread"]
 
 
 def _token():
-    t = os.environ.get("ATOM_BOT_TOKEN")
-    if t:
-        return t.strip()
-    tf = os.environ.get("ATOM_BOT_TOKEN_FILE")
-    if tf:
-        try:
-            m = re.findall(
-                r"(?:ghp_|github_pat_)[A-Za-z0-9_]+",
-                pathlib.Path(tf).read_text(encoding="utf-8"),
-            )
-            if m:
-                return m[-1]
-        except OSError:
-            pass
-    try:
-        with open(os.path.expanduser("~/.git-credentials"), encoding="utf-8") as fh:
-            for line in fh:
-                if "github.com" in line and ":" in line:
-                    return (
-                        line.split("://", 1)[1].split("@")[0].split(":", 1)[1].strip()
-                    )
-    except OSError:
-        pass
-    return ""
+    """ATOM_BOT_TOKEN, else the github.com token of the credential store
+    ATOM_BOT_TOKEN_FILE names (_identity.credential), else ''."""
+    tok = os.environ.get("ATOM_BOT_TOKEN", "").strip()
+    path = os.environ.get("ATOM_BOT_TOKEN_FILE")
+    if tok or not path:
+        return tok
+    return _identity.credential(path)
 
 
 TOK = _token()
-# True when the token came from ~/.git-credentials rather than ATOM_BOT_TOKEN(_FILE).
-# preflight.sh checks the configured path's identity and skips this one entirely, so a
-# hand-run --post on the runner would publish as the credentials' owner while the dedup
-# marker and the identity line name ATOM_BOT_LOGIN's account. The review lands under the
-# wrong name AND the marker claims a head was reviewed by an account that never posted,
-# so the bot later SKIPs that head -- a review silently never published.
-TOK_IS_FALLBACK = bool(TOK) and not (
-    os.environ.get("ATOM_BOT_TOKEN") or os.environ.get("ATOM_BOT_TOKEN_FILE")
-)
+
+
+def _curl(url, method, body, accept="application/vnd.github+json"):
+    """GitHub's answer, parsed, or None. The token is a header curl reads from stdin
+    (`-H @-`), so no process listing shows it; the body is a file curl reads, so no
+    listing shows that either."""
+    cmd = ["curl", "-s", "-m", "25", "-X", method, "-H", f"Accept: {accept}"]
+    cmd += ["-H", "@-"]
+    auth = f"Authorization: token {TOK}\n" if TOK else ""
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8") as fh:
+            if body is not None:
+                json.dump(body, fh)
+                fh.flush()
+                cmd += ["-H", "Content-Type: application/json"]
+                cmd += ["--data-binary", f"@{fh.name}"]
+            out = subprocess.run(
+                [*cmd, url], input=auth, capture_output=True, text=True, check=False
+            ).stdout
+        return json.loads(out or "null")
+    except (ValueError, OSError):
+        return None
 
 
 def _api(path, method="GET", body=None):
-    cmd = ["curl", "-s", "-m", "25", "-X", method]
-    if TOK:
-        cmd += ["-H", f"Authorization: token {TOK}"]
-    cmd += ["-H", "Accept: application/vnd.github+json"]
-    if body is not None:
-        cmd += ["-H", "Content-Type: application/json", "-d", json.dumps(body)]
-    cmd.append(f"https://api.github.com/repos/{REPO}/{path}")
+    """GitHub's REST answer for this repository's `path`, parsed, or None."""
+    return _curl(f"https://api.github.com/repos/{REPO}/{path}", method, body)
+
+
+def _pages(path):
+    """Every row of a list endpoint, page by page; None when a page is not a list,
+    since a list cut short is not a shorter list."""
+    rows, page = [], 1
+    while True:
+        got = _api(f"{path}?per_page={PAGE}&page={page}")
+        if not isinstance(got, list):
+            return None
+        rows += got
+        if len(got) < PAGE:
+            return rows
+        page += 1
+
+
+def _user():
+    """GitHub's answer for the token's own account (GET /user), or None."""
+    return _curl("https://api.github.com/user", "GET", None)
+
+
+def _graphql(query, variables):
+    return _curl(
+        "https://api.github.com/graphql",
+        "POST",
+        {"query": query, "variables": variables},
+    )
+
+
+def verdict(pr):
+    """reports/PR-<pr>/verdict.json as _panel.py wrote it, or None."""
     try:
-        return json.loads(
-            subprocess.run(cmd, capture_output=True, text=True, check=False).stdout
-            or "null"
+        return _panel.read_json(REPORTS / f"PR-{pr}" / _panel.VERDICT)
+    except _panel.PanelError:
+        return None
+
+
+def severity(v):
+    """'high' | 'ok': the severity _panel.py computed."""
+    return "high" if v.get("severity") == "high" else "ok"
+
+
+def threadable(finding):
+    """Whether a finding may become a thread: a line of a file at the head."""
+    return (
+        finding.get("side") == "head"
+        and finding.get("file") not in _panel.PR_TEXT
+        and type(finding.get("line")) is int
+    )
+
+
+def permalink(finding):
+    """A blob URL pinned to the commit of the finding's side (`at`), or None."""
+    at, line = finding.get("at"), finding.get("line")
+    if not at or type(line) is not int:
+        return None
+    path = urllib.parse.quote(finding["file"])
+    return f"https://github.com/{REPO}/blob/{at}/{path}#L{line}"
+
+
+def clause(finding):
+    """The finding's problem, cut to CLAUSE characters at a word, escaped."""
+    return _panel.esc(_panel.short(finding["problem"], CLAUSE))
+
+
+class TooLong(Exception):
+    """The review body passes BODY_CAP with everything cuttable cut."""
+
+
+def build_body(pr, v, inline, loose):
+    """The review summary: the head lines (_panel.head_lines), every finding that is no
+    thread in full with its permalink, an index of the findings on threads, and the end
+    no cut may drop (_panel.uncuttable: still open, closed, the marker, the block)."""
+    # The URL alone on its own line: GitHub expands a bare blob permalink into the code
+    # it points at only when nothing shares the line with it.
+    shown = ["\n\n".join(x for x in (f["text"], permalink(f)) if x) for f in loose]
+    index = [f"- `{_panel.esc(f['file'])}:{f['line']}` — {clause(f)}" for f in inline]
+    head = _panel.head_lines(v)
+    if not inline and any(threadable(f) for f in loose):
+        head.append(
+            f"**0 of {len(loose)} finding(s) are on a line of this diff** "
+            "(GitHub took no thread on their lines) — each is stated in full below."
         )
-    except (json.JSONDecodeError, OSError):
-        return None
+    return capped(pr, head, shown, index, _panel.uncuttable(v))
 
 
-def _api_raw(path, accept):
-    """Same call as _api but returns the body unparsed (used for the .diff media type)."""
-    cmd = ["curl", "-s", "-m", "25"]
-    if TOK:
-        cmd += ["-H", f"Authorization: token {TOK}"]
-    cmd += ["-H", f"Accept: {accept}", f"https://api.github.com/repos/{REPO}/{path}"]
-    try:
-        return subprocess.run(cmd, capture_output=True, text=True, check=False).stdout
-    except OSError:
-        return ""
-
-
-def head_sha(pr):
-    try:
-        d = json.loads(
-            (REPORTS / f"PR-{pr}" / "pr_meta.json").read_text(encoding="utf-8")
+def compose(pr, head, shown, cut, index, unlisted, end):
+    """One review body, `cut` of the full findings and `unlisted` of the index lines
+    left out from the end, each saying so."""
+    parts = [*head, *shown[: len(shown) - cut]]
+    if cut:
+        parts.append(
+            f"**{cut} more finding(s) are not shown:** this review would pass GitHub's "
+            "65536-character limit; the card this run archived on the runner "
+            f"(reports/PR-{pr}/card.md) has every one."
         )
-        return d.get("headRefOid") or (d.get("head") or {}).get("sha") or ""
-    except (OSError, json.JSONDecodeError):
-        return ""
-
-
-def severity(card):
-    """Severity of the Review line: 'high' | 'ok' (anything not 🔴 is ok, i.e. postable)."""
-    for ln in card.splitlines():
-        if ln.startswith("Review"):
-            if "🔴" in ln or "HIGH RISK" in ln.upper():
-                return "high"
-            return "ok"
-    return "ok"
-
-
-# ---------------------------------------------------------------- anchoring
-
-FINDING = re.compile(r"^(🔴|⚠️|📝)\s")
-HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
-# A citation that names a span: `path:1002-1012`. Deliberately tight -- an ASCII hyphen with
-# no whitespace around it. The loose form (spaces allowed, or an en/em dash) misreads ordinary
-# prose: a real card writes "flash_kda.py:381 — 6 published tuning candidates", which a loose
-# pattern reads as the span 381..6 and would hand to GitHub as a backwards range, failing the
-# whole review including the summary. Counted over 221 real findings on this bot's own cards,
-# the tight form matched 25 spans with no false positive; the loose form added exactly that
-# one sentence and nothing true.
-CITE_SPAN = re.compile(r"\b([\w./-]+\.[A-Za-z]{1,6}):(\d+)-(\d+)\b")
-# Past this width a span is not a "section" any more -- it is a comment painted over most of
-# a hunk, which says less about where the problem is than the first line alone does.
-MAX_SPAN = 100
-
-# How much of a finding the summary index shows. Long enough to recognise the finding,
-# short enough that the index stays one line per entry -- which is the whole point of it.
-CLAUSE = 110
-
-
-def pr_diff(pr):
-    """The PR's unified diff: archived next to the report if run_one left one, else fetched."""
-    f = REPORTS / f"PR-{pr}" / "pr.diff"
-    if f.is_file():
-        return f.read_text(encoding="utf-8", errors="replace")
-    return _api_raw(f"pulls/{pr}", "application/vnd.github.v3.diff") or ""
-
-
-def commentable(diff_text):
-    """-> {path: {new_line, ...}} -- the RIGHT-side lines a review comment may attach to.
-
-    GitHub rejects a comment on a line outside the diff, so a finding about context code the
-    PR does not touch simply cannot be anchored. That is correct, not a failure.
-    """
-    out, path, new = {}, None, 0
-    # The final newline terminates the last line; it does not introduce an empty one. Keeping
-    # it would invent a commentable line one past the end of the last hunk -- and a comment on
-    # a line that is not in the diff is rejected by the API, taking the whole review with it.
-    if diff_text.endswith("\n"):
-        diff_text = diff_text[:-1]
-    for ln in diff_text.split("\n"):
-        if ln.startswith("diff --git "):
-            path, new = None, 0
-            continue
-        if ln.startswith("+++ "):
-            p = ln[4:].strip()
-            path = p[2:] if p.startswith("b/") else (None if p == "/dev/null" else p)
-            continue
-        m = HUNK.match(ln)
-        if m:
-            new = int(m.group(1))
-            continue
-        if path is None or not new:
-            continue
-        # Added and context lines exist on the right side and carry a new-file line number;
-        # deletions and the "\ No newline" marker do not.
-        if ln.startswith("+") or ln.startswith(" ") or ln == "":
-            out.setdefault(path, set()).add(new)
-            new += 1
-    return out
-
-
-def flagged_citations(pr):
-    """-> set of 'path:line' that check_citations.py would not vouch for, or None if unknown.
-
-    Reuses the checker's own verdicts (run_one writes them to citations.txt) rather than
-    re-deciding here. **Only the hard failures disqualify** -- a citation whose file is
-    absent or whose line is past the end of it resolves to nothing, and anchoring there
-    would either fail at the API or point at empty space. The proximity notes do not: they
-    say a symbol the finding quoted is not within five lines of the one it cites, which is
-    a quality hint, not evidence the line is wrong, and the checker's own docstring puts
-    that half at roughly 50% precision.
-
-    Counting both halves was measured doing real damage. On aiter#7303 the reviewer
-    produced five findings, every one of them cited, and published with zero inline
-    comments: four proximity notes vetoed four anchors, and the fifth was lost to the
-    merge-target bug fixed alongside this. A 50%-precision heuristic silently switching
-    off the feature it was meant to protect is a worse failure than the wrong anchor it
-    was guarding against -- the wrong anchor is visible and correctable, the absent one
-    looks exactly like a review that had nothing to say.
-
-    None means the checker never ran on this card -- and a citation nobody checked is not
-    a citation that checks out, so the caller still anchors nothing in that case.
-    """
-    f = REPORTS / f"PR-{pr}" / "citations.txt"
-    if not f.is_file():
-        return None
-    text = f.read_text(encoding="utf-8", errors="replace")
-    if "CITATIONS: no card.md" in text or "CITATIONS: no tree" in text:
-        return None
-    if not text.strip():
-        return None
-    # A traceback is not a verdict. The checker runs under `|| true` with its output
-    # tee'd here, so a crash leaves a Python traceback and nothing else -- which read
-    # as "no citation was flagged" and let every finding anchor with no checking at
-    # all. This module's own contract above is the opposite: if the checker could not
-    # run, nothing is anchored. No verdict line IS that case, however the file got
-    # that way. Measured on this bot's own PR, where citations.txt was such a crash.
-    if not any(ln.startswith("CITATIONS") for ln in text.split("\n")):
-        return None
-    out = set()
-    # Hard failures only. They are printed under the `CITATIONS BAD:` header, one per
-    # indented line; `CITATIONS NOTE:` lines are advisory and are left to the human
-    # reading the card.
-    in_bad = False
-    for ln in text.split("\n"):
-        if ln.startswith("CITATIONS BAD:"):
-            in_bad = True
-            continue
-        if ln.startswith("CITATIONS"):
-            in_bad = False
-            continue
-        if not (in_bad and ln.startswith("  ")):
-            continue
-        m = check_citations.CITATION.search(ln)
-        if m:
-            out.add(f"{m.group(1)}:{m.group(2)}")
-    return out
-
-
-def citations(finding):
-    """-> [(path, start, end)] in the order the finding writes them; end == start for a
-    plain `path:line`.
-
-    Spans are matched first and blanked out of the text before the single-line pattern runs
-    over what is left. Otherwise `path:1002-1012` is read twice -- once as the span and once
-    as the plain citation `path:1002` -- and the finding would carry both the block it is
-    about and a second claim about the block's first line.
-    """
-    out, rest = [], finding
-    for m in CITE_SPAN.finditer(finding):
-        a, b = int(m.group(2)), int(m.group(3))
-        # A span that runs backwards is not a span; it is prose that put a number after a
-        # hyphen. Keep its opening line as a plain citation rather than discard the finding's
-        # only pointer -- and never let it reach GitHub as a range.
-        out.append((m.start(), m.group(1), a, b if b > a else a))
-        rest = rest[: m.start()] + " " * (m.end() - m.start()) + rest[m.end() :]
-    for m in check_citations.CITATION.finditer(rest):
-        n = int(m.group(2))
-        out.append((m.start(), m.group(1), n, n))
-    return [(path, a, b) for _, path, a, b in sorted(out)]
-
-
-def resolve_path(path, cmap):
-    """-> the changed file a citation names, or None.
-
-    Cards cite a bare basename constantly. One that matches exactly one changed file is that
-    file; one that matches several is not resolvable, and picking between them is precisely
-    how a comment -- or a link -- lands on code the finding is not about.
-    """
-    if path in cmap:
-        return path
-    base = path.rsplit("/", 1)[-1]
-    same = [k for k in cmap if k.rsplit("/", 1)[-1] == base]
-    return same[0] if len(same) == 1 else None
-
-
-def _unflagged_cites(finding, flagged):
-    """-> the finding's citations, or None if it may not point at anything.
-
-    A finding carrying ANY citation the checker flagged is not anchored and not linked at
-    all, even if some other citation in the same sentence would resolve: the flag says this
-    finding's pointing is unreliable, and inline -- or behind a link the reader follows --
-    is exactly where unreliable pointing costs the most.
-    """
-    if flagged is None:
-        return None
-    cites = citations(finding)
-    if any(f"{p}:{a}" in flagged for p, a, _ in cites):
-        return None
-    return cites
-
-
-def anchor_for(finding, cmap, flagged):
-    """-> (path, start, end) the finding may be attached to, or None. end == start is a
-    single-line anchor; end > start is a span.
-    """
-    cites = _unflagged_cites(finding, flagged)
-    if cites is None:
-        return None
-    for path, a, b in cites:
-        hit = resolve_path(path, cmap)
-        if not hit:
-            continue
-        lines = cmap[hit]
-        if b > a:
-            # Every line of the span must be commentable, not just the two ends. GitHub takes
-            # a span only within one hunk, and `commentable` holds one contiguous run per
-            # hunk -- so "every line present" is exactly "inside one hunk". Checking the ends
-            # alone would accept a span that jumps the gap between two hunks, and that single
-            # malformed entry fails the entire review, summary and all other comments with it.
-            if b - a + 1 <= MAX_SPAN and all(n in lines for n in range(a, b + 1)):
-                return hit, a, b
-            # Only part of the span is inside the diff. Anchor the end that is, rather than
-            # drop a real finding because its citation is wider than what the PR touched.
-            if a in lines:
-                return hit, a, a
-            if b in lines:
-                return hit, b, b
-            continue
-        if a in lines:
-            return hit, a, a
-    return None
-
-
-def cite_text(path, a, b):
-    """`path:12` or `path:12-18` -- how a human writes the anchor this bot computed."""
-    return f"{path}:{a}" if b == a else f"{path}:{a}-{b}"
-
-
-def comment_for(path, a, b, body):
-    """-> one entry of the review's comments[].
-
-    GitHub spells a span as start_line..line with a side for each end. start_line must be
-    strictly below line, which is why a backwards or degenerate span never gets here: it was
-    already collapsed to a single line in citations().
-    """
-    c = {"path": path, "line": b, "side": "RIGHT", "body": body}
-    if b > a:
-        c["start_line"] = a
-        c["start_side"] = "RIGHT"
-    return c
-
-
-def anchor_label(c):
-    """`path:12-18` for a comments[] entry, span or not -- used when folding anchors back
-    into the summary, where the reader has only the text to go on."""
-    return cite_text(c["path"], c.get("start_line", c["line"]), c["line"])
-
-
-def permalink(path, a, b, sha):
-    """A blob URL pinned to the head SHA. Pinned, not a branch: the branch moves, and a link
-    that drifts off the code it was written about is the same defect as a wrong anchor,
-    arriving later."""
-    frag = f"#L{a}" if b == a else f"#L{a}-L{b}"
-    return f"https://github.com/{REPO}/blob/{sha}/{path}{frag}"
-
-
-def permalinks_for(finding, cmap, flagged, sha):
-    """-> the blob permalinks a finding that could NOT be anchored has earned.
-
-    GitHub will not take a comment on a line outside the diff, correctly, so such a finding
-    stays in the summary as bare text the reader has to go and look up. A permalink is what
-    can be offered instead -- GitHub expands one into the code it names.
-
-    Two gates, and both exist so this never links to the wrong code. The checker's verdict
-    applies exactly as it does to anchoring: a flagged finding gets no link. And the path has
-    to resolve to a file this PR actually touched -- a blob URL built from an unresolved
-    basename is a guess, and a guess that 404s is the better of its two outcomes.
-    """
-    cites = _unflagged_cites(finding, flagged)
-    if cites is None or not sha:
-        return []
-    out = []
-    for path, a, b in cites:
-        hit = resolve_path(path, cmap)
-        if not hit:
-            continue
-        u = permalink(hit, a, b, sha)
-        if u not in out:
-            out.append(u)
-    return out
-
-
-def first_clause(finding, cite=""):
-    """The finding's opening clause, for the summary index."""
-    s = FINDING.sub("", finding).strip()
-    # Drop a leading [verified] / [verified mechanism, inferred reachability] tag, and the
-    # citation the index line already carries -- both cost width and say nothing new there.
-    s = re.sub(r"^\[[^\]]{0,60}\]\s*", "", s)
-    if cite:
-        # `(?:-\d+)?` is not decoration. When a finding cites `path:563-569` but only 563 is
-        # inside the diff, the anchor -- and so `cite` -- is `path:563`, and stripping only
-        # that leaves the index line opening with a bare "-569". Found on a real card the
-        # first time this ran over one.
-        s = re.sub(r"^`?" + re.escape(cite) + r"(?:-\d+)?`?[,:]?\s*", "", s)
-    for sep in (" — ", " -- ", "; "):
-        if sep in s[:CLAUSE + 40]:
-            s = s.split(sep, 1)[0]
-            break
-    if len(s) > CLAUSE:
-        s = s[:CLAUSE].rsplit(" ", 1)[0] + "…"
-    return s.strip()
-
-
-def _line_starting(card, prefix):
-    """The first card line beginning with `prefix`, indented or not, any case.
-
-    The gate (`triage._check_coverage_line`) matches on `strip().lower()`, and SKILL.md
-    asks the card to carry rules.txt's `  coverage: ...` line verbatim. Both ends accept
-    the same line.
-    """
-    want = prefix.lower()
-    for ln in card.split("\n"):
-        st = ln.strip()
-        if st.lower().startswith(want):
-            return st
-    return ""
-
-
-# The inline index exactly as build_review writes it, so the degraded retry can remove it.
-# If build_review's wording changes and this stops matching, the test below fails rather
-# than the index silently surviving into a review that has no anchors.
-INDEX_BLOCK = re.compile(
-    r"\n*\*\*\d+ finding\(s\) posted inline, on the lines they are about:\*\*\n(?:.*\n?)*?(?=\n\n|\Z)"
-)
-
-
-def build_review(pr, card, diff_text, flagged, sha):
-    """-> the exact body of POST /pulls/{pr}/reviews.
-
-    event is always COMMENT. This bot is advisory: APPROVE or REQUEST_CHANGES would make it a
-    merge gate and would change what the workflow's permissions mean.
-    """
-    cmap = commentable(diff_text)
-    comments, index, loose = [], [], []
-    for ln in card.split("\n"):
-        if not FINDING.match(ln):
-            continue
-        a = anchor_for(ln, cmap, flagged)
-        if a:
-            comments.append(comment_for(a[0], a[1], a[2], ln.strip()))
-            cite = cite_text(*a)
-            index.append(f"- `{cite}` — {first_clause(ln, cite)}")
-        else:
-            links = permalinks_for(ln, cmap, flagged, sha)
-            # Each URL alone on its own line. GitHub expands a bare blob permalink into the
-            # code it points at only when nothing shares the line with it; inside the
-            # sentence it collapses to a shortened link, which tells the reader less than the
-            # `path:line` already sitting there. The finding's own text is left exactly as
-            # the card wrote it -- the link is in addition, never instead.
-            loose.append("\n\n".join([ln.strip()] + links))
-
-
-    parts = [p for p in (_line_starting(card, "## "),) if p]
-    # The card's one bold sentence saying what the PR does. SKILL.md requires it and says
-    # who it is for -- "a reviewer who has not opened the diff" -- and the posted review is
-    # exactly where that reader is. It was assembled out of every published review from the
-    # start: the summary opened on a verdict with no statement of what was being judged.
-    what = _line_starting(card, "**")
-    if what:
-        parts.append(what)
-    # Coverage sits above the findings: it says whether they are all of them. The gate
-    # reads card.md; this builds the body that is posted, so both have to carry it.
-    for pref in ("Review:", "Coverage:", "Validation"):
-        l = _line_starting(card, pref)
-        if l:
-            parts.append(l)
-    if loose:
-        parts.append("\n\n".join(loose))
     if index:
-        # Not decoration. Without it a reader of the summary alone cannot tell whether three
-        # findings exist elsewhere or none do -- and an invisible finding reads exactly like a
-        # finding that was never made.
+        listed = index[: len(index) - unlisted]
+        more = [f"- … and {unlisted} more, each on its thread"] if unlisted else []
         parts.append(
             f"**{len(index)} finding(s) posted inline, on the lines they are about:**\n"
-            + "\n".join(index)
+            + "\n".join(listed + more)
         )
-    elif loose:
-        # With findings but no anchors, say so: otherwise the review carries no inline
-        # comments and nothing telling the reader any were expected.
-        parts.append(
-            f"**0 of {len(loose)} finding(s) could be anchored to a line in this diff** "
-            "— each is stated in full above. A finding anchors when it cites a "
-            "`path:line` inside this diff's hunks."
-        )
-    ind = _line_starting(card, "_Independent refutation:")
-    if ind:
-        parts.append(ind)
-    parts.append(f"<!-- {BOT} review pr={pr} head={sha} -->")
+    return "\n\n".join([*parts, end])
+
+
+def capped(pr, head, shown, index, end):
+    """The summary under BODY_CAP: the full findings are cut from the end first, then
+    the index of those on threads (each is on GitHub as its thread), each cut said.
+    TooLong when even that leaves it over: nothing is posted (the gate budgets the head
+    and `end` so that this does not happen)."""
+    cuts = [(c, 0) for c in range(len(shown) + 1)]
+    cuts += [(len(shown), u) for u in range(1, len(index) + 1)]
+    for cut, unlisted in cuts:
+        body = compose(pr, head, shown, cut, index, unlisted, end)
+        if len(body) <= _panel.BODY_CAP:
+            return body
+    raise TooLong(
+        f"the review body is {len(body)} characters with every finding and index line "
+        f"cut, over {_panel.BODY_CAP}: nothing was posted"
+    )
+
+
+def plan(pr, v):
+    """What --payload prints: the threads it would add, and the summary if GitHub
+    took every one of them (it decides at post time)."""
+    inline = [f for f in v["findings"] if threadable(f)]
+    loose = [f for f in v["findings"] if not threadable(f)]
+    threads = [
+        {"path": f["file"], "line": f["line"], "side": "RIGHT", "body": f["text"]}
+        for f in inline
+    ]
     return {
+        "commit_id": v["head"],
         "event": "COMMENT",
-        "commit_id": sha,
-        "body": "\n\n".join(parts),
-        "comments": comments,
+        "threads": threads,
+        "body": build_body(pr, v, inline, loose),
     }
 
 
-def review_payload(pr):
-    d = REPORTS / f"PR-{pr}"
-    return build_review(
-        pr,
-        (d / "card.md").read_text(encoding="utf-8").rstrip(),
-        pr_diff(pr),
-        flagged_citations(pr),
-        head_sha(pr),
+def by_bot(row):
+    return isinstance(row, dict) and _identity.is_bot(
+        (row.get("user") or {}).get("login")
     )
 
 
-def already_posted(pr, sha):
-    """Whether this bot already posted for this head (by marker).
-
-    Both endpoints: the marker used to ride in an issue comment and now rides in a review
-    summary, so a dedup check that only reads one of them would repost over the old runs.
-    Every identity this bot has spoken as counts -- a review that was posted does not
-    become un-posted because the account changed (see _identity).
-    """
-    marks = _identity.markers(pr, sha)
-    for ep in (f"issues/{pr}/comments?per_page=100", f"pulls/{pr}/reviews?per_page=100"):
-        cs = _api(ep)
-        if isinstance(cs, list) and any(
-            any(m in (c.get("body") or "") for m in marks) for c in cs
-        ):
-            return True
-    return False
+def already_reviewed(pr, sha):
+    """Whether this head is already reviewed, by the one rule fetch.sh decided it with
+    before any agent ran (_scope.reviewed: the bot's newest submitted review is on it,
+    by GitHub's author, submitted_at -- a pending one has none -- and commit_id), over
+    every page of the PR's reviews as GitHub gives them now; None when a page cannot be
+    read, which says neither."""
+    reviews = _pages(f"pulls/{pr}/reviews")
+    if reviews is None:
+        return None
+    return _scope.reviewed(sha, reviews)
 
 
 def decide(pr):
-    """-> (action, reason). action in POST | HOLD | SKIP."""
-    d = REPORTS / f"PR-{pr}"
-    card = d / "card.md"
-    if not card.is_file():
-        return "SKIP", f"reports/PR-{pr}/card.md does not exist (run run_one first)"
-    pull = _api(f"pulls/{pr}")
-    if isinstance(pull, dict) and (
-        pull.get("merged_at") or pull.get("state") != "open"
-    ):
-        state = "merged" if pull.get("merged_at") else pull.get("state")
-        return (
-            "SKIP",
-            f"PR already {state} (post-merge follow-up, should not go as a PR review)",
+    """-> (action, reason). action in POST | SKIP | FAIL."""
+    v = verdict(pr)
+    if v is None:
+        return "SKIP", (
+            f"reports/PR-{pr}/verdict.json does not exist or is unreadable (run "
+            "run_one first; only _panel.py's gate writes it, and run_one writes none at a "
+            "head already reviewed)"
         )
-    sha = head_sha(pr)
-    if sha and already_posted(pr, sha):
-        return "SKIP", f"same head {sha[:9]} already posted (marker hit)"
-    # Post the card for EVERY verdict, including 🔴: the reviewer who asked for the review must
-    # see it, and 🔴 is exactly what they most need to see. It stays advisory (the Review line
-    # says so) and never gates merge; main() adds a warning annotation for the 🔴 ones.
+    pull = _api(f"pulls/{pr}")
+    if not isinstance(pull, dict) or not isinstance(pull.get("state"), str):
+        return "FAIL", f"GitHub did not say whether PR #{pr} is open: {str(pull)[:200]}"
+    if pull.get("merged_at") or pull["state"] != "open":
+        state = "merged" if pull.get("merged_at") else pull["state"]
+        return "SKIP", f"PR already {state} (a follow-up is not a PR review)"
+    posted = already_reviewed(pr, v["head"])
+    if posted is None:
+        return "FAIL", (
+            f"a page of PR #{pr}'s reviews could not be read, so whether {BOT} already "
+            f"posted at head {v['head'][:9]} is unknown; nothing is posted"
+        )
+    if posted:
+        return "SKIP", f"head {v['head'][:9]} already reviewed: {BOT}'s newest review"
     return "POST", "postable"
 
 
-def post_identity_ok():
-    """-> (ok, message). Whether the token about to post belongs to BOT.
-
-    Only enforced on the ~/.git-credentials fallback, because that is the path
-    preflight.sh does not cover. Fail-closed: posting under a mismatched identity
-    is not recoverable -- the marker it writes makes the bot skip that head later.
-    """
-    if not TOK_IS_FALLBACK:
-        return True, ""
-    who = (_api("user") or {}).get("login") or ""
-    if who.lower() == BOT.lower():
+def identity_ok():
+    """-> (ok, message): the token belongs to BOT, per GitHub. Fail closed: a review
+    under another account writes a marker BOT never earned, and the bot then skips
+    that head for good."""
+    if not TOK:
+        return False, "no token: set ATOM_BOT_TOKEN or ATOM_BOT_TOKEN_FILE"
+    who = (_user() or {}).get("login") or ""
+    if _identity.is_bot(who):
         return True, ""
     return False, (
-        f"the token came from ~/.git-credentials and belongs to {who or '<unknown>'}, "
-        f"but ATOM_BOT_LOGIN says {BOT}. Posting would publish under the wrong account "
-        f"and write a {BOT} dedup marker for a review {BOT} never made, so the bot would "
-        f"skip this head later. Set ATOM_BOT_TOKEN, or set ATOM_BOT_LOGIN={who}."
+        f"the token belongs to {who or '<unknown>'}, but ATOM_BOT_LOGIN says {BOT}; "
+        "posting would publish under the wrong account and write a marker for a review "
+        f"{BOT} never made. Set ATOM_BOT_LOGIN to the token's owner, or use its token."
     )
 
 
-def do_post(pr):
-    """Post the card as a review. Only ever reached from main() under --post."""
-    ok, why = post_identity_ok()
+class Unknown(Exception):
+    """GitHub's answer to adding a thread was lost, and so were two read-backs."""
+
+
+def add_thread(review_node, finding):
+    """True when the finding is a thread of the review on its line: GitHub took it, or
+    -- its answer lost -- the review's threads, read back, hold it. A refusal (GitHub's
+    error on the mutation) is False. Unknown when neither the answer nor a read-back,
+    asked twice, comes back."""
+    r = _graphql(
+        THREAD,
+        {
+            "review": review_node,
+            "path": finding["file"],
+            "line": finding["line"],
+            "body": finding["text"],
+        },
+    )
+    made = ((r or {}).get("data") or {}) if isinstance(r, dict) else {}
+    if ((made.get("addPullRequestReviewThread") or {}).get("thread") or {}).get("id"):
+        return True
+    errors = r.get("errors") if isinstance(r, dict) else None
+    if isinstance(errors, list) and any(
+        isinstance(e, dict) and e.get("path") == REFUSED for e in errors
+    ):
+        return False
+    for _ in range(2):
+        held = holds(review_node, finding)
+        if held is not None:
+            return held
+    raise Unknown(f"{finding['file']}:{finding['line']}")
+
+
+def holds(review_node, finding):
+    """Whether the review's threads, read back page by page, include this finding at
+    its line; None when a page does not come back."""
+    want = (finding["file"], finding["line"], finding["text"])
+    after = None
+    while True:
+        r = _graphql(THREADS, {"review": review_node, "after": after})
+        data = r.get("data") if isinstance(r, dict) else None
+        node = data.get("node") if isinstance(data, dict) else None
+        page = node.get("comments") if isinstance(node, dict) else None
+        if not isinstance(page, dict) or not isinstance(page.get("nodes"), list):
+            return None
+        if any(
+            isinstance(c, dict)
+            and (c.get("path"), c.get("line"), c.get("body")) == want
+            for c in page["nodes"]
+        ):
+            return True
+        more = page.get("pageInfo") or {}
+        if not more.get("hasNextPage"):
+            return False
+        after = more.get("endCursor")
+        if not isinstance(after, str):
+            return None
+
+
+def drop_pending(pr):
+    """Delete the bot's pending review on the PR, if one was left behind: GitHub allows
+    one, and a run killed mid-post would otherwise block every later one."""
+    for r in _pages(f"pulls/{pr}/reviews") or []:
+        if by_bot(r) and r.get("state") == "PENDING" and isinstance(r.get("id"), int):
+            _api(f"pulls/{pr}/reviews/{r['id']}", method="DELETE")
+
+
+def landed(review):
+    """Whether GitHub's answer is a submitted review: a link, and not PENDING."""
+    return (
+        isinstance(review, dict)
+        and bool(review.get("html_url"))
+        and review.get("state") != "PENDING"
+    )
+
+
+def read_back(pr, rid):
+    """The review as GitHub holds it, asked twice; None when neither answer has its
+    state."""
+    for _ in range(2):
+        got = _api(f"pulls/{pr}/reviews/{rid}")
+        if isinstance(got, dict) and isinstance(got.get("state"), str):
+            return got
+    return None
+
+
+def do_post(pr, v):
+    """Post `v` as one review; (ok, message). Only reached from main() under --post.
+    When the answer to the submit is not a submitted review, the review is read back
+    by its id: submitted after all, it stands; still pending, it is deleted; unknown,
+    it is left (a later run deletes a pending one first, drop_pending)."""
+    ok, why = identity_ok()
     if not ok:
         return False, why
-    payload = review_payload(pr)
-    assert payload["event"] == "COMMENT", "this bot never approves or requests changes"
-    # A review is all-or-nothing: GitHub rejects the whole call -- summary included -- if
-    # any one comments[] entry names a line it will not accept. A span anchor is a second
-    # way to produce exactly that: start_line..line must sit inside one hunk, and a range
-    # built across a gap is refused like any bad line. The anchor set is computed
-    # from the diff's own hunks, but an off-by-one there would lose the entire review,
-    # which is strictly worse than the plain comment this replaced. So: try anchored, and
-    # if that is refused, send the same review with the anchors dropped. Same endpoint and
-    # the same single call site either way, so the drift check in check_prompts still holds.
-    for attempt in ("anchored", "summary-only"):
-        if attempt == "summary-only":
-            # Fold the anchors back into the body before dropping them. A review that
-            # silently sheds half its findings reads exactly like a review that only had
-            # the other half -- the failure this project keeps finding in its own parts.
-            payload = dict(payload)
-            # Drop the inline index first. It says "N finding(s) posted inline, on the lines
-            # they are about" -- true of the attempt GitHub just refused, false of the one
-            # being sent, where comments[] is empty. Left in, the degraded review claims N
-            # findings sit on lines that carry nothing and then prints the same N again
-            # below: the reader is told to look somewhere there is nothing, which is the
-            # inverse of the silence this fallback exists to prevent.
-            payload["body"] = INDEX_BLOCK.sub("", payload["body"]).rstrip()
-            payload["body"] = (
-                payload["body"]
-                + "\n\n_The findings below could not be attached to their lines — GitHub "
-                "refused the anchored review, so they are inlined here instead._\n\n"
-                + "\n\n".join(
-                    f"`{anchor_label(c)}` — {c['body']}" for c in payload["comments"]
+    drop_pending(pr)
+    opened = _api(f"pulls/{pr}/reviews", method="POST", body={"commit_id": v["head"]})
+    if not isinstance(opened, dict) or not opened.get("node_id"):
+        return False, f"GitHub opened no review: {str(opened)[:200]}"
+    # Whether the review stays: submitted, or its state unknown. Anything else that
+    # happens after it opened deletes it.
+    rid, keep = opened.get("id"), False
+    try:
+        inline, loose = [], []
+        for f in v["findings"]:
+            took = threadable(f) and add_thread(opened["node_id"], f)
+            (inline if took else loose).append(f)
+        body = build_body(pr, v, inline, loose)
+        submitted = _api(
+            f"pulls/{pr}/reviews/{rid}/events",
+            method="POST",
+            body={"event": "COMMENT", "body": body},
+        )
+        keep = landed(submitted)
+        if not keep:
+            back = read_back(pr, rid)
+            keep = back is None or back["state"] != "PENDING"
+            if back is None:
+                return False, (
+                    f"GitHub's answer to the submit was {str(submitted)[:200]}, and two "
+                    f"read-backs of review {rid} did not come back: whether it was "
+                    "submitted is unknown, so it is left as it is"
                 )
-            )
-            payload["comments"] = []
-        r = _api(f"pulls/{pr}/reviews", method="POST", body=payload)
-        if isinstance(r, dict) and r.get("html_url"):
-            n = len(payload["comments"])
-            how = "" if attempt == "anchored" else "  [ANCHORS REFUSED -- folded into summary]"
-            return True, (
-                f'{r["html_url"]}  ({n} inline, '
-                f'{len(payload["body"])} chars in summary){how}'
-            )
-        if not payload["comments"]:
-            break  # the summary-only attempt failed too; nothing left to degrade to
-    return False, str(r)[:200]
+            submitted = back if keep else submitted
+    except TooLong as exc:
+        return False, str(exc)
+    except Unknown as exc:
+        return False, (
+            f"GitHub's answer to the thread at {exc} was lost and two read-backs of the "
+            "review did not come back: it may or may not be inline, so nothing was "
+            "submitted"
+        )
+    finally:
+        if not keep:
+            _api(f"pulls/{pr}/reviews/{rid}", method="DELETE")
+    if landed(submitted):
+        refused = sum(1 for f in loose if threadable(f))
+        return True, (
+            f"{submitted['html_url']}  ({len(inline)} inline, {refused} refused by "
+            f"GitHub, {len(body)} chars in summary)"
+        )
+    return False, f"GitHub would not submit the review: {str(submitted)[:200]}"
 
 
 def main(argv):
@@ -655,35 +498,58 @@ def main(argv):
     ap.add_argument(
         "--payload",
         action="store_true",
-        help="print the exact JSON that would be POSTed to /pulls/<pr>/reviews (never posts)",
+        help="print the threads and summary it would post (never posts)",
     )
     a = ap.parse_args(argv)
-    print(
-        f'=== publish gate  [{"POST" if a.post else "DRY-RUN"}]  identity={BOT}  repo={REPO} ==='
-    )
-    posted, failed = [], []
-    for pr in a.prs:
-        action, reason = decide(pr)
-        if action == "POST" and a.post:
-            ok, info = do_post(pr)
-            print(f'  #{pr}: POST -> {"✅ "+info if ok else "❌ "+info}')
-            (posted if ok else failed).append(pr)
-            if ok and severity((REPORTS / f"PR-{pr}" / "card.md").read_text(encoding="utf-8")) == "high":
-                # extra signal in the checks UI; the card itself is already posted as a comment
-                print(f"::warning title={BOT} HIGH RISK::PR #{pr} — review flags HIGH RISK (advisory, not a merge gate)")
-        else:
-            print(f"  #{pr}: {action} — {reason}")
-        if a.payload and (REPORTS / f"PR-{pr}" / "card.md").is_file():
-            print(json.dumps(review_payload(pr), indent=2, ensure_ascii=False))
+    mode = "POST" if a.post else "DRY-RUN"
+    print(f"=== publish gate  [{mode}]  identity={BOT}  repo={REPO} ===")
+    failed, high = [], []
+    # What this prints quotes GitHub's answers and the verdict (the PR's paths, the
+    # findings): in the job log, none of it is a workflow command.
+    with _panel.commands_stopped():
+        for pr in a.prs:
+            action, reason = decide(pr)
+            v = verdict(pr)
+            if action == "FAIL":
+                print(f"  #{pr}: ❌ {reason}")
+                failed.append((pr, reason))
+            elif action == "POST" and a.post:
+                ok, info = do_post(pr, v)
+                print(f"  #{pr}: POST -> {'✅ ' + info if ok else '❌ ' + info}")
+                if not ok:
+                    failed.append((pr, info))
+                elif severity(v) == "high":
+                    high.append(pr)
+            else:
+                print(f"  #{pr}: {action} — {reason}")
+            if a.payload and v is not None:
+                try:
+                    print(json.dumps(plan(pr, v), indent=2, ensure_ascii=False))
+                except TooLong as exc:
+                    print(f"  #{pr}: no payload: {exc}")
+    for pr in high:
+        print(
+            f"::warning title={BOT} HIGH RISK::PR #{pr} — review flags HIGH "
+            "RISK (advisory, not a merge gate)"
+        )
     if failed:
-        print(f"  ❌ failed to post: {failed}")
-        # Exit non-zero, or a review that was refused is indistinguishable from one
-        # that went up. The refusal this most likely is -- a token that may post issue
-        # comments but not create reviews -- would otherwise be invisible to the caller
-        # on every single run, and the card would be lost each time while the step
-        # stayed green. The API message is printed above; this makes someone read it.
+        # Non-zero, or a refused review is indistinguishable from one that went up; and
+        # the status file, so _notify.py tells the owner why.
+        print(f"  ❌ failed to post: {[pr for pr, _ in failed]}")
+        report_failure("; ".join(f"#{pr}: {why}" for pr, why in failed))
         return 1
     return 0
+
+
+def report_failure(why):
+    """The workflow's status file (.atom-review-status, as run_one.sh writes it), for
+    _notify.py's step after this one: class `flow`, the reason. Only in a workflow
+    (GITHUB_WORKSPACE set); by hand the line above says it."""
+    workspace = os.environ.get("GITHUB_WORKSPACE")
+    if workspace:
+        path = pathlib.Path(workspace) / ".atom-review-status"
+        line = " ".join(why.split())  # one line: _notify.py reads `<class>\t<message>`
+        path.write_text(f"flow\t_publish.py posted nothing: {line}\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

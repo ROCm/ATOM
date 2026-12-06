@@ -1,5 +1,8 @@
 # ATOM review rules
 
+Rendered from `_rules_data.py` by `triage.py render`. Do not edit — edit the record there
+and render; `triage.py rendered` (the selftest lane) fails on a copy that differs.
+
 Rule bodies, injected into a review by `triage.py expand` according to the
 families triage derived for the diff. They are NOT in SKILL.md: the median PR
 needs a fraction of them, and shipping all of them into every review costs
@@ -27,10 +30,11 @@ mean the same thing in both. The catalog is the human-facing authority; this fil
 what `triage.py expand` injects. Where they differ, they differ on purpose, and the
 two divergences are recorded here so neither reads as drift:
 
-**This file carries 23 rules the catalog does not.** `A4 A5 B7 D10 D11 E4 F2 G2`
+**This file carries 31 rules the catalog does not.** `A4 A5 B7 D10 D11 E4 F2 G2`
 extend existing families; `H` (batch object invariants), `I` (stateful cache
-invariants), `J` (process environment invariants) and `T` (Triton kernel review) are
-new families; `N1-N6` are distilled
+invariants), `J` (process environment invariants), `K` (the repo's `REVIEW.md`
+checklist) and `T` (Triton kernel review) are new families; `STEP4` is a pseudo-rule, a
+step to perform rather than a defect shape; `N1-N6` are distilled
 from `references/maintainer-lens.md` section 3 -- the maintainer's lens -- so a
 reviewer reading the lens and a bot applying `N1-N6` are applying the same standard.
 `HK1-HK7` are here too, as the Housekeeping table rather than numbered bodies.
@@ -39,20 +43,22 @@ reviewer reading the lens and a bot applying `N1-N6` are applying the same stand
 removed here on evidence, not taste: none of the five had an ATOM citation, a
 targeted search for each found no ATOM instance, and they were the only ids in
 `UNREACHABLE_BY_DESIGN` whose section header claimed "always check" -- no evidence
-AND no trigger. The asks themselves did not disappear: `triage.py`'s `perf_claims()`
-and `test_quality()` still surface "no units or baseline named" and "shapes are all
-small" for Step 1b to judge directly. The full reasoning is at the end of this file.
+AND no trigger. The asks themselves did not disappear: SKILL.md Step 3's "Performance
+optimization" item asks the reviewer to read the PR's numbers (units, baseline, shapes)
+and its tests directly. The full reasoning is at the end of this file.
 **If an ATOM instance of any one of them turns up, re-add that one with its citation
 -- not the family uncited.** Re-adding them wholesale from the catalog would undo a
 decision that was made with a search behind it.
 
 ---
 
-### STEP4 — Full backbone assessment required
+### STEP — Steps a diff makes mandatory
+
+**STEP4 — Full backbone assessment required**
 
 Not a defect pattern: a pseudo-rule that says this diff touches a Tier 1
 backbone file, so Step 4's assessment is mandatory rather than optional, and
-`core_files.txt` must carry a line for every backbone file in the diff.
+`steps.json`'s `core_files` must carry an entry for every backbone file in the diff.
 
 ATOM's Tier 1 is not an import chain -- there is no `import atom` to break.
 It is "executes on every forward-pass request regardless of model"
@@ -63,6 +69,137 @@ change there reaches all four even when the PR says it is Kimi-only).
 The reason must name what THIS PR changed. "core file, large blast radius" is
 equally true of every PR ever opened against that file, and the corefiles
 gate rejects it as UNANCHORED.
+
+---
+
+### K — REVIEW.md checklist
+_"Each line of the repo's REVIEW.md, with the place to look and what a hit means."_
+
+These are the classes ATOM's reviews missed most, counted over the logged misses and
+the findings asked of authors (the PR that added this family says how they were counted).
+Text that lies, K1 and K2, is the #1 finding: the squash text and the docs, recipes and
+comments a change makes false. Each item is a look you take and then READ: a `git grep`,
+a CI log, a JUnit report. None of them is run as a test, and none is settled by a name.
+The verdict names what you looked at (`K3 CLEAR -- git grep -n -w create_x $(cat
+$WORK/base_head.txt): 2 callers, both updated in the diff`).
+
+**K1 — The squash text says something false, or tells history** ⚠️
+A squash merge writes the PR title and body to main (`gh api repos/ROCm/ATOM --jq
+.squash_merge_commit_message` is `PR_BODY`). Read `pr_meta.json`'s title and body clause by
+clause against the head: every claim (what changed, what is refused, what was measured,
+"every"/"all"/"no change") true at head; no status or review-history prose ("CI pending",
+"addressed review", "round 3", stale SHAs or commit counts); no `[skip ci]`; every PR it
+calls pending still pending (`gh pr view <N> --json state`; in a replay GitHub answers as
+of today, so that check is not made and the verdict says so).
+A failure lands on main as its permanent description.
+Real example: ATOM#3615 squashed a commit list with two `[skip ci]` subjects into main's
+commit message, and main ran no CI on that commit.
+→ `⚠️ PR body: "[quote]" is [false at head because file:line / history] — reword to "[proposal]"`
+
+**K2 — Text outside the diff that the diff makes false** ⚠️ (📝 when it changes nothing a user does)
+For every name, default, flag, env var, refusal or supported configuration the diff
+changes or removes, run `git grep -n -w <name> <head>` over the whole tree -- `CLAUDE.md`,
+`.claude/**`, `docs/`, `recipes/`, `README.md`, `atom/utils/envs.py`, and the comments and
+docstrings of files the PR does not touch -- then READ every hit that is not code, and the
+comment around every code hit. A sentence that is now false is the finding; one that only
+mentions the name is not. A false default, refusal or remedy a user would follow is ⚠️.
+→ `⚠️ [stale file]:[line] (outside this diff) says "[quote]", but [changed file]:[line] now [behaviour] — reword it to "[proposal]"`
+
+**K3 — Callers on the base branch's current tip of what the PR changes** 🔴/⚠️
+The PR's CI ran on a merge with its base as the base was then; the base has moved, and `git
+merge-tree` is clean when nothing conflicts textually. For every def, method, field,
+signature or name the diff removes or changes, run `git grep -n -w <name> $(cat
+$WORK/base_head.txt)` (or grep `$WORK/merge-target/`, checked out there) -- the tip
+`fetch.sh` read from the API and fetched, not the merge base and never `origin/main`: a
+fork's `origin` is the fork, and a stacked PR's base is another branch. READ each call
+site, Rust and tests included, and every place that builds the object. A caller the base
+gained since the PR branched, still on the old shape, is the finding.
+→ `🔴 [caller]:[line] on the base tip calls [name]([old shape]) but [changed file]:[line] makes it [new shape] — [failure] once merged; update the caller`
+
+**K4 — A new guard, branch or wiring no CPU-lane test pins** ⚠️
+For each condition the diff adds on a default path (a dispatch, refusal or `getattr`
+default) and each argument a new call site forwards, name the test that FAILS without it:
+in `tests/` but not `tests/plugin/` (`.github/scripts/run_unit_tests.sh` ignores it), not
+behind a module-level `importorskip` of aiter/triton/flydsl, building its state through the
+real constructor or handshake rather than setting a private field. For each field a new
+guard reads, name the production line that writes it (`git grep -n '<field> =' <head>`);
+none, or a constant in every build, means the guard is dead or decided at load.
+→ `⚠️ [file]:[line] [guard] — no CPU-lane test fails without it; add one in [CPU-lane file] that goes through [real writer]`
+
+**K5 — The evidence is for this head and ran** ⚠️
+Read, do not run (and in a replay, not at all: GitHub answers as of today). For each
+test the PR adds or relies on, open the `Pre Checkin` run at head: `gh run list -R ROCm/ATOM --workflow pre-checks.yaml --commit <headRefOid>` with the
+full SHA from `pr_meta.json` (an abbreviated one matches nothing). List what that run
+uploaded, `gh api repos/ROCm/ATOM/actions/runs/<id>/artifacts --jq '.artifacts[].name'`,
+download the JUnit report among them (`gh run download <id> -R ROCm/ATOM -n <name>`;
+`unit-test-report` holds every shard's XML on current runs and the one report on older
+ones, which have no `unit-report-shard-N`), and confirm each new test case ran: present,
+not `<skipped>`. A new test file must also pass alone and in any
+order (no reliance on a module another test imported). For GPU numbers, accuracy runs
+and benchmarks, check the SHA they name is the head, or that `git diff <their-sha>
+<head>` does not touch the path they measure.
+→ `⚠️ [test] did not run in [job] at [head] ([skip reason]) — load it under the CPU-lane stub so it runs`
+
+**K6 — Host cost on the default path** ⚠️
+List the functions the diff changes that run every step or every layer with the feature
+off, and their call sites. Estimate the per-step total (per-call cost × calls per step,
+per-layer work × layers): `references/maintainer-lens.md` §3.4 sets the bar (about 1 µs
+per step) and the shapes that pass it -- per-call imports, `triton.cdiv` /
+`next_power_of_2` on the host, kwargs dicts built per layer, capability queries asked
+every step, an expensive gate term before a cheap one. Unmeasured, ask for one same-node
+A/B rather than assert a cost.
+Real example: ATOM#3723 ran `triton.cdiv` and `triton.next_power_of_2` on the host every
+draft step, about 7 µs a step, found only in a later round.
+→ `⚠️ [file]:[line] runs [work] every [step/layer] on the default path (~[x] µs/step) — decide it once at [init/bind]`
+
+**K7 — Shared code gains one mode's, one model's or one flag's state** ⚠️
+For each field or branch the diff adds to a shared class (engine, scheduler, runner,
+block manager, IO processor, common layer, connector base), ask who reads it: `git grep
+-n -w <field> <head>`. Read only by one opt-in mode, model or flag: it belongs in that
+feature's module behind a generic hook (registry, strategy, admission list). Same for a
+`getattr`/`hasattr` default only a test fake needs (`git grep -n <field> <head> --
+tests`). (aiter probed or its dispatch rule copied is K9.)
+→ `⚠️ [file]:[line] adds [field/branch] to shared [class] for [mode] only — move it to [module] behind [hook]`
+
+**K8 — The bug is a class: every instance, every path that carries it** ⚠️
+For each finding and each fix the PR makes, name the shape and find every instance: the
+sibling functions and models (`git grep` by the operation, not only the name), every
+subclass of a receiver type the PR calls a new method on, every backend, arch or
+transport the new state or route reaches (P/D backends and offload tiers, MHA/MLA/GDN
+families, gfx942 and gfx950). A fix that covers one of N sites is not fixed.
+Real example: ATOM#3700 called a new method on the block pool; `UmbpBlockPool`, another
+subclass, did not have it (the squash `578438eb66` adds `tests/test_umbp_block_pool.py`).
+→ `⚠️ [shape] at [file]:[line] also at [site 2], [site 3] — fix every site`
+
+**K9 — A model op takes the wrong path, or ATOM decides for aiter** 🔴/⚠️
+For each gate the diff adds or changes in front of a kernel (arch, dtype, quant
+format, topology, shape bound, env switch), list the configurations that reach it and
+READ which kernel each one calls, on head and on the base tip: every arch and dtype the
+function serves (gfx942 and gfx950, bf16 / fp8 / mxfp4), every TP/EP/DP layout. A
+configuration sent to a kernel that does not serve it, or kept off one it should reach,
+is the finding. `hasattr` / `getattr` / `inspect` / `try: import` on aiter, and a copy
+of aiter's own dispatch rule, are findings too: ATOM calls aiter's entry and lets aiter
+choose (`git grep -n -E 'hasattr\(aiter|inspect\.(signature|getfullargspec)' <head>`).
+Real example: ATOM#3108 (`9113314b1`): ATOM's probe of aiter's `pa_decode` signature
+read a keyword's new default as "this aiter predates the API" and sent every FlyDSL
+paged decode to gluon, `ATOM_PA_FLYDSL=1` included.
+→ `🔴 [file]:[line] sends [configuration] to [kernel] but [kernel] serves only [range] — gate on [condition] / call aiter's [entry] instead of probing it`
+
+**K10 — A config value, env var or flag routes somewhere its name, doc or default does not say** ⚠️
+For each config field, CLI flag or `ATOM_*` variable the diff adds or changes, READ its
+definition (`atom/config.py`, `atom/utils/envs.py`, the argparse site), its row in
+`docs/environment_variables.md` or `docs/configuration_guide.md`, and every reader
+(`git grep -n -w <name> <head>`). The finding is a value that sends a user down a path
+its name or doc does not say, a default that differs between the definition and the
+doc, a reader that ignores the value on some path, or a value that changes behaviour
+but not the compile-cache key (`Config.compute_hash`), so a restart reuses an artifact
+built for another value.
+Real example: ATOM#3072 (`16f37e760`): `--max-num-batched-tokens` sized buffers the
+compiled graph checks, but `Config.compute_hash` left it out, so a restart that changed
+only that flag reused the old artifact and failed its first warm-up forward
+(`expected size 8192==16384`); ATOM#2566 and ATOM#2927 fixed the same class for the
+speculative width and the HF architecture.
+→ `⚠️ [file]:[line] [name]=[value] routes to [path], but its [doc/default/hash] says [other] — [make them agree]`
 
 ---
 
@@ -175,7 +312,7 @@ Real examples: `getattr(self.args,'n_shared_experts',0)` silent zero fallback �
 
 **B7 — Parallel linear layer constructed without `prefix=` takes the wrong quant path** 🔴
 A `ColumnParallelLinear` / `RowParallelLinear` / `ReplicatedLinear` / `MergedColumnParallelLinear` / `QKVParallelLinear` built without a `prefix=` argument queries `get_layer_quant_config` with the empty string, which cannot match any entry in the checkpoint's `quantization_config.modules_to_not_convert` (or any per-layer override list keyed the same way). A layer the checkpoint ships in BF16 silently falls through to the global quant spec instead, builds with an uninitialized `weight_scale`, and the weight loader casts the BF16 tensor into the quant dtype slot. No crash — wrong numerics only, and only on the layers that needed the exclusion.
-Trigger: a new/changed parallel-linear constructor call in model code with no `prefix=` kwarg in the call — most often a new or newly-wired auxiliary head (MTP/draft/entry-proj) where the main model's layers already pass `prefix` and the new one was copy-pasted without it.
+Derived for every PR changing product code under `atom/models/` or `atom/model_ops/` (triage reads the path, not the diff's text: a constructor call spans hunks, and another call's `prefix=` reads as its own). Check: every new/changed parallel-linear constructor call there passes `prefix=` — most often missing on a new or newly-wired auxiliary head (MTP/draft/entry-proj) where the main model's layers already pass `prefix` and the new one was copy-pasted without it.
 ATOM's own `.claude/commands/add-model.md` states the mechanism directly: "For the exclusion to work, `ColumnParallelLinear` must receive the correct `prefix` argument so `get_layer_quant_config(prefix)` can match" — `prefix=""` → `get_layer_quant_config("")` → global FP8 config → BF16 weight cast to FP8 → zeros; `prefix` matching a `modules_to_not_convert` entry → BF16 preserved.
 Real example (ATOM#755, fixed `954a66f8c`): Qwen3-Next MTP's `fc` was constructed via `ColumnParallelLinear` with no `prefix=`. `LinearBase` queried the empty string against `exclude_layers`, missed, fell back to the global FP8 spec, and built the layer with an uninitialized `weight_scale` — "the dtype-cast path... silently turned the bf16 weight into garbage FP8." Fixed by mirroring `qwen3_5_mtp.py:50`, which already passed `prefix` correctly. This was one of three independent root causes an ablation table in the same commit proves were all required: with it, MTP accept rate on Qwen3-Next-80B-A3B-Instruct-FP8/TP=4 went from 0.00% (0/11000) to 60.14% (4210/7000).
 → `🔴 [layer] constructed without prefix= — get_layer_quant_config("") cannot match modules_to_not_convert, [layer] silently takes the wrong quant path`
@@ -333,7 +470,7 @@ Real example (ATOM#2305, `atom/kv_transfer/offload/chunked_scheduler.py`): yhl-a
 Real example (ATOM#1316, `atom/distributed/kv_events.py`): yitingw1: sequence numbers wrap into the reserved `REPLAY_DONE` sentinel value. Fixed `918f7dcf`.
 → `🔴 [field] reuses [sentinel] to mean "unset" but also holds real data on [path] — disambiguate with Optional or a distinct sentinel`
 
-**D11 — Unbounded FlyDSL descriptor over a ragged/row-addressed extent** 🔴 *(`flydsl_bounds` scanner-backed — read `flydsl_bounds.txt`, not this prose)*
+**D11 — Unbounded FlyDSL descriptor over a ragged/row-addressed extent** 🔴 *(read every buffer-resource call the PR adds or changes in the head tree: `rsrc()`, `create_buffer_resource*`, `make_buffer_tensor`, `ptr_buffer_resource`, and what bounds each)*
 
 ATOM authors its own FlyDSL kernels under `atom/mono/` (plus the model-specific trees
 `atom/models/{deepseek_v41,minimax_m3}/mono/`) — a surface discovered mid-project during
@@ -415,10 +552,10 @@ source of truth"); ATOM#2510 (new `ATOM_MHC_GLUON_POST_PRE` env-var — closed,
 fix should be in aiter side"). ATOM#987 is the same boundary one layer up (a CI
 job, not a kernel): closed as "wrong repo... the intent is a downstream CI check
 in ROCm/aiter."
-Scoped to **new files only**: ATOM has 116 existing Triton kernel files, and a
-trigger on every edit to any of them would fire on nearly every Triton PR in the
-repo for no reason connected to this defect — editing an existing, already-ATOM-
-resident kernel is not the thing these closures are about. The trigger is a
+Derived for every product-code change under `atom/` (by path: whether a file holds a
+kernel is in its text), but the finding is about **new** files only: ATOM has 116
+existing Triton kernel files, and editing an existing, already-ATOM-resident kernel is
+not the thing these closures are about. The trigger is a
 **new** file (not a new function in an existing file) that is both self-contained
 (no call into `aiter.<fn>`/`from aiter import`) and implements a kernel primitive,
 OR a new `ATOM_*` env-var that switches between ATOM-side kernel variants for a
@@ -450,18 +587,12 @@ Real example (ATOM#1881, `atom/plugin/sglang/attention_backend/attention_gdn.py`
 ### G — Multi-Stream Synchronization
 _"Written on stream A, consumed on stream B — no sync between them."_
 
-**derive() trigger (both G1 and G1b).** Previously neither had one: confirmed by re-running
-`fetch.sh` on ATOM#1369, which derived `rules=5/25` with G1 absent even though it is the
-PR's own citation. The `stream-lifetime` family now fires on added lines that create or
-hand off a stream, or make a cross-stream lifetime promise explicit — `cuda.Stream(`,
-`.record_stream(`, `.wait_stream(`, `.set_stream(`, or `.to(..., non_blocking=True)` — and
-surfaces both rule bodies together, since a diff in this territory is exactly where the
-reviewer needs to check G1's sync-ordering question and G1b's record_stream-vs-wait_stream
-criterion side by side. Demonstrated firing on ATOM#2654 (`f08cd7f70`, the D2H citation
-below): `rules=7/27`, `[stream-lifetime] G1 G1b`. Still does not fire on #1369 itself (that
-PR's own diff does not touch any of the five regex shapes above; its hazard is a bare
-tensor handoff with no stream API call in the diff at all) — reported honestly rather than
-re-tuned to force a match on the PR that motivated the rule.
+**Derived (both G1 and G1b)** for every code change under `atom/`: the `stream-lifetime`
+family is keyed on the path, not on the diff's text. A scan of added lines for stream API
+calls missed G1's own citation, ATOM#1369, whose hazard is a bare tensor handoff with no
+stream call in the diff at all. What to look for is below: a stream created or handed off
+(`cuda.Stream(`, `.record_stream(`, `.wait_stream(`, `.set_stream(`, `.to(...,
+non_blocking=True)`), or a tensor produced on one stream and consumed on another.
 
 **G1 — Missing HIP/CUDA stream synchronization** 🔴
 HIP/CUDA streams execute concurrently by default. A tensor produced on stream A and consumed by a kernel on stream B without an explicit sync between them causes the consumer to read garbage — no crash, no error, silent wrong output.
@@ -494,20 +625,19 @@ _"`ScheduledBatch` is a snapshot, not a scratchpad."_
 `atom/model_engine/scheduler.py` docstrings `ScheduledBatch` as an "Immutable snapshot of sequences selected for a single forward pass," and `model_runner.py` holds `self.prev_batch: ScheduledBatch | None` across steps so a later step can inspect what an earlier one actually ran. An in-place mutation after capture (`.append()`/`.extend()`/`+=`/`-=`/`.add_()`/`.fill_()`/slice-assignment on a `batch.*` or `prev_batch.*` field) corrupts what `prev_batch` thinks it holds instead of producing a fresh value — the same failure mode sglang's own `ScheduledBatch` equivalent hit before it adopted an out-of-place-mutation rule.
 Trigger: a diff calls `.append(`, `.extend(`, `.add_(`, `.fill_(`, or slice/index-assigns a field of a `batch` or `prev_batch` object, or does `batch.<field> +=`/`-=`, instead of rebinding to a new value.
 Source: sglang `.claude/rules/schedule-batch-out-of-place-mutation.md`, adapted to ATOM's `ScheduledBatch`. Borrowed, not ATOM-native — no ATOM PR citation yet.
-**Trigger never demonstrated firing on a real PR.** This is a stronger statement than "no
-ATOM PR citation yet" above (which is about evidence for the defect, not about whether the
-wiring fires): across two increments, nobody has produced a real ATOM diff, open or closed,
-merged or not, that trips this trigger — only the regex has been checked against synthetic
-cases. Re-searched for this increment: `gh search prs`/`gh search issues` for
+**Defect shape never found in a real PR.** This is a stronger statement than "no
+ATOM PR citation yet" above: across two increments, nobody has produced a real ATOM diff,
+open or closed, merged or not, with this shape (H1 is derived for every code change under
+`atom/`, by path, so its appearing in a `rules=` line says nothing about the diff).
+Re-searched: `gh search prs`/`gh search issues` for
 "ScheduledBatch mutate"/"prev_batch mutated"/"immutable snapshot" (no relevant hits), and
 grepped the full tree for `batch.<field>.append(`/`.extend(`/`.add_(`/`.fill_(`/`prev_batch.
 <field> +=`/`-=` outside tests (one hit, `atom/plugin/register.py:1084`'s
 `forward_batch.positions.add_(1)` — a different object, SGLang's own `ForwardBatch`, not
-ATOM's `ScheduledBatch`, and not matched by this trigger's `batch`/`prev_batch` name scope
-anyway). Left wired (body + trigger + `ALL_RULES`) rather than dropped or parked in
-`UNREACHABLE_BY_DESIGN` — the trigger is reachable by design, just unexercised by any real
-diff found so far — but do not read H1 appearing in a `rules=` line as proof the mechanism
-has ever actually caught anything.
+ATOM's `ScheduledBatch`, and outside this trigger's `batch`/`prev_batch` name scope
+anyway). Kept derived rather than parked in `UNREACHABLE_BY_DESIGN` — the defect is
+possible by design, just not yet seen — but do not read H1 appearing in a `rules=` line
+as proof the rule has ever actually caught anything.
 → `🔴 [field] mutated in place on [batch/prev_batch] — rebind to a new value instead of mutating the captured snapshot`
 
 **H2 — Batch-consuming entry points must treat ScheduledBatch as read-only** ⚠️
@@ -536,12 +666,12 @@ Independent confirmation: `docs/scheduling_kv_cache_guide.md` (~line 320) states
 _"The process environment is state every library in the process reads; product code borrows it and gives it back."_
 
 **J1 — product code leaves the process environment changed** 🔴 (iron rule)
-Decided by the user on 2026-12-01, blocking: code under `atom/` must not leave the process environment different from how it found it. Scope: `atom/plugin/` is out of it. Plugin code runs inside a host engine's process (vLLM, SGLang), which ATOM does not own and has no entrypoint in; what such code does to that host's environment is the host's business, not ATOM's, so neither the trigger below nor `tests/test_process_env_rule.py` looks there. Three forms are allowed, and all live in `atom/process_env.py`:
+Decided by the user on 2026-12-01, blocking: code under `atom/` must not leave the process environment different from how it found it. Scope: `atom/plugin/` is out of it. Plugin code runs inside a host engine's process (vLLM, SGLang), which ATOM does not own and has no entrypoint in; what such code does to that host's environment is the host's business, not ATOM's, so neither this rule's derivation nor `tests/test_process_env_rule.py` looks there. Three forms are allowed, and all live in `atom/process_env.py`:
 1. `scoped_env(**values)` — sets the values on entry and restores the previous ones (absence included) on exit, around just the call into a library that reads only the environment: FlyDSL's `COMPILE_ONLY` / `FLYDSL_GPU_ARCH` at a compile, NCCL's `TORCH_NCCL_ASYNC_ERROR_HANDLING` at group build.
 2. One entrypoint setup function per kind of process, called only from that process's entrypoint (the server's `main`, a spawned worker's entry function), for a library that reads the environment throughout the process's life: aiter's `AITER_*`, torch.distributed's `MASTER_ADDR` / `MASTER_PORT`.
 3. One named exception, `set_compile_cache_dirs`, called only by `compiler_inferface.InductorAdaptor.initialize_cache`: the Inductor / Triton cache dirs are known only once a compile has hashed what it traced, and torch (2.9) takes them only from the environment (`torch._inductor.runtime.cache_dir_utils`, its compile workers' env, its Triton heuristics' `os.getenv`), so neither an entrypoint nor a scope can carry them. A new exception needs the same kind of evidence that no other interface exists; revisit this one when torch grows a config setting.
 A child process gets its environment explicitly — `subprocess`'s `env=`, or for a multiprocessing `spawn` worker through the worker's arguments, applied by that worker's entrypoint setup; where the child reads the value as its interpreter starts, before any entrypoint of its own runs (the diffusion workers' `ATOM_LOG_LEVEL` in `atom/diffusion/engine/core_manager.py`, the API server's `LD_PRELOAD`), the spawn runs inside `scoped_env`, around just the spawn — never by otherwise changing this process before the spawn. Everything else is the defect, in any module other than `process_env.py`: `os.environ[...] = x`, `os.environ.setdefault` / `update` / `pop` / `clear`, `del os.environ[...]`, `os.putenv` / `os.unsetenv` — a hand-rolled save-and-restore around a call included: that is `scoped_env` written a second time, and it goes through `scoped_env`. Why 🔴 rather than a P-style convention: a leaked variable changes what an unrelated library computes later in the same process — another arch, another cache, another compile mode — far from the line that set it, and the failure moves with import and test order, so a serial run can pass because of the leak and a parallel one fail without it.
-Trigger: an added or changed line under `atom/`, outside `atom/process_env.py` and `atom/plugin/`, that writes the environment — `os.environ[...] =` or any augmented assignment (`+=`, `|=`, ...), `os.environ |=`, `os.environ.setdefault(` / `.update(` / `.pop(` / `.popitem(` / `.clear(`, `del os.environ`, `os.putenv(` / `os.unsetenv(` — comment lines and trailing comments excluded. The trigger reads the `os.` spelling only: a write through an alias (`env = os.environ`, `from os import environ`) passes it, and the tree's CPU test `tests/test_process_env_rule.py`, which enforces this rule on every module, is what catches those. A reviewer seeing an alias write should flag it under this rule all the same. Measured on 2026-12-01: the trigger derives J1 on all 41 writes of the `origin/main` sweep below that are outside `atom/plugin/` (the sweep's other 2 are plugin code), and on 8 of the last 300 non-merge commits on `origin/main` -- every one of them a real write.
+Derived for every PR changing product code under `atom/`, outside `atom/process_env.py` and `atom/plugin/` (triage reads the path, not the diff's text: a line-by-line scan read a write inside a string as a write and missed one after `//`). Check every added or changed line there that writes the environment — `os.environ[...] =` or any augmented assignment (`+=`, `|=`, ...), `os.environ |=`, `os.environ.setdefault(` / `.update(` / `.pop(` / `.popitem(` / `.clear(`, `del os.environ`, `os.putenv(` / `os.unsetenv(` — and a write through an alias (`env = os.environ`, `from os import environ`) the same; the tree's CPU test `tests/test_process_env_rule.py` enforces this rule on every module.
 Real example (fix not merged yet — on branch `fix/env-writes-entrypoint-only`, no PR number or merged sha at the time of writing; replace this note with them when it lands): `atom/models/deepseek_v41/mono/hi_contract.py`'s `check()` did `os.environ.setdefault("ARCH", "gfx950")` and `os.environ.setdefault("FLYDSL_GPU_ARCH", "gfx950")` and never restored them (lines 52-53 on `origin/main` at `99c4d7da12`). In the unit suite, `test_deepseek_v41_mono_hi_contract` ran before `tests/test_minimax_m3_mono_build_key.py` and `tests/test_minimax_m3_mono_contract.py` in the same process; those two set only `ARCH`, so they passed serially only on the leaked `FLYDSL_GPU_ARCH`, and 34 of their cases failed once the suite ran under pytest-xdist in separate worker processes — found 2026-12-01 while splitting the Pre Checkin unit tests. A sweep of `origin/main` found 43 such writes under `atom/`; the 41 outside `atom/plugin/` are being moved to the two allowed forms on the same branch.
 How this instance meets the bar at the top of this file: the defect is in merged ATOM code and its failure was observed on ATOM's own test suite, not carried from aiter or sglang. The "merged fix" half is not met yet, which is why the line above says so, as A3 does for its unmerged commit.
 → `🔴 [file]:[line] writes [VAR] into the process environment and leaves it changed — wrap just the library call in process_env.scoped_env(...), or move it into this process's entrypoint setup; a child gets it through env= or its spawn arguments`
@@ -689,11 +819,12 @@ The reviewer's standing objection to a special case is not that special cases ar
 that the PR stops at the symptom. A comment that calls its own code a workaround, a hack, or
 temporary is the author telling you where the real defect is — and the review's job is to ask
 why it is not fixed there instead.
-Trigger: an added **code comment** matching `workaround` / `work around` / `temporar*` /
-`for now` / `hack` / `WAR`. Comments only, not code and not the PR body: an author writing
-`# workaround for X` has stated the claim explicitly, while prose in a description is loose
-("works for now") and would roughly double the rate for no extra signal. Measured over 40
-merged PRs: 5% carry it in a comment, 7% in the title or body.
+Derived for every product-code change: whether a change stops at the symptom is the
+reviewer's question for any of them, and a comment saying so is only the case the author
+admitted. Look for: an added comment calling the code a `workaround` / `work around` /
+`temporar*` / `for now` / `hack` / `WAR` (measured over 40 merged PRs: 5% carry one), and
+an unlabelled special case -- a branch on one model, shape or caller that patches where a
+value goes wrong instead of where it is made.
 Real example (ATOM#741, "[feat][breaking] Enable prefix caching by default", **CLOSED**).
 valarLip, verbatim: "i would like to fix it instead of workaround for special cases..". The PR
 was closed over exactly this, which is the strongest form the objection takes — not a change
@@ -759,9 +890,11 @@ Triton kernel call site, bypassing `_kernel_config()`'s own heuristic entirely f
 one launch. A literal at a call site is invisible to whatever tuning process the config
 system represents — it will not be swept, and a later retune of the heuristic silently
 stops applying to this one call.
-Trigger: `hardcoded_launch_knob()` — a `waves_per_eu=`/`matrix_instr_nonkdim=`/`kpack=`/
-`num_stages=`/`num_warps=`/`num_ctas=` literal (not sourced from `config`/`cfg`/`tune`/
-`kwargs`/an uppercase constant) on an added line outside `configs/`, `op_tests/`, `tests/`.
+Trigger: a `waves_per_eu=`/`matrix_instr_nonkdim=`/`kpack=`/`num_stages=`/`num_warps=`/
+`num_ctas=` literal (not sourced from `config`/`cfg`/`tune`/`kwargs`/an uppercase constant),
+a typed default (`num_warps: int = 4`) and a keyword split over lines included, in product
+code: a literal in a JSON/CSV config is the config system working, a test pins a knob on
+purpose, and `tl.range(..., num_stages=N)` is loop pipelining depth, not a launch knob.
 → `⚠️ [knob]=[value] hardcoded at [location] instead of read from config — move it to the tuned config, or justify why this call site is exempt`
 
 **T6 — Grid / `program_id` axis disagreement** ⚠️
@@ -789,10 +922,10 @@ which stay `UNREACHABLE_BY_DESIGN` on the strength of real cited evidence reache
 route (a scanner, a fake-function diff). A rule with neither a citation nor a path to firing
 is not a weaker version of a real rule, it is prose with nothing under it.
 
-The underlying asks have not disappeared from the skill: `triage.py`'s `perf_claims()` and
-`test_quality()` helpers still surface "no units/baseline named," "shapes are all small," and
-similar evidence for Step 1b/Step 3 to read and judge directly, without citing a rule id that
-has no ATOM instance behind it. If an ATOM-evidenced instance of any of these five turns up
+The underlying asks have not disappeared from the skill: SKILL.md Step 3's "Performance
+optimization" item asks for "no units/baseline named," "shapes are all small," and similar
+evidence to be read in the PR body and its tests and judged directly, without citing a rule id
+that has no ATOM instance behind it. If an ATOM-evidenced instance of any of these five turns up
 later, re-add the specific one with that citation — not the whole family uncited.
 
 ---
@@ -801,11 +934,11 @@ later, re-add the specific one with that citation — not the whole family uncit
 
 | Check | Trigger | Flag |
 |---|---|---|
-| HK1 Temp script | `runperf-*.sh`, `test_local_*.py` in diff | `⚠️ [file] looks temporary — remove before merge` |
+| HK1 Temp script | A file the PR adds that reads as a one-off (a local run, a benchmark or probe script, scratch output) | `⚠️ [file] looks temporary — remove before merge` |
 | HK2 Unrelated files | Files with no connection to PR purpose | `⚠️ [file] appears unrelated` |
 | HK3 Bug fix without test | No regression test or repro script | `📝 bug fix without test — how to prevent regression?` |
 | HK4 TODO/stub in new path | `# TODO`, `# FIXME`, `raise NotImplementedError`, lone `pass` on a `+` line inside a new branch | `⚠️ [location] — incomplete implementation in new code path, will silently not execute on default path` |
-| HK5 Undocumented new env var | `os.environ.get("ATOM_...` or `os.environ.get("AITER_...` on a `+` line | `📝 new env var [NAME] — register in atom/envs.py AND document in README` |
+| HK5 Undocumented new env var | `os.environ.get("ATOM_...` or `os.environ.get("AITER_...` on a `+` line | `📝 new env var [NAME] — register in atom/utils/envs.py AND document in README` |
 | HK6 Test reference dtype promotion | New test reference impl uses Python float literal (`1.0 + weight`, `0.5 * x.float()`) or explicit upcast (`.to(torch.float32)`, `.double()`) promoting to fp32 while kernel runs in bf16/fp8 — comparison calibrated against wrong-precision baseline | `⚠️ reference [fn] promotes to fp32 — cast back to [kernel dtype] before comparison` |
 | HK7 New third-party dependency | New package in `requirements*.txt`, `setup.py`, `pyproject.toml`; or new top-level `import [pkg]` not already a project dep. Exception: ROCm system packages (`amdsmi`, `hip`, `rccl`) are intentionally not on PyPI — flag only if there is no `try/except ImportError` guard AND no comment explaining the ROCm-only dependency | `📝 new dependency [pkg] — add to requirements, or add try/except ImportError with a comment for ROCm system packages` |
 
@@ -831,11 +964,14 @@ fabricated as ATOM's own):
    inputs that produce a wrong result, it is a question, and 📝 is where questions go.
 5. **Severity.** A 🔴 asserts a wrong result or a crash. Without a reachable triggering case
    it is ⚠️ at most.
+6. **The Action.** The fix the finding asks for is checked like the finding: traced into the
+   code that consumes it, under every value of the flags it touches. The most frequent
+   reviewer error in ATOM's logged misses is a requested fix or wording that was itself
+   wrong -- a remedy taken from a stale comment (ATOM#2616), an asked-for per-step flag the
+   author threaded as a kwarg through every layer, about 0.3 µs a layer on eager.
 
-Write one line per attempt to `$WORK/refutations.txt`:
-`RED|WARN|NOTE SURVIVED|KILLED -- what you opened and what it said`. Name a file, a symbol
-or a command. "I checked" is rejected by the gate, because a refutation nobody can repeat is
-not one.
+Write the attempt into each surviving finding's `refutation`: what you opened and what it
+said. Name a file, a symbol or a command: a refutation nobody can repeat is not one.
 
 **This is the weaker of the two tiers, and aiter's numbers say how much weaker.** Across 200
 PRs in four waves on the aiter sibling skill, Step 7.6 killed 260–280 candidates per 50 PRs
@@ -846,11 +982,16 @@ instructing yourself more firmly is not a substitute for a reader who was never 
 ATOM has not measured this on its own review history yet; treat the numbers above as aiter's
 until ATOM has its own.
 
-That is why Step 7.7 is a step and not a suggestion. It needs no ability to spawn anything:
-hand over the card, the diff and the merge-target path with none of your reasoning attached,
-and record what comes back. When no such reader exists, say so on the card -- a review that
-had one and a review that did not are different objects, and a reader of the card cannot
-tell them apart unless it is written down.
+That is why Step 7.7 is a step and not a suggestion. Anthropic's code review runs several
+finders and has verifiers vote, so that one reader's blind spot or bad day does not decide
+a finding; here the counts are `ATOM_REVIEW_FINDERS` and `ATOM_REVIEW_VERIFIERS`, one each
+until `evals/` shows the panel finds more without more false alarms. A finding is posted
+on a majority of the verifier seats. A reader that does not finish abstains, and a finding
+short of a majority either way is held back, never posted: an unrefuted finding with an
+admission on the card read the same as a refuted one to everyone who skimmed it, and a
+reader of the card cannot weigh an admission it does not see. `_panel.py` decides each
+finding from the ballots and writes `verdict.json` and the card; the Panel line says who
+voted and what was held back.
 
 **A caveat that belongs next to that 28%:** it is the rate at which an adversary instructed
 to assume falsity judged a finding dead. That adversary has not itself been audited, so the
