@@ -324,7 +324,7 @@ else that differs:
 | c512 | ATOM / aiter / Mooncake / image | local tree (+ local `mooncake_connector.py`, `numa_utils.py`), aiter overlays, 11-24 image | upstream stack, the c768 command | c512 not run on the upstream stack [estimate, §2] |
 | all | host paths, IPs, container names | our cluster's paths and names | placeholders of §5.1 (`$WORK/...`, `192.0.2.x`), names `atom-P<i>`, `atom-D`, `store-*`, `atomesh-router`, `agentx-client` | names only |
 | all | Mooncake | image + local fix for the §3.4 issue, mounted in every P, D and Store container, with its env | image's stock Mooncake | SA does not mount it; 0 `-800` in the four upstream runs |
-| all | Store master / owner image | `rocm/atom-dev:agentx-v41-mega-p2-t1-20261124@sha256:dfab…` (also at c64-c2048, whose P/D ran the 12-01 image) | `$STORE_IMAGE` = the same image | as measured; the previous revision ran the Store on `$IMAGE`, which has `gcc`, `mooncake_master` and the same stock Mooncake but was not measured for the Store |
+| all | Store master / owner image, lm_eval image | `rocm/atom-dev:agentx-v41-mega-p2-t1-20261124@sha256:dfab…` (also at c64-c2048, whose P/D ran the 12-01 image) | `$STORE_IMAGE` = `$IMAGE`; lm_eval in `$IMAGE` | one image (§5.1); the 12-06 c256 gRPC run ran Store and lm_eval on `$IMAGE` [measured, 900 s]. To reproduce the §2 points exactly, set `STORE_IMAGE` to the 11-24 image (§5.1.1 B) |
 | all | Store owner label and readiness key | `<node>r<NIC digit>`, key suffix = run name | `<owner IP>-<NIC>`, suffix `sa` | labels only (written to `progress.json` / `ready.json` and one test key) |
 | c64-c2048 | front end | HTTP: an encoding ingress (chat render + tokenize, base64 prompt ids) in front of atomesh 0.2.0 built from late-November ATOM main (HTTP P/D), D with 4 API servers at c512-c2048 | gRPC: the atomesh of `$ROUTER_IMAGE` (12-05 nightly) routes P/D over `atom.grpc.v1`; P and D add `--grpc-port`; D runs 1 API server | gRPC measured at c256 only (900 s window, §0); c512-c2048 with gRPC [not measured] |
 | all | router tokenizer view | a view whose `config.json` / tokenizer files are links into `/model-weights` | `$MODEL_VIEW` (copies of the same files) | same files |
@@ -377,9 +377,8 @@ STORE_RPC=$((BASE+570)) STORE_HTTP=$((BASE+571)) STORE_METRICS=$((BASE+572))
 
 # ---------- images (all on Docker Hub) ----------
 IMAGE=rocm/atom-dev:nightly_202612050750    # P and D: all PRs merged (§0); not measured on this image. As measured: nightly_202612011644 + §5.1.1 B
-STORE_IMAGE=rocm/atom-dev:agentx-v41-mega-p2-t1-20261124@sha256:dfab939840610124989d4864fbf7e3e0c5a786ab16c25acfa41c74e939d25d37  # Store master/owners (and lm_eval, §6), as measured
-# STORE_IMAGE=$IMAGE   # alternative [not measured]: $IMAGE also ships mooncake_master, gcc, the same stock Mooncake and lm_eval
-CLIENT_IMAGE=rocm/atom-dev@sha256:50b431e6a9eb364961c5b07808a700ce2f17f6ea46ae3dbdd72ff0e28908155b   # aiperf 0.12.0 (/opt/aiperf) with the inferencex-agentx-mvp scenario
+STORE_IMAGE=$IMAGE     # Store master/owners and lm_eval (§6): the same nightly as P/D. The 12-06 c256 gRPC run ran its Store and GSM8K this way [measured]
+CLIENT_IMAGE=rocm/atom-dev@sha256:50b431e6a9eb364961c5b07808a700ce2f17f6ea46ae3dbdd72ff0e28908155b   # aiperf 0.12.0 (/opt/aiperf), inferencex-agentx-mvp scenario: only to reproduce our measurement; SA uses its own harness
 ROUTER_IMAGE=rocm/atom-dev:nightly_202612050750   # atomesh (§5.5). Keep it at 12-05 or later even when §5.1.1 B sets IMAGE to the 12-01 nightly:
                                                   # atomesh's ATOM gRPC client and P/D discovery (#3675, #3676) are not in older images
 
@@ -407,6 +406,16 @@ GPU_UUIDS=$(python3 -c "import subprocess,re; o=subprocess.check_output(['rocm-s
 uuids() { echo $GPU_UUIDS | cut -d, -f$1; }   # uuids 1-2 = physical GPUs 0-1
 ```
 
+**One image.** `nightly_202612050750` (or a later nightly) carries everything
+the deployment runs: ATOM P and D, atomesh (`/usr/local/bin/atomesh`), the
+Mooncake Store (`mooncake_master`, the `mooncake.store` Python module, gcc
+13.3) and lm_eval 0.4.13 for §6. `STORE_IMAGE` and the image of §6 are
+`$IMAGE`, with no source mounts; this is how the 12-06 c256 gRPC run (§0)
+ran its Store master, owners and GSM8K (0.935). `ROUTER_IMAGE` is a separate
+variable only so that §5.1.1 B can point `IMAGE` at an older nightly.
+`CLIENT_IMAGE` (aiperf) is needed only to reproduce our measurement; SA
+drives the deployment with its own harness.
+
 One-time preparation, on both nodes:
 
 ```bash
@@ -425,9 +434,10 @@ for f in $MODEL_WEIGHTS/model-*.safetensors; do ln -sfn /model-weights/$(basenam
 the §5.1.1 B stack): V4.1's Engram initialization reads it from the mounted
 model directory unconditionally, so P and D fail at start-up with
 `FileNotFoundError` without it [source: `atom/models/deepseek_v41/weights.py`].
-ATOM [#4246](https://github.com/ROCm/ATOM/pull/4246) (open) rebuilds the
-mapping from the shard headers when the index is missing; on an image that
-contains #4246 the file is optional, but copying it is harmless.
+ATOM [#4246](https://github.com/ROCm/ATOM/pull/4246) (rebuilds the mapping
+from the shard headers when the index is missing) is merged (12-06,
+`a4e9d29`); later nightlies no longer need `model.safetensors.index.json`
+copied (copying it stays harmless).
 
 `encoding/` (V4.1's Python chat encoder) comes from the checkpoint directory;
 some snapshots do not ship it. The §5 path does not need it: atomesh renders
@@ -460,7 +470,10 @@ checkout, e.g. `git clone https://github.com/ROCm/ATOM.git $ATOM_SRC`).
 (any host with git and network; copy `$WORK/src` to both nodes afterwards),
 then set `IMAGE=rocm/atom-dev:nightly_202612011644` and
 `SRC_MNT=(-v $ATOM_SRC:/app/ATOM -v $AITER_SRC/aiter/ops/flydsl:/app/aiter-test/aiter/ops/flydsl:ro -v $AITER_SRC/aiter/aot/flydsl:/app/aiter-test/aiter/aot/flydsl:ro)`
-and use a separate `CACHE`. This reproduces the measured ATOM tree exactly
+and use a separate `CACHE`. The §2 points ran the Store on the 11-24 image:
+to reproduce that too, set
+`STORE_IMAGE=rocm/atom-dev:agentx-v41-mega-p2-t1-20261124@sha256:dfab939840610124989d4864fbf7e3e0c5a786ab16c25acfa41c74e939d25d37`
+(the default is `$IMAGE`, §5.1). This reproduces the measured ATOM tree exactly
 (checked 12-05: the same git tree id). B changes only the P and D servers:
 keep `ROUTER_IMAGE` at `nightly_202612050750` (§5.1). The 12-01 image's
 atomesh has neither the ATOM gRPC client (#3675) nor gRPC P/D discovery
@@ -1311,6 +1324,46 @@ put the Store master and all owners on the P node (`STORE_MASTER_IP=$P_HOST`
 in both nodes' shells; `store_gate` unchanged); c256 has no D-side EPLB (`start_d 1 0`,
 D must show `stopped=0` and no `EPLB runtime initialized`).
 
+### 5.10 When #4253 / #4254 land
+
+Two switches to add once a nightly carries both PRs. **Neither has been run
+on the P/D layouts of this recipe** [not measured on P/D]; the commands of
+§5.1-5.9 do not use them.
+
+| PR | State (12-06) | Switch | Where |
+|---|---|---|---|
+| ATOM [#4253](https://github.com/ROCm/ATOM/pull/4253): atomesh reaches ATOM over the gRPC Session (one stream per instance, one message per engine step) | open | `--atom-grpc-session` | atomesh |
+| ATOM [#4254](https://github.com/ROCm/ATOM/pull/4254): a P's Store loads start while a forward runs | merged 12-06; not in `nightly_202612050750` | `ATOM_OFFLOAD_MIDFORWARD_LOAD=1` | P only |
+
+1. Set `IMAGE` and `ROUTER_IMAGE` to the first nightly that contains both
+   (`STORE_IMAGE` follows `$IMAGE`), with a fresh `CACHE`.
+2. atomesh: add `--atom-grpc-session` to `start_router` (§5.5), e.g. after
+   `--backend atom`. Without it atomesh sends one Generate call per request,
+   as today.
+3. P: after `p_env`, `XENV+=(-e ATOM_OFFLOAD_MIDFORWARD_LOAD=1)`. It needs
+   `ATOM_OFFLOAD_LOAD_EVENT_WAIT`, which is on by default and which this
+   recipe does not set: leave it unset (with `=0` the switch stays off and P
+   logs a warning at startup). It acts only on a P/D producer with a Mooncake
+   Store tier, without pipeline parallelism and with all TP ranks on one node,
+   which every P of §5.4 is; do not set it on D (it stays off there and
+   warns). In use: P's `[LOAD-WAIT]` line shows `midfwd` > 0; `midfwd_late`
+   counts passes that ended after the forward's reply.
+4. Optional, #4253 engine side: `ATOM_GRPC_ROUTER_PREFIX_HASH=1` on P and D
+   (default 0) lets atomesh hash each prompt's prefix-block chain and the
+   engine adopt it instead of hashing in its API process (it also needs
+   `ATOM_FRONTEND_PREFIX_HASH=1`, already in `COMMON_ENV`). The engine checks
+   the chain's fingerprint and rehashes only three links, so set it only where
+   the gRPC ports (`+50`, §5.1) are reachable by atomesh alone.
+   `--atom-grpc-session` works without it; leave it off unless that holds.
+   In use: atomesh logs `ATOM Session opened` per instance; with the hash
+   switch, `GetServerInfo`'s `session_counts` shows chains shipped.
+
+What the PRs measured: #4253, a functional 1P1D GSM8K run over the Session
+(no performance yet); #4254, a stand-alone P A/B (TTFT of Store-loaded
+requests −13% to −20%) and GSM8K with Store hits, no multi-node P/D. Before
+quoting §2 with them, rerun one point (c256, then c1280) and the §6 gate
+with and without each switch.
+
 ## 6. Correctness gate (GSM8K)
 
 Run once per deployment (and after any image change), on the deployed P/D
@@ -1319,14 +1372,14 @@ on P and D), through atomesh, and for D-EPLB points **after** D has
 logged `EPLB stopped after` (learned placement):
 
 ```bash
-# D node. lm_eval ran inside $STORE_IMAGE (it ships lm-evaluation-harness; $IMAGE ships lm_eval 0.4.13 too [not measured]); $WORK/hf caches the gsm8k dataset.
+# D node. lm_eval 0.4.13 runs inside $IMAGE (the 12-06 P/D GSM8K run below, 0.935, ran it there); $WORK/hf caches the gsm8k dataset.
 # Entry: atomesh (it serves /v1/completions over gRPC too)
 EP=http://$D_HOST:$ROUTER_PORT
 mkdir -p $WORK/hf $OUT/gsm8k
 # The tokenizer is read inside the container from $MODEL (the §5.1 model view); host paths are not used.
 docker run --rm --network=host -v $WORK/hf:/hf -e HF_HOME=/hf -v $OUT/gsm8k:/out \
   -v $MODEL_VIEW:$MODEL:ro -v $MODEL_WEIGHTS:/model-weights:ro \
-  --entrypoint bash $STORE_IMAGE -c "lm_eval --model local-completions \
+  --entrypoint bash $IMAGE -c "lm_eval --model local-completions \
   --model_args model=$MODEL,base_url=$EP/v1/completions,num_concurrent=64,max_retries=3,tokenized_requests=False,tokenizer=$MODEL,trust_remote_code=True \
   --tasks gsm8k --num_fewshot 5 --limit 200 --log_samples --output_path /out/gsm8k"
 ```
@@ -1384,5 +1437,6 @@ kernel test on the #9148 kernel files; c256-c2048 with a8w4 were not measured en
 The measured runs mounted the ATOM tree and aiter's FlyDSL directories (aiter
 main on the upstream points, overlays on the older points) from local copies.
 With every PR merged, `rocm/atom-dev:nightly_202612050750` replaces those
-mounts: SA needs only that image (plus the Store / client images of §5.1; the
-router is the same image's atomesh, `$ROUTER_IMAGE`) and no per-node source copies.
+mounts: SA needs only that image (P, D, atomesh, Store and lm_eval all run
+from it, §5.1; `CLIENT_IMAGE` only to reproduce our measurement) and no
+per-node source copies.
