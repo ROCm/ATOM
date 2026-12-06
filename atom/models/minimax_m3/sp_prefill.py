@@ -12,7 +12,7 @@ followed by an all-gather of the next layer's input; norms and quants run on the
 shard. Under TBO every phase is one micro-batch hand-off on the comm stream.
 
 With ``--moe-backend mega`` (TP MegaMoE) an SP step's MoE layers run
-`SPPrefillMegaMoE` on this rank's rows (TBO steps: ``ATOM_M3_SP_MEGA_MOE_TBO``).
+`SPPrefillMegaMoE` on this rank's rows (TBO steps: ``ATOM_SP_MEGA_MOE_TBO``).
 
 Port of vLLM #63491 (``vllm/models/minimax_m3/amd/sp_prefill.py``).
 """

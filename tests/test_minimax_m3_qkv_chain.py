@@ -21,6 +21,7 @@ def m():
             qkv_chain=load("atom.model_ops.minimax_m3.qkv_chain"),
             sparse_attn=load("atom.model_ops.minimax_m3.sparse_attn"),
             attention_mha=load("atom.model_ops.attention_mha"),
+            m3_attn=load("atom.model_ops.minimax_m3.attention_impl"),
             model=load("atom.models.minimax_m3.model"),
             export=load("atom.model_loader.weight_cache.export"),
             aiter_attention=load("atom.model_ops.attentions.aiter_attention"),
@@ -121,7 +122,9 @@ def test_the_step_flag_defaults_off_and_decode_metadata_carries_it(monkeypatch, 
         "num_idx_heads": 1,
     }
     assert sa.make_sparse_decode_metadata(**kw).qkv_chain is True
-    assert sa.make_sparse_decode_metadata(**kw, qkv_chain=False).qkv_chain is False
+    assert (
+        sa.make_sparse_decode_metadata(**kw, attention_skipped=True).qkv_chain is False
+    )
 
 
 class _Linear:
@@ -505,7 +508,7 @@ def test_a_drafter_warmup_mid_step_builds_metadata_without_the_chain(
     builder.refresh_flydsl_plan = lambda lens: None
     out = builder.prepare_mtp_decode(4, 1, 8, torch.zeros(4, dtype=torch.int64))
     assert out["sparse_attention_metadata"] == "md"
-    assert built["qkv_chain"] is (not dummy)
+    assert built["attention_skipped"] is dummy
 
 
 def test_run_post_load_hooks_calls_every_module_hook(m):
@@ -569,7 +572,7 @@ class _NoCache:
 
 
 def _impl(m):
-    impl = object.__new__(m.attention_mha.SparseMHAPagedAttentionImpl)
+    impl = object.__new__(m.m3_attn.SparseMHAPagedAttentionImpl)
     torch.nn.Module.__init__(impl)
     impl.qkv_chain_codes = {}
     impl.layer_num = 0
@@ -584,7 +587,7 @@ def _impl(m):
 def test_rope_cache_consumes_only_its_micro_batchs_parked_codes(
     monkeypatch, m, park_ub, run_ub, consumed
 ):
-    am = m.attention_mha
+    am = m.m3_attn
     impl = _impl(m)
     ub = [park_ub]
     monkeypatch.setattr(am, "tbo_current_ubatch_id", lambda: ub[0])

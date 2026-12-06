@@ -214,7 +214,7 @@ def test_the_cp_decode_runs_the_index_caches_scorer_and_the_kvs_geometry(
     sparse block table for the NVFP4 KV), and so does the fused mailbox kernel when
     a mailbox is open."""
     from atom.distributed import indexer_cp
-    from atom.model_ops import attention_mha
+    from atom.model_ops.minimax_m3 import attention_impl
     from atom.model_ops.minimax_m3 import indexer_candidate_exchange as exchange
     from atom.model_ops.minimax_m3 import indexer_context_parallel as icp
 
@@ -238,7 +238,7 @@ def test_the_cp_decode_runs_the_index_caches_scorer_and_the_kvs_geometry(
     fused = double("fused", (1, 2, 3))
     monkeypatch.setattr(exchange, "select_exchanged_candidates", fused)
 
-    impl = object.__new__(attention_mha.SparseMHAPagedAttentionImpl)
+    impl = object.__new__(attention_impl.SparseMHAPagedAttentionImpl)
     impl.index_cache_dtype, impl.kv_cache_dtype = index_dtype, kv_dtype
     impl.index_cache, impl.scale = "cache", 0.5
     impl.indexer_cp_rank, impl.indexer_cp_world = 1, WORLD

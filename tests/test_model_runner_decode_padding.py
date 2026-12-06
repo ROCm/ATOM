@@ -62,7 +62,7 @@ def test_runner_model_height_and_sampling_rows(
     monkeypatch.setattr(modules.parallel_state, "get_pcp_group", lambda: group)
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
     runner.use_mrope = mrope
-    runner.sp_mega_moe = Mock()
+    runner.runner_hooks = Mock()
     runner.config = SimpleNamespace(prefill_context_parallel_size=1)
     runner._detailed_label_suffix = lambda batch: ""
     runner._tr_hybrid_active = lambda: token_graph
@@ -181,10 +181,9 @@ def test_runner_model_height_and_sampling_rows(
     runner.model = Model() if sp_rank is None else sp_wrapper.SPModelWrapper(Model())
     hidden = runner.run_model(ids[:scheduled])
     logits = runner.compute_logits(hidden)
-    # MegaMoE epochs advance on graph replays as well as eager steps, by this
-    # rank's share of the step's padded rows.
-    world = 1 if sp_rank is None else 4
-    runner.sp_mega_moe.before_step.assert_called_once_with(-(-running // world))
+    # MegaMoE epochs advance on graph replays as well as eager steps: the
+    # backend hook gets the step's padded rows (its rank's share: sp_mega_moe).
+    runner.runner_hooks.before_step.assert_called_once_with(running)
     # FusedMoE gathers SP's shards on this, dummy passes included.
     assert getattr(ctx.context, "pcp_split", False) == (sp_rank is not None)
     if sp_prefill:

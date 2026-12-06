@@ -2279,25 +2279,19 @@ def _hf_architecture_factor(hf_config) -> tuple:
     return (_hf_config_fields(hf_config), _hf_config_fields(text_config))
 
 
-def _m3_attn_qout_kernel() -> bool:
-    """MiniMax-M3's attention -> o_proj MXFP8 hand-off kernel is available
-    (``attn_qout.kernel_served``); False without a usable aiter."""
-    try:
-        from atom.model_ops.minimax_m3.attn_qout import kernel_served
-    except ImportError:
-        return False
-    return kernel_served()
+def _model_compile_hash_factors(config) -> tuple:
+    """The architecture's own compile-cache factors: the function
+    ``models.registry.compile_hash_factors`` names for it, called with
+    ``config``; () for an architecture without one."""
+    from atom.models.registry import compile_hash_factors
 
+    architectures = getattr(getattr(config, "hf_config", None), "architectures", None)
+    qualname = compile_hash_factors.get(architectures[0]) if architectures else None
+    if qualname is None:
+        return ()
+    from atom.utils import resolve_obj_by_qualname
 
-def _m3_pull_mxfp8() -> bool:
-    """aiter's pull AR + Gemma RMSNorm writes the MXFP8 output here
-    (``layernorm._aiter_pull_mxfp8``: kernels present and opted in); False
-    without a usable aiter."""
-    try:
-        from atom.model_ops.layernorm import _aiter_pull_mxfp8
-    except ImportError:
-        return False
-    return _aiter_pull_mxfp8()
+    return tuple(resolve_obj_by_qualname(qualname)(config))
 
 
 def _resolve_mono_poll_sleep_units(kv_copies: bool) -> int | None:
@@ -2325,17 +2319,6 @@ def _resolve_mono_poll_sleep_units(kv_copies: bool) -> int | None:
             polling_env.COPY_SAFE,
         )
     return None
-
-
-def _aiter_has_tp_small_moe() -> bool:
-    """Whether the installed aiter's MegaMoeTP has the small-M entries: the one
-    check, for the compile hash and `minimax_m3.model._mega_moe_tp` alike."""
-    try:
-        from aiter.ops.flydsl.mega_moe_tp import MegaMoeTP
-    except ImportError:
-        return False
-    entries = ("small_weights", "small_ok", "forward_small")
-    return all(hasattr(MegaMoeTP, name) for name in entries)
 
 
 @dataclass
@@ -2858,58 +2841,10 @@ class Config:
                 "moe_backend must be one of {'standard', 'mega'}, "
                 f"got {self.moe_backend!r}"
             )
-        # Under Ulysses SP, `mega` selects SP MegaMoE (sp_mega_moe.py) instead.
-        if self.moe_backend != "mega" or self.sequence_parallel_size > 1:
-            return
-        if not self.enable_expert_parallel:
-            # Pure TP runs the same kernel in its TP mode.
-            if (
-                self.tensor_parallel_size < 2
-                or self.pipeline_parallel_size > 1
-                or self.parallel_config.data_parallel_size > 1
-                # DP attention turns TP into DP later (layout_engines).
-                or self.enable_dp_attention
-                or self.prefill_context_parallel_size > 1
-            ):
-                raise ValueError(
-                    "moe_backend='mega' without expert parallelism or "
-                    "--sequence-parallel-size needs TP >= 2 without PP, DP, "
-                    "DP attention or PCP"
-                )
-            # Prefill TBO launches run exclusive (`tbo_exclusive`); decode
-            # TBO's graph replays cannot.
-            if self.enable_tbo_decode:
-                raise ValueError(
-                    "moe_backend='mega' on pure TP does not support decode TBO "
-                    "(--enable-tbo all)"
-                )
-            # The shuffled shared-expert copies are derived once, at load.
-            if self.weight_sync_runner:
-                raise ValueError(
-                    "moe_backend='mega' on pure TP does not support a runner "
-                    "that sleeps or syncs weights (AsyncLLMEngine)"
-                )
-            # RapidServe's decode runner imports its weights over IPC after the
-            # MegaMoE setup, which needs them processed.
-            if self.enable_rapidserve:
-                raise ValueError(
-                    "moe_backend='mega' on pure TP does not support "
-                    "--enable-rapidserve"
-                )
-            return
-        if self.moe_all2all_backend == "rccl":
-            raise ValueError(
-                "moe_backend='mega' owns its MoRI transport and cannot use the "
-                "experimental RCCL prepare/finalize backend"
-            )
-        # MegaMoE returns each rank the full routed sum of its own rows. Under TP
-        # attention every rank holds the same rows, and the MoE's TP all-reduce
-        # would add that sum once per rank.
-        if self.tensor_parallel_size > 1 and not self.enable_dp_attention:
-            raise ValueError(
-                "moe_backend='mega' needs distinct rows on each expert-parallel "
-                "rank; pass --enable-dp-attention with -tp > 1"
-            )
+        # The backend's own refusals of settings it cannot serve.
+        from atom.model_engine.runner_hooks import validate_config
+
+        validate_config(self)
 
     def _resolve_dcp_comm_backend(self) -> None:
         """``dcp.comm_backend="auto"``: the mailbox combine where it has been
@@ -4113,17 +4048,6 @@ class Config:
         factors.append(
             ("moe_backend", getattr(self, "moe_backend", None) or "standard")
         )
-        # MiniMax-M3 TP MegaMoE: the paired layers' input norm is another op
-        # in the traced graph (`MiniMaxM3Model._wire_tp_small_moe`), where the
-        # switch is on and the installed aiter has the small-M entries.
-        factors.append(
-            (
-                "m3_tp_small_moe",
-                envs.ATOM_M3_TP_SMALL_MOE
-                and getattr(self, "moe_backend", None) == "mega"
-                and _aiter_has_tp_small_moe(),
-            )
-        )
         # Keep mixed attention dispatch/metadata artifacts separate from runs
         # that only admit homogeneous batches.
         factors.append(self.enable_mixed_prefill_decode)
@@ -4147,25 +4071,11 @@ class Config:
         # shared_experts() and how many experts it routes over (129 / top-5 vs
         # 128 / top-4), so it changes the compiled graph the same way.
         factors.append(bool(envs.ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4))
-        # MiniMax-M3's MXFP8 hand-offs change the graph too: the attention's
-        # o_proj input (TP4 where aiter's decode attention writes it: an
-        # oproj_input op, x_scale into o_proj) and the AR + norm's for QKV
-        # (aiter's opt-in pull MXFP8 kernels: a three-output norm, x_scale into qkv).
-        # Resolved as MiniMaxM3SparseAttention._attn_qout decides it from the config:
-        # TP4, the kernel, and no TR_HYBRID token graphs (which keep the bf16
-        # hand-off; CompilationConfig's hash does not carry the cudagraph mode).
-        # KV dtype, SP and indexer CP are factors of their own.
-        mode = getattr(
-            getattr(self, "compilation_config", None), "cudagraph_mode", None
-        )
-        factors.append(
-            getattr(self, "tensor_parallel_size", None) == 4
-            and not (bool(mode) and mode.uses_tr_hybrid())
-            and _m3_attn_qout_kernel()
-        )
-        factors.append(_m3_pull_mxfp8())
-        # TBO keeps that norm bf16 (MiniMaxM3DecoderLayer._fused_ar_mxfp8), so
-        # it decides the same output contract.
+        # Switches of one architecture that change its traced graph
+        # (`models.registry.compile_hash_factors`).
+        factors.append(_model_compile_hash_factors(self))
+        # TBO can change what a model traces (e.g. a norm that keeps a bf16
+        # output under it instead of a quantized one).
         factors.append(bool(getattr(self, "enable_tbo", False)))
         # The MiniMax-M3.1 TP1 prefill path traces other ops; keyed as resolved, so
         # a Triton that gains or loses Gluon's AMD buffer ops (or a non-gfx950 GPU)

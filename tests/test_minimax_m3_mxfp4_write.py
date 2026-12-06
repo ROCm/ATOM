@@ -28,7 +28,7 @@ BF16 = {"device": DEV, "dtype": torch.bfloat16}
 
 
 def make_impl(kv_mxfp4: bool, index_cache_dtype: str):
-    from atom.model_ops.attention_mha import SparseMHAPagedAttentionImpl
+    from atom.model_ops.minimax_m3.attention_impl import SparseMHAPagedAttentionImpl
 
     impl = object.__new__(SparseMHAPagedAttentionImpl)
     torch.nn.Module.__init__(impl)

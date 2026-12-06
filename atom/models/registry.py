@@ -43,6 +43,17 @@ support_model_arch_dict = {
         "atom.models.glm5_next.Glm5NextForConditionalGeneration"
     ),
 }
+# An architecture's own compile-cache factors (`Config.compute_hash`): a
+# function of the resolved Config returning a tuple, for model switches that
+# change the traced graph.
+compile_hash_factors = {
+    "MiniMaxM3SparseForCausalLM": (
+        "atom.models.minimax_m3.config.compile_hash_factors"
+    ),
+    "MiniMaxM3SparseForConditionalGeneration": (
+        "atom.models.minimax_m3.config.compile_hash_factors"
+    ),
+}
 # Model-specific Mono setup runs after the drafter arms the original layers.
 # An installer may wrap the model or finish binding routing already inside it.
 mono_decode_installers = {

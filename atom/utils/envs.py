@@ -791,7 +791,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_M3_SP_FLYDSL_MOE": lambda: os.getenv("ATOM_M3_SP_FLYDSL_MOE", "1") == "1",
     # TP MegaMoE + ATOM_M3_SP_PREFILL: an SP step that is also a TBO step runs
     # SP prefill's own MoE path ("native") or MegaMoE, each launch exclusive.
-    "ATOM_M3_SP_MEGA_MOE_TBO": lambda: os.getenv("ATOM_M3_SP_MEGA_MOE_TBO", "native"),
+    "ATOM_SP_MEGA_MOE_TBO": lambda: os.getenv("ATOM_SP_MEGA_MOE_TBO", "native"),
     # Fused decode for measured model/deployment/step geometries. Unsupported
     # configurations and forwards keep the production path. 0 disables it.
     "ATOM_MONO_ENABLE": lambda: os.getenv("ATOM_MONO_ENABLE", "1") == "1",
@@ -961,7 +961,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSPARK_FUSED_MARKOV_SAMPLE": lambda: (
         os.getenv("ATOM_DSPARK_FUSED_MARKOV_SAMPLE", "1") == "1"
     ),
-    # MiniMax-M3.1's sharded greedy DSpark block (TP 4, up to 64 requests,
+    # The sharded greedy DSpark block (TP 4, up to 64 requests,
     # up to 8 positions, Markov rank 256) in one persistent launch per rank
     # (`dspark_markov_persistent`): the ranks push each position's packed
     # (max, id) words into each other's slots over HIP IPC instead of a launch
@@ -1348,11 +1348,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MiniMax-M3.1 as a TP1 P/D prefill producer on gfx950: decoder layers on fused
     # kernels, same bits (atom/model_ops/minimax_m3/tp1_prefill.py). 0: generic.
     "ATOM_M3_TP1_PREFILL": lambda: _flag_env("ATOM_M3_TP1_PREFILL", "1"),
-    # MiniMax-M3 `--moe-backend mega` on pure TP: the steps aiter serves that
-    # way (`MegaMoeTP.small_ok`, 8-128 rows) run `MegaMoeTP.forward_small`,
-    # TP-partial, all-reduced by the next layer's fused AR + RMSNorm, instead
-    # of the MegaMoE kernel. "0": MegaMoE on every step.
-    "ATOM_M3_TP_SMALL_MOE": lambda: os.getenv("ATOM_M3_TP_SMALL_MOE", "1") == "1",
     # Gate/Up interleave mode for MoE weight preshuffle and kernel gate_mode.
     # "0" (default) = SEPARATED layout; "1" = INTERLEAVE layout. Always
     # INTERLEAVE on gfx1250: aiter's gfx1250 fused_moe takes no other layout.
