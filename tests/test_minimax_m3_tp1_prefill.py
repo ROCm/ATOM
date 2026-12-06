@@ -189,6 +189,26 @@ def test_psc_layout_needs_an_unsplit_8wave_row_1024_rows_and_k_256(monkeypatch):
     assert not T.psc_layout(8192, 9850, 6144)  # N not a multiple of 32
 
 
+def test_psc_layout_needs_psc_rows_to_fit_the_8wave_indexing(monkeypatch):
+    """Past the 8-wave kernel's 32-bit indexing aiter runs bmm; the path keeps
+    row-major scales there, counting the psc_rows(m) rows the GEMM runs."""
+    row = {"kernelName": "flydsl_mxfp8_8w_256x256x128_F8_F8_B16_1x4"}
+    cfg = {"n_split": 1, "waves_per_eu": 1, "xcd_swizzle": 4}
+    op = SimpleNamespace(get_mxscale_bpreshuffle_config=lambda m, n, k, b: row)
+    fly = SimpleNamespace(
+        fits_shape=lambda m, n, k: m * n * 2 < 2**31 - 1,  # bf16 C
+        parse_mxfp8_8wave_kernel_name=lambda name: cfg,
+    )
+    monkeypatch.setitem(sys.modules, "aiter.ops", SimpleNamespace(gemm_op_a8w8=op))
+    monkeypatch.setitem(sys.modules, "aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave", fly)
+    T._psc_row.cache_clear()
+    try:
+        assert T.psc_layout(108928, 9856, 6144)
+        assert not T.psc_layout(108929, 9856, 6144)  # runs 108960 rows
+    finally:
+        T._psc_row.cache_clear()
+
+
 @pytest.mark.parametrize(
     "m,want", [(1, 32), (31, 32), (32, 32), (33, 64), (3001, 3008)]
 )
