@@ -34,6 +34,12 @@ def _swiglu_oai_mxfp8_w4_kernel(
     limit,
     has_limit: tl.constexpr,
 ):
+    # FP32 math, as eager Triton types these Python floats; Inductor types them
+    # FP64 inside a compiled model (the row-major twin in swiglu_oai.py casts too).
+    alpha = tl.cast(alpha, tl.float32)
+    beta = tl.cast(beta, tl.float32)
+    limit = tl.cast(limit, tl.float32)
+
     rb = tl.program_id(0)
     kb = tl.program_id(1)
     rows = rb * 32 + tl.arange(0, 32)
