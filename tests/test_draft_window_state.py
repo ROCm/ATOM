@@ -693,6 +693,42 @@ def test_a_resume_reads_back_the_window_of_a_rebuilt_state():
     assert dw.state_read_tokens(_config(on=False)) == 0
 
 
+@pytest.mark.parametrize("boundary_blocks", [1, 7, 40])
+def test_the_draft_reads_from_a_rebuilt_checkpoint_only_rows_the_rebuild_wrote(
+    boundary_blocks,
+):
+    """The draft's own window read (`_window_rows`), from a resume on a block
+    boundary of a state rebuilt at b: from b + `state_read_tokens` on (the
+    checkpoint floor) it reads no row before b; one block lower it would."""
+    from conftest import gpu_stack_import
+
+    dspark = gpu_stack_import("atom.models.minimax_m3.dspark")
+    config = _config()
+    block, read = M31.block_size, dw.state_read_tokens(config)
+    b = boundary_blocks * block
+    rows = M31.lookahead + 2  # a resumed forward's first rows, from its resume point
+
+    def first_row_read(pos: int) -> int:
+        pages = (pos + rows) // 16 + 2
+        tables = torch.empty(rows, pages, dtype=torch.int32)
+        dspark._window_rows(
+            torch.arange(2 * pages, dtype=torch.int32),
+            torch.tensor([pos + rows], dtype=torch.int32),
+            torch.arange(pos, pos + rows),
+            torch.zeros(rows, dtype=torch.int64),
+            M31.window,
+            rows,
+            torch.empty(rows, dtype=torch.int64),
+            tables,
+            torch.empty(rows, dtype=torch.int32),
+        )
+        return int(tables[:, 0].min()) * 16
+
+    for pos in range(b + read, b + read + M31.ring_tokens, block):
+        assert first_row_read(pos) >= b, pos
+    assert first_row_read(b + read - block) < b
+
+
 @pytest.mark.parametrize("model_type", sorted(STATE_MODEL_TYPES))
 def test_a_target_holding_its_own_state_rebuilds_none(model_type):
     """A fresh slot holds none of the target's history."""
