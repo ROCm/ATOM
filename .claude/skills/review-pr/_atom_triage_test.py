@@ -105,18 +105,21 @@ def test_deep_outranks_quick_and_skill_code_is_standard():
 def test_rules_json_carries_the_facts(tmp_path):
     out = tmp_path / "rules.json"
     tiers = {"b.py": "TIER3", "a.py": "TIER1"}
-    _atom_triage.write_facts(str(out), "1 files", ("Quick", "x"), ["K2", "K1"], tiers)
+    fams = ["review-text", "generic-code"]
+    _atom_triage.write_facts(
+        str(out), "1 files", ("Quick", "x"), ["K2", "K1"], fams, tiers
+    )
     assert json.loads(out.read_text()) == {
         "coverage": "1 files",
         "depth": "Quick",
         "depth_why": "x",
-        "too_large": False,
         "rules": ["K1", "K2"],
+        "families": ["review-text", "generic-code"],
         "tiers": {"a.py": "TIER1", "b.py": "TIER3"},
     }
-    _atom_triage.write_facts(str(out), None, None, ["K1"])
+    _atom_triage.write_facts(str(out), None, None, ["K1"], [])
     assert json.loads(out.read_text())["tiers"] is None, "files unknown, not none"
-    _atom_triage.write_facts("", "x", "y", [])  # no path: nothing written
+    _atom_triage.write_facts("", "x", "y", [], [])  # no path: nothing written
 
 
 # A name with a space, and one git quotes in a diff's header (non-ASCII): both are lost
@@ -205,7 +208,7 @@ def test_no_file_list_from_git_is_no_tier_and_every_rule(tmp_path):
     kept["files"] = None
     (work / "scope.json").write_text(json.dumps(kept), encoding="utf-8")
     out = work / "rules2.json"
-    argv = [sys.executable, str(HERE / "triage.py"), "rules", str(work / "pr.diff")]
+    argv = [sys.executable, str(HERE / "triage.py"), "rules"]
     argv += ["t", str(out), str(work / "scope.json")]
     subprocess.run(argv, capture_output=True, check=True)
     facts = json.loads(out.read_text(encoding="utf-8"))

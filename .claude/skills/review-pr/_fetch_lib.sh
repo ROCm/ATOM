@@ -38,7 +38,9 @@ replay_repo() {
 # 1 conflicted, anything else no answer. No working tree is read and no diff is applied,
 # so a binary file, a rename or the checkout this runs in cannot change it, and a live
 # review and a replay ask the same question. The fact goes to applies.json (run_one.sh
-# and the reviewer read it there); its words, printed, are applies.txt.
+# and the reviewer read it there), with the merged tree git wrote when the merge is
+# clean (`merged_tree`, the first field of its -z output: triage.py symbols resolves
+# the PR's imports in it); its words, printed, are applies.txt.
 applies_check() {  # reads WORK PROJECT_ROOT BASE_SHA HEAD_SHA MERGE_SHA
   local rc=0 merged=0
   if [ -n "${MERGE_SHA:-}" ] \
@@ -49,25 +51,27 @@ applies_check() {  # reads WORK PROJECT_ROOT BASE_SHA HEAD_SHA MERGE_SHA
   # one that is not is no answer (2).
   if git -C "$PROJECT_ROOT" cat-file -e "${BASE_SHA}^{commit}" 2>"$WORK/merge_tree.out" \
      && git -C "$PROJECT_ROOT" cat-file -e "${HEAD_SHA}^{commit}" 2>"$WORK/merge_tree.out"; then
-    git -C "$PROJECT_ROOT" merge-tree --write-tree --name-only --no-messages \
+    git -C "$PROJECT_ROOT" merge-tree --write-tree --name-only --no-messages -z \
       "$BASE_SHA" "$HEAD_SHA" > "$WORK/merge_tree.out" 2>&1 || rc=$?
   else
     rc=2
   fi
   python3 -c '
 import json, sys
-base, head, rc, merge, merged = sys.argv[1:6]
+base, head, rc, merge, merged, out = sys.argv[1:7]
+tree = open(out, "rb").read().split(b"\0")[0].decode() if rc == "0" else None
 facts = {"base": base, "head": head, "applies": {"0": True, "1": False}.get(rc),
-         "git_rc": int(rc), "merge_commit": merge or None, "merged_into_base": merged == "1"}
+         "git_rc": int(rc), "merge_commit": merge or None, "merged_into_base": merged == "1",
+         "merged_tree": tree}
 print(json.dumps(facts))' "$BASE_SHA" "$HEAD_SHA" "$rc" "${MERGE_SHA:-}" "$merged" \
-    > "$WORK/applies.json"
+    "$WORK/merge_tree.out" > "$WORK/applies.json"
   case "$rc" in
     0) echo "APPLIES: the PR's head $HEAD_SHA merges cleanly into merge target $BASE_SHA (git merge-tree)" ;;
     1) echo "STALE: the PR's head $HEAD_SHA conflicts with merge target $BASE_SHA (git merge-tree) -- the PR needs a rebase,"
        echo "  and any CI result on it describes a tree that has moved. git merge-tree --name-only (the merged tree, then each conflicted path):"
-       cat "$WORK/merge_tree.out" ;;
+       tr '\0' '\n' < "$WORK/merge_tree.out" ;;
     *) echo "UNKNOWN: git could not merge $HEAD_SHA into $BASE_SHA (exit $rc); whether the PR needs a rebase is not known:"
-       cat "$WORK/merge_tree.out" ;;
+       tr '\0' '\n' < "$WORK/merge_tree.out" ;;
   esac
   if [ "$merged" = 1 ]; then
     echo "  This PR is already merged, via $MERGE_SHA, and $BASE_SHA is downstream of that merge"
@@ -96,6 +100,21 @@ head_images() {  # reads WORK PROJECT_ROOT SKILLS_ROOT HEAD_SHA
   GIT_INDEX_FILE="$WORK/head.index" git -C "$PROJECT_ROOT" -c core.symlinks=false \
     checkout-index -z --stdin --prefix="$WORK/head/" < "$WORK/head.paths"
   rm -f "$WORK/head.index" "$WORK/head.paths"
+}
+
+# triage.py's artifacts, from git's facts alone -- scope.json, applies.json and the blobs
+# of the PR's commits: rules.txt and rules.json (the families and rules derived for the
+# PR's files), rules_expanded.txt (those rules' bodies from rules.md) and symbols.txt
+# (the PR's new imports, resolved in the merged tree). pr.diff is no input of any of
+# them (triage_test.py: unreadable, or garbage, every artifact is the same).
+triage_artifacts() {  # reads WORK SKILLS_ROOT PR_TITLE; after applies_check
+  local t="$SKILLS_ROOT/review-pr/triage.py"
+  "$t" rules "$PR_TITLE" "$WORK/rules.json" "$WORK/scope.json" | tee "$WORK/rules.txt"
+  if ! "$t" expand "$WORK/rules.json" "$SKILLS_ROOT/review-pr/rules.md" > "$WORK/rules_expanded.txt"; then
+    echo "rule bodies could not be expanded; rules.md has drifted from the deriver" >&2
+    return 1
+  fi
+  "$t" symbols "$WORK/scope.json" "$WORK/applies.json" | tee "$WORK/symbols.txt"
 }
 
 # GitHub's file list for the PR into pr_files.jsonl, whole or not at all; none at a

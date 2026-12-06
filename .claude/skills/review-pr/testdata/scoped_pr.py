@@ -35,7 +35,7 @@ GIT = dict(
 )
 # A symbolic link in a tree: LINK + its target.
 LINK = "->"
-RENAMED = "".join(f"line {i} of a file the PR moves\n" for i in range(20))
+RENAMED = "".join(f"line_{i} = {i}  # of a file the PR moves\n" for i in range(20))
 # Every name and change a path-by-path reader of the PR's files has got wrong: a space,
 # a non-ASCII byte, a directory that becomes a file (x/y -> x), a rename, a deleted
 # file and a symbolic link to a file outside the tree.
@@ -106,7 +106,6 @@ def scoped_trees(top, base_tree, head_tree, title="t"):
             sys.executable,
             str(SKILL / "triage.py"),
             "rules",
-            str(work / "pr.diff"),
             title,
             str(work / "rules.json"),
             str(work / "scope.json"),
