@@ -1,4 +1,5 @@
 pub mod builder;
+pub mod moriio_peers;
 pub mod types;
 pub(crate) mod validation;
 

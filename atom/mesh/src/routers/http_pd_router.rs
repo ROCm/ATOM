@@ -691,14 +691,16 @@ impl PDRouter {
             BackendType::Vllm
                 if ctx.router_config.vllm_kv_connector == VllmKvConnector::MoriioRead =>
             {
-                Arc::new(VllmMoriioAdapter)
+                Arc::new(VllmMoriioAdapter::new(
+                    &ctx.router_config.vllm_moriio_peers,
+                )?)
             }
             BackendType::Vllm
                 if ctx.router_config.vllm_kv_connector == VllmKvConnector::MoriioWrite =>
             {
                 Arc::new(VllmMoriioWriteAdapter::new(
                     ctx.router_config.vllm_moriio_peers.clone(),
-                ))
+                )?)
             }
             BackendType::Vllm => {
                 let info =
@@ -1190,6 +1192,7 @@ impl PDRouter {
                     return Self::handle_serialization_error(error);
                 }
                 let correlation = self.adapter.correlation_id(&ctx);
+                let prefill_dp_rank = self.adapter.prefill_dp_rank(&ctx);
                 if self.backend == BackendType::Vllm
                     && self.vllm_kv_connector == VllmKvConnector::MoriioRead
                 {
@@ -1212,6 +1215,7 @@ impl PDRouter {
                         placement.clone(),
                         started,
                         correlation,
+                        prefill_dp_rank,
                     )
                     .await
                 } else {
@@ -1244,6 +1248,7 @@ impl PDRouter {
         placement: Arc<ReservedPair>,
         _start_time: Instant,
         correlation_id: Option<String>,
+        prefill_dp_rank: Option<usize>,
     ) -> Response {
         // Take the existing reservations before preparing or sending requests.
         // Streaming requests also count while waiting for response headers.
@@ -1275,6 +1280,12 @@ impl PDRouter {
         {
             Ok(req) => req,
             Err(resp) => return resp,
+        };
+        // MoRI-IO WRITE with prefill DP>1: decode notifies this global rank, so
+        // vLLM's internal load balancer must place the prefill leg on it.
+        let prefill_post = match prefill_dp_rank {
+            Some(rank) => prefill_post.header("x-data-parallel-rank", rank.to_string()),
+            None => prefill_post,
         };
         let prefill_url_for_log = prefill.url().to_string();
         let prefill_worker = prefill.clone();
@@ -3256,6 +3267,7 @@ mod tests {
                     context,
                     placement,
                     Instant::now(),
+                    None,
                     None,
                 )
                 .await;
