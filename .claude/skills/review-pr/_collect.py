@@ -6,6 +6,12 @@
 It copies what the gate wrote and runs nothing: the gate's own output (WORK/gates.out,
 which run_one.sh writes) becomes GATES.txt, so the verdict _publish.py posts is the one
 the gate decided, not a second run's.
+
+`_collect.py reviewed <WORK_DIR>` is the other way a run ends well: its head was already
+reviewed (run_one.sh reviewed_stop), no agent ran and no verdict was made. It writes
+REVIEWED, naming that head, in reports/PR-<pr>/, so _publish.py tells this run from one
+that ended with no verdict (a FAIL). Each removes the other's file: a report says how
+its last run ended.
 """
 
 import json
@@ -14,6 +20,10 @@ import shutil
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
+REPORTS = HERE / "reports"
+# The record of a run that stopped at a head already reviewed.
+REVIEWED = "reviewed.json"
+VERDICT = "verdict.json"
 
 # What a report is made of. A missing required file is a collection failure; a missing
 # optional file is just noted.
@@ -55,22 +65,41 @@ def nonempty(p):
         return False
 
 
-def pr_number(work):
-    """The PR number in WORK/pr_meta.json, or None."""
+def pr_meta(work):
+    """WORK/pr_meta.json, or None."""
     try:
         d = json.loads(
             (pathlib.Path(work) / "pr_meta.json").read_text(encoding="utf-8")
         )
     except (OSError, ValueError):
         return None
-    return d.get("number") if isinstance(d, dict) else None
+    return d if isinstance(d, dict) else None
+
+
+def reviewed(work):
+    """reports/PR-<pr>/REVIEWED for a run that stopped at a head already reviewed: the
+    PR and the head, from WORK/pr_meta.json; its verdict.json, an earlier run's, gone.
+    """
+    meta = pr_meta(work) or {}
+    pr, head = meta.get("number"), meta.get("headRefOid")
+    if not pr or not head:
+        sys.exit(
+            f"cannot record an already-reviewed head: {work}/pr_meta.json names none"
+        )
+    out = REPORTS / f"PR-{pr}"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / VERDICT).unlink(missing_ok=True)
+    (out / REVIEWED).write_text(json.dumps({"pr": pr, "head": head}), encoding="utf-8")
+    return 0
 
 
 def main(argv):
+    if len(argv) == 2 and argv[0] == "reviewed":
+        return reviewed(argv[1])
     if not argv:
-        sys.exit("usage: _collect.py <WORK_DIR> [PR_number]")
+        sys.exit("usage: _collect.py <WORK_DIR> [PR_number] | reviewed <WORK_DIR>")
     work = pathlib.Path(argv[0])
-    num = pr_number(work)
+    num = (pr_meta(work) or {}).get("number")
     pr = argv[1] if len(argv) > 1 else (str(num) if num else None)
     if not pr:
         sys.exit(
@@ -86,8 +115,9 @@ def main(argv):
             f"{', '.join(missing)}.\n{work} is an incomplete WORK dir (fetch likely "
             "failed) -- re-run the review."
         )
-    out = HERE / "reports" / f"PR-{pr}"
+    out = REPORTS / f"PR-{pr}"
     out.mkdir(parents=True, exist_ok=True)
+    (out / REVIEWED).unlink(missing_ok=True)
     copied = 0
     for f in REQUIRED + OPTIONAL:
         if nonempty(work / f):

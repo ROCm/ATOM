@@ -15,8 +15,8 @@
 
 . "$(dirname "${BASH_SOURCE[0]}")/_sandbox.sh"
 
-# GUARANTEE a responsible person is always identified: any non-zero exit OR a signal kill (the
-# agent/job timeout kills with SIGTERM, which skips a plain EXIT trap) that did NOT classify
+# GUARANTEE a responsible person is always identified: any non-zero exit OR a signal kill (a
+# cancel or the job's timeout sends TERM, which skips a plain EXIT trap) that did NOT classify
 # itself still leaves a status (STATUS) so _notify.py routes it -- to the bot owner (flow) for
 # triage -- instead of dying silently. run_traps sets both traps, for run_one.sh and for
 # _panel_test.sh's runs that are killed mid-panel.
@@ -31,19 +31,24 @@ _on_exit() { local ec=$?; if [ "$ec" -ne 0 ] && [ ! -f "$STATUS" ]; then printf 
 # run_one.sh outside its run holds the run's _run.sh as its child (RUN_PID), which a
 # background child's ignored INT would never reach: a signal is passed on as TERM, and
 # the run waited for, its status its own.
-_on_signal() { if [ -n "${RUN_PID:-}" ]; then kill -TERM "$RUN_PID" 2>/dev/null || true; while kill -0 "$RUN_PID" 2>/dev/null; do wait "$RUN_PID" || true; done; fi; [ -f "$STATUS" ] || { printf "flow\trun_one was killed by a signal (likely the job or agent timeout) -- see the job log\n" > "$STATUS"; echo "run_one was killed by a signal (likely the job or agent timeout)" >&2; }; _drop_worktrees; exit 143; }
+# What signals run_one.sh is the workflow: a cancelled run, or the job's timeout-minutes
+# reached (INT, then TERM, to the step's pid). An agent's own timeout never does: it is
+# _sandbox_run.py's, recorded as the attempt's outcome (run_agent, agent_fail).
+_on_signal() { if [ -n "${RUN_PID:-}" ]; then kill -TERM "$RUN_PID" 2>/dev/null || true; while kill -0 "$RUN_PID" 2>/dev/null; do wait "$RUN_PID" || true; done; fi; [ -f "$STATUS" ] || { printf "flow\trun_one was stopped by a signal: the workflow run was cancelled, or the job reached its timeout-minutes -- see the job log\n" > "$STATUS"; echo "run_one was stopped by a signal: the workflow run was cancelled, or the job reached its timeout-minutes" >&2; }; _drop_worktrees; exit 143; }
 # Keeping WORK on failure is deliberate (_run.sh, which made it, removes it whole only
-# when the run succeeded) -- a human paged about a failure needs steps.json and card.md to see what
-# the run actually produced. But the two git worktrees under it are ~99.5% of its size
-# AND leave registrations in $PROJ that nothing prunes on a failure path: on a long-lived
-# self-hosted runner shared with aiter's bot, that grows without bound. Drop the
-# checkouts (reproducible), keep the ~200K of text artifacts (not reproducible).
+# when the run succeeded) -- a human paged about a failure needs steps.json and card.md to
+# see what the run actually produced. What is dropped is what git can make again: the
+# merge target, the one git worktree under it, whose registration in $PROJ nothing else
+# prunes on a failure path (on a long-lived self-hosted runner shared with aiter's bot,
+# that grows without bound), and the head images, a plain directory of the head's blobs
+# (head_images). The ~200K of text artifacts (not reproducible) stay.
 _drop_worktrees() {
   [ -n "${W:-}" ] || return 0
-  for wt in "$W/merge-target" "$W/head"; do
-    [ -d "$wt" ] && git -C "$PROJ" worktree remove --force "$wt" 2>/dev/null || true
-  done
+  if [ -d "$W/merge-target" ]; then
+    git -C "$PROJ" worktree remove --force "$W/merge-target" 2>/dev/null || true
+  fi
   git -C "$PROJ" worktree prune 2>/dev/null || true
+  rm -rf "$W/head"
 }
 run_traps() {
   trap _on_exit EXIT
@@ -109,19 +114,7 @@ glm_probe() {
       [ "$_code2" = "200" ] && _code="$_code2"
     fi
     if [ "$_code" != "200" ]; then
-      # A 404 on BOTH shapes means the endpoint answered HTTP and simply doesn't recognize
-      # either path we tried -- a probe-shape/gateway-routing problem, not proof the backend is
-      # dead. A connection failure/timeout (curl reports "000" or empty) or a 5xx on either
-      # attempt is the real "wedged or down" signal this probe exists to catch, so that still
-      # aborts hard below -- only the specific both-404 case is ambiguous enough to not be worth
-      # paging the model owner over. If this were escalated at all it would be class `env` (a
-      # box/gateway configuration fact), never `glm` (the model owner didn't break this) -- but
-      # it doesn't warrant failing the run either, so this path warns and continues instead.
-      if [ "$_code" = "404" ] && [ "$_code2" = "404" ]; then
-        say "WARN: GLM health probe got 404 on both OpenAI- and Anthropic-shape endpoints at $ANTHROPIC_BASE_URL -- treating as a probe/shape mismatch, not a dead backend. Proceeding (a genuinely dead backend will still surface as an agent timeout/failure below)."
-      else
-        fail glm 5 "GLM backend unavailable at $ANTHROPIC_BASE_URL (deep inference probe returned '$_code'${_code2:+ / '$_code2'})"
-      fi
+      probe_failed "$_code" "$_code2"
     else
       say "GLM ok"
       # Backend-slow fallback: one token this slow means several concurrent finders would not
@@ -134,6 +127,26 @@ glm_probe() {
       fi
     fi
   fi
+}
+
+# A probe neither shape answered 200, classified by what came back on the two (curl's
+# %{http_code}: 000 when no HTTP answer came, a connection refused or the timeout):
+#   - no answer or a 5xx on either: the backend is down or wedged -- glm, its owner's;
+#   - else a 401 or 403 on either: the endpoint refused the probe's credential -- env,
+#     the runner's ANTHROPIC_API_KEY / ANTHROPIC_CUSTOM_HEADERS;
+#   - else any other status (a 404 on both shapes among them): the endpoint answered
+#     and serves neither request -- env, the runner's ANTHROPIC_BASE_URL. A 404 on both
+#     is no longer let through: the agents send the Anthropic shape the probe just saw
+#     refused, so the run would fail later, as a backend fault paging the model owner.
+probe_failed() {  # <OpenAI-shape code> <Anthropic-shape code>
+  local seen="'$1' / '$2'"
+  case " $1 $2 " in
+    *" 000 "*|*" 5"[0-9][0-9]" "*|"  "*|*"  ")
+      fail glm 5 "GLM backend unavailable at $ANTHROPIC_BASE_URL: the deep inference probe got no answer or a server error (OpenAI / Anthropic shape: $seen)" ;;
+    *" 401 "*|*" 403 "*)
+      fail env 5 "the model endpoint $ANTHROPIC_BASE_URL refused the probe's credential (OpenAI / Anthropic shape: $seen) -- check ANTHROPIC_API_KEY and ANTHROPIC_CUSTOM_HEADERS in the runner .env" ;;
+  esac
+  fail env 5 "the model endpoint $ANTHROPIC_BASE_URL answered but served neither probe (OpenAI / Anthropic shape: $seen) -- check ANTHROPIC_BASE_URL and ANTHROPIC_MODEL in the runner .env"
 }
 
 # A file whose text the PR or an agent controls, in the job log: between GitHub's
@@ -172,12 +185,16 @@ fetch_work() {
 
 # A head already reviewed (scope.json `reviewed`, _scope.reviewed: the bot's newest
 # review is on it) runs no agent: decided once, here, before any starts. _publish.py
-# asks the same rule again before it posts. Exits 0: nothing failed, nothing is new.
+# asks the same rule again before it posts. The run's end is recorded (_collect.py
+# reviewed: reports/PR-<pr>/reviewed.json), so _publish.py tells it from a run that made
+# no verdict. Exits 0: nothing failed, nothing is new.
 reviewed_stop() {
   local seen
   seen=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["reviewed"] is True)' "$W/scope.json") \
     || fail flow 8 "scope.json does not say whether this head was already reviewed -- see $W/fetch.out"
   if [ "$seen" = True ]; then
+    python3 "$SKILL/_collect.py" reviewed "$W" \
+      || fail flow 8 "this head is already reviewed, and that could not be recorded for _publish.py -- see the line above"
     say "this head is already reviewed: ${ATOM_BOT_LOGIN:-the bot}'s newest review is on it; no agent runs and nothing is posted"
     exit 0
   fi

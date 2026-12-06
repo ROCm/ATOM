@@ -275,21 +275,45 @@ t "a replay without one runs nothing" "$(root_of abc 0)" "fail flow"
 t "a live review's agents work in the checkout, a W/repo notwithstanding" "$(root_of '' 1)" \
   "/the/checkout"
 
+echo "[what a kept WORK drops]"
+# _drop_worktrees, on every end: the merge target, a git worktree of $PROJ, is removed and
+# unregistered; the head images, a plain directory (head_images), are removed as one; the
+# text artifacts stay.
+dropped() {  # -> "<worktrees $PROJ lists> <merge-target left> <head left> <text left>"
+  local P W; P=$(mktemp -d); W=$(mktemp -d)
+  git -C "$P" init -q; git -C "$P" -c user.name=t -c user.email=t@t commit -q --allow-empty -m base
+  git -C "$P" worktree add -q --detach "$W/merge-target" HEAD
+  mkdir -p "$W/head/atom"; echo blob > "$W/head/atom/a.py"; echo card > "$W/card.md"
+  { printf 'W=%q\nPROJ=%q\n' "$W" "$P"; lib; echo '_drop_worktrees'; } | bash
+  printf '%s %s %s %s\n' "$(git -C "$P" worktree list | grep -c .)" \
+    "$([ -e "$W/merge-target" ] && echo yes || echo no)" \
+    "$([ -e "$W/head" ] && echo yes || echo no)" "$(cat "$W/card.md")"
+  rm -rf "$P" "$W"
+}
+t "a kept WORK drops the merge target and the head images, keeps its text" "$(dropped)" \
+  "1 no no card"
+
 echo "[already reviewed]"
 # A head whose newest bot review is on it (scope.json `reviewed`, _scope.reviewed) runs no
 # agent: run_one.sh's own reviewed_stop ends the run, green, before run_panel.
-stops() {  # <scope.json's reviewed> -> "<exit code> <reached the panel: yes|no>"
+stops() {  # <scope.json's reviewed> -> "<exit code> <reached the panel: yes|no> <the
+  # head the report records as already reviewed, or none>"
   local W; W=$(mktemp -d)
+  mkdir -p "$W/skill"; cp "$S/_collect.py" "$W/skill/"
   printf '{"reviewed": %s}\n' "$1" > "$W/scope.json"
-  { printf 'W=%s\n' "$W"; lib
+  printf '{"number": 7, "headRefOid": "abc123"}\n' > "$W/pr_meta.json"
+  { printf 'W=%s\nSKILL=%s\n' "$W" "$W/skill"; lib
     echo 'say() { :; }; fail() { echo "fail $1"; exit 3; }'
     echo 'reviewed_stop; touch "$W/panel"'
   } | bash > /dev/null
-  printf '%s %s\n' "$?" "$([ -e "$W/panel" ] && echo yes || echo no)"
+  printf '%s %s %s\n' "$?" "$([ -e "$W/panel" ] && echo yes || echo no)" \
+    "$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["head"])' \
+      "$W/skill/reports/PR-7/reviewed.json" 2>/dev/null || echo none)"
   rm -rf "$W"
 }
-t "a head already reviewed stops the run, green, before any agent" "$(stops true)" "0 no"
-t "a head not yet reviewed (one the PR returned to included) goes on" "$(stops false)" "0 yes"
+t "a head already reviewed stops the run, green, before any agent, and says so in its report" \
+  "$(stops true)" "0 no abc123"
+t "a head not yet reviewed (one the PR returned to included) goes on" "$(stops false)" "0 yes none"
 
 echo "[watchdog]"
 # The watchdog is the one guard that cannot be tested by running it: `issue_comment` workflows
@@ -325,40 +349,8 @@ echo "[lost review]"
 # be exercised here -- the job only runs from the default branch.
 suite "lost_review_test.py" python3 "$S/lost_review_test.py"
 
-echo "[GLM health probe]"
-# ANTHROPIC_BASE_URL promises nothing about shape. An on-box OpenAI-compatible GLM answers the
-# first probe; an Anthropic-style gateway (serves /v1/messages) needs the second shape tried
-# before concluding anything -- and a 404 on BOTH is a probe/shape mismatch, not proof the
-# backend is dead, so it must warn and continue rather than page the model owner (class glm).
-probe() {  # <1st curl http_code> <2nd curl http_code, or none> -> combined stdout+stderr
-  local c1="$1" c2="${2:-000}" cnt; cnt=$(mktemp)
-  { echo 'set -uo pipefail'
-    echo 'ATOM_GLM_PROBE_TIMEOUT=1'
-    echo 'ANTHROPIC_BASE_URL=http://example.invalid'
-    # _code / _code2 are each captured via `$(curl ...)`, which forks a subshell -- a plain
-    # counter variable bumped inside curl() would reset every call instead of advancing. A
-    # file survives the fork.
-    printf '_cnt=%q; _c1=%q; _c2=%q\n' "$cnt" "$c1" "$c2"
-    lib
-    echo 'say() { echo "SAY:$*"; }'
-    echo 'fail() { echo "FAIL:$1:$3"; exit 5; }'
-    echo 'curl() { local n; n=$(( $(cat "$_cnt") + 1 )); echo "$n" > "$_cnt"; if [ "$n" = 1 ]; then printf "%s" "$_c1"; else printf "%s" "$_c2"; fi; }'
-    echo 'glm_probe'
-  } | ( echo 0 > "$cnt"; bash ) 2>&1
-  rm -f "$cnt"
-}
-t "OpenAI shape 200 on the first try: healthy, no second probe needed" \
-  "$(probe 200 | grep -c 'GLM ok')" "1"
-t "OpenAI shape 404, Anthropic shape 200: healthy via the second shape" \
-  "$(probe 404 200 | grep -c 'GLM ok')" "1"
-t "both shapes 404: warns and proceeds, does not abort" \
-  "$(probe 404 404 | grep -c '^FAIL:')" "0"
-t "both shapes 404: the warning says probe/shape mismatch, not glm class" \
-  "$(probe 404 404 | grep -c 'probe/shape mismatch')" "1"
-t "connection failure then 404: still aborts (class glm) -- not both-404" \
-  "$(probe 000 404 | grep -c '^FAIL:glm:')" "1"
-t "both shapes 500: still aborts (class glm) -- a real backend fault, not a 404" \
-  "$(probe 500 500 | grep -c '^FAIL:glm:')" "1"
+# The GLM health probe's classes (glm_probe), real curl against a stub HTTP server, are
+# _probe_test.py's, in the unit lane.
 
 # Families are the kinds of path a PR changes (triage.py FAMILIES, _atom_triage.kind),
 # never what a file's text says: rules.md and SKILL.md quote the tokens they describe, and
@@ -593,6 +585,12 @@ suite "a dead fetch names the cause the runner can act on" bash "$S/_fetchfail_t
 # A replay's raw API records are dated after its head, so no agent may be handed them: they
 # live outside WORK, and go with fetch.sh however it ends.
 suite "a replay's raw records never outlive fetch.sh" bash "$S/_fetchraw_test.sh" "$S"
+
+# A live review's pr.diff is git's from the merge base, as a replay's: a PR over GitHub's
+# 20000-line diff cap is reviewed whole, and a gh metadata failure is the runner's, with
+# gh's own reason.
+suite "a live fetch takes git's diff, uncapped; a dead gh call is env, its cause shown" \
+  bash "$S/_livefetch_test.sh" "$S"
 
 # A replay must not hand its agents the answer: the repository they work in holds only what
 # the replayed head and the base tip of that time reach -- no later main, no branch carrying

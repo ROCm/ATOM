@@ -47,11 +47,14 @@ git_attr() {  # reads PROJECT_ROOT ATTR_SOURCE
   git -C "$PROJECT_ROOT" --attr-source="${ATTR_SOURCE:?no attribute source: run attr_source}" "$@"
 }
 
-# A replay's pr.diff: git's diff from the merge base to the replayed head, every binary
-# change in it, at the merge base's attributes (_scope.pr_diff). An empty one fails.
-replay_diff() {  # reads WORK PROJECT_ROOT SKILLS_ROOT; writes $WORK/pr.diff
-  python3 "$SKILLS_ROOT/review-pr/_scope.py" pr-diff "$WORK" "$PROJECT_ROOT" > "$WORK/pr.diff"
-  [ -s "$WORK/pr.diff" ] || { echo "no diff between the merge base and the replayed head" >&2; return 1; }
+# pr.diff, a live review's and a replay's alike: git's diff from the merge base of
+# pr_meta.json's base and head to that head, every binary change in it, at the merge
+# base's attributes (_scope.pr_diff). git has no line cap; an empty diff fails, and so
+# does one git cannot make, with git's reason.
+merge_base_diff() {  # reads WORK PROJECT_ROOT SKILLS_ROOT; writes $WORK/pr.diff
+  python3 "$SKILLS_ROOT/review-pr/_scope.py" pr-diff "$WORK" "$PROJECT_ROOT" > "$WORK/pr.diff" \
+    || { echo "git could not make the PR's diff (the line above says why)" >&2; return 1; }
+  [ -s "$WORK/pr.diff" ] || { echo "no diff between the merge base and the head" >&2; return 1; }
 }
 
 # Whether the PR's head still merges into the merge target: git's own three-way merge of

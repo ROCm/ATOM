@@ -34,7 +34,9 @@ had exited, sandboxed, before the gate ran, and none of them could write the rep
 (run_one.sh, _sandbox.sh).
 
 Rules:
-  - no verdict.json        -> SKIP: _panel.py's gate did not run
+  - no verdict.json        -> SKIP when run_one.sh recorded that it stopped at a head
+                              already reviewed (_collect.py reviewed); else FAIL: the
+                              run made no verdict
   - PR state unreadable    -> FAIL: GitHub did not say whether it is open
   - PR merged or closed    -> SKIP: a follow-up is not a PR review
   - reviews unreadable     -> FAIL: a page of the PR's reviews did not come back, so
@@ -48,8 +50,8 @@ Rules:
 Nobody's text decides "already reviewed", the bot's own included: only those fields do. A
 FAIL, and a post that fails, exit non-zero and leave the workflow's status file
 (.atom-review-status, class `flow`) for _notify.py, which tells the owner.
-The token is ATOM_BOT_TOKEN, else the github.com password in the git credential store
-ATOM_BOT_TOKEN_FILE names; it must belong to ATOM_BOT_LOGIN's account (_identity),
+The token is ATOM_BOT_TOKEN, else the github.com password git gives from the credential
+store ATOM_BOT_TOKEN_FILE names (`git credential fill`); it must belong to ATOM_BOT_LOGIN's account (_identity),
 checked with GitHub before anything is posted, and it reaches curl on stdin, never on
 its command line; a request's body reaches curl in a file, never on its command line
 either. Dry run by default; --post posts.
@@ -67,12 +69,12 @@ import sys
 import tempfile
 import urllib.parse
 
+import _collect
 import _identity
 import _panel
 import _scope
 
-HERE = pathlib.Path(__file__).resolve().parent
-REPORTS = HERE / "reports"
+REPORTS = _collect.REPORTS
 REPO = os.environ.get("GITHUB_REPOSITORY", "ROCm/ATOM")
 BOT = _identity.login()
 # How much of a finding's problem the summary index shows: enough to recognise it, one
@@ -107,16 +109,22 @@ REFUSED = ["addPullRequestReviewThread"]
 
 
 def _token():
-    """ATOM_BOT_TOKEN, else the github.com token of the credential store
-    ATOM_BOT_TOKEN_FILE names (_identity.credential), else ''."""
+    """-> (token, why none): ATOM_BOT_TOKEN, else the github.com token git gives from
+    the credential store ATOM_BOT_TOKEN_FILE names (_identity.credential); with no
+    token, why."""
     tok = os.environ.get("ATOM_BOT_TOKEN", "").strip()
     path = os.environ.get("ATOM_BOT_TOKEN_FILE")
-    if tok or not path:
-        return tok
-    return _identity.credential(path)
+    if tok:
+        return tok, ""
+    if not path:
+        return "", "set ATOM_BOT_TOKEN or ATOM_BOT_TOKEN_FILE"
+    try:
+        return _identity.credential(path), ""
+    except _identity.CredentialError as exc:
+        return "", f"ATOM_BOT_TOKEN_FILE: {exc}"
 
 
-TOK = _token()
+TOK, NO_TOK = _token()
 
 
 def _curl(url, method, body, accept="application/vnd.github+json"):
@@ -179,6 +187,17 @@ def verdict(pr):
         return _panel.read_json(REPORTS / f"PR-{pr}" / _panel.VERDICT)
     except _panel.PanelError:
         return None
+
+
+def reviewed_record(pr):
+    """The head run_one.sh recorded as already reviewed (_collect.REVIEWED, written by
+    `_collect.py reviewed`), or None."""
+    try:
+        rec = _panel.read_json(REPORTS / f"PR-{pr}" / _collect.REVIEWED)
+    except _panel.PanelError:
+        return None
+    head = rec.get("head") if isinstance(rec, dict) else None
+    return head if isinstance(head, str) and head else None
 
 
 def severity(v):
@@ -306,10 +325,16 @@ def decide(pr):
     """-> (action, reason). action in POST | SKIP | FAIL."""
     v = verdict(pr)
     if v is None:
-        return "SKIP", (
-            f"reports/PR-{pr}/verdict.json does not exist or is unreadable (run "
-            "run_one first; only _panel.py's gate writes it, and run_one writes none at a "
-            "head already reviewed)"
+        seen = reviewed_record(pr)
+        if seen:
+            return "SKIP", (
+                f"run_one stopped at head {seen[:9]}, already reviewed: {BOT}'s newest "
+                "review is on it, and no verdict was made"
+            )
+        return "FAIL", (
+            f"reports/PR-{pr}/verdict.json does not exist or is unreadable, and run_one "
+            "recorded no already-reviewed head: the run made no verdict (only "
+            "_panel.py's gate writes one); nothing is posted"
         )
     pull = _api(f"pulls/{pr}")
     if not isinstance(pull, dict) or not isinstance(pull.get("state"), str):
@@ -333,7 +358,10 @@ def identity_ok():
     under another account writes a marker BOT never earned, and the bot then skips
     that head for good."""
     if not TOK:
-        return False, "no token: set ATOM_BOT_TOKEN or ATOM_BOT_TOKEN_FILE"
+        return (
+            False,
+            f"no token: {NO_TOK or 'set ATOM_BOT_TOKEN or ATOM_BOT_TOKEN_FILE'}",
+        )
     who = (_user() or {}).get("login") or ""
     if _identity.is_bot(who):
         return True, ""

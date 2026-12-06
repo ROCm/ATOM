@@ -3,7 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """A PR as fetch.sh leaves it for triage.py, for the tests: a git repository whose base
 and head commits hold the given trees, its WORK with pr_meta.json (a replay's: git and
-pr.diff compared, no GitHub list), pr.diff (fetch.sh's replay_diff) and base_head.txt, _scope.record's
+pr.diff compared, no GitHub list), pr.diff (fetch.sh's merge_base_diff) and base_head.txt, _scope.record's
 scope.json, and triage.py's rules.txt and rules.json for it.
 
     python3 scoped_pr.py <dir> <path> <head text> [<path> <head text>...]
@@ -103,12 +103,14 @@ def scoped_trees(top, base_tree, head_tree, title="t"):
     meta = {"number": 7, "title": title, "baseRefOid": base, "headRefOid": head}
     meta["asOf"] = {"cutoff": "2026-12-01T00:00:00+00:00", "later_head": False}
     (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
-    # pr.diff as fetch.sh writes a replay's: its replay_diff.
+    # pr.diff as fetch.sh writes it: its merge_base_diff.
     env = dict(
         GIT, WORK=str(work), PROJECT_ROOT=str(root), SKILLS_ROOT=str(SKILL.parent)
     )
     lib = str(SKILL / "_fetch_lib.sh")
-    subprocess.run(["bash", "-c", '. "$1"; replay_diff', "-", lib], env=env, check=True)
+    subprocess.run(
+        ["bash", "-c", '. "$1"; merge_base_diff', "-", lib], env=env, check=True
+    )
     (work / "base_head.txt").write_text(base + "\n", encoding="utf-8")
     (work / _scope.REVIEWS).write_text("", encoding="utf-8")  # no review yet
     _scope.record(work, root)

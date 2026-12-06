@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+#
+# A live review's fetch.sh, run for real in a git repository of its own, against a
+# "GitHub" that is a local repository (git's url.<base>.insteadOf) and a gh stub:
+#   - pr.diff is git's diff from the merge base to the head (merge_base_diff), so a PR
+#     over GitHub's 20000-line diff cap is fetched whole and the run goes on; gh is
+#     never asked for a diff;
+#   - a gh metadata call that fails ends the fetch with gh's own words, and run_one.sh's
+#     fetch_work classifies it as the runner's (env), that output in the log.
+# Exit 0 when every case holds.
+set -uo pipefail
+S="$1"; T=$(mktemp -d)
+g() { git -C "$1" -c user.name=t -c user.email=t@t "${@:2}"; }
+O="$T/origin"; mkdir -p "$O"; g "$O" init -q -b main
+echo base > "$O/a.txt"; g "$O" add -A; g "$O" commit -q -m base; BASE=$(g "$O" rev-parse HEAD)
+g "$O" checkout -q -b pr
+LINES=20500
+seq 1 "$LINES" > "$O/big.txt"; g "$O" add -A; g "$O" commit -q -m big; HEAD=$(g "$O" rev-parse HEAD)
+g "$O" update-ref refs/pull/1/head "$HEAD"; g "$O" checkout -q main
+P="$T/repo"; git clone -q "$O" "$P"; mkdir -p "$P/.claude/skills"
+ln -s "$S" "$P/.claude/skills/review-pr"
+mkdir -p "$T/bin" "$T/tmp"
+# fetch.sh fetches from https://github.com/x/y: here, the origin repository.
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.$O.insteadOf" GIT_CONFIG_VALUE_0="https://github.com/x/y"
+
+# gh: the PR's metadata (or, with GH_META_FAIL, a failure), an empty page of reviews and
+# of inline comments, the base branch's tip; no file list, no linked issue, and any
+# other call -- a diff among them -- is refused and recorded.
+cat > "$T/bin/gh" <<GH
+#!/usr/bin/env bash
+case "\$1 \$2" in
+  "pr view")
+    if [ -n "\${GH_META_FAIL:-}" ]; then echo "HTTP 502: Bad Gateway (https://api.github.com/graphql)" >&2; exit 1; fi
+    printf '%s' '{"title": "big", "body": "", "number": 1, "labels": [], "files": [],
+      "author": {"login": "someone"}, "reviews": [], "comments": [], "baseRefName": "main",
+      "baseRefOid": "$BASE", "headRefOid": "$HEAD", "state": "OPEN", "mergedAt": null,
+      "mergeCommit": null}' ;;
+  "api graphql")
+    case "\$3" in
+      --paginate) echo '[{"data":{"repository":{"pullRequest":{"reviews":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}]' ;;
+      *) exit 1 ;;
+    esac ;;
+  "api --paginate")
+    case "\$3" in */comments) : ;; *) exit 1 ;; esac ;;
+  "api repos/x/y/branches/main") echo "$BASE" ;;
+  "api rate_limit") echo 5000 ;;
+  *) echo "\$*" >> "$T/refused"; echo "gh stub: \$*" >&2; exit 1 ;;
+esac
+GH
+chmod +x "$T/bin/gh"
+
+fails=0
+check() {  # <name> <got> <want>
+  if [ "$2" != "$3" ]; then echo "  ❌ $1: got '$2', want '$3'"; fails=1; else echo "  ✅ $1"; fi
+}
+
+W="$T/work"; mkdir -p "$W"
+rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$W" bash "$S/fetch.sh" 1 x/y) \
+  > "$T/out" 2>&1 || rc=$?
+check "a PR over GitHub's 20000-line diff cap is fetched, and the fetch goes on" "$rc" "0"
+[ "$rc" -eq 0 ] || sed 's/^/    /' "$T/out"
+check "its pr.diff is git's, every line of it" "$(grep -c '^+[0-9]' "$W/pr.diff" 2>/dev/null)" "$LINES"
+check "the same bytes as git's diff from the merge base to the head" \
+  "$(cmp -s "$W/pr.diff" <(git -C "$P" diff --no-ext-diff --no-textconv --diff-algorithm=myers -M --binary "$BASE" "$HEAD") && echo same || echo differs)" "same"
+check "gh was asked for no diff, nor anything else it does not answer" \
+  "$(cat "$T/refused" 2>/dev/null)" ""
+check "the run's facts were recorded from it" "$([ -s "$W/scope.json" ] && echo yes || echo no)" "yes"
+git -C "$P" worktree remove --force "$W/merge-target" > /dev/null 2>&1
+
+# The metadata call fails: the fetch ends with gh's words, and fetch_work says env.
+{ echo 'set -e'
+  printf '. %q\n' "$S/_run_lib.sh"
+  echo 'say() { :; }'
+  echo 'fail() { printf "%s" "$1" > "$T/class"; exit 1; }'
+  echo 'REVIEW_PR_RUN_DIR=$(mktemp -d "$T/review-pr-XXXXXX")'
+  echo 'fetch_work'
+} > "$T/region.sh"
+(cd "$P" && PATH="$T/bin:$PATH" GH_META_FAIL=1 SKILL="$S" PROJ="$P" GH_FALLBACK_TOK="" PR=1 \
+  REPO=x/y T="$T" bash "$T/region.sh") > "$T/log" 2>&1
+check "a failed metadata call is the runner's" "$(cat "$T/class" 2>/dev/null)" "env"
+check "with gh's own reason in the log" "$(grep -c 'HTTP 502: Bad Gateway' "$T/log")" "1"
+
+rm -rf "$T"
+[ "$fails" -eq 0 ] && echo "ok" || { echo "FAILED"; exit 1; }

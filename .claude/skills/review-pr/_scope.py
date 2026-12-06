@@ -139,7 +139,8 @@ DIFF_OPTS = ("--no-ext-diff", "--no-textconv", "--diff-algorithm=myers", "-M")
 
 def pr_diff(root, meta):
     """git's diff from the merge base to pr_meta.json's head, with every binary change
-    in it (`--binary`): a replay's pr.diff (fetch.sh replay_diff)."""
+    in it (`--binary`): pr.diff, a live review's and a replay's (fetch.sh
+    merge_base_diff)."""
     source = attr_source(root, meta)
     return git_at(
         root, source, "diff", *DIFF_OPTS, "--binary", source, meta["headRefOid"]

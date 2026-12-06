@@ -33,8 +33,18 @@
 # A unit listing the user manager refuses is red, never a placeholder equal to itself.
 # Usage: bash _run_test.sh <skill dir>; exit 0 when every case holds.
 set -uo pipefail
-S="$1"; T=$(mktemp -d); fails=0
+S="$1"
 . "$S/_sandbox.sh"
+# Refused up front, before any unit starts, where the user manager cannot do what a run
+# needs: list its units as JSON (sandbox_units: busctl --json, which every sweep and
+# check below reads) and start a scope with OOMPolicy (systemd 253, as every agent's
+# sandbox is started). Each is asked of the user manager itself; a box that cannot answer
+# would leave the units this test starts, unlisted and so unswept.
+sandbox_units 'review-pr-*' > /dev/null 2>&1 \
+  || { echo "  ❌ the user manager's units cannot be listed as JSON (busctl --user --json, _sandbox.sh sandbox_units); nothing was started"; exit 1; }
+systemd-run --user --scope --quiet --collect -p OOMPolicy=kill -- true > /dev/null 2>&1 \
+  || { echo "  ❌ the user manager starts no scope with OOMPolicy (systemd 253 or later); nothing else was started"; exit 1; }
+T=$(mktemp -d); fails=0
 
 check() {  # <name> <got> <want>
   if [ "$2" = "$3" ]; then echo "  ✅ $1"; else echo "  ❌ $1 — got '$2', want '$3'"; fails=1; fi

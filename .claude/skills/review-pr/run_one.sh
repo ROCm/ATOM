@@ -40,7 +40,7 @@ PROJ="$(git -C "$SKILL" rev-parse --show-toplevel)"     # repo root
 STATUS="${GITHUB_WORKSPACE:-$PROJ}/.atom-review-status"
 say() { echo "[run_one #$PR] $*"; }
 # Classify a failed review and expose it so the notify step @-mentions the RIGHT owner:
-#   atom -> GLM/backend | flow -> this review pipeline | env -> runner box.
+#   glm -> the model backend | flow -> this review pipeline | env -> runner box.
 # Who that resolves to is _notify.py's OWNERS table's job, not this comment's -- it drifted once
 # naming a person by hand; see _notify.py's OWNERS for the live class -> owner map.
 # Writes <class>TAB<message> to the status file the workflow reads, plus an ::error annotation.
@@ -99,11 +99,11 @@ export CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1 CLAUDE_GLM_QUIET=1
 # hold the token in a PLAIN var and hand it only to fetch.sh's env below -- never `export` it, or
 # the headless review agent (--dangerously-skip-permissions on untrusted PR content) inherits a
 # GitHub token from its environment. RUNNER-SETUP.md's GH_CONFIG_DIR path avoids needing this.
-# The file is read as what it is, a git credential store: each line a URL, the token its
-# password (_identity.credential).
+# The token is the one git itself gives from that store (`git credential fill`,
+# _identity.credential); where git gives none, why goes to the log and gh goes on alone.
 GH_FALLBACK_TOK=""
 if ! gh api repos/"$REPO" --jq .full_name >/dev/null 2>&1; then
-  GH_FALLBACK_TOK=$(python3 "$SKILL/_identity.py" credential ~/.git-credentials || true)
+  GH_FALLBACK_TOK=$(python3 "$SKILL/_identity.py" credential ~/.git-credentials) || GH_FALLBACK_TOK=""
 fi
 
 # The box's Claude entrypoint. Default is claude-glm (resolves a remote GLM over a tunnel);
@@ -158,8 +158,9 @@ for _v in ${VERIFIERS[@]+"${VERIFIERS[@]}"}; do [ "$_v" = "$AGENT" ] || _other=1
 
 gate_and_collect
 
-# Unregister WORK's worktrees from $PROJ. WORK itself is the run's directory, _run.sh's
-# to remove once the run is over: on success, whole; on a failure kept for debug.
+# Drop what git can make again (_drop_worktrees: the merge target's worktree, registered
+# in $PROJ, and the head images). WORK itself is the run's directory, _run.sh's to remove
+# once the run is over: on success, whole; on a failure kept for debug.
 _drop_worktrees
 
 say "done. report in $SKILL/reports/PR-$PR/ (uncommitted, unpublished)"

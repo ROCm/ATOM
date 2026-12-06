@@ -22,8 +22,8 @@ _publish.py asks too) -- is what login() wrote, compared by is_bot().
 
 import os
 import pathlib
+import subprocess
 import sys
-import urllib.parse
 
 DEFAULT = "aiter-bot"
 
@@ -51,29 +51,55 @@ def is_self(who):
     return who.casefold() in {k.casefold() for k in (*KNOWN, login())}
 
 
+class CredentialError(Exception):
+    """git found no credential for the host in the store; the message says why."""
+
+
 def credential(path, host="github.com"):
-    """The token a git credential store holds for `host`: the password of the last
-    `https://<user>:<token>@<host>` line, read as a URL. '' when there is none."""
-    try:
-        lines = pathlib.Path(path).read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return ""
-    found = ""
-    for line in lines:
-        try:
-            url = urllib.parse.urlsplit(line.strip())
-            if url.scheme == "https" and url.hostname == host and url.password:
-                found = urllib.parse.unquote(url.password)
-        except ValueError:
-            continue
-    return found
+    """The token git's credential store at `path` gives for https://`host`, as git
+    itself answers it: `git credential fill` with that store as its only helper (git's
+    own pick when the store holds several, the first that matches). Its answer is git's
+    credential protocol, one key=value a line; the token is `password`. No system,
+    global or repository config and no inherited GIT_* variable takes part, and git is
+    told never to prompt. CredentialError, naming the store and git's reason, when git
+    gives no password."""
+    store = pathlib.Path(path)
+    if not store.is_file():
+        raise CredentialError(f"no git credential store at {store}")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.pop("SSH_ASKPASS", None)
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_TERMINAL_PROMPT="0",
+        LC_ALL="C",
+    )
+    proc = subprocess.run(
+        ["git", "-c", "credential.helper=", "-c", "core.askPass="]
+        + ["-c", f"credential.helper=store --file={store}", "credential", "fill"],
+        input=f"protocol=https\nhost={host}\n\n",
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd="/",
+        check=False,
+    )
+    answer = dict(
+        line.partition("=")[::2] for line in proc.stdout.splitlines() if "=" in line
+    )
+    if proc.returncode != 0 or not answer.get("password"):
+        why = proc.stderr.strip().splitlines() or [f"exit {proc.returncode}"]
+        raise CredentialError(
+            f"git found no https://{host} credential in {store}: {why[-1]}"
+        )
+    return answer["password"]
 
 
 if __name__ == "__main__":
     # credential <git credential store>: print its github.com token.
     if len(sys.argv) != 3 or sys.argv[1] != "credential":
         sys.exit("usage: _identity.py credential <git credential store>")
-    tok = credential(sys.argv[2])
-    if not tok:
-        sys.exit(1)
-    print(tok)
+    try:
+        print(credential(sys.argv[2]))
+    except CredentialError as exc:
+        sys.exit(f"_identity.py: {exc}")

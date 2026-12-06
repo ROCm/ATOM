@@ -9,7 +9,7 @@
 # step of the skill names artifacts inside it.
 
 set -euo pipefail
-. "$(dirname "${BASH_SOURCE[0]}")/_fetch_lib.sh"   # replay_repo, replay_diff, pr_file_list, attr_source, applies_check, ...
+. "$(dirname "${BASH_SOURCE[0]}")/_fetch_lib.sh"   # replay_repo, merge_base_diff, pr_file_list, attr_source, applies_check, ...
 
 # Per-invocation scratch dir. Fixed /tmp paths collide: two reviews running at once
 # overwrite each other's pr.diff between the write and the read, and the second review
@@ -121,8 +121,6 @@ if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
     "$PROJECT_ROOT" "$BASE_TIP" || exit 1
   AS_OF_BASE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["baseRefOid"])' \
     "$WORK/pr_meta.json")
-  # pr.diff: git's, from the merge base to the replayed head (replay_diff).
-  replay_diff
   # From here on every git command, and every agent (run_one.sh), works in a repository
   # holding only what the head and the base tip of that time reach (and, fetched below,
   # the heads the kept reviews read): a fresh `git init`, fetched from two temporary refs,
@@ -132,26 +130,6 @@ if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
   # REVIEW.md -- is copied in.
   replay_repo
   echo "replay: agents work in $R (the objects of $ATOM_REVIEW_HEAD, $AS_OF_BASE and the heads of the reviews kept)"
-fi
-
-# Diff. Unchecked, this wrote an empty file and the run continued: `gh` reports a diff
-# over GitHub's 20000-line cap as HTTP 406 "could not find pull request diff", which names
-# the wrong cause, and it says it on stderr where a batch run discards it. The review then
-# derives `underivable` and hands over all 52 rules against no diff at all -- every one of
-# them unanswerable, with the reason off screen. 1 of 240 open PRs scanned so far
-# (aiter#4961). Fail closed and say which of the two it was.
-if [ -z "${ATOM_REVIEW_HEAD:-}" ] && {
-     ! gh pr diff "$PR" --repo "$REPO" > "$WORK/pr.diff" 2>"$WORK/pr_diff_err.txt" \
-     || [ ! -s "$WORK/pr.diff" ]; }; then
-  if grep -q "too_large\|exceeded the maximum number of lines" "$WORK/pr_diff_err.txt"; then
-    echo "PR #$PR's diff is over GitHub's 20000-line API cap, so no diff was fetched." >&2
-    echo "This is not a missing PR. Review it from a local checkout of the head ref, or" >&2
-    echo "split it; do not report on the empty diff." >&2
-  else
-    echo "no diff was fetched for PR #$PR; reviewing an empty diff reports nothing" >&2
-    sed 's/^/  gh: /' "$WORK/pr_diff_err.txt" >&2
-  fi
-  exit 1
 fi
 
 # Current base branch tip. PR metadata's base OID can remain the historical merge base after
@@ -233,18 +211,23 @@ HEAD_SHA=$(python3 -c \
 # Scope line itself. A missing list or commit makes that line `unverified`, never `full`;
 # so does a list cut short -- a page that failed is no file list, not a shorter one.
 pr_file_list
-# Every commit the round needs: the PR's base, and each head a review on it read (the
-# last one this skill reviewed is the old end of this round's range-diff).
+# Every commit the round needs: the PR's base and head (the metadata's, which the ref
+# fetched above may have moved past), and each head a review on it read (the last one
+# this skill reviewed is the old end of this round's range-diff).
 python3 -c '
 import json, sys
 meta = json.load(open(sys.argv[1]))
 rows = [json.loads(r) for r in open(sys.argv[2]) if r.strip()]
-oids = [meta.get("baseRefOid")] + [r.get("commit_id") for r in rows]
+oids = [meta.get("baseRefOid"), meta.get("headRefOid")] + [r.get("commit_id") for r in rows]
 print("\n".join(sorted({o for o in oids if o})))' "$WORK/pr_meta.json" "$WORK/reviews.jsonl" \
   | while IFS= read -r oid; do
       git -C "$PROJECT_ROOT" cat-file -e "${oid}^{commit}" 2>/dev/null \
         || git -C "$PROJECT_ROOT" fetch -q --no-write-fetch-head "$REPO_URL" "$oid" 2>/dev/null || true
     done
+# pr.diff: git's, from the merge base to the head (merge_base_diff), for a live review and
+# a replay alike. GitHub's own diff is not asked for: it stops at 20000 lines (HTTP 406,
+# aiter#4961), and git's has no cap.
+merge_base_diff
 python3 "$SKILLS_ROOT/review-pr/_scope.py" record "$WORK" "$PROJECT_ROOT"
 HAVE_RANGE_DIFF=""
 if [ -s "$WORK/range_diff.txt" ]; then HAVE_RANGE_DIFF=1; fi

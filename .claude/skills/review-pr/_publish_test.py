@@ -37,6 +37,7 @@ import pytest
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import _collect
 import _identity
 import _panel
 import _publish
@@ -641,21 +642,44 @@ def test_no_token_posts_nothing(report, gh, monkeypatch, capsys):
     assert "no token" in capsys.readouterr().out
 
 
-def test_the_token_file_is_read_as_a_credential_store(tmp_path, monkeypatch):
-    """Each line a URL, the token the github.com password: not the first thing that
-    looks like a token, and not another host's."""
+def test_the_token_file_is_read_by_git_as_a_credential_store(tmp_path, monkeypatch):
+    """The token is the one git gives from the store: of two github.com entries the
+    first, as `git credential fill` picks it (hostile27), never another host's; the
+    environment's token wins over the file."""
     f = tmp_path / "creds"
     f.write_text(
-        "# ghp_comment_not_a_token\n"
-        "https://bot:ghp_abc123@github.com\n"
-        "https://bot:ghp_elsewhere@gitlab.example.com\n",
+        "https://bot:ghp_elsewhere@gitlab.example.com\n"
+        "https://bot:ghp_first@github.com\n"
+        "https://person:ghp_last@github.com\n",
         encoding="utf-8",
     )
     monkeypatch.delenv("ATOM_BOT_TOKEN", raising=False)
     monkeypatch.setenv("ATOM_BOT_TOKEN_FILE", str(f))
-    assert _publish._token() == "ghp_abc123"
+    assert _publish._token() == ("ghp_first", "")
     monkeypatch.setenv("ATOM_BOT_TOKEN", "ghp_env")
-    assert _publish._token() == "ghp_env"
+    assert _publish._token() == ("ghp_env", "")
+
+
+@pytest.mark.parametrize("held", [None, "https://bot:ghp_x@gitlab.example.com\n"])
+def test_a_store_git_gives_no_token_from_is_a_clear_refusal(
+    tmp_path, monkeypatch, capsys, report, gh, held
+):
+    """A missing store, or one with no github.com entry: no token, the reason naming
+    the store, and nothing posted."""
+    f = tmp_path / "creds"
+    if held is not None:
+        f.write_text(held, encoding="utf-8")
+    monkeypatch.delenv("ATOM_BOT_TOKEN", raising=False)
+    monkeypatch.setenv("ATOM_BOT_TOKEN_FILE", str(f))
+    tok, why = _publish._token()
+    assert tok == "" and str(f) in why
+    with pytest.raises(_identity.CredentialError, match=str(f)):
+        _identity.credential(f)
+    monkeypatch.setattr(_publish, "TOK", tok)
+    monkeypatch.setattr(_publish, "NO_TOK", why)
+    assert _publish.main(["9999", "--post"]) == 1
+    assert gh.writes() == []
+    assert f"no token: {why}" in capsys.readouterr().out
 
 
 def test_the_token_reaches_curl_on_stdin_not_its_command_line(monkeypatch):
@@ -708,10 +732,32 @@ def test_the_verdict_and_severity_come_from_verdict_json_not_card_md(
     assert "HIGH RISK" in capsys.readouterr().out
 
 
-def test_no_verdict_json_is_not_posted(report, gh):
+def test_no_verdict_and_no_already_reviewed_record_is_a_failure(report, gh, capsys):
+    """A run that ended with no verdict and did not record an already-reviewed head
+    made none: FAIL, non-zero, nothing posted."""
     (report / "verdict.json").unlink()
     action, why = _publish.decide("9999")
-    assert action == "SKIP" and "verdict.json" in why
+    assert action == "FAIL" and "no already-reviewed head" in why
+    assert _publish.main(["9999", "--post"]) == 1
+    assert gh.writes() == []
+
+
+def test_a_run_stopped_at_a_head_already_reviewed_is_skipped(
+    report, gh, tmp_path, monkeypatch
+):
+    """run_one.sh's reviewed_stop records the head (_collect.py reviewed), which takes
+    the place of the verdict an earlier run left: SKIP, exit 0, nothing posted."""
+    work = tmp_path / "work"
+    work.mkdir()
+    meta = {"number": 9999, "headRefOid": HEAD}
+    (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    monkeypatch.setattr(_collect, "REPORTS", _publish.REPORTS)
+    assert _collect.main(["reviewed", str(work)]) == 0
+    assert not (report / "verdict.json").exists()
+    action, why = _publish.decide("9999")
+    assert action == "SKIP" and HEAD[:9] in why and "already reviewed" in why
+    assert _publish.main(["9999", "--post"]) == 0
+    assert gh.writes() == []
 
 
 def test_a_merged_pr_is_not_posted(report, gh):

@@ -158,19 +158,19 @@ g "$U" checkout -q main; printf 'a\nM\nc\n' > "$U/k.cpp"; g "$U" commit -q -am m
 g "$U" checkout -q pr
 check "a PR's own merge=union, checked out, does not make a conflicting head apply" \
   "$(applies_in "$U" "$UMAIN" "$UPR")" "False False"
-# A replay's pr.diff (replay_diff): git's diff from the merge base at its attributes, so
+# A replay's pr.diff (merge_base_diff): git's diff from the merge base at its attributes, so
 # the PR's own `*.cpp -diff`, checked out, leaves its C++ change text; no change fails.
 g "$U" checkout -q pr; printf '*.cpp -diff\n' > "$U/.gitattributes"; g "$U" commit -q -am nodiff
 UND=$(g "$U" rev-parse HEAD); UBASE=$(g "$U" merge-base main pr)
-replay_diff_of() {  # <base> <head> -> the diff's line for k.cpp's change, or the exit code
+diff_of() {  # <base> <head> -> the diff's line for k.cpp's change, or the exit code
   local w; w=$(mktemp -d "$T/rd.XXXX")
   printf '{"baseRefOid": "%s", "headRefOid": "%s"}' "$1" "$2" > "$w/pr_meta.json"
   { printf 'WORK=%s\nPROJECT_ROOT=%s\nSKILLS_ROOT=%s\n' "$w" "$U" "$(dirname "$S")"
-    printf '. %q\nreplay_diff\n' "$S/_fetch_lib.sh"; } | bash 2>/dev/null || { echo "rc=$?"; return; }
+    printf '. %q\nmerge_base_diff\n' "$S/_fetch_lib.sh"; } | bash 2>/dev/null || { echo "rc=$?"; return; }
   grep -E '^\+P$|^Binary' "$w/pr.diff"
 }
-check "a replay's pr.diff reads the merge base's attributes" "$(replay_diff_of "$UBASE" "$UND")" "+P"
-check "a replay with no change fails" "$(replay_diff_of "$UBASE" "$UBASE")" "rc=1"
+check "a replay's pr.diff reads the merge base's attributes" "$(diff_of "$UBASE" "$UND")" "+P"
+check "a replay with no change fails" "$(diff_of "$UBASE" "$UBASE")" "rc=1"
 merged_tree_of() {  # <base> <head> -> the type git gives applies.json's merged_tree, or None
   local w; w=$(mktemp -d "$T/mt.XXXX")
   { check_prelude "$w" "$Q" "$1" "$2" ""; echo 'applies_check >/dev/null'; } | bash
