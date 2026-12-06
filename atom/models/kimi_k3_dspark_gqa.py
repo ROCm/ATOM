@@ -19,9 +19,19 @@ block pass.
 `PagedAttentionImpl` is causal on every arm, so the block pass writes with
 `aiter.reshape_and_cache_flash` and reads with `unified_attention` on the
 folded block: one `qlen == 1` row per request carrying its `T * G` query rows,
-which the causal mask admits over every key (see `_attend_non_causal`). The
+which the causal mask admits over every key (see `_attend_block`). The
 read widens block ids to int64 before the page stride, which an entry this
 wide needs.
+
+`KimiK3DSparkGQASWA` is the released Kimi-K3.1 draft
+(`Inferact/Kimi-K3.1-Pro-DSpark`, a speculators checkpoint): the same weights
+layout on 5 layers of 96 q / 16 kv heads, but every layer is a CAUSAL
+2048-key sliding window -- block row i sees the context's keys within the
+window and block rows up to i -- with a plain theta-10000 rope, and it was
+trained on the target's running prefix, as the MLA draft is. Its K/V lives in
+a per-request window ring in the target's KDA state slot
+(`dspark_window_ring`), not in this paged pool, and each block row reads
+its window from the ring as its own `unified_attention` sequence, q in bf16.
 
 The draft stays out of the DCP group: it is plain TP and needs no LSE merge.
 It still rides the target's block ids, and under DCP one id addresses
@@ -45,7 +55,10 @@ from aiter.tuned_gemm import tgemm
 from torch import nn
 
 from atom.model_loader.weight_names import WeightsMapper
-from atom.model_ops.attentions.dspark_block_attn import DSparkGQABlockAttention
+from atom.model_ops.attentions.dspark_block_attn import (
+    DSparkGQABlockAttention,
+    DSparkGQAWindowBlockAttention,
+)
 from atom.model_ops.layernorm import DualRMSNorm, RMSNorm
 from atom.model_ops.linear import (
     QKVParallelLinear,
@@ -64,6 +77,11 @@ from atom.models.dspark_draft import (
 from atom.models.qwen3 import Qwen3MLP
 from atom.spec_decode.draft_kv import DraftKvPoolSpec, draft_kv_dtype
 from atom.spec_decode.drafter import AuxCaptureSpec
+from atom.spec_decode.dspark_window_ring import (
+    dspark_window_ring,
+    ring_block_slots,
+    ring_window_avail,
+)
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -174,7 +192,7 @@ class KimiK3DSparkGQAAttention(nn.Module):
         # The write goes FIRST: the read takes the block's own T rows out of
         # the pool with the prefix, and the next block's prefix is these rows.
         self._write_kv(k, v, attn_metadata.slot_mapping[:n], k_cache, v_cache)
-        o = self._attend_non_causal(q, attn_metadata, k_cache, v_cache)
+        o = self._attend_block(q, attn_metadata, k_cache, v_cache)
         return linear_out(self.o_proj(o))
 
     def _write_kv(self, k, v, slot_mapping, k_cache, v_cache) -> None:
@@ -200,7 +218,7 @@ class KimiK3DSparkGQAAttention(nn.Module):
             self.kv.v_scale,
         )
 
-    def _attend_non_causal(self, q, attn_metadata, k_cache, v_cache):
+    def _attend_block(self, q, attn_metadata, k_cache, v_cache):
         """The block's one non-causal read: aiter `unified_attention`, folded.
 
         Keys are `[0, context_lens[b])` of the pool, the T block rows included;
@@ -242,6 +260,8 @@ class KimiK3DSparkGQAAttention(nn.Module):
 
 
 class KimiK3DSparkGQADecoderLayer(DSparkGQADecoderLayer):
+    attention_cls = KimiK3DSparkGQAAttention
+
     def __init__(
         self,
         config,
@@ -250,7 +270,7 @@ class KimiK3DSparkGQADecoderLayer(DSparkGQADecoderLayer):
         prefix: str = "",
     ):
         super().__init__()
-        self.self_attn = KimiK3DSparkGQAAttention(
+        self.self_attn = self.attention_cls(
             config,
             layer_num,
             quant_config,
@@ -295,9 +315,13 @@ class KimiK3DSparkGQA(DSparkDraftModel):
 
     block_attention_is_mla = False
     kv_pool_spec = DraftKvPoolSpec()
+    # The window ring this draft's KV lives in, or None for the paged pool;
+    # only the sliding-window draft sets one (`dspark_window_ring`).
+    window_ring = None
     # The base `_sample_block` hands the binding to the head's `sample_block`,
     # so `DSparkProposer` may arm lossless speculative sampling here.
     supports_lossless_draft = True
+    decoder_layer_cls = KimiK3DSparkGQADecoderLayer
 
     packed_modules_mapping: ClassVar[dict[str, tuple]] = {
         "q_proj": ("qkv_proj", "q"),
@@ -345,7 +369,7 @@ class KimiK3DSparkGQA(DSparkDraftModel):
 
         self.layers = nn.ModuleList(
             [
-                KimiK3DSparkGQADecoderLayer(
+                self.decoder_layer_cls(
                     config,
                     layer_offset + i,
                     quant_config,
@@ -376,8 +400,12 @@ class KimiK3DSparkGQA(DSparkDraftModel):
         # One block read for every layer, built before any capture, for the
         # pool `draft_kv_builder` builds from the same two calls, and the
         # per-rank KV heads the layers project.
-        attn = self.layers[0].self_attn
-        block_attn = DSparkGQABlockAttention(
+        self._block_attn = self._build_block_attn(atom_config, self.layers[0].self_attn)
+        for layer in self.layers:
+            layer.self_attn.use_block_read(self._block_attn)
+
+    def _build_block_attn(self, atom_config, attn):
+        return DSparkGQABlockAttention(
             torch.get_default_device(),
             max_bs=int(atom_config.max_num_seqs),
             max_model_len=int(atom_config.max_model_len),
@@ -387,8 +415,6 @@ class KimiK3DSparkGQA(DSparkDraftModel):
             kv_dtype=draft_kv_dtype(atom_config),
             softmax_scale=attn.head_dim**-0.5,
         )
-        for layer in self.layers:
-            layer.self_attn.use_block_read(block_attn)
 
     def prepare_paged_block(
         self,
@@ -495,3 +521,90 @@ class KimiK3DSparkGQA(DSparkDraftModel):
         # the last T of a max-length context, whose drafts cannot be verified
         # anyway (`_check_rope_covers`).
         return positions.clamp(max=self._rope_max_row)
+
+
+class KimiK3DSparkGQASWAAttention(KimiK3DSparkGQAAttention):
+    """A causal sliding-window layer: each block row attends the last
+    ``sliding_window`` keys up to itself, read from the window ring
+    (`DSparkGQAWindowBlockAttention`)."""
+
+    def _attend_block(self, q, attn_metadata, k_cache, v_cache):
+        o = self.block_attn(
+            q.view(-1, self.num_heads, self.head_dim),
+            k_cache,
+            v_cache,
+            self.kv.k_scale,
+            self.kv.v_scale,
+        )
+        return o.reshape(-1, self.num_heads * self.head_dim)
+
+
+class KimiK3DSparkGQASWADecoderLayer(KimiK3DSparkGQADecoderLayer):
+    attention_cls = KimiK3DSparkGQASWAAttention
+
+
+class KimiK3DSparkGQASWA(KimiK3DSparkGQA):
+    """The released Kimi-K3.1 DSpark draft (`Inferact/Kimi-K3.1-Pro-DSpark`).
+
+    Registered as ``K3DSparkGQASWAModel``, which `atom.config` names the
+    speculators checkpoint after flattening its config. Same weights and pool
+    as the RadixArk draft; the block read is causal over a window of
+    ``config.sliding_window`` keys, and the feature is the target's running
+    prefix.
+    """
+
+    decoder_layer_cls = KimiK3DSparkGQASWADecoderLayer
+    # Trained on vLLM's default Kimi-K3 aux capture (`prefix_only`), the
+    # running prefix the generic tap reconstructs, not on the aggregate the
+    # RadixArk checkpoint reads.
+    target_aux_capture_spec = None
+
+    def _build_block_attn(self, atom_config, attn):
+        ring = self.window_ring = dspark_window_ring(atom_config)
+        window = int(self.config.sliding_window)
+        built = (len(self.layers), attn.num_kv_heads, attn.head_dim, window)
+        wanted = (
+            None
+            if ring is None
+            else (ring.layers, ring.kv_heads, ring.head_dim, ring.window)
+        )
+        if built != wanted:
+            raise ValueError(
+                f"the DSpark window ring was sized for (layers, kv heads, head "
+                f"dim, window) {wanted}, but the draft built {built}"
+            )
+        return DSparkGQAWindowBlockAttention(
+            torch.get_default_device(),
+            max_bs=int(atom_config.max_num_seqs),
+            num_kv_heads=attn.num_kv_heads,
+            block_rows=int(atom_config.speculative_config.num_speculative_tokens),
+            head_size=attn.head_dim,
+            page_tokens=ring.page_tokens,
+            kv_dtype=ring.kv_dtype,
+            softmax_scale=attn.head_dim**-0.5,
+            window=window,
+        )
+
+    def prepare_ring_block(
+        self,
+        row_slots,  # [running_bs] each request's state slot, -1 for none
+        anchors,  # [running_bs] each request's last context position
+        block_positions,  # [running_bs, T]
+        slots,  # [running_bs, T] out: the block rows' ring slots
+        scheduled_bs: int,
+        tags,  # [state slots, R] int32
+        tag_store,  # tags' flat storage, one dump element past them
+    ) -> None:
+        """The block over the window ring: its rows' write slots, their tags
+        cleared (a block row is not a context row), and every row's window cut
+        to what its request's ring holds (`ring_window_avail`)."""
+        ring = self.window_ring
+        ring_block_slots(
+            row_slots, block_positions, scheduled_bs, ring.ring_tokens, slots
+        )
+        dump = tag_store.shape[0] - 1
+        tag_store.index_fill_(0, torch.where(slots >= 0, slots, dump).view(-1), -1)
+        avail = ring_window_avail(tags, row_slots, anchors, ring.window)
+        self._block_attn.prepare_ring(
+            row_slots, block_positions, avail, scheduled_bs, ring.pages
+        )
