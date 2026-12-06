@@ -12,7 +12,7 @@
 
 use rmpv::Value;
 
-use super::model::{DropReason, EngineHash, KvEvent, StoredBlock};
+use super::model::{request_key, DropReason, EngineHash, KvEvent, RoutingEvent, StoredBlock};
 
 /// The kinds vLLM gives a full-attention group, the ones its `FullAttentionManager`
 /// and that manager's subclasses keep: the blocks of such a group hold a prompt's prefix.
@@ -23,7 +23,9 @@ pub struct DecodedBatch {
     pub ts: f64,
     pub dp_rank: Option<u32>,
     pub events: Vec<KvEvent>,
-    /// Why each event missing from `events` was left out.
+    /// The rank's backlog snapshots and reuse reports, which are no change of its cache.
+    pub routing: Vec<RoutingEvent>,
+    /// Why each event missing from `events` and `routing` was left out.
     pub dropped: Vec<DropReason>,
 }
 
@@ -35,6 +37,8 @@ pub struct OpenBatch {
     pub dp_rank: Option<u32>,
     /// In the order sent; an event no group would keep is its drop reason alone.
     events: Vec<Result<Opened, DropReason>>,
+    /// The rank's backlog snapshots and reuse reports, which no group decides.
+    pub routing: Vec<RoutingEvent>,
 }
 
 /// An event and the KV cache group it is of.
@@ -70,6 +74,7 @@ impl OpenBatch {
             ts: self.ts,
             dp_rank: self.dp_rank,
             events: Vec::with_capacity(self.events.len()),
+            routing: self.routing,
             dropped: Vec::new(),
         };
         for opened in self.events {
@@ -157,15 +162,49 @@ pub fn open(payload: &[u8], followed: &Followed) -> Result<OpenBatch, DecodeErro
         None | Some(Value::Nil) => None,
         Some(rank) => Some(as_u32(rank).ok_or_else(|| malformed("bad data_parallel_rank"))?),
     };
-    let events = events
-        .iter()
-        .map(|event| open_event(event, followed.block_size))
-        .collect();
+    let mut routing = Vec::new();
+    let mut opened = Vec::with_capacity(events.len());
+    for event in events {
+        match routing_event(event) {
+            Some(Ok(event)) => routing.push(event),
+            Some(Err(reason)) => opened.push(Err(reason)),
+            None => opened.push(open_event(event, followed.block_size)),
+        }
+    }
     Ok(OpenBatch {
         ts,
         dp_rank,
-        events,
+        events: opened,
+        routing,
     })
+}
+
+/// `event` if it is one of ATOM's routing events; None for any other.
+fn routing_event(event: &Value) -> Option<Result<RoutingEvent, DropReason>> {
+    let Value::Map(fields) = event else {
+        return None;
+    };
+    let fields = Fields(fields);
+    let count = |name: &str| fields.get(name).and_then(Value::as_u64);
+    let event = match fields.get("type").and_then(Value::as_str)? {
+        "PrefillBacklog" => (|| {
+            let recent = fields.get("recent_ids")?.as_array()?;
+            let recent = recent.iter().map(|id| id.as_str().map(request_key));
+            Some(RoutingEvent::Backlog {
+                left: count("left")?,
+                ingested: count("ingested")?,
+                recent: recent.collect::<Option<_>>()?,
+            })
+        })(),
+        "PrefixReuse" => (|| {
+            Some(RoutingEvent::Reuse {
+                request: request_key(fields.get("request_id")?.as_str()?),
+                reused: count("reused")?.min(u64::from(u32::MAX)) as u32,
+            })
+        })(),
+        _ => return None,
+    };
+    Some(event.ok_or(DropReason::Decode))
 }
 
 fn open_event(event: &Value, block_size: u32) -> Result<Opened, DropReason> {

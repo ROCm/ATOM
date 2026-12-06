@@ -13,10 +13,10 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fmt,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
@@ -34,7 +34,7 @@ use zeromq::{
 };
 
 use super::{
-    model::{DropReason, KvEvent},
+    model::{DropReason, KvEvent, RoutingEvent},
     rank_state::{Admit, RankState, Trust},
     source::{KvEventSource, ShareGroup},
     wire::{self, DecodedBatch, Followed, OpenBatch},
@@ -43,6 +43,7 @@ use crate::{
     core::Worker,
     kv_index::{
         match_groups, match_lanes, Copies, Holder, Lane, Partition, Predictor, PrefixMatchProvider,
+        RankBacklog,
     },
     kv_tiers::{TierWeights, TieredHit},
     observability::metrics::schema::names,
@@ -59,6 +60,8 @@ const REPLAY_DEADLINE: Duration = Duration::from_secs(5);
 const HELD_BATCHES: usize = 1024;
 /// The seq of ATOM's last replay message: `[b"", b"", REPLAY_DONE, window]`.
 const REPLAY_DONE: [u8; 8] = [0xff; 8];
+/// Reuse reports kept for a rank no policy takes them from; the oldest go first.
+const HELD_REUSE_REPORTS: usize = 4096;
 
 /// A batch and its seq. Which of its events are of the group followed is judged as it is
 /// applied, in the order of the stream: it may be held behind a replay until then.
@@ -76,6 +79,8 @@ pub struct KvEventMonitor {
     partitions: DashMap<(String, &'static str, u32), Arc<Partition>>,
     /// The subscriptions of ranks in a share group; below two, no rank copies from another.
     shared_ranks: AtomicUsize,
+    /// Counts the reuse reports of every rank.
+    reuse_generation: Arc<AtomicU64>,
     threads: Handle,
     runtime: Option<Runtime>,
 }
@@ -97,8 +102,94 @@ impl Drop for KvEventMonitor {
     }
 }
 
+/// What a rank last reported for the router that places requests on it: no change of
+/// its cache, so it is read as it arrives, whatever batches the stream lost before it.
+#[derive(Debug, Default)]
+struct RoutingCell {
+    backlog: Mutex<Option<BacklogSnapshot>>,
+    reuse: Mutex<VecDeque<(u64, u32)>>,
+    /// Shared by every rank of the monitor.
+    reuse_generation: Arc<AtomicU64>,
+}
+
+#[derive(Debug)]
+struct BacklogSnapshot {
+    left: u64,
+    recent: Arc<[u64]>,
+    version: u64,
+    /// The engine's clock when it took the snapshot, and the router's when it arrived.
+    ts: f64,
+    received: Instant,
+    /// False once the stream lost its connection: the rank may have restarted.
+    live: bool,
+}
+
+impl RoutingCell {
+    /// Takes in the routing events of a batch made at `ts`; an older snapshot than the
+    /// one held, as a replay brings, is left out. Returns the snapshots and reports.
+    fn apply(&self, ts: f64, events: &[RoutingEvent]) -> (u64, u64) {
+        let (mut snapshots, mut reports) = (0, 0);
+        for event in events {
+            match event {
+                RoutingEvent::Backlog { left, recent, .. } => {
+                    let mut backlog = self.backlog.lock();
+                    if backlog
+                        .as_ref()
+                        .is_some_and(|held| held.live && held.ts > ts)
+                    {
+                        continue;
+                    }
+                    let version = backlog.as_ref().map_or(1, |held| held.version + 1);
+                    *backlog = Some(BacklogSnapshot {
+                        left: *left,
+                        recent: recent.as_slice().into(),
+                        version,
+                        ts,
+                        received: Instant::now(),
+                        live: true,
+                    });
+                    snapshots += 1;
+                }
+                RoutingEvent::Reuse { request, reused } => {
+                    let mut reuse = self.reuse.lock();
+                    if reuse.len() == HELD_REUSE_REPORTS {
+                        reuse.pop_front();
+                    }
+                    reuse.push_back((*request, *reused));
+                    reports += 1;
+                }
+            }
+        }
+        if reports > 0 {
+            self.reuse_generation.fetch_add(1, Ordering::Release);
+        }
+        (snapshots, reports)
+    }
+
+    /// Forgets the snapshot of a stream that lost its connection: the rank may have
+    /// restarted, and a new snapshot follows within a second if it did not.
+    fn disconnected(&self) {
+        // The version outlives the snapshot, so that the next one is seen as new.
+        if let Some(held) = self.backlog.lock().as_mut() {
+            held.live = false;
+        }
+    }
+
+    fn backlog(&self) -> Option<RankBacklog> {
+        let backlog = self.backlog.lock();
+        let held = backlog.as_ref().filter(|held| held.live)?;
+        Some(RankBacklog {
+            left: held.left,
+            recent: held.recent.clone(),
+            version: held.version,
+            age: held.received.elapsed(),
+        })
+    }
+}
+
 struct Subscription {
     status: Arc<Mutex<SourceStatus>>,
+    routing: Arc<RoutingCell>,
     partition: Arc<Partition>,
     /// The rank's lane, when its partition had one left. The task holds it too, and the
     /// lane is freed once both let go of it.
@@ -176,8 +267,14 @@ pub struct SourceStatus {
     /// Messages dropped whole: not `[topic, seq, payload]`, a seq that is not 8 bytes, a
     /// payload that does not decode, or a batch of another DP rank.
     pub dropped_batches: u64,
-    /// The rank's blocks in the router's index; null when its partition had no lane left.
+    /// The rank's blocks in the router's index; null when its partition had no lane left,
+    /// or when the stream carries no block events.
     pub indexed_blocks: Option<u64>,
+    /// The rank's prefill backlog snapshots and prefix reuse reports, and the prompt
+    /// tokens its newest snapshot had left to prefill.
+    pub backlog_snapshots: u64,
+    pub reuse_reports: u64,
+    pub backlog_left: Option<u64>,
 }
 
 impl KvEventMonitor {
@@ -192,6 +289,7 @@ impl KvEventMonitor {
             predictors: DashMap::new(),
             partitions: DashMap::new(),
             shared_ranks: AtomicUsize::new(0),
+            reuse_generation: Arc::default(),
             threads: runtime.handle().clone(),
             runtime: Some(runtime),
         })
@@ -219,9 +317,17 @@ impl KvEventMonitor {
         let share = source.share_group().map(Arc::new);
         let shares_part = source.shares_part();
         let fetches = source.fetches();
-        let holder = partition.hold(status.clone()).map(Arc::new);
+        // A stream without block events tells nothing of the rank's cache: it takes no
+        // lane, and the rank's cache is not predicted either, so that a policy with a
+        // record of its own keeps to it.
+        let indexed = source.carries_blocks();
+        let holder = indexed
+            .then(|| partition.hold(status.clone()))
+            .flatten()
+            .map(Arc::new);
         match &holder {
             Some(_) => status.lock().indexed_blocks = Some(0),
+            None if !indexed => {}
             None => warn!(
                 worker,
                 model_id,
@@ -230,12 +336,17 @@ impl KvEventMonitor {
             ),
         }
         let current = Arc::new(AtomicBool::new(false));
+        let routing = Arc::new(RoutingCell {
+            reuse_generation: self.reuse_generation.clone(),
+            ..Default::default()
+        });
         let followed = follow(
             source,
             dp_rank,
             status.clone(),
             holder.clone(),
             current.clone(),
+            routing.clone(),
         );
         let task = self.threads.spawn(followed);
         // Counted before it is in the map, so that its detach cannot uncount it first.
@@ -244,6 +355,7 @@ impl KvEventMonitor {
         }
         let subscription = Subscription {
             status,
+            routing,
             partition,
             holder,
             task,
@@ -256,7 +368,11 @@ impl KvEventMonitor {
         if earlier.is_some_and(|earlier| earlier.share.is_some()) {
             self.shared_ranks.fetch_sub(1, Ordering::Relaxed);
         }
-        self.register(worker);
+        if indexed {
+            self.register(worker);
+        } else {
+            self.predictors.remove(worker);
+        }
     }
 
     /// Predicts the prompts routed to `worker` until it is detached.
@@ -376,6 +492,27 @@ impl PrefixMatchProvider for KvEventMonitor {
             predict(predictor, tokens, worker);
         }
     }
+
+    fn prefill_backlogs(&self, workers: &[Arc<dyn Worker>]) -> Vec<Option<RankBacklog>> {
+        let backlog = |worker: &Arc<dyn Worker>| {
+            let subscription = self.subscriptions.get(worker.url())?;
+            // A stream that stopped reports nothing more.
+            let followed = !subscription.task.is_finished();
+            subscription.routing.backlog().filter(|_| followed)
+        };
+        workers.iter().map(backlog).collect()
+    }
+
+    fn reuse_generation(&self) -> u64 {
+        self.reuse_generation.load(Ordering::Acquire)
+    }
+
+    fn take_reuse(&self, worker: &str) -> Vec<(u64, u32)> {
+        match self.subscriptions.get(worker) {
+            Some(subscription) => subscription.routing.reuse.lock().drain(..).collect(),
+            None => Vec::new(),
+        }
+    }
 }
 
 /// A followed rank of a share group, as a walk of the groups keeps it: its worker, its
@@ -477,6 +614,7 @@ async fn follow(
     status: Arc<Mutex<SourceStatus>>,
     holder: Option<Arc<Holder>>,
     current: Arc<AtomicBool>,
+    routing: Arc<RoutingCell>,
 ) {
     let mut options = SocketOptions::default();
     options.no_connect_timeout();
@@ -501,6 +639,7 @@ async fn follow(
         holder,
         untold_losses: 0,
         current,
+        routing,
     };
     // Connected, and nothing held yet.
     rank.tell_current();
@@ -554,6 +693,7 @@ struct Rank {
     untold_losses: usize,
     /// Tells the rank's subscription whether its lane is what its pool holds now.
     current: Arc<AtomicBool>,
+    routing: Arc<RoutingCell>,
 }
 
 impl Rank {
@@ -570,10 +710,12 @@ impl Rank {
             status.connected = connected;
             if !connected {
                 status.trust = Trust::Partial;
+                status.backlog_left = None;
             }
         }
         if !connected {
             self.untold_losses += 1;
+            self.routing.disconnected();
         }
         self.tell_current();
         !connected
@@ -597,10 +739,23 @@ impl Rank {
         self.current.store(current, Ordering::Relaxed);
     }
 
-    /// The batch in `[topic, seq, payload]`, or None, counted, if there is none.
+    /// The batch in `[topic, seq, payload]`, or None, counted, if there is none. What it
+    /// reports for routing is taken in at once, whatever its seq.
     fn decode(&self, frames: &[Bytes]) -> Option<Batch> {
         match batch(frames, &self.followed, self.dp_rank) {
-            Ok(batch) => Some(batch),
+            Ok(batch) => {
+                let (_, opened) = &batch;
+                if !opened.routing.is_empty() {
+                    let (snapshots, reports) = self.routing.apply(opened.ts, &opened.routing);
+                    let mut status = self.status.lock();
+                    status.backlog_snapshots += snapshots;
+                    status.reuse_reports += reports;
+                    if snapshots > 0 {
+                        status.backlog_left = self.routing.backlog().map(|held| held.left);
+                    }
+                }
+                Some(batch)
+            }
             Err(e) => {
                 let mut status = self.status.lock();
                 status.dropped_batches += 1;
@@ -1025,6 +1180,7 @@ mod tests {
             holder: None,
             untold_losses: 0,
             current: Arc::default(),
+            routing: Arc::default(),
         }
     }
 
@@ -2277,5 +2433,93 @@ mod tests {
         assert!(batch(&frames(&[&seq, &payload]), &Followed::new(4), 1).is_err());
         assert!(batch(&frames(&[&topic, &payload, &payload]), &Followed::new(4), 1).is_err());
         assert!(batch(&frames(&[&topic, &seq, &seq]), &Followed::new(4), 1).is_err());
+    }
+
+    #[test]
+    fn a_snapshot_stands_until_a_newer_one_or_a_lost_connection() {
+        let cell = RoutingCell::default();
+        let snapshot = |left| {
+            [RoutingEvent::Backlog {
+                left,
+                ingested: 0,
+                recent: Vec::new(),
+            }]
+        };
+        let held = |cell: &RoutingCell| cell.backlog().map(|held| (held.left, held.version));
+        assert_eq!(cell.apply(10.0, &snapshot(5)), (1, 0));
+        // A replayed batch, older than the one held.
+        assert_eq!(cell.apply(9.0, &snapshot(7)), (0, 0));
+        assert_eq!(held(&cell), Some((5, 1)));
+        cell.disconnected();
+        assert_eq!(held(&cell), None);
+        // A restarted engine's clock may read anything.
+        assert_eq!(cell.apply(1.0, &snapshot(3)), (1, 0));
+        assert_eq!(held(&cell), Some((3, 2)));
+
+        // Reports nobody takes are kept up to a bound, the newest ones.
+        for request in 0..HELD_REUSE_REPORTS as u64 + 10 {
+            let report = [RoutingEvent::Reuse { request, reused: 1 }];
+            assert_eq!(cell.apply(2.0, &report), (0, 1));
+        }
+        let reuse = cell.reuse.lock();
+        assert_eq!(reuse.len(), HELD_REUSE_REPORTS);
+        assert_eq!(reuse.front(), Some(&(10, 1)));
+        let generation = cell.reuse_generation.load(Ordering::Acquire);
+        assert_eq!(generation, HELD_REUSE_REPORTS as u64 + 10);
+    }
+
+    #[tokio::test]
+    async fn a_rank_reports_its_backlog_and_reuse_whatever_its_stream_lost() {
+        use crate::kv_events::model::request_key;
+
+        let endpoint = free_endpoint();
+        let monitor = KvEventMonitor::start().unwrap();
+        let source = KvEventSource {
+            endpoint: endpoint.clone(),
+            topic: "kv".into(),
+            block_size: 4,
+            events: Some(vec!["backlog".into(), "reuse".into()]),
+            ..Default::default()
+        };
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(WORKER).build());
+        let workers = std::slice::from_ref(&worker);
+        let prompt: Vec<u32> = (1..=8).collect();
+        // Registered with every worker, before its sources are read.
+        monitor.register(WORKER);
+        monitor.attach(WORKER, "model", "prefill", 1, source);
+        // No block events: nothing is known of the rank's cache, nor predicted.
+        monitor.on_routed(&prompt, worker.as_ref());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(monitor.match_workers(&prompt, workers), [None]);
+        assert_eq!(monitor.prefill_backlogs(workers), [None]);
+        let mut publisher = bind(&endpoint).await;
+        let base = clear_until(&mut publisher, &monitor, |s| s.batches > 0).await;
+        assert_eq!(base.indexed_blocks, None);
+
+        // Batches 1 to 4 never arrived, and no replay is served: the snapshot stands.
+        let snapshot = r#"[{"type": "PrefillBacklog", "left": 700, "ingested": 2, "recent_ids": ["a", "b"], "waiting": 1}]"#;
+        publish(&mut publisher, "kv", 5, snapshot, 1).await;
+        let seen = status_once(&monitor, |s| s.backlog_snapshots == 1).await;
+        assert_eq!(seen.backlog_left, Some(700));
+        let report = monitor.prefill_backlogs(workers).remove(0).unwrap();
+        assert_eq!((report.left, report.version), (700, 1));
+        assert_eq!(*report.recent, [request_key("a"), request_key("b")]);
+        assert!(report.age < Duration::from_secs(3));
+
+        let generation = monitor.reuse_generation();
+        let both = r#"[{"type": "PrefixReuse", "request_id": "a", "reused": 96},
+            {"type": "PrefillBacklog", "left": 0, "ingested": 2, "recent_ids": []}]"#;
+        publish(&mut publisher, "kv", 6, both, 1).await;
+        let seen = status_once(&monitor, |s| s.reuse_reports == 1).await;
+        assert_eq!((seen.backlog_snapshots, seen.backlog_left), (2, Some(0)));
+        assert!(monitor.reuse_generation() > generation);
+        assert_eq!(monitor.take_reuse(WORKER), [(request_key("a"), 96)]);
+        assert!(monitor.take_reuse(WORKER).is_empty());
+        let report = monitor.prefill_backlogs(workers).remove(0).unwrap();
+        assert_eq!((report.left, report.version), (0, 2));
+
+        monitor.detach(WORKER);
+        assert_eq!(monitor.prefill_backlogs(workers), [None]);
+        assert!(monitor.take_reuse(WORKER).is_empty());
     }
 }
