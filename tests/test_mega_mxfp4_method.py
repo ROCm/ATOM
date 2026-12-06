@@ -303,3 +303,208 @@ def test_mega_backend_uses_global_dispatch_width(monkeypatch):
     assert output == "output"
     assert captured["experts"] == 264
     assert captured["topk"] == 9
+
+
+def _m31_experts(monkeypatch):
+    """The experts layer MiniMax-M3.1's MoE block builds, its FusedMoE recorded."""
+    m3 = pytest.importorskip("atom.models.minimax_m3.model")
+
+    class Experts(torch.nn.Module):
+        def __init__(self, **kwargs):
+            super().__init__()
+            self.activation = kwargs["activation"]
+            self.quant_method = None
+
+    monkeypatch.setattr(m3, "FusedMoE", Experts)
+    monkeypatch.setattr(m3, "ReplicatedLinear", lambda *_a, **_k: torch.nn.Identity())
+    monkeypatch.setattr(m3, "get_tensor_model_parallel_world_size", lambda: 1)
+    config = SimpleNamespace(
+        num_local_experts=128,
+        num_experts_per_tok=4,
+        hidden_size=16,
+        intermediate_size=8,
+        swiglu_limit=7.0,
+    )
+    return m3.MiniMaxM3MoE(config, layer_id=3).experts
+
+
+def _mega_layer(**attrs):
+    return SimpleNamespace(
+        # Emptied: Mega's weights replace it.
+        w13_weight=torch.empty(0, dtype=torch.uint8),
+        w2_weight=torch.empty(0, dtype=torch.uint8),
+        _mega_w1=torch.empty(4, 2, dtype=torch.uint8),
+        _mega_w1_scale=torch.empty(4, 3),
+        _mega_w2=torch.empty(4, 5, dtype=torch.uint8),
+        _mega_w2_scale=torch.empty(4, 6),
+        local_num_experts=4,
+        **attrs,
+    )
+
+
+def _mega_method(monkeypatch, layer, a_quant_dtype=None):
+    """A MegaMxfp4MoEMethod after the real init_prepare_finalize on `layer`,
+    recording the inherited apply (Mega's step) and any all2all kernel build."""
+    pytest.importorskip(
+        "triton", reason="MegaMoE imports its Triton row-zeroing kernel"
+    )
+    from atom.model_ops.fused_moe import flydsl_mega_experts as mega_module
+
+    state = SimpleNamespace(mega=[], prepared=0)
+
+    def inherited_apply(method, layer, x, *_args, **kwargs):
+        assert isinstance(method.fused_experts, mega_module.MegaFusedExperts)
+        state.mega.append(x.shape[0])
+        return x
+
+    monkeypatch.setattr(moe_mod.Mxfp4MoEMethod, "apply", inherited_apply)
+
+    method = object.__new__(moe_mod.MegaMxfp4MoEMethod)
+    method.moe = SimpleNamespace(max_num_tokens=512, a_quant_dtype=a_quant_dtype)
+    method.fused_experts = None
+    method.hidden_size = 16
+    method.intermediate_size = 8
+
+    def make_prepare_finalize():
+        state.prepared += 1
+
+    method.maybe_make_prepare_finalize = make_prepare_finalize
+    method.get_fused_moe_quant_config = lambda _layer: "quant config"
+    method.init_prepare_finalize(layer)
+    state.method, state.layer = method, layer
+    state.mega_module = mega_module
+    return state
+
+
+def test_m31_mega_combines_over_a_bf16_wire_with_swiglu_oai(monkeypatch):
+    pytest.importorskip(
+        "triton", reason="MegaMoE imports its Triton row-zeroing kernel"
+    )
+    from atom.model_ops.fused_moe import flydsl_mega_experts as mega_module
+
+    experts = _m31_experts(monkeypatch)
+    captured = {}
+    monkeypatch.setattr(
+        mega_module,
+        "run_mega_moe",
+        lambda _layer, hidden, *_args, **kwargs: captured.update(kwargs) or hidden,
+    )
+    experts._mega_w1 = torch.empty(4, 1)
+    experts.local_num_experts = 4
+    backend = mega_module.MegaFusedExperts(experts, model_dim=16, inter_dim=8, mtpr=256)
+    backend(
+        hidden_states="hidden",
+        topk_weights="weights",
+        topk_ids=SimpleNamespace(shape=(1, 4)),
+        global_num_experts=128,
+        activation=experts.activation,
+    )
+
+    assert captured["combine_wire"] == "bf16"
+    assert captured["act"] == "swigluoai"
+    assert captured["swiglu_limit"] == 7.0
+
+
+def _m31_vl_config():
+    """MiniMax-M3.1's config as ATOM loads it: the checkpoint's Quark
+    quantization_config on the VL root, none on the text_config the model's
+    layers are built from."""
+    from transformers import PretrainedConfig
+
+    quant = {
+        "quant_method": "quark",
+        "global_quant_config": {
+            "input_tensors": {"dtype": "fp4", "group_size": 32},
+            "weight": {"dtype": "fp4", "group_size": 32},
+        },
+    }
+    root = PretrainedConfig(quantization_config=quant)
+    root.text_config = PretrainedConfig(hidden_size=6144, num_local_experts=128)
+    return root
+
+
+def test_m31_mega_takes_the_checkpoints_mxfp4_activations():
+    """M3.1's experts get the text_config, so the declared activation dtype
+    comes from the root config: Mega builds a4w4."""
+    m3 = pytest.importorskip("atom.models.minimax_m3.model")
+    root = _m31_vl_config()
+    layer_config = m3._get_text_config(root)
+    assert not hasattr(layer_config, "quantization_config")
+
+    a_quant_dtype = moe_mod.declared_input_quant_dtype(layer_config, None)
+    checkpoint = moe_mod.declared_input_quant_dtype(layer_config, root)
+
+    # the other MoE methods keep the layer config's (none): M3.1 on Triton stays a16w4
+    assert a_quant_dtype is None
+    assert checkpoint == "fp4"
+    moe = SimpleNamespace(
+        a_quant_dtype=a_quant_dtype, checkpoint_a_quant_dtype=checkpoint
+    )
+    assert moe_mod.MegaMxfp4MoEMethod.mega_quant(moe) == "a4w4"
+
+
+def test_a_layer_without_a_config_declares_no_activation_quant():
+    assert moe_mod.declared_input_quant_dtype(None, _m31_vl_config()) is None
+
+
+def test_m31_mega_builds_a4w4_and_no_mori_kernel(monkeypatch):
+    """M3.1's experts run on MegaFusedExperts at a4w4, and no MoRI
+    prepare/finalize kernel is built (there is no small-step fallback)."""
+    rows = 4
+    experts = _m31_experts(monkeypatch)
+    state = _mega_method(
+        monkeypatch,
+        _mega_layer(
+            activation=experts.activation,
+            swiglu_limit=experts.swiglu_limit,
+            mega_combine_wire=experts.mega_combine_wire,
+        ),
+        a_quant_dtype="fp4",
+    )
+    x = torch.zeros(rows, 16, dtype=torch.bfloat16)
+    state.method.apply(state.layer, x, torch.ones(rows, 4), torch.zeros(rows, 4))
+
+    assert state.mega == [rows]
+    assert state.prepared == 0
+    assert isinstance(state.method.fused_experts, state.mega_module.MegaFusedExperts)
+    assert state.method.fused_experts._quant == "a4w4"
+
+
+@pytest.mark.parametrize(
+    ("a_quant_dtype", "quant"),
+    # None / "": no declared activation quantization keeps a8w4 (DeepSeek-V4).
+    [
+        ("fp4", "a4w4"),
+        ("uint8", "a4w4"),
+        ("fp8_e4m3", "a8w4"),
+        (None, "a8w4"),
+        ("", "a8w4"),
+    ],
+)
+def test_mega_quant_follows_the_declared_activation_quant(
+    monkeypatch, a_quant_dtype, quant
+):
+    state = _mega_method(monkeypatch, _mega_layer(), a_quant_dtype)
+
+    assert state.method.fused_experts._quant == quant
+    assert moe_mod.MegaMxfp4MoEMethod.mega_quant(state.method.moe) == quant
+
+
+@pytest.mark.parametrize(
+    ("a_quant_dtype", "override", "quant"),
+    [
+        ("fp4", "a8w4", "a8w4"),
+        ("fp8_e4m3", "a4w4", "a4w4"),
+        ("fp4", "auto", "a4w4"),
+    ],
+)
+def test_an_explicit_mega_moe_quant_overrides_the_checkpoint(
+    monkeypatch, a_quant_dtype, override, quant
+):
+    """ATOM_MEGA_MOE_QUANT a8w4 / a4w4 wins over the declared activation quant;
+    auto keeps the checkpoint's answer (ROCm/ATOM#4177 with this PR)."""
+    monkeypatch.setenv("ATOM_MEGA_MOE_QUANT", override)
+    state = _mega_method(monkeypatch, _mega_layer(), a_quant_dtype)
+
+    assert state.method.fused_experts._quant == quant
+    assert moe_mod.MegaMxfp4MoEMethod.mega_quant(state.method.moe) == quant

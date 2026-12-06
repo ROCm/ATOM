@@ -553,7 +553,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Rows per rank of that small instance: 128, 256, 512 or 1024 (see docs).
     "ATOM_MEGA_DECODE_MTPR": lambda: _int_env("ATOM_MEGA_DECODE_MTPR", 128),
     # Activation x weight format of the MegaMoE (--moe-backend mega) routed
-    # experts: auto (the method's own choice, a8w4), a8w4 (MXFP8 activations)
+    # experts: auto (the checkpoint's declared expert activation quant: a4w4
+    # for MXFP4 activations, else a8w4), a8w4 (MXFP8 activations)
     # or a4w4 (MXFP4 activations). The MXFP4 expert weights and their MegaMoE
     # layout are the same for every value.
     "ATOM_MEGA_MOE_QUANT": lambda: os.getenv("ATOM_MEGA_MOE_QUANT", "auto")
