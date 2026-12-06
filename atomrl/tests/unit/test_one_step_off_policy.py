@@ -6,8 +6,9 @@
 
 from __future__ import annotations
 
-import threading
+import inspect
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -212,3 +213,11 @@ def test_layout_check_rejects_a_rollout_without_its_own_gpus(
 def test_layout_check_rejects_a_sleeping_rollout() -> None:
     with pytest.raises(ValueError, match="cannot sleep"):
         _trainer(enabled=True, sleep=True)._resolve_rollout_pipeline(True)
+
+
+def test_actor_workers_reserve_gpus_before_separated_rollout_workers() -> None:
+    source = inspect.getsource(RLTrainer._setup_ray_controller)
+
+    assert source.index("self._actor_wg.start()") < source.index(
+        "self._rollout_wg.start()"
+    )

@@ -2659,11 +2659,6 @@ class RLTrainer:
                 num_workers=rollout_role.num_workers,
                 worker_kwargs={},
             )
-            self._rollout_wg.start()
-            logger.info(
-                "Rollout placement workers started: %d workers (separation mode)",
-                rollout_role.num_workers,
-            )
 
         use_ref = kl_coeff > 0.0
         self._ref_in_actor = bool(use_ref and ray_cfg.ref_in_actor)
@@ -2730,6 +2725,17 @@ class RLTrainer:
             if self._ref_in_actor:
                 # Before _try_resume_ray_checkpoint: the reference is the initial model.
                 self._actor_wg.call_all("snapshot_reference_weights")
+
+        # Reserve actor GPUs first. On a one-node separated topology Ray assigns
+        # the remaining physical GPUs to these lightweight placement workers,
+        # which keeps actor ranks on 0..N-1 and rollout replicas on N..M-1.
+        if self._rollout_wg is not None:
+            self._rollout_wg.start()
+            logger.info(
+                "Rollout placement workers started after actors: %d workers "
+                "(separation mode)",
+                rollout_role.num_workers,
+            )
 
         # Megatron model-parallel (TP/PP/CP): the actor world is a
         # DP x (TP,PP,CP) mesh. All model-parallel members of one DP shard must
