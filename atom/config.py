@@ -3348,8 +3348,9 @@ class Config:
             if self.kv_cache_block_size != v4_block_size:
                 self.kv_cache_block_size = v4_block_size
             if self.kv_cache_dtype == "fp8" and self.plugin_config is None:
-                # aiter's V4 fp8 (2buff) KV exists only on gfx950 / gfx1250; elsewhere it
+                # aiter's V4 fp8 (2buff) KV exists only on gfx950 / gfx1250 B0+; elsewhere it
                 # is bf16, decided here before the draft's dtype is resolved from it.
+                from aiter.jit.utils.asm_guard import is_gfx1250_asm_supported
                 from aiter.jit.utils.chip_info import get_gfx
 
                 gfx = get_gfx()
@@ -3359,6 +3360,14 @@ class Config:
                         "on gfx950 / gfx1250 (aiter op4/op5); got %r. Falling back to "
                         "a bf16 KV cache.",
                         gfx,
+                    )
+                    self.kv_cache_dtype = "bf16"
+                elif gfx == "gfx1250" and not is_gfx1250_asm_supported():
+                    # op5, the only fp8 (2buff) decode, is ASM that aiter allows on B0+ only.
+                    logger.warning(
+                        "DeepSeek-V4 --kv_cache_dtype fp8 (2buff) needs aiter's "
+                        "gfx1250 B0+ ASM decode (op5); this device is MI450 A0. "
+                        "Falling back to a bf16 KV cache."
                     )
                     self.kv_cache_dtype = "bf16"
 

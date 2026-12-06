@@ -29,7 +29,7 @@ class _GfxProbe:
         return self.gfx
 
 
-def _install_chip_info_stub(monkeypatch, get_gfx) -> None:
+def _install_chip_info_stub(monkeypatch, get_gfx, asm_supported: bool = True) -> None:
     aiter = ModuleType("aiter")
     aiter.__path__ = []
     jit = ModuleType("aiter.jit")
@@ -39,14 +39,19 @@ def _install_chip_info_stub(monkeypatch, get_gfx) -> None:
     chip_info = ModuleType("aiter.jit.utils.chip_info")
     chip_info.get_gfx = get_gfx
     chip_info.get_gfx_runtime = get_gfx
+    # False stands for MI450 A0, where aiter refuses its gfx1250 B0+ ASM.
+    asm_guard = ModuleType("aiter.jit.utils.asm_guard")
+    asm_guard.is_gfx1250_asm_supported = lambda: asm_supported
 
     aiter.jit = jit
     jit.utils = utils
     utils.chip_info = chip_info
+    utils.asm_guard = asm_guard
     monkeypatch.setitem(sys.modules, "aiter", aiter)
     monkeypatch.setitem(sys.modules, "aiter.jit", jit)
     monkeypatch.setitem(sys.modules, "aiter.jit.utils", utils)
     monkeypatch.setitem(sys.modules, "aiter.jit.utils.chip_info", chip_info)
+    monkeypatch.setitem(sys.modules, "aiter.jit.utils.asm_guard", asm_guard)
 
 
 def _load_v4_kernels(monkeypatch, gfx: str):
@@ -90,6 +95,7 @@ def _make_config(
     *,
     gfx: str = "gfx950",
     architectures: list[str] | None = None,
+    asm_supported: bool = True,
     **overrides,
 ):
     hf_config = PretrainedConfig(
@@ -116,7 +122,7 @@ def _make_config(
     )
 
     probe = _GfxProbe(gfx)
-    _install_chip_info_stub(monkeypatch, probe)
+    _install_chip_info_stub(monkeypatch, probe, asm_supported)
     # a V4 asking for fp8 KV is probed for its arch (the fp8 -> bf16 fallback), which
     # the tests of the indexer default's own probing leave out of their counts
     kv = "bf16" if architectures is None or "Llama" not in architectures[0] else "fp8"
@@ -131,12 +137,19 @@ def _make_config(
 
 
 @pytest.mark.parametrize(
-    "gfx, kv", [("gfx950", "fp8"), ("gfx1250", "fp8"), ("gfx942", "bf16")]
+    "gfx, asm_supported, kv",
+    [
+        ("gfx950", True, "fp8"),
+        ("gfx1250", True, "fp8"),
+        # MI450 A0: aiter's fp8 (2buff) decode is B0+ ASM only (ATOM #4121).
+        ("gfx1250", False, "bf16"),
+        ("gfx942", True, "bf16"),
+    ],
 )
 def test_v4_fp8_kv_is_settled_by_config_with_the_arch_aiter_serves_it_on(
-    monkeypatch, gfx, kv
+    monkeypatch, gfx, asm_supported, kv
 ):
-    """aiter's V4 fp8 (2buff) KV runs on gfx950 / gfx1250 only; elsewhere `Config`
+    """aiter's V4 fp8 (2buff) KV runs on gfx950 / gfx1250 B0+ only; elsewhere `Config`
     makes the KV bf16 itself, so a speculative draft resolved after it (it shares the
     target's pool) is not left asking for fp8 against a bf16 pool."""
     monkeypatch.setattr(SpeculativeConfig, "_resolve_synthetic_acceptance", lambda s: 0)
@@ -147,7 +160,11 @@ def test_v4_fp8_kv_is_settled_by_config_with_the_arch_aiter_serves_it_on(
         draft_model_hf_config=PretrainedConfig(architectures=["DeepseekV4DSparkModel"]),
     )
     config, _ = _make_config(
-        monkeypatch, gfx=gfx, kv_cache_dtype="fp8", speculative_config=spec
+        monkeypatch,
+        gfx=gfx,
+        asm_supported=asm_supported,
+        kv_cache_dtype="fp8",
+        speculative_config=spec,
     )
 
     assert config.kv_cache_dtype == kv
