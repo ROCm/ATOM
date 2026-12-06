@@ -94,6 +94,10 @@ def make_block(modules, monkeypatch):
             hidden_act="situ",
         )
         moe = kimi.KimiSparseMoeBlock(hf, prefix="layers.1.block_sparse_moe")
+        # Production reaches the merged front only eagerly, inside the opaque
+        # dual-stream op (`single_stream_split_moe_forward`); model that call.
+        moe.traced_forward = moe.forward
+        moe.forward = lambda x: moe.split_moe_forward(x)
         generator = torch.Generator().manual_seed(0)
         checkpoint = {}
         for name, param in moe.named_parameters():
@@ -352,3 +356,17 @@ def test_front_merge_stops_at_the_row_bound(make_block, modules, rows):
     assert used == (rows < 4096)
     moe.front_proj.merged_weight = None
     torch.testing.assert_close(actual, moe(x), rtol=0, atol=0)
+
+
+def test_traced_forward_keeps_the_split_front(make_block):
+    """Without the opaque dual-stream op, `forward` is traced, where a row
+    bound would freeze at compile time, so it always runs the split front."""
+    block = make_block(tp=2)
+    block.load()
+    moe = block.moe
+    assert not moe._use_dual_stream
+    x = torch.randint(-2, 3, (8, 16)).bfloat16()
+    block.gemms.clear()
+    actual = moe.traced_forward(x)
+    assert not any(w is moe.front_proj.merged_weight for w in block.gemms)
+    torch.testing.assert_close(sum(actual), sum(moe(x)), rtol=0, atol=0)

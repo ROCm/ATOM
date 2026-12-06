@@ -647,7 +647,9 @@ class KimiSparseMoeBlock(nn.Module):
             # single-tensor op sum internally.
             summed = maybe_dual_stream_forward_op(hidden_states, self.prefix)
             return summed, None
-        return self.split_moe_forward(hidden_states)
+        # Traced here: the merged front's row bound would become a shape guard
+        # frozen at compile time, so this path always runs the split front.
+        return self.split_moe_forward(hidden_states, merge_front=False)
 
     def routed_expert_forward(
         self,
@@ -761,11 +763,13 @@ class KimiSparseMoeBlock(nn.Module):
         return routed, shared
 
     def split_moe_forward(
-        self, hidden_states: torch.Tensor
+        self, hidden_states: torch.Tensor, merge_front: bool = True
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Routed and shared branches, returned unsummed where deferring is
-        legal. See `forward` for why the add is worth deferring."""
-        if _front_merged(self, hidden_states):
+        legal. See `forward` for why the add is worth deferring.
+        `merge_front`: the caller runs eagerly (inside an opaque op), so the
+        merged front's per-step row bound is decided per step."""
+        if merge_front and _front_merged(self, hidden_states):
             gate_up, router_logits, routed_input = self._front(hidden_states)
             if self.tp_size > 1 and self.shared_experts.down_proj.supports_out():
                 return self._one_reduce_split(
