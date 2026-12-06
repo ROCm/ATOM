@@ -116,6 +116,9 @@ class _Owner:
     def begin(self):
         pass
 
+    def check_sealed(self):
+        pass
+
     def finish(self):
         pass
 
@@ -226,6 +229,7 @@ def _runner(monkeypatch, *, pp_size=4, pp_cudagraph=True, pp_rank=1, sizes=(8, 4
         "batch_info": _Buf(3),
     }
     runner.tokenID_processor = SimpleNamespace()
+    runner.pp_mailbox = None  # an NCCL hop: received as sent
     return runner
 
 
@@ -353,6 +357,31 @@ def test_a_bucket_a_slot_did_not_record_runs_eagerly(monkeypatch):
     assert Stage.eager_calls == 1 and _Recording.replays == 0
     # The other slots still replay.
     _replay_step(runner, 2, 8, _received(8, 2), scale=5)
+    assert Stage.eager_calls == 1 and _Recording.replays == 1
+
+
+class _WideningMailbox:
+    """A mailbox whose receive layout differs from the sent one, as K3's full
+    attention-residual bank does from the closed blocks a plain hop sends."""
+
+    def as_received(self, tensors):
+        tensors["residual"] = tensors["residual"].new_zeros(
+            tensors["residual"].shape[0], 3, HIDDEN
+        )
+
+
+def test_a_downstream_stage_records_on_the_layout_it_receives(monkeypatch):
+    runner = _ready(_runner(monkeypatch, sizes=(8,)))
+    runner.pp_mailbox = _WideningMailbox()
+    runner._record_tr_graphs()
+    Stage.eager_calls = 0
+    received = _received(8, 2)
+    received["residual"] = torch.zeros(8, 3, HIDDEN)
+    out = _replay_step(runner, 1, 8, received, scale=5)
+    torch.testing.assert_close(out, torch.full((8, HIDDEN), 10.0))
+    assert Stage.eager_calls == 0 and _Recording.replays == 1
+    # The layout as sent is not what was recorded: that step runs the module.
+    _replay_step(runner, 1, 8, _received(8, 2), scale=5)
     assert Stage.eager_calls == 1 and _Recording.replays == 1
 
 

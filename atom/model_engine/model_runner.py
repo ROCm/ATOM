@@ -5366,12 +5366,16 @@ class ModelRunner:
             # Match run_model's complete K3 call, including optional arguments.
             kwargs = {"intermediate_tensors": None, "inputs_embeds": None}
         if pp_group.world_size > 1 and not pp_group.is_first_rank:
-            # What the previous stage hands over; the recording reads its own
-            # copy (`TokenGraph._input`), which a replay copies the received
-            # tensors into.
-            kwargs["intermediate_tensors"] = self.model.make_empty_intermediate_tensors(
+            # What the previous stage hands over, in the layout a step
+            # receives it (the mailbox's full bank); the recording reads its
+            # own copy (`TokenGraph._input`), which a replay copies the
+            # received tensors into.
+            received = self.model.make_empty_intermediate_tensors(
                 context.scheduled_tokens, self.config.torch_dtype, self.device
             )
+            if self.pp_mailbox is not None:
+                self.pp_mailbox.as_received(received.tensors)
+            kwargs["intermediate_tensors"] = received
         self.model(
             self.forward_vars["input_ids"].gpu[: context.scheduled_tokens],
             context.positions,

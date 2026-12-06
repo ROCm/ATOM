@@ -804,6 +804,21 @@ class PPMailbox:
         tensors["block_residual"] = bank[:, :k].contiguous()
         return ("block_residual",)
 
+    def as_received(self, tensors: dict[str, torch.Tensor]) -> None:
+        """Give ``tensors``, a plain NCCL hop's layout (the closed blocks of
+        the bank, `make_empty_intermediate_tensors`), the layout a step on this
+        stage receives: the full bank, from `recv` or `expand_from_nccl`. A PP
+        prefill graph records on these, and a received step replays it only on
+        equal shapes (`TokenGraph.key`)."""
+        if self.in_layout is None or not (self.recv_enabled or self.trim_nccl_bank):
+            return
+        bank = tensors.get("block_residual")
+        if bank is None or bank.shape[1] == self.total_blocks:
+            return
+        tensors["block_residual"] = bank.new_zeros(
+            bank.shape[0], self.total_blocks, bank.shape[2]
+        )
+
     def expand_from_nccl(self, tensors: dict[str, torch.Tensor]) -> None:
         """An NCCL hop under ``ATOM_PP_TRIM_BANK``: rebuild the full bank from the
         closed blocks the previous stage sent."""

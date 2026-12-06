@@ -288,6 +288,46 @@ def test_nccl_hop_hands_block_bank_a_bank_it_takes(kimi, first_layer, trim):
     assert torch.equal(incoming[:, :closed], prefix)
 
 
+@pytest.mark.parametrize("first_layer", _STAGE_STARTS)
+def test_a_capture_records_on_the_layout_recv_hands_over(
+    monkeypatch, kimi, first_layer
+):
+    """A PP prefill graph records on ``as_received``'s inputs and replays a
+    step only on equal shapes (`TokenGraph.key`): they must be ``recv``'s."""
+    box, _ = _receiving_mailbox(monkeypatch, first_layer)
+    box.recv_enabled, box.trim_nccl_bank = True, False
+    stage = _k3_stage(kimi, first_layer, K3_LAYERS)
+    captured = stage.make_empty_intermediate_tensors(
+        _ROWS, torch.bfloat16, torch.device("cpu")
+    ).tensors
+    box.as_received(captured)
+    received = box.recv(_ROWS)
+    assert {k: t.shape for k, t in captured.items()} == {
+        k: t.shape for k, t in received.items()
+    }
+
+
+@pytest.mark.parametrize("first_layer", _STAGE_STARTS)
+@pytest.mark.parametrize("trim", [False, True])
+def test_a_capture_records_on_the_layout_an_nccl_hop_hands_over(
+    kimi, first_layer, trim
+):
+    closed = closed_bank_blocks(first_layer, K3_BLOCK, K3_BLOCKS)
+    receiver = _trimmer(out_closed=None, in_closed=closed)
+    receiver.recv_enabled, receiver.trim_nccl_bank = False, trim
+    stage = _k3_stage(kimi, first_layer, K3_LAYERS)
+    sent = _k3_stage(kimi, 0, first_layer).block_bank_prefix(
+        torch.randn(_ROWS, K3_BLOCKS, _HIDDEN)
+    )
+    received = {"block_residual": sent}
+    receiver.expand_from_nccl(received)
+    captured = stage.make_empty_intermediate_tensors(
+        _ROWS, torch.float32, torch.device("cpu")
+    ).tensors
+    receiver.as_received(captured)
+    assert captured["block_residual"].shape == received["block_residual"].shape
+
+
 def test_build_is_off_unless_asked(monkeypatch):
     monkeypatch.delenv("ATOM_PP_MAILBOX", raising=False)
     monkeypatch.delenv("ATOM_PP_TRIM_BANK", raising=False)
