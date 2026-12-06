@@ -3,11 +3,13 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 """Whether a config holds per-request state: the model types whose attention
-holds it, or a registered provider (a draft keeping its own state)."""
+holds it, or a registered provider (a draft keeping its own state); and how a
+prefill rebuilds that state on a fresh slot, where a provider says it can."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 #: The model types whose attention builder declares a per-request state pool.
@@ -24,12 +26,39 @@ STATE_MODEL_TYPES = frozenset(
     }
 )
 
-_PROVIDERS: list[Callable[[Any], bool]] = []
+
+@dataclass(frozen=True)
+class StateRebuild:
+    """A per-request state that holds only a request's trailing positions, so
+    a prefill from a fresh slot rebuilds it (a DSpark draft's ring).
+
+    `tokens`: the positions it holds; a forward starting at least this far
+    before a prompt's end has written all of it by that end. `read_tokens`:
+    the rows a resume reads back from a checkpoint of it, so a rebuilt state
+    is whole for a resume this far past where its forward began.
+    """
+
+    tokens: int
+    read_tokens: int
 
 
-def register_state_provider(provider: Callable[[Any], bool]) -> None:
-    """Add a config-only answer to "does this config hold per-request state"."""
-    _PROVIDERS.append(provider)
+@dataclass(frozen=True)
+class _Provider:
+    holds: Callable[[Any], bool]
+    rebuild: Callable[[Any], StateRebuild] | None
+
+
+_PROVIDERS: list[_Provider] = []
+
+
+def register_state_provider(
+    holds: Callable[[Any], bool],
+    rebuild: Callable[[Any], StateRebuild] | None = None,
+) -> None:
+    """Add a config-only answer to "does this config hold per-request state",
+    and, when a prefill rebuilds that state on a fresh slot, how (`rebuild`,
+    asked only where `holds` is True)."""
+    _PROVIDERS.append(_Provider(holds, rebuild))
 
 
 def holds_per_request_state(config: Any) -> bool:
@@ -39,4 +68,19 @@ def holds_per_request_state(config: Any) -> bool:
 
     if config.hf_config.model_type in STATE_MODEL_TYPES:
         return True
-    return any(provider(config) for provider in _PROVIDERS)
+    return any(p.holds(config) for p in _PROVIDERS)
+
+
+def state_rebuild(config: Any) -> StateRebuild | None:
+    """How a prefill rebuilds `config`'s per-request state on a fresh slot, or
+    None. Only a state one provider holds alone: a target's own
+    (`STATE_MODEL_TYPES`) is the request's history, which no prefill from a
+    fresh slot writes."""
+    import atom.spec_decode  # noqa: F401  (its draft-state providers register)
+
+    if config.hf_config.model_type in STATE_MODEL_TYPES:
+        return None
+    held = [p for p in _PROVIDERS if p.holds(config)]
+    if len(held) != 1 or held[0].rebuild is None:
+        return None
+    return held[0].rebuild(config)

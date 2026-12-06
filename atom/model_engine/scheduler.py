@@ -786,13 +786,11 @@ def _cut_floor(seq: Sequence, start: int, resume: int) -> int:
     (`BlockManager.replay_start`) holds no state worth keeping. A DeepSeek-V4
     bounded replay has rebuilt the state whole by that point, so a cut may land
     right on it, and a later branch at the same hit restores from there instead
-    of replaying again. A prefill from a rebuilt boundary has written all a
-    resume reads from `Sequence.state_rebuilt_until` on, so a cut may land on
-    that too."""
+    of replaying again."""
     floor = max(start, resume, seq.replay_until)
     if seq.replays_hit and floor > start:
         floor -= 1
-    return max(floor, seq.state_rebuilt_until - 1)
+    return floor
 
 
 def _scheduled_replay_until(batch, i: int) -> int:
@@ -3296,10 +3294,7 @@ class Scheduler:
                     # Partial reset by design: the KV/claim spans are left
                     # as-is, matching the pre-record code -- not a full
                     # `reset_joint`.
-                    seq.offload_joint.boundary_tokens = 0
-                    seq.offload_joint.boundary_hash = -1
-                    seq.offload_joint.state_rebuilt = False
-                    seq.state_rebuilt_until = 0
+                    seq.offload_joint.drop_boundary()
                     seq.offload_joint.hbm_hit_tokens = 0
 
             if seq.offload_joint.load_hash != -1:
@@ -3812,10 +3807,7 @@ class Scheduler:
             seq.num_cached_tokens = 0
             seq.offload_joint.load_hash = -1
             # Partial reset by design: the KV/claim spans are left as-is.
-            seq.offload_joint.boundary_tokens = 0
-            seq.offload_joint.boundary_hash = -1
-            seq.offload_joint.state_rebuilt = False
-            seq.state_rebuilt_until = 0
+            seq.offload_joint.drop_boundary()
             seq.offload_joint.hbm_hit_tokens = 0
             if not disowned:
                 # Cannot back private copies; drop the whole table so the
@@ -4028,9 +4020,10 @@ class Scheduler:
         # Partial reset by design: the KV/claim spans are left as-is, as the
         # pre-record code did -- not a full `reset_joint`.
         seq.offload_joint.load_hash = -1
+        # The boundary only: a rebuilt state's floor holds until its prefill
+        # has passed it (`OffloadJointRecord.state_floor`).
         seq.offload_joint.boundary_tokens = 0
         seq.offload_joint.boundary_hash = -1
-        seq.offload_joint.state_rebuilt = False
 
     def _is_offload_prefill_resume(self, seq: Sequence) -> bool:
         """True when offload already owns blocks and should resume suffix prefill.

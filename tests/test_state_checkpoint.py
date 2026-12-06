@@ -33,6 +33,7 @@ from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointCoordinator,
     PagedStateCheckpointSpec,
 )
+from atom.model_engine.per_request_state import StateRebuild
 from atom.model_engine.prefix_hash import full_prompt_blocks
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Sequence, SequenceType
@@ -3738,13 +3739,14 @@ class TestPromptEndAnchorTemplateMargin:
         assert (anchor, bm.state_tier_boundaries) == (self.CHUNK, 1), bm.joint_skips
         assert nxt.offload_joint.boundary_tokens == anchor
 
-    # ── A state that holds only trailing positions (`state_rebuild_tokens`) ──
+    # ── A state that holds only trailing positions (`StateRebuild`) ──
 
     RING = 2 * BLOCK
+    READ = BLOCK  # a resume reads back less than the ring holds
 
-    def _evicted_turn(self, bm, t1, *tier_images):
-        """Run `t1`, take its KV out of HBM past block 1 and its anchor out of
-        HBM. The tier holds `tier_images` (block counts) and the Store holds
+    def _evicted_turn(self, bm, t1, *tier_images, kept=1):
+        """Run `t1`, take its KV out of HBM past block `kept` and its anchor out
+        of HBM. The tier holds `tier_images` (block counts) and the Store holds
         `t1`'s whole chunks of KV. Returns the tier index and t1's chain."""
         seq = Sequence(t1, self.BLOCK, has_per_req_cache=True)
         bm.allocate(seq, bm.can_allocate(seq))
@@ -3754,7 +3756,7 @@ class TestPromptEndAnchorTemplateMargin:
         bm.take_state_maintenance_ops()
         bm.complete_previous_state_batch()
         chain = bm._chain_to(seq, [], len(t1) // self.BLOCK)
-        victim = seq.block_table[1]
+        victim = seq.block_table[kept]
         bm.deallocate(seq)
         TestPagedCopyCheckpoint._break_the_kv_chain_at(bm, victim)
         bm.paged_state_checkpoints.unindex(chain[anchor // self.BLOCK - 1])
@@ -3765,9 +3767,9 @@ class TestPromptEndAnchorTemplateMargin:
         bm.paged_state_checkpoints.attach_offload(index)
         return index, chain
 
-    def _rebuild_bm(self, ring):
+    def _rebuild_bm(self, rebuild):
         bm = self._grid_bm()
-        self._monkeypatch.setattr(bm, "state_rebuild_tokens", ring)
+        self._monkeypatch.setattr(bm, "state_rebuild", rebuild)
         return bm
 
     def _next_turn(self, t1, fresh, store_tokens=None):
@@ -3781,14 +3783,14 @@ class TestPromptEndAnchorTemplateMargin:
         """No checkpoint of t1 survives anywhere, yet the Store holds its KV:
         the next turn loads it and resumes at its end on a fresh state slot,
         since its prefill writes the last `RING` positions the state holds."""
-        bm = self._rebuild_bm(self.RING)
+        bm = self._rebuild_bm(StateRebuild(self.RING, self.READ))
         t1 = self._prompt([], 7 * self.BLOCK + 5)
         index, _ = self._evicted_turn(bm, t1)
         nxt = self._next_turn(t1, 80)
         hit = bm.can_allocate(nxt)
         joint = nxt.offload_joint
         assert (joint.boundary_tokens, joint.kv_tokens) == (self.CHUNK, self.CHUNK)
-        assert joint.state_rebuilt, bm.joint_skips
+        assert joint.rebuilds_state, bm.joint_skips
         assert (bm.state_rebuilt_boundaries, bm.state_tier_boundaries) == (1, 0)
         lost = bm.state_gate_lost_boundary
         assert bm.allocate(nxt, hit)
@@ -3804,7 +3806,7 @@ class TestPromptEndAnchorTemplateMargin:
         with stubbed_aiter():
             from atom.model_engine.llm_engine import LLMEngine
 
-        bm = self._rebuild_bm(self.RING)
+        bm = self._rebuild_bm(StateRebuild(self.RING, self.READ))
         t1 = self._prompt([], 7 * self.BLOCK + 5)
         self._evicted_turn(bm, t1)
         bm.can_allocate(self._next_turn(t1, 80))
@@ -3823,7 +3825,7 @@ class TestPromptEndAnchorTemplateMargin:
     def test_without_rebuild_the_store_kv_is_not_used(self):
         """What the rebuild recovers: with the state as history, no image
         means no boundary above the HBM hit."""
-        bm = self._rebuild_bm(0)
+        bm = self._rebuild_bm(None)
         t1 = self._prompt([], 7 * self.BLOCK + 5)
         self._evicted_turn(bm, t1)
         nxt = self._next_turn(t1, 80)
@@ -3835,19 +3837,19 @@ class TestPromptEndAnchorTemplateMargin:
         """The forward from the boundary must cover every position the state
         holds: a turn adding fewer than that past the Store's reach resumes on
         the chunk that leaves room for them."""
-        bm = self._rebuild_bm(self.RING)
+        bm = self._rebuild_bm(StateRebuild(self.RING, self.READ))
         t1 = self._prompt([], 8 * self.BLOCK + 5)
         self._evicted_turn(bm, t1)
         nxt = self._next_turn(t1, 3)
         assert len(nxt) - 2 * self.CHUNK < self.RING, "precondition"
         bm.can_allocate(nxt)
         joint = nxt.offload_joint
-        assert (joint.boundary_tokens, joint.state_rebuilt) == (self.CHUNK, True)
+        assert (joint.boundary_tokens, joint.rebuilds_state) == (self.CHUNK, True)
         assert len(nxt) - joint.boundary_tokens >= self.RING
 
     def test_a_state_wider_than_the_store_reach_gets_no_boundary(self):
         """No chunk past the HBM hit leaves room for the whole state."""
-        bm = self._rebuild_bm(7 * self.BLOCK)
+        bm = self._rebuild_bm(StateRebuild(7 * self.BLOCK, self.READ))
         t1 = self._prompt([], 8 * self.BLOCK + 5)
         self._evicted_turn(bm, t1)
         nxt = self._next_turn(t1, 3)
@@ -3858,13 +3860,13 @@ class TestPromptEndAnchorTemplateMargin:
     def test_an_image_at_the_same_boundary_is_still_restored(self):
         """No change where an image is as good: the rebuild only takes a
         boundary past the furthest rung."""
-        bm = self._rebuild_bm(self.RING)
+        bm = self._rebuild_bm(StateRebuild(self.RING, self.READ))
         t1 = self._prompt([], 7 * self.BLOCK + 5)
         index, chain = self._evicted_turn(bm, t1, self.CHUNK // self.BLOCK)
         nxt = self._next_turn(t1, 80)
         hit = bm.can_allocate(nxt)
         assert nxt.offload_joint.boundary_tokens == self.CHUNK
-        assert not nxt.offload_joint.state_rebuilt
+        assert not nxt.offload_joint.rebuilds_state
         assert (bm.state_rebuilt_boundaries, bm.state_tier_boundaries) == (0, 1)
         assert bm.allocate(nxt, hit)
         assert index.requested == [(nxt.id, chain[self.CHUNK // self.BLOCK - 1])]
@@ -3872,13 +3874,13 @@ class TestPromptEndAnchorTemplateMargin:
     def test_store_kv_past_the_furthest_image_is_rebuilt_to(self):
         """The Store reaches a chunk past the only image: the boundary is the
         Store's reach, not the image, and no image is loaded."""
-        bm = self._rebuild_bm(self.RING)
+        bm = self._rebuild_bm(StateRebuild(self.RING, self.READ))
         t1 = self._prompt([], 9 * self.BLOCK + 5)
         index, _ = self._evicted_turn(bm, t1, self.CHUNK // self.BLOCK)
         nxt = self._next_turn(t1, 80, store_tokens=2 * self.CHUNK)
         hit = bm.can_allocate(nxt)
         joint = nxt.offload_joint
-        assert (joint.boundary_tokens, joint.state_rebuilt) == (2 * self.CHUNK, True)
+        assert (joint.boundary_tokens, joint.rebuilds_state) == (2 * self.CHUNK, True)
         assert bm.allocate(nxt, hit)
         assert index.requested == []
 
@@ -3891,25 +3893,63 @@ class TestPromptEndAnchorTemplateMargin:
         nothing is kept, also once the load's completion has cleared the joint
         record. Two blocks on, under the ring but past the read, the rung is kept
         (the recipe's prompt-end anchor lands there half the time)."""
-        from atom.model_engine.scheduler import _cut_floor
-
         read = 2 * self.BLOCK
+        nxt, bm = self._rebuilt_and_landed(StateRebuild(3 * self.BLOCK, read))
+        b = nxt.offload_joint.state_floor - read
+        assert not bm.checkpointers_at(nxt, b + self.BLOCK)
+        assert bm.checkpoint_cut(nxt, b, b + self.BLOCK, record=False) == 0
+        assert bm.checkpoint_cut(nxt, b, b + read, record=False) == b + read
+        assert bm.checkpointers_at(nxt, b + read)
+
+    def _rebuilt_and_landed(self, rebuild):
+        """A turn admitted at a rebuilt boundary (one-block grid), after its
+        load landed: the joint boundary is gone, the floor stands."""
+        from atom.model_engine.scheduler import Scheduler
+
         bm = self._grid_bm(interval=self.BLOCK)
-        self._monkeypatch.setattr(bm, "state_rebuild_tokens", 3 * self.BLOCK)
-        self._monkeypatch.setattr(bm, "state_read_tokens", read)
+        self._monkeypatch.setattr(bm, "state_rebuild", rebuild)
         t1 = self._prompt([], 7 * self.BLOCK + 5)
         self._evicted_turn(bm, t1)
         nxt = self._next_turn(t1, 80)
         assert bm.allocate(nxt, bm.can_allocate(nxt))
         b = nxt.offload_joint.boundary_tokens
-        assert nxt.offload_joint.state_rebuilt, bm.joint_skips
-        nxt.offload_joint.reset_joint()  # as `_mark_offload_load_ready` clears it
-        assert nxt.state_rebuilt_until == b + read
-        assert not bm.checkpointers_at(nxt, b + self.BLOCK)
-        assert _cut_floor(nxt, b, b) == b + read - 1
-        assert bm.checkpointers_at(nxt, b + read)
-        bm.deallocate(nxt)
-        assert nxt.state_rebuilt_until == 0
+        assert nxt.offload_joint.state_floor == b + rebuild.read_tokens, bm.joint_skips
+        Scheduler._mark_offload_load_ready(SimpleNamespace(block_manager=bm), nxt)
+        assert nxt.offload_joint.boundary_tokens == 0
+        assert nxt.offload_joint.state_floor == b + rebuild.read_tokens
+        return nxt, bm
+
+    @pytest.mark.parametrize(
+        "give_up", ["deallocate", "retreat", "drop_boundary", "reset_joint"]
+    )
+    def test_the_floor_goes_wherever_the_boundary_is_given_up(self, give_up):
+        """Only the load landing keeps it; every way of giving the boundary up
+        takes it, so the next forward keeps its checkpoints again."""
+        nxt, bm = self._rebuilt_and_landed(StateRebuild(3 * self.BLOCK, self.READ))
+        if give_up == "deallocate":
+            bm.deallocate(nxt)
+        elif give_up == "retreat":
+            self._monkeypatch.setattr(bm, "_bind_existing_slot", lambda *a: True)
+            nxt.offload_joint.hbm_hit_tokens = self.BLOCK
+            assert bm.retreat_joint_to_hbm(nxt)
+        else:
+            getattr(nxt.offload_joint, give_up)()
+        assert nxt.offload_joint.state_floor == 0
+        assert bm.state_floor(nxt) == 0
+
+    def test_the_rebuild_stays_past_the_kv_the_hbm_hit_holds(self):
+        """HBM still holds five blocks of t1's KV, with no image, and the Store
+        reaches four: a rebuilt boundary inside them would have the forward
+        write blocks other requests share, so there is none."""
+        bm = self._rebuild_bm(StateRebuild(self.RING, self.READ))
+        t1 = self._prompt([], 9 * self.BLOCK + 5)
+        self._evicted_turn(bm, t1, kept=5)
+        nxt = self._next_turn(t1, 80, store_tokens=self.CHUNK)
+        assert nxt.offload_joint.kv_prefix_tokens == self.CHUNK < 5 * self.BLOCK
+        assert bm.can_allocate(nxt) == 0, "precondition: no image anywhere"
+        assert nxt.offload_joint.boundary_tokens == 0
+        assert not nxt.offload_joint.rebuilds_state
+        assert bm.joint_skips.get("no_rung_above_hbm") == 1, bm.joint_skips
 
     def test_a_fork_just_above_a_grid_rung_loses_its_demand(self):
         """What the drop gives up. Prompts share a 6-block prefix and fork
@@ -5215,7 +5255,7 @@ class TestAdmissionHold:
             kv_tokens=16,
             claim_tokens=16,
             state_from_hbm=from_hbm,
-            state_rebuilt=rebuilt,
+            state_floor=16 + 8 if rebuilt else 0,
         )
         commits = []
         monkeypatch.setattr(bm, "_joint_kv_boundary", lambda *a: decision)
@@ -5280,7 +5320,7 @@ class TestAdmissionHold:
 
     def test_a_rebuilt_state_is_never_held(self, offload_clock, monkeypatch):
         """Its prefill writes the state, so no image is restored, and the seq's
-        `state_rebuilt` is not set until the decision is committed."""
+        `rebuilds_state` is not set until the decision is committed."""
         bm = _paged_bm()
         commits = self._joint(bm, monkeypatch, rebuilt=True)
         bm.state_offload.note_stored(77)

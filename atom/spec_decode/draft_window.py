@@ -14,6 +14,8 @@ from typing import Any
 
 import numpy as np
 
+from atom.model_engine.per_request_state import StateRebuild
+
 # Draft architectures whose block pass reads its window from a known page:
 # the MiniMax-M3.1 draft starts a row's keys on a 16-token ASM page.
 _WINDOW_READ_PAGES = {"DSparkMiniMaxDraftModel": 16}
@@ -112,27 +114,14 @@ def draft_window(config: Any) -> DraftWindow | None:
     return window
 
 
-def state_rebuild_tokens(config: Any) -> int:
-    """Positions a prefill writes to rebuild a request's whole state on a fresh
-    slot (`Config.state_rebuild_tokens`), or 0. The ring only when it is all the
-    state: a target holding its own (`STATE_MODEL_TYPES`) needs its history
-    restored, which no prefill from a fresh slot writes."""
-    from atom.model_engine.per_request_state import STATE_MODEL_TYPES
-
+def state_rebuild(config: Any) -> StateRebuild:
+    """How a prefill rebuilds the ring on a fresh slot, for a config that keeps
+    it (`per_request_state.state_rebuild`): it holds the last `ring_tokens`
+    positions, and a resume from a checkpoint reads exactly the draft's
+    `window` rows back, a checkpoint sitting on a block boundary, which is on
+    the `read_page` grid."""
     window = draft_window(config)
-    if window is None or config.hf_config.model_type in STATE_MODEL_TYPES:
-        return 0
-    return window.ring_tokens
-
-
-def state_read_tokens(config: Any) -> int:
-    """Rows a resume reads back from a checkpoint of that rebuilt state
-    (`Config.state_read_tokens`), or 0 with `state_rebuild_tokens` 0: the
-    draft's window. A checkpoint sits on a block boundary, which is on the
-    `read_page` grid, so the read starts exactly `window` rows back."""
-    if not state_rebuild_tokens(config):
-        return 0
-    return draft_window(config).window
+    return StateRebuild(tokens=window.ring_tokens, read_tokens=window.window)
 
 
 def draft_window_refusal(config: Any) -> str | None:
@@ -179,7 +168,6 @@ __all__ = [
     "DraftWindow",
     "draft_window",
     "draft_window_refusal",
-    "state_read_tokens",
-    "state_rebuild_tokens",
+    "state_rebuild",
     "windowed_draft",
 ]

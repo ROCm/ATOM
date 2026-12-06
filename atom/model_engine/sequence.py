@@ -236,12 +236,15 @@ class OffloadJointRecord:
     boundary_tokens: int = 0
     # Content hash of that boundary's last block, for the state leg.
     boundary_hash: int = -1
-    # The state leg is the forward itself: the boundary is at least
-    # `Config.state_rebuild_tokens` before the prompt's end, so the request
-    # resumes there on a fresh state slot and its prefill has written the
-    # whole state by the prompt's end (`Sequence.state_rebuilt_until`). No
-    # checkpoint is restored or loaded for it.
-    state_rebuilt: bool = False
+    # Non-zero when the state leg is the forward itself
+    # (`per_request_state.StateRebuild`): the request resumes at the boundary
+    # on a fresh state slot, restoring or loading no checkpoint, and this is
+    # the first position its state is whole for a resume, the boundary plus
+    # `StateRebuild.read_tokens`. Below it a resume would read the fresh
+    # slot's previous occupant's rows, so no checkpoint is cut or kept there
+    # (`BlockManager.state_floor`). Outlives the boundary when the load
+    # lands, which clears only the boundary; goes with it everywhere else.
+    state_floor: int = 0
     # How far the KV leg transfers, in tokens: the LMCache chunk that *covers*
     # the boundary above, which is at or past it. The request still only claims
     # the boundary -- see `_claim_after_load`.
@@ -270,12 +273,24 @@ class OffloadJointRecord:
         untouched: they are set on their own paths and are not part of the
         boundary this drops.
         """
-        self.boundary_tokens = 0
-        self.boundary_hash = -1
-        self.state_rebuilt = False
+        self.drop_boundary()
         self.kv_tokens = 0
         self.claim_tokens = 0
         self.hbm_hit_tokens = 0
+
+    def drop_boundary(self) -> None:
+        """Give the boundary up and leave the transfer spans as they are: the
+        partial reset of a failed leg, a clamped claim or a boundary with no
+        state behind it, whose callers settle the spans themselves."""
+        self.boundary_tokens = 0
+        self.boundary_hash = -1
+        self.state_floor = 0
+
+    @property
+    def rebuilds_state(self) -> bool:
+        """Whether the forward from the boundary rebuilds the state
+        (`state_floor`) instead of a checkpoint restoring it."""
+        return self.state_floor > 0
 
 
 class Sequence:
@@ -456,13 +471,6 @@ class Sequence:
         # than when it retired. Retire files nothing at or before it: with
         # forwards in flight the slot has moved on by then.
         self.scheduled_checkpoint_pos = 0
-        # A rebuilt boundary (`OffloadJointRecord.state_rebuilt`) plus
-        # `Config.state_read_tokens`: from here a resume reads only rows the
-        # prefill from that boundary wrote. Below it a resume would read the
-        # fresh slot's previous occupant's rows, so no checkpoint is cut or kept
-        # there. Outlives the joint record, which the load's completion clears.
-        # 0 = no rebuild.
-        self.state_rebuilt_until = 0
         self.prefix_cache_hit_tokens = 0
         # True iff this seq is mid-prefill (chunked prefill produced KV for
         # some prompt tokens but not all). Maintained by the scheduler:

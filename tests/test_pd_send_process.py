@@ -654,6 +654,54 @@ def test_a_slot_region_past_its_allocation_is_refused(pool):
         sp.export_slot_regions([region])
 
 
+def test_the_child_hands_the_stage_slot_regions_to_its_connector(pool, monkeypatch):
+    """`child_main` maps the stage's slot regions and builds its connector over
+    them, with the stage's slot count."""
+    import atom.utils
+
+    memory, _ = pool
+    base = memory.data_ptr()
+    handles: dict[int, bytes] = {}
+    handle, placed = sp.export_views({0: memory[0:1024].view(4, 1, 256)}, handles)
+    ring = SimpleNamespace(base_addr=base + 2048, total_bytes=1024, unit_bytes=256)
+    spec = sp.SendProcessSpec(
+        {"_cuda_device": 0, "pp_rank": 3},
+        handle,
+        placed,
+        "pd-send-pp3",
+        sp.export_slot_regions([ring], handles),
+        4,
+    )
+    created, reported = [], []
+
+    class Exited(Exception):
+        pass
+
+    class Connector:
+        @classmethod
+        def create(cls, state, views, done, slots=(), num_slots=0):
+            created.append((sorted(views), slots, num_slots))
+            return cls()
+
+        def serve(self):
+            raise RuntimeError("stop here")
+
+    def exit_(code):
+        raise Exited(code)
+
+    monkeypatch.setattr(atom.utils, "enable_orphan_reaping", lambda: None)
+    monkeypatch.setattr(atom.utils, "set_process_title", lambda label: None)
+    monkeypatch.setattr(sp.logger, "addFilter", lambda f: None)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+    monkeypatch.setattr(sp, "_connector_class", lambda: Connector)
+    monkeypatch.setattr(sp.os, "_exit", exit_)
+    to_stage = SimpleNamespace(send=reported.append)
+    with pytest.raises(Exited):
+        sp.child_main(spec, None, to_stage)
+    assert created == [([0], [(base + 2048, 1024, 256)], 4)]
+    assert reported[-1][0] == sp.FATAL
+
+
 @pytest.mark.parametrize("views", ["one short", "one extra", "renumbered"])
 def test_create_refuses_views_but_one_per_block_region(views, monkeypatch):
     h = Harness(LAST, 0)
@@ -707,6 +755,43 @@ def test_serve_registers_staging_only_and_warms_each_cut_before_listening(
     tps = [t for t in (2, 4, 8) if 4 % t == 0 or t % 4 == 0]
     assert len(gathers) == len(cut) * len(tps) * 4
     assert set(gathers) == {(True, True), (False, True), (True, False), (False, False)}
+
+
+def test_serve_registers_and_publishes_the_slot_regions_it_was_handed(monkeypatch):
+    """The child's engine registers the ring's slot regions beside its staging,
+    and its metadata describes them, slot count included."""
+    h = Harness(LAST, 0)
+    state = created_state(h, monkeypatch)
+    state.update(
+        _kv_staging_reserve=mc.STAGING_SLOT_BYTES,
+        _num_send_workers=1,
+        _has_slot_regions=True,
+    )
+    ring = (ctypes.c_ubyte * (3 * 256))()
+    base = ctypes.addressof(ring)
+    registered = []
+    engine = MagicMock()
+    engine.initialize.return_value = 0
+    engine.get_rpc_port.return_value = 17002
+    engine.batch_register_memory.side_effect = lambda ptrs, sizes: (
+        registered.append((ptrs, sizes)) or 0
+    )
+    monkeypatch.setattr(mc, "TransferEngine", lambda: engine, raising=False)
+    monkeypatch.setattr(mc, "gather_units", lambda *args: None)
+    monkeypatch.setattr(sp, "_completed_event", lambda device: None)
+    monkeypatch.setattr(
+        mc.MooncakeConnector, "_write_listener", lambda c: c._publish_listener_state()
+    )
+    c = sp._connector_class().create(
+        state, dict(enumerate(h.src_views)), print, [(base, 3 * 256, 256)], 3
+    )
+    c.serve()
+    [(ptrs, sizes)] = registered
+    in_ring = [(p, n) for p, n in zip(ptrs, sizes) if base <= p < base + 3 * 256]
+    assert in_ring and in_ring[0][0] == base and sum(n for _, n in in_ring) == 3 * 256
+    meta = c._local_metadata
+    assert meta.has_slot_regions and meta.num_slots == 3
+    assert (meta.slot_base_addrs, meta.slot_bps) == ([base], [256])
 
 
 # ---- T5: lifecycle ----

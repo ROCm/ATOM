@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
-from atom.model_engine.per_request_state import STATE_MODEL_TYPES
+from atom.model_engine.per_request_state import STATE_MODEL_TYPES, state_rebuild
 from atom.model_ops.attentions.mha_kv_pool import MhaKvPool
 from atom.model_ops.attentions.pool_layout.paged_state_copy import plan_segmented_copy
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import Pool
@@ -682,15 +682,14 @@ def test_the_m31_draft_keeps_its_window_as_state_when_asked():
 
 
 def test_a_prefill_rebuilds_the_state_by_writing_the_ring():
-    assert dw.state_rebuild_tokens(_config()) == M31.ring_tokens
-    assert dw.state_rebuild_tokens(_config(on=False)) == 0
+    assert state_rebuild(_config()).tokens == M31.ring_tokens
+    assert state_rebuild(_config(on=False)) is None
 
 
 def test_a_resume_reads_back_the_window_of_a_rebuilt_state():
     """A checkpoint is on a block boundary, on the window's read page grid."""
     assert M31.block_size % M31.read_page == 0 and M31.window % M31.read_page == 0
-    assert dw.state_read_tokens(_config()) == M31.window < M31.ring_tokens
-    assert dw.state_read_tokens(_config(on=False)) == 0
+    assert state_rebuild(_config()).read_tokens == M31.window < M31.ring_tokens
 
 
 @pytest.mark.parametrize("boundary_blocks", [1, 7, 40])
@@ -698,13 +697,13 @@ def test_the_draft_reads_from_a_rebuilt_checkpoint_only_rows_the_rebuild_wrote(
     boundary_blocks,
 ):
     """The draft's own window read (`_window_rows`), from a resume on a block
-    boundary of a state rebuilt at b: from b + `state_read_tokens` on (the
-    checkpoint floor) it reads no row before b; one block lower it would."""
-    from conftest import gpu_stack_import
+    boundary of a state rebuilt at b: from b + `read_tokens` on (the checkpoint
+    floor) it reads no row before b; one block lower it would."""
+    from aiter_stub import atom_without_aiter
 
-    dspark = gpu_stack_import("atom.models.minimax_m3.dspark")
-    config = _config()
-    block, read = M31.block_size, dw.state_read_tokens(config)
+    with atom_without_aiter() as load:
+        dspark = load("atom.models.minimax_m3.dspark")
+    block, read = M31.block_size, state_rebuild(_config()).read_tokens
     b = boundary_blocks * block
     rows = M31.lookahead + 2  # a resumed forward's first rows, from its resume point
 
@@ -734,8 +733,7 @@ def test_a_target_holding_its_own_state_rebuilds_none(model_type):
     """A fresh slot holds none of the target's history."""
     config = _config(model_type=model_type)
     assert dw.draft_window(config) == M31
-    assert dw.state_rebuild_tokens(config) == 0
-    assert dw.state_read_tokens(config) == 0
+    assert state_rebuild(config) is None
 
 
 def test_the_draft_keeps_its_pages_by_default():
