@@ -492,8 +492,9 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         The pool keeps only the window of the sliding layers' KV, which is
         right when every sliding layer reads the same window through the stock
         `PagedAttentionImpl` and nothing else reads or moves their pages: a
-        layer with its own impl, a sliding layer in a draft, or a KV connector
-        has no way to follow the pages to the window pool, so the engine keeps
+        layer with an impl that does not follow its pages (the stock one and
+        the subclasses that say so do), a sliding layer in a draft, or a KV
+        connector has no way to follow the pages to the window pool, so the engine keeps
         one pool for them. The answer is logged only for a model that has
         sliding layers.
         """
@@ -532,7 +533,10 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                     continue
                 sliding += 1
                 windows.add(int(window))
-                if type(module.impl) is not PagedAttentionImpl:
+                if (
+                    type(module.impl) is not PagedAttentionImpl
+                    and not module.impl.follows_swa_window_pool
+                ):
                     refusal = refusal or (
                         f"{type(module.impl).__name__} lays out its own KV"
                     )

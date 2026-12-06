@@ -33,8 +33,10 @@ from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
 with atom_without_aiter() as load:
     aiter_attention = load("atom.model_ops.attentions.aiter_attention")
     attention_mha = load("atom.model_ops.attention_mha")
+    muse_attention = load("atom.models.muse_spark_attention")
 Builder = aiter_attention.AiterAttentionMetadataBuilder
 PagedAttentionImpl = attention_mha.PagedAttentionImpl
+MuseSparkPagedAttention = muse_attention.MuseSparkPagedAttention
 
 GIB = 1 << 30
 
@@ -241,6 +243,69 @@ def test_what_the_pool_declines(model, cfg, reason, caplog):
     assert window == 0 and reason in why
     assert [s.pool for s in builder.sub_pool_specs()] == [Pool.PAGE]
     assert not any(aiter_attention._is_swa_geometry(g) for g in builder.row_counts())
+
+
+def _muse_spark():
+    """46 sliding layers of 2048 tokens and 16 full-attention ones, 16 KV heads
+    of 64 (`muse_spark.py`), all on the Muse paged-attention class."""
+    full = set(range(3, 62, 4)) | {61}
+    return _Model(
+        [
+            _layer(
+                i,
+                window=None if i in full else 2048,
+                heads=16,
+                cls=MuseSparkPagedAttention,
+            )
+            for i in range(62)
+        ]
+    )
+
+
+def test_a_subclass_that_follows_its_pages_gets_the_window_pool():
+    assert not PagedAttentionImpl.follows_swa_window_pool
+    assert MuseSparkPagedAttention.follows_swa_window_pool
+    followed = type("Follows", (PagedAttentionImpl,), {"follows_swa_window_pool": True})
+    builder = _builder(
+        _Model([_layer(0, window=128, cls=followed), _layer(1, window=None)])
+    )
+    assert builder._swa_pool_decision() == (128, None)
+    # a subclass of it that does not say so is declined like any other
+    inherits = type("Inherits", (PagedAttentionImpl,), {})
+    builder = _builder(
+        _Model([_layer(0, window=128, cls=inherits), _layer(1, window=None)])
+    )
+    assert "Inherits lays out its own KV" in builder._swa_pool_decision()[1]
+
+
+@pytest.mark.parametrize("kv_cache_dtype", ["bf16", "fp8"])
+def test_a_muse_spark_shaped_model_gets_a_window_pool(kv_cache_dtype):
+    builder = _builder(
+        _muse_spark(), kv_cache_dtype=kv_cache_dtype, max_model_len=32768
+    )
+    assert builder._swa_pool_decision() == (2048, None)
+    counts = builder.row_counts()
+    [swa] = [g for g in counts if aiter_attention._is_swa_geometry(g)]
+    assert (swa.num_kv_heads, swa.head_dim, counts[swa]) == (16, 64, 46)
+    assert counts[KvGeometry(16, 64, None)] == 16
+    [paged, window] = builder.sub_pool_specs()
+    off = _builder(
+        _muse_spark(),
+        kv_cache_dtype=kv_cache_dtype,
+        max_model_len=32768,
+        swa_window_kv_pool=False,
+    )
+    # 62 layers of a block become 16: the same budget buys 3.9x the blocks
+    assert page_entry_bytes(off.sub_pool_specs()) == pytest.approx(
+        62 / 16 * page_entry_bytes([paged])
+    )
+    assert window.pool is Pool.STATE
+
+
+def test_a_muse_spark_block_the_kernel_does_not_read_is_declined():
+    builder = _builder(_muse_spark(), block_size=64, max_model_len=32768)
+    builder.block_ratio = 4
+    assert "kernel" in builder._swa_pool_decision()[1]
 
 
 def test_a_block_that_is_not_the_kernels_block_is_declined():
