@@ -16,10 +16,10 @@ and runs this file through its pytest block for the ones that do post.
 Usage: python3 -m pytest .claude/skills/review-pr/_notify_test.py
 """
 
+import importlib.util
 import io
 import json
 import sys
-import types
 from pathlib import Path
 
 import pytest
@@ -34,10 +34,10 @@ URL = f"https://api.github.com/repos/{REPO}/issues/{PR}/comments"
 def load():
     if str(HERE) not in sys.path:
         sys.path.insert(0, str(HERE))
-    mod = types.ModuleType("_notify_under_test")
-    mod.__file__ = str(SRC)
-    src = compile(SRC.read_text(encoding="utf-8"), str(SRC), "exec")
-    exec(src, mod.__dict__)  # noqa: S102 - deliberate: exec the shipping file
+    # The shipping file, imported under a name of its own (watchdog_test.py's load).
+    spec = importlib.util.spec_from_file_location("_notify_under_test", SRC)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
     return mod
 
 
