@@ -335,3 +335,20 @@ def test_latent_view_reaches_only_view_taking_experts(make_block, takes_views):
     assert latent.is_contiguous() is not takes_views
     block.moe.front_proj.merged_weight = None
     torch.testing.assert_close(expected, block.moe(x), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("rows", [4095, 4096])
+def test_front_merge_stops_at_the_row_bound(make_block, modules, rows):
+    """The merged GEMM runs below `_FRONT_MERGE_MAX_ROWS` only; at the bound
+    and above, the three split projections give the same output."""
+    block = make_block(tp=2)
+    block.load()
+    moe = block.moe
+    assert modules.kimi._FRONT_MERGE_MAX_ROWS == 4096
+    x = torch.randint(-2, 3, (rows, 16)).bfloat16()
+    block.gemms.clear()
+    actual = moe(x)
+    used = any(w is moe.front_proj.merged_weight for w in block.gemms)
+    assert used == (rows < 4096)
+    moe.front_proj.merged_weight = None
+    torch.testing.assert_close(actual, moe(x), rtol=0, atol=0)

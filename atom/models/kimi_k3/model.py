@@ -394,13 +394,19 @@ class MergedBF16Linears(nn.Module):
         return y.split([linear.weight.shape[0] for linear in self.linears()], dim=-1)
 
 
+# At this many rows and above the merged front GEMM measured slower than the
+# three split GEMMs (8.9K-token prefill +0.55% TTFT, gfx950 TP8), so they run apart.
+_FRONT_MERGE_MAX_ROWS = 4096
+
+
 def _front_merged(moe: nn.Module, hidden_states: torch.Tensor) -> bool:
-    """Whether `moe.front_proj` merged its BF16 linears for this input."""
+    """Whether to run this input through `moe.front_proj`'s merged GEMM."""
     front = moe.front_proj
     return (
         front is not None
         and front.merged_weight is not None
         and hidden_states.dtype == torch.bfloat16
+        and hidden_states.shape[0] < _FRONT_MERGE_MAX_ROWS
     )
 
 
