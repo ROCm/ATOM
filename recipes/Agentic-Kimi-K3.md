@@ -282,7 +282,6 @@ if [[ "${ENABLE_LMCACHE}" == "1" ]]; then
   export LMCACHE_NUMA_MODE="${LMCACHE_NUMA_MODE:-auto}"
   export ATOM_NUMA_BIND="${ATOM_NUMA_BIND:-1}"
   export ATOM_NUMA_NODE="${ATOM_NUMA_NODE:-0,0,0,0,1,1,1,1}"
-  export ATOM_AUTO_NUMA_BIND="${ATOM_AUTO_NUMA_BIND:-0}"
   export OFFLOAD_PROFILE="${OFFLOAD_PROFILE:-1}"
   export OFFLOAD_GPU_STAGING_CHUNKS="${OFFLOAD_GPU_STAGING_CHUNKS:-32}"
   ATOM_CMD+=(--kv-transfer-config '{"kv_connector":"lmcache_offload","kv_role":"offload"}')
@@ -344,9 +343,9 @@ the demand rung, which changes STATE pool occupancy and prefix reuse in the
 linear-attention layers — most visibly on the long-context AgentX trace,
 where prompts run to several hundred thousand tokens.
 
-`ATOM_AUTO_NUMA_BIND` (ATOM default `1`, recipe `0`) is the matching knob on
-the LMCache concurrencies: auto-binding is disabled so the explicit
-`ATOM_NUMA_NODE=0,0,0,0,1,1,1,1` mapping is what takes effect.
+On the LMCache concurrencies the recipe pins the explicit
+`ATOM_NUMA_NODE=0,0,0,0,1,1,1,1` mapping (by local GPU index), which takes
+precedence over the node ATOM detects from each GPU's PCI address.
 
 ### Use GPU prefix caching without LMCache
 

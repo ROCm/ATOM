@@ -21,6 +21,7 @@ ATOM (AiTer Optimized Model) wraps AITER kernels with model-level abstractions f
 | `FusedMoE` | `moe.py` | `aiter.fused_moe.fused_moe`, `asm_moe` | Mixture of experts |
 | `RMSNorm` | `layernorm.py` | `rmsnorm2d_fwd`, `rmsnorm2d_fwd_with_add`, `fused_add_rmsnorm_pad` | RMS normalization |
 | `LayerNorm` | `layernorm.py` | `layernorm2d_fwd`, `layernorm2d_fwd_with_add` | Layer normalization |
+| `GemmaRMSNorm` (per_1x32 FP8 mode) | `layernorm.py`, `gemma_rmsnorm_mxfp8.py` | Triton `_gemma_rmsnorm_mxfp8_kernel` | Gemma RMSNorm (`x * (1 + w)`, optional residual add) writing the MXFP8 input (E4M3 values, an E8M0 scale per 32 columns) of the native 1x32 FP8 linear it feeds; opted into with `mxfp8_out=True` and a per_1x32 FP8 quant config (a DSpark draft passes `mxfp8_input_config(linear)`); a per_1x32 config alone keeps the bf16 norm |
 | `SiluAndMul` | `activation.py` | `aiter.silu_and_mul` | SiLU gated activation |
 | `VocabParallelEmbedding` | `embed_head.py` | `F.embedding` + TP all-reduce | Vocab embedding |
 | `ParallelLMHead` | `embed_head.py` | `tgemm.mm` + `tensor_model_parallel_all_gather` | LM output head |
@@ -294,7 +295,7 @@ The ASM MoE path (`asm_moe` from `aiter.fused_moe_bf16_asm`) is used by FP8 meth
 
 `rocm_aiter_topk_softmax` runs `triton_topk_softmax` instead (bit-identical) in launches of up to `triton_topk_softmax_rows` rows: 20 per CU on gfx950, for the shapes it takes. Under an `HSA_CU_MASK` set outside ATOM, export `CU_NUM` (the CUs it leaves) at process start: the cutoff counts AITER's cached `get_cu_num()`, which ignores the mask.
 
-**Shared expert fusion:** When `is_rocm_aiter_fusion_shared_expert_enabled()` returns `True`, the top-k buffers are extended with shared expert IDs appended after routed expert IDs. This allows shared expert computation to be fused into the same MoE kernel call. The metadata is initialized via `init_aiter_topK_meta_data()`. Under DP attention with MoRI EP, fusion is wired up only for MXFP4 / NVFP4 routed experts; FP8 MoE models such as DeepSeek-V3 must run with `ATOM_FUSE_SHARED_EXPERT=0`, or `FusedMoE` raises `NotImplementedError`.
+**Shared expert fusion:** When `is_rocm_aiter_fusion_shared_expert_enabled()` returns `True`, the top-k buffers are extended with shared expert IDs appended after routed expert IDs. This allows shared expert computation to be fused into the same MoE kernel call. The metadata is initialized via `init_aiter_topK_meta_data()`. On a layer EPLB places, the shared expert is fused as a routed expert. Without EPLB, DP + EP on MegaMoE's MoRI dispatch (MoRI v2 with stage 1 not fused, see `ATOM_MEGA_STAGE1_FUSED`) keeps the shared expert separate whatever `ATOM_FUSE_SHARED_EXPERT` says: that dispatch gives wrong output for `LOCAL_REPLICA` shared-expert rows ([ROCm/aiter#8734](https://github.com/ROCm/aiter/issues/8734)); with EPLB on, `FusedMoE` refuses a layer EPLB does not place there, since it would get such rows: use the compact dispatch or run without EPLB. The compact dispatch follows the switch. Under MoRI v1, fusion is wired up only for MXFP4 / NVFP4 routed experts; FP8 MoE models such as DeepSeek-V3 must run with `ATOM_FUSE_SHARED_EXPERT=0`, or `FusedMoE` raises `NotImplementedError`.
 
 ### `FusedMoEParallelConfig`
 
@@ -621,6 +622,7 @@ ATOM uses fused kernels to reduce memory traffic by combining multiple operation
 | `linear.py` | `LinearBase`, `ColumnParallelLinear`, `RowParallelLinear`, `QKVParallelLinear`, `MergedColumnParallelLinear`, `ReplicatedLinear`, `MergedReplicatedLinear` |
 | `activation.py` | `SiluAndMul` with fused FP8/MXFP4 quantization |
 | `layernorm.py` | `RMSNorm`, `LayerNorm` with fused allreduce/quant/pad variants |
+| `gemma_rmsnorm_mxfp8.py` | `gemma_rmsnorm_mxfp8`: Gemma RMSNorm -> MXFP8, `GemmaRMSNorm`'s per_1x32 FP8 fused-quant mode |
 | `base_attention.py` | Top-level `Attention` dispatcher with custom op registration |
 | `attention_mha.py` | MHA implementation: prefill (flash), decode (ASM/Triton paged attention) |
 | `attention_mla.py` | `MLAAttention`, `MLAModules` — DeepSeek MLA with compressed KV |

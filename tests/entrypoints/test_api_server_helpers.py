@@ -1124,10 +1124,93 @@ def test_engine_routes_are_the_management_endpoints():
         "/kv_transfer_info",
         "/kv_event_sources",
         "/server_info",
+        "/model_weight/load",
+        "/model_weight/stop",
+        "/model_weight/restore",
+        "/model_weight/status",
         "/start_profile",
         "/stop_profile",
         "/offload/lookups",
     }
+
+
+def test_model_weight_routes_answer_what_the_launchs_daemon_says(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from atom.model_loader.weight_cache import session
+
+    asked = []
+
+    def change_weights(cmd, model, said):
+        # What the daemon answers a `restore` with.
+        said.update(undone=["EPLB"], storages_differed=0, bytes_rewritten=0)
+        asked.append((cmd, model))
+        return []
+
+    monkeypatch.setattr(session, "change_weights", change_weights)
+    client = TestClient(api_server.app)
+    reply = client.post("/model_weight/restore").json()
+    assert reply["success"] and reply["undone"] == ["EPLB"]
+    assert (reply["storages_differed"], reply["bytes_rewritten"]) == (0, 0)
+    assert client.post("/model_weight/stop").json()["success"]
+    assert asked == [("restore", None), ("stop", None)]  # each route its own
+    del asked[:]
+    # Not a body that names a checkpoint: refused in the routes' own form.
+    for body in (b"not json", b"[]", b'{"model_path": 3}'):
+        reply = client.post("/model_weight/load", content=body)
+        assert reply.status_code == 400 and reply.json()["success"] is False
+    assert not asked
+    reply = client.post("/model_weight/load", json={"model_path": "/b"})
+    assert reply.status_code == 200 and reply.json()["success"]
+    assert asked == [("load", "/b")]
+    # Why the daemon did not load it is the answer, e.g. a server with a KV
+    # connector, which takes no other weights: a refusal, 400, and the servers
+    # are as they were.
+    why = ["a server that has the weights cannot take others:", "a KV connector"]
+    answered = {"stopped": False, "unfollowed": False, "failed": False}
+
+    def not_done(cmd, model, said):
+        said.update(answered)
+        return why
+
+    monkeypatch.setattr(session, "change_weights", not_done)
+    refused = {"success": False, "message": "\n".join(why)}
+    reply = client.post("/model_weight/load", json={"model_path": "/b"})
+    assert reply.status_code == 400
+    assert reply.json() == {**refused, "stopped": False, "server_not_resumed": False}
+    # Not done after it began is no refusal: 500, and which servers serve
+    # nothing until a load, as `status` says it.
+    answered.update(stopped=True, unfollowed=True, failed=True)
+    for route, body in (("load", {"model_path": "/b"}), ("restore", {}), ("stop", {})):
+        reply = client.post(f"/model_weight/{route}", json=body)
+        assert reply.status_code == 500
+        assert reply.json() == {**refused, "stopped": True, "server_not_resumed": True}
+    # Another stop or load under way is a conflict, to ask again: 409.
+    answered.clear()
+    answered.update(busy=True)
+    reply = client.post("/model_weight/stop")
+    assert reply.status_code == 409 and reply.json() == refused
+    # A daemon that cannot be asked says nothing of its servers: 503, as
+    # `status` answers then.
+    answered.clear()
+    answered.update(unreachable=True)
+    reply = client.post("/model_weight/stop")
+    assert reply.status_code == 503 and reply.json() == refused
+    # A server whose weights are no daemon's: a refusal.
+    answered.clear()
+    reply = client.post("/model_weight/stop")
+    assert reply.status_code == 400 and reply.json() == refused
+    # A daemon that has gone is no server error of this route's.
+    gone = {"error": "the daemon does not answer: FileNotFoundError()"}
+    monkeypatch.setattr(session, "weights_status", lambda: gone)
+    reply = client.get("/model_weight/status")
+    assert reply.status_code == 503 and reply.json() == gone
+    monkeypatch.setattr(session, "weights_status", lambda: None)
+    assert client.get("/model_weight/status").status_code == 404
+    held = {"model_path": "/c", "stopped": False, "servers": 1}
+    monkeypatch.setattr(session, "weights_status", lambda: held)
+    reply = client.get("/model_weight/status")
+    assert reply.status_code == 200 and reply.json() == held
 
 
 _APPLIED = {"applied": True, "enabled": False}
@@ -1251,6 +1334,25 @@ def test_health_is_unavailable_once_a_frontend_worker_dies(monkeypatch):
     dead.append(2)
     reply = client.get("/health")
     assert reply.status_code == 503 and "[2]" in reply.json()["detail"]
+
+
+def test_health_is_unavailable_once_the_weights_are_lost(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(
+        api_server,
+        "engine",
+        SimpleNamespace(core_mgr=SimpleNamespace(is_healthy=lambda: True)),
+    )
+    lost = []
+    session = api_server.weight_session
+    monkeypatch.setattr(session, "lost", lambda: lost[0] if lost else None)
+    client = TestClient(api_server.app)
+    assert client.get("/health").status_code == 200
+    # Stopped by its weight cache daemon, which then went: it serves no more.
+    lost.append("its weight cache daemon has gone")
+    reply = client.get("/health")
+    assert reply.status_code == 503 and "has gone" in reply.json()["detail"]
 
 
 def test_hub_flush_runs_even_when_the_local_flush_fails():
