@@ -84,6 +84,7 @@ def test_builder_plans_with_its_granularity(monkeypatch, local_heads, expected):
     seen = _capture(monkeypatch, aiter_mla)
     builder = object.__new__(aiter_mla.AiterMLAMetadataBuilder)
     builder.dcp_sparse_prefill_nonps = False
+    builder.dcp_world_size = 1
     builder.block_size = 1
     builder.dtype_q = builder.dtype_kv = BF16
     builder._sparse_prefill_kv_granularity = 4096
