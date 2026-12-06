@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
+from atom.model_engine.per_request_state import STATE_MODEL_TYPES
 from atom.model_ops.attentions.mha_kv_pool import MhaKvPool
 from atom.model_ops.attentions.pool_layout.paged_state_copy import plan_segmented_copy
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import Pool
@@ -653,7 +654,9 @@ def test_checkpoint_addresses_are_each_units_regions_by_address(
     assert (descriptor.numpy() == want).all()
 
 
-def _config(arch="DSparkMiniMaxDraftModel", window=4096, *, on=True):
+def _config(
+    arch="DSparkMiniMaxDraftModel", window=4096, *, on=True, model_type="minimax_m3"
+):
     """An M3.1 TP1 config with a DSpark draft; ``on``: `draft_window_state`."""
     draft = SimpleNamespace(
         architectures=[arch], sliding_window=window, num_key_value_heads=4
@@ -667,13 +670,28 @@ def _config(arch="DSparkMiniMaxDraftModel", window=4096, *, on=True):
         enable_rapidserve=False,
         kv_transfer_config={},
         decode_context_parallel_size=1,
-        hf_config=SimpleNamespace(architectures=["MiniMaxM3ForCausalLM"]),
+        hf_config=SimpleNamespace(
+            architectures=["MiniMaxM3ForCausalLM"], model_type=model_type
+        ),
     )
 
 
 def test_the_m31_draft_keeps_its_window_as_state_when_asked():
     assert dw.draft_window(_config()) == M31
     assert dw.draft_window_refusal(_config()) is None
+
+
+def test_a_prefill_rebuilds_the_state_by_writing_the_ring():
+    assert dw.state_rebuild_tokens(_config()) == M31.ring_tokens
+    assert dw.state_rebuild_tokens(_config(on=False)) == 0
+
+
+@pytest.mark.parametrize("model_type", sorted(STATE_MODEL_TYPES))
+def test_a_target_holding_its_own_state_rebuilds_none(model_type):
+    """A fresh slot holds none of the target's history."""
+    config = _config(model_type=model_type)
+    assert dw.draft_window(config) == M31
+    assert dw.state_rebuild_tokens(config) == 0
 
 
 def test_the_draft_keeps_its_pages_by_default():

@@ -86,10 +86,23 @@ class SendProcessSpec:
     num_slots: int = 0
 
 
-def export_views(views: dict[int, torch.Tensor]) -> tuple[bytes, list]:
+def _ipc_handle(base: int, handles: dict[int, bytes]) -> bytes:
+    """``base``'s IPC handle, asked of HIP once per allocation: the send process
+    maps a handle once (`_open`), so every region of one allocation must name it
+    by the same bytes."""
+    from atom.mono.runtime.hip_ipc import get_ipc_handle
+
+    if base not in handles:
+        handles[base] = get_ipc_handle(base)
+    return handles[base]
+
+
+def export_views(
+    views: dict[int, torch.Tensor], handles: dict[int, bytes] | None = None
+) -> tuple[bytes, list]:
     """The IPC handle of the one allocation every view lies in, and each view's
-    place in it."""
-    from atom.mono.runtime.hip_ipc import get_allocation_base, get_ipc_handle
+    place in it; ``handles`` keeps one handle per allocation across exports."""
+    from atom.mono.runtime.hip_ipc import get_allocation_base
 
     ends = [(v.data_ptr(), v.data_ptr() + v.numel() - 1) for v in views.values()]
     bases = {get_allocation_base(p) for end in ends for p in end}
@@ -102,14 +115,16 @@ def export_views(views: dict[int, torch.Tensor]) -> tuple[bytes, list]:
     placed = [
         (i, v.data_ptr() - base, tuple(v.shape)) for i, v in sorted(views.items())
     ]
-    return get_ipc_handle(base), placed
+    return _ipc_handle(base, {} if handles is None else handles), placed
 
 
-def export_slot_regions(regions) -> list[tuple[bytes, int, int, int]]:
+def export_slot_regions(
+    regions, handles: dict[int, bytes] | None = None
+) -> list[tuple[bytes, int, int, int]]:
     """Each slot region as (its allocation's IPC handle, offset, total, unit bytes)."""
-    from atom.mono.runtime.hip_ipc import get_allocation_base, get_ipc_handle
+    from atom.mono.runtime.hip_ipc import get_allocation_base
 
-    handles: dict[int, bytes] = {}
+    handles = {} if handles is None else handles
     placed = []
     for r in regions:
         base = get_allocation_base(r.base_addr)
@@ -117,9 +132,14 @@ def export_slot_regions(regions) -> list[tuple[bytes, int, int, int]]:
             raise RuntimeError(
                 "ATOM_PD_SEND_PROCESS needs each slot region inside one allocation"
             )
-        if base not in handles:
-            handles[base] = get_ipc_handle(base)
-        placed.append((handles[base], r.base_addr - base, r.total_bytes, r.unit_bytes))
+        placed.append(
+            (
+                _ipc_handle(base, handles),
+                r.base_addr - base,
+                r.total_bytes,
+                r.unit_bytes,
+            )
+        )
     return placed
 
 
@@ -128,7 +148,8 @@ def start(
 ) -> StageLink:
     """Spawn ``stage``'s send process over ``views`` and its ``slot_regions``, and
     wait until it serves."""
-    handle, placed = export_views(views)
+    handles: dict[int, bytes] = {}
+    handle, placed = export_views(views, handles)
     state = {key: getattr(stage, key) for key in STATE_KEYS}
     return StageLink(
         SendProcessSpec(
@@ -136,7 +157,7 @@ def start(
             handle,
             placed,
             f"pd-send-pp{stage.pp_rank}",
-            export_slot_regions(slot_regions),
+            export_slot_regions(slot_regions, handles),
             num_slots,
         )
     )

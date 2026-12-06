@@ -112,6 +112,19 @@ def draft_window(config: Any) -> DraftWindow | None:
     return window
 
 
+def state_rebuild_tokens(config: Any) -> int:
+    """Positions a prefill writes to rebuild a request's whole state on a fresh
+    slot (`Config.state_rebuild_tokens`), or 0. The ring only when it is all the
+    state: a target holding its own (`STATE_MODEL_TYPES`) needs its history
+    restored, which no prefill from a fresh slot writes."""
+    from atom.model_engine.per_request_state import STATE_MODEL_TYPES
+
+    window = draft_window(config)
+    if window is None or config.hf_config.model_type in STATE_MODEL_TYPES:
+        return 0
+    return window.ring_tokens
+
+
 def draft_window_refusal(config: Any) -> str | None:
     """Why `config` cannot keep its draft's window as per-request state, or None."""
     if windowed_draft(config) is None:
@@ -152,4 +165,10 @@ def draft_window_refusal(config: Any) -> str | None:
     return None
 
 
-__all__ = ["DraftWindow", "draft_window", "draft_window_refusal", "windowed_draft"]
+__all__ = [
+    "DraftWindow",
+    "draft_window",
+    "draft_window_refusal",
+    "state_rebuild_tokens",
+    "windowed_draft",
+]

@@ -3580,10 +3580,9 @@ class Config:
 
             self.state_replay_tokens = state_replay_tokens(self)
 
-        from atom.spec_decode.draft_window import draft_window
+        from atom.spec_decode.draft_window import state_rebuild_tokens
 
-        ring = draft_window(self)
-        self.state_rebuild_tokens = 0 if ring is None else ring.ring_tokens
+        self.state_rebuild_tokens = state_rebuild_tokens(self)
 
         self._validate_mixed_prefill_decode()
 

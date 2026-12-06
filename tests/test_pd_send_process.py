@@ -171,7 +171,7 @@ def created_state(h, monkeypatch):
     stage._side_channel_port = free_port()
     stage._transfers_state = False
     specs = []
-    monkeypatch.setattr(sp, "export_views", lambda views: (b"", []))
+    monkeypatch.setattr(sp, "export_views", lambda views, handles=None: (b"", []))
     monkeypatch.setattr(sp, "StageLink", specs.append)
     sp.start(stage, dict(enumerate(h.src_views)))
     return specs[0].state
@@ -608,6 +608,50 @@ def test_a_view_outside_the_pool_allocation_is_refused(where, pool):
     views = {0: memory[0:1024].view(4, 1, 256), 1: stray}
     with pytest.raises(RuntimeError, match="inside one allocation"):
         sp.export_views(views)
+
+
+def test_slot_regions_in_the_pool_allocation_reuse_its_handle_and_mapping(
+    pool, monkeypatch
+):
+    memory, _ = pool
+    base = memory.data_ptr()
+    asked, opens = [], []
+    get_handle, open_handle = hip_ipc.get_ipc_handle, hip_ipc.open_ipc_handle
+    monkeypatch.setattr(
+        hip_ipc, "get_ipc_handle", lambda b: asked.append(b) or get_handle(b)
+    )
+    monkeypatch.setattr(
+        hip_ipc, "open_ipc_handle", lambda h: opens.append(h) or open_handle(h)
+    )
+    handles: dict[int, bytes] = {}
+    handle, placed = sp.export_views({0: memory[0:1024].view(4, 1, 256)}, handles)
+    regions = [
+        SimpleNamespace(base_addr=base + 2048, total_bytes=1024, unit_bytes=256),
+        SimpleNamespace(base_addr=base + 3072, total_bytes=512, unit_bytes=128),
+    ]
+    slots = sp.export_slot_regions(regions, handles)
+    assert slots == [(handle, 2048, 1024, 256), (handle, 3072, 512, 128)]
+    assert asked == [base]
+    spec = sp.SendProcessSpec(
+        {"_cuda_device": 0}, handle, placed, "pd-send-pp0", slots, 2
+    )
+    opened: dict[bytes, int] = {}
+    sp._open_views(spec, opened)
+    assert sp._open_slot_regions(spec, opened) == [
+        (base + 2048, 1024, 256),
+        (base + 3072, 512, 128),
+    ]
+    assert opens == [handle]
+
+
+def test_a_slot_region_past_its_allocation_is_refused(pool):
+    memory, size = pool
+    size["bytes"] = 3072
+    region = SimpleNamespace(
+        base_addr=memory.data_ptr() + 2048, total_bytes=2048, unit_bytes=256
+    )
+    with pytest.raises(RuntimeError, match="each slot region inside one allocation"):
+        sp.export_slot_regions([region])
 
 
 @pytest.mark.parametrize("views", ["one short", "one extra", "renumbered"])
