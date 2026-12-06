@@ -683,16 +683,18 @@ def layer_part(E, Ly, part):
             hx.bar_lds()   # (nsw5) t0's count ends with acquire_se; no storecnt drain here (push_row's puts' acknowledgements)
         pld5 = FS.post_loads(dict(t=tq5, b=b, R=fptr(fp, "Rout"), pre=fptr(fp, "npre"), post=fptr(fp, "npost"),
                                   comb=fptr(fp, "ncomb")), TR)
+        xs_ = fx.Float32(0.0)
         if b < FS.NOWN:   # (J) the owner's 32 cols of y2 from the 4 ranks' row partials
             if Ly + 1 < LEND:   # (afpf) TP2 in flight: the next layer's FFN mix weights of this owner's cols -> L2
                 pf_rows(ltab(fp, Ly + 1, "fnh")() + i64((b // 2) * 128), D.HID * 2, FS.NMIX * 4, 128, t)
                 pf_rows(ltab(fp, Ly + 1, "fnl")() + i64((b // 2) * 128), D.HID * 2, FS.NMIX * 4, 128, t)
-            MS.recv_owner(dict(t=t, b=b, rank=rank, recv=c["recv"], ytgt=fptr(fp, "y2"), ylds=sm + FLO + Y2L), par * 2 + 1, hx.epoch32(tep, Ly, 0), TR)   # (S3 epz)
-        hx.bar_lds()   # (nsw) LDS only: push_row's puts need no local drain (the next publish drains them)
+            xs_ = MS.recv_owner_s(dict(t=t, b=b, rank=rank, recv=c["recv"]), par * 2 + 1, hx.epoch32(tep, Ly, 0), TR)   # (streaming)
+        if b >= FS.NOWN:
+            hx.bar_lds()   # (nsw) LDS only: push_row's puts need no local drain (the next publish drains them)
 
         # ---- the attention mHC post of layer Ly + 1 in the 160 owners (-> apflag of Ly + 1); the last layer: xh
         if b < FS.NOWN:
-            FS.ffn_post_owner(dict(t=tq5, b=b, w=tq5 // 32, l=tq5 % 32, sm=sm + FLO, y=fptr(fp, "y2"), ylds=sm + FLO + Y2L,
+            FS.ffn_post_owner(dict(t=tq5, b=b, w=tq5 // 32, l=tq5 % 32, sm=sm + FLO, y=fptr(fp, "y2"), xv=xs_,
                                    R=fptr(fp, "Rout"), Rout=fptr(fp, "aRout"), x1g=plog(X1A),
                                    pre=fptr(fp, "npre"), post=fptr(fp, "npost"), comb=fptr(fp, "ncomb"), pld=pld5,
                                    part2=plog(P2A), cnt=lc + i64(S.LCB + ATT_POST), pflag=apnfl, ptag=apntg,

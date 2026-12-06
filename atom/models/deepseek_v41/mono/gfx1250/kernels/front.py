@@ -983,7 +983,9 @@ def ffn_post_owner(c, TR):
         pp = [F32(0.0)] * 4
         cm = [[F32(1.0 if h == j else 0.0) for j in range(4)] for h in range(4)]
     else:
-        if fx.const_expr("ylds" in c):   # (seam) y2 from recv_owner's LDS copy (this CTA's 32 cols)
+        if fx.const_expr("xv" in c):   # (streaming) y2 straight from the polling lane's registers
+            x = c["xv"]
+        elif fx.const_expr("ylds" in c):   # (seam) y2 from recv_owner's LDS copy (this CTA's 32 cols)
             x = hx.lload(c["ylds"] + (r * OC + t % OC) * 2, BF16).to(F32)
         else:
             x = hx.gload(c["y"] + i64(r * H + cc) * 2, BF16).to(F32)

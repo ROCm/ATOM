@@ -1363,6 +1363,41 @@ def recv_owner(c, region, tag, TR):
                 hx.stx_dev(c["ytgt"] + (i64(r) * H + i64(b * 32 + 4 * q + 2 * h)) * 2, wq)
 
 
+@ASTRewriter.transform
+def recv_owner_s(c, region, tag, TR):
+    """(streaming) lane t of row wave r = t // 32 (column col = t % 32 of the owner's 32): polls the 8 ranks' words of its own column group, sums in rank order -> x (f32 of the bf16 y2), no LDS."""
+    t, b, rank = c["t"], c["b"], c["rank"]
+    x = F32(0.0)
+    if t < TR * 32:
+        r = t // 32
+        col = t % 32
+        q = col // 4
+        e = col % 4
+        slot = (r * NRC + b // 4) * 32 + 8 * (b % 4) + q
+        gps = [c["recv"][rank] + (i64((region * D.TP) * TP_TG) + i64(o * TP_TG) + i64(slot)) * 16 for o in range(D.TP)]
+        t0 = hx.clock()
+        got = [hx.gload(gp, I32, 4, nt=True) for gp in gps]
+        bad = I32(0)
+        for o in range_constexpr(D.TP):
+            bad = bad | ((got[o][1] != tag) | (got[o][3] != tag)).select(I32(1), I32(0))
+        st = I32(0)
+        while (bad != 0) & (hx.clock() - t0 < fx.Int64(hx.POLL_TICKS)) & (st == fx.Int32(0)):
+            hx.s_sleep(0)
+            st = hx._stop_due(st, t0)
+            got = [hx.gload(gp, I32, 4, nt=True) for gp in gps]
+            bad = I32(0)
+            for o in range_constexpr(D.TP):
+                bad = bad | ((got[o][1] != tag) | (got[o][3] != tag)).select(I32(1), I32(0))
+        hx._stop_mark((bad != 0) & (st == fx.Int32(0)))
+        sm_ = F32(0.0)
+        for o in range_constexpr(D.TP):
+            wv = (e < 2).select(got[o][0], got[o][2])
+            v = ((e % 2) == 0).select((wv << 16).bitcast(F32), (wv & I32(-65536)).bitcast(F32))
+            sm_ = sm_ + v
+        x = sm_.to(BF16).to(F32)
+    return x
+
+
 def _pk_bf2(a, b):
     """Two bf16-exact f32 (silu_clamp's outputs) as one bf16 pair word (a low)."""
     return a.to(BF16).bitcast(fx.Int16).to(I32) & 0xFFFF | (b.to(BF16).bitcast(fx.Int16).to(I32) << 16)
