@@ -576,6 +576,10 @@ t "skill prose does not pollute a real-code diff" \
 # advice: the token was fine and a quota was empty, which resets on a clock.
 suite "a dead fetch names the cause the runner can act on" bash "$S/_fetchfail_test.sh" "$S"
 
+# A replay's raw API records are dated after its head, so no agent may be handed them: they
+# live outside WORK, and go with fetch.sh however it ends.
+suite "a replay's raw records never outlive fetch.sh" bash "$S/_fetchraw_test.sh" "$S"
+
 # A replay must not hand its agents the answer: the repository they work in holds only what
 # the replayed head and the base tip of that time reach -- no later main, no branch carrying
 # the fix, no tag, no FETCH_HEAD -- and the skill without its regression cases. And whether

@@ -73,10 +73,12 @@ BASE_REF_PATH=$(python3 -c \
 # go to a directory outside WORK that _asof.py reads and this script removes, so no agent
 # is handed them.
 if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
-  RAW=$(mktemp -d "${TMPDIR:-/tmp}/review-pr-raw-XXXXXX")
   printf '%s\n' "$ATOM_REVIEW_HEAD" | grep -qE '^[0-9a-f]{40}$' || {
     echo "ATOM_REVIEW_HEAD must be a full 40-hex commit sha, not '$ATOM_REVIEW_HEAD'" >&2
     exit 1; }
+  RAW=$(mktemp -d "${TMPDIR:-/tmp}/review-pr-raw-XXXXXX")
+  # Gone however this script ends -- a failed step's exit included.
+  trap 'rm -rf "$RAW"' EXIT
   BASE_TIP=$(gh api "repos/$REPO/branches/$BASE_REF_PATH" --jq .commit.sha) \
     || { echo "cannot read the tip of PR #$PR's base branch '$BASE_REF'" >&2; exit 1; }
   MERGED=$(python3 -c \
@@ -116,8 +118,7 @@ if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
       || { echo "cannot read issue #$ISSUE's timeline, so not its title at that head" >&2; exit 1; }
   fi
   python3 "$SKILLS_ROOT/review-pr/_asof.py" rewrite "$WORK" "$RAW" "$ATOM_REVIEW_HEAD" \
-    "$PROJECT_ROOT" "$BASE_TIP" || { rm -rf "$RAW"; exit 1; }
-  rm -rf "$RAW"
+    "$PROJECT_ROOT" "$BASE_TIP" || exit 1
   AS_OF_BASE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["baseRefOid"])' \
     "$WORK/pr_meta.json")
   # pr.diff: git's, from the merge base to the replayed head (replay_diff).
