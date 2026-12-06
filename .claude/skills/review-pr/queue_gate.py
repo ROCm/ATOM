@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Decide whether to accept a review request, and tell the requester what to expect.
 
 The box runs one review at a time and each takes the better part of an hour, so requests queue.
@@ -26,18 +25,23 @@ to the hardcoded owner below.
 import datetime
 import math
 import os
-import _identity
 import sys
 import time
+
+import _identity
 
 # watchdog.py sits next to this file; sys.path[0] is the script's own directory, so this picks
 # up the sibling rather than any installed package of the same name.
 from watchdog import WORKFLOW, GitHub
 
-AVG_REVIEW_MINUTES = 50      # measured: a full review is about this
-MAX_WAIT_HOURS = 8           # refuse beyond this rather than accept it; see below
-NO_RUNNER_MINUTES = 30       # nothing moving for this long, with work waiting, means nobody is taking it
-RECHECK_SECONDS = 60         # before calling a box dead, see whether it was simply between reviews
+AVG_REVIEW_MINUTES = 50  # measured: a full review is about this
+MAX_WAIT_HOURS = 8  # refuse beyond this rather than accept it; see below
+NO_RUNNER_MINUTES = (
+    30  # nothing moving for this long, with work waiting, means nobody is taking it
+)
+RECHECK_SECONDS = (
+    60  # before calling a box dead, see whether it was simply between reviews
+)
 
 # The limit is a wait, not a queue length, because the constraint it answers is a wait: GitHub
 # cancels a job that has been queued for 24 h, silently. Eight hours leaves room for the estimate
@@ -46,7 +50,8 @@ RECHECK_SECONDS = 60         # before calling a box dead, see whether it was sim
 
 def _age_minutes(stamp, now):
     t = datetime.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(
-        tzinfo=datetime.timezone.utc)
+        tzinfo=datetime.timezone.utc
+    )
     return (now - t).total_seconds() / 60.0
 
 
@@ -66,7 +71,7 @@ def tunable(env, name, default):
     except ValueError:
         value = float("nan")
     if not math.isfinite(value) or value <= 0:
-        print("::warning::%s=%r is not a usable number; using %s" % (name, raw, default))
+        print(f"::warning::{name}={raw!r} is not a usable number; using {default}")
         return default
     return value
 
@@ -78,7 +83,9 @@ def survey(api, repo, own_run_id, now):
     for run in api.in_progress_runs(repo, WORKFLOW):
         if run["id"] == own_run_id:
             continue
-        review = next((j for j in api.jobs(repo, run["id"]) if j["name"] == "review"), None)
+        review = next(
+            (j for j in api.jobs(repo, run["id"]) if j["name"] == "review"), None
+        )
         if review is None:
             continue
         if review["status"] == "in_progress":
@@ -105,30 +112,38 @@ def decide(running, waiting, cfg):
 
 
 def _hours(minutes):
-    return "%.0f min" % minutes if minutes < 90 else "%.1f h" % (minutes / 60.0)
+    return f"{minutes:.0f} min" if minutes < 90 else f"{minutes / 60.0:.1f} h"
 
 
 def message(verdict, ahead, eta, owner):
     if verdict == "no-runner":
         return (
-            "⚠️ **" + _identity.login() + "** — %d review(s) have been waiting %s and none has "
+            "⚠️ **"
+            + _identity.login()
+            + f"** — {ahead:d} review(s) have been waiting {_hours(eta)} and none has "
             "started, so the self-hosted runner is not picking up work. It is either down or "
             "wedged; both need the same thing, a look at the box.\n\n"
             "This request was **not queued**, because a job queued behind a stopped runner is "
             "cancelled after 24 h without a word.\n\n"
-            "@%s — please check the runner, then re-comment `atom-bot review`.\n\n"
+            f"@{owner} — please check the runner, then re-comment `atom-bot review`.\n\n"
             "<sub>See `.claude/skills/review-pr/RUNNER-SETUP.md` section 5.</sub>"
-            % (ahead, _hours(eta), owner))
+        )
     if verdict == "too-deep":
         return (
-            "**" + _identity.login() + "** — the box reviews one PR at a time and is **%d deep** right now "
-            "(roughly %s of work ahead).\n\n"
+            "**"
+            + _identity.login()
+            + f"** — the box reviews one PR at a time and is **{ahead:d} deep** right now "
+            f"(roughly {_hours(eta)} of work ahead).\n\n"
             "This request was **not queued**: a job that waits more than 24 h is cancelled "
             "silently, so saying no now is better than losing it later.\n\n"
             "Re-comment `atom-bot review` once the queue is shorter."
-            % (ahead, _hours(eta)))
-    return ("**" + _identity.login() + "** — queued behind %d review(s); expect to start in about %s. "
-            "The box reviews one PR at a time." % (ahead, _hours(eta)))
+        )
+    return (
+        "**"
+        + _identity.login()
+        + f"** — queued behind {ahead:d} review(s); expect to start in about "
+        f"{_hours(eta)}. The box reviews one PR at a time."
+    )
 
 
 def run(api, env, now=None, sleep=time.sleep):
@@ -139,7 +154,11 @@ def run(api, env, now=None, sleep=time.sleep):
         if out:
             with open(out, "a", encoding="utf-8") as fh:
                 fh.write("ok=%s\n" % ("true" if ok else "false"))
-        print("::notice::queue gate: %s -> %s" % (verdict, "run" if ok else "not queued"))
+        print(
+            "::notice::queue gate: {} -> {}".format(
+                verdict, "run" if ok else "not queued"
+            )
+        )
         return ok, verdict
 
     # The bot's own comments (cards, queue notices, failure reports) are issue_comment
@@ -162,9 +181,11 @@ def run(api, env, now=None, sleep=time.sleep):
     # unparseable one, a network error on the way out.
     try:
         now = now or datetime.datetime.now(datetime.timezone.utc)
-        cfg = {"avg_minutes": tunable(env, "AVG_REVIEW_MINUTES", AVG_REVIEW_MINUTES),
-               "max_wait_minutes": tunable(env, "MAX_WAIT_HOURS", MAX_WAIT_HOURS) * 60,
-               "no_runner_minutes": tunable(env, "NO_RUNNER_MINUTES", NO_RUNNER_MINUTES)}
+        cfg = {
+            "avg_minutes": tunable(env, "AVG_REVIEW_MINUTES", AVG_REVIEW_MINUTES),
+            "max_wait_minutes": tunable(env, "MAX_WAIT_HOURS", MAX_WAIT_HOURS) * 60,
+            "no_runner_minutes": tunable(env, "NO_RUNNER_MINUTES", NO_RUNNER_MINUTES),
+        }
         repo = env["GITHUB_REPOSITORY"]
         own = int(env["GITHUB_RUN_ID"])
         running, waiting = survey(api, repo, own, now)
@@ -185,23 +206,35 @@ def run(api, env, now=None, sleep=time.sleep):
                 print("::notice::the box was between reviews, not stopped")
 
         if verdict == "idle":
-            return finish(True, verdict)    # starts at once; a comment would be noise
+            return finish(True, verdict)  # starts at once; a comment would be noise
 
         owner = (env.get("OWNER_OVERRIDE") or "").strip() or "zufayu"
         status = api.comment(repo, env["PR"], message(verdict, ahead, eta, owner))
         if not 200 <= status < 300:
-            print("::warning::could not post the queue notice: %s%s" % (
-                status, " -- %s" % api.last_error_detail if api.last_error_detail else ""))
+            print(
+                "::warning::could not post the queue notice: {}{}".format(
+                    status,
+                    f" -- {api.last_error_detail}" if api.last_error_detail else "",
+                )
+            )
         return finish(verdict == "queued", verdict)
-    except Exception as e:                                  # noqa: BLE001 - degrade, not crash
-        print("::warning::the queue check failed (%s: %s); proceeding" % (type(e).__name__, e))
+    # Degrade, not crash: the failures measuring the queue can meet -- the network
+    # (OSError), an HTTP error status (RuntimeError, GitHub._get), a body that is no
+    # JSON or a tuning value that is no number (ValueError), a reply of another shape
+    # (KeyError, TypeError). Anything else is this script's own bug, and fails the job.
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as e:
+        print(
+            f"::warning::the queue check failed ({type(e).__name__}: {e}); proceeding"
+        )
         return finish(True, "unmeasured")
 
 
 def main():
     api = GitHub(os.environ["GH_TOKEN"], os.environ.get("ATOM_BOT_TOKEN", ""))
     ok, _ = run(api, os.environ)
-    return 0 if ok is not None else 1      # the gate's output carries the decision, not the exit
+    return (
+        0 if ok is not None else 1
+    )  # the gate's output carries the decision, not the exit
 
 
 if __name__ == "__main__":
