@@ -62,6 +62,35 @@ def graph_widths(config) -> list[int]:
     )
 
 
+def _start_preloader(raw, config, workspace, widths):
+    """The indexer's kernels for ``widths``, built and loaded in the
+    background from now on (``indexer_aot``); None where that is off or the
+    indexer would not take them (its creation then builds them)."""
+    import logging
+
+    if workspace is None or config.index_cache_dtype != "fp4" or not widths:
+        return None
+    try:
+        from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
+        from atom.models.deepseek_v41.mono import indexer_aot
+        from atom.models.deepseek_v41.mono.indexer import PAD_RATIOS
+
+        if not indexer_aot.enabled():
+            return None
+        plan = indexer_aot.key_plan(
+            raw,
+            config.max_model_len,
+            config.index_cache_layout == FP4_MFMA,
+            1 if config.enable_dp_attention else config.tensor_parallel_size,
+            workspace,
+            PAD_RATIOS,
+        )
+        return indexer_aot.Preloader(plan, widths).start()
+    except Exception:  # its creation builds them instead
+        logging.getLogger("atom").exception("V4.1 Mono indexer: no background build")
+        return None
+
+
 class MonoIndexerModel(nn.Module):
     """Activate the native layer hook for one supported decode forward."""
 
@@ -75,6 +104,8 @@ class MonoIndexerModel(nn.Module):
         precompile = [
             w for w in graph_widths(config) if layer_width is None or not layer_width(w)
         ]
+
+        preloader = _start_preloader(raw, config, workspace, precompile)
 
         def create():
             from aiter.dist.parallel_state import get_tp_group
@@ -95,6 +126,7 @@ class MonoIndexerModel(nn.Module):
                 replicated=not dp,
                 workspace=workspace,
                 precompile=precompile,
+                preloader=preloader,
             )
 
         self._mono = LazyRunner(create, "V4.1 Mono indexer")
