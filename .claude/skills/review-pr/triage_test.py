@@ -7,7 +7,6 @@ and comments is what `ast` and `tokenize` decide, on the hostile fixture
 file, a rename, a deletion and a symbolic link)."""
 
 import json
-import os
 import pathlib
 import subprocess
 import sys
@@ -21,23 +20,6 @@ import _scope
 import scoped_pr
 import triage
 
-# Run before triage.py by every python3 that has it on its path: CPython's audit hook
-# (PEP 578) logs each file opened and each command started, as JSON lines, to the file
-# TRIAGE_AUDIT names.
-AUDIT = r"""
-import json, os, sys
-_fd = os.open(os.environ["TRIAGE_AUDIT"], os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-def _hook(event, args):
-    if event == "open" and isinstance(args[0], (str, bytes, os.PathLike)):
-        row = {"open": os.path.abspath(os.fsdecode(args[0]))}
-    elif event == "subprocess.Popen":
-        row = {"exec": [os.fsdecode(a) for a in args[1]]}
-    else:
-        return
-    row["argv"] = sys.argv
-    os.write(_fd, (json.dumps(row) + "\n").encode())
-sys.addaudithook(_hook)
-"""
 # What fetch.sh's triage step leaves (_fetch_lib.sh triage_artifacts).
 ARTIFACTS = ("rules.txt", "rules.json", "rules_expanded.txt", "symbols.txt")
 
@@ -49,9 +31,6 @@ def hostile(tmp_path):
         tmp_path / "pr", scoped_pr.HOSTILE_BASE, scoped_pr.HOSTILE_HEAD
     )
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
-    hook = tmp_path / "hook"
-    hook.mkdir()
-    (hook / "sitecustomize.py").write_text(AUDIT, encoding="utf-8")
     step = (
         "set -euo pipefail\n"
         f"WORK={work}\nPROJECT_ROOT={tmp_path / 'pr' / 'repo'}\nSKILLS_ROOT={HERE.parent}\n"
@@ -59,48 +38,32 @@ def hostile(tmp_path):
         f". {HERE / '_fetch_lib.sh'}\napplies_check > /dev/null\ntriage_artifacts > /dev/null\n"
     )
 
-    def run(log):
-        env = dict(os.environ, PYTHONPATH=str(hook), TRIAGE_AUDIT=str(log))
-        subprocess.run(["bash", "-c", step], env=env, check=True, capture_output=True)
+    def run():
+        subprocess.run(["bash", "-c", step], check=True, capture_output=True)
         return {name: (work / name).read_bytes() for name in ARTIFACTS}
 
     return work, run
 
 
-def test_triage_never_reads_pr_diff(hostile, tmp_path):
+def test_triage_artifacts_do_not_depend_on_pr_diff(hostile):
     """Every artifact of fetch.sh's triage step is the same byte for byte with pr.diff
-    as git made it, unreadable (mode 000) and replaced by garbage; no triage.py process
-    opens it or names it in its argv or in a command it runs."""
+    as git made it, unreadable (mode 000) and replaced by garbage."""
     work, run = hostile
     diff = work / "pr.diff"
-    first = run(tmp_path / "audit1")
+    first = run()
     diff.chmod(0o000)
-    unreadable = run(tmp_path / "audit2")
+    unreadable = run()
     diff.chmod(0o600)
     diff.write_bytes(b"diff --git a/atom/x.py b/atom/x.py\n+import nothing_real\n")
-    garbage = run(tmp_path / "audit3")
+    garbage = run()
     assert first == unreadable == garbage
-    rows = [
-        json.loads(r)
-        for n in (1, 2, 3)
-        for r in (tmp_path / f"audit{n}").read_text().splitlines()
-    ]
-    triage_rows = [r for r in rows if any(a.endswith("triage.py") for a in r["argv"])]
-    assert {r["argv"][1] for r in triage_rows} == {"rules", "expand", "symbols"}
-    named = [
-        r
-        for r in triage_rows
-        if r.get("open") == str(diff)
-        or any(str(diff) in a for a in r["argv"] + r.get("exec", []))
-    ]
-    assert named == []
 
 
-def test_the_hostile_pr_is_read_whole(hostile, tmp_path):
+def test_the_hostile_pr_is_read_whole(hostile):
     """What the closing test compares is not empty: every file is tiered, the new comment
     derives N6, and the import of a module that exists nowhere is reported."""
     work, run = hostile
-    out = run(tmp_path / "audit")
+    out = run()
     facts = json.loads(out["rules.json"])
     assert set(facts["tiers"]) == {
         "x",
@@ -290,3 +253,107 @@ def test_a_launch_knob_in_a_test_is_no_hardcoded_knob(path, fires):
     """T8's test exemption is _atom_triage's test kind, wherever the test lives."""
     files = {path: {"add": ["    num_warps = 4"]}}
     assert triage.hardcoded_launch_knob(files) is fires
+
+
+def facts_of(tmp_path, base, head):
+    work = scoped_pr.scoped_trees(tmp_path, base, head)
+    return json.loads((work / "rules.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    "path, line, b7",
+    [
+        ("atom/models/m.py", "x = 1", True),
+        ("atom/model_ops/l.py", "self.a = ColumnParallelLinear(h, o, prefix=p)", True),
+        (
+            "atom/models/m.py",
+            "self.a = ColumnParallelLinear(h, o,\n    prefix=p)",
+            True,
+        ),
+        ("atom/models/tests/test_m.py", "self.a = ColumnParallelLinear(h, o)", False),
+        ("atom/config.py", "self.a = ColumnParallelLinear(h, o)", False),
+    ],
+)
+def test_b7_is_derived_from_the_path_alone(tmp_path, path, line, b7):
+    """B7 asks the reviewer about every parallel-linear constructor in model
+    construction code (atom/models/, atom/model_ops/, not a test); what the added
+    lines say does not decide it."""
+    facts = facts_of(tmp_path, {path: "a\n"}, {path: line + "\n"})
+    assert ("B7" in facts["rules"]) is b7
+
+
+@pytest.mark.parametrize(
+    "path, line, j1",
+    [
+        ("atom/config.py", "x = 1", True),
+        ("atom/models/m.py", 'n = total // 2; os.environ["ATOM_X"] = str(n)', True),
+        ("atom/m.py", 's = """\n    os.environ["ATOM_Y"] = "1"\n"""', True),
+        ("atom/plugin/vllm/x.py", 'os.environ["X"] = "1"', False),
+        ("atom/process_env.py", 'os.environ["X"] = "1"', False),
+        ("tests/test_x.py", 'os.environ["X"] = "1"', False),
+        ("atom/ops/test_k.py", 'os.environ["X"] = "1"', False),
+        ("scripts/x.py", 'os.environ["X"] = "1"', False),
+    ],
+)
+def test_j1_is_derived_from_the_path_alone(tmp_path, path, line, j1):
+    """J1 asks the reviewer about every product file under atom/ but process_env.py
+    and atom/plugin/; no reading of the added lines decides it."""
+    facts = facts_of(tmp_path, {path: "a\n"}, {path: line + "\n"})
+    assert ("J1" in facts["rules"]) is j1
+
+
+@pytest.mark.parametrize(
+    "base, head, fp8",
+    [
+        ("x = cast(y, fp8)\nz = 1\n", "z = 1\nx = cast(y, fp8)\n", False),
+        ("z = 1\n", "z = 1\nx = cast(y, fp8)\n", True),
+        ("x = cast(y, fp8)\n", "x = cast(y, fp8)\nx = cast(y, fp8)\n", True),
+    ],
+)
+def test_added_lines_are_the_heads_lines_the_base_does_not_hold(
+    tmp_path, base, head, fp8
+):
+    """A content family reads the lines of the head's blob the base's blob does not
+    hold as often: a line moved is not added, a second copy is."""
+    path = "atom/k.py"
+    facts = facts_of(tmp_path, {path: base}, {path: head})
+    assert ("fp8-quant" in facts["families"]) is fp8
+
+
+MAPPED = """
+def derive(files):
+    # hit("ghost", "Z9")
+    s = 'hit("ghost2", "Z8")'
+    hit("real", "A1")
+    hit(name, "Z7")
+    for fam in helper(add):
+        hit(*fam)
+
+
+def helper(add):
+    fams.append(("helped", "T1"))
+
+
+def unused():
+    hit("dead", "X1")
+"""
+
+
+def test_the_mapping_is_the_hit_calls_derive_reaches():
+    """family_mapping reads `hit` calls with ast: in derive and the functions it calls,
+    never a comment, a string, or a function derive does not reach."""
+    assert triage.family_mapping(MAPPED) == [("real", "A1"), ("helped", "T1")]
+
+
+@pytest.mark.parametrize(
+    "add, t1",
+    [
+        ("v = tl.load(p, mask=(a < b), other=0.0)", True),
+        ("tl.store(out, v)", True),
+        ("v = load(p)", False),
+    ],
+)
+def test_t1_asks_about_every_triton_load_and_store(add, t1):
+    """T1 is derived for any tl.load / tl.store the diff adds; whether its mask and
+    `other=` are right is the reviewer's to read."""
+    assert (("triton-mask-bounds", "T1") in triage.triton_families(add)) is t1

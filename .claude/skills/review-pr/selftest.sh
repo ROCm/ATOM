@@ -415,35 +415,25 @@ t "a Tier-1 diff with a new condition expands STEP4 and all of K1-K10" \
   "$(_expanded "$(_scoped atom/model_engine/model_runner.py $'    if y:\n')" \
        STEP4 K1 K2 K3 K4 K5 K6 K7 K8 K9 K10)" "ok"
 
-# J1 (process-env-write), the iron rule: product code under atom/ must not leave the process
-# environment changed. The first positive is the real instance, hi_contract.py's unrestored
-# setdefault that leaked FLYDSL_GPU_ARCH into the M3 mono tests. Every write form counts;
-# reads, comparisons, comments, tests/, process_env.py itself (home of the allowed
-# forms) and atom/plugin/ (it runs in a host engine's process, which ATOM does not own) do
-# not.
+# J1 (atom-process-code), the iron rule: product code under atom/ must not leave the process
+# environment changed. Derived from the path alone (_atom_triage.kind): every product file
+# under atom/, the real leak's file included, whatever its lines say; tests/, process_env.py
+# itself (home of the allowed forms) and atom/plugin/ (it runs in a host engine's process,
+# which ATOM does not own) do not.
 _envw() {  # <path> <added line> -> J1 when derived, - otherwise
   case " $(_rules "$1" "$2"$'\n') " in *" J1 "*) echo J1 ;; *) echo - ;; esac
 }
 _hi=atom/models/deepseek_v41/mono/hi_contract.py
-t "the real leak (hi_contract setdefault) derives J1" \
+t "the real leak's file (hi_contract.py) derives J1" \
   "$(_envw "$_hi" '    os.environ.setdefault("FLYDSL_GPU_ARCH", "gfx950")')" "J1"
-t "every environment write form derives J1" \
-  "$(for l in 'os.environ["AITER_LOG_LEVEL"] = "WARNING"' 'os.environ |= extra' \
-       'os.environ.update(env)' 'os.environ.pop("MASTER_PORT", None)' 'os.environ.clear()' \
-       'del os.environ["X"]' 'os.putenv("X", "1")' 'os.unsetenv("X")' \
-       'os.environ["PATH"] += ":/x"' 'os.environ[names[0]] = v'; do
-       _envw atom/model_engine/model_runner.py "    $l"; done | sort | uniq -c | tr -s ' ')" " 10 J1"
-t "reads, comparisons, comments, tests, process_env.py and plugin code do not" \
-  "$(_envw atom/config.py 'x = os.environ.get("ATOM_X")'
-     _envw atom/config.py 'if os.environ["X"] == "1":'
-     _envw atom/config.py 'cache[os.environ["K"]] = v'
-     _envw atom/config.py 'f(os.environ["A"], x[0]=1)'
-     _envw atom/config.py '    # os.environ.setdefault("ARCH", "gfx950")'
-     _envw atom/config.py 'subprocess.run(cmd, env={**os.environ, "X": "1"})'
-     _envw tests/test_x.py 'os.environ["X"] = "1"'
+t "any product file under atom/ derives J1, whatever its lines" \
+  "$(_envw atom/config.py 'x = 1'; _envw atom/model_engine/model_runner.py 's = "os.environ"')" \
+  "$(printf 'J1\nJ1')"
+t "tests, process_env.py and plugin code do not" \
+  "$(_envw tests/test_x.py 'os.environ["X"] = "1"'
      _envw atom/process_env.py '        os.environ[k] = v'
      _envw atom/plugin/vllm/deepseek_v4_cudagraph_patch.py '        os.environ[BREAKABLE_ENV] = "0"')" \
-  "$(printf -- '-\n-\n-\n-\n-\n-\n-\n-\n-')"
+  "$(printf -- '-\n-\n-')"
 t "a J1 diff expands the J1 body" \
   "$(_expanded "$(_scoped "$_hi" $'    os.environ.setdefault("ARCH", "gfx950")\n')" J1)" "ok"
 
