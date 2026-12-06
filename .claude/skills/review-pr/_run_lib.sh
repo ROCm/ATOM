@@ -32,8 +32,8 @@ _on_exit() { local ec=$?; if [ "$ec" -ne 0 ] && [ ! -f "$STATUS" ]; then printf 
 # background child's ignored INT would never reach: a signal is passed on as TERM, and
 # the run waited for, its status its own.
 _on_signal() { if [ -n "${RUN_PID:-}" ]; then kill -TERM "$RUN_PID" 2>/dev/null || true; while kill -0 "$RUN_PID" 2>/dev/null; do wait "$RUN_PID" || true; done; fi; [ -f "$STATUS" ] || { printf "flow\trun_one was killed by a signal (likely the job or agent timeout) -- see the job log\n" > "$STATUS"; echo "run_one was killed by a signal (likely the job or agent timeout)" >&2; }; _drop_worktrees; exit 143; }
-# Keeping WORK on failure is deliberate (see the success-path cleanup at the end of
-# run_one.sh) -- a human paged about a failure needs steps.json and card.md to see what
+# Keeping WORK on failure is deliberate (_run.sh, which made it, removes it whole only
+# when the run succeeded) -- a human paged about a failure needs steps.json and card.md to see what
 # the run actually produced. But the two git worktrees under it are ~99.5% of its size
 # AND leave registrations in $PROJ that nothing prunes on a failure path: on a long-lived
 # self-hosted runner shared with aiter's bot, that grows without bound. Drop the
@@ -146,7 +146,8 @@ log_untrusted() {  # <file>
   tok=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
   echo "::stop-commands::$tok"
   cat "$1"
-  echo "::$tok::"
+  # On a line of its own, whether or not the file ends in a newline.
+  printf '\n::%s::\n' "$tok"
 }
 
 # 1) fetch (the skill's own Step-1 fetcher) into the run's WORK dir, W -- the directory

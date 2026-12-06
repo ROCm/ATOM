@@ -18,7 +18,9 @@
 #   - a second run whose id is a live run's is refused, and the live run keeps its units;
 #   - a run whose work exits on its own while its job and an agent's scope run leaves
 #     nothing, with no sweep after it;
-#   - the directory a run makes for itself is removed when left empty, kept otherwise;
+#   - the directory a run makes for itself is removed whole when its command succeeds,
+#     kept with what a failed one left; a command that removes it and exits 0 exits 0,
+#     and so does run_one.sh's own success, end to end (its parts up to the card stubbed);
 #   - with no user manager to ask, run_one.sh starts no run and its status says env;
 #   - where systemd-run starts no scope, _run.sh exits 9 saying env and leaves no
 #     directory it made, and run_one.sh's status says env (its probe is that start);
@@ -39,7 +41,7 @@ check() {  # <name> <got> <want>
 }
 
 start() {  # <dir> <retry|hang>: a run in <dir> (its id <dir>'s name), a child of this
-  # shell; its holder's pid in STARTED
+  # shell; its pid (the caller's, _run.sh's) in STARTED
   local w="$1"
   mkdir -p "$w"
   # The agent: one line a start, then exits 1 with a record saying so (an agent's own
@@ -91,9 +93,8 @@ left() {  # <dir>: what of the run in <dir> is left: its processes and its units
   units "$1" | sed 's/^/unit: /'
 }
 lines() { if [ -f "$1" ]; then wc -l < "$1"; else echo 0; fi; }
-holder() {  # <dir>: the pid of the run's holder, which it wrote at its start (_run.sh)
-  until_has "$1/.review-pr-run-started" $'\n' 30
-  cat "$1/.review-pr-run-started"
+kill_holder() {  # <dir>: SIGKILL the run's holder, the one process of its own unit
+  systemctl --user kill --signal=SIGKILL -- "review-pr-$(systemd-escape -- "${1##*/}").scope"
 }
 
 # Runs A and C are SIGKILLed between attempts; B1 and B2 are bystanders, each with an
@@ -102,20 +103,19 @@ A="$T/a/runA"; B1="$T/b/runB1"; B2="$T/b/runB2"; C="$T/c/runC"
 start "$A" retry; pa=$STARTED; start "$B1" hang; pb1=$STARTED
 start "$B2" hang; pb2=$STARTED; start "$C" retry; pc=$STARTED
 for w in "$A" "$C"; do until_has "$w/say.log" "retrying"; done
-ha=$(holder "$A"); hc=$(holder "$C")
 for w in "$B1" "$B2"; do until_has "$w/attempts.log" "attempt"; done
 before_b1=$(units "$B1"); before_b2=$(units "$B2")
 check "B1 is live: its slice, its holder, its work and its agent" "$(printf '%s\n' "$before_b1" | wc -l)" 4
 
 # A: SIGKILLed between attempts, then swept.
-kill -KILL "$ha"; wait "$pa" 2>/dev/null
+kill_holder "$A"; wait "$pa" 2>/dev/null
 sandbox_sweep
 check "a run SIGKILLed between attempts: nothing of it is left after the sweep" "$(left "$A")" ""
 check "the sweep leaves a live run's units alone (B1)" "$(units "$B1")" "$before_b1"
 check "and another's (B2)" "$(units "$B2")" "$before_b2"
 
 # C: SIGKILLed between attempts, not swept: its job left behind starts no attempt.
-kill -KILL "$hc"; wait "$pc" 2>/dev/null
+kill_holder "$C"; wait "$pc" 2>/dev/null
 until_has "$C/say.log" "job ended" 40
 check "a job left behind by a SIGKILLed run starts no new attempt" "$(lines "$C/attempts.log")" 1
 check "it says the run is over" "$(cat "$C/cause" 2>/dev/null)" killed
@@ -197,13 +197,47 @@ check "a run whose work ends on its own while its job and agent run: it ran them
   "$rc $(cat "$D/agent.up" "$D/job.up" 2>/dev/null)" "0 upup"
 check "and nothing of it is left, with no sweep" "$(left "$D")" ""
 
-# The directory a run makes for itself (no REVIEW_PR_RUN_DIR) is removed when its command
-# leaves nothing in it, and kept with what it left (run_one.sh's WORK on a failure).
+# The directory a run makes for itself (no REVIEW_PR_RUN_DIR) is removed whole when its
+# command succeeds, and on a failure kept with what it left in it (run_one.sh's WORK),
+# removed when it left nothing.
 mkdir -p "$T/made"
-TMPDIR="$T/made" bash "$S/_run.sh" true
-check "a run's own directory, left empty, is removed when it ends" "$(ls -A "$T/made")" ""
-TMPDIR="$T/made" bash "$S/_run.sh" bash -c 'echo kept > "$REVIEW_PR_RUN_DIR/x"'
-check "and kept with what its command left in it" "$(cat "$T"/made/review-pr-*/x 2>/dev/null)" kept
+TMPDIR="$T/made" bash "$S/_run.sh" bash -c 'echo gone > "$REVIEW_PR_RUN_DIR/x"'
+check "a run's own directory is removed whole when its command succeeds" "$(ls -A "$T/made")" ""
+TMPDIR="$T/made" bash "$S/_run.sh" bash -c 'exit 1'
+check "and on a failure, left empty, removed" "$(ls -A "$T/made")" ""
+TMPDIR="$T/made" bash "$S/_run.sh" bash -c 'echo kept > "$REVIEW_PR_RUN_DIR/x"; exit 1'
+check "and kept with what a failed command left in it" "$(cat "$T"/made/review-pr-*/x 2>/dev/null)" kept
+
+# A command that removes its run's directory and exits 0 (run_one.sh's success tail
+# did, its WORK that directory) ran and succeeded: exit 0. The run's start is known
+# outside anything the command can touch.
+mkdir -p "$T/rmrun"
+rc=0; TMPDIR="$T/rmrun" bash "$S/_run.sh" bash -c 'rm -rf -- "$REVIEW_PR_RUN_DIR"' \
+  > "$T/rmrun.out" 2>&1 || rc=$?
+check "a command that removes its run's directory and exits 0: exit 0, no env message" \
+  "$rc $(grep -c 'fail env' "$T/rmrun.out")" "0 0"
+
+# A review that succeeds, end to end: run_one.sh as the workflow step runs it (no run
+# directory given, so _run.sh makes one), its parts up to the card stubbed -- its
+# _run_lib.sh is the real one with those parts replaced -- and its success tail its own.
+# It exits 0 with no status (the publish step runs on success()), and no run directory
+# is left.
+E="$T/e2e"; mkdir -p "$E/repo/skill" "$E/tmp" "$E/ws" "$E/bin"
+git -C "$E/repo" init -q
+for f in run_one.sh _run.sh _sandbox.sh _sandbox_run.py _sandbox_net.py; do ln -s "$S/$f" "$E/repo/skill/$f"; done
+{ printf '. %q\n' "$S/_run_lib.sh"
+  echo 'prompt_gate() { :; }; glm_probe() { :; }; reviewed_stop() { :; }'
+  echo 'fetch_work() { W="$REVIEW_PR_RUN_DIR"; echo fetched > "$W/fetch.out"; }'
+  echo 'agent_root() { AGENT_ROOT="$PROJ"; }'
+  echo 'run_panel() { NF=1; VERIFIERS=("$AGENT"); }'
+  echo 'gate_and_collect() { mkdir -p "$SKILL/reports/PR-$PR"; echo card > "$SKILL/reports/PR-$PR/card.md"; }'
+} > "$E/repo/skill/_run_lib.sh"
+printf '#!/bin/sh\nexit 0\n' > "$E/bin/gh"; chmod +x "$E/bin/gh"
+rc=0; PATH="$E/bin:$PATH" TMPDIR="$E/tmp" GITHUB_WORKSPACE="$E/ws" \
+  bash "$E/repo/skill/run_one.sh" 1 o/r > "$E/out" 2>&1 || rc=$?
+check "a review that succeeds: exit 0, no status, its card, no run directory left" \
+  "$rc $(cat "$E/ws/.atom-review-status" 2>/dev/null)$(cat "$E/repo/skill/reports/PR-1/card.md" 2>/dev/null) $(ls -A "$E/tmp")" \
+  "0 card "
 
 # No user manager to ask (no XDG_RUNTIME_DIR runtime, no session bus): run_one.sh starts
 # no run, and its status names the runner (env), for the notify step to route.
@@ -265,15 +299,15 @@ rc=0; PATH="$M/bin:$PATH" REVIEW_PR_RUN_DIR="$M/runM" bash "$S/_run.sh" bash -c 
 check "a TERM while the holder starts the body: exit 143, no env message, nothing left" \
   "$rc $(grep -c 'fail env' "$M/run.out") $(left "$M/runM")" "143 0 "
 
-# The run starts, and its holder is SIGKILLed once its work wrote the marker (the run's first
-# gh call, a stub, kills it): the run started, so its end is no env failure.
+# The run starts, and its holder is SIGKILLed once its work runs (the run's first gh call,
+# a stub, kills the holder's unit): the run started, so its end is no env failure.
 H="$T/killed/runH"; mkdir -p "$H/bin" "$H/ws"
-printf '#!/bin/sh\nkill -KILL "$(cat "$REVIEW_PR_RUN_DIR/.review-pr-run-started")"\nexec sleep 30\n' \
+printf '#!/bin/sh\nsystemctl --user kill --signal=SIGKILL -- "review-pr-$REVIEW_PR_RUN.scope"\nexec sleep 30\n' \
   > "$H/bin/gh"; chmod +x "$H/bin/gh"
 rc=0; PATH="$H/bin:$PATH" GITHUB_WORKSPACE="$H/ws" REVIEW_PR_RUN_DIR="$H" \
   bash "$S/run_one.sh" 1 o/r > "$H/out" 2>&1 || rc=$?
 sandbox_sweep
-check "a holder SIGKILLed after its marker: exit 137, status flow, nothing left after the sweep" \
+check "a holder SIGKILLed once its work runs: exit 137, status flow, nothing left after the sweep" \
   "$rc $(cut -f1 "$H/ws/.atom-review-status" 2>/dev/null) $(left "$H")" "137 flow "
 
 # A TERM while run_one.sh probes (the shim TERMs its caller, then fails): run_traps,

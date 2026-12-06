@@ -386,11 +386,14 @@ A review is a run (`_run.sh`; `<run>` the name of the run's WORK directory, from
   `review-pr-<run>-<agent>.scope`, with `RuntimeMaxSec` its time limit plus
   `ATOM_SANDBOX_GRACE` (default 120s).
 
-The run started once its work runs: the work's tether (`_sandbox_run.py tether`) writes
-`.review-pr-run-started` just before it execs the work; a run whose holder or body scope
-did not start ends `env`, exit 9 -- unless `_run.sh` was sent TERM: a run told to stop
-exits 143 wherever the TERM found it, before its work started included, with no `env`
-message. The units, not the process tree, own the lifetime. A
+The run started once its work runs: the work's tether (`_sandbox_run.py tether`) makes a
+file just before it execs the work, in a directory `_run.sh` keeps beside WORK and out of
+the work's reach; a run whose holder or body scope did not start ends `env`, exit 9 --
+unless `_run.sh` was sent TERM: a run told to stop exits 143 wherever the TERM found it,
+before its work started included, with no `env` message. `_run.sh` made WORK and removes
+it once the run is over: whole when the review succeeded, and on a failure keeps it (its
+worktrees dropped) for whoever is paged to read. The units, not the process tree, own the
+lifetime. A
 SIGKILL of:
 - the step's `run_one.sh` ends nothing of the run: the holder runs it to its end, which
   stops the slice;

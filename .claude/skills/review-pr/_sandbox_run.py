@@ -404,9 +404,10 @@ def tether(parent, started, argv):
     """Run argv as a process that dies with `parent`, this process's parent: it is
     SIGKILLed when that one dies (PR_SET_PDEATHSIG, kept across the exec), and nothing
     is run when it is already gone (its parent is then not `parent`). Once it will run,
-    and only then, `started` is written, holding `parent`: a run's work (_run.sh) runs
-    this way under the process that holds the run, and that file is what says the run
-    started -- the work runs -- however the run then ends."""
+    and only then, the file `started` is made: a run's work (_run.sh) runs this way
+    under the process that holds the run, and that file, at a path only _run.sh and
+    this process know, is what says the run started -- the work runs -- however the
+    run then ends."""
     die_with_parent()
     if os.getppid() != count(parent, "its parent's pid"):
         raise SandboxError(
@@ -414,8 +415,8 @@ def tether(parent, started, argv):
             f"now {os.getppid()})"
         )
     try:
-        with open(started, "x", encoding="utf-8") as fh:
-            fh.write(f"{parent}\n")
+        with open(started, "x", encoding="utf-8"):
+            pass
     except OSError as exc:
         raise SandboxError(f"{started}: {exc.strerror}") from exc
     os.execvp(argv[0], argv)

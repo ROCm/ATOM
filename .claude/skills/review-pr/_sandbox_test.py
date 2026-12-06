@@ -369,8 +369,8 @@ def test_a_second_signal_does_not_cut_the_undo_short(stubbed, monkeypatch):
 
 
 def test_tether_runs_a_command_that_dies_with_its_parent(tmp_path):
-    """`tether <pid> <started> -- cmd` runs cmd when <pid> is its parent, writing
-    <started> (holding <pid>) first; when it is not (that parent is gone: nothing would
+    """`tether <pid> <started> -- cmd` runs cmd when <pid> is its parent, making
+    <started> first; when it is not (that parent is gone: nothing would
     end the command with it), or <started> cannot be made, nothing runs and <started>
     says nothing started."""
     script = str(HERE / "_sandbox_run.py")
@@ -386,7 +386,7 @@ def test_tether_runs_a_command_that_dies_with_its_parent(tmp_path):
     other = tether("1", gone, refused)
     nodir = tether(str(os.getpid()), tmp_path / "no" / "started", unmade)
     assert (ok.returncode, ran.exists()) == (0, True)
-    assert started.read_text(encoding="utf-8") == f"{os.getpid()}\n"
+    assert started.exists()
     assert (other.returncode, refused.exists(), gone.exists()) == (1, False, False)
     assert "ended before it could die with it" in other.stderr
     assert (nodir.returncode, unmade.exists()) == (1, False)

@@ -158,9 +158,8 @@ for _v in ${VERIFIERS[@]+"${VERIFIERS[@]}"}; do [ "$_v" = "$AGENT" ] || _other=1
 
 gate_and_collect
 
-# Clean up the scratch WORK dir + its worktrees on success (set -e keeps it on failure for debug).
-for wt in "$W/merge-target" "$W/head"; do [ -d "$wt" ] && git -C "$PROJ" worktree remove --force "$wt" 2>/dev/null || true; done
-rm -rf "$W"
-git -C "$PROJ" worktree prune 2>/dev/null || true
+# Unregister WORK's worktrees from $PROJ. WORK itself is the run's directory, _run.sh's
+# to remove once the run is over: on success, whole; on a failure kept for debug.
+_drop_worktrees
 
 say "done. report in $SKILL/reports/PR-$PR/ (uncommitted, unpublished)"

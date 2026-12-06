@@ -368,9 +368,13 @@ while time.monotonic() < deadline and phase != "running":
     time.sleep(0.1)
 print("running:", "yes" if phase == "running" else "no")
 PY
-  # TERM goes to the caller, which passes it on; SIGKILL to the run's holder itself, its
-  # pid in RUN_STARTED (_run.sh), as no caller can pass that on.
-  if [ "$1" = KILL ]; then kill -KILL "$(cat "$W/.review-pr-run-started")"; else kill "-$1" "$rp"; fi
+  # TERM goes to the caller, which passes it on; SIGKILL to the run's holder itself, the
+  # one process of its own unit (_run.sh), as no caller can pass that on.
+  if [ "$1" = KILL ]; then
+    systemctl --user kill --signal=SIGKILL -- "review-pr-$(systemd-escape -- "${W##*/}").scope"
+  else
+    kill "-$1" "$rp"
+  fi
   wait "$rp"
   if [ "$1" = KILL ]; then sandbox_sweep; fi
   echo "status: $(cut -f1 "$W/status" 2>/dev/null)"
