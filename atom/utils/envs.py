@@ -1348,11 +1348,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MiniMax-M3.1 as a TP1 P/D prefill producer on gfx950: decoder layers on fused
     # kernels, same bits (atom/model_ops/minimax_m3/tp1_prefill.py). 0: generic.
     "ATOM_M3_TP1_PREFILL": lambda: _flag_env("ATOM_M3_TP1_PREFILL", "1"),
-    # MiniMax-M3 `--moe-backend mega` on pure TP: the steps aiter serves that
-    # way (`MegaMoeTP.small_ok`, 8-128 rows) run `MegaMoeTP.forward_small`,
-    # TP-partial, all-reduced by the next layer's fused AR + RMSNorm, instead
-    # of the MegaMoE kernel. "0": MegaMoE on every step.
-    "ATOM_TP_MEGA_SMALL_MOE": lambda: os.getenv("ATOM_TP_MEGA_SMALL_MOE", "1") == "1",
     # Gate/Up interleave mode for MoE weight preshuffle and kernel gate_mode.
     # "0" (default) = SEPARATED layout; "1" = INTERLEAVE layout. Always
     # INTERLEAVE on gfx1250: aiter's gfx1250 fused_moe takes no other layout.

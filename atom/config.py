@@ -2321,17 +2321,6 @@ def _resolve_mono_poll_sleep_units(kv_copies: bool) -> int | None:
     return None
 
 
-def _aiter_has_tp_small_moe() -> bool:
-    """Whether the installed aiter's MegaMoeTP has the small-M entries: the one
-    check, for the compile hash and a model's small-M dispatch alike."""
-    try:
-        from aiter.ops.flydsl.mega_moe_tp import MegaMoeTP
-    except ImportError:
-        return False
-    entries = ("small_weights", "small_ok", "forward_small")
-    return all(hasattr(MegaMoeTP, name) for name in entries)
-
-
 @dataclass
 class Config:
     model: str
@@ -4058,17 +4047,6 @@ class Config:
         # all-reduces into the next norms (TP MegaMoE), small-M or not.
         factors.append(
             ("moe_backend", getattr(self, "moe_backend", None) or "standard")
-        )
-        # MiniMax-M3 TP MegaMoE: the paired layers' input norm is another op
-        # in the traced graph (`MiniMaxM3Model._wire_tp_small_moe`), where the
-        # switch is on and the installed aiter has the small-M entries.
-        factors.append(
-            (
-                "tp_mega_small_moe",
-                envs.ATOM_TP_MEGA_SMALL_MOE
-                and getattr(self, "moe_backend", None) == "mega"
-                and _aiter_has_tp_small_moe(),
-            )
         )
         # Keep mixed attention dispatch/metadata artifacts separate from runs
         # that only admit homogeneous batches.
