@@ -33,6 +33,11 @@ class AttentionBackend(str, Enum):
     ASM = "asm"
     TRITON = "triton"
     SDPA = "sdpa"
+    # gfx1250, called directly instead of through aiter's router (which offers
+    # BF16 non-causal D128 to FlyDSL first and, with ENABLE_CK=0, falls back to
+    # Triton -- the ASM kernel is never reached from flash_attn_varlen_func).
+    ASM1250 = "asm1250"  # aiter.ops.mha.fmha_fwd_with_sink_varlen_asm
+    FLYDSL = "flydsl"  # aiter.ops.flydsl.fmha_kernels.flydsl_flash_attn_varlen_fwd
 
 
 DEFAULT_ATTENTION_BACKEND = AttentionBackend.ASM
@@ -75,6 +80,89 @@ def _sdpa_varlen(
     return torch.cat(outs, dim=0)
 
 
+def _gfx1250_varlen(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    cu_seqlens: torch.Tensor,
+    max_seqlen: int,
+    softmax_scale: float,
+    backend: "AttentionBackend",
+    pad_from: int | None,
+) -> torch.Tensor:
+    """The gfx1250 ASM or FlyDSL varlen forward, called directly.
+
+    Trailing padding is dropped (``ATOM_DIFFUSION_ATTN_PAD_DROP``, default on):
+    both size their grid from ``max_seqlen``, so the padding segment would
+    otherwise launch a whole plane of near-empty workgroups.
+    """
+    total = int(q.shape[0])
+    drop = (
+        os.environ.get("ATOM_DIFFUSION_ATTN_PAD_DROP", "1") == "1"
+        and pad_from is not None
+        and 0 < pad_from < total
+    )
+    out = torch.empty_like(q)
+    if drop:
+        out[pad_from:].zero_()
+        qq, kk, vv = q[:pad_from], k[:pad_from], v[:pad_from]
+        cu = cu_seqlens[:-1].contiguous()
+        dst = out[:pad_from]
+    else:
+        qq, kk, vv, cu, dst = q, k, v, cu_seqlens, out
+    if (
+        backend is AttentionBackend.FLYDSL
+        and os.environ.get("ATOM_DIFFUSION_FLYDSL_STRIDED", "1") == "1"
+    ):
+        # FlyDSL's TDM loaders take the seq and head strides directly, so the
+        # q/k/v views into the packed qkv projection (seq stride 3*H*D) go in
+        # as they are: no [T, H, D] copy per tensor per layer.
+        qq, kk, vv = (t if t.stride(-1) == 1 else t.contiguous() for t in (qq, kk, vv))
+    else:
+        qq, kk, vv = qq.contiguous(), kk.contiguous(), vv.contiguous()
+    if backend is AttentionBackend.ASM1250:
+        from aiter.ops.mha import fmha_fwd_with_sink_varlen_asm
+
+        fmha_fwd_with_sink_varlen_asm(
+            qq, kk, vv, cu, cu, max_seqlen, softmax_scale, False, False, out=dst
+        )
+        return out
+    from aiter.ops.flydsl.fmha_kernels import flydsl_flash_attn_varlen_fwd
+
+    res = flydsl_flash_attn_varlen_fwd(
+        qq,
+        kk,
+        vv,
+        cu,
+        cu,
+        max_seqlen,
+        max_seqlen,
+        softmax_scale=softmax_scale,
+        causal=False,
+        return_lse=False,
+        dropout_p=0.0,
+        window_size=(-1, -1, 0),
+        bias=None,
+        alibi_slopes=None,
+        deterministic=False,
+        return_attn_probs=False,
+        block_table=None,
+        out=dst,
+        sink=None,
+    )
+    if res is None:
+        # An explicitly requested backend must not silently select another kernel.
+        raise RuntimeError(
+            f"FlyDSL declined the H3 attention call (q {tuple(qq.shape)}, "
+            f"{qq.dtype}, max_seqlen {max_seqlen})"
+        )
+    res = res[0] if isinstance(res, tuple) else res
+    if res.data_ptr() != dst.data_ptr():
+        dst.copy_(res)
+    return out
+
+
 def packed_varlen_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -108,6 +196,18 @@ def packed_varlen_attention(
     # (HIP tensors report device.type == "cuda", which is the ROCm path here.)
     if q.device.type == "cpu" or backend is AttentionBackend.SDPA:
         return _sdpa_varlen(q, k, v, cu_seqlens=cu_seqlens, softmax_scale=softmax_scale)
+
+    if backend in (AttentionBackend.ASM1250, AttentionBackend.FLYDSL):
+        return _gfx1250_varlen(
+            q,
+            k,
+            v,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+            softmax_scale=softmax_scale,
+            backend=backend,
+            pad_from=pad_from,
+        )
 
     if backend is AttentionBackend.TRITON:
         from aiter.ops.triton.attention.mha import (
