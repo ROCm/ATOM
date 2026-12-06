@@ -136,7 +136,7 @@ def markov_once(base, anchors, w1, w2s, ids_out, emb_out, best, cnt, recv, rank,
                         hx.gstore(recv[o] + roff(k, rank, t), v, nt=True)
         src = t // NREQ
         if (t < 4 * NREQ) & (src != rank):
-            got = poll_unit(recv[rank] + roff(k, src, t % NREQ), tag, site=9)
+            got = poll_unit(recv[rank] + roff(k, src, t % NREQ), tag, site=9, words=2)
             hx.lstore(sm + LP + t * 8, got[0])
             hx.lstore(sm + LP + t * 8 + 4, got[1])
         gpu.barrier()
