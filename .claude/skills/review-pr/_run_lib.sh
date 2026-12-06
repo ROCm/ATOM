@@ -58,6 +58,30 @@ prompt_gate() {
     || fail flow 4 "check_prompts.py refused; which check, and why, is its output just above (exit $?)"
 }
 
+# preflight.sh's python line: whether python3 satisfies <pyproject.toml>'s
+# requires-python, read with tomllib (3.11+: a python3 without it is too old already) and
+# compared by packaging's PEP 440 specifiers, not by hand. Silent and 0 when it does;
+# else why not, on stderr, and 1.
+python_meets_requires() {  # <pyproject.toml>
+  python3 -c '
+import sys
+try:
+    import tomllib
+except ImportError:
+    sys.exit("python3 has no tomllib, so it is older than 3.11")
+import platform
+try:
+    from packaging.specifiers import SpecifierSet
+except ImportError:
+    sys.exit("python3 has no packaging module to read requires-python with")
+with open(sys.argv[1], "rb") as fh:
+    req = tomllib.load(fh)["project"]["requires-python"]
+have = platform.python_version()
+if have not in SpecifierSet(req):
+    sys.exit(f"python3 is {have}; pyproject.toml requires-python is {req}")
+' "$1"
+}
+
 # preflight.sh's check_prompts line: green, or red with all it said. Counts in ok / bad.
 preflight_prompts() {  # <skill dir>
   local rc=0 out
