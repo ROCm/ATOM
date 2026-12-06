@@ -596,6 +596,7 @@ class SwaWindowManager:
 #: name of the STATE sizing class (`pool_layout.sub_pool_spec`) that backs the SWA pool; its entry = one scheduler block of SWA layers
 SWA_POOL_CLASS = "swa_window"
 
+
 def swa_pool_pages(config) -> int:
     """Pages of the SWA window pool this engine runs with, 0 without one.
 
