@@ -12,18 +12,19 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from aiter_stub import atom_without_aiter
 
 ROWS, HEADS, LORA, ROPE = 4, 12, 512, 64
 FP8 = torch.float8_e4m3fn
 
 
-def _modules():
-    try:
-        from atom.model_ops import attention_mla as am
-        from atom.models.kimi_k3.mono import mla_decode as md
-    except (ImportError, RuntimeError) as e:  # the GPU stack, absent or no GPU
-        pytest.skip(f"attention_mla does not import here: {e!r}")
-    return am, md
+@pytest.fixture(scope="module")
+def modules():
+    with atom_without_aiter() as load:
+        yield (
+            load("atom.model_ops.attention_mla"),
+            load("atom.models.kimi_k3.mono.mla_decode"),
+        )
 
 
 def _impl(am, head_pad, persistent, q_proj):
@@ -129,8 +130,10 @@ def _assert_same_calls(prod, kimi, shared):
 
 @pytest.mark.parametrize("head_pad", [0, 4])
 @pytest.mark.parametrize("persistent", [False, True])
-def test_mla_decode_makes_forward_impls_decode_calls(monkeypatch, head_pad, persistent):
-    am, md = _modules()
+def test_mla_decode_makes_forward_impls_decode_calls(
+    monkeypatch, modules, head_pad, persistent
+):
+    am, md = modules
     q = torch.zeros(ROWS, 1536, dtype=FP8)
     q_scale = torch.ones(ROWS, 1)
     k_nope = torch.zeros(ROWS, LORA, dtype=torch.bfloat16)
