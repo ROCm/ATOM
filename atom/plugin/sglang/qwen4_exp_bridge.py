@@ -728,6 +728,19 @@ def _fill_block_tables_into(
     mask the unallocated tail using the request's context length.
     """
     req_to_token = pool.req_to_token
+    if out.is_cuda:
+        from atom.plugin.sglang.qsa_page_metadata import try_fill_qsa_block_tables
+
+        if try_fill_qsa_block_tables(
+            out,
+            req_to_token=req_to_token,
+            req_pool_indices=req_pool_indices,
+            table_tokens=table_tokens,
+            block_size=block_size,
+            live_bs=live_bs,
+            seq_lens=seq_lens,
+        ):
+            return
     bs = int(req_pool_indices.shape[0])
     live = max(min(int(live_bs), bs), 0)
     max_blocks = max(1, (int(table_tokens) + block_size - 1) // block_size)
