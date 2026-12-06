@@ -173,17 +173,14 @@ _M3_CONFIG = SimpleNamespace(
 )
 
 
-def _m3_layer(m, monkeypatch, native_mxfp8, tp=1, first=True, arch="gfx950", pull=True):
+def _m3_layer(m, monkeypatch, native_mxfp8, tp=1, first=True):
     """`M3DSparkDecoderLayer` through its own `__init__` at TP ``tp`` (rank 0),
     on a native 1x32 FP8 checkpoint config or an unquantized one. Only the TP
-    size, the arch, aiter's pull MXFP8 probe and the rope (which build no
-    linear or norm) are stood in."""
+    size and the rope (which build no linear or norm) are stood in."""
     group = SimpleNamespace(world_size=tp, rank_in_group=0)
     monkeypatch.setattr(m.linear, "get_tp_group", lambda: group)
     for mod in (m.m3, m.m3_mlp, m.layernorm):
         monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: tp)
-    monkeypatch.setattr(m.layernorm, "get_gfx_runtime", lambda: arch)
-    monkeypatch.setattr(m.layernorm, "_aiter_pull_mxfp8", lambda: pull)
     monkeypatch.setattr(m.m3, "get_rope", lambda *a, **k: torch.nn.Identity())
     qc = None
     if native_mxfp8:
@@ -302,23 +299,16 @@ def test_shards_that_one_gemm_cannot_serve_do_not_concatenate(m, kw):
 
 
 @pytest.mark.parametrize(
-    "tp, arch, pull, folds",
-    [
-        (4, "gfx950", True, True),  # pull MXFP8 at TP4
-        (4, "gfx950", False, False),  # an aiter without it
-        (2, "gfx950", True, False),  # the pull schedule is TP4 only
-        (4, "gfx1250", True, False),  # not measured there
-        (4, "gfx942", True, False),
-        (1, "gfx950", True, False),  # nothing to reduce
-    ],
+    "tp, folds",
+    [(4, True), (2, True), (1, False)],  # TP1: nothing to reduce
 )
 @pytest.mark.parametrize("first", [True, False])
-def test_the_m31_draft_layer_folds_its_all_reduces_where_aiter_serves_mxfp8(
-    m, monkeypatch, tp, arch, pull, folds, first
+def test_the_m31_draft_layer_folds_its_all_reduces_under_tp(
+    m, monkeypatch, tp, folds, first
 ):
-    layer = _m3_layer(
-        m, monkeypatch, native_mxfp8=True, tp=tp, first=first, arch=arch, pull=pull
-    )
+    """aiter's fused AR + norm + MXFP8 op picks its own kernels: the draft
+    folds wherever its linears read native MXFP8 under TP."""
+    layer = _m3_layer(m, monkeypatch, native_mxfp8=True, tp=tp, first=first)
     assert layer.fused_ar == folds
     assert layer.self_attn.o_proj.reduce_results == (not folds)
     assert layer.mlp.down_proj.reduce_results == (not folds)
@@ -335,21 +325,12 @@ def test_an_unquantized_m31_draft_layer_never_folds(m, monkeypatch):
     assert layer.mlp.down_proj.reduce_results
 
 
-def test_the_mxfp8_fold_refuses_where_aiter_does_not_serve_it(m, monkeypatch):
-    monkeypatch.setattr(m.layernorm, "get_tensor_model_parallel_world_size", lambda: 4)
-    monkeypatch.setattr(m.layernorm, "get_gfx_runtime", lambda: "gfx942")
-    with pytest.raises(ValueError, match="fused_ar_mxfp8_served"):
-        _norm(m, "per_1x32", mxfp8_out=True, fused_allreduce=True)
-
-
 def test_the_folded_mxfp8_norm_returns_the_fused_ops_outputs_in_order(m, monkeypatch):
     """`GemmaRMSNorm(fused_allreduce=True, mxfp8_out=True)` runs aiter's AR +
     Gemma RMSNorm + MXFP8 op on its input, residual and raw weight, and hands
     on `(values, scales, None, residual_out)`: the fused-quant contract
     `_pre_norm` unpacks."""
     monkeypatch.setattr(m.layernorm, "get_tensor_model_parallel_world_size", lambda: 4)
-    monkeypatch.setattr(m.layernorm, "get_gfx_runtime", lambda: "gfx950")
-    monkeypatch.setattr(m.layernorm, "_aiter_pull_mxfp8", lambda: True)
     norm = _norm(m, "per_1x32", mxfp8_out=True, fused_allreduce=True)
     assert norm.fused_allreduce and norm.mxfp8_quant
     x, residual = torch.randn(3, 64), torch.randn(3, 64)
@@ -385,7 +366,7 @@ def test_the_draft_folds_its_final_norm_only_where_every_layer_folds(
     m, monkeypatch, folds, want
 ):
     layers = [
-        _m3_layer(m, monkeypatch, native_mxfp8=True, tp=4, first=i == 0, pull=f)
+        _m3_layer(m, monkeypatch, native_mxfp8=f, tp=4, first=i == 0)
         for i, f in enumerate(folds)
     ]
     assert [layer.fused_ar for layer in layers] == list(folds)

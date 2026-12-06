@@ -1304,7 +1304,6 @@ class MiniMaxM3DecoderLayer(nn.Module):
         if _enable_tbo():
             return False, False
         return (
-            # gfx950 TP4's pull AR serves the QKV fold only (the one measured)
             fused_allreduce_gemma_rms_norm_mxfp8_supported(self.self_attn.qkv_proj)
             or fused_allreduce_gemma_rms_norm_mxfp8_served(self.self_attn.qkv_proj),
             not self.is_moe_layer

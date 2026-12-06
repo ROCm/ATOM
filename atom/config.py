@@ -2289,17 +2289,6 @@ def _m3_attn_qout_kernel() -> bool:
     return kernel_served()
 
 
-def _m3_pull_mxfp8() -> bool:
-    """aiter's pull AR + Gemma RMSNorm writes the MXFP8 output here
-    (``layernorm._aiter_pull_mxfp8``: kernels present and opted in); False
-    without a usable aiter."""
-    try:
-        from atom.model_ops.layernorm import _aiter_pull_mxfp8
-    except ImportError:
-        return False
-    return _aiter_pull_mxfp8()
-
-
 def _resolve_mono_poll_sleep_units(kv_copies: bool) -> int | None:
     """The Mono mailbox retry spacing a model runner of this deployment sets
     before it imports ``atom.mono.polling`` (which reads it once; only the
@@ -4163,7 +4152,6 @@ class Config:
             and not (bool(mode) and mode.uses_tr_hybrid())
             and _m3_attn_qout_kernel()
         )
-        factors.append(_m3_pull_mxfp8())
         # TBO keeps that norm bf16 (MiniMaxM3DecoderLayer._fused_ar_mxfp8), so
         # it decides the same output contract.
         factors.append(bool(getattr(self, "enable_tbo", False)))
