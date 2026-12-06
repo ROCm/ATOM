@@ -136,6 +136,7 @@ Four rules carry the module:
 | `mooncake_store/client.py` | Pure zero-copy `MooncakeDistributedStore` client, result codes, per-call counters. |
 | `mooncake_store/pool.py` | `TransferSlotPool` named for the Mooncake Store. |
 | `mooncake_store/taint.py` | The Store's taint marker, placed after a put Mooncake gave up on, which every client of the Store checks before it loads. |
+| `mooncake_store/swa_window.py` | The scheduler and worker of an engine that runs the SWA window pool: chunks of the full-attention layers only, plus one window object set per prompt end, and the hit cap that goes with it ([the section](#the-swa-window-pool)). |
 | `mooncake_store/scheduler.py`, `mooncake_store/worker.py` | `mooncake_store` scheduler (lookups across the Store pools, the taint marker, read-lease renewal) and worker (NIC selection, Mooncake groups, RDMA-aware slot settlement, the taint marker, startup probe). |
 
 The engine-side counterpart of the state tier lives outside this directory:
@@ -584,6 +585,43 @@ reverse).
   prefix index (`offload_load_start_tokens`), so a later turn finds it in HBM
   instead of loading it again, and the suffix the request computes chains its
   own block hashes onto it.
+
+### The SWA window pool
+
+A dense model whose sliding-window layers keep their KV in the SWA window pool
+(`--swa-window-kv-pool`, [`swa_window_pool.py`](../../model_engine/swa_window_pool.py))
+has two pools in HBM, so the Store holds two kinds of objects per rank, in the
+namespace of the `dense-swa-window-v1` codec:
+
+- the chunks of the paged pool, under the usual keys, with the full-attention
+  layers' bytes only (about half of a chunk without the pool for gpt-oss);
+- the *window* of a prompt: the window pool's pages behind the prompt's last full
+  chunk boundary, the only part of the sliding layers' KV a request resuming
+  there reads. It is `ceil(pages / pages_per_object)` objects under
+  `{namespace}/w{rank}of{world}/swa-{digest}/{part}`, a slot's worth of pages
+  each and the last one what is left, in the Mooncake group of the chunk at that
+  boundary (`{namespace}/group/{digest}`): the master evicts a group whole, by
+  the lease its members share, so the window lives and dies with that chunk and
+  every lookup that keeps the chunk keeps the window. A second
+  `DenseKVByteCodec` addresses them by window page.
+
+A save that reaches the prompt's last full chunk carries the window: the
+scheduler pins its pages (`SwaWindowManager.hold_window`, at most 32 windows at
+once) and releases them when every rank has reported on
+`dense.swa_window.saved`; the workers pack and put the window after the chunks.
+A request that finishes before that save is emitted (the Store writes slower than
+prefill computes) pins the window as it finishes, so the late save still finds
+it.
+A host hit is usable only at a boundary whose window is in the Store, so the
+scheduler caps every hit at the rightmost such boundary
+(`install_hit_cap_hook`); the load restores the chunks into their blocks and the
+window into pages reserved for it (`SwaWindowManager.reserve_for_load`), the
+scratch page standing in for a block whose page the request already holds. A
+window the Store no longer serves fails its load once (the request prefills) and
+is then forgotten until a request saves it again. The scheduler's index of
+windows lives in its process: a restart, or another engine sharing the Store,
+does not see them, so a host hit is then capped to a miss until the prompt is
+saved again.
 
 ### Completion protocol and failure handling
 

@@ -101,6 +101,11 @@ class KVCacheTensor:
     # touch them. The dense codec skips them; the state tier reaches the same
     # bytes through ``state_entry_views``.
     per_request_state: bool = False
+    # True when the tensors above are a sliding-window layer's pages in the SWA
+    # window pool (`model_engine/swa_window_pool.py`): addressed by window page,
+    # not by scheduler block id, so a mover of blocks takes them as a pool of
+    # their own (`mooncake_store/swa_window.py`).
+    window_pool: bool = False
 
 
 @dataclass
@@ -2364,6 +2369,12 @@ class Config:
     # (models/deepseek_v41/bounded_replay.py). On by default;
     # --no-decoder-swa-bounded-replay turns it off. No effect on other models.
     enable_decoder_swa_bounded_replay: bool = True
+    # Dense MHA models that mix sliding-window and full-attention layers keep
+    # only the window of the sliding layers in a small second pool
+    # (model_engine/swa_window_pool.py). On by default where it applies
+    # (`swa_pool_refusal` and the attention builder say why not);
+    # --no-swa-window-kv-pool keeps the single pool. No effect on other models.
+    swa_window_kv_pool: bool = True
     # The fewest rows the forward that finishes a prompt runs: one that resumes
     # closer to the prompt's end starts that much earlier, recomputing rows
     # the cache already holds (`BlockManager.replay_start`). Set by the model,
@@ -4132,6 +4143,9 @@ class Config:
         # graphs (early + late layers) instead of one; both compile under the
         # `backbone` tag, so the flag must key the artifacts.
         factors.append(getattr(self, "enable_decoder_swa_bounded_replay", True))
+        # The sliding layers of a dense MHA model write and read a second pool
+        # through their own slot mapping and block tables.
+        factors.append(getattr(self, "swa_window_kv_pool", True))
         # The resolved layout changes traced Q-scale shapes and compressor
         # writes in both V4 and V4.1. Hash the same snapshot their caches use.
         if self.index_cache_layout is not None:
