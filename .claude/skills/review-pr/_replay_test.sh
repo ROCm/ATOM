@@ -88,9 +88,13 @@ gh() {
   case " $* " in
     *" graphql --paginate --slurp "*) cat "$REC" ;;
     *" graphql --paginate "*) python3 -c 'import json, sys; [print(json.dumps(p)) for p in json.load(open(sys.argv[1]))]' "$REC" ;;
+    # Two pages of inline comments; gh reads past the first only with --paginate.
     *" repos/o/r/pulls/1/comments "*)
       echo '{"user": {"login": "maint", "type": "User"}, "body": "fix x", "path": "a.py", "line": 3}'
-      echo '{"user": {"login": "aiter-bot", "type": "User"}, "body": "mine", "path": "a.py", "line": 4}' ;;
+      echo '{"user": {"login": "aiter-bot", "type": "User"}, "body": "mine", "path": "a.py", "line": 4}'
+      case " $* " in
+        *" --paginate "*) echo '{"user": {"login": "rev2", "type": "User"}, "body": "page two", "path": "b.py", "line": 9}' ;;
+      esac ;;
     *) return 1 ;;
   esac
 }
@@ -100,9 +104,9 @@ STUB
   python3 -c 'import json, sys; print(*[json.loads(l)["user"] for l in open(sys.argv[1])])' "$w/reviews.jsonl"
   tr '\n' '|' < "$w/comments.txt"
 }
-check "pr_reviews reads every page gh slurps, and inline_comments leaves the bot's own out" \
+check "pr_reviews reads every page gh slurps and every page of inline comments, and inline_comments leaves the bot's own out" \
   "$(reviews_of)" "copilot-pull-request-reviewer valar-cop valarLip
-[INLINE maint] a.py:3|  fix x|"
+[INLINE maint] a.py:3|  fix x|[INLINE rev2] b.py:9|  page two|"
 
 # Whether the PR still merges into its merge target is git's own merge of the two commits
 # (applies_check), the same question live and in a replay: a binary file the diff text
@@ -206,8 +210,8 @@ check "the head holds exactly the PR's files at head" \
   "$(python3 -c '
 import json, os, sys
 r = sys.argv[1]
-print(json.dumps(sorted(os.path.relpath(os.path.join(d, f), r) for d, _, fs in os.walk(r) for f in fs), ensure_ascii=False))' "$HW/head")" \
-  '[".gitattributes", "atom/café.py", "atom/fast path.py", "link.py", "r2.py", "x"]'
+print(json.dumps(sorted(os.path.relpath(os.path.join(d, f), r) for d, _, fs in os.walk(r) for f in fs)))' "$HW/head")" \
+  '[".gitattributes", "atom/caf\u00e9.py", "atom/fast path.py", "atom/l\udce9gacy.py", "link.py", "r2.py", "x"]'
 check "a link is a file holding its target, never followed" \
   "$([ -L "$HW/head/link.py" ] && echo link || cat "$HW/head/link.py")" "/etc/passwd"
 check "the file where a directory was is the head's blob, no attribute applied" "$(cat "$HW/head/x")" \
