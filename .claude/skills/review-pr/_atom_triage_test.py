@@ -67,7 +67,7 @@ KINDS = [
 
 
 @pytest.mark.parametrize("path, want", KINDS)
-def test_one_classifier_decides_every_reader(path, want, tmp_path):
+def test_one_classifier_decides_every_reader(path, want):
     """kind() is the one answer, and depth (rules.json) and the validation triage
     (validation_requirement.json) give it: product code is Standard and runtime;
     build is runtime but Quick; prose and tests are neither."""
@@ -75,7 +75,7 @@ def test_one_classifier_decides_every_reader(path, want, tmp_path):
     assert _atom_triage.depth(files(path, 1), {})[0] == (
         "Standard" if want == "product" else "Quick"
     )
-    facts, _ = _atom_triage.validation({path: {"status": "M"}}, tmp_path)
+    facts, _ = _atom_triage.validation({path: {"status": "M"}})
     assert facts["families"] == [want]
     assert facts["required"] is (want in ("build", "product"))
 
@@ -251,8 +251,8 @@ def test_depth_reads_no_family():
     assert _atom_triage.depth(small, {"atom/kv_transfer/x.py": None})[0] == "Deep"
 
 
-def test_no_file_list_from_git_requires_validation(tmp_path):
-    facts, lines = _atom_triage.validation(None, tmp_path)
+def test_no_file_list_from_git_requires_validation():
+    facts, lines = _atom_triage.validation(None)
     assert facts["required"] is True and facts["families"] == []
     assert lines[0] == "validation triage: REQUIRED ()"
 
@@ -274,8 +274,9 @@ def test_no_file_list_from_git_requires_validation(tmp_path):
         (
             {"atom/x.py": "M", "tests/benchmarks/test_a.py": "A"},
             None,
-            "no existing test imports",
+            "touches no test target",
         ),
+        ({"atom/utils/foo.py": "M"}, None, "touches no test target"),
         (
             {"docs/a.md": "M", "tests/test_a.py": "M"},
             None,
@@ -283,14 +284,13 @@ def test_no_file_list_from_git_requires_validation(tmp_path):
         ),
     ],
 )
-def test_the_validation_target_is_the_one_test_the_pr_touches(
-    tmp_path, changed, target, blocker
-):
+def test_the_validation_target_is_the_one_test_the_pr_touches(changed, target, blocker):
     """A target only from a test the PR touches (or adds, when it touches several), never
-    a benchmark; without one, the reason, the run's tree holding no test that imports it.
+    a benchmark; without one, no target: no existing test is read for one (hostile14 I4:
+    a regex over test source picked one naming the changed module in a comment).
     """
     files = {p: {"status": s} for p, s in changed.items()}
-    facts, _ = _atom_triage.validation(files, tmp_path)
+    facts, _ = _atom_triage.validation(files)
     assert facts["target"] == target
     assert (blocker or "") in (facts["blocking_reason"] or "")
 
@@ -357,8 +357,10 @@ def test_a_finding_on_an_oddly_named_file_is_in_the_prs_scope(tmp_path):
 
 def test_an_oddly_named_files_families_are_its_paths(tmp_path):
     """git's own name for a file with a space decides its families: under
-    atom/model_engine/ importing aiter it derives C1 and N1."""
-    _, facts = scoped(tmp_path, ODD[:1], line="from aiter import dtypes\n")
+    atom/model_engine/ reaching aiter.dtypes.fp8 it derives C1 and N1."""
+    _, facts = scoped(
+        tmp_path, ODD[:1], line="from aiter import dtypes as d; x = d.fp8\n"
+    )
     assert "C1" in facts["rules"] and "N1" in facts["rules"]
 
 

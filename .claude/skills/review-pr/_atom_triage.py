@@ -316,26 +316,7 @@ def is_candidate_target(path):
     return {"tests-tree", "test-module"} <= areas and "benchmarks" not in areas
 
 
-def reached_tests(project_root, paths):
-    """The existing tests that import a changed atom/ module (scripts/affected_tests.py,
-    ATOM's own), or [] when it cannot run here, which it says."""
-    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "scripts"))
-    try:
-        import affected_tests
-
-        reached, _hubs = affected_tests.affected_tests(
-            pathlib.Path(project_root), paths, 30
-        )
-    except (ImportError, OSError, ValueError, re.error) as exc:
-        print(
-            f"note: affected_tests unavailable ({exc}); target selection falls back",
-            file=sys.stderr,
-        )
-        return []
-    return [r for r in reached if is_candidate_target(r)]
-
-
-def pick_target(required, paths, added, project_root):
+def pick_target(required, paths, added):
     """(target, basis, blocker): the one test target a validator would run, or why none."""
     candidates = sorted(p for p in paths if is_candidate_target(p))
     added_candidates = [p for p in candidates if p in added]
@@ -354,36 +335,23 @@ def pick_target(required, paths, added, project_root):
                 "name the target explicitly rather than letting the tool pick"
             ),
         )
-    reached = reached_tests(project_root, paths)
-    if len(reached) == 1:
-        return (
-            reached[0],
-            (
-                "no test in this PR, but one existing test imports the changed module "
-                "(scripts/affected_tests.py)"
-            ),
-            None,
-        )
-    if reached:
-        return (
-            None,
-            None,
-            (
-                f"the PR ships no test, and {len(reached)} existing tests reach the changed "
-                "module; name the target explicitly rather than letting the tool pick"
-            ),
-        )
+    # A test the PR does not touch is not named here. Whether an existing test exercises
+    # the change is not in its imports: an import is neither a call of the changed code
+    # nor the only way to reach it (importlib, a fixture, a subprocess), and a test
+    # importing a module may never reach the lines changed. Nothing exact decides it, so
+    # the target is the reviewer's to name (hostile14 I4: a regex over test source picked
+    # a test that named the module only in a comment).
     return (
         None,
         None,
         (
-            "the PR changes runtime code, ships no test target, and no existing test "
-            "imports the changed module"
+            "the PR changes runtime code and touches no test target; no existing test is "
+            "picked for it -- name the target explicitly"
         ),
     )
 
 
-def validation(files, project_root):
+def validation(files):
     """(validation_requirement.json's facts, validation.txt's lines). `files` is
     scope.json's (git's list), None when git could not name them: then the requirement
     is decided as for runtime code."""
@@ -392,7 +360,7 @@ def validation(files, project_root):
     runtime_paths = [p for p in paths if kind(p).type in RUNTIME]
     required = bool(runtime_paths) or files is None
     added = {p for p, c in (files or {}).items() if c["status"] == "A"}
-    target, basis, blocker = pick_target(required, paths, added, project_root)
+    target, basis, blocker = pick_target(required, paths, added)
     facts = {
         "required": required,
         "families": kinds,
@@ -430,15 +398,15 @@ def validation(files, project_root):
 
 
 def main(argv):
-    """validation <scope.json> <out json> <project root>."""
-    if len(argv) != 4 or argv[0] != "validation":
+    """validation <scope.json> <out json>."""
+    if len(argv) != 3 or argv[0] != "validation":
         print(main.__doc__, file=sys.stderr)
         return 2
-    scope_path, out_path, root = argv[1:]
+    scope_path, out_path = argv[1:]
     files = json.loads(pathlib.Path(scope_path).read_text(encoding="utf-8")).get(
         "files"
     )
-    facts, lines = validation(files, root)
+    facts, lines = validation(files)
     pathlib.Path(out_path).write_text(
         json.dumps(facts, indent=2) + "\n", encoding="utf-8"
     )
