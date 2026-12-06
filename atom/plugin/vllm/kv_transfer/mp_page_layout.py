@@ -81,6 +81,11 @@ _NON_PAGE_ROLES: frozenset[str] = frozenset(
         # with a declared pool). The plugin builds no such tensor, and a
         # one-element scale would fail the block-axis check below.
         "scale_is_per_tensor",
+        # Not a plane either: True marks a sliding-window layer's tensors in the
+        # SWA window pool, addressed by window page. The Mooncake Store offload
+        # moves them (`mooncake_store/swa_window.py`); this layout never sees
+        # the pool, which the engine keeps off under a vLLM plugin.
+        "window_pool",
     }
 )
 
