@@ -47,15 +47,12 @@ Two sources drive this review:
 4. Record the head SHA and the merge base. If the author pushes while you review,
    re-diff before posting and say which head each point is about.
 5. Start the tests now, in the background, and read the code while they run:
-   `python /app/ATOM/.claude/skills/review-pr/scripts/affected_tests.py /tmp/prN_review <merge-base> /app/logs_claude/prN_review/tests`.
-   It picks the diff's test files plus every existing test that imports a changed
-   module — a test the new code breaks is usually not in the diff — runs them the
-   way CI does (no aiter / triton / FlyDSL), then runs the files CI skips (GPU and
-   aiter-backed tests) in the real environment on HIP 4–7, and reruns every
-   head failure at the merge base. Read `tests/summary.txt`: a `REGRESSION` or
-   `NEW-TEST` line is a finding to trace; a failure that also fails at the
-   merge base predates the PR and needs at most one sentence, not an
-   investigation. Do not rerun the suite yourself.
+   the diff's own test files, plus the existing tests you find importing a changed
+   module as you read it — a test the new code breaks is usually not in the diff.
+   Run them the way CI does (no aiter / triton / FlyDSL), then the ones CI skips
+   (GPU and aiter-backed tests) in the real environment, and rerun every head
+   failure at the merge base: a failure there too predates the PR and needs at
+   most one sentence, not an investigation; one only at head is a finding to trace.
 6. Classify every red CI check before blaming the PR: read the failed step; a
    readthedocs build failing on a code-only or `.claude/`-only change is
    unrelated infra (ATOM#1549); a job main also fails in the same window is baseline; logs
