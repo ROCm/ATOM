@@ -5,7 +5,7 @@ import ast
 from dataclasses import replace
 from pathlib import Path
 from types import MethodType, SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import torch
@@ -38,7 +38,7 @@ def functions(path, names, scope=None, *, class_name=None):
 def api():
     scope = functions(
         OPS + "a8w4_attention.py",
-        ["supports_a8w4_attention"],
+        ["a8w4_attention_backend", "supports_a8w4_attention"],
         {
             "envs": SimpleNamespace(ATOM_DSV41_A8W4_ATTN="auto"),
             "get_mla_sparse_prefill_v41_backend": Mock(return_value="opus"),
@@ -54,33 +54,59 @@ def api():
 
 
 @pytest.mark.parametrize(
-    "backend,rows", [("opus", 0), ("opus", 4), ("asm", 65536), (None, 65537)]
+    "asm,opus,expected",
+    [
+        # gfx1250: the fused Q/O ASM entry, raw BF16 Q in, MXFP8 O out.
+        ("asm", None, "asm"),
+        # gfx950: OPUS reads MXFP8 Q and returns BF16 attention.
+        (None, "opus", "opus"),
+        ("asm", "opus", "asm"),
+        (None, None, None),
+    ],
 )
-def test_support_query_uses_current_shape_and_intended_dtypes(api, backend, rows):
+@pytest.mark.parametrize("rows", [0, 4, 65536])
+def test_support_query_describes_each_contract_with_its_own_q(
+    api, asm, opus, expected, rows
+):
     query = SimpleNamespace(
         shape=torch.Size((2, rows, 64, 512)),
         device=torch.device("cuda:3"),
         dtype=torch.bfloat16,
     )
     probe = api["get_mla_sparse_prefill_v41_backend"]
-    probe.return_value = backend
-    assert api["supports_a8w4_attention"](query, 0.125) is (backend is not None)
-    probe.assert_called_once_with(
-        query.device,
-        (2 * rows, 64, 512),
-        unified_kv_dtype=torch.uint8,
-        softmax_scale=0.125,
-        q_dtype=torch.float8_e4m3fn,
-        q_scale_dtype=torch.float8_e8m0fnu,
-        unified_kv_scale_dtype=torch.float8_e4m3fn,
-        kv_dtype=torch.float8_e4m3fn,
-        kv_scale_dtype=torch.float8_e8m0fnu,
-        layout="contiguous",
+    probe.side_effect = lambda *args, q_dtype, **kwargs: (
+        asm if q_dtype == torch.bfloat16 else opus
     )
+    assert api["a8w4_attention_backend"](query, 0.125) == expected
+    planes = {
+        "unified_kv_dtype": torch.uint8,
+        "softmax_scale": 0.125,
+        "unified_kv_scale_dtype": torch.float8_e4m3fn,
+        "kv_dtype": torch.float8_e4m3fn,
+        "kv_scale_dtype": torch.float8_e8m0fnu,
+        "layout": "contiguous",
+    }
+    shape = (2 * rows, 64, 512)
+    calls = [call(query.device, shape, q_dtype=torch.bfloat16, **planes)]
+    if asm is None:
+        calls.append(
+            call(
+                query.device,
+                shape,
+                q_dtype=torch.float8_e4m3fn,
+                q_scale_dtype=torch.float8_e8m0fnu,
+                **planes,
+            )
+        )
+    assert probe.call_args_list == calls
+    probe.reset_mock()
+    assert api["supports_a8w4_attention"](query, 0.125) is (expected is not None)
+    assert probe.call_args_list == calls
 
 
 def test_off_needs_no_device_probe(api):
     api["envs"].ATOM_DSV41_A8W4_ATTN = "off"
+    assert api["a8w4_attention_backend"](object(), 512**-0.5) is None
     assert api["supports_a8w4_attention"](object(), 512**-0.5) is False
     api["get_mla_sparse_prefill_v41_backend"].assert_not_called()
 
@@ -141,34 +167,61 @@ def test_adapter_preserves_source_storage_and_csr(api, rows, splits, fp4):
     assert kwargs == {"out": out, "num_kv_splits": splits}
 
 
+@pytest.mark.parametrize("runs_bf16", [False, True])
 @pytest.mark.parametrize(
-    "packed,supported", [(False, True), (True, False), (True, True)]
+    "packed,backend",
+    [(False, "asm"), (False, "opus"), (True, None), (True, "asm"), (True, "opus")],
 )
-def test_only_packed_cache_queries_a8w4_support(supported, packed):
-    probe = Mock(return_value=supported)
+def test_only_packed_cache_queries_a8w4_backend(backend, packed, runs_bf16):
+    probe = Mock(return_value=backend)
     scope = functions(
         "atom/models/deepseek_v41/attention.py",
         ["_use_a8w4_attention"],
-        {"supports_a8w4_attention": probe},
+        {"a8w4_attention_backend": probe},
         class_name="Attention",
     )
     query = object()
-    assert scope["_use_a8w4_attention"](
-        SimpleNamespace(softmax_scale=512**-0.5), query, SimpleNamespace(packed=packed)
-    ) is (packed and supported)
+    owner = SimpleNamespace(
+        softmax_scale=512**-0.5, wo_a=SimpleNamespace(runs_bf16=runs_bf16)
+    )
+    # Only the ASM contract hands its MXFP8 output straight to the FP8 wo_a.
+    expected = None if not packed or (backend == "asm" and runs_bf16) else backend
+    assert (
+        scope["_use_a8w4_attention"](owner, query, SimpleNamespace(packed=packed))
+        == expected
+    )
     if packed:
         probe.assert_called_once_with(query, 512**-0.5)
     else:
         probe.assert_not_called()
 
 
+def test_opus_selection_reads_no_wo_a():
+    """gfx950 owners without a `wo_a` still select OPUS A8W4."""
+    scope = functions(
+        "atom/models/deepseek_v41/attention.py",
+        ["_use_a8w4_attention"],
+        {"a8w4_attention_backend": Mock(return_value="opus")},
+        class_name="Attention",
+    )
+    owner = SimpleNamespace(softmax_scale=512**-0.5)
+    assert (
+        scope["_use_a8w4_attention"](owner, object(), SimpleNamespace(packed=True))
+        == "opus"
+    )
+
+
+@pytest.mark.parametrize("contract", ["asm", "opus"])
 @pytest.mark.parametrize("bounded", [False, True])
-def test_support_is_requeried_before_each_q_producer(api, bounded):
+def test_support_is_requeried_before_each_q_producer(api, bounded, contract):
     events = []
 
-    def probe(device, shape, **kwargs):
-        events.append(("probe", shape[0]))
-        return "asm" if shape[0] <= 65536 else None
+    def probe(device, shape, *, q_dtype, **kwargs):
+        bf16 = q_dtype == torch.bfloat16
+        events.append(("probe", shape[0], "bf16" if bf16 else "fp8"))
+        if shape[0] > 65536 or bf16 != (contract == "asm"):
+            return None
+        return contract
 
     api["get_mla_sparse_prefill_v41_backend"].side_effect = probe
     scope = functions(
@@ -180,7 +233,7 @@ def test_support_is_requeried_before_each_q_producer(api, bounded):
             "_attention_inputs",
         ],
         {
-            "supports_a8w4_attention": api["supports_a8w4_attention"],
+            "a8w4_attention_backend": api["a8w4_attention_backend"],
             "envs": api["envs"],
         },
         class_name="Attention",
@@ -198,10 +251,15 @@ def test_support_is_requeried_before_each_q_producer(api, bounded):
         rope_quant_window=Mock(return_value=(object(), object())),
         rotate_query=Mock(),
     )
-    owner = SimpleNamespace(softmax_scale=512**-0.5, spec=SimpleNamespace(layer_id=0))
+    owner = SimpleNamespace(
+        softmax_scale=512**-0.5,
+        spec=SimpleNamespace(layer_id=0),
+        wo_a=SimpleNamespace(runs_bf16=False),
+    )
     for name in ("_use_a8w4_attention", "_prepare_attention_live", "_attention_inputs"):
         setattr(owner, name, MethodType(scope[name], owner))
     queries = SimpleNamespace(positions=object()) if bounded else None
+    rotated = 0
     for rows, supported in ((65536, True), (65537, False), (4, True)):
         query = SimpleNamespace(shape=torch.Size((1, rows, 64, 512)), device="cuda:1")
         step = SimpleNamespace(decode=False, requests=(object(),))
@@ -213,29 +271,39 @@ def test_support_is_requeried_before_each_q_producer(api, bounded):
         )
         prepared = step.attention_inputs
         assert prepared[0] is supported
-        assert prepared[1] is (q8 if supported else None)
         assert cache.rope_quant_window.call_args.kwargs["a8w4"] is supported
-        if bounded:
-            assert cache.rotate_query.call_args.args[-1] is prepared[1]
+        if supported and contract == "asm":
+            # BF16 Q goes to the fused Q/O kernel: no Q8 and no Q rotation.
+            assert prepared[1] is None
+            assert cache.rope_quant_window.call_args.args[1] is None
+            assert cache.rotate_query.call_count == rotated
         else:
-            assert cache.rope_quant_window.call_args.args[-1] is prepared[1]
-    assert events == [
-        ("probe", 65536),
-        ("Q8", 65536),
-        ("probe", 65537),
-        ("BF16", 65537),
-        ("probe", 4),
-        ("Q8", 4),
-    ]
+            assert prepared[1] is (q8 if supported else None)
+            if bounded:
+                assert cache.rotate_query.call_args.args[-1] is prepared[1]
+            else:
+                assert cache.rope_quant_window.call_args.args[-1] is prepared[1]
+        rotated = cache.rotate_query.call_count
+    expected = []
+    for rows in (65536, 65537, 4):
+        supported = rows <= 65536
+        expected.append(("probe", rows, "bf16"))
+        if supported and contract == "asm":
+            continue
+        expected += [("probe", rows, "fp8"), ("Q8" if supported else "BF16", rows)]
+    assert events == expected
 
 
 @pytest.mark.parametrize("plugin", [False, True])
-@pytest.mark.parametrize("a8w4", [False, True])
+@pytest.mark.parametrize("backend", [None, "opus", "asm"])
 @pytest.mark.parametrize("decode", [False, True])
 @pytest.mark.parametrize("bounded", [False, True])
 def test_native_and_plugin_use_same_sources_and_commit_order(
-    plugin, a8w4, decode, bounded
+    plugin, backend, decode, bounded
 ):
+    # The plugin copy runs A8W4 only on the MXFP8-Q ("opus") contract; a
+    # cache served only by "asm" attends through the BF16 packed kernels there.
+    a8w4 = backend == "opus" or (backend == "asm" and not plugin)
     events, calls = [], []
 
     def attend(*args, **kwargs):
@@ -243,9 +311,16 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
         calls.append((args, kwargs))
         return kwargs["out"].fill_(3)
 
+    def attend_qo(*args):
+        events.append("attention")
+        calls.append((args, {}))
+        args[-1][0].fill_(3)
+        return args[-1]
+
     scope = {
-        "envs": SimpleNamespace(ATOM_DSV41_A8W4_ATTN="auto" if a8w4 else "off"),
+        "envs": SimpleNamespace(ATOM_DSV41_A8W4_ATTN="auto" if backend else "off"),
         "sparse_attn_v41_paged_2src": attend,
+        "sparse_attn_v41_a8w4_qo": attend_qo,
         "packed_prefill": attend,
         "packed_decode": lambda *args: attend(*args, out=args[0]),
         "join_stream": lambda *args: events.append("join"),
@@ -317,9 +392,12 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
         qk_norm=Mock(return_value=(None, None, None)),
         _fork_select=Mock(),
         wq_b=Mock(return_value=query.flatten(-2)),
-        _use_a8w4_attention=Mock(return_value=a8w4),
+        _use_a8w4_attention=Mock(return_value=backend),
         _use_fused_attention=Mock(return_value=False),
+        groups=8,
         _project_out=Mock(side_effect=lambda value, *args: value),
+        # A8W4's planes go to wo_a as they are: [rows, G, H * D // G] views.
+        _project_quantized_out=Mock(side_effect=lambda x_fp8, *args: x_fp8),
     )
     queries = (
         SimpleNamespace(
@@ -341,19 +419,32 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
             "_attend",
         ):
             setattr(model, name, MethodType(scope[name], model))
-        result = scope["forward"](model, None, None, cache, step, None, queries)
+        rope = SimpleNamespace(cos_cache=object(), sin_cache=object())
+        result = scope["forward"](model, None, None, cache, step, rope, queries)
     assert events == ["prepare", "join"] + (
         ["commit", "attention"] if decode else ["attention", "commit"]
     )
     ((args, kwargs),) = calls
-    if a8w4:
+    fused = backend == "asm" and not plugin
+    if fused:
+        # Raw BF16 Q in, MXFP8 O out through the forward's own buffers.
+        assert args[0].data_ptr() == query.data_ptr()
+        assert args[0].dtype == torch.bfloat16
+        assert args[1] is rope.cos_cache and args[2] is rope.sin_cache
+        assert args[4] is csa and args[7] is (ring if decode else staged)
+        assert args[12][0].data_ptr() == q8[0].data_ptr()
+        assert args[12][1].data_ptr() == q8[1].data_ptr()
+    elif a8w4:
         assert args[1] is csa and args[4] is (ring if decode else staged)
         assert args[0][0].data_ptr() == q8[0].data_ptr()
         assert kwargs["pool_scale_dtype"] == torch.float8_e4m3fn
     else:
         assert args[1] == (csa, ring)
         assert args[0].dtype == torch.bfloat16
-    model._use_a8w4_attention.assert_called_once()
+    # The native forward also asks once more, outside the eager region, to
+    # allocate A8W4's MXFP8 output where a recording's `_project_quantized_out`
+    # reads it.
+    assert model._use_a8w4_attention.call_count == (1 if plugin else 2)
     probed_query, probed_cache = model._use_a8w4_attention.call_args.args
     assert (
         probed_query.data_ptr() == query.data_ptr()
