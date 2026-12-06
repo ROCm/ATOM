@@ -66,7 +66,10 @@ from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
 from atom.model_engine.mixed_budget import max_schedulable_decode_bs
-from atom.model_engine.mixed_profile import profile_mixed_memory
+from atom.model_engine.mixed_profile import (
+    profile_mixed_memory,
+    warmup_mixed_cache,
+)
 from atom.model_engine.model_setup import (
     build_model,
     construct_drafter,
@@ -173,7 +176,7 @@ from atom.utils.forward_context import (
 )
 from atom.utils.gc_utils import freeze_gc_heap
 from atom.utils.h2d import PublicationOwner, PublicationRegistry, h2d_producer
-from atom.utils.region_graph import ReqGraph, TokenGraph
+from atom.utils.region_graph import ReqGraph, TokenGraph, retain_eager_cache
 from atom.utils.selector import attn_family, get_attn_backend, has_mla_indexer
 from atom.utils.sp_wrapper import SPModelWrapper
 from atom.utils.tbo import (
@@ -4925,6 +4928,9 @@ class ModelRunner:
         # replays it (`ForwardMode.decide`). Token graphs have no such
         # recording: under TR_HYBRID a split decode runs eagerly.
         self.req_graph = ReqGraph()
+        # Sleep/wake can leave the previous ladder behind. This empty store
+        # cannot replay it; publish the new ladder only after recording.
+        self.capture_sizes_np = np.asarray([0], dtype=np.int32)
         self.tbo_decode_graphs = self.config.enable_tbo_decode and not tr_hybrid
         if self.config.enable_tbo_decode and tr_hybrid and self.rank == 0:
             logger.warning(
@@ -4945,6 +4951,10 @@ class ModelRunner:
                 gc.enable()
                 gc.collect()
 
+        # Serving KV is already allocated. Prime before capture so request
+        # graphs can retain the eager cache without a second warmup afterward.
+        # Measure graph growth from this baseline, excluding the primed cache.
+        cache_primed = self.warmup_kv_cache()
         _rsv_before_capture = torch.cuda.memory_reserved()
         _alloc_before_capture = torch.cuda.memory_allocated()
 
@@ -5008,7 +5018,12 @@ class ModelRunner:
             # made by the drafter and ragged bucket builder.
             return self._build_capture(stage_and_build, *args, **kwargs)
 
-        with pause_gc(), graph_capture(), self.capture_profiler as prof:
+        with (
+            pause_gc(),
+            graph_capture(),
+            retain_eager_cache(cache_primed),
+            self.capture_profiler as prof,
+        ):
             for max_q_len in q_buckets:
                 capture_range = (
                     tqdm.tqdm(self.capture_sizes)
@@ -5132,7 +5147,7 @@ class ModelRunner:
                     ),
                     end_draft_trace if prof is not None else None,
                 )
-            self._record_prefill_graphs()
+            self._record_prefill_graphs(keep_eager_cache=cache_primed)
         self.capture_sizes.sort()
         self.capture_sizes_np = np.asarray(self.capture_sizes, dtype=np.int32)
 
@@ -5205,7 +5220,11 @@ class ModelRunner:
 
         return time.time() - start_time, self.capture_sizes, _pool_bytes
 
-    def _record_prefill_graphs(self) -> None:
+    def warmup_kv_cache(self) -> bool:
+        """Prime runtime allocations after KV binding; False is a completed no-op."""
+        return warmup_mixed_cache(self)
+
+    def _record_prefill_graphs(self, *, keep_eager_cache: bool = False) -> None:
         """Record what a prefill replays: the model's token graphs, then the
         layers it runs per request bucket. A disaggregated decode instance
         receives its prompts' KV, never prefills them."""
@@ -5217,7 +5236,8 @@ class ModelRunner:
         reset_forward_context()
         # The recording forwards' eager halves cached activations outside the
         # graphs' pool; nothing holds them now.
-        torch.cuda.empty_cache()
+        if not keep_eager_cache:
+            torch.cuda.empty_cache()
 
     def _record_tr_graphs(self) -> None:
         """Record the model's token graphs (`atom/utils/region_graph.py`) at
