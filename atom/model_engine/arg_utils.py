@@ -176,6 +176,9 @@ class EngineArgs:
     enable_dp_attention: bool = False
     dp_load_balance: str = DP_LB_DEFAULT
     dp_share_cache_lockstep: bool = False
+    dp_decode_ctx_tokens_per_request: int | None = None
+    dp_session_move_margin: float | None = None
+    dp_session_move_cooldown: float = 60.0
     enable_tbo: str | None = None
     all2all_backend: str | None = None
     moe_backend: str = "standard"
@@ -491,6 +494,32 @@ class EngineArgs:
             "costs were fitted on DeepSeek-V4.1-Flash DEP8 with a Mooncake "
             "Store; other models and tiers are unvalidated, and other tiers "
             "and P/D engines keep the backlog rule. Off by default.",
+        )
+        parser.add_argument(
+            "--dp-decode-ctx-tokens-per-request",
+            type=int,
+            default=None,
+            help="P/D decode consumer under DP attention: weigh a rank's "
+            "in-flight context in its decode load as this many tokens a request "
+            "(the deployment's per-request over per-context-token step cost, "
+            "fitted from decode steps; 491520 for MiniMax-M3.1 DP4 on MI455X). "
+            "Places new sessions, and with --dp-session-move-margin moves them. "
+            "Default: requests only.",
+        )
+        parser.add_argument(
+            "--dp-session-move-margin",
+            type=float,
+            default=None,
+            help="P/D decode consumer with session affinity: move a session to "
+            "the rank with the least decode load when its owner's exceeds that "
+            "by more than this many request-equivalents (the producer pushes the "
+            "moved turn's prompt). Default: sessions stay on their owner.",
+        )
+        parser.add_argument(
+            "--dp-session-move-cooldown",
+            type=float,
+            default=EngineArgs.dp_session_move_cooldown,
+            help="Seconds a moved session stays put (--dp-session-move-margin).",
         )
         parser.add_argument(
             "--enable-tbo",
