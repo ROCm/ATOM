@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from atom.distributed.pcp_utils import PcpBalGroup
     from atom.model_ops.dcp_ops import DcpSparsePrefillKV
     from atom.model_ops.indexer import IndexRows
+    from atom.model_ops.opus_mla import OpusMlaPlan
 
 
 class AttnState(Enum):
@@ -731,6 +732,10 @@ class AttentionMetaData:
     reduce_indptr: torch.Tensor | None = None
     reduce_final_map: torch.Tensor | None = None
     reduce_partial_map: torch.Tensor | None = None
+    # The step's plan for aiter's opus flat-row MLA decode
+    # (`atom.model_ops.opus_mla`), set by the MLA builder on a decode bucket
+    # that runs it; None keeps `mla_decode_fwd`.
+    opus_plan: "OpusMlaPlan | None" = None
 
     # The model's decode round's share of this step (`RoundService`): set once
     # by the attention builder; the builder, its cache, Engram staging, the
