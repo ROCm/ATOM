@@ -1144,6 +1144,11 @@ impl PDRouter {
         );
         let ctx = match pair {
             Ok(ctx) => ctx,
+            // The pair's workers cannot transfer KV to each other (MoRI-IO TP
+            // sizes, or a prefill pool READ already found it cannot address).
+            Err(AdapterError::UnsupportedTopology(reason)) => {
+                return error::bad_gateway("unsupported_pd_topology", reason)
+            }
             Err(error) => return Self::handle_serialization_error(error),
         };
         // MoRI parses legacy peer addresses embedded in request IDs before explicit

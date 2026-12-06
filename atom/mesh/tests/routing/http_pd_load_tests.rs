@@ -2195,6 +2195,13 @@ async fn moriio_write_prefill_dep4_pins_prefill_rank_header_and_decode_notify_ta
         .parse::<u64>()
         .unwrap();
     assert!(rank < 4);
+    assert_eq!(
+        p.headers.lock()[0]
+            .get_all("x-data-parallel-rank")
+            .iter()
+            .count(),
+        1
+    );
     assert!(d.headers.lock()[0].get("x-data-parallel-rank").is_none());
     let (pkv, dkv) = (
         &prefill["kv_transfer_params"],
@@ -2291,6 +2298,80 @@ async fn moriio_read_relays_prefill_dp_rank_and_rejects_spanning_prefill_pool() 
         wait_load(&p.worker, 0).await;
         wait_load(&d.worker, 0).await;
     }
+}
+
+/// READ learns from the first answer that a prefill pool spans nodes; later
+/// requests to that prefill fail before dispatch, so they hold no producer
+/// blocks until the READ abort timeout.
+#[tokio::test]
+async fn moriio_read_unreadable_prefill_pool_is_not_dispatched_again() {
+    let mut p = IngressBackend::start(WorkerType::Prefill {
+        bootstrap_port: None,
+    })
+    .await;
+    let mut d = IngressBackend::start(WorkerType::Decode).await;
+    let mut router = tests::create_test_pd_router();
+    router.backend = BackendType::Vllm;
+    router.vllm_kv_connector = VllmKvConnector::MoriioRead;
+    router.adapter = Arc::new(VllmMoriioAdapter::new(&[]).unwrap());
+    let (prefill_worker, decode_worker) = (p.worker.clone(), d.worker.clone());
+    let send = |router: PDRouter| {
+        let placement = router
+            .reserve_pair(
+                PlacementPlan::Pair {
+                    prefill: prefill_worker.clone(),
+                    decode: decode_worker.clone(),
+                    prefill_policy: "random",
+                    decode_policy: "random",
+                    prefill_tokens: 0,
+                },
+                None,
+            )
+            .unwrap();
+        tokio::spawn(async move {
+            let context = PDRequestContext {
+                route: "/v1/chat/completions",
+                is_stream: false,
+                batch_size: None,
+                return_logprob: false,
+                request_text: None,
+                tokens: None,
+                media_count: 0,
+                model_id: None,
+                headers: None,
+            };
+            router
+                .execute_reserved(None, json!({"stream": false}), context, placement)
+                .await
+        })
+    };
+    let task = send(router.clone());
+    let (prefill, reply) = p.next_request().await;
+    let mut kv = moriio_metadata(&prefill);
+    kv["remote_dp_size"] = json!(8);
+    kv["remote_dp_size_local"] = json!(4);
+    reply
+        .send(axum::Json(json!({"kv_transfer_params": kv})).into_response())
+        .unwrap();
+    let response = result(task).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        response.headers()["x-mesh-error-code"],
+        "invalid_moriio_metadata"
+    );
+    drop(response);
+
+    let response = result(send(router)).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        response.headers()["x-mesh-error-code"],
+        "unsupported_pd_topology"
+    );
+    drop(response);
+    assert!(p.requests.try_recv().is_err());
+    assert!(d.requests.try_recv().is_err());
+    wait_load(&p.worker, 0).await;
+    wait_load(&d.worker, 0).await;
 }
 
 /// READ with declared peers P TP4 -> D TP1 (DEP4): a producer reporting a TP
