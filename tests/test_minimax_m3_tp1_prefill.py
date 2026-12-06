@@ -231,7 +231,9 @@ def stage2_api(monkeypatch):
     fused_moe = sys.modules["aiter.fused_moe"]
     api = SimpleNamespace(moe=moe, per_slot=True, prepared=[], runs=[])
     for name, fn in {
-        "fused_moe_prepare_stage2": lambda *a, **kw: api.prepared.append(kw)
+        "fused_moe_prepare_stage2": lambda x, *a, **kw: api.prepared.append(
+            {"hidden_states": x, **kw}
+        )
         or "inputs",
         "supports_stage2_overrides": lambda inputs: api.per_slot,
         "fused_moe_run_stage2": lambda inputs, **kw: api.runs.append((inputs, kw)),
@@ -293,6 +295,71 @@ def test_route_rows_run_aiters_per_slot_stage2_where_it_offers_it(stage2_api, pe
     else:
         assert kw.keys() == {"out"} and kw["out"].shape == (m, h)
         assert kw["out"].data_ptr() == routes.data_ptr()
+
+
+@pytest.mark.parametrize("interleave", [False, True])
+def test_route_rows_hand_aiter_the_mxfp4_input_only_where_it_takes_mxfp4(
+    stage2_api, monkeypatch, interleave
+):
+    """An interleaved gate / up takes FP8 activations on gfx950: aiter then gets
+    the bf16 rows, not the post norm's MXFP4 codes it would read as bf16."""
+    from aiter import ActivationType, dtypes
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    api = stage2_api
+    asked = []
+
+    def resolve(quant_type, w_dtype, **kw):
+        asked.append(kw)
+        interleaved = kw["gate_mode"] == GateMode.INTERLEAVE
+        return dtypes.fp8 if interleaved else dtypes.fp4x2
+
+    monkeypatch.setattr(
+        sys.modules["aiter.fused_moe"], "resolve_activation_dtype", resolve
+    )
+    m, h = 4096, 64
+    layer = SimpleNamespace(
+        w13_weight=torch.empty(0, dtype=torch.uint8),
+        w2_weight=None,
+        w13_weight_scale=None,
+        w2_weight_scale=None,
+        w13_input_scale="w13_input_scale",
+        w2_input_scale=None,
+        w13_bias=None,
+        w2_bias=None,
+        expert_mask=None,
+        activation=ActivationType.Swiglu,
+        swiglu_limit=7.0,
+        apply_router_weight_on_input=False,
+    )
+    method = SimpleNamespace(
+        quant_type=None,
+        is_guinterleave=interleave,
+        fused_experts=None,
+        use_triton=False,
+        fp8_activations=False,
+    )
+    for name in ("fused_moe_extra_args", "activation_dtype"):
+        fn = getattr(api.moe.Mxfp4MoEMethod, name)
+        setattr(method, name, functools.partial(fn, method))
+    x, routes = torch.zeros(m, h, dtype=torch.bfloat16), torch.empty(m, 4, h)
+    x_fp4, x_fp4_scale = torch.zeros(m, h // 2), torch.zeros(m, h // 32)
+    api.moe.Mxfp4MoEMethod.apply_route_rows(
+        method, layer, x, x_fp4, x_fp4_scale, None, None, None, routes, True
+    )
+    ((ask,),) = [asked]
+    assert ask["M"] == m
+    assert ask["gate_mode"] == (
+        GateMode.INTERLEAVE if interleave else GateMode.SEPARATED
+    )
+    ((prepared,),) = [api.prepared]
+    assert prepared["gate_mode"] == ask["gate_mode"].value
+    if interleave:
+        assert prepared["hidden_states"] is x
+        assert prepared["a1_scale"] == "w13_input_scale"
+    else:
+        assert prepared["hidden_states"] is x_fp4
+        assert prepared["a1_scale"] is x_fp4_scale
 
 
 def _w4_index(rows: int, k: int) -> torch.Tensor:
@@ -970,10 +1037,32 @@ def moe_layer():
         use_triton=False,
         fp8_activations=False,
     )
-    method.fused_moe_extra_args = functools.partial(
-        Mxfp4MoEMethod.fused_moe_extra_args, method
-    )
+    for name in ("fused_moe_extra_args", "activation_dtype"):
+        fn = getattr(Mxfp4MoEMethod, name)
+        setattr(method, name, functools.partial(fn, method))
     return SimpleNamespace(layer=layer, method=method, w2_raw=(w2_q, w2_s))
+
+
+@pytest.mark.parametrize("m", [3001, 8192, 20000])
+def test_aiter_takes_mxfp4_activations_in_route_buckets_but_not_interleaved(
+    moe_layer, m
+):
+    """Where `apply_route_rows` hands aiter the post norm's MXFP4 codes: aiter's
+    own activation dtype for the layer, MXFP4 for the separated gate / up M3.1
+    ships, FP8 for an interleaved one (``ATOM_MOE_GU_ITLV``) on gfx950."""
+    import copy
+
+    from aiter import dtypes
+
+    from atom.model_ops.moe import Mxfp4MoEMethod
+
+    method = moe_layer.method
+    interleaved = copy.copy(method)
+    interleaved.is_guinterleave = True
+    assert method.activation_dtype(moe_layer.layer, m) == dtypes.fp4x2
+    assert (
+        Mxfp4MoEMethod.activation_dtype(interleaved, moe_layer.layer, m) == dtypes.fp8
+    )
 
 
 def _routing(m, seed, two_hot):

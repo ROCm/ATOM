@@ -2255,7 +2255,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         it writes each route's weighted bf16 row: True. Summed in slot order they
         give the bytes of a "reduce" GEMM2's output (aiter's moe_reduction order).
         Otherwise the summed output fills the first M*H elements: False.
-        ``x_fp4`` / ``x_fp4_scale``: ``x`` in aiter's per-1x32 MXFP4."""
+        ``x_fp4`` / ``x_fp4_scale``: ``x`` in aiter's per-1x32 MXFP4, used where
+        aiter's activations for this layer and M are MXFP4 (`activation_dtype`)."""
         m, h = x.shape
         reduced = routes.view(-1)[: m * h].view(m, h)
         if (
@@ -2290,7 +2291,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             supports_stage2_overrides,
         )
 
-        prequant = x_fp4 is not None
+        # The MXFP4 copy only where aiter would quantize these rows to MXFP4 itself
+        # (an interleaved gate / up takes FP8 on gfx950); else aiter gets bf16 x.
+        prequant = x_fp4 is not None and self.activation_dtype(layer, m) == dtypes.fp4x2
         inputs = fused_moe_prepare_stage2(
             x_fp4 if prequant else x,
             layer.w13_weight,
