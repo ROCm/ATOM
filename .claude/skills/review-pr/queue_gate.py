@@ -32,7 +32,7 @@ import _identity
 
 # watchdog.py sits next to this file; sys.path[0] is the script's own directory, so this picks
 # up the sibling rather than any installed package of the same name.
-from watchdog import WORKFLOW, GitHub
+from watchdog import WORKFLOW, GitHub, GitHubError
 
 AVG_REVIEW_MINUTES = 50  # measured: a full review is about this
 MAX_WAIT_HOURS = 8  # refuse beyond this rather than accept it; see below
@@ -48,11 +48,17 @@ RECHECK_SECONDS = (
 # to be wrong by a factor of three and still not lose the request.
 
 
-def _age_minutes(stamp, now):
-    t = datetime.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(
-        tzinfo=datetime.timezone.utc
-    )
-    return (now - t).total_seconds() / 60.0
+def _age_minutes(run, now):
+    """How long a run has existed. Its created_at is GitHub's reply: one that is not the
+    API's timestamp is a reply of another shape (GitHubError), not a bug here."""
+    stamp = run.get("created_at")
+    if not isinstance(stamp, str):
+        raise GitHubError(f"run {run['id']} has no created_at: {stamp!r}")
+    try:
+        t = datetime.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError as e:
+        raise GitHubError(f"run {run['id']} has created_at {stamp!r}") from e
+    return (now - t.replace(tzinfo=datetime.timezone.utc)).total_seconds() / 60.0
 
 
 def tunable(env, name, default):
@@ -91,7 +97,7 @@ def survey(api, repo, own_run_id, now):
         if review["status"] == "in_progress":
             running += 1
         elif review["status"] == "queued":
-            waiting.append(_age_minutes(run["created_at"], now))
+            waiting.append(_age_minutes(run, now))
     return running, waiting
 
 
@@ -174,20 +180,25 @@ def run(api, env, now=None, sleep=time.sleep):
     if (env.get("AUTHORIZED") or "").strip().lower() != "true":
         return finish(False, "unauthorized")
 
-    # Authorization fails closed; everything from here does not. Refusing every review because
-    # some part of the queue check broke would turn one bug in this file into an outage of the
-    # whole bot -- a worse failure than the one it guards against, which is a single request lost
-    # in a long queue. So the whole of it degrades, not just the API call: a missing variable, an
-    # unparseable one, a network error on the way out.
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    # An unusable tuning value already falls back to its default, loudly (tunable).
+    cfg = {
+        "avg_minutes": tunable(env, "AVG_REVIEW_MINUTES", AVG_REVIEW_MINUTES),
+        "max_wait_minutes": tunable(env, "MAX_WAIT_HOURS", MAX_WAIT_HOURS) * 60,
+        "no_runner_minutes": tunable(env, "NO_RUNNER_MINUTES", NO_RUNNER_MINUTES),
+    }
+    # Actions sets both for every step; a job without them fails here, as it should.
+    repo = env["GITHUB_REPOSITORY"]
+    own = int(env["GITHUB_RUN_ID"])
+
+    # Authorization fails closed; measuring the queue does not. Refusing every review because
+    # GitHub could not be asked about the queue would turn a network blip into an outage of
+    # the whole bot -- a worse failure than the one this guards against, which is a single
+    # request lost in a long queue. So GitHub's failures degrade to "run it": GitHubError is
+    # every way the client's calls fail outside this code (the network, the HTTP exchange, an
+    # error status, a body that is no JSON, a reply of another shape -- watchdog.py). Anything
+    # else out of here is this script's own bug, and fails the job loudly.
     try:
-        now = now or datetime.datetime.now(datetime.timezone.utc)
-        cfg = {
-            "avg_minutes": tunable(env, "AVG_REVIEW_MINUTES", AVG_REVIEW_MINUTES),
-            "max_wait_minutes": tunable(env, "MAX_WAIT_HOURS", MAX_WAIT_HOURS) * 60,
-            "no_runner_minutes": tunable(env, "NO_RUNNER_MINUTES", NO_RUNNER_MINUTES),
-        }
-        repo = env["GITHUB_REPOSITORY"]
-        own = int(env["GITHUB_RUN_ID"])
         running, waiting = survey(api, repo, own, now)
         verdict, ahead, eta = decide(running, waiting, cfg)
 
@@ -204,29 +215,30 @@ def run(api, env, now=None, sleep=time.sleep):
             verdict, ahead, eta = decide(running, waiting, cfg)
             if verdict != "no-runner":
                 print("::notice::the box was between reviews, not stopped")
+    except GitHubError as e:
+        print(f"::warning::the queue check failed ({e}); proceeding")
+        return finish(True, "unmeasured")
 
-        if verdict == "idle":
-            return finish(True, verdict)  # starts at once; a comment would be noise
+    if verdict == "idle":
+        return finish(True, verdict)  # starts at once; a comment would be noise
 
-        owner = (env.get("OWNER_OVERRIDE") or "").strip() or "zufayu"
+    # The decision is made; telling the requester is the courtesy. A notice that cannot be
+    # posted -- an error status, or GitHubError, where it may even have landed -- never turns
+    # the decision around: a refusal whose notice did land must not then run anyway.
+    owner = (env.get("OWNER_OVERRIDE") or "").strip() or "zufayu"
+    try:
         status = api.comment(repo, env["PR"], message(verdict, ahead, eta, owner))
+    except GitHubError as e:
+        print(f"::warning::could not post the queue notice: {e}")
+    else:
         if not 200 <= status < 300:
+            detail = api.last_error_detail
             print(
                 "::warning::could not post the queue notice: {}{}".format(
-                    status,
-                    f" -- {api.last_error_detail}" if api.last_error_detail else "",
+                    status, f" -- {detail}" if detail else ""
                 )
             )
-        return finish(verdict == "queued", verdict)
-    # Degrade, not crash: the failures measuring the queue can meet -- the network
-    # (OSError), an HTTP error status (RuntimeError, GitHub._get), a body that is no
-    # JSON or a tuning value that is no number (ValueError), a reply of another shape
-    # (KeyError, TypeError). Anything else is this script's own bug, and fails the job.
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as e:
-        print(
-            f"::warning::the queue check failed ({type(e).__name__}: {e}); proceeding"
-        )
-        return finish(True, "unmeasured")
+    return finish(verdict == "queued", verdict)
 
 
 def main():

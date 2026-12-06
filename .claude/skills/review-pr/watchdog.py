@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Report a review that never got a runner.
 
 This is the one failure the in-job notifier cannot reach. With no runner the review job stays
@@ -20,14 +19,16 @@ ATOM's injection of it was removed along with the repo-variable override channel
 is now the only map) -- so this always falls back to the hardcoded owner below.
 """
 
+import http.client
 import json
 import math
 import os
-import _identity
 import sys
 import time
 import urllib.error
 import urllib.request
+
+import _identity
 
 WORKFLOW = "atom-review-bot.yml"
 # The review job's self-hosted label. box_busy asks whether anything at all is holding
@@ -35,6 +36,52 @@ WORKFLOW = "atom-review-bot.yml"
 RUNNER_LABEL = "atom-bot"
 POLL_SECONDS = 120
 PAGE = 100
+
+
+class GitHubError(Exception):
+    """GitHub could not be asked, or did not answer in a form this client can use.
+
+    The one error the client raises, for every way a call can fail outside this code: the
+    network (any OSError, urllib's URLError among them), the HTTP exchange itself
+    (http.client.HTTPException: a truncated body, a garbled status line), an error status
+    on a read, a body that is not JSON, and a reply whose shape is not the one the caller
+    reads (see _records). A caller that degrades on GitHub's failures catches exactly this;
+    a KeyError, TypeError or AttributeError out of the caller's own code is not GitHub's
+    and is not this.
+
+    Deliberately not a RuntimeError subclass, so `except RuntimeError` does not catch it.
+    """
+
+
+def _records(reply, key, fields):
+    """reply[key], checked to be a list of objects carrying each of `fields` with its type.
+
+    `fields` maps a name to a check that takes the value and says whether it is usable.
+    """
+    items = reply.get(key) if isinstance(reply, dict) else None
+    if not isinstance(items, list):
+        raise GitHubError(f"a reply without a {key!r} list")
+    for item in items:
+        if not isinstance(item, dict):
+            raise GitHubError(f"a {key!r} entry that is not an object: {item!r}")
+        for name, usable in fields.items():
+            if not usable(item.get(name)):
+                raise GitHubError(
+                    f"a {key!r} entry with an unusable {name!r}: {item!r}"
+                )
+    return items
+
+
+def _is_str(value):
+    return isinstance(value, str)
+
+
+def _is_id(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+JOB_FIELDS = {"name": _is_str, "status": _is_str}
+RUN_FIELDS = {"id": _is_id}
 
 
 class GitHub:
@@ -56,35 +103,53 @@ class GitHub:
         # threaded through separately instead.
         self.last_error_detail = ""
 
-    def _request(self, path, method="GET", body=None, token=None):
+    def _request(self, path, method="GET", body=None, token=None, read_reply=True):
+        """(status, the parsed reply or None). Raises GitHubError, nothing else, for a call
+        that fails outside this code; an error status comes back as a status.
+
+        A write reads no reply: what it returns is the status, and a reply it never uses
+        must not be able to fail a write that GitHub has already carried out.
+        """
         req = urllib.request.Request(
             self.API + path,
             method=method,
             data=json.dumps(body).encode() if body is not None else None,
-            headers={"authorization": "token %s" % (token or self._token),
-                     "accept": "application/vnd.github+json"})
+            headers={
+                "authorization": f"token {token or self._token}",
+                "accept": "application/vnd.github+json",
+            },
+        )
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
-                return r.status, json.load(r) if r.status != 204 else None
+                return r.status, json.load(r) if read_reply else None
+        # HTTPError is an OSError too: an error status is an answer, not a lost call.
         except urllib.error.HTTPError as e:
             try:
-                self.last_error_detail = e.read().decode("utf-8", errors="replace").strip()
-            except Exception:                                     # noqa: BLE001 - best effort
+                self.last_error_detail = (
+                    e.read().decode("utf-8", errors="replace").strip()
+                )
+            except (OSError, http.client.HTTPException):
                 self.last_error_detail = ""
             return e.code, None
+        # ValueError: json's JSONDecodeError and a body that is not UTF-8.
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            raise GitHubError(f"{method} {path}: {type(e).__name__}: {e}") from e
 
     def _get(self, path):
         status, data = self._request(path)
         if status >= 400:
-            raise RuntimeError("GET %s -> %s" % (path, status))
+            raise GitHubError(f"GET {path} -> {status}")
         return data
 
     def _post(self, path, body, token):
-        status, _ = self._request(path, method="POST", body=body, token=token)
+        status, _ = self._request(
+            path, method="POST", body=body, token=token, read_reply=False
+        )
         return status
 
     def jobs(self, repo, run_id):
-        return self._get("/repos/%s/actions/runs/%s/jobs?per_page=%d" % (repo, run_id, PAGE))["jobs"]
+        reply = self._get(f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page={PAGE}")
+        return _records(reply, "jobs", JOB_FIELDS)
 
     def in_progress_runs(self, repo, workflow):
         """Every in_progress run, not just the first page.
@@ -98,11 +163,13 @@ class GitHub:
         it is counting reviews. When that was a default, widening it for box_busy silently
         widened queue_gate's survey too.
         """
-        where = ("/actions/workflows/%s/runs" % workflow) if workflow else "/actions/runs"
+        where = (f"/actions/workflows/{workflow}/runs") if workflow else "/actions/runs"
         out, page = [], 1
         while True:
-            batch = self._get("/repos/%s%s?status=in_progress&per_page=%d&page=%d"
-                              % (repo, where, PAGE, page))["workflow_runs"]
+            reply = self._get(
+                f"/repos/{repo}{where}?status=in_progress&per_page={PAGE}&page={page}"
+            )
+            batch = _records(reply, "workflow_runs", RUN_FIELDS)
             out += batch
             if len(batch) < PAGE:
                 return out
@@ -110,8 +177,11 @@ class GitHub:
 
     def comment(self, repo, pr, body):
         # Post as the bot, like every other message this workflow sends.
-        return self._post("/repos/%s/issues/%s/comments" % (repo, pr),
-                          {"body": body}, self._bot_token)
+        return self._post(
+            f"/repos/{repo}/issues/{pr}/comments",
+            {"body": body},
+            self._bot_token,
+        )
 
 
 def box_busy(api, repo, own_run_id):
@@ -125,38 +195,43 @@ def box_busy(api, repo, own_run_id):
     aiter#8255 spent 2026-11-18 that way. Asking about the label instead of about ourselves
     costs one wider query and removes the reason for the ban.
     """
-    for run in api.in_progress_runs(repo, None):          # any workflow: it is one box
+    for run in api.in_progress_runs(repo, None):  # any workflow: it is one box
         if run["id"] == own_run_id:
             continue
-        if any(j["status"] == "in_progress" and RUNNER_LABEL in (j.get("labels") or [])
-               for j in api.jobs(repo, run["id"])):
+        if any(
+            j["status"] == "in_progress" and RUNNER_LABEL in (j.get("labels") or [])
+            for j in api.jobs(repo, run["id"])
+        ):
             return True
     return False
 
 
 def notice(msg):
-    print("::notice::%s" % msg)
+    print(f"::notice::{msg}")
 
 
 def warning(msg):
-    print("::warning::%s" % msg)
+    print(f"::warning::{msg}")
 
 
 def failed(msg):
-    print("::error::%s" % msg)
+    print(f"::error::{msg}")
     return 1
 
 
 def stuck_body(mins, owner):
     return (
-        "⚠️ **" + _identity.login() + "** — no self-hosted runner claimed this review in "
-        "%s min, so it has not started. Nothing is wrong with this PR.\n\n"
+        "⚠️ **"
+        + _identity.login()
+        + "** — no self-hosted runner claimed this review in "
+        f"{mins} min, so it has not started. Nothing is wrong with this PR.\n\n"
         "A queued job never fails on its own, so this notice is the only signal: the runner "
         "process is probably not running on the box — see "
         "`.claude/skills/review-pr/RUNNER-SETUP.md` section 5.\n\n"
-        "@%s — please check the runner.\n\n"
+        f"@{owner} — please check the runner.\n\n"
         "<sub>A queued job expires after 24 h. Re-comment `atom-bot review` once it is "
-        "back.</sub>" % (mins, owner))
+        "back.</sub>"
+    )
 
 
 def run(api, env, sleep=time.sleep, clock=time.monotonic):
@@ -169,7 +244,7 @@ def run(api, env, sleep=time.sleep, clock=time.monotonic):
     # the alarm fires at once -- paging the runner owner about a box that is fine. That is the
     # false page this job exists to prevent, so fail as the configuration error it is.
     if not math.isfinite(mins) or mins <= 0:
-        return failed("STUCK_MINUTES is not a usable number of minutes: %r" % raw)
+        return failed(f"STUCK_MINUTES is not a usable number of minutes: {raw!r}")
 
     repo = env["GITHUB_REPOSITORY"]
     own_run_id = int(env["GITHUB_RUN_ID"])
@@ -181,18 +256,22 @@ def run(api, env, sleep=time.sleep, clock=time.monotonic):
     saw_review = False
     while clock() < deadline:
         sleep(POLL_SECONDS)
-        review = next((j for j in api.jobs(repo, own_run_id) if j["name"] == "review"), None)
+        review = next(
+            (j for j in api.jobs(repo, own_run_id) if j["name"] == "review"), None
+        )
         if review is not None:
             saw_review = True
             if review["status"] != "queued":
-                return 0                                    # ours started
+                return 0  # ours started
 
     # The job this watchdog exists to watch was never in its own run's job list -- a rename, or
     # a matrix that suffixes job names. Treating that as "ours started" would report success
     # forever while watching nothing, so name the problem; it is a workflow-structure fault and
     # not a reason to page anyone about the box.
     if not saw_review:
-        return failed("this run has no job named 'review', so the watchdog is watching nothing")
+        return failed(
+            "this run has no job named 'review', so the watchdog is watching nothing"
+        )
 
     # Ask about the box only now. Asking inside the loop and returning on the first yes abandons
     # the PR: the runner can die a minute later with nobody left watching, and a queued job
@@ -206,9 +285,13 @@ def run(api, env, sleep=time.sleep, clock=time.monotonic):
     shown = int(mins) if float(mins).is_integer() else mins
     status = api.comment(repo, env["PR"], stuck_body(shown, owner))
     if not 200 <= status < 300:
-        warning("could not post the stuck-review notice: %s%s" % (
-            status, " -- %s" % api.last_error_detail if api.last_error_detail else ""))
-    return failed("no runner claimed this review in %s min" % shown)
+        warning(
+            "could not post the stuck-review notice: {}{}".format(
+                status,
+                f" -- {api.last_error_detail}" if api.last_error_detail else "",
+            )
+        )
+    return failed(f"no runner claimed this review in {shown} min")
 
 
 def main():

@@ -244,10 +244,10 @@ MUTANTS = [
      "if not saw_review:", "if False:",
      "fails loudly when its own run has no review job"),
     ("failing the job on alarm",
-     'return failed("no runner claimed this review in %s min" % shown)', "return 0",
+     'return failed(f"no runner claimed this review in {shown} min")', "return 0",
      "alarms when no runner ever claims the review"),
     ("the warning when the post is rejected",
-     'warning("could not post', 'notice("could not post',
+     'warning(\n            "could not post', 'notice(\n            "could not post',
      "still fails the job when the notice cannot be posted"),
     ("the owner override",
      '(env.get("OWNER_OVERRIDE") or "").strip() or "zufayu"', '"zufayu"',
@@ -314,7 +314,7 @@ def transport_checks(mod):
         try:
             api._get("/boom")
             out.append(("a failed read raises rather than returning None", False))
-        except RuntimeError:
+        except mod.GitHubError:
             out.append(("a failed read raises rather than returning None", True))
     finally:
         srv.shutdown()

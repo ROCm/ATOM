@@ -9,11 +9,16 @@ Usage: python3 .claude/skills/review-pr/queue_gate_test.py
 
 import contextlib
 import datetime
+import http.server
 import importlib.util
 import io
+import json
 import os
+import socket
+import struct
 import sys
 import tempfile
+import threading
 import urllib.parse
 from pathlib import Path
 
@@ -23,18 +28,11 @@ OWN_RUN = 111
 REPO = "ROCm/ATOM"
 NOW = datetime.datetime(2026, 10, 9, 12, 0, 0, tzinfo=datetime.timezone.utc)
 # What a case can raise and still be reported as a red check rather than end the run:
-# what queue_gate.run degrades on (a mutant that stops catching them lets them out), the
-# fake's AssertionError on a request it does not serve, and an AttributeError from a
-# mutant that breaks a name.
-CASE_ERRORS = (
-    OSError,
-    RuntimeError,
-    ValueError,
-    KeyError,
-    TypeError,
-    AssertionError,
-    AttributeError,
-)
+# GitHubError, what queue_gate.run degrades on (suite adds it: a mutant that stops catching
+# it lets it out), a planted bug's KeyError outside its own case, the fake's AssertionError
+# on a request it does not serve, and a TypeError or AttributeError from a mutant that
+# breaks a call or a name.
+CASE_ERRORS = (KeyError, AssertionError, TypeError, AttributeError)
 
 
 def load(src):
@@ -54,6 +52,86 @@ def stamp(minutes_ago):
     return (NOW - datetime.timedelta(minutes=minutes_ago)).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
+
+
+class ResettingServer(http.server.HTTPServer):
+    """Resets every connection as it arrives (SO_LINGER 0, then close: a TCP RST)."""
+
+    def process_request(self, request, client_address):
+        request.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        request.close()
+
+
+def raw_server(reply, post_reply=b""):
+    """A local HTTP server that answers every GET with `reply` and every POST with
+    `post_reply`, bytes as they are, then hangs up -- or, for a `reply` of None, resets the
+    connection -- the broken exchanges a real network produces, met by the real client.
+    """
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):  # keep the suite's output clean
+            pass
+
+        def do_GET(self):
+            self.close_connection = True
+            self.wfile.write(reply)
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.close_connection = True
+            self.wfile.write(post_reply)
+
+    cls = ResettingServer if reply is None else http.server.HTTPServer
+    srv = cls(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def http_reply(body):
+    return (
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        + b"Content-Length: %d\r\n\r\n" % len(body)
+        + body
+    )
+
+
+# Every way the transport can fail, each as the bytes that produce it.
+TRANSPORT_FAILURES = [
+    # A TCP reset: ConnectionResetError (an OSError and nothing of http.client's), from the
+    # request's send (urllib's URLError) or the reply's read, whichever meets it first.
+    ("ConnectionResetError", None),
+    # The server hangs up with no answer: http.client's RemoteDisconnected.
+    ("RemoteDisconnected", b""),
+    # A body shorter than its Content-Length: http.client.IncompleteRead.
+    (
+        "IncompleteRead",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + b'{"workflow_runs": [',
+    ),
+    # No status line at all: http.client.BadStatusLine.
+    ("BadStatusLine", b"garbage\r\n\r\n"),
+    ("JSONDecodeError", http_reply(b"<html>not json</html>")),
+    # Both lists the gate reads present, their entries not the shape it reads.
+    (
+        "a reply of another shape",
+        http_reply(
+            b'{"workflow_runs": [{"id": "x"}], "jobs": [{"name": "review", "status": 7}]}'
+        ),
+    ),
+]
+
+# Ten reviews running: too deep, so the gate refuses and posts the notice.
+TEN_RUNNING = http_reply(
+    json.dumps(
+        {
+            "workflow_runs": [
+                {"id": 200 + i, "created_at": stamp(60)} for i in range(10)
+            ],
+            "jobs": [{"name": "review", "status": "in_progress"}],
+        }
+    ).encode()
+)
+# The notice created (201), its reply cut short.
+CREATED_CUT_SHORT = b"HTTP/1.1 201 Created\r\nContent-Length: 100\r\n\r\n" + b'{"id": '
 
 
 def drive(mod, scn):
@@ -79,7 +157,9 @@ def drive(mod, scn):
             if "/runs" in u.path:
                 runs = scn.get("runs", [])
                 if runs == "boom":  # the API being unreadable, not empty
-                    raise RuntimeError(f"GET {path} -> 500")
+                    raise mod.GitHubError(f"GET {path} -> 500")
+                if scn.get("bug"):  # a bug of this code's own, not GitHub's
+                    raise KeyError("planted")
                 if callable(runs):  # the box changing between the two looks
                     if int(q["page"][0]) == 1:
                         rec["passes"] += 1
@@ -90,10 +170,20 @@ def drive(mod, scn):
             raise AssertionError(f"unexpected GET {path}")
 
         def _post(self, path, body, token):
-            if scn.get("post_raises"):  # a network error on the way out, not a 4xx
-                raise RuntimeError("connection reset")
             rec["posts"].append({"path": path, "body": body["body"], "token": token})
+            if scn.get(
+                "post_raises"
+            ):  # the notice sent, its answer lost on the way back
+                raise mod.GitHubError("POST: ConnectionResetError: connection reset")
             return scn.get("post_status", 201)
+
+    if "raw" in scn:
+        # The real client, all of it, against a socket that answers with these bytes.
+        api = mod.GitHub("gh-token", "bot-token")
+        server = raw_server(scn["raw"], scn.get("raw_post", b""))
+        api.API = f"http://127.0.0.1:{server.server_address[1]}"
+    else:
+        api, server = Fake("gh-token", "bot-token"), None
 
     with tempfile.NamedTemporaryFile("w+", suffix=".out", delete=False) as fh:
         out_path = fh.name
@@ -115,12 +205,19 @@ def drive(mod, scn):
     try:
         with contextlib.redirect_stdout(buf):
             rec["ok"], rec["verdict"] = mod.run(
-                Fake("gh-token", "bot-token"),
+                api,
                 env,
                 now=NOW,
                 sleep=lambda s: rec.__setitem__("slept", rec["slept"] + s),
             )
+    except KeyError as e:
+        if not scn.get("bug"):
+            raise
+        rec["raised"] = e
     finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
         if saved is None:
             os.environ.pop("ATOM_BOT_LOGIN", None)
         else:
@@ -336,10 +433,61 @@ CASES = [
             ),
             (r["verdict"] == "unmeasured", "verdict was {!r}".format(r["verdict"])),
             (
-                any("RuntimeError" in m for m in r["warnings"]),
+                any("-> 500" in m for m in r["warnings"]),
                 "degraded without naming the cause: {}".format(r["warnings"]),
             ),
             (not r["posts"], "commented about a queue it could not read"),
+        ],
+    ),
+    # The same through the real client: each way the exchange itself can break ends as
+    # GitHubError in GitHub._request, and the gate lets the review through, saying why.
+    *[
+        (
+            f"lets an authorized review through when the queue read meets {cause}",
+            {"raw": reply},
+            lambda r: [
+                (r["ok"] is True, "a broken read stopped an authorized review"),
+                ("ok=true" in r["output_file"], "did not tell the workflow to proceed"),
+                (
+                    r["verdict"] == "unmeasured",
+                    "verdict was {!r}".format(r["verdict"]),
+                ),
+                (
+                    any("queue check failed" in m for m in r["warnings"]),
+                    "degraded in silence: {}".format(r["warnings"]),
+                ),
+            ],
+        )
+        for cause, reply in TRANSPORT_FAILURES
+    ],
+    *[
+        (
+            f"lets an authorized review through when a waiting run's created_at is {why}",
+            {"runs": [{"id": 200, **stamp_field}], "jobs": {200: REVIEW_QUEUED}},
+            lambda r: [
+                (r["ok"] is True, "an unreadable reply stopped an authorized review"),
+                (
+                    r["verdict"] == "unmeasured",
+                    "verdict was {!r}".format(r["verdict"]),
+                ),
+            ],
+        )
+        for why, stamp_field in (
+            ("missing", {}),
+            ("not GitHub's timestamp", {"created_at": "yesterday"}),
+        )
+    ],
+    # GitHub's failures degrade; this code's own do not: a bug fails the job, loudly, rather
+    # than pass every review through unmeasured for as long as nobody reads the warnings.
+    (
+        "fails the job on a bug of its own rather than degrade",
+        dict(busy(0, 0), bug=True),
+        lambda r: [
+            (
+                isinstance(r.get("raised"), KeyError),
+                "a bug in the gate was swallowed as a GitHub failure",
+            ),
+            ("ok=" not in r["output_file"], "wrote a decision for a run that crashed"),
         ],
     ),
     # A repo var is a text box. An unusable value in it must never be more drastic than no value
@@ -371,17 +519,48 @@ CASES = [
             (not r["posts"], "told the requester an idle box was too deep"),
         ],
     ),
-    # The degrade has to cover the whole check, not just the measurement -- this one blows up
-    # after the queue has been read, on the way out.
+    # The queue was measured and the decision made; the notice went out and its answer was
+    # lost. The decision stands either way -- the requester may have read it.
     (
-        "lets the review through when posting the notice blows up",
+        "keeps a queued decision when posting the notice blows up",
         dict(busy(1, 2), post_raises=True),
         lambda r: [
             (
                 r["ok"] is True,
                 "an error after the queue was read stopped an authorized review",
             ),
-            (r["verdict"] == "unmeasured", "verdict was {!r}".format(r["verdict"])),
+            (r["verdict"] == "queued", "verdict was {!r}".format(r["verdict"])),
+            (
+                any("could not post" in m for m in r["warnings"]),
+                "swallowed the failed post",
+            ),
+        ],
+    ),
+    # Through the real client: a write reads no reply, so a 201 whose body is cut short is
+    # the notice posted -- no failure reported, and the refusal stands.
+    (
+        "takes a created notice whose reply is cut short as posted",
+        {"raw": TEN_RUNNING, "raw_post": CREATED_CUT_SHORT},
+        lambda r: [
+            (r["verdict"] == "too-deep", "verdict was {!r}".format(r["verdict"])),
+            ("ok=false" in r["output_file"], "ran a review it told was not queued"),
+            (
+                not any("could not post" in m for m in r["warnings"]),
+                "reported a notice GitHub created as not posted: {}".format(
+                    r["warnings"]
+                ),
+            ),
+        ],
+    ),
+    (
+        "keeps a refusal when its notice landed but the answer was lost",
+        dict(busy(1, 9), post_raises=True),
+        lambda r: [
+            (
+                r["ok"] is False and "ok=false" in r["output_file"],
+                "ran a review the requester was told was not queued",
+            ),
+            (r["verdict"] == "too-deep", "verdict was {!r}".format(r["verdict"])),
         ],
     ),
     (
@@ -454,9 +633,33 @@ MUTANTS = [
     ),
     (
         "the degrade-on-error path",
-        "except (OSError, RuntimeError, ValueError, KeyError, TypeError) as e:",
-        "except ZeroDivisionError as e:",
+        'except GitHubError as e:\n        print(f"::warning::the queue check',
+        'except ZeroDivisionError as e:\n        print(f"::warning::the queue check',
         "lets an authorized review through when the queue cannot be measured",
+    ),
+    *[
+        (
+            f"degrading on RuntimeError, not GitHubError ({cause})",
+            'except GitHubError as e:\n        print(f"::warning::the queue check',
+            'except RuntimeError as e:\n        print(f"::warning::the queue check',
+            f"lets an authorized review through when the queue read meets {cause}",
+        )
+        for cause, _ in TRANSPORT_FAILURES
+    ],
+    (
+        "degrading on everything, a bug of its own included",
+        'except GitHubError as e:\n        print(f"::warning::the queue check',
+        'except Exception as e:\n        print(f"::warning::the queue check',
+        "fails the job on a bug of its own rather than degrade",
+    ),
+    (
+        "letting a lost answer to a refusal's notice run the review",
+        '    except GitHubError as e:\n        print(f"::warning::could not post',
+        (
+            "    except GitHubError as e:\n        return finish(True, 'unmeasured')\n"
+            '        print(f"::warning::could not post'
+        ),
+        "keeps a refusal when its notice landed but the answer was lost",
     ),
     (
         "the fallback for an unusable tuning value",
@@ -486,7 +689,7 @@ def suite(src):
         try:
             bad = [why for ok, why in check(drive(mod, scn)) if not ok]
             out[name] = "; ".join(bad) if bad else None
-        except CASE_ERRORS as e:
+        except (*CASE_ERRORS, mod.GitHubError) as e:
             out[name] = f"threw: {type(e).__name__}: {e}"
     return out
 
