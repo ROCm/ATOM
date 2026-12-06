@@ -21,6 +21,18 @@ STATUS_BEFORE=$(mktemp); git -C "$TOP" status --porcelain -z > "$STATUS_BEFORE"
 # SELFTEST_SCRATCH if set, else the runner's temp directory in CI, else the directory
 # that holds the checkout.
 SCRATCH="${SELFTEST_SCRATCH:-${RUNNER_TEMP:-$(dirname "$TOP")}}"
+# The files the runner hands this step (GITHUB_OUTPUT, GITHUB_ENV, GITHUB_PATH,
+# GITHUB_STATE, GITHUB_STEP_SUMMARY) are the job's, never a test's: a copy of each as it
+# is now, compared with it at the end (hostile25 P1). Then every GITHUB_* and RUNNER_*
+# variable is unset, so every suite below runs as by hand: a script under test that
+# reads one sees none, as on a box, and cannot reach the runner's files through it.
+GUARD_COPIES=$(mktemp -d); GUARD_FILES=()
+for v in GITHUB_OUTPUT GITHUB_ENV GITHUB_PATH GITHUB_STATE GITHUB_STEP_SUMMARY; do
+  [ -n "${!v:-}" ] || continue
+  GUARD_FILES+=("${!v}")
+  [ ! -e "${!v}" ] || cp -- "${!v}" "$GUARD_COPIES/${#GUARD_FILES[@]}"
+done
+for v in $(compgen -v GITHUB_) $(compgen -v RUNNER_); do unset "$v"; done
 t() {  # <name> <got> <want>
   if [ "$2" = "$3" ]; then echo "  ✅ $1"; ok=$((ok + 1))
   else echo "  ❌ $1 — got '$2', want '$3'"; bad=$((bad + 1)); fi
@@ -713,6 +725,15 @@ left=$(cmp -s "$STATUS_BEFORE" "$STATUS_AFTER" && echo none || echo changed)
 t "the suite leaves the checkout's git status as it found it" "$left" "none"
 [ "$left" = none ] || git -C "$TOP" status --porcelain
 rm -f "$STATUS_BEFORE" "$STATUS_AFTER"
+touched=none
+for i in "${!GUARD_FILES[@]}"; do
+  f="${GUARD_FILES[$i]}" copy="$GUARD_COPIES/$((i + 1))"
+  if [ -e "$copy" ]; then cmp -s -- "$copy" "$f" || touched="$f"
+  elif [ -e "$f" ]; then touched="$f"; fi
+done
+t "the suite leaves the runner's GITHUB_OUTPUT/ENV/PATH/STATE/STEP_SUMMARY as it found them" \
+  "$touched" "none"
+rm -rf "$GUARD_COPIES"
 
 echo "=== $ok green / $bad red ==="
 [ "$bad" -eq 0 ]

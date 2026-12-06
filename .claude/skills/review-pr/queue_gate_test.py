@@ -751,7 +751,9 @@ def suite(src):
 
 
 def entry_point(src):
-    """See watchdog_test.py: main() is where the environment variable names actually land."""
+    """See watchdog_test.py: main() is where the environment variable names actually land.
+    Its GITHUB_OUTPUT is a file of this test's: the step running the suite has one of
+    its own, which a test never writes (hostile25 P1)."""
     mod = load(src)
     mod.GitHub = type(
         "Fake",
@@ -762,25 +764,35 @@ def entry_point(src):
         },
     )
     saved = dict(os.environ)
-    os.environ.update(
-        {
-            "GH_TOKEN": "t",
-            "ATOM_BOT_TOKEN": "b",
-            "PR": "42",
-            "GITHUB_REPOSITORY": REPO,
-            "GITHUB_RUN_ID": str(OWN_RUN),
-            "AUTHORIZED": "false",
-        }
-    )
-    try:
-        with contextlib.redirect_stdout(
-            io.StringIO()
-        ):  # its workflow commands are not ours
-            rc = mod.main()
-    finally:
-        os.environ.clear()
-        os.environ.update(saved)
-    return [("main() runs and returns a status", rc == 0)]
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "github_output"
+        os.environ.update(
+            {
+                "GH_TOKEN": "t",
+                "ATOM_BOT_TOKEN": "b",
+                "PR": "42",
+                "GITHUB_REPOSITORY": REPO,
+                "GITHUB_RUN_ID": str(OWN_RUN),
+                "GITHUB_OUTPUT": str(out),
+                "AUTHORIZED": "false",
+            }
+        )
+        try:
+            with contextlib.redirect_stdout(
+                io.StringIO()
+            ):  # its workflow commands are not ours
+                rc = mod.main()
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        written = out.read_text(encoding="utf-8") if out.exists() else None
+    return [
+        ("main() runs and returns a status", rc == 0),
+        (
+            "main() writes its verdict to the GITHUB_OUTPUT it is given",
+            written == "ok=false\n",
+        ),
+    ]
 
 
 def main():
