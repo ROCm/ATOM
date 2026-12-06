@@ -961,7 +961,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSPARK_FUSED_MARKOV_SAMPLE": lambda: (
         os.getenv("ATOM_DSPARK_FUSED_MARKOV_SAMPLE", "1") == "1"
     ),
-    # MiniMax-M3.1's sharded greedy DSpark block (TP 4, up to 64 requests,
+    # The sharded greedy DSpark block (TP 4, up to 64 requests,
     # up to 8 positions, Markov rank 256) in one persistent launch per rank
     # (`dspark_markov_persistent`): the ranks push each position's packed
     # (max, id) words into each other's slots over HIP IPC instead of a launch
