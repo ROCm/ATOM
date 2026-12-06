@@ -233,7 +233,7 @@ def change_paths(path, change):
     base's path it was made from (`from`). A product or backbone file moved out of
     product scope is still a change to that file, so every reader classifies a change
     by both and takes the stricter: a family, a depth reason, a tier or a runtime path
-    either of them derives is derived."""
+    either of them derives is derived, and it is data only where both are (is_data)."""
     source = change.get("from")
     return (path,) if source is None else (path, source)
 
@@ -259,11 +259,14 @@ def changes_product_code(paths):
 
 def is_data(change):
     """Whether a change (triage.scoped_files' value) is to a file that holds no code: the
-    repository's .gitattributes sets REVIEW_DEPTH_DATA on it (`review-depth=data`, read
-    at the merge base by _scope.depth_attrs), nothing else. Git reading it as binary is
-    no such word: one NUL byte makes a C++ change binary (hostile18), so an undeclared
-    binary change is unread code, Deep (deep_reasons)."""
-    return change.get("review_depth") == REVIEW_DEPTH_DATA
+    repository's .gitattributes sets REVIEW_DEPTH_DATA on every one of its paths
+    (`review_depth`, {path: value} read at the merge base by _scope.depth_attrs: the
+    file's, and a rename's or copy's source too -- code moved to a data path is still
+    code, hostile23), nothing else. Git reading it as binary is no such word: one NUL
+    byte makes a C++ change binary (hostile18), so an undeclared binary change is unread
+    code, Deep (deep_reasons)."""
+    depths = change.get("review_depth") or {}
+    return bool(depths) and all(v == REVIEW_DEPTH_DATA for v in depths.values())
 
 
 def deep_reasons(files, facts):

@@ -172,15 +172,18 @@ def test_scope_json_carries_gits_file_list(pr):
     root, work = pr
     scope(root, work)
     kept = json.loads((work / _scope.RECORD).read_text(encoding="utf-8"))
+    source = {"moved.txt": "old.txt"}
     assert kept["files"] == {
-        p: dict(zip(("status", "additions", "deletions", "binary", "review-depth"), v))
-        | {"from": "old.txt" if p == "moved.txt" else None}
+        p: dict(zip(("status", "additions", "deletions", "binary"), v))
+        | {"from": source.get(p)}
+        # Each of its paths' attribute: a rename's source's too.
+        | {"review-depth": {q: "unspecified" for q in (p, source.get(p)) if q}}
         for p, v in {
-            "a.py": ("M", 1, 1, False, "unspecified"),
-            "gone.py": ("D", 0, 1, False, "unspecified"),
-            "logo.bin": ("M", 0, 0, True, "unspecified"),
-            "moved.txt": ("R", 1, 0, False, "unspecified"),
-            "new.py": ("A", 2, 0, False, "unspecified"),
+            "a.py": ("M", 1, 1, False),
+            "gone.py": ("D", 0, 1, False),
+            "logo.bin": ("M", 0, 0, True),
+            "moved.txt": ("R", 1, 0, False),
+            "new.py": ("A", 2, 0, False),
         }.items()
     }
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
@@ -624,19 +627,26 @@ def test_no_github_file_list_is_unverified(pr):
 def test_the_review_depth_attribute_is_the_merge_bases(tmp_path):
     """scope.json carries each file's review-depth from the .gitattributes of the merge
     base: the repository's declaration, which the PR's own .gitattributes does not
-    change (it marks x.cpp data at its head; x.cpp stays unspecified)."""
+    change (it marks x.cpp data at its head; x.cpp stays unspecified). A rename carries
+    the attribute of each of its paths, its source's read at the merge base too
+    (hostile23 I1: k.cpp moved to r.csv is unspecified at k.cpp)."""
     root, work = tmp_path / "repo", tmp_path / "work"
     root.mkdir()
     work.mkdir()
     run(root, "init", "-q")
     attrs = "*.csv review-depth=data\n"
-    base = commit(root, {".gitattributes": attrs, "t.csv": "a\n", "x.cpp": "a\n"})
+    body = "".join(f"int v{i};\n" for i in range(20))
+    base = commit(
+        root, {".gitattributes": attrs, "t.csv": "a\n", "x.cpp": "a\n", "k.cpp": body}
+    )
+    run(root, "rm", "-q", "k.cpp")
     head = commit(
         root,
         {
             ".gitattributes": attrs + "*.cpp review-depth=data\n",
             "t.csv": "b\n",
             "x.cpp": "b\n",
+            "r.csv": body + "int w;\n",
         },
     )
     meta = {
@@ -651,7 +661,12 @@ def test_the_review_depth_attribute_is_the_merge_bases(tmp_path):
     assert scope(root, work)[1] is True
     files = json.loads((work / _scope.RECORD).read_text())["files"]
     got = {p: f[_scope.REVIEW_DEPTH] for p, f in files.items()}
-    want = {".gitattributes": "unspecified", "t.csv": "data", "x.cpp": "unspecified"}
+    want = {
+        ".gitattributes": {".gitattributes": "unspecified"},
+        "r.csv": {"r.csv": "data", "k.cpp": "unspecified"},
+        "t.csv": {"t.csv": "data"},
+        "x.cpp": {"x.cpp": "unspecified"},
+    }
     assert got == want
 
 
@@ -714,7 +729,7 @@ def test_a_base_that_moved_past_the_fork_is_read_at_the_merge_base(
             "additions": 1,
             "deletions": 0,
             "binary": False,
-            _scope.REVIEW_DEPTH: "unspecified",
+            _scope.REVIEW_DEPTH: {"x.cpp": "unspecified"},
             "from": None,
         }
     }

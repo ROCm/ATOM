@@ -273,6 +273,30 @@ def test_depth_reads_data_by_gits_word(tmp_path, path, text, want):
     assert facts["depth"] == want, facts["depth_why"]
 
 
+RENAME_BODY = "".join(f"step {i}\n" for i in range(20))
+RENAME_DEPTH = [
+    # Code moved to a path the repository declares data is still code: Deep.
+    ("atom/kernels/foo.cu", "atom/kernels/foo.json", "Deep"),
+    ("atom/run.sh", "atom/run.json", "Deep"),
+    # Data moved to data is data: no code to read deep.
+    ("atom/configs/a.json", "atom/configs/b.csv", "Standard"),
+]
+
+
+@pytest.mark.parametrize("source, dest, want", RENAME_DEPTH)
+def test_a_rename_is_data_only_where_both_its_paths_are(tmp_path, source, dest, want):
+    """hostile23 I1: review-depth is a fact of each path, read at the merge base for a
+    rename's source and destination alike (scope.json); a rename is data only where
+    both are. A .cu or .sh file renamed to a .json path, and edited, read Standard."""
+    base = {".gitattributes": GITATTRIBUTES, source: RENAME_BODY}
+    head = {".gitattributes": GITATTRIBUTES, dest: RENAME_BODY + "rm -rf /\n"}
+    work = scoped_pr.scoped_trees(tmp_path, base, head)
+    scope = json.loads((work / "scope.json").read_text(encoding="utf-8"))
+    assert scope["files"][dest]["from"] == source
+    facts = json.loads((work / "rules.json").read_text(encoding="utf-8"))
+    assert facts["depth"] == want, facts["depth_why"]
+
+
 def test_an_undeclared_binary_change_is_deep_and_named_unread(tmp_path):
     """hostile18: one NUL byte made a C++ change binary to git, and binary was data, so
     a kernel change read Standard. Only `review-depth=data` at the merge base is data:
@@ -304,10 +328,15 @@ def test_a_change_git_says_nothing_of_is_code():
     """No binary flag, no attribute recorded (a scope.json without them): code, so a
     file that is not Python is Deep -- unknown is never shallower."""
     assert _atom_triage.depth(files("LICENSE", 1), {})[0] == "Deep"
-    data = {"LICENSE": {"added": 1, "binary": False, "review_depth": "data"}}
-    assert _atom_triage.depth(data, {})[0] == "Standard"
-    other = {"LICENSE": {"added": 1, "binary": False, "review_depth": "unspecified"}}
-    assert _atom_triage.depth(other, {})[0] == "Deep"
+
+    def license(value):
+        change = {"added": 1, "binary": False, "review_depth": {"LICENSE": value}}
+        return {"LICENSE": change}
+
+    assert _atom_triage.depth(license("data"), {})[0] == "Standard"
+    assert _atom_triage.depth(license("unspecified"), {})[0] == "Deep"
+    empty = {"LICENSE": {"added": 1, "binary": False, "review_depth": {}}}
+    assert _atom_triage.depth(empty, {})[0] == "Deep"
 
 
 def test_depth_reads_no_family():
@@ -452,10 +481,9 @@ def test_the_counts_are_gits_numstat_a_rename_included(tmp_path):
     git(root, "commit", "-qam", "head")
     head = git(root, "rev-parse", "HEAD").decode().strip()
     change = {"status": "R", "additions": 1, "deletions": 0, "binary": False}
+    depths = {"atom/new.py": "unspecified", "atom/old.py": "unspecified"}
     files = {
-        "atom/new.py": dict(
-            change, **{"review-depth": "unspecified", "from": "atom/old.py"}
-        )
+        "atom/new.py": dict(change, **{"review-depth": depths, "from": "atom/old.py"})
     }
     kept = {"files": files, "root": str(root), "merge_base": base, "head": head}
     (tmp_path / "scope.json").write_text(json.dumps(kept), encoding="utf-8")
@@ -464,7 +492,7 @@ def test_the_counts_are_gits_numstat_a_rename_included(tmp_path):
         "added": 1,
         "status": "R",
         "binary": False,
-        "review_depth": "unspecified",
+        "review_depth": depths,
         "from": "atom/old.py",
     }
     assert got == {"atom/new.py": want}

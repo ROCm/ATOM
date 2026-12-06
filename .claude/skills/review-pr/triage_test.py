@@ -205,7 +205,8 @@ def test_a_renamed_files_imports_are_read_against_its_source(tmp_path):
 def test_read_scope_refuses_a_from_that_disagrees_with_the_status(tmp_path):
     """`from` is a rename's or copy's source and nothing else's: a record with one on
     another status, or a rename without one, is no record _scope.record writes."""
-    change = {"additions": 1, "binary": False, "review-depth": "unspecified"}
+    depths = {"b.py": "unspecified", "a.py": "unspecified"}
+    change = {"additions": 1, "binary": False, "review-depth": depths}
     for status, source in (("M", "a.py"), ("R", None), ("R", 3)):
         kept = {
             "files": {"b.py": dict(change, status=status, **{"from": source})},
@@ -218,6 +219,30 @@ def test_read_scope_refuses_a_from_that_disagrees_with_the_status(tmp_path):
     kept["files"]["b.py"].update(status="R", **{"from": "a.py"})
     (tmp_path / "scope.json").write_text(json.dumps(kept), encoding="utf-8")
     assert triage.read_scope(tmp_path / "scope.json") == kept
+
+
+@pytest.mark.parametrize(
+    "depths",
+    [
+        "data",  # one value for a change of two paths
+        {"b.py": "data"},  # the source's missing
+        {"b.py": "data", "a.py": "data", "c.py": "data"},  # a path the change lacks
+        {"b.py": "data", "a.py": None},  # a value that is no attribute value
+    ],
+)
+def test_read_scope_refuses_a_review_depth_that_is_not_each_paths(tmp_path, depths):
+    """hostile23 I1: review-depth is a fact of each of a change's paths, the source of
+    a rename's included: a record with one value, or one for other paths, is no record
+    _scope.record writes."""
+    change = {"additions": 1, "binary": False, "status": "R", "from": "a.py"}
+    kept = {
+        "files": {"b.py": dict(change, **{"review-depth": depths})},
+        "root": str(tmp_path),
+        "head": None,
+    }
+    (tmp_path / "scope.json").write_text(json.dumps(kept), encoding="utf-8")
+    with pytest.raises(triage._scope.ScopeError):
+        triage.read_scope(tmp_path / "scope.json")
 
 
 def test_a_rename_derives_the_families_of_its_source_too():
@@ -684,7 +709,7 @@ GOOD_CHANGE = {
     "additions": 1,
     "deletions": 0,
     "binary": False,
-    "review-depth": "unspecified",
+    "review-depth": {"a.py": "unspecified"},
 }
 
 

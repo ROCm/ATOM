@@ -46,9 +46,10 @@ longer fetchable, it reviews the whole diff. The Scope line says which.
 
 The PR's files are git's: `--raw --numstat -z` names every path as
 git stores it, a space or a non-ASCII byte included. scope.json carries that list
-(`files`: path -> status, additions, deletions, whether git reads it as binary, its
-`review-depth` attribute at the merge base, and `from`, the merge base's path a rename
-was made from), and it is the run's one list of the
+(`files`: path -> status, additions, deletions, whether git reads it as binary, the
+`review-depth` attribute at the merge base of each of its paths -- the file's and a
+rename's source -- and `from`, the merge base's path a rename was made from), and it
+is the run's one list of the
 PR's files: triage.py gives each of them its tier and reads its lines and blobs from
 git (entry, blob), fetch.sh's head_images writes their head blobs (head-images), and _panel.py
 takes a finding's file scope from it. facts() reads pr.diff through `git apply --numstat
@@ -203,6 +204,11 @@ def depth_attrs(root, rev, paths):
     if len(f) % 3:
         raise ScopeError(f"git check-attr printed {len(f)} fields, not path triples")
     return {f[i]: f[i + 2] for i in range(0, len(f), 3)}
+
+
+def _paths_of(found):
+    """Every path changes()' {path: (..., source)} names: each path, and each source."""
+    return {q for p, change in found.items() for q in (p, change[-1]) if q is not None}
 
 
 def entry(root, rev, path):
@@ -567,8 +573,9 @@ def record(work, root):
     try:
         found = facts(work, root)
         # Read from the merge base's .gitattributes, never the head's: the PR does not
-        # declare its own files data.
-        attrs = depth_attrs(root, found[1], sorted(found[2]))
+        # declare its own files data. A rename's or copy's source is read too: the
+        # attribute is a path's, and a change is to both of its paths.
+        attrs = depth_attrs(root, found[1], sorted(_paths_of(found[2])))
     except ScopeError as exc:
         found = exc
     line, whole = scope_line(meta, info, found)
@@ -583,8 +590,10 @@ def record(work, root):
         "delta": delta,
         # The PR's files as git names them (None when git could not say): the one list
         # triage.py tiers and _panel.py scopes findings by, each with whether git reads
-        # it as binary, its review-depth attribute (depth_attrs) and, for a rename or
-        # copy, the path at the merge base it was made from (`from`; None otherwise).
+        # it as binary, the review-depth attribute (depth_attrs) of each of its paths
+        # ({path: value}: the file's, and for a rename or copy its source's) and, for a
+        # rename or copy, the path at the merge base it was made from (`from`; None
+        # otherwise).
         "files": (
             {
                 p: {
@@ -592,7 +601,7 @@ def record(work, root):
                     "additions": a,
                     "deletions": d,
                     "binary": b,
-                    REVIEW_DEPTH: attrs[p],
+                    REVIEW_DEPTH: {q: attrs[q] for q in (p, src) if q is not None},
                     "from": src,
                 }
                 for p, (st, a, d, b, src) in sorted(found[2].items())

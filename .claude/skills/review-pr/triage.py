@@ -42,7 +42,8 @@ CHANGE_FIELDS = {
     "additions": (int,),
     "status": (str,),
     "binary": (bool,),
-    _scope.REVIEW_DEPTH: (str,),
+    # {path: attribute value}, for exactly the change's paths (_atom_triage.change_paths).
+    _scope.REVIEW_DEPTH: (dict,),
     "from": (str, type(None)),
 }
 # git's status letters whose record names a source path (scope.json `from`).
@@ -70,6 +71,14 @@ def read_scope(scope_path):
                 f"scope.json `files` {path!r}: a `from` with status "
                 f"{change['status']!r} (a rename or copy has one, nothing else does)"
             )
+        depths = change[_scope.REVIEW_DEPTH]
+        if set(depths) != set(_atom_triage.change_paths(path, change)) or not all(
+            isinstance(v, str) for v in depths.values()
+        ):
+            raise _scope.ScopeError(
+                f"scope.json `files` {path!r}: `{_scope.REVIEW_DEPTH}` is no attribute "
+                "value for each of its paths"
+            )
     return kept
 
 
@@ -77,8 +86,9 @@ def scoped_files(scope_path):
     """`rules`' input: the PR's files as _scope.py recorded them (scope.json `files`,
     git's own list, read from `-z` output), each with its added-line count (git's
     numstat), status letter (`--raw`), whether git reads it as binary (numstat's
-    `-`), its `review-depth` attribute (_scope.depth_attrs) and the path a rename was
-    made from (`from`), as read_scope checked them; None when git could not name them.
+    `-`), each of its paths' `review-depth` attribute (_scope.depth_attrs) and the path
+    a rename was made from (`from`), as read_scope checked them; None when git could
+    not name them.
     A name with a space, or one git quotes, is as it is."""
     kept = read_scope(scope_path)
     if kept["files"] is None:
