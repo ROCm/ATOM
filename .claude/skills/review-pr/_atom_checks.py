@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""ATOM's own check that check_prompts.py runs, kept out of that vendored file so it is
-linted like the rest of ATOM's code: the publish step's token and the job's one login.
+"""The check of ATOM's review workflow that check_prompts.py runs: the publish step's
+token and the job's one login. PyYAML's optional import, which check_prompts.py reads the
+workflow with, sits here beside it.
 """
 
 
