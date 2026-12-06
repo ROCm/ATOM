@@ -12,7 +12,12 @@
 #     no unit of it;
 #   - two runs at once: sweeping one, or ending one (TERM), never touches the other's
 #     units;
-#   - a second run whose id is a live run's is refused, and the live run keeps its units.
+#   - a second run whose id is a live run's is refused, and the live run keeps its units;
+#   - a run whose work exits on its own while its job and an agent's scope run leaves
+#     nothing, with no sweep after it;
+#   - the directory a run makes for itself is removed when left empty, kept otherwise;
+#   - with no user manager to ask, run_one.sh starts no run and its status says env.
+# A unit listing the user manager refuses is red, never a placeholder equal to itself.
 # Usage: bash _run_test.sh <skill dir>; exit 0 when every case holds.
 set -uo pipefail
 S="$1"; T=$(mktemp -d); fails=0
@@ -64,8 +69,11 @@ while time.monotonic() < deadline:
 PY
 }
 
-units() {  # <dir>: the loaded units of the run in <dir>, one a line
-  sandbox_units "review-pr-$(systemd-escape -- "${1##*/}")*" || echo "(the user manager did not list them)"
+units() {  # <dir>: the loaded units of the run in <dir>, one a line; a listing the user
+  # manager refused is a name no other call prints (mktemp's), so no check compares it
+  # equal to anything, another refused listing included
+  sandbox_units "review-pr-$(systemd-escape -- "${1##*/}")*" \
+    || mktemp "$T/the-user-manager-did-not-list-units.XXXXXX"
 }
 left() {  # <dir>: what of the run in <dir> is left: its processes and its units
   pgrep -u "$(id -u)" -af -- "$1/" | sed 's/^/process: /'
@@ -114,6 +122,43 @@ check "a run TERMed: nothing of it is left" "$(left "$B1")" ""
 check "ending one run leaves another's units alone" "$(units "$B2")" "$before_b2"
 kill -TERM "$pb2"; wait "$pb2" 2>/dev/null
 check "and that one ends whole in turn" "$(left "$B2")" ""
+
+# D: the work ends on its own (exit 0) while a background job of it and an agent's scope
+# in its slice still run: the run's own end stops them, no sweep after it.
+D="$T/d/runD"; mkdir -p "$D"
+{ printf '. %q\n' "$S/_sandbox.sh"
+  echo 'systemd-run --user --scope --quiet --collect --slice="$(run_slice)" \'
+  echo '  --unit="$(sandbox_prefix)agent.scope" -- \'
+  printf '  python3 -c %q %q &\n' 'import sys, time; open(sys.argv[1], "w").write("up"); time.sleep(300)' "$D/agent.up"
+  printf 'python3 -c %q %q &\n' 'import sys, time; open(sys.argv[1], "w").write("up"); time.sleep(300)' "$D/job.up"
+  printf 'python3 - %q %q <<%q\n' "$D/agent.up" "$D/job.up" PY
+  echo 'import os, sys, time'
+  echo 'deadline = time.monotonic() + 30'
+  echo 'while time.monotonic() < deadline and not all(map(os.path.exists, sys.argv[1:])):'
+  echo '    time.sleep(0.1)'
+  echo 'PY'
+  echo 'exit 0'
+} > "$D/work.sh"
+rc=0; REVIEW_PR_RUN_DIR="$D" bash "$S/_run.sh" bash "$D/work.sh" > "$D/run.out" 2>&1 || rc=$?
+check "a run whose work ends on its own while its job and agent run: it ran them" \
+  "$rc $(cat "$D/agent.up" "$D/job.up" 2>/dev/null)" "0 upup"
+check "and nothing of it is left, with no sweep" "$(left "$D")" ""
+
+# The directory a run makes for itself (no REVIEW_PR_RUN_DIR) is removed when its command
+# leaves nothing in it, and kept with what it left (run_one.sh's WORK on a failure).
+mkdir -p "$T/made"
+TMPDIR="$T/made" bash "$S/_run.sh" true
+check "a run's own directory, left empty, is removed when it ends" "$(ls -A "$T/made")" ""
+TMPDIR="$T/made" bash "$S/_run.sh" bash -c 'echo kept > "$REVIEW_PR_RUN_DIR/x"'
+check "and kept with what its command left in it" "$(cat "$T"/made/review-pr-*/x 2>/dev/null)" kept
+
+# No user manager to ask (no XDG_RUNTIME_DIR runtime, no session bus): run_one.sh starts
+# no run, and its status names the runner (env), for the notify step to route.
+mkdir -p "$T/nomgr"
+rc=0; env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="$T/nomgr/none" GITHUB_WORKSPACE="$T/nomgr" \
+  bash "$S/run_one.sh" 1 > "$T/nomgr/out" 2>&1 || rc=$?
+check "no user manager: run_one.sh refuses, its status says env, exit 9" \
+  "$rc $(cut -f1 "$T/nomgr/.atom-review-status" 2>/dev/null)" "9 env"
 
 rm -rf "$T"
 [ "$fails" -eq 0 ] && echo "ok" || { echo "FAILED"; exit 1; }

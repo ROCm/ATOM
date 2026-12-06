@@ -36,16 +36,35 @@ fi
 PR="${1:?usage: run_one.sh <pr> [owner/repo]}"
 REPO="${2:-ROCm/ATOM}"
 SKILL="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # .claude/skills/review-pr
-# A run SIGKILLed before this one ended nothing: its slice is stopped here.
-[ -n "${REVIEW_PR_RUN:-}" ] || sandbox_sweep
-# This script is a run (_run.sh): it, its jobs and its agents' scopes are units of one
-# slice, all stopped when it ends however it ends. exec: the caller's pid is the run's.
-[ -n "${REVIEW_PR_RUN:-}" ] || exec bash "$SKILL/_run.sh" bash "$SKILL/run_one.sh" "$@"
 PROJ="$(git -C "$SKILL" rev-parse --show-toplevel)"     # repo root
 STATUS="${GITHUB_WORKSPACE:-$PROJ}/.atom-review-status"
+say() { echo "[run_one #$PR] $*"; }
+# Classify a failed review and expose it so the notify step @-mentions the RIGHT owner:
+#   atom -> GLM/backend | flow -> this review pipeline | env -> runner box.
+# Who that resolves to is _notify.py's OWNERS table's job, not this comment's -- it drifted once
+# naming a person by hand; see _notify.py's OWNERS for the live class -> owner map.
+# Writes <class>TAB<message> to the status file the workflow reads, plus an ::error annotation.
+fail() {  # <class> <exit-code> <message...>
+  local cls="$1" code="$2"; shift 2
+  say "$*"
+  echo "::error title=${ATOM_BOT_LOGIN:-aiter-bot}::[$cls] $*"
+  printf '%s\t%s\n' "$cls" "$*" > "$STATUS"
+  exit "$code"
+}
 rm -f "$STATUS"   # fresh run: never inherit a previous run's verdict
-# A status for every unclassified end, however it ends (_run_lib.sh run_traps).
+# A status for every unclassified end, however it ends (_run_lib.sh run_traps) -- set
+# before the run starts, so a run that cannot start says so too.
 run_traps
+if [ -z "${REVIEW_PR_RUN:-}" ]; then
+  # A run's every unit is the user manager's (_run.sh): with none to ask, no run starts.
+  systemctl --user show-environment >/dev/null 2>&1 \
+    || fail env 9 "no systemd user manager answers this user (systemctl --user: XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-unset}); a review runs as units of it -- see RUNNER-SETUP.md"
+  # A run SIGKILLed before this one ended nothing: its slice is stopped here.
+  sandbox_sweep
+  # This script is a run (_run.sh): it, its jobs and its agents' scopes are units of one
+  # slice, all stopped when it ends however it ends. exec: the caller's pid is the run's.
+  exec bash "$SKILL/_run.sh" bash "$SKILL/run_one.sh" "$@"
+fi
 
 # The workflow's timeout-minutes is the real ceiling: AGENT_TIMEOUT x RETRIES x (worker+refuter)
 # can exceed it, and a run killed at the job cap dies mid-agent with no classified status. Cap the
@@ -90,19 +109,6 @@ WORKER_CMD=("$AGENT" -p --dangerously-skip-permissions)
 # with the worker's own. agents.txt records which entrypoint sat in each seat, decided
 # here in the shell so no agent reports on itself.
 REFUTER_BIN="${ATOM_REVIEW_REFUTER_AGENT:-$AGENT}"
-say() { echo "[run_one #$PR] $*"; }
-# Classify a failed review and expose it so the notify step @-mentions the RIGHT owner:
-#   atom -> GLM/backend | flow -> this review pipeline | env -> runner box.
-# Who that resolves to is _notify.py's OWNERS table's job, not this comment's -- it drifted once
-# naming a person by hand; see _notify.py's OWNERS for the live class -> owner map.
-# Writes <class>TAB<message> to the status file the workflow reads, plus an ::error annotation.
-fail() {  # <class> <exit-code> <message...>
-  local cls="$1" code="$2"; shift 2
-  say "$*"
-  echo "::error title=${ATOM_BOT_LOGIN:-aiter-bot}::[$cls] $*"
-  printf '%s\t%s\n' "$cls" "$*" > "$STATUS"
-  exit "$code"
-}
 
 prompt_gate
 

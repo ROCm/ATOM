@@ -664,8 +664,11 @@ echo "[license headers]"
 # without an extension (a shebang) -- begins with the three-line header CLAUDE.md names,
 # after its shebang. Markdown carries none in this repository. The added files are git's
 # own list (-z), against the merge base with main (SELFTEST_BASE, by default origin/main).
-headers=$(git -C "$S" diff -z --name-only --diff-filter=A \
-    "$(git -C "$S" merge-base HEAD "${SELFTEST_BASE:-origin/main}")" HEAD \
+# Red when git cannot name that base or that list, or the list is empty: a check over no
+# file proves nothing (a shallow clone has no merge base, and the list was then empty).
+headers_rc=0
+headers=$(base=$(git -C "$S" merge-base HEAD "${SELFTEST_BASE:-origin/main}") \
+  && git -C "$S" diff -z --name-only --diff-filter=A "$base" HEAD \
   | python3 -c '
 import pathlib, sys
 HEADER = [
@@ -685,10 +688,12 @@ for name in names:
     if head[int(shebang):int(shebang) + 3] != HEADER:
         print(f"{name}: no MIT header")
 print(f"{len(names)} added")
-' "$(git -C "$S" rev-parse --show-toplevel)" 2>&1)
+sys.exit(0 if names else "git named no file this branch adds")
+' "$(git -C "$S" rev-parse --show-toplevel)" 2>&1) || headers_rc=$?
 printf '%s\n' "$headers" | sed 's/^/  /'
 t "every file this branch adds that can carry a comment has the MIT header" \
-  "$(printf '%s\n' "$headers" | grep -c 'no MIT header\|Traceback')" "0"
+  "exit $headers_rc, $(printf '%s\n' "$headers" | grep -c 'no MIT header\|Traceback') without" \
+  "exit 0, 0 without"
 
 echo "=== $ok green / $bad red ==="
 [ "$bad" -eq 0 ]

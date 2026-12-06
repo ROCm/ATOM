@@ -28,20 +28,32 @@ _RUN_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [ "$#" -gt 0 ] || { echo "usage: _run.sh <command...>" >&2; exit 2; }
 
 if [ -z "${REVIEW_PR_RUN_HOLDER:-}" ]; then
-  dir="${REVIEW_PR_RUN_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/review-pr-XXXXXX")}" || exit 1
-  base="${dir##*/}"
+  made=""
+  if [ -z "${REVIEW_PR_RUN_DIR:-}" ]; then
+    REVIEW_PR_RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/review-pr-XXXXXX") || exit 1
+    made=1
+  fi
+  base="${REVIEW_PR_RUN_DIR##*/}"
   id=$(systemd-escape -- "${base#review-pr-}")
   exec systemd-run --user --scope --quiet --collect --unit="review-pr-$id.scope" -- \
-    env REVIEW_PR_RUN_HOLDER="$id" REVIEW_PR_RUN_DIR="$dir" bash "${BASH_SOURCE[0]}" "$@"
+    env REVIEW_PR_RUN_HOLDER="$id" REVIEW_PR_RUN_DIR="$REVIEW_PR_RUN_DIR" \
+    REVIEW_PR_RUN_MADE="$made" bash "${BASH_SOURCE[0]}" "$@"
 fi
 
 REVIEW_PR_RUN="$REVIEW_PR_RUN_HOLDER"
-trap 'run_end; exit 143' TERM INT
-trap run_end EXIT
+# The run is over: its slice stopped whole, and the directory this script made for it
+# removed when the command left nothing in it (run_one.sh's WORK is that directory, kept
+# on a failure for whoever is paged, removed by run_one.sh itself on success).
+run_over() {
+  run_end
+  [ -z "${REVIEW_PR_RUN_MADE:-}" ] || rmdir --ignore-fail-on-non-empty -- "$REVIEW_PR_RUN_DIR"
+}
+trap 'run_over; exit 143' TERM INT
+trap run_over EXIT
 # In the background, so a signal is taken now, not when the command ends; stdin is
 # passed on (a background command's would be /dev/null).
 systemd-run --user --scope --quiet --collect --slice="$(run_slice)" \
   --unit="$(sandbox_prefix)body.scope" -- \
-  env -u REVIEW_PR_RUN_HOLDER REVIEW_PR_RUN="$REVIEW_PR_RUN" \
+  env -u REVIEW_PR_RUN_HOLDER -u REVIEW_PR_RUN_MADE REVIEW_PR_RUN="$REVIEW_PR_RUN" \
   python3 -I "$_RUN_HERE/_sandbox_run.py" tether "$$" -- "$@" <&0 &
 wait "$!"
