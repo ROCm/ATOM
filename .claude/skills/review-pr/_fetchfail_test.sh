@@ -11,6 +11,8 @@ S="$1"; T=$(mktemp -d)
   echo 'say() { :; }'
   # The class, the message and the run's WORK dir, each in a file of its own.
   echo 'fail() { printf "%s" "$W" > "$T/W"; printf "%s" "$1" > "$T/class"; shift 2; printf "%s" "$*" > "$T/message"; exit 1; }'
+  # The run's directory, as _run.sh makes it.
+  echo 'REVIEW_PR_RUN_DIR=$(mktemp -d "$T/review-pr-XXXXXX")'
   echo 'fetch_work'
 } > "$T/region.sh"
 

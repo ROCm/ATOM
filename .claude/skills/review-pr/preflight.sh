@@ -6,6 +6,12 @@
 # Run it as the same user the runner runs as (claude-glm config is per-user).
 set -uo pipefail
 S="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # the review-pr skill dir
+# The sandbox it opens below is in a run's slice, as a review's are: so this runs as a
+# run (_run.sh) wherever a user manager answers. Where none does, the sandbox lines are
+# red, as they must be, and say why.
+if [ -z "${REVIEW_PR_RUN:-}" ] && systemctl --user show-environment >/dev/null 2>&1; then
+  exec bash "$S/_run.sh" bash "$S/preflight.sh" "$@"
+fi
 ok=0; bad=0
 . "$S/_run_lib.sh"   # preflight_prompts, and the sandbox _sandbox.sh builds
 chk() { if eval "$2" >/dev/null 2>&1; then echo "  ✅ $1"; ok=$((ok+1)); else echo "  ❌ $1 — $3"; bad=$((bad+1)); fi; }
@@ -13,7 +19,7 @@ chk() { if eval "$2" >/dev/null 2>&1; then echo "  ✅ $1"; ok=$((ok+1)); else e
 echo "=== atom-review-bot runner preflight (user=$(whoami)) ==="
 
 echo "[skill scripts present]"
-for s in fetch.sh _fetch_lib.sh triage.py _scope.py render.sh run_one.sh _run_lib.sh _collect.py _publish.py _notify.py _panel.py _atom_triage.py _asof.py _sandbox.sh _sandbox_run.py _sandbox_net.py; do
+for s in fetch.sh _fetch_lib.sh triage.py _scope.py render.sh run_one.sh _run.sh _run_lib.sh _collect.py _publish.py _notify.py _panel.py _atom_triage.py _asof.py _sandbox.sh _sandbox_run.py _sandbox_net.py; do
   chk "$s present" "[ -f '$S/$s' ]" "missing $S/$s"
 done
 
@@ -86,7 +92,7 @@ chk "a systemd user manager answers (253 or later)" \
 chk "linger is on for $(id -un) (/var/lib/systemd/linger/$(id -un))" \
     "[ -e '/var/lib/systemd/linger/$(id -un)' ]" \
     "sudo loginctl enable-linger $(id -un): the runner runs outside any login session, and only linger keeps its user manager up"
-# A run SIGKILLed (the job's hard cap) ran no trap: its agents' scopes end here, as at
+# A run SIGKILLed (the job's hard cap) ended nothing: its slice is stopped here, as at
 # the start of the next run (sandbox_sweep).
 sandbox_sweep
 _sbx_dir=$(mktemp -d)

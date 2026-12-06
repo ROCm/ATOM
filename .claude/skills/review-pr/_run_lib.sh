@@ -23,12 +23,12 @@
 # "see the job log" is the one thing this must not say silently: the log is where the reader
 # already is. An unclassified exit used to write STATUS and print nothing, so a run that died
 # inside the fetch pipeline ended the log mid-sentence after "fetch..." with no line saying so.
-# Either way the run's agents end with it: their scopes are killed whole, by cgroup
-# (sandbox_end_run), not by walking a process tree a kill can leave a piece of; and the
-# background jobs that ran them are killed after. A run SIGKILLed runs neither trap: the
-# next run's start ends its scopes (sandbox_sweep), and each ends at its RuntimeMaxSec.
-_on_exit() { local ec=$?; sandbox_end_run; if [ "$ec" -ne 0 ] && [ ! -f "$STATUS" ]; then printf "flow\trun_one exited unexpectedly (code %s) with no classified failure -- see the job log\n" "$ec" > "$STATUS"; echo "run_one exited unexpectedly (code $ec) with no classified failure -- the last line above is where it stopped" >&2; fi; _drop_worktrees; return 0; }
-_on_signal() { sandbox_end_run; kill $(jobs -p) 2>/dev/null || true; [ -f "$STATUS" ] || { printf "flow\trun_one was killed by a signal (likely the job or agent timeout) -- see the job log\n" > "$STATUS"; echo "run_one was killed by a signal (likely the job or agent timeout)" >&2; }; _drop_worktrees; exit 143; }
+# Ending the run's jobs and agents is not theirs: run_one.sh runs as a run (_run.sh),
+# whose holder stops every unit of it by cgroup once this ends, or when it is stopped
+# (this TERM trap is how), and a run SIGKILLed has its slice stopped by the next run's
+# start (sandbox_sweep).
+_on_exit() { local ec=$?; if [ "$ec" -ne 0 ] && [ ! -f "$STATUS" ]; then printf "flow\trun_one exited unexpectedly (code %s) with no classified failure -- see the job log\n" "$ec" > "$STATUS"; echo "run_one exited unexpectedly (code $ec) with no classified failure -- the last line above is where it stopped" >&2; fi; _drop_worktrees; return 0; }
+_on_signal() { [ -f "$STATUS" ] || { printf "flow\trun_one was killed by a signal (likely the job or agent timeout) -- see the job log\n" > "$STATUS"; echo "run_one was killed by a signal (likely the job or agent timeout)" >&2; }; _drop_worktrees; exit 143; }
 # Keeping WORK on failure is deliberate (see the success-path cleanup at the end of
 # run_one.sh) -- a human paged about a failure needs steps.json and card.md to see what
 # the run actually produced. But the two git worktrees under it are ~99.5% of its size
@@ -146,13 +146,14 @@ log_untrusted() {  # <file>
   echo "::$tok::"
 }
 
-# 1) fetch (the skill's own Step-1 fetcher) into a WORK dir made here, W, and named to it
-# (REVIEW_WORK): where the run is is known before fetch.sh says anything. What it prints
-# -- the PR's own text among it: comments, paths, conflicted file names -- goes to
-# $W/fetch.out, and to the log only through log_untrusted.
+# 1) fetch (the skill's own Step-1 fetcher) into the run's WORK dir, W -- the directory
+# _run.sh made for the run, whose name is the run's id -- and named to it (REVIEW_WORK):
+# where the run is is known before fetch.sh says anything. What it prints -- the PR's
+# own text among it: comments, paths, conflicted file names -- goes to $W/fetch.out, and
+# to the log only through log_untrusted.
 fetch_work() {
   say "fetch..."
-  W="$(mktemp -d "${TMPDIR:-/tmp}/review-pr-XXXXXX")"
+  W="$REVIEW_PR_RUN_DIR"
   # errexit must not win here: a failing fetch is classified below, never an exit with
   # no status.
   local rc=0
@@ -245,6 +246,12 @@ run_agent() {  # <label> <prompt-file> <out-file> <cause file> <state dir> <stat
   local n=0 max="${ATOM_REVIEW_RETRIES:-2}" class
   mkdir -p "$st"
   while :; do
+    # Never start an attempt for a run that is over: a job left behind by a run
+    # SIGKILLed between attempts (its holder's unit gone, _run.sh) starts nothing.
+    if ! run_live; then
+      printf 'killed\n' > "$cause"
+      say "$label: the run is over (its unit is not active); no attempt started"; return 1
+    fi
     # Never start an attempt that cannot finish inside the run budget. The job cap would kill it
     # mid-flight, and a run killed there dies with no classified status at all.
     if [ $(( $(date +%s) + ${ATOM_AGENT_TIMEOUT} )) -gt "$DEADLINE" ]; then
@@ -360,6 +367,8 @@ run_panel() {
   # What each agent's sandbox reported and printed (SBX_DIR/<agent>/) and why a timeout
   # happened (SBX_DIR/<agent>.cause): the script's, in $W.
   SBX_DIR="$W/.sandbox"; mkdir -p "$SBX_DIR"
+  # Every agent's scope is in the run's slice, and ends with the run (_run.sh).
+  run_live || fail flow 9 "the panel is not in a live run (run_one.sh runs as one, through _run.sh); no agent starts outside one"
   TREES=()
   for t in head merge-target; do if [ -d "$W/$t" ]; then TREES+=("$W/$t"); fi; done
   # Fail closed: no sandbox, no panel, nothing posted. Proven on a throwaway directory
@@ -400,7 +409,7 @@ run_panel() {
     d="$W/finder-$k"; seed "$d"; dirs+=("$d")
     LENS="$(lens "$k")" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" worker "$d" > "$SBX_DIR/finder-$k.prompt"
     # The sandbox is built in the background job that runs it (sandbox_argv).
-    { sandbox_for "$d"
+    { sandbox_for "$d" &&
       run_agent "finder-$k" "$SBX_DIR/finder-$k.prompt" "$d/card.json" \
         "$SBX_DIR/finder-$k.cause" "$SBX_DIR/finder-$k" "$SBX_STATUS" \
         "${SBX[@]}" "${WORKER_CMD[@]}"; } &
@@ -441,7 +450,7 @@ run_panel() {
       s=$(python3 "$SKILL/_panel.py" seat "$W" "$name") || fail flow 8 "could not make verifier seat $k"
       seats+=("$s"); SEAT_NAMES+=("$name")
       VOTER="$name" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" refuter "$s" > "$SBX_DIR/$name.prompt"
-      { sandbox_for "$s"
+      { sandbox_for "$s" &&
         run_agent "verifier $k" "$SBX_DIR/$name.prompt" "$s/ballot.jsonl" \
           "$SBX_DIR/$name.cause" "$SBX_DIR/$name" "$SBX_STATUS" \
           "${SBX[@]}" "$a" -p --dangerously-skip-permissions; } &

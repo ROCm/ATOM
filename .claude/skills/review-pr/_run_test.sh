@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+#
+# A run's lifetime (_run.sh) is its units', by the user manager, never a process tree or a
+# pid: runs of run_one.sh's own run_agent, each attempt's agent a stub in a scope of the
+# run's slice, as a sandbox's is (_sandbox.sh), and asserted:
+#   - a run SIGKILLed while its job is between retries (ATOM_REVIEW_RETRIES=3): its job
+#     starts no new attempt (run_agent: the run's unit is not active), its work dies with
+#     the holder (_sandbox_run.py tether), and the next run's sweep leaves no process and
+#     no unit of it;
+#   - two runs at once: sweeping one, or ending one (TERM), never touches the other's
+#     units;
+#   - a second run whose id is a live run's is refused, and the live run keeps its units.
+# Usage: bash _run_test.sh <skill dir>; exit 0 when every case holds.
+set -uo pipefail
+S="$1"; T=$(mktemp -d); fails=0
+. "$S/_sandbox.sh"
+
+check() {  # <name> <got> <want>
+  if [ "$2" = "$3" ]; then echo "  ✅ $1"; else echo "  ❌ $1 — got '$2', want '$3'"; fails=1; fi
+}
+
+start() {  # <dir> <retry|hang>: a run in <dir> (its id <dir>'s name), a child of this
+  # shell; its holder's pid in STARTED
+  local w="$1"
+  mkdir -p "$w"
+  # The agent: one line a start, then exits 1 with a record saying so (an agent's own
+  # failure, retried), or hangs with its record at `running`.
+  { printf 'echo attempt >> %q\n' "$w/attempts.log"
+    printf 'if [ "$1" = hang ]; then printf %%s %q > %q; exec sleep 300; fi\n' \
+      '{"phase": "running", "child_pid": 1}' "$w/status.json"
+    printf 'printf %%s %q > %q; exit 1\n' \
+      '{"phase": "done", "outcome": "exited", "exit_code": 1, "reason": ""}' "$w/status.json"
+  } > "$w/agent.sh"
+  { echo 'set -uo pipefail'
+    printf '. %q\n' "$S/_run_lib.sh"
+    printf 'W=%q\n' "$w"
+    echo 'say() { echo "$*" >> "$W/say.log"; }'
+    echo 'DEADLINE=$(( $(date +%s) + 3600 )); ATOM_AGENT_TIMEOUT=60; ATOM_REVIEW_RETRIES=3; AGENT_ROOT=$W'
+    echo 'SBX_UNIT="$(sandbox_prefix)agent.scope"; echo x > "$W/prompt"'
+    echo '{ run_agent a "$W/prompt" "$W/out" "$W/cause" "$W/st" "$W/status.json" \'
+    echo '    systemd-run --user --scope --quiet --collect --slice="$(run_slice)" --unit="$SBX_UNIT" -- \'
+    printf '    bash "$W/agent.sh" %q\n' "$2"
+    echo '  echo "job ended" >> "$W/say.log"; } &'
+    echo 'wait; say "the work went on"'
+  } > "$w/work.sh"
+  REVIEW_PR_RUN_DIR="$w" bash "$S/_run.sh" bash "$w/work.sh" > "$w/run.out" 2>&1 &
+  STARTED=$!
+}
+
+until_has() {  # <file> <fixed string> [<seconds>]: wait until the file holds it (bounded)
+  python3 - "$1" "$2" "${3:-30}" <<'PY'
+import sys, time
+path, want, deadline = sys.argv[1], sys.argv[2], time.monotonic() + float(sys.argv[3])
+while time.monotonic() < deadline:
+    try:
+        if want in open(path).read():
+            break
+    except OSError:
+        pass
+    time.sleep(0.1)
+PY
+}
+
+units() {  # <dir>: the loaded units of the run in <dir>, one a line
+  sandbox_units "review-pr-$(systemd-escape -- "${1##*/}")*" || echo "(the user manager did not list them)"
+}
+left() {  # <dir>: what of the run in <dir> is left: its processes and its units
+  pgrep -u "$(id -u)" -af -- "$1/" | sed 's/^/process: /'
+  units "$1" | sed 's/^/unit: /'
+}
+lines() { if [ -f "$1" ]; then wc -l < "$1"; else echo 0; fi; }
+
+# Runs A and C are SIGKILLed between attempts; B1 and B2 are bystanders, each with an
+# agent running.
+A="$T/a/runA"; B1="$T/b/runB1"; B2="$T/b/runB2"; C="$T/c/runC"
+start "$A" retry; pa=$STARTED; start "$B1" hang; pb1=$STARTED
+start "$B2" hang; pb2=$STARTED; start "$C" retry; pc=$STARTED
+for w in "$A" "$C"; do until_has "$w/say.log" "retrying"; done
+for w in "$B1" "$B2"; do until_has "$w/attempts.log" "attempt"; done
+before_b1=$(units "$B1"); before_b2=$(units "$B2")
+check "B1 is live: its slice, its holder, its work and its agent" "$(printf '%s\n' "$before_b1" | wc -l)" 4
+
+# A: SIGKILLed between attempts, then swept.
+kill -KILL "$pa"; wait "$pa" 2>/dev/null
+sandbox_sweep
+check "a run SIGKILLed between attempts: nothing of it is left after the sweep" "$(left "$A")" ""
+check "the sweep leaves a live run's units alone (B1)" "$(units "$B1")" "$before_b1"
+check "and another's (B2)" "$(units "$B2")" "$before_b2"
+
+# C: SIGKILLed between attempts, not swept: its job left behind starts no attempt.
+kill -KILL "$pc"; wait "$pc" 2>/dev/null
+until_has "$C/say.log" "job ended" 40
+check "a job left behind by a SIGKILLed run starts no new attempt" "$(lines "$C/attempts.log")" 1
+check "it says the run is over" "$(cat "$C/cause" 2>/dev/null)" killed
+check "and the run's work died with its holder" "$(grep -c "the work went on" "$C/say.log")" 0
+sandbox_sweep
+check "nothing of that run is left after the sweep" "$(left "$C")" ""
+
+# A run whose id is a live run's (B1's: a directory of the same name elsewhere) is
+# refused; B1 keeps its units, and its holder its unit.
+mkdir -p "$T/other/runB1"
+echo true > "$T/other/runB1/work.sh"
+rc=0; REVIEW_PR_RUN_DIR="$T/other/runB1" bash "$S/_run.sh" bash "$T/other/runB1/work.sh" \
+  > "$T/collide.out" 2>&1 || rc=$?
+check "a run whose id is taken is refused" "$([ "$rc" -ne 0 ] && echo refused || echo "ran ($rc)")" refused
+check "and the live run with that id keeps its units" "$(units "$B1")" "$before_b1"
+
+# B1 ended (TERM, as the job's timeout does): nothing of it is left; B2 untouched.
+kill -TERM "$pb1"; wait "$pb1" 2>/dev/null
+check "a run TERMed: nothing of it is left" "$(left "$B1")" ""
+check "ending one run leaves another's units alone" "$(units "$B2")" "$before_b2"
+kill -TERM "$pb2"; wait "$pb2" 2>/dev/null
+check "and that one ends whole in turn" "$(left "$B2")" ""
+
+rm -rf "$T"
+[ "$fails" -eq 0 ] && echo "ok" || { echo "FAILED"; exit 1; }

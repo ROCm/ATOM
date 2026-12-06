@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+#
 # The regression set of the review-pr skill: confirmed review misses and clean PRs.
 # README.md says how a change is scored on it. A `miss` is a defect a review should have
 # reported at `head`; `class` is its rules.md family K item; `confirmed` is how it is

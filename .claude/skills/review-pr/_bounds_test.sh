@@ -19,7 +19,10 @@
 # manager) every case fails: the sandbox refuses, as it must, and this test does not skip.
 # Usage: bash _bounds_test.sh <skill dir>; exit 0 when every case holds.
 set -uo pipefail
-S="$1"; T=$(mktemp -d)
+S="$1"
+# Sandboxes are opened in a run's slice: this runs as one (_run.sh).
+[ -n "${REVIEW_PR_RUN:-}" ] || exec bash "$S/_run.sh" bash "${BASH_SOURCE[0]}" "$@"
+T=$(mktemp -d)
 . "$S/_sandbox.sh"
 sandbox_env || { echo "  ❌ no sandbox environment"; exit 1; }
 MiB=$((1 << 20))
