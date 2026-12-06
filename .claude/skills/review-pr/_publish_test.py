@@ -416,10 +416,83 @@ def test_a_long_review_is_cut_under_githubs_limit_and_says_so(report, gh):
     carry = {"v": 1, "pr": 9999, "head": HEAD, "round": 1, "open": []}
     write_report(report, verdict(many, carry=carry))
     _, body = post(gh)
-    assert len(body) <= _publish.BODY_CAP
+    assert len(body) <= _panel.BODY_CAP
     assert "more finding(s) are not shown" in body
     assert _panel.carried(body) == carry, "the hidden block survives the cut"
     assert f"{_publish.BOT} review pr=9999 head={HEAD}" in body
+
+
+def test_a_hundred_and_twenty_threads_with_the_longest_escaped_problems_fit(report, gh):
+    """Every finding a thread, each problem the longest the index shows and all of it
+    escaped five-fold (`&` is `&amp;`), the hidden block carrying them all: the index is
+    cut, after any full finding, and says so; the block and the marker are never cut."""
+    many = [("atom/x.py", i, "warn", "&" * 2000) for i in range(1, 121)]
+    v = verdict(many)
+    v["carry"] = {
+        "v": 1,
+        "pr": 9999,
+        "head": HEAD,
+        "round": 1,
+        "open": [_panel.carried_fields(f) for f in v["findings"]],
+    }
+    body = _publish.plan("9999", v)["body"]
+    assert len(body) <= _panel.BODY_CAP
+    assert "120 finding(s) posted inline" in body and "more, each on its thread" in body
+    assert _panel.carried(body) == v["carry"]
+    assert f"<!-- aiter-bot review pr=9999 head={HEAD} -->" in body
+
+
+def test_what_the_gate_lets_through_always_fits(report, gh):
+    """The gate passes a verdict whose head lines and uncuttable end take up to BODY_CAP
+    - NOTE_RESERVE; at exactly that, with many full findings and threads to cut, the
+    body still fits and says what it cut."""
+    many = [("atom/x.py", i, "warn", "& " * 900) for i in range(1, 41)]
+    many += [("elsewhere.py", i, "warn", "x" * 1900) for i in range(1, 41)]
+    v = verdict(many, still_open=["⚠️ `a.py:3` still. [r1.1.1]"])
+    fixed = len("\n\n".join([*_panel.head_lines(v), _panel.uncuttable(v)]))
+    v["notes"].append("n" * (_panel.BODY_CAP - _panel.NOTE_RESERVE - fixed - 2))
+    assert len("\n\n".join([*_panel.head_lines(v), _panel.uncuttable(v)])) == (
+        _panel.BODY_CAP - _panel.NOTE_RESERVE
+    )
+    inline = [f for f in v["findings"] if f["file"] == "atom/x.py"]
+    loose = [f for f in v["findings"] if f["file"] != "atom/x.py"]
+    body = _publish.build_body("9999", v, inline, loose)
+    assert len(body) <= _panel.BODY_CAP
+    assert (
+        "40 more finding(s) are not shown" in body
+        and "more, each on its thread" in body
+    )
+
+
+def test_a_body_that_cannot_fit_is_refused_not_posted_over_the_cap():
+    """capped never returns a body over BODY_CAP: with nothing left to cut it raises,
+    and do_post posts nothing."""
+    end = "x" * (_panel.BODY_CAP + 1)
+    with pytest.raises(_publish.TooLong):
+        _publish.capped("9999", ["Review: x"], [], [], end)
+    with pytest.raises(_publish.TooLong):
+        _publish.capped("9999", ["Review: x"], ["y" * 10], ["- z"], end)
+
+
+def test_an_over_long_review_deletes_its_pending_review(report, gh, capsys):
+    v = verdict(FINDINGS, notes=["n" * (_panel.BODY_CAP + 1)])
+    write_report(report, v)
+    assert _publish.main(["9999", "--post"]) == 1
+    assert not [c for c in gh.calls if c[1] == "pulls/9999/reviews/5/events"]
+    assert ("DELETE", "pulls/9999/reviews/5", None) in gh.calls
+    assert "over 60000: nothing was posted" in capsys.readouterr().out
+
+
+def test_full_findings_are_cut_before_the_index(report, gh):
+    """What has no thread is cut first, from the end; the index of the threads stays
+    whole while cutting full findings is enough."""
+    gh.lines = {("atom/x.py", i) for i in range(1, 4)}
+    many = [("atom/x.py", i, "warn", "a thread.") for i in range(1, 4)]
+    many += [("elsewhere.py", i, "warn", "x" * 1900) for i in range(1, 60)]
+    write_report(report, verdict(many))
+    _, body = post(gh)
+    assert len(body) <= _panel.BODY_CAP and "more finding(s) are not shown" in body
+    assert "3 finding(s) posted inline" in body and "each on its thread" not in body
 
 
 def test_a_path_is_quoted_in_its_permalink(report, gh):
@@ -725,9 +798,11 @@ def test_what_cannot_be_read_posts_nothing_and_is_reported(
     assert "posted nothing" in status and "❌" in capsys.readouterr().out
 
 
-def test_the_summary_lists_what_is_still_open_apart(report, gh):
-    still = ["⚠️ `a.py:3` a.py drops the guard. [r1.1.1]"]
-    write_report(report, verdict(FINDINGS, still_open=still))
+def test_the_summary_lists_what_is_still_open_and_closed_apart(report, gh):
+    still = ["⚠️ `a.py:3` a.py drops the guard. [r0.9.1]"]
+    closed = ["⚠️ `b.py:4` b.py leaks. [r0.9.2] — fixed at head"]
+    write_report(report, verdict(FINDINGS, still_open=still, closed=closed))
     _, body = post(gh)
-    assert body.index(_panel.STILL_OPEN) < body.index("[r1.1.1]")
-    assert body.index("[r1.1.1]") < body.index("<!-- aiter-bot review")
+    assert body.index(_panel.STILL_OPEN) < body.index("[r0.9.1]")
+    assert body.index("[r0.9.1]") < body.index(_panel.CLOSED) < body.index("[r0.9.2]")
+    assert body.index("[r0.9.2]") < body.index("<!-- aiter-bot review")

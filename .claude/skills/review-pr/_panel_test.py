@@ -696,7 +696,7 @@ def test_sixteen_large_open_findings_fit_the_review_body(work):
         len(f["problem"]) <= _panel.CARRY_PROBLEM + 1 for f in v["carry"]["open"]
     )
     body = _publish.plan("7", v)["body"]
-    assert len(body) <= _publish.BODY_CAP
+    assert len(body) <= _panel.BODY_CAP
     assert [f["id"] for f in _panel.carried(body)["open"]] == sorted(
         p["id"] for p in priors
     )
@@ -710,6 +710,18 @@ def test_open_findings_past_the_budget_are_withheld_not_posted_cut(work):
     no_findings(work, {p["id"]: "still_open" for p in priors})
     seat(work, "v1", [(p["id"], "SURVIVED") for p in priors])
     assert gate(work) == 1
+
+
+def test_a_review_whose_head_lines_pass_the_budget_is_withheld(work, capsys):
+    """The head lines are never cut either: a card whose own words would take the body
+    past BODY_CAP - NOTE_RESERVE is red at the gate, not refused by GitHub."""
+    scope(work, 2, prior=PRIOR[:1])
+    no_findings(work, {"r1.1.1": "fixed"})
+    seat(work, "v1", [("r1.1.1", "SURVIVED")])
+    long = dict(CARD, what="w" * (_panel.BODY_CAP - _panel.NOTE_RESERVE))
+    (work / "card.json").write_text(json.dumps(long), encoding="utf-8")
+    assert gate(work) == 1
+    assert "REVIEW BODY OVER BUDGET" in capsys.readouterr().out
 
 
 def test_a_still_open_red_prior_blocks_as_an_important_finding(work):

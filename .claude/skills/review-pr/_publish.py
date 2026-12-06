@@ -78,8 +78,6 @@ BOT = _identity.login()
 # How much of a finding's problem the summary index shows: enough to recognise it, one
 # line per entry.
 CLAUSE = 110
-# GitHub refuses a review body over 65536 characters, and with it the whole review.
-BODY_CAP = 60000
 # GitHub's largest page; a list is read page by page until one comes back short.
 PAGE = 100
 # One thread on one line of the head; GitHub refuses it when that line is not in the
@@ -211,58 +209,62 @@ def clause(finding):
     return _panel.esc(_panel.short(finding["problem"], CLAUSE))
 
 
+class TooLong(Exception):
+    """The review body passes BODY_CAP with everything cuttable cut."""
+
+
 def build_body(pr, v, inline, loose):
-    """The review summary: the verdict and its lines, an index of the findings on
-    threads, every other finding in full with its permalink, the findings still open
-    from an earlier round and those closed this round, the marker, the block."""
-    head = [v["review"], f"**{v['what']}**"]
-    lines = [v.get("coverage"), v.get("scope"), v["validation"], *v.get("notes", [])]
-    head += [x for x in lines if x]
-    tail = []
-    if inline:
-        index = [
-            f"- `{_panel.esc(f['file'])}:{f['line']}` — {clause(f)}" for f in inline
-        ]
-        tail.append(
-            f"**{len(inline)} finding(s) posted inline, on the lines they are about:**\n"
-            + "\n".join(index)
-        )
-    elif any(threadable(f) for f in loose):
-        tail.append(
-            f"**0 of {len(loose)} finding(s) are on a line of this diff** "
-            "(GitHub took no thread on their lines) — each is stated in full above."
-        )
+    """The review summary: the head lines (_panel.head_lines), every finding that is no
+    thread in full with its permalink, an index of the findings on threads, and the end
+    no cut may drop (_panel.uncuttable: still open, closed, the marker, the block)."""
     # The URL alone on its own line: GitHub expands a bare blob permalink into the code
     # it points at only when nothing shares the line with it.
     shown = ["\n\n".join(x for x in (f["text"], permalink(f)) if x) for f in loose]
-    if v.get("still_open"):
-        tail.append("\n".join([_panel.STILL_OPEN, *v["still_open"]]))
-    if v.get("closed"):
-        tail.append("\n".join([_panel.CLOSED, *v["closed"]]))
-    tail.append(f"<!-- {marker(pr, v['head'])} -->")
-    if v.get("carry"):
-        # Last, so the next round finds it after its one marker (_panel.carried).
-        tail.append(_panel.carry_line(v["carry"]))
-    return capped(pr, head, shown, tail)
+    index = [f"- `{_panel.esc(f['file'])}:{f['line']}` — {clause(f)}" for f in inline]
+    head = _panel.head_lines(v)
+    if not inline and any(threadable(f) for f in loose):
+        head.append(
+            f"**0 of {len(loose)} finding(s) are on a line of this diff** "
+            "(GitHub took no thread on their lines) — each is stated in full below."
+        )
+    return capped(pr, head, shown, index, _panel.uncuttable(v))
 
 
-def capped(pr, head, loose, tail):
-    """The summary under BODY_CAP: findings that do not fit are cut from the end, and a
-    line says how many and where they are, so a long review is not refused whole."""
-    cut = 0
-    while True:
-        shown = loose[: len(loose) - cut]
-        note = []
-        if cut:
-            note.append(
-                f"**{cut} more finding(s) are not shown:** this review would pass "
-                "GitHub's 65536-character limit; the card this run archived on the "
-                f"runner (reports/PR-{pr}/card.md) has every one."
-            )
-        body = "\n\n".join(head + (["\n\n".join(shown)] if shown else []) + note + tail)
-        if len(body) <= BODY_CAP or not shown:
+def compose(pr, head, shown, cut, index, unlisted, end):
+    """One review body, `cut` of the full findings and `unlisted` of the index lines
+    left out from the end, each saying so."""
+    parts = [*head, *shown[: len(shown) - cut]]
+    if cut:
+        parts.append(
+            f"**{cut} more finding(s) are not shown:** this review would pass GitHub's "
+            "65536-character limit; the card this run archived on the runner "
+            f"(reports/PR-{pr}/card.md) has every one."
+        )
+    if index:
+        listed = index[: len(index) - unlisted]
+        more = [f"- … and {unlisted} more, each on its thread"] if unlisted else []
+        parts.append(
+            f"**{len(index)} finding(s) posted inline, on the lines they are about:**\n"
+            + "\n".join(listed + more)
+        )
+    return "\n\n".join([*parts, end])
+
+
+def capped(pr, head, shown, index, end):
+    """The summary under BODY_CAP: the full findings are cut from the end first, then
+    the index of those on threads (each is on GitHub as its thread), each cut said.
+    TooLong when even that leaves it over: nothing is posted (the gate budgets the head
+    and `end` so that this does not happen)."""
+    cuts = [(c, 0) for c in range(len(shown) + 1)]
+    cuts += [(len(shown), u) for u in range(1, len(index) + 1)]
+    for cut, unlisted in cuts:
+        body = compose(pr, head, shown, cut, index, unlisted, end)
+        if len(body) <= _panel.BODY_CAP:
             return body
-        cut += 1
+    raise TooLong(
+        f"the review body is {len(body)} characters with every finding and index line "
+        f"cut, over {_panel.BODY_CAP}: nothing was posted"
+    )
 
 
 def plan(pr, v):
@@ -280,11 +282,6 @@ def plan(pr, v):
         "threads": threads,
         "body": build_body(pr, v, inline, loose),
     }
-
-
-def marker(pr, sha):
-    """The line the bot writes in a review it posts, for a reader; nothing reads it."""
-    return f"{BOT} review pr={pr} head={sha}"
 
 
 def by_bot(row):
@@ -470,6 +467,8 @@ def do_post(pr, v):
                     "submitted is unknown, so it is left as it is"
                 )
             submitted = back if keep else submitted
+    except TooLong as exc:
+        return False, str(exc)
     except Unknown as exc:
         return False, (
             f"GitHub's answer to the thread at {exc} was lost and two read-backs of the "
