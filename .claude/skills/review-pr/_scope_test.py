@@ -664,6 +664,48 @@ def test_a_renames_status_and_counts_are_read_at_one_attribute_source(tmp_path):
     assert bad == []
 
 
+def test_a_base_that_moved_past_the_fork_is_read_at_the_merge_base(
+    tmp_path, monkeypatch
+):
+    """hostile20 I2: main moves past the PR's fork point -- a file the PR does not touch
+    changes, and .gitattributes declares x.cpp data -- and baseRefOid is main's tip. The
+    files, their counts, their review-depth and every --attr-source are the merge base's
+    (the fork point), never the tip's: from the tip, main's own change would read as the
+    PR's, and x.cpp as data."""
+    root, work = tmp_path / "repo", tmp_path / "work"
+    root.mkdir()
+    work.mkdir()
+    run(root, "init", "-q", "-b", "main")
+    fork = commit(root, {".gitattributes": "", "x.cpp": "a\n", "m.py": "m = 1\n"})
+    run(root, "checkout", "-q", "-b", "pr")
+    head = commit(root, {"x.cpp": "a\nb\n"})
+    run(root, "checkout", "-q", "main")
+    tip = commit(root, {".gitattributes": "*.cpp review-depth=data\n", "m.py": "m=2\n"})
+    meta = {"number": 7, "baseRefOid": tip, "headRefOid": head}
+    meta["asOf"] = {"cutoff": "2026-12-01T00:00:00+00:00", "later_head": False}
+    (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    (work / "pr.diff").write_bytes(_scope.pr_diff(root, meta))
+    (work / _scope.REVIEWS).write_text("", encoding="utf-8")
+    calls, real = [], _scope.git
+    monkeypatch.setattr(
+        _scope, "git", lambda r, *a, **k: calls.append(a) or real(r, *a, **k)
+    )
+    assert scope(root, work)[1] is True
+    kept = json.loads((work / _scope.RECORD).read_text(encoding="utf-8"))
+    assert kept["merge_base"] == fork
+    assert kept["files"] == {
+        "x.cpp": {
+            "status": "M",
+            "additions": 1,
+            "deletions": 0,
+            "binary": False,
+            _scope.REVIEW_DEPTH: "unspecified",
+        }
+    }
+    sensitive = [a for a in calls if ATTRIBUTE_SENSITIVE & set(a)]
+    assert sensitive and all(a[0] == f"--attr-source={fork}" for a in sensitive)
+
+
 # git's commands whose answer .gitattributes can change (diff drivers, binary, renames,
 # merge drivers, the attributes themselves).
 ATTRIBUTE_SENSITIVE = {"diff", "range-diff", "apply", "check-attr", "merge-tree"}
