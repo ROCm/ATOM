@@ -1591,3 +1591,107 @@ def test_the_context_keys_rope_takes_aiters_triton_kernel_as_sbhd(monkeypatch):
     flags = {"reuse_freqs_front_part": True, "nope_first": False}
     assert kernel_calls == [((3, 1, 2, 4), (16, 1, 1, 2), (3, 1), 0, flags)]
     assert out.shape == (3, 8) and torch.equal(out, torch.full((3, 8), 2.0))
+
+
+def _rms(x, w):
+    """RMSNorm as the draft's norms compute it (eps 0)."""
+    return x * x.square().mean(-1, keepdim=True).rsqrt() * w
+
+
+def test_kv_magnitude_bounds_hold_and_the_worst_row_reaches_them():
+    """`kv_magnitude_bounds` over normed rows: no input exceeds it, and a row
+    along ``W[j] * w`` of the worst output reaches the v bounds."""
+    torch = pytest.importorskip("torch")
+    m = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    g = torch.Generator().manual_seed(0)
+    hidden, kvh, hd, n = 64, 2, 8, 4096
+    w_v = torch.randn(kvh * hd, hidden, generator=g)
+    w_k = torch.randn(kvh * hd, hidden, generator=g)
+    k_norm_w = torch.rand(hd, generator=g) * 3
+    block_w = torch.rand(hidden, generator=g) * 2
+    ctx_w = torch.rand(hidden, generator=g) * 2
+    theta = torch.rand(100, hd // 2, generator=g) * 6.3
+    mscale = 1.3
+    cos, sin = theta.cos() * mscale, theta.sin() * mscale
+    k_b, v_block, v_ctx = m.kv_magnitude_bounds(w_v, k_norm_w, block_w, ctx_w, cos, sin)
+
+    x = torch.randn(n, hidden, generator=g) * torch.rand(n, 1, generator=g) * 50
+    assert (_rms(x, block_w) @ w_v.T).abs().max() <= v_block * 1.0001
+    assert (_rms(x, ctx_w) @ w_v.T).abs().max() <= v_ctx * 1.0001
+    # k: per-head norm, then a NeoX rope at any cached position.
+    k = _rms((_rms(x, block_w) @ w_k.T).view(n, kvh, hd), k_norm_w)
+    pos = torch.randint(0, 100, (n,), generator=g)
+    c, s = cos[pos][:, None, :], sin[pos][:, None, :]
+    a, b = k[..., : hd // 2], k[..., hd // 2 :]
+    roped = torch.cat([a * c - b * s, b * c + a * s], dim=-1)
+    assert roped.abs().max() <= k_b * 1.0001
+    assert k_b == pytest.approx(hd**0.5 * k_norm_w.max().item() * mscale, rel=1e-5)
+
+    # The worst v row is reached by a normed row along W[j] * w.
+    for w, bound in ((block_w, v_block), (ctx_w, v_ctx)):
+        u = w_v * w
+        j = u.norm(dim=1).argmax()
+        x = u[j] / u[j].square().mean().sqrt()  # rms 1: the norm returns it as is
+        assert (_rms(x[None], w) @ w_v.T).abs().max() == pytest.approx(bound, rel=1e-4)
+
+
+def _bounded_gqa_attention(m, torch, kvh=2, hd=8, hidden=64, v_scale=1.0, k_w=1.0):
+    """A bare attention holding what `bound_fp8_writes` reads."""
+    attn = _bare_gqa_attention(m, kvh, hd, torch.ones(1))
+    q_size = kv_size = kvh * hd
+    attn.q_size, attn.kv_size = q_size, kv_size
+    weight = torch.full((q_size + 2 * kv_size, hidden), 0.01)
+    weight[q_size + kv_size :] *= v_scale
+    attn.qkv_proj = types.SimpleNamespace(weight=weight)
+    attn.k_norm = types.SimpleNamespace(weight=torch.full((hd,), k_w))
+    attn.rotary_emb = types.SimpleNamespace(
+        cos_cache=torch.ones(4, 1, 1, hd // 2), sin_cache=torch.zeros(4, 1, 1, hd // 2)
+    )
+    return attn
+
+
+def test_bound_fp8_writes_sets_each_flag_from_the_weights():
+    torch = pytest.importorskip("torch")
+    m = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    ones, fmax = torch.ones(64), 448.0
+    attn = _bounded_gqa_attention(m, torch)
+    _, v_block, v_ctx = attn.bound_fp8_writes(ones, 2 * ones, fmax)
+    assert (attn.k_fits_fp8, attn.v_fits_fp8_block, attn.v_fits_fp8_ctx) == (True,) * 3
+    assert v_ctx == pytest.approx(2 * v_block)
+    # v rows past fp8's range on the context write only (its norm weighs 2x).
+    attn = _bounded_gqa_attention(m, torch, v_scale=fmax / (2 * v_block) * 1.5)
+    attn.bound_fp8_writes(ones, 2 * ones, fmax)
+    assert (attn.k_fits_fp8, attn.v_fits_fp8_block, attn.v_fits_fp8_ctx) == (
+        True,
+        True,
+        False,
+    )
+    # A k norm weight past fmax / sqrt(head_dim).
+    attn = _bounded_gqa_attention(m, torch, k_w=fmax / 8**0.5)
+    attn.bound_fp8_writes(ones, ones, fmax)
+    assert not attn.k_fits_fp8 and attn.v_fits_fp8_block
+
+
+@pytest.mark.parametrize("k_fits,v_fits", [(True, True), (True, False), (False, True)])
+def test_the_draft_saturates_only_what_its_bounds_do_not_cover(
+    monkeypatch, k_fits, v_fits
+):
+    """A write the weights bound (`bound_fp8_writes`) skips its saturation; the
+    other is still saturated. Bounds are trusted: an out-of-range value they
+    claim cannot happen goes to the cast as is."""
+    torch = pytest.importorskip("torch")
+    m = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    calls = []
+    monkeypatch.setattr(
+        m.aiter, "reshape_and_cache_flash", lambda *a, **kw: calls.append(a)
+    )
+    fp8 = torch.float8_e4m3fn
+    attn = _bare_gqa_attention(m, 2, 64, torch.ones(1))
+    attn.k_fits_fp8 = k_fits
+    cache = torch.empty((2, 128, 2, 64), dtype=fp8)
+    big = torch.full((3, 2 * 64), 1e4)
+    attn._write_kv(big, big.clone(), torch.arange(3), cache, cache, v_fits)
+    ((args),) = calls
+    fmax = torch.finfo(fp8).max
+    assert (args[0].abs().max() <= fmax) != k_fits
+    assert (args[1].abs().max() <= fmax) != v_fits

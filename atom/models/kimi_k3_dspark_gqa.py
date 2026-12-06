@@ -90,6 +90,40 @@ def _triton_rope_sbhd():
     return rope_cached_positions_fwd_inplace
 
 
+# Relative slack on the bounds below for the bf16 roundings on the way to the
+# pool: the normed row, the projection's output and the rope's, ~2^-9 apiece.
+_FP8_BOUND_SLACK = 1.02
+
+
+def kv_magnitude_bounds(
+    w_v: torch.Tensor,  # [kv_size, hidden] the v rows of the fused QKV weight
+    k_norm_w: torch.Tensor,  # [head_dim]
+    block_norm_w: torch.Tensor,  # [hidden] the layer's input_layernorm
+    ctx_norm_w: torch.Tensor,  # [hidden] the draft's hidden_norm
+    rope_cos: torch.Tensor,
+    rope_sin: torch.Tensor,
+) -> tuple[float, float, float]:
+    """Upper bounds of ``|k|``, and of ``|v|`` on the block and on the context
+    write, over every input.
+
+    A row out of an RMSNorm, before its weight ``w``, has an L2 norm of at most
+    ``sqrt(dim)``. So output ``j`` of the projection that follows is at most
+    ``sqrt(dim) * ||W[j] * w||_2`` (Cauchy-Schwarz; a row along ``W[j] * w``
+    reaches it). The v rows see the layer's ``input_layernorm`` on the block and
+    ``hidden_norm`` on the context. K is RMS-normed again per head, so a head's
+    L2 norm is at most ``sqrt(head_dim) * max|k_norm.w|``. The rope then turns
+    each pair, scaling its norm by at most the caches' largest
+    ``sqrt(cos^2 + sin^2)`` (YaRN's mscale), and no element exceeds its pair's
+    norm."""
+    w_v = w_v.float()
+    hidden = w_v.shape[1]
+    gain = (rope_cos.float().square() + rope_sin.float().square()).sqrt().max()
+    k = k_norm_w.numel() ** 0.5 * k_norm_w.float().abs().max() * gain
+    v_block = hidden**0.5 * (w_v * block_norm_w.float()).norm(dim=1).max()
+    v_ctx = hidden**0.5 * (w_v * ctx_norm_w.float()).norm(dim=1).max()
+    return float(k), float(v_block), float(v_ctx)
+
+
 class KimiK3DSparkGQAAttention(nn.Module):
     """One DSpark GQA draft layer's attention, with a second entry for context rows.
 
@@ -98,6 +132,13 @@ class KimiK3DSparkGQAAttention(nn.Module):
     context and scatters the result into this layer's rows of the draft's own KV
     pool, so the block pass then attends context and noise in one call.
     """
+
+    # Whether this layer's k, and its v on the block pass and on the context
+    # write, provably stay inside an fp8 pool's range (`bound_fp8_writes`), so
+    # `_write_kv` need not saturate them. False saturates.
+    k_fits_fp8: bool = False
+    v_fits_fp8_block: bool = False
+    v_fits_fp8_ctx: bool = False
 
     def __init__(
         self,
@@ -190,23 +231,34 @@ class KimiK3DSparkGQAAttention(nn.Module):
 
         # The write goes FIRST: the read takes the block's own T rows out of
         # the pool with the prefix, and the next block's prefix is these rows.
-        self._write_kv(k, v, attn_metadata.slot_mapping[:n], k_cache, v_cache)
+        self._write_kv(
+            k,
+            v,
+            attn_metadata.slot_mapping[:n],
+            k_cache,
+            v_cache,
+            self.v_fits_fp8_block,
+        )
         o = self._attend_non_causal(q, attn_metadata, k_cache, v_cache)
         return linear_out(self.o_proj(o))
 
-    def _write_kv(self, k, v, slot_mapping, k_cache, v_cache) -> None:
+    def _write_kv(self, k, v, slot_mapping, k_cache, v_cache, v_fits_fp8=False) -> None:
         """Scatter K/V into this layer's rows of the pool: the block's own rows
         on the block pass, the context rows on `write_context_kv`. In the
         pool's order, which its views' rank says: FLASH 4-D, SHUFFLE 5-D.
+        ``v_fits_fp8``: this write's v provably stays inside an fp8 pool's
+        range (`v_fits_fp8_block` / `v_fits_fp8_ctx`).
         """
         if k_cache.dtype.itemsize == 1:
             # The pool's scale is 1.0 (`kv_pool_spec`), and a plain cast turns
             # an out-of-range value into NaN, which a context row -- written
             # once -- would carry for the request's life. Saturate, as the read
-            # does for q.
+            # does for q, unless the weights prove it a no-op.
             fmax = torch.finfo(k_cache.dtype).max
-            k = k.clamp(-fmax, fmax)
-            v = v.clamp(-fmax, fmax)
+            if not self.k_fits_fp8:
+                k = k.clamp(-fmax, fmax)
+            if not v_fits_fp8:
+                v = v.clamp(-fmax, fmax)
         args = (
             k.view(-1, self.num_kv_heads, self.head_dim),
             v.view(-1, self.num_kv_heads, self.head_dim),
@@ -261,7 +313,29 @@ class KimiK3DSparkGQAAttention(nn.Module):
         k = self.k_norm(k)
         # Absolute positions, so a cached row stays valid on every later step.
         k = self._rope_k(positions, k)
-        self._write_kv(k, v, slot_mapping, self.kv.k_cache, self.kv.v_cache)
+        self._write_kv(
+            k, v, slot_mapping, self.kv.k_cache, self.kv.v_cache, self.v_fits_fp8_ctx
+        )
+
+    def bound_fp8_writes(
+        self, block_norm_w: torch.Tensor, ctx_norm_w: torch.Tensor, fp8_max: float
+    ) -> tuple[float, float, float]:
+        """Set which of this layer's fp8 pool writes need no saturation: those
+        whose bound (`kv_magnitude_bounds`, with `_FP8_BOUND_SLACK`) stays
+        below ``fp8_max``. Returns the bounds."""
+        rope = self.rotary_emb
+        bounds = kv_magnitude_bounds(
+            self.qkv_proj.weight[self.q_size + self.kv_size :],
+            self.k_norm.weight,
+            block_norm_w,
+            ctx_norm_w,
+            rope.cos_cache,
+            rope.sin_cache,
+        )
+        self.k_fits_fp8, self.v_fits_fp8_block, self.v_fits_fp8_ctx = (
+            b * _FP8_BOUND_SLACK < fp8_max for b in bounds
+        )
+        return bounds
 
     def _rope_k(self, positions: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
         """RoPE of the context keys alone, with no query.
@@ -448,6 +522,12 @@ class KimiK3DSparkGQA(DSparkDraftModel):
         # The pool's order, on the instance: `draft_kv_builder` and the
         # proposer read the spec off the built draft.
         self.kv_pool_spec = DraftKvPoolSpec(shuffled=gqa_pool_shuffled(atom_config))
+        # An fp8 pool's range, which `process_weights_after_loading` bounds
+        # each layer's K / V writes against; None for a 16-bit pool.
+        kv_dtype = draft_kv_dtype(atom_config)
+        self._pool_fp8_max = (
+            float(torch.finfo(kv_dtype).max) if kv_dtype.itemsize == 1 else None
+        )
 
         # One block read for every layer, built before any capture, for the
         # pool `draft_kv_builder` builds from the same two calls, and the
@@ -467,6 +547,31 @@ class KimiK3DSparkGQA(DSparkDraftModel):
         )
         for layer in self.layers:
             layer.self_attn.use_block_read(block_attn)
+
+    def process_weights_after_loading(self) -> None:
+        """Skip the saturation before an fp8 pool write wherever the loaded
+        weights prove it a no-op (`KimiK3DSparkGQAAttention.bound_fp8_writes`).
+        The loader calls this parent-first, so the layers' weights are still as
+        the checkpoint stores them."""
+        if self._pool_fp8_max is None:
+            return
+        bounds = [
+            layer.self_attn.bound_fp8_writes(
+                layer.input_layernorm.weight,
+                self.hidden_norm.weight,
+                self._pool_fp8_max,
+            )
+            for layer in self.layers
+        ]
+        logger.info(
+            "DSpark GQA fp8 pool writes: |k| / |v block| / |v context| bounds %s "
+            "against %.0f; saturation skipped for k %s, v block %s, v context %s",
+            [tuple(round(b, 1) for b in layer) for layer in bounds],
+            self._pool_fp8_max,
+            [layer.self_attn.k_fits_fp8 for layer in self.layers],
+            [layer.self_attn.v_fits_fp8_block for layer in self.layers],
+            [layer.self_attn.v_fits_fp8_ctx for layer in self.layers],
+        )
 
     def prepare_paged_block(
         self,
