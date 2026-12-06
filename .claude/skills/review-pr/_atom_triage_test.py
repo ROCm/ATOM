@@ -218,9 +218,9 @@ DEPTH = [
         "Deep",
     ),
     ("atom/kv_transfer/k.py", "from triton import language as tl\n", "Deep"),
-    # aiter, and a torch.cuda graph API reached by attribute.
-    ("atom/model_ops/x.py", "from aiter import dtypes\n", "Deep"),
-    ("atom/utils/x.py", "import torch\ng = torch.cuda.CUDAGraph()\n", "Deep"),
+    # aiter is no depth fact (most product files import it), nor is a torch.cuda API.
+    ("atom/model_ops/x.py", "from aiter import dtypes\n", "Standard"),
+    ("atom/utils/x.py", "import torch\ng = torch.cuda.CUDAGraph()\n", "Standard"),
     # Tier 1 and a kernel path, whatever the file holds.
     ("atom/config.py", "x = 1\n", "Deep"),
     ("atom/model_ops/v4_kernels/k.py", "x = 1\n", "Deep"),
@@ -357,11 +357,11 @@ def test_a_finding_on_an_oddly_named_file_is_in_the_prs_scope(tmp_path):
 
 def test_an_oddly_named_files_families_are_its_paths(tmp_path):
     """git's own name for a file with a space decides its families: under
-    atom/model_engine/ reaching aiter.dtypes.fp8 it derives C1 and N1."""
+    atom/model_engine/ importing aiter it derives E1, C1 and N1."""
     _, facts = scoped(
         tmp_path, ODD[:1], line="from aiter import dtypes as d; x = d.fp8\n"
     )
-    assert "C1" in facts["rules"] and "N1" in facts["rules"]
+    assert {"E1", "C1", "N1"} <= set(facts["rules"])
 
 
 def test_the_counts_are_gits_numstat_a_rename_included(tmp_path):

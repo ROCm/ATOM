@@ -114,10 +114,10 @@ EVERY = frozenset(("prose", "product", "test", "build"))
 
 class Family(NamedTuple):
     """One rule family: its rules, and the paths that derive it, by `_atom_triage.kind`
-    and, with `fact`, by content_facts. It is derived when at least `at_least` of the
-    PR's paths -- or of their top-level directories, with `per_top` -- have a type in
-    `types`, are in area `area` (None: any path), in none of the areas `unless`, and,
-    with `fact`, hold it (or their head blob did not parse)."""
+    and, with `fact` (a top-level package), by content_facts. It is derived when at
+    least `at_least` of the PR's paths -- or of their top-level directories, with
+    `per_top` -- have a type in `types`, are in area `area` (None: any path), in none of
+    the areas `unless`, and, with `fact`, import it (or their head blob did not parse)."""
 
     name: str
     rules: str
@@ -148,16 +148,19 @@ FAMILIES = (
     # set is in its text, which triage does not read: one checklist row, asked of every
     # change to code under atom/ (it decides no depth).
     Family("atom-code", "B1 B2 B6 A3 D10 F2", "atom"),
-    # Whom a file calls, and what it reaches, is in its imports and attribute chains,
-    # which `ast` reads from its head blob (content_facts). An aiter call or a CUDA graph
-    # is the same defect in any product file, under atom/ or not (atomrl/ too).
+    # An aiter call is in a file that imports aiter (content_facts: the top-level
+    # packages `ast` finds it importing), under atom/ or not (atomrl/ too).
     Family("aiter-dep", "E1 B5", None, PRODUCT, fact="aiter"),
-    Family("fp8-quant", "C1 C2", "atom", fact="fp8"),
-    Family("cudagraph-capture", "D1 D4", None, PRODUCT, fact="cudagraph"),
-    Family("env-var-registry", "HK5", "atom", fact="env"),
-    Family("stream-sync", "G1", "atom", fact="stream"),
-    Family("blocking-queue", "G1b", "atom", fact="queue"),
-    Family("scheduledbatch-mutation", "H1", "atom", fact="batch"),
+    # What these defects use -- an fp8 dtype, a CUDA graph, the process environment, a
+    # stream, a blocking queue, a ScheduledBatch -- is reached through names no list
+    # holds whole (an alias, a re-export, a method of an object passed in): every such
+    # list had a gap. Asked of every product file their area holds.
+    Family("fp8-quant", "C1 C2", "atom", PRODUCT),
+    Family("cudagraph-capture", "D1 D4", None, PRODUCT),
+    Family("env-var-registry", "HK5", "atom", PRODUCT),
+    Family("stream-sync", "G1", "atom", PRODUCT),
+    Family("blocking-queue", "G1b", "atom", PRODUCT),
+    Family("scheduledbatch-mutation", "H1", "atom", PRODUCT),
     Family("temp-script", "HK1", "temp-script"),
     Family("incomplete-code", "HK4"),
     # Three or more top-level directories.
@@ -174,8 +177,9 @@ FAMILIES = (
     Family("cpu-gpu-sync", "G2", "model-code"),
     Family("batch-consumer-purity", "H2", "model-runner"),
     # E4 (ATOM#2465, #1104, #2510, #1593): a kernel landed in ATOM's product code instead
-    # of aiter -- a file in a kernel path or one importing triton (the `kernel` fact).
-    Family("production-kernel-belongs-in-aiter", "E4", "atom", PRODUCT, fact="kernel"),
+    # of aiter. A kernel is written in more ways than a path or an import names (a
+    # FlyDSL builder, an inline HIP string): asked of every product file under atom/.
+    Family("production-kernel-belongs-in-aiter", "E4", "atom", PRODUCT),
     # B7 (ATOM#755): a parallel-linear constructor with no prefix= -- a call spans hunks,
     # so the reviewer is asked about every one in model construction code.
     Family("model-construction-code", "B7", "model-construction", PRODUCT),
@@ -217,7 +221,8 @@ FAMILIES = (
 
 
 def _holds(fact, got):
-    """Whether a path's content facts `got` (None: its blob did not parse) hold `fact`."""
+    """Whether a path whose imported top-level packages are `got` (None: its blob did
+    not parse) imports `fact`."""
     return fact is None or got is None or fact in got
 
 
@@ -233,187 +238,50 @@ def fires(family, kinds, facts):
 
 
 # ------------------------------------------------------------------ content facts
-# What a family needs a file's content for, read by `ast` from the head blob: the
-# qualified names it reaches. A qualified name is an imported module or name (an
-# Import's, an ImportFrom's module and module.name, a relative one resolved by
-# module_of), or an attribute chain over a name only imports bind, read through that
-# binding (`import torch.cuda as tc` makes `tc.graph` `torch.cuda.graph`). A fact holds
-# when a qualified name IS one of its FACT_NAMES or is under one (`torch.cuda.graph`,
-# `torch.cuda.CUDAGraph.replay`): nothing is decided from a part of a name, and a name
-# nobody listed carries no fact. What `ast` cannot bind -- importlib.import_module,
-# __import__, a star import, a name also bound by an assignment, a parameter or a def --
-# is no fact either: undecidable here, it is not guessed.
-FACT_NAMES = (
-    ("triton", ("triton",)),
-    ("kernel", ("triton",)),
-    ("aiter", ("aiter",)),
-    (
-        "fp8",
-        (
-            "torch.float8_e4m3fn",
-            "torch.float8_e4m3fnuz",
-            "torch.float8_e5m2",
-            "torch.float8_e5m2fnuz",
-            "torch.float8_e8m0fnu",
-            "aiter.dtypes.fp8",
-        ),
-    ),
-    (
-        "cudagraph",
-        (
-            "torch.cuda.CUDAGraph",
-            "torch.cuda.graph",
-            "torch.cuda.graphs",
-            "torch.cuda.graph_pool_handle",
-            "torch.cuda.is_current_stream_capturing",
-            "torch.cuda.make_graphed_callables",
-        ),
-    ),
-    (
-        "stream",
-        (
-            "torch.cuda.Stream",
-            "torch.cuda.ExternalStream",
-            "torch.cuda.StreamContext",
-            "torch.cuda.Event",
-            "torch.cuda.current_stream",
-            "torch.cuda.default_stream",
-            "torch.cuda.stream",
-            "torch.cuda.set_stream",
-            "torch.cuda.synchronize",
-        ),
-    ),
-    # A blocking get (G1b) is a queue's: the modules that hand one out.
-    ("queue", ("queue", "multiprocessing", "threading", "zmq", "asyncio")),
-    # What reads or writes the process environment, and ATOM's registry of it.
-    (
-        "env",
-        (
-            "os.environ",
-            "os.environb",
-            "os.getenv",
-            "os.putenv",
-            "os.unsetenv",
-            "atom.utils.envs",
-        ),
-    ),
-    ("batch", ("atom.model_engine.scheduler.ScheduledBatch",)),
-)
-
-
-def _facts_of_name(qualified):
-    """The facts one qualified name carries: each fact one of whose FACT_NAMES it is or
-    is under."""
-    return {
-        fact
-        for fact, names in FACT_NAMES
-        if any(qualified == n or qualified.startswith(n + ".") for n in names)
-    }
-
-
-def _import_bindings(path, node):
-    """[(bound name, qualified name)] of one Import or ImportFrom in the file at `path`;
-    a star import binds nothing `ast` can name."""
-    if isinstance(node, ast.Import):
-        return [
-            (a.asname, a.name) if a.asname else (a.name.split(".")[0], a.name.split(".")[0])
-            for a in node.names
-        ]
-    mod = module_of(path, node)
-    if mod is None:
-        return []
-    return [(a.asname or a.name, f"{mod}.{a.name}") for a in node.names if a.name != "*"]
-
-
-def _other_bindings(tree):
-    """The names `tree` binds anywhere other than by an import: an assignment, for, with
-    or walrus target or a del (a Name stored or deleted), a parameter, a def, class,
-    except, match or type-parameter name, a match mapping's rest, a global or nonlocal."""
+# What a family or the depth needs of a file's content, read by `ast` from its head blob:
+# the top-level packages a product Python file imports, the root of each absolute
+# `import x.y` and `from x.y import z` (`x`). Nothing else is read: no attribute chain,
+# no binding, no list of APIs -- every list of names once had a gap the next round found.
+# A relative import names the file's own package, no top-level one. What `ast` cannot
+# name (importlib.import_module, __import__) is no import.
+def imported_roots(tree):
+    """The top-level package of every absolute import in the module `tree`."""
     out = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
-            out.add(node.id)
-        elif isinstance(node, ast.arg):
-            out.add(node.arg)
-        elif isinstance(node, (ast.Global, ast.Nonlocal)):
-            out.update(node.names)
-        elif isinstance(node, ast.MatchMapping) and node.rest:
-            out.add(node.rest)
-        elif isinstance(getattr(node, "name", None), str) and not isinstance(node, ast.alias):
-            out.add(node.name)
-    return out
-
-
-def bound_names(path, tree):
-    """{name: qualified name} for each name of `tree` (the file at `path`) that imports
-    alone bind, all to one qualified name: every use of it is that import's."""
-    seen = collections.defaultdict(set)
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            for name, qualified in _import_bindings(path, node):
-                seen[name].add(qualified)
-    other = _other_bindings(tree)
-    return {n: next(iter(q)) for n, q in seen.items() if len(q) == 1 and n not in other}
-
-
-def _chain(node, bound):
-    """The qualified name of an Attribute chain over a Name `bound` binds, else None."""
-    parts = []
-    while isinstance(node, ast.Attribute):
-        parts.append(node.attr)
-        node = node.value
-    if not isinstance(node, ast.Name) or node.id not in bound:
-        return None
-    return ".".join([bound[node.id]] + parts[::-1])
-
-
-def imported_facts(path, tree):
-    """The facts of every qualified name the module `tree` (the file at `path`) imports
-    or reaches through an attribute chain over an imported name."""
-    bound = bound_names(path, tree)
-    names = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            names += [a.name for a in node.names]
-        elif isinstance(node, ast.ImportFrom):
-            names.append(module_of(path, node))
-            names += [q for _n, q in _import_bindings(path, node)]
-        elif isinstance(node, ast.Attribute):
-            names.append(_chain(node, bound))
-    out = set()
-    for name in filter(None, names):
-        out |= _facts_of_name(name)
+            out |= {a.name.split(".")[0] for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and not node.level:
+            out.add(node.module.split(".")[0])
     return out
 
 
 def content_facts(files, source):
-    """{path: frozenset of facts, or None when its head blob did not parse} for the PR's
-    product files and its files under atom/: `kernel` for a kernel path; for a Python
-    file, what imported_facts reads from its head blob (`source(path)`: bytes, or None
-    for no regular file there, which holds nothing). With no `source` -- no tree to read
-    -- every such Python file is None: a family that needs content is included, never
-    dropped, and a product one counts toward depth."""
+    """{path: frozenset of imported top-level packages, or None when its head blob did
+    not parse} for the PR's product files: imported_roots of a Python file's head blob
+    (`source(path)`: bytes, or None for no regular file there, which imports nothing).
+    With no `source` -- no tree to read -- every product Python file is None: a family
+    that needs an import is included, never dropped, and it counts toward depth."""
     out = {}
     for path in files:
         k = _atom_triage.kind(path)
-        if "atom" not in k.areas and k.type != "product":
+        if k.type != "product":
             continue
-        got = {"kernel"} if "kernel" in k.areas else set()
-        if "python" in k.areas:
-            data = source(path) if source else None
-            tree = _parsed(data)
-            if tree is None and (data is not None or source is None):
-                out[path] = None
-                continue
-            got |= imported_facts(path, tree) if tree is not None else set()
-        out[path] = frozenset(got)
+        if "python" not in k.areas:
+            out[path] = frozenset()
+            continue
+        data = source(path) if source else None
+        tree = _parsed(data)
+        if tree is None and (data is not None or source is None):
+            out[path] = None
+            continue
+        out[path] = frozenset(imported_roots(tree) if tree is not None else ())
     return out
 
 
 def derive(files, title="", facts=None):
     """[(family, rules)] for the PR's files: TEXT_ONLY's row for a diff of prose alone,
     else every FAMILIES row the paths' kinds and content facts (content_facts; None:
-    none read, so every Python file under atom/ is unparsed) derive, in table order."""
+    none read, so every product Python file is unparsed) derive, in table order."""
     if _atom_triage.text_only(list(files)):
         return [(TEXT_ONLY.name, TEXT_ONLY.rules)]
     kinds = {p: _atom_triage.kind(p) for p in files}
@@ -503,7 +371,7 @@ def condition(family):
     if family.unless:
         out += ", not " + "/".join(f"`{a}`" for a in sorted(family.unless))
     if family.fact:
-        out += f", head blob holds `{family.fact}`"
+        out += f", head blob imports `{family.fact}`"
     if family.at_least > 1:
         out += f", {family.at_least}+ {'top-level directories' if family.per_top else 'paths'}"
     return out

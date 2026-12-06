@@ -278,67 +278,38 @@ def test_the_triton_families_are_the_product_files_importing_triton(
     "text, want",
     [
         ("import aiter\n", {"aiter"}),
-        ("from aiter import dtypes\nx = dtypes.fp8\n", {"aiter", "fp8"}),
+        ("from aiter import dtypes\nx = dtypes.fp8\n", {"aiter"}),
         ("from aiter import *\n", {"aiter"}),
-        ("import torch\nx = torch.float8_e4m3fnuz\n", {"fp8"}),
-        ("from torch.cuda import graph\n", {"cudagraph"}),
-        ("import torch\ng = torch.cuda.CUDAGraph()\ng.replay()\n", {"cudagraph"}),
-        ("import torch\nh = torch.cuda.graph_pool_handle()\n", {"cudagraph"}),
-        ("import torch\nb = torch.cuda.is_current_stream_capturing()\n", {"cudagraph"}),
-        ("from torch.cuda import make_graphed_callables\n", {"cudagraph"}),
-        ("import torch\ntorch.cuda.synchronize()\n", {"stream"}),
-        ("import torch\ns = torch.cuda.Stream()\n", {"stream"}),
-        ("import torch\ne = torch.cuda.Event()\n", {"stream"}),
-        ("import torch\nwith torch.cuda.stream(s): pass\n", {"stream"}),
-        ("import torch\ns = torch.cuda.current_stream()\n", {"stream"}),
-        ("import torch\ntorch.cuda.set_stream(s)\n", {"stream"}),
-        ("import os\nv = os.environ.get('X')\n", {"env"}),
-        ("from os import getenv\n", {"env"}),
-        ("from atom.utils import envs\n", {"env"}),
-        ("import queue\n", {"queue"}),
-        ("from atom.model_engine.scheduler import ScheduledBatch\n", {"batch"}),
-        ("from atom.model_engine.scheduler import ScheduledBatchOutput\n", set()),
-        ('s = "import triton; torch.cuda.graph"\n', set()),
-        # A name that merely contains graph, capture, stream, event or quant is no API
-        # (hostile14 I3): only FACT_NAMES' exact names carry a fact.
-        ("from atom.structured_output.grammar_graph import G\n", set()),
-        ("import atom.utils.screen_capture\n", set()),
-        ("from atom.kv_transfer.kv_events import KVEvent\n", set()),
-        ("from vllm.config import capture_config\n", set()),
-        ("from atom.utils.region_graph import token_graph\n", set()),
+        ("import torch.cuda as tc\ng = tc.CUDAGraph()\n", {"torch"}),
+        ("import triton.language as tl\n", {"triton"}),
+        ("import os, triton\n", {"os", "triton"}),
+        ("def f():\n    import triton\n", {"triton"}),
+        ("from atom.model_engine.scheduler import ScheduledBatch\n", {"atom"}),
+        # A relative import names the file's own package, no top-level one.
         ("from .region_graph import eager_region\n", set()),
-        ("from atom.model_ops.quant_utils import dtypes_note\n", set()),
-        ("import torch\nx = torch.cuda.graphs_note\n", set()),
-        ("import torch\nx = torch.cuda.device_count()\n", set()),
-        # An alias is read through the import that binds it (hostile14 N2).
-        ("import torch.cuda as tc\ng = tc.CUDAGraph()\n", {"cudagraph"}),
-        ("from torch import cuda\nwith cuda.graph(g): pass\n", {"cudagraph"}),
-        ("from torch.cuda import graph as g\n", {"cudagraph"}),
-        ("import torch.cuda as tc\ns = tc.Stream()\n", {"stream"}),
-        ("import triton.language as tl\n", {"triton", "kernel"}),
-        # A name also bound otherwise is not known to be the import's: no fact.
-        ("import torch.cuda as tc\ntc = object()\ng = tc.CUDAGraph()\n", set()),
-        ("from torch import cuda\ndef f(cuda):\n    return cuda.graph\n", set()),
-        # What `ast` cannot bind is undecidable here, so no fact.
-        ("import importlib\nt = importlib.import_module('triton')\n", set()),
-        ("cuda = __import__('torch.cuda')\ncuda.graph\n", set()),
+        ("from . import triton\n", set()),
+        # A string is no import, and what `ast` cannot name is none either.
+        ('s = "import triton"\n', set()),
+        ("import importlib\nt = importlib.import_module('triton')\n", {"importlib"}),
+        ("cuda = __import__('torch.cuda')\n", set()),
     ],
 )
-def test_content_facts_are_what_ast_reads(text, want):
-    """A fact is an exact FACT_NAMES name `ast` finds imported or reached through an
-    import's binding, never a part of a name and never a string."""
+def test_content_facts_are_the_imported_top_level_packages(text, want):
+    """A product Python file's one content fact: the top-level package of each absolute
+    import `ast` finds in its head blob, nothing read from a name, a chain or a string.
+    """
     got = triage.content_facts({"atom/utils/m.py": {}}, lambda p: text.encode())
     assert got == {"atom/utils/m.py": frozenset(want)}
 
 
 def test_a_product_file_outside_atom_has_facts_and_depth():
-    """imported_facts reads every product Python file (hostile14 I2): an atomrl kernel
+    """content_facts reads every product Python file (hostile14 I2): an atomrl kernel
     importing triton is Deep and carries the triton families; a test there is neither.
     """
     path = "atomrl/trainer/kernels/k.py"
     files = {path: {"added": 10}}
     facts = triage.content_facts(files, lambda p: b"import triton\n")
-    assert facts == {path: frozenset({"triton", "kernel"})}
+    assert facts == {path: frozenset({"triton"})}
     assert triage._atom_triage.depth(files, facts) == (
         "Deep",
         f"imports triton: {path}",
@@ -360,13 +331,61 @@ def test_a_product_file_outside_atom_has_facts_and_depth():
 
 
 def test_content_facts_of_no_regular_file_and_of_no_tree():
-    """No regular file at head holds nothing; with no tree, a Python file is unparsed."""
-    files = {"atom/m.py": {}, "atom/k/kernels/x.cu": {}, "docs/x.md": {}}
+    """Product files only; no regular file at head imports nothing, a file that is not
+    Python none; with no tree, a product Python file is unparsed."""
+    files = {
+        "atom/m.py": {},
+        "atom/k/kernels/x.cu": {},
+        "atom/tests/test_m.py": {},
+        "docs/x.md": {},
+    }
     assert triage.content_facts(files, lambda p: None) == {
         "atom/m.py": frozenset(),
-        "atom/k/kernels/x.cu": frozenset({"kernel"}),
+        "atom/k/kernels/x.cu": frozenset(),
     }
     assert triage.content_facts(files, None)["atom/m.py"] is None
+
+
+# The families whose defect no exact fact names (hostile15 I3-I5, N1: every list of
+# API names had a gap): each is asked of every product file its area holds.
+BY_PATH = (
+    "fp8-quant",
+    "env-var-registry",
+    "stream-sync",
+    "blocking-queue",
+    "scheduledbatch-mutation",
+    "production-kernel-belongs-in-aiter",
+)
+
+
+@pytest.mark.parametrize(
+    "path, text, atom_rows, cudagraph, aiter",
+    [
+        ("atom/utils/x.py", "x = 1\n", True, True, False),
+        # an fp8 dtype or a graph reached through a name no list held (hostile15)
+        (
+            "atom/utils/x.py",
+            "from atom.utils import fp8_dtype as d\n",
+            True,
+            True,
+            False,
+        ),
+        ("atom/model_ops/x.py", "from aiter import dtypes\n", True, True, True),
+        ("scripts/x.py", "import aiter\n", False, True, True),
+        ("atom/m.cu", "x\n", True, True, False),
+        ("tests/test_x.py", "import aiter\n", False, False, False),
+        ("atom/tests/test_x.py", "import aiter\n", False, False, False),
+    ],
+)
+def test_families_no_fact_names_are_asked_of_product_code_by_path(
+    tmp_path, path, text, atom_rows, cudagraph, aiter
+):
+    """fp8, CUDA graph, env, stream, queue, batch and kernel rows by path (product code,
+    their area); aiter-dep for a product file importing aiter."""
+    got = facts_of(tmp_path, {path: "a = 1\n"}, {path: text})["families"]
+    assert {f: f in got for f in BY_PATH} == {f: atom_rows for f in BY_PATH}
+    assert ("cudagraph-capture" in got) is cudagraph
+    assert ("aiter-dep" in got) is aiter
 
 
 def facts_of(tmp_path, base, head):

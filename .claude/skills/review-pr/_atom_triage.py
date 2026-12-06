@@ -30,7 +30,7 @@ test target); nothing else classifies a path.
 K1 K2 go to every PR, K5 K8 to every PR that changes code, and K3 K4 K6 K7 K9 K10 to
 every PR that changes product code; the reviewer decides whether each one applies.
 triage.py's FAMILIES table says which rules each family carries and which kinds of path
--- and, for the few whose defect is in a file's imports, which `ast` facts -- derive it
+-- and, for the few keyed on an import, which top-level package `ast` finds -- derive it
 (MAPPING.md is rendered from that table); this module says what kind each path is,
 decides rules.txt's `depth:` line from the areas and facts alone (DEEP_AREAS,
 DEEP_FACTS), never from which families fired, and writes the same facts as rules.json.
@@ -65,12 +65,13 @@ CI_DIR = ".github/"
 # Depth is not the checklist. Which rules a reviewer is shown is FAMILIES' (triage.py);
 # how deep the review reads is decided only by what a path or a real tool carries: a
 # product file in one of DEEP_AREAS, or one whose head blob `ast` finds importing one of
-# DEEP_FACTS (triage.content_facts; a product Python file that does not parse counts as
-# importing all of them), or a diff over DEEP_ADDED lines. A family keyed on `atom` alone
-# says nothing about depth: deriving it for every change under atom/ once made every one
-# of them Deep (hostile13: a 9-line P/D fix read like a kernel rewrite).
+# DEEP_FACTS, top-level packages (triage.content_facts; a product Python file that does
+# not parse counts as importing all of them), or a diff over DEEP_ADDED lines. A family
+# keyed on `atom` alone says nothing about depth: deriving it for every change under
+# atom/ once made every one of them Deep (hostile13: a 9-line P/D fix read like a kernel
+# rewrite). aiter is no depth fact for the same reason: most product files import it.
 DEEP_AREAS = ("tier1", "tier2", "flydsl", "kernel")
-DEEP_FACTS = ("triton", "aiter", "cudagraph")
+DEEP_FACTS = ("triton",)
 # Over this many added lines a review reads every changed file whole.
 DEEP_ADDED = 300
 
@@ -150,7 +151,7 @@ AREAS = (
     ("common-path", ("atom/model_ops/*", "atom/model_engine/*", "atom/spec_decode/*")),
     # A kernel by where it lives: a kernels directory, or a compiled kernel source. A
     # Triton kernel can live in any Python file under atom/ (on main, 2026-12, 180 do, in
-    # no directory list): that one is found by its import (triage.content_facts).
+    # no directory list): depth finds that one by its import (triage.content_facts).
     (
         "kernel",
         (
@@ -240,7 +241,8 @@ def changes_product_code(paths):
 
 def deep_reasons(files, facts):
     """{reason: [path]}: each DEEP_AREAS area a product file is in, and each DEEP_FACTS
-    fact `facts` ({path: frozenset, or None when its blob did not parse}) holds for one.
+    package it imports (`facts`: {path: frozenset of imported top-level packages, or None
+    when its blob did not parse}).
     """
     out = {}
     for path in sorted(files):
