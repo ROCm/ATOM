@@ -6,7 +6,7 @@ use tracing::debug;
 use super::policy_apply::{apply_policy, PlacedWorker};
 use super::traits::{PdPlanner, PolicySource, WorkerSource};
 use super::types::{EncodePlan, PlacementError, PlacementPlan, Protocol, RequestDescriptor};
-use crate::core::{ConnectionMode, HashRing, Worker, WorkerType};
+use crate::core::{ConnectionMode, HashRing, Worker, WorkerLoadGuard, WorkerType};
 use crate::observability::{
     metrics::{metrics_labels, MeshMetrics},
     route_trace,
@@ -156,11 +156,20 @@ impl DefaultPlanner {
 
         let select_decode =
             |ring| apply_policy(&decode_candidates, decode_policy.as_ref(), req, ring);
+        // A caller reserves the pair's loads only after `plan` returns (every caller that
+        // reserves the pair, `reserve_pair`, `PlanLoads::reserve` and the ext_proc executor,
+        // does so with no await after `plan()` returns), and the policy selecting the second
+        // worker may await (`dp_sticky`'s session-table lock under a burst of new
+        // sessions). The first worker selected is charged meanwhile, so a burst's later
+        // selections count it; these charges drop when `plan` returns or fails.
         let decode_first = if self.prefill_on_decode_rank {
             Some(select_decode(hash_ring.clone()).await?)
         } else {
             None
         };
+        let _decode_charge = decode_first
+            .as_ref()
+            .map(|decode| WorkerLoadGuard::new(decode.worker.clone(), None));
         let prefill_candidates = match &decode_first {
             Some(decode) => on_decode_rank(prefill_candidates, decode.worker.as_ref()),
             None => prefill_candidates,
@@ -172,9 +181,14 @@ impl DefaultPlanner {
             hash_ring.clone(),
         )
         .await?;
+        let prefill_tokens = prefill_tokens(&prefill, req);
         let decode = match decode_first {
             Some(decode) => decode,
-            None => select_decode(hash_ring).await?,
+            None => {
+                let _prefill_charge = WorkerLoadGuard::new(prefill.worker.clone(), None)
+                    .with_prefill_tokens(prefill_tokens);
+                select_decode(hash_ring).await?
+            }
         };
         debug!(
             stage = "placement.pair.selected",
@@ -187,7 +201,7 @@ impl DefaultPlanner {
         );
 
         Ok(PlacementPlan::Pair {
-            prefill_tokens: prefill_tokens(&prefill, req),
+            prefill_tokens,
             prefill: prefill.worker,
             decode: decode.worker,
             prefill_policy: prefill_policy.name(),
