@@ -23,6 +23,8 @@
 #   - where systemd-run starts no scope, _run.sh exits 9 saying env and leaves no
 #     directory it made, and run_one.sh's status says env (its probe is that start);
 #   - where the probe passes and the start fails, run_one.sh's status says env, exit 9;
+#     where the holder starts and its work's body scope does not, the same, and nothing
+#     of the run is left;
 #     a run whose holder is SIGKILLed after it started is no env failure;
 #   - a TERM while run_one.sh probes is classified (run_traps is set before the probe).
 # A unit listing the user manager refuses is red, never a placeholder equal to itself.
@@ -234,7 +236,22 @@ rc=0; PATH="$T/half/bin:$PATH" TMPDIR="$T/half/tmp" GITHUB_WORKSPACE="$T/half/ws
 check "the probe passes, the start fails: status env, exit 9, no run directory" \
   "$rc $(cut -f1 "$T/half/ws/.atom-review-status" 2>/dev/null) $(ls -A "$T/half/tmp")" "9 env "
 
-# The run starts, and its holder is SIGKILLed after writing its marker (the run's first
+# The holder starts and the body scope does not (a shim first on PATH refuses only
+# --unit=*-body.scope, every other start is the real systemd-run's): the work never ran,
+# so the run did not start: status env, exit 9, nothing of it left, no run directory.
+SDRUN=$(command -v systemd-run)
+mkdir -p "$T/nobody/bin" "$T/nobody/tmp" "$T/nobody/ws"
+{ echo '#!/bin/sh'
+  printf 'for a in "$@"; do case "$a" in --unit=*) echo "${a#--unit=}" >> %q ;; esac\n' "$T/nobody/units"
+  echo '  case "$a" in --unit=*-body.scope) exit 1 ;; esac; done'
+  printf 'exec %q "$@"\n' "$SDRUN"; } > "$T/nobody/bin/systemd-run"
+chmod +x "$T/nobody/bin/systemd-run"
+rc=0; PATH="$T/nobody/bin:$PATH" TMPDIR="$T/nobody/tmp" GITHUB_WORKSPACE="$T/nobody/ws" \
+  bash "$S/run_one.sh" 1 > "$T/nobody/out" 2>&1 || rc=$?
+check "the holder starts, the body does not: status env, exit 9, nothing left, no run directory" \
+  "$rc $(cut -f1 "$T/nobody/ws/.atom-review-status" 2>/dev/null) $(ls -A "$T/nobody/tmp") $(grep -c . "$T/nobody/units") $({ sandbox_units "$(head -1 "$T/nobody/units" | sed 's/\.scope$//')*" || echo refused; } | grep -c .)" "9 env  2 0"
+
+# The run starts, and its holder is SIGKILLed once its work wrote the marker (the run's first
 # gh call, a stub, kills it): the run started, so its end is no env failure.
 H="$T/killed/runH"; mkdir -p "$H/bin" "$H/ws"
 printf '#!/bin/sh\nkill -KILL "$(cat "$REVIEW_PR_RUN_DIR/.review-pr-run-started")"\nexec sleep 30\n' \

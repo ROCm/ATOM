@@ -6,10 +6,10 @@
     python3 -I _sandbox_run.py <parent pid> <status file> <seconds> <memory> <tasks> \
         <fs bytes> <own dir> <model host> <model port> -- <bwrap argv...>
     python3 -I _sandbox_run.py outcome <status file>
-    python3 -I _sandbox_run.py tether <parent pid> -- <command...>
+    python3 -I _sandbox_run.py tether <parent pid> <started file> -- <command...>
 
-(`-` `-` for no model endpoint; `tether` runs a command that dies with its parent, see
-tether()). It runs in the agent's own systemd scope (memory.max <memory> bytes, pids.max <tasks>)
+(`-` `-` for no model endpoint; `tether` runs a command that dies with its parent and says
+it started, see tether()). It runs in the agent's own systemd scope (memory.max <memory> bytes, pids.max <tasks>)
 and in a user and mount namespace of its own (unshare -Urm), and:
 
 0. first of all, dies with its parent (PR_SET_PDEATHSIG, SIGKILL), and goes no further
@@ -92,7 +92,7 @@ USAGE = (
     "usage: _sandbox_run.py <parent pid> <status file> <seconds> <memory> <tasks> "
     "<fs bytes> <own dir> <model host|-> <model port|-> -- <bwrap argv...>\n"
     "       _sandbox_run.py outcome <status file>\n"
-    "       _sandbox_run.py tether <parent pid> -- <command...>"
+    "       _sandbox_run.py tether <parent pid> <started file> -- <command...>"
 )
 # What each bound is called where it is set.
 BOUNDS = (
@@ -400,17 +400,24 @@ def undo(sandbox, own):
         copy_back(sandbox["fs"], own)
 
 
-def tether(parent, argv):
+def tether(parent, started, argv):
     """Run argv as a process that dies with `parent`, this process's parent: it is
     SIGKILLed when that one dies (PR_SET_PDEATHSIG, kept across the exec), and nothing
-    is run when it is already gone (its parent is then not `parent`). A run's work
-    (_run.sh) runs this way under the process that holds the run."""
+    is run when it is already gone (its parent is then not `parent`). Once it will run,
+    and only then, `started` is written, holding `parent`: a run's work (_run.sh) runs
+    this way under the process that holds the run, and that file is what says the run
+    started -- the work runs -- however the run then ends."""
     die_with_parent()
     if os.getppid() != count(parent, "its parent's pid"):
         raise SandboxError(
             f"its parent {parent} ended before it could die with it (its parent is "
             f"now {os.getppid()})"
         )
+    try:
+        with open(started, "x", encoding="utf-8") as fh:
+            fh.write(f"{parent}\n")
+    except OSError as exc:
+        raise SandboxError(f"{started}: {exc.strerror}") from exc
     os.execvp(argv[0], argv)
 
 
@@ -418,9 +425,9 @@ def main(argv):
     if len(argv) == 2 and argv[0] == "outcome":
         print(classify(argv[1]))
         return 0
-    if len(argv) > 3 and argv[0] == "tether" and argv[2] == "--":
+    if len(argv) > 4 and argv[0] == "tether" and argv[3] == "--":
         try:
-            tether(argv[1], argv[3:])
+            tether(argv[1], argv[2], argv[4:])
         except SandboxError as exc:
             print(f"tether: {exc}", file=sys.stderr)
         return FAILED

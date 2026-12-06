@@ -17,8 +17,10 @@
 #                                   jobs included; it dies with the holder
 #                                   (_sandbox_run.py tether).
 #     review-pr-<id>-<label>.scope  each agent's sandbox (_sandbox.sh sandbox_argv).
-# However the command ends, or this script is stopped (TERM, INT), the slice is stopped
-# whole, by cgroup (run_end), before it exits. Its holder SIGKILLed ends nothing: its unit is
+# However the command ends, or this script is sent TERM, the slice is stopped whole, by
+# cgroup (run_end), before it exits. TERM is the one signal it takes: its caller
+# (run_one.sh) starts it in the background, where a non-interactive bash ignores INT and
+# no trap can take it back, so run_one.sh passes INT on as TERM. Its holder SIGKILLed ends nothing: its unit is
 # then gone, every run_agent of it refuses its next attempt (run_live), and the next
 # run's start or preflight.sh stops the slice (sandbox_sweep). A unit name is the
 # manager's to grant: a second run whose id is taken is refused, never merged.
@@ -28,12 +30,14 @@ _RUN_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 [ "$#" -gt 0 ] || { echo "usage: _run.sh <command...>" >&2; exit 2; }
 
-# The holder writes RUN_STARTED into the run's directory before anything else, holding
-# its pid (the process a SIGKILL of the run is sent to; this script, the caller, passes
-# TERM and INT on to it): a directory without it after systemd-run returned is a run
-# that never started (no user manager, the unit name taken, systemd-run itself
-# failing), which is the runner's (env, exit 9), never the command's exit code. The
-# caller removes it once the holder has ended.
+# RUN_STARTED, in the run's directory, says the run started: its work runs. The work's
+# tether (_sandbox_run.py tether) writes it once it will run the command, in the body
+# scope, just before the exec, holding the holder's pid (the process a SIGKILL of the
+# run is sent to; this script, the caller, passes TERM on to it). A directory without
+# it once the holder has ended is a run whose work never ran (no user manager, a unit
+# name taken, the holder's or the body's systemd-run failing), which is the runner's
+# (env, exit 9), never the command's exit code. The caller removes a stale one before
+# the start and its own once the holder has ended.
 RUN_STARTED=.review-pr-run-started
 if [ -z "${REVIEW_PR_RUN_HOLDER:-}" ]; then
   made=""
@@ -43,20 +47,24 @@ if [ -z "${REVIEW_PR_RUN_HOLDER:-}" ]; then
   fi
   base="${REVIEW_PR_RUN_DIR##*/}"
   id=$(systemd-escape -- "${base#review-pr-}")
-  # In the background, so a TERM or INT sent here (the job's timeout) is passed on to
-  # the holder now; in --scope mode systemd-run execs the holder, so $! is its pid.
+  rm -f -- "$REVIEW_PR_RUN_DIR/$RUN_STARTED"
+  # In the background, so a TERM sent here (the job's timeout) is passed on to the holder
+  # now; in --scope mode systemd-run execs the holder, so $! is its pid. The trap is set
+  # first: a TERM before $! is recorded is held (signalled) and passed on once it is.
+  holder="" signalled=""
+  trap 'signalled=1; [ -z "$holder" ] || kill -TERM "$holder" 2>/dev/null' TERM
   systemd-run --user --scope --quiet --collect --unit="review-pr-$id.scope" -- \
     env REVIEW_PR_RUN_HOLDER="$id" REVIEW_PR_RUN_DIR="$REVIEW_PR_RUN_DIR" \
     bash "${BASH_SOURCE[0]}" "$@" <&0 &
   holder=$!
-  trap 'kill -TERM "$holder" 2>/dev/null' TERM INT
+  [ -z "$signalled" ] || kill -TERM "$holder" 2>/dev/null
   rc=0; wait "$holder" || rc=$?
   # A wait a trapped signal cut short returns over 128 while the holder still runs.
   while kill -0 "$holder" 2>/dev/null; do rc=0; wait "$holder" || rc=$?; done
   if [ -e "$REVIEW_PR_RUN_DIR/$RUN_STARTED" ]; then
     rm -f -- "$REVIEW_PR_RUN_DIR/$RUN_STARTED"
   else
-    echo "fail env: the run did not start (systemd-run --user --scope exited $rc); nothing ran -- RUNNER-SETUP.md" >&2
+    echo "fail env: the run did not start (its holder ended $rc with its work never run: a systemd-run --user --scope failed); nothing ran -- RUNNER-SETUP.md" >&2
     rc=9
   fi
   # The directory this script made, removed when the command left nothing in it
@@ -67,14 +75,13 @@ if [ -z "${REVIEW_PR_RUN_HOLDER:-}" ]; then
 fi
 
 REVIEW_PR_RUN="$REVIEW_PR_RUN_HOLDER"
-printf '%s\n' "$$" > "$REVIEW_PR_RUN_DIR/$RUN_STARTED" || exit 9
 # The run is over: its slice stopped whole.
-trap 'run_end; exit 143' TERM INT
+trap 'run_end; exit 143' TERM
 trap run_end EXIT
 # In the background, so a signal is taken now, not when the command ends; stdin is
 # passed on (a background command's would be /dev/null).
 systemd-run --user --scope --quiet --collect --slice="$(run_slice)" \
   --unit="$(sandbox_prefix)body.scope" -- \
   env -u REVIEW_PR_RUN_HOLDER -u REVIEW_PR_RUN_MADE REVIEW_PR_RUN="$REVIEW_PR_RUN" \
-  python3 -I "$_RUN_HERE/_sandbox_run.py" tether "$$" -- "$@" <&0 &
+  python3 -I "$_RUN_HERE/_sandbox_run.py" tether "$$" "$REVIEW_PR_RUN_DIR/$RUN_STARTED" -- "$@" <&0 &
 wait "$!"

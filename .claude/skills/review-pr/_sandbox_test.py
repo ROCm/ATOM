@@ -369,32 +369,27 @@ def test_a_second_signal_does_not_cut_the_undo_short(stubbed, monkeypatch):
 
 
 def test_tether_runs_a_command_that_dies_with_its_parent(tmp_path):
-    """`tether <pid> -- cmd` runs cmd when <pid> is its parent, and nothing when it is not
-    (that parent is gone: nothing would end the command with it)."""
+    """`tether <pid> <started> -- cmd` runs cmd when <pid> is its parent, writing
+    <started> (holding <pid>) first; when it is not (that parent is gone: nothing would
+    end the command with it), or <started> cannot be made, nothing runs and <started>
+    says nothing started."""
     script = str(HERE / "_sandbox_run.py")
-    ran, refused = tmp_path / "ran", tmp_path / "refused"
-    ok = subprocess.run(
-        [
-            sys.executable,
-            "-I",
-            script,
-            "tether",
-            str(os.getpid()),
-            "--",
-            "touch",
-            str(ran),
-        ],
-        check=False,
-    )
-    other = subprocess.run(
-        [sys.executable, "-I", script, "tether", "1", "--", "touch", str(refused)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    ran, refused, unmade = tmp_path / "ran", tmp_path / "refused", tmp_path / "unmade"
+    started, gone = tmp_path / "started", tmp_path / "gone"
+
+    def tether(parent, marker, out):
+        argv = [sys.executable, "-I", script, "tether", parent, str(marker), "--"]
+        argv += ["touch", str(out)]
+        return subprocess.run(argv, capture_output=True, text=True, check=False)
+
+    ok = tether(str(os.getpid()), started, ran)
+    other = tether("1", gone, refused)
+    nodir = tether(str(os.getpid()), tmp_path / "no" / "started", unmade)
     assert (ok.returncode, ran.exists()) == (0, True)
-    assert (other.returncode, refused.exists()) == (1, False)
+    assert started.read_text(encoding="utf-8") == f"{os.getpid()}\n"
+    assert (other.returncode, refused.exists(), gone.exists()) == (1, False, False)
     assert "ended before it could die with it" in other.stderr
+    assert (nodir.returncode, unmade.exists()) == (1, False)
 
 
 def test_its_steps_run_in_order_and_the_record_follows_them(stubbed, monkeypatch):
