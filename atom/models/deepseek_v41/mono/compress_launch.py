@@ -7,14 +7,16 @@ its plans and the cache. A layer or a step the launch is not built for keeps
 the original path (``DeepseekV41Attention._compress_batch``)."""
 
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import torch
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
 from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
+from atom.models.deepseek_v41.config import AttentionMode
+from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.kernels import compress as cp
 from atom.models.deepseek_v41.mono.kernels.dims import HEAD_DIM, HIDDEN
-from atom.mono.dsa_indexer.paged.fused import plan as ip
 from atom.mono.runtime.uncached import uncached_bytes
 
 
@@ -32,9 +34,19 @@ class CompressWeights:
     k_eps: float
 
 
-def compress_weights(attn) -> CompressWeights | None:
-    """``attn``'s compressor and index key projection, or None where the
-    launch is not built for them (no compressor, another dtype or shape)."""
+class CompressNorms(NamedTuple):
+    """A compressing layer's ratio and its two norms' epsilons: what an S-row
+    build of the launch is keyed by (``CompressBuild``)."""
+
+    ratio: int
+    eps: float
+    k_eps: float
+
+
+def compress_norms(attn) -> CompressNorms | None:
+    """``attn``'s compressor ratio and norms, or None where the launch is not
+    built for its compressor and index key projection (no compressor,
+    another dtype or shape)."""
     comp, indexer = attn.compressor, attn.indexer
     if comp is None or indexer is None or comp.ratio not in (1, 2):
         return None
@@ -53,23 +65,58 @@ def compress_weights(attn) -> CompressWeights | None:
     )
     if not shapes_ok:
         return None
+    return CompressNorms(comp.ratio, float(comp.norm.eps), float(indexer.k_norm.eps))
+
+
+def config_compress_norms(config, spec) -> CompressNorms | None:
+    """``compress_norms`` of layer ``spec`` as ``config`` builds it: a FULL
+    layer's compressor and index key norm (``Attention``, ``Indexer``) at
+    ``rms_norm_eps``; the weights' dtypes and shapes taken as the
+    checkpoint's."""
+    if spec.mode != AttentionMode.FULL or spec.ratio not in (1, 2):
+        return None
+    return CompressNorms(spec.ratio, config.rms_norm_eps, config.rms_norm_eps)
+
+
+def served_norms(norms: dict) -> tuple[dict, dict]:
+    """(ratio -> (eps, k_eps), layer id -> ratio) of the layers ``norms``
+    (layer id -> ``CompressNorms`` or ``CompressWeights``) the launch serves:
+    one build a ratio, at its first layer's epsilons (a model's one epsilon);
+    a layer of other epsilons left to the original path."""
+    eps = {}
+    for w in norms.values():
+        eps.setdefault(w.ratio, (w.eps, w.k_eps))
+    served = {
+        layer: w.ratio for layer, w in norms.items() if (w.eps, w.k_eps) == eps[w.ratio]
+    }
+    return eps, served
+
+
+def compress_weights(attn) -> CompressWeights | None:
+    """``attn``'s compressor and index key projection, or None where the
+    launch is not built for them (``compress_norms``)."""
+    norms = compress_norms(attn)
+    if norms is None:
+        return None
+    comp, indexer = attn.compressor, attn.indexer
     return CompressWeights(
-        ratio=comp.ratio,
-        wkv=wkv,
+        ratio=norms.ratio,
+        wkv=comp.wkv_gate.weight,
         ape=comp.ape.float().contiguous(),
         norm_w=comp.norm.weight.float().contiguous(),
-        wk=wk,
+        wk=indexer.wk.weight,
         k_norm_w=indexer.k_norm.weight.float().contiguous(),
-        eps=float(comp.norm.eps),
-        k_eps=float(indexer.k_norm.eps),
+        eps=norms.eps,
+        k_eps=norms.k_eps,
     )
 
 
 class MonoCompressor:
-    """The compressing layers' launches of an S-row step (``builds``,
-    ``launch``) and the buffers they share: the projection's partials, the
-    mailboxes (``scratch``, zeroed with the step's others) and the latent /
-    key rows a check reads."""
+    """The compressing layers' launches of an S-row step (``launch``, its
+    build ``StepPlan.compress_key``) and the buffers they share: the
+    projection's partials, the mailboxes (``scratch``, untagged by the
+    step's epoch: zeroed every step, ``StepPlan.every_step_clear``) and the
+    latent / key rows a check reads."""
 
     @classmethod
     def bind(cls, model, max_rows: int, kv_fp8: bool, dev) -> "MonoCompressor | None":
@@ -85,35 +132,20 @@ class MonoCompressor:
     def __init__(self, layers: dict, max_rows: int, kv_fp8: bool, dev):
         """``layers``: layer id -> its ``CompressWeights``."""
         self.kv_fp8 = kv_fp8
-        # one build a ratio: its layers' norms agree (a model's one epsilon)
-        self.eps = {}
-        for w in layers.values():
-            self.eps.setdefault(w.ratio, (w.eps, w.k_eps))
-        self.layers = {
-            layer: w
-            for layer, w in layers.items()
-            if (w.eps, w.k_eps) == self.eps[w.ratio]
-        }
+        _, served = served_norms(layers)
+        self.layers = {layer: w for layer, w in layers.items() if layer in served}
         self.scratch = uncached_bytes(cp.scratch_bytes(max_rows), dev)
         self.parts = uncached_bytes(cp.parts_bytes(max_rows), dev)
         self.latent = torch.zeros(max_rows, HEAD_DIM, dtype=torch.bfloat16, device=dev)
         self.keys = torch.zeros(max_rows, ip.DIM, dtype=torch.bfloat16, device=dev)
         self.tl = torch.zeros(1, dtype=torch.int64, device=dev)
 
-    def builds(self, rows: int) -> dict:
-        """An S-row step's build a ratio its layers compress at."""
-        return {
-            ratio: cp.CompressBuild(
-                rows=rows, ratio=ratio, eps=eps, k_eps=k_eps, kv_fp8=self.kv_fp8
-            )
-            for ratio, (eps, k_eps) in self.eps.items()
-        }
-
-    def launch(self, launchers, rows, spec, cache, step, rope, normed) -> bool:
-        """Layer ``spec``'s compressor for this step on ``launchers`` (ratio ->
-        launcher, the step's ``builds``), True if it ran; False leaves it to
-        the original path (a layer or a step the launch is not built for, or
-        a step with nothing to compress, which that path skips too)."""
+    def launch(self, launcher, rows, spec, cache, step, rope, normed) -> bool:
+        """Layer ``spec``'s compressor for this step on ``launcher`` (the
+        step's build at the layer's ratio, ``StepPlan.compress_key``), True if
+        it ran; False leaves it to the original path (a layer or a step the
+        launch is not built for, or a step with nothing to compress, which
+        that path skips too)."""
         w = self.layers.get(spec.layer_id)
         if w is None or not step.plans or not step.requests:
             return False
@@ -121,7 +153,7 @@ class MonoCompressor:
         if args is None:
             return False
         stream = torch.cuda.current_stream()
-        _run_compiled(launchers[w.ratio], *cp.ABI.pack(args), stream)
+        _run_compiled(launcher, *cp.ABI.pack(args), stream)
         return True
 
     def ratio_of(self, layer_id: int) -> int:

@@ -10,11 +10,11 @@ from atom.mono.device.ops import (
     traced,
     uniform,
     wave_incl_scan,
-    wave_max,
     wave_sum,
 )
 from atom.mono.dsa_indexer.paged import plan as ip
 from atom.mono.dsa_indexer.paged import tp_plan as tp
+from atom.mono.dsa_indexer.paged.lanes import wave_max
 
 
 @traced

@@ -24,10 +24,9 @@ from atom.mono.device.ops import (
     traced,
     uniform,
     wave_incl_scan,
-    wave_max,
 )
 from atom.mono.device.ranks import peer_bases
-from atom.mono.device.sync import Mailbox, preg, publish, sreg
+from atom.mono.device.sync import Mailbox, publish, sreg
 from atom.mono.dsa_indexer.paged import plan as ip
 from atom.mono.dsa_indexer.paged import selection_plan as isp
 from atom.mono.dsa_indexer.paged import tp_plan as tp
@@ -40,6 +39,7 @@ from atom.mono.dsa_indexer.paged.build import (
     scratch_layout,
     selection_keys,
 )
+from atom.mono.dsa_indexer.paged.lanes import peer_addrs, preg, wave_max
 from atom.mono.dsa_indexer.paged.projection import (
     head_weight,
     lds_row,
@@ -78,7 +78,14 @@ from atom.mono.plan.arith import pick
 from atom.mono.plan.build_key import key_tuple
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task
 from atom.mono.runtime.debug import region_ids
-from atom.mono.runtime.step_begin import EPOCH, FENCE_BYTES, _fence, _ld64
+from atom.mono.runtime.kernels import builds
+from atom.mono.runtime.step_begin import (
+    EPOCH,
+    FENCE_BYTES,
+    _fence,
+    _keep_epoch,
+    _ld64,
+)
 
 _CURRENT_STREAM = fx.Stream(None)
 # a wide step (> 64 rows) streams each row's selection through one CTA
@@ -361,7 +368,7 @@ def _run_fp4_tp(c, key, peers, rank, ix_meta, step_fence):
     if step_fence != 0:
         c["poll"]([(c["ix_fenced"], 0, 1)])
     _run_tp_scores(c, key.world, rank, ix_meta)
-    bases = peer_bases(peers, key.world)
+    bases = peer_addrs(peers, key.world)
     co = {
         **c,
         "world": key.world,
@@ -502,6 +509,7 @@ def _load_latent(tid, qr, qr_scale, qxl, qxsl, t0, n, query_rank, live):
     gpu.barrier()
 
 
+@builds(IndexerBuild, ABI)
 def build_indexer(key: IndexerBuild):
     s = key.tokens
     if not 1 <= s <= MAX_ROWS or key.bound_max <= 0:
@@ -651,7 +659,7 @@ def build_indexer(key: IndexerBuild):
         for region, (off, _) in layout.items():
             c[region] = sreg(scratch, off, region)
         if const_expr(key.q6_row_world > 1):
-            bases = peer_bases(peers, key.q6_row_world)
+            bases = peer_addrs(peers, key.q6_row_world)
             c["sym"] = pick(bases, rank)
             c["peer_addr"] = lambda p: pick(bases, p)
             c["peer"] = {"irdy": key.q6_output_ready}
@@ -663,7 +671,7 @@ def build_indexer(key: IndexerBuild):
                 if tid < 64:
                     epoch = _ld64(rsrc(step_state), EPOCH) + 1
                     _fence(
-                        peers,
+                        peer_bases(peers, key.world),
                         fx.Int64(key.peer_plain - FENCE_BYTES),
                         rank,
                         step_state,
@@ -671,6 +679,7 @@ def build_indexer(key: IndexerBuild):
                         key.world,
                         False,
                     )
+                    _keep_epoch(step_state, epoch)
                 publish(c["put"], c["ix_fenced"], 0, 1, tid == 0)
         for rep in range_constexpr(-(-(len(tiles) * ip.HEADS * parts) // BLOCKS)):
             task = bid + rep * BLOCKS

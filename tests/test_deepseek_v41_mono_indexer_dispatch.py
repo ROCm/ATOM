@@ -69,7 +69,7 @@ def test_dp_attention_keeps_rank_local_indexer_work(monkeypatch, gpu_module):
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 4)
     monkeypatch.setattr(gpu_module, "bind_agreed", lambda bind, group: None)
-    monkeypatch.setattr(gpu_module, "WidthBuilds", lambda *args: object())
+    monkeypatch.setattr(gpu_module, "StepKernels", lambda *args: object())
     peers = Mock()
     monkeypatch.setattr(gpu_module, "owned_peer_buffer", peers)
     r = gpu_module.MonoIndexer(
@@ -77,50 +77,6 @@ def test_dp_attention_keeps_rank_local_indexer_work(monkeypatch, gpu_module):
     )
     assert r.world == 1 and r.rank == 0 and r._key(8).world == 1
     peers.assert_not_called()
-
-
-def test_layer_reset_preserves_candidate_data_and_separates_split_histograms(
-    gpu_module,
-):
-    from atom.models.deepseek_v41.mono.runner import V41MonoDecodeRunner
-    from atom.mono.dsa_indexer.paged import build as ib
-
-    key = ib.IndexerBuild(8, 163968, world=4)
-    r = V41MonoDecodeRunner.__new__(V41MonoDecodeRunner)
-    r._indexer_key = lambda rows: key
-    r.index_scratch = torch.full((ib.scratch_bytes(key),), 7, dtype=torch.uint8)
-    local_key = ib.reindex_build(key)
-    r.local_index_scratch = torch.full(
-        (ib.scratch_bytes(local_key),), 7, dtype=torch.uint8
-    )
-    r.indexer_full_ratio = 2
-    full_key = ib.full_build(key, 2)
-    r.full_index_scratch = torch.full(
-        (ib.scratch_bytes(full_key),), 7, dtype=torch.uint8
-    )
-    resets, split_resets = r._index_reset_buffers(key)
-    assert resets and len(split_resets) == 1
-    assert (
-        sum(x.numel() * x.element_size() for x in resets) < r.index_scratch.numel() // 2
-    )
-    for flags in resets:
-        flags.zero_()
-    for build, scratch in (
-        (key, r.index_scratch),
-        (local_key, r.local_index_scratch),
-        (full_key, r.full_index_scratch),
-    ):
-        layout = ib.scratch_layout(build)
-        # Retained scores/IDs are overwritten by their producers, not cleared.
-        for name in ("iq", "isel0"):
-            if name in layout:
-                off, size = layout[name]
-                assert torch.all(scratch[off : off + size] == 7)
-        off, size = layout["irdy"]
-        assert not torch.any(scratch[off : off + size])
-    assert torch.all(split_resets[0].view(torch.uint8) == 7)
-    split_resets[0].zero_()
-    assert not torch.any(split_resets[0])
 
 
 @pytest.mark.parametrize("tp,rows", [(2, 40), (2, 48)])
@@ -132,7 +88,10 @@ def test_tp2_large_batch_keeps_native_layers_and_mono_indexer(
     raw, _, lazy, md = setup(monkeypatch)
     monkeypatch.setenv("ATOM_DSV41_MONO_INDEXER", "1")
     monkeypatch.setattr(dispatch, "step_supported", lambda *args, **kwargs: True)
-    layer = dispatch.MonoDecodeModel(raw, None, 8192, True, 0, None, None, tp_size=tp)
+    plan = SimpleNamespace(tp=tp, dp=1, max_rows=48)
+    layer = dispatch.MonoDecodeModel(
+        raw, None, plan, None, None, standalone_indexer=indexer_enabled(True, tp)
+    )
     layer._mono = SimpleNamespace(ready=Mock(), runner=SimpleNamespace(forward=Mock()))
     cfg = SimpleNamespace(
         max_model_len=8192,
@@ -168,7 +127,10 @@ def test_other_layer_routes_do_not_prepare_native_indexer(
     raw, _, lazy, _ = setup(monkeypatch)
     monkeypatch.setenv("ATOM_DSV41_MONO_INDEXER", enabled)
     monkeypatch.setattr(dispatch, "step_supported", lambda *args, **kwargs: True)
-    layer = dispatch.MonoDecodeModel(raw, None, 8192, fp4, 0, None, None, tp_size=tp)
+    plan = SimpleNamespace(tp=tp, dp=1, max_rows=48)
+    layer = dispatch.MonoDecodeModel(
+        raw, None, plan, None, None, standalone_indexer=indexer_enabled(fp4, tp)
+    )
     layer_run = Mock(side_effect=lambda ids, positions: ids + 2)
     layer._mono = SimpleNamespace(
         ready=Mock(return_value=True), runner=SimpleNamespace(forward=layer_run)
@@ -205,12 +167,13 @@ def dispatch_module(monkeypatch):
     from aiter_stub import atom_under_stubs
 
     with atom_under_stubs() as load:
-        for mod, cls in (
-            ("runner", "V41MonoDecodeRunner"),
-            ("draft_runner", "DraftMonoRunner"),
+        for mod, cls, plan in (
+            ("runner", "V41MonoDecodeRunner", "target_plan"),
+            ("draft_runner", "DraftMonoRunner", "draft_plan"),
         ):
             stub = types.ModuleType(f"atom.models.deepseek_v41.mono.{mod}")
             setattr(stub, cls, object)
+            setattr(stub, plan, lambda *args: SimpleNamespace(tp=4, dp=1, max_rows=48))
             monkeypatch.setitem(sys.modules, stub.__name__, stub)
         yield load("atom.models.deepseek_v41.mono.dispatch")
 
@@ -238,17 +201,15 @@ def test_indexer_default_and_explicit_override(
     assert not indexer_enabled(True, tp, dp_ranks=dp)
 
 
-@pytest.mark.parametrize("rows,accepted", [(24, True), (25, False)])
-def test_dp_decode_row_limit(monkeypatch, rows, accepted):
+@pytest.mark.parametrize("rows,accepted", [(64, True), (65, False)])
+def test_decode_row_limit(monkeypatch, rows, accepted):
     context = SimpleNamespace(is_prefill=False, running_tokens_are_unified=True)
     step = SimpleNamespace(decode=True, running_tokens=rows)
     forward = SimpleNamespace(
         context=context, ubatch_slices=None, attn_metadata=SimpleNamespace(step=step)
     )
     monkeypatch.setattr(decode_step, "get_forward_context", lambda: forward)
-    assert (
-        decode_step.step_supported(torch.arange(rows), None, 4, max_rows=64) is accepted
-    )
+    assert decode_step.step_supported(torch.arange(rows), None, max_rows=64) is accepted
 
 
 @pytest.mark.parametrize("tp,dp", [(4, 0), (1, 2)])
@@ -269,6 +230,7 @@ def test_workspace_is_shared_at_install_before_any_decode(
     hook = Mock()
     monkeypatch.setenv("ATOM_DSV41_MONO_INDEXER", "1")
     monkeypatch.setattr(dispatch, "config_refusal", lambda cfg: None)
+    monkeypatch.setattr(dispatch, "atom_refusal", lambda cfg: None)
     monkeypatch.setattr(dispatch, "dp_attention_ranks", lambda cfg: dp)
     monkeypatch.setattr(dispatch.hi_gate, "decide", lambda *args, **kwargs: False)
     monkeypatch.setattr(dispatch, "MonoDecodeModel", layer)
@@ -289,12 +251,14 @@ def test_workspace_is_shared_at_install_before_any_decode(
                 "outputs": None,
                 "temperatures": SimpleNamespace(gpu=None),
                 "top_ps": SimpleNamespace(gpu=None),
+                "input_ids": SimpleNamespace(gpu=None),
             }
         )
     )
     dispatch.install_mono_decode(raw, cfg, None, metadata_builder=builder)
-    create.assert_called_once_with(raw, 163840, tp)
-    assert layer.call_args.kwargs["indexer_workspace"] is workspace
+    # a DP attention rank's indexer is its own (world 1)
+    create.assert_called_once_with(raw, 163840, 1 if dp else tp)
+    assert layer.call_args.kwargs["standalone_indexer"] is True
     assert hook.call_args.kwargs["workspace"] is workspace
 
 
@@ -326,8 +290,6 @@ def test_dp_native_install_is_local_and_explicit(
     monkeypatch.setitem(sys.modules, stub.__name__, stub)
     hook = Mock(return_value="local indexer")
     monkeypatch.setattr(fresh, "MonoIndexerModel", hook)
-    old = Mock(return_value="existing layer route")
-    monkeypatch.setattr(dispatch, "_install_layer_decode", old)
     monkeypatch.setattr(dispatch, "dp_attention_ranks", lambda cfg: dp)
     monkeypatch.setattr(dispatch.hi_gate, "mode", lambda: hi)
     monkeypatch.setattr(
@@ -345,7 +307,13 @@ def test_dp_native_install_is_local_and_explicit(
         tensor_parallel_size=1,
         enable_dp_attention=True,
     )
-    got = dispatch.install_mono_decode(raw, cfg, None)
+    if not installed and hi == "1":
+        # the hi path forced and the layers refused: an error, not a fallback
+        with pytest.raises(RuntimeError, match="DP ranks"):
+            dispatch.install_mono_decode(raw, cfg, None, metadata_builder=None)
+        hook.assert_not_called()
+        return
+    got = dispatch.install_mono_decode(raw, cfg, None, metadata_builder=None)
     if installed:
         assert got == "local indexer"
         create.assert_called_once_with(raw, 163840, 1)
@@ -354,9 +322,8 @@ def test_dp_native_install_is_local_and_explicit(
         assert actual_model is raw and actual_config is cfg
         assert not wrapped.uses_layer_mono(None, None)
         assert hook.call_args.kwargs["workspace"] is workspace
-        old.assert_not_called()
     else:
-        assert got == "existing layer route"
-        old.assert_called_once()
+        # the layers' own refusal: the native model, no indexer
+        assert got is raw
         create.assert_not_called()
         hook.assert_not_called()

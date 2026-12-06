@@ -8,7 +8,8 @@ import pytest
 pytest.importorskip("aiter")
 pytest.importorskip("flydsl")
 from atom.mono.dsa_indexer.paged import build, kernel
-from atom.mono.runtime.compile import compile_only, launcher_resources
+from atom.mono.runtime.code_objects import launcher_resources
+from atom.mono.runtime.compile import compile_only
 
 BASE = build.IndexerBuild(8, 8320, fp4=True, mfma=False)
 

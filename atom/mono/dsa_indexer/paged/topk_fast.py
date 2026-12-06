@@ -12,9 +12,9 @@ from atom.mono.device.ops import (
     traced,
     uniform,
     wave_incl_scan,
-    wave_max,
 )
 from atom.mono.device.select import u32_lt
+from atom.mono.dsa_indexer.paged.lanes import wave_max
 from atom.mono.dsa_indexer.paged.topk import key_bits, order_key
 from atom.mono.plan.execution import THREADS, WAVES
 

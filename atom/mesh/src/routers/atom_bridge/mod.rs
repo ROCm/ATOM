@@ -53,7 +53,7 @@ use crate::{
             pipeline::{AtomOutput, Pipeline},
         },
         ingress::InferenceEnvelope,
-        prepare::inference::ParsedInference,
+        prepare::{generation_payload::GenerationPayload, inference::ParsedInference},
         RouterTrait,
     },
 };
@@ -145,10 +145,9 @@ pub(crate) struct RequestExtras {
 
 /// The session headers, in the OpenAI server's order of preference.
 const SESSION_HEADERS: [&str; 3] = ["x-dynamo-session-id", "x-session-id", "x-correlation-id"];
-const PARENT_SESSION_HEADER: &str = "x-dynamo-parent-session-id";
 
 /// A request's DP session and parent session ids from its headers.
-fn session_ids(headers: &HeaderMap) -> (Option<String>, Option<String>) {
+pub(crate) fn session_ids(headers: &HeaderMap) -> (Option<String>, Option<String>) {
     let header = |name: &str| {
         headers
             .get(name)
@@ -158,8 +157,36 @@ fn session_ids(headers: &HeaderMap) -> (Option<String>, Option<String>) {
     };
     (
         SESSION_HEADERS.iter().find_map(|name| header(name)),
-        header(PARENT_SESSION_HEADER),
+        header(crate::routers::comm::header_utils::PARENT_SESSION_HEADER),
     )
+}
+
+/// Why an ATOM worker cannot serve `payload`, over the bridge or gRPC alike, rather
+/// than drop what it asks for.
+pub(crate) fn unserved(payload: &GenerationPayload) -> Option<&'static str> {
+    let logprob = &payload.logprob;
+    let refused = [
+        (
+            logprob.return_logprob
+                || logprob.logprob_start_len >= 0
+                || logprob.top_logprobs_num > 0
+                || !logprob.token_ids_logprob.is_empty(),
+            "logprobs are not served by ATOM workers yet",
+        ),
+        (
+            (payload.stop.stop_token_ids.as_ref()).is_some_and(|ids| !ids.is_empty()),
+            "stop_token_ids is not supported by ATOM workers",
+        ),
+        (
+            payload.tool_constraints.is_some(),
+            "tool_choice that constrains the output is not supported by ATOM workers yet",
+        ),
+        (
+            payload.return_hidden_states,
+            "return_hidden_states is not supported by ATOM workers",
+        ),
+    ];
+    (refused.into_iter()).find_map(|(refuse, reason)| refuse.then_some(reason))
 }
 
 impl RequestExtras {
@@ -630,6 +657,34 @@ mod tests {
         ] {
             let json = format!(r#"{{"text": "hi", {field}}}"#);
             assert!(requests_pd_bootstrap(&body(&json)), "{field}");
+        }
+    }
+
+    /// Each condition alone is refused, by `unserved` and so by the bridge.
+    #[test]
+    fn what_an_atom_worker_cannot_serve_is_refused() {
+        let payload = || {
+            let body = serde_json::from_value(json!({"input_ids": [7, 8, 9]})).unwrap();
+            crate::routers::prepare::build_generate_payload("r".into(), &body, None, vec![7])
+        };
+        assert_eq!(unserved(&payload()), None);
+        let refused: [fn(&mut GenerationPayload); 7] = [
+            |p| p.logprob.return_logprob = true,
+            |p| p.logprob.logprob_start_len = 0,
+            |p| p.logprob.top_logprobs_num = 2,
+            |p| p.logprob.token_ids_logprob = vec![42],
+            |p| p.stop.stop_token_ids = Some(vec![42]),
+            |p| p.tool_constraints = Some(("json_schema".into(), "{}".into())),
+            |p| p.return_hidden_states = true,
+        ];
+        for (condition, refuse) in refused.into_iter().enumerate() {
+            let mut request = payload();
+            refuse(&mut request);
+            let reason = unserved(&request);
+            assert!(reason.is_some(), "condition {condition}");
+            let bridge =
+                py_bridge::BridgeRequest::from_payload(&request, &RequestExtras::default());
+            assert_eq!(bridge.err().as_deref(), reason, "condition {condition}");
         }
     }
 

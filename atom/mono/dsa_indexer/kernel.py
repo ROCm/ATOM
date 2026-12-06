@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A DSA indexer at decode, its keys split over the TP ranks, one launch a
 DSA layer: ``wq_b``, the index cache writer (``_indexer_nope_quant_and_cache``
 without RoPE, ``indexer_qk_rope_quant_and_cache`` with) and the selection of
@@ -39,12 +40,12 @@ from flydsl.expr import math as fmath
 from flydsl.expr.typing import Int32, Int64, T
 
 from atom.mono.device import gemv
+from atom.mono.device.lane_max import lane_amax
 from atom.mono.device.mx import FP8_MAX, clamp_fp8
 from atom.mono.device.ops import (
     CM_DEV,
     bf2_f32,
     bf16_round,
-    butterfly,
     fp8_pack4,
     hw_exp2,
     hw_log2,
@@ -78,8 +79,12 @@ from atom.mono.dsa_indexer.plan import (
 )
 from atom.mono.plan.build_key import key_tuple, source_digest
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
-from atom.mono.plan.layout import byte_layout, pair_layout
+from atom.mono.plan.layout import PeerLayout, Writers, byte_layout, pair_layout
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.code_objects import launcher_resources
+from atom.mono.runtime.compile import compile_kernels
+from atom.mono.runtime.consensus import MonoUnsupported
+from atom.mono.runtime.kernels import builds
 
 # Expose the shared CPU planner's row limits and grid admission to callers.
 MAX_TOKENS = build_plan.MAX_TOKENS
@@ -186,13 +191,19 @@ def scratch_bytes(key: IxBuild) -> int:
     return max(o + n for o, n in scratch_layout(key).values())
 
 
-def peer_layout(key: IxBuild) -> dict:
-    """name -> (byte offset, bytes) from the indexer's own start: a launch's
-    ``peer_off`` into a peer buffer it may share with other kernels (past
-    their regions, so a rank already in the next kernel cannot land pushes on
-    pairs this one's peers are still polling)."""
-    return pair_layout(
-        isel.peer_pairs(key.tokens, key.world, key.replicated, key.radix).items()
+def peer_layout(key: IxBuild) -> PeerLayout:
+    """The indexer's regions from its own start: a launch's ``peer_off`` into
+    a peer buffer it may share with other kernels (past their regions, so a
+    rank already in the next kernel cannot land pushes on pairs this one's
+    peers are still polling). ROWHIST is this rank's own, every other put
+    into by the ``world`` ranks."""
+    pairs = isel.peer_pairs(key.tokens, key.world, key.replicated, key.radix)
+    return PeerLayout(
+        (
+            (name, n, Writers.SELF if name == "rowhist" else Writers.GROUP)
+            for name, n in pairs.items()
+        ),
+        {Writers.SELF: 1, Writers.GROUP: key.world},
     )
 
 
@@ -312,7 +323,7 @@ def stage_k(c, t):
         if const_expr(sh.kv_dtype == "fp4"):
             fp4.store_key(c, slot, y)
         else:
-            amax = butterfly(fx.max(abs(y[0]), abs(y[1])), (32, 16, 8, 4, 2, 1), fx.max)
+            amax = lane_amax(fx.max(abs(y[0]), abs(y[1])))
             amax = fx.max(amax, fx.Float32(K_AMAX_SEED))
             ks = hw_exp2(fmath.ceil(hw_log2(amax / fx.Float32(FP8_MAX))))
             inv = fx.Float32(1.0) / ks
@@ -400,11 +411,7 @@ def iquant_values(c, task, lane, x0, x1):
     if const_expr(sh.kv_dtype == "fp4"):
         fp4.store_query(c, task, lane, x0, x1)
     else:
-        amax = butterfly(
-            fx.max(fx.max(abs(x0), abs(x1)), fx.Float32(Q_AMAX_SEED)),
-            (32, 16, 8, 4, 2, 1),
-            fx.max,
-        )
+        amax = lane_amax(fx.max(fx.max(abs(x0), abs(x1)), fx.Float32(Q_AMAX_SEED)))
         scale = amax * fx.Float32(1.0 / FP8_MAX)
         if const_expr(sh.rope_dim):
             # the fused RoPE writer's scale is ue8m0 (``Indexer.scale_fmt``): a
@@ -568,22 +575,16 @@ def stage_q_head(c, qr, qr_ld, w_qb):
         publish(c["put"], c["qq"], flag_task, fx.Int32(1), tid < count)
 
 
-_BUILDS: dict = {}
-
-
+@builds(IxBuild, ABI)
 def build(key: IxBuild):
-    if key in _BUILDS:
-        return _BUILDS[key]
     s, sh = key.tokens, key.shape
     score_blocks = key.score_blocks
     split_q, radix = key.split_q, key.radix
     reuse_q_scratch = key.reuse_q_scratch
-    tl_score0, tl_points = TL_PASS0 + 3 * radix.passes, key.timeline_points
+    tl_points = key.timeline_points
     why = unsupported(sh) or unfit(key)
     assert not why, why
     if score_blocks > BLOCKS and not dual_score_device():
-        from atom.mono.runtime.consensus import MonoUnsupported
-
         raise MonoUnsupported(
             "512 indexer CTAs require an unmasked 256-CU gfx950 device"
         )
@@ -682,7 +683,6 @@ def build(key: IxBuild):
         bid = fx.block_idx.x
         lds = fx.SharedAllocator().allocate(Smem).peek()
         mb = Mailbox(layer)
-        hist_at, rcnt_at = play["hist"][0], play["rcnt"][0]
         bases = peer_bases(peers, key.world)
         own = load_ptr64(peers, rank)
         slab = plain + fx.Int64(plain_lay["slab"][0])
@@ -742,21 +742,21 @@ def build(key: IxBuild):
                 else (lds.qrows.ptr if isel.piece_rows(key.qlen) > 1 else None)
             ),
             # the indexer's regions start ``peer_off`` into every rank's buffer
-            "phist": [preg(b + peer_off, hist_at, "hist") for b in bases],
-            "phist_own": preg(own + peer_off, hist_at, "hist"),
+            "phist": [preg(b + peer_off, play, "hist") for b in bases],
+            "phist_own": preg(own + peer_off, play, "hist"),
             # replicated: every rank's slab (``plain`` is a peer buffer's plain
             # part, at one offset from every rank's base) and count pairs
-            "prcnt": [preg(b + peer_off, rcnt_at, "rcnt") for b in bases],
-            "prcnt_own": preg(own + peer_off, rcnt_at, "rcnt"),
-            "prdone": [preg(b + peer_off, play["rdone"][0], "rdone") for b in bases],
-            "prdone_own": preg(own + peer_off, play["rdone"][0], "rdone"),
+            "prcnt": [preg(b + peer_off, play, "rcnt") for b in bases],
+            "prcnt_own": preg(own + peer_off, play, "rcnt"),
+            "prdone": [preg(b + peer_off, play, "rdone") for b in bases],
+            "prdone_own": preg(own + peer_off, play, "rdone"),
             "pslab": [b + (slab - own) for b in bases],
             "slab": slab,
             "iqb": plain + fx.Int64(plain_lay["iqb"][0]),
             "iq8": plain + fx.Int64(plain_lay["iq8"][0]),
             "iw": plain + fx.Int64(plain_lay["iw"][0]),
             "ilog": ilog if key.replicated else plain + fx.Int64(plain_lay["ilog"][0]),
-            "rowhist": preg(own + peer_off, play["rowhist"][0], "rowhist"),
+            "rowhist": preg(own + peer_off, play, "rowhist"),
             "args": {
                 "kp": kp,
                 "wp": wp,
@@ -787,7 +787,7 @@ def build(key: IxBuild):
         tls = lds.tls.ptr if on else None
         c["stamp"] = lambda k: stamp(on, tls, tid, k)
         c["tl_pass"] = TL_PASS0
-        c["tl_score"] = tl_score0
+        c["tl_score"] = key.score_tl0
         stamp_begin(on, tls, tid, tl_points)
         isel.step_table(c)
         total, lg = isel.score_plan(c)
@@ -1001,14 +1001,10 @@ def build(key: IxBuild):
 
     ABI.check(indexer, launch)
     if score_blocks > BLOCKS:
-        from atom.mono.runtime.compile import compile_kernels, launcher_resources
-        from atom.mono.runtime.consensus import MonoUnsupported
-
         compile_kernels([(launch, ABI)])
         resources = launcher_resources(launch)
         if not dual_score_resources_fit(resources):
             raise MonoUnsupported(f"512 indexer CTAs cannot all reside: {resources}")
-    _BUILDS[key] = launch
     return launch
 
 

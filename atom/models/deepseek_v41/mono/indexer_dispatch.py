@@ -77,7 +77,7 @@ class MonoIndexerModel(nn.Module):
         ]
 
         def create():
-            from aiter.dist.parallel_state import get_dp_group, get_tp_group
+            from aiter.dist.parallel_state import get_tp_group
 
             from atom.models.deepseek_v41.mono.indexer import MonoIndexer
 
@@ -87,15 +87,12 @@ class MonoIndexerModel(nn.Module):
                 config.max_model_len,
                 config.index_cache_dtype == "fp4",
                 config.index_cache_layout,
-                # the group: the creation's agreement and the precompile's
-                # shared compiles (every rank creates it at one step); under
-                # DP attention a rank's indexer is its own (world 1) and
-                # agrees nothing after the precompile
+                # the creation's agreement and the precompile's shared
+                # compiles (every rank creates it at one step); under DP
+                # attention a rank's indexer is its own (world 1), no
+                # collective
                 get_tp_group().cpu_group,
                 replicated=not dp,
-                # under DP attention the TP group is the rank alone: the DP
-                # ranks build the same binaries and share the compiles out
-                share_group=get_dp_group().cpu_group if dp else None,
                 workspace=workspace,
                 precompile=precompile,
             )

@@ -52,9 +52,9 @@ from atom.mono.device.ops import (
     traced,
     uniform,
     wave_incl_scan,
-    wave_max,
 )
 from atom.mono.dsa_indexer.paged import plan as ip
+from atom.mono.dsa_indexer.paged.lanes import wave_max
 from atom.mono.dsa_indexer.paged.tp_work import row_work
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.trace import enter_stage

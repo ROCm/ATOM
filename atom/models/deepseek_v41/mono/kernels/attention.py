@@ -12,7 +12,7 @@ The rank's heads (``Dims.heads``) are tiles of 16. A ragged tile's (TP8: 8
 heads) dead heads read the last live head and write nothing.
 
 A token's keys sit in ``ATTENTION_KEYS_MAX`` = 640 fixed slots
-(``config_refusal``): the selection's 512 then the window's 128, or in a build
+(``config.atom_refusal``): the selection's 512 then the window's 128, or in a build
 whose keys hold no selection (``AttnPostBuild.attn_sel``: the DSpark draft's
 window and block) the window's 640, in chunks of 64 (``attention_plan``: a
 pass's kind its position; ``c["sel_slots"]`` the build's selection slots).
@@ -41,28 +41,29 @@ dequantized by their group's code (exact in bf16) into the same bf16 tiles.
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
-from flydsl.expr.typing import T
+from flydsl.expr.typing import T, as_ir_value
 
 from atom.models.deepseek_v41.mono import attention_plan as aplan
+from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.config import ATTENTION_KEYS_MAX
 from atom.models.deepseek_v41.mono.kernels.dims import (
     HEAD_DIM,
     HEAD_TILE,
     kvrow_scale0,
 )
-from atom.models.deepseek_v41.mono.kernels.mx import AMAX_FLOOR
 from atom.models.deepseek_v41.mono.step_meta import KMETA
 from atom.mono.device.mx import (
-    FP8_MAX,
     UNIT_SCALE,
     clamp_fp8,
-    code_ceil,
     mfma_scaled,
     pow2,
-    rcp_pow2,
+    quantize_fp8_code,
 )
 from atom.mono.device.ops import (
+    ballot,
     bf16_round,
     butterflies,
     butterfly,
@@ -72,6 +73,8 @@ from atom.mono.device.ops import (
     ld_i32,
     mfma_bf16,
     mxfp8_to_bf16x8,
+    pin_s,
+    pin_v,
     readlane,
     readlane64,
     rsrc,
@@ -79,8 +82,8 @@ from atom.mono.device.ops import (
     xshfl,
 )
 from atom.mono.device.sync import Quad
-from atom.mono.dsa_indexer.paged.fused import plan as ip
 from atom.mono.plan.execution import BLOCKS, THREADS
+from atom.mono.plan.shard import Tiles
 
 CH, CHUNKS = aplan.CH, aplan.CHUNKS  # keys a chunk, chunks a token
 BK = 16  # keys a score wave (an MFMA's 16 rows)
@@ -97,17 +100,6 @@ Q_LDS_WORDS = HEAD_TILE * Q_LDS_ROW
 # aligned for the vector access), then [K step][lane] their codes
 Q_LDS_CODES = HEAD_DIM // 128 * 64 * 8
 SCORE_Q_WORDS = Q_LDS_CODES + HEAD_DIM // 128 * 64
-# The layer kernel's window rows of this step as KVT's tagged pairs, where it
-# hands them over so (``layer.window_rows_tagged``, ``attn_pre._ring_row_fp8``):
-# a row's FP8 data words a pair each, its group's E8M0 code in the tag's high
-# half. A one-chunk score task's waves 4 .. 7 hold no keys: wave 4 + i polls
-# the step rows of wave i's keys into its own LDS rows (``_poll_step_rows``),
-# a row's data words, then its 4 code words (``_row_codes``' layout) from word
-# KVT_CODES
-KVT_ROW_PAIRS = HEAD_DIM // 4
-KVT_LDS = SCORE_WAVES * SCORE_LDS_WORDS
-KVT_CODES = HEAD_DIM // 4
-assert KVT_CODES + HEAD_DIM // 128 <= SCORE_LDS_ROW
 SLICE = 64  # a merge task's dims: two FP8 quant groups
 SLICES = HEAD_DIM // SLICE
 COLS = 32  # an FP8 quant group's dims
@@ -132,14 +124,32 @@ MERGE_OUT_WORDS = HEAD_TILE * SLICE
 PV_GROUP = 4  # the PV's 16-slot blocks a branch (``_merge_pv``)
 
 
-def merge_groups(tokens) -> int:
-    """Head groups a 16-head tile in the merge (``attention_plan.merge_heads``)."""
-    return HEAD_TILE // aplan.merge_heads(tokens)
+def live_heads(tiles: Tiles) -> int:
+    """A head tile's live heads: the rank's where they fill no tile (TP8's
+    8), the merge's groups over them alone."""
+    return min(tiles.n, HEAD_TILE)
 
 
-def merge_tasks(tokens, tiles) -> int:
-    """The merge stage's tasks a step: (token, tile, head group, slice)."""
-    return tokens * tiles * merge_groups(tokens) * SLICES
+def merge_heads(tokens, tiles: Tiles) -> int:
+    """Heads a merge task of a step over the rank's head ``tiles``
+    (``attention_plan.merge_heads``)."""
+    return aplan.merge_heads(tokens, tiles.count, SLICES, BLOCKS, live_heads(tiles))
+
+
+def merge_groups(tokens, tiles: Tiles) -> int:
+    """Head groups of a tile's live heads in the merge."""
+    return live_heads(tiles) // merge_heads(tokens, tiles)
+
+
+def merge_slices(tokens, tiles: Tiles) -> int:
+    """Dim slices a merge task (``attention_plan.merge_slices``)."""
+    return aplan.merge_slices(tokens, tiles.count, SLICES, BLOCKS, live_heads(tiles))
+
+
+def merge_tasks(tokens, tiles: Tiles) -> int:
+    """The merge stage's tasks a step: (token, tile, head group, slices)."""
+    per = SLICES // merge_slices(tokens, tiles)
+    return tokens * tiles.count * merge_groups(tokens, tiles) * per
 
 
 NEG = -3.4028234663852886e38
@@ -193,6 +203,39 @@ def _plane_ptr(c, row, scale=False):
     return fx.Int64((row < 0).select(step_row, pool_row))
 
 
+def _step_cm(c):
+    """The cache policy of a key row read that may be one of this launch's
+    (``kvrow``): ``hand_cm`` (CM_DEV) where the launch rereads ``kvrow`` every
+    iteration -- the run kernel (``hand_cm`` set); else 0, the default policy
+    (the layer kernel reads it once past its launch's invalidation)."""
+    if const_expr(not c["fused"]):
+        return 0
+    return c["args"].get("hand_cm", 0)
+
+
+def _ld_step(addr, words, align):
+    """``words`` i32 (1, 2 or 4) at the 64-bit global address ``addr`` at device
+    scope: relaxed agent-scope atomic loads (gfx94x/95x: ``global_load`` sc1,
+    never a CU's resident line). Two words load as one i64; four as two (an
+    atomic access is at most 64 bits)."""
+    i32 = ir.IntegerType.get_signless(32)
+    if words == 4:
+        lo, hi = (fx.Vector(_ld_step(fx.Int64(addr) + 8 * h, 2, 8)) for h in range(2))
+        return fx.Vector.from_elements([lo[0], lo[1], hi[0], hi[1]], fx.Int32)
+    ty = {1: i32, 2: ir.IntegerType.get_signless(64)}[words]
+    ptr = llvm.IntToPtrOp(ir.Type.parse("!llvm.ptr<1>"), as_ir_value(fx.Int64(addr)))
+    v = llvm.LoadOp(
+        ty,
+        ptr.result,
+        alignment=align,
+        ordering=llvm.AtomicOrdering.monotonic,
+        syncscope="agent",
+    ).result
+    if words == 2:
+        v = llvm.BitcastOp(ir.VectorType.get([2], i32), v).result
+    return v
+
+
 def _row_ptr(pool, row, byte, row_bytes):
     """Pool row ``row`` at ``byte``: 64-bit, a row index times the row passing
     2^32 (``pool_index.row_offset``), so neither a buffer offset nor an i32
@@ -224,14 +267,16 @@ def _new_rows(c, t):
     block = c["block_rows"]
     if const_expr(block):
         return fx.Int32(block), t - t % block + (block - 1)
-    kmeta = c["args"]["kmeta"]
+    # a lane a step row (S <= a wave's lanes): the rows before t of another
+    # request, one load a lane; t's run its rows past the last of them (none:
+    # ctlz of 0 is the width, the last row -1)
+    assert c["S"] <= 64
+    kmeta, lane = c["args"]["kmeta"], c["lane"]
     base = ld_i32(kmeta, t * KMETA + 3)
-    run, own = fx.Int32(1), fx.Int32(1)
-    for k in range(1, c["S"]):
-        same = (t - k >= 0) & (ld_i32(kmeta, fx.max(t - k, 0) * KMETA + 3) == base)
-        own = same.select(own, fx.Int32(0))
-        run = run + own
-    return run, t
+    other = ld_i32(kmeta, fx.min(lane, c["S"] - 1) * KMETA + 3)
+    differ = ballot((lane < t) & (other != base))
+    last = fx.Int32(63) - fx.Int32(fx.ctlz(differ))
+    return t - last, t
 
 
 def _slot_valid(meta, slot):
@@ -252,51 +297,6 @@ def await_step_rows(c, meta, last_slot):
         _, _, _, count, _, (n_new, _), sel_slots, _ = meta
         if last_slot >= sel_slots + count - n_new:
             c["k1_poll"]([(c["krdy"], c["lane"] % c["S"], 1)])
-
-
-def _has_step_rows(c, meta, key0):
-    """Whether key slots key0 .. + 16 of a token (``_keys``' ``meta``)
-    hold one of this launch's window rows (``_window_row``: the last
-    ``n_new`` of its ``count``)."""
-    _, _, _, count, _, (n_new, _), sel_slots, _ = meta
-    return (key0 < sel_slots + count) & (key0 + BK > sel_slots + count - n_new)
-
-
-@traced
-def _poll_step_rows(c, meta, key0):
-    """Wave 4 + i (no keys of its own) lands the step rows among wave
-    i's key slots key0 .. + 16 in its own LDS rows: lane (h, cc) of each
-    pass p polls 16 B (two quads, column chunk cc) of step row 2 p + h, a row
-    the slots do not hold out of range (``Mailbox.poll_need``); the words to
-    the row of its slot, and from the tags' codes (chunk cc: group cc // 2)
-    the row's code words, word j of groups 4 j .. 4 j + 3 (chunks 8 j, + 2,
-    + 4, + 6: lanes xor 2, then xor 4). ``_q_shared``'s first barrier hands
-    them to wave i (``_rows_from_lds``)."""
-    lane, wave, s = c["lane"], c["wave"], c["S"]
-    _, _, _, count, _, (n_new, last), sel_slots, _ = meta
-    h, cc = lane // 32, lane % 32
-    area = c["att"]["score_kv"] + wave * SCORE_LDS_WORDS
-    specs, needs, rows = [], [], []
-    for p in range_constexpr(-(-s // 2)):
-        k = 2 * p + h
-        # step row k: window slot count - 1 - (last - k) (``_window_row``)
-        r = sel_slots + count - 1 - (last - k) - key0
-        need = (k < s) & (k <= last) & (k > last - n_new) & (r >= 0) & (r < BK)
-        q0 = fx.min(k, s - 1) * (KVT_ROW_PAIRS // 2) + 2 * cc
-        specs += [(c["kvt"], Quad(q0 + e), 2) for e in range(2)]
-        needs += [need, need]
-        rows.append((need, r))
-    got = c["k1_poll_need"](specs, needs, coded=True)
-    for p in range_constexpr(len(rows)):
-        need, r = rows[p]
-        (w0, code), (w1, _) = got[2 * p], got[2 * p + 1]
-        pair = code | (xshfl(code, 2) << 8)
-        cw = pair | (xshfl(pair, 4) << 16)
-        if need:
-            at = area + r * SCORE_LDS_ROW
-            fx.ptr_store(fx.Vector.from_elements([*w0, *w1], fx.Int32), at + 4 * cc)
-            if cc % 8 == 0:
-                fx.ptr_store(cw, at + (KVT_CODES + cc // 8))
 
 
 @traced
@@ -374,10 +374,7 @@ def _q_step(c, row, g, st):
         for i in range_constexpr(16):
             amax = fx.max(amax, abs(v[i]))
         amax = butterfly(amax, (16,), fx.max)
-        code = code_ceil(
-            fx.max(amax, fx.Float32(AMAX_FLOOR)) * fx.Float32(1.0 / FP8_MAX)
-        )
-        inv = rcp_pow2(code)
+        code, inv = quantize_fp8_code(amax)
         words += [
             fp8_pack4(*[clamp_fp8(v[4 * k + i] * inv) for i in range(4)])
             for k in range(4)
@@ -438,29 +435,48 @@ def _rows_to_lds(c, pool, slot, kv):
     the compiler compute it there, on its lanes only)."""
     if const_expr(c["kv_fp8"]):
         data = _plane_ptr(c, slot)
+    # the run kernel: its rows of this step at device scope (``_step_cm``;
+    # the DMA's aux), else the default policy
+    cm = _step_cm(c)
     for r in range_constexpr(BK):
         if const_expr(c["kv_fp8"]):
             row_data = readlane64(data, r)
             if c["lane"] < HEAD_DIM // 16:
+                if const_expr(cm):
+                    rocdl.raw_ptr_buffer_load_lds(
+                        rsrc(row_data, HEAD_DIM),
+                        fx.to_llvm_ptr(kv + r * SCORE_LDS_ROW),
+                        16, c["lane"] * 16, 0, 0, cm,
+                    )  # fmt: skip
+                else:
+                    rocdl.buffer_load_to_lds(
+                        rsrc(row_data, HEAD_DIM),
+                        fx.to_llvm_ptr(kv + r * SCORE_LDS_ROW),
+                        c["lane"] * 16,
+                        size_bytes=16,
+                    )
+        else:
+            row = readlane(slot, r)
+            if const_expr(cm):
+                rocdl.raw_ptr_buffer_load_lds(
+                    rsrc(_key_base(c, pool, row, ROW_BYTES)),
+                    fx.to_llvm_ptr(kv + r * SCORE_LDS_ROW),
+                    16, c["lane"] * 16, 0, 0, cm,
+                )  # fmt: skip
+            else:
                 rocdl.buffer_load_to_lds(
-                    rsrc(row_data, HEAD_DIM),
+                    rsrc(_key_base(c, pool, row, ROW_BYTES)),
                     fx.to_llvm_ptr(kv + r * SCORE_LDS_ROW),
                     c["lane"] * 16,
                     size_bytes=16,
                 )
-        else:
-            row = readlane(slot, r)
-            rocdl.buffer_load_to_lds(
-                rsrc(_key_base(c, pool, row, ROW_BYTES)),
-                fx.to_llvm_ptr(kv + r * SCORE_LDS_ROW),
-                c["lane"] * 16,
-                size_bytes=16,
-            )
 
 
 def _row_codes(c, slot):
     """FP8 row ``slot``'s 16 E8M0 codes (a word a K step of 128), straight
     into this lane's registers: lane l's row is l % 16 (``_rows_to_lds``)."""
+    if const_expr(_step_cm(c)):
+        return fx.Vector(_ld_step(_plane_ptr(c, slot, scale=True), 4, 16))
     ptr = fx.inttoptr(
         fx.PointerType.get(T.i32, fx.AddressSpace.Global, 16),
         _plane_ptr(c, slot, scale=True),
@@ -468,25 +484,15 @@ def _row_codes(c, slot):
     return fx.Vector(fx.ptr_load(ptr, result_type=fx.Vector.make_type(4, fx.Int32)))
 
 
-def _rows_from_lds(c, kv, codes=None, slot=None):
+def _rows_from_lds(c, kv, codes=None):
     """The split's key operands back from LDS ``kv``, lane l row l % 16: a BF16
     row's bytes (ch 32 + 8 (l // 16)) 2, a K chunk ch each; an FP8 row's
     scaled-MFMA A operand (``_q_step``'s layout) -- K step st's 16 bytes from
     128 st + 16 (l // 16), then 16 from 64 past them -- with ``codes``
-    (``_row_codes``). ``slot``: the lane's row, one of this launch's
-    (< 0) read with its codes where wave 4 + i landed it (``_poll_step_rows``)."""
+    (``_row_codes``)."""
     lane = c["lane"]
     g = lane // 16
     row = kv + (lane % BK) * SCORE_LDS_ROW
-    if const_expr(slot is not None):
-        step = slot < 0
-        row = row + step.select(fx.Int32(KVT_LDS), fx.Int32(0))
-        landed = fx.Vector(
-            fx.ptr_load(row + KVT_CODES, result_type=fx.Vector.make_type(4, fx.Int32))
-        )
-        codes = fx.Vector.from_elements(
-            [step.select(landed[e], codes[e]) for e in range(4)], fx.Int32
-        )
     if const_expr(not c["kv_fp8"]):
         return [
             fx.Vector(
@@ -519,6 +525,12 @@ def _ld_row4(c, pool, row, col):
     """Row ``row``'s 8 columns from ``col``, as loaded (``_tile_words`` turns
     them into bf16 pairs where they are used, so the loads stay in flight):
     a BF16 row's 16 B, or an FP8 row's 8 B (their scale: ``_ld_codes``)."""
+    if const_expr(_step_cm(c)):
+        if const_expr(not c["kv_fp8"]):
+            return fx.Vector(
+                _ld_step(_key_base(c, pool, row, ROW_BYTES) + fx.Int64(col * 2), 4, 16)
+            )
+        return fx.Vector(_ld_step(_plane_ptr(c, row) + fx.Int64(col), 2, 8))
     if const_expr(not c["kv_fp8"]):
         ptr = fx.inttoptr(
             fx.PointerType.get(T.i32, fx.AddressSpace.Global, 16),
@@ -535,6 +547,10 @@ def _ld_row4(c, pool, row, col):
 def _ld_codes(c, row, dc):
     """FP8 row ``row``'s E8M0 codes of column groups 4 (dc // 4) .. + 4, a byte
     each in one word: a PV task's consecutive groups take one load a row."""
+    if const_expr(_step_cm(c)):
+        return fx.Int32(
+            _ld_step(_plane_ptr(c, row, scale=True) + fx.Int64(dc // 4 * 4), 1, 4)
+        )
     ptr = fx.inttoptr(
         fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4),
         _plane_ptr(c, row, scale=True) + fx.Int64(dc // 4 * 4),
@@ -562,15 +578,31 @@ def _keys(c, t):
     n_sel = ip.selected(fx.Int32(ld_dev(a["sbound"], t)))
     first_slot = first % a["ring_slots"]
     new = _new_rows(c, t)
-    fresh = None
-    if const_expr(c.get("cp_ratio")):
-        # a compressing layer kernel: (ratio, the request's first position of
-        # the step, the token's) -- which selected entries this launch writes;
-        # the request's rows before t and t itself: ``new`` less those past it
-        pos = ld_i32(a["pos"], 2 * t)
-        n_new, last = new
-        fresh = (c["cp_ratio"], pos - (n_new - (last - t) - 1), pos, c["S"])
-    return n_sel, first_slot, base, count, t, new, c["sel_slots"], fresh
+    return n_sel, first_slot, base, count, t, new, c["sel_slots"], fresh_span(c, t, new)
+
+
+def fresh_span(c, t, new):
+    """A compressing layer kernel (``cp_ratio``): (ratio, the request's first
+    position of the step, token t's, S) -- which selected entries this launch
+    writes (``fresh_entry``); the request's rows before t and t itself:
+    ``new`` (``_new_rows``) less those past it. None elsewhere."""
+    if const_expr(not c.get("cp_ratio")):
+        return None
+    pos = ld_i32(c["args"]["pos"], 2 * t)
+    n_new, last = new
+    return (c["cp_ratio"], pos - (n_new - (last - t) - 1), pos, c["S"])
+
+
+def fresh_entry(fresh, t, ci):
+    """Token t's selected entry of compressed index ``ci`` in a compressing
+    layer kernel (``fresh_span``): whether this launch writes it -- index in
+    [p_first // ratio, (pos + 1) // ratio): completed at or before t's
+    position, not before the step -- and its step row as ``_key_base`` takes
+    it, -1 - its ``kvrow`` row (S + r for the step row r completing it, <= t)."""
+    ratio, p_first, pos, s = fresh
+    step_row = -1 - (s + t - (pos - (ratio * ci + ratio - 1)))
+    this_step = (ci >= p_first // ratio) & (ci < (pos + 1) // ratio)
+    return this_step, step_row
 
 
 @traced
@@ -618,17 +650,12 @@ def _selected_row(meta, slot, word):
     indexer's ``(pool row, compressed index)``, ``index_score._selected_rows``),
     row 0 past the token's selection (its value masked; a layer without one
     passes a dummy ``sel``). A compressing layer kernel's entry this launch
-    writes for the token -- index in [p_first // ratio, (pos + 1) // ratio):
-    completed at or before its position, not before the step -- is
-    -1 - (S + r), r the step row completing it (<= t): its ``kvrow`` row
+    writes for the token (``fresh_entry``) is -1 - its ``kvrow`` row
     (``_key_base``)."""
     n_sel, fresh = meta[0], meta[7]
     row, ci = word
     if const_expr(fresh is not None):
-        ratio, p_first, pos, s = fresh
-        t = meta[4]
-        step_row = -1 - (s + t - (pos - (ratio * ci + ratio - 1)))
-        this_step = (ci >= p_first // ratio) & (ci < (pos + 1) // ratio)
+        this_step, step_row = fresh_entry(fresh, meta[4], ci)
         row = this_step.select(step_row, row)
     return fx.Int32((slot < n_sel).select(row, 0))
 
@@ -690,10 +717,6 @@ def stage_attn_score(c, task, per):
     # ``query_fp8``): quantized before a selection's wait, which it does not
     # depend on; without one, under the rows' DMA
     q_first = c["kv_fp8"] and "irdy" in c
-    kvt_rows = c.get("kvt_rows", False)
-    # KVT's step rows: a one-chunk task's waves 4 .. 7 free to poll them, the
-    # FP8 pool's q quantized meanwhile
-    assert not kvt_rows or (per == 1 and c["kv_fp8"] and not q_first)
     if const_expr(q_first):
         q8 = _q_shared(c, (t * d.heads + qh) * (HEAD_DIM // 2), g)
     # the token's metadata (the host's) before the selection's wait: after it
@@ -706,7 +729,8 @@ def stage_attn_score(c, task, per):
         aplan.chunk_written(cg * per + i, n_sel, count, sel_slots) for i in range(per)
     ]
     if written[0] if per == 1 else written[0] | written[1]:
-        slot_w = fx.min(wave, SCORE_WAVES * per - 1)
+        # opaque: the rows' LDS addresses (``_rows_to_lds``) stay in the task
+        slot_w = pin_s(fx.min(wave, SCORE_WAVES * per - 1))
         chunk = cg * per + slot_w // SCORE_WAVES
         key0 = chunk * CH + slot_w % SCORE_WAVES * BK
         slot = _key_row(a, t, meta, key0 + head)
@@ -716,16 +740,10 @@ def stage_attn_score(c, task, per):
         )
         codes = fx.Vector.filled(4, 0, fx.Int32)
         if keyed:
-            if const_expr(not kvt_rows):
-                await_step_rows(c, meta, key0 + BK - 1)
+            await_step_rows(c, meta, key0 + BK - 1)
             _rows_to_lds(c, a["pool"], slot, kv)
             if const_expr(c["kv_fp8"]):
                 codes = _row_codes(c, slot)
-        if const_expr(kvt_rows):
-            # wave 4 + i: the step rows of wave i's keys, from KVT
-            key_i = chunk * CH + (wave - SCORE_WAVES) * BK
-            if (wave >= SCORE_WAVES) & _has_step_rows(c, meta, key_i):
-                _poll_step_rows(c, meta, key_i)
         if const_expr(q_first):
             qws = q8
         elif const_expr(c["kv_fp8"]):
@@ -737,10 +755,7 @@ def stage_attn_score(c, task, per):
             qws = _q_words(a, d, t, qh, g)
         if keyed:
             rocdl.s_waitcnt(vmcnt=0)
-            if const_expr(kvt_rows):
-                kws = _rows_from_lds(c, kv, codes, slot)
-            else:
-                kws = _rows_from_lds(c, kv, codes)
+            kws = _rows_from_lds(c, kv, codes)
             # the whole read-back before the first MFMA (left to the scheduler,
             # each MFMA waited on its own chunk's read)
             rocdl.s_waitcnt(lgkmcnt=0)
@@ -808,16 +823,25 @@ def _score_keys(c, t, tile, chunk, key0, qh, live, meta, kws, qws):
 
 
 def merge_task(task, tokens, tiles):
-    """Merge task ``task`` -> (token, head tile, head group, slice)."""
-    t, tile, rest = tile_task(task, merge_groups(tokens) * SLICES, tiles)
-    return t, tile, rest // SLICES, rest % SLICES
+    """Merge task ``task`` -> (token, head tile, head group, first slice)."""
+    n = merge_slices(tokens, tiles)
+    per = SLICES // n
+    t, tile, rest = tile_task(task, merge_groups(tokens, tiles) * per, tiles)
+    return t, tile, rest // per, rest % per * n
 
 
 @traced
-def stage_attn_merge(c, t, tile, hg, sl, mh):
-    """Token t, heads ``mh`` hg .. of ``tile``, dims 64 sl .. -> ``att["out"]``
-    [head][64] (f32 of bf16), barriers included: every key's values landed
-    while the scores come, then one poll of them."""
+def stage_attn_merge(c, t, tile, head_group, sl0, mh, n, slice_out):
+    """Token t, heads ``mh`` head_group .. of ``tile``, dim slices sl0 .. sl0 + n: the
+    first slice's values landed while the scores come, then one poll of them
+    and the softmax, for every slice; a slice's P V -> ``att["out"]`` [head]
+    [64] (f32 of bf16), barriers included. A slice's values issue once the one
+    before has landed (the second's past the scores' poll, which they would
+    hold back), and land before the slice before puts its output (their wait
+    would take the puts' acknowledgements). ``slice_out`` (load, finish): a
+    slice's loads issued before its P V, ``finish(sl, loaded)`` after its
+    ``att["out"]``."""
+    load, finish = slice_out
     d, a = c["d"], c["args"]
     await_selection(c, t)
     sels = _sel_words(c, t)
@@ -825,21 +849,33 @@ def stage_attn_merge(c, t, tile, hg, sl, mh):
     h = c["tid"] // 32 % mh
     sink = fx.Float32(
         bo.buffer_load(
-            rsrc(a["sink"]), tile_head(d, tile, hg * mh + h)[0], vec_width=1,
+            rsrc(a["sink"]), tile_head(d, tile, head_group * mh + h)[0], vec_width=1,
             dtype=T.f32,
         )
     )  # fmt: skip
-    kvt_rows = c.get("kvt_rows", False)
-    if const_expr(c["fused"] and not kvt_rows):
+    if const_expr(c["fused"]):
         # the task loads its last key, always one of this launch's window rows
         # (``_new_rows`` >= 1): the poll unconditional, in flight with the
-        # metadata's loads instead of after them (``await_step_rows``). By
-        # KVT the rows' words are polled themselves (``_merge_step_values``)
+        # metadata's loads instead of after them (``await_step_rows``)
         c["k1_poll"]([(c["krdy"], c["lane"] % c["S"], 1)])
-    _merge_values_land(c, _merge_values(c, t, meta, sl, sels), meta, sl)
-    _merge_softmax(c, t, tile, hg, mh, meta, sink * fx.Float32(LOG2E))
+    _merge_values_land(c, _merge_values(c, t, meta, sl0, sels), meta, sl0)
+    got = _merge_poll(c, t, tile, head_group, mh, meta)
+    ahead = _merge_values(c, t, meta, sl0 + 1, sels) if n > 1 else None
+    _merge_softmax(c, mh, meta, sink * fx.Float32(LOG2E), got)
     gpu.barrier()
-    _merge_out(c, _merge_pv(c, meta, mh), mh)
+    for k in range_constexpr(n):
+        sl = sl0 + k
+        loaded = load(sl)
+        pv = _merge_pv(c, meta, mh)
+        # ``_merge_out``'s barriers: every wave's P V read V before it lands again
+        _merge_out(c, pv, mh)
+        if const_expr(k + 1 < n):
+            _merge_values_land(c, ahead, meta, sl + 1)
+            if const_expr(k + 2 < n):
+                ahead = _merge_values(c, t, meta, sl + 2, sels)
+        finish(sl, loaded)
+        if const_expr(k + 1 < n):
+            gpu.barrier()
 
 
 def _sel_words(c, t):
@@ -871,40 +907,13 @@ def _merge_values(c, t, meta, sl, sels):
             row = _selected_row(meta, slot, sels[i])
         else:
             row = _window_row(a, t, meta, slot - sel_slots)
+        if merge_slices(c["S"], c["d"].head_tiles) > 1:
+            # the row's addresses at this slice's loads: a task's later
+            # slices would hold every pass's 64-bit pointers (an FP8 row's
+            # two planes') through the P V before them
+            row = pin_v(row)
         code = _ld_codes(c, row, col // COLS) if c["kv_fp8"] else None
         out.append((_ld_row4(c, a["pool"], row, col), code))
-    if const_expr(c.get("kvt_rows", False)):
-        out = _merge_step_values(c, meta, col, out)
-    return out
-
-
-def _merge_step_values(c, meta, col, out):
-    """``_merge_values``' window slots that hold this launch's rows
-    (``_window_row``: -1 - j, ``kvrow`` not written) from KVT's pairs: a
-    slot's 8 columns a quad, polled once every pass's loads are out (a slot
-    of the pool's out of range, ``Mailbox.poll_need``); the code from its
-    tag, at its byte of ``_ld_codes``' word (``_merge_values_land``'s
-    shift)."""
-    tid, s = c["tid"], c["S"]
-    _, _, _, count, _, (n_new, last), sel_slots, _ = meta
-    w0 = aplan.window_chunk(sel_slots)
-    specs, needs = [], []
-    for i in range_constexpr(w0, CHUNKS):
-        w = i * 64 + tid // 8 - sel_slots
-        needs.append((w >= count - n_new) & (w < count))
-        j = fx.min(fx.max(last - (count - 1 - w), 0), s - 1)
-        specs.append((c["kvt"], Quad(j * (KVT_ROW_PAIRS // 2) + col // 8), 2))
-    got = c["k1_poll_need"](specs, needs, coded=True)
-    shift = 8 * (col // COLS % 4)
-    for k in range_constexpr(len(specs)):
-        (words, code), need = got[k], needs[k]
-        loaded, lcode = out[w0 + k]
-        out[w0 + k] = (
-            fx.Vector.from_elements(
-                [need.select(words[e], loaded[e]) for e in range(2)], fx.Int32
-            ),
-            need.select(code << shift, lcode),
-        )
     return out
 
 
@@ -929,26 +938,34 @@ def _merge_values_land(c, vals, meta, sl):
         )
 
 
-@traced
-def _merge_softmax(c, t, tile, hg, mh, meta, sink2):
+def _merge_poll(c, t, tile, head_group, mh, meta):
     """Thread (chunk group g, head h of the group, key pair j): the group's
     scores of chunks g, g + G, .. (``attention_plan.polled_chunk``; G =
-    512 / (32 mh)) in one poll; each chunk's max into LDS, then m = the max over
-    the chunks and the sink's (``sink2``: the sink x log2e); p = exp2(s - m),
-    bf16 into LDS P [head][key]; each chunk's sum of p (f32), m and the sink's
-    term's exponent per head into LDS."""
-    tid, d, att = c["tid"], c["d"], c["att"]
+    512 / (32 mh)) in one poll."""
+    tid, d = c["tid"], c["d"]
     groups = THREADS // (mh * 32)
     g, h, j = tid // (mh * 32), tid // 32 % mh, tid % 32
-    hh = tile_head(d, tile, hg * mh + h)[0] - tile * HEAD_TILE
+    hh = tile_head(d, tile, head_group * mh + h)[0] - tile * HEAD_TILE
     n_sel, count = meta[0], meta[3]
     ccs = [g + groups * i for i in range(-(-CHUNKS // groups))]
-    got = c["poll"](
+    return c["poll"](
         [
             (c["as"], Quad(_as(d, t, tile, aplan.polled_chunk(fx.min(cc, CHUNKS - 1), n_sel, count, c["sel_slots"]), hh, 2 * j) // 2), 2)
             for cc in ccs
         ]
     )  # fmt: skip
+
+
+@traced
+def _merge_softmax(c, mh, meta, sink2, got):
+    """``_merge_poll``'s scores ``got``: each chunk's max into LDS, then m =
+    the max over the chunks and the sink's (``sink2``: the sink x log2e);
+    p = exp2(s - m), bf16 into LDS P [head][key]; each chunk's sum of p (f32),
+    m and the sink's term's exponent per head into LDS."""
+    tid, att = c["tid"], c["att"]
+    groups = THREADS // (mh * 32)
+    g, h, j = tid // (mh * 32), tid // 32 % mh, tid % 32
+    ccs = [g + groups * i for i in range(-(-CHUNKS // groups))]
     svs = []
     for i in range_constexpr(len(ccs)):
         cc = ccs[i]

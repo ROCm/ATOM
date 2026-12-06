@@ -2,9 +2,10 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """V4.1 decode indexer, independent of the layer's attention and FFN path.
 
-The replicated MXFP8 projection, tail RoPE, query quantization and paged
-selections share the stages used by the layer Mono runner. Prefill and
-unsupported decode widths continue through Indexer.project/score.
+It serves the decode steps the mono layers do not take, on the native
+layers: the MXFP8 projection, tail RoPE, query quantization, scoring and the
+paged selections in one launch. Prefill and unsupported decode widths
+continue through Indexer.project/score.
 """
 
 import logging
@@ -20,16 +21,22 @@ from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from atom.model_ops.deepseek_v41.candidate_table import bind_candidates
 from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
 from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN, Q_RANK
-from atom.mono.dsa_indexer.paged import build, kernel
+
+# registers `IndexerBuild`'s builder (`kernel.build_indexer`)
+from atom.mono.dsa_indexer.paged import (
+    build,
+    kernel,  # noqa: F401
+)
 from atom.mono.dsa_indexer.paged import plan as ip
 from atom.mono.dsa_indexer.paged import tp_plan as tp
 from atom.mono.dsa_indexer.paged.metadata import KMETA, write_step_meta
 from atom.mono.plan.execution import BLOCKS
+from atom.mono.runtime.code_objects import COMPILED_CODE
 from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
 from atom.mono.runtime.lifecycle import owned_peer_buffer
 from atom.mono.runtime.mailboxes import StepMailboxes
 from atom.mono.runtime.step_begin import FENCE_BYTES
-from atom.mono.runtime.widths import WidthBuilds, compile_shared
+from atom.mono.runtime.step_kernels import StepKernels
 
 logger = logging.getLogger("atom")
 
@@ -72,15 +79,12 @@ class MonoIndexer:
         replicated=True,
         workspace,
         precompile=(),
-        share_group=None,
     ):
         if not fp4:
             raise MonoUnsupported("standalone V4.1 indexer requires FP4")
         self._replicated = replicated
         # coarse build widths (``build.width_bucket``); 0 builds every width
         self.bucketed = os.environ.get("ATOM_V41_INDEXER_BUCKETS", "1") != "0"
-        # the ranks the precompile's compiles are shared over
-        self._group = share_group if share_group is not None else group
         self.workspace = workspace
         self.model, self.fp4 = model, fp4
         self.layout = layout
@@ -113,29 +117,19 @@ class MonoIndexer:
                 tp.layout_bytes(tp.plain_layout(self.max_rows)),
             )
             self.mailboxes = StepMailboxes(self.peers)
-        self.widths = WidthBuilds(
-            self._build, lambda k: [(k, build.ABI)], group, "V4.1 Mono indexer"
+        # a step's builds (``StepKernels``, ``kernel.build_indexer`` a key): a
+        # width, or the precompile's widths at once. Replicated, the TP ranks
+        # build them together (every rank creates the indexer at one step);
+        # under DP attention a rank's indexer is its own: no collective
+        self.builds = StepKernels(
+            self._step_keys,
+            group if replicated else None,
+            "V4.1 Mono indexer",
+            COMPILED_CODE,
         )
-        self.local_widths = (
-            WidthBuilds(
-                lambda rows: kernel.build_indexer(build.reindex_build(self._key(rows))),
-                lambda k: [(k, build.ABI)],
-                group,
-                "V4.1 local REINDEX",
-            )
-            if self.local_scratch is not None
-            else None
-        )
-        self.full_widths = (
-            WidthBuilds(
-                lambda rows: kernel.build_indexer(self._full_key(rows)),
-                lambda k: [(k, build.ABI)],
-                group,
-                "V4.1 FULL indexer",
-            )
-            if self.full_scratch is not None
-            else None
-        )
+        # every held width's launchers, by build key
+        self._launchers = {}
+        self._held = set()
         self.active = False
         self.engram_staged = None
         self._frozen = False
@@ -152,19 +146,15 @@ class MonoIndexer:
         if not widths:
             return
         start = time.monotonic()
-        # with a group the ranks build alike: each compiles its share of every
-        # width's kernels (``compile_shared``), then loads all of them from
-        # FlyDSL's disk cache
-        compile_shared(
-            (self.widths, self.local_widths, self.full_widths), widths, self._group
-        )
-        ready = [w for w in widths if self._prepare(w)]
+        # every width's kernels as one step: the ranks compile their shares
+        # of all of them side by side (``StepKernels._share``), then each
+        # loads the rest from FlyDSL's disk cache; where that is refused, width
+        # by width (a width that does not build keeps the others)
+        if self._hold(tuple(widths)):
+            ready = widths
+        else:
+            ready = [w for w in widths if self._hold(w)]
         self._frozen = True
-        if not self._replicated:
-            # a DP attention rank's widths are its own: nothing agreed later
-            for builds in (self.widths, self.local_widths, self.full_widths):
-                if builds is not None:
-                    builds.go_local()
         logger.info(
             "V4.1 Mono indexer: %d of %d widths precompiled in %.0f s (%s)",
             len(ready),
@@ -310,42 +300,55 @@ class MonoIndexer:
             query_rank=Q_RANK,
         )
 
-    def _build(self, rows):
-        return kernel.build_indexer(self._key(rows))
-
     def _full_key(self, rows):
         return build.full_build(self._key(rows), self.full_ratio)
+
+    def _width_keys(self, rows):
+        """A width's builds: the producer and selecting one, the local REINDEX
+        and the FULL one where the workspace holds their scratch."""
+        if not 0 < rows <= self.max_rows:
+            raise MonoUnsupported(f"V4.1 indexer: {rows} rows")
+        key = self._key(rows)
+        keys = [key]
+        if self.local_scratch is not None:
+            keys.append(build.reindex_build(key))
+        if self.full_scratch is not None:
+            keys.append(self._full_key(rows))
+        return keys
+
+    def _step_keys(self, step):
+        """``StepKernels``' keys of a step: a width's, or every width's of a
+        tuple of them (the precompile's)."""
+        widths = step if isinstance(step, tuple) else (step,)
+        return [key for rows in widths for key in self._width_keys(rows)]
+
+    def _hold(self, step) -> bool:
+        """Whether every rank holds ``step``'s kernels (``_step_keys``), each
+        then kept by its key."""
+        if not self.builds.prepare(step):
+            return False
+        self._launchers.update(self.builds[step])
+        self._held.update(step if isinstance(step, tuple) else (step,))
+        return True
 
     def prepare(self, rows):
         rows = self.width(rows) if 0 < rows <= self.max_rows else rows
         if self._frozen:
             # no build past the precompile (``_precompile``)
-            return (
-                0 < rows <= self.max_rows
-                and self.widths.holds(rows)
-                and (self.local_widths is None or self.local_widths.holds(rows))
-                and (self.full_widths is None or self.full_widths.holds(rows))
-            )
-        return self._prepare(rows)
-
-    def _prepare(self, rows):
-        return (
-            0 < rows <= self.max_rows
-            and self.widths.prepare(rows)
-            and (self.local_widths is None or self.local_widths.prepare(rows))
-            and (self.full_widths is None or self.full_widths.prepare(rows))
-        )
+            return rows in self._held
+        return 0 < rows <= self.max_rows and self._hold(rows)
 
     def _launch_context(self, spec, rows):
-        if self.local_widths is not None and spec.candidate_source is not None:
-            return self.local_widths[rows], self.local_scratch
+        key = self._key(rows)
+        if self.local_scratch is not None and spec.candidate_source is not None:
+            return self._launchers[build.reindex_build(key)], self.local_scratch
         if (
-            self.full_widths is not None
+            self.full_scratch is not None
             and spec.candidate_source is None
             and not spec.produces_candidates
         ):
-            return self.full_widths[rows], self.full_scratch
-        return self.widths[rows], self.scratch
+            return self._launchers[self._full_key(rows)], self.full_scratch
+        return self._launchers[key], self.scratch
 
     def begin_step(self, rows, cache, step):
         self.rows = live = rows

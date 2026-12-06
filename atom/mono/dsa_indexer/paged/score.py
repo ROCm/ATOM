@@ -47,10 +47,11 @@ from atom.mono.device.ops import (
     st_dev,
     traced,
 )
-from atom.mono.device.sync import POLL_MAX, preg, publish
+from atom.mono.device.sync import POLL_MAX, publish
 from atom.mono.dsa_indexer.paged import plan as ip
 from atom.mono.dsa_indexer.paged import selection_plan as isp
 from atom.mono.dsa_indexer.paged import tp_plan as tp
+from atom.mono.dsa_indexer.paged.lanes import preg
 from atom.mono.dsa_indexer.paged.plan import own_rows
 from atom.mono.dsa_indexer.paged.score_fp4 import run_scores4
 from atom.mono.dsa_indexer.paged.topk import key_bits, lds_topk

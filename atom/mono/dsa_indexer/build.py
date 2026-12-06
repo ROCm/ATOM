@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """DSA build admission and buffer geometry, importable without FlyDSL."""
 
 from dataclasses import dataclass, field
@@ -98,8 +99,14 @@ class IxBuild:
         return isel.DEFAULT_RADIX
 
     @property
+    def score_tl0(self) -> int:
+        """The first of the score task's four stamps (start, flags' wait,
+        scoring, drain), past the radix passes' three each."""
+        return TL_PASS0 + 3 * self.radix.passes
+
+    @property
     def timeline_points(self) -> int:
-        return TL_PASS0 + 3 * self.radix.passes + 4
+        return self.score_tl0 + 4
 
     @property
     def interleave(self) -> int:

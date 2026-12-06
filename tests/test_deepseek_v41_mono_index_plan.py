@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 import torch
 
-from atom.mono.dsa_indexer.paged.fused import plan as ip
+from atom.models.deepseek_v41.mono import index_plan as ip
 
 EDGES = [0, 1, 2, ip.CHUNK - 1, ip.CHUNK, ip.CHUNK + 1, ip.TOPK - 1, ip.TOPK,
          ip.TOPK + 1, ip.SEG - 1, ip.SEG, ip.SEG + 1, 2 * ip.SEG - 1, 2 * ip.SEG,
@@ -24,8 +24,39 @@ def bounds():
     return EDGES + [rng.randrange(0, 1 << 21) for _ in range(300)]
 
 
+class Lanes(np.ndarray):
+    """An int numpy array the plan functions take as a traced operand (``sel``
+    selects lane-wise), so one call evaluates them on every cell at once."""
+
+    def __new__(cls, values):
+        return np.asarray(values).view(cls)
+
+    def select(self, a, b):
+        return np.where(self, a, b)
+
+
 def written_chunks(bound, chunks_fn=ip.chunks):
     return {ch for ch in range(chunks_fn(bound) + 1) if ip.chunk_written(bound, ch)}
+
+
+def written_cells(bounds):
+    """(rows, chunks): every (token, chunk) the score stage writes, ``written_chunks``
+    of each token."""
+    rows, chs = [np.zeros(0, dtype=np.int64)], [np.zeros(0, dtype=np.int64)]
+    for t, b in enumerate(bounds):
+        ch = Lanes(np.arange(ip.chunks(int(b)) + 1))
+        hit = np.asarray(ip.chunk_written(int(b), ch), dtype=bool)
+        rows.append(np.full(int(hit.sum()), t))
+        chs.append(np.asarray(ch)[hit])
+    return np.concatenate(rows), np.concatenate(chs)
+
+
+def cell_keys(rows, chs):
+    """(token, chunk) cells as one sorted int64 key each: equal key arrays are
+    equal multisets of cells."""
+    rows, chs = np.asarray(rows, dtype=np.int64), np.asarray(chs, dtype=np.int64)
+    assert (chs >= 0).all() and (chs < 1 << 32).all()
+    return np.sort((rows << 32) | chs)
 
 
 def whole_row_chunks(bound, s):
@@ -153,16 +184,19 @@ def scored_cells(bounds, owners, width_log2_max, score_tasks=None):
     plan = score_tasks or ip.score_tasks
     counts, spans, width_log2 = plan(bounds, owners, CTAS, width_log2_max)
     assert width_log2 <= width_log2_max
-    width, cells = 1 << width_log2, []
-    for task in range(ip.flat_total(counts)):
-        lead, i = ip.flat_task(counts, task)
-        ch0 = i << width_log2
-        for row in range(lead, lead + spans[lead]):
-            assert owners[row] == owners[lead], (lead, row)
-            for m in range(1 << width_log2_max):
-                if ip.task_writes(bounds[row], ch0, width, m):
-                    cells.append((row, ch0 + m))
-    return cells
+    width = 1 << width_log2
+    lead, i = ip.flat_task(counts, Lanes(np.arange(ip.flat_total(counts))))
+    lead, ch0 = np.asarray(lead), np.asarray(i) << width_log2
+    task, row = spread(np.asarray(spans)[lead], lead)
+    owners, inside = np.asarray(owners), row < len(owners)
+    assert (owners[row[inside]] == owners[lead[task[inside]]]).all()
+    assert inside.all()
+    m = np.arange(1 << width_log2_max)
+    starts = Lanes(ch0[task][:, None])
+    writes = ip.task_writes(Lanes(np.asarray(bounds)[row][:, None]), starts, width, m)
+    hit = np.asarray(writes, dtype=bool)
+    cells = np.asarray(starts) + m
+    return np.broadcast_to(row[:, None], hit.shape)[hit], cells[hit]
 
 
 @pytest.mark.parametrize("width_log2_max", [0, 2, 3])
@@ -171,11 +205,9 @@ def test_score_tasks_write_every_chunk_once(chunks_max, width_log2_max):
     rng = random.Random(chunks_max)
     for _ in range(100):
         bounds, owners = ragged_step(rng, chunks_max)
-        expected = sorted(
-            (t, ch) for t, b in enumerate(bounds) for ch in written_chunks(b)
-        )
-        cells = scored_cells(bounds, owners, width_log2_max)
-        assert sorted(cells) == expected, (bounds, owners)
+        expected = cell_keys(*written_cells(bounds))
+        cells = cell_keys(*scored_cells(bounds, owners, width_log2_max))
+        assert np.array_equal(cells, expected), (bounds, owners)
 
 
 def test_score_tasks_share_and_widen_only_with_a_task_for_every_cta():
@@ -256,15 +288,25 @@ def test_a_bound_past_the_build_never_publishes_irdy():
 def walked_cells(bounds, owners, tasks):
     """Every (token, chunk) the FP4 score stage writes, a task's chunks for
     each of its tokens as the kernel runs them (``index_score_fp4``)."""
-    cells = []
-    for lead, span, ch0, ch1 in tasks:
-        assert 1 <= span <= ip.WALK_ROWS and ch0 < ch1, (lead, span, ch0, ch1)
-        for row in range(lead, lead + span):
-            assert owners[row] == owners[lead], (lead, row)
-            cells += [
-                (row, ch) for ch in range(ch0, ch1) if ip.chunk_written(bounds[row], ch)
-            ]
-    return cells
+    lead, span, ch0, ch1 = np.asarray(tasks, dtype=np.int64).reshape(-1, 4).T
+    assert ((1 <= span) & (span <= ip.WALK_ROWS) & (ch0 < ch1)).all(), tasks
+    task, row = spread(span, lead)
+    owners, inside = np.asarray(owners), row < len(owners)
+    assert (owners[row[inside]] == owners[lead[task[inside]]]).all()
+    assert inside.all()
+    pair, ch = spread(ch1[task] - ch0[task], ch0[task])
+    row = row[pair]
+    written = ip.chunk_written(Lanes(np.asarray(bounds)[row]), Lanes(ch))
+    hit = np.asarray(written, dtype=bool)
+    return row[hit], ch[hit]
+
+
+def spread(lengths, starts):
+    """(owner, value): entry e of ``lengths`` / ``starts`` expanded to the values
+    ``starts[e] + [0, lengths[e])``, each tagged with its e."""
+    owner = np.repeat(np.arange(lengths.size), lengths)
+    offset = np.arange(owner.size) - np.repeat(np.cumsum(lengths) - lengths, lengths)
+    return owner, starts[owner] + offset
 
 
 def walk_tasks(bounds, owners):
@@ -291,10 +333,9 @@ def test_walk_tasks_write_every_chunk_once(chunks_max):
     steps.append(([chunks_max * ip.CHUNK] * rows, list(range(rows))))
     for bounds, owners in steps:
         tasks = walk_tasks(bounds, owners)
-        expected = sorted(
-            (t, ch) for t, b in enumerate(bounds) for ch in written_chunks(b)
-        )
-        assert sorted(walked_cells(bounds, owners, tasks)) == expected, (bounds, owners)
+        expected = cell_keys(*written_cells(bounds))
+        cells = cell_keys(*walked_cells(bounds, owners, tasks))
+        assert np.array_equal(cells, expected), (bounds, owners)
 
 
 def test_walk_tasks_take_the_narrowest_width_that_fits():
@@ -386,7 +427,8 @@ def test_device_walk_plan_is_the_host_plan(position_max):
             expected = np.full((CTAS + rows, 4), -9, dtype=np.int32)
             ip.fill_walk_plan(bounds, ip.walk_pieces(mine), expected[:CTAS], shares[:2])
             expected[:CTAS][expected[:CTAS, 1] > 0, 0] += lo
-            ip.fill_shares(shares, expected[CTAS + lo : CTAS + lo + n])
+            prefilter = ip.prefilter_step(bounds, CTAS)
+            ip.fill_shares(shares, expected, lo, CTAS, prefilter)
             got = plan.cpu().numpy()[: CTAS + lo + n]
             assert got.tolist() == expected[: CTAS + lo + n].tolist(), (
                 ratio,
@@ -446,27 +488,27 @@ def test_split_walk_tasks_write_each_share_once(tp):
     rng = random.Random(10 + tp)
     for _ in range(50):
         bounds, owners = long_requests(rng)
+        rows = bounds.tolist()
+        t, ch = written_cells(rows)
         for rank in range(tp):
             first, cols, _ = ip.row_shares(bounds, owners, tp, 2, rank)
             plan = np.full((CTAS, 4), -9, dtype=np.int32)
             ip.fill_walk_plan(bounds, ip.walk_pieces(owners), plan, (first, cols))
             live = int(np.argmin(plan[:, 1] > 0)) if (plan[:, 1] == 0).any() else CTAS
             tasks = [tuple(row) for row in plan[:live].tolist()]
-            rows = bounds.tolist()
-            expected = sorted(
-                (t, ch)
-                for t, b in enumerate(rows)
-                for ch in written_chunks(b)
-                if first[t] <= ch * ip.CHUNK < first[t] + cols[t]
-            )
-            assert sorted(walked_cells(rows, owners.tolist(), tasks)) == expected
+            mine = (first[t] <= ch * ip.CHUNK) & (ch * ip.CHUNK < first[t] + cols[t])
+            expected = cell_keys(t[mine], ch[mine])
+            cells = cell_keys(*walked_cells(rows, owners.tolist(), tasks))
+            assert np.array_equal(cells, expected)
 
 
 def stable_top(scores, cols, k):
     """The top-k columns of ``scores`` at ``cols`` as the select takes them
     (ties to the lower column), in column order, with their values."""
-    order = sorted(range(len(cols)), key=lambda i: (-scores[i], cols[i]))[:k]
-    return sorted((cols[i], scores[i]) for i in order)
+    scores, cols = np.asarray(scores), np.asarray(cols)
+    order = np.lexsort((cols, -scores))[:k]
+    order = order[np.argsort(cols[order], kind="stable")]
+    return list(zip(cols[order].tolist(), scores[order].tolist()))
 
 
 def test_merged_shares_select_the_unsplit_top_k():
@@ -501,22 +543,23 @@ EDGE_BLOCKS = (ip.TOPK_BLOCKS - 1) * ip.BLOCK_ROWS
 def test_candidate_bound_is_the_candidate_blocks_rows(bound):
     """A candidate producer's row ranks its candidate blocks' rows: every
     column up to TOPK_BLOCKS blocks, else TOPK_BLOCKS - 1 whole blocks and the
-    newest one's visible rows; it compacts from TOPK_BLOCKS blocks on, the
-    same answer from its bound or its candidates' columns."""
+    newest one's visible rows; it selects within its candidates from
+    TOPK_BLOCKS blocks on, the same answer from its bound or its candidates'
+    columns."""
     blocks = ip.blocks(bound)
     newest = bound - (blocks - 1) * ip.BLOCK_ROWS
     want = bound if blocks <= ip.TOPK_BLOCKS else EDGE_BLOCKS + newest
     cols = ip.candidate_bound(bound)
     assert cols == want
-    assert ip.compacts(bound) == (blocks >= ip.TOPK_BLOCKS)
-    assert ip.compacts(cols) == ip.compacts(bound)
+    assert ip.selects_within_candidates(bound) == (blocks >= ip.TOPK_BLOCKS)
+    assert ip.selects_within_candidates(cols) == ip.selects_within_candidates(bound)
 
 
 def test_candidate_rows_select_the_whole_top_k():
     """The top-TOPK of a row's columns is the top-TOPK of its top-TOPK_BLOCKS
     blocks' rows (block maxima, the newest pinned; ties to the lower block
     and the lower column), lifted back -- the same ids, ties included
-    (``index_score._compact``)."""
+    (``index_score._candidate_column``)."""
     rng = np.random.default_rng(4)
     for bound in (EDGE_BLOCKS + 1, ip.TOPK_BLOCKS * ip.BLOCK_ROWS + 3, 40000, 70001):
         # few distinct values: ties everywhere
@@ -535,5 +578,85 @@ def test_candidate_rows_select_the_whole_top_k():
             for c in range(b * ip.BLOCK_ROWS, min((b + 1) * ip.BLOCK_ROWS, bound))
         ]
         assert len(rows) == ip.candidate_bound(bound)
-        compact = stable_top(scores[rows], list(range(len(rows))), ip.TOPK)
-        assert [(rows[i], v) for i, v in compact] == whole
+        within = stable_top(scores[rows], list(range(len(rows))), ip.TOPK)
+        assert [(rows[i], v) for i, v in within] == whole
+
+
+def order_keys(scores):
+    """The select's order (``select.order_key``) as signed ints: NaN above
+    +inf, -NaN below -inf, -0 below +0."""
+    bits = np.asarray(scores, dtype=np.float32).view(np.int32).astype(np.int64)
+    return np.where(bits < 0, bits ^ 0x7FFFFFFF, bits)
+
+
+def test_rows_prefilter_past_topk_blocks():
+    """A FULL row prefilters once it has more than TOPK blocks; else it ranks
+    every column, at most PREFILTER_COLS."""
+    for bound in EDGES + [ip.PREFILTER_COLS, ip.PREFILTER_COLS + 1]:
+        assert ip.prefilters(bound) == (ip.blocks(bound) > ip.TOPK), bound
+        assert ip.ranks_whole(bound) == (not ip.prefilters(bound)), bound
+        if ip.ranks_whole(bound):
+            assert bound <= ip.PREFILTER_COLS, bound
+
+
+@pytest.mark.parametrize(
+    "longest, rows, want",
+    [
+        (2048, 48, True),
+        (ip.PREFILTER_COLS, 1, True),
+        (ip.PREFILTER_COLS + 1, 1, False),
+        (ip.SEG, 24, False),
+        (ip.SEG + 1, 6, True),
+        (ip.SEG * ip.BLOCK_ROWS, 6, True),
+        (ip.SEG * ip.BLOCK_ROWS + 1, 6, False),
+        (131072, 12, False),
+        (131072, 24, True),
+        (ip.PREFILTER_LONG, 1, False),
+        (ip.PREFILTER_LONG + 1, 1, True),
+        (200000, 12, True),
+    ],
+)
+def test_prefilter_step_by_the_longest_row(longest, rows, want):
+    """A step prefilters by its longest row and its width: at most one
+    REINDEX_SEG list, the whole-row tree past one list while the blocks' tree
+    is one, the whole-row tree's level 0 past a CTA round, or past
+    PREFILTER_LONG; else every row takes the whole-row tree."""
+    bounds = np.full(rows, ip.TOPK + 1)
+    bounds[rows // 2] = longest
+    assert ip.prefilter_step(bounds, CTAS) == want
+
+
+@pytest.mark.parametrize("bound", [ip.PREFILTER_COLS + 1, ip.PREFILTER_COLS + 8,
+                                   9001, 70003, 131073, 131085])  # fmt: skip
+def test_prefiltered_rows_select_the_whole_top_k(bound):
+    """A row of more than TOPK blocks: the top-TOPK of its TOPK best blocks'
+    rows (block maxima under the select's own order, nothing pinned; ties to
+    the lower block), in block order with the newest block's rows past the
+    bound the lowest key, is the top-TOPK of every column -- the same ids,
+    ties, NaN, the infinities and -0 / +0 included
+    (``index_score._select_within_blocks``; a prefiltering row,
+    ``index_plan.prefilters``, has that many blocks)."""
+    rng = np.random.default_rng(bound)
+    vals = np.array([np.nan, -np.nan, np.inf, -np.inf, 0.0, -0.0, 1.0, -1.0, 3.0],
+                    dtype=np.float32)  # fmt: skip
+    for _ in range(4):
+        # few distinct values, the non-finite among them: ties everywhere
+        scores = vals[rng.integers(0, len(vals), bound)]
+        keys = order_keys(scores)
+        whole = stable_top(keys, list(range(bound)), ip.TOPK)
+        blocks = ip.blocks(bound)
+        assert blocks > ip.TOPK and ip.prefilters(bound)
+        maxima = [
+            keys[b * ip.BLOCK_ROWS : (b + 1) * ip.BLOCK_ROWS].max()
+            for b in range(blocks)
+        ]
+        kept = [b for b, _ in stable_top(maxima, list(range(blocks)), ip.TOPK)]
+        lowest = order_keys([np.float32(-np.nan)])[0]
+        rows, ranked = [], []
+        for b in kept:
+            for c in range(b * ip.BLOCK_ROWS, (b + 1) * ip.BLOCK_ROWS):
+                rows.append(c)
+                ranked.append(keys[c] if c < bound else lowest)
+        assert len(rows) == ip.PREFILTER_COLS
+        within = stable_top(ranked, list(range(len(rows))), ip.TOPK)
+        assert [(rows[i], v) for i, v in within] == whole

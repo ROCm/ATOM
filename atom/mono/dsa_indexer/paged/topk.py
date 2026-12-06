@@ -17,8 +17,9 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32
 
-from atom.mono.device.ops import block_excl_scan, traced, wave_incl_scan, wave_max
+from atom.mono.device.ops import block_excl_scan, traced, wave_incl_scan
 from atom.mono.device.select import INT_MIN, u32_lt
+from atom.mono.dsa_indexer.paged.lanes import wave_max
 from atom.mono.plan.execution import THREADS, WAVES
 
 PER_THREAD = 64  # the largest a CTA's LDS takes alone: 32768 keys

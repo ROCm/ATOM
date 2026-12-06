@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """CSA2 model projections; cache storage and sparse kernels have separate owners."""
 
 import logging
@@ -35,7 +37,7 @@ from atom.model_ops.attentions.deepseek_v41.packed_attention import (
     packed_prefill,
 )
 from atom.model_ops.attentions.deepseek_v41.score_planner import score_layout
-from atom.model_ops.blockscale_kernels.quantization import AMAX_FLOOR, FP8_DTYPE
+from atom.model_ops.blockscale_kernels.quantization import AMAX_FLOOR_VALUE, FP8_DTYPE
 from atom.model_ops.deepseek_v41.compressor import Compressor
 from atom.model_ops.deepseek_v41.paged_scoring import (
     quantize_query_fp4,
@@ -340,7 +342,7 @@ class Attention(nn.Module):
             self.qk_norm = DualRMSNormBF16(self.q_norm, self.kv_norm, name)
         else:
             self.qk_norm = DualRMSNormMXFP8(
-                self.q_norm, self.kv_norm, name, amax_floor=AMAX_FLOOR.value
+                self.q_norm, self.kv_norm, name, amax_floor=AMAX_FLOOR_VALUE
             )
         # wo_a: grouped LoRA, FP8 + 32x32 e8m0 block scale in the checkpoint.
         # Allocated as a quantized ColumnParallelLinear so both tensors load

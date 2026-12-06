@@ -19,10 +19,10 @@ from atom.model_ops.deepseek_v41.paged_scoring import quantize_query_rows
 from atom.model_ops.deepseek_v41.rope_window import rope_quant_window
 from atom.model_ops.v4_kernels.indexer_weights import scale_indexer_weights
 from atom.model_ops.v4_kernels.paged_decode import _sparse_attn_v4_paged_decode_triton
+from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.kernels import attn_post as k2a
 from atom.models.deepseek_v41.mono.kernels import layer_post as k2
 from atom.models.deepseek_v41.mono.kernels import moe as k2b
-from atom.mono.dsa_indexer.paged.fused import plan as ip
 from atom.mono.runtime.compare import compare
 
 logger = logging.getLogger("atom")
@@ -203,17 +203,9 @@ def check_front(runner, layer_id, block, state, rope, cache, step, res_out, gate
     if attn.indexer is not None:
         parts.append(_diff("normed", runner.normed, normed))
         parts.append(_diff("qr", runner.qr.view(torch.uint8), qr.view(torch.uint8)))
-        if not runner.indexer_apart:
-            parts += _index_projections(runner, attn, rope, cache, step)
+        parts += _index_projections(runner, attn, rope, cache, step)
     if runner.rank == 0:
         logger.info("V4.1 mono check layer %d: %s", layer_id, "; ".join(parts))
-
-
-def check_index_projections(runner, attn, rope, cache, step):
-    """Compare independent projections after their launch has completed."""
-    parts = _index_projections(runner, attn, rope, cache, step)
-    if runner.rank == 0:
-        logger.info("V4.1 mono indexer check: %s", "; ".join(parts))
 
 
 def decode_keys(cache, spec, step):
@@ -355,7 +347,7 @@ def check_moe(runner, block):
     # sums, added in part order and rounded to bf16 as ``route`` does
     x = runner.ffn_normed.reshape(-1, runner.ffn_normed.shape[-1])
     # K2b's regions where either launch shape puts them (``layer_post.moe_base``)
-    layout = k2.scratch_layout(runner._post_key(x.shape[0]))
+    layout = k2.scratch_layout(runner.plan.post_key(x.shape[0]))
     off, nbytes = layout["logit"]
     pairs = runner.scratch[off : off + nbytes].view(torch.float32).view(-1, 2)
     parts = pairs[:, 0].view(x.shape[0], -1, k2b.ROUTER_PARTS)
@@ -366,7 +358,7 @@ def check_moe(runner, block):
     # the union U of every token's routed experts: what the step's ug and down read
     off, nbytes = layout["route"]
     route = runner.scratch[off : off + nbytes].view(torch.int32).view(-1, 2)[:, 0]
-    ids = route.view(k2b.ROUTE_COPIES, x.shape[0], 2, runner.topk)[0, :, 0]
+    ids = route.view(k2b.ROUTE_COPIES, x.shape[0], 2, runner.plan.topk)[0, :, 0]
     parts = [
         _diff("ref self", again, ref),
         _diff("logits", logits, block.ffn.router_logits(x)),
