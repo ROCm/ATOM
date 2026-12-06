@@ -12,6 +12,14 @@ use super::{
     tokenizer::tokenizer_registry_with_hf,
 };
 
+/// Registers `worker` with the rendering it sets as its model's first worker
+/// (`ModelRendering`), keeping the tokenizer the test loaded.
+pub(crate) fn register_worker(ctx: &AppContext, worker: Arc<dyn Worker>) {
+    let configured = ctx.router_config.chat_template.as_deref();
+    ctx.model_renderings.set(worker.as_ref(), configured);
+    ctx.worker_registry.register(worker);
+}
+
 pub(crate) fn app_context() -> Arc<AppContext> {
     app_context_with(Vec::new())
 }
