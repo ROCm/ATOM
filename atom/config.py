@@ -2282,13 +2282,16 @@ def _hf_architecture_factor(hf_config) -> tuple:
 def is_internode_mega(config: "Config") -> bool:
     """Select the internode implementation of `mega` from the DP topology.
 
-    Not is_multinode_dp, which is also true of a worker's own rank > 0.
+    Not is_multinode_dp, which is also true of a worker's own rank > 0, and not
+    under --fake-eplb, whose workers shrink data_parallel_size_local to the
+    visible devices of one node (`_resolve_dp_engine_count`).
     """
     pc = config.parallel_config
     return (
         config.moe_backend == "mega"
         and config.sequence_parallel_size == 1
         and pc.data_parallel_size_local < pc.data_parallel_size
+        and not config.fake_eplb
     )
 
 
@@ -2919,6 +2922,8 @@ class Config:
                 raise ValueError(
                     "internode MegaMoE supports one in-flight forward per instance; disable TBO"
                 )
+            if self.eplb_enable:
+                raise ValueError("internode MegaMoE does not support EPLB")
         if not self.enable_expert_parallel:
             # Pure TP runs the same kernel in its TP mode.
             if (

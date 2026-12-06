@@ -297,6 +297,7 @@ def attach_mega_shared_expert(
         or tp_size != 1
         or use_dual_stream
         or not isinstance(layer.quant_method, MegaMxfp4MoEMethod)
+        or not layer.quant_method.routed_call_adds_shared_expert
         or layer._comm_fused_moe is not None
         or sp_is_enabled()
         or layer.combine_output_is_reduced()

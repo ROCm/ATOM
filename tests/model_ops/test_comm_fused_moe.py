@@ -1530,6 +1530,7 @@ def test_online_quant_method_class_follows_the_online_switch(
             moe_backend=backend.removesuffix("-two-node"),
             enable_expert_parallel=True,
             sequence_parallel_size=1,
+            fake_eplb=False,
             parallel_config=SimpleNamespace(
                 data_parallel_size=16,
                 data_parallel_size_local=8 if backend.endswith("-two-node") else 16,

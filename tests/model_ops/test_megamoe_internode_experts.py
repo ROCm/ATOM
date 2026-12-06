@@ -660,6 +660,14 @@ def test_a_single_node_worker_past_rank_zero_stays_single_node():
     assert not is_internode_mega(config)
 
 
+def test_a_fake_eplb_worker_on_one_node_stays_single_node():
+    # --fake-eplb shrinks a worker's data_parallel_size_local to the visible
+    # devices (`_resolve_dp_engine_count`): 8 ranks on 4 devices.
+    config = _config(fake_eplb=True, parallel_config=_dp(8, 4))
+    assert not is_internode_mega(config)
+    assert is_internode_mega(_config(parallel_config=_dp(8, 4)))
+
+
 def test_removed_internode_selector_is_rejected():
     with pytest.raises(ValueError, match="moe_backend must be one of"):
         Config._init_moe_backend(_config(moe_backend="mega_internode"))
@@ -683,6 +691,7 @@ def test_removed_internode_selector_is_rejected():
         ),
         ({"enable_tbo": True}, "disable TBO"),
         ({"enable_tbo_decode": True}, "disable TBO"),
+        ({"eplb_enable": True}, "does not support EPLB"),
     ],
 )
 def test_internode_mega_refuses_unsupported_topology_and_overlap(overrides, reason):
@@ -1025,6 +1034,7 @@ def test_two_node_mega_keeps_shared_experts_out_of_the_routed_launch(
     config = SimpleNamespace(
         moe_backend="mega" if two_node else "standard",
         sequence_parallel_size=1,
+        fake_eplb=False,
         parallel_config=SimpleNamespace(
             data_parallel_size=16, data_parallel_size_local=8, is_multinode_dp=True
         ),

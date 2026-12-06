@@ -2756,6 +2756,10 @@ _MEGA_MOE_QUANTS = ("a8w4", "a4w4")
 class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
     """MXFP4 MoE method backed by the fused FlyDSL MegaMoE pipeline."""
 
+    # Its routed call can add a layer's shared expert (`run_mega_moe`'s
+    # shared_in, `attach_mega_shared_expert`).
+    routed_call_adds_shared_expert = True
+
     @staticmethod
     def mega_quant() -> str:
         """Activation x weight format of the MegaMoEV2 instances: a8w4 (MXFP8
@@ -2920,6 +2924,8 @@ class MegaInternodeMxfp4MoEMethod(MegaMxfp4MoEMethod):
         self.use_triton_ep = False
 
     _weight_names = ("_mi_w1", "_mi_w1_scale", "_mi_w2", "_mi_w2_scale")
+    # MegaMoEInternode takes no shared expert; the layer runs its own.
+    routed_call_adds_shared_expert = False
 
     @classmethod
     def shared_stream_allowed(
