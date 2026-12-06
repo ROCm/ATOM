@@ -66,9 +66,13 @@ if [ -z "${REVIEW_PR_RUN:-}" ]; then
   # slice, all stopped when it ends however it ends. _run.sh is this script's child, in
   # the background so a TERM or INT sent here (the workflow step's pid is this script's:
   # `exec bash run_one.sh`) is taken now, and passed on to it (_on_signal, RUN_PID),
-  # whose holder stops the slice.
+  # whose holder stops the slice. A signal before $! is recorded is held (signalled)
+  # and taken once it is, so the run it started is passed it, never left running.
+  signalled=""
+  trap 'signalled=1; [ -z "${RUN_PID:-}" ] || _on_signal' TERM INT
   bash "$SKILL/_run.sh" bash "$SKILL/run_one.sh" "$@" <&0 &
   RUN_PID=$!
+  [ -z "$signalled" ] || _on_signal
   rc=0; wait "$RUN_PID" || rc=$?
   # _run.sh's 9 with no status from the run is a run that never started (the probe
   # above passed, the start did not): the runner's. A run that started and ended

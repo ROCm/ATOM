@@ -77,11 +77,12 @@ differs (`ROCm-aiter` vs `ROCm-ATOM`), so there is no name collision regardless 
 `<name>` is chosen; pick something in aiter's style, e.g. `srdc-8-atom-review`, so the
 two units read as a matched pair in `systemctl list-unit-files`.
 
-`preflight.sh`'s persistence check greps `systemctl list-unit-files` for
-`actions.runner.*ATOM*` (falling back to `--user` scope). That pattern matches
+`preflight.sh`'s persistence check asks systemd for the Id of the first loaded unit the
+glob `actions.runner.*ATOM*` names (`systemctl show --property=Id --value`, falling back
+to `--user` scope), then that unit's `Restart`. That glob matches
 `actions.runner.ROCm-ATOM.srdc-8-atom-review.service` (contains `ATOM`) and does
 **not** match aiter's unit `actions.runner.ROCm-aiter.srdc-8-aiter-review.service`
-(contains `aiter`, not `ATOM`, and `glob`/regex matching here is case-sensitive) —
+(contains `aiter`, not `ATOM`, and systemd's glob matching is case-sensitive) —
 confirmed by inspection of both unit strings against the pattern; a check that reported
 green by finding the neighbor's runner instead of its own would be exactly the kind of
 false pass this project keeps finding, so this is worth re-checking by eye any time
@@ -373,15 +374,30 @@ bound cannot be filled past it, and a double-forked process does not outlive the
 sandbox, and an agent that stops every process it can see is still killed at its time
 limit. Raise a bound if the agent cannot start under it.
 
-A review is a run (`_run.sh`): `run_one.sh` itself is the unit `review-pr-<run>.scope`
-(`<run>` the name of the run's WORK directory, from `mktemp`), and everything it does is
-in the slice `review-pr-<run>.slice` -- its work and background jobs in
-`review-pr-<run>-body.scope`, each sandbox in `review-pr-<run>-<agent>.scope`, with
-`RuntimeMaxSec` its time limit plus `ATOM_SANDBOX_GRACE` (default 120s). The units, not
-the process tree, own the lifetime. A run stops its slice whole however it ends; a run
-SIGKILLed stops nothing, its jobs start no further attempt (its unit is gone), and the
-next run, or `preflight.sh`, stops the slice of every run whose unit is gone; a sandbox
-ends at `RuntimeMaxSec`, by systemd, even with its own runner stopped. `systemctl --user
+A review is a run (`_run.sh`; `<run>` the name of the run's WORK directory, from
+`mktemp`). Its processes and units:
+- the workflow step's `run_one.sh`, outside any unit of the run: it starts `_run.sh`,
+  passes it a TERM or INT as TERM, and classifies how the run ended;
+- `review-pr-<run>.scope`, the run's holder (`_run.sh` again): the run is live while
+  this unit is active. It stops the slice whole when the work ends or it is sent TERM;
+- the slice `review-pr-<run>.slice`, everything the run does: the work (`run_one.sh` in
+  its run) and its background jobs in `review-pr-<run>-body.scope`, each sandbox in
+  `review-pr-<run>-<agent>.scope`, with `RuntimeMaxSec` its time limit plus
+  `ATOM_SANDBOX_GRACE` (default 120s).
+
+The run started once its work runs: the work's tether (`_sandbox_run.py tether`) writes
+`.review-pr-run-started` just before it execs the work; a run whose holder or body scope
+did not start ends `env`, exit 9. The units, not the process tree, own the lifetime. A
+SIGKILL of:
+- the step's `run_one.sh` ends nothing of the run: the holder runs it to its end, which
+  stops the slice;
+- the holder: its unit is gone, so its jobs start no further attempt (`run_live`), the
+  work dies with it (the tether's `PR_SET_PDEATHSIG`), and what else is in the slice is
+  stopped by the next run's start or `preflight.sh` (`sandbox_sweep`, every slice whose
+  holder's unit is gone); the step's `run_one.sh` classifies it `flow`;
+- the work (in the body scope): the holder sees it end and stops the slice whole;
+- a sandbox's agent: its sandbox records the kill, and the run carries on.
+A sandbox ends at `RuntimeMaxSec`, by systemd, even with its own runner stopped. `systemctl --user
 list-units 'review-pr-*'` shows what is live.
 
 What happened to each agent is its sandbox's outcome record (`_sandbox_run.py`, beside
