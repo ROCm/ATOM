@@ -3,43 +3,25 @@
 
 """Unit tests for the MoRIIO KV connector's transfer bookkeeping.
 
-The connector module pulls in aiter, which resolves the gfx arch from rocminfo
-while importing, so it only loads on a GPU host. The behavioural tests run
-there and skip elsewhere. So that the CPU lane still catches these regressions,
-the pure-Python functions are also lifted out of the source and executed on
-their own, and the rest is asserted against the source.
+The connector module is loaded against the AITER and Triton stand-ins of
+`tests/aiter_stub.py` where those cannot run, so the behavioural tests run on
+the CPU lane too; a module that fails to load fails them. A few checks are also
+made against the source itself.
 """
 
 from __future__ import annotations
 
 import ast
+import functools
 import os
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from aiter_stub import atom_without_aiter
+
 ROOT = Path(__file__).resolve().parents[1]
 CONNECTOR = ROOT / "atom/kv_transfer/disaggregation/moriio/moriio_connector.py"
-COMMON = ROOT / "atom/kv_transfer/disaggregation/moriio/moriio_common.py"
-
-
-def load_function(
-    path: Path, name: str, namespace: dict | None = None, *, cls: str | None = None
-):
-    """Execute one top-level function, or one method of class `cls`, from a
-    module we cannot import, as a plain function."""
-    body = ast.parse(path.read_text()).body
-    if cls is not None:
-        classes = [n for n in body if isinstance(n, ast.ClassDef) and n.name == cls]
-        body = classes[0].body if classes else []
-    for node in body:
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            scope: dict = dict(namespace or {})
-            # Our own source, lifted so the CPU lane can run it.
-            code = compile(ast.Module([node], []), str(path), "exec")
-            exec(code, scope)  # noqa: S102
-            return scope[name]
-    raise AssertionError(f"{cls + '.' if cls else ''}{name} not found in {path}")
 
 
 class RemotePrefillLookupTest(unittest.TestCase):
@@ -47,29 +29,20 @@ class RemotePrefillLookupTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        import logging
-
-        namespace = {"logger": logging.getLogger("atom")}
-        scheduler = "MoRIIOConnectorScheduler"
-        cls.lookup = staticmethod(
-            load_function(CONNECTOR, "get_num_new_matched_tokens", cls=scheduler)
-        )
-        cls.after_alloc = staticmethod(
-            load_function(
-                CONNECTOR, "update_state_after_alloc", namespace, cls=scheduler
-            )
-        )
+        scheduler = import_connector("MoRIIOConnectorScheduler")
+        cls.lookup = staticmethod(scheduler.get_num_new_matched_tokens)
+        cls.after_alloc = staticmethod(scheduler.update_state_after_alloc)
 
     def test_a_held_back_request_is_still_a_remote_load(self):
         import types
 
-        # The consumer's mode and paging too, which a kept-prefix receive reads.
+        # Whether a push may keep a prefix, and the paging a kept prefix reads.
         sched = types.SimpleNamespace(
             is_producer=False,
             transfer_id_to_request_id={},
             request_id_to_transfer_id={},
             _reqs_need_recv={},
-            transfer_mode="write",
+            keeps_received_prefix=True,
             block_size=4,
             dcp_size=1,
             hash_block_size=4,
@@ -96,7 +69,7 @@ class PortOffsetTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.get_port_offset = staticmethod(load_function(COMMON, "get_port_offset"))
+        cls.get_port_offset = staticmethod(connector_modules()[1].get_port_offset)
 
     def test_tp_size_strides_the_dp_ranks_apart(self):
         offset = self.get_port_offset
@@ -203,18 +176,37 @@ class ConnectorSourceTest(unittest.TestCase):
         )
 
     def test_start_load_kv_never_waits_for_a_handshake(self):
-        body = self.segment("start_load_kv")
+        body = self.segment("_start_read")
         # It runs on the worker's busy loop; get_finished issues the read.
         self.assertNotIn("_ready_requests.get", body)
         self.assertIn("self._awaiting_handshake[req_id] =", body)
         self.assertIn("self._issue_ready_reads()", self.segment("get_finished"))
 
     def test_handshake_guard_uses_the_dp_suffixed_id(self):
-        body = self.segment("start_load_kv")
+        body = self.segment("_start_read")
         # _remote_agents is keyed by the dp-suffixed id, so testing the bare
         # engine id would re-run the handshake for every request.
         self.assertIn("known = peer in self._remote_agents", body)
         self.assertNotIn("remote_engine_id in self._remote_agents", body)
+
+    def test_receives_wait_behind_the_queued_forwards_in_both_modes(self):
+        body = self.segment("start_load_kv")
+        self.assertIn("self._gated_recvs.append(", body)
+        self.assertNotIn("self._request_write(", body)
+        self.assertNotIn("self._issue_read_for_req(", body)
+        finished = self.segment("get_finished")
+        self.assertLess(
+            finished.index("self._start_gated_recvs()"),
+            finished.index("self._issue_ready_reads()"),
+        )
+
+    def test_a_read_drops_its_ready_event_when_the_consumer_is_done(self):
+        body = self.segment("_handshake_listener")
+        done = body[body.index("MoRIIOConstants.POP_DONE_RECV") :]
+        self.assertLess(
+            done.index("self._drop_kv_ready_event(req_id)"),
+            done.index("self.done_sending.add(req_id)"),
+        )
 
     def test_handshake_wait_is_bounded(self):
         body = self.segment("_issue_ready_reads")
@@ -234,14 +226,17 @@ class ConnectorSourceTest(unittest.TestCase):
         for name in ("get_finished", "_handshake_listener", "_finish_write"):
             self.assertIn("with self._done_sending_lock:", self.segment(name), name)
 
-    def test_unimplemented_transfer_subsets_are_not_ignored(self):
+    def test_transfer_subsets_are_skipped_or_refused(self):
         body = self.segment("_rejects_transfer_subset")
-        self.assertIn("num_computed_blocks", body)
         self.assertIn("src_block_skip_factor", body)
         for path in ("_issue_read_for_req", "_request_write"):
             caller = self.segment(path)
             self.assertIn("self._rejects_transfer_subset(", caller, path)
             self.assertIn("_fail_before_transfer", caller, path)
+        # Only a push skips the consumer's kept prefix, on both ends of the pairing.
+        self.assertIn(
+            "self._split_at_kept_prefix(meta)", self.segment("_request_write")
+        )
 
     def test_a_rejected_request_does_not_take_down_the_rank(self):
         body = self.segment("_issue_read_for_req")
@@ -306,19 +301,20 @@ class ConnectorSourceTest(unittest.TestCase):
         )
 
 
-def import_connector(name: str = "MoRIIOConnector"):
-    """A class from the connector module, or None where it cannot be imported.
+@functools.cache
+def connector_modules():
+    """`moriio_connector` and `moriio_common`, under the AITER and Triton stand-ins
+    where those cannot run; kept, as the stand-ins are gone once this returns."""
+    with atom_without_aiter() as load:
+        return (
+            load("atom.kv_transfer.disaggregation.moriio.moriio_connector"),
+            load("atom.kv_transfer.disaggregation.moriio.moriio_common"),
+        )
 
-    aiter resolves the gfx arch from rocminfo while importing, so this only
-    succeeds in a container that can see the GPUs.
-    """
-    try:
-        from atom.kv_transfer.disaggregation.moriio import moriio_connector
-    # Broad on purpose: whatever stops the native stack loading means skip,
-    # and an unexpected type must not turn the CPU lane red.
-    except Exception:  # noqa: BLE001
-        return None
-    return getattr(moriio_connector, name)
+
+def import_connector(name: str = "MoRIIOConnector"):
+    """A class from the connector module."""
+    return getattr(connector_modules()[0], name)
 
 
 class ConnectorBehaviourTest(unittest.TestCase):
@@ -327,8 +323,6 @@ class ConnectorBehaviourTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.connector = import_connector()
-        if cls.connector is None:
-            raise unittest.SkipTest("moriio_connector needs aiter, torch and a GPU")
         import torch
 
         cls.torch = torch
@@ -346,7 +340,8 @@ class ConnectorBehaviourTest(unittest.TestCase):
             name: types.SimpleNamespace(
                 k_cache=self.torch.zeros(
                     (blocks * block_size, 4), dtype=self.torch.uint8
-                )
+                ),
+                v_cache=None,
             )
             for name in names
         }
@@ -354,6 +349,7 @@ class ConnectorBehaviourTest(unittest.TestCase):
         conn._verify_before = {}
         conn._state_tensors = {}
         conn._verify_state_before = {}
+        conn._verify_kept = {}
         conn._write_state_digests = {}
         conn._write_reports_lock = threading.Lock()
         return conn, names
@@ -415,7 +411,7 @@ class ConnectorBehaviourTest(unittest.TestCase):
 
         with self.assertLogs("atom", "ERROR") as logs:
             conn._verify_landed("req")
-        self.assertIn("1 of 3 layers unchanged", logs.output[0])
+        self.assertIn("1 of 3 K/V planes unchanged", logs.output[0])
         self.assertIn(names[2], logs.output[0])
 
     def test_a_fully_landed_read_is_not_reported_as_an_error(self):
@@ -428,7 +424,7 @@ class ConnectorBehaviourTest(unittest.TestCase):
 
         with self.assertLogs("atom", "INFO") as logs:
             conn._verify_landed("req")
-        self.assertIn("all 3 layers changed", logs.output[0])
+        self.assertIn("all 3 K/V planes changed", logs.output[0])
         # Both maps are popped, or a long run accumulates a digest per request.
         self.assertEqual(conn._verify_rows, {})
         self.assertEqual(conn._verify_before, {})
@@ -574,24 +570,28 @@ class FakeStatus:
         return self.state
 
 
+class FakeEvent:
+    """Stands in for `torch.cuda.Event`; ``done`` is flipped by the test."""
+
+    def __init__(self, done: bool = True):
+        self.done = done
+
+    def query(self):
+        return self.done
+
+
 class WritePathTest(unittest.TestCase):
     """Serial WRITE mode, both ends, with the RDMA and ZMQ edges stubbed."""
 
     @classmethod
     def setUpClass(cls):
         cls.connector = import_connector()
-        if cls.connector is None:
-            raise unittest.SkipTest("moriio_connector needs aiter, torch and a GPU")
         import msgpack
         import torch
 
-        from atom.kv_transfer.disaggregation.moriio.moriio_common import (
-            MoRIIOConstants,
-        )
-
         cls.msgpack = msgpack
         cls.torch = torch
-        cls.constants = MoRIIOConstants
+        cls.constants = connector_modules()[1].MoRIIOConstants
 
     def make(self, *, producer: bool, layers: int = 2, blocks: int = 8):
         """A connector holding only what the write path reads.
@@ -621,6 +621,7 @@ class WritePathTest(unittest.TestCase):
         conn._verify_rows = {}
         conn._verify_before = {}
         conn._failed_before_read = set()
+        conn._fenced_writes = []
         conn.request_id_to_transfer_id = {}
         conn.layer_name_to_local_kv_cache_metadata = {name: [] for name in names}
         conn.kv_caches = {
@@ -661,11 +662,19 @@ class WritePathTest(unittest.TestCase):
         conn._num_state_slots = 0
         conn._built_state_sessions = {}
         conn._verify_state_before = {}
+        conn._verify_kept = {}
         conn._write_state_digests = {}
         conn._first_transfer_slot = 0
         conn._has_transfer_slots = False
         conn._staged_sources = {}
         conn._config = types.SimpleNamespace(state_transfer_slots=0)
+        conn._init_kv_ready_events()
+        conn._kv_ready_lock = threading.Lock()
+        conn._gated_recvs = collections.deque()
+        conn._stream_event = FakeEvent
+        if producer:
+            # The runner finished the prefill of `push_request`'s transfer.
+            conn.record_kv_cache_ready([9])
 
         conn.sent = []
         conn.writes = []
@@ -844,6 +853,82 @@ class WritePathTest(unittest.TestCase):
         self.assertAlmostEqual(request["deadline"], time.time() + 600, delta=60)
         self.assertEqual(conn._awaiting_write["d1"][0], request["deadline"])
 
+    def test_a_push_skips_the_prefix_the_consumer_holds(self):
+        conn = self.make(producer=False)
+        meta = self.recv_meta([4, 5, 6], [10, 11, 12])
+        meta.num_computed_blocks = 1
+        conn._request_write("d1", meta)
+        ((frames, _host, _port),) = conn.sent
+        request = self.msgpack.loads(frames[1])
+        self.assertEqual(request["dst_block_ids"], [5, 6])
+        self.assertEqual(request["src_block_ids"], [11, 12])
+
+    def test_the_kept_prefix_check_covers_v(self):
+        import types
+
+        conn = self.make(producer=False)
+        for name in conn.kv_caches:
+            conn.kv_caches[name] = types.SimpleNamespace(
+                k_cache=self.torch.zeros((8, 4), dtype=self.torch.uint8),
+                v_cache=self.torch.zeros((8, 4), dtype=self.torch.uint8),
+            )
+        conn._note_kept_prefix("d1", [1], is_mla=False)
+        conn.kv_caches["layer_1"].v_cache[1] = 3
+        with self.assertLogs("atom", "ERROR") as logs:
+            conn._verify_kept_landed("d1")
+        self.assertIn("layer_1.v", logs.output[0])
+
+    def test_verify_reports_a_receive_that_wrote_into_the_kept_prefix(self):
+        conn = self.make(producer=False)
+        conn._note_kept_prefix("d1", [1], is_mla=True)
+        with self.assertLogs("atom", "INFO") as logs:
+            conn._verify_kept_landed("d1")
+        self.assertIn("reused prefix rows unchanged", logs.output[-1])
+
+        conn._note_kept_prefix("d2", [1], is_mla=True)
+        conn.kv_caches["layer_0"].k_cache[2] = 7
+        with self.assertLogs("atom", "ERROR") as logs:
+            conn._verify_kept_landed("d2")
+        self.assertIn("the receive wrote into blocks it kept", logs.output[0])
+        self.assertEqual(conn._verify_kept, {})
+
+    def assert_wrote_into_kept(self, conn, req_id):
+        """The landed check, after a receive that also wrote kept block 1."""
+        conn.kv_caches["layer_0"].k_cache[2:8] = 7
+        with self.assertLogs("atom", "ERROR") as logs:
+            conn._verify_landed(req_id)
+        self.assertTrue(
+            any("wrote into blocks it kept" in line for line in logs.output)
+        )
+
+    def test_under_verify_a_push_checks_the_prefix_it_kept(self):
+        conn = self.make(producer=False)
+        conn._verify_kv = True
+        meta = self.recv_meta([1, 2, 3], [1, 2, 3])
+        meta.num_computed_blocks = 1
+        conn._request_write("d1", meta)
+        self.assertIn("d1", conn._verify_kept)
+        self.assert_wrote_into_kept(conn, "d1")
+
+    def test_a_failed_receive_drops_its_kept_prefix_digest(self):
+        conn = self.make(producer=False)
+        conn._verify_kv = True
+
+        def unreachable(*_args):
+            raise RuntimeError("peer gone")
+
+        conn.moriio_wrapper.send_message = unreachable
+        meta = self.recv_meta([1, 2, 3], [1, 2, 3])
+        meta.num_computed_blocks = 1
+        conn._request_write("d1", meta)
+        self.assertEqual(conn._failed_before_read, {"d1"})
+        self.assertNotIn("d1", conn._verify_kept)
+        # One reported failed by `get_finished` drops it too.
+        conn._note_kept_prefix("d2", [1], is_mla=True)
+        conn._failed_before_read = {"d2"}
+        conn.get_finished()
+        self.assertNotIn("d2", conn._verify_kept)
+
     def test_the_consumer_refuses_a_short_source_without_asking(self):
         conn = self.make(producer=False)
         conn._request_write("d1", self.recv_meta([4, 5, 6], [10, 11]))
@@ -886,6 +971,213 @@ class WritePathTest(unittest.TestCase):
                 ]
             ),
         )
+
+    def page_batch_conn(self):
+        """A producer with two PAGE regions: 16 B and 4 B units, 8 blocks each,
+        at pool offsets 0 and 1000; the peer's sit at 64 and 5000."""
+        region = import_connector("_Region")
+        conn = self.make(producer=True)
+        conn._page_regions = [
+            region("page.0.k", "page", 0, 128, 16, False, 128),
+            region("page.1.k_scale", "page", 0, 32, 4, False, 32),
+        ]
+        conn._page_offsets = [0, 1000]
+        return conn, list(conn._page_regions), [64, 5000]
+
+    def test_a_fabric_batch_never_writes_a_block_twice(self):
+        conn, remote, offsets = self.page_batch_conn()
+        l_offs, r_offs, sizes = conn._page_batch(
+            [2, 3, 7], [3, 4, 0], remote, offsets, into_remote=True
+        )
+        # Blocks 2 and 3 are contiguous on both ends and merge.
+        self.assertEqual(l_offs, [32, 112, 1008, 1028])
+        self.assertEqual(r_offs, [112, 64, 5012, 5000])
+        self.assertEqual(sizes, [32, 16, 8, 4])
+        with self.assertRaisesRegex(ValueError, r"remote blocks \[4\] appear more"):
+            conn._page_batch([2, 3, 7], [4, 5, 4], remote, offsets, into_remote=True)
+        # A read writes the local blocks; a source read twice is allowed.
+        conn._page_batch([2, 3, 7], [4, 5, 4], remote, offsets, into_remote=False)
+        with self.assertRaisesRegex(ValueError, r"local blocks \[2\] appear more"):
+            conn._page_batch([2, 3, 2], [4, 5, 6], remote, offsets, into_remote=False)
+
+    def test_a_fabric_batch_refuses_a_block_outside_the_pool(self):
+        conn, remote, offsets = self.page_batch_conn()
+        with self.assertRaisesRegex(ValueError, "page.0.k: unit 8 is out of range"):
+            conn._page_batch([2], [8], remote, offsets, into_remote=True)
+        with self.assertRaisesRegex(ValueError, "unit -1 is out of range"):
+            conn._page_batch([-1], [2], remote, offsets, into_remote=False)
+
+    def test_a_fabric_batch_moves_the_state_slot(self):
+        """A SLOT region (V4.1's STATE) moves one unit, slot to slot."""
+        region = import_connector("_Region")
+        conn, remote, offsets = self.page_batch_conn()
+        conn._page_regions.append(
+            region("slot.0.state", "slot", 0, 400, 100, False, 400)
+        )
+        conn._page_offsets.append(2000)
+        remote = list(conn._page_regions)
+        offsets = offsets + [9000]
+        l_offs, r_offs, sizes = conn._page_batch(
+            [2],
+            [3],
+            remote,
+            offsets,
+            into_remote=True,
+            local_slot=1,
+            remote_slot=3,
+        )
+        self.assertEqual(l_offs, [32, 1008, 2100])
+        self.assertEqual(r_offs, [112, 5012, 9300])
+        self.assertEqual(sizes, [16, 4, 100])
+        # No slot named: refused before anything is posted.
+        with self.assertRaisesRegex(ValueError, "slot.0.state: unit -1"):
+            conn._page_batch([2], [3], remote, offsets, into_remote=True)
+
+    def fabric_slot_conn(self, *, producer: bool):
+        """`page_batch_conn` on the fabric with a SLOT region (100 B units at
+        pool offset 2000; the peer's at 9000), its page session stubbed."""
+        region = import_connector("_Region")
+        conn, _remote, offsets = self.page_batch_conn()
+        conn.is_producer = producer
+        conn.use_fabric = True
+        conn._page_regions.append(
+            region("slot.0.state", "slot", 0, 400, 100, False, 400)
+        )
+        conn._page_offsets.append(2000)
+        conn._page_reads = {}
+        conn._verify_page_dst = {}
+        conn._get_or_build_page_session = lambda engine_id: (
+            "pool",
+            list(conn._page_regions),
+            offsets + [9000],
+        )
+        return conn
+
+    def test_a_fabric_push_moves_the_slots_the_consumer_named(self):
+        """Consumer slot 1, producer slot 3, through `_request_write` and the
+        producer's `_write_blocks`: the push reads slot 3 and writes slot 1."""
+        consumer = self.fabric_slot_conn(producer=False)
+        meta = self.recv_meta([3], [2], local_slot_index=1, remote_slot_index=3)
+        meta.remote_engine_id = "10.0.0.1:7301"
+        consumer._request_write("d1", meta)
+        ((frames, _host, _port),) = consumer.sent
+        request = self.msgpack.loads(frames[1])
+        self.assertEqual((request["src_slot_index"], request["dst_slot_index"]), (3, 1))
+
+        producer = self.fabric_slot_conn(producer=True)
+        producer._write_blocks(request, "engine")
+        ((session, l_offs, r_offs, sizes),) = producer.writes
+        self.assertEqual(session, "pool")
+        self.assertEqual(l_offs, [32, 1008, 2300])
+        self.assertEqual(r_offs, [112, 5012, 9100])
+        self.assertEqual(sizes, [16, 4, 100])
+
+    def test_a_fabric_read_moves_the_slots_it_names(self):
+        conn = self.fabric_slot_conn(producer=False)
+        conn.transfer_mode = "read"
+        conn._recving_transfers = __import__("collections").defaultdict(list)
+        reads = []
+        conn.moriio_wrapper.read_remote_data = lambda *args: reads.append(args) or "s"
+        meta = self.recv_meta([2], [3], local_slot_index=1, remote_slot_index=3)
+        meta.remote_engine_id = "10.0.0.1:7301"
+        conn._issue_read_for_req("r", meta)
+        ((sizes, l_offs, r_offs, session),) = reads
+        self.assertEqual(session, "pool")
+        self.assertEqual(l_offs, [32, 1008, 2100])
+        self.assertEqual(r_offs, [112, 5012, 9300])
+        self.assertEqual(sizes, [16, 4, 100])
+
+    def fabric_reader(self):
+        """A FABRIC consumer in read mode recording its posted reads."""
+        conn = self.fabric_slot_conn(producer=False)
+        conn.transfer_mode = "read"
+        conn._recving_transfers = __import__("collections").defaultdict(list)
+        conn.reads = []
+        conn.moriio_wrapper.read_remote_data = (
+            lambda *args: conn.reads.append(args) or "s"
+        )
+        return conn
+
+    def delta_meta(self, kept: int):
+        meta = self.recv_meta(
+            [2, 3, 4], [5, 6, 7], local_slot_index=1, remote_slot_index=3
+        )
+        meta.remote_engine_id = "10.0.0.1:7301"
+        meta.num_computed_blocks = kept
+        return meta
+
+    def test_a_fabric_read_skips_the_kept_prefix_and_still_reads_the_slot(self):
+        """Delta read: local 2, 3 and remote 5, 6 are the kept prefix and are
+        not touched; block 4 <- 7 and the STATE slot 1 <- 3 move in one batch."""
+        conn = self.fabric_reader()
+        conn._issue_read_for_req("r", self.delta_meta(kept=2))
+        ((sizes, l_offs, r_offs, session),) = conn.reads
+        self.assertEqual(session, "pool")
+        # PAGE 0 (16 B units): local 4 * 16, remote 64 + 7 * 16; PAGE 1 (4 B
+        # units at 1000 / 5000): 1000 + 4 * 4, 5000 + 7 * 4; SLOT 2000 + 100,
+        # 9000 + 3 * 100.
+        self.assertEqual(l_offs, [64, 1016, 2100])
+        self.assertEqual(r_offs, [176, 5028, 9300])
+        self.assertEqual(sizes, [16, 4, 100])
+        self.assertEqual(conn._page_reads["r"][1:], (120, 1, 3))
+        self.assertEqual(conn._failed_before_read, set())
+
+    def test_a_fabric_read_without_a_kept_prefix_reads_every_block(self):
+        """Flag off (`num_computed_blocks` 0): every block and the slot."""
+        conn = self.fabric_reader()
+        conn._issue_read_for_req("r", self.delta_meta(kept=0))
+        ((sizes, l_offs, r_offs, _session),) = conn.reads
+        # Blocks 2, 3, 4 are contiguous locally and 5, 6, 7 remotely: merged.
+        self.assertEqual(l_offs, [32, 1008, 2100])
+        self.assertEqual(r_offs, [144, 5020, 9300])
+        self.assertEqual(sizes, [48, 12, 100])
+        self.assertEqual(conn._page_reads["r"][2], 3)
+
+    def test_a_delta_read_is_counted_and_summarised(self):
+        conn = self.fabric_reader()
+        conn._counts_delta_reads = True
+        with mock.patch.object(type(conn), "_DELTA_SUMMARY_EVERY", 2):
+            conn._issue_read_for_req("a", self.delta_meta(kept=2))
+            self.assertEqual(conn._delta_tally, [1, 1, 2, 1])
+            with self.assertLogs("atom", "INFO") as logs:
+                conn._issue_read_for_req("b", self.delta_meta(kept=0))
+        self.assertIn("last 2 reads, 1 kept a prefix", logs.output[-1])
+        self.assertIn("skipped_blocks=2 read_blocks=4", logs.output[-1])
+        self.assertIsNone(conn._delta_tally)
+
+    def test_a_delta_read_that_cannot_post_fails_the_request_only(self):
+        """A read that cannot be posted fails its request (the scheduler then
+        aborts it) and lets the producer go; it is not counted."""
+        conn = self.fabric_reader()
+        conn._counts_delta_reads = True
+        conn.request_id_to_transfer_id = {"r": 77}
+
+        def broken(*_args):
+            raise RuntimeError("fabric gone")
+
+        conn.moriio_wrapper.read_remote_data = broken
+        with self.assertLogs("atom", "ERROR"):
+            conn._issue_read_for_req("r", self.delta_meta(kept=2))
+        self.assertEqual(conn._failed_before_read, {"r"})
+        self.assertEqual(conn.notified, [(77, "10.0.0.1", 7302)])
+        self.assertIsNone(conn._delta_tally)
+        self.assertNotIn("r", conn._page_reads)
+
+    def test_a_fabric_transfer_without_a_slot_is_refused_on_both_paths(self):
+        for mode in ("write", "read"):
+            conn = self.fabric_slot_conn(producer=False)
+            conn.transfer_mode = mode
+            conn.moriio_wrapper.read_remote_data = None  # never reached
+            meta = self.recv_meta([3], [2], local_slot_index=1)
+            meta.remote_engine_id = "10.0.0.1:7301"
+            conn.request_id_to_transfer_id = {"r": 77}
+            issue = conn._request_write if mode == "write" else conn._issue_read_for_req
+            with self.assertLogs("atom", "ERROR") as logs:
+                issue("r", meta)
+            self.assertIn("refusing to move the KV without it", logs.output[0])
+            self.assertEqual(conn.sent, [])
+            self.assertEqual(conn._failed_before_read, {"r"})
+            self.assertEqual(conn.notified, [(77, "10.0.0.1", 7302)])
 
     def test_the_producer_refuses_a_short_source(self):
         conn = self.make(producer=True)
@@ -952,6 +1244,135 @@ class WritePathTest(unittest.TestCase):
         self.assertEqual(conn._pending_writes, [])
         self.assertEqual(conn.sent, [])
         self.assertEqual(conn.done_sending, set())
+
+    def serve_push(self, conn, transfer_id):
+        """Queue a WRITE_REQ for ``transfer_id`` and serve it once."""
+        conn._write_target_ready = lambda request: True
+        conn._write_blocks = lambda request, engine_id: [FakeStatus("ok")]
+        conn._write_requests.put(self.push_request(transfer_id=transfer_id))
+        conn._service_write_requests()
+
+    def test_a_read_mode_producer_pushes_once_its_prefill_is_written(self):
+        # The producer's own mode is irrelevant: the consumer picks it, so
+        # every producer records its prefills.
+        conn = self.make(producer=True)
+        conn.transfer_mode = "read"
+        self.serve_push(conn, 11)
+        self.assertEqual((len(conn._pending_writes), conn.done_sending), (1, set()))
+
+        forward = FakeEvent(done=False)
+        conn._stream_event = lambda: forward
+        conn.record_kv_cache_ready([11])
+        conn._service_write_requests()
+        self.assertEqual((len(conn._pending_writes), conn.done_sending), (1, set()))
+
+        forward.done = True
+        conn._service_write_requests()
+        self.assertEqual(conn._pending_writes, [])
+        conn._service_write_requests()
+        self.assertEqual(conn.done_sending, {11})
+        self.assertNotIn(11, conn._kv_cache_ready_events)
+
+    def test_a_push_whose_prefill_is_never_recorded_fails_after_the_timeout(self):
+        import time
+
+        conn = self.make(producer=True)
+        self.serve_push(conn, 11)
+        request, _queued = conn._pending_writes[0]
+        conn._pending_writes = [(request, time.monotonic() - 1000)]
+        with self.assertLogs("atom", "ERROR") as logs:
+            conn._service_write_requests()
+        self.assertIn("never recorded its prefill", logs.output[0])
+        self.assertEqual(conn.done_sending, {11})
+        ((frames, _host, _port),) = conn.sent
+        self.assertEqual(self.msgpack.loads(frames[1])["ok"], False)
+
+    def check_receive_waits_for_queued_forwards(self, mode):
+        import types
+
+        conn = self.make(producer=False)
+        conn.transfer_mode = mode
+        started = []
+        conn._request_write = lambda req_id, meta: started.append(req_id)
+        conn._start_read = lambda req_id, meta: started.append(req_id)
+        forwards = FakeEvent(done=False)
+        conn._stream_event = lambda: forwards
+        conn.start_load_kv(
+            types.SimpleNamespace(
+                reqs_to_recv={"r1": self.recv_meta([4], [10])},
+                request_id_to_transfer_id={"r1": 1},
+            )
+        )
+        conn._start_gated_recvs()
+        self.assertEqual(started, [])
+        forwards.done = True
+        conn._start_gated_recvs()
+        self.assertEqual(started, ["r1"])
+        self.assertEqual(len(conn._gated_recvs), 0)
+
+    def test_a_consumer_receives_only_after_the_forwards_queued_before(self):
+        for mode in ("write", "read"):
+            with self.subTest(mode=mode):
+                self.check_receive_waits_for_queued_forwards(mode)
+
+    def check_tp_fan_out_is_refused(self, mode, decode_rank, producer_tp=1):
+        """A DEP prefill engine is TP1; a TP4 decode rank past 0 would name
+        another engine's port, so every rank fails before any handshake, and
+        only the rank whose port is its producer's releases the source."""
+        import types
+
+        conn = self.make(producer=False)
+        conn.transfer_mode = mode
+        conn.tp_size, conn.tp_rank = 4, decode_rank
+        started = []
+        conn._request_write = lambda req_id, meta: started.append(req_id)
+        conn._start_read = lambda req_id, meta: started.append(req_id)
+        meta = self.recv_meta([4], [10])
+        meta.tp_size = producer_tp
+        with self.assertLogs("atom", "ERROR") as logs:
+            # `start_load_kv` starts the receives whose forwards are done.
+            conn.start_load_kv(
+                types.SimpleNamespace(
+                    reqs_to_recv={"r1": meta}, request_id_to_transfer_id={"r1": 1}
+                )
+            )
+            conn._start_gated_recvs()
+        self.assertIn(f"cannot fan a TP{producer_tp} producer out", logs.output[0])
+        self.assertEqual(started, [])
+        self.assertEqual(conn._failed_before_read, {"r1"})
+        # Producer rank r of DP 0 listens at base + r: only a decode rank below
+        # the producer's TP names its own producer, once.
+        expected = (
+            [(1, "10.0.0.1", 7301 + decode_rank)] if decode_rank < producer_tp else []
+        )
+        self.assertEqual(conn.notified, expected)
+
+    def test_a_decode_of_larger_tp_than_its_producer_is_refused(self):
+        for mode in ("write", "read"):
+            for producer_tp in (1, 2):
+                for rank in range(4):
+                    with self.subTest(mode=mode, producer_tp=producer_tp, rank=rank):
+                        self.check_tp_fan_out_is_refused(mode, rank, producer_tp)
+
+    def test_equal_or_smaller_decode_tp_still_starts(self):
+        import types
+
+        for decode_tp in (8, 4):
+            with self.subTest(decode_tp=decode_tp):
+                conn = self.make(producer=False)
+                conn.tp_size, conn.tp_rank = decode_tp, 1
+                started = []
+                conn._request_write = lambda req_id, meta, started=started: (
+                    started.append(req_id)
+                )
+                conn.start_load_kv(
+                    types.SimpleNamespace(
+                        reqs_to_recv={"r1": self.recv_meta([4], [10])},
+                        request_id_to_transfer_id={"r1": 1},
+                    )
+                )
+                self.assertEqual(started, ["r1"])
+                self.assertEqual(conn._failed_before_read, set())
 
     def test_a_push_waits_for_the_handshake_but_not_forever(self):
         import time
@@ -1529,8 +1950,6 @@ class SchedulerSlotTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.scheduler = import_connector("MoRIIOConnectorScheduler")
-        if cls.scheduler is None:
-            raise unittest.SkipTest("moriio_connector needs aiter, torch and a GPU")
 
     def make(self, *, producer: bool):
         """A scheduler holding only what `request_finished` and the recv path read."""
@@ -1544,6 +1963,11 @@ class SchedulerSlotTest(unittest.TestCase):
         sched.dp_rank = 0
         sched._reqs_need_recv = {}
         sched._awaiting_send = set()
+        sched.block_size = 4
+        sched.dcp_size = 1
+        sched.hash_block_size = 4
+        sched.transfer_mode = "write"
+        sched.keeps_received_prefix = not producer
         sched.request_id_to_transfer_id = {}
         sched.transfer_id_to_request_id = {}
         return sched
@@ -1558,9 +1982,224 @@ class SchedulerSlotTest(unittest.TestCase):
             "kv_transfer_params": {},
             "output_tokens": [42],
             "spec_token_ids": None,
+            "num_cached_tokens": 0,
         }
         fields.update(attrs)
         return types.SimpleNamespace(**fields)
+
+    @staticmethod
+    def built(
+        *,
+        dcp: int,
+        mode: str,
+        role: str = "kv_consumer",
+        arch: str = "KimiK3ForConditionalGeneration",
+        model_type: str = "kimi_k3",
+        backend: str = "rdma",
+    ):
+        """The real scheduler, from the config fields its `__init__` reads."""
+        import types
+
+        config = types.SimpleNamespace(
+            kv_transfer_config={
+                "kv_role": role,
+                "moriio_mode": mode,
+                "moriio_backend": backend,
+            },
+            tensor_parallel_size=8,
+            parallel_config=types.SimpleNamespace(
+                data_parallel_size=1, data_parallel_rank=0
+            ),
+            kv_cache_block_size=4,
+            decode_context_parallel_size=dcp,
+            hf_config=types.SimpleNamespace(
+                architectures=[arch], model_type=model_type
+            ),
+            state_transfer_slots=0,
+        )
+        return import_connector("MoRIIOConnectorScheduler")(config)
+
+    def test_a_push_keeps_the_prefix_numbered_by_hash_blocks(self):
+        """Per DCP size and mode: what blocks are numbered by, and whether a
+        receive skips the prefix it holds (only a push from a producer paging
+        alike does; a read, or other paging, moves every block)."""
+        for dcp in (1, 2):
+            for mode in ("read", "write"):
+                sched = self.built(dcp=dcp, mode=mode)
+                self.assertEqual(sched.transfer_mode, mode)
+                self.assertEqual(sched.hash_block_size, 4 * dcp)
+                # False turns the feature off in silence, so it is pinned.
+                self.assertIs(sched.keeps_received_prefix, mode == "write")
+                for geometry, alike in (
+                    ({"block_size": 4, "dcp_size": dcp}, True),
+                    ({"block_size": 8, "dcp_size": dcp}, False),
+                    ({"block_size": 4, "dcp_size": 3 - dcp}, False),
+                    ({}, False),
+                ):
+                    with self.subTest(dcp=dcp, mode=mode, geometry=geometry):
+                        keeps = mode == "write" and alike
+                        seq = self.seq(
+                            kv_transfer_params={
+                                "do_remote_prefill": True,
+                                "transfer_id": 7,
+                                **geometry,
+                            },
+                            block_table=[1, 2, 3, 4],
+                            num_cached_tokens=3 * 4 * dcp,
+                            state_slot=3,
+                        )
+                        if mode == "write" and not alike:
+                            with self.assertLogs("atom", "WARNING"):
+                                sched.update_state_after_alloc(seq)
+                        else:
+                            sched.update_state_after_alloc(seq)
+                        kept = seq.kv_transfer_params.get("num_computed_blocks", 0)
+                        self.assertEqual(kept, 3 if keeps else 0)
+        producer = self.built(dcp=1, mode="write", role="kv_producer")
+        self.assertFalse(producer.keeps_received_prefix)
+
+    def test_a_model_moved_as_transfer_regions_receives_every_block(self):
+        """DeepSeek-V4 and V4.1 push their KV and state as transfer regions,
+        which have no GPU run of a kept prefix: a push of them keeps none."""
+        for arch in ("DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM"):
+            sched = self.built(dcp=1, mode="write", arch=arch)
+            self.assertFalse(sched.keeps_received_prefix, arch)
+            seq = self.seq(
+                kv_transfer_params={
+                    "do_remote_prefill": True,
+                    "transfer_id": 7,
+                    "block_size": 4,
+                    "dcp_size": 1,
+                },
+                block_table=[1, 2, 3, 4],
+                num_cached_tokens=12,
+                state_slot=3,
+            )
+            sched.update_state_after_alloc(seq)
+            self.assertNotIn("num_computed_blocks", seq.kv_transfer_params)
+
+    def built_delta(self, flag: str = "1", **overrides):
+        """`built` with ATOM_PD_DELTA_STATEFUL_RECEIVE set to `flag`: by default
+        a DeepSeek-V4.1 FABRIC read decode."""
+        kwargs = {
+            "dcp": 1,
+            "mode": "read",
+            "backend": "fabric",
+            "arch": "DeepseekV41ForCausalLM",
+            "model_type": "deepseek_v41_text",
+        }
+        kwargs.update(overrides)
+        with mock.patch.dict(os.environ, {"ATOM_PD_DELTA_STATEFUL_RECEIVE": flag}):
+            return self.built(**kwargs)
+
+    def v41_receive(self, **attrs):
+        fields = {
+            "kv_transfer_params": {
+                "do_remote_prefill": True,
+                "transfer_id": 7,
+                "block_size": 4,
+                "dcp_size": 1,
+            },
+            "block_table": [1, 2, 3, 4],
+            "num_cached_tokens": 12,
+            "state_slot": 3,
+            "has_per_req_cache": True,
+        }
+        fields.update(attrs)
+        return self.seq(**fields)
+
+    def test_a_v41_fabric_read_keeps_the_prefix_under_the_flag(self):
+        sched = self.built_delta()
+        self.assertTrue(sched.delta_stateful_read)
+        self.assertTrue(sched.keeps_received_prefix)
+        seq = self.v41_receive()
+        # The producer writes the state whole: the hit is KV-only.
+        self.assertTrue(sched.supplies_state(seq))
+        sched.update_state_after_alloc(seq)
+        self.assertEqual(seq.kv_transfer_params["num_computed_blocks"], 3)
+        # The slots still ride the metadata: the STATE slot is read whole.
+        meta = sched.build_connector_meta()
+        self.assertEqual(seq.kv_transfer_params["local_slot_index"], 3)
+        self.assertEqual(len(meta.reqs_to_recv), 1)
+
+    def test_a_v41_read_supplies_the_state_whatever_the_paging(self):
+        """Every stateful receive's state comes whole from the producer, so
+        BlockManager restores none of this node's; a producer paging otherwise
+        only costs the kept prefix."""
+        sched = self.built_delta()
+        seq = self.v41_receive(
+            kv_transfer_params={
+                "do_remote_prefill": True,
+                "transfer_id": 7,
+                "block_size": 8,
+                "dcp_size": 1,
+            }
+        )
+        self.assertTrue(sched.supplies_state(seq))
+        with self.assertLogs("atom", "WARNING"):
+            sched.update_state_after_alloc(seq)
+        self.assertEqual(seq.kv_transfer_params["num_computed_blocks"], 0)
+
+    def test_the_delta_read_stays_off_outside_its_scope(self):
+        """Flag off, RDMA, write mode, another model, a producer: every page is
+        read (or pushed) as before, and no `num_computed_blocks` is set."""
+        for name, overrides in (
+            ("flag off", {"flag": "0"}),
+            ("rdma read", {"backend": "rdma"}),
+            ("fabric write", {"mode": "write"}),
+            (
+                "deepseek v4",
+                {"arch": "DeepseekV4ForCausalLM", "model_type": "deepseek_v4"},
+            ),
+            (
+                "non-stateful model",
+                {"arch": "LlamaForCausalLM", "model_type": "llama"},
+            ),
+        ):
+            with self.subTest(name):
+                sched = self.built_delta(**overrides)
+                self.assertFalse(sched.delta_stateful_read)
+                self.assertFalse(sched.keeps_received_prefix)
+                seq = self.v41_receive()
+                sched.update_state_after_alloc(seq)
+                self.assertNotIn("num_computed_blocks", seq.kv_transfer_params)
+        producer = self.built_delta(role="kv_producer")
+        self.assertFalse(producer.delta_stateful_read)
+        self.assertFalse(producer.keeps_received_prefix)
+
+    def test_a_producer_without_page_geometry_is_warned_about_once(self):
+        sched = self.built_delta()
+        first, second = (
+            self.v41_receive(
+                kv_transfer_params={"do_remote_prefill": True, "transfer_id": t}
+            )
+            for t in (7, 8)
+        )
+        with self.assertLogs("atom", "WARNING") as logs:
+            sched.update_state_after_alloc(first)
+            sched.update_state_after_alloc(second)
+        self.assertEqual(len(logs.output), 1)
+        for seq in (first, second):
+            self.assertEqual(seq.kv_transfer_params["num_computed_blocks"], 0)
+
+    def test_the_flag_leaves_a_kimi_push_as_it_was(self):
+        for flag in ("0", "1"):
+            sched = self.built_delta(
+                flag,
+                mode="write",
+                backend="rdma",
+                arch="KimiK3ForConditionalGeneration",
+                model_type="kimi_k3",
+            )
+            self.assertFalse(sched.delta_stateful_read)
+            self.assertTrue(sched.keeps_received_prefix)
+
+    def test_the_producer_advertises_its_page_geometry(self):
+        sched = self.make(producer=True)
+        seq = self.seq(state_slot=6)
+        sched.request_finished(seq)
+        out = seq.kv_transfer_params_output
+        self.assertEqual((out["block_size"], out["dcp_size"]), (4, 1))
 
     def test_the_producer_publishes_its_state_slot(self):
         sched = self.make(producer=True)
