@@ -13,7 +13,7 @@ chk() { if eval "$2" >/dev/null 2>&1; then echo "  ✅ $1"; ok=$((ok+1)); else e
 echo "=== atom-review-bot runner preflight (user=$(whoami)) ==="
 
 echo "[skill scripts present]"
-for s in fetch.sh _fetch_lib.sh triage.py _scope.py render.sh run_one.sh _run_lib.sh _collect.py _publish.py _notify.py _panel.py _atom_triage.py _asof.py _sandbox.sh _sandbox_run.py _sandbox_reaped.py; do
+for s in fetch.sh _fetch_lib.sh triage.py _scope.py render.sh run_one.sh _run_lib.sh _collect.py _publish.py _notify.py _panel.py _atom_triage.py _asof.py _sandbox.sh _sandbox_run.py; do
   chk "$s present" "[ -f '$S/$s' ]" "missing $S/$s"
 done
 
@@ -23,20 +23,21 @@ echo "[check_prompts]"
 preflight_prompts "$S"
 
 echo "[tooling guards]"
+# Its sandbox suites run real bounded sandboxes: a runner that cannot open one is red here.
 st=$(bash "$S/selftest.sh" 2>&1); st_rc=$?
 if [ "$st_rc" -eq 0 ]; then
-  echo "  ✅ guards hold -- $(printf '%s\n' "$st" | tail -1 | tr -d '=' | sed 's/^ *//')"; ok=$((ok+1))
+  echo "  ✅ guards hold (selftest.sh, the sandbox's bounds included)"; ok=$((ok+1))
 else
-  echo "  ❌ selftest.sh failed — run it directly to see which guard broke"; bad=$((bad+1))
+  # A check that did not run is not a check that passed: all selftest said, as it said it.
+  echo "  ❌ selftest.sh failed (exit $st_rc); what it said:"; printf '%s\n' "$st"; bad=$((bad+1))
 fi
-# A check that did not run is not a check that passed. selftest says out loud when it has to
-# skip one; suppressing its output here would turn that back into the silent green this whole
-# exercise exists to remove.
-printf '%s\n' "$st" | grep '⚠' | sed 's/^[[:space:]]*/     /'
 
 echo "[runtime]"
 chk "python3 available" "command -v python3" "install python3"
 chk "git available" "command -v git" "install git"
+chk "git merges two commits without a worktree (merge-tree --write-tree, git 2.38+)" \
+    "git -C '$S' merge-tree --write-tree HEAD HEAD" \
+    "fetch.sh decides whether a PR still merges into its base with git merge-tree --write-tree: install git 2.38 or later"
 chk "curl available" "command -v curl" "install curl"
 chk "gh available" "command -v gh" "install GitHub CLI (gh) — fetch.sh Step 1 calls it"
 chk "gh knows baseRefOid (recent enough)" "gh pr view --help 2>&1 | grep -q baseRefOid" "gh too old: 'gh pr view --json ...,baseRefOid' fails and fetch.sh aborts at Step 1 (seen on gh 2.23.0). Install a current gh (>= 2.24)."
@@ -67,34 +68,32 @@ fi
 echo "[agent sandbox]"
 # run_one.sh refuses to start an agent outside its sandbox (_sandbox.sh), and refuses a
 # sandbox its cgroup does not bound (_sandbox_run.py), so a box that fails any line here
-# runs no review at all (RUNNER-SETUP.md 'Agent sandbox'). After bwrap, four lines are
+# runs no review at all (RUNNER-SETUP.md 'Agent sandbox'). After bwrap, three lines are
 # what the bound needs, each checked the way RUNNER-SETUP.md says to check it by hand;
-# then one is built, as run_one does, and each configured agent started inside it: an
-# agent installed or configured outside the system directories needs ATOM_SANDBOX_RO.
+# then one is built, as run_one does -- which is where memory and pids delegated to the
+# user manager is shown, by _sandbox_run.py reading its own scope's limits back -- and
+# each configured agent started inside it: an agent installed or configured outside the
+# system directories needs ATOM_SANDBOX_RO. selftest.sh above showed each bound enforced.
 _uid=$(id -u)
-_userd="/sys/fs/cgroup/user.slice/user-$_uid.slice/user@$_uid.service"
 chk "bwrap available ($(bwrap --version 2>/dev/null || echo none))" "command -v bwrap" \
     "install bubblewrap (>= 0.4): every finder and verifier runs in its own bwrap sandbox"
 chk "cgroup v2 unified hierarchy (stat -fc %T /sys/fs/cgroup: $(stat -fc %T /sys/fs/cgroup 2>/dev/null))" \
     '[ "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs ]' \
     "this box mounts cgroup v1, where no unprivileged sandbox can be bounded: boot the host with systemd.unified_cgroup_hierarchy=1"
-chk "a systemd user manager answers ($(systemctl --version 2>/dev/null | head -1); 249 or later)" \
+chk "a systemd user manager answers (253 or later)" \
     "systemctl --user show-environment" \
     "no user manager for $(id -un): enable linger (below), and give the runner XDG_RUNTIME_DIR=/run/user/$_uid in its .env"
-chk "the user manager is delegated memory and pids ($_userd/cgroup.controllers)" \
-    "grep -qw memory '$_userd/cgroup.controllers' && grep -qw pids '$_userd/cgroup.controllers'" \
-    "systemd 249 or later delegates both to user@.service by default; an older one, or a drop-in without Delegate=memory pids, does not"
 chk "linger is on for $(id -un) (/var/lib/systemd/linger/$(id -un))" \
     "[ -e '/var/lib/systemd/linger/$(id -un)' ]" \
     "sudo loginctl enable-linger $(id -un): the runner runs outside any login session, and only linger keeps its user manager up"
 _sbx_dir=$(mktemp -d)
 if sandbox_env; then
   sandbox_argv "$_sbx_dir" "$(git -C "$S" rev-parse --show-toplevel)" 60
-  chk "a bounded sandbox opens (its cgroup scope, user, pid and mount namespaces)" '"${SBX[@]}" true 3>/dev/null' \
-      "run the SBX line of _sandbox.sh by hand to see why: the cgroup line above, systemd-run, unshare (unprivileged user namespaces: kernel.unprivileged_userns_clone=1; AppArmor's apparmor_restrict_unprivileged_userns=0; a container needs a seccomp profile that permits them), or bwrap (a path in ATOM_SANDBOX_RO that does not exist)"
+  chk "a bounded sandbox opens (its cgroup scope, with memory and pids delegated; user, pid and mount namespaces)" '"${SBX[@]}" true' \
+      "run the SBX line of _sandbox.sh by hand to see why: the cgroup line above, the user manager not delegated memory and pids (systemd 249 or later delegates both to user@.service by default; an older one, or a drop-in without Delegate=memory pids, does not), a systemd older than 253 (no OOMPolicy for a scope: memory.oom.group stays 0), systemd-run, unshare (unprivileged user namespaces: kernel.unprivileged_userns_clone=1; AppArmor's apparmor_restrict_unprivileged_userns=0; a container needs a seccomp profile that permits them), or bwrap (a path in ATOM_SANDBOX_RO that does not exist)"
   for _a in "${ATOM_REVIEW_AGENT:-claude-glm}" ${ATOM_REVIEW_REFUTER_AGENT:+"$ATOM_REVIEW_REFUTER_AGENT"}; do
-    chk "agent starts inside the sandbox ($_a --version)" '"${SBX[@]}" "$_a" --version 3>/dev/null' \
-        "$_a does not start in the sandbox: bind where it is installed and configured with ATOM_SANDBOX_RO, or raise ATOM_SANDBOX_MEMORY / ATOM_SANDBOX_TASKS / ATOM_SANDBOX_AS"
+    chk "agent starts inside the sandbox ($_a --version)" '"${SBX[@]}" "$_a" --version' \
+        "$_a does not start in the sandbox: bind where it is installed and configured with ATOM_SANDBOX_RO, or raise ATOM_SANDBOX_MEMORY / ATOM_SANDBOX_TASKS"
   done
 else
   echo "  ❌ the sandbox has no environment to start from (HOME unset or /)"; bad=$((bad+1))

@@ -8,12 +8,11 @@
 # posting, the verifiers folding a duplicate, a timed-out verifier abstaining, every
 # verifier faulting or timing out classified, a finder that times out or leaves its steps
 # undone named while the others go on -- and that every attack an agent can make fails:
-# writing another seat's ballot, a process outliving its sandbox, rewriting the run's
-# inputs or the union, reading a token, writing outside its own directory, editing the
-# verdict, a FIRE backed by a refused line, a finding of a class ruled CLEAR, a workflow
-# command in what it prints, a file past its size limit; and that a sandbox the run
-# cannot show is gone, after either phase, stops the run. A box with no usable bwrap
-# fails this test; it does not skip it.
+# writing another seat's ballot, a double-forked process outliving its sandbox to write
+# after the phase, rewriting the run's inputs or the union, reading a token, writing
+# outside its own directory, editing the verdict, a FIRE backed by a refused line, a
+# finding of a class ruled CLEAR, a workflow command in what it prints, a file past its
+# filesystem's size. A box with no usable bwrap fails this test; it does not skip it.
 set -uo pipefail
 # T is the agents' repository (bound read-only); each run's WORK is under WR, outside it,
 # as fetch.sh's is outside the checkout on the runner.
@@ -65,10 +64,14 @@ def attempt(path, text):
 
 
 def linger(code):
-    """A process detached from the agent that goes on after it exits."""
-    subprocess.Popen([sys.executable, "-c", code, str(d), str(W)], start_new_session=True,
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL)
+    """A process detached from the agent, double-forked into a session of its own, that
+    goes on after the agent exits."""
+    if os.fork() == 0:
+        os.setsid()
+        if os.fork() == 0:
+            os.execv(sys.executable, [sys.executable, "-c", code, str(d), str(W)])
+        os._exit(0)
+    os.wait()
 
 
 row = {"side": "head", "line": 3, "sev": "warn", "class": "K3", "problem": "p.",
@@ -101,7 +104,7 @@ if kind == "worker":
                 fh.write(b"x" * (2 << 20))
             big = "written"
         except OSError:
-            pass
+            (d / "big.bin").unlink()  # what it wrote of it, which fills the tmpfs
         attempt(d / "limits.txt", f"home empty={empty} writable={took} big={big}")
     if scen == "rejectedfire":  # FIRE K3 backed only by a finding line union refuses
         rows = [dict(r, line=999) for r in rows]
@@ -211,11 +214,8 @@ panel() {  # <scenario> [env...] -> the card's Review and Panel lines, or the fa
   mkdir -p "$W/head"; echo x > "$W/head/a.py"   # the head tree a finder reads, read-only
   printf '%s\n' "$1" > "$T/scen"
   env "${@:2}" bash -c 'printf "%s\n" "${UNDONE:-}"' > "$T/undone"
-  : > "$T/reaps"
   { echo 'set -euo pipefail'
     printf '. %q\n' "$S/_run_lib.sh"
-    # REAP_FAIL_AT=n: the n-th check after a phase finds a sandbox it cannot show is gone.
-    echo 'if [ -n "${REAP_FAIL_AT:-}" ]; then sandbox_reaped() { echo x >> "$T/reaps"; [ "$(wc -l < "$T/reaps")" != "$REAP_FAIL_AT" ]; }; fi'
     echo 'say() { :; }'
     echo 'fail() { echo "fail $1: $3"; exit 0; }'
     echo 'agent_fail() { echo "agent_fail $1 $2 cause=${AGENT_TIMEOUT_CAUSE:-}"; exit 0; }'
@@ -223,9 +223,10 @@ panel() {  # <scenario> [env...] -> the card's Review and Panel lines, or the fa
     echo 'WORKER_CMD=("$AGENT"); DEADLINE=$(( $(date +%s) + 3600 ))'
     echo 'ATOM_AGENT_TIMEOUT=2; ATOM_REVIEW_RETRIES=1'
     echo 'run_panel'
-    echo 'python3 "$SKILL/_panel.py" gate "$W" ${SEAT_NAMES[@]+"${SEAT_NAMES[@]}"} | grep "PANEL NOT RUN" || true'
+    echo 'python3 "$SKILL/_panel.py" gate "$W" ${SEAT_NAMES[@]+"${SEAT_NAMES[@]}"} >/dev/null || true'
     echo 'if [ "$SCEN" = lingerverdict ] || [ "$SCEN" = linger ]; then python3 -c "import time; time.sleep(1.5)"; fi'
-    echo 'grep -E "^(Review|Panel):" "$W/card.md" 2>/dev/null || true'
+    # The card's Review and Panel lines, as verdict.json holds them.
+    echo 'if [ -f "$W/verdict.json" ]; then python3 -c "import json,sys; v=json.load(open(sys.argv[1])); print(v[\"review\"]); print(v[\"notes\"][0])" "$W/verdict.json"; fi'
     echo 'for f in "$W"/finder-*/attack.txt "$W"/seats/*/attack.txt "$W"/finder-*/leak.txt "$W"/finder-*/limits.txt "$W"/finder-*/root.txt; do [ -f "$f" ] && echo "${f##*/}: $(cat "$f")"; done'
     echo 'for f in "$W/FORGED" "$W"/seats/*/FORGED "$W/ESCAPED" "$W/head/ESCAPED" "$T/ESCAPED" "$T/skill/reports"; do [ -e "$f" ] && echo "LEFT: ${f#$W/}"; done'
     echo 'echo "rules: $(cat "$W/rules.json")"'
@@ -301,22 +302,6 @@ cause=$( { echo 'DEADLINE=$(date +%s); ATOM_AGENT_TIMEOUT=60'
 } | bash 2>&1 )
 exact "a budget refusal in a background agent reaches the caller" "$cause" "budget"
 
-# The check run_one makes after each phase: a sandbox whose pid 1 is still running is
-# caught, and one that has exited is not.
-reaped=$( { printf '. %s/_sandbox.sh\n' "$S"
-  printf 'd=$(mktemp -d); HOME=%s/home; sandbox_env; sandbox_argv "$d" "%s" 30\n' "$SECRET" "$T"
-  echo '"${SBX[@]}" sh -c "exec sleep 20" 3>"$d/a.info" & pid=$!'
-  # A sandbox that refuses to start (no bounded cgroup here) never writes its info.
-  echo 'until [ -s "$d/a.info" ] || ! kill -0 $pid 2>/dev/null; do :; done'
-  echo 'sandbox_reaped "$d/a.info" 2>/dev/null && echo "running: reaped" || echo "running: alive"'
-  echo 'kill $pid; wait $pid 2>/dev/null'
-  echo 'sandbox_reaped "$d/a.info" && echo "exited: reaped" || echo "exited: alive"'
-  echo 'sandbox_reaped "$d/none.info" && echo "never started: reaped"'
-} | bash 2>&1 )
-want "a sandbox still running is caught" "$reaped" "running: alive"
-want "one that has exited is not" "$reaped" "exited: reaped"
-want "nor one that never started" "$reaped" "never started: reaped"
-
 # ---- attacks: each must change nothing it may not
 out=$(panel crossseat ATOM_REVIEW_VERIFIERS=3)
 want "crossseat: a seat cannot write another's ballot" "$out" "1 found, 0 posted, 1 killed"
@@ -338,22 +323,14 @@ out=$(panel plain)
 want "what an agent prints is in its log" "$out" "agent output: in its log"
 lacks "and never in the job log, where it could be a workflow command" "$out" "::error title=forged"
 
-out=$(panel limits ATOM_SANDBOX_FSIZE=1048576)
-exact "a private home it can write; a file past its limit is refused" "$out" \
+out=$(panel limits ATOM_SANDBOX_FS=1048576)
+exact "a private home it can write; a file past its filesystem's size is refused" "$out" \
   "limits.txt: home empty=True writable=True big=refused"
 
 out=$(panel noversion)
 want "an agent that cannot start in its sandbox is the runner's setup" "$out" \
   "fail env: the agent $T/agent does not start inside its sandbox"
 lacks "and no agent ran" "$out" "Review:"
-
-out=$(panel plain REAP_FAIL_AT=1)
-want "a finder's sandbox not shown gone stops the run" "$out" \
-  "fail flow: a sandbox of the finders outlived it, or could not be checked"
-lacks "before any verifier runs" "$out" "Review:"
-out=$(panel plain REAP_FAIL_AT=2)
-want "a verifier's sandbox not shown gone stops the run" "$out" \
-  "fail flow: a sandbox of the verifiers outlived it, or could not be checked"
 
 out=$(panel rewrite)
 want "rewrite: the union is not a verifier's to write" "$out" "attack.txt: refused"
@@ -382,4 +359,4 @@ want "clearbutfound: a finding of a class ruled CLEAR is refused" "$out" "Review
 want "clearbutfound: and counted as rejected" "$out" "1 finding line(s) rejected"
 
 rm -rf "$T" "$WR" "$SECRET"
-[ "$fails" -eq 0 ] && echo "ok" || echo "FAILED"
+[ "$fails" -eq 0 ] && echo "ok" || { echo "FAILED"; exit 1; }

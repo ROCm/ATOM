@@ -340,17 +340,19 @@ builds one before any agent starts: a runner that cannot posts nothing and repor
 ("the agent sandbox (bubblewrap) could not be set up on this runner: <the reason>").
 Each sandbox is bounded as a whole -- memory, the files it writes included, and tasks --
 by a cgroup v2 scope of its own, and `_sandbox_run.py` reads its `memory.max`,
-`memory.swap.max` (0) and `pids.max` back from the kernel before the agent starts: where
+`memory.swap.max` (0), `pids.max` and `memory.oom.group` (1: an OOM kill takes the whole
+sandbox, which then exits 137) back from the kernel before the agent starts: where
 they do not hold it refuses, so **a runner without every item below reviews nothing**. Check each by hand (`preflight.sh`'s `[agent sandbox]` runs the
 same checks):
 
 | needs | check | fix |
 |---|---|---|
 | cgroup v2, the unified hierarchy alone | `stat -fc %T /sys/fs/cgroup` prints `cgroup2fs` | boot the host with `systemd.unified_cgroup_hierarchy=1`; a v1 or hybrid host cannot be fixed from inside a container |
-| systemd 249 or later, as the user manager of the runner's user | `systemctl --version` (first line); `systemctl --user show-environment` answers | a newer distribution, with a user D-Bus (`dbus-user-session` on Debian and Ubuntu); the runner's `.env` needs `XDG_RUNTIME_DIR=/run/user/<uid>` so `systemd-run --user` finds the manager |
-| that manager delegated the memory and pids controllers | `cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers` lists `memory` and `pids` | systemd 249+ delegates both by default; otherwise a `user@.service` drop-in with `Delegate=memory pids` |
+| systemd 253 or later (a scope's `OOMPolicy=kill`: an OOM kill takes the whole sandbox), as the user manager of the runner's user | `systemctl --version` (first line); `systemctl --user show-environment` answers | a newer distribution, with a user D-Bus (`dbus-user-session` on Debian and Ubuntu); the runner's `.env` needs `XDG_RUNTIME_DIR=/run/user/<uid>` so `systemd-run --user` finds the manager |
+| that manager delegated the memory and pids controllers | `cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers` lists `memory` and `pids`; `preflight.sh` shows it by opening a bounded sandbox, whose `_sandbox_run.py` reads the limits back | systemd 249+ delegates both by default; otherwise a `user@.service` drop-in with `Delegate=memory pids` |
 | linger, so that manager runs with no login session (the runner is a service) | `loginctl show-user "$(id -un)" -p Linger` prints `Linger=yes` (or `/var/lib/systemd/linger/<user>` exists) | `sudo loginctl enable-linger <user>` |
-| `bwrap` (bubblewrap) 0.4 or later, `unshare` and `prlimit` (util-linux), `systemd-run` on `PATH` | `bwrap --version; unshare --version; prlimit --version; systemd-run --version` | install them |
+| `bwrap` (bubblewrap) 0.4 or later, `unshare` (util-linux), `systemd-run` on `PATH` | `bwrap --version; unshare --version; systemd-run --version` | install them |
+| git 2.38 or later (`fetch.sh` asks `git merge-tree --write-tree` whether the PR still merges into its base) | `git merge-tree --write-tree HEAD HEAD` in the checkout succeeds | install a newer git |
 | unprivileged user namespaces | `unshare -Urm true` succeeds | `kernel.unprivileged_userns_clone=1` where that sysctl exists; `kernel.apparmor_restrict_unprivileged_userns=0` on Ubuntu 24.04 and later; in a container, a seccomp profile that permits `clone`/`unshare` of a user namespace (Docker's default does not) |
 
 A Docker container (srdc-24) meets the cgroup rows only on a cgroup v2 host and with a
@@ -361,9 +363,13 @@ The limits, each a `.env` variable: memory of the whole sandbox, the agent's tmp
 included (`ATOM_SANDBOX_MEMORY`, default 8 GiB); its tasks (`ATOM_SANDBOX_TASKS`,
 default 1024); the one tmpfs that holds everything it can write -- its `/tmp`, its
 `$HOME` and its own directory, copied in before and back after (`ATOM_SANDBOX_FS`,
-default 2 GiB); and, per process, address space (`ATOM_SANDBOX_AS`, default 128 GiB: a
-JavaScript runtime reserves far more than it uses) and the size of one file
-(`ATOM_SANDBOX_FSIZE`, default 2 GiB). Raise one if the agent cannot start under it.
+default 2 GiB). There is no per-process limit besides: the memory bound covers every
+process of the sandbox, the tmpfs's pages included, and the tmpfs every file it can
+write. `selftest.sh`'s `[sandbox bounds]` (`_bounds_test.sh`) shows each enforced in a
+real sandbox: past the memory bound the agent is OOM-killed, past the task bound a fork
+gets `EAGAIN`, past the tmpfs a write gets `ENOSPC`, a tmpfs larger than the memory
+bound cannot be filled past it, and a double-forked process does not outlive the
+sandbox. Raise a bound if the agent cannot start under it.
 
 The agent program and its configuration must be readable inside it. The sandbox sees
 the system directories (`/usr /bin /sbin /lib* /etc`), the repository, the run's trees
@@ -383,8 +389,9 @@ login, runner `.env` or runner credential, and its environment holds only the mo
 backend's variables, locale, proxy and `PATH` -- plus, in a live review, the run's
 read-only job token (`ATOM_AGENT_GH_TOKEN`) for the CI runs and PR state K1 and K5
 read; a replay's agents get none. Its time limit is enforced inside it, and nothing it
-started outlives it: `run_one.sh` checks each phase's sandboxes are gone before it
-reads a byte they wrote, and a check that cannot tell counts as one still running.
+started outlives it: every process is in the sandbox's pid namespace, which the kernel
+empties, killing and reaping each one, before the sandbox returns; and none of them
+had the host's copy of its directory in reach, only the tmpfs copied back after.
 What an agent prints goes to a file under the run's `.sandbox/`, never to the job log,
 where a line could be a workflow command. It still shares the host's network -- the model backend is on
 it -- so it can reach GitHub anonymously and any service on the host's loopback, and

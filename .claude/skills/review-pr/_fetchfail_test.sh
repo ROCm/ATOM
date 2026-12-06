@@ -1,54 +1,78 @@
 #!/usr/bin/env bash
 # Drive run_one.sh's fetch_work (_run_lib.sh, which run_one.sh sources) with fetch.sh and
-# gh stubbed, and assert that a spent GitHub quota is named as such and said out loud.
+# gh stubbed, and assert that a spent GitHub quota -- as GitHub's /rate_limit reports it,
+# never as fetch.sh's output words it -- is named as such, and that fetch.sh is handed the
+# WORK dir the run made. Exit 0 when every case holds.
 set -uo pipefail
 S="$1"; T=$(mktemp -d)
 {
   echo 'set -e'
   printf '. %q\n' "$S/_run_lib.sh"
-  echo 'say() { echo "$*"; }'
-  echo 'fail() { local c=$1 x=$2; shift 2; say "$*"; printf "%s\t%s\n" "$c" "$*" > "$STATUS"; exit "$x"; }'
+  echo 'say() { :; }'
+  # The class, the message and the run's WORK dir, each in a file of its own.
+  echo 'fail() { printf "%s" "$W" > "$T/W"; printf "%s" "$1" > "$T/class"; shift 2; printf "%s" "$*" > "$T/message"; exit 1; }'
   echo 'fetch_work'
 } > "$T/region.sh"
 
-mkdir -p "$T/skill"; printf '#!/usr/bin/env bash\necho "GraphQL: API rate limit already exceeded for user ID 1."\nexit 1\n' > "$T/skill/fetch.sh"
-export SKILL="$T/skill" PROJ="$T" GH_FALLBACK_TOK="" PR=1 REPO=x/y STATUS="$T/status"
+mkdir -p "$T/skill" "$T/bin"
+# fetch.sh: writes where it was told to, then fails (FETCH_RC) -- and says "rate limit"
+# whatever the cause, which must decide nothing.
+printf '#!/usr/bin/env bash\necho "API rate limit exceeded"\nprintf %%s "$REVIEW_WORK" > "%s/told"\nexit "${FETCH_RC:-1}"\n' "$T" \
+  > "$T/skill/fetch.sh"
+export SKILL="$T/skill" PROJ="$T" GH_FALLBACK_TOK="" PR=1 REPO=x/y T
 fails=0
+RESET=$(( $(date +%s) + 900 ))
 
-_run() { out=$(PATH="$1:$PATH" bash "$T/region.sh" 2>&1); rc=$?; }
-_want() { printf '%s\n' "$out" | grep -q "$1" || { echo "  ❌ $2"; fails=1; }; }
-_deny() { printf '%s\n' "$out" | grep -q "$1" && { echo "  ❌ $3"; fails=1; }; }
+limits() {  # <core limit> <core remaining> <graphql limit> <graphql remaining> <reset or "">
+  # gh stub: `gh api rate_limit --jq <path>` answers each path GitHub's JSON would.
+  { echo '#!/usr/bin/env bash'
+    echo 'case "$4" in'
+    printf '  .resources.core.limit) echo %s ;;\n' "$1"
+    printf '  .resources.core.remaining) echo %s ;;\n' "$2"
+    printf '  .resources.graphql.limit) echo %s ;;\n' "$3"
+    printf '  .resources.graphql.remaining) echo %s ;;\n' "$4"
+    if [ -n "$5" ]; then printf '  *reset*) echo %s ;;\n' "$5"; else echo '  *reset*) exit 1 ;;'; fi
+    echo 'esac'
+  } > "$T/bin/gh"
+  chmod +x "$T/bin/gh"
+}
+run() {  # the run's WORK dir is made under T, and goes with it
+  rm -f "$T/class" "$T/message" "$T/W" "$T/told"
+  PATH="$T/bin:$PATH" TMPDIR="$T" bash "$T/region.sh" >/dev/null 2>&1
+}
+check() {  # <name> <got> <want>
+  if [ "$2" != "$3" ]; then echo "  ❌ $1: got '$2', want '$3'"; fails=1; fi
+}
+EXAMINED="Nothing about this PR was examined."
 
 # 1) Quota spent, and the refill time is readable: say the minute, not "within the hour".
-mkdir -p "$T/bin"
-printf '#!/usr/bin/env bash\necho $(( $(date +%%s) + 900 ))\n' > "$T/bin/gh"; chmod +x "$T/bin/gh"
-_run "$T/bin"
-[ "$rc" -ne 0 ] || { echo "  ❌ a failed fetch was treated as success"; fails=1; }
-_want "quota for this bot is spent" "the quota was not named"
-_want "refills at .*UTC, in about [0-9]\+ min" "the refill time was not stated as a minute"
-_want "Nothing about this PR was examined" "it did not say the PR went unexamined"
-grep -q "^env" "$STATUS" 2>/dev/null || { echo "  ❌ no classified status was written"; fails=1; }
+limits 5000 0 5000 4000 "$RESET"
+run
+check "a spent quota is the environment's" "$(cat "$T/class")" "env"
+check "and names the minute it refills" "$(cat "$T/message")" \
+  "GitHub's API quota for this bot is spent (the token is fine) -- it refills at $(date -u -d "@$RESET" '+%H:%M UTC'), in about 15 min; re-comment then. $EXAMINED"
+check "fetch.sh was handed a WORK dir the run made" "$(cat "$T/told")" "$(cat "$T/W" 2>/dev/null || echo unset)"
 
 # 2) Quota spent and the refill time cannot be read: the vague form, never a wrong number.
-printf '#!/usr/bin/env bash\nexit 1\n' > "$T/bin/gh"
-_run "$T/bin"
-_want "within the hour" "the fallback wording was lost"
-_deny "in about" "" "an unreadable reset time still produced a number"
+limits 5000 4000 5000 0 ""
+run
+check "an unreadable reset time says within the hour" "$(cat "$T/message")" \
+  "GitHub's API quota for this bot is spent (the token is fine) -- it refills on GitHub's own clock, within the hour; re-comment then. $EXAMINED"
 
-# 2b) A RESTRICTED account, not a throttled one: 60 core with GraphQL at 0 is what GitHub
+# 3) A RESTRICTED account, not a throttled one: 60 core with GraphQL at 0 is what GitHub
 # leaves on an account it has flagged. Telling that person to wait sends them to wait for
 # something that never arrives, so it must be named as the different thing it is.
-printf '#!/usr/bin/env bash\necho "60 0 $(( $(date +%%s) + 900 ))"\n' > "$T/bin/gh"
-_run "$T/bin"
-_want "restricted the account" "a restricted account was reported as throttling"
-_deny "re-comment then" "" "a restricted account was told to simply retry later"
-_want "Nothing about this PR was examined" "it did not say the PR went unexamined"
+limits 60 10 0 0 "$RESET"
+run
+check "a restricted account is named as one, not as throttling" "$(cat "$T/message")" \
+  "GitHub is not throttling this bot, it has restricted the account: an authenticated token gets 5000 API calls an hour and this one is capped at 60 with GraphQL disabled entirely. Waiting will not clear it -- the account needs to be unflagged with GitHub, or the bot needs a different one. $EXAMINED"
 
-# 3) A non-quota failure must keep its generic cause, not be mislabelled a quota.
-printf '#!/usr/bin/env bash\necho "fatal: could not read from remote"\nexit 1\n' > "$T/skill/fetch.sh"
-_run "$T/bin"
-_want "check gh auth/token" "a non-quota failure lost its generic cause"
-_deny "quota for this bot is spent" "" "a non-quota failure was mislabelled a quota"
+# 4) Quota left: whatever fetch.sh printed, the failure keeps its generic cause.
+limits 5000 4999 5000 4999 "$RESET"
+FETCH_RC=3 run
+check "a failure with quota left is not called a quota" "$(cat "$T/message")" \
+  "fetch.sh failed (exit 3), its output is above -- check gh auth/token, network, git and disk on the runner"
+check "and is the environment's" "$(cat "$T/class")" "env"
 
 rm -rf "$T"
-[ "$fails" -eq 0 ] && echo "ok" || echo "FAILED"
+[ "$fails" -eq 0 ] && echo "ok" || { echo "FAILED"; exit 1; }

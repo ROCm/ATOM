@@ -41,6 +41,25 @@ route() {  # <rc> -> the failure class agent_fail picked
 }
 t "a timeout routes to flow" "$(route 124)" "flow"
 t "a backend fault routes to glm" "$(route 1)" "glm"
+t "a sandbox that failed (125) is the runner's, never the backend's" "$(route 125)" "env"
+t "an agent killed at its bounds (137) is the pipeline's, never the backend's" "$(route 137)" "flow"
+
+# None of those is retried: one attempt, whatever ATOM_REVIEW_RETRIES allows. A command
+# that exits with the code stands in for the sandbox; the attempts are its log files.
+attempts() {  # <exit code> -> "<run_agent's rc> <attempts made>"
+  local d; d=$(mktemp -d)
+  { echo 'set -uo pipefail'
+    echo 'say() { :; }'
+    echo 'PROJ=/tmp AGENT_ROOT=/tmp ATOM_REVIEW_RETRIES=3 DEADLINE=$(( $(date +%s) + 3600 ))'
+    lib
+    printf 'rc=0; run_agent probe /dev/null %s/out %s/cause %s/st sh -c "exit %s" || rc=$?\n' \
+      "$d" "$d" "$d" "$1"
+    printf 'n=0; for f in %s/st/*.log; do n=$((n + 1)); done; echo "$rc $n"\n' "$d"
+  } | bash
+  rm -rf "$d"
+}
+t "a sandbox failure is not retried" "$(attempts 125)" "125 1"
+t "a SIGKILL is not retried" "$(attempts 137)" "137 1"
 
 # The line above only proves agent_fail routes a 124 correctly. It says nothing about whether
 # run_agent still PRODUCES a 124 on a timeout -- and if that regresses to a plain 1, every
@@ -110,25 +129,28 @@ t "a real timeout still names the agent timeout" \
 echo "[gate call site]"
 # `python3 _panel.py gate ...` bare under `set -euo pipefail` exits the script on a red
 # gate, so the EXIT trap reports "exited unexpectedly with no classified failure" --
-# while the gate said plainly why. The call site classifies it and quotes that line.
-gate_site() {  # <rc of the gate> -> what the call site reported
+# while the gate said plainly why. The call site classifies it, and the gate's own
+# output is in the log; the gate's stand-in says what a red gate says.
+GATE_SAYS="PANEL NOT VOTED: 2 finding(s) and no verifier ballot"
+gate_site() {  # <rc of the gate> -> "<class or none> <reached collect: yes|no>", and a
+  # line saying so when the log is not exactly the gate's own output
   local W; W=$(mktemp -d)
   { echo 'set -euo pipefail'
     printf 'W=%s\nSKILL=%s\nPROJ=/tmp\n' "$W" "$S"
     lib
     echo 'say() { :; }'
-    echo 'fail() { echo "$1 | $3"; exit 0; }'
-    printf 'python3() { echo "PANEL NOT VOTED: 2 finding(s) and no verifier ballot"; return %s; }\n' "$1"
+    echo 'fail() { printf "%s" "$1" > "$W/class"; exit 0; }'
+    printf 'python3() { [ "$2" = gate ] || return 0; echo %q; return %s; }\n' "$GATE_SAYS" "$1"
     echo 'gate_and_collect'
-    echo 'echo "REACHED-END"'
-  } | bash
+    echo 'touch "$W/collected"'
+  } | bash > "$W/log"
+  printf '%s %s\n' "$(cat "$W/class" 2>/dev/null || echo none)" \
+    "$([ -e "$W/collected" ] && echo yes || echo no)"
+  [ "$(cat "$W/log")" = "$GATE_SAYS" ] || echo "the log is not the gate's output: $(cat "$W/log")"
   rm -rf "$W"
 }
-t "a red gate is reported as a classified failure" \
-  "$(gate_site 1 | grep ' | ' | cut -d'|' -f1 | tr -d ' ')" "flow"
-t "the report quotes the gate's own reason" \
-  "$(gate_site 1 | grep ' | ' | grep -c 'PANEL NOT VOTED: 2 finding')" "1"
-t "a green gate falls through to collect" "$(gate_site 0 | tail -1)" "REACHED-END"
+t "a red gate is a classified failure (flow), its own output in the log" "$(gate_site 1)" "flow no"
+t "a green gate falls through to collect" "$(gate_site 0)" "none yes"
 
 echo "[panel]"
 # The panel is run_one.sh's own run_panel (_run_lib.sh), with the real run_agent,
@@ -136,42 +158,51 @@ echo "[panel]"
 # counts, a majority of seats posts, the verifiers fold a duplicate, a timed-out verifier
 # abstains, every verifier faulting or timing out is classified, a finder that times out
 # or fails its gates is named, and no agent can forge a vote, an input or the verdict,
-# read a credential, or outlive its sandbox.
-_panel_out=$(bash "$S/_panel_test.sh" "$S" 2>&1)
-t "the panel posts on a majority of seats, and no agent can reach what decides it" \
-  "$(printf '%s\n' "$_panel_out" | tail -1)" "ok"
-printf '%s\n' "$_panel_out" | grep -A14 '❌' | sed 's/^/    /' || true
+# read a credential, or outlive its sandbox. It fails, never skips, where no bounded
+# sandbox opens.
+suite() {  # <name> <command...>: green on exit 0; its whole output shown when red
+  local out rc=0; out=$("${@:2}" 2>&1) || rc=$?
+  t "$1" "$rc" "0"
+  [ "$rc" -eq 0 ] || printf '%s\n' "$out"
+}
+suite "the panel posts on a majority of seats, and no agent can reach what decides it" \
+  bash "$S/_panel_test.sh" "$S"
+
+echo "[sandbox bounds]"
+# Each bound is enforced, not only configured: memory past ATOM_SANDBOX_MEMORY is
+# OOM-killed, a fork past ATOM_SANDBOX_TASKS gets EAGAIN, a write past ATOM_SANDBOX_FS gets
+# ENOSPC, the tmpfs's pages are charged to the memory bound, and no process outlives the
+# sandbox. Real sandboxes; on a runner that cannot open one this is red.
+suite "every bound of an agent's sandbox is enforced" bash "$S/_bounds_test.sh" "$S"
+
+echo "[agent root]"
+# Where the agents run: a replay in its own repository, never the checkout; a replay
+# without one runs nothing; a live review in the checkout.
+root_of() {  # <ATOM_REVIEW_HEAD or ''> <make W/repo: 1|0> -> AGENT_ROOT, or "fail <class>"
+  local W; W=$(mktemp -d)
+  [ "$2" = 1 ] && git init -q "$W/repo"
+  { printf 'W=%s\nPROJ=/the/checkout\nATOM_REVIEW_HEAD=%s\n' "$W" "$1"
+    lib
+    echo 'fail() { echo "fail $1"; exit 0; }'
+    echo 'agent_root; echo "$AGENT_ROOT"'
+  } | bash | { read -r got; [ "$got" = "$W/repo" ] && echo "W/repo" || echo "$got"; }
+  rm -rf "$W"
+}
+t "a replay's agents work in its own repository" "$(root_of abc 1)" "W/repo"
+t "a replay without one runs nothing" "$(root_of abc 0)" "fail flow"
+t "a live review's agents work in the checkout, a W/repo notwithstanding" "$(root_of '' 1)" \
+  "/the/checkout"
 
 echo "[watchdog]"
 # The watchdog is the one guard that cannot be tested by running it: `issue_comment` workflows
 # only ever run from the default branch, so GitHub will not execute that job until this merges.
 # Drive the shipping script against a fake API and a fake clock instead.
-wd=$(python3 "$S/watchdog_test.py" 2>&1); wd_rc=$?
-printf '%s
-' "$wd" | grep -E '^  (✅|❌)' || true
-wok=$(printf '%s
-' "$wd" | grep -c '✅' || true)
-wbad=$(printf '%s
-' "$wd" | grep -c '❌' || true)
-ok=$((ok + wok)); bad=$((bad + wbad))
-if [ "$wd_rc" -ne 0 ] && [ "$wbad" -eq 0 ]; then
-  why=$(printf '%s
-' "$wd" | grep -m1 -E 'Error|Traceback|No such file' | sed 's/^ *//' | cut -c1-110)
-  echo "  ❌ watchdog_test.py did not run — ${why:-exit $wd_rc}"; bad=$((bad + 1))
-fi
+suite "watchdog_test.py" python3 "$S/watchdog_test.py"
 
 echo "[queue gate]"
 # Same reason as the watchdog: the gate only runs from the default branch, so GitHub will not
 # execute this until it merges. Drive the shipping script against a fake API and a fixed clock.
-qg=$(python3 "$S/queue_gate_test.py" 2>&1); qg_rc=$?
-printf '%s\n' "$qg" | grep -E '^  (✅|❌)' || true
-qok=$(printf '%s\n' "$qg" | grep -c '✅' || true)
-qbad=$(printf '%s\n' "$qg" | grep -c '❌' || true)
-ok=$((ok + qok)); bad=$((bad + qbad))
-if [ "$qg_rc" -ne 0 ] && [ "$qbad" -eq 0 ]; then
-  why=$(printf '%s\n' "$qg" | grep -m1 -E 'Error|Traceback|No such file' | sed 's/^ *//' | cut -c1-110)
-  echo "  ❌ queue_gate_test.py did not run — ${why:-exit $qg_rc}"; bad=$((bad + 1))
-fi
+suite "queue_gate_test.py" python3 "$S/queue_gate_test.py"
 
 echo "[notify handoff]"
 # The report job stays quiet when _notify.py says it already spoke, so that flag must mean a
@@ -180,63 +211,21 @@ echo "[notify handoff]"
 # -- and claiming "notified" in any of them would trade a visible failure for a silent one.
 # Two of the four need no network and are checked here; _notify_test.py drives main() over a
 # fake transport for the two that do.
-notified_flag() {  # <status file contents or empty> -> what _notify.py wrote to GITHUB_OUTPUT
+notified_flag() {  # <status file contents or empty> -> whether _notify.py wrote GITHUB_OUTPUT
   local w o; w=$(mktemp -d); o=$(mktemp)
   [ -n "$1" ] && printf '%s\n' "$1" > "$w/.atom-review-status"
   ( cd "$w" && GITHUB_WORKSPACE="$w" GITHUB_OUTPUT="$o" ATOM_BOT_TOKEN= GITHUB_REPOSITORY= \
       python3 "$S/_notify.py" 42 >/dev/null 2>&1 )
-  local n; n=$(grep -c notified "$o" 2>/dev/null || true)   # grep -c exits 1 on zero matches
-  echo "${n:-0}"
+  if [ -s "$o" ]; then echo "wrote"; else echo "nothing"; fi
   rm -rf "$w" "$o"
 }
-t "no status to report claims nothing" "$(notified_flag '')" "0"
-t "a report it could not send claims nothing" "$(notified_flag 'flow\tsomething broke')" "0"
+t "no status to report claims nothing" "$(notified_flag '')" "nothing"
+t "a report it could not send claims nothing" "$(notified_flag 'flow\tsomething broke')" "nothing"
 
 echo "[lost review]"
 # The other end of the watchdog: a review that started and then vanished. Same reason it cannot
 # be exercised here -- the job only runs from the default branch.
-lr=$(python3 "$S/lost_review_test.py" 2>&1); lr_rc=$?
-printf '%s\n' "$lr" | grep -E '^  (✅|❌)' || true
-lok=$(printf '%s\n' "$lr" | grep -c '✅' || true)
-lbad=$(printf '%s\n' "$lr" | grep -c '❌' || true)
-ok=$((ok + lok)); bad=$((bad + lbad))
-if [ "$lr_rc" -ne 0 ] && [ "$lbad" -eq 0 ]; then
-  why=$(printf '%s\n' "$lr" | grep -m1 -E 'Error|Traceback|No such file' | sed 's/^ *//' | cut -c1-110)
-  echo "  ❌ lost_review_test.py did not run — ${why:-exit $lr_rc}"; bad=$((bad + 1))
-fi
-
-echo "[applies.txt recheck]"
-# run_one.sh re-checks `git apply` on the merge-target worktree (checked out at the real BASE_SHA)
-# because fetch.sh's own check ran against PROJECT_ROOT's current checkout instead. That recheck
-# must not clobber a richer diagnosis fetch.sh already wrote -- PR#2705 lost fetch.sh's
-# double-application explanation to the generic "needs a rebase" text this way once already.
-recheck() {  # <git-apply exit code> <applies.txt fetch.sh already wrote> -> final applies.txt
-  local W; W=$(mktemp -d)
-  mkdir -p "$W/merge-target"
-  echo "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" > "$W/merge_target.txt"
-  printf '%s\n' "$2" > "$W/applies.txt"
-  { echo 'set -uo pipefail'
-    printf 'W=%s\n' "$W"
-    lib
-    echo 'say() { :; }'
-    printf 'git() { return %s; }\n' "$1"
-    echo 'applies_recheck'
-    echo 'cat "$W/applies.txt"'
-  } | bash 2>/dev/null
-  rm -rf "$W"
-}
-double_app_msg="STALE: no longer applies to merge target abc -- but this PR was ALREADY
-  MERGED via xyz, and abc is downstream of that merge commit. This
-  is not drift needing a rebase -- it is double-application: ..."
-t "recheck STALE keeps fetch.sh's double-application diagnosis" \
-  "$(recheck 1 "$double_app_msg" | grep -c 'double-application')" "1"
-t "recheck STALE does not also write the generic rebase text over a double-application one" \
-  "$(recheck 1 "$double_app_msg" | grep -c 'needs a rebase,')" "0"
-t "recheck STALE still writes the generic text when fetch.sh's own verdict was generic" \
-  "$(recheck 1 'STALE: no longer applies to merge target abc -- the PR needs a rebase,' \
-     | grep -c 'needs a rebase,')" "1"
-t "recheck APPLIES overwrites with the rechecked-tree message regardless" \
-  "$(recheck 0 "$double_app_msg" | grep -c 'rechecked on the merge-target worktree')" "1"
+suite "lost_review_test.py" python3 "$S/lost_review_test.py"
 
 echo "[GLM health probe]"
 # ANTHROPIC_BASE_URL promises nothing about shape. An on-box OpenAI-compatible GLM answers the
@@ -281,16 +270,18 @@ t "both shapes 500: still aborts (class glm) -- a real backend fault, not a 404"
 # a broken fallback that only fires on the path nobody exercises.
 _rule_ids_consistent() {
   python3 - "$S" <<'PYEOF'
-import inspect, re, sys
+import ast, inspect, sys, textwrap
 sys.path.insert(0, sys.argv[1])
 import triage
-src = inspect.getsource(triage.derive)
+tree = ast.parse(textwrap.dedent(inspect.getsource(triage.derive)))
 emitted = set()
-# hit("family-name", "A1 B2 ...") -- the rule list is the second argument, and rule ids
-# are an uppercase letter run followed by digits, so the fragments a looser pattern
-# picked up (IE, ule) cannot match.
-for m in re.finditer(r"hit\([^)]*?,\s*.((?:[A-Z]+[0-9]+[a-z]?(?: |(?=.)))+).\)", src):
-    emitted |= set(m.group(1).split())
+# hit("family-name", "A1 B2 ..."): the rule ids are the second argument, a constant,
+# space-separated as derive() itself splits them.
+for node in ast.walk(tree):
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "hit" and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)):
+        emitted |= set(node.args[1].value.split())
 missing = sorted(emitted - set(triage.ALL_RULES.split()))
 print("ok" if emitted and not missing else ("empty" if not emitted else "missing:" + ",".join(missing)))
 PYEOF
@@ -337,13 +328,35 @@ _prose='diff --git a/atom/README.md b/atom/README.md
 +instead of calling aiter. with fp8_e8m0 and num_warps
 '
 t "a prose-only diff derives only the text checks" "$(_rules_of "$_prose")" "K1 K2"
+# A replay's pr.diff is `git diff --binary`: a binary patch carries empty lines, which
+# every diff reader here must pass over (an empty line is "in" the string "+-").
+t "an empty line in a diff (a binary patch's) is no added or removed line" \
+  "$(python3 -c '
+import sys; sys.path.insert(0, sys.argv[1]); import triage
+d = "diff --git a/x.png b/x.png\nGIT binary patch\nliteral 3\nKcmZ\n\nliteral 0\n\n"
+print(triage.comment_dominated(d) is None)' "$S" 2>&1)" "True"
 t "prose in a mixed diff feeds no content family" \
   "$(_rules_of "$_kern$_prose")" "$(_rules_of "$_kern")"
-_depth() {  # <diff> -> rules.txt's depth word
-  local d; d=$(mktemp)
-  printf '%s' "$1" > "$d"
-  python3 "$S/triage.py" rules "$d" | sed -n 's/^  depth: \([A-Za-z]*\).*/\1/p'
-  rm -f "$d"
+_depth() {  # <diff> -> the depth rules.json records
+  local d; d=$(mktemp -d)
+  printf '%s' "$1" > "$d/pr.diff"
+  python3 "$S/triage.py" rules "$d/pr.diff" "" "$d/rules.json" >/dev/null
+  python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["depth"])' "$d/rules.json"
+  rm -rf "$d"
+}
+_expanded() {  # <pr.diff> <rule id>... -> "ok" when `expand` emits a body for each, and
+  # every derived rule has one; else what it lacks. From expand_rules' own return value.
+  python3 - "$S" "$@" <<'PYEOF'
+import pathlib, subprocess, sys
+S, diff, want = pathlib.Path(sys.argv[1]), sys.argv[2], set(sys.argv[3:])
+sys.path.insert(0, str(S))
+import triage
+rules = subprocess.run([sys.executable, str(S / "triage.py"), "rules", diff],
+                       capture_output=True, text=True, check=True).stdout
+_, emitted, missing = triage.expand_rules(rules, (S / "rules.md").read_text())
+lacks = sorted(want - set(emitted))
+print("ok" if not lacks and not missing else f"no body for {lacks}, missing {missing}")
+PYEOF
 }
 t "skill code is not Quick" "$(_depth "$_skillcode")" "Standard"
 t "a prose-only diff is Quick" "$(_depth "$_prose")" "Quick"
@@ -358,9 +371,7 @@ t "a Tier-1 diff with a new condition expands STEP4 and all of K1-K10" \
      printf 'diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n@@ -1,2 +1,2 @@\n-    x = 1\n+    if y:\n' \
        atom/model_engine/model_runner.py atom/model_engine/model_runner.py \
        atom/model_engine/model_runner.py atom/model_engine/model_runner.py > "$d/pr.diff"
-     python3 "$S/triage.py" rules "$d/pr.diff" > "$d/rules.txt" 2>/dev/null
-     python3 "$S/triage.py" expand "$d/rules.txt" "$S/rules.md" 2>/dev/null \
-       | grep -c -E '^\*\*STEP4 — |^\*\*K([1-9]|10) — ')" "11"
+     _expanded "$d/pr.diff" STEP4 K1 K2 K3 K4 K5 K6 K7 K8 K9 K10)" "ok"
 
 # J1 (process-env-write), the iron rule: product code under atom/ must not leave the process
 # environment changed. The first positive is the real instance, hi_contract.py's unrestored
@@ -399,8 +410,7 @@ t "a J1 diff expands the J1 body" \
   "$(d=$(mktemp -d)
      printf 'diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n@@ -1,1 +1,2 @@\n+    os.environ.setdefault("ARCH", "gfx950")\n' \
        "$_hi" "$_hi" "$_hi" "$_hi" > "$d/pr.diff"
-     python3 "$S/triage.py" rules "$d/pr.diff" > "$d/rules.txt" 2>/dev/null
-     python3 "$S/triage.py" expand "$d/rules.txt" "$S/rules.md" 2>/dev/null | grep -c '^\*\*J1 — ')" "1"
+     _expanded "$d/pr.diff" J1)" "ok"
 
 # A diff too large for one pass must SAY so, above the findings. Seven consecutive reviews
 # of ATOM#2762 (47 files / 16.6k added) each reported five findings -- the same count a
@@ -451,113 +461,99 @@ t "source lines alone can still exceed the bar"     "$(_cov_mixed 1 600 0 0)" "B
 t "a diff deriving housekeeping rules still expands" \
   "$(d=$(mktemp -d)
      printf 'diff --git a/x.sh b/x.sh\n--- a/x.sh\n+++ b/x.sh\n@@ -0,0 +1,2 @@\n+# TODO fix\n+export ATOM_FOO=1\n' > "$d/pr.diff"
-     python3 "$S/triage.py" rules "$d/pr.diff" > "$d/rules.txt" 2>/dev/null
-     grep -qE 'HK[0-9]' "$d/rules.txt" || { echo NO-HK-DERIVED; exit; }
-     python3 "$S/triage.py" expand "$d/rules.txt" "$S/rules.md" >/dev/null 2>&1
-     echo $?)" "0"
-# Only two of check_prompts.py's checks are drift. run_one reported every
-# refusal as "prompts drifted" and sent the output that named the real one to /dev/null,
-# so the owner was told to regenerate files that were fine. aiter#8255's review aborted
-# that way on 2026-11-19 against prompts that matched SKILL.md verbatim.
-_flow_msg() {  # <python snippet that makes check_prompts fail> -> what run_one would say
-  r=$(mktemp -d); d="$r/.claude/skills/review-pr"
-  mkdir -p "$d" "$r/.github/workflows"
-  cp -r "$S"/. "$d/" 2>/dev/null
-  cp "$S/../../../.github/workflows/atom-review-bot.yml" "$r/.github/workflows/" 2>/dev/null
-  python3 -c "$1" "$d"
-  # The gate run here is run_one.sh's own prompt_gate (_run_lib.sh), not a copy of it: a
-  # test that reimplements the thing it guards passes whatever run_one.sh does.
-  # run_one.sh is `set -euo pipefail`; a harness without it is a different shell, and the
-  # difference is load-bearing here (a grep that matches nothing aborts the script).
-  SKILL="$d" bash -c "set -euo pipefail
+     python3 "$S/triage.py" rules "$d/pr.diff" "" "$d/rules.json" >/dev/null 2>&1
+     hk=$(python3 -c 'import json, sys
+print(" ".join(r for r in json.load(open(sys.argv[1]))["rules"] if r.startswith("HK")))' \
+       "$d/rules.json")
+     if [ -n "$hk" ]; then _expanded "$d/pr.diff" $hk; else echo NO-HK-DERIVED; fi)" "ok"
+# check_prompts.py refusing stops the run as `flow`, and its whole output -- which names
+# the check that refused -- is in the log. run_one used to report every refusal as
+# "prompts drifted" and send the output that named the real one to /dev/null, so the
+# owner was told to regenerate files that were fine (aiter#8255, 2026-11-19, against
+# prompts that matched SKILL.md verbatim). Each harness runs run_one.sh's own
+# prompt_gate (_run_lib.sh), or preflight.sh's preflight_prompts, never a copy.
+_gate() {  # <skill dir>: _gate_res "<class> <exit code>" or "passed", _gate_err the log,
+  # _gate_msg the failure's message
+  local o; o=$(mktemp -d)
+  SKILL="$1" bash -c "set -euo pipefail
 . '$S/_run_lib.sh'
-fail(){ printf '%s\n' \"\$3\"; exit \"\$2\"; }
-prompt_gate" 2>/dev/null
-  rm -rf "$r"
+fail(){ printf '%s' \"\$1 \$2\" > '$o/f'; printf '%s' \"\$3\" > '$o/m'; exit \"\$2\"; }
+prompt_gate" 2>"$o/err" >/dev/null
+  _gate_res=$(cat "$o/f" 2>/dev/null || echo "passed")
+  _gate_err=$(cat "$o/err"); _gate_msg=$(cat "$o/m" 2>/dev/null)
+  rm -rf "$o"
 }
-# These stand-ins model an early crash, before any ❌ was printed. An empty reason is the
-# very thing this block exists to remove, so it falls back to the last output line.
-_flow_raw() {  # <python body for a stand-in check_prompts> -> what run_one would say
-  d=$(mktemp -d); printf '%s\n' "$1" > "$d/check_prompts.py"
-  # run_one.sh is `set -euo pipefail`; a harness without it is a different shell, and the
-  # difference is load-bearing here (a grep that matches nothing aborts the script).
-  # The block's headline behaviour is the dump: it keeps check_prompts' output instead of
-  # discarding it. A harness that sends stderr to /dev/null cannot see that, so deleting
-  # the dump kept the suite green. FLOW_ERR makes it readable without a third harness --
-  # the pin test above counts the harnesses by their `set -euo pipefail` line.
-  SKILL="$d" bash -c "set -euo pipefail
-. '$S/_run_lib.sh'
-fail(){ printf '%s\n' \"\$3\"; exit \"\$2\"; }
-prompt_gate" 2>"${FLOW_ERR:-/dev/null}"
-  rm -rf "$d"
+_stand_in() {  # <python body> -> a skill dir whose check_prompts.py is that stand-in
+  local d; d=$(mktemp -d); printf '%s\n' "$1" > "$d/check_prompts.py"; echo "$d"
 }
-# The two harnesses above hand-copy run_one.sh's shell options. If run_one gains or loses
-# one, they silently go on testing a shell that no longer exists -- which is how the grep
-# abort above survived a green suite. Pin them to the real line.
-t "the harness runs the block under run_one's own shell options" \
-  "$(grep -c '^set -euo pipefail$' "$S/run_one.sh")$(grep -c 'bash -c "set -euo pipefail$' "$S/selftest.sh")" "12"
-
-t "a crash with a message reports the message" \
-  "$(_flow_raw 'import sys
-print("Traceback: boom", file=sys.stderr)
-raise SystemExit(1)' | grep -c 'Traceback: boom')" "1"
-t "and a crash with no output still says something" \
-  "$(_flow_raw 'raise SystemExit(7)' | grep -c 'run it by hand')" "1"
-# The two halves of the headline behaviour: the notice quotes at most the first three ❌,
-# and the whole output -- context lines and the ❌ past the third included -- is kept on
-# stderr instead of going to /dev/null. Neither was covered, so deleting the dump or
-# narrowing `grep -m3` to `-m1` left the suite green.
 _FOUR_BAD='print("check_prompts: 14 checks")
 print("❌ one")
 print("❌ two")
 print("❌ three")
 print("❌ four")
-raise SystemExit(1)'
-_flow_err=$(mktemp)
-t "the notice quotes the first three ❌ lines" \
-  "$(FLOW_ERR="$_flow_err" _flow_raw "$_FOUR_BAD")" \
-  "check_prompts.py refused: ❌ one;❌ two;❌ three"
-t "and the output the notice dropped is kept on stderr" \
-  "$(grep -c -e 'check_prompts: 14 checks' -e '❌ four' "$_flow_err")" "2"
-rm -f "$_flow_err"
-# preflight.sh carries a hand-copy of that fallback, and an owner runs preflight when
-# paged -- the one moment the reason has to be there. It had no coverage at all, so the
-# empty reason this change removes could come back in the copy while run_one's original
-# stayed pinned by the cases above. Same treatment: preflight.sh's own preflight_prompts
-# (_run_lib.sh), run, never reimplemented here.
-_pf_gate() {  # <python body for a stand-in check_prompts> -> what preflight would print
-  d=$(mktemp -d); printf '%s\n' "$1" > "$d/check_prompts.py"
-  # preflight.sh is `set -uo pipefail` -- NOT -e, unlike run_one. The difference is the
-  # whole point of running its own function under its own options: pipefail is what makes
-  # the no-match grep fail, and the absence of -e is what keeps the script alive to use the
-  # fallback.
-  ok=0 bad=0 bash -c "set -uo pipefail
-. '$S/_run_lib.sh'
-preflight_prompts '$d'" 2>/dev/null
-  rm -rf "$d"
+raise SystemExit(4)'
+_gate "$(_stand_in "$_FOUR_BAD")"
+t "a refusal stops the run as flow" "$_gate_res" "flow 4"
+t "and its whole output is in the log" "$_gate_err" \
+  "$(printf 'check_prompts: 14 checks\n❌ one\n❌ two\n❌ three\n❌ four')"
+t "and the failure says where to read it" "$_gate_msg" \
+  "check_prompts.py refused; which check, and why, is its output just above (exit 4)"
+_gate "$(_stand_in 'raise SystemExit(7)')"
+t "a refusal with no output still says something" "$_gate_msg" \
+  "check_prompts.py refused; which check, and why, is its output just above (exit 7)"
+_gate "$(_stand_in 'import sys
+print("Traceback: boom", file=sys.stderr)
+raise SystemExit(1)')"
+t "a crash's traceback is in the log" "$_gate_err" "Traceback: boom"
+
+_real() {  # <python snippet run on a copy of the skill> -> that copy's skill dir
+  local r d; r=$(mktemp -d); d="$r/.claude/skills/review-pr"
+  mkdir -p "$d" "$r/.github/workflows"; cp -r "$S"/. "$d/" 2>/dev/null
+  cp "$S/../../../.github/workflows/"*.y*ml "$r/.github/workflows/" 2>/dev/null
+  python3 -c "$1" "$d"
+  echo "$d"
 }
-t "preflight says something when check_prompts prints nothing" \
-  "$(_pf_gate 'raise SystemExit(7)' | grep -c 'no output; run it by hand')" "1"
-t "and preflight names the check that actually refused" \
-  "$(_pf_gate 'print("\u274c ATOM_RUN_BUDGET=9300s does not fit the review job'"'"'s 9000s cap")
-raise SystemExit(1)' | awk '/ATOM_RUN_BUDGET=9300s/{n++} tolower($0)~/drift/{d++} END{print n+0 ":" d+0}')" "1:0"
-# The harness above hand-copies preflight's shell options, as the two run_one harnesses do
-# for run_one's. Pin it to the real line for the same reason.
-t "the preflight harness runs under preflight's own shell options" \
-  "$(grep -c '^set -uo pipefail$' "$S/preflight.sh")$(grep -c 'bash -c "set -uo pipefail$' "$S/selftest.sh")" "11"
-t "a drifted prompt is reported as drift" \
-  "$(_flow_msg '
+_gate "$(_real 'pass')"
+t "the real check_prompts passes on this tree" "$_gate_res" "passed"
+_gate "$(_real '
 import pathlib,sys
 p = pathlib.Path(sys.argv[1], "prompts/worker.md")
 p.write_text(p.read_text().replace("**Output rules (strictly enforced):**", "**Output rules:**", 1))
-' | grep -c DRIFTED)" "1"
-t "and a refusal that is not drift is not called drift" \
-  "$(_flow_msg '
+')"
+t "a drifted prompt stops the run" "$_gate_res" "flow 4"
+# The old gate here forbade any other workflow from using the review runner's label, to
+# prop up a box_busy() that counted only its own runs. That ban cost every review in a repo
+# the day one landed (aiter#8255). What has to hold instead is that watchdog watches the
+# label the job actually runs on.
+_gate "$(_real '
 import pathlib,sys
-p = pathlib.Path(sys.argv[1], "check_prompts.py")
-p.write_text(p.read_text().replace("def check_fail_classes():",
-    "def check_fail_classes():\n    print(\"\\u274c run budget fits the job cap: FORCED\"); return 1\n    # o", 1))
-' | awk '/refused: ❌ run budget fits the job cap: FORCED/{n++} tolower($0)~/drift/{d++} END{print n+0 ":" d+0}')" "1:0"
+p = pathlib.Path(sys.argv[1], "watchdog.py")
+p.write_text(p.read_text().replace("RUNNER_LABEL = \"atom-bot\"", "RUNNER_LABEL = \"wrong-box\"", 1))
+')"
+t "a watchdog watching another label than the review job's stops the run" "$_gate_res" "flow 4"
+# A grant of pull-requests write would put a second token with that reach in the job.
+_gate "$(_real 'import pathlib, sys
+p = pathlib.Path(sys.argv[1]).parents[2] / ".github/workflows/atom-review-bot.yml"
+p.write_text(p.read_text().replace("pull-requests: read", "pull-requests: write", 1))')"
+t "a workflow that grants pull-requests write stops the run" "$_gate_res" "flow 4"
+# A run budget past the job's cap: the job is killed mid-agent with no classified status.
+_gate "$(_real 'import pathlib, sys
+p = pathlib.Path(sys.argv[1]).parents[2] / ".github/workflows/atom-review-bot.yml"
+p.write_text(p.read_text().replace("timeout-minutes: 150", "timeout-minutes: 100", 1))')"
+t "a run budget that does not fit the review job's cap stops the run" "$_gate_res" "flow 4"
+
+# preflight.sh's own preflight_prompts: an owner runs preflight when paged, the one moment
+# the reason has to be there. Red with all check_prompts said, and counted.
+_pf_gate() {  # <skill dir> -> what preflight prints, then the counts
+  ok=0 bad=0 bash -c "set -uo pipefail
+. '$S/_run_lib.sh'
+preflight_prompts '$1'
+echo \"ok=\$ok bad=\$bad\"" 2>/dev/null
+}
+t "preflight shows a refusal whole, and counts it" "$(_pf_gate "$(_stand_in "$_FOUR_BAD")")" \
+  "$(printf '  ❌ check_prompts.py refused (exit 4); what it said:\ncheck_prompts: 14 checks\n❌ one\n❌ two\n❌ three\n❌ four\nok=0 bad=1')"
+t "and says so when check_prompts prints nothing" "$(_pf_gate "$(_stand_in 'raise SystemExit(7)')")" \
+  "$(printf '  ❌ check_prompts.py refused (exit 7); what it said:\n\nok=0 bad=1')"
 
 # The pollution case needs REAL skill prose, not a one-line stand-in: a synthetic hunk
 # trips no family and the test passes with the filter removed -- it did, until this was
@@ -573,14 +569,14 @@ t "skill prose does not pollute a real-code diff" \
 # aborted inside the pipeline before the classification could run, and the exit trap wrote a
 # status file while printing nothing. "Check gh auth/token" would also have been the wrong
 # advice: the token was fine and a quota was empty, which resets on a clock.
-t "a dead fetch names the cause the runner can act on" \
-  "$(bash "$S/_fetchfail_test.sh" "$S" 2>&1 | tail -1)" "ok"
+suite "a dead fetch names the cause the runner can act on" bash "$S/_fetchfail_test.sh" "$S"
 
 # A replay must not hand its agents the answer: the repository they work in holds only what
 # the replayed head and the base tip of that time reach -- no later main, no branch carrying
-# the fix, no tag, no FETCH_HEAD -- and the skill without its regression cases.
-t "a replay's agents get a repository of that time alone" \
-  "$(bash "$S/_replay_test.sh" "$S" 2>&1 | tail -1)" "ok"
+# the fix, no tag, no FETCH_HEAD -- and the skill without its regression cases. And whether
+# the PR merges into its merge target is git's merge of the two commits, live or replayed.
+suite "a replay's agents get a repository of that time alone; applies is git's merge" \
+  bash "$S/_replay_test.sh" "$S"
 
 # check_prompts must work outside a git checkout. It asked git for the repo root, and
 # `git rev-parse --show-toplevel` prints an empty string when there is no repo -- making
@@ -615,26 +611,6 @@ _budget_pair() {  # <agent> <budget> -> rc of run_one's precondition
   ( ATOM_AGENT_TIMEOUT=$1 ATOM_RUN_BUDGET=$2 \
     timeout 20 bash "$S/run_one.sh" 0 x/y >/dev/null 2>&1; echo $? )
 }
-# The old gate here forbade any other workflow from using the review runner's label, to
-# prop up a box_busy() that counted only its own runs. That ban cost every review in a repo
-# the day one landed (aiter#8255). What has to hold instead is that watchdog watches the
-# label the job actually runs on -- checked on its own, because a watchdog whose behaviour
-# tests also fail would hide whether this gate still bites.
-_label_gate() {  # <RUNNER_LABEL to plant> -> does check_prompts refuse?
-  r=$(mktemp -d); d="$r/.claude/skills/review-pr"
-  mkdir -p "$d" "$r/.github/workflows"; cp -r "$S"/. "$d/" 2>/dev/null
-  cp "$S/../../../.github/workflows/"*.y*ml "$r/.github/workflows/" 2>/dev/null
-  python3 -c '
-import pathlib, re, sys
-p = pathlib.Path(sys.argv[1], "watchdog.py")
-p.write_text(re.sub(r"^RUNNER_LABEL = .[^\"]+.$", "RUNNER_LABEL = \"%s\"" % sys.argv[2],
-                    p.read_text(), count=1, flags=re.M))' "$d" "$1"
-  out=$(python3 "$d/check_prompts.py" 2>&1 | grep -c "is not the review job.s label")
-  rm -rf "$r"
-  printf '%s\n' "$out"
-}
-t "a watchdog watching the wrong label is refused" "$(_label_gate wrong-box)" "1"
-t "and the right one is not" "$(_label_gate atom-bot)" "0"
 
 t "a per-agent timeout that starves the refuter is refused" "$(_budget_pair 5400 7200)" "2"
 
@@ -665,16 +641,8 @@ echo "[publish]"
 # so its absence is reported out loud rather than passed over: a check that did not run is
 # not a check that passed, and it is counted red in neither direction here, it is SAID.
 if python3 -c "import pytest" 2>/dev/null; then
-  pt=$(cd "$S" && python3 -m pytest _publish_test.py -q 2>&1); pt_rc=$?
-  n=$(printf '%s\n' "$pt" | grep -oE '[0-9]+ passed' | grep -oE '^[0-9]+' || echo 0)
-  if [ "$pt_rc" -eq 0 ]; then
-    echo "  ✅ _publish_test.py: ${n:-0} passed (--post closure, GitHub-decided anchors + permalinks, nothing half-posted)"
-    ok=$((ok + 1))
-  else
-    printf '%s\n' "$pt" | grep -E '^(FAILED|ERROR)' | sed 's/^/  ❌ /' || true
-    echo "  ❌ _publish_test.py failed — run: python3 -m pytest $S/_publish_test.py"
-    bad=$((bad + 1))
-  fi
+  suite "_publish_test.py (--post closure, GitHub-decided anchors + permalinks, nothing half-posted)" \
+    python3 -m pytest -q -p no:cacheprovider "$S/_publish_test.py"
 else
   echo "  ⏭️  _publish_test.py NOT RUN — no pytest on this box. The --post closure, the"
   echo "      anchoring rule (GitHub-decided, permalinks) and the no-half-post rule are"
@@ -688,16 +656,8 @@ echo "[notify decision]"
 # these pytest cases. Same rule as the publish block: run from here so the suite cannot sit
 # as a file nobody executes, and a missing pytest is said out loud, not skipped into silence.
 if python3 -c "import pytest" 2>/dev/null; then
-  pt=$(cd "$S" && python3 -m pytest _notify_test.py -q 2>&1); pt_rc=$?
-  n=$(printf '%s\n' "$pt" | grep -oE '[0-9]+ passed' | grep -oE '^[0-9]+' || echo 0)
-  if [ "$pt_rc" -eq 0 ]; then
-    echo "  ✅ _notify_test.py: ${n:-0} passed (created/redirected/empty-2xx/raising transports -> notified only on landing)"
-    ok=$((ok + 1))
-  else
-    printf '%s\n' "$pt" | grep -E '^(FAILED|ERROR)' | sed 's/^/  ❌ /' || true
-    echo "  ❌ _notify_test.py failed — run: python3 -m pytest $S/_notify_test.py"
-    bad=$((bad + 1))
-  fi
+  suite "_notify_test.py (created/redirected/empty-2xx/raising transports -> notified only on landing)" \
+    python3 -m pytest -q -p no:cacheprovider "$S/_notify_test.py"
 else
   echo "  ⏭️  _notify_test.py NOT RUN — no pytest on this box. The notified-only-on-landing"
   echo "      decision is unverified here."

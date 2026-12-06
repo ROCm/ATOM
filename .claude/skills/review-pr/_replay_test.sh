@@ -74,5 +74,34 @@ files_of() {  # <ATOM_REVIEW_HEAD or ''> -> whether gh was asked and pr_files.js
 }
 check "a replay asks GitHub for no file list" "$(files_of "$HEAD")" "gh:no list:no"
 check "a live review does" "$(files_of '')" "gh:asked list:yes"
+
+# Whether the PR still merges into its merge target is git's own merge of the two commits
+# (applies_check), the same question live and in a replay: a binary file the diff text
+# cannot carry, and the checkout's own working tree, change nothing.
+Q="$T/merge"; mkdir -p "$Q"; g "$Q" init -q -b main
+printf 'a\nb\nc\n' > "$Q/t.py"; printf '\x89PNG\x00\x01' > "$Q/i.png"; g "$Q" add -A; g "$Q" commit -q -m base
+g "$Q" checkout -q -b pr; printf 'a\nB\nc\n' > "$Q/t.py"; printf '\x89PNG\x00\x02' > "$Q/i.png"
+g "$Q" commit -q -am pr; QPR=$(g "$Q" rev-parse HEAD)
+g "$Q" checkout -q main; printf 'z\n' > "$Q/other.py"; g "$Q" add -A; g "$Q" commit -q -m later
+QCLEAN=$(g "$Q" rev-parse HEAD)
+g "$Q" checkout -q -b conf; printf 'a\nX\nc\n' > "$Q/t.py"; g "$Q" commit -q -am conflict
+QCONF=$(g "$Q" rev-parse HEAD)
+g "$Q" checkout -q main; g "$Q" merge -q --no-ff -m merged pr; QM=$(g "$Q" rev-parse HEAD)
+g "$Q" commit -q --allow-empty -m after; QAFTER=$(g "$Q" rev-parse HEAD)
+printf 'junk\n' > "$Q/t.py"   # the checkout's working tree, dirty: it must not matter
+applies_of() {  # <base> <head> [merge commit] -> applies.json's applies and merged_into_base
+  local w; w=$(mktemp -d "$T/ap.XXXX")
+  { printf 'WORK=%s\nPROJECT_ROOT=%s\nBASE_SHA=%s\nHEAD_SHA=%s\nMERGE_SHA=%s\n' "$w" "$Q" "$1" "$2" "${3:-}"
+    printf '. %q\napplies_check >/dev/null\n' "$S/_fetch_lib.sh"
+  } | bash
+  python3 -c 'import json, sys; f = json.load(open(sys.argv[1])); print(f["applies"], f["merged_into_base"])' "$w/applies.json"
+}
+check "a head that merges cleanly, a binary change and a dirty checkout notwithstanding, applies" \
+  "$(applies_of "$QCLEAN" "$QPR")" "True False"
+check "a head that conflicts with the merge target is stale" "$(applies_of "$QCONF" "$QPR")" "False False"
+check "a commit git cannot read is no answer, not stale" \
+  "$(applies_of "$QCLEAN" eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee)" "None False"
+check "a PR already merged into the merge target applies, and says it is merged" \
+  "$(applies_of "$QAFTER" "$QPR" "$QM")" "True True"
 rm -rf "$T"
-[ "$fails" -eq 0 ] && echo "ok" || echo "FAILED"
+[ "$fails" -eq 0 ] && echo "ok" || { echo "FAILED"; exit 1; }

@@ -16,38 +16,25 @@
 . "$(dirname "${BASH_SOURCE[0]}")/_sandbox.sh"
 
 # Fail fast if check_prompts.py refuses. Drift is two of its checks; the rest guard the
-# wiring around the review -- the fail classes, the run budget, OWNERS, the runner label,
-# _publish.py's permission closure, where it anchors. Reporting
-# every one of them as "prompts drifted" -- with the output that named the real one sent
-# to /dev/null -- sends the owner to regenerate files that were never the problem. It
-# happened: aiter#8255's review aborted on 2026-11-19 with that message against a tree
-# whose prompts were verbatim-identical to SKILL.md.
+# wiring around the review -- the run budget, OWNERS, the runner label, the workflow's
+# grants. Its whole output goes to the log, where it names the check that refused (it
+# happened: aiter#8255's review aborted on 2026-11-19 with "prompts drifted" against a
+# tree whose prompts were verbatim-identical to SKILL.md, the real reason sent to
+# /dev/null); the failure says where to read it, and nothing here reads it.
 prompt_gate() {
-  _cp_out="$(python3 "$SKILL/check_prompts.py" 2>&1)" || {
-    printf '%s\n' "$_cp_out" >&2
-    # Both greps `|| true`: this script runs under `set -euo pipefail`, where a grep that
-    # matches nothing fails the whole pipeline and takes the assignment -- and the script --
-    # with it. That is the case these lines exist for, so without it the fallback below is
-    # unreachable and the run dies with no classified status at all, which is the failure
-    # this block was written to end.
-    _why="$(printf '%s' "$_cp_out" | grep -m3 '^❌' | tr '\n' ';' | sed 's/;$//' || true)"
-    # A crash before any check prints a traceback and no ❌. If a later crash follows a
-    # reported check failure, keep that ❌ as the reason; otherwise use the last output line.
-    [ -n "$_why" ] || _why="$(printf '%s' "$_cp_out" | grep -v '^$' | tail -1 || true)"
-    fail flow 4 "check_prompts.py refused: ${_why:-no output; run it by hand}"
-  }
+  python3 "$SKILL/check_prompts.py" >&2 \
+    || fail flow 4 "check_prompts.py refused; which check, and why, is its output just above (exit $?)"
 }
 
-# preflight.sh's check_prompts line: green, or red with what it said. Same fallback as
-# prompt_gate: a refusal with no output at all, or with only blank lines (`raise
-# SystemExit(7)`), used to print "refused:" and then nothing. Counts in ok / bad.
+# preflight.sh's check_prompts line: green, or red with all it said. Counts in ok / bad.
 preflight_prompts() {  # <skill dir>
-  if _cp="$(python3 "$1/check_prompts.py" 2>&1)"; then echo "  ✅ check_prompts.py passes (prompts verbatim, guards wired)"; ok=$((ok+1));
+  local rc=0 out
+  out="$(python3 "$1/check_prompts.py" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    echo "  ✅ check_prompts.py passes (prompts verbatim, guards wired)"; ok=$((ok+1))
   else
-    _why="$(printf '%s\n' "$_cp" | grep -m3 '^❌' || true)"
-    [ -n "$_why" ] || _why="$(printf '%s\n' "$_cp" | grep -v '^$' | tail -3 || true)"
-    echo "  ❌ check_prompts.py refused:"
-    printf '%s\n' "${_why:-no output; run it by hand}" | sed 's/^/     /'
+    echo "  ❌ check_prompts.py refused (exit $rc); what it said:"
+    printf '%s\n' "$out"
     bad=$((bad+1))
   fi
 }
@@ -114,91 +101,82 @@ glm_probe() {
   fi
 }
 
-# 1) fetch (the skill's own Step-1 fetcher) -> WORK dir, in W.
+# 1) fetch (the skill's own Step-1 fetcher) into a WORK dir made here, W, and named to it
+# (REVIEW_WORK): where the run is is known before fetch.sh says anything.
 fetch_work() {
   say "fetch..."
-  FL="$(mktemp)"
-  # errexit must not win here. A failing fetch used to abort run_one inside this pipeline,
-  # before the classification below could run -- so the log ended mid-sentence after "fetch..."
-  # and the reader was left to guess. Take the status as a value and classify it.
-  set +e
+  W="$(mktemp -d "${TMPDIR:-/tmp}/review-pr-XXXXXX")"
+  # errexit must not win here: a failing fetch is classified below, never an exit with
+  # no status. Its output goes to the log as it is.
+  local rc=0
   if [ -n "$GH_FALLBACK_TOK" ]; then
-    (cd "$PROJ" && GH_TOKEN="$GH_FALLBACK_TOK" GITHUB_TOKEN="$GH_FALLBACK_TOK" bash "$SKILL/fetch.sh" "$PR" "$REPO") 2>&1 | tee "$FL"
+    (cd "$PROJ" && REVIEW_WORK="$W" GH_TOKEN="$GH_FALLBACK_TOK" GITHUB_TOKEN="$GH_FALLBACK_TOK" bash "$SKILL/fetch.sh" "$PR" "$REPO") || rc=$?
   else
-    (cd "$PROJ" && bash "$SKILL/fetch.sh" "$PR" "$REPO") 2>&1 | tee "$FL"
+    (cd "$PROJ" && REVIEW_WORK="$W" bash "$SKILL/fetch.sh" "$PR" "$REPO") || rc=$?
   fi
-  set -e
-  # `|| true` is load-bearing under `set -euo pipefail`: on a dead fetch this grep matches
-  # nothing, exits 1, and pipefail makes the whole substitution fail -- a fatal assignment that
-  # killed run_one here, BEFORE any of the classification below could run.
-  W="$(grep -oE 'WORK=[^[:space:]]+/review-pr-[A-Za-z0-9]+' "$FL" | tail -1 | cut -d= -f2 || true)"
-  if [ -z "$W" ] || [ ! -d "$W" ]; then
-    # Name the cause the runner can act on. "check gh auth/token, network, git and disk" sends
-    # someone hunting a broken credential when the credential is fine and a quota is empty --
-    # that one resets on a clock and the only correct response is to wait and re-run.
-    if grep -qi 'rate limit' "$FL" 2>/dev/null; then
-      rm -f "$FL"
-      # "an hour at most" is not an answer anyone can plan around. GitHub's /rate_limit endpoint
-      # does not itself count against the quota, so the exact refill time is readable even while
-      # the quota is spent -- say the minute, and fall back to the vague form only if it cannot
-      # be read. One line: what is wrong, how long, and that nothing was looked at.
-      _rl=$(GH_TOKEN="$GH_FALLBACK_TOK" GITHUB_TOKEN="$GH_FALLBACK_TOK" \
-        gh api rate_limit --jq '"\(.resources.core.limit) \(.resources.graphql.limit) \([.resources[].reset]|min)"' 2>/dev/null || true)
-      _cl=${_rl%% *}; _gl=$(printf '%s' "$_rl" | cut -d" " -f2); _rs=$(printf '%s' "$_rl" | cut -d" " -f3)
-      _rs=$(printf '%s' "$_rs" | grep -oE '^[0-9]+$' || true)
-      # An authenticated account gets 5000/5000. 60 core with 0 graphql is the profile GitHub
-      # leaves on an account it has restricted, and waiting does not change it -- telling someone
-      # to come back in 40 minutes would send them to wait for something that never arrives.
-      if [ "$_cl" = "60" ] && [ "$_gl" = "0" ]; then
-        fail env 1 "GitHub is not throttling this bot, it has restricted the account: an authenticated token gets 5000 API calls an hour and this one is capped at 60 with GraphQL disabled entirely. Waiting will not clear it -- the account needs to be unflagged with GitHub, or the bot needs a different one. Nothing about this PR was examined."
-      fi
-      if [ -n "$_rs" ]; then
-        _mins=$(( (_rs - $(date +%s) + 59) / 60 )); [ "$_mins" -lt 1 ] && _mins=1
-        fail env 1 "GitHub's API quota for this bot is spent (the token is fine) -- it refills at $(date -u -d "@$_rs" '+%H:%M UTC'), in about ${_mins} min; re-comment then. Nothing about this PR was examined."
-      fi
-      fail env 1 "GitHub's API quota for this bot is spent (the token is fine) -- it refills on GitHub's own clock, within the hour; re-comment then. Nothing about this PR was examined."
-    fi
-    rm -f "$FL"
-    fail env 1 "fetch produced no WORK dir -- check gh auth/token, network, git and disk on the runner"
-  fi
-  rm -f "$FL"
+  [ "$rc" -eq 0 ] || fetch_failed "$rc"
 }
 
-# applies.txt fix: the skill's fetch.sh checks `git apply` against PROJECT_ROOT's worktree but
-# reports it as the merge target; re-check on the merge-target worktree checked out at BASE_SHA.
-applies_recheck() {
-  if [ -d "$W/merge-target" ]; then
-    BASE=$(grep -oE '[0-9a-f]{40}' "$W/merge_target.txt" 2>/dev/null | head -1)
-    if git -C "$W/merge-target" -c core.fileMode=false apply --check "$W/pr.diff" 2>"$W/.err2"; then
-      echo "APPLIES: the diff still applies to merge target $BASE (rechecked on the merge-target worktree)" > "$W/applies.txt"
-    elif grep -q 'double-application' "$W/applies.txt" 2>/dev/null; then
-      # fetch.sh already diagnosed this as double-application: the PR is already merged and
-      # BASE_SHA is downstream of the PR's own merge commit, so re-applying the diff conflicts
-      # by construction -- not drift. That is a fact about commit ancestry (merge commit vs.
-      # BASE_SHA), not about which working tree `git apply --check` ran against, so it still
-      # holds when the recheck (on the correct merge-target tree) also comes back STALE. This
-      # recheck exists to correct WHICH TREE was tested, not to discard a correct, more
-      # specific diagnosis for the generic "needs a rebase" one.
-      say "applies.txt: recheck on merge-target agrees (STALE) -- keeping fetch.sh's double-application diagnosis"
-    else
-      { echo "STALE: no longer applies to merge target $BASE -- the PR needs a rebase,"
-        echo "  and any CI result on it describes a tree that has moved"
-        sed 's/^/  /' "$W/.err2"; } > "$W/applies.txt"
-    fi
+# Where the agents run, AGENT_ROOT. A replay (ATOM_REVIEW_HEAD) runs them in the
+# repository fetch.sh built for it, $W/repo: only the objects of the replayed head, the
+# base tip of that time and the heads its kept reviews read, no remote, no FETCH_HEAD,
+# this skill and REVIEW.md copied in -- nothing of the checkout this runs from (later
+# branches, today's main, the skill's eval cases). A replay without it runs nothing. A
+# live review runs them in the checkout.
+agent_root() {
+  if [ -z "${ATOM_REVIEW_HEAD:-}" ]; then AGENT_ROOT="$PROJ"; return 0; fi
+  [ -d "$W/repo/.git" ] \
+    || fail flow 1 "a replay (ATOM_REVIEW_HEAD) has no repository of its own at $W/repo, so its agents would work in the checkout; nothing ran"
+  AGENT_ROOT="$W/repo"
+}
+
+# rate_limit <jq path>: one number of GitHub's own account of this token's quota, or ''.
+# /rate_limit does not itself count against the quota, so it answers while it is spent.
+rate_limit() {
+  local v
+  v=$(GH_TOKEN="$GH_FALLBACK_TOK" GITHUB_TOKEN="$GH_FALLBACK_TOK" gh api rate_limit --jq "$1" 2>/dev/null) || v=""
+  case "$v" in ''|*[!0-9]*) echo "" ;; *) echo "$v" ;; esac
+}
+
+# Name the cause the runner can act on, from GitHub's quota as GitHub reports it, not from
+# what fetch.sh printed. "check gh auth/token" sends someone hunting a broken credential
+# when the credential is fine and a quota is empty -- that one resets on a clock and the
+# only correct response is to wait and re-run.
+fetch_failed() {  # <fetch.sh's exit code>
+  local cl gl cr gr rs mins
+  cl=$(rate_limit .resources.core.limit); gl=$(rate_limit .resources.graphql.limit)
+  cr=$(rate_limit .resources.core.remaining); gr=$(rate_limit .resources.graphql.remaining)
+  rs=$(rate_limit '[.resources.core.reset, .resources.graphql.reset] | min')
+  # An authenticated account gets 5000/5000. 60 core with 0 graphql is the profile GitHub
+  # leaves on an account it has restricted, and waiting does not change it -- telling someone
+  # to come back in 40 minutes would send them to wait for something that never arrives.
+  if [ "$cl" = 60 ] && [ "$gl" = 0 ]; then
+    fail env 1 "GitHub is not throttling this bot, it has restricted the account: an authenticated token gets 5000 API calls an hour and this one is capped at 60 with GraphQL disabled entirely. Waiting will not clear it -- the account needs to be unflagged with GitHub, or the bot needs a different one. Nothing about this PR was examined."
   fi
+  if [ "$cr" = 0 ] || [ "$gr" = 0 ]; then
+    # Say the minute; the vague form only when the reset time cannot be read.
+    if [ -n "$rs" ]; then
+      mins=$(( (rs - $(date +%s) + 59) / 60 )); [ "$mins" -lt 1 ] && mins=1
+      fail env 1 "GitHub's API quota for this bot is spent (the token is fine) -- it refills at $(date -u -d "@$rs" '+%H:%M UTC'), in about ${mins} min; re-comment then. Nothing about this PR was examined."
+    fi
+    fail env 1 "GitHub's API quota for this bot is spent (the token is fine) -- it refills on GitHub's own clock, within the hour; re-comment then. Nothing about this PR was examined."
+  fi
+  fail env 1 "fetch.sh failed (exit $1), its output is above -- check gh auth/token, network, git and disk on the runner"
 }
 
 # The GLM backend can be slow or time out on a shared box. Give each agent ATOM_AGENT_TIMEOUT
-# (default 2400s / 40min), enforced inside its sandbox (_sandbox.sh). A *timeout* is never
-# retried -- a slow generation is slow on retry too; only a transient failure (dropped
-# connection / 5xx) is retried, up to ATOM_REVIEW_RETRIES (default 2) attempts, requiring a
-# non-empty output file to count the attempt as success.
+# (default 2400s / 40min), enforced inside its sandbox (_sandbox.sh). None of these is
+# retried, each the same on a retry: a *timeout* (124, a slow generation is slow again),
+# the sandbox failing to set up or copy back (125, _sandbox_run.py: the runner's), and a
+# SIGKILL (137: past the sandbox's memory or task bound, or alive past its timeout's
+# TERM). Only a transient failure (dropped connection / 5xx) is retried, up to
+# ATOM_REVIEW_RETRIES (default 2) attempts, requiring a non-empty output file to count the
+# attempt as success.
 run_agent() {  # <label> <prompt-file> <out-file> <cause file> <state dir> <cmd...>
   # The agents of a phase run in background subshells, where a variable set here is lost:
   # why a timeout happened goes to <cause file> for the caller to read. In <state dir>,
-  # attempt n's sandbox describes itself in <n>.info (fd 3, bwrap --info-fd), and what the
-  # agent printed goes to <n>.log: never to the job log, where a line an agent prints
-  # could be a workflow command (::error, ::add-mask, ...).
+  # what attempt n's sandbox and agent printed goes to <n>.log: never to the job log,
+  # where a line an agent prints could be a workflow command (::error, ::add-mask, ...).
   local label="$1" pf="$2" out="$3" cause="$4" st="$5"; shift 5
   local n=0 max="${ATOM_REVIEW_RETRIES:-2}" rc
   mkdir -p "$st"
@@ -214,26 +192,35 @@ run_agent() {  # <label> <prompt-file> <out-file> <cause file> <state dir> <cmd.
       say "$label: not enough run budget left to start an attempt"; return 124
     fi
     n=$((n + 1)); rm -f "$out"
-    (cd "$AGENT_ROOT" && "$@" "$(cat "$pf")" 3>"$st/$n.info" >"$st/$n.log" 2>&1); rc=$?
+    (cd "$AGENT_ROOT" && "$@" "$(cat "$pf")" >"$st/$n.log" 2>&1); rc=$?
     [ "$rc" -eq 0 ] && [ -s "$out" ] && return 0
-    if [ "$rc" -eq 124 ]; then
-      printf 'agent\n' > "$cause"
-      say "$label hit the ${ATOM_AGENT_TIMEOUT}s timeout -- not retrying a timeout"; return 124
-    fi
+    case "$rc" in
+      124) printf 'agent\n' > "$cause"
+           say "$label hit the ${ATOM_AGENT_TIMEOUT}s timeout -- not retrying a timeout"; return 124 ;;
+      125) say "$label: its sandbox failed to set up or copy back ($st/$n.log) -- not retrying"; return 125 ;;
+      137) say "$label was killed (SIGKILL) -- not retrying"; return 137 ;;
+    esac
     if [ "$n" -ge "$max" ]; then say "$label failed after $max attempts (GLM error?)"; return 1; fi
     say "$label attempt $n failed (rc=$rc, transient?); retrying in $((n * 10))s"; sleep $((n * 10))
   done
 }
 
 # Triage an agent failure. A timeout is this pipeline's own budget, not a backend fault, so it
-# routes to flow -- a review that needs longer must never page the model owner.
+# routes to flow -- a review that needs longer must never page the model owner. Nor does a
+# sandbox that failed (the runner's: env) or an agent killed at its bounds (the agent's
+# own resources: flow).
 agent_fail() {  # <label> <rc> <exit-code-for-a-backend-fault>
-  if [ "$2" -eq 124 ]; then
-    if [ "${AGENT_TIMEOUT_CAUSE:-}" = budget ]; then
-      fail flow 6 "the $1 never started: ATOM_RUN_BUDGET=${ATOM_RUN_BUDGET}s for the whole run was already spent. Raising ATOM_AGENT_TIMEOUT makes this refusal fire sooner, not later -- raise the budget and the job's timeout-minutes together"
-    fi
-    fail flow 6 "the $1 did not finish within ATOM_AGENT_TIMEOUT=${ATOM_AGENT_TIMEOUT}s, so the review is withheld (nothing unverified is posted); the backend answered normally -- raise it in the runner .env and re-comment to retry"
-  fi
+  case "$2" in
+    124)
+      if [ "${AGENT_TIMEOUT_CAUSE:-}" = budget ]; then
+        fail flow 6 "the $1 never started: ATOM_RUN_BUDGET=${ATOM_RUN_BUDGET}s for the whole run was already spent. Raising ATOM_AGENT_TIMEOUT makes this refusal fire sooner, not later -- raise the budget and the job's timeout-minutes together"
+      fi
+      fail flow 6 "the $1 did not finish within ATOM_AGENT_TIMEOUT=${ATOM_AGENT_TIMEOUT}s, so the review is withheld (nothing unverified is posted); the backend answered normally -- raise it in the runner .env and re-comment to retry" ;;
+    125)
+      fail env 9 "the $1's sandbox could not be set up or its directory not copied back (the reason is in its log under .sandbox/); not a backend fault, not retried, and nothing is posted -- RUNNER-SETUP.md 'Agent sandbox'" ;;
+    137)
+      fail flow 6 "the $1 was killed (SIGKILL): past its sandbox's ATOM_SANDBOX_MEMORY or ATOM_SANDBOX_TASKS bound, or still running after its timeout's TERM; not a backend fault, not retried, and nothing is posted" ;;
+  esac
   fail glm "$3" "the GLM $1 failed -- the backend errored or returned nothing"
 }
 
@@ -249,9 +236,10 @@ agent_fail() {  # <label> <rc> <exit-code-for-a-backend-fault>
 # write, and no credential is in reach. So $W itself, the seats of the others, the union
 # and the run's own facts (rules.json, scope.json, prior.jsonl, pr_meta.json, written by
 # fetch.sh before any agent ran) are the script's alone; the copies in an agent's
-# directory are its own to read, and nothing reads them back. After
-# each phase, no process of it may be left running before any output is read; then the
-# gate reads every file it needs once and decides from those bytes.
+# directory are its own to read, and nothing reads them back. When an agent's run returns,
+# no process of its sandbox is left (_sandbox.sh: its pid namespace is gone, and the host's
+# copy of its directory was never in its reach); the gate reads every file it needs once
+# and decides from those bytes.
 # ATOM_REVIEW_FINDERS and ATOM_REVIEW_VERIFIERS set the counts. Both default to 1 -- one
 # finder and the refuter, the path before the panel -- until evals/ scores the panel
 # against it (evals/README.md). The GLM server batches concurrent requests
@@ -278,11 +266,6 @@ seed() {  # <dir>: a finder's own directory -- the fetched files copied, the two
 
 sandbox_for() {  # <own dir>: SBX for an agent that writes only there
   sandbox_argv "$1" "$AGENT_ROOT" "$ATOM_AGENT_TIMEOUT" ${TREES[@]+"${TREES[@]}"}
-}
-
-reaped() {  # <phase>: no process of that phase's sandboxes is left, or the run stops here
-  sandbox_reaped "$SBX_DIR"/*/*.info \
-    || fail flow 9 "a sandbox of the $1 outlived it, or could not be checked; nothing it wrote is read and nothing is posted"
 }
 
 phase() {  # <label> -- refuse a phase the budget cannot fit, as run_agent refuses an attempt
@@ -327,14 +310,14 @@ run_panel() {
   fi
   mkdir -p "$SBX_DIR/probe"
   sandbox_for "$SBX_DIR/probe"
-  _sbx_err=$("${SBX[@]}" true 2>&1 3>/dev/null) \
+  _sbx_err=$("${SBX[@]}" true 2>&1) \
     || fail env 9 "the agent sandbox (bubblewrap) could not be set up on this runner: ${_sbx_err:-bwrap failed}; the panel did not run and nothing is posted -- RUNNER-SETUP.md 'Agent sandbox'"
   # Each agent this run can launch must start inside it too, as preflight.sh checks: one
   # that cannot is the runner's setup (where it is installed, its limits), not the backend.
   _agents=("$AGENT" "$REFUTER_BIN")
   if [ "$NV" != 1 ] && [ -n "$SECOND" ]; then _agents+=("$SECOND"); fi
   for _a in "${_agents[@]}"; do
-    "${SBX[@]}" "$_a" --version >/dev/null 2>&1 3>/dev/null \
+    "${SBX[@]}" "$_a" --version >/dev/null 2>&1 \
       || fail env 9 "the agent $_a does not start inside its sandbox on this runner; the panel did not run and nothing is posted -- RUNNER-SETUP.md 'Agent sandbox' (ATOM_SANDBOX_RO, the ATOM_SANDBOX_* limits)"
   done
   phase worker
@@ -357,12 +340,16 @@ run_panel() {
     if [ "$rc" -eq 0 ]; then
       done_dirs+=("${dirs[$i]}"); took=1
     else
-      done_dirs+=(""); frc=$rc; why="failed"
-      if [ "$rc" -eq 124 ]; then why="timed out"; fcause=$(cause_of "finder-$((i + 1))"); fi
+      done_dirs+=(""); frc=$rc
+      case "$rc" in
+        124) why="timed out"; fcause=$(cause_of "finder-$((i + 1))") ;;
+        125) why="had no sandbox" ;;
+        137) why="was killed" ;;
+        *) why="failed" ;;
+      esac
       PANEL_NOTE="${PANEL_NOTE:+$PANEL_NOTE; }finder-$((i + 1)) $why"
     fi
   done
-  reaped finders
   AGENT_TIMEOUT_CAUSE="$fcause"
   [ "$took" = 1 ] || agent_fail worker "$frc" 2
   python3 "$SKILL/_panel.py" union "$W" "$PANEL_NOTE" "${done_dirs[@]}" \
@@ -392,7 +379,6 @@ run_panel() {
       if [ "$rc" -eq 124 ]; then vcause=$(cause_of "${SEAT_NAMES[$i]}"); fi
       if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then faults=$((faults + 1)); vrc=$rc; fi
     done
-    reaped verifiers
     # No ballot at all: nothing can be posted. A fault among them is the backend's; only
     # timeouts is the budget's. Some ballots: a timeout only holds findings back.
     any=""
@@ -404,15 +390,16 @@ run_panel() {
   fi
 }
 
-# 4) the gate, then collect. It reads every file it decides from once and says why in one
-# line; red is a review withheld on purpose, classified here, or the EXIT trap would call
-# it unexpected. It is told the seats this script launched.
+# 4) the gate, then collect. It reads every file it decides from once and says why in its
+# output, which goes to the log and to gates.out (_collect.py archives it); red is a review
+# withheld on purpose, classified here, or the EXIT trap would call it unexpected. It is
+# told the seats this script launched.
 gate_and_collect() {
   say "gate..."
   rc=0; python3 "$SKILL/_panel.py" gate "$W" ${SEAT_NAMES[@]+"${SEAT_NAMES[@]}"} > "$W/gates.out" 2>&1 || rc=$?
-  sed 's/^/  /' "$W/gates.out"
+  cat "$W/gates.out"
   if [ "$rc" -ne 0 ]; then
-    fail flow 7 "the review was withheld by the gate ($(tail -1 "$W/gates.out")); re-comment to retry"
+    fail flow 7 "the review was withheld by the gate; why is its output just above (gates.out); re-comment to retry"
   fi
   say "collect..."
   python3 "$SKILL/_collect.py" "$W"

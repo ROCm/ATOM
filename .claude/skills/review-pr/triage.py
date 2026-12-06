@@ -950,7 +950,8 @@ def comment_dominated(diff_text, threshold=0.10, floor=60):
             cur = m.group(1)
             in_block = {"+": False, "-": False}
             continue
-        if ln[:1] not in "+-" or ln.startswith(("+++", "---")):
+        # A tuple, not "+-": the empty line a binary patch carries is "in" any string.
+        if ln[:1] not in ("+", "-") or ln.startswith(("+++", "---")):
             continue
         sign, body = ln[0], ln[1:]
         was_in = in_block[sign]
@@ -2382,7 +2383,7 @@ def pinned_struct_churn(diff_text, root):
             sm = re.search(r"\b(?:struct|class)\s+(\w+)[^;]*\{", ln[1:] if ln[:1] in "+- " else ln)
             if sm:
                 scope = sm.group(1)
-            if not (scope and ln[:1] in "+-") or ln.startswith(("+++", "---")):
+            if not (scope and ln[:1] in ("+", "-")) or ln.startswith(("+++", "---")):
                 continue
             body = ln[1:]
             if NOT_A_FIELD.match(body) or "(" in body or body.strip().startswith("//"):
@@ -2633,7 +2634,7 @@ if __name__ == "__main__":
     print(f"  files={len(files)}  types={len(types)}  rules={len(rules)}/{len(ALL_RULES.split())}")
     depth = _atom_triage.depth(files, types, TEST_PATH.search)
     print(coverage_line(files))
-    print(f"  depth: {depth}")
+    print(f"  depth: {depth[0]} -- {depth[1]}")
     tiers = {p: "TIER1" if _tier_hit(p, TIER1) else "TIER2" if _tier_hit(p, TIER2)
              else "TIER3" for p in files}
     _atom_triage.write_facts(facts, coverage_text(files), depth, rules, tiers)

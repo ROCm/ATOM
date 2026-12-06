@@ -33,6 +33,51 @@ replay_repo() {
   PROJECT_ROOT="$R"
 }
 
+# Whether the PR's head still merges into the merge target: git's own three-way merge of
+# the two commits (`merge-tree --write-tree`), whose exit code is the answer -- 0 clean,
+# 1 conflicted, anything else no answer. No working tree is read and no diff is applied,
+# so a binary file, a rename or the checkout this runs in cannot change it, and a live
+# review and a replay ask the same question. The fact goes to applies.json (run_one.sh
+# and the reviewer read it there); its words, printed, are applies.txt.
+applies_check() {  # reads WORK PROJECT_ROOT BASE_SHA HEAD_SHA MERGE_SHA
+  local rc=0 merged=0
+  if [ -n "${MERGE_SHA:-}" ] \
+     && git -C "$PROJECT_ROOT" merge-base --is-ancestor "$MERGE_SHA" "$BASE_SHA" 2>/dev/null; then
+    merged=1
+  fi
+  # git also exits 1 when it cannot read a commit, so both are shown to be commits first;
+  # one that is not is no answer (2).
+  if git -C "$PROJECT_ROOT" cat-file -e "${BASE_SHA}^{commit}" 2>"$WORK/merge_tree.out" \
+     && git -C "$PROJECT_ROOT" cat-file -e "${HEAD_SHA}^{commit}" 2>"$WORK/merge_tree.out"; then
+    git -C "$PROJECT_ROOT" merge-tree --write-tree --name-only --no-messages \
+      "$BASE_SHA" "$HEAD_SHA" > "$WORK/merge_tree.out" 2>&1 || rc=$?
+  else
+    rc=2
+  fi
+  python3 -c '
+import json, sys
+base, head, rc, merge, merged = sys.argv[1:6]
+facts = {"base": base, "head": head, "applies": {"0": True, "1": False}.get(rc),
+         "git_rc": int(rc), "merge_commit": merge or None, "merged_into_base": merged == "1"}
+print(json.dumps(facts))' "$BASE_SHA" "$HEAD_SHA" "$rc" "${MERGE_SHA:-}" "$merged" \
+    > "$WORK/applies.json"
+  case "$rc" in
+    0) echo "APPLIES: the PR's head $HEAD_SHA merges cleanly into merge target $BASE_SHA (git merge-tree)" ;;
+    1) echo "STALE: the PR's head $HEAD_SHA conflicts with merge target $BASE_SHA (git merge-tree) -- the PR needs a rebase,"
+       echo "  and any CI result on it describes a tree that has moved. git merge-tree --name-only (the merged tree, then each conflicted path):"
+       cat "$WORK/merge_tree.out" ;;
+    *) echo "UNKNOWN: git could not merge $HEAD_SHA into $BASE_SHA (exit $rc); whether the PR needs a rebase is not known:"
+       cat "$WORK/merge_tree.out" ;;
+  esac
+  if [ "$merged" = 1 ]; then
+    echo "  This PR is already merged, via $MERGE_SHA, and $BASE_SHA is downstream of that merge"
+    echo "  commit: merge-target/ is checked out AFTER this PR's own merge, not at its base -- do"
+    echo "  not use it to judge what this PR changed. The pre-PR state is the merge commit's"
+    echo "  first parent: git -C $PROJECT_ROOT show ${MERGE_SHA}^:<path>"
+  fi
+  rm -f "$WORK/merge_tree.out"
+}
+
 # GitHub's file list for the PR into pr_files.jsonl, whole or not at all; none at a
 # historical head, where GitHub's list is the current head's.
 pr_file_list() {

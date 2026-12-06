@@ -9,12 +9,19 @@
 # step of the skill names artifacts inside it.
 
 set -euo pipefail
-. "$(dirname "${BASH_SOURCE[0]}")/_fetch_lib.sh"   # replay_repo, pr_file_list
+. "$(dirname "${BASH_SOURCE[0]}")/_fetch_lib.sh"   # replay_repo, pr_file_list, applies_check
 
 # Per-invocation scratch dir. Fixed /tmp paths collide: two reviews running at once
 # overwrite each other's pr.diff between the write and the read, and the second review
-# silently analyses the first one's diff under its own PR number. Observed.
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/review-pr-XXXXXX")
+# silently analyses the first one's diff under its own PR number. Observed. The caller
+# may make it and name it (REVIEW_WORK, a directory it just made: run_one.sh), so it
+# knows where the run is without reading this script's output; else it is made here.
+if [ -n "${REVIEW_WORK:-}" ]; then
+  WORK="$REVIEW_WORK"
+  [ -d "$WORK" ] || { echo "REVIEW_WORK=$WORK is not a directory" >&2; exit 1; }
+else
+  WORK=$(mktemp -d "${TMPDIR:-/tmp}/review-pr-XXXXXX")
+fi
 PROJECT_ROOT=$(git rev-parse --show-toplevel) || {
   echo "review-pr must run inside the repository that owns .claude/skills" >&2
   exit 1
@@ -121,8 +128,9 @@ if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
   AS_OF_BASE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["baseRefOid"])' \
     "$WORK/pr_meta.json")
   MB=$(git -C "$PROJECT_ROOT" merge-base "$AS_OF_BASE" "$ATOM_REVIEW_HEAD")
-  git -C "$PROJECT_ROOT" diff --no-ext-diff --no-textconv -M "$MB" "$ATOM_REVIEW_HEAD" \
-    > "$WORK/pr.diff"
+  # --binary: a binary file's change is in the diff, as git applies it.
+  git -C "$PROJECT_ROOT" diff --no-ext-diff --no-textconv --binary -M "$MB" \
+    "$ATOM_REVIEW_HEAD" > "$WORK/pr.diff"
   [ -s "$WORK/pr.diff" ] || { echo "no diff between $MB and $ATOM_REVIEW_HEAD" >&2; exit 1; }
   # From here on every git command, and every agent (run_one.sh), works in a repository
   # holding only what the head and the base tip of that time reach (and, fetched below,
@@ -717,57 +725,30 @@ fi
 "$SKILLS_ROOT/review-pr/triage.py" guards "$WORK/pr.diff" \
   | tee "$WORK/guards.txt"
 
-# If this PR is already merged, $BASE_SHA (the base branch's CURRENT tip) is routinely
-# downstream of the PR's own merge commit -- main kept moving after the merge landed, same
-# as any other commit. Unguarded, that makes `apply --check` fail for a reason that has
-# nothing to do with staleness and everything to do with asking the wrong question: a
-# merged PR's diff is BY DEFINITION already in $BASE_SHA's history, so "no longer applies"
-# reads as "needs a rebase" when the true state is "already shipped; there is nothing to
-# rebase". Confirmed on ATOM#2705: merged via e3a00a9281, base tip ebd5f84f3a is downstream
-# of that merge commit, and `apply --check` fails -- not from drift, from double-applying.
-MERGE_SHA=$(python3 -c \
-  'import json,sys; m=json.load(open(sys.argv[1])).get("mergeCommit") or {}; \
-   print(m.get("oid") or "")' "$WORK/pr_meta.json")
-DOWNSTREAM_OF_PR=""
-if [ -n "$MERGE_SHA" ]; then
-  git -C "$PROJECT_ROOT" cat-file -e "${MERGE_SHA}^{commit}" 2>/dev/null \
-    || git -C "$PROJECT_ROOT" fetch -q --no-write-fetch-head "$REPO_URL" "$MERGE_SHA" 2>/dev/null || true
-  if git -C "$PROJECT_ROOT" merge-base --is-ancestor "$MERGE_SHA" "$BASE_SHA" 2>/dev/null; then
-    DOWNSTREAM_OF_PR=1
-  fi
-fi
-
-# Whether the diff still applies to the branch it targets. Free, and nothing else asks:
-# aiter#2478 is five months old, both hunks conflict, and the review found that only by
-# thinking to run this. symbols.txt reporting resolved imports reads as "no drift".
-if git -C "$PROJECT_ROOT" -c core.fileMode=false apply --check "$WORK/pr.diff" 2>"$WORK/.err"; then
-  echo "APPLIES: the diff still applies to $BASE_SHA" | tee "$WORK/applies.txt"
-elif [ -n "$DOWNSTREAM_OF_PR" ]; then
-  { echo "STALE: no longer applies to merge target $BASE_SHA -- but this PR was ALREADY"
-    echo "  MERGED via $MERGE_SHA, and $BASE_SHA is downstream of that merge commit. This"
-    echo "  is not drift needing a rebase -- it is double-application: the diff's own"
-    echo "  changes are already part of $BASE_SHA's history, so re-applying them conflicts"
-    echo "  by construction. merge-target/ below is checked out at $BASE_SHA, which is"
-    echo "  AFTER this PR's own merge, not the PR's actual base -- do not use it to judge"
-    echo "  what this PR changed."
-    echo "  Recovery: read the pre-PR state directly from the merge commit's first parent:"
-    echo "    git -C $PROJECT_ROOT show ${MERGE_SHA}^:<path>"
-    sed 's/^/  /' "$WORK/.err"; } | tee "$WORK/applies.txt"
-else
-  { echo "STALE: no longer applies to merge target $BASE_SHA -- the PR needs a rebase,"
-    echo "  and any CI result on it describes a tree that has moved"
-    sed 's/^/  /' "$WORK/.err"; } | tee "$WORK/applies.txt"
-fi
-rm -f "$WORK/.err"
-
-# Every first-party import the diff ADDS, resolved against the branch this PR merges
-# INTO -- fetched fresh, not the PR base and not whatever is on disk. A stale root
-# makes this check silently pass; that is the whole failure mode it exists to catch.
+# Every first-party import the diff ADDS is resolved below against the branch this PR
+# merges INTO -- fetched fresh, not the PR base and not whatever is on disk. A stale root
+# makes that check silently pass; that is the whole failure mode it exists to catch.
 # $BASE_SHA is the base branch tip read from the API in Step 1, not a local ref and not the
 # PR's historical merge base -- the two differ by exactly the window in which this class of
 # breakage happens.
 git -C "$PROJECT_ROOT" cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null \
   || git -C "$PROJECT_ROOT" fetch -q --no-write-fetch-head "$REPO_URL" "$BASE_SHA" 2>/dev/null || true
+
+# A merged PR's base tip is routinely downstream of its own merge commit (ATOM#2705:
+# merged via e3a00a9281, base tip ebd5f84f3a after it): merge-target/ is then after the
+# PR, not its base.
+MERGE_SHA=$(python3 -c \
+  'import json,sys; m=json.load(open(sys.argv[1])).get("mergeCommit") or {}; \
+   print(m.get("oid") or "")' "$WORK/pr_meta.json")
+if [ -n "$MERGE_SHA" ]; then
+  git -C "$PROJECT_ROOT" cat-file -e "${MERGE_SHA}^{commit}" 2>/dev/null \
+    || git -C "$PROJECT_ROOT" fetch -q --no-write-fetch-head "$REPO_URL" "$MERGE_SHA" 2>/dev/null || true
+fi
+
+# Whether the PR still merges into the branch it targets. Free, and nothing else asks:
+# aiter#2478 is five months old, both hunks conflict, and the review found that only by
+# thinking to run this. symbols.txt reporting resolved imports reads as "no drift".
+applies_check | tee "$WORK/applies.txt"
 # Day-old worktrees are finished reviews; drop them, or this accumulates 182M each. Scoped
 # to this box's scratch base (${TMPDIR:-/tmp}) so a user worktree merely named review-pr-*
 # elsewhere is never force-removed.
@@ -805,6 +786,6 @@ echo "WORK=$WORK"
 echo "artifacts: pr.diff pr_meta.json$([ -f "$WORK/pr_files.jsonl" ] && printf ' pr_files.jsonl') reviews.jsonl review_comments.json \
 scope.json prior.jsonl base_head.txt rules.txt rules.json rules_expanded.txt \
 test_quality.txt twins.txt ci_coverage.txt perf_claims.txt comment_only.txt \
-guards.txt siblings.txt flydsl_bounds.txt kernel_tests.txt applies.txt symbols.txt \
+guards.txt siblings.txt flydsl_bounds.txt kernel_tests.txt applies.txt applies.json symbols.txt \
 merge_target.txt validation_requirement.json\
 ${HAVE_EVIDENCE:+ evidence.txt}${HAVE_RANGE_DIFF:+ range_diff.txt}"

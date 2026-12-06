@@ -232,7 +232,7 @@ jobs:
       # P0.5: ATOM_BOT_TOKEN is live, so _publish.py is invoked with --post and actually
       # posts the card as the bot. It posts over its own token directly (never
       # GITHUB_TOKEN), which is why this job still needs no issues/pull-requests write
-      # permission -- see check_prompts.py's check_publish_needs_post_flag. The review
+      # permission -- check_prompts.py's check_no_write_grants refuses one. The review
       # step itself never uses the token -- the agent runs --dangerously-skip-permissions
       # over untrusted PR content.
       - name: Render and post the review card (as the bot)
@@ -243,7 +243,7 @@ jobs:
         # would finish the whole review and then fail to publish. The login is the job's
         # (env above), the same one the review step counted rounds by; _publish.py asks
         # GitHub whose token this is and posts only as that login.
-        # check_prompts.check_publish_has_bot_env asserts both.
+        # _atom_checks.check_publish_has_bot_env asserts both (this step by its id).
         env:
           ATOM_BOT_TOKEN: ${{ secrets.ATOM_BOT_TOKEN }}
         run: python3 "${{ steps.rl.outputs.dir }}/_publish.py" "$PR" --post

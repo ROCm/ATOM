@@ -69,6 +69,9 @@ misses:
     confirmed: the Pre Checkin unit-test log at that head
     needs: ci-log  # a replay cannot read the head's CI log yet: not scored
 
+  # A replay at this head used to say STALE ("needs a rebase"): fetch.sh's `git apply
+  # --check` of pr.diff against a working tree, a false STALE. git merge-tree of this
+  # head into the base tip of that time (73442a394a4b) is clean: APPLIES.
   - pr: 4178
     head: 0651d63d40f8
     at: atom/model_ops/fused_moe/flydsl_mega_experts.py:726
