@@ -581,11 +581,10 @@ class MuseSparkMoE(nn.Module):
 
         Plain EP only: experts whole on each rank (expert TP 1), no DP and no
         all-to-all kernel, the FlyDSL / grouped GEMM paths rather than the
-        Triton MoE. ``ATOM_MUSE_EP_SLOTS=0`` keeps the expanded slots."""
+        Triton MoE."""
         ex = self.experts
         if (
-            os.environ.get("ATOM_MUSE_EP_SLOTS", "1") == "0"
-            or get_gfx() != "gfx1250"
+            get_gfx() != "gfx1250"
             or self.top_k != 8
             or not ex.use_ep
             or ex.tp_size != 1
