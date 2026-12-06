@@ -1335,16 +1335,15 @@ of §5.1-5.9 do not use them.
 | ATOM [#4253](https://github.com/ROCm/ATOM/pull/4253): atomesh reaches ATOM over the gRPC Session (one stream per instance, one message per engine step) | merged 12-06 (`2823a5a`) | `--atom-grpc-session` | atomesh |
 | ATOM [#4254](https://github.com/ROCm/ATOM/pull/4254): a P's Store loads start while a forward runs | merged 12-06 (`752fc23`) | `ATOM_OFFLOAD_MIDFORWARD_LOAD=1` | P only |
 
-The first nightly with both is being built from main `2823a5a` by
-[Nightly Docker Release run 47656357975](https://github.com/ROCm/ATOM/actions/runs/47656357975)
-(the scheduled run of the same day builds the same commit). Its tag
-`rocm/atom-dev:nightly_<YYYYMMDDHHMM>` is printed by the run's
-"Push Docker image" step (rocm7 job) and is listed on Docker Hub
-(`rocm/atom-dev`, newest `nightly_*` pushed after 2026-12-06 13:40 UTC).
+The first nightly with both is **`rocm/atom-dev:nightly_202612061605`**
+(digest `sha256:702931f2c40e…`), built from main `2823a5a` by
+[Nightly Docker Release run 47656357975](https://github.com/ROCm/ATOM/actions/runs/47656357975).
 `nightly_202612050750` does not contain either PR.
 
-1. Set `IMAGE` and `ROUTER_IMAGE` to that nightly (or a later one;
-   `STORE_IMAGE` follows `$IMAGE`), with a fresh `CACHE`.
+1. Set `IMAGE=rocm/atom-dev:nightly_202612061605` and
+   `ROUTER_IMAGE=rocm/atom-dev:nightly_202612061605` (or a later nightly;
+   `STORE_IMAGE` follows `$IMAGE`), with a fresh `CACHE`
+   (e.g. `CACHE=$WORK/cache-n1206`).
 2. atomesh: add `--atom-grpc-session` to `start_router` (§5.5), e.g. after
    `--backend atom`. Without it atomesh sends one Generate call per request,
    as today.
