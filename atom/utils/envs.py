@@ -1731,6 +1731,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_OFFLOAD_LOAD_WAIT_HOLD": lambda: _flag_env(
         "ATOM_OFFLOAD_LOAD_WAIT_HOLD", "1"
     ),
+    # Default off. With ATOM_OFFLOAD_LOAD_EVENT_WAIT on a P/D producer, also
+    # start tier loads while a forward runs: each tier lookup that answers
+    # wakes the engine thread out of its wait for the forward, and the loads it
+    # starts go to the workers beside the RPC stream
+    # (`OffloadLoadWait._midforward_pass`).
+    "ATOM_OFFLOAD_MIDFORWARD_LOAD": lambda: _flag_env("ATOM_OFFLOAD_MIDFORWARD_LOAD"),
     # Minimum external-tier hit worth loading, in tokens. None when unset: each
     # tier then uses its own default (`KVConnectorFactory.resolve_min_load_tokens`).
     "OFFLOAD_MIN_LOAD_TOKENS": lambda: _non_negative_or_none(
