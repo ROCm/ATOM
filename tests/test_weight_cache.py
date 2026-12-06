@@ -460,6 +460,48 @@ def test_the_quantization_config_is_in_the_key(tmp_path, monkeypatch):
     assert key._diff_key(a, b) == ["quant: daemon=fp8 client=online"]
 
 
+def test_the_m3_tp1_prefill_switch_is_in_the_key(tmp_path, monkeypatch):
+    # On, loading keeps preshuffled weight-scale copies a daemon without it lacks.
+    from atom.model_ops.minimax_m3 import tp1_prefill
+
+    keys = []
+    for on in (False, True):
+        monkeypatch.setattr(tp1_prefill, "deployment", lambda config, on=on: on)
+        keys.append(_key(tmp_path, monkeypatch))
+    assert key._diff_key(*keys) == ["m3_tp1_prefill: daemon=False client=True"]
+
+
+def test_only_a_minimax_m3_producer_keys_the_tp1_prefill_path(tmp_path, monkeypatch):
+    # Another model loads the same at TP1 in any P/D role: one key, one daemon.
+    monkeypatch.setenv("ATOM_M3_TP1_PREFILL", "1")
+    producer = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
+
+    def role_keys(arch):
+        hf = SimpleNamespace(to_dict=lambda: {"hidden_size": 8}, architectures=[arch])
+        return [
+            _key(tmp_path, monkeypatch, hf_config=hf, kv_transfer_config=kv)
+            for kv in ({}, producer)
+        ]
+
+    assert key._diff_key(*role_keys("LlamaForCausalLM")) == []
+    assert key._diff_key(*role_keys("MiniMaxM3SparseForCausalLM")) == [
+        "m3_tp1_prefill: daemon=False client=True"
+    ]
+
+
+def test_the_m3_tp1_prefill_switch_reads_no_gpu(tmp_path, monkeypatch):
+    # A launch's main process takes the key; the GPU runtime would hold memory
+    # on its first GPU for good (preload.py).
+    from atom.model_ops.minimax_m3 import tp1_prefill
+
+    def asks_the_gpu():
+        raise AssertionError("the key asked whether the GPU runs the path")
+
+    monkeypatch.setattr(tp1_prefill, "deployment", lambda config: True)
+    monkeypatch.setattr(tp1_prefill, "kernels_available", asks_the_gpu)
+    assert _key(tmp_path, monkeypatch)["m3_tp1_prefill"] is True
+
+
 # --------------------------------------------------------------------------
 # Values, checksums, key filters
 # --------------------------------------------------------------------------
