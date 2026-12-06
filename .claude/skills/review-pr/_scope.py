@@ -671,6 +671,7 @@ def meta_git(name, work, root):
 def main(argv):
     """reviews <work> | record <work> <root> | head-images <work> <dest> | inline <work>
     | attr-source <work> <root> | pr-diff <work> <root>."""
+    _panel.git_stdio()
     if len(argv) == 3 and argv[0] in ("attr-source", "pr-diff"):
         return meta_git(*argv)
     if len(argv) == 2 and argv[0] == "inline":

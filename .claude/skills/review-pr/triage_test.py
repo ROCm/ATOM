@@ -22,7 +22,14 @@ import scoped_pr
 import triage
 
 # What fetch.sh's triage step leaves (_fetch_lib.sh triage_artifacts).
-ARTIFACTS = ("rules.txt", "rules.json", "rules_expanded.txt", "symbols.txt")
+ARTIFACTS = (
+    "rules.txt",
+    "rules.json",
+    "rules_expanded.txt",
+    "symbols.txt",
+    "validation.txt",
+    "validation_requirement.json",
+)
 
 
 @pytest.fixture
@@ -37,7 +44,9 @@ def hostile(tmp_path):
         f"WORK={work}\nPROJECT_ROOT={tmp_path / 'pr' / 'repo'}\nSKILLS_ROOT={HERE.parent}\n"
         f"BASE_SHA={meta['baseRefOid']}\nHEAD_SHA={meta['headRefOid']}\nPR_TITLE=t\n"
         f". {HERE / '_fetch_lib.sh'}\nattr_source\napplies_check > /dev/null\n"
-        "triage_artifacts > /dev/null\n"
+        "triage_artifacts > /dev/null\nhead_images\n"
+        f"python3 {HERE / '_atom_triage.py'} validation $WORK/scope.json"
+        " $WORK/validation_requirement.json > $WORK/validation.txt\n"
     )
 
     def run():
@@ -74,17 +83,26 @@ def test_the_hostile_pr_is_read_whole(hostile):
         "r2.py",
         "atom/fast path.py",
         "atom/café.py",
+        scoped_pr.NONUTF8,
         "link.py",
         ".gitattributes",
     }
     assert "N6" in facts["rules"] and "workaround-not-root-fix" in facts["families"]
-    symbols = out["symbols.txt"].decode()
+    symbols = out["symbols.txt"].decode("utf-8", "surrogateescape")
     assert (
         "UNRESOLVED-IMPORT: module 'atom.does_not_exist' is not in the merged tree"
         in symbols
     )
     assert "added by atom/fast path.py: import atom.does_not_exist" in symbols
-    assert "checked 1 first-party import(s) the PR adds, in 3 Python file(s)" in symbols
+    assert "checked 2 first-party import(s) the PR adds, in 4 Python file(s)" in symbols
+    # A name that is no UTF-8 is read, tiered, imaged and printed as git's bytes, never a
+    # crash (hostile20 I1).
+    raw = scoped_pr.NONUTF8.encode("utf-8", "surrogateescape")
+    assert b"added by " + raw + b": import atom.not_there_either" in out["symbols.txt"]
+    image = work / "head" / scoped_pr.NONUTF8
+    assert image.read_bytes() == b"import atom.not_there_either\n"
+    requirement = json.loads(out["validation_requirement.json"])
+    assert scoped_pr.NONUTF8 in requirement["runtime_paths"]
     # The link is git's, never a Python file to read: a file holding its target.
     kept = json.loads((work / "scope.json").read_text(encoding="utf-8"))
     assert _scope.entry(kept["root"], kept["head"], "link.py")[0] == _scope.SYMLINK

@@ -43,6 +43,9 @@ import re
 import sys
 from typing import NamedTuple
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import _panel
+
 # Prose, the allowlist: documentation anywhere, and plain text in a docs directory.
 PROSE_TYPES = (".md", ".rst")
 DOC_TEXT_TYPE = ".txt"
@@ -306,9 +309,7 @@ def write_facts(path, coverage, depth, rules, families, tiers=None):
         "families": list(families),
         "tiers": None if tiers is None else dict(sorted(tiers.items())),
     }
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=1)
-        fh.write("\n")
+    _panel.write_json(path, data)
 
 
 # ---------------------------------------------------------------- validation triage
@@ -413,14 +414,13 @@ def main(argv):
     if len(argv) != 3 or argv[0] != "validation":
         print(main.__doc__, file=sys.stderr)
         return 2
+    _panel.git_stdio()
     scope_path, out_path = argv[1:]
     files = json.loads(pathlib.Path(scope_path).read_text(encoding="utf-8")).get(
         "files"
     )
     facts, lines = validation(files)
-    pathlib.Path(out_path).write_text(
-        json.dumps(facts, indent=2) + "\n", encoding="utf-8"
-    )
+    _panel.write_json(out_path, facts)
     print("\n".join(lines))
     return 0
 

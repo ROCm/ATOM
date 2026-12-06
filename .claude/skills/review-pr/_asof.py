@@ -45,6 +45,7 @@ import shutil
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import _panel
 import _scope
 
 REVIEWS = "reviews.jsonl"
@@ -164,14 +165,12 @@ def rewrite(work, raw, head, root, tip):
         comments=[c for c in meta.get("comments") or [] if c.get("id") in comments],
         asOf={"cutoff": cutoff, "body": how, "base": base, "later_head": later},
     )
-    save(work / "pr_meta.json", meta)
+    _panel.write_json(work / "pr_meta.json", meta)
     rows = kept(read_jsonl(work / REVIEWS), "submitted_at", limit)
     rows = [r for r in rows if r.get("node_id") not in edited]
-    (work / REVIEWS).write_text(
-        "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8"
-    )
+    _panel.write_jsonl(work / REVIEWS, rows)
     inline = json.loads((work / INLINE).read_text(encoding="utf-8"))
-    save(work / INLINE, kept(inline, "updated_at", limit))
+    _panel.write_json(work / INLINE, kept(inline, "updated_at", limit))
     issue = linked_at(work, raw, limit)
     return (
         f"as of {cutoff}: {len(meta['reviews'])} review(s), "
@@ -190,12 +189,9 @@ def linked_at(work, raw, limit):
         return f"#{node['number']} withheld: opened after the head"
     title = title_at(node.get("title"), read_jsonl(raw / ISSUE_RENAMES), limit)
     body, how = body_at(node, limit)
-    save(work / LINKED, {"number": node["number"], "title": title, "body": body or ""})
+    found = {"number": node["number"], "title": title, "body": body or ""}
+    _panel.write_json(work / LINKED, found)
     return f"#{node['number']}, body {how}"
-
-
-def save(path, data):
-    pathlib.Path(path).write_text(json.dumps(data), encoding="utf-8")
 
 
 # What a replay does not copy of the skill: the regression set and archived reports, and

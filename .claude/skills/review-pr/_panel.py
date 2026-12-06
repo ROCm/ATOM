@@ -220,13 +220,18 @@ def jsonl(path):
 
 
 def write_jsonl(path, rows):
-    text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
-    pathlib.Path(path).write_text(text, encoding="utf-8")
+    """`rows` as JSON lines (write_json's encoding)."""
+    text = "".join(json.dumps(r, ensure_ascii=True) + "\n" for r in rows)
+    pathlib.Path(path).write_text(text, encoding="ascii")
 
 
 def write_json(path, data):
-    text = json.dumps(data, indent=1, ensure_ascii=False) + "\n"
-    pathlib.Path(path).write_text(text, encoding="utf-8")
+    """Every JSON file the skill writes, ASCII: a path is git's bytes, read with
+    surrogateescape (_scope.fields), and a name that is no UTF-8 holds lone surrogates
+    no UTF-8 writer encodes; `\\udcXX` escapes keep them, and json.loads gives them back
+    as the same string."""
+    text = json.dumps(data, indent=1, ensure_ascii=True) + "\n"
+    pathlib.Path(path).write_text(text, encoding="ascii")
 
 
 def text(value):
@@ -249,9 +254,19 @@ def esc(value):
     """A model's text for markdown on GitHub: `<`, `>` and `&` as entities, so no field
     opens an HTML comment that hides what follows it; a zero-width joiner after every
     `@`, so no field mentions anyone; `![` written `&#33;[`, so no field shows an image
-    (a reference does not open markdown syntax)."""
-    out = html.escape(value, quote=False)
+    (a reference does not open markdown syntax). A path that is no UTF-8 (git_stdio) shows its bytes as `\\udcXX`: a posted body is
+    UTF-8."""
+    shown = value.encode("utf-8", "backslashreplace").decode("utf-8")
+    out = html.escape(shown, quote=False)
     return out.replace("@", "@\u200d").replace("![", "&#33;[")
+
+
+def git_stdio():
+    """stdout and stderr of a script that prints the PR's paths: a path read with
+    surrogateescape (_scope.fields) is written back as the bytes git named it by, never
+    a UnicodeEncodeError."""
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="surrogateescape")
 
 
 @contextlib.contextmanager

@@ -30,6 +30,7 @@ from collections import OrderedDict
 from typing import NamedTuple
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import _panel  # the PR's paths on stdout as git's bytes (git_stdio)
 import _atom_triage  # ATOM-only and linted: file type, areas, depth, STEPn sections
 import _rules_data  # the rules, one record per id: rules.md is rendered from it
 import _scope  # the PR's files and their blobs, from git
@@ -793,6 +794,7 @@ def render_mode(where, check):
 
 
 def main(argv):
+    _panel.git_stdio()
     if argv[:1] in (["render"], ["rendered"]) and len(argv) <= 2:
         return render_mode(argv[1] if len(argv) == 2 else HERE, argv[0] == "rendered")
     if len(argv) == 4 and argv[0] == "rules":
