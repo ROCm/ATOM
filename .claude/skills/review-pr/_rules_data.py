@@ -894,17 +894,19 @@ instance of its own.
         "body": """\
 
 ATOM's best-evidenced rule (three independent production fixes below) is live: `fetch.sh`
-runs `review-pr/scan_index_width.py` over the diff and writes its candidate list to
+runs `review-pr/scan_index_width.py` over the PR's Python files and writes its candidate list to
 `$WORK/index_width_scan.txt` as part of Step 1 evidence, before the rule pass even starts.
 The defect this rule names is an *absence* — no int64 widening before a stride multiply
 that reaches pointer arithmetic — and detecting an absence on a diff hunk needs the index
 variable's type traced through the expression, which a regex cannot do (an earlier
 name-list trigger caught 0 of 3 known ATOM overflow fixes in a controlled run). The scanner
-is an AST pass, ported verbatim from aiter's `scan_index_width.py`: a multiplication is a
+is an AST pass whose trigger is aiter's `scan_index_width.py`'s; it takes its files from
+`scope.json` (git's list) and each file's added lines from its head and merge-base blobs, not
+from diff text, and a file it cannot read or parse is listed NOT SCANNED. A multiplication is a
 candidate when it feeds pointer/index arithmetic, at least one operand derives from a
 non-`constexpr` kernel parameter (runtime-supplied — the only kind that can grow past
 2^31), and no operand is 64-bit widened (counting widening on an earlier line, carried in
-through a local name). Only sites on diff-added lines are reported.
+through a local name). Only sites on lines the PR adds are reported.
 
 Python wrapper or model code computes a buffer offset or index in `int32` (or
 `torch.int32`) when the product of dimensions can exceed 2^31 (~2 billion) at production

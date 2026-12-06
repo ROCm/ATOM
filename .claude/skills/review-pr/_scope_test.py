@@ -577,6 +577,19 @@ def test_the_round_is_the_carried_blocks_plus_one_even_at_a_head_seen_before(pr)
     assert _scope.prior_open(meta, rows) == [{"id": "r2.1.1"}]
 
 
+def test_already_reviewed_reads_the_newest_by_submitted_at_not_the_last_row():
+    """_publish.py hands reviewed() the REST API's rows, in whatever order they come:
+    the newest is the one submitted last, wherever its row stands."""
+    h1, h2 = "b" * 40, "c" * 40
+    rows = [
+        review(h2, "x", at="2026-12-03T00:00:00Z"),
+        review(h1, "x", at="2026-12-01T00:00:00Z"),
+    ]
+    assert _scope.reviewed(h2, rows) is True
+    assert _scope.reviewed(h1, rows) is False
+    assert _scope.reviewed(h1, rows[::-1]) is False
+
+
 def test_the_newest_block_sets_the_round_and_the_old_head(pr):
     """Two blocks on heads other than this one: the newest is the carried one."""
     root, work = pr

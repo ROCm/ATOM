@@ -711,6 +711,36 @@ def test_a_scope_json_this_cannot_read_falls_back_to_every_rule(tmp_path, data):
     assert kept["rules"] == sorted(triage.ALL_RULES.split())
 
 
+@pytest.mark.parametrize("drop", [None, "head", "review-depth"])
+def test_a_scope_json_missing_one_field_alone_falls_back_to_every_rule(tmp_path, drop):
+    """hostile21: a real scope.json with one field gone, and nothing else wrong -- its
+    `head` (which may be null, but must be there) or a file's review-depth -- is the
+    full rule set; the same record whole is derived."""
+    work = scoped_pr.scoped(tmp_path / "pr", {"atom/m.py": "x = 2\n"})
+    scope = work / "scope.json"
+    kept = json.loads(scope.read_text(encoding="utf-8"))
+    if drop == "head":
+        del kept["head"]
+    elif drop:
+        for change in kept["files"].values():
+            del change[drop]
+    scope.write_text(json.dumps(kept), encoding="utf-8")
+    facts = work / "rules.json"
+    argv = [
+        sys.executable,
+        str(HERE / "triage.py"),
+        "rules",
+        "t",
+        str(facts),
+        str(scope),
+    ]
+    got = subprocess.run(argv, capture_output=True, text=True, check=False)
+    assert got.returncode == 0, got.stderr
+    assert ("DERIVATION FAILED" in got.stderr) == bool(drop), got.stderr
+    derived = json.loads(facts.read_text(encoding="utf-8"))["rules"]
+    assert (derived == sorted(triage.ALL_RULES.split())) == bool(drop)
+
+
 @pytest.mark.parametrize("bug", [KeyError, TypeError, AttributeError, ValueError])
 def test_a_bug_in_the_deriver_fails_the_run(tmp_path, monkeypatch, bug):
     """hostile20 I3: an exception the code raises on a scope.json it read whole is its

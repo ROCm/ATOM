@@ -207,12 +207,12 @@ for c in d.get('comments',[]):
 #
 # The scanner lives under review-pr/: it feeds Step 1 review evidence directly.
 SCAN="$SKILLS_ROOT/review-pr/scan_index_width.py"
-# The scan is an AST pass, so it needs each changed file's post image. The diff names the
-# post-image blob of every hunk, and fetching the PR head puts those blobs in the local object
-# store, where `git cat-file` reaches them without a second worktree. Without this the scan
-# still runs, but reports the files as NOT SCANNED rather than silently reporting no findings.
-# (Needed regardless of the scan: head_images further down writes $WORK/head, and triage.py
-# reads the head's blobs, from the same objects.)
+# The scan is an AST pass over scope.json's files (it runs after `_scope.py record`
+# writes them), each read as git holds it at the PR's head and at the merge base;
+# fetching the PR head puts those blobs in the local object store. A file whose head
+# blob git cannot give is NOT SCANNED, never silently dropped. (Needed regardless of the
+# scan: head_images further down writes $WORK/head, and triage.py reads the head's blobs,
+# from the same objects.)
 # A replay's repository already holds its head, and must not gain today's.
 if [ -z "${ATOM_REVIEW_HEAD:-}" ]; then
   git -C "$PROJECT_ROOT" fetch -q "$REPO_URL" "refs/pull/$PR/head" 2>/dev/null || \
@@ -253,7 +253,7 @@ if [ ! -x "$SCAN" ]; then
   echo "NOT RUN -- index-width scan: scanner is missing or not executable: $SCAN" \
     | tee "$WORK/index_width_scan.txt" >&2
 else
-  if ! "$SCAN" --diff "$WORK/pr.diff" | tee "$WORK/index_width_scan.txt"; then
+  if ! "$SCAN" --scope "$WORK/scope.json" | tee "$WORK/index_width_scan.txt"; then
     echo "required index-width scan failed; do not report an empty candidate list" >&2
     exit 1
   fi

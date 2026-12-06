@@ -30,23 +30,36 @@ Inside a GPU kernel function, a multiplication is a candidate when ALL hold:
      through a local name. Without that propagation the scanner fires on the fixed code:
      #5132's fix hoists `token_row = (offs_token // top_k).to(tl.int64)` to its own line.
 
-Only sites on lines the diff ADDS are reported.
+Only sites on lines the PR ADDS are reported.
+
+THE FILES AND THEIR LINES
+-------------------------
+No diff text is read. The files are scope.json's (`_scope.py record`: git's own list, a
+quoted, spaced or non-UTF-8 name as git stores it), every one the PR leaves at its head
+that `_atom_triage.kind` calls Python. Each is read as git holds it: its head blob and its
+blob at the merge base (`_scope.blob`), and its added lines are those of the head that
+`difflib` does not match in the base. A file whose head blob git cannot give, or that does
+not parse, is NOT SCANNED, never dropped.
 
 EVIDENCE, NOT VERDICT
 ---------------------
 Output is a candidate list. D9 still requires the reviewer to name the production scale at
 which the product exceeds 2^31. What changed is that the list now contains the defect.
 
-usage: scan_index_width.py --diff <file> [--source-root DIR] [--json]
-       scan_index_width.py <repo> <pr> [--source-root DIR] [--json]
+usage: scan_index_width.py --scope <scope.json> [--json]
 """
 
 import argparse
 import ast
+import difflib
 import json
-import re
-import subprocess
+import pathlib
 import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import _atom_triage
+import _panel
+import _scope
 
 # Recognised 64-bit widening spellings. This is a list of WIDENING FORMS, not of variable
 # names -- it says how a programmer writes "make this int64", not what they call their loop
@@ -64,121 +77,55 @@ def _is_widen_name(name):
     return name.lower() in WIDEN_ATTRS
 
 
-HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
-INDEX_RE = re.compile(r"^index ([0-9a-f]+)\.\.([0-9a-f]+)")
-PY_EXT = (".py",)
+# --------------------------------------------------------------------- the PR's files
+def added_lines(base, head):
+    """The 1-based line numbers of `head` (bytes) that are not in `base` (bytes, empty
+    for none): every line of an insert or replace in difflib's matching of the two
+    blobs' lines. Lines split as bytes.splitlines splits them (\\n, \\r\\n, \\r), the
+    line ends the Python tokenizer counts, so the numbers are ast's."""
+    old, new = base.splitlines(), head.splitlines()
+    matcher = difflib.SequenceMatcher(None, old, new, autojunk=False)
+    return {
+        line + 1
+        for tag, _i1, _i2, j1, j2 in matcher.get_opcodes()
+        if tag in ("replace", "insert")
+        for line in range(j1, j2)
+    }
 
 
-# --------------------------------------------------------------------------- diff parsing
-class FileDiff:
-    def __init__(self, path):
-        self.path = path
-        self.added_lines = set()  # line numbers in the POST image
-        self.post_blob = None
-        self.is_new = False
-        self.new_text_from_diff = []
+def python_files(record):
+    """[(path, status)] of scope.json's `files` that the PR leaves at its head (every
+    status but git's `D`) and that _atom_triage.kind places in its `python` area."""
+    return [
+        (path, change["status"])
+        for path, change in sorted(record["files"].items())
+        if change["status"] != "D" and "python" in _atom_triage.kind(path).areas
+    ]
 
 
-def parse_diff(diff_text):
-    """Collect, per file, the post-image line numbers the diff adds."""
-    files, cur, new_lineno = {}, None, 0
-    for line in diff_text.splitlines():
-        if line.startswith("diff --git "):
-            cur = None
-            continue
-        if line.startswith("--- "):
-            if line == "--- /dev/null" and cur is not None:
-                cur.is_new = True
-            continue
-        m = INDEX_RE.match(line)
-        if m:
-            pending_blob = m.group(2)
-            if cur is not None:
-                cur.post_blob = pending_blob
-            else:
-                # index line precedes +++ ; stash it on the next file created
-                parse_diff._pending = pending_blob
-            continue
-        if line.startswith("+++ "):
-            target = line[4:].strip()
-            if target == "/dev/null":
-                cur = None
-                continue
-            path = target[2:] if target.startswith("b/") else target
-            cur = files.setdefault(path, FileDiff(path))
-            blob = getattr(parse_diff, "_pending", None)
-            if blob:
-                cur.post_blob = blob
-                parse_diff._pending = None
-            continue
-        if cur is None:
-            continue
-        m = HUNK_RE.match(line)
-        if m:
-            new_lineno = int(m.group(1))
-            continue
-        if line.startswith("+"):
-            cur.added_lines.add(new_lineno)
-            cur.new_text_from_diff.append((new_lineno, line[1:]))
-            new_lineno += 1
-        elif line.startswith("-") or line.startswith("\\"):
-            continue
-        else:
-            new_lineno += 1
-    return files
+def images(record, path, status):
+    """(head bytes, base bytes, None), or (None, None, why not scanned): the head blob
+    at scope.json's head, and the base blob at its merge base (empty for a file the PR
+    adds, or one the merge base holds no regular file at)."""
+    root, head, mbase = record["root"], record["head"], record["merge_base"]
+    try:
+        post = _scope.blob(root, head, path)
+        base = None if status == "A" else _scope.blob(root, mbase, path)
+    except _scope.ScopeError as exc:
+        return None, None, f"git could not read it: {exc}"
+    if post is None:
+        return None, None, f"head {head[:12]} holds no regular file at this path"
+    return post, base or b"", None
 
 
-def parse_diff_for_new_file_check(diff_text, files):
-    """A second pass: mark files whose old side is /dev/null (whole file is in the diff)."""
-    cur = None
-    for line in diff_text.splitlines():
-        if line.startswith("--- "):
-            cur = "/dev/null" if line.strip() == "--- /dev/null" else "existing"
-        elif line.startswith("+++ ") and cur is not None:
-            target = line[4:].strip()
-            if target != "/dev/null":
-                path = target[2:] if target.startswith("b/") else target
-                if path in files and cur == "/dev/null":
-                    files[path].is_new = True
-            cur = None
-
-
-# ------------------------------------------------------------------- post-image retrieval
-def read_post_image(fd, source_root):
-    """Return (bytes, reason_if_unavailable): the post image as git or the file holds
-    it, decoded by ast.parse alone (scan_file). Never guesses: an unavailable post image
-    is reported, not silently skipped, because a scanner that drops files quietly is
-    indistinguishable from one that found nothing."""
-    if source_root:
-        try:
-            with open(f"{source_root}/{fd.path}", "rb") as handle:
-                return handle.read(), None
-        except OSError as exc:
-            return None, f"--source-root has no readable {fd.path}: {exc.strerror}"
-    if fd.post_blob:
-        result = subprocess.run(
-            ["git", "cat-file", "-p", fd.post_blob],
-            capture_output=True,
-        )
-        if result.returncode == 0:
-            return result.stdout, None
-        blob_reason = (
-            f"post-image blob {fd.post_blob} not in the local object store "
-            f"(fetch the PR head: git fetch origin refs/pull/N/head)"
-        )
-    else:
-        blob_reason = "diff carries no index line, so the post-image blob is unknown"
-    if fd.is_new:
-        # A file added by the PR is fully contained in the diff.
-        lines, expected = [], 1
-        for lineno, text in fd.new_text_from_diff:
-            while expected < lineno:
-                lines.append("")
-                expected += 1
-            lines.append(text)
-            expected += 1
-        return "\n".join(lines).encode("utf-8", "surrogateescape"), None
-    return None, blob_reason
+def read_record(path):
+    """scope.json (_scope.record's), or SystemExit naming why it is no record: a run
+    without its file list must stop, never scan nothing."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"scan_index_width: {path} unreadable: {exc}") from exc
 
 
 # ------------------------------------------------------------------------- the AST pass
@@ -211,14 +158,13 @@ class KernelScopeScanner(ast.NodeVisitor):
                 return True
             if isinstance(sub, ast.Name) and _is_widen_name(sub.id):
                 return True
-            if isinstance(sub, ast.Call):
-                func = sub.func
-                if getattr(func, "attr", None) == "to" and sub.args:
-                    if KernelScopeScanner._widens(sub.args[0]):
-                        return True
-                if getattr(func, "attr", None) in {"astype", "cast"} and sub.args:
-                    if KernelScopeScanner._widens(sub.args[0]):
-                        return True
+            if (
+                isinstance(sub, ast.Call)
+                and getattr(sub.func, "attr", None) in {"to", "astype", "cast"}
+                and sub.args
+                and KernelScopeScanner._widens(sub.args[0])
+            ):
+                return True
         return False
 
     @staticmethod
@@ -347,7 +293,7 @@ class KernelScopeScanner(ast.NodeVisitor):
         # parameter whose NAME looked stride-ish (244 on aiter#4978); reporting only the ones
         # the code multiplies keeps the same signal without the name list.
         multiplicands = set()
-        for _, _, provenance, _scope in self.hits[before:]:
+        for _, _, provenance, _where in self.hits[before:]:
             multiplicands.update(provenance)
         for a in params:
             if (
@@ -383,9 +329,9 @@ class KernelScopeScanner(ast.NodeVisitor):
             targets = []
             if isinstance(sub, ast.Assign):
                 targets, value = sub.targets, sub.value
-            elif isinstance(sub, ast.AnnAssign) and sub.value is not None:
-                targets, value = [sub.target], sub.value
-            elif isinstance(sub, ast.AugAssign):
+            elif isinstance(sub, ast.AugAssign) or (
+                isinstance(sub, ast.AnnAssign) and sub.value is not None
+            ):
                 targets, value = [sub.target], sub.value
             else:
                 continue
@@ -465,59 +411,48 @@ def scan_file(path, data, added_lines):
 # ----------------------------------------------------------------------------- interface
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("repo", nargs="?")
-    parser.add_argument("pr", nargs="?")
-    parser.add_argument("--diff")
     parser.add_argument(
-        "--source-root",
-        help="directory holding the PR's post-image files; when omitted the post image is "
-        "recovered from the diff's index blobs via git cat-file",
+        "--scope",
+        required=True,
+        help="the run's scope.json (_scope.py record): the PR's files, head, merge base "
+        "and repository",
     )
     parser.add_argument("--json", action="store_true")
-    args = parser.parse_args()
-    if args.diff:
-        if args.repo or args.pr:
-            parser.error("--diff cannot be combined with repo/pr")
-    elif not args.repo or not args.pr:
-        parser.error("provide either --diff FILE or REPO PR")
-    return args
+    return parser.parse_args()
 
 
-def get_diff(args):
-    if args.diff:
-        # A file's lines are its bytes, whatever its encoding: read_post_image hands
-        # them back to ast.parse as they were (surrogateescape both ways).
-        with open(args.diff, encoding="utf-8", errors="surrogateescape") as handle:
-            return handle.read()
-    result = subprocess.run(
-        ["gh", "pr", "diff", args.pr, "--repo", args.repo],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return result.stdout
+def scan_files(record):
+    """(hits by path, untyped parameters by path, unscanned rows) over the PR's Python
+    files; scope.json without a file list (git could not name the files) is one
+    unscanned row for the whole PR."""
+    if record.get("files") is None:
+        why = "scope.json names no files: git could not list the PR's files"
+        return {}, {}, [{"path": "(every file)", "reason": why}]
+    hits, untyped, unscanned = {}, {}, []
+    for path, status in python_files(record):
+        post, base, reason = images(record, path, status)
+        if post is None:
+            unscanned.append({"path": path, "reason": reason})
+            continue
+        added = added_lines(base, post)
+        if not added:
+            continue
+        found, params, err = scan_file(path, post, added)
+        if err:
+            unscanned.append({"path": path, "reason": err})
+            continue
+        hits[path], untyped[path] = found, params
+    return hits, untyped, unscanned
 
 
 def main():
     args = parse_args()
-    diff_text = get_diff(args)
-    files = parse_diff(diff_text)
-    parse_diff_for_new_file_check(diff_text, files)
+    _panel.git_stdio()
+    hits_by_path, untyped_by_path, unscanned = scan_files(read_record(args.scope))
 
-    candidates, params, unscanned = [], [], []
-    for path, fd in sorted(files.items()):
-        if not path.endswith(PY_EXT):
-            continue
-        if not fd.added_lines:
-            continue
-        text, reason = read_post_image(fd, args.source_root)
-        if text is None:
-            unscanned.append({"path": path, "reason": reason})
-            continue
-        hits, untyped, err = scan_file(path, text, fd.added_lines)
-        if err:
-            unscanned.append({"path": path, "reason": err})
-            continue
+    candidates, params = [], []
+    for path, hits in sorted(hits_by_path.items()):
+        untyped = untyped_by_path[path]
         # One reasoning step clears one distinct expression, however many times a generated
         # kernel family repeats it, so identical expressions in a file collapse to one row
         # that carries its own occurrence count and every line it appears on.
@@ -638,8 +573,8 @@ def main():
         for u in unscanned:
             print(f"  {u['path']}: {u['reason']}")
         print(
-            "  D9 CANNOT be cleared from this run. Recover the post images "
-            "(git fetch origin refs/pull/<N>/head, or pass --source-root) and re-scan."
+            "  D9 CANNOT be cleared for these files from this run: read their index "
+            "arithmetic by hand."
         )
     return 0
 
