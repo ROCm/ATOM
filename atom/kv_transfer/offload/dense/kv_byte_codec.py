@@ -232,13 +232,19 @@ class DenseKVByteCodec:
         block_id_groups: Sequence[Sequence[int]],
         *,
         reject_repeated: bool,
+        scratch_block: int | None = None,
     ) -> tuple[list[list[int]], list[int], list[int]]:
         groups = [
             self._normalize_block_ids(list(block_ids)) for block_ids in block_id_groups
         ]
         flat = [bid for block_ids in groups for bid in block_ids]
-        if reject_repeated and len(set(flat)) != len(flat):
-            raise ValueError("DenseKVByteCodec: duplicate block ids are not supported")
+        if reject_repeated:
+            # `scratch_block` may repeat: nothing reads what an unpack writes to it.
+            distinct = [bid for bid in flat if bid != scratch_block]
+            if len(set(distinct)) != len(distinct):
+                raise ValueError(
+                    "DenseKVByteCodec: duplicate block ids are not supported"
+                )
         return groups, flat, [len(block_ids) for block_ids in groups]
 
     def _validate_device_buf(self, device_buf: torch.Tensor, nblocks: int) -> None:
@@ -348,8 +354,14 @@ class DenseKVByteCodec:
         *,
         device: torch.device | str,
         stream: torch.cuda.Stream,
+        scratch_block: int | None = None,
     ) -> _PreparedDenseBlockIdGroups:
-        """Validate every dense staging group and upload its metadata once."""
+        """Validate every dense staging group and upload its metadata once.
+
+        ``scratch_block`` is a block an unpack may name more than once, to skip
+        a part of a chunk it has no block for: the part is written there and
+        never read.
+        """
 
         normalized_groups = []
         triton_groups = []
@@ -358,6 +370,7 @@ class DenseKVByteCodec:
                 self._normalize_block_id_groups(
                     block_id_groups,
                     reject_repeated=True,
+                    scratch_block=scratch_block,
                 )
             )
             normalized_groups.append(tuple(tuple(block_ids) for block_ids in groups))

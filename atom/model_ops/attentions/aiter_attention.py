@@ -941,6 +941,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             v_cache=v_cache,
             k_scale=module.k_scale,
             v_scale=module.v_scale,
+            window_pool=_is_swa_geometry(geometry),
         )
 
     def _n_valid_column_per_row_buffer(self, prefix: str = "") -> torch.Tensor:

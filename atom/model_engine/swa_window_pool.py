@@ -596,6 +596,15 @@ class SwaWindowManager:
 #: name of the STATE sizing class (`pool_layout.sub_pool_spec`) that backs the SWA pool; its entry = one scheduler block of SWA layers
 SWA_POOL_CLASS = "swa_window"
 
+def swa_pool_pages(config) -> int:
+    """Pages of the SWA window pool this engine runs with, 0 without one.
+
+    Known once the runner has sized the pools (`Config.pool_entries`): the scheduler's `BlockManager` and a KV connector's two halves all
+    read it, and the pool is on exactly where it says so.
+    """
+    return int((getattr(config, "pool_entries", None) or {}).get(SWA_POOL_CLASS, 0))
+
+
 #: tokens past a decode row's context its step may touch (placeholders of a deferred step, speculative drafts); the scheduler widens the
 #: row's range by this on both sides and the manager's `lookahead_tokens` covers the same span
 DECODE_SLACK_TOKENS = 8

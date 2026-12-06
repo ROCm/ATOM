@@ -101,6 +101,11 @@ class KVCacheTensor:
     # touch them. The dense codec skips them; the state tier reaches the same
     # bytes through ``state_entry_views``.
     per_request_state: bool = False
+    # True when the tensors above are a sliding-window layer's pages in the SWA
+    # window pool (`model_engine/swa_window_pool.py`): addressed by window page,
+    # not by scheduler block id, so a mover of blocks takes them as a pool of
+    # their own (`mooncake_store/swa_window.py`).
+    window_pool: bool = False
 
 
 @dataclass

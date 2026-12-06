@@ -76,6 +76,11 @@ _NON_PAGE_ROLES: frozenset[str] = frozenset(
         # entry as per-request recurrent state, addressed by request slot. It
         # is checked rather than merely skipped -- see `build_mp_transfer_tensors`.
         "per_request_state",
+        # Not a plane either: True marks a sliding-window layer's tensors in the
+        # SWA window pool, addressed by window page. The Mooncake Store offload
+        # moves them (`mooncake_store/swa_window.py`); this layout never sees
+        # the pool, which the engine keeps off under a vLLM plugin.
+        "window_pool",
     }
 )
 
