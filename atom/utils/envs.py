@@ -837,6 +837,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # of the step (mono/runner.py finish_step) instead of the GPU hanging. Use
     # with --enforce-eager.
     "ATOM_MONO_DEBUG": lambda: os.getenv("ATOM_MONO_DEBUG", "0") == "1",
+    # GLM-5.2 mono kernel scheduling switches, read once per kernel build
+    # (atom/models/glm52/mono/kernels/{kernel,layout}.py). All of the variants
+    # are bit-identical; they exist to A/B one schedule change against the one
+    # before it in a single process. Named MONO_*, not ATOM_MONO_*, as they
+    # were before they were registered here.
+    "MONO_DN_HOIST": lambda: os.getenv("MONO_DN_HOIST", "1") == "1",
+    "MONO_R2_OFF": lambda: os.getenv("MONO_R2_OFF", "0") == "1",
+    "MONO_SPLIT_QHEADS": lambda: os.getenv("MONO_SPLIT_QHEADS", "1") == "1",
+    "MONO_UG_SCALE_PAIR": lambda: os.getenv("MONO_UG_SCALE_PAIR", "1") == "1",
+    "MONO_DN_BATCH": lambda: _optional_int_env("MONO_DN_BATCH"),
+    "MONO_PTPC_CHUNK": lambda: _optional_int_env("MONO_PTPC_CHUNK"),
     # gfx950 mono mailbox retry spacing in s_sleep units (1..127, unset: 4; 16
     # beside a KV transfer or offload connector, set by Config). Read and
     # checked by atom/mono/polling.py at import, which needs no ATOM import; 1
