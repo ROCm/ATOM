@@ -26,17 +26,15 @@ push, and the mailbox tag tells the two layers apart. Between steps the region
 is zeroed and peer-fenced (``StepMailboxes.begin_step``).
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
-import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import gpu, range_constexpr
-from flydsl.expr.typing import Int32, Int64, T
+from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr.typing import T
 
 from atom.models.kimi_k3.mono.kernels import token_groups
 from atom.models.kimi_k3.mono.kernels.attention.kda import (
-    _SOURCES,
     COLS,
     HIDDEN,
     LDS_PAD,
@@ -46,71 +44,38 @@ from atom.models.kimi_k3.mono.kernels.attention.kda import (
     TG,
     groups,
     seam_moves,
-    stage_gate,
-    stage_mix,
-    stage_slice,
 )
 from atom.mono.device import gemv
 from atom.mono.device.ops import (
     bf2_f32,
     bf16_round,
-    kernel_symbol,
     mfma_bf16,
     row_sum,
     rsrc,
     traced,
 )
-from atom.mono.device.ranks import peer_bases, sum_partials
-from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
-from atom.mono.device.sync import Mailbox, preg, sreg
-from atom.mono.plan.build_key import key_tuple, symbol_params
-from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
+from atom.mono.device.ranks import (
+    poll_words,
+    sum_partials,
+    sum_partials_batch,
+)
+from atom.mono.plan.execution import THREADS, WAVES
 from atom.mono.plan.layout import PAIR_BYTES, PeerLayout, Writers, pair_layout
-from atom.mono.runtime.abi import KernelAbi
-from atom.mono.runtime.kernels import builds
 
 TP = 8
 OROWS = HIDDEN  # o_proj rows (full hidden, a rank's K slice)
 OTASKS = OROWS // ROWS  # 448
 OK = PROJ  # K = 1536 a rank
 OKCH = OK // 128  # 12 chunks
-GEMV0 = NA  # the first gemv CTA
-GEMV_N = BLOCKS - NA  # 200
-TL_POINTS = 6  # start, gemv, pushed, reduced, slice/gate, mix
-
-_STREAM = fx.Stream(None)
 
 
 @dataclass(frozen=True)
 class AttnPostBuild:
-    # ``sym``: the field's short name in the kernel symbol (``symbol_params``)
-    tokens: int = field(metadata={"sym": "s"})
-    # the MLP AttnRes block sources
-    nblocks: int = field(metadata={"sym": "nb"})
-    eps: float = 1e-5
-    out_eps: float = 1e-5
-    timeline: bool = field(default=False, metadata={"sym": "t"})
+    """K2a's regions' shape (``scratch_layout``): the layer kernel
+    (``layer.K2Build``) runs its stages."""
 
-
-ABI = KernelAbi(
-    (
-        "core",
-        "w_o",
-        "prefix",
-        "blocks",
-        "blk_sm",
-        "blk_sr",
-        "ares_nw",
-        "ares_qk",
-        "in_nw",
-        "x_out",
-        "scratch",
-        "peers",
-        "rank",
-        "layer",
-        "tl",
-    )
-)
+    tokens: int
+    nblocks: int
 
 
 # o_proj's all-reduce in two halves: a column's partials go to the rank owning
@@ -262,12 +227,34 @@ def stage_reduce(c, task):
     and sends the sum to every rank's DG; every other rank reads it there.
 
     There are ``s * COLS / 2`` work items and ``THREADS`` threads, so the pass
-    is strided past 8 rows.
+    is strided past 8 rows, and then every pass is polled at once
+    (``reduce_owner``; another rank: its DG pairs in one batch).
     """
     s, tid = c["S"], c["tid"]
     n = s * (COLS // 2)
     owner = task // OWN_TASKS == c["rank"]
-    for i in range_constexpr((n + THREADS - 1) // THREADS):
+    npass = (n + THREADS - 1) // THREADS
+    if const_expr(npass > 1):
+        if owner:
+            reduce_owner(c, task)
+        else:
+            es = [tid + THREADS * i for i in range(npass)]
+            ats = []
+            for i in range_constexpr(npass):
+                e = fx.min(es[i], n - 1)
+                ats.append((e // (COLS // 2), task * COLS + 2 * (e % (COLS // 2))))
+            got = poll_words(
+                c["poll"], c["dg_own"], [(t * HIDDEN + col) // 2 for t, col in ats]
+            )
+            for i in range_constexpr(npass):
+                if es[i] < n:
+                    lo, hi = bf2_f32(got[i])
+                    t, cp = ats[i][0], es[i] % (COLS // 2)
+                    fx.ptr_store(lo, c["delta_lds"] + (t * COLS + 2 * cp))
+                    fx.ptr_store(hi, c["delta_lds"] + (t * COLS + 2 * cp + 1))
+        gpu.barrier()
+        return
+    for i in range_constexpr(npass):
         e = tid + THREADS * i
         if e < n:
             t = e // (COLS // 2)
@@ -297,156 +284,38 @@ def stage_reduce(c, task):
     gpu.barrier()
 
 
-@builds(AttnPostBuild, ABI)
-def build(key: AttnPostBuild):
-    s, ns = key.tokens, key.nblocks + 1
-    # ``stage_reduce`` strides, so only ``stage_o``'s single pass binds here
-    assert s * (ROWS // 2) <= THREADS
-    lay = scratch_layout(key)
-
-    @fx.struct
-    class Smem:
-        red: fx.Array[fx.Float32, WAVES * 64 * 4, 16]
-        xl: fx.Array[fx.Int32, s * (OK + LDS_PAD) // 2, 16]
-        vals: fx.Array[fx.Float32, s * ns * COLS, 16]
-        dl: fx.Array[fx.Float32, s * COLS, 16]
-        tls: fx.Array[fx.Int64, TL_POINTS, 16]
-
-    keyed = key_tuple(key, _SOURCES)
-    name = kernel_symbol("k3_mono_attn_post", **symbol_params(key))
-
-    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
-    def attn_post(
-        core: Int64,
-        w_o: Int64,
-        prefix: Int64,
-        blocks: Int64,
-        blk_sm: Int32,
-        blk_sr: Int32,
-        ares_nw: Int64,
-        ares_qk: Int64,
-        in_nw: Int64,
-        x_out: Int64,
-        scratch: Int64,
-        peers: Int64,
-        rank: Int32,
-        layer: Int32,
-        tl: Int64,
-    ):
-        _ = keyed
-        tid = fx.thread_idx.x
-        bid = fx.block_idx.x
-        lds = fx.SharedAllocator().allocate(Smem).peek()
-        mb = Mailbox(layer)
-        bases = peer_bases(peers, TP)
-        play = peer_layout(s)
-        c = {
-            "S": s,
-            "NS": ns,
-            "NB": key.nblocks,
-            "tid": tid,
-            "bid": bid,
-            "lane": tid % 64,
-            "wave": tid // 64,
-            "rank": rank,
-            "delta": True,
-            "debug": False,
-            "eps": key.eps,
-            "out_eps": key.out_eps,
-            "put": mb.put,
-            "put_bf": mb.put_bf,
-            "poll": mb.poll,
-            "red": lds.red.ptr,
-            "xl": lds.xl.ptr,
-            "vals": lds.vals.ptr,
-            "delta_lds": lds.dl.ptr,
-            "xbuf": x_out,
-            "ar_peer": [preg(b, play, "ar") for b in bases],
-            "ar_own": preg(load_own(peers, rank), play, "ar"),
-            "dg_peer": [preg(b, play, "dg") for b in bases],
-            "dg_own": preg(load_own(peers, rank), play, "dg"),
-            "args": {
-                "core": core,
-                "w_o": w_o,
-                "prefix": prefix,
-                "blocks": blocks,
-                "blk_sm": blk_sm,
-                "blk_sr": blk_sr,
-                "ares_nw": ares_nw,
-                "ares_qk": ares_qk,
-                "in_nw": in_nw,
-                "x_dbg": 0,
-            },
-        }
-        for region in ("part", "wgt", "msq", "xrdy"):
-            c[region] = sreg(scratch, lay[region][0], region)
-        on, tls = key.timeline, lds.tls.ptr
-        stamp_begin(on, tls, tid, TL_POINTS)
-        if bid >= GEMV0:
-            gi = bid - GEMV0
-            # every task's weights in flight first: nothing here polls
-            ops = [o_loads(c, o_task_or(gi, gi + GEMV_N * j)) for j in range(3)]
-            load_core(c)
-            stamp(on, tls, tid, 1)
-            for j in range_constexpr(3):
-                if gi + GEMV_N * j < OTASKS:
-                    stage_o(c, gi + GEMV_N * j, ops[j])
-            stamp(on, tls, tid, 2)
-        if bid < NA:
-            stage_reduce(c, bid)
-            stamp(on, tls, tid, 3)
-            stage_slice(c, bid)
-            if bid < s:
-                stage_gate(c, bid)
-            stamp(on, tls, tid, 4)
-            stage_mix(c, bid)
-            stamp(on, tls, tid, 5)
-        stamp_flush(on, tls, tl, tid, bid, TL_POINTS)
-
-    @flyc.jit
-    def launch(
-        core: Int64,
-        w_o: Int64,
-        prefix: Int64,
-        blocks: Int64,
-        blk_sm: Int32,
-        blk_sr: Int32,
-        ares_nw: Int64,
-        ares_qk: Int64,
-        in_nw: Int64,
-        x_out: Int64,
-        scratch: Int64,
-        peers: Int64,
-        rank: Int32,
-        layer: Int32,
-        tl: Int64,
-        stream: fx.Stream = _STREAM,
-    ):
-        _ = keyed
-        attn_post(
-            core,
-            w_o,
-            prefix,
-            blocks,
-            blk_sm,
-            blk_sr,
-            ares_nw,
-            ares_qk,
-            in_nw,
-            x_out,
-            scratch,
-            peers,
-            rank,
-            layer,
-            tl,
-        ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
-
-    ABI.check(attn_post, launch)
-    return launch
-
-
-def load_own(peers, rank):
-    """This rank's own peer buffer base (its entry of the table)."""
-    from atom.mono.device.ops import load_ptr64
-
-    return load_ptr64(peers, rank)
+@traced
+def reduce_owner(c, task):
+    """``stage_reduce``'s owner past one pass: every pass's 8 partials in one
+    poll, each summed in rank order (``sum_partials_batch``) -> bf16 -> every
+    rank's DG and this CTA's delta. A pass past ``n`` repeats the last item
+    and stores nothing."""
+    s, tid = c["S"], c["tid"]
+    n = s * (COLS // 2)
+    npass = (n + THREADS - 1) // THREADS
+    es = [tid + THREADS * i for i in range(npass)]
+    items = []
+    for i in range_constexpr(npass):
+        e = fx.min(es[i], n - 1)
+        t, cp = e // (COLS // 2), e % (COLS // 2)
+        items.append((t, cp, task * COLS + 2 * cp))
+    sums = sum_partials_batch(
+        c["poll"],
+        c["ar_own"],
+        [
+            lambda src, t=t, col=col: (
+                (src * s + t) * OWN_COLS + col - c["rank"] * OWN_COLS
+            )
+            // 2
+            for t, _, col in items
+        ],
+        TP,
+    )
+    for i in range_constexpr(npass):
+        t, cp, col = items[i]
+        lo, hi = bf16_round(sums[i][0]), bf16_round(sums[i][1])
+        if es[i] < n:
+            for p in range_constexpr(TP):
+                c["put_bf"](c["dg_peer"][p], t * HIDDEN + col, [lo, hi])
+            fx.ptr_store(lo, c["delta_lds"] + (t * COLS + 2 * cp))
+            fx.ptr_store(hi, c["delta_lds"] + (t * COLS + 2 * cp + 1))
