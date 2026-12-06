@@ -37,6 +37,7 @@ from atom.model_ops.fused_moe.sp_mega_moe import tp_mega_moe_selected
 from atom.model_ops.layernorm import (
     GemmaRMSNorm,
     fused_allreduce_gemma_rms_norm,
+    fused_allreduce_gemma_rms_norm_mxfp8_served,
     fused_allreduce_gemma_rms_norm_mxfp8_supported,
     fused_allreduce_gemma_rms_norm_quant,
 )
@@ -725,6 +726,27 @@ class MiniMaxM3MoE(nn.Module):
         return output.view(orig_shape)
 
 
+def _enable_tbo() -> bool:
+    """Whether this engine runs two-batch overlap (fixed at construction)."""
+    return bool(getattr(get_current_atom_config(), "enable_tbo", False))
+
+
+def _attn_qout_kernel_served() -> bool:
+    """`attn_qout.kernel_served` (imported here: the module needs aiter)."""
+    from atom.model_ops.minimax_m3 import attn_qout
+
+    return attn_qout.kernel_served()
+
+
+def _uses_tr_hybrid_graph() -> bool:
+    """True when the running config records TR_HYBRID token graphs (absent config or mode: False)."""
+    try:
+        mode = get_current_atom_config().compilation_config.cudagraph_mode
+    except (AssertionError, AttributeError):
+        return False
+    return bool(mode) and mode.uses_tr_hybrid()
+
+
 class MiniMaxM3Attention(nn.Module):
     def __init__(
         self,
@@ -952,6 +974,9 @@ class MiniMaxM3SparseAttention(nn.Module):
         # projection + norm / RoPE / NVFP4 inserts as aiter's fused chain. Set up after
         # load (`post_load`); `qkv_chain` stays False wherever that never runs.
         self.qkv_chain = False
+        # Attention -> o_proj MXFP8 hand-off (`_attn_qout`), decided in `post_load`:
+        # outside the traced forward, whose aiter probes would break the graph.
+        self.attn_qout = False
         # The qkv projection `forward` calls, bound per layer: the qkv linear (main's
         # call, nothing added per step), or `qkv_front` where `post_load` enables the
         # chain. A plain attribute (a bound method), not a submodule: no second name
@@ -985,6 +1010,7 @@ class MiniMaxM3SparseAttention(nn.Module):
         Decided afresh on every load: a weight-cache hit restores the exporting
         process's `qkv_chain` / `project_qkv`, which this layer may not be eligible
         for."""
+        self._attn_qout()
         self.qkv_chain = False
         self.project_qkv = self.qkv_proj.__call__
         if not self.qkv_chain_eligible:
@@ -1033,13 +1059,18 @@ class MiniMaxM3SparseAttention(nn.Module):
         whose sparse metadata allows the chain and whose rows aiter serves
         (`takes_chain`): only the activation's quant, the codes parked on this
         layer's attention impl, whose rope_cache runs the chain; the returned qkv
-        is then not computed (nothing reads it). In compiled code (traced once, it
-        serves every step: it holds no chain), with a pre-quantized input, or on
-        any other step: the qkv linear."""
-        if x_scale is None and not torch.compiler.is_compiling():
+        is then not computed (nothing reads it). A pre-quantized input (the fused
+        AR + RMSNorm's MXFP8: row-major E4M3 codes and 1x32 E8M0 scales, the
+        bytes `quant_activation` writes) is parked as it is. In compiled code
+        (traced once, it serves every step: it holds no chain), or on any other
+        step: the qkv linear."""
+        if not torch.compiler.is_compiling():
             m = hidden_states.shape[0]
             if self._takes_chain(m):
-                codes, scales = self._quant_activation(hidden_states)
+                if x_scale is None:
+                    codes, scales = self._quant_activation(hidden_states)
+                else:
+                    codes, scales = hidden_states, x_scale
                 self.attn.impl.park_qkv_chain_codes(
                     QkvChainCodes(
                         codes, scales, self.qkv_proj.weight, self.qkv_chain_scale
@@ -1063,6 +1094,11 @@ class MiniMaxM3SparseAttention(nn.Module):
         attn_output = self.attend(positions, qkv)
         if isinstance(attn_output, tuple):
             return self.o_proj(*attn_output)
+        if self.attn_qout:
+            from atom.model_ops.minimax_m3 import attn_qout
+
+            x, x_scale = attn_qout.oproj_input(attn_output, self.attn.layer_name)
+            return self.o_proj(x, x_scale=x_scale)
         return self.o_proj(attn_output)
 
     def attend(self, positions: torch.Tensor, qkv: torch.Tensor):
@@ -1078,6 +1114,34 @@ class MiniMaxM3SparseAttention(nn.Module):
             dim=-1,
         )
         return self.attn(q, k, v, positions, qkv=qkv)
+
+    def _attn_qout(self) -> bool:
+        """Whether the attention writes o_proj's MXFP8 input: only where it was measured (gfx950 with
+        aiter's ``quant_out``, TP4) and with a native E4M3FN MXFP8 o_proj that does not run BF16, an NVFP4 KV
+        cache, no indexer CP, no TR_HYBRID token graphs and no Ulysses SP. Sets ``attn_qout``; called by
+        ``post_load``, never in the traced forward (the aiter probes there are not traceable).
+        """
+        ok = bool(
+            get_tensor_model_parallel_world_size() == 4
+            and _attn_qout_kernel_served()
+            and getattr(self.o_proj, "native_a8_group_rows", None) is not None
+            # E4M3FN weights (not W4A8 FP4): the path the codes were validated on
+            and getattr(self.o_proj, "params_dtype", None) == torch.float8_e4m3fn
+            # A BF16-fallback o_proj asserts ``x_scale is None``.
+            and not getattr(self.o_proj, "runs_bf16", False)
+            # TR_HYBRID replays the captured o_proj while attention re-runs as
+            # an eager region: the codes/scales handed over in Python would
+            # be stale at replay, so keep the ordinary BF16 hand-off there.
+            and not _uses_tr_hybrid_graph()
+            and self.attn.impl.kv_cache_dtype == "nvfp4"
+            and self.attn.impl.indexer_cp_group is None
+            # Ulysses SP: gather_heads consumes the BF16 output after the head
+            # exchange, which the parked codes/scales do not take part in.
+            and getattr(self.attn, "sp_columns", None) is None
+        )
+        self.attn_qout = ok
+        self.attn.impl.writes_oproj_input = ok
+        return ok
 
 
 class MiniMaxM3DecoderLayer(nn.Module):
@@ -1248,9 +1312,16 @@ class MiniMaxM3DecoderLayer(nn.Module):
     def _fused_ar_mxfp8(self) -> tuple[bool, bool]:
         """Whether the input and the post-attention AR + RMSNorm emit MXFP8 for
         the linear each feeds: the QKV projection, and the dense MLP's gate/up.
-        An MoE layer's post-attention norm stays bf16."""
+        An MoE layer's post-attention norm stays bf16, and so do both under TBO:
+        a split step routes the TP all-reduce through its own op
+        (`tensor_model_parallel_fused_allreduce_rmsnorm_quant`), which serves
+        the per-token and per-group FP8 quants only."""
+        if _enable_tbo():
+            return False, False
         return (
-            fused_allreduce_gemma_rms_norm_mxfp8_supported(self.self_attn.qkv_proj),
+            # gfx950 TP4's pull AR serves the QKV fold only (the one measured)
+            fused_allreduce_gemma_rms_norm_mxfp8_supported(self.self_attn.qkv_proj)
+            or fused_allreduce_gemma_rms_norm_mxfp8_served(self.self_attn.qkv_proj),
             not self.is_moe_layer
             and fused_allreduce_gemma_rms_norm_mxfp8_supported(self.mlp.gate_up_proj),
         )

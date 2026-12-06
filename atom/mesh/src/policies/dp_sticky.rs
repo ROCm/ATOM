@@ -7,7 +7,11 @@
 //! use minimum-load balancing. A stale mapping is replaced when its worker is
 //! no longer healthy or a candidate (another DP rank under idx2idx), the
 //! session has been idle for too long, or a request of the session failed with
-//! a server error or got no response.
+//! a server error or got no response. A new session whose
+//! `X-Dynamo-Parent-Session-ID` names a session bound to a usable candidate
+//! goes to that parent's worker (`inherit`), so an agent's subagents reuse its
+//! prefix cache, while that worker is within the live-session bound described
+//! in [`super::session_affinity`].
 
 use std::sync::Arc;
 
@@ -24,13 +28,17 @@ const NO_SESSION: &str = "no_session";
 
 impl SessionAffinityPolicy {
     /// `dp_sticky`: sessions keyed on `x-session-id`, placed by fewest live
-    /// sessions, and a placement reported as `new`, `rebind` or `expired`.
+    /// sessions, and a placement reported as `new`, `rebind` or `expired`. A new
+    /// session whose parent session is bound to a usable candidate goes to the
+    /// parent's worker (`inherit`) while that worker is within the live-session
+    /// bound (see the `session_affinity` module docs).
     pub(crate) fn dp_sticky() -> Self {
         Self::new(
             Arc::new(LeastSessionsPolicy),
             SessionProfile {
                 name: "dp_sticky",
                 result_as_branch: true,
+                inherit_parent: true,
             },
         )
     }
@@ -591,6 +599,272 @@ mod tests {
 
         let (selected, decision) = policy.select_with_decision(&ranks, &info).await;
         assert_eq!((selected, decision.branch), (Some(1), "hit"));
+    }
+
+    fn child_headers(session_id: &str, parent: &str) -> http::HeaderMap {
+        let mut headers = headers(session_id);
+        // aiperf sends the mixed-case name; HTTP header names are case-insensitive.
+        headers.insert("X-Dynamo-Parent-Session-ID", parent.parse().unwrap());
+        headers
+    }
+
+    /// Routes one request and returns the selected worker with its branch.
+    async fn route_with(
+        policy: &SessionAffinityPolicy,
+        workers: &[Arc<dyn Worker>],
+        headers: &http::HeaderMap,
+    ) -> (Option<usize>, &'static str) {
+        let info = SelectWorkerInfo {
+            headers: Some(headers),
+            ..Default::default()
+        };
+        let (selected, decision) = policy.select_with_decision(workers, &info).await;
+        (selected, decision.branch)
+    }
+
+    #[tokio::test]
+    async fn new_session_with_known_parent_goes_to_the_parent_worker() {
+        let policy = SessionAffinityPolicy::dp_sticky();
+        let ranks = dp_workers();
+        let new_session = |session: &'static str, rank| {
+            let policy = &policy;
+            let ranks = &ranks;
+            async move {
+                assert_eq!(
+                    route_with(policy, ranks, &headers(session)).await,
+                    (Some(rank), "new")
+                );
+            }
+        };
+
+        new_session("parent", 0).await;
+        // Unrelated sessions keep rank 1 level with rank 0, so the subagents stay
+        // within the live-session bound of their parent's rank.
+        new_session("other-1", 1).await;
+        // Least sessions would pick either rank; the subagent follows its parent to rank 0.
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child-1", "parent")).await,
+            (Some(0), "inherit")
+        );
+        new_session("other-2", 1).await;
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child-2", "parent")).await,
+            (Some(0), "inherit")
+        );
+        new_session("other-3", 1).await;
+        // A nested subagent chains through its direct parent.
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("grandchild", "child-1")).await,
+            (Some(0), "inherit")
+        );
+        // The inherited session is then pinned like any other.
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child-1", "parent")).await,
+            (Some(0), "hit")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("child-2")).await,
+            (Some(0), "hit")
+        );
+        // A session without a parent still goes to the rank with the fewest sessions.
+        new_session("other-4", 1).await;
+    }
+
+    #[tokio::test]
+    async fn a_parent_worker_over_the_session_bound_is_not_inherited() {
+        let policy = SessionAffinityPolicy::dp_sticky();
+        let ranks = dp_workers();
+
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("parent")).await,
+            (Some(0), "new")
+        );
+        // Rank 0 holds 1 session, rank 1 none: 1 <= 0 + max(1, 10% of 0.5), so inherit.
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child-1", "parent")).await,
+            (Some(0), "inherit")
+        );
+        // Rank 0 now holds 2, rank 1 still none: 2 > 0 + 1, so the next subagent is
+        // placed as new, on the rank with the fewest sessions.
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child-2", "parent")).await,
+            (Some(1), "new")
+        );
+        // Once rank 1 catches up, inheritance resumes.
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child-3", "parent")).await,
+            (Some(0), "inherit")
+        );
+    }
+
+    #[tokio::test]
+    async fn new_session_with_unknown_parent_uses_fewest_sessions() {
+        let policy = SessionAffinityPolicy::dp_sticky();
+        let ranks = dp_workers();
+
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("session-1")).await,
+            (Some(0), "new")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child", "missing")).await,
+            (Some(1), "new")
+        );
+        // An empty or self-referencing parent is ignored.
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("empty", "")).await,
+            (Some(0), "new")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("self", "self")).await,
+            (Some(1), "new")
+        );
+    }
+
+    #[tokio::test]
+    async fn parent_header_does_not_move_an_established_session() {
+        let policy = SessionAffinityPolicy::dp_sticky();
+        let ranks = dp_workers();
+
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("parent")).await,
+            (Some(0), "new")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("session")).await,
+            (Some(1), "new")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("session", "parent")).await,
+            (Some(1), "hit")
+        );
+    }
+
+    #[tokio::test]
+    async fn parent_header_is_ignored_for_expired_sessions() {
+        let policy = SessionAffinityPolicy::dp_sticky();
+        let ranks = dp_workers();
+
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("parent")).await,
+            (Some(0), "new")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("session")).await,
+            (Some(1), "new")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("other")).await,
+            (Some(0), "new")
+        );
+        // Expired: reassigned by session count (rank 1 holds fewer live sessions), not to the parent.
+        expire(&policy, "session");
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("session", "parent")).await,
+            (Some(1), "expired")
+        );
+    }
+
+    #[tokio::test]
+    async fn parent_header_is_ignored_for_rebound_sessions() {
+        let policy = SessionAffinityPolicy::dp_sticky();
+        let workers: Vec<Arc<dyn Worker>> = ["http://a:8000", "http://b:8000", "http://c:8000"]
+            .into_iter()
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+
+        assert_eq!(
+            route_with(&policy, &workers, &headers("parent")).await,
+            (Some(0), "new")
+        );
+        assert_eq!(
+            route_with(&policy, &workers, &headers("session")).await,
+            (Some(1), "new")
+        );
+        // Rebound: reassigned by session count (c holds none), not to the parent's worker a.
+        workers[1].set_healthy(false);
+        assert_eq!(
+            route_with(&policy, &workers, &child_headers("session", "parent")).await,
+            (Some(2), "rebind")
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_parent_worker_falls_back_to_fewest_sessions() {
+        let policy = SessionAffinityPolicy::dp_sticky();
+        let ranks = dp_workers();
+
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("parent")).await,
+            (Some(0), "new")
+        );
+        ranks[0].set_healthy(false);
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child", "parent")).await,
+            (Some(1), "new")
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_parent_falls_back_to_fewest_sessions() {
+        let policy = SessionAffinityPolicy::dp_sticky();
+        let ranks = dp_workers();
+
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("parent")).await,
+            (Some(0), "new")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("other")).await,
+            (Some(1), "new")
+        );
+        // The parent's rank is within the live-session bound (it holds none once
+        // the parent expires), so only the expiry check keeps the child from
+        // inheriting: it is placed as new, on the rank with the fewest sessions.
+        expire(&policy, "parent");
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child", "parent")).await,
+            (Some(0), "new")
+        );
+    }
+
+    #[tokio::test]
+    async fn parent_with_a_failed_request_falls_back_to_fewest_sessions() {
+        let policy = SessionAffinityPolicy::dp_sticky();
+        let ranks = dp_workers();
+
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("parent")).await,
+            (Some(0), "new")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("other")).await,
+            (Some(1), "new")
+        );
+        // The parent's binding is released, so its child is placed like a new session.
+        policy.on_dispatch_failed(Some(&headers("parent")), &ranks[0]);
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child", "parent")).await,
+            (Some(0), "new")
+        );
+    }
+
+    #[tokio::test]
+    async fn inherited_session_dispatch_is_not_a_worker_change() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let policy = SessionAffinityPolicy::dp_sticky();
+        let ranks = dp_workers();
+
+        assert_eq!(route(&policy, &ranks, "prefill", "parent").await, 0);
+        let child = child_headers("child", "parent");
+        for _ in 0..2 {
+            let (selected, _) = route_with(&policy, &ranks, &child).await;
+            assert_eq!(selected, Some(0));
+            policy.on_dispatch("prefill", Some(&child), &ranks[0]);
+        }
+        assert!(worker_changes(&handle.render()).is_empty());
     }
 
     #[tokio::test]

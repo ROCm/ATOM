@@ -6,6 +6,14 @@
 //! a request of the session fails on its bound worker. Under ATOM PD idx2idx
 //! rank mapping, a failed prefill also releases the decode binding, although
 //! the decode was never sent.
+//!
+//! With [`SessionProfile::inherit_parent`], the inner policy does not place
+//! every first request: a new session whose `X-Dynamo-Parent-Session-ID` names
+//! a session bound to a usable candidate goes to that worker instead
+//! (`inherit`), so an agent's subagents reuse its prefix cache, unless that
+//! worker holds more live sessions than the fewest any usable candidate holds
+//! plus a slack of `max(1, 10% of the mean)`; then the inner policy places it
+//! as `new`.
 
 use std::{
     collections::HashMap,
@@ -21,12 +29,12 @@ use crate::{
     core::Worker,
     observability::metrics::{
         metrics_labels::{
-            AFFINITY_EXPIRED, AFFINITY_HIT, AFFINITY_NEW, AFFINITY_REBIND,
+            AFFINITY_EXPIRED, AFFINITY_HIT, AFFINITY_INHERIT, AFFINITY_NEW, AFFINITY_REBIND,
             WORKER_CHANGE_RANK_MAPPING,
         },
         MeshMetrics,
     },
-    routers::comm::header_utils::extract_sticky_routing_key,
+    routers::comm::header_utils::{extract_parent_session_id, extract_sticky_routing_key},
 };
 
 const SESSION_REASSIGNMENT_IDLE_TIMEOUT: Duration = Duration::from_secs(120 * 60);
@@ -122,6 +130,17 @@ impl SessionTable {
         Lookup::Hit(index)
     }
 
+    /// The usable worker index `key` is bound to, without touching the
+    /// binding: not idle for too long, no request failed since it was placed,
+    /// and its worker is among `workers` and usable.
+    fn bound_index(&self, key: &str, workers: &[Arc<dyn Worker>], now: Instant) -> Option<usize> {
+        let assignment = self.assignments.get(key)?;
+        if self.is_expired(&assignment, now) || assignment.failed {
+            return None;
+        }
+        available_index(workers, &assignment.worker)
+    }
+
     /// Bind `key` to `worker` as `result`. A rebound session keeps where its
     /// last request was sent, so the next dispatch can tell whether the worker
     /// changed.
@@ -207,12 +226,17 @@ impl SessionTable {
 }
 
 /// What a composition of the session layer and an inner policy is: the name
-/// it reports, and whether a placement reports the session result (`new`,
-/// `rebind`, `expired`) instead of the inner policy's branch.
+/// it reports, whether a placement reports the session result (`new`,
+/// `rebind`, `expired`) instead of the inner policy's branch, and whether a
+/// new session may inherit its parent session's worker (`inherit`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SessionProfile {
     pub name: &'static str,
     pub result_as_branch: bool,
+    /// A new session whose `X-Dynamo-Parent-Session-ID` names a session bound
+    /// to a usable candidate goes to that worker, reported as `inherit`, while
+    /// the worker is within the live-session bound (see the module docs).
+    pub inherit_parent: bool,
 }
 
 pub struct SessionAffinityPolicy {
@@ -256,6 +280,30 @@ impl SessionAffinityPolicy {
     /// The table key for a request.
     fn binding_key<'a>(&self, headers: Option<&'a http::HeaderMap>) -> Option<&'a str> {
         extract_sticky_routing_key(headers)
+    }
+
+    /// The worker of a new session's parent session, when the parent is bound
+    /// to a usable candidate that is within the live-session bound: at most
+    /// the fewest live sessions any usable candidate holds, plus
+    /// `max(1, 10% of their mean)`. A self-referencing parent finds none: a new
+    /// session is not bound yet while the caller holds `assign_lock`.
+    fn parent_index(
+        &self,
+        headers: Option<&http::HeaderMap>,
+        workers: &[Arc<dyn Worker>],
+        now: Instant,
+    ) -> Option<usize> {
+        let parent = extract_parent_session_id(headers)?;
+        let index = self.table.bound_index(parent, workers, now)?;
+        let counts = self.table.counts_for(workers, now);
+        let usable: Vec<usize> = (0..workers.len())
+            .filter(|&candidate| workers[candidate].is_available())
+            .map(|candidate| counts[candidate])
+            .collect();
+        let fewest = usable.iter().copied().min()?;
+        let mean = usable.iter().sum::<usize>() as f64 / usable.len() as f64;
+        let slack = (0.1 * mean).max(1.0);
+        (counts[index] as f64 <= fewest as f64 + slack).then_some(index)
     }
 
     fn hit(index: usize) -> (Option<usize>, RouteDecision) {
@@ -326,10 +374,11 @@ fn available_index(workers: &[Arc<dyn Worker>], identity: &WorkerIdentity) -> Op
 
 #[async_trait]
 impl LoadBalancingPolicy for SessionAffinityPolicy {
-    /// A hit reports `hit`. A placement reports the inner policy's decision, or
-    /// the session result (`new`, `rebind`, `expired`) when the profile asks
-    /// for it, as `dp_sticky`'s does. A request without a session key is the
-    /// inner policy's alone.
+    /// A hit reports `hit`. An inherited new session reports `inherit`. Any
+    /// other placement reports the inner policy's decision, or the session
+    /// result (`new`, `rebind`, `expired`) when the profile asks for it, as
+    /// `dp_sticky`'s does. A request without a session key is the inner
+    /// policy's alone.
     async fn select_with_decision(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -347,6 +396,17 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         match self.table.lookup(key, workers, now) {
             Lookup::Hit(index) => Self::hit(index),
             Lookup::Miss { result, avoid } => {
+                if result == AFFINITY_NEW && self.profile.inherit_parent {
+                    if let Some(index) = self.parent_index(info.headers, workers, now) {
+                        self.table.bind(
+                            key,
+                            WorkerIdentity::from_worker(&workers[index]),
+                            now,
+                            AFFINITY_NEW,
+                        );
+                        return (Some(index), RouteDecision::branch(AFFINITY_INHERIT));
+                    }
+                }
                 self.place(key, workers, info, now, result, &avoid).await
             }
         }
@@ -503,6 +563,55 @@ mod tests {
         }
     }
 
+    /// Parent inheritance is opt-in per profile: without it, a new session's
+    /// parent header is ignored and the inner policy places it.
+    #[tokio::test]
+    async fn parent_inheritance_follows_the_profile() {
+        let workers: Vec<Arc<dyn Worker>> = ["http://a:8000", "http://b:8000"]
+            .into_iter()
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+        let request = |session: &str, parent: Option<&str>| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert("x-session-id", session.parse().unwrap());
+            if let Some(parent) = parent {
+                headers.insert(
+                    crate::routers::comm::header_utils::PARENT_SESSION_HEADER,
+                    parent.parse().unwrap(),
+                );
+            }
+            headers
+        };
+        for (inherit_parent, child_worker, child_branch) in
+            [(true, 0, "inherit"), (false, 1, "new")]
+        {
+            let policy = SessionAffinityPolicy::new(
+                Arc::new(crate::policies::dp_sticky::LeastSessionsPolicy),
+                SessionProfile {
+                    name: "profiled",
+                    result_as_branch: true,
+                    inherit_parent,
+                },
+            );
+            let parent = request("parent", None);
+            let info = SelectWorkerInfo {
+                headers: Some(&parent),
+                ..Default::default()
+            };
+            assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
+            let child = request("child", Some("parent"));
+            let info = SelectWorkerInfo {
+                headers: Some(&child),
+                ..Default::default()
+            };
+            let (selected, decision) = policy.select_with_decision(&workers, &info).await;
+            assert_eq!(
+                (selected, decision.branch),
+                (Some(child_worker), child_branch)
+            );
+        }
+    }
+
     /// The layer forwards every hook of the trait to its inner policy except
     /// `name`, which the profile supplies, and `as_any`, which is the layer's.
     #[tokio::test]
@@ -513,6 +622,7 @@ mod tests {
             SessionProfile {
                 name: "profiled",
                 result_as_branch: false,
+                inherit_parent: false,
             },
         );
         let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://w:8000").build());
