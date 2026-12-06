@@ -332,16 +332,74 @@ def test_a_last_reviewed_head_that_is_gone_makes_a_full_round(pr):
     assert not (work / _scope.RANGE_DIFF).exists()
 
 
-def test_a_historical_head_compares_git_with_the_diff_alone(pr):
+@pytest.mark.parametrize(
+    "later, words",
+    [
+        (True, "GitHub's file list is for a later head"),
+        (False, "GitHub's file list was not read"),
+    ],
+)
+def test_a_historical_head_compares_git_with_the_diff_alone(pr, later, words):
+    """A later head is named only when the PR's head moved after the replayed one."""
     root, work = pr
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
-    meta["asOf"] = {"cutoff": "2026-11-01T00:00:00+00:00"}
+    meta["asOf"] = {"cutoff": "2026-11-01T00:00:00+00:00", "later_head": later}
     (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
     (work / _scope.PR_FILES).unlink()
     line, whole = scope(root, work)
     assert whole is True
     assert "historical head" in line
-    assert "GitHub's file list is for a later head" in line
+    assert words in line
+
+
+def blocked(head, rnd, ids, at):
+    """A bot review at `head` whose block is round `rnd`, carrying `ids` open."""
+    carry = {
+        "v": 1,
+        "pr": 7,
+        "head": head,
+        "round": rnd,
+        "open": [{"id": i} for i in ids],
+    }
+    return review(head, "Review: x\n\n" + _panel.carry_line(carry), at=at)
+
+
+def test_the_round_is_the_carried_blocks_plus_one_even_at_a_head_seen_before(pr):
+    """H1 was round 1, H2 round 2; the PR goes back to H1. The round is 3, read from
+    H2's block, so no new id r3.* is an id H2 carried (r2.*), and the delta runs from
+    H2, the head that block was posted on."""
+    root, work = pr
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    h1, h2 = meta["headRefOid"], "c" * 40
+    rows = [
+        blocked(h1, 1, ["r1.1.1"], "2026-12-01T00:00:00Z"),
+        blocked(h2, 2, ["r2.1.1"], "2026-12-02T00:00:00Z"),
+    ]
+    info = _scope.round_of(meta, rows, root)
+    assert info["round"] == 3 and info["old_head"] == h2
+    assert _scope.prior_open(meta, rows) == [{"id": "r2.1.1"}]
+
+
+def test_the_newest_block_sets_the_round_and_the_old_head(pr):
+    """Two blocks on heads other than this one: the newest is the carried one."""
+    root, work = pr
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    rows = [
+        blocked("b" * 40, 1, ["r1.1.1"], "2026-12-01T00:00:00Z"),
+        blocked("c" * 40, 2, ["r2.1.1"], "2026-12-02T00:00:00Z"),
+    ]
+    info = _scope.round_of(meta, rows, root)
+    assert info["round"] == 3 and info["old_head"] == "c" * 40
+
+
+@pytest.mark.parametrize("rnd", [0, -1, True, "2", None])
+def test_a_block_whose_round_is_not_a_round_is_no_block(pr, rnd):
+    root, work = pr
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    rows = [blocked("b" * 40, rnd, ["r1.1.1"], "2026-12-01T00:00:00Z")]
+    info = _scope.round_of(meta, rows, root)
+    assert info["round"] == 1 and "reset" in info
+    assert _scope.prior_open(meta, rows) == []
 
 
 def test_no_github_file_list_is_unverified(pr):

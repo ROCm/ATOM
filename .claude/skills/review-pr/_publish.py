@@ -413,8 +413,30 @@ def drop_pending(pr):
             _api(f"pulls/{pr}/reviews/{r['id']}", method="DELETE")
 
 
+def landed(review):
+    """Whether GitHub's answer is a submitted review: a link, and not PENDING."""
+    return (
+        isinstance(review, dict)
+        and bool(review.get("html_url"))
+        and review.get("state") != "PENDING"
+    )
+
+
+def read_back(pr, rid):
+    """The review as GitHub holds it, asked twice; None when neither answer has its
+    state."""
+    for _ in range(2):
+        got = _api(f"pulls/{pr}/reviews/{rid}")
+        if isinstance(got, dict) and isinstance(got.get("state"), str):
+            return got
+    return None
+
+
 def do_post(pr, v):
-    """Post `v` as one review; (ok, message). Only reached from main() under --post."""
+    """Post `v` as one review; (ok, message). Only reached from main() under --post.
+    When the answer to the submit is not a submitted review, the review is read back
+    by its id: submitted after all, it stands; still pending, it is deleted; unknown,
+    it is left (a later run deletes a pending one first, drop_pending)."""
     ok, why = identity_ok()
     if not ok:
         return False, why
@@ -422,7 +444,9 @@ def do_post(pr, v):
     opened = _api(f"pulls/{pr}/reviews", method="POST", body={"commit_id": v["head"]})
     if not isinstance(opened, dict) or not opened.get("node_id"):
         return False, f"GitHub opened no review: {str(opened)[:200]}"
-    rid, submitted = opened.get("id"), None
+    # Whether the review stays: submitted, or its state unknown. Anything else that
+    # happens after it opened deletes it.
+    rid, keep = opened.get("id"), False
     try:
         inline, loose = [], []
         for f in v["findings"]:
@@ -434,6 +458,17 @@ def do_post(pr, v):
             method="POST",
             body={"event": "COMMENT", "body": body},
         )
+        keep = landed(submitted)
+        if not keep:
+            back = read_back(pr, rid)
+            keep = back is None or back["state"] != "PENDING"
+            if back is None:
+                return False, (
+                    f"GitHub's answer to the submit was {str(submitted)[:200]}, and two "
+                    f"read-backs of review {rid} did not come back: whether it was "
+                    "submitted is unknown, so it is left as it is"
+                )
+            submitted = back if keep else submitted
     except Unknown as exc:
         return False, (
             f"GitHub's answer to the thread at {exc} was lost and two read-backs of the "
@@ -441,9 +476,9 @@ def do_post(pr, v):
             "submitted"
         )
     finally:
-        if not (isinstance(submitted, dict) and submitted.get("html_url")):
+        if not keep:
             _api(f"pulls/{pr}/reviews/{rid}", method="DELETE")
-    if isinstance(submitted, dict) and submitted.get("html_url"):
+    if landed(submitted):
         refused = sum(1 for f in loose if threadable(f))
         return True, (
             f"{submitted['html_url']}  ({len(inline)} inline, {refused} refused by "

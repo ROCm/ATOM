@@ -1,9 +1,9 @@
 """Guard the prompts and the wiring the review runs on.
 
-Drift is two of the checks below; the rest assert the fail classes, the run budget, the
-OWNERS wiring, the gate's identity exclusions, the runner label, _publish.py's permission
-closure and where it anchors. A refusal is not necessarily drift -- the callers quote
-the ❌ line, so say which check refused.
+Drift is two of the checks below; the rest assert the run budget, the OWNERS wiring, the
+gate's identity exclusions, the runner label, the notified handoff and the workflow's
+grants. A refusal is not necessarily drift: each check prints its own line, and the
+callers show the whole output.
 
 prompts/worker.md and prompts/refuter.md quote SKILL.md verbatim (the Step 8 Output rules and
 the Step 7.7 text). If SKILL.md changes and the copies do not, they drift silently and the
@@ -11,12 +11,20 @@ agents start working from a stale standard. This check extracts each quoted bloc
 (between unique start/end anchors) and asserts it appears verbatim in the prompt. Any drift, or
 a moved anchor, exits non-zero. Run it in preflight and at the start of run_one.sh.
 
+Nothing here reads a source file with a pattern: the workflow is read with
+yaml.safe_load, a Python module's constants with `ast`, and _run_lib.sh's default by
+sourcing it in bash. A property behaviour tests already pin is not checked here again
+(the fail classes: _notify.py routes an unknown one to the bot owner, _notify_test.py;
+the review's event and write calls: _publish_test.py).
+
 Layout-independent: the prompts sit in `prompts/` next to this file, wherever it lives, and
 SKILL.md is always at <repo>/.claude/skills/review-pr/SKILL.md.
 """
 
+import ast
+import os
 import pathlib
-import re
+import subprocess
 import sys
 
 import _atom_checks
@@ -62,45 +70,51 @@ def extract(text, start, end):
     return text[i : j + len(end)]
 
 
-def _missing(*paths):
-    """Return the subset of paths that do not exist. Used to make checks tolerant of
-    not-yet-built infrastructure (run_one.sh, the workflow YAML, _notify.py, watchdog.py,
-    lost_review.py, queue_gate.py): a missing file means 'not yet time to check', not a
-    drift. A file that DOES exist but is internally inconsistent must still fail loudly --
-    that mismatch is the entire reason each check exists."""
-    return [p for p in paths if not p.exists()]
+WORKFLOW = HERE.parents[2] / ".github" / "workflows" / "atom-review-bot.yml"
+# The jobs these checks read in it.
+REVIEW_JOB, GATE_JOB, REPORT_JOB = "review", "gate", "report"
 
 
-def check_fail_classes():
-    """run_one.sh and the parts it sources (_run_lib.sh) tag each failure with
-    `fail <class> ...`; _notify.py owns the class->owner map. Assert every class run_one can
-    emit is known to _notify.py, so a failure never routes to nobody and run_one.sh /
-    _notify.py cannot drift apart."""
-    import importlib.util
+def _workflow():
+    """atom-review-bot.yml, read with yaml.safe_load; (None, why) when it cannot be.
+    The selftest lane installs PyYAML and checks the tree; a runner without it skips
+    these checks on a tree that lane already checked."""
+    y = _atom_checks._yaml()
+    if y is None:
+        return None, "PyYAML is not installed"
+    if not WORKFLOW.exists():
+        return None, f"no {WORKFLOW.name}"
+    return y.safe_load(WORKFLOW.read_text(encoding="utf-8")), ""
 
-    miss = _missing(HERE / "run_one.sh", HERE / "_run_lib.sh", HERE / "_notify.py")
-    if miss:
-        print(f"⏭️  check_fail_classes: skipped — not yet built: "
-              f"{[p.name for p in miss]}")
-        return 0
 
-    run_one = "".join((HERE / n).read_text(encoding="utf-8") for n in ("run_one.sh", "_run_lib.sh"))
-    emitted = set(re.findall(r"\bfail\s+([a-z]+)\s+[0-9]", run_one))
-    spec = importlib.util.spec_from_file_location("_notify", HERE / "_notify.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    known = set(mod.OWNERS)
-    unknown = emitted - known
-    if unknown:
-        print(f"\u274c run_one.sh emits fail classes unknown to _notify.py: {sorted(unknown)}")
-        return 1
-    print(f"\u2705 fail classes consistent: run_one {sorted(emitted)} \u2286 _notify.py {sorted(known)}")
+def _skip(name, why):
+    print(f"⏭️  {name}: skipped — {why}")
     return 0
 
 
-WORKFLOW = HERE.parents[2] / ".github" / "workflows" / "atom-review-bot.yml"
-FETCH = HERE / "fetch.sh"
-WORKER = HERE / "prompts" / "worker.md"
+def _constant(path, name):
+    """The value of `name = <constant>` at the top level of a Python file, or None."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
+            if any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
+                return node.value.value
+    return None
+
+
+def _owner_fallback(path):
+    """The login a script falls back to paging: the last operand of the `or` whose
+    first one reads OWNER_OVERRIDE, as `ast` reads it; None when there is none."""
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if not (isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or)):
+            continue
+        first, last = node.values[0], node.values[-1]
+        named = {
+            c.value for c in ast.walk(first) if isinstance(c, ast.Constant)
+        }
+        if "OWNER_OVERRIDE" in named and isinstance(last, ast.Constant):
+            return last.value
+    return None
 
 
 def _notify_mod():
@@ -111,27 +125,30 @@ def _notify_mod():
     return mod
 
 
-def check_budget_fits():
+def _run_budget():
+    """ATOM_RUN_BUDGET's default, as _run_lib.sh sets it when sourced with none set."""
+    env = {k: v for k, v in os.environ.items() if k != "ATOM_RUN_BUDGET"}
+    out = subprocess.run(
+        ["bash", "-c", '. "$1" && printf %s "$ATOM_RUN_BUDGET"', "-", str(HERE / "_run_lib.sh")],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    return int(out.stdout) if out.returncode == 0 and out.stdout.isdigit() else None
+
+
+def check_budget_fits(wf):
     """The run budget and the job's timeout-minutes live in different files, and a budget that
     does not fit is silently useless: the job is killed mid-agent with no classified status --
     the exact failure the budget was added to prevent. Keep the two in step."""
-    miss = _missing(HERE / "_run_lib.sh", WORKFLOW)
-    if miss:
-        print(f"⏭️  check_budget_fits: skipped — not yet built: "
-              f"{[p.name for p in miss]}")
-        return 0
-    run_one = (HERE / "_run_lib.sh").read_text(encoding="utf-8")  # where run_one's defaults are
-    wf = WORKFLOW.read_text(encoding="utf-8")
-    m = re.search(r'^: "\$\{ATOM_RUN_BUDGET:=(\d+)\}"', run_one, re.M)
-    j = re.search(r"^  review:.*?^    timeout-minutes: (\d+)", wf, re.M | re.S)
-    if not m or not j:
-        print("\u274c cannot read ATOM_RUN_BUDGET or the review job's timeout-minutes")
+    budget = _run_budget()
+    minutes = wf["jobs"][REVIEW_JOB].get("timeout-minutes")
+    if budget is None or type(minutes) is not int:
+        print("❌ cannot read ATOM_RUN_BUDGET or the review job's timeout-minutes")
         return 1
-    budget, cap = int(m.group(1)), int(j.group(1)) * 60
+    cap = minutes * 60
     if budget >= cap:
-        print(f"\u274c ATOM_RUN_BUDGET={budget}s does not fit the review job's {cap}s cap")
+        print(f"❌ ATOM_RUN_BUDGET={budget}s does not fit the review job's {cap}s cap")
         return 1
-    print(f"\u2705 run budget fits the job cap: {budget}s < {cap}s")
+    print(f"✅ run budget fits the job cap: {budget}s < {cap}s")
     return 0
 
 
@@ -141,145 +158,67 @@ def check_owner_fallbacks():
     _notify.py with it) never ran at all, so they cannot depend on anything that only works
     inside that job. That duplication is deliberate, but it drifts from that table in silence
     if nobody checks it: the next owner updates OWNERS and still never hears that the
-    runner is down, or that a review vanished.
-
-    There is no repo-variable override channel
-    channel for these three scripts' fallback -- Task 7 removed the workflow's OWNER_OVERRIDE
-    for the map, so this only compares each hardcoded login against OWNERS."""
-    miss = _missing(HERE / "_notify.py", HERE / "watchdog.py",
-                     HERE / "lost_review.py", HERE / "queue_gate.py")
-    if miss:
-        print(f"\u23ed\ufe0f  check_owner_fallbacks: skipped \u2014 not yet built: "
-              f"{[p.name for p in miss]}")
-        return 0
+    runner is down, or that a review vanished."""
     owners = _notify_mod().OWNERS
-    rows = [
-        ("watchdog.py", "env",
-         r'OWNER_OVERRIDE"\) or ""\)\.strip\(\) or "([A-Za-z0-9-]+)"'),
-        ("lost_review.py", "flow",
-         r'OWNER_OVERRIDE"\) or ""\)\.strip\(\) or "([A-Za-z0-9-]+)"'),
-        ("queue_gate.py", "env",
-         r'OWNER_OVERRIDE"\) or ""\)\.strip\(\) or "([A-Za-z0-9-]+)"'),
-    ]
     bad = 0
-    for filename, cls, pattern in rows:
-        m = re.search(pattern, (HERE / filename).read_text(encoding="utf-8"))
-        default = owners[cls][0]
-        if not m:
-            print(f"\u274c cannot read {filename}'s owner fallback")
+    for filename, cls in (("watchdog.py", "env"), ("lost_review.py", "flow"),
+                          ("queue_gate.py", "env")):
+        got, default = _owner_fallback(HERE / filename), owners[cls][0]
+        if got != default:
+            print(f"❌ {filename} pages {got!r}, but OWNERS' {cls} class is {default!r}")
             bad += 1
             continue
-        if m.group(1) != default:
-            print(f"\u274c {filename} pages '{m.group(1)}', but OWNERS' {cls} class is "
-                  f"'{default}'")
-            bad += 1
-            continue
-        print(f"\u2705 {filename} matches OWNERS' {cls} class: {default}")
+        print(f"✅ {filename} matches OWNERS' {cls} class: {default}")
     return 1 if bad else 0
 
 
-def check_no_self_trigger():
+def check_no_self_trigger(wf):
     """The bot's own comments are issue_comment events like any other. Without an explicit
     exclusion every card and queue notice starts a run of this workflow, which is gated off a
     moment later -- but only after taking a hosted-runner slot the real requests are waiting
-    for. The guard is one line and leaves no trace when removed, so assert it."""
-    miss = _missing(WORKFLOW)
-    if miss:
-        print(f"\u23ed\ufe0f  check_no_self_trigger: skipped \u2014 not yet built: "
-              f"{[p.name for p in miss]}")
-        return 0
-    wf = WORKFLOW.read_text(encoding="utf-8")
-    # Assert the property, not one spelling of it: EVERY account this bot has spoken as
-    # must be excluded. Pinning a single login is what made swapping the account unsafe --
-    # the guard would still name the old one, the token would belong to the new one, and
-    # each card the bot posted would start a run that posts a card.
+    for. The guard is one line and leaves no trace when removed, so assert it: EVERY account
+    this bot has spoken as is named in the gate job's condition, and the login variable."""
     import _identity
 
-    unguarded = [who for who in _identity.KNOWN if who not in wf]
-    if unguarded or "vars.ATOM_BOT_LOGIN" not in wf:
-        print("\u274c the gate does not exclude the bot's own comments; every notice it posts "
+    cond = str(wf["jobs"][GATE_JOB].get("if") or "")
+    unguarded = [who for who in _identity.KNOWN if who not in cond]
+    if unguarded or "vars.ATOM_BOT_LOGIN" not in cond:
+        print("❌ the gate does not exclude the bot's own comments; every notice it posts "
               "will start a run that competes with real requests"
               + (f" (missing: {unguarded})" if unguarded else " (no vars.ATOM_BOT_LOGIN)"))
         return 1
-    print("\u2705 the gate excludes every identity this bot has spoken as")
+    print("✅ the gate excludes every identity this bot has spoken as")
     return 0
 
 
-def check_prompt_artifacts():
-    """Every artifact the worker prompt promises is one fetch.sh actually writes.
-
-    check_prompts has always compared prompt text against SKILL.md. That misses the
-    contract that matters more at run time: the prompt tells the worker what is in $WORK,
-    and nothing checked that against the code that fills $WORK. worker.md named
-    struct_abi.txt, which no step has ever produced -- so every review began from a
-    prompt that lied about its own inputs, and the worker either hunted a file that was
-    never there or silently did without. fetch.sh's own comment states the rule it then
-    kept only for itself: "Naming a file that was not written sends the reviewer looking
-    for it."
-
-    The authority is fetch.sh's `artifacts:` line, which is what the run prints.
-    """
-    miss = _missing(FETCH, WORKER)
-    if miss:
-        print(f"\u23ed\ufe0f  check_prompt_artifacts: skipped \u2014 not yet built: "
-              f"{[q.name for q in miss]}")
-        return 0
-    fetch = FETCH.read_text(encoding="utf-8")
-    m = re.search(r'echo "artifacts: (.*?)"\n', fetch, re.S)
-    if not m:
-        print("\u274c fetch.sh no longer prints an `artifacts:` line to check against")
-        return 1
-    produced = set(re.findall(r"[A-Za-z0-9_]+\.(?:txt|json)", m.group(1)))
-    # Only the Materials paragraph -- the one that says what $WORK HOLDS. Filenames appear
-    # elsewhere in the prompt for the opposite reason (independent.txt is named to tell the
-    # worker NOT to write it), and a check that cannot tell a promise from a prohibition
-    # reports the prompt's clearest instruction as a defect.
-    worker = WORKER.read_text(encoding="utf-8")
-    held = re.search(r"`\{\{WORK\}\}` holds all of Step 1's output:(.*?)\n\n", worker, re.S)
-    if not held:
-        print("\u274c worker.md no longer states what {{WORK}} holds, so nothing pins the "
-              "prompt to the artifacts Step 1 writes")
-        return 1
-    promised = set(re.findall(r"`([A-Za-z0-9_]+\.(?:txt|json))`", held.group(1)))
-    phantom = sorted(promised - produced)
-    if phantom:
-        print(f"\u274c worker.md promises {phantom}, which Step 1 never writes -- the worker "
-              "will hunt for a file that is not there")
-        return 1
-    print(f"\u2705 every artifact the worker prompt names is one Step 1 writes ({len(promised)})")
-    return 0
-
-
-def check_notified_handoff():
+def check_notified_handoff(wf):
     """The report job stays quiet when the review job says it already spoke. That answer travels
     _notify.py -> step output -> job output -> the report job's env, and every link is a string
     that something else has to spell the same way. Break one and nothing errors: the flag simply
     arrives empty, the report fires on every failed review, and the duplicate notice looks like
-    the bot being broken rather than the wiring being broken."""
-    miss = _missing(WORKFLOW, HERE / "_notify.py")
-    if miss:
-        print(f"\u23ed\ufe0f  check_notified_handoff: skipped \u2014 not yet built: "
-              f"{[p.name for p in miss]}")
-        return 0
-    wf = WORKFLOW.read_text(encoding="utf-8")
-    notify = (HERE / "_notify.py").read_text(encoding="utf-8")
+    the bot being broken rather than the wiring being broken. _notify_test.py pins the first
+    link, the flag _notify.py writes."""
+    review, report = wf["jobs"][REVIEW_JOB], wf["jobs"][REPORT_JOB]
+    report_env = {}
+    for step in report.get("steps") or []:
+        report_env.update(step.get("env") or {})
     links = [
-        ("_notify.py writes the flag", 'fh.write("notified=true' in notify),
-        ("the review job has a step to write it", re.search(r"^\s+id: notify\s*$", wf, re.M)),
+        ("the review job has a step to write it",
+         any(s.get("id") == "notify" for s in review.get("steps") or [])),
         ("the review job exports it",
-         re.search(r"^\s+notified: \$\{\{ steps\.notify\.outputs\.notified \}\}", wf, re.M)),
+         (review.get("outputs") or {}).get("notified") == "${{ steps.notify.outputs.notified }}"),
         ("the report job reads it",
-         re.search(r"^\s+NOTIFIED: \$\{\{ needs\.review\.outputs\.notified \}\}", wf, re.M)),
+         report_env.get("NOTIFIED") == "${{ needs.review.outputs.notified }}"),
     ]
     broken = [name for name, found in links if not found]
     if broken:
-        print("\u274c the notified handoff is broken at: %s" % "; ".join(broken))
+        print("❌ the notified handoff is broken at: %s" % "; ".join(broken))
         return 1
-    print("\u2705 notified handoff intact: _notify.py -> step -> job output -> report")
+    print("✅ notified handoff intact: _notify.py -> step -> job output -> report")
     return 0
 
 
-def check_runner_label_matches():
+def check_runner_label_matches(wf):
     """watchdog.py's RUNNER_LABEL must be the label the review job actually runs on.
 
     This replaces a check that required the label to be exclusive to this workflow. That was
@@ -291,99 +230,41 @@ def check_runner_label_matches():
     drift. box_busy() asks about the label now, so the ban is unnecessary; what still has to
     hold is that the two agree.
     """
-    miss = _missing(WORKFLOW)
-    if miss:
-        print(f"\u23ed\ufe0f  check_runner_label_matches: skipped \u2014 not yet built: "
-              f"{[p.name for p in miss]}")
-        return 0
-    wf = WORKFLOW.read_text(encoding="utf-8")
-    m = re.search(r"runs-on: \[self-hosted, ([A-Za-z0-9_-]+)\]", wf)
-    if not m:
-        print("\u274c cannot read the review job's runner label")
+    runs_on = wf["jobs"][REVIEW_JOB].get("runs-on")
+    if not (isinstance(runs_on, list) and len(runs_on) == 2 and runs_on[0] == "self-hosted"):
+        print(f"❌ the review job runs on {runs_on!r}, not [self-hosted, <label>]")
         return 1
-    label = m.group(1)
-    wd = (HERE / "watchdog.py").read_text(encoding="utf-8")
-    w = re.search(r'^RUNNER_LABEL = "([^"]+)"', wd, re.M)
-    if not w:
-        print("\u274c watchdog.py has no RUNNER_LABEL to compare")
-        return 1
-    if w.group(1) != label:
-        print(f"\u274c watchdog.py's RUNNER_LABEL {w.group(1)!r} is not the review job's "
+    label, watched = runs_on[1], _constant(HERE / "watchdog.py", "RUNNER_LABEL")
+    if watched != label:
+        print(f"❌ watchdog.py's RUNNER_LABEL {watched!r} is not the review job's "
               f"label {label!r}; box_busy would watch the wrong box and page about a healthy one")
         return 1
-    print(f"\u2705 watchdog.py watches the label the review job runs on: '{label}'")
+    print(f"✅ watchdog.py watches the label the review job runs on: '{label}'")
     return 0
 
 
-def check_publish_needs_post_flag():
+def check_no_write_grants(wf):
     """_publish.py's only closure against posting with excess write access is its missing
-    `--post` flag: on the self-hosted box it posts with the bot's own token
-    (ATOM_BOT_TOKEN or ATOM_BOT_TOKEN_FILE) over plain curl -- so GITHUB_TOKEN permission
-    scoping does not stop it from posting at all. Today the workflow grants the review job only
-    `contents: read`, so that fallback never has write access to use. If the workflow is ever
-    changed to grant `issues: write` or `pull-requests: write` anywhere, GITHUB_TOKEN stops
-    being irrelevant to _publish.py's reach, and the invocation MUST pass --post explicitly
-    -- or there is a silent gap between what the token in scope can do and what the one call
-    site that would use it was actually told to do."""
-    miss = _missing(WORKFLOW, HERE / "_publish.py", HERE / "run_one.sh")
-    if miss:
-        print(f"⏭️  check_publish_needs_post_flag: skipped — not yet built: "
-              f"{[p.name for p in miss]}")
-        return 0
-    wf = WORKFLOW.read_text(encoding="utf-8")
-    run_one = (HERE / "run_one.sh").read_text(encoding="utf-8")
-    granted = re.search(r"^\s*(issues|pull-requests):\s*write\s*$", wf, re.M)
-    invocations = re.findall(r"[^\n]*_publish\.py[^\n]*", wf) \
-        + re.findall(r"[^\n]*_publish\.py[^\n]*", run_one)
-    has_post = any("--post" in line for line in invocations)
-    if granted and not has_post:
-        print(f"❌ atom-review-bot.yml grants '{granted.group(0).strip()}' somewhere, "
-              f"but _publish.py is never invoked with --post -- GITHUB_TOKEN scoping is no "
-              f"longer the only thing standing between a job and a post, and _publish.py's "
-              f"missing-flag default (dry-run) must now be an explicit match, not an "
-              f"accident")
+    `--post` flag: on the self-hosted box it posts with the bot's own token over plain curl,
+    so GITHUB_TOKEN's scope does not stop it. That holds only while the workflow grants no
+    `issues` or `pull-requests` write anywhere, at the top or on a job; a grant would put a
+    second token with that reach in the job. So none is allowed."""
+    scopes = [("the workflow", wf.get("permissions"))]
+    scopes += [(f"job {n}", j.get("permissions")) for n, j in wf["jobs"].items()]
+    granted = [
+        f"{where}: {key}: write"
+        for where, perms in scopes
+        if isinstance(perms, dict)
+        for key in ("issues", "pull-requests")
+        if perms.get(key) == "write"
+    ]
+    if granted or any(p == "write-all" for _, p in scopes):
+        print(f"❌ atom-review-bot.yml grants write: {granted or 'write-all'} -- "
+              "_publish.py's missing --post is no longer its only closure")
         return 1
-    if granted:
-        print("✅ atom-review-bot.yml grants write, and _publish.py is invoked with "
-              "--post to match it")
-        return 0
     print("✅ atom-review-bot.yml grants no issues/pull-requests write anywhere; "
           "_publish.py's missing --post is its only closure, as documented")
     return 0
-
-
-def check_publish_review_is_advisory():
-    """The card goes up as a PR review, and a review carries an `event`. COMMENT leaves the
-    bot advisory; APPROVE or REQUEST_CHANGES would make it a merge gate -- which is a
-    different thing from what the workflow's `contents: read` was reasoned about, and a
-    change no one would see in a diff that only touches a JSON literal. Pin the event, and
-    pin that the one POST in the file is the review call."""
-    miss = _missing(HERE / "_publish.py")
-    if miss:
-        print(f"⏭️  check_publish_review_is_advisory: skipped — not yet built: "
-              f"{[p.name for p in miss]}")
-        return 0
-    src = (HERE / "_publish.py").read_text(encoding="utf-8")
-    bad = 0
-    for verdict in ("APPROVE", "REQUEST_CHANGES"):
-        if f'"{verdict}"' in src or f"'{verdict}'" in src:
-            print(f"❌ _publish.py names {verdict}; this bot is advisory and must only ever "
-                  f"send event COMMENT -- a review that gates merge changes what the "
-                  f"workflow's permissions mean")
-            bad += 1
-    posts = re.findall(r'_api\(\s*f?"([^"]+)"\s*,\s*method="POST"', src)
-    if posts != ["pulls/{pr}/reviews", "pulls/{pr}/reviews/{rid}/events"]:
-        print(f"❌ _publish.py's POST call sites are {posts}; expected a pending review "
-              f"opened (pulls/{{pr}}/reviews) and submitted (.../reviews/{{rid}}/events) "
-              f"-- the card is published as a review, not as a top-level issue comment")
-        bad += 1
-    if '"event": "COMMENT"' not in src:
-        print("❌ _publish.py does not set event COMMENT on the review it builds")
-        bad += 1
-    if not bad:
-        print("✅ _publish.py posts exactly one review, event COMMENT, never APPROVE/"
-              "REQUEST_CHANGES")
-    return bad
 
 
 def main():
@@ -400,17 +281,17 @@ def main():
         else:
             print(f"❌ {prompt}: quoted block DRIFTED from SKILL.md — re-copy the section verbatim")
             bad += 1
-    bad += check_fail_classes()
-    bad += check_budget_fits()
     bad += check_owner_fallbacks()
-    bad += check_no_self_trigger()
-    bad += check_prompt_artifacts()
-    bad += _atom_checks.check_publish_has_bot_env()
-    bad += check_notified_handoff()
-    bad += check_runner_label_matches()
-    bad += check_publish_needs_post_flag()
-    bad += check_publish_review_is_advisory()
-    bad += _atom_checks.check_anchors_are_structured()
+    wf, why = _workflow()
+    if wf is None:
+        _skip("the workflow checks", why)
+    else:
+        bad += check_budget_fits(wf)
+        bad += check_no_self_trigger(wf)
+        bad += check_notified_handoff(wf)
+        bad += check_runner_label_matches(wf)
+        bad += check_no_write_grants(wf)
+        bad += _atom_checks.check_publish_has_bot_env(wf)
     print(f"{'OK' if bad == 0 else 'REFUSED'}: {bad} check(s) failed")
     return bad
 

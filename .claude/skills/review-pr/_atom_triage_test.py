@@ -5,7 +5,6 @@
 
 import json
 import pathlib
-import re
 import subprocess
 import sys
 
@@ -13,7 +12,10 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import _atom_triage
 
-TEST = re.compile(r"(^|/)tests?/").search
+
+def TEST(path):
+    """A test path, as triage.py's TEST_PATH says: under a test(s)/ directory."""
+    return any(p in ("test", "tests") for p in pathlib.PurePosixPath(path).parts[:-1])
 
 
 def files(path, added):
@@ -52,26 +54,31 @@ def test_product_code_excludes_tests():
 
 def test_deep_outranks_quick_and_skill_code_is_standard():
     big_docs = files("docs/a.md", 301)
-    assert _atom_triage.depth(big_docs, [], TEST).startswith("Deep -- 301 added")
-    assert _atom_triage.depth(files("docs/a.md", 3), [], TEST).startswith("Quick")
+    assert _atom_triage.depth(big_docs, [], TEST) == (
+        "Deep",
+        "301 added lines (over 300)",
+    )
+    assert _atom_triage.depth(files("docs/a.md", 3), [], TEST)[0] == "Quick"
     skill = files(".claude/skills/review-pr/x.py", 3)
-    assert _atom_triage.depth(skill, [], TEST).startswith("Standard")
+    assert _atom_triage.depth(skill, [], TEST)[0] == "Standard"
     ci = files(".github/workflows/x.yaml", 3)
-    assert _atom_triage.depth(ci, [], TEST).startswith("Quick")
+    assert _atom_triage.depth(ci, [], TEST)[0] == "Quick"
+    assert _atom_triage.depth(files("tests/test_x.py", 3), [], TEST)[0] == "Quick"
     code = files("atom/x.py", 1)
     tier = [("tier1-every-request", "STEP4")]
-    assert _atom_triage.depth(code, tier, TEST).startswith("Deep")
+    assert _atom_triage.depth(code, tier, TEST) == ("Deep", "tier1-every-request")
     triton = [("triton-mask-bounds", "T1")]
-    assert _atom_triage.depth(code, triton, TEST).startswith("Deep")
+    assert _atom_triage.depth(code, triton, TEST)[0] == "Deep"
 
 
 def test_rules_json_carries_the_facts(tmp_path):
     out = tmp_path / "rules.json"
     tiers = {"b.py": "TIER3", "a.py": "TIER1"}
-    _atom_triage.write_facts(str(out), "1 files", "Quick -- x", ["K2", "K1"], tiers)
+    _atom_triage.write_facts(str(out), "1 files", ("Quick", "x"), ["K2", "K1"], tiers)
     assert json.loads(out.read_text()) == {
         "coverage": "1 files",
-        "depth": "Quick -- x",
+        "depth": "Quick",
+        "depth_why": "x",
         "too_large": False,
         "rules": ["K1", "K2"],
         "tiers": {"a.py": "TIER1", "b.py": "TIER3"},

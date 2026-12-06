@@ -10,7 +10,8 @@
      takes exactly the lines it was told are in the diff, whatever their text. A finding
      at the base tip and the PR text are never threads.
   3. Nothing is left half-posted: a refusal after the pending review opens deletes it,
-     and the step exits non-zero.
+     and the step exits non-zero; a submit whose answer is not a submitted review is
+     read back by its id first, and only a review still pending is deleted.
   4. Identity: the token must be ATOM_BOT_LOGIN's account, per GitHub, before anything
      is opened, and it reaches curl on stdin, never on its command line.
   5. "Already posted" is decided from GitHub's structured fields of the bot's own
@@ -26,6 +27,7 @@ import json
 import pathlib
 import subprocess
 import sys
+import urllib.parse
 
 import pytest
 
@@ -89,15 +91,21 @@ class FakeGitHub:
         self.calls, self.reviews, self.comments = [], [], []
         self.pull = {"state": "open"}
         self.open_answer = {"id": 5, "node_id": "PRR_5"}
-        self.submit_answer = {"html_url": "https://github.com/x/pull/9999#review-5"}
+        self.submit_answer = {
+            "html_url": "https://github.com/x/pull/9999#review-5",
+            "state": "COMMENTED",
+        }
+        # GET of review 5 after a submit answer that is not a submitted review: the
+        # answers in order, then the last one again.
+        self.review_back = [{"message": "Not Found"}]
         self.added, self.lost, self.unreadable, self.flaky = [], set(), set(), set()
         # Read-backs that do not come back, the first n of them.
         self.readback_fails = 0
 
     def page(self, rows, path):
-        base, query = path.split("?")
-        args = dict(kv.split("=") for kv in query.split("&"))
-        if base in self.unreadable:
+        url = urllib.parse.urlsplit(path)
+        args = dict(urllib.parse.parse_qsl(url.query))
+        if url.path in self.unreadable:
             return {"message": "Server Error"}
         n, size = int(args["page"]), int(args["per_page"])
         return list(rows[(n - 1) * size : n * size])
@@ -114,8 +122,12 @@ class FakeGitHub:
             return self.open_answer
         if (method, path) == ("POST", "pulls/9999/reviews/5/events"):
             return self.submit_answer
+        if (method, path) == ("GET", "pulls/9999/reviews/5"):
+            answer = self.review_back[0]
+            self.review_back = self.review_back[1:] or self.review_back
+            return answer
         if method == "DELETE":
-            rid = int(path.rsplit("/", 1)[1])
+            rid = int(pathlib.PurePosixPath(path).name)
             known = {r.get("id"): r for r in self.reviews}
             if (
                 rid != self.open_answer.get("id")
@@ -229,7 +241,9 @@ def test_dry_run_reaches_no_write(report, gh, capsys):
 def test_payload_flag_alone_still_posts_nothing(report, gh, capsys):
     _publish.main(["9999", "--payload"])
     assert gh.writes() == []
-    plan = json.loads(capsys.readouterr().out.split("\n", 2)[2])
+    plan = _publish.plan("9999", VERDICT)
+    shown = json.dumps(plan, indent=2, ensure_ascii=False) + "\n"
+    assert capsys.readouterr().out.endswith(shown), "--payload prints the plan"
     assert plan["event"] == "COMMENT" and plan["commit_id"] == HEAD
     assert [(t["path"], t["line"]) for t in plan["threads"]] == [
         ("atom/model_ops/moe.py", 23),
@@ -324,11 +338,6 @@ def test_a_refusal_is_not_read_back(report, gh):
     assert not [c for c in gh.calls if c[0] == "READBACK"]
 
 
-def test_no_source_line_can_make_it_approve_or_request_changes():
-    src = (HERE / "_publish.py").read_text(encoding="utf-8")
-    assert '"APPROVE"' not in src and '"REQUEST_CHANGES"' not in src
-
-
 # ------------------------------------------------------------ GitHub decides
 
 
@@ -421,10 +430,42 @@ def test_a_refused_submit_deletes_the_pending_review_and_exits_non_zero(
     report, gh, capsys
 ):
     gh.submit_answer = {"message": "Resource not accessible by personal access token"}
+    gh.review_back = [{"id": 5, "state": "PENDING", "html_url": "u"}]
     assert _publish.main(["9999", "--post"]) == 1
+    assert ("GET", "pulls/9999/reviews/5", None) in gh.calls, "read back first"
     assert ("DELETE", "pulls/9999/reviews/5", None) in gh.calls
     out = capsys.readouterr().out
     assert "failed to post" in out and "not accessible" in out
+
+
+def test_a_submit_whose_answer_was_lost_but_landed_is_kept_and_posted(report, gh):
+    """GitHub submitted the review and the answer was lost: read back by its id, it is
+    submitted, so it is never deleted and the run says it posted."""
+    url = "https://github.com/x/pull/9999#review-5"
+    gh.submit_answer = None
+    gh.review_back = [None, {"id": 5, "state": "COMMENTED", "html_url": url}]
+    assert _publish.main(["9999", "--post"]) == 0
+    assert not [c for c in gh.calls if c[0] == "DELETE"]
+    assert [c[1] for c in gh.calls if c[0] == "GET"].count("pulls/9999/reviews/5") == 2
+
+
+def test_a_submit_answered_with_the_review_still_pending_is_not_posted(report, gh):
+    """A link is not a submitted review: the answer says PENDING, the read-back agrees,
+    and the review is deleted and the step fails."""
+    pending = {"id": 5, "state": "PENDING", "html_url": "https://github.com/x#review-5"}
+    gh.submit_answer = dict(pending)
+    gh.review_back = [dict(pending)]
+    assert _publish.main(["9999", "--post"]) == 1
+    assert ("DELETE", "pulls/9999/reviews/5", None) in gh.calls
+
+
+def test_a_submit_nobody_can_read_back_is_left_and_fails(report, gh, capsys):
+    """Neither the answer nor two read-backs: whether it went up is unknown, so it is
+    not deleted (a pending one is dropped by the next run) and the step fails."""
+    gh.submit_answer = None
+    assert _publish.main(["9999", "--post"]) == 1
+    assert not [c for c in gh.calls if c[0] == "DELETE"]
+    assert "whether it was submitted is unknown" in capsys.readouterr().out
 
 
 def test_a_review_github_will_not_open_posts_nothing(report, gh, capsys):
@@ -573,6 +614,15 @@ def test_a_merged_pr_is_not_posted(report, gh):
         "SKIP",
         "PR already merged (a follow-up is not a PR review)",
     )
+
+
+def test_a_closed_pr_is_not_posted(report, gh):
+    gh.pull = {"state": "closed", "merged_at": None}
+    assert _publish.decide("9999") == (
+        "SKIP",
+        "PR already closed (a follow-up is not a PR review)",
+    )
+    assert _publish.main(["9999", "--post"]) == 0 and gh.writes() == []
 
 
 def test_the_summary_carries_every_line_and_ends_with_the_block(report, gh):

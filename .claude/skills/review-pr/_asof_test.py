@@ -303,5 +303,28 @@ def test_the_title_at_the_cutoff_is_the_old_title_of_the_next_rename():
         {"created_at": iso(T0 + 2), "rename": {"from": "a", "to": "b"}},
     ]
     assert _asof.title_at("c", renames, T0) == "a"
+    assert _asof.title_at("c", renames, T0 + 2) == "b", "a rename at the cutoff is in"
     assert _asof.title_at("c", renames, T0 + 3) == "b"
     assert _asof.title_at("c", renames, T0 + 9) == "c"
+
+
+def test_an_undated_linked_issue_is_dropped(pr):
+    """No createdAt says nothing about when it was opened: it is not kept."""
+    root, work, head, _, later = pr
+    raw = json.loads((raw_of(work) / _asof.ISSUE_RAW).read_text())
+    del raw["createdAt"]
+    (raw_of(work) / _asof.ISSUE_RAW).write_text(json.dumps(raw), encoding="utf-8")
+    line = _asof.rewrite(work, raw_of(work), head, root, later)
+    assert not (work / _asof.LINKED).exists() and "withheld" in line
+
+
+@pytest.mark.parametrize("moved", [True, False])
+def test_as_of_says_whether_the_prs_head_moved_since(pr, moved):
+    """A fact the Scope line needs (_scope.scope_line), never the later head's sha."""
+    root, work, head, _, later = pr
+    if not moved:
+        meta = json.loads((work / "pr_meta.json").read_text())
+        (work / "pr_meta.json").write_text(json.dumps(dict(meta, headRefOid=head)))
+    _asof.rewrite(work, raw_of(work), head, root, later)
+    meta = json.loads((work / "pr_meta.json").read_text())
+    assert meta["asOf"]["later_head"] is moved

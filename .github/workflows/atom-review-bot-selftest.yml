@@ -36,12 +36,12 @@ jobs:
       - name: Install test deps
         run: python3 -m pip install --quiet pytest jsonschema pyyaml
 
-      # The panel's shell test runs the review agents' real sandbox (_sandbox.sh), as the
-      # runner does, and so needs what a runner needs (RUNNER-SETUP.md 'Agent sandbox'):
-      # bubblewrap, unprivileged user namespaces (from 24.04 AppArmor refuses them), and a
-      # systemd user manager on cgroup v2 with memory and pids delegated, kept up by
-      # linger, for each sandbox's bounded scope. Then prove a bounded one opens: a lane
-      # where it cannot fails the panel test instead of skipping it.
+      # The panel's shell test and the bounds test run the review agents' real sandbox
+      # (_sandbox.sh), as the runner does, and so need what a runner needs (RUNNER-SETUP.md
+      # 'Agent sandbox'): bubblewrap, unprivileged user namespaces (from 24.04 AppArmor
+      # refuses them), and a systemd user manager on cgroup v2 with memory and pids
+      # delegated, kept up by linger, for each sandbox's bounded scope. Then prove a bounded
+      # one opens: a lane where it cannot fails those tests instead of skipping them.
       - name: Agent sandbox (bubblewrap, a bounded cgroup scope)
         run: |
           sudo apt-get update -q
@@ -60,7 +60,7 @@ jobs:
           sandbox_env
           own=$(mktemp -d)
           sandbox_argv "$own" "$PWD" 60
-          "${SBX[@]}" true 3>/dev/null
+          "${SBX[@]}" true
 
       - name: check_prompts passes
         run: python3 .claude/skills/review-pr/check_prompts.py

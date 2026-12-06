@@ -14,7 +14,8 @@ path, on (status, additions, deletions):
 
 At a head given explicitly (ATOM_REVIEW_HEAD, an eval case's historical head:
 pr_meta.json carries `asOf`) GitHub's list would be the PR's current head's, so fetch.sh
-does not fetch it; only git and pr.diff are compared, and the line says so.
+does not fetch it; only git and pr.diff are compared, and the line says so, and that
+the list is for a later head only when the PR's head has moved since (`later_head`).
 
 The round comes from the REST reviews fetch.sh saved (reviews.jsonl), and only from
 the reviews of the login _publish.py posts under (_identity.is_bot: ATOM_BOT_LOGIN,
@@ -22,14 +23,16 @@ compared as GitHub compares logins). No other account's review counts, a maintai
 or one KNOWN lists included: a block anyone else writes is text, and the round and
 the findings it carries are the bot's alone. A review counts on a head other than this
 one (GitHub's `commit_id`), with its hidden block (_panel.carried) for this PR at that
-head. The round is one more than the distinct heads such reviews read. From round 2
+head. The round is one more than the `round` of the newest such block -- the bot's own
+state, so a head the PR returns to gets a new round, and a new finding's id
+(`r<round>.<finder>.<line>`) is never one a carried finding holds. From round 2
 the reviewer reads `git range-diff <old merge base>..<old head> <merge base>..<head>`
-(range_diff.txt), which holds across a rebase, and a finding outside the files that
-delta touches must be marked `missed` (_panel.py). The open findings of the last round
-are the newest such review's block; they go to prior.jsonl. When the newest review by
-that login carries no valid block, the round reviews the whole diff and carries nothing
-over, never an older review's list; when the last reviewed head is no longer
-fetchable, it reviews the whole diff. The Scope line says which.
+(range_diff.txt), from that block's head, which holds across a rebase, and a finding
+outside the files that delta touches must be marked `missed` (_panel.py). The open
+findings of the last round are that block's; they go to prior.jsonl. When the newest
+review by that login carries no valid block, the round reviews the whole diff and
+carries nothing over, never an older review's list; when the last reviewed head is no
+longer fetchable, it reviews the whole diff. The Scope line says which.
 
 `record` runs in fetch.sh, before any agent: it writes scope.json with the Scope line
 and whether it is whole (`full` or `delta`), which _panel.py's gate copies into the
@@ -174,15 +177,16 @@ def reviews(work):
 
 def block(review, meta):
     """The hidden block of one review, when it is this skill's for this PR at the head
-    the review was posted on, with a round and a list of open findings; else None."""
+    the review was posted on, with a round (1 on) and a list of open findings; else
+    None."""
     data = _panel.carried(review.get("body"))
     if not data or data.get("pr") != meta.get("number"):
         return None
     if data.get("head") != review.get("commit_id"):
         return None
-    if type(data.get("round")) is not int or not isinstance(data.get("open"), list):
+    if type(data.get("round")) is not int or data["round"] < 1:
         return None
-    return data
+    return data if isinstance(data.get("open"), list) else None
 
 
 def mine(meta, rows):
@@ -200,16 +204,18 @@ def mine(meta, rows):
 
 
 def round_of(meta, rows, root):
-    """{"round", "old_head", "old_base", "new_base"} (the bases only for a delta), with
-    "reset" when the newest of this skill's reviews carries no valid block: that round
-    is full and carries nothing over, whatever older reviews carried."""
+    """{"round", "old_head", "old_base", "new_base"} (the bases only for a delta): the
+    round after the newest valid block's, from that block's head; with "reset" when the
+    newest of this skill's reviews carries no valid block: that round is full and
+    carries nothing over, whatever older reviews carried."""
     head, base = meta.get("headRefOid") or "", meta.get("baseRefOid") or ""
     posted = mine(meta, rows)
-    before = []
-    for review, data in posted:
-        if data and review["commit_id"] not in before:
-            before.append(review["commit_id"])
-    info = {"round": len(before) + 1, "old_head": before[-1] if before else ""}
+    blocks = [(review, data) for review, data in posted if data]
+    last = blocks[-1] if blocks else None
+    info = {
+        "round": last[1]["round"] + 1 if last else 1,
+        "old_head": last[0]["commit_id"] if last else "",
+    }
     if posted and posted[-1][1] is None:
         last = posted[-1][0]["commit_id"]
         info["reset"] = (
@@ -217,10 +223,12 @@ def round_of(meta, rows, root):
             "valid review-pr block, so no open finding is carried over"
         )
         return info
-    if not before:
+    if not last:
         return info
     try:
-        info["old_base"] = git(root, "merge-base", base, before[-1]).decode().strip()
+        info["old_base"] = (
+            git(root, "merge-base", base, info["old_head"]).decode().strip()
+        )
         info["new_base"] = git(root, "merge-base", base, head).decode().strip()
     except ScopeError:
         info["gone"] = True
@@ -290,9 +298,14 @@ def scope_line(meta, work, root, info):
     dels = sum(f[2] for f in files.values())
     at = f"head {head[:12]}"
     if historical(meta):
+        why = (
+            "is for a later head"
+            if meta["asOf"].get("later_head") is True
+            else "was not read"
+        )
         at = (
             f"historical head {head[:12]} (git and pr.diff compared; GitHub's file "
-            "list is for a later head)"
+            f"list {why})"
         )
     if bad:
         more = f" (+{len(bad) - 1} more)" if len(bad) > 1 else ""

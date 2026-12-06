@@ -30,7 +30,7 @@ or before it:
   already merged into its base is refused, not scored.
 
 pr_meta.json then names that head as headRefOid and records the cutoff in `asOf`;
-the PR's current head is not kept.
+the PR's current head is not kept, only whether it is a later one (`later_head`).
 
 Commits need no filter, but the repository holding them does: fetch.sh gives the
 agents a repository (`$WORK/repo`) with only the objects the head, that base tip and
@@ -148,6 +148,8 @@ def rewrite(work, raw, head, root, tip):
     base = base_at(root, tip, limit, (meta.get("mergeCommit") or {}).get("oid"))
     mbase = _scope.git(root, "merge-base", base, head).decode().strip()
     cutoff = datetime.datetime.fromtimestamp(limit, datetime.timezone.utc).isoformat()
+    # Whether the PR's head moved after this one: a fact, not the later head's sha.
+    later = meta.get("headRefOid") != head
     meta.update(
         headRefOid=head,
         baseRefOid=base,
@@ -160,7 +162,7 @@ def rewrite(work, raw, head, root, tip):
         files=[{"path": n} for n in sorted(_scope.names(root, mbase, head))],
         reviews=[r for r in reviews if not r.get("includesCreatedEdit")],
         comments=[c for c in meta.get("comments") or [] if c.get("id") in comments],
-        asOf={"cutoff": cutoff, "body": how, "base": base},
+        asOf={"cutoff": cutoff, "body": how, "base": base, "later_head": later},
     )
     save(work / "pr_meta.json", meta)
     rows = kept(read_jsonl(work / REVIEWS), "submitted_at", limit)

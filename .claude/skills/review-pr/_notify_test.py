@@ -93,6 +93,15 @@ def test_a_created_comment_is_reported_and_claims_notified(
     assert "999" in out, "the comment id is the evidence; log it so a reader can check"
 
 
+def test_a_class_with_no_owner_routes_to_the_bot_owner(tmp_path, monkeypatch, capsys):
+    """Whatever class run_one.sh writes, the failure reaches someone: one OWNERS lacks
+    is the pipeline's (flow), never nobody's."""
+    scn = {"status": 201, "payload": {"id": 7}, "status_line": "nosuchclass\tx"}
+    rc, out, notified = drive(scn, tmp_path, monkeypatch, capsys)
+    assert rc == 0 and notified is True
+    assert "reported [flow]" in out
+
+
 @pytest.mark.parametrize(
     "scn, frags",
     [

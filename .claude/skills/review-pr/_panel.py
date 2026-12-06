@@ -60,7 +60,9 @@ of the last round is decided by the same vote: still open on a majority SURVIVED
 the severity it was carried with; closed on a majority KILLED, the card naming it with
 the first closing vote's `why`; short of a majority, undecided and kept open. A new
 finding that would be posted but restates one still open is a repeat: that one is
-carried, not posted again. The card lists the open ones apart from the new findings,
+carried, not posted again, at the highest of its own severity and the repeats'. Ids
+are unique: `union` and `gate` refuse a union in which two findings share one. The
+card lists the open ones apart from the new findings,
 counted in the Review line by their severity, and the hidden block holds them for the
 next round. It writes verdict.json (what _publish.py posts), with
 the Scope line scope.json recorded, and renders card.md from it, every model field
@@ -240,6 +242,15 @@ def esc(value):
     return out.replace("@", "@\u200d").replace("![", "&#33;[")
 
 
+def distinct(rows, where):
+    """PanelError when two rows share an id: a vote, a fold and the carried block are
+    keyed by id, so a shared one would decide two findings as one."""
+    seen = collections.Counter(r["id"] for r in rows)
+    twice = sorted(fid for fid, n in seen.items() if n > 1)
+    if twice:
+        raise PanelError(f"{where}: id(s) {twice} name more than one finding")
+
+
 class Round:
     """What a finding is checked against, each file read once: this round (scope.json,
     from _scope.py: the round, the delta, the Scope line), the rules and each PR file's
@@ -287,7 +298,9 @@ class Round:
         self.files = None if self.tiers is None else list(self.tiers)
         self.backbone = [p for p, t in (self.tiers or {}).items() if t != "TIER3"]
         rows = [row for _, row in jsonl(work / PRIOR) if row]
-        self.prior = {r["id"]: r for r in rows if text(r.get("id"))}
+        rows = [r for r in rows if text(r.get("id"))]
+        distinct(rows, PRIOR)
+        self.prior = {r["id"]: r for r in rows}
         self.seen = {}
 
     def site(self, path, side):
@@ -447,7 +460,8 @@ def step_problems(steps, classes, rnd):
 
 
 def read_finder(finder, work, rnd):
-    """(card, steps, [(line number, finding)], [rejections]) of one finder, each of its
+    """(card, steps, [(line number, finding)], [{"line", "why": [sentences]}]) of one
+    finder, each of its
     files read once; PanelError drops it."""
     card, steps = read_json(finder / CARD), read_json(finder / STEPS)
     why = card_problem(card)
@@ -461,7 +475,7 @@ def read_finder(finder, work, rnd):
         if not bad and ruled(ledger, row["class"]) != "FIRE":
             bad = [f"class {row['class']} is not FIRE in the ledger"]
         if bad:
-            rejected.append(f"{FINDINGS}:{n}: {'; '.join(bad)}")
+            rejected.append({"line": n, "why": bad})
         else:
             kept.append((n, {k: row[k] for k in FIELDS if k in row}))
     bad = step_problems(steps, {f["class"] for _, f in kept}, rnd)
@@ -643,6 +657,11 @@ def union(work, note, finders):
     rows += [
         dict(prior_item(f), dispositions=said[fid]) for fid, f in rnd.prior.items()
     ]
+    try:
+        distinct(rows, UNION)
+    except PanelError as exc:
+        print(f"PANEL NOT RUN: {exc}")
+        return 1
     write_jsonl(work / UNION, rows)
     if first:
         write_json(work / CARD, first[0])
@@ -662,7 +681,8 @@ def union(work, note, finders):
     for name, why in dropped.items():
         print(f"finder {name} dropped: {why}")
     for name, bad in rejected.items():
-        print(f"finder {name}: {len(bad)} finding line(s) rejected: {bad[0]}")
+        first = f"{FINDINGS}:{bad[0]['line']}: {'; '.join(bad[0]['why'])}"
+        print(f"finder {name}: {len(bad)} finding line(s) rejected: {first}")
     print(
         f"union: {len(rows) - len(rnd.prior)} finding(s) from {len(used)} of "
         f"{len(finders)} finder(s), and {len(rnd.prior)} open of the last round"
@@ -765,11 +785,11 @@ def own_outcome(f, cast, quorum):
 def decide(found, votes, quorum):
     """([(finding, outcome, cast)], duplicate marks) of the new findings and the open
     ones of the last round (`prior`). A new one is posted | killed | held | duplicate |
-    repeat | dropped: a duplicate folds only into a posted finding, which then takes the
-    highest severity among the group's survivors; one that would be posted and stands
-    for an open finding of the last round still open is a repeat of it. An open one of
-    the last round is open | closed | undecided (PRIOR_OUTCOME) and folds into nothing;
-    what is carried of it is prior.jsonl's, its severity included (priors_after)."""
+    repeat | dropped: a duplicate folds only into a posted finding or an open finding of
+    the last round still open (a repeat of it); the one it folds into takes the highest
+    severity among its own and the folded survivors'. An open one of the last round is
+    open | closed | undecided (PRIOR_OUTCOME), folds into nothing, and is carried at the
+    severity prior.jsonl carried it with, or a higher one folded into it."""
     cast = {
         f["id"]: [v[f["id"]] for v in votes.values() if f["id"] in v] for f in found
     }
@@ -780,20 +800,20 @@ def decide(found, votes, quorum):
         if target and not f.get("prior"):
             dups[f["id"]] = target
     stands = {f["id"]: canonical(f["id"], dups) for f in found}
+    # The severities of the new findings that survived, by the finding each stands as.
     group = collections.defaultdict(list)
     for f in found:
-        if own[f["id"]][0] == "posted":
+        if own[f["id"]][0] == "posted" and not f.get("prior"):
             group[stands[f["id"]]].append(own[f["id"]][1])
     final = {}
     for f in found:
         outcome, sev = own[f["id"]]
         if f.get("prior"):
-            outcome = PRIOR_OUTCOME[outcome]
-        elif outcome == "posted":
-            if stands[f["id"]] == f["id"]:
-                sev = max(group[f["id"]], key=RANK.index)
-            if f["missed"] and sev not in IMPORTANT:
-                outcome = "dropped"
+            outcome, sev = PRIOR_OUTCOME[outcome], f["sev"]
+        if stands[f["id"]] == f["id"] and outcome in ("posted", "open", "undecided"):
+            sev = max([sev, *group[f["id"]]], key=RANK.index)
+        if outcome == "posted" and f["missed"] and sev not in IMPORTANT:
+            outcome = "dropped"
         final[f["id"]] = (outcome, sev)
     out = []
     for f in found:
@@ -857,12 +877,13 @@ def panel_notes(panel, rows, voted, sat, quorum, capped, still):
 
 def priors_after(rnd, rows):
     """(still open, [(closed, why)]) of the last round's open findings, each as that
-    round's block carried it, by id: open or undecided is still open; a closed one
-    carries the `why` of the first seat that voted it KILLED."""
+    round's block carried it, by id: open or undecided is still open, at the severity
+    the vote left it (decide); a closed one carries the `why` of the first seat that
+    voted it KILLED."""
     still, closed = [], []
     for f, out, cast in sorted(rows, key=lambda r: r[0]["id"]):
         if out in ("open", "undecided"):
-            still.append(rnd.prior[f["id"]])
+            still.append(dict(rnd.prior[f["id"]], sev=f["sev"]))
         elif out == "closed":
             why = next(b["why"] for b in cast if b["vote"] == "KILLED")
             closed.append((rnd.prior[f["id"]], why))
@@ -892,6 +913,10 @@ def gate(work, sat):
     # The last round's open findings are decided from prior.jsonl, the run's own, by
     # the same vote; the union shows them to the verifiers.
     found += [prior_item(f) for f in rnd.prior.values()]
+    try:
+        distinct(found, UNION)
+    except PanelError as exc:
+        return not_run(work, exc)
     ids = {f["id"] for f in found}
     votes, void = {}, []
     for name in sat:

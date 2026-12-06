@@ -127,26 +127,22 @@ prompt_gate
 glm_probe
 
 fetch_work
-
-applies_recheck
 say "WORK=$W"
-# Where the agents run. A replay (ATOM_REVIEW_HEAD) gets its own repository from fetch.sh,
-# $W/repo: only the objects of the replayed head, the base tip of that time and the heads
-# its kept reviews read, no remote, no FETCH_HEAD, this skill and REVIEW.md copied in. The agents run there
-# and are told it is the project root, so nothing in the checkout this runs from -- later
-# branches, today's main, the skill's eval cases -- is in their repository.
-AGENT_ROOT="$PROJ"
-if [ -d "$W/repo/.git" ]; then AGENT_ROOT="$W/repo"; fi
+# Where the agents run (agent_root: a replay's own repository, else this checkout); they
+# are told it is the project root.
+agent_root
 
 run_panel
 
 # Who ran each seat, decided in the shell where no agent reports on itself. The card's
 # Panel line (written by _panel.py) carries the same, with each verifier's name.
+_other=""
+for _v in ${VERIFIERS[@]+"${VERIFIERS[@]}"}; do [ "$_v" = "$AGENT" ] || _other=1; done
 { printf 'finders:   %s x %s\n' "$AGENT" "$NF"
   printf 'verifiers: %s\n' "${VERIFIERS[*]:-none (no finding to vote on)}"
   if [ "${#VERIFIERS[@]}" -eq 0 ]; then
     printf 'cross-family: n/a -- no verifier ran\n'
-  elif printf '%s\n' "${VERIFIERS[@]}" | grep -qvxF -- "$AGENT"; then
+  elif [ -n "$_other" ]; then
     printf 'cross-family: YES\n'
   else
     printf 'cross-family: NO -- every verifier is the finders own entrypoint; point\n'

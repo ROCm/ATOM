@@ -9,8 +9,9 @@ It runs in the agent's own systemd scope (memory.max <memory> bytes, pids.max <t
 and in a user and mount namespace of its own (unshare -Urm), and:
 
 1. refuses to go on unless the kernel says this process is in a cgroup v2 cgroup of its
-   own whose memory.max and pids.max are at most what was asked, and memory.swap.max 0
-   (no swap past memory.max): on cgroup v1, or where
+   own whose memory.max and pids.max are at most what was asked, memory.swap.max 0
+   (no swap past memory.max) and memory.oom.group 1 (an OOM kill takes all of it, so
+   the sandbox exits 137): on cgroup v1, or where
    the user's systemd was not delegated those controllers, systemd-run starts the scope
    and enforces nothing, so a sandbox there would be unbounded;
 2. dies with its parent (PR_SET_PDEATHSIG), as bwrap does with it (--die-with-parent);
@@ -20,10 +21,13 @@ and in a user and mount namespace of its own (unshare -Urm), and:
 4. copies <own dir> in, binds the copy over <own dir>, runs bwrap, and after bwrap has
    exited copies what the agent left there back into <own dir>, emptied first. The copy
    is `cp -a` from a tree no process writes any more into an empty directory, so a link
-   the agent made is copied as a link and nothing is written through one.
+   the agent made is copied as a link and nothing is written through one. No process
+   of the sandbox outlives bwrap: they are all in its pid namespace, and the kernel
+   kills every one of them, and reaps them, before the namespace's pid 1 is gone; and
+   none of them ever had the host's <own dir> in reach, only the copy.
 
-Its exit code is bwrap's; anything that fails before bwrap runs is 125, with the reason
-on stderr.
+Its exit code is bwrap's; anything that fails before bwrap runs, or the copy back, is
+125, with the reason on stderr.
 """
 
 import ctypes
@@ -43,6 +47,9 @@ USAGE = (
 )
 # Its cgroup's own files that bound it, swap included (systemd-run -p MemorySwapMax=0).
 LIMITS = ("memory.max", "memory.swap.max", "pids.max")
+# 1 when an OOM kill in the cgroup kills all of it (systemd-run -p OOMPolicy=kill): the
+# run then sees the sandbox killed (137), never a clean stop that reads as any failure.
+OOM_GROUP = "memory.oom.group"
 
 
 class SandboxError(Exception):
@@ -68,6 +75,7 @@ def unbounded(memory, tasks, read=read_text):
             )
         root = "/sys/fs/cgroup" + lines[0].removeprefix("0::")
         got = {name: read(f"{root}/{name}").strip() for name in LIMITS}
+        group = read(f"{root}/{OOM_GROUP}").strip()
     except OSError as exc:
         return f"its cgroup's limits cannot be read: {exc.strerror}: {exc.filename}"
     want = dict(zip(LIMITS, (memory, 0, tasks)))
@@ -76,6 +84,8 @@ def unbounded(memory, tasks, read=read_text):
         for name in LIMITS
         if not got[name].isdigit() or int(got[name]) > want[name]
     ]
+    if group != "1":
+        bad.append(f"{OOM_GROUP} is {group}, not 1 (OOMPolicy=kill)")
     return "; ".join(bad)
 
 
@@ -130,18 +140,28 @@ def copy_back(fs, own):
     os.rmdir(fs)
 
 
+def count(value, name):
+    """`value` as a positive int; SandboxError naming `name` otherwise."""
+    try:
+        n = int(value)
+    except ValueError:
+        n = 0
+    if n < 1:
+        raise SandboxError(
+            f"{name} is {value!r}, not a positive number of bytes or tasks"
+        )
+    return n
+
+
 def main(argv):
     if len(argv) < 6 or argv[4] != "--":
         print(USAGE, file=sys.stderr)
         return 2
-    memory, tasks, size, own, bwrap = (
-        int(argv[0]),
-        int(argv[1]),
-        argv[2],
-        argv[3],
-        argv[5:],
-    )
+    own, bwrap = argv[3], argv[5:]
     try:
+        memory = count(argv[0], "ATOM_SANDBOX_MEMORY")
+        tasks = count(argv[1], "ATOM_SANDBOX_TASKS")
+        size = count(argv[2], "ATOM_SANDBOX_FS")
         why = unbounded(memory, tasks)
         if why:
             raise SandboxError(
@@ -154,8 +174,7 @@ def main(argv):
     except (SandboxError, OSError) as exc:
         print(f"sandbox: {exc}", file=sys.stderr)
         return SETUP_FAILED
-    keep = (3,) if os.path.exists("/proc/self/fd/3") else ()
-    rc = subprocess.run(bwrap, pass_fds=keep, check=False).returncode
+    rc = subprocess.run(bwrap, check=False).returncode
     try:
         copy_back(fs, own)
     except (SandboxError, OSError) as exc:

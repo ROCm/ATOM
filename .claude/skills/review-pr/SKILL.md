@@ -23,7 +23,8 @@ family K turns each of its lines into a place to look; CLAUDE.md and `docs/` say
 works.
 
 ```bash
-.claude/skills/review-pr/fetch.sh "$PR"   # ends with WORK=<dir>: set WORK to it
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/review-pr-XXXXXX")
+REVIEW_WORK="$WORK" .claude/skills/review-pr/fetch.sh "$PR"   # writes into $WORK
 ```
 
 `fetch.sh` writes the diff, `pr_meta.json` (title, body, reviews, comments, base, head),

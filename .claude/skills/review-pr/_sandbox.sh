@@ -32,14 +32,16 @@
 #     included, at most ATOM_SANDBOX_MEMORY bytes, and at most ATOM_SANDBOX_TASKS tasks,
 #     for the whole sandbox and whatever it starts, however detached, and no swap.
 #     _sandbox_run.py reads the limits back from the kernel and refuses to start the
-#     agent unless they hold, so a runner without cgroup v2 and a delegated user manager runs no sandbox
-#     (RUNNER-SETUP.md 'Agent sandbox'). Per process (prlimit): address space
-#     (ATOM_SANDBOX_AS) and the size of one file (ATOM_SANDBOX_FSIZE);
+#     agent unless they hold, so a runner without cgroup v2 and a delegated user manager
+#     runs no sandbox (RUNNER-SETUP.md 'Agent sandbox'). That bounds the address space
+#     a process can use and the tmpfs bounds every file it can write, so there is no
+#     per-process limit besides; _bounds_test.sh shows each bound enforced;
 #   - its own user, pid, ipc, uts and mount namespaces (cgroup where the kernel has one
 #     to give), the host's network (the model backend is on it), --die-with-parent, and
 #     the agent's time limit enforced inside it: when the agent ends, its timeout ends,
-#     the sandbox's pid 1 exits and the kernel kills every process left in the namespace
-#     before bwrap returns.
+#     the sandbox's pid 1 exits and the kernel kills and reaps every process left in
+#     the namespace before bwrap returns, so none outlives its phase; and none had the
+#     host's copy of its directory in reach (_panel_test.sh's linger cases).
 # What it does not cover: the network is shared, so an agent can reach the model backend,
 # GitHub (anonymously, or with that job token), and any service listening on the host's
 # loopback; and it can read the backend's own credentials (the variables and files
@@ -67,20 +69,19 @@ sandbox_env() {
 }
 
 # The argv that runs a command in an agent's sandbox: SBX. Append the command to it.
-# bwrap writes the sandbox's pid 1 and pid namespace to fd 3 (--info-fd), which the
-# caller opens on a file sandbox_reaped reads after the phase.
 sandbox_argv() {  # <own dir> <agent root> <seconds> [<read-only tree>...]
   local own="$1" root="$2" secs="$3" p
   local mem="${ATOM_SANDBOX_MEMORY:-8589934592}" tasks="${ATOM_SANDBOX_TASKS:-1024}"
   shift 3
+  # OOMPolicy=kill: an OOM kill in the scope kills all of it (memory.oom.group), so the run
+  # sees 137; the default for a scope, stop, would TERM it and look like any failure.
   SBX=(systemd-run --user --scope --quiet --collect
-       -p MemoryMax="$mem" -p MemorySwapMax=0 -p TasksMax="$tasks" --
+       -p MemoryMax="$mem" -p MemorySwapMax=0 -p TasksMax="$tasks" -p OOMPolicy=kill --
        env -i "${SBX_ENV[@]}"
-       prlimit --as="${ATOM_SANDBOX_AS:-137438953472}" --fsize="${ATOM_SANDBOX_FSIZE:-2147483648}"
        unshare --user --map-root-user --mount --propagation private --
        python3 -I "$_SBX_HERE/_sandbox_run.py" "$mem" "$tasks"
        "${ATOM_SANDBOX_FS:-2147483648}" "$own" --
-       bwrap --unshare-all --share-net --die-with-parent --new-session --info-fd 3)
+       bwrap --unshare-all --share-net --die-with-parent --new-session)
   for p in /usr /bin /sbin /lib /lib32 /lib64 /etc; do SBX+=(--ro-bind-try "$p" "$p"); done
   SBX+=(--proc /proc --dev /dev --bind "$own.fs/tmp" /tmp --bind "$own.fs/home" "$HOME")
   if [ -n "${ATOM_SANDBOX_RO+set}" ]; then
@@ -93,10 +94,4 @@ sandbox_argv() {  # <own dir> <agent root> <seconds> [<read-only tree>...]
   for p in "$@"; do SBX+=(--ro-bind "$p" "$p"); done
   SBX+=(--bind "$own" "$own")
   SBX+=(--remount-ro / --chdir "$root" -- timeout --kill-after=30 "$secs")
-}
-
-# 0 when no process of any sandbox these info files describe is still running
-# (_sandbox_reaped.py says how it tells).
-sandbox_reaped() {  # <info file>...
-  python3 "$_SBX_HERE/_sandbox_reaped.py" "$@"
 }

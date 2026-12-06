@@ -16,6 +16,7 @@ write the same facts as rules.json.
 """
 
 import json
+import pathlib
 
 CODE_TYPES = (
     ".py",
@@ -61,7 +62,7 @@ DEEP_ADDED = 300
 
 
 def is_build(path):
-    name = path.rsplit("/", 1)[-1]
+    name = pathlib.PurePosixPath(path).name
     if name.startswith(BUILD_NAMES) or path.endswith(BUILD_TYPES):
         return True
     return path.startswith(CI_DIRS) and path.endswith(CI_TYPES)
@@ -86,7 +87,7 @@ def changes_product_code(paths, is_test):
 
 
 def depth(files, families, is_test):
-    """The depth word and why, for rules.txt's `depth:` line (Quick, Standard, Deep).
+    """(Quick | Standard | Deep, why), for rules.txt's `depth:` line and rules.json.
 
     Deep wins over Quick: a docs-only or tests-only diff over DEEP_ADDED lines is
     read whole like any other."""
@@ -94,25 +95,27 @@ def depth(files, families, is_test):
     names = {name for name, _ in families}
     deep = sorted(n for n in names if n in DEEP_FAMILIES or n.startswith(DEEP_PREFIX))
     if deep:
-        return f"Deep -- {', '.join(deep)}"
+        return "Deep", ", ".join(deep)
     if added > DEEP_ADDED:
-        return f"Deep -- {added} added lines (over {DEEP_ADDED})"
+        return "Deep", f"{added} added lines (over {DEEP_ADDED})"
     if not changes_product_code(files, is_test):
-        return f"Quick -- no product code, {added} added lines"
-    return f"Standard -- product code, {added} added lines"
+        return "Quick", f"no product code, {added} added lines"
+    return "Standard", f"product code, {added} added lines"
 
 
 def write_facts(path, coverage, depth, rules, tiers=None, too_large=False):
     """rules.json, the facts _panel.py checks a finder against: the Coverage verdict,
-    the depth, the rule ids derived for this diff (a finding's `class` and the ledger's
-    keys) and each file of the diff with its tier, TIER1 or TIER2 for a backbone file
-    (each needs a Step 4 entry at that tier), TIER3 otherwise; None when the diff's
-    files could not be read."""
+    the depth (level, why; None when underivable), the rule ids derived for this diff
+    (a finding's `class` and the ledger's keys) and each file of the diff with its
+    tier, TIER1 or TIER2 for a backbone file (each needs a Step 4 entry at that tier),
+    TIER3 otherwise; None when the diff's files could not be read."""
     if not path:
         return
+    level, why = depth or (None, None)
     data = {
         "coverage": coverage,
-        "depth": depth,
+        "depth": level,
+        "depth_why": why,
         "too_large": too_large,
         "rules": sorted(rules),
         "tiers": None if tiers is None else dict(sorted(tiers.items())),

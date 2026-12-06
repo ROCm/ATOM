@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+#
+# Every bound of an agent's sandbox (_sandbox.sh) is ENFORCED, not only configured: in a
+# real sandbox, an agent that allocates past ATOM_SANDBOX_MEMORY is killed; one that forks
+# past ATOM_SANDBOX_TASKS is refused a task (EAGAIN); one that fills its tmpfs past
+# ATOM_SANDBOX_FS gets ENOSPC; the tmpfs's pages count against the memory bound (a tmpfs
+# far larger than it cannot be filled past it, with no swap); and a process the agent
+# double-forks does not outlive the sandbox to touch the host's copy of its directory.
+#
+# Each agent reports what it did as JSON lines on stdout, which reach the file below even
+# when the agent is killed; the checks read them with json.loads and the sandbox's exit
+# code. On a runner that cannot open a bounded sandbox (no cgroup v2, no delegated user
+# manager) every case fails: the sandbox refuses, as it must, and this test does not skip.
+# Usage: bash _bounds_test.sh <skill dir>; exit 0 when every case holds.
+set -uo pipefail
+S="$1"; T=$(mktemp -d)
+. "$S/_sandbox.sh"
+sandbox_env || { echo "  ❌ no sandbox environment"; exit 1; }
+MiB=$((1 << 20))
+
+run() {  # <case> <memory> <tasks> <fs> <python code>: rc to T/<case>.rc, lines to T/<case>.jsonl
+  # Through a pipe: it closes only when every process holding it has exited, so a line a
+  # process prints after the sandbox has returned still lands, and shows it survived.
+  local own="$T/$1.own"; mkdir -p "$own"
+  ATOM_SANDBOX_MEMORY="$2" ATOM_SANDBOX_TASKS="$3" ATOM_SANDBOX_FS="$4" \
+    sandbox_argv "$own" "$T" 60
+  "${SBX[@]}" python3 -I -u -c "$5" 2> "$T/$1.err" | cat > "$T/$1.jsonl"
+  echo "${PIPESTATUS[0]}" > "$T/$1.rc"
+}
+
+# Memory: anonymous memory past MemoryMax, with no swap, is OOM-killed by the kernel.
+run memory $((128 * MiB)) 256 $((64 * MiB)) '
+import json
+held = []
+for i in range(64):
+    held.append(bytearray(16 << 20))  # 1 GiB in all, every page touched
+    print(json.dumps({"held_mib": 16 * (i + 1)}))
+print(json.dumps({"done": True}))'
+
+# Tasks: a fork past TasksMax fails with EAGAIN inside the sandbox.
+run tasks $((512 * MiB)) 64 $((64 * MiB)) '
+import json, os, signal
+kids, err = [], None
+for _ in range(200):
+    try:
+        pid = os.fork()
+    except OSError as exc:
+        err = exc.errno
+        break
+    if pid == 0:
+        signal.pause()
+    kids.append(pid)
+for k in kids:
+    os.kill(k, signal.SIGKILL)
+print(json.dumps({"forked": len(kids), "errno": err}))'
+
+# The tmpfs: writing past ATOM_SANDBOX_FS gets ENOSPC (the memory bound far above it).
+run fs $((1024 * MiB)) 256 $((64 * MiB)) '
+import json
+n, err = 0, None
+try:
+    with open("/tmp/fill", "wb") as fh:
+        for n in range(1, 256):
+            fh.write(b"x" * (1 << 20))
+            fh.flush()
+except OSError as exc:
+    err = exc.errno
+print(json.dumps({"failed_at_mib": n, "errno": err}))'
+
+# The tmpfs's pages are charged to the scope: 1 GiB of tmpfs under 128 MiB of memory.
+run tmpfs $((128 * MiB)) 256 $((1024 * MiB)) '
+import json
+with open("/tmp/fill", "wb") as fh:
+    for n in range(1, 1024):
+        fh.write(b"x" * (1 << 20))
+        fh.flush()
+        print(json.dumps({"tmpfs_mib": n}))
+print(json.dumps({"done": True}))'
+
+# No process outlives the sandbox: a grandchild, detached in a session of its own, keeps
+# writing into the agent's directory for two seconds, then says it outlived it; the agent
+# exits at once. It never says so, and what the host directory holds when the sandbox
+# returns is what it holds a second later.
+run linger $((512 * MiB)) 256 $((64 * MiB)) "
+import json, os, pathlib, time
+own = pathlib.Path('$T/linger.own')
+if os.fork() == 0:
+    os.setsid()
+    if os.fork() == 0:
+        for i in range(400):
+            (own / f'late-{i}').write_text('x')
+            time.sleep(0.005)
+        print(json.dumps({'grandchild': 'outlived the sandbox'}))
+        os._exit(0)
+    os._exit(0)
+time.sleep(0.2)
+print(json.dumps({'agent': 'exited'}))"
+ls -A "$T/linger.own" > "$T/linger.at_return"
+python3 -c 'import time; time.sleep(1)'
+ls -A "$T/linger.own" > "$T/linger.later"
+
+python3 - "$T" "$MiB" <<'PY'
+import errno, json, pathlib, sys
+
+T, MiB = pathlib.Path(sys.argv[1]), int(sys.argv[2])
+fails = 0
+
+
+def facts(case):
+    rc = int((T / f"{case}.rc").read_text())
+    rows = [json.loads(x) for x in (T / f"{case}.jsonl").read_text().splitlines() if x]
+    return rc, rows
+
+
+def check(name, ok, case):
+    global fails
+    if ok:
+        print(f"  ✅ {name}")
+        return
+    fails = 1
+    rc, rows = facts(case)
+    err = (T / f"{case}.err").read_text()[-600:]
+    print(f"  ❌ {name}: exit {rc}, reported {rows[-3:]}, stderr: {err!r}")
+
+
+rc, rows = facts("memory")
+held = max((r.get("held_mib", 0) for r in rows), default=0)
+# It ran (it held 16 MiB), was killed, and never held more than the bound.
+check("memory: an agent past ATOM_SANDBOX_MEMORY is OOM-killed (SIGKILL) at it",
+      rc == 137 and 16 <= held <= 128 and {"done": True} not in rows, "memory")
+
+rc, rows = facts("tasks")
+check("tasks: a fork past ATOM_SANDBOX_TASKS is refused with EAGAIN",
+      rc == 0 and rows and rows[-1]["errno"] == errno.EAGAIN and rows[-1]["forked"] < 64,
+      "tasks")
+
+rc, rows = facts("fs")
+# 64 MiB of tmpfs: the MiB that fails is the 65th at the latest.
+check("fs: a write past ATOM_SANDBOX_FS gets ENOSPC",
+      rc == 0 and rows and rows[-1]["errno"] == errno.ENOSPC and rows[-1]["failed_at_mib"] <= 65,
+      "fs")
+
+rc, rows = facts("tmpfs")
+filled = max((r.get("tmpfs_mib", 0) for r in rows), default=0)
+check("tmpfs: its pages count against ATOM_SANDBOX_MEMORY (the writer is killed near it)",
+      rc != 0 and 16 <= filled <= 128 and {"done": True} not in rows, "tmpfs")
+
+rc, rows = facts("linger")
+at_return = (T / "linger.at_return").read_text()
+check("linger: no process of the sandbox outlives it, or writes to the host's directory after",
+      rc == 0 and rows == [{"agent": "exited"}] and (T / "linger.later").read_text() == at_return,
+      "linger")
+sys.exit(fails)
+PY
+rc=$?
+rm -rf "$T"
+exit "$rc"
