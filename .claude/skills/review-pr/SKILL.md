@@ -52,14 +52,15 @@ over 300 lines, which outranks Quick; Quick when no product code
 changes (text, config or tests only); Standard otherwise. Deep reads every changed file
 whole, not its hunks.
 
-**Round** is on the Scope line in `scope.json`. `_scope.py` counts it from the REST
-reviews (`reviews.jsonl`) of the bot's login alone: one more than the heads (`commit_id`)
-it reviewed before, each review carrying its hidden block. No other review is a round,
-a card a maintainer posts by hand included. The last round's open findings are in
+**Round** is on the Scope line in `scope.json`. `_scope.py` counts it from the GraphQL
+reviews (`reviews.jsonl`) of the bot's login alone: one more than the `round` in the
+newest of them carrying a valid hidden block (1 when none does). No other review is a
+round, a card a maintainer posts by hand included. The last round's open findings are in
 `prior.jsonl`, read from the bot's newest review's block.
 - Round 1, a round whose last reviewed head is gone, or one whose newest review lost its
-  block (the Scope line says so; review it at Deep): review the whole diff, and name
-  each bug's class (K8) so the author fixes every instance in one round.
+  block or was edited (an edited review carries no block and is no round; the Scope line
+  says so; review it at Deep): review the whole diff, and name each bug's class (K8) so
+  the author fixes every instance in one round.
 - Later rounds: review `range_diff.txt` (`git range-diff` from the last reviewed head,
   rebase-safe) and re-check each finding in `prior.jsonl` at head. `steps.json`'s
   `"priors"` gives every one of its ids a disposition -- `{"disposition": "fixed" |

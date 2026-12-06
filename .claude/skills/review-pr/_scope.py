@@ -17,13 +17,20 @@ pr_meta.json carries `asOf`) GitHub's list would be the PR's current head's, so 
 does not fetch it; only git and pr.diff are compared, and the line says so, and that
 the list is for a later head only when the PR's head has moved since (`later_head`).
 
-The round comes from the REST reviews fetch.sh saved (reviews.jsonl), and only from
-the reviews of the login _publish.py posts under (_identity.is_bot: ATOM_BOT_LOGIN,
+The round comes from the reviews fetch.sh saved from GraphQL (reviews.jsonl), and only
+from the reviews of the login _publish.py posts under (_identity.is_bot: ATOM_BOT_LOGIN,
 compared as GitHub compares logins). No other account's review counts, a maintainer's
 or one KNOWN lists included: a block anyone else writes is text, and the round and
 the findings it carries are the bot's alone. A review counts on a head other than this
 one (GitHub's `commit_id`), with its hidden block (_panel.carried) for this PR at that
-head. The round is one more than the `round` of the newest such block -- the bot's own
+head, in a body nobody edited after it was submitted (`unedited`). A user with write
+access can edit the bot's review, and GitHub keeps the bot as its author: the edited
+body is that user's text, so its block is no block. The bot never edits a review it
+submitted, so any edit is someone else's. Such a review, when it is the newest, resets
+the round like any review without a valid block, and its round does not count: the
+number is the edited text's, and a reset carries nothing, so no id a new finding takes
+can meet one it carries. The round is one more than the `round` of the newest valid
+block -- the bot's own
 state, so a head the PR returns to gets a new round, and a new finding's id
 (`r<round>.<finder>.<line>`) is never one a carried finding holds. From round 2
 the reviewer reads `git range-diff <old merge base>..<old head> <merge base>..<head>`
@@ -212,7 +219,8 @@ def login_of(user):
 
 def reviewed(head, rows):
     """Whether `head` is already reviewed: the newest submitted review by the bot's
-    login (_identity.is_bot) among the REST review `rows` is on it (see above)."""
+    login (_identity.is_bot) among the review `rows` (reviews.jsonl, or _publish.py's
+    REST rows) is on it. An edit changes neither its author nor its head."""
     mine = [
         r
         for r in rows
@@ -227,7 +235,7 @@ def reviewed(head, rows):
 
 
 def reviews(work):
-    """The PR's reviews as fetch.sh saved them from the REST API, oldest first."""
+    """The PR's reviews as fetch.sh saved them from GraphQL, oldest first."""
     try:
         text = (pathlib.Path(work) / REVIEWS).read_text(encoding="utf-8")
         rows = [json.loads(r) for r in text.splitlines() if r.strip()]
@@ -237,10 +245,26 @@ def reviews(work):
     return sorted(rows, key=lambda r: r.get("submitted_at") or "")
 
 
+def unedited(review):
+    """Whether GitHub says the review's body is the text it was submitted with: no
+    `last_edited_at` and no `editor` (GraphQL's lastEditedAt and editor, both read by
+    fetch.sh). The author stays the bot's when a write-access user edits a review, so
+    only this says the body is still the bot's. A row without either field is not
+    known to be unedited."""
+    return (
+        "last_edited_at" in review
+        and review["last_edited_at"] is None
+        and "editor" in review
+        and review["editor"] is None
+    )
+
+
 def block(review, meta):
     """The hidden block of one review, when it is this skill's for this PR at the head
-    the review was posted on, with a round (1 on) and a list of open findings; else
-    None."""
+    the review was posted on, with a round (1 on) and a list of open findings, in a
+    body nobody edited after it was submitted (`unedited`); else None."""
+    if not unedited(review):
+        return None
     data = _panel.carried(review.get("body"))
     if not data or data.get("pr") != meta.get("number"):
         return None
@@ -279,10 +303,11 @@ def round_of(meta, rows, root):
         "old_head": last[0]["commit_id"] if last else "",
     }
     if posted and posted[-1][1] is None:
-        last = posted[-1][0]["commit_id"]
+        newest = posted[-1][0]
+        why = "carries no" if unedited(newest) else "was edited, so it carries no"
         info["reset"] = (
-            f"the last review by {_identity.login()}, at {last[:12]}, carries no "
-            "valid review-pr block, so no open finding is carried over"
+            f"the last review by {_identity.login()}, at {newest['commit_id'][:12]}, "
+            f"{why} valid review-pr block, so no open finding is carried over"
         )
         return info
     if not last:

@@ -50,11 +50,21 @@ gh pr view "$PR" --repo "$REPO" \
   --json title,body,number,labels,files,author,reviews,comments,baseRefName,baseRefOid,headRefOid,state,mergedAt,mergeCommit \
   > "$WORK/pr_meta.json"
 
-# The reviews and inline comments as the REST API gives them. _scope.py counts the rounds
-# from the bot's own reviews alone (author, commit_id and body); the newest one's block
-# holds the open findings. The inline comments are printed further down.
-gh api --paginate "repos/$REPO/pulls/$PR/reviews" \
-  --jq '.[] | {node_id, user: .user.login, commit_id, submitted_at, state, body}' \
+# The reviews from GraphQL, which says whether a review's body was edited after it was
+# submitted and by whom (lastEditedAt, editor; the REST API says neither). _scope.py
+# counts the rounds from the bot's own reviews alone (author, commit and body); the
+# newest one's block holds the open findings, and an edited body holds none. The inline
+# comments, from the REST API, are printed further down.
+gh api graphql --paginate -F owner="${REPO%/*}" -F name="${REPO#*/}" -F number="$PR" -f query='
+  query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+    repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+      reviews(first: 100, after: $endCursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { id author { login } commit { oid } submittedAt state body
+                lastEditedAt editor { login } } } } } }' \
+  --jq '.data.repository.pullRequest.reviews.nodes[] | {node_id: .id,
+    user: .author.login, commit_id: .commit.oid, submitted_at: .submittedAt, state,
+    body, last_edited_at: .lastEditedAt, editor: .editor.login}' \
   > "$WORK/reviews.jsonl"
 gh api --paginate "repos/$REPO/pulls/$PR/comments" --jq '.[]' \
   | python3 -c 'import json,sys; print(json.dumps([json.loads(l) for l in sys.stdin if l.strip()]))' \
