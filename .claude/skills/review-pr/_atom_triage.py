@@ -107,12 +107,13 @@ def depth(files, families, is_test):
     return "Standard", f"product code, {added} added lines"
 
 
-def write_facts(path, coverage, depth, rules, tiers=None, too_large=False):
-    """rules.json, the facts _panel.py checks a finder against: the Coverage verdict,
-    the depth (level, why; None when underivable), the rule ids derived for this diff
-    (a finding's `class` and the ledger's keys) and each file of the diff with its
-    tier, TIER1 or TIER2 for a backbone file (each needs a Step 4 entry at that tier),
-    TIER3 otherwise; None when the diff's files could not be read."""
+def write_facts(path, coverage, depth, rules, families, tiers=None):
+    """rules.json, the facts _panel.py checks a finder against and fetch.sh's expand reads:
+    the Coverage verdict, the depth (level, why; None when underivable), the rule ids
+    derived for this diff (a finding's `class` and the ledger's keys), the families that
+    derived them, and each file of the diff with its tier, TIER1 or TIER2 for a backbone
+    file (each needs a Step 4 entry at that tier), TIER3 otherwise; None when the diff's
+    files could not be read."""
     if not path:
         return
     level, why = depth or (None, None)
@@ -120,8 +121,8 @@ def write_facts(path, coverage, depth, rules, tiers=None, too_large=False):
         "coverage": coverage,
         "depth": level,
         "depth_why": why,
-        "too_large": too_large,
         "rules": sorted(rules),
+        "families": list(families),
         "tiers": None if tiers is None else dict(sorted(tiers.items())),
     }
     with open(path, "w", encoding="utf-8") as fh:

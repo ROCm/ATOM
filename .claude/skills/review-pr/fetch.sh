@@ -224,8 +224,8 @@ SCALE="$SKILLS_ROOT/validate-atom-pr/production_scale.md"
 # post-image blob of every hunk, and fetching the PR head puts those blobs in the local object
 # store, where `git cat-file` reaches them without a second worktree. Without this the scan
 # still runs, but reports the files as NOT SCANNED rather than silently reporting no findings.
-# (Needed regardless of the scan: the cross-file evidence collector further down materialises
-# $WORK/head from the same objects.)
+# (Needed regardless of the scan: head_images further down writes $WORK/head, and triage.py
+# reads the head's blobs, from the same objects.)
 # A replay's repository already holds its head, and must not gain today's.
 if [ -z "${ATOM_REVIEW_HEAD:-}" ]; then
   git -C "$PROJECT_ROOT" fetch -q "$REPO_URL" "refs/pull/$PR/head" 2>/dev/null || \
@@ -234,8 +234,7 @@ fi
 
 # Both SHAs, from the API rather than from local refs, and defined ONCE here so every later
 # step names the same two commits. Step 1b referenced $BASE_SHA/$HEAD_SHA without either ever
-# being assigned: under `set -u` that aborts the whole block, so the cross-file evidence
-# collector never ran for anybody, and neither did anything after it.
+# being assigned: under `set -u` that aborts the whole block, and nothing after it ran.
 BASE_SHA=$(cat "$WORK/base_head.txt")
 HEAD_SHA=$(python3 -c \
   'import json,sys; print(json.load(open(sys.argv[1]))["headRefOid"])' \
@@ -605,118 +604,15 @@ Name the relevant one in the action clause of any finding whose impact was reaso
 about rather than observed. Do not run them here -- this review does not execute code.
 CONFIRM
 
-# Which rule families this diff actually triggers. Step 3 used to be a prose
-# checklist the model ticked itself; measured over 597 open aiter PRs that meant
-# reading all 44 rules every time. Derived structurally it is 12 at the median.
-PR_TITLE=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('title') or '')" \
-           "$WORK/pr_meta.json")
-"$SKILLS_ROOT/review-pr/triage.py" rules "$WORK/pr.diff" "$PR_TITLE" "$WORK/rules.json" \
-  "$WORK/scope.json" | tee "$WORK/rules.txt"
-
-# The full text of exactly those rules, and nothing else. The rule bodies are 383 lines in
-# rules.md and the median PR needs 103 of them; shipping all of them in the skill and telling
-# the reviewer to ignore 73% is not the same as not shipping them.
-"$SKILLS_ROOT/review-pr/triage.py" expand "$WORK/rules.txt" \
-  "$SKILLS_ROOT/review-pr/rules.md" > "$WORK/rules_expanded.txt" || {
-  echo "rule bodies could not be expanded; rules.md has drifted from the deriver" >&2
-  exit 1
-}
-
-# For the families that turn on cross-file context, fetch that context NOW rather
-# than reminding the reviewer to go and read it. A deleted guard is judged by how
-# the symbol is handled on head, not by the hunk that removed it.
-# Materialise the PR's head images under $WORK; $PROJECT_ROOT would read the reviewer's
-# working tree, so one PR gave different evidence on two machines. UNCONDITIONAL: it used to
-# sit inside the invariant-removed/api-signature test, yet every forensic reading a FILE
-# needs head -- an ADDED file is in no other tree. flydslbounds returned empty on #5207 (six
-# buffer calls, one max_size=True) only because that PR derives neither family.
+# The PR's head images under $WORK, git's checkout of the head tree (head_images): the
+# agents read them there (an ADDED file is in no other tree), never $PROJECT_ROOT's
+# working tree, which differs from machine to machine.
 head_images
-HEAD_FILES=()
-while IFS= read -r -d '' f; do HEAD_FILES+=("$f"); done < <(find "$WORK/head" -type f -print0)
-if grep -q "invariant-removed\|api-signature" "$WORK/rules.txt"; then
-  if [ "${#HEAD_FILES[@]}" -gt 0 ]; then
-    "$SKILLS_ROOT/review-pr/triage.py" evidence "$WORK/pr.diff" "${HEAD_FILES[@]}" \
-      | tee "$WORK/evidence.txt"
-  else
-    echo "SKIPPED: no head images available; cross-file evidence not collected" \
-      | tee "$WORK/evidence.txt"
-  fi
-  HAVE_EVIDENCE=1
-fi
 
-# When a diff is almost entirely comments, the few lines that are not are the whole
-# review. Rare -- 2 of 600 open PRs -- but aiter#4062 is 7963 changed lines across 252
-# files with no code change at all, and reading it any other way costs hours or gets
-# skipped.
-"$SKILLS_ROOT/review-pr/triage.py" commentonly "$WORK/pr.diff" \
-  | tee "$WORK/comment_only.txt"
-
-# Numeric performance claims in the description, and which of them say what they are
-# measured against. Scoped to the description: kernel comments are full of `4x DS_READ`
-# and `num_tokens x 384 x 7168`, so reading claims out of code was 61% noise.
-"$SKILLS_ROOT/review-pr/triage.py" perfclaims "$WORK/pr_meta.json" \
-  | tee "$WORK/perf_claims.txt"
-
-# Whether a CI job will ever run the tests this PR adds -- on aiter's tree, where this was
-# written: op_tests shard-scanned at maxdepth 1 and op_tests/triton_tests recursively, so
-# op_tests/flydsl_tests/ is scanned by nothing and op_tests/multigpu_tests/ needs the
-# `multigpu` label. ATOM has neither split_tests.sh nor op_tests/, so citest reports itself
-# NOT APPLICABLE here rather than reuse aiter's coverage rule on a tree it was never written
-# for; P1 owns deriving ATOM's own coverage rule.
-"$SKILLS_ROOT/review-pr/triage.py" citest "$WORK/pr.diff" "$PROJECT_ROOT" \
-  | tee "$WORK/ci_coverage.txt"
-
-# New files that are largely a copy of one already in the tree. Step 6 asks for the twin
-# and left finding it to the reader; 3% of open PRs add one at >=60% overlap. The pair is
-# evidence, not a finding -- an arch-specific variant is the normal shape, and the defect
-# is the asymmetry between them.
-"$SKILLS_ROOT/review-pr/triage.py" twins "$WORK/pr.diff" "$PROJECT_ROOT" \
-  | tee "$WORK/twins.txt"
-
-# What the tests this PR adds actually contain: how many assertion primitives, which
-# tolerances, which shapes. Not a verdict -- "this test asserts nothing" is undecidable
-# from a diff, because the check is often in a shared helper. P2 and Step 6's check 5 are
-# the judgement; this puts their evidence on screen instead of asking for a second look.
-"$SKILLS_ROOT/review-pr/triage.py" testquality "$WORK/pr.diff" | tee "$WORK/test_quality.txt"
-
-# New kernel files against the tests this PR adds -- on aiter's tree, where KERNEL_DIRS was
-# written (aiter/ops/triton/, csrc/kernels/, ...). None of those directories exist under ATOM,
-# so kerneltest reports itself NOT APPLICABLE here rather than print a dead-green all-clear;
-# P1 owns porting KERNEL_DIRS to ATOM's own kernel source tree.
-"$SKILLS_ROOT/review-pr/triage.py" kerneltest "$WORK/pr.diff" "$PROJECT_ROOT" \
-  | tee "$WORK/kernel_tests.txt"
-
-# A variant of a changed function, in the same file, still carrying a line this PR changed.
-# A1's example is exactly this shape and it had no forensic answer: twins compares whole
-# files. 18.3% of 600 open PRs. Scoped to variant pairs by shared name stem -- any two
-# functions in one file put it at 23.3%, mostly helpers that merely sit together, and a
-# list of variant suffixes instead of a stem drops it to 10.8% by losing _2d against _3d.
-"$SKILLS_ROOT/review-pr/triage.py" siblings "$WORK/pr.diff" "$PROJECT_ROOT" \
-  | tee "$WORK/siblings.txt"
-
-# FlyDSL buffer/descriptor bounds not tied to the tensor's real extent. D11. Dropped from
-# this script at the initial port (no ATOM path matched aiter's "flydsl" substring test),
-# restored now that triage.py's flydsl_bounds() recognises ATOM's own FlyDSL surface too
-# (atom/mono/, atom/models/{deepseek_v41,minimax_m3}/mono/) and ATOM's `rsrc()` wrapper
-# alongside aiter's create_buffer_resource/make_buffer_tensor/ptr_buffer_resource. D11's
-# citation (PR#2683, e1e8cb034) is a real merged ATOM fix of this exact mechanism.
-"$SKILLS_ROOT/review-pr/triage.py" flydslbounds "$WORK/pr.diff" "$WORK/head" \
-  | tee "$WORK/flydsl_bounds.txt"
-
-# What became of each guard the diff deletes. D4 is red and fires on 69 of 600 open PRs;
-# 14.5% of those add every deleted guard straight back and are not an event at all. The
-# pair is printed rather than filtered on, because the guard that returns in changed form
-# is where the finding is: a null check swapped for a size check, a TORCH_CHECK bound
-# halved, an equality widened to a set membership.
-"$SKILLS_ROOT/review-pr/triage.py" guards "$WORK/pr.diff" \
-  | tee "$WORK/guards.txt"
-
-# Every first-party import the diff ADDS is resolved below against the branch this PR
-# merges INTO -- fetched fresh, not the PR base and not whatever is on disk. A stale root
-# makes that check silently pass; that is the whole failure mode it exists to catch.
-# $BASE_SHA is the base branch tip read from the API in Step 1, not a local ref and not the
-# PR's historical merge base -- the two differ by exactly the window in which this class of
-# breakage happens.
+# The merge target, fetched fresh: the PR's imports are resolved in the tree git merges
+# its head into, and the agents read base files from it. $BASE_SHA is the base branch tip
+# read from the API in Step 1, not a local ref and not the PR's historical merge base --
+# the two differ by exactly the window in which an import goes stale.
 git -C "$PROJECT_ROOT" cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null \
   || git -C "$PROJECT_ROOT" fetch -q --no-write-fetch-head "$REPO_URL" "$BASE_SHA" 2>/dev/null || true
 
@@ -733,8 +629,18 @@ fi
 
 # Whether the PR still merges into the branch it targets. Free, and nothing else asks:
 # aiter#2478 is five months old, both hunks conflict, and the review found that only by
-# thinking to run this. symbols.txt reporting resolved imports reads as "no drift".
+# thinking to run this.
 applies_check | tee "$WORK/applies.txt"
+
+# Which rule families the PR's files trigger, those rules' bodies, and the imports it
+# adds resolved in the merged tree (triage_artifacts). Step 3 used to be a prose
+# checklist the model ticked itself; measured over 597 open aiter PRs that meant reading
+# all 44 rules every time. Derived structurally it is 12 at the median, and the bodies
+# shipped are those rules' alone.
+PR_TITLE=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('title') or '')" \
+           "$WORK/pr_meta.json")
+triage_artifacts
+
 # Day-old worktrees are finished reviews; drop them, or this accumulates 182M each. Scoped
 # to this box's scratch base (${TMPDIR:-/tmp}) so a user worktree merely named review-pr-*
 # elsewhere is never force-removed.
@@ -748,31 +654,23 @@ git -C "$PROJECT_ROOT" worktree list --porcelain 2>/dev/null \
         git -C "$PROJECT_ROOT" worktree remove --force "$w" >/dev/null 2>&1 || true
       fi
     done || true
+# Of 47 findings an adversary killed in a 50-PR wave, ~3/4 were premises about code the
+# review never read on the tree that decides them. This is that tree, at BASE_SHA.
 TARGET_WT="$WORK/merge-target"
 if git -C "$PROJECT_ROOT" worktree add --detach "$TARGET_WT" "$BASE_SHA" >/dev/null 2>&1; then
-  "$SKILLS_ROOT/review-pr/triage.py" symbols "$WORK/pr.diff" "$TARGET_WT" \
-    | tee "$WORK/symbols.txt"
-  # KEPT. Removing it left the reviewer grepping whatever branch the local worktree is on:
-  # of 47 findings an adversary killed in a 50-PR wave, ~3/4 were premises about code the
-  # review never read on the tree that decides them. This is that tree, at BASE_SHA.
   echo "MERGE TARGET: $TARGET_WT (checked out at $BASE_SHA)" | tee "$WORK/merge_target.txt"
   echo "  read base files from there, or: git -C $PROJECT_ROOT show $BASE_SHA:<path>" \
     | tee -a "$WORK/merge_target.txt"
 else
-  echo "SKIPPED: could not check out base $BASE_SHA; symbol sweep not run" \
-    | tee "$WORK/symbols.txt"
   echo "MERGE TARGET: unavailable -- use git -C $PROJECT_ROOT show $BASE_SHA:<path>" \
     | tee "$WORK/merge_target.txt"
 fi
 
 echo
 echo "WORK=$WORK"
-# Naming a file that was not written sends the reviewer looking for it. evidence.txt is
-# produced only when a guard or a signature actually changed, so it is listed as such.
+# Naming a file that was not written sends the reviewer looking for it.
 echo "artifacts: pr.diff pr_meta.json$([ -f "$WORK/pr_files.jsonl" ] && printf ' pr_files.jsonl') reviews.jsonl review_comments.json \
 comments.txt how_to_confirm.txt scope.json prior.jsonl base_head.txt rules.txt rules.json rules_expanded.txt \
-test_quality.txt twins.txt ci_coverage.txt perf_claims.txt comment_only.txt \
-guards.txt siblings.txt flydsl_bounds.txt kernel_tests.txt applies.txt applies.json symbols.txt \
-merge_target.txt validation_requirement.json validation.txt index_width_scan.txt\
+applies.txt applies.json symbols.txt merge_target.txt validation_requirement.json validation.txt index_width_scan.txt\
 $([ -f "$WORK/production_scale.md" ] && printf ' production_scale.md')\
-${HAVE_EVIDENCE:+ evidence.txt}${HAVE_RANGE_DIFF:+ range_diff.txt}" | tee "$WORK/artifacts.txt"
+${HAVE_RANGE_DIFF:+ range_diff.txt}" | tee "$WORK/artifacts.txt"

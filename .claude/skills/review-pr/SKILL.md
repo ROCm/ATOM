@@ -121,7 +121,7 @@ what will appear on the card.
   TFLOPS, %; accuracy tables and screenshots do not count), production shapes (not only
   M≤256 or a single token), reproduction info (test command, ROCm version, GPU, TP/PP/DP/
   DCP/EP config), and whether the timing window excludes a cost real users pay on every
-  call or cold start (`perf_claims`/`test_quality` in Step 1b surface this evidence directly)
+  call or cold start (read them in the PR body and in the tests it adds)
 - [ ] **New aiter op usage / aiter API change** → E1 (aiter dep), B5 (param added/removed/renamed propagation), B6 (new kwarg unhandled by all ATOM dispatch branches?), E3 (dead param)
 - [ ] **API signature change** (param added / removed / renamed in an ATOM function or base class, default or return type changed) → B5 (propagation to all receivers), E1 (aiter dep if aiter-side), E2 (plugin bridge sync)
 - [ ] **New constexpr / routing flag / new attribute key added** → B6 (do ALL dispatch branches handle the new value, or assert on it?), C3 (new arch string literal?)

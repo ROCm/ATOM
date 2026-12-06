@@ -109,14 +109,15 @@ capped, at three. Dropping a real finding to hit a number is the one trade this 
 # 2. Materials
 
 `{{WORK}}` holds all of Step 1's output: `pr.diff`, `pr_meta.json`, `base_head.txt`, `rules.txt`,
-`rules_expanded.txt`, `applies.txt`, `merge_target.txt`, `guards.txt`, `siblings.txt`, `symbols.txt`,
-`twins.txt`, `test_quality.txt`, `kernel_tests.txt`, `ci_coverage.txt`, `perf_claims.txt`,
-`comment_only.txt`, `flydsl_bounds.txt`, `validation_requirement.json`, `validation.txt`, `scope.json`,
+`rules_expanded.txt`, `applies.txt`, `merge_target.txt`, `symbols.txt` (the imports the PR
+adds, resolved in the merged tree, and what was not checked), `index_width_scan.txt`,
+`validation_requirement.json`, `validation.txt`, `scope.json`,
 `reviews.jsonl`, `review_comments.json`, `comments.txt` (the prior and inline reviewer
 comments), `how_to_confirm.txt`, `prior.jsonl` (the last round's open findings,
-each of which your steps' `"priors"` disposes of; empty in round 1), `rules.json`, and — only when a guard or an
-API signature actually changed — `evidence.txt`, in a later round `range_diff.txt`, plus
-`merge-target/` (the base-side worktree) and `head/` (the PR head file tree).
+each of which your steps' `"priors"` disposes of; empty in round 1), `rules.json`, in a
+later round `range_diff.txt`, plus `merge-target/` (the base-side worktree) and `head/`
+(the PR head file tree). Guards, twins, sibling variants, tests and FlyDSL bounds are
+yours to read in the code: no script judges them for you.
 `artifacts.txt` is the list Step 1 actually wrote; it is the authority where this list differs.
 
 When `pr_meta.json` carries `asOf`, this is a replay at an earlier head (an eval): `WORK`

@@ -143,10 +143,6 @@ CARRY_END = " -->"
 # A verifier's seat: the findings, the diff, the PR, the rules and the two trees.
 SEAT_FILES = (UNION, PRIOR, "pr.diff", META, "rules.txt", "rules_expanded.txt")
 SEAT_TREES = ("head", "merge-target")
-COVERAGE_TOO_LARGE = (
-    "Coverage: BEYOND ONE PASS -- GitHub would not serve this diff (over 20000 "
-    "lines). Findings below are a sample, not a sweep."
-)
 
 
 class PanelError(Exception):
@@ -570,8 +566,6 @@ def review_line(posted, held, still):
 
 def coverage(facts):
     """The Coverage line from rules.json, which triage.py writes, or None."""
-    if facts.get("too_large"):
-        return COVERAGE_TOO_LARGE
     return f"Coverage: {facts['coverage']}" if facts.get("coverage") else None
 
 

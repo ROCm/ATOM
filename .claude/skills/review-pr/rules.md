@@ -40,9 +40,9 @@ reviewer reading the lens and a bot applying `N1-N6` are applying the same stand
 removed here on evidence, not taste: none of the five had an ATOM citation, a
 targeted search for each found no ATOM instance, and they were the only ids in
 `UNREACHABLE_BY_DESIGN` whose section header claimed "always check" -- no evidence
-AND no trigger. The asks themselves did not disappear: `triage.py`'s `perf_claims()`
-and `test_quality()` still surface "no units or baseline named" and "shapes are all
-small" for Step 1b to judge directly. The full reasoning is at the end of this file.
+AND no trigger. The asks themselves did not disappear: SKILL.md Step 3's "Performance
+optimization" item asks the reviewer to read the PR's numbers (units, baseline, shapes)
+and its tests directly. The full reasoning is at the end of this file.
 **If an ATOM instance of any one of them turns up, re-add that one with its citation
 -- not the family uncited.** Re-adding them wholesale from the catalog would undo a
 decision that was made with a search behind it.
@@ -467,7 +467,7 @@ Real example (ATOM#2305, `atom/kv_transfer/offload/chunked_scheduler.py`): yhl-a
 Real example (ATOM#1316, `atom/distributed/kv_events.py`): yitingw1: sequence numbers wrap into the reserved `REPLAY_DONE` sentinel value. Fixed `918f7dcf`.
 → `🔴 [field] reuses [sentinel] to mean "unset" but also holds real data on [path] — disambiguate with Optional or a distinct sentinel`
 
-**D11 — Unbounded FlyDSL descriptor over a ragged/row-addressed extent** 🔴 *(`flydsl_bounds` scanner-backed — read `flydsl_bounds.txt`, not this prose)*
+**D11 — Unbounded FlyDSL descriptor over a ragged/row-addressed extent** 🔴 *(read every buffer-resource call the PR adds or changes in the head tree: `rsrc()`, `create_buffer_resource*`, `make_buffer_tensor`, `ptr_buffer_resource`, and what bounds each)*
 
 ATOM authors its own FlyDSL kernels under `atom/mono/` (plus the model-specific trees
 `atom/models/{deepseek_v41,minimax_m3}/mono/`) — a surface discovered mid-project during
@@ -923,10 +923,10 @@ which stay `UNREACHABLE_BY_DESIGN` on the strength of real cited evidence reache
 route (a scanner, a fake-function diff). A rule with neither a citation nor a path to firing
 is not a weaker version of a real rule, it is prose with nothing under it.
 
-The underlying asks have not disappeared from the skill: `triage.py`'s `perf_claims()` and
-`test_quality()` helpers still surface "no units/baseline named," "shapes are all small," and
-similar evidence for Step 1b/Step 3 to read and judge directly, without citing a rule id that
-has no ATOM instance behind it. If an ATOM-evidenced instance of any of these five turns up
+The underlying asks have not disappeared from the skill: SKILL.md Step 3's "Performance
+optimization" item asks for "no units/baseline named," "shapes are all small," and similar
+evidence to be read in the PR body and its tests and judged directly, without citing a rule id
+that has no ATOM instance behind it. If an ATOM-evidenced instance of any of these five turns up
 later, re-add the specific one with that citation — not the whole family uncited.
 
 ---

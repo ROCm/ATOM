@@ -343,66 +343,39 @@ t "every id derive() emits is in ALL_RULES" "$(_rule_ids_consistent)" "ok"
 # stream and GPU-buffer families for a diff with none of that surface: 20 rules on
 # ATOM#2762, every one inapplicable, and a worker can mistake a noise adjudication for a
 # real finding. The mixed case is the one that matters -- skill prose must not pollute a
-# diff that also touches real code.
-_rules_of() {  # <diff> -> sorted rule ids (what pollution actually changes)
-  printf '%s' "$1" | python3 -c '
-import sys; sys.path.insert(0, sys.argv[1]); import triage
-fams = triage.derive(triage.parse(sys.stdin.read()))
-print(" ".join(sorted({r for _, rr in fams for r in rr.split() if r != "NONE"})))' "$S"
+# diff that also touches real code. Each case is a PR in a git repository, as fetch.sh
+# leaves it (testdata/scoped_pr.py: scope.json, then triage.py rules from git alone).
+_scoped() {  # <path> <head text> [<path> <head text>...] -> WORK of a PR changing those
+  # files from "a", as fetch.sh leaves it: scope.json (git's file list), rules.txt, rules.json
+  python3 "$S/testdata/scoped_pr.py" "$(mktemp -d)/pr" "$@"
 }
-_fams2() {  # <diff> -> family names
-  printf '%s' "$1" | python3 -c '
-import sys; sys.path.insert(0, sys.argv[1]); import triage
-print(" ".join(f for f, _ in triage.derive(triage.parse(sys.stdin.read()))))' "$S"
+_rules() {  # <path> <head text> [...] -> the rule ids rules.json records, sorted
+  python3 -c 'import json, sys; print(" ".join(json.load(open(sys.argv[1]))["rules"]))' \
+    "$(_scoped "$@")/rules.json"
 }
-_kern='diff --git a/atom/model_ops/moe.py b/atom/model_ops/moe.py
---- a/atom/model_ops/moe.py
-+++ b/atom/model_ops/moe.py
-@@ -1,2 +1,3 @@
-+    num_warps = 4
-'
+_kern=(atom/model_ops/moe.py $'    num_warps = 4\n')
 # By file type, not directory: a .py under .claude/ is code and gets the code checks (its
 # prose still feeds no content family); a .md anywhere is text and gets K1 K2 alone.
-_skillcode='diff --git a/.claude/skills/review-pr/triage.py b/.claude/skills/review-pr/triage.py
---- a/.claude/skills/review-pr/triage.py
-+++ b/.claude/skills/review-pr/triage.py
-@@ -1,2 +1,3 @@
-+# prose quoting tl.program_id and fp8_e8m0 and num_warps and cudaMemcpy
-'
-t "a skills-only code diff derives the code checks" "$(_rules_of "$_skillcode")" \
+t "a skills-only code diff derives the code checks" \
+  "$(_rules .claude/skills/review-pr/triage.py $'# prose quoting tl.program_id and fp8_e8m0 and num_warps and cudaMemcpy\n')" \
   "A1 B1 D4 K1 K10 K2 K3 K4 K5 K6 K7 K8 K9"
-_prose='diff --git a/atom/README.md b/atom/README.md
---- a/atom/README.md
-+++ b/atom/README.md
-@@ -1,2 +1,3 @@
-+instead of calling aiter. with fp8_e8m0 and num_warps
-'
-t "a prose-only diff derives only the text checks" "$(_rules_of "$_prose")" "K1 K2"
-# A replay's pr.diff is `git diff --binary`: a binary patch carries empty lines, which
-# every diff reader here must pass over (an empty line is "in" the string "+-").
-t "an empty line in a diff (a binary patch's) is no added or removed line" \
-  "$(python3 -c '
-import sys; sys.path.insert(0, sys.argv[1]); import triage
-d = "diff --git a/x.png b/x.png\nGIT binary patch\nliteral 3\nKcmZ\n\nliteral 0\n\n"
-print(triage.comment_dominated(d) is None)' "$S" 2>&1)" "True"
+_prose=(atom/README.md $'instead of calling aiter. with fp8_e8m0 and num_warps\n')
+t "a prose-only diff derives only the text checks" "$(_rules "${_prose[@]}")" "K1 K2"
 t "prose in a mixed diff feeds no content family" \
-  "$(_rules_of "$_kern$_prose")" "$(_rules_of "$_kern")"
-_scoped() {  # <path> <head text> -> WORK of a PR changing that one file, as fetch.sh
-  # leaves it: scope.json (git's file list) and triage.py's rules.txt and rules.json
-  python3 "$S/testdata/scoped_pr.py" "$(mktemp -d)/pr" "$1" "$2"
-}
+  "$(_rules "${_kern[@]}" "${_prose[@]}")" "$(_rules "${_kern[@]}")"
 _depth() {  # <path> <head text> -> the depth rules.json records
   python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["depth"])' \
     "$(_scoped "$1" "$2")/rules.json"
 }
 _expanded() {  # <WORK> <rule id>... -> "ok" when `expand` emits a body for each, and
-  # every derived rule has one; else what it lacks. From expand_rules' own return value.
+  # every rule rules.json records has one; else what it lacks. From expand_rules' own
+  # return value.
   python3 - "$S" "$@" <<'PYEOF'
-import pathlib, sys
+import json, pathlib, sys
 S, work, want = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), set(sys.argv[3:])
 sys.path.insert(0, str(S))
 import triage
-rules = (work / "rules.txt").read_text()
+rules = json.loads((work / "rules.json").read_text())["rules"]
 _, emitted, missing = triage.expand_rules(rules, (S / "rules.md").read_text())
 lacks = sorted(want - set(emitted))
 print("ok" if not lacks and not missing else f"no body for {lacks}, missing {missing}")
@@ -431,11 +404,7 @@ t "a Tier-1 diff with a new condition expands STEP4 and all of K1-K10" \
 # forms) and atom/plugin/ (it runs in a host engine's process, which ATOM does not own) do
 # not.
 _envw() {  # <path> <added line> -> J1 when derived, - otherwise
-  printf 'diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n@@ -1,1 +1,2 @@\n+%s\n' \
-    "$1" "$1" "$1" "$1" "$2" | python3 -c '
-import sys; sys.path.insert(0, sys.argv[1]); import triage
-fams = triage.derive(triage.parse(sys.stdin.read()))
-print("J1" if any("J1" in rr.split() for _, rr in fams) else "-")' "$S"
+  case " $(_rules "$1" "$2"$'\n') " in *" J1 "*) echo J1 ;; *) echo - ;; esac
 }
 _hi=atom/models/deepseek_v41/mono/hi_contract.py
 t "the real leak (hi_contract setdefault) derives J1" \
@@ -464,18 +433,14 @@ t "a J1 diff expands the J1 body" \
 # of ATOM#2762 (47 files / 16.6k added) each reported five findings -- the same count a
 # 385-line PR gets. The number saturates, so five reads as "these are the problems" when
 # it means "five of them". Thresholds are the measured top of 40 merged ATOM PRs (max 19
-# files, 3369 added), not a guess.
-_cov() {  # <files> <added-lines-per-file> -> the coverage verdict word
+# files, 3369 added), not a guess. The counts are git's numstat per file (scope.json).
+_cov() {  # <src files> <src lines each> [<test files> <test lines each>] -> OK|BEYOND
   python3 -c '
 import sys; sys.path.insert(0, sys.argv[1]); import triage
-n, per = int(sys.argv[2]), int(sys.argv[3])
-d = "".join(
-    f"diff --git a/f{i}.py b/f{i}.py\n--- a/f{i}.py\n+++ b/f{i}.py\n@@ -1,1 +1,{per} @@\n"
-    + "".join(f"+line{j}\n" for j in range(per))
-    for i in range(n)
-)
-line = triage.coverage_line(triage.parse(d))
-print("BEYOND" if "BEYOND ONE PASS" in line else "OK")' "$S" "$1" "$2"
+sf, sl, tf, tl = (int(x) for x in sys.argv[2:6])
+files = {f"atom/f{i}.py": {"added": sl} for i in range(sf)}
+files.update({f"tests/test_{i}.py": {"added": tl} for i in range(tf)})
+print("BEYOND" if "BEYOND ONE PASS" in triage.coverage_line(files) else "OK")' "$S" "$1" "$2" "${3:-0}" "${4:-0}"
 }
 t "a normal-sized diff is within one pass"   "$(_cov 6 50)"    "OK"
 t "too many files is flagged as a sample"    "$(_cov 40 10)"   "BEYOND"
@@ -486,19 +451,9 @@ t "too many added lines is flagged too"      "$(_cov 5 1000)"  "BEYOND"
 # them would flag precisely the PRs that are best covered. The two counts exclude tests
 # together so they cannot disagree -- three source files beside nine test files is three
 # files of review surface.
-_cov_mixed() {  # <src files> <src lines> <test files> <test lines> -> OK|BEYOND
-  python3 -c '
-import sys; sys.path.insert(0, sys.argv[1]); import triage
-sf, sl, tf, tl = (int(x) for x in sys.argv[2:6])
-def blk(p, n):
-    return f"diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1,1 +1,{n} @@\n" + "".join(f"+l{i}\n" for i in range(n))
-d = "".join(blk(f"atom/f{i}.py", sl) for i in range(sf)) + "".join(blk(f"tests/test_{i}.py", tl) for i in range(tf))
-line = triage.coverage_line(triage.parse(d))
-print("BEYOND" if "BEYOND ONE PASS" in line else "OK")' "$S" "$1" "$2" "$3" "$4"
-}
-t "a test-heavy diff is judged on its source only" "$(_cov_mixed 1 300 1 900)" "OK"
-t "many test files do not make a diff unreviewable" "$(_cov_mixed 3 10 9 10)" "OK"
-t "source lines alone can still exceed the bar"     "$(_cov_mixed 1 600 0 0)" "BEYOND"
+t "a test-heavy diff is judged on its source only" "$(_cov 1 300 1 900)" "OK"
+t "many test files do not make a diff unreviewable" "$(_cov 3 10 9 10)" "OK"
+t "source lines alone can still exceed the bar"     "$(_cov 1 600 0 0)" "BEYOND"
 
 # The template rewrite stripped the only `HKn` from each Housekeeping row, and
 # `expand_rules` finds those rows by that id -- so any diff deriving an HK rule got
@@ -603,12 +558,13 @@ t "and says so when check_prompts prints nothing" "$(_pf_gate "$(_stand_in 'rais
 
 # The pollution case needs REAL skill prose, not a one-line stand-in: a synthetic hunk
 # trips no family and the test passes with the filter removed -- it did, until this was
-# measured. testdata/skill_prose.diff is three files cut from ATOM#2762's own diff, and
-# with the content filter off they add 18 rule ids (Triton, stream, dtype) to a diff
-# whose only real code is one kernel line.
+# measured. This skill's own rules.md, worker prompt and a test file, which quote every
+# token they are about, added beside one kernel line.
 t "skill prose does not pollute a real-code diff" \
-  "$(_rules_of "$_kern$(cat "$S/testdata/skill_prose.diff")")" \
-  "$(_rules_of "$_kern")"
+  "$(_rules "${_kern[@]}" .claude/skills/review-pr/rules.md "$(cat "$S/rules.md")" \
+       .claude/skills/review-pr/prompts/worker.md "$(cat "$S/prompts/worker.md")" \
+       .claude/skills/review-pr/_panel_test.py "$(cat "$S/_panel_test.py")")" \
+  "$(_rules "${_kern[@]}")"
 
 # A fetch that dies must say why, in the log, in terms the runner can act on. The live run
 # this pins: a spent GitHub API quota ended the log mid-sentence after "fetch..." -- errexit

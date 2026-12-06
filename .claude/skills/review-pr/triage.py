@@ -2,18 +2,25 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Step 1b triage: derive which rule families apply, and collect their evidence.
+"""Step 1b triage: derive which rule families apply, and check the PR's new imports.
 
 Replaces Step 3's self-applied prose checklist. Emits only the matching rules so
 the model reads ~12 instead of all of them.  Conservative: when a type cannot be decided
 structurally it is INCLUDED, never dropped.
+
+Its input is git's, never pr.diff: the PR's files and their status are scope.json's
+(_scope.py, git's `-z` lists), each file's added and deleted lines git's diff of that path
+alone, its comments and imports `tokenize` and `ast` over the blobs git holds at the
+merge base, the head and the merged tree (applies.json). pr.diff is the text the agents
+read; nothing here opens it.
 """
-import ast, difflib, json, re, sys, pathlib, collections
+import ast, collections, io, json, re, sys, pathlib, tokenize
 from collections import OrderedDict
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _atom_triage  # ATOM-only and linted: file type, family K, depth, STEPn sections
 import _panel  # git with no inherited config
+import _scope  # the PR's files and their blobs, from git
 
 # ATOM's backbone table (spec S7.2 / the original SKILL.md's Step 4 table). Unlike
 # aiter, ATOM's Tier 1 is not "import chain" -- ATOM has no module whose breakage kills
@@ -66,30 +73,12 @@ def _tier_hit(p, entries):
     return any(p == e or (e.endswith("/") and p.startswith(e)) for e in entries)
 
 
-DOWNSTREAM = ("mla", "fused_moe", "attention", "mha", "quant", "gemm_op_a8w8",
-              "moe_op", "jit/core")
-
-def parse(diff):
-    files, cur = OrderedDict(), None
-    for ln in diff.splitlines():
-        m = re.match(r"^diff --git a/(\S+) b/(\S+)", ln)
-        if m:
-            cur = m.group(2); files[cur] = {"add": [], "del": [], "new": False}
-        elif cur:
-            if ln.startswith("new file mode"): files[cur]["new"] = True
-            elif ln.startswith("+") and not ln.startswith("+++"): files[cur]["add"].append(ln[1:])
-            elif ln.startswith("-") and not ln.startswith("---"): files[cur]["del"].append(ln[1:])
-    for f in files.values():
-        f["added"] = len(f["add"])
-    return files
-
-
 def scoped_files(scope_path):
     """`rules`' input: the PR's files as _scope.py recorded them (scope.json `files`,
     git's own list, read from `-z` output), each with its added and deleted lines from
-    git's diff of that path alone and its added-line count git's; None when git could
-    not name them. No path is taken from a diff's text: a name with a space, or one git
-    quotes, is as it is."""
+    git's diff of that path alone, its added-line count git's, and the comments new in
+    it (a Python file's, by tokenize over its blobs); None when git could not name
+    them. A name with a space, or one git quotes, is as it is."""
     kept = json.loads(pathlib.Path(scope_path).read_text(encoding="utf-8"))
     if kept.get("files") is None:
         return None
@@ -97,7 +86,8 @@ def scoped_files(scope_path):
     for path, change in kept["files"].items():
         add, dele = changed_lines(kept["root"], kept["merge_base"], kept["head"], path)
         out[path] = {"add": add, "del": dele, "new": change["status"] == "A",
-                     "added": change["additions"]}
+                     "added": change["additions"],
+                     "comments": new_comments(kept["root"], kept["merge_base"], kept["head"], path)}
     return out
 
 
@@ -191,840 +181,9 @@ def triton_families(add):
     return fams
 
 
-def conditional_binding(files):
-    """D1b: a name assigned only inside an added `if/elif` and used after the block.
-
-    Matching "an `if` exists and something is indented" fired on 68% of 600 PRs, which
-    is not a triage. D1b's own text says: assigned on some branches, referenced
-    unconditionally later, and exempt when a definitive `else` also assigns it."""
-    for f in files.values():
-        lines = f["add"]
-        for i, l in enumerate(lines):
-            m = re.match(r"(\s*)(el)?if\b.*:\s*$", l)
-            if not m:
-                continue
-            base = len(m.group(1))
-            assigned, has_else, j = set(), False, i + 1
-            while j < len(lines):
-                cur = lines[j]
-                if not cur.strip():
-                    j += 1
-                    continue
-                ind = len(cur) - len(cur.lstrip())
-                if ind <= base:
-                    if re.match(r"\s*(else|elif)\b", cur):
-                        has_else = has_else or cur.lstrip().startswith("else")
-                        j += 1
-                        continue
-                    break
-                a = re.match(r"\s*([A-Za-z_]\w*)\s*=(?!=)", cur)
-                if a:
-                    assigned.add(a.group(1))
-                j += 1
-            if has_else or not assigned:
-                continue
-            after = "\n".join(lines[j:j + 25])
-            for name in assigned:
-                if re.search(rf"(?<![\w.]){re.escape(name)}\b", after):
-                    return True
-    return False
-
-
-C_LIKE = ("cu", "cuh", "h", "hpp", "cpp", "cc")
-NOT_A_FIELD = re.compile(r"^\s*(break|continue|return|goto|else|case|default|using|"
-                         r"typedef|friend|public|private|protected)\b")
-
-
-COLLECTABLE = re.compile(r"^def test_\w+|^\s+def test_\w+|^class Test\w+", re.M)
-
-
-def uncollectable_test_file(diff_text):
-    """A new test_*.py from which pytest collects nothing, and no other new test.
-
-    HK6 asks a new op to ship `op_tests/test_*.py`. A file named that but written as a
-    `main()` script with `_check()` helpers satisfies HK6 by name and contributes nothing
-    to CI: pytest imports it and collects zero tests. aiter#4821 ships two.
-
-    aiter already contains such files, so the style is tolerated and this is not a defect
-    on its own -- it fires only when the PR ships no collectable test at all, which is the
-    case where HK6 reads as satisfied and the code is in fact untested. 3.8% of the 600-PR
-    corpus."""
-    collectable = False
-    candidates = []
-    for blk in re.split(r"(?m)^diff --git ", diff_text)[1:]:
-        head = blk.split("\n", 1)[0]
-        m = re.match(r"a/(\S+) b/(\S+)", head)
-        if not m:
-            continue
-        path = m.group(2)
-        base = path.rsplit("/", 1)[-1]
-        if not (base.startswith("test_") and base.endswith(".py")):
-            continue
-        added = "\n".join(l[1:] for l in blk.split("\n")
-                           if l.startswith("+") and not l.startswith("+++"))
-        if COLLECTABLE.search(added):
-            collectable = True
-        elif "\nnew file mode" in blk and len(added) > 300:
-            candidates.append(path)
-    return [] if collectable else candidates
-
-
-def dropped_parameter(diff_text):
-    """Parameters deleted from a Python signature without the name reappearing anywhere.
-
-    api-signature fires only when a `def`/`void`/`template` line is on both sides of the
-    diff -- a signature rewritten in place. Deleting one line of a multi-line signature
-    never touches the `def` line, so that family stayed silent on 9-11% of open PRs. The
-    Python only: the same regex over C++ reads `std::optional<Tensor>& fp8_out,` as a
-    parameter named `std`, and telling a type prefix from a parameter name there needs a
-    real declaration parser, not a line pattern.
-    """
-    files, out = parse(diff_text), []
-    add_all = "\n".join(l for f in files.values() for l in f["add"])
-    cur, old_side = None, []
-    for ln in diff_text.splitlines():
-        m = re.match(r"^diff --git a/(\S+) b/(\S+)", ln)
-        if m:
-            cur, old_side = m.group(2), []
-            continue
-        if ln.startswith("@@"):
-            old_side = []
-            continue
-        if not cur or ln.startswith(("---", "+++")):
-            continue
-        if ln.startswith("+"):
-            continue
-        if not ln.startswith(("-", " ")):
-            continue
-        body = ln[1:]
-        if ln.startswith("-") and cur.endswith(".py") \
-                and not re.search(r"^(op_tests|tests)/", cur) and "bench" not in cur:
-            m = re.match(r"\s*(\w+)\s*(?::[^=]+)?(?:=\s*\S.*)?,\s*(?:#.*)?$", body)
-            name = m.group(1) if m else None
-            sig = _open_signature(old_side)
-            if name and sig and name not in ("return", "if", "else", "for", "while",
-                                             "import", "from") \
-                    and not re.search(r"\b%s\b" % re.escape(name), add_all):
-                out.append((cur, name, sig))
-        old_side.append(body)
-    return out
-
-
-SIG_OPEN = re.compile(r"^\s*(def |void |template|__global__|__device__|\w[\w:<>\s\*&]*\s\w+\s*\()")
-
-
-def _open_signature(old_side):
-    """The signature this line sits inside, or None if its parens already closed.
-
-    A hunk header names the ENCLOSING def, not the construct the line belongs to, so
-    `transpose_out=True,` passed to a call in the body of `def asm_moe(` read as a dropped
-    parameter of asm_moe. Walking the old side back to an unbalanced `(` is what separates
-    the signature from everything written inside it.
-    """
-    depth = 0
-    for prev in reversed(old_side[-40:]):
-        code = prev.split("#")[0]
-        depth += code.count(")") - code.count("(")
-        if depth < 0:
-            return prev.strip()[:60] if SIG_OPEN.match(prev) else None
-    return None
-
-
-KERNEL_DIRS = ("aiter/ops/triton/", "_triton_kernels/", "_gluon_kernels/", "/gluon/",
-               "aiter/ops/flydsl/", "csrc/kernels/", "csrc/py_itfs_cu/")
-
-
-def kerneltest_applicability(root):
-    """Whether KERNEL_DIRS names a directory that actually exists in this tree.
-
-    KERNEL_DIRS is aiter's kernel source layout. None of those paths exist under ATOM, so
-    untested_new_kernel's `new` filter can never match a file: `new` is always `[]`, and
-    render_untested_kernel prints the affirmative "no new kernel file without a collectible
-    test" on every single PR -- the all-clear for a check that structurally cannot run,
-    which is the exact failure this project exists to catch. Saying NOT APPLICABLE instead
-    of the dead-green all-clear is this function's whole job. Do not try to make KERNEL_DIRS
-    work against ATOM here -- porting it to ATOM's own kernel tree is P1's job, and a guess
-    now would just move the falsehood instead of removing it."""
-    root = pathlib.Path(root)
-    if any((root / d.rstrip("/")).is_dir() for d in KERNEL_DIRS):
-        return True, None
-    return False, (
-        "NOT APPLICABLE: new-kernel-without-test coverage is unverified for ATOM -- "
-        "KERNEL_DIRS names aiter's kernel source layout (aiter/ops/triton/, "
-        "csrc/kernels/, csrc/py_itfs_cu/, ...), and none of those directories exist in "
-        "this tree, so untested_new_kernel can never match a file here. Reporting the "
-        "all-clear below anyway would be a check that cannot run reading as a check that "
-        "passed. P1 owns porting KERNEL_DIRS to ATOM's own kernel source tree."
-    )
-
-
-def untested_new_kernel(diff_text):
-    """New kernel files when the PR adds no test pytest will collect.
-
-    HK6 already fires on new-kernel, but it was prose: the reader had to work out whether
-    a test existed. Collectibility is decided by FILENAME, the rule pytest actually uses --
-    an earlier version looked only under op_tests/ and tests/, and reported aiter#3991 as
-    untested while the PR added five test files under aiter/aot/flydsl/tests/. Whether CI
-    then runs them is a separate question, and citest is what answers it. A benchmark is
-    not a test -- it is the shape these PRs ship instead of one -- so benchmark directories
-    and bench_* files do not count. Merely CONTAINING "bench" does not disqualify a file:
-    aiter#2889's test_rmsnorm_bench_against_aiter.py holds two collectible tests.
-    """
-    files = parse(diff_text)
-    new = [p for p, f in files.items()
-           if f["new"] and p.endswith((".py", ".cu", ".cuh", ".hip"))
-           and any(k in p for k in KERNEL_DIRS)
-           and not p.startswith(("op_tests/", "tests/"))
-           and not re.search(r"tutorial|template|bench", p)]
-    if not new:
-        return []
-    for p, f in files.items():
-        base = p.rsplit("/", 1)[-1]
-        if not (base.startswith("test_") or base.endswith("_test.py")):
-            continue
-        if base.startswith("bench") or re.search(r"/(op_)?benchmarks?/", p):
-            continue
-        if any(re.match(r"\s*(def test_\w+|class Test\w+)", l) for l in f["add"]):
-            return []
-    return new
-
-
-def render_untested_kernel(new):
-    if not new:
-        return "KERNEL TESTS: no new kernel file without a collectible test"
-    out = ["NEW KERNEL, NO COLLECTIBLE TEST -- %d file(s). Collectible means a test_*.py" % len(new),
-           "or *_test.py anywhere in the tree; benchmark dirs and bench_* files were not",
-           "counted. This is evidence for the reviewer's own judgement, not a rule citation --"
-           " no current rule id names an untested new kernel file precisely; HK6 is test-"
-           "reference dtype promotion, an unrelated rule, and citing it here was wrong."]
-    out += ["  %s" % p for p in new]
-    return "\n".join(out)
-
-
-FLYDSL_BUF_CALLS = ("create_buffer_resource", "ptr_buffer_resource", "make_buffer_tensor",
-                     "rsrc")
-
-# ATOM authors its own FlyDSL kernels under atom/mono/ (and the model-specific trees
-# atom/models/{deepseek_v41,minimax_m3}/mono/) -- none of those paths contain the
-# substring "flydsl", so a path test looking only for that substring (aiter's own
-# convention: aiter/ops/flydsl/, aiter/aot/flydsl/) never looks at ATOM's surface at
-# all. ATOM's buffer-resource wrapper is also named differently: atom/mono/device/
-# ops.py:rsrc(addr, nbytes=None) wraps create_buffer_resource_from_addr, and omitting
-# nbytes is unbounded the same way omitting max_size is upstream (PR#2683, fixed
-# e1e8cb034, atom/models/deepseek_v41/mono/kernels/index_score.py:352 -- see D11).
-ATOM_FLYDSL_PATH = re.compile(r"(^|/)atom/mono/|(^|/)atom/models/[^/]+/mono/")
-
-
-def _is_flydsl_path(path):
-    return "flydsl" in path.lower() or bool(ATOM_FLYDSL_PATH.search(path))
-
-
-def added_line_numbers(diff_text):
-    """path -> {new-side line numbers this diff adds}.
-
-    The collector reads the HEAD file, not the diff text, because a FlyDSL buffer call is
-    written across four lines and a `+` prefix on each of them is not a parse tree. Line
-    numbers are how the two are joined: parse the whole file, keep the calls whose span
-    touches a line this diff added. Reporting a site the PR did not write is how a
-    forensic turns into 76 rows of noise.
-    """
-    out, path, newno = {}, None, 0
-    for ln in diff_text.splitlines():
-        m = re.match(r"^diff --git a/(\S+) b/(\S+)", ln)
-        if m:
-            path, newno = m.group(2), 0
-            continue
-        if ln.startswith("@@"):
-            m = re.search(r"\+(\d+)", ln)
-            newno = int(m.group(1)) if m else 1
-            continue
-        if path is None or newno == 0 or ln.startswith(("+++", "---")):
-            continue
-        if ln.startswith("+"):
-            out.setdefault(path, set()).add(newno)
-            newno += 1
-        elif not ln.startswith(("-", "\\")):
-            newno += 1
-    return out
-
-
-def _call_name(node):
-    f = node.func
-    return f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")
-
-
-def _bound_arg(node):
-    """The tensor whose extent is at stake -- first positional, else the pointer kwarg."""
-    if node.args:
-        a = node.args[0]
-        if isinstance(a, ast.Name):
-            return a.id
-        if isinstance(a, ast.Attribute):
-            return a.attr
-        # The bound tensor is often built inline -- make_buffer_tensor(make_view(...)).
-        # Printing the node class ("Call") tells the reader nothing about which tensor.
-        try:
-            src = ast.unparse(a)
-        except Exception:  # noqa: BLE001 - a label must never take the forensic down
-            return type(a).__name__
-        return src if len(src) <= 48 else src[:45] + "..."
-    for k in node.keywords:
-        if k.arg in ("ptr", "tensor", "global_ptr") and isinstance(k.value, ast.Name):
-            return k.value.id
-    return "?"
-
-
-def _buffer_bounded(name, node):
-    """(bounded, explicit): does this call bound the descriptor, and did it say so?
-
-    `max_size` DEFAULTS to True in both constructors, and flydsl's own docstring spells
-    out what that means: "max_size=True (default) sets the descriptor to 0xFFFFFFFF".
-    Omitting the argument is therefore identical to asking for no bound at all -- and 21
-    of the 138 calls in aiter/ops/flydsl (15%) omit it. Matching only the literal text
-    `max_size=True` reads those 21 as clean. That is how PR#5301 came back with nothing:
-    its one added buffer call is `fx.rocdl.make_buffer_tensor(view)`, bare.
-
-    Positional forms differ per constructor and are read per constructor:
-      create_buffer_resource(memref, stride=0, max_size=True, *, num_records_bytes=None)
-      make_buffer_tensor(tensor, max_size=True, *, num_records_bytes=None)
-      ptr_buffer_resource(ptr, num_records_bytes)   -- a local helper; arg 2 IS the bound
-      rsrc(addr, nbytes=None)   -- ATOM's local helper (atom/mono/device/ops.py); arg 2 /
-                                   kwarg `nbytes` IS the bound, same shape as
-                                   ptr_buffer_resource, just a different kwarg name
-    """
-    kw = {k.arg: k.value for k in node.keywords}
-    if kw.get("num_records_bytes") is not None:
-        return True, None
-    if name == "ptr_buffer_resource":
-        return len(node.args) >= 2, None
-    if name == "rsrc":
-        nb = kw.get("nbytes")
-        if nb is None and len(node.args) >= 2:
-            nb = node.args[1]
-        bounded = not (nb is None or (isinstance(nb, ast.Constant) and nb.value is None))
-        return bounded, None
-    ms = kw.get("max_size")
-    if ms is None:
-        pos = 2 if name == "create_buffer_resource" else 1
-        ms = node.args[pos] if len(node.args) > pos else None
-    if isinstance(ms, ast.Constant) and ms.value is False:
-        return True, None
-    return False, ms is not None
-
-
-def flydsl_bounds(diff_text, root):
-    """Candidate FlyDSL buffer/descriptor bounds not tied to the tensor's real extent.
-
-    FlyDSL needs patching after merge 1.66x as often as the repo average: 20 of the 98
-    fix-commits that reference another PR touch it, against a 12.3% share of all commits
-    (194/1577), one-sided binomial p=0.015, measured on aiter main 636098e5a. Four of its
-    21 precise fixes are this one mechanism:
-
-      de9f1f84a  create_buffer_resource(arg_scale_a, max_size=True) while scale_a is
-                 per-row(M) and M is ragged -- fixed to max_size=False plus an explicit
-                 num_records_bytes. The comment it also corrected ("B and scales are
-                 exact-multiple in N and stay max_size") was false for scale_a: the code
-                 was written to match a premise that did not hold.
-      e6592c373  make_tensor_descriptor_2d bounding the outer extent and not the inner.
-      d19f33251  a 32-bit hardware voffset field overflowing on a >4GB weight.
-      8cfa77e48  host declaring i64 for a pointer it passes as i32.
-
-    Nothing covered it. `num_records`, `max_size`, `buffer_resource` and `oob_` appear
-    nowhere in rules.md, and B2 -- the single out-of-bounds rule -- is `tl.load` without a
-    mask. There is no `tl` in FlyDSL, so even a PR deriving `memory-safety` (B2 D1 G1) got
-    a rule that cannot fire on this backend.
-
-    NOT D9. D9 is `index * stride` overflowing int32 in Python, and its scanner already
-    reads FlyDSL (it knows the `fx.Int64` spelling). This is the descriptor's num_records
-    and the hardware voffset: nothing overflows in Python, the read goes out of bounds on
-    the GPU. Two mechanisms, two rules -- do not merge them.
-
-    ATOM's own FlyDSL surface (atom/mono/, atom/models/{deepseek_v41,minimax_m3}/mono/)
-    is in scope via `_is_flydsl_path` and `rsrc` is in `FLYDSL_BUF_CALLS` -- see D11 for
-    the landed ATOM instance of this exact mechanism (PR#2683, e1e8cb034). Most of ATOM's
-    ~18 other `rsrc()` call sites (sync.py epoch/fence flags, step_begin.py mailbox slots,
-    ops.py fixed-width tables) are fixed-extent and safe despite omitting `nbytes` -- this
-    forensic reports every unbounded call as a candidate, same as it does for aiter's
-    `max_size`; D11's prose is what tells the reviewer which candidates are ragged /
-    row-addressed (the real defect shape) versus fixed-extent (not a finding).
-    """
-    added = added_line_numbers(diff_text)
-    rows = []
-    for path in sorted(added):
-        if not path.endswith(".py") or not _is_flydsl_path(path):
-            continue
-        try:
-            tree = ast.parse((pathlib.Path(root) / path).read_text(errors="replace"))
-        except (OSError, SyntaxError, ValueError):
-            # A file that will not parse is a file this forensic cannot speak about. It is
-            # not a finding, and it must not take the rest of the diff down with it.
-            continue
-        lines = added[path]
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            span = range(node.lineno, getattr(node, "end_lineno", node.lineno) + 1)
-            if not any(l in lines for l in span):
-                continue
-            name = _call_name(node)
-            if name in FLYDSL_BUF_CALLS:
-                bounded, explicit = _buffer_bounded(name, node)
-                if not bounded:
-                    if name == "rsrc":
-                        msg = "nbytes omitted -- unbounded descriptor (0xFFFFFFFF)"
-                    elif explicit:
-                        msg = "max_size=True -- descriptor is 0xFFFFFFFF"
-                    else:
-                        msg = ("max_size omitted, so True -- descriptor is "
-                               "0xFFFFFFFF and the call does not say so")
-                    rows.append((path, node.lineno, name, _bound_arg(node), msg))
-            elif name == "make_tensor_descriptor_2d":
-                kws = {k.arg for k in node.keywords}
-                if "oob_outer_bound" in kws and "oob_inner_bound" not in kws:
-                    rows.append((path, node.lineno, name, _bound_arg(node),
-                                 "oob_outer_bound set, oob_inner_bound missing"))
-    return rows
-
-
-AOT_DIR = "aiter/aot/flydsl/"
-OPS_PREFIX = "aiter.ops.flydsl"
-
-
-def aot_symbol_table(root):
-    """(module, symbol) -> [aot files importing it]: the contract AOT copies from runtime.
-
-    FlyDSL keeps a second copy of "which variant do we compile" under aiter/aot/flydsl/,
-    and the copy drifts. Five of the 21 precise FlyDSL fixes are that drift, and the
-    deleted comment in e4c980fec is its confession -- "Match the RT condition in
-    fused_moe.py / test_moe_2stage.py" -- a hand-copied runtime condition that stopped
-    matching.
-
-    Pairing is by SYMBOL. Two cheaper schemes were measured and rejected:
-
-      name similarity  what sibling_variants already does, which is why A1 never caught
-                       this: `parse_csv` and `resolve_flydsl_stage1_tile_n` share nothing.
-      directory mirror aot/flydsl/X.py <-> ops/flydsl/X_kernels.py does not hold.
-                       chunk_gdn_h.py imports kernels.gdr_prefill and kernels.tensor_shim
-                       and there is no chunk_gdn_h_kernels.py; gemm.py alone imports 11
-                       ops-side modules. The mirror is a coincidence on three files.
-
-    The import statement is the thing that actually holds: 24 modules, 62 symbols on the
-    tree this was written against. Symbol level and not module level is what keeps it
-    quiet -- editing an ops-side module without touching AOT is routine, editing one of
-    these 62 definitions is not.
-    """
-    table = {}
-    d = pathlib.Path(root) / AOT_DIR
-    for f in sorted(d.glob("*.py")) if d.is_dir() else []:
-        try:
-            tree = ast.parse(f.read_text(errors="replace"))
-        except (OSError, SyntaxError, ValueError):
-            continue
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module \
-                    and node.module.startswith(OPS_PREFIX):
-                for a in node.names:
-                    table.setdefault((node.module, a.name), []).append(
-                        AOT_DIR + f.name)
-    return table
-
-
-def _aot_side_text(diff_text):
-    """Every line this diff adds under aiter/aot/flydsl/, as one blob."""
-    out, keep = [], False
-    for ln in diff_text.splitlines():
-        m = re.match(r"^diff --git a/(\S+) b/(\S+)", ln)
-        if m:
-            keep = m.group(2).startswith(AOT_DIR)
-            continue
-        if keep and ln.startswith("+") and not ln.startswith("+++"):
-            out.append(ln[1:])
-    return "\n".join(out)
-
-
-def aot_pairing(diff_text, root, symbol_root=None):
-    """New ops-side contracts that aiter/aot/flydsl/ was not taught about.
-
-    The first cut of this looked for "ops changed, AOT untouched" and would have caught
-    nothing. Measured against the real pair it was built from -- #4397 (313502261) adding
-    resolve_flydsl_stage1_tile_n, #4429 (a177781d4) importing it 32 commits later -- #4397
-    DOES touch AOT: grouped_moe.py +19, moe.py +9. The defect is not that AOT was left
-    alone. It is that AOT was updated and one path was missed: `resolve_flydsl_stage1_tile_n`
-    appears zero times in that commit's AOT hunks.
-
-    So the signal is narrower. A symbol is a candidate when all of:
-
-      1. it is a public top-level definition this diff ADDS (the `def` line itself is an
-         added line -- a changed body is not a new contract);
-      2. it lands in a module aiter/aot/flydsl/ already imports from, so AOT demonstrably
-         depends on that module's contract;
-      3. AOT does not already import the symbol -- if it does, the two sides agree;
-      4. the name appears nowhere in this diff's AOT hunks, so this PR did not teach AOT
-         about it.
-
-    Private helpers (leading underscore) are excluded: they are not a contract.
-    """
-    added = added_line_numbers(diff_text)
-    # The symbol table describes what AOT depends on TODAY, so it is read from the merge
-    # target; the changed files are read from the PR head, because `root` here is a tree of
-    # the diff's own files and a file this PR ADDS exists nowhere else. Reading both from
-    # one tree is what made this collector silent on PR#5301: its two new kernel files are
-    # absent from the merge target, and for a MODIFIED file the base-side text does not
-    # line up with head-side line numbers at all.
-    table = aot_symbol_table(symbol_root or root)
-    if not table:
-        return []
-    aot_modules = {mod for mod, _ in table}
-    aot_text = _aot_side_text(diff_text)
-    rows = []
-    for path in sorted(added):
-        if not path.endswith(".py") or not path.startswith("aiter/ops/flydsl"):
-            continue
-        module = path[:-3].replace("/", ".")
-        if module not in aot_modules:
-            continue
-        try:
-            tree = ast.parse((pathlib.Path(root) / path).read_text(errors="replace"))
-        except (OSError, SyntaxError, ValueError):
-            continue
-        users = sorted({u for (mod, _), uu in table.items() if mod == module for u in uu})
-        lines = added[path]
-        for node in tree.body:
-            names = []
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                names = [node.name]
-            elif isinstance(node, ast.Assign):
-                names = [t.id for t in node.targets if isinstance(t, ast.Name)]
-            for name in names:
-                if name.startswith("_") or (module, name) in table:
-                    continue
-                if node.lineno not in lines:
-                    continue
-                if re.search(rf"(?<![\w]){re.escape(name)}(?![\w])", aot_text):
-                    continue
-                rows.append((path, node.lineno, name, users))
-    return rows
-
-
-def render_aot_pairing(rows):
-    if not rows:
-        return ("AOT PAIRING: no new ops-side contract that aiter/aot/flydsl/ was left "
-                "unaware of")
-    out = [(f"NEW OPS-SIDE CONTRACT, AOT NOT TAUGHT -- {len(rows)} symbol(s). D12 is the "
-            f"rule; this is its evidence."),
-           "aiter/aot/flydsl/ pre-compiles kernel variants by re-deriving the runtime's own",
-           "conditions, so it holds a second copy of them and the copy drifts. Each symbol",
-           "below is newly public in a module AOT already imports from, and its name does",
-           "not appear in this diff's AOT hunks. CANDIDATES: a helper the pre-compiler has",
-           "no reason to call is fine. Ask whether it decides WHICH variant gets built --",
-           "a tile resolver, an activation or bias condition, a dtype parse. #4397 added",
-           "resolve_flydsl_stage1_tile_n exactly this way and AOT compiled the wrong tile_n",
-           "until #4429."]
-    for path, line, name, users in rows:
-        out.append(f"  {path}:{line}  {name}  -- module imported by {', '.join(users)}")
-    return "\n".join(out)
-
-
-def render_flydsl_bounds(rows):
-    if not rows:
-        return ("FLYDSL BOUNDS: no unbounded buffer resource or descriptor on an added line")
-    out = [(f"FLYDSL BUFFER BOUNDS -- {len(rows)} candidate(s). B8 (aiter) / D11 (ATOM) is "
-            f"the rule; this is its evidence."),
-           "CANDIDATES, NOT VERDICTS. max_size=True (or an omitted rsrc nbytes) is right",
-           "whenever the bound tensor is full-size, and most are: weights and caches",
-           "(sin_cache, cos_cache, rms_weight, block_table, plan) have no ragged dimension.",
-           "It is a defect only when the bound dimension is a runtime extent -- M, token",
-           "count, num_valid, a per-expert/per-candidate row. Name the value that overflows",
-           "before firing."]
-    for path, line, call, arg, why in rows:
-        out.append(f"  {path}:{line}  {call}({arg})  -- {why}")
-    return "\n".join(out)
-
-
-PYDEF = re.compile(r"^(\s*)def\s+(\w+)\s*\(")
-SIB_NOISE = re.compile(r"^\s*(from|import|def |@)")
-
-
-def _py_functions(text):
-    """[(name, body_lines)] -- each def's span runs to the next def at its indent or shallower."""
-    lines = text.splitlines()
-    starts = [(i, m.group(2), len(m.group(1)))
-              for i, l in enumerate(lines) for m in [PYDEF.match(l)] if m]
-    out = []
-    for k, (i, name, ind) in enumerate(starts):
-        end = len(lines)
-        for j, _, ind2 in starts[k + 1:]:
-            if ind2 <= ind:
-                end = j
-                break
-        out.append((name, lines[i + 1:end]))
-    return out
-
-
-def _variant_pair(a, b):
-    """True when two function names are variants: a shared stem, not the same name.
-
-    `_dynamic_per_tensor_quant_fp8_i8_kernel` and `_static_per_tensor_quant_fp8_i8_kernel`
-    share 30 characters; `_flydsl_stage1_wrapper` and `_adaptive_moe_sort` share nothing
-    that long. Without this the check fires on 23.3% of the corpus, mostly on helpers that
-    merely sit in the same file.
-
-    Deliberately not a list of variant suffixes. Adding one (_opt, _v2, _prefill, _decode,
-    ...) takes 18.3% to 10.8% and the 43 it drops are mostly real: kernel_unified_attention_2d
-    against _3d, three times over, and select_2d_config against select_3d_config. D9's rule
-    body records the same lesson from the other direction -- do not narrow it to a name list.
-    """
-    if not a or not b or a == b:
-        return False
-    m = difflib.SequenceMatcher(None, a, b).find_longest_match(0, len(a), 0, len(b))
-    return m.size >= 8
-
-
-def sibling_variants(diff_text, root):
-    """Lines this PR changed that a variant of the changed function still carries.
-
-    A1 asks whether the sibling kernel has the same bug and has never had an answer: twins
-    compares whole FILES, and A1's own example -- aiter#3841, a decode kernel fixed while
-    `_prefill_opt` beside it was not -- is two functions in ONE file. 18.3% of 600 open
-    PRs. Python only: every hit was, and splitting C bodies by brace depth is a heuristic
-    with nothing to show for it.
-
-    Evidence, not a finding. A variant legitimately diverges; what the reader is being
-    handed is the pair, so that judgement is made rather than skipped.
-    """
-    out = []
-    for path, blk in _diff_blocks(diff_text):
-        if not path.endswith(".py") or "new file mode" in blk:
-            continue
-        if re.search(r"^(op_tests|tests)/|bench|3rdparty", path):
-            continue
-        try:
-            funcs = _py_functions((pathlib.Path(root) / path).read_text(errors="replace"))
-        except OSError:
-            continue
-        if len(funcs) < 2:
-            continue
-        scope = ""
-        for ln in blk.split("\n"):
-            h = re.match(r"^@@ [^@]*@@\s*(.*)$", ln)
-            if h:
-                scope = h.group(1)
-                continue
-            if not ln.startswith("-") or ln.startswith("---"):
-                continue
-            s = ln[1:].strip()
-            if len(s) < 25 or TRIVIAL_LINE.match(ln[1:]) or SIB_NOISE.match(s):
-                continue
-            # a line that computes or decides something -- not a bare rebinding, and not
-            # a docstring's `x: [BLOCK_SIZE_M, BLOCK_SIZE_N], fp32`
-            if re.match(r"^\w+\s*=\s*[\w.\"\'()]+$", s) or re.match(r"^\w+\s*:\s*\[", s):
-                continue
-            if not re.search(r"[-+*/%<>]|\w\[|\)\s*\.|\bif\b|\breturn\b|=", s):
-                continue
-            fm = re.search(r"\b(\w+)\s*\(", scope)
-            changed = fm.group(1) if fm else None
-            for name, body in funcs:
-                if not _variant_pair(changed, name):
-                    continue
-                if any(x.strip() == s for x in body):
-                    out.append((path, changed, name, s[:70]))
-    seen, uniq = set(), []
-    for o in out:
-        if (o[0], o[2]) not in seen:
-            seen.add((o[0], o[2]))
-            uniq.append(o)
-    return uniq[:6]
-
-
-TRIVIAL_LINE = re.compile(r"^\s*[\}\{\)\(\];,\\]*\s*$|^\s*(#|//|\*)")
-
-
-def _diff_blocks(diff_text):
-    for blk in re.split(r"(?m)^diff --git ", diff_text)[1:]:
-        m = re.match(r"a/(\S+) b/(\S+)", blk.split("\n", 1)[0])
-        if m:
-            yield m.group(2), blk
-
-
-def render_siblings(rows):
-    if not rows:
-        return "SIBLINGS: no variant of a changed function still carries a changed line"
-    out = ["VARIANT SIBLING STILL CARRIES A CHANGED LINE -- %d pair(s). A1 is the rule;"
-           % len(rows),
-           "divergence can be correct, so this is the pair to judge, not a finding."]
-    for path, changed, sib, line in rows:
-        out.append("  %s: %s -> %s" % (path, changed, sib))
-        out.append("      %s" % line)
-    return "\n".join(out)
-
-
-OWN_TREE = pathlib.Path(__file__).resolve().parents[3]
-
-
-def _head_date(root):
-    try:
-        import subprocess
-        r = subprocess.run(["git", "-C", str(root), "log", "-1", "--format=%h %ad",
-                            "--date=short"], capture_output=True, text=True, timeout=10)
-        return r.stdout.strip() or "not a git checkout"
-    except Exception:
-        return "unreachable"
-
-
-def tree_root(arg):
-    """The tree a forensic reads, with a warning when it is not the one shipping this file.
-
-    Every root-taking mode answers a question about the MERGE TARGET -- is this struct
-    pinned, does a CI job scan this path, does a sibling still carry this line. Pointed at
-    a second checkout the answers stay well-formed and quietly describe a different repo.
-
-    That is not hypothetical. A sweep and then a follow-up both read a checkout 53 days
-    behind, concluded that nothing pinned `pa_sparse_prefill_kargs`, and filed D11's worked
-    example as fiction -- confirmed twice over, because the field offsets are pinned through
-    a macro and a literal `offsetof(` is absent either way. The rule was right. fetch.sh
-    always passes the correct root because it takes it from `git rev-parse --show-toplevel`;
-    it is the hand-run measurement that goes wrong, and that is what this line is for.
-    """
-    root = pathlib.Path(arg).resolve()
-    if root != OWN_TREE:
-        print("warning: reading %s, but this skill ships from %s.\n"
-              "         given: %s\n         skill: %s\n"
-              "         Forensics answer questions about the merge target; a second "
-              "checkout answers them about itself."
-              % (root, OWN_TREE, _head_date(root), _head_date(OWN_TREE)), file=sys.stderr)
-    return root
-
-
-GUARD_LINE = re.compile(r"(\bassert\b|torch\.zeros|\.contiguous\(\)|AITER_CHECK|TORCH_CHECK)")
-
-
-def _guard_subject(line):
-    return set(re.findall(r"\b[a-z_][a-z0-9_]{3,}\b", line.lower())) - GUARD_NOISE
-
-
-def guard_changes(diff_text):
-    """Each guard the diff deletes, and what became of it: moved, changed, or gone.
-
-    `invariant-removed` fires on 69 of 600 open PRs and D4 is red, so the reviewer has to
-    establish what happened to every deleted assert by hand -- deleted_guard_symbols says
-    itself that the usual answer is "it moved". In 14.5% of them every deleted guard is
-    added straight back unchanged and there is nothing to review at all; 58% drop at least
-    one outright, and 46% return at least one in changed form.
-
-    The rest is why this reports the pair instead of filtering on it. A guard that returns
-    in changed form looked like the same non-event, and is where the finding actually
-    lives: aiter#4295 replaces a null check with a size check and the null check is simply
-    gone, aiter#4279 halves a TORCH_CHECK bound, aiter#5168 widens an equality to a set
-    membership. Suppressing those would have hidden three real weakenings out of seven read.
-    """
-    files = parse(diff_text)
-    dele = [l for f in files.values() for l in f["del"]
-            if GUARD_LINE.search(l) and not is_comment_line(l)]
-    add = [l for f in files.values() for l in f["add"] if not is_comment_line(l)]
-    add_exact = {l.strip() for l in add}
-    add_guards = [l.strip() for l in add if GUARD_LINE.search(l)]
-    moved, changed, gone = [], [], []
-    for d in dele:
-        ds = d.strip()
-        if ds in add_exact:
-            moved.append(ds)
-            continue
-        best, score = None, 0
-        for a in add_guards:
-            n = len(_guard_subject(ds) & _guard_subject(a))
-            if n > score:
-                best, score = a, n
-        if score >= 2:
-            changed.append((ds, best))
-        else:
-            gone.append(ds)
-    return moved, changed, gone
-
-
-def render_guard_changes(res):
-    moved, changed, gone = res
-    if not (moved or changed or gone):
-        return "GUARDS: this diff deletes no assert, check, zero-init or contiguous call"
-    out = ["GUARDS DELETED -- %d returned unchanged, %d returned in changed form, %d gone."
-           % (len(moved), len(changed), len(gone))]
-    if changed:
-        out.append("The changed ones are where D4 and B7 live: same subject, "
-                   "different bound.")
-    for a, b in changed[:8]:
-        out.append("  changed:")
-        out.append("    - %s" % a[:110])
-        out.append("    + %s" % b[:110])
-    for g in gone[:8]:
-        out.append("  gone:    %s" % g[:110])
-    if moved:
-        out.append("  moved unchanged: %d line(s); the invariant still holds somewhere"
-                   % len(moved))
-    return "\n".join(out)
-
-
 def is_comment_line(line):
     s = line.strip()
     return (not s) or s.startswith(("#", "//", "/*", "*", '"""', "'''"))
-
-
-def comment_dominated(diff_text, threshold=0.10, floor=60):
-    """The non-comment lines of a diff that is almost entirely comments.
-
-    Rare -- 2 of 600 open PRs -- and worth having for the leverage: aiter#4062 changes
-    7963 lines across 252 files of which 4 are code, and aiter#4061 changes 6328 of which
-    128 are. Those few lines are the entire review; everything else is prose. A reviewer
-    facing an 8000-line "condense comments" diff either reads none of it or reads it for
-    hours, and both of those miss the four lines."""
-    changed = []
-    cur = None
-    # A `/* ... */` block whose continuation lines carry no leading `*` reads as code
-    # line by line. aiter#4061's rewritten quant_utils.cuh header is exactly that, and
-    # every one of its prose lines was listed as something to review.
-    in_block = {"+": False, "-": False}
-    for ln in diff_text.splitlines():
-        m = re.match(r"^diff --git a/\S+ b/(\S+)", ln)
-        if m:
-            cur = m.group(1)
-            in_block = {"+": False, "-": False}
-            continue
-        # A tuple, not "+-": the empty line a binary patch carries is "in" any string.
-        if ln[:1] not in ("+", "-") or ln.startswith(("+++", "---")):
-            continue
-        sign, body = ln[0], ln[1:]
-        was_in = in_block[sign]
-        opens = body.count("/*")
-        closes = body.count("*/")
-        if opens > closes:
-            in_block[sign] = True
-        elif closes and was_in:
-            in_block[sign] = False
-        # Marked as prose, not dropped: the floor and the ratio are about the whole
-        # diff, and dropping these left a 6000-line comment rewrite looking like a
-        # two-line diff that fell under the floor.
-        changed.append((cur, sign, body, was_in))
-    if len(changed) < floor:
-        return None
-    code = [(p_, sg, b) for p_, sg, b, prose in changed
-            if not prose and not is_comment_line(b)]
-    if len(code) / len(changed) > threshold:
-        return None
-    # A line whose only change is its trailing comment is not a code change.
-    # aiter#4062 reads as four code lines until the trailing comments are stripped,
-    # and then as zero, which is the truthful answer for a comment-only PR.
-    removed = collections.Counter()
-    added = collections.Counter()
-    for path, sign, body in code:
-        key = (path, strip_trailing_comment(body))
-        (removed if sign == "-" else added)[key] += 1
-    real = []
-    for path, sign, body in code:
-        key = (path, strip_trailing_comment(body))
-        other = added if sign == "-" else removed
-        if other[key]:
-            other[key] -= 1
-            continue
-        real.append((path, sign, body))
-    return len(changed), real
 
 
 def strip_trailing_comment(line):
@@ -1178,7 +337,7 @@ def coverage_text(files):
     )
 
 
-def derive(files, title="", raw_diff=""):
+def derive(files, title=""):
     """P0 minimal deriver. The full ATOM family axis is P1 -- see the spec, S7.
 
     Deliberately small: a family that fires on everything teaches the reviewer
@@ -1280,9 +439,7 @@ def derive(files, title="", raw_diff=""):
 
     # flydsl-unbounded-descriptor -- pure path trigger. atom/mono/ (plus the model-specific
     # atom/models/{deepseek_v41,minimax_m3}/mono/ trees) is ATOM's own FlyDSL kernel
-    # surface: five months old, discovered mid-P1, never mined before and -- until
-    # flydsl_bounds()'s path/name gate was broadened to know ATOM's `rsrc()` wrapper and
-    # these directories -- invisible to the forensic too. D11 is anchored on a real merged
+    # surface: five months old, discovered mid-P1, never mined before. D11 is anchored on a real merged
     # fix of exactly this shape (PR#2683, e1e8cb034: an `rsrc()` call with no `nbytes` over
     # a ragged/row-addressed candidate row). Deliberately narrow: `atom/mono/` paths were
     # ~1.4% of commits over the trailing six months (16/1181), so this family should land
@@ -1468,8 +625,10 @@ def derive(files, title="", raw_diff=""):
     # cases..". Comments only: measured over 40 merged PRs, 5% carry the wording in an
     # added comment and 7% in the title/body, and the body text is the looser signal --
     # a description saying "works for now" is not the author marking a known shortcut.
-    if re.search(r"(?mi)^\+\s*(?:#|//)[^\n]*\b(?:work\s?around|temporar\w*|for now|hack|WAR)\b",
-                 raw_diff or ""):
+    # A comment is a token tokenize reads in a Python file, new at head (new_comments):
+    # never a line of prose, and never this skill's own source, as for `add` above.
+    if any(WORKAROUND.search(c) for path, f in files.items()
+           if not path.startswith(".claude/") for c in f["comments"]):
         hit("self-described-workaround", "N6")
 
     # Triton family (T1 T3 T6 T8), ported from aiter's own review-pr skill. Gated so it
@@ -1522,268 +681,15 @@ ALL_RULES = ("A1 A2 A3 A4 A5 B1 B2 B5 B6 B7 C1 C2 D1 D4 D10 D11 E1 E2 E3 E4 F2 G
              "I1 J1 HK1 HK2 HK4 HK5 STEP4 T1 T3 T6 T8 N1 N2 N3 N4 N5 N6 "
              "K1 K2 K3 K4 K5 K6 K7 K8 K9 K10")
 
-GUARD_NOISE = frozenset("""not is None True False and or in if else self len int float
-str bool tuple list dict set all any isinstance type return raise sizeof static_assert
-torch aiter np dtypes""".split())
 
-
-def deleted_guard_symbols(diff_text):
-    """Symbols named by a guard the diff removes.
-
-    The `invariant-removed` family fires on assert / *_CHECK / `.contiguous()` /
-    `torch.zeros` in deleted lines, but this collected symbols only from the first three.
-    A removed `.contiguous()` normalisation -- the most common shape of the finding, and
-    the one where the answer is usually "it moved" -- produced no evidence at all, so the
-    reviewer was back to grepping by hand, which is what this exists to stop.
-    aiter#5235 relocates two of them and the collector said nothing."""
-    syms = set()
-    for ln in diff_text.splitlines():
-        if not ln.startswith("-") or ln.startswith("---"):
-            continue
-        body = ln[1:]
-        if re.search(r"\b(assert|AITER_CHECK|TORCH_CHECK)\b", body):
-            # The subject of the guard, whatever shape it takes. Matching only
-            # `X is not None` and `X->` extracted nothing from 51 of the 57 corpus PRs
-            # that delete a guard: `assert causal, "..."`, `assert WQ.dtype == fp8`,
-            # `assert num_head_qo % 16 == 0`, `assert gfx_version in (...)` are all
-            # guards whose subject is simply the first identifier after the keyword.
-            cond = re.sub(r"^.*?\b(?:assert|AITER_CHECK|TORCH_CHECK)\b\s*\(?", "", body)
-            cond = cond.split(",")[0]
-            for m in re.finditer(r"\b([a-zA-Z_]\w*)\b", cond):
-                name = m.group(1)
-                if name in GUARD_NOISE:
-                    continue
-                syms.add(name)
-                break                      # the subject, not every token
-            for m in re.finditer(r"\b([a-zA-Z_]\w*)\s+is\s+not\s+None", body):
-                syms.add(m.group(1))
-            for m in re.finditer(r"\b([a-zA-Z_]\w*)->", body):
-                syms.add(m.group(1))
-        if re.search(r"\.contiguous\(\)|torch\.zeros|\.zero_\(\)", body):
-            # the thing being normalised: `self.w2 = w2 if ... else w2.contiguous()`
-            m = re.match(r"\s*(?:self\.)?([a-zA-Z_]\w*)\s*=", body)
-            if m:
-                syms.add(m.group(1))
-            for m in re.finditer(r"\b([a-zA-Z_]\w*)\.(?:contiguous|zero_)\(\)", body):
-                syms.add(m.group(1))
-    return sorted(syms)
-
-def evidence(sym, files):
-    out = []
-    for f in files:
-        p = pathlib.Path(f)
-        if not p.exists():
-            continue
-        hits = [(i, l.rstrip()) for i, l in enumerate(p.read_text(errors="replace").splitlines(), 1)
-                if re.search(rf"\b{re.escape(sym)}\b", l)]
-        if hits:
-            out.append((f, hits))
-    return out
-
-
-# ---------------------------------------------------------------- symbol sweep
-STDLIB_OR_THIRD_PARTY = re.compile(
-    r"^(torch|pytest|numpy|np|pandas|einops|triton|typing|dataclasses|functools|"
-    r"itertools|pathlib|argparse|logging|os|sys|re|json|math|time|random|"
-    r"collections|contextlib|subprocess|warnings|abc|enum|copy|__future__)\b")
-
-
-def added_imports(diff_text):
-    """(module, [names], line) for every import line the diff ADDS.
-
-    Relative imports are resolved against the file they appear in, so `from .chip_info
-    import get_asic_revision` inside aiter/jit/utils/asm_guard.py becomes
-    aiter.jit.utils.chip_info. Skipping them entirely left the one case where an
-    unresolvable import is worst -- a Tier-1 PR wiring a new module into
-    aiter/__init__.py, where a bad relative import breaks `import aiter` outright."""
-    out = []
-    cur_pkg = None
-    for ln in diff_text.splitlines():
-        m = re.match(r"^diff --git a/\S+ b/(\S+)", ln)
-        if m:
-            path = m.group(1)
-            # `is_pkg_init` matters: for aiter/ops/flydsl/__init__.py the containing
-            # package IS aiter.ops.flydsl, while for aiter/ops/flydsl/x.py it is the
-            # parent of x. Stripping `.__init__` and then dropping a component as well
-            # resolved `from .kernels.foo import ...` in aiter/ops/flydsl/__init__.py to
-            # aiter.ops.kernels.foo -- a module that does not exist -- and reported the
-            # PR that wrote it (aiter#4515).
-            cur_pkg = path[:-3].replace("/", ".") if path.endswith(".py") else None
-            cur_is_pkg_init = bool(cur_pkg) and cur_pkg.endswith(".__init__")
-            if cur_is_pkg_init:
-                cur_pkg = cur_pkg[: -len(".__init__")]
-            continue
-        if not ln.startswith("+") or ln.startswith("+++"):
-            continue
-        if cur_pkg is None:
-            # Not a .py file. An `import` line inside docs/tutorials/add_new_op.rst is a
-            # worked example, not code, and `from ..jit.core import compile_ops` there
-            # was reported as a missing module on two PRs.
-            continue
-        body = ln[1:].strip()
-        rel = re.match(r"from\s+(\.+)([\w.]*)\s+import\s+(.+)$", body)
-        if rel:
-            dots, tail, names = rel.group(1), rel.group(2), rel.group(3)
-            parts = cur_pkg.split(".") if cur_is_pkg_init else cur_pkg.split(".")[:-1]
-            up = len(dots) - 1
-            if up > len(parts):
-                continue                              # escapes the tree; leave alone
-            base = parts[: len(parts) - up] if up else parts
-            mod = ".".join(base + ([tail] if tail else []))
-            names = names.split("#")[0].replace("(", "").replace(")", "")
-            out.append((mod, [n.strip().split(" as ")[0]
-                              for n in names.split(",") if n.strip()], body))
-            continue
-        m = re.match(r"from\s+([\w.]+)\s+import\s+(.+)$", body)
-        if m:
-            mod, names = m.group(1), m.group(2)
-            names = names.split("#")[0].replace("(", "").replace(")", "")
-            out.append((mod, [n.strip().split(" as ")[0] for n in names.split(",") if n.strip()], body))
-            continue
-        m = re.match(r"import\s+([\w.]+)", body)
-        if m:
-            out.append((m.group(1), [], body))
-    return out
-
-
-def resolve_module(mod, root):
-    """Path of the .py/package backing a dotted module, or None.
-
-    A directory with no __init__.py is a namespace package and imports fine --
-    aiter/utility is one. Requiring __init__.py reported it as hallucinated."""
-    rel = mod.replace(".", "/")
-    for cand in (root / f"{rel}.py", root / rel / "__init__.py"):
-        if cand.exists():
-            return cand
-    d = root / rel
-    if d.is_dir():
-        return d          # namespace package: exists, symbols unresolvable here
-    return None
-
-
-def symbol_defined(path, name):
-    if path.is_dir():
-        return True       # namespace package: cannot disprove without walking it
-    # `from pkg import sub` binds a SUBMODULE, which need not be named in
-    # __init__.py at all. Searching only the __init__ text called four real
-    # imports invented across the 600-PR corpus -- aiter.jit/core,
-    # aiter.jit.utils/chip_info, flydsl.kernels/{buffer_ops,vector}.
-    if path.name == "__init__.py":
-        pkg = path.parent
-        if (pkg / f"{name}.py").exists() or (pkg / name).is_dir():
-            return True
-    try:
-        src = path.read_text(errors="replace")
-    except Exception:
-        return True   # unreadable: do not accuse
-    if re.search(rf"^\s*(def|class)\s+{re.escape(name)}\b", src, re.M):
-        return True
-    if re.search(rf"^\s*{re.escape(name)}\s*[:=]", src, re.M):
-        return True
-    # re-exported through a star import or __all__; cannot disprove statically
-    if "import *" in src or "__all__" in src:
-        return True
-    return False
-
-
-def sweep_symbols(diff_text, root):
-    """Imports the diff adds that cannot be resolved against `root`. Conservative:
-    anything not clearly first-party, or not clearly absent, is left alone.
-
-    `root` MUST be a checkout of the branch this PR will merge INTO, fetched fresh --
-    not the PR base, and not whatever the reviewer happens to have on disk. The tree
-    you resolve against decides whether this check fires at all, and a stale root
-    silently reports nothing. aiter#4994 is the worked example: it added
-    `from aiter.ops.flydsl.utils import is_flydsl_available`, and #5116 (3b2a9ce6)
-    had deleted that module from main 19 hours earlier. Run against the PR's own base
-    the import resolves and this returns clean; run against main-at-merge-time it
-    reports. #4994 merged green and was reverted 5.5 hours later (283e1d4b).
-
-    A hit is therefore a REBASE signal, not an accusation of invention -- the import
-    may well have been valid when it was written.
-
-    Files the diff ITSELF adds count as existing. The tree available here is the
-    base, not head, so without this every PR that adds a module and imports it --
-    32% of open aiter PRs, measured -- is reported as unresolved. The check
-    that matters is 'this symbol exists nowhere, including in the PR', not 'this
-    symbol is missing from base'."""
-    bad = []
-    added_paths, cur = set(), None
-    for ln in diff_text.splitlines():
-        m = re.match(r"^diff --git a/(\S+) b/(\S+)", ln)
-        if m:
-            cur = m.group(2)
-        elif ln.startswith("new file mode") and cur:
-            added_paths.add(cur)
-        elif ln.startswith(("rename to ", "copy to ")):
-            # A moved file has no `new file mode`; git writes `rename from`/`rename to`
-            # and, at similarity 100%, no hunks at all. Counting only new-file markers
-            # made every reorganisation PR report its own destination paths as missing
-            # modules -- aiter#5254 moves 74 files under a new linear_attention/ package
-            # with 53 renames and 5 new files, and produced 83 UNRESOLVED-IMPORT lines,
-            # every one of them pointing at a path the PR itself creates.
-            added_paths.add(ln.split(" to ", 1)[1].strip())
-    added_syms = set()
-    for ln in diff_text.splitlines():
-        if ln.startswith("+") and not ln.startswith("+++"):
-            m = re.match(r"\s*(?:def|class)\s+(\w+)", ln[1:])
-            if m:
-                added_syms.add(m.group(1))
-            m = re.match(r"\s*(\w+)\s*[:=]", ln[1:])
-            if m:
-                added_syms.add(m.group(1))
-    for mod, names, line in added_imports(diff_text):
-        # No `mod.startswith(".")` here: added_imports resolves relative imports against
-        # the file they appear in, so nothing dotted-relative reaches this point.
-        if STDLIB_OR_THIRD_PARTY.match(mod):
-            continue
-        top = mod.split(".")[0]
-        if not (root / top).exists() and not (root / f"{top}.py").exists():
-            continue          # not a first-party module -- out of scope
-        rel = mod.replace(".", "/")
-        if f"{rel}.py" in added_paths or f"{rel}/__init__.py" in added_paths:
-            continue          # this PR adds the module
-        target = resolve_module(mod, root)
-        if target is None:
-            bad.append((line, f"module '{mod}' exists neither in the tree nor in this diff"))
-            continue
-        for n in names:
-            if n in added_syms:
-                continue      # this PR defines the symbol
-            # `from pkg import sub` where THIS PR adds pkg/sub.py. The added-module check
-            # above only covers the dotted module itself, so a PR that adds a submodule
-            # and imports it by name was reported against its own new file -- aiter#5157
-            # adds aiter/ops/triton/attention/kr_ua.py and imports `kr_ua` from the
-            # package.
-            if f"{rel}/{n}.py" in added_paths or f"{rel}/{n}/__init__.py" in added_paths:
-                continue
-            if not symbol_defined(target, n):
-                bad.append((line, f"'{n}' is defined neither in {target.relative_to(root)} nor in this diff"))
-    return bad
-
-
-def expected_rules(rules_text):
-    """Rule ids `rules` mode derived for this diff."""
-    ids = []
-    for ln in rules_text.splitlines():
-        m = re.match(r"\s*\[[\w-]+\s*\]\s*(.+)$", ln)
-        if m:
-            ids.extend(t for t in m.group(1).split() if re.fullmatch(r"[A-Z]+\d+[a-z]?", t))
-    return sorted(set(ids))
-
-
-def changed_paths(diff_text):
-    return set(re.findall(r"^diff --git a/\S+ b/(\S+)", diff_text, re.M))
-
-
-def expand_rules(rules_text, rules_md):
+def expand_rules(rule_ids, rules_md):
     """Full text of exactly the derived rules, each under its category heading.
 
     The derivation cut which rules the reviewer is TOLD to check from 44 to a median
     of 12, but every rule's text still shipped in SKILL.md and loaded on every review:
     383 lines of rule bodies against a median need of 103. Telling a reader to ignore
     73% of what is in front of them is not the same as not putting it there."""
-    want = set(expected_rules(rules_text))
+    want = set(rule_ids)
     lines = rules_md.split("\n")
     starts = [(i, m.group(1)) for i, l in enumerate(lines)
               if (m := re.match(r"\*\*([A-Z]+\d+[a-z]?) — ", l))]
@@ -1902,777 +808,252 @@ def render_mapping():
     return "\n".join(lines) + "\n"
 
 
-# ------------------------------------------------------------- test quality
-ASSERT_PRIM = re.compile(r"\bassert\b|assert_close|allclose|checkAllclose|"
-                         r"pytest\.raises|\.approx|np\.testing|torch\.testing")
-TOL = re.compile(r"(?:atol|rtol)\s*=\s*(\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)")
-SHAPE = re.compile(r"\b(?:M|N|K|batch|num_tokens|seqlen|seq_len)\s*[=:]\s*(\d+)")
+# N6's words: the author's own comment calling the code a workaround.
+WORKAROUND = re.compile(r"\b(?:work\s?around|temporar\w*|for now|hack|WAR)\b", re.I)
 
 
-def test_quality(diff_text):
-    """Facts about the tests a diff adds, for the reviewer to judge -- not a verdict.
-
-    "This test asserts nothing" cannot be decided from a diff: assertions routinely live
-    in a shared helper (`run_fp8(..., verify=True)`), so a rule that fires on a test body
-    with no `assert` is wrong more often than right, and over the 600-PR corpus the strict
-    version -- a whole new test file with no assertion primitive anywhere -- fires on 2,
-    one of which is a benchmark. Neither is a rule worth having.
-
-    What IS decidable is what the test contains, so this prints that: how many assertion
-    primitives, which tolerances, which shapes. Step 3's performance checklist and Step 6's
-    check 5 are the judgement; this is the evidence they need in front of them, the same way
-    evidence.txt serves the removed-guard rules."""
-    rows = []
-    for blk in re.split(r"(?m)^diff --git ", diff_text)[1:]:
-        head = blk.split("\n", 1)[0]
-        m = re.match(r"a/(\S+) b/(\S+)", head)
-        if not m:
-            continue
-        path = m.group(2)
-        if not (path.endswith(".py") and
-                (path.startswith(("op_tests/", "tests/")) or "test" in path.rsplit("/", 1)[-1])):
-            continue
-        added = "\n".join(l[1:] for l in blk.split("\n")
-                           if l.startswith("+") and not l.startswith("+++"))
-        if not added.strip():
-            continue
-        new_file = "\nnew file mode" in blk
-        base = path.rsplit("/", 1)[-1]
-        is_bench = (base.startswith(("bench", "profile")) or "benchmark" in path
-                    or "op_benchmarks" in path)
-        tests = re.findall(r"^def (test_\w+)", added, re.M)
-        asserts = len(ASSERT_PRIM.findall(added))
-        tols = sorted({t for t in TOL.findall(added)}, key=lambda x: -float(x))
-        shapes = sorted({int(x) for x in SHAPE.findall(added)})
-        if not (tests or asserts or tols or shapes):
-            continue
-        rows.append({"path": path, "new": new_file, "tests": tests, "bench": is_bench,
-                     "asserts": asserts, "tols": tols, "shapes": shapes})
-    return rows
-
-
-def render_test_quality(rows):
+def comments(data):
+    """The comments of Python source `data` (bytes; None for no file), as tokenize reads
+    them; a file that stops tokenizing gives the comments before that point."""
     out = []
-    for r in rows:
-        tag = "new file" if r["new"] else "modified"
-        # A benchmark with no assertions is a benchmark. Telling the reviewer the check
-        # "may be in a helper" about a bench_*.py is misleading, and 68 of 682 rows over
-        # the corpus are exactly that.
-        if r["bench"]:
-            tag += ", benchmark"
-        out.append(f"{r['path']}  ({tag})")
-        out.append(f"  test functions added : {len(r['tests'])}"
-                   f"{'  ' + ', '.join(r['tests'][:4]) if r['tests'] else ''}")
-        note = ""
-        if r["asserts"] == 0:
-            note = ("   <- expected for a benchmark" if r["bench"] else
-                    "   <- none in the added lines; the check may be in a helper, or"
-                    " there may be none")
-        out.append(f"  assertion primitives : {r['asserts']}{note}")
-        if r["tols"]:
-            worst = float(r["tols"][0])
-            note = "   <- loose for a kernel comparison" if worst >= 1e-1 else ""
-            out.append(f"  tolerances           : {', '.join(r['tols'])}{note}")
-        if r["shapes"]:
-            note = ("   <- every shape is small; production configs run larger ones"
-                    if max(r["shapes"]) <= 16 else "")
-            out.append(f"  shapes               : "
-                       f"{', '.join(str(x) for x in r['shapes'][:12])}{note}")
-        out.append("")
-    return "\n".join(out)
+    if data is None:
+        return out
+    try:
+        for token in tokenize.tokenize(io.BytesIO(data).readline):
+            if token.type == tokenize.COMMENT:
+                out.append(token.string)
+    except (tokenize.TokenError, SyntaxError):
+        return out  # what tokenize read before it stopped
+    return out
 
 
-# ------------------------------------------------------------------- twins
-def near_duplicates(diff_text, root, threshold=0.60):
-    """New files that are largely a copy of a file already in the tree.
-
-    Step 6 asks the reviewer to find "mirrored code -- fwd/bwd, v2/v3, prefill/decode,
-    gfx942/gfx950 -- and compare it field by field", which is the AI kernel bug signature.
-    Finding the twin was left to the reader. Over the 600-PR corpus 3% of PRs add a file
-    at least 60% identical to an existing one: fused_gemm_a16w16_copy_x.py against
-    _quant_x.py at 68%, test_opus_gmem_gfx1100.cu against _gfx1201.cu at 75%.
-
-    This names the pair and the ratio. It does not judge: a deliberate arch-specific
-    variant is the normal shape here, and the finding is an asymmetry BETWEEN the twins,
-    which needs a human diff of the two."""
-    added = {}
-    for blk in re.split(r"(?m)^diff --git ", diff_text)[1:]:
-        head = blk.split("\n", 1)[0]
-        m = re.match(r"a/(\S+) b/(\S+)", head)
-        if not m or "\nnew file mode" not in blk:
-            continue
-        path = m.group(2)
-        if not path.endswith((".py", ".cu", ".cuh", ".h", ".hpp", ".cpp")):
-            continue
-        lines = {l[1:].strip() for l in blk.split("\n")
-                 if l.startswith("+") and not l.startswith("+++") and len(l.strip()) > 21}
-        if len(lines) >= 40:
-            added[path] = lines
-    if not added:
+def new_comments(root, base, head, path):
+    """The comments of the Python file `path` at `head` that it does not hold as often at
+    `base`; none for a file that is not Python."""
+    if not path.endswith(".py"):
         return []
+    old = collections.Counter(comments(_scope.blob(root, base, path)))
     out = []
-    for path, lines in added.items():
-        best, best_path = 0.0, None
-        for cand in pathlib.Path(root).rglob("*"):
-            if cand.suffix not in (".py", ".cu", ".cuh", ".h", ".hpp", ".cpp"):
-                continue
-            rel = str(cand.relative_to(root))
-            if rel == path or ".git/" in rel or not cand.is_file():
-                continue
-            try:
-                other = {l.strip() for l in cand.read_text(errors="replace").splitlines()
-                         if len(l.strip()) > 21}
-            except OSError:
-                continue
-            if len(other) < 40:
-                continue
-            ratio = len(lines & other) / len(lines)
-            if ratio > best:
-                best, best_path = ratio, rel
-        if best >= threshold:
-            out.append((path, best_path, best))
+    for c in comments(_scope.blob(root, head, path)):
+        if old[c]:
+            old[c] -= 1
+        else:
+            out.append(c)
     return out
 
 
-# ------------------------------------------------------------- symbol twins
-PY_TOP_HEADER = re.compile(r"^(def|class)\s+(\w+)")
+# ---------------------------------------------------------------- symbol sweep
+# The first-party imports the PR adds, resolved against the tree git merged the PR's head
+# into its merge target (applies.json `merged_tree`, git merge-tree --write-tree): the
+# tree the PR lands as. A module the PR itself adds is in that tree; one deleted on the
+# merge target since the PR's base is not. aiter#4994 is the worked example: it imported
+# `aiter.ops.flydsl.utils`, which #5116 had deleted from main 19 hours earlier; it merged
+# green and was reverted (283e1d4b). A hit is a rebase signal, not an accusation that the
+# import was invented. Only what `ast` decides is said: an import, a file or a module it
+# cannot decide is counted as not checked, never as resolved.
+IMPORT_NODES = (ast.Import, ast.ImportFrom)
+# What a module defines that makes its exports undecidable from its own text.
+DYNAMIC = ("__getattr__", "__all__")
 
 
-def _tree_symbol_index(root):
-    """[(kind, name, relpath, lineno, lineset)] for every top-level def/class under root.
+def _parsed(data):
+    """The module `data` (bytes, or None for no file) parses to, or None."""
+    if data is None:
+        return None
+    try:
+        return ast.parse(data)
+    except (SyntaxError, ValueError):
+        return None
 
-    Whole tree, not scoped to a directory or package. Measured cost (see
-    symbol_duplicates' docstring): 0.16s / ~14k symbols over ATOM's 1504 .py files
-    (613k lines) -- cheap enough that a name-similarity prefilter (the kind
-    sibling_variants uses within one file) would be optimizing a cost that is not
-    there, and it would throw away exactly the hit this check exists to find: two
-    symbols with UNRELATED names that are nonetheless near-identical bodies. A
-    renamed-and-reused helper ("new util func", "unify the args") does not keep the
-    old name, so a prefilter keyed on the name would filter out the complaint this
-    was built for and keep only the case sibling_variants already covers in-file.
-    """
+
+def _key(node):
+    return ast.dump(node, include_attributes=False)
+
+
+def new_imports(head_tree, base_tree):
+    """The import statements of `head_tree` that `base_tree` (None: no file) does not
+    hold as often, compared as `ast.dump` without positions: an import moved or merely
+    reformatted is not new."""
+    old = collections.Counter(
+        _key(n) for n in (ast.walk(base_tree) if base_tree else ())
+        if isinstance(n, IMPORT_NODES))
     out = []
-    for p in pathlib.Path(root).rglob("*.py"):
-        rel = str(p.relative_to(root))
-        if ".git/" in rel or not p.is_file():
+    for node in ast.walk(head_tree):
+        if not isinstance(node, IMPORT_NODES):
             continue
-        try:
-            lines = p.read_text(errors="replace").splitlines()
-        except OSError:
-            continue
-        starts = [(i, m.group(1), m.group(2)) for i, l in enumerate(lines)
-                  for m in [PY_TOP_HEADER.match(l)] if m]
-        for k, (i, kind, name) in enumerate(starts):
-            end = starts[k + 1][0] if k + 1 < len(starts) else len(lines)
-            body = {l.strip() for l in lines[i + 1:end] if len(l.strip()) > 21}
-            if len(body) >= 15:
-                out.append((kind, name, rel, i + 1, body))
+        if old[_key(node)]:
+            old[_key(node)] -= 1
+        else:
+            out.append(node)
     return out
 
 
-def _added_top_symbols(blk):
-    """[(kind, name, lineset)] for top-level def/class a (non-new-file) diff block adds.
+def module_of(path, node):
+    """The absolute module an ImportFrom in the file at `path` names (a relative one
+    from the file's own package, its directory), or None when its dots climb out of
+    the tree."""
+    if not node.level:
+        return node.module
+    parts = list(pathlib.PurePosixPath(path).parent.parts)
+    up = node.level - 1
+    if up > len(parts):
+        return None
+    base = parts[: len(parts) - up]
+    return ".".join(base + ([node.module] if node.module else [])) or None
 
-    A `+` header counts as a genuinely new symbol only when its name does not also
-    appear on a `-` header line in the same block -- that second shape is a modified
-    signature of a symbol that already existed before this PR, which is not the
-    "we already have it" complaint this check is evidence for.
 
-    A real new def/class arrives in a unified diff as a run of pure `+` lines; the
-    first context or `-` line reached after a new header ends that symbol's body,
-    same as `_py_functions` ends a span at the next top-level header -- except here
-    the span is read off the diff's added lines directly, not off a file on disk,
-    because the point is to catch the symbol at the moment it is proposed, before any
-    tree has it.
-    """
-    minus_headers = set()
-    for ln in blk.split("\n"):
-        if ln.startswith("-") and not ln.startswith("---"):
-            m = PY_TOP_HEADER.match(ln[1:])
-            if m:
-                minus_headers.add(m.group(2))
-    out = []
-    cur = None  # [kind, name, [substantial body lines]]
-    for ln in blk.split("\n"):
-        if ln.startswith("+++") or ln.startswith("---"):
+class Tree:
+    """One commit's tree, as git ls-tree and cat-file report it (_scope.py)."""
+
+    def __init__(self, root, rev):
+        self.root, self.rev = root, rev
+
+    def kind(self, path):
+        """'blob', 'tree', 'commit' (a submodule) or None."""
+        found = _scope.entry(self.root, self.rev, path)
+        return found[1] if found else None
+
+    def source(self, path):
+        return _scope.blob(self.root, self.rev, path)
+
+    def module(self, name):
+        """The file that defines module `name`; '' for a namespace package (a directory
+        with no __init__.py); None when the tree holds no such module."""
+        rel = name.replace(".", "/")
+        for cand in (f"{rel}.py", f"{rel}/__init__.py"):
+            if self.kind(cand) == "blob":
+                return cand
+        return "" if self.kind(rel) == "tree" else None
+
+    def first_party(self, name):
+        """Whether `name`'s top-level package or module is in this tree."""
+        top = name.split(".")[0]
+        return self.kind(top) == "tree" or self.kind(f"{top}.py") == "blob"
+
+
+def bindings(tree):
+    """The names a module binds at its top level (under a top-level if, try, with or
+    for included), or None when what it exports is not decidable from its own text: a
+    star import, a module `__getattr__`, an `__all__`."""
+    names, todo = set(), list(tree.body)
+    while todo:
+        node = todo.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, IMPORT_NODES):
+            if any(a.name == "*" for a in node.names):
+                return None
+            names.update((a.asname or a.name).split(".")[0] for a in node.names)
+        elif isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Store):
+                names.add(node.id)
+        elif not isinstance(node, (ast.Lambda, ast.comprehension)):
+            todo.extend(ast.iter_child_nodes(node))
+    return None if names.intersection(DYNAMIC) else names
+
+
+def check_import(path, node, merged):
+    """(state, [why it does not resolve]) of one import the PR adds: state `checked`, or
+    `other` (not first-party), or `not checked: <why>`."""
+    if isinstance(node, ast.Import):
+        mods = [a.name for a in node.names if merged.first_party(a.name)]
+        if not mods:
+            return "other", []
+        return "checked", [f"module '{m}' is not in the merged tree"
+                           for m in mods if merged.module(m) is None]
+    mod = module_of(path, node)
+    if mod is None:
+        return "not checked: its dots climb out of the tree", []
+    if not merged.first_party(mod):
+        return "other", []
+    where = merged.module(mod)
+    if where is None:
+        return "checked", [f"module '{mod}' is not in the merged tree"]
+    names = [a.name for a in node.names]
+    if "*" in names:
+        return "not checked: a star import", []
+    defined = set()
+    if where:
+        tree = _parsed(merged.source(where))
+        defined = bindings(tree) if tree is not None else None
+        if defined is None:
+            return f"not checked: what {where} exports is not decidable from it", []
+    missing = [n for n in names
+               if n not in defined and merged.module(f"{mod}.{n}") is None]
+    return "checked", [f"'{n}' is bound neither in {where or mod.replace('.', '/') + '/'} "
+                       "nor as its submodule" for n in missing]
+
+
+def sweep(scope, merged_tree):
+    """(unresolved [(path, import, why)], checked, files read, not checked [(path,
+    why)], not first-party) over the PR's Python files at head."""
+    root = scope["root"]
+    head, base = Tree(root, scope["head"]), Tree(root, scope["merge_base"])
+    merged = Tree(root, merged_tree)
+    bad, checked, read, skipped, other = [], 0, 0, [], 0
+    for path, change in scope["files"].items():
+        if change["status"] == "D" or not path.endswith(".py"):
             continue
-        if ln.startswith("+"):
-            body_line = ln[1:]
-            m = PY_TOP_HEADER.match(body_line)
-            if m:
-                if cur is not None:
-                    out.append(cur)
-                kind, name = m.group(1), m.group(2)
-                cur = [kind, name, []] if name not in minus_headers else None
-                continue
-            if cur is not None and len(body_line.strip()) > 21:
-                cur[2].append(body_line.strip())
+        tree = _parsed(head.source(path))
+        if tree is None:
+            skipped.append((path, "no regular file at head that parses as Python"))
             continue
-        # a context line or a removed line: a purely-new def/class never has one of
-        # these inside its own span, so this closes whatever symbol was open
-        if cur is not None:
-            out.append(cur)
-            cur = None
-    if cur is not None:
-        out.append(cur)
-    return [(k, n, set(ls)) for k, n, ls in out if len(set(ls)) >= 15]
+        read += 1
+        for node in new_imports(tree, _parsed(base.source(path))):
+            state, whys = check_import(path, node, merged)
+            text = ast.unparse(node)
+            bad += [(path, text, why) for why in whys]
+            if state == "checked":
+                checked += 1
+            elif state == "other":
+                other += 1
+            else:
+                skipped.append((path, f"`{text}`: {state.removeprefix('not checked: ')}"))
+    return bad, checked, read, skipped, other
 
 
-def symbol_duplicates(diff_text, root, threshold=0.60, min_lines=15):
-    """Extends near_duplicates from the file grain to the symbol grain.
-
-    Same evidence, same posture: a pair and a ratio, not a verdict -- see
-    near_duplicates' docstring, which this one does not repeat. The reason to add
-    this rather than widen that one: near_duplicates only fires on a duplicate that
-    arrives as a WHOLE new file (`new file mode` in the diff), and reading 350 of the
-    lead reviewer's comments for this task, most of "we already have it" /
-    "duplicated with the one in aiter" / "use new util func" is a function or class
-    added into a file that already exists -- a shape near_duplicates cannot see at
-    all, because it never looks inside a diff hunk for a modified file.
-
-    This deliberately does NOT widen near_duplicates' own new-file path: whole new
-    files are left to that function so the two never double-report the same evidence
-    under two headings (see the `"\\nnew file mode" in blk` guard in the caller).
-
-    min_lines=15, not near_duplicates' 40: a whole FILE keeps its imports, its
-    comments, its blank lines around the logic, so 40 substantial lines is already a
-    small file. A function body is almost nothing but logic -- no import block,
-    usually no docstring once you exclude lines under the 21-char floor both checks
-    already use -- so 40 substantial lines is a large function; demanding it would
-    miss the ordinary 15-30-line helper that is the shape of real hits below (e.g.
-    PR#2553's duplicated test body). 15 is the floor below which two symbols collide
-    on shape alone (`if cond: return x` / `else: return y` reads the same in any
-    domain) rather than on content.
-
-    threshold=0.60, same as near_duplicates, not raised: measured over 197 merged
-    ATOM PRs (#2388-#2830, the most recent 197 with a non-empty diff) at this exact
-    threshold, 2 PRs fired (1.0%) -- PR#2560 (10 pairs between `paged_state_image.py`
-    /`_scheduler.py` and the pre-existing `paged_state_checkpoint.py`/`_scheduler.py`
-    they mirror -- an "image vs checkpoint" twin pair modified in-place, which
-    near_duplicates cannot see because neither file is new) and PR#2553 (a test whose
-    body is 95% identical to an existing one, down to the mocked runner setup, with
-    one of the three asserted values changed). Both spot-checked as the real
-    "mirrored code, compare field by field" case Step 6 asks for, not two unrelated
-    functions that merely share boilerplate -- so 0.60 was kept rather than raised;
-    the ~15% ceiling and the false-alarm check in this function's caller-facing specs
-    were not a binding constraint at this operating point. See the commit message for
-    the full before/after table, since (like min_lines above) this count will drift
-    as ATOM's tree grows and a docstring is not where to chase it.
-    """
-    index = _tree_symbol_index(root)
-    by_kind = {"def": [], "class": []}
-    for kind, name, path, lineno, body in index:
-        by_kind[kind].append((name, path, lineno, body))
-    out = []
-    for path, blk in _diff_blocks(diff_text):
-        if not path.endswith(".py") or "\nnew file mode" in blk:
-            continue
-        for kind, name, lines in _added_top_symbols(blk):
-            best, best_path, best_line, best_name = 0.0, None, None, None
-            for cand_name, cand_path, cand_lineno, cand_body in by_kind[kind]:
-                if cand_path == path:
-                    continue  # same file: a rename-in-place, not "already in the tree"
-                ratio = len(lines & cand_body) / len(lines)
-                if ratio > best:
-                    best, best_path, best_line, best_name = ratio, cand_path, cand_lineno, cand_name
-            if best >= threshold:
-                out.append((path, kind, name, best_path, best_line, best_name, best))
-    return out
-
-
-def render_symbol_duplicates(rows):
-    if not rows:
-        return "no newly added function or class closely mirrors one already in the tree"
-    lines = []
-    for path, kind, name, old_path, old_line, old_name, ratio in rows:
-        lines.append(f"SYMBOL-TWIN: {kind} {name} ({path})")
-        lines.append(f"  {ratio:.0%} of its substantive lines already appear in "
-                      f"{kind} {old_name} at {old_path}:{old_line}")
-        lines.append("  diff the two: a reused helper that was copied instead of "
-                      "imported, or an argument list that drifted from the original")
-    return "\n".join(lines)
-
-
-# --------------------------------------------------------------- ci coverage
-def citest_applicability(root):
-    """Whether this tree matches the CI shape uncovered_test_paths was written to read.
-
-    aiter derives coverage from `.github/scripts/split_tests.sh`'s TEST_DIR declarations plus
-    the op_tests/ shard layout those name. ATOM has neither: no split_tests.sh, no op_tests/
-    tree. It runs `.github/scripts/run_unit_tests.sh` over `tests/` instead -- a shape this
-    function has never been taught to read. Without this guard, uncovered_test_paths sees no
-    covered_top and no covered_trees for every ATOM diff and reports every test_*.py the diff
-    adds as UNRUN-TEST, naming op_tests paths that do not exist here and handing the reviewing
-    model a false claim as evidence. Saying NOT APPLICABLE instead of guessing at ATOM's rule
-    is this function's whole job; P1 owns deriving ATOM's actual CI coverage rule from ATOM's
-    own CI and review history."""
-    root = pathlib.Path(root)
-    if (root / ".github" / "scripts" / "split_tests.sh").is_file():
-        return True, None
-    return False, (
-        "NOT APPLICABLE: CI coverage is unverified for ATOM -- this check derives coverage "
-        "from aiter's .github/scripts/split_tests.sh and the op_tests/ shard layout it "
-        "names, and neither exists in this tree. ATOM instead runs "
-        ".github/scripts/run_unit_tests.sh over tests/, a shape this forensic has not been "
-        "taught to read; reporting a result anyway would be a guess dressed as fact. P1 "
-        "owns deriving ATOM's actual coverage rule from ATOM's own CI."
-    )
-
-
-def uncovered_test_paths(diff_text, root):
-    """Test files the diff adds that no CI job will run, and why.
-
-    aiter runs op_tests/*.py at maxdepth 1 plus all of op_tests/triton_tests/. Everything
-    else is either label-gated or scanned by nothing: op_tests/multigpu_tests/ needs the
-    `multigpu` label and is skipped by default, and op_tests/flydsl_tests/ appears in no
-    workflow at all. A test that lands there is not a weak test -- it is not a test, it is
-    a script that happens to be committed.
-
-    aiter#4821 ships two files under op_tests/flydsl_tests/. They would not run even if
-    every function in them were a `def test_`."""
-    root = pathlib.Path(root)
-    covered_top, covered_trees, label_gated = set(), [], []
-    sh = root / ".github" / "scripts" / "split_tests.sh"
-    if sh.is_file():
-        t = sh.read_text(errors="replace")
-        if re.search(r'TEST_DIR="op_tests"', t) and "-maxdepth 1" in t:
-            covered_top.add("op_tests")
-        for m in re.finditer(r'TEST_DIR="(op_tests/[\w/]+)"', t):
-            covered_trees.append(m.group(1))
-    # A path MENTIONED in a workflow is not a path that gets RUN. pr-title-tags.yaml
-    # names op_tests/flydsl_tests/ to decide a label, and counting that as coverage made
-    # this report aiter#4821 as covered -- the exact case it exists to catch. Only lines
-    # that execute something count.
-    RUNS = re.compile(r"pytest|python3?\s|run_tests\.sh|split_tests\.sh|\.sh\b")
-    wf = root / ".github" / "workflows"
-    if wf.is_dir():
-        for f in wf.glob("*.y*ml"):
-            for line in f.read_text(errors="replace").splitlines():
-                if not RUNS.search(line):
-                    continue
-                for m in re.finditer(r"(op_tests/[\w/]+)", line):
-                    d = m.group(1).rstrip("/")
-                    if not (root / d).is_dir():
-                        d = d.rsplit("/", 1)[0]
-                    if (root / d).is_dir() and d not in covered_trees:
-                        covered_trees.append(d)
-    # Label-gated directories: named in a workflow that also gates on a label.
-    for f in (wf.glob("*.y*ml") if wf.is_dir() else []):
-        txt = f.read_text(errors="replace")
-        if "labels.*.name" not in txt:
-            continue
-        for m in re.finditer(r"run_(\w+)_tests", txt):
-            d = root / "op_tests" / f"{m.group(1)}_tests"
-            if d.is_dir():
-                rel = str(d.relative_to(root))
-                label_gated.append(rel)
-                if rel in covered_trees:
-                    covered_trees.remove(rel)
-    out = []
-    for blk in re.split(r"(?m)^diff --git ", diff_text)[1:]:
-        head = blk.split("\n", 1)[0]
-        m = re.match(r"a/(\S+) b/(\S+)", head)
-        if not m or "\nnew file mode" not in blk:
-            continue
-        path = m.group(2)
-        base = path.rsplit("/", 1)[-1]
-        if not (base.startswith("test_") and base.endswith(".py")):
-            continue
-        parent = path.rsplit("/", 1)[0]
-        if parent in covered_top:
-            continue
-        if any(path.startswith(d.rstrip("/") + "/") for d in covered_trees):
-            continue
-        if any(path.startswith(d.rstrip("/") + "/") for d in label_gated):
-            out.append((path, "runs only when the `multigpu` label is set; skipped by "
-                              "default, so a merge without the label never runs it"))
-            continue
-        out.append((path, "no CI job scans this directory -- op_tests is shard-scanned at "
-                          "maxdepth 1 and op_tests/triton_tests recursively, nothing else"))
-    return out
-
-
-# --------------------------------------------------------------- perf claims
-PERF_NUM = re.compile(r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*"
-                      r"(x\b|%|\bus\b|\b[mu]s\b|TFLOPS?\b|GB/s|tok/s)", re.I)
-# Wall clock in whole seconds or minutes, but only as a TRANSITION between two of them:
-# `from 100.0 s to 62-67 s`, `4.2s -> 1.8s`. aiter#5221's headline claim is exactly that
-# shape, and perf_claims told the reviewer "no numeric performance claim in the PR
-# description" -- an actively wrong sentence, not a silent miss.
-#
-# Deliberately not a bare `s` unit. Over 279 PR descriptions a bare second matches four
-# lines and two of them are not claims at all: a `600s wait` timeout constant and a
-# `4 passed in 541.10s` pytest summary. The transition shape matches one line in the same
-# 279 -- aiter#5221's -- and neither trap.
-_DUR = r"\d+(?:\.\d+)?(?:\s*-\s*\d+(?:\.\d+)?)?\s*(?:s|sec|secs|seconds?|min|minutes?)\b"
-DURATION_DELTA = re.compile(
-    rf"(?:from\s+)?\*{{0,2}}{_DUR}\*{{0,2}}\s*(?:to|→|->|—>)\s*\*{{0,2}}{_DUR}", re.I)
-HW_MODEL = re.compile(r"\b(MI\d+\w*|gfx\d+|CDNA\d*|RDNA\d*|fp\d+|bf\d+|int\d+|e\dm\d)",
-                      re.I)
-# aiter PR descriptions are partly Chinese; an English-only word list marks a table that
-# does name its baseline as one that does not. The CJK alternatives are spelled as escapes
-# so this file stays ASCII -- they read, in order: comparison, baseline, before, after,
-# originally, improvement, gain, speed-up, pre-optimisation, post-optimisation, speed-up.
-BASELINE = re.compile(r"\bvs\.?\b|versus|baseline|\bbefore\b|\bafter\b|\bmain\b|torch|"
-                      r"\bck\b|hipblas|current|previous|reference|speedup|faster|slower|"
-                      r"improv|regress|\u2192|->|"
-                      r"\u5bf9\u6bd4|\u57fa\u7ebf|\u4e4b\u524d|\u4e4b\u540e|\u539f\u6765|"
-                      r"\u6539\u8fdb|\u63d0\u5347|\u52a0\u901f|\u4f18\u5316\u524d|"
-                      r"\u4f18\u5316\u540e|\u63d0\u901f", re.I)
-
-
-SHARE = re.compile(r"%\s*(of|prefill|decode|busy|utili|occupan|GPU time|end of|elements)"
-                   r"|of\s+(GPU|total|kernel)\s+time", re.I)
-
-
-def perf_claims(body):
-    """Numeric performance claims in the PR description, and whether each names what it
-    is measured against.
-
-    Scoped to the description on purpose. Kernel comments are full of `4x DS_READ`,
-    `<4 x i32>`, `num_tokens x 384 x 7168` and `5% of elements`, so extracting claims from
-    code produced more noise than signal over the 600-PR corpus -- 61% of what it called
-    unbaselined claims were shapes, vector widths and error bounds. A perf claim lives in
-    the description; that is where a benchmark number with its units and comparison baseline
-    should be stated, and that is where this looks."""
-    lines = (body or "").splitlines()
-    # A markdown table states its baseline in the header: `| batch | before | after |
-    # speedup |`. Judging each row alone called every row of aiter#4443's table
-    # unbaselined when the column names are the baseline.
-    table_header = None
-    rows = []
-    # `8x MI355X` is a GPU count, not a speedup. Substituting the model name away first
-    # left a bare `8x` looking like one.
-    COUNT = re.compile(r"\b\d+\s*[x×]\s*(?=MI\d|gfx|GPU|node|card|rank|device|CU\b|"
-                       r"warp|wave|stage|shard)", re.I)
-    for line in lines:
-        line = COUNT.sub(" ", line)
-        is_row = line.strip().startswith("|") and line.count("|") >= 3
-        if is_row and BASELINE.search(line) and not PERF_NUM.search(HW_MODEL.sub(" ", line)):
-            table_header = line
-            continue
-        if not is_row:
-            table_header = None
-        stripped = HW_MODEL.sub(" ", line)
-        dur = DURATION_DELTA.search(stripped)
-        if not PERF_NUM.search(stripped) and not dur:
-            continue
-        # A share is not a speedup: "33.07% of GPU time", "81.8% prefill" describe where
-        # the time goes, and asking what they are measured against is nonsense.
-        if SHARE.search(line) and not re.search(r"\d\s*x\b", stripped):
-            continue
-        nums = [f"{a}{b}" for a, b in PERF_NUM.findall(stripped)]
-        if dur and not nums:
-            nums = [dur.group(0).replace("*", "").strip()]
-        # A signed percentage is a delta, and a delta's other side is "without this
-        # change" -- that is a stated baseline in ordinary English. `+8.64% end-to-end`
-        # needs no interrogation; a bare `198 TFLOPS` does.
-        signed = bool(re.search(r"[+\-−]\s*\**\d+(?:\.\d+)?\s*%", line))
-        # `from A to B` names both sides of the comparison in the sentence itself.
-        based = (bool(BASELINE.search(line)) or signed or bool(dur)
-                 or (is_row and table_header is not None))
-        rows.append((line.strip()[:100], nums, based))
-    return rows
-
-
-def render_perf_claims(rows):
-    if not rows:
-        return "no numeric performance claim in the PR description\n"
-    out = []
-    bare = [r for r in rows if not r[2]]
-    for line, nums, based in rows:
-        mark = "ok" if based else "->"
-        out.append(f"{mark} {line}")
-        if not based:
-            out.append(f"     {', '.join(nums)} with nothing said about what it is measured"
-                       f" against")
-    if bare:
-        out.append("")
-        out.append(f"{len(bare)} of {len(rows)} claim lines name no baseline. A real perf "
-                   f"claim needs the number with its units AND its comparison, reproducibly. "
-                   f"Ask what the other side of the comparison was -- main, torch, CK, the "
-                   f"previous kernel -- and on which shapes.")
+def render_symbols(scope, applies):
+    """symbols.txt: each unresolved import, then what was checked and what was not."""
+    if scope.get("files") is None:
+        return "NOT CHECKED: git could not name the PR's files (scope.json)\n"
+    tree = applies.get("merged_tree")
+    if not tree:
+        return ("NOT CHECKED: git did not merge the PR's head into its merge target "
+                "(applies.json), so there is no merged tree to resolve its imports in\n")
+    bad, checked, read, skipped, other = sweep(scope, tree)
+    out = [f"UNRESOLVED-IMPORT: {why}\n  added by {path}: {text}" for path, text, why in bad]
+    out.append(f"checked {checked} first-party import(s) the PR adds, in {read} Python "
+               f"file(s), against the merged tree {tree[:12]}; {other} not first-party; "
+               f"{len(skipped)} not checked" + (":" if skipped else ""))
+    out += [f"  not checked: {path}: {why}" for path, why in skipped]
     return "\n".join(out) + "\n"
 
 
-def pinned_struct_churn(diff_text, root):
-    """Structs the diff changes that the TREE pins with an offsetof/sizeof assertion.
-
-    D11 originally fired on any struct field churn in C-like source, which over batch five
-    reported aiter#5223 -- six headers, no assertion anywhere near them. A layout change is
-    only a defect when something asserts the layout, and that fact lives in the tree, not
-    in the diff. This finds the struct names whose fields moved, then looks for an
-    assertion naming them."""
-    root = pathlib.Path(root)
-    changed = set()
-    for blk in re.split(r"(?m)^diff --git ", diff_text)[1:]:
-        head = blk.split("\n", 1)[0]
-        m = re.match(r"a/(\S+) b/(\S+)", head)
-        if not m or m.group(2).rsplit(".", 1)[-1] not in C_LIKE:
-            continue
-        scope = None
-        for ln in blk.split("\n"):
-            hh = re.match(r"@@ [^@]*@@\s*(.*)$", ln)
-            if hh:
-                sm = re.search(r"\b(?:struct|class)\s+(\w+)", hh.group(1))
-                scope = sm.group(1) if sm else None
-                continue
-            sm = re.search(r"\b(?:struct|class)\s+(\w+)[^;]*\{", ln[1:] if ln[:1] in "+- " else ln)
-            if sm:
-                scope = sm.group(1)
-            if not (scope and ln[:1] in ("+", "-")) or ln.startswith(("+++", "---")):
-                continue
-            body = ln[1:]
-            if NOT_A_FIELD.match(body) or "(" in body or body.strip().startswith("//"):
-                continue
-            if re.match(r"\s*(const\s+)?[\w:<>,\*&]+(\s+[\w:<>\*&]+)+"
-                        r"(\s*\[[^\]]*\])?\s*;\s*$", body):
-                changed.add(scope)
-    if not changed:
-        return []
-    if re.search(r"(?m)^[+-].*(offsetof\(|static_assert\(\s*sizeof)", diff_text):
-        return []                    # the PR updates the assertions: correct shape
-    out = []
-    for name in sorted(changed):
-        pat = re.compile(rf"(offsetof\(\s*{re.escape(name)}\b|"
-                         rf"static_assert\(\s*sizeof\(\s*{re.escape(name)}\s*\))")
-        for cand in root.rglob("*"):
-            if cand.suffix not in (".cu", ".cuh", ".h", ".hpp", ".cpp", ".cc"):
-                continue
-            try:
-                text = cand.read_text(errors="replace")
-            except OSError:
-                continue
-            hits = pat.findall(text)
-            if hits:
-                out.append((name, str(cand.relative_to(root)), len(hits)))
-                break
-    return out
+USAGE = """usage: triage.py rules <title> <rules.json> <scope.json>
+       triage.py symbols <scope.json> <applies.json>
+       triage.py expand <rules.json> <rules.md>
+       triage.py mapping"""
 
 
-if __name__ == "__main__":
-    mode = sys.argv[1] if len(sys.argv) > 1 else ""
-    if mode not in ("rules", "evidence", "symbols", "expand", "mapping",
-                    "testquality", "flydslbounds", "aotpair", "twins", "citest",
-                    "perfclaims", "structabi", "commentonly", "kerneltest", "siblings",
-                    "guards"):
-        print("usage: triage.py rules <diff> [title] [rules.json]\n"
-              "       triage.py evidence <diff> <head-file>...\n"
-              "       triage.py symbols <diff> <merge-target-root>\n"
-              "       triage.py flydslbounds <diff> <head-root>\n"
-              "       triage.py aotpair <diff> <head-root> [merge-target-root]\n"
-              "       triage.py expand <rules.txt> <rules.md>\n"
-              "       triage.py mapping\n"
-              "       triage.py testquality <diff>\n"
-              "       triage.py twins <diff> <root>\n"
-              "       triage.py citest <diff> <root>\n"
-              "       triage.py perfclaims <pr_meta.json>\n"
-              "       triage.py structabi <diff> <root>\n"
-              "       triage.py commentonly <diff>\n"
-              "       triage.py kerneltest <diff> [root]\n"
-              "       triage.py siblings <diff> <root>\n"
-              "       triage.py guards <diff>", file=sys.stderr)
-        raise SystemExit(2)
-
-    if mode == "guards":
-        print(render_guard_changes(guard_changes(open(sys.argv[2]).read())))
-        sys.exit(0)
-    if mode == "siblings":
-        print(render_siblings(sibling_variants(open(sys.argv[2]).read(), tree_root(sys.argv[3]))))
-        sys.exit(0)
-    if mode == "aotpair":
-        print(render_aot_pairing(aot_pairing(
-            pathlib.Path(sys.argv[2]).read_text(), tree_root(sys.argv[3]),
-            tree_root(sys.argv[4]) if len(sys.argv) > 4 else None)))
-        sys.exit(0)
-    if mode == "flydslbounds":
-        print(render_flydsl_bounds(flydsl_bounds(pathlib.Path(sys.argv[2]).read_text(),
-                                                 tree_root(sys.argv[3]))))
-        sys.exit(0)
-    if mode == "kerneltest":
-        root = tree_root(sys.argv[3] if len(sys.argv) > 3 else ".")
-        applicable, reason = kerneltest_applicability(root)
-        if not applicable:
-            print(reason)
-            sys.exit(0)
-        print(render_untested_kernel(untested_new_kernel(open(sys.argv[2]).read())))
-        sys.exit(0)
-
-
-    if mode == "commentonly":
-        res = comment_dominated(open(sys.argv[2], errors="replace").read())
-        if res is None:
-            print("not a comment-dominated diff")
-            raise SystemExit(0)
-        total, code = res
-        print(f"COMMENT-DOMINATED: {total} changed lines, {len(code)} of them code "
-              f"({len(code)/total:.1%})")
-        print("  Everything else is prose. These are the lines to review:")
-        for path, sign, body in code[:40]:
-            print(f"    {sign} {path}: {body.strip()[:96]}")
-        if len(code) > 40:
-            print(f"    ... and {len(code) - 40} more")
-        raise SystemExit(0)
-
-    if mode == "structabi":
-        root = tree_root(sys.argv[3] if len(sys.argv) > 3 else ".")
-        rows = pinned_struct_churn(open(sys.argv[2], errors="replace").read(), root)
-        if not rows:
-            print("no struct with a pinned layout changed shape")
-        for name, where, n in rows:
-            print(f"PINNED-LAYOUT: {name} gains or loses a field")
-            print(f"  {n} assertion(s) in {where} fix its size and field offsets, and this"
-                  f" diff changes none of them")
-            print("  appending at the end shifts nothing; inserting anywhere else shifts"
-                  " every offset after it, and the code objects those assertions guard"
-                  " must be rebuilt")
-        raise SystemExit(0)
-
-    if mode == "perfclaims":
-        import json as _json
-        try:
-            body = _json.load(open(sys.argv[2])).get("body") or ""
-        except Exception:
-            body = ""
-        sys.stdout.write(render_perf_claims(perf_claims(body)))
-        raise SystemExit(0)
-
-    if mode == "citest":
-        root = tree_root(sys.argv[3] if len(sys.argv) > 3 else ".")
-        applicable, reason = citest_applicability(root)
-        if not applicable:
-            print(reason)
-            raise SystemExit(0)
-        diff_src = open(sys.argv[2], errors="replace").read()
-        rows = uncovered_test_paths(diff_src, root)
-        added = [f for f in changed_paths(diff_src)
-                 if re.match(r"test_\w+\.py$|.*_test\.py$", f.rsplit("/", 1)[-1])]
-        if not rows:
-            # "every new test file lands where a CI job will run it" reads as a green
-            # light on a PR that adds no test file at all, which is the opposite of what
-            # SKILL.md asks the reader to conclude from silence.
-            print("no new test file in this diff, so CI reachability was not exercised"
-                  if not added else
-                  "every new test file lands where a CI job will run it")
-        for path, why in rows:
-            print(f"UNRUN-TEST: {path}")
-            print(f"  {why}")
-        raise SystemExit(0)
-
-    if mode == "twins":
-        root = tree_root(sys.argv[3] if len(sys.argv) > 3 else ".")
-        diff_text = open(sys.argv[2], errors="replace").read()
-        pairs = near_duplicates(diff_text, root)
-        if not pairs:
-            print("no new file closely mirrors an existing one")
-        for new, old, ratio in pairs:
-            print(f"TWIN: {new}")
-            print(f"  {ratio:.0%} of its substantive lines already appear in {old}")
-            print("  diff the two and look for the asymmetry: dtype width, a mask on one"
-                  " side only, a flipped stride order, a bound the copy did not adapt")
-        print()
-        print(render_symbol_duplicates(symbol_duplicates(diff_text, root)))
-        raise SystemExit(0)
-
-    if mode == "testquality":
-        rows = test_quality(open(sys.argv[2], errors="replace").read())
-        if not rows:
-            print("no test files touched")
-        else:
-            sys.stdout.write(render_test_quality(rows))
-        raise SystemExit(0)
-
-
-    if mode == "mapping":
-        sys.stdout.write(render_mapping())
-        raise SystemExit(0)
-
-
-    if mode == "expand":
-        rules_text = open(sys.argv[2], errors="replace").read()
-        rules_md = open(sys.argv[3], errors="replace").read()
-        text, emitted, missing = expand_rules(rules_text, rules_md)
-        sys.stdout.write(text)
-        if missing:
-            # A derived rule with no body is a rules.md that drifted from the deriver.
-            # Say so loudly: silently emitting 11 of 12 reads exactly like emitting 12.
-            print(f"\nMISSING-RULE-TEXT: {' '.join(missing)} derived but not found in "
-                  f"{sys.argv[3]}", file=sys.stderr)
-            raise SystemExit(1)
-        print(f"\n({len(emitted)} rule bodies)", file=sys.stderr)
-        raise SystemExit(0)
-
-
-    diff = open(sys.argv[2], errors="replace").read()
-
-    if mode == "symbols":
-        root = tree_root(sys.argv[3] if len(sys.argv) > 3 else ".")
-        bad = sweep_symbols(diff, root)
-        # One line per distinct (import, reason). A PR importing a deleted module from
-        # four files produced four identical lines, which reads as four problems.
-        seen_pairs = set()
-        bad = [b for b in bad if not (b in seen_pairs or seen_pairs.add(b))]
-        if not bad:
-            # SKILL.md reads an empty artifact as "that axis was not checked". A sweep
-            # that ran and found nothing has to say so, or its silence is indistinguishable
-            # from the skip it warns about.
-            print("IMPORTS RESOLVED: every first-party import the diff adds exists in "
-                  "the merge target or in this diff")
-        for line, why in bad:
-            print(f"UNRESOLVED-IMPORT: {why}")
-            print(f"  added by: {line}")
-        raise SystemExit(0)
-
-    if mode == "evidence":
-        for s in deleted_guard_symbols(diff):
-            ev = evidence(s, sys.argv[3:])
-            if not ev:
-                continue
-            print(f"=== {s} on head ===")
-            for f, hits in ev:
-                keep = [h for h in hits if re.search(
-                    r"has_value|!= *nullptr|== *nullptr|optional|Tensor \| None|: *Tensor", h[1])]
-                for i, l in (keep or hits)[:6]:
-                    print(f"  {pathlib.Path(f).name}:{i}: {l.strip()[:100]}")
-            print()
-        raise SystemExit(0)
-
-    # rules <diff> <title> <rules.json> <scope.json>: the same facts as JSON for
-    # _panel.py, so no reader has to find them in the text below again. The PR's files
-    # are scope.json's, git's own list (_scope.py), each read from git path by path:
-    # this gives every one of them its tier and its families, and takes no path from
-    # the diff's text, where a name with a space or one git quotes is lost.
-    if len(sys.argv) != 6:
-        print("usage: triage.py rules <diff> <title> <rules.json> <scope.json>",
-              file=sys.stderr)
-        raise SystemExit(2)
-    title, facts = sys.argv[3], sys.argv[4]
+def rules_mode(title, facts, scope_path):
+    """rules.txt on stdout and the same facts as rules.json (for _panel.py, so no reader
+    has to find them in the text again). The PR's files are scope.json's, git's own list
+    (_scope.py), each read from git path by path."""
     try:
-        files = scoped_files(sys.argv[5])
-        types = derive(files, title, diff) if files else []
+        files = scoped_files(scope_path)
+        types = derive(files, title) if files else []
     except Exception as exc:
-        # Never take the review down, and never silently narrow it: a diff this cannot
-        # parse falls back to the full rule set, which is the pre-derivation behaviour.
+        # Never take the review down, and never silently narrow it: files this cannot
+        # read fall back to the full rule set, which is the pre-derivation behaviour.
         print(f"  DERIVATION FAILED ({type(exc).__name__}: {exc}) -- falling back to all rules",
               file=sys.stderr)
         print(f"    [derivation-failed     ] {ALL_RULES}")
-        _atom_triage.write_facts(facts, None, None, ALL_RULES.split())
-        raise SystemExit(0)
+        _atom_triage.write_facts(facts, None, None, ALL_RULES.split(), [])
+        return 0
     if not types:
-        # GitHub refuses a diff over 20000 lines and returns a JSON error body instead.
-        # Falling back to the full rule set is safe but backwards: a 74-file PR is exactly the
-        # case that needs narrowing. Say so, so the caller can re-run off the file list.
-        if diff.lstrip().startswith("{") and "exceeded the maximum number of lines" in diff:
-            print("    [diff-too-large        ] " + ALL_RULES)
-            _atom_triage.write_facts(facts, None, None, ALL_RULES.split(), too_large=True)
-            print("  NOTE: GitHub would not serve this diff. Re-run with a path list from\n"
-                  "        `gh api repos/OWNER/REPO/pulls/N/files --paginate --jq .[].filename`\n"
-                  "        or against a local checkout to get a narrowed rule set.",
-                  file=sys.stderr)
-            raise SystemExit(0)
         print("    [underivable           ] " + ALL_RULES)
-        _atom_triage.write_facts(facts, None, None, ALL_RULES.split())
-        raise SystemExit(0)
+        _atom_triage.write_facts(facts, None, None, ALL_RULES.split(), [])
+        return 0
     rules = sorted({r for _, rs in types for r in rs.split()})
     print(f"  files={len(files)}  types={len(types)}  rules={len(rules)}/{len(ALL_RULES.split())}")
     depth = _atom_triage.depth(files, types, TEST_PATH.search)
@@ -2680,5 +1061,44 @@ if __name__ == "__main__":
     print(f"  depth: {depth[0]} -- {depth[1]}")
     tiers = {p: "TIER1" if _tier_hit(p, TIER1) else "TIER2" if _tier_hit(p, TIER2)
              else "TIER3" for p in files}
-    _atom_triage.write_facts(facts, coverage_text(files), depth, rules, tiers)
-    for n, rs in types: print(f"    [{n:20s}] {rs}")
+    _atom_triage.write_facts(facts, coverage_text(files), depth, rules,
+                             [n for n, _ in types], tiers)
+    for n, rs in types:
+        print(f"    [{n:20s}] {rs}")
+    return 0
+
+
+def expand_mode(facts, rules_md):
+    """The bodies of rules.json's rules; exit 1 naming any rules.md lacks."""
+    rule_ids = json.loads(pathlib.Path(facts).read_text(encoding="utf-8"))["rules"]
+    text, emitted, missing = expand_rules(rule_ids, pathlib.Path(rules_md).read_text())
+    sys.stdout.write(text)
+    if missing:
+        # A derived rule with no body is a rules.md that drifted from the deriver.
+        # Say so loudly: silently emitting 11 of 12 reads exactly like emitting 12.
+        print(f"\nMISSING-RULE-TEXT: {' '.join(missing)} derived but not found in "
+              f"{rules_md}", file=sys.stderr)
+        return 1
+    print(f"\n({len(emitted)} rule bodies)", file=sys.stderr)
+    return 0
+
+
+def main(argv):
+    if argv == ["mapping"]:
+        sys.stdout.write(render_mapping())
+        return 0
+    if len(argv) == 4 and argv[0] == "rules":
+        return rules_mode(*argv[1:])
+    if len(argv) == 3 and argv[0] == "expand":
+        return expand_mode(*argv[1:])
+    if len(argv) == 3 and argv[0] == "symbols":
+        scope, applies = (json.loads(pathlib.Path(a).read_text(encoding="utf-8"))
+                          for a in argv[1:])
+        sys.stdout.write(render_symbols(scope, applies))
+        return 0
+    print(USAGE, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

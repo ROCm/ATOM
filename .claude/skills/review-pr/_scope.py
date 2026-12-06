@@ -37,8 +37,10 @@ longer fetchable, it reviews the whole diff. The Scope line says which.
 The PR's files are git's: `--numstat -z` and `--name-status -z` name every path as
 git stores it, a space or a non-ASCII byte included. scope.json carries that list
 (`files`: path -> status, additions, deletions), and it is the run's one list of the
-PR's files: triage.py gives each of them its tier and reads its lines from git, and
-_panel.py takes a finding's file scope from it. Nothing reads a path out of pr.diff.
+PR's files: triage.py gives each of them its tier and reads its lines and blobs from
+git (entry, blob), fetch.sh's head_images checks them out (head-paths), and _panel.py
+takes a finding's file scope from it. facts() reads pr.diff through `git apply --numstat
+-z`, to compare it with git's lists; triage.py never opens it (triage_test.py).
 
 Already reviewed: the bot's newest submitted review is on this head (`reviewed`). One
 rule, decided here before any agent runs (scope.json `reviewed`: run_one.sh stops) and
