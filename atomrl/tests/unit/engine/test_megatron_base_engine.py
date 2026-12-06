@@ -30,7 +30,6 @@ from atomrl.engine.training import megatron_engine, megatron_lumen_dsv4_engine
 from atomrl.engine.training.base_engine import EngineRegistry
 from atomrl.engine.training.megatron_base_engine import (
     MegatronBaseEngine,
-    _FusedTokenLogProb,
     moe_dispatcher_kwargs,
 )
 from atomrl.engine.training.megatron_native_engine import MegatronNativeEngine
@@ -38,12 +37,31 @@ from atomrl.workers.actor_worker import AtomActorWorker
 
 
 def test_megatron_base_grpo_applies_rollout_importance_weights() -> None:
-    source = inspect.getsource(MegatronBaseEngine._row_policy_loss)
-    grpo_branch = source.split("elif algo_name == AlgorithmName.GRPO.value:", 1)[
-        1
-    ].split("\n        else:", 1)[0]
+    engine = object.__new__(MegatronBaseEngine)
 
-    assert "rollout_is_weights=ris" in grpo_branch
+    def loss(ris):
+        tensors = {
+            "old_log_probs": torch.zeros(1, 2),
+            "response_mask": torch.ones(1, 2),
+            "advantages": torch.ones(1),
+        }
+        if ris is not None:
+            tensors["rollout_is_weights"] = torch.full((1, 2), ris)
+        out, _ = engine._row_policy_loss(
+            tensors,
+            r=0,
+            start=0,
+            token_lp=torch.zeros(1, 2),
+            algo_name="grpo",
+            cfg_fn=lambda name, default: default,
+            bnt=None,
+            dp=1,
+            loss_agg_mode="token-mean",
+            global_batch_size=1,
+        )
+        return float(out)
+
+    assert loss(0.5) == pytest.approx(0.5 * loss(None))
 
 
 def test_megatron_backends_are_registered_for_existing_configs() -> None:
@@ -178,9 +196,13 @@ def test_dist_checkpoint_save_writes_verification_manifest(
     engine = megatron_engine.MegatronEngine.__new__(megatron_engine.MegatronEngine)
     engine.lr_scheduler = None
     engine._dist_sharded_state_dict = lambda is_loading: state
+    # The save forces the dp_zero optimizer-state gather onto gloo (RCCL truncates it
+    # above ~256 MiB), so it needs the optimizer this stub stands in for.
+    engine.optimizer = SimpleNamespace(get_parameter_state_dp_zero=lambda **kw: {})
 
     assert engine.save_dist_checkpoint(str(tmp_path), global_step=1)
     assert (tmp_path / "tensor_fingerprints_rank_00000.json").is_file()
+    assert engine.optimizer.get_parameter_state_dp_zero._atomrl_gloo is True
 
 
 def test_r3_validation_accepts_uint8_ids_for_256_experts() -> None:
@@ -192,6 +214,7 @@ def test_r3_validation_accepts_uint8_ids_for_256_experts() -> None:
 
 def test_row_policy_loss_aligns_pre_shifted_response_mask_after_left_padding() -> None:
     engine = object.__new__(MegatronBaseEngine)
+    engine._vocab_size = None  # set by initialize()
     token_log_probs = torch.zeros(1, 3, requires_grad=True)
     tensors = {
         # Global shifted-token columns.  The real sequence starts at column 2;
@@ -226,6 +249,7 @@ def test_row_policy_loss_aligns_token_indexed_response_mask_after_left_padding()
     None
 ):
     engine = object.__new__(MegatronBaseEngine)
+    engine._vocab_size = None  # set by initialize()
     token_log_probs = torch.zeros(1, 3, requires_grad=True)
     tensors = {
         "input_ids": torch.tensor([[0, 0, 11, 12, 21, 22]]),
@@ -312,6 +336,8 @@ def test_native_pp_grpo_passes_sequence_normalization_under_dp_cp(
             return True, torch.tensor(1.0), None
 
     engine = object.__new__(MegatronNativeEngine)
+
+    engine._vocab_size = None  # set by initialize()
     engine._pp = 2
     engine._cp = 2
     engine._ep = 1
@@ -441,7 +467,7 @@ def test_safetensors_export_can_select_diagnostic_weights(
     assert result["num_params"] == 2
 
 
-def test_fused_token_log_prob_matches_reference_value_and_gradient() -> None:
+def test_token_log_prob_train_matches_reference_value_and_gradient() -> None:
     torch.manual_seed(7)
     target = torch.tensor([0, 3, 1, 4, 2], dtype=torch.long)
     weight = torch.randn(target.numel())
@@ -449,7 +475,11 @@ def test_fused_token_log_prob_matches_reference_value_and_gradient() -> None:
     fused_logits = torch.randn(target.numel(), 7, requires_grad=True)
     reference_logits = fused_logits.detach().clone().requires_grad_(True)
 
-    fused = _FusedTokenLogProb.apply(fused_logits, target)
+    engine = object.__new__(MegatronBaseEngine)
+
+    engine._vocab_size = None  # set by initialize()
+    engine._logprob_chunk_size = 2
+    fused, _ = engine._token_logprob_train(fused_logits, target)
     reference = (
         torch.log_softmax(reference_logits, dim=-1)
         .gather(-1, target.unsqueeze(-1))

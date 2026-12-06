@@ -26,6 +26,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from atomrl.algorithms.score_centering import ScoreCentering
 from atomrl.core.protocol import DataProto
 
 # Registers the ModelSpec entries on MODEL_REGISTRY. Imported for the
@@ -47,6 +48,9 @@ from atomrl.engine.training.bridges.gpt import (
 )
 from atomrl.engine.training.megatron_base_engine import (
     MegatronBaseEngine,
+    _accum_sc,
+    check_main_params_match_model,
+    force_gloo_dp_zero_gather,
     moe_dispatcher_kwargs,
 )
 from atomrl.engine.training.model_registry import (
@@ -568,6 +572,9 @@ class MegatronNativeEngine(MegatronBaseEngine):
 
             clear_stale_instances()
 
+        # Lets selected_log_probs prove its logits are the full head, not a
+        # vocab-parallel shard (parallel_output=False below).
+        self._vocab_size = int(hf["vocab_size"])
         model = GPTModel(
             config=tfcfg,
             transformer_layer_spec=spec,
@@ -1776,12 +1783,17 @@ class MegatronNativeEngine(MegatronBaseEngine):
         *,
         training: bool,
         want_entropy: bool,
+        extra_ids: torch.Tensor | None = None,
+        chunk_rows: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Compute local chunk outputs and reconstruct the full ``L-1`` order.
 
         A logit at global position ``i`` predicts token ``i+1``. This explicitly
         retains the prediction at a chunk boundary even when its target token is
         owned by another CP rank, which is the common shift-by-one failure mode.
+
+        Returns ``(log-probs, entropy | None)``; when training, the second value is
+        instead the log-probs at ``extra_ids`` (see :meth:`_token_logprob_train`).
         """
         from megatron.core import parallel_state as mpu
 
@@ -1789,8 +1801,16 @@ class MegatronNativeEngine(MegatronBaseEngine):
         local = packed_logits[layout["local_start"] : layout["local_end"]]
         if self._cp == 1:
             if training:
-                return self._token_logprob_train(local[:-1], ids[1:]), None
+                return self._token_logprob_train(
+                    local[:-1], ids[1:], extra_ids=extra_ids, chunk_rows=chunk_rows
+                )
             return self._logprob_entropy_nograd(local[:-1], ids[1:], want_entropy)
+        if extra_ids is not None:
+            raise NotImplementedError(
+                "score_centering with context_parallel_size > 1 is not supported yet: "
+                "the sampler-head log-probs would need the same cross-rank "
+                "reconstruction as the token log-probs"
+            )
 
         cp_rank = mpu.get_context_parallel_rank()
         chunk = int(layout["chunk"])
@@ -1822,7 +1842,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
             logits_cat = torch.cat(logits_parts, dim=0)
             targets_cat = torch.cat(target_parts, dim=0)
             if training:
-                local_lp = self._token_logprob_train(logits_cat, targets_cat)
+                local_lp, _ = self._token_logprob_train(logits_cat, targets_cat)
                 local_ent = None
             else:
                 local_lp, local_ent = self._logprob_entropy_nograd(
@@ -2033,6 +2053,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
 
         loss_agg_mode = _cfg("loss_agg_mode", "token-mean")
         global_batch_size = meta.get("global_batch_size") or batch.batch_size * dp
+        sc = ScoreCentering.from_algo_config(algo_cfg_full)
         t = batch.tensors
         seqs = t["input_ids"]
         am = t.get("attention_mask")
@@ -2077,15 +2098,24 @@ class MegatronNativeEngine(MegatronBaseEngine):
                     "ppo_kl_tok": 0.0,
                     "rc_kl_sum": 0.0,
                     "rc_kl_tok": 0.0,
+                    "sc": {},
                 }
                 for k, (r, start, _L) in enumerate(mb["rows"]):
-                    token_lp, _ = self._cp_row_logprob_entropy(
+                    ids_k = mb["ids_list"][k]
+                    # No temperature here: `logits` is already divided by it above.
+                    token_lp, head_lp = self._cp_row_logprob_entropy(
                         logits,
-                        mb["ids_list"][k],
+                        ids_k,
                         layouts[k],
                         training=True,
                         want_entropy=False,
+                        extra_ids=sc.head_ids(
+                            t, r, start, ids_k.numel() - 1, logits.device
+                        ),
+                        chunk_rows=sc.chunk_rows,
                     )
+                    if head_lp is not None:
+                        head_lp = head_lp.unsqueeze(0)
                     token_lp = token_lp.view(1, -1)
                     loss, stats = self._row_policy_loss(
                         t,
@@ -2098,10 +2128,13 @@ class MegatronNativeEngine(MegatronBaseEngine):
                         dp,
                         loss_agg_mode,
                         global_batch_size,
+                        head_lp=head_lp,
+                        sc=sc,
                     )
                     if loss is None:
                         continue
                     bin_loss = loss if bin_loss is None else bin_loss + loss
+                    _accum_sc(agg["sc"], stats["sc"])
                     agg["loss"] += stats["loss"]
                     agg["n"] += 1
                     agg["ppo_kl_sum"] += stats["ppo_kl_sum"]
@@ -2163,7 +2196,9 @@ class MegatronNativeEngine(MegatronBaseEngine):
         # Aggregate metrics on the last stage (where losses were computed).
         loss_accum = ppo_kl_sum = ppo_kl_tok = rc_kl_sum = rc_kl_tok = 0.0
         n_rows = 0
+        sc_acc: dict[str, float] = {}
         for agg in losses:
+            _accum_sc(sc_acc, agg["sc"])
             loss_accum += agg["loss"]
             n_rows += agg["n"]
             ppo_kl_sum += agg["ppo_kl_sum"]
@@ -2181,6 +2216,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
         if rc_kl_tok > 0:
             metrics["rollout_corr_kl_sum"] = rc_kl_sum
             metrics["rollout_corr_kl_tok"] = rc_kl_tok
+        metrics.update(sc_acc)
 
         from atomrl.engine.training.megatron_base_engine import _GAP_ROWS, _gap_dump_dir
 
@@ -2335,6 +2371,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
         and can be reloaded under a different TP/PP/DP topology."""
         import megatron.core.dist_checkpointing as dc
 
+        force_gloo_dp_zero_gather(self.optimizer)
         sharded_sd = self._dist_sharded_state_dict(is_loading=False)
         # common (non-sharded) metadata replicated on every rank
         sharded_sd["global_step"] = int(global_step)
@@ -2357,9 +2394,14 @@ class MegatronNativeEngine(MegatronBaseEngine):
         self.optimizer.load_state_dict(loaded["optimizer"])
         if self.lr_scheduler is not None and loaded.get("lr_scheduler") is not None:
             self.lr_scheduler.load_state_dict(loaded["lr_scheduler"])
+        step = int(loaded.get("global_step", 0))
+        del loaded  # the loaded state is a full CPU copy of the checkpoint
+        check_main_params_match_model(
+            self.optimizer, self._rank(), f"after loading {local_path}"
+        )
         if dist.is_initialized():
             dist.barrier()
-        return int(loaded.get("global_step", 0))
+        return step
 
 
 @EngineRegistry.register(model_type="language_model", backend="megatron_native")

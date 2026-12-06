@@ -662,7 +662,15 @@ def _clean_batch_logprobs(
     # substituting the trainer's own value makes the ratio 1. For a genuinely
     # saturated token ``old_log_probs`` is ~0 there too, so the substitution
     # costs nothing. The logged mean tells the two apart.
-    unreported = (roll_w == 0.0) & (mask_w > 0)
+    #
+    # A score-centering head settles it: ``_attach_score_centering_head`` refuses a
+    # batch with any response position the sampler did not report, so with a head
+    # every 0.0 is real, and SC reads it as q_y next to that head -- substituting it
+    # would move SC's IS weight off the sampler's value.
+    if "rollout_topk_logprobs" in batch.tensors:
+        unreported = torch.zeros_like(mask_w, dtype=torch.bool)
+    else:
+        unreported = (roll_w == 0.0) & (mask_w > 0)
     n_unreported = int(unreported.sum())
     if n_unreported:
         subst_mean = float(old_w[unreported].mean())
