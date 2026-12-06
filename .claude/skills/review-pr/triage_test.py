@@ -262,12 +262,12 @@ def test_expand_reads_the_rules_rules_json_names(tmp_path):
         ("tests/test_k.py", "import triton\n", False, False),
     ],
 )
-def test_the_triton_families_are_the_files_under_atom_importing_triton(
+def test_the_triton_families_are_the_product_files_importing_triton(
     tmp_path, path, text, t1, t8
 ):
-    """T1 T3 T6 for a file under atom/ whose head blob `ast` finds importing triton (a
-    string saying so is no import); T8 for the product ones -- a test pins a knob on
-    purpose."""
+    """T1 T3 T6 T8 for a product file, under atom/ or not, whose head blob `ast` finds
+    importing triton (a string saying so is no import); none for a test, which pins a
+    knob on purpose."""
     got = facts_of(tmp_path, {path: "a = 1\n"}, {path: text})["families"]
     assert ("triton-mask-bounds" in got) is t1
     assert ("triton-launch-cfg" in got) is t1 and ("triton-grid-map" in got) is t1
