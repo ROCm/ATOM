@@ -79,7 +79,29 @@ No CUDA graph capture or replay. Every forward pass launches kernels individuall
 
 Token graphs and request graphs mixed, for every step alike. The compiled forward is recorded as a `TokenGraph` (`atom/utils/region_graph.py`) per token bucket: one bucket per `bs * q` the capture loop visits, which any decode step padded to that many rows replays, whatever its requests. The compiled pieces are recorded inline; the recording breaks only where a split op calls an `@eager_region` -- the work whose launches depend on host data (the attention / mixer of most models). Those run eagerly between the graph's segments, reading the live step's metadata, and hand their result to the next segment at the address it was recorded reading. A region whose launches a request bucket fixes is where a `ReqGraph` joins the mix; no model records one there yet.
 
-A split op (`mark_spliting_op`) is a compile boundary only; it is a graph break only where it calls an `@eager_region`. The attention op calls its region on every recorded forward; on a prefill token-graph recording, Kimi-K3's MLA and KDA layers call theirs around the attention and the recurrence alone. DeepSeek-V4's compressor launch (`v4_attn_compress_launch`) is a split op recorded inline: its plan is sized by the token count. It runs ahead of the Q/KV projections and forks the compressors onto side streams, as FULL does, so the projections overlap them; `_sparse_attention` joins them before the first eager region, so fork and join land in one recorded segment. Its only break is the FP4 indexer's logits (`_fp4_band_logits` in `atom/model_ops/indexer/score.py`), whose launch is planned from the step's sequences; the bands, the FP8 launch and the top-k follow the rows alone and are recorded.
+A split op (`mark_spliting_op`) is a compile boundary only; eager and conditional regions define the capture boundaries inside it. Attention capture depends on the backend and phase. Kimi-K3's MLA and KDA prefill layers use eager regions around attention and recurrence. DeepSeek-V4's compressor launch (`v4_attn_compress_launch`) is a split op recorded inline: its plan is sized by the token count. It runs ahead of the Q/KV projections and forks the compressors onto side streams, as FULL does, so the projections overlap them; `_sparse_attention` joins them before the first eager region, so fork and join land in one recorded segment. Its only break is the FP4 indexer's logits (`_fp4_band_logits` in `atom/model_ops/indexer/score.py`), whose launch is planned from the step's sequences; the bands, the FP8 launch and the top-k follow the rows alone and are recorded.
+
+#### DeepSeek-V4.1 quantized prefill
+
+DeepSeek-V4.1-Flash enables decoder SWA bounded replay by default. With that
+replay active, the native attention capture and fused prefill window commit
+described below are disabled. The measured TP4/EP4 Flash serving runs used
+`--no-decoder-swa-bounded-replay --no-encoder-swa-bounded-replay
+--no-enable_prefix_caching` and `ATOM_TOKEN_GRAPH_SIZES=256,2048`.
+Only the decoder replay setting gates these attention paths.
+
+With decoder bounded replay off, a native prefill with an eligible token bucket
+and TBO disabled can capture the SWA history snapshot, RoPE/quantization and
+ring commit together with MLA. FP8 KV captures these operations with DPA off.
+FP8 KV with DPA runs both eagerly at the step's request capacity. For eligible
+direct A8W4 FP4 with DPA, `conditional_region` replays on the prefilling rank,
+runs attention eagerly on a decoding peer and skips it on an idle peer.
+Eligible eager DPA prefill can also fuse the window producer. Request-dependent
+CSR publication stays eager.
+
+Each recorded bucket reserves `min(max_num_seqs, bucket_tokens)` request rows.
+Empty padded query ranges, replay floors and cached boundaries are published at
+fixed addresses before the attention layers run.
 
 ### FULL (value: 2)
 

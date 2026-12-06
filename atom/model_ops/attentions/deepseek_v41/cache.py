@@ -10,6 +10,7 @@ from atom.model_ops.attentions.deepseek_v41.planes import (
     gather_window_planes,
     gather_windows,
     prefill_window,
+    prefill_window_views,
     reset_windows,
     split_source,
     write_window_planes,
@@ -416,6 +417,7 @@ class PagedAttentionCache:
         ):
             raise RuntimeError("Indptr buffers cannot be reallocated under capture")
         self.max_tokens = max(tokens, self.max_tokens)
+        self._a8w4_graph_indptr_buffers = None
         self.indptr_buffers = {
             ratio: tuple(
                 torch.empty(
@@ -477,6 +479,7 @@ class PagedAttentionCache:
         finals=None,
         start_histories=None,
         lean=False,
+        replay_layout=None,
     ):
         """`floors`, `cached_until`, `finals`, `start_histories`: per request,
         on the host, `BatchStep`'s `request_*` and `start_histories`; None for
@@ -546,6 +549,8 @@ class PagedAttentionCache:
             np.ones(count, np.bool_) if finals is None else np.asarray(finals)
         )
         step.start_histories = start_histories
+        if replay_layout is not None:
+            step.swa_replay_start, step.swa_cached_until = replay_layout
         self._reserve_prefill_window(step)
         # Per-forward and layer-invariant, so built here rather than by the
         # first layer to want one, exactly as V4 builds its own three. Triton,
@@ -561,7 +566,10 @@ class PagedAttentionCache:
             return step
         self._reserve_indptrs(step.running_tokens)
         # Before the indptrs, which count each row's window from its floor.
-        self.publish_replay_layout(step, count if running_bs is None else running_bs)
+        if replay_layout is None:
+            self.publish_replay_layout(
+                step, count if running_bs is None else running_bs
+            )
         return step
 
     def publish_replay_layout(self, step, running_bs, floors=None):
@@ -574,10 +582,17 @@ class PagedAttentionCache:
         step.swa_replay_start = step.swa_cached_until = zeros
         if floors is not None:
             step.swa_replay_start = floors
-        elif step.request_floors.any() and not step.decode:
+        elif not step.decode and (
+            step.request_floors.any() or step.request_cached_until.any()
+        ):
+            # The fused window producer indexes by the padded query row.
+            # Only live requests have host boundaries, including on resume.
+            count = len(step.request_floors)
+            bounds = np.zeros((2, running_bs), dtype=np.int32)
+            bounds[0, :count] = step.request_floors
+            bounds[1, :count] = step.request_cached_until
             step.swa_replay_start, step.swa_cached_until = upload_numpy(
-                np.stack((step.request_floors, step.request_cached_until)),
-                step.positions.device,
+                bounds, step.positions.device
             )
 
     def _replay_start_zeros(self, running_bs):
@@ -909,14 +924,18 @@ class PagedAttentionCache:
                 # Owned by this step, inside its attention capture region.
                 # A TBO child or bounded query step must not overwrite the
                 # parent's BF16 adapter indptrs or another child's buffers.
-                buffers = {
-                    ratio: torch.empty(
-                        (2, step.running_tokens + 1),
-                        dtype=torch.int32,
-                        device=step.positions.device,
-                    ).unbind()
-                    for ratio in self.geometry.layer_ratios
-                }
+                buffers = (
+                    self._prefill_graph_indptrs(a8w4=True)
+                    if step.prefill_attention_graph
+                    else {
+                        ratio: torch.empty(
+                            (2, step.running_tokens + 1),
+                            dtype=torch.int32,
+                            device=step.positions.device,
+                        ).unbind()
+                        for ratio in self.geometry.layer_ratios
+                    }
+                )
                 step.a8w4_indptrs = fill_step_indptrs(
                     step, self.geometry, buffers, split=True
                 )
@@ -1092,12 +1111,11 @@ class PagedAttentionCache:
     ):
         """Rotate the query, quantize the KV row, and store it where it can be.
 
-        A decode stores the row and produces nothing: no query of a decode
-        attends to it, so the window write folds in here. A prefill produces
-        the row and stores nothing, because the queries in this very chunk have
-        yet to read the rows a store would overwrite -- that write stays behind
-        attention, in `write_window`. The cache layout only decides the
-        payload, so both halves of that read the same either way.
+        A decode writes the ring directly. Fused native quantized prefill
+        snapshots the old ring and commits the new rows in the same producer;
+        attention reads staging, either captured or live for DPA. Other paths
+        leave the commit behind attention, in `write_window`, to preserve its
+        historical reads.
 
         Returns the attention's second source -- BF16 current KV, or for
         A8W8/A8W4 a contiguous pair with batch-local history and current KV -- and
@@ -1132,6 +1150,25 @@ class PagedAttentionCache:
             )
             return None, None
         quantized_attn = self.kv_fp8 or a8w4
+        if (
+            quantized_attn
+            and window_fp8
+            and (step.prefill_attention_graph or step.prefill_window_fusion)
+        ):
+            source, current = prefill_window_views(step, dim, self.geometry.ring_slots)
+            assert step.swa_cached_until.numel() >= step.cu_seqlens_q.numel() - 1
+            rope_quant_window(
+                *seam,
+                rope_dim=rope.rope_dim,
+                query_fp8=query_fp8,
+                values=current[0].view(FP8_DTYPE),
+                scales=current[1],
+                ring=self._window_ring(layer, step),
+                prefill_history=source,
+            )
+            # History was snapshotted before the fused producer committed.
+            # Quantized MLA reads this staging source, so no later write is owed.
+            return source, None
         attention_source, window_kv = self._window_prefill(
             layer, kv, step, quantized_attn=quantized_attn
         )
@@ -1146,7 +1183,9 @@ class PagedAttentionCache:
         )
         return attention_source, window_kv
 
-    def norm_rope_quant_window(self, layer, qk_norm, q, kv, rope, step, *, q_out=None):
+    def norm_rope_quant_window(
+        self, layer, qk_norm, q, kv, rope, step, *, q_out=None, commit_prefill=False
+    ):
         """`qk_norm` and `rope_quant_window`'s KV half in one launch, for an
         attention that rotates the query itself; FP8 pool only.
 
@@ -1174,6 +1213,17 @@ class PagedAttentionCache:
                 *seam, ring=self._window_ring(layer, step), **options
             )
             kv_out, window_kv = None, None
+        elif commit_prefill:
+            kv_out, current = prefill_window_views(step, dim, self.geometry.ring_slots)
+            qr, qr_scale = norm_rope_quant_window(
+                *seam,
+                values=current[0].view(FP8_DTYPE),
+                scales=current[1],
+                ring=self._window_ring(layer, step),
+                prefill_history=kv_out,
+                **options,
+            )
+            window_kv = None
         else:
             kv_out, window_kv = self._window_prefill(
                 layer, seam[1], step, quantized_attn=True
@@ -1325,7 +1375,56 @@ class PagedAttentionCache:
             ]
         return [self.state_bytes[slot]]
 
-    def _index_group(self, spec, step, first, layers, *, a8w4=False):
+    def _prefill_graph_indptrs(self, *, a8w4=False):
+        """Fixed CSR pointers for native prefill graphs only.
+
+        Keep A8W4 separate from the BF16 adapter's pointers. Allocate once
+        before the graph's first live fill; eager, TBO and bounded-query
+        steps keep their existing per-step A8W4 allocations.
+        """
+        if not a8w4:
+            return self.indptr_buffers
+        if self._a8w4_graph_indptr_buffers is None:
+            self._a8w4_graph_indptr_buffers = {
+                ratio: tuple(torch.empty_like(p) for p in pair)
+                for ratio, pair in self.indptr_buffers.items()
+            }
+        return self._a8w4_graph_indptr_buffers
+
+    def prefill_graph_buffers(self, spec, step, *, a8w4=False):
+        """Graph-owned CSR lists, shared by an index group.
+
+        The caller records one eager fill for the first layer. It writes these
+        lists directly from the live selection; MLA replays their fixed addresses.
+        No per-replay CSR allocation or copy is needed. Ring boundaries have
+        already been published at fixed addresses with the step metadata.
+        """
+        first = spec.index_group_start if spec.index_group_size > 1 else spec.layer_id
+        key = (first, "graph_a8w4" if a8w4 else "graph_fp8")
+        built = step.group_indices.get(key)
+        if built is not None:
+            return built, False
+        buffers = self._prefill_graph_indptrs(a8w4=a8w4)
+        prefix_ptr, extend_ptr = buffers[spec.ratio]
+        tokens = step.running_tokens
+        built = (
+            torch.empty(
+                tokens * self.geometry.batch_topk(spec.ratio),
+                dtype=torch.int32,
+                device=step.positions.device,
+            ),
+            prefix_ptr[: tokens + 1],
+            torch.empty(
+                tokens * self.geometry.window_size,
+                dtype=torch.int32,
+                device=step.positions.device,
+            ),
+            extend_ptr[: tokens + 1],
+        )
+        step.group_indices[key] = built
+        return built, True
+
+    def _index_group(self, spec, step, first, layers, *, a8w4=False, out=None):
         """One build covering `layers` consecutive layers from `first`.
 
         The per-layer ring offset is read off the geometry rather than
@@ -1349,4 +1448,5 @@ class PagedAttentionCache:
             layers,
             stride,
             split=True if a8w4 else None,
+            out=out,
         )
