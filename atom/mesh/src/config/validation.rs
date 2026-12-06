@@ -799,6 +799,7 @@ mod tests {
             request_token_equivalent: 512,
             store_chunk_tokens: 256,
             store_min_load_tokens: 512,
+            backlog: Default::default(),
         };
         assert!(pd(PolicyConfig::Random, Some(share_cache.clone()), None).is_ok());
         let error = pd(share_cache.clone(), None, None).unwrap_err().to_string();

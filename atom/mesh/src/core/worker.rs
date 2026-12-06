@@ -1028,6 +1028,8 @@ impl Worker for DPAwareWorker {
 pub struct WorkerLoadGuard {
     worker: Arc<dyn Worker>,
     prefill_tokens: usize,
+    /// False when the policy that placed the request counts its load itself.
+    owns_load: bool,
     /// The request in the record of the policy that placed it here; dropped with the
     /// guard, after the load.
     lease: Option<RouteLease>,
@@ -1039,16 +1041,38 @@ impl WorkerLoadGuard {
         Self {
             worker,
             prefill_tokens: 0,
+            owns_load: true,
             lease: None,
         }
     }
 
     /// Follow the request for the policy that placed it on the worker: the policy
     /// learns of [`Self::prefill_complete`], and that the request left when the guard
-    /// drops.
+    /// drops. A policy that counted the request on the worker at its selection keeps
+    /// counting it: the guard gives up its own load and prefill charge. Call last.
     pub fn with_lease(mut self, lease: Option<RouteLease>) -> Self {
+        if lease.as_ref().is_some_and(RouteLease::counts_load) {
+            self.release_prefill();
+            if std::mem::replace(&mut self.owns_load, false) {
+                self.worker.decrement_load();
+            }
+        }
         self.lease = lease;
         self
+    }
+
+    /// The request is about to be sent to the worker as `request_id`; the policy that
+    /// follows it reads what the engine reports of the request by that id.
+    pub fn sent(&self, request_id: &str) {
+        if let Some(lease) = &self.lease {
+            lease.sent(request_id);
+        }
+    }
+
+    /// The prompt tokens the policy that placed the request expects the worker to
+    /// reuse, if its engine is to be told.
+    pub fn cached_tokens(&self) -> Option<u32> {
+        self.lease.as_ref().and_then(RouteLease::cached_tokens)
     }
 
     /// Also charge `tokens` of prefill to the worker until the guard drops or
@@ -1089,7 +1113,9 @@ impl WorkerLoadGuard {
 impl Drop for WorkerLoadGuard {
     fn drop(&mut self) {
         self.release_prefill();
-        self.worker.decrement_load();
+        if self.owns_load {
+            self.worker.decrement_load();
+        }
     }
 }
 

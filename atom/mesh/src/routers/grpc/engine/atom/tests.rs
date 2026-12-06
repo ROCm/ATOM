@@ -826,10 +826,13 @@ mod pairs {
     struct Following {
         placed: std::sync::atomic::AtomicU64,
         told: Arc<Told>,
+        /// The reuse it expects of every request, if any.
+        cached: Option<u32>,
     }
 
+    /// What it is told of each request, and the key of each request sent.
     #[derive(Debug, Default)]
-    struct Told(Mutex<Vec<(&'static str, u64)>>);
+    struct Told(Mutex<Vec<(&'static str, u64)>>, Mutex<Vec<(u64, u64)>>);
 
     impl crate::policies::RouteTracker for Told {
         fn prefill_complete(&self, request: u64) {
@@ -837,6 +840,9 @@ mod pairs {
         }
         fn released(&self, request: u64) {
             self.0.lock().unwrap().push(("released", request));
+        }
+        fn sent(&self, request: u64, key: u64) {
+            self.1.lock().unwrap().push((request, key));
         }
     }
 
@@ -862,7 +868,10 @@ mod pairs {
             let request = self
                 .placed
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let lease = crate::policies::RouteLease::new(self.told.clone(), request);
+            let mut lease = crate::policies::RouteLease::new(self.told.clone(), request);
+            if let Some(cached) = self.cached {
+                lease = lease.with_cached_tokens(cached);
+            }
             (selected, decision, Some(lease))
         }
         fn name(&self) -> &'static str {
@@ -879,6 +888,15 @@ mod pairs {
         p: &Arc<dyn Worker>,
         d: &Arc<dyn Worker>,
     ) -> (GrpcPDRouter, Arc<Told>) {
+        followed_router_expecting(p, d, None).await
+    }
+
+    /// [`followed_router`], its prefill policy expecting `cached` tokens reused.
+    async fn followed_router_expecting(
+        p: &Arc<dyn Worker>,
+        d: &Arc<dyn Worker>,
+        cached: Option<u32>,
+    ) -> (GrpcPDRouter, Arc<Told>) {
         let config = RouterConfig::default();
         let context = test_mocks::app_context::app_context_with_router_config(config);
         let id = TokenizerRegistry::generate_id();
@@ -888,7 +906,10 @@ mod pairs {
         for worker in [p, d] {
             context.worker_registry.register(worker.clone());
         }
-        let following = Arc::new(Following::default());
+        let following = Arc::new(Following {
+            cached,
+            ..Default::default()
+        });
         let told = following.told.clone();
         context.policy_registry.set_prefill_policy(following);
         (GrpcPDRouter::new(&context).await.unwrap(), told)
@@ -923,6 +944,30 @@ mod pairs {
         // The prefill policy heard of the prefill, then that the request left P.
         assert_eq!(*told.0.lock().unwrap(), [("prefilled", 0), ("released", 0)]);
         assert_eq!((held(&pw), held(&dw)), ((0, 0), (0, 0)));
+    }
+
+    #[tokio::test]
+    async fn a_prefill_carries_the_reuse_expected_of_it_and_its_policy_hears_its_id() {
+        let p_script = vec![vec![prefill_done(json!({}))]];
+        let (p, p_url) = instance(p_script, false, prefill_info(2, None)).await;
+        let (d, d_url) = instance(vec![vec![complete(&[21], "eos")]], false, None).await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let (router, told) = followed_router_expecting(&pw, &dw, Some(96)).await;
+        let response = finish(start(router, false)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), usize::MAX).await.unwrap();
+
+        // P reads the expected reuse beside its own params; D is sent none.
+        let (prefill, decode) = (first(&p), first(&d));
+        let prefill_params = json!({
+            "do_remote_decode": true, "do_remote_prefill": false, "est_cached_tokens": 96,
+        });
+        assert_eq!(kv(&prefill), prefill_params);
+        assert_eq!(kv(&decode).get("est_cached_tokens"), None);
+        // The policy hears the id P's rank will report the request by.
+        let key = crate::kv_events::model::request_key(&prefill.request_id);
+        assert_eq!(*told.1.lock().unwrap(), [(0, key)]);
+        assert_eq!(*told.0.lock().unwrap(), [("prefilled", 0), ("released", 0)]);
     }
 
     #[tokio::test]

@@ -53,6 +53,45 @@ impl std::str::FromStr for AtomPdRankMappingPolicy {
     }
 }
 
+/// Where `share_cache` takes the prefill backlog of a worker from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ShareCacheBacklog {
+    /// The router's own record: what it charged the requests it placed there, until
+    /// each one's prefill ends.
+    #[default]
+    #[serde(rename = "router")]
+    Router,
+    /// What the worker's rank reports it has left on its KV event stream
+    /// (`--kv-events`, the engine's `ATOM_KV_EVENTS_BACKLOG=1`), plus what the router
+    /// charged the requests the rank had not taken yet. The router's own record
+    /// stands in while any candidate has no report of the last 3 seconds.
+    #[serde(rename = "rank")]
+    Rank,
+}
+
+impl std::fmt::Display for ShareCacheBacklog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Router => write!(f, "router"),
+            Self::Rank => write!(f, "rank"),
+        }
+    }
+}
+
+impl std::str::FromStr for ShareCacheBacklog {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "router" => Ok(Self::Router),
+            "rank" => Ok(Self::Rank),
+            other => Err(format!(
+                "unsupported share_cache backlog: {other} (router or rank)"
+            )),
+        }
+    }
+}
+
 /// Main router configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouterConfig {
@@ -472,6 +511,9 @@ pub enum PolicyConfig {
         /// (default: 512)
         #[serde(default = "default_share_cache_store_min_load_tokens")]
         store_min_load_tokens: usize,
+        /// Where a worker's prefill backlog is taken from (default: the router's record)
+        #[serde(default)]
+        backlog: ShareCacheBacklog,
     },
 }
 

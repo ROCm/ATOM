@@ -61,9 +61,11 @@ impl PolicyFactory {
                 request_token_equivalent,
                 store_chunk_tokens,
                 store_min_load_tokens,
+                backlog,
             } => Arc::new(ShareCachePolicy::new(ShareCacheConfig {
                 request_token_equivalent: *request_token_equivalent,
                 tier: TierProfile::mooncake_store(*store_chunk_tokens, *store_min_load_tokens),
+                backlog: *backlog,
                 ..ShareCacheConfig::default()
             })),
         }

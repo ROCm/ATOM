@@ -238,3 +238,51 @@ fn bench_decode() {
         );
     }
 }
+
+/// One batch of each routing event as ATOM publishes it, from DP rank 1; ATOM's
+/// tests/test_kv_events_routing.py checks that it puts these bytes on the wire.
+const BACKLOG_BATCH: &str = concat!(
+    "93cb41da455014000000",
+    "9185a474797065ae50726566696c6c4261636b6c6f67a46c656674cd04d2",
+    "a8696e67657374656407aa726563656e745f69647392a3723162a27232",
+    "a777616974696e6702",
+    "01",
+);
+const REUSE_BATCH: &str = concat!(
+    "93cb41da455014000000",
+    "9183a474797065ab5072656669785265757365",
+    "aa726571756573745f6964a27231a672657573656460",
+    "01",
+);
+
+#[test]
+fn routing_events_as_atom_publishes_them() {
+    use crate::kv_events::model::{request_key, RoutingEvent};
+
+    let batch = decode(&unhex(BACKLOG_BATCH), 16).unwrap();
+    assert_eq!((batch.ts, batch.dp_rank), (1763000400.0, Some(1)));
+    assert!(batch.events.is_empty() && batch.dropped.is_empty());
+    let backlog = RoutingEvent::Backlog {
+        left: 1234,
+        ingested: 7,
+        recent: vec![request_key("r1b"), request_key("r2")],
+    };
+    assert_eq!(batch.routing, [backlog]);
+    let batch = decode(&unhex(REUSE_BATCH), 16).unwrap();
+    let reuse = RoutingEvent::Reuse {
+        request: request_key("r1"),
+        reused: 96,
+    };
+    assert_eq!(batch.routing, std::slice::from_ref(&reuse));
+    assert!(batch.events.is_empty() && batch.dropped.is_empty());
+
+    // Beside block events; one that lacks a field, or holds another type, is dropped.
+    let mixed = r#"[1.0, [{"type": "AllBlocksCleared"},
+        {"type": "PrefixReuse", "request_id": "r1", "reused": 96},
+        {"type": "PrefillBacklog", "left": 1},
+        {"type": "PrefixReuse", "request_id": 4, "reused": 3}], 0]"#;
+    let batch = decode_json(mixed, 4).unwrap();
+    assert_eq!(batch.events, [KvEvent::Cleared]);
+    assert_eq!(batch.routing, [reuse]);
+    assert_eq!(batch.dropped, [DropReason::Decode, DropReason::Decode]);
+}

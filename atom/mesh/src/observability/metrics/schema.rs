@@ -278,6 +278,10 @@ pub mod names {
     pub const ROUTE_CACHE_ESTIMATE_ERROR_RATIO: &str = "mesh_route_cache_estimate_error_ratio";
     pub const KV_EVENTS_DROPPED_PREDICTIONS_TOTAL: &str =
         "mesh_kv_events_dropped_predictions_total";
+    pub const SHARE_CACHE_BACKLOG_TOTAL: &str = "mesh_share_cache_backlog_total";
+    pub const SHARE_CACHE_RANK_BACKLOG_TOKENS: &str = "mesh_share_cache_rank_backlog_tokens";
+    pub const SHARE_CACHE_REUSE_REPORTS_TOTAL: &str = "mesh_share_cache_reuse_reports_total";
+    pub const SHARE_CACHE_RAISED_TOKENS_TOTAL: &str = "mesh_share_cache_raised_tokens_total";
 
     pub const WORKER_CB_STATE: &str = "mesh_worker_cb_state";
     pub const WORKER_CB_TRANSITIONS_TOTAL: &str = "mesh_worker_cb_transitions_total";
@@ -530,6 +534,30 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
         name: names::ROUTE_CACHE_ESTIMATE_ERROR_RATIO,
         kind: MetricKind::Histogram,
         help: "Per-request (estimated - actual) cached tokens over prompt tokens by pool",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::SHARE_CACHE_BACKLOG_TOTAL,
+        kind: MetricKind::Counter,
+        help: "share_cache selections by the source of the workers' prefill backlog (rank: the ranks' reports; router: the router's record, also while a rank's report is missing or stale)",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::SHARE_CACHE_RANK_BACKLOG_TOKENS,
+        kind: MetricKind::Gauge,
+        help: "Prefill tokens a worker (url@rank) has left as share_cache last counted them from its rank's report, by part (reported: the rank's snapshot; unseen: charged by the router to requests the snapshot does not count yet)",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::SHARE_CACHE_REUSE_REPORTS_TOTAL,
+        kind: MetricKind::Counter,
+        help: "Prefix reuse reports of the ranks share_cache read, by result (stale: the rank reused less than the placement counted on and the prefix record was corrected; short: less, with nothing to correct; met: at least as much; unknown: no request in flight by that id)",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::SHARE_CACHE_RAISED_TOKENS_TOTAL,
+        kind: MetricKind::Counter,
+        help: "Prefill tokens share_cache charged a worker after a placement, by cause (inherited: the request waited for a prefix whose producer left before prefilling it; reuse: the rank reported less reuse than the placement counted on)",
         status: MetricStatus::Active,
     },
     MetricSpec {

@@ -224,6 +224,15 @@ impl AtomPairs {
         adapter
             .inject_decode_fields(&mut decode_view, &ctx)
             .map_err(internal)?;
+        // The engine counts a waiting request by the reuse its router expects of it.
+        if let (Some(cached), Some(kv)) = (
+            prefill_load.cached_tokens(),
+            prefill_view
+                .get_mut("kv_transfer_params")
+                .and_then(Value::as_object_mut),
+        ) {
+            kv.insert("est_cached_tokens".into(), cached.into());
+        }
         let mut prefill_request = generate_request(payload, prefill.as_ref(), tokenizer)?;
         let mut decode_request = generate_request(payload, decode.as_ref(), tokenizer)?;
         take_view(&mut prefill_request, &prefill_view);
@@ -232,6 +241,7 @@ impl AtomPairs {
             .await
             .ok_or_else(|| no_client(prefill))?;
         let decode_client = atom_client(decode).await.ok_or_else(|| no_client(decode))?;
+        prefill_load.sent(&prefill_request.request_id);
 
         if decode_view["kv_transfer_params"]["chunked_transfer"] == true {
             // D's stream is returned only after P completes; either failing drops,

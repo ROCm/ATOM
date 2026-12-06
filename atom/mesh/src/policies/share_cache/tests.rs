@@ -18,6 +18,7 @@ use crate::core::{
     },
     BasicWorkerBuilder, WorkerLoadGuard,
 };
+use crate::kv_events::model::request_key;
 
 // -- parity with ATOM's router -----------------------------------------------------------
 
@@ -394,8 +395,12 @@ async fn a_followed_request_holds_its_prefix_only_once_prefilled() {
     // While the first request prefills, its worker is the only place to reuse it.
     let (decided, first) = tracked(&policy, &workers, &info).await;
     assert_eq!(decided, cold);
+    // The first counts on a from its selection: waiting for it there costs its 2048
+    // tokens and one request, less than prefilling the prompt behind b's queue.
+    workers[1].charge_prefill_tokens(4096);
     let (decided, waiter) = tracked(&policy, &workers, &info).await;
     assert_eq!(decided, on_source);
+    workers[1].release_prefill_tokens(4096);
     // Neither finished: nothing is left of the prefix.
     drop((first, waiter));
     let (decided, first) = tracked(&policy, &workers, &info).await;
@@ -615,4 +620,281 @@ async fn a_planner_hands_the_prefill_lease_to_a_router_that_follows_the_request(
     assert_eq!(prefill(&plan), ("http://p1:8000".to_string(), 2048));
     let plan = planner.plan(&descriptor).await.unwrap();
     assert_eq!(prefill(&plan), ("http://p1:8000".to_string(), 0));
+}
+
+// -- counting a request from its selection -----------------------------------------------
+
+/// Each worker's requests in flight and prefill tokens.
+fn counted(workers: &[Arc<dyn Worker>]) -> Vec<(usize, usize)> {
+    workers
+        .iter()
+        .map(|worker| (worker.load(), worker.prefill_tokens()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_request_counts_on_its_worker_from_its_selection() {
+    let workers = workers();
+    let policy = ShareCachePolicy::default();
+    let tokens: Vec<u32> = (0..2048).collect();
+    let (decided, lease) = tracked(&policy, &workers, &prompt(&tokens)).await;
+    assert_eq!(decided.0, Some(0));
+    assert_eq!(counted(&workers), [(1, 2048), (0, 0)]);
+    // The guard of the router that follows the request adds nothing to it.
+    let mut guard = WorkerLoadGuard::new(workers[0].clone(), None)
+        .with_prefill_tokens(2048)
+        .with_lease(lease);
+    assert_eq!(counted(&workers), [(1, 2048), (0, 0)]);
+    guard.prefill_complete();
+    assert_eq!(counted(&workers), [(1, 0), (0, 0)]);
+    drop(guard);
+    assert_eq!(counted(&workers), [(0, 0), (0, 0)]);
+
+    // A lease dropped before any guard, as of a prefill moved to another worker.
+    let other: Vec<u32> = (5000..7048).collect();
+    let (decided, lease) = tracked(&policy, &workers, &prompt(&other)).await;
+    let selected = decided.0.unwrap();
+    assert_eq!(counted(&workers)[selected], (1, 2048));
+    drop(lease);
+    assert_eq!(counted(&workers), [(0, 0), (0, 0)]);
+    // A request nothing follows is its caller's to count.
+    decide(&policy, &workers, &prompt(&other)).await;
+    assert_eq!(counted(&workers), [(0, 0), (0, 0)]);
+}
+
+#[tokio::test]
+async fn a_waiter_is_charged_the_prefix_it_inherits() {
+    let workers = workers();
+    let policy = ShareCachePolicy::default();
+    let tokens: Vec<u32> = (0..2048).collect();
+    let info = prompt(&tokens);
+    let (_, first) = tracked(&policy, &workers, &info).await;
+    workers[1].charge_prefill_tokens(4096);
+    let (decided, waiter) = tracked(&policy, &workers, &info).await;
+    workers[1].release_prefill_tokens(4096);
+    assert_eq!(decided, (Some(0), "source_rank", Some(1.0), Some(0)));
+    assert_eq!(counted(&workers)[0], (2, 2048));
+    // The first leaves without prefilling: the waiter prefills the prompt itself.
+    drop(first);
+    assert_eq!(counted(&workers)[0], (1, 2048));
+    waiter.as_ref().unwrap().prefill_complete();
+    assert_eq!(counted(&workers)[0], (1, 0));
+    drop(waiter);
+    assert_eq!(counted(&workers), [(0, 0), (0, 0)]);
+}
+
+// -- what the ranks report ---------------------------------------------------------------
+
+/// What the ranks report on their KV event streams, by worker URL.
+#[derive(Debug, Default)]
+struct Reports {
+    backlogs: Mutex<HashMap<&'static str, RankBacklog>>,
+    reuse: Mutex<Vec<(&'static str, u64, u32)>>,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+impl Reports {
+    /// The rank of `url` has `left` tokens to prefill, having last taken `recent`.
+    fn report(&self, url: &'static str, left: u64, recent: &[&str]) {
+        let mut backlogs = self.backlogs.lock().unwrap();
+        let version = backlogs.get(url).map_or(1, |held| held.version + 1);
+        let recent = recent.iter().map(|id| request_key(id)).collect();
+        let report = RankBacklog {
+            left,
+            recent,
+            version,
+            age: Duration::ZERO,
+        };
+        backlogs.insert(url, report);
+    }
+
+    fn age(&self, url: &'static str, age: Duration) {
+        self.backlogs.lock().unwrap().get_mut(url).unwrap().age = age;
+    }
+
+    /// The rank of `url` reused `reused` tokens of the request sent as `id`.
+    fn reused(&self, url: &'static str, id: &str, reused: u32) {
+        let report = (url, request_key(id), reused);
+        self.reuse.lock().unwrap().push(report);
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl PrefixMatchProvider for Reports {
+    fn match_workers(&self, _tokens: &[u32], workers: &[Arc<dyn Worker>]) -> Vec<Option<u32>> {
+        vec![None; workers.len()]
+    }
+
+    fn prefill_backlogs(&self, workers: &[Arc<dyn Worker>]) -> Vec<Option<RankBacklog>> {
+        let backlogs = self.backlogs.lock().unwrap();
+        workers
+            .iter()
+            .map(|worker| backlogs.get(worker.url()).cloned())
+            .collect()
+    }
+
+    fn reuse_generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn take_reuse(&self, worker: &str) -> Vec<(u64, u32)> {
+        let mut reuse = self.reuse.lock().unwrap();
+        let (taken, kept) = reuse.drain(..).partition(|(url, ..)| *url == worker);
+        *reuse = kept;
+        taken
+            .into_iter()
+            .map(|(_, key, reused)| (key, reused))
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_rank_that_reused_less_corrects_the_record_and_the_charge() {
+    let workers = workers();
+    let reports = Arc::new(Reports::default());
+    let policy = ShareCachePolicy::default();
+    policy.set_kv_events(reports.clone());
+    let tokens: Vec<u32> = (0..2048).collect();
+    let info = prompt(&tokens);
+    // a prefilled the prompt.
+    let (_, first) = tracked(&policy, &workers, &info).await;
+    first.as_ref().unwrap().prefill_complete();
+    drop(first);
+    let (decided, second) = tracked(&policy, &workers, &info).await;
+    assert_eq!(decided, (Some(0), "hit", Some(1.0), Some(0)));
+    let second = second.unwrap();
+    second.sent("req-2");
+    assert_eq!(counted(&workers), [(1, 0), (0, 0)]);
+
+    // Reports of a request nobody sent, and of one that reused what was counted on.
+    reports.reused(A, "req-0", 0);
+    reports.reused(A, "req-2", 2040);
+    // Nothing changes: b still loads all but the last chunk from the store, which
+    // costs less than the request in flight on a.
+    let (decided, third) = tracked(&policy, &workers, &info).await;
+    assert_eq!(decided, (Some(1), "hit", Some(0.875), Some(256)));
+    drop(third);
+    assert_eq!(counted(&workers), [(1, 0), (0, 0)]);
+
+    // a's rank had evicted the prefix: the fourth prefills all of it there, where it is
+    // no longer held, only awaited; and the store's copy is not counted on either.
+    workers[1].charge_prefill_tokens(4096);
+    let (decided, fourth) = tracked(&policy, &workers, &info).await;
+    workers[1].release_prefill_tokens(4096);
+    assert_eq!(decided, (Some(0), "hit", Some(1.0), Some(0)));
+    let fourth = fourth.unwrap();
+    fourth.sent("req-4");
+    reports.reused(A, "req-4", 0);
+    let (decided, fifth) = tracked(&policy, &workers, &info).await;
+    assert_eq!(decided, (Some(1), "cold", Some(0.0), Some(2048)));
+    assert_eq!(counted(&workers), [(2, 2048), (1, 2048)]);
+    drop((fifth, second));
+    // Its prefill done, a holds the prompt again.
+    fourth.prefill_complete();
+    assert_eq!(counted(&workers), [(1, 0), (0, 0)]);
+    drop(fourth);
+    let (decided, _) = tracked(&policy, &workers, &info).await;
+    assert_eq!(decided, (Some(0), "hit", Some(1.0), Some(0)));
+}
+
+fn by_rank(reports: &Arc<Reports>) -> ShareCachePolicy {
+    let policy = ShareCachePolicy::new(ShareCacheConfig {
+        backlog: ShareCacheBacklog::Rank,
+        ..ShareCacheConfig::default()
+    });
+    policy.set_kv_events(reports.clone());
+    policy
+}
+
+/// The prefill tokens each worker's rank has not counted yet.
+fn unseen(policy: &ShareCachePolicy, workers: &[Arc<dyn Worker>]) -> Vec<u64> {
+    let model = policy.model(workers[0].as_ref());
+    let state = model.state.lock();
+    let unseen = |worker: &Arc<dyn Worker>| {
+        let rank = state.slots.get(worker.url());
+        rank.and_then(|slot| state.ranks.get(slot))
+            .map_or(0, |rank| rank.unseen)
+    };
+    workers.iter().map(unseen).collect()
+}
+
+fn cold(start: u32) -> Vec<u32> {
+    (start..start + 2048).collect()
+}
+
+#[tokio::test]
+async fn a_ranks_report_is_its_backlog_with_what_it_has_not_taken_yet() {
+    let workers = workers();
+    let reports = Arc::new(Reports::default());
+    let policy = by_rank(&reports);
+    // No report: the router's record stands.
+    workers[0].charge_prefill_tokens(9000);
+    let (decided, lease) = tracked(&policy, &workers, &prompt(&cold(90_000))).await;
+    assert_eq!(decided.0, Some(1));
+    drop(lease);
+    // The router's record says a is busy; the ranks say b is.
+    reports.report(A, 0, &[]);
+    reports.report(B, 5000, &[]);
+    let (decided, first) = tracked(&policy, &workers, &prompt(&cold(0))).await;
+    assert_eq!(decided.0, Some(0));
+    let first = first.unwrap();
+    assert_eq!(first.cached_tokens(), None);
+    // Not in a's report yet, so counted with it: 2048 + 2048 + 512 against 5000 + 2048.
+    assert_eq!(unseen(&policy, &workers), [2048, 0]);
+    let (decided, second) = tracked(&policy, &workers, &prompt(&cold(10_000))).await;
+    assert_eq!(decided.0, Some(0));
+    let second = second.unwrap();
+    assert_eq!(unseen(&policy, &workers), [4096, 0]);
+    // 4096 + 2048 + 1024 against 5000 + 2048.
+    let (decided, third) = tracked(&policy, &workers, &prompt(&cold(20_000))).await;
+    assert_eq!(decided.0, Some(1));
+    drop(third);
+
+    // A selection reads the reports; this one's request leaves at once.
+    let read = || async { drop(tracked(&policy, &workers, &prompt(&cold(80_000))).await) };
+    // a's rank took the first: its report counts it, and not yet the second.
+    first.sent("req-1");
+    second.sent("req-2");
+    reports.report(A, 2000, &["req-1"]);
+    read().await;
+    assert_eq!(unseen(&policy, &workers), [2048, 0]);
+    // The same report read again changes nothing; one that names neither, nothing.
+    read().await;
+    reports.report(A, 2100, &["another-routers"]);
+    read().await;
+    assert_eq!(unseen(&policy, &workers), [2048, 0]);
+    reports.report(A, 3000, &["req-1", "req-2"]);
+    read().await;
+    assert_eq!(unseen(&policy, &workers), [0, 0]);
+
+    // A request that left before the report naming it: those sent before it are taken.
+    reports.report(B, 50_000, &[]);
+    let (_, fifth) = tracked(&policy, &workers, &prompt(&cold(30_000))).await;
+    let (_, sixth) = tracked(&policy, &workers, &prompt(&cold(40_000))).await;
+    let (fifth, sixth) = (fifth.unwrap(), sixth.unwrap());
+    fifth.sent("req-5");
+    sixth.sent("req-6");
+    assert_eq!(unseen(&policy, &workers), [4096, 0]);
+    sixth.prefill_complete();
+    drop(sixth);
+    assert_eq!(unseen(&policy, &workers), [2048, 0]);
+    reports.report(A, 100, &["req-6"]);
+    read().await;
+    assert_eq!(unseen(&policy, &workers), [0, 0]);
+    drop(fifth);
+
+    // What a holds is counted on with its rank, which is told the estimate.
+    first.prefill_complete();
+    drop((first, second));
+    let (decided, hit) = tracked(&policy, &workers, &prompt(&cold(0))).await;
+    assert_eq!(decided, (Some(0), "hit", Some(1.0), Some(0)));
+    assert_eq!(hit.as_ref().unwrap().cached_tokens(), Some(2048));
+    drop(hit);
+
+    // A report 3 seconds old no longer stands: the router's record does, for both.
+    reports.age(A, Duration::from_secs(4));
+    let (decided, _) = tracked(&policy, &workers, &prompt(&cold(70_000))).await;
+    assert_eq!(decided.0, Some(1));
+    assert_eq!(counted(&workers), [(0, 9000), (0, 0)]);
 }

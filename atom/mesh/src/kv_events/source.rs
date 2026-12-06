@@ -22,9 +22,26 @@ pub struct KvEventSource {
     /// The store the engine offloads KV to, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offload: Option<OffloadReport>,
+    /// The kinds of events the stream carries, when not its blocks alone: `blocks`,
+    /// `backlog` (the rank's prefill backlog), `reuse` (each request's prefix reuse).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<String>>,
 }
 
 impl KvEventSource {
+    /// Whether the stream carries the rank's block events, by which its cache is indexed.
+    pub fn carries_blocks(&self) -> bool {
+        self.carries("blocks")
+    }
+
+    /// Whether the stream carries events of `kind`.
+    pub fn carries(&self, kind: &str) -> bool {
+        match &self.events {
+            Some(kinds) => kinds.iter().any(|carried| carried == kind),
+            None => kind == "blocks",
+        }
+    }
+
     /// The source as a router reaches it for the worker at `worker_url`.
     fn resolve(mut self, worker_url: &str) -> Self {
         let host = Url::parse(worker_url)
@@ -168,5 +185,24 @@ mod tests {
         let one = |rank: &str, block_size| json!({rank: {"endpoint": "tcp://*:1", "block_size": block_size}});
         assert!(sources(one("rank0", 16)).is_err());
         assert!(sources(one("0", 0)).is_err());
+    }
+
+    #[test]
+    fn a_source_names_what_its_stream_carries() {
+        let sources = json!({
+            "0": {"endpoint": "tcp://*:1", "block_size": 16},
+            "1": {"endpoint": "tcp://*:2", "block_size": 16, "events": ["backlog", "reuse"]},
+            "2": {"endpoint": "tcp://*:3", "block_size": 16, "events": ["blocks", "backlog"]},
+        });
+        let sources = parse(serde_json::from_value(sources).unwrap(), "http://h:8000").unwrap();
+        let carries =
+            |rank: u32| ["blocks", "backlog", "reuse"].map(|kind| sources[&rank].carries(kind));
+        // A source that names none carries its blocks, as before the routing events.
+        assert_eq!(carries(0), [true, false, false]);
+        assert_eq!(carries(1), [false, true, true]);
+        assert_eq!(carries(2), [true, true, false]);
+        assert!(sources[&0].carries_blocks() && !sources[&1].carries_blocks());
+        let reported = serde_json::to_value(&sources[&0]).unwrap();
+        assert!(reported.get("events").is_none());
     }
 }

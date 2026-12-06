@@ -73,6 +73,10 @@ pub trait RouteTracker: Send + Sync + Debug {
     /// The request left the worker. Without [`Self::prefill_complete`] before it, the
     /// worker never prefilled the prompt.
     fn released(&self, request: u64);
+    /// The request is about to be sent to the worker, under the id whose
+    /// [`request_key`](crate::kv_events::model::request_key) is `key`: what the worker's
+    /// engine reports of the request names it so.
+    fn sent(&self, _request: u64, _key: u64) {}
 }
 
 /// One placed request in its policy's record, from [`LoadBalancingPolicy::select_tracked`].
@@ -82,11 +86,50 @@ pub trait RouteTracker: Send + Sync + Debug {
 pub struct RouteLease {
     tracker: Arc<dyn RouteTracker>,
     request: u64,
+    counts_load: bool,
+    cached_tokens: Option<u32>,
 }
 
 impl RouteLease {
     pub fn new(tracker: Arc<dyn RouteTracker>, request: u64) -> Self {
-        Self { tracker, request }
+        Self {
+            tracker,
+            request,
+            counts_load: false,
+            cached_tokens: None,
+        }
+    }
+
+    /// The policy counted the request on the selected worker when it selected it, its
+    /// load and its prefill tokens, and counts them down itself: at
+    /// [`Self::prefill_complete`] and when the lease drops. Whoever holds the lease
+    /// counts neither.
+    pub fn counting_load(mut self) -> Self {
+        self.counts_load = true;
+        self
+    }
+
+    /// Whether the policy counts the request's load itself ([`Self::counting_load`]).
+    pub fn counts_load(&self) -> bool {
+        self.counts_load
+    }
+
+    /// The prompt tokens the policy expects the worker to reuse, for the engine to
+    /// count the request by while it waits there.
+    pub fn with_cached_tokens(mut self, tokens: u32) -> Self {
+        self.cached_tokens = Some(tokens);
+        self
+    }
+
+    /// The estimate of [`Self::with_cached_tokens`], if the engine is to be told.
+    pub fn cached_tokens(&self) -> Option<u32> {
+        self.cached_tokens
+    }
+
+    /// The request is about to be sent to the worker as `request_id`.
+    pub fn sent(&self, request_id: &str) {
+        let key = crate::kv_events::model::request_key(request_id);
+        self.tracker.sent(self.request, key);
     }
 
     /// The worker finished the request's prefill.
