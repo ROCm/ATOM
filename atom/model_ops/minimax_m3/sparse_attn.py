@@ -79,6 +79,7 @@ class MiniMaxM3SparsePrefillMetadata:
     """``(row_req_id, row_kv_lens)`` of every prefill row, int32: what the NVFP4 sparse
     PA takes per row. Built once with the step's metadata and read by every sparse layer;
     None unless the KV cache is NVFP4 (``make_sparse_prefill_metadata(nvfp4_kv=True)``)."""
+    min_prefix_len: int = 0
 
 
 @dataclass
@@ -147,6 +148,7 @@ def make_sparse_prefill_metadata(
     num_prefills: int,
     num_prefill_tokens: int,
     num_idx_heads: int,
+    min_prefix_len: int = 0,
     n_valid_column_per_row_out: torch.Tensor | None = None,
     index_scorer: IndexScoreBuffers | None = None,
     nvfp4_kv: bool = False,
@@ -172,6 +174,7 @@ def make_sparse_prefill_metadata(
             if nvfp4_kv
             else None
         ),
+        min_prefix_len=min_prefix_len,
     )
     return MiniMaxM3SparseMetadata(
         seq_lens=seq_lens,
@@ -1483,6 +1486,25 @@ def minimax_m3_sparse_attn_decode_asm(
     )
 
 
+@functools.cache
+def _default_plan_budget(
+    device, kv_dtype, head_dim, block_size, query_group_size
+) -> int:
+    """The workgroup budget of aiter's default plan for this PA shape, asked once
+    per shape (imported on call: only gfx1250 asks, and FlyDSL is optional
+    elsewhere)."""
+    from aiter.ops.flydsl.pa_decode import pa_decode_default_workgroup_budget
+
+    return pa_decode_default_workgroup_budget(
+        device,
+        kv_dtype=kv_dtype,
+        head_dim=head_dim,
+        block_size=block_size,
+        query_length=1,
+        query_group_size=query_group_size,
+    )
+
+
 @torch.no_grad()
 def sparse_pa_per_row(
     q: torch.Tensor,  # [total_q, num_heads, head_dim==128]
@@ -1498,6 +1520,7 @@ def sparse_pa_per_row(
     plan_step_owner=None,
     plan_cache_owner=None,
     max_context_length: int | None = None,
+    dynamic_partition_plan: bool = False,
 ) -> None:
     """Run one sparse selection per row, on ASM where it pays and PA decode else.
 
@@ -1551,6 +1574,19 @@ def sparse_pa_per_row(
         num_seqs, num_kv_heads_view, max_context_length=max_context_length
     )
     context_partition_size = 256
+    use_dynamic_partition_plan = (
+        get_gfx_runtime() == "gfx1250"
+        and dynamic_partition_plan
+        and sparse_bt.shape[-1] * ASM_PAGE_SIZE > context_partition_size
+        and num_seqs
+        < _default_plan_budget(
+            q_view.device,
+            k_cache_view.dtype,
+            q_view.shape[-1],
+            k_cache_view.shape[3],
+            q_view.shape[1],
+        )
+    )
     # compute_type / scales follow the actual KV-cache dtype (this helper serves
     # both bf16 and fp8); the scale tensor collapses like the cache.
     is_fp8 = _is_fp8_kv_cache_tensor(k_cache)
@@ -1582,8 +1618,13 @@ def sparse_pa_per_row(
         ps=True,
         plan_step_owner=plan_step_owner,
         plan_cache_owner=plan_cache_owner,
-        # Bounded topk window per row: keep the static split cap.
-        plan_partition_cap=max_context_partition_num,
+        # Once every row's prefix covers the selected window, the selected
+        # lengths are flat instead of the cold prefill's causal ramp: the GPU
+        # planner spends its default capacity there. The decision reads only
+        # host values (the minimum prefix, the window), never a device length.
+        plan_partition_cap=(
+            None if use_dynamic_partition_plan else max_context_partition_num
+        ),
     )
 
 
@@ -1717,6 +1758,7 @@ def minimax_m3_sparse_attn_prefill_asm(
     block_page_stride: int = PAGES_PER_SPARSE_BLOCK,
     plan_step_owner=None,
     plan_cache_owner=None,
+    min_prefix_len: int = 0,
 ) -> None:
     """Block-sparse PREFILL via AITER ASM pa_fwd_asm, per-token-as-decode.
 
@@ -1780,4 +1822,8 @@ def minimax_m3_sparse_attn_prefill_asm(
         v_scale,
         plan_step_owner=plan_step_owner,
         plan_cache_owner=plan_cache_owner,
+        # Once every row starts beyond a full selected window, its sparse
+        # context is flat instead of the cold prefill's causal ramp. Both the
+        # minimum prefix and selected capacity are host-known.
+        dynamic_partition_plan=(min_prefix_len >= sparse_bt.shape[-1] * ASM_PAGE_SIZE),
     )
