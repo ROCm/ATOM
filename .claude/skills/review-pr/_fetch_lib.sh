@@ -33,15 +33,39 @@ replay_repo() {
   PROJECT_ROOT="$R"
 }
 
+# The run's attribute source into ATTR_SOURCE, as _scope.py decides it for every git call
+# whose answer .gitattributes can change (_scope.attr_source: the merge base of
+# pr_meta.json's base and head); empty when git cannot name it.
+attr_source() {  # reads WORK PROJECT_ROOT SKILLS_ROOT; sets ATTR_SOURCE
+  ATTR_SOURCE=$(python3 "$SKILLS_ROOT/review-pr/_scope.py" attr-source "$WORK" "$PROJECT_ROOT") \
+    || ATTR_SOURCE=""
+}
+
+# git in the project with the attributes of ATTR_SOURCE, never the checkout's: every
+# attribute-sensitive git call here goes through it.
+git_attr() {  # reads PROJECT_ROOT ATTR_SOURCE
+  git -C "$PROJECT_ROOT" --attr-source="${ATTR_SOURCE:?no attribute source: run attr_source}" "$@"
+}
+
+# A replay's pr.diff: git's diff from the merge base to the replayed head, every binary
+# change in it, at the merge base's attributes (_scope.pr_diff). An empty one fails.
+replay_diff() {  # reads WORK PROJECT_ROOT SKILLS_ROOT; writes $WORK/pr.diff
+  python3 "$SKILLS_ROOT/review-pr/_scope.py" pr-diff "$WORK" "$PROJECT_ROOT" > "$WORK/pr.diff"
+  [ -s "$WORK/pr.diff" ] || { echo "no diff between the merge base and the replayed head" >&2; return 1; }
+}
+
 # Whether the PR's head still merges into the merge target: git's own three-way merge of
 # the two commits (`merge-tree --write-tree`), whose exit code is the answer -- 0 clean,
 # 1 conflicted, anything else no answer. No working tree is read and no diff is applied,
-# so a binary file, a rename or the checkout this runs in cannot change it, and a live
-# review and a replay ask the same question. The fact goes to applies.json (run_one.sh
+# and the merge drivers come from the merge base's .gitattributes (git_attr), never the
+# checkout's (a PR's own `merge=union` there made a conflicting head merge cleanly,
+# hostile19): a binary file, a rename or the checkout this runs in cannot change it, and a
+# live review and a replay ask the same question. No attribute source is no answer. The
+# fact goes to applies.json (run_one.sh
 # and the reviewer read it there), with the merged tree git wrote when the merge is
 # clean (`merged_tree`, the first field of its -z output: triage.py symbols resolves
 # the PR's imports in it); its words, printed, are applies.txt.
-applies_check() {  # reads WORK PROJECT_ROOT BASE_SHA HEAD_SHA MERGE_SHA
+applies_check() {  # reads WORK PROJECT_ROOT BASE_SHA HEAD_SHA MERGE_SHA ATTR_SOURCE
   local rc=0 merged=0
   if [ -n "${MERGE_SHA:-}" ] \
      && git -C "$PROJECT_ROOT" merge-base --is-ancestor "$MERGE_SHA" "$BASE_SHA" 2>/dev/null; then
@@ -50,9 +74,11 @@ applies_check() {  # reads WORK PROJECT_ROOT BASE_SHA HEAD_SHA MERGE_SHA
   # git also exits 1 when it cannot read a commit, so both are shown to be commits first;
   # one that is not is no answer (2).
   : > "$WORK/merge_tree.out"
-  if git -C "$PROJECT_ROOT" cat-file -e "${BASE_SHA}^{commit}" 2>"$WORK/merge_tree.err" \
+  if [ -z "${ATTR_SOURCE:-}" ]; then
+    echo "no attribute source (the PR's merge base) is known" > "$WORK/merge_tree.err"; rc=2
+  elif git -C "$PROJECT_ROOT" cat-file -e "${BASE_SHA}^{commit}" 2>"$WORK/merge_tree.err" \
      && git -C "$PROJECT_ROOT" cat-file -e "${HEAD_SHA}^{commit}" 2>"$WORK/merge_tree.err"; then
-    git -C "$PROJECT_ROOT" merge-tree --write-tree --name-only --no-messages -z \
+    git_attr merge-tree --write-tree --name-only --no-messages -z \
       "$BASE_SHA" "$HEAD_SHA" > "$WORK/merge_tree.out" 2>"$WORK/merge_tree.err" || rc=$?
   else
     rc=2
@@ -118,6 +144,35 @@ triage_artifacts() {  # reads WORK SKILLS_ROOT PR_TITLE; after applies_check
     return 1
   fi
   "$t" symbols "$WORK/scope.json" "$WORK/applies.json" | tee "$WORK/symbols.txt"
+}
+
+# The reviews from GraphQL, which says whether a review's body was edited after it was
+# submitted and by whom (lastEditedAt, editor; the REST API says neither). _scope.py
+# counts the rounds from the bot's own reviews alone (author, commit and body); the
+# newest one's block holds the open findings, and an edited body holds none. The pages are
+# saved as GitHub sent them, one JSON array of pages (--slurp); _scope.py maps them to
+# reviews.jsonl (rows_from_graphql), and a page that is not the reviews connection, or a
+# last page with a next one, stops the run. Then the inline comments, from the REST API,
+# into review_comments.json (inline_comments prints them).
+pr_reviews() {  # reads WORK SKILLS_ROOT REPO PR
+  gh api graphql --paginate --slurp -F owner="${REPO%/*}" -F name="${REPO#*/}" -F number="$PR" -f query='
+    query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+      repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+        reviews(first: 100, after: $endCursor) {
+          pageInfo { hasNextPage endCursor }
+          nodes { id author { login } commit { oid } submittedAt state body
+                  lastEditedAt editor { login } } } } } }' \
+    > "$WORK/reviews_graphql.json"
+  python3 "$SKILLS_ROOT/review-pr/_scope.py" reviews "$WORK"
+  gh api --paginate "repos/$REPO/pulls/$PR/comments" --jq '.[]' \
+    | python3 -c 'import json,sys; print(json.dumps([json.loads(l) for l in sys.stdin if l.strip()]))' \
+    > "$WORK/review_comments.json"
+}
+
+# The inline comments, appended to comments.txt; a bot's are left out: GitHub's user.type
+# Bot, or this run's own login (_scope.inline_lines).
+inline_comments() {  # reads WORK SKILLS_ROOT
+  python3 "$SKILLS_ROOT/review-pr/_scope.py" inline "$WORK" >> "$WORK/comments.txt"
 }
 
 # GitHub's file list for the PR into pr_files.jsonl, whole or not at all; none at a

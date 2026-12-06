@@ -74,6 +74,35 @@ files_of() {  # <ATOM_REVIEW_HEAD or ''> -> whether gh was asked and pr_files.js
 }
 check "a replay asks GitHub for no file list" "$(files_of "$HEAD")" "gh:no list:no"
 check "a live review does" "$(files_of '')" "gh:asked list:yes"
+# The reviews and inline comments (pr_reviews, inline_comments), against gh as it answers:
+# the reviews' pages recorded from gh (testdata/reviews_graphql.json), one array with
+# --slurp and the pages one after another without it; the REST comments, one per line.
+# reviews.jsonl holds every page's reviews; the bot's own inline comment is left out.
+reviews_of() {  # -> reviews.jsonl's authors, then comments.txt's lines, or "failed"
+  local w; w=$(mktemp -d "$T/rv.XXXX")
+  { echo 'set -euo pipefail'
+    printf 'WORK=%s\nSKILLS_ROOT=%s\nREPO=o/r\nPR=1\nexport ATOM_BOT_LOGIN=aiter-bot\n' "$w" "$(dirname "$S")"
+    printf 'REC=%q\n' "$S/testdata/reviews_graphql.json"
+    cat <<'STUB'
+gh() {
+  case " $* " in
+    *" graphql --paginate --slurp "*) cat "$REC" ;;
+    *" graphql --paginate "*) python3 -c 'import json, sys; [print(json.dumps(p)) for p in json.load(open(sys.argv[1]))]' "$REC" ;;
+    *" repos/o/r/pulls/1/comments "*)
+      echo '{"user": {"login": "maint", "type": "User"}, "body": "fix x", "path": "a.py", "line": 3}'
+      echo '{"user": {"login": "aiter-bot", "type": "User"}, "body": "mine", "path": "a.py", "line": 4}' ;;
+    *) return 1 ;;
+  esac
+}
+STUB
+    printf '. %q\npr_reviews\ninline_comments\n' "$S/_fetch_lib.sh"
+  } | bash >/dev/null 2>&1 || { echo "failed"; return; }
+  python3 -c 'import json, sys; print(*[json.loads(l)["user"] for l in open(sys.argv[1])])' "$w/reviews.jsonl"
+  tr '\n' '|' < "$w/comments.txt"
+}
+check "pr_reviews reads every page gh slurps, and inline_comments leaves the bot's own out" \
+  "$(reviews_of)" "copilot-pull-request-reviewer valar-cop valarLip
+[INLINE maint] a.py:3|  fix x|"
 
 # Whether the PR still merges into its merge target is git's own merge of the two commits
 # (applies_check), the same question live and in a replay: a binary file the diff text
@@ -89,13 +118,20 @@ QCONF=$(g "$Q" rev-parse HEAD)
 g "$Q" checkout -q main; g "$Q" merge -q --no-ff -m merged pr; QM=$(g "$Q" rev-parse HEAD)
 g "$Q" commit -q --allow-empty -m after; QAFTER=$(g "$Q" rev-parse HEAD)
 printf 'junk\n' > "$Q/t.py"   # the checkout's working tree, dirty: it must not matter
-applies_of() {  # <base> <head> [merge commit] -> applies.json's applies and merged_into_base
+# applies_check as fetch.sh runs it: pr_meta.json names the PR's base and head, and
+# attr_source takes the run's attribute source from it (_scope.attr_source).
+check_prelude() {  # <work> <repo> <base> <head> <merge commit> -> the script's first lines
+  printf '{"baseRefOid": "%s", "headRefOid": "%s"}' "$3" "$4" > "$1/pr_meta.json"
+  printf 'WORK=%s\nPROJECT_ROOT=%s\nSKILLS_ROOT=%s\nBASE_SHA=%s\nHEAD_SHA=%s\nMERGE_SHA=%s\n' \
+    "$1" "$2" "$(dirname "$S")" "$3" "$4" "$5"
+  printf '. %q\nattr_source\n' "$S/_fetch_lib.sh"
+}
+applies_in() {  # <repo> <base> <head> [merge commit] -> applies.json's applies and merged_into_base
   local w; w=$(mktemp -d "$T/ap.XXXX")
-  { printf 'WORK=%s\nPROJECT_ROOT=%s\nBASE_SHA=%s\nHEAD_SHA=%s\nMERGE_SHA=%s\n' "$w" "$Q" "$1" "$2" "${3:-}"
-    printf '. %q\napplies_check >/dev/null\n' "$S/_fetch_lib.sh"
-  } | bash
+  { check_prelude "$w" "$1" "$2" "$3" "${4:-}"; echo 'applies_check >/dev/null'; } | bash
   python3 -c 'import json, sys; f = json.load(open(sys.argv[1])); print(f["applies"], f["merged_into_base"])' "$w/applies.json"
 }
+applies_of() { applies_in "$Q" "$@"; }
 check "a head that merges cleanly, a binary change and a dirty checkout notwithstanding, applies" \
   "$(applies_of "$QCLEAN" "$QPR")" "True False"
 check "a head that conflicts with the merge target is stale" "$(applies_of "$QCONF" "$QPR")" "False False"
@@ -103,11 +139,32 @@ check "a commit git cannot read is no answer, not stale" \
   "$(applies_of "$QCLEAN" eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee)" "None False"
 check "a PR already merged into the merge target applies, and says it is merged" \
   "$(applies_of "$QAFTER" "$QPR" "$QM")" "True True"
+# hostile19: the PR adds `*.cpp merge=union` and is checked out; its line conflicts with
+# the merge target's. The merge drivers are the merge base's: still stale.
+U="$T/union"; mkdir -p "$U"; g "$U" init -q -b main
+printf 'a\nb\nc\n' > "$U/k.cpp"; g "$U" add -A; g "$U" commit -q -m base
+g "$U" checkout -q -b pr; printf 'a\nP\nc\n' > "$U/k.cpp"; printf '*.cpp merge=union\n' > "$U/.gitattributes"
+g "$U" add -A; g "$U" commit -q -m pr; UPR=$(g "$U" rev-parse HEAD)
+g "$U" checkout -q main; printf 'a\nM\nc\n' > "$U/k.cpp"; g "$U" commit -q -am main; UMAIN=$(g "$U" rev-parse HEAD)
+g "$U" checkout -q pr
+check "a PR's own merge=union, checked out, does not make a conflicting head apply" \
+  "$(applies_in "$U" "$UMAIN" "$UPR")" "False False"
+# A replay's pr.diff (replay_diff): git's diff from the merge base at its attributes, so
+# the PR's own `*.cpp -diff`, checked out, leaves its C++ change text; no change fails.
+g "$U" checkout -q pr; printf '*.cpp -diff\n' > "$U/.gitattributes"; g "$U" commit -q -am nodiff
+UND=$(g "$U" rev-parse HEAD); UBASE=$(g "$U" merge-base main pr)
+replay_diff_of() {  # <base> <head> -> the diff's line for k.cpp's change, or the exit code
+  local w; w=$(mktemp -d "$T/rd.XXXX")
+  printf '{"baseRefOid": "%s", "headRefOid": "%s"}' "$1" "$2" > "$w/pr_meta.json"
+  { printf 'WORK=%s\nPROJECT_ROOT=%s\nSKILLS_ROOT=%s\n' "$w" "$U" "$(dirname "$S")"
+    printf '. %q\nreplay_diff\n' "$S/_fetch_lib.sh"; } | bash 2>/dev/null || { echo "rc=$?"; return; }
+  grep -E '^\+P$|^Binary' "$w/pr.diff"
+}
+check "a replay's pr.diff reads the merge base's attributes" "$(replay_diff_of "$UBASE" "$UND")" "+P"
+check "a replay with no change fails" "$(replay_diff_of "$UBASE" "$UBASE")" "rc=1"
 merged_tree_of() {  # <base> <head> -> the type git gives applies.json's merged_tree, or None
   local w; w=$(mktemp -d "$T/mt.XXXX")
-  { printf 'WORK=%s\nPROJECT_ROOT=%s\nBASE_SHA=%s\nHEAD_SHA=%s\nMERGE_SHA=\n' "$w" "$Q" "$1" "$2"
-    printf '. %q\napplies_check >/dev/null\n' "$S/_fetch_lib.sh"
-  } | bash
+  { check_prelude "$w" "$Q" "$1" "$2" ""; echo 'applies_check >/dev/null'; } | bash
   python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["merged_tree"])' "$w/applies.json" \
     | { read -r t; [ "$t" = None ] && echo None || git -C "$Q" cat-file -t "$t"; }
 }
@@ -115,9 +172,9 @@ check "a clean merge records git's merged tree" "$(merged_tree_of "$QCLEAN" "$QP
 check "a conflict records none" "$(merged_tree_of "$QCONF" "$QPR")" "None"
 stubbed_tree_of() {  # <git stand-in for merge-tree, as a shell function body> -> merged_tree's type
   local w; w=$(mktemp -d "$T/ms.XXXX")
-  { printf 'WORK=%s\nPROJECT_ROOT=%s\nBASE_SHA=%s\nHEAD_SHA=%s\nMERGE_SHA=\n' "$w" "$Q" "$QCLEAN" "$QPR"
+  { check_prelude "$w" "$Q" "$QCLEAN" "$QPR" ""
     printf 'git() { case " $* " in *" merge-tree "*) %s ;; *) command git "$@" ;; esac; }\n' "$1"
-    printf '. %q\napplies_check >/dev/null\n' "$S/_fetch_lib.sh"
+    echo 'applies_check >/dev/null'
   } | bash
   python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["merged_tree"])' "$w/applies.json" \
     | { read -r t; [ "$t" = None ] && echo None || git -C "$Q" cat-file -t "$t"; }

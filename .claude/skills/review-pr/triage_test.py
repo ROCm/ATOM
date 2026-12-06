@@ -36,7 +36,8 @@ def hostile(tmp_path):
         "set -euo pipefail\n"
         f"WORK={work}\nPROJECT_ROOT={tmp_path / 'pr' / 'repo'}\nSKILLS_ROOT={HERE.parent}\n"
         f"BASE_SHA={meta['baseRefOid']}\nHEAD_SHA={meta['headRefOid']}\nPR_TITLE=t\n"
-        f". {HERE / '_fetch_lib.sh'}\napplies_check > /dev/null\ntriage_artifacts > /dev/null\n"
+        f". {HERE / '_fetch_lib.sh'}\nattr_source\napplies_check > /dev/null\n"
+        "triage_artifacts > /dev/null\n"
     )
 
     def run():

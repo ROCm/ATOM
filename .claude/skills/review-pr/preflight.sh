@@ -3,18 +3,42 @@
 # environment a PR review needs is present. All green = atom-bot review runs end to end
 # on trigger. Fix any red per its hint. Read-only, changes nothing.
 #   bash .claude/skills/review-pr/preflight.sh
+#   bash .claude/skills/review-pr/preflight.sh --runtime   # the [runtime] checks alone
 # Run it as the same user the runner runs as (claude-glm config is per-user).
 set -uo pipefail
 S="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # the review-pr skill dir
+ok=0; bad=0
+chk() { if eval "$2" >/dev/null 2>&1; then echo "  ✅ $1"; ok=$((ok+1)); else echo "  ❌ $1 — $3"; bad=$((bad+1)); fi; }
+# The tools a run calls, each run as a run calls it, not read from --help. The selftest
+# workflow runs these alone on its runner (--runtime).
+runtime_checks() {
+  chk "python3 available" "command -v python3" "install python3"
+  chk "git available" "command -v git" "install git"
+  chk "git merges two commits without a worktree (merge-tree --write-tree, git 2.38+)" \
+      "git -C '$S' merge-tree --write-tree HEAD HEAD" \
+      "fetch.sh decides whether a PR still merges into its base with git merge-tree --write-tree: install git 2.38 or later"
+  # Every attribute-sensitive git call (_scope.git_at, _fetch_lib.sh git_attr) passes it.
+  chk "git reads attributes from a commit (--attr-source, git 2.41+)" \
+      "git -C '$S' --attr-source=HEAD diff --numstat HEAD HEAD" \
+      "_scope.py and fetch.sh read .gitattributes from the merge base (git --attr-source): install git 2.41 or later (RUNNER-SETUP.md)"
+  chk "curl available" "command -v curl" "install curl"
+  chk "gh available" "command -v gh" "install GitHub CLI (gh) — fetch.sh Step 1 calls it"
+  chk "gh knows baseRefOid (recent enough)" "gh pr view --help 2>&1 | grep -q baseRefOid" "gh too old: 'gh pr view --json ...,baseRefOid' fails and fetch.sh aborts at Step 1 (seen on gh 2.23.0). Install a current gh (>= 2.24)."
+  chk "gh pages into one JSON array (api --paginate --slurp)" \
+      "gh api --paginate --slurp rate_limit" \
+      "fetch.sh reads the PR's reviews with gh api graphql --paginate --slurp: install a gh that has --slurp (RUNNER-SETUP.md)"
+}
+if [ "${1:-}" = --runtime ]; then
+  runtime_checks
+  [ "$bad" -eq 0 ]; exit
+fi
 # The sandbox it opens below is in a run's slice, as a review's are: so this runs as a
 # run (_run.sh) wherever one starts (a scope of the user manager). Where none does, the sandbox lines are
 # red, as they must be, and say why.
 if [ -z "${REVIEW_PR_RUN:-}" ] && systemd-run --user --scope --quiet --collect -- true >/dev/null 2>&1; then
   exec bash "$S/_run.sh" bash "$S/preflight.sh" "$@"
 fi
-ok=0; bad=0
 . "$S/_run_lib.sh"   # preflight_prompts, and the sandbox _sandbox.sh builds
-chk() { if eval "$2" >/dev/null 2>&1; then echo "  ✅ $1"; ok=$((ok+1)); else echo "  ❌ $1 — $3"; bad=$((bad+1)); fi; }
 
 echo "=== atom-review-bot runner preflight (user=$(whoami)) ==="
 
@@ -39,24 +63,7 @@ else
 fi
 
 echo "[runtime]"
-chk "python3 available" "command -v python3" "install python3"
-chk "git available" "command -v git" "install git"
-chk "git merges two commits without a worktree (merge-tree --write-tree, git 2.38+)" \
-    "git -C '$S' merge-tree --write-tree HEAD HEAD" \
-    "fetch.sh decides whether a PR still merges into its base with git merge-tree --write-tree: install git 2.38 or later"
-# Run, not read from --help: the two commands _scope.py runs, on this checkout's HEAD.
-chk "git reads attributes from a commit (check-attr --source)" \
-    "git -C '$S' check-attr --source=HEAD review-depth -- x" \
-    "_scope.py reads review-depth at the merge base with git check-attr --source: install a git that has it (RUNNER-SETUP.md)"
-chk "git diffs with a commit's attributes (--attr-source)" \
-    "git -C '$S' --attr-source=HEAD diff --numstat HEAD HEAD" \
-    "_scope.py and fetch.sh read numstat with the merge base's attributes (git --attr-source): install a git that has it (RUNNER-SETUP.md)"
-chk "curl available" "command -v curl" "install curl"
-chk "gh available" "command -v gh" "install GitHub CLI (gh) — fetch.sh Step 1 calls it"
-chk "gh knows baseRefOid (recent enough)" "gh pr view --help 2>&1 | grep -q baseRefOid" "gh too old: 'gh pr view --json ...,baseRefOid' fails and fetch.sh aborts at Step 1 (seen on gh 2.23.0). Install a current gh (>= 2.24)."
-chk "gh pages into one JSON array (api --paginate --slurp)" \
-    "gh api --paginate --slurp rate_limit" \
-    "fetch.sh reads the PR's reviews with gh api graphql --paginate --slurp: install a gh that has --slurp (RUNNER-SETUP.md)"
+runtime_checks
 
 echo "[headless agent + model endpoint]"
 if [ -n "${ATOM_REVIEW_AGENT:-}" ]; then

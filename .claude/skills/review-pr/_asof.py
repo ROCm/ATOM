@@ -146,7 +146,7 @@ def rewrite(work, raw, head, root, tip):
         c["node_id"] for c in kept(read_jsonl(raw / ISSUE), "updated_at", limit)
     }
     base = base_at(root, tip, limit, (meta.get("mergeCommit") or {}).get("oid"))
-    mbase = _scope.git(root, "merge-base", base, head).decode().strip()
+    mbase = _scope.attr_source(root, {"baseRefOid": base, "headRefOid": head})
     cutoff = datetime.datetime.fromtimestamp(limit, datetime.timezone.utc).isoformat()
     # Whether the PR's head moved after this one: a fact, not the later head's sha.
     later = meta.get("headRefOid") != head
@@ -159,7 +159,7 @@ def rewrite(work, raw, head, root, tip):
         mergedAt=None,
         mergeCommit=None,
         labels=[],
-        files=[{"path": n} for n in sorted(_scope.names(root, mbase, head))],
+        files=[{"path": n} for n in sorted(_scope.names(root, mbase, mbase, head))],
         reviews=[r for r in reviews if not r.get("includesCreatedEdit")],
         comments=[c for c in meta.get("comments") or [] if c.get("id") in comments],
         asOf={"cutoff": cutoff, "body": how, "base": base, "later_head": later},

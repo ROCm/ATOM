@@ -96,6 +96,13 @@ jobs:
           echo "SKILL.md is $n lines"
           [ "$n" -le 505 ] || { echo "::error::SKILL.md is $n lines, budget is 505"; exit 1; }
 
+      # The git and gh forms a run calls (merge-tree --write-tree, --attr-source,
+      # api --paginate --slurp), run as preflight.sh runs them on a runner.
+      - name: preflight's runtime checks hold
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .claude/skills/review-pr/preflight.sh --runtime
+
       - name: run_one.sh guards hold
         run: bash .claude/skills/review-pr/selftest.sh
 

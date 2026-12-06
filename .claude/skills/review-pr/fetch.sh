@@ -9,7 +9,7 @@
 # step of the skill names artifacts inside it.
 
 set -euo pipefail
-. "$(dirname "${BASH_SOURCE[0]}")/_fetch_lib.sh"   # replay_repo, pr_file_list, applies_check
+. "$(dirname "${BASH_SOURCE[0]}")/_fetch_lib.sh"   # replay_repo, replay_diff, pr_file_list, attr_source, applies_check, ...
 
 # Per-invocation scratch dir. Fixed /tmp paths collide: two reviews running at once
 # overwrite each other's pr.diff between the write and the read, and the second review
@@ -50,26 +50,8 @@ gh pr view "$PR" --repo "$REPO" \
   --json title,body,number,labels,files,author,reviews,comments,baseRefName,baseRefOid,headRefOid,state,mergedAt,mergeCommit \
   > "$WORK/pr_meta.json"
 
-# The reviews from GraphQL, which says whether a review's body was edited after it was
-# submitted and by whom (lastEditedAt, editor; the REST API says neither). _scope.py
-# counts the rounds from the bot's own reviews alone (author, commit and body); the
-# newest one's block holds the open findings, and an edited body holds none. The pages are
-# saved as GitHub sent them, one JSON array of pages (--slurp); _scope.py maps them to
-# reviews.jsonl (rows_from_graphql), and a page that is not the reviews connection, or a
-# last page with a next one, stops the run.
-# The inline comments, from the REST API, are printed further down.
-gh api graphql --paginate --slurp -F owner="${REPO%/*}" -F name="${REPO#*/}" -F number="$PR" -f query='
-  query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
-    repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-      reviews(first: 100, after: $endCursor) {
-        pageInfo { hasNextPage endCursor }
-        nodes { id author { login } commit { oid } submittedAt state body
-                lastEditedAt editor { login } } } } } }' \
-  > "$WORK/reviews_graphql.json"
-python3 "$SKILLS_ROOT/review-pr/_scope.py" reviews "$WORK"
-gh api --paginate "repos/$REPO/pulls/$PR/comments" --jq '.[]' \
-  | python3 -c 'import json,sys; print(json.dumps([json.loads(l) for l in sys.stdin if l.strip()]))' \
-  > "$WORK/review_comments.json"
+# The reviews (reviews.jsonl) and the inline comments (review_comments.json): pr_reviews.
+pr_reviews
 
 # The base branch, by name, for the API path of its tip (a replay's, below, and today's).
 BASE_REF=$(python3 -c \
@@ -138,12 +120,8 @@ if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
   rm -rf "$RAW"
   AS_OF_BASE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["baseRefOid"])' \
     "$WORK/pr_meta.json")
-  MB=$(git -C "$PROJECT_ROOT" merge-base "$AS_OF_BASE" "$ATOM_REVIEW_HEAD")
-  # --binary: a binary file's change is in the diff, as git applies it. Attributes from
-  # the merge base's tree, as _scope.facts reads them, never the checkout's.
-  git -C "$PROJECT_ROOT" --attr-source="$MB" diff --no-ext-diff --no-textconv --binary -M "$MB" \
-    "$ATOM_REVIEW_HEAD" > "$WORK/pr.diff"
-  [ -s "$WORK/pr.diff" ] || { echo "no diff between $MB and $ATOM_REVIEW_HEAD" >&2; exit 1; }
+  # pr.diff: git's, from the merge base to the replayed head (replay_diff).
+  replay_diff
   # From here on every git command, and every agent (run_one.sh), works in a repository
   # holding only what the head and the base tip of that time reach (and, fetched below,
   # the heads the kept reviews read): a fresh `git init`, fetched from two temporary refs,
@@ -301,8 +279,7 @@ if [ "${REVIEW_OMIT_INLINE_COMMENTS:-0}" = 1 ]; then
     echo "  measurement, not a production review: it may repeat points already made."
   } >> "$WORK/comments.txt"
 else
-  # A bot's are left out: GitHub's user.type Bot, or this run's own login (_scope.inline_lines).
-  python3 "$SKILLS_ROOT/review-pr/_scope.py" inline "$WORK" >> "$WORK/comments.txt"
+  inline_comments
 fi
 
 # How a finding can be confirmed on this repo, so an action clause can name a check
@@ -357,7 +334,8 @@ fi
 
 # Whether the PR still merges into the branch it targets. Free, and nothing else asks:
 # aiter#2478 is five months old, both hunks conflict, and the review found that only by
-# thinking to run this.
+# thinking to run this. Its merge drivers are the merge base's (attr_source, git_attr).
+attr_source
 applies_check | tee "$WORK/applies.txt"
 
 # Which rule families the PR's files trigger, those rules' bodies, and the imports it

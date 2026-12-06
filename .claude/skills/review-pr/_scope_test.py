@@ -265,10 +265,23 @@ def test_numstat_reads_a_rename_entry():
     assert _scope.numstat(raw) == want
 
 
-def test_name_status_reads_a_rename_entry():
-    raw = b"M\x00a.py\x00R087\x00old.txt\x00new.txt\x00D\x00gone.py\x00"
-    want = {"a.py": "M", "new.txt": "R", "gone.py": "D"}
-    assert _scope.name_status(raw) == want
+def test_changes_reads_raw_and_numstat_records_of_one_diff():
+    """`git diff --raw --numstat -z`: a raw record per path (a rename's with its two
+    paths), then a numstat record per path; a path in one part alone is refused."""
+    raw = (
+        b":100644 100644 aaaaaaa bbbbbbb M\x00a.py\x00"
+        b":100644 100644 ccccccc ddddddd R087\x00old.txt\x00new.txt\x00"
+        b":100644 000000 eeeeeee 0000000 D\x00gone.py\x00"
+        b"1\t2\ta.py\x003\t0\t\x00old.txt\x00new.txt\x000\t1\tgone.py\x00"
+    )
+    want = {
+        "a.py": ("M", 1, 2, False),
+        "new.txt": ("R", 3, 0, False),
+        "gone.py": ("D", 0, 1, False),
+    }
+    assert _scope.changes(raw) == want
+    with pytest.raises(_scope.ScopeError):
+        _scope.changes(raw.replace(b"0\t1\tgone.py\x00", b""))
 
 
 def review(head, body, user="aiter-bot", assoc="NONE", at="2026-12-01T00:00:00Z"):
@@ -627,6 +640,51 @@ def test_the_review_depth_attribute_is_the_merge_bases(tmp_path):
     assert got == want
 
 
+def test_a_renames_status_and_counts_are_read_at_one_attribute_source(tmp_path):
+    """hostile19 r5: a rename whose two sides differ in line endings, with the PR's
+    `*.cpp -diff` checked out. Status and counts both come from one git diff at the merge
+    base's attributes: R, 10 and 10, never D and A beside a rename's counts."""
+    root, work = tmp_path / "repo", tmp_path / "work"
+    root.mkdir()
+    work.mkdir()
+    run(root, "init", "-q")
+    lines = [f"int value_{i} = {i};" for i in range(1, 11)]
+    attrs = "*.csv review-depth=data\n"
+    crlf = "".join(f"{x}\r\n" for x in lines)
+    base = commit(root, {".gitattributes": attrs, "k.cpp": crlf})
+    run(root, "rm", "-q", "k.cpp")
+    lf = "".join(f"{x}\n" for x in lines)
+    head = commit(root, {".gitattributes": attrs + "*.cpp -diff\n", "k2.cpp": lf})
+    meta = {"number": 7, "baseRefOid": base, "headRefOid": head}
+    meta["asOf"] = {"cutoff": "2026-12-01T00:00:00+00:00", "later_head": False}
+    (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    (work / "pr.diff").write_bytes(_scope.pr_diff(root, meta))
+    _head, _mbase, files, bad = _scope.facts(work, root)
+    assert files["k2.cpp"] == ("R", 10, 10, False) and "k.cpp" not in files
+    assert bad == []
+
+
+def test_every_diff_facts_reads_names_the_merge_base_as_attribute_source(
+    pr, monkeypatch
+):
+    """facts' git calls that read attributes (the diff and pr.diff's numstat) go through
+    git_at, whose first argument is the merge base."""
+    root, work = pr
+    seen = []
+    real = _scope.git_at
+    monkeypatch.setattr(
+        _scope,
+        "git_at",
+        lambda r, src, *a, **k: seen.append((src, a[0])) or real(r, src, *a, **k),
+    )
+    _scope.facts(work, root)
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    mbase = (
+        run(root, "merge-base", meta["baseRefOid"], meta["headRefOid"]).decode().strip()
+    )
+    assert seen == [(mbase, "diff"), (mbase, "apply")]
+
+
 @pytest.mark.parametrize(
     "text",
     [None, '{"user": "aiter-bot"}\n{not json\n', '{"user": "aiter-bot"}\n[1]\n'],
@@ -726,6 +784,19 @@ def test_rows_from_graphql_refuses_a_cut_or_foreign_output():
     ):
         with pytest.raises(_scope.ScopeError):
             _scope.rows_from_graphql(bad)
+
+
+@pytest.mark.parametrize("last", [None, "missing"], ids=["null", "missing"])
+def test_a_last_page_that_does_not_say_it_is_last_is_refused(last):
+    """Only hasNextPage false ends the pages: null, or no hasNextPage at all, is a cut
+    list (ScopeError), never the whole one."""
+    final = page([node(1, "aiter-bot")], last)
+    if last == "missing":
+        del final["data"]["repository"]["pullRequest"]["reviews"]["pageInfo"][
+            "hasNextPage"
+        ]
+    with pytest.raises(_scope.ScopeError):
+        _scope.rows_from_graphql(json.dumps([final]))
 
 
 def test_fetch_saves_reviews_jsonl_from_the_raw_pages(tmp_path):

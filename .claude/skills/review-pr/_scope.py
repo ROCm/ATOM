@@ -8,9 +8,11 @@ Three lists of the PR's files, each from a structured source, must agree, path b
 path, on (status, additions, deletions):
 
 - GitHub's `pulls/N/files`, fetched by fetch.sh into pr_files.jsonl;
-- `git diff --numstat -z` and `--name-status -z` from the merge base of
-  pr_meta.json's baseRefOid and headRefOid to that head;
+- one `git diff --raw --numstat -z` from the merge base of pr_meta.json's baseRefOid
+  and headRefOid to that head (status and counts from one rename detection);
 - `git apply --numstat -z` of pr.diff, the text the reviewer read.
+
+Each reads .gitattributes from the merge base (attr_source, git_at), never the checkout.
 
 At a head given explicitly (ATOM_REVIEW_HEAD, an eval case's historical head:
 pr_meta.json carries `asOf`) GitHub's list would be the PR's current head's, so fetch.sh
@@ -42,7 +44,7 @@ review by that login carries no valid block, the round reviews the whole diff an
 carries nothing over, never an older review's list; when the last reviewed head is no
 longer fetchable, it reviews the whole diff. The Scope line says which.
 
-The PR's files are git's: `--numstat -z` and `--name-status -z` name every path as
+The PR's files are git's: `--raw --numstat -z` names every path as
 git stores it, a space or a non-ASCII byte included. scope.json carries that list
 (`files`: path -> status, additions, deletions, whether git reads it as binary, and its
 `review-depth` attribute at the merge base), and it is the run's one list of the
@@ -111,17 +113,49 @@ def git(root, *args, stdin=None):
         raise ScopeError(str(exc)) from exc
 
 
+def attr_source(root, meta):
+    """The run's one attribute source: the merge base of pr_meta.json's baseRefOid and
+    headRefOid. Every git call whose answer .gitattributes can change -- a diff (binary,
+    renames), a merge (merge drivers), an apply, check-attr -- reads them from this
+    commit's tree through git_at (Python) or git_attr (_fetch_lib.sh, which asks this
+    function), never from the checkout's, which holds whichever commit is checked out:
+    a PR's own `*.cpp -diff` or `merge=union` there would change the answer."""
+    head, base = meta.get("headRefOid") or "", meta.get("baseRefOid") or ""
+    if not head or not base:
+        raise ScopeError("pr_meta.json carries no headRefOid or baseRefOid")
+    return git(root, "merge-base", base, head).decode().strip()
+
+
+def git_at(root, source, *args, stdin=None):
+    """stdout of git in `root` with the .gitattributes of commit `source` (attr_source)."""
+    return git(root, f"--attr-source={source}", *args, stdin=stdin)
+
+
+# The diff the reviewer reads (pr.diff) and the one facts() counts: the same options.
+DIFF_OPTS = ("--no-ext-diff", "--no-textconv", "--diff-algorithm=myers", "-M")
+
+
+def pr_diff(root, meta):
+    """git's diff from the merge base to pr_meta.json's head, with every binary change
+    in it (`--binary`): a replay's pr.diff (fetch.sh replay_diff)."""
+    source = attr_source(root, meta)
+    return git_at(
+        root, source, "diff", *DIFF_OPTS, "--binary", source, meta["headRefOid"]
+    )
+
+
 def fields(raw):
     """The NUL-separated fields of a `-z` output."""
     out = raw.decode("utf-8", "surrogateescape").split("\0")
     return out[:-1] if out and out[-1] == "" else out
 
 
-def numstat(raw):
-    """{path: (additions, deletions, binary)} from `--numstat -z`; a rename's entry has
-    an empty path followed by its source and destination fields. A file git counts no
-    lines of (`-`) is binary, its counts 0, as GitHub reports them."""
-    out, f, i = {}, fields(raw), 0
+def numstat_fields(f):
+    """{path: (additions, deletions, binary)} from the fields of `--numstat -z`; a
+    rename's entry has an empty path followed by its source and destination fields. A
+    file git counts no lines of (`-`) is binary, its counts 0, as GitHub reports them.
+    """
+    out, i = {}, 0
     while i < len(f):
         add, dele, path = f[i].split("\t", 2)
         if not path:
@@ -132,27 +166,40 @@ def numstat(raw):
     return out
 
 
+def numstat(raw):
+    """numstat_fields of a `--numstat -z` output (git apply's)."""
+    return numstat_fields(fields(raw))
+
+
+def changes(raw):
+    """{path: (status letter, additions, deletions, binary)} from ONE `git diff --raw
+    --numstat -z`: its raw records first (`:<modes> <oids> <status>`, then the path, or a
+    rename's or copy's source and destination), then its numstat records, so a path's
+    status and counts come from one rename detection. A path in one part and not the
+    other is ScopeError."""
+    f, i, status = fields(raw), 0, {}
+    while i < len(f) and f[i].startswith(":"):
+        letter = f[i].split(" ")[4][0]
+        two = letter in "RC"
+        status[f[i + 2] if two else f[i + 1]] = letter
+        i += 3 if two else 2
+    counts = numstat_fields(f[i:])
+    if set(counts) != set(status):
+        raise ScopeError("git diff --raw --numstat named different paths in its parts")
+    return {p: (status[p], *counts[p]) for p in counts}
+
+
 def depth_attrs(root, rev, paths):
-    """{path: its REVIEW_DEPTH attribute} as `git check-attr -z --source` reads it from
-    the .gitattributes files of the tree of `rev` (`unspecified` where none sets it):
-    the repository declares which of its files are data, not this skill."""
+    """{path: its REVIEW_DEPTH attribute} as `git check-attr -z` reads it from the
+    .gitattributes files of the tree of `rev` (git_at; `unspecified` where none sets
+    it): the repository declares which of its files are data, not this skill."""
     if not paths:
         return {}
-    raw = git(root, "check-attr", "-z", f"--source={rev}", REVIEW_DEPTH, "--", *paths)
+    raw = git_at(root, rev, "check-attr", "-z", REVIEW_DEPTH, "--", *paths)
     f = fields(raw)
     if len(f) % 3:
         raise ScopeError(f"git check-attr printed {len(f)} fields, not path triples")
     return {f[i]: f[i + 2] for i in range(0, len(f), 3)}
-
-
-def name_status(raw):
-    """{path: status letter} from `--name-status -z`."""
-    out, f, i = {}, fields(raw), 0
-    while i < len(f):
-        two = f[i][0] in "RC"
-        out[f[i + 2] if two else f[i + 1]] = f[i][0]
-        i += 3 if two else 2
-    return out
 
 
 def entry(root, rev, path):
@@ -220,20 +267,13 @@ def facts(work, root):
     disagreements)."""
     work = pathlib.Path(work)
     meta, github = read_meta(work)
-    head, base = meta.get("headRefOid") or "", meta.get("baseRefOid") or ""
-    if not head or not base:
-        raise ScopeError("pr_meta.json carries no headRefOid or baseRefOid")
-    mbase = git(root, "merge-base", base, head).decode().strip()
-    opts = ("--no-ext-diff", "--no-textconv", "--diff-algorithm=myers", "-M", "-z")
-    # Attributes from the merge base's tree, never the checkout's: a PR's own
-    # .gitattributes (`*.cpp -diff`) in a worktree at its head would make its code
-    # binary (hostile18).
-    at_base = f"--attr-source={mbase}"
-    counts = numstat(git(root, at_base, "diff", "--numstat", *opts, mbase, head))
-    status = name_status(git(root, "diff", "--name-status", *opts, mbase, head))
+    mbase, head = attr_source(root, meta), meta["headRefOid"]
+    raw = git_at(
+        root, mbase, "diff", "--raw", "--numstat", "-z", *DIFF_OPTS, mbase, head
+    )
+    ours = changes(raw)
     diff = (work / "pr.diff").read_bytes()
-    read = numstat(git(root, "apply", "--numstat", "-z", "-", stdin=diff))
-    ours = {p: (status.get(p), *counts[p]) for p in counts}
+    read = numstat(git_at(root, mbase, "apply", "--numstat", "-z", "-", stdin=diff))
     return head, mbase, ours, disagreements(ours, read, github)
 
 
@@ -412,25 +452,26 @@ def prior_open(meta, rows):
     ]
 
 
-def names(root, *revs):
-    return set(fields(git(root, "diff", "--name-only", "-z", *revs)))
+def names(root, source, *revs):
+    """The paths git diff names between `revs`, at the attributes of `source`."""
+    return set(fields(git_at(root, source, "diff", "--name-only", "-z", *revs)))
 
 
-def delta_files(root, info, head):
+def delta_files(root, source, info, head):
     """The files this round's delta touches: changed between the last reviewed head
     and this one, and in the PR at either head."""
-    moved = names(root, info["old_head"], head)
-    pr = names(root, info["new_base"], head) | names(
-        root, info["old_base"], info["old_head"]
+    moved = names(root, source, info["old_head"], head)
+    pr = names(root, source, info["new_base"], head) | names(
+        root, source, info["old_base"], info["old_head"]
     )
     return sorted(moved & pr)
 
 
-def range_diff(root, info, head):
+def range_diff(root, source, info, head):
     """git range-diff of the last reviewed head against this one."""
     old = f"{info['old_base']}..{info['old_head']}"
     new = f"{info['new_base']}..{head}"
-    return git(root, "range-diff", "--no-color", old, new)
+    return git_at(root, source, "range-diff", "--no-color", old, new)
 
 
 def round_words(info, head):
@@ -507,8 +548,9 @@ def record(work, root):
     info, delta = round_of(meta, rows, root), None
     if info["round"] > 1 and not info.get("gone") and not info.get("reset"):
         try:
-            (work / RANGE_DIFF).write_bytes(range_diff(root, info, meta["headRefOid"]))
-            delta = delta_files(root, info, meta["headRefOid"])
+            source, head = attr_source(root, meta), meta["headRefOid"]
+            (work / RANGE_DIFF).write_bytes(range_diff(root, source, info, head))
+            delta = delta_files(root, source, info, head)
         except ScopeError as exc:
             info["gone"] = True
             print(f"note: {exc}; this round reviews the whole diff", file=sys.stderr)
@@ -611,8 +653,26 @@ def print_inline(work):
     return 0
 
 
+def meta_git(name, work, root):
+    """fetch.sh's `attr-source` (attr_source, printed) and `pr-diff` (pr_diff, written to
+    stdout) of the PR in WORK's pr_meta.json."""
+    try:
+        meta = json.loads((pathlib.Path(work) / "pr_meta.json").read_text("utf-8"))
+        if name == "attr-source":
+            print(attr_source(root, meta))
+        else:
+            sys.stdout.buffer.write(pr_diff(root, meta))
+    except (OSError, ValueError, ScopeError) as exc:
+        print(f"{name}: {exc}", file=sys.stderr)
+        return 3
+    return 0
+
+
 def main(argv):
-    """reviews <work> | record <work> <root> | head-images <work> <dest> | inline <work>."""
+    """reviews <work> | record <work> <root> | head-images <work> <dest> | inline <work>
+    | attr-source <work> <root> | pr-diff <work> <root>."""
+    if len(argv) == 3 and argv[0] in ("attr-source", "pr-diff"):
+        return meta_git(*argv)
     if len(argv) == 2 and argv[0] == "inline":
         try:
             return print_inline(argv[1])

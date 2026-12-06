@@ -3,6 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """validate_pr.sh's CLI errors: exit 2 and no report, before anything runs (SKILL.md)."""
 
+import os
 import pathlib
 import subprocess
 
@@ -12,12 +13,37 @@ SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "validate_pr.sh"
 FLAGS = ("--repo", "--patch", "--head-sha", "--target", "--label", "--out")
 
 
-def validate(*args):
+def validate(*args, env=None):
     """validate_pr.sh's exit code and stderr; a non-zero exit is the answer here."""
     got = subprocess.run(
-        ["bash", str(SCRIPT), *args], check=False, capture_output=True, text=True
+        ["bash", str(SCRIPT), *args],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
     )
     return got.returncode, got.stderr
+
+
+def valid_flags(tmp_path):
+    """{flag: value} for a run whose every flag is valid: a git checkout, a readable
+    patch, and an --out that does not exist yet."""
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    patch = tmp_path / "pr.diff"
+    patch.write_text("", encoding="utf-8")
+    return {
+        "--repo": str(repo),
+        "--patch": str(patch),
+        "--head-sha": "0" * 40,
+        "--target": "tests/test_x.py",
+        "--label": "t",
+        "--out": str(tmp_path / "report.json"),
+    }
+
+
+def argv(flags):
+    return [part for pair in flags.items() for part in pair]
 
 
 @pytest.mark.parametrize("flag", FLAGS)
@@ -29,7 +55,40 @@ def test_a_flag_with_no_value_is_a_cli_error(flag):
     assert f"{flag} needs a value" in err
 
 
-@pytest.mark.parametrize("args", [[], ["--bogus", "x"], ["--repo", "/nonexistent"]])
-def test_missing_or_unknown_arguments_are_cli_errors(args):
+@pytest.mark.parametrize(
+    "args, said",
+    [
+        ([], "--repo is required"),
+        (["--bogus", "x"], "unknown argument: --bogus"),
+        (["--repo", "/nonexistent"], "--patch is required"),
+    ],
+    ids=["no-arguments", "unknown-flag", "missing-required-flag"],
+)
+def test_missing_or_unknown_arguments_are_cli_errors(args, said):
     rc, err = validate(*args)
     assert rc == 2, err
+    assert said in err
+
+
+def test_a_repo_that_is_not_a_checkout_is_a_cli_error(tmp_path):
+    """Every other flag valid; --repo a directory in no repository (git looks no
+    higher than tmp_path): exit 2, said, no report."""
+    flags = valid_flags(tmp_path)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    flags["--repo"] = str(plain)
+    env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(tmp_path))
+    rc, err = validate(*argv(flags), env=env)
+    assert rc == 2, err
+    assert f"--repo {plain} is not a git checkout" in err
+    assert not (tmp_path / "report.json").exists()
+
+
+def test_an_unreadable_patch_is_a_cli_error(tmp_path):
+    """Every other flag valid; --patch names no file: exit 2, said, no report."""
+    flags = valid_flags(tmp_path)
+    flags["--patch"] = str(tmp_path / "missing.diff")
+    rc, err = validate(*argv(flags))
+    assert rc == 2, err
+    assert f"--patch {tmp_path / 'missing.diff'} is not readable" in err
+    assert not (tmp_path / "report.json").exists()
