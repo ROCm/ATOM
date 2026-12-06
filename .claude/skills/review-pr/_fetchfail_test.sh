@@ -1,16 +1,14 @@
 #!/usr/bin/env bash
-# Drive the REAL fetch-failure classification out of run_one.sh (bytes extracted by markers,
-# not a replica) and assert that a spent GitHub quota is named as such and said out loud.
+# Drive run_one.sh's fetch_work (_run_lib.sh, which run_one.sh sources) with fetch.sh and
+# gh stubbed, and assert that a spent GitHub quota is named as such and said out loud.
 set -uo pipefail
 S="$1"; T=$(mktemp -d)
-A=$(grep -n '^# errexit must not win here' "$S/run_one.sh" | cut -d: -f1)
-B=$(awk -v a="$A" 'NR>a && /^rm -f "\$FL"$/{print NR; exit}' "$S/run_one.sh")
 {
   echo 'set -e'
+  printf '. %q\n' "$S/_run_lib.sh"
   echo 'say() { echo "$*"; }'
   echo 'fail() { local c=$1 x=$2; shift 2; say "$*"; printf "%s\t%s\n" "$c" "$*" > "$STATUS"; exit "$x"; }'
-  echo 'FL=$(mktemp)'
-  sed -n "${A},${B}p" "$S/run_one.sh"
+  echo 'fetch_work'
 } > "$T/region.sh"
 
 mkdir -p "$T/skill"; printf '#!/usr/bin/env bash\necho "GraphQL: API rate limit already exceeded for user ID 1."\nexit 1\n' > "$T/skill/fetch.sh"

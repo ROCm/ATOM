@@ -20,7 +20,8 @@ fixed|still_open|withdrawn, "why"}}, "answers": {"Q1".."Q5", "Q7.5"}, "diagnosti
 {"1".."6"}, "core_files": {path: {"tier", "status", "why"}}, "ledger": {rule id:
 {"verdict": FIRE|CLEAR|N/A, "why"}}}. `priors` holds exactly the ids of prior.jsonl, the
 last round's open findings: `why` is the evidence a fixed one is fixed, the reason one
-is withdrawn, or what still holds.
+is withdrawn, or what still holds. A disposition decides nothing: it is what the finder
+hands the verifiers, beside the open finding it is about.
 
 Every value a model wrote is checked for its type here, at the one place each file is
 read: a text field is one line of at most MAX_FIELD characters, `line` an int (never a
@@ -44,7 +45,9 @@ the others are this module's and the script's alone.
 `union` reads each finder once: one whose card.json or steps.json is unreadable or
 incomplete is dropped and the Panel line says so; a bad finding line is rejected alone.
 Each kept finding gets the id `r<round>.<finder>.<line>`, the finder's number being its
-place on the command line; nothing is merged here. `seat` makes a verifier's own
+place on the command line; nothing is merged here. Each open finding of the last round
+joins the union too, as it was carried (`"prior": true`), with every usable finder's
+disposition of it. `seat` makes a verifier's own
 directory with only what a verifier reads. Each verifier writes `ballot.jsonl`, one
 {"id", "vote": SURVIVED|KILLED, "why", "sev"?, "duplicate_of"?} a finding.
 
@@ -52,11 +55,14 @@ directory with only what a verifier reads. Each verifier writes `ballot.jsonl`, 
 invocation, and decides from those bytes: a finding is posted on a majority of the seats
 SURVIVED, at the severity most of them gave; killed on a majority KILLED; otherwise held
 back. A finding a majority marks `duplicate_of` another folds into it only when that
-one is posted; the group takes the highest of its survivors' severities. One that would
-be posted but restates an open finding of the last round is a repeat: that finding is
-carried, not posted again. Carried too is every prior finding a usable finder ruled
-`still_open`; the card lists them apart from the new findings, and the hidden block
-holds them for the next round. It writes verdict.json (what _publish.py posts), with
+one is posted; the group takes the highest of its survivors' severities. An open finding
+of the last round is decided by the same vote: still open on a majority SURVIVED, at
+the severity it was carried with; closed on a majority KILLED, the card naming it with
+the first closing vote's `why`; short of a majority, undecided and kept open. A new
+finding that would be posted but restates one still open is a repeat: that one is
+carried, not posted again. The card lists the open ones apart from the new findings,
+counted in the Review line by their severity, and the hidden block holds them for the
+next round. It writes verdict.json (what _publish.py posts), with
 the Scope line scope.json recorded, and renders card.md from it, every model field
 escaped (esc).
 """
@@ -112,6 +118,10 @@ SCOPE = "scope.json"
 RULES = "rules.json"
 META = "pr_meta.json"
 SEATS = "seats"
+# The fields of a finding the hidden block carries to the next round.
+CARRIED = ("id", "file", "side", "line", "sev", "class", "problem")
+# What the vote makes of an open finding of the last round, by its own outcome.
+PRIOR_OUTCOME = {"posted": "open", "killed": "closed", "held": "undecided"}
 BALLOT = "ballot.jsonl"
 # The hidden block the next round reads with json.loads (_scope.py): an HTML comment
 # GitHub does not render, the last thing in the posted review.
@@ -475,12 +485,12 @@ def finding_line(finding):
 
 def review_line(posted, held, still):
     """(verdict code, the card's Review line) from what is posted, held back and still
-    open from an earlier round."""
-    imp = sum(1 for f in posted if f["sev"] in IMPORTANT)
-    nit = sum(1 for f in posted if f["sev"] == "nit")
+    open from an earlier round; the count is of both, each by its severity."""
+    imp = sum(1 for f in posted + still if f.get("sev") in IMPORTANT)
+    nit = sum(1 for f in posted + still if f.get("sev") == "nit")
     count = f"{imp} Important, {nit} Nit"
     if still:
-        count += f"; {len(still)} still open from an earlier round"
+        count += f"; {len(still)} still open from an earlier round, each counted by its severity"
     if any(f.get("sev") == "red" for f in posted + still):
         code, line = "block", f"🔴 BLOCK — {count}"
     elif imp or nit or still:
@@ -502,8 +512,10 @@ def coverage(facts):
     return f"Coverage: {facts['coverage']}" if facts.get("coverage") else None
 
 
-def verdict_of(rnd, card, findings, held, still, notes, carry):
-    """The verdict as data: everything the card and the posted review show."""
+def verdict_of(rnd, card, findings, held, priors, notes, carry):
+    """The verdict as data: everything the card and the posted review show. `priors`
+    is (still open, [(closed, why)]) of the last round's open findings."""
+    still, closed = priors
     code, review = review_line(findings, held, still)
     return {
         "pr": rnd.meta.get("number"),
@@ -518,6 +530,7 @@ def verdict_of(rnd, card, findings, held, still, notes, carry):
         "notes": list(notes),
         "findings": [dict(f, text=finding_line(f)) for f in findings],
         "still_open": [still_line(f) for f in still],
+        "closed": [f"{still_line(f)} — {esc(why)}" for f, why in closed],
         "carry": carry,
     }
 
@@ -553,6 +566,7 @@ def still_line(prior):
 
 
 STILL_OPEN = "**Still open from an earlier round:**"
+CLOSED = "**Closed this round:**"
 
 
 def render_card(v):
@@ -564,6 +578,8 @@ def render_card(v):
         lines += [""] + [f["text"] for f in v["findings"]]
     if v.get("still_open"):
         lines += ["", STILL_OPEN] + v["still_open"]
+    if v.get("closed"):
+        lines += ["", CLOSED] + v["closed"]
     if v.get("carry"):
         lines += ["", carry_line(v["carry"])]
     return "\n".join(lines) + "\n"
@@ -588,6 +604,14 @@ def take_finder(work, finder, k, rnd):
     return card, steps, rows, rejected
 
 
+def prior_item(prior):
+    """An open finding of the last round as the vote takes it: its fields as that
+    round's block carried them, never `missed`, marked `prior`."""
+    keep = {k: prior.get(k) for k in CARRIED}
+    sev = keep["sev"] if keep["sev"] in SEVERITY else "warn"
+    return dict(keep, sev=sev, missed=False, prior=True)
+
+
 def union(work, note, finders):
     """Every usable finder's findings, with ids; union.jsonl and panel.json, and the
     first usable finder's card.json and steps.json as union read them. An empty
@@ -598,7 +622,8 @@ def union(work, note, finders):
     except PanelError as exc:
         print(f"PANEL NOT RUN: {exc}")
         return 1
-    used, dropped, rejected, rows, first, still = [], {}, {}, [], None, set()
+    used, dropped, rejected, rows, first = [], {}, {}, [], None
+    said = collections.defaultdict(list)
     for k, name in enumerate(finders, 1):
         if not name:
             continue
@@ -611,13 +636,13 @@ def union(work, note, finders):
         used.append(str(finder))
         first = first or (card, steps)
         rows += found
-        still |= {
-            fid
-            for fid, entry in steps["priors"].items()
-            if entry["disposition"] == "still_open"
-        }
+        for fid, entry in steps["priors"].items():
+            said[fid].append(dict(entry, finder=finder.name))
         if bad:
             rejected[finder.name] = bad
+    rows += [
+        dict(prior_item(f), dispositions=said[fid]) for fid, f in rnd.prior.items()
+    ]
     write_jsonl(work / UNION, rows)
     if first:
         write_json(work / CARD, first[0])
@@ -632,15 +657,16 @@ def union(work, note, finders):
         "rejected": rejected,
         "note": note,
         "round": rnd.number,
-        # A prior any usable finder ruled still open: one saying so is enough to carry it.
-        "still_open": sorted(still),
     }
     write_json(work / PANEL, panel)
     for name, why in dropped.items():
         print(f"finder {name} dropped: {why}")
     for name, bad in rejected.items():
         print(f"finder {name}: {len(bad)} finding line(s) rejected: {bad[0]}")
-    print(f"union: {len(rows)} finding(s) from {len(used)} of {len(finders)} finder(s)")
+    print(
+        f"union: {len(rows) - len(rnd.prior)} finding(s) from {len(used)} of "
+        f"{len(finders)} finder(s), and {len(rnd.prior)} open of the last round"
+    )
     return 0 if used else 1
 
 
@@ -660,7 +686,7 @@ def seat(work, name):
     return d
 
 
-def ballot(path, ids, prior):
+def ballot(path, ids):
     """({finding id: row}, [void lines]) of one seat; a finding the seat voted on twice
     is void for that seat, and a malformed row is no vote."""
     seat_name = path.parent.name
@@ -672,7 +698,7 @@ def ballot(path, ids, prior):
         return {}, [f"{seat_name}: {exc}"]
     rows, void, count = {}, [], collections.Counter()
     for n, row in lines:
-        why = ballot_problem(row, ids, prior)
+        why = ballot_problem(row, ids)
         if why:
             void.append(f"{seat_name}:{n}: {why}")
             continue
@@ -685,7 +711,7 @@ def ballot(path, ids, prior):
     return rows, void
 
 
-def ballot_problem(row, ids, prior):
+def ballot_problem(row, ids):
     """Why one ballot row is no vote, or ''; every value's type is checked first."""
     if row is None:
         return "not a JSON object"
@@ -698,7 +724,7 @@ def ballot_problem(row, ids, prior):
         return "why is not one line of text"
     if sev is not None and (not isinstance(sev, str) or sev not in SEVERITY):
         return f"sev {sev!r} is not a severity"
-    if dup is not None and (not isinstance(dup, str) or dup not in ids | set(prior)):
+    if dup is not None and (not isinstance(dup, str) or dup not in ids):
         return f"duplicate_of {dup!r} is not another finding"
     return ""
 
@@ -736,11 +762,14 @@ def own_outcome(f, cast, quorum):
     return "held", f["sev"]
 
 
-def decide(found, votes, quorum, prior):
-    """([(finding, outcome, cast)], duplicate marks): outcome posted | killed | held |
-    duplicate | repeat | dropped. A duplicate folds only into a posted finding, which
-    then takes the highest severity among the group's survivors; one that would be
-    posted and stands for an open prior finding is a repeat of it."""
+def decide(found, votes, quorum):
+    """([(finding, outcome, cast)], duplicate marks) of the new findings and the open
+    ones of the last round (`prior`). A new one is posted | killed | held | duplicate |
+    repeat | dropped: a duplicate folds only into a posted finding, which then takes the
+    highest severity among the group's survivors; one that would be posted and stands
+    for an open finding of the last round still open is a repeat of it. An open one of
+    the last round is open | closed | undecided (PRIOR_OUTCOME) and folds into nothing;
+    what is carried of it is prior.jsonl's, its severity included (priors_after)."""
     cast = {
         f["id"]: [v[f["id"]] for v in votes.values() if f["id"] in v] for f in found
     }
@@ -748,7 +777,7 @@ def decide(found, votes, quorum, prior):
     dups = {}
     for f in found:
         target = majority([b.get("duplicate_of") for b in cast[f["id"]]], quorum)
-        if target:
+        if target and not f.get("prior"):
             dups[f["id"]] = target
     stands = {f["id"]: canonical(f["id"], dups) for f in found}
     group = collections.defaultdict(list)
@@ -758,7 +787,9 @@ def decide(found, votes, quorum, prior):
     final = {}
     for f in found:
         outcome, sev = own[f["id"]]
-        if outcome == "posted":
+        if f.get("prior"):
+            outcome = PRIOR_OUTCOME[outcome]
+        elif outcome == "posted":
             if stands[f["id"]] == f["id"]:
                 sev = max(group[f["id"]], key=RANK.index)
             if f["missed"] and sev not in IMPORTANT:
@@ -767,10 +798,10 @@ def decide(found, votes, quorum, prior):
     out = []
     for f in found:
         outcome, sev = final[f["id"]]
-        top = stands[f["id"]]
-        if top in prior and outcome == "posted":
+        top = final.get(stands[f["id"]], ("",))[0]
+        if outcome == "posted" and top in ("open", "undecided"):
             outcome = "repeat"
-        elif top != f["id"] and final.get(top, ("",))[0] == "posted":
+        elif stands[f["id"]] != f["id"] and top == "posted":
             outcome = "duplicate"
         out.append((dict(f, sev=sev), outcome, cast[f["id"]]))
     return out, dups
@@ -789,6 +820,7 @@ def cap_nits(posted):
 def panel_notes(panel, rows, voted, sat, quorum, capped, still):
     """The card's Panel line, and the round-cap line when it applies."""
     said = collections.Counter(out for _, out, _ in rows)
+    new = [f for f, _, _ in rows if not f.get("prior")]
     line = f"Panel: {len(panel['finders'])} finder(s)"
     line += f" ({esc(panel['note'])})" if panel.get("note") else ""
     if panel.get("dropped"):
@@ -798,7 +830,7 @@ def panel_notes(panel, rows, voted, sat, quorum, capped, still):
     line += f"; {len(voted)} of {len(sat)} verifier seat(s) voted"
     line += f" ({', '.join(voted) or 'none'}), {quorum} needed"
     line += (
-        f"; {len(rows)} found, {said['posted']} posted, {said['killed']} killed, "
+        f"; {len(new)} found, {said['posted']} posted, {said['killed']} killed, "
         f"{said['held']} held back"
     )
     for outcome, words in (
@@ -808,6 +840,11 @@ def panel_notes(panel, rows, voted, sat, quorum, capped, still):
     ):
         line += f", {said[outcome]} {words}" if said[outcome] else ""
     line += f", {capped} Nit(s) over the cap of {MAX_NITS} not shown" if capped else ""
+    if len(rows) > len(new):
+        line += (
+            f"; {len(rows) - len(new)} open from the last round: {said['open']} still "
+            f"open, {said['closed']} closed, {said['undecided']} undecided (kept open)"
+        )
     notes = [line]
     if panel["round"] >= ROUND_CAP and any(f.get("sev") in IMPORTANT for f in still):
         notes.append(
@@ -818,12 +855,18 @@ def panel_notes(panel, rows, voted, sat, quorum, capped, still):
     return notes
 
 
-def carried_priors(rnd, panel, dups, rows):
-    """The last round's open findings still open: ruled `still_open` by a usable finder
-    (panel.json, from union), or restated by a finding posted as their repeat."""
-    ids = set(panel.get("still_open") or [])
-    ids |= {canonical(f["id"], dups) for f, out, _ in rows if out == "repeat"}
-    return [rnd.prior[i] for i in sorted(ids) if i in rnd.prior]
+def priors_after(rnd, rows):
+    """(still open, [(closed, why)]) of the last round's open findings, each as that
+    round's block carried it, by id: open or undecided is still open; a closed one
+    carries the `why` of the first seat that voted it KILLED."""
+    still, closed = [], []
+    for f, out, cast in sorted(rows, key=lambda r: r[0]["id"]):
+        if out in ("open", "undecided"):
+            still.append(rnd.prior[f["id"]])
+        elif out == "closed":
+            why = next(b["why"] for b in cast if b["vote"] == "KILLED")
+            closed.append((rnd.prior[f["id"]], why))
+    return still, closed
 
 
 def not_run(work, why):
@@ -842,17 +885,20 @@ def gate(work, sat):
         return not_run(work, f"seat names {sat!r} are not distinct plain names")
     try:
         rnd = Round(work)
-        found = [row for _, row in jsonl(work / UNION) if row]
+        found = [row for _, row in jsonl(work / UNION) if row and not row.get("prior")]
         card, panel = read_json(work / CARD), read_json(work / PANEL)
     except PanelError as exc:
         return not_run(work, exc)
+    # The last round's open findings are decided from prior.jsonl, the run's own, by
+    # the same vote; the union shows them to the verifiers.
+    found += [prior_item(f) for f in rnd.prior.values()]
     ids = {f["id"] for f in found}
     votes, void = {}, []
     for name in sat:
-        votes[name], bad = ballot(work / SEATS / name / BALLOT, ids, rnd.prior)
+        votes[name], bad = ballot(work / SEATS / name / BALLOT, ids)
         void += bad
     quorum = len(sat) // 2 + 1
-    rows, dups = decide(found, votes, quorum, rnd.prior)
+    rows, dups = decide(found, votes, quorum)
     posted, capped = cap_nits([f for f, out, _ in rows if out == "posted"])
     held = [f for f, out, _ in rows if out == "held"]
     decided = [
@@ -864,17 +910,16 @@ def gate(work, sat):
         {"seats": list(sat), "quorum": quorum, "void": void, "decided": decided},
     )
     voted = [name for name in sat if votes.get(name)]
-    still = carried_priors(rnd, panel, dups, rows)
+    still, closed = priors_after(rnd, rows)
     notes = panel_notes(panel, rows, voted, sat, quorum, capped, still)
-    keep = ("id", "file", "side", "line", "sev", "class", "problem")
     carry = {
         "v": 1,
         "pr": rnd.meta.get("number"),
         "head": rnd.meta.get("headRefOid"),
         "round": rnd.number,
-        "open": [{k: f.get(k) for k in keep} for f in posted + still],
+        "open": [{k: f.get(k) for k in CARRIED} for f in posted + still],
     }
-    v = verdict_of(rnd, card, posted, held, still, notes, carry)
+    v = verdict_of(rnd, card, posted, held, (still, closed), notes, carry)
     write_verdict(work, v)
     if found and not voted:
         # Nothing is posted either way; red says the vote never happened, so the run

@@ -19,23 +19,23 @@ t() {  # <name> <got> <want>
   else echo "  ❌ $1 — got '$2', want '$3'"; bad=$((bad + 1)); fi
 }
 
-defaults() {  # emit run_one.sh's own default assignments, so a harness cannot drift from them
-  sed -n '/^: "${ATOM_RUN_BUDGET/p; /^: "${ATOM_AGENT_TIMEOUT/p' "$S/run_one.sh"
+lib() {  # emit the line that sources run_one.sh's parts (_run_lib.sh): its defaults and the
+  # functions run_one.sh calls, so a harness runs them and not a copy
+  printf '. %q\n' "$S/_run_lib.sh"
 }
 sandboxed() {  # emit the lines that put the agent's sandbox argv in SBX, as run_one does: the
   # agent's time limit is enforced inside it, so a timeout is only real through it
-  printf '. %s/_sandbox.sh; sandbox_env; d=$(mktemp -d)\n' "$S"
+  echo 'sandbox_env; d=$(mktemp -d)'
   echo 'sandbox_argv "$d" "$AGENT_ROOT" "$ATOM_AGENT_TIMEOUT"'
 }
 
 echo "[failure triage]"
-# Run agent_fail straight out of run_one.sh with fail() stubbed, so the test reads the shipping
-# code rather than a copy of it.
+# Run run_one.sh's own agent_fail with fail() stubbed, so the test reads the shipping code
+# rather than a copy of it.
 route() {  # <rc> -> the failure class agent_fail picked
   { echo 'set -euo pipefail'
-    defaults
+    lib
     echo 'fail() { echo "$1"; exit 0; }'
-    sed -n '/^agent_fail()/,/^}/p' "$S/run_one.sh"
     echo 'agent_fail worker "$1" 2'
   } | bash -s -- "$1"
 }
@@ -53,9 +53,8 @@ real_timeout() {
     echo 'PROJ=/tmp AGENT_ROOT=/tmp'
     echo 'DEADLINE=$(( $(date +%s) + 3600 ))'    # plenty of budget; the agent itself times out
     echo 'ATOM_AGENT_TIMEOUT=1'
-    defaults
+    lib
     sandboxed
-    sed -n '/^run_agent()/,/^}/p' "$S/run_one.sh"
     printf 'run_agent probe /dev/null %s "$d/cause" "$d/st" "${SBX[@]}" sh -c "sleep 5"; echo $?\n' "$out"
   } | bash
   rm -f "$out"
@@ -75,8 +74,7 @@ budget_guard() {
     echo 'PROJ=/tmp AGENT_ROOT=/tmp'
     echo 'DEADLINE=0'                  # the whole budget is already spent
     echo 'ATOM_AGENT_TIMEOUT=2400'
-    defaults
-    sed -n '/^run_agent()/,/^}/p' "$S/run_one.sh"
+    lib
     printf 'run_agent probe /dev/null /dev/null %s/cause %s/st true; echo "$? $(cat %s/cause)"\n' \
       "$d" "$d" "$d"
   } | bash 2>&1
@@ -92,11 +90,9 @@ fail_message() {  # <DEADLINE> <ATOM_AGENT_TIMEOUT> <cmd...> -> the text the own
   { echo 'set -uo pipefail'
     echo 'say() { :; }'; echo 'PROJ=/tmp AGENT_ROOT=/tmp'
     printf 'DEADLINE=%s\n' "$1"; printf 'ATOM_AGENT_TIMEOUT=%s\n' "$2"; shift 2
-    defaults
+    lib
     echo 'fail() { echo "$3"; exit 0; }'
     sandboxed
-    sed -n '/^run_agent()/,/^}/p' "$S/run_one.sh"
-    sed -n '/^agent_fail()/,/^}/p' "$S/run_one.sh"
     # The cause comes back through its file, as from the panel's background agents.
     printf 'rc=0; run_agent probe /dev/null "$d/out" "$d/cause" "$d/st" "${SBX[@]}" %s || rc=$?\n' "$*"
     echo 'AGENT_TIMEOUT_CAUSE=$(cat "$d/cause"); agent_fail probe "$rc" 2'
@@ -118,11 +114,12 @@ echo "[gate call site]"
 gate_site() {  # <rc of the gate> -> what the call site reported
   local W; W=$(mktemp -d)
   { echo 'set -euo pipefail'
+    printf 'W=%s\nSKILL=%s\nPROJ=/tmp\n' "$W" "$S"
+    lib
     echo 'say() { :; }'
     echo 'fail() { echo "$1 | $3"; exit 0; }'
-    printf 'W=%s\nSKILL=%s\nPROJ=/tmp\n' "$W" "$S"
     printf 'python3() { echo "PANEL NOT VOTED: 2 finding(s) and no verifier ballot"; return %s; }\n' "$1"
-    sed -n '/^# 4) the gate, then collect/,/^python3 "\$SKILL\/_collect.py"/p' "$S/run_one.sh"
+    echo 'gate_and_collect'
     echo 'echo "REACHED-END"'
   } | bash
   rm -rf "$W"
@@ -134,7 +131,7 @@ t "the report quotes the gate's own reason" \
 t "a green gate falls through to collect" "$(gate_site 0 | tail -1)" "REACHED-END"
 
 echo "[panel]"
-# The panel block is driven out of run_one.sh itself (markers), with the real run_agent,
+# The panel is run_one.sh's own run_panel (_run_lib.sh), with the real run_agent,
 # _sandbox.sh and _panel.py and stub agents in real bwrap sandboxes: the knobs set the
 # counts, a majority of seats posts, the verifiers fold a duplicate, a timed-out verifier
 # abstains, every verifier faulting or timing out is classified, a finder that times out
@@ -213,16 +210,17 @@ echo "[applies.txt recheck]"
 # because fetch.sh's own check ran against PROJECT_ROOT's current checkout instead. That recheck
 # must not clobber a richer diagnosis fetch.sh already wrote -- PR#2705 lost fetch.sh's
 # double-application explanation to the generic "needs a rebase" text this way once already.
-applies_recheck() {  # <git-apply exit code> <applies.txt fetch.sh already wrote> -> final applies.txt
+recheck() {  # <git-apply exit code> <applies.txt fetch.sh already wrote> -> final applies.txt
   local W; W=$(mktemp -d)
   mkdir -p "$W/merge-target"
   echo "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" > "$W/merge_target.txt"
   printf '%s\n' "$2" > "$W/applies.txt"
   { echo 'set -uo pipefail'
-    echo 'say() { :; }'
     printf 'W=%s\n' "$W"
+    lib
+    echo 'say() { :; }'
     printf 'git() { return %s; }\n' "$1"
-    sed -n '/^if \[ -d "\$W\/merge-target" \]; then/,/^fi$/p' "$S/run_one.sh"
+    echo 'applies_recheck'
     echo 'cat "$W/applies.txt"'
   } | bash 2>/dev/null
   rm -rf "$W"
@@ -231,14 +229,14 @@ double_app_msg="STALE: no longer applies to merge target abc -- but this PR was 
   MERGED via xyz, and abc is downstream of that merge commit. This
   is not drift needing a rebase -- it is double-application: ..."
 t "recheck STALE keeps fetch.sh's double-application diagnosis" \
-  "$(applies_recheck 1 "$double_app_msg" | grep -c 'double-application')" "1"
+  "$(recheck 1 "$double_app_msg" | grep -c 'double-application')" "1"
 t "recheck STALE does not also write the generic rebase text over a double-application one" \
-  "$(applies_recheck 1 "$double_app_msg" | grep -c 'needs a rebase,')" "0"
+  "$(recheck 1 "$double_app_msg" | grep -c 'needs a rebase,')" "0"
 t "recheck STALE still writes the generic text when fetch.sh's own verdict was generic" \
-  "$(applies_recheck 1 'STALE: no longer applies to merge target abc -- the PR needs a rebase,' \
+  "$(recheck 1 'STALE: no longer applies to merge target abc -- the PR needs a rebase,' \
      | grep -c 'needs a rebase,')" "1"
 t "recheck APPLIES overwrites with the rechecked-tree message regardless" \
-  "$(applies_recheck 0 "$double_app_msg" | grep -c 'rechecked on the merge-target worktree')" "1"
+  "$(recheck 0 "$double_app_msg" | grep -c 'rechecked on the merge-target worktree')" "1"
 
 echo "[GLM health probe]"
 # ANTHROPIC_BASE_URL promises nothing about shape. An on-box OpenAI-compatible GLM answers the
@@ -248,16 +246,17 @@ echo "[GLM health probe]"
 probe() {  # <1st curl http_code> <2nd curl http_code, or none> -> combined stdout+stderr
   local c1="$1" c2="${2:-000}" cnt; cnt=$(mktemp)
   { echo 'set -uo pipefail'
-    echo 'say() { echo "SAY:$*"; }'
-    echo 'fail() { echo "FAIL:$1:$3"; exit 5; }'
     echo 'ATOM_GLM_PROBE_TIMEOUT=1'
     echo 'ANTHROPIC_BASE_URL=http://example.invalid'
     # _code / _code2 are each captured via `$(curl ...)`, which forks a subshell -- a plain
     # counter variable bumped inside curl() would reset every call instead of advancing. A
     # file survives the fork.
     printf '_cnt=%q; _c1=%q; _c2=%q\n' "$cnt" "$c1" "$c2"
+    lib
+    echo 'say() { echo "SAY:$*"; }'
+    echo 'fail() { echo "FAIL:$1:$3"; exit 5; }'
     echo 'curl() { local n; n=$(( $(cat "$_cnt") + 1 )); echo "$n" > "$_cnt"; if [ "$n" = 1 ]; then printf "%s" "$_c1"; else printf "%s" "$_c2"; fi; }'
-    sed -n '/^if \[ -n "\${ANTHROPIC_BASE_URL/,/^fi$/p' "$S/run_one.sh"
+    echo 'glm_probe'
   } | ( echo 0 > "$cnt"; bash ) 2>&1
   rm -f "$cnt"
 }
@@ -466,21 +465,20 @@ _flow_msg() {  # <python snippet that makes check_prompts fail> -> what run_one 
   cp -r "$S"/. "$d/" 2>/dev/null
   cp "$S/../../../.github/workflows/atom-review-bot.yml" "$r/.github/workflows/" 2>/dev/null
   python3 -c "$1" "$d"
-  # The block run here is extracted from run_one.sh, not a copy of it: a test that
-  # reimplements the thing it guards passes whatever run_one.sh does.
-  blk=$(sed -n '/# >>> prompt-gate/,/# <<< prompt-gate/p' "$S/run_one.sh")
+  # The gate run here is run_one.sh's own prompt_gate (_run_lib.sh), not a copy of it: a
+  # test that reimplements the thing it guards passes whatever run_one.sh does.
   # run_one.sh is `set -euo pipefail`; a harness without it is a different shell, and the
   # difference is load-bearing here (a grep that matches nothing aborts the script).
   SKILL="$d" bash -c "set -euo pipefail
+. '$S/_run_lib.sh'
 fail(){ printf '%s\n' \"\$3\"; exit \"\$2\"; }
-$blk" 2>/dev/null
+prompt_gate" 2>/dev/null
   rm -rf "$r"
 }
 # These stand-ins model an early crash, before any ❌ was printed. An empty reason is the
 # very thing this block exists to remove, so it falls back to the last output line.
 _flow_raw() {  # <python body for a stand-in check_prompts> -> what run_one would say
   d=$(mktemp -d); printf '%s\n' "$1" > "$d/check_prompts.py"
-  blk=$(sed -n '/# >>> prompt-gate/,/# <<< prompt-gate/p' "$S/run_one.sh")
   # run_one.sh is `set -euo pipefail`; a harness without it is a different shell, and the
   # difference is load-bearing here (a grep that matches nothing aborts the script).
   # The block's headline behaviour is the dump: it keeps check_prompts' output instead of
@@ -488,8 +486,9 @@ _flow_raw() {  # <python body for a stand-in check_prompts> -> what run_one woul
   # the dump kept the suite green. FLOW_ERR makes it readable without a third harness --
   # the pin test above counts the harnesses by their `set -euo pipefail` line.
   SKILL="$d" bash -c "set -euo pipefail
+. '$S/_run_lib.sh'
 fail(){ printf '%s\n' \"\$3\"; exit \"\$2\"; }
-$blk" 2>"${FLOW_ERR:-/dev/null}"
+prompt_gate" 2>"${FLOW_ERR:-/dev/null}"
   rm -rf "$d"
 }
 # The two harnesses above hand-copy run_one.sh's shell options. If run_one gains or loses
@@ -524,16 +523,17 @@ rm -f "$_flow_err"
 # preflight.sh carries a hand-copy of that fallback, and an owner runs preflight when
 # paged -- the one moment the reason has to be there. It had no coverage at all, so the
 # empty reason this change removes could come back in the copy while run_one's original
-# stayed pinned by the cases above. Same treatment: extracted between its own markers and
-# run, never reimplemented here.
+# stayed pinned by the cases above. Same treatment: preflight.sh's own preflight_prompts
+# (_run_lib.sh), run, never reimplemented here.
 _pf_gate() {  # <python body for a stand-in check_prompts> -> what preflight would print
   d=$(mktemp -d); printf '%s\n' "$1" > "$d/check_prompts.py"
-  blk=$(sed -n '/# >>> preflight-prompt-gate/,/# <<< preflight-prompt-gate/p' "$S/preflight.sh")
   # preflight.sh is `set -uo pipefail` -- NOT -e, unlike run_one. The difference is the
-  # whole point of extracting rather than copying: pipefail is what makes the no-match
-  # grep fail, and the absence of -e is what keeps the script alive to use the fallback.
-  S="$d" ok=0 bad=0 bash -c "set -uo pipefail
-$blk" 2>/dev/null
+  # whole point of running its own function under its own options: pipefail is what makes
+  # the no-match grep fail, and the absence of -e is what keeps the script alive to use the
+  # fallback.
+  ok=0 bad=0 bash -c "set -uo pipefail
+. '$S/_run_lib.sh'
+preflight_prompts '$d'" 2>/dev/null
   rm -rf "$d"
 }
 t "preflight says something when check_prompts prints nothing" \
@@ -551,16 +551,6 @@ import pathlib,sys
 p = pathlib.Path(sys.argv[1], "prompts/worker.md")
 p.write_text(p.read_text().replace("**Output rules (strictly enforced):**", "**Output rules:**", 1))
 ' | grep -c DRIFTED)" "1"
-# An eval case scores the skill only while the skill does not hold its answer: prose that
-# names a case's PR is refused before any review runs (check_prompts_test.py has every
-# form; this is the run's own gate on the real cases).
-t "a rules.md that names an eval case's PR is refused" \
-  "$(_flow_msg '
-import pathlib,sys,yaml
-p = pathlib.Path(sys.argv[1], "rules.md")
-pr = yaml.safe_load(pathlib.Path(sys.argv[1], "evals/cases.yaml").read_text())["misses"][0]["pr"]
-p.write_text(p.read_text() + f"\nReal example: ATOM#{pr}.\n")
-' | grep -c 'eval cases are named in what the reviewer')" "1"
 t "and a refusal that is not drift is not called drift" \
   "$(_flow_msg '
 import pathlib,sys
@@ -588,7 +578,7 @@ t "a dead fetch names the cause the runner can act on" \
 
 # A replay must not hand its agents the answer: the repository they work in holds only what
 # the replayed head and the base tip of that time reach -- no later main, no branch carrying
-# the fix, no tag, no FETCH_HEAD -- and the skill without its eval cases.
+# the fix, no tag, no FETCH_HEAD -- and the skill without its regression cases.
 t "a replay's agents get a repository of that time alone" \
   "$(bash "$S/_replay_test.sh" "$S" 2>&1 | tail -1)" "ok"
 

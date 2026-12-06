@@ -9,6 +9,7 @@
 # step of the skill names artifacts inside it.
 
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/_fetch_lib.sh"   # replay_repo, pr_file_list
 
 # Per-invocation scratch dir. Fixed /tmp paths collide: two reviews running at once
 # overwrite each other's pr.diff between the write and the read, and the second review
@@ -130,29 +131,7 @@ if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
   # main and every later branch; none of it is in there. The reviewer under test -- this
   # skill as it ships, without its eval cases, tests and reports (_asof.shipped), and
   # REVIEW.md -- is copied in.
-  # >>> replay-repo (_replay_test.sh extracts and runs this block)
-  REAL_ROOT="$PROJECT_ROOT"
-  R="$WORK/repo"
-  TMP_REF="refs/review-pr-replay/${WORK##*/}"
-  git -C "$REAL_ROOT" update-ref "$TMP_REF/head" "$ATOM_REVIEW_HEAD"
-  git -C "$REAL_ROOT" update-ref "$TMP_REF/base" "$AS_OF_BASE"
-  # No reflog: a fetch's entry names the repository it came from, the real checkout.
-  git init -q "$R"
-  git -C "$R" config core.logAllRefUpdates false
-  if ! git -C "$R" fetch -q --no-tags --no-write-fetch-head "$REAL_ROOT" \
-       "$TMP_REF/head:refs/heads/replay-head" "$TMP_REF/base:refs/heads/replay-base"; then
-    git -C "$REAL_ROOT" update-ref -d "$TMP_REF/head"; git -C "$REAL_ROOT" update-ref -d "$TMP_REF/base"
-    echo "cannot build the replay's repository in $R" >&2; exit 1
-  fi
-  git -C "$REAL_ROOT" update-ref -d "$TMP_REF/head"
-  git -C "$REAL_ROOT" update-ref -d "$TMP_REF/base"
-  git -C "$R" checkout -q --detach replay-base
-  rm -rf "$R/.claude/skills/review-pr"
-  python3 "$SKILLS_ROOT/review-pr/_asof.py" ship "$SKILLS_ROOT/review-pr" \
-    "$R/.claude/skills/review-pr"
-  cp "$REAL_ROOT/REVIEW.md" "$R/REVIEW.md"
-  PROJECT_ROOT="$R"
-  # <<< replay-repo
+  replay_repo
   echo "replay: agents work in $R (the objects of $ATOM_REVIEW_HEAD, $AS_OF_BASE and the heads of the reviews kept)"
 fi
 
@@ -257,17 +236,7 @@ HEAD_SHA=$(python3 -c \
 # and pr.diff's sha256. _scope.py compares them with git at Step 8 and writes the card's
 # Scope line itself. A missing list or commit makes that line `unverified`, never `full`;
 # so does a list cut short -- a page that failed is no file list, not a shorter one.
-# >>> file-list (_replay_test.sh extracts and runs this block)
-if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
-  :  # a replay compares git with pr.diff alone: GitHub's list is the current head's
-elif gh api --paginate "repos/$REPO/pulls/$PR/files" \
-     --jq '.[] | {filename,status,additions,deletions}' > "$WORK/pr_files.part"; then
-  mv "$WORK/pr_files.part" "$WORK/pr_files.jsonl"
-else
-  rm -f "$WORK/pr_files.part"
-  echo "note: GitHub's file list was not fetched whole; the Scope line will say so" >&2
-fi
-# <<< file-list
+pr_file_list
 # Every commit the round needs: the PR's base, and each head a review on it read (the
 # last one this skill reviewed is the old end of this round's range-diff).
 python3 -c '

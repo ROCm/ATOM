@@ -1,12 +1,13 @@
-# Review misses and clean PRs that score a change to the review-pr skill.
-# README.md says how. A `miss` is a defect a review should have reported at `head`;
-# `class` is its rules.md family K item; `confirmed` is how it is known to be real. A
-# replay reviews each case at its `head` (ATOM_REVIEW_HEAD=<the full sha of head>) on the
-# base tip of that time, which fetch.sh computes from git and refuses when it already
-# holds the PR's merge commit; a K3 case's breaking caller is in that base. A `clean` PR
-# is merged, and the search API finds no other PR naming it (no revert, no fix-up); a
-# finding on it is noise until someone shows the defect. No case is a rules.md example
-# (check_prompts.py).
+# The regression set of the review-pr skill: confirmed review misses and clean PRs.
+# README.md says how a change is scored on it. A `miss` is a defect a review should have
+# reported at `head`; `class` is its rules.md family K item; `confirmed` is how it is
+# known to be real; `bug` says only what was observable at `head`. A case with `needs`
+# is not scored until a replay can carry what it names. A replay reviews each case at its
+# `head` (ATOM_REVIEW_HEAD=<the full sha of head>) on the base tip of that time, which
+# fetch.sh computes from git and refuses when it already holds the PR's merge commit. A
+# `clean` PR is merged, and the search API finds no other PR naming it (no revert, no
+# fix-up); a finding on it is noise until someone shows the defect. The misses were what
+# the K items were written from, so the set overlaps the checklist by construction.
 
 misses:
   - pr: 3496
@@ -41,18 +42,6 @@ misses:
       32ac2011b is the head before a force-push; GitHub's file list is for the later
       head, so the Scope line compares git with pr.diff alone (a historical head)
 
-  - pr: 3718
-    head: d67cc4c4b
-    at: tests/test_replayssm_pad_rows.py:109
-    bug: >-
-      the new padding test calls replayssm_gated_delta_rule without flush_arrivals and
-      flush_wait, which main's ATOM#3618 (2610191c6) made required
-    class: K3
-    confirmed: >-
-      fixed in the PR by 238705d92; 2610191c6:atom/model_ops/fla_ops/replayssm.py:1426
-      takes flush_arrivals and flush_wait, and 2610191c6 is an ancestor of the base tip
-      as of the head
-
   - pr: 3907
     head: bf6ba5471
     at: atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py:4676
@@ -78,6 +67,7 @@ misses:
       'aiter'), so the gates it covers never ran in CI
     class: K5
     confirmed: the Pre Checkin unit-test log at that head
+    needs: ci-log  # a replay cannot read the head's CI log yet: not scored
 
   - pr: 4178
     head: 0651d63d40f8
@@ -97,8 +87,11 @@ misses:
     head: 47aea5550
     at: atom/model_engine/llm_engine.py:701
     bug: >-
-      InputOutputProcessor gains _greedy_ids_only for one DP LM-head mode; tests main
-      added meanwhile build the processor with __new__ and main's CI went red
+      InputOutputProcessor, shared by every mode, gains _greedy_ids_only, state that
+      serves one DP LM-head mode; the PR sets it in five existing tests' processor fakes
+      (test_dspark_admission, test_io_processor_fanout, test_required_channel,
+      test_structured_admission, test_token_constraint_wiring), so every fake built
+      without __init__ must now carry that one mode's field
     class: K7
     confirmed: >-
       fixed on main by ATOM#3921 (fe9b2f03a); b4ca7b952, its parent, builds the processor

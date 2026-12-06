@@ -38,7 +38,7 @@ The Step 8 output rules are reproduced verbatim below, because the most-violated
 
 The card as `_panel.py` renders it (`verdict.json` holds the same, as data):
 ```
-Review: [✅ LGTM — 0 Important, 0 Nit, nothing to fix | ⚠️ NEEDS WORK — <n> Important, <m> Nit | 🔴 BLOCK — <n> Important, <m> Nit | ⏸ NOT VERIFIED — <k> finding(s) held back, none posted][; <j> still open from an earlier round]
+Review: [✅ LGTM — 0 Important, 0 Nit, nothing to fix | ⚠️ NEEDS WORK — <n> Important, <m> Nit | 🔴 BLOCK — <n> Important, <m> Nit | ⏸ NOT VERIFIED — <k> finding(s) held back, none posted][; <j> still open from an earlier round, each counted by its severity]
 
 **[what]**
 
@@ -51,6 +51,9 @@ Panel: [finders, verifier seats, and how many findings were posted, killed, held
 
 **Still open from an earlier round:**
 ⚠️ `file:line` [problem, as that round posted it] [r<round>.<finder>.<n>]
+
+**Closed this round:**
+🔴 `file:line` [problem, as that round posted it] [r<round>.<finder>.<n>] — [the closing reader's why]
 ```
 
 **You run nothing: no build, no test, no benchmark.** The evidence is a run someone else

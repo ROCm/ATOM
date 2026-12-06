@@ -6,7 +6,9 @@ Below is the **verbatim text** of Step 7.7 from SKILL.md; you are one of the rea
 ## Step 7.7 — Independent refutation
 
 **Readers who have not seen your reasoning vote on every finding**, with the findings
-false until defended. `_panel.py union` numbers them in `$WORK/union.jsonl`. For each
+false until defended. `_panel.py union` numbers them in `$WORK/union.jsonl`, beside the
+last round's open findings (`"prior": true`, with each finder's disposition), which the
+readers decide alike: SURVIVED keeps one open, KILLED closes it. For each
 reader, `_panel.py seat "$WORK" reader-<k>` makes its own directory (the union, the
 diff, the PR, the rules, `prior.jsonl` and the two trees, nothing of yours); spawn the
 readers at once, each given only `prompts/refuter.md` as `VOTER=reader-<k> render.sh
@@ -40,7 +42,8 @@ the answer being scored.
 # Output
 
 Write `{{WORK}}/ballot.jsonl`, one JSON object per line, exactly one line per finding in
-`union.jsonl`. Every value is checked for its type: `id` a string from `union.jsonl`,
+`union.jsonl`, the last round's open findings (`"prior": true`) included. Every value is
+checked for its type: `id` a string from `union.jsonl`,
 `why` one line of text, `sev` and `duplicate_of` strings when present; a row that fails
 is no vote.
 
@@ -51,7 +54,10 @@ is no vote.
 ```
 
 **Only these two votes.** `KILLED` means the finding comes off the card; use it only when
-you actually refute it. If you cannot refute it, it is `SURVIVED`. If it is true but its
+you actually refute it. If you cannot refute it, it is `SURVIVED`. For an open finding of
+the last round, `SURVIVED` keeps it open and `KILLED` closes it: re-check it at the head
+yourself; the finders' `dispositions` are their evidence, not your vote, and your `why`
+is what the card shows for one you close. If it is true but its
 severity is wrong (`red`, `warn`, `nit`, `pre-existing` — `red` needs a concrete input
 that triggers it, `pre-existing` is a defect already on main), add `"sev"` with the one
 you would give; the severity most voters give is the one posted. The findings come from

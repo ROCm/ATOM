@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-# Run fetch.sh's REAL replay-repo block (bytes extracted by its markers) on a checkout that
+# Run fetch.sh's replay_repo (_fetch_lib.sh, which fetch.sh sources) on a checkout that
 # has a later main, a later branch, tags (one on the replayed base, which a fetch would
 # follow), a FETCH_HEAD, eval cases, tests and archived reports, and assert the repository
 # the agents get holds only what the replayed head and the base tip of that time reach,
@@ -30,7 +30,7 @@ WORK="$T/review-pr-abc123"; mkdir -p "$WORK"
 { echo 'set -euo pipefail'
   printf 'PROJECT_ROOT=%s\nSKILLS_ROOT=%s\nWORK=%s\nATOM_REVIEW_HEAD=%s\nAS_OF_BASE=%s\n' \
     "$P" "$P/.claude/skills" "$WORK" "$HEAD" "$BASE"
-  sed -n '/# >>> replay-repo/,/# <<< replay-repo/p' "$S/fetch.sh"
+  printf '. %q\nreplay_repo\n' "$S/_fetch_lib.sh"
   echo 'echo "ROOT=$PROJECT_ROOT"'
 } > "$T/block.sh"
 out=$(bash "$T/block.sh" 2>&1)
@@ -68,7 +68,7 @@ files_of() {  # <ATOM_REVIEW_HEAD or ''> -> whether gh was asked and pr_files.js
   { echo 'set -euo pipefail'
     printf 'WORK=%s\nREPO=o/r\nPR=1\nATOM_REVIEW_HEAD=%s\n' "$w" "$1"
     printf 'gh() { echo asked >> %s/gh; echo "{}"; }\n' "$w"
-    sed -n '/# >>> file-list/,/# <<< file-list/p' "$S/fetch.sh"
+    printf '. %q\npr_file_list\n' "$S/_fetch_lib.sh"
   } | bash
   echo "gh:$([ -e "$w/gh" ] && echo asked || echo no) list:$([ -e "$w/pr_files.jsonl" ] && echo yes || echo no)"
 }
