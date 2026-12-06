@@ -198,6 +198,31 @@ def families_of(*paths):
 
 
 @pytest.mark.parametrize(
+    "path, status, hk1",
+    [
+        (
+            "tools/scratch_bench.py",
+            "A",
+            True,
+        ),  # named like nothing on a list (hostile16)
+        ("runperf_x.sh", "A", True),
+        ("docs/notes.md", "C", True),
+        ("atom/renamed.py", "R", True),
+        ("atom/x.py", None, True),  # no status known: asked
+        ("runperf_x.sh", "M", False),
+        ("atom/foo.sh", "T", False),
+        ("test_local_x.py", "D", False),
+    ],
+)
+def test_hk1_is_asked_of_every_file_the_pr_adds(path, status, hk1):
+    """HK1 by what git says the PR does to a path, not by its name."""
+    got = triage.derive(
+        {path: {"added": 1, "status": status}, "atom/y.py": {"added": 1, "status": "M"}}
+    )
+    assert ("new-file" in [n for n, _ in got]) is hk1
+
+
+@pytest.mark.parametrize(
     "head, path, n6",
     [
         ("x = 1  # a workaround for now\n", "atom/m.py", True),
@@ -359,33 +384,34 @@ BY_PATH = (
 
 
 @pytest.mark.parametrize(
-    "path, text, atom_rows, cudagraph, aiter",
+    "path, text, atom_rows, product",
     [
-        ("atom/utils/x.py", "x = 1\n", True, True, False),
+        ("atom/utils/x.py", "x = 1\n", True, True),
         # an fp8 dtype or a graph reached through a name no list held (hostile15)
+        ("atom/utils/x.py", "from atom.utils import fp8_dtype as d\n", True, True),
+        ("atom/model_ops/x.py", "from aiter import dtypes\n", True, True),
+        # aiter reached through torch, no import of it (hostile16 I1)
         (
-            "atom/utils/x.py",
-            "from atom.utils import fp8_dtype as d\n",
+            "atom/model_ops/x.py",
+            "import torch\n\ny = torch.ops.aiter.rms_norm\n",
             True,
             True,
-            False,
         ),
-        ("atom/model_ops/x.py", "from aiter import dtypes\n", True, True, True),
-        ("scripts/x.py", "import aiter\n", False, True, True),
-        ("atom/m.cu", "x\n", True, True, False),
-        ("tests/test_x.py", "import aiter\n", False, False, False),
-        ("atom/tests/test_x.py", "import aiter\n", False, False, False),
+        ("scripts/x.py", "import aiter\n", False, True),
+        ("atom/m.cu", "x\n", True, True),
+        ("tests/test_x.py", "import aiter\n", False, False),
+        ("atom/tests/test_x.py", "import aiter\n", False, False),
     ],
 )
 def test_families_no_fact_names_are_asked_of_product_code_by_path(
-    tmp_path, path, text, atom_rows, cudagraph, aiter
+    tmp_path, path, text, atom_rows, product
 ):
     """fp8, CUDA graph, env, stream, queue, batch and kernel rows by path (product code,
-    their area); aiter-dep for a product file importing aiter."""
+    their area); CUDA graph and aiter-dep of every product file, whatever it imports."""
     got = facts_of(tmp_path, {path: "a = 1\n"}, {path: text})["families"]
     assert {f: f in got for f in BY_PATH} == {f: atom_rows for f in BY_PATH}
-    assert ("cudagraph-capture" in got) is cudagraph
-    assert ("aiter-dep" in got) is aiter
+    assert ("cudagraph-capture" in got) is product
+    assert ("aiter-dep" in got) is product
 
 
 def facts_of(tmp_path, base, head):
@@ -456,7 +482,7 @@ def test_no_files_text_decides_a_family(tmp_path, base, head):
     want = {"atom-code", "cpu-gpu-sync", "atom-env-var-outside-registry"}
     assert want <= set(got["families"])
     no_imports = {p: frozenset() for p in paths}
-    files = {p: {"added": 1} for p in paths}
+    files = {p: {"added": 1, "status": "M"} for p in paths}
     assert got["families"] == [n for n, _ in triage.derive(files, "", no_imports)]
 
 

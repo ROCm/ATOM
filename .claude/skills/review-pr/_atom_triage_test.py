@@ -69,11 +69,13 @@ KINDS = [
 @pytest.mark.parametrize("path, want", KINDS)
 def test_one_classifier_decides_every_reader(path, want):
     """kind() is the one answer, and depth (rules.json) and the validation triage
-    (validation_requirement.json) give it: product code is Standard and runtime;
-    build is runtime but Quick; prose and tests are neither."""
+    (validation_requirement.json) give it: product Python is Standard and runtime, any
+    other product file Deep (nothing reads it: hostile16 N5); build is runtime but
+    Quick; prose and tests are neither."""
     assert _atom_triage.kind(path).type == want
+    product = "Deep" if not path.endswith(".py") else "Standard"
     assert _atom_triage.depth(files(path, 1), {})[0] == (
-        "Standard" if want == "product" else "Quick"
+        product if want == "product" else "Quick"
     )
     facts, _ = _atom_triage.validation({path: {"status": "M"}})
     assert facts["families"] == [want]
@@ -95,8 +97,8 @@ AREAS = [
         },
     ),
     (".claude/skills/review-pr/triage.py", {"python"}),
-    (".claude/skills/review-pr/run_one.sh", {"temp-script"}),
-    ("atom/plugin/vllm/x.cu", {"atom", "plugin", "kernel"}),
+    (".claude/skills/review-pr/run_one.sh", set()),
+    ("atom/plugin/vllm/x.cu", {"atom", "plugin"}),
     ("atom/kv_transfer/offload/x.txt", {"atom", "kv-transfer"}),
     ("atom/connectors/mooncake_x.txt", {"atom", "kv-transfer"}),
     (
@@ -125,8 +127,8 @@ AREAS = [
             "python",
         },
     ),
-    ("atom/csrc/k.cu", {"atom", "kernel"}),
-    ("runperf_x", {"temp-script"}),
+    ("atom/csrc/k.cu", {"atom"}),
+    ("runperf_x", set()),
     ("docs/a.md", set()),
     ("tests/test_a.py", {"tests-tree", "test-module", "python"}),
     ("tests/test_a/b.py", {"tests-tree", "python"}),
@@ -383,7 +385,7 @@ def test_the_counts_are_gits_numstat_a_rename_included(tmp_path):
     kept = {"files": files, "root": str(root), "merge_base": base, "head": head}
     (tmp_path / "scope.json").write_text(json.dumps(kept), encoding="utf-8")
     got = triage.scoped_files(tmp_path / "scope.json")
-    assert got == {"atom/new.py": {"added": 1}}
+    assert got == {"atom/new.py": {"added": 1, "status": "R"}}
     assert triage.coverage_text(got).startswith("1 files / 1 added lines")
 
 

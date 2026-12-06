@@ -30,13 +30,13 @@ import _rules_data  # the rules, one record per id: rules.md is rendered from it
 
 def scoped_files(scope_path):
     """`rules`' input: the PR's files as _scope.py recorded them (scope.json `files`,
-    git's own list, read from `-z` output), each with its added-line count, git's
-    numstat; None when git could not name them. A name with a space, or one git
+    git's own list, read from `-z` output), each with its added-line count (git's
+    numstat) and status letter (`--name-status`); None when git could not name them. A name with a space, or one git
     quotes, is as it is."""
     kept = json.loads(pathlib.Path(scope_path).read_text(encoding="utf-8"))
     if kept.get("files") is None:
         return None
-    return OrderedDict((path, {"added": change["additions"]})
+    return OrderedDict((path, {"added": change["additions"], "status": change["status"]})
                        for path, change in kept["files"].items())
 
 
@@ -117,7 +117,8 @@ class Family(NamedTuple):
     and, with `fact` (a top-level package), by content_facts. It is derived when at
     least `at_least` of the PR's paths -- or of their top-level directories, with
     `per_top` -- have a type in `types`, are in area `area` (None: any path), in none of
-    the areas `unless`, and, with `fact`, import it (or their head blob did not parse)."""
+    the areas `unless`, with `fact` import it (or their head blob did not parse), and
+    with `new_only` are added by the PR (is_new)."""
 
     name: str
     rules: str
@@ -127,6 +128,18 @@ class Family(NamedTuple):
     at_least: int = 1
     per_top: bool = False
     fact: Optional[str] = None
+    new_only: bool = False
+
+
+# git's status letters for a path the merge base already has: modified, type changed,
+# deleted. Any other status -- added, copied, renamed, one git may add later, or none
+# known -- names a path new to the tree.
+EXISTING = frozenset("MTD")
+
+
+def is_new(change):
+    """Whether the PR adds the path whose change (scoped_files' value) is `change`."""
+    return change.get("status") not in EXISTING
 
 
 # A diff with no code in it -- docs, the skill's own prose -- has no surface for any code
@@ -148,9 +161,10 @@ FAMILIES = (
     # set is in its text, which triage does not read: one checklist row, asked of every
     # change to code under atom/ (it decides no depth).
     Family("atom-code", "B1 B2 B6 A3 D10 F2", "atom"),
-    # An aiter call is in a file that imports aiter (content_facts: the top-level
-    # packages `ast` finds it importing), under atom/ or not (atomrl/ too).
-    Family("aiter-dep", "E1 B5", None, PRODUCT, fact="aiter"),
+    # An aiter call needs no import of aiter: torch.ops.aiter.<op> reaches it through
+    # torch (hostile16), and a module handed in reaches it through neither. Asked of
+    # every product file, under atom/ or not (atomrl/ too).
+    Family("aiter-dep", "E1 B5", None, PRODUCT),
     # What these defects use -- an fp8 dtype, a CUDA graph, the process environment, a
     # stream, a blocking queue, a ScheduledBatch -- is reached through names no list
     # holds whole (an alias, a re-export, a method of an object passed in): every such
@@ -161,7 +175,10 @@ FAMILIES = (
     Family("stream-sync", "G1", "atom", PRODUCT),
     Family("blocking-queue", "G1b", "atom", PRODUCT),
     Family("scheduledbatch-mutation", "H1", "atom", PRODUCT),
-    Family("temp-script", "HK1", "temp-script"),
+    # A temporary file is named however its author likes: no name list holds them all.
+    # Asked of every file the PR adds (any status but git's M, T and D, the three that
+    # name a path already in the tree; no status known counts as added).
+    Family("new-file", "HK1", types=EVERY, new_only=True),
     Family("incomplete-code", "HK4"),
     # Three or more top-level directories.
     Family("scattered-diff", "HK2", types=EVERY, at_least=3, per_top=True),
@@ -226,14 +243,15 @@ def _holds(fact, got):
     return fact is None or got is None or fact in got
 
 
-def fires(family, kinds, facts):
-    """Whether `family` is derived for the paths `kinds` ({path: Kind}) whose content
-    facts are `facts` (content_facts)."""
+def fires(family, files, kinds, facts):
+    """Whether `family` is derived for the PR's `files` ({path: change}), whose kinds
+    are `kinds` ({path: Kind}) and content facts `facts` (content_facts)."""
     counted = {k.top if family.per_top else path for path, k in kinds.items()
                if k.type in family.types
                and (family.area is None or family.area in k.areas)
                and not family.unless & k.areas
-               and _holds(family.fact, facts.get(path, frozenset()))}
+               and _holds(family.fact, facts.get(path, frozenset()))
+               and (not family.new_only or is_new(files[path]))}
     return len(counted) >= family.at_least
 
 
@@ -286,7 +304,7 @@ def derive(files, title="", facts=None):
         return [(TEXT_ONLY.name, TEXT_ONLY.rules)]
     kinds = {p: _atom_triage.kind(p) for p in files}
     facts = content_facts(files, None) if facts is None else facts
-    return [(f.name, f.rules) for f in FAMILIES if fires(f, kinds, facts)]
+    return [(f.name, f.rules) for f in FAMILIES if fires(f, files, kinds, facts)]
 
 
 # Rules deliberately absent from every derivation, with the reason. A rule not on this
@@ -372,6 +390,8 @@ def condition(family):
         out += ", not " + "/".join(f"`{a}`" for a in sorted(family.unless))
     if family.fact:
         out += f", head blob imports `{family.fact}`"
+    if family.new_only:
+        out += ", added by the PR"
     if family.at_least > 1:
         out += f", {family.at_least}+ {'top-level directories' if family.per_top else 'paths'}"
     return out

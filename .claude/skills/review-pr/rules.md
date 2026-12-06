@@ -934,7 +934,7 @@ later, re-add the specific one with that citation — not the whole family uncit
 
 | Check | Trigger | Flag |
 |---|---|---|
-| HK1 Temp script | `runperf-*.sh`, `test_local_*.py` in diff | `⚠️ [file] looks temporary — remove before merge` |
+| HK1 Temp script | A file the PR adds that reads as a one-off (a local run, a benchmark or probe script, scratch output) | `⚠️ [file] looks temporary — remove before merge` |
 | HK2 Unrelated files | Files with no connection to PR purpose | `⚠️ [file] appears unrelated` |
 | HK3 Bug fix without test | No regression test or repro script | `📝 bug fix without test — how to prevent regression?` |
 | HK4 TODO/stub in new path | `# TODO`, `# FIXME`, `raise NotImplementedError`, lone `pass` on a `+` line inside a new branch | `⚠️ [location] — incomplete implementation in new code path, will silently not execute on default path` |

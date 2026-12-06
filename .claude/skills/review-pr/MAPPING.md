@@ -13,14 +13,14 @@ on a copy that differs, which is how a disagreement with the deriver is caught.
 | `tier2-shared-op`                     | A1 A2 B6 | area `tier2`, build/product/test |
 | `plugin-bridge`                       | E2 E3 | area `plugin`, build/product/test |
 | `atom-code`                           | B1 B2 B6 A3 D10 F2 | area `atom`, build/product/test |
-| `aiter-dep`                           | E1 B5 | any path, product, head blob imports `aiter` |
+| `aiter-dep`                           | E1 B5 | any path, product |
 | `fp8-quant`                           | C1 C2 | area `atom`, product |
 | `cudagraph-capture`                   | D1 D4 | any path, product |
 | `env-var-registry`                    | HK5 | area `atom`, product |
 | `stream-sync`                         | G1 | area `atom`, product |
 | `blocking-queue`                      | G1b | area `atom`, product |
 | `scheduledbatch-mutation`             | H1 | area `atom`, product |
-| `temp-script`                         | HK1 | area `temp-script`, build/product/test |
+| `new-file`                            | HK1 | any path, build/product/prose/test, added by the PR |
 | `incomplete-code`                     | HK4 | any path, build/product/test |
 | `scattered-diff`                      | HK2 | any path, build/product/prose/test, 3+ top-level directories |
 | `kv-transfer`                         | A4 D10 F2 | area `kv-transfer`, build/product/test |

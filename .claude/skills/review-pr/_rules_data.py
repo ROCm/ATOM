@@ -1467,7 +1467,7 @@ Trigger: `grid = lambda` or `tl.program_id` on an added line.
         "id": "HK1",
         "category": "Housekeeping",
         "title": "Temp script",
-        "trigger": "`runperf-*.sh`, `test_local_*.py` in diff",
+        "trigger": "A file the PR adds that reads as a one-off (a local run, a benchmark or probe script, scratch output)",
         "flag": "`⚠️ [file] looks temporary — remove before merge`",
     },
     {
