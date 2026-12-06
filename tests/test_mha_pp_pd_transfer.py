@@ -33,9 +33,10 @@ with atom_without_aiter() as load:
     mc = load("atom.kv_transfer.disaggregation.mooncake.mooncake_connector")
     aiter_attention = load("atom.model_ops.attentions.aiter_attention")
     attention_mha = load("atom.model_ops.attention_mha")
+    m3_attn = load("atom.model_ops.minimax_m3.attention_impl")
     sparse_attn = load("atom.model_ops.minimax_m3.sparse_attn")
 PagedAttentionImpl = attention_mha.PagedAttentionImpl
-SparseMHAPagedAttentionImpl = attention_mha.SparseMHAPagedAttentionImpl
+SparseMHAPagedAttentionImpl = m3_attn.SparseMHAPagedAttentionImpl
 
 
 class _Memory:

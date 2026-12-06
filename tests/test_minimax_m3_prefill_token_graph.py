@@ -35,6 +35,7 @@ def m():
         yield SimpleNamespace(
             load=load,
             attention_mha=load("atom.model_ops.attention_mha"),
+            m3_attn=load("atom.model_ops.minimax_m3.attention_impl"),
             base=load("atom.model_ops.base_attention"),
             eagle_proposer=load("atom.spec_decode.eagle_proposer"),
             forward_context=load("atom.utils.forward_context"),
@@ -68,7 +69,7 @@ def test_a_prefill_runs_the_rows_its_metadata_covers(m, index_cache):
     covers: fewer on a prefill padded to a token-graph bucket. A PCP rank's
     rows are a shard of the covered ones and all run; no FP4 cache runs
     there."""
-    impl = _m3_impl(m.attention_mha)
+    impl = _m3_impl(m.m3_attn)
     impl.index_cache_dtype = index_cache
     q = torch.zeros(8, 1)
     assert impl._metadata_rows(q, 5) == 5
@@ -119,7 +120,7 @@ def test_m3_dense_layers_name_their_impl_and_vllm_keeps_its_own(monkeypatch, m):
     code = compile(ast.Module(body, []), "layer.py", "exec")
     exec(code, scope)  # noqa: S102 - only AST nodes from this repository's source
     config = SimpleNamespace(hf_config=SimpleNamespace(model_type="minimax_m3"))
-    mha = m.attention_mha
+    mha = m.m3_attn
     dense = {"rotary_emb": 1, "q_norm": 1, "k_norm": 1}
 
     def mapped(**kwargs):
@@ -421,7 +422,7 @@ def test_a_padded_m3_prefill_attends_and_writes_like_the_eager_one(
     rows, slots = 5, torch.tensor([9, 2, 7, 4, 11])
     _kernels(monkeypatch, m, slots)
     _model_stub(monkeypatch, m)
-    impls = [_m3_impl(m.attention_mha), _m3_impl(m.attention_mha)]
+    impls = [_m3_impl(m.m3_attn), _m3_impl(m.m3_attn)]
     impls[1].skip_index_topk, impls[1].layer_num = True, 1
     impls[0].index_topk_cache_state = impls[1].index_topk_cache_state = {}
     _layers(monkeypatch, m, impls)
@@ -475,7 +476,7 @@ def test_the_cache_write_gets_the_layers_tensors_whatever_the_step(
     step context at all), a prefill and a padded prefill hand the fused write
     the layer's tensors as they came, every row of them."""
     rows = 8
-    impl = _m3_impl(m.attention_mha)
+    impl = _m3_impl(m.m3_attn)
     seen = []
     monkeypatch.setattr(
         m.attention_mha.aiter,
@@ -523,7 +524,7 @@ def _dense_impl(monkeypatch, m, backend):
     monkeypatch.setattr(
         shared, "dispatch_backend", lambda self, *args: getattr(self, backend)
     )
-    impl = object.__new__(m.attention_mha.MiniMaxM3DenseAttentionImpl)
+    impl = object.__new__(m.m3_attn.MiniMaxM3DenseAttentionImpl)
     torch.nn.Module.__init__(impl)
     impl.num_heads, impl.num_kv_heads, impl.head_dim = H, 1, D
     return impl, writes, attends
@@ -592,6 +593,6 @@ def test_a_decode_step_runs_a_dense_layer_through_the_shared_impl_alone(m):
     """The dense impl overrides the two prefill backends and nothing else: a
     decode step, which the dispatch never hands them, runs the shared impl's
     own functions."""
-    dense = m.attention_mha.MiniMaxM3DenseAttentionImpl
+    dense = m.m3_attn.MiniMaxM3DenseAttentionImpl
     own = {name for name in vars(dense) if not name.startswith("__")}
     assert own == {*_DENSE_BACKENDS, "_attend_scheduled_rows"}

@@ -90,7 +90,7 @@ def test_the_sparse_attention_runs_only_the_rows_the_metadata_covers(
     (a DP decode's, a prefill's token-graph bucket) are never read and the output is
     zero there. An FP8 output (an FP8 KV only) goes whole to its own PA, which writes
     its pad rows, and is what the impl returns."""
-    attention_mha = load("atom.model_ops.attention_mha")
+    attention_mha = load("atom.model_ops.minimax_m3.attention_impl")
     index_topk = load("atom.model_ops.minimax_m3.index_topk")
     sparse_attn = load("atom.model_ops.minimax_m3.sparse_attn")
 

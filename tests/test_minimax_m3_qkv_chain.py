@@ -21,6 +21,7 @@ def m():
             qkv_chain=load("atom.model_ops.minimax_m3.qkv_chain"),
             sparse_attn=load("atom.model_ops.minimax_m3.sparse_attn"),
             attention_mha=load("atom.model_ops.attention_mha"),
+            m3_attn=load("atom.model_ops.minimax_m3.attention_impl"),
             model=load("atom.models.minimax_m3.model"),
             export=load("atom.model_loader.weight_cache.export"),
             aiter_attention=load("atom.model_ops.attentions.aiter_attention"),
@@ -569,7 +570,7 @@ class _NoCache:
 
 
 def _impl(m):
-    impl = object.__new__(m.attention_mha.SparseMHAPagedAttentionImpl)
+    impl = object.__new__(m.m3_attn.SparseMHAPagedAttentionImpl)
     torch.nn.Module.__init__(impl)
     impl.qkv_chain_codes = {}
     impl.layer_num = 0
@@ -584,7 +585,7 @@ def _impl(m):
 def test_rope_cache_consumes_only_its_micro_batchs_parked_codes(
     monkeypatch, m, park_ub, run_ub, consumed
 ):
-    am = m.attention_mha
+    am = m.m3_attn
     impl = _impl(m)
     ub = [park_ub]
     monkeypatch.setattr(am, "tbo_current_ubatch_id", lambda: ub[0])

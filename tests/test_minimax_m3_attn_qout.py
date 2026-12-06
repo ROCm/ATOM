@@ -19,6 +19,7 @@ def m():
     with atom_without_aiter() as load:
         yield SimpleNamespace(
             attention_mha=load("atom.model_ops.attention_mha"),
+            m3_attn=load("atom.model_ops.minimax_m3.attention_impl"),
             attn_qout=load("atom.model_ops.minimax_m3.attn_qout"),
             m3=load("atom.models.minimax_m3.model"),
         )
@@ -30,11 +31,11 @@ def _impl(enabled, parked="stale"):
 
 def _call(m, impl, rows, q_rows=None):
     q = torch.zeros((q_rows or rows, 16, 128), dtype=torch.bfloat16)
-    return m.attention_mha.SparseMHAPagedAttentionImpl._qout_buffers(impl, q, rows)
+    return m.m3_attn.SparseMHAPagedAttentionImpl._qout_buffers(impl, q, rows)
 
 
 def test_impl_defaults_off(m):
-    cls = m.attention_mha.SparseMHAPagedAttentionImpl
+    cls = m.m3_attn.SparseMHAPagedAttentionImpl
     assert cls.writes_oproj_input is False and cls.oproj_input_result is None
 
 

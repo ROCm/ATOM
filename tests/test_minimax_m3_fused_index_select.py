@@ -19,6 +19,7 @@ def m():
     with atom_without_aiter() as load:
         yield SimpleNamespace(
             attention_mha=load("atom.model_ops.attention_mha"),
+            m3_attn=load("atom.model_ops.minimax_m3.attention_impl"),
             index_topk=load("atom.model_ops.minimax_m3.index_topk"),
         )
 
@@ -46,13 +47,11 @@ def _md(nvfp4=True, scorer=True, max_seq_len=1000):
 
 @pytest.fixture
 def aiter_with_select(monkeypatch, m):
-    monkeypatch.setattr(m.attention_mha, "FP4_CACHE_DTYPES", ("fp4", "nvfp4"))
+    monkeypatch.setattr(m.m3_attn, "FP4_CACHE_DTYPES", ("fp4", "nvfp4"))
 
 
 def _call(m, impl, rows, md):
-    return m.attention_mha.SparseMHAPagedAttentionImpl._fused_index_select(
-        impl, rows, md
-    )
+    return m.m3_attn.SparseMHAPagedAttentionImpl._fused_index_select(impl, rows, md)
 
 
 def test_taken(aiter_with_select, m):
@@ -79,7 +78,7 @@ def test_refused(aiter_with_select, m, impl_kw, md_kw, rows):
 def _sparse_decode_layer(m, *, skip_index_topk):
     """A minimal ``SparseMHAPagedAttentionImpl`` for ``_sparse_decode``, NVFP4 / fused
     index select configured, no GPU op bound beyond what each test monkeypatches."""
-    layer = object.__new__(m.attention_mha.SparseMHAPagedAttentionImpl)
+    layer = object.__new__(m.m3_attn.SparseMHAPagedAttentionImpl)
     torch.nn.Module.__init__(layer)
     layer.kv_cache_dtype = layer.index_cache_dtype = "nvfp4"
     layer.indexer_cp_group = None

@@ -23,7 +23,7 @@ from atom.config import Config, QuantizationConfig, get_current_atom_config
 from atom.distributed.indexer_cp import indexer_cp_enabled
 from atom.distributed.ulysses_sp import local_num_kv_heads
 from atom.model_ops import module_dispatch_ops as _module_dispatch_ops  # noqa: F401
-from atom.model_ops.attention_mha import (
+from atom.model_ops.minimax_m3.attention_impl import (
     MiniMaxM3DenseAttentionImpl,
     SparseMHAPagedAttentionImpl,
 )

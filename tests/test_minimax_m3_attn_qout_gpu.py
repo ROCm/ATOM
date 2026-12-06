@@ -129,7 +129,7 @@ def test_impl_handoff_then_an_ineligible_step_falls_back(monkeypatch):
     """``_qout_buffers`` parks the buffers the attention writes; ``oproj_input`` hands
     them over once and clears them. A following 4-row step (outside 8..128) parks
     nothing, and ``oproj_input`` quantizes that step's own bf16 output."""
-    from atom.model_ops import attention_mha
+    from atom.model_ops.minimax_m3 import attention_impl
     from atom.model_ops.minimax_m3 import attn_qout
 
     impl = SimpleNamespace(writes_oproj_input=True, oproj_input_result=None)
@@ -138,7 +138,7 @@ def test_impl_handoff_then_an_ineligible_step_falls_back(monkeypatch):
         compilation_config=SimpleNamespace(static_forward_context={LAYER: layer})
     )
     monkeypatch.setattr(attn_qout, "get_current_atom_config", lambda: config)
-    buffers = attention_mha.SparseMHAPagedAttentionImpl._qout_buffers
+    buffers = attention_impl.SparseMHAPagedAttentionImpl._qout_buffers
 
     # eligible step: 14 requests x 4 = 56 rows
     s = _setup(CASES[1][0], CASES[1][1], seed=3)
