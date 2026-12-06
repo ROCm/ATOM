@@ -19,19 +19,26 @@ both ways (it read a write inside a docstring, missed `getenv` imported from `os
 knob split over lines, a line moved into `forward`); which of those a diff holds is the
 reviewer's to read in the rule bodies the families expand to.
 """
-import ast, collections, difflib, json, sys, pathlib
+
+import ast
+import collections
+import difflib
+import json
+import pathlib
+import sys
 from collections import OrderedDict
-from typing import NamedTuple, Optional
+from typing import NamedTuple
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _atom_triage  # ATOM-only and linted: file type, areas, depth, STEPn sections
-import _scope  # the PR's files and their blobs, from git
 import _rules_data  # the rules, one record per id: rules.md is rendered from it
+import _scope  # the PR's files and their blobs, from git
+
 
 def scoped_files(scope_path):
     """`rules`' input: the PR's files as _scope.py recorded them (scope.json `files`,
     git's own list, read from `-z` output), each with its added-line count (git's
-    numstat), status letter (`--name-status`), whether git reads it as binary (numstat's
+    numstat), status letter (`--raw`), whether git reads it as binary (numstat's
     `-`) and its `review-depth` attribute (_scope.depth_attrs), each None when not
     recorded (code, to depth); None when git could not name them. A name with a space,
     or one git quotes, is as it is."""
@@ -39,10 +46,17 @@ def scoped_files(scope_path):
     if kept.get("files") is None:
         return None
     return OrderedDict(
-        (path, {"added": change["additions"], "status": change["status"],
+        (
+            path,
+            {
+                "added": change["additions"],
+                "status": change["status"],
                 "binary": change.get("binary"),
-                "review_depth": change.get(_scope.REVIEW_DEPTH)})
-        for path, change in kept["files"].items())
+                "review_depth": change.get(_scope.REVIEW_DEPTH),
+            },
+        )
+        for path, change in kept["files"].items()
+    )
 
 
 def head_source(scope_path):
@@ -93,7 +107,9 @@ def coverage_text(files):
     # Both counts exclude tests, for the same reason and so they cannot disagree: a diff
     # of three source files and nine test files is three files of review surface, and
     # counting the nine would flag exactly the PRs that are best covered.
-    code = {path: f for path, f in files.items() if _atom_triage.kind(path).type != "test"}
+    code = {
+        path: f for path, f in files.items() if _atom_triage.kind(path).type != "test"
+    }
     nf = len(code)
     na = sum(f["added"] for f in code.values())
     if nf <= BIG_FILES and na <= BIG_ADDED:
@@ -127,12 +143,12 @@ class Family(NamedTuple):
 
     name: str
     rules: str
-    area: Optional[str] = None
+    area: str | None = None
     types: frozenset = CODE
     unless: frozenset = frozenset()
     at_least: int = 1
     per_top: bool = False
-    fact: Optional[str] = None
+    fact: str | None = None
     new_only: bool = False
 
 
@@ -212,8 +228,13 @@ FAMILIES = (
     # J1, the iron rule (user, 2026-12-01): product code under atom/ must not leave the
     # process environment changed. process_env.py is the home of the allowed forms;
     # atom/plugin/ runs in a host engine's process, which ATOM does not own.
-    Family("atom-process-code", "J1", "atom", PRODUCT,
-           frozenset(("plugin", "process-env-module"))),
+    Family(
+        "atom-process-code",
+        "J1",
+        "atom",
+        PRODUCT,
+        frozenset(("plugin", "process-env-module")),
+    ),
     # N1 (ATOM#2535): an engine tunable read outside atom/utils/envs.py.
     Family("atom-env-var-outside-registry", "N1", "engine"),
     # N2 (ATOM#741): a new switch in the registry that defaults off.
@@ -253,12 +274,15 @@ def _holds(fact, got):
 def fires(family, files, kinds, facts):
     """Whether `family` is derived for the PR's `files` ({path: change}), whose kinds
     are `kinds` ({path: Kind}) and content facts `facts` (content_facts)."""
-    counted = {k.top if family.per_top else path for path, k in kinds.items()
-               if k.type in family.types
-               and (family.area is None or family.area in k.areas)
-               and not family.unless & k.areas
-               and _holds(family.fact, facts.get(path, frozenset()))
-               and (not family.new_only or is_new(files[path]))}
+    counted = {
+        k.top if family.per_top else path
+        for path, k in kinds.items()
+        if k.type in family.types
+        and (family.area is None or family.area in k.areas)
+        and not family.unless & k.areas
+        and _holds(family.fact, facts.get(path, frozenset()))
+        and (not family.new_only or is_new(files[path]))
+    }
     return len(counted) >= family.at_least
 
 
@@ -326,25 +350,43 @@ def derive(files, title="", facts=None):
 # the pre-pipeline SKILL.md prose, same as every rule here -- they are not dead weight, they
 # are P1's raw material for regrowing ATOM's own rule-family axis from real review history.
 # Do not trim rules.md to make this list shrink; the gap is the thing to see, not to hide.
-_P1_FAMILY_AXIS = ("the P0 minimal deriver does not emit this family; P1 owns regrowing "
-                   "ATOM's full rule-family axis from real ATOM review history, and this "
-                   "body is its raw material, not dead text")
-UNREACHABLE_BY_DESIGN = {rid: _P1_FAMILY_AXIS for rid in (
-    "B3", "B4", "C3", "D1b", "D5", "D6", "D8", "D9", "F1",
-    "HK3", "HK6", "HK7",
-)}
+_P1_FAMILY_AXIS = (
+    "the P0 minimal deriver does not emit this family; P1 owns regrowing "
+    "ATOM's full rule-family axis from real ATOM review history, and this "
+    "body is its raw material, not dead text"
+)
+UNREACHABLE_BY_DESIGN = {
+    rid: _P1_FAMILY_AXIS
+    for rid in (
+        "B3",
+        "B4",
+        "C3",
+        "D1b",
+        "D5",
+        "D6",
+        "D8",
+        "D9",
+        "F1",
+        "HK3",
+        "HK6",
+        "HK7",
+    )
+}
 
 # Every rule id a family carries: the fallback set when derivation fails, and the
 # ids rules.md must hold a body for.
-ALL_RULES = " ".join(dict.fromkeys(
-    r for f in (TEXT_ONLY,) + FAMILIES for r in f.rules.split()))
+ALL_RULES = " ".join(
+    dict.fromkeys(r for f in (TEXT_ONLY,) + FAMILIES for r in f.rules.split())
+)
 
 
 def rule_text(rule):
     """One rule as rules.md shows it: a housekeeping table row, else its bold heading
     line and its body."""
     if "trigger" in rule:
-        return f"| {rule['id']} {rule['title']} | {rule['trigger']} | {rule['flag']} |\n"
+        return (
+            f"| {rule['id']} {rule['title']} | {rule['trigger']} | {rule['flag']} |\n"
+        )
     return f"**{rule['id']} — {rule['title']}\n{rule['body']}"
 
 
@@ -366,7 +408,8 @@ def expand_rules(rule_ids):
     The derivation cuts which rules the reviewer is TOLD to check: over the 20 merged
     ATOM PRs of hostile13 (2026-12), a median of 34.5 of the 53 derivable ids, and every
     rule's text still shipped in SKILL.md once and loaded on every review. Telling a
-    reader to ignore what is in front of them is not the same as not putting it there."""
+    reader to ignore what is in front of them is not the same as not putting it there.
+    """
     want = set(rule_ids)
     cats = {c["key"]: c for c in _rules_data.CATEGORIES}
     out, emitted, last = [], [], None
@@ -415,18 +458,22 @@ def render_mapping():
     or emitted one call deeper, was silently left out. Both now read the one table."""
     rows = (TEXT_ONLY,) + FAMILIES
     width = max(len(f.name) for f in rows)
-    lines = ["# Family -> rule mapping",
-             "",
-             "Generated by `triage.py render`. Do not edit — regenerate with",
-             "`python3 triage.py render`; `triage.py rendered` (the selftest lane) fails",
-             "on a copy that differs, which is how a disagreement with the deriver is caught.",
-             "",
-             f"{len(rows)} families, {len(ALL_RULES.split())} distinct rule ids.",
-             "",
-             "| family | rules | derived for |",
-             "|---|---|---|"]
+    lines = [
+        "# Family -> rule mapping",
+        "",
+        "Generated by `triage.py render`. Do not edit — regenerate with",
+        "`python3 triage.py render`; `triage.py rendered` (the selftest lane) fails",
+        "on a copy that differs, which is how a disagreement with the deriver is caught.",
+        "",
+        f"{len(rows)} families, {len(ALL_RULES.split())} distinct rule ids.",
+        "",
+        "| family | rules | derived for |",
+        "|---|---|---|",
+    ]
     for f in rows:
-        lines.append(f"| `{f.name}`{' ' * (width - len(f.name))} | {f.rules} | {condition(f)} |")
+        lines.append(
+            f"| `{f.name}`{' ' * (width - len(f.name))} | {f.rules} | {condition(f)} |"
+        )
     excl = sorted(UNREACHABLE_BY_DESIGN)
     if excl:
         lines += ["", "Documented but deliberately never derived:", ""]
@@ -468,8 +515,10 @@ def new_imports(head_tree, base_tree):
     hold as often, compared as `ast.dump` without positions: an import moved or merely
     reformatted is not new."""
     old = collections.Counter(
-        _key(n) for n in (ast.walk(base_tree) if base_tree else ())
-        if isinstance(n, IMPORT_NODES))
+        _key(n)
+        for n in (ast.walk(base_tree) if base_tree else ())
+        if isinstance(n, IMPORT_NODES)
+    )
     out = []
     for node in ast.walk(head_tree):
         if not isinstance(node, IMPORT_NODES):
@@ -553,8 +602,11 @@ def check_import(path, node, merged):
         mods = [a.name for a in node.names if merged.first_party(a.name)]
         if not mods:
             return "other", []
-        return "checked", [f"module '{m}' is not in the merged tree"
-                           for m in mods if merged.module(m) is None]
+        return "checked", [
+            f"module '{m}' is not in the merged tree"
+            for m in mods
+            if merged.module(m) is None
+        ]
     mod = module_of(path, node)
     if mod is None:
         return "not checked: its dots climb out of the tree", []
@@ -572,10 +624,14 @@ def check_import(path, node, merged):
         defined = bindings(tree) if tree is not None else None
         if defined is None:
             return f"not checked: what {where} exports is not decidable from it", []
-    missing = [n for n in names
-               if n not in defined and merged.module(f"{mod}.{n}") is None]
-    return "checked", [f"'{n}' is bound neither in {where or mod.replace('.', '/') + '/'} "
-                       "nor as its submodule" for n in missing]
+    missing = [
+        n for n in names if n not in defined and merged.module(f"{mod}.{n}") is None
+    ]
+    return "checked", [
+        f"'{n}' is bound neither in {where or mod.replace('.', '/') + '/'} "
+        "nor as its submodule"
+        for n in missing
+    ]
 
 
 def sweep(scope, merged_tree):
@@ -602,7 +658,9 @@ def sweep(scope, merged_tree):
             elif state == "other":
                 other += 1
             else:
-                skipped.append((path, f"`{text}`: {state.removeprefix('not checked: ')}"))
+                skipped.append(
+                    (path, f"`{text}`: {state.removeprefix('not checked: ')}")
+                )
     return bad, checked, read, skipped, other
 
 
@@ -612,13 +670,20 @@ def render_symbols(scope, applies):
         return "NOT CHECKED: git could not name the PR's files (scope.json)\n"
     tree = applies.get("merged_tree")
     if not tree:
-        return ("NOT CHECKED: git did not merge the PR's head into its merge target "
-                "(applies.json), so there is no merged tree to resolve its imports in\n")
+        return (
+            "NOT CHECKED: git did not merge the PR's head into its merge target "
+            "(applies.json), so there is no merged tree to resolve its imports in\n"
+        )
     bad, checked, read, skipped, other = sweep(scope, tree)
-    out = [f"UNRESOLVED-IMPORT: {why}\n  added by {path}: {text}" for path, text, why in bad]
-    out.append(f"checked {checked} first-party import(s) the PR adds, in {read} Python "
-               f"file(s), against the merged tree {tree[:12]}; {other} not first-party; "
-               f"{len(skipped)} not checked" + (":" if skipped else ""))
+    out = [
+        f"UNRESOLVED-IMPORT: {why}\n  added by {path}: {text}"
+        for path, text, why in bad
+    ]
+    out.append(
+        f"checked {checked} first-party import(s) the PR adds, in {read} Python "
+        f"file(s), against the merged tree {tree[:12]}; {other} not first-party; "
+        f"{len(skipped)} not checked" + (":" if skipped else "")
+    )
     out += [f"  not checked: {path}: {why}" for path, why in skipped]
     return "\n".join(out) + "\n"
 
@@ -638,11 +703,21 @@ def rules_mode(title, facts, scope_path):
         files = scoped_files(scope_path)
         content = content_facts(files or {}, head_source(scope_path))
         types = derive(files, title, content) if files else []
-    except Exception as exc:
-        # Never take the review down, and never silently narrow it: files this cannot
-        # read fall back to the full rule set, which is the pre-derivation behaviour.
-        print(f"  DERIVATION FAILED ({type(exc).__name__}: {exc}) -- falling back to all rules",
-              file=sys.stderr)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        _scope.ScopeError,
+    ) as exc:
+        # Never take the review down, and never silently narrow it: a scope.json or a
+        # blob this cannot read (a file, its JSON, a field git did not give, git itself)
+        # falls back to the full rule set, which is the pre-derivation behaviour.
+        print(
+            f"  DERIVATION FAILED ({type(exc).__name__}: {exc}) -- falling back to all rules",
+            file=sys.stderr,
+        )
         print(f"    [derivation-failed     ] {ALL_RULES}")
         _atom_triage.write_facts(facts, None, None, ALL_RULES.split(), [])
         return 0
@@ -651,15 +726,20 @@ def rules_mode(title, facts, scope_path):
         _atom_triage.write_facts(facts, None, None, ALL_RULES.split(), [])
         return 0
     rules = sorted({r for _, rs in types for r in rs.split()})
-    print(f"  files={len(files)}  types={len(types)}  rules={len(rules)}/{len(ALL_RULES.split())}")
+    print(
+        f"  files={len(files)}  types={len(types)}  rules={len(rules)}/{len(ALL_RULES.split())}"
+    )
     depth = _atom_triage.depth(files, content)
     print(coverage_line(files))
     print(f"  depth: {depth[0]} -- {depth[1]}")
     areas = {p: _atom_triage.kind(p).areas for p in files}
-    tiers = {p: "TIER1" if "tier1" in a else "TIER2" if "tier2" in a else "TIER3"
-             for p, a in areas.items()}
-    _atom_triage.write_facts(facts, coverage_text(files), depth, rules,
-                             [n for n, _ in types], tiers)
+    tiers = {
+        p: "TIER1" if "tier1" in a else "TIER2" if "tier2" in a else "TIER3"
+        for p, a in areas.items()
+    }
+    _atom_triage.write_facts(
+        facts, coverage_text(files), depth, rules, [n for n, _ in types], tiers
+    )
     for n, rs in types:
         print(f"    [{n:20s}] {rs}")
     return 0
@@ -673,8 +753,11 @@ def expand_mode(facts):
     if missing:
         # A derived rule with no body is a rule table that drifted from the deriver.
         # Say so loudly: silently emitting 11 of 12 reads exactly like emitting 12.
-        print(f"\nMISSING-RULE-TEXT: {' '.join(missing)} derived but not found in "
-              "_rules_data.py", file=sys.stderr)
+        print(
+            f"\nMISSING-RULE-TEXT: {' '.join(missing)} derived but not found in "
+            "_rules_data.py",
+            file=sys.stderr,
+        )
         return 1
     print(f"\n({len(emitted)} rule bodies)", file=sys.stderr)
     return 0
@@ -697,8 +780,14 @@ def render_mode(where, check):
         have = path.read_text(encoding="utf-8") if path.is_file() else ""
         if have != want:
             bad += 1
-            sys.stdout.writelines(difflib.unified_diff(
-                have.splitlines(True), want.splitlines(True), str(path), f"{name} (rendered)"))
+            sys.stdout.writelines(
+                difflib.unified_diff(
+                    have.splitlines(True),
+                    want.splitlines(True),
+                    str(path),
+                    f"{name} (rendered)",
+                )
+            )
             print(f"NOT-RENDERED: {path} differs from `triage.py render`")
     return 1 if bad else 0
 
@@ -711,8 +800,9 @@ def main(argv):
     if len(argv) == 2 and argv[0] == "expand":
         return expand_mode(argv[1])
     if len(argv) == 3 and argv[0] == "symbols":
-        scope, applies = (json.loads(pathlib.Path(a).read_text(encoding="utf-8"))
-                          for a in argv[1:])
+        scope, applies = (
+            json.loads(pathlib.Path(a).read_text(encoding="utf-8")) for a in argv[1:]
+        )
         sys.stdout.write(render_symbols(scope, applies))
         return 0
     print(USAGE, file=sys.stderr)

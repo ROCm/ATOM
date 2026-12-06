@@ -97,10 +97,10 @@ atom_sglang = "atom.plugin.sglang.register:register_plugin"
 # _scope.py, their tests and the shell-region tests -- and so does _notify.py,
 # whose owner map was rewritten for ATOM against a different set of failure
 # classes rather than carried over with renames, and so do _publish.py and
-# _collect.py, rewritten for ATOM's panel and sandbox. Drop this
+# _collect.py, rewritten for ATOM's panel and sandbox, and triage.py, rewritten
+# to derive ATOM's rules from git's facts. Drop this
 # exemption once review-pr re-vendors against a newer aiter commit and the delta
 # is re-audited, or once a file here is deliberately rewritten past recognition.
-".claude/skills/review-pr/triage.py" = ["ALL"]
 ".claude/skills/review-pr/queue_gate.py" = ["ALL"]
 ".claude/skills/review-pr/queue_gate_test.py" = ["ALL"]
 ".claude/skills/review-pr/watchdog.py" = ["ALL"]
@@ -133,9 +133,10 @@ atom_sglang = "atom.plugin.sglang.register:register_plugin"
 # so the port stays diffable against `git -C aiter show c1c482e00:<path>` and
 # can be offered back upstream. Reformatting them breaks that comparison
 # permanently. The exemption follows the FILES, not the directory: it does
-# not cover review-pr/tests/ (written for ATOM on this branch) or _notify.py
+# not cover review-pr/tests/ (written for ATOM on this branch), _notify.py
 # (its owner-resolution was substantially rewritten for ATOM, not just
-# renamed, so it is linted normally). Drop this once review-pr re-vendors
+# renamed, so it is linted normally) or triage.py (rewritten for ATOM's rules,
+# formatted and linted normally). Drop this once review-pr re-vendors
 # against a newer aiter commit and the delta is re-audited.
 #
 # protoc's modules are excluded as the ruff ignores above say:
@@ -146,8 +147,7 @@ force-exclude = '''
   | tests/models/glm52/kernels
 )/
 | \.claude/skills/review-pr/(
-    triage
-  | queue_gate
+    queue_gate
   | queue_gate_test
   | watchdog
   | watchdog_test
