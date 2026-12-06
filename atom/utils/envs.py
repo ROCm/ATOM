@@ -1577,6 +1577,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # The same draft's block read over an fp8 pool: cast q to the pool's fp8
     # (clamped), wherever aiter's gfx950 Gluon gate would not already.
     "ATOM_DSPARK_GQA_FP8_Q": lambda: _flag_env("ATOM_DSPARK_GQA_FP8_Q"),
+    # The same draft's MLPs (gate_up / down) re-quantized at load to 128x128
+    # block FP8, the format the target's dense layers run; attention, fc and
+    # the heads stay BF16. Only the draft's acceptance can change.
+    "ATOM_DSPARK_GQA_FP8_MLP": lambda: _flag_env("ATOM_DSPARK_GQA_FP8_MLP"),
     # Replicate the vocab embedding on every TP rank (full table per rank, purely
     # local lookup) instead of TP-sharding it — eliminates the post-embedding
     # all-reduce. Applies to BOTH the main/target model and the speculative draft

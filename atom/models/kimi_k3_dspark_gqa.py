@@ -52,6 +52,7 @@ from aiter.rotary_embedding import get_rope
 from aiter.tuned_gemm import tgemm
 from torch import nn
 
+from atom.config import QuantizationConfig
 from atom.model_loader.weight_names import WeightsMapper
 from atom.model_ops.attentions.dspark_block_attn import DSparkGQABlockAttention
 from atom.model_ops.layernorm import DualRMSNorm, RMSNorm
@@ -122,6 +123,17 @@ def kv_magnitude_bounds(
     v_block = hidden**0.5 * (w_v * block_norm_w.float()).norm(dim=1).max()
     v_ctx = hidden**0.5 * (w_v * ctx_norm_w.float()).norm(dim=1).max()
     return float(k), float(v_block), float(v_ctx)
+
+
+def gqa_mlp_quant_config(config) -> QuantizationConfig | None:
+    """The layers' MLPs' own quantization under ``ATOM_DSPARK_GQA_FP8_MLP``:
+    128x128 block FP8 (`per_block_fp8`, the target's dense format), re-quantized
+    at load from the BF16 checkpoint. None keeps them on the draft's config."""
+    if not envs.ATOM_DSPARK_GQA_FP8_MLP:
+        return None
+    return QuantizationConfig(
+        config, online_quant_config={"global_quant_config": "per_block_fp8"}
+    )
 
 
 class KimiK3DSparkGQAAttention(nn.Module):
@@ -373,6 +385,7 @@ class KimiK3DSparkGQADecoderLayer(DSparkGQADecoderLayer):
         layer_num: int,
         quant_config=None,
         prefix: str = "",
+        mlp_quant_config=None,
     ):
         super().__init__()
         self.self_attn = KimiK3DSparkGQAAttention(
@@ -386,7 +399,7 @@ class KimiK3DSparkGQADecoderLayer(DSparkGQADecoderLayer):
             config.hidden_size,
             config.intermediate_size,
             config.hidden_act,
-            quant_config=quant_config,
+            quant_config=quant_config if mlp_quant_config is None else mlp_quant_config,
             prefix=f"{prefix}.mlp",
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -473,6 +486,7 @@ class KimiK3DSparkGQA(DSparkDraftModel):
         # BF16 only: `--online_quant_config` would otherwise re-quantize every
         # draft linear its exclude list misses.
         quant_config = draft_quant_config(config, draft="Kimi-K3 DSpark GQA")
+        mlp_quant_config = gqa_mlp_quant_config(config)
 
         self.config = config
         self.vocab_size = int(config.vocab_size)
@@ -496,6 +510,7 @@ class KimiK3DSparkGQA(DSparkDraftModel):
                     layer_offset + i,
                     quant_config,
                     prefix=f"layers.{i}",
+                    mlp_quant_config=mlp_quant_config,
                 )
                 for i in range(config.num_hidden_layers)
             ]
