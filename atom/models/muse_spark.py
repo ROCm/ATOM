@@ -34,7 +34,11 @@ from aiter.dist.communication_op import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
-from aiter.dist.parallel_state import get_pp_group, get_tensor_model_parallel_world_size
+from aiter.dist.parallel_state import (
+    get_pp_group,
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+)
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.rotary_embedding import get_rope
 from aiter.tuned_gemm import tgemm
@@ -53,6 +57,7 @@ from atom.model_ops.moe import FusedMoE, Mxfp4MoEMethod, UnquantizedFusedMoEMeth
 from atom.model_ops.topK import rocm_aiter_grouped_topk
 from atom.model_ops.utils import atom_parameter
 from atom.models import muse_route_ops
+from atom.models.muse_fused_ops import fused_decision, layers_hooked
 from atom.models.muse_spark_math import (
     muse_logits,
     muse_rms,
@@ -281,6 +286,8 @@ class MuseSparkAttention(nn.Module):
             prefix=f"{prefix}.o_proj",
         )
 
+        # Set by MuseSparkTextModel when the fused element-wise kernels apply.
+        self.use_fused = False
         theta = config.layer_rope_theta[layer_num]
         self.rotary_emb = (
             get_rope(
@@ -370,12 +377,31 @@ class MuseSparkAttention(nn.Module):
         dtype = x.dtype
         if self.use_fused_rope_cache:
             o = self.attn(q, k, v, positions, qkv=qkv)
+        elif self.use_fused and qkv.stride(-1) == 1:
+            # q/k norm, q scale, RoPE (when the layer has it) and the v copy in one kernel.
+            cos = sin = None
+            if self.rotary_emb is not None:
+                cos = self.rotary_emb.cos_cache.view(
+                    self.rotary_emb.cos_cache.shape[0], -1
+                )
+                sin = self.rotary_emb.sin_cache.view(
+                    self.rotary_emb.sin_cache.shape[0], -1
+                )
+            q, k, v = torch.ops.muse_fused.attn_prologue(
+                qkv, positions, cos, sin, self.qk_scale, self.norm_eps
+            )
+            o = self.attn(q, k, v, positions)
         else:
             q = (self._head_rms(q).to(dtype) * self.qk_scale).contiguous()
             k = self._head_rms(k).to(dtype).contiguous()
             if self.rotary_emb is not None:
                 q, k = self.rotary_emb(positions, q, k)
             o = self.attn(q, k, v.contiguous(), positions)
+        if self.use_fused:
+            # Per-head weightless RMSNorm of the attention output times sigmoid(gate).
+            return self.o_proj(
+                torch.ops.muse_fused.attn_out_gate(o, gate, self.norm_eps)
+            )
         o = self._head_rms(o).to(dtype) * torch.sigmoid(gate)
         return self.o_proj(o)
 
@@ -411,6 +437,8 @@ class MuseSparkMoE(nn.Module):
                 )
         self.expert_dim = config.moe_hidden_size
         self.post_norm_eps = config.post_norm_eps
+        # Set by MuseSparkTextModel when the fused element-wise kernels apply.
+        self.use_fused = False
 
         self.gate = MuseRouter(config.hidden_size, config.num_local_experts)
         self.pre_expert_proj = ReplicatedLinear(
@@ -521,7 +549,17 @@ class MuseSparkMoE(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         tokens = x.shape[0]
         scores, ids = self._route(x)
-        h = self.pre_expert_norm(self.pre_expert_proj(x)).to(x.dtype)
+        fused_slots = self.use_fused and not self.use_native_slots
+        if fused_slots:
+            # pre_expert_norm and the top_k-fold row repeat in one kernel.
+            slots = torch.ops.muse_fused.pre_expert_norm_expand(
+                self.pre_expert_proj(x),
+                self.pre_expert_norm.effective_weight,
+                self.pre_expert_norm.eps,
+                self.top_k,
+            )
+        else:
+            h = self.pre_expert_norm(self.pre_expert_proj(x)).to(x.dtype)
         if self.use_native_slots:
             ex = self.experts
             y = muse_native_slots(
@@ -533,7 +571,8 @@ class MuseSparkMoE(nn.Module):
                 ex.w2_weight_scale,
             )
         else:
-            slots = h.repeat_interleave(self.top_k, dim=0)
+            if not fused_slots:
+                slots = h.repeat_interleave(self.top_k, dim=0)
             y = self.experts(
                 slots,
                 (
@@ -547,12 +586,18 @@ class MuseSparkMoE(nn.Module):
         # zero elsewhere, so the sum is reduced after the combine instead.
         if self.experts.tp_size > 1:
             y = tensor_model_parallel_all_reduce(y)
-        out = post_expert_combine(
-            y.view(tokens, self.top_k, self.expert_dim),
-            scores,
-            self.post_expert_norm.effective_weight,
-            self.post_norm_eps,
-        )
+        if self.use_fused:
+            # Per-slot input-scaled RMSNorm and the weighted slot sum in one pass over y.
+            out = torch.ops.muse_fused.post_expert_combine(
+                y, scores, self.post_expert_norm.effective_weight, self.post_norm_eps
+            )
+        else:
+            out = post_expert_combine(
+                y.view(tokens, self.top_k, self.expert_dim),
+                scores,
+                self.post_expert_norm.effective_weight,
+                self.post_norm_eps,
+            )
         if self.experts.tp_size == 1 and self.experts.ep_size > 1:
             out = tensor_model_parallel_all_reduce(out)
         return self.post_expert_proj(out)
@@ -594,6 +639,28 @@ class MuseSparkDecoderLayer(nn.Module):
         ffn_out = self.post_feedforward_layernorm(ffn_out).to(ffn_out.dtype)
         return self.post_feedforward_residual_gate(stream, ffn_out)
 
+    def forward_fused(
+        self, positions: torch.Tensor, stream: torch.Tensor, attn_in: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The layer body on the fused kernels. ``attn_in`` is this layer's already
+        normalized input (bf16). Returns ``(ffn_out, stream)``: the MoE output still to be
+        joined into the stream, and the stream after the attention gate. The post-FFN
+        boundary (post norm, residual gate, the next layer's input norm) is one kernel
+        launched by the text model."""
+        attn_out = self.self_attn(positions, attn_in)
+        # post_attn_norm + residual gate + pre_feedforward_layernorm in one kernel.
+        stream, ffn_in = torch.ops.muse_fused.gate_boundary(
+            attn_out,
+            stream,
+            self.post_attention_residual_gate.alpha,
+            self.post_attention_residual_gate.beta,
+            None,
+            self.pre_feedforward_layernorm.effective_weight,
+            self.post_attn_eps,
+            self.pre_feedforward_layernorm.eps,
+        )
+        return self.mlp(ffn_in), stream
+
 
 @support_torch_compile
 class MuseSparkTextModel(nn.Module):
@@ -616,6 +683,42 @@ class MuseSparkTextModel(nn.Module):
         self.norm = MuseRMSNorm(
             config.hidden_size, config.rms_norm_eps, gain_center=0.0
         )
+        # Fused element-wise/norm kernels: gfx950 and the Muse TP4 + EP4 shapes only; any
+        # other configuration keeps the original code path.
+        tp = get_tensor_model_parallel_world_size()
+        self.use_fused, fused_reason = fused_decision(
+            config.hidden_size,
+            config.moe_hidden_size,
+            config.num_experts_per_tok,
+            config.head_dim,
+            config.num_attention_heads // tp,
+            max(1, config.num_key_value_heads // tp),
+        )
+        own = list(self.layers[self.start_layer : self.end_layer])
+        if self.use_fused:
+            for layer in own:
+                rope = layer.self_attn.rotary_emb
+                layer.self_attn.use_fused = rope is None or (
+                    rope.cos_cache.dtype == torch.bfloat16
+                    and rope.cos_cache.shape[-1] == config.head_dim // 2
+                )
+                layer.mlp.use_fused = True
+        if get_tensor_model_parallel_rank() == 0:
+            logger.info(
+                "Muse fused element-wise/norm kernels %s: %s",
+                "enabled" if self.use_fused else "disabled",
+                fused_reason,
+            )
+            logger.info(
+                "Muse attention prologue/out-gate fused on %d/%d layers",
+                sum(1 for layer in own if layer.self_attn.use_fused),
+                len(own),
+            )
+            logger.info(
+                "Muse fused MoE routing on %d/%d layers",
+                sum(1 for layer in own if layer.mlp.use_fused_route),
+                len(own),
+            )
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -634,7 +737,28 @@ class MuseSparkTextModel(nn.Module):
         else:
             h = inputs_embeds
         stream = h.float()
-        for layer in self.layers[self.start_layer : self.end_layer]:
+        layers = list(self.layers[self.start_layer : self.end_layer])
+        if self.use_fused and not layers_hooked(layers):
+            attn_in = layers[0].input_layernorm(stream).to(torch.bfloat16)
+            for i, layer in enumerate(layers):
+                ffn_out, stream = layer.forward_fused(positions, stream, attn_in)
+                nxt = (
+                    layers[i + 1].input_layernorm if i + 1 < len(layers) else self.norm
+                )
+                # post_feedforward_layernorm + residual gate + the next layer's input norm
+                # (the final model norm after the last layer), one kernel.
+                stream, attn_in = torch.ops.muse_fused.gate_boundary(
+                    ffn_out,
+                    stream,
+                    layer.post_feedforward_residual_gate.alpha,
+                    layer.post_feedforward_residual_gate.beta,
+                    layer.post_feedforward_layernorm.effective_weight,
+                    nxt.effective_weight,
+                    layer.post_feedforward_layernorm.eps,
+                    nxt.eps,
+                )
+            return attn_in
+        for layer in layers:
             stream = layer(positions, stream)
         return self.norm(stream.to(torch.bfloat16)).to(torch.bfloat16)
 
